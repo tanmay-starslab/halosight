@@ -1,4 +1,20 @@
 import { API_BASE } from '../api/client';
+import {
+  buildTangentWcs,
+  computeAperturePhotometry,
+  computeWcsGridLines,
+  computeZScale,
+  exportDs9Regions,
+  formatDecSexagesimal,
+  formatRaSexagesimal,
+  parseDs9Regions,
+  pixelToSky,
+  type AperturePhotometryResult,
+  type Ds9CoordFrame,
+  type Ds9Region,
+  type WcsParams,
+  type WcsProjection,
+} from '../lib/fitsObservatoryMath';
 import { decimateMinMaxEnvelope } from '../lib/spectralDecimation';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
@@ -44,6 +60,7 @@ export type Region2D =
   | { kind: 'circle'; cx: number; cy: number; r: number }
   | { kind: 'annulus'; cx: number; cy: number; r_inner: number; r_outer: number }
   | { kind: 'box'; cx: number; cy: number; width: number; height: number; angle_deg: number }
+  | { kind: 'ellipse'; cx: number; cy: number; rx: number; ry: number; angle_deg: number }
   | { kind: 'polygon'; vertices: Array<[number, number]> }
   | { kind: 'slit'; x0: number; y0: number; x1: number; y1: number; width_px: number };
 
@@ -110,6 +127,8 @@ export interface Map2DDescriptor {
   distanceMpc?: number;
   raDeg?: number;
   decDeg?: number;
+  /** Optional explicit FITS WCS header parameters (TAN / SIN / CAR). */
+  wcs?: WcsParams;
   diverging?: boolean;
   chMin?: number;
   chMax?: number;
@@ -214,85 +233,12 @@ export function computeClientZScale(
   fallbackLo: number,
   fallbackHi: number,
 ): [number, number] {
-  const n = values.length;
-  if (n < 16) return [fallbackLo, fallbackHi];
-  const maxSamples = 1000;
-  const step = Math.max(1, Math.floor(n / maxSamples));
-  const samples: number[] = [];
-  for (let i = 0; i < n; i += step) {
-    const v = values[i];
-    if (v !== null && Number.isFinite(v)) samples.push(v);
+  if (values.length < 16) return [fallbackLo, fallbackHi];
+  const res = computeZScale(values, { contrast: 0.25, nSamples: 1000 });
+  if (res.nSamples < 16 || !(res.z2 > res.z1 + 1e-30)) {
+    return [fallbackLo, fallbackHi];
   }
-  if (samples.length < 16) return [fallbackLo, fallbackHi];
-  samples.sort((a, b) => a - b);
-  const npix = samples.length;
-  const zmin = samples[0];
-  const zmax = samples[npix - 1];
-  if (Math.abs(zmax - zmin) < 1e-30) return [fallbackLo, fallbackHi];
-
-  const mid = Math.floor(npix / 2);
-  const median = npix % 2 === 1 ? samples[mid] : 0.5 * (samples[mid - 1] + samples[mid]);
-  const active = new Uint8Array(npix).fill(1);
-  let slope = 0;
-  let ok = false;
-
-  for (let iter = 0; iter < 5; iter++) {
-    let count = 0;
-    let sx = 0;
-    let sy = 0;
-    for (let i = 0; i < npix; i++) {
-      if (!active[i]) continue;
-      sx += i - mid;
-      sy += samples[i];
-      count++;
-    }
-    if (count < Math.max(5, Math.floor(npix * 0.5))) {
-      ok = false;
-      break;
-    }
-    const mx = sx / count;
-    const my = sy / count;
-    let sxx = 0;
-    let sxy = 0;
-    for (let i = 0; i < npix; i++) {
-      if (!active[i]) continue;
-      const dx = i - mid - mx;
-      const dy = samples[i] - my;
-      sxx += dx * dx;
-      sxy += dx * dy;
-    }
-    if (sxx <= 1e-12) {
-      ok = false;
-      break;
-    }
-    slope = sxy / sxx;
-    const intercept = my - slope * mx;
-    ok = true;
-    let rss = 0;
-    for (let i = 0; i < npix; i++) {
-      if (!active[i]) continue;
-      const r = samples[i] - (intercept + slope * (i - mid));
-      rss += r * r;
-    }
-    const sigma = Math.sqrt(rss / count);
-    if (!Number.isFinite(sigma) || sigma <= 1e-30) break;
-    const cut = 2.5 * sigma;
-    let rej = 0;
-    for (let i = 0; i < npix; i++) {
-      if (!active[i]) continue;
-      if (Math.abs(samples[i] - (intercept + slope * (i - mid))) > cut) {
-        active[i] = 0;
-        rej++;
-      }
-    }
-    if (rej === 0) break;
-  }
-
-  if (!ok || !Number.isFinite(slope) || slope <= 0) return [zmin, zmax];
-  const adjSlope = slope / 0.25;
-  const z1 = Math.max(zmin, median - adjSlope * mid);
-  const z2 = Math.min(zmax, median + adjSlope * (npix - 1 - mid));
-  return z2 > z1 + 1e-30 ? [z1, z2] : [zmin, zmax];
+  return [res.z1, res.z2];
 }
 
 /** Build a reusable 60 FPS stretch context for rasterizing a 2D map array. */
@@ -822,6 +768,8 @@ export class Observatory2DInspector {
   private contrast = 1.0;
   private bias = 0.5;
   private showWcsGrid = false;
+  private wcsProjection: WcsProjection = 'TAN';
+  private ds9CoordFrame: Ds9CoordFrame = 'image';
   private showContours = false;
   private contourMode: ContourAutoMode = 'sigma';
   private contourLevels: IsoContourLevelPayload[] = [];
@@ -842,6 +790,7 @@ export class Observatory2DInspector {
   private frozenYProfile: number[] | null = null;
 
   private lastStats: RegionStatsPayload | null = null;
+  private lastPhotometry: AperturePhotometryResult | null = null;
   private lastPv: PvSlicePayload | null = null;
   private lastPvCubeName = '';
   private lastPvUnit = '';
@@ -857,6 +806,7 @@ export class Observatory2DInspector {
   private biasInputEl!: HTMLInputElement;
   private biasValEl!: HTMLElement;
   private wcsBtnEl!: HTMLButtonElement;
+  private wcsProjSelectEl!: HTMLSelectElement;
   private contoursBtnEl!: HTMLButtonElement;
   private contourModeSelectEl!: HTMLSelectElement;
   private freezeBtnEl!: HTMLButtonElement;
@@ -870,6 +820,7 @@ export class Observatory2DInspector {
   private pvMetaEl!: HTMLElement;
   private ds9Textarea!: HTMLTextAreaElement;
   private ds9StatusEl!: HTMLElement;
+  private ds9FrameSelectEl!: HTMLSelectElement;
 
   private keydownHandler: (e: KeyboardEvent) => void;
   private unsubStore: (() => void) | null = null;
@@ -1003,6 +954,66 @@ export class Observatory2DInspector {
     this.opts.onRedraw();
   }
 
+  getWcsProjection(): WcsProjection {
+    return this.wcsProjection;
+  }
+
+  setWcsProjection(proj: WcsProjection): void {
+    this.wcsProjection = proj;
+    if (this.wcsProjSelectEl) this.wcsProjSelectEl.value = proj;
+    this.redrawProfiler();
+    this.opts.onRedraw();
+  }
+
+  getLastPhotometry(): AperturePhotometryResult | null {
+    return this.lastPhotometry;
+  }
+
+  resolveMapWcs(map: Map2DDescriptor): WcsParams {
+    if (map.wcs) {
+      return { ...map.wcs, projection: this.wcsProjection };
+    }
+    const halfKpc = Math.max(1e-3, map.halfExtentKpc);
+    const kpcPerArcsec = planck18KpcPerArcsec(map.redshift, map.distanceMpc ?? 20);
+    const halfArcsec = halfKpc / Math.max(1e-6, kpcPerArcsec);
+    return buildTangentWcs({
+      width: map.width,
+      height: map.height,
+      raDeg: map.raDeg ?? 187.70593,
+      decDeg: map.decDeg ?? 12.39112,
+      halfExtentArcsec: halfArcsec,
+      projection: this.wcsProjection,
+    });
+  }
+
+  private computeActivePhotometry(map: Map2DDescriptor | null, region: Region2D | null): AperturePhotometryResult | null {
+    if (!map || !region) return null;
+    if (region.kind === 'circle') {
+      return computeAperturePhotometry(map.values, map.width, map.height, {
+        cx: region.cx - 0.5,
+        cy: region.cy - 0.5,
+        r: region.r,
+      });
+    }
+    if (region.kind === 'annulus') {
+      return computeAperturePhotometry(
+        map.values,
+        map.width,
+        map.height,
+        {
+          cx: region.cx - 0.5,
+          cy: region.cy - 0.5,
+          r: region.r_inner,
+        },
+        {
+          rInner: region.r_inner,
+          rOuter: region.r_outer,
+        },
+      );
+    }
+    return null;
+  }
+
   toggleFreeze(): void {
     if (this.frozen) {
       this.frozen = false;
@@ -1036,8 +1047,12 @@ export class Observatory2DInspector {
   addRegion(region: Region2D): void {
     this.regions.push(region);
     this.activeRegionIdx = this.regions.length - 1;
+    this.lastPhotometry = this.computeActivePhotometry(this.opts.getActiveMap(), region);
+    this.renderStatsPanel();
     this.opts.onRedraw();
-    void this.fetchRegionStats(region);
+    if (region.kind !== 'ellipse') {
+      void this.fetchRegionStats(region);
+    }
     if (region.kind === 'slit' && this.opts.enablePvSlit) {
       void this.fetchPvSlice(region);
     }
@@ -1049,6 +1064,7 @@ export class Observatory2DInspector {
     this.draftRegion = null;
     this.polyDraftVerts = [];
     this.lastStats = null;
+    this.lastPhotometry = null;
     this.lastPv = null;
     this.pvPanelEl.classList.remove('visible');
     this.opts.onPvChange?.(null);
@@ -1064,11 +1080,16 @@ export class Observatory2DInspector {
     }
     if (this.activeRegionIdx >= 0 && this.regions[this.activeRegionIdx]) {
       const active = this.regions[this.activeRegionIdx];
-      void this.fetchRegionStats(active);
+      this.lastPhotometry = this.computeActivePhotometry(this.opts.getActiveMap(), active);
+      this.renderStatsPanel();
+      if (active.kind !== 'ellipse') {
+        void this.fetchRegionStats(active);
+      }
       if (active.kind === 'slit' && this.opts.enablePvSlit) {
         void this.fetchPvSlice(active);
       }
     } else {
+      this.lastPhotometry = null;
       this.renderStatsPanel();
     }
   }
@@ -1282,11 +1303,75 @@ export class Observatory2DInspector {
     this.regions.forEach((reg, idx) => {
       const isActive = idx === this.activeRegionIdx;
       this.strokeRegion(ctx, reg, toCanvas, scaleX, scaleY, isActive ? '#34d399' : '#60a5fa', false, isLight);
+      if (isActive && (reg.kind === 'circle' || reg.kind === 'annulus')) {
+        const phot = this.computeActivePhotometry(map, reg);
+        if (phot) {
+          this.drawAperturePhotometryOverlay(ctx, mapRect, reg, phot, toCanvas, scaleX, scaleY, isLight);
+        }
+      }
     });
     if (this.draftRegion) {
       this.strokeRegion(ctx, this.draftRegion, toCanvas, scaleX, scaleY, '#f5b841', true, isLight);
     }
 
+    ctx.restore();
+  }
+
+  private drawAperturePhotometryOverlay(
+    ctx: CanvasRenderingContext2D,
+    mapRect: MapRect,
+    reg: Extract<Region2D, { kind: 'circle' | 'annulus' }>,
+    phot: AperturePhotometryResult,
+    toCanvas: (px: number, py: number) => [number, number],
+    scaleX: number,
+    scaleY: number,
+    isLight: boolean,
+  ): void {
+    const [cx, cy] = toCanvas(reg.cx, reg.cy);
+    ctx.save();
+
+    // For circular apertures, show subtle dashed sky-background annulus bounds
+    if (reg.kind === 'circle') {
+      ctx.strokeStyle = isLight ? 'rgba(3, 105, 161, 0.55)' : 'rgba(56, 189, 248, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, phot.skyInnerRadiusPx * scaleX, phot.skyInnerRadiusPx * scaleY, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, phot.skyOuterRadiusPx * scaleX, phot.skyOuterRadiusPx * scaleY, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    const snrStr = Number.isFinite(phot.snr) ? `${phot.snr.toFixed(1)}σ` : '∞';
+    const label = `Net ${fmtCompact(phot.netFlux, 2)} | Sky ${fmtCompact(phot.skyMedian, 2)} | SNR ${snrStr}`;
+    ctx.font = `600 8.5px ${UI_MONO}`;
+    const tw = ctx.measureText(label).width;
+    const padX = 5;
+    const boxW = tw + padX * 2;
+    const boxH = 15;
+    const rOuterPx = (reg.kind === 'annulus' ? reg.r_outer : phot.skyOuterRadiusPx) * scaleY;
+    const bottomReserve = this.showWcsGrid ? 36 : 4;
+    const topReserve = this.showWcsGrid ? 18 : 4;
+    const bx = Math.max(mapRect.x + 4, Math.min(mapRect.x + mapRect.w - boxW - 4, cx - boxW * 0.5));
+    let by = cy + rOuterPx + 5;
+    if (by + boxH > mapRect.y + mapRect.h - bottomReserve) {
+      by = Math.max(mapRect.y + topReserve, cy - rOuterPx - boxH - 5);
+    }
+
+    ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(7, 10, 17, 0.86)';
+    ctx.beginPath();
+    ctx.roundRect(bx, by, boxW, boxH, 4);
+    ctx.fill();
+    ctx.strokeStyle = isLight ? 'rgba(5, 150, 105, 0.6)' : 'rgba(52, 211, 153, 0.65)';
+    ctx.lineWidth = 0.9;
+    ctx.stroke();
+
+    ctx.fillStyle = isLight ? '#0f172a' : '#ecfdf5';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, bx + padX, by + boxH * 0.5 + 0.5);
     ctx.restore();
   }
 
@@ -1298,51 +1383,80 @@ export class Observatory2DInspector {
     const { x, y, w, h } = mapRect;
     const halfKpc = Math.max(1e-3, map.halfExtentKpc);
     const kpcPerArcsec = planck18KpcPerArcsec(map.redshift, map.distanceMpc ?? 20);
-    const halfArcsec = halfKpc / Math.max(1e-6, kpcPerArcsec);
+    const wcs = this.resolveMapWcs(map);
+    const gridLines = computeWcsGridLines(wcs, map.width, map.height, 4);
 
-    // 4x4 astronomical coordinate grid
+    const toCanvas = (px0: number, py0: number): [number, number] => {
+      const cx = x + ((px0 + 0.5) / Math.max(1, map.width)) * w;
+      const cy = map.yUp
+        ? y + (1 - (py0 + 0.5) / Math.max(1, map.height)) * h
+        : y + ((py0 + 0.5) / Math.max(1, map.height)) * h;
+      return [cx, cy];
+    };
+
     ctx.save();
-    ctx.strokeStyle = 'rgba(226, 232, 240, 0.32)';
+    ctx.strokeStyle = 'rgba(226, 232, 240, 0.36)';
     ctx.setLineDash([2, 3]);
     ctx.lineWidth = 0.9;
-    const fracs = [0.2, 0.4, 0.6, 0.8];
-    for (const f of fracs) {
-      const gx = x + f * w;
-      const gy = y + f * h;
+
+    const raBadges: Array<{ x: number; label: string }> = [];
+    const decBadges: Array<{ y: number; label: string }> = [];
+
+    for (const line of gridLines) {
+      if (line.points.length < 2) continue;
       ctx.beginPath();
-      ctx.moveTo(gx, y);
-      ctx.lineTo(gx, y + h);
-      ctx.moveTo(x, gy);
-      ctx.lineTo(x + w, gy);
+      let started = false;
+      for (const [px0, py0] of line.points) {
+        const [cx, cy] = toCanvas(px0, py0);
+        if (!started) {
+          ctx.moveTo(cx, cy);
+          started = true;
+        } else {
+          ctx.lineTo(cx, cy);
+        }
+      }
       ctx.stroke();
+
+      // Anchor label near the top edge for iso-RA and near the left edge for iso-Dec
+      const midPt = line.points[Math.floor(line.points.length * 0.5)];
+      const [mcx, mcy] = toCanvas(midPt[0], midPt[1]);
+      if (line.axis === 'ra' && mcx >= x + 36 && mcx <= x + w - 42) {
+        raBadges.push({ x: mcx, label: line.label });
+      } else if (line.axis === 'dec' && mcy >= y + 20 && mcy <= y + h - 36) {
+        decBadges.push({ y: mcy, label: line.label });
+      }
     }
     ctx.setLineDash([]);
 
-    // Coordinate tick labels inside top & left borders (Delta RA increases East = left)
+    // Sexagesimal RA / Dec tick badges inside top & left borders
     ctx.font = `600 8.5px ${UI_MONO}`;
     const drawBadgeText = (txt: string, tx: number, ty: number, align: CanvasTextAlign, base: CanvasTextBaseline) => {
       const m = ctx.measureText(txt);
       const padX = 2.5;
       const bx = align === 'center' ? tx - m.width * 0.5 - padX : align === 'right' ? tx - m.width - padX : tx - padX;
-      const by = base === 'top' ? ty : base === 'middle' ? ty - 5 : ty - 10;
-      ctx.fillStyle = 'rgba(7, 10, 17, 0.72)';
+      const by = base === 'top' ? ty : base === 'middle' ? ty - 5.5 : ty - 11;
+      ctx.fillStyle = 'rgba(7, 10, 17, 0.78)';
       ctx.fillRect(bx, by, m.width + padX * 2, 11);
-      ctx.fillStyle = '#e2e8f0';
+      ctx.fillStyle = '#f1f5f9';
       ctx.textAlign = align;
       ctx.textBaseline = base;
       ctx.fillText(txt, tx, ty);
     };
 
-    for (const f of [0.2, 0.5, 0.8]) {
-      // Sky East is left (+Delta RA on left)
-      const dRaArcsec = (0.5 - f) * 2 * halfArcsec;
-      const signRa = dRaArcsec >= 0 ? '+' : '';
-      drawBadgeText(`${signRa}${formatAngularSpan(dRaArcsec)}`, x + f * w, y + 3, 'center', 'top');
+    raBadges.sort((a, b) => a.x - b.x);
+    let lastRaX = -Infinity;
+    for (const b of raBadges) {
+      if (b.x - lastRaX < 68) continue;
+      drawBadgeText(b.label, b.x, y + 3, 'center', 'top');
+      lastRaX = b.x;
     }
-    for (const f of [0.2, 0.5, 0.8]) {
-      const dDecArcsec = (0.5 - f) * 2 * halfArcsec;
-      const signDec = dDecArcsec >= 0 ? '+' : '';
-      drawBadgeText(`${signDec}${formatAngularSpan(dDecArcsec)}`, x + 3, y + f * h, 'left', 'middle');
+
+    decBadges.sort((a, b) => a.y - b.y);
+    let lastDecY = -Infinity;
+    for (const b of decBadges) {
+      if (b.y - lastDecY < 20) continue;
+      drawBadgeText(b.label, x + 3, b.y, 'left', 'middle');
+      lastDecY = b.y;
     }
 
     // Crisp N / E astronomical compass in top-right corner
@@ -1557,6 +1671,15 @@ export class Observatory2DInspector {
       ctx.rotate((-reg.angle_deg * Math.PI) / 180);
       ctx.fillRect(-bw * 0.5, -bh * 0.5, bw, bh);
       ctx.strokeRect(-bw * 0.5, -bh * 0.5, bw, bh);
+    } else if (reg.kind === 'ellipse') {
+      const [cx, cy] = toCanvas(reg.cx, reg.cy);
+      const rx = Math.max(2, reg.rx * scaleX);
+      const ry = Math.max(2, reg.ry * scaleY);
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx, ry, (-reg.angle_deg * Math.PI) / 180, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      this.drawCenterCross(ctx, cx, cy, color);
     } else if (reg.kind === 'polygon') {
       if (reg.vertices.length >= 2) {
         ctx.beginPath();
@@ -1709,7 +1832,12 @@ export class Observatory2DInspector {
           <button type="button" class="obs2d-btn" data-obs2d-tool="slit" aria-pressed="false">${slitLabel}</button>
         </div>
 
-        <button type="button" class="obs2d-chip-btn" data-obs2d-wcs aria-pressed="false" title="Toggle Planck18 physical WCS grid, kpc/arcsec scalebar, and N/E compass">WCS Grid</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-wcs aria-pressed="false" title="Toggle WCS RA/Dec sky grid, kpc/arcsec scalebar, and N/E compass">WCS Grid</button>
+        <select class="obs2d-select" data-obs2d-wcs-proj aria-label="WCS sky projection" style="display:none">
+          <option value="TAN">TAN</option>
+          <option value="SIN">SIN</option>
+          <option value="CAR">CAR</option>
+        </select>
         <button type="button" class="obs2d-chip-btn" data-obs2d-contours aria-pressed="false" title="Toggle Marching-Squares iso-contour overlay">Contours</button>
         <select class="obs2d-select" data-obs2d-contour-mode aria-label="Iso-contour level preset" style="display:none">
           <option value="sigma">3/5/10σ</option>
@@ -1755,6 +1883,8 @@ export class Observatory2DInspector {
     this.biasInputEl = bar.querySelector('[data-obs2d-bias]')!;
     this.biasValEl = bar.querySelector('[data-obs2d-bias-val]')!;
     this.wcsBtnEl = bar.querySelector('[data-obs2d-wcs]')!;
+    this.wcsProjSelectEl = bar.querySelector('[data-obs2d-wcs-proj]')!;
+    this.wcsProjSelectEl.value = this.wcsProjection;
     this.contoursBtnEl = bar.querySelector('[data-obs2d-contours]')!;
     this.contourModeSelectEl = bar.querySelector('[data-obs2d-contour-mode]')!;
     this.contourModeSelectEl.value = this.contourMode;
@@ -1845,7 +1975,14 @@ export class Observatory2DInspector {
         </div>
         <textarea class="obs2d-ds9-textarea" data-obs2d-ds9-text spellcheck="false" aria-label="DS9 region file text"></textarea>
         <div class="obs2d-ds9-footer">
-          <span class="obs2d-card-meta" data-obs2d-ds9-status>image coordinates (DS9 v4.1)</span>
+          <div class="obs2d-group">
+            <select class="obs2d-select" data-obs2d-ds9-frame aria-label="DS9 coordinate frame">
+              <option value="image">image</option>
+              <option value="fk5">fk5</option>
+              <option value="icrs">icrs</option>
+            </select>
+            <span class="obs2d-card-meta" data-obs2d-ds9-status>DS9 v4.1</span>
+          </div>
           <div class="obs2d-group">
             <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-copy>Copy</button>
             <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-download>Download .reg</button>
@@ -1856,6 +1993,12 @@ export class Observatory2DInspector {
     `;
     this.ds9Textarea = ov.querySelector('[data-obs2d-ds9-text]')!;
     this.ds9StatusEl = ov.querySelector('[data-obs2d-ds9-status]')!;
+    this.ds9FrameSelectEl = ov.querySelector('[data-obs2d-ds9-frame]')!;
+    this.ds9FrameSelectEl.value = this.ds9CoordFrame;
+    this.ds9FrameSelectEl.addEventListener('change', () => {
+      this.ds9CoordFrame = this.ds9FrameSelectEl.value as Ds9CoordFrame;
+      this.refreshDs9ExportText();
+    });
 
     ov.addEventListener('click', (e) => {
       if (e.target === ov) this.closeDs9Dialog();
@@ -1898,6 +2041,11 @@ export class Observatory2DInspector {
       uisfx.play(this.showWcsGrid ? 'toggle-on' : 'toggle-off');
       this.syncToolbarButtons();
       this.opts.onRedraw();
+    });
+
+    this.wcsProjSelectEl.addEventListener('change', () => {
+      this.setWcsProjection(this.wcsProjSelectEl.value as WcsProjection);
+      uisfx.play('select');
     });
 
     this.contoursBtnEl.addEventListener('click', () => {
@@ -1986,6 +2134,7 @@ export class Observatory2DInspector {
     });
     this.wcsBtnEl.classList.toggle('active', this.showWcsGrid);
     this.wcsBtnEl.setAttribute('aria-pressed', String(this.showWcsGrid));
+    this.wcsProjSelectEl.style.display = this.showWcsGrid ? '' : 'none';
     this.contoursBtnEl.classList.toggle('active', this.showContours);
     this.contoursBtnEl.setAttribute('aria-pressed', String(this.showContours));
     this.contourModeSelectEl.style.display = this.showContours ? '' : 'none';
@@ -2029,8 +2178,13 @@ export class Observatory2DInspector {
     const { xProf, yProf } = this.sampleCrossSections(map, target.ix, target.iy);
     const curVal = map.values[target.iy * map.width + target.ix];
     const valStr = curVal !== null && Number.isFinite(curVal) ? fmtCompact(curVal, 2) : 'masked';
-    const freezeTag = this.frozen ? ' | Ref Frozen [F]' : '';
-    this.profMetaEl.textContent = `(${target.ix}, ${target.iy}) = ${valStr}${freezeTag}`;
+    const wcs = this.resolveMapWcs(map);
+    const sky = pixelToSky(wcs, target.ix, target.iy);
+    const skyStr = sky
+      ? `RA ${formatRaSexagesimal(sky.raDeg, 2)} Dec ${formatDecSexagesimal(sky.decDeg, 1)} | `
+      : '';
+    const freezeTag = this.frozen ? ' | Frozen' : '';
+    this.profMetaEl.textContent = `${skyStr}(${target.ix}, ${target.iy}) = ${valStr}${freezeTag}`;
 
     this.drawSparkline(this.xSparkCanvas, xProf, this.frozen ? this.frozenXProfile : null, target.ix, 'X Cut');
     this.drawSparkline(this.ySparkCanvas, yProf, this.frozen ? this.frozenYProfile : null, target.iy, 'Y Cut');
@@ -2213,6 +2367,21 @@ export class Observatory2DInspector {
 
   private renderStatsPanel(): void {
     const st = this.lastStats;
+    const phot = this.lastPhotometry;
+    if (phot) {
+      const snrStr = Number.isFinite(phot.snr) ? `${phot.snr.toFixed(1)}σ` : '∞';
+      this.statsMetaEl.textContent = `PHOTOMETRY | Ap ${phot.aperturePixels} px | Sky ${phot.skyPixels} px`;
+      this.statsKpiEl.innerHTML = `
+        <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Net Flux</span><span class="obs2d-kpi-val">${fmtCompact(phot.netFlux, 2)}</span></div>
+        <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Raw Sum</span><span class="obs2d-kpi-val">${fmtCompact(phot.rawFlux, 2)}</span></div>
+        <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Sky Med</span><span class="obs2d-kpi-val">${fmtCompact(phot.skyMedian, 2)}</span></div>
+        <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Sky MAD</span><span class="obs2d-kpi-val">${fmtCompact(phot.skySigma, 2)}</span></div>
+        <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">S/N</span><span class="obs2d-kpi-val">${snrStr}</span></div>
+        <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Ap / Sky px</span><span class="obs2d-kpi-val">${phot.aperturePixels} / ${phot.skyPixels}</span></div>
+      `;
+      this.drawHistogram(st);
+      return;
+    }
     if (!st) {
       this.statsKpiEl.innerHTML = `
         <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Pixels</span><span class="obs2d-kpi-val">--</span></div>
@@ -2573,27 +2742,61 @@ export class Observatory2DInspector {
     }
   }
 
+  private toDs9Regions(): Ds9Region[] {
+    return this.regions.map((r): Ds9Region => {
+      if (r.kind === 'circle') {
+        return { kind: 'circle', cx: r.cx - 0.5, cy: r.cy - 0.5, r: r.r };
+      }
+      if (r.kind === 'annulus') {
+        return { kind: 'annulus', cx: r.cx - 0.5, cy: r.cy - 0.5, r_inner: r.r_inner, r_outer: r.r_outer };
+      }
+      if (r.kind === 'box') {
+        return { kind: 'box', cx: r.cx - 0.5, cy: r.cy - 0.5, width: r.width, height: r.height, angle_deg: r.angle_deg };
+      }
+      if (r.kind === 'ellipse') {
+        return { kind: 'ellipse', cx: r.cx - 0.5, cy: r.cy - 0.5, rx: r.rx, ry: r.ry, angle_deg: r.angle_deg };
+      }
+      if (r.kind === 'polygon') {
+        return { kind: 'polygon', vertices: r.vertices.map(([vx, vy]) => [vx - 0.5, vy - 0.5]) };
+      }
+      return { kind: 'slit', x0: r.x0 - 0.5, y0: r.y0 - 0.5, x1: r.x1 - 0.5, y1: r.y1 - 0.5, width_px: r.width_px };
+    });
+  }
+
+  private fromDs9Region(r: Ds9Region): Region2D {
+    if (r.kind === 'circle') {
+      return { kind: 'circle', cx: r.cx + 0.5, cy: r.cy + 0.5, r: r.r };
+    }
+    if (r.kind === 'annulus') {
+      return { kind: 'annulus', cx: r.cx + 0.5, cy: r.cy + 0.5, r_inner: r.r_inner, r_outer: r.r_outer };
+    }
+    if (r.kind === 'box') {
+      return { kind: 'box', cx: r.cx + 0.5, cy: r.cy + 0.5, width: r.width, height: r.height, angle_deg: r.angle_deg };
+    }
+    if (r.kind === 'ellipse') {
+      return { kind: 'ellipse', cx: r.cx + 0.5, cy: r.cy + 0.5, rx: r.rx, ry: r.ry, angle_deg: r.angle_deg };
+    }
+    if (r.kind === 'polygon') {
+      return { kind: 'polygon', vertices: r.vertices.map(([vx, vy]) => [vx + 0.5, vy + 0.5]) };
+    }
+    return { kind: 'slit', x0: r.x0 + 0.5, y0: r.y0 + 0.5, x1: r.x1 + 0.5, y1: r.y1 + 0.5, width_px: r.width_px };
+  }
+
+  private refreshDs9ExportText(): void {
+    const map = this.opts.getActiveMap();
+    const wcs = map ? this.resolveMapWcs(map) : undefined;
+    const text = exportDs9Regions(this.toDs9Regions(), {
+      frame: this.ds9CoordFrame,
+      wcs,
+    });
+    this.ds9Textarea.value = text;
+    this.ds9StatusEl.textContent = `${this.regions.length} region(s) (${this.ds9CoordFrame})`;
+  }
+
   private async openDs9Dialog(): Promise<void> {
     this.ds9OverlayEl.classList.add('open');
-    this.ds9StatusEl.textContent = 'Serializing regions via /api/regions/ds9-io...';
-    try {
-      const res = await fetch(`${API_BASE}/api/regions/ds9-io`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'export',
-          coord_frame: 'image',
-          regions: this.regions,
-        }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = (await res.json()) as { ds9_text: string };
-      this.ds9Textarea.value = json.ds9_text;
-      this.ds9StatusEl.textContent = `${this.regions.length} region(s) exported in DS9 v4.1 format`;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.ds9StatusEl.textContent = `Export error: ${msg}`;
-    }
+    this.ds9FrameSelectEl.value = this.ds9CoordFrame;
+    this.refreshDs9ExportText();
   }
 
   private closeDs9Dialog(): void {
@@ -2607,35 +2810,31 @@ export class Observatory2DInspector {
       this.ds9StatusEl.textContent = 'Paste DS9 .reg text above before importing';
       return;
     }
-    this.ds9StatusEl.textContent = 'Parsing DS9 .reg...';
-    try {
-      const res = await fetch(`${API_BASE}/api/regions/ds9-io`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'parse',
-          ds9_text: raw,
-        }),
-      });
-      const json = (await res.json()) as { regions?: Region2D[]; error?: string };
-      if (!res.ok) throw new Error(json.error ?? `HTTP ${res.status}`);
-      const imported = json.regions ?? [];
-      this.regions = imported;
-      this.activeRegionIdx = imported.length - 1;
-      this.closeDs9Dialog();
-      this.opts.onRedraw();
-      if (this.activeRegionIdx >= 0) {
-        const active = this.regions[this.activeRegionIdx];
-        void this.fetchRegionStats(active);
-        if (active.kind === 'slit' && this.opts.enablePvSlit) {
-          void this.fetchPvSlice(active);
-        }
-      }
-      this.opts.onNotify?.('Imported DS9 .reg regions', `${imported.length} region(s)`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.ds9StatusEl.textContent = `Parse error: ${msg}`;
+    const map = this.opts.getActiveMap();
+    const wcs = map ? this.resolveMapWcs(map) : undefined;
+    const parsed = parseDs9Regions(raw, wcs);
+    if (parsed.regions.length === 0) {
+      this.ds9StatusEl.textContent =
+        parsed.warnings[0] ?? 'No valid DS9 regions found';
+      return;
     }
+    const imported = parsed.regions.map((r) => this.fromDs9Region(r));
+    this.ds9CoordFrame = parsed.frame;
+    this.ds9FrameSelectEl.value = parsed.frame;
+    this.regions = imported;
+    this.activeRegionIdx = imported.length - 1;
+    const active = this.regions[this.activeRegionIdx];
+    this.lastPhotometry = this.computeActivePhotometry(map, active);
+    this.renderStatsPanel();
+    this.closeDs9Dialog();
+    this.opts.onRedraw();
+    if (active && active.kind !== 'ellipse') {
+      void this.fetchRegionStats(active);
+    }
+    if (active && active.kind === 'slit' && this.opts.enablePvSlit) {
+      void this.fetchPvSlice(active);
+    }
+    this.opts.onNotify?.('Imported DS9 .reg regions', `${imported.length} region(s) (${parsed.frame})`);
   }
 
   private async fetchContours(): Promise<void> {
