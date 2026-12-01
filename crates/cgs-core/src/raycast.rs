@@ -1346,7 +1346,15 @@ pub fn cast_compound_periodic_ray(
         0.0
     };
 
-    if snapshot.is_empty() || effective_length_kpc <= 0.0 {
+    let dir_norm_sq = direction[0] * direction[0]
+        + direction[1] * direction[1]
+        + direction[2] * direction[2];
+    let invalid_ray = !origin_kpc.iter().all(|v| v.is_finite())
+        || !direction.iter().all(|v| v.is_finite())
+        || !dir_norm_sq.is_finite()
+        || dir_norm_sq <= 1e-24;
+
+    if snapshot.is_empty() || effective_length_kpc <= 0.0 || invalid_ray {
         return CompoundRayResult {
             z_start: z0,
             z_end: z0,
@@ -3403,5 +3411,24 @@ mod tests {
         assert_eq!(at_horizon.covered_length_kpc, 0.0);
         assert!(at_horizon.ray.samples.is_empty());
         assert!(at_horizon.segments.is_empty());
+    }
+
+    #[test]
+    fn test_cast_compound_periodic_ray_rejects_nan_origin_and_zero_direction() {
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(64)).unwrap();
+        let index = SpatialIndex::build(&snap);
+        for (origin, dir) in [
+            ([f64::NAN, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([f64::INFINITY, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            ([0.0, 0.0, 0.0], [f64::NAN, 1.0, 0.0]),
+        ] {
+            let res = cast_compound_periodic_ray(&snap, &index, origin, dir, 500.0, 0.0, false);
+            assert_eq!(res.n_wraps, 0);
+            assert_eq!(res.covered_length_kpc, 0.0);
+            assert!(res.segments.is_empty());
+            assert!(res.ray.samples.is_empty());
+            assert_eq!(res.ray.total_nh_cm2, 0.0);
+        }
     }
 }

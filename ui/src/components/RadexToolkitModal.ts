@@ -261,6 +261,7 @@ export class RadexToolkitModal {
   private statusEl: HTMLElement | null = null;
   private bridgeBadgeEl: HTMLElement | null = null;
   private provenanceEl: HTMLElement | null = null;
+  private previouslyFocused: HTMLElement | null = null;
 
   constructor(opts: RadexToolkitModalOptions = {}) {
     this.opts = opts;
@@ -269,6 +270,7 @@ export class RadexToolkitModal {
     this.el.hidden = true;
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.setAttribute('aria-label', 'RADEX and DESPOTIC Non-LTE Molecular Line RT Studio');
     document.body.appendChild(this.el);
   }
@@ -278,6 +280,8 @@ export class RadexToolkitModal {
   }
 
   public open(options?: { popout?: boolean; preset?: string | null; presetId?: string | null }): void {
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.popoutMode = Boolean(options?.popout);
     const requestedPreset = options?.presetId ?? options?.preset ?? null;
     if (requestedPreset && requestedPreset in RADEX_PRESETS) {
@@ -285,9 +289,16 @@ export class RadexToolkitModal {
     }
     this.ensureDom();
     this.el.hidden = false;
+    this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.toggle('toolkit-popout-overlay', this.popoutMode);
     this.openState = true;
     this.syncControlsFromConfig();
+    const dialog = this.el.querySelector<HTMLElement>('.radex-modal-card, .modal-card') ?? this.el;
+    if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
     if (!this.bridgeProbed) {
       this.bridgeProbed = true;
       void this.probeBridge();
@@ -299,7 +310,12 @@ export class RadexToolkitModal {
     if (!this.openState) return;
     this.openState = false;
     this.el.hidden = true;
+    this.el.setAttribute('aria-hidden', 'true');
     this.clearPendingWork();
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
     this.opts.onClose?.();
   }
 

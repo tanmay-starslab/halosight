@@ -8146,7 +8146,7 @@ export class SpectraPane {
     const a = document.createElement('a');
     const safeId = st.activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
     a.href = url;
-    a.download = `cosmic-gas-studio_spectra_${safeId}.csv`;
+    a.download = `halosight_spectra_${safeId}.csv`;
     a.style.display = 'none';
     document.body.appendChild(a);
     a.click();

@@ -337,6 +337,7 @@ export class PhoebeToolkitModal {
   private runRequestGen = 0;
   private debounceTimer: number | null = null;
   private isOpen = false;
+  private previouslyFocused: HTMLElement | null = null;
   private onKeyDownBound: ((e: KeyboardEvent) => void) | null = null;
 
   constructor(callbacks: PhoebeToolkitModalCallbacks = {}) {
@@ -361,6 +362,8 @@ export class PhoebeToolkitModal {
     }
     if (!this.overlay) return;
 
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.isOpen = true;
     this.overlay.classList.add('open');
     this.overlay.setAttribute('aria-hidden', 'false');
@@ -372,6 +375,12 @@ export class PhoebeToolkitModal {
 
     this.syncControlsFromConfig();
     this.attachKeyHandler();
+    const dialog = this.overlay.querySelector<HTMLElement>('.phoebe-modal-dialog, .phoebe-dialog, .modal-card') ?? this.overlay;
+    if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
     void this.fetchBridgeStatus();
     void this.runModel();
   }
@@ -384,6 +393,10 @@ export class PhoebeToolkitModal {
       this.overlay.classList.remove('open');
       this.overlay.setAttribute('aria-hidden', 'true');
     }
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
   }
 
   public destroy(): void {

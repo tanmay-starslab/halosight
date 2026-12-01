@@ -2720,7 +2720,9 @@ function enrichMounted3dTooltips() {
 
 const mode = qs.get("mode") === "local" ? "local" : "hosted";
 document.documentElement.dataset.stageMode = mode;
-const scale = (qs.get("scale") || "CGM").toUpperCase();
+const ALLOWED_SCALES = new Set(["ISM", "CGM", "ICM", "IGM"]);
+const rawScale = (qs.get("scale") || "CGM").toUpperCase();
+const scale = ALLOWED_SCALES.has(rawScale) ? rawScale : "CGM";
 const vizBaseParam = qs.get("viz_base") || "";
 const manifestUrlParam = qs.get("manifest_url") || "";
 const catalogUrlParam = qs.get("catalog_url") || "";
@@ -6858,7 +6860,7 @@ function attachRayPicker() {
         <input id="lp-inc" type="range" min="5" max="175" step="1" value="${app.customRay.inclinationDeg}">
         <output id="lp-inc-o">${Math.round(app.customRay.inclinationDeg)}°</output>
       </div>
-      <div class="local-picker-note">${note}</div>
+      <div class="local-picker-note">${escHtmlAttr(note)}</div>
     </div>
   `;
   const onInput = () => {

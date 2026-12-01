@@ -544,12 +544,20 @@ export class HalotoolsToolkitModal {
   private statusAbort: AbortController | null = null;
   private runRequestGen = 0;
   private statusRequestGen = 0;
+  private previouslyFocused: HTMLElement | null = null;
+  private readonly handleKeyDown = (e: KeyboardEvent): void => {
+    if (this.isOpenFlag && e.key === 'Escape' && !this.isPopoutMode) {
+      e.preventDefault();
+      this.close();
+    }
+  };
 
   constructor(opts: HalotoolsToolkitModalOptions = {}) {
     this.opts = opts;
     this.el = typeof document !== 'undefined' ? document.createElement('div') : (null as unknown as HTMLDivElement);
     if (this.el) {
       this.el.className = 'ht-backdrop';
+      this.el.setAttribute('aria-hidden', 'true');
     }
   }
 
@@ -559,6 +567,10 @@ export class HalotoolsToolkitModal {
 
   public open(options?: { popout?: boolean; presetId?: HodSurveyPresetId }): void {
     injectStyles();
+    this.previouslyFocused =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
     this.isPopoutMode = Boolean(options?.popout);
     if (options?.presetId) {
       this.req = defaultHalotoolsRequest(options.presetId);
@@ -568,6 +580,16 @@ export class HalotoolsToolkitModal {
     this.isOpenFlag = true;
     this.el.classList.add('open');
     this.el.classList.toggle('ht-popout', this.isPopoutMode);
+    this.el.setAttribute('aria-hidden', 'false');
+    if (typeof document !== 'undefined') {
+      document.addEventListener('keydown', this.handleKeyDown);
+    }
+    const dialog = this.el.querySelector<HTMLElement>('[role="dialog"], .ht-modal, .ht-card') ?? this.el;
+    if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
     this.syncControlsToState();
     void this.fetchEngineStatus();
     void this.runModel();
@@ -576,14 +598,25 @@ export class HalotoolsToolkitModal {
   public close(): void {
     this.abortPendingRequests();
     this.isOpenFlag = false;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('keydown', this.handleKeyDown);
+    }
     if (this.el) {
       this.el.classList.remove('open');
+      this.el.setAttribute('aria-hidden', 'true');
     }
+    if (this.previouslyFocused && typeof document !== 'undefined' && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
     this.opts.onClose?.();
   }
 
   public destroy(): void {
     this.abortPendingRequests();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('keydown', this.handleKeyDown);
+    }
     if (this.el) {
       this.el.remove();
       this.domMounted = false;

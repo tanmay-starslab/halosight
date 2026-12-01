@@ -36,6 +36,7 @@ export type FlagshipToolkitId =
   | 'eazy-sextractor'
   | 'pyneb'
   | 'cigale'
+  | 'enzo-grackle'
   | 'ramses'
   | 'camb-class'
   | 'lenstronomy'
@@ -319,6 +320,30 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     supportsPopout: true,
     deepLinkLabId: 'cigale-toolkit',
     keywords: ['cigale', 'pcigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio'],
+  },
+  {
+    id: 'enzo-grackle',
+    name: 'Enzo / Grackle',
+    domain: 'cosmology',
+    domainLabel: 'Cosmological AMR & Primordial Cooling',
+    summary: '9-species primordial chemistry, metal-line Grackle cooling, Pop III collapse tracks, and block-AMR diagnostics.',
+    citation: 'Bryan et al. (2014), ApJS, 211, 19; Smith et al. (2017), MNRAS, 466, 2217',
+    bibtex: `@article{Bryan2014Enzo,
+  author  = {Bryan, Greg L. and Norman, Michael L. and O'Shea, Brian W. and Abel, Tom and Wise, John H. and Turk, Matthew J.},
+  title   = {ENZO: An Adaptive Mesh Refinement Code for Astrophysics},
+  journal = {ApJS},
+  year    = {2014},
+  volume  = {211},
+  pages   = {19},
+  doi     = {10.1088/0067-0049/211/2/19}
+}`,
+    nativeEngineLabel: 'Instant Rust Grackle & AMR Engine',
+    externalCodeName: 'Enzo + PyGrackle + yt',
+    installCmd: 'conda install -c conda-forge grackle yt',
+    canonicalDeckFilename: 'enzo.param',
+    supportsPopout: true,
+    deepLinkLabId: 'enzo-grackle-toolkit',
+    keywords: ['enzo', 'grackle', 'pygrackle', 'amr', 'pop3', 'primordial', 'cooling', 'jeans', 'minihalo'],
   },
   {
     id: 'ramses',
@@ -1370,6 +1395,22 @@ export function generateCanonicalDeckPreview(
         `    normalise = False`,
         `  [[redshifting]]`,
         `    redshift = ${z.toFixed(4)}`,
+      ].join('\n');
+
+    case 'enzo-grackle':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `ProblemType = 30`,
+        `TopGridDimensions = 128 128 128`,
+        `CosmologyFinalRedshift = ${z.toFixed(4)}`,
+        `MaximumRefinementLevel = 16`,
+        `CellFlaggingMethod = 2 4 6`,
+        `RefineByJeansLengthSafetyFactor = 16`,
+        `use_grackle = 1`,
+        `primordial_chemistry = 2`,
+        `metal_cooling = 1`,
+        `DataDumpName = ${targetStem}_DD`,
       ].join('\n');
 
     case 'ramses':

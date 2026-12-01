@@ -1966,9 +1966,14 @@ export class ExportModal {
       prevOpts.length !== data.availableIons.length ||
       prevOpts.some((v, idx) => v !== data.availableIons[idx]);
     if (optsChanged) {
-      this.ensembleIonSelectEl.innerHTML = data.availableIons
-        .map((ion) => `<option value="${ion}">${ion}</option>`)
-        .join('');
+      this.ensembleIonSelectEl.replaceChildren(
+        ...data.availableIons.map((ion) => {
+          const opt = document.createElement('option');
+          opt.value = ion;
+          opt.textContent = ion;
+          return opt;
+        }),
+      );
     }
     if (this.ensembleIonSelectEl.value !== data.ion) {
       this.ensembleIonSelectEl.value = data.ion;
@@ -2190,7 +2195,7 @@ export class ExportModal {
 
       const dpi = this.resolution === 3 ? 450 : 300;
       const slug = sanitizeFilenameSlug(ctx.galaxyLabel);
-      const filename = `cosmic-gas-studio-${slug}-${this.figureTheme}-${this.resolution}x.png`;
+      const filename = `halosight-${slug}-${this.figureTheme}-${this.resolution}x.png`;
 
       const blob = await new Promise<Blob | null>((resolve) => {
         outCanvas.toBlob((b) => resolve(b), 'image/png');

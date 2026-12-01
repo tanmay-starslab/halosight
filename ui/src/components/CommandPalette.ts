@@ -201,7 +201,7 @@ export class CommandPalette {
     private extraActions: CommandPaletteActions = {},
   ) {
     this.el = document.createElement('div');
-    this.el.className = 'modal-backdrop';
+    this.el.className = 'modal-backdrop palette-backdrop';
     this.el.setAttribute('aria-hidden', 'true');
     this.render();
     this.rebuildCatalogItems();

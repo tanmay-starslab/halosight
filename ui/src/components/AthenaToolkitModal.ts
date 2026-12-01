@@ -281,6 +281,7 @@ export class AthenaToolkitModal {
   private statusEl: HTMLElement | null = null;
   private bridgeBadgeEl: HTMLElement | null = null;
   private field2dBarEl: HTMLElement | null = null;
+  private previouslyFocused: HTMLElement | null = null;
 
   constructor(opts: AthenaToolkitModalOptions = {}) {
     this.opts = opts;
@@ -289,6 +290,7 @@ export class AthenaToolkitModal {
     this.el.hidden = true;
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.setAttribute('aria-label', 'Athena++ / PLUTO Grid MHD Simulation Studio');
     document.body.appendChild(this.el);
   }
@@ -298,6 +300,8 @@ export class AthenaToolkitModal {
   }
 
   public open(options?: { popout?: boolean; preset?: string | null; presetId?: string | null }): void {
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.popoutMode = Boolean(options?.popout);
     const requestedPreset = resolvePresetAlias(options?.presetId ?? options?.preset);
     if (requestedPreset) {
@@ -306,8 +310,15 @@ export class AthenaToolkitModal {
     this.ensureDom();
     this.syncControlsFromConfig();
     this.el.hidden = false;
+    this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.toggle('toolkit-popout-overlay', this.popoutMode);
     this.openState = true;
+    const dialog = this.el.querySelector<HTMLElement>('.athena-modal-card, .modal-card') ?? this.el;
+    if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
     uisfx.play('popover-open');
     if (!this.bridgeProbed) {
       this.bridgeProbed = true;
@@ -327,6 +338,11 @@ export class AthenaToolkitModal {
     this.bridgeAbortController = null;
     this.openState = false;
     this.el.hidden = true;
+    this.el.setAttribute('aria-hidden', 'true');
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
   }
 
   public destroy(): void {

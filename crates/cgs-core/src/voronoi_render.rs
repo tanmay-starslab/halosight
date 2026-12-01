@@ -762,18 +762,20 @@ pub fn render_voronoi_frame(
     }
 
     let t0 = Instant::now();
+    const MAX_VORONOI_FRAME_DIM: usize = 4096;
     let stride = pass_stride.max(1);
-    let full_w = cam.width.max(1);
-    let full_h = cam.height.max(1);
+    let full_w = cam.width.clamp(1, MAX_VORONOI_FRAME_DIM);
+    let full_h = cam.height.clamp(1, MAX_VORONOI_FRAME_DIM);
     let out_w = full_w.div_ceil(stride);
     let out_h = full_h.div_ceil(stride);
+    let pixel_count = out_w.checked_mul(out_h)?;
 
     if index.is_empty() || snapshot.is_empty() {
         return Some(VoronoiFrame {
             width: out_w,
             height: out_h,
             field: cam.field,
-            values: vec![f32::NAN; out_w * out_h],
+            values: vec![f32::NAN; pixel_count],
             vmin: 0.0,
             vmax: 1.0,
             sigma_clip_vmin: 0.0,
@@ -786,9 +788,18 @@ pub fn render_voronoi_frame(
 
     let (forward, right, true_up, cam_dist) = cam.basis();
     let aspect = full_w as f64 / full_h as f64;
-    let fov_rad = cam.fov_deg.clamp(1.0, 175.0).to_radians();
+    let fov_deg = if cam.fov_deg.is_finite() {
+        cam.fov_deg.clamp(1.0, 175.0)
+    } else {
+        45.0
+    };
+    let fov_rad = fov_deg.to_radians();
     let tan_half = (0.5 * fov_rad).tan();
-    let ortho_half_h = cam.ortho_half_height_kpc.max(1e-9);
+    let ortho_half_h = if cam.ortho_half_height_kpc.is_finite() {
+        cam.ortho_half_height_kpc.max(1e-9)
+    } else {
+        1.0
+    };
     let ortho_half_w = ortho_half_h * aspect;
 
     // Camera eye & target transformed into LocalVoronoiIndex's f64-subtracted local frame
@@ -803,8 +814,16 @@ pub fn render_voronoi_frame(
         cam.target_kpc[2] - index.origin_kpc[2],
     ];
 
-    let depth_start = cam.depth_start_frac.clamp(0.0, 1.0);
-    let depth_end = cam.depth_end_frac.clamp(depth_start, 1.0);
+    let depth_start = if cam.depth_start_frac.is_finite() {
+        cam.depth_start_frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let depth_end = if cam.depth_end_frac.is_finite() {
+        cam.depth_end_frac.clamp(depth_start, 1.0)
+    } else {
+        1.0
+    };
     let field = cam.field;
     let is_slice = field.is_slice();
 
@@ -812,7 +831,7 @@ pub fn render_voronoi_frame(
     let persp_focal_half_h = cam_dist * tan_half;
     let persp_focal_half_w = persp_focal_half_h * aspect;
 
-    let mut values = vec![f32::NAN; out_w * out_h];
+    let mut values = vec![f32::NAN; pixel_count];
     let aborted = AtomicBool::new(false);
     let total_cells_visited = AtomicU64::new(0);
 
@@ -1002,6 +1021,15 @@ fn trace_voronoi_bisector_accum(
     t_exit: f64,
     field: VoronoiField,
 ) -> (f32, u64) {
+    if !t_entry.is_finite()
+        || !t_exit.is_finite()
+        || t_exit <= t_entry
+        || !origin.iter().all(|v| v.is_finite())
+        || !dir.iter().all(|v| v.is_finite())
+    {
+        return (f32::NAN, 0);
+    }
+
     let domain_scale = (t_exit - t_entry).max(1e-12);
     let min_seg_len = domain_scale * 1e-11;
 
@@ -1017,7 +1045,7 @@ fn trace_voronoi_bisector_accum(
 
     for _ in 0..max_crossings {
         let remaining = t_exit - s_entry;
-        if remaining <= min_seg_len {
+        if !remaining.is_finite() || remaining <= min_seg_len {
             break;
         }
 
@@ -1037,13 +1065,17 @@ fn trace_voronoi_bisector_accum(
         // Step 1-3: Adaptive forward probe until we exit local_i or reach t_exit
         loop {
             let s_probe = (s_safe + delta).min(t_exit);
+            if !s_probe.is_finite() || s_probe <= s_safe {
+                break;
+            }
             let hit = index.nearest_local(ray_point_f32(origin, dir, s_probe));
             if hit != local_i {
                 local_j = hit;
                 s_hit_probe = s_probe;
                 break;
             }
-            if t_exit - s_probe <= min_seg_len {
+            let rem_probe = t_exit - s_probe;
+            if !rem_probe.is_finite() || rem_probe <= min_seg_len {
                 break;
             }
             s_safe = s_probe;
@@ -1356,6 +1388,13 @@ pub(crate) fn intersect_aabb(
     bmin: [f64; 3],
     bmax: [f64; 3],
 ) -> Option<(f64, f64)> {
+    if !origin.iter().all(|v| v.is_finite())
+        || !dir.iter().all(|v| v.is_finite())
+        || !bmin.iter().all(|v| v.is_finite())
+        || !bmax.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
     let mut t_min = f64::NEG_INFINITY;
     let mut t_max = f64::INFINITY;
     for a in 0..3 {
@@ -1367,6 +1406,9 @@ pub(crate) fn intersect_aabb(
             let inv_d = 1.0 / dir[a];
             let mut t0 = (bmin[a] - origin[a]) * inv_d;
             let mut t1 = (bmax[a] - origin[a]) * inv_d;
+            if !t0.is_finite() || !t1.is_finite() {
+                return None;
+            }
             if t0 > t1 {
                 std::mem::swap(&mut t0, &mut t1);
             }
@@ -1382,7 +1424,7 @@ pub(crate) fn intersect_aabb(
         }
     }
     let t_near = t_min.max(0.0);
-    if t_max <= t_near {
+    if !t_near.is_finite() || !t_max.is_finite() || t_max <= t_near {
         return None;
     }
     Some((t_near, t_max))
@@ -1676,5 +1718,76 @@ mod tests {
         }
         assert_eq!(far_idx.num_cells, 1);
         assert_eq!(far_idx.cell_ids[0], best_i as u32);
+    }
+
+    #[test]
+    fn test_intersect_aabb_and_trace_reject_nan_origin() {
+        let bmin = [-10.0, -10.0, -10.0];
+        let bmax = [10.0, 10.0, 10.0];
+        assert_eq!(
+            intersect_aabb([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], bmin, bmax),
+            None
+        );
+        assert_eq!(
+            intersect_aabb([0.0, 0.0, 0.0], [f64::NAN, 1.0, 0.0], bmin, bmax),
+            None
+        );
+        assert_eq!(
+            intersect_aabb([f64::INFINITY, 0.0, 0.0], [1.0, 0.0, 0.0], bmin, bmax),
+            None
+        );
+
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(64)).unwrap();
+        let idx = LocalVoronoiIndex::build(&snap, [0.0, 0.0, 0.0], Some(50.0));
+        let (val, visited) = trace_voronoi_bisector_accum(
+            &idx,
+            &snap,
+            [f64::NAN, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            f64::NAN,
+            f64::INFINITY,
+            VoronoiField::ColumnDensityNh,
+        );
+        assert!(val.is_nan());
+        assert_eq!(visited, 0);
+    }
+
+    #[test]
+    fn test_render_voronoi_frame_sanitizes_nan_depth_and_clamps_dimensions() {
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(64)).unwrap();
+        let idx = LocalVoronoiIndex::build(&snap, [0.0, 0.0, 0.0], Some(50.0));
+        let cam = VoronoiCamera {
+            eye_kpc: [0.0, 0.0, 80.0],
+            target_kpc: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_deg: 45.0,
+            ortho: false,
+            ortho_half_height_kpc: 50.0,
+            width: 16,
+            height: 16,
+            depth_start_frac: f64::NAN,
+            depth_end_frac: f64::NAN,
+            field: VoronoiField::ColumnDensityNh,
+        };
+
+        let frame = render_voronoi_frame(&idx, &snap, &cam, 1, None, 0)
+            .expect("NaN depth_start_frac/depth_end_frac must sanitize instead of panicking");
+        assert_eq!(frame.width, 16);
+        assert_eq!(frame.height, 16);
+        assert_eq!(frame.values.len(), 256);
+
+        // Huge caller-controlled dimensions must clamp safely rather than overflowing or OOMing
+        let huge_cam = VoronoiCamera {
+            eye_kpc: [f64::NAN, 0.0, 80.0],
+            width: usize::MAX,
+            height: usize::MAX,
+            ..cam
+        };
+        // Use pass_stride = 256 so the clamped 4096x4096 frame renders as a fast 16x16 pass
+        let huge_frame = render_voronoi_frame(&idx, &snap, &huge_cam, 256, None, 0)
+            .expect("clamped huge dimensions must not overflow or panic");
+        assert_eq!(huge_frame.width, 16);
+        assert_eq!(huge_frame.height, 16);
+        assert_eq!(huge_frame.values.len(), 256);
     }
 }

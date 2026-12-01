@@ -310,7 +310,15 @@ export class CigaleToolkitModal {
   private photBodyEl!: HTMLElement;
   private iniPreviewEl!: HTMLPreElement;
   private resizeObserver: ResizeObserver | null = null;
+  private unsubStore: (() => void) | null = null;
+  private previouslyFocused: HTMLElement | null = null;
   private engineChecked = false;
+  private readonly handleKeyDown = (e: KeyboardEvent): void => {
+    if (this.openFlag && e.key === 'Escape') {
+      e.preventDefault();
+      this.close();
+    }
+  };
 
   constructor(private opts: CigaleToolkitModalOptions = {}) {
     this.el = document.createElement('div');
@@ -319,7 +327,7 @@ export class CigaleToolkitModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.drawSed();
       }
@@ -331,9 +339,20 @@ export class CigaleToolkitModal {
   }
 
   open(): void {
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    document.addEventListener('keydown', this.handleKeyDown);
+    if (this.canvas) {
+      this.resizeObserver?.observe(this.canvas);
+    }
+    const dialog = this.el.querySelector<HTMLElement>('.cigale-card') ?? this.el;
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
     uisfx.play('popover-open');
     if (!this.engineChecked) {
       void this.checkEngineStatus();
@@ -357,10 +376,34 @@ export class CigaleToolkitModal {
     this.runAbort = null;
     this.statusAbort?.abort();
     this.statusAbort = null;
+    document.removeEventListener('keydown', this.handleKeyDown);
+    this.resizeObserver?.disconnect();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    document.removeEventListener('keydown', this.handleKeyDown);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.runAbort?.abort();
+    this.runAbort = null;
+    this.statusAbort?.abort();
+    this.statusAbort = null;
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.el.remove();
   }
 
   private renderShell(): void {
@@ -561,7 +604,6 @@ export class CigaleToolkitModal {
           this.drawSed();
         }
       });
-      this.resizeObserver.observe(this.canvas);
     }
   }
 
