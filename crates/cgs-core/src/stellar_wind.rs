@@ -862,7 +862,10 @@ fn evaluate_wind_at_r(ctx: &ParkerWindContext, r_cm: f64) -> WindStateAtR {
     let b_tot_gauss = (b_r_gauss * b_r_gauss + b_phi_gauss * b_phi_gauss).sqrt();
     let parker_angle_deg = tan_psi.atan().to_degrees();
 
-    let v_alfven_cgs = b_tot_gauss / (4.0 * PI * rho).sqrt();
+    // Weber & Davis (1967): the Alfvén critical surface and Alfvén Mach number are defined
+    // by the radial Alfvén speed v_{A,r} = |B_r| / sqrt(4 pi rho), while total spiral B_tot
+    // is preserved for magnetic field magnitude, magnetic pressure P_mag, and plasma beta.
+    let v_alfven_cgs = b_r_gauss.abs() / (4.0 * PI * rho).sqrt();
     let mach_alfven = v_wind_cgs / v_alfven_cgs.max(1e-10);
 
     let p_ram_cgs = rho * v_wind_cgs * v_wind_cgs;
@@ -886,58 +889,46 @@ fn evaluate_wind_at_r(ctx: &ParkerWindContext, r_cm: f64) -> WindStateAtR {
     }
 }
 
-/// Find the exact Alfvén surface `r_A` (in cm) where `M_A(r_A) = 1.0`.
-/// Falls back to radial Alfvén Mach `M_{A,r} = 1` if rapid rotation saturates total `M_A < 1` at infinity.
+/// Find the exact Weber & Davis (1967) Alfvén critical surface `r_A` (in cm) where the
+/// radial Alfvén Mach number `M_{A,r}(r_A) = v_r(r_A) sqrt(4 pi rho(r_A)) / |B_r(r_A)| = 1.0`.
 fn find_alfven_radius_cm(ctx: &ParkerWindContext) -> f64 {
-    let eval_ma = |r_cm: f64, radial_only: bool| -> f64 {
-        let st = evaluate_wind_at_r(ctx, r_cm);
-        if radial_only {
-            let rho = (st.n_cm3 * M_P_CGS).max(1e-35);
-            let va_r = st.b_r_gauss.abs() / (4.0 * PI * rho).sqrt();
-            st.v_wind_cgs / va_r.max(1e-10)
-        } else {
-            st.mach_alfven
-        }
-    };
+    let eval_ma_r = |r_cm: f64| -> f64 { evaluate_wind_at_r(ctx, r_cm).mach_alfven };
 
-    for radial_only in [false, true] {
-        let r_min = ctx.r_star_cm * 1.005;
-        let ma_min = eval_ma(r_min, radial_only);
-        if ma_min >= 1.0 {
-            return r_min;
+    let r_min = ctx.r_star_cm * 1.005;
+    if eval_ma_r(r_min) >= 1.0 {
+        return r_min;
+    }
+    let mut lo = r_min;
+    let mut hi = ctx.r_star_cm * 2.0;
+    let r_cap = 100.0 * AU_CGS;
+    let mut bracketed = false;
+    for _ in 0..48 {
+        if eval_ma_r(hi) >= 1.0 {
+            bracketed = true;
+            break;
         }
-        let mut lo = r_min;
-        let mut hi = ctx.r_star_cm * 2.0;
-        let r_cap = 25.0 * AU_CGS;
-        let mut bracketed = false;
-        for _ in 0..40 {
-            if eval_ma(hi, radial_only) >= 1.0 {
-                bracketed = true;
-                break;
-            }
-            lo = hi;
-            hi = (hi * 2.0).min(r_cap);
-            if (hi - lo) <= 1e-6 * lo {
-                break;
-            }
-        }
-        if bracketed {
-            for _ in 0..64 {
-                let mid = (lo * hi).sqrt();
-                if eval_ma(mid, radial_only) < 1.0 {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-                if (hi - lo) < 1e-10 * mid {
-                    break;
-                }
-            }
-            return (lo * hi).sqrt();
+        lo = hi;
+        hi = (hi * 2.0).min(r_cap);
+        if (hi - lo) <= 1e-6 * lo {
+            break;
         }
     }
+    if bracketed {
+        for _ in 0..64 {
+            let mid = (lo * hi).sqrt();
+            if eval_ma_r(mid) < 1.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+            if (hi - lo) < 1e-10 * mid {
+                break;
+            }
+        }
+        return (lo * hi).sqrt();
+    }
 
-    ctx.r_star_cm * 100.0
+    r_cap
 }
 
 /// Integrate energy-limited XUV photoevaporation from `10 Myr` to `5 Gyr` (or `max(5.0, age_gyr)`).
@@ -1261,7 +1252,9 @@ fn compute_summary_and_tracks(
     let r_hill_rearth = r_hill_cm / R_EARTH_CGS;
     let k_tide = erkaev07_k_tide(r_hill_cm, r_planet_final_rearth * R_EARTH_CGS);
 
-    let is_sub_alfvenic = orbit_wind.mach_alfven < 1.0 || a_cm < r_alfven_cm;
+    // Weber & Davis (1967): since M_{A,r}(r) is strictly monotonic in r and M_{A,r}(r_A) = 1,
+    // M_{A,r}(a) < 1 is equivalent to a < r_A with no fast-rotator contradiction.
+    let is_sub_alfvenic = orbit_wind.mach_alfven < 1.0;
 
     let magnetosphere_regime = if p.b_planet_gauss <= 1e-3 || r_mp_rp <= 1.05 {
         "Unmagnetized / Atmospheric Ionopause"
@@ -1831,6 +1824,102 @@ mod tests {
             assert!(bib.contains("@ARTICLE{Parker1958"));
             assert!(bib.contains("@ARTICLE{Owen2017"));
             assert!(bib.contains("@ARTICLE{Fulton2017"));
+        }
+    }
+
+    #[test]
+    fn test_fast_rotator_weber_davis_alfven_consistency() {
+        // Fast rotator (P_rot = 0.5 days) at a = 1 AU: Parker spiral winds tightly so
+        // |B_phi| >> |B_r| and total-B M_{A,tot} would saturate < 1, but Weber & Davis (1967)
+        // radial M_{A,r} = v_r sqrt(4 pi rho) / |B_r| is strictly monotonic and > 1 for a > r_A.
+        let fast = analyze_stellar_wind(&StellarWindRequest {
+            preset: StellarWindPreset::EarthSun1Au,
+            p_rot_days: Some(0.5),
+            a_orb_au: Some(1.0),
+            ..Default::default()
+        });
+        let slow = analyze_stellar_wind(&StellarWindRequest {
+            preset: StellarWindPreset::EarthSun1Au,
+            p_rot_days: Some(25.4),
+            a_orb_au: Some(1.0),
+            ..Default::default()
+        });
+
+        assert!(
+            fast.params.a_orb_au > fast.summary.r_alfven_au,
+            "Expected a = 1 AU > r_A ({} AU) for fast rotator",
+            fast.summary.r_alfven_au
+        );
+        assert!(
+            fast.summary.mach_alfven_orbit > 1.0,
+            "Expected radial M_{{A,r}} > 1 at a > r_A, got {}",
+            fast.summary.mach_alfven_orbit
+        );
+        assert!(
+            !fast.summary.is_sub_alfvenic,
+            "Contradiction: a ({} AU) > r_A ({} AU) yet is_sub_alfvenic=true (M_A={})",
+            fast.params.a_orb_au,
+            fast.summary.r_alfven_au,
+            fast.summary.mach_alfven_orbit
+        );
+
+        // Radial Alfven surface r_A and M_{A,r}(1 AU) depend on B_r, not rotation rate Omega_*.
+        assert!(
+            (fast.summary.r_alfven_au - slow.summary.r_alfven_au).abs()
+                < 1e-9 * slow.summary.r_alfven_au,
+            "r_A should be rotation-invariant: fast={}, slow={}",
+            fast.summary.r_alfven_au,
+            slow.summary.r_alfven_au
+        );
+        assert!(
+            (fast.summary.mach_alfven_orbit - slow.summary.mach_alfven_orbit).abs()
+                < 1e-9 * slow.summary.mach_alfven_orbit,
+            "M_{{A,r}}(1 AU) should be rotation-invariant: fast={}, slow={}",
+            fast.summary.mach_alfven_orbit,
+            slow.summary.mach_alfven_orbit
+        );
+
+        // Total spiral field diagnostics (B_tot, parker_angle_deg, P_mag) must still reflect B_phi.
+        assert!(
+            fast.summary.parker_angle_deg > 85.0,
+            "Expected tight Parker spiral for P_rot=0.5 d, got {} deg",
+            fast.summary.parker_angle_deg
+        );
+        assert!(
+            fast.summary.b_wind_orbit_gauss > 10.0 * slow.summary.b_wind_orbit_gauss,
+            "Expected total spiral B_tot to grow strongly for fast rotator: fast={}, slow={}",
+            fast.summary.b_wind_orbit_gauss,
+            slow.summary.b_wind_orbit_gauss
+        );
+        let expected_p_mag =
+            (fast.summary.b_wind_orbit_gauss * fast.summary.b_wind_orbit_gauss) / (8.0 * PI);
+        assert!(
+            (fast.summary.p_mag_orbit_dyn_cm2 - expected_p_mag).abs() <= 1e-12 * expected_p_mag,
+            "P_mag should remain consistent with total B_tot"
+        );
+
+        // Verify exact consistency between a < r_A, M_{A,r} < 1, and is_sub_alfvenic across all presets.
+        for &preset in &StellarWindPreset::ALL {
+            let res = analyze_stellar_wind(&StellarWindRequest {
+                preset,
+                ..Default::default()
+            });
+            let inside_ra = res.params.a_orb_au < res.summary.r_alfven_au;
+            assert_eq!(
+                res.summary.is_sub_alfvenic,
+                inside_ra,
+                "Preset {} disagreed on is_sub_alfvenic vs a < r_A (a={}, r_A={}, M_A={})",
+                preset.id(),
+                res.params.a_orb_au,
+                res.summary.r_alfven_au,
+                res.summary.mach_alfven_orbit
+            );
+            assert_eq!(
+                res.summary.is_sub_alfvenic,
+                res.summary.mach_alfven_orbit < 1.0,
+                "Preset {} disagreed on is_sub_alfvenic vs M_A < 1",
+                preset.id()
+            );
         }
     }
 }
