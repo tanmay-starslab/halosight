@@ -1274,6 +1274,13 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
     let sigma_ray_ref = bg_gas.rayleigh_sigma_0p35_cm2();
     let mu_hem = 1.0 / 3.0_f64.sqrt(); // two-stream hemispheric cosine
 
+    // When CO2 is the bulk filler gas, include bg_vmr in the total CO2 VMR for
+    // molecular opacity, matching compute_mean_molecular_weight.
+    let mut opacity_vmrs = vmrs;
+    if bg_gas == BackgroundGas::Co2 {
+        opacity_vmrs[GasSpecies::CO2 as usize] += bg_vmr;
+    }
+
     for &lam in &wavelengths {
         let sigma_ray = haze_factor * sigma_ray_ref * (0.35 / lam).powi(4);
 
@@ -1288,9 +1295,9 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
             kappa_cont[k] = k_cont;
             let mut k_sum = k_cont;
             for (s_idx, sp) in GasSpecies::ALL.iter().enumerate() {
-                if vmrs[s_idx] > 1.0e-13 {
+                if opacity_vmrs[s_idx] > 1.0e-13 {
                     let ks = n_tot[k]
-                        * vmrs[s_idx]
+                        * opacity_vmrs[s_idx]
                         * molecular_cross_section_cm2(*sp, lam, p_bar[k], t_k[k]);
                     kappa_sp[s_idx][k] = ks;
                     k_sum += ks;
@@ -1304,7 +1311,7 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
 
         // Per-species isolated & leave-one-out transit depths
         for s_idx in 0..N_SPECIES {
-            if vmrs[s_idx] <= 1.0e-12 {
+            if opacity_vmrs[s_idx] <= 1.0e-12 {
                 isolated_depths[s_idx].push(depth_cont);
                 leave_out_depths[s_idx].push(depth_full);
                 continue;
@@ -1461,7 +1468,7 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
             species_id: sp.id().into(),
             label: sp.label().into(),
             formula_unicode: sp.formula_unicode().into(),
-            log10_vmr: log10_vmrs[s_idx],
+            log10_vmr: opacity_vmrs[s_idx].max(1.0e-14).log10(),
             flagship_band_um: sp.flagship_band_um(),
             peak_feature_ppm: peak_feat,
             detection_sigma: sig_ntr,
@@ -1919,6 +1926,140 @@ mod tests {
             "H2/He transit amplitude ({} ppm) must strongly exceed high-mu N2 ({} ppm)",
             res_h2.transit_amplitude_ppm,
             res_n2.transit_amplitude_ppm
+        );
+    }
+
+    #[test]
+    fn test_co2_background_includes_bg_vmr_in_co2_opacity() {
+        // For BackgroundGas::Co2 with sum_trace < 0.999, total CO2 VMR is
+        // vmrs[CO2] + bg_vmr = 1.0 - sum_{j != CO2} vmrs[j], which is strictly
+        // invariant to how CO2 is partitioned between trace log10_co2 and bulk
+        // filler bg_vmr — matching compute_mean_molecular_weight.
+        let req_trace_zero = ExoplanetSpecRequest {
+            preset: ExoplanetPreset::Trappist1e,
+            instrument: JwstInstrument::NirspecPrism,
+            background_gas: Some(BackgroundGas::Co2),
+            log10_co2: Some(-13.0),
+            ..Default::default()
+        };
+        let req_default_trace = ExoplanetSpecRequest {
+            preset: ExoplanetPreset::Trappist1e,
+            instrument: JwstInstrument::NirspecPrism,
+            background_gas: Some(BackgroundGas::Co2),
+            ..Default::default()
+        };
+        let req_high_trace = ExoplanetSpecRequest {
+            preset: ExoplanetPreset::Trappist1e,
+            instrument: JwstInstrument::NirspecPrism,
+            background_gas: Some(BackgroundGas::Co2),
+            log10_co2: Some(-0.50),
+            ..Default::default()
+        };
+
+        let res_zero = analyze_exoplanet_spectrum(&req_trace_zero);
+        let res_def = analyze_exoplanet_spectrum(&req_default_trace);
+        let res_high = analyze_exoplanet_spectrum(&req_high_trace);
+
+        let co2_idx = GasSpecies::CO2 as usize;
+
+        for (label, other) in [("default", &res_def), ("high_trace", &res_high)] {
+            assert!(
+                (res_zero.mean_mol_weight_amu - other.mean_mol_weight_amu).abs() < 1.0e-9,
+                "MMW must be invariant to CO2 trace/bulk partition ({}): {} vs {}",
+                label,
+                res_zero.mean_mol_weight_amu,
+                other.mean_mol_weight_amu
+            );
+            for (p0, p1) in res_zero.spectrum.iter().zip(other.spectrum.iter()) {
+                assert!(
+                    (p0.transit_depth_ppm - p1.transit_depth_ppm).abs() < 1.0e-9,
+                    "Transit depth at {} um must be invariant to CO2 trace/bulk partition ({}): {} vs {}",
+                    p0.wavelength_um,
+                    label,
+                    p0.transit_depth_ppm,
+                    p1.transit_depth_ppm
+                );
+            }
+            assert!(
+                (res_zero.species_breakdown[co2_idx].peak_feature_ppm
+                    - other.species_breakdown[co2_idx].peak_feature_ppm)
+                    .abs()
+                    < 1.0e-9,
+                "CO2 peak_feature_ppm must be invariant ({}): {} vs {}",
+                label,
+                res_zero.species_breakdown[co2_idx].peak_feature_ppm,
+                other.species_breakdown[co2_idx].peak_feature_ppm
+            );
+            assert!(
+                (res_zero.species_breakdown[co2_idx].log10_vmr
+                    - other.species_breakdown[co2_idx].log10_vmr)
+                    .abs()
+                    < 1.0e-9,
+                "CO2 reported log10_vmr must be invariant to trace/bulk partition ({}): {} vs {}",
+                label,
+                res_zero.species_breakdown[co2_idx].log10_vmr,
+                other.species_breakdown[co2_idx].log10_vmr
+            );
+        }
+
+        // Reported CO2 log10_vmr must reflect effective total (trace + bulk) CO2 VMR (~1.0),
+        // not trace-only -13.0.
+        assert!(
+            res_zero.species_breakdown[co2_idx].log10_vmr > -0.1
+                && res_zero.species_breakdown[co2_idx].log10_vmr <= 0.0,
+            "CO2-dominated atmosphere must report effective total log10_vmr near 0, got {}",
+            res_zero.species_breakdown[co2_idx].log10_vmr
+        );
+
+        // Bulk CO2 must produce strong 4.3 um absorption even when trace log10_co2 = -13.
+        let depth_at = |res: &ExoplanetSpecResult, target_um: f64| -> f64 {
+            res.spectrum
+                .iter()
+                .min_by(|a, b| {
+                    (a.wavelength_um - target_um)
+                        .abs()
+                        .total_cmp(&(b.wavelength_um - target_um).abs())
+                })
+                .unwrap()
+                .transit_depth_ppm
+        };
+        assert!(
+            depth_at(&res_zero, 4.30) > depth_at(&res_zero, 3.75) + 10.0,
+            "CO2-dominated atmosphere must show strong 4.3 um band ({} ppm vs {} ppm at 3.75 um)",
+            depth_at(&res_zero, 4.30),
+            depth_at(&res_zero, 3.75)
+        );
+        assert!(
+            res_zero.species_breakdown[co2_idx].peak_feature_ppm > 10.0,
+            "Bulk CO2 peak_feature_ppm ({}) must be > 10 ppm",
+            res_zero.species_breakdown[co2_idx].peak_feature_ppm
+        );
+        assert!(
+            res_zero.species_breakdown[co2_idx].detection_sigma_1tr > 0.0,
+            "Bulk CO2 detection_sigma_1tr must be positive"
+        );
+
+        // Control: non-CO2 background must NOT add bg_vmr to CO2 opacity.
+        let req_n2_no_co2 = ExoplanetSpecRequest {
+            preset: ExoplanetPreset::Trappist1e,
+            instrument: JwstInstrument::NirspecPrism,
+            background_gas: Some(BackgroundGas::N2),
+            log10_co2: Some(-13.0),
+            ..Default::default()
+        };
+        let res_n2 = analyze_exoplanet_spectrum(&req_n2_no_co2);
+        assert_eq!(
+            res_n2.species_breakdown[co2_idx].peak_feature_ppm, 0.0,
+            "N2 background with log10_co2=-13 must have zero CO2 opacity"
+        );
+        assert_eq!(
+            res_n2.species_breakdown[co2_idx].detection_sigma_1tr, 0.0,
+            "N2 background with log10_co2=-13 must have zero CO2 detection sigma"
+        );
+        assert!(
+            (res_n2.species_breakdown[co2_idx].log10_vmr - (-13.0)).abs() < 1.0e-9,
+            "N2 background with log10_co2=-13 must report trace log10_vmr = -13.0, got {}",
+            res_n2.species_breakdown[co2_idx].log10_vmr
         );
     }
 
