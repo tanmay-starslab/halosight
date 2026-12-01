@@ -6280,6 +6280,96 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn ppxf_toolkit_run_endpoint_recovers_kinematics_and_rejects_bad_preset() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        // 1. Valid noiseless fit via POST /api/toolkits/ppxf/run
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/ppxf/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset": "star_forming_spiral",
+                            "true_v_kms": 95.0,
+                            "true_sigma_kms": 165.0,
+                            "true_h3": 0.04,
+                            "true_h4": -0.02,
+                            "snr": 0.0,
+                            "degree": 2,
+                            "mdegree": 2,
+                            "fit_gas": true,
+                            "velscale_kms": 65.0
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let j: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(j["converged"].as_bool().unwrap());
+        let v = j["stellar"]["v_kms"].as_f64().unwrap();
+        let sig = j["stellar"]["sigma_kms"].as_f64().unwrap();
+        assert!((v - 95.0).abs() < 1.0, "expected V ~ 95, got {v}");
+        assert!((sig - 165.0).abs() < 1.0, "expected sigma ~ 165, got {sig}");
+        assert!(j["run_ppxf_py"]
+            .as_str()
+            .unwrap()
+            .contains("from ppxf.ppxf import ppxf"));
+        assert!(j["bibtex"]
+            .as_str()
+            .unwrap()
+            .contains("Cappellari2023MNRAS.526.3273C"));
+        assert_eq!(j["emission_lines"].as_array().unwrap().len(), 6);
+
+        // 2. Invalid preset returns 400 BAD_REQUEST
+        let resp_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/ppxf/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "preset": "nonexistent_galaxy_preset" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Dual-Engine bridge status endpoint returns 200 OK with metadata
+        let resp_status = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/ppxf/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_status.status(), StatusCode::OK);
+        let sj: serde_json::Value = serde_json::from_slice(
+            &resp_status.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(sj["external_code"].as_str().unwrap(), "ppxf");
+        assert_eq!(sj["install_cmd"].as_str().unwrap(), "pip install ppxf");
+        assert!(sj["native_engine"].as_str().unwrap().contains("Rust"));
+    }
+
+    #[tokio::test]
     async fn test_sed_fitter_run_and_presets_axum() {
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-sed");
         let app = build_router(state);

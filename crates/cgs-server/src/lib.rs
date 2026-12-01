@@ -1048,6 +1048,12 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/pyneb/run",
             post(pyneb_toolkit_api::pyneb_toolkit_run_handler),
         )
+        // Scientific Toolkits
+        .route("/api/toolkits/ppxf/run", post(ppxf_toolkit_run_handler))
+        .route(
+            "/api/toolkits/ppxf/status",
+            get(ppxf_toolkit_status_handler),
+        )
         // External Astronomy Toolkits: yt / Trident / SALSA Multi-Code Studio
         .route(
             "/api/toolkits/trident-yt/status",
@@ -1196,6 +1202,43 @@ async fn auth_token_middleware(
         ),
     )
         .into_response()
+}
+
+/// `GET /api/toolkits/ppxf/status` — Dual-Engine bridge status reporting the native Rust
+/// VarPro-LM engine and whether the optional local Python `ppxf` package is installed.
+pub async fn ppxf_toolkit_status_handler() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match tokio::task::spawn_blocking(cgs_core::ppxf_toolkit::detect_external_ppxf).await {
+        Ok(status) => (axum::http::StatusCode::OK, axum::Json(status)).into_response(),
+        Err(join_err) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({
+                "error": format!("pPXF status probe failed: {join_err}")
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/toolkits/ppxf/run` — Run pPXF full-spectrum stellar kinematics & gas fitting
+/// (Cappellari 2017, 2023) on a preset or custom galaxy spectrum.
+pub async fn ppxf_toolkit_run_handler(
+    axum::Json(req): axum::Json<cgs_core::ppxf_toolkit::PpxfFitRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match tokio::task::spawn_blocking(move || cgs_core::ppxf_toolkit::run_ppxf_fit(&req)).await {
+        Ok(Ok(result)) => (axum::http::StatusCode::OK, axum::Json(result)).into_response(),
+        Ok(Err(msg)) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(join_err) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("pPXF task failed: {join_err}") })),
+        )
+            .into_response(),
+    }
 }
 
 /// Build the complete Axum router with REST API, binary volume streaming, HF cache proxy,

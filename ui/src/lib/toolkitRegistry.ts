@@ -210,7 +210,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     installCmd: 'pip install ppxf',
     canonicalDeckFilename: 'ppxf_fit.py',
     supportsPopout: true,
-    deepLinkLabId: 'galactic-dynamics',
+    deepLinkLabId: 'ppxf',
     keywords: ['kinematics', 'losvd', 'dispersion', 'ifu', 'muse', 'stellar', 'emission'],
   },
   {
