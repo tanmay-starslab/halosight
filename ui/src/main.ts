@@ -948,6 +948,7 @@ function bootstrap(): void {
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
   let openMockSps = (): void => {};
+  let openProspectorToolkit = (_opts?: { popout?: boolean; preset?: string | null }): void => {};
   let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
@@ -1393,6 +1394,12 @@ function bootstrap(): void {
     'mockSps',
     () => import('./components/MockSpsModal'),
     (m) => new m.MockSpsModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const prospectorToolkitModal = createLazyModal(
+    'prospectorToolkit',
+    () => import('./components/ProspectorToolkitModal'),
+    (m) => new m.ProspectorToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const substructureLabModal = createLazyModal(
@@ -2338,6 +2345,10 @@ function bootstrap(): void {
         return true;
       case 'mock-sps':
         openMockSps();
+        return true;
+      case 'prospector':
+      case 'prospector-toolkit':
+        openProspectorToolkit({ preset: presetId ?? null });
         return true;
       case 'lensing':
       case 'lensing-phase-space':
@@ -3465,6 +3476,10 @@ function bootstrap(): void {
     void mockSpsModal.open();
   };
 
+  openProspectorToolkit = (opts?: { popout?: boolean; preset?: string | null }) => {
+    void prospectorToolkitModal.open(opts);
+  };
+
   openProtoDisk = () => {
     void protoDiskModal.open();
   };
@@ -4430,6 +4445,7 @@ function bootstrap(): void {
     onOpenPdrAstrochem: () => openPdrAstrochem(),
     onOpenGalacticDynamics: () => openGalacticDynamics(),
     onOpenMockSps: () => openMockSps(),
+    onOpenProspectorToolkit: () => openProspectorToolkit(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenScaleLadder: () => openScaleLadder(),
     onOpenMergerHistory: () => openMergerHistory(),
@@ -5688,9 +5704,18 @@ function bootstrap(): void {
     if (dlPalette) {
       applyPaletteFromParam(dlPalette);
     }
+    const dlToolkit = (deepParams.get('toolkit') ?? '').trim().toLowerCase();
     const dlLab = (deepParams.get('lab') ?? '').trim();
     const dlPreset = deepParams.get('preset')?.trim() ?? null;
-    if (dlLab && !deepLinkedWorkflow) {
+    if (dlToolkit && !deepLinkedWorkflow) {
+      requestAnimationFrame(() => {
+        if (dlToolkit === 'prospector' || dlToolkit === 'prospector-toolkit') {
+          openProspectorToolkit({ popout: true, preset: dlPreset });
+        } else {
+          openLabByDeepLinkId(dlToolkit, dlPreset);
+        }
+      });
+    } else if (dlLab && !deepLinkedWorkflow) {
       requestAnimationFrame(() => {
         openLabByDeepLinkId(dlLab, dlPreset);
       });

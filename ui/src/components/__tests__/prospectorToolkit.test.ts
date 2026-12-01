@@ -1,0 +1,66 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import { PROSPECTOR_PRESETS, formatParamLabelHtml } from '../ProspectorToolkitModal';
+
+const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
+
+describe('ProspectorToolkitModal (Dual-Engine SED Studio)', () => {
+  it('exposes the four calibrated galaxy presets with valid physical bounds', () => {
+    const keys = Object.keys(PROSPECTOR_PRESETS);
+    assert.deepEqual(keys, [
+      'star_forming_disk',
+      'quiescent_elliptical',
+      'dusty_agn_host',
+      'jwst_highz_burst',
+    ]);
+
+    for (const [id, preset] of Object.entries(PROSPECTOR_PRESETS)) {
+      assert.ok(preset.label.length > 0, `preset ${id} must have a label`);
+      assert.ok((preset.redshift ?? 0) > 0, `preset ${id} must have positive redshift`);
+      assert.ok((preset.log_mass ?? 0) >= 8.0 && (preset.log_mass ?? 0) <= 12.5);
+      assert.equal(preset.logsfr_ratios?.length, 4, `preset ${id} must define 4 continuity SFH ratios`);
+    }
+    assert.ok((PROSPECTOR_PRESETS.jwst_highz_burst.redshift ?? 0) > 5.0);
+    assert.ok((PROSPECTOR_PRESETS.dusty_agn_host.fagn ?? 0) > 0.2);
+    assert.equal(PROSPECTOR_PRESETS.quiescent_elliptical.add_neb_emission, false);
+  });
+
+  it('formats parameter labels as clean HTML math and escapes unknown names', () => {
+    assert.ok(formatParamLabelHtml('log_mass').includes('log<sub>10</sub>'));
+    assert.ok(formatParamLabelHtml('dust2').includes('&tau;<sub>V</sub>'));
+    assert.ok(formatParamLabelHtml('fagn').includes('f<sub>AGN</sub>'));
+    const escaped = formatParamLabelHtml('<script>alert(1)</script>');
+    assert.ok(!escaped.includes('<script>'));
+    assert.ok(escaped.includes('&lt;script&gt;'));
+  });
+
+  it('obeys WCAG 2.2 AA and UI invariant rules (no middle dots, no raw LaTeX in canvas, proper ARIA)', () => {
+    const code = readSrc('components/ProspectorToolkitModal.ts');
+    assert.ok(!code.includes('\u00b7'), 'must not contain middle dot U+00B7');
+    assert.ok(!code.includes('\u2022'), 'must not contain bullet U+2022');
+    assert.ok(code.includes("setAttribute('role', 'dialog')"));
+    assert.ok(code.includes("setAttribute('aria-modal', 'true')"));
+    assert.ok(code.includes('role="tablist"'));
+    assert.ok(code.includes('aria-live="polite"'));
+    assert.ok(code.includes('/api/toolkits/prospector/run'));
+    assert.ok(code.includes('/api/toolkits/prospector/bridge'));
+    assert.ok(code.includes("url.searchParams.set('toolkit', 'prospector')"));
+    // Verify no raw $...$ LaTeX in fillText calls
+    const fillTextMatches = code.match(/fillText\([^)]*\)/g) ?? [];
+    assert.ok(fillTextMatches.length > 0);
+    for (const call of fillTextMatches) {
+      assert.ok(!/\$[^$]+\$/.test(call), `raw LaTeX found in canvas fillText: ${call}`);
+    }
+  });
+
+  it('is registered in LabsHubModal and ModalManager in main.ts with ?toolkit=prospector deep link', () => {
+    const hub = readSrc('components/LabsHubModal.ts');
+    const main = readSrc('main.ts');
+    assert.ok(hub.includes("'onOpenProspectorToolkit'"));
+    assert.ok(hub.includes("id: 'prospector-toolkit'"));
+    assert.ok(main.includes("'prospectorToolkit'"));
+    assert.ok(main.includes("dlToolkit === 'prospector'"));
+  });
+});

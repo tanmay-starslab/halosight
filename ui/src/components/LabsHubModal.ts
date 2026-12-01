@@ -57,6 +57,7 @@ export type LabHubActionKey =
   | 'onOpenPdrAstrochem'
   | 'onOpenGalacticDynamics'
   | 'onOpenMockSps'
+  | 'onOpenProspectorToolkit'
   | 'onOpenTimeSeries'
   | 'onOpenScaleLadder'
   | 'onOpenMergerHistory'
@@ -331,6 +332,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'jwst-prism',
     keywords: ['sps', 'sed', 'stellar population', 'dust', 'attenuation'],
+  },
+  {
+    id: 'prospector-toolkit',
+    actionKey: 'onOpenProspectorToolkit',
+    title: 'Prospector SED Studio',
+    description: 'Dual-engine FSPS SED modeling, continuity SFH, and dynesty script export.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['prospector', 'fsps', 'sed', 'sfh', 'dynesty', 'kriek', 'agn'],
   },
   {
     id: 'time-series',
