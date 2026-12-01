@@ -942,6 +942,7 @@ function bootstrap(): void {
   let performRedo = (): void => {};
   let openIfuViewer = (_initialPath?: string): void => {};
   let openMorphEnv = (): void => {};
+  let openGalfitToolkit = (_presetId?: string, _fullWindow?: boolean): void => {};
   let openMultiMessenger = (): void => {};
   let openShocksCavities = (): void => {};
   let openTimeSeries = (): void => {};
@@ -2413,6 +2414,11 @@ function bootstrap(): void {
       case 'outflows':
         openOutflowsLab();
         return true;
+      case 'galfit':
+      case 'galfit-toolkit':
+      case 'statmorph':
+        openGalfitToolkit(presetId ?? undefined, false);
+        return true;
       case 'adaptive-lod':
       case 'svo':
         openAdaptiveLod();
@@ -2895,6 +2901,18 @@ function bootstrap(): void {
     () => import('./components/MorphEnvModal'),
     (m) =>
       new m.MorphEnvModal({
+        onNotify: (msg, sub) => {
+          showToast(msg, sub);
+        },
+      }),
+    lazyModalBase,
+  );
+
+  const galfitToolkitModal = createLazyModal(
+    'galfitToolkit',
+    () => import('./components/GalfitToolkitModal'),
+    (m) =>
+      new m.GalfitToolkitModal({
         onNotify: (msg, sub) => {
           showToast(msg, sub);
         },
@@ -3562,6 +3580,10 @@ function bootstrap(): void {
 
   openMorphEnv = () => {
     void morphEnvModal.open();
+  };
+
+  openGalfitToolkit = (presetId?: string, fullWindow = false) => {
+    void galfitToolkitModal.open(presetId, fullWindow);
   };
 
   openMultiMessenger = () => {
@@ -4678,6 +4700,7 @@ function bootstrap(): void {
     onOpenScaleLadder: () => openScaleLadder(),
     onOpenMergerHistory: () => openMergerHistory(),
     onOpenMorphEnv: () => openMorphEnv(),
+    onOpenGalfitToolkit: () => openGalfitToolkit(),
     onOpenMhdTopology: () => openMhdTopology(),
     onOpenDustPolarization: () => openDustPolarization(),
     onOpenSkirtToolkit: () => openSkirtToolkit(),

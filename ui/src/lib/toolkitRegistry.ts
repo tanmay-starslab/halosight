@@ -166,7 +166,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     installCmd: 'brew install galfit',
     canonicalDeckFilename: 'galfit.feedme',
     supportsPopout: true,
-    deepLinkLabId: 'morph-env',
+    deepLinkLabId: 'galfit',
     keywords: ['sersic', 'morphology', 'fits', 'bulge', 'disk', '2d', 'surface brightness'],
   },
   {
