@@ -1,5 +1,6 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
+import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 
@@ -172,6 +173,7 @@ export interface TridentYtEngineStatus {
 export interface TridentYtToolkitModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
+  onPopOut?: () => void;
 }
 
 type ActiveTab = 'preview' | 'yt_script' | 'salsa_script' | 'bibtex';
@@ -618,6 +620,10 @@ export class TridentYtToolkitModal {
   private loading = false;
   private errorMsg: string | null = null;
   private popoutMode = false;
+  private runAbortController: AbortController | null = null;
+  private runRequestGen = 0;
+  private statusAbortController: AbortController | null = null;
+  private statusRequestGen = 0;
   private unsubscribeTheme: (() => void) | null = null;
   private readonly onKeyDown: (ev: KeyboardEvent) => void;
 
@@ -670,6 +676,8 @@ export class TridentYtToolkitModal {
   }
 
   public close(opts?: { silent?: boolean }): void {
+    this.abortPendingRequests();
+    this.loading = false;
     if (!this.isOpen()) return;
     if (!opts?.silent) uisfx.play('popover-close');
     this.el.classList.remove('open');
@@ -677,6 +685,8 @@ export class TridentYtToolkitModal {
   }
 
   public dispose(): void {
+    this.abortPendingRequests();
+    this.loading = false;
     this.unsubscribeTheme?.();
     this.unsubscribeTheme = null;
     if (typeof window !== 'undefined') {
@@ -684,14 +694,43 @@ export class TridentYtToolkitModal {
     }
   }
 
+  private abortPendingRequests(): void {
+    this.runRequestGen += 1;
+    if (this.runAbortController) {
+      this.runAbortController.abort();
+      this.runAbortController = null;
+    }
+    this.statusRequestGen += 1;
+    if (this.statusAbortController) {
+      this.statusAbortController.abort();
+      this.statusAbortController = null;
+    }
+  }
+
   private async fetchEngineStatus(): Promise<void> {
+    if (this.statusAbortController) {
+      this.statusAbortController.abort();
+    }
+    const controller = new AbortController();
+    this.statusAbortController = controller;
+    const reqGen = ++this.statusRequestGen;
+
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/trident-yt/status`);
+      const resp = await fetch(`${API_BASE}/api/toolkits/trident-yt/status`, {
+        signal: controller.signal,
+      });
+      if (reqGen !== this.statusRequestGen || !this.isOpen()) return;
       if (!resp.ok) return;
-      this.engineStatus = (await resp.json()) as TridentYtEngineStatus;
+      const status = (await resp.json()) as TridentYtEngineStatus;
+      if (reqGen !== this.statusRequestGen || !this.isOpen()) return;
+      this.engineStatus = status;
       this.updateEngineBadge();
     } catch {
-      // Optional probe; native Rust engine remains primary
+      // Optional probe or aborted request; native Rust engine remains primary
+    } finally {
+      if (this.statusAbortController === controller) {
+        this.statusAbortController = null;
+      }
     }
   }
 
@@ -712,6 +751,13 @@ export class TridentYtToolkitModal {
   }
 
   private async runToolkit(): Promise<void> {
+    if (this.runAbortController) {
+      this.runAbortController.abort();
+    }
+    const controller = new AbortController();
+    this.runAbortController = controller;
+    const reqGen = ++this.runRequestGen;
+
     this.loading = true;
     this.errorMsg = null;
     this.renderPanel();
@@ -721,18 +767,34 @@ export class TridentYtToolkitModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.req),
+        signal: controller.signal,
       });
       const data = await resp.json();
+      if (reqGen !== this.runRequestGen || !this.isOpen()) return;
       if (!resp.ok) {
         this.errorMsg = typeof data?.error === 'string' ? data.error : `HTTP ${resp.status}`;
       } else {
         this.result = data as TridentYtResultPayload;
       }
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        reqGen !== this.runRequestGen ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return;
+      }
       this.errorMsg = err instanceof Error ? err.message : 'Network error';
     } finally {
-      this.loading = false;
-      this.renderPanel();
+      if (this.runAbortController === controller) {
+        this.runAbortController = null;
+      }
+      if (reqGen === this.runRequestGen) {
+        this.loading = false;
+        if (this.isOpen()) {
+          this.renderPanel();
+        }
+      }
     }
   }
 
@@ -783,9 +845,11 @@ export class TridentYtToolkitModal {
       this.close();
     });
     this.el.querySelector('[data-act="popout"]')?.addEventListener('click', () => {
-      const url = new URL(window.location.href);
-      url.searchParams.set('toolkit', 'trident-yt');
-      window.open(url.toString(), '_blank', 'noopener');
+      if (this.opts.onPopOut) {
+        this.opts.onPopOut();
+      } else {
+        workspaceRouter.popOutToolkit('trident');
+      }
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
@@ -1175,7 +1239,7 @@ export class TridentYtToolkitModal {
     const padL = 46;
     const padR = 16;
     const padT = 14;
-    const padB = 28;
+    const padB = 36;
     const pw = w - padL - padR;
     const ph = h - padT - padB;
 
@@ -1241,9 +1305,9 @@ export class TridentYtToolkitModal {
     ctx.fillText('0.0', padL - 6, yOf(0.0) + 4);
     ctx.textAlign = 'center';
     for (const v of [-400, -200, 0, 200, 400]) {
-      ctx.fillText(`${v}`, xOf(v), h - 8);
+      ctx.fillText(`${v}`, xOf(v), padT + ph + 13);
     }
-    ctx.fillText('Velocity (km/s)', padL + pw * 0.5, h - 18);
+    ctx.fillText('Velocity (km/s)', padL + pw * 0.5, h - 6);
   }
 
   private drawRayCanvas(

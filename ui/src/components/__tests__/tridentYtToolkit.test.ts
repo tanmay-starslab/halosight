@@ -9,6 +9,8 @@ import {
   defaultTridentYtRequest,
 } from '../TridentYtToolkitModal';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
+import { getToolkitById, normalizeToolkitId } from '../../lib/toolkitRegistry';
+import { parseToolkitFromSearch } from '../../state/workspaceRouter';
 
 const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -70,14 +72,28 @@ describe('TridentYtToolkitModal configuration, registration, and UI invariants',
     assert.match(modalSrc, /\/api\/toolkits\/trident-yt\/run/);
   });
 
-  it('is registered in LabsHubModal and main.ts with pop-out deep-link support', () => {
+  it('is registered in LabsHubModal, toolkitRegistry, and main.ts with pop-out parity', () => {
     const entry = LABS_HUB_CATALOG.find((e) => e.id === 'trident-yt');
     assert.ok(entry, 'trident-yt entry missing from LABS_HUB_CATALOG');
     assert.equal(entry.actionKey, 'onOpenTridentYtToolkit');
 
+    const toolkitSpec = getToolkitById('trident');
+    assert.ok(toolkitSpec, 'trident entry missing from toolkitRegistry');
+    assert.equal(toolkitSpec.deepLinkLabId, 'trident-yt');
+    assert.equal(normalizeToolkitId('trident-yt'), 'trident');
+    assert.equal(parseToolkitFromSearch('?toolkit=trident-yt'), 'trident');
+
     const mainSrc = src('main.ts');
     assert.match(mainSrc, /createLazyModal\(\s*'tridentYtToolkit'/);
-    assert.match(mainSrc, /dlToolkit === 'trident-yt'/);
+    assert.match(mainSrc, /onPopOut:\s*\(\)\s*=>\s*popOutToolkit\('trident'\)/);
+    assert.doesNotMatch(mainSrc, /dlToolkit === 'trident-yt'/);
     assert.match(mainSrc, /onOpenTridentYtToolkit:/);
+
+    const modalSrc = src('components/TridentYtToolkitModal.ts');
+    assert.match(modalSrc, /new AbortController\(\)/);
+    assert.match(modalSrc, /runRequestGen/);
+    assert.match(modalSrc, /statusRequestGen/);
+    assert.match(modalSrc, /abortPendingRequests\(\)/);
+    assert.match(modalSrc, /workspaceRouter\.popOutToolkit\('trident'\)/);
   });
 });

@@ -1356,7 +1356,11 @@ function bootstrap(): void {
   const tridentYtToolkitModal = createLazyModal(
     'tridentYtToolkit',
     () => import('./components/TridentYtToolkitModal'),
-    (m) => new m.TridentYtToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    (m) =>
+      new m.TridentYtToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('trident'),
+      }),
     lazyModalBase,
   );
   const voigtLabModal = createLazyModal(
@@ -5909,12 +5913,7 @@ function bootstrap(): void {
     }
     const dlLab = (deepParams.get('lab') ?? '').trim();
     const dlPreset = deepParams.get('preset')?.trim() ?? null;
-    const dlToolkit = (deepParams.get('toolkit') ?? '').trim().toLowerCase();
-    if (dlToolkit === 'trident-yt' || dlToolkit === 'trident-yt-toolkit') {
-      requestAnimationFrame(() => {
-        openTridentYtToolkit({ popout: true });
-      });
-    } else if (dlLab && !deepLinkedWorkflow) {
+    if (dlLab && !deepLinkedWorkflow && !initialToolkit) {
       requestAnimationFrame(() => {
         openLabByDeepLinkId(dlLab, dlPreset);
       });

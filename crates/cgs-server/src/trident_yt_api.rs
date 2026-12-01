@@ -12,7 +12,15 @@ use axum::{
 };
 use cgs_core::trident_yt_toolkit::{run_trident_yt_toolkit, TridentYtRequest, TridentYtResult};
 use serde::{Deserialize, Serialize};
-use std::process::Command;
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+static STATUS_CACHE: OnceLock<tokio::sync::Mutex<Option<(Instant, TridentYtEngineStatus)>>> =
+    OnceLock::new();
 
 /// Dual-Engine availability report for the yt / Trident / SALSA toolkit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,8 +46,47 @@ struct PyProbeOutput {
     salsa: Option<String>,
 }
 
-/// Safely probe local Python environment for optional `yt`, `trident`, and `salsa` packages.
-pub fn detect_local_engine_status() -> TridentYtEngineStatus {
+fn fallback_native_only_status() -> TridentYtEngineStatus {
+    TridentYtEngineStatus {
+        native_engine: "cgs-core::trident_yt_toolkit (Rust)".to_string(),
+        native_available: true,
+        python_executable: None,
+        yt_available: false,
+        yt_version: None,
+        trident_available: false,
+        trident_version: None,
+        salsa_available: false,
+        salsa_version: None,
+        external_bridge_ready: false,
+        install_command: "pip install yt trident salsa".to_string(),
+    }
+}
+
+async fn probe_python_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<PyProbeOutput> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice::<PyProbeOutput>(&output.stdout).ok()
+}
+
+/// Safely probe local Python environment for optional `yt`, `trident`, and `salsa` packages
+/// with a strict subprocess timeout so hung interpreters cannot exhaust Tokio threads.
+pub async fn detect_local_engine_status_async() -> TridentYtEngineStatus {
     const PROBE_CODE: &str = r#"import importlib.metadata as md, importlib.util as iu, json, sys
 def pkg_ver(name):
     if iu.find_spec(name) is None:
@@ -50,12 +97,7 @@ def pkg_ver(name):
         return "installed"
 print(json.dumps({"python": sys.executable, "yt": pkg_ver("yt"), "trident": pkg_ver("trident"), "salsa": pkg_ver("salsa")}))"#;
 
-    let probe = Command::new("python3")
-        .args(["-I", "-c", PROBE_CODE])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| serde_json::from_slice::<PyProbeOutput>(&o.stdout).ok());
+    let probe = probe_python_with_timeout("python3", &["-I", "-c", PROBE_CODE], PROBE_TIMEOUT).await;
 
     match probe {
         Some(p) => {
@@ -76,32 +118,22 @@ print(json.dumps({"python": sys.executable, "yt": pkg_ver("yt"), "trident": pkg_
                 install_command: "pip install yt trident salsa".to_string(),
             }
         }
-        None => TridentYtEngineStatus {
-            native_engine: "cgs-core::trident_yt_toolkit (Rust)".to_string(),
-            native_available: true,
-            python_executable: None,
-            yt_available: false,
-            yt_version: None,
-            trident_available: false,
-            trident_version: None,
-            salsa_available: false,
-            salsa_version: None,
-            external_bridge_ready: false,
-            install_command: "pip install yt trident salsa".to_string(),
-        },
+        None => fallback_native_only_status(),
     }
 }
 
 /// `GET /api/toolkits/trident-yt/status`
 pub async fn trident_yt_status_handler() -> Response {
-    match tokio::task::spawn_blocking(detect_local_engine_status).await {
-        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Engine probe failed: {e}") })),
-        )
-            .into_response(),
+    let cache = STATUS_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = cache.lock().await;
+    if let Some((cached_at, ref status)) = *guard {
+        if cached_at.elapsed() < STATUS_CACHE_TTL {
+            return (StatusCode::OK, Json(status.clone())).into_response();
+        }
     }
+    let status = detect_local_engine_status_async().await;
+    *guard = Some((Instant::now(), status.clone()));
+    (StatusCode::OK, Json(status)).into_response()
 }
 
 /// `POST /api/toolkits/trident-yt/run`
@@ -197,7 +229,7 @@ mod tests {
         assert!(val["run_salsa_catalog_py"]
             .as_str()
             .unwrap()
-            .contains("salsa.AbsorberExtractor"));
+            .contains("salsa.SPICEAbsorberExtractor"));
         assert!(val["bibtex"].as_str().unwrap().contains("Hummels2017"));
 
         // Invalid coordinate bounds should return 400 BAD_REQUEST
@@ -248,5 +280,21 @@ mod tests {
             .contains("trident"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn status_probe_enforces_subprocess_timeout_without_hanging() {
+        let start = std::time::Instant::now();
+        let res = super::probe_python_with_timeout(
+            "python3",
+            &["-I", "-c", "import time; time.sleep(10)"],
+            std::time::Duration::from_millis(120),
+        )
+        .await;
+        assert!(res.is_none(), "hung subprocess should time out and return None");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "probe timeout should bound execution promptly"
+        );
     }
 }

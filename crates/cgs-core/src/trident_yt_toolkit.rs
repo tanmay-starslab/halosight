@@ -947,12 +947,26 @@ pub fn generate_yt_trident_script(req: &TridentYtRequest) -> String {
         None => String::new(),
     };
 
-    let sg_init = match &inst.trident_preset {
-        Some(preset) => format!("sg = trident.SpectrumGenerator(\"{preset}\")"),
-        None => format!(
-            "sg = trident.SpectrumGenerator(\n    lambda_min={:.2},\n    lambda_max={:.2},\n    dlambda={:.5},\n)",
-            inst.lambda_min_angstrom, inst.lambda_max_angstrom, inst.dlambda_angstrom
+    let (sg_init, lsf_apply_stmt) = match &inst.trident_preset {
+        Some(preset) => (
+            format!("sg = trident.SpectrumGenerator(\"{preset}\")"),
+            "sg.apply_lsf()".to_string(),
         ),
+        None => {
+            let lambda_mid = 0.5 * (inst.lambda_min_angstrom + inst.lambda_max_angstrom);
+            let dlambda_fwhm = lambda_mid * (inst.lsf_fwhm_kms / 299_792.458);
+            let width_bins = (dlambda_fwhm / inst.dlambda_angstrom).round().max(1.0) as usize;
+            (
+                format!(
+                    "sg = trident.SpectrumGenerator(\n    lambda_min={:.2},\n    lambda_max={:.2},\n    dlambda={:.5},\n)",
+                    inst.lambda_min_angstrom, inst.lambda_max_angstrom, inst.dlambda_angstrom
+                ),
+                format!(
+                    "# Custom instrument LSF: Gaussian kernel width in spectral bins (FWHM={:.1} km/s at {:.1} A, dlambda={:.5} A)\nsg.apply_lsf(function=\"gaussian\", width={})",
+                    inst.lsf_fwhm_kms, lambda_mid, inst.dlambda_angstrom, width_bins
+                ),
+            )
+        }
     };
 
     let secondary_plot_block = match req.plot.plot_type {
@@ -1014,7 +1028,7 @@ ray = trident.make_simple_ray(
 # 4. Synthesize mock absorption spectrum with instrument LSF & noise
 {sg_init}
 sg.make_spectrum(ray, lines=LINES)
-sg.apply_lsf()
+{lsf_apply_stmt}
 sg.add_gaussian_noise({snr:.1})
 sg.save_spectrum("trident_spectrum.h5")
 sg.save_spectrum("trident_spectrum.txt")
@@ -1054,6 +1068,7 @@ print("Saved trident_ray.h5, trident_spectrum.h5, and yt diagnostic plots.")
         e1 = req.ray_end[1],
         e2 = req.ray_end[2],
         sg_init = sg_init,
+        lsf_apply_stmt = lsf_apply_stmt,
         plot_axis = plot_axis,
         plot_field = plot_field,
         width = req.plot.width_kpc,
@@ -1083,6 +1098,11 @@ pub fn generate_salsa_catalog_script(req: &TridentYtRequest) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     let method = sanitize_py_string(&req.salsa.absorber_method);
+    let extractor_cls = if req.salsa.absorber_method == "simple" {
+        "salsa.SimpleAbsorberExtractor"
+    } else {
+        "salsa.SPICEAbsorberExtractor"
+    };
 
     format!(
         r#"#!/usr/bin/env python3
@@ -1149,14 +1169,13 @@ for idx, (b_kpc, phi) in enumerate(zip(impact_params, angles)):
     )
 
     for ion in IONS:
-        extractor = salsa.AbsorberExtractor(
+        extractor = {extractor_cls}(
             ds,
             ray_file,
             ion_name=ion,
-            method="{method}",
-            min_col_dens=MIN_LOG_N,
+            absorber_min=MIN_LOG_N,
         )
-        df_ion = extractor.get_absorbers()
+        df_ion = extractor.get_current_absorbers()
         if df_ion is not None and len(df_ion) > 0:
             df_ion["ray_index"] = idx
             df_ion["impact_param_kpc"] = b_kpc
@@ -1176,6 +1195,7 @@ else:
         b_min = req.salsa.min_impact_kpc,
         b_max = req.salsa.max_impact_kpc,
         method = method,
+        extractor_cls = extractor_cls,
         min_log_n = req.salsa.min_log_n,
         snap_path = snap_path,
         ions_py = ions_py,
@@ -1190,13 +1210,69 @@ fn voigt_h(a: f64, u: f64) -> f64 {
     if a < 1e-6 {
         return gauss;
     }
-    let lorentz = (a / PI) / (u * u + a * a);
+    let lorentz = (a / PI.sqrt()) / (u * u + a * a);
     // Asymptotic wing + core blend accurate to ~1% for CGM absorption lines.
     if u.abs() < 3.5 {
         gauss + a * (1.0 / (PI.sqrt() * (1.0 + u * u))) * (1.0 - gauss * 0.5)
     } else {
         gauss + lorentz
     }
+}
+
+/// Build `n_samples + 1` monotonically increasing cell edges over `[0.0, ray_length_kpc]`,
+/// concentrated smoothly around `s_anchor` with characteristic halo scale `halo_scale_kpc`.
+fn build_ray_edges(
+    ray_length_kpc: f64,
+    s_anchor: f64,
+    halo_scale_kpc: f64,
+    n_samples: usize,
+) -> Vec<f64> {
+    let mut edges = Vec::with_capacity(n_samples + 1);
+    let anchor = s_anchor.clamp(0.0, ray_length_kpc);
+    let scale = (0.6 * halo_scale_kpc).max(20.0);
+
+    let stretch = |len: f64, frac: f64| -> f64 {
+        if len <= 0.0 {
+            return 0.0;
+        }
+        let alpha = (len / scale).max(1e-3).asinh().clamp(1e-3, 6.0);
+        len * (alpha * frac).sinh() / alpha.sinh()
+    };
+
+    if anchor <= 1e-6 {
+        for i in 0..=n_samples {
+            let u = (i as f64) / (n_samples as f64);
+            edges.push(stretch(ray_length_kpc, u));
+        }
+    } else if (ray_length_kpc - anchor) <= 1e-6 {
+        for i in 0..=n_samples {
+            let u = ((n_samples - i) as f64) / (n_samples as f64);
+            edges.push(ray_length_kpc - stretch(ray_length_kpc, u));
+        }
+    } else {
+        let frac_left = (anchor / ray_length_kpc).clamp(0.0, 1.0);
+        let n_left = ((frac_left * (n_samples as f64)).round() as usize).clamp(1, n_samples - 1);
+        let n_right = n_samples - n_left;
+        let left_len = anchor;
+        let right_len = ray_length_kpc - anchor;
+
+        for i in 0..n_left {
+            let u = ((n_left - i) as f64) / (n_left as f64);
+            edges.push(anchor - stretch(left_len, u));
+        }
+        edges.push(anchor);
+        for j in 1..=n_right {
+            let u = (j as f64) / (n_right as f64);
+            edges.push(anchor + stretch(right_len, u));
+        }
+    }
+    if let Some(first) = edges.first_mut() {
+        *first = 0.0;
+    }
+    if let Some(last) = edges.last_mut() {
+        *last = ray_length_kpc;
+    }
+    edges
 }
 
 /// Execute the full yt / Trident / SALSA multi-code preview and script generation pipeline.
@@ -1211,22 +1287,53 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
         req.ions.clone()
     };
 
+    // Derive physical sightline length, direction, and halo-centered offset from the normalized
+    // box coordinates and the simulation's physical box scale at redshift z.
     let dx = req.ray_end[0] - req.ray_start[0];
     let dy = req.ray_end[1] - req.ray_start[1];
     let dz = req.ray_end[2] - req.ray_start[2];
     let ray_length_code = (dx * dx + dy * dy + dz * dz).sqrt();
-    let ray_length_kpc = (2.2 * req.r200_kpc).max(160.0);
+    let dir = [
+        dx / ray_length_code,
+        dy / ray_length_code,
+        dz / ray_length_code,
+    ];
+    let box_kpc = (meta.default_box_mpc * 1000.0) / (1.0 + req.redshift);
+    let ray_length_kpc = ray_length_code * box_kpc;
+
+    // Closest approach along the ray to the halo center at [0.5, 0.5, 0.5] in box coordinates.
+    let p0_kpc = [
+        (req.ray_start[0] - 0.5) * box_kpc,
+        (req.ray_start[1] - 0.5) * box_kpc,
+        (req.ray_start[2] - 0.5) * box_kpc,
+    ];
+    let s_closest = -(p0_kpc[0] * dir[0] + p0_kpc[1] * dir[1] + p0_kpc[2] * dir[2]);
+    let l_min_kpc = -s_closest;
+    let l_max_kpc = ray_length_kpc - s_closest;
+
+    // Polar orientation (|dir_z|) modulates biconical outflow kinematics & CGM enrichment;
+    // azimuth angle (atan2(dir_y, dir_x)) breaks rotational degeneracy in cloud placement.
+    let polar_factor = dir[2].abs();
+    let az_rad = dir[1].atan2(dir[0]);
     let b_kpc = req.impact_param_kpc;
     let b_over_r200 = b_kpc / req.r200_kpc.max(1.0);
 
-    // Deterministic seed from sim code + coordinates + impact parameter.
+    // Deterministic seed from sim code + full 3D ray geometry + impact parameter.
+    let geom_hash = ((req.ray_start[0] * 1e5) as u64)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ ((req.ray_start[1] * 1e5) as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ ((req.ray_start[2] * 1e5) as u64).wrapping_mul(0x94d0_49bb_1331_11eb)
+        ^ ((req.ray_end[0] * 1e5) as u64).wrapping_mul(0x517c_c1b7_2722_0a95)
+        ^ ((req.ray_end[1] * 1e5) as u64).wrapping_mul(0x2545_f491_4f6c_dd1d)
+        ^ ((req.ray_end[2] * 1e5) as u64).wrapping_mul(0xd6e8_feb8_6659_fd93);
     let seed = (req.salsa.seed)
         ^ ((req.sim_code as u64).wrapping_mul(0x517c_c1b7_2722_0a95))
         ^ ((b_kpc * 100.0) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        ^ (((req.ray_start[0] + req.ray_end[1]) * 10_000.0) as u64);
+        ^ geom_hash;
     let mut rng = XorShift64::new(seed);
 
-    // Generate 3..5 deterministic multi-phase CGM cloud structures along the ray.
+    // Generate 3..5 deterministic multi-phase CGM cloud structures within the halo CGM zone
+    // intersected by this physical sightline segment [l_min_kpc, l_max_kpc].
     let n_clouds = (3 + (rng.next_u64() % 3)) as usize;
     struct Cloud {
         l_center_kpc: f64,
@@ -1237,10 +1344,13 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
         delta_z_dex: f64,
     }
     let v_vir_kms = 165.0 * 10f64.powf((req.log_m200_msun - 12.0) / 3.0);
+    let halo_span_kpc = (1.6 * req.r200_kpc).min(0.5 * ray_length_kpc.max(40.0));
     let mut clouds = Vec::with_capacity(n_clouds);
     for c in 0..n_clouds {
         let frac = ((c as f64) + 0.5) / (n_clouds as f64) - 0.5;
-        let l_center = frac * ray_length_kpc * 0.55 + rng.next_gaussian() * 18.0;
+        let l_center = frac * 2.0 * halo_span_kpc
+            + (az_rad.sin() * 14.0)
+            + rng.next_gaussian() * 18.0;
         let sigma_l = (6.0 + rng.next_f64() * 14.0) / meta.clumping_factor.sqrt();
         // Cool clouds are denser and more common at smaller impact parameters.
         let cool_bias = (-b_over_r200 * 1.4).exp();
@@ -1255,22 +1365,28 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
         } else {
             0.45 + rng.next_f64() * 0.45
         };
-        let v_cloud_kms = rng.next_gaussian() * (0.48 * v_vir_kms);
-        let delta_z_dex = 0.15 + rng.next_f64() * 0.35;
-        clouds.push(Cloud {
-            l_center_kpc: l_center,
-            sigma_l_kpc: sigma_l,
-            delta_log_n,
-            log_t_cloud,
-            v_cloud_kms,
-            delta_z_dex,
-        });
+        // Polar sightlines probe faster biconical outflows; equatorial sightlines probe gentler rotation.
+        let v_scale = (0.42 + 0.28 * polar_factor) * v_vir_kms;
+        let v_cloud_kms = rng.next_gaussian() * v_scale
+            + polar_factor * 0.25 * v_vir_kms * l_center.signum();
+        let delta_z_dex = 0.15 + 0.18 * polar_factor + rng.next_f64() * 0.35;
+        // Only keep clouds that overlap the actual physical ray segment [l_min_kpc, l_max_kpc].
+        if l_center + 3.0 * sigma_l >= l_min_kpc && l_center - 3.0 * sigma_l <= l_max_kpc {
+            clouds.push(Cloud {
+                l_center_kpc: l_center,
+                sigma_l_kpc: sigma_l,
+                delta_log_n,
+                log_t_cloud,
+                v_cloud_kms,
+                delta_z_dex,
+            });
+        }
     }
 
-    // Sample 128 cells along the light ray.
+    // Sample 128 cells along the physical sightline [0, ray_length_kpc], stretched around closest approach.
     let n_samples = 128usize;
-    let dl_kpc = ray_length_kpc / (n_samples as f64);
-    let dl_cm = dl_kpc * 3.085677581e21;
+    let edges = build_ray_edges(ray_length_kpc, s_closest, req.r200_kpc, n_samples);
+    let mut cell_dl_cm = Vec::with_capacity(n_samples);
     let primary_ion_data = lookup_ion(&ions[0]);
 
     let mut ray_samples = Vec::with_capacity(n_samples);
@@ -1278,16 +1394,23 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
     let z_boost = 1.5 * (1.0 + req.redshift).log10();
 
     for i in 0..n_samples {
-        let l_kpc = -0.5 * ray_length_kpc + (i as f64 + 0.5) * dl_kpc;
+        let s_mid = 0.5 * (edges[i] + edges[i + 1]);
+        let dl_kpc = (edges[i + 1] - edges[i]).max(1e-6);
+        cell_dl_cm.push(dl_kpc * 3.085677581e21);
+        let l_kpc = s_mid - s_closest;
         let r_kpc = (b_kpc * b_kpc + l_kpc * l_kpc).sqrt().max(2.0);
         let x = r_kpc / req.r200_kpc;
 
-        // Smooth beta-profile hot halo baseline
-        let mut log_nh = -3.45 + mass_boost + z_boost - 1.35 * (1.0 + (x / 0.18).powi(2)).log10();
-        let mut log_t = meta.hot_corona_temp_dex + 0.55 * (req.log_m200_msun - 12.0)
-            - 0.28 * (1.0 + x).log10();
-        let mut log_z = meta.cgm_metallicity_dex - 0.55 * x.min(1.8);
-        let mut v_los = 0.25 * v_vir_kms * (l_kpc / req.r200_kpc).tanh();
+        // Smooth beta-profile hot halo baseline transitioning to diffuse IGM beyond ~3 R200
+        let mut log_nh = (-3.45 + mass_boost + z_boost
+            - 1.35 * (1.0 + (x / 0.18).powi(2)).log10())
+            .max(-6.8 + z_boost);
+        let mut log_t = (meta.hot_corona_temp_dex + 0.55 * (req.log_m200_msun - 12.0)
+            - 0.28 * (1.0 + x).log10())
+            .max(4.0);
+        let mut log_z = meta.cgm_metallicity_dex + 0.15 * polar_factor - 0.55 * x.min(2.2);
+        let mut v_los = (0.20 + 0.25 * polar_factor) * v_vir_kms * (l_kpc / req.r200_kpc).tanh()
+            + 0.08 * v_vir_kms * az_rad.cos() * (-0.5 * (x / 1.5).powi(2)).exp();
 
         // Superimpose multi-phase CGM clouds
         let mut max_w = 0.0f64;
@@ -1355,7 +1478,7 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
         let mut v_weight_sum = 0.0f64;
         let mut cell_cols = Vec::with_capacity(n_samples);
 
-        for s in &ray_samples {
+        for (sample_idx, s) in ray_samples.iter().enumerate() {
             let ion_f = line.max_ion_frac
                 * (-0.5 * ((s.log_t_k - line.log_t_peak) / line.sigma_log_t).powi(2)).exp();
             let z_lin = if line.ion == "H I" {
@@ -1364,7 +1487,7 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
                 10f64.powf(s.log_z_zsun)
             };
             let n_ion = 10f64.powf(s.log_nh_cm3) * 10f64.powf(line.solar_abund_dex) * z_lin * ion_f;
-            let d_col = n_ion * dl_cm;
+            let d_col = n_ion * cell_dl_cm[sample_idx];
             cell_cols.push(d_col);
             total_col += d_col;
             v_weight_sum += d_col * s.v_los_kms;
@@ -1833,12 +1956,86 @@ mod tests {
                 assert!(res.run_yt_trident_py.contains("trident.make_simple_ray("));
                 assert!(res.run_yt_trident_py.contains("trident.SpectrumGenerator"));
                 assert!(res.run_yt_trident_py.contains("ProjectionPlot"));
-                assert!(res.run_salsa_catalog_py.contains("salsa.AbsorberExtractor"));
+                assert!(res.run_salsa_catalog_py.contains("salsa.SPICEAbsorberExtractor"));
+                assert!(res.run_salsa_catalog_py.contains("absorber_min=MIN_LOG_N"));
+                assert!(res.run_salsa_catalog_py.contains("get_current_absorbers()"));
+                if inst.spec().trident_preset.is_some() {
+                    assert!(res.run_yt_trident_py.contains("sg.apply_lsf()"));
+                } else {
+                    assert!(res
+                        .run_yt_trident_py
+                        .contains("sg.apply_lsf(function=\"gaussian\", width="));
+                    assert!(!res.run_yt_trident_py.contains("sg.apply_lsf()"));
+                }
                 assert!(res.bibtex.contains("Turk2011"));
                 assert!(res.bibtex.contains("Hummels2017"));
                 assert!(res.bibtex.contains("Boyd2020"));
             }
         }
+    }
+
+    #[test]
+    fn salsa_script_selects_concrete_extractor_for_simple_and_spice() {
+        let mut req_spice = TridentYtRequest::default();
+        req_spice.salsa.absorber_method = "spice".to_string();
+        let spice_py = generate_salsa_catalog_script(&req_spice);
+        assert!(spice_py.contains("salsa.SPICEAbsorberExtractor("));
+        assert!(spice_py.contains("absorber_min=MIN_LOG_N"));
+        assert!(spice_py.contains("extractor.get_current_absorbers()"));
+        assert!(!spice_py.contains("salsa.AbsorberExtractor("));
+        assert!(!spice_py.contains("min_col_dens="));
+
+        let mut req_simple = TridentYtRequest::default();
+        req_simple.salsa.absorber_method = "simple".to_string();
+        let simple_py = generate_salsa_catalog_script(&req_simple);
+        assert!(simple_py.contains("salsa.SimpleAbsorberExtractor("));
+        assert!(simple_py.contains("absorber_min=MIN_LOG_N"));
+        assert!(simple_py.contains("extractor.get_current_absorbers()"));
+    }
+
+    #[test]
+    fn preview_geometry_scales_with_ray_endpoints_and_box_scale() {
+        let full = TridentYtRequest {
+            ray_start: [0.1, 0.56, 0.5],
+            ray_end: [0.9, 0.56, 0.5],
+            ..TridentYtRequest::default()
+        };
+        let half = TridentYtRequest {
+            ray_start: [0.3, 0.56, 0.5],
+            ray_end: [0.7, 0.56, 0.5],
+            ..TridentYtRequest::default()
+        };
+        let off_halo = TridentYtRequest {
+            ray_start: [0.05, 0.56, 0.5],
+            ray_end: [0.25, 0.56, 0.5],
+            ..TridentYtRequest::default()
+        };
+
+        let res_full = run_trident_yt_toolkit(&full).expect("full ray should succeed");
+        let res_half = run_trident_yt_toolkit(&half).expect("half ray should succeed");
+        let res_off = run_trident_yt_toolkit(&off_halo).expect("off-halo ray should succeed");
+
+        let expected_box_kpc = (full.sim_code.meta().default_box_mpc * 1000.0) / (1.0 + full.redshift);
+        assert!((res_full.ray_length_kpc - 0.8 * expected_box_kpc).abs() < 1e-3);
+        assert!((res_half.ray_length_kpc - 0.5 * res_full.ray_length_kpc).abs() < 1e-3);
+        // Off-halo ray stays far from halo center [0.5, 0.5, 0.5], yielding lower H I column density
+        assert!(
+            res_off.ion_summaries[0].log_n_cm2 < res_full.ion_summaries[0].log_n_cm2,
+            "Off-halo sightline should have lower column density than halo-crossing sightline"
+        );
+    }
+
+    #[test]
+    fn voigt_h_asymptotic_wing_matches_analytic_a_over_sqrt_pi_u2() {
+        let a = 1e-2;
+        let u = 10.0;
+        let expected = a / (PI.sqrt() * u * u);
+        let got = voigt_h(a, u);
+        let rel_err = (got - expected).abs() / expected;
+        assert!(
+            rel_err < 1e-3,
+            "voigt_h({a}, {u}) = {got}, expected ~{expected} (rel_err={rel_err})"
+        );
     }
 
     #[test]
