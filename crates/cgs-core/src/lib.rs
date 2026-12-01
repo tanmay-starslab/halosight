@@ -88,6 +88,7 @@ pub mod radio;
 pub mod raycast;
 pub mod regions;
 pub mod reionization;
+pub mod rockstar_toolkit;
 pub mod roi;
 pub mod sed_fitter;
 pub mod selection;
