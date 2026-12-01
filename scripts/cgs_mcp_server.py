@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Zero-dependency Python 3 stdio JSON-RPC 2.0 MCP bridge for Cosmic Gas Studio.
+"""Zero-dependency Python 3 stdio JSON-RPC 2.0 MCP bridge for HaloSight.
 
 Bridges external MCP clients (Orca, Claude Code, Codex, Antigravity) to a running
-Cosmic Gas Studio server (`CGS_URL`, default `http://127.0.0.1:8790`) via:
+HaloSight server (`CGS_URL`, default `http://127.0.0.1:8790`) via:
   - `GET /api/ai/tools`    -> MCP `tools/list`
   - `POST /api/ai/execute` -> MCP `tools/call`
+  - Built-in policy-gated bridge tools (`halosight_*`) for agent workflows,
+    CAMELS, observational archives, and dual-engine toolkits.
 
 Environment variables:
-  - `CGS_URL`               Base URL of the CGS server (default: http://127.0.0.1:8790)
-  - `CGS_AUTH_TOKEN`        Optional Bearer token if the CGS server requires auth
+  - `CGS_URL`               Base URL of the HaloSight server (default: http://127.0.0.1:8790)
+  - `CGS_AUTH_TOKEN`        Optional Bearer token if the HaloSight server requires auth
   - `CGS_TOOL_POLICY`       Execution policy: ask | auto_readonly | full_auto (default: auto_readonly)
   - `CGS_TIMEOUT_S`         HTTP request timeout in seconds (default: 60)
   - `CGS_USER_TOOLS_MODULE` Opt-in dotted Python module path(s) (comma-separated) exporting
@@ -21,6 +23,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -30,10 +33,128 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
-SERVER_NAME = "cosmic-gas-studio-mcp"
+SERVER_NAME = "halosight-mcp"
 SERVER_VERSION = "0.1.0"
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024  # 8 MiB cap on HTTP response reads
+_TOOLKIT_SLUG_RE = re.compile(r"^[a-z0-9_-]+$")
+
+# Built-in policy-gated MCP bridge tools mapped directly to HaloSight REST routes.
+BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
+    "halosight_agent_plan_and_run": {
+        "name": "halosight_agent_plan_and_run",
+        "description": "Plan and execute a multi-step scientific workflow via POST /api/ai/agent/plan-and-run.",
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string", "description": "Scientific analysis goal to plan and execute."},
+                "tool_allowlist": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional allowlist of AI tool names the agent may invoke.",
+                },
+                "max_steps": {"type": "integer", "description": "Maximum number of planned steps."},
+                "confirmed_tool": {
+                    "type": "string",
+                    "description": "Optional canonical tool name explicitly confirmed for the next gated step.",
+                },
+            },
+            "required": ["goal"],
+        },
+    },
+    "halosight_camels_analyze": {
+        "name": "halosight_camels_analyze",
+        "description": "Run a CAMELS cosmological suite analysis via POST /api/camels/analyze.",
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "suite": {"type": "string", "description": "CAMELS suite identifier (e.g., IllustrisTNG, SIMBA)."},
+                "set": {"type": "string", "description": "CAMELS parameter set (e.g., 1P, LH, CV)."},
+                "payload": {
+                    "type": "object",
+                    "description": "Optional full JSON payload forwarded to /api/camels/analyze.",
+                },
+            },
+        },
+    },
+    "halosight_obs_archive_catalog": {
+        "name": "halosight_obs_archive_catalog",
+        "description": "List curated observational spectrum archive targets via GET /api/obs-archive/catalog.",
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    "halosight_obs_archive_fetch": {
+        "name": "halosight_obs_archive_fetch",
+        "description": "Fetch an observational spectrum from allowlisted archives via POST /api/obs-archive/fetch.",
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "target_id": {"type": "string", "description": "Curated observational archive target ID."},
+                "url": {"type": "string", "description": "Allowlisted MAST/ESO/KOA/SDSS spectrum URL."},
+            },
+        },
+    },
+    "halosight_toolkit_status": {
+        "name": "halosight_toolkit_status",
+        "description": "Check dual-engine toolkit availability via GET /api/toolkits/{toolkit_id}/status.",
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "toolkit_id": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9_-]+$",
+                    "description": "Toolkit slug (e.g., cloudy, rebound, colossus, cigale, xspec).",
+                },
+            },
+            "required": ["toolkit_id"],
+        },
+    },
+    "halosight_toolkit_run": {
+        "name": "halosight_toolkit_run",
+        "description": "Run a dual-engine astrophysics toolkit via POST /api/toolkits/{toolkit_id}/run.",
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "toolkit_id": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9_-]+$",
+                    "description": "Toolkit slug (e.g., cloudy, rebound, colossus, cigale, xspec).",
+                },
+                "payload": {
+                    "type": "object",
+                    "description": "JSON request payload forwarded to the toolkit endpoint.",
+                },
+            },
+            "required": ["toolkit_id"],
+        },
+    },
+}
+
+BRIDGE_TOOL_NAMES = frozenset(BRIDGE_TOOL_SPECS.keys())
+
+
+def validate_toolkit_id(toolkit_id: Any) -> str:
+    """Validate that `toolkit_id` is a safe slug (`[a-z0-9_-]+`) to prevent path traversal."""
+    if not isinstance(toolkit_id, str) or not _TOOLKIT_SLUG_RE.fullmatch(toolkit_id):
+        raise ValueError(f"Invalid toolkit_id {toolkit_id!r}: must match ^[a-z0-9_-]+$")
+    return toolkit_id
 
 # Fallback allowlist matching `EXECUTABLE_TOOLS` in crates/cgs-server/src/ai_workspace.rs
 # when talking to a server manifest that omits the `executable` boolean field.
@@ -142,7 +263,7 @@ def default_http_request(
             body = {"error": raw or str(err)}
         return int(err.code), body if isinstance(body, dict) else {"error": str(body)}
     except urllib.error.URLError as err:
-        raise RuntimeError(f"Unable to reach Cosmic Gas Studio at {url}: {err.reason}") from err
+        raise RuntimeError(f"Unable to reach HaloSight at {url}: {err.reason}") from err
 
 
 def _is_executable_tool(spec: Dict[str, Any]) -> bool:
@@ -201,11 +322,11 @@ def _load_opt_in_user_tools(module_spec: str) -> Any:
     _ensure_sdk_importable()
     from cgs_client.tools import load_user_tools_module
 
-    return load_user_tools_module(cleaned, reserved_names=EXECUTABLE_TOOL_NAMES)
+    return load_user_tools_module(cleaned, reserved_names=EXECUTABLE_TOOL_NAMES | BRIDGE_TOOL_NAMES)
 
 
 class CgsMcpServer:
-    """Stateless JSON-RPC 2.0 MCP server delegating to a live CGS HTTP backend."""
+    """Stateless JSON-RPC 2.0 MCP server delegating to a live HaloSight HTTP backend."""
 
     def __init__(
         self,
@@ -233,8 +354,9 @@ class CgsMcpServer:
         self._backend_tool_names: Optional[Set[str]] = None
 
         if user_tools_registry is not None:
+            reserved = EXECUTABLE_TOOL_NAMES | BRIDGE_TOOL_NAMES
             for spec in user_tools_registry.list_tools():
-                if spec.name in EXECUTABLE_TOOL_NAMES:
+                if spec.name in reserved:
                     raise ValueError(
                         f"User tool '{spec.name}' cannot shadow a built-in HaloSight server tool."
                     )
@@ -332,12 +454,19 @@ class CgsMcpServer:
             except Exception as exc:  # noqa: BLE001
                 return self._err(req_id, JSONRPC_INTERNAL_ERROR, str(exc))
             if status >= 400:
+                err_msg = body.get("error") if isinstance(body, dict) else None
                 return self._err(
                     req_id,
                     JSONRPC_INTERNAL_ERROR,
-                    str(body.get("error") or f"CGS /api/ai/tools returned HTTP {status}"),
+                    str(err_msg or f"HaloSight /api/ai/tools returned HTTP {status}"),
                 )
-            raw_tools = body.get("tools", [])
+            raw_tools = body.get("tools", []) if isinstance(body, dict) else None
+            if not isinstance(raw_tools, list):
+                return self._err(
+                    req_id,
+                    JSONRPC_INTERNAL_ERROR,
+                    "Malformed /api/ai/tools response: 'tools' must be a list",
+                )
             mcp_tools: List[Dict[str, Any]] = [
                 _convert_manifest_tool(t, self.policy)
                 for t in raw_tools
@@ -345,6 +474,10 @@ class CgsMcpServer:
             ]
             server_names = {t["name"] for t in mcp_tools}
             self._backend_tool_names = server_names
+            for bridge_name, bridge_spec in BRIDGE_TOOL_SPECS.items():
+                if bridge_name not in server_names:
+                    mcp_tools.append(_convert_manifest_tool(bridge_spec, self.policy))
+                    server_names.add(bridge_name)
             if self.user_tools is not None:
                 for user_spec in self.user_tools.list_tools():
                     if user_spec.name not in server_names:
@@ -371,10 +504,24 @@ class CgsMcpServer:
                         "tools/call 'confirmed' argument must be a boolean",
                     )
                 confirmed = arg_confirmed
+            elif "confirmed" in params:
+                if not isinstance(params["confirmed"], bool):
+                    return self._err(
+                        req_id,
+                        JSONRPC_INVALID_PARAMS,
+                        "tools/call 'confirmed' parameter must be a boolean",
+                    )
+                confirmed = params["confirmed"]
             else:
-                confirmed = bool(params.get("confirmed", False))
+                confirmed = False
 
             tool_name_clean = tool_name.strip()
+
+            # Policy-gated built-in HaloSight REST bridge tools
+            bridge_spec = BRIDGE_TOOL_SPECS.get(tool_name_clean)
+            if bridge_spec is not None:
+                return self._call_bridge_tool(req_id, tool_name_clean, bridge_spec, clean_arguments, confirmed)
+
             user_spec = None
             if self.user_tools is not None and self.user_tools.has(tool_name_clean):
                 if tool_name_clean not in self._resolve_backend_tool_names():
@@ -472,6 +619,122 @@ class CgsMcpServer:
 
         return self._err(req_id, JSONRPC_METHOD_NOT_FOUND, f"Unsupported method: {method}")
 
+    def _call_bridge_tool(
+        self,
+        req_id: Any,
+        tool_name: str,
+        bridge_spec: Dict[str, Any],
+        arguments: Dict[str, Any],
+        confirmed: bool,
+    ) -> Dict[str, Any]:
+        """Dispatch a policy-gated built-in `halosight_*` MCP bridge tool."""
+        if _tool_needs_confirmation(bridge_spec, self.policy) and not confirmed:
+            blocked_body: Dict[str, Any] = {
+                "ok": False,
+                "tool": tool_name,
+                "source": "halosight_mcp_bridge",
+                "requires_confirmation": True,
+                "policy": self.policy,
+                "error": (
+                    f"Confirmation required to execute '{tool_name}' "
+                    f"under policy '{self.policy}'. Re-run with confirmed=true."
+                ),
+            }
+            return self._ok(
+                req_id,
+                {
+                    "content": [{"type": "text", "text": json.dumps(blocked_body, indent=2, sort_keys=False)}],
+                    "isError": True,
+                    "structuredContent": blocked_body,
+                },
+            )
+
+        http_method = "GET"
+        path = ""
+        payload: Optional[Dict[str, Any]] = None
+
+        if tool_name == "halosight_agent_plan_and_run":
+            goal = arguments.get("goal")
+            if not isinstance(goal, str) or not goal.strip():
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, "halosight_agent_plan_and_run requires non-empty 'goal'")
+            http_method = "POST"
+            path = "/api/ai/agent/plan-and-run"
+            payload = {
+                k: v
+                for k, v in arguments.items()
+                if k not in ("policy", "tool_policy", "confirmed")
+            }
+            payload["goal"] = goal.strip()
+            payload["tool_policy"] = self.policy
+            payload["confirmed"] = confirmed
+        elif tool_name == "halosight_camels_analyze":
+            http_method = "POST"
+            path = "/api/camels/analyze"
+            raw_payload = arguments.get("payload")
+            if raw_payload is not None:
+                if not isinstance(raw_payload, dict):
+                    return self._err(req_id, JSONRPC_INVALID_PARAMS, "halosight_camels_analyze 'payload' must be an object")
+                payload = dict(raw_payload)
+                for k, v in arguments.items():
+                    if k != "payload" and k not in payload:
+                        payload[k] = v
+            else:
+                payload = dict(arguments)
+        elif tool_name == "halosight_obs_archive_catalog":
+            http_method = "GET"
+            path = "/api/obs-archive/catalog"
+            payload = None
+        elif tool_name == "halosight_obs_archive_fetch":
+            http_method = "POST"
+            path = "/api/obs-archive/fetch"
+            payload = dict(arguments)
+        elif tool_name == "halosight_toolkit_status":
+            try:
+                slug = validate_toolkit_id(arguments.get("toolkit_id"))
+            except ValueError as exc:
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, str(exc))
+            http_method = "GET"
+            path = f"/api/toolkits/{slug}/status"
+            payload = None
+        elif tool_name == "halosight_toolkit_run":
+            try:
+                slug = validate_toolkit_id(arguments.get("toolkit_id"))
+            except ValueError as exc:
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, str(exc))
+            raw_payload = arguments.get("payload")
+            if raw_payload is None:
+                payload = {}
+            elif isinstance(raw_payload, dict):
+                payload = dict(raw_payload)
+            else:
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, "halosight_toolkit_run 'payload' must be an object")
+            http_method = "POST"
+            path = f"/api/toolkits/{slug}/run"
+        else:  # pragma: no cover
+            return self._err(req_id, JSONRPC_METHOD_NOT_FOUND, f"Unknown bridge tool: {tool_name}")
+
+        try:
+            status, body = self._http(
+                http_method,
+                f"{self.base_url}{path}",
+                payload,
+                self._headers(),
+                self.timeout_s,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return self._err(req_id, JSONRPC_INTERNAL_ERROR, str(exc))
+
+        is_error = status >= 400 or (isinstance(body, dict) and body.get("ok") is False)
+        text = json.dumps(body, indent=2, sort_keys=False)
+        return self._ok(
+            req_id,
+            {
+                "content": [{"type": "text", "text": text}],
+                "isError": bool(is_error),
+                "structuredContent": body,
+            },
+        )
+
     def run_stdio(self, stdin: Any = None, stdout: Any = None) -> int:
         """Read newline-delimited JSON-RPC 2.0 messages from stdin and write responses to stdout."""
         in_stream = stdin if stdin is not None else sys.stdin
@@ -487,7 +750,11 @@ class CgsMcpServer:
                 out_stream.write(json.dumps(resp) + "\n")
                 out_stream.flush()
                 continue
-            resp = self.handle_message(msg)
+            try:
+                resp = self.handle_message(msg)
+            except Exception as exc:  # noqa: BLE001
+                req_id = msg.get("id") if isinstance(msg, dict) else None
+                resp = self._err(req_id, JSONRPC_INTERNAL_ERROR, f"Internal MCP server error: {exc}")
             if resp is not None:
                 out_stream.write(json.dumps(resp) + "\n")
                 out_stream.flush()
