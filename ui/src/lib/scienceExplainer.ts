@@ -1,0 +1,280 @@
+/**
+ * Concise, publication-accurate 1-sentence physical intuition cards for core
+ * astrophysics observables and analysis tools, plus shared "Show Explanations"
+ * preference state for Explorer vs. Research modes.
+ */
+
+export type ExplainerCategory =
+  | 'ion'
+  | 'imaging'
+  | 'spectroscopy'
+  | 'cosmology'
+  | 'diagnostics'
+  | 'statistics';
+
+export interface ScienceExplainerCard {
+  readonly id: string;
+  readonly observable: string;
+  readonly category: ExplainerCategory;
+  readonly regime: string;
+  readonly intuition: string;
+  readonly aliases: readonly string[];
+}
+
+export const SCIENCE_EXPLAINER_CARDS: readonly ScienceExplainerCard[] = [
+  {
+    id: 'hi-1216',
+    observable: 'HI 1216',
+    category: 'ion',
+    regime: 'Cool neutral gas (10^4 K)',
+    intuition:
+      'Neutral hydrogen Lyman-alpha at 1215.67 A traces cool 10^4 K gas across galaxy halos and the intergalactic medium, saturating quickly when column density exceeds 10^14 cm^-2.',
+    aliases: ['hi', 'h i', 'hi 1215', 'hi 1216', 'lya', 'ly-a', 'lyman-alpha', 'lyman alpha', '1216', '1215.67'],
+  },
+  {
+    id: 'mgii-2796',
+    observable: 'MgII 2796',
+    category: 'ion',
+    regime: 'Cool metal clouds (10^4 K)',
+    intuition:
+      'Singly ionized magnesium at 2796.35 A pinpoints cool, metal-enriched clouds around 10^4 K that trace star-forming disks, galactic outflows, and accreting streams.',
+    aliases: ['mgii', 'mg ii', 'mgii 2796', 'mg ii 2796', '2796', '2796.35'],
+  },
+  {
+    id: 'civ-1548',
+    observable: 'CIV 1548',
+    category: 'ion',
+    regime: 'Warm-ionized halo (10^4.5 to 10^5 K)',
+    intuition:
+      'Triply ionized carbon at 1548.20 A probes warm 10^4.5 to 10^5 K halo gas where photoionizing radiation and turbulent mixing layers meet.',
+    aliases: ['civ', 'c iv', 'civ 1548', 'c iv 1548', '1548', '1548.20'],
+  },
+  {
+    id: 'ovi-1032',
+    observable: 'OVI 1032',
+    category: 'ion',
+    regime: 'Warm-hot cooling gas (3x10^5 K)',
+    intuition:
+      'Five-times ionized oxygen at 1031.93 A highlights warm-hot 3x10^5 K gas near the peak of radiative cooling between cool clouds and the hot galaxy halo.',
+    aliases: ['ovi', 'o vi', 'ovi 1032', 'o vi 1032', '1032', '1031.93'],
+  },
+  {
+    id: 'ovii-21.6',
+    observable: 'OVII 21.6',
+    category: 'ion',
+    regime: 'Hot virial corona (10^6 K)',
+    intuition:
+      'Helium-like oxygen at 21.60 A in soft X-rays traces the volume-filling 10^6 K virialized corona that holds most of a massive galaxy halo mass in hot gas.',
+    aliases: ['ovii', 'o vii', 'ovii 21.6', 'o vii 21.6', 'ovii 21.60', '21.6', '21.60'],
+  },
+  {
+    id: 'wcs-zscale',
+    observable: 'WCS / zscale',
+    category: 'imaging',
+    regime: '2D FITS imaging',
+    intuition:
+      'World Coordinate System headers map image pixels to sky coordinates (RA, Dec), while zscale clips extreme pixel values so faint galaxy halos and bright cores stay visible together.',
+    aliases: ['wcs', 'zscale', 'wcs / zscale', 'fits', 'fits wcs', 'sky coordinates'],
+  },
+  {
+    id: 'voigt-b-logn',
+    observable: 'Voigt b-parameter & log N',
+    category: 'spectroscopy',
+    regime: 'Absorption line fitting',
+    intuition:
+      'Column density log N counts how many absorbing atoms lie along the sightline, while the Doppler b-parameter measures how thermal motion and turbulence broaden the line.',
+    aliases: [
+      'voigt',
+      'voigt b-parameter & log n',
+      'voigt profile',
+      'b-parameter',
+      'log n',
+      'column density',
+      'doppler b',
+    ],
+  },
+  {
+    id: 'macquart-dm-z',
+    observable: 'Macquart DM-z',
+    category: 'cosmology',
+    regime: 'FRB dispersion cosmology',
+    intuition:
+      'The Macquart relation links a fast radio burst dispersion measure to its redshift, weighing all free electrons in intergalactic space and intervening galaxy halos.',
+    aliases: ['macquart', 'macquart dm-z', 'dm-z', 'frb', 'dispersion measure'],
+  },
+  {
+    id: 'bpt-diagram',
+    observable: 'BPT Diagram',
+    category: 'diagnostics',
+    regime: 'Nebular ionization',
+    intuition:
+      'The Baldwin-Phillips-Terlevich diagram compares optical emission-line ratios ([O III]/H-beta versus [N II]/H-alpha) to separate gas lit by young stars from gas ionized by an active black hole.',
+    aliases: ['bpt', 'bpt diagram', 'baldwin-phillips-terlevich', 'agn diagnostic', 'emission line ratio'],
+  },
+  {
+    id: 'bayesian-corner-plot',
+    observable: 'Bayesian Corner Plot',
+    category: 'statistics',
+    regime: 'Posterior inference',
+    intuition:
+      'A corner plot displays 1D marginalized posteriors and 2D parameter contours from MCMC sampling so you can read uncertainties and spot degeneracies like density versus metallicity.',
+    aliases: ['corner', 'corner plot', 'bayesian corner plot', 'bayesian', 'mcmc', 'posterior'],
+  },
+] as const;
+
+export const SPECTRA_INTUITION_CARD_IDS: readonly string[] = [
+  'hi-1216',
+  'mgii-2796',
+  'civ-1548',
+  'ovi-1032',
+  'ovii-21.6',
+  'voigt-b-logn',
+] as const;
+
+function normalizeKey(value: string): string {
+  return value.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function compactAlphaNum(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9.]+/g, '');
+}
+
+const CARD_BY_ID = new Map<string, ScienceExplainerCard>(
+  SCIENCE_EXPLAINER_CARDS.map((card) => [card.id, card]),
+);
+
+/**
+ * Look up a physical intuition card by id, observable title, or alias
+ * (for example, "OVI", "O VI 1032", "HI 1216", "voigt", or "bpt").
+ */
+export function getScienceExplainer(query: string | null | undefined): ScienceExplainerCard | null {
+  if (!query) return null;
+  const norm = normalizeKey(query);
+  if (!norm) return null;
+
+  const byId = CARD_BY_ID.get(norm);
+  if (byId) return byId;
+
+  const compact = compactAlphaNum(norm);
+  for (const card of SCIENCE_EXPLAINER_CARDS) {
+    if (normalizeKey(card.observable) === norm || compactAlphaNum(card.observable) === compact) {
+      return card;
+    }
+    for (const alias of card.aliases) {
+      if (normalizeKey(alias) === norm || compactAlphaNum(alias) === compact) {
+        return card;
+      }
+    }
+  }
+
+  // Handle ion IDs with wavelength suffixes such as "HI_1215" or "MgII_2803"
+  const leadingToken = norm.split(/[\s_/-]+/)[0];
+  if (leadingToken && leadingToken !== norm) {
+    for (const card of SCIENCE_EXPLAINER_CARDS) {
+      if (card.aliases.some((alias) => compactAlphaNum(alias) === compactAlphaNum(leadingToken))) {
+        return card;
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Resolve the most relevant intuition card for a spectra ion selection.
+ * Falls back to "Voigt b-parameter & log N" when the ion is outside the 5 flagship ions.
+ */
+export function getScienceExplainerForIon(ionId: string | null | undefined): ScienceExplainerCard {
+  const matched = getScienceExplainer(ionId);
+  if (matched) return matched;
+  return CARD_BY_ID.get('voigt-b-logn')!;
+}
+
+/**
+ * Return all physical intuition cards, optionally filtered by category.
+ */
+export function listScienceExplainers(category?: ExplainerCategory): readonly ScienceExplainerCard[] {
+  if (!category) return SCIENCE_EXPLAINER_CARDS;
+  return SCIENCE_EXPLAINER_CARDS.filter((card) => card.category === category);
+}
+
+export const SHOW_EXPLANATIONS_STORAGE_KEY = 'cgs.showExplanations';
+export const EXPLAINER_COLLAPSED_STORAGE_KEY = 'cgs.explainerStripCollapsed';
+
+type ShowExplanationsListener = (enabled: boolean) => void;
+const showExplanationsListeners = new Set<ShowExplanationsListener>();
+let showExplanationsMemoryFallback = false;
+
+export function readShowExplanationsPreference(): boolean {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(SHOW_EXPLANATIONS_STORAGE_KEY);
+      if (raw === '1' || raw === 'true') return true;
+      if (raw === '0' || raw === 'false') return false;
+    }
+  } catch {
+    // Ignore storage access errors in restricted contexts
+  }
+  return showExplanationsMemoryFallback;
+}
+
+export function writeShowExplanationsPreference(enabled: boolean): void {
+  const next = Boolean(enabled);
+  showExplanationsMemoryFallback = next;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(SHOW_EXPLANATIONS_STORAGE_KEY, next ? '1' : '0');
+    }
+  } catch {
+    // Ignore storage access errors in restricted contexts
+  }
+  for (const listener of showExplanationsListeners) {
+    listener(next);
+  }
+}
+
+export function toggleShowExplanationsPreference(): boolean {
+  const next = !readShowExplanationsPreference();
+  writeShowExplanationsPreference(next);
+  return next;
+}
+
+export function subscribeShowExplanations(listener: ShowExplanationsListener): () => void {
+  showExplanationsListeners.add(listener);
+  return () => {
+    showExplanationsListeners.delete(listener);
+  };
+}
+
+export function readExplainerCollapsed(scope: 'spectra' | 'labs-hub'): boolean {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      return localStorage.getItem(`${EXPLAINER_COLLAPSED_STORAGE_KEY}.${scope}`) === '1';
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return false;
+}
+
+export function writeExplainerCollapsed(scope: 'spectra' | 'labs-hub', collapsed: boolean): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(`${EXPLAINER_COLLAPSED_STORAGE_KEY}.${scope}`, collapsed ? '1' : '0');
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+/**
+ * Determine whether the Physical Intuition strip should be displayed.
+ * Displays automatically in Explorer mode, stays hidden in Research mode
+ * unless the user explicitly enables "Show Explanations".
+ */
+export function shouldDisplayPhysicalIntuition(
+  uiMode: 'explorer' | 'research',
+  showExplanationsOverride: boolean,
+): boolean {
+  return uiMode === 'explorer' || Boolean(showExplanationsOverride);
+}

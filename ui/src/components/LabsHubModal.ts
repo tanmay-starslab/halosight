@@ -1,4 +1,15 @@
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import {
+  SCIENCE_EXPLAINER_CARDS,
+  getScienceExplainer,
+  readExplainerCollapsed,
+  readShowExplanationsPreference,
+  shouldDisplayPhysicalIntuition,
+  subscribeShowExplanations,
+  toggleShowExplanationsPreference,
+  writeExplainerCollapsed,
+} from '../lib/scienceExplainer';
+import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg, type IconName } from './IconSprite';
@@ -92,9 +103,58 @@ export type LabHubActionKey =
   | 'onOpenPerfProfiler'
   | 'onToggleNotebookConsole'
   | 'onOpenAgentDashboard'
-  | 'onToggleLocalTerminal';
+  | 'onToggleLocalTerminal'
+  | 'onStartMissionBeginnerHalo'
+  | 'onStartMissionFitsGalaxy';
 
 export type LabsHubActions = Partial<Record<LabHubActionKey, () => void>>;
+
+export interface StarterMission {
+  readonly id: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly badge: string;
+  readonly actionKey: LabHubActionKey;
+  readonly fallbackActionKey?: LabHubActionKey;
+  readonly icon: IconName;
+}
+
+export const FIRST_60_SECONDS_MISSIONS: readonly StarterMission[] = [
+  {
+    id: 'mission-beginner-halo',
+    title: "Beginner: See a Galaxy's Invisible Halo",
+    summary: 'Open the 3D galaxy halo in Explorer mode with guided sightline intuition.',
+    badge: 'Beginner',
+    actionKey: 'onStartMissionBeginnerHalo',
+    fallbackActionKey: 'onOpenExplainer',
+    icon: 'explainer',
+  },
+  {
+    id: 'mission-observational-fits',
+    title: 'Observational: Measure a 2D FITS Galaxy',
+    summary: 'Inspect a 2D FITS galaxy with WCS coordinates, zscale stretch, and aperture tools.',
+    badge: 'Observational',
+    actionKey: 'onStartMissionFitsGalaxy',
+    fallbackActionKey: 'onOpenIfuViewer',
+    icon: 'ifu-cube',
+  },
+  {
+    id: 'mission-spectroscopy-voigt',
+    title: 'Spectroscopy: Fit a Quasar Absorption Line',
+    summary: 'Launch the Voigt and AOD lab to fit column density log N and Doppler b.',
+    badge: 'Spectroscopy',
+    actionKey: 'onOpenVoigtLab',
+    icon: 'explainer',
+  },
+  {
+    id: 'mission-simulation-compare',
+    title: 'Simulation: Compare TNG50 vs EAGLE vs SIMBA',
+    summary: 'Benchmark radial CGM column density profiles across cosmological simulations.',
+    badge: 'Simulation',
+    actionKey: 'onOpenMultiSimCompare',
+    icon: 'compare',
+  },
+] as const;
 
 export interface LabHubEntry {
   id: string;
@@ -768,7 +828,18 @@ export class LabsHubModal {
   private gridEl!: HTMLElement;
   private countBadgeEl!: HTMLElement;
   private emptyEl!: HTMLElement;
+  private missionsEl!: HTMLElement;
+  private intuitionStripEl!: HTMLElement;
+  private intuitionBodyEl!: HTMLElement;
+  private intuitionToggleBtn!: HTMLButtonElement;
+  private intuitionObservableEl!: HTMLElement;
+  private intuitionRegimeEl!: HTMLElement;
+  private intuitionTextEl!: HTMLElement;
+  private intuitionPillsEl!: HTMLElement;
+  private showExplanationsBtn!: HTMLButtonElement;
   private activeCategory: LabsHubCategoryId = 'all';
+  private activeIntuitionId: string = SCIENCE_EXPLAINER_CARDS[0].id;
+  private intuitionCollapsed = false;
   private searchQuery = '';
   private openState = false;
   private previouslyFocused: HTMLElement | null = null;
@@ -779,7 +850,16 @@ export class LabsHubModal {
     this.el.className = 'modal-backdrop labs-hub-backdrop';
     this.el.dataset.labsHubModal = 'true';
     this.keydownHandler = (e: KeyboardEvent) => this.handleKeydown(e);
+    this.intuitionCollapsed = readExplainerCollapsed('labs-hub');
     this.renderShell();
+    store.subscribe((state, changed) => {
+      if (changed.has('uiMode')) {
+        this.syncPhysicalIntuition(state.uiMode);
+      }
+    });
+    subscribeShowExplanations(() => {
+      this.syncPhysicalIntuition(store.get().uiMode);
+    });
   }
 
   getActions(): LabsHubActions {
@@ -813,6 +893,37 @@ export class LabsHubModal {
       `;
     }).join('');
 
+    const missionsHtml = FIRST_60_SECONDS_MISSIONS.map(
+      (mission) => `
+        <button
+          type="button"
+          class="labs-hub-mission-card"
+          data-mission-id="${escapeHtml(mission.id)}"
+          data-action-key="${escapeHtml(mission.actionKey)}"
+          ${mission.fallbackActionKey ? `data-fallback-action-key="${escapeHtml(mission.fallbackActionKey)}"` : ''}
+        >
+          <span class="labs-hub-mission-top">
+            <span class="labs-hub-mission-icon" aria-hidden="true">${iconSvg(mission.icon, 15)}</span>
+            <span class="labs-hub-mission-badge">${escapeHtml(mission.badge)}</span>
+          </span>
+          <span class="labs-hub-mission-title">${escapeHtml(mission.title)}</span>
+          <span class="labs-hub-mission-summary">${escapeHtml(mission.summary)}</span>
+        </button>
+      `,
+    ).join('');
+
+    const intuitionPillsHtml = SCIENCE_EXPLAINER_CARDS.map((card) => {
+      const isSelected = card.id === this.activeIntuitionId;
+      return `
+        <button
+          type="button"
+          class="physical-intuition-pill${isSelected ? ' active' : ''}"
+          data-intuition-id="${escapeHtml(card.id)}"
+          aria-pressed="${isSelected ? 'true' : 'false'}"
+        >${escapeHtml(card.observable)}</button>
+      `;
+    }).join('');
+
     this.el.innerHTML = `
       <div
         class="labs-hub-window"
@@ -841,6 +952,13 @@ export class LabsHubModal {
             </div>
             <button
               type="button"
+              class="labs-hub-explainer-toggle"
+              data-action="toggle-explanations"
+              aria-pressed="false"
+              title="Toggle Physical Intuition explanations in Research mode"
+            >Show Explanations</button>
+            <button
+              type="button"
               class="labs-hub-close-btn"
               data-action="close"
               aria-label="Close Labs Hub"
@@ -862,6 +980,46 @@ export class LabsHubModal {
           aria-labelledby="${labsHubTabId(this.activeCategory)}"
           data-slot="body"
         >
+          <section
+            class="physical-intuition-strip"
+            data-slot="physical-intuition-strip"
+            aria-label="Physical Intuition"
+            hidden
+          >
+            <button
+              type="button"
+              class="physical-intuition-head"
+              data-action="toggle-intuition-collapse"
+              aria-expanded="true"
+              aria-controls="labs-hub-intuition-body"
+            >
+              <span class="physical-intuition-kicker">Physical Intuition</span>
+              <span class="physical-intuition-observable" data-slot="intuition-observable">HI 1216</span>
+              <span class="physical-intuition-regime" data-slot="intuition-regime">Cool neutral gas (10^4 K)</span>
+              <span class="physical-intuition-chevron" aria-hidden="true"></span>
+            </button>
+            <div id="labs-hub-intuition-body" class="physical-intuition-body" data-slot="intuition-body">
+              <p class="physical-intuition-text" data-slot="intuition-text"></p>
+              <div class="physical-intuition-pills" data-slot="intuition-pills" role="group" aria-label="Core observables">
+                ${intuitionPillsHtml}
+              </div>
+            </div>
+          </section>
+
+          <section
+            class="labs-hub-missions"
+            data-slot="starter-missions"
+            aria-label="First 60 Seconds starter missions"
+          >
+            <div class="labs-hub-missions-head">
+              <h3 class="labs-hub-missions-title">First 60 Seconds</h3>
+              <span class="labs-hub-missions-sub">Guided interactive starter missions</span>
+            </div>
+            <div class="labs-hub-missions-grid">
+              ${missionsHtml}
+            </div>
+          </section>
+
           <div class="labs-hub-grid" data-slot="grid"></div>
           <div class="labs-hub-empty" data-slot="empty" hidden>
             <p class="labs-hub-empty-msg">No labs match your filter.</p>
@@ -878,6 +1036,15 @@ export class LabsHubModal {
     this.gridEl = this.el.querySelector<HTMLElement>('[data-slot="grid"]')!;
     this.countBadgeEl = this.el.querySelector<HTMLElement>('[data-slot="count"]')!;
     this.emptyEl = this.el.querySelector<HTMLElement>('[data-slot="empty"]')!;
+    this.missionsEl = this.el.querySelector<HTMLElement>('[data-slot="starter-missions"]')!;
+    this.intuitionStripEl = this.el.querySelector<HTMLElement>('[data-slot="physical-intuition-strip"]')!;
+    this.intuitionBodyEl = this.el.querySelector<HTMLElement>('[data-slot="intuition-body"]')!;
+    this.intuitionToggleBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-intuition-collapse"]')!;
+    this.intuitionObservableEl = this.el.querySelector<HTMLElement>('[data-slot="intuition-observable"]')!;
+    this.intuitionRegimeEl = this.el.querySelector<HTMLElement>('[data-slot="intuition-regime"]')!;
+    this.intuitionTextEl = this.el.querySelector<HTMLElement>('[data-slot="intuition-text"]')!;
+    this.intuitionPillsEl = this.el.querySelector<HTMLElement>('[data-slot="intuition-pills"]')!;
+    this.showExplanationsBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-explanations"]')!;
 
     this.el.addEventListener('click', (e) => {
       if (e.target === this.el) {
@@ -945,7 +1112,73 @@ export class LabsHubModal {
       handler?.();
     });
 
+    this.missionsEl.addEventListener('click', (e) => {
+      const card = (e.target as HTMLElement).closest<HTMLButtonElement>('.labs-hub-mission-card');
+      if (!card) return;
+      const actionKey = card.dataset.actionKey as LabHubActionKey | undefined;
+      const fallbackKey = card.dataset.fallbackActionKey as LabHubActionKey | undefined;
+      const handler = (actionKey ? this.actions[actionKey] : undefined) ??
+        (fallbackKey ? this.actions[fallbackKey] : undefined);
+      uisfx.play('popover-open');
+      this.close({ silent: true, restoreFocus: false });
+      handler?.();
+    });
+
+    this.showExplanationsBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      toggleShowExplanationsPreference();
+      this.syncPhysicalIntuition(store.get().uiMode);
+    });
+
+    this.intuitionToggleBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.intuitionCollapsed = !this.intuitionCollapsed;
+      writeExplainerCollapsed('labs-hub', this.intuitionCollapsed);
+      this.syncPhysicalIntuition(store.get().uiMode);
+    });
+
+    this.intuitionPillsEl.addEventListener('click', (e) => {
+      const pill = (e.target as HTMLElement).closest<HTMLButtonElement>('.physical-intuition-pill');
+      if (!pill) return;
+      const nextId = pill.dataset.intuitionId;
+      if (!nextId || nextId === this.activeIntuitionId) return;
+      uisfx.play('select');
+      this.activeIntuitionId = nextId;
+      this.syncPhysicalIntuition(store.get().uiMode);
+    });
+
     this.renderGrid();
+    this.syncPhysicalIntuition(store.get().uiMode);
+  }
+
+  private syncPhysicalIntuition(uiMode: 'explorer' | 'research'): void {
+    const showPref = readShowExplanationsPreference();
+    const visible = shouldDisplayPhysicalIntuition(uiMode, showPref);
+    this.intuitionStripEl.hidden = !visible;
+    this.intuitionStripEl.classList.toggle('collapsed', this.intuitionCollapsed);
+    this.intuitionBodyEl.hidden = this.intuitionCollapsed;
+    this.intuitionToggleBtn.setAttribute('aria-expanded', String(!this.intuitionCollapsed));
+
+    this.showExplanationsBtn.setAttribute('aria-pressed', String(visible));
+    this.showExplanationsBtn.classList.toggle('active', visible);
+    this.showExplanationsBtn.textContent =
+      uiMode === 'explorer'
+        ? 'Explanations On'
+        : showPref
+          ? 'Hide Explanations'
+          : 'Show Explanations';
+
+    const card = getScienceExplainer(this.activeIntuitionId) ?? SCIENCE_EXPLAINER_CARDS[0];
+    this.intuitionObservableEl.textContent = card.observable;
+    this.intuitionRegimeEl.textContent = card.regime;
+    this.intuitionTextEl.textContent = card.intuition;
+
+    const pills = this.intuitionPillsEl.querySelectorAll<HTMLButtonElement>('.physical-intuition-pill');
+    for (const pill of pills) {
+      const active = pill.dataset.intuitionId === card.id;
+      pill.classList.toggle('active', active);
+      pill.setAttribute('aria-pressed', String(active));
+    }
   }
 
   private syncTabs(): void {
@@ -956,6 +1189,7 @@ export class LabsHubModal {
 
   private renderGrid(): void {
     const visible = filterLabsHubEntries(LABS_HUB_CATALOG, this.activeCategory, this.searchQuery);
+    this.missionsEl.hidden = this.activeCategory !== 'all' || this.searchQuery.trim().length > 0;
     this.countBadgeEl.textContent =
       visible.length === LABS_HUB_CATALOG.length
         ? `${LABS_HUB_CATALOG.length} tools`
@@ -1038,6 +1272,7 @@ export class LabsHubModal {
     this.searchInput.value = '';
     this.syncTabs();
     this.renderGrid();
+    this.syncPhysicalIntuition(store.get().uiMode);
 
     this.openState = true;
     this.el.classList.add('open');
