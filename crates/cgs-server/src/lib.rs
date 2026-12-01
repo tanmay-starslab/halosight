@@ -49,6 +49,7 @@ pub mod pdr_astrochem_api;
 pub mod perf_api;
 pub mod project_api;
 pub mod proto_disk_api;
+pub mod pynbody_toolkit_api;
 pub mod radio_api;
 pub mod regions_api;
 pub mod reionization_api;
@@ -883,6 +884,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         )
         .route("/api/toolkits/cloudy/run", post(cloudy_toolkit_run_handler))
         .route("/api/toolkits/cloudy/status", get(cloudy_toolkit_status_handler))
+        .route(
+            "/api/toolkits/pynbody-tangos/run",
+            post(pynbody_toolkit_api::pynbody_run_handler),
+        )
+        .route(
+            "/api/toolkits/pynbody-tangos/status",
+            get(pynbody_toolkit_api::pynbody_status_handler),
+        )
         .route("/api/kinematics/cog", get(routes_spectra::kinematics_cog_handler))
         .route("/api/kinematics/xcorr", post(routes_spectra::kinematics_xcorr_handler))
         .route(

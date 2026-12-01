@@ -43,6 +43,7 @@ export const LABS_HUB_CATEGORIES: readonly LabsHubCategoryMeta[] = [
 export type LabHubActionKey =
   | 'onOpenVoigtLab'
   | 'onOpenCloudyToolkit'
+  | 'onOpenPynbodyToolkit'
   | 'onOpenBlindFinder'
   | 'onOpenBayesianLab'
   | 'onOpenIonZoom'
@@ -217,6 +218,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'scatter',
     keywords: ['cloudy', 'photoionization', 'cooling', 'hm12', 'fg20', 'agn', 'hden', 'deck'],
+  },
+  {
+    id: 'pynbody-tangos',
+    actionKey: 'onOpenPynbodyToolkit',
+    title: 'pynbody / Tangos Halo Profiler',
+    description: 'Align halos face-on/edge-on, decompose circularity, and trace Tangos merger trees.',
+    category: 'galaxy-ism',
+    icon: 'scatter',
+    keywords: ['pynbody', 'tangos', 'halo', 'disk', 'circularity', 'rotation curve', 'toomre', 'merger tree'],
   },
   {
     id: 'ion-zoom',

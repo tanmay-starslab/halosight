@@ -1,0 +1,1341 @@
+import { API_BASE } from '../api/client';
+import { buildToolkitUrl } from '../state/workspaceRouter';
+import { escapeHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
+
+export type SimulationFormat = 'tipsy' | 'gadget' | 'ramses' | 'arepo';
+export type AlignmentMode = 'face_on' | 'edge_on' | 'principal_axes';
+
+export interface PynbodyToolkitParams {
+  target_name: string;
+  sim_format: SimulationFormat;
+  snapshot_path: string;
+  halo_id: number;
+  alignment: AlignmentMode;
+  align_radius_kpc: number;
+  log_m200_msun: number;
+  concentration: number;
+  log_mstar_msun: number;
+  bulge_fraction: number;
+  disk_scale_kpc: number;
+  bulge_scale_kpc: number;
+  gas_fraction: number;
+  sigma_gas_kms: number;
+  spin_lambda: number;
+  redshift: number;
+  n_radial_bins: number;
+  r_max_kpc: number;
+  tangos_db_name: string;
+  n_tree_steps: number;
+  major_merger_z: number | null;
+}
+
+interface PynbodyPreset {
+  id: string;
+  name: string;
+  simulation: string;
+  params: PynbodyToolkitParams;
+}
+
+interface AlignmentDiagnostics {
+  mode: AlignmentMode;
+  mode_label: string;
+  align_radius_kpc: number;
+  j_star_kpc_kms: number;
+  j_gas_kpc_kms: number;
+  gas_star_misalignment_deg: number;
+  spin_lambda: number;
+  axis_ratio_ba: number;
+  axis_ratio_ca: number;
+  triaxiality: number;
+  rotation_matrix: number[][];
+}
+
+interface RadialProfilePoint {
+  r_kpc: number;
+  rho_dm_msun_kpc3: number;
+  sigma_star_msun_kpc2: number;
+  sigma_gas_msun_kpc2: number;
+  v_circ_kms: number;
+  v_dm_kms: number;
+  v_disk_kms: number;
+  v_gas_kms: number;
+  v_bulge_kms: number;
+  kappa_inv_gyr: number;
+  toomre_q_gas: number;
+  toomre_q_star: number;
+  toomre_q_eff: number;
+  sigma_sfr_msun_yr_kpc2: number;
+}
+
+interface CircularityBin {
+  epsilon: number;
+  total_pdf: number;
+  thin_disk_pdf: number;
+  thick_disk_pdf: number;
+  bulge_halo_pdf: number;
+}
+
+interface CircularitySummary {
+  disk_to_total_kin: number;
+  thin_disk_fraction: number;
+  bulge_to_total_abadi: number;
+  mean_circularity: number;
+  bin_width: number;
+  bins: CircularityBin[];
+}
+
+interface TangosTrackPoint {
+  step_index: number;
+  redshift: number;
+  cosmic_time_gyr: number;
+  log_m200_msun: number;
+  log_mstar_msun: number;
+  log_mbh_msun: number;
+  disk_to_total: number;
+  spin_lambda: number;
+  log_ssfr_inv_yr: number;
+  major_merger_event: boolean;
+}
+
+interface PynbodyBridgeStatus {
+  native_engine: string;
+  native_available: boolean;
+  python_executable: string | null;
+  pynbody_available: boolean;
+  pynbody_version: string | null;
+  tangos_available: boolean;
+  tangos_version: string | null;
+  external_bridge_ready: boolean;
+  install_command: string;
+}
+
+interface PynbodyToolkitResponse {
+  target_name: string;
+  sim_format: SimulationFormat;
+  sim_format_label: string;
+  halo_id: number;
+  redshift: number;
+  r200_kpc: number;
+  v200_kms: number;
+  v_max_kms: number;
+  r_vmax_kpc: number;
+  r_half_star_kpc: number;
+  sfr_total_msun_yr: number;
+  depletion_time_gyr: number;
+  min_toomre_q: number;
+  alignment: AlignmentDiagnostics;
+  radial_profile: RadialProfilePoint[];
+  circularity: CircularitySummary;
+  tangos_track: TangosTrackPoint[];
+  run_pynbody_tangos_py: string;
+  bibtex: string;
+  presets: PynbodyPreset[];
+  elapsed_ms: number;
+}
+
+export const DEFAULT_PYNBODY_PARAMS: PynbodyToolkitParams = {
+  target_name: 'NIHAO g8.26e11 Milky Way Analog',
+  sim_format: 'tipsy',
+  snapshot_path: 'snapshots/g8.26e11.01024',
+  halo_id: 1,
+  alignment: 'face_on',
+  align_radius_kpc: 10.0,
+  log_m200_msun: 12.08,
+  concentration: 10.5,
+  log_mstar_msun: 10.74,
+  bulge_fraction: 0.22,
+  disk_scale_kpc: 3.4,
+  bulge_scale_kpc: 0.9,
+  gas_fraction: 0.14,
+  sigma_gas_kms: 14.0,
+  spin_lambda: 0.042,
+  redshift: 0.0,
+  n_radial_bins: 40,
+  r_max_kpc: 35.0,
+  tangos_db_name: 'nihao_mw.db',
+  n_tree_steps: 20,
+  major_merger_z: 1.4,
+};
+
+export function formatFinite(n: number | null | undefined, digits = 2, fallback = 'N/A'): string {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return fallback;
+  return n < 0 ? `\u2212${Math.abs(n).toFixed(digits)}` : n.toFixed(digits);
+}
+
+export interface PynbodyToolkitModalOptions {
+  onNotify?: (message: string, sub?: string) => void;
+  onClose?: () => void;
+}
+
+type ActiveTab = 'profiles' | 'circularity' | 'tangos' | 'export';
+
+const UI_SANS =
+  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
+const UI_MONO = "ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace";
+const STYLE_ID = 'pynbody-toolkit-modal-styles';
+
+function ensureStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = STYLE_ID;
+  style.textContent = `
+.pynbody-tk-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 96;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  background: var(--modal-scrim, rgba(6, 7, 10, 0.68));
+  padding: 18px;
+}
+.pynbody-tk-backdrop.open {
+  display: flex;
+}
+.pynbody-tk-backdrop.popout {
+  padding: 0;
+  background: var(--bg-canvas, #090a0d);
+}
+.pynbody-tk-card {
+  width: min(1320px, 96vw);
+  height: min(880px, 94vh);
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface-solid, #111216);
+  color: var(--text-primary, #f4f5f7);
+  border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.18));
+  border-radius: 14px;
+  box-shadow: var(--shadow-modal, 0 28px 72px rgba(0, 0, 0, 0.8));
+  overflow: hidden;
+  font-family: var(--font-sans, ${UI_SANS});
+}
+.pynbody-tk-backdrop.popout .pynbody-tk-card {
+  width: 100vw;
+  height: 100vh;
+  border-radius: 0;
+  border: none;
+}
+.pynbody-tk-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+  background: var(--bg-elevated, rgba(255, 255, 255, 0.02));
+  flex-wrap: wrap;
+}
+.pynbody-tk-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.pynbody-tk-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.pynbody-tk-engine-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid rgba(110, 231, 183, 0.35);
+  background: rgba(16, 185, 129, 0.12);
+  color: #a7f3d0;
+}
+.pynbody-tk-engine-badge.bridge-ready {
+  border-color: rgba(96, 165, 250, 0.45);
+  background: rgba(59, 130, 246, 0.16);
+  color: #bfdbfe;
+}
+.pynbody-tk-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pynbody-tk-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.16));
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-primary, #f4f5f7);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.pynbody-tk-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+.pynbody-tk-btn:focus-visible,
+.pynbody-tk-tab:focus-visible,
+.pynbody-tk-preset:focus-visible,
+.pynbody-tk-input:focus-visible,
+.pynbody-tk-select:focus-visible {
+  outline: 2px solid #60a5fa;
+  outline-offset: 2px;
+}
+.pynbody-tk-body {
+  display: grid;
+  grid-template-columns: 310px 1fr;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+@media (max-width: 920px) {
+  .pynbody-tk-body {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
+  }
+}
+.pynbody-tk-sidebar {
+  border-right: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+  padding: 14px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pynbody-tk-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-secondary, #9ca3af);
+  margin: 0 0 6px 0;
+}
+.pynbody-tk-presets {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.pynbody-tk-preset {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-primary, #f4f5f7);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+.pynbody-tk-preset.active {
+  border-color: #60a5fa;
+  background: rgba(59, 130, 246, 0.16);
+}
+.pynbody-tk-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.pynbody-tk-field-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 12px;
+  color: var(--text-secondary, #cbd5e1);
+}
+.pynbody-tk-field-val {
+  font-family: ${UI_MONO};
+  font-size: 11px;
+  color: var(--text-primary, #f4f5f7);
+}
+.pynbody-tk-select,
+.pynbody-tk-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(15, 23, 42, 0.65);
+  color: var(--text-primary, #f4f5f7);
+  font-size: 12px;
+}
+.pynbody-tk-range {
+  width: 100%;
+  accent-color: #60a5fa;
+}
+.pynbody-tk-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding: 14px 18px;
+  gap: 12px;
+  overflow-y: auto;
+}
+.pynbody-tk-kpis {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+}
+@media (max-width: 1100px) {
+  .pynbody-tk-kpis {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+.pynbody-tk-kpi {
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.025);
+}
+.pynbody-tk-kpi-label {
+  font-size: 11px;
+  color: var(--text-secondary, #9ca3af);
+  margin-bottom: 3px;
+}
+.pynbody-tk-kpi-val {
+  font-family: ${UI_MONO};
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary, #f4f5f7);
+}
+.pynbody-tk-tablist {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  padding-bottom: 8px;
+}
+.pynbody-tk-tab {
+  padding: 6px 12px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary, #9ca3af);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.pynbody-tk-tab[aria-selected="true"] {
+  border-color: rgba(96, 165, 250, 0.45);
+  background: rgba(59, 130, 246, 0.16);
+  color: #f4f5f7;
+}
+.pynbody-tk-panel {
+  flex: 1;
+  min-height: 360px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pynbody-tk-canvas-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  flex: 1;
+  min-height: 340px;
+}
+@media (max-width: 980px) {
+  .pynbody-tk-canvas-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.pynbody-tk-canvas-box {
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 10px;
+  background: rgba(8, 10, 15, 0.85);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pynbody-tk-canvas-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary, #e5e7eb);
+}
+.pynbody-tk-canvas {
+  width: 100%;
+  height: 290px;
+  display: block;
+}
+.pynbody-tk-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-family: ${UI_MONO};
+}
+.pynbody-tk-table th,
+.pynbody-tk-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  text-align: left;
+}
+.pynbody-tk-table th {
+  color: var(--text-secondary, #9ca3af);
+  font-weight: 500;
+}
+.pynbody-tk-code {
+  margin: 0;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(5, 7, 12, 0.9);
+  color: #e2e8f0;
+  font-family: ${UI_MONO};
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow: auto;
+  max-height: 260px;
+  white-space: pre;
+}
+.pynbody-tk-status-line {
+  font-size: 11.5px;
+  color: var(--text-secondary, #9ca3af);
+}
+`;
+  document.head.appendChild(style);
+}
+
+export class PynbodyToolkitModal {
+  public readonly el: HTMLElement;
+  private readonly opts: PynbodyToolkitModalOptions;
+  private backdrop: HTMLElement | null = null;
+  private isOpen = false;
+  private isPopout = false;
+  private activeTab: ActiveTab = 'profiles';
+  private params: PynbodyToolkitParams = { ...DEFAULT_PYNBODY_PARAMS };
+  private activePresetId = 'nihao_mw';
+  private lastResponse: PynbodyToolkitResponse | null = null;
+  private bridgeStatus: PynbodyBridgeStatus | null = null;
+  private abortCtrl: AbortController | null = null;
+  private statusAbortCtrl: AbortController | null = null;
+  private fetchTimer: ReturnType<typeof setTimeout> | null = null;
+  private requestGen = 0;
+
+  constructor(opts: PynbodyToolkitModalOptions = {}) {
+    this.opts = opts;
+    ensureStyles();
+    this.el = document.createElement('div');
+    this.el.className = 'pynbody-tk-backdrop';
+    this.el.setAttribute('role', 'dialog');
+    this.el.setAttribute('aria-modal', 'true');
+    this.el.setAttribute('aria-labelledby', 'pynbody-tk-title');
+    this.mount();
+  }
+
+  public open(options?: { popout?: boolean; presetId?: string }): void {
+    ensureStyles();
+    this.isPopout = Boolean(options?.popout);
+    this.isOpen = true;
+    this.backdrop?.classList.add('open');
+    this.backdrop?.classList.toggle('popout', this.isPopout);
+    uisfx.play('popover-open');
+
+    if (options?.presetId) {
+      this.activePresetId = options.presetId;
+    }
+    void this.fetchBridgeStatus();
+    void this.runModel();
+  }
+
+  public close(): void {
+    if (!this.isOpen) return;
+    this.isOpen = false;
+    if (this.fetchTimer !== null) {
+      clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.statusAbortCtrl?.abort();
+    this.statusAbortCtrl = null;
+    this.requestGen += 1;
+    this.backdrop?.classList.remove('open');
+    uisfx.play('popover-close');
+    this.opts.onClose?.();
+  }
+
+  public isModalOpen(): boolean {
+    return this.isOpen;
+  }
+
+  private mount(): void {
+    const backdrop = this.el;
+
+    backdrop.innerHTML = `
+      <div class="pynbody-tk-card">
+        <header class="pynbody-tk-header">
+          <div class="pynbody-tk-title-wrap">
+            <h2 id="pynbody-tk-title" class="pynbody-tk-title">pynbody / Tangos Halo &amp; Disk Profiler</h2>
+            <span class="pynbody-tk-engine-badge" data-slot="engine" aria-live="polite">Rust Native Engine</span>
+          </div>
+          <div class="pynbody-tk-actions">
+            <button type="button" class="pynbody-tk-btn" data-action="export-py">Export Python Script</button>
+            <button type="button" class="pynbody-tk-btn" data-action="copy-bibtex">Copy BibTeX</button>
+            <button type="button" class="pynbody-tk-btn" data-action="popout">Pop Out</button>
+            <button type="button" class="pynbody-tk-btn" data-action="close" aria-label="Close pynbody Tangos toolkit">
+              ${iconSvg('close', 14)} Close
+            </button>
+          </div>
+        </header>
+
+        <div class="pynbody-tk-body">
+          <aside class="pynbody-tk-sidebar" aria-label="Simulation Halo and Disk Controls">
+            <div>
+              <h3 class="pynbody-tk-section-title">Simulation Presets</h3>
+              <div class="pynbody-tk-presets" data-slot="presets">
+                <button type="button" class="pynbody-tk-preset active" data-preset="nihao_mw">NIHAO MW Disk</button>
+                <button type="button" class="pynbody-tk-preset" data-preset="romulus25_etg">Romulus25 ETG</button>
+                <button type="button" class="pynbody-tk-preset" data-preset="fire2_dwarf">FIRE-2 Dwarf</button>
+                <button type="button" class="pynbody-tk-preset" data-preset="tng50_highz_disk">TNG50 z=2 Disk</button>
+              </div>
+            </div>
+
+            <div class="pynbody-tk-field">
+              <label for="pynbody-format" class="pynbody-tk-field-row">Snapshot Format</label>
+              <select id="pynbody-format" class="pynbody-tk-select" data-ctrl="sim_format">
+                <option value="tipsy">Tipsy / ChaNGa / GASOLINE2</option>
+                <option value="gadget">Gadget / GIZMO HDF5</option>
+                <option value="ramses">RAMSES AMR</option>
+                <option value="arepo">AREPO / IllustrisTNG HDF5</option>
+              </select>
+            </div>
+
+            <div class="pynbody-tk-field">
+              <label for="pynbody-align" class="pynbody-tk-field-row">Alignment Frame</label>
+              <select id="pynbody-align" class="pynbody-tk-select" data-ctrl="alignment">
+                <option value="face_on">Face-On (L along +z)</option>
+                <option value="edge_on">Edge-On (L along +y)</option>
+                <option value="principal_axes">Principal Inertia Axes</option>
+              </select>
+            </div>
+
+            <div class="pynbody-tk-field">
+              <div class="pynbody-tk-field-row">
+                <label for="pynbody-m200">log\u2081\u2080(M\u2082\u2080\u2080 / M\u2609)</label>
+                <span class="pynbody-tk-field-val" data-val="log_m200_msun">12.08</span>
+              </div>
+              <input id="pynbody-m200" type="range" class="pynbody-tk-range" data-ctrl="log_m200_msun"
+                aria-label="Virial mass log10 M200 in solar masses" min="9.5" max="14.5" step="0.05" value="12.08" />
+            </div>
+
+            <div class="pynbody-tk-field">
+              <div class="pynbody-tk-field-row">
+                <label for="pynbody-conc">NFW Concentration c\u2082\u2080\u2080</label>
+                <span class="pynbody-tk-field-val" data-val="concentration">10.5</span>
+              </div>
+              <input id="pynbody-conc" type="range" class="pynbody-tk-range" data-ctrl="concentration"
+                aria-label="NFW halo concentration" min="3" max="22" step="0.5" value="10.5" />
+            </div>
+
+            <div class="pynbody-tk-field">
+              <div class="pynbody-tk-field-row">
+                <label for="pynbody-mstar">log\u2081\u2080(M\u22c6 / M\u2609)</label>
+                <span class="pynbody-tk-field-val" data-val="log_mstar_msun">10.74</span>
+              </div>
+              <input id="pynbody-mstar" type="range" class="pynbody-tk-range" data-ctrl="log_mstar_msun"
+                aria-label="Stellar mass log10 Mstar in solar masses" min="7.5" max="12.0" step="0.05" value="10.74" />
+            </div>
+
+            <div class="pynbody-tk-field">
+              <div class="pynbody-tk-field-row">
+                <label for="pynbody-bt">Bulge Fraction B/T</label>
+                <span class="pynbody-tk-field-val" data-val="bulge_fraction">0.22</span>
+              </div>
+              <input id="pynbody-bt" type="range" class="pynbody-tk-range" data-ctrl="bulge_fraction"
+                aria-label="Intrinsic bulge to total mass fraction" min="0.0" max="0.92" step="0.02" value="0.22" />
+            </div>
+
+            <div class="pynbody-tk-field">
+              <div class="pynbody-tk-field-row">
+                <label for="pynbody-rd">Disk Scale Length R_d (kpc)</label>
+                <span class="pynbody-tk-field-val" data-val="disk_scale_kpc">3.4</span>
+              </div>
+              <input id="pynbody-rd" type="range" class="pynbody-tk-range" data-ctrl="disk_scale_kpc"
+                aria-label="Exponential disk scale length in kiloparsecs" min="0.6" max="10.0" step="0.1" value="3.4" />
+            </div>
+
+            <div class="pynbody-tk-field">
+              <div class="pynbody-tk-field-row">
+                <label for="pynbody-fgas">Cold Gas Fraction f_gas</label>
+                <span class="pynbody-tk-field-val" data-val="gas_fraction">0.14</span>
+              </div>
+              <input id="pynbody-fgas" type="range" class="pynbody-tk-range" data-ctrl="gas_fraction"
+                aria-label="Cold gas mass fraction" min="0.01" max="0.70" step="0.01" value="0.14" />
+            </div>
+
+            <div class="pynbody-tk-field">
+              <div class="pynbody-tk-field-row">
+                <label for="pynbody-siggas">Gas Dispersion \u03c3_gas (km/s)</label>
+                <span class="pynbody-tk-field-val" data-val="sigma_gas_kms">14.0</span>
+              </div>
+              <input id="pynbody-siggas" type="range" class="pynbody-tk-range" data-ctrl="sigma_gas_kms"
+                aria-label="Gas radial velocity dispersion in km per second" min="6" max="80" step="1" value="14" />
+            </div>
+
+            <div class="pynbody-tk-field">
+              <div class="pynbody-tk-field-row">
+                <label for="pynbody-z">Snapshot Redshift z</label>
+                <span class="pynbody-tk-field-val" data-val="redshift">0.00</span>
+              </div>
+              <input id="pynbody-z" type="range" class="pynbody-tk-range" data-ctrl="redshift"
+                aria-label="Snapshot redshift" min="0.0" max="4.0" step="0.05" value="0.0" />
+            </div>
+
+            <div class="pynbody-tk-field">
+              <div class="pynbody-tk-field-row">
+                <label for="pynbody-mergerz">Major Merger z</label>
+                <span class="pynbody-tk-field-val" data-val="major_merger_z">1.40</span>
+              </div>
+              <input id="pynbody-mergerz" type="range" class="pynbody-tk-range" data-ctrl="major_merger_z"
+                aria-label="Redshift of last major merger" min="0.0" max="3.5" step="0.1" value="1.4" />
+            </div>
+          </aside>
+
+          <main class="pynbody-tk-main">
+            <section class="pynbody-tk-kpis" aria-label="Halo and Disk Summary Metrics">
+              <div class="pynbody-tk-kpi">
+                <div class="pynbody-tk-kpi-label">R\u2082\u2080\u2080 (kpc)</div>
+                <div class="pynbody-tk-kpi-val" data-kpi="r200">--</div>
+              </div>
+              <div class="pynbody-tk-kpi">
+                <div class="pynbody-tk-kpi-label">V_max (km/s)</div>
+                <div class="pynbody-tk-kpi-val" data-kpi="vmax">--</div>
+              </div>
+              <div class="pynbody-tk-kpi">
+                <div class="pynbody-tk-kpi-label">D/T_kin</div>
+                <div class="pynbody-tk-kpi-val" data-kpi="dt">--</div>
+              </div>
+              <div class="pynbody-tk-kpi">
+                <div class="pynbody-tk-kpi-label">B/T_Abadi</div>
+                <div class="pynbody-tk-kpi-val" data-kpi="bt">--</div>
+              </div>
+              <div class="pynbody-tk-kpi">
+                <div class="pynbody-tk-kpi-label">min Q_eff</div>
+                <div class="pynbody-tk-kpi-val" data-kpi="qmin">--</div>
+              </div>
+              <div class="pynbody-tk-kpi">
+                <div class="pynbody-tk-kpi-label">SFR (M\u2609/yr)</div>
+                <div class="pynbody-tk-kpi-val" data-kpi="sfr">--</div>
+              </div>
+            </section>
+
+            <div class="pynbody-tk-tablist" role="tablist" aria-label="pynbody and Tangos Analysis Views">
+              <button type="button" role="tab" class="pynbody-tk-tab" data-tab="profiles" aria-selected="true">
+                Rotation &amp; Toomre Q
+              </button>
+              <button type="button" role="tab" class="pynbody-tk-tab" data-tab="circularity" aria-selected="false">
+                Circularity &amp; Alignment
+              </button>
+              <button type="button" role="tab" class="pynbody-tk-tab" data-tab="tangos" aria-selected="false">
+                Tangos Merger Tree
+              </button>
+              <button type="button" role="tab" class="pynbody-tk-tab" data-tab="export" aria-selected="false">
+                Python &amp; BibTeX
+              </button>
+            </div>
+
+            <div class="pynbody-tk-panel" data-panel="profiles" role="tabpanel">
+              <div class="pynbody-tk-canvas-grid">
+                <div class="pynbody-tk-canvas-box">
+                  <div class="pynbody-tk-canvas-title">Multi-Component Rotation Curve v_circ(r)</div>
+                  <canvas class="pynbody-tk-canvas" data-canvas="vcirc" aria-label="Multi-component rotation curve plot"></canvas>
+                </div>
+                <div class="pynbody-tk-canvas-box">
+                  <div class="pynbody-tk-canvas-title">Toomre Q Stability &amp; SFR Surface Density</div>
+                  <canvas class="pynbody-tk-canvas" data-canvas="toomre" aria-label="Toomre Q and star formation surface density plot"></canvas>
+                </div>
+              </div>
+            </div>
+
+            <div class="pynbody-tk-panel" data-panel="circularity" role="tabpanel" hidden>
+              <div class="pynbody-tk-canvas-grid">
+                <div class="pynbody-tk-canvas-box">
+                  <div class="pynbody-tk-canvas-title">Stellar Circularity Distribution P(j_z / j_circ)</div>
+                  <canvas class="pynbody-tk-canvas" data-canvas="circ" aria-label="Stellar kinematic circularity histogram"></canvas>
+                </div>
+                <div class="pynbody-tk-canvas-box">
+                  <div class="pynbody-tk-canvas-title">Angular Momentum &amp; Reduced Inertia Alignment</div>
+                  <div data-slot="alignment-table"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="pynbody-tk-panel" data-panel="tangos" role="tabpanel" hidden>
+              <div class="pynbody-tk-canvas-grid">
+                <div class="pynbody-tk-canvas-box">
+                  <div class="pynbody-tk-canvas-title">Tangos Progenitor Mass Assembly (M200, Mstar, MBH)</div>
+                  <canvas class="pynbody-tk-canvas" data-canvas="tangos-mass" aria-label="Tangos progenitor mass evolution plot"></canvas>
+                </div>
+                <div class="pynbody-tk-canvas-box">
+                  <div class="pynbody-tk-canvas-title">Morphology D/T &amp; sSFR Along Merger Tree</div>
+                  <canvas class="pynbody-tk-canvas" data-canvas="tangos-dt" aria-label="Tangos disk to total and sSFR evolution plot"></canvas>
+                </div>
+              </div>
+            </div>
+
+            <div class="pynbody-tk-panel" data-panel="export" role="tabpanel" hidden>
+              <div class="pynbody-tk-canvas-box">
+                <div class="pynbody-tk-canvas-title">run_pynbody_tangos.py</div>
+                <pre class="pynbody-tk-code" data-slot="python-code"></pre>
+              </div>
+              <div class="pynbody-tk-canvas-box">
+                <div class="pynbody-tk-canvas-title">BibTeX Citations (Pontzen+13, Pontzen &amp; Tremmel 2018)</div>
+                <pre class="pynbody-tk-code" data-slot="bibtex-code"></pre>
+              </div>
+            </div>
+
+            <div class="pynbody-tk-status-line" data-slot="status" aria-live="polite">Ready.</div>
+          </main>
+        </div>
+      </div>
+    `;
+
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop && !this.isPopout) {
+        this.close();
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (this.isOpen && e.key === 'Escape' && !this.isPopout) {
+        this.close();
+      }
+    });
+
+    backdrop.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    backdrop.querySelector('[data-action="export-py"]')?.addEventListener('click', () => this.exportPython());
+    backdrop.querySelector('[data-action="copy-bibtex"]')?.addEventListener('click', () => this.copyBibtex());
+    backdrop.querySelector('[data-action="popout"]')?.addEventListener('click', () => this.openPopoutWindow());
+
+    backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.tab as ActiveTab;
+        this.switchTab(tab);
+      });
+    });
+
+    backdrop.querySelectorAll<HTMLButtonElement>('[data-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.preset;
+        if (!id || !this.lastResponse) return;
+        const found = this.lastResponse.presets.find((p) => p.id === id);
+        if (!found) return;
+        this.activePresetId = id;
+        this.params = { ...found.params };
+        this.syncControlsFromParams();
+        this.scheduleRun();
+      });
+    });
+
+    backdrop.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-ctrl]').forEach((el) => {
+      const handler = () => {
+        this.readControlsIntoParams();
+        this.scheduleRun();
+      };
+      el.addEventListener('input', handler);
+      el.addEventListener('change', handler);
+    });
+
+    document.body.appendChild(backdrop);
+    this.backdrop = backdrop;
+  }
+
+  private switchTab(tab: ActiveTab): void {
+    this.activeTab = tab;
+    if (!this.backdrop) return;
+    this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+      btn.setAttribute('aria-selected', String(btn.dataset.tab === tab));
+    });
+    this.backdrop.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
+      panel.hidden = panel.dataset.panel !== tab;
+    });
+    if (this.lastResponse) {
+      this.renderActiveTabPlots(this.lastResponse);
+    }
+  }
+
+  private openPopoutWindow(): void {
+    const url = new URL(buildToolkitUrl('pynbody-tangos'), window.location.origin);
+    url.searchParams.set('preset', this.activePresetId);
+    url.searchParams.delete('workflow');
+    url.searchParams.delete('step');
+    url.searchParams.delete('lab');
+    window.open(url.toString(), '_blank', 'noopener,noreferrer,width=1360,height=900');
+  }
+
+  private syncControlsFromParams(): void {
+    if (!this.backdrop) return;
+    const setVal = (ctrl: string, val: string) => {
+      const el = this.backdrop?.querySelector<HTMLInputElement | HTMLSelectElement>(`[data-ctrl="${ctrl}"]`);
+      if (el) el.value = val;
+      const readout = this.backdrop?.querySelector<HTMLElement>(`[data-val="${ctrl}"]`);
+      if (readout) readout.textContent = val;
+    };
+    setVal('sim_format', this.params.sim_format);
+    setVal('alignment', this.params.alignment);
+    setVal('log_m200_msun', this.params.log_m200_msun.toFixed(2));
+    setVal('concentration', this.params.concentration.toFixed(1));
+    setVal('log_mstar_msun', this.params.log_mstar_msun.toFixed(2));
+    setVal('bulge_fraction', this.params.bulge_fraction.toFixed(2));
+    setVal('disk_scale_kpc', this.params.disk_scale_kpc.toFixed(1));
+    setVal('gas_fraction', this.params.gas_fraction.toFixed(2));
+    setVal('sigma_gas_kms', this.params.sigma_gas_kms.toFixed(1));
+    setVal('redshift', this.params.redshift.toFixed(2));
+    setVal('major_merger_z', this.params.major_merger_z === null ? '0.0' : this.params.major_merger_z.toFixed(2));
+
+    this.backdrop.querySelectorAll<HTMLButtonElement>('[data-preset]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.preset === this.activePresetId);
+    });
+  }
+
+  private readControlsIntoParams(): void {
+    if (!this.backdrop) return;
+    const num = (ctrl: string, fallback: number): number => {
+      const el = this.backdrop?.querySelector<HTMLInputElement>(`[data-ctrl="${ctrl}"]`);
+      const v = el ? Number(el.value) : fallback;
+      return Number.isFinite(v) ? v : fallback;
+    };
+    const sel = (ctrl: string, fallback: string): string => {
+      const el = this.backdrop?.querySelector<HTMLSelectElement>(`[data-ctrl="${ctrl}"]`);
+      return el?.value || fallback;
+    };
+
+    this.params.sim_format = sel('sim_format', 'tipsy') as SimulationFormat;
+    this.params.alignment = sel('alignment', 'face_on') as AlignmentMode;
+    this.params.log_m200_msun = num('log_m200_msun', 12.08);
+    this.params.concentration = num('concentration', 10.5);
+    this.params.log_mstar_msun = num('log_mstar_msun', 10.74);
+    this.params.bulge_fraction = num('bulge_fraction', 0.22);
+    this.params.disk_scale_kpc = num('disk_scale_kpc', 3.4);
+    this.params.gas_fraction = num('gas_fraction', 0.14);
+    this.params.sigma_gas_kms = num('sigma_gas_kms', 14.0);
+    this.params.redshift = num('redshift', 0.0);
+    const mz = num('major_merger_z', 1.4);
+    this.params.major_merger_z = mz > this.params.redshift + 0.08 ? mz : null;
+
+    this.syncControlsFromParams();
+  }
+
+  private scheduleRun(): void {
+    if (this.fetchTimer !== null) {
+      clearTimeout(this.fetchTimer);
+    }
+    this.fetchTimer = setTimeout(() => {
+      this.fetchTimer = null;
+      void this.runModel();
+    }, 90);
+  }
+
+  private async fetchBridgeStatus(): Promise<void> {
+    this.statusAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.statusAbortCtrl = ctrl;
+
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/pynbody-tangos/status`, {
+        signal: ctrl.signal,
+      });
+      if (!resp.ok || !this.isOpen) return;
+      const status = (await resp.json()) as PynbodyBridgeStatus;
+      if (!this.isOpen) return;
+      this.bridgeStatus = status;
+      this.renderEngineBadge();
+    } catch {
+      // Ignore abort or offline probe errors; native badge remains visible.
+    }
+  }
+
+  private renderEngineBadge(): void {
+    const badge = this.backdrop?.querySelector<HTMLElement>('[data-slot="engine"]');
+    if (!badge || !this.bridgeStatus) return;
+    if (this.bridgeStatus.external_bridge_ready) {
+      badge.classList.add('bridge-ready');
+      badge.textContent = `Rust + pynbody ${this.bridgeStatus.pynbody_version ?? ''} / tangos ${this.bridgeStatus.tangos_version ?? ''}`.trim();
+    } else {
+      badge.classList.remove('bridge-ready');
+      badge.textContent = 'Rust Native Engine (Python export ready)';
+      badge.title = `Install local bridge: ${this.bridgeStatus.install_command}`;
+    }
+  }
+
+  private async runModel(): Promise<void> {
+    const gen = ++this.requestGen;
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
+
+    const statusEl = this.backdrop?.querySelector<HTMLElement>('[data-slot="status"]');
+    if (statusEl) statusEl.textContent = 'Computing halo, disk, circularity, and Tangos merger-tree profiles...';
+
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/pynbody-tangos/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(this.params),
+        signal: ctrl.signal,
+      });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const data = (await resp.json()) as PynbodyToolkitResponse;
+      if (!this.isOpen || gen !== this.requestGen) return;
+
+      this.lastResponse = data;
+      this.renderResponse(data);
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError' || !this.isOpen || gen !== this.requestGen) return;
+      if (statusEl) {
+        statusEl.textContent = `Evaluation failed: ${(err as Error)?.message ?? 'network error'}`;
+      }
+    }
+  }
+
+  private renderResponse(data: PynbodyToolkitResponse): void {
+    if (!this.backdrop) return;
+    const setKpi = (key: string, val: string) => {
+      const el = this.backdrop?.querySelector<HTMLElement>(`[data-kpi="${key}"]`);
+      if (el) el.textContent = val;
+    };
+
+    setKpi('r200', formatFinite(data.r200_kpc, 1));
+    setKpi('vmax', formatFinite(data.v_max_kms, 1));
+    setKpi('dt', formatFinite(data.circularity.disk_to_total_kin, 2));
+    setKpi('bt', formatFinite(data.circularity.bulge_to_total_abadi, 2));
+    setKpi('qmin', formatFinite(data.min_toomre_q, 2));
+    setKpi('sfr', formatFinite(data.sfr_total_msun_yr, 2));
+
+    const pySlot = this.backdrop.querySelector<HTMLElement>('[data-slot="python-code"]');
+    if (pySlot) pySlot.textContent = data.run_pynbody_tangos_py;
+    const bibSlot = this.backdrop.querySelector<HTMLElement>('[data-slot="bibtex-code"]');
+    if (bibSlot) bibSlot.textContent = data.bibtex;
+
+    const alignSlot = this.backdrop.querySelector<HTMLElement>('[data-slot="alignment-table"]');
+    if (alignSlot) {
+      const a = data.alignment;
+      const matRows = a.rotation_matrix
+        .map(
+          (row, idx) =>
+            `<tr><th>R[${idx}]</th><td>${row.map((v) => formatFinite(v, 4)).join('  ')}</td></tr>`,
+        )
+        .join('');
+      alignSlot.innerHTML = `
+        <table class="pynbody-tk-table">
+          <tbody>
+            <tr><th>Frame</th><td>${escapeHtml(a.mode_label)}</td></tr>
+            <tr><th>j_star (kpc km/s)</th><td>${formatFinite(a.j_star_kpc_kms, 1)}</td></tr>
+            <tr><th>j_gas (kpc km/s)</th><td>${formatFinite(a.j_gas_kpc_kms, 1)}</td></tr>
+            <tr><th>Gas-Star Tilt (deg)</th><td>${formatFinite(a.gas_star_misalignment_deg, 1)}</td></tr>
+            <tr><th>Axis Ratios b/a, c/a</th><td>${formatFinite(a.axis_ratio_ba, 3)}, ${formatFinite(a.axis_ratio_ca, 3)}</td></tr>
+            <tr><th>Triaxiality T</th><td>${formatFinite(a.triaxiality, 3)}</td></tr>
+            ${matRows}
+          </tbody>
+        </table>
+      `;
+    }
+
+    const statusEl = this.backdrop.querySelector<HTMLElement>('[data-slot="status"]');
+    if (statusEl) {
+      statusEl.textContent = `${data.target_name} | ${data.sim_format_label} | R_half = ${formatFinite(data.r_half_star_kpc, 2)} kpc | t_dep = ${formatFinite(data.depletion_time_gyr, 2)} Gyr | ${formatFinite(data.elapsed_ms, 2)} ms`;
+    }
+
+    this.renderActiveTabPlots(data);
+  }
+
+  private renderActiveTabPlots(data: PynbodyToolkitResponse): void {
+    if (this.activeTab === 'profiles') {
+      this.drawRotationCurve(data.radial_profile);
+      this.drawToomreAndSfr(data.radial_profile);
+    } else if (this.activeTab === 'circularity') {
+      this.drawCircularity(data.circularity);
+    } else if (this.activeTab === 'tangos') {
+      this.drawTangosMass(data.tangos_track);
+      this.drawTangosDt(data.tangos_track);
+    }
+  }
+
+  private prepCanvas(name: string): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
+    const canvas = this.backdrop?.querySelector<HTMLCanvasElement>(`[data-canvas="${name}"]`);
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(320, Math.round(rect.width || 460));
+    const h = Math.max(240, Math.round(rect.height || 290));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#090c14';
+    ctx.fillRect(0, 0, w, h);
+    return { ctx, w, h };
+  }
+
+  private drawAxes(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    xLabel: string,
+    yLabel: string,
+  ): { x0: number; y0: number; pw: number; ph: number } {
+    const x0 = 54;
+    const y0 = 18;
+    const pw = w - x0 - 18;
+    const ph = h - y0 - 40;
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x0, y0, pw, ph);
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = `11px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.fillText(xLabel, x0 + pw / 2, h - 10);
+
+    ctx.save();
+    ctx.translate(15, y0 + ph / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillText(yLabel, 0, 0);
+    ctx.restore();
+    return { x0, y0, pw, ph };
+  }
+
+  private drawRotationCurve(pts: RadialProfilePoint[]): void {
+    const prep = this.prepCanvas('vcirc');
+    if (!prep || pts.length < 2) return;
+    const { ctx, w, h } = prep;
+    const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Radius r (kpc)', 'Circular Velocity (km/s)');
+
+    const rMax = Math.max(...pts.map((p) => p.r_kpc), 1);
+    const vMax = Math.max(...pts.map((p) => p.v_circ_kms), 50) * 1.12;
+    const mapX = (r: number) => x0 + (r / rMax) * pw;
+    const mapY = (v: number) => y0 + ph - (v / vMax) * ph;
+
+    const series: Array<{ label: string; color: string; fn: (p: RadialProfilePoint) => number; width: number }> = [
+      { label: 'Total', color: '#f8fafc', fn: (p) => p.v_circ_kms, width: 2.3 },
+      { label: 'DM Halo', color: '#60a5fa', fn: (p) => p.v_dm_kms, width: 1.6 },
+      { label: 'Disk', color: '#34d399', fn: (p) => p.v_disk_kms, width: 1.6 },
+      { label: 'Bulge', color: '#fbbf24', fn: (p) => p.v_bulge_kms, width: 1.5 },
+      { label: 'Gas', color: '#c084fc', fn: (p) => p.v_gas_kms, width: 1.4 },
+    ];
+
+    for (const s of series) {
+      ctx.beginPath();
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = s.width;
+      pts.forEach((p, idx) => {
+        const x = mapX(p.r_kpc);
+        const y = mapY(s.fn(p));
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
+
+    ctx.font = `10.5px ${UI_MONO}`;
+    ctx.textAlign = 'left';
+    series.forEach((s, idx) => {
+      const lx = x0 + 10 + idx * 66;
+      ctx.fillStyle = s.color;
+      ctx.fillText(s.label, lx, y0 + 14);
+    });
+  }
+
+  private drawToomreAndSfr(pts: RadialProfilePoint[]): void {
+    const prep = this.prepCanvas('toomre');
+    if (!prep || pts.length < 2) return;
+    const { ctx, w, h } = prep;
+    const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Radius r (kpc)', 'Toomre Q');
+
+    const rMax = Math.max(...pts.map((p) => p.r_kpc), 1);
+    const qMax = 12.0;
+    const mapX = (r: number) => x0 + (r / rMax) * pw;
+    const mapY = (q: number) => y0 + ph - (Math.min(q, qMax) / qMax) * ph;
+
+    // Q = 1 stability threshold line
+    const yOne = mapY(1.0);
+    ctx.strokeStyle = 'rgba(248, 113, 113, 0.55)';
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(x0, yOne);
+    ctx.lineTo(x0 + pw, yOne);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const drawCurve = (color: string, fn: (p: RadialProfilePoint) => number) => {
+      ctx.beginPath();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      pts.forEach((p, idx) => {
+        const x = mapX(p.r_kpc);
+        const y = mapY(fn(p));
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    };
+
+    drawCurve('#38bdf8', (p) => p.toomre_q_eff);
+    drawCurve('#a78bfa', (p) => p.toomre_q_gas);
+
+    ctx.font = `10.5px ${UI_MONO}`;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillText('Q_eff', x0 + 10, y0 + 14);
+    ctx.fillStyle = '#a78bfa';
+    ctx.fillText('Q_gas', x0 + 62, y0 + 14);
+    ctx.fillStyle = '#f87171';
+    ctx.fillText('Q = 1 unstable', x0 + 118, y0 + 14);
+  }
+
+  private drawCircularity(circ: CircularitySummary): void {
+    const prep = this.prepCanvas('circ');
+    if (!prep || circ.bins.length < 2) return;
+    const { ctx, w, h } = prep;
+    const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Circularity j_z / j_circ', 'Normalized PDF');
+
+    const epsMin = -1.2;
+    const epsMax = 1.2;
+    const yMax = Math.max(...circ.bins.map((b) => b.total_pdf), 0.5) * 1.15;
+    const mapX = (e: number) => x0 + ((e - epsMin) / (epsMax - epsMin)) * pw;
+    const mapY = (p: number) => y0 + ph - (p / yMax) * ph;
+
+    // Vertical marker at epsilon = 0.7 (disk cut)
+    const xDisk = mapX(0.7);
+    ctx.strokeStyle = 'rgba(52, 211, 153, 0.45)';
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(xDisk, y0);
+    ctx.lineTo(xDisk, y0 + ph);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const curves: Array<{ label: string; color: string; fn: (b: CircularityBin) => number; width: number }> = [
+      { label: 'Total', color: '#f8fafc', fn: (b) => b.total_pdf, width: 2.2 },
+      { label: 'Thin Disk', color: '#34d399', fn: (b) => b.thin_disk_pdf, width: 1.6 },
+      { label: 'Thick Disk', color: '#60a5fa', fn: (b) => b.thick_disk_pdf, width: 1.5 },
+      { label: 'Bulge/Halo', color: '#fbbf24', fn: (b) => b.bulge_halo_pdf, width: 1.6 },
+    ];
+
+    for (const c of curves) {
+      ctx.beginPath();
+      ctx.strokeStyle = c.color;
+      ctx.lineWidth = c.width;
+      circ.bins.forEach((b, idx) => {
+        const x = mapX(b.epsilon);
+        const y = mapY(c.fn(b));
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
+
+    ctx.font = `10.5px ${UI_MONO}`;
+    ctx.textAlign = 'left';
+    curves.forEach((c, idx) => {
+      ctx.fillStyle = c.color;
+      ctx.fillText(c.label, x0 + 8 + idx * 78, y0 + 14);
+    });
+  }
+
+  private drawTangosMass(track: TangosTrackPoint[]): void {
+    const prep = this.prepCanvas('tangos-mass');
+    if (!prep || track.length < 2) return;
+    const { ctx, w, h } = prep;
+    const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Cosmic Time (Gyr)', 'log10 Mass (solar masses)');
+
+    const tMin = track[0].cosmic_time_gyr;
+    const tMax = Math.max(track[track.length - 1].cosmic_time_gyr, tMin + 0.5);
+    const yMin = 5.0;
+    const yMax = 14.0;
+    const mapX = (t: number) => x0 + ((t - tMin) / (tMax - tMin)) * pw;
+    const mapY = (m: number) => y0 + ph - ((m - yMin) / (yMax - yMin)) * ph;
+
+    const curves: Array<{ label: string; color: string; fn: (p: TangosTrackPoint) => number }> = [
+      { label: 'M200', color: '#60a5fa', fn: (p) => p.log_m200_msun },
+      { label: 'Mstar', color: '#34d399', fn: (p) => p.log_mstar_msun },
+      { label: 'MBH', color: '#f472b6', fn: (p) => p.log_mbh_msun },
+    ];
+
+    for (const pt of track) {
+      if (pt.major_merger_event) {
+        const xm = mapX(pt.cosmic_time_gyr);
+        ctx.strokeStyle = 'rgba(251, 191, 36, 0.65)';
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(xm, y0);
+        ctx.lineTo(xm, y0 + ph);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+
+    for (const c of curves) {
+      ctx.beginPath();
+      ctx.strokeStyle = c.color;
+      ctx.lineWidth = 2;
+      track.forEach((p, idx) => {
+        const x = mapX(p.cosmic_time_gyr);
+        const y = mapY(c.fn(p));
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
+
+    ctx.font = `10.5px ${UI_MONO}`;
+    ctx.textAlign = 'left';
+    curves.forEach((c, idx) => {
+      ctx.fillStyle = c.color;
+      ctx.fillText(c.label, x0 + 10 + idx * 62, y0 + 14);
+    });
+  }
+
+  private drawTangosDt(track: TangosTrackPoint[]): void {
+    const prep = this.prepCanvas('tangos-dt');
+    if (!prep || track.length < 2) return;
+    const { ctx, w, h } = prep;
+    const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Cosmic Time (Gyr)', 'Disk Fraction D/T');
+
+    const tMin = track[0].cosmic_time_gyr;
+    const tMax = Math.max(track[track.length - 1].cosmic_time_gyr, tMin + 0.5);
+    const mapX = (t: number) => x0 + ((t - tMin) / (tMax - tMin)) * pw;
+    const mapY = (dt: number) => y0 + ph - Math.min(Math.max(dt, 0), 1) * ph;
+
+    ctx.beginPath();
+    ctx.strokeStyle = '#34d399';
+    ctx.lineWidth = 2.2;
+    track.forEach((p, idx) => {
+      const x = mapX(p.cosmic_time_gyr);
+      const y = mapY(p.disk_to_total);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    ctx.font = `10.5px ${UI_MONO}`;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#34d399';
+    ctx.fillText('Kinematic D/T(t)', x0 + 10, y0 + 14);
+  }
+
+  private exportPython(): void {
+    if (!this.lastResponse) return;
+    const blob = new Blob([this.lastResponse.run_pynbody_tangos_py], { type: 'text/x-python' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'run_pynbody_tangos.py';
+    a.click();
+    URL.revokeObjectURL(url);
+    this.opts.onNotify?.('Exported run_pynbody_tangos.py', 'Ready to execute with local pynbody and tangos');
+  }
+
+  private copyBibtex(): void {
+    if (!this.lastResponse) return;
+    void navigator.clipboard?.writeText(this.lastResponse.bibtex);
+    this.opts.onNotify?.('Copied BibTeX citations', 'Pontzen et al. (2013) and Pontzen & Tremmel (2018)');
+  }
+}

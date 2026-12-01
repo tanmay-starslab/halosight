@@ -1558,6 +1558,15 @@ function bootstrap(): void {
   const openCloudyToolkit = (opts?: { popout?: boolean; presetId?: string }) => {
     void cloudyToolkitModal.open(opts);
   };
+  const pynbodyToolkitModal = createLazyModal(
+    'pynbodyToolkit',
+    () => import('./components/PynbodyToolkitModal'),
+    (m) => new m.PynbodyToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const openPynbodyToolkit = (opts?: { popout?: boolean; presetId?: string }) => {
+    void pynbodyToolkitModal.open(opts);
+  };
   const habitabilityEbmModal = createLazyModal(
     'habitabilityEbm',
     () => import('./components/HabitabilityEbmModal'),
@@ -2365,6 +2374,12 @@ function bootstrap(): void {
       case 'cloudy-toolkit':
       case 'cloudy-studio':
         openCloudyToolkit({ presetId: presetId ?? undefined });
+        return true;
+      case 'pynbody':
+      case 'tangos':
+      case 'pynbody-tangos':
+      case 'pynbody-toolkit':
+        openPynbodyToolkit({ presetId: presetId ?? undefined });
         return true;
       case 'voigt-lab':
       case 'voigt':
@@ -4519,6 +4534,7 @@ function bootstrap(): void {
   const labsHubModal = new LabsHubModal({
     onOpenVoigtLab: () => openVoigtLab(),
     onOpenCloudyToolkit: () => openCloudyToolkit(),
+    onOpenPynbodyToolkit: () => openPynbodyToolkit(),
     onOpenBlindFinder: () => openBlindFinder(),
     onOpenBayesianLab: () => openBayesianLab(),
     onOpenIonZoom: () => openIonZoomFromHub(),

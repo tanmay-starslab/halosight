@@ -214,10 +214,48 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   },
 ] as const;
 
+export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
+  {
+    id: 'pynbody-tangos',
+    name: 'pynbody / Tangos',
+    domain: 'dynamics',
+    domainLabel: 'Simulation Halo & Disk Profiling',
+    summary: 'Angular-momentum alignment, circularity j_z/j_circ decomposition, radial profiles, and Tangos merger-tree tracks.',
+    citation: 'Pontzen et al. (2013), ASCL 1305.002; Pontzen & Tremmel (2018), ApJS, 237, 23',
+    bibtex: `@misc{Pontzen2013ascl.soft05002P,
+  author       = {Pontzen, Andrew and Roskar, Rok and Stinson, Greg and Woods, Rory},
+  title        = {pynbody: N-Body/SPH analysis for python},
+  howpublished = {Astrophysics Source Code Library, record ascl:1305.002},
+  year         = {2013}
+}
+
+@article{Pontzen2018ApJS..237...23P,
+  author  = {Pontzen, Andrew and Tremmel, Michael},
+  title   = {TANGOS: The Agile Numerical Galaxy Organization System},
+  journal = {ApJS},
+  year    = {2018},
+  volume  = {237},
+  number  = {2},
+  pages   = {23},
+  doi     = {10.3847/1538-4365/aac832}
+}`,
+    nativeEngineLabel: 'Instant Rust Halo & Disk Profiler',
+    externalCodeName: 'pynbody + Tangos',
+    installCmd: 'pip install pynbody tangos',
+    canonicalDeckFilename: 'run_pynbody_tangos.py',
+    supportsPopout: true,
+    deepLinkLabId: 'pynbody-tangos',
+    keywords: ['pynbody', 'tangos', 'halo', 'disk', 'circularity', 'rotation curve', 'toomre', 'merger tree'],
+  },
+] as const;
+
 const registryMap = new Map<string, ExternalToolkitSpec>();
 
 function seedFlagshipToolkits(): void {
   for (const spec of FLAGSHIP_TOOLKIT_SPECS) {
+    registryMap.set(spec.id, spec);
+  }
+  for (const spec of EXTENDED_TOOLKIT_SPECS) {
     registryMap.set(spec.id, spec);
   }
 }
@@ -228,6 +266,9 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'trident-yt': 'trident',
   tridentyt: 'trident',
   'trident-yt-toolkit': 'trident',
+  pynbody: 'pynbody-tangos',
+  tangos: 'pynbody-tangos',
+  'pynbody-toolkit': 'pynbody-tangos',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
@@ -441,6 +482,18 @@ export function generateCanonicalDeckPreview(
         `    start=[0.0, 180.0],  # [V (km/s), sigma (km/s)]`,
         `    degree=4, mdegree=4, moments=4,`,
         `)`,
+      ].join('\n');
+
+    case 'pynbody-tangos':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import pynbody, tangos`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `s = pynbody.load(${JSON.stringify(`${targetStem}.01024`)})`,
+        `s.physical_units()`,
+        `h = s.halos()[1]`,
+        `pynbody.analysis.angmom.faceon(h, cen_size="10 kpc")`,
+        `p = pynbody.analysis.profile.Profile(h, ndim=3, type="log", rmin="0.3 kpc", rmax="35 kpc")`,
       ].join('\n');
 
     default:
