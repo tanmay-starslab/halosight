@@ -1,6 +1,7 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml } from '../utils/mathFormat';
+import { safeFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -1342,30 +1343,59 @@ export class LssBaoModal {
         return arr[arr.length - 1][key];
       };
 
+      const fmtBaoVal = (
+        val: number | null | undefined,
+        err: number | null | undefined,
+      ): string => {
+        if (typeof val !== 'number' || !Number.isFinite(val)) return '—';
+        if (typeof err === 'number' && Number.isFinite(err)) {
+          return `${val.toFixed(2)} ± ${err.toFixed(2)}`;
+        }
+        return val.toFixed(2);
+      };
+
       this.desiTableBodyEl.innerHTML = bm.desi_bao_points
         .map((pt) => {
           const mDm = interp(pt.z_eff, 'dm_over_rd');
           const mDh = interp(pt.z_eff, 'dh_over_rd');
           const mDv = interp(pt.z_eff, 'dv_over_rd');
-          const near = Math.abs(pt.z_eff - d.z) < 0.03;
+          const near = Number.isFinite(pt.z_eff) && Math.abs(pt.z_eff - d.z) < 0.03;
           let residStr = '—';
-          if (pt.dm_over_rd !== null && pt.dm_over_rd_err) {
+          if (
+            typeof pt.dm_over_rd === 'number' &&
+            Number.isFinite(pt.dm_over_rd) &&
+            typeof pt.dm_over_rd_err === 'number' &&
+            Number.isFinite(pt.dm_over_rd_err) &&
+            pt.dm_over_rd_err > 0 &&
+            Number.isFinite(mDm)
+          ) {
             const r = (mDm - pt.dm_over_rd) / pt.dm_over_rd_err;
-            residStr = `${r >= 0 ? '+' : '−'}${Math.abs(r).toFixed(2)}σ`;
-          } else if (pt.dv_over_rd !== null && pt.dv_over_rd_err) {
+            if (Number.isFinite(r)) {
+              residStr = `${r >= 0 ? '+' : '−'}${Math.abs(r).toFixed(2)}σ`;
+            }
+          } else if (
+            typeof pt.dv_over_rd === 'number' &&
+            Number.isFinite(pt.dv_over_rd) &&
+            typeof pt.dv_over_rd_err === 'number' &&
+            Number.isFinite(pt.dv_over_rd_err) &&
+            pt.dv_over_rd_err > 0 &&
+            Number.isFinite(mDv)
+          ) {
             const r = (mDv - pt.dv_over_rd) / pt.dv_over_rd_err;
-            residStr = `${r >= 0 ? '+' : '−'}${Math.abs(r).toFixed(2)}σ`;
+            if (Number.isFinite(r)) {
+              residStr = `${r >= 0 ? '+' : '−'}${Math.abs(r).toFixed(2)}σ`;
+            }
           }
           return `
-          <tr class="lss-row-click ${near ? 'lss-row-highlight' : ''}" data-desi-z="${pt.z_eff.toFixed(3)}">
+          <tr class="lss-row-click ${near ? 'lss-row-highlight' : ''}" data-desi-z="${safeFixed(pt.z_eff, 3, '')}">
             <td><strong>${escapeHtml(pt.tracer)}</strong></td>
-            <td class="mono">${pt.z_eff.toFixed(3)}</td>
-            <td class="mono">${pt.dm_over_rd !== null ? `${pt.dm_over_rd.toFixed(2)} ± ${pt.dm_over_rd_err?.toFixed(2)}` : '—'}</td>
-            <td class="mono">${mDm.toFixed(2)}</td>
-            <td class="mono">${pt.dh_over_rd !== null ? `${pt.dh_over_rd.toFixed(2)} ± ${pt.dh_over_rd_err?.toFixed(2)}` : '—'}</td>
-            <td class="mono">${mDh.toFixed(2)}</td>
-            <td class="mono">${pt.dv_over_rd !== null ? `${pt.dv_over_rd.toFixed(2)} ± ${pt.dv_over_rd_err?.toFixed(2)}` : '—'}</td>
-            <td class="mono">${mDv.toFixed(2)}</td>
+            <td class="mono">${safeFixed(pt.z_eff, 3)}</td>
+            <td class="mono">${fmtBaoVal(pt.dm_over_rd, pt.dm_over_rd_err)}</td>
+            <td class="mono">${safeFixed(mDm, 2)}</td>
+            <td class="mono">${fmtBaoVal(pt.dh_over_rd, pt.dh_over_rd_err)}</td>
+            <td class="mono">${safeFixed(mDh, 2)}</td>
+            <td class="mono">${fmtBaoVal(pt.dv_over_rd, pt.dv_over_rd_err)}</td>
+            <td class="mono">${safeFixed(mDv, 2)}</td>
             <td class="mono">${residStr}</td>
           </tr>`;
         })
