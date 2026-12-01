@@ -951,6 +951,7 @@ function bootstrap(): void {
   let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openTridentYtToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openSwiftToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
   let openVoigtLab = (): void => {};
   let openBlindFinder = (): void => {};
   let openBayesianLab = (_presetId?: string): void => {};
@@ -1362,6 +1363,16 @@ function bootstrap(): void {
       new m.TridentYtToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('trident'),
+      }),
+    lazyModalBase,
+  );
+  const swiftToolkitModal = createLazyModal(
+    'swiftToolkit',
+    () => import('./components/SwiftToolkitModal'),
+    (m) =>
+      new m.SwiftToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('swift'),
       }),
     lazyModalBase,
   );
@@ -2475,6 +2486,12 @@ function bootstrap(): void {
       case 'trident-yt-toolkit':
         openTridentYtToolkit();
         return true;
+      case 'swift':
+      case 'swiftsimio':
+      case 'swift-simio':
+      case 'swift-toolkit':
+        openSwiftToolkit({ presetId: presetId ?? null });
+        return true;
       case 'neutron-star':
       case 'tov':
         openNeutronStar();
@@ -3524,6 +3541,10 @@ function bootstrap(): void {
     void tridentYtToolkitModal.open(opts);
   };
 
+  openSwiftToolkit = (opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }) => {
+    void swiftToolkitModal.open(opts);
+  };
+
   openJwstAlma = () => {
     void jwstAlmaModal.open();
   };
@@ -4555,6 +4576,7 @@ function bootstrap(): void {
     onOpenLyaMcrt: () => openLyaMcrt(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenTridentYtToolkit: () => openTridentYtToolkit(),
+    onOpenSwiftToolkit: () => openSwiftToolkit(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenIfuViewer: () => openIfuViewer(),
     onOpenFrbTomography: () => openFrbTomography(),

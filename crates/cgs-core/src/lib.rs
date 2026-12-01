@@ -101,6 +101,7 @@ pub mod stellar_wind;
 pub mod stretch;
 pub mod substructure;
 pub mod survey;
+pub mod swift_toolkit;
 pub mod tau_attribution;
 pub mod tap_archive;
 pub mod timeseries;
@@ -856,6 +857,13 @@ pub use universal_import::{
     RamsesInfoHeader, SchemaMapping, SupportedFormatInfo, ThermalUnit, TipsyDarkParticle,
     TipsyGasParticle, TipsyHeader, TipsyStarParticle, UnitConversionSpec, UnitPreset,
     UnitPresetInfo, UniversalImportError, VelocityUnit,
+};
+pub use swift_toolkit::{
+    detect_swift_bridge_status, generate_swift_bibtex, generate_swift_params_yml,
+    generate_swiftsimio_script, list_swift_presets, run_swift_toolkit,
+    validate_request as validate_swift_request, AgnMode, BaryonFractionPoint, GasPhaseDiagram,
+    GsmfPoint, PhaseBreakdown, RadialBaryonPoint, SfrdPoint, SwiftBridgeStatus, SwiftKpiSummary,
+    SwiftPresetId, SwiftPresetMeta, SwiftToolkitRequest, SwiftToolkitResult,
 };
 pub use trident_yt_toolkit::{
     canonical_bibtex as trident_yt_bibtex, generate_salsa_catalog_script,

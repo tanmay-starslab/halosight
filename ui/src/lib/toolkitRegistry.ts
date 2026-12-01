@@ -214,10 +214,55 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   },
 ] as const;
 
+export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
+  {
+    id: 'swift',
+    name: 'SWIFT / swiftsimio',
+    domain: 'cosmology',
+    domainLabel: 'Cosmological SPH Simulations',
+    summary:
+      'EAGLE-XL, COLIBRE, and FLAMINGO halo baryon fractions, GSMF, cosmic SFRD(z), and SPHENIX gas-phase diagnostics.',
+    citation: 'Schaller et al. (2024), MNRAS, 530, 2378; Borrow & Borrisov (2020), JOSS, 5, 2430',
+    bibtex: `@article{Schaller2024SWIFT,
+  author  = {Schaller, Matthieu and Borrow, Josh and Draper, Peter W. and others},
+  title   = {SWIFT: A modern highly-parallel gravity and smoothed particle hydrodynamics solver for astrophysical and cosmological applications},
+  journal = {MNRAS},
+  year    = {2024},
+  volume  = {530},
+  number  = {2},
+  pages   = {2378--2419},
+  doi     = {10.1093/mnras/stae922}
+}`,
+    nativeEngineLabel: 'Instant Rust SWIFT SPH Core',
+    externalCodeName: 'SWIFT + swiftsimio',
+    installCmd: 'pip install swiftsimio velociraptor unyt',
+    canonicalDeckFilename: 'run_swiftsimio.py',
+    supportsPopout: true,
+    deepLinkLabId: 'swift',
+    keywords: [
+      'swift',
+      'swiftsimio',
+      'velociraptor',
+      'soap',
+      'eagle-xl',
+      'colibre',
+      'flamingo',
+      'sph',
+      'sphenix',
+      'baryon fraction',
+      'gsmf',
+      'sfrd',
+    ],
+  },
+] as const;
+
 const registryMap = new Map<string, ExternalToolkitSpec>();
 
 function seedFlagshipToolkits(): void {
   for (const spec of FLAGSHIP_TOOLKIT_SPECS) {
+    registryMap.set(spec.id, spec);
+  }
+  for (const spec of EXTENDED_TOOLKIT_SPECS) {
     registryMap.set(spec.id, spec);
   }
 }
@@ -228,6 +273,9 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'trident-yt': 'trident',
   tridentyt: 'trident',
   'trident-yt-toolkit': 'trident',
+  swiftsimio: 'swift',
+  'swift-simio': 'swift',
+  'swift-toolkit': 'swift',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
@@ -441,6 +489,17 @@ export function generateCanonicalDeckPreview(
         `    start=[0.0, 180.0],  # [V (km/s), sigma (km/s)]`,
         `    degree=4, mdegree=4, moments=4,`,
         `)`,
+      ].join('\n');
+
+    case 'swift':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import swiftsimio as sw`,
+        `import unyt`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `data = sw.load(${JSON.stringify(`${targetStem}.hdf5`)})`,
+        `n_h = data.gas.densities.to("g/cm**3") / unyt.mh`,
+        `temp_k = data.gas.temperatures.to("K")`,
       ].join('\n');
 
     default:
