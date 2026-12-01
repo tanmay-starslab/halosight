@@ -84,18 +84,21 @@ async fn probe_python_with_timeout(
     serde_json::from_slice::<PyProbeOutput>(&output.stdout).ok()
 }
 
-/// Strip directory components so no raw host filesystem path is leaked in API responses.
+/// Strip both POSIX (`/`) and Windows (`\`) directory components so no raw host filesystem path
+/// is leaked in API responses regardless of host OS.
 fn sanitize_executable_label(raw: &str) -> String {
-    let base = std::path::Path::new(raw)
-        .file_name()
-        .and_then(|s| s.to_str())
+    let base = raw
+        .trim()
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
         .unwrap_or("python3");
     let cleaned: String = base
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
         .take(32)
         .collect();
-    if cleaned.is_empty() {
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
         "python3".to_string()
     } else {
         cleaned
@@ -324,7 +327,17 @@ mod tests {
         );
         let win_sanitized =
             super::sanitize_executable_label(r"C:\Users\alice\venv\Scripts\python.exe");
-        assert!(!win_sanitized.contains('/') && !win_sanitized.contains('\\'));
+        assert_eq!(win_sanitized, "python.exe");
+        assert_eq!(
+            super::sanitize_executable_label(r"C:\Users/alice\bin/python3.12.exe"),
+            "python3.12.exe"
+        );
+        assert_eq!(
+            super::sanitize_executable_label(r"C:\Users\alice\Scripts\python.exe\"),
+            "python.exe"
+        );
+        assert_eq!(super::sanitize_executable_label(""), "python3");
+        assert_eq!(super::sanitize_executable_label(".."), "python3");
 
         let status = super::detect_local_engine_status_async().await;
         if let Some(ref exe) = status.python_executable {

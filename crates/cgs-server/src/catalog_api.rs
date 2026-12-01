@@ -161,8 +161,19 @@ fn is_csv_path(path: &Path) -> bool {
 }
 
 const CATALOG_BRIDGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-const MAX_CATALOG_BRIDGE_STDOUT_BYTES: usize = 32 * 1024 * 1024; // 32 MiB
+const MIN_CATALOG_BRIDGE_STDOUT_BYTES: usize = 32 * 1024 * 1024; // 32 MiB floor (inspect / small loads)
+const MAX_CATALOG_BRIDGE_STDOUT_BYTES: usize = 512 * 1024 * 1024; // 512 MiB hard ceiling (500k rows × wide catalogs)
+const EXTRACT_STDOUT_BYTES_PER_ROW: usize = 1024; // ~40-50 JSON float64 columns + row_ids per row
 const MAX_CATALOG_BRIDGE_STDERR_BYTES: usize = 256 * 1024; // 256 KiB
+
+fn catalog_bridge_stdout_limit_bytes(max_rows: Option<usize>) -> usize {
+    match max_rows {
+        Some(rows) => rows
+            .saturating_mul(EXTRACT_STDOUT_BYTES_PER_ROW)
+            .clamp(MIN_CATALOG_BRIDGE_STDOUT_BYTES, MAX_CATALOG_BRIDGE_STDOUT_BYTES),
+        None => MIN_CATALOG_BRIDGE_STDOUT_BYTES,
+    }
+}
 
 async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
@@ -259,7 +270,7 @@ async fn run_command_bounded(
         .map_err(|e| format!("Invalid JSON from tng_catalog_bridge.py: {e}"))
 }
 
-fn run_catalog_bridge(args: &[String]) -> Result<serde_json::Value, String> {
+fn run_catalog_bridge(args: &[String], max_stdout_bytes: usize) -> Result<serde_json::Value, String> {
     let bridge = locate_catalog_bridge_script().ok_or_else(|| {
         "Could not locate scripts/tng_catalog_bridge.py; set CGS_CATALOG_BRIDGE".to_string()
     })?;
@@ -271,7 +282,7 @@ fn run_catalog_bridge(args: &[String]) -> Result<serde_json::Value, String> {
         &python,
         &full_args,
         CATALOG_BRIDGE_TIMEOUT,
-        MAX_CATALOG_BRIDGE_STDOUT_BYTES,
+        max_stdout_bytes,
         MAX_CATALOG_BRIDGE_STDERR_BYTES,
     ))
 }
@@ -317,10 +328,13 @@ fn inspect_catalog_blocking(raw_path: &str) -> Result<serde_json::Value, String>
         if is_csv_path(&canonical) {
             return inspect_csv_file(&canonical);
         }
-        let mut val = run_catalog_bridge(&[
-            "--inspect".to_string(),
-            canonical.to_string_lossy().into_owned(),
-        ])?;
+        let mut val = run_catalog_bridge(
+            &[
+                "--inspect".to_string(),
+                canonical.to_string_lossy().into_owned(),
+            ],
+            catalog_bridge_stdout_limit_bytes(None),
+        )?;
         if let Some(fam_str) = val.get("family").and_then(|v| v.as_str()) {
             let fam = CatalogFamily::from_str_loose(fam_str);
             if let Some(obj) = val.as_object_mut() {
@@ -347,7 +361,11 @@ fn inspect_catalog_blocking(raw_path: &str) -> Result<serde_json::Value, String>
         let item = if is_csv_path(&p) {
             inspect_csv_file(&p)
         } else {
-            run_catalog_bridge(&["--inspect".to_string(), p.to_string_lossy().into_owned()]).map(
+            run_catalog_bridge(
+                &["--inspect".to_string(), p.to_string_lossy().into_owned()],
+                catalog_bridge_stdout_limit_bytes(None),
+            )
+            .map(
                 |mut v| {
                     if let Some(fam_str) = v.get("family").and_then(|x| x.as_str()) {
                         let fam = CatalogFamily::from_str_loose(fam_str);
@@ -402,7 +420,7 @@ fn load_single_hdf5_table(
         args.push(grp.to_string());
     }
 
-    let raw_val = run_catalog_bridge(&args)?;
+    let raw_val = run_catalog_bridge(&args, catalog_bridge_stdout_limit_bytes(Some(max_rows)))?;
     let parsed: BridgeExtractPayload = serde_json::from_value(raw_val)
         .map_err(|e| format!("Malformed extract response for '{}': {e}", path.display()))?;
 
@@ -889,6 +907,39 @@ mod tests {
             stderr_err.len() < 512,
             "stderr error message should be capped by max_stderr_bytes, got len {}",
             stderr_err.len()
+        );
+    }
+
+    #[test]
+    fn catalog_bridge_stdout_limit_scales_for_large_max_rows_and_stays_bounded() {
+        // Inspect and small loads keep the 32 MiB floor.
+        assert_eq!(
+            catalog_bridge_stdout_limit_bytes(None),
+            MIN_CATALOG_BRIDGE_STDOUT_BYTES
+        );
+        assert_eq!(
+            catalog_bridge_stdout_limit_bytes(Some(10)),
+            MIN_CATALOG_BRIDGE_STDOUT_BYTES
+        );
+
+        // Default 100k-row load accommodates ~20+ numeric JSON columns without truncation.
+        let default_100k = catalog_bridge_stdout_limit_bytes(Some(100_000));
+        assert!(
+            default_100k >= 96 * 1024 * 1024,
+            "100k-row stdout cap should comfortably exceed 96 MiB, got {default_100k}"
+        );
+
+        // Maximum 500k-row load accommodates wide catalogs (~40+ columns) without truncation.
+        let max_500k = catalog_bridge_stdout_limit_bytes(Some(500_000));
+        assert!(
+            (480 * 1024 * 1024..=MAX_CATALOG_BRIDGE_STDOUT_BYTES).contains(&max_500k),
+            "500k-row stdout cap should be between 480 MiB and 512 MiB, got {max_500k}"
+        );
+
+        // Extreme inputs saturate cleanly at the hard ceiling.
+        assert_eq!(
+            catalog_bridge_stdout_limit_bytes(Some(usize::MAX)),
+            MAX_CATALOG_BRIDGE_STDOUT_BYTES
         );
     }
 }
