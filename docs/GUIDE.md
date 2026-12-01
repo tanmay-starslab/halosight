@@ -1,16 +1,16 @@
-# Cosmic Gas Studio — User Guide (v0.6.0)
+# HaloSight — User Guide (v0.6.0)
 
-**Cosmic Gas Studio** unifies 3D volumetric exploration, exact 16-ion FP64 Voigt absorption-line spectroscopy, CLOUDY c17.03 ionization and emission diagnostics, and local simulation analysis across **4 cosmic scales** spanning 10 orders of magnitude — from **31 AU** molecular filaments to **303 Mpc** cosmological volumes.
+**HaloSight** unifies 3D volumetric exploration, exact 16-ion FP64 Voigt absorption-line spectroscopy, CLOUDY c17.03 ionization and emission diagnostics, and local simulation analysis across **4 cosmic scales** spanning 10 orders of magnitude — from **31 AU** molecular filaments to **303 Mpc** cosmological volumes.
 
 ---
 
 ## 1. Unified Single-Workspace Layout
 
 - **Collapsible Left Object Rail (`⌘B` / `\`):** Browse all **901 real simulated objects** (`ISM (6)`, `CGM (507)`, `ICM (382)`, `IGM (6)`) plus locally opened HDF5/FITS/NPZ datasets with live search, simulation-suite filter pills, favorites, and sorting (`Default`, `Mass`, `Name`).
-- **Categorized `Labs` Menu &amp; Header Compute Pill:** Access all **18 flagship astrophysics labs** organized into 5 clean categories (`Spectroscopy & Fitting`, `ISM, Disks & Multi-Messenger`, `Dynamics, Clusters & Lensing`, `Comparison, Brushing & Movies`, and `Workflow, Compute & Interop`), alongside the live `Local / Remote` HPC compute status pill, **Studio Settings (`⌘,`)**, Publication Math Typography (`STIX Two Math`), and Universal Interactive Tooltips.
+- **Categorized `Labs` Hub &amp; Header Compute Pill:** Access all **88 astrophysics tools** (including the **Dual-Engine Astronomy Toolkits**) organized into 5 categories (`CGM & Spectroscopy`, `Galaxy, ISM & Stars`, `High-Energy & Clusters`, `Cosmology & Exoplanets`, and `Data & Compute`), alongside the live `Local / Remote` HPC compute status pill, **Studio Settings (`⌘,`)**, Publication Math Typography (`STIX Two Math`), and Universal Interactive Tooltips.
 - **3D Volumetric Stage &amp; Left-Docked Controls Rail:** Orbit (left-drag), pan (right-drag), zoom (scroll/pinch) with proportional LOD zoom across `256³` 5-level cubes and adaptive 16-NN `PartType4` stars, snap to reproducible orientations (`Face`, `Edge`, `Iso`, `Reset`), or **`Shift+Click`** anywhere on the halo to aim a live quasar sightline.
 - **Draggable Split Pane (`Alt+1` / `Alt+2` / `Alt+3`):** Switch between Split (`Alt+1`), 3D Focus (`Alt+2`), and Spectra Focus (`Alt+3`). Drag the vertical divider (`30%–72%`, persisted across sessions; double-click or press `0`/`Home`/`Enter` to reset to `50/50`).
-- **Atomic Obsidian Dark &amp; Alabaster Light Themes (`T`):** Synchronizes the host shell, Spectra/Analysis canvases, all 18 lab modals, and the 3D stage in one paint.
+- **Atomic Obsidian Dark &amp; Alabaster Light Themes (`T`):** Synchronizes the host shell, Spectra/Analysis canvases, all 88 Labs Hub modals, and the 3D stage in one paint.
 
 ---
 
@@ -55,19 +55,19 @@ All hosted cubes and TNGS sightlines stream once from Hugging Face and persist u
 - **1D LOS Physical Profile (`LOS`):** Stacked $\log_{10} n_{\mathrm{H}}(s)$, $\log_{10} T(s)$, $\log_{10}(Z/Z_\odot)(s)$, and $v_{\mathrm{LOS}}(s)$ profiles centered at closest approach ($s = 0\,\mathrm{kpc}$) with synchronized dual-canvas hover crosshairs.
 - **Multi-Galaxy Comparison:** Click **Pin as Reference** in Analysis, then select a second galaxy to overlay Reference radial profiles and absorption spectra simultaneously.
 - **Publication Export &amp; Research Sessions:** Composite 2× Retina PNGs in Obsidian Dark or **Light Journal Paper** style, export the **Full Halo Catalog CSV**, or save/load portable `.cgs-session.json` workspace files.
-- **Ask Cosmic Gas Studio (`A`) &amp; 5-Case Spectrum Explainer:** Open the offline-capable Ask Chat drawer grounded in your active halo, $b$, $z$, and detected ions, or launch **How Was This Spectrum Made?** for a 5-stage interactive radiative-transfer laboratory across `ISM`, `CGM`, `ICM`, `IGM`, and `Local Sim (SALSA Voronoi)`.
+- **Ask HaloSight (`A`) &amp; 5-Case Spectrum Explainer:** Open the offline-capable Ask Chat drawer grounded in your active halo, $b$, $z$, and detected ions, or launch **How Was This Spectrum Made?** for a 5-stage interactive radiative-transfer laboratory across `ISM`, `CGM`, `ICM`, `IGM`, and `Local Sim (SALSA Voronoi)`.
 
 ---
 
-## 6. Specialized Astrophysics Labs, Remote HPC & Virtual Observatory
+## 6. Labs Hub (88 Astrophysics Tools), Dual-Engine Toolkits & Virtual Observatory
 
-Open any lab directly from the categorized **`Labs`** menu or via the Fuzzy Command Palette (`⌘K`):
+Open any tool directly from the categorized **`Labs`** hub or via the Fuzzy Command Palette (`⌘K`). The catalog spans **88 tools** across 5 science categories, pairing HaloSight's built-in Rust physics kernels with **Dual-Engine Astronomy Toolkits** (fast local Rust models plus native Python/CLI backends when installed):
 
-- **Spectroscopy &amp; Fitting:** **Voigt &amp; AOD Lab** (Jdaviz/Specviz-grade damped Levenberg-Marquardt multi-component &amp; joint-multiplet Voigt fitting with covariance errors, AIC/BIC, AOD profiles, continuum normalization, ASCII/FITS 1D upload), **Ion Zoom &amp; Multi-Component Analysis**, and **3D FITS IFU Viewer** (moment 0/1/2 maps + spaxel inspection).
-- **ISM, Disks &amp; Multi-Messenger:** **Disk / ISM &amp; HI–H₂ Lab** (stellar circularities $\varepsilon = J_z / J(E)$, rotation curves, `BR06`/`K13`/`GK11` molecular fractions &amp; Kennicutt-Schmidt), **JWST / ALMA Nebular &amp; SED Observatory** (resolved BPT/WHAN maps, PP04/Marino+13/R23 metallicity gradients, Draine &amp; Li+07 energy-balanced Dust SED &amp; JWST/ALMA filter photometry), **Radio Synchrotron &amp; HI 21 cm** (BTFR/SPARC), and **Multi-Messenger &amp; X-Ray Microcalorimeter** (`XRISM`, `Athena X-IFU`, `LEM`, Compton-$y$, SZ, DM, RM).
-- **Dynamics, Clusters &amp; Lensing:** **Gravitational Lensing &amp; Phase-Space Infall** (2D FFT $\kappa, \gamma, \Delta\Sigma(R)$ maps, mock lensed arcs, NFW escape caustics, Rhee+17 zones), **3D Shocks, RPS &amp; X-Ray Cavities**, **Morphology &amp; Cosmic Web** (`Gini/M20`, `CAS`, Sérsic, UVJ, T-Web), and **Merger Tree &amp; SubLink History**.
-- **Comparison, Brushing &amp; Movies:** **Multi-Sim Comparison Studio** (virial/kpc matched cross-suite scorecard, residual maps, phase JSD), **CARTA/DS9 2D Inspector** (regions, PV slices, DS9 `.reg` I/O), **GlueViz Linked Brushing &amp; Lasso** (cross-view composable boolean subsets + 3D mask volumes), **Time-Series &amp; Subbox Movie Studio**, and **Scaling Relations Explorer**.
-- **Workflow, Compute &amp; Interop:** **Remote SSH &amp; HPC Cluster Compute** (Slurm / PBS / LSF / Direct SSH tunnel), **IllustrisTNG 39-Field Multi-Category Search Builder**, **Virtual Observatory** (IVOA VOTable 1.4, SAMP 1.3 hub broadcast to TOPCAT/Aladin/DS9, `.cgs.json` reproducible session bundles, Auto-BibTeX), **Publication Figure Composer**, and **Studio Settings (`⌘,`)**.
+- **CGM &amp; Spectroscopy (`17` tools):** **Voigt &amp; AOD Lab** (damped Levenberg-Marquardt multi-component &amp; joint-multiplet Voigt fitting with covariance errors, AIC/BIC, AOD profiles, continuum normalization, ASCII/FITS 1D upload), **Ion Zoom**, **Blind Line Finder**, **Bayesian CLOUDY MCMC**, **Lyα MCRT**, **3D FITS IFU Viewer**, **FRB Tomography**, **JWST/ALMA Nebular &amp; SED**, **Multi-Sim Comparison Studio**, **Scaling Relations**, and Dual-Engine toolkits (`VPFIT`, `CLOUDY`, `Trident / yt`).
+- **Galaxy, ISM &amp; Stars (`27` tools):** **Disk / ISM &amp; HI–H₂ Lab**, **STARFORGE GMC**, **Chemical Evolution**, **PDR Astrochemistry**, **Galactic Dynamics**, **Mock SPS &amp; SED Fitter**, **MHD Topology**, **Dust Polarization**, **Protoplanetary Disks**, **Stellar Winds**, **Morphology &amp; Cosmic Web**, **Merger Tree &amp; SubLink History**, **Time-Series &amp; Subbox Movie Studio**, and Dual-Engine toolkits (`BAGPIPES`, `pPXF`, `Prospector`, `CIGALE`, `PHOEBE`, `GALFIT`, `SKIRT`, `PyNeb`, `Athena++`, `galpy`, `EAZY / SExtractor`).
+- **High-Energy &amp; Clusters (`13` tools):** **XRISM &amp; SZ Microcalorimeter** (`XRISM`, `Athena X-IFU`, `LEM`, Compton-$y$, SZ), **3D Shocks, RPS &amp; X-Ray Cavities**, **Phase-Space Infall**, **AGN / SMBH**, **GW SMBH**, **X-Ray Binaries**, **Neutron Stars**, **Blazar &amp; Neutrino**, **GRB Afterglows**, **Cosmic Rays**, **Transients**, **Radio Observatory**, and Dual-Engine `XSPEC`.
+- **Cosmology &amp; Exoplanets (`15` tools):** **Gravitational Lensing**, **LSS / BAO**, **21 cm Reionization**, **Exoplanet Atmospheres &amp; Transmission Spectroscopy**, **Transits &amp; Radial Velocities**, and Dual-Engine toolkits (`REBOUND`, `COLOSSUS`, `Halotools`, `pynbody`).
+- **Data &amp; Compute (`16` tools):** **Remote SSH &amp; HPC Cluster Compute** (Slurm / PBS / LSF / Direct SSH tunnel), **IllustrisTNG 39-Field Search Builder**, **Virtual Observatory** (IVOA VOTable 1.4, SAMP 1.3 hub broadcast to TOPCAT/Aladin/DS9, live IVOA TAP/ADQL, `.cgs.json` session bundles, Auto-BibTeX), **CARTA/DS9 2D Inspector**, **GlueViz Linked Brushing &amp; Lasso**, **Publication Figure Composer**, and **Studio Settings (`⌘,`)**.
 
 Open local runs via **File → Open Simulation / Snapshot…** (`⌘O`), the top-right **`Open Sim`** button, or drag-and-drop `.hdf5`, `.h5`, `.fits`, `.fit`, `.npz` files onto the window. Clicking any multi-file `snapdir_*`, shard-0 file (`snapshot_600.0.hdf5`), single cutout, or FITS 3D cube populates a sub-150 ms **Live Simulation Preview Card** showing detected simulation code, shard count, disk footprint, redshift, box/cube dimensions, PartType counts (`Gas`, `DM`, `Stars`, `BH`), and fields before loading into the unified 3D + SALSA Voronoi Spectra engine.
 
@@ -88,12 +88,16 @@ Press **`?`** anywhere (including while focused on the 3D WebGL2 canvas) to disp
 | `Alt+←` / `Alt+→` | Navigate Object History Back / Forward |
 | `⌘Z` / `⇧⌘Z` | Undo / Redo View &amp; Navigation |
 | `V` | Toggle Spectra 16-Panel Grid / Velocity Stack |
-| `F` / `E` / `R` | 3D Camera Face-On / Edge-On / Re-center |
+| `1` / `2` / `3` / `0` | 3D Camera Presets (Face-On / Edge-On / Iso / Reset) |
+| `R` | Re-center 3D Camera |
+| `F` | Bookmark Favorite Halo |
+| `E` | Export Studio &amp; Session |
+| `Shift+E` | Toggle Explorer / Research Mode |
 | `Shift+Click` (3D) | Aim Live Quasar Sightline at Impact Parameter |
 | `B` / `Alt+Drag` (3D) | Toggle 3D ROI Probe &amp; Drag Box for Histograms &amp; `n×n` Bundle |
 | `Shift+Drag` (Ion Zoom) | Measure Custom-Window $W_r$ &amp; $\log_{10} N_{\mathrm{AOD}}$ Caliper |
 | `O` / `H` | Toggle Auto-Orbit / Hands-Free Webcam Tracking |
 | `Space` | Re-cast 16-Ion Sightline Ray |
 | `T` | Toggle Dark Obsidian / Light Alabaster Theme |
-| `A` | Toggle Ask Cosmic Gas Studio Chat Drawer |
+| `A` | Toggle Ask HaloSight Chat Drawer |
 | `Esc` | Close Open Modal / Drawer |

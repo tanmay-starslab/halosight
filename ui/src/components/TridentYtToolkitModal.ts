@@ -1,7 +1,7 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { workspaceRouter } from '../state/workspaceRouter';
-import { escapeHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 
 export type SimCodeId =
@@ -1375,10 +1375,8 @@ export class TridentYtToolkitModal {
     });
     ctx.stroke();
 
-    ctx.fillStyle = cyan;
     ctx.font = '10.5px ui-monospace, SFMono-Regular, monospace';
-    ctx.textAlign = 'left';
-    ctx.fillText('n_H', 4, padT + 10);
+    drawMathText(ctx, 'n_H', 4, padT + 10, { align: 'left', color: cyan });
     ctx.fillStyle = coral;
     ctx.textAlign = 'right';
     ctx.fillText('T (K)', w - 4, padT + 10);
