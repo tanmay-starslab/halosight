@@ -444,7 +444,9 @@ export class ExoplanetSpecModal {
   private eclipseCanvas!: HTMLCanvasElement;
   private snCanvas!: HTMLCanvasElement;
 
+  private abortCtrl: AbortController | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private unsubStore: (() => void) | null = null;
 
   constructor(private opts: ExoplanetSpecModalOptions = {}) {
     this.el = document.createElement('div');
@@ -453,7 +455,7 @@ export class ExoplanetSpecModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -481,10 +483,30 @@ export class ExoplanetSpecModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.cancelPendingRequests();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  dispose(): void {
+    this.openFlag = false;
+    this.cancelPendingRequests();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+  }
+
+  private cancelPendingRequests(): void {
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.reqSeq += 1;
   }
 
   private renderShell(): void {
@@ -1018,6 +1040,9 @@ export class ExoplanetSpecModal {
   }
 
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Running RT…';
     try {
@@ -1026,25 +1051,29 @@ export class ExoplanetSpecModal {
         fetch(`${API_BASE}/api/exoplanet/analyze`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
           body: JSON.stringify(this.buildRequestPayload()),
         }).then(async (r) => {
+          if (ctrl.signal.aborted || seq !== this.reqSeq) return;
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
           const json = (await r.json()) as ExoplanetSpecResult;
-          if (seq === this.reqSeq) this.data = json;
+          if (!ctrl.signal.aborted && seq === this.reqSeq) this.data = json;
         }),
       );
 
       if (loadBenchmarks || !this.benchmarks) {
         tasks.push(
-          fetch(`${API_BASE}/api/exoplanet/benchmarks`).then(async (r) => {
+          fetch(`${API_BASE}/api/exoplanet/benchmarks`, { signal: ctrl.signal }).then(async (r) => {
+            if (ctrl.signal.aborted || seq !== this.reqSeq) return;
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
-            this.benchmarks = (await r.json()) as ExoplanetBenchmarksBundle;
+            const bench = (await r.json()) as ExoplanetBenchmarksBundle;
+            if (!ctrl.signal.aborted && seq === this.reqSeq) this.benchmarks = bench;
           }),
         );
       }
 
       await Promise.all(tasks);
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
 
       if (this.data) {
         const shortName = this.data.preset_name.split('(')[0].trim();
@@ -1056,6 +1085,7 @@ export class ExoplanetSpecModal {
         this.redrawActiveTab();
       }
     } catch (err) {
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.statusEl.textContent = `Error: ${msg}`;
     }

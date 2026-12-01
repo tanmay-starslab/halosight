@@ -495,7 +495,9 @@ export class AgnSmbhModal {
 
   private debounceTimer: number | null = null;
   private reqSeq = 0;
+  private abortCtrl: AbortController | null = null;
   private resizeObs: ResizeObserver | null = null;
+  private unsubStore: (() => void) | null = null;
 
   // DOM slots
   private statusEl!: HTMLElement;
@@ -531,7 +533,7 @@ export class AgnSmbhModal {
     this.render();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openState && (changed.has('theme') || changed.has('colorblindSafe'))) {
         requestAnimationFrame(() => this.drawActiveTab());
       }
@@ -559,10 +561,30 @@ export class AgnSmbhModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openState) return;
     this.openState = false;
+    this.cancelPendingRequests();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  dispose(): void {
+    this.openState = false;
+    this.cancelPendingRequests();
+    this.resizeObs?.disconnect();
+    this.resizeObs = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+  }
+
+  private cancelPendingRequests(): void {
+    if (this.debounceTimer !== null) {
+      window.clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.reqSeq += 1;
   }
 
   private render(): void {
@@ -1082,12 +1104,15 @@ export class AgnSmbhModal {
   }
 
   private async fetchAll(): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Computing...';
     try {
       const benchPromise = this.benchmarks
         ? Promise.resolve(this.benchmarks)
-        : fetch(`${API_BASE}/api/agn/benchmarks`).then((r) => {
+        : fetch(`${API_BASE}/api/agn/benchmarks`, { signal: ctrl.signal }).then((r) => {
             if (!r.ok) throw new Error(`Benchmarks HTTP ${r.status}`);
             return r.json() as Promise<AgnBenchmarksBundle>;
           });
@@ -1095,6 +1120,7 @@ export class AgnSmbhModal {
       const sedPromise = fetch(`${API_BASE}/api/agn/sed`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(this.buildSedPayload()),
       }).then((r) => {
         if (!r.ok) throw new Error(`SED HTTP ${r.status}`);
@@ -1104,6 +1130,7 @@ export class AgnSmbhModal {
       const scalingPromise = fetch(`${API_BASE}/api/agn/scaling`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(this.buildScalingPayload()),
       }).then((r) => {
         if (!r.ok) throw new Error(`Scaling HTTP ${r.status}`);
@@ -1111,7 +1138,7 @@ export class AgnSmbhModal {
       });
 
       const [bench, sed, scaling] = await Promise.all([benchPromise, sedPromise, scalingPromise]);
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.benchmarks = bench;
       this.sedData = sed;
       this.scalingData = scaling;
@@ -1121,11 +1148,13 @@ export class AgnSmbhModal {
       const revResp = await fetch(`${API_BASE}/api/agn/reverberation`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(this.buildReverbPayload(logL5100)),
       });
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       if (!revResp.ok) throw new Error(`Reverberation HTTP ${revResp.status}`);
       const rev = (await revResp.json()) as ReverberationResult;
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.reverbData = rev;
 
       const totalMs = (sed.elapsed_ms + rev.elapsed_ms + scaling.elapsed_ms).toFixed(1);
@@ -1133,29 +1162,34 @@ export class AgnSmbhModal {
       this.renderKpiStrip();
       this.drawActiveTab();
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.statusEl.textContent = `Error: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
 
   private async fetchReverberationOnly(): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Running ICCF...';
     try {
       const resp = await fetch(`${API_BASE}/api/agn/reverberation`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(this.buildReverbPayload()),
       });
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       if (!resp.ok) throw new Error(`Reverberation HTTP ${resp.status}`);
       const rev = (await resp.json()) as ReverberationResult;
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.reverbData = rev;
       this.statusEl.textContent = `ICCF OK | ${rev.elapsed_ms.toFixed(1)} ms`;
       this.renderKpiStrip();
       this.drawActiveTab();
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.statusEl.textContent = `Error: ${err instanceof Error ? err.message : String(err)}`;
     }
   }

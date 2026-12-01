@@ -371,7 +371,11 @@ export class CosmoEvolutionModal {
   private accretionCanvas!: HTMLCanvasElement;
   private metalsCanvas!: HTMLCanvasElement;
 
+  private abortCtrl: AbortController | null = null;
+  private scanAbortCtrl: AbortController | null = null;
+  private scanReqSeq = 0;
   private resizeObserver: ResizeObserver | null = null;
+  private unsubStore: (() => void) | null = null;
 
   constructor(private opts: CosmoEvolutionModalOptions = {}) {
     this.el = document.createElement('div');
@@ -380,7 +384,7 @@ export class CosmoEvolutionModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -409,10 +413,34 @@ export class CosmoEvolutionModal {
     if (!this.openFlag) return;
     this.stopPlayback();
     this.openFlag = false;
+    this.cancelPendingRequests();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  dispose(): void {
+    this.stopPlayback();
+    this.openFlag = false;
+    this.cancelPendingRequests();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+  }
+
+  private cancelPendingRequests(): void {
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.reqSeq += 1;
+    this.scanAbortCtrl?.abort();
+    this.scanAbortCtrl = null;
+    this.scanReqSeq += 1;
   }
 
   private renderShell(): void {
@@ -1034,19 +1062,25 @@ export class CosmoEvolutionModal {
   }
 
   private async refreshAll(): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Integrating…';
     try {
       const resp = await fetch(`${API_BASE}/api/cosmo-evo/analyze`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(this.buildPayload()),
       });
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       if (!resp.ok) {
         throw new Error(`Analyze HTTP ${resp.status}`);
       }
-      this.data = (await resp.json()) as CosmoEvoResult;
+      const nextData = (await resp.json()) as CosmoEvoResult;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      this.data = nextData;
       this.epochSlider.max = String(Math.max(1, this.data.steps.length - 1));
       this.epochIdx = Math.min(this.epochIdx, this.data.steps.length - 1);
       this.epochSlider.value = String(this.epochIdx);
@@ -1059,7 +1093,7 @@ export class CosmoEvolutionModal {
       this.renderBenchmarkTable();
       this.redrawActiveTab();
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('Cosmological Assembly API Error', String(err));
     }
@@ -1071,14 +1105,21 @@ export class CosmoEvolutionModal {
       this.scanStatusEl.textContent = 'Enter a directory path';
       return;
     }
+    this.scanAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.scanAbortCtrl = ctrl;
+    const seq = ++this.scanReqSeq;
     this.scanStatusEl.textContent = 'Scanning…';
     try {
       const resp = await fetch(`${API_BASE}/api/cosmo-evo/scan-dir`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({ directory: dir }),
       });
+      if (ctrl.signal.aborted || seq !== this.scanReqSeq) return;
       const json = (await resp.json()) as SnapshotScanResult & { error?: string };
+      if (ctrl.signal.aborted || seq !== this.scanReqSeq) return;
       if (!resp.ok) {
         throw new Error(json.error ?? `HTTP ${resp.status}`);
       }
@@ -1086,6 +1127,7 @@ export class CosmoEvolutionModal {
       this.renderScanTable();
       uisfx.play('select');
     } catch (err) {
+      if (ctrl.signal.aborted || seq !== this.scanReqSeq) return;
       this.scanStatusEl.textContent = 'Scan rejected / failed';
       this.scanTableBodyEl.innerHTML = `
         <tr>

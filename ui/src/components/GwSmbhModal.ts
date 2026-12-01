@@ -394,7 +394,10 @@ export class GwSmbhModal {
   private recoilGaugeCanvas!: HTMLCanvasElement;
   private emLightcurveCanvas!: HTMLCanvasElement;
 
+  private abortCtrl: AbortController | null = null;
+  private benchAbortCtrl: AbortController | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private unsubStore: (() => void) | null = null;
 
   constructor(private opts: GwSmbhModalOptions = {}) {
     this.el = document.createElement('div');
@@ -403,7 +406,7 @@ export class GwSmbhModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -431,10 +434,32 @@ export class GwSmbhModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.cancelPendingRequests();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  dispose(): void {
+    this.openFlag = false;
+    this.cancelPendingRequests();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+  }
+
+  private cancelPendingRequests(): void {
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.benchAbortCtrl?.abort();
+    this.benchAbortCtrl = null;
+    this.reqSeq += 1;
   }
 
   private renderShell(): void {
@@ -874,16 +899,30 @@ export class GwSmbhModal {
   }
 
   private async fetchBenchmarks(): Promise<void> {
-    const resp = await fetch(`${API_BASE}/api/gw/benchmarks`);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    this.benchmarks = (await resp.json()) as GwBenchmarksBundle;
-    this.renderPtaBenchmarksTable();
-    if (this.openFlag && this.activeTab === 'sgwb') {
-      requestAnimationFrame(() => this.redrawActiveTab());
+    this.benchAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.benchAbortCtrl = ctrl;
+    try {
+      const resp = await fetch(`${API_BASE}/api/gw/benchmarks`, { signal: ctrl.signal });
+      if (ctrl.signal.aborted) return;
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const bench = (await resp.json()) as GwBenchmarksBundle;
+      if (ctrl.signal.aborted) return;
+      this.benchmarks = bench;
+      this.renderPtaBenchmarksTable();
+      if (this.openFlag && this.activeTab === 'sgwb') {
+        requestAnimationFrame(() => this.redrawActiveTab());
+      }
+    } catch (err) {
+      if (ctrl.signal.aborted) return;
+      throw err;
     }
   }
 
   private async fetchAnalysis(): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.loading = true;
     this.setStatus('Computing...');
@@ -891,11 +930,13 @@ export class GwSmbhModal {
       const resp = await fetch(`${API_BASE}/api/gw/analyze`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(this.buildRequestPayload()),
       });
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const json = (await resp.json()) as GwSmbhAnalysisResult;
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.data = json;
       this.loading = false;
       this.setStatus(`${json.elapsed_ms.toFixed(1)} ms`);
@@ -905,7 +946,7 @@ export class GwSmbhModal {
       this.syncBadges();
       requestAnimationFrame(() => this.redrawActiveTab());
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.loading = false;
       this.setStatus('Offline');
       this.opts.onNotify?.('GW SMBH API Unavailable', String(err));
