@@ -1,6 +1,6 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
-import { escapeHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -1358,7 +1358,12 @@ export class XrayBinaryModal {
     ctx.save();
     ctx.translate(15, padT + ph / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillText('Normalized Relativistic Fe Kα Energy Flux F_E', 0, 0);
+    drawMathText(ctx, 'Normalized Relativistic Fe Kα Energy Flux F_{E}', 0, 0, {
+      align: 'center',
+      color: th.text,
+      size: 11,
+      weight: 600,
+    });
     ctx.restore();
   }
 
@@ -1742,7 +1747,12 @@ export class XrayBinaryModal {
     ctx.save();
     ctx.translate(15, padT + ph / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillText('E F(E) [erg s^-1 cm^-2]', 0, 0);
+    drawMathText(ctx, 'E F(E) [erg s^{-1} cm^{-2}]', 0, 0, {
+      align: 'center',
+      color: th.text,
+      size: 11,
+      weight: 600,
+    });
     ctx.restore();
   }
 
@@ -2096,7 +2106,12 @@ export class XrayBinaryModal {
     }
     ctx.textAlign = 'right';
     for (const le of [-3.5, -3.0, -2.5, -2.0, -1.5, -1.0, -0.5]) {
-      ctx.fillText(`10^${le.toFixed(1)}`, padL - 6, yOfEdd(le) + 3.5);
+      drawMathText(ctx, `10^{${le.toFixed(1)}}`, padL - 6, yOfEdd(le) + 3.5, {
+        align: 'right',
+        color: th.textSec,
+        size: 10.5,
+        family: UI_MONO,
+      });
     }
 
     ctx.fillStyle = th.text;
@@ -2289,7 +2304,12 @@ export class XrayBinaryModal {
     ctx.save();
     ctx.translate(14, padT + ph / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillText('log10 L(5 GHz Radio) [erg s^-1]', 0, 0);
+    drawMathText(ctx, 'log_{10} L(5 GHz Radio) [erg s^{-1}]', 0, 0, {
+      align: 'center',
+      color: th.text,
+      size: 11,
+      weight: 600,
+    });
     ctx.restore();
   }
 }

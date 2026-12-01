@@ -2,10 +2,12 @@ import { APP_VERSION } from '../data/catalog';
 import { macroStore, type MacroStoreState } from '../state/macroStore';
 import { getBrandLogoOption, settingsStore } from '../state/settings';
 import { store } from '../state/store';
+import type { WorkspaceId } from '../state/workspaceRouter';
 import type { LayoutMode, StudioState, UiMode } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
+import { WorkspaceBar } from './WorkspaceBar';
 
 export const GITHUB_REPO_URL = 'https://github.com/tanmay-starslab/halosight';
 
@@ -90,7 +92,8 @@ export interface TopHeaderActions {
   onOpenLabsHub?: () => void;
   onSetUiMode?: (mode: UiMode) => void;
   onResetSplitRatio?: () => void;
-  onPopOutWorkspace?: () => void;
+  onSelectWorkspace?: (ws: WorkspaceId) => void;
+  onPopOutWorkspace?: (ws?: WorkspaceId) => void;
 }
 
 type MenuName = 'file' | 'view' | 'help' | null;
@@ -191,6 +194,7 @@ export class TopHeader {
   private macroPillBtn!: HTMLButtonElement;
   private macroPillLabelEl!: HTMLElement;
   private macroPillCountEl!: HTMLElement;
+  private workspaceBar!: WorkspaceBar;
   private openMenu: MenuName = null;
   private actions: TopHeaderActions;
 
@@ -454,15 +458,18 @@ export class TopHeader {
         </nav>
       </div>
 
-      <button
-        type="button"
-        class="header-breadcrumb"
-        data-slot="breadcrumb"
-        data-action="open-palette"
-        data-tip-title="Search objects and commands"
-        data-tip-shortcut="⌘K"
-        aria-label="Open Command Palette"
-      ></button>
+      <div class="header-center">
+        <div class="header-ws-slot" data-slot="workspace-nav"></div>
+        <button
+          type="button"
+          class="header-breadcrumb"
+          data-slot="breadcrumb"
+          data-action="open-palette"
+          data-tip-title="Search objects and commands"
+          data-tip-shortcut="⌘K"
+          aria-label="Open Command Palette"
+        ></button>
+      </div>
 
       <div class="header-right">
         <div
@@ -491,7 +498,7 @@ export class TopHeader {
           >Research</button>
         </div>
 
-        <div class="segmented" role="group" aria-label="Workspace layout">
+        <div class="segmented header-layout-group" role="group" aria-label="Workspace layout">
           <button class="segmented-btn" data-layout="split" data-tip-title="Split" data-tip-shortcut="Alt+1">Split</button>
           <button class="segmented-btn" data-layout="3d" data-tip-title="3D only" data-tip-shortcut="Alt+2">3D</button>
           <button class="segmented-btn" data-layout="spectra" data-tip-title="Spectra only" data-tip-shortcut="Alt+3">Spectra</button>
@@ -522,15 +529,6 @@ export class TopHeader {
           <span class="header-macro-label" data-slot="macro-pill-label">Rec</span>
           <span class="header-macro-count" data-slot="macro-pill-count" hidden>0</span>
         </button>
-
-        <button
-          type="button"
-          class="header-pill-btn"
-          data-cmd="open-hdf5"
-          data-tip-title="Open simulation or snapshot"
-          data-tip-shortcut="⌘O"
-          aria-label="Open Simulation"
-        >Open</button>
 
         <button
           type="button"
@@ -566,6 +564,15 @@ export class TopHeader {
         </button>
       </div>
     `;
+
+    const wsSlot = this.el.querySelector<HTMLElement>('[data-slot="workspace-nav"]');
+    if (wsSlot) {
+      this.workspaceBar = new WorkspaceBar({
+        onSelectWorkspace: (ws) => this.actions.onSelectWorkspace?.(ws),
+        onPopOutWorkspace: (ws) => this.actions.onPopOutWorkspace?.(ws),
+      });
+      wsSlot.appendChild(this.workspaceBar.el);
+    }
 
     this.breadcrumbEl = this.el.querySelector('[data-slot="breadcrumb"]')!;
     this.themeBtn = this.el.querySelector('[data-action="toggle-theme"]')!;
@@ -1175,7 +1182,9 @@ export class TopHeader {
 
   private sync(state: StudioState): void {
     for (const [mode, btn] of this.layoutBtns) {
-      btn.classList.toggle('active', state.layoutMode === mode);
+      const active = state.layoutMode === mode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
     }
 
     for (const [mode, btn] of this.uiModeBtns) {

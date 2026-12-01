@@ -505,7 +505,7 @@ export class TransientsModal {
           </button>
           <button type="button" class="trn-tab-btn" role="tab" aria-selected="false" data-tab="tde"
             data-tip-title="TDE Fallback & Hills Mass Plane"
-            data-tip="Exact tidal radius vs. Schwarzschild/Kerr capture Hills mass and t^-5/3 fallback luminosity against Eddington limit.">
+            data-tip="Exact tidal radius vs. Schwarzschild/Kerr capture Hills mass and t⁻⁵/³ fallback luminosity against Eddington limit.">
             ${formatMathHtml('3. TDE Fallback & Hills Mass Plane')}
           </button>
           <button type="button" class="trn-tab-btn" role="tab" aria-selected="false" data-tab="snr"
@@ -1119,7 +1119,7 @@ export class TransientsModal {
       {
         label: formatMathHtml('TDE Hills $M_{\\rm Hills}$'),
         value: `${fmtSci(tde.m_hills_kerr_msun, 2)} M☉`,
-        sub: tde.is_direct_capture_kerr ? 'Direct Horizon Capture' : `R_t / R_s = ${tde.r_tidal_over_r_schw.toFixed(1)}`,
+        sub: tde.is_direct_capture_kerr ? 'Direct Horizon Capture' : `Rₜ / Rₛ = ${tde.r_tidal_over_r_schw.toFixed(1)}`,
         tone: tde.is_direct_capture_kerr ? 'warn' : 'ok',
       },
       {
@@ -1151,15 +1151,15 @@ export class TransientsModal {
     setBadge('kn-color-badge', `1d->5d: +${kn.delta_g_ks_1_to_5d.toFixed(2)} mag`);
     setBadge(
       'tde-hills-badge',
-      tde.is_direct_capture_kerr ? 'Direct Capture (Swallowed)' : `Disruptable (R_t = ${tde.r_tidal_over_r_schw.toFixed(1)} R_s)`,
+      tde.is_direct_capture_kerr ? 'Direct Capture (Swallowed)' : `Disruptable (Rₜ = ${tde.r_tidal_over_r_schw.toFixed(1)} Rₛ)`,
     );
-    setBadge('tde-edd-badge', `Mdot/Mdot_Edd = ${fmtSci(tde.eddington_ratio_peak, 2)}`);
-    setBadge('snr-phase-badge', `t_sf = ${(snr.t_sf_yr / 1e3).toFixed(1)} kyr | R_sf = ${snr.r_sf_pc.toFixed(1)} pc`);
+    setBadge('tde-edd-badge', `Ṁ/Ṁ(Edd) = ${fmtSci(tde.eddington_ratio_peak, 2)}`);
+    setBadge('snr-phase-badge', `t(sf) = ${(snr.t_sf_yr / 1e3).toFixed(1)} kyr | R(sf) = ${snr.r_sf_pc.toFixed(1)} pc`);
     const shortSnap = snr.snapshot_env?.snapshot_name.split('(')[0].trim().slice(0, 18) ?? '';
     this.snrSnapBadgeEl.textContent =
       snr.from_snapshot && snr.snapshot_env
-        ? `Snap: ${shortSnap} (n_H = ${fmtSci(snr.n_h_cm3, 2)})`
-        : `Manual ISM (n_H = ${fmtSci(snr.n_h_cm3, 2)})`;
+        ? `Snap: ${shortSnap} (nₕ = ${fmtSci(snr.n_h_cm3, 2)})`
+        : `Manual ISM (nₕ = ${fmtSci(snr.n_h_cm3, 2)})`;
   }
 
   private renderTables(): void {

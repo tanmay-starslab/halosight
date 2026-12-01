@@ -545,7 +545,10 @@ fn ion_lines(
     let spec = ion.spec();
     let lambda_cm = spec.lambda_a * 1e-8;
     let coeff_tau = SQRT_PI_E2_OVER_MEC * spec.f_osc * lambda_cm;
+    let a_prefactor = (spec.gamma_s * lambda_cm) / (4.0 * PI);
+    let two_kb_over_m = (2.0 * K_B_ERG) / (spec.mass_amu * AMU_G);
     let b_turb_cms = cfg.b_turb_kms.max(0.0) * 1e5;
+    let b_turb_sq = b_turb_cms * b_turb_cms;
     let mut total_col = 0.0_f64;
     let mut lines: Vec<(f64, f64, f64, f64)> = Vec::new();
     for cell in samples {
@@ -559,15 +562,14 @@ fn ion_lines(
             continue;
         }
 
-        // Thermal + turbulent Doppler parameter b [km/s]
-        let b_therm_cms = (2.0 * K_B_ERG * cell.temp_k.max(10.0) / (spec.mass_amu * AMU_G)).sqrt();
-        let b_cms = (b_therm_cms * b_therm_cms + b_turb_cms * b_turb_cms)
-            .sqrt()
-            .max(1e4);
+        // Thermal + turbulent Doppler parameter b [cm/s] without redundant sqrt/square round-trip
+        let b_therm_sq = two_kb_over_m * cell.temp_k.max(10.0);
+        let b_cms = (b_therm_sq + b_turb_sq).sqrt().max(1e4);
+        let inv_b_cms = 1.0 / b_cms;
 
         // Damping parameter a = Gamma * lambda / (4 * pi * b)
-        let a_damp = (spec.gamma_s * lambda_cm) / (4.0 * PI * b_cms);
-        let tau_0 = coeff_tau * n_col / b_cms;
+        let a_damp = a_prefactor * inv_b_cms;
+        let tau_0 = coeff_tau * n_col * inv_b_cms;
 
         // Skip negligible cells
         if tau_0 < 1e-7 {
@@ -646,43 +648,94 @@ fn synthesize_ion_spectrum_impl(
         .map(|j| cfg.v_min_kms + (j as f64) * dv_f)
         .collect();
 
+    let inv_dv_f = 1.0 / dv_f;
     let mut tau_f = vec![0.0_f64; n_fine];
-    let mut u_buf = vec![0.0_f64; n_fine];
-    let mut h_buf = vec![0.0_f64; n_fine];
 
-    for &(v0, b_kms, a_damp, tau_0) in &lines {
-        let inv_b_kms = 1.0 / b_kms;
+    // Accumulate a slice of lines into `tau_acc` using caller-owned scratch buffers.
+    let accumulate_lines_simd =
+        |chunk: &[(f64, f64, f64, f64)],
+         tau_acc: &mut [f64],
+         u_buf: &mut [f64],
+         h_buf: &mut [f64]| {
+            for &(v0, b_kms, a_damp, tau_0) in chunk {
+                let inv_b_kms = 1.0 / b_kms;
+                let use_full = tau_0 * a_damp > 1e-4 || tau_0 > 5.0;
+                let (p_start, p_end) = if use_full {
+                    (0usize, n_fine - 1)
+                } else {
+                    let half_w = 12.0 * b_kms;
+                    let p_min = (((v0 - half_w) - cfg.v_min_kms) * inv_dv_f)
+                        .floor()
+                        .max(0.0) as usize;
+                    let p_max = (((v0 + half_w) - cfg.v_min_kms) * inv_dv_f)
+                        .ceil()
+                        .min((n_fine - 1) as f64) as usize;
+                    if p_min > p_max || p_min >= n_fine {
+                        continue;
+                    }
+                    (p_min, p_max)
+                };
 
-        // Evaluate Voigt profile (full wing for strong lines, ±12*b window for weak lines)
-        let use_full = tau_0 * a_damp > 1e-4 || tau_0 > 5.0;
-        let (p_start, p_end) = if use_full {
-            (0usize, n_fine - 1)
-        } else {
-            let half_w = 12.0 * b_kms;
-            let p_min = (((v0 - half_w) - cfg.v_min_kms) / dv_f).floor().max(0.0) as usize;
-            let p_max = (((v0 + half_w) - cfg.v_min_kms) / dv_f)
-                .ceil()
-                .min((n_fine - 1) as f64) as usize;
-            if p_min > p_max || p_min >= n_fine {
-                continue;
+                let span = p_end - p_start + 1;
+                let v_slice = &velocity_f[p_start..=p_end];
+                let u_slice = &mut u_buf[..span];
+                let h_slice = &mut h_buf[..span];
+                for k in 0..span {
+                    u_slice[k] = (v_slice[k] - v0) * inv_b_kms;
+                }
+                voigt_profile_slice(u_slice, a_damp, h_slice);
+                let tau_slice = &mut tau_acc[p_start..=p_end];
+                for k in 0..span {
+                    tau_slice[k] += tau_0 * h_slice[k];
+                }
             }
-            (p_min, p_max)
         };
 
-        if use_batch_simd {
-            let span = p_end - p_start + 1;
-            let v_slice = &velocity_f[p_start..=p_end];
-            let u_slice = &mut u_buf[..span];
-            let h_slice = &mut h_buf[..span];
-            for k in 0..span {
-                u_slice[k] = (v_slice[k] - v0) * inv_b_kms;
-            }
-            voigt_profile_slice(u_slice, a_damp, h_slice);
-            let tau_slice = &mut tau_f[p_start..=p_end];
-            for k in 0..span {
-                tau_slice[k] += tau_0 * h_slice[k];
+    if use_batch_simd {
+        if lines.len() >= 64 && lines.len().saturating_mul(n_fine) >= 131_072 {
+            // Deterministic chunked parallel reduction: each chunk accumulates into its own
+            // optical-depth buffer and partials are summed in fixed chunk order.
+            let n_threads = rayon::current_num_threads().max(1);
+            let chunk_size = lines.len().div_ceil(n_threads).max(16);
+            let partials: Vec<Vec<f64>> = lines
+                .par_chunks(chunk_size)
+                .map(|chunk| {
+                    let mut local_tau = vec![0.0_f64; n_fine];
+                    let mut u_buf = vec![0.0_f64; n_fine];
+                    let mut h_buf = vec![0.0_f64; n_fine];
+                    accumulate_lines_simd(chunk, &mut local_tau, &mut u_buf, &mut h_buf);
+                    local_tau
+                })
+                .collect();
+            for partial in &partials {
+                for (dst, &src) in tau_f.iter_mut().zip(partial.iter()) {
+                    *dst += src;
+                }
             }
         } else {
+            let mut u_buf = vec![0.0_f64; n_fine];
+            let mut h_buf = vec![0.0_f64; n_fine];
+            accumulate_lines_simd(&lines, &mut tau_f, &mut u_buf, &mut h_buf);
+        }
+    } else {
+        for &(v0, b_kms, a_damp, tau_0) in &lines {
+            let inv_b_kms = 1.0 / b_kms;
+            let use_full = tau_0 * a_damp > 1e-4 || tau_0 > 5.0;
+            let (p_start, p_end) = if use_full {
+                (0usize, n_fine - 1)
+            } else {
+                let half_w = 12.0 * b_kms;
+                let p_min = (((v0 - half_w) - cfg.v_min_kms) * inv_dv_f)
+                    .floor()
+                    .max(0.0) as usize;
+                let p_max = (((v0 + half_w) - cfg.v_min_kms) * inv_dv_f)
+                    .ceil()
+                    .min((n_fine - 1) as f64) as usize;
+                if p_min > p_max || p_min >= n_fine {
+                    continue;
+                }
+                (p_min, p_max)
+            };
             for p in p_start..=p_end {
                 let u = (velocity_f[p] - v0) * inv_b_kms;
                 tau_f[p] += tau_0 * faddeeva_voigt_h(a_damp, u);
@@ -695,9 +748,9 @@ fn synthesize_ion_spectrum_impl(
     // Equivalent width W_r = (lambda_0 / c) * integral (1 - F) dv [Angstrom], on the fine grid
     let ew_angstrom: f64 = flux_true_f
         .iter()
-        .map(|&f| (1.0 - f).max(0.0) * dv_f)
+        .map(|&f| (1.0 - f).max(0.0))
         .sum::<f64>()
-        * (spec.lambda_a / C_KMS);
+        * (dv_f * (spec.lambda_a / C_KMS));
 
     // Box-average onto the output pixels (ends clamped to the grid); k == 1 is zero-copy.
     let (tau, flux_true) = if k == 1 {

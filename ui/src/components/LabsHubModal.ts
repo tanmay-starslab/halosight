@@ -9,7 +9,9 @@ import {
   toggleShowExplanationsPreference,
   writeExplainerCollapsed,
 } from '../lib/scienceExplainer';
+import { filterToolkitSpecs, getToolkitRegistry } from '../lib/toolkitRegistry';
 import { store } from '../state/store';
+import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg, type IconName } from './IconSprite';
@@ -40,15 +42,18 @@ export const LABS_HUB_CATEGORIES: readonly LabsHubCategoryMeta[] = [
 
 export type LabHubActionKey =
   | 'onOpenVoigtLab'
+  | 'onOpenCloudyToolkit'
   | 'onOpenBlindFinder'
   | 'onOpenBayesianLab'
   | 'onOpenIonZoom'
   | 'onOpenLyaMcrt'
   | 'onOpenMultiSimCompare'
+  | 'onOpenTridentYtToolkit'
   | 'onOpenScalingExplorer'
   | 'onOpenIfuViewer'
   | 'onOpenFrbTomography'
   | 'onOpenJwstAlma'
+  | 'onOpenJwstNebular'
   | 'onOpenExplainer'
   | 'onOpenOutflowsLab'
   | 'onOpenDiskIsm'
@@ -57,6 +62,7 @@ export type LabHubActionKey =
   | 'onOpenPdrAstrochem'
   | 'onOpenGalacticDynamics'
   | 'onOpenMockSps'
+  | 'onOpenSedFitter'
   | 'onOpenTimeSeries'
   | 'onOpenScaleLadder'
   | 'onOpenMergerHistory'
@@ -79,6 +85,7 @@ export type LabHubActionKey =
   | 'onOpenShocksCavities'
   | 'onOpenMultiMessenger'
   | 'onOpenLssBao'
+  | 'onOpenCamelsSuite'
   | 'onOpenCmbSpectra'
   | 'onOpenReionization'
   | 'onOpenIgmEor'
@@ -109,6 +116,13 @@ export type LabHubActionKey =
   | 'onStartMissionFitsGalaxy';
 
 export type LabsHubActions = Partial<Record<LabHubActionKey, () => void>>;
+
+export interface LabsHubToolkitCallbacks {
+  onPopOutToolkit?: (toolkitId: string) => void;
+  onOpenToolkit?: (toolkitId: string) => void;
+}
+
+export type LabsHubModalOptions = LabsHubActions & LabsHubToolkitCallbacks;
 
 export interface StarterMission {
   readonly id: string;
@@ -197,6 +211,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['bayesian', 'mcmc', 'cloudy', 'photoionization', 'metallicity', 'posterior'],
   },
   {
+    id: 'cloudy-toolkit',
+    actionKey: 'onOpenCloudyToolkit',
+    title: 'CLOUDY Photoionization Studio',
+    description: 'Build .in decks and evaluate 10-ion fractions and cooling curves.',
+    category: 'cgm-spectroscopy',
+    icon: 'scatter',
+    keywords: ['cloudy', 'photoionization', 'cooling', 'hm12', 'fg20', 'agn', 'hden', 'deck'],
+  },
+  {
     id: 'ion-zoom',
     actionKey: 'onOpenIonZoom',
     title: 'Ion Zoom',
@@ -222,6 +245,24 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['compare', 'tng50', 'fire', 'simba', 'eagle', 'benchmark'],
+  },
+  {
+    id: 'trident-yt',
+    actionKey: 'onOpenTridentYtToolkit',
+    title: 'yt / Trident / SALSA Studio',
+    description: 'Multi-code light-ray preview, LSF mock spectra, and Python script export.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['yt', 'trident', 'salsa', 'turk', 'hummels', 'boyd', 'light ray', 'tng', 'fire', 'eagle', 'simba', 'enzo', 'ramses', 'swift'],
+  },
+  {
+    id: 'camels-suite',
+    actionKey: 'onOpenCamelsSuite',
+    title: 'CAMELS Feedback Suite',
+    description: 'Compare IllustrisTNG, SIMBA, and Astrid across 1P and LH feedback parameters.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['camels', 'illustristng', 'simba', 'astrid', 'feedback', 'agn', 'sn', '1p', 'lh', 'baryon'],
   },
   {
     id: 'scaling-explorer',
@@ -258,6 +299,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'jwst-prism',
     keywords: ['jwst', 'alma', 'nircam', 'nirspec', 'photometry', 'submm'],
+  },
+  {
+    id: 'jwst-nebular',
+    actionKey: 'onOpenJwstNebular',
+    title: 'JWST BPT & Nebular Diagnostics',
+    description: 'Analyze NIRSpec/MIRI BPT, VO87, WHAN, direct Tₑ, and doublet nₑ.',
+    category: 'cgm-spectroscopy',
+    icon: 'jwst-prism',
+    keywords: ['jwst', 'nirspec', 'miri', 'bpt', 'vo87', 'whan', 'metallicity', 'te', 'ne'],
   },
   {
     id: 'spectrum-explainer',
@@ -332,6 +382,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'jwst-prism',
     keywords: ['sps', 'sed', 'stellar population', 'dust', 'attenuation'],
+  },
+  {
+    id: 'sed-fitter',
+    actionKey: 'onOpenSedFitter',
+    title: 'Broadband SED MCMC Fitter',
+    description: 'Bayesian affine-invariant MCMC broadband SED fitting with delayed-tau SFH, dust, AGN, and Madau IGM.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['sed', 'mcmc', 'prospector', 'bagpipes', 'photometry', 'sfh', 'dust', 'agn', 'igm', 'jwst'],
   },
   {
     id: 'time-series',
@@ -839,6 +898,9 @@ export class LabsHubModal {
   private countBadgeEl!: HTMLElement;
   private emptyEl!: HTMLElement;
   private missionsEl!: HTMLElement;
+  private toolkitsEl!: HTMLElement;
+  private toolkitsGridEl!: HTMLElement;
+  private toolkitsFilterBtn!: HTMLButtonElement;
   private intuitionStripEl!: HTMLElement;
   private intuitionBodyEl!: HTMLElement;
   private intuitionToggleBtn!: HTMLButtonElement;
@@ -848,6 +910,7 @@ export class LabsHubModal {
   private intuitionPillsEl!: HTMLElement;
   private showExplanationsBtn!: HTMLButtonElement;
   private activeCategory: LabsHubCategoryId = 'all';
+  private toolkitsOnly = false;
   private activeIntuitionId: string = SCIENCE_EXPLAINER_CARDS[0].id;
   private intuitionCollapsed = false;
   private searchQuery = '';
@@ -855,7 +918,7 @@ export class LabsHubModal {
   private previouslyFocused: HTMLElement | null = null;
   private keydownHandler: (e: KeyboardEvent) => void;
 
-  constructor(private readonly actions: LabsHubActions) {
+  constructor(private readonly actions: LabsHubModalOptions) {
     this.el = document.createElement('div');
     this.el.className = 'modal-backdrop labs-hub-backdrop';
     this.el.dataset.labsHubModal = 'true';
@@ -962,6 +1025,13 @@ export class LabsHubModal {
             </div>
             <button
               type="button"
+              class="labs-hub-explainer-toggle labs-hub-toolkits-toggle"
+              data-action="toggle-toolkits-filter"
+              aria-pressed="false"
+              title="Filter to Dual-Engine Pop-Out Astronomy Toolkits"
+            >Toolkits (${getToolkitRegistry().length})</button>
+            <button
+              type="button"
               class="labs-hub-explainer-toggle"
               data-action="toggle-explanations"
               aria-pressed="false"
@@ -990,6 +1060,11 @@ export class LabsHubModal {
           aria-labelledby="${labsHubTabId(this.activeCategory)}"
           data-slot="body"
         >
+          <div class="beginner-callout labs-beginner-callout" data-beginner-callout="labs-intuition" role="note" aria-label="Beginner scientific intuition">
+            <span class="beginner-callout-badge">Guide</span>
+            <span class="beginner-callout-text">Start with Spectrum Explainer or Voigt Line Lab to build intuition for how halo gas temperature, density, and velocity shape absorption lines.</span>
+          </div>
+
           <section
             class="physical-intuition-strip"
             data-slot="physical-intuition-strip"
@@ -1029,6 +1104,17 @@ export class LabsHubModal {
               ${missionsHtml}
             </div>
           </section>
+          <section
+            class="labs-hub-toolkits"
+            data-slot="dual-engine-toolkits"
+            aria-label="Dual-Engine Astronomy Toolkits"
+          >
+            <div class="labs-hub-missions-head">
+              <h3 class="labs-hub-missions-title">Dual-Engine Toolkits</h3>
+              <span class="labs-hub-missions-sub">Instant Rust engine paired with external code bridge</span>
+            </div>
+            <div class="labs-hub-toolkits-grid" data-slot="toolkits-grid"></div>
+          </section>
 
           <div class="labs-hub-grid" data-slot="grid"></div>
           <div class="labs-hub-empty" data-slot="empty" hidden>
@@ -1047,6 +1133,9 @@ export class LabsHubModal {
     this.countBadgeEl = this.el.querySelector<HTMLElement>('[data-slot="count"]')!;
     this.emptyEl = this.el.querySelector<HTMLElement>('[data-slot="empty"]')!;
     this.missionsEl = this.el.querySelector<HTMLElement>('[data-slot="starter-missions"]')!;
+    this.toolkitsEl = this.el.querySelector<HTMLElement>('[data-slot="dual-engine-toolkits"]')!;
+    this.toolkitsGridEl = this.el.querySelector<HTMLElement>('[data-slot="toolkits-grid"]')!;
+    this.toolkitsFilterBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-toolkits-filter"]')!;
     this.intuitionStripEl = this.el.querySelector<HTMLElement>('[data-slot="physical-intuition-strip"]')!;
     this.intuitionBodyEl = this.el.querySelector<HTMLElement>('[data-slot="intuition-body"]')!;
     this.intuitionToggleBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-intuition-collapse"]')!;
@@ -1069,11 +1158,49 @@ export class LabsHubModal {
     this.el.querySelector('[data-action="clear-filter"]')?.addEventListener('click', () => {
       uisfx.play('click');
       this.activeCategory = 'all';
+      this.toolkitsOnly = false;
       this.searchQuery = '';
       this.searchInput.value = '';
       this.syncTabs();
       this.renderGrid();
       this.searchInput.focus();
+    });
+
+    this.toolkitsFilterBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      this.toolkitsOnly = !this.toolkitsOnly;
+      this.syncToolkitsFilterBtn();
+      this.syncTabs();
+      this.renderGrid();
+    });
+
+    this.toolkitsGridEl.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement;
+      const popoutBtn = target.closest<HTMLButtonElement>('[data-action="popout-toolkit"]');
+      if (popoutBtn) {
+        e.stopPropagation();
+        const tkId = popoutBtn.dataset.toolkitId;
+        if (!tkId) return;
+        uisfx.play('popover-open');
+        if (this.actions.onPopOutToolkit) {
+          this.actions.onPopOutToolkit(tkId);
+        } else {
+          workspaceRouter.popOutToolkit(tkId);
+        }
+        return;
+      }
+      const openBtn = target.closest<HTMLElement>('[data-action="open-toolkit"]');
+      if (openBtn) {
+        const tkId = openBtn.dataset.toolkitId;
+        if (!tkId) return;
+        uisfx.play('popover-open');
+        this.close({ silent: true, restoreFocus: false });
+        if (this.actions.onOpenToolkit) {
+          this.actions.onOpenToolkit(tkId);
+        } else {
+          workspaceRouter.popOutToolkit(tkId);
+        }
+      }
     });
 
     this.searchInput.addEventListener('input', () => {
@@ -1103,9 +1230,11 @@ export class LabsHubModal {
     for (const btn of tabButtons) {
       btn.addEventListener('click', () => {
         const cat = (btn.dataset.category ?? 'all') as LabsHubCategoryId;
-        if (cat === this.activeCategory) return;
+        if (cat === this.activeCategory && !this.toolkitsOnly) return;
         uisfx.play('select');
         this.activeCategory = cat;
+        this.toolkitsOnly = false;
+        this.syncToolkitsFilterBtn();
         this.syncTabs();
         this.renderGrid();
       });
@@ -1189,19 +1318,111 @@ export class LabsHubModal {
 
   private syncTabs(): void {
     const tabButtons = Array.from(this.tabsWrap.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
-    syncRovingTablistState(tabButtons, (btn) => btn.dataset.category === this.activeCategory);
-    this.bodyEl.setAttribute('aria-labelledby', labsHubTabId(this.activeCategory));
+    syncRovingTablistState(
+      tabButtons,
+      (btn) => !this.toolkitsOnly && btn.dataset.category === this.activeCategory,
+    );
+    if (this.toolkitsOnly) {
+      this.bodyEl.removeAttribute('aria-labelledby');
+    } else {
+      this.bodyEl.setAttribute('aria-labelledby', labsHubTabId(this.activeCategory));
+    }
+  }
+
+  private syncToolkitsFilterBtn(): void {
+    const total = getToolkitRegistry().length;
+    this.toolkitsFilterBtn.setAttribute('aria-pressed', String(this.toolkitsOnly));
+    this.toolkitsFilterBtn.classList.toggle('active', this.toolkitsOnly);
+    this.toolkitsFilterBtn.textContent = `Toolkits (${total})`;
+  }
+
+  private renderToolkitsSection(): number {
+    const allToolkits = getToolkitRegistry();
+    const visibleToolkits = filterToolkitSpecs(this.searchQuery, 'all', allToolkits);
+    const showSection =
+      this.toolkitsOnly ||
+      (this.activeCategory === 'all' && visibleToolkits.length > 0);
+    this.toolkitsEl.hidden = !showSection;
+    if (!showSection) {
+      this.toolkitsGridEl.innerHTML = '';
+      return 0;
+    }
+
+    this.toolkitsGridEl.innerHTML = visibleToolkits
+      .map(
+        (spec) => `
+          <div class="labs-hub-toolkit-card" data-toolkit-id="${escapeHtml(spec.id)}">
+            <div class="labs-hub-toolkit-top">
+              <button
+                type="button"
+                class="labs-hub-toolkit-open"
+                data-action="open-toolkit"
+                data-toolkit-id="${escapeHtml(spec.id)}"
+              >
+                <span class="labs-hub-toolkit-name">${escapeHtml(spec.name)}</span>
+                <span class="labs-hub-toolkit-domain">${escapeHtml(spec.domainLabel)}</span>
+              </button>
+              ${
+                spec.supportsPopout
+                  ? `<button
+                      type="button"
+                      class="labs-hub-toolkit-popout"
+                      data-action="popout-toolkit"
+                      data-toolkit-id="${escapeHtml(spec.id)}"
+                      aria-label="Pop out ${escapeHtml(spec.name)} toolkit in new window"
+                      title="Open ${escapeHtml(spec.name)} in dedicated full-window companion tab"
+                    >
+                      ${iconSvg('fullscreen', 13)}
+                      <span>Pop Out</span>
+                    </button>`
+                  : ''
+              }
+            </div>
+            <p class="labs-hub-toolkit-summary">${escapeHtml(spec.summary)}</p>
+            <div class="labs-hub-toolkit-badges">
+              <span class="labs-hub-toolkit-badge is-rust">${escapeHtml(spec.nativeEngineLabel)}</span>
+              <span class="labs-hub-toolkit-badge is-bridge">${escapeHtml(spec.externalCodeName)}</span>
+            </div>
+          </div>
+        `,
+      )
+      .join('');
+    return visibleToolkits.length;
   }
 
   private renderGrid(): void {
-    const visible = filterLabsHubEntries(LABS_HUB_CATALOG, this.activeCategory, this.searchQuery);
-    this.missionsEl.hidden = this.activeCategory !== 'all' || this.searchQuery.trim().length > 0;
-    this.countBadgeEl.textContent =
-      visible.length === LABS_HUB_CATALOG.length
-        ? `${LABS_HUB_CATALOG.length} tools`
-        : `${visible.length} of ${LABS_HUB_CATALOG.length} tools`;
+    const visibleToolkitCount = this.renderToolkitsSection();
+    this.syncToolkitsFilterBtn();
 
-    if (visible.length === 0) {
+    if (this.toolkitsOnly) {
+      const totalToolkits = getToolkitRegistry().length;
+      this.missionsEl.hidden = true;
+      this.gridEl.hidden = true;
+      this.gridEl.innerHTML = '';
+      this.countBadgeEl.textContent =
+        visibleToolkitCount === totalToolkits
+          ? `${totalToolkits} toolkits`
+          : `${visibleToolkitCount} of ${totalToolkits} toolkits`;
+      this.emptyEl.hidden = visibleToolkitCount > 0;
+      return;
+    }
+
+    this.gridEl.hidden = false;
+    const visible = filterLabsHubEntries(LABS_HUB_CATALOG, this.activeCategory, this.searchQuery);
+    const hasSearch = this.searchQuery.trim().length > 0;
+    this.missionsEl.hidden = this.activeCategory !== 'all' || hasSearch;
+    if (visible.length === 0 && visibleToolkitCount > 0) {
+      this.countBadgeEl.textContent = `${visibleToolkitCount} ${visibleToolkitCount === 1 ? 'toolkit' : 'toolkits'}`;
+    } else if (hasSearch && visibleToolkitCount > 0) {
+      this.countBadgeEl.textContent = `${visible.length} of ${LABS_HUB_CATALOG.length} tools, ${visibleToolkitCount} ${visibleToolkitCount === 1 ? 'toolkit' : 'toolkits'}`;
+    } else {
+      this.countBadgeEl.textContent =
+        visible.length === LABS_HUB_CATALOG.length
+          ? `${LABS_HUB_CATALOG.length} tools`
+          : `${visible.length} of ${LABS_HUB_CATALOG.length} tools`;
+    }
+
+    if (visible.length === 0 && visibleToolkitCount === 0) {
       this.gridEl.innerHTML = '';
       this.emptyEl.hidden = false;
       return;
@@ -1274,6 +1495,7 @@ export class LabsHubModal {
     this.previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.activeCategory = 'all';
+    this.toolkitsOnly = false;
     this.searchQuery = '';
     this.searchInput.value = '';
     this.syncTabs();
