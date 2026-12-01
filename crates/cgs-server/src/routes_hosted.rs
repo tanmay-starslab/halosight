@@ -3,19 +3,157 @@
 
 use crate::{cache, routes_system::is_upstream_circuit_failure, AppState, HF_ALLOWED_PREFIX};
 use axum::{
+    body::Body,
     extract::{Path as AxumPath, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use bytes::Bytes;
-use cgs_core::atlas::{DiskCache, DiskCacheEntryStatus, DiskCacheRead};
+use cgs_core::atlas::{DiskCache, DiskCacheEntryStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
+use std::time::{Duration, SystemTime};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio_util::io::ReaderStream;
+
+/// Maximum number of concurrent upstream HF/hosted downloads across all clients.
+pub const MAX_CONCURRENT_HF_DOWNLOADS: usize = 4;
+
+/// Streaming read buffer size when serving cached files from disk (64 KiB).
+const DISK_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+static STREAM_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug)]
+enum SingleflightResult {
+    Cached,
+    Failed { status: StatusCode, message: String },
+    CircuitOpen { host: String },
+}
+
+struct SingleflightSlot {
+    tx: watch::Sender<Option<SingleflightResult>>,
+}
+
+struct SingleflightLeaderGuard {
+    coordinator: HfDownloadCoordinator,
+    key: PathBuf,
+    slot: Arc<SingleflightSlot>,
+    settled: bool,
+}
+
+impl SingleflightLeaderGuard {
+    fn finish(mut self, result: SingleflightResult) {
+        self.settled = true;
+        if let Ok(mut map) = self.coordinator.inflight.lock() {
+            if map.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
+                map.remove(&self.key);
+            }
+        }
+        let _ = self.slot.tx.send_replace(Some(result));
+    }
+}
+
+impl Drop for SingleflightLeaderGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            if let Ok(mut map) = self.coordinator.inflight.lock() {
+                if map.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
+                    map.remove(&self.key);
+                }
+            }
+            // Wake followers with `None` so they observe leader cancellation and retry/fallback.
+            let _ = self.slot.tx.send_replace(None);
+        }
+    }
+}
+
+enum SingleflightRole {
+    Leader(SingleflightLeaderGuard),
+    Follower(watch::Receiver<Option<SingleflightResult>>),
+}
+
+/// Bounds concurrent upstream HF/hosted downloads and deduplicates concurrent
+/// requests for the exact same cache path (per-path singleflight).
+#[derive(Clone)]
+pub struct HfDownloadCoordinator {
+    semaphore: Arc<Semaphore>,
+    inflight: Arc<Mutex<HashMap<PathBuf, Arc<SingleflightSlot>>>>,
+}
+
+impl Default for HfDownloadCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HfDownloadCoordinator {
+    pub fn new() -> Self {
+        Self::with_max_concurrent(MAX_CONCURRENT_HF_DOWNLOADS)
+    }
+
+    pub fn with_max_concurrent(max_concurrent: usize) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn begin(&self, cache_path: &Path) -> SingleflightRole {
+        let key = cache_path.to_path_buf();
+        let mut map = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = map.get(&key) {
+            return SingleflightRole::Follower(existing.tx.subscribe());
+        }
+        let (tx, _rx) = watch::channel(None);
+        let slot = Arc::new(SingleflightSlot { tx });
+        map.insert(key.clone(), Arc::clone(&slot));
+        SingleflightRole::Leader(SingleflightLeaderGuard {
+            coordinator: self.clone(),
+            key,
+            slot,
+            settled: false,
+        })
+    }
+
+    async fn acquire_download_permit(&self) -> Option<OwnedSemaphorePermit> {
+        self.semaphore.clone().acquire_owned().await.ok()
+    }
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
 
 pub(crate) async fn try_fetch_remote_hf_bytes(
     state: &AppState,
@@ -25,76 +163,11 @@ pub(crate) async fn try_fetch_remote_hf_bytes(
     let scale_slug = scale?.trim().to_ascii_lowercase();
     let proxy_path = format!("{scale_slug}/{rel_path}");
     let (entry, rel, upstream_url) = resolve_confined_hf_url(state, &proxy_path)?;
-    let mut stale_fallback: Option<Vec<u8>> = None;
-    if let Some(read) = cache_read(&state.cache, state.cache.safe_path(entry.scale, &rel)).await {
-        match read.status {
-            DiskCacheEntryStatus::Fresh => {
-                state.inc_disk_cache_hit();
-                return Some(read.bytes);
-            }
-            DiskCacheEntryStatus::Stale => {
-                stale_fallback = Some(read.bytes);
-            }
-        }
-    }
-
-    let host = cache::extract_url_host(&upstream_url);
-    let Some(permit) = state.circuit_breaker.allow_request(&host) else {
-        state.inc_circuit_open_skip();
-        if let Some(stale) = stale_fallback {
-            state.inc_stale_serve();
-            return Some(stale);
-        }
-        return None;
-    };
-
-    let resp = match state
-        .hosted_http_client
-        .get(&upstream_url)
-        .timeout(Duration::from_secs(4))
-        .send()
+    let cache_path = state.cache.safe_path(entry.scale, &rel)?;
+    fetch_and_cache_to_disk(state, &upstream_url, &cache_path, Some(Duration::from_secs(4)))
         .await
-    {
-        Ok(r) => r,
-        Err(_) => {
-            permit.record_failure();
-            if let Some(stale) = stale_fallback {
-                state.inc_stale_serve();
-                return Some(stale);
-            }
-            return None;
-        }
-    };
-    if !resp.status().is_success() {
-        if is_upstream_circuit_failure(resp.status()) {
-            permit.record_failure();
-        } else {
-            permit.record_success();
-        }
-        if let Some(stale) = stale_fallback {
-            state.inc_stale_serve();
-            return Some(stale);
-        }
-        return None;
-    }
-    let bytes = match read_body_capped(resp).await {
-        Ok(b) => b,
-        Err(e) => {
-            e.record(permit);
-            if let Some(stale) = stale_fallback {
-                state.inc_stale_serve();
-                return Some(stale);
-            }
-            return None;
-        }
-    };
-    permit.record_success();
-    state.inc_disk_cache_miss();
-    if let Some(p) = state.cache.safe_path(entry.scale, &rel) {
-        atomic_write_disk_cache(&state.cache, &p, bytes.clone()).await;
-    }
-    state.invalidate_stats_cache();
-    Some(bytes.into())
+        .ok()?;
+    tokio::fs::read(&cache_path).await.ok()
 }
 
 /// Resolve `{scale}/{rel}` like [`cgs_core::atlas::AtlasRegistry::resolve_hf_url`], but only
@@ -241,119 +314,33 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
             .into_response();
     };
 
+    let Some(cache_path) = state.cache.safe_path(entry.scale, &rel) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid HF cache path" })),
+        )
+            .into_response();
+    };
+
     let content_type = proxy_content_type(&rel);
-
-    // 1. Check local disk cache first (with TTL freshness for stale-while-revalidate)
-    let mut stale_fallback: Option<Vec<u8>> = None;
-    if let Some(read) = cache_read(&state.cache, state.cache.safe_path(entry.scale, &rel)).await {
-        match read.status {
-            DiskCacheEntryStatus::Fresh => {
-                state.inc_disk_cache_hit();
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
-                return (StatusCode::OK, headers, read.bytes).into_response();
-            }
-            DiskCacheEntryStatus::Stale => {
-                stale_fallback = Some(read.bytes);
-            }
-        }
-    }
-
-    // 2. Check per-host circuit breaker before hitting upstream
-    let host = cache::extract_url_host(&upstream_url);
-    let Some(permit) = state.circuit_breaker.allow_request(&host) else {
-        state.inc_circuit_open_skip();
-        if let Some(stale) = stale_fallback {
-            state.inc_stale_serve();
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-            headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-            return (StatusCode::OK, headers, stale).into_response();
-        }
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "error": format!("Upstream circuit breaker open for host {host}")
-            })),
+    match fetch_and_cache_to_disk(&state, &upstream_url, &cache_path, None).await {
+        Ok(cache_header) => match stream_cached_file_response(
+            &cache_path,
+            content_type,
+            cache_header,
+            None,
         )
-            .into_response();
-    };
-
-    // 3. Fetch from Hugging Face and store atomically in local disk cache
-    let resp = match state.hosted_http_client.get(&upstream_url).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            permit.record_failure();
-            if let Some(stale) = stale_fallback {
-                state.inc_stale_serve();
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-                return (StatusCode::OK, headers, stale).into_response();
-            }
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({
-                    "error": format!("Upstream HF fetch failed for {upstream_url}: {e}")
-                })),
+        .await
+        {
+            Ok(resp) => resp,
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Failed streaming cached HF asset: {e}") })),
             )
-                .into_response();
-        }
-    };
-
-    if !resp.status().is_success() {
-        if is_upstream_circuit_failure(resp.status()) {
-            permit.record_failure();
-        } else {
-            permit.record_success();
-        }
-        if let Some(stale) = stale_fallback {
-            state.inc_stale_serve();
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-            headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-            return (StatusCode::OK, headers, stale).into_response();
-        }
-        return (
-            StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-            Json(serde_json::json!({
-                "error": format!("Upstream HF returned HTTP {}", resp.status())
-            })),
-        )
-            .into_response();
+                .into_response(),
+        },
+        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
-
-    let bytes = match read_body_capped(resp).await {
-        Ok(b) => b,
-        Err(e) => {
-            e.record(permit);
-            if let Some(stale) = stale_fallback {
-                state.inc_stale_serve();
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-                return (StatusCode::OK, headers, stale).into_response();
-            }
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({ "error": format!("Failed reading HF body: {e}") })),
-            )
-                .into_response();
-        }
-    };
-
-    permit.record_success();
-    state.inc_disk_cache_miss();
-    if let Some(p) = state.cache.safe_path(entry.scale, &rel) {
-        atomic_write_disk_cache(&state.cache, &p, bytes.clone()).await;
-    }
-    state.invalidate_stats_cache();
-
-    let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    headers.insert("x-cgs-cache", HeaderValue::from_static("MISS"));
-    (StatusCode::OK, headers, bytes).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -394,10 +381,12 @@ impl BodyError {
 }
 
 /// Read an upstream body, refusing anything over `MAX_HF_BODY_BYTES` instead of buffering it.
+#[cfg(test)]
 async fn read_body_capped(resp: reqwest::Response) -> Result<Bytes, BodyError> {
     read_body_limited(resp, MAX_HF_BODY_BYTES).await
 }
 
+#[cfg(test)]
 async fn read_body_limited(mut resp: reqwest::Response, cap: usize) -> Result<Bytes, BodyError> {
     if resp.content_length().is_some_and(|n| n > cap as u64) {
         return Err(BodyError::TooLarge);
@@ -412,14 +401,287 @@ async fn read_body_limited(mut resp: reqwest::Response, cap: usize) -> Result<By
     Ok(Bytes::from(buf))
 }
 
-/// Cache reads can be tens of MB, so keep the file I/O off the async worker threads.
-async fn cache_read(cache: &Arc<DiskCache>, path: Option<PathBuf>) -> Option<DiskCacheRead> {
-    let path = path?;
-    let cache = Arc::clone(cache);
-    tokio::task::spawn_blocking(move || cache.read_path_checked(&path))
-        .await
+/// Check local disk cache freshness asynchronously without reading file bytes into RAM.
+async fn check_cache_file_status(cache: &DiskCache, path: &Path) -> Option<DiskCacheEntryStatus> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let ttl = cache.ttl_for_path(path);
+    let age = meta
+        .modified()
         .ok()
-        .flatten()
+        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+        .unwrap_or(Duration::ZERO);
+    if age <= ttl {
+        Some(DiskCacheEntryStatus::Fresh)
+    } else {
+        Some(DiskCacheEntryStatus::Stale)
+    }
+}
+
+/// Stream a cached file directly from disk with bounded chunk memory (`DISK_STREAM_CHUNK_BYTES`).
+async fn stream_cached_file_response(
+    path: &Path,
+    content_type: &'static str,
+    cache_header: &'static str,
+    cache_control: Option<&'static str>,
+) -> Result<Response, std::io::Error> {
+    let file = tokio::fs::File::open(path).await?;
+    let len = file.metadata().await?.len();
+    let stream = ReaderStream::with_capacity(file, DISK_STREAM_CHUNK_BYTES);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert("x-cgs-cache", HeaderValue::from_static(cache_header));
+    if let Ok(len_val) = HeaderValue::from_str(&len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, len_val);
+    }
+    if let Some(cc) = cache_control {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
+    }
+    Ok((StatusCode::OK, headers, Body::from_stream(stream)).into_response())
+}
+
+/// Stream an upstream HTTP response body directly to a sibling temp file, enforce `cap` bytes,
+/// atomically rename into `dest`, and trigger a throttled LRU quota prune sweep.
+async fn stream_response_to_disk_cache(
+    cache: &Arc<DiskCache>,
+    dest: &Path,
+    mut resp: reqwest::Response,
+    cap: usize,
+) -> Result<u64, BodyError> {
+    if resp.content_length().is_some_and(|n| n > cap as u64) {
+        return Err(BodyError::TooLarge);
+    }
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| BodyError::Read(e.to_string()))?;
+    }
+    let seq = STREAM_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cache");
+    let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
+    let tmp_path = dest.with_file_name(tmp_name);
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+
+    let mut file = tokio::fs::File::create(&tmp_path)
+        .await
+        .map_err(|e| BodyError::Read(e.to_string()))?;
+    let mut written: usize = 0;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| BodyError::Read(e.to_string()))?
+    {
+        if written.saturating_add(chunk.len()) > cap {
+            return Err(BodyError::TooLarge);
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| BodyError::Read(e.to_string()))?;
+        written += chunk.len();
+    }
+    file.flush()
+        .await
+        .map_err(|e| BodyError::Read(e.to_string()))?;
+    drop(file);
+
+    tokio::fs::rename(&tmp_path, dest)
+        .await
+        .map_err(|e| BodyError::Read(e.to_string()))?;
+    tmp_guard.disarm();
+
+    let cache_clone = Arc::clone(cache);
+    tokio::task::spawn_blocking(move || {
+        let _ = cache_clone.prune_if_due();
+    });
+
+    Ok(written as u64)
+}
+
+/// Ensure `cache_path` is populated from local disk cache or upstream HF/hosted URL,
+/// using per-path singleflight deduplication, a global download concurrency semaphore,
+/// and direct streaming to disk (zero full-file RAM buffering).
+///
+/// Returns the cache header status (`"HIT"`, `"MISS"`, or `"STALE"`).
+async fn fetch_and_cache_to_disk(
+    state: &AppState,
+    upstream_url: &str,
+    cache_path: &Path,
+    req_timeout: Option<Duration>,
+) -> Result<&'static str, (StatusCode, String)> {
+    let mut has_stale = false;
+    if let Some(status) = check_cache_file_status(&state.cache, cache_path).await {
+        match status {
+            DiskCacheEntryStatus::Fresh => {
+                state.inc_disk_cache_hit();
+                return Ok("HIT");
+            }
+            DiskCacheEntryStatus::Stale => {
+                has_stale = true;
+            }
+        }
+    }
+
+    for _attempt in 0..2 {
+        match state.hf_downloads.begin(cache_path) {
+            SingleflightRole::Follower(mut rx) => {
+                let outcome = loop {
+                    if let Some(res) = rx.borrow_and_update().clone() {
+                        break Some(res);
+                    }
+                    if rx.changed().await.is_err() {
+                        break rx.borrow().clone();
+                    }
+                };
+                match outcome {
+                    Some(SingleflightResult::Cached) => {
+                        state.inc_disk_cache_hit();
+                        return Ok("HIT");
+                    }
+                    Some(SingleflightResult::CircuitOpen { host }) => {
+                        state.inc_circuit_open_skip();
+                        if has_stale {
+                            state.inc_stale_serve();
+                            return Ok("STALE");
+                        }
+                        return Err((
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            format!("Upstream circuit breaker open for host {host}"),
+                        ));
+                    }
+                    Some(SingleflightResult::Failed { status, message }) => {
+                        if has_stale {
+                            state.inc_stale_serve();
+                            return Ok("STALE");
+                        }
+                        return Err((status, message));
+                    }
+                    None => {
+                        // Leader was cancelled before finishing; re-check disk cache or retry.
+                        if matches!(
+                            check_cache_file_status(&state.cache, cache_path).await,
+                            Some(DiskCacheEntryStatus::Fresh)
+                        ) {
+                            state.inc_disk_cache_hit();
+                            return Ok("HIT");
+                        }
+                        continue;
+                    }
+                }
+            }
+            SingleflightRole::Leader(leader_guard) => {
+                if matches!(
+                    check_cache_file_status(&state.cache, cache_path).await,
+                    Some(DiskCacheEntryStatus::Fresh)
+                ) {
+                    leader_guard.finish(SingleflightResult::Cached);
+                    state.inc_disk_cache_hit();
+                    return Ok("HIT");
+                }
+
+                let Some(_dl_permit) = state.hf_downloads.acquire_download_permit().await else {
+                    let msg = "Upstream download pool closed".to_string();
+                    leader_guard.finish(SingleflightResult::Failed {
+                        status: StatusCode::SERVICE_UNAVAILABLE,
+                        message: msg.clone(),
+                    });
+                    return Err((StatusCode::SERVICE_UNAVAILABLE, msg));
+                };
+
+                let host = cache::extract_url_host(upstream_url);
+                let Some(permit) = state.circuit_breaker.allow_request(&host) else {
+                    state.inc_circuit_open_skip();
+                    leader_guard.finish(SingleflightResult::CircuitOpen { host: host.clone() });
+                    if has_stale {
+                        state.inc_stale_serve();
+                        return Ok("STALE");
+                    }
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("Upstream circuit breaker open for host {host}"),
+                    ));
+                };
+
+                let mut req = state.hosted_http_client.get(upstream_url);
+                if let Some(t) = req_timeout {
+                    req = req.timeout(t);
+                }
+
+                let resp = match req.send().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        permit.record_failure();
+                        let msg = format!("Upstream HF fetch failed for {upstream_url}: {e}");
+                        leader_guard.finish(SingleflightResult::Failed {
+                            status: StatusCode::BAD_GATEWAY,
+                            message: msg.clone(),
+                        });
+                        if has_stale {
+                            state.inc_stale_serve();
+                            return Ok("STALE");
+                        }
+                        return Err((StatusCode::BAD_GATEWAY, msg));
+                    }
+                };
+
+                if !resp.status().is_success() {
+                    if is_upstream_circuit_failure(resp.status()) {
+                        permit.record_failure();
+                    } else {
+                        permit.record_success();
+                    }
+                    let st = StatusCode::from_u16(resp.status().as_u16())
+                        .unwrap_or(StatusCode::BAD_GATEWAY);
+                    let msg = format!("Upstream HF returned HTTP {}", resp.status());
+                    leader_guard.finish(SingleflightResult::Failed {
+                        status: st,
+                        message: msg.clone(),
+                    });
+                    if has_stale {
+                        state.inc_stale_serve();
+                        return Ok("STALE");
+                    }
+                    return Err((st, msg));
+                }
+
+                if let Err(e) =
+                    stream_response_to_disk_cache(&state.cache, cache_path, resp, MAX_HF_BODY_BYTES)
+                        .await
+                {
+                    e.record(permit);
+                    let msg = format!("Failed reading HF body: {e}");
+                    leader_guard.finish(SingleflightResult::Failed {
+                        status: StatusCode::BAD_GATEWAY,
+                        message: msg.clone(),
+                    });
+                    if has_stale {
+                        state.inc_stale_serve();
+                        return Ok("STALE");
+                    }
+                    return Err((StatusCode::BAD_GATEWAY, msg));
+                }
+
+                permit.record_success();
+                state.inc_disk_cache_miss();
+                state.invalidate_stats_cache();
+                leader_guard.finish(SingleflightResult::Cached);
+                return Ok("MISS");
+            }
+        }
+    }
+
+    if has_stale {
+        state.inc_stale_serve();
+        return Ok("STALE");
+    }
+    Err((
+        StatusCode::BAD_GATEWAY,
+        "Upstream HF fetch cancelled before completion".to_string(),
+    ))
 }
 
 /// Takes `Bytes` so callers hand the buffer over with a refcount bump, not a copy.
@@ -579,127 +841,33 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
 
     let content_type = proxy_content_type(path_part);
 
-    // 1. Local SSD cache hit (< 2 ms), with stale fallback if TTL expired
-    let mut stale_fallback: Option<Vec<u8>> = None;
-    if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
-        match read.status {
-            DiskCacheEntryStatus::Fresh => {
-                state.inc_disk_cache_hit();
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
-                headers.insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=86400"),
-                );
-                return (StatusCode::OK, headers, read.bytes).into_response();
-            }
-            DiskCacheEntryStatus::Stale => {
-                stale_fallback = Some(read.bytes);
-            }
-        }
-    }
-
-    // 2. Per-host circuit breaker check
-    let host = cache::extract_url_host(raw_url);
-    let Some(permit) = state.circuit_breaker.allow_request(&host) else {
-        state.inc_circuit_open_skip();
-        if let Some(stale) = stale_fallback {
-            state.inc_stale_serve();
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-            headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-            headers.insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=300"),
-            );
-            return (StatusCode::OK, headers, stale).into_response();
-        }
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "error": format!("Upstream circuit breaker open for host {host}")
-            })),
-        )
-            .into_response();
-    };
-
-    // 3. Cache miss or stale revalidation: fetch from Hugging Face and persist atomically
-    let resp = match state.hosted_http_client.get(&upstream_url).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            permit.record_failure();
-            if let Some(stale) = stale_fallback {
-                state.inc_stale_serve();
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-                return (StatusCode::OK, headers, stale).into_response();
-            }
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({
-                    "error": format!("Upstream HF fetch failed for {raw_url}: {e}")
-                })),
+    match fetch_and_cache_to_disk(&state, &upstream_url, &cache_path, None).await {
+        Ok(cache_header) => {
+            let cache_control = if cache_header == "STALE" {
+                Some("public, max-age=300")
+            } else {
+                Some("public, max-age=86400")
+            };
+            match stream_cached_file_response(
+                &cache_path,
+                content_type,
+                cache_header,
+                cache_control,
             )
-                .into_response();
-        }
-    };
-
-    if !resp.status().is_success() {
-        if is_upstream_circuit_failure(resp.status()) {
-            permit.record_failure();
-        } else {
-            permit.record_success();
-        }
-        if let Some(stale) = stale_fallback {
-            state.inc_stale_serve();
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-            headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-            return (StatusCode::OK, headers, stale).into_response();
-        }
-        return (
-            StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-            Json(serde_json::json!({
-                "error": format!("Upstream HF returned HTTP {}", resp.status())
-            })),
-        )
-            .into_response();
-    }
-
-    let bytes = match read_body_capped(resp).await {
-        Ok(b) => b,
-        Err(e) => {
-            e.record(permit);
-            if let Some(stale) = stale_fallback {
-                state.inc_stale_serve();
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-                return (StatusCode::OK, headers, stale).into_response();
+            .await
+            {
+                Ok(resp) => resp,
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": format!("Failed streaming cached HF asset: {e}")
+                    })),
+                )
+                    .into_response(),
             }
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({ "error": format!("Failed reading HF body: {e}") })),
-            )
-                .into_response();
         }
-    };
-
-    permit.record_success();
-    state.inc_disk_cache_miss();
-    atomic_write_disk_cache(&state.cache, &cache_path, bytes.clone()).await;
-    state.invalidate_stats_cache();
-
-    let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    headers.insert("x-cgs-cache", HeaderValue::from_static("MISS"));
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=86400"),
-    );
-    (StatusCode::OK, headers, bytes).into_response()
+        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+    }
 }
 
 /// Resolve an upstream fallback URL for large optional portal assets not bundled inside
@@ -956,70 +1124,14 @@ pub(crate) async fn portals_asset_handler(
     if let Some(upstream_url) = resolve_portal_fallback_url(portal, inside) {
         let fallback_root = state.cache.root().join("portals-fallback");
         if let Some(cache_path) = safe_join_relative(&fallback_root, &effective_rel) {
-            let mut stale_fallback: Option<Vec<u8>> = None;
-            if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
-                match read.status {
-                    DiskCacheEntryStatus::Fresh => {
-                        state.inc_disk_cache_hit();
-                        let mut headers = HeaderMap::new();
-                        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                        headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
-                        return (StatusCode::OK, headers, read.bytes).into_response();
-                    }
-                    DiskCacheEntryStatus::Stale => {
-                        stale_fallback = Some(read.bytes);
-                    }
+            if let Ok(cache_header) =
+                fetch_and_cache_to_disk(&state, &upstream_url, &cache_path, None).await
+            {
+                if let Ok(resp) =
+                    stream_cached_file_response(&cache_path, content_type, cache_header, None).await
+                {
+                    return resp;
                 }
-            }
-
-            let host = cache::extract_url_host(&upstream_url);
-            let Some(permit) = state.circuit_breaker.allow_request(&host) else {
-                state.inc_circuit_open_skip();
-                if let Some(stale) = stale_fallback {
-                    state.inc_stale_serve();
-                    let mut headers = HeaderMap::new();
-                    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                    headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-                    return (StatusCode::OK, headers, stale).into_response();
-                }
-                return (StatusCode::NOT_FOUND, "Portal asset not found").into_response();
-            };
-            match state.hosted_http_client.get(&upstream_url).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    match read_body_capped(resp).await {
-                        Ok(bytes) => {
-                            permit.record_success();
-                            state.inc_disk_cache_miss();
-                            atomic_write_disk_cache(&state.cache, &cache_path, bytes.clone()).await;
-                            state.invalidate_stats_cache();
-                            let mut headers = HeaderMap::new();
-                            headers.insert(
-                                header::CONTENT_TYPE,
-                                HeaderValue::from_static(content_type),
-                            );
-                            headers.insert("x-cgs-cache", HeaderValue::from_static("MISS"));
-                            return (StatusCode::OK, headers, bytes).into_response();
-                        }
-                        Err(e) => e.record(permit),
-                    }
-                }
-                Ok(resp) => {
-                    if is_upstream_circuit_failure(resp.status()) {
-                        permit.record_failure();
-                    } else {
-                        permit.record_success();
-                    }
-                }
-                Err(_) => {
-                    permit.record_failure();
-                }
-            }
-            if let Some(stale) = stale_fallback {
-                state.inc_stale_serve();
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-                return (StatusCode::OK, headers, stale).into_response();
             }
         }
     }
@@ -1611,72 +1723,15 @@ pub(crate) async fn fetch_hosted_asset_bytes(
         let cache_path = safe_join_relative(&hf_cache_root, path_part)
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid HF cache path".to_string()))?;
 
-        let mut stale_fallback: Option<Vec<u8>> = None;
-        if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
-            match read.status {
-                DiskCacheEntryStatus::Fresh => {
-                    state.inc_disk_cache_hit();
-                    return Ok((read.bytes, "HIT"));
-                }
-                DiskCacheEntryStatus::Stale => {
-                    stale_fallback = Some(read.bytes);
-                }
-            }
-        }
-
-        let host = cache::extract_url_host(&full_url);
-        let Some(permit) = state.circuit_breaker.allow_request(&host) else {
-            state.inc_circuit_open_skip();
-            if let Some(stale) = stale_fallback {
-                state.inc_stale_serve();
-                return Ok((stale, "STALE"));
-            }
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("Upstream circuit breaker open for host {host}"),
-            ));
-        };
-
-        let resp = match state.hosted_http_client.get(&full_url).send().await {
-            Ok(r) => r,
-            Err(e) => {
-                permit.record_failure();
-                if let Some(stale) = stale_fallback {
-                    state.inc_stale_serve();
-                    return Ok((stale, "STALE"));
-                }
-                return Err((StatusCode::BAD_GATEWAY, format!("Upstream HF fetch failed: {e}")));
-            }
-        };
-        if !resp.status().is_success() {
-            if is_upstream_circuit_failure(resp.status()) {
-                permit.record_failure();
-            } else {
-                permit.record_success();
-            }
-            if let Some(stale) = stale_fallback {
-                state.inc_stale_serve();
-                return Ok((stale, "STALE"));
-            }
-            let st = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-            return Err((st, format!("Upstream HF returned HTTP {}", resp.status())));
-        }
-        let bytes = match read_body_capped(resp).await {
-            Ok(b) => b,
-            Err(e) => {
-                e.record(permit);
-                if let Some(stale) = stale_fallback {
-                    state.inc_stale_serve();
-                    return Ok((stale, "STALE"));
-                }
-                return Err((StatusCode::BAD_GATEWAY, format!("Failed reading HF body: {e}")));
-            }
-        };
-        permit.record_success();
-        state.inc_disk_cache_miss();
-        atomic_write_disk_cache(&state.cache, &cache_path, bytes.clone()).await;
-        state.invalidate_stats_cache();
-        return Ok((bytes.into(), "MISS"));
+        let cache_header =
+            fetch_and_cache_to_disk(state, &full_url, &cache_path, None).await?;
+        let bytes = tokio::fs::read(&cache_path).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed reading cached HF asset: {e}"),
+            )
+        })?;
+        return Ok((bytes, cache_header));
     }
 
     if let Some(portal_rel_base) = base_url.strip_prefix("/portals/") {
@@ -1698,54 +1753,11 @@ pub(crate) async fn fetch_hosted_asset_bytes(
             let fallback_root = state.cache.root().join("portals-fallback");
             let cache_path = safe_join_relative(&fallback_root, &effective_rel)
                 .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid fallback cache path".to_string()))?;
-            let mut stale_fallback: Option<Vec<u8>> = None;
-            if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
-                match read.status {
-                    DiskCacheEntryStatus::Fresh => {
-                        state.inc_disk_cache_hit();
-                        return Ok((read.bytes, "HIT"));
-                    }
-                    DiskCacheEntryStatus::Stale => {
-                        stale_fallback = Some(read.bytes);
-                    }
-                }
-            }
-            let host = cache::extract_url_host(&upstream_url);
-            if let Some(permit) = state.circuit_breaker.allow_request(&host) {
-                match state.hosted_http_client.get(&upstream_url).send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        match read_body_capped(resp).await {
-                            Ok(bytes) => {
-                                permit.record_success();
-                                state.inc_disk_cache_miss();
-                                atomic_write_disk_cache(&state.cache, &cache_path, bytes.clone())
-                                    .await;
-                                state.invalidate_stats_cache();
-                                return Ok((bytes.into(), "MISS"));
-                            }
-                            Err(e) => e.record(permit),
-                        }
-                    }
-                    Ok(resp) => {
-                        if is_upstream_circuit_failure(resp.status()) {
-                            permit.record_failure();
-                        } else {
-                            permit.record_success();
-                        }
-                    }
-                    Err(_) => {
-                        permit.record_failure();
-                    }
-                }
-                if let Some(stale) = stale_fallback {
-                    state.inc_stale_serve();
-                    return Ok((stale, "STALE"));
-                }
-            } else {
-                state.inc_circuit_open_skip();
-                if let Some(stale) = stale_fallback {
-                    state.inc_stale_serve();
-                    return Ok((stale, "STALE"));
+            if let Ok(cache_header) =
+                fetch_and_cache_to_disk(state, &upstream_url, &cache_path, None).await
+            {
+                if let Ok(bytes) = tokio::fs::read(&cache_path).await {
+                    return Ok((bytes, cache_header));
                 }
             }
         }
@@ -2420,5 +2432,177 @@ mod tests {
             err.contains("exceeds maximum allowed size"),
             "expected decompressed size cap error, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn hf_stream_response_to_disk_cache_streams_and_enforces_cap() {
+        use axum::{routing::get, Router};
+
+        let app = Router::new()
+            .route("/ok", get(|| async { "chunked-payload-data-0123456789" }))
+            .route("/big", get(|| async { "0123456789abcdef0123456789abcdef" }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-hf-stream-disk-{uniq}"));
+        let cache = Arc::new(DiskCache::new(&root));
+        let client = reqwest::Client::new();
+
+        // 1. Streaming within cap writes atomically and leaves no .tmp files
+        let dest = root.join("cgm").join("cube.bin");
+        let resp = client.get(format!("http://{addr}/ok")).send().await.unwrap();
+        let n = stream_response_to_disk_cache(&cache, &dest, resp, 1024)
+            .await
+            .expect("stream within cap must succeed");
+        assert_eq!(n as usize, b"chunked-payload-data-0123456789".len());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"chunked-payload-data-0123456789");
+
+        // 2. Streaming over cap fails with TooLarge and cleans up any temp file
+        let big_dest = root.join("cgm").join("too_big.bin");
+        let big_resp = client.get(format!("http://{addr}/big")).send().await.unwrap();
+        assert!(matches!(
+            stream_response_to_disk_cache(&cache, &big_dest, big_resp, 16).await,
+            Err(BodyError::TooLarge)
+        ));
+        assert!(!big_dest.exists());
+        let leftover_tmps: Vec<_> = std::fs::read_dir(root.join("cgm"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "temp files must be cleaned up on error");
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn hf_cache_hit_streams_from_disk_with_content_length() {
+        use http_body_util::BodyExt;
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-hf-stream-hit-{uniq}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let cached = root.join("sample.bin");
+        let payload = vec![0xAB_u8; 128 * 1024 + 17];
+        std::fs::write(&cached, &payload).unwrap();
+
+        let resp = stream_cached_file_response(
+            &cached,
+            "application/octet-stream",
+            "HIT",
+            Some("public, max-age=86400"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get("x-cgs-cache").unwrap(), "HIT");
+        assert_eq!(
+            resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &payload.len().to_string()
+        );
+        let streamed = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&streamed[..], &payload[..]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn hf_download_coordinator_singleflight_deduplicates_and_caps_concurrency() {
+        use axum::{routing::get, Router};
+        use std::sync::atomic::AtomicUsize;
+
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_route = Arc::clone(&upstream_hits);
+        let app = Router::new().route(
+            "/cube.bin",
+            get(move || {
+                let hits = Arc::clone(&hits_for_route);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    "SINGLEFLIGHT_CUBE_PAYLOAD"
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-hf-singleflight-{uniq}"));
+        let state = AppState::new(root.join("ui"), root.join("cache"));
+        let url = format!("http://{addr}/cube.bin");
+        let cache_path = root.join("cache").join("hf").join("cube.bin");
+
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let st = state.clone();
+            let u = url.clone();
+            let p = cache_path.clone();
+            handles.push(tokio::spawn(async move {
+                fetch_and_cache_to_disk(&st, &u, &p, None).await
+            }));
+        }
+
+        let mut misses = 0usize;
+        let mut hits = 0usize;
+        for h in handles {
+            match h.await.unwrap().unwrap() {
+                "MISS" => misses += 1,
+                "HIT" => hits += 1,
+                other => panic!("unexpected cache header: {other}"),
+            }
+        }
+        assert_eq!(
+            upstream_hits.load(Ordering::SeqCst),
+            1,
+            "singleflight must coalesce 6 concurrent downloads into 1 upstream fetch"
+        );
+        assert_eq!(misses, 1);
+        assert_eq!(hits, 5);
+        assert_eq!(
+            std::fs::read(&cache_path).unwrap(),
+            b"SINGLEFLIGHT_CUBE_PAYLOAD"
+        );
+
+        // Concurrency semaphore cap verification
+        let coord = HfDownloadCoordinator::with_max_concurrent(2);
+        let p1 = coord.acquire_download_permit().await.unwrap();
+        let p2 = coord.acquire_download_permit().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), coord.acquire_download_permit())
+                .await
+                .is_err(),
+            "third concurrent download must wait while 2 permits are held"
+        );
+        drop(p1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), coord.acquire_download_permit())
+                .await
+                .is_ok(),
+            "releasing a permit must unblock waiting downloader"
+        );
+        drop(p2);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
