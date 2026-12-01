@@ -226,12 +226,22 @@ function fmtSigned(v: number, digits = 2): string {
   return `${sign}${Math.abs(v).toFixed(digits)}`;
 }
 
+const SUP_DIGITS = ['\u2070', '\u00b9', '\u00b2', '\u00b3', '\u2074', '\u2075', '\u2076', '\u2077', '\u2078', '\u2079'];
+
+function toSuperscriptInt(n: number): string {
+  const sign = n < 0 ? '\u207b' : '';
+  const digits = String(Math.abs(n))
+    .split('')
+    .map((d) => SUP_DIGITS[Number(d)] ?? d)
+    .join('');
+  return `${sign}${digits}`;
+}
+
 function fmtSci(v: number): string {
   if (!Number.isFinite(v) || v <= 0) return '0';
   const exp = Math.floor(Math.log10(v));
   const mant = v / Math.pow(10, exp);
-  const sign = exp < 0 ? '\u2212' : '';
-  return `${mant.toFixed(2)}\u00d710^(${sign}${Math.abs(exp)})`;
+  return `${mant.toFixed(2)}\u00d710${toSuperscriptInt(exp)}`;
 }
 
 function fmtPct(f: number): string {
@@ -1026,7 +1036,9 @@ export class ChemEvoModal {
     const p14 = b.peeples14_comparison;
     const pal = this.palette();
 
-    this.budgetMetaEl.textContent = `${b.source_label} | M_Z,prod = ${fmtSci(b.total_metals_produced_msun)} Msun | Err ${b.conservation_rel_error.toExponential(1)}`;
+    this.budgetMetaEl.innerHTML = formatMathHtml(
+      `${b.source_label} | M_Z,prod = ${fmtSci(b.total_metals_produced_msun)} Msun | Err ${b.conservation_rel_error.toExponential(1)}`,
+    );
 
     const segs = (src: {
       stars: number;
@@ -1840,15 +1852,21 @@ export class ChemEvoModal {
       ctx.lineTo(hx, padT + ph);
       ctx.stroke();
       if (isCum) {
-        this.yieldReadoutEl.textContent = `t=${hs.time_gyr.toFixed(2)} Gyr | O_CC=${fmtSci(hs.cum_o_ccsn)} | Fe_Ia=${fmtSci(hs.cum_fe_snia)} | N_AGB=${fmtSci(hs.cum_n_agb + hs.cum_n_vms)} Msun`;
+        this.yieldReadoutEl.innerHTML = formatMathHtml(
+          `t = ${hs.time_gyr.toFixed(2)} Gyr | O_CC = ${fmtSci(hs.cum_o_ccsn)} | Fe_Ia = ${fmtSci(hs.cum_fe_snia)} | N_AGB = ${fmtSci(hs.cum_n_agb + hs.cum_n_vms)} Msun`,
+        );
       } else {
-        this.yieldReadoutEl.textContent = `t=${hs.time_gyr.toFixed(2)} Gyr | O_CC=${fmtSci(hs.rate_o_ccsn)} | Fe_Ia=${fmtSci(hs.rate_fe_snia)} | N_AGB=${fmtSci(hs.rate_n_agb + hs.rate_n_vms)} Msun/Gyr`;
+        this.yieldReadoutEl.innerHTML = formatMathHtml(
+          `t = ${hs.time_gyr.toFixed(2)} Gyr | O_CC = ${fmtSci(hs.rate_o_ccsn)} | Fe_Ia = ${fmtSci(hs.rate_fe_snia)} | N_AGB = ${fmtSci(hs.rate_n_agb + hs.rate_n_vms)} Msun/Gyr`,
+        );
       }
     } else {
       const last = steps[steps.length - 1];
       const sniaShare =
         last.cum_fe_snia / Math.max(1, last.cum_fe_ccsn + last.cum_fe_snia);
-      this.yieldReadoutEl.textContent = `SN Ia Fe Share: ${(sniaShare * 100).toFixed(1)}% | Total Produced Z = ${fmtSci(last.m_z_produced_msun)} Msun`;
+      this.yieldReadoutEl.innerHTML = formatMathHtml(
+        `SN Ia Fe Share: ${(sniaShare * 100).toFixed(1)}% | Total Produced Z = ${fmtSci(last.m_z_produced_msun)} Msun`,
+      );
     }
 
     ctx.restore();

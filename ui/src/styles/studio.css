@@ -6424,11 +6424,12 @@ input[type='range'].studio-range:focus-visible {
 
   .header-breadcrumb {
     justify-self: center;
-    width: 100%;
-    max-width: 100%;
+    width: auto;
+    max-width: none;
+    flex: 0 0 auto;
     min-width: 0;
     height: 28px;
-    padding: 0 6px 0 8px;
+    padding: 0 4px;
     gap: 6px;
     font-size: 12px;
   }
@@ -6526,7 +6527,6 @@ input[type='range'].studio-range:focus-visible {
 
     .brand-title,
     .menu-bar,
-    .crumb-kbd,
     .top-header .ui-mode-segmented,
     .top-header .header-pill-btn,
     .top-header .header-export-btn,
@@ -6535,10 +6535,11 @@ input[type='range'].studio-range:focus-visible {
     }
 
     .header-breadcrumb {
-      flex: 1 1 auto;
+      flex: 0 0 auto;
       min-width: 0;
       width: auto;
-      padding: 0 6px;
+      max-width: none;
+      padding: 0 4px;
     }
 
     .top-header .segmented-btn {

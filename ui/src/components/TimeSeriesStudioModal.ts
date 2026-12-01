@@ -1,5 +1,6 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
+import { formatMathHtml } from '../utils/mathFormat';
 import { buildZipArchive, downloadBlob, encodeAnimatedGif89a, type GifFrameInput } from '../utils/movieExport';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -1614,8 +1615,8 @@ export class TimeSeriesStudioModal {
       const slotEl = this.sparkValSlots[sp.slot];
       if (slotEl) {
         slotEl.innerHTML = `
-          <span class="ts-spark-badge"><span class="ts-swatch" style="background:${sp.aColor}"></span><span>${sp.aLabel} ${sp.aFmt(aCur)}</span></span>
-          <span class="ts-spark-badge"><span class="ts-swatch" style="background:${sp.bColor}"></span><span>${sp.bLabel} ${sp.bFmt(bCur)}</span></span>
+          <span class="ts-spark-badge"><span class="ts-swatch" style="background:${sp.aColor}"></span><span>${formatMathHtml(sp.aLabel)} ${sp.aFmt(aCur)}</span></span>
+          <span class="ts-spark-badge"><span class="ts-swatch" style="background:${sp.bColor}"></span><span>${formatMathHtml(sp.bLabel)} ${sp.bFmt(bCur)}</span></span>
         `;
       }
 
