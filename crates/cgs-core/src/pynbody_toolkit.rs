@@ -1143,9 +1143,23 @@ pub fn run_pynbody_toolkit(req: &PynbodyToolkitRequest) -> Result<PynbodyToolkit
 
         let v_tot = (v2_dm + v2_disk + v2_gas + v2_bulge).sqrt();
 
-        // Projected stellar surface density: exponential disk + Hernquist bulge approximation
+        // Projected stellar surface density: exponential disk + exact Hernquist (1990, Eqs. 32-34) bulge
         let sig_bulge = if m_bulge_msun > 0.0 {
-            m_bulge_msun / (2.0 * PI * (r + bulge_scale_kpc).powi(2))
+            let a_b = bulge_scale_kpc.max(1e-6);
+            let s = (r / a_b).max(1e-6);
+            let g_s = if (s - 1.0).abs() < 1e-3 {
+                // Smooth Taylor expansion around s = 1: lim_{s->1} [(2+s^2)X(s) - 3] / (1-s^2)^2 = 4/15
+                4.0 / 15.0 - (16.0 / 35.0) * (s - 1.0)
+            } else if s < 1.0 {
+                let om_s2 = 1.0 - s * s;
+                let x_s = (1.0 / s).acosh() / om_s2.sqrt();
+                ((2.0 + s * s) * x_s - 3.0) / (om_s2 * om_s2)
+            } else {
+                let s2_m1 = s * s - 1.0;
+                let x_s = (1.0 / s).acos() / s2_m1.sqrt();
+                ((2.0 + s * s) * x_s - 3.0) / (s2_m1 * s2_m1)
+            };
+            (m_bulge_msun / (2.0 * PI * a_b * a_b)) * g_s.max(0.0)
         } else {
             0.0
         };
@@ -1757,6 +1771,57 @@ mod tests {
             p0.toomre_q_star,
             res.v_max_kms,
             expected_q_star
+        );
+    }
+
+    #[test]
+    fn hernquist_bulge_surface_density_converges_and_matches_outer_asymptote() {
+        let req = PynbodyToolkitRequest {
+            log_mstar_msun: 11.0,
+            bulge_fraction: 0.95,
+            bulge_scale_kpc: 2.0,
+            disk_scale_kpc: 2.0,
+            r_max_kpc: 60.0,
+            n_radial_bins: 120,
+            ..PynbodyToolkitRequest::default()
+        };
+        let res = run_pynbody_toolkit(&req).expect("bulge-dominated run should succeed");
+        let m_star = 10.0_f64.powf(11.0);
+        let m_bulge = 0.95 * m_star;
+        let a_b = 2.0_f64;
+
+        // At r = 60 kpc (s = 30 >> 1), the exponential disk exp(-30) is negligible, and
+        // Hernquist (1990) Sigma(R) approaches M_bulge * a_b / (4 R^3) * (1 - 8/(pi*s)),
+        // over 10x lower than the divergent M_bulge / (2 pi (r + a_b)^2) approximation.
+        let outer = res.radial_profile.last().unwrap();
+        let expected_asymp = m_bulge * a_b / (4.0 * outer.r_kpc.powi(3));
+        let rel_err = (outer.sigma_star_msun_kpc2 - expected_asymp).abs() / expected_asymp;
+        assert!(
+            rel_err < 0.12,
+            "Outer Hernquist Sigma_bulge({}) = {:.3e} should approach M*a/(4*r^3) = {:.3e} (rel_err={rel_err:.4})",
+            outer.r_kpc,
+            outer.sigma_star_msun_kpc2,
+            expected_asymp
+        );
+        let old_divergent = m_bulge / (2.0 * PI * (outer.r_kpc + a_b).powi(2));
+        assert!(
+            outer.sigma_star_msun_kpc2 < old_divergent / 10.0,
+            "Exact Hernquist Sigma_bulge ({:.3e}) must be >10x below divergent 1/(r+a)^2 ({:.3e})",
+            outer.sigma_star_msun_kpc2,
+            old_divergent
+        );
+
+        // Integrated projected stellar mass int_0^{R_max} 2 pi r Sigma_star(r) dr must converge <= M_star
+        let mut m_enc_proj = 0.0_f64;
+        for w in res.radial_profile.windows(2) {
+            let dr = w[1].r_kpc - w[0].r_kpc;
+            m_enc_proj += PI
+                * (w[0].r_kpc * w[0].sigma_star_msun_kpc2 + w[1].r_kpc * w[1].sigma_star_msun_kpc2)
+                * dr;
+        }
+        assert!(
+            m_enc_proj > 0.85 * m_star && m_enc_proj <= 1.02 * m_star,
+            "Projected enclosed stellar mass ({m_enc_proj:.3e}) must converge to <= M_star ({m_star:.3e})"
         );
     }
 }
