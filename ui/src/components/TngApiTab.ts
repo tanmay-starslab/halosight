@@ -37,12 +37,15 @@ import {
   fetchTngSpectraCatalog,
   fetchTngSpectraFiles,
   fetchTngSpectrum,
+  filterIntegralFieldsForSimulation,
+  filterSalsaHostedFiles,
   formatArchiveProgress,
   formatSalsaLineSummary,
   loadLocalTngSpectra,
   pollTngArchiveDownload,
   preferredSimulationForConfig,
   resolveSalsaPickRequest,
+  resolveSimulationSelectionForLoadMode,
   snapForSalsaRedshift,
   startTngArchiveDownload,
   zTagForSalsaSnapshot,
@@ -1898,7 +1901,12 @@ export class TngApiTab {
   private populateSimulationsSelect(): void {
     const prev = this.simSelect.value || 'TNG50-1';
     const salsaSims = this.salsaCatalog.simulations;
-    const salsaNames = new Set(salsaSims.map((s) => s.name));
+    const selection = resolveSimulationSelectionForLoadMode(
+      this.loadMode,
+      this.simulations,
+      salsaSims,
+      prev,
+    );
 
     const optHtml = (s: TngSimulationInfo) =>
       `<option value="${escapeHtml(s.name)}">${escapeHtml(s.name)} (${s.box_size_mpc.toFixed(0)} Mpc)</option>`;
@@ -1912,47 +1920,33 @@ export class TngApiTab {
       return `<option value="${escapeHtml(s.name)}">${escapeHtml(s.name)} (${s.spectra_file_count} spectra${intBit})</option>`;
     };
 
-    if (this.loadMode === 'spectra_only') {
+    if (selection.mode === 'spectra_only') {
       this.simSelect.innerHTML = `
-        <optgroup label="IllustrisTNG SALSA Published Simulations (4)">
+        <optgroup label="IllustrisTNG SALSA Published Simulations (${salsaSims.length})">
           ${salsaSims.map(salsaOptHtml).join('')}
         </optgroup>
       `;
-      if (salsaNames.has(prev)) {
-        this.simSelect.value = prev;
-      } else {
-        this.simSelect.value = salsaSims[0]?.name ?? 'TNG50-1';
-      }
+      this.simSelect.value = selection.selectedSim;
       return;
     }
 
+    // In cutout_only and cutout_and_spectra modes, exclude spectra-only partner simulations
+    // (Eagle100-1, Simba100-1) because subhalo search, merger tree, and cutout endpoints only
+    // accept backend SUPPORTED_TNG_SIMULATIONS.
     const hydro = this.simulations.filter((s) => !s.is_dark);
     const dark = this.simulations.filter((s) => s.is_dark);
-    const existingNames = new Set(this.simulations.map((s) => s.name));
-    const partnerSalsa = salsaSims.filter((s) => !existingNames.has(s.name));
 
     this.simSelect.innerHTML = `
       <optgroup label="Full-Physics Hydrodynamic">
         ${hydro.map(optHtml).join('')}
       </optgroup>
       ${
-        partnerSalsa.length > 0
-          ? `<optgroup label="SALSA Partner Simulations (Spectra)">${partnerSalsa.map(salsaOptHtml).join('')}</optgroup>`
-          : ''
-      }
-      ${
         dark.length > 0
           ? `<optgroup label="Dark-Matter Only">${dark.map(optHtml).join('')}</optgroup>`
           : ''
       }
     `;
-    const allAvailable = new Set([
-      ...this.simulations.map((s) => s.name),
-      ...partnerSalsa.map((s) => s.name),
-    ]);
-    if (allAvailable.has(prev)) {
-      this.simSelect.value = prev;
-    }
+    this.simSelect.value = selection.selectedSim;
   }
 
   private populatePresetsSelect(): void {
@@ -2013,7 +2007,9 @@ export class TngApiTab {
     this.prevPageBtn.disabled = busy || this.pageOffset <= 0;
     this.nextPageBtn.disabled = busy || this.pageOffset + this.searchRows.length >= this.totalCount;
     this.salsaDownloadArchiveBtn.disabled = busy || this.archivePolling;
-    this.salsaDownloadIntegralBtn.disabled = busy || this.archivePolling;
+    const noIntegrals = this.getSupportedSalsaIntegralFields().length === 0;
+    this.salsaIntegralFieldSelect.disabled = busy || this.archivePolling || noIntegrals;
+    this.salsaDownloadIntegralBtn.disabled = busy || this.archivePolling || noIntegrals;
     this.salsaBrowseFilesBtn.disabled = busy;
     this.salsaExportCsvBtn.disabled = busy;
     this.salsaExportJsonBtn.disabled = busy;
@@ -2832,22 +2828,39 @@ export class TngApiTab {
     }
   }
 
+  private getSupportedSalsaIntegralFields() {
+    return filterIntegralFieldsForSimulation(
+      this.getSelectedSim(),
+      this.salsaCatalog.integral_fields,
+      this.salsaCatalog.simulations,
+    );
+  }
+
   private populateSalsaIntegralFields(): void {
-    const simName = this.getSelectedSim();
-    const simSpec = this.salsaCatalog.simulations.find((s) => s.name === simName);
-    const allFields = this.salsaCatalog.integral_fields;
+    const supportedFields = this.getSupportedSalsaIntegralFields();
     const prev = this.salsaIntegralFieldSelect.value;
 
-    this.salsaIntegralFieldSelect.innerHTML = allFields
+    if (supportedFields.length === 0) {
+      this.salsaIntegralFieldSelect.innerHTML =
+        '<option value="">No DM/FRM integrals for this sim</option>';
+      this.salsaIntegralFieldSelect.value = '';
+      this.salsaIntegralFieldSelect.disabled = true;
+      this.salsaDownloadIntegralBtn.disabled = true;
+      return;
+    }
+
+    this.salsaIntegralFieldSelect.innerHTML = supportedFields
       .map((f) => `<option value="${escapeHtml(f.key)}">${escapeHtml(f.label)}</option>`)
       .join('');
 
-    const supported = simSpec?.integral_fields ?? [];
-    if (allFields.some((f) => f.key === prev) && (supported.length === 0 || supported.includes(prev))) {
+    if (supportedFields.some((f) => f.key === prev)) {
       this.salsaIntegralFieldSelect.value = prev;
-    } else if (supported.length > 0 && allFields.some((f) => f.key === supported[0])) {
-      this.salsaIntegralFieldSelect.value = supported[0];
+    } else {
+      this.salsaIntegralFieldSelect.value = supportedFields[0].key;
     }
+    const disabled = this.busy || this.archivePolling;
+    this.salsaIntegralFieldSelect.disabled = disabled;
+    this.salsaDownloadIntegralBtn.disabled = disabled;
   }
 
   private setSalsaStatus(message: string, kind: 'loading' | 'success' | 'error'): void {
@@ -3075,11 +3088,15 @@ export class TngApiTab {
       this.archivePollTimer = null;
     }
     this.archivePolling = false;
+    const noIntegrals = this.getSupportedSalsaIntegralFields().length === 0;
     if (this.salsaDownloadArchiveBtn) {
       this.salsaDownloadArchiveBtn.disabled = this.busy;
     }
+    if (this.salsaIntegralFieldSelect) {
+      this.salsaIntegralFieldSelect.disabled = this.busy || noIntegrals;
+    }
     if (this.salsaDownloadIntegralBtn) {
-      this.salsaDownloadIntegralBtn.disabled = this.busy;
+      this.salsaDownloadIntegralBtn.disabled = this.busy || noIntegrals;
     }
   }
 
@@ -3117,6 +3134,7 @@ export class TngApiTab {
     const epoch = this.archivePollEpoch;
     this.archivePolling = true;
     this.salsaDownloadArchiveBtn.disabled = true;
+    this.salsaIntegralFieldSelect.disabled = true;
     this.salsaDownloadIntegralBtn.disabled = true;
     this.setSalsaStatus(
       `Starting HDF5 archive download for ${sim} ${zTag ? `z=${zTag}` : `Snap ${snap}`} ${instrument} ${ion}...`,
@@ -3153,15 +3171,21 @@ export class TngApiTab {
   private async handleDownloadSalsaIntegral(): Promise<void> {
     if (this.busy || this.archivePolling) return;
     const sim = this.getSelectedSim();
+    const supported = this.getSupportedSalsaIntegralFields();
+    if (supported.length === 0) {
+      this.setSalsaStatus(`No DM/FRM LOS integral archives are hosted for ${sim}.`, 'error');
+      return;
+    }
     const snap = this.getSelectedSnap();
     const zTag = zTagForSalsaSnapshot(snap, this.salsaCatalog.redshifts);
     const config = this.salsaConfigSelect.value || 'n1000d2-fullbox';
-    const integralField = this.salsaIntegralFieldSelect.value || 'dm';
+    const integralField = this.salsaIntegralFieldSelect.value || supported[0].key;
 
     this.stopArchivePolling();
     const epoch = this.archivePollEpoch;
     this.archivePolling = true;
     this.salsaDownloadArchiveBtn.disabled = true;
+    this.salsaIntegralFieldSelect.disabled = true;
     this.salsaDownloadIntegralBtn.disabled = true;
     this.setSalsaStatus(
       `Starting ${integralField.toUpperCase()} LOS integral download for ${sim} ${zTag ? `z=${zTag}` : `Snap ${snap}`} (${config})...`,
@@ -3231,65 +3255,99 @@ export class TngApiTab {
     const head = document.createElement('div');
     head.className = 'tng-salsa-files-head';
     head.innerHTML = `
-      <span class="mono">${escapeHtml(heading)}</span>
+      <span class="mono" data-slot="tng-salsa-files-heading">${escapeHtml(heading)}</span>
       <button type="button" class="mini-pill-btn" data-action="tng-salsa-files-close">Hide</button>
     `;
+    const headingEl = head.querySelector<HTMLElement>('[data-slot="tng-salsa-files-heading"]');
     head.querySelector('[data-action="tng-salsa-files-close"]')?.addEventListener('click', () => {
       this.salsaFilesListEl.hidden = true;
     });
     this.salsaFilesListEl.appendChild(head);
 
+    const filterInput = document.createElement('input');
+    filterInput.type = 'search';
+    filterInput.className = 'tng-salsa-files-filter mono';
+    filterInput.placeholder = 'Filter by z, ion, instrument, config, or DM/FRM...';
+    filterInput.setAttribute('aria-label', 'Filter hosted SALSA files');
+    this.salsaFilesListEl.appendChild(filterInput);
+
     const list = document.createElement('div');
     list.className = 'tng-salsa-files-scroll';
 
-    for (const file of files.slice(0, 60)) {
-      const row = document.createElement('button');
-      row.type = 'button';
-      row.className = 'tng-salsa-file-item mono';
-      const label = file.is_integral
-        ? `z=${file.z_tag} | ${file.config} | LOS ${file.ion.toUpperCase()} integral`
-        : `z=${file.z_tag} | ${file.config} | ${file.instrument} | ${file.ion}`;
-      const badge = file.cached_locally ? ' [SSD]' : '';
-      row.textContent = `${label}${badge}`;
-      row.title = file.filename;
-      row.addEventListener('click', () => {
-        uisfx.play('select');
-        if (Array.from(this.simSelect.options).some((o) => o.value === file.sim)) {
-          this.simSelect.value = file.sim;
-        }
-        const snap = file.snapshot ?? snapForSalsaRedshift(file.z_tag, this.salsaCatalog.redshifts);
-        if (snap !== null) {
-          this.snapNumInput.value = String(snap);
-          this.snapPresetSelect.value = String(snap);
-        }
-        this.populateSalsaConfigsForSelectedSim(false);
-        if (Array.from(this.salsaConfigSelect.options).some((o) => o.value === file.config)) {
-          this.salsaConfigSelect.value = file.config;
-        }
-        if (file.is_integral) {
-          this.populateSalsaIntegralFields();
-          if (Array.from(this.salsaIntegralFieldSelect.options).some((o) => o.value === file.ion)) {
-            this.salsaIntegralFieldSelect.value = file.ion;
+    const renderRows = (query: string) => {
+      list.innerHTML = '';
+      const matched = filterSalsaHostedFiles(files, query);
+      if (headingEl) {
+        headingEl.textContent =
+          query.trim().length > 0
+            ? `${heading} (${matched.length} of ${files.length} shown)`
+            : `${heading} (${files.length} shown)`;
+      }
+      if (matched.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'tng-salsa-files-empty mono';
+        empty.textContent = `No hosted files match "${query.trim()}".`;
+        list.appendChild(empty);
+        return;
+      }
+
+      const frag = document.createDocumentFragment();
+      for (const file of matched) {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'tng-salsa-file-item mono';
+        const label = file.is_integral
+          ? `z=${file.z_tag} | ${file.config} | LOS ${file.ion.toUpperCase()} integral`
+          : `z=${file.z_tag} | ${file.config} | ${file.instrument} | ${file.ion}`;
+        const badge = file.cached_locally ? ' [SSD]' : '';
+        row.textContent = `${label}${badge}`;
+        row.title = file.filename;
+        row.addEventListener('click', () => {
+          uisfx.play('select');
+          if (Array.from(this.simSelect.options).some((o) => o.value === file.sim)) {
+            this.simSelect.value = file.sim;
           }
-          this.setSalsaStatus(
-            `Selected ${file.filename}. Click Download DM/FRM to fetch this LOS integral archive.`,
-            'success',
-          );
-        } else {
-          if (Array.from(this.salsaInstrumentSelect.options).some((o) => o.value === file.instrument)) {
-            this.salsaInstrumentSelect.value = file.instrument;
+          const snap = file.snapshot ?? snapForSalsaRedshift(file.z_tag, this.salsaCatalog.redshifts);
+          if (snap !== null) {
+            this.snapNumInput.value = String(snap);
+            this.snapPresetSelect.value = String(snap);
           }
-          if (Array.from(this.salsaIonSelect.options).some((o) => o.value === file.ion)) {
-            this.salsaIonSelect.value = file.ion;
+          this.populateSalsaConfigsForSelectedSim(false);
+          if (Array.from(this.salsaConfigSelect.options).some((o) => o.value === file.config)) {
+            this.salsaConfigSelect.value = file.config;
           }
-          this.setSalsaStatus(
-            `Selected ${file.filename}. Click Load SALSA Spectrum to fetch.`,
-            'success',
-          );
-        }
-      });
-      list.appendChild(row);
-    }
+          if (file.is_integral) {
+            this.populateSalsaIntegralFields();
+            if (Array.from(this.salsaIntegralFieldSelect.options).some((o) => o.value === file.ion)) {
+              this.salsaIntegralFieldSelect.value = file.ion;
+            }
+            this.setSalsaStatus(
+              `Selected ${file.filename}. Click Download DM/FRM to fetch this LOS integral archive.`,
+              'success',
+            );
+          } else {
+            if (Array.from(this.salsaInstrumentSelect.options).some((o) => o.value === file.instrument)) {
+              this.salsaInstrumentSelect.value = file.instrument;
+            }
+            if (Array.from(this.salsaIonSelect.options).some((o) => o.value === file.ion)) {
+              this.salsaIonSelect.value = file.ion;
+            }
+            this.setSalsaStatus(
+              `Selected ${file.filename}. Click Load SALSA Spectrum to fetch.`,
+              'success',
+            );
+          }
+        });
+        frag.appendChild(row);
+      }
+      list.appendChild(frag);
+    };
+
+    filterInput.addEventListener('input', () => {
+      renderRows(filterInput.value);
+    });
+
+    renderRows('');
     this.salsaFilesListEl.appendChild(list);
   }
 
