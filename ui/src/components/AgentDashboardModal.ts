@@ -103,7 +103,7 @@ export interface AutomationStep {
 export interface AutomationRunRecord {
   run_id: string;
   task_id: string;
-  status: 'completed' | 'failed';
+  status: 'completed' | 'failed' | 'cancelled';
   policy: 'ask' | 'auto_readonly' | 'full_auto';
   summary: string;
   artifact_id?: string | null;
@@ -123,7 +123,7 @@ export interface AiAutomation {
   steps: AutomationStep[];
   updated_at_ms: number;
   last_run_at?: number | null;
-  last_run_status?: 'completed' | 'failed' | null;
+  last_run_status?: 'completed' | 'failed' | 'cancelled' | null;
   last_run_summary?: string | null;
   last_artifact_id?: string | null;
   run_history?: AutomationRunRecord[];
@@ -241,7 +241,12 @@ export function formatAutomationLastRun(
   if (!auto.last_run_status && !auto.last_run_at) {
     return 'Never run';
   }
-  const statusLabel = auto.last_run_status === 'failed' ? 'Failed' : 'Completed';
+  const statusLabel =
+    auto.last_run_status === 'failed'
+      ? 'Failed'
+      : auto.last_run_status === 'cancelled'
+        ? 'Cancelled'
+        : 'Completed';
   const count = Array.isArray(auto.run_history) ? auto.run_history.length : 0;
   const parts: string[] = [statusLabel];
   if (auto.last_run_summary) {
@@ -1317,7 +1322,7 @@ export class AgentDashboardModal {
               }
               ${
                 lastArtifactId
-                  ? `<button type="button" class="agent-ws-btn" data-jump-auto-artifact="${escapeHtml(lastArtifactId)}" aria-label="View last artifact for ${escapeHtml(auto.name)}">View Artifact</button>`
+                  ? `<button type="button" class="agent-ws-btn" data-jump-auto-artifact="${escapeHtml(lastArtifactId)}" aria-label="View Artifact for ${escapeHtml(auto.name)}">View Artifact</button>`
                   : ''
               }
             </div>
@@ -1874,6 +1879,7 @@ export class AgentDashboardModal {
     this.updateStatusBanner();
     this.renderBody();
 
+    let restoreFocusToAutoId: string | null = null;
     try {
       const payload = buildAutomationRunRequestPayload({
         policy: this.execPolicy,
@@ -1898,6 +1904,7 @@ export class AgentDashboardModal {
 
       if (res.status === 409 && data.requires_confirmation) {
         this.pendingConfirmAutomationId = auto.id;
+        restoreFocusToAutoId = auto.id;
         this.errorBanner =
           data.error ??
           `Confirmation required to run ${auto.name}. Click Confirm Run to proceed.`;
@@ -1908,8 +1915,9 @@ export class AgentDashboardModal {
       this.pendingConfirmAutomationId = null;
 
       if (!res.ok || data.ok === false) {
-        this.errorBanner = data.error ?? `Failed to run automation (HTTP ${res.status})`;
+        const capturedError = data.error ?? `Failed to run automation (HTTP ${res.status})`;
         await this.refreshAll();
+        this.errorBanner = capturedError;
         return false;
       }
 
@@ -1928,6 +1936,15 @@ export class AgentDashboardModal {
       this.runningAutomationId = null;
       this.updateStatusBanner();
       this.renderBody();
+      if (restoreFocusToAutoId) {
+        const buttons = this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-run-auto]');
+        for (const btn of buttons) {
+          if (btn.dataset.runAuto === restoreFocusToAutoId && !btn.disabled) {
+            btn.focus();
+            break;
+          }
+        }
+      }
     }
   }
 

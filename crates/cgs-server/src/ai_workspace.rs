@@ -557,24 +557,35 @@ pub fn builtin_skills() -> Vec<AiSkill> {
             title: "CGM Absorber Census".into(),
             description: "Cast radial sightlines across impact parameters and compile covering fractions for H I, C IV, Si IV, and O VI.".into(),
             source: "builtin".into(),
-            tools: vec!["survey".into(), "raycast".into(), "export".into()],
-            body: "# CGM Absorber Census\n\n## Objective\nMeasure radial covering fractions and median column densities for multiphase circumgalactic tracers.\n\n## Steps\n1. Run `survey` across 64 sightlines out to R200c.\n2. Inspect outlier sightlines with `raycast` to separate cool (H I, Mg II) and warm-hot (O VI) phases.\n3. Emit a versioned CSV summary table via `export`.\n".into(),
+            tools: vec![
+                "survey_catalog".into(),
+                "raycast".into(),
+                "export_citations".into(),
+            ],
+            body: "# CGM Absorber Census\n\n## Objective\nMeasure radial covering fractions and median column densities for multiphase circumgalactic tracers.\n\n## Steps\n1. Run `survey_catalog` across 64 sightlines out to R200c.\n2. Inspect outlier sightlines with `raycast` to separate cool (H I, Mg II) and warm-hot (O VI) phases.\n3. Emit provenance and citation bundles via `export_citations`.\n".into(),
         },
         AiSkill {
             id: "tng-salsa-compare".into(),
             title: "TNG SALSA Compare".into(),
             description: "Generate Voronoi-exact SALSA spectra for an IllustrisTNG subhalo and benchmark column densities against COS-Halos.".into(),
             source: "builtin".into(),
-            tools: vec!["tng_spectra".into(), "field_map".into(), "export".into()],
-            body: "# TNG SALSA Compare\n\n## Objective\nCompare Voronoi-exact IllustrisTNG synthetic spectra against observational CGM benchmarks.\n\n## Steps\n1. Render a 2D gas density and temperature `field_map` for context.\n2. Run `tng_spectra` on the target subhalo for H I, Si III, C IV, and O VI.\n3. Save a Markdown comparison report and BibTeX citations via `export`.\n".into(),
+            tools: vec![
+                "tng_spectra_catalog".into(),
+                "export_citations".into(),
+            ],
+            body: "# TNG SALSA Compare\n\n## Objective\nCompare Voronoi-exact IllustrisTNG synthetic spectra against observational CGM benchmarks.\n\n## Steps\n1. Query available IllustrisTNG SALSA spectra with `tng_spectra_catalog` for H I, Si III, C IV, and O VI.\n2. Save a Markdown comparison summary and BibTeX citations via `export_citations`.\n".into(),
         },
         AiSkill {
             id: "voigt-doublet-deblend".into(),
             title: "Voigt Doublet Deblend".into(),
             description: "Fit coupled resonance doublets (C IV 1548/1550, O VI 1032/1038, Mg II 2796/2803) to flag saturation and contamination.".into(),
             source: "builtin".into(),
-            tools: vec!["raycast".into(), "voigt_fit".into(), "export".into()],
-            body: "# Voigt Doublet Deblend\n\n## Objective\nDecompose blended velocity components in resonance doublets while checking optical-depth ratios.\n\n## Steps\n1. Extract the sightline spectrum with `raycast`.\n2. Fit 1 to 6 Voigt components with `voigt_fit` and inspect reduced chi-squared.\n3. Store the fitted component table as a versioned JSON artifact.\n".into(),
+            tools: vec![
+                "raycast".into(),
+                "voigt_fit".into(),
+                "export_citations".into(),
+            ],
+            body: "# Voigt Doublet Deblend\n\n## Objective\nDecompose blended velocity components in resonance doublets while checking optical-depth ratios.\n\n## Steps\n1. Extract the sightline spectrum with `raycast`.\n2. Fit 1 to 6 Voigt components with `voigt_fit` and inspect reduced chi-squared.\n3. Export provenance and BibTeX citations via `export_citations`.\n".into(),
         },
     ]
 }
@@ -731,6 +742,7 @@ pub struct AutomationStep {
 pub enum AutomationRunStatus {
     Completed,
     Failed,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -790,16 +802,38 @@ pub enum ToolAllowlistInput {
     Map(HashMap<String, bool>),
 }
 
+fn tool_allowlist_parent_key(tool: &str) -> Option<&'static str> {
+    match tool.trim().to_ascii_lowercase().as_str() {
+        "tng_spectra_catalog" => Some("tng_spectra"),
+        "survey_catalog" | "obs_crossmatch" => Some("survey"),
+        "export_citations" | "save_artifact" => Some("export"),
+        "list_artifacts" => Some("raycast"),
+        _ => None,
+    }
+}
+
 impl ToolAllowlistInput {
     pub fn is_allowed(&self, tool: &str) -> bool {
         let needle = tool.trim();
         if needle.is_empty() {
             return false;
         }
+        let parent_key = tool_allowlist_parent_key(needle);
         match self {
-            Self::List(list) => list
-                .iter()
-                .any(|entry| entry.trim().eq_ignore_ascii_case(needle)),
+            Self::List(list) => {
+                if list
+                    .iter()
+                    .any(|entry| entry.trim().eq_ignore_ascii_case(needle))
+                {
+                    return true;
+                }
+                if let Some(parent) = parent_key {
+                    return list
+                        .iter()
+                        .any(|entry| entry.trim().eq_ignore_ascii_case(parent));
+                }
+                false
+            }
             Self::Map(map) => {
                 if let Some((_, allowed)) = map
                     .iter()
@@ -807,13 +841,6 @@ impl ToolAllowlistInput {
                 {
                     return *allowed;
                 }
-                let parent_key = match needle.to_ascii_lowercase().as_str() {
-                    "tng_spectra_catalog" => Some("tng_spectra"),
-                    "survey_catalog" | "obs_crossmatch" => Some("survey"),
-                    "export_citations" | "save_artifact" => Some("export"),
-                    "list_artifacts" => Some("raycast"),
-                    _ => None,
-                };
                 if let Some(parent) = parent_key {
                     if let Some((_, allowed)) = map
                         .iter()
@@ -902,8 +929,8 @@ fn starter_automations() -> Vec<AiAutomation> {
                 },
                 AutomationStep {
                     kind: "tool".into(),
-                    target: "export".into(),
-                    args: json!({ "format": "csv", "include_provenance": true }),
+                    target: "export_citations".into(),
+                    args: json!({ "format": "markdown" }),
                 },
             ],
             updated_at_ms: ts,
@@ -2759,6 +2786,23 @@ fn lookup_executable_tool(name: &str) -> Option<ExecutableToolMeta> {
         .find(|meta| meta.name == name)
 }
 
+/// Resolve an automation or skill tool identifier to its canonical executable
+/// tool metadata, normalizing legacy manifest-level aliases (`tng_spectra`,
+/// `survey`, `export`) to their executable counterparts.
+fn resolve_automation_tool(name: &str) -> Option<ExecutableToolMeta> {
+    let trimmed = name.trim();
+    if let Some(meta) = lookup_executable_tool(trimmed) {
+        return Some(meta);
+    }
+    let canonical = match trimmed.to_ascii_lowercase().as_str() {
+        "tng_spectra" => "tng_spectra_catalog",
+        "survey" => "survey_catalog",
+        "export" => "export_citations",
+        _ => return None,
+    };
+    lookup_executable_tool(canonical)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct AiExecuteRequest {
     pub tool: String,
@@ -3654,7 +3698,7 @@ pub async fn automations_run_handler(
         };
 
         if kind.eq_ignore_ascii_case("tool") {
-            let Some(meta) = lookup_executable_tool(target) else {
+            let Some(meta) = resolve_automation_tool(target) else {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({
@@ -3679,10 +3723,39 @@ pub async fn automations_run_handler(
                 )
                     .into_response();
             };
-            // Respect allowlist across all tools declared by the skill.
-            if let Some(ref custom_allowlist) = req.allowed_tools {
-                for declared in &skill.tools {
-                    if !custom_allowlist.is_allowed(declared) {
+            if skill.tools.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "automation_id": automation.id,
+                        "error": format!("Skill '{target}' has no executable scientific tools"),
+                        "allowed_tools": allowed_list,
+                    })),
+                )
+                    .into_response();
+            }
+            // Respect allowlist and require every declared skill tool to resolve cleanly
+            // (never silently drop unresolved declared tools).
+            let mut exec_metas: Vec<ExecutableToolMeta> = Vec::with_capacity(skill.tools.len());
+            for declared in &skill.tools {
+                let Some(meta) = resolve_automation_tool(declared) else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "ok": false,
+                            "automation_id": automation.id,
+                            "tool": declared,
+                            "error": format!(
+                                "Tool '{declared}' declared by skill '{target}' is not in the executable allowlist"
+                            ),
+                            "allowed_tools": allowed_list,
+                        })),
+                    )
+                        .into_response();
+                };
+                if let Some(ref custom_allowlist) = req.allowed_tools {
+                    if !custom_allowlist.is_allowed(declared) && !custom_allowlist.is_allowed(meta.name) {
                         return (
                             StatusCode::FORBIDDEN,
                             Json(json!({
@@ -3697,23 +3770,7 @@ pub async fn automations_run_handler(
                             .into_response();
                     }
                 }
-            }
-            let exec_metas: Vec<ExecutableToolMeta> = skill
-                .tools
-                .iter()
-                .filter_map(|t| lookup_executable_tool(t.trim()))
-                .collect();
-            if exec_metas.is_empty() {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({
-                        "ok": false,
-                        "automation_id": automation.id,
-                        "error": format!("Skill '{target}' has no executable scientific tools"),
-                        "allowed_tools": allowed_list,
-                    })),
-                )
-                    .into_response();
+                exec_metas.push(meta);
             }
             for meta in exec_metas {
                 resolved_steps.push((meta, step_args.clone()));
@@ -3738,7 +3795,7 @@ pub async fn automations_run_handler(
         );
     }
 
-    // Atomic pre-flight check: allowlist and tool_policy / confirmed gate.
+    // Atomic pre-flight check: allowlist first, then automation-level and per-tool confirmation gates.
     for (meta, _) in &resolved_steps {
         if let Some(ref custom_allowlist) = req.allowed_tools {
             if !custom_allowlist.is_allowed(meta.name) {
@@ -3757,7 +3814,26 @@ pub async fn automations_run_handler(
                     .into_response();
             }
         }
+    }
 
+    if automation.require_confirmation && !req.confirmed {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "automation_id": automation.id,
+                "policy": req.tool_policy,
+                "requires_confirmation": true,
+                "error": format!(
+                    "Automation '{}' requires explicit confirmation before running (pass confirmed: true)",
+                    automation.name
+                ),
+            })),
+        )
+            .into_response();
+    }
+
+    for (meta, _) in &resolved_steps {
         let needs_confirm = match req.tool_policy {
             ToolExecutionPolicy::Ask => true,
             ToolExecutionPolicy::AutoReadonly => !meta.read_only || meta.requires_confirmation,
@@ -3806,7 +3882,7 @@ pub async fn automations_run_handler(
     };
     let cancel_flag = Arc::new(AtomicBool::new(false));
     if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
-        flags.insert(task_id.clone(), cancel_flag);
+        flags.insert(task_id.clone(), cancel_flag.clone());
     }
     if let Ok(mut guard) = state.ai_workspace.inner.tasks.write() {
         if guard.len() >= MAX_TASKS {
@@ -3818,17 +3894,46 @@ pub async fn automations_run_handler(
         guard.push(initial_task);
     }
 
+    let is_cancelled = || -> bool {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return true;
+        }
+        state
+            .ai_workspace
+            .inner
+            .tasks
+            .read()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .iter()
+                    .find(|t| t.id == task_id)
+                    .map(|t| t.status == AiTaskStatus::Cancelled)
+            })
+            .unwrap_or(false)
+    };
+
     // Execute each step sequentially through the shared scientific tool-execution bus.
     let mut step_outcomes: Vec<AutomationStepOutcome> = Vec::with_capacity(total_steps);
     let mut last_step_artifact: Option<AiArtifact> = None;
     let mut failed_status: Option<StatusCode> = None;
     let mut failed_error: Option<String> = None;
+    let mut was_cancelled = false;
 
     for (idx, (meta, step_args)) in resolved_steps.iter().enumerate() {
+        if is_cancelled() {
+            was_cancelled = true;
+            break;
+        }
+
         let step_started = Instant::now();
         let step_ts = now_ms();
         if let Ok(mut guard) = state.ai_workspace.inner.tasks.write() {
             if let Some(task) = guard.iter_mut().find(|t| t.id == task_id) {
+                if task.status == AiTaskStatus::Cancelled {
+                    was_cancelled = true;
+                    break;
+                }
                 task.updated_at_ms = step_ts;
                 task.progress = (((idx * 80) / total_steps.max(1)) + 10).min(95) as u8;
                 task.tool_trace.push(ToolCallTrace {
@@ -3883,6 +3988,11 @@ pub async fn automations_run_handler(
             }
         }
 
+        if is_cancelled() {
+            was_cancelled = true;
+            break;
+        }
+
         if !step_ok {
             failed_status = Some(step_status);
             failed_error = Some(
@@ -3898,11 +4008,13 @@ pub async fn automations_run_handler(
 
     let total_latency_ms = started.elapsed().as_millis() as u64;
     let ts_end = now_ms();
-    let run_ok = failed_status.is_none();
+    if !was_cancelled && is_cancelled() {
+        was_cancelled = true;
+    }
 
     // Register a versioned artifact for the completed automation run.
     let mut final_artifact: Option<AiArtifact> = None;
-    if run_ok && req.register_artifact {
+    if !was_cancelled && failed_status.is_none() && req.register_artifact {
         if resolved_steps.len() == 1 && last_step_artifact.is_some() {
             final_artifact = last_step_artifact;
         } else {
@@ -3947,7 +4059,7 @@ pub async fn automations_run_handler(
             } else {
                 serialized
             };
-            if let Ok(art) = store_artifact_internal(
+            match store_artifact_internal(
                 &state,
                 &art_name,
                 "json",
@@ -3960,40 +4072,89 @@ pub async fn automations_run_handler(
                 ),
                 bounded,
             ) {
-                final_artifact = Some(art);
+                Ok(art) => {
+                    final_artifact = Some(art);
+                }
+                Err((err_status, err_msg)) => {
+                    failed_status = Some(err_status);
+                    failed_error = Some(err_msg);
+                }
             }
         }
     }
 
-    let run_status = if run_ok {
+    // Finalize task record, preserving Cancelled state if cancelled mid-flight.
+    let (updated_task, final_cancelled) = {
+        let Ok(mut guard) = state.ai_workspace.inner.tasks.write() else {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Task store lock poisoned");
+        };
+        if let Some(task) = guard.iter_mut().find(|t| t.id == task_id) {
+            let cancelled_now = was_cancelled
+                || cancel_flag.load(Ordering::SeqCst)
+                || task.status == AiTaskStatus::Cancelled;
+            task.updated_at_ms = ts_end;
+            if cancelled_now {
+                let summary = format!(
+                    "Cancelled automation '{}' after {}/{} step(s)",
+                    automation.name,
+                    step_outcomes.len(),
+                    total_steps
+                );
+                task.status = AiTaskStatus::Cancelled;
+                task.summary = summary.clone();
+                task.tool_trace.push(ToolCallTrace {
+                    tool: "automation".into(),
+                    status: "cancelled".into(),
+                    summary,
+                    timestamp_ms: ts_end,
+                });
+                (task.clone(), true)
+            } else if failed_status.is_none() {
+                let summary = match &final_artifact {
+                    Some(art) => format!(
+                        "Completed {} step(s) in {} ms ({} v{})",
+                        step_outcomes.len(),
+                        total_latency_ms,
+                        art.name,
+                        art.version
+                    ),
+                    None => format!(
+                        "Completed {} step(s) in {} ms",
+                        step_outcomes.len(),
+                        total_latency_ms
+                    ),
+                };
+                task.status = AiTaskStatus::Completed;
+                task.progress = 100;
+                task.summary = summary;
+                (task.clone(), false)
+            } else {
+                let summary = format!(
+                    "Failed at step {}/{}: {}",
+                    step_outcomes.len(),
+                    total_steps,
+                    failed_error.as_deref().unwrap_or("Tool execution failed")
+                );
+                task.status = AiTaskStatus::Failed;
+                task.summary = summary;
+                (task.clone(), false)
+            }
+        } else {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Task disappeared during automation run",
+            );
+        }
+    };
+
+    let run_status = if final_cancelled {
+        AutomationRunStatus::Cancelled
+    } else if failed_status.is_none() {
         AutomationRunStatus::Completed
     } else {
         AutomationRunStatus::Failed
     };
-
-    let run_summary = if run_ok {
-        match &final_artifact {
-            Some(art) => format!(
-                "Completed {} step(s) in {} ms ({} v{})",
-                step_outcomes.len(),
-                total_latency_ms,
-                art.name,
-                art.version
-            ),
-            None => format!(
-                "Completed {} step(s) in {} ms",
-                step_outcomes.len(),
-                total_latency_ms
-            ),
-        }
-    } else {
-        format!(
-            "Failed at step {}/{}: {}",
-            step_outcomes.len(),
-            total_steps,
-            failed_error.as_deref().unwrap_or("Tool execution failed")
-        )
-    };
+    let run_summary = updated_task.summary.clone();
 
     let run_record = AutomationRunRecord {
         run_id: run_id.clone(),
@@ -4001,36 +4162,21 @@ pub async fn automations_run_handler(
         status: run_status,
         policy: req.tool_policy,
         summary: run_summary.clone(),
-        artifact_id: final_artifact.as_ref().map(|a| a.id.clone()),
-        artifact_name: final_artifact
-            .as_ref()
-            .map(|a| format!("{} v{}", a.name, a.version)),
+        artifact_id: if final_cancelled {
+            None
+        } else {
+            final_artifact.as_ref().map(|a| a.id.clone())
+        },
+        artifact_name: if final_cancelled {
+            None
+        } else {
+            final_artifact
+                .as_ref()
+                .map(|a| format!("{} v{}", a.name, a.version))
+        },
         latency_ms: total_latency_ms,
         steps_executed: step_outcomes.len(),
         ran_at_ms: ts_end,
-    };
-
-    // Finalize task record.
-    let updated_task = {
-        let Ok(mut guard) = state.ai_workspace.inner.tasks.write() else {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Task store lock poisoned");
-        };
-        if let Some(task) = guard.iter_mut().find(|t| t.id == task_id) {
-            task.updated_at_ms = ts_end;
-            task.status = if run_ok {
-                AiTaskStatus::Completed
-            } else {
-                AiTaskStatus::Failed
-            };
-            task.progress = if run_ok { 100 } else { task.progress };
-            task.summary = run_summary.clone();
-            task.clone()
-        } else {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Task disappeared during automation run",
-            );
-        }
     };
 
     // Persist last-run metadata and bounded run_history on the automation record.
@@ -4045,8 +4191,10 @@ pub async fn automations_run_handler(
             entry.last_run_at = Some(ts_end);
             entry.last_run_status = Some(run_status);
             entry.last_run_summary = Some(run_summary.clone());
-            if let Some(ref art) = final_artifact {
-                entry.last_artifact_id = Some(art.id.clone());
+            if !final_cancelled {
+                if let Some(ref art) = final_artifact {
+                    entry.last_artifact_id = Some(art.id.clone());
+                }
             }
             entry.updated_at_ms = ts_end;
             entry.run_history.push(run_record.clone());
@@ -4061,6 +4209,22 @@ pub async fn automations_run_handler(
             );
         }
     };
+
+    if final_cancelled {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "cancelled": true,
+                "automation": updated_automation,
+                "run": run_record,
+                "task": updated_task,
+                "steps": step_outcomes,
+                "error": run_summary,
+            })),
+        )
+            .into_response();
+    }
 
     if let Some(err_status) = failed_status {
         return (
@@ -6148,7 +6312,65 @@ mod tests {
             conf_body["artifact"]["id"]
         );
 
-        // 5. Succeeds under full_auto without confirmed
+        // 5. Blocked under full_auto without confirmed because automation.require_confirmation is true
+        let full_auto_blocked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations/auto-write-note/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool_policy": "full_auto",
+                            "confirmed": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full_auto_blocked.status(), StatusCode::CONFLICT);
+        let fa_blocked_body = read_json(full_auto_blocked).await;
+        assert_eq!(fa_blocked_body["requires_confirmation"], true);
+
+        // 6. Updating require_confirmation to false allows full_auto without confirmed
+        let update_auto = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "auto-write-note",
+                            "name": "Save Science Note",
+                            "trigger": "manual_pipeline",
+                            "enabled": true,
+                            "require_confirmation": false,
+                            "steps": [
+                                {
+                                    "kind": "tool",
+                                    "target": "save_artifact",
+                                    "args": {
+                                        "name": "auto_note.md",
+                                        "format": "markdown",
+                                        "summary": "Automation write test",
+                                        "content": "# Automated Note"
+                                    }
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(update_auto.status(), StatusCode::OK);
+
         let full_auto_run = app
             .clone()
             .oneshot(
@@ -6170,6 +6392,282 @@ mod tests {
         assert_eq!(full_auto_run.status(), StatusCode::OK);
         let fa_body = read_json(full_auto_run).await;
         assert_eq!(fa_body["artifact"]["version"], 2);
+    }
+
+    #[tokio::test]
+    async fn automations_run_enforces_automation_require_confirmation_on_readonly() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("auto-req-conf")));
+
+        let save = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "auto-ro-confirm-first",
+                            "name": "Confirm-First Read-Only",
+                            "trigger": "manual_pipeline",
+                            "enabled": true,
+                            "require_confirmation": true,
+                            "steps": [{ "kind": "tool", "target": "list_artifacts", "args": {} }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save.status(), StatusCode::CREATED);
+
+        for policy in ["auto_readonly", "full_auto"] {
+            let blocked = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/ai/automations/auto-ro-confirm-first/run")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "tool_policy": policy,
+                                "confirmed": false
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                blocked.status(),
+                StatusCode::CONFLICT,
+                "policy {policy} must respect automation.require_confirmation"
+            );
+            let body = read_json(blocked).await;
+            assert_eq!(body["requires_confirmation"], true);
+        }
+
+        let confirmed = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations/auto-ro-confirm-first/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool_policy": "auto_readonly",
+                            "confirmed": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(confirmed.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn automations_run_resolves_starter_and_builtin_skills_and_rejects_unmapped() {
+        let dir = temp_skills_dir("auto-starter-skills");
+        let app = test_app_with_workspace(AiWorkspaceState::new(dir));
+
+        // Enable starter automation auto-cutout-salsa (uses builtin skill tng-salsa-compare)
+        let enable = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "auto-cutout-salsa",
+                            "name": "Cutout SALSA Benchmark",
+                            "trigger": "on_cutout_fetch",
+                            "enabled": true,
+                            "require_confirmation": true,
+                            "steps": [
+                                {
+                                    "kind": "skill",
+                                    "target": "tng-salsa-compare",
+                                    "args": { "ions": ["H I", "C IV", "O VI"] }
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enable.status(), StatusCode::OK);
+
+        // Run with confirmed: true and List allowlist using parent aliases ("tng_spectra", "export")
+        let run = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations/auto-cutout-salsa/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool_policy": "auto_readonly",
+                            "confirmed": true,
+                            "allowed_tools": ["tng_spectra", "export"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.status(), StatusCode::OK);
+        let run_body = read_json(run).await;
+        assert_eq!(run_body["ok"], true);
+        let step_tools: Vec<&str> = run_body["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["tool"].as_str())
+            .collect();
+        assert_eq!(step_tools, vec!["tng_spectra_catalog", "export_citations"]);
+
+        // Create a user skill with an unmapped tool ("field_map") and verify it is rejected, not dropped
+        let save_skill = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/skills")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "bad-unmapped-skill",
+                            "body": "---\ntitle: Bad Skill\ntools: [tng_spectra_catalog, field_map]\n---\n# Bad Skill\n"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_skill.status(), StatusCode::CREATED);
+
+        let save_bad_auto = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "auto-bad-skill",
+                            "name": "Bad Skill Pipeline",
+                            "trigger": "manual_pipeline",
+                            "enabled": true,
+                            "require_confirmation": false,
+                            "steps": [{ "kind": "skill", "target": "bad-unmapped-skill", "args": {} }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_bad_auto.status(), StatusCode::CREATED);
+
+        let bad_run = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations/auto-bad-skill/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "confirmed": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_run.status(), StatusCode::BAD_REQUEST);
+        let bad_body = read_json(bad_run).await;
+        assert_eq!(bad_body["tool"], "field_map");
+    }
+
+    #[test]
+    fn tool_allowlist_list_maps_parent_key_aliases() {
+        let list = ToolAllowlistInput::List(vec![
+            "export".into(),
+            "survey".into(),
+            "tng_spectra".into(),
+            "raycast".into(),
+        ]);
+        assert!(list.is_allowed("save_artifact"));
+        assert!(list.is_allowed("export_citations"));
+        assert!(list.is_allowed("survey_catalog"));
+        assert!(list.is_allowed("obs_crossmatch"));
+        assert!(list.is_allowed("tng_spectra_catalog"));
+        assert!(list.is_allowed("list_artifacts"));
+        assert!(!list.is_allowed("voigt_fit"));
+    }
+
+    #[tokio::test]
+    async fn automations_run_propagates_artifact_store_error() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("auto-art-err")));
+
+        let save = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "auto-art-err-rule",
+                            "name": "Artifact Error Probe",
+                            "trigger": "manual_pipeline",
+                            "enabled": true,
+                            "require_confirmation": false,
+                            "steps": [{ "kind": "tool", "target": "list_artifacts", "args": {} }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save.status(), StatusCode::CREATED);
+
+        let long_name = "a".repeat(200);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations/auto-art-err-rule/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool_policy": "auto_readonly",
+                            "register_artifact": true,
+                            "artifact_name": long_name
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = read_json(resp).await;
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["task"]["status"], "failed");
+        assert_eq!(body["run"]["status"], "failed");
+        assert!(body["error"].as_str().unwrap().contains("160"));
     }
 
     #[tokio::test]

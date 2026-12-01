@@ -441,6 +441,18 @@ describe('AgentDashboardModal (Orca-Style AI Science Workspace)', () => {
     assert.ok(code.includes("'Run Now'"), 'must label the automation trigger button Run Now');
     assert.ok(code.includes('data-auto-last-run='), 'must render concise last-run status row');
     assert.ok(code.includes('data-jump-auto-artifact='), 'must expose View Artifact jump button');
+    assert.ok(
+      code.includes('aria-label="View Artifact for '),
+      'View Artifact button aria-label must satisfy WCAG 2.5.3 Label in Name',
+    );
+    assert.ok(
+      code.includes('restoreFocusToAutoId'),
+      'must preserve keyboard focus on Confirm Run after 409 requires_confirmation',
+    );
+    assert.ok(
+      code.includes('const capturedError ='),
+      'must preserve automation execution error banner across refreshAll()',
+    );
     assert.ok(code.includes('/api/ai/automations/'), 'must call POST /api/ai/automations/{id}/run');
   });
 });
