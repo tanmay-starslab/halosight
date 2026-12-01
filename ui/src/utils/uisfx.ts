@@ -17,9 +17,12 @@ export type UiCue =
 const STORAGE_KEY = 'cgs.sfx';
 const PORTAL_KEY = 'tng.sfx';
 const RATE_LIMIT_MS = 85;
+const MAX_ACTIVE_VOICES = 8;
 
 class UiSoundEngine {
   private ctx: AudioContext | null = null;
+  private resumePromise: Promise<void> | null = null;
+  private activeVoices = 0;
   private enabled: boolean;
   private lastPlayedAt = -1e9;
   private listeners = new Set<(enabled: boolean) => void>();
@@ -49,7 +52,10 @@ class UiSoundEngine {
     if (typeof window === 'undefined') return;
     const unlock = () => {
       if (this.enabled) {
-        this.ensureContext();
+        const ctx = this.ensureContext();
+        if (ctx && ctx.state === 'suspended') {
+          void this.resumeContext(ctx);
+        }
       }
       window.removeEventListener('pointerdown', unlock, true);
       window.removeEventListener('keydown', unlock, true);
@@ -63,6 +69,9 @@ class UiSoundEngine {
       const next = ev.newValue === 'on';
       if (next !== this.enabled) {
         this.enabled = next;
+        if (!next && this.ctx && this.ctx.state === 'running') {
+          void this.ctx.suspend().catch(() => {});
+        }
         for (const fn of this.listeners) fn(this.enabled);
       }
     });
@@ -91,12 +100,22 @@ class UiSoundEngine {
         return null;
       }
     }
-    if (this.ctx.state === 'suspended') {
-      void this.ctx.resume().catch(() => {
-        // will resume on next user gesture
-      });
-    }
     return this.ctx;
+  }
+
+  private resumeContext(ctx: AudioContext): Promise<void> {
+    if (ctx.state === 'running') return Promise.resolve();
+    if (!this.resumePromise) {
+      this.resumePromise = ctx
+        .resume()
+        .catch(() => {
+          // will resume on next user gesture
+        })
+        .finally(() => {
+          this.resumePromise = null;
+        });
+    }
+    return this.resumePromise;
   }
 
   isEnabled(): boolean {
@@ -117,6 +136,15 @@ class UiSoundEngine {
     this.syncPortalKey();
     if (next) {
       this.playInternal('toggle-on', true);
+    } else if (this.ctx && this.ctx.state !== 'closed') {
+      const ctx = this.ctx;
+      window.setTimeout(() => {
+        if (!this.enabled && ctx.state === 'running') {
+          void ctx.suspend().catch(() => {
+            // ignore suspend errors
+          });
+        }
+      }, 70);
     }
     for (const fn of this.listeners) fn(this.enabled);
   }
@@ -141,16 +169,11 @@ class UiSoundEngine {
     if (!ctx) return;
 
     if (ctx.state === 'suspended') {
-      void ctx
-        .resume()
-        .then(() => {
-          if (ctx.state === 'running') {
-            this.synthesize(ctx, cue);
-          }
-        })
-        .catch(() => {
-          // ignore autoplay block
-        });
+      void this.resumeContext(ctx).then(() => {
+        if (ctx.state === 'running') {
+          this.synthesize(ctx, cue);
+        }
+      });
       return;
     }
 
@@ -168,6 +191,8 @@ class UiSoundEngine {
       type: OscillatorType = 'sine',
       delay = 0,
     ) => {
+      if (this.activeVoices >= MAX_ACTIVE_VOICES) return;
+      this.activeVoices += 1;
       const osc = ctx.createOscillator();
       const filter = ctx.createBiquadFilter();
       const gain = ctx.createGain();
@@ -187,6 +212,16 @@ class UiSoundEngine {
       osc.connect(filter);
       filter.connect(gain);
       gain.connect(ctx.destination);
+      osc.onended = () => {
+        this.activeVoices = Math.max(0, this.activeVoices - 1);
+        try {
+          osc.disconnect();
+          filter.disconnect();
+          gain.disconnect();
+        } catch {
+          // already disconnected
+        }
+      };
       osc.start(t + delay);
       osc.stop(t + delay + dur + 0.012);
     };

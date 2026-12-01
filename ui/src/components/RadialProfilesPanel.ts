@@ -744,7 +744,7 @@ export class RadialProfilesPanel {
       uisfx.play('click');
       const slug = this.safeSlug();
       triggerDownload(
-        `cosmic-gas-studio_radial_profile_${slug}_${this.sector}.csv`,
+        `halosight_radial_profile_${slug}_${this.sector}.csv`,
         this.data.csv,
         'text/csv;charset=utf-8',
       );
@@ -756,7 +756,7 @@ export class RadialProfilesPanel {
       uisfx.play('click');
       const slug = this.safeSlug();
       triggerDownload(
-        `cosmic-gas-studio_radial_profile_${slug}_${this.sector}.tex`,
+        `halosight_radial_profile_${slug}_${this.sector}.tex`,
         this.data.latex,
         'application/x-tex;charset=utf-8',
       );
