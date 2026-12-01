@@ -290,8 +290,8 @@ function ensureStyles(): void {
 }
 [data-theme='light'] .ezs-tab { color: #374151; }
 .ezs-tab.active {
-  background: var(--accent-primary, #38bdf8);
-  color: #0b1018;
+  background: var(--accent-primary, #0277bd);
+  color: #ffffff;
   font-weight: 600;
 }
 [data-theme='light'] .ezs-tab.active {

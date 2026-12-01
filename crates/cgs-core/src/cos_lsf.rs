@@ -170,6 +170,17 @@ impl CosLsf {
             .clamp(1.0, max_radius.max(1) as f64) as usize
     }
 
+    /// Whether [`Self::convolve`] uses the cached radix-2 FFT path for a grid of `n` pixels
+    /// with spacing `dv_kms` at rest wavelength `lambda_a`.
+    #[inline]
+    pub(crate) fn uses_fft(self, n: usize, dv_kms: f64, lambda_a: f64) -> bool {
+        if n < 3 || !(dv_kms > 0.0 && dv_kms.is_finite()) || !lambda_a.is_finite() {
+            return false;
+        }
+        let radius = self.kernel_radius(lambda_a, dv_kms, n);
+        should_use_fft(n, radius)
+    }
+
     /// Convolve a normalised flux array (uniform velocity grid `dv_kms`) with this LSF.
     /// Edges are padded with the boundary value, as in the Gaussian convolver.
     ///

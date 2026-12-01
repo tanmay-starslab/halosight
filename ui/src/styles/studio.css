@@ -18,6 +18,8 @@
   --bg-surface: rgba(14, 15, 20, 0.94);
   --bg-surface-solid: #111216;
   --bg-surface-2: rgba(26, 28, 36, 0.94);
+  --bg-elevated: var(--bg-surface-2);
+  --bg-input: var(--bg-surface-2);
   --bg-panel: var(--bg-surface-solid);
   --bg-surface-1: var(--bg-surface);
   --surface-2: var(--bg-surface-2);
@@ -37,6 +39,7 @@
   --text-secondary: #c0c6d2;
   --text-muted: #9299a8;
   --accent: #e4e4e7;
+  --accent-primary: #0277bd;
   --accent-soft: rgba(217, 164, 65, 0.15);
   --accent-border: rgba(217, 164, 65, 0.46);
   --accent-text: #f2cf80;
@@ -66,6 +69,8 @@
   --bg-surface: rgba(250, 250, 247, 0.96);
   --bg-surface-solid: #fcfcf9;
   --bg-surface-2: rgba(233, 233, 226, 0.94);
+  --bg-elevated: var(--bg-surface-2);
+  --bg-input: #ffffff;
   --bg-panel: var(--bg-surface-solid);
   --bg-surface-1: var(--bg-surface);
   --surface-2: var(--bg-surface-2);
@@ -85,6 +90,7 @@
   --text-secondary: #2c313c;
   --text-muted: #4b515e;
   --accent: #18181b;
+  --accent-primary: #0f4c81;
   --accent-soft: rgba(154, 101, 8, 0.14);
   --accent-border: rgba(154, 101, 8, 0.50);
   --accent-text: #5c3b00;
@@ -6794,7 +6800,7 @@ input[type='range'].studio-range:focus-visible {
   }
 
   .studio-shell .spectra-row-primary {
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     gap: 4px 6px;
     min-height: 26px;
   }
@@ -8078,7 +8084,7 @@ input[type='range'].studio-range:focus-visible {
   }
 
   .studio-shell .spectra-row-primary {
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     gap: 4px;
     min-height: 26px;
   }
@@ -35202,8 +35208,10 @@ html[data-font-scale='120'] {
 .labs-hub-controls {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
   flex: 1 1 320px;
+  min-width: 0;
   justify-content: flex-end;
 }
 
@@ -35211,7 +35219,9 @@ html[data-font-scale='120'] {
   position: relative;
   display: flex;
   align-items: center;
-  width: min(100%, 340px);
+  flex: 1 1 180px;
+  min-width: 0;
+  max-width: 340px;
 }
 
 .labs-hub-search-icon {
@@ -36205,7 +36215,7 @@ html[data-font-scale='120'] {
   position: fixed;
   left: 16px;
   right: 16px;
-  bottom: 16px;
+  bottom: 32px;
   z-index: var(--z-drawer);
   height: min(var(--cgs-terminal-height, 360px), 78vh);
   display: flex;
@@ -39005,6 +39015,16 @@ html[data-font-scale='120'] {
   color: #fbbf24;
 }
 
+[data-theme='light'] .arepo-badge-major {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+[data-theme='light'] .arepo-badge-minor {
+  background: #fef3c7;
+  color: #92400e;
+}
+
 .arepo-code-pre {
   margin: 0;
   padding: 8px;
@@ -39797,7 +39817,7 @@ html[data-font-scale='120'] {
    ========================================================================== */
 
 .enzo-backdrop {
-  z-index: 120;
+  z-index: var(--z-modal);
   padding: 20px;
 }
 
@@ -39891,7 +39911,7 @@ html[data-font-scale='120'] {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 290px 1fr;
+  grid-template-columns: 290px minmax(0, 1fr);
 }
 
 .enzo-controls {
@@ -40078,7 +40098,7 @@ html[data-font-scale='120'] {
 
 .enzo-amr-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 12px;
   height: 100%;
   min-height: 360px;
@@ -40088,6 +40108,7 @@ html[data-font-scale='120'] {
 .enzo-export-wrap {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
   overflow: auto;
 }
@@ -40118,7 +40139,8 @@ html[data-font-scale='120'] {
   margin: 0;
   padding: 10px;
   border-radius: 8px;
-  background: rgba(0, 0, 0, 0.35);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
   font-size: 11.5px;
   line-height: 1.45;
   overflow: auto;
