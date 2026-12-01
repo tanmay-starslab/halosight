@@ -1827,7 +1827,7 @@ fn extract_snapshot_igm_skewers(
                 // sigma0_lya * n_hi_eff / H(z)). Distributing this over a unit-sum Gaussian kernel
                 // conserves sum(tau_v) * dv_cm_s = sigma0_lya * N_HI across all dv_kms and T.
                 let n_hi_eff = (nh / nh_median) * mean_nh_cm3(z) * xhi;
-                let tau_cell = (sigma0_lya * n_hi_eff * dl_cm / dv_cm_s).clamp(1e-6, 40.0);
+                let tau_cell = (sigma0_lya * n_hi_eff * dl_cm / dv_cm_s).max(0.0);
                 let cell_scale = (n_pixels as f64 / (cell_ids.len().max(1) as f64)).clamp(0.1, 4.0);
 
                 let mut w_sum = 0.0_f64;
@@ -3527,34 +3527,52 @@ mod tests {
         let n_skewers = 16usize;
         let grid_side = 4usize;
         let n_z = 64usize;
-        let x_hi = 1e-5_f32;
 
         let sigma0_lya = PI_E2_ME_C * F_OSC_LYA * LAMBDA_LYA_CM;
         let l_proper_cm = (box_length_hmpc / PLANCK18_LITTLE_H / (1.0 + z)) * CM_PER_MPC;
-        let n_hi_skewer = mean_nh_cm3(z) * (x_hi as f64) * l_proper_cm;
-        let expected_int_tau_dv = sigma0_lya * n_hi_skewer;
-
         let velocity_length_kms = box_length_hmpc * velocity_to_comoving_k_factor(z);
 
-        for &temp_k in &[5_000.0_f32, 10_000.0_f32, 40_000.0_f32, 100_000.0_f32] {
-            let snap = make_uniform_igm_snapshot(grid_side, n_z, z, temp_k, x_hi);
-            for &n_pixels in &[64usize, 128usize, 256usize] {
-                let dv_cm_s = (velocity_length_kms / (n_pixels as f64)) * 1e5;
-                let ensemble =
-                    extract_snapshot_igm_skewers(&snap, z, n_skewers, n_pixels, box_length_hmpc, 42);
-                assert_eq!(ensemble.tau_hi_skewers.len(), n_skewers);
+        // Cover both optically thin (x_HI = 1e-5) and high-column/saturated (x_HI >= 1e-3,
+        // where per-cell integrated optical depth tau_cell >> 40) regimes.
+        for &x_hi in &[1e-5_f32, 1e-3_f32, 1e-2_f32] {
+            let n_hi_skewer = mean_nh_cm3(z) * (x_hi as f64) * l_proper_cm;
+            let expected_int_tau_dv = sigma0_lya * n_hi_skewer;
 
-                for (s, skewer) in ensemble.tau_hi_skewers.iter().enumerate() {
-                    let measured_int_tau_dv: f64 =
-                        skewer.iter().map(|&t| t - 1e-4).sum::<f64>() * dv_cm_s;
-                    let rel_err =
-                        (measured_int_tau_dv - expected_int_tau_dv).abs() / expected_int_tau_dv;
-                    assert!(
-                        rel_err < 1e-6,
-                        "Ly-alpha optical depth conservation violated for T={temp_k} K, \
-                         n_pixels={n_pixels}, skewer={s}: measured={measured_int_tau_dv:.6e}, \
-                         expected={expected_int_tau_dv:.6e}, rel_err={rel_err:.3e}"
+            if x_hi >= 1e-3_f32 {
+                let expected_tau_cell = expected_int_tau_dv / (velocity_length_kms * 1e5);
+                assert!(
+                    expected_tau_cell > 40.0,
+                    "High-column test case x_HI={x_hi} should exercise tau_cell > 40 (got {expected_tau_cell:.2})"
+                );
+            }
+
+            for &temp_k in &[5_000.0_f32, 10_000.0_f32, 40_000.0_f32, 100_000.0_f32] {
+                let snap = make_uniform_igm_snapshot(grid_side, n_z, z, temp_k, x_hi);
+                for &n_pixels in &[64usize, 128usize, 256usize] {
+                    let dv_cm_s = (velocity_length_kms / (n_pixels as f64)) * 1e5;
+                    let ensemble = extract_snapshot_igm_skewers(
+                        &snap,
+                        z,
+                        n_skewers,
+                        n_pixels,
+                        box_length_hmpc,
+                        42,
                     );
+                    assert_eq!(ensemble.tau_hi_skewers.len(), n_skewers);
+
+                    for (s, skewer) in ensemble.tau_hi_skewers.iter().enumerate() {
+                        let measured_int_tau_dv: f64 =
+                            skewer.iter().map(|&t| t - 1e-4).sum::<f64>() * dv_cm_s;
+                        let rel_err =
+                            (measured_int_tau_dv - expected_int_tau_dv).abs() / expected_int_tau_dv;
+                        assert!(
+                            rel_err < 1e-6,
+                            "Ly-alpha optical depth conservation violated for x_HI={x_hi}, \
+                             T={temp_k} K, n_pixels={n_pixels}, skewer={s}: \
+                             measured={measured_int_tau_dv:.6e}, expected={expected_int_tau_dv:.6e}, \
+                             rel_err={rel_err:.3e}"
+                        );
+                    }
                 }
             }
         }
