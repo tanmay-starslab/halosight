@@ -10,20 +10,39 @@ import {
   shortSuiteLabel,
   type MassBandId,
 } from '../lib/objectFilter';
+import {
+  LABS_HUB_CATALOG,
+  LABS_HUB_CATEGORIES,
+  filterLabsHubEntries,
+  type LabHubActionKey,
+  type LabHubEntry,
+  type LabsHubActions,
+} from './LabsHubModal';
+import {
+  SHORTCUTS_STORAGE_KEY,
+  shortcutsStore,
+} from '../state/shortcutsStore';
 import { store } from '../state/store';
 import type { CatalogSortId, CosmicObject, ScaleId, StudioState } from '../types';
 import { formatCatalogMassHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
-import { iconSvg, type IconName } from './IconSprite';
+import { iconSvg } from './IconSprite';
 
 const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
 
 const STAR_OUTLINE_SVG = iconSvg('star', 13);
 const STAR_FILLED_SVG = iconSvg('star-filled', 13);
+const CHECK_MARK_SVG =
+  '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6.2 5 8.7 9.5 3.5"/></svg>';
 const HEX_LOCAL_SVG = iconSvg('hex', 12, 'obj-local-icon');
+
+const CATEGORY_SHORT_LABELS: Readonly<Record<string, string>> = Object.fromEntries(
+  LABS_HUB_CATEGORIES.map((c) => [c.id, c.label]),
+);
 
 export interface ScaleRailActions {
   onOpenLabsHub?: () => void;
+  labActions?: LabsHubActions;
   onOpenVoigtLab?: () => void;
   onOpenIonZoom?: () => void;
   onOpenBlindFinder?: () => void;
@@ -32,61 +51,6 @@ export interface ScaleRailActions {
 }
 
 export type ScaleRailOptions = ScaleRailActions;
-
-interface ExploreShortcut {
-  id: 'labs-hub' | 'voigt-lab' | 'ion-zoom' | 'blind-finder' | 'multisim-compare' | 'remote-compute';
-  label: string;
-  icon: IconName;
-  tipTitle: string;
-  tip: string;
-  shortcut?: string;
-}
-
-const EXPLORE_SHORTCUTS: readonly ExploreShortcut[] = [
-  {
-    id: 'labs-hub',
-    label: 'All Labs',
-    icon: 'ifu-cube',
-    tipTitle: 'All Labs',
-    tip: 'Open the full Labs Hub window.',
-    shortcut: '⌘⇧L',
-  },
-  {
-    id: 'voigt-lab',
-    label: 'Voigt & AOD',
-    icon: 'explainer',
-    tipTitle: 'Voigt & AOD',
-    tip: 'Fit multi-component Voigt profiles and apparent optical depth.',
-  },
-  {
-    id: 'ion-zoom',
-    label: 'Ion Zoom',
-    icon: 'search',
-    tipTitle: 'Ion Zoom',
-    tip: 'Inspect single-ion velocity profiles, LSF, and S/N.',
-  },
-  {
-    id: 'blind-finder',
-    label: 'Blind Finder',
-    icon: 'scatter',
-    tipTitle: 'Blind Line Finder',
-    tip: 'Detect absorption doublets and redshift systems automatically.',
-  },
-  {
-    id: 'multisim-compare',
-    label: 'Multi-Sim',
-    icon: 'compare',
-    tipTitle: 'Multi-Sim Compare',
-    tip: 'Compare TNG50, FIRE-2, SIMBA, and EAGLE CGM profiles.',
-  },
-  {
-    id: 'remote-compute',
-    label: 'Remote HPC',
-    icon: 'server-cluster',
-    tipTitle: 'Remote Compute (HPC)',
-    tip: 'Connect SSH clusters and submit Slurm, PBS, or LSF jobs.',
-  },
-];
 
 const SCALE_TOOLTIPS: Record<
   ScaleId,
@@ -150,7 +114,6 @@ function writeSavedFavorites(favs: Set<string>): void {
 export class ScaleRail {
   readonly el: HTMLElement;
   private readonly opts: ScaleRailOptions;
-  private atlasCountEl!: HTMLElement;
   private scalesWrap!: HTMLElement;
   private suiteSelect!: HTMLSelectElement;
   private massSelect!: HTMLSelectElement;
@@ -163,11 +126,20 @@ export class ScaleRail {
   private activeCardEl!: HTMLElement;
   private searchInput!: HTMLInputElement;
   private sortSelect!: HTMLSelectElement;
+  private shortcutsGridEl!: HTMLElement;
+  private customizeBtn!: HTMLButtonElement;
+  private customizerEl!: HTMLElement;
+  private shortcutsSearchInput!: HTMLInputElement;
+  private shortcutsCountEl!: HTMLElement;
+  private resetShortcutsBtn!: HTMLButtonElement;
+  private shortcutsPickerListEl!: HTMLElement;
 
   private favorites: Set<string>;
   private favoritesVersion = 0;
   private massBand: MassBandId = 'ALL';
   private browseExpanded = false;
+  private customizeOpen = false;
+  private shortcutFilterQuery = '';
   private filteredObjects: CosmicObject[] = [];
   private lastListKey = '';
   private lastViewKey = '';
@@ -183,13 +155,21 @@ export class ScaleRail {
     this.el = document.createElement('aside');
     this.el.className = 'scale-rail';
     this.render();
+    this.renderShortcuts();
     this.sync(store.get());
     store.subscribe((state) => this.sync(state));
+    shortcutsStore.subscribe(() => {
+      this.renderShortcuts();
+      if (this.customizeOpen) this.renderShortcutPicker();
+    });
     window.addEventListener('storage', (ev) => {
-      if (ev.key !== FAVORITES_STORAGE_KEY) return;
-      this.favorites = readSavedFavorites();
-      this.favoritesVersion += 1;
-      this.sync(store.get());
+      if (ev.key === FAVORITES_STORAGE_KEY) {
+        this.favorites = readSavedFavorites();
+        this.favoritesVersion += 1;
+        this.sync(store.get());
+      } else if (ev.key === SHORTCUTS_STORAGE_KEY) {
+        shortcutsStore.reloadFromStorage();
+      }
     });
   }
 
@@ -208,31 +188,9 @@ export class ScaleRail {
   }
 
   private render(): void {
-    const exploreMarkup = EXPLORE_SHORTCUTS.map(
-      (item) => `
-        <button
-          type="button"
-          class="rail-explore-btn"
-          data-rail-lab="${item.id}"
-          data-tip-title="${escapeHtml(item.tipTitle)}"
-          data-tip="${escapeHtml(item.tip)}"
-          ${item.shortcut ? `data-tip-shortcut="${escapeHtml(item.shortcut)}"` : ''}
-          data-tip-placement="right"
-        >
-          ${iconSvg(item.icon, 14, 'rail-explore-icon')}
-          <span class="rail-explore-label">${escapeHtml(item.label)}</span>
-        </button>
-      `,
-    ).join('');
-
     this.el.innerHTML = `
-      <div class="rail-top">
-        <div class="rail-title-group rail-hide-collapsed" data-slot="atlas-title">
-          <div class="rail-title-row">
-            <span class="rail-title">Atlas</span>
-            <span class="rail-count" data-slot="atlas-count"></span>
-          </div>
-        </div>
+      <div class="rail-scale-header">
+        <div class="rail-scale-pills" data-slot="scales" role="group" aria-label="Cosmic scales"></div>
         <button
           type="button"
           class="icon-btn-flat rail-collapse-btn"
@@ -245,8 +203,6 @@ export class ScaleRail {
           ${iconSvg('chevron-left', 14)}
         </button>
       </div>
-
-      <div class="rail-scale-pills" data-slot="scales" role="group" aria-label="Cosmic scales"></div>
 
       <div class="rail-body rail-hide-collapsed">
         <section class="rail-selector-panel" aria-label="Object selector">
@@ -353,91 +309,62 @@ export class ScaleRail {
           <div class="rail-active-card" data-slot="active-card" aria-label="Active object summary"></div>
         </section>
 
-        <section class="rail-explore-panel" aria-label="Explore and Labs">
-          <div class="rail-explore-head">
-            <span class="rail-section-title">Explore &amp; Labs</span>
+        <section class="rail-quick-shortcuts" aria-label="Quick Shortcuts">
+          <div class="rail-shortcuts-head-row">
+            <span class="rail-shortcuts-head">Quick Shortcuts</span>
+            <button
+              type="button"
+              class="rail-text-btn rail-customize-btn"
+              data-action="customize-shortcuts"
+              aria-expanded="false"
+              aria-controls="rail-shortcuts-customizer"
+              data-tip-title="Customize Quick Shortcuts"
+              data-tip="Pin or unpin any of the ${LABS_HUB_CATALOG.length} registered labs to your sidebar."
+              data-tip-placement="right"
+            >Customize</button>
           </div>
-          <div class="rail-explore-grid">
-            ${exploreMarkup}
+          <div class="rail-shortcuts-grid" data-slot="shortcuts-grid"></div>
+          <div
+            id="rail-shortcuts-customizer"
+            class="rail-shortcuts-customizer"
+            data-slot="shortcuts-customizer"
+            hidden
+          >
+            <input
+              type="search"
+              class="studio-input rail-shortcuts-search"
+              data-slot="shortcuts-search"
+              placeholder="Filter ${LABS_HUB_CATALOG.length} labs…"
+              aria-label="Filter labs to pin"
+            />
+            <div class="rail-customizer-meta">
+              <span class="rail-customizer-count" data-slot="shortcuts-pinned-count"></span>
+              <div class="rail-customizer-actions">
+                <button
+                  type="button"
+                  class="rail-text-btn"
+                  data-action="reset-shortcuts"
+                  aria-label="Reset quick shortcuts to defaults"
+                >Reset</button>
+                <button
+                  type="button"
+                  class="rail-text-btn"
+                  data-action="close-customizer"
+                  aria-label="Close shortcut customizer"
+                >Done</button>
+              </div>
+            </div>
+            <div
+              class="rail-shortcuts-picker-list"
+              data-slot="shortcuts-picker-list"
+              role="group"
+              aria-label="Available labs"
+            ></div>
           </div>
         </section>
       </div>
-
-      <section class="rail-quick-shortcuts rail-hide-collapsed" aria-label="Quick Shortcuts">
-        <div class="rail-shortcuts-head">Quick Shortcuts</div>
-        <div class="rail-shortcuts-grid">
-          <button
-            type="button"
-            class="rail-shortcut-btn rail-shortcut-primary"
-            data-shortcut="labs-hub"
-            data-tip-title="All Labs"
-            data-tip="Open the full Labs Hub window."
-            data-tip-shortcut="⌘⇧L"
-            data-tip-placement="right"
-          >
-            ${iconSvg('ifu-cube', 13, 'rail-shortcut-icon')}
-            <span>All Labs</span>
-          </button>
-          <button
-            type="button"
-            class="rail-shortcut-btn"
-            data-shortcut="voigt-lab"
-            data-tip-title="Voigt & AOD"
-            data-tip="Fit multi-component Voigt profiles and apparent optical depth."
-            data-tip-placement="right"
-          >
-            ${iconSvg('explainer', 13, 'rail-shortcut-icon')}
-            <span>Voigt &amp; AOD</span>
-          </button>
-          <button
-            type="button"
-            class="rail-shortcut-btn"
-            data-shortcut="ion-zoom"
-            data-tip-title="Ion Zoom"
-            data-tip="Inspect single-ion velocity profiles, LSF, and S/N."
-            data-tip-placement="right"
-          >
-            ${iconSvg('search', 13, 'rail-shortcut-icon')}
-            <span>Ion Zoom</span>
-          </button>
-          <button
-            type="button"
-            class="rail-shortcut-btn"
-            data-shortcut="blind-finder"
-            data-tip-title="Blind Line Finder"
-            data-tip="Detect absorption doublets and redshift systems automatically."
-            data-tip-placement="right"
-          >
-            ${iconSvg('scatter', 13, 'rail-shortcut-icon')}
-            <span>Blind Finder</span>
-          </button>
-          <button
-            type="button"
-            class="rail-shortcut-btn"
-            data-shortcut="multisim-compare"
-            data-tip-title="Multi-Sim Compare"
-            data-tip="Compare TNG50, FIRE-2, SIMBA, and EAGLE CGM profiles."
-            data-tip-placement="right"
-          >
-            ${iconSvg('compare', 13, 'rail-shortcut-icon')}
-            <span>Multi-Sim</span>
-          </button>
-          <button
-            type="button"
-            class="rail-shortcut-btn"
-            data-shortcut="remote-compute"
-            data-tip-title="Remote Compute (HPC)"
-            data-tip="Connect SSH clusters and submit Slurm, PBS, or LSF jobs."
-            data-tip-placement="right"
-          >
-            ${iconSvg('server-cluster', 13, 'rail-shortcut-icon')}
-            <span>Remote HPC</span>
-          </button>
-        </div>
-      </section>
     `;
 
-    this.atlasCountEl = this.el.querySelector('[data-slot="atlas-count"]')!;
     this.scalesWrap = this.el.querySelector('[data-slot="scales"]')!;
     this.suiteSelect = this.el.querySelector('[data-suite-filter]')!;
     this.massSelect = this.el.querySelector('[data-slot="mass-select"]')!;
@@ -450,6 +377,13 @@ export class ScaleRail {
     this.activeCardEl = this.el.querySelector('[data-slot="active-card"]')!;
     this.searchInput = this.el.querySelector('[data-slot="object-search"]')!;
     this.sortSelect = this.el.querySelector('[data-slot="sort-select"]')!;
+    this.shortcutsGridEl = this.el.querySelector('[data-slot="shortcuts-grid"]')!;
+    this.customizeBtn = this.el.querySelector('[data-action="customize-shortcuts"]')!;
+    this.customizerEl = this.el.querySelector('[data-slot="shortcuts-customizer"]')!;
+    this.shortcutsSearchInput = this.el.querySelector('[data-slot="shortcuts-search"]')!;
+    this.shortcutsCountEl = this.el.querySelector('[data-slot="shortcuts-pinned-count"]')!;
+    this.resetShortcutsBtn = this.el.querySelector('[data-action="reset-shortcuts"]')!;
+    this.shortcutsPickerListEl = this.el.querySelector('[data-slot="shortcuts-picker-list"]')!;
 
     this.el.querySelector('[data-action="collapse"]')?.addEventListener('click', () => {
       uisfx.play('click');
@@ -519,32 +453,160 @@ export class ScaleRail {
       this.sync(store.get());
     });
 
-    this.el.querySelectorAll<HTMLButtonElement>('[data-rail-lab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        uisfx.play('popover-open');
-        const id = btn.dataset.railLab as ExploreShortcut['id'];
-        switch (id) {
-          case 'labs-hub':
-            this.opts.onOpenLabsHub?.();
-            break;
-          case 'voigt-lab':
-            this.opts.onOpenVoigtLab?.();
-            break;
-          case 'ion-zoom':
-            this.opts.onOpenIonZoom?.();
-            break;
-          case 'blind-finder':
-            this.opts.onOpenBlindFinder?.();
-            break;
-          case 'multisim-compare':
-            this.opts.onOpenMultiSimCompare?.();
-            break;
-          case 'remote-compute':
-            this.opts.onOpenRemoteCompute?.();
-            break;
-        }
-      });
+    this.customizeBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.setCustomizeOpen(!this.customizeOpen);
     });
+
+    this.el.querySelector('[data-action="close-customizer"]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      this.setCustomizeOpen(false);
+    });
+
+    this.resetShortcutsBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      shortcutsStore.resetDefaults();
+    });
+
+    this.shortcutsSearchInput.addEventListener('input', () => {
+      this.shortcutFilterQuery = this.shortcutsSearchInput.value;
+      this.renderShortcutPicker();
+    });
+
+    this.shortcutsSearchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (this.shortcutsSearchInput.value.length > 0) {
+          this.shortcutsSearchInput.value = '';
+          this.shortcutFilterQuery = '';
+          this.renderShortcutPicker();
+        } else {
+          this.setCustomizeOpen(false);
+          this.customizeBtn.focus();
+        }
+      }
+    });
+  }
+
+  private setCustomizeOpen(open: boolean): void {
+    this.customizeOpen = open;
+    this.customizerEl.hidden = !open;
+    this.customizeBtn.setAttribute('aria-expanded', String(open));
+    this.customizeBtn.textContent = open ? 'Close' : 'Customize';
+    if (open) {
+      this.renderShortcutPicker();
+      this.shortcutsSearchInput.focus();
+    }
+  }
+
+  private launchLabEntry(entry: LabHubEntry): void {
+    uisfx.play('popover-open');
+    const actionKey: LabHubActionKey = entry.actionKey;
+    const handler = this.opts.labActions?.[actionKey];
+    if (handler) {
+      handler();
+      return;
+    }
+    // Backwards-compatible fallbacks if instantiated with individual callbacks
+    switch (actionKey) {
+      case 'onOpenVoigtLab':
+        this.opts.onOpenVoigtLab?.();
+        break;
+      case 'onOpenIonZoom':
+        this.opts.onOpenIonZoom?.();
+        break;
+      case 'onOpenBlindFinder':
+        this.opts.onOpenBlindFinder?.();
+        break;
+      case 'onOpenMultiSimCompare':
+        this.opts.onOpenMultiSimCompare?.();
+        break;
+      case 'onOpenRemoteCompute':
+        this.opts.onOpenRemoteCompute?.();
+        break;
+      default:
+        this.opts.onOpenLabsHub?.();
+        break;
+    }
+  }
+
+  private renderShortcuts(): void {
+    const pinnedEntries = shortcutsStore.getEntries();
+    const frag = document.createDocumentFragment();
+
+    const allLabsBtn = document.createElement('button');
+    allLabsBtn.type = 'button';
+    allLabsBtn.className = 'rail-shortcut-btn rail-shortcut-primary';
+    allLabsBtn.dataset.shortcut = 'labs-hub';
+    allLabsBtn.dataset.tipTitle = 'All Labs';
+    allLabsBtn.dataset.tip = `Open the full Labs Hub window (${LABS_HUB_CATALOG.length} tools).`;
+    allLabsBtn.dataset.tipShortcut = '⌘⇧L';
+    allLabsBtn.dataset.tipPlacement = 'right';
+    allLabsBtn.innerHTML = `${iconSvg('ifu-cube', 13, 'rail-shortcut-icon')}<span>All Labs</span>`;
+    allLabsBtn.addEventListener('click', () => {
+      uisfx.play('popover-open');
+      this.opts.onOpenLabsHub?.();
+    });
+    frag.appendChild(allLabsBtn);
+
+    for (const entry of pinnedEntries) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rail-shortcut-btn';
+      btn.dataset.shortcut = entry.id;
+      btn.dataset.tipTitle = entry.title;
+      btn.dataset.tip = entry.description;
+      btn.dataset.tipPlacement = 'right';
+      btn.innerHTML = `${iconSvg(entry.icon, 13, 'rail-shortcut-icon')}<span>${escapeHtml(entry.title)}</span>`;
+      btn.addEventListener('click', () => this.launchLabEntry(entry));
+      frag.appendChild(btn);
+    }
+
+    this.shortcutsGridEl.innerHTML = '';
+    this.shortcutsGridEl.appendChild(frag);
+  }
+
+  private renderShortcutPicker(): void {
+    const pinnedCount = shortcutsStore.getIds().length;
+    this.shortcutsCountEl.textContent = `${pinnedCount} pinned`;
+    this.resetShortcutsBtn.disabled = shortcutsStore.isDefault();
+
+    const matches = filterLabsHubEntries(LABS_HUB_CATALOG, 'all', this.shortcutFilterQuery);
+    const frag = document.createDocumentFragment();
+
+    if (matches.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'rail-empty-state';
+      empty.textContent = 'No labs match this filter.';
+      frag.appendChild(empty);
+    } else {
+      for (const entry of matches) {
+        const pinned = shortcutsStore.isPinned(entry.id);
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = `rail-shortcut-pick${pinned ? ' is-pinned' : ''}`;
+        row.setAttribute('role', 'checkbox');
+        row.setAttribute('aria-checked', String(pinned));
+        row.dataset.pinLab = entry.id;
+        const catLabel = CATEGORY_SHORT_LABELS[entry.category] ?? entry.category;
+        row.innerHTML = `
+          <span class="rail-pick-check" aria-hidden="true">${pinned ? CHECK_MARK_SVG : ''}</span>
+          <span class="rail-pick-text">
+            <span class="rail-pick-title">${escapeHtml(entry.title)}</span>
+            <span class="rail-pick-cat">${escapeHtml(catLabel)}</span>
+          </span>
+        `;
+        row.addEventListener('click', () => {
+          const nextPinned = shortcutsStore.toggle(entry.id);
+          uisfx.play(nextPinned ? 'toggle-on' : 'toggle-off');
+        });
+        frag.appendChild(row);
+      }
+    }
+
+    this.shortcutsPickerListEl.innerHTML = '';
+    this.shortcutsPickerListEl.appendChild(frag);
   }
 
   private renderActiveObjectCard(obj: CosmicObject): void {
@@ -597,11 +659,6 @@ export class ScaleRail {
     }
     if (this.sortSelect.value !== state.sortBy) {
       this.sortSelect.value = state.sortBy;
-    }
-
-    const totalObjects = CATALOG_OBJECTS.length + state.nativeSnapshots.length;
-    if (this.atlasCountEl) {
-      this.atlasCountEl.textContent = `${totalObjects} ${totalObjects === 1 ? 'object' : 'objects'}`;
     }
 
     // Reset mass band when switching scale

@@ -252,6 +252,8 @@ describe('objectFilter parameter-based catalog selection', () => {
     assert.ok(!/[\u00b7\u2022]/.test(rail));
     assert.ok(rail.includes('data-slot="object-select"'));
     assert.ok(rail.includes('data-slot="active-card"'));
-    assert.ok(rail.includes('class="rail-explore-panel"'));
+    assert.ok(rail.includes('class="rail-quick-shortcuts"'));
+    assert.ok(!rail.includes('data-slot="atlas-title"'));
+    assert.ok(!rail.includes('class="rail-explore-panel"'));
   });
 });

@@ -17,7 +17,7 @@ import type { ExportContext } from './components/ExportModal';
 import type { FigureComposerContext } from './components/FigureComposerModal';
 import { FitsWorkspace } from './components/FitsWorkspace';
 import { mountIconSprite } from './components/IconSprite';
-import { LabsHubModal } from './components/LabsHubModal';
+import { LabsHubModal, type LabsHubActions } from './components/LabsHubModal';
 import type { MacroPreviewTabId } from './components/MacroRecorderModal';
 import { PerfHud } from './components/PerfHud';
 import type { CgsProjectBundle, ProjectBundleTabId } from './components/ProjectBundleModal';
@@ -1007,8 +1007,11 @@ function bootstrap(): void {
     }
   };
 
+  const labsHubActions: LabsHubActions = {};
+
   const rail = new ScaleRail({
     onOpenLabsHub: () => openLabsHub(),
+    labActions: labsHubActions,
     onOpenVoigtLab: () => openVoigtLab(),
     onOpenIonZoom: () => openIonZoomFromHub(),
     onOpenBlindFinder: () => openBlindFinder(),
@@ -4477,6 +4480,7 @@ function bootstrap(): void {
     },
     onToggleLocalTerminal: () => toggleTerminalDrawer(),
   });
+  Object.assign(labsHubActions, labsHubModal.getActions());
 
   modalManager.register({
     id: 'labsHub',

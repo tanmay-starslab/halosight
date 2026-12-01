@@ -683,7 +683,9 @@ button {
   -webkit-backdrop-filter: none;
   border-right: 1px solid var(--border-hairline);
   transition: width 160ms var(--ease-crisp);
-  overflow: hidden;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
   z-index: 20;
 }
 
@@ -1087,11 +1089,9 @@ button {
 }
 
 .rail-body {
-  flex: 1 1 auto;
+  flex: 0 0 auto;
   min-height: 0;
-  overflow-y: auto;
-  overflow-x: hidden;
-  overscroll-behavior: contain;
+  overflow: visible;
   display: flex;
   flex-direction: column;
 }
@@ -2529,9 +2529,11 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
   backdrop-filter: blur(10px) saturate(140%);
   -webkit-backdrop-filter: blur(10px) saturate(140%);
   display: none;
-  align-items: flex-start;
+  align-items: center;
   justify-content: center;
-  padding-top: 9vh;
+  padding: 16px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   z-index: 100;
 }
 
@@ -35333,7 +35335,6 @@ html[data-font-scale='120'] {
   }
 }
 
-
 /* ============================================================================
    Opt-In Integrated Local Terminal Drawer (Phase B)
    ============================================================================ */
@@ -35754,4 +35755,267 @@ html[data-font-scale='120'] {
   .terminal-btn {
     transition: none;
   }
+}
+
+/* ===== Compact Left Panel Header & User-Customizable Quick Shortcuts ===== */
+.rail-scale-header {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.rail-scale-header .rail-scale-pills {
+  flex: 1 1 auto;
+  padding: 0;
+  border-bottom: none;
+}
+
+.rail-scale-header .rail-collapse-btn {
+  flex-shrink: 0;
+  width: 24px;
+  height: 28px;
+  padding: 0;
+}
+
+.scale-rail.collapsed .rail-scale-header {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 6px 5px;
+  border-bottom: none;
+}
+
+.scale-rail.collapsed .rail-scale-header .rail-collapse-btn {
+  order: -1;
+  width: 100%;
+  height: 28px;
+}
+
+.rail-shortcuts-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rail-customize-btn {
+  font-size: 11px;
+  font-weight: 550;
+  padding: 2px 6px;
+  border-radius: 5px;
+}
+
+.rail-shortcuts-customizer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-canvas);
+}
+
+.rail-shortcuts-customizer[hidden] {
+  display: none;
+}
+
+.rail-shortcuts-search {
+  height: 28px;
+  font-size: 11.5px;
+  padding: 0 8px;
+}
+
+.rail-customizer-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 2px;
+}
+
+.rail-customizer-count {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.rail-customizer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rail-shortcuts-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 220px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+
+.rail-shortcut-pick {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 5px 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.rail-shortcut-pick:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.rail-shortcut-pick:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+.rail-shortcut-pick.is-pinned {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--text-primary);
+}
+
+.rail-pick-check {
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--accent-text);
+}
+
+.rail-shortcut-pick.is-pinned .rail-pick-check {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.rail-pick-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.rail-pick-title {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rail-pick-cat {
+  font-size: 10px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+[data-theme='light'] .rail-shortcuts-customizer {
+  background: #ffffff;
+  border-color: rgba(17, 19, 24, 0.16);
+}
+
+[data-theme='light'] .rail-shortcut-btn {
+  background: #ffffff;
+  border-color: rgba(17, 19, 24, 0.14);
+  color: var(--text-primary);
+}
+
+[data-theme='light'] .rail-shortcut-btn:hover {
+  background: var(--bg-hover);
+  border-color: rgba(17, 19, 24, 0.28);
+}
+
+[data-theme='light'] .rail-shortcut-primary {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+/* ===== Global Lab Modal Scrollability & Zero Bottom Clipping ===== */
+.modal-backdrop.open,
+.arch-backdrop.open,
+.ion-zoom-backdrop.open,
+.vo-backdrop.open {
+  overflow-y: auto !important;
+  overscroll-behavior: contain;
+}
+
+.modal-backdrop:not(.palette-backdrop),
+.arch-backdrop,
+.ion-zoom-backdrop,
+.vo-backdrop {
+  align-items: center;
+  padding: 16px;
+}
+
+.modal-backdrop > [role='dialog']:not(.is-fullscreen):not(:fullscreen):not(.agent-ws-dialog):not(.sim-modal-card),
+.modal-backdrop > [class$='-card']:not(.is-fullscreen):not(:fullscreen):not(.sim-modal-card),
+.modal-backdrop > .diskism-dialog,
+.modal-backdrop > .labs-hub-window,
+.arch-backdrop > .arch-card,
+.ion-zoom-backdrop > .ion-zoom-card,
+.vo-backdrop > .vo-card {
+  max-height: calc(100vh - 32px) !important;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.modal-backdrop > .sim-modal-card {
+  max-height: calc(100vh - 32px) !important;
+  display: flex;
+  flex-direction: column;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.modal-backdrop > .agent-ws-dialog {
+  max-height: calc(100vh - 32px) !important;
+  overflow: hidden;
+}
+
+.modal-backdrop > [role='dialog'] > [class$='-body'],
+.modal-backdrop > [class$='-card'] > [class$='-body'],
+.modal-backdrop > [role='dialog'] > .modal-body,
+.modal-backdrop > [class$='-card'] > .modal-body,
+.modal-backdrop > [role='dialog'] > [class$='-workspace'],
+.modal-backdrop > [class$='-card'] > [class$='-workspace'],
+.modal-backdrop > [role='dialog'] > [class$='-layout'],
+.modal-backdrop > [class$='-card'] > [class$='-layout'],
+.modal-backdrop > [role='dialog'] > [class$='-content'],
+.modal-backdrop > [class$='-card'] > [class$='-content'],
+.modal-backdrop > [role='dialog'] > .of-grid,
+.modal-backdrop > [class$='-card'] > .of-grid,
+.modal-backdrop > .diskism-dialog > .diskism-body,
+.modal-backdrop > .labs-hub-window > .labs-hub-body,
+.arch-backdrop > .arch-card > .arch-body,
+.ion-zoom-backdrop > .ion-zoom-card > .ion-zoom-body,
+.vo-backdrop > .vo-card > .vo-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto !important;
+  overscroll-behavior: contain;
 }

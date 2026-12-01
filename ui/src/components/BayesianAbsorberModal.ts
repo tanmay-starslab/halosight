@@ -624,6 +624,8 @@ function ensureBayesianStyles(): void {
       flex-direction: column;
       min-width: 0;
       min-height: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
       background: var(--bg-surface-solid);
     }
     .ba-tabs {

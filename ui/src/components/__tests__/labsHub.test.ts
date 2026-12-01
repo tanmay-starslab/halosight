@@ -129,23 +129,35 @@ describe('LabsHubModal catalog completeness and invariants', () => {
 });
 
 describe('Left Sidebar Quick Shortcuts', () => {
-  it('removes duplicate Open Simulation CTA and provides 6 quick shortcuts', () => {
+  it('removes redundant Atlas header and duplicate shortcuts, providing customizable Quick Shortcuts', () => {
     const railSrc = src('components/ScaleRail.ts');
+    const storeSrc = src('state/shortcutsStore.ts');
     assert.ok(
       !railSrc.includes('Open Simulation'),
       'Duplicate Open Simulation button should be removed from ScaleRail.ts',
     );
-    for (const label of [
-      'All Labs',
-      'Voigt & AOD',
-      'Ion Zoom',
-      'Blind Finder',
-      'Multi-Sim',
-      'Remote HPC',
+    assert.ok(
+      !railSrc.includes('data-slot="atlas-title"'),
+      'Redundant Atlas header banner should be removed from ScaleRail.ts',
+    );
+    assert.ok(
+      !railSrc.includes('rail-explore-panel'),
+      'Duplicate hardcoded Explore & Labs section should be removed from ScaleRail.ts',
+    );
+    assert.ok(
+      railSrc.includes('All Labs') && railSrc.includes('data-action="customize-shortcuts"'),
+      'ScaleRail should include All Labs and Customize shortcut controls',
+    );
+    for (const defaultId of [
+      'voigt-lab',
+      'ion-zoom',
+      'blind-finder',
+      'multisim-compare',
+      'remote-compute',
     ]) {
       assert.ok(
-        railSrc.includes(label) || railSrc.includes(label.replace(/&/g, '&amp;')),
-        `Missing sidebar quick shortcut "${label}"`,
+        storeSrc.includes(`'${defaultId}'`),
+        `Missing default quick shortcut "${defaultId}" in shortcutsStore.ts`,
       );
     }
   });
