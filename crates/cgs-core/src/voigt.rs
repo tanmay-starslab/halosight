@@ -594,6 +594,201 @@ fn oversample_k(lines: &[(f64, f64, f64, f64)], dv: f64, n_pix: usize) -> usize 
     (((dv / (b_min / 3.0)).ceil() as usize).max(1) | 1).min(k_max)
 }
 
+/// Reusable per-cell optical-depth evaluator for [`crate::tau_attribution::attribute_tau`].
+///
+/// Shares the exact line physics, oversampling factor `k`, fine-grid velocity spacing,
+/// and 12-b / damping-wing windowing of [`synthesize_ion_spectrum`], while avoiding per-cell
+/// full-spectrum allocations, discarded `exp()`/`flux`/EW calculations, and out-of-window cells.
+pub(crate) struct CellTauEvaluator {
+    ion_idx: usize,
+    coeff_tau: f64,
+    a_prefactor: f64,
+    two_kb_over_m: f64,
+    b_turb_sq: f64,
+    v_min_kms: f64,
+    inv_dv_f: f64,
+    k: usize,
+    half_k: usize,
+    n_fine: usize,
+    pub(crate) grid: Vec<f64>,
+    pub(crate) pix: Vec<usize>,
+    fine_win_lo: usize,
+    fine_win_hi: usize,
+    velocity_f_win: Vec<f64>,
+    u_buf: Vec<f64>,
+    h_buf: Vec<f64>,
+}
+
+impl CellTauEvaluator {
+    pub(crate) fn new(
+        ion: IonId,
+        samples: &[RayCellSample],
+        cfg: &SynthesisConfig,
+        v_lo: f64,
+        v_hi: f64,
+    ) -> Self {
+        let cell_cfg = SynthesisConfig {
+            resolving_power: None,
+            resolving_power_euv: None,
+            resolving_power_xray: None,
+            snr: None,
+            run_voigt_fit: false,
+            // Sanitise with R first so the grid matches the spectrum's (R caps num_pixels).
+            ..cfg.sanitized()
+        };
+        let cfg = &cell_cfg;
+        let spec = ion.spec();
+        let lambda_cm = spec.lambda_a * 1e-8;
+        let coeff_tau = SQRT_PI_E2_OVER_MEC * spec.f_osc * lambda_cm;
+        let a_prefactor = (spec.gamma_s * lambda_cm) / (4.0 * PI);
+        let two_kb_over_m = (2.0 * K_B_ERG) / (spec.mass_amu * AMU_G);
+        let b_turb_cms = cfg.b_turb_kms.max(0.0) * 1e5;
+        let b_turb_sq = b_turb_cms * b_turb_cms;
+
+        let n_pix = cfg.num_pixels;
+        let dv = (cfg.v_max_kms - cfg.v_min_kms) / ((n_pix - 1) as f64);
+        let grid: Vec<f64> = (0..n_pix)
+            .map(|i| cfg.v_min_kms + (i as f64) * dv)
+            .collect();
+        let pix: Vec<usize> = (0..n_pix)
+            .filter(|&p| grid[p] >= v_lo && grid[p] <= v_hi)
+            .collect();
+
+        // One sub-sampling factor for the whole ray, as in the spectrum, so per-cell tau sums to it.
+        let k = oversample_k(&ion_lines(ion, samples, cfg).0, dv, n_pix);
+        let half_k = (k - 1) / 2;
+        let n_fine = (n_pix - 1) * k + 1;
+        let dv_f = dv / k as f64;
+        let inv_dv_f = 1.0 / dv_f;
+
+        let (fine_win_lo, fine_win_hi, velocity_f_win) = if let (Some(&p_first), Some(&p_last)) =
+            (pix.first(), pix.last())
+        {
+            let lo = (p_first * k).saturating_sub(half_k);
+            let hi = (p_last * k + half_k).min(n_fine - 1);
+            let vf: Vec<f64> = (lo..=hi)
+                .map(|j| cfg.v_min_kms + (j as f64) * dv_f)
+                .collect();
+            (lo, hi, vf)
+        } else {
+            (1, 0, Vec::new())
+        };
+        let win_len = velocity_f_win.len();
+
+        Self {
+            ion_idx: ion.index(),
+            coeff_tau,
+            a_prefactor,
+            two_kb_over_m,
+            b_turb_sq,
+            v_min_kms: cfg.v_min_kms,
+            inv_dv_f,
+            k,
+            half_k,
+            n_fine,
+            grid,
+            pix,
+            fine_win_lo,
+            fine_win_hi,
+            velocity_f_win,
+            u_buf: vec![0.0_f64; win_len],
+            h_buf: vec![0.0_f64; win_len],
+        }
+    }
+
+    /// Evaluate a single cell's optical depth over `self.pix` into `out_tau` (length `self.pix.len()`).
+    /// Returns `true` if the cell's line profile overlaps the attribution window and `out_tau` was
+    /// populated; returns `false` if the cell has zero contribution (leaving `out_tau` untouched).
+    pub(crate) fn eval_cell_into(&mut self, cell: &RayCellSample, out_tau: &mut [f64]) -> bool {
+        if self.pix.is_empty() {
+            return false;
+        }
+        let n_ion = cell.ion_densities[self.ion_idx];
+        if n_ion <= 0.0 {
+            return false;
+        }
+        let n_col = n_ion * cell.dl_kpc * KPC_TO_CM;
+        if n_col < 1e7 {
+            return false;
+        }
+
+        let b_therm_sq = self.two_kb_over_m * cell.temp_k.max(10.0);
+        let b_cms = (b_therm_sq + self.b_turb_sq).sqrt().max(1e4);
+        let inv_b_cms = 1.0 / b_cms;
+        let a_damp = self.a_prefactor * inv_b_cms;
+        let tau_0 = self.coeff_tau * n_col * inv_b_cms;
+        if tau_0 < 1e-7 {
+            return false;
+        }
+
+        let v0 = cell.v_los_kms;
+        let b_kms = b_cms * 1e-5;
+        let inv_b_kms = 1.0 / b_kms;
+        let use_full = tau_0 * a_damp > 1e-4 || tau_0 > 5.0;
+        let (p_start, p_end) = if use_full {
+            (0usize, self.n_fine - 1)
+        } else {
+            let half_w = 12.0 * b_kms;
+            let p_min = (((v0 - half_w) - self.v_min_kms) * self.inv_dv_f)
+                .floor()
+                .max(0.0) as usize;
+            let p_max = (((v0 + half_w) - self.v_min_kms) * self.inv_dv_f)
+                .ceil()
+                .min((self.n_fine - 1) as f64) as usize;
+            if p_min > p_max || p_min >= self.n_fine {
+                return false;
+            }
+            (p_min, p_max)
+        };
+
+        let eval_start = p_start.max(self.fine_win_lo);
+        let eval_end = p_end.min(self.fine_win_hi);
+        if eval_start > eval_end {
+            return false;
+        }
+
+        let span = eval_end - eval_start + 1;
+        let vf_off = eval_start - self.fine_win_lo;
+        let v_slice = &self.velocity_f_win[vf_off..vf_off + span];
+        let u_slice = &mut self.u_buf[..span];
+        let h_slice = &mut self.h_buf[..span];
+        for j in 0..span {
+            u_slice[j] = (v_slice[j] - v0) * inv_b_kms;
+        }
+        voigt_profile_slice(u_slice, a_damp, h_slice);
+
+        if self.k == 1 {
+            for (idx, &p) in self.pix.iter().enumerate() {
+                out_tau[idx] = if p >= eval_start && p <= eval_end {
+                    tau_0 * h_slice[p - eval_start]
+                } else {
+                    0.0
+                };
+            }
+        } else {
+            let k = self.k;
+            let half_k = self.half_k;
+            let n_fine_last = self.n_fine - 1;
+            for (idx, &p) in self.pix.iter().enumerate() {
+                let lo = (p * k).saturating_sub(half_k);
+                let hi = (p * k + half_k).min(n_fine_last);
+                let ov_lo = lo.max(eval_start);
+                let ov_hi = hi.min(eval_end);
+                if ov_lo <= ov_hi {
+                    let mut acc = 0.0_f64;
+                    for j in ov_lo..=ov_hi {
+                        acc += tau_0 * h_slice[j - eval_start];
+                    }
+                    out_tau[idx] = acc / (hi - lo + 1) as f64;
+                } else {
+                    out_tau[idx] = 0.0;
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Sub-sampling factor [`synthesize_ion_spectrum`] uses for `ion` over all of `samples`.
 /// Per-cell syntheses must reuse it so their tau sums to the full spectrum's tau.
 pub(crate) fn oversample_factor(

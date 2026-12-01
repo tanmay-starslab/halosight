@@ -74,6 +74,14 @@ describe('math typography audit & regression guard', () => {
       ['L_bol [erg s^-1]', '<sub>bol</sub>'],
       ['E_th', '<sub>th</sub>'],
       ['Mpc^-3', 'Mpc<sup>−3</sup>'],
+      ['chi^2', '<sup>2</sup>'],
+      ['F_CR', '<sub>CR</sub>'],
+      ['x_HI', '<sub>HI</sub>'],
+      ['W_r', '<sub>r</sub>'],
+      ['N_AOD', '<sub>AOD</sub>'],
+      ['M_Z,prod', '<sub>Z,prod</sub>'],
+      ['Msun/Gyr', 'Gyr<sup>−1</sup>'],
+      ['T_sl', '<sub>sl</sub>'],
     ];
 
     for (const [input, expectedFragment] of htmlCases) {
@@ -141,5 +149,20 @@ describe('math typography audit & regression guard', () => {
       [],
       `Raw math found in tooltip attributes or textContent:\n${violations.join('\n')}`,
     );
+  });
+
+  it('uses drawMathText / formatMathHtml in AnalysisView, ChemEvoModal, and TridentYtToolkitModal', () => {
+    const analysis = readFileSync(resolve(COMPONENTS_DIR, 'AnalysisView.ts'), 'utf8');
+    assert.equal(analysis.includes('ctx.fillText(chosenTitle, plot.x, card.y + 20)'), false);
+    assert.equal(analysis.includes('ctx.fillText(nhLeg, rightEdge - wTLeg - 12, card.y + 18.5)'), false);
+
+    const chem = readFileSync(resolve(COMPONENTS_DIR, 'ChemEvoModal.ts'), 'utf8');
+    assert.equal(chem.includes('10^(${sign}'), false, 'fmtSci must not emit raw 10^(...)');
+    assert.equal(chem.includes('this.budgetMetaEl.textContent ='), false);
+    assert.equal(chem.includes('this.yieldReadoutEl.textContent ='), false);
+
+    const trident = readFileSync(resolve(COMPONENTS_DIR, 'TridentYtToolkitModal.ts'), 'utf8');
+    assert.equal(trident.includes("ctx.fillText('n_H'"), false);
+    assert.ok(trident.includes("drawMathText(ctx, 'n_H'"));
   });
 });
