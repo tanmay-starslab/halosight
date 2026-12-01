@@ -1331,6 +1331,7 @@ export class LssBaoModal {
     // 3. DESI Y1 BAO benchmark comparison table (clickable rows jump to z_eff)
     if (bm && d.growth_curve.length >= 2) {
       const interp = (zv: number, key: 'dm_over_rd' | 'dh_over_rd' | 'dv_over_rd'): number => {
+        if (typeof zv !== 'number' || !Number.isFinite(zv)) return Number.NaN;
         const arr = d.growth_curve;
         if (zv <= arr[0].z) return arr[0][key];
         if (zv >= arr[arr.length - 1].z) return arr[arr.length - 1][key];

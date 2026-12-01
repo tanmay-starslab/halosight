@@ -1061,7 +1061,7 @@ export class MockSpsModal {
         sub: `${safeFixed(d.photometry?.re_arcsec, 2)}" (PSF ${safeFixed(d.photometry?.psf_fwhm_arcsec, 3)}")`,
       },
       {
-        label: formatMathHtml(`Integrated AB (${escapeHtml(midBandName)})`),
+        label: formatMathHtml(`Integrated AB (${midBandName})`),
         value: `${safeFixed(midBandMag, 2)} mag`,
         sub: colorSub,
       },
