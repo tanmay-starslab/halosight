@@ -44,6 +44,13 @@ pub const TBTF_PLOT_VMAX_MIN_KMS: f64 = 25.0;
 // Deterministic Fast PRNG (SplitMix64 + Xoshiro256**)
 // ============================================================================
 
+#[inline]
+fn splitmix64_mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 #[derive(Clone, Debug)]
 struct FastRng {
     s: [u64; 4],
@@ -53,14 +60,21 @@ impl FastRng {
     fn from_seed(mut seed: u64) -> Self {
         let mut next_sm = || {
             seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = seed;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
+            splitmix64_mix(seed)
         };
         Self {
             s: [next_sm(), next_sm(), next_sm(), next_sm()],
         }
+    }
+
+    /// Derive an independent deterministic `xoshiro256**` stream for Monte Carlo `trial`,
+    /// passing `(seed, trial)` through a non-linear SplitMix64 mixer so even `seed == 0`
+    /// never produces overlapping 64-bit state words across adjacent trials.
+    fn for_trial(seed: u64, trial: usize) -> Self {
+        let mixed = splitmix64_mix(
+            seed.wrapping_add((trial as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9)),
+        );
+        Self::from_seed(mixed)
     }
 
     #[inline]
@@ -1958,9 +1972,7 @@ pub fn compute_plane_of_satellites(
     let mc_stats: Vec<(f64, f64)> = (0..n_mc)
         .into_par_iter()
         .map(|trial| {
-            let mut rng = FastRng::from_seed(
-                seed ^ (trial as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
-            );
+            let mut rng = FastRng::for_trial(seed, trial);
             let mut iso_pos = Vec::with_capacity(radii.len());
             for &r in &radii {
                 let u = rng.unit_sphere();
@@ -2742,6 +2754,31 @@ mod tests {
                     "Satellite {} without velocity must have is_corotating = false",
                     sat.subhalo_id
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn test_fast_rng_for_trial_disjoint_states_including_zero_seed() {
+        for &seed in &[0u64, 1, 42, u64::MAX] {
+            let mut seen_words = std::collections::HashSet::with_capacity(64 * 4);
+            let mut seen_draws = std::collections::HashSet::with_capacity(64 * 8);
+            for trial in 0..64 {
+                let mut rng_a = FastRng::for_trial(seed, trial);
+                let rng_b = FastRng::for_trial(seed, trial);
+                assert_eq!(rng_a.s, rng_b.s, "trial {trial} state must be deterministic");
+                for &word in &rng_a.s {
+                    assert!(
+                        seen_words.insert(word),
+                        "shared xoshiro256** state word across MC trials at seed={seed}, trial={trial}"
+                    );
+                }
+                for step in 0..8 {
+                    assert!(
+                        seen_draws.insert(rng_a.next_u64()),
+                        "duplicate MC draw at seed={seed}, trial={trial}, step={step}"
+                    );
+                }
             }
         }
     }

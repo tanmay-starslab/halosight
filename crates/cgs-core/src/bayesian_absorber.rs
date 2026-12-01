@@ -502,6 +502,22 @@ impl Rng64 {
         }
     }
 
+    /// Derive independent deterministic `xoshiro256**` walker RNG streams from a master
+    /// SplitMix64 seeder so adjacent walkers never share overlapping 64-bit state words.
+    fn derive_walker_rngs(seed: u64, n_walkers: usize) -> Vec<Self> {
+        let mut seeder = seed ^ 0xd1b5_4a32_d192_ed03;
+        let mut next_sm = || {
+            seeder = seeder.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seeder;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        (0..n_walkers)
+            .map(|_| Self::from_seed(next_sm()))
+            .collect()
+    }
+
     #[inline]
     fn next_u64(&mut self) -> u64 {
         let result = (self.s[1].wrapping_mul(5)).rotate_left(7).wrapping_mul(9);
@@ -1300,10 +1316,8 @@ fn run_goodman_weare(
         logp.push(lp);
     }
 
-    // Per-walker deterministic RNG streams
-    let mut walker_rngs: Vec<Rng64> = (0..nw)
-        .map(|w| Rng64::from_seed(seed.wrapping_add((w as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))))
-        .collect();
+    // Per-walker deterministic RNG streams (independent 256-bit initial states)
+    let mut walker_rngs = Rng64::derive_walker_rngs(seed, nw);
 
     let total_steps = n_burn + n_steps;
     let mut chains: Vec<Vec<Vec<f64>>> = (0..nw).map(|_| Vec::with_capacity(n_steps)).collect();
@@ -3709,5 +3723,35 @@ mod tests {
         assert_eq!(r1.flat_samples.len(), 16 * 25);
         assert!(r1.map_logp.is_finite());
         assert!((r1.map_logp - model.log_posterior(&r1.map_theta)).abs() <= 1e-12);
+    }
+
+    #[test]
+    fn test_walker_rngs_have_disjoint_xoshiro_states() {
+        for &seed in &[0u64, 42, 2026, u64::MAX] {
+            let mut rngs_a = Rng64::derive_walker_rngs(seed, 64);
+            let rngs_b = Rng64::derive_walker_rngs(seed, 64);
+
+            let mut seen_words = std::collections::HashSet::with_capacity(64 * 4);
+            for (w, (ra, rb)) in rngs_a.iter().zip(rngs_b.iter()).enumerate() {
+                assert_eq!(ra.s, rb.s, "walker {w} state must be deterministic");
+                for &word in &ra.s {
+                    assert!(
+                        seen_words.insert(word),
+                        "shared xoshiro256** state word across walkers at seed={seed}, walker={w}"
+                    );
+                }
+            }
+
+            // Also verify no overlapping output draws across walkers
+            let mut seen_draws = std::collections::HashSet::with_capacity(64 * 16);
+            for (w, rng) in rngs_a.iter_mut().enumerate() {
+                for step in 0..16 {
+                    assert!(
+                        seen_draws.insert(rng.next_u64()),
+                        "duplicate draw at seed={seed}, walker={w}, step={step}"
+                    );
+                }
+            }
+        }
     }
 }
