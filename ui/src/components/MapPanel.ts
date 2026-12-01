@@ -41,6 +41,32 @@ export interface MapPanelUpdate {
 const FIELDS = buildMapFields(IONS_16.map((t) => t.ion));
 const CB_W = 72;
 
+const SUPERSCRIPT_MAP: Record<string, string> = {
+  '-': '⁻',
+  '+': '⁺',
+  '0': '⁰',
+  '1': '¹',
+  '2': '²',
+  '3': '³',
+  '4': '⁴',
+  '5': '⁵',
+  '6': '⁶',
+  '7': '⁷',
+  '8': '⁸',
+  '9': '⁹',
+};
+
+function formatCanvasUnit(unit: string): string {
+  return unit
+    .replace(/\blog10\b/g, 'log₁₀')
+    .replace(/\^([+-]?\d+)/g, (_, exp: string) =>
+      exp
+        .split('')
+        .map((ch) => SUPERSCRIPT_MAP[ch] ?? ch)
+        .join(''),
+    );
+}
+
 const opts = (items: Array<[string, string]>, sel: string): string =>
   items
     .map(([v, l]) => `<option value="${v}"${v === sel ? ' selected' : ''}>${l}</option>`)
@@ -76,6 +102,7 @@ export class MapPanel {
   private data: FieldMapResponse | null = null;
   private error: string | null = null;
   private abort: AbortController | null = null;
+  private resizeObserver: ResizeObserver;
   private image: HTMLCanvasElement | null = null;
   private canvas!: HTMLCanvasElement;
   private ctx!: CanvasRenderingContext2D;
@@ -87,7 +114,8 @@ export class MapPanel {
     this.el = document.createElement('div');
     this.el.className = 'map-panel-root';
     this.render();
-    new ResizeObserver(() => this.isVisible && this.resize()).observe(this.canvas);
+    this.resizeObserver = new ResizeObserver(() => this.isVisible && this.resize());
+    this.resizeObserver.observe(this.canvas);
   }
 
   private render(): void {
@@ -255,8 +283,11 @@ export class MapPanel {
     return map.p99 > map.p5 ? [map.p5, map.p99] : [map.p5 - 1, map.p5 + 1];
   }
 
-  private rasterize(map: FieldMapResponse): HTMLCanvasElement {
+  private rasterize(map: FieldMapResponse): HTMLCanvasElement | null {
     const { width: w, height: h } = map;
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+      return null;
+    }
     const off = document.createElement('canvas');
     off.width = w;
     off.height = h;
@@ -348,13 +379,27 @@ export class MapPanel {
     ctx.rotate(-Math.PI / 2);
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(this.data.unit, 0, 0);
+    ctx.fillText(formatCanvasUnit(this.data.unit), 0, 0);
     ctx.restore();
   }
 
   /** Copy the on-screen map into an export canvas (Analysis PNG button). */
   renderExportToCanvas(ctx: CanvasRenderingContext2D, w: number, h: number): void {
-    ctx.drawImage(this.canvas, 0, 0, w, h);
+    const sw = this.canvas.width;
+    const sh = this.canvas.height;
+    if (sw <= 0 || sh <= 0 || w <= 0 || h <= 0) return;
+    const scale = Math.min(w / sw, h / sh);
+    const dw = sw * scale;
+    const dh = sh * scale;
+    const dx = (w - dw) / 2;
+    const dy = (h - dh) / 2;
+    ctx.drawImage(this.canvas, 0, 0, sw, sh, dx, dy, dw, dh);
+  }
+
+  destroy(): void {
+    this.resizeObserver.disconnect();
+    this.abort?.abort();
+    this.abort = null;
   }
 
   private async downloadFits(): Promise<void> {

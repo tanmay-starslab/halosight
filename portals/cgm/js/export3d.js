@@ -1770,7 +1770,20 @@ export async function exportHTML(viewer, opts = {}) {
     const info = document.getElementById("sl-info");
     document.querySelectorAll(".sl").forEach(el => {
       const show = () => {
-        info.innerHTML = "ID: <b>" + el.dataset.id + "</b><br>Orientation: <b>" + el.dataset.orient + "</b><br>Impact parameter b: <b>" + el.dataset.b + " kpc</b><br>log10 N [cm^-2]: <b>" + el.dataset.ions + "</b>";
+        info.textContent = "";
+        const rows = [
+          ["ID: ", el.dataset.id || ""],
+          ["Orientation: ", el.dataset.orient || ""],
+          ["Impact parameter b: ", (el.dataset.b || "") + " kpc"],
+          ["log10 N [cm^-2]: ", el.dataset.ions || ""],
+        ];
+        rows.forEach(([label, val], idx) => {
+          if (idx > 0) info.appendChild(document.createElement("br"));
+          info.appendChild(document.createTextNode(label));
+          const b = document.createElement("b");
+          b.textContent = val;
+          info.appendChild(b);
+        });
       };
       el.addEventListener("mouseenter", show);
       el.addEventListener("click", show);

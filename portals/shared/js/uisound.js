@@ -23,13 +23,13 @@ export function createUISound({win = globalThis.window, load = () => import("../
 
   function ensure() {
     if (player || loading || !on) return loading || Promise.resolve(player);
-    loading = load().then(m => { player = m.createUISFX({pack: PACK, volume: level()}); if (unlocked) player.unlock(); return player; })
+    loading = load().then(m => { player = m.createUISFX({pack: PACK, volume: level()}); if (unlocked) Promise.resolve(player.unlock()).catch(() => {}); return player; })
       .catch(e => { console.warn("sound effects unavailable:", e.message); return null; }).finally(() => { loading = null; });
     return loading;
   }
   // unlock once, on the first trusted gesture after the player exists (Safari wants it inside the gesture)
   const onGesture = e => { if (!e.isTrusted) return; unlocked = true;
-    if (player) player.unlock().then(ok => { if (ok) { win.removeEventListener("pointerdown", onGesture, true); win.removeEventListener("keydown", onGesture, true); } }); };
+    if (player) player.unlock().then(ok => { if (ok) { win.removeEventListener("pointerdown", onGesture, true); win.removeEventListener("keydown", onGesture, true); } }).catch(() => {}); };
   if (win.addEventListener) { win.addEventListener("pointerdown", onGesture, true); win.addEventListener("keydown", onGesture, true); }
   if (win.document && win.document.addEventListener) win.document.addEventListener("visibilitychange", () => { if (win.document.hidden && player) player.stopAll(); });
 

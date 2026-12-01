@@ -8017,7 +8017,7 @@ export class IonZoomModal {
     const url = offscreen.toDataURL('image/png');
     const a = document.createElement('a');
     a.href = url;
-    a.download = `cosmic-gas-studio_${safeObj}_${safeIon}_${suffix}_2x.png`;
+    a.download = `halosight_${safeObj}_${safeIon}_${suffix}_2x.png`;
     a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
@@ -8075,7 +8075,7 @@ export class IonZoomModal {
     const safeObj = state.activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
     const safeIon = spec.ionId.replace(/[^a-zA-Z0-9_-]/g, '_');
     a.href = url;
-    a.download = `cosmic-gas-studio_${safeObj}_${safeIon}_voigt.csv`;
+    a.download = `halosight_${safeObj}_${safeIon}_voigt.csv`;
     a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
