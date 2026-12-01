@@ -117,6 +117,8 @@ interface PresetDefaults {
   salimBump: number;
   dustEta: number;
   veldispKms: number;
+  specSnr: number;
+  photSnr: number;
 }
 
 export const BAGPIPES_PRESET_DEFAULTS: Record<BagpipesPresetId, PresetDefaults> = {
@@ -137,6 +139,8 @@ export const BAGPIPES_PRESET_DEFAULTS: Record<BagpipesPresetId, PresetDefaults> 
     salimBump: 0.0,
     dustEta: 2.0,
     veldispKms: 245,
+    specSnr: 22,
+    photSnr: 30,
   },
   star_forming_z2: {
     redshift: 2.1,
@@ -155,6 +159,8 @@ export const BAGPIPES_PRESET_DEFAULTS: Record<BagpipesPresetId, PresetDefaults> 
     salimBump: 1.2,
     dustEta: 2.0,
     veldispKms: 110,
+    specSnr: 18,
+    photSnr: 25,
   },
   post_starburst_z07: {
     redshift: 0.72,
@@ -173,6 +179,8 @@ export const BAGPIPES_PRESET_DEFAULTS: Record<BagpipesPresetId, PresetDefaults> 
     salimBump: 0.0,
     dustEta: 1.5,
     veldispKms: 195,
+    specSnr: 24,
+    photSnr: 30,
   },
   jwst_highz_z6: {
     redshift: 6.2,
@@ -191,8 +199,14 @@ export const BAGPIPES_PRESET_DEFAULTS: Record<BagpipesPresetId, PresetDefaults> 
     salimBump: 0.4,
     dustEta: 1.5,
     veldispKms: 75,
+    specSnr: 14,
+    photSnr: 20,
   },
 };
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
+}
 
 function fmtNum(v: number | undefined, digits = 2): string {
   return typeof v === 'number' && Number.isFinite(v) ? v.toFixed(digits) : '--';
@@ -244,6 +258,9 @@ export class BagpipesToolkitModal {
   private engineStatusLoaded = false;
   private fetchTimer: number | null = null;
   private reqSeq = 0;
+  private statusSeq = 0;
+  private runAbortController: AbortController | null = null;
+  private statusAbortController: AbortController | null = null;
 
   private statusEl!: HTMLElement;
   private engineMetaEl!: HTMLElement;
@@ -296,6 +313,12 @@ export class BagpipesToolkitModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.reqSeq++;
+    this.statusSeq++;
+    this.runAbortController?.abort();
+    this.runAbortController = null;
+    this.statusAbortController?.abort();
+    this.statusAbortController = null;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (this.fetchTimer !== null) {
@@ -734,29 +757,47 @@ export class BagpipesToolkitModal {
   }
 
   private async loadEngineStatus(): Promise<void> {
-    this.engineStatusLoaded = true;
+    const seq = ++this.statusSeq;
+    this.statusAbortController?.abort();
+    const controller = new AbortController();
+    this.statusAbortController = controller;
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/bagpipes/status`);
+      const resp = await fetch(`${API_BASE}/api/toolkits/bagpipes/status`, {
+        signal: controller.signal,
+      });
       if (!resp.ok) return;
       const status = (await resp.json()) as BagpipesEngineStatus;
+      if (seq !== this.statusSeq || !this.openFlag || controller.signal.aborted) return;
+      this.engineStatusLoaded = true;
       if (status.external_available && status.external_version) {
         this.engineMetaEl.textContent = `Native Rust + Local Bagpipes ${status.external_version}`;
       } else {
         this.engineMetaEl.textContent = 'Native Rust Engine (Export run_bagpipes.py for local Python)';
       }
       this.engineMetaEl.title = status.note;
-    } catch {
+    } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted || seq !== this.statusSeq || !this.openFlag) {
+        return;
+      }
       this.engineMetaEl.textContent = 'Native Rust Engine';
+    } finally {
+      if (this.statusAbortController === controller) {
+        this.statusAbortController = null;
+      }
     }
   }
 
   private async runModel(): Promise<void> {
     const seq = ++this.reqSeq;
+    this.runAbortController?.abort();
+    const controller = new AbortController();
+    this.runAbortController = controller;
     this.statusEl.textContent = 'Running...';
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/bagpipes/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           preset_id: this.preset,
           redshift: this.params.redshift,
@@ -775,11 +816,13 @@ export class BagpipesToolkitModal {
           salim_bump: this.params.salimBump,
           dust_eta: this.params.dustEta,
           velocity_dispersion_kms: this.params.veldispKms,
+          spec_snr: this.params.specSnr,
+          phot_snr: this.params.photSnr,
         }),
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const res = (await resp.json()) as BagpipesRunResult;
-      if (seq !== this.reqSeq) return;
+      if (seq !== this.reqSeq || !this.openFlag || controller.signal.aborted) return;
       this.data = res;
       this.statusEl.textContent = res.summary.quenching_state;
       this.renderKpis(res.summary);
@@ -787,9 +830,15 @@ export class BagpipesToolkitModal {
       this.scriptCodeEl.textContent = res.python_script;
       this.redrawActiveTab();
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (isAbortError(err) || controller.signal.aborted || seq !== this.reqSeq || !this.openFlag) {
+        return;
+      }
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('Bagpipes model error', String(err));
+    } finally {
+      if (this.runAbortController === controller) {
+        this.runAbortController = null;
+      }
     }
   }
 

@@ -141,7 +141,8 @@ pub use atlas::{
 };
 pub use bagpipes_toolkit::{
     bagpipes_bibtex, calzetti_k_lambda, cosmic_age_gyr as bagpipes_cosmic_age_gyr,
-    detect_local_bagpipes_engine, dust_attenuation_ratio, generate_bagpipes_python_script,
+    detect_local_bagpipes_engine, dust_attenuation_ratio as bagpipes_dust_attenuation_ratio,
+    generate_bagpipes_python_script,
     luminosity_distance_mpc as bagpipes_luminosity_distance_mpc,
     redshift_from_cosmic_age as bagpipes_redshift_from_cosmic_age, run_bagpipes_studio,
     BagpipesDustLaw, BagpipesEngineStatus, BagpipesPhotometryPoint, BagpipesPosteriorParam,

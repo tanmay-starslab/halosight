@@ -350,25 +350,71 @@ pub struct BagpipesEngineStatus {
 }
 
 /// Probe the local environment for an optional Python `bagpipes` installation without executing
-/// untrusted code or network requests.
+/// untrusted code or network requests. The result is cached for the process lifetime via
+/// `OnceLock` and each subprocess probe is bounded to 2.5 s with explicit kill/reap on timeout.
 pub fn detect_local_bagpipes_engine() -> BagpipesEngineStatus {
-    use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
+    static ENGINE_STATUS_CACHE: OnceLock<BagpipesEngineStatus> = OnceLock::new();
+    ENGINE_STATUS_CACHE
+        .get_or_init(probe_local_bagpipes_engine)
+        .clone()
+}
 
+fn probe_local_bagpipes_engine() -> BagpipesEngineStatus {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
+    const POLL_INTERVAL: Duration = Duration::from_millis(25);
     const PROBE_CODE: &str = "import importlib.util, importlib.metadata; \
         spec = importlib.util.find_spec('bagpipes'); \
         print(importlib.metadata.version('bagpipes') if spec else '')";
 
     for exe in ["python3", "python"] {
-        let output = Command::new(exe)
+        let Ok(mut child) = Command::new(exe)
             .args(["-I", "-c", PROBE_CODE])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output();
+            .spawn()
+        else {
+            continue;
+        };
 
-        if let Ok(out) = output {
-            if out.status.success() {
-                let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(exit_status)) => break Some(exit_status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+
+        if let Some(exit_status) = status {
+            if exit_status.success() {
+                let mut raw_stdout = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let mut limited = stdout.by_ref().take(256);
+                    let _ = limited.read_to_string(&mut raw_stdout);
+                }
+                let ver: String = raw_stdout
+                    .trim()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+                    .take(32)
+                    .collect();
                 if !ver.is_empty() {
                     return BagpipesEngineStatus {
                         active_engine: "native_rust".to_string(),
@@ -544,11 +590,12 @@ pub fn dust_attenuation_ratio(
             let num = lam_um * lam_um * gamma * gamma;
             let den = (lam_um * lam_um - lam0 * lam0).powi(2) + num;
             let drude = salim_bump * (num / den.max(1e-12));
-            let k_salim = k_calz * (lam_um / 0.55).powf(salim_delta) + drude;
             // Effective R_V scales with delta (Salim+18 Eq. 5 approximation)
             let rv_eff = (rv_calz / (rv_calz * (0.44 / 0.55_f64).powf(salim_delta) - rv_calz + 1.0))
                 .clamp(1.8, 7.5);
-            (k_salim / rv_eff).max(0.0)
+            // Salim+18 Eq. 8: k_Salim(lam) = k_Calz(lam) * (rv_eff / rv_calz) * (lam / 0.55)^delta + D(lam),
+            // so A(lam) / A_V = k_Salim / rv_eff = (k_Calz / rv_calz) * (lam / 0.55)^delta + D(lam) / rv_eff.
+            ((k_calz / rv_calz) * (lam_um / 0.55).powf(salim_delta) + drude / rv_eff).max(0.0)
         }
     }
 }
@@ -559,12 +606,7 @@ fn igm_transmission(lambda_rest_a: f64, z: f64) -> f64 {
         return 1.0;
     }
     let zp1 = 1.0 + z;
-    if lambda_rest_a < 911.8 {
-        // Lyman continuum absorption
-        let tau_lc = 0.25 * (zp1 * lambda_rest_a / 911.8).powf(3.0) * (1.0 - (lambda_rest_a / 911.8).powf(1.5)).max(0.0);
-        return (-tau_lc.min(40.0)).exp();
-    }
-    // Lyman-alpha + Lyman-beta forest optical depth
+    // Lyman-alpha + Lyman-beta + Lyman-gamma forest optical depth
     let mut tau = 0.0036 * (zp1 * lambda_rest_a / 1215.67).powf(3.46);
     if lambda_rest_a < 1025.72 {
         tau += 0.0017 * (zp1 * lambda_rest_a / 1025.72).powf(3.46);
@@ -572,7 +614,14 @@ fn igm_transmission(lambda_rest_a: f64, z: f64) -> f64 {
     if lambda_rest_a < 972.54 {
         tau += 0.0012 * (zp1 * lambda_rest_a / 972.54).powf(3.46);
     }
-    (-tau.min(30.0)).exp()
+    if lambda_rest_a < 911.8 {
+        // Lyman continuum absorption added smoothly on top of Lyman-series forest
+        let tau_lc = 0.25
+            * (zp1 * lambda_rest_a / 911.8).powf(3.0)
+            * (1.0 - (lambda_rest_a / 911.8).powf(1.5)).max(0.0);
+        tau += tau_lc;
+    }
+    (-tau.min(40.0)).exp()
 }
 
 /// Stellar mass return fraction R(age_gyr) for a Chabrier (2003) IMF.
@@ -982,6 +1031,9 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
     let mut weighted_age_sum = 0.0;
     let mut sfr_100_mass = 0.0;
     let mut young_mass_10myr = 0.0;
+    let mut young_age_weighted_sum = 0.0;
+    let mut old_bin_masses = Vec::with_capacity(n_sfh);
+    let mut old_bin_ages = Vec::with_capacity(n_sfh);
     let mut peak_sfr = 0.0_f64;
     let mut t_peak = 0.0_f64;
 
@@ -1002,8 +1054,20 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
         }
         let ov_10 = (lb_hi.min(0.01) - lb_lo).max(0.0);
         if ov_10 > 0.0 {
-            young_mass_10myr += sfr * ov_10 * 1e9;
+            let dm_young = sfr * ov_10 * 1e9;
+            let young_mid = 0.5 * (lb_lo + lb_hi.min(0.01));
+            young_mass_10myr += dm_young;
+            young_age_weighted_sum += dm_young * young_mid;
         }
+        let ov_old = (lb_hi - lb_lo.max(0.01)).max(0.0);
+        let dm_old = sfr * ov_old * 1e9;
+        let old_mid = if ov_old > 0.0 {
+            0.5 * (lb_lo.max(0.01) + lb_hi)
+        } else {
+            lookback
+        };
+        old_bin_masses.push(dm_old);
+        old_bin_ages.push(old_mid);
         if sfr > peak_sfr {
             peak_sfr = sfr;
             t_peak = t;
@@ -1055,12 +1119,15 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
         "Star-Forming".to_string()
     };
 
-    // 2. Build broadband rest-frame SED grid (950 A .. 50,000 A) + spectroscopic optical grid (3400 .. 7200 A)
-    let mut sed_lambda: Vec<f64> = Vec::with_capacity(320);
-    // Log-spaced UV to optical
-    for i in 0..80 {
-        let f = i as f64 / 79.0;
-        sed_lambda.push(950.0 * (3400.0 / 950.0_f64).powf(f));
+    // 2. Build broadband rest-frame SED grid (200 A .. 50,000 A) + spectroscopic optical grid (3400 .. 7200 A)
+    // Extending down to 200 A ensures high-z UV filters (e.g. u/g at z = 6..12) remain inside the
+    // modeled rest-frame grid where the 912 A Lyman limit + Madau IGM attenuate them cleanly to ~0.
+    let mut sed_lambda: Vec<f64> = Vec::with_capacity(560);
+    // Log-spaced FUV to optical (200 .. 3400 A, excluding 3400 A endpoint which starts the optical grid)
+    let n_uv = 100usize;
+    for i in 0..n_uv {
+        let f = i as f64 / n_uv as f64;
+        sed_lambda.push(200.0 * (3400.0 / 200.0_f64).powf(f));
     }
     // Fine linear grid across optical spectroscopy window (3400 .. 7200 A, 10 A step)
     let spec_start_idx = sed_lambda.len();
@@ -1080,23 +1147,34 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
     let mut l_young = vec![0.0; n_lam];
     let mut l_old = vec![0.0; n_lam];
 
-    // Integrate SSPs over SFH bins (downsample into 30 age bins for speed + accuracy)
+    // Integrate sub-10 Myr young stellar population separately so birth-cloud dust_eta always
+    // attenuates recent (< 10 Myr) stellar continuum regardless of SFH bin width.
+    if young_mass_10myr > 0.0 {
+        let young_mean_age = (young_age_weighted_sum / young_mass_10myr).clamp(0.001, 0.01);
+        for (k, &lam) in sed_lambda.iter().enumerate() {
+            l_young[k] += young_mass_10myr * ssp_l_lambda_per_msun(lam, young_mean_age, req.metallicity_zsun);
+        }
+    }
+
+    // Integrate older (> 10 Myr) SSPs over SFH bins (downsample into 30 age chunks for speed + accuracy)
     let group = (n_sfh / 30).max(1);
-    for chunk in sfh.chunks(group) {
-        let dm: f64 = chunk.iter().map(|p| p.sfr_msun_yr * dt_gyr * 1e9).sum();
-        if dm <= 0.0 {
+    for start in (0..n_sfh).step_by(group) {
+        let end = (start + group).min(n_sfh);
+        let mut dm_chunk = 0.0;
+        let mut age_num = 0.0;
+        for idx in start..end {
+            let dm_i = old_bin_masses[idx];
+            if dm_i > 0.0 {
+                dm_chunk += dm_i;
+                age_num += dm_i * old_bin_ages[idx];
+            }
+        }
+        if dm_chunk <= 0.0 {
             continue;
         }
-        let mean_age: f64 =
-            chunk.iter().map(|p| p.lookback_time_gyr * p.sfr_msun_yr).sum::<f64>()
-                / chunk.iter().map(|p| p.sfr_msun_yr).sum::<f64>().max(1e-30);
-        let target = if mean_age <= 0.01 {
-            &mut l_young
-        } else {
-            &mut l_old
-        };
+        let mean_age = (age_num / dm_chunk).max(0.01);
         for (k, &lam) in sed_lambda.iter().enumerate() {
-            target[k] += dm * ssp_l_lambda_per_msun(lam, mean_age, req.metallicity_zsun);
+            l_old[k] += dm_chunk * ssp_l_lambda_per_msun(lam, mean_age, req.metallicity_zsun);
         }
     }
 
@@ -1135,8 +1213,12 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
 
         let sigma_inst_a = 5.0_f64;
         for (k, &lam) in sed_lambda.iter().enumerate() {
-            // Smooth nebular continuum (bound-free + free-free)
-            let cont = l_hb_lsun * 1.2e-4 * (lam / 4861.3).powf(-1.4);
+            // Smooth Case-B nebular continuum (bound-free + free-free; zero below the 912 A Lyman limit)
+            let cont = if lam >= 912.0 {
+                l_hb_lsun * 1.2e-4 * (lam / 4861.3).powf(-1.4)
+            } else {
+                0.0
+            };
             let mut line_sum = cont;
             for &(lam0, line_lum) in lines {
                 let sigma_vel = lam0 * (req.velocity_dispersion_kms / C_KMS);
@@ -1161,9 +1243,11 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
     }
 
     // 4. Apply dust attenuation (Calzetti / Salim + birth-cloud eta) and IGM transmission
-    let mut l_intrinsic = vec![0.0; n_lam];
-    let mut l_attenuated = vec![0.0; n_lam];
+    let mut l_stellar_intr = vec![0.0; n_lam];
+    let mut l_stellar_att = vec![0.0; n_lam];
+    let mut l_neb_intr = vec![0.0; n_lam];
     let mut l_neb_att = vec![0.0; n_lam];
+    let mut l_attenuated = vec![0.0; n_lam];
 
     for k in 0..n_lam {
         let lam = sed_lambda[k];
@@ -1172,23 +1256,32 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
         let att_bc = 10.0_f64.powf(-0.4 * req.av_mag * req.dust_eta * a_ratio);
         let igm = igm_transmission(lam, req.redshift);
 
-        l_intrinsic[k] = (l_old[k] + l_young[k] + l_neb[k]) * igm;
-        l_attenuated[k] = (l_old[k] * att_ism + (l_young[k] + l_neb[k]) * att_bc) * igm;
+        l_stellar_intr[k] = (l_old[k] + l_young[k]) * igm;
+        l_stellar_att[k] = (l_old[k] * att_ism + l_young[k] * att_bc) * igm;
+        l_neb_intr[k] = l_neb[k] * igm;
         l_neb_att[k] = l_neb[k] * att_bc * igm;
+        l_attenuated[k] = l_stellar_att[k] + l_neb_att[k];
     }
 
-    // 5. Convolve optical spectroscopic window with stellar velocity dispersion sigma_v
+    // 5. Convolve ONLY the stellar optical spectrum with velocity dispersion sigma_v, then add
+    // nebular emission (whose line profiles already include single-pass sigma_v + instrumental width).
     let spec_lam = &sed_lambda[spec_start_idx..spec_end_idx];
-    let spec_att_conv = convolve_velocity_dispersion(
+    let spec_stellar_att_conv = convolve_velocity_dispersion(
         spec_lam,
-        &l_attenuated[spec_start_idx..spec_end_idx],
+        &l_stellar_att[spec_start_idx..spec_end_idx],
         req.velocity_dispersion_kms,
     );
-    let spec_intr_conv = convolve_velocity_dispersion(
+    let spec_stellar_intr_conv = convolve_velocity_dispersion(
         spec_lam,
-        &l_intrinsic[spec_start_idx..spec_end_idx],
+        &l_stellar_intr[spec_start_idx..spec_end_idx],
         req.velocity_dispersion_kms,
     );
+    let spec_att_conv: Vec<f64> = (0..n_spec)
+        .map(|i| spec_stellar_att_conv[i] + l_neb_att[spec_start_idx + i])
+        .collect();
+    let spec_intr_conv: Vec<f64> = (0..n_spec)
+        .map(|i| spec_stellar_intr_conv[i] + l_neb_intr[spec_start_idx + i])
+        .collect();
 
     // 6. Convert rest-frame L_lambda (L_sun / A) to observed-frame F_nu (uJy)
     // f_lambda_obs = L_lambda * L_sun / (4 * pi * d_L^2 * (1 + z))  [erg / s / cm^2 / A]
@@ -1463,6 +1556,9 @@ fn mean_in_range(xs: &[f64], ys: &[f64], lo: f64, hi: f64) -> f64 {
 }
 
 fn bandpass_mean(xs: &[f64], ys: &[f64], lo: f64, hi: f64, center: f64) -> f64 {
+    if xs.is_empty() || hi < xs[0] || lo > xs[xs.len() - 1] {
+        return 0.0;
+    }
     let mut sum = 0.0;
     let mut count = 0usize;
     for (&x, &y) in xs.iter().zip(ys.iter()) {
@@ -1473,8 +1569,10 @@ fn bandpass_mean(xs: &[f64], ys: &[f64], lo: f64, hi: f64, center: f64) -> f64 {
     }
     if count > 0 {
         sum / count as f64
-    } else {
+    } else if center >= xs[0] && center <= xs[xs.len() - 1] {
         interp_at(xs, ys, center)
+    } else {
+        0.0
     }
 }
 
@@ -1602,10 +1700,111 @@ mod tests {
     #[test]
     fn test_detect_local_bagpipes_engine_status() {
         let status = detect_local_bagpipes_engine();
+        let status_cached = detect_local_bagpipes_engine();
         assert_eq!(status.active_engine, "native_rust");
+        assert_eq!(status.external_available, status_cached.external_available);
+        assert_eq!(status.external_version, status_cached.external_version);
+        assert_eq!(status.python_executable, status_cached.python_executable);
         assert!(!status.note.is_empty());
+        if let Some(ref exe) = status.python_executable {
+            assert!(
+                !exe.contains('/') && !exe.contains('\\'),
+                "python_executable must not leak raw host filesystem paths: {exe}"
+            );
+        }
         if status.external_available {
             assert!(status.external_version.is_some());
+        }
+    }
+
+    #[test]
+    fn test_salim_attenuation_normalization_at_5500a() {
+        for delta in [-0.6, -0.25, -0.15, 0.0, 0.25] {
+            let ratio = dust_attenuation_ratio(5500.0, BagpipesDustLaw::Salim, delta, 0.0);
+            assert!(
+                (ratio - 1.0).abs() < 0.01,
+                "Salim+18 A(5500 A)/A_V must equal ~1.0 for delta={delta}, got {ratio}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_highz_lyman_dropout_no_fabricated_flux() {
+        let req = BagpipesRunRequest::preset("jwst_highz_z6");
+        let res = run_bagpipes_studio(&req);
+        let u_flux = res
+            .photometry
+            .iter()
+            .find(|p| p.band == "u")
+            .unwrap()
+            .flux_model_ujy;
+        let g_flux = res
+            .photometry
+            .iter()
+            .find(|p| p.band == "g")
+            .unwrap()
+            .flux_model_ujy;
+        let f277w_flux = res
+            .photometry
+            .iter()
+            .find(|p| p.band == "F277W")
+            .unwrap()
+            .flux_model_ujy;
+        assert!(f277w_flux > 0.0, "F277W should have positive detected flux");
+        assert!(
+            u_flux < 1e-4 * f277w_flux && g_flux < 1e-4 * f277w_flux,
+            "At z=6.20, u ({u_flux}) and g ({g_flux}) bands below Lyman limit must drop out vs F277W ({f277w_flux})"
+        );
+        // Out-of-bounds bandpass must return 0.0 rather than clamping to endpoint
+        let xs = [1.0, 2.0, 3.0];
+        let ys = [10.0, 20.0, 30.0];
+        assert_eq!(bandpass_mean(&xs, &ys, 0.2, 0.5, 0.35), 0.0);
+        assert_eq!(bandpass_mean(&xs, &ys, 4.0, 5.0, 4.5), 0.0);
+    }
+
+    #[test]
+    fn test_sub_10myr_young_continuum_responds_to_dust_eta() {
+        let mut req_eta1 = BagpipesRunRequest::preset("star_forming_z2");
+        req_eta1.include_nebular = false;
+        req_eta1.av_mag = 1.0;
+        req_eta1.dust_eta = 1.0;
+        let res_eta1 = run_bagpipes_studio(&req_eta1);
+
+        let mut req_eta3 = req_eta1.clone();
+        req_eta3.dust_eta = 3.0;
+        let res_eta3 = run_bagpipes_studio(&req_eta3);
+
+        // Blue rest-frame optical flux (~3500 A) should drop when birth-cloud eta increases
+        let f1 = res_eta1.spectrum[10].flux_model_ujy;
+        let f3 = res_eta3.spectrum[10].flux_model_ujy;
+        assert!(
+            f3 < f1,
+            "Birth-cloud dust_eta=3.0 must attenuate <10 Myr young stellar continuum below eta=1.0 ({f3} vs {f1})"
+        );
+    }
+
+    #[test]
+    fn test_nebular_lines_single_velocity_broadening_and_consistency() {
+        let mut req = BagpipesRunRequest::preset("star_forming_z2");
+        req.velocity_dispersion_kms = 200.0;
+        req.include_nebular = true;
+        let res_with_neb = run_bagpipes_studio(&req);
+
+        let mut req_stellar = req.clone();
+        req_stellar.include_nebular = false;
+        let res_stellar = run_bagpipes_studio(&req_stellar);
+
+        // At every wavelength, model flux = convolved stellar + single-broadened nebular
+        for (p_tot, p_st) in res_with_neb.spectrum.iter().zip(res_stellar.spectrum.iter()) {
+            let expected = p_st.flux_model_ujy + p_tot.nebular_flux_ujy;
+            let diff = (p_tot.flux_model_ujy - expected).abs();
+            assert!(
+                diff <= 1e-9 * expected.max(1.0),
+                "flux_model_ujy ({}) must equal stellar ({}) + nebular_flux_ujy ({}) without double broadening",
+                p_tot.flux_model_ujy,
+                p_st.flux_model_ujy,
+                p_tot.nebular_flux_ujy
+            );
         }
     }
 }

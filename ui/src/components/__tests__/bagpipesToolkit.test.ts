@@ -8,6 +8,8 @@ import {
   formatBagpipesUnitHtml,
 } from '../BagpipesToolkitModal';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
+import { generateCanonicalDeckPreview, getToolkitById } from '../../lib/toolkitRegistry';
+import { parseToolkitFromSearch } from '../../state/workspaceRouter';
 
 const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -29,7 +31,18 @@ describe('BagpipesToolkitModal presets, formatting, and WCAG/registration invari
       assert.ok(Number.isFinite(p.avMag) && p.avMag >= 0 && p.avMag <= 4.0);
       assert.ok(Number.isFinite(p.logU) && p.logU >= -4.0 && p.logU <= -1.0);
       assert.ok(Number.isFinite(p.veldispKms) && p.veldispKms >= 30 && p.veldispKms <= 500);
+      assert.ok(Number.isFinite(p.specSnr) && p.specSnr >= 3 && p.specSnr <= 200);
+      assert.ok(Number.isFinite(p.photSnr) && p.photSnr >= 5 && p.photSnr <= 200);
     }
+
+    assert.equal(BAGPIPES_PRESET_DEFAULTS.quiescent_z1.specSnr, 22);
+    assert.equal(BAGPIPES_PRESET_DEFAULTS.quiescent_z1.photSnr, 30);
+    assert.equal(BAGPIPES_PRESET_DEFAULTS.star_forming_z2.specSnr, 18);
+    assert.equal(BAGPIPES_PRESET_DEFAULTS.star_forming_z2.photSnr, 25);
+    assert.equal(BAGPIPES_PRESET_DEFAULTS.post_starburst_z07.specSnr, 24);
+    assert.equal(BAGPIPES_PRESET_DEFAULTS.post_starburst_z07.photSnr, 30);
+    assert.equal(BAGPIPES_PRESET_DEFAULTS.jwst_highz_z6.specSnr, 14);
+    assert.equal(BAGPIPES_PRESET_DEFAULTS.jwst_highz_z6.photSnr, 20);
   });
 
   it('formats astrophysics units and parameter labels cleanly and escapes unknown inputs', () => {
@@ -60,13 +73,29 @@ describe('BagpipesToolkitModal presets, formatting, and WCAG/registration invari
     }
   });
 
-  it('is registered in LABS_HUB_CATALOG and wired in main.ts', () => {
+  it('is registered in LABS_HUB_CATALOG, toolkitRegistry (?toolkit=bagpipes), and wired in main.ts', () => {
     const entry = LABS_HUB_CATALOG.find((e) => e.id === 'bagpipes-toolkit');
     assert.ok(entry, 'bagpipes-toolkit missing from LABS_HUB_CATALOG');
     assert.equal(entry.actionKey, 'onOpenBagpipesToolkit');
 
+    const spec = getToolkitById('bagpipes');
+    assert.ok(spec, 'bagpipes missing from toolkitRegistry');
+    assert.equal(spec.deepLinkLabId, 'bagpipes-toolkit');
+    assert.equal(spec.supportsPopout, true);
+    assert.equal(spec.canonicalDeckFilename, 'run_bagpipes.py');
+    assert.equal(parseToolkitFromSearch('?toolkit=bagpipes'), 'bagpipes');
+    const preview = generateCanonicalDeckPreview(spec, { objectName: 'VANDELS-123', redshift: 1.15 });
+    assert.ok(preview.includes('pipes.galaxy('));
+    assert.ok(preview.includes('pipes.fit('));
+
+    const modalSrc = src('components/BagpipesToolkitModal.ts');
+    assert.ok(modalSrc.includes('new AbortController()'), 'BagpipesToolkitModal must use AbortController');
+    assert.ok(modalSrc.includes('spec_snr: this.params.specSnr'), 'BagpipesToolkitModal must send preset spec_snr');
+    assert.ok(modalSrc.includes('phot_snr: this.params.photSnr'), 'BagpipesToolkitModal must send preset phot_snr');
+
     const mainSrc = src('main.ts');
     assert.ok(mainSrc.includes("'bagpipesToolkit'"), 'bagpipesToolkit lazy modal missing in main.ts');
     assert.ok(mainSrc.includes('onOpenBagpipesToolkit'), 'onOpenBagpipesToolkit missing in main.ts');
+    assert.ok(mainSrc.includes("case 'bagpipes-toolkit':"), 'bagpipes-toolkit deep link missing in main.ts');
   });
 });
