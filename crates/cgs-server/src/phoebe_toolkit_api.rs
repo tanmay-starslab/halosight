@@ -33,15 +33,49 @@ pub async fn phoebe_status_handler() -> Response {
 /// If `"preset"` is supplied in the JSON payload, preset defaults are seeded first
 /// and any explicitly supplied keys override them.
 pub async fn phoebe_run_handler(Json(raw_payload): Json<serde_json::Value>) -> Response {
-    let mut base = if let Some(preset_name) = raw_payload.get("preset").and_then(|v| v.as_str()) {
-        serde_json::to_value(PhoebeRunRequest::from_preset(preset_name))
-            .unwrap_or_else(|_| serde_json::json!({}))
-    } else {
-        serde_json::to_value(PhoebeRunRequest::default()).unwrap_or_else(|_| serde_json::json!({}))
+    let mut base = match raw_payload.get("preset") {
+        None => serde_json::to_value(PhoebeRunRequest::default())
+            .unwrap_or_else(|_| serde_json::json!({})),
+        Some(serde_json::Value::Null) => serde_json::to_value(PhoebeRunRequest {
+            preset: None,
+            ..PhoebeRunRequest::default()
+        })
+        .unwrap_or_else(|_| serde_json::json!({})),
+        Some(serde_json::Value::String(preset_name)) => {
+            match PhoebeRunRequest::try_from_preset(preset_name) {
+                Some(preset_req) => serde_json::to_value(preset_req)
+                    .unwrap_or_else(|_| serde_json::json!({})),
+                None => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": format!(
+                                "Unknown PHOEBE preset '{}'. Valid presets: {}",
+                                preset_name,
+                                PhoebeRunRequest::KNOWN_PRESETS.join(", ")
+                            )
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        Some(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "Invalid PHOEBE preset: expected a string or null"
+                })),
+            )
+                .into_response();
+        }
     };
 
     if let (Some(base_obj), Some(in_obj)) = (base.as_object_mut(), raw_payload.as_object()) {
         for (k, v) in in_obj {
+            if k == "preset" {
+                continue;
+            }
             if !v.is_null() {
                 base_obj.insert(k.clone(), v.clone());
             }
@@ -146,6 +180,24 @@ mod tests {
             .unwrap();
         let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2b. Unrecognized preset identifier => 400 BAD_REQUEST
+        let bad_preset_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/phoebe/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "preset": "algoll" }).to_string(),
+            ))
+            .unwrap();
+        let bad_preset_resp = app.clone().oneshot(bad_preset_req).await.unwrap();
+        assert_eq!(bad_preset_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_preset_bytes = bad_preset_resp.into_body().collect().await.unwrap().to_bytes();
+        let bad_preset_val: serde_json::Value = serde_json::from_slice(&bad_preset_bytes).unwrap();
+        assert!(bad_preset_val["error"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown PHOEBE preset"));
 
         // 3. GET /api/toolkits/phoebe/status returns safe path-free bridge status
         let status_req = Request::builder()

@@ -174,10 +174,19 @@ impl Default for PhoebeRunRequest {
 }
 
 impl PhoebeRunRequest {
-    /// Build a calibrated astrophysical eclipsing binary preset.
-    pub fn from_preset(preset: &str) -> Self {
+    /// Canonical list of recognized eclipsing-binary preset identifiers.
+    pub const KNOWN_PRESETS: &'static [&'static str] = &[
+        "detached_kepler",
+        "semi_detached_algol",
+        "contact_wuma",
+        "eccentric_eb",
+    ];
+
+    /// Build a calibrated astrophysical eclipsing binary preset, returning `None`
+    /// for unrecognized preset identifiers.
+    pub fn try_from_preset(preset: &str) -> Option<Self> {
         match preset.trim().to_ascii_lowercase().as_str() {
-            "semi_detached_algol" | "algol" => Self {
+            "semi_detached_algol" | "algol" => Some(Self {
                 preset: Some("semi_detached_algol".to_string()),
                 target_name: "Algol_Beta_Per".to_string(),
                 morphology: BinaryMorphology::SemiDetached,
@@ -208,8 +217,8 @@ impl PhoebeRunRequest {
                 lc_noise_ppm: 1800.0,
                 rv_noise_kms: 2.5,
                 seed: 2024,
-            },
-            "contact_wuma" | "wuma" => Self {
+            }),
+            "contact_wuma" | "wuma" => Some(Self {
                 preset: Some("contact_wuma".to_string()),
                 target_name: "W_UMa_Contact".to_string(),
                 morphology: BinaryMorphology::Contact,
@@ -240,8 +249,8 @@ impl PhoebeRunRequest {
                 lc_noise_ppm: 2500.0,
                 rv_noise_kms: 4.0,
                 seed: 3030,
-            },
-            "eccentric_eb" | "eccentric" => Self {
+            }),
+            "eccentric_eb" | "eccentric" => Some(Self {
                 preset: Some("eccentric_eb".to_string()),
                 target_name: "DI_Her_Eccentric".to_string(),
                 morphology: BinaryMorphology::Detached,
@@ -272,8 +281,8 @@ impl PhoebeRunRequest {
                 lc_noise_ppm: 1200.0,
                 rv_noise_kms: 1.8,
                 seed: 4040,
-            },
-            _ => Self {
+            }),
+            "detached_kepler" | "detached" => Some(Self {
                 preset: Some("detached_kepler".to_string()),
                 target_name: "Kepler_Detached_EB".to_string(),
                 morphology: BinaryMorphology::Detached,
@@ -304,8 +313,16 @@ impl PhoebeRunRequest {
                 lc_noise_ppm: 1000.0,
                 rv_noise_kms: 1.5,
                 seed: 1010,
-            },
+            }),
+            _ => None,
         }
+    }
+
+    /// Build a calibrated astrophysical eclipsing binary preset, falling back to
+    /// `detached_kepler` for unrecognized identifiers.
+    pub fn from_preset(preset: &str) -> Self {
+        Self::try_from_preset(preset)
+            .unwrap_or_else(|| Self::try_from_preset("detached_kepler").expect("known preset"))
     }
 }
 
@@ -943,6 +960,44 @@ pub fn run_phoebe_toolkit(req: &PhoebeRunRequest) -> Result<PhoebeRunResponse, S
     let alpha_beam1 = (x1 * x1.exp()) / (x1.exp() - 1.0).max(1e-12);
     let alpha_beam2 = (x2 * x2.exp()) / (x2.exp() - 1.0).max(1e-12);
 
+    let sec_phase_wrapped = if secondary_eclipse_phase > 0.5 {
+        secondary_eclipse_phase - 1.0
+    } else {
+        secondary_eclipse_phase
+    };
+
+    // Build phase grid on [-0.5, 0.5] ensuring both conjunction phases (0.0 and
+    // sec_phase_wrapped) are explicitly sampled even when n_phases is even or
+    // eclipses are very narrow.
+    let mut phases: Vec<f64> = (0..cfg.n_phases)
+        .map(|idx| -0.5 + (idx as f64) / ((cfg.n_phases - 1) as f64))
+        .collect();
+    let mut locked_indices: Vec<usize> = Vec::with_capacity(2);
+    for target_phase in [0.0_f64, sec_phase_wrapped] {
+        if let Some((existing_idx, _)) = phases
+            .iter()
+            .enumerate()
+            .find(|(_, &p)| (p - target_phase).abs() <= 1e-9)
+        {
+            locked_indices.push(existing_idx);
+            continue;
+        }
+        if let Some((best_idx, _)) = phases
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i > 0 && *i + 1 < phases.len() && !locked_indices.contains(i))
+            .min_by(|(_, a), (_, b)| {
+                (*a - target_phase)
+                    .abs()
+                    .total_cmp(&(*b - target_phase).abs())
+            })
+        {
+            phases[best_idx] = target_phase;
+            locked_indices.push(best_idx);
+        }
+    }
+    phases.sort_by(f64::total_cmp);
+
     // Evaluate phase grid on [-0.5, 0.5]
     let mut raw_points = Vec::with_capacity(cfg.n_phases);
     let mut rv_curve = Vec::with_capacity(cfg.n_phases);
@@ -954,8 +1009,7 @@ pub fn run_phoebe_toolkit(req: &PhoebeRunRequest) -> Result<PhoebeRunResponse, S
     let mut any_eclipse = false;
     let mut any_total_eclipse = false;
 
-    for idx in 0..cfg.n_phases {
-        let phase = -0.5 + (idx as f64) / ((cfg.n_phases - 1) as f64);
+    for phase in phases {
         let mean_anom = m0_pri + 2.0 * PI * phase;
         let ecc_anom = solve_kepler_equation(mean_anom, ecc);
         let nu = eccentric_to_true_anomaly(ecc_anom, ecc);
@@ -1061,13 +1115,30 @@ pub fn run_phoebe_toolkit(req: &PhoebeRunRequest) -> Result<PhoebeRunResponse, S
         });
     }
 
-    // Normalize light curve so out-of-eclipse quadrature (~phase 0.25) = 1.0
-    let norm_flux = raw_points
+    // Normalize light curve using the median of verified out-of-eclipse points
+    // (sky_sep_rsun >= r1 + r2), falling back to maximum flux if always eclipsed.
+    // This avoids normalizing on a displaced secondary eclipse near phase 0.25 in
+    // eccentric binaries and stays robust against periastron heartbeat spikes.
+    let mut ooe_fluxes: Vec<f64> = raw_points
         .iter()
-        .min_by(|a, b| (a.0 - 0.25).abs().total_cmp(&(b.0 - 0.25).abs()))
+        .filter(|p| p.6 >= r1 + r2)
         .map(|p| p.1)
-        .unwrap_or(1.0)
-        .max(1e-6);
+        .collect();
+    let norm_flux = if !ooe_fluxes.is_empty() {
+        ooe_fluxes.sort_by(f64::total_cmp);
+        let mid = ooe_fluxes.len() / 2;
+        if ooe_fluxes.len().is_multiple_of(2) {
+            0.5 * (ooe_fluxes[mid - 1] + ooe_fluxes[mid])
+        } else {
+            ooe_fluxes[mid]
+        }
+    } else {
+        raw_points
+            .iter()
+            .map(|p| p.1)
+            .fold(0.0_f64, f64::max)
+    }
+    .max(1e-6);
 
     let mut light_curve = Vec::with_capacity(cfg.n_phases);
     let mut lc_chi2 = 0.0_f64;
@@ -1103,25 +1174,25 @@ pub fn run_phoebe_toolkit(req: &PhoebeRunRequest) -> Result<PhoebeRunResponse, S
         }
     }
 
-    // Primary eclipse minimum (near phase 0) and secondary eclipse minimum (near secondary_eclipse_phase)
+    // Primary eclipse minimum (near phase 0) and secondary eclipse minimum
+    // (near secondary_eclipse_phase), with non-overlapping half-windows capped
+    // strictly below half the conjunction phase separation.
+    let conj_sep = secondary_eclipse_phase.min(1.0 - secondary_eclipse_phase);
+    let depth_window = 0.15_f64.min(0.45 * conj_sep);
+    let cyclic_dist = |a: f64, b: f64| -> f64 {
+        let dp = (a - b).abs();
+        dp.min((1.0 - dp).abs())
+    };
+
     let pri_min = light_curve
         .iter()
-        .filter(|p| p.phase.abs() <= 0.15)
+        .filter(|p| cyclic_dist(p.phase, 0.0) <= depth_window)
         .map(|p| p.flux_norm)
         .fold(1.0_f64, f64::min);
 
-    let sec_phase_wrapped = if secondary_eclipse_phase > 0.5 {
-        secondary_eclipse_phase - 1.0
-    } else {
-        secondary_eclipse_phase
-    };
     let sec_min = light_curve
         .iter()
-        .filter(|p| {
-            let dp = (p.phase - sec_phase_wrapped).abs();
-            let dp_wrap = (1.0 - dp).abs();
-            dp.min(dp_wrap) <= 0.15
-        })
+        .filter(|p| cyclic_dist(p.phase, sec_phase_wrapped) <= depth_window)
         .map(|p| p.flux_norm)
         .fold(1.0_f64, f64::min);
 
@@ -1201,10 +1272,25 @@ pub fn generate_run_phoebe_py(
         _ => "b = phoebe.default_binary()",
     };
     let constraint_line = match cfg.morphology {
-        BinaryMorphology::SemiDetached => {
-            "b.add_constraint('semidetached', 'secondary')\n"
+        BinaryMorphology::SemiDetached => "b.add_constraint('semidetached', 'secondary')\n",
+        BinaryMorphology::Contact => {
+            "b.flip_constraint('fillout_factor@contact_envelope', solve_for='requiv@primary')\n"
         }
-        _ => "",
+        BinaryMorphology::Detached => "",
+    };
+    let radii_lines = match cfg.morphology {
+        BinaryMorphology::Detached => format!(
+            "b.set_value('requiv@primary', {:.4})\nb.set_value('requiv@secondary', {:.4})",
+            roche.r1_eff_rsun, roche.r2_eff_rsun
+        ),
+        BinaryMorphology::SemiDetached => format!(
+            "b.set_value('requiv@primary', {:.4})\n# requiv@secondary is constrained by the semidetached Roche-lobe condition",
+            roche.r1_eff_rsun
+        ),
+        BinaryMorphology::Contact => format!(
+            "b.set_value('fillout_factor@contact_envelope', {:.4})\n# requiv@primary and requiv@secondary are constrained by the contact envelope",
+            roche.fillout_factor
+        ),
     };
 
     format!(
@@ -1229,8 +1315,7 @@ b.set_value('vgamma@system', {gamma:.3})
 # Component parameters
 b.set_value('teff@primary', {t1:.1})
 b.set_value('teff@secondary', {t2:.1})
-b.set_value('requiv@primary', {r1:.4})
-b.set_value('requiv@secondary', {r2:.4})
+{radii_lines}
 b.set_value('irrad_frac_refl_bol@primary', {alb1:.3})
 b.set_value('irrad_frac_refl_bol@secondary', {alb2:.3})
 
@@ -1267,8 +1352,7 @@ print('Computed PHOEBE model for {target}: a={sma:.3} Rsun, K1={k1:.2} km/s, K2=
         gamma = cfg.gamma_kms,
         t1 = cfg.teff1_k,
         t2 = cfg.teff2_k,
-        r1 = roche.r1_eff_rsun,
-        r2 = roche.r2_eff_rsun,
+        radii_lines = radii_lines,
         alb1 = cfg.albedo1,
         alb2 = cfg.albedo2,
         n_phases = cfg.n_phases,
@@ -1591,5 +1675,139 @@ mod tests {
         assert!(!serialized.contains("python_executable"));
         assert!(!serialized.contains("/usr/"));
         assert!(!serialized.contains("/home/"));
+    }
+
+    #[test]
+    fn test_eccentric_secondary_near_quarter_phase_normalizes_out_of_eclipse() {
+        // e = 0.4, omega = 180 deg shifts secondary eclipse near phase ~0.25.
+        // Normalization must use verified out-of-eclipse points rather than phase 0.25.
+        let mut req = PhoebeRunRequest::from_preset("eccentric_eb");
+        req.eccentricity = 0.4;
+        req.omega_deg = 180.0;
+        req.inclination_deg = 89.5;
+        req.teff1_k = 7_500.0;
+        req.teff2_k = 7_000.0;
+        req.include_ellipsoidal = false;
+        req.include_reflection = false;
+        req.include_beaming = false;
+
+        let res = run_phoebe_toolkit(&req).expect("eccentric quarter-phase run");
+        assert!(
+            (res.derived.secondary_eclipse_phase - 0.25).abs() < 0.05,
+            "expected secondary near phase 0.25, got {}",
+            res.derived.secondary_eclipse_phase
+        );
+        assert!(
+            res.derived.secondary_eclipse_depth > 0.15,
+            "secondary eclipse depth collapsed: {}",
+            res.derived.secondary_eclipse_depth
+        );
+        assert!(
+            res.derived.primary_eclipse_depth > 0.15,
+            "primary eclipse depth collapsed: {}",
+            res.derived.primary_eclipse_depth
+        );
+        // Out-of-eclipse points should remain normalized near 1.0 (not inflated above 1.1)
+        let max_flux = res
+            .light_curve
+            .iter()
+            .map(|p| p.flux_norm)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            (max_flux - 1.0).abs() < 0.02,
+            "out-of-eclipse flux inflated: max_flux={max_flux}"
+        );
+    }
+
+    #[test]
+    fn test_even_n_phases_narrow_eclipse_and_non_overlapping_high_ecc_windows() {
+        // Long-period narrow edge-on eclipse with even n_phases=62 must still sample
+        // both conjunctions explicitly and detect eclipses.
+        let mut narrow = PhoebeRunRequest::from_preset("detached_kepler");
+        narrow.period_days = 45.0;
+        narrow.r1_rsun = 0.9;
+        narrow.r2_rsun = 0.8;
+        narrow.inclination_deg = 90.0;
+        narrow.n_phases = 62;
+        let res_narrow = run_phoebe_toolkit(&narrow).expect("narrow even-grid run");
+        assert_eq!(res_narrow.light_curve.len(), 62);
+        assert!(
+            res_narrow.light_curve.iter().any(|p| p.phase.abs() <= 1e-9),
+            "phase 0.0 must be explicitly sampled even for even n_phases"
+        );
+        assert!(res_narrow.derived.is_eclipsing);
+        assert!(
+            res_narrow.derived.primary_eclipse_depth > 0.1,
+            "narrow primary eclipse missed: {}",
+            res_narrow.derived.primary_eclipse_depth
+        );
+        assert!(
+            res_narrow.derived.secondary_eclipse_depth > 0.05,
+            "narrow secondary eclipse missed: {}",
+            res_narrow.derived.secondary_eclipse_depth
+        );
+
+        // High eccentricity (e = 0.8, omega = 180 deg) places secondary conjunction
+        // very close to primary (phase ~0.052 < 0.15). Non-overlapping windows must
+        // keep distinct primary vs secondary eclipse depths when T1 >> T2.
+        let mut high_e = PhoebeRunRequest::from_preset("eccentric_eb");
+        high_e.eccentricity = 0.8;
+        high_e.omega_deg = 180.0;
+        high_e.inclination_deg = 89.8;
+        high_e.teff1_k = 10_000.0;
+        high_e.teff2_k = 5_000.0;
+        high_e.r1_rsun = 1.1;
+        high_e.r2_rsun = 1.0;
+        high_e.period_days = 25.0;
+        high_e.include_ellipsoidal = false;
+        high_e.include_reflection = false;
+        high_e.include_beaming = false;
+        let res_hi = run_phoebe_toolkit(&high_e).expect("high-e run");
+        assert!(res_hi.derived.secondary_eclipse_phase < 0.10);
+        assert!(
+            res_hi.derived.primary_eclipse_depth > res_hi.derived.secondary_eclipse_depth + 0.15,
+            "depth windows overlapped: pri={} sec={}",
+            res_hi.derived.primary_eclipse_depth,
+            res_hi.derived.secondary_eclipse_depth
+        );
+    }
+
+    #[test]
+    fn test_exported_run_phoebe_py_respects_morphology_constraints() {
+        let detached = run_phoebe_toolkit(&PhoebeRunRequest::from_preset("detached_kepler"))
+            .expect("detached");
+        assert!(detached.run_phoebe_py.contains("b.set_value('requiv@primary'"));
+        assert!(detached.run_phoebe_py.contains("b.set_value('requiv@secondary'"));
+
+        let algol = run_phoebe_toolkit(&PhoebeRunRequest::from_preset("semi_detached_algol"))
+            .expect("algol");
+        assert!(algol
+            .run_phoebe_py
+            .contains("b.add_constraint('semidetached', 'secondary')"));
+        assert!(algol.run_phoebe_py.contains("b.set_value('requiv@primary'"));
+        assert!(
+            !algol.run_phoebe_py.contains("b.set_value('requiv@secondary'"),
+            "semi-detached export must not assign constrained requiv@secondary"
+        );
+
+        let wuma =
+            run_phoebe_toolkit(&PhoebeRunRequest::from_preset("contact_wuma")).expect("wuma");
+        assert!(wuma
+            .run_phoebe_py
+            .contains("phoebe.default_binary(contact_binary=True)"));
+        assert!(wuma
+            .run_phoebe_py
+            .contains("b.flip_constraint('fillout_factor@contact_envelope', solve_for='requiv@primary')"));
+        assert!(wuma
+            .run_phoebe_py
+            .contains("b.set_value('fillout_factor@contact_envelope'"));
+        assert!(
+            !wuma.run_phoebe_py.contains("b.set_value('requiv@secondary'"),
+            "contact export must not assign constrained requiv@secondary"
+        );
+        assert!(
+            !wuma.run_phoebe_py.contains("b.set_value('requiv@primary'"),
+            "contact export must not assign constrained requiv@primary after flipping fillout_factor"
+        );
     }
 }
