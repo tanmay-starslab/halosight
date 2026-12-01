@@ -45,15 +45,18 @@ import {
   matchesSalsaSightlineContext,
   pollTngArchiveDownload,
   preferredSimulationForConfig,
+  resolveActiveCutoutPosForSelection,
   resolveEffectiveSalsaLocalPath,
   resolveReusableMatchedSightlines,
   resolveSalsaPickRequest,
   resolveSimulationSelectionForLoadMode,
   salsaArchiveSelectionKey,
   shouldAutoPopulateSalsaLocalPath,
+  shouldClearSalsaLocalPathOnSelectionChange,
   snapForSalsaRedshift,
   startTngArchiveDownload,
   zTagForSalsaSnapshot,
+  type ActiveTngCutoutPos,
   type CachedTngSpectrumEntry,
   type SalsaArchiveSelection,
   type SalsaSightlineMatchContext,
@@ -481,7 +484,7 @@ export class TngApiTab {
   private salsaStatusTextEl!: HTMLElement;
   private salsaCachedCountEl!: HTMLElement;
   private salsaCachedStripEl!: HTMLElement;
-  private activeCutoutPosCkpcH: [number, number, number] | null = null;
+  private activeCutoutPos: ActiveTngCutoutPos | null = null;
   private lastMatchedSightlines: TngSightlineEntry[] = [];
   private lastMatchedSightlinesContext: SalsaSightlineMatchContext | null = null;
   private sightlineMatchEpoch = 0;
@@ -2537,7 +2540,7 @@ export class TngApiTab {
       this.setStatus(summary, 'success');
 
       await this.refreshMetadata();
-      this.setActiveCutoutPos(res.meta?.pos_ckpc_h ?? null);
+      this.setActiveCutoutPos(res.sim, res.snap, res.meta?.pos_ckpc_h ?? null);
       await this.onOpenCutout({
         path: res.cutout_path,
         sim: res.sim,
@@ -2652,7 +2655,9 @@ export class TngApiTab {
       chip.querySelector<HTMLButtonElement>('[data-action="tng-refetch-stars"]')?.addEventListener(
         'click',
         () => {
+          if (this.busy) return;
           uisfx.play('select');
+          this.syncSimSnapSelectors(item.sim, item.snap);
           this.subhaloIdInput.value = String(item.subhalo_id);
           this.fieldsPresetSelect.value = 'standard';
           this.profileHintEl.textContent = CUTOUT_PROFILE_HINTS.standard;
@@ -2687,7 +2692,8 @@ export class TngApiTab {
             `Opening cached ${item.sim} Snap ${item.snap} Subhalo ${item.subhalo_id} from SSD...`,
             'loading',
           );
-          this.setActiveCutoutPos(item.meta?.pos_ckpc_h ?? null);
+          this.syncSimSnapSelectors(item.sim, item.snap);
+          this.setActiveCutoutPos(item.sim, item.snap, item.meta?.pos_ckpc_h ?? null);
           void this.onOpenCutout({
             path: item.path,
             sim: item.sim,
@@ -2908,17 +2914,51 @@ export class TngApiTab {
     this.lastMatchedSightlinesContext = null;
   }
 
-  private setActiveCutoutPos(pos: [number, number, number] | null): void {
-    this.activeCutoutPosCkpcH = pos ? [pos[0], pos[1], pos[2]] : null;
+  private setActiveCutoutPos(
+    sim: string,
+    snap: number,
+    pos: [number, number, number] | null,
+  ): void {
+    this.activeCutoutPos = pos
+      ? { sim, snap, posCkpcH: [pos[0], pos[1], pos[2]] }
+      : null;
     this.clearMatchedSightlines();
+  }
+
+  private syncSimSnapSelectors(sim: string, snap: number): void {
+    let changed = false;
+    if (
+      this.simSelect.value !== sim &&
+      Array.from(this.simSelect.options).some((o) => o.value === sim)
+    ) {
+      this.simSelect.value = sim;
+      this.populateSalsaConfigsForSelectedSim(true);
+      this.populateSalsaIntegralFields();
+      changed = true;
+    }
+    if (this.snapNumInput.value !== String(snap)) {
+      this.snapNumInput.value = String(snap);
+      const matched = this.presets.find((p) => p.snap === snap);
+      this.snapPresetSelect.value = matched ? String(matched.snap) : 'custom';
+      changed = true;
+    }
+    if (changed) {
+      this.syncSalsaSelectionState();
+    }
   }
 
   private syncSalsaSelectionState(): void {
     const selection = this.getCurrentSalsaArchiveSelection();
     const key = salsaArchiveSelectionKey(selection);
     if (this.lastSalsaSelectionKey !== null && key !== this.lastSalsaSelectionKey) {
-      this.salsaLocalPathInput.value = '';
-      this.salsaLocalPathSelection = null;
+      if (
+        this.salsaLocalPathSelection !== null &&
+        shouldClearSalsaLocalPathOnSelectionChange(this.salsaLocalPathSelection, selection)
+      ) {
+        this.salsaLocalPathInput.value = '';
+        this.salsaLocalPathSelection = null;
+      }
+      this.clearMatchedSightlines();
     }
     this.lastSalsaSelectionKey = key;
 
@@ -2926,7 +2966,7 @@ export class TngApiTab {
       this.lastMatchedSightlinesContext &&
       !matchesSalsaSightlineContext(this.lastMatchedSightlinesContext, {
         ...selection,
-        subhaloPosCkpcH: this.activeCutoutPosCkpcH,
+        subhaloPosCkpcH: resolveActiveCutoutPosForSelection(this.activeCutoutPos, selection),
       })
     ) {
       this.clearMatchedSightlines();
@@ -2955,7 +2995,7 @@ export class TngApiTab {
       loadMode: this.loadMode,
       pickMode,
       rayIndexInput: this.salsaRayIndexInput.value,
-      activeCutoutPosCkpcH: this.activeCutoutPosCkpcH,
+      activeCutoutPosCkpcH: resolveActiveCutoutPosForSelection(this.activeCutoutPos, selection),
     });
     if (!resolved.ok || resolved.index === undefined) {
       this.setSalsaStatus(resolved.error ?? 'Invalid sightline selection.', 'error');
@@ -3527,9 +3567,13 @@ export class TngApiTab {
     if (this.busy) return;
     const selection = this.getCurrentSalsaArchiveSelection();
     const { sim, snap, config, instrument, ion } = selection;
+    const activeCutoutPosForSelection = resolveActiveCutoutPosForSelection(
+      this.activeCutoutPos,
+      selection,
+    );
     const currentContext: SalsaSightlineMatchContext = {
       ...selection,
-      subhaloPosCkpcH: this.activeCutoutPosCkpcH,
+      subhaloPosCkpcH: activeCutoutPosForSelection,
     };
     const reusableSightlines = resolveReusableMatchedSightlines(
       this.lastMatchedSightlines,
@@ -3542,9 +3586,11 @@ export class TngApiTab {
       selection,
     );
 
-    if (!reusableSightlines && !this.activeCutoutPosCkpcH) {
+    if (!reusableSightlines && !activeCutoutPosForSelection) {
       this.setSalsaStatus(
-        'Load a cutout or match sightlines first to export sightline tables.',
+        this.activeCutoutPos
+          ? `Active cutout belongs to ${this.activeCutoutPos.sim} Snap ${this.activeCutoutPos.snap}; switch back or load a cutout for ${sim} Snap ${snap} to export sightlines.`
+          : 'Load a cutout or match sightlines first to export sightline tables.',
         'error',
       );
       return;
@@ -3569,7 +3615,7 @@ export class TngApiTab {
               config,
               instrument,
               ion,
-              subhalo_pos_ckpc_h: this.activeCutoutPosCkpcH ?? undefined,
+              subhalo_pos_ckpc_h: activeCutoutPosForSelection ?? undefined,
               max_b_kpc: 250,
               limit: 32,
               local_path: localPath,

@@ -1400,6 +1400,31 @@ export interface SalsaSightlineMatchContext extends SalsaArchiveSelection {
   subhaloPosCkpcH: [number, number, number] | null;
 }
 
+export interface ActiveTngCutoutPos {
+  sim: string;
+  snap: number;
+  posCkpcH: [number, number, number];
+}
+
+/**
+ * Return the active cutout's subhalo position only when it belongs to the target
+ * simulation and snapshot; prevents rematching a cutout's coordinates against a
+ * different simulation or snapshot.
+ */
+export function resolveActiveCutoutPosForSelection(
+  activeCutout: ActiveTngCutoutPos | null | undefined,
+  target: Pick<SalsaArchiveSelection, 'sim' | 'snap'>,
+): [number, number, number] | null {
+  if (!activeCutout) return null;
+  if (activeCutout.sim.trim() !== target.sim.trim()) return null;
+  if (activeCutout.snap !== target.snap) return null;
+  return [
+    activeCutout.posCkpcH[0],
+    activeCutout.posCkpcH[1],
+    activeCutout.posCkpcH[2],
+  ];
+}
+
 /**
  * Canonical key for a SALSA spectra archive selection (sim, snap, config, instrument, ion).
  */
@@ -1451,6 +1476,19 @@ export function resolveEffectiveSalsaLocalPath(
     return undefined;
   }
   return trimmed;
+}
+
+/**
+ * Return true only when an auto-populated SALSA local path is bound to a previous
+ * selection that no longer matches the new selection. Manually entered (unbound)
+ * paths return false so they are preserved across dropdown changes.
+ */
+export function shouldClearSalsaLocalPathOnSelectionChange(
+  boundSelection: SalsaArchiveSelection | null | undefined,
+  nextSelection: SalsaArchiveSelection,
+): boolean {
+  if (!boundSelection) return false;
+  return !matchesSalsaArchiveSelection(boundSelection, nextSelection);
 }
 
 export function matchesSalsaSightlineContext(
