@@ -274,6 +274,14 @@ export class BagpipesToolkitModal {
   private sfhCanvas!: HTMLCanvasElement;
 
   private resizeObserver: ResizeObserver | null = null;
+  private unsubStore: (() => void) | null = null;
+  private previouslyFocused: HTMLElement | null = null;
+  private readonly handleKeyDown = (e: KeyboardEvent): void => {
+    if (this.openFlag && e.key === 'Escape') {
+      e.preventDefault();
+      this.close();
+    }
+  };
 
   constructor(private opts: BagpipesToolkitModalOptions = {}) {
     this.el = document.createElement('div');
@@ -282,7 +290,7 @@ export class BagpipesToolkitModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -295,9 +303,18 @@ export class BagpipesToolkitModal {
 
   open(tab?: BagpipesTabId): void {
     if (tab) this.activeTab = tab;
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    document.addEventListener('keydown', this.handleKeyDown);
+    this.resizeObserver?.observe(this.el);
+    const dialog = this.el.querySelector<HTMLElement>('.sps-card') ?? this.el;
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
     uisfx.play('popover-open');
     this.syncTabButtons();
     if (!this.engineStatusLoaded) {
@@ -319,14 +336,38 @@ export class BagpipesToolkitModal {
     this.runAbortController = null;
     this.statusAbortController?.abort();
     this.statusAbortController = null;
+    document.removeEventListener('keydown', this.handleKeyDown);
+    this.resizeObserver?.disconnect();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
     }
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    document.removeEventListener('keydown', this.handleKeyDown);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.runAbortController?.abort();
+    this.runAbortController = null;
+    this.statusAbortController?.abort();
+    this.statusAbortController = null;
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.el.remove();
   }
 
   private renderShell(): void {
@@ -679,7 +720,6 @@ export class BagpipesToolkitModal {
       this.resizeObserver = new ResizeObserver(() => {
         if (this.openFlag) this.redrawActiveTab();
       });
-      this.resizeObserver.observe(this.el);
     }
 
     this.syncControlsFromParams();

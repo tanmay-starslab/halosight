@@ -625,6 +625,7 @@ export class TridentYtToolkitModal {
   private statusAbortController: AbortController | null = null;
   private statusRequestGen = 0;
   private unsubscribeTheme: (() => void) | null = null;
+  private previouslyFocused: HTMLElement | null = null;
   private readonly onKeyDown: (ev: KeyboardEvent) => void;
 
   constructor(opts: TridentYtToolkitModalOptions = {}) {
@@ -634,6 +635,7 @@ export class TridentYtToolkitModal {
     this.el.className = 'tyt-backdrop';
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.setAttribute('aria-label', 'yt / Trident / SALSA Multi-Code Simulation Studio');
 
     this.el.addEventListener('click', (ev) => {
@@ -666,11 +668,20 @@ export class TridentYtToolkitModal {
   }
 
   public open(options?: { popout?: boolean }): void {
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.popoutMode = Boolean(options?.popout);
     this.el.classList.toggle('tyt-popout', this.popoutMode);
     this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
     this.render();
+    const dialog = this.el.querySelector<HTMLElement>('.tyt-modal, .tyt-card') ?? this.el;
+    if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
     void this.fetchEngineStatus();
     void this.runToolkit();
   }
@@ -681,6 +692,11 @@ export class TridentYtToolkitModal {
     if (!this.isOpen()) return;
     if (!opts?.silent) uisfx.play('popover-close');
     this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
     this.opts.onClose?.();
   }
 
