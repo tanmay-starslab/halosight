@@ -88,6 +88,7 @@ export type LabHubActionKey =
   | 'onOpenShocksCavities'
   | 'onOpenMultiMessenger'
   | 'onOpenLssBao'
+  | 'onOpenCambClassToolkit'
   | 'onOpenCamelsSuite'
   | 'onOpenCmbSpectra'
   | 'onOpenReionization'
@@ -623,6 +624,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cosmology-exoplanets',
     icon: 'morph-web',
     keywords: ['lss', 'bao', 'power spectrum', 'cosmology', 'desi', 'clustering'],
+  },
+  {
+    id: 'camb-class-toolkit',
+    actionKey: 'onOpenCambClassToolkit',
+    title: 'CAMB / CLASS Boltzmann Studio',
+    description: 'Compute CMB TT/TE/EE/BB, lensing, and matter P(k,z) with massive neutrinos and w0-wa.',
+    category: 'cosmology-exoplanets',
+    icon: 'morph-web',
+    keywords: ['camb', 'class', 'classy', 'boltzmann', 'cmb', 'pk', 'halofit', 'hmcode', 'neutrinos', 'w0wa'],
   },
   {
     id: 'cmb-spectra',

@@ -33,7 +33,8 @@ export type FlagshipToolkitId =
   | 'vpfit'
   | 'ppxf'
   | 'pyneb'
-  | 'cigale';
+  | 'cigale'
+  | 'camb-class';
 
 export type ToolkitId = FlagshipToolkitId | (string & {});
 
@@ -262,6 +263,30 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     deepLinkLabId: 'cigale-toolkit',
     keywords: ['cigale', 'pcigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio'],
   },
+  {
+    id: 'camb-class',
+    name: 'CAMB / CLASS',
+    domain: 'cosmology',
+    domainLabel: 'Cosmology & LSS',
+    summary: 'Boltzmann CMB TT/TE/EE/BB, lensing, and matter P(k,z) spectra with massive neutrinos and w0-wa dark energy.',
+    citation: 'Lewis, Challinor & Lasenby (2000), ApJ, 538, 473; Blas, Lesgourgues & Tram (2011), JCAP, 07, 034',
+    bibtex: `@article{Lewis2000CAMB,
+  author  = {Lewis, Antony and Challinor, Anthony and Lasenby, Anthony},
+  title   = {Efficient Computation of Cosmic Microwave Background Anisotropies in Closed Friedmann-Robertson-Walker Models},
+  journal = {ApJ},
+  year    = {2000},
+  volume  = {538},
+  pages   = {473--476},
+  doi     = {10.1086/309179}
+}`,
+    nativeEngineLabel: 'Instant Rust Boltzmann Solver',
+    externalCodeName: 'CAMB / CLASS (camb, classy)',
+    installCmd: 'pip install camb classy',
+    canonicalDeckFilename: 'run_camb_class.py',
+    supportsPopout: true,
+    deepLinkLabId: 'camb-class-toolkit',
+    keywords: ['camb', 'class', 'classy', 'boltzmann', 'cmb', 'pk', 'halofit', 'hmcode', 'neutrinos', 'w0wa', 'cosmology'],
+  },
 ] as const;
 
 const registryMap = new Map<string, ExternalToolkitSpec>();
@@ -282,6 +307,10 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   pyneb_toolkit: 'pyneb',
   'cigale-toolkit': 'cigale',
   pcigale: 'cigale',
+  'camb-class-toolkit': 'camb-class',
+  camb: 'camb-class',
+  class: 'camb-class',
+  classy: 'camb-class',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
@@ -523,6 +552,17 @@ export function generateCanonicalDeckPreview(
         `    normalise = False`,
         `  [[redshifting]]`,
         `    redshift = ${z.toFixed(4)}`,
+      ].join('\n');
+
+    case 'camb-class':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import camb`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `pars = camb.set_params(H0=67.36, ombh2=0.02237, omch2=0.1200, mnu=0.06, tau=0.0544, As=2.1e-9, ns=0.9649)`,
+        `pars.set_matter_power(redshifts=[${z.toFixed(4)}], kmax=10.0)`,
+        `results = camb.get_results(pars)`,
+        `powers = results.get_cmb_power_spectra(pars, CMB_unit="muK")`,
       ].join('\n');
 
     default:
