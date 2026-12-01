@@ -147,7 +147,7 @@ describe('GizmoFireToolkitModal (GIZMO / FIRE-2 Feedback & Outflow Studio)', () 
         return target === overlayEl || target === dialogEl || overlayControls.includes(target as typeof firstControl);
       },
       querySelector(sel: string) {
-        if (sel === '.gf-dialog') return dialogEl;
+        if (sel === '.gizmo-fire-dialog') return dialogEl;
         return null;
       },
       querySelectorAll(sel: string) {
@@ -241,5 +241,18 @@ describe('GizmoFireToolkitModal (GIZMO / FIRE-2 Feedback & Outflow Studio)', () 
       (globalThis as Record<string, unknown>).window = prevWindow;
       (globalThis as Record<string, unknown>).fetch = prevFetch;
     }
+  });
+
+  it('namespaces CSS classes to .gizmo-fire-* (zero .gf-* collision with GALFIT) and supports Light theme', () => {
+    const code = readSrc('components/GizmoFireToolkitModal.ts');
+    assert.ok(!/\.gf-[a-z0-9-]+/i.test(code), 'must not define or query colliding .gf-* CSS classes');
+    assert.ok(!/class="[^"]*\bgf-/.test(code), 'must not emit colliding gf-* class attributes');
+    assert.ok(code.includes('.gizmo-fire-backdrop'));
+    assert.ok(code.includes('.gizmo-fire-dialog'));
+    assert.ok(code.includes('.gizmo-fire-header'));
+    assert.ok(code.includes('.gizmo-fire-btn'));
+    assert.ok(code.includes("[data-theme='light'] .gizmo-fire-dialog"));
+    assert.ok(code.includes('var(--bg-surface-solid'));
+    assert.ok(code.includes('var(--text-primary'));
   });
 });

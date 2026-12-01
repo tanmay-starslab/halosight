@@ -453,7 +453,6 @@ const PRESET_DEFAULTS: Record<
 
 export class PdrAstrochemModal {
   private _focusTrap: ModalFocusTrap | null = null;
-  private _unsubStore: (() => void) | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: PdrTabId = 'depth';
@@ -494,6 +493,9 @@ export class PdrAstrochemModal {
   private refsCardEl!: HTMLElement;
 
   private resizeObserver: ResizeObserver | null = null;
+  private abortCtrl: AbortController | null = null;
+  private benchAbortCtrl: AbortController | null = null;
+  private unsubStore: (() => void) | null = null;
 
   constructor(private opts: PdrAstrochemModalOptions = {}) {
     this.el = document.createElement('div');
@@ -502,7 +504,7 @@ export class PdrAstrochemModal {
     this.render();
     this.bindEvents();
 
-    this._unsubStore = store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && changed.has('theme')) {
         this.renderActiveTabVisuals();
       }
@@ -531,11 +533,38 @@ export class PdrAstrochemModal {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.cancelPendingRequests();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.detachResizeObserver();
     this.opts.onClose?.();
+  }
+
+  destroy(): void {
+    this.openFlag = false;
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.cancelPendingRequests();
+    this.detachResizeObserver();
+    this.unsubStore?.();
+    this.unsubStore = null;
+  }
+
+  dispose(): void {
+    this.destroy();
+  }
+
+  private cancelPendingRequests(): void {
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.benchAbortCtrl?.abort();
+    this.benchAbortCtrl = null;
+    this.reqSeq += 1;
   }
 
   private render(): void {
@@ -1017,32 +1046,43 @@ export class PdrAstrochemModal {
   }
 
   private async loadBenchmarks(): Promise<void> {
+    this.benchAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.benchAbortCtrl = ctrl;
     try {
-      const resp = await fetch(`${API_BASE}/api/pdr/benchmarks`);
+      const resp = await fetch(`${API_BASE}/api/pdr/benchmarks`, { signal: ctrl.signal });
       if (!resp.ok) return;
-      this.benchmarks = (await resp.json()) as PdrBenchmarksBundle;
+      const bench = (await resp.json()) as PdrBenchmarksBundle;
+      if (ctrl.signal.aborted) return;
+      this.benchmarks = bench;
       if (this.data) {
         this.renderBenchmarksTab();
       }
     } catch {
       // Ignore transient network errors; primary analyze endpoint supplies full data
+    } finally {
+      if (this.benchAbortCtrl === ctrl) this.benchAbortCtrl = null;
     }
   }
 
   private async fetchAnalysis(): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Solving LVG + PDR...';
     try {
       const resp = await fetch(`${API_BASE}/api/pdr/analyze`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(this.buildRequestPayload()),
       });
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
       const result = (await resp.json()) as PdrAstrochemResult;
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.data = result;
       this.statusEl.textContent = `${result.co_j_peak ? `J=${result.co_j_peak}-${result.co_j_peak - 1}` : 'Ready'} | ${result.elapsed_ms.toFixed(1)} ms`;
       this.renderKpis();
@@ -1050,9 +1090,11 @@ export class PdrAstrochemModal {
       this.renderBenchmarksTab();
       this.renderActiveTabVisuals();
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
       const msg = err instanceof Error ? err.message : 'Request failed';
       this.statusEl.textContent = `Error: ${msg}`;
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
@@ -2299,14 +2341,4 @@ export class PdrAstrochemModal {
     `;
   }
 
-  destroy(): void {
-    this.close({ silent: true });
-    this._focusTrap?.destroy();
-    this._focusTrap = null;
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
-    this._unsubStore?.();
-    this._unsubStore = null;
-    this.el.remove();
-  }
 }

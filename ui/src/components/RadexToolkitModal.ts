@@ -289,6 +289,7 @@ export class RadexToolkitModal {
     }
     this.ensureDom();
     this.el.hidden = false;
+    this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.toggle('toolkit-popout-overlay', this.popoutMode);
     this.openState = true;
@@ -310,6 +311,7 @@ export class RadexToolkitModal {
     if (!this.openState) return;
     this.openState = false;
     this.el.hidden = true;
+    this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     this.clearPendingWork();
     if (this.previouslyFocused && document.contains(this.previouslyFocused)) {

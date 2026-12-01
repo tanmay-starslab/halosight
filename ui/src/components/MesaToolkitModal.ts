@@ -394,6 +394,7 @@ export class MesaToolkitModal {
     this.previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.el.hidden = false;
+    this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.toggle('toolkit-popout-overlay', this.popoutMode);
     this.openState = true;
@@ -416,6 +417,7 @@ export class MesaToolkitModal {
     if (!this.openState) return;
     this.openState = false;
     this.el.hidden = true;
+    this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     document.removeEventListener('keydown', this.handleKeyDown);
     if (this.runTimer !== null) {

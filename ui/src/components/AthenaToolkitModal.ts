@@ -310,6 +310,7 @@ export class AthenaToolkitModal {
     this.ensureDom();
     this.syncControlsFromConfig();
     this.el.hidden = false;
+    this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.toggle('toolkit-popout-overlay', this.popoutMode);
     this.openState = true;
@@ -338,6 +339,7 @@ export class AthenaToolkitModal {
     this.bridgeAbortController = null;
     this.openState = false;
     this.el.hidden = true;
+    this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
       this.previouslyFocused.focus();

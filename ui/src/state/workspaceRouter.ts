@@ -13,26 +13,26 @@ export interface WorkspaceMeta {
 export const WORKSPACES: readonly WorkspaceMeta[] = [
   {
     id: 'cgm',
-    label: 'CGM & 3D',
-    description: '3D halo volume and multi-ion absorption spectra',
+    label: '3D View',
+    description: 'Interactive 3D volume, multi-scale explorer, and sightline spectra',
     shortcutHint: 'Alt+Shift+1',
   },
   {
     id: 'fits',
-    label: '2D FITS',
-    description: 'Full-window 2D FITS image inspector, WCS, contours, and regions',
+    label: '2D Maps',
+    description: 'Live 3D-synced 2D projections, FITS/WCS imaging, contours, apertures, and PV slits',
     shortcutHint: 'Alt+Shift+2',
   },
   {
     id: 'spectra',
-    label: '1D Spectra',
+    label: 'Spectra',
     description: 'Full-window 1D spectroscopy workbench and Voigt fitting',
     shortcutHint: 'Alt+Shift+3',
   },
   {
     id: 'studio',
     label: 'Studio',
-    description: 'Labs Hub and Agent Workspace',
+    description: 'Labs Hub, 30 Dual-Engine Toolkits, and Agent Workspace',
     shortcutHint: 'Alt+Shift+4',
   },
 ] as const;
@@ -68,10 +68,15 @@ export type BroadcastChannelFactory = (name: string) => BroadcastChannelLike | n
 const WORKSPACE_ALIASES: Record<string, WorkspaceId> = {
   cgm: 'cgm',
   '3d': 'cgm',
+  '3dview': 'cgm',
+  '3d-view': 'cgm',
   halo: 'cgm',
   'cgm3d': 'cgm',
   fits: 'fits',
   '2d': 'fits',
+  maps: 'fits',
+  '2dmaps': 'fits',
+  '2d-maps': 'fits',
   imaging: 'fits',
   image: 'fits',
   ifu: 'fits',

@@ -756,7 +756,9 @@ fn solve_reionization_history(
         let k4 = dq_dz_down(z - h, (q + h * k3).clamp(0.0, 1.0));
         let q_next = q + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
         // Ensure physical monotonicity & bounds [0, 1]
-        q = q_next.clamp(q, 1.0);
+        if q_next.is_finite() {
+            q = q_next.clamp(q.clamp(0.0, 1.0), 1.0);
+        }
         q_sub[i + 1] = q;
     }
 
@@ -1495,18 +1497,51 @@ pub fn analyze_reionization(req: &ReionizationRequest) -> ReionizationResult {
     let spec = req.preset.spec();
 
     let uvlf_model = req.uvlf_model.unwrap_or(spec.uvlf_model);
-    let f_esc = req.f_esc.unwrap_or(spec.f_esc).clamp(0.01, 0.80);
-    let f_esc_slope = req.f_esc_slope.unwrap_or(spec.f_esc_slope).clamp(-2.0, 2.5);
+    let f_esc = req
+        .f_esc
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.f_esc)
+        .clamp(0.01, 0.80);
+    let f_esc_slope = req
+        .f_esc_slope
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.f_esc_slope)
+        .clamp(-2.0, 2.5);
     let log10_xi_ion = req
         .log10_xi_ion
+        .filter(|v| v.is_finite())
         .unwrap_or(spec.log10_xi_ion)
         .clamp(24.5, 26.2);
-    let m_uv_lim = req.m_uv_lim.unwrap_or(spec.m_uv_lim).clamp(-19.0, -10.0);
-    let c_hii_z6 = req.c_hii_z6.unwrap_or(spec.c_hii_z6).clamp(1.0, 12.0);
-    let sigma_uv = req.sigma_uv.unwrap_or(spec.sigma_uv).clamp(0.0, 2.0);
-    let dust_scale = req.dust_scale.unwrap_or(spec.dust_scale).clamp(0.0, 2.0);
-    let f_x = req.f_x.unwrap_or(spec.f_x).clamp(0.01, 15.0);
-    let f_alpha = req.f_alpha.unwrap_or(spec.f_alpha).clamp(0.1, 6.0);
+    let m_uv_lim = req
+        .m_uv_lim
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.m_uv_lim)
+        .clamp(-19.0, -10.0);
+    let c_hii_z6 = req
+        .c_hii_z6
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.c_hii_z6)
+        .clamp(1.0, 12.0);
+    let sigma_uv = req
+        .sigma_uv
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.sigma_uv)
+        .clamp(0.0, 2.0);
+    let dust_scale = req
+        .dust_scale
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.dust_scale)
+        .clamp(0.0, 2.0);
+    let f_x = req
+        .f_x
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.f_x)
+        .clamp(0.01, 15.0);
+    let f_alpha = req
+        .f_alpha
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.f_alpha)
+        .clamp(0.1, 6.0);
 
     // 1. Reionization History ODE (z = 4..20)
     let history = solve_reionization_history(
@@ -1931,5 +1966,41 @@ mod tests {
         ] {
             assert!(bib.contains(key), "Missing BibTeX key {key}");
         }
+    }
+
+    #[test]
+    fn test_nan_request_fields_and_rk4_loop_do_not_panic() {
+        let req = ReionizationRequest {
+            f_esc: Some(f64::NAN),
+            f_esc_slope: Some(f64::NAN),
+            log10_xi_ion: Some(f64::NAN),
+            m_uv_lim: Some(f64::NAN),
+            c_hii_z6: Some(f64::NAN),
+            sigma_uv: Some(f64::NAN),
+            dust_scale: Some(f64::NAN),
+            f_x: Some(f64::NAN),
+            f_alpha: Some(f64::NAN),
+            ..Default::default()
+        };
+        let res = analyze_reionization(&req);
+        assert!(res.tau_e.is_finite() && res.z_50.is_finite());
+        assert!(res
+            .history
+            .iter()
+            .all(|h| h.q_hii.is_finite() && h.q_hii >= 0.0 && h.q_hii <= 1.0));
+
+        // Direct call to solve_reionization_history with NaN parameter must also not panic
+        let direct = solve_reionization_history(
+            UvlfModelKind::DoublePowerLaw,
+            f64::NAN,
+            0.0,
+            25.3,
+            -17.0,
+            3.0,
+            0.5,
+            1.0,
+        );
+        assert!(!direct.is_empty());
+        assert!(direct.iter().all(|h| h.q_hii.is_finite()));
     }
 }

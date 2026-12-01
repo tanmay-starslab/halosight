@@ -728,6 +728,11 @@ pub fn solve_tov_star_with_profile(
             };
             let rho_safe = rho_i.max(1.0e4);
             let p_safe = p_i.max(1.0e18);
+            let m_hi = if mass_msun.is_finite() {
+                mass_msun.max(0.0)
+            } else {
+                0.0
+            };
             out.push(InteriorProfilePoint {
                 r_km: r_i,
                 r_over_r_star: (r_i / radius_km).clamp(0.0, 1.0),
@@ -736,7 +741,11 @@ pub fn solve_tov_star_with_profile(
                 rho_over_rho_nuc: rho_safe / RHO_NUC_CGS,
                 p_dyne_cm2: p_safe,
                 log10_p: p_safe.log10(),
-                enclosed_mass_msun: m_i.clamp(0.0, mass_msun),
+                enclosed_mass_msun: if m_i.is_finite() {
+                    m_i.clamp(0.0, m_hi)
+                } else {
+                    0.0
+                },
                 cs2: cs2_i.clamp(0.0, 2.0),
                 y_tidal: y_i,
             });
@@ -862,7 +871,30 @@ pub fn solve_target_mass_star(
         .cloned()
         .unwrap_or_else(|| solve_tov_star(eos, 3.0e14, false));
 
-    let m_clamped = target_mass_msun.clamp(min_star.mass_msun, max_star.mass_msun * 0.999);
+    let m_lo = if min_star.mass_msun.is_finite() {
+        min_star.mass_msun.max(0.0)
+    } else {
+        0.0
+    };
+    let m_hi = if max_star.mass_msun.is_finite() {
+        (max_star.mass_msun * 0.999).max(m_lo)
+    } else {
+        m_lo
+    };
+    if !min_star.log10_rho_c.is_finite() || !max_star.log10_rho_c.is_finite() || m_hi <= m_lo {
+        let fallback_rho = if max_star.rho_c_g_cm3.is_finite() && max_star.rho_c_g_cm3 > 0.0 {
+            max_star.rho_c_g_cm3
+        } else {
+            1.0e15
+        };
+        return solve_tov_star_with_profile(eos, fallback_rho, true);
+    }
+    let target_safe = if target_mass_msun.is_finite() {
+        target_mass_msun
+    } else {
+        0.5 * (m_lo + m_hi)
+    };
+    let m_clamped = target_safe.clamp(m_lo, m_hi);
     let mut lo = min_star.log10_rho_c;
     let mut hi = max_star.log10_rho_c;
 
@@ -1766,10 +1798,31 @@ pub struct NeutronStarBenchmarksBundle {
 pub fn analyze_neutron_star(req: &NeutronStarRequest) -> NeutronStarResult {
     let t0 = Instant::now();
 
-    let scale = req.stiffness_scale.clamp(0.75, 1.35);
-    let target_m = req.target_mass_msun.clamp(1.0, 2.3);
-    let dm = req.dm_pc_cm3.clamp(2.0, 2000.0);
-    let pw = req.pulse_width_ms.clamp(0.5, 20.0);
+    let defaults = NeutronStarRequest::default();
+    let scale = if req.stiffness_scale.is_finite() {
+        req.stiffness_scale
+    } else {
+        defaults.stiffness_scale
+    }
+    .clamp(0.75, 1.35);
+    let target_m = if req.target_mass_msun.is_finite() {
+        req.target_mass_msun
+    } else {
+        defaults.target_mass_msun
+    }
+    .clamp(1.0, 2.3);
+    let dm = if req.dm_pc_cm3.is_finite() {
+        req.dm_pc_cm3
+    } else {
+        defaults.dm_pc_cm3
+    }
+    .clamp(2.0, 2000.0);
+    let pw = if req.pulse_width_ms.is_finite() {
+        req.pulse_width_ms
+    } else {
+        defaults.pulse_width_ms
+    }
+    .clamp(0.5, 20.0);
 
     let active_eos = PiecewisePolytropeEos::from_preset(req.eos_preset, scale);
     let mr_sequence = compute_mr_sequence(&active_eos, 36);
@@ -2217,5 +2270,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_solve_target_mass_star_single_point_branch_and_nan_request() {
+        let eos = PiecewisePolytropeEos::from_preset(EosPreset::Sly4, 1.0);
+        let single_star = solve_tov_star(&eos, 1.0e15, false);
+        let (sol, profile) = solve_target_mass_star(&eos, &[single_star], 1.4);
+        assert!(sol.mass_msun.is_finite() && sol.radius_km.is_finite());
+        assert!(!profile.is_empty());
+
+        let nan_req = NeutronStarRequest {
+            eos_preset: EosPreset::Sly4,
+            stiffness_scale: f64::NAN,
+            target_mass_msun: f64::NAN,
+            pulsar_id: "crab".to_string(),
+            dm_pc_cm3: f64::NAN,
+            pulse_width_ms: f64::NAN,
+        };
+        let res = analyze_neutron_star(&nan_req);
+        assert!(res.m_tov_msun.is_finite() && res.m_tov_msun > 1.8);
+        assert!(res.r_14_km.is_finite() && res.lambda_14.is_finite());
+        assert!(res
+            .interior_profile
+            .iter()
+            .all(|p| p.enclosed_mass_msun.is_finite()));
     }
 }

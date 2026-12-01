@@ -7,6 +7,7 @@ import {
   normalizeWorkspaceId,
   parseWorkspaceFromSearch,
   sanitizeSyncPayload,
+  WORKSPACES,
   WORKSPACE_SYNC_CHANNEL,
   WorkspaceRouter,
   type BroadcastChannelLike,
@@ -101,9 +102,44 @@ function buildMinimalFits2D(width: number, height: number, pixels: number[]): Ar
   return out;
 }
 
+test('WORKSPACES exposes updated top-level labels and descriptions', () => {
+  assert.deepEqual(
+    WORKSPACES.map((w) => [w.id, w.label]),
+    [
+      ['cgm', '3D View'],
+      ['fits', '2D Maps'],
+      ['spectra', 'Spectra'],
+      ['studio', 'Studio'],
+    ],
+  );
+  assert.equal(
+    WORKSPACES.find((w) => w.id === 'cgm')?.description,
+    'Interactive 3D volume, multi-scale explorer, and sightline spectra',
+  );
+  assert.equal(
+    WORKSPACES.find((w) => w.id === 'fits')?.description,
+    'Live 3D-synced 2D projections, FITS/WCS imaging, contours, apertures, and PV slits',
+  );
+  assert.equal(
+    WORKSPACES.find((w) => w.id === 'spectra')?.description,
+    'Full-window 1D spectroscopy workbench and Voigt fitting',
+  );
+  assert.equal(
+    WORKSPACES.find((w) => w.id === 'studio')?.description,
+    'Labs Hub, 30 Dual-Engine Toolkits, and Agent Workspace',
+  );
+});
+
 test('normalizeWorkspaceId & parseWorkspaceFromSearch handle canonical ids, aliases, and fallbacks', () => {
   assert.equal(normalizeWorkspaceId('cgm'), 'cgm');
+  assert.equal(normalizeWorkspaceId('3d'), 'cgm');
+  assert.equal(normalizeWorkspaceId('3d-view'), 'cgm');
+  assert.equal(normalizeWorkspaceId('3D View'), 'cgm');
   assert.equal(normalizeWorkspaceId('FITS'), 'fits');
+  assert.equal(normalizeWorkspaceId('maps'), 'fits');
+  assert.equal(normalizeWorkspaceId('2d-maps'), 'fits');
+  assert.equal(normalizeWorkspaceId('2D Maps'), 'fits');
+  assert.equal(normalizeWorkspaceId('imaging'), 'fits');
   assert.equal(normalizeWorkspaceId('spectra'), 'spectra');
   assert.equal(normalizeWorkspaceId('studio'), 'studio');
   assert.equal(normalizeWorkspaceId('2d'), 'fits');
@@ -112,6 +148,8 @@ test('normalizeWorkspaceId & parseWorkspaceFromSearch handle canonical ids, alia
   assert.equal(normalizeWorkspaceId('invalid'), null);
 
   assert.equal(parseWorkspaceFromSearch('?workspace=fits'), 'fits');
+  assert.equal(parseWorkspaceFromSearch('?workspace=maps'), 'fits');
+  assert.equal(parseWorkspaceFromSearch('?workspace=3d-view'), 'cgm');
   assert.equal(parseWorkspaceFromSearch('?theme=light&workspace=spectra'), 'spectra');
   assert.equal(parseWorkspaceFromSearch('?ws=studio'), 'studio');
   assert.equal(parseWorkspaceFromSearch('?workspace=unknown'), 'cgm');
@@ -452,4 +490,37 @@ test('spectrumTableToIonSpectrum converts velocity and wavelength tables to IonS
   assert.equal(waveSpec.noisy.length, 4);
   // Flux > 1.5 should be auto-normalized near 1.0
   assert.ok(waveSpec.noisy[0] > 0.9 && waveSpec.noisy[0] <= 1.05);
+
+  // Nanometer axis converts x10 to Angstroms, keeping wavelengthA and EW accurate
+  const nmTable = parseSpectrumTableText(
+    ['wavelength_nm,flux', '121.50,1.0', '121.55,0.4', '121.60,1.0', '121.65,1.0'].join('\n'),
+    'lya_nm.csv',
+  );
+  assert.ok(nmTable);
+  const nmSpec = spectrumTableToIonSpectrum(nmTable);
+  assert.ok(Math.abs(nmSpec.wavelengthA - 1215.75) < 0.01, `expected ~1215.75 A, got ${nmSpec.wavelengthA}`);
+
+  // Micron axis converts x10,000 to Angstroms (matches Angstrom EW identically)
+  const angTable = parseSpectrumTableText(
+    ['wavelength (A),flux', '12150,1.0', '12155,0.4', '12160,1.0', '12165,1.0'].join('\n'),
+    'nir_ang.csv',
+  );
+  const umTable = parseSpectrumTableText(
+    ['wavelength (um),flux', '1.2150,1.0', '1.2155,0.4', '1.2160,1.0', '1.2165,1.0'].join('\n'),
+    'nir_um.csv',
+  );
+  const micronTable = parseSpectrumTableText(
+    ['lambda [μm],flux', '1.2150,1.0', '1.2155,0.4', '1.2160,1.0', '1.2165,1.0'].join('\n'),
+    'nir_micron.csv',
+  );
+  assert.ok(angTable && umTable && micronTable);
+  const angSpec = spectrumTableToIonSpectrum(angTable);
+  const umSpec = spectrumTableToIonSpectrum(umTable);
+  const micronSpec = spectrumTableToIonSpectrum(micronTable);
+  assert.ok(Math.abs(umSpec.wavelengthA - 12157.5) < 0.1, `expected ~12157.5 A, got ${umSpec.wavelengthA}`);
+  assert.ok(Math.abs(micronSpec.wavelengthA - 12157.5) < 0.1);
+  assert.ok(
+    Math.abs(umSpec.ewMilliA - angSpec.ewMilliA) / angSpec.ewMilliA < 1e-3,
+    `um EW ${umSpec.ewMilliA} vs A EW ${angSpec.ewMilliA}`,
+  );
 });
