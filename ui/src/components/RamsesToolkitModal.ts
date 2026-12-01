@@ -1,0 +1,1352 @@
+import { API_BASE } from '../api/client';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { escapeHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
+
+export type RamsesPresetId =
+  | 'cosmo_zoom_cgm'
+  | 'isolated_disk_ism'
+  | 'gmc_turbulent_collapse'
+  | 'highz_rt_reionization'
+  | 'cluster_icm_mhd';
+
+export type RamsesPlotTab = 'octree' | 'jeans' | 'mach';
+export type RamsesExportTab = 'nml' | 'pymses' | 'bibtex';
+
+export interface RamsesOctreeLevel {
+  level: number;
+  dx_pc: number;
+  dx_kpc: number;
+  cell_count: number;
+  oct_count: number;
+  volume_fraction: number;
+  mass_fraction: number;
+  memory_mb: number;
+  cfl_dt_kyr: number;
+  subcycle_factor: number;
+}
+
+export interface RamsesJeansPoint {
+  log10_nh: number;
+  t_eq_k: number;
+  t_poly_k: number;
+  t_eff_k: number;
+  t_truelove_k: number;
+  p_eff_k_cm3: number;
+  lambda_j_pc: number;
+  n_jeans: number;
+  truelove_safe: boolean;
+}
+
+export interface RamsesMachPdfPoint {
+  s: number;
+  log10_rho_ratio: number;
+  p_vol: number;
+  p_mass: number;
+  above_crit: boolean;
+}
+
+export interface RamsesSummary {
+  box_len_phys_kpc: number;
+  dx_min_pc: number;
+  dx_max_kpc: number;
+  dynamic_range: number;
+  total_cells: number;
+  total_octs: number;
+  total_memory_gb: number;
+  peak_level: number;
+  min_jeans_cells: number;
+  truelove_satisfied: boolean;
+  jeans_mass_at_nstar_msun: number;
+  sigma_s: number;
+  s_crit: number;
+  dense_mass_fraction: number;
+  eps_ff_eff: number;
+  freefall_time_nstar_myr: number;
+  depletion_time_myr: number;
+  rt_suppression_factor: number;
+  mhd_variance_factor: number;
+}
+
+export interface RamsesToolkitResponse {
+  preset_id: string | null;
+  preset_label: string;
+  run_name: string;
+  cosmo_enabled: boolean;
+  levelmin: number;
+  levelmax: number;
+  rt_enabled: boolean;
+  mhd_enabled: boolean;
+  summary: RamsesSummary;
+  octree_levels: RamsesOctreeLevel[];
+  jeans_curve: RamsesJeansPoint[];
+  mach_pdf: RamsesMachPdfPoint[];
+  ramses_nml: string;
+  pymses_script: string;
+  bibtex: string;
+}
+
+export interface RamsesBridgeStatus {
+  toolkit: string;
+  native_engine: string;
+  native_available: boolean;
+  external_engine: string;
+  external_available: boolean;
+  ramses_available: boolean;
+  ramses_version: string | null;
+  pymses_available: boolean;
+  pymses_version: string | null;
+  yt_available: boolean;
+  yt_version: string | null;
+  default_engine: string;
+  export_format: string;
+  message: string;
+}
+
+export interface RamsesParams {
+  preset: RamsesPresetId | null;
+  runName: string;
+  cosmoEnabled: boolean;
+  boxLenMpcH: number;
+  redshift: number;
+  levelmin: number;
+  levelmax: number;
+  mRefine: number;
+  jeansNcells: number;
+  tFloorK: number;
+  gammaPoly: number;
+  nStarCm3: number;
+  machNumber: number;
+  virialAlpha: number;
+  bTurb: number;
+  plasmaBeta: number;
+  epsStarBase: number;
+  rtEnabled: boolean;
+  mhdEnabled: boolean;
+}
+
+export interface RamsesToolkitModalOptions {
+  onNotify?: (message: string, sub?: string) => void;
+  onClose?: () => void;
+}
+
+export interface RamsesOpenOptions {
+  popout?: boolean;
+  presetId?: string | null;
+}
+
+export const RAMSES_PRESET_DEFAULTS: Record<RamsesPresetId, RamsesParams> = {
+  cosmo_zoom_cgm: {
+    preset: 'cosmo_zoom_cgm',
+    runName: 'cosmo_zoom_cgm',
+    cosmoEnabled: true,
+    boxLenMpcH: 25.0,
+    redshift: 2.0,
+    levelmin: 8,
+    levelmax: 18,
+    mRefine: 8.0,
+    jeansNcells: 4,
+    tFloorK: 100.0,
+    gammaPoly: 2.0,
+    nStarCm3: 10.0,
+    machNumber: 6.5,
+    virialAlpha: 1.6,
+    bTurb: 0.4,
+    plasmaBeta: 10.0,
+    epsStarBase: 0.02,
+    rtEnabled: true,
+    mhdEnabled: true,
+  },
+  isolated_disk_ism: {
+    preset: 'isolated_disk_ism',
+    runName: 'isolated_disk_ism',
+    cosmoEnabled: false,
+    boxLenMpcH: 0.06,
+    redshift: 0.0,
+    levelmin: 7,
+    levelmax: 15,
+    mRefine: 8.0,
+    jeansNcells: 8,
+    tFloorK: 50.0,
+    gammaPoly: 2.0,
+    nStarCm3: 50.0,
+    machNumber: 10.0,
+    virialAlpha: 1.3,
+    bTurb: 0.45,
+    plasmaBeta: 4.0,
+    epsStarBase: 0.02,
+    rtEnabled: true,
+    mhdEnabled: true,
+  },
+  gmc_turbulent_collapse: {
+    preset: 'gmc_turbulent_collapse',
+    runName: 'gmc_turbulent_collapse',
+    cosmoEnabled: false,
+    boxLenMpcH: 0.0001,
+    redshift: 0.0,
+    levelmin: 6,
+    levelmax: 14,
+    mRefine: 4.0,
+    jeansNcells: 16,
+    tFloorK: 10.0,
+    gammaPoly: 1.333,
+    nStarCm3: 1000.0,
+    machNumber: 12.0,
+    virialAlpha: 1.1,
+    bTurb: 0.5,
+    plasmaBeta: 1.5,
+    epsStarBase: 0.05,
+    rtEnabled: false,
+    mhdEnabled: true,
+  },
+  highz_rt_reionization: {
+    preset: 'highz_rt_reionization',
+    runName: 'highz_rt_reionization',
+    cosmoEnabled: true,
+    boxLenMpcH: 10.0,
+    redshift: 7.0,
+    levelmin: 8,
+    levelmax: 16,
+    mRefine: 8.0,
+    jeansNcells: 4,
+    tFloorK: 200.0,
+    gammaPoly: 2.0,
+    nStarCm3: 5.0,
+    machNumber: 8.0,
+    virialAlpha: 2.0,
+    bTurb: 0.4,
+    plasmaBeta: 20.0,
+    epsStarBase: 0.01,
+    rtEnabled: true,
+    mhdEnabled: false,
+  },
+  cluster_icm_mhd: {
+    preset: 'cluster_icm_mhd',
+    runName: 'cluster_icm_mhd',
+    cosmoEnabled: true,
+    boxLenMpcH: 50.0,
+    redshift: 0.1,
+    levelmin: 7,
+    levelmax: 15,
+    mRefine: 8.0,
+    jeansNcells: 4,
+    tFloorK: 10000.0,
+    gammaPoly: 1.667,
+    nStarCm3: 0.1,
+    machNumber: 1.8,
+    virialAlpha: 3.5,
+    bTurb: 0.35,
+    plasmaBeta: 80.0,
+    epsStarBase: 0.01,
+    rtEnabled: false,
+    mhdEnabled: true,
+  },
+};
+
+export function resolveRamsesPresetId(raw: string | null | undefined): RamsesPresetId | null {
+  if (!raw) return null;
+  const key = raw.trim().toLowerCase();
+  if (key in RAMSES_PRESET_DEFAULTS) {
+    return key as RamsesPresetId;
+  }
+  if (key === 'cosmo_zoom' || key === 'cgm_zoom' || key === 'zoom') return 'cosmo_zoom_cgm';
+  if (key === 'disk_ism' || key === 'isolated_disk' || key === 'disk') return 'isolated_disk_ism';
+  if (key === 'gmc' || key === 'turbulent_gmc') return 'gmc_turbulent_collapse';
+  if (key === 'reionization' || key === 'ramses_rt' || key === 'rt') return 'highz_rt_reionization';
+  if (key === 'cluster' || key === 'icm_mhd' || key === 'icm') return 'cluster_icm_mhd';
+  return null;
+}
+
+export function fmtFinite(value: number, digits = 2, fallback = '--'): string {
+  if (!Number.isFinite(value)) return fallback;
+  return value.toFixed(digits);
+}
+
+export function fmtResolutionPc(dxPc: number): string {
+  if (!Number.isFinite(dxPc) || dxPc <= 0) return '--';
+  if (dxPc >= 1000) return `${(dxPc / 1000).toFixed(2)} kpc`;
+  if (dxPc >= 1) return `${dxPc.toFixed(2)} pc`;
+  return `${(dxPc * 1000).toFixed(1)} mpc`;
+}
+
+export function fmtSciHtml(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0';
+  const exp = Math.floor(Math.log10(value));
+  const mant = value / 10 ** exp;
+  return `${mant.toFixed(2)} × 10<sup>${exp}</sup>`;
+}
+
+export function fmtMemoryGb(gb: number): string {
+  if (!Number.isFinite(gb) || gb < 0) return '--';
+  if (gb >= 1024) return `${(gb / 1024).toFixed(2)} TB`;
+  if (gb >= 1) return `${gb.toFixed(2)} GB`;
+  return `${(gb * 1024).toFixed(1)} MB`;
+}
+
+const STYLE_ID = 'cgs-ramses-toolkit-styles';
+
+function ensureStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = STYLE_ID;
+  style.textContent = `
+    .ramses-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 9400;
+      background: rgba(6, 10, 18, 0.78);
+      backdrop-filter: blur(8px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .ramses-backdrop[hidden] { display: none; }
+    .ramses-dialog {
+      width: min(1240px, 96vw);
+      height: min(860px, 92vh);
+      background: #0d1320;
+      color: #e6edf7;
+      border: 1px solid rgba(120, 165, 225, 0.25);
+      border-radius: 14px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    }
+    .ramses-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 18px;
+      border-bottom: 1px solid rgba(120, 165, 225, 0.18);
+      background: rgba(15, 23, 38, 0.9);
+    }
+    .ramses-title-wrap { display: flex; flex-direction: column; gap: 2px; }
+    .ramses-title { margin: 0; font-size: 16px; font-weight: 600; color: #f4f8ff; }
+    .ramses-sub { margin: 0; font-size: 12px; color: #9ab0cc; }
+    .ramses-header-actions { display: flex; align-items: center; gap: 10px; }
+    .ramses-status-pill {
+      font-size: 11px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: #bae6fd;
+    }
+    .ramses-close {
+      background: transparent;
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      color: #e2e8f0;
+      border-radius: 8px;
+      width: 32px;
+      height: 32px;
+      font-size: 18px;
+      cursor: pointer;
+    }
+    .ramses-close:hover, .ramses-close:focus-visible {
+      background: rgba(148, 163, 184, 0.2);
+      outline: 2px solid #38bdf8;
+      outline-offset: 2px;
+    }
+    .ramses-body {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 310px 1fr;
+      overflow: hidden;
+    }
+    .ramses-controls {
+      padding: 14px 16px;
+      border-right: 1px solid rgba(120, 165, 225, 0.16);
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      background: rgba(11, 17, 29, 0.72);
+    }
+    .ramses-field { display: flex; flex-direction: column; gap: 4px; }
+    .ramses-field label { font-size: 12px; color: #cbd5e1; font-weight: 500; }
+    .ramses-field select, .ramses-field input[type="text"] {
+      background: #131d31;
+      color: #f1f5f9;
+      border: 1px solid rgba(120, 165, 225, 0.28);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 12px;
+    }
+    .ramses-slider { display: flex; flex-direction: column; gap: 3px; }
+    .ramses-slider-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: #cbd5e1;
+    }
+    .ramses-slider-head span { font-family: var(--font-mono, monospace); color: #7dd3fc; }
+    .ramses-slider input[type="range"] { width: 100%; accent-color: #38bdf8; }
+    .ramses-toggles { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: #dbeafe; }
+    .ramses-toggles label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+    .ramses-stage {
+      padding: 14px 18px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+    }
+    .ramses-kpi-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .ramses-kpi {
+      background: rgba(18, 28, 46, 0.85);
+      border: 1px solid rgba(120, 165, 225, 0.18);
+      border-radius: 10px;
+      padding: 9px 11px;
+    }
+    .ramses-kpi-label { font-size: 11px; color: #94a3b8; }
+    .ramses-kpi-val { font-size: 15px; font-weight: 600; color: #f8fafc; margin-top: 2px; }
+    .ramses-kpi-sub { font-size: 11px; color: #7dd3fc; margin-top: 2px; }
+    .ramses-tabs {
+      display: flex;
+      gap: 6px;
+      border-bottom: 1px solid rgba(120, 165, 225, 0.16);
+      padding-bottom: 6px;
+    }
+    .ramses-tab {
+      background: transparent;
+      border: 1px solid transparent;
+      color: #94a3b8;
+      padding: 6px 12px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .ramses-tab.active {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: rgba(56, 189, 248, 0.4);
+      color: #e0f2fe;
+    }
+    .ramses-tab:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+    .ramses-plot-wrap {
+      background: #0a101b;
+      border: 1px solid rgba(120, 165, 225, 0.18);
+      border-radius: 10px;
+      padding: 8px;
+      height: 290px;
+      position: relative;
+    }
+    .ramses-canvas { width: 100%; height: 100%; display: block; }
+    .ramses-lower {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      min-height: 210px;
+    }
+    .ramses-panel {
+      background: rgba(15, 23, 38, 0.85);
+      border: 1px solid rgba(120, 165, 225, 0.16);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-width: 0;
+    }
+    .ramses-panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .ramses-panel h3 { margin: 0; font-size: 13px; color: #e2e8f0; }
+    .ramses-table-wrap { max-height: 190px; overflow: auto; }
+    .ramses-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+    .ramses-table th, .ramses-table td {
+      padding: 4px 6px;
+      text-align: right;
+      border-bottom: 1px solid rgba(120, 165, 225, 0.12);
+    }
+    .ramses-table th:first-child, .ramses-table td:first-child { text-align: left; }
+    .ramses-code {
+      margin: 0;
+      padding: 8px;
+      background: #080d16;
+      border: 1px solid rgba(120, 165, 225, 0.16);
+      border-radius: 6px;
+      font-family: var(--font-mono, monospace);
+      font-size: 11px;
+      color: #cbd5e1;
+      max-height: 165px;
+      overflow: auto;
+      white-space: pre;
+    }
+    .ramses-btn {
+      background: rgba(56, 189, 248, 0.16);
+      border: 1px solid rgba(56, 189, 248, 0.4);
+      color: #e0f2fe;
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .ramses-btn:hover, .ramses-btn:focus-visible {
+      background: rgba(56, 189, 248, 0.28);
+      outline: 2px solid #38bdf8;
+      outline-offset: 2px;
+    }
+    @media (max-width: 960px) {
+      .ramses-body { grid-template-columns: 1fr; }
+      .ramses-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .ramses-lower { grid-template-columns: 1fr; }
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+export class RamsesToolkitModal {
+  readonly el: HTMLElement;
+  private readonly opts: RamsesToolkitModalOptions;
+  private root: HTMLDivElement | null = null;
+  private isOpenFlag = false;
+  private params: RamsesParams = { ...RAMSES_PRESET_DEFAULTS.cosmo_zoom_cgm };
+  private activePlotTab: RamsesPlotTab = 'octree';
+  private activeExportTab: RamsesExportTab = 'nml';
+  private lastResponse: RamsesToolkitResponse | null = null;
+  private runAbort: AbortController | null = null;
+  private statusAbort: AbortController | null = null;
+  private runGen = 0;
+  private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private previousFocus: HTMLElement | null = null;
+  private unbindPlotTabs: (() => void) | null = null;
+  private unbindExportTabs: (() => void) | null = null;
+  private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
+  private resizeHandler: (() => void) | null = null;
+
+  constructor(opts: RamsesToolkitModalOptions = {}) {
+    this.opts = opts;
+    this.el = document.createElement('div');
+    this.el.className = 'ramses-backdrop';
+    this.el.hidden = true;
+  }
+
+  public isOpen(): boolean {
+    return this.isOpenFlag;
+  }
+
+  public open(openOpts?: RamsesOpenOptions): void {
+    ensureStyles();
+    if (!this.root) {
+      this.mount();
+    }
+    if (!this.root) return;
+
+    const deepPreset = resolveRamsesPresetId(openOpts?.presetId);
+    if (deepPreset) {
+      this.params = { ...RAMSES_PRESET_DEFAULTS[deepPreset] };
+    }
+
+    this.previousFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    this.isOpenFlag = true;
+    this.root.hidden = false;
+    this.syncControlsFromParams();
+    this.bindGlobalListeners();
+    uisfx.play('popover-open');
+
+    const closeBtn = this.root.querySelector<HTMLButtonElement>('[data-action="close"]');
+    closeBtn?.focus();
+
+    void this.fetchStatus();
+    void this.runSimulation();
+  }
+
+  public close(): void {
+    if (!this.isOpenFlag) return;
+    this.isOpenFlag = false;
+    this.clearTimersAndRequests();
+    this.unbindGlobalListeners();
+    if (this.root) {
+      this.root.hidden = true;
+    }
+    if (this.previousFocus && document.contains(this.previousFocus)) {
+      this.previousFocus.focus();
+    }
+    this.previousFocus = null;
+    uisfx.play('popover-close');
+    this.opts.onClose?.();
+  }
+
+  public destroy(): void {
+    this.clearTimersAndRequests();
+    this.unbindGlobalListeners();
+    this.unbindPlotTabs?.();
+    this.unbindPlotTabs = null;
+    this.unbindExportTabs?.();
+    this.unbindExportTabs = null;
+    this.root?.remove();
+    this.root = null;
+    this.isOpenFlag = false;
+  }
+
+  private clearTimersAndRequests(): void {
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    this.runAbort?.abort();
+    this.runAbort = null;
+    this.statusAbort?.abort();
+    this.statusAbort = null;
+  }
+
+  private bindGlobalListeners(): void {
+    this.unbindGlobalListeners();
+    this.keydownHandler = (e: KeyboardEvent) => {
+      if (!this.isOpenFlag || !this.root) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        this.close();
+        return;
+      }
+      if (e.key === 'Tab') {
+        this.trapFocus(e);
+      }
+    };
+    this.resizeHandler = () => {
+      if (this.isOpenFlag && this.lastResponse) {
+        this.drawPlot();
+      }
+    };
+    window.addEventListener('keydown', this.keydownHandler);
+    window.addEventListener('resize', this.resizeHandler);
+  }
+
+  private unbindGlobalListeners(): void {
+    if (this.keydownHandler) {
+      window.removeEventListener('keydown', this.keydownHandler);
+      this.keydownHandler = null;
+    }
+    if (this.resizeHandler) {
+      window.removeEventListener('resize', this.resizeHandler);
+      this.resizeHandler = null;
+    }
+  }
+
+  private trapFocus(e: KeyboardEvent): void {
+    if (!this.root) return;
+    const dialog = this.root.querySelector<HTMLElement>('.ramses-dialog');
+    if (!dialog) return;
+    const focusables = Array.from(
+      dialog.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    ).filter((el) => el.offsetParent !== null);
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
+  private mount(): void {
+    const backdrop = this.el as HTMLDivElement;
+    backdrop.innerHTML = `
+      <div class="ramses-dialog" role="dialog" aria-modal="true" aria-label="RAMSES / Pymses AMR Octree Hydrodynamics Studio">
+        <header class="ramses-header">
+          <div class="ramses-title-wrap">
+            <h2 class="ramses-title">${iconSvg('sliders')} RAMSES / Pymses AMR Octree Studio</h2>
+            <p class="ramses-sub">Adaptive octree refinement, Truelove Jeans floor, and RT/MHD turbulent star formation (Teyssier 2002)</p>
+          </div>
+          <div class="ramses-header-actions">
+            <span class="ramses-status-pill" data-role="bridge-status" aria-live="polite">Checking local bridge...</span>
+            <button type="button" class="ramses-close" data-action="close" aria-label="Close RAMSES Studio">&times;</button>
+          </div>
+        </header>
+
+        <div class="ramses-body">
+          <aside class="ramses-controls" aria-label="AMR Simulation Parameters">
+            <div class="ramses-field">
+              <label for="ramses-preset">Simulation Preset</label>
+              <select id="ramses-preset" data-param="preset">
+                <option value="cosmo_zoom_cgm">Cosmological Zoom-In CGM (z = 2.0)</option>
+                <option value="isolated_disk_ism">Isolated Disk Galaxy ISM (z = 0.0)</option>
+                <option value="gmc_turbulent_collapse">Turbulent GMC Collapse (100 pc)</option>
+                <option value="highz_rt_reionization">High-z RAMSES-RT Reionization (z = 7.0)</option>
+                <option value="cluster_icm_mhd">Galaxy Cluster ICM MHD (z = 0.1)</option>
+                <option value="custom">Custom Parameters</option>
+              </select>
+            </div>
+
+            <div class="ramses-field">
+              <label for="ramses-run-name">Run Identifier</label>
+              <input id="ramses-run-name" type="text" data-param="runName" value="cosmo_zoom_cgm" maxlength="48" />
+            </div>
+
+            <div class="ramses-slider">
+              <div class="ramses-slider-head">
+                <label for="ramses-lmin">Coarse Level (levelmin)</label>
+                <span data-val="levelmin">8</span>
+              </div>
+              <input id="ramses-lmin" type="range" min="4" max="12" step="1" value="8" data-param="levelmin" />
+            </div>
+
+            <div class="ramses-slider">
+              <div class="ramses-slider-head">
+                <label for="ramses-lmax">Finest Level (levelmax)</label>
+                <span data-val="levelmax">18</span>
+              </div>
+              <input id="ramses-lmax" type="range" min="6" max="24" step="1" value="18" data-param="levelmax" />
+            </div>
+
+            <div class="ramses-slider">
+              <div class="ramses-slider-head">
+                <label for="ramses-jeans">Truelove Jeans Cells</label>
+                <span data-val="jeansNcells">4</span>
+              </div>
+              <input id="ramses-jeans" type="range" min="1" max="32" step="1" value="4" data-param="jeansNcells" />
+            </div>
+
+            <div class="ramses-slider">
+              <div class="ramses-slider-head">
+                <label for="ramses-tfloor">Polytropic Floor T<sub>floor</sub> (K)</label>
+                <span data-val="tFloorK">100</span>
+              </div>
+              <input id="ramses-tfloor" type="range" min="10" max="10000" step="10" value="100" data-param="tFloorK" />
+            </div>
+
+            <div class="ramses-slider">
+              <div class="ramses-slider-head">
+                <label for="ramses-gpoly">Polytropic Index &gamma;<sub>poly</sub></label>
+                <span data-val="gammaPoly">2.00</span>
+              </div>
+              <input id="ramses-gpoly" type="range" min="1.0" max="2.5" step="0.05" value="2.0" data-param="gammaPoly" />
+            </div>
+
+            <div class="ramses-slider">
+              <div class="ramses-slider-head">
+                <label for="ramses-mach">Turbulent Mach Number</label>
+                <span data-val="machNumber">6.5</span>
+              </div>
+              <input id="ramses-mach" type="range" min="0.5" max="25.0" step="0.5" value="6.5" data-param="machNumber" />
+            </div>
+
+            <div class="ramses-slider">
+              <div class="ramses-slider-head">
+                <label for="ramses-alpha">Virial Parameter &alpha;<sub>vir</sub></label>
+                <span data-val="virialAlpha">1.60</span>
+              </div>
+              <input id="ramses-alpha" type="range" min="0.3" max="10.0" step="0.1" value="1.6" data-param="virialAlpha" />
+            </div>
+
+            <div class="ramses-slider">
+              <div class="ramses-slider-head">
+                <label for="ramses-beta">Plasma &beta; (MHD)</label>
+                <span data-val="plasmaBeta">10.0</span>
+              </div>
+              <input id="ramses-beta" type="range" min="0.2" max="100.0" step="0.2" value="10.0" data-param="plasmaBeta" />
+            </div>
+
+            <div class="ramses-toggles" aria-label="Physics Modules">
+              <label><input type="checkbox" data-param="cosmoEnabled" checked /> Cosmo</label>
+              <label><input type="checkbox" data-param="rtEnabled" checked /> RAMSES-RT</label>
+              <label><input type="checkbox" data-param="mhdEnabled" checked /> CT-MHD</label>
+            </div>
+          </aside>
+
+          <main class="ramses-stage">
+            <div class="ramses-kpi-strip" data-role="kpi"></div>
+
+            <div class="ramses-tabs" role="tablist" aria-label="Diagnostic Plot Views" data-tablist="plot">
+              <button type="button" class="ramses-tab active" role="tab" aria-selected="true" tabindex="0" data-plot-tab="octree">Octree Hierarchy</button>
+              <button type="button" class="ramses-tab" role="tab" aria-selected="false" tabindex="-1" data-plot-tab="jeans">Truelove Jeans Floor</button>
+              <button type="button" class="ramses-tab" role="tab" aria-selected="false" tabindex="-1" data-plot-tab="mach">Turbulent Mach PDF</button>
+            </div>
+
+            <div class="ramses-plot-wrap">
+              <canvas class="ramses-canvas" aria-label="RAMSES AMR Diagnostic Plot"></canvas>
+            </div>
+
+            <div class="ramses-lower">
+              <section class="ramses-panel">
+                <div class="ramses-panel-head">
+                  <h3>AMR Octree Level Breakdown</h3>
+                </div>
+                <div class="ramses-table-wrap">
+                  <table class="ramses-table">
+                    <thead>
+                      <tr>
+                        <th>Level</th>
+                        <th>dx</th>
+                        <th>Cells</th>
+                        <th>Vol %</th>
+                        <th>Mass %</th>
+                        <th>CFL dt (kyr)</th>
+                      </tr>
+                    </thead>
+                    <tbody data-role="octree-table"></tbody>
+                  </table>
+                </div>
+              </section>
+
+              <section class="ramses-panel">
+                <div class="ramses-panel-head">
+                  <div class="ramses-tabs" role="tablist" aria-label="Export Artifacts" data-tablist="export" style="border:none;padding:0">
+                    <button type="button" class="ramses-tab active" role="tab" aria-selected="true" tabindex="0" data-export-tab="nml">ramses.nml</button>
+                    <button type="button" class="ramses-tab" role="tab" aria-selected="false" tabindex="-1" data-export-tab="pymses">run_pymses.py</button>
+                    <button type="button" class="ramses-tab" role="tab" aria-selected="false" tabindex="-1" data-export-tab="bibtex">BibTeX</button>
+                  </div>
+                  <button type="button" class="ramses-btn" data-action="copy-export">Copy</button>
+                </div>
+                <pre class="ramses-code" data-role="export-code"></pre>
+              </section>
+            </div>
+          </main>
+        </div>
+      </div>
+    `;
+
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) this.close();
+    });
+    backdrop.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    backdrop.querySelector('[data-action="copy-export"]')?.addEventListener('click', () => {
+      void this.copyCurrentExport();
+    });
+
+    // Preset selector
+    const presetSel = backdrop.querySelector<HTMLSelectElement>('[data-param="preset"]');
+    presetSel?.addEventListener('change', () => {
+      const id = resolveRamsesPresetId(presetSel.value);
+      if (id) {
+        this.params = { ...RAMSES_PRESET_DEFAULTS[id] };
+        this.syncControlsFromParams();
+        void this.runSimulation();
+      } else {
+        this.params.preset = null;
+      }
+    });
+
+    // Run name input
+    const runNameEl = backdrop.querySelector<HTMLInputElement>('[data-param="runName"]');
+    runNameEl?.addEventListener('input', () => {
+      this.params.runName = runNameEl.value;
+      this.params.preset = null;
+      this.syncPresetDropdown();
+      this.scheduleRun();
+    });
+
+    // Range sliders (debounced, clearing preset to null on manual edit)
+    const sliderKeys: (keyof RamsesParams)[] = [
+      'levelmin',
+      'levelmax',
+      'jeansNcells',
+      'tFloorK',
+      'gammaPoly',
+      'machNumber',
+      'virialAlpha',
+      'plasmaBeta',
+    ];
+    for (const key of sliderKeys) {
+      const input = backdrop.querySelector<HTMLInputElement>(`input[data-param="${key}"]`);
+      input?.addEventListener('input', () => {
+        const val = Number(input.value);
+        if (!Number.isFinite(val)) return;
+        (this.params as unknown as Record<string, unknown>)[key] = val;
+        if (key === 'levelmin' && this.params.levelmax <= this.params.levelmin) {
+          this.params.levelmax = Math.min(24, this.params.levelmin + 1);
+        }
+        if (key === 'levelmax' && this.params.levelmin >= this.params.levelmax) {
+          this.params.levelmin = Math.max(4, this.params.levelmax - 1);
+        }
+        this.params.preset = null;
+        this.syncControlsFromParams();
+        this.scheduleRun();
+      });
+    }
+
+    // Physics toggles
+    for (const key of ['cosmoEnabled', 'rtEnabled', 'mhdEnabled'] as const) {
+      const cb = backdrop.querySelector<HTMLInputElement>(`input[data-param="${key}"]`);
+      cb?.addEventListener('change', () => {
+        this.params[key] = cb.checked;
+        this.params.preset = null;
+        this.syncPresetDropdown();
+        this.scheduleRun();
+      });
+    }
+
+    // Plot tablist with WCAG 2.2 AA roving tabindex
+    const plotTablist = backdrop.querySelector<HTMLElement>('[data-tablist="plot"]');
+    if (plotTablist) {
+      this.unbindPlotTabs = bindRovingTablist(plotTablist);
+      const plotTabs = Array.from(plotTablist.querySelectorAll<HTMLButtonElement>('[data-plot-tab]'));
+      for (const tab of plotTabs) {
+        tab.addEventListener('click', () => {
+          const next = tab.dataset.plotTab as RamsesPlotTab;
+          if (!next) return;
+          this.activePlotTab = next;
+          syncRovingTablistState(plotTabs, (t) => t.dataset.plotTab === next);
+          this.drawPlot();
+        });
+      }
+    }
+
+    // Export tablist with WCAG 2.2 AA roving tabindex
+    const exportTablist = backdrop.querySelector<HTMLElement>('[data-tablist="export"]');
+    if (exportTablist) {
+      this.unbindExportTabs = bindRovingTablist(exportTablist);
+      const exportTabs = Array.from(
+        exportTablist.querySelectorAll<HTMLButtonElement>('[data-export-tab]'),
+      );
+      for (const tab of exportTabs) {
+        tab.addEventListener('click', () => {
+          const next = tab.dataset.exportTab as RamsesExportTab;
+          if (!next) return;
+          this.activeExportTab = next;
+          syncRovingTablistState(exportTabs, (t) => t.dataset.exportTab === next);
+          this.renderExportCode();
+        });
+      }
+    }
+
+    document.body.appendChild(backdrop);
+    this.root = backdrop;
+  }
+
+  private syncPresetDropdown(): void {
+    if (!this.root) return;
+    const sel = this.root.querySelector<HTMLSelectElement>('[data-param="preset"]');
+    if (sel) {
+      sel.value = this.params.preset ?? 'custom';
+    }
+  }
+
+  private syncControlsFromParams(): void {
+    if (!this.root) return;
+    this.syncPresetDropdown();
+
+    const runNameEl = this.root.querySelector<HTMLInputElement>('[data-param="runName"]');
+    if (runNameEl && runNameEl.value !== this.params.runName) {
+      runNameEl.value = this.params.runName;
+    }
+
+    const numBindings: [keyof RamsesParams, string][] = [
+      ['levelmin', String(Math.round(this.params.levelmin))],
+      ['levelmax', String(Math.round(this.params.levelmax))],
+      ['jeansNcells', String(Math.round(this.params.jeansNcells))],
+      ['tFloorK', fmtFinite(this.params.tFloorK, 0)],
+      ['gammaPoly', fmtFinite(this.params.gammaPoly, 2)],
+      ['machNumber', fmtFinite(this.params.machNumber, 1)],
+      ['virialAlpha', fmtFinite(this.params.virialAlpha, 2)],
+      ['plasmaBeta', fmtFinite(this.params.plasmaBeta, 1)],
+    ];
+    for (const [key, label] of numBindings) {
+      const input = this.root.querySelector<HTMLInputElement>(`input[data-param="${key}"]`);
+      if (input) input.value = String(this.params[key]);
+      const span = this.root.querySelector<HTMLElement>(`[data-val="${key}"]`);
+      if (span) span.textContent = label;
+    }
+
+    const cosmoCb = this.root.querySelector<HTMLInputElement>('input[data-param="cosmoEnabled"]');
+    if (cosmoCb) cosmoCb.checked = this.params.cosmoEnabled;
+    const rtCb = this.root.querySelector<HTMLInputElement>('input[data-param="rtEnabled"]');
+    if (rtCb) rtCb.checked = this.params.rtEnabled;
+    const mhdCb = this.root.querySelector<HTMLInputElement>('input[data-param="mhdEnabled"]');
+    if (mhdCb) mhdCb.checked = this.params.mhdEnabled;
+  }
+
+  private scheduleRun(): void {
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer);
+    }
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = null;
+      void this.runSimulation();
+    }, 140);
+  }
+
+  private async fetchStatus(): Promise<void> {
+    this.statusAbort?.abort();
+    const ctrl = new AbortController();
+    this.statusAbort = ctrl;
+    try {
+      const res = await fetch(`${API_BASE}/api/toolkits/ramses/status`, { signal: ctrl.signal });
+      if (!res.ok) return;
+      const data = (await res.json()) as RamsesBridgeStatus;
+      if (ctrl.signal.aborted) return;
+      const pill = this.root?.querySelector<HTMLElement>('[data-role="bridge-status"]');
+      if (pill) {
+        const parts: string[] = ['Native Rust AMR'];
+        if (data.ramses_available) parts.push(`RAMSES ${data.ramses_version ?? ''}`.trim());
+        if (data.pymses_available) parts.push(`Pymses ${data.pymses_version ?? ''}`.trim());
+        if (data.yt_available) parts.push(`yt ${data.yt_version ?? ''}`.trim());
+        pill.textContent = parts.join(' | ');
+        pill.title = data.message;
+      }
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return;
+    }
+  }
+
+  private async runSimulation(): Promise<void> {
+    this.runAbort?.abort();
+    const ctrl = new AbortController();
+    this.runAbort = ctrl;
+    const gen = ++this.runGen;
+
+    const payload = {
+      preset: this.params.preset,
+      run_name: this.params.runName,
+      cosmo_enabled: this.params.cosmoEnabled,
+      box_len_mpc_h: this.params.boxLenMpcH,
+      redshift: this.params.redshift,
+      levelmin: Math.round(this.params.levelmin),
+      levelmax: Math.round(this.params.levelmax),
+      m_refine: this.params.mRefine,
+      jeans_ncells: Math.round(this.params.jeansNcells),
+      t_floor_k: this.params.tFloorK,
+      gamma_poly: this.params.gammaPoly,
+      n_star_cm3: this.params.nStarCm3,
+      mach_number: this.params.machNumber,
+      virial_alpha: this.params.virialAlpha,
+      b_turb: this.params.bTurb,
+      plasma_beta: this.params.plasmaBeta,
+      eps_star_base: this.params.epsStarBase,
+      rt_enabled: this.params.rtEnabled,
+      mhd_enabled: this.params.mhdEnabled,
+    };
+
+    try {
+      const res = await fetch(`${API_BASE}/api/toolkits/ramses/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as RamsesToolkitResponse;
+      if (ctrl.signal.aborted || gen !== this.runGen) return;
+      this.lastResponse = data;
+      this.renderAll();
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return;
+    }
+  }
+
+  private renderAll(): void {
+    this.renderKpis();
+    this.renderOctreeTable();
+    this.renderExportCode();
+    this.drawPlot();
+  }
+
+  private renderKpis(): void {
+    if (!this.root || !this.lastResponse) return;
+    const el = this.root.querySelector<HTMLElement>('[data-role="kpi"]');
+    if (!el) return;
+    const s = this.lastResponse.summary;
+    const trueloveLabel = s.truelove_satisfied ? 'Truelove PASS' : 'Under-resolved';
+    el.innerHTML = `
+      <div class="ramses-kpi">
+        <div class="ramses-kpi-label">Finest Resolution dx<sub>min</sub></div>
+        <div class="ramses-kpi-val">${escapeHtml(fmtResolutionPc(s.dx_min_pc))}</div>
+        <div class="ramses-kpi-sub">Range 2<sup>${this.lastResponse.levelmax - this.lastResponse.levelmin}</sup> (L${this.lastResponse.levelmin} to L${this.lastResponse.levelmax})</div>
+      </div>
+      <div class="ramses-kpi">
+        <div class="ramses-kpi-label">Truelove Jeans Min N<sub>J</sub></div>
+        <div class="ramses-kpi-val">${escapeHtml(fmtFinite(s.min_jeans_cells, 2))} cells</div>
+        <div class="ramses-kpi-sub">${escapeHtml(trueloveLabel)} (M<sub>J</sub> = ${fmtSciHtml(s.jeans_mass_at_nstar_msun)} M<sub>☉</sub>)</div>
+      </div>
+      <div class="ramses-kpi">
+        <div class="ramses-kpi-label">Turbulent SFE &varepsilon;<sub>ff</sub></div>
+        <div class="ramses-kpi-val">${escapeHtml(fmtFinite(s.eps_ff_eff * 100, 2))}%</div>
+        <div class="ramses-kpi-sub">&sigma;<sub>s</sub> = ${escapeHtml(fmtFinite(s.sigma_s, 2))}, t<sub>dep</sub> = ${escapeHtml(fmtFinite(s.depletion_time_myr, 1))} Myr</div>
+      </div>
+      <div class="ramses-kpi">
+        <div class="ramses-kpi-label">AMR Memory Footprint</div>
+        <div class="ramses-kpi-val">${escapeHtml(fmtMemoryGb(s.total_memory_gb))}</div>
+        <div class="ramses-kpi-sub">${fmtSciHtml(s.total_octs)} octs (peak L${s.peak_level})</div>
+      </div>
+    `;
+  }
+
+  private renderOctreeTable(): void {
+    if (!this.root || !this.lastResponse) return;
+    const tbody = this.root.querySelector<HTMLElement>('[data-role="octree-table"]');
+    if (!tbody) return;
+    tbody.innerHTML = this.lastResponse.octree_levels
+      .map(
+        (lvl) => `
+        <tr>
+          <td>L${lvl.level}</td>
+          <td>${escapeHtml(fmtResolutionPc(lvl.dx_pc))}</td>
+          <td>${fmtSciHtml(lvl.cell_count)}</td>
+          <td>${escapeHtml(fmtFinite(lvl.volume_fraction * 100, 2))}%</td>
+          <td>${escapeHtml(fmtFinite(lvl.mass_fraction * 100, 2))}%</td>
+          <td>${escapeHtml(fmtFinite(lvl.cfl_dt_kyr, 2))}</td>
+        </tr>`,
+      )
+      .join('');
+  }
+
+  private renderExportCode(): void {
+    if (!this.root || !this.lastResponse) return;
+    const pre = this.root.querySelector<HTMLElement>('[data-role="export-code"]');
+    if (!pre) return;
+    pre.textContent = this.getCurrentExportText();
+  }
+
+  private getCurrentExportText(): string {
+    if (!this.lastResponse) return '';
+    if (this.activeExportTab === 'nml') return this.lastResponse.ramses_nml;
+    if (this.activeExportTab === 'pymses') return this.lastResponse.pymses_script;
+    return this.lastResponse.bibtex;
+  }
+
+  private async copyCurrentExport(): Promise<void> {
+    const text = this.getCurrentExportText();
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      this.opts.onNotify?.('Copied RAMSES export', this.activeExportTab);
+    } catch {
+      this.opts.onNotify?.('Clipboard unavailable', 'Select and copy manually');
+    }
+  }
+
+  private drawPlot(): void {
+    if (!this.root || !this.lastResponse) return;
+    const canvas = this.root.querySelector<HTMLCanvasElement>('.ramses-canvas');
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(320, Math.floor(rect.width));
+    const h = Math.max(200, Math.floor(rect.height));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    ctx.fillStyle = '#0a101b';
+    ctx.fillRect(0, 0, w, h);
+
+    if (this.activePlotTab === 'octree') {
+      this.drawOctreeChart(ctx, w, h, this.lastResponse.octree_levels);
+    } else if (this.activePlotTab === 'jeans') {
+      this.drawJeansChart(ctx, w, h, this.lastResponse.jeans_curve);
+    } else {
+      this.drawMachPdfChart(ctx, w, h, this.lastResponse.mach_pdf, this.lastResponse.summary);
+    }
+  }
+
+  private drawOctreeChart(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    levels: RamsesOctreeLevel[],
+  ): void {
+    if (levels.length === 0) return;
+    const pad = { l: 56, r: 22, t: 24, b: 38 };
+    const pw = w - pad.l - pad.r;
+    const ph = h - pad.t - pad.b;
+
+    const maxLogCells = Math.max(...levels.map((l) => Math.log10(Math.max(1, l.cell_count))), 2);
+    const minLogCells = 0;
+
+    // Gridlines
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) {
+      const y = pad.t + (ph * i) / 4;
+      ctx.beginPath();
+      ctx.moveTo(pad.l, y);
+      ctx.lineTo(w - pad.r, y);
+      ctx.stroke();
+    }
+
+    // Bars for log10(cell_count)
+    const barW = Math.max(8, (pw / levels.length) * 0.56);
+    levels.forEach((lvl, idx) => {
+      const cx = pad.l + ((idx + 0.5) / levels.length) * pw;
+      const logN = Math.log10(Math.max(1, lvl.cell_count));
+      const barH = ((logN - minLogCells) / (maxLogCells - minLogCells)) * ph;
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.55)';
+      ctx.fillRect(cx - barW / 2, pad.t + ph - barH, barW, barH);
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '11px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`L${lvl.level}`, cx, h - pad.b + 15);
+    });
+
+    // Mass fraction overlay curve
+    const maxMass = Math.max(...levels.map((l) => l.mass_fraction), 0.05);
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    levels.forEach((lvl, idx) => {
+      const cx = pad.l + ((idx + 0.5) / levels.length) * pw;
+      const y = pad.t + ph - (lvl.mass_fraction / maxMass) * ph * 0.9;
+      if (idx === 0) ctx.moveTo(cx, y);
+      else ctx.lineTo(cx, y);
+    });
+    ctx.stroke();
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '11px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('Blue bars: log₁₀(AMR Cells) | Amber line: Mass Fraction fM(L)', pad.l, 15);
+  }
+
+  private drawJeansChart(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    curve: RamsesJeansPoint[],
+  ): void {
+    if (curve.length < 2) return;
+    const pad = { l: 56, r: 22, t: 24, b: 38 };
+    const pw = w - pad.l - pad.r;
+    const ph = h - pad.t - pad.b;
+
+    const xMin = -5;
+    const xMax = 5;
+    const yMin = 0.5;
+    const yMax = 7.0;
+    const mapX = (x: number) => pad.l + ((x - xMin) / (xMax - xMin)) * pw;
+    const mapY = (logT: number) =>
+      pad.t + ph - ((Math.min(yMax, Math.max(yMin, logT)) - yMin) / (yMax - yMin)) * ph;
+
+    // Truelove under-resolved shaded zone below T_truelove
+    ctx.fillStyle = 'rgba(239, 68, 68, 0.14)';
+    ctx.beginPath();
+    ctx.moveTo(mapX(curve[0].log10_nh), pad.t + ph);
+    for (const pt of curve) {
+      ctx.lineTo(mapX(pt.log10_nh), mapY(Math.log10(Math.max(1, pt.t_truelove_k))));
+    }
+    ctx.lineTo(mapX(curve[curve.length - 1].log10_nh), pad.t + ph);
+    ctx.closePath();
+    ctx.fill();
+
+    const drawSeries = (getter: (p: RamsesJeansPoint) => number, color: string, dash: number[] = []) => {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.setLineDash(dash);
+      ctx.beginPath();
+      curve.forEach((pt, idx) => {
+        const x = mapX(pt.log10_nh);
+        const y = mapY(Math.log10(Math.max(1, getter(pt))));
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.setLineDash([]);
+    };
+
+    drawSeries((p) => p.t_truelove_k, '#f87171', [5, 4]);
+    drawSeries((p) => p.t_poly_k, '#fbbf24', [3, 3]);
+    drawSeries((p) => p.t_eff_k, '#38bdf8');
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '11px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('log₁₀(nH / cm⁻³)', pad.l + pw / 2, h - 10);
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillText('Cyan: Effective T | Amber: Polytropic Floor | Red dashed: Truelove Limit', pad.l, 15);
+  }
+
+  private drawMachPdfChart(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    pdf: RamsesMachPdfPoint[],
+    summary: RamsesSummary,
+  ): void {
+    if (pdf.length < 2) return;
+    const pad = { l: 56, r: 22, t: 24, b: 38 };
+    const pw = w - pad.l - pad.r;
+    const ph = h - pad.t - pad.b;
+
+    const sMin = pdf[0].s;
+    const sMax = pdf[pdf.length - 1].s;
+    const pMax = Math.max(...pdf.map((p) => Math.max(p.p_vol, p.p_mass)), 0.05);
+    const mapX = (s: number) => pad.l + ((s - sMin) / Math.max(1e-6, sMax - sMin)) * pw;
+    const mapY = (p: number) => pad.t + ph - (p / pMax) * ph * 0.92;
+
+    // Shaded star-forming dense tail above s_crit
+    ctx.fillStyle = 'rgba(16, 185, 129, 0.22)';
+    ctx.beginPath();
+    let started = false;
+    for (const pt of pdf) {
+      if (!pt.above_crit) continue;
+      const x = mapX(pt.s);
+      if (!started) {
+        ctx.moveTo(x, pad.t + ph);
+        started = true;
+      }
+      ctx.lineTo(x, mapY(pt.p_mass));
+    }
+    if (started) {
+      ctx.lineTo(mapX(pdf[pdf.length - 1].s), pad.t + ph);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Volume PDF
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    pdf.forEach((pt, idx) => {
+      const x = mapX(pt.s);
+      const y = mapY(pt.p_vol);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    // Mass PDF
+    ctx.strokeStyle = '#34d399';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    pdf.forEach((pt, idx) => {
+      const x = mapX(pt.s);
+      const y = mapY(pt.p_mass);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    // Vertical s_crit line
+    if (summary.s_crit >= sMin && summary.s_crit <= sMax) {
+      const xc = mapX(summary.s_crit);
+      ctx.strokeStyle = '#f59e0b';
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.moveTo(xc, pad.t);
+      ctx.lineTo(xc, pad.t + ph);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '11px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('Log Overdensity s = ln(ρ / ρ₀)', pad.l + pw / 2, h - 10);
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillText('Cyan: Volume PDF pV(s) | Green: Mass PDF pM(s) | Amber: s_crit', pad.l, 15);
+  }
+}

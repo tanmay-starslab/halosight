@@ -1,0 +1,260 @@
+"""Unit tests for Batch 47B security, schema, and paper/benchmark hardening."""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import os
+import struct
+import sys
+import types
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import hdf5_mmap_bridge  # noqa: E402
+import reproduce_paper_benchmarks  # noqa: E402
+
+
+def _load_module_with_playwright_stub(module_name: str, file_path: Path):
+    """Import a Playwright-based script even in environments without playwright installed."""
+    injected = {}
+    if "playwright" not in sys.modules:
+        pw_mod = types.ModuleType("playwright")
+        pw_sync = types.ModuleType("playwright.sync_api")
+        pw_sync.Frame = object
+        pw_sync.Page = object
+        pw_sync.Response = object
+        pw_sync.sync_playwright = lambda: None
+        pw_mod.sync_api = pw_sync
+        injected["playwright"] = pw_mod
+        injected["playwright.sync_api"] = pw_sync
+        sys.modules.update(injected)
+    try:
+        spec = importlib.util.spec_from_file_location(module_name, file_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        for k in injected:
+            sys.modules.pop(k, None)
+
+
+def test_npy_header_cap_rejects_oversized_header() -> None:
+    assert hdf5_mmap_bridge.MAX_NPY_HEADER_BYTES == 65536
+    # NPY v2 header claiming 70,000 bytes
+    bad_v2 = b"\x93NUMPY\x02\x00" + struct.pack("<I", 70_000)
+    with pytest.raises(ValueError, match="MAX_NPY_HEADER_BYTES"):
+        hdf5_mmap_bridge._read_npy_header_only(io.BytesIO(bad_v2))
+
+    # Valid NPY v1 header still parses cleanly
+    hdr_bytes = b"{'descr': '<f4', 'fortran_order': False, 'shape': (12, 3), }\n"
+    good_v1 = b"\x93NUMPY\x01\x00" + struct.pack("<H", len(hdr_bytes)) + hdr_bytes
+    meta = hdf5_mmap_bridge._read_npy_header_only(io.BytesIO(good_v1))
+    assert meta == {"shape": [12, 3], "dtype": "<f4", "fortran_order": False}
+
+
+def test_qa_visual_suite_server_manager_isolation_and_token_stripping(tmp_path: Path) -> None:
+    mod = _load_module_with_playwright_stub("qa_visual_suite_test_mod", SCRIPTS_DIR / "qa_visual_suite.py")
+
+    binary = tmp_path / "cgs-server"
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    ui_dir = tmp_path / "ui"
+    ui_dir.mkdir()
+    (ui_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+    portals_dir = tmp_path / "portals"
+    portals_dir.mkdir()
+    log_path = tmp_path / "server.log"
+
+    mgr = mod.ServerManager(binary, 19999, ui_dir, portals_dir, log_path)
+
+    captured_kwargs = {}
+    fake_proc = mock.MagicMock()
+    fake_proc.pid = 424242
+    fake_proc.poll.return_value = None
+
+    def fake_popen(cmd, **kwargs):
+        captured_kwargs.update(kwargs)
+        return fake_proc
+
+    fake_resp = mock.MagicMock()
+    fake_resp.status = 200
+    fake_resp.__enter__.return_value = fake_resp
+    fake_resp.__exit__.return_value = False
+
+    with mock.patch.dict(
+        os.environ,
+        {"CGS_AUTH_TOKEN": "secret-auth", "CGS_LIVE_TOKEN": "secret-live", "CGS_SNAPSHOT": "/tmp/x"},
+    ), mock.patch.object(mod.subprocess, "Popen", side_effect=fake_popen), mock.patch.object(
+        mod.urllib.request, "urlopen", return_value=fake_resp
+    ), mock.patch.object(mod.atexit, "register"):
+        mgr.start()
+
+    assert captured_kwargs.get("start_new_session") is True
+    spawned_env = captured_kwargs["env"]
+    assert "CGS_AUTH_TOKEN" not in spawned_env
+    assert "CGS_LIVE_TOKEN" not in spawned_env
+    assert "CGS_SNAPSHOT" not in spawned_env
+
+    # When pgid equals our own pgrp, os.killpg MUST NOT be called (falls back to proc.terminate())
+    with mock.patch.object(mod.os, "getpgid", return_value=os.getpgrp()), mock.patch.object(
+        mod.os, "killpg"
+    ) as mock_killpg:
+        mgr.stop()
+        mock_killpg.assert_not_called()
+        fake_proc.terminate.assert_called_once()
+
+
+def test_e2e_smoke_qa_url_validation_auth_and_read_cap() -> None:
+    mod = _load_module_with_playwright_stub("e2e_smoke_qa_test_mod", SCRIPTS_DIR / "e2e_smoke_qa.py")
+
+    # Default --url is 8790
+    args = mod.parse_args([])
+    assert args.url == "http://127.0.0.1:8790"
+
+    # Scheme + host validation
+    assert mod.validate_base_url("http://127.0.0.1:8790/") == "http://127.0.0.1:8790"
+    assert mod.validate_base_url("https://halosight.example.org") == "https://halosight.example.org"
+    for bad in ("file:///etc/passwd", "ftp://127.0.0.1:8790", "http://", "not-a-url"):
+        with pytest.raises(ValueError):
+            mod.validate_base_url(bad)
+
+    # Forwards CGS_AUTH_TOKEN and bounds resp.read()
+    seen_req = {}
+
+    class _FakeResp:
+        status = 200
+
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def read(self, n: int = -1) -> bytes:
+            return self._payload[:n] if n >= 0 else self._payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(req, timeout=5.0):
+        seen_req["url"] = req.full_url
+        seen_req["auth"] = req.get_header("Authorization")
+        return _FakeResp(json.dumps({"status": "ok"}).encode("utf-8"))
+
+    with mock.patch.dict(os.environ, {"CGS_AUTH_TOKEN": "tok-123"}), mock.patch.object(
+        mod.urllib.request, "urlopen", side_effect=fake_urlopen
+    ):
+        data = mod.fetch_health("http://127.0.0.1:8790", 5.0)
+    assert data == {"status": "ok"}
+    assert seen_req["auth"] == "Bearer tok-123"
+
+    # Oversized health response rejected
+    with mock.patch.object(mod, "MAX_HEALTH_RESPONSE_BYTES", 8), mock.patch.object(
+        mod.urllib.request, "urlopen", return_value=_FakeResp(b'{"status":"ok","pad":"0123456789"}')
+    ):
+        with pytest.raises(AssertionError, match="exceeded"):
+            mod.fetch_health("http://127.0.0.1:8790", 5.0)
+
+    # Origin-scoped auth header attaches Bearer token ONLY to same-origin requests
+    assert mod.is_same_origin("http://127.0.0.1:8790/api/health", "http://127.0.0.1:8790")
+    assert not mod.is_same_origin("https://huggingface.co/datasets/foo", "http://127.0.0.1:8790")
+    assert not mod.is_same_origin("http://127.0.0.1:9999/api/health", "http://127.0.0.1:8790")
+    assert not mod.is_same_origin("http://127.0.0.1:8790.evil.test/api/health", "http://127.0.0.1:8790")
+
+    registered = {}
+
+    class _FakeContext:
+        def route(self, pattern, handler):
+            registered["pattern"] = pattern
+            registered["handler"] = handler
+
+    mod.attach_origin_scoped_auth(_FakeContext(), "http://127.0.0.1:8790", "secret-tok")
+    assert registered["pattern"] == "**/*"
+
+    calls = []
+
+    class _FakeRoute:
+        def __init__(self, url: str, headers: dict):
+            self.request = types.SimpleNamespace(url=url, headers=headers)
+
+        def continue_(self, **kwargs):
+            calls.append((self.request.url, kwargs))
+
+    registered["handler"](_FakeRoute("http://127.0.0.1:8790/api/health", {"accept": "application/json"}))
+    registered["handler"](_FakeRoute("https://huggingface.co/resolve/main/file.bin", {"accept": "*/*"}))
+
+    assert calls[0][1]["headers"]["Authorization"] == "Bearer secret-tok"
+    assert calls[0][1]["headers"]["accept"] == "application/json"
+    assert calls[1][1] == {}
+
+
+def test_benchmark_salsa_accuracy_no_hardcoded_paths_or_pickle() -> None:
+    src = (SCRIPTS_DIR / "benchmark_salsa_accuracy.py").read_text(encoding="utf-8")
+    assert "/scratch/tsingh65/" not in src
+    assert "allow_pickle=True" not in src
+
+    import benchmark_salsa_accuracy
+
+    with mock.patch.dict(
+        os.environ,
+        {
+            "CGS_BENCH_TNG50_CUTOUT": "/data/cutout.hdf5",
+            "CGS_BENCH_THOR_SIGHTLINE": "/data/sightline.npz",
+            "CGS_BENCH_GRID_IONS_HDF5": "/data/grid_ions.hdf5",
+        },
+        clear=False,
+    ):
+        args = benchmark_salsa_accuracy.parse_args([])
+        assert args.tng50_cutout == Path("/data/cutout.hdf5")
+        assert args.thor_sightline == Path("/data/sightline.npz")
+        assert args.grid_ions_hdf5 == Path("/data/grid_ions.hdf5")
+
+    cli_args = benchmark_salsa_accuracy.parse_args(
+        ["--tng50-cutout", "/cli/cutout.hdf5", "--thor-sightline", "/cli/sl.npz"]
+    )
+    assert cli_args.tng50_cutout == Path("/cli/cutout.hdf5")
+    assert cli_args.thor_sightline == Path("/cli/sl.npz")
+
+
+def test_reproduce_paper_benchmarks_counts_actual_pass_statuses(tmp_path: Path) -> None:
+    json_out = tmp_path / "benchmark_summary.json"
+    md_out = tmp_path / "benchmark_summary.md"
+    benchmarks = [
+        {"id": "b1", "name": "B1", "module": "cgs_core::a", "measured_value": "0", "tolerance": "<1", "status": "PASS"},
+        {"id": "b2", "name": "B2", "module": "cgs_core::b", "measured_value": "9", "tolerance": "<1", "status": "FAIL"},
+    ]
+    cff_info = {"version": "0.6.0", "cff_version": "1.2.0", "license": "MIT", "valid": True}
+    paper_info = {"cited_count": 54, "bib_entries_count": 54, "valid": True}
+
+    with mock.patch.object(reproduce_paper_benchmarks, "SUMMARY_JSON_PATH", json_out), mock.patch.object(
+        reproduce_paper_benchmarks, "SUMMARY_MD_PATH", md_out
+    ):
+        reproduce_paper_benchmarks.write_summary_reports(benchmarks, cff_info, paper_info)
+
+    summary_json = json.loads(json_out.read_text(encoding="utf-8"))
+    summary_md = md_out.read_text(encoding="utf-8")
+    assert summary_json["all_passed"] is False
+    assert summary_json["passed_count"] == 1
+    assert summary_json["benchmark_count"] == 2
+    assert "# HaloSight Reproducible Verification Benchmark Summary" in summary_md
+    assert "**Benchmarks Passed:** `1 / 2` (50%)" in summary_md
+
+
+def test_paper_branding_and_reconciled_metrics() -> None:
+    paper_md = (REPO_ROOT / "paper" / "paper.md").read_text(encoding="utf-8")
+    summary_md = (REPO_ROOT / "paper" / "benchmark_summary.md").read_text(encoding="utf-8")
+    assert "Cosmic Gas Studio" not in paper_md
+    assert "Cosmic Gas Studio" not in summary_md
+    assert "115 public scientific modules" in paper_md
+    assert "115 public modules" in paper_md
+    assert "25.3x` NN speedup" in paper_md

@@ -259,13 +259,18 @@ def write_summary_reports(
     SUMMARY_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
     generated_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    passed_count = sum(1 for b in benchmarks if b.get("status") == "PASS")
+    total_count = len(benchmarks)
+    pass_pct = (100.0 * passed_count / total_count) if total_count > 0 else 0.0
+
     summary_payload = {
         "schema": "cgs-paper-benchmark-summary-v1",
         "generated_utc": generated_utc,
         "software_version": cff_info["version"],
         "command": "cargo test -p cgs-core --test paper_benchmarks -- --nocapture --test-threads=1",
-        "all_passed": all(b.get("status") == "PASS" for b in benchmarks),
-        "benchmark_count": len(benchmarks),
+        "all_passed": total_count > 0 and passed_count == total_count,
+        "passed_count": passed_count,
+        "benchmark_count": total_count,
         "citation_cff": cff_info,
         "paper_validation": paper_info,
         "benchmarks": benchmarks,
@@ -273,12 +278,12 @@ def write_summary_reports(
     SUMMARY_JSON_PATH.write_text(json.dumps(summary_payload, indent=2) + "\n", encoding="utf-8")
 
     md_lines = [
-        "# Cosmic Gas Studio Reproducible Verification Benchmark Summary",
+        "# HaloSight Reproducible Verification Benchmark Summary",
         "",
         f"- **Software Version:** `{cff_info['version']}` (MIT License)",
         f"- **Generated (UTC):** `{generated_utc}`",
         "- **Reproduction Command:** `python3 scripts/reproduce_paper_benchmarks.py`",
-        f"- **Benchmarks Passed:** `{len(benchmarks)} / {len(benchmarks)}` (100%)",
+        f"- **Benchmarks Passed:** `{passed_count} / {total_count}` ({pass_pct:.0f}%)",
         f"- **JOSS Citations Resolved:** `{paper_info['cited_count']} / {paper_info['cited_count']}` (0 unresolved)",
         "",
         "| Verification Benchmark | `cgs-core` Module | Measured Metric | Acceptance Bound | Status |",
@@ -293,7 +298,7 @@ def write_summary_reports(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Cosmic Gas Studio JOSS & ApJS validation & benchmark runner.")
+    parser = argparse.ArgumentParser(description="HaloSight JOSS & ApJS validation & benchmark runner.")
     parser.add_argument(
         "--verify-only",
         action="store_true",
@@ -330,8 +335,9 @@ def main() -> int:
 
     benchmarks = run_rust_benchmarks()
     write_summary_reports(benchmarks, cff_info, paper_info)
+    passed_count = sum(1 for b in benchmarks if b.get("status") == "PASS")
     print(
-        f"[OK] Ran {len(benchmarks)} Rust physics benchmarks (100% PASS) -> "
+        f"[OK] Ran {len(benchmarks)} Rust physics benchmarks ({passed_count}/{len(benchmarks)} PASS) -> "
         f"{SUMMARY_JSON_PATH.relative_to(REPO_ROOT)}, {SUMMARY_MD_PATH.relative_to(REPO_ROOT)}"
     )
     return 0

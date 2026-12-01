@@ -753,6 +753,18 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
             };
 
             if let Some(req_seq) = params.sequence {
+                if req_seq == u64::MAX {
+                    return if is_notification {
+                        None
+                    } else {
+                        Some(rpc_err(
+                            id,
+                            RPC_ERR_INVALID_PARAMS,
+                            "sequence must be less than u64::MAX",
+                            None,
+                        ))
+                    };
+                }
                 if req_seq <= guard.sequence {
                     let cur = guard.sequence;
                     return if is_notification {
@@ -799,7 +811,9 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
             };
             guard.camera.start_dist = start_dist;
             guard.camera.dist_max = dist_max;
-            guard.sequence = params.sequence.unwrap_or(guard.sequence + 1);
+            guard.sequence = params
+                .sequence
+                .unwrap_or_else(|| guard.sequence.saturating_add(1));
             let mut updated = guard.clone();
             drop(guard);
 
@@ -848,6 +862,18 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
             };
 
             if let Some(req_seq) = params.sequence {
+                if req_seq == u64::MAX {
+                    return if is_notification {
+                        None
+                    } else {
+                        Some(rpc_err(
+                            id,
+                            RPC_ERR_INVALID_PARAMS,
+                            "sequence must be less than u64::MAX",
+                            None,
+                        ))
+                    };
+                }
                 if req_seq <= guard.sequence {
                     let cur = guard.sequence;
                     return if is_notification {
@@ -917,7 +943,9 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
                 guard.camera.distance = dist.clamp(0.05, 50.0);
             }
 
-            guard.sequence = params.sequence.unwrap_or(guard.sequence + 1);
+            guard.sequence = params
+                .sequence
+                .unwrap_or_else(|| guard.sequence.saturating_add(1));
             let mut updated = guard.clone();
             drop(guard);
 
@@ -999,7 +1027,7 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
                 guard.depth_bounds.dist_max = d;
                 guard.camera.dist_max = d;
             }
-            guard.sequence += 1;
+            guard.sequence = guard.sequence.saturating_add(1);
             let mut updated = guard.clone();
             drop(guard);
 
@@ -1120,6 +1148,18 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
 
             let snap_state = hub.snapshot_state();
             if let Some(req_seq) = params.sequence {
+                if req_seq == u64::MAX {
+                    return if is_notification {
+                        None
+                    } else {
+                        Some(rpc_err(
+                            id,
+                            RPC_ERR_INVALID_PARAMS,
+                            "sequence must be less than u64::MAX",
+                            None,
+                        ))
+                    };
+                }
                 if req_seq < snap_state.sequence {
                     return if is_notification {
                         None
@@ -2677,5 +2717,93 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn rpc_rejects_u64_max_sequence_without_poisoning_lock() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-live-rpc-u64-max-test");
+
+        // 1. set_camera with sequence == u64::MAX must be rejected with RPC_ERR_INVALID_PARAMS
+        let cam_raw = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "set_camera",
+            "params": {
+                "azimuth": 45.0,
+                "sequence": u64::MAX,
+            }
+        })
+        .to_string();
+        let cam_resp: serde_json::Value = serde_json::from_str(
+            &dispatch_jsonrpc_message(&state, &cam_raw)
+                .await
+                .expect("expected response"),
+        )
+        .unwrap();
+        assert_eq!(cam_resp["error"]["code"], RPC_ERR_INVALID_PARAMS);
+
+        // 2. set_projection_bounds with sequence == u64::MAX must also be rejected
+        let bounds_raw = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "set_projection_bounds",
+            "params": {
+                "start_dist": 0.1,
+                "dist_max": 0.9,
+                "sequence": u64::MAX,
+            }
+        })
+        .to_string();
+        let bounds_resp: serde_json::Value = serde_json::from_str(
+            &dispatch_jsonrpc_message(&state, &bounds_raw)
+                .await
+                .expect("expected response"),
+        )
+        .unwrap();
+        assert_eq!(bounds_resp["error"]["code"], RPC_ERR_INVALID_PARAMS);
+
+        // 3. Subsequent calls without sequence still succeed and never poison hub.state
+        //    even if sequence reaches u64::MAX - 1 and saturates.
+        {
+            let mut guard = state
+                .live_rpc
+                .state
+                .write()
+                .expect("lock must not be poisoned");
+            guard.sequence = u64::MAX - 1;
+        }
+        let ok_cam_raw = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "set_camera",
+            "params": { "azimuth": 90.0 }
+        })
+        .to_string();
+        let ok_cam: serde_json::Value = serde_json::from_str(
+            &dispatch_jsonrpc_message(&state, &ok_cam_raw)
+                .await
+                .expect("expected ok response"),
+        )
+        .unwrap();
+        assert_eq!(ok_cam["result"]["sequence"], u64::MAX);
+
+        let sat_sync_raw = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "sync_ui_state",
+            "params": { "field": "T" }
+        })
+        .to_string();
+        let sat_sync: serde_json::Value = serde_json::from_str(
+            &dispatch_jsonrpc_message(&state, &sat_sync_raw)
+                .await
+                .expect("expected saturating response"),
+        )
+        .unwrap();
+        assert_eq!(sat_sync["result"]["sequence"], u64::MAX);
+        assert!(
+            state.live_rpc.state.read().is_ok(),
+            "hub.state lock must remain unpoisoned"
+        );
     }
 }
