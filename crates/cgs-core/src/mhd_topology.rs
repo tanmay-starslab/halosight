@@ -800,7 +800,13 @@ pub fn deposit_mhd_grid(
         let py = (snapshot.y_kpc[i] as f64) - cy;
         let pz = (snapshot.z_kpc[i] as f64) - cz;
 
-        if px.abs() >= half_extent || py.abs() >= half_extent || pz.abs() >= half_extent {
+        if !px.is_finite()
+            || !py.is_finite()
+            || !pz.is_finite()
+            || px.abs() >= half_extent
+            || py.abs() >= half_extent
+            || pz.abs() >= half_extent
+        {
             continue;
         }
 
@@ -815,9 +821,24 @@ pub fn deposit_mhd_grid(
         let ty = gy - (iy0 as f64);
         let tz = gz - (iz0 as f64);
 
-        let cell_nh = (snapshot.nh_cm3[i] as f64).max(1.0e-9);
-        let cell_ne = snapshot.electron_density(i).max(1.0e-9);
-        let cell_t = (snapshot.temp_k[i] as f64).max(100.0);
+        let raw_nh = snapshot.nh_cm3[i] as f64;
+        let raw_ne = snapshot.electron_density(i);
+        let raw_t = snapshot.temp_k[i] as f64;
+        let cell_nh = if raw_nh.is_finite() {
+            raw_nh.max(1.0e-9)
+        } else {
+            1.0e-9
+        };
+        let cell_ne = if raw_ne.is_finite() {
+            raw_ne.max(1.0e-9)
+        } else {
+            1.0e-9
+        };
+        let cell_t = if raw_t.is_finite() {
+            raw_t.max(100.0)
+        } else {
+            100.0
+        };
         let cell_vx = snapshot.vx_kms[i] as f64;
         let cell_vy = snapshot.vy_kms[i] as f64;
         let cell_vz = snapshot.vz_kms[i] as f64;
@@ -836,7 +857,18 @@ pub fn deposit_mhd_grid(
             ]
         };
 
-        let m_w = (snapshot.mass_msun[i] as f64).max(1.0);
+        let raw_mass = snapshot.mass_msun[i] as f64;
+        if !raw_mass.is_finite()
+            || !cell_vx.is_finite()
+            || !cell_vy.is_finite()
+            || !cell_vz.is_finite()
+            || !cbx.is_finite()
+            || !cby.is_finite()
+            || !cbz.is_finite()
+        {
+            continue;
+        }
+        let m_w = raw_mass.max(1.0);
         for dz in 0..=1 {
             let wz = if dz == 0 { 1.0 - tz } else { tz };
             let iz = (iz0 + dz).min(n - 1);
@@ -1619,8 +1651,7 @@ impl C64 {
 /// In-place iterative radix-2 Cooley–Tukey 1D FFT (`n` must be power of 2).
 fn fft_1d(buf: &mut [C64], inverse: bool) {
     let n = buf.len();
-    debug_assert!(n.is_power_of_two());
-    if n <= 1 {
+    if n <= 1 || !n.is_power_of_two() {
         return;
     }
 
@@ -1711,13 +1742,14 @@ fn fft_3d_complex_to_zbuf(mut grid: Vec<C64>, n: usize) -> Vec<C64> {
 
 /// Pure-Rust 3D forward FFT of a real `n^3` field (`n` power of 2), parallelized across X, Y, and Z.
 fn fft_3d_real(data: &[f64], n: usize) -> Vec<C64> {
-    if n == 0 {
+    let Some(total) = n.checked_mul(n).and_then(|n2| n2.checked_mul(n)) else {
+        return Vec::new();
+    };
+    if n == 0 || !n.is_power_of_two() || data.len() != total {
         return Vec::new();
     }
     let n2 = n * n;
-    let total = n * n2;
     let grid: Vec<C64> = data.par_iter().map(|&v| C64::new(v, 0.0)).collect();
-    debug_assert_eq!(grid.len(), total);
 
     let z_buf = fft_3d_complex_to_zbuf(grid, n);
 
@@ -1742,14 +1774,13 @@ fn fft_3d_real(data: &[f64], n: usize) -> Vec<C64> {
 /// Rescaling `b` by `s = max_abs(a) / max_abs(b)` prevents $O(\varepsilon |F(b)|)$ cancellation
 /// leakage between fields of disparate magnitudes, and all-zero fields short-circuit cleanly.
 fn fft_3d_real_pair(a: &[f64], b: &[f64], n: usize) -> (Vec<C64>, Vec<C64>) {
-    if n == 0 {
+    let Some(total) = n.checked_mul(n).and_then(|n2| n2.checked_mul(n)) else {
+        return (Vec::new(), Vec::new());
+    };
+    if n == 0 || !n.is_power_of_two() || a.len() != total || b.len() != total {
         return (Vec::new(), Vec::new());
     }
     let n2 = n * n;
-    let total = n * n2;
-    debug_assert_eq!(a.len(), total);
-    debug_assert_eq!(b.len(), total);
-    debug_assert!(n.is_power_of_two());
 
     let ((max_a, nonfinite_a), (max_b, nonfinite_b)) = rayon::join(
         || {
@@ -1902,6 +1933,17 @@ pub fn helmholtz_hodge_fractions(
     vz: &[f64],
     n: usize,
 ) -> (f64, f64, f64, f64) {
+    let Some(total) = n.checked_mul(n).and_then(|n2| n2.checked_mul(n)) else {
+        return (0.0, 0.0, 0.0, 0.0);
+    };
+    if n == 0
+        || !n.is_power_of_two()
+        || vx.len() != total
+        || vy.len() != total
+        || vz.len() != total
+    {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
     let ((fvx, fvy), fvz) = rayon::join(|| fft_3d_real_pair(vx, vy, n), || fft_3d_real(vz, n));
     let inv_n6 = 1.0 / ((n * n * n) as f64).powi(2);
 
@@ -1990,7 +2032,46 @@ fn fit_log_slope(xs: &[f64], ys: &[f64]) -> f64 {
 /// and spherically averaged radial magnetic/thermal/kinetic energy & plasma-$\beta$ profiles.
 pub fn compute_mhd_turbulence(cube: &MhdCube3D) -> TurbulenceResult {
     let n = cube.n;
-    let total = n * n * n;
+    let total_opt = n.checked_mul(n).and_then(|n2| n2.checked_mul(n));
+    let valid_cube = n > 0
+        && n.is_power_of_two()
+        && cube.half_extent_kpc.is_finite()
+        && cube.half_extent_kpc > 0.0
+        && total_opt.is_some_and(|total| {
+            cube.bx_ug.len() == total
+                && cube.by_ug.len() == total
+                && cube.bz_ug.len() == total
+                && cube.vx_kms.len() == total
+                && cube.vy_kms.len() == total
+                && cube.vz_kms.len() == total
+                && cube.nh_cm3.len() == total
+                && cube.ne_cm3.len() == total
+                && cube.temp_k.len() == total
+        });
+    if !valid_cube {
+        return TurbulenceResult {
+            grid_n: n,
+            box_size_kpc: if cube.half_extent_kpc.is_finite() && cube.half_extent_kpc > 0.0 {
+                2.0 * cube.half_extent_kpc
+            } else {
+                0.0
+            },
+            bins: Vec::new(),
+            radial_profile: Vec::new(),
+            solenoidal_fraction: 0.0,
+            compressive_fraction: 0.0,
+            total_eb_real: 0.0,
+            total_eb_spectral: 0.0,
+            eb_ek_ratio: 0.0,
+            slope_ek: 0.0,
+            slope_eb: 0.0,
+            b_rms_ug: 0.0,
+            mean_beta: 0.0,
+            mean_alfven_mach: 0.0,
+            mean_sonic_mach: 0.0,
+        };
+    }
+    let total = total_opt.unwrap_or(0);
     let box_kpc = 2.0 * cube.half_extent_kpc;
     let dk_phys = TAU / box_kpc;
 
@@ -2493,7 +2574,14 @@ pub fn run_rm_synthesis(
     // Filter finite channels and convert frequencies to lambda^2 [m^2].
     let mut lam2_list: Vec<(f64, f64, f64, f64)> = channels
         .iter()
-        .filter(|c| c.freq_mhz > 1.0 && c.q.is_finite() && c.u.is_finite() && c.weight > 0.0)
+        .filter(|c| {
+            c.freq_mhz.is_finite()
+                && c.freq_mhz > 1.0
+                && c.q.is_finite()
+                && c.u.is_finite()
+                && c.weight.is_finite()
+                && c.weight > 0.0
+        })
         .map(|c| {
             let lam = C_MS / (c.freq_mhz * 1.0e6);
             (lam * lam, c.q, c.u, c.weight)
@@ -2502,9 +2590,19 @@ pub fn run_rm_synthesis(
     lam2_list.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let n_ch = lam2_list.len();
-    let w_sum: f64 = lam2_list.iter().map(|c| c.3).sum::<f64>().max(1.0e-30);
+    let w_sum_raw: f64 = lam2_list.iter().map(|c| c.3).sum();
+    let w_sum = if w_sum_raw.is_finite() {
+        w_sum_raw.max(1.0e-30)
+    } else {
+        1.0e-30
+    };
     let k_norm = 1.0 / w_sum;
-    let lambda0_sq = k_norm * lam2_list.iter().map(|c| c.3 * c.0).sum::<f64>();
+    let weighted_lam2: f64 = lam2_list.iter().map(|c| c.3 * c.0).sum();
+    let lambda0_sq = if w_sum_raw.is_finite() && weighted_lam2.is_finite() {
+        k_norm * weighted_lam2
+    } else {
+        0.0
+    };
 
     let lam2_min = lam2_list.first().map(|c| c.0).unwrap_or(0.01);
     let lam2_max = lam2_list.last().map(|c| c.0).unwrap_or(0.10);
@@ -3396,5 +3494,111 @@ mod tests {
             turb.bins.iter().all(|b| b.e_b == 0.0),
             "hydro-only cube leaked spurious magnetic power into eb_shell bins"
         );
+    }
+
+    #[test]
+    fn test_fft_and_turbulence_reject_non_power_of_two_without_panic() {
+        // Non-power-of-two 1D FFT must not panic OOB
+        let mut buf = vec![C64::new(1.0, 0.0); 6];
+        fft_1d(&mut buf, false);
+        assert_eq!(buf.len(), 6);
+
+        // Non-power-of-two Helmholtz-Hodge and mismatched lengths must return safe zeros
+        let n = 6usize;
+        let v = vec![1.0_f64; n * n * n];
+        assert_eq!(helmholtz_hodge_fractions(&v, &v, &v, n), (0.0, 0.0, 0.0, 0.0));
+        assert_eq!(helmholtz_hodge_fractions(&v[..4], &v, &v, 4), (0.0, 0.0, 0.0, 0.0));
+
+        // Non-power-of-two MhdCube3D in compute_mhd_turbulence must return safe empty result
+        let total = n * n * n;
+        let bad_cube = MhdCube3D {
+            n,
+            half_extent_kpc: 50.0,
+            dx_kpc: 100.0 / (n as f64),
+            bx_ug: vec![1.0; total],
+            by_ug: vec![0.0; total],
+            bz_ug: vec![0.0; total],
+            vx_kms: vec![10.0; total],
+            vy_kms: vec![0.0; total],
+            vz_kms: vec![0.0; total],
+            nh_cm3: vec![1e-3; total],
+            ne_cm3: vec![1e-3; total],
+            temp_k: vec![1e6; total],
+        };
+        let turb = compute_mhd_turbulence(&bad_cube);
+        assert!(turb.bins.is_empty());
+        assert_eq!(turb.total_eb_spectral, 0.0);
+    }
+
+    #[test]
+    fn test_deposit_mhd_grid_skips_nan_cells_without_poisoning_fft() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(128)).unwrap();
+        // Inject NaN position, NaN velocity, and NaN B-field into distinct cells
+        snap.x_kpc[0] = f32::NAN;
+        snap.vx_kms[1] = f32::NAN;
+        if snap.bx_ug.len() > 2 {
+            snap.bx_ug[2] = f32::NAN;
+        }
+        let cube = deposit_mhd_grid(&snap, 8, Some(100.0));
+        assert!(cube.bx_ug.iter().all(|v| v.is_finite()));
+        assert!(cube.by_ug.iter().all(|v| v.is_finite()));
+        assert!(cube.bz_ug.iter().all(|v| v.is_finite()));
+        assert!(cube.vx_kms.iter().all(|v| v.is_finite()));
+        assert!(cube.vy_kms.iter().all(|v| v.is_finite()));
+        assert!(cube.vz_kms.iter().all(|v| v.is_finite()));
+
+        let turb = compute_mhd_turbulence(&cube);
+        assert!(turb.solenoidal_fraction.is_finite());
+        assert!(turb.compressive_fraction.is_finite());
+        assert!(turb.total_eb_spectral.is_finite());
+        assert!(turb.bins.iter().all(|b| b.e_k.is_finite() && b.e_b.is_finite()));
+    }
+
+    #[test]
+    fn test_run_rm_synthesis_rejects_inf_weight_and_freq() {
+        let mut channels: Vec<RmChannelInput> = RmRadioBand::MeerkatL
+            .channel_freqs_mhz()
+            .into_iter()
+            .take(32)
+            .map(|f| {
+                let lam = C_MS / (f * 1.0e6);
+                let ang = 2.0 * 25.0 * lam * lam;
+                RmChannelInput {
+                    freq_mhz: f,
+                    q: ang.cos(),
+                    u: ang.sin(),
+                    weight: 1.0,
+                }
+            })
+            .collect();
+        // Inject toxic non-finite weight and frequency channels
+        channels.push(RmChannelInput {
+            freq_mhz: 1200.0,
+            q: 1.0,
+            u: 0.0,
+            weight: f64::INFINITY,
+        });
+        channels.push(RmChannelInput {
+            freq_mhz: f64::INFINITY,
+            q: 1.0,
+            u: 0.0,
+            weight: 1.0,
+        });
+
+        let res = run_rm_synthesis(
+            &channels,
+            RmRadioBand::MeerkatL,
+            Some(200.0),
+            Some(201),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            25.0,
+        );
+        assert_eq!(res.n_channels, 32);
+        assert!(res.lambda0_sq_m2.is_finite());
+        assert!(res.dirty_amp.iter().all(|v| v.is_finite()));
+        assert!(res.clean_amp.iter().all(|v| v.is_finite()));
     }
 }

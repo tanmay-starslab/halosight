@@ -88,8 +88,10 @@ pub struct AdaptiveSvoConfig {
     pub grad_threshold: f64,
     /// Minimum overlapping/contained gas cells required to trigger subdivision (default `2`).
     pub min_cells_to_refine: usize,
-    /// Scalar floor below which a log-density node is treated as empty space (default `-9.5`).
-    pub empty_log_threshold: f32,
+    /// Optional scalar floor below which a log-density node is treated as empty space.
+    /// When `None`, a field-appropriate default is selected via `default_empty_log_threshold`.
+    #[serde(default)]
+    pub empty_log_threshold: Option<f32>,
     /// Strict GPU brick-atlas VRAM cap in megabytes (default `256.0`).
     pub vram_budget_mb: f64,
     /// Priority multiplier for bricks intersected by an active QSO sightline (default `4.0`).
@@ -108,7 +110,7 @@ impl Default for AdaptiveSvoConfig {
             h_alpha: 1.0,
             grad_threshold: 0.35,
             min_cells_to_refine: 2,
-            empty_log_threshold: -9.5,
+            empty_log_threshold: None,
             vram_budget_mb: 256.0,
             sightline_boost: 4.0,
             redshift: None,
@@ -138,6 +140,29 @@ impl AdaptiveSvoConfig {
     pub fn bytes_per_brick(&self) -> usize {
         let p = self.padded_brick_size();
         p * p * p * BRICK_VRAM_BYTES_PER_VOXEL
+    }
+
+    /// Field-appropriate default `log10` empty-space threshold for non-velocity fields.
+    #[inline]
+    pub fn default_empty_log_threshold(field: VolumeField) -> f32 {
+        match field {
+            VolumeField::SbLine(_) => -50.0,
+            VolumeField::ComptonY => -28.0,
+            VolumeField::Ion(_) => -18.0,
+            VolumeField::EM => -20.0,
+            VolumeField::H2 | VolumeField::Sfr => -18.0,
+            VolumeField::NH => -9.5,
+            _ => -18.0,
+        }
+    }
+
+    /// Effective `log10` empty-space threshold (explicit override if finite, else per-field default).
+    #[inline]
+    pub fn effective_empty_log_threshold(&self) -> f32 {
+        match self.empty_log_threshold {
+            Some(v) if v.is_finite() => v,
+            _ => Self::default_empty_log_threshold(self.field),
+        }
     }
 }
 
@@ -403,6 +428,14 @@ pub struct SightlineRay {
 impl SightlineRay {
     /// Exact ray-AABB slab intersection returning `(t_enter, t_exit)` for `t_exit >= max(0, t_enter)`.
     pub fn intersect_aabb(&self, center_kpc: [f64; 3], half_size_kpc: f64) -> Option<(f64, f64)> {
+        if !self.origin_kpc.iter().all(|v| v.is_finite())
+            || !self.direction.iter().all(|v| v.is_finite())
+            || !center_kpc.iter().all(|v| v.is_finite())
+            || !half_size_kpc.is_finite()
+            || half_size_kpc < 0.0
+        {
+            return None;
+        }
         let dir = normalize3(self.direction, [0.0, 0.0, 1.0]);
         let mut t_min = f64::NEG_INFINITY;
         let mut t_max = f64::INFINITY;
@@ -419,6 +452,9 @@ impl SightlineRay {
                 let inv_d = 1.0 / d;
                 let mut t1 = (b_min - o) * inv_d;
                 let mut t2 = (b_max - o) * inv_d;
+                if !t1.is_finite() || !t2.is_finite() {
+                    return None;
+                }
                 if t1 > t2 {
                     std::mem::swap(&mut t1, &mut t2);
                 }
@@ -429,10 +465,11 @@ impl SightlineRay {
                 }
             }
         }
-        if t_max < 0.0 {
+        let t_enter = t_min.max(0.0);
+        if !t_enter.is_finite() || !t_max.is_finite() || t_max < 0.0 || t_enter > t_max {
             return None;
         }
-        Some((t_min.max(0.0), t_max))
+        Some((t_enter, t_max))
     }
 
     #[inline]
@@ -662,7 +699,7 @@ impl AdaptiveSvo {
                 } else if linear_val.is_finite() && linear_val > 1e-55 {
                     linear_val.log10() as f32
                 } else {
-                    -30.0
+                    -55.0
                 };
 
                 let vx = snapshot.vx_kms[cid] as f64;
@@ -1292,9 +1329,17 @@ impl AdaptiveSvo {
                 continue;
             }
 
+            const MAX_SVO_RAYMARCH_STEPS: usize = 262_144;
             let seg_len = t1 - seg_start;
+            if !seg_len.is_finite() || seg_len <= 0.0 {
+                continue;
+            }
             let ds_target = (node.voxel_size_kpc / sub).max(1e-4);
-            let n_steps = ((seg_len / ds_target).ceil() as usize).max(1);
+            let raw_steps = (seg_len / ds_target).ceil();
+            if !raw_steps.is_finite() {
+                continue;
+            }
+            let n_steps = (raw_steps as usize).clamp(1, MAX_SVO_RAYMARCH_STEPS);
             let ds = seg_len / (n_steps as f64);
             let ds_cm = ds * KPC_CM;
             let mut seg_val_sum = 0.0_f64;
@@ -1351,9 +1396,30 @@ impl AdaptiveSvo {
             };
         };
 
-        let seg_len = (t1 - t0).max(0.0);
-        let ds_target = step_kpc.max(1e-3);
-        let n_steps = ((seg_len / ds_target).ceil() as usize).max(1);
+        const MAX_DENSE_RAYMARCH_STEPS: usize = 262_144;
+        let seg_len = t1 - t0;
+        if !seg_len.is_finite() || seg_len <= 0.0 {
+            return SvoRaymarchResult {
+                column_density_cm2: 0.0,
+                optical_depth: 0.0,
+                transmittance: 1.0,
+                opacity: 0.0,
+                nodes_visited: 0,
+                nodes_skipped: 0,
+                voxel_samples: 0,
+            };
+        }
+        let ds_target = if step_kpc.is_finite() {
+            step_kpc.max(1e-3)
+        } else {
+            1.0
+        };
+        let raw_steps = (seg_len / ds_target).ceil();
+        let n_steps = if raw_steps.is_finite() {
+            (raw_steps as usize).clamp(1, MAX_DENSE_RAYMARCH_STEPS)
+        } else {
+            MAX_DENSE_RAYMARCH_STEPS
+        };
         let ds = seg_len / (n_steps as f64);
         let ds_cm = ds * KPC_CM;
         let all_cells = &self.nodes[0].overlap_cells;
@@ -2038,13 +2104,14 @@ fn build_node_recursive(
         count
     };
 
+    let empty_threshold = cfg.effective_empty_log_threshold();
     let empty = touching_count == 0
         || finite_count == 0
-        || (!cfg.field.is_linear_velocity() && max_val <= cfg.empty_log_threshold);
+        || (!cfg.field.is_linear_velocity() && max_val <= empty_threshold);
 
     if empty || !min_val.is_finite() {
-        min_val = cfg.empty_log_threshold;
-        max_val = cfg.empty_log_threshold;
+        min_val = empty_threshold;
+        max_val = empty_threshold;
     }
     let mean_val = if finite_count > 0 {
         (sum_val / finite_count as f64) as f32
@@ -3121,6 +3188,68 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_sightline_ray_intersect_aabb_and_raymarch_reject_nan() {
+        let nan_ray = SightlineRay {
+            origin_kpc: [f64::NAN, 0.0, 0.0],
+            direction: [1.0, 0.0, 0.0],
+        };
+        assert_eq!(nan_ray.intersect_aabb([0.0, 0.0, 0.0], 50.0), None);
+        assert_eq!(
+            SightlineRay {
+                origin_kpc: [0.0, 0.0, 0.0],
+                direction: [f64::NAN, 1.0, 0.0],
+            }
+            .intersect_aabb([0.0, 0.0, 0.0], 50.0),
+            None
+        );
+
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(128)).unwrap();
+        let svo = AdaptiveSvo::build(
+            &snap,
+            AdaptiveSvoConfig {
+                max_depth: 2,
+                brick_size: 8,
+                ..Default::default()
+            },
+        );
+        let res_svo = svo.raymarch_svo(nan_ray, 1e-21, 1);
+        assert_eq!(res_svo.voxel_samples, 0);
+        assert_eq!(res_svo.column_density_cm2, 0.0);
+
+        let res_dense = svo.raymarch_dense_baseline(nan_ray, 1e-21, 1.0);
+        assert_eq!(res_dense.voxel_samples, 0);
+        assert_eq!(res_dense.column_density_cm2, 0.0);
+    }
+
+    #[test]
+    fn test_svo_default_empty_threshold_preserves_sbline_compton_y_and_ions() {
+        use crate::ionization::IonId;
+
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(256)).unwrap();
+        for field in [
+            VolumeField::ComptonY,
+            VolumeField::SbLine(0),
+            VolumeField::Ion(IonId::OVI),
+        ] {
+            let cfg = AdaptiveSvoConfig {
+                field,
+                max_depth: 2,
+                brick_size: 8,
+                ..Default::default()
+            };
+            let svo = AdaptiveSvo::build(&snap, cfg);
+            assert!(
+                !svo.nodes[0].empty,
+                "root SVO node must not be falsely marked empty for {field:?}"
+            );
+            assert!(
+                svo.nodes.iter().any(|n| n.is_leaf && !n.empty),
+                "expected at least one non-empty leaf node for {field:?}"
+            );
         }
     }
 }
