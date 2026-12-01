@@ -445,11 +445,29 @@ pub fn validate_and_clamp_request(req: &CambClassRequest) -> Result<(CambClassRe
     let h2 = h * h;
     let omega_nu_h2 = clean.sum_mnu_ev / MNU_EV_PER_OMEGA_NU_H2;
     let omega_m_h2 = clean.omega_b_h2 + clean.omega_c_h2 + omega_nu_h2;
-    if omega_m_h2 / h2 >= 0.96 {
+    let omega_m = omega_m_h2 / h2;
+    if omega_m >= 0.96 {
         return Err(
             "Total matter density Omega_m exceeds flat-universe closure bound (Omega_m < 0.96)"
                 .to_string(),
         );
+    }
+
+    // Ensure CPL dark energy remains subdominant in the early universe (matter domination at
+    // a_init = 1e-3) so the linear growth ODE initial condition D(a_init) = D'(a_init) = a_init
+    // is physically valid.
+    let omega_r_h2 = OMEGA_GAMMA_H2 * (1.0 + NEFF_RAD_FACTOR * clean.n_eff);
+    let omega_r = omega_r_h2 / h2;
+    let omega_lambda = (1.0 - omega_m - omega_r).max(1.0e-4);
+    let a_init: f64 = 1.0e-3;
+    let ln_de_over_m_init = (omega_lambda / omega_m).ln()
+        + 3.0 * (clean.w0 + clean.wa) * (1.0 / a_init).ln()
+        - 3.0 * clean.wa * (1.0 - a_init);
+    if clean.w0 + clean.wa >= 0.0 || ln_de_over_m_init > (0.02_f64).ln() {
+        return Err(format!(
+            "CPL dark energy parameters (w0={:.3}, wa={:.3}) violate early-time matter domination at a_init=1e-3 (requires w0 + wa < 0 and Omega_DE/Omega_m <= 0.02 at z=999)",
+            clean.w0, clean.wa
+        ));
     }
 
     Ok((clean, preset_id, preset_label))
@@ -511,7 +529,7 @@ impl BackgroundCosmo {
         let zp1 = 1.0 + z.max(0.0);
         let a = 1.0 / zp1;
         let de_exp = (3.0 * (1.0 + self.w0 + self.wa) * zp1.ln() - 3.0 * self.wa * (1.0 - a))
-            .clamp(-40.0, 20.0);
+            .clamp(-40.0, 40.0);
         let de_term = self.omega_lambda * de_exp.exp();
         let e2 = self.omega_r * zp1.powi(4) + self.omega_m * zp1.powi(3) + de_term;
         e2.max(1.0e-12).sqrt()
@@ -618,10 +636,14 @@ impl BackgroundCosmo {
         z_eh * 1.0385
     }
 
-    /// Linear growth factor $D(z)$ normalized to $D(0) = 1$, plus growth rate $f(z) = d\ln D / d\ln a$.
-    /// Integrates the exact linear growth ODE $D'' + (3/a + E'/E) D' - \frac{3}{2}\frac{\Omega_m(a)}{a^2}(1 - \frac{3}{5}f_\nu) D = 0$
-    /// from $a_{\rm init} = 10^{-3}$ to $a = 1$.
-    fn growth_at_z(&self, z_target: f64) -> (f64, f64) {
+    /// Linear growth factor $D(z)$ normalized to $D(0) = 1$, growth rate $f(z) = d\ln D / d\ln a$,
+    /// and unnormalized present-day growth suppression factor $g_0 = D_{\rm unnorm}(a=1)$
+    /// relative to an Einstein-de Sitter universe.
+    /// Integrates the exact scale-independent CPL linear growth ODE
+    /// $D'' + (3/a + E'/E) D' - \frac{3}{2}\frac{\Omega_m(a)}{a^2} D = 0$
+    /// from $a_{\rm init} = 10^{-3}$ to $a = 1$ (scale-dependent neutrino free-streaming is
+    /// applied separately in `transfer_function_eh98`).
+    fn growth_at_z(&self, z_target: f64) -> (f64, f64, f64) {
         let a_target = 1.0 / (1.0 + z_target.max(0.0));
         let a_init: f64 = 1.0e-3;
         let n = 400usize;
@@ -629,28 +651,34 @@ impl BackgroundCosmo {
         let lna_max = 0.0_f64;
         let dlna = (lna_max - lna_min) / n as f64;
 
-        // State: (D, dD/d(ln a))
+        // State: (D, dD/d(ln a)) initialized in deep matter domination (D = a)
         let mut d = a_init;
         let mut dp = a_init;
         let mut d_at_target = a_target;
         let mut f_at_target = 1.0;
         let mut captured = false;
 
-        let nu_growth_factor = 1.0 - 0.6 * self.f_nu;
+        // Matter + CPL dark energy expansion rate (radiation-era Meszaros suppression is
+        // already encoded in T(k), so g_0 = D_unnorm(a=1) isolates late-time DE growth).
+        let e_mde = |a: f64| -> f64 {
+            let inv_a = 1.0 / a.max(1.0e-6);
+            let de_exp = (3.0 * (1.0 + self.w0 + self.wa) * inv_a.ln()
+                - 3.0 * self.wa * (1.0 - a))
+                .clamp(-40.0, 40.0);
+            let de_term = self.omega_lambda * de_exp.exp();
+            (self.omega_m * inv_a.powi(3) + de_term).max(1.0e-12).sqrt()
+        };
 
         let deriv = |lna: f64, y0: f64, y1: f64| -> (f64, f64) {
             let a = lna.exp();
-            let z = (1.0 / a - 1.0).max(0.0);
-            let e = self.e_z(z);
+            let e = e_mde(a);
             let eps = 1.0e-4;
-            let a_p = (lna + eps).exp();
-            let a_m = (lna - eps).exp();
-            let e_p = self.e_z((1.0 / a_p - 1.0).max(0.0));
-            let e_m = self.e_z((1.0 / a_m - 1.0).max(0.0));
+            let e_p = e_mde((lna + eps).exp());
+            let e_m = e_mde((lna - eps).exp());
             let dlne_dlna = (e_p.ln() - e_m.ln()) / (2.0 * eps);
             let om_a = (self.omega_m / (a * a * a)) / (e * e);
             let dy0 = y1;
-            let dy1 = -(2.0 + dlne_dlna) * y1 + 1.5 * om_a * nu_growth_factor * y0;
+            let dy1 = -(2.0 + dlne_dlna) * y1 + 1.5 * om_a * y0;
             (dy0, dy1)
         };
 
@@ -683,8 +711,9 @@ impl BackgroundCosmo {
             f_at_target = (dp / d.max(1.0e-12)).clamp(0.1, 1.2);
         }
 
+        let g_0 = d.clamp(0.1, 2.0);
         let d_norm = (d_at_target / d.max(1.0e-12)).clamp(1.0e-4, 1.0);
-        (d_norm, f_at_target)
+        (d_norm, f_at_target, g_0)
     }
 }
 
@@ -763,9 +792,13 @@ fn transfer_function_eh98(cosmo: &BackgroundCosmo, k_mpc: f64, z_pk: f64) -> f64
             * cosmo.h;
         let x = k_mpc / k_fs_mpc.max(1.0e-4);
         let p_cb = 0.25 * (5.0 - (1.0 + 24.0 * (1.0 - cosmo.f_nu)).sqrt());
-        // Smooth transition from 1 at k << k_fs to (1 - 4 f_nu) * growth factor at k >> k_fs
+        // Smooth transition from 1 at k << k_fs to (1 - 4 f_nu) at k >> k_fs;
+        // free-streaming suppression accumulates over cosmic time (~ a^(-p_cb)),
+        // so suppression is weaker at higher redshift and maximal at z = 0.
         let frac = (x.powf(1.6)) / (1.0 + x.powf(1.6));
-        let asymp_t = (1.0 - 3.9 * cosmo.f_nu).max(0.25) * (1.0 / (1.0 + z_pk)).powf(0.15 * p_cb);
+        let z_safe = z_pk.max(0.0);
+        let asymp_t = ((1.0 - 3.9 * cosmo.f_nu).max(0.25) * (1.0 + z_safe).powf(p_cb))
+            .clamp(0.25, 1.0);
         t_tot *= 1.0 - frac * (1.0 - asymp_t);
     }
 
@@ -773,12 +806,14 @@ fn transfer_function_eh98(cosmo: &BackgroundCosmo, k_mpc: f64, z_pk: f64) -> f64
 }
 
 /// Compute unnormalized raw linear matter power spectrum $P_{\rm raw}(k)$ in $(\mathrm{Mpc}/h)^3$
-/// from $A_s$, $n_s$, transfer function $T(k)$, and linear growth $D(z)$.
+/// from $A_s$, $n_s$, transfer function $T(k)$, linear growth $D(z)$, and present-day growth
+/// suppression $g_0 = D_{\rm unnorm}(a=1)$ from the exact CPL growth ODE.
 fn linear_pk_mpc3_h3(
     cosmo: &BackgroundCosmo,
     a_s: f64,
     n_s: f64,
     growth_d: f64,
+    g_0: f64,
     k_h_mpc: f64,
     z_pk: f64,
 ) -> f64 {
@@ -786,11 +821,7 @@ fn linear_pk_mpc3_h3(
     let t_k = transfer_function_eh98(cosmo, k_mpc, z_pk);
     // Exact linear-theory relation:
     // P(k) [Mpc^3] = (2 pi^2 / k^3) * (4/25) * (k / (H0/c))^4 / Omega_m^2 * A_s (k/k_0)^(n_s-1) * T(k)^2 * D(z)^2 * g_0^2
-    // where g_0 = D_unnorm(z=0) / a_0 accounts for Lambda suppression since matter domination.
-    // Using Carroll, Press & Turner (1992) g_0 approximation:
-    let g_0 = 2.5 * cosmo.omega_m
-        / (cosmo.omega_m.powf(4.0 / 7.0) - cosmo.omega_lambda
-            + (1.0 + 0.5 * cosmo.omega_m) * (1.0 + cosmo.omega_lambda / 70.0));
+    // where g_0 = D_unnorm(z=0) / a_0 accounts for CPL dark-energy suppression since matter domination.
     let h0_over_c = cosmo.h0 / C_LIGHT_KMS; // Mpc^-1
     let delta_h2 = (4.0 / 25.0) * a_s * (g_0 / cosmo.omega_m).powi(2);
     let pk_mpc3 = (2.0 * PI * PI / k_mpc.powi(3))
@@ -803,7 +834,14 @@ fn linear_pk_mpc3_h3(
 }
 
 /// Integrate $\sigma_8$ using a spherical top-hat window of radius $R = 8\,h^{-1}\mathrm{Mpc}$.
-fn compute_sigma8(cosmo: &BackgroundCosmo, a_s: f64, n_s: f64, growth_d: f64, z_pk: f64) -> f64 {
+fn compute_sigma8(
+    cosmo: &BackgroundCosmo,
+    a_s: f64,
+    n_s: f64,
+    growth_d: f64,
+    g_0: f64,
+    z_pk: f64,
+) -> f64 {
     let r8 = 8.0_f64; // h^-1 Mpc
     let lnk_min = (1.0e-4_f64).ln();
     let lnk_max = (20.0_f64).ln();
@@ -813,7 +851,7 @@ fn compute_sigma8(cosmo: &BackgroundCosmo, a_s: f64, n_s: f64, growth_d: f64, z_
     for i in 0..=n {
         let lnk = lnk_min + i as f64 * dlnk;
         let k = lnk.exp();
-        let pk = linear_pk_mpc3_h3(cosmo, a_s, n_s, growth_d, k, z_pk);
+        let pk = linear_pk_mpc3_h3(cosmo, a_s, n_s, growth_d, g_0, k, z_pk);
         let x = k * r8;
         let w_th = if x < 1.0e-3 {
             1.0 - x * x / 10.0
@@ -1386,10 +1424,10 @@ pub fn run_camb_class_toolkit(req: &CambClassRequest) -> Result<CambClassRespons
         0.0
     };
 
-    let (growth_z, growth_rate_f_z) = cosmo.growth_at_z(clean.redshift_pk);
-    let (growth_z_massless, _) = cosmo_massless.growth_at_z(clean.redshift_pk);
-    let sigma_8_z0 = compute_sigma8(&cosmo, a_s, clean.n_s, 1.0, 0.0);
-    let sigma_8_z = compute_sigma8(&cosmo, a_s, clean.n_s, growth_z, clean.redshift_pk);
+    let (growth_z, growth_rate_f_z, g_0) = cosmo.growth_at_z(clean.redshift_pk);
+    let (growth_z_massless, _, g_0_massless) = cosmo_massless.growth_at_z(clean.redshift_pk);
+    let sigma_8_z0 = compute_sigma8(&cosmo, a_s, clean.n_s, 1.0, g_0, 0.0);
+    let sigma_8_z = compute_sigma8(&cosmo, a_s, clean.n_s, growth_z, g_0, clean.redshift_pk);
     let s_8 = sigma_8_z0 * (cosmo.omega_m / 0.3).sqrt();
     let age_gyr = cosmo.age_gyr();
     let h_z_kms_mpc = cosmo.h0 * cosmo.e_z(clean.redshift_pk);
@@ -1404,7 +1442,15 @@ pub fn run_camb_class_toolkit(req: &CambClassRequest) -> Result<CambClassRespons
         let frac = i as f64 / (clean.num_k - 1).max(1) as f64;
         let k_h_mpc = (lnk_min + frac * (lnk_max - lnk_min)).exp();
         let k_mpc = k_h_mpc * cosmo.h;
-        let p_lin = linear_pk_mpc3_h3(&cosmo, a_s, clean.n_s, growth_z, k_h_mpc, clean.redshift_pk);
+        let p_lin = linear_pk_mpc3_h3(
+            &cosmo,
+            a_s,
+            clean.n_s,
+            growth_z,
+            g_0,
+            k_h_mpc,
+            clean.redshift_pk,
+        );
         let boost = nonlinear_boost(
             clean.nonlinear_model,
             k_h_mpc,
@@ -1419,6 +1465,7 @@ pub fn run_camb_class_toolkit(req: &CambClassRequest) -> Result<CambClassRespons
             a_s,
             clean.n_s,
             growth_z_massless,
+            g_0_massless,
             k_h_mpc,
             clean.redshift_pk,
         );
@@ -1831,6 +1878,114 @@ mod tests {
         );
         assert!(py.contains(r#"z_idx = int(np.argmin(np.abs(np.asarray(z) - PARAMS["z_pk"])))"#));
         assert!(py.contains(r#"return powers["total"], kh, pk[z_idx]"#));
+    }
+
+    #[test]
+    fn cpl_dark_energy_w0_wa_modifies_sigma8_s8_and_pk_at_z0() {
+        let mut phantom = CambClassPreset::Planck18Lcdm.default_request();
+        phantom.preset = None;
+        phantom.redshift_pk = 0.0;
+        phantom.w0 = -1.5;
+        phantom.wa = 0.0;
+        let r_phantom = run_camb_class_toolkit(&phantom).expect("phantom DE should succeed");
+
+        let mut quint = phantom.clone();
+        quint.w0 = -0.5;
+        let r_quint = run_camb_class_toolkit(&quint).expect("quintessence DE should succeed");
+
+        // More negative w0 delays dark energy dominance, allowing greater structure growth by z=0.
+        assert!(
+            r_phantom.derived.sigma_8_z0 > r_quint.derived.sigma_8_z0 * 1.05,
+            "Expected w0=-1.5 to yield >5% higher sigma_8(z=0) than w0=-0.5: {} vs {}",
+            r_phantom.derived.sigma_8_z0,
+            r_quint.derived.sigma_8_z0
+        );
+        assert!(
+            r_phantom.derived.s_8 > r_quint.derived.s_8 * 1.05,
+            "Expected S_8 to vary with w0: {} vs {}",
+            r_phantom.derived.s_8,
+            r_quint.derived.s_8
+        );
+        assert!(
+            r_phantom.matter_pk[0].p_lin_mpc3_h3 > r_quint.matter_pk[0].p_lin_mpc3_h3 * 1.10,
+            "Expected P_lin(k, z=0) to vary with w0: {} vs {}",
+            r_phantom.matter_pk[0].p_lin_mpc3_h3,
+            r_quint.matter_pk[0].p_lin_mpc3_h3
+        );
+
+        let mut evolving = quint.clone();
+        evolving.wa = -1.0;
+        let r_evol = run_camb_class_toolkit(&evolving).expect("evolving CPL DE should succeed");
+        assert!(
+            (r_evol.derived.sigma_8_z0 - r_quint.derived.sigma_8_z0).abs() > 1.0e-3,
+            "Expected wa to affect sigma_8(z=0): {} vs {}",
+            r_evol.derived.sigma_8_z0,
+            r_quint.derived.sigma_8_z0
+        );
+    }
+
+    #[test]
+    fn cpl_models_without_early_matter_domination_are_rejected() {
+        for (w0, wa) in [(-0.3, 1.5), (-0.5, 0.5), (-0.5, 0.45)] {
+            let mut req = CambClassPreset::Planck18Lcdm.default_request();
+            req.preset = None;
+            req.w0 = w0;
+            req.wa = wa;
+            let err = run_camb_class_toolkit(&req)
+                .expect_err(&format!("Expected early-DE model (w0={w0}, wa={wa}) to be rejected"));
+            assert!(
+                err.contains("early-time matter domination"),
+                "Unexpected error for (w0={w0}, wa={wa}): {err}"
+            );
+        }
+
+        // Valid matter-dominated CPL models at the boundary should still succeed.
+        for (w0, wa) in [(-0.3, 0.0), (-1.5, 1.0)] {
+            let mut req = CambClassPreset::Planck18Lcdm.default_request();
+            req.preset = None;
+            req.w0 = w0;
+            req.wa = wa;
+            let res = run_camb_class_toolkit(&req)
+                .unwrap_or_else(|e| panic!("Valid CPL model (w0={w0}, wa={wa}) failed: {e}"));
+            assert!(res.derived.sigma_8_z0.is_finite() && res.derived.sigma_8_z0 > 0.2);
+        }
+    }
+
+    #[test]
+    fn massive_neutrino_suppression_weakens_at_higher_redshift_and_preserves_large_scales() {
+        let mut req_z0 = CambClassPreset::Planck18Lcdm.default_request();
+        req_z0.preset = None;
+        req_z0.sum_mnu_ev = 0.30;
+        req_z0.redshift_pk = 0.0;
+        let r_z0 = run_camb_class_toolkit(&req_z0).expect("z=0 massive nu should succeed");
+
+        let mut req_z2 = req_z0.clone();
+        req_z2.redshift_pk = 2.0;
+        let r_z2 = run_camb_class_toolkit(&req_z2).expect("z=2 massive nu should succeed");
+
+        let high_k_z0 = r_z0
+            .matter_pk
+            .iter()
+            .find(|p| p.k_h_mpc >= 1.0)
+            .expect("high-k z=0");
+        let high_k_z2 = r_z2
+            .matter_pk
+            .iter()
+            .find(|p| p.k_h_mpc >= 1.0)
+            .expect("high-k z=2");
+        assert!(
+            high_k_z2.nu_suppression_ratio > high_k_z0.nu_suppression_ratio,
+            "Neutrino free-streaming suppression must be weaker at z=2 ({}) than at z=0 ({})",
+            high_k_z2.nu_suppression_ratio,
+            high_k_z0.nu_suppression_ratio
+        );
+
+        let low_k_z2 = r_z2.matter_pk.first().expect("low-k z=2");
+        assert!(
+            low_k_z2.nu_suppression_ratio <= 1.005,
+            "Large-scale P_lin / P_massless at z=2 must not exceed 1 artificially: {}",
+            low_k_z2.nu_suppression_ratio
+        );
     }
 
     #[test]

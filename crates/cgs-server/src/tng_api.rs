@@ -4562,7 +4562,7 @@ mod tests {
     use axum::{
         body::Body,
         extract::Query,
-        http::{header, HeaderValue, Request},
+        http::{header, Request},
         routing::get,
         Router,
     };
@@ -5335,7 +5335,7 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(
                         "X-TNG-API-Key",
-                        HeaderValue::from_bytes(
+                        axum::http::HeaderValue::from_bytes(
                             format!("  \"api-key: {secret_key}\u{200B}\"  ").as_bytes(),
                         )
                         .unwrap(),
