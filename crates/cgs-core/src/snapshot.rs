@@ -17,6 +17,10 @@ use thiserror::Error;
 
 pub const CGS1_MAGIC: &[u8; 4] = b"CGS1";
 pub const CGS1_VERSION_LATEST: u32 = 3;
+/// Upper bounds on CGS1 particle/cell counts to prevent OOM from corrupt or hostile headers.
+pub const MAX_CGS1_CELLS: usize = 100_000_000;
+pub const MAX_CGS1_STARS: usize = 50_000_000;
+pub const MAX_CGS1_BHS: usize = 1_000_000;
 /// CGS1 v3 optional block bitmask: 3D gas magnetic field `(bx_ug, by_ug, bz_ug)` [uG].
 pub const CGS1_FLAG_BFIELD: u32 = 1 << 0;
 /// CGS1 v3 optional block bitmask: gas electron number density `ne_cm3` [cm^-3].
@@ -899,13 +903,30 @@ impl GasSnapshot {
                 "unsupported CGS1 version {version}"
             )));
         }
-        let num_cells = r.read_u64::<LittleEndian>()? as usize;
+        let num_cells_u64 = r.read_u64::<LittleEndian>()?;
+        if num_cells_u64 > MAX_CGS1_CELLS as u64 {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "CGS1 num_cells {num_cells_u64} exceeds maximum allowed ({MAX_CGS1_CELLS})"
+            )));
+        }
+        let num_cells = num_cells_u64 as usize;
         let redshift = r.read_f64::<LittleEndian>()?;
         let box_size_kpc = r.read_f64::<LittleEndian>()?;
         let cx = r.read_f64::<LittleEndian>()?;
         let cy = r.read_f64::<LittleEndian>()?;
         let cz = r.read_f64::<LittleEndian>()?;
         let rvir_kpc = r.read_f64::<LittleEndian>()?;
+        if !redshift.is_finite()
+            || !box_size_kpc.is_finite()
+            || !cx.is_finite()
+            || !cy.is_finite()
+            || !cz.is_finite()
+            || !rvir_kpc.is_finite()
+        {
+            return Err(SnapshotError::InvalidFormat(
+                "CGS1 header contains non-finite f64 field".to_string(),
+            ));
+        }
         let code_id = r.read_u32::<LittleEndian>()?;
         let flags = if version >= 3 {
             r.read_u32::<LittleEndian>()?
@@ -914,11 +935,21 @@ impl GasSnapshot {
         };
 
         let read_vec = |reader: &mut R, n: usize| -> Result<Vec<f32>, SnapshotError> {
-            let mut raw = vec![0u8; n * 4];
-            reader.read_exact(&mut raw)?;
-            let mut out = Vec::with_capacity(n);
-            for chunk in raw.as_chunks::<4>().0 {
-                out.push(f32::from_le_bytes(*chunk));
+            let _total_bytes = n.checked_mul(4).ok_or_else(|| {
+                SnapshotError::InvalidFormat(format!("CGS1 vector length overflow: {n}"))
+            })?;
+            const CHUNK_ELEMS: usize = 16_384; // 64 KiB
+            let mut out = Vec::with_capacity(n.min(65_536));
+            let mut buf = vec![0u8; n.min(CHUNK_ELEMS) * 4];
+            let mut remaining = n;
+            while remaining > 0 {
+                let take = remaining.min(CHUNK_ELEMS);
+                let byte_len = take * 4;
+                reader.read_exact(&mut buf[..byte_len])?;
+                for chunk in buf[..byte_len].as_chunks::<4>().0 {
+                    out.push(f32::from_le_bytes(*chunk));
+                }
+                remaining -= take;
             }
             Ok(out)
         };
@@ -977,7 +1008,21 @@ impl GasSnapshot {
                 r.read_f64::<LittleEndian>()?,
                 r.read_f64::<LittleEndian>()?,
             ];
-            let num_stars = r.read_u64::<LittleEndian>()? as usize;
+            if !xh.iter().all(|v| v.is_finite())
+                || !yh.iter().all(|v| v.is_finite())
+                || !lh.iter().all(|v| v.is_finite())
+            {
+                return Err(SnapshotError::InvalidFormat(
+                    "CGS1 orientation basis contains non-finite f64 field".to_string(),
+                ));
+            }
+            let num_stars_u64 = r.read_u64::<LittleEndian>()?;
+            if num_stars_u64 > MAX_CGS1_STARS as u64 {
+                return Err(SnapshotError::InvalidFormat(format!(
+                    "CGS1 num_stars {num_stars_u64} exceeds maximum allowed ({MAX_CGS1_STARS})"
+                )));
+            }
+            let num_stars = num_stars_u64 as usize;
             let stars_opt = if num_stars > 0 {
                 let sx = read_vec(&mut r, num_stars)?;
                 let sy = read_vec(&mut r, num_stars)?;
@@ -1030,7 +1075,13 @@ impl GasSnapshot {
         };
 
         let black_holes = if version >= 3 && (flags & CGS1_FLAG_BLACK_HOLES != 0) {
-            let num_bh = r.read_u64::<LittleEndian>()? as usize;
+            let num_bh_u64 = r.read_u64::<LittleEndian>()?;
+            if num_bh_u64 > MAX_CGS1_BHS as u64 {
+                return Err(SnapshotError::InvalidFormat(format!(
+                    "CGS1 num_bh {num_bh_u64} exceeds maximum allowed ({MAX_CGS1_BHS})"
+                )));
+            }
+            let num_bh = num_bh_u64 as usize;
             if num_bh > 0 {
                 Some(BlackHoleParticles {
                     x_kpc: read_vec(&mut r, num_bh)?,
@@ -2737,5 +2788,110 @@ mod tests {
         assert_eq!(snap.vx_kms, vec![1.0, 2.0]);
         assert_eq!(snap.vy_kms, vec![3.0, 4.0]);
         assert_eq!(snap.vz_kms, vec![5.0, 6.0]);
+    }
+
+    #[test]
+    fn test_read_cgs1_bounds_chunking_and_non_finite_headers() {
+        let build_cgs1_header = |version: u32,
+                                 num_cells: u64,
+                                 redshift: f64,
+                                 box_size_kpc: f64,
+                                 center: [f64; 3],
+                                 rvir_kpc: f64,
+                                 flags: u32|
+         -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(CGS1_MAGIC);
+            buf.write_u32::<LittleEndian>(version).unwrap();
+            buf.write_u64::<LittleEndian>(num_cells).unwrap();
+            buf.write_f64::<LittleEndian>(redshift).unwrap();
+            buf.write_f64::<LittleEndian>(box_size_kpc).unwrap();
+            for c in center {
+                buf.write_f64::<LittleEndian>(c).unwrap();
+            }
+            buf.write_f64::<LittleEndian>(rvir_kpc).unwrap();
+            buf.write_u32::<LittleEndian>(0).unwrap(); // code_id
+            if version >= 3 {
+                buf.write_u32::<LittleEndian>(flags).unwrap();
+            }
+            buf
+        };
+
+        // 1. Oversized num_cells rejected with InvalidFormat without OOM
+        let huge_cells = build_cgs1_header(
+            3,
+            (MAX_CGS1_CELLS as u64) + 1,
+            0.5,
+            100.0,
+            [0.0, 0.0, 0.0],
+            200.0,
+            0,
+        );
+        let err = GasSnapshot::read_cgs1(&huge_cells[..], "huge-cells".into()).unwrap_err();
+        assert!(matches!(err, SnapshotError::InvalidFormat(_)), "got {err:?}");
+
+        // 2. Truncated stream with large valid num_cells fails with Io UnexpectedEof without pre-allocating n*4
+        let trunc_cells = build_cgs1_header(
+            3,
+            50_000_000,
+            0.5,
+            100.0,
+            [0.0, 0.0, 0.0],
+            200.0,
+            0,
+        );
+        let err = GasSnapshot::read_cgs1(&trunc_cells[..], "trunc-cells".into()).unwrap_err();
+        assert!(matches!(err, SnapshotError::Io(_)), "got {err:?}");
+
+        // 3. Non-finite header f64 fields rejected with InvalidFormat
+        for bad_hdr in [
+            build_cgs1_header(3, 0, f64::NAN, 100.0, [0.0, 0.0, 0.0], 200.0, 0),
+            build_cgs1_header(3, 0, 0.5, f64::INFINITY, [0.0, 0.0, 0.0], 200.0, 0),
+            build_cgs1_header(3, 0, 0.5, 100.0, [0.0, f64::NEG_INFINITY, 0.0], 200.0, 0),
+            build_cgs1_header(3, 0, 0.5, 100.0, [0.0, 0.0, 0.0], f64::NAN, 0),
+        ] {
+            let err = GasSnapshot::read_cgs1(&bad_hdr[..], "nonfinite-hdr".into()).unwrap_err();
+            assert!(matches!(err, SnapshotError::InvalidFormat(_)), "got {err:?}");
+        }
+
+        // 4. Non-finite xhat/yhat/lhat rejected with InvalidFormat
+        let mut bad_basis = build_cgs1_header(3, 0, 0.5, 100.0, [0.0, 0.0, 0.0], 200.0, 0);
+        for v in [1.0, 0.0, 0.0, 0.0, f64::NAN, 0.0, 0.0, 0.0, 1.0] {
+            bad_basis.write_f64::<LittleEndian>(v).unwrap();
+        }
+        bad_basis.write_u64::<LittleEndian>(0).unwrap(); // num_stars
+        let err = GasSnapshot::read_cgs1(&bad_basis[..], "nonfinite-basis".into()).unwrap_err();
+        assert!(matches!(err, SnapshotError::InvalidFormat(_)), "got {err:?}");
+
+        // 5. Oversized num_stars rejected with InvalidFormat
+        let mut huge_stars = build_cgs1_header(3, 0, 0.5, 100.0, [0.0, 0.0, 0.0], 200.0, 0);
+        for v in [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] {
+            huge_stars.write_f64::<LittleEndian>(v).unwrap();
+        }
+        huge_stars
+            .write_u64::<LittleEndian>((MAX_CGS1_STARS as u64) + 1)
+            .unwrap();
+        let err = GasSnapshot::read_cgs1(&huge_stars[..], "huge-stars".into()).unwrap_err();
+        assert!(matches!(err, SnapshotError::InvalidFormat(_)), "got {err:?}");
+
+        // 6. Oversized num_bh rejected with InvalidFormat
+        let mut huge_bhs = build_cgs1_header(
+            3,
+            0,
+            0.5,
+            100.0,
+            [0.0, 0.0, 0.0],
+            200.0,
+            CGS1_FLAG_BLACK_HOLES,
+        );
+        for v in [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] {
+            huge_bhs.write_f64::<LittleEndian>(v).unwrap();
+        }
+        huge_bhs.write_u64::<LittleEndian>(0).unwrap(); // num_stars
+        huge_bhs
+            .write_u64::<LittleEndian>((MAX_CGS1_BHS as u64) + 1)
+            .unwrap();
+        let err = GasSnapshot::read_cgs1(&huge_bhs[..], "huge-bhs".into()).unwrap_err();
+        assert!(matches!(err, SnapshotError::InvalidFormat(_)), "got {err:?}");
     }
 }
