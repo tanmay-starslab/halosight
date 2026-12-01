@@ -306,11 +306,42 @@ pub async fn mhd_lic_slice_handler(
     }
 }
 
+const MAX_MHD_CUSTOM_SEEDS: usize = 96;
+const MAX_MHD_RM_CHANNELS: usize = 4_096;
+const MIN_MHD_N_PHI: usize = 101;
+const MAX_MHD_N_PHI: usize = 1_201;
+
 /// `POST /api/mhd/streamlines` — Trace 3D RK4 magnetic field lines & helicity diagnostics.
 pub async fn mhd_streamlines_handler(
     State(state): State<AppState>,
     Json(req): Json<MhdStreamlinesApiRequest>,
 ) -> Response {
+    if let Some(ref seeds) = req.custom_seeds {
+        if seeds.len() > MAX_MHD_CUSTOM_SEEDS {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "custom_seeds length {} exceeds maximum {MAX_MHD_CUSTOM_SEEDS}",
+                        seeds.len()
+                    )
+                })),
+            )
+                .into_response();
+        }
+        if seeds
+            .iter()
+            .any(|s| !s[0].is_finite() || !s[1].is_finite() || !s[2].is_finite())
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "custom_seeds coordinates must all be finite numbers"
+                })),
+            )
+                .into_response();
+        }
+    }
     let (loaded, source, _) = resolve_mhd_snapshot(&state, req.source.as_deref());
     let grid_n = req.grid_n.unwrap_or(32).clamp(16, 64);
     let num_lines = req.num_streamlines.unwrap_or(28).clamp(6, 96);
@@ -376,6 +407,20 @@ pub async fn mhd_rm_synthesis_handler(
                 .into_response();
         }
     };
+    if let Some(ref channels) = req.channels {
+        if channels.len() > MAX_MHD_RM_CHANNELS {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "channels length {} exceeds maximum {MAX_MHD_RM_CHANNELS}",
+                        channels.len()
+                    )
+                })),
+            )
+                .into_response();
+        }
+    }
     let (loaded, source, burn_slab_mode) = resolve_mhd_snapshot(&state, req.source.as_deref());
     let axis = req
         .axis
@@ -386,7 +431,7 @@ pub async fn mhd_rm_synthesis_handler(
     let nx = req.sightline_nx.unwrap_or(0.56).clamp(0.02, 0.98);
     let ny = req.sightline_ny.unwrap_or(0.54).clamp(0.02, 0.98);
     let phi_max = req.phi_max;
-    let n_phi = req.n_phi;
+    let n_phi = req.n_phi.map(|n| n.clamp(MIN_MHD_N_PHI, MAX_MHD_N_PHI));
     let half_ext = req.half_extent_kpc;
     let custom_channels = req.channels;
 
@@ -548,5 +593,90 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "endpoint {uri} failed");
         }
+    }
+
+    #[tokio::test]
+    async fn test_api_mhd_bounds_custom_seeds_and_rm_channels() {
+        let app = test_router();
+
+        // 1. custom_seeds > 96 rejected with 400
+        let too_many_seeds: Vec<[f64; 3]> = (0..97).map(|i| [i as f64 * 0.1, 0.0, 0.0]).collect();
+        let resp_seeds = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mhd/streamlines")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "source": "demo_turbulent_dynamo",
+                            "grid_n": 16,
+                            "custom_seeds": too_many_seeds
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_seeds.status(), StatusCode::BAD_REQUEST);
+
+        // 2. channels > 4096 rejected with 400
+        let too_many_ch: Vec<serde_json::Value> = (0..4_097)
+            .map(|i| {
+                serde_json::json!({
+                    "freq_mhz": 1000.0 + (i as f64) * 0.1,
+                    "q": 1.0,
+                    "u": 0.0,
+                    "weight": 1.0
+                })
+            })
+            .collect();
+        let resp_ch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mhd/rm-synthesis")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "rm_band": "vla_ls",
+                            "channels": too_many_ch
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ch.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Excessive n_phi is clamped to <= 1201
+        let freqs = RmRadioBand::VlaLs.channel_freqs_mhz();
+        let ch = synthesize_faraday_thin_channels(&freqs, 85.0, 1.0, 22.0);
+        let resp_nphi = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mhd/rm-synthesis")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "rm_band": "vla_ls",
+                            "n_phi": 999_999,
+                            "channels": ch
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_nphi.status(), StatusCode::OK);
+        let bytes = resp_nphi.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(json["phi_rad_m2"].as_array().unwrap().len() <= 1_201);
     }
 }

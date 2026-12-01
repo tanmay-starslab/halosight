@@ -2214,16 +2214,16 @@ export class ShocksCavitiesModal {
 
   private exportActiveCsv(): void {
     let csv = '';
-    let filename = 'cgs_shocks.csv';
+    let filename = 'halosight_shocks.csv';
     if (this.activeTab === 'shocks' && this.shocksData) {
       csv = this.shocksData.csv;
-      filename = 'cgs_3d_shocks_spectrum.csv';
+      filename = 'halosight_3d_shocks_spectrum.csv';
     } else if (this.activeTab === 'rps' && this.rpsData) {
       csv = this.rpsData.csv;
-      filename = 'cgs_gunn_gott_rps.csv';
+      filename = 'halosight_gunn_gott_rps.csv';
     } else if (this.activeTab === 'cavities' && this.cavitiesData) {
       csv = this.cavitiesData.csv;
-      filename = 'cgs_xray_cavities.csv';
+      filename = 'halosight_xray_cavities.csv';
     }
     if (!csv) return;
     downloadTextFile(filename, csv, 'text/csv;charset=utf-8');
@@ -2250,7 +2250,7 @@ export class ShocksCavitiesModal {
       uisfx.play('select');
       this.opts.onNotify?.('Copied LaTeX table', label);
     } catch {
-      downloadTextFile('cgs_apj_table.tex', latex, 'application/x-tex;charset=utf-8');
+      downloadTextFile('halosight_apj_table.tex', latex, 'application/x-tex;charset=utf-8');
       uisfx.play('select');
       this.opts.onNotify?.('Downloaded LaTeX table', label);
     }

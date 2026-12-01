@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
@@ -943,12 +944,7 @@ export class ChemEvoModal {
       };
       if (format === 'csv' && data.csv) {
         const blob = new Blob([data.csv], { type: 'text/csv;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `cgs_chem_evo_${data.preset_id}.csv`;
-        a.click();
-        URL.revokeObjectURL(url);
+        triggerBlobDownload(blob, `halosight_chem_evo_${data.preset_id}.csv`);
         uisfx.play('select');
         this.opts.onNotify?.('Exported Chemical Evolution CSV', data.preset_label);
       } else if (format === 'latex' && data.apj_latex) {
@@ -958,12 +954,7 @@ export class ChemEvoModal {
           this.opts.onNotify?.('Copied ApJ LaTeX deluxetable*', data.preset_label);
         } catch {
           const blob = new Blob([data.apj_latex], { type: 'text/plain;charset=utf-8' });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = `cgs_chem_evo_${data.preset_id}.tex`;
-          a.click();
-          URL.revokeObjectURL(url);
+          triggerBlobDownload(blob, `halosight_chem_evo_${data.preset_id}.tex`);
           this.opts.onNotify?.('Downloaded ApJ LaTeX Table', data.preset_label);
         }
       }

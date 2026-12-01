@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
@@ -2112,13 +2113,8 @@ export class JwstAlmaModal {
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `cgs_nebular_${this.source}_${layer}.fits`;
-      a.click();
-      URL.revokeObjectURL(url);
-      this.opts.onNotify?.('Downloaded 2D Nebular FITS', `cgs_nebular_${this.source}_${layer}.fits`);
+      triggerBlobDownload(blob, `halosight_nebular_${this.source}_${layer}.fits`);
+      this.opts.onNotify?.('Downloaded 2D Nebular FITS', `halosight_nebular_${this.source}_${layer}.fits`);
     } catch (e) {
       this.opts.onNotify?.('FITS export failed', (e as Error).message);
     } finally {
@@ -2129,13 +2125,9 @@ export class JwstAlmaModal {
   private exportCsv(): void {
     if (!this.data?.csv) return;
     const blob = new Blob([this.data.csv], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `cgs_jwst_alma_${this.source}_z${this.redshift.toFixed(1)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-    this.opts.onNotify?.('Exported Metallicity & Photometry CSV', a.download);
+    const filename = `halosight_jwst_alma_${this.source}_z${this.redshift.toFixed(1)}.csv`;
+    triggerBlobDownload(blob, filename);
+    this.opts.onNotify?.('Exported Metallicity & Photometry CSV', filename);
   }
 
   private async copyLatex(): Promise<void> {

@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import {
   fetchEnvironmentAnalysis,
   fetchMorphologyAnalysis,
@@ -1893,14 +1894,9 @@ export class MorphEnvModal {
       );
     }
     const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `cgs_morph_env_${this.preset}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, `halosight_morph_env_${this.preset}.csv`);
     uisfx.play('select');
-    this.opts.onNotify?.('Exported morphology & cosmic web CSV', `cgs_morph_env_${this.preset}.csv`);
+    this.opts.onNotify?.('Exported morphology & cosmic web CSV', `halosight_morph_env_${this.preset}.csv`);
   }
 
   private exportPng(): void {
@@ -1936,10 +1932,10 @@ export class MorphEnvModal {
 
     const a = document.createElement('a');
     a.href = out.toDataURL('image/png');
-    a.download = `cgs_morph_env_${this.preset}.png`;
+    a.download = `halosight_morph_env_${this.preset}.png`;
     a.click();
     uisfx.play('select');
-    this.opts.onNotify?.('Saved 2x2 Morphology & Cosmic Web PNG', `cgs_morph_env_${this.preset}.png`);
+    this.opts.onNotify?.('Saved 2x2 Morphology & Cosmic Web PNG', `halosight_morph_env_${this.preset}.png`);
   }
 
   destroy(): void {

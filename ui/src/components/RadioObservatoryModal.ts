@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
@@ -778,15 +779,8 @@ export class RadioObservatoryModal {
         throw new Error(`HTTP ${res.status}`);
       }
       const blob = await res.blob();
-      const filename = `cgs_radio_${this.band}_${this.layer}.fits`;
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      const filename = `halosight_radio_${this.band}_${this.layer}.fits`;
+      triggerBlobDownload(blob, filename);
       uisfx.play('select');
       this.opts.onNotify?.('Downloaded 2D Radio FITS', filename);
     } catch (err) {
@@ -804,15 +798,8 @@ export class RadioObservatoryModal {
       return;
     }
     const blob = new Blob([this.hiData.csv], { type: 'text/csv;charset=utf-8' });
-    const filename = `cgs_hi21cm_${this.source}_i${this.inclinationDeg}.csv`;
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    const filename = `halosight_hi21cm_${this.source}_i${this.inclinationDeg}.csv`;
+    triggerBlobDownload(blob, filename);
     uisfx.play('select');
     this.opts.onNotify?.('Exported HI 21 cm & BTFR CSV', filename);
   }

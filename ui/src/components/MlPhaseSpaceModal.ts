@@ -964,7 +964,7 @@ export class MlPhaseSpaceModal {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = format === 'csv' ? 'cgs_ml_phase_space.csv' : 'cgs_ml_phase_space_apj.tex';
+      a.download = format === 'csv' ? 'halosight_ml_phase_space.csv' : 'halosight_ml_phase_space_apj.tex';
       document.body.appendChild(a);
       a.click();
       a.remove();

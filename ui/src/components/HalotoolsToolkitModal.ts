@@ -1,5 +1,8 @@
 import { API_BASE } from '../api/client';
+import { downloadTextFile } from '../lib/exportUtils';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { workspaceRouter } from '../state/workspaceRouter';
+import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 
@@ -545,6 +548,7 @@ export class HalotoolsToolkitModal {
   private runRequestGen = 0;
   private statusRequestGen = 0;
   private previouslyFocused: HTMLElement | null = null;
+  private resizeObserver: ResizeObserver | null = null;
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
     if (this.isOpenFlag && e.key === 'Escape' && !this.isPopoutMode) {
       e.preventDefault();
@@ -577,6 +581,14 @@ export class HalotoolsToolkitModal {
     }
     this.ensureDom();
     if (!this.el) return;
+    if (!this.resizeObserver) {
+      this.resizeObserver = observeElementResize(
+        this.el.querySelector('.ht-main') ?? this.el,
+        () => {
+          if (this.isOpenFlag) this.renderCharts();
+        },
+      );
+    }
     this.isOpenFlag = true;
     this.el.classList.add('open');
     this.el.classList.toggle('ht-popout', this.isPopoutMode);
@@ -614,6 +626,8 @@ export class HalotoolsToolkitModal {
 
   public destroy(): void {
     this.abortPendingRequests();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     if (typeof document !== 'undefined') {
       document.removeEventListener('keydown', this.handleKeyDown);
     }
@@ -1120,12 +1134,9 @@ export class HalotoolsToolkitModal {
     series: Array<{ label: string; color: string; dashed?: boolean; pts: Array<[number, number]> }>,
   ): void {
     const canvas = this.el?.querySelector<HTMLCanvasElement>(canvasSel);
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const w = canvas.width;
-    const h = canvas.height;
+    const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = '#0b1020';
     ctx.fillRect(0, 0, w, h);
@@ -1296,24 +1307,17 @@ export class HalotoolsToolkitModal {
   }
 
   private copyText(text: string, label: string): void {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(text).then(() => {
+    void copyTextToClipboard(text).then((ok) => {
+      if (ok) {
         this.opts.onNotify?.(`Copied ${label}`);
-      });
-    }
+      } else {
+        this.opts.onNotify?.(`Clipboard unavailable — unable to copy ${label}`);
+      }
+    });
   }
 
   private downloadText(content: string, filename: string, mime: string): void {
-    if (typeof document === 'undefined' || typeof URL === 'undefined') return;
-    const blob = new Blob([content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    downloadTextFile(content, filename, mime);
     this.opts.onNotify?.(`Downloaded ${filename}`);
   }
 }

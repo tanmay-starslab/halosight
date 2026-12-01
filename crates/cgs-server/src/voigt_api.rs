@@ -100,9 +100,99 @@ pub struct ParseSpectrumApiRequest {
     pub flux_err: Option<Vec<f64>>,
 }
 
+const MAX_SPECTRUM_API_PIXELS: usize = 65_536;
+const MAX_CONTINUUM_NODES: usize = 256;
+
 /// `POST /api/voigt/parse-spectrum` — Parse observed 1D spectrum (ASCII/CSV/FITS) or load demo doublet,
 /// with optional monotone cubic Hermite (PCHIP) continuum spline normalization.
 pub async fn voigt_parse_spectrum_handler(Json(req): Json<ParseSpectrumApiRequest>) -> Response {
+    if let Some(ref nodes) = req.continuum_nodes {
+        if nodes.len() > MAX_CONTINUUM_NODES {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "continuum_nodes length {} exceeds maximum {MAX_CONTINUUM_NODES}",
+                        nodes.len()
+                    )
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(ref vel) = req.vel_kms {
+        if vel.len() > MAX_SPECTRUM_API_PIXELS {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "vel_kms length {} exceeds maximum {MAX_SPECTRUM_API_PIXELS} pixels",
+                        vel.len()
+                    )
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(ref flux) = req.flux_raw {
+        if flux.len() > MAX_SPECTRUM_API_PIXELS {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "flux_raw length {} exceeds maximum {MAX_SPECTRUM_API_PIXELS} pixels",
+                        flux.len()
+                    )
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(ref err) = req.flux_err {
+        if err.len() > MAX_SPECTRUM_API_PIXELS {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "flux_err length {} exceeds maximum {MAX_SPECTRUM_API_PIXELS} pixels",
+                        err.len()
+                    )
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let (Some(ref vel), Some(ref flux)) = (&req.vel_kms, &req.flux_raw) {
+        if vel.len() != flux.len() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "vel_kms length ({}) must equal flux_raw length ({})",
+                        vel.len(),
+                        flux.len()
+                    )
+                })),
+            )
+                .into_response();
+        }
+        if let Some(ref err) = req.flux_err {
+            if err.len() != vel.len() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "flux_err length ({}) must equal vel_kms length ({})",
+                            err.len(),
+                            vel.len()
+                        )
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
         if let Some(ref preset) = req.preset {
             if !preset.trim().is_empty() {
@@ -352,5 +442,78 @@ mod tests {
                 .unwrap();
         assert!(j_aod["strong"]["log10_n_a"].as_f64().unwrap() > 14.0);
         assert!(j_aod["weak"]["log10_n_a"].as_f64().unwrap() > j_aod["strong"]["log10_n_a"].as_f64().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_api_voigt_parse_spectrum_bounds_and_length_checks() {
+        let app = test_router();
+
+        // 1. continuum_nodes > 256 rejected with 400
+        let too_many_nodes: Vec<serde_json::Value> = (0..257)
+            .map(|i| serde_json::json!({ "x": i as f64, "y": 1.0 }))
+            .collect();
+        let resp_nodes = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voigt/parse-spectrum")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset": "demo_cos_ovi",
+                            "continuum_nodes": too_many_nodes
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_nodes.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Mismatched vel_kms and flux_raw lengths rejected with 400
+        let resp_mismatch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voigt/parse-spectrum")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "vel_kms": [-10.0, 0.0, 10.0],
+                            "flux_raw": [1.0, 0.8],
+                            "continuum_nodes": [{ "x": -10.0, "y": 1.0 }, { "x": 10.0, "y": 1.0 }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_mismatch.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Mismatched flux_err length rejected with 400
+        let resp_err_mismatch = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voigt/parse-spectrum")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "vel_kms": [-10.0, 0.0, 10.0],
+                            "flux_raw": [1.0, 0.8, 1.0],
+                            "flux_err": [0.05],
+                            "continuum_nodes": [{ "x": -10.0, "y": 1.0 }, { "x": 10.0, "y": 1.0 }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_err_mismatch.status(), StatusCode::BAD_REQUEST);
     }
 }

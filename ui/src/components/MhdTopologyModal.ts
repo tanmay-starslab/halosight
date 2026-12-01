@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
@@ -1792,14 +1793,10 @@ export class MhdTopologyModal {
   private downloadCsv(): void {
     if (!this.data?.csv) return;
     const blob = new Blob([this.data.csv], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `cgs_mhd_${this.source}_${this.rmBand}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    const filename = `halosight_mhd_${this.source}_${this.rmBand}.csv`;
+    triggerBlobDownload(blob, filename);
     uisfx.play('select');
-    this.opts.onNotify?.('Exported MHD & RM Synthesis CSV', a.download);
+    this.opts.onNotify?.('Exported MHD & RM Synthesis CSV', filename);
   }
 
   private async copyApjLatex(): Promise<void> {
@@ -1810,13 +1807,9 @@ export class MhdTopologyModal {
       this.opts.onNotify?.('Copied ApJ LaTeX table', 'Ready to paste into manuscript');
     } catch {
       const blob = new Blob([this.data.apj_latex], { type: 'text/plain;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `cgs_mhd_${this.source}.tex`;
-      a.click();
-      URL.revokeObjectURL(url);
-      this.opts.onNotify?.('Downloaded ApJ LaTeX table', a.download);
+      const filename = `halosight_mhd_${this.source}.tex`;
+      triggerBlobDownload(blob, filename);
+      this.opts.onNotify?.('Downloaded ApJ LaTeX table', filename);
     }
   }
 

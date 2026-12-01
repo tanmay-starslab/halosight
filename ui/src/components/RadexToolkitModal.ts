@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
@@ -627,12 +628,7 @@ export class RadexToolkitModal {
         if (!key || !this.result) return;
         const filename = key === 'radex_inp' ? 'radex.inp' : 'run_despotic.py';
         const blob = new Blob([this.result[key]], { type: 'text/plain;charset=utf-8' });
-        const href = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = href;
-        a.download = filename;
-        a.click();
-        URL.revokeObjectURL(href);
+        triggerBlobDownload(blob, filename);
       });
     });
 
