@@ -74,7 +74,10 @@ impl TransientsLightcurveApiRequest {
         Ok(TransientLightcurveRequest {
             kind,
             redshift: self.redshift.filter(|v| v.is_finite()),
-            distance_mpc: self.distance_mpc.filter(|v| v.is_finite() && *v > 0.0),
+            distance_mpc: self
+                .distance_mpc
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.clamp(0.01, 1.0e6)),
             m_ej_msun: self.m_ej_msun.filter(|v| v.is_finite() && *v > 0.0),
             m_ni_msun: self.m_ni_msun.filter(|v| v.is_finite() && *v >= 0.0),
             e_kin_51: self.e_kin_51.filter(|v| v.is_finite() && *v > 0.0),

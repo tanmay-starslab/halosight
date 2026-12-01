@@ -44,15 +44,15 @@ HaloSight loads cosmological hydrodynamical simulations (IllustrisTNG/AREPO, FIR
 
 All screenshots below are un-retouched captures from Research Mode and adapt to GitHub Light and Dark themes.
 
-### 3D Volumetric Halo and Linked 12-Ion Spectra
+### 3D Volumetric Halo and Linked 16-Ion Spectra
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/studio-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/readme/studio-light.png">
-  <img src="docs/readme/studio-dark.png" alt="HaloSight Research Mode showing the Atlas catalog sidebar, 3D WebGL2 TNG50-1 halo, and 12-ion absorption spectra grid" width="100%">
+  <img src="docs/readme/studio-dark.png" alt="HaloSight Research Mode showing the Atlas catalog sidebar, 3D WebGL2 TNG50-1 halo, and 16-ion absorption spectra grid (12-ion subset visible in viewport)" width="100%">
 </picture>
 
-*Split Research workspace: simulation Atlas (left), 3D volumetric gas density with active quasar sightline (center), and 12-ion synthetic absorption grid with column density readouts and instrument LSF controls (right).*
+*Split Research workspace: simulation Atlas (left), 3D volumetric gas density with active quasar sightline (center), and 16-ion synthetic absorption grid (showing 12 ions in the default viewport) with column density readouts and instrument LSF controls (right).*
 
 ### High-Resolution Ion Zoom and Voigt Component Decomposition
 

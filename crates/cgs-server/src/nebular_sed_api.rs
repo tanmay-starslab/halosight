@@ -183,8 +183,14 @@ fn build_core_request(
         view: req.view.clone().unwrap_or_else(|| "face".to_string()),
         dust_law,
         redshift: z,
-        agn_eddington_override: req.agn_eddington_override,
-        dust_temp_cold_k: req.dust_temp_cold_k,
+        agn_eddington_override: req
+            .agn_eddington_override
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 10.0)),
+        dust_temp_cold_k: req
+            .dust_temp_cold_k
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(10.0, 200.0)),
         dust_beta: req.dust_beta.unwrap_or(1.8).clamp(1.0, 2.5),
         pah_fraction: req.pah_fraction.unwrap_or(0.045).clamp(0.005, 0.12),
         n_radial_bins: req.n_radial_bins.unwrap_or(12).clamp(6, 24),
