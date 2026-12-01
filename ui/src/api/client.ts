@@ -3,20 +3,26 @@ import { APP_VERSION, EMISSION_LINE_MAP, EMISSION_LINES_12, FIELD_MAP, IONS_16 }
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import {
   cleanTngApiKey,
+  clearTngApiKey,
   getTngSessionApiKey,
   isTngRememberSessionEnabled,
+  isTngSessionOnlyMode,
   setTngRememberSessionEnabled,
   setTngSessionApiKey,
+  setTngSessionOnlyMode,
   subscribeTngSessionApiKey,
 } from '../state/tngKey';
 import { snrPerPixel } from '../lib/kinematics';
 
 export {
   cleanTngApiKey,
+  clearTngApiKey,
   getTngSessionApiKey,
   isTngRememberSessionEnabled,
+  isTngSessionOnlyMode,
   setTngRememberSessionEnabled,
   setTngSessionApiKey,
+  setTngSessionOnlyMode,
   subscribeTngSessionApiKey,
 };
 import type {

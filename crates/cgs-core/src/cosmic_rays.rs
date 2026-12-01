@@ -1107,7 +1107,6 @@ pub fn solve_spherical_cr_profile(
         r_face[n] = r_cm[n - 1] * ratio_last;
     }
 
-    // Small numerical diffusion floor only when kappa_eff == 0 so pure-streaming stays strictly non-singular
     let k_use = kappa_eff_cm2_s.max(0.0);
 
     let mut sub = vec![0.0_f64; n]; // a_i (coeff of e_{i-1})
@@ -1189,7 +1188,14 @@ pub fn solve_spherical_cr_profile(
         if i > 0 {
             sub[i] = -(g_left + f_adv_left);
         }
-        diag[i] = (g_left + g_right + enthalpy_work_diag + cool_coeff).max(1.0e-30);
+        let d_i = g_left + g_right + enthalpy_work_diag + cool_coeff;
+        if !d_i.is_finite() || d_i <= 0.0 {
+            // Singular or non-M-matrix shell (e.g., zero diffusion, zero cooling, and zero
+            // outgoing streaming/advection flux): reject explicitly rather than flooring to a
+            // tiny constant that would fabricate enormous CR energies and break conservation.
+            return vec![0.0; n];
+        }
+        diag[i] = d_i;
         if i + 1 < n {
             sup[i] = -g_right;
         }
@@ -1202,7 +1208,10 @@ pub fn solve_spherical_cr_profile(
     c_prime[0] = sup[0] / diag[0];
     d_prime[0] = rhs[0] / diag[0];
     for i in 1..n {
-        let denom = (diag[i] - sub[i] * c_prime[i - 1]).max(1.0e-30);
+        let denom = diag[i] - sub[i] * c_prime[i - 1];
+        if !denom.is_finite() || denom <= 0.0 {
+            return vec![0.0; n];
+        }
         c_prime[i] = if i + 1 < n { sup[i] / denom } else { 0.0 };
         d_prime[i] = (rhs[i] - sub[i] * d_prime[i - 1]) / denom;
     }
@@ -2604,6 +2613,127 @@ mod tests {
                 "[{mode:?}, adv={include_advection}] non-monotonic energy balance ratio = {balance_ratio:.12} deviated from 1.0"
             );
         }
+    }
+
+    #[test]
+    fn sharp_area_weighted_velocity_drop_and_singular_shell_handling() {
+        let n = 32;
+        let r_min = 1.0_f64;
+        let r_max = 100.0_f64;
+        let r_kpc: Vec<f64> = (0..n)
+            .map(|i| r_min * (r_max / r_min).powf(i as f64 / (n - 1) as f64))
+            .collect();
+        let zeros = vec![0.0_f64; n];
+        let e_dot_cr = 1.0e41_f64;
+
+        let r_cm: Vec<f64> = r_kpc.iter().map(|&r| r * KPC_CM).collect();
+        let mut r_face = vec![0.0_f64; n + 1];
+        let ratio0 = (r_cm[1] / r_cm[0]).sqrt();
+        r_face[0] = r_cm[0] / ratio0;
+        for i in 0..(n - 1) {
+            r_face[i + 1] = (r_cm[i] * r_cm[i + 1]).sqrt();
+        }
+        let ratio_last = (r_cm[n - 1] / r_cm[n - 2]).sqrt();
+        r_face[n] = r_cm[n - 1] * ratio_last;
+
+        // Case 1: Pure streaming (kappa = 0, no cooling) with a sharp >100x drop in v_tot(r),
+        // causing the area-weighted outward flux f_adv = 4*pi*r^2*v to drop well below the
+        // (gamma_CR - 1) / gamma_CR = 0.25 threshold between adjacent faces.
+        let v_sharp_drop: Vec<f64> = (0..n)
+            .map(|i| if (12..=18).contains(&i) { 1.0 } else { 200.0 })
+            .collect();
+
+        let e_cr = solve_spherical_cr_profile(
+            &r_kpc,
+            &zeros,
+            &zeros,
+            &v_sharp_drop,
+            0.0,
+            e_dot_cr,
+            false,
+        );
+        assert_eq!(e_cr.len(), n);
+        assert!(e_cr[0].is_finite() && e_cr[0] > 0.0);
+
+        let mut saw_sharp_area_flux_drop = false;
+        let mut total_work = 0.0_f64;
+        for i in 0..n {
+            assert!(
+                e_cr[i].is_finite() && e_cr[i] > 0.0 && e_cr[i] < 1.0e6 * e_cr[0],
+                "shell {i}: e_cr = {:.4e} must be finite, positive, and bounded (e0 = {:.4e})",
+                e_cr[i],
+                e_cr[0]
+            );
+
+            let f_left = if i == 0 {
+                0.0
+            } else {
+                let v_l = 0.5 * (v_sharp_drop[i - 1] + v_sharp_drop[i]) * 1.0e5;
+                4.0 * PI * r_face[i] * r_face[i] * v_l
+            };
+            let f_right = if i + 1 == n {
+                4.0 * PI * r_face[n] * r_face[n] * (v_sharp_drop[i] * 1.0e5)
+            } else {
+                let v_r = 0.5 * (v_sharp_drop[i] + v_sharp_drop[i + 1]) * 1.0e5;
+                4.0 * PI * r_face[i + 1] * r_face[i + 1] * v_r
+            };
+
+            if i > 0 && f_right < 0.25 * f_left {
+                saw_sharp_area_flux_drop = true;
+            }
+
+            // Verify exact unfloored discrete balance in every shell
+            let df_exp = (f_right - f_left).max(0.0);
+            let diag_i = f_right + (GAMMA_CR - 1.0) * df_exp;
+            let lhs_i = diag_i * e_cr[i] - if i > 0 { f_left * e_cr[i - 1] } else { 0.0 };
+            let rhs_i = if i == 0 { e_dot_cr } else { 0.0 };
+            assert!(
+                (lhs_i - rhs_i).abs() / e_dot_cr < 1.0e-12,
+                "shell {i}: discrete residual {:.4e} exceeded tolerance",
+                (lhs_i - rhs_i).abs() / e_dot_cr
+            );
+
+            if i > 0 {
+                total_work += if f_right >= f_left {
+                    (GAMMA_CR - 1.0) * f_left * (e_cr[i - 1] - e_cr[i])
+                } else {
+                    (GAMMA_CR - 1.0) * (f_left * e_cr[i - 1] - f_right * e_cr[i])
+                };
+            }
+        }
+        assert!(
+            saw_sharp_area_flux_drop,
+            "test profile must exercise f_adv_right < 0.25 * f_adv_left"
+        );
+
+        let outer_flux =
+            GAMMA_CR * 4.0 * PI * r_face[n] * r_face[n] * (v_sharp_drop[n - 1] * 1.0e5) * e_cr[n - 1];
+        let balance_ratio = (total_work + outer_flux) / e_dot_cr;
+        assert!(
+            (balance_ratio - 1.0).abs() < 1.0e-12,
+            "pure-streaming sharp-drop energy balance ratio = {balance_ratio:.15} deviated from 1.0"
+        );
+
+        // Case 2: Singular zero-transport shell (kappa = 0, no cooling, v_tot = 0 across adjacent
+        // shells -> diag[i] == 0). Must be rejected cleanly rather than floored to 1e-30.
+        let v_stagnant: Vec<f64> = (0..n)
+            .map(|i| if (14..=16).contains(&i) { 0.0 } else { 100.0 })
+            .collect();
+        let e_singular = solve_spherical_cr_profile(
+            &r_kpc,
+            &zeros,
+            &zeros,
+            &v_stagnant,
+            0.0,
+            e_dot_cr,
+            false,
+        );
+        assert_eq!(e_singular.len(), n);
+        assert!(
+            e_singular.iter().all(|&val| val == 0.0),
+            "singular zero-transport shell must be rejected rather than floored to 1e-30; got max = {:.4e}",
+            e_singular.iter().copied().fold(0.0_f64, f64::max)
+        );
     }
 
     #[test]
