@@ -188,7 +188,7 @@ pub fn flag_sightline_anomalies(
         let temp = cell.temp_k;
         let z_met = cell.z_zsun;
 
-        if nh.is_finite() && nh > 0.0 {
+        let nh_clamped = if nh.is_finite() && nh > 0.0 {
             let lnh = nh.log10();
             log_nh_vals.push(lnh);
             let cell_col = nh * dl_cm;
@@ -202,25 +202,26 @@ pub fn flag_sightline_anomalies(
             if cell_col >= 1e18 && cell.v_los_kms.is_finite() {
                 max_hvc_cell_v = max_hvc_cell_v.max(cell.v_los_kms.abs());
             }
-        }
-
-        if temp.is_finite() && temp > 0.0 {
-            log_t_vals.push(temp.log10());
-        }
-
-        let nh_clamped = !nh.is_finite() || nh <= 0.0 || {
-            let lnh = nh.log10();
             !(NH_MIN..=NH_MAX).contains(&lnh)
+        } else {
+            true
         };
-        let t_clamped = !temp.is_finite() || temp <= 0.0 || {
+
+        let t_clamped = if temp.is_finite() && temp > 0.0 {
             let lt = temp.log10();
+            log_t_vals.push(lt);
             !(T_MIN..=T_MAX).contains(&lt)
+        } else {
+            true
         };
-        let zmet_clamped = !z_met.is_finite() || z_met <= 0.0 || {
-            let lz = z_met.log10();
-            !(Z_MIN..=Z_MAX).contains(&lz)
-        };
-        if z_clamped || nh_clamped || t_clamped || zmet_clamped {
+
+        if z_clamped
+            || nh_clamped
+            || t_clamped
+            || !z_met.is_finite()
+            || z_met <= 0.0
+            || !(Z_MIN..=Z_MAX).contains(&z_met.log10())
+        {
             lut_clamped_cells += 1;
         }
     }
@@ -677,5 +678,47 @@ mod tests {
         dense_zero_sfr.z_zsun = 1.5;
         assert!(is_eeos_cell(&eagle, &metal_rich_sf, true));
         assert!(!is_eeos_cell(&eagle, &dense_zero_sfr, true));
+    }
+
+    #[test]
+    fn test_sightline_anomalies_single_log10_and_short_circuit_parity() {
+        let snap = GasSnapshot::generate_synthetic_cgm(8, 19);
+        let make_cell = |idx: usize, nh: f64, temp: f64, z: f64, v: f64| RayCellSample {
+            s_kpc: idx as f64,
+            dl_kpc: 1.5,
+            v_los_kms: v,
+            nh_cm3: nh,
+            temp_k: temp,
+            z_zsun: z,
+            cell_index: idx,
+            ion_densities: [0.0; crate::ionization::NUM_IONS],
+        };
+        let samples = vec![
+            make_cell(0, 1e-3, 1e5, 0.3, 10.0),      // all in-bounds
+            make_cell(1, 1e-12, 1e5, 0.3, 0.0),      // nh clamped
+            make_cell(2, 1e-3, 1e10, 0.3, 0.0),      // T clamped
+            make_cell(3, 1e-3, 1e5, 1e-9, 0.0),      // Z clamped
+            make_cell(4, 0.0, 1e5, 0.3, 0.0),        // non-positive nh
+            make_cell(5, f64::NAN, f64::INFINITY, -1.0, f64::NAN), // non-finite
+            make_cell(6, 1e-2, 5e4, 0.5, -25.0),     // all in-bounds
+        ];
+
+        let diag = flag_sightline_anomalies(&snap, &samples, &[], None, Some(0.5));
+        // Cells 1, 2, 3, 4, 5 are clamped (5 of 7); cells 0 and 6 are in-bounds
+        let expected_clamped = 5.0_f32 / 7.0_f32;
+        assert!(
+            (diag.provenance.lut_clamped_fraction - expected_clamped).abs() <= 1e-6,
+            "got {} vs {}",
+            diag.provenance.lut_clamped_fraction,
+            expected_clamped
+        );
+        // Valid nh: 1e-3, 1e-12, 1e-3, 1e-3, 1e-2 -> sorted log10: [-12, -3, -3, -3, -2] -> median = -3.0
+        assert!((diag.provenance.median_log_nh.unwrap() - (-3.0)).abs() <= 1e-12);
+        // Valid T: 1e5, 1e5, 1e10, 1e5, 1e5, 5e4 -> sorted log10: [log10(5e4), 5, 5, 5, 5, 10] -> median = 5.0
+        assert!((diag.provenance.median_log_t.unwrap() - 5.0).abs() <= 1e-12);
+
+        // Out-of-bounds redshift forces all cells clamped even if (nH, T, Z) are valid
+        let diag_z = flag_sightline_anomalies(&snap, &samples[..1], &[], None, Some(99.0));
+        assert_eq!(diag_z.provenance.lut_clamped_fraction, 1.0);
     }
 }
