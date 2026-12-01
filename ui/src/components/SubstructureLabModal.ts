@@ -133,6 +133,7 @@ interface SatellitePlanePoint {
   proj_minor_kpc: number;
   pole_lon_deg: number;
   pole_lat_deg: number;
+  has_valid_pole?: boolean;
   is_corotating: boolean;
   log10_mstar: number;
   v_max_kms: number;
@@ -2007,8 +2008,11 @@ export class SubstructureLabModal {
       ctx.stroke();
     }
 
-    // Satellite orbital poles
+    // Satellite orbital poles (omit satellites with undefined orbital angular momentum)
+    let validPoleCount = 0;
     for (const sat of d.planes.satellites) {
+      if (sat.has_valid_pole === false) continue;
+      validPoleCount += 1;
       const [px, py] = aitoff(sat.pole_lon_deg, sat.pole_lat_deg);
       ctx.fillStyle = sat.is_corotating ? pal.secondary : pal.danger;
       ctx.strokeStyle = pal.plotBg;
@@ -2029,14 +2033,18 @@ export class SubstructureLabModal {
     ctx.arc(nx, ny, 7, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Mean orbital pole marker
-    const mLon = (Math.atan2(d.planes.mean_orbital_pole[1], d.planes.mean_orbital_pole[0]) * 180) / Math.PI;
-    const mLat = (Math.asin(Math.max(-1, Math.min(1, d.planes.mean_orbital_pole[2]))) * 180) / Math.PI;
-    const [mx, my] = aitoff(mLon, mLat);
-    ctx.fillStyle = pal.gold;
-    ctx.beginPath();
-    ctx.arc(mx, my, 4.2, 0, Math.PI * 2);
-    ctx.fill();
+    // Mean orbital pole marker (omit when undefined: zero vector or < 2 valid poles)
+    const [mxVec, myVec, mzVec] = d.planes.mean_orbital_pole;
+    const meanPoleNorm = Math.hypot(mxVec, myVec, mzVec);
+    if (validPoleCount >= 2 && Number.isFinite(meanPoleNorm) && meanPoleNorm > 1e-9) {
+      const mLon = (Math.atan2(myVec / meanPoleNorm, mxVec / meanPoleNorm) * 180) / Math.PI;
+      const mLat = (Math.asin(Math.max(-1, Math.min(1, mzVec / meanPoleNorm))) * 180) / Math.PI;
+      const [mx, my] = aitoff(mLon, mLat);
+      ctx.fillStyle = pal.gold;
+      ctx.beginPath();
+      ctx.arc(mx, my, 4.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
 
     drawMathText(
       ctx,

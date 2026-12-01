@@ -395,6 +395,8 @@ pub struct SatellitePlanePoint {
     pub proj_minor_kpc: f64,
     pub pole_lon_deg: f64,
     pub pole_lat_deg: f64,
+    #[serde(default)]
+    pub has_valid_pole: bool,
     pub is_corotating: bool,
     pub log10_mstar: f64,
     pub v_max_kms: f64,
@@ -2044,12 +2046,13 @@ pub fn compute_plane_of_satellites(
         .iter()
         .zip(per_sat_poles.iter())
         .map(|(s, &(pole_opt, corot))| {
-            let (lon, lat) = match pole_opt {
+            let (has_valid_pole, lon, lat) = match pole_opt {
                 Some(pole) => (
+                    true,
                     pole[1].atan2(pole[0]).to_degrees(),
                     pole[2].clamp(-1.0, 1.0).asin().to_degrees(),
                 ),
-                None => (0.0, 0.0),
+                None => (false, 0.0, 0.0),
             };
             SatellitePlanePoint {
                 subhalo_id: s.id,
@@ -2061,6 +2064,7 @@ pub fn compute_plane_of_satellites(
                 proj_minor_kpc: dot3(s.pos_kpc, plane_normal),
                 pole_lon_deg: lon,
                 pole_lat_deg: lat,
+                has_valid_pole,
                 is_corotating: corot,
                 log10_mstar: if s.m_star_msun > 0.0 {
                     s.m_star_msun.log10()
@@ -2631,6 +2635,7 @@ mod tests {
         assert_eq!(res_pos.pole_dispersion_deg, 90.0);
         assert_eq!(res_pos.mean_orbital_pole, [0.0, 0.0, 0.0]);
         assert!(res_pos.satellites.iter().all(|s| !s.is_corotating));
+        assert!(res_pos.satellites.iter().all(|s| !s.has_valid_pole));
 
         // 2. Purely radial velocities (v parallel to r => |r x v| == 0)
         let radial_only: Vec<SubhaloRecord> = pos_only
@@ -2649,6 +2654,7 @@ mod tests {
         assert_eq!(res_rad.pole_dispersion_deg, 90.0);
         assert_eq!(res_rad.mean_orbital_pole, [0.0, 0.0, 0.0]);
         assert!(res_rad.satellites.iter().all(|s| !s.is_corotating));
+        assert!(res_rad.satellites.iter().all(|s| !s.has_valid_pole));
 
         // 3. Single valid orbital pole (k = 1 < 2 => coherence still undefined)
         let mut single_vel = pos_only.clone();
@@ -2660,6 +2666,16 @@ mod tests {
         assert_eq!(res_one.pole_dispersion_deg, 90.0);
         assert_eq!(res_one.mean_orbital_pole, [0.0, 0.0, 0.0]);
         assert!(res_one.satellites.iter().all(|s| !s.is_corotating));
+        assert_eq!(
+            res_one.satellites.iter().filter(|s| s.has_valid_pole).count(),
+            1
+        );
+        assert!(res_one
+            .satellites
+            .iter()
+            .find(|s| s.subhalo_id == 1)
+            .unwrap()
+            .has_valid_pole);
     }
 
     #[test]
@@ -2706,9 +2722,21 @@ mod tests {
             "Expected non-significant p_value_poles (> 0.05) for k=4 null at 45 deg, got {:.4}",
             res.p_value_poles
         );
-        // Missing-velocity satellites must not be flagged as co-rotating
+        // Missing-velocity satellites must not be flagged as co-rotating or having valid poles,
+        // while real poles at (0 deg, 0 deg) (subhalo_id 1..=2) remain distinguishable via has_valid_pole.
         for sat in &res.satellites {
-            if sat.subhalo_id > 4 {
+            if sat.subhalo_id <= 4 {
+                assert!(
+                    sat.has_valid_pole,
+                    "Satellite {} with valid velocity must have has_valid_pole = true",
+                    sat.subhalo_id
+                );
+            } else {
+                assert!(
+                    !sat.has_valid_pole,
+                    "Satellite {} without velocity must have has_valid_pole = false",
+                    sat.subhalo_id
+                );
                 assert!(
                     !sat.is_corotating,
                     "Satellite {} without velocity must have is_corotating = false",
