@@ -3009,7 +3009,28 @@ export class SpectraPane {
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
           target.isContentEditable);
-      if (!inEditable) {
+      const isVisibleElement = (el: HTMLElement): boolean => {
+        if (!el.isConnected || el.hidden) return false;
+        if (el.closest('[hidden]')) return false;
+        if (el.getAttribute('aria-hidden') === 'true' || el.closest('[aria-hidden="true"]')) {
+          return false;
+        }
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') return false;
+        return el.getClientRects().length > 0;
+      };
+      const hasOpenModalBackdrop = Array.from(
+        document.querySelectorAll<HTMLElement>(
+          '.modal-backdrop.open, .vo-backdrop.open, .ion-zoom-backdrop.open, .palette-backdrop.open',
+        ),
+      ).some(isVisibleElement);
+      const hasOpenAriaModal = Array.from(
+        document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'),
+      ).some(isVisibleElement);
+      const modalOpen =
+        hasOpenModalBackdrop || hasOpenAriaModal || Boolean(target?.closest('[role="dialog"]'));
+      const isVisible = isVisibleElement(this.el);
+      if (!inEditable && !modalOpen && isVisible) {
         e.preventDefault();
         this.toggleControlsBar();
       }
@@ -3396,7 +3417,9 @@ export class SpectraPane {
     clearBtn.className = 'spectra-subset-clear';
     clearBtn.setAttribute('data-subset-badge-clear', '');
     clearBtn.setAttribute('aria-label', 'Clear brushed subset');
-    clearBtn.title = 'Clear brushed subset (Esc)';
+    clearBtn.setAttribute('data-tip-title', 'Clear Brushed Subset');
+    clearBtn.setAttribute('data-tip', 'Clear the active brushed velocity subset.');
+    clearBtn.setAttribute('data-tip-shortcut', 'Esc');
     clearBtn.textContent = '×';
 
     this.subsetContribBadgeEl.replaceChildren(swatchEl, labelEl, clearBtn);
@@ -4043,7 +4066,8 @@ export class SpectraPane {
               data-action="snap-hosted"
               data-slot="snap-hosted-btn"
               hidden
-              title="Return to real hosted THOR sightline spectrum"
+              data-tip-title="Return to Hosted Spectrum"
+              data-tip="Return to real hosted THOR sightline spectrum."
               style="height:24px;font-size:11px;"
             >↩ Hosted</button>
             <button
@@ -4080,14 +4104,16 @@ export class SpectraPane {
                 class="mini-pill-btn sf-reset-btn"
                 data-action="finder-reset"
                 data-slot="sf-reset-btn"
-                title="Reset filter and restore all sightlines"
+                data-tip-title="Reset Sightline Filter"
+                data-tip="Reset filter and restore all sightlines."
                 hidden
               >Reset</button>
               <button
                 type="button"
                 class="icon-btn-flat"
                 data-action="close-finder"
-                title="Close (Esc)"
+                data-tip-title="Close Sightline Finder"
+                data-tip-shortcut="Esc"
                 aria-label="Close Smart Sightline Finder"
               >×</button>
             </div>
@@ -4095,11 +4121,11 @@ export class SpectraPane {
 
           <div class="sf-presets" role="group" aria-label="Scientific sightline presets">
             <button type="button" class="sf-preset-chip active" data-sf-preset="all">All</button>
-            <button type="button" class="sf-preset-chip" data-sf-preset="strong-ovi" title="log N(O VI) ≥ 14.5 cm⁻²">Strong O VI</button>
-            <button type="button" class="sf-preset-chip" data-sf-preset="lls-dla" title="log N(H I) ≥ 17.2 cm⁻²">LLS / DLA</button>
-            <button type="button" class="sf-preset-chip" data-sf-preset="multiphase" title="log N(Mg II) ≥ 12.5 and log N(O VI) ≥ 14.0">Multiphase</button>
-            <button type="button" class="sf-preset-chip" data-sf-preset="outflow" title="Folded minor-axis cone Φ ≥ 60°">Outflow (Φ ≥ 60°)</button>
-            <button type="button" class="sf-preset-chip" data-sf-preset="disk" title="Folded major-axis plane Φ ≤ 30°">Disk (Φ ≤ 30°)</button>
+            <button type="button" class="sf-preset-chip" data-sf-preset="strong-ovi" data-tip-title="Strong O VI" data-tip="log N(O VI) ≥ 14.5 cm⁻²">Strong O VI</button>
+            <button type="button" class="sf-preset-chip" data-sf-preset="lls-dla" data-tip-title="LLS / DLA" data-tip="log N(H I) ≥ 17.2 cm⁻²">LLS / DLA</button>
+            <button type="button" class="sf-preset-chip" data-sf-preset="multiphase" data-tip-title="Multiphase Sightlines" data-tip="log N(Mg II) ≥ 12.5 and log N(O VI) ≥ 14.0">Multiphase</button>
+            <button type="button" class="sf-preset-chip" data-sf-preset="outflow" data-tip-title="Outflow Cone" data-tip="Folded minor-axis cone Φ ≥ 60°">Outflow (Φ ≥ 60°)</button>
+            <button type="button" class="sf-preset-chip" data-sf-preset="disk" data-tip-title="Disk Plane" data-tip="Folded major-axis plane Φ ≤ 30°">Disk (Φ ≤ 30°)</button>
           </div>
 
           <div class="sf-controls">
@@ -4256,28 +4282,28 @@ export class SpectraPane {
                     <div class="spectra-popover-title">Instrument &amp; Display</div>
                     <div class="spectra-popover-sub mono" data-slot="source-badge">THOR / CLOUDY c17.03 (HF SSD)</div>
                   </div>
-                  <button type="button" class="icon-btn-flat" data-action="close-controls" title="Close (Esc)" aria-label="Close controls">×</button>
+                  <button type="button" class="icon-btn-flat" data-action="close-controls" data-tip-title="Close Controls" data-tip-shortcut="Esc" aria-label="Close controls">×</button>
                 </div>
 
                 <div class="spectra-popover-section">
                   <div class="field-group-label">Spectrum Layers</div>
                   <div class="spectra-display-checks" role="group" aria-label="Spectrum display layers">
-                    <button type="button" role="checkbox" aria-checked="true" class="spectra-layer-check" data-toggle="intrinsic" title="Intrinsic unconvolved profile">
+                    <button type="button" role="checkbox" aria-checked="true" class="spectra-layer-check" data-toggle="intrinsic" data-tip-title="Intrinsic Profile" data-tip="Toggle the intrinsic unconvolved absorption profile.">
                       <span class="check-box" aria-hidden="true">✓</span>
                       <span class="swatch swatch-intrinsic"></span>
                       <span>Intrinsic</span>
                     </button>
-                    <button type="button" role="checkbox" aria-checked="true" class="spectra-layer-check" data-toggle="noise" title="Simulated Gaussian photon noise">
+                    <button type="button" role="checkbox" aria-checked="true" class="spectra-layer-check" data-toggle="noise" data-tip-title="Photon Noise" data-tip="Toggle simulated Gaussian photon noise.">
                       <span class="check-box" aria-hidden="true">✓</span>
                       <span class="swatch swatch-noise"></span>
                       <span>Noise</span>
                     </button>
-                    <button type="button" role="checkbox" aria-checked="true" class="spectra-layer-check" data-toggle="voigt" title="LSF-convolved Voigt fit">
+                    <button type="button" role="checkbox" aria-checked="true" class="spectra-layer-check" data-toggle="voigt" data-tip-title="Voigt Fit" data-tip="Toggle LSF-convolved Voigt profile fit.">
                       <span class="check-box" aria-hidden="true">✓</span>
                       <span class="swatch swatch-voigt"></span>
                       <span>Voigt</span>
                     </button>
-                    <button type="button" role="checkbox" aria-checked="false" class="spectra-layer-check" data-action="toggle-explanations" title="Toggle Physical Intuition explanations">
+                    <button type="button" role="checkbox" aria-checked="false" class="spectra-layer-check" data-action="toggle-explanations" data-tip-title="Physical Intuition" data-tip="Toggle Physical Intuition explanation cards.">
                       <span class="check-box" aria-hidden="true">✓</span>
                       <span>Show Explanations</span>
                     </button>
@@ -4313,7 +4339,7 @@ export class SpectraPane {
                 <div class="spectra-popover-section">
                   <div class="field-group-label">Spectrograph</div>
                   <div class="obs-popover-row">
-                    <select class="obs-select" data-spectra-uv-lsf aria-label="UV line spread function" title="Tabulated STScI COS LSFs (lifetime position 4) with non-Gaussian wings, applied to lines at 900-2150 A">
+                    <select class="obs-select" data-spectra-uv-lsf aria-label="UV line spread function" data-tip-title="UV Line Spread Function" data-tip="Tabulated STScI COS LSFs (lifetime position 4) with non-Gaussian wings, applied to lines at 900–2150 Å.">
                       <option value="">Gaussian R</option>
                       <option value="cos_g130m_lp4">HST/COS G130M</option>
                       <option value="cos_g160m_lp4">HST/COS G160M</option>
@@ -4486,7 +4512,8 @@ export class SpectraPane {
             type="button"
             class="mini-pill-btn spectra-salsa-clear"
             data-action="spectra-salsa-clear"
-            title="Clear SALSA spectrum and return to live CGS synthesis"
+            data-tip-title="Clear SALSA Spectrum"
+            data-tip="Clear SALSA spectrum and return to live CGS synthesis."
           >Clear</button>
         </div>
       </div>
@@ -4565,13 +4592,16 @@ export class SpectraPane {
             class="spectra-caliper-clear"
             data-action="clear-caliper"
             data-caliper-clear
-            title="Clear velocity integration caliper (Esc or double-click)"
+            data-tip-title="Clear Velocity Caliper"
+            data-tip="Clear velocity integration caliper (or double-click canvas)."
+            data-tip-shortcut="Esc"
           >Clear</button>
           <button
             type="button"
             class="spectra-caliper-latex"
             data-caliper-latex
-            title="Copy windowed [v_min, v_max] 12-ion LaTeX table"
+            data-tip-title="Copy Caliper LaTeX Table"
+            data-tip="Copy windowed [v_min, v_max] 12-ion LaTeX table."
           >LaTeX</button>
         </div>
         <div
@@ -4586,7 +4616,8 @@ export class SpectraPane {
             class="spectra-xcorr-trigger"
             data-xcorr-trigger
             aria-expanded="false"
-            title="Inspect ξ(Δv) velocity cross-correlation curve"
+            data-tip-title="Velocity Cross-Correlation"
+            data-tip="Inspect ξ(Δv) velocity cross-correlation curve."
           >
             <span class="spectra-xcorr-kicker">xcorr:</span>
             <span class="spectra-xcorr-pair" data-slot="xcorr-pair">OVI vs HI</span>
@@ -4595,11 +4626,11 @@ export class SpectraPane {
           </button>
           <span class="spectra-xcorr-sep" aria-hidden="true"></span>
           <div class="spectra-xcorr-ref-group" data-slot="xcorr-ref-group" role="group" aria-label="Cross-correlation reference ion">
-            <button type="button" class="spectra-xcorr-ref-btn active" data-xcorr-ref="HI" aria-pressed="true" title="Reference ion: HI">HI</button>
-            <button type="button" class="spectra-xcorr-ref-btn" data-xcorr-ref="MgII" aria-pressed="false" title="Reference ion: MgII">MgII</button>
-            <button type="button" class="spectra-xcorr-ref-btn" data-xcorr-ref="SiII" aria-pressed="false" title="Reference ion: SiII">SiII</button>
-            <button type="button" class="spectra-xcorr-ref-btn" data-xcorr-ref="CIV" aria-pressed="false" title="Reference ion: CIV">CIV</button>
-            <button type="button" class="spectra-xcorr-ref-btn" data-xcorr-ref="OVI" aria-pressed="false" title="Reference ion: OVI">OVI</button>
+            <button type="button" class="spectra-xcorr-ref-btn active" data-xcorr-ref="HI" aria-pressed="true" data-tip-title="Reference Ion: HI" data-tip="Set H I as the cross-correlation reference ion.">HI</button>
+            <button type="button" class="spectra-xcorr-ref-btn" data-xcorr-ref="MgII" aria-pressed="false" data-tip-title="Reference Ion: MgII" data-tip="Set Mg II as the cross-correlation reference ion.">MgII</button>
+            <button type="button" class="spectra-xcorr-ref-btn" data-xcorr-ref="SiII" aria-pressed="false" data-tip-title="Reference Ion: SiII" data-tip="Set Si II as the cross-correlation reference ion.">SiII</button>
+            <button type="button" class="spectra-xcorr-ref-btn" data-xcorr-ref="CIV" aria-pressed="false" data-tip-title="Reference Ion: CIV" data-tip="Set C IV as the cross-correlation reference ion.">CIV</button>
+            <button type="button" class="spectra-xcorr-ref-btn" data-xcorr-ref="OVI" aria-pressed="false" data-tip-title="Reference Ion: OVI" data-tip="Set O VI as the cross-correlation reference ion.">OVI</button>
           </div>
         </div>
         <div
@@ -5126,7 +5157,8 @@ export class SpectraPane {
             role="button"
             tabindex="0"
             aria-pressed="${isSel ? 'true' : 'false'}"
-            title="${spec.label}: λ_obs = ${lamObsStr} Å (${badgeText} for ${obsState.preset.name}), ${m.nSigma.toFixed(1)}σ — click to focus, double-click to zoom"
+            data-tip-title="${spec.label}"
+            data-tip="λ_obs = ${lamObsStr} Å (${badgeText} for ${obsState.preset.name}), ${m.nSigma.toFixed(1)}σ — click to focus, double-click to zoom"
           >
             <div class="obs-ion-row-top">
               <span class="obs-ion-name-wrap">
@@ -5246,7 +5278,8 @@ export class SpectraPane {
           data-emission-facility="${facility.replace(/"/g, '&quot;')}"
           data-detectable="${isDetectable ? 'true' : 'false'}"
           data-log-sb="${isFiniteVal ? logSb.toFixed(2) : ''}"
-          title="${tooltip.replace(/"/g, '&quot;')}"
+          data-tip-title="${escapeHtml(lineLabel)}"
+          data-tip="${tooltip.replace(/"/g, '&quot;')}"
         >
           <span class="emission-sb-line">${spec.short}</span>
           <span class="emission-sb-val mono">${valText}</span>
@@ -5257,9 +5290,9 @@ export class SpectraPane {
     const metaTitle = `CLOUDY c17.03 uniform slab surface brightness with (1+z)⁻⁴ Tolman dimming (log₁₀ erg s⁻¹ cm⁻² arcsec⁻², ${cond.scale}: log nH=${cond.logNh}, log T=${cond.logT}, log Z=${cond.logZ}, L=${cond.pathKpc} kpc, z=${z.toFixed(2)})`;
     this.emissionSbStripEl.innerHTML = `
       <div class="emission-sb-meta">
-        <span class="emission-sb-title" title="${metaTitle}">CLOUDY SB</span>
+        <span class="emission-sb-title" data-tip-title="CLOUDY Surface Brightness" data-tip="${metaTitle}">CLOUDY SB</span>
         <span class="v-sep" aria-hidden="true"></span>
-        <span class="emission-sb-unit mono" title="${metaTitle}">log₁₀ erg s⁻¹ cm⁻² arcsec⁻²</span>
+        <span class="emission-sb-unit mono" data-tip-title="CLOUDY Surface Brightness" data-tip="${metaTitle}">log₁₀ erg s⁻¹ cm⁻² arcsec⁻²</span>
       </div>
       <div class="emission-sb-chips" role="list" aria-label="CLOUDY c17.03 emission line surface brightness">${chipsHtml}</div>
     `;
@@ -5613,7 +5646,11 @@ export class SpectraPane {
       if (isActive) btn.classList.add('is-active');
       if (isCursor) btn.classList.add('is-cursor');
       btn.setAttribute('aria-selected', String(isActive));
-      btn.title = `${row.id} (Ray #${row.catalogIndex + 1}, b = ${row.bKpc.toFixed(1)} kpc, Φ = ${Math.round(row.phiDeg)}°, log N = ${formatFinderLogN(row.logN)})`;
+      btn.setAttribute('data-tip-title', `${row.id} (Ray #${row.catalogIndex + 1})`);
+      btn.setAttribute(
+        'data-tip',
+        `b = ${row.bKpc.toFixed(1)} kpc, Φ = ${Math.round(row.phiDeg)}°, log N = ${formatFinderLogN(row.logN)}`,
+      );
 
       const strongClass =
         row.logN !== null &&
@@ -5756,7 +5793,8 @@ export class SpectraPane {
     if (this.caliperLatexBtn) {
       const ionCount = ordered.length || this.spectra.length || 12;
       const latexTitle = `Copy windowed [${s1}, ${s2}] km/s ${ionCount}-ion LaTeX table`;
-      this.caliperLatexBtn.title = latexTitle;
+      this.caliperLatexBtn.setAttribute('data-tip-title', 'Copy Caliper LaTeX Table');
+      this.caliperLatexBtn.setAttribute('data-tip', latexTitle);
       this.caliperLatexBtn.setAttribute('aria-label', latexTitle);
     }
 
@@ -5764,7 +5802,8 @@ export class SpectraPane {
       if (ratios.length === 0) {
         this.caliperRatiosEl.hidden = true;
         this.caliperRatiosEl.textContent = '';
-        this.caliperRatiosEl.removeAttribute('title');
+        this.caliperRatiosEl.removeAttribute('data-tip-title');
+        this.caliperRatiosEl.removeAttribute('data-tip');
       } else {
         const maxPairs = availW >= 400 ? 2 : 1;
         const shown = ratios.slice(0, maxPairs);
@@ -5782,7 +5821,8 @@ export class SpectraPane {
             (r) =>
               `${r.num}/${r.den} = ${r.limit}${r.logRatio >= 0 ? '+' : ''}${r.logRatio.toFixed(2)} dex`,
           );
-        this.caliperRatiosEl.title = `Per-cloud AOD ion ratios log10(N_A / N_B) over [${s1}, ${s2}] km/s: ${tooltipParts.join(', ')}`;
+        this.caliperRatiosEl.setAttribute('data-tip-title', `Per-Cloud AOD Ratios [${s1}, ${s2}] km/s`);
+        this.caliperRatiosEl.setAttribute('data-tip', `log₁₀(N_A / N_B): ${tooltipParts.join(', ')}`);
       }
     }
     this.syncXcorrStrip(ordered);
@@ -5914,7 +5954,11 @@ export class SpectraPane {
     this.xcorrDvEl.textContent = `Δv ${dvStr} km/s`;
     this.xcorrDvEl.classList.toggle('is-aligned', res.aligned);
     this.xcorrREl.textContent = `r ${res.r_max.toFixed(2)}`;
-    this.xcorrTriggerBtn.title = `Velocity cross-correlation ${this.xcorrPairLabel}: Δv = ${res.dv_peak_kms >= 0 ? '+' : ''}${res.dv_peak_kms.toFixed(1)} km/s, r_max = ${res.r_max.toFixed(3)}, FWHM = ${res.fwhm_kms.toFixed(1)} km/s`;
+    this.xcorrTriggerBtn.setAttribute('data-tip-title', `Velocity Cross-Correlation (${this.xcorrPairLabel})`);
+    this.xcorrTriggerBtn.setAttribute(
+      'data-tip',
+      `Δv = ${res.dv_peak_kms >= 0 ? '+' : ''}${res.dv_peak_kms.toFixed(1)} km/s, r_max = ${res.r_max.toFixed(3)}, FWHM = ${res.fwhm_kms.toFixed(1)} km/s`,
+    );
 
     this.xcorrPopoverStatusEl.textContent = res.aligned ? 'Aligned' : 'Offset';
     this.xcorrPopoverStatusEl.classList.toggle('is-aligned', res.aligned);
@@ -6354,7 +6398,8 @@ export class SpectraPane {
           type="button"
           class="primary-btn"
           data-action="expand-ion"
-          title="Open high-res single-ion velocity zoom, Voigt decomposition &amp; O−C residuals (or double-click subplot)"
+          data-tip-title="Expand &amp; Voigt Fit"
+          data-tip="Open high-res single-ion velocity zoom, Voigt decomposition &amp; O−C residuals (or double-click subplot)."
           style="height:22px;padding:0 9px;font-size:10.5px;gap:4px;"
         >
           <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -6366,7 +6411,8 @@ export class SpectraPane {
           type="button"
           class="inspector-close-btn"
           data-action="close-inspector"
-          title="Dismiss ion inspection (Esc)"
+          data-tip-title="Dismiss Ion Inspection"
+          data-tip-shortcut="Esc"
           aria-label="Close ion inspection"
         >×</button>
       </div>
@@ -7456,11 +7502,18 @@ export class SpectraPane {
 
     if (this.provenanceBadgeEl) {
       this.provenanceBadgeEl.textContent = badgeText;
-      this.provenanceBadgeEl.title = salsaProv
+      const badgeTip = salsaProv
         ? salsaProv.title
         : isSynthetic
           ? cleanProvenance
           : '';
+      if (badgeTip) {
+        this.provenanceBadgeEl.setAttribute('data-tip-title', badgeText);
+        this.provenanceBadgeEl.setAttribute('data-tip', badgeTip);
+      } else {
+        this.provenanceBadgeEl.removeAttribute('data-tip-title');
+        this.provenanceBadgeEl.removeAttribute('data-tip');
+      }
       this.provenanceBadgeEl.style.color = salsaProv
         ? 'var(--accent-text)'
         : isSynthetic
@@ -7475,11 +7528,13 @@ export class SpectraPane {
         this.provenanceDetailEl.innerHTML = salsaProv.segments
           .map((seg) => `<span>${escapeHtml(seg)}</span>`)
           .join('<span class="v-sep" aria-hidden="true"></span>');
-        this.provenanceDetailEl.title = salsaProv.title;
+        this.provenanceDetailEl.setAttribute('data-tip-title', 'SALSA Spectrum Provenance');
+        this.provenanceDetailEl.setAttribute('data-tip', salsaProv.title);
       } else if (isSynthetic) {
         const bTxt = formatPhysicalLength(physB, bounds.unit, false);
         this.provenanceDetailEl.innerHTML = `<span>JS synthesizer</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`;
-        this.provenanceDetailEl.title = 'No server reached: procedural spectra, not simulation data';
+        this.provenanceDetailEl.setAttribute('data-tip-title', 'Offline Preview');
+        this.provenanceDetailEl.setAttribute('data-tip', 'No server reached: procedural spectra, not simulation data.');
       } else if (isHostedActive && this.activeHosted) {
         const bTxt = this.formatHostedImpact(this.activeHosted.bKpc, state, false);
         const compTxt =
@@ -7487,20 +7542,30 @@ export class SpectraPane {
             ? `${this.activeHosted.totalComponents} comps`
             : `${this.spectra.length} ions`;
         this.provenanceDetailEl.innerHTML = `<span>${escapeHtml(this.activeHosted.sid)}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span><span class="v-sep" aria-hidden="true"></span><span>${escapeHtml(compTxt)}</span>`;
-        this.provenanceDetailEl.title = `Sightline ${this.activeHosted.sid} (${this.activeHosted.orientation}, b = ${this.activeHosted.bKpc.toFixed(2)} kpc, φ = ${Math.round(this.activeHosted.azimuthDeg)}°, cache: ${this.activeHosted.cacheStatus})`;
+        this.provenanceDetailEl.setAttribute('data-tip-title', `Sightline ${this.activeHosted.sid}`);
+        this.provenanceDetailEl.setAttribute(
+          'data-tip',
+          `${this.activeHosted.orientation}, b = ${this.activeHosted.bKpc.toFixed(2)} kpc, φ = ${Math.round(this.activeHosted.azimuthDeg)}°, cache: ${this.activeHosted.cacheStatus}`,
+        );
       } else if (hasLocalSurvey && this.activeHosted) {
         const bTxt = this.formatHostedImpact(this.activeHosted.bKpc, state, false);
         this.provenanceDetailEl.innerHTML = `<span>${escapeHtml(this.activeHosted.sid)}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span><span class="v-sep" aria-hidden="true"></span><span>${this.localSurveyEntries.length} rays</span>`;
-        this.provenanceDetailEl.title = `Local SALSA survey sightline ${this.activeHosted.sid} (b = ${this.activeHosted.bKpc.toFixed(2)} kpc, φ = ${Math.round(this.activeHosted.azimuthDeg)}°)`;
+        this.provenanceDetailEl.setAttribute('data-tip-title', `Local SALSA Sightline ${this.activeHosted.sid}`);
+        this.provenanceDetailEl.setAttribute(
+          'data-tip',
+          `b = ${this.activeHosted.bKpc.toFixed(2)} kpc, φ = ${Math.round(this.activeHosted.azimuthDeg)}°`,
+        );
       } else if (isLocal) {
         const bTxt = formatPhysicalLength(physB, bounds.unit, false);
         this.provenanceDetailEl.innerHTML = `<span>Local HDF5</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`;
-        this.provenanceDetailEl.title = 'Live Rust KD-tree SALSA + CLOUDY c17.03 synthesis';
+        this.provenanceDetailEl.setAttribute('data-tip-title', 'Local HDF5 Synthesis');
+        this.provenanceDetailEl.setAttribute('data-tip', 'Live Rust KD-tree SALSA + CLOUDY c17.03 synthesis.');
       } else {
         const modeLabel = store.isCustomRayActive() ? 'Custom ray' : 'Rust fallback';
         const bTxt = formatPhysicalLength(physB, bounds.unit, false);
         this.provenanceDetailEl.innerHTML = `<span>${escapeHtml(modeLabel)}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`;
-        this.provenanceDetailEl.title = 'Live Rust SALSA + CLOUDY synthesis';
+        this.provenanceDetailEl.setAttribute('data-tip-title', modeLabel);
+        this.provenanceDetailEl.setAttribute('data-tip', 'Live Rust SALSA + CLOUDY synthesis.');
       }
     }
 
@@ -7772,7 +7837,8 @@ export class SpectraPane {
     for (const a of anomalies) {
       tipLines.push(`[${a.kind}] ${a.summary}`);
     }
-    this.anomalyChipEl.title = tipLines.join('\n');
+    this.anomalyChipEl.setAttribute('data-tip-title', 'Sightline Diagnostics');
+    this.anomalyChipEl.setAttribute('data-tip', tipLines.join('\n'));
   }
 
   private formatSciCompact(val: number): string {
@@ -7802,7 +7868,7 @@ export class SpectraPane {
         `log T ${a.logT.toFixed(2)}, log nₕ ${a.logNH.toFixed(2)}, log Z ${a.logZ.toFixed(2)}`;
       const label = `${name} absorber, log N ${a.logN.toFixed(1)}, v ${v} km/s; ${tip}`;
       return (
-        `<button type="button" class="spectra-abs-chip" data-abs-idx="${i}" title="${escapeHtml(tip)}" aria-label="${escapeHtml(label)}">` +
+        `<button type="button" class="spectra-abs-chip" data-abs-idx="${i}" data-tip-title="${escapeHtml(name)} Absorber (log N ${a.logN.toFixed(1)}, v ${v} km/s)" data-tip="${escapeHtml(tip)}" aria-label="${escapeHtml(label)}">` +
         `<span class="spectra-mm-k">${escapeHtml(name)}</span>` +
         `<span class="spectra-mm-v">${a.logN.toFixed(1)}</span>` +
         `<span class="spectra-mm-k">${v}</span></button>`
@@ -7853,12 +7919,17 @@ export class SpectraPane {
       `<span class="v-sep" aria-hidden="true"></span>` +
       `<span class="spectra-mm-item"><span class="spectra-mm-k">${formatMathHtml('Delta T_kSZ')}</span><span class="spectra-mm-v">${formatMathHtml(kszTxt)}</span></span>` +
       `</div>`;
-    this.multiMessengerStripEl.title =
-      `Exact SALSA Voronoi sightline integrals (L = ${mm.path_length_kpc.toFixed(1)} kpc)\n` +
+    this.multiMessengerStripEl.setAttribute(
+      'data-tip-title',
+      `Exact SALSA Voronoi Integrals (L = ${mm.path_length_kpc.toFixed(1)} kpc)`,
+    );
+    this.multiMessengerStripEl.setAttribute(
+      'data-tip',
       `FRB DM = ∫ nₑ / (1+z) dl = ${mm.dm_pc_cm3.toPrecision(5)} pc cm⁻³\n` +
-      `Faraday RM = 0.8119 ∫ nₑ (B∥ / (1+z)²) dl = ${mm.has_bfield ? `${mm.rm_rad_m2.toPrecision(5)} rad m⁻²` : 'unavailable (no B-field in snapshot)'}\n` +
-      `tSZ Compton-y = (σT / mₑ c²) ∫ nₑ kB T dl = ${mm.compton_y.toExponential(3)}\n` +
-      `kSZ ΔT = −(σT / c) T(CMB) ∫ nₑ vₗₒₛ dl = ${mm.ksz_dt_uk.toPrecision(4)} μK (b(kSZ) = ${mm.ksz_b.toExponential(3)})`;
+        `Faraday RM = 0.8119 ∫ nₑ (B∥ / (1+z)²) dl = ${mm.has_bfield ? `${mm.rm_rad_m2.toPrecision(5)} rad m⁻²` : 'unavailable (no B-field in snapshot)'}\n` +
+        `tSZ Compton-y = (σT / mₑ c²) ∫ nₑ kB T dl = ${mm.compton_y.toExponential(3)}\n` +
+        `kSZ ΔT = −(σT / c) T(CMB) ∫ nₑ vₗₒₛ dl = ${mm.ksz_dt_uk.toPrecision(4)} μK (b(kSZ) = ${mm.ksz_b.toExponential(3)})`,
+    );
     this.multiMessengerStripEl.hidden = false;
   }
 

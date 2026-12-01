@@ -1880,22 +1880,22 @@ export class Observatory2DInspector {
           <button type="button" class="obs2d-btn" data-obs2d-tool="slit" aria-pressed="false">${slitLabel}</button>
         </div>
 
-        <button type="button" class="obs2d-chip-btn" data-obs2d-wcs aria-pressed="false" title="Toggle WCS RA/Dec sky grid, kpc/arcsec scalebar, and N/E compass">WCS Grid</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-wcs aria-pressed="false" data-tip-title="WCS Grid" data-tip="Toggle WCS RA/Dec sky grid, kpc/arcsec scalebar, and N/E compass.">WCS Grid</button>
         <select class="obs2d-select" data-obs2d-wcs-proj aria-label="WCS sky projection" style="display:none">
           <option value="TAN">TAN</option>
           <option value="SIN">SIN</option>
           <option value="CAR">CAR</option>
         </select>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-contours aria-pressed="false" title="Toggle Marching-Squares iso-contour overlay">Contours</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-contours aria-pressed="false" data-tip-title="Iso-Contours" data-tip="Toggle Marching-Squares iso-contour overlay.">Contours</button>
         <select class="obs2d-select" data-obs2d-contour-mode aria-label="Iso-contour level preset" style="display:none">
           <option value="sigma">3/5/10σ</option>
           <option value="linear">Linear</option>
           <option value="log">Log</option>
         </select>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-freeze aria-pressed="false" title="Freeze X/Y cursor profile as gold reference (hotkey F)">Freeze (F)</button>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-ds9 title="Import or Export SAOImage DS9 v4.1 .reg region files">DS9 .reg</button>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-export-fits title="Download active 2D map as standards-compliant FITS 4.0 with physical kpc WCS headers (DS9 / CARTA / Astropy)">Export FITS (WCS)</button>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-clear title="Clear drawn regions">Clear</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-freeze aria-pressed="false" data-tip-title="Freeze Cursor Profile" data-tip="Freeze X/Y cursor profile as gold reference." data-tip-shortcut="F">Freeze (F)</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-ds9 data-tip-title="DS9 Regions" data-tip="Import or Export SAOImage DS9 v4.1 .reg region files.">DS9 .reg</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-export-fits data-tip-title="Export FITS (WCS)" data-tip="Download active 2D map as standards-compliant FITS 4.0 with physical kpc WCS headers (DS9 / CARTA / Astropy).">Export FITS (WCS)</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-clear data-tip-title="Clear Regions" data-tip="Clear all drawn 2D regions.">Clear</button>
       </div>
 
       <div class="obs2d-group">
@@ -1908,19 +1908,19 @@ export class Observatory2DInspector {
           <option value="hist_eq">Hist-Eq</option>
         </select>
 
-        <label class="obs2d-slider-wrap" title="DS9 Contrast transfer slope (double-click to reset)">
+        <label class="obs2d-slider-wrap" data-tip-title="DS9 Contrast" data-tip="Transfer slope (double-click to reset).">
           <span>Contrast</span>
           <input type="range" class="obs2d-slider" data-obs2d-contrast min="0.2" max="4.0" step="0.05" value="1.0" aria-label="Stretch contrast" />
           <span class="mono" data-obs2d-contrast-val>1.00</span>
         </label>
 
-        <label class="obs2d-slider-wrap" title="DS9 Bias midpoint shift (double-click to reset)">
+        <label class="obs2d-slider-wrap" data-tip-title="DS9 Bias" data-tip="Midpoint shift (double-click to reset).">
           <span>Bias</span>
           <input type="range" class="obs2d-slider" data-obs2d-bias min="0.05" max="0.95" step="0.02" value="0.50" aria-label="Stretch bias" />
           <span class="mono" data-obs2d-bias-val>0.50</span>
         </label>
 
-        <button type="button" class="obs2d-chip-btn active" data-obs2d-toggle-drawer aria-pressed="true" title="Show or hide CARTA X/Y cursor profiler and region stats drawer">Profiler</button>
+        <button type="button" class="obs2d-chip-btn active" data-obs2d-toggle-drawer aria-pressed="true" data-tip-title="Cursor Profiler" data-tip="Show or hide CARTA X/Y cursor profiler and region stats drawer.">Profiler</button>
       </div>
     `;
 
@@ -1994,7 +1994,7 @@ export class Observatory2DInspector {
         <span class="obs2d-card-title">Position-Velocity (PV) Diagram</span>
         <div style="display:inline-flex;align-items:center;gap:6px;min-width:0;">
           <span class="obs2d-card-meta" data-obs2d-pv-meta>Draw PV Slit across rotating disk</span>
-          <button type="button" class="obs2d-btn" data-obs2d-pv-close title="Close PV diagram">Close</button>
+          <button type="button" class="obs2d-btn" data-obs2d-pv-close data-tip-title="Close PV Diagram" data-tip="Hide the position-velocity diagram panel.">Close</button>
         </div>
       </div>
       <div class="obs2d-pv-canvas-wrap">

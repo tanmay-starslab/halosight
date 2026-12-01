@@ -2688,7 +2688,8 @@ export class AnalysisView {
     }
     if (this.cloudyRatioToggleBtn && this.cloudyRatioDotEl) {
       const ratioOn = this.showCloudyRatio;
-      this.cloudyRatioToggleBtn.title = `Toggle ${modelSpec.badgeLong} CIE & PIE theoretical ratio bands on Ion–Ion diagnostic`;
+      this.cloudyRatioToggleBtn.dataset.tipTitle = 'CLOUDY Ratio Bands';
+      this.cloudyRatioToggleBtn.dataset.tip = `Toggle ${modelSpec.badgeLong} CIE & PIE theoretical ratio bands on Ion–Ion diagnostic.`;
       this.cloudyRatioToggleBtn.classList.toggle('active', ratioOn);
       this.cloudyRatioToggleBtn.setAttribute('aria-pressed', ratioOn ? 'true' : 'false');
       if (ratioOn) {
@@ -3122,13 +3123,13 @@ export class AnalysisView {
               aria-label="Analysis comparison display mode"
               hidden
             >
-              <button type="button" class="spectra-compare-mode-btn active" data-analysis-compare-mode="overlay" aria-pressed="true" title="Overlay active and reference curves">Overlay</button>
+              <button type="button" class="spectra-compare-mode-btn active" data-analysis-compare-mode="overlay" aria-pressed="true" data-tip-title="Overlay Comparison" data-tip="Overlay active and reference curves on identical axes.">Overlay</button>
               <span class="v-sep" aria-hidden="true"></span>
-              <button type="button" class="spectra-compare-mode-btn" data-analysis-compare-mode="diff" aria-pressed="false" title="Differential profile (Δlog N(b) / Δf_c(b))">Δ Diff</button>
+              <button type="button" class="spectra-compare-mode-btn" data-analysis-compare-mode="diff" aria-pressed="false" data-tip-title="Differential Profile" data-tip="Show differential profile (Δlog N(b) / Δf_c(b)).">Δ Diff</button>
               <span class="v-sep" aria-hidden="true"></span>
-              <button type="button" class="spectra-compare-mode-btn" data-analysis-compare-mode="blink" aria-pressed="false" title="Blink Active and Reference profiles">Blink</button>
+              <button type="button" class="spectra-compare-mode-btn" data-analysis-compare-mode="blink" aria-pressed="false" data-tip-title="Blink Comparison" data-tip="Alternate between active and reference profiles.">Blink</button>
             </div>
-            <label class="analysis-field" data-slot="ion-field" title="Primary analysis ion">
+            <label class="analysis-field" data-slot="ion-field" data-tip-title="Primary Analysis Ion" data-tip="Select the primary ion for phase, radial, and covering-fraction diagnostics.">
               <span data-slot="ion-label" hidden>Ion</span>
               <select
                 data-slot="ion-select"
@@ -3185,7 +3186,8 @@ export class AnalysisView {
               data-slot="fc-thresh-field"
               hidden
               style="display:none;"
-              title="Column density detection threshold log₁₀(N_thresh / cm⁻²)"
+              data-tip-title="Detection Threshold"
+              data-tip="Column density detection threshold log₁₀(N_thresh / cm⁻²)."
             >
               <span class="mono" style="white-space:nowrap;">${formatMathHtml('log10 N_th')}</span>
               <input
@@ -3214,7 +3216,8 @@ export class AnalysisView {
             >
               <label
                 class="analysis-field"
-                title="X-axis ion for Ion-to-Ion column density ratio diagnostic"
+                data-tip-title="Ion–Ion X-Axis Ion"
+                data-tip="X-axis ion for the Ion-to-Ion column density ratio diagnostic."
               >
                 <span>X</span>
                 <select
@@ -3229,7 +3232,8 @@ export class AnalysisView {
                 class="analysis-chip active mono"
                 data-cloudy-ratio-toggle
                 aria-pressed="true"
-                title="Toggle CLOUDY c17.03 FG11 CIE &amp; PIE theoretical ratio bands on Ion–Ion diagnostic"
+                data-tip-title="CLOUDY Ratio Bands"
+                data-tip="Toggle CLOUDY c17.03 FG11 CIE &amp; PIE theoretical ratio bands on Ion–Ion diagnostic."
               >
                 <span data-slot="cloudy-ratio-dot" aria-hidden="true" style="width:6.5px;height:6.5px;border-radius:50%;flex-shrink:0;"></span>
                 <span>CLOUDY Ratio</span>
@@ -3271,7 +3275,8 @@ export class AnalysisView {
               <span
                 class="analysis-los-badge mono"
                 data-slot="los-source-badge"
-                title="1D Line-of-Sight profile provenance"
+                data-tip-title="LOS Profile Provenance"
+                data-tip="1D Line-of-Sight profile provenance."
               >
                 <span data-slot="los-source-text">Multiphase Sightline Profile</span>
               </span>
@@ -4355,11 +4360,14 @@ export class AnalysisView {
           ? `b = ${bKpc >= 100 ? Math.round(bKpc) : bKpc.toFixed(1)} kpc`
           : `b = ${formatPhysicalLength(bPhys, bounds.unit, true)}`;
       this.losRayMetaEl.textContent = bLabel;
-      this.losRayMetaEl.title = u.activeHosted?.sid
-        ? `Sightline ${u.activeHosted.sid} (${bLabel})`
-        : bLabel;
+      this.losRayMetaEl.dataset.tipTitle = u.activeHosted?.sid
+        ? `Sightline ${u.activeHosted.sid}`
+        : 'Active Sightline';
+      this.losRayMetaEl.dataset.tip = bLabel;
     } else {
       this.losRayMetaEl.textContent = '';
+      delete this.losRayMetaEl.dataset.tipTitle;
+      delete this.losRayMetaEl.dataset.tip;
     }
 
     if (this.analysisMode === 'los' && this.countPillEl) {

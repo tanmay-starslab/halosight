@@ -533,8 +533,17 @@ function ensureStyles(): void {
     }
     .pb-input:focus,
     .pb-textarea:focus {
-      outline: none;
       border-color: var(--gold, #eab308);
+    }
+    .pb-input:focus:not(:focus-visible),
+    .pb-textarea:focus:not(:focus-visible) {
+      outline: none;
+    }
+    .pb-input:focus-visible,
+    .pb-textarea:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 1px;
+      box-shadow: 0 0 0 3px var(--focus-ring-soft);
     }
     [data-theme='light'] .pb-input,
     [data-theme='light'] .pb-textarea {
