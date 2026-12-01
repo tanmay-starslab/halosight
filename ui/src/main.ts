@@ -1549,6 +1549,15 @@ function bootstrap(): void {
     (m) => new m.PdrAstrochemModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
+  const cloudyToolkitModal = createLazyModal(
+    'cloudyToolkit',
+    () => import('./components/CloudyToolkitModal'),
+    (m) => new m.CloudyToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const openCloudyToolkit = (opts?: { popout?: boolean; presetId?: string }) => {
+    void cloudyToolkitModal.open(opts);
+  };
   const habitabilityEbmModal = createLazyModal(
     'habitabilityEbm',
     () => import('./components/HabitabilityEbmModal'),
@@ -2351,6 +2360,11 @@ function bootstrap(): void {
       case 'bayesian-lab':
       case 'bayesian':
         openBayesianLab(presetId ?? undefined);
+        return true;
+      case 'cloudy':
+      case 'cloudy-toolkit':
+      case 'cloudy-studio':
+        openCloudyToolkit({ presetId: presetId ?? undefined });
         return true;
       case 'voigt-lab':
       case 'voigt':
@@ -4504,6 +4518,7 @@ function bootstrap(): void {
 
   const labsHubModal = new LabsHubModal({
     onOpenVoigtLab: () => openVoigtLab(),
+    onOpenCloudyToolkit: () => openCloudyToolkit(),
     onOpenBlindFinder: () => openBlindFinder(),
     onOpenBayesianLab: () => openBayesianLab(),
     onOpenIonZoom: () => openIonZoomFromHub(),
@@ -5868,7 +5883,7 @@ function bootstrap(): void {
   }
 
   // Auto-activate URL deep-linked Guided Science Workflow (?workflow=<id>&step=<n>)
-  const deepLinkedWorkflow = workflowEngine.applyUrlDeepLink();
+  const deepLinkedWorkflow = initialToolkit ? null : workflowEngine.applyUrlDeepLink();
   if (deepLinkedWorkflow) {
     if (store.get().uiMode !== 'research') {
       setUiMode('research', { silentToast: true });
