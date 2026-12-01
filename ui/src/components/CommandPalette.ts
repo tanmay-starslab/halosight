@@ -107,6 +107,7 @@ export interface CommandPaletteActions {
   onToggleVoronoiSuperres?: () => void;
   onToggleAsk?: () => void;
   onOpenAgentDashboard?: () => void;
+  onToggleLocalTerminal?: () => void;
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
   onOpenDiskIsm?: () => void;
@@ -373,6 +374,15 @@ export class CommandPalette {
       'agent dashboard ai workspace tasks artifacts skills automations mcp tools byo-ai ollama anthropic openai gemini',
       29,
       () => this.extraActions.onOpenAgentDashboard?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Local Terminal',
+      'Ctrl+` — Opt-in local CLI and script drawer with Save as Artifact',
+      'local terminal shell cli bash python squeue slurm drawer ctrl backtick artifact',
+      29,
+      () => this.extraActions.onToggleLocalTerminal?.(),
     );
     this.pushItem(
       items,
