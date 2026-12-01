@@ -63,6 +63,7 @@ pub mod timeseries_api;
 pub mod tng_api;
 pub mod tng_spectra;
 pub mod transients_api;
+pub mod trident_yt_api;
 pub mod universal_import_api;
 pub mod vo_api;
 pub mod voigt_api;
@@ -1026,6 +1027,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/terminal/exec",
             post(terminal_api::terminal_exec_handler),
+        )
+        // External Astronomy Toolkits: yt / Trident / SALSA Multi-Code Studio
+        .route(
+            "/api/toolkits/trident-yt/status",
+            get(trident_yt_api::trident_yt_status_handler),
+        )
+        .route(
+            "/api/toolkits/trident-yt/run",
+            post(trident_yt_api::trident_yt_run_handler),
         )
         // Hugging Face Disk-Cached Proxy, Hosted Sightlines, Portals & WebSockets
         .route("/api/hf-cache", get(routes_hosted::hf_cache_query_handler))

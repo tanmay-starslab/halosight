@@ -1,0 +1,1906 @@
+//! yt / Trident / SALSA Multi-Code Simulation Studio (`trident_yt_toolkit`).
+//!
+//! Provides:
+//! - Multi-code simulation configuration (`IllustrisTNG`, `FIRE-2/GIZMO`, `EAGLE`, `SIMBA`,
+//!   `Enzo`, `RAMSES`, `SWIFT`) with sightline start/end coordinates, impact parameter $b$,
+//!   instrument LSF (`COS-G130M`, `COS-G160M`, `HIRES`, `UVES`, `MUSE`, `X-IFU`), ion list,
+//!   and projection/slice/phase-plot parameters.
+//! - Instant native Rust synthetic light-ray preview (radial thermodynamic profile, multi-ion
+//!   Voigt absorption spectrum convolved with instrument LSF, SALSA SPICE-style absorber table,
+//!   and 2D projection/slice/phase preview map).
+//! - Canonical, runnable Python 3 script generators: `run_yt_trident.py` (Turk+11, Hummels+17)
+//!   and `run_salsa_catalog.py` (Boyd+20), plus BibTeX citations (`Turk2011`, `Hummels2017`,
+//!   `Boyd2020`).
+
+use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
+
+/// Supported cosmological hydrodynamic simulation codes for `yt` + `Trident` + `SALSA`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SimCode {
+    #[default]
+    #[serde(rename = "IllustrisTNG")]
+    IllustrisTng,
+    #[serde(rename = "FIRE-2/GIZMO")]
+    Fire2Gizmo,
+    #[serde(rename = "EAGLE")]
+    Eagle,
+    #[serde(rename = "SIMBA")]
+    Simba,
+    #[serde(rename = "Enzo")]
+    Enzo,
+    #[serde(rename = "RAMSES")]
+    Ramses,
+    #[serde(rename = "SWIFT")]
+    Swift,
+}
+
+/// Code-specific `yt` frontend and hydrodynamic metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimCodeMeta {
+    pub code: SimCode,
+    pub label: String,
+    pub yt_frontend: String,
+    pub solver_family: String,
+    pub default_snapshot_path: String,
+    pub gas_ptype: String,
+    pub density_field: String,
+    pub temperature_field: String,
+    pub metallicity_field: String,
+    pub default_box_mpc: f64,
+    pub default_r200_kpc: f64,
+    pub clumping_factor: f64,
+    pub hot_corona_temp_dex: f64,
+    pub cgm_metallicity_dex: f64,
+}
+
+impl SimCode {
+    pub const ALL: [SimCode; 7] = [
+        SimCode::IllustrisTng,
+        SimCode::Fire2Gizmo,
+        SimCode::Eagle,
+        SimCode::Simba,
+        SimCode::Enzo,
+        SimCode::Ramses,
+        SimCode::Swift,
+    ];
+
+    pub fn meta(self) -> SimCodeMeta {
+        match self {
+            SimCode::IllustrisTng => SimCodeMeta {
+                code: self,
+                label: "IllustrisTNG (AREPO)".to_string(),
+                yt_frontend: "ArepoHDF5Dataset".to_string(),
+                solver_family: "Moving-Mesh Voronoi (AREPO)".to_string(),
+                default_snapshot_path: "snap_099.0.hdf5".to_string(),
+                gas_ptype: "gas".to_string(),
+                density_field: "('gas', 'density')".to_string(),
+                temperature_field: "('gas', 'temperature')".to_string(),
+                metallicity_field: "('gas', 'metallicity')".to_string(),
+                default_box_mpc: 51.7,
+                default_r200_kpc: 215.0,
+                clumping_factor: 1.0,
+                hot_corona_temp_dex: 6.15,
+                cgm_metallicity_dex: -0.45,
+            },
+            SimCode::Fire2Gizmo => SimCodeMeta {
+                code: self,
+                label: "FIRE-2 / GIZMO (MFM)".to_string(),
+                yt_frontend: "GizmoDataset".to_string(),
+                solver_family: "Meshless Finite Mass (GIZMO)".to_string(),
+                default_snapshot_path: "snapshot_600.0.hdf5".to_string(),
+                gas_ptype: "PartType0".to_string(),
+                density_field: "('gas', 'density')".to_string(),
+                temperature_field: "('gas', 'temperature')".to_string(),
+                metallicity_field: "('gas', 'metallicity')".to_string(),
+                default_box_mpc: 85.5,
+                default_r200_kpc: 225.0,
+                clumping_factor: 1.45,
+                hot_corona_temp_dex: 5.95,
+                cgm_metallicity_dex: -0.55,
+            },
+            SimCode::Eagle => SimCodeMeta {
+                code: self,
+                label: "EAGLE (Anarchy-SPH)".to_string(),
+                yt_frontend: "EagleDataset".to_string(),
+                solver_family: "Pressure-Entropy SPH (GADGET-3)".to_string(),
+                default_snapshot_path: "snap_028_z000p000.0.hdf5".to_string(),
+                gas_ptype: "PartType0".to_string(),
+                density_field: "('gas', 'density')".to_string(),
+                temperature_field: "('gas', 'temperature')".to_string(),
+                metallicity_field: "('gas', 'metallicity')".to_string(),
+                default_box_mpc: 100.0,
+                default_r200_kpc: 210.0,
+                clumping_factor: 0.90,
+                hot_corona_temp_dex: 6.10,
+                cgm_metallicity_dex: -0.50,
+            },
+            SimCode::Simba => SimCodeMeta {
+                code: self,
+                label: "SIMBA (GIZMO MFM)".to_string(),
+                yt_frontend: "GizmoDataset".to_string(),
+                solver_family: "Meshless Finite Mass + Jet AGN".to_string(),
+                default_snapshot_path: "snap_m100n1024_151.hdf5".to_string(),
+                gas_ptype: "PartType0".to_string(),
+                density_field: "('gas', 'density')".to_string(),
+                temperature_field: "('gas', 'temperature')".to_string(),
+                metallicity_field: "('gas', 'metallicity')".to_string(),
+                default_box_mpc: 147.1,
+                default_r200_kpc: 220.0,
+                clumping_factor: 0.85,
+                hot_corona_temp_dex: 6.30,
+                cgm_metallicity_dex: -0.60,
+            },
+            SimCode::Enzo => SimCodeMeta {
+                code: self,
+                label: "Enzo (AMR)".to_string(),
+                yt_frontend: "EnzoDataset".to_string(),
+                solver_family: "Block-Structured AMR (Enzo)".to_string(),
+                default_snapshot_path: "RD0042/RD0042".to_string(),
+                gas_ptype: "gas".to_string(),
+                density_field: "('gas', 'density')".to_string(),
+                temperature_field: "('gas', 'temperature')".to_string(),
+                metallicity_field: "('gas', 'metallicity')".to_string(),
+                default_box_mpc: 40.0,
+                default_r200_kpc: 205.0,
+                clumping_factor: 1.35,
+                hot_corona_temp_dex: 6.05,
+                cgm_metallicity_dex: -0.65,
+            },
+            SimCode::Ramses => SimCodeMeta {
+                code: self,
+                label: "RAMSES (Octree AMR)".to_string(),
+                yt_frontend: "RAMSESDataset".to_string(),
+                solver_family: "Octree AMR (RAMSES)".to_string(),
+                default_snapshot_path: "output_00100/info_00100.txt".to_string(),
+                gas_ptype: "gas".to_string(),
+                density_field: "('gas', 'density')".to_string(),
+                temperature_field: "('gas', 'temperature')".to_string(),
+                metallicity_field: "('gas', 'metallicity')".to_string(),
+                default_box_mpc: 50.0,
+                default_r200_kpc: 200.0,
+                clumping_factor: 1.25,
+                hot_corona_temp_dex: 6.00,
+                cgm_metallicity_dex: -0.58,
+            },
+            SimCode::Swift => SimCodeMeta {
+                code: self,
+                label: "SWIFT (COLIBRE / FLAMINGO)".to_string(),
+                yt_frontend: "SwiftDataset".to_string(),
+                solver_family: "Task-Based SPHENIX SPH (SWIFT)".to_string(),
+                default_snapshot_path: "flamingo_0077.hdf5".to_string(),
+                gas_ptype: "PartType0".to_string(),
+                density_field: "('gas', 'density')".to_string(),
+                temperature_field: "('gas', 'temperature')".to_string(),
+                metallicity_field: "('gas', 'metallicity')".to_string(),
+                default_box_mpc: 200.0,
+                default_r200_kpc: 230.0,
+                clumping_factor: 1.05,
+                hot_corona_temp_dex: 6.20,
+                cgm_metallicity_dex: -0.48,
+            },
+        }
+    }
+}
+
+/// Supported spectroscopic instrument LSF presets for Trident `SpectrumGenerator`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InstrumentLsf {
+    #[default]
+    #[serde(rename = "COS-G130M")]
+    CosG130M,
+    #[serde(rename = "COS-G160M")]
+    CosG160M,
+    #[serde(rename = "HIRES")]
+    Hires,
+    #[serde(rename = "UVES")]
+    Uves,
+    #[serde(rename = "MUSE")]
+    Muse,
+    #[serde(rename = "X-IFU")]
+    XIfu,
+}
+
+/// Spectroscopic instrument resolution and wavelength metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstrumentSpec {
+    pub instrument: InstrumentLsf,
+    pub label: String,
+    pub trident_preset: Option<String>,
+    pub lambda_min_angstrom: f64,
+    pub lambda_max_angstrom: f64,
+    pub dlambda_angstrom: f64,
+    pub resolving_power: f64,
+    pub lsf_fwhm_kms: f64,
+    pub default_snr: f64,
+    pub band: String,
+}
+
+impl InstrumentLsf {
+    pub const ALL: [InstrumentLsf; 6] = [
+        InstrumentLsf::CosG130M,
+        InstrumentLsf::CosG160M,
+        InstrumentLsf::Hires,
+        InstrumentLsf::Uves,
+        InstrumentLsf::Muse,
+        InstrumentLsf::XIfu,
+    ];
+
+    pub fn spec(self) -> InstrumentSpec {
+        match self {
+            InstrumentLsf::CosG130M => InstrumentSpec {
+                instrument: self,
+                label: "HST/COS G130M (FUV)".to_string(),
+                trident_preset: Some("COS-G130M".to_string()),
+                lambda_min_angstrom: 1135.0,
+                lambda_max_angstrom: 1460.0,
+                dlambda_angstrom: 0.00997,
+                resolving_power: 18_000.0,
+                lsf_fwhm_kms: 16.7,
+                default_snr: 20.0,
+                band: "FUV".to_string(),
+            },
+            InstrumentLsf::CosG160M => InstrumentSpec {
+                instrument: self,
+                label: "HST/COS G160M (FUV)".to_string(),
+                trident_preset: Some("COS-G160M".to_string()),
+                lambda_min_angstrom: 1405.0,
+                lambda_max_angstrom: 1775.0,
+                dlambda_angstrom: 0.01223,
+                resolving_power: 19_000.0,
+                lsf_fwhm_kms: 15.8,
+                default_snr: 18.0,
+                band: "FUV".to_string(),
+            },
+            InstrumentLsf::Hires => InstrumentSpec {
+                instrument: self,
+                label: "Keck/HIRES (Optical)".to_string(),
+                trident_preset: None,
+                lambda_min_angstrom: 3100.0,
+                lambda_max_angstrom: 6800.0,
+                dlambda_angstrom: 0.025,
+                resolving_power: 45_000.0,
+                lsf_fwhm_kms: 6.7,
+                default_snr: 35.0,
+                band: "NUV/Optical".to_string(),
+            },
+            InstrumentLsf::Uves => InstrumentSpec {
+                instrument: self,
+                label: "VLT/UVES (Optical)".to_string(),
+                trident_preset: None,
+                lambda_min_angstrom: 3050.0,
+                lambda_max_angstrom: 6650.0,
+                dlambda_angstrom: 0.022,
+                resolving_power: 50_000.0,
+                lsf_fwhm_kms: 6.0,
+                default_snr: 40.0,
+                band: "NUV/Optical".to_string(),
+            },
+            InstrumentLsf::Muse => InstrumentSpec {
+                instrument: self,
+                label: "VLT/MUSE (IFU Optical)".to_string(),
+                trident_preset: None,
+                lambda_min_angstrom: 4750.0,
+                lambda_max_angstrom: 9350.0,
+                dlambda_angstrom: 1.25,
+                resolving_power: 3_000.0,
+                lsf_fwhm_kms: 100.0,
+                default_snr: 25.0,
+                band: "Optical IFU".to_string(),
+            },
+            InstrumentLsf::XIfu => InstrumentSpec {
+                instrument: self,
+                label: "Athena/X-IFU (Soft X-ray)".to_string(),
+                trident_preset: None,
+                lambda_min_angstrom: 10.0,
+                lambda_max_angstrom: 35.0,
+                dlambda_angstrom: 0.015,
+                resolving_power: 2_500.0,
+                lsf_fwhm_kms: 120.0,
+                default_snr: 15.0,
+                band: "Soft X-ray".to_string(),
+            },
+        }
+    }
+}
+
+/// yt visualization plot type.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum YtPlotType {
+    #[default]
+    Projection,
+    Slice,
+    PhasePlot,
+}
+
+/// Projection, slice, and phase-plot configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct YtPlotConfig {
+    #[serde(default)]
+    pub plot_type: YtPlotType,
+    #[serde(default = "default_axis")]
+    pub axis: String,
+    #[serde(default = "default_width_kpc")]
+    pub width_kpc: f64,
+    #[serde(default = "default_plot_field")]
+    pub field: String,
+    #[serde(default)]
+    pub weight_field: Option<String>,
+    #[serde(default = "default_colormap")]
+    pub colormap: String,
+}
+
+fn default_axis() -> String {
+    "z".to_string()
+}
+fn default_width_kpc() -> f64 {
+    400.0
+}
+fn default_plot_field() -> String {
+    "density".to_string()
+}
+fn default_colormap() -> String {
+    "viridis".to_string()
+}
+
+impl Default for YtPlotConfig {
+    fn default() -> Self {
+        Self {
+            plot_type: YtPlotType::Projection,
+            axis: default_axis(),
+            width_kpc: default_width_kpc(),
+            field: default_plot_field(),
+            weight_field: None,
+            colormap: default_colormap(),
+        }
+    }
+}
+
+/// SALSA (Boyd+20) multi-sightline absorber catalog configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SalsaConfig {
+    #[serde(default = "default_n_sightlines")]
+    pub n_sightlines: usize,
+    #[serde(default = "default_min_impact_kpc")]
+    pub min_impact_kpc: f64,
+    #[serde(default = "default_max_impact_kpc")]
+    pub max_impact_kpc: f64,
+    #[serde(default = "default_min_log_n")]
+    pub min_log_n: f64,
+    #[serde(default = "default_absorber_method")]
+    pub absorber_method: String,
+    #[serde(default = "default_seed")]
+    pub seed: u64,
+}
+
+fn default_n_sightlines() -> usize {
+    25
+}
+fn default_min_impact_kpc() -> f64 {
+    15.0
+}
+fn default_max_impact_kpc() -> f64 {
+    250.0
+}
+fn default_min_log_n() -> f64 {
+    12.5
+}
+fn default_absorber_method() -> String {
+    "spice".to_string()
+}
+fn default_seed() -> u64 {
+    42
+}
+
+impl Default for SalsaConfig {
+    fn default() -> Self {
+        Self {
+            n_sightlines: default_n_sightlines(),
+            min_impact_kpc: default_min_impact_kpc(),
+            max_impact_kpc: default_max_impact_kpc(),
+            min_log_n: default_min_log_n(),
+            absorber_method: default_absorber_method(),
+            seed: default_seed(),
+        }
+    }
+}
+
+/// Full input request for `POST /api/toolkits/trident-yt/run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TridentYtRequest {
+    #[serde(default)]
+    pub sim_code: SimCode,
+    #[serde(default)]
+    pub snapshot_path: Option<String>,
+    /// Ray start in normalized box coordinates `[0.0, 1.0]^3`.
+    #[serde(default = "default_ray_start")]
+    pub ray_start: [f64; 3],
+    /// Ray end in normalized box coordinates `[0.0, 1.0]^3`.
+    #[serde(default = "default_ray_end")]
+    pub ray_end: [f64; 3],
+    /// Impact parameter $b$ in physical kpc.
+    #[serde(default = "default_impact_param_kpc")]
+    pub impact_param_kpc: f64,
+    /// Halo virial radius $R_{200c}$ in kpc.
+    #[serde(default = "default_r200_kpc")]
+    pub r200_kpc: f64,
+    /// Halo virial mass $\log_{10}(M_{200c} / M_\odot)$.
+    #[serde(default = "default_log_m200")]
+    pub log_m200_msun: f64,
+    /// Snapshot redshift $z$.
+    #[serde(default = "default_redshift")]
+    pub redshift: f64,
+    #[serde(default)]
+    pub instrument: InstrumentLsf,
+    /// Target signal-to-noise ratio per pixel.
+    #[serde(default = "default_snr")]
+    pub snr: f64,
+    /// List of ions (e.g. `["H I", "Mg II", "C IV", "O VI"]`).
+    #[serde(default = "default_ions")]
+    pub ions: Vec<String>,
+    #[serde(default)]
+    pub plot: YtPlotConfig,
+    #[serde(default)]
+    pub salsa: SalsaConfig,
+}
+
+fn default_ray_start() -> [f64; 3] {
+    [0.10, 0.56, 0.50]
+}
+fn default_ray_end() -> [f64; 3] {
+    [0.90, 0.56, 0.50]
+}
+fn default_impact_param_kpc() -> f64 {
+    45.0
+}
+fn default_r200_kpc() -> f64 {
+    215.0
+}
+fn default_log_m200() -> f64 {
+    12.1
+}
+fn default_redshift() -> f64 {
+    0.20
+}
+fn default_snr() -> f64 {
+    20.0
+}
+fn default_ions() -> Vec<String> {
+    vec![
+        "H I".to_string(),
+        "Mg II".to_string(),
+        "C IV".to_string(),
+        "O VI".to_string(),
+    ]
+}
+
+impl Default for TridentYtRequest {
+    fn default() -> Self {
+        Self {
+            sim_code: SimCode::default(),
+            snapshot_path: None,
+            ray_start: default_ray_start(),
+            ray_end: default_ray_end(),
+            impact_param_kpc: default_impact_param_kpc(),
+            r200_kpc: default_r200_kpc(),
+            log_m200_msun: default_log_m200(),
+            redshift: default_redshift(),
+            instrument: InstrumentLsf::default(),
+            snr: default_snr(),
+            ions: default_ions(),
+            plot: YtPlotConfig::default(),
+            salsa: SalsaConfig::default(),
+        }
+    }
+}
+
+/// Atomic line parameters for supported CGM/IGM ions.
+#[derive(Debug, Clone, Copy)]
+struct IonLineData {
+    ion: &'static str,
+    trident_line: &'static str,
+    rest_wave_a: f64,
+    f_osc: f64,
+    atomic_mass_amu: f64,
+    log_t_peak: f64,
+    sigma_log_t: f64,
+    solar_abund_dex: f64,
+    max_ion_frac: f64,
+}
+
+const ION_CATALOG: &[IonLineData] = &[
+    IonLineData {
+        ion: "H I",
+        trident_line: "H I 1216",
+        rest_wave_a: 1215.6701,
+        f_osc: 0.4164,
+        atomic_mass_amu: 1.008,
+        log_t_peak: 4.15,
+        sigma_log_t: 0.45,
+        solar_abund_dex: 0.0,
+        max_ion_frac: 0.035,
+    },
+    IonLineData {
+        ion: "Mg II",
+        trident_line: "Mg II 2796",
+        rest_wave_a: 2796.3543,
+        f_osc: 0.6155,
+        atomic_mass_amu: 24.305,
+        log_t_peak: 4.20,
+        sigma_log_t: 0.30,
+        solar_abund_dex: -4.40,
+        max_ion_frac: 0.55,
+    },
+    IonLineData {
+        ion: "Si II",
+        trident_line: "Si II 1260",
+        rest_wave_a: 1260.4221,
+        f_osc: 1.220,
+        atomic_mass_amu: 28.085,
+        log_t_peak: 4.20,
+        sigma_log_t: 0.32,
+        solar_abund_dex: -4.49,
+        max_ion_frac: 0.60,
+    },
+    IonLineData {
+        ion: "Si III",
+        trident_line: "Si III 1206",
+        rest_wave_a: 1206.500,
+        f_osc: 1.670,
+        atomic_mass_amu: 28.085,
+        log_t_peak: 4.55,
+        sigma_log_t: 0.32,
+        solar_abund_dex: -4.49,
+        max_ion_frac: 0.50,
+    },
+    IonLineData {
+        ion: "C IV",
+        trident_line: "C IV 1548",
+        rest_wave_a: 1548.204,
+        f_osc: 0.1899,
+        atomic_mass_amu: 12.011,
+        log_t_peak: 5.05,
+        sigma_log_t: 0.32,
+        solar_abund_dex: -3.57,
+        max_ion_frac: 0.32,
+    },
+    IonLineData {
+        ion: "O VI",
+        trident_line: "O VI 1032",
+        rest_wave_a: 1031.9261,
+        f_osc: 0.1325,
+        atomic_mass_amu: 15.999,
+        log_t_peak: 5.48,
+        sigma_log_t: 0.28,
+        solar_abund_dex: -3.31,
+        max_ion_frac: 0.22,
+    },
+    IonLineData {
+        ion: "Ne VIII",
+        trident_line: "Ne VIII 770",
+        rest_wave_a: 770.409,
+        f_osc: 0.1030,
+        atomic_mass_amu: 20.180,
+        log_t_peak: 5.82,
+        sigma_log_t: 0.28,
+        solar_abund_dex: -4.07,
+        max_ion_frac: 0.24,
+    },
+    IonLineData {
+        ion: "O VII",
+        trident_line: "O VII 21.6",
+        rest_wave_a: 21.6019,
+        f_osc: 0.696,
+        atomic_mass_amu: 15.999,
+        log_t_peak: 6.15,
+        sigma_log_t: 0.38,
+        solar_abund_dex: -3.31,
+        max_ion_frac: 0.78,
+    },
+    IonLineData {
+        ion: "O VIII",
+        trident_line: "O VIII 18.97",
+        rest_wave_a: 18.9671,
+        f_osc: 0.416,
+        atomic_mass_amu: 15.999,
+        log_t_peak: 6.42,
+        sigma_log_t: 0.35,
+        solar_abund_dex: -3.31,
+        max_ion_frac: 0.45,
+    },
+];
+
+fn lookup_ion(name: &str) -> IonLineData {
+    let norm = name.trim().to_ascii_lowercase().replace('_', " ");
+    for item in ION_CATALOG {
+        if item.ion.to_ascii_lowercase() == norm
+            || item.ion.to_ascii_lowercase().replace(' ', "") == norm.replace(' ', "")
+        {
+            return *item;
+        }
+    }
+    // Fallback to O VI if an unrecognized ion string is supplied.
+    ION_CATALOG[5]
+}
+
+/// One spatial cell along the synthetic light ray.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RaySample {
+    pub l_kpc: f64,
+    pub r_kpc: f64,
+    pub log_nh_cm3: f64,
+    pub log_t_k: f64,
+    pub log_z_zsun: f64,
+    pub v_los_kms: f64,
+    pub log_n_primary_ion_cm3: f64,
+}
+
+/// Per-ion integrated column density and kinematic summary along the sightline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IonSightlineSummary {
+    pub ion: String,
+    pub trident_line: String,
+    pub rest_wave_angstrom: f64,
+    pub obs_wave_angstrom: f64,
+    pub log_n_cm2: f64,
+    pub ew_rest_ma: f64,
+    pub v_cen_kms: f64,
+    pub dv90_kms: f64,
+    pub max_tau: f64,
+    pub saturated: bool,
+    pub in_instrument_band: bool,
+}
+
+/// Detected SALSA SPICE-style absorber component along the sightline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SalsaAbsorberPreview {
+    pub absorber_id: usize,
+    pub ion: String,
+    pub log_n_cm2: f64,
+    pub v_cen_kms: f64,
+    pub b_doppler_kms: f64,
+    pub ew_rest_ma: f64,
+    pub l_kpc: f64,
+    pub log_t_k: f64,
+    pub log_nh_cm3: f64,
+    pub log_z_zsun: f64,
+}
+
+/// Synthetic Trident-style absorption spectrum around the primary ion.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyntheticSpectrumPreview {
+    pub primary_ion: String,
+    pub trident_line: String,
+    pub rest_wave_angstrom: f64,
+    pub obs_wave_angstrom: f64,
+    pub lsf_fwhm_kms: f64,
+    pub snr: f64,
+    pub velocity_kms: Vec<f64>,
+    pub wavelength_angstrom: Vec<f64>,
+    pub flux_raw: Vec<f64>,
+    pub flux_convolved: Vec<f64>,
+    pub flux_noisy: Vec<f64>,
+    pub tau: Vec<f64>,
+}
+
+/// Compact 2D preview grid for projection, slice, or phase plot with sightline overlay.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewMap2D {
+    pub nx: usize,
+    pub ny: usize,
+    pub plot_type: YtPlotType,
+    pub field: String,
+    pub x_label: String,
+    pub y_label: String,
+    pub colorbar_label: String,
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+    pub v_min: f64,
+    pub v_max: f64,
+    pub values: Vec<f64>,
+}
+
+/// Complete response from `run_trident_yt_toolkit`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TridentYtResult {
+    pub sim_meta: SimCodeMeta,
+    pub instrument_spec: InstrumentSpec,
+    pub ray_length_code: f64,
+    pub ray_length_kpc: f64,
+    pub impact_param_kpc: f64,
+    pub b_over_r200: f64,
+    pub redshift: f64,
+    pub ray_samples: Vec<RaySample>,
+    pub ion_summaries: Vec<IonSightlineSummary>,
+    pub salsa_absorbers: Vec<SalsaAbsorberPreview>,
+    pub spectrum: SyntheticSpectrumPreview,
+    pub preview_map: PreviewMap2D,
+    pub run_yt_trident_py: String,
+    pub run_salsa_catalog_py: String,
+    pub bibtex: String,
+}
+
+/// Deterministic xorshift64 PRNG for reproducible synthetic clouds & photon noise.
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed })
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64)
+    }
+
+    fn next_gaussian(&mut self) -> f64 {
+        let u1 = self.next_f64().clamp(1e-12, 1.0 - 1e-12);
+        let u2 = self.next_f64();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+    }
+}
+
+/// Validate request coordinates and physical bounds.
+pub fn validate_request(req: &TridentYtRequest) -> Result<(), String> {
+    for (label, pt) in [("ray_start", req.ray_start), ("ray_end", req.ray_end)] {
+        for (idx, &coord) in pt.iter().enumerate() {
+            if !coord.is_finite() {
+                return Err(format!("{label}[{idx}] must be finite"));
+            }
+            if !(0.0..=1.0).contains(&coord) {
+                return Err(format!(
+                    "{label}[{idx}] = {coord} is out of normalized box bounds [0.0, 1.0]"
+                ));
+            }
+        }
+    }
+
+    let dx = req.ray_end[0] - req.ray_start[0];
+    let dy = req.ray_end[1] - req.ray_start[1];
+    let dz = req.ray_end[2] - req.ray_start[2];
+    let ray_len = (dx * dx + dy * dy + dz * dz).sqrt();
+    if ray_len < 1e-4 {
+        return Err("ray_start and ray_end must be separated by at least 1e-4 code units".into());
+    }
+
+    if !req.impact_param_kpc.is_finite() || req.impact_param_kpc < 0.0 || req.impact_param_kpc > 2500.0 {
+        return Err("impact_param_kpc must be within [0, 2500] kpc".into());
+    }
+    if !req.r200_kpc.is_finite() || req.r200_kpc < 10.0 || req.r200_kpc > 3000.0 {
+        return Err("r200_kpc must be within [10, 3000] kpc".into());
+    }
+    if !req.log_m200_msun.is_finite() || req.log_m200_msun < 9.0 || req.log_m200_msun > 15.5 {
+        return Err("log_m200_msun must be within [9.0, 15.5]".into());
+    }
+    if !req.redshift.is_finite() || req.redshift < 0.0 || req.redshift > 10.0 {
+        return Err("redshift must be within [0.0, 10.0]".into());
+    }
+    if !req.snr.is_finite() || req.snr < 1.0 || req.snr > 500.0 {
+        return Err("snr must be within [1, 500]".into());
+    }
+    if !req.plot.width_kpc.is_finite() || req.plot.width_kpc < 10.0 || req.plot.width_kpc > 10_000.0 {
+        return Err("plot.width_kpc must be within [10, 10000] kpc".into());
+    }
+    if !matches!(req.plot.axis.as_str(), "x" | "y" | "z") {
+        return Err("plot.axis must be one of 'x', 'y', 'z'".into());
+    }
+    if req.salsa.n_sightlines == 0 || req.salsa.n_sightlines > 500 {
+        return Err("salsa.n_sightlines must be within [1, 500]".into());
+    }
+    if !req.salsa.min_impact_kpc.is_finite()
+        || !req.salsa.max_impact_kpc.is_finite()
+        || req.salsa.min_impact_kpc < 0.0
+        || req.salsa.max_impact_kpc > 5000.0
+        || req.salsa.max_impact_kpc <= req.salsa.min_impact_kpc
+    {
+        return Err(
+            "salsa impact range must satisfy 0 <= min_impact_kpc < max_impact_kpc <= 5000".into(),
+        );
+    }
+    if !req.salsa.min_log_n.is_finite() || !(8.0..=22.0).contains(&req.salsa.min_log_n) {
+        return Err("salsa.min_log_n must be finite and within [8.0, 22.0]".into());
+    }
+    if !matches!(req.salsa.absorber_method.as_str(), "spice" | "simple") {
+        return Err("salsa.absorber_method must be 'spice' or 'simple'".into());
+    }
+    if req.ions.len() > 24 {
+        return Err("ions list must contain at most 24 entries".into());
+    }
+    if req.plot.field.trim().is_empty()
+        || req.plot.field.len() > 64
+        || !req
+            .plot
+            .field
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err("plot.field must be an alphanumeric/underscore identifier (<= 64 chars)".into());
+    }
+    if req.plot.colormap.trim().is_empty()
+        || req.plot.colormap.len() > 32
+        || !req
+            .plot
+            .colormap
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(
+            "plot.colormap must be an alphanumeric/underscore identifier (<= 32 chars)".into(),
+        );
+    }
+    if let Some(ref w) = req.plot.weight_field {
+        let trimmed = w.trim();
+        if !trimmed.is_empty()
+            && (trimmed.len() > 64
+                || !trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        {
+            return Err(
+                "plot.weight_field must be an alphanumeric/underscore identifier (<= 64 chars)"
+                    .into(),
+            );
+        }
+    }
+    if let Some(ref snap) = req.snapshot_path {
+        let trimmed = snap.trim();
+        if trimmed.len() > 512 {
+            return Err("snapshot_path must be at most 512 characters".into());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("://") || trimmed.contains("..") || trimmed.contains('\0') {
+            return Err("snapshot_path must be a safe local path without URL schemes or '..'".into());
+        }
+    }
+
+    Ok(())
+}
+
+/// Canonical BibTeX citations for yt (Turk+11), Trident (Hummels+17), and SALSA (Boyd+20).
+pub fn canonical_bibtex() -> String {
+    r#"@ARTICLE{Turk2011,
+       author = {{Turk}, Matthew J. and {Smith}, Britton D. and {Oishi}, Jeffrey S. and {Skory}, Stephen and {Skillman}, Samuel W. and {Abel}, Tom and {Norman}, Michael L.},
+        title = "{yt: A Multi-code Analysis Toolkit for Astrophysical Simulation Data}",
+      journal = {\apjs},
+         year = 2011,
+        month = jan,
+       volume = {192},
+       number = {1},
+          eid = {9},
+        pages = {9},
+          doi = {10.1088/0067-0049/192/1/9}
+}
+
+@ARTICLE{Hummels2017,
+       author = {{Hummels}, Cameron B. and {Smith}, Britton D. and {Silvia}, Devin W.},
+        title = "{Trident: A Universal Tool for Generating Synthetic Absorption Spectra from Astrophysical Simulations}",
+      journal = {\apj},
+         year = 2017,
+        month = sep,
+       volume = {847},
+       number = {1},
+          eid = {59},
+        pages = {59},
+          doi = {10.3847/1538-4357/aa7e2d}
+}
+
+@ARTICLE{Boyd2020,
+       author = {{Boyd}, Brendan and {Hummels}, Cameron and {Silvia}, Devin and {O'Shea}, Brian W.},
+        title = "{SALSA: Synthetic Absorption Line Surveyor Application}",
+      journal = {\apjs},
+         year = 2020,
+        month = nov,
+       volume = {251},
+       number = {2},
+          eid = {16},
+        pages = {16},
+          doi = {10.3847/1538-4365/abbc19}
+}"#
+    .to_string()
+}
+
+fn sanitize_py_string(raw: &str) -> String {
+    raw.replace('\\', "/").replace(['"', '\'', '\n', '\r'], "")
+}
+
+/// Generate the canonical, runnable `run_yt_trident.py` Python 3 script.
+pub fn generate_yt_trident_script(req: &TridentYtRequest) -> String {
+    let meta = req.sim_code.meta();
+    let inst = req.instrument.spec();
+    let snap_path = sanitize_py_string(
+        req.snapshot_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&meta.default_snapshot_path),
+    );
+    let ions: Vec<String> = if req.ions.is_empty() {
+        default_ions()
+    } else {
+        req.ions.iter().map(|s| sanitize_py_string(s)).collect()
+    };
+    let ions_py = ions
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let lines_py = ions
+        .iter()
+        .map(|s| format!("\"{}\"", lookup_ion(s).trident_line))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let plot_field = sanitize_py_string(&req.plot.field);
+    let plot_axis = sanitize_py_string(&req.plot.axis);
+    let colormap = sanitize_py_string(&req.plot.colormap);
+    let weight_arg = match req.plot.weight_field.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(w) => format!(", weight_field=(\"gas\", \"{}\")", sanitize_py_string(w)),
+        None => String::new(),
+    };
+
+    let sg_init = match &inst.trident_preset {
+        Some(preset) => format!("sg = trident.SpectrumGenerator(\"{preset}\")"),
+        None => format!(
+            "sg = trident.SpectrumGenerator(\n    lambda_min={:.2},\n    lambda_max={:.2},\n    dlambda={:.5},\n)",
+            inst.lambda_min_angstrom, inst.lambda_max_angstrom, inst.dlambda_angstrom
+        ),
+    };
+
+    let secondary_plot_block = match req.plot.plot_type {
+        YtPlotType::Projection => {
+            "# Primary figure is the ProjectionPlot generated above.".to_string()
+        }
+        YtPlotType::Slice => format!(
+            "slc = yt.SlicePlot(\n    ds,\n    \"{plot_axis}\",\n    (\"gas\", \"{plot_field}\"),\n    width=({width:.1}, \"kpc\"),\n)\nslc.set_cmap((\"gas\", \"{plot_field}\"), \"{colormap}\")\nslc.annotate_ray(ray, arrow=True)\nslc.save(\"yt_slice_{plot_axis}_{plot_field}.png\")",
+            width = req.plot.width_kpc
+        ),
+        YtPlotType::PhasePlot => format!(
+            "sphere = ds.sphere(\"c\", ({r200:.1}, \"kpc\"))\nphase = yt.PhasePlot(\n    sphere,\n    (\"gas\", \"number_density\"),\n    (\"gas\", \"temperature\"),\n    [(\"gas\", \"mass\")],\n    weight_field=None,\n)\nphase.set_cmap((\"gas\", \"mass\"), \"{colormap}\")\nphase.save(\"yt_phase_nH_T.png\")",
+            r200 = req.r200_kpc
+        ),
+    };
+
+    format!(
+        r#"#!/usr/bin/env python3
+"""Canonical yt + Trident Light-Ray & Synthetic Spectrum Script.
+
+Generated by HaloSight yt / Trident / SALSA Multi-Code Simulation Studio.
+Simulation Code : {sim_label} ({frontend})
+Instrument LSF  : {inst_label} (FWHM = {lsf_fwhm:.1} km/s, S/N = {snr:.1})
+Impact Parameter: b = {b_kpc:.1} kpc (R200c = {r200:.1} kpc, z = {z:.3})
+
+References (BibTeX keys):
+  - Turk2011   : Turk et al. (2011), ApJS, 192, 9 (yt)
+  - Hummels2017: Hummels et al. (2017), ApJ, 847, 59 (Trident)
+  - Boyd2020   : Boyd et al. (2020), ApJS, 251, 16 (SALSA)
+"""
+
+import numpy as np
+import yt
+import trident
+
+# 1. Load simulation snapshot ({frontend})
+SNAPSHOT_PATH = "{snap_path}"
+ds = yt.load(SNAPSHOT_PATH)
+
+# 2. Register Trident ionization fields for requested CGM/IGM ions
+IONS = [{ions_py}]
+LINES = [{lines_py}]
+trident.add_ion_fields(ds, ions=IONS, ftype="gas")
+
+# 3. Cast a simple light ray through the halo in code coordinates
+RAY_START = np.array([{s0:.5}, {s1:.5}, {s2:.5}])
+RAY_END = np.array([{e0:.5}, {e1:.5}, {e2:.5}])
+
+ray = trident.make_simple_ray(
+    ds,
+    start_position=RAY_START,
+    end_position=RAY_END,
+    data_filename="trident_ray.h5",
+    lines=IONS,
+    fields=[("gas", "density"), ("gas", "temperature"), ("gas", "metallicity")],
+    ftype="gas",
+)
+
+# 4. Synthesize mock absorption spectrum with instrument LSF & noise
+{sg_init}
+sg.make_spectrum(ray, lines=LINES)
+sg.apply_lsf()
+sg.add_gaussian_noise({snr:.1})
+sg.save_spectrum("trident_spectrum.h5")
+sg.save_spectrum("trident_spectrum.txt")
+sg.plot_spectrum("trident_spectrum.png")
+
+# 5. Projection plot with annotated sightline ray
+proj = yt.ProjectionPlot(
+    ds,
+    "{plot_axis}",
+    ("gas", "{plot_field}"),
+    width=({width:.1}, "kpc"){weight_arg},
+)
+proj.set_cmap(("gas", "{plot_field}"), "{colormap}")
+proj.annotate_ray(ray, arrow=True)
+proj.save("yt_projection_{plot_axis}_{plot_field}.png")
+
+# 6. Additional configured diagnostic plot
+{secondary_plot_block}
+
+print("Saved trident_ray.h5, trident_spectrum.h5, and yt diagnostic plots.")
+"#,
+        sim_label = meta.label,
+        frontend = meta.yt_frontend,
+        inst_label = inst.label,
+        lsf_fwhm = inst.lsf_fwhm_kms,
+        snr = req.snr,
+        b_kpc = req.impact_param_kpc,
+        r200 = req.r200_kpc,
+        z = req.redshift,
+        snap_path = snap_path,
+        ions_py = ions_py,
+        lines_py = lines_py,
+        s0 = req.ray_start[0],
+        s1 = req.ray_start[1],
+        s2 = req.ray_start[2],
+        e0 = req.ray_end[0],
+        e1 = req.ray_end[1],
+        e2 = req.ray_end[2],
+        sg_init = sg_init,
+        plot_axis = plot_axis,
+        plot_field = plot_field,
+        width = req.plot.width_kpc,
+        weight_arg = weight_arg,
+        colormap = colormap,
+        secondary_plot_block = secondary_plot_block,
+    )
+}
+
+/// Generate the canonical, runnable `run_salsa_catalog.py` Python 3 script (Boyd+20).
+pub fn generate_salsa_catalog_script(req: &TridentYtRequest) -> String {
+    let meta = req.sim_code.meta();
+    let snap_path = sanitize_py_string(
+        req.snapshot_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&meta.default_snapshot_path),
+    );
+    let ions: Vec<String> = if req.ions.is_empty() {
+        default_ions()
+    } else {
+        req.ions.iter().map(|s| sanitize_py_string(s)).collect()
+    };
+    let ions_py = ions
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let method = sanitize_py_string(&req.salsa.absorber_method);
+
+    format!(
+        r#"#!/usr/bin/env python3
+"""Canonical SALSA Multi-Sightline CGM Absorber Catalog Generator.
+
+Generated by HaloSight yt / Trident / SALSA Multi-Code Simulation Studio.
+Simulation Code : {sim_label} ({frontend})
+Sightlines      : N = {n_rays}, b in [{b_min:.1}, {b_max:.1}] kpc
+Extractor Method: {method} (min log10 N = {min_log_n:.2})
+
+References (BibTeX keys):
+  - Turk2011   : Turk et al. (2011), ApJS, 192, 9 (yt)
+  - Hummels2017: Hummels et al. (2017), ApJ, 847, 59 (Trident)
+  - Boyd2020   : Boyd et al. (2020), ApJS, 251, 16 (SALSA)
+"""
+
+import numpy as np
+import pandas as pd
+import yt
+import trident
+import salsa
+
+SNAPSHOT_PATH = "{snap_path}"
+IONS = [{ions_py}]
+N_SIGHTLINES = {n_rays}
+B_MIN_KPC = {b_min:.1}
+B_MAX_KPC = {b_max:.1}
+R200_KPC = {r200:.1}
+MIN_LOG_N = {min_log_n:.2}
+SEED = {seed}
+
+ds = yt.load(SNAPSHOT_PATH)
+trident.add_ion_fields(ds, ions=IONS, ftype="gas")
+
+# Halo center in code units (adjust to target halo coordinates if needed)
+center = ds.domain_center
+ray_length = ds.quan(2.0 * R200_KPC, "kpc")
+
+# Generate deterministic random impact-parameter sightlines
+rng = np.random.default_rng(SEED)
+impact_params = rng.uniform(B_MIN_KPC, B_MAX_KPC, size=N_SIGHTLINES)
+angles = rng.uniform(0.0, 2.0 * np.pi, size=N_SIGHTLINES)
+
+# Run SALSA absorber extraction across all sightlines
+catalog_rows = []
+for idx, (b_kpc, phi) in enumerate(zip(impact_params, angles)):
+    offset = ds.arr(
+        [b_kpc * np.cos(phi), b_kpc * np.sin(phi), 0.0],
+        "kpc",
+    ).in_units("code_length")
+    half_vec = ds.arr([0.0, 0.0, 0.5 * ray_length.to_value("kpc")], "kpc").in_units("code_length")
+    start_pos = center + offset - half_vec
+    end_pos = center + offset + half_vec
+
+    ray_file = f"salsa_ray_{{idx:03d}}.h5"
+    ray = trident.make_simple_ray(
+        ds,
+        start_position=start_pos,
+        end_position=end_pos,
+        data_filename=ray_file,
+        lines=IONS,
+        fields=[("gas", "density"), ("gas", "temperature"), ("gas", "metallicity")],
+        ftype="gas",
+    )
+
+    for ion in IONS:
+        extractor = salsa.AbsorberExtractor(
+            ds,
+            ray_file,
+            ion_name=ion,
+            method="{method}",
+            min_col_dens=MIN_LOG_N,
+        )
+        df_ion = extractor.get_absorbers()
+        if df_ion is not None and len(df_ion) > 0:
+            df_ion["ray_index"] = idx
+            df_ion["impact_param_kpc"] = b_kpc
+            df_ion["ion"] = ion
+            catalog_rows.append(df_ion)
+
+if catalog_rows:
+    catalog = pd.concat(catalog_rows, ignore_index=True)
+    catalog.to_csv("salsa_absorber_catalog.csv", index=False)
+    print(f"Wrote {{len(catalog)}} SALSA absorbers across {{N_SIGHTLINES}} sightlines.")
+else:
+    print(f"No absorbers above threshold log10 N >= {{MIN_LOG_N:.2f}}.")
+"#,
+        sim_label = meta.label,
+        frontend = meta.yt_frontend,
+        n_rays = req.salsa.n_sightlines,
+        b_min = req.salsa.min_impact_kpc,
+        b_max = req.salsa.max_impact_kpc,
+        method = method,
+        min_log_n = req.salsa.min_log_n,
+        snap_path = snap_path,
+        ions_py = ions_py,
+        r200 = req.r200_kpc,
+        seed = req.salsa.seed,
+    )
+}
+
+/// Fast Voigt profile approximation H(a, u) via pseudo-Voigt / Humlicek blend.
+fn voigt_h(a: f64, u: f64) -> f64 {
+    let gauss = (-u * u).exp();
+    if a < 1e-6 {
+        return gauss;
+    }
+    let lorentz = (a / PI) / (u * u + a * a);
+    // Asymptotic wing + core blend accurate to ~1% for CGM absorption lines.
+    if u.abs() < 3.5 {
+        gauss + a * (1.0 / (PI.sqrt() * (1.0 + u * u))) * (1.0 - gauss * 0.5)
+    } else {
+        gauss + lorentz
+    }
+}
+
+/// Execute the full yt / Trident / SALSA multi-code preview and script generation pipeline.
+pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult, String> {
+    validate_request(req)?;
+
+    let meta = req.sim_code.meta();
+    let inst = req.instrument.spec();
+    let ions: Vec<String> = if req.ions.is_empty() {
+        default_ions()
+    } else {
+        req.ions.clone()
+    };
+
+    let dx = req.ray_end[0] - req.ray_start[0];
+    let dy = req.ray_end[1] - req.ray_start[1];
+    let dz = req.ray_end[2] - req.ray_start[2];
+    let ray_length_code = (dx * dx + dy * dy + dz * dz).sqrt();
+    let ray_length_kpc = (2.2 * req.r200_kpc).max(160.0);
+    let b_kpc = req.impact_param_kpc;
+    let b_over_r200 = b_kpc / req.r200_kpc.max(1.0);
+
+    // Deterministic seed from sim code + coordinates + impact parameter.
+    let seed = (req.salsa.seed)
+        ^ ((req.sim_code as u64).wrapping_mul(0x517c_c1b7_2722_0a95))
+        ^ ((b_kpc * 100.0) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (((req.ray_start[0] + req.ray_end[1]) * 10_000.0) as u64);
+    let mut rng = XorShift64::new(seed);
+
+    // Generate 3..5 deterministic multi-phase CGM cloud structures along the ray.
+    let n_clouds = (3 + (rng.next_u64() % 3)) as usize;
+    struct Cloud {
+        l_center_kpc: f64,
+        sigma_l_kpc: f64,
+        delta_log_n: f64,
+        log_t_cloud: f64,
+        v_cloud_kms: f64,
+        delta_z_dex: f64,
+    }
+    let v_vir_kms = 165.0 * 10f64.powf((req.log_m200_msun - 12.0) / 3.0);
+    let mut clouds = Vec::with_capacity(n_clouds);
+    for c in 0..n_clouds {
+        let frac = ((c as f64) + 0.5) / (n_clouds as f64) - 0.5;
+        let l_center = frac * ray_length_kpc * 0.55 + rng.next_gaussian() * 18.0;
+        let sigma_l = (6.0 + rng.next_f64() * 14.0) / meta.clumping_factor.sqrt();
+        // Cool clouds are denser and more common at smaller impact parameters.
+        let cool_bias = (-b_over_r200 * 1.4).exp();
+        let is_cool = rng.next_f64() < (0.35 + 0.45 * cool_bias);
+        let log_t_cloud = if is_cool {
+            4.15 + rng.next_f64() * 0.55
+        } else {
+            5.20 + rng.next_f64() * 0.45
+        };
+        let delta_log_n = if is_cool {
+            (1.1 + rng.next_f64() * 0.8) * meta.clumping_factor.sqrt()
+        } else {
+            0.45 + rng.next_f64() * 0.45
+        };
+        let v_cloud_kms = rng.next_gaussian() * (0.48 * v_vir_kms);
+        let delta_z_dex = 0.15 + rng.next_f64() * 0.35;
+        clouds.push(Cloud {
+            l_center_kpc: l_center,
+            sigma_l_kpc: sigma_l,
+            delta_log_n,
+            log_t_cloud,
+            v_cloud_kms,
+            delta_z_dex,
+        });
+    }
+
+    // Sample 128 cells along the light ray.
+    let n_samples = 128usize;
+    let dl_kpc = ray_length_kpc / (n_samples as f64);
+    let dl_cm = dl_kpc * 3.085677581e21;
+    let primary_ion_data = lookup_ion(&ions[0]);
+
+    let mut ray_samples = Vec::with_capacity(n_samples);
+    let mass_boost = 0.35 * (req.log_m200_msun - 12.0);
+    let z_boost = 1.5 * (1.0 + req.redshift).log10();
+
+    for i in 0..n_samples {
+        let l_kpc = -0.5 * ray_length_kpc + (i as f64 + 0.5) * dl_kpc;
+        let r_kpc = (b_kpc * b_kpc + l_kpc * l_kpc).sqrt().max(2.0);
+        let x = r_kpc / req.r200_kpc;
+
+        // Smooth beta-profile hot halo baseline
+        let mut log_nh = -3.45 + mass_boost + z_boost - 1.35 * (1.0 + (x / 0.18).powi(2)).log10();
+        let mut log_t = meta.hot_corona_temp_dex + 0.55 * (req.log_m200_msun - 12.0)
+            - 0.28 * (1.0 + x).log10();
+        let mut log_z = meta.cgm_metallicity_dex - 0.55 * x.min(1.8);
+        let mut v_los = 0.25 * v_vir_kms * (l_kpc / req.r200_kpc).tanh();
+
+        // Superimpose multi-phase CGM clouds
+        let mut max_w = 0.0f64;
+        for cl in &clouds {
+            let arg = (l_kpc - cl.l_center_kpc) / cl.sigma_l_kpc;
+            let w = (-0.5 * arg * arg).exp();
+            if w > 0.02 {
+                log_nh += w * cl.delta_log_n;
+                if w > max_w {
+                    max_w = w;
+                    log_t = log_t * (1.0 - w) + cl.log_t_cloud * w;
+                    v_los = v_los * (1.0 - w) + cl.v_cloud_kms * w;
+                }
+                log_z += w * cl.delta_z_dex;
+            }
+        }
+
+        // Compute primary ion number density at this cell
+        let ion_f = primary_ion_data.max_ion_frac
+            * (-0.5 * ((log_t - primary_ion_data.log_t_peak) / primary_ion_data.sigma_log_t).powi(2))
+                .exp();
+        let z_lin = if primary_ion_data.ion == "H I" {
+            1.0
+        } else {
+            10f64.powf(log_z)
+        };
+        let n_ion = (10f64.powf(log_nh)
+            * 10f64.powf(primary_ion_data.solar_abund_dex)
+            * z_lin
+            * ion_f)
+            .max(1e-18);
+
+        ray_samples.push(RaySample {
+            l_kpc,
+            r_kpc,
+            log_nh_cm3: log_nh,
+            log_t_k: log_t.clamp(3.7, 7.5),
+            log_z_zsun: log_z.clamp(-2.8, 0.5),
+            v_los_kms: v_los,
+            log_n_primary_ion_cm3: n_ion.log10(),
+        });
+    }
+
+    // Velocity grid for synthetic absorption spectrum [-450, +450] km/s
+    let n_vel = 361usize;
+    let v_min = -450.0;
+    let v_max = 450.0;
+    let dv = (v_max - v_min) / ((n_vel - 1) as f64);
+    let velocity_kms: Vec<f64> = (0..n_vel).map(|i| v_min + (i as f64) * dv).collect();
+    let c_kms = 299_792.458;
+
+    let mut ion_summaries = Vec::with_capacity(ions.len());
+    let mut salsa_absorbers = Vec::new();
+    let mut primary_tau = vec![0.0f64; n_vel];
+    let mut absorber_counter = 1usize;
+
+    for (ion_idx, ion_name) in ions.iter().enumerate() {
+        let line = lookup_ion(ion_name);
+        let obs_wave = line.rest_wave_a * (1.0 + req.redshift);
+        let in_band =
+            obs_wave >= inst.lambda_min_angstrom && obs_wave <= inst.lambda_max_angstrom;
+
+        let mut tau_grid = vec![0.0f64; n_vel];
+        let mut total_col = 0.0f64;
+        let mut v_weight_sum = 0.0f64;
+        let mut cell_cols = Vec::with_capacity(n_samples);
+
+        for s in &ray_samples {
+            let ion_f = line.max_ion_frac
+                * (-0.5 * ((s.log_t_k - line.log_t_peak) / line.sigma_log_t).powi(2)).exp();
+            let z_lin = if line.ion == "H I" {
+                1.0
+            } else {
+                10f64.powf(s.log_z_zsun)
+            };
+            let n_ion = 10f64.powf(s.log_nh_cm3) * 10f64.powf(line.solar_abund_dex) * z_lin * ion_f;
+            let d_col = n_ion * dl_cm;
+            cell_cols.push(d_col);
+            total_col += d_col;
+            v_weight_sum += d_col * s.v_los_kms;
+
+            if d_col > 1e9 {
+                let b_therm = (2.0 * 1.380649e-16 * 10f64.powf(s.log_t_k)
+                    / (line.atomic_mass_amu * 1.660539e-24))
+                    .sqrt()
+                    / 1e5;
+                let b_eff = (b_therm * b_therm + 8.0 * 8.0).sqrt().max(5.0);
+                // Optical depth prefactor: tau_0 = 1.497e-15 * N * f * lambda_A / b_kms
+                let tau_0 = 1.497e-15 * d_col * line.f_osc * line.rest_wave_a / b_eff;
+                let damp_a = 1.5e-3 * (10.0 / b_eff);
+                for (vi, &v) in velocity_kms.iter().enumerate() {
+                    let u = (v - s.v_los_kms) / b_eff;
+                    if u.abs() < 12.0 {
+                        tau_grid[vi] += tau_0 * voigt_h(damp_a, u);
+                    }
+                }
+            }
+        }
+
+        if ion_idx == 0 {
+            primary_tau = tau_grid.clone();
+        }
+
+        // Equivalent width (mA) and dv90 from optical depth
+        let mut ew_kms = 0.0f64;
+        let mut tau_sum = 0.0f64;
+        let mut max_tau = 0.0f64;
+        for &t in &tau_grid {
+            ew_kms += (1.0 - (-t).exp()) * dv;
+            tau_sum += t * dv;
+            if t > max_tau {
+                max_tau = t;
+            }
+        }
+        let ew_rest_ma = (ew_kms / c_kms) * line.rest_wave_a * 1000.0;
+        let v_cen = if total_col > 0.0 {
+            v_weight_sum / total_col
+        } else {
+            0.0
+        };
+
+        // Compute dv90 from cumulative optical depth
+        let mut dv90 = 0.0f64;
+        if tau_sum > 1e-6 {
+            let mut cum = 0.0f64;
+            let mut v05 = v_min;
+            let mut v95 = v_max;
+            let mut got05 = false;
+            for (vi, &t) in tau_grid.iter().enumerate() {
+                cum += t * dv;
+                let frac = cum / tau_sum;
+                if !got05 && frac >= 0.05 {
+                    v05 = velocity_kms[vi];
+                    got05 = true;
+                }
+                if frac >= 0.95 {
+                    v95 = velocity_kms[vi];
+                    break;
+                }
+            }
+            dv90 = (v95 - v05).max(0.0);
+        }
+
+        let log_n_total = total_col.max(1e8).log10();
+        ion_summaries.push(IonSightlineSummary {
+            ion: line.ion.to_string(),
+            trident_line: line.trident_line.to_string(),
+            rest_wave_angstrom: line.rest_wave_a,
+            obs_wave_angstrom: obs_wave,
+            log_n_cm2: log_n_total,
+            ew_rest_ma,
+            v_cen_kms: v_cen,
+            dv90_kms: dv90,
+            max_tau,
+            saturated: max_tau > 3.0,
+            in_instrument_band: in_band,
+        });
+
+        // Extract SALSA SPICE-style discrete absorber components (peaks along ray above threshold)
+        let mut in_peak = false;
+        let mut seg_col = 0.0f64;
+        let mut seg_v = 0.0f64;
+        let mut seg_l = 0.0f64;
+        let mut seg_t = 0.0f64;
+        let mut seg_nh = 0.0f64;
+        let mut seg_z = 0.0f64;
+        let cell_thresh = 10f64.powf(req.salsa.min_log_n - 1.4);
+
+        for i in 0..=n_samples {
+            let active = i < n_samples && cell_cols[i] >= cell_thresh;
+            if active {
+                in_peak = true;
+                let c_val = cell_cols[i];
+                let s = &ray_samples[i];
+                seg_col += c_val;
+                seg_v += c_val * s.v_los_kms;
+                seg_l += c_val * s.l_kpc;
+                seg_t += c_val * s.log_t_k;
+                seg_nh += c_val * s.log_nh_cm3;
+                seg_z += c_val * s.log_z_zsun;
+            } else if in_peak {
+                if seg_col > 0.0 && seg_col.log10() >= req.salsa.min_log_n {
+                    let t_mean = seg_t / seg_col;
+                    let b_therm = (2.0 * 1.380649e-16 * 10f64.powf(t_mean)
+                        / (line.atomic_mass_amu * 1.660539e-24))
+                        .sqrt()
+                        / 1e5;
+                    let b_dop = (b_therm * b_therm + 9.0 * 9.0).sqrt();
+                    let ew_approx = (8.85e-13 * seg_col * line.f_osc * line.rest_wave_a * line.rest_wave_a * 1e-8 * 1000.0)
+                        .min(ew_rest_ma.max(5.0));
+                    salsa_absorbers.push(SalsaAbsorberPreview {
+                        absorber_id: absorber_counter,
+                        ion: line.ion.to_string(),
+                        log_n_cm2: seg_col.log10(),
+                        v_cen_kms: seg_v / seg_col,
+                        b_doppler_kms: b_dop,
+                        ew_rest_ma: ew_approx,
+                        l_kpc: seg_l / seg_col,
+                        log_t_k: t_mean,
+                        log_nh_cm3: seg_nh / seg_col,
+                        log_z_zsun: seg_z / seg_col,
+                    });
+                    absorber_counter += 1;
+                }
+                in_peak = false;
+                seg_col = 0.0;
+                seg_v = 0.0;
+                seg_l = 0.0;
+                seg_t = 0.0;
+                seg_nh = 0.0;
+                seg_z = 0.0;
+            }
+        }
+    }
+
+    // Build synthetic spectrum for the primary ion with Gaussian LSF convolution + photon noise
+    let flux_raw: Vec<f64> = primary_tau.iter().map(|&t| (-t).exp()).collect();
+    let sigma_v = (inst.lsf_fwhm_kms / 2.35482).max(0.5);
+    let half_k = ((4.0 * sigma_v / dv).ceil() as usize).clamp(1, 80);
+    let mut kernel = Vec::with_capacity(2 * half_k + 1);
+    let mut ksum = 0.0;
+    for k in -(half_k as isize)..=(half_k as isize) {
+        let vk = (k as f64) * dv;
+        let w = (-0.5 * (vk / sigma_v).powi(2)).exp();
+        kernel.push(w);
+        ksum += w;
+    }
+    for w in &mut kernel {
+        *w /= ksum;
+    }
+
+    let mut flux_convolved = vec![1.0f64; n_vel];
+    for (i, out_flux) in flux_convolved.iter_mut().enumerate().take(n_vel) {
+        let mut acc = 0.0;
+        for (ki, &kw) in kernel.iter().enumerate() {
+            let src = (i as isize + ki as isize - half_k as isize).clamp(0, (n_vel - 1) as isize)
+                as usize;
+            acc += flux_raw[src] * kw;
+        }
+        *out_flux = acc;
+    }
+
+    let sigma_noise = 1.0 / req.snr;
+    let flux_noisy: Vec<f64> = flux_convolved
+        .iter()
+        .map(|&f| (f + rng.next_gaussian() * sigma_noise).clamp(-0.15, 1.35))
+        .collect();
+
+    let obs_center = primary_ion_data.rest_wave_a * (1.0 + req.redshift);
+    let wavelength_angstrom: Vec<f64> = velocity_kms
+        .iter()
+        .map(|&v| obs_center * (1.0 + v / c_kms))
+        .collect();
+
+    let spectrum = SyntheticSpectrumPreview {
+        primary_ion: primary_ion_data.ion.to_string(),
+        trident_line: primary_ion_data.trident_line.to_string(),
+        rest_wave_angstrom: primary_ion_data.rest_wave_a,
+        obs_wave_angstrom: obs_center,
+        lsf_fwhm_kms: inst.lsf_fwhm_kms,
+        snr: req.snr,
+        velocity_kms,
+        wavelength_angstrom,
+        flux_raw,
+        flux_convolved,
+        flux_noisy,
+        tau: primary_tau,
+    };
+
+    // Build compact 48x48 preview map (Projection, Slice, or PhasePlot)
+    let preview_map = build_preview_map(req, &meta, &ray_samples);
+
+    let run_yt_trident_py = generate_yt_trident_script(req);
+    let run_salsa_catalog_py = generate_salsa_catalog_script(req);
+    let bibtex = canonical_bibtex();
+
+    Ok(TridentYtResult {
+        sim_meta: meta,
+        instrument_spec: inst,
+        ray_length_code,
+        ray_length_kpc,
+        impact_param_kpc: b_kpc,
+        b_over_r200,
+        redshift: req.redshift,
+        ray_samples,
+        ion_summaries,
+        salsa_absorbers,
+        spectrum,
+        preview_map,
+        run_yt_trident_py,
+        run_salsa_catalog_py,
+        bibtex,
+    })
+}
+
+fn build_preview_map(
+    req: &TridentYtRequest,
+    meta: &SimCodeMeta,
+    ray_samples: &[RaySample],
+) -> PreviewMap2D {
+    let nx = 48usize;
+    let ny = 48usize;
+    let mut values = vec![0.0f64; nx * ny];
+
+    match req.plot.plot_type {
+        YtPlotType::PhasePlot => {
+            let x_min = -6.0;
+            let x_max = 0.0;
+            let y_min = 3.5;
+            let y_max = 7.5;
+            // Background CGM phase-space distribution + ray sample footprints
+            for iy in 0..ny {
+                let log_t = y_min + ((iy as f64 + 0.5) / ny as f64) * (y_max - y_min);
+                for ix in 0..nx {
+                    let log_nh = x_min + ((ix as f64 + 0.5) / nx as f64) * (x_max - x_min);
+                    // Hot virialized locus + cool photoionized locus
+                    let hot = (-0.5 * ((log_nh + 3.8) / 0.85).powi(2)
+                        - 0.5 * ((log_t - meta.hot_corona_temp_dex) / 0.45).powi(2))
+                    .exp();
+                    let cool = (-0.5 * ((log_nh + 1.9) / 0.75).powi(2)
+                        - 0.5 * ((log_t - 4.2) / 0.28).powi(2))
+                    .exp()
+                        * meta.clumping_factor;
+                    values[iy * nx + ix] = (hot + 0.85 * cool + 1e-4).log10();
+                }
+            }
+            for s in ray_samples {
+                let fx = ((s.log_nh_cm3 - x_min) / (x_max - x_min) * (nx as f64)) as isize;
+                let fy = ((s.log_t_k - y_min) / (y_max - y_min) * (ny as f64)) as isize;
+                if fx >= 0 && fx < nx as isize && fy >= 0 && fy < ny as isize {
+                    let idx = (fy as usize) * nx + (fx as usize);
+                    values[idx] = (values[idx] + 0.45).min(1.5);
+                }
+            }
+            PreviewMap2D {
+                nx,
+                ny,
+                plot_type: YtPlotType::PhasePlot,
+                field: req.plot.field.clone(),
+                x_label: "log\u{2081}\u{2080}(n_H / cm\u{207b}\u{00b3})".to_string(),
+                y_label: "log\u{2081}\u{2080}(T / K)".to_string(),
+                colorbar_label: "log\u{2081}\u{2080}(Mass PDF)".to_string(),
+                x_min,
+                x_max,
+                y_min,
+                y_max,
+                v_min: -3.5,
+                v_max: 0.6,
+                values,
+            }
+        }
+        YtPlotType::Projection | YtPlotType::Slice => {
+            let half_w = 0.5 * req.plot.width_kpc;
+            let mut v_min = f64::INFINITY;
+            let mut v_max = f64::NEG_INFINITY;
+            let is_temp = req.plot.field.to_ascii_lowercase().contains("temp");
+            let is_metal = req.plot.field.to_ascii_lowercase().contains("metal");
+            let slice_boost = if req.plot.plot_type == YtPlotType::Slice {
+                1.35
+            } else {
+                1.0
+            };
+
+            for iy in 0..ny {
+                let y = -half_w + ((iy as f64 + 0.5) / ny as f64) * req.plot.width_kpc;
+                for ix in 0..nx {
+                    let x = -half_w + ((ix as f64 + 0.5) / nx as f64) * req.plot.width_kpc;
+                    let r = (x * x + y * y).sqrt().max(1.5);
+                    let u = r / req.r200_kpc;
+                    let theta = y.atan2(x);
+                    // Filamentary azimuthal substructure modulated by solver clumping
+                    let fil = 0.14
+                        * meta.clumping_factor
+                        * slice_boost
+                        * ((3.0 * theta + 1.5 * u).sin() * 0.6
+                            + (5.0 * theta - 2.2 * u).cos() * 0.4);
+                    let val = if is_temp {
+                        meta.hot_corona_temp_dex - 0.35 * (1.0 + u).log10() - 0.35 * fil
+                    } else if is_metal {
+                        meta.cgm_metallicity_dex - 0.60 * u.min(1.8) + 0.25 * fil
+                    } else {
+                        // Projected column density or slice density
+                        let base = if req.plot.plot_type == YtPlotType::Projection {
+                            20.4 - 1.55 * (1.0 + (u / 0.16).powi(2)).log10()
+                        } else {
+                            -3.3 - 1.45 * (1.0 + (u / 0.18).powi(2)).log10()
+                        };
+                        base + fil
+                    };
+                    if val < v_min {
+                        v_min = val;
+                    }
+                    if val > v_max {
+                        v_max = val;
+                    }
+                    values[iy * nx + ix] = val;
+                }
+            }
+
+            let colorbar_label = if is_temp {
+                "log\u{2081}\u{2080}(T / K)".to_string()
+            } else if is_metal {
+                "log\u{2081}\u{2080}(Z / Z\u{2609})".to_string()
+            } else if req.plot.plot_type == YtPlotType::Projection {
+                "log\u{2081}\u{2080}(N_H / cm\u{207b}\u{00b2})".to_string()
+            } else {
+                "log\u{2081}\u{2080}(n_H / cm\u{207b}\u{00b3})".to_string()
+            };
+
+            PreviewMap2D {
+                nx,
+                ny,
+                plot_type: req.plot.plot_type,
+                field: req.plot.field.clone(),
+                x_label: "x (kpc)".to_string(),
+                y_label: "y (kpc)".to_string(),
+                colorbar_label,
+                x_min: -half_w,
+                x_max: half_w,
+                y_min: -half_w,
+                y_max: half_w,
+                v_min,
+                v_max,
+                values,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn validates_coordinate_bounds_and_ray_length() {
+        let bad = TridentYtRequest {
+            ray_start: [-0.1, 0.5, 0.5],
+            ..Default::default()
+        };
+        assert!(validate_request(&bad).is_err());
+
+        let bad2 = TridentYtRequest {
+            ray_end: [1.05, 0.5, 0.5],
+            ..Default::default()
+        };
+        assert!(validate_request(&bad2).is_err());
+
+        let mut zero_len = TridentYtRequest::default();
+        zero_len.ray_end = zero_len.ray_start;
+        assert!(validate_request(&zero_len).is_err());
+
+        let bad_b = TridentYtRequest {
+            impact_param_kpc: -5.0,
+            ..Default::default()
+        };
+        assert!(validate_request(&bad_b).is_err());
+
+        let ok = TridentYtRequest::default();
+        assert!(validate_request(&ok).is_ok());
+
+        // Reject SSRF/URL schemes, path traversal, NaN, oversized ion lists, and invalid methods
+        let ssrf = TridentYtRequest {
+            snapshot_path: Some("http://169.254.169.254/latest/meta-data".into()),
+            ..Default::default()
+        };
+        assert!(validate_request(&ssrf).is_err());
+
+        let traversal = TridentYtRequest {
+            snapshot_path: Some("../../etc/passwd".into()),
+            ..Default::default()
+        };
+        assert!(validate_request(&traversal).is_err());
+
+        let nan_req = TridentYtRequest {
+            redshift: f64::NAN,
+            ..Default::default()
+        };
+        assert!(validate_request(&nan_req).is_err());
+
+        let too_many_ions = TridentYtRequest {
+            ions: vec!["H I".to_string(); 25],
+            ..Default::default()
+        };
+        assert!(validate_request(&too_many_ions).is_err());
+
+        let mut bad_method = TridentYtRequest::default();
+        bad_method.salsa.absorber_method = "exec('bad')".into();
+        assert!(validate_request(&bad_method).is_err());
+    }
+
+    #[test]
+    fn outputs_are_strictly_finite_across_plot_types() {
+        for plot_type in [YtPlotType::Projection, YtPlotType::Slice, YtPlotType::PhasePlot] {
+            let mut req = TridentYtRequest::default();
+            req.plot.plot_type = plot_type;
+            let res = run_trident_yt_toolkit(&req).expect("run should succeed");
+            assert!(res.ray_length_code.is_finite());
+            assert!(res.ray_length_kpc.is_finite());
+            assert!(res.b_over_r200.is_finite());
+            assert!(res.ray_samples.iter().all(|s| {
+                s.l_kpc.is_finite()
+                    && s.r_kpc.is_finite()
+                    && s.log_nh_cm3.is_finite()
+                    && s.log_t_k.is_finite()
+                    && s.log_z_zsun.is_finite()
+                    && s.v_los_kms.is_finite()
+                    && s.log_n_primary_ion_cm3.is_finite()
+            }));
+            assert!(res.ion_summaries.iter().all(|i| {
+                i.rest_wave_angstrom.is_finite()
+                    && i.obs_wave_angstrom.is_finite()
+                    && i.log_n_cm2.is_finite()
+                    && i.ew_rest_ma.is_finite()
+                    && i.v_cen_kms.is_finite()
+                    && i.dv90_kms.is_finite()
+                    && i.max_tau.is_finite()
+            }));
+            assert!(res.spectrum.flux_raw.iter().all(|v| v.is_finite()));
+            assert!(res.spectrum.flux_convolved.iter().all(|v| v.is_finite()));
+            assert!(res.spectrum.flux_noisy.iter().all(|v| v.is_finite()));
+            assert!(res.spectrum.tau.iter().all(|v| v.is_finite()));
+            assert!(res.preview_map.values.iter().all(|v| v.is_finite()));
+            assert!(res.preview_map.v_min.is_finite() && res.preview_map.v_max.is_finite());
+        }
+    }
+
+    #[test]
+    fn runs_all_sim_codes_and_instruments() {
+        for code in SimCode::ALL {
+            for inst in InstrumentLsf::ALL {
+                let req = TridentYtRequest {
+                    sim_code: code,
+                    instrument: inst,
+                    ..TridentYtRequest::default()
+                };
+                let res = run_trident_yt_toolkit(&req).expect("toolkit run should succeed");
+                assert_eq!(res.ray_samples.len(), 128);
+                assert_eq!(res.ion_summaries.len(), 4);
+                assert_eq!(res.spectrum.velocity_kms.len(), 361);
+                assert_eq!(res.preview_map.values.len(), 48 * 48);
+                assert!(res.run_yt_trident_py.contains("yt.load("));
+                assert!(res.run_yt_trident_py.contains("trident.make_simple_ray("));
+                assert!(res.run_yt_trident_py.contains("trident.SpectrumGenerator"));
+                assert!(res.run_yt_trident_py.contains("ProjectionPlot"));
+                assert!(res.run_salsa_catalog_py.contains("salsa.AbsorberExtractor"));
+                assert!(res.bibtex.contains("Turk2011"));
+                assert!(res.bibtex.contains("Hummels2017"));
+                assert!(res.bibtex.contains("Boyd2020"));
+            }
+        }
+    }
+
+    #[test]
+    fn generated_python_scripts_have_valid_syntax() {
+        let configs = [
+            TridentYtRequest::default(),
+            TridentYtRequest {
+                sim_code: SimCode::Fire2Gizmo,
+                instrument: InstrumentLsf::Hires,
+                plot: YtPlotConfig {
+                    plot_type: YtPlotType::Slice,
+                    axis: "x".to_string(),
+                    width_kpc: 300.0,
+                    field: "temperature".to_string(),
+                    weight_field: Some("density".to_string()),
+                    colormap: "inferno".to_string(),
+                },
+                ..TridentYtRequest::default()
+            },
+            TridentYtRequest {
+                sim_code: SimCode::Enzo,
+                instrument: InstrumentLsf::XIfu,
+                ions: vec!["O VII".to_string(), "O VIII".to_string()],
+                plot: YtPlotConfig {
+                    plot_type: YtPlotType::PhasePlot,
+                    axis: "y".to_string(),
+                    width_kpc: 500.0,
+                    field: "density".to_string(),
+                    weight_field: None,
+                    colormap: "magma".to_string(),
+                },
+                ..TridentYtRequest::default()
+            },
+        ];
+
+        for req in &configs {
+            let res = run_trident_yt_toolkit(req).expect("run should succeed");
+            for (name, src) in [
+                ("run_yt_trident.py", &res.run_yt_trident_py),
+                ("run_salsa_catalog.py", &res.run_salsa_catalog_py),
+            ] {
+                let output = Command::new("python3")
+                    .args(["-c", "import ast, sys; ast.parse(sys.stdin.read())"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .and_then(|mut child| {
+                        use std::io::Write;
+                        if let Some(stdin) = child.stdin.as_mut() {
+                            stdin.write_all(src.as_bytes())?;
+                        }
+                        child.wait_with_output()
+                    })
+                    .expect("python3 ast.parse should execute");
+
+                assert!(
+                    output.status.success(),
+                    "Invalid Python syntax in {name}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+    }
+}

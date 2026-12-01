@@ -1,0 +1,1374 @@
+import { API_BASE } from '../api/client';
+import { store } from '../state/store';
+import { escapeHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+
+export type SimCodeId =
+  | 'IllustrisTNG'
+  | 'FIRE-2/GIZMO'
+  | 'EAGLE'
+  | 'SIMBA'
+  | 'Enzo'
+  | 'RAMSES'
+  | 'SWIFT';
+
+export type InstrumentLsfId =
+  | 'COS-G130M'
+  | 'COS-G160M'
+  | 'HIRES'
+  | 'UVES'
+  | 'MUSE'
+  | 'X-IFU';
+
+export type YtPlotTypeId = 'projection' | 'slice' | 'phase_plot';
+
+export interface TridentYtRequestPayload {
+  sim_code: SimCodeId;
+  snapshot_path?: string;
+  ray_start: [number, number, number];
+  ray_end: [number, number, number];
+  impact_param_kpc: number;
+  r200_kpc: number;
+  log_m200_msun: number;
+  redshift: number;
+  instrument: InstrumentLsfId;
+  snr: number;
+  ions: string[];
+  plot: {
+    plot_type: YtPlotTypeId;
+    axis: 'x' | 'y' | 'z';
+    width_kpc: number;
+    field: string;
+    weight_field: string | null;
+    colormap: string;
+  };
+  salsa: {
+    n_sightlines: number;
+    min_impact_kpc: number;
+    max_impact_kpc: number;
+    min_log_n: number;
+    absorber_method: 'spice' | 'simple';
+    seed: number;
+  };
+}
+
+interface SimCodeMeta {
+  code: SimCodeId;
+  label: string;
+  yt_frontend: string;
+  solver_family: string;
+  default_snapshot_path: string;
+}
+
+interface InstrumentSpec {
+  instrument: InstrumentLsfId;
+  label: string;
+  lsf_fwhm_kms: number;
+  resolving_power: number;
+  band: string;
+}
+
+interface RaySample {
+  l_kpc: number;
+  r_kpc: number;
+  log_nh_cm3: number;
+  log_t_k: number;
+  log_z_zsun: number;
+  v_los_kms: number;
+  log_n_primary_ion_cm3: number;
+}
+
+interface IonSightlineSummary {
+  ion: string;
+  trident_line: string;
+  rest_wave_angstrom: number;
+  obs_wave_angstrom: number;
+  log_n_cm2: number;
+  ew_rest_ma: number;
+  v_cen_kms: number;
+  dv90_kms: number;
+  max_tau: number;
+  saturated: boolean;
+  in_instrument_band: boolean;
+}
+
+interface SalsaAbsorberPreview {
+  absorber_id: number;
+  ion: string;
+  log_n_cm2: number;
+  v_cen_kms: number;
+  b_doppler_kms: number;
+  ew_rest_ma: number;
+  l_kpc: number;
+  log_t_k: number;
+  log_nh_cm3: number;
+  log_z_zsun: number;
+}
+
+interface SyntheticSpectrumPreview {
+  primary_ion: string;
+  trident_line: string;
+  rest_wave_angstrom: number;
+  obs_wave_angstrom: number;
+  lsf_fwhm_kms: number;
+  snr: number;
+  velocity_kms: number[];
+  wavelength_angstrom: number[];
+  flux_raw: number[];
+  flux_convolved: number[];
+  flux_noisy: number[];
+  tau: number[];
+}
+
+interface PreviewMap2D {
+  nx: number;
+  ny: number;
+  plot_type: YtPlotTypeId;
+  field: string;
+  x_label: string;
+  y_label: string;
+  colorbar_label: string;
+  x_min: number;
+  x_max: number;
+  y_min: number;
+  y_max: number;
+  v_min: number;
+  v_max: number;
+  values: number[];
+}
+
+export interface TridentYtResultPayload {
+  sim_meta: SimCodeMeta;
+  instrument_spec: InstrumentSpec;
+  ray_length_code: number;
+  ray_length_kpc: number;
+  impact_param_kpc: number;
+  b_over_r200: number;
+  redshift: number;
+  ray_samples: RaySample[];
+  ion_summaries: IonSightlineSummary[];
+  salsa_absorbers: SalsaAbsorberPreview[];
+  spectrum: SyntheticSpectrumPreview;
+  preview_map: PreviewMap2D;
+  run_yt_trident_py: string;
+  run_salsa_catalog_py: string;
+  bibtex: string;
+}
+
+export interface TridentYtEngineStatus {
+  native_engine: string;
+  native_available: boolean;
+  python_executable: string | null;
+  yt_available: boolean;
+  yt_version: string | null;
+  trident_available: boolean;
+  trident_version: string | null;
+  salsa_available: boolean;
+  salsa_version: string | null;
+  external_bridge_ready: boolean;
+  install_command: string;
+}
+
+export interface TridentYtToolkitModalOptions {
+  onNotify?: (message: string, sub?: string) => void;
+  onClose?: () => void;
+}
+
+type ActiveTab = 'preview' | 'yt_script' | 'salsa_script' | 'bibtex';
+
+export const SIM_CODES: readonly SimCodeId[] = [
+  'IllustrisTNG',
+  'FIRE-2/GIZMO',
+  'EAGLE',
+  'SIMBA',
+  'Enzo',
+  'RAMSES',
+  'SWIFT',
+];
+
+export const INSTRUMENTS: readonly InstrumentLsfId[] = [
+  'COS-G130M',
+  'COS-G160M',
+  'HIRES',
+  'UVES',
+  'MUSE',
+  'X-IFU',
+];
+
+export const ALL_IONS: readonly string[] = [
+  'H I',
+  'Mg II',
+  'Si II',
+  'Si III',
+  'C IV',
+  'O VI',
+  'Ne VIII',
+  'O VII',
+  'O VIII',
+];
+
+let styleInjected = false;
+
+function injectStyles(): void {
+  if (styleInjected || typeof document === 'undefined') return;
+  styleInjected = true;
+  const style = document.createElement('style');
+  style.id = 'trident-yt-toolkit-styles';
+  style.textContent = `
+.tyt-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  background: var(--modal-scrim);
+  backdrop-filter: blur(8px);
+  padding: 20px;
+}
+.tyt-backdrop.open {
+  display: flex;
+}
+.tyt-backdrop.tyt-popout {
+  padding: 0;
+  background: var(--bg-canvas);
+}
+.tyt-dialog {
+  width: min(1320px, 96vw);
+  height: min(860px, 92vh);
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface-solid);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow-modal);
+  color: var(--text-primary);
+  overflow: hidden;
+  font-family: var(--font-sans);
+}
+.tyt-backdrop.tyt-popout .tyt-dialog {
+  width: 100vw;
+  height: 100vh;
+  border-radius: 0;
+  border: none;
+  box-shadow: none;
+}
+.tyt-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  background: var(--bg-chrome);
+  border-bottom: 1px solid var(--border-hairline);
+}
+.tyt-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.tyt-title {
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.tyt-subtitle {
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+.tyt-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tyt-btn {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  cursor: pointer;
+}
+.tyt-btn:hover {
+  background: var(--bg-hover);
+}
+.tyt-btn-primary {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+.tyt-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 320px 1fr;
+}
+@media (max-width: 920px) {
+  .tyt-body {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
+  }
+}
+.tyt-sidebar {
+  border-right: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  padding: 12px 14px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.tyt-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+.tyt-section:last-child {
+  border-bottom: none;
+}
+.tyt-section-title {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-secondary);
+}
+.tyt-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.tyt-field label {
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+}
+.tyt-input,
+.tyt-select {
+  width: 100%;
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: var(--fs-sm);
+  font-family: var(--font-mono);
+}
+.tyt-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.tyt-grid-3 {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 6px;
+}
+.tyt-ion-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.tyt-chip {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+  border-radius: 5px;
+  padding: 3px 8px;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.tyt-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.tyt-main {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.tyt-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 14px 0;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-chrome);
+}
+.tyt-tab {
+  appearance: none;
+  border: 1px solid transparent;
+  border-bottom: none;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 7px 12px;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  cursor: pointer;
+  border-radius: 6px 6px 0 0;
+}
+.tyt-tab.active {
+  background: var(--bg-surface-solid);
+  border-color: var(--border-hairline);
+  color: var(--text-primary);
+}
+.tyt-panel {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.tyt-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.tyt-kpi {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.tyt-kpi-label {
+  font-size: var(--fs-2xs);
+  color: var(--text-muted);
+}
+.tyt-kpi-val {
+  font-size: var(--fs-base);
+  font-weight: 600;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+}
+.tyt-canvas-card {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.tyt-canvas-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+}
+.tyt-canvas {
+  width: 100%;
+  display: block;
+  border-radius: 4px;
+  background: var(--canvas-bg);
+}
+.tyt-split-row {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr;
+  gap: 10px;
+}
+.tyt-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+}
+.tyt-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-xs);
+  font-family: var(--font-mono);
+}
+.tyt-table th,
+.tyt-table td {
+  padding: 6px 8px;
+  text-align: right;
+  border-bottom: 1px solid var(--border-hairline);
+}
+.tyt-table th:first-child,
+.tyt-table td:first-child {
+  text-align: left;
+}
+.tyt-table th {
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-weight: 600;
+}
+.tyt-code-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.tyt-code-pre {
+  margin: 0;
+  padding: 12px;
+  background: var(--canvas-bg);
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  overflow: auto;
+  user-select: text;
+  white-space: pre;
+}
+.tyt-btn:focus-visible,
+.tyt-tab:focus-visible,
+.tyt-chip:focus-visible,
+.tyt-input:focus-visible,
+.tyt-select:focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 2px;
+}
+.tyt-engine-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+  font-size: var(--fs-2xs);
+  font-family: var(--font-mono);
+}
+.tyt-error {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid #ef4444;
+  background: rgba(239, 68, 68, 0.14);
+  color: var(--text-primary);
+  font-size: var(--fs-xs);
+}
+`;
+  document.head.appendChild(style);
+}
+
+export function defaultTridentYtRequest(): TridentYtRequestPayload {
+  return {
+    sim_code: 'IllustrisTNG',
+    ray_start: [0.1, 0.56, 0.5],
+    ray_end: [0.9, 0.56, 0.5],
+    impact_param_kpc: 45,
+    r200_kpc: 215,
+    log_m200_msun: 12.1,
+    redshift: 0.2,
+    instrument: 'COS-G130M',
+    snr: 20,
+    ions: ['H I', 'Mg II', 'C IV', 'O VI'],
+    plot: {
+      plot_type: 'projection',
+      axis: 'z',
+      width_kpc: 400,
+      field: 'density',
+      weight_field: null,
+      colormap: 'viridis',
+    },
+    salsa: {
+      n_sightlines: 25,
+      min_impact_kpc: 15,
+      max_impact_kpc: 250,
+      min_log_n: 12.5,
+      absorber_method: 'spice',
+      seed: 42,
+    },
+  };
+}
+
+function downloadTextFile(filename: string, content: string): void {
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+function viridisRgb(t: number): [number, number, number] {
+  const c = Math.max(0, Math.min(1, t));
+  const r = Math.round(255 * Math.min(1, Math.max(0, -0.35 + 1.65 * c * c)));
+  const g = Math.round(255 * Math.min(1, Math.max(0, 0.05 + 0.92 * Math.sin(c * Math.PI * 0.72))));
+  const b = Math.round(255 * Math.min(1, Math.max(0, 0.33 + 0.45 * Math.sin(c * Math.PI) - 0.25 * c)));
+  return [r, g, b];
+}
+
+export class TridentYtToolkitModal {
+  public readonly el: HTMLElement;
+  private readonly opts: TridentYtToolkitModalOptions;
+  private req: TridentYtRequestPayload = defaultTridentYtRequest();
+  private result: TridentYtResultPayload | null = null;
+  private engineStatus: TridentYtEngineStatus | null = null;
+  private activeTab: ActiveTab = 'preview';
+  private loading = false;
+  private errorMsg: string | null = null;
+  private popoutMode = false;
+  private unsubscribeTheme: (() => void) | null = null;
+  private readonly onKeyDown: (ev: KeyboardEvent) => void;
+
+  constructor(opts: TridentYtToolkitModalOptions = {}) {
+    injectStyles();
+    this.opts = opts;
+    this.el = document.createElement('div');
+    this.el.className = 'tyt-backdrop';
+    this.el.setAttribute('role', 'dialog');
+    this.el.setAttribute('aria-modal', 'true');
+    this.el.setAttribute('aria-label', 'yt / Trident / SALSA Multi-Code Simulation Studio');
+
+    this.el.addEventListener('click', (ev) => {
+      if (ev.target === this.el && !this.popoutMode) {
+        this.close();
+      }
+    });
+
+    this.onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' && this.isOpen() && !this.popoutMode) {
+        ev.preventDefault();
+        this.close();
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('keydown', this.onKeyDown);
+    }
+
+    this.unsubscribeTheme = store.subscribe(() => {
+      if (this.isOpen() && this.result && this.activeTab === 'preview') {
+        requestAnimationFrame(() => this.drawCanvases());
+      }
+    });
+
+    this.render();
+  }
+
+  public isOpen(): boolean {
+    return this.el.classList.contains('open');
+  }
+
+  public open(options?: { popout?: boolean }): void {
+    this.popoutMode = Boolean(options?.popout);
+    this.el.classList.toggle('tyt-popout', this.popoutMode);
+    this.el.classList.add('open');
+    uisfx.play('popover-open');
+    this.render();
+    void this.fetchEngineStatus();
+    void this.runToolkit();
+  }
+
+  public close(opts?: { silent?: boolean }): void {
+    if (!this.isOpen()) return;
+    if (!opts?.silent) uisfx.play('popover-close');
+    this.el.classList.remove('open');
+    this.opts.onClose?.();
+  }
+
+  public dispose(): void {
+    this.unsubscribeTheme?.();
+    this.unsubscribeTheme = null;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('keydown', this.onKeyDown);
+    }
+  }
+
+  private async fetchEngineStatus(): Promise<void> {
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/trident-yt/status`);
+      if (!resp.ok) return;
+      this.engineStatus = (await resp.json()) as TridentYtEngineStatus;
+      this.updateEngineBadge();
+    } catch {
+      // Optional probe; native Rust engine remains primary
+    }
+  }
+
+  private updateEngineBadge(): void {
+    const badge = this.el.querySelector<HTMLElement>('[data-role="engine-badge"]');
+    if (!badge) return;
+    if (!this.engineStatus) {
+      badge.textContent = 'Engine: Native Rust';
+      return;
+    }
+    const extLabel = this.engineStatus.external_bridge_ready
+      ? `Local yt ${this.engineStatus.yt_version ?? ''} / Trident ${this.engineStatus.trident_version ?? ''}`.trim()
+      : 'Local yt/Trident: Script Export';
+    badge.textContent = `Native Rust | ${extLabel}`;
+    badge.title = this.engineStatus.external_bridge_ready
+      ? `Python bridge detected at ${this.engineStatus.python_executable ?? 'python3'}`
+      : `Optional external bridge not detected. Install locally with: ${this.engineStatus.install_command}`;
+  }
+
+  private async runToolkit(): Promise<void> {
+    this.loading = true;
+    this.errorMsg = null;
+    this.renderPanel();
+
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/trident-yt/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(this.req),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        this.errorMsg = typeof data?.error === 'string' ? data.error : `HTTP ${resp.status}`;
+      } else {
+        this.result = data as TridentYtResultPayload;
+      }
+    } catch (err) {
+      this.errorMsg = err instanceof Error ? err.message : 'Network error';
+    } finally {
+      this.loading = false;
+      this.renderPanel();
+    }
+  }
+
+  private render(): void {
+    this.el.innerHTML = `
+      <div class="tyt-dialog">
+        <div class="tyt-header">
+          <div class="tyt-title-group">
+            <h2 class="tyt-title">yt / Trident / SALSA Multi-Code Studio</h2>
+            <div class="tyt-subtitle">Turk+11 | Hummels+17 | Boyd+20</div>
+          </div>
+          <div class="tyt-header-actions">
+            <span class="tyt-engine-badge" data-role="engine-badge">Engine: Native Rust</span>
+            <button type="button" class="tyt-btn tyt-btn-primary" data-act="run">Run Preview</button>
+            ${
+              this.popoutMode
+                ? ''
+                : '<button type="button" class="tyt-btn" data-act="popout" title="Open in full window">Pop Out</button>'
+            }
+            ${
+              this.popoutMode
+                ? ''
+                : '<button type="button" class="tyt-btn" data-act="close" aria-label="Close">Close</button>'
+            }
+          </div>
+        </div>
+        <div class="tyt-body">
+          <aside class="tyt-sidebar" data-role="sidebar"></aside>
+          <section class="tyt-main">
+            <div class="tyt-tabs" role="tablist" aria-label="Toolkit views">
+              <button type="button" role="tab" aria-selected="${this.activeTab === 'preview'}" class="tyt-tab ${this.activeTab === 'preview' ? 'active' : ''}" data-tab="preview">Ray &amp; Spectrum</button>
+              <button type="button" role="tab" aria-selected="${this.activeTab === 'yt_script'}" class="tyt-tab ${this.activeTab === 'yt_script' ? 'active' : ''}" data-tab="yt_script">run_yt_trident.py</button>
+              <button type="button" role="tab" aria-selected="${this.activeTab === 'salsa_script'}" class="tyt-tab ${this.activeTab === 'salsa_script' ? 'active' : ''}" data-tab="salsa_script">run_salsa_catalog.py</button>
+              <button type="button" role="tab" aria-selected="${this.activeTab === 'bibtex'}" class="tyt-tab ${this.activeTab === 'bibtex' ? 'active' : ''}" data-tab="bibtex">BibTeX</button>
+            </div>
+            <div class="tyt-panel" role="tabpanel" data-role="panel"></div>
+          </section>
+        </div>
+      </div>
+    `;
+
+    this.updateEngineBadge();
+
+    this.el.querySelector('[data-act="run"]')?.addEventListener('click', () => {
+      void this.runToolkit();
+    });
+    this.el.querySelector('[data-act="close"]')?.addEventListener('click', () => {
+      this.close();
+    });
+    this.el.querySelector('[data-act="popout"]')?.addEventListener('click', () => {
+      const url = new URL(window.location.href);
+      url.searchParams.set('toolkit', 'trident-yt');
+      window.open(url.toString(), '_blank', 'noopener');
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.tab as ActiveTab;
+        if (!next || next === this.activeTab) return;
+        this.activeTab = next;
+        this.el.querySelectorAll('.tyt-tab').forEach((t) => {
+          const isActive = (t as HTMLElement).dataset.tab === this.activeTab;
+          t.classList.toggle('active', isActive);
+          t.setAttribute('aria-selected', String(isActive));
+        });
+        this.renderPanel();
+      });
+    });
+
+    this.renderSidebar();
+    this.renderPanel();
+  }
+
+  private renderSidebar(): void {
+    const sidebar = this.el.querySelector<HTMLElement>('[data-role="sidebar"]');
+    if (!sidebar) return;
+
+    const simOptions = SIM_CODES.map(
+      (c) => `<option value="${escapeHtml(c)}" ${this.req.sim_code === c ? 'selected' : ''}>${escapeHtml(c)}</option>`,
+    ).join('');
+
+    const instOptions = INSTRUMENTS.map(
+      (ins) =>
+        `<option value="${escapeHtml(ins)}" ${this.req.instrument === ins ? 'selected' : ''}>${escapeHtml(ins)}</option>`,
+    ).join('');
+
+    const ionChips = ALL_IONS.map((ion) => {
+      const active = this.req.ions.includes(ion);
+      return `<button type="button" class="tyt-chip ${active ? 'active' : ''}" aria-pressed="${active}" data-ion="${escapeHtml(ion)}">${escapeHtml(ion)}</button>`;
+    }).join('');
+
+    sidebar.innerHTML = `
+      <div class="tyt-section">
+        <div class="tyt-section-title">Simulation Code</div>
+        <div class="tyt-field">
+          <label for="tyt-sim-code">Code / yt Frontend</label>
+          <select id="tyt-sim-code" class="tyt-select">${simOptions}</select>
+        </div>
+        <div class="tyt-field">
+          <label for="tyt-snap-path">Snapshot Path (optional)</label>
+          <input id="tyt-snap-path" class="tyt-input" type="text" placeholder="Auto default per code" value="${escapeHtml(this.req.snapshot_path ?? '')}" />
+        </div>
+      </div>
+
+      <div class="tyt-section">
+        <div class="tyt-section-title">Sightline &amp; Halo</div>
+        <div class="tyt-field">
+          <label>Start (x₀, y₀, z₀) [0, 1]</label>
+          <div class="tyt-grid-3">
+            <input data-coord="s0" aria-label="Ray start x" class="tyt-input" type="number" step="0.01" min="0" max="1" value="${this.req.ray_start[0]}" />
+            <input data-coord="s1" aria-label="Ray start y" class="tyt-input" type="number" step="0.01" min="0" max="1" value="${this.req.ray_start[1]}" />
+            <input data-coord="s2" aria-label="Ray start z" class="tyt-input" type="number" step="0.01" min="0" max="1" value="${this.req.ray_start[2]}" />
+          </div>
+        </div>
+        <div class="tyt-field">
+          <label>End (x₁, y₁, z₁) [0, 1]</label>
+          <div class="tyt-grid-3">
+            <input data-coord="e0" aria-label="Ray end x" class="tyt-input" type="number" step="0.01" min="0" max="1" value="${this.req.ray_end[0]}" />
+            <input data-coord="e1" aria-label="Ray end y" class="tyt-input" type="number" step="0.01" min="0" max="1" value="${this.req.ray_end[1]}" />
+            <input data-coord="e2" aria-label="Ray end z" class="tyt-input" type="number" step="0.01" min="0" max="1" value="${this.req.ray_end[2]}" />
+          </div>
+        </div>
+        <div class="tyt-grid-2">
+          <div class="tyt-field">
+            <label for="tyt-b">Impact b (kpc)</label>
+            <input id="tyt-b" class="tyt-input" type="number" step="5" min="0" max="2000" value="${this.req.impact_param_kpc}" />
+          </div>
+          <div class="tyt-field">
+            <label for="tyt-r200">R<sub>200c</sub> (kpc)</label>
+            <input id="tyt-r200" class="tyt-input" type="number" step="5" min="20" max="2000" value="${this.req.r200_kpc}" />
+          </div>
+        </div>
+        <div class="tyt-grid-2">
+          <div class="tyt-field">
+            <label for="tyt-m200">log<sub>10</sub>(M<sub>200c</sub> / M<sub>&#9737;</sub>)</label>
+            <input id="tyt-m200" class="tyt-input" type="number" step="0.1" min="9.5" max="15.0" value="${this.req.log_m200_msun}" />
+          </div>
+          <div class="tyt-field">
+            <label for="tyt-z">Redshift z</label>
+            <input id="tyt-z" class="tyt-input" type="number" step="0.05" min="0" max="6" value="${this.req.redshift}" />
+          </div>
+        </div>
+      </div>
+
+      <div class="tyt-section">
+        <div class="tyt-section-title">Trident Instrument LSF</div>
+        <div class="tyt-grid-2">
+          <div class="tyt-field">
+            <label for="tyt-inst">Instrument</label>
+            <select id="tyt-inst" class="tyt-select">${instOptions}</select>
+          </div>
+          <div class="tyt-field">
+            <label for="tyt-snr">Target S/N</label>
+            <input id="tyt-snr" class="tyt-input" type="number" step="2" min="2" max="200" value="${this.req.snr}" />
+          </div>
+        </div>
+        <div class="tyt-field">
+          <label>Ions (first ion = spectrum preview)</label>
+          <div class="tyt-ion-chips">${ionChips}</div>
+        </div>
+      </div>
+
+      <div class="tyt-section">
+        <div class="tyt-section-title">yt Plot &amp; SALSA Catalog</div>
+        <div class="tyt-grid-2">
+          <div class="tyt-field">
+            <label for="tyt-plot-type">Plot Type</label>
+            <select id="tyt-plot-type" class="tyt-select">
+              <option value="projection" ${this.req.plot.plot_type === 'projection' ? 'selected' : ''}>ProjectionPlot</option>
+              <option value="slice" ${this.req.plot.plot_type === 'slice' ? 'selected' : ''}>SlicePlot</option>
+              <option value="phase_plot" ${this.req.plot.plot_type === 'phase_plot' ? 'selected' : ''}>PhasePlot</option>
+            </select>
+          </div>
+          <div class="tyt-field">
+            <label for="tyt-plot-field">Field</label>
+            <select id="tyt-plot-field" class="tyt-select">
+              <option value="density" ${this.req.plot.field === 'density' ? 'selected' : ''}>density</option>
+              <option value="temperature" ${this.req.plot.field === 'temperature' ? 'selected' : ''}>temperature</option>
+              <option value="metallicity" ${this.req.plot.field === 'metallicity' ? 'selected' : ''}>metallicity</option>
+            </select>
+          </div>
+        </div>
+        <div class="tyt-grid-2">
+          <div class="tyt-field">
+            <label for="tyt-salsa-n">SALSA Sightlines</label>
+            <input id="tyt-salsa-n" class="tyt-input" type="number" step="5" min="1" max="500" value="${this.req.salsa.n_sightlines}" />
+          </div>
+          <div class="tyt-field">
+            <label for="tyt-salsa-method">Extractor</label>
+            <select id="tyt-salsa-method" class="tyt-select">
+              <option value="spice" ${this.req.salsa.absorber_method === 'spice' ? 'selected' : ''}>SPICE</option>
+              <option value="simple" ${this.req.salsa.absorber_method === 'simple' ? 'selected' : ''}>Simple</option>
+            </select>
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Bind control listeners
+    sidebar.querySelector<HTMLSelectElement>('#tyt-sim-code')?.addEventListener('change', (e) => {
+      this.req.sim_code = (e.target as HTMLSelectElement).value as SimCodeId;
+      void this.runToolkit();
+    });
+    sidebar.querySelector<HTMLInputElement>('#tyt-snap-path')?.addEventListener('change', (e) => {
+      const val = (e.target as HTMLInputElement).value.trim();
+      this.req.snapshot_path = val || undefined;
+      void this.runToolkit();
+    });
+    sidebar.querySelectorAll<HTMLInputElement>('[data-coord]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        const key = inp.dataset.coord;
+        const v = Number(inp.value);
+        if (!Number.isFinite(v)) return;
+        if (key === 's0') this.req.ray_start[0] = v;
+        if (key === 's1') this.req.ray_start[1] = v;
+        if (key === 's2') this.req.ray_start[2] = v;
+        if (key === 'e0') this.req.ray_end[0] = v;
+        if (key === 'e1') this.req.ray_end[1] = v;
+        if (key === 'e2') this.req.ray_end[2] = v;
+        void this.runToolkit();
+      });
+    });
+    sidebar.querySelector<HTMLInputElement>('#tyt-b')?.addEventListener('change', (e) => {
+      this.req.impact_param_kpc = Number((e.target as HTMLInputElement).value);
+      void this.runToolkit();
+    });
+    sidebar.querySelector<HTMLInputElement>('#tyt-r200')?.addEventListener('change', (e) => {
+      this.req.r200_kpc = Number((e.target as HTMLInputElement).value);
+      void this.runToolkit();
+    });
+    sidebar.querySelector<HTMLInputElement>('#tyt-m200')?.addEventListener('change', (e) => {
+      this.req.log_m200_msun = Number((e.target as HTMLInputElement).value);
+      void this.runToolkit();
+    });
+    sidebar.querySelector<HTMLInputElement>('#tyt-z')?.addEventListener('change', (e) => {
+      this.req.redshift = Number((e.target as HTMLInputElement).value);
+      void this.runToolkit();
+    });
+    sidebar.querySelector<HTMLSelectElement>('#tyt-inst')?.addEventListener('change', (e) => {
+      this.req.instrument = (e.target as HTMLSelectElement).value as InstrumentLsfId;
+      void this.runToolkit();
+    });
+    sidebar.querySelector<HTMLInputElement>('#tyt-snr')?.addEventListener('change', (e) => {
+      this.req.snr = Number((e.target as HTMLInputElement).value);
+      void this.runToolkit();
+    });
+    sidebar.querySelectorAll<HTMLButtonElement>('[data-ion]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const ion = btn.dataset.ion;
+        if (!ion) return;
+        if (this.req.ions.includes(ion)) {
+          if (this.req.ions.length > 1) {
+            this.req.ions = this.req.ions.filter((x) => x !== ion);
+          }
+        } else {
+          this.req.ions = [...this.req.ions, ion];
+        }
+        this.renderSidebar();
+        void this.runToolkit();
+      });
+    });
+    sidebar.querySelector<HTMLSelectElement>('#tyt-plot-type')?.addEventListener('change', (e) => {
+      this.req.plot.plot_type = (e.target as HTMLSelectElement).value as YtPlotTypeId;
+      void this.runToolkit();
+    });
+    sidebar.querySelector<HTMLSelectElement>('#tyt-plot-field')?.addEventListener('change', (e) => {
+      this.req.plot.field = (e.target as HTMLSelectElement).value;
+      void this.runToolkit();
+    });
+    sidebar.querySelector<HTMLInputElement>('#tyt-salsa-n')?.addEventListener('change', (e) => {
+      this.req.salsa.n_sightlines = Math.max(1, Math.round(Number((e.target as HTMLInputElement).value)));
+      void this.runToolkit();
+    });
+    sidebar.querySelector<HTMLSelectElement>('#tyt-salsa-method')?.addEventListener('change', (e) => {
+      this.req.salsa.absorber_method = (e.target as HTMLSelectElement).value as 'spice' | 'simple';
+      void this.runToolkit();
+    });
+  }
+
+  private renderPanel(): void {
+    const panel = this.el.querySelector<HTMLElement>('[data-role="panel"]');
+    if (!panel) return;
+
+    if (this.errorMsg) {
+      panel.innerHTML = `<div class="tyt-error">${escapeHtml(this.errorMsg)}</div>`;
+      return;
+    }
+
+    if (!this.result) {
+      panel.innerHTML = `<div class="tyt-subtitle">${this.loading ? 'Synthesizing light ray and scripts...' : 'Click Run Preview to generate.'}</div>`;
+      return;
+    }
+
+    const r = this.result;
+
+    if (this.activeTab === 'yt_script') {
+      this.renderScriptTab(panel, 'run_yt_trident.py', r.run_yt_trident_py);
+      return;
+    }
+    if (this.activeTab === 'salsa_script') {
+      this.renderScriptTab(panel, 'run_salsa_catalog.py', r.run_salsa_catalog_py);
+      return;
+    }
+    if (this.activeTab === 'bibtex') {
+      this.renderScriptTab(panel, 'trident_yt_salsa.bib', r.bibtex);
+      return;
+    }
+
+    const ionRows = r.ion_summaries
+      .map(
+        (ion) => `
+        <tr>
+          <td>${escapeHtml(ion.ion)} (${ion.rest_wave_angstrom.toFixed(1)} &#8491;)</td>
+          <td>${ion.obs_wave_angstrom.toFixed(1)} &#8491;</td>
+          <td>${ion.log_n_cm2.toFixed(2)}</td>
+          <td>${ion.ew_rest_ma.toFixed(1)}</td>
+          <td>${ion.v_cen_kms >= 0 ? '+' : ''}${ion.v_cen_kms.toFixed(1)}</td>
+          <td>${ion.dv90_kms.toFixed(1)}</td>
+          <td>${ion.in_instrument_band ? 'In Band' : 'Out of Band'}</td>
+        </tr>`,
+      )
+      .join('');
+
+    panel.innerHTML = `
+      <div class="tyt-kpi-row">
+        <div class="tyt-kpi">
+          <div class="tyt-kpi-label">yt Frontend</div>
+          <div class="tyt-kpi-val">${escapeHtml(r.sim_meta.yt_frontend)}</div>
+        </div>
+        <div class="tyt-kpi">
+          <div class="tyt-kpi-label">Impact Parameter b / R<sub>200c</sub></div>
+          <div class="tyt-kpi-val">${r.impact_param_kpc.toFixed(0)} kpc (${r.b_over_r200.toFixed(2)})</div>
+        </div>
+        <div class="tyt-kpi">
+          <div class="tyt-kpi-label">Instrument LSF</div>
+          <div class="tyt-kpi-val">${r.instrument_spec.lsf_fwhm_kms.toFixed(1)} km s<sup>&#8722;1</sup></div>
+        </div>
+        <div class="tyt-kpi">
+          <div class="tyt-kpi-label">SALSA Components</div>
+          <div class="tyt-kpi-val">${r.salsa_absorbers.length}</div>
+        </div>
+      </div>
+
+      <div class="tyt-canvas-card">
+        <div class="tyt-canvas-head">
+          <span>Synthetic Trident Spectrum: ${escapeHtml(r.spectrum.trident_line)} (&#955;<sub>obs</sub> = ${r.spectrum.obs_wave_angstrom.toFixed(2)} &#8491;)</span>
+          <span>S/N = ${r.spectrum.snr.toFixed(0)} | FWHM = ${r.spectrum.lsf_fwhm_kms.toFixed(1)} km s<sup>&#8722;1</sup></span>
+        </div>
+        <canvas class="tyt-canvas" data-canvas="spectrum" width="880" height="195"></canvas>
+      </div>
+
+      <div class="tyt-split-row">
+        <div class="tyt-canvas-card">
+          <div class="tyt-canvas-head">
+            <span>Light-Ray Thermodynamic Profile</span>
+            <span>log<sub>10</sub>(n<sub>H</sub> / cm<sup>&#8722;3</sup>) &amp; log<sub>10</sub>(T / K)</span>
+          </div>
+          <canvas class="tyt-canvas" data-canvas="ray" width="480" height="190"></canvas>
+        </div>
+        <div class="tyt-canvas-card">
+          <div class="tyt-canvas-head">
+            <span>yt ${escapeHtml(r.preview_map.plot_type)} (${escapeHtml(r.preview_map.field)})</span>
+            <span>${escapeHtml(r.preview_map.colorbar_label)}</span>
+          </div>
+          <canvas class="tyt-canvas" data-canvas="map" width="320" height="190"></canvas>
+        </div>
+      </div>
+
+      <div class="tyt-table-wrap">
+        <table class="tyt-table">
+          <thead>
+            <tr>
+              <th>Ion Transition</th>
+              <th>&#955;<sub>obs</sub></th>
+              <th>log<sub>10</sub>(N / cm<sup>&#8722;2</sup>)</th>
+              <th>W<sub>r</sub> (m&#8491;)</th>
+              <th>v<sub>cen</sub> (km s<sup>&#8722;1</sup>)</th>
+              <th>&#916;v<sub>90</sub> (km s<sup>&#8722;1</sup>)</th>
+              <th>Band</th>
+            </tr>
+          </thead>
+          <tbody>${ionRows}</tbody>
+        </table>
+      </div>
+    `;
+
+    requestAnimationFrame(() => this.drawCanvases());
+  }
+
+  private renderScriptTab(panel: HTMLElement, filename: string, content: string): void {
+    panel.innerHTML = `
+      <div class="tyt-code-toolbar">
+        <span class="tyt-subtitle">${escapeHtml(filename)}</span>
+        <div class="tyt-header-actions">
+          <button type="button" class="tyt-btn" data-act="copy-code">Copy</button>
+          <button type="button" class="tyt-btn tyt-btn-primary" data-act="dl-code">Download ${escapeHtml(filename)}</button>
+        </div>
+      </div>
+      <pre class="tyt-code-pre"><code>${escapeHtml(content)}</code></pre>
+    `;
+
+    panel.querySelector('[data-act="copy-code"]')?.addEventListener('click', () => {
+      void navigator.clipboard?.writeText(content);
+      this.opts.onNotify?.(`Copied ${filename}`);
+    });
+    panel.querySelector('[data-act="dl-code"]')?.addEventListener('click', () => {
+      downloadTextFile(filename, content);
+      this.opts.onNotify?.(`Downloaded ${filename}`);
+    });
+  }
+
+  private drawCanvases(): void {
+    if (!this.result) return;
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    const bg = isLight ? '#ebebe5' : '#07080b';
+    const grid = isLight ? 'rgba(17,19,24,0.12)' : 'rgba(255,255,255,0.09)';
+    const text = isLight ? '#2c313c' : '#c0c6d2';
+    const accent = isLight ? '#9a6508' : '#f2cf80';
+    const cyan = isLight ? '#0369a1' : '#38bdf8';
+    const coral = isLight ? '#be123c' : '#fb7185';
+
+    this.drawSpectrumCanvas(bg, grid, text, accent, cyan);
+    this.drawRayCanvas(bg, grid, text, cyan, coral);
+    this.drawMapCanvas(bg, text, accent);
+  }
+
+  private drawSpectrumCanvas(
+    bg: string,
+    grid: string,
+    text: string,
+    accent: string,
+    cyan: string,
+  ): void {
+    const canvas = this.el.querySelector<HTMLCanvasElement>('[data-canvas="spectrum"]');
+    if (!canvas || !this.result) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const { width: w, height: h } = canvas;
+    const padL = 46;
+    const padR = 16;
+    const padT = 14;
+    const padB = 28;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
+
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    const spec = this.result.spectrum;
+    const n = spec.velocity_kms.length;
+    if (n < 2) return;
+    const vMin = spec.velocity_kms[0];
+    const vMax = spec.velocity_kms[n - 1];
+    const xOf = (v: number) => padL + ((v - vMin) / (vMax - vMin)) * pw;
+    const yOf = (f: number) => padT + (1 - Math.max(-0.1, Math.min(1.2, f)) / 1.2) * ph;
+
+    // Grid
+    ctx.strokeStyle = grid;
+    ctx.lineWidth = 1;
+    for (const f of [0, 0.5, 1.0]) {
+      const y = yOf(f);
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(padL + pw, y);
+      ctx.stroke();
+    }
+    for (const v of [-400, -200, 0, 200, 400]) {
+      const x = xOf(v);
+      ctx.beginPath();
+      ctx.moveTo(x, padT);
+      ctx.lineTo(x, padT + ph);
+      ctx.stroke();
+    }
+
+    // Noisy flux step trace
+    ctx.strokeStyle = cyan;
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const x = xOf(spec.velocity_kms[i]);
+      const y = yOf(spec.flux_noisy[i]);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // LSF-convolved model trace
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const x = xOf(spec.velocity_kms[i]);
+      const y = yOf(spec.flux_convolved[i]);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // Axis labels
+    ctx.fillStyle = text;
+    ctx.font = '11px ui-monospace, SFMono-Regular, monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText('1.0', padL - 6, yOf(1.0) + 4);
+    ctx.fillText('0.5', padL - 6, yOf(0.5) + 4);
+    ctx.fillText('0.0', padL - 6, yOf(0.0) + 4);
+    ctx.textAlign = 'center';
+    for (const v of [-400, -200, 0, 200, 400]) {
+      ctx.fillText(`${v}`, xOf(v), h - 8);
+    }
+    ctx.fillText('Velocity (km/s)', padL + pw * 0.5, h - 18);
+  }
+
+  private drawRayCanvas(
+    bg: string,
+    grid: string,
+    text: string,
+    cyan: string,
+    coral: string,
+  ): void {
+    const canvas = this.el.querySelector<HTMLCanvasElement>('[data-canvas="ray"]');
+    if (!canvas || !this.result) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const { width: w, height: h } = canvas;
+    const padL = 42;
+    const padR = 42;
+    const padT = 14;
+    const padB = 26;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
+
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    const samples = this.result.ray_samples;
+    if (samples.length < 2) return;
+    const lMin = samples[0].l_kpc;
+    const lMax = samples[samples.length - 1].l_kpc;
+    const xOf = (l: number) => padL + ((l - lMin) / (lMax - lMin)) * pw;
+    const yNh = (nh: number) => padT + (1 - (nh - -6.0) / 5.5) * ph;
+    const yT = (t: number) => padT + (1 - (t - 3.5) / 4.0) * ph;
+
+    ctx.strokeStyle = grid;
+    ctx.lineWidth = 1;
+    for (let k = 0; k <= 4; k++) {
+      const y = padT + (k / 4) * ph;
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(padL + pw, y);
+      ctx.stroke();
+    }
+
+    // log10(n_H)
+    ctx.strokeStyle = cyan;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    samples.forEach((s, i) => {
+      const x = xOf(s.l_kpc);
+      const y = Math.max(padT, Math.min(padT + ph, yNh(s.log_nh_cm3)));
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    // log10(T)
+    ctx.strokeStyle = coral;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    samples.forEach((s, i) => {
+      const x = xOf(s.l_kpc);
+      const y = Math.max(padT, Math.min(padT + ph, yT(s.log_t_k)));
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    ctx.fillStyle = cyan;
+    ctx.font = '10.5px ui-monospace, SFMono-Regular, monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText('n_H', 4, padT + 10);
+    ctx.fillStyle = coral;
+    ctx.textAlign = 'right';
+    ctx.fillText('T (K)', w - 4, padT + 10);
+    ctx.fillStyle = text;
+    ctx.textAlign = 'center';
+    ctx.fillText('Sightline l (kpc)', padL + pw * 0.5, h - 8);
+  }
+
+  private drawMapCanvas(bg: string, text: string, accent: string): void {
+    const canvas = this.el.querySelector<HTMLCanvasElement>('[data-canvas="map"]');
+    if (!canvas || !this.result) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const { width: w, height: h } = canvas;
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    const m = this.result.preview_map;
+    const padL = 32;
+    const padR = 12;
+    const padT = 10;
+    const padB = 24;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
+    const cellW = pw / m.nx;
+    const cellH = ph / m.ny;
+    const span = Math.max(1e-6, m.v_max - m.v_min);
+
+    for (let iy = 0; iy < m.ny; iy++) {
+      for (let ix = 0; ix < m.nx; ix++) {
+        const val = m.values[iy * m.nx + ix];
+        const t = (val - m.v_min) / span;
+        const [r, g, b] = viridisRgb(t);
+        ctx.fillStyle = `rgb(${r},${g},${b})`;
+        ctx.fillRect(padL + ix * cellW, padT + (m.ny - 1 - iy) * cellH, Math.ceil(cellW), Math.ceil(cellH));
+      }
+    }
+
+    // Draw annotated sightline ray on projection/slice
+    if (m.plot_type !== 'phase_plot') {
+      const yFrac = (this.result.impact_param_kpc - m.y_min) / (m.y_max - m.y_min);
+      const yRay = padT + (1 - Math.max(0.05, Math.min(0.95, yFrac))) * ph;
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(padL + 8, yRay);
+      ctx.lineTo(padL + pw - 8, yRay);
+      ctx.stroke();
+    }
+
+    ctx.fillStyle = text;
+    ctx.font = '10.5px ui-monospace, SFMono-Regular, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(m.x_label, padL + pw * 0.5, h - 7);
+  }
+}
