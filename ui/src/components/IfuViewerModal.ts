@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { decimateMinMaxPairs } from '../lib/spectralDecimation';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
@@ -588,7 +589,6 @@ export class IfuViewerModal {
   private specStatsEl!: HTMLElement;
 
   private openState = false;
-  private loading = false;
   private meta: IfuMetadata | null = null;
   private moments: MomentMaps | null = null;
   private spaxel: SpaxelSpectrum | null = null;
@@ -604,6 +604,14 @@ export class IfuViewerModal {
   private activeMapKey: 'm0' | 'm1' | 'm2' = 'm0';
   private momentTimer: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private unsubStore: (() => void) | null = null;
+  private focusTrap!: ModalFocusTrap;
+  private loadAbort: AbortController | null = null;
+  private momentsAbort: AbortController | null = null;
+  private spaxelAbort: AbortController | null = null;
+  private loadSeq = 0;
+  private momentsSeq = 0;
+  private spaxelSeq = 0;
   private inspector!: Observatory2DInspector;
   private detachCanvases: Array<() => void> = [];
   private bottomRowEl!: HTMLElement;
@@ -639,10 +647,11 @@ export class IfuViewerModal {
     });
 
     this.renderShell();
+    this.focusTrap = new ModalFocusTrap(this.cardEl);
     this.mountInspector();
     this.bindEvents();
 
-    store.subscribe((_st, changed) => {
+    this.unsubStore = store.subscribe((_st, changed) => {
       if (this.openState && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawAll();
         this.inspector.redrawInspectorCanvases();
@@ -1033,7 +1042,6 @@ export class IfuViewerModal {
           this.inspector.redrawInspectorCanvases();
         }
       });
-      this.resizeObserver.observe(this.cardEl);
     }
   }
 
@@ -1045,6 +1053,10 @@ export class IfuViewerModal {
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    if (this.resizeObserver && this.cardEl) {
+      this.resizeObserver.observe(this.cardEl);
+    }
+    this.focusTrap.activate();
     uisfx.play('popover-open');
 
     if (initialPath && initialPath.trim().length > 0) {
@@ -1060,19 +1072,46 @@ export class IfuViewerModal {
   close(opts: { silent?: boolean } = {}): void {
     if (!this.openState) return;
     this.openState = false;
+    this.abortPendingRequests();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
+    this.resizeObserver?.disconnect();
+    this.focusTrap.deactivate({ restoreFocus: !opts.silent });
     if (!opts.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
   }
 
   dispose(): void {
+    this.abortPendingRequests();
+    this.focusTrap.destroy();
     this.detachCanvases.forEach((fn) => fn());
     this.detachCanvases = [];
     this.inspector.destroy();
-    if (this.momentTimer !== null) window.clearTimeout(this.momentTimer);
     this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
     this.el.remove();
+  }
+
+  destroy(): void {
+    this.dispose();
+  }
+
+  private abortPendingRequests(): void {
+    if (this.momentTimer !== null) {
+      window.clearTimeout(this.momentTimer);
+      this.momentTimer = null;
+    }
+    this.loadAbort?.abort();
+    this.loadAbort = null;
+    this.momentsAbort?.abort();
+    this.momentsAbort = null;
+    this.spaxelAbort?.abort();
+    this.spaxelAbort = null;
+    this.loadSeq += 1;
+    this.momentsSeq += 1;
+    this.spaxelSeq += 1;
   }
 
   private setStatus(text: string, isError = false): void {
@@ -1092,14 +1131,17 @@ export class IfuViewerModal {
   }
 
   async loadCube(req: { path?: string; demo?: string }): Promise<void> {
-    if (this.loading) return;
-    this.loading = true;
+    this.abortPendingRequests();
+    const controller = new AbortController();
+    this.loadAbort = controller;
+    const seq = ++this.loadSeq;
     this.setStatus(req.path ? `Loading FITS cube ${req.path}…` : 'Synthesizing MUSE Hα rotating disk…');
 
     try {
       const resp = await fetch(`${API_BASE}/api/ifu/load`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           path: req.path,
           demo: req.demo,
@@ -1107,6 +1149,7 @@ export class IfuViewerModal {
         }),
       });
       const data = (await resp.json()) as IfuLoadResponse & { error?: string };
+      if (seq !== this.loadSeq || controller.signal.aborted) return;
       if (!resp.ok) {
         throw new Error(data.error ?? `HTTP ${resp.status}`);
       }
@@ -1138,19 +1181,30 @@ export class IfuViewerModal {
       this.redrawAll();
       this.inspector.onMapDataUpdated();
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return;
+      }
+      if (seq !== this.loadSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus(`Load failed: ${msg}`, true);
     } finally {
-      this.loading = false;
+      if (seq === this.loadSeq && this.loadAbort === controller) {
+        this.loadAbort = null;
+      }
     }
   }
 
   private async refreshMoments(): Promise<void> {
     if (!this.meta) return;
+    this.momentsAbort?.abort();
+    const controller = new AbortController();
+    this.momentsAbort = controller;
+    const seq = ++this.momentsSeq;
     try {
       const resp = await fetch(`${API_BASE}/api/ifu/moments`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           ch_min: this.chMin,
           ch_max: this.chMax,
@@ -1158,8 +1212,10 @@ export class IfuViewerModal {
           sigma_clip: this.sigmaClip,
         }),
       });
-      if (!resp.ok) return;
-      this.moments = (await resp.json()) as MomentMaps;
+      if (seq !== this.momentsSeq || controller.signal.aborted || !resp.ok) return;
+      const moments = (await resp.json()) as MomentMaps;
+      if (seq !== this.momentsSeq || controller.signal.aborted) return;
+      this.moments = moments;
       this.setStatus(
         `Slab [${this.moments.ch_min}..${this.moments.ch_max}] | ch ${this.moments.channel} (${fmtNum(this.moments.channel_v_kms, 1)} km/s) | ${this.moments.valid_spaxels} valid spaxels | ${this.moments.elapsed_ms.toFixed(1)} ms`,
       );
@@ -1167,17 +1223,29 @@ export class IfuViewerModal {
       this.updateHoverReadout();
       this.inspector.onMapDataUpdated();
       void this.fetchSpaxel(this.selectedX, this.selectedY);
-    } catch {
-      // ignore transient network abort during rapid scrubbing
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return;
+      }
+      // ignore transient network error during rapid scrubbing
+    } finally {
+      if (this.momentsAbort === controller) {
+        this.momentsAbort = null;
+      }
     }
   }
 
   private async fetchSpaxel(x: number, y: number): Promise<void> {
     if (!this.meta) return;
+    this.spaxelAbort?.abort();
+    const controller = new AbortController();
+    this.spaxelAbort = controller;
+    const seq = ++this.spaxelSeq;
     try {
       const resp = await fetch(`${API_BASE}/api/ifu/spaxel`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           x,
           y,
@@ -1186,12 +1254,21 @@ export class IfuViewerModal {
           ch_max: this.chMax,
         }),
       });
-      if (!resp.ok) return;
-      this.spaxel = (await resp.json()) as SpaxelSpectrum;
+      if (seq !== this.spaxelSeq || controller.signal.aborted || !resp.ok) return;
+      const spaxel = (await resp.json()) as SpaxelSpectrum;
+      if (seq !== this.spaxelSeq || controller.signal.aborted) return;
+      this.spaxel = spaxel;
       this.redrawMaps();
       this.drawSpectrum();
-    } catch {
-      // ignore
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return;
+      }
+      // ignore transient network error
+    } finally {
+      if (this.spaxelAbort === controller) {
+        this.spaxelAbort = null;
+      }
     }
   }
 

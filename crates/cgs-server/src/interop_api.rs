@@ -394,6 +394,10 @@ pub async fn ifu_load_handler(
     Json(req): Json<IfuLoadRequest>,
 ) -> Response {
     let state_clone = state.clone();
+    let load_gen = state
+        .active_ifu_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
     let res = tokio::task::spawn_blocking(move || -> Result<IfuLoadResponse, String> {
         let cube = if let Some(raw_path) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let canonical = validate_local_file_path(raw_path, ALLOWED_FITS_EXTS, "FITS IFU cube")?;
@@ -431,7 +435,13 @@ pub async fn ifu_load_handler(
             .active_ifu
             .write()
             .map_err(|_| "Active IFU cube lock poisoned".to_string())?;
-        *guard = Some(arc);
+        if state_clone
+            .active_ifu_gen
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == load_gen
+        {
+            *guard = Some(arc);
+        }
 
         Ok(IfuLoadResponse {
             status: "ok",

@@ -4,6 +4,7 @@ import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type CrTransportMode = 'combined' | 'diffusion' | 'streaming';
 export type CrTabId = 'support' | 'calorimetry' | 'instability' | 'spectrum';
 
@@ -697,6 +698,10 @@ function getPlotTheme(): PlotTheme {
 }
 
 export class CosmicRaysModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubStore: (() => void) | null = null;
+  private resizeObserver: ResizeObserver | null = null;
+  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openState = false;
   private activeTab: CrTabId = 'support';
@@ -726,11 +731,12 @@ export class CosmicRaysModal {
   constructor(private opts: CosmicRaysModalOptions = {}) {
     ensureCosmicRaysStyles();
     this.el = document.createElement('div');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.className = 'modal-backdrop cr-backdrop';
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this._unsubStore = store.subscribe((_state, changed) => {
       if (this.openState && changed.has('theme')) {
         requestAnimationFrame(() => this.redrawCanvas());
       }
@@ -742,6 +748,9 @@ export class CosmicRaysModal {
   }
 
   open(initialTab?: CrTabId): void {
+    this.el.setAttribute('aria-hidden', 'false');
+    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (initialTab) this.activeTab = initialTab;
     this.openState = true;
     this.el.classList.add('open');
@@ -751,6 +760,9 @@ export class CosmicRaysModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.el.setAttribute('aria-hidden', 'true');
+    this.resizeObserver?.disconnect();
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -990,10 +1002,10 @@ export class CosmicRaysModal {
       this.scheduleCompute();
     });
 
-    const ro = new ResizeObserver(() => {
+    this.resizeObserver = new ResizeObserver(() => {
       if (this.openState) this.redrawCanvas();
     });
-    ro.observe(this.canvasEl.parentElement!);
+    this._roTargetEl = this.canvasEl.parentElement!;
   }
 
   private syncTabButtons(): void {
@@ -2183,5 +2195,16 @@ export class CosmicRaysModal {
       ],
       th,
     );
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }

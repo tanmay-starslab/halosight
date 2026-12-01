@@ -59,6 +59,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { SHORTCUT_GROUPS } from './ShortcutsModal';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type SettingsCategoryId =
   | 'appearance'
   | 'rendering'
@@ -255,6 +256,7 @@ function renderShortcutTableRows(): string {
 }
 
 export class SettingsModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLDivElement;
   private openState = false;
   private activeTab: SettingsCategoryId = 'appearance';
@@ -295,6 +297,7 @@ export class SettingsModal {
   }
 
   open(tab?: SettingsTabId): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.setTab(tab);
     if (!this.openState) {
       this.previousFocus =
@@ -313,6 +316,7 @@ export class SettingsModal {
   }
 
   close(opts: { silent?: boolean } = {}): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -2658,5 +2662,14 @@ export class SettingsModal {
     this.unsubSettings = null;
     this.unsubStore?.();
     this.unsubStore = null;
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.el.remove();
   }
 }
