@@ -1907,7 +1907,7 @@ pub async fn skills_get_handler(State(state): State<AppState>) -> Response {
     skills.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.id.cmp(&b.id)));
 
     Json(json!({
-        "skills_dir": state.ai_workspace.inner.skills_dir.display().to_string(),
+        "skills_dir": "skills://local",
         "skills": skills
     }))
     .into_response()
@@ -6657,6 +6657,14 @@ mod tests {
             .unwrap();
         assert_eq!(initial.status(), StatusCode::OK);
         let init_json = read_json(initial).await;
+        assert_eq!(init_json["skills_dir"], "skills://local");
+        assert!(
+            !init_json["skills_dir"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&dir.display().to_string()),
+            "raw host skills_dir path must be redacted"
+        );
         let ids: Vec<&str> = init_json["skills"]
             .as_array()
             .unwrap()

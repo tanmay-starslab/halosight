@@ -25,7 +25,10 @@ use cgs_core::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{atomic::Ordering, Arc, Mutex, OnceLock};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex, OnceLock,
+};
 use std::time::{Duration, Instant};
 use sysinfo::System;
 
@@ -493,23 +496,40 @@ fn build_telemetry_response(state: &AppState, cached: CachedTelemetryStats) -> T
     }
 }
 
-fn collect_telemetry(state: &AppState) -> TelemetryResponse {
-    let cached = match read_cached_telemetry_stats(state) {
-        Some(hit) => hit,
-        None => {
-            let fresh = sample_telemetry_stats(state.cache.root());
-            if let Ok(mut guard) = state.telemetry_cache.write() {
-                *guard = Some(fresh);
+pub(crate) const MAX_TELEMETRY_WS_CLIENTS: usize = 16;
+static ACTIVE_TELEMETRY_WS_CLIENTS: AtomicUsize = AtomicUsize::new(0);
+
+struct TelemetryWsClientGuard;
+
+impl TelemetryWsClientGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = ACTIVE_TELEMETRY_WS_CLIENTS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_TELEMETRY_WS_CLIENTS {
+                return None;
             }
-            fresh
+            match ACTIVE_TELEMETRY_WS_CLIENTS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
         }
-    };
-    build_telemetry_response(state, cached)
+    }
 }
 
-pub(crate) async fn telemetry_handler(State(state): State<AppState>) -> Json<TelemetryResponse> {
-    if let Some(hit) = read_cached_telemetry_stats(&state) {
-        return Json(build_telemetry_response(&state, hit));
+impl Drop for TelemetryWsClientGuard {
+    fn drop(&mut self) {
+        ACTIVE_TELEMETRY_WS_CLIENTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+async fn collect_telemetry_async(state: &AppState) -> TelemetryResponse {
+    if let Some(hit) = read_cached_telemetry_stats(state) {
+        return build_telemetry_response(state, hit);
     }
     let cache_root = state.cache.root().to_path_buf();
     let fresh = tokio::task::spawn_blocking(move || sample_telemetry_stats(&cache_root))
@@ -528,7 +548,11 @@ pub(crate) async fn telemetry_handler(State(state): State<AppState>) -> Json<Tel
     if let Ok(mut guard) = state.telemetry_cache.write() {
         *guard = Some(fresh);
     }
-    Json(build_telemetry_response(&state, fresh))
+    build_telemetry_response(state, fresh)
+}
+
+pub(crate) async fn telemetry_handler(State(state): State<AppState>) -> Json<TelemetryResponse> {
+    Json(collect_telemetry_async(&state).await)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -614,7 +638,7 @@ pub fn collect_cache_stats(cache_root: &std::path::Path) -> StatsResponse {
     let cache_mb = (total_bytes as f64) / (1024.0 * 1024.0);
 
     StatsResponse {
-        cache_dir: cache_root.to_string_lossy().into_owned(),
+        cache_dir: "cache://halosight".to_string(),
         cache_files: total_files,
         cache_mb,
         scales,
@@ -636,7 +660,7 @@ pub(crate) async fn stats_handler(State(state): State<AppState>) -> Json<StatsRe
     let stats = tokio::task::spawn_blocking(move || collect_cache_stats(&cache_root))
         .await
         .unwrap_or_else(|_| StatsResponse {
-            cache_dir: state.cache.root().to_string_lossy().into_owned(),
+            cache_dir: "cache://halosight".to_string(),
             cache_files: 0,
             cache_mb: 0.0,
             scales: BTreeMap::new(),
@@ -759,18 +783,47 @@ pub(crate) async fn cache_clear_handler(State(state): State<AppState>) -> Json<C
 pub(crate) async fn ws_telemetry_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws_telemetry(socket, state))
+) -> Response {
+    let Some(guard) = TelemetryWsClientGuard::try_acquire() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "Too many concurrent telemetry WebSocket clients",
+                "max_clients": MAX_TELEMETRY_WS_CLIENTS,
+            })),
+        )
+            .into_response();
+    };
+    ws.on_upgrade(move |socket| handle_ws_telemetry(socket, state, guard))
 }
 
-async fn handle_ws_telemetry(mut socket: WebSocket, state: AppState) {
+async fn handle_ws_telemetry(
+    mut socket: WebSocket,
+    state: AppState,
+    _guard: TelemetryWsClientGuard,
+) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        interval.tick().await;
-        let snap = collect_telemetry(&state);
-        if let Ok(text) = serde_json::to_string(&snap) {
-            if socket.send(Message::Text(text.into())).await.is_err() {
-                break;
+        tokio::select! {
+            _ = interval.tick() => {
+                let snap = collect_telemetry_async(&state).await;
+                if let Ok(text) = serde_json::to_string(&snap) {
+                    if socket.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(Message::Ping(payload))) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                }
             }
         }
     }
@@ -1324,6 +1377,86 @@ mod bounded_http_tests {
         assert_eq!(oversized.status, "releases_page");
 
         handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn ws_telemetry_enforces_concurrent_client_cap_and_releases_on_drop() {
+        let mut guards = Vec::new();
+        while let Some(g) = TelemetryWsClientGuard::try_acquire() {
+            guards.push(g);
+            if guards.len() > MAX_TELEMETRY_WS_CLIENTS {
+                break;
+            }
+        }
+        assert!(
+            TelemetryWsClientGuard::try_acquire().is_none(),
+            "cap must reject once MAX_TELEMETRY_WS_CLIENTS are active"
+        );
+        assert_eq!(
+            ACTIVE_TELEMETRY_WS_CLIENTS.load(Ordering::Acquire),
+            MAX_TELEMETRY_WS_CLIENTS
+        );
+
+        // Verify a real HTTP WebSocket upgrade request receives 503 Service Unavailable when full
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-ws-telemetry-cap-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let state = AppState::new(tmp_dir.join("ui"), tmp_dir.clone());
+        let app = crate::build_router(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{addr}/ws/telemetry"))
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Dropping guards releases capacity immediately
+        drop(guards);
+        let reacquired = TelemetryWsClientGuard::try_acquire();
+        assert!(
+            reacquired.is_some(),
+            "dropping guards must restore WebSocket telemetry capacity"
+        );
+        drop(reacquired);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn stats_response_redacts_absolute_host_cache_dir() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-stats-redact-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let stats = collect_cache_stats(&tmp_dir);
+        assert_eq!(stats.cache_dir, "cache://halosight");
+        assert!(
+            !stats.cache_dir.contains(&tmp_dir.display().to_string()),
+            "raw host path must not appear in StatsResponse::cache_dir"
+        );
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
