@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cgs-client"
 version = "0.1.0"
-description = "Zero-dependency Python SDK for Cosmic Gas Studio (REST + /ws/live JSON-RPC 2.0 + NumPy + Trident + IFU cubes)"
+description = "Zero-dependency Python SDK for HaloSight (REST + /ws/live JSON-RPC 2.0 + NumPy + Trident + IFU cubes)"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
