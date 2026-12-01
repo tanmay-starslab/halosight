@@ -93,7 +93,7 @@ Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` g
 | `/api/vo/votable`, `/api/vo/votable/parse` | `POST` | IVOA VOTable 1.4 XML export &amp; round-trip parser with UCD1+ metadata (`cgs-core::vo_interop`). |
 | `/api/vo/samp/status`, `/api/vo/samp/broadcast` | `GET` / `POST` | IVOA SAMP 1.3 XML-RPC loopback hub discovery &amp; table/spectrum broadcast to TOPCAT, Aladin, and SAOImageDS9. |
 | `/api/vo/session/export`, `/api/vo/session/validate` | `POST` | Reproducible SHA-256 fingerprinted `.cgs.json` session bundles. |
-| `/api/vo/citations` | `POST` | Context-aware Auto-BibTeX generator covering HaloSight, active simulations, CLOUDY, and astrophysics methods. |
+| `/api/vo/citations` | `POST` | Context-aware Auto-BibTeX generator covering Cosmic Gas Studio (the software name currently emitted by `generate_citations`), active simulations, CLOUDY, and astrophysics methods. |
 
 ---
 
