@@ -509,14 +509,9 @@ pub fn generate_cloudy_in_deck(req: &CloudyToolkitRequest, log_u_effective: f64)
     match req.sed {
         CloudySedKind::Hm12 => {
             if let Some(u) = req.log_u {
-                let derived_u = finite_clamp(
-                    uvb_log10_n_gamma(z, CloudySedKind::Hm12) - log_nh,
-                    -6.0,
-                    2.0,
-                    -2.0,
-                );
+                let baseline_u = uvb_log10_n_gamma(z, CloudySedKind::Hm12) - log_nh;
                 let log_u_clamped = finite_clamp(u, -6.0, 2.0, log_u_eff);
-                let scale = 10_f64.powf(log_u_clamped - derived_u);
+                let scale = 10_f64.powf(log_u_clamped - baseline_u);
                 lines.push(format!("table HM12 redshift {z:.3} factor={scale:.4e}"));
             } else {
                 lines.push(format!("table HM12 redshift {z:.3}"));
@@ -1171,13 +1166,8 @@ mod tests {
         };
         let resp = run_cloudy_toolkit(&req_override);
         let deck = &resp.cloudy_in_deck;
-        let derived_u = finite_clamp(
-            uvb_log10_n_gamma(0.25, CloudySedKind::Hm12) - (-3.0),
-            -6.0,
-            2.0,
-            -2.0,
-        );
-        let expected_scale = 10_f64.powf(-1.5 - derived_u);
+        let baseline_u = uvb_log10_n_gamma(0.25, CloudySedKind::Hm12) - (-3.0);
+        let expected_scale = 10_f64.powf(-1.5 - baseline_u);
         let expected_card = format!("table HM12 redshift 0.250 factor={expected_scale:.4e}");
         assert!(
             deck.contains(&expected_card),
@@ -1186,6 +1176,26 @@ mod tests {
         assert!(
             !deck.contains("ionization parameter"),
             "HM12 deck must not emit conflicting 'ionization parameter' card:\n{deck}"
+        );
+
+        // High density where unclamped baseline_u < -6.0: factor must scale from unclamped baseline
+        let req_high_nh = CloudyToolkitRequest {
+            sed: CloudySedKind::Hm12,
+            redshift: 0.25,
+            log_nh: 4.0,
+            log_u: Some(-6.0),
+            ..Default::default()
+        };
+        let resp_high_nh = run_cloudy_toolkit(&req_high_nh);
+        let high_nh_baseline_u = uvb_log10_n_gamma(0.25, CloudySedKind::Hm12) - 4.0;
+        assert!(high_nh_baseline_u < -6.0);
+        let high_nh_scale = 10_f64.powf(-6.0 - high_nh_baseline_u);
+        assert!(high_nh_scale > 100.0);
+        let high_nh_card = format!("table HM12 redshift 0.250 factor={high_nh_scale:.4e}");
+        assert!(
+            resp_high_nh.cloudy_in_deck.contains(&high_nh_card),
+            "expected '{high_nh_card}' in high-nH deck:\n{}",
+            resp_high_nh.cloudy_in_deck
         );
 
         // Without explicit log_u override, emit plain `table HM12 redshift ...` without factor=
