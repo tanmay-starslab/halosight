@@ -355,8 +355,18 @@ pub(crate) fn scale_invariant_percentiles(values: &[f32], lo_pct: f64, hi_pct: f
         return (v, v);
     }
     let last = finite.len() - 1;
-    let idx_lo = ((lo_pct.clamp(0.0, 100.0) / 100.0) * (last as f64)).round() as usize;
-    let idx_hi = ((hi_pct.clamp(lo_pct, 100.0) / 100.0) * (last as f64)).round() as usize;
+    let lo = if lo_pct.is_finite() {
+        lo_pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let hi = if hi_pct.is_finite() {
+        hi_pct.clamp(lo, 100.0)
+    } else {
+        100.0
+    };
+    let idx_lo = ((lo / 100.0) * (last as f64)).round() as usize;
+    let idx_hi = ((hi / 100.0) * (last as f64)).round() as usize;
     let idx_lo = idx_lo.min(last);
     let idx_hi = idx_hi.min(last);
     let cmp = |a: &f32, b: &f32| a.partial_cmp(b).unwrap_or(Ordering::Equal);
@@ -490,14 +500,27 @@ pub fn project_multi_messenger_maps(
             let dy = snapshot.y_kpc[i] as f64 - center[1];
             let dz = snapshot.z_kpc[i] as f64 - center[2];
             let r2_3d = dx * dx + dy * dy + dz * dz;
+            if !r2_3d.is_finite() {
+                return a;
+            }
 
-            let nh = (snapshot.nh_cm3[i] as f64).max(0.0);
+            let nh_raw = snapshot.nh_cm3[i] as f64;
+            let temp_raw = snapshot.temp_k[i] as f64;
+            let z_met_raw = snapshot.metallicity_zsun[i] as f64;
+            if !nh_raw.is_finite() || !temp_raw.is_finite() || !z_met_raw.is_finite() {
+                return a;
+            }
+            let nh = nh_raw.max(0.0);
             let x_hi = snapshot.neutral_fraction(i);
             let ne = snapshot.electron_density_with_neutral_fraction(i, x_hi);
-            let temp_k = (snapshot.temp_k[i] as f64).max(0.0);
-            let z_met = (snapshot.metallicity_zsun[i] as f64).max(0.0);
+            let temp_k = temp_raw.max(0.0);
+            let z_met = z_met_raw.max(0.0);
             let vol_kpc3 = cell_volume_kpc3(snapshot, i);
             let vol_cm3 = vol_kpc3 * KPC3_TO_CM3;
+            if !x_hi.is_finite() || !ne.is_finite() || !vol_kpc3.is_finite() || !vol_cm3.is_finite()
+            {
+                return a;
+            }
 
             // Global halo/cluster physical integrals
             let eps_soft = if temp_k >= XRAY_T_MIN_K {
@@ -593,15 +616,19 @@ pub fn project_multi_messenger_maps(
             let inv_w_sum_area = inv_pix_area / w_sum;
 
             // Precompute per-map integrated quantity `f_i * V_i` (pre-scaled by inv_w_sum_area)
-            let v_los = (snapshot.vx_kms[i] as f64) * los[0]
+            let v_los_raw = (snapshot.vx_kms[i] as f64) * los[0]
                 + (snapshot.vy_kms[i] as f64) * los[1]
                 + (snapshot.vz_kms[i] as f64) * los[2];
-            let b_par = if has_bfield {
+            let v_los_valid = v_los_raw.is_finite();
+            let v_los = if v_los_valid { v_los_raw } else { 0.0 };
+            let b_par_raw = if has_bfield {
                 let b = snapshot.b_field_ug(i);
                 b[0] * los[0] + b[1] * los[1] + b[2] * los[2]
             } else {
                 0.0
             };
+            let b_par_valid = b_par_raw.is_finite();
+            let b_par = if b_par_valid { b_par_raw } else { 0.0 };
 
             let mut vals = [0.0_f64; MAX_PROJECTION_MAPS * 2];
             for (m_idx, &kind) in maps_req.iter().enumerate() {
@@ -626,19 +653,26 @@ pub fn project_multi_messenger_maps(
                         vals[m_idx] = y_integrand_kpc2 * inv_w_sum_area;
                     }
                     ProjectionMapKind::Ksz => {
-                        vals[m_idx] =
-                            ksz_prefactor * ne * v_los * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
+                        if v_los_valid {
+                            vals[m_idx] = ksz_prefactor
+                                * ne
+                                * v_los
+                                * (vol_kpc3 * KPC_TO_CM)
+                                * inv_w_sum_area;
+                        }
                     }
                     ProjectionMapKind::FrbDm => {
                         vals[m_idx] = ne * inv_1pz * (vol_kpc3 * KPC_TO_PC) * inv_w_sum_area;
                     }
                     ProjectionMapKind::FaradayRm => {
-                        vals[m_idx] = RM_PREFACTOR
-                            * ne
-                            * b_par
-                            * inv_1pz2
-                            * (vol_kpc3 * KPC_TO_PC)
-                            * inv_w_sum_area;
+                        if b_par_valid {
+                            vals[m_idx] = RM_PREFACTOR
+                                * ne
+                                * b_par
+                                * inv_1pz2
+                                * (vol_kpc3 * KPC_TO_PC)
+                                * inv_w_sum_area;
+                        }
                     }
                     ProjectionMapKind::HiColumn => {
                         vals[m_idx] = nh * x_hi * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
@@ -646,13 +680,17 @@ pub fn project_multi_messenger_maps(
                     ProjectionMapKind::IonColumn(ion) => {
                         let n_ion =
                             evaluate_cell_linear_snapshot(VolumeField::Ion(ion), snapshot, i, z);
-                        vals[m_idx] = n_ion * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
+                        if n_ion.is_finite() {
+                            vals[m_idx] = n_ion * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
+                        }
                     }
                     ProjectionMapKind::HiMoment1 => {
-                        let w_hi = nh * x_hi * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
-                        vals[m_idx] = w_hi * v_los;
-                        if let Some(r_idx) = ratio_slots[m_idx] {
-                            vals[n_maps + r_idx] = w_hi;
+                        if v_los_valid {
+                            let w_hi = nh * x_hi * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
+                            vals[m_idx] = w_hi * v_los;
+                            if let Some(r_idx) = ratio_slots[m_idx] {
+                                vals[n_maps + r_idx] = w_hi;
+                            }
                         }
                     }
                 }
@@ -1511,6 +1549,70 @@ mod tests {
             assert_eq!(
                 got.values, single.maps[0].values,
                 "fused vs single-map mismatch for {kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scale_invariant_percentiles_sanitizes_out_of_range_and_nan_bounds() {
+        let vals = [1.0_f32, 2.0, 3.0, 4.0, 5.0];
+        let (lo, hi) = scale_invariant_percentiles(&vals, 150.0, 95.0);
+        assert_eq!((lo, hi), (5.0, 5.0));
+
+        let (lo, hi) = scale_invariant_percentiles(&vals, f64::NAN, 80.0);
+        assert!(lo.is_finite() && hi.is_finite() && lo <= hi);
+        assert_eq!(lo, 1.0);
+
+        let (lo, hi) = scale_invariant_percentiles(&vals, 25.0, f64::NAN);
+        assert!(lo.is_finite() && hi.is_finite() && lo <= hi);
+        assert_eq!(hi, 5.0);
+
+        let (lo, hi) = scale_invariant_percentiles(&vals, f64::INFINITY, f64::NEG_INFINITY);
+        assert!(lo.is_finite() && hi.is_finite() && lo <= hi);
+    }
+
+    #[test]
+    fn project_multi_messenger_maps_ignores_non_finite_thermo_vel_and_bfield() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(64, 17);
+        snap.bx_ug = vec![1.5; snap.len()];
+        snap.by_ug = vec![-0.5; snap.len()];
+        snap.bz_ug = vec![2.0; snap.len()];
+
+        // Inject non-finite coordinates, thermo, velocities, and B-fields
+        snap.x_kpc[0] = f32::NAN;
+        snap.nh_cm3[1] = f32::INFINITY;
+        snap.temp_k[2] = f32::INFINITY;
+        snap.metallicity_zsun[3] = f32::NAN;
+        snap.vx_kms[4] = f32::NAN;
+        snap.vy_kms[5] = f32::INFINITY;
+        snap.vz_kms[6] = f32::NEG_INFINITY;
+        snap.bz_ug[7] = f32::NAN;
+        snap.bx_ug[8] = f32::INFINITY;
+
+        let cfg = ProjectionConfig {
+            maps: vec![
+                ProjectionMapKind::XraySoftSb,
+                ProjectionMapKind::XrayHardSb,
+                ProjectionMapKind::Tsl,
+                ProjectionMapKind::ComptonY,
+                ProjectionMapKind::Ksz,
+                ProjectionMapKind::HiMoment1,
+                ProjectionMapKind::FaradayRm,
+            ],
+            size: 32,
+            half_extent_kpc: 200.0,
+            camera: ProjectionCamera::from_angles(0.0, 0.0, 0.0),
+        };
+        let bundle = project_multi_messenger_maps(&snap, &cfg);
+        assert!(bundle.lx_soft_erg_s.is_finite());
+        assert!(bundle.lx_hard_erg_s.is_finite());
+        assert!(bundle.y500_kpc2.is_finite());
+        assert!(bundle.t_sl_global_kev.is_finite());
+        for m in &bundle.maps {
+            assert!(
+                m.values.iter().all(|v| v.is_finite()),
+                "non-finite pixel in map {:?}",
+                m.kind
             );
         }
     }

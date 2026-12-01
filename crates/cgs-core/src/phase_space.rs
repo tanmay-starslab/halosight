@@ -487,31 +487,47 @@ fn extract_from_session_catalog(
         return None;
     }
 
-    let find_col = |candidates: &[&str]| -> Option<&[f64]> {
-        for cand in candidates {
+    let find_col = |candidates: &[&'static str]| -> Option<(&'static str, &[f64])> {
+        for &cand in candidates {
             let cl = cand.to_ascii_lowercase();
             for col in &store.columns {
                 let kl = col.meta.key.to_ascii_lowercase();
                 let stripped = kl.rsplit('.').next().unwrap_or(&kl);
                 if kl == cl || stripped == cl {
-                    return Some(&col.values);
+                    return Some((cand, &col.values));
                 }
             }
         }
         None
     };
 
-    let r_col = find_col(&["r_over_r200", "r_proj_r200", "r_proj_kpc", "d_node"])?;
-    let v_col = find_col(&["v_los_over_sigma", "v_over_sigma", "v_los_kms", "vel_z"])?;
-    let mstar_col = find_col(&["log_mstar", "mstar", "subhalo_mass_stars"]);
-    let ssfr_col = find_col(&["log_ssfr", "ssfr"]);
-    let sfr_col = find_col(&["sfr", "subhalo_sfr"]);
-    let fhi_col = find_col(&["f_hi", "m_hi_over_mstar", "hi_frac"]);
+    let (r_name, r_col) = find_col(&["r_over_r200", "r_proj_r200", "r_proj_kpc", "d_node"])?;
+    let (v_name, v_col) = find_col(&["v_los_over_sigma", "v_over_sigma", "v_los_kms", "vel_z"])?;
+    let mstar_col = find_col(&["log_mstar", "mstar", "subhalo_mass_stars"]).map(|(_, v)| v);
+    let ssfr_col = find_col(&["log_ssfr", "ssfr"]).map(|(_, v)| v);
+    let sfr_col = find_col(&["sfr", "subhalo_sfr"]).map(|(_, v)| v);
+    let fhi_col = find_col(&["f_hi", "m_hi_over_mstar", "hi_frac"]).map(|(_, v)| v);
 
     let r200c_kpc = 1850.0_f64;
     let m200c_msun = 8.5e14_f64;
     let c200c = 4.4_f64;
     let sigma_v_kms = 980.0_f64;
+
+    // Decide physical vs. normalized units once for the entire column rather than per-row,
+    // so core satellites (r < 10 kpc) and low-|v| satellites (|v| <= 12 km/s) in physical
+    // catalogs are never misclassified as normalized high-radius / high-velocity Zone A infallers.
+    let r_max_abs = r_col
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(0.0_f64, |acc, v| acc.max(v.abs()));
+    let r_is_physical = matches!(r_name, "r_proj_kpc" | "d_node") || r_max_abs > 10.0;
+    let v_max_abs = v_col
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(0.0_f64, |acc, v| acc.max(v.abs()));
+    let v_is_physical = matches!(v_name, "v_los_kms" | "vel_z") || v_max_abs > 12.0;
 
     let mut sats = Vec::new();
     for (idx, &sid) in store.row_ids.iter().enumerate() {
@@ -520,12 +536,12 @@ fn extract_from_session_catalog(
         if !r_raw.is_finite() || !v_raw.is_finite() {
             continue;
         }
-        let r_over_r200 = if r_raw > 10.0 {
-            (r_raw / r200c_kpc).clamp(0.02, 3.0)
+        let r_over_r200 = if r_is_physical {
+            (r_raw.abs() / r200c_kpc).clamp(0.02, 3.0)
         } else {
             r_raw.abs().clamp(0.02, 3.0)
         };
-        let v_over_sigma = if v_raw.abs() > 12.0 {
+        let v_over_sigma = if v_is_physical {
             (v_raw / sigma_v_kms).clamp(-3.5, 3.5)
         } else {
             v_raw.clamp(-3.5, 3.5)
@@ -995,5 +1011,79 @@ mod tests {
         );
         assert!(res.csv.contains("subhalo_id,r_proj_kpc,r_over_r200"));
         assert!(res.latex.contains("\\begin{deluxetable}"));
+    }
+
+    #[test]
+    fn session_catalog_physical_units_keep_core_low_vel_satellites_in_zone_e() {
+        use crate::catalog::{CatalogColumn, CatalogFamily, CatalogTable, JoinMode};
+
+        // 14 satellites with physical (r_proj_kpc, v_los_kms) columns.
+        // Rows 0..3 are core, low-velocity satellites (r <= 10 kpc, |v| <= 12 km/s)
+        // that must stay in Rhee+17 Zone E rather than being misclassified as Zone A.
+        let n = 14;
+        let row_ids: Vec<i64> = (1..=(n as i64)).collect();
+        let r_kpc = vec![
+            5.0, 8.0, 2.5, 9.5, 120.0, 250.0, 400.0, 650.0, 900.0, 1200.0, 1500.0, 2000.0, 2400.0,
+            2800.0,
+        ];
+        let v_kms = vec![
+            4.0, -6.0, 0.5, 11.0, 120.0, -180.0, 250.0, -310.0, 420.0, -500.0, 620.0, -750.0,
+            880.0, 1100.0,
+        ];
+        let table = CatalogTable {
+            id: "ps_phys".into(),
+            name: "cluster_sats".into(),
+            path: "/test".into(),
+            family: CatalogFamily::GenericTabular,
+            snapshot_num: Some(99),
+            id_column: "SubfindID".into(),
+            row_ids,
+            row_count: n,
+            columns: vec![
+                CatalogColumn::from_f64(
+                    "r_proj_kpc",
+                    CatalogFamily::GenericTabular,
+                    r_kpc,
+                    None,
+                    None,
+                ),
+                CatalogColumn::from_f64(
+                    "v_los_kms",
+                    CatalogFamily::GenericTabular,
+                    v_kms,
+                    None,
+                    None,
+                ),
+            ],
+        };
+        let store = JoinedCatalogStore::join_tables(vec![table], JoinMode::Left).unwrap();
+        let res = analyze_phase_space(
+            Some(&store),
+            &PhaseSpaceRequest {
+                preset: Some("session_catalog".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(res.from_catalog);
+        assert_eq!(res.n_satellites, n);
+
+        // Verify the 4 core low-velocity satellites (id 1..=4) are in Zone E
+        for sid in 1..=4_i64 {
+            let sat = res
+                .satellites
+                .iter()
+                .find(|s| s.id == sid)
+                .expect("core satellite present");
+            assert_eq!(
+                sat.zone,
+                RheeZone::ZoneE,
+                "core satellite {sid} (r/R200={}, |v|/sigma={}) misclassified as {:?}",
+                sat.r_over_r200,
+                sat.abs_v_over_sigma,
+                sat.zone
+            );
+            assert!(sat.r_over_r200 < 0.05);
+            assert!(sat.abs_v_over_sigma < 0.05);
+        }
     }
 }

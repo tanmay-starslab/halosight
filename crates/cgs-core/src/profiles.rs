@@ -570,11 +570,11 @@ pub fn compute_radial_profiles(
 
     // Determine radial bounds: default 0.01 * R200c .. 1.5 * R200c (or snapshot extent)
     let r_min_default = (0.01 * r200c_kpc).max(1.0e-3);
-    let r_max_default = (1.5 * r200c_kpc).max(r_min_default * 10.0);
     let r_min_kpc = req
         .r_min_kpc
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(r_min_default);
+    let r_max_default = (1.5 * r200c_kpc).max(r_min_kpc * 10.0);
     let r_max_kpc = req
         .r_max_kpc
         .filter(|v| v.is_finite() && *v > r_min_kpc)
@@ -651,7 +651,12 @@ pub fn compute_radial_profiles(
                     }
                     let nh = (nh_slice[i] as f64).max(1.0e-12);
                     let temp = (t_slice[i] as f64).max(10.0);
-                    let z_met = (met_slice[i] as f64).clamp(1.0e-4, 20.0);
+                    let met_raw = met_slice[i] as f64;
+                    let z_met = if met_raw.is_finite() {
+                        met_raw.clamp(1.0e-4, 20.0)
+                    } else {
+                        1.0e-4
+                    };
                     let mass = (mass_slice[i] as f64).max(0.0);
                     if !nh.is_finite() || !temp.is_finite() || !mass.is_finite() || mass <= 0.0 {
                         continue;
@@ -1305,10 +1310,11 @@ pub fn compute_virial_reference_profile(
         .r_min_kpc
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or((0.01 * r200c_kpc).max(0.5));
+    let r_max_default = (1.5 * r200c_kpc).max(r_min_kpc * 10.0);
     let r_max_kpc = req
         .r_max_kpc
         .filter(|v| v.is_finite() && *v > r_min_kpc)
-        .unwrap_or(1.5 * r200c_kpc);
+        .unwrap_or(r_max_default);
 
     let ln_rmin = r_min_kpc.ln();
     let ln_rmax = r_max_kpc.ln();
@@ -2128,6 +2134,84 @@ mod tests {
                 rel <= 1e-12,
                 "bin {i}: m_enc_total_msun rel err {rel:e} > 1e-12"
             );
+        }
+    }
+
+    #[test]
+    fn radial_profiles_and_virial_ref_enforce_rmax_gt_rmin() {
+        let snap = GasSnapshot::generate_synthetic_cgm(256, 23);
+        let r200 = 200.0;
+        let meta = HaloReferenceMeta {
+            name: Some("test-halo".to_string()),
+            scale: Some("CGM".to_string()),
+            m200c: Some(1.0e12),
+            r200c: Some(r200),
+            mstar: Some(5.0e10),
+            redshift: Some(0.0),
+        };
+        // r_min_kpc >= 1.5 * r200c_kpc (= 300.0) with omitted and invalid r_max_kpc
+        for r_max_opt in [None, Some(300.0), Some(100.0)] {
+            let req = RadialProfileRequest {
+                n_bins: 12,
+                r_min_kpc: Some(300.0),
+                r_max_kpc: r_max_opt,
+                r200c_kpc: Some(r200),
+                r500c_kpc: Some(130.0),
+                m200c_msun: Some(1.0e12),
+                mstar_msun: Some(5.0e10),
+                sector: RadialProfileSector::AllSky,
+            };
+            let res = compute_radial_profiles(&snap, &req);
+            assert_eq!(res.bins.len(), 12);
+            assert!(res.bins.last().unwrap().r_outer_kpc > res.bins[0].r_inner_kpc);
+            for b in &res.bins {
+                assert!(b.r_outer_kpc > b.r_inner_kpc);
+                assert!(b.mdot_net_msun_yr.is_finite());
+            }
+
+            let vref = compute_virial_reference_profile(&meta, &req);
+            assert_eq!(vref.bins.len(), 12);
+            assert!(vref.bins.last().unwrap().r_outer_kpc > vref.bins[0].r_inner_kpc);
+            for b in &vref.bins {
+                assert!(b.r_outer_kpc > b.r_inner_kpc);
+                assert!(b.m_enc_gas_msun.is_finite() && b.m_enc_gas_msun >= 0.0);
+                assert!(b.entropy_kev_cm2.is_finite());
+            }
+            assert!(vref.scorecard.tcool0_gyr.is_finite());
+            assert!(vref.scorecard.k0_kev_cm2.is_finite());
+            assert!(vref.scorecard.c_sb.is_finite());
+            assert!(vref.scorecard.alpha_sb.is_finite());
+        }
+    }
+
+    #[test]
+    fn radial_profiles_nan_metallicity_does_not_poison_cooling_or_scorecard() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(256, 41);
+        // Place a core cell with NaN metallicity inside r_core and r_sb_inner
+        snap.x_kpc[0] = 1.0;
+        snap.y_kpc[0] = 0.0;
+        snap.z_kpc[0] = 0.0;
+        snap.nh_cm3[0] = 0.05;
+        snap.temp_k[0] = 2.0e7;
+        snap.mass_msun[0] = 1.0e7;
+        snap.metallicity_zsun[0] = f32::NAN;
+
+        let req = RadialProfileRequest {
+            n_bins: 16,
+            r_min_kpc: Some(0.5),
+            r_max_kpc: Some(250.0),
+            r200c_kpc: Some(220.0),
+            r500c_kpc: Some(140.0),
+            m200c_msun: Some(1.0e12),
+            mstar_msun: Some(5.0e10),
+            sector: RadialProfileSector::AllSky,
+        };
+        let res = compute_radial_profiles(&snap, &req);
+        assert!(res.scorecard.tcool0_gyr.is_finite());
+        assert!(res.scorecard.c_sb.is_finite());
+        for b in &res.bins {
+            assert!(b.z_mw_zsun.is_finite(), "z_mw_zsun non-finite");
+            assert!(b.tcool_gyr.is_finite(), "tcool_gyr non-finite");
         }
     }
 }

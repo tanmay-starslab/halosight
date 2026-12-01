@@ -326,7 +326,8 @@ pub fn flag_sightline_anomalies(
     }
 
     // 3-6. Per-spectrum anomaly checks
-    let mut worst_sat: Option<(String, f64)> = None;
+    // (ion_name, score, display_metric)
+    let mut worst_sat: Option<(String, f64, f64)> = None;
     let mut worst_fit: Option<(String, f64)> = None;
     let mut strongest_hvc: Option<(String, f64)> = None;
     let mut low_v_weighted = 0.0_f64;
@@ -351,8 +352,16 @@ pub fn flag_sightline_anomalies(
         let kin_sat = kin.is_some_and(|k| k.saturated);
         if tau_max >= 3.0 || (kin_sat && aod_deficit >= 0.20) {
             let score = aod_deficit.max(tau_max * 0.1);
-            if worst_sat.as_ref().is_none_or(|(_, s)| score > *s) {
-                worst_sat = Some((sp.name.clone(), if aod_deficit >= 0.20 { aod_deficit } else { tau_max }));
+            let display_metric = if aod_deficit >= 0.20 {
+                aod_deficit
+            } else {
+                tau_max
+            };
+            if worst_sat
+                .as_ref()
+                .is_none_or(|(_, best_score, _)| score > *best_score)
+            {
+                worst_sat = Some((sp.name.clone(), score, display_metric));
             }
         }
 
@@ -386,7 +395,7 @@ pub fn flag_sightline_anomalies(
         }
     }
 
-    if let Some((ion_name, metric)) = worst_sat {
+    if let Some((ion_name, _score, metric)) = worst_sat {
         anomalies.push(AnomalyFlag {
             kind: AnomalyKind::HiddenSaturation,
             severity: AnomalySeverity::Warning,
@@ -720,5 +729,26 @@ mod tests {
         // Out-of-bounds redshift forces all cells clamped even if (nH, T, Z) are valid
         let diag_z = flag_sightline_anomalies(&snap, &samples[..1], &[], None, Some(99.0));
         assert_eq!(diag_z.provenance.lut_clamped_fraction, 1.0);
+    }
+
+    #[test]
+    fn hidden_saturation_selects_highest_score_not_unscaled_tau_max() {
+        let snap = GasSnapshot::generate_synthetic_cgm(8, 21);
+        // First spectrum has tau_max = 10.0 (score = 1.0, display_metric = 10.0);
+        // second spectrum has tau_max = 80.0 (score = 8.0, display_metric = 80.0).
+        // Previously, comparing score (8.0) against stored unscaled tau_max (10.0)
+        // failed to replace HI with CIV.
+        let spectra = vec![
+            make_dummy_spectrum(IonId::HI, 15.0, 0.30, 0.0, 10.0, None),
+            make_dummy_spectrum(IonId::CIV, 15.5, 0.40, 0.0, 80.0, None),
+        ];
+        let diag = flag_sightline_anomalies(&snap, &[], &spectra, None, Some(0.0));
+        let sat = diag
+            .anomalies
+            .iter()
+            .find(|a| a.kind == AnomalyKind::HiddenSaturation)
+            .expect("HiddenSaturation anomaly expected");
+        assert_eq!(sat.ion.as_deref(), Some("CIV"));
+        assert_eq!(sat.metric_value, Some(80.0));
     }
 }
