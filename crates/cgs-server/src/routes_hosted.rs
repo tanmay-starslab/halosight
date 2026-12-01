@@ -1057,6 +1057,9 @@ pub struct DecodedTngs {
     pub lines: HashMap<String, TngsLine>,
 }
 
+/// Maximum decompressed size (32 MiB) accepted by `decode_tngs_bytes` to prevent gzip zip-bomb OOM.
+pub const MAX_DECOMPRESSED_TNGS_BYTES: usize = 32 * 1024 * 1024;
+
 /// Decode a raw or gzip-wrapped `s/<sid>.bin` TNGS sightline binary (versions 1 and 2).
 /// Matches `portals/cgm/js/fit.js::decodeTNGS` byte-for-byte, including header validation,
 /// trailing-NUL key stripping, UTF-8 non-ASCII -> U+FFFD mapping, duplicate key rejection,
@@ -1064,14 +1067,25 @@ pub struct DecodedTngs {
 pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result<DecodedTngs, String> {
     let owned_raw: Vec<u8>;
     let raw: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        let mut decoder = flate2::read::GzDecoder::new(bytes);
+        let mut decoder = flate2::read::GzDecoder::new(bytes)
+            .take((MAX_DECOMPRESSED_TNGS_BYTES as u64).saturating_add(1));
         let mut decompressed = Vec::new();
         decoder
             .read_to_end(&mut decompressed)
             .map_err(|e| format!("failed to gzip-decompress TNGS binary: {e}"))?;
+        if decompressed.len() > MAX_DECOMPRESSED_TNGS_BYTES {
+            return Err(format!(
+                "gzip-decompressed TNGS binary exceeds maximum allowed size ({MAX_DECOMPRESSED_TNGS_BYTES} bytes)"
+            ));
+        }
         owned_raw = decompressed;
         &owned_raw
     } else {
+        if bytes.len() > MAX_DECOMPRESSED_TNGS_BYTES {
+            return Err(format!(
+                "TNGS binary exceeds maximum allowed size ({MAX_DECOMPRESSED_TNGS_BYTES} bytes)"
+            ));
+        }
         bytes
     };
 
@@ -1901,17 +1915,29 @@ pub(crate) async fn hosted_spectrum_handler(
         Err((st, msg)) => return (st, Json(serde_json::json!({ "error": msg }))).into_response(),
     };
 
-    let key_refs: Vec<&str> = if catalog.ions.is_empty() {
-        TNGS_REGISTRY_KEYS.to_vec()
+    let keys_owned: Vec<String> = if catalog.ions.is_empty() {
+        TNGS_REGISTRY_KEYS.iter().map(|s| (*s).to_string()).collect()
     } else {
-        catalog.ions.iter().map(String::as_str).collect()
+        catalog.ions.clone()
     };
-    let decoded = match decode_tngs_bytes(&bin_bytes, Some(&key_refs)) {
-        Ok(d) => d,
-        Err(e) => {
+    let decoded = match tokio::task::spawn_blocking(move || {
+        let key_refs: Vec<&str> = keys_owned.iter().map(String::as_str).collect();
+        decode_tngs_bytes(&bin_bytes, Some(&key_refs))
+    })
+    .await
+    {
+        Ok(Ok(d)) => d,
+        Ok(Err(e)) => {
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(serde_json::json!({ "error": format!("Failed decoding {bin_rel}: {e}") })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("TNGS decode task failed: {e}") })),
             )
                 .into_response();
         }
@@ -2280,5 +2306,33 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decode_tngs_bytes_rejects_gzip_zip_bomb_above_decompressed_cap() {
+        use std::io::Write;
+        // Compress (MAX_DECOMPRESSED_TNGS_BYTES + 4096) zero bytes into a tiny gzip stream
+        // (~32 KiB compressed) and verify decode_tngs_bytes rejects it cleanly via Read::take cap.
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let chunk = vec![0u8; 64 * 1024];
+        let target = MAX_DECOMPRESSED_TNGS_BYTES + 4096;
+        let mut written = 0usize;
+        while written < target {
+            let n = (target - written).min(chunk.len());
+            encoder.write_all(&chunk[..n]).unwrap();
+            written += n;
+        }
+        let compressed = encoder.finish().unwrap();
+        assert!(
+            compressed.len() < 1024 * 1024,
+            "compressed bomb should be small (<1 MiB), got {} bytes",
+            compressed.len()
+        );
+
+        let err = decode_tngs_bytes(&compressed, None).unwrap_err();
+        assert!(
+            err.contains("exceeds maximum allowed size"),
+            "expected decompressed size cap error, got: {err}"
+        );
     }
 }
