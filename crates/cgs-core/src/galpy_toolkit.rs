@@ -39,6 +39,7 @@ const R_SOFT_KPC: f64 = 1.0e-4;
 const MAX_ORBIT_STEPS: usize = 4_000;
 const MIN_ORBIT_STEPS: usize = 50;
 const MAX_STREAM_PARTICLES: usize = 240;
+const MAX_PRESET_ID_LEN: usize = 64;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
@@ -275,7 +276,7 @@ pub struct GalpyPreset {
 pub struct GalpyBridgeStatus {
     pub native_engine: String,
     pub native_available: bool,
-    pub python_executable: Option<String>,
+    pub python_version: Option<String>,
     pub galpy_available: bool,
     pub galpy_version: Option<String>,
     pub gala_available: bool,
@@ -305,8 +306,23 @@ pub struct GalpyToolkitResult {
     pub elapsed_ms: f64,
 }
 
+/// Return whether `preset_id` is a safe bounded ASCII identifier `[A-Za-z0-9_-]`.
+fn is_valid_preset_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_PRESET_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// Validate request inputs and reject NaN/Inf or out-of-range physical parameters.
 pub fn validate_request(req: &GalpyToolkitRequest) -> Result<(), String> {
+    if !is_valid_preset_id(&req.preset_id) {
+        return Err(format!(
+            "preset_id must be 1..={MAX_PRESET_ID_LEN} ASCII characters matching [A-Za-z0-9_-]"
+        ));
+    }
+
     let p = &req.potential;
     let init = &req.initial;
 
@@ -409,6 +425,13 @@ pub fn validate_request(req: &GalpyToolkitRequest) -> Result<(), String> {
             "stream.n_particles must be <= {MAX_STREAM_PARTICLES}"
         ));
     }
+    if req.stream.enabled && (req.stream.n_particles < 2 || !req.stream.n_particles.is_multiple_of(2))
+    {
+        return Err(
+            "stream.n_particles must be an even integer >= 2 when stream generation is enabled"
+                .to_string(),
+        );
+    }
 
     Ok(())
 }
@@ -442,9 +465,9 @@ pub fn potential_value(cfg: &PotentialConfig, x: f64, y: f64, z: f64, t_gyr: f64
         let m = (x * x + yq * yq + zq * zq + R_SOFT_KPC * R_SOFT_KPC).sqrt();
         let u = m / cfg.halo_rs_kpc;
         let phi_h = if u < 1.0e-5 {
-            -G_GALACTIC * m_h / cfg.halo_rs_kpc * (1.0 - 0.5 * u + u * u / 3.0)
+            -G_GALACTIC * m_h / cfg.halo_rs_kpc * (1.0 - 0.5 * u + u * u / 3.0 - 0.25 * u * u * u)
         } else {
-            -G_GALACTIC * m_h / m * (1.0 + u).ln()
+            -G_GALACTIC * m_h / m * u.ln_1p()
         };
         phi += phi_h;
     }
@@ -510,20 +533,13 @@ pub fn acceleration(cfg: &PotentialConfig, x: f64, y: f64, z: f64, t_gyr: f64) -
         let m2 = x * x + y * y * inv_qy2 + z * z * inv_qz2 + R_SOFT_KPC * R_SOFT_KPC;
         let m = m2.sqrt();
         let u = m / cfg.halo_rs_kpc;
-        let dphi_dm_over_m = if u < 1.0e-4 {
-            G_GALACTIC * m_h / (cfg.halo_rs_kpc * cfg.halo_rs_kpc * cfg.halo_rs_kpc)
-                * (0.5 / u.max(1.0e-9) - 2.0 / 3.0)
-                .min(G_GALACTIC * m_h)
-        } else {
-            G_GALACTIC * m_h * ((1.0 + u).ln() - u / (1.0 + u)) / (m * m2)
-        };
-        // Exact non-singular Taylor form for u < 1e-4:
-        // (ln(1+u) - u/(1+u)) / u^3 = 1/2 - 2u/3 + 3u^2/4 ...
+        // Exact Taylor expansion for u < 1e-4 (u >= R_SOFT_KPC / halo_rs_kpc > 0):
+        // (ln(1+u) - u/(1+u)) / u^3 = (1/2 - 2u/3 + 3u^2/4 - 4u^3/5) / u
         let coeff = if u < 1.0e-4 {
             -G_GALACTIC * m_h / (cfg.halo_rs_kpc * cfg.halo_rs_kpc * cfg.halo_rs_kpc)
-                * (0.5 - (2.0 / 3.0) * u + 0.75 * u * u)
+                * ((0.5 - (2.0 / 3.0) * u + 0.75 * u * u - 0.8 * u * u * u) / u)
         } else {
-            -dphi_dm_over_m
+            -G_GALACTIC * m_h * (u.ln_1p() - u / (1.0 + u)) / (m * m2)
         };
         ax += coeff * x;
         ay += coeff * y * inv_qy2;
@@ -1522,9 +1538,20 @@ pub fn builtin_presets() -> Vec<GalpyPreset> {
 pub fn generate_galpy_gala_script(req: &GalpyToolkitRequest) -> String {
     let p = &req.potential;
     let init = &req.initial;
-    let integ = match req.integrator {
-        IntegratorKind::Leapfrog => "leapfrog",
-        IntegratorKind::Rk4 => "rk4_c",
+    let (integ_label, galpy_method) = match req.integrator {
+        IntegratorKind::Leapfrog => ("leapfrog", "leapfrog"),
+        IntegratorKind::Rk4 => ("rk4", "rk4_c"),
+    };
+    let safe_preset: String = req
+        .preset_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(MAX_PRESET_ID_LEN)
+        .collect();
+    let safe_preset = if safe_preset.is_empty() {
+        "custom".to_string()
+    } else {
+        safe_preset
     };
 
     format!(
@@ -1538,6 +1565,7 @@ References:
   - Fardal, M. A., Huang, S., & Weinberg, M. D. (2015), MNRAS, 452, 301
 """
 
+import math
 import numpy as np
 import astropy.units as u
 
@@ -1564,6 +1592,8 @@ X0 = [{x0:.4}, {y0:.4}, {z0:.4}] * u.kpc
 V0 = [{vx0:.4}, {vy0:.4}, {vz0:.4}] * (u.km / u.s)
 T_TOTAL = {t_tot:.4} * u.Gyr
 N_STEPS = {n_steps}
+INTEGRATOR = "{integ_label}"
+STREAM_N_PARTICLES = {stream_n}
 
 
 def run_with_gala():
@@ -1591,18 +1621,30 @@ def run_with_gala():
     ham = gp.Hamiltonian(pot, frame=frame)
     w0 = gd.PhaseSpacePosition(pos=X0, vel=V0)
     dt = (T_TOTAL / N_STEPS).to(u.Myr)
-    integrator = gi.LeapfrogIntegrator if "{integ}" == "leapfrog" else gi.RK5Integrator
+    if INTEGRATOR == "leapfrog":
+        integrator = gi.LeapfrogIntegrator
+        gala_integrator_note = "LeapfrogIntegrator"
+    else:
+        # gala.integrate does not provide a 4th-order RK4 integrator;
+        # substitute RK5Integrator (explicit 5th-order Runge-Kutta) and record it.
+        integrator = gi.RK5Integrator
+        gala_integrator_note = "RK5Integrator (gala substitute for rk4)"
     orbit = ham.integrate_orbit(w0, dt=dt, n_steps=N_STEPS, Integrator=integrator)
+    print(f"[gala] integrator={{gala_integrator_note}}")
     print(f"[gala] r_peri={{orbit.pericenter():.3f}}, r_apo={{orbit.apocenter():.3f}}, e={{orbit.eccentricity():.4f}}")
 
     if {stream_enabled}:
         df = FardalStreamDF(gala_modified=True)
         gen = MockStreamGenerator(df=df, hamiltonian=ham)
+        # Gala releases n_particles per tail at every release_every step;
+        # compute release_every with n_particles=1 to cap total particles at STREAM_N_PARTICLES.
+        n_pairs = max(1, STREAM_N_PARTICLES // 2)
+        release_every = max(1, math.ceil((N_STEPS + 1) / n_pairs))
         stream, _ = gen.run(
             w0, {prog_m:.4e} * u.Msun,
-            dt=dt, n_steps=N_STEPS, n_particles={stream_n},
+            dt=dt, n_steps=N_STEPS, release_every=release_every, n_particles=1,
         )
-        print(f"[gala] Generated mock tidal stream with {{len(stream.x)}} particles")
+        print(f"[gala] Generated mock tidal stream with {{len(stream.x)}} particles (target <= {{STREAM_N_PARTICLES}})")
 
 
 def run_with_galpy():
@@ -1610,20 +1652,43 @@ def run_with_galpy():
     from galpy.orbit import Orbit
     from galpy.potential import HernquistPotential, MiyamotoNagaiPotential, NFWPotential
 
-    pot = [
-        HernquistPotential(amp=2.0 * BULGE_MASS, a=BULGE_A),
-        MiyamotoNagaiPotential(amp=DISK_MASS, a=DISK_A, b=DISK_B),
+    bulge_pot = HernquistPotential(amp=2.0 * BULGE_MASS, a=BULGE_A)
+    disk_pot = MiyamotoNagaiPotential(amp=DISK_MASS, a=DISK_A, b=DISK_B)
+    axi_pot = [
+        bulge_pot,
+        disk_pot,
         NFWPotential(amp=HALO_MASS, a=HALO_RS),
     ]
+
+    is_triaxial = abs(HALO_QY - 1.0) > 1e-6 or abs(HALO_QZ - 1.0) > 1e-6
+    if is_triaxial:
+        from galpy.potential import TriaxialNFWPotential
+        halo_pot = TriaxialNFWPotential(amp=HALO_MASS, a=HALO_RS, b=HALO_QY, c=HALO_QZ)
+    else:
+        halo_pot = NFWPotential(amp=HALO_MASS, a=HALO_RS)
+
+    pot = [bulge_pot, disk_pot, halo_pot]
+    if INCLUDE_BAR:
+        from galpy.potential import SoftenedNeedleBarPotential
+        pot.append(
+            SoftenedNeedleBarPotential(
+                amp=BAR_MASS, a=BAR_A, b=BAR_B, c=BAR_C,
+                omegab=BAR_OMEGA, pa=BAR_ANGLE_DEG * u.deg,
+            )
+        )
+
     R0 = np.hypot(X0[0].value, X0[1].value) * u.kpc
     phi0 = np.arctan2(X0[1].value, X0[0].value) * u.rad
     vR0 = (X0[0].value * V0[0].value + X0[1].value * V0[1].value) / max(R0.value, 1e-6) * (u.km / u.s)
     vT0 = (X0[0].value * V0[1].value - X0[1].value * V0[0].value) / max(R0.value, 1e-6) * (u.km / u.s)
     o = Orbit([R0, vR0, vT0, X0[2], V0[2], phi0])
     ts = np.linspace(0.0, T_TOTAL.value, N_STEPS + 1) * u.Gyr
-    o.integrate(ts, pot, method="{integ}")
+    o.integrate(ts, pot, method="{galpy_method}")
 
-    aAS = actionAngleStaeckel(pot=pot, delta=0.45)
+    # Staeckel fudge requires an axisymmetric potential; evaluate actions in axi_pot.
+    if INCLUDE_BAR or is_triaxial:
+        print("[galpy] Note: orbit integrated in full non-axisymmetric potential; Staeckel actions evaluated in axisymmetric baseline.")
+    aAS = actionAngleStaeckel(pot=axi_pot, delta=0.45)
     jr, lz, jz = aAS(o)
     print(f"[galpy] J_R={{jr[0]:.2f}}, L_z={{lz[0]:.2f}}, J_z={{jz[0]:.2f}}")
 
@@ -1638,7 +1703,7 @@ if __name__ == "__main__":
     except ImportError:
         print("galpy not installed; install via: pip install galpy gala astropy")
 "#,
-        preset = req.preset_id,
+        preset = safe_preset,
         bulge_m = p.bulge_mass_1e10 * 1.0e10,
         bulge_a = p.bulge_a_kpc,
         disk_m = p.disk_mass_1e10 * 1.0e10,
@@ -1663,7 +1728,8 @@ if __name__ == "__main__":
         vz0 = init.vz_kms,
         t_tot = req.t_total_gyr,
         n_steps = req.n_steps,
-        integ = integ,
+        integ_label = integ_label,
+        galpy_method = galpy_method,
         stream_enabled = if req.stream.enabled { "True" } else { "False" },
         prog_m = req.stream.progenitor_mass_msun,
         stream_n = req.stream.n_particles,
@@ -1720,7 +1786,7 @@ pub fn canonical_bibtex() -> String {
 
 #[derive(Debug, Deserialize)]
 struct PyProbePayload {
-    python: Option<String>,
+    python_version: Option<String>,
     galpy: Option<String>,
     gala: Option<String>,
     astropy: Option<String>,
@@ -1730,7 +1796,7 @@ fn fallback_bridge_status() -> GalpyBridgeStatus {
     GalpyBridgeStatus {
         native_engine: "cgs-core::galpy_toolkit (Rust)".to_string(),
         native_available: true,
-        python_executable: None,
+        python_version: None,
         galpy_available: false,
         galpy_version: None,
         gala_available: false,
@@ -1795,7 +1861,7 @@ pub fn detect_local_galpy_bridge() -> GalpyBridgeStatus {
         }
     }
 
-    const PROBE_CODE: &str = r#"import importlib.metadata as md, importlib.util as iu, json, sys
+    const PROBE_CODE: &str = r#"import importlib.metadata as md, importlib.util as iu, json, platform
 def pkg_ver(name):
     if iu.find_spec(name) is None:
         return None
@@ -1803,7 +1869,7 @@ def pkg_ver(name):
         return md.version(name)
     except Exception:
         return "installed"
-print(json.dumps({"python": sys.executable, "galpy": pkg_ver("galpy"), "gala": pkg_ver("gala"), "astropy": pkg_ver("astropy")}))"#;
+print(json.dumps({"python_version": platform.python_version(), "galpy": pkg_ver("galpy"), "gala": pkg_ver("gala"), "astropy": pkg_ver("astropy")}))"#;
 
     let status = run_probe_with_timeout("python3", &["-I", "-c", PROBE_CODE], PROBE_TIMEOUT)
         .and_then(|bytes| serde_json::from_slice::<PyProbePayload>(&bytes).ok())
@@ -1814,7 +1880,7 @@ print(json.dumps({"python": sys.executable, "galpy": pkg_ver("galpy"), "gala": p
             GalpyBridgeStatus {
                 native_engine: "cgs-core::galpy_toolkit (Rust)".to_string(),
                 native_available: true,
-                python_executable: p.python,
+                python_version: p.python_version,
                 galpy_available,
                 galpy_version: p.galpy,
                 gala_available,
@@ -2117,5 +2183,130 @@ mod tests {
         );
         assert!(out.is_none());
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn nfw_inner_acceleration_is_continuous_and_matches_finite_difference() {
+        let cfg = PotentialConfig {
+            bulge_mass_1e10: 0.0,
+            disk_mass_1e10: 0.0,
+            halo_mass_1e10: 44.14,
+            halo_rs_kpc: 16.0,
+            halo_qy: 0.9,
+            halo_qz: 0.85,
+            include_bar: false,
+            ..PotentialConfig::default()
+        };
+
+        // Test strictly inside u < 1e-4 (u ~ 5e-5 -> x ~ 8e-4 kpc)
+        let (x, y, z) = (6.0e-4, -3.0e-4, 2.0e-4);
+        let a_inner = acceleration(&cfg, x, y, z, 0.0);
+        let h = 1.0e-6;
+        let fd_x = -(potential_value(&cfg, x + h, y, z, 0.0)
+            - potential_value(&cfg, x - h, y, z, 0.0))
+            / (2.0 * h);
+        let fd_y = -(potential_value(&cfg, x, y + h, z, 0.0)
+            - potential_value(&cfg, x, y - h, z, 0.0))
+            / (2.0 * h);
+        let fd_z = -(potential_value(&cfg, x, y, z + h, 0.0)
+            - potential_value(&cfg, x, y, z - h, 0.0))
+            / (2.0 * h);
+        for (axis, (an, fd)) in [(a_inner[0], fd_x), (a_inner[1], fd_y), (a_inner[2], fd_z)]
+            .iter()
+            .enumerate()
+        {
+            let rel = (an - fd).abs() / fd.abs().max(1.0);
+            assert!(
+                rel < 1.0e-4,
+                "Inner NFW axis {axis} mismatch: analytic={an}, fd={fd}, rel={rel}"
+            );
+        }
+
+        // Verify continuity across the u = 1e-4 boundary (m = 1.6e-3 kpc for r_s = 16 kpc)
+        let x_below = (0.9999e-4 * cfg.halo_rs_kpc).hypot(0.0);
+        let x_above = (1.0001e-4 * cfg.halo_rs_kpc).hypot(0.0);
+        let a_below = acceleration(&cfg, x_below, 0.0, 0.0, 0.0)[0];
+        let a_above = acceleration(&cfg, x_above, 0.0, 0.0, 0.0)[0];
+        let jump = (a_above - a_below).abs() / a_above.abs().max(1.0);
+        assert!(
+            jump < 1.0e-3,
+            "NFW acceleration discontinuous at u=1e-4: a_below={a_below}, a_above={a_above}, jump={jump}"
+        );
+    }
+
+    #[test]
+    fn validation_rejects_invalid_preset_id_and_odd_stream_particles() {
+        for bad_preset in [
+            "",
+            "bad\"\"\"\nimport os",
+            "preset with spaces",
+            "a/b",
+            &"a".repeat(MAX_PRESET_ID_LEN + 1),
+        ] {
+            let req = GalpyToolkitRequest {
+                preset_id: bad_preset.to_string(),
+                ..Default::default()
+            };
+            assert!(
+                validate_request(&req).is_err(),
+                "Expected preset_id '{bad_preset}' to be rejected"
+            );
+        }
+
+        for bad_n in [0usize, 1, 3, 21] {
+            let mut req = GalpyToolkitRequest::default();
+            req.stream.enabled = true;
+            req.stream.n_particles = bad_n;
+            assert!(
+                validate_request(&req).is_err(),
+                "Expected enabled stream with n_particles={bad_n} to be rejected"
+            );
+        }
+
+        // Disabled stream should not fail on n_particles=0
+        let mut disabled = GalpyToolkitRequest::default();
+        disabled.stream.enabled = false;
+        disabled.stream.n_particles = 0;
+        assert!(validate_request(&disabled).is_ok());
+    }
+
+    #[test]
+    fn exported_script_sanitizes_preset_caps_gala_stream_and_preserves_galpy_non_axisymmetry() {
+        let req = GalpyToolkitRequest {
+            preset_id: "pal5_bar\"\"\"\nimport os\n\"\"\"".to_string(),
+            potential: PotentialConfig {
+                halo_qy: 0.9,
+                halo_qz: 0.85,
+                include_bar: true,
+                ..PotentialConfig::default()
+            },
+            integrator: IntegratorKind::Rk4,
+            n_steps: 1500,
+            stream: StreamSprayConfig {
+                enabled: true,
+                progenitor_mass_msun: 2.0e4,
+                n_particles: 140,
+                seed: 42,
+            },
+            ..Default::default()
+        };
+        let script = generate_galpy_gala_script(&req);
+        assert!(!script.contains("import os"));
+        assert!(script.contains("release_every=release_every, n_particles=1"));
+        assert!(script.contains("TriaxialNFWPotential"));
+        assert!(script.contains("SoftenedNeedleBarPotential"));
+        assert!(script.contains("actionAngleStaeckel(pot=axi_pot"));
+        assert!(script.contains("RK5Integrator (gala substitute for rk4)"));
+    }
+
+    #[test]
+    fn bridge_status_omits_raw_host_python_path() {
+        let status = detect_local_galpy_bridge();
+        let json = serde_json::to_value(&status).unwrap();
+        assert!(json.get("python_executable").is_none());
+        if let Some(ver) = status.python_version {
+            assert!(!ver.contains('/'));
+            assert!(!ver.contains('\\'));
+        }
     }
 }

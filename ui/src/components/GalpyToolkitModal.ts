@@ -118,7 +118,7 @@ export interface GalpyPreset {
 export interface GalpyBridgeStatus {
   native_engine: string;
   native_available: boolean;
-  python_executable: string | null;
+  python_version: string | null;
   galpy_available: boolean;
   galpy_version: string | null;
   gala_available: boolean;
@@ -701,8 +701,8 @@ export class GalpyToolkitModal {
                   <input id="galpy-prog-mass" class="galpy-tk-input" type="number" step="5000" min="100" max="100000000000" />
                 </div>
                 <div class="galpy-tk-field">
-                  <label class="galpy-tk-label" for="galpy-stream-n">Particles</label>
-                  <input id="galpy-stream-n" class="galpy-tk-input" type="number" step="20" min="20" max="240" />
+                  <label class="galpy-tk-label" for="galpy-stream-n">Particles (even)</label>
+                  <input id="galpy-stream-n" class="galpy-tk-input" type="number" step="2" min="2" max="240" />
                 </div>
               </div>
             </div>

@@ -30,7 +30,8 @@ describe('GalpyToolkitModal configuration, registration, and UI invariants', () 
     assert.ok(req.n_steps >= 50 && req.n_steps <= 4000);
     assert.ok(req.potential.disk_mass_1e10 > 0);
     assert.ok(req.potential.halo_mass_1e10 > 0);
-    assert.ok(req.stream.n_particles <= 240);
+    assert.ok(req.stream.n_particles >= 2 && req.stream.n_particles <= 240);
+    assert.equal(req.stream.n_particles % 2, 0);
   });
 
   it('formats finite and non-finite KPI values safely', () => {
@@ -58,6 +59,8 @@ describe('GalpyToolkitModal configuration, registration, and UI invariants', () 
     assert.match(modalSrc, /runRequestGen/);
     assert.match(modalSrc, /statusRequestGen/);
     assert.match(modalSrc, /abortPendingRequests\(\)/);
+    assert.ok(!modalSrc.includes('python_executable'), 'Must not reference raw python_executable path');
+    assert.match(modalSrc, /python_version:/);
   });
 
   it('is registered in toolkitRegistry, LabsHubModal, and main.ts with pop-out parity', () => {

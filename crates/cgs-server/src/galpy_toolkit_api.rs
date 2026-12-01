@@ -118,22 +118,30 @@ mod tests {
             .contains("LongMuraliBarPotential"));
         assert!(val["bibtex"].as_str().unwrap().contains("Bovy2015galpy"));
 
-        // 2. Invalid out-of-bounds parameter should return 400 BAD_REQUEST
-        let bad_req = Request::builder()
-            .method("POST")
-            .uri("/api/toolkits/galpy-gala/run")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                serde_json::json!({
-                    "t_total_gyr": 999.0
-                })
-                .to_string(),
-            ))
-            .unwrap();
-        let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
-        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        // 2. Invalid out-of-bounds, odd stream particle count, and unsafe preset_id should return 400 BAD_REQUEST
+        for invalid_body in [
+            serde_json::json!({ "t_total_gyr": 999.0 }),
+            serde_json::json!({ "preset_id": "bad\"\"\"\nimport os" }),
+            serde_json::json!({
+                "stream": {
+                    "enabled": true,
+                    "progenitor_mass_msun": 20000.0,
+                    "n_particles": 21,
+                    "seed": 42
+                }
+            }),
+        ] {
+            let bad_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkits/galpy-gala/run")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(invalid_body.to_string()))
+                .unwrap();
+            let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+            assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        }
 
-        // 3. GET /api/toolkits/galpy-gala/status returns native + optional bridge status
+        // 3. GET /api/toolkits/galpy-gala/status returns native + optional bridge status without raw host paths
         let status_req = Request::builder()
             .method("GET")
             .uri("/api/toolkits/galpy-gala/status")
@@ -144,6 +152,7 @@ mod tests {
         let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
         let status_val: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
         assert_eq!(status_val["native_available"], true);
+        assert!(status_val.get("python_executable").is_none());
         assert!(status_val["install_command"]
             .as_str()
             .unwrap()
