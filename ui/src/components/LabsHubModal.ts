@@ -53,6 +53,7 @@ export type LabHubActionKey =
   | 'onOpenLyaMcrt'
   | 'onOpenMultiSimCompare'
   | 'onOpenTridentYtToolkit'
+  | 'onOpenSwiftToolkit'
   | 'onOpenHalotoolsToolkit'
   | 'onOpenGalpyToolkit'
   | 'onOpenScalingExplorer'
@@ -310,6 +311,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['yt', 'trident', 'salsa', 'turk', 'hummels', 'boyd', 'light ray', 'tng', 'fire', 'eagle', 'simba', 'enzo', 'ramses', 'swift'],
+  },
+  {
+    id: 'swift',
+    actionKey: 'onOpenSwiftToolkit',
+    title: 'SWIFT / swiftsimio SPH Studio',
+    description: 'EAGLE-XL, COLIBRE, and FLAMINGO baryon fractions, GSMF, SFRD(z), and phase diagrams.',
+    category: 'cosmology-exoplanets',
+    icon: 'compare',
+    keywords: ['swift', 'swiftsimio', 'velociraptor', 'soap', 'eagle-xl', 'colibre', 'flamingo', 'sph', 'sphenix', 'baryon fraction', 'gsmf', 'sfrd'],
   },
   {
     id: 'galpy-gala',
