@@ -29,6 +29,8 @@ import { SpectraPane } from './components/SpectraPane';
 import type { ExplainerCaseId } from './components/SpectrumExplainerModal';
 import { SplitPane } from './components/SplitPane';
 import { StatusBar } from './components/StatusBar';
+import { BackgroundActivityDrawer } from './components/BackgroundActivityDrawer';
+import { activityStore } from './state/activityStore';
 import { StudioWorkspace } from './components/StudioWorkspace';
 import { installUnifiedTooltip } from './lib/unifiedTooltip';
 import { TopHeader } from './components/TopHeader';
@@ -1197,7 +1199,11 @@ function bootstrap(): void {
   viewport.el.appendChild(explorerHud.el);
 
   const split = new SplitPane(viewport.el, spectra.el, handleResize);
+  activityStore.setApiBase(API_BASE);
   const statusBar = new StatusBar();
+  const bgActivityDrawer = new BackgroundActivityDrawer(activityStore);
+  bgActivityDrawer.attachTrigger(statusBar.getActivityTriggerEl());
+  root.appendChild(bgActivityDrawer.el);
   mountIconSprite();
   const lazyModalBase = {
     modalManager,

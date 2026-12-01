@@ -1,0 +1,672 @@
+import {
+  activityStore,
+  formatBytes,
+  formatDurationMs,
+  formatTimestamp,
+  type ActivitySnapshot,
+  type ActivityStore,
+} from '../state/activityStore';
+import { uisfx } from '../utils/uisfx';
+
+export const BACKGROUND_ACTIVITY_DRAWER_ID = 'cgs-bg-activity-drawer';
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+let drawerStylesInjected = false;
+function ensureDrawerStyles(): void {
+  if (drawerStylesInjected || typeof document === 'undefined') return;
+  drawerStylesInjected = true;
+  if (document.getElementById('cgs-bg-activity-drawer-styles')) return;
+  const style = document.createElement('style');
+  style.id = 'cgs-bg-activity-drawer-styles';
+  style.textContent = `
+    .bg-activity-drawer {
+      position: fixed;
+      right: 12px;
+      bottom: 34px;
+      width: min(448px, calc(100vw - 24px));
+      max-height: min(70vh, 580px);
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-surface-solid);
+      color: var(--text-primary);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      box-shadow: var(--shadow-float);
+      z-index: 64;
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      overflow: hidden;
+    }
+
+    .bg-activity-drawer[hidden] {
+      display: none;
+    }
+
+    .bg-act-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border-hairline);
+      background: var(--bg-surface-2);
+      flex-shrink: 0;
+    }
+
+    .bg-act-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .bg-act-title {
+      margin: 0;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+      letter-spacing: 0.01em;
+    }
+
+    .bg-act-live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 500;
+      border: 1px solid var(--border-hairline);
+      color: var(--text-secondary);
+      background: var(--bg-surface-solid);
+    }
+
+    .bg-act-live-pill.online {
+      border-color: var(--accent-border);
+      color: var(--accent-text);
+      background: var(--accent-soft);
+    }
+
+    .bg-act-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .bg-act-btn {
+      min-width: 28px;
+      min-height: 28px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-surface-solid);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .bg-act-btn:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+    }
+
+    .bg-act-btn:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 2px;
+    }
+
+    .bg-act-body {
+      overflow-y: auto;
+      padding: 10px 12px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .bg-act-section {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .bg-act-section:last-child {
+      padding-bottom: 0;
+      border-bottom: none;
+    }
+
+    .bg-act-section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .bg-act-section-title {
+      margin: 0;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-secondary);
+    }
+
+    .bg-act-meta {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+
+    .bg-act-kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 6px;
+    }
+
+    .bg-act-kpi {
+      padding: 7px 8px;
+      border-radius: 7px;
+      background: var(--bg-surface-2);
+      border: 1px solid var(--border-hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .bg-act-kpi-label {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .bg-act-kpi-val {
+      font-size: 12.5px;
+      font-weight: 600;
+      font-family: var(--font-mono);
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .bg-act-bar-row {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .bg-act-bar-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    .bg-act-bar-track {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--bg-surface-2);
+      border: 1px solid var(--border-hairline);
+      overflow: hidden;
+    }
+
+    .bg-act-bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--gold);
+      transition: width 180ms ease;
+    }
+
+    .bg-act-bar-fill.ok {
+      background: var(--emerald);
+    }
+
+    .bg-act-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .bg-act-row {
+      padding: 7px 8px;
+      border-radius: 7px;
+      background: var(--bg-surface-2);
+      border: 1px solid var(--border-hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .bg-act-row-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .bg-act-row-name {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+
+    .bg-act-row-sub {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+
+    .bg-act-status {
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 2px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--border-hairline);
+      color: var(--text-secondary);
+      background: var(--bg-surface-solid);
+      flex-shrink: 0;
+    }
+
+    .bg-act-status.active {
+      border-color: var(--accent-border);
+      color: var(--accent-text);
+      background: var(--accent-soft);
+    }
+
+    .bg-act-status.ok {
+      color: var(--emerald);
+    }
+
+    .bg-act-empty {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      padding: 4px 0;
+    }
+
+    .bg-act-timing-table {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .bg-act-timing-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 40px 58px 62px;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 6px;
+      border-radius: 5px;
+      background: var(--bg-surface-2);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+
+    .bg-act-timing-ep {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--text-primary);
+    }
+
+    .bg-act-timing-right {
+      text-align: right;
+    }
+
+    .bg-act-timing-err {
+      color: var(--accent-text);
+      font-weight: 600;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+export class BackgroundActivityDrawer {
+  readonly el: HTMLElement;
+  private readonly store: ActivityStore;
+  private readonly unsubscribe: () => void;
+  private bodyEl!: HTMLElement;
+  private statusPillEl!: HTMLElement;
+  private updatedEl!: HTMLElement;
+  private triggerEl: HTMLElement | null = null;
+
+  constructor(storeInstance: ActivityStore = activityStore) {
+    ensureDrawerStyles();
+    this.store = storeInstance;
+    this.el = document.createElement('section');
+    this.el.id = BACKGROUND_ACTIVITY_DRAWER_ID;
+    this.el.className = 'bg-activity-drawer';
+    this.el.setAttribute('role', 'region');
+    this.el.setAttribute('aria-label', 'Background Activity');
+    this.el.hidden = true;
+
+    this.renderShell();
+    this.sync(this.store.get());
+    this.unsubscribe = this.store.subscribe((snapshot) => this.sync(snapshot));
+
+    document.addEventListener('keydown', this.handleKeydown);
+    document.addEventListener('pointerdown', this.handleOutsidePointer);
+  }
+
+  attachTrigger(el: HTMLElement | null): void {
+    this.triggerEl = el;
+  }
+
+  private renderShell(): void {
+    this.el.innerHTML = `
+      <header class="bg-act-header">
+        <div class="bg-act-title-wrap">
+          <h2 class="bg-act-title">Background Activity</h2>
+          <span class="bg-act-live-pill" data-slot="live-pill">Idle</span>
+        </div>
+        <div class="bg-act-header-actions">
+          <span class="bg-act-meta" data-slot="updated">--:--:--</span>
+          <button type="button" class="bg-act-btn" data-action="refresh" title="Refresh now">Refresh</button>
+          <button type="button" class="bg-act-btn" data-action="close" aria-label="Close Background Activity">Close</button>
+        </div>
+      </header>
+      <div class="bg-act-body" data-slot="body"></div>
+    `;
+
+    this.statusPillEl = this.el.querySelector('[data-slot="live-pill"]')!;
+    this.updatedEl = this.el.querySelector('[data-slot="updated"]')!;
+    this.bodyEl = this.el.querySelector('[data-slot="body"]')!;
+
+    this.el.querySelector('[data-action="refresh"]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.store.pollNow();
+    });
+
+    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      this.store.close();
+      this.triggerEl?.focus();
+    });
+
+    this.bodyEl.addEventListener('click', (event) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('[data-action="clear-timings"]')) {
+        uisfx.play('click');
+        this.store.clearApiTimings();
+      }
+    });
+  }
+
+  private handleKeydown = (event: KeyboardEvent): void => {
+    if (event.key !== 'Escape') return;
+    if (!this.store.get().isOpen) return;
+    event.preventDefault();
+    this.store.close();
+    this.triggerEl?.focus();
+  };
+
+  private handleOutsidePointer = (event: PointerEvent): void => {
+    if (!this.store.get().isOpen) return;
+    const target = event.target as Node | null;
+    if (!target) return;
+    if (this.el.contains(target)) return;
+    if (this.triggerEl && this.triggerEl.contains(target)) return;
+    this.store.close();
+  };
+
+  private sync(snap: ActivitySnapshot): void {
+    this.el.hidden = !snap.isOpen;
+    if (!snap.isOpen) return;
+
+    this.statusPillEl.classList.toggle('online', snap.online);
+    this.statusPillEl.textContent = snap.online
+      ? snap.totalActiveCount > 0
+        ? `${snap.totalActiveCount} Active`
+        : 'Live'
+      : 'Offline';
+
+    this.updatedEl.textContent =
+      snap.lastUpdatedMs !== null ? formatTimestamp(snap.lastUpdatedMs) : '--:--:--';
+
+    const t = snap.telemetry;
+    const ramPct =
+      t.ramTotalMb > 0
+        ? Math.max(0, Math.min(100, Math.round((t.ramUsedMb / t.ramTotalMb) * 100)))
+        : 0;
+    const rssDisplay = t.rssMb > 0 ? `${Math.round(t.rssMb)} MB` : `${t.ramUsedMb} MB`;
+    const ramLabel =
+      t.ramTotalMb > 0
+        ? `${t.ramUsedMb} / ${t.ramTotalMb} MB (${ramPct}%)`
+        : rssDisplay;
+
+    const lodRate = t.lodHitRatePct;
+    const lodRateLabel = lodRate !== null ? `${lodRate.toFixed(1)}%` : '--';
+    const lodBarPct = lodRate !== null ? Math.max(0, Math.min(100, Math.round(lodRate))) : 0;
+
+    const objRateLabel = t.objectHitRatePct !== null ? `${t.objectHitRatePct.toFixed(1)}%` : '--';
+    const diskRateLabel = t.diskHitRatePct !== null ? `${t.diskHitRatePct.toFixed(1)}%` : '--';
+
+    const archivesHtml =
+      snap.archiveDownloads.length === 0
+        ? '<div class="bg-act-empty">No active SALSA archive downloads</div>'
+        : `<div class="bg-act-list">${snap.archiveDownloads
+            .slice(0, 5)
+            .map((job) => {
+              const isActive = job.status === 'pending' || job.status === 'downloading';
+              const pct = job.progressPct ?? (isActive ? 15 : 0);
+              const bytesText =
+                job.totalBytes !== null
+                  ? `${formatBytes(job.bytesDownloaded)} / ${formatBytes(job.totalBytes)}`
+                  : formatBytes(job.bytesDownloaded);
+              const statusCls = isActive
+                ? 'bg-act-status active'
+                : job.status === 'completed'
+                  ? 'bg-act-status ok'
+                  : 'bg-act-status';
+              return `
+                <div class="bg-act-row">
+                  <div class="bg-act-row-top">
+                    <span class="bg-act-row-name" title="${escapeHtml(job.filename)}">${escapeHtml(job.filename)}</span>
+                    <span class="${statusCls}">${escapeHtml(job.status)}</span>
+                  </div>
+                  <div class="bg-act-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
+                    <div class="bg-act-bar-fill ${job.status === 'completed' ? 'ok' : ''}" style="width:${pct}%"></div>
+                  </div>
+                  <div class="bg-act-row-sub">
+                    <span>${escapeHtml(job.sim)} snap ${job.snapshot}</span>
+                    <span>${escapeHtml(bytesText)}</span>
+                    <span>${formatTimestamp(job.updatedAtMs)}</span>
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}</div>`;
+
+    const tasksHtml =
+      snap.agentTasks.length === 0
+        ? '<div class="bg-act-empty">No active tasks or automations</div>'
+        : `<div class="bg-act-list">${snap.agentTasks
+            .slice(0, 5)
+            .map((task) => {
+              const isActive =
+                task.status === 'running' || task.status === 'queued' || task.status === 'pending';
+              const statusCls = isActive
+                ? 'bg-act-status active'
+                : task.status === 'completed'
+                  ? 'bg-act-status ok'
+                  : 'bg-act-status';
+              const tag = task.automationId
+                ? `Automation`
+                : task.skillId
+                  ? `Skill: ${task.skillId}`
+                  : 'Task';
+              return `
+                <div class="bg-act-row">
+                  <div class="bg-act-row-top">
+                    <span class="bg-act-row-name" title="${escapeHtml(task.title)}">${escapeHtml(task.title)}</span>
+                    <span class="${statusCls}">${escapeHtml(task.status)}</span>
+                  </div>
+                  <div class="bg-act-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${task.progress}">
+                    <div class="bg-act-bar-fill ${task.status === 'completed' ? 'ok' : ''}" style="width:${task.progress}%"></div>
+                  </div>
+                  <div class="bg-act-row-sub">
+                    <span>${escapeHtml(tag)}</span>
+                    <span>${task.progress}%</span>
+                    <span>${formatTimestamp(task.updatedAtMs)}</span>
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}</div>`;
+
+    const timingsHtml =
+      snap.apiTimings.length === 0
+        ? '<div class="bg-act-empty">No API timings recorded yet</div>'
+        : `<div class="bg-act-timing-table">${snap.apiTimings
+            .slice(0, 8)
+            .map((entry) => {
+              const statusText = entry.status !== null ? String(entry.status) : 'ERR';
+              const statusCls = entry.ok ? 'bg-act-timing-right' : 'bg-act-timing-right bg-act-timing-err';
+              return `
+                <div class="bg-act-timing-row">
+                  <span class="bg-act-timing-ep" title="${escapeHtml(entry.endpoint)}">${escapeHtml(entry.endpoint)}</span>
+                  <span class="${statusCls}">${escapeHtml(statusText)}</span>
+                  <span class="bg-act-timing-right">${escapeHtml(formatDurationMs(entry.durationMs))}</span>
+                  <span class="bg-act-timing-right">${formatTimestamp(entry.timestampMs)}</span>
+                </div>
+              `;
+            })
+            .join('')}</div>`;
+
+    this.bodyEl.innerHTML = `
+      <section class="bg-act-section">
+        <div class="bg-act-section-head">
+          <h3 class="bg-act-section-title">Server Resources</h3>
+          <span class="bg-act-meta">${escapeHtml(t.engineMode)}</span>
+        </div>
+        <div class="bg-act-kpi-grid">
+          <div class="bg-act-kpi">
+            <span class="bg-act-kpi-label">Process RSS</span>
+            <span class="bg-act-kpi-val">${escapeHtml(rssDisplay)}</span>
+          </div>
+          <div class="bg-act-kpi">
+            <span class="bg-act-kpi-label">CPU Cores</span>
+            <span class="bg-act-kpi-val">${t.cpuCores > 0 ? String(t.cpuCores) : '--'}</span>
+          </div>
+          <div class="bg-act-kpi">
+            <span class="bg-act-kpi-label">Disk Cache</span>
+            <span class="bg-act-kpi-val">${t.cacheMb.toFixed(1)} MB</span>
+          </div>
+        </div>
+        <div class="bg-act-bar-row">
+          <div class="bg-act-bar-head">
+            <span>Server RAM</span>
+            <span class="bg-act-meta">${escapeHtml(ramLabel)}</span>
+          </div>
+          <div class="bg-act-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${ramPct}">
+            <div class="bg-act-bar-fill" style="width:${ramPct}%"></div>
+          </div>
+        </div>
+        <div class="bg-act-kpi-grid">
+          <div class="bg-act-kpi">
+            <span class="bg-act-kpi-label">Raycast</span>
+            <span class="bg-act-kpi-val">${escapeHtml(formatDurationMs(t.lastRaycastMs))}</span>
+          </div>
+          <div class="bg-act-kpi">
+            <span class="bg-act-kpi-label">Voigt Fit</span>
+            <span class="bg-act-kpi-val">${escapeHtml(formatDurationMs(t.lastVoigtMs))}</span>
+          </div>
+          <div class="bg-act-kpi">
+            <span class="bg-act-kpi-label">Voxelize</span>
+            <span class="bg-act-kpi-val">${escapeHtml(formatDurationMs(t.lastVoxelizeMs))}</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="bg-act-section">
+        <div class="bg-act-section-head">
+          <h3 class="bg-act-section-title">Volume LOD Streaming (L0-L4)</h3>
+          <span class="bg-act-meta">${t.localVizEntries} tiles (${escapeHtml(formatBytes(t.localVizBytes))})</span>
+        </div>
+        <div class="bg-act-bar-row">
+          <div class="bg-act-bar-head">
+            <span>LOD Cache Hit Rate</span>
+            <span class="bg-act-meta">${escapeHtml(lodRateLabel)} (${t.localVizHits} hit / ${t.localVizMisses} miss)</span>
+          </div>
+          <div class="bg-act-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${lodBarPct}">
+            <div class="bg-act-bar-fill ok" style="width:${lodBarPct}%"></div>
+          </div>
+        </div>
+        <div class="bg-act-kpi-grid">
+          <div class="bg-act-kpi">
+            <span class="bg-act-kpi-label">Object Hit</span>
+            <span class="bg-act-kpi-val">${escapeHtml(objRateLabel)}</span>
+          </div>
+          <div class="bg-act-kpi">
+            <span class="bg-act-kpi-label">Disk Hit</span>
+            <span class="bg-act-kpi-val">${escapeHtml(diskRateLabel)}</span>
+          </div>
+          <div class="bg-act-kpi">
+            <span class="bg-act-kpi-label">Evictions</span>
+            <span class="bg-act-kpi-val">${t.localVizEvictions + t.objectCacheEvictions}</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="bg-act-section">
+        <div class="bg-act-section-head">
+          <h3 class="bg-act-section-title">SALSA Archive Downloads</h3>
+          <span class="bg-act-meta">${snap.activeArchiveCount} active</span>
+        </div>
+        ${archivesHtml}
+      </section>
+
+      <section class="bg-act-section">
+        <div class="bg-act-section-head">
+          <h3 class="bg-act-section-title">Tasks &amp; Automations</h3>
+          <span class="bg-act-meta">${snap.activeTaskCount} active</span>
+        </div>
+        ${tasksHtml}
+      </section>
+
+      <section class="bg-act-section">
+        <div class="bg-act-section-head">
+          <h3 class="bg-act-section-title">Recent API Timings</h3>
+          <button type="button" class="bg-act-btn" data-action="clear-timings">Clear</button>
+        </div>
+        ${timingsHtml}
+      </section>
+    `;
+  }
+
+  dispose(): void {
+    this.unsubscribe();
+    document.removeEventListener('keydown', this.handleKeydown);
+    document.removeEventListener('pointerdown', this.handleOutsidePointer);
+    this.el.remove();
+  }
+}

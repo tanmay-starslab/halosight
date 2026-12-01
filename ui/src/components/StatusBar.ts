@@ -1,6 +1,8 @@
 import { store } from '../state/store';
+import { activityStore, type ActivitySnapshot } from '../state/activityStore';
 import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { BACKGROUND_ACTIVITY_DRAWER_ID } from './BackgroundActivityDrawer';
 import { GITHUB_REPO_URL } from './TopHeader';
 
 function escapeHtml(raw: string): string {
@@ -58,9 +60,61 @@ function ensureStatusBarStyles(): void {
       flex-shrink: 1;
       min-width: 0;
     }
+    .status-bar .sb-activity-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 24px;
+      min-width: 24px;
+      padding: 0 7px;
+      border-radius: 5px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .status-bar .sb-activity-btn:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+    .status-bar .sb-activity-btn[aria-expanded='true'] {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent-text);
+    }
+    .status-bar .sb-activity-btn:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 2px;
+    }
+    .status-bar .sb-activity-led {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      flex-shrink: 0;
+    }
+    .status-bar .sb-activity-led.live {
+      background: var(--emerald);
+    }
+    .status-bar .sb-activity-led.busy {
+      background: var(--gold);
+    }
+    .status-bar .sb-activity-count {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 0 4px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      border: 1px solid var(--accent-border);
+    }
     @media (max-width: 1120px) {
       .status-bar,
-      .status-bar .status-link-btn {
+      .status-bar .status-link-btn,
+      .status-bar .sb-activity-btn {
         font-size: 11px;
       }
     }
@@ -73,6 +127,9 @@ export class StatusBar {
   private dotEl!: HTMLElement;
   private snapshotEl!: HTMLElement;
   private engineEl!: HTMLElement;
+  private activityBtnEl!: HTMLButtonElement;
+  private activityLedEl!: HTMLElement;
+  private activityCountEl!: HTMLElement;
   private remoteHost: string | null = null;
 
   constructor() {
@@ -81,7 +138,13 @@ export class StatusBar {
     this.el.className = 'status-bar';
     this.render();
     this.sync(store.get());
+    this.syncActivity(activityStore.get());
     store.subscribe((state) => this.sync(state));
+    activityStore.subscribe((snap) => this.syncActivity(snap));
+  }
+
+  getActivityTriggerEl(): HTMLButtonElement {
+    return this.activityBtnEl;
   }
 
   setRemoteHost(host: string | null): void {
@@ -102,6 +165,19 @@ export class StatusBar {
 
       <div class="status-group">
         <span class="status-item sb-inline-group" data-slot="engine-label"></span>
+        <span class="status-sep sb-sep" aria-hidden="true"></span>
+        <button
+          type="button"
+          class="sb-activity-btn"
+          data-action="toggle-bg-activity"
+          aria-expanded="false"
+          aria-controls="${BACKGROUND_ACTIVITY_DRAWER_ID}"
+          title="Inspect live background activity, LOD streaming, downloads, and tasks"
+        >
+          <span class="sb-activity-led" data-slot="activity-led" aria-hidden="true"></span>
+          <span>Activity</span>
+          <span class="sb-activity-count" data-slot="activity-count" hidden>0</span>
+        </button>
         <span class="status-sep sb-sep" aria-hidden="true"></span>
         <a
           class="status-link-btn"
@@ -124,6 +200,14 @@ export class StatusBar {
     this.dotEl = this.el.querySelector('[data-slot="engine-dot"]')!;
     this.snapshotEl = this.el.querySelector('[data-slot="snapshot"]')!;
     this.engineEl = this.el.querySelector('[data-slot="engine-label"]')!;
+    this.activityBtnEl = this.el.querySelector('[data-action="toggle-bg-activity"]')!;
+    this.activityLedEl = this.el.querySelector('[data-slot="activity-led"]')!;
+    this.activityCountEl = this.el.querySelector('[data-slot="activity-count"]')!;
+
+    this.activityBtnEl.addEventListener('click', () => {
+      const opened = activityStore.toggle();
+      uisfx.play(opened ? 'popover-open' : 'click');
+    });
 
     this.el.querySelector('[data-action="open-credits"]')?.addEventListener('click', () => {
       uisfx.play('popover-open');
@@ -135,12 +219,26 @@ export class StatusBar {
     });
   }
 
+  private syncActivity(snap: ActivitySnapshot): void {
+    this.activityBtnEl.setAttribute('aria-expanded', String(snap.isOpen));
+    const connected = store.get().telemetry.connected || snap.online;
+    this.activityLedEl.classList.toggle('busy', snap.totalActiveCount > 0);
+    this.activityLedEl.classList.toggle('live', connected && snap.totalActiveCount === 0);
+    if (snap.totalActiveCount > 0) {
+      this.activityCountEl.textContent = String(snap.totalActiveCount);
+      this.activityCountEl.hidden = false;
+    } else {
+      this.activityCountEl.hidden = true;
+    }
+  }
+
   private sync(state: StudioState): void {
     const t = state.telemetry;
     const obj = state.activeObject;
     const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
 
     this.dotEl.classList.toggle('connected', t.connected);
+    this.syncActivity(activityStore.get());
     this.engineEl.textContent = t.connected
       ? this.remoteHost
         ? `Remote: ${this.remoteHost}`
