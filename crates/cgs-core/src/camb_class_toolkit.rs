@@ -1131,16 +1131,17 @@ def run_camb():
     pars.set_dark_energy(w=PARAMS["w"], wa=PARAMS["wa"], dark_energy_model="ppf")
     pars.set_for_lmax(PARAMS["lmax"], lens_potential_accuracy=1)
     pars.WantTensors = PARAMS["r"] > 0.0
-    pars.set_matter_power(redshifts=[PARAMS["z_pk"]], kmax=10.0)
+    pars.set_matter_power(redshifts=sorted({{0.0, PARAMS["z_pk"]}}, reverse=True), kmax=10.0)
     pars.NonLinear = model.NonLinear_both if {nl_py} else model.NonLinear_none
     pars.NonLinearModel.set_params(halofit_version="{camb_halofit}")
 
     results = camb.get_results(pars)
     powers = results.get_cmb_power_spectra(pars, CMB_unit="muK")
     kh, z, pk = results.get_matter_power_spectrum(minkh=1e-4, maxkh=10.0, npoints={num_k})
+    z_idx = int(np.argmin(np.abs(np.asarray(z) - PARAMS["z_pk"])))
     derived = results.get_derived_params()
     print(f"[CAMB] rdrag = {{derived['rdrag']:.2f}} Mpc, 100*theta_MC = {{derived['thetastar']:.5f}}, sigma8(z=0) = {{results.get_sigma8_0():.4f}}")
-    return powers["total"], kh, pk[0]
+    return powers["total"], kh, pk[z_idx]
 
 
 def run_class():
@@ -1158,7 +1159,7 @@ def run_class():
         "A_s": PARAMS["As"],
         "n_s": PARAMS["ns"],
         "N_ncdm": 1 if PARAMS["mnu"] > 0.0 else 0,
-        "N_ur": max(0.0, PARAMS["nnu"] - (1.0132 if PARAMS["mnu"] > 0.0 else 0.0)),
+        "N_ur": max(0.0, PARAMS["nnu"] - (3.0 * 1.0132 if PARAMS["mnu"] > 0.0 else 0.0)),
         "w0_fld": PARAMS["w"],
         "wa_fld": PARAMS["wa"],
         "Omega_Lambda": 0.0,
@@ -1797,6 +1798,39 @@ mod tests {
             assert!(resp.bibtex.contains("Lewis2000CAMB"));
             assert!(resp.bibtex.contains("Blas2011CLASS"));
         }
+    }
+
+    #[test]
+    fn exported_python_script_preserves_class_neff_and_camb_z0_sigma8() {
+        let req = CambClassPreset::DesiDr1W0wa.default_request();
+        assert!(
+            req.redshift_pk > 0.0,
+            "DESI DR1 preset should evaluate P(k) at z_pk > 0"
+        );
+        let resp = run_camb_class_toolkit(&req).expect("DESI DR1 preset should succeed");
+        let py = &resp.run_camb_class_py;
+
+        // Must-Fix #1: CLASS N_ur must subtract all 3 degenerate massive species (3.0 * 1.0132)
+        // when m_ncdm = PARAMS["mnu"] / 3.0 and deg_ncdm = 3.0.
+        assert!(
+            py.contains(
+                r#""N_ur": max(0.0, PARAMS["nnu"] - (3.0 * 1.0132 if PARAMS["mnu"] > 0.0 else 0.0)),"#
+            ),
+            "CLASS N_ur must subtract 3.0 * 1.0132 for 3 degenerate massive species"
+        );
+        assert!(py.contains(r#"class_params["m_ncdm"] = PARAMS["mnu"] / 3.0"#));
+        assert!(py.contains(r#"class_params["deg_ncdm"] = 3.0"#));
+
+        // Must-Fix #2: CAMB set_matter_power must include z=0.0 alongside z_pk so
+        // results.get_sigma8_0() evaluates at z=0 while returning P(k, z_pk).
+        assert!(
+            py.contains(
+                r#"pars.set_matter_power(redshifts=sorted({0.0, PARAMS["z_pk"]}, reverse=True), kmax=10.0)"#
+            ),
+            "CAMB set_matter_power must include z=0.0 sorted descending with z_pk"
+        );
+        assert!(py.contains(r#"z_idx = int(np.argmin(np.abs(np.asarray(z) - PARAMS["z_pk"])))"#));
+        assert!(py.contains(r#"return powers["total"], kh, pk[z_idx]"#));
     }
 
     #[test]
