@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { safeFixed } from '../utils/safeFormat';
@@ -860,14 +861,16 @@ export class PynebToolkitModal {
 
     host.querySelector('[data-pyneb-copy-py]')?.addEventListener('click', () => {
       if (!this.data) return;
-      void navigator.clipboard?.writeText(this.data.run_pyneb_py);
-      this.onNotify?.('Copied run_pyneb.py to clipboard');
+      void copyTextToClipboard(this.data.run_pyneb_py).then((ok) => {
+        this.onNotify?.(ok ? 'Copied run_pyneb.py to clipboard' : 'Copy unavailable');
+      });
     });
 
     host.querySelector('[data-pyneb-copy-bib]')?.addEventListener('click', () => {
       if (!this.data) return;
-      void navigator.clipboard?.writeText(this.data.bibtex);
-      this.onNotify?.('Copied Luridiana2015A&A...573A..42L BibTeX');
+      void copyTextToClipboard(this.data.bibtex).then((ok) => {
+        this.onNotify?.(ok ? 'Copied Luridiana2015A&A...573A..42L BibTeX' : 'Copy unavailable');
+      });
     });
 
     if (this.activeTab === 'diagnostics') {

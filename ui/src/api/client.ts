@@ -1399,36 +1399,59 @@ async function fetchHostedCatalogCached(
   baseUrl: string,
   signal?: AbortSignal,
 ): Promise<{ catalog: HostedCatalog; cacheStatus: string } | null> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+  }
   const hit = hostedCatalogCache.get(baseUrl);
   if (hit) {
     lruSet(hostedCatalogCache, baseUrl, hit, 24);
     return hit;
   }
-  const existing = hostedCatalogInFlight.get(baseUrl);
-  if (existing) return existing;
+  let task = hostedCatalogInFlight.get(baseUrl);
+  if (!task) {
+    const url = toServerAssetUrl(`${baseUrl}catalog.json`);
+    task = (async () => {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) return null;
+        const raw = (await res.json()) as HostedCatalog;
+        if (!raw || !Array.isArray(raw.entries) || raw.entries.length === 0) return null;
+        const cacheStatus =
+          res.headers.get('x-cgs-cache') ?? res.headers.get('x-cgs-portal-source') ?? 'SSD';
+        const entry = { catalog: raw, cacheStatus };
+        lruSet(hostedCatalogCache, baseUrl, entry, 24);
+        return entry;
+      } catch {
+        return null;
+      } finally {
+        hostedCatalogInFlight.delete(baseUrl);
+      }
+    })();
+    hostedCatalogInFlight.set(baseUrl, task);
+  }
 
-  const url = toServerAssetUrl(`${baseUrl}catalog.json`);
-  const task = (async () => {
-    try {
-      const res = await fetch(url, { signal });
-      if (!res.ok) return null;
-      const raw = (await res.json()) as HostedCatalog;
-      if (!raw || !Array.isArray(raw.entries) || raw.entries.length === 0) return null;
-      const cacheStatus =
-        res.headers.get('x-cgs-cache') ?? res.headers.get('x-cgs-portal-source') ?? 'SSD';
-      const entry = { catalog: raw, cacheStatus };
-      lruSet(hostedCatalogCache, baseUrl, entry, 24);
-      return entry;
-    } catch (err) {
-      if (signal?.aborted) throw err;
-      return null;
-    } finally {
-      hostedCatalogInFlight.delete(baseUrl);
+  if (!signal) return task;
+
+  return new Promise<{ catalog: HostedCatalog; cacheStatus: string } | null>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
     }
-  })();
-
-  hostedCatalogInFlight.set(baseUrl, task);
-  return task;
+    signal.addEventListener('abort', onAbort, { once: true });
+    task.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 export async function fetchHostedCatalog(

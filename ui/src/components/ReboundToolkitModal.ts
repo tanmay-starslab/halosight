@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { buildToolkitUrl } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
@@ -811,8 +812,12 @@ export class ReboundToolkitModal {
 
     this.el.querySelector('[data-action="copy-bibtex"]')?.addEventListener('click', () => {
       if (!this.data) return;
-      void navigator.clipboard?.writeText(this.data.bibtex);
-      this.opts.onNotify?.('Copied BibTeX', 'Rein & Liu (2012), Rein & Tamayo (2015)');
+      void copyTextToClipboard(this.data.bibtex).then((ok) => {
+        this.opts.onNotify?.(
+          ok ? 'Copied BibTeX' : 'Copy unavailable',
+          ok ? 'Rein & Liu (2012), Rein & Tamayo (2015)' : 'Clipboard access denied',
+        );
+      });
     });
 
     // Tab switching + WAI-ARIA Left/Right/Home/End keyboard navigation

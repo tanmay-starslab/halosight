@@ -1197,15 +1197,21 @@ export class MacroRecorderModal {
     this.fileInput.addEventListener('change', () => {
       const file = this.fileInput.files?.[0];
       if (!file) return;
-      void file.text().then((raw) => {
-        const res = macroStore.importBundle(raw);
-        if (res.ok) {
-          uisfx.play('select');
-          this.opts.onNotify?.('Imported .cgs-macro.json', `${res.stepCount ?? 0} steps loaded`);
-        } else {
-          this.opts.onNotify?.('Import failed', res.error ?? 'Invalid bundle');
-        }
-      });
+      void file
+        .text()
+        .then((raw) => {
+          const res = macroStore.importBundle(raw);
+          if (res.ok) {
+            uisfx.play('select');
+            this.opts.onNotify?.('Imported .cgs-macro.json', `${res.stepCount ?? 0} steps loaded`);
+          } else {
+            this.opts.onNotify?.('Import failed', res.error ?? 'Invalid bundle');
+          }
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.opts.onNotify?.('Failed to read macro file', msg);
+        });
     });
 
     this.replayBtn.addEventListener('click', () => {
@@ -1677,6 +1683,10 @@ export class MacroRecorderModal {
       }
       this.statusEl.textContent = `Replayed ${enabledSteps.length} steps cleanly`;
       this.opts.onNotify?.('Pipeline replay complete', `${enabledSteps.length} steps applied`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.statusEl.textContent = `Pipeline replay failed: ${msg}`;
+      this.opts.onNotify?.('Pipeline replay failed', msg);
     } finally {
       macroStore.setReplayingStepId(null);
       if (wasRecording) macroStore.start();

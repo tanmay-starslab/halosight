@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -798,8 +799,13 @@ export class SkirtToolkitModal {
         this.opts.onNotify?.('Exported radmc3d.inp', 'RADMC-3D parameter file');
       } else if (action === 'copy-code') {
         const text = this.activeExportText();
-        void navigator.clipboard?.writeText(text);
-        this.opts.onNotify?.('Copied to clipboard', this.activeExportFilename());
+        const filename = this.activeExportFilename();
+        void copyTextToClipboard(text).then((ok) => {
+          this.opts.onNotify?.(
+            ok ? 'Copied to clipboard' : 'Copy unavailable',
+            ok ? filename : 'Clipboard access denied',
+          );
+        });
       } else if (action === 'download-code') {
         downloadTextFile(this.activeExportFilename(), this.activeExportText());
         this.opts.onNotify?.(`Downloaded ${this.activeExportFilename()}`);

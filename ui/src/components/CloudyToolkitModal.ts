@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { buildToolkitUrl } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
@@ -855,8 +856,11 @@ export class CloudyToolkitModal {
 
     this.el.querySelector('[data-action="copy-in"]')?.addEventListener('click', () => {
       if (!this.data) return;
-      void navigator.clipboard?.writeText(this.data.cloudy_in_deck);
-      this.opts.onNotify?.('Copied halosight_cloudy.in to clipboard');
+      void copyTextToClipboard(this.data.cloudy_in_deck).then((ok) => {
+        this.opts.onNotify?.(
+          ok ? 'Copied halosight_cloudy.in to clipboard' : 'Copy unavailable',
+        );
+      });
     });
 
     this.el.querySelector('[data-action="export-sh"]')?.addEventListener('click', () => {

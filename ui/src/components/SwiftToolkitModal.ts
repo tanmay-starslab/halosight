@@ -1,5 +1,6 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 
@@ -1230,8 +1231,12 @@ export class SwiftToolkitModal {
       });
 
       stage.querySelector('[data-swt-copy]')?.addEventListener('click', () => {
-        void navigator.clipboard?.writeText(activeText);
-        this.opts.onNotify?.('Copied to clipboard', filename);
+        void copyTextToClipboard(activeText).then((ok) => {
+          this.opts.onNotify?.(
+            ok ? 'Copied to clipboard' : 'Copy unavailable',
+            ok ? filename : 'Clipboard access denied',
+          );
+        });
       });
 
       stage.querySelector('[data-swt-download]')?.addEventListener('click', () => {

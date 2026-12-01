@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -622,11 +623,19 @@ export class CigaleToolkitModal {
         downloadTextFile('pcigale.ini', this.data.pcigale_ini);
         this.opts.onNotify?.('Exported pcigale.ini', this.data.preset_label);
       } else if (action === 'copy-ini' && this.data) {
-        void navigator.clipboard?.writeText(this.data.pcigale_ini);
-        this.opts.onNotify?.('Copied pcigale.ini', 'Ready for pcigale run');
+        void copyTextToClipboard(this.data.pcigale_ini).then((ok) => {
+          this.opts.onNotify?.(
+            ok ? 'Copied pcigale.ini' : 'Copy unavailable',
+            ok ? 'Ready for pcigale run' : 'Clipboard access denied',
+          );
+        });
       } else if (action === 'copy-bibtex' && this.data) {
-        void navigator.clipboard?.writeText(this.data.bibtex);
-        this.opts.onNotify?.('Copied BibTeX', 'Boquien+19 & Yang+22');
+        void copyTextToClipboard(this.data.bibtex).then((ok) => {
+          this.opts.onNotify?.(
+            ok ? 'Copied BibTeX' : 'Copy unavailable',
+            ok ? 'Boquien+19 & Yang+22' : 'Clipboard access denied',
+          );
+        });
       }
     });
 
