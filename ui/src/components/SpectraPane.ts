@@ -3390,9 +3390,12 @@ export class SpectraPane {
     this.comparePinBtn.hidden = !isSpectra;
     this.comparePinBtn.style.display = isSpectra ? 'inline-flex' : 'none';
     this.comparePinBtn.classList.toggle('active', isSameObj);
-    this.comparePinBtn.title = ref
-      ? `Replace pinned reference (${ref.label}) with current galaxy & sightline`
-      : 'Pin current galaxy & sightline as comparison reference';
+    this.comparePinBtn.setAttribute(
+      'data-tip',
+      ref
+        ? `Replace pinned reference (${ref.label}) with current galaxy & sightline`
+        : 'Pin current galaxy & sightline as comparison reference',
+    );
 
     const hasActiveCompare = Boolean(ref && isSpectra);
     this.spectraContextRowEl?.classList.toggle('has-compare-ref', hasActiveCompare);
@@ -3411,7 +3414,10 @@ export class SpectraPane {
       this.compareClearBtn.style.color = isLight ? '#0c4a6e' : '#e0f2fe';
       this.compareDotEl.style.background = isLight ? '#0369a1' : '#38bdf8';
       const rayPart = ref.rayLabel ? `, ${ref.rayLabel}` : '';
-      this.compareClearBtn.title = `Comparing against ${ref.label} (${ref.scale}${rayPart}) — click to clear`;
+      this.compareClearBtn.setAttribute(
+        'data-tip',
+        `Comparing against ${ref.label} (${ref.scale}${rayPart}) — click to clear`,
+      );
 
       if (this.compareModesEl) {
         this.compareModesEl.hidden = false;
@@ -7538,7 +7544,7 @@ export class SpectraPane {
 
     if (this.copyLatexBtn) {
       const count = this.spectra.length > 0 ? this.spectra.length : isLocal ? 16 : 12;
-      this.copyLatexBtn.title = `Copy ${count}-ion LaTeX kinematics table`;
+      this.copyLatexBtn.setAttribute('data-tip', `Copy ${count}-ion LaTeX kinematics table`);
     }
 
     if (this.sourceBadgeEl) {

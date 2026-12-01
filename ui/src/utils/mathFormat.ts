@@ -291,8 +291,9 @@ function formatAstrophysicsEscaped(escaped: string): string {
 
   // 2. High-priority compound astrophysics tokens (order: most specific first)
   const TOKEN_RULES: Array<[RegExp, string | ((...args: string[]) => string)]> = [
-    // Stacked chi^2_nu / chi2_nu / χ²_ν
+    // Stacked chi^2_nu / chi2_nu / χ²_ν and bare chi^2
     [/\b(?:chi\^2_nu|chi2_nu|chi\^2_ν)\b|(?:χ²_ν|χ\^2_ν|χ\^2_nu)/g, `${v('χ')}<span class="cgs-supsub"><sup>2</sup><sub>ν</sub></span>`],
+    [/\bchi\^2\b|χ\^2|χ²/g, `${v('χ')}<sup>2</sup>`],
 
     // Column density expressions: log10 N(OVI) / log_10 N(O VI) / log N(OVI) / logN
     [/\blog(?:_\{?10\}?|10|₁₀)\s*N\(([^)]+)\)/g, (_m, inner: string) => {
@@ -313,7 +314,7 @@ function formatAstrophysicsEscaped(escaped: string): string {
     [/\blog\s+Z\b/g, `log ${v('Z')}`],
 
     // Solar mass & metallicity units (handle both U+2299 ⊙ and U+2609 ☉)
-    [/\b(?:M_sun|Msun|M_[⊙☉])\/yr\b|M[⊙☉]\/yr\b/g, `M<sub>${SUN}</sub> yr<sup>${MINUS}1</sup>`],
+    [/\b(?:M_sun|Msun|M_[⊙☉])\/(Gyr|Myr|yr)\b|M[⊙☉]\/(Gyr|Myr|yr)\b/g, (_m, u1: string, u2: string) => `M<sub>${SUN}</sub> ${u1 || u2}<sup>${MINUS}1</sup>`],
     [/\b(?:M_sun|Msun|M_[⊙☉])\b|M[⊙☉]/g, `M<sub>${SUN}</sub>`],
     [/\b(?:Z_sun|Zsun|Z_[⊙☉])\b|Z[⊙☉]/g, `Z<sub>${SUN}</sub>`],
     [/\b(?:L_sun|Lsun|L_[⊙☉])\b|L[⊙☉]/g, `L<sub>${SUN}</sub>`],
@@ -350,8 +351,16 @@ function formatAstrophysicsEscaped(escaped: string): string {
     [/\bn_H\b|\bnH\b/g, `${v('n')}<sub>H</sub>`],
     [/\bN_\{?HI\}?\b/g, `${v('N')}<sub>HI</sub>`],
     [/\bN_\{?H2\}?\b|N_H₂/g, `${v('N')}<sub>H<sub>2</sub></sub>`],
+    [/\bN_\{?AOD\}?\b/g, `${v('N')}<sub>AOD</sub>`],
     [/\bN_H\b/g, `${v('N')}<sub>H</sub>`],
+    [/\bx_\{?HI\}?\b/g, `${v('x')}<sub>HI</sub>`],
+    [/\bF_\{?CR\}?\b/g, `${v('F')}<sub>CR</sub>`],
+    [/\bn_e,0\b/g, `${v('n')}<sub>e,0</sub>`],
     [/\bn_e\b|\bne\b(?=\s*[\[\(=&,\/]|$)/g, `${v('n')}<sub>e</sub>`],
+    [/\bM_\{?Z,([A-Za-z]+)\}?\b/g, (_m, sub: string) => `${v('M')}<sub>Z,${sub}</sub>`],
+    [/\bO_CC\b/g, 'O<sub>CC</sub>'],
+    [/\bFe_Ia\b/g, 'Fe<sub>Ia</sub>'],
+    [/\bN_AGB\b/g, 'N<sub>AGB</sub>'],
     [/\bL_X\b/g, `${v('L')}<sub>X</sub>`],
     [/\bL_bol\b/g, `${v('L')}<sub>bol</sub>`],
     [/\bT_sl\b/g, `${v('T')}<sub>sl</sub>`],
