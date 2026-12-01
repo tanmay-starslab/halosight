@@ -508,12 +508,18 @@ pub fn generate_cloudy_in_deck(req: &CloudyToolkitRequest, log_u_effective: f64)
     // Incident continuum / SED
     match req.sed {
         CloudySedKind::Hm12 => {
-            lines.push(format!("table HM12 redshift {z:.3}"));
             if let Some(u) = req.log_u {
-                lines.push(format!(
-                    "ionization parameter {:.2}",
-                    finite_clamp(u, -6.0, 2.0, log_u_eff)
-                ));
+                let derived_u = finite_clamp(
+                    uvb_log10_n_gamma(z, CloudySedKind::Hm12) - log_nh,
+                    -6.0,
+                    2.0,
+                    -2.0,
+                );
+                let log_u_clamped = finite_clamp(u, -6.0, 2.0, log_u_eff);
+                let scale = 10_f64.powf(log_u_clamped - derived_u);
+                lines.push(format!("table HM12 redshift {z:.3} factor={scale:.4e}"));
+            } else {
+                lines.push(format!("table HM12 redshift {z:.3}"));
             }
         }
         CloudySedKind::Fg20 => {
@@ -1152,5 +1158,49 @@ mod tests {
         } else {
             assert!(bridge.binary_path.is_none());
         }
+    }
+
+    #[test]
+    fn test_hm12_with_explicit_log_u_emits_factor_not_ionization_parameter() {
+        let req_override = CloudyToolkitRequest {
+            sed: CloudySedKind::Hm12,
+            redshift: 0.25,
+            log_nh: -3.0,
+            log_u: Some(-1.5),
+            ..Default::default()
+        };
+        let resp = run_cloudy_toolkit(&req_override);
+        let deck = &resp.cloudy_in_deck;
+        let derived_u = finite_clamp(
+            uvb_log10_n_gamma(0.25, CloudySedKind::Hm12) - (-3.0),
+            -6.0,
+            2.0,
+            -2.0,
+        );
+        let expected_scale = 10_f64.powf(-1.5 - derived_u);
+        let expected_card = format!("table HM12 redshift 0.250 factor={expected_scale:.4e}");
+        assert!(
+            deck.contains(&expected_card),
+            "expected '{expected_card}' in deck:\n{deck}"
+        );
+        assert!(
+            !deck.contains("ionization parameter"),
+            "HM12 deck must not emit conflicting 'ionization parameter' card:\n{deck}"
+        );
+
+        // Without explicit log_u override, emit plain `table HM12 redshift ...` without factor=
+        let req_default = CloudyToolkitRequest {
+            sed: CloudySedKind::Hm12,
+            redshift: 0.25,
+            log_nh: -3.0,
+            log_u: None,
+            ..Default::default()
+        };
+        let resp_default = run_cloudy_toolkit(&req_default);
+        assert!(resp_default
+            .cloudy_in_deck
+            .contains("table HM12 redshift 0.250\n"));
+        assert!(!resp_default.cloudy_in_deck.contains("factor="));
+        assert!(!resp_default.cloudy_in_deck.contains("ionization parameter"));
     }
 }

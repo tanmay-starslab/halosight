@@ -445,7 +445,20 @@ impl SpatialIndex {
     pub fn cast_ray(&self, snapshot: &GasSnapshot, spec: &RaySpec) -> RayCastResult {
         let t0 = Instant::now();
         let has_bfield = snapshot.has_bfield();
-        if snapshot.is_empty() || spec.length_kpc <= 0.0 {
+        let d = spec.direction;
+        let dir_norm_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        let invalid_spec = !spec.length_kpc.is_finite()
+            || spec.length_kpc <= 0.0
+            || !spec.origin_kpc.iter().all(|v| v.is_finite())
+            || !d.iter().all(|v| v.is_finite())
+            || !dir_norm_sq.is_finite()
+            || dir_norm_sq <= 1e-24;
+        if snapshot.is_empty() || invalid_spec {
+            let safe_len = if spec.length_kpc.is_finite() {
+                spec.length_kpc.max(0.0)
+            } else {
+                0.0
+            };
             return RayCastResult {
                 samples: Vec::new(),
                 los_profile: Vec::new(),
@@ -453,15 +466,14 @@ impl SpatialIndex {
                 total_nh_cm2: 0.0,
                 multi_messenger: MultiMessengerIntegrals {
                     has_bfield,
-                    path_length_kpc: spec.length_kpc.max(0.0),
+                    path_length_kpc: safe_len,
                     ..Default::default()
                 },
                 elapsed_ms: 0.0,
             };
         }
 
-        let d = spec.direction;
-        let norm = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-12);
+        let norm = dir_norm_sq.sqrt();
         let dir = [d[0] / norm, d[1] / norm, d[2] / norm];
         let z_red = spec.redshift.unwrap_or(snapshot.meta.redshift);
 
@@ -3155,6 +3167,38 @@ mod tests {
                 w[1].s_kpc,
                 w[0].s_kpc
             );
+        }
+    }
+
+    #[test]
+    fn test_cast_ray_rejects_invalid_and_degenerate_specs() {
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(64)).unwrap();
+        let index = SpatialIndex::build(&snap);
+        let mk = |origin_kpc: [f64; 3], direction: [f64; 3], length_kpc: f64| RaySpec {
+            origin_kpc,
+            direction,
+            length_kpc,
+            step_kpc: None,
+            num_samples: None,
+            redshift: None,
+            hubble_flow: false,
+        };
+        let invalid_specs = [
+            mk([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], f64::NAN),
+            mk([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], f64::INFINITY),
+            mk([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], -10.0),
+            mk([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], 100.0),
+            mk([0.0, 0.0, 0.0], [f64::INFINITY, 0.0, 0.0], 100.0),
+            mk([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 100.0),
+            mk([0.0, 0.0, 0.0], [1e-13, 0.0, 0.0], 100.0),
+        ];
+
+        for spec in &invalid_specs {
+            let res = index.cast_ray(&snap, spec);
+            assert!(res.samples.is_empty(), "expected empty samples for {spec:?}");
+            assert!(res.los_profile.is_empty());
+            assert_eq!(res.total_nh_cm2, 0.0);
+            assert!(res.multi_messenger.path_length_kpc.is_finite());
         }
     }
 }

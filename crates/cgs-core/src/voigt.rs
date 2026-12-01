@@ -593,16 +593,29 @@ fn ion_lines(
     let coeff_tau = SQRT_PI_E2_OVER_MEC * spec.f_osc * lambda_cm;
     let a_prefactor = (spec.gamma_s * lambda_cm) / (4.0 * PI);
     let two_kb_over_m = (2.0 * K_B_ERG) / (spec.mass_amu * AMU_G);
-    let b_turb_cms = cfg.b_turb_kms.max(0.0) * 1e5;
+    let b_turb_cms = if cfg.b_turb_kms.is_finite() {
+        cfg.b_turb_kms.max(0.0)
+    } else {
+        0.0
+    } * 1e5;
     let b_turb_sq = b_turb_cms * b_turb_cms;
     let mut total_col = 0.0_f64;
     let mut lines: Vec<(f64, f64, f64, f64)> = Vec::new();
     for cell in samples {
         let n_ion = cell.ion_densities[ion.index()];
-        if n_ion <= 0.0 {
+        if !(n_ion.is_finite()
+            && n_ion > 0.0
+            && cell.dl_kpc.is_finite()
+            && cell.dl_kpc > 0.0
+            && cell.v_los_kms.is_finite()
+            && cell.temp_k.is_finite())
+        {
             continue;
         }
         let n_col = n_ion * cell.dl_kpc * KPC_TO_CM;
+        if !n_col.is_finite() {
+            continue;
+        }
         total_col += n_col;
         if n_col < 1e7 {
             continue;
@@ -611,6 +624,9 @@ fn ion_lines(
         // Thermal + turbulent Doppler parameter b [cm/s] without redundant sqrt/square round-trip
         let b_therm_sq = two_kb_over_m * cell.temp_k.max(10.0);
         let b_cms = (b_therm_sq + b_turb_sq).sqrt().max(1e4);
+        if !b_cms.is_finite() {
+            continue;
+        }
         let inv_b_cms = 1.0 / b_cms;
 
         // Damping parameter a = Gamma * lambda / (4 * pi * b)
@@ -618,7 +634,7 @@ fn ion_lines(
         let tau_0 = coeff_tau * n_col * inv_b_cms;
 
         // Skip negligible cells
-        if tau_0 < 1e-7 {
+        if !a_damp.is_finite() || !tau_0.is_finite() || tau_0 < 1e-7 {
             continue;
         }
         lines.push((cell.v_los_kms, b_cms * 1e-5, a_damp, tau_0));
@@ -688,7 +704,11 @@ impl CellTauEvaluator {
         let coeff_tau = SQRT_PI_E2_OVER_MEC * spec.f_osc * lambda_cm;
         let a_prefactor = (spec.gamma_s * lambda_cm) / (4.0 * PI);
         let two_kb_over_m = (2.0 * K_B_ERG) / (spec.mass_amu * AMU_G);
-        let b_turb_cms = cfg.b_turb_kms.max(0.0) * 1e5;
+        let b_turb_cms = if cfg.b_turb_kms.is_finite() {
+            cfg.b_turb_kms.max(0.0)
+        } else {
+            0.0
+        } * 1e5;
         let b_turb_sq = b_turb_cms * b_turb_cms;
 
         let n_pix = cfg.num_pixels;
@@ -750,20 +770,29 @@ impl CellTauEvaluator {
             return false;
         }
         let n_ion = cell.ion_densities[self.ion_idx];
-        if n_ion <= 0.0 {
+        if !(n_ion.is_finite()
+            && n_ion > 0.0
+            && cell.dl_kpc.is_finite()
+            && cell.dl_kpc > 0.0
+            && cell.v_los_kms.is_finite()
+            && cell.temp_k.is_finite())
+        {
             return false;
         }
         let n_col = n_ion * cell.dl_kpc * KPC_TO_CM;
-        if n_col < 1e7 {
+        if !n_col.is_finite() || n_col < 1e7 {
             return false;
         }
 
         let b_therm_sq = self.two_kb_over_m * cell.temp_k.max(10.0);
         let b_cms = (b_therm_sq + self.b_turb_sq).sqrt().max(1e4);
+        if !b_cms.is_finite() {
+            return false;
+        }
         let inv_b_cms = 1.0 / b_cms;
         let a_damp = self.a_prefactor * inv_b_cms;
         let tau_0 = self.coeff_tau * n_col * inv_b_cms;
-        if tau_0 < 1e-7 {
+        if !a_damp.is_finite() || !tau_0.is_finite() || tau_0 < 1e-7 {
             return false;
         }
 
@@ -1100,7 +1129,10 @@ pub fn synthesize_all_16_ions_scalar(
 /// of resolving power $R = \lambda / \text{FWHM}$ (`R = 300 -- 150,000`).
 pub fn convolve_lsf(flux: &[f64], dv_kms: f64, resolving_power: f64) -> Vec<f64> {
     let n = flux.len();
-    if n < 3 || dv_kms <= 0.0 || resolving_power <= 0.0 {
+    if n < 3
+        || !(dv_kms > 0.0 && dv_kms.is_finite())
+        || !(resolving_power > 0.0 && resolving_power.is_finite())
+    {
         return flux.to_vec();
     }
     let fwhm_kms = C_KMS / resolving_power;
@@ -2941,5 +2973,87 @@ mod tests {
         assert_eq!(faddeeva_voigt_h(f64::INFINITY, 1.0), 0.0);
         assert_eq!(faddeeva_voigt_h(f64::NAN, 1.0), 0.0);
         assert_eq!(faddeeva_voigt_h(1.0, f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn test_ion_lines_and_cell_tau_evaluator_skip_non_finite_cells() {
+        let ion = IonId::OVI;
+        let mut good_dens = [0.0_f64; crate::ionization::NUM_IONS];
+        good_dens[ion.index()] = 1e-7;
+        let good_cell = RayCellSample {
+            s_kpc: 10.0,
+            dl_kpc: 2.0,
+            v_los_kms: 15.0,
+            nh_cm3: 1e-4,
+            temp_k: 3.0e5,
+            z_zsun: 0.3,
+            cell_index: 0,
+            ion_densities: good_dens,
+        };
+
+        let mut bad_cells = Vec::new();
+        for bad_n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            let mut c = good_cell.clone();
+            c.ion_densities[ion.index()] = bad_n;
+            bad_cells.push(c);
+        }
+        for bad_dl in [f64::NAN, f64::INFINITY, 0.0, -2.0] {
+            let mut c = good_cell.clone();
+            c.dl_kpc = bad_dl;
+            bad_cells.push(c);
+        }
+        for bad_v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut c = good_cell.clone();
+            c.v_los_kms = bad_v;
+            bad_cells.push(c);
+        }
+        for bad_t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut c = good_cell.clone();
+            c.temp_k = bad_t;
+            bad_cells.push(c);
+        }
+
+        let cfg = SynthesisConfig {
+            num_pixels: 101,
+            v_min_kms: -200.0,
+            v_max_kms: 200.0,
+            snr: None,
+            run_voigt_fit: false,
+            ..Default::default()
+        };
+
+        let mut mixed = vec![good_cell.clone()];
+        mixed.extend(bad_cells.clone());
+        let spec_clean = synthesize_ion_spectrum(ion, std::slice::from_ref(&good_cell), &cfg);
+        let spec_mixed = synthesize_ion_spectrum(ion, &mixed, &cfg);
+
+        assert!(spec_mixed.tau.iter().all(|t| t.is_finite()));
+        assert!(spec_mixed.flux_true.iter().all(|f| f.is_finite()));
+        assert!((spec_mixed.log10_n_cm2 - spec_clean.log10_n_cm2).abs() < 1e-12);
+        for (a, b) in spec_mixed.tau.iter().zip(&spec_clean.tau) {
+            assert!((a - b).abs() < 1e-12);
+        }
+
+        let mut eval = CellTauEvaluator::new(ion, &mixed, &cfg, -200.0, 200.0);
+        let mut out_tau = vec![0.0_f64; eval.pix.len()];
+        assert!(eval.eval_cell_into(&good_cell, &mut out_tau));
+        assert!(out_tau.iter().all(|t| t.is_finite()));
+        for bad in &bad_cells {
+            assert!(
+                !eval.eval_cell_into(bad, &mut out_tau),
+                "expected CellTauEvaluator to skip corrupted cell"
+            );
+        }
+    }
+
+    #[test]
+    fn test_convolve_lsf_guards_non_finite_and_non_positive_params() {
+        let flux = vec![1.0, 0.8, 0.4, 0.8, 1.0];
+        for bad_dv in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -2.0] {
+            assert_eq!(convolve_lsf(&flux, bad_dv, 20_000.0), flux);
+        }
+        for bad_r in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1000.0] {
+            assert_eq!(convolve_lsf(&flux, 2.0, bad_r), flux);
+        }
     }
 }

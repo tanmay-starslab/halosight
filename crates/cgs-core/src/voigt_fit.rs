@@ -1416,6 +1416,43 @@ fn invert_matrix(mat: &[Vec<f64>]) -> Vec<Vec<f64>> {
     vec![vec![0.0_f64; n]; n]
 }
 
+fn resolve_tie_roots(
+    n_comp: usize,
+    ties: &[Option<usize>],
+    kind: &str,
+) -> Result<Vec<Option<usize>>, String> {
+    let mut resolved = vec![None; n_comp];
+    for i in 0..n_comp {
+        let Some(first) = ties[i] else {
+            continue;
+        };
+        if first >= n_comp || first == i {
+            continue;
+        }
+        let mut visited = vec![false; n_comp];
+        visited[i] = true;
+        let mut cur = first;
+        loop {
+            if visited[cur] {
+                return Err(format!(
+                    "Cyclic {kind} tie detected involving Voigt component {i}"
+                ));
+            }
+            visited[cur] = true;
+            match ties[cur] {
+                Some(next) if next < n_comp && next != cur => {
+                    cur = next;
+                }
+                _ => {
+                    resolved[i] = Some(cur);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 fn apply_ties(comps: &mut [CompState], guesses: &[VoigtComponentGuess]) {
     let k = comps.len();
     for i in 0..k {
@@ -1480,13 +1517,13 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
         return Err("No Voigt components available to fit".into());
     }
     let n_comp = guesses.len();
+    let raw_v_ties: Vec<Option<usize>> = guesses.iter().map(|g| g.tie_v_to).collect();
+    let raw_b_ties: Vec<Option<usize>> = guesses.iter().map(|g| g.tie_b_to).collect();
+    let resolved_v_ties = resolve_tie_roots(n_comp, &raw_v_ties, "tie_v_to")?;
+    let resolved_b_ties = resolve_tie_roots(n_comp, &raw_b_ties, "tie_b_to")?;
     for (i, g) in guesses.iter_mut().enumerate() {
-        if g.tie_v_to.is_some_and(|t| t >= n_comp || t == i) {
-            g.tie_v_to = None;
-        }
-        if g.tie_b_to.is_some_and(|t| t >= n_comp || t == i) {
-            g.tie_b_to = None;
-        }
+        g.tie_v_to = resolved_v_ties[i];
+        g.tie_b_to = resolved_b_ties[i];
     }
 
     // Build free parameter slot table
@@ -2722,7 +2759,7 @@ fn finalize_parsed_spectrum(
     mut wave_obs_a: Vec<f64>,
     mut flux_raw: Vec<f64>,
     mut err_raw: Vec<f64>,
-    explicit_cont: Option<Vec<f64>>,
+    mut explicit_cont: Option<Vec<f64>>,
     continuum_nodes: Option<&[ContinuumNode]>,
 ) -> Result<ParsedObservedSpectrum, String> {
     // Ensure ascending velocity order
@@ -2732,6 +2769,9 @@ fn finalize_parsed_spectrum(
         wave_obs_a.reverse();
         flux_raw.reverse();
         err_raw.reverse();
+        if let Some(ref mut c) = explicit_cont {
+            c.reverse();
+        }
     }
 
     let default_nodes = default_continuum_anchors(&vel_kms, &flux_raw);
@@ -3129,7 +3169,16 @@ pub fn parse_fits_1d_spectrum(
         let Ok(ext) = parse_hdu_header(bytes, offset) else {
             break;
         };
-        let ext_data_raw = ext.naxis1.saturating_mul(ext.naxis2).saturating_add(ext.pcount) * ext.gcount;
+        let ext_bpp = (ext.bitpix.unsigned_abs() as usize / 8).max(1);
+        let ext_elems = match ext.naxis {
+            0 => 0,
+            1 => ext.naxis1,
+            _ => ext.naxis1.saturating_mul(ext.naxis2),
+        };
+        let ext_data_raw = ext_elems
+            .saturating_add(ext.pcount)
+            .saturating_mul(ext.gcount)
+            .saturating_mul(ext_bpp);
         let ext_data_start = offset + ext.header_bytes;
         let ext_data_end = (ext_data_start + ext_data_raw).min(bytes.len());
 
@@ -4732,5 +4781,281 @@ mod tests {
                 "tied b constraint broken"
             );
         }
+    }
+
+    #[test]
+    fn test_finalize_parsed_spectrum_reverses_explicit_continuum_with_descending_velocity() {
+        let vel_desc = vec![200.0, 100.0, 0.0, -100.0, -200.0];
+        let wave_desc: Vec<f64> = vel_desc
+            .iter()
+            .map(|&v| 1031.9261 * (1.0 + v / C_KMS))
+            .collect();
+        // Distinct continuum at each pixel; normalized flux should be [0.5, 0.8, 0.2, 0.9, 1.0] in descending order
+        // and therefore [1.0, 0.9, 0.2, 0.8, 0.5] after reversing to ascending velocity.
+        let cont_desc = vec![2.0, 4.0, 10.0, 5.0, 8.0];
+        let norm_desc = vec![0.5, 0.8, 0.2, 0.9, 1.0];
+        let flux_desc: Vec<f64> = cont_desc
+            .iter()
+            .zip(&norm_desc)
+            .map(|(c, f)| c * f)
+            .collect();
+        let err_desc = vec![0.1; 5];
+
+        let parsed = finalize_parsed_spectrum(
+            "test".to_string(),
+            "descending-cont".to_string(),
+            None,
+            1031.9261,
+            0.0,
+            Some(20_000.0),
+            "velocity",
+            vel_desc,
+            wave_desc,
+            flux_desc,
+            err_desc,
+            Some(cont_desc),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(parsed.vel_kms, vec![-200.0, -100.0, 0.0, 100.0, 200.0]);
+        assert_eq!(parsed.continuum, vec![8.0, 5.0, 10.0, 4.0, 2.0]);
+        let expected_norm = [1.0, 0.9, 0.2, 0.8, 0.5];
+        for (got, exp) in parsed.flux_norm.iter().zip(expected_norm.iter()) {
+            assert!((got - exp).abs() < 1e-12, "got {got}, expected {exp}");
+        }
+    }
+
+    #[test]
+    fn test_fit_voigt_lm_tie_chains_and_cycle_detection() {
+        let vel: Vec<f64> = (-60..=60).map(|i| i as f64 * 2.5).collect();
+        let lam = 1031.9261;
+        let f_osc = 0.1325;
+        let gamma = 4.17e8;
+        let true_comps = vec![
+            (15.0, 13.7, 22.0),
+            (15.0, 13.8, 22.0),
+            (15.0, 14.0, 22.0),
+        ];
+        let flux = evaluate_voigt_transition_flux_with_lsf(
+            lam,
+            f_osc,
+            gamma,
+            &vel,
+            &true_comps,
+            Some(20_000.0),
+            None,
+        );
+        let mk_req = |initial_components: Vec<VoigtComponentGuess>| VoigtLmRequest {
+            transitions: vec![TransitionSpectrumInput {
+                line_id: Some("OVI_1032".into()),
+                label: None,
+                lambda_rest_a: Some(lam),
+                f_osc: Some(f_osc),
+                gamma_s: Some(gamma),
+                vel_kms: vel.clone(),
+                flux: flux.clone(),
+                flux_err: vec![0.02; vel.len()],
+                resolving_power: Some(20_000.0),
+                lsf: None,
+            }],
+            resolving_power: Some(20_000.0),
+            lsf: None,
+            initial_components,
+            max_iterations: Some(60),
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            object_name: Some("tie-chain-test".into()),
+        };
+
+        // 1. Cyclic tie_v_to (0 -> 1 -> 0) returns Err
+        let cyc_v = mk_req(vec![
+            VoigtComponentGuess {
+                v_center_kms: 10.0,
+                log10_n_cm2: 13.6,
+                b_kms: 20.0,
+                fixed: false,
+                fix_v: false,
+                fix_log_n: false,
+                fix_b: false,
+                tie_v_to: Some(1),
+                tie_b_to: None,
+            },
+            VoigtComponentGuess {
+                v_center_kms: 12.0,
+                log10_n_cm2: 13.9,
+                b_kms: 20.0,
+                fixed: false,
+                fix_v: false,
+                fix_log_n: false,
+                fix_b: false,
+                tie_v_to: Some(0),
+                tie_b_to: None,
+            },
+        ]);
+        let err_v = fit_voigt_lm(&cyc_v).unwrap_err();
+        assert!(err_v.to_lowercase().contains("cyclic"), "unexpected err: {err_v}");
+
+        // 2. Cyclic tie_b_to (0 -> 1 -> 2 -> 1) returns Err
+        let cyc_b = mk_req(vec![
+            VoigtComponentGuess {
+                v_center_kms: 10.0,
+                log10_n_cm2: 13.6,
+                b_kms: 20.0,
+                fixed: false,
+                fix_v: false,
+                fix_log_n: false,
+                fix_b: false,
+                tie_v_to: None,
+                tie_b_to: Some(1),
+            },
+            VoigtComponentGuess {
+                v_center_kms: 12.0,
+                log10_n_cm2: 13.8,
+                b_kms: 21.0,
+                fixed: false,
+                fix_v: false,
+                fix_log_n: false,
+                fix_b: false,
+                tie_v_to: None,
+                tie_b_to: Some(2),
+            },
+            VoigtComponentGuess {
+                v_center_kms: 14.0,
+                log10_n_cm2: 14.0,
+                b_kms: 22.0,
+                fixed: false,
+                fix_v: false,
+                fix_log_n: false,
+                fix_b: false,
+                tie_v_to: None,
+                tie_b_to: Some(1),
+            },
+        ]);
+        let err_b = fit_voigt_lm(&cyc_b).unwrap_err();
+        assert!(err_b.to_lowercase().contains("cyclic"), "unexpected err: {err_b}");
+
+        // 3. Acyclic chain 0 -> 1 -> 2 path-compresses to 0 -> 2, 1 -> 2
+        let chain = mk_req(vec![
+            VoigtComponentGuess {
+                v_center_kms: -30.0,
+                log10_n_cm2: 13.7,
+                b_kms: 10.0,
+                fixed: false,
+                fix_v: false,
+                fix_log_n: true,
+                fix_b: false,
+                tie_v_to: Some(1),
+                tie_b_to: Some(1),
+            },
+            VoigtComponentGuess {
+                v_center_kms: -10.0,
+                log10_n_cm2: 13.8,
+                b_kms: 15.0,
+                fixed: false,
+                fix_v: false,
+                fix_log_n: true,
+                fix_b: false,
+                tie_v_to: Some(2),
+                tie_b_to: Some(2),
+            },
+            VoigtComponentGuess {
+                v_center_kms: 12.0,
+                log10_n_cm2: 14.0,
+                b_kms: 25.0,
+                fixed: false,
+                fix_v: false,
+                fix_log_n: true,
+                fix_b: false,
+                tie_v_to: None,
+                tie_b_to: None,
+            },
+        ]);
+        let fit = fit_voigt_lm(&chain).unwrap();
+        assert!(fit.converged, "chained tie fit did not converge");
+        assert_eq!(fit.components[0].tie_v_to, Some(2));
+        assert_eq!(fit.components[1].tie_v_to, Some(2));
+        assert_eq!(fit.components[2].tie_v_to, None);
+        assert_eq!(fit.components[0].tie_b_to, Some(2));
+        assert_eq!(fit.components[1].tie_b_to, Some(2));
+        assert_eq!(fit.components[2].tie_b_to, None);
+        for i in 0..2 {
+            assert!((fit.components[i].v_center_kms - fit.components[2].v_center_kms).abs() < 1e-12);
+            assert!((fit.components[i].b_kms - fit.components[2].b_kms).abs() < 1e-12);
+            assert_eq!(fit.components[i].v_err_kms, fit.components[2].v_err_kms);
+            assert_eq!(fit.components[i].b_err_kms, fit.components[2].b_err_kms);
+        }
+        assert!((fit.components[2].v_center_kms - 15.0).abs() < 0.05);
+        assert!((fit.components[2].b_kms - 22.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn test_parse_fits_1d_spectrum_skips_multibyte_image_extension() {
+        fn fits_header_block(cards: &[&str]) -> Vec<u8> {
+            let mut hdr = vec![b' '; FITS_BLOCK_BYTES];
+            for (i, card) in cards.iter().enumerate() {
+                let bytes = card.as_bytes();
+                let len = bytes.len().min(80);
+                hdr[i * 80..i * 80 + len].copy_from_slice(&bytes[..len]);
+            }
+            let end_off = cards.len() * 80;
+            hdr[end_off..end_off + 3].copy_from_slice(b"END");
+            hdr
+        }
+
+        let mut payload = Vec::new();
+        // Primary HDU: NAXIS=0
+        payload.extend_from_slice(&fits_header_block(&[
+            "SIMPLE  =                    T",
+            "BITPIX  =                    8",
+            "NAXIS   =                    0",
+            "EXTEND  =                    T",
+        ]));
+
+        // Non-BINTABLE IMAGE extension: BITPIX=-32 (4 bytes/elem), NAXIS=1, NAXIS1=1000
+        // Data is 4000 bytes -> padded to 2 * 2880 = 5760 bytes.
+        // Without (|BITPIX| / 8), skipping would only advance 1000 -> 2880 bytes and miss the BINTABLE.
+        payload.extend_from_slice(&fits_header_block(&[
+            "XTENSION= 'IMAGE   '",
+            "BITPIX  =                  -32",
+            "NAXIS   =                    1",
+            "NAXIS1  =                 1000",
+            "PCOUNT  =                    0",
+            "GCOUNT  =                    1",
+        ]));
+        payload.extend_from_slice(&vec![0u8; 2 * FITS_BLOCK_BYTES]);
+
+        // BINTABLE extension with 6 rows of (VEL: 1D, FLUX: 1D) -> NAXIS1 = 16, NAXIS2 = 6
+        let n_rows = 6usize;
+        payload.extend_from_slice(&fits_header_block(&[
+            "XTENSION= 'BINTABLE'",
+            "BITPIX  =                    8",
+            "NAXIS   =                    2",
+            "NAXIS1  =                   16",
+            "NAXIS2  =                    6",
+            "PCOUNT  =                    0",
+            "GCOUNT  =                    1",
+            "TFIELDS =                    2",
+            "TTYPE1  = 'VEL     '",
+            "TFORM1  = '1D      '",
+            "TTYPE2  = 'FLUX    '",
+            "TFORM2  = '1D      '",
+        ]));
+        let mut tbl = Vec::with_capacity(FITS_BLOCK_BYTES);
+        for i in 0..n_rows {
+            let v = -100.0 + i as f64 * 40.0;
+            let f = 0.8 + i as f64 * 0.02;
+            tbl.extend_from_slice(&v.to_be_bytes());
+            tbl.extend_from_slice(&f.to_be_bytes());
+        }
+        tbl.resize(FITS_BLOCK_BYTES, 0);
+        payload.extend_from_slice(&tbl);
+
+        let parsed = parse_fits_1d_spectrum(&payload, Some("skip-img.fits"), None, None, None)
+            .expect("should skip multi-byte IMAGE extension and parse BINTABLE");
+        assert_eq!(parsed.format, "fits-bintable");
+        assert_eq!(parsed.vel_kms.len(), n_rows);
+        assert!((parsed.vel_kms[0] - (-100.0)).abs() < 1e-12);
+        assert!((parsed.vel_kms[n_rows - 1] - 100.0).abs() < 1e-12);
     }
 }
