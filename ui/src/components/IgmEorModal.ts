@@ -2841,14 +2841,21 @@ export class IgmEorModal {
     drawWedgeLine(cyl.wedge_slope_horizon, '#fbbf24', true);
     drawWedgeLine(cyl.wedge_slope_fov, '#38bdf8', false);
 
-    // Region annotations
+    // Region annotations with translucent dark scrims for WCAG AA contrast on bright colormap cells
     ctx.font = `bold 11px ${UI_SANS}`;
+    const eorLabel = 'EoR Window (Clean)';
+    const wedgeLabel = 'Foreground Wedge';
+    const eorW = ctx.measureText(eorLabel).width;
+    const wedgeW = ctx.measureText(wedgeLabel).width;
+    ctx.fillStyle = 'rgba(10, 14, 22, 0.72)';
+    ctx.fillRect(pad.l + 6, pad.t + 8, eorW + 8, 17);
+    ctx.fillRect(pad.l + pw - wedgeW - 14, pad.t + ph - 24, wedgeW + 8, 17);
     ctx.fillStyle = '#ffffff';
     ctx.textAlign = 'left';
-    ctx.fillText('EoR Window (Clean)', pad.l + 10, pad.t + 20);
+    ctx.fillText(eorLabel, pad.l + 10, pad.t + 20);
     ctx.fillStyle = '#fde68a';
     ctx.textAlign = 'right';
-    ctx.fillText('Foreground Wedge', pad.l + pw - 10, pad.t + ph - 12);
+    ctx.fillText(wedgeLabel, pad.l + pw - 10, pad.t + ph - 12);
 
     ctx.restore();
 

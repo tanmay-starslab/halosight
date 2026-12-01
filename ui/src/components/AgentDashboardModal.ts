@@ -790,6 +790,13 @@ export class AgentDashboardModal {
     this.openerEl = null;
   }
 
+  destroy(): void {
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('cgs:ai-config-changed', this.onAiConfigChanged);
+    }
+    this.el.remove();
+  }
+
   setTab(tab: AgentDashboardTab): void {
     if (this.activeTab === tab) return;
     this.activeTab = tab;
