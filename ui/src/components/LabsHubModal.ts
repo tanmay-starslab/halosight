@@ -62,6 +62,9 @@ export type LabHubActionKey =
   | 'onOpenPdrAstrochem'
   | 'onOpenGalacticDynamics'
   | 'onOpenMockSps'
+  | 'onOpenPpxfToolkit'
+  | 'onOpenProspectorToolkit'
+  | 'onOpenCigaleToolkit'
   | 'onOpenSedFitter'
   | 'onOpenTimeSeries'
   | 'onOpenScaleLadder'
@@ -72,10 +75,12 @@ export type LabHubActionKey =
   | 'onOpenSkirtToolkit'
   | 'onOpenProtoDisk'
   | 'onOpenStellarWind'
+  | 'onOpenPynebToolkit'
   | 'onOpenXrismSz'
   | 'onOpenGwSmbh'
   | 'onOpenAgnSmbh'
   | 'onOpenXrayBinary'
+  | 'onOpenXspecToolkit'
   | 'onOpenNeutronStar'
   | 'onOpenBlazarNeutrino'
   | 'onOpenGrbAfterglow'
@@ -384,6 +389,33 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['sps', 'sed', 'stellar population', 'dust', 'attenuation'],
   },
   {
+    id: 'ppxf-toolkit',
+    actionKey: 'onOpenPpxfToolkit',
+    title: 'pPXF Kinematics Studio',
+    description: 'Fit Gauss-Hermite stellar LOSVD and nebular emission lines.',
+    category: 'cgm-spectroscopy',
+    icon: 'jwst-prism',
+    keywords: ['ppxf', 'losvd', 'kinematics', 'gauss-hermite', 'sigma', 'cappellari', 'emission'],
+  },
+  {
+    id: 'prospector-toolkit',
+    actionKey: 'onOpenProspectorToolkit',
+    title: 'Prospector SED Studio',
+    description: 'Dual-engine FSPS SED modeling, continuity SFH, and dynesty script export.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['prospector', 'fsps', 'sed', 'sfh', 'dynesty', 'kriek', 'agn'],
+  },
+  {
+    id: 'cigale-toolkit',
+    actionKey: 'onOpenCigaleToolkit',
+    title: 'CIGALE UV-to-Radio SED',
+    description: 'Energy-balance stellar, dust, AGN torus, and radio SEDs with pcigale.ini export.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['cigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio', 'pcigale'],
+  },
+  {
     id: 'sed-fitter',
     actionKey: 'onOpenSedFitter',
     title: 'Broadband SED MCMC Fitter',
@@ -473,6 +505,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     icon: 'shockwave',
     keywords: ['stellar wind', 'bubble', 'weaver', 'feedback', 'shock'],
   },
+  {
+    id: 'pyneb-toolkit',
+    actionKey: 'onOpenPynebToolkit',
+    title: 'PyNeb Nebular Diagnostics',
+    description: 'Solve 5-level nebular diagnostics, ionic abundances, and ICFs.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['pyneb', 'nebular', 'oiii', 'nii', 'sii', 'oii', 'ariv', 'abundance', 'icf'],
+  },
 
   // 3. High-Energy & Clusters (12)
   {
@@ -510,6 +551,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'high-energy',
     icon: 'explainer',
     keywords: ['xray', 'binary', 'xrb', 'accretion', 'corona', 'black hole'],
+  },
+  {
+    id: 'xspec-toolkit',
+    actionKey: 'onOpenXspecToolkit',
+    title: 'XSPEC / Sherpa Spectral Studio',
+    description: 'Fit 0.3-10 keV X-ray spectra with phabs, apec, powerlaw, and diskbb.',
+    category: 'high-energy',
+    icon: 'explainer',
+    keywords: ['xspec', 'sherpa', 'xray', 'phabs', 'apec', 'diskbb', 'cstat', 'chandra', 'xmm', 'xrism'],
   },
   {
     id: 'neutron-star',

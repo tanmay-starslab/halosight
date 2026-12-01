@@ -77,9 +77,9 @@ afterEach(() => {
 });
 
 describe('ExternalToolkitSpec registry', () => {
-  it('pre-populates all 7 flagship toolkits with complete metadata and citations', () => {
-    const expectedIds = ['prospector', 'cloudy', 'trident', 'galfit', 'vpfit', 'ppxf', 'skirt'];
-    assert.equal(FLAGSHIP_TOOLKIT_SPECS.length, 7);
+  it('pre-populates all flagship toolkits with complete metadata and citations', () => {
+    const expectedIds = ['prospector', 'cloudy', 'trident', 'galfit', 'vpfit', 'ppxf', 'pyneb', 'cigale', 'xspec', 'skirt'];
+    assert.equal(FLAGSHIP_TOOLKIT_SPECS.length, expectedIds.length);
     assert.equal(PLANNED_TOOLKIT_CAPACITY, 38);
 
     const registry = getToolkitRegistry();
@@ -128,7 +128,8 @@ describe('ExternalToolkitSpec registry', () => {
   });
 
   it('supports clean extensibility up to 38 planned toolkits and rejects invalid IDs', () => {
-    for (let i = FLAGSHIP_TOOLKIT_SPECS.length + 1; i <= PLANNED_TOOLKIT_CAPACITY; i++) {
+    const initialCount = getToolkitRegistry().length;
+    for (let i = initialCount + 1; i <= PLANNED_TOOLKIT_CAPACITY; i++) {
       const extra: ExternalToolkitSpec = {
         id: `planned-toolkit-${i}`,
         name: `Planned Toolkit ${i}`,
@@ -166,7 +167,10 @@ describe('ExternalToolkitSpec registry', () => {
     assert.equal(filterToolkitSpecs('voigt absorber').map((s) => s.id).join(','), 'vpfit');
     assert.equal(filterToolkitSpecs('sersic').map((s) => s.id).join(','), 'galfit');
     assert.equal(filterToolkitSpecs('fsps sed').map((s) => s.id).join(','), 'prospector');
-    assert.equal(filterToolkitSpecs('', 'photoionization').map((s) => s.id).join(','), 'cloudy');
+    assert.equal(filterToolkitSpecs('xspec sherpa').map((s) => s.id).join(','), 'xspec');
+    assert.equal(filterToolkitSpecs('pcigale radio').map((s) => s.id).join(','), 'cigale');
+    assert.equal(filterToolkitSpecs('', 'photoionization').map((s) => s.id).join(','), 'cloudy,pyneb');
+    assert.equal(filterToolkitSpecs('', 'high-energy').map((s) => s.id).join(','), 'xspec');
     assert.equal(filterToolkitSpecs('ppxf', 'morphology').length, 0);
   });
 
