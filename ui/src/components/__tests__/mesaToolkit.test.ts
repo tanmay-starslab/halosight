@@ -4,8 +4,10 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   MESA_PRESETS,
+  buildMesaPopoutUrl,
   formatMesaFinite,
   formatMesaLifetime,
+  parseMesaUrlConfig,
 } from '../MesaToolkitModal';
 import {
   generateCanonicalDeckPreview,
@@ -99,5 +101,60 @@ describe('MesaToolkitModal (MESA 1D Stellar Evolution & Kippenhahn Studio)', () 
     assert.ok(main.includes("'mesaToolkit'"));
     assert.ok(main.includes("case 'mesa':"));
     assert.ok(!main.includes('const dlToolkit ='), 'must not duplicate ?toolkit= handling');
+    assert.ok(
+      main.includes('openLabByDeepLinkId(deepLinkLabId, urlPreset)'),
+      'ToolkitPopoutView Launch Native Engine must forward URL preset param',
+    );
+  });
+
+  it('preserves selected presets and custom slider configs across Pop Out and avoids stale presets', () => {
+    const code = readSrc('components/MesaToolkitModal.ts');
+    assert.ok(
+      code.includes('preset: this.config.preset,'),
+      'runModel must pass this.config.preset directly without stale fallback',
+    );
+    assert.ok(
+      !code.includes('this.config.preset ?? this.activePreset'),
+      'must not fall back to stale activePreset after slider edits',
+    );
+
+    const presetUrl = buildMesaPopoutUrl('https://halosight.local/?toolkit=mesa', {
+      preset: 'massive_15msun',
+      ...MESA_PRESETS.massive_15msun,
+    });
+    const parsedPresetUrl = new URL(presetUrl);
+    assert.equal(parsedPresetUrl.searchParams.get('toolkit'), null);
+    assert.equal(parsedPresetUrl.searchParams.get('lab'), 'mesa');
+    assert.equal(parsedPresetUrl.searchParams.get('popout'), '1');
+    assert.equal(parsedPresetUrl.searchParams.get('preset'), 'massive_15msun');
+    assert.deepEqual(parseMesaUrlConfig(parsedPresetUrl.search), {
+      preset: 'massive_15msun',
+    });
+
+    const customUrl = buildMesaPopoutUrl('https://halosight.local/?preset=solar_1msun', {
+      preset: null,
+      initial_mass_msun: 7.5,
+      metallicity_z: 0.004,
+      overshoot_f_ov: 0.025,
+      wind_scheme: 'dutch',
+      wind_eta: 0.65,
+      mixing_length_alpha: 1.9,
+      n_steps: 140,
+      project_name: 'custom_7p5msun',
+    });
+    const parsedCustomUrl = new URL(customUrl);
+    assert.equal(parsedCustomUrl.searchParams.get('preset'), null);
+    assert.equal(parsedCustomUrl.searchParams.get('lab'), 'mesa');
+    assert.equal(parsedCustomUrl.searchParams.get('popout'), '1');
+    assert.deepEqual(parseMesaUrlConfig(parsedCustomUrl.search), {
+      preset: null,
+      initial_mass_msun: 7.5,
+      metallicity_z: 0.004,
+      overshoot_f_ov: 0.025,
+      wind_scheme: 'dutch',
+      wind_eta: 0.65,
+      mixing_length_alpha: 1.9,
+      project_name: 'custom_7p5msun',
+    });
   });
 });

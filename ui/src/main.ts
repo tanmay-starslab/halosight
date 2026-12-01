@@ -2446,9 +2446,14 @@ function bootstrap(): void {
         return true;
       case 'mesa':
       case 'mesa-toolkit':
-      case 'mesa-studio':
-        openMesaToolkit({ presetId: presetId ?? null });
+      case 'mesa-studio': {
+        const params = new URLSearchParams(window.location.search);
+        openMesaToolkit({
+          presetId: presetId ?? null,
+          popout: params.get('popout') === '1',
+        });
         return true;
+      }
       case 'lensing':
       case 'lensing-phase-space':
         openLensingPhaseSpace();
@@ -4977,7 +4982,8 @@ function bootstrap(): void {
 
   const toolkitPopoutView = new ToolkitPopoutView({
     onLaunchNativeLab: (deepLinkLabId) => {
-      openLabByDeepLinkId(deepLinkLabId);
+      const urlPreset = new URLSearchParams(window.location.search).get('preset')?.trim() || null;
+      openLabByDeepLinkId(deepLinkLabId, urlPreset);
     },
     onSelectToolkit: (nextToolkitId) => {
       activateToolkitPopout(nextToolkitId);

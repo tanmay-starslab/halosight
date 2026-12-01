@@ -186,6 +186,105 @@ export function formatMesaLifetime(myr: number | null | undefined): string {
   return `${myr.toFixed(1)} Myr`;
 }
 
+const MESA_WIND_SCHEMES: ReadonlySet<string> = new Set(['reimers', 'blocker', 'dutch', 'none']);
+
+export function buildMesaPopoutUrl(baseHref: string, config: MesaRunConfig): string {
+  const url = new URL(baseHref);
+  url.searchParams.delete('toolkit');
+  url.searchParams.set('lab', 'mesa');
+  url.searchParams.set('popout', '1');
+  for (const key of ['preset', 'mass', 'z', 'fov', 'wind', 'eta', 'alpha', 'project']) {
+    url.searchParams.delete(key);
+  }
+  if (config.preset && config.preset in MESA_PRESETS) {
+    url.searchParams.set('preset', config.preset);
+    const basePreset = MESA_PRESETS[config.preset as MesaPresetId];
+    if (config.project_name && config.project_name !== basePreset.project_name) {
+      url.searchParams.set('project', config.project_name);
+    }
+  } else {
+    url.searchParams.set('mass', String(config.initial_mass_msun));
+    url.searchParams.set('z', String(config.metallicity_z));
+    url.searchParams.set('fov', String(config.overshoot_f_ov));
+    url.searchParams.set('wind', config.wind_scheme);
+    url.searchParams.set('eta', String(config.wind_eta));
+    url.searchParams.set('alpha', String(config.mixing_length_alpha));
+    if (config.project_name) {
+      url.searchParams.set('project', config.project_name);
+    }
+  }
+  return url.toString();
+}
+
+export function parseMesaUrlConfig(search: string): Partial<MesaRunConfig> | null {
+  const params = new URLSearchParams(search);
+  const out: Partial<MesaRunConfig> = {};
+  let hasAny = false;
+  let hasCustomOverride = false;
+
+  const rawPreset = params.get('preset')?.trim() ?? '';
+  if (rawPreset && rawPreset in MESA_PRESETS) {
+    out.preset = rawPreset;
+    hasAny = true;
+  }
+
+  const readFinite = (key: string, min: number, max: number): number | null => {
+    const raw = params.get(key);
+    if (raw === null || raw.trim() === '') return null;
+    const v = Number.parseFloat(raw);
+    if (!Number.isFinite(v)) return null;
+    return Math.min(max, Math.max(min, v));
+  };
+
+  const mass = readFinite('mass', 0.5, 60.0);
+  if (mass !== null) {
+    out.initial_mass_msun = mass;
+    hasAny = true;
+    hasCustomOverride = true;
+  }
+  const z = readFinite('z', 0.0001, 0.04);
+  if (z !== null) {
+    out.metallicity_z = z;
+    hasAny = true;
+    hasCustomOverride = true;
+  }
+  const fov = readFinite('fov', 0.0, 0.05);
+  if (fov !== null) {
+    out.overshoot_f_ov = fov;
+    hasAny = true;
+    hasCustomOverride = true;
+  }
+  const rawWind = params.get('wind')?.trim().toLowerCase() ?? '';
+  if (rawWind && MESA_WIND_SCHEMES.has(rawWind)) {
+    out.wind_scheme = rawWind as MesaWindScheme;
+    hasAny = true;
+    hasCustomOverride = true;
+  }
+  const eta = readFinite('eta', 0.0, 3.0);
+  if (eta !== null) {
+    out.wind_eta = eta;
+    hasAny = true;
+    hasCustomOverride = true;
+  }
+  const alpha = readFinite('alpha', 1.0, 2.5);
+  if (alpha !== null) {
+    out.mixing_length_alpha = alpha;
+    hasAny = true;
+    hasCustomOverride = true;
+  }
+  const project = params.get('project')?.trim() ?? '';
+  if (project) {
+    out.project_name = project.slice(0, 48);
+    hasAny = true;
+  }
+
+  if (!hasAny) return null;
+  if (hasCustomOverride) {
+    out.preset = null;
+  }
+  return out;
+}
+
 export class MesaToolkitModal {
   public readonly el: HTMLDivElement;
   private readonly opts: MesaToolkitModalOptions;
@@ -193,7 +292,6 @@ export class MesaToolkitModal {
   private openState = false;
   private popoutMode = false;
   private activeTab: MesaTabId = 'hr';
-  private activePreset: MesaPresetId = 'solar_1msun';
   private loading = false;
   private errorMsg: string | null = null;
   private result: MesaRunResponse | null = null;
@@ -239,12 +337,50 @@ export class MesaToolkitModal {
 
   public open(options?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void {
     this.popoutMode = Boolean(options?.popout);
-    const requestedPreset = options?.presetId ?? options?.preset ?? null;
+    const urlConfig =
+      typeof window !== 'undefined' ? parseMesaUrlConfig(window.location.search) : null;
+    const requestedPreset = options?.presetId ?? options?.preset ?? (urlConfig?.preset ?? null);
+    let configChanged = false;
     if (requestedPreset && requestedPreset in MESA_PRESETS) {
       this.applyPreset(requestedPreset as MesaPresetId, false);
+      configChanged = true;
+    }
+    if (urlConfig) {
+      if (urlConfig.initial_mass_msun !== undefined) {
+        this.config.initial_mass_msun = urlConfig.initial_mass_msun;
+        configChanged = true;
+      }
+      if (urlConfig.metallicity_z !== undefined) {
+        this.config.metallicity_z = urlConfig.metallicity_z;
+        configChanged = true;
+      }
+      if (urlConfig.overshoot_f_ov !== undefined) {
+        this.config.overshoot_f_ov = urlConfig.overshoot_f_ov;
+        configChanged = true;
+      }
+      if (urlConfig.wind_scheme !== undefined) {
+        this.config.wind_scheme = urlConfig.wind_scheme;
+        configChanged = true;
+      }
+      if (urlConfig.wind_eta !== undefined) {
+        this.config.wind_eta = urlConfig.wind_eta;
+        configChanged = true;
+      }
+      if (urlConfig.mixing_length_alpha !== undefined) {
+        this.config.mixing_length_alpha = urlConfig.mixing_length_alpha;
+        configChanged = true;
+      }
+      if (urlConfig.project_name !== undefined) {
+        this.config.project_name = urlConfig.project_name;
+        configChanged = true;
+      }
+      if (urlConfig.preset === null) {
+        this.config.preset = null;
+        configChanged = true;
+      }
     }
     this.ensureDom();
-    if (requestedPreset && requestedPreset in MESA_PRESETS) {
+    if (configChanged) {
       this.syncInputsFromConfig();
     }
     this.el.hidden = false;
@@ -324,7 +460,6 @@ export class MesaToolkitModal {
   private applyPreset(presetId: MesaPresetId, triggerRun = true): void {
     const p = MESA_PRESETS[presetId];
     if (!p) return;
-    this.activePreset = presetId;
     this.config = {
       preset: presetId,
       initial_mass_msun: p.initial_mass_msun,
@@ -369,7 +504,7 @@ export class MesaToolkitModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          preset: this.config.preset ?? this.activePreset,
+          preset: this.config.preset,
           initial_mass_msun: this.config.initial_mass_msun,
           metallicity_z: this.config.metallicity_z,
           overshoot_f_ov: this.config.overshoot_f_ov,
@@ -610,10 +745,8 @@ export class MesaToolkitModal {
     });
 
     this.el.querySelector('.mesa-popout-btn')?.addEventListener('click', () => {
-      const url = new URL(window.location.href);
-      url.searchParams.set('toolkit', 'mesa');
-      url.searchParams.set('preset', this.activePreset);
-      window.open(url.toString(), '_blank', 'noopener,noreferrer');
+      const popoutUrl = buildMesaPopoutUrl(window.location.href, this.config);
+      window.open(popoutUrl, '_blank', 'noopener,noreferrer');
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-mesa-preset]').forEach((btn) => {
@@ -646,6 +779,7 @@ export class MesaToolkitModal {
         if (!Number.isFinite(v)) return;
         assign(v);
         if (valEl) valEl.textContent = v.toFixed(digits);
+        this.updatePresetButtonState();
         this.scheduleRun();
       });
     };
@@ -675,6 +809,7 @@ export class MesaToolkitModal {
     windSel?.addEventListener('change', () => {
       this.config.wind_scheme = windSel.value as MesaWindScheme;
       this.config.preset = null;
+      this.updatePresetButtonState();
       this.scheduleRun();
     });
 
@@ -739,8 +874,12 @@ export class MesaToolkitModal {
     setText('alpha', this.config.mixing_length_alpha.toFixed(2));
     setVal('#mesa-project-input', this.config.project_name);
 
+    this.updatePresetButtonState();
+  }
+
+  private updatePresetButtonState(): void {
     this.el.querySelectorAll<HTMLButtonElement>('[data-mesa-preset]').forEach((btn) => {
-      const active = btn.dataset.mesaPreset === this.activePreset && this.config.preset !== null;
+      const active = this.config.preset !== null && btn.dataset.mesaPreset === this.config.preset;
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
   }

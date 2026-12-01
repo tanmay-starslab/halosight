@@ -32,16 +32,27 @@ pub struct MesaApiRunRequest {
 }
 
 impl MesaApiRunRequest {
-    fn into_core_request(self) -> MesaToolkitRequest {
-        let mut base = self
+    fn into_core_request(self) -> Result<MesaToolkitRequest, String> {
+        let normalized_preset = self
             .preset
             .as_deref()
-            .and_then(mesa_preset_request)
-            .unwrap_or_default();
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-        if let Some(p) = self.preset {
-            base.preset = Some(p);
-        }
+        let mut base = if let Some(preset_id) = normalized_preset {
+            mesa_preset_request(preset_id).ok_or_else(|| {
+                format!(
+                    "Unknown MESA preset '{}'. Valid presets: solar_1msun, intermediate_5msun, massive_15msun, massive_40msun_wr, metal_poor_pop2",
+                    preset_id
+                )
+            })?
+        } else {
+            MesaToolkitRequest {
+                preset: None,
+                ..Default::default()
+            }
+        };
+
         if let Some(m) = self.initial_mass_msun {
             base.initial_mass_msun = m;
         }
@@ -66,7 +77,7 @@ impl MesaApiRunRequest {
         if let Some(name) = self.project_name {
             base.project_name = name;
         }
-        base
+        Ok(base)
     }
 }
 
@@ -84,7 +95,16 @@ pub async fn mesa_status_handler() -> Response {
 
 /// `POST /api/toolkits/mesa/run`
 pub async fn mesa_run_handler(Json(req): Json<MesaApiRunRequest>) -> Response {
-    let core_req = req.into_core_request();
+    let core_req = match req.into_core_request() {
+        Ok(r) => r,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
     let res = tokio::task::spawn_blocking(move || -> MesaToolkitResult {
         run_mesa_toolkit(&core_req)
     })
@@ -187,6 +207,53 @@ mod tests {
         assert!(val.get("python_executable").is_none());
         assert!(val.get("mesa_dir").is_none());
         assert!(val["install_hint"].as_str().unwrap().contains("mesa-reader"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_toolkits_mesa_run_rejects_unknown_preset_with_400() {
+        let (app, tmp) = test_app();
+
+        let body_json = serde_json::json!({
+            "preset": "massive_15msnu"
+        });
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/mesa/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body_json.to_string()))
+            .unwrap();
+
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(val["error"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown MESA preset 'massive_15msnu'"));
+
+        // Custom run with null preset succeeds and does not echo a stale preset ID
+        let custom_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/mesa/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "preset": null,
+                    "initial_mass_msun": 7.5
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let custom_resp = app.oneshot(custom_req).await.unwrap();
+        assert_eq!(custom_resp.status(), StatusCode::OK);
+        let custom_bytes = custom_resp.into_body().collect().await.unwrap().to_bytes();
+        let custom_val: serde_json::Value = serde_json::from_slice(&custom_bytes).unwrap();
+        assert!(custom_val["config"]["preset"].is_null());
+        assert_eq!(custom_val["config"]["initial_mass_msun"], 7.5);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

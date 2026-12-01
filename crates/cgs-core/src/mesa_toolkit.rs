@@ -767,6 +767,9 @@ pub fn run_mesa_toolkit(req: &MesaToolkitRequest) -> MesaToolkitResult {
     let u_he = 0.82;
     let u_agb = if is_massive { 0.95 } else { 0.92 };
 
+    // Convex Hertzsprung-Gap / subgiant luminosity endpoint shared by SGB and RGB/RSG tracks
+    let sgb_end_log_l = lerp(tams_log_l, rgb_tip_log_l, if is_massive { 0.15 } else { 0.20 });
+
     let mut track = Vec::with_capacity(n_steps);
     let mut current_mass = m0;
     let mut prev_age_yr = 0.0;
@@ -868,7 +871,7 @@ pub fn run_mesa_toolkit(req: &MesaToolkitRequest) -> MesaToolkitResult {
             let p = ((u - u_tams) / (u_sgb - u_tams)).clamp(0.0, 1.0);
             let s = smoothstep(p);
             let age = tau_ms + tau_sgb * p;
-            let sgb_log_l = lerp(tams_log_l, (tams_log_l + rgb_tip_log_l) * 0.42, s);
+            let sgb_log_l = lerp(tams_log_l, sgb_end_log_l, s);
             let sgb_log_teff = lerp(
                 stefan_boltzmann_log_teff(tams_log_l, tams_log_r),
                 hayashi_log_teff + 0.04,
@@ -916,8 +919,7 @@ pub fn run_mesa_toolkit(req: &MesaToolkitRequest) -> MesaToolkitResult {
             let p = ((u - u_sgb) / (u_rgb - u_sgb)).clamp(0.0, 1.0);
             let s = smoothstep(p);
             let age = tau_ms + tau_sgb + tau_rgb * p;
-            let start_l = (tams_log_l + rgb_tip_log_l) * 0.42;
-            let log_l = lerp(start_l, rgb_tip_log_l, p.powf(0.85));
+            let log_l = lerp(sgb_end_log_l, rgb_tip_log_l, p.powf(0.85));
             let log_teff = lerp(hayashi_log_teff + 0.04, rgb_tip_log_teff, s);
             let log_r = 0.5 * (log_l - 4.0 * (log_teff - LOG_T_EFF_SUN));
             let tc_end = if is_massive { 8.22 } else { 8.02 };
@@ -1690,6 +1692,42 @@ mod tests {
         assert!(wr.summary.max_conv_core_frac > high.summary.max_conv_core_frac);
         assert!(wr.summary.remnant_type.contains("Black Hole"));
         assert!(high.summary.remnant_type.contains("Neutron Star"));
+    }
+
+    #[test]
+    fn massive_stars_evolve_smoothly_across_hertzsprung_gap_without_luminosity_crash() {
+        for preset in ["massive_15msun", "massive_40msun_wr"] {
+            let req = mesa_preset_request(preset).expect("massive preset must exist");
+            let res = run_mesa_toolkit(&req);
+            let tams = res
+                .markers
+                .iter()
+                .find(|m| m.id == "tams")
+                .expect("TAMS marker must exist");
+            let subgiant_pts: Vec<&MesaTrackPoint> = res
+                .track
+                .iter()
+                .filter(|pt| pt.phase == MesaPhase::Subgiant)
+                .collect();
+            assert!(!subgiant_pts.is_empty(), "{preset} must include subgiant/Hertzsprung-gap steps");
+
+            let mut prev_log_l = tams.log_l_lsun;
+            for pt in &subgiant_pts {
+                assert!(
+                    pt.log_l_lsun >= tams.log_l_lsun - 1e-6,
+                    "{preset}: unphysical post-TAMS luminosity crash: {} < TAMS {}",
+                    pt.log_l_lsun,
+                    tams.log_l_lsun
+                );
+                assert!(
+                    pt.log_l_lsun >= prev_log_l - 1e-6,
+                    "{preset}: non-monotonic Hertzsprung-gap luminosity drop: {} < {}",
+                    pt.log_l_lsun,
+                    prev_log_l
+                );
+                prev_log_l = pt.log_l_lsun;
+            }
+        }
     }
 
     #[test]
