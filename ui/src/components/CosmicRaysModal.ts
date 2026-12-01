@@ -813,8 +813,8 @@ export class CosmicRaysModal {
 
           <div class="cr-ctrl-group"
             data-tip-title="Parallel Diffusion Coefficient"
-            data-tip="CR diffusivity kappa_parallel along magnetic field lines (FIRE-2 fiducial ~ 3e29 cm^2/s)."
-            data-tip-physics="log10(kappa_parallel / cm^2 s^-1) in [28.0, 30.0]"
+            data-tip="CR diffusivity κ∥ along magnetic field lines (FIRE-2 fiducial ~ 3 × 10²⁹ cm² s⁻¹)."
+            data-tip-physics="log₁₀(κ∥ / cm² s⁻¹) ∈ [28.0, 30.0]"
           >
             <span class="cr-ctrl-label">${formatMathHtml('$\\log_{10}\\kappa$')}<sub>\u2225</sub></span>
             <div class="cr-slider-wrap">
@@ -825,7 +825,7 @@ export class CosmicRaysModal {
 
           <div class="cr-ctrl-group"
             data-tip-title="SN CR Injection Efficiency"
-            data-tip="Fraction of core-collapse supernova kinetic energy (10^51 erg) accelerated into relativistic cosmic rays."
+            data-tip="Fraction of core-collapse supernova kinetic energy (10⁵¹ erg) accelerated into relativistic cosmic rays."
             data-tip-physics="E_dot_CR = epsilon_CR * E_SN * R_SN (fiducial 0.10)"
           >
             <span class="cr-ctrl-label">${formatMathHtml('$\\epsilon_{\\rm CR}$')}</span>
@@ -838,7 +838,7 @@ export class CosmicRaysModal {
           <div class="cr-ctrl-group"
             data-tip-title="Star Formation Rate"
             data-tip="Drives supernova CR luminosity E_dot_CR and positions the galaxy along the Fermi-LAT L_gamma - SFR relation."
-            data-tip-physics="SFR in [0.05, 300] M_sun yr^-1 (log slider)"
+            data-tip-physics="SFR ∈ [0.05, 300] M☉ yr⁻¹ (log slider)"
           >
             <span class="cr-ctrl-label">SFR</span>
             <div class="cr-slider-wrap">
@@ -856,7 +856,7 @@ export class CosmicRaysModal {
             aria-selected="true"
             data-tab="support"
             data-tip-title="Radial Pressure Support"
-            data-tip="Compare P_CR(r), P_th(r), and P_CR/P_th across Diffusion, Alfvén Streaming, and Combined transport."
+            data-tip="Compare P(CR)(r), P(th)(r), and P(CR)/P(th) across Diffusion, Alfvén Streaming, and Combined transport."
           >${formatMathHtml('$P_{\\rm CR}/P_{\\rm th}$ Radial Support & Streaming vs Diffusion')}</button>
           <button
             type="button"
@@ -874,7 +874,7 @@ export class CosmicRaysModal {
             aria-selected="false"
             data-tab="instability"
             data-tip-title="Thermal Instability and Ion Shift"
-            data-tip="Evaluate CR precipitation suppression (t_cool/t_ff)_CR and predicted Mg II, C IV, and O VI covering fraction boosts."
+            data-tip="Evaluate CR precipitation suppression (t(cool)/t(ff))CR and predicted Mg II, C IV, and O VI covering fraction boosts."
           >${formatMathHtml('CR-Modified $t_{\\rm cool}/t_{\\rm ff}$ & Ion Phase Shift')}</button>
           <button
             type="button"

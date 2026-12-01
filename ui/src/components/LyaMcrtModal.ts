@@ -14,6 +14,7 @@ import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
+import { safeFixed, safeScaledFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -716,7 +717,7 @@ export class LyaMcrtModal {
               <span class="lya-slider-hint">10<sup>3</sup> K (cold) to 10<sup>5</sup> K (warm CGM)</span>
             </div>
 
-            <div class="lya-slider-group" data-tip-title="Dust Optical Depth" data-tip="Dust absorption + Henyey-Greenstein scattering (albedo A = 0.32). tau_dust = 0 enforces f_esc = 1.0.">
+            <div class="lya-slider-group" data-tip-title="Dust Optical Depth" data-tip="Dust absorption + Henyey-Greenstein scattering (albedo A = 0.32). τ_dust = 0 enforces f(esc) = 1.0.">
               <div class="lya-slider-top">
                 <span>Dust Optical Depth &tau;<sub>dust</sub></span>
                 <span class="lya-slider-val" data-val="tau_dust">0.25</span>
@@ -725,7 +726,7 @@ export class LyaMcrtModal {
               <span class="lya-slider-hint">0.00 (dust-free) to 2.00 (dusty)</span>
             </div>
 
-            <div class="lya-slider-group" data-tip-title="Clumpy Covering Factor" data-tip="Gronke+16 multiphase clumping factor f_c; f_c < 1 opens optically thin interclump LyC channels.">
+            <div class="lya-slider-group" data-tip-title="Clumpy Covering Factor" data-tip="Gronke+16 multiphase clumping factor fc; fc < 1 opens optically thin interclump LyC channels.">
               <div class="lya-slider-top">
                 <span>Covering Factor <i>f</i><sub>c</sub></span>
                 <span class="lya-slider-val" data-val="clump_covering_factor">1.00</span>
@@ -967,28 +968,28 @@ export class LyaMcrtModal {
     this.kpiGridEl.innerHTML = `
       <div class="lya-kpi-card" data-tip-title="Peak Separation" data-tip="Velocity separation between blue and red Ly-alpha peaks; Delta v_peak < 300 km/s signals LyC escape.">
         <span class="lya-kpi-label">&Delta;<i>v</i><sub>peak</sub> [km s<sup>&minus;1</sup>]</span>
-        <span class="lya-kpi-val">${r.delta_v_peak_kms.toFixed(0)}</span>
-        <span class="lya-kpi-sub">Neufeld ref ${r.neufeld_delta_v_kms.toFixed(0)} km s<sup>&minus;1</sup></span>
+        <span class="lya-kpi-val">${safeFixed(r.delta_v_peak_kms, 0)}</span>
+        <span class="lya-kpi-sub">Neufeld ref ${safeFixed(r.neufeld_delta_v_kms, 0)} km s<sup>&minus;1</sup></span>
       </div>
       <div class="lya-kpi-card" data-tip-title="Blue-to-Red Flux Ratio" data-tip="B/R < 1 traces outflowing gas; B/R > 1 traces infalling cold streams.">
         <span class="lya-kpi-label">Blue / Red (<i>B</i>/<i>R</i>)</span>
-        <span class="lya-kpi-val">${r.blue_to_red_ratio.toFixed(2)}</span>
+        <span class="lya-kpi-val">${safeFixed(r.blue_to_red_ratio, 2)}</span>
         <span class="lya-kpi-sub">${escapeHtml(brClass)}</span>
       </div>
       <div class="lya-kpi-card" data-tip-title="Ly-alpha Escape Fraction" data-tip="Fraction of emitted Ly-alpha photon packets escaping without dust absorption.">
         <span class="lya-kpi-label"><i>f</i><sub>esc</sub>(Ly&alpha;)</span>
-        <span class="lya-kpi-val">${(r.f_esc_lya * 100).toFixed(1)}%</span>
-        <span class="lya-kpi-sub">${r.n_escaped.toLocaleString()} / ${r.n_photons.toLocaleString()} escaped</span>
+        <span class="lya-kpi-val">${safeScaledFixed(r.f_esc_lya, 100, 1)}%</span>
+        <span class="lya-kpi-sub">${Number.isFinite(r.n_escaped) ? r.n_escaped.toLocaleString() : '—'} / ${Number.isFinite(r.n_photons) ? r.n_photons.toLocaleString() : '—'} escaped</span>
       </div>
       <div class="lya-kpi-card" data-tip-title="LyC Escape Proxy" data-tip="Empirical Izotov+18 / Verhamme+15 Lyman-continuum escape fraction from peak separation and porous channels.">
         <span class="lya-kpi-label"><i>f</i><sub>esc</sub>(LyC) Proxy</span>
-        <span class="lya-kpi-val">${(r.f_esc_lyc_proxy * 100).toFixed(1)}%</span>
+        <span class="lya-kpi-val">${safeScaledFixed(r.f_esc_lyc_proxy, 100, 1)}%</span>
         <span class="lya-kpi-sub">${escapeHtml(r.lyc_regime.split('(')[0].trim())}</span>
       </div>
       <div class="lya-kpi-card" data-tip-title="Extended Halo Scale Length" data-tip="Exponential surface brightness scale length r_h compared to VLT/MUSE Leclercq+17 median (5.4 kpc).">
         <span class="lya-kpi-label">Halo Scale <i>r</i><sub>h</sub></span>
-        <span class="lya-kpi-val">${r.halo_scale_length_kpc.toFixed(1)} kpc</span>
-        <span class="lya-kpi-sub">mean <i>N</i><sub>scat</sub> = ${Math.round(r.mean_n_scat).toLocaleString()}</span>
+        <span class="lya-kpi-val">${safeFixed(r.halo_scale_length_kpc, 1)} kpc</span>
+        <span class="lya-kpi-sub">mean <i>N</i><sub>scat</sub> = ${Number.isFinite(r.mean_n_scat) ? Math.round(r.mean_n_scat).toLocaleString() : '—'}</span>
       </div>
     `;
   }
@@ -1389,8 +1390,12 @@ export class LyaMcrtModal {
     ctx.save();
     ctx.translate(16, pad.t + ph * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
-    ctx.fillText('LyC Escape Fraction f_esc(LyC)', 0, 0);
+    drawMathText(ctx, 'LyC Escape Fraction f_{esc}(LyC)', 0, 0, {
+      align: 'center',
+      color: pal.text,
+      size: 11.5,
+      weight: 600,
+    });
     ctx.restore();
   }
 
@@ -1508,9 +1513,14 @@ export class LyaMcrtModal {
     for (let rk = 0; rk <= rMax; rk += 10) {
       ctx.fillText(String(rk), toX(rk), pad.t + ph + 16);
     }
-    ctx.textAlign = 'right';
     for (let lsb = -20; lsb <= -16; lsb += 1) {
-      ctx.fillText(`10^${lsb}`, pad.l - 7, toY(lsb) + 4);
+      drawMathText(ctx, `10^{${lsb}}`, pad.l - 7, toY(lsb) + 4, {
+        align: 'right',
+        color: pal.muted,
+        size: 11,
+        weight: 500,
+        family: UI_MONO,
+      });
     }
 
     // Legend (top-right)
@@ -1540,7 +1550,12 @@ export class LyaMcrtModal {
     ctx.save();
     ctx.translate(15, pad.t + ph * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillText('SB_Lya [erg s^-1 cm^-2 arcsec^-2]', 0, 0);
+    drawMathText(ctx, 'SB_{Lyα} [erg s^{-1} cm^{-2} arcsec^{-2}]', 0, 0, {
+      align: 'center',
+      color: pal.text,
+      size: 11.5,
+      weight: 600,
+    });
     ctx.restore();
   }
 
@@ -1585,10 +1600,12 @@ export class LyaMcrtModal {
     ctx.fillText(`${(maxFrac * 100).toFixed(0)}%`, pad.l - 5, pad.t + 10);
     ctx.fillText('0%', pad.l - 5, pad.t + ph);
 
-    ctx.fillStyle = pal.text;
-    ctx.font = `600 11px ${UI_SANS}`;
-    ctx.textAlign = 'center';
-    ctx.fillText('log10(1 + N_scat)', pad.l + pw * 0.5, h - 6);
+    drawMathText(ctx, 'log_{10}(1 + N_{scat})', pad.l + pw * 0.5, h - 6, {
+      align: 'center',
+      color: pal.text,
+      size: 11,
+      weight: 600,
+    });
   }
 
   private drawTrajectoriesCanvas(canvas: HTMLCanvasElement, r: LyaMcrtResult): void {

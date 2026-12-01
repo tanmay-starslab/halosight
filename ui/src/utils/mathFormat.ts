@@ -321,6 +321,9 @@ function formatAstrophysicsEscaped(escaped: string): string {
     // Stellar mass & halo mass / radii
     [/\bM_(?:1\/2,\*|half,\*)(?![A-Za-z0-9])/g, `${v('M')}<sub>1/2,${STAR}</sub>`],
     [/\bR_\{?1\/2,\*\}?(?![A-Za-z0-9])/g, `${v('R')}<sub>1/2,${STAR}</sub>`],
+    [/\bM_\{?halo\}?\b/g, `${v('M')}<sub>halo</sub>`],
+    [/\bM_\{?vir\}?\b/g, `${v('M')}<sub>vir</sub>`],
+    [/\bR_\{?vir\}?\b/g, `${v('R')}<sub>vir</sub>`],
     [/\bM_(?:200c|200)\b|\bM200c\b|M₂₀₀c/g, `${v('M')}<sub>200c</sub>`],
     [/\bM200\b|M₂₀₀/g, `${v('M')}<sub>200</sub>`],
     [/\bR_(?:200c|200)\b|\bR200c\b|R₂₀₀c/g, `${v('R')}<sub>200c</sub>`],
@@ -345,6 +348,9 @@ function formatAstrophysicsEscaped(escaped: string): string {
 
     // Densities, temperatures, entropies, luminosities
     [/\bn_H\b|\bnH\b/g, `${v('n')}<sub>H</sub>`],
+    [/\bN_\{?HI\}?\b/g, `${v('N')}<sub>HI</sub>`],
+    [/\bN_\{?H2\}?\b|N_H₂/g, `${v('N')}<sub>H<sub>2</sub></sub>`],
+    [/\bN_H\b/g, `${v('N')}<sub>H</sub>`],
     [/\bn_e\b|\bne\b(?=\s*[\[\(=&,\/]|$)/g, `${v('n')}<sub>e</sub>`],
     [/\bL_X\b/g, `${v('L')}<sub>X</sub>`],
     [/\bL_bol\b/g, `${v('L')}<sub>bol</sub>`],
@@ -356,6 +362,11 @@ function formatAstrophysicsEscaped(escaped: string): string {
     [/\bk_B\b|\bkB\b/g, `${v('k')}<sub>B</sub>`],
     [/\bH_0\b|H₀/g, `${v('H')}<sub>0</sub>`],
     [/(?:Ω_m|Ωm|\bOmega_m)\b/g, 'Ω<sub>m</sub>'],
+    [/(?:Ω_b|Ωb|\bOmega_b)\b/g, 'Ω<sub>b</sub>'],
+    [/(?:Ω_Λ|\bOmega_Lambda)\b/g, 'Ω<sub>Λ</sub>'],
+    [/(?:σ_8|\bsigma_8)\b/g, `${v('σ')}<sub>8</sub>`],
+    [/(?:τ_V|\btau_V)\b/g, `${v('τ')}<sub>V</sub>`],
+    [/\bf_\{?esc\}?\b/g, `${v('f')}<sub>esc</sub>`],
     [/\bp_0\b|p₀/g, `${v('p')}<sub>0</sub>`],
 
     // Pressures, stripping, cavities, energies
@@ -494,11 +505,11 @@ function formatAstrophysicsEscaped(escaped: string): string {
 
     // Units & numeric exponents: cm^-2, cm^-3, yr^-1, s^-1, m^-2, kpc^-2, pc^-2, arcmin^-2, R^2, 256^3, 128^2, 1s^2
     [
-      /\b(cm|yr|s|m|kpc|pc|Mpc|arcmin|arcsec|keV|erg|Hz|sr|deg)\^\{?([+-]?\d+)\}?/g,
+      /\b(cm|yr|Gyr|Myr|s|m|kpc|pc|Mpc|arcmin|arcsec|keV|erg|Hz|sr|deg|beam)\^\{?([+-]?\d+)\}?/g,
       (_m, unit: string, exp: string) => `${unit}<sup>${normalizeMinus(exp)}</sup>`,
     ],
     [
-      /\b(cm|yr|s|m|kpc|pc|Mpc|arcmin|arcsec|keV|erg|Hz|sr|deg)([\u2070\u00b9\u00b2\u00b3\u2074-\u2079\u207a\u207b]+)/g,
+      /\b(cm|yr|Gyr|Myr|s|m|kpc|pc|Mpc|arcmin|arcsec|keV|erg|Hz|sr|deg|beam)([\u2070\u00b9\u00b2\u00b3\u2074-\u2079\u207a\u207b]+)/g,
       (_m, unit: string, sup: string) => `${unit}<sup>${decodeUnicodeSup(sup)}</sup>`,
     ],
     [/\bR\^2\b|R²/g, `${v('R')}<sup>2</sup>`],
@@ -644,6 +655,22 @@ const CANVAS_MATH_PREPROCESS: CanvasReplaceRule[] = [
   [/\b(?:M_sun|Msun)\b|M[⊙☉]/g, `M_{${SUN}}`],
   [/\b(?:Z_sun|Zsun)\b|Z[⊙☉]/g, `Z_{${SUN}}`],
   [/\b(?:L_sun|Lsun)\b|L[⊙☉]/g, `L_{${SUN}}`],
+  [/\bM_\{?halo\}?\b/g, 'M_{halo}'],
+  [/\bM_\{?vir\}?\b/g, 'M_{vir}'],
+  [/\bR_\{?vir\}?\b/g, 'R_{vir}'],
+  [/\bN_\{?HI\}?\b/g, 'N_{HI}'],
+  [/\bN_\{?H2\}?\b|N_H₂/g, 'N_{H2}'],
+  [/\bN_H\b/g, 'N_{H}'],
+  [/\bf_\{?esc\}?\b/g, 'f_{esc}'],
+  [/(?:τ_V|\btau_V)\b/g, 'τ_{V}'],
+  [/(?:σ_8|\bsigma_8)\b/g, 'σ_{8}'],
+  [/(?:Ω_m|\bOmega_m)\b/g, 'Ω_{m}'],
+  [/(?:Ω_b|\bOmega_b)\b/g, 'Ω_{b}'],
+  [/\bL_bol\b/g, 'L_{bol}'],
+  [/\bH_0\b/g, 'H_{0}'],
+  [/\bP_\{?CR\}?\b/g, 'P_{CR}'],
+  [/\bE_\{?AGN\}?\b/g, 'E_{AGN}'],
+  [/\bE_\{?bind\}?\b/g, 'E_{bind}'],
   [/\bM200c\b|\bM_200c\b|M₂₀₀c/g, 'M_{200c}'],
   [/\bM200\b|\bM_200\b|M₂₀₀/g, 'M_{200}'],
   [/\bR200c\b|\bR_200c\b|R₂₀₀c/g, 'R_{200c}'],

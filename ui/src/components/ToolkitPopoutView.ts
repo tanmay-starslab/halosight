@@ -2,11 +2,13 @@ import {
   generateCanonicalDeckPreview,
   getToolkitById,
   getToolkitRegistry,
+  sanitizeDownloadBasename,
   type ExternalToolkitSpec,
 } from '../lib/toolkitRegistry';
 import { store } from '../state/store';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
+import { safeFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -31,7 +33,7 @@ function ensureToolkitPopoutStyles(): void {
       display: none;
       position: fixed;
       inset: 0;
-      z-index: 600;
+      z-index: 50;
       flex-direction: column;
       background: var(--bg-canvas);
       color: var(--text-primary);
@@ -301,8 +303,10 @@ function ensureToolkitPopoutStyles(): void {
 export class ToolkitPopoutView {
   readonly el: HTMLElement;
   private activeSpec: ExternalToolkitSpec | null = null;
+  private renderedToolkitId: string | null = null;
   private fitsPath: string | null = null;
   private peerCount = 0;
+  private currentDeck = '';
 
   constructor(private readonly opts: ToolkitPopoutViewOptions = {}) {
     ensureToolkitPopoutStyles();
@@ -314,7 +318,7 @@ export class ToolkitPopoutView {
     workspaceRouter.onPeerCountChange((count) => {
       this.peerCount = count;
       if (this.activeSpec) {
-        this.render();
+        this.updateDynamicSlots();
       }
     });
     workspaceRouter.onRemoteSync((payload) => {
@@ -322,7 +326,7 @@ export class ToolkitPopoutView {
         this.fitsPath = payload.fitsPath;
       }
       if (this.activeSpec) {
-        this.render();
+        this.updateDynamicSlots();
       }
     });
     store.subscribe((_state, changed) => {
@@ -333,7 +337,7 @@ export class ToolkitPopoutView {
           changed.has('ray') ||
           changed.has('theme'))
       ) {
-        this.render();
+        this.updateDynamicSlots();
       }
     });
   }
@@ -344,10 +348,16 @@ export class ToolkitPopoutView {
     this.el.classList.toggle('active', spec !== null);
     if (spec) {
       this.el.dataset.toolkitId = spec.id;
-      this.render();
+      if (this.renderedToolkitId !== spec.id) {
+        this.buildDom(spec);
+      } else {
+        this.updateDynamicSlots();
+      }
       return true;
     }
     delete this.el.dataset.toolkitId;
+    this.renderedToolkitId = null;
+    this.currentDeck = '';
     this.el.innerHTML = '';
     return false;
   }
@@ -356,19 +366,18 @@ export class ToolkitPopoutView {
     return this.activeSpec;
   }
 
-  private render(): void {
-    const spec = this.activeSpec;
-    if (!spec) return;
+  setFitsPath(fitsPath: string | null): void {
+    this.fitsPath = fitsPath;
+    if (this.activeSpec) {
+      this.updateDynamicSlots();
+    }
+  }
 
+  private computeDeck(spec: ExternalToolkitSpec): string {
     const st = store.get();
     const obj = st.activeObject;
     const ray = st.ray;
-    const synced = this.peerCount > 0;
-    const syncLabel = synced
-      ? `Synced (${this.peerCount} ${this.peerCount === 1 ? 'window' : 'windows'})`
-      : 'Standalone Companion';
-
-    const deck = generateCanonicalDeckPreview(spec, {
+    return generateCanonicalDeckPreview(spec, {
       objectName: obj.name,
       objectId: obj.id,
       scale: st.activeScale,
@@ -378,6 +387,20 @@ export class ToolkitPopoutView {
       inclinationDeg: ray.inclinationDeg,
       fitsPath: this.fitsPath ?? undefined,
     });
+  }
+
+  private buildDom(spec: ExternalToolkitSpec): void {
+    const st = store.get();
+    const obj = st.activeObject;
+    const ray = st.ray;
+    const synced = this.peerCount > 0;
+    const syncLabel = synced
+      ? `Synced (${this.peerCount} ${this.peerCount === 1 ? 'window' : 'windows'})`
+      : 'Standalone Companion';
+
+    const deck = this.computeDeck(spec);
+    this.currentDeck = deck;
+    this.renderedToolkitId = spec.id;
 
     const switcherOptions = getToolkitRegistry()
       .map(
@@ -393,7 +416,7 @@ export class ToolkitPopoutView {
           <span class="cgs-tk-domain">${escapeHtml(spec.domainLabel)}</span>
           <span class="cgs-tk-sync-pill${synced ? ' synced' : ''}" data-slot="sync-status">
             <span class="cgs-tk-sync-indicator" aria-hidden="true"></span>
-            <span>${escapeHtml(syncLabel)}</span>
+            <span data-slot="sync-label">${escapeHtml(syncLabel)}</span>
           </span>
         </div>
         <div class="cgs-tk-actions">
@@ -406,8 +429,8 @@ export class ToolkitPopoutView {
               : ''
           }
           <button type="button" class="cgs-tk-btn" data-action="toggle-theme" aria-label="Toggle color theme">
-            ${iconSvg(st.theme === 'dark' ? 'sun' : 'moon', 14)}
-            <span>${st.theme === 'dark' ? 'Light' : 'Dark'}</span>
+            <span data-slot="theme-icon" aria-hidden="true">${iconSvg(st.theme === 'dark' ? 'sun' : 'moon', 14)}</span>
+            <span data-slot="theme-label">${st.theme === 'dark' ? 'Light' : 'Dark'}</span>
           </button>
           <button type="button" class="cgs-tk-btn" data-action="exit-popout">
             <span>Studio</span>
@@ -415,7 +438,7 @@ export class ToolkitPopoutView {
         </div>
       </header>
 
-      <div class="cgs-tk-main">
+      <main class="cgs-tk-main">
         <div class="cgs-tk-panel">
           <h2 class="cgs-tk-panel-title">Dual-Engine Architecture</h2>
           <p class="cgs-tk-summary">${escapeHtml(spec.summary)}</p>
@@ -428,19 +451,19 @@ export class ToolkitPopoutView {
           <div class="cgs-tk-kv-grid">
             <div class="cgs-tk-kv">
               <span class="cgs-tk-kv-label">Target</span>
-              <span class="cgs-tk-kv-val" title="${escapeHtml(obj.name)}">${escapeHtml(obj.name)}</span>
+              <span class="cgs-tk-kv-val" data-slot="kv-target" title="${escapeHtml(obj.name)}">${escapeHtml(obj.name)}</span>
             </div>
             <div class="cgs-tk-kv">
               <span class="cgs-tk-kv-label">Scale</span>
-              <span class="cgs-tk-kv-val">${escapeHtml(st.activeScale)}</span>
+              <span class="cgs-tk-kv-val" data-slot="kv-scale">${escapeHtml(st.activeScale)}</span>
             </div>
             <div class="cgs-tk-kv">
               <span class="cgs-tk-kv-label">Impact b/R<sub>vir</sub></span>
-              <span class="cgs-tk-kv-val mono">${ray.impactB.toFixed(2)}</span>
+              <span class="cgs-tk-kv-val mono" data-slot="kv-impact">${safeFixed(ray.impactB, 2)}</span>
             </div>
             <div class="cgs-tk-kv">
               <span class="cgs-tk-kv-label">Redshift z</span>
-              <span class="cgs-tk-kv-val mono">${obj.redshift.toFixed(3)}</span>
+              <span class="cgs-tk-kv-val mono" data-slot="kv-redshift">${safeFixed(obj.redshift, 3)}</span>
             </div>
           </div>
 
@@ -459,13 +482,13 @@ export class ToolkitPopoutView {
               <button type="button" class="cgs-tk-btn" data-action="download-deck">${iconSvg('download', 14)}<span>Download</span></button>
             </div>
           </div>
-          <pre class="cgs-tk-pre mono">${escapeHtml(deck)}</pre>
+          <pre class="cgs-tk-pre mono" data-slot="deck-preview">${escapeHtml(deck)}</pre>
           <div class="cgs-tk-citation">
             <span>Citation: ${escapeHtml(spec.citation)}</span>
             <button type="button" class="cgs-tk-btn" data-action="copy-bibtex">Copy BibTeX</button>
           </div>
         </div>
-      </div>
+      </main>
     `;
 
     this.el.querySelector<HTMLSelectElement>('[data-action="switch-toolkit"]')?.addEventListener('change', (e) => {
@@ -500,7 +523,7 @@ export class ToolkitPopoutView {
 
     this.el.querySelector('[data-action="copy-deck"]')?.addEventListener('click', () => {
       uisfx.play('click');
-      this.opts.onCopyText?.(deck, spec.canonicalDeckFilename);
+      this.opts.onCopyText?.(this.currentDeck, spec.canonicalDeckFilename);
     });
 
     this.el.querySelector('[data-action="copy-bibtex"]')?.addEventListener('click', () => {
@@ -510,17 +533,78 @@ export class ToolkitPopoutView {
 
     this.el.querySelector('[data-action="download-deck"]')?.addEventListener('click', () => {
       uisfx.play('click');
+      const safeName = sanitizeDownloadBasename(spec.canonicalDeckFilename);
       try {
-        const blob = new Blob([deck], { type: 'text/plain;charset=utf-8' });
+        const blob = new Blob([this.currentDeck], { type: 'text/plain;charset=utf-8' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = spec.canonicalDeckFilename;
+        a.download = safeName;
         a.click();
         URL.revokeObjectURL(url);
       } catch {
-        this.opts.onCopyText?.(deck, spec.canonicalDeckFilename);
+        this.opts.onCopyText?.(this.currentDeck, safeName);
       }
     });
+  }
+
+  private updateDynamicSlots(): void {
+    const spec = this.activeSpec;
+    if (!spec) return;
+    if (this.renderedToolkitId !== spec.id) {
+      this.buildDom(spec);
+      return;
+    }
+
+    const st = store.get();
+    const obj = st.activeObject;
+    const ray = st.ray;
+    const synced = this.peerCount > 0;
+    const syncLabel = synced
+      ? `Synced (${this.peerCount} ${this.peerCount === 1 ? 'window' : 'windows'})`
+      : 'Standalone Companion';
+
+    const syncPill = this.el.querySelector<HTMLElement>('[data-slot="sync-status"]');
+    if (syncPill) {
+      syncPill.classList.toggle('synced', synced);
+    }
+    const syncLabelEl = this.el.querySelector<HTMLElement>('[data-slot="sync-label"]');
+    if (syncLabelEl) {
+      syncLabelEl.textContent = syncLabel;
+    }
+
+    const themeIconEl = this.el.querySelector<HTMLElement>('[data-slot="theme-icon"]');
+    if (themeIconEl) {
+      themeIconEl.innerHTML = iconSvg(st.theme === 'dark' ? 'sun' : 'moon', 14);
+    }
+    const themeLabelEl = this.el.querySelector<HTMLElement>('[data-slot="theme-label"]');
+    if (themeLabelEl) {
+      themeLabelEl.textContent = st.theme === 'dark' ? 'Light' : 'Dark';
+    }
+
+    const targetEl = this.el.querySelector<HTMLElement>('[data-slot="kv-target"]');
+    if (targetEl) {
+      targetEl.textContent = obj.name;
+      targetEl.title = obj.name;
+    }
+    const scaleEl = this.el.querySelector<HTMLElement>('[data-slot="kv-scale"]');
+    if (scaleEl) {
+      scaleEl.textContent = st.activeScale;
+    }
+    const impactEl = this.el.querySelector<HTMLElement>('[data-slot="kv-impact"]');
+    if (impactEl) {
+      impactEl.textContent = safeFixed(ray.impactB, 2);
+    }
+    const redshiftEl = this.el.querySelector<HTMLElement>('[data-slot="kv-redshift"]');
+    if (redshiftEl) {
+      redshiftEl.textContent = safeFixed(obj.redshift, 3);
+    }
+
+    const deck = this.computeDeck(spec);
+    this.currentDeck = deck;
+    const deckPre = this.el.querySelector<HTMLElement>('[data-slot="deck-preview"]');
+    if (deckPre) {
+      deckPre.textContent = deck;
+    }
   }
 }

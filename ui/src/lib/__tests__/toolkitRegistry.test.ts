@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import {
+  buildMainWindowUrl,
   buildToolkitUrl,
   parseToolkitFromSearch,
   sanitizeSyncPayload,
@@ -20,6 +21,7 @@ import {
   normalizeToolkitId,
   registerToolkitSpec,
   resetToolkitRegistry,
+  sanitizeDownloadBasename,
   unregisterToolkitSpec,
   type ExternalToolkitSpec,
 } from '../toolkitRegistry';
@@ -274,11 +276,108 @@ describe('?toolkit=<id> pop-out routing and BroadcastChannel sync', () => {
   it('wires Dual-Engine Toolkits section in LabsHubModal and ?toolkit routing in main.ts', () => {
     const hubSrc = readFileSync(resolve(process.cwd(), 'src/components/LabsHubModal.ts'), 'utf8');
     const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const popoutSrc = readFileSync(resolve(process.cwd(), 'src/components/ToolkitPopoutView.ts'), 'utf8');
 
     assert.ok(hubSrc.includes('data-slot="dual-engine-toolkits"'), 'LabsHubModal must render Dual-Engine Toolkits section');
     assert.ok(hubSrc.includes('data-action="toggle-toolkits-filter"'), 'LabsHubModal must include Toolkits filter toggle');
     assert.ok(hubSrc.includes('data-action="popout-toolkit"'), 'LabsHubModal must include 1-click Pop Out button');
+    assert.ok(hubSrc.includes('!this.toolkitsOnly && btn.dataset.category === this.activeCategory'), 'LabsHubModal must deselect category tabs when toolkitsOnly is active');
     assert.ok(mainSrc.includes('workspaceRouter.getActiveToolkit()'), 'main.ts must hydrate ?toolkit=<id> on boot');
     assert.ok(mainSrc.includes('onPopOutToolkit'), 'main.ts must wire onPopOutToolkit into LabsHubModal');
+    assert.ok(mainSrc.includes('onFitsChange:'), 'main.ts must wire FitsWorkspace onFitsChange for fitsPath sync');
+    assert.ok(mainSrc.includes('fitsPath: activeFitsPath'), 'main.ts must include activeFitsPath in broadcastState and setStateProvider');
+
+    // Every flagship deepLinkLabId must have a matching case in openLabByDeepLinkId
+    const openLabStart = mainSrc.indexOf('const openLabByDeepLinkId');
+    const openLabEnd = mainSrc.indexOf('const captureCurrentProjectBundle');
+    assert.ok(openLabStart >= 0 && openLabEnd > openLabStart, 'openLabByDeepLinkId block must exist in main.ts');
+    const openLabSwitch = mainSrc.slice(openLabStart, openLabEnd);
+    for (const spec of FLAGSHIP_TOOLKIT_SPECS) {
+      if (!spec.deepLinkLabId) continue;
+      assert.ok(
+        openLabSwitch.includes(`case '${spec.deepLinkLabId}':`),
+        `openLabByDeepLinkId must route flagship toolkit ${spec.id} (${spec.deepLinkLabId})`,
+      );
+    }
+
+    // ToolkitPopoutView stacking, landmark, focus-preserving slot updates, and finite-safe KPI formatting
+    const zMatch = popoutSrc.match(/\.cgs-toolkit-popout\s*\{[\s\S]*?z-index:\s*(\d+)/);
+    assert.ok(zMatch, 'ToolkitPopoutView must declare .cgs-toolkit-popout z-index');
+    assert.ok(Number(zMatch[1]) < 95, `.cgs-toolkit-popout z-index (${zMatch[1]}) must stay below modals (95) and toasts (160)`);
+    assert.ok(popoutSrc.includes('<main class="cgs-tk-main">'), 'ToolkitPopoutView must use <main> landmark');
+    assert.ok(popoutSrc.includes('private updateDynamicSlots()'), 'ToolkitPopoutView must patch dynamic slots in-place');
+    assert.ok(popoutSrc.includes('safeFixed(ray.impactB'), 'ToolkitPopoutView must use safeFixed for ray.impactB');
+    assert.ok(popoutSrc.includes('safeFixed(obj.redshift'), 'ToolkitPopoutView must use safeFixed for obj.redshift');
+  });
+
+  it('strips popout/tk in buildToolkitUrl and toolkit/tk in buildMainWindowUrl', () => {
+    const tkUrl = buildToolkitUrl(
+      'galfit',
+      'http://127.0.0.1:19160/?workspace=fits&popout=1&tk=cloudy&theme=light#sec=1',
+    );
+    const tkParsed = new URL(tkUrl);
+    assert.equal(tkParsed.searchParams.get('toolkit'), 'galfit');
+    assert.equal(tkParsed.searchParams.get('workspace'), null);
+    assert.equal(tkParsed.searchParams.get('popout'), null);
+    assert.equal(tkParsed.searchParams.get('tk'), null);
+    assert.equal(tkParsed.searchParams.get('theme'), 'light');
+
+    const mainUrl = buildMainWindowUrl(
+      'http://127.0.0.1:19160/?toolkit=prospector&tk=vpfit&workspace=cgm&popout=1&theme=dark#s=2',
+    );
+    const mainParsed = new URL(mainUrl);
+    assert.equal(mainParsed.searchParams.get('toolkit'), null);
+    assert.equal(mainParsed.searchParams.get('tk'), null);
+    assert.equal(mainParsed.searchParams.get('workspace'), null);
+    assert.equal(mainParsed.searchParams.get('popout'), null);
+    assert.equal(mainParsed.searchParams.get('theme'), 'dark');
+    assert.equal(mainParsed.hash, '#s=2');
+  });
+
+  it('sanitizes fitsPath, objectId, deck preview injections, and download basenames', () => {
+    const sanitized = sanitizeSyncPayload({
+      objectId: '  NGC\r\n4258\x00  ',
+      fitsPath: '  /data/img\n\r\t.fits  ',
+    });
+    assert.ok(sanitized);
+    assert.equal(sanitized.objectId, 'NGC4258');
+    assert.equal(sanitized.fitsPath, '/data/img.fits');
+
+    const overlong = sanitizeSyncPayload({
+      objectId: 'a'.repeat(400),
+      fitsPath: 'b'.repeat(400),
+    });
+    assert.ok(overlong);
+    assert.equal(overlong.objectId?.length, 128);
+    assert.equal(overlong.fitsPath?.length, 256);
+
+    const hostileCtx = {
+      objectName: 'NGC"4258\nimport os; os.system("id")\r',
+      scale: 'CGM\n#bad',
+      redshift: Number.NaN,
+      impactB: Number.POSITIVE_INFINITY,
+      fitsPath: 'bad"file\nB) pwn.fits',
+    };
+    for (const spec of FLAGSHIP_TOOLKIT_SPECS) {
+      const deck = generateCanonicalDeckPreview(spec, hostileCtx);
+      assert.ok(!deck.includes('\r'), `${spec.id} deck must not contain CR`);
+      assert.ok(!deck.includes('NaN') && !deck.includes('Infinity'), `${spec.id} deck must guard non-finite numbers`);
+      if (spec.id === 'prospector') {
+        assert.ok(
+          deck.includes('"object_name": "NGC\\"4258import os; os.system(\\"id\\")"'),
+          'Prospector deck must JSON-escape Python string literals',
+        );
+      }
+      if (spec.id === 'cloudy') {
+        assert.ok(!deck.includes('title "NGC"'), 'CLOUDY title must not allow unescaped quote breakout');
+      }
+      if (spec.id === 'galfit') {
+        assert.ok(deck.includes('A) badfileB) pwn.fits'), 'GALFIT fitsPath must strip quotes and newlines');
+      }
+    }
+
+    assert.equal(sanitizeDownloadBasename('../../etc/passwd'), 'passwd');
+    assert.equal(sanitizeDownloadBasename('..\\..\\evil\nname.py'), 'evilname.py');
+    assert.equal(sanitizeDownloadBasename('   '), 'toolkit_deck.txt');
   });
 });

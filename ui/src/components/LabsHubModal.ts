@@ -1000,6 +1000,11 @@ export class LabsHubModal {
           aria-labelledby="${labsHubTabId(this.activeCategory)}"
           data-slot="body"
         >
+          <div class="beginner-callout labs-beginner-callout" data-beginner-callout="labs-intuition" role="note" aria-label="Beginner scientific intuition">
+            <span class="beginner-callout-badge">Guide</span>
+            <span class="beginner-callout-text">Start with Spectrum Explainer or Voigt Line Lab to build intuition for how halo gas temperature, density, and velocity shape absorption lines.</span>
+          </div>
+
           <section
             class="physical-intuition-strip"
             data-slot="physical-intuition-strip"
@@ -1039,7 +1044,6 @@ export class LabsHubModal {
               ${missionsHtml}
             </div>
           </section>
-
           <section
             class="labs-hub-toolkits"
             data-slot="dual-engine-toolkits"
@@ -1106,6 +1110,7 @@ export class LabsHubModal {
       uisfx.play('select');
       this.toolkitsOnly = !this.toolkitsOnly;
       this.syncToolkitsFilterBtn();
+      this.syncTabs();
       this.renderGrid();
     });
 
@@ -1253,8 +1258,15 @@ export class LabsHubModal {
 
   private syncTabs(): void {
     const tabButtons = Array.from(this.tabsWrap.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
-    syncRovingTablistState(tabButtons, (btn) => btn.dataset.category === this.activeCategory);
-    this.bodyEl.setAttribute('aria-labelledby', labsHubTabId(this.activeCategory));
+    syncRovingTablistState(
+      tabButtons,
+      (btn) => !this.toolkitsOnly && btn.dataset.category === this.activeCategory,
+    );
+    if (this.toolkitsOnly) {
+      this.bodyEl.removeAttribute('aria-labelledby');
+    } else {
+      this.bodyEl.setAttribute('aria-labelledby', labsHubTabId(this.activeCategory));
+    }
   }
 
   private syncToolkitsFilterBtn(): void {
@@ -1337,11 +1349,18 @@ export class LabsHubModal {
 
     this.gridEl.hidden = false;
     const visible = filterLabsHubEntries(LABS_HUB_CATALOG, this.activeCategory, this.searchQuery);
-    this.missionsEl.hidden = this.activeCategory !== 'all' || this.searchQuery.trim().length > 0;
-    this.countBadgeEl.textContent =
-      visible.length === LABS_HUB_CATALOG.length
-        ? `${LABS_HUB_CATALOG.length} tools`
-        : `${visible.length} of ${LABS_HUB_CATALOG.length} tools`;
+    const hasSearch = this.searchQuery.trim().length > 0;
+    this.missionsEl.hidden = this.activeCategory !== 'all' || hasSearch;
+    if (visible.length === 0 && visibleToolkitCount > 0) {
+      this.countBadgeEl.textContent = `${visibleToolkitCount} ${visibleToolkitCount === 1 ? 'toolkit' : 'toolkits'}`;
+    } else if (hasSearch && visibleToolkitCount > 0) {
+      this.countBadgeEl.textContent = `${visible.length} of ${LABS_HUB_CATALOG.length} tools, ${visibleToolkitCount} ${visibleToolkitCount === 1 ? 'toolkit' : 'toolkits'}`;
+    } else {
+      this.countBadgeEl.textContent =
+        visible.length === LABS_HUB_CATALOG.length
+          ? `${LABS_HUB_CATALOG.length} tools`
+          : `${visible.length} of ${LABS_HUB_CATALOG.length} tools`;
+    }
 
     if (visible.length === 0 && visibleToolkitCount === 0) {
       this.gridEl.innerHTML = '';

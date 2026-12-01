@@ -665,10 +665,10 @@ export class SubsetPillTray {
           </div>
           <div class="cgs-subset-seg" role="group" aria-label="Subset boolean combine operator">
             <button type="button" class="cgs-subset-seg-btn active" data-combine-mode="new" aria-pressed="true" title="Replace with new subset">New</button>
-            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="union" aria-pressed="false" title="Union with active subsets (A ∪ B)">∪</button>
-            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="intersect" aria-pressed="false" title="Intersect with active subsets (A ∩ B)">∩</button>
-            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="subtract" aria-pressed="false" title="Subtract from active subsets (A − B)">−</button>
-            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="invert" aria-pressed="false" title="Invert active selection (¬S)">¬</button>
+            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="union" aria-pressed="false" aria-label="Union with active subsets" title="Union with active subsets (A ∪ B)">∪</button>
+            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="intersect" aria-pressed="false" aria-label="Intersect with active subsets" title="Intersect with active subsets (A ∩ B)">∩</button>
+            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="subtract" aria-pressed="false" aria-label="Subtract from active subsets" title="Subtract from active subsets (A − B)">−</button>
+            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="invert" aria-pressed="false" aria-label="Invert active selection" title="Invert active selection (¬S)">¬</button>
           </div>
         </div>
         <div class="cgs-subset-tray-group">

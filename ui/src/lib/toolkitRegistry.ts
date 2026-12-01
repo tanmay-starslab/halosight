@@ -291,25 +291,73 @@ export function filterToolkitSpecs(
   });
 }
 
+const MAX_DECK_TOKEN_LEN = 128;
+const MAX_DECK_PATH_LEN = 256;
+
+function sanitizeDeckSingleLine(raw: string | undefined, fallback: string, maxLen = MAX_DECK_TOKEN_LEN): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw
+    .replace(/[\x00-\x1f\x7f]+/g, '')
+    .trim()
+    .slice(0, maxLen);
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+function sanitizeDeckQuotedText(raw: string, fallback: string): string {
+  const cleaned = raw.replace(/["'\\#]/g, '').trim();
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+function sanitizeDeckFilenameStem(raw: string, fallback = 'target'): string {
+  const cleaned = raw
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 80);
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+export function sanitizeDownloadBasename(
+  filename: string | null | undefined,
+  fallback = 'toolkit_deck.txt',
+): string {
+  if (typeof filename !== 'string') return fallback;
+  const stripped = (
+    filename
+      .replace(/[\x00-\x1f\x7f]+/g, '')
+      .split(/[\\/]+/)
+      .pop() ?? ''
+  ).trim();
+  const safe = stripped
+    .replace(/\.\.+/g, '.')
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^\.+/, '')
+    .slice(0, 120);
+  return safe.length > 0 && /[a-zA-Z0-9]/.test(safe) ? safe : fallback;
+}
+
 export function generateCanonicalDeckPreview(
   spec: ExternalToolkitSpec,
   ctx: ToolkitDeckContext = {},
 ): string {
-  const target = (ctx.objectName || ctx.objectId || 'TNG50_Subhalo_0').trim();
-  const scale = ctx.scale || 'CGM';
+  const target = sanitizeDeckSingleLine(ctx.objectName || ctx.objectId, 'TNG50_Subhalo_0', MAX_DECK_TOKEN_LEN);
+  const targetStem = sanitizeDeckFilenameStem(target, 'tng50_subhalo_0');
+  const targetCloudyTitle = sanitizeDeckQuotedText(target, 'TNG50_Subhalo_0');
+  const scale = sanitizeDeckQuotedText(sanitizeDeckSingleLine(ctx.scale, 'CGM', 32), 'CGM');
   const z = typeof ctx.redshift === 'number' && Number.isFinite(ctx.redshift) ? ctx.redshift : 0.2;
   const b = typeof ctx.impactB === 'number' && Number.isFinite(ctx.impactB) ? ctx.impactB : 0.35;
   const az = typeof ctx.azimuthDeg === 'number' && Number.isFinite(ctx.azimuthDeg) ? ctx.azimuthDeg : 45;
   const inc = typeof ctx.inclinationDeg === 'number' && Number.isFinite(ctx.inclinationDeg) ? ctx.inclinationDeg : 60;
-  const fitsFile = ctx.fitsPath || `${target.toLowerCase().replace(/[^a-z0-9_-]+/g, '_')}.fits`;
+  const rawFits = sanitizeDeckSingleLine(ctx.fitsPath, '', MAX_DECK_PATH_LEN).replace(/["'#]/g, '').trim();
+  const fitsFile = rawFits || `${targetStem.toLowerCase()}.fits`;
+  const deckHeaderName = sanitizeDownloadBasename(spec.canonicalDeckFilename, 'toolkit_deck.txt');
 
   switch (spec.id) {
     case 'prospector':
       return [
-        `# ${spec.canonicalDeckFilename} (HaloSight Dual-Engine Bridge)`,
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `# Target: ${target} | Scale: ${scale}`,
         `run_params = {`,
-        `    "object_name": "${target}",`,
+        `    "object_name": ${JSON.stringify(target)},`,
         `    "zred": ${z.toFixed(4)},`,
         `    "nested_sampler": "dynesty",`,
         `    "add_nebular": True,`,
@@ -323,24 +371,24 @@ export function generateCanonicalDeckPreview(
 
     case 'cloudy':
       return [
-        `# ${spec.canonicalDeckFilename} (HaloSight Dual-Engine Bridge)`,
-        `title "${target} (${scale}, b/Rvir=${b.toFixed(2)})"`,
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `title "${targetCloudyTitle} (${scale}, b/Rvir=${b.toFixed(2)})"`,
         `HM12 redshift ${z.toFixed(4)}`,
         `hden -3.50 log`,
         `metals -0.50 log`,
         `stop column density 17.50 neutral H`,
         `iterate to convergence`,
-        `save overview "${target.replace(/\s+/g, '_')}.ovr" last`,
-        `save ionization means "${target.replace(/\s+/g, '_')}.ion" last`,
+        `save overview "${targetStem}.ovr" last`,
+        `save ionization means "${targetStem}.ion" last`,
       ].join('\n');
 
     case 'trident':
       return [
-        `# ${spec.canonicalDeckFilename} (HaloSight Dual-Engine Bridge)`,
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `import trident`,
         `# Synced sightline: ${target} (b/Rvir=${b.toFixed(2)}, az=${az.toFixed(1)} deg, inc=${inc.toFixed(1)} deg)`,
         `ray = trident.make_simple_ray(`,
-        `    "${target}.hdf5",`,
+        `    ${JSON.stringify(`${target}.hdf5`)},`,
         `    start_position=[0.0, ${b.toFixed(3)}, 0.0],`,
         `    end_position=[1.0, ${b.toFixed(3)}, 0.0],`,
         `    lines=["H I", "C IV", "O VI", "Mg II"],`,
@@ -352,9 +400,9 @@ export function generateCanonicalDeckPreview(
 
     case 'galfit':
       return [
-        `# ${spec.canonicalDeckFilename} (HaloSight Dual-Engine Bridge)`,
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `A) ${fitsFile}            # Input data image (FITS)`,
-        `B) ${target.replace(/\s+/g, '_')}_galfit.fits  # Output data image block`,
+        `B) ${targetStem}_galfit.fits  # Output data image block`,
         `H) 1 256 1 256             # Image region to fit`,
         `# Component 1: Sersic profile`,
         ` 0) sersic                 # Object type`,
@@ -368,9 +416,9 @@ export function generateCanonicalDeckPreview(
 
     case 'vpfit':
       return [
-        `! ${spec.canonicalDeckFilename} (HaloSight Dual-Engine Bridge)`,
+        `! ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `! Target: ${target} | b/Rvir=${b.toFixed(2)} | z=${z.toFixed(4)}`,
-        `%% ${target.replace(/\s+/g, '_')}_cos.asc 1 1210.0 1225.0`,
+        `%% ${targetStem}_cos.asc 1 1210.0 1225.0`,
         `HI    ${z.toFixed(6)}  0.000010  22.50  1.50  14.85  0.10`,
         `CIV   ${z.toFixed(6)}  0.000010  18.00  1.20  13.90  0.10`,
         `OVI   ${z.toFixed(6)}  0.000010  32.00  2.00  14.20  0.10`,
@@ -378,7 +426,7 @@ export function generateCanonicalDeckPreview(
 
     case 'ppxf':
       return [
-        `# ${spec.canonicalDeckFilename} (HaloSight Dual-Engine Bridge)`,
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `from ppxf.ppxf import ppxf`,
         `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
         `pp = ppxf(`,
@@ -390,9 +438,9 @@ export function generateCanonicalDeckPreview(
 
     default:
       return [
-        `# ${spec.canonicalDeckFilename} (${spec.externalCodeName})`,
+        `# ${deckHeaderName} (${sanitizeDeckSingleLine(spec.externalCodeName, spec.id, 64)})`,
         `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
-        `# Install: ${spec.installCmd}`,
+        `# Install: ${sanitizeDeckSingleLine(spec.installCmd, '', 160)}`,
       ].join('\n');
   }
 }

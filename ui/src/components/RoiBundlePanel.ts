@@ -105,7 +105,7 @@ const DEFAULT_ROI_BOX: RoiBoxPayload = {
   depth_start_frac: 0.0,
   depth_end_frac: 1.0,
   fieldLabel: 'log nH',
-  fieldUnit: 'cm^-3',
+  fieldUnit: 'cm⁻³',
 };
 
 const CELL_FIELD_META: Record<
@@ -114,8 +114,8 @@ const CELL_FIELD_META: Record<
 > = {
   log_nh: {
     short: 'log nH',
-    axis: 'log10(nH / cm^-3)',
-    unit: 'cm^-3',
+    axis: 'log₁₀(nₕ / cm⁻³)',
+    unit: 'cm⁻³',
     accentDark: '#dca843',
     accentLight: '#9a6508',
   },
@@ -758,7 +758,7 @@ function deriveHosted3DHistogram(
     }
   }
 
-  const log_nh = computeClientHistogram('log_nh', 'log10(cm^-3)', logNhVals, nBins);
+  const log_nh = computeClientHistogram('log_nh', 'log₁₀(cm⁻³)', logNhVals, nBins);
   const log_t = computeClientHistogram('log_t', 'log10(K)', logTVals, nBins);
   const log_z = computeClientHistogram('log_z', 'log10(Z/Zsun)', logZVals, nBins);
 
@@ -1536,7 +1536,7 @@ export class RoiBundlePanel {
       const g = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
       vals.push(-3.4 + g * 0.68);
     }
-    return computeClientHistogram(roi.fieldLabel ?? 'log nH', roi.fieldUnit ?? 'cm^-3', vals, 28);
+    return computeClientHistogram(roi.fieldLabel ?? 'log nₕ', roi.fieldUnit ?? 'cm⁻³', vals, 28);
   }
 
   // ===== Rendering =====
