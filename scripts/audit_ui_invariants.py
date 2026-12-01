@@ -30,6 +30,15 @@ FORBIDDEN_DOTS = ("\u00b7", "\u2022")
 UI_SOURCE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".css", ".html")
 RAW_LATEX_RE = re.compile(r"\$[^$\n]+\$")
 JS_TEMPLATE_EXPR_RE = re.compile(r"\$\{[^}]*\}")
+RAW_MATH_UI_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:log_10|M_sun|cm\^-2|cm\^-3|Mpc\^-3|km\s+s\^-1|erg\s+s\^-1|(?<!\w)s\^-1|yr\^-1)(?![A-Za-z0-9_])"
+)
+MATH_HELPER_RE = re.compile(
+    r"\b(?:formatMathHtml|drawMathText|formatInlineLatexHtml|measureMathText|formatCatalogMassHtml|drawLogAxes|drawPanelFrame|drawLegend)\s*\("
+)
+LATEX_EXPORT_RE = re.compile(
+    r"\\(?:colhead|caption|tablecomments|begin\{|end\{|toprule|midrule|bottomrule|hline|tablehead)"
+)
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)")
 HTML_LINK_RE = re.compile(r"""(?:src|href)=["']([^"']+)["']""")
 
@@ -89,6 +98,113 @@ def check_no_raw_latex_in_filltext(root: Path) -> Tuple[int, List[str]]:
                     f"{rel}:{lineno}: raw LaTeX '{match.group(0)}' inside fillText(): {snippet}"
                 )
     return len(files), violations
+
+
+def _inside_math_helper_call(lines: List[str], idx: int, col: int, max_lookback: int = 12) -> bool:
+    """Return True iff (idx, col) sits inside an unclosed MATH_HELPER_RE(...) call."""
+    start_idx = max(0, idx - max_lookback)
+    prefix = "\n".join(lines[start_idx:idx])
+    if prefix:
+        prefix += "\n"
+    target_offset = len(prefix) + col
+    window = prefix + lines[idx][:col]
+
+    for m in MATH_HELPER_RE.finditer(window):
+        # Scan from the opening '(' of this helper call to target_offset
+        pos = m.end() - 1  # points at '('
+        depth = 0
+        quote: str | None = None
+        escaped = False
+        while pos < target_offset:
+            ch = window[pos]
+            if quote is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = None
+            else:
+                if ch in ("'", '"', "`"):
+                    quote = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+            pos += 1
+        if depth > 0:
+            return True
+    return False
+
+
+def check_no_raw_math_in_ui_strings(root: Path) -> Tuple[int, List[str]]:
+    """Catch raw log_10, M_sun, cm^-2, cm^-3, s^-1, Mpc^-3, yr^-1 in user-visible UI strings.
+
+    Allows:
+    - Input strings passed directly inside an open HaloSight math formatter call
+      (formatMathHtml, drawMathText, formatInlineLatexHtml, measureMathText,
+      formatCatalogMassHtml, drawLogAxes, drawPanelFrame, drawLegend).
+    - AskChatDrawer.ts knowledge-base text (rendered through formatInlineLatexHtml).
+    - LaTeX table export lines and Python code snippet strings.
+    - Pure comments and unit test files under __tests__/.
+    """
+    ui_src = root / "ui" / "src"
+    if not ui_src.is_dir():
+        return 0, ["ui/src not found"]
+
+    targets: List[Path] = []
+    for dirpath, _, filenames in os.walk(ui_src):
+        if "__tests__" in dirpath:
+            continue
+        for fname in sorted(filenames):
+            if fname.endswith((".ts", ".tsx", ".html")) and fname not in (
+                "mathFormat.ts",
+                "AskChatDrawer.ts",
+            ):
+                targets.append(Path(dirpath) / fname)
+
+    violations: List[str] = []
+    for path in targets:
+        rel = path.relative_to(root).as_posix()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith(("//", "*", "/*")):
+                continue
+            if "pythonSnippet" in line or "pythonCode" in line:
+                continue
+            if LATEX_EXPORT_RE.search(line):
+                continue
+            code_part = re.sub(r"(?<!:)//.*$", "", line)
+            for match in RAW_MATH_UI_RE.finditer(code_part):
+                # Allow only when the token actually sits inside an open math helper call
+                if (
+                    "fillText(" not in line
+                    and ".textContent" not in line
+                    and "data-tip" not in line
+                    and _inside_math_helper_call(lines, idx, match.start())
+                ):
+                    continue
+                # Also allow a local label variable immediately passed to drawMathText on next 3 lines
+                assign_window = "\n".join(lines[max(0, idx - 3) : idx + 1])
+                fwd_window = "\n".join(lines[idx : min(len(lines), idx + 4)])
+                var_matches = list(re.finditer(r"\b(?:const|let)\s+(\w+)\s*=", assign_window))
+                if (
+                    var_matches
+                    and "fillText(" not in line
+                    and ".textContent" not in line
+                    and "data-tip" not in line
+                ):
+                    var_name = var_matches[-1].group(1)
+                    if re.search(rf"drawMathText\([^;]*\b{re.escape(var_name)}\b", fwd_window):
+                        continue
+                violations.append(
+                    f"{rel}:{idx + 1}: raw math token '{match.group(0)}' in UI string: {stripped[:110]}"
+                )
+                break
+    return len(targets), violations
 
 
 def check_modal_registration_parity(root: Path) -> Tuple[int, List[str]]:
@@ -239,6 +355,7 @@ def main() -> int:
     checks = [
         ("No middle dots / bullets (U+00B7, U+2022)", check_no_middle_dots),
         ("No raw LaTeX $...$ in canvas fillText()", check_no_raw_latex_in_filltext),
+        ("No raw math tokens (log_10, M_sun, cm^-2, cm^-3, s^-1) in UI strings", check_no_raw_math_in_ui_strings),
         ("ModalManager registration parity in ui/src/main.ts", check_modal_registration_parity),
         ("Valid local relative links in README.md", check_readme_relative_links),
         ("No tracked files under ui/node_modules", check_git_node_modules_untracked),
@@ -258,7 +375,7 @@ def main() -> int:
         print(f"\nAUDIT FAILED with {len(all_violations)} violation(s).")
         return 1
 
-    print("\nALL 5 UI & README INVARIANTS PASSED.")
+    print(f"\nALL {len(checks)} UI & README INVARIANTS PASSED.")
     return 0
 
 

@@ -273,6 +273,8 @@ pub struct VpfitRequest {
     #[serde(default)]
     pub components: Vec<VpfitComponentInput>,
     #[serde(default)]
+    pub allow_empty_components: bool,
+    #[serde(default)]
     pub observed_spectra: Option<Vec<VpfitObservedIon>>,
 }
 
@@ -315,6 +317,7 @@ impl Default for VpfitRequest {
             ions: Vec::new(),
             tie_groups: Vec::new(),
             components: Vec::new(),
+            allow_empty_components: false,
             observed_spectra: None,
         }
     }
@@ -754,25 +757,29 @@ fn resolve_components(
             .map(str::to_ascii_lowercase);
 
         let v_kms = if let Some(ref gid) = tie_z_norm {
-            group_map
-                .get(gid)
-                .map(|g| g.v_kms)
-                .unwrap_or(comp.v_kms)
+            let Some(g) = group_map.get(gid) else {
+                return Err(format!(
+                    "Component '{}' references unknown redshift tie group '{}'",
+                    comp.id, gid
+                ));
+            };
+            g.v_kms
         } else {
             comp.v_kms
         };
 
         let (b_total_kms, b_thermal_kms, b_turb_kms, temp_k) = if let Some(ref gid) = tie_b_norm {
-            if let Some(g) = group_map.get(gid) {
-                let bt = g.b_turb_kms.max(0.0);
-                let t = g.temp_k.max(0.0);
-                let b_th = thermal_turbulent_b_kms(t, 0.0, spec.atomic_mass_amu);
-                let b_tot = thermal_turbulent_b_kms(t, bt, spec.atomic_mass_amu).max(0.5);
-                (b_tot, b_th, bt, Some(t))
-            } else {
-                let b = comp.b_kms.max(0.5);
-                (b, 0.0, b, None)
-            }
+            let Some(g) = group_map.get(gid) else {
+                return Err(format!(
+                    "Component '{}' references unknown Doppler b tie group '{}'",
+                    comp.id, gid
+                ));
+            };
+            let bt = g.b_turb_kms.max(0.0);
+            let t = g.temp_k.max(0.0);
+            let b_th = thermal_turbulent_b_kms(t, 0.0, spec.atomic_mass_amu);
+            let b_tot = thermal_turbulent_b_kms(t, bt, spec.atomic_mass_amu).max(0.5);
+            (b_tot, b_th, bt, Some(t))
         } else {
             let b = comp.b_kms.max(0.5);
             (b, 0.0, b, None)
@@ -957,9 +964,12 @@ pub fn format_voigtfit_py(
     }
     out.push_str("\n# Multi-component Voigt model (with redshift & thermal/turbulent b ties)\n");
 
-    // Track first component per tie group to emit VoigtFit tie_z / tie_b syntax
+    // Track first component per tie group to emit VoigtFit tie_z / tie_b syntax.
+    // Note: VoigtFit's `tie_b='b0_ION'` forces identical Doppler b (pure turbulent tying, T = 0).
+    // When T > 0, b_ion^2 = 2 k_B T / m_ion + b_turb^2 depends on atomic mass, so we only emit
+    // direct `tie_b` across equal-mass components (or when T == 0) and annotate thermal ties.
     let mut first_z_ref: BTreeMap<String, String> = BTreeMap::new();
-    let mut first_b_ref: BTreeMap<String, String> = BTreeMap::new();
+    let mut first_b_ref: BTreeMap<(String, u64), String> = BTreeMap::new();
     let mut ion_comp_idx: BTreeMap<String, usize> = BTreeMap::new();
 
     for c in resolved {
@@ -980,19 +990,35 @@ pub fn format_voigtfit_py(
             String::new()
         };
 
-        let tie_b_arg = if let Some(ref g) = c.tie_b_group {
-            if let Some(target) = first_b_ref.get(g) {
+        let thermal_temp = c.temp_k.unwrap_or(0.0);
+        let (tie_b_arg, thermal_comment) = if let Some(ref g) = c.tie_b_group {
+            let mass_key = if thermal_temp > 0.0 {
+                (c.atomic_mass_amu * 100.0).round() as u64
+            } else {
+                0
+            };
+            let key = (g.clone(), mass_key);
+            let tie_arg = if let Some(target) = first_b_ref.get(&key) {
                 format!(", tie_b='{}'", target)
             } else {
-                first_b_ref.insert(g.clone(), b_param);
+                first_b_ref.insert(key, b_param);
                 String::new()
-            }
+            };
+            let comment = if thermal_temp > 0.0 {
+                format!(
+                    "  # thermal+turbulent group '{}': T={:.2e} K, b_turb={:.2} km/s (b^2 = 2 k_B T / m + b_turb^2)",
+                    g, thermal_temp, c.b_turb_kms
+                )
+            } else {
+                String::new()
+            };
+            (tie_arg, comment)
         } else {
-            String::new()
+            (String::new(), String::new())
         };
 
         out.push_str(&format!(
-            "dataset.add_component_velocity('{}', {:.2}, {:.3}, {:.4}, var_z={}, var_b={}, var_N={}{}{})\n",
+            "dataset.add_component_velocity('{}', {:.2}, {:.3}, {:.4}, var_z={}, var_b={}, var_N={}{}{}){}\n",
             c.ion,
             c.v_kms,
             c.b_total_kms,
@@ -1001,7 +1027,8 @@ pub fn format_voigtfit_py(
             if c.fixed_b { "False" } else { "True" },
             if c.fixed_n { "False" } else { "True" },
             tie_z_arg,
-            tie_b_arg
+            tie_b_arg,
+            thermal_comment
         ));
     }
 
@@ -1080,19 +1107,22 @@ pub fn evaluate_vpfit_studio(req: &VpfitRequest) -> Result<VpfitResult, String> 
     }
     let dv = req.dv_kms.clamp(0.5, 25.0);
 
-    let tie_groups = if req.tie_groups.is_empty() && req.components.is_empty() {
+    let tie_groups = if !req.allow_empty_components
+        && req.tie_groups.is_empty()
+        && req.components.is_empty()
+    {
         chosen_preset.tie_groups.clone()
     } else {
         req.tie_groups.clone()
     };
 
-    let components_in = if req.components.is_empty() {
+    let components_in = if !req.allow_empty_components && req.components.is_empty() {
         chosen_preset.components.clone()
     } else {
         req.components.clone()
     };
 
-    let resolved_components = resolve_components(z_sys, &tie_groups, &components_in)?;
+    let all_resolved_components = resolve_components(z_sys, &tie_groups, &components_in)?;
 
     // Determine ordered list of ions to evaluate
     let mut ion_specs: Vec<VpfitIonSpec> = Vec::new();
@@ -1101,7 +1131,7 @@ pub fn evaluate_vpfit_studio(req: &VpfitRequest) -> Result<VpfitResult, String> 
         req.ions.clone()
     } else {
         let mut names = chosen_preset.ions.clone();
-        for c in &resolved_components {
+        for c in &all_resolved_components {
             names.push(c.ion.clone());
         }
         names
@@ -1117,6 +1147,13 @@ pub fn evaluate_vpfit_studio(req: &VpfitRequest) -> Result<VpfitResult, String> 
     if ion_specs.is_empty() {
         return Err("No valid ions specified for VPFIT evaluation".to_string());
     }
+
+    // Restrict resolved components to the evaluated ion set so parameter counts,
+    // dof/chi2_red/AIC/BIC, and exported decks stay strictly consistent with the data.
+    let resolved_components: Vec<VpfitResolvedComponent> = all_resolved_components
+        .into_iter()
+        .filter(|c| seen_ions.contains(&c.ion))
+        .collect();
 
     // Build baseline velocity grid
     let n_grid = (((vel_max - vel_min) / dv).round() as usize + 1).clamp(21, 1201);
@@ -1177,6 +1214,31 @@ pub fn evaluate_vpfit_studio(req: &VpfitRequest) -> Result<VpfitResult, String> 
                     "Observed spectrum for ion '{}' contains non-finite values or non-positive errors",
                     spec.ion_id
                 ));
+            }
+            if obs.vel_kms.len() >= 2 {
+                let dv0 = obs.vel_kms[1] - obs.vel_kms[0];
+                if dv0 <= 0.0 {
+                    return Err(format!(
+                        "Observed spectrum velocity grid for ion '{}' must be strictly increasing",
+                        spec.ion_id
+                    ));
+                }
+                let tol = 0.01 * dv0;
+                for w in obs.vel_kms.windows(2) {
+                    let step = w[1] - w[0];
+                    if step <= 0.0 {
+                        return Err(format!(
+                            "Observed spectrum velocity grid for ion '{}' must be strictly increasing",
+                            spec.ion_id
+                        ));
+                    }
+                    if (step - dv0).abs() > tol {
+                        return Err(format!(
+                            "Observed spectrum velocity grid for ion '{}' must have uniform velocity spacing for LSF convolution",
+                            spec.ion_id
+                        ));
+                    }
+                }
             }
             (
                 obs.vel_kms.clone(),
@@ -1375,11 +1437,16 @@ mod tests {
         assert!(res.vpfit_f26.contains("CIV"));
         assert!(res.vpfit_f26.contains("T      1.8000e4A"));
 
-        // Verify valid run_voigtfit.py and BibTeX
+        // Verify valid run_voigtfit.py and BibTeX (T > 0 cross-mass components must NOT emit false equal-b tie_b)
         assert!(res.voigtfit_py.contains("import VoigtFit"));
         assert!(res.voigtfit_py.contains("dataset.add_component_velocity("));
         assert!(res.voigtfit_py.contains("tie_z="));
-        assert!(res.voigtfit_py.contains("tie_b="));
+        assert!(
+            !res.voigtfit_py.contains("tie_b='b0_HI'"),
+            "Cross-mass T > 0 tie group must not emit equal-b tie_b='b0_HI':\n{}",
+            res.voigtfit_py
+        );
+        assert!(res.voigtfit_py.contains("thermal+turbulent group 'a'"));
         assert!(res.bibtex.contains("@MISC{Carswell2014"));
         assert!(res.bibtex.contains("@ARTICLE{Krogager2018"));
     }
@@ -1457,5 +1524,173 @@ mod tests {
             ..Default::default()
         };
         assert!(evaluate_vpfit_studio(&bad_obs_req).is_err());
+    }
+
+    #[test]
+    fn filters_components_params_and_exports_to_requested_ions() {
+        let req = VpfitRequest {
+            ions: vec!["HI".into()],
+            ..Default::default()
+        };
+        let res = evaluate_vpfit_studio(&req).expect("HI-only evaluation should succeed");
+
+        assert_eq!(res.ion_spectra.len(), 1);
+        assert_eq!(res.ion_spectra[0].ion, "HI");
+        assert!(!res.resolved_components.is_empty());
+        assert!(
+            res.resolved_components.iter().all(|c| c.ion == "HI"),
+            "Only HI components should be retained when ions=['HI']"
+        );
+        // 2 HI components in cos_halos_cgm (groups 'a' and 'b', each single-ion -> 3 free params each = 6)
+        assert_eq!(res.n_free_params, 6);
+        assert!(!res.vpfit_f26.contains("\nCIV "));
+        assert!(!res.voigtfit_py.contains("add_component_velocity('CIV'"));
+    }
+
+    #[test]
+    fn rejects_nonuniform_descending_or_duplicated_observed_velocity_grids() {
+        for bad_vel in [
+            vec![10.0, 0.0, -10.0],
+            vec![-10.0, 0.0, 0.0, 10.0],
+            vec![-10.0, -5.0, 15.0],
+        ] {
+            let n = bad_vel.len();
+            let req = VpfitRequest {
+                ions: vec!["CIV".into()],
+                observed_spectra: Some(vec![VpfitObservedIon {
+                    ion: "CIV".into(),
+                    vel_kms: bad_vel,
+                    flux_obs: vec![1.0; n],
+                    flux_err: vec![0.05; n],
+                }]),
+                ..Default::default()
+            };
+            assert!(evaluate_vpfit_studio(&req).is_err());
+        }
+
+        // Uniform strictly increasing grid succeeds
+        let ok_req = VpfitRequest {
+            ions: vec!["CIV".into()],
+            observed_spectra: Some(vec![VpfitObservedIon {
+                ion: "CIV".into(),
+                vel_kms: vec![-20.0, -10.0, 0.0, 10.0, 20.0],
+                flux_obs: vec![1.0, 0.9, 0.6, 0.9, 1.0],
+                flux_err: vec![0.05; 5],
+            }]),
+            ..Default::default()
+        };
+        assert!(evaluate_vpfit_studio(&ok_req).is_ok());
+    }
+
+    #[test]
+    fn rejects_unknown_tie_group_references() {
+        let bad_z = VpfitRequest {
+            tie_groups: vec![VpfitTieGroup {
+                group_id: "a".into(),
+                v_kms: 0.0,
+                temp_k: 1.0e4,
+                b_turb_kms: 5.0,
+            }],
+            components: vec![VpfitComponentInput {
+                id: "c1".into(),
+                ion: "HI".into(),
+                log10_n_cm2: 14.0,
+                v_kms: 0.0,
+                b_kms: 15.0,
+                tie_z_group: Some("missing_z".into()),
+                tie_b_group: None,
+                fixed_z: false,
+                fixed_b: false,
+                fixed_n: false,
+            }],
+            ..Default::default()
+        };
+        assert!(evaluate_vpfit_studio(&bad_z).is_err());
+
+        let bad_b = VpfitRequest {
+            tie_groups: vec![VpfitTieGroup {
+                group_id: "a".into(),
+                v_kms: 0.0,
+                temp_k: 1.0e4,
+                b_turb_kms: 5.0,
+            }],
+            components: vec![VpfitComponentInput {
+                id: "c1".into(),
+                ion: "HI".into(),
+                log10_n_cm2: 14.0,
+                v_kms: 0.0,
+                b_kms: 15.0,
+                tie_z_group: None,
+                tie_b_group: Some("missing_b".into()),
+                fixed_z: false,
+                fixed_b: false,
+                fixed_n: false,
+            }],
+            ..Default::default()
+        };
+        assert!(evaluate_vpfit_studio(&bad_b).is_err());
+    }
+
+    #[test]
+    fn voigtfit_export_ties_b_directly_only_for_pure_turbulent_or_equal_mass() {
+        let turb_req = VpfitRequest {
+            ions: vec!["HI".into(), "CIV".into()],
+            tie_groups: vec![VpfitTieGroup {
+                group_id: "a".into(),
+                v_kms: 0.0,
+                temp_k: 0.0,
+                b_turb_kms: 12.0,
+            }],
+            components: vec![
+                VpfitComponentInput {
+                    id: "c1".into(),
+                    ion: "HI".into(),
+                    log10_n_cm2: 14.0,
+                    v_kms: 0.0,
+                    b_kms: 12.0,
+                    tie_z_group: Some("a".into()),
+                    tie_b_group: Some("a".into()),
+                    fixed_z: false,
+                    fixed_b: false,
+                    fixed_n: false,
+                },
+                VpfitComponentInput {
+                    id: "c2".into(),
+                    ion: "CIV".into(),
+                    log10_n_cm2: 13.5,
+                    v_kms: 0.0,
+                    b_kms: 12.0,
+                    tie_z_group: Some("a".into()),
+                    tie_b_group: Some("a".into()),
+                    fixed_z: false,
+                    fixed_b: false,
+                    fixed_n: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let turb_res = evaluate_vpfit_studio(&turb_req).expect("pure turbulent run");
+        assert!(
+            turb_res.voigtfit_py.contains("tie_b='b0_HI'"),
+            "Pure turbulent (T=0) tie group should emit direct tie_b='b0_HI':\n{}",
+            turb_res.voigtfit_py
+        );
+    }
+
+    #[test]
+    fn allow_empty_components_preserves_zero_component_continuum_model() {
+        let req = VpfitRequest {
+            allow_empty_components: true,
+            components: Vec::new(),
+            tie_groups: Vec::new(),
+            ..Default::default()
+        };
+        let res = evaluate_vpfit_studio(&req).expect("empty component model should evaluate");
+        assert!(res.resolved_components.is_empty());
+        assert_eq!(res.n_free_params, 0);
+        assert!(res
+            .ion_spectra
+            .iter()
+            .all(|s| s.flux_model.iter().all(|&f| (f - 1.0).abs() < 1e-12)));
     }
 }

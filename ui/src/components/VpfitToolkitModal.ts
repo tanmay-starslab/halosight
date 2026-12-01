@@ -7,6 +7,7 @@ import { uisfx } from '../utils/uisfx';
 export interface VpfitToolkitModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
+  onPopOut?: () => void;
 }
 
 interface VpfitTieGroup {
@@ -475,6 +476,9 @@ export class VpfitToolkitModal {
   private exportTab: ExportTabId = 'f26';
   private pendingTimer: number | null = null;
   private fetchSeq = 0;
+  private bridgeSeq = 0;
+  private evalAbort: AbortController | null = null;
+  private bridgeAbort: AbortController | null = null;
   private unsubscribeStore: (() => void) | null = null;
 
   private presetSelectEl!: HTMLSelectElement;
@@ -636,7 +640,14 @@ export class VpfitToolkitModal {
       void this.evaluateNow();
     });
     this.el.querySelector('[data-vpfit-popout]')?.addEventListener('click', () => {
+      if (this.opts.onPopOut) {
+        this.opts.onPopOut();
+        return;
+      }
       const url = new URL(window.location.href);
+      url.searchParams.delete('workflow');
+      url.searchParams.delete('step');
+      url.searchParams.delete('lab');
       url.searchParams.set('toolkit', 'vpfit');
       url.searchParams.set('preset', this.presetId);
       window.open(url.toString(), '_blank', 'noopener');
@@ -791,6 +802,12 @@ export class VpfitToolkitModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openState) return;
     this.openState = false;
+    this.fetchSeq += 1;
+    this.bridgeSeq += 1;
+    this.evalAbort?.abort();
+    this.evalAbort = null;
+    this.bridgeAbort?.abort();
+    this.bridgeAbort = null;
     this.el.classList.remove('open', 'vpfit-popout');
     this.el.setAttribute('aria-hidden', 'true');
     if (this.pendingTimer !== null) {
@@ -804,6 +821,17 @@ export class VpfitToolkitModal {
   }
 
   dispose(): void {
+    this.openState = false;
+    this.fetchSeq += 1;
+    this.bridgeSeq += 1;
+    this.evalAbort?.abort();
+    this.evalAbort = null;
+    this.bridgeAbort?.abort();
+    this.bridgeAbort = null;
+    if (this.pendingTimer !== null) {
+      window.clearTimeout(this.pendingTimer);
+      this.pendingTimer = null;
+    }
     this.unsubscribeStore?.();
     this.unsubscribeStore = null;
     this.el.remove();
@@ -820,6 +848,9 @@ export class VpfitToolkitModal {
   }
 
   private async evaluateNow(hydrateFromPreset = false): Promise<void> {
+    this.evalAbort?.abort();
+    const controller = new AbortController();
+    this.evalAbort = controller;
     const seq = ++this.fetchSeq;
     this.errorEl.hidden = true;
     try {
@@ -829,18 +860,20 @@ export class VpfitToolkitModal {
         resolving_power: this.resolvingPower,
         snr: this.snr,
       };
-      if (!hydrateFromPreset && this.components.length > 0) {
+      if (!hydrateFromPreset) {
         payload.tie_groups = this.tieGroups;
         payload.components = this.components;
+        payload.allow_empty_components = true;
       }
 
       const res = await fetch(`${API_BASE}/api/toolkits/vpfit/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
       const data = (await res.json()) as VpfitApiResult & { error?: string };
-      if (seq !== this.fetchSeq) return;
+      if (seq !== this.fetchSeq || controller.signal.aborted) return;
       if (!res.ok) {
         this.errorEl.textContent = data.error ?? `Evaluation failed (${res.status})`;
         this.errorEl.hidden = false;
@@ -851,7 +884,7 @@ export class VpfitToolkitModal {
       this.presets = data.presets ?? this.presets;
       this.renderPresetOptions();
 
-      if (hydrateFromPreset || this.components.length === 0) {
+      if (hydrateFromPreset) {
         this.presetId = data.preset;
         this.zSys = data.z_sys;
         this.resolvingPower = data.resolving_power;
@@ -880,9 +913,19 @@ export class VpfitToolkitModal {
       this.renderExportDeck();
       this.drawPlot();
     } catch (err) {
-      if (seq !== this.fetchSeq) return;
+      if (
+        seq !== this.fetchSeq ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        return;
+      }
       this.errorEl.textContent = err instanceof Error ? err.message : String(err);
       this.errorEl.hidden = false;
+    } finally {
+      if (this.evalAbort === controller) {
+        this.evalAbort = null;
+      }
     }
   }
 
@@ -899,13 +942,32 @@ export class VpfitToolkitModal {
   }
 
   private async probeBridgeStatus(): Promise<void> {
+    this.bridgeAbort?.abort();
+    const controller = new AbortController();
+    this.bridgeAbort = controller;
+    const seq = ++this.bridgeSeq;
     try {
-      const res = await fetch(`${API_BASE}/api/toolkits/vpfit/bridge`);
+      const res = await fetch(`${API_BASE}/api/toolkits/vpfit/bridge`, {
+        signal: controller.signal,
+      });
       if (!res.ok) return;
-      this.bridgeStatus = (await res.json()) as VpfitBridgeStatus;
+      const status = (await res.json()) as VpfitBridgeStatus;
+      if (seq !== this.bridgeSeq || controller.signal.aborted || !this.openState) return;
+      this.bridgeStatus = status;
       this.renderMetrics();
-    } catch {
+    } catch (err) {
+      if (
+        seq !== this.bridgeSeq ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        return;
+      }
       // Optional bridge probe; native Rust evaluation remains primary.
+    } finally {
+      if (this.bridgeAbort === controller) {
+        this.bridgeAbort = null;
+      }
     }
   }
 
@@ -995,6 +1057,12 @@ export class VpfitToolkitModal {
 
   private renderComponents(): void {
     this.compTbodyEl.innerHTML = '';
+    if (this.components.length === 0) {
+      const emptyTr = document.createElement('tr');
+      emptyTr.innerHTML = `<td colspan="8" style="color:var(--text-muted);text-align:center;padding:10px 6px;">No components (continuum-only model). Click + Component to add an absorber.</td>`;
+      this.compTbodyEl.appendChild(emptyTr);
+      return;
+    }
     const resolvedById = new Map<string, VpfitResolvedComponent>();
     for (const rc of this.lastResult?.resolved_components ?? []) {
       resolvedById.set(rc.id, rc);
@@ -1034,9 +1102,9 @@ export class VpfitToolkitModal {
         <td><select class="vpfit-cell-select" data-c-tieb aria-label="Tie Doppler b group">${tieOptions(c.tie_b_group)}</select></td>
         <td>
           <span class="vpfit-fix-group">
-            <button type="button" class="vpfit-fix-btn${c.fixed_z ? ' active' : ''}" data-c-fix="fixed_z" title="Fix z">z</button>
-            <button type="button" class="vpfit-fix-btn${c.fixed_b ? ' active' : ''}" data-c-fix="fixed_b" title="Fix b">b</button>
-            <button type="button" class="vpfit-fix-btn${c.fixed_n ? ' active' : ''}" data-c-fix="fixed_n" title="Fix log N">N</button>
+            <button type="button" class="vpfit-fix-btn${c.fixed_z ? ' active' : ''}" data-c-fix="fixed_z" aria-pressed="${c.fixed_z}" title="Fix z">z</button>
+            <button type="button" class="vpfit-fix-btn${c.fixed_b ? ' active' : ''}" data-c-fix="fixed_b" aria-pressed="${c.fixed_b}" title="Fix b">b</button>
+            <button type="button" class="vpfit-fix-btn${c.fixed_n ? ' active' : ''}" data-c-fix="fixed_n" aria-pressed="${c.fixed_n}" title="Fix log N">N</button>
           </span>
         </td>
         <td><button type="button" class="vpfit-del-btn" data-c-del aria-label="Delete component">&times;</button></td>
@@ -1084,6 +1152,7 @@ export class VpfitToolkitModal {
           const key = btn.dataset.cFix as 'fixed_z' | 'fixed_b' | 'fixed_n';
           this.components[idx][key] = !this.components[idx][key];
           btn.classList.toggle('active', this.components[idx][key]);
+          btn.setAttribute('aria-pressed', String(this.components[idx][key]));
           this.scheduleEvaluate();
         });
       });
@@ -1124,7 +1193,7 @@ export class VpfitToolkitModal {
     const nIons = res.ion_spectra.length;
     const panelH = 112;
     const padTop = 12;
-    const padBottom = 26;
+    const padBottom = 34;
     const cssH = padTop + nIons * panelH + padBottom;
 
     this.canvasEl.style.height = `${cssH}px`;
@@ -1284,6 +1353,6 @@ export class VpfitToolkitModal {
       ctx.fillText(`${v}`, x, axisY);
     }
     ctx.fillStyle = textPrimary;
-    ctx.fillText('Velocity (km s\u207b\u00b9)', padLeft + plotW / 2, cssH - 3);
+    ctx.fillText('Velocity (km s\u207b\u00b9)', padLeft + plotW / 2, cssH - 5);
   }
 }

@@ -3,23 +3,35 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
+import { getToolkitById, normalizeToolkitId } from '../../lib/toolkitRegistry';
 
 const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
 describe('VpfitToolkitModal registration, Dual-Engine wiring, and UI invariants', () => {
-  it('registers vpfit-toolkit in LABS_HUB_CATALOG and main.ts with pop-out deep-link support', () => {
+  it('registers vpfit-toolkit in LABS_HUB_CATALOG, toolkitRegistry, and main.ts with pop-out parity', () => {
     const entry = LABS_HUB_CATALOG.find((e) => e.id === 'vpfit-toolkit');
     assert.ok(entry, 'vpfit-toolkit entry missing from LABS_HUB_CATALOG');
     assert.equal(entry.actionKey, 'onOpenVpfitToolkit');
     assert.equal(entry.category, 'cgm-spectroscopy');
 
+    const toolkitSpec = getToolkitById('vpfit');
+    assert.ok(toolkitSpec, 'vpfit missing from toolkitRegistry');
+    assert.equal(toolkitSpec.deepLinkLabId, 'vpfit-toolkit');
+    assert.equal(normalizeToolkitId('vpfit-toolkit'), 'vpfit');
+    assert.equal(normalizeToolkitId('voigtfit'), 'vpfit');
+
     const mainSrc = src('main.ts');
     assert.match(mainSrc, /createLazyModal\(\s*'vpfitToolkit'/);
     assert.match(mainSrc, /onOpenVpfitToolkit:\s*\(\)\s*=>\s*openVpfitToolkit\(\)/);
-    assert.match(mainSrc, /dlToolkit === 'vpfit'/);
+    assert.match(mainSrc, /onPopOut:\s*\(\)\s*=>\s*popOutToolkit\('vpfit'\)/);
+    assert.match(mainSrc, /case 'vpfit-toolkit':/);
+    assert.ok(
+      !mainSrc.includes("dlToolkit === 'vpfit'"),
+      'main.ts must not have a duplicate ?toolkit= branch bypassing activateToolkitPopout',
+    );
   });
 
-  it('wires both native Rust evaluation and Dual-Engine bridge endpoints', () => {
+  it('wires AbortController cancellation, empty-table preservation, and Dual-Engine endpoints', () => {
     const modalSrc = src('components/VpfitToolkitModal.ts');
     assert.ok(modalSrc.includes('/api/toolkits/vpfit/run'), 'missing /api/toolkits/vpfit/run call');
     assert.ok(
@@ -28,6 +40,14 @@ describe('VpfitToolkitModal registration, Dual-Engine wiring, and UI invariants'
     );
     assert.ok(modalSrc.includes('vpfit.f26'), 'missing vpfit.f26 export tab');
     assert.ok(modalSrc.includes('run_voigtfit.py'), 'missing run_voigtfit.py export tab');
+    assert.ok(modalSrc.includes('new AbortController()'), 'missing AbortController for fetch guards');
+    assert.ok(modalSrc.includes('this.evalAbort?.abort()'), 'missing evalAbort cleanup');
+    assert.ok(modalSrc.includes('this.bridgeAbort?.abort()'), 'missing bridgeAbort cleanup');
+    assert.ok(
+      modalSrc.includes('allow_empty_components = true'),
+      'missing explicit empty-component table preservation',
+    );
+    assert.ok(modalSrc.includes('aria-pressed='), 'missing aria-pressed on Fix toggle buttons');
   });
 
   it('satisfies WCAG 2.2 AA dialog/tablist semantics and typography invariants', () => {

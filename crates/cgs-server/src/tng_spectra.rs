@@ -533,6 +533,20 @@ impl TngArchiveDownloadStore {
             .and_then(|s| s.jobs.get(job_id).cloned())
     }
 
+    pub fn list(&self) -> Vec<TngArchiveDownloadJob> {
+        let mut jobs: Vec<TngArchiveDownloadJob> = self
+            .inner
+            .read()
+            .map(|s| s.jobs.values().cloned().collect())
+            .unwrap_or_default();
+        jobs.sort_by(|a, b| {
+            b.updated_unix_s
+                .cmp(&a.updated_unix_s)
+                .then_with(|| b.job_id.cmp(&a.job_id))
+        });
+        jobs
+    }
+
     pub fn active_count(&self) -> usize {
         self.inner
             .read()
@@ -3502,6 +3516,31 @@ pub async fn tng_spectra_download_archive_handler(
     });
 
     Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+/// Summary of active and recent SALSA / TNG archive download jobs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TngArchiveDownloadStatusListResponse {
+    pub active_count: usize,
+    pub total_count: usize,
+    pub jobs: Vec<TngArchiveDownloadJob>,
+}
+
+/// `GET /api/tng/spectra/archive/status`
+///
+/// Returns active and recent SALSA / TNG archive download jobs without ever
+/// leaking any `api-key`.
+pub async fn tng_spectra_archive_status_list_handler(
+    State(state): State<AppState>,
+) -> Json<TngArchiveDownloadStatusListResponse> {
+    let jobs = state.tng_archive_downloads.list();
+    let active_count = state.tng_archive_downloads.active_count();
+    let total_count = jobs.len();
+    Json(TngArchiveDownloadStatusListResponse {
+        active_count,
+        total_count,
+        jobs,
+    })
 }
 
 /// `GET /api/tng/spectra/download-archive/{job_id}`

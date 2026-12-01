@@ -6270,10 +6270,12 @@ export class IonZoomModal {
       ctx.font = `500 11.5px ${UI_MONO}`;
       ctx.fillStyle = pal.textMuted;
       ctx.textAlign = 'left';
-      ctx.fillText(
-        `log10 N = ${this.activeLogNTotal.toFixed(2)} cm^-2   W_r = ${totalEwMa.toFixed(1)} mA   Comps = ${validComps.length}   Tracks: b = 10, 25, 50 km/s`,
+      drawMathText(
+        ctx,
+        `log₁₀ N = ${this.activeLogNTotal.toFixed(2)} cm⁻²   W_{r} = ${totalEwMa.toFixed(1)} mÅ   Comps = ${validComps.length}   Tracks: b = 10, 25, 50 km s⁻¹`,
         plotX,
         h - 11,
+        { align: 'left', color: pal.textMuted },
       );
       ctx.textAlign = 'right';
       ctx.fillText(`HaloSight — ${cleanSource}`, plotX + plotW, h - 11);
@@ -7082,10 +7084,12 @@ export class IonZoomModal {
       const kinSummary = this.activeKinematics
         ? `   dv90 = ${this.activeKinematics.dv90Kms.toFixed(1)} km/s   log N_AOD ${this.activeKinematics.saturated ? '>' : '='} ${this.activeKinematics.logNAod.toFixed(2)}`
         : '';
-      ctx.fillText(
-        `log10 N = ${this.activeLogNTotal.toFixed(2)} cm^-2   EW = ${this.activeEwMilliA.toFixed(1)} mA${kinSummary}   chi2_red = ${this.globalChi2Red.toFixed(2)}`,
+      drawMathText(
+        ctx,
+        `log₁₀ N = ${this.activeLogNTotal.toFixed(2)} cm⁻²   EW = ${this.activeEwMilliA.toFixed(1)} mÅ${kinSummary}   χ²_{ν} = ${this.globalChi2Red.toFixed(2)}`,
         plotX,
         h - 11,
+        { align: 'left', color: pal.textMuted },
       );
       ctx.textAlign = 'right';
       ctx.fillText(`HaloSight — ${cleanSource}`, plotX + plotW, h - 11);

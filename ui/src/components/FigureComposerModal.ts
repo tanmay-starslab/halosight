@@ -1098,7 +1098,7 @@ export class FigureComposerModal {
       y += Math.round(6 * scale);
       g.fillStyle = pal.accent;
       g.font = `650 ${Math.round(10 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
-      g.fillText('Dominant Absorbers (log10 N / cm^-2)', x0, y);
+      g.fillText('Dominant Absorbers (log₁₀ N / cm⁻²)', x0, y);
       y += Math.round(16 * scale);
       const maxShow = Math.min(4, ctx.topIons.length);
       for (let k = 0; k < maxShow && y + lineH < r.y + r.h; k++) {

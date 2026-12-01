@@ -636,7 +636,7 @@ export class MergerHistoryModal {
           <section class="mh-col-right" aria-label="Interactive SubLink Merger Tree DAG">
             <div class="mh-pane-bar">
               <span class="mh-pane-title">SubLink Merger Tree DAG</span>
-              <span class="mh-pane-readout mono" data-slot="mh-dag-readout">Radius: log M★ | Color: f_gas</span>
+              <span class="mh-pane-readout mono" data-slot="mh-dag-readout">${formatMathHtml('Radius: log M★ | Color: f_gas')}</span>
             </div>
             <div class="mh-canvas-wrap" data-slot="mh-dag-wrap">
               <canvas class="mh-canvas" data-slot="mh-dag-canvas"></canvas>
@@ -2003,7 +2003,7 @@ export class MergerHistoryModal {
     ctx.textAlign = 'right';
     ctx.fillText('Dry (0)', barX - 5, barY + 6.5);
     ctx.textAlign = 'left';
-    ctx.fillText('Wet (1) f_gas', barX + barW + 5, barY + 6.5);
+    drawMathText(ctx, 'Wet (1) f_{gas}', barX + barW + 5, barY + 6.5, { align: 'left', size: 10, color: c.muted });
   }
 
   private exportCsv(): void {

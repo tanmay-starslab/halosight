@@ -6,6 +6,7 @@ pub mod bayesian_api;
 pub mod blazar_neutrino_api;
 pub mod blind_finder_api;
 pub mod cache;
+pub mod camels_api;
 pub mod catalog_api;
 pub mod chat;
 pub mod chem_evo_api;
@@ -27,6 +28,7 @@ pub mod history_api;
 pub mod igm_eor_api;
 pub mod interop_api;
 pub mod jupyter_bridge;
+pub mod jwst_nebular_api;
 pub mod lensing_api;
 pub mod live_rpc;
 pub mod local_viz;
@@ -41,6 +43,7 @@ pub mod morph_env_api;
 pub mod nebular_sed_api;
 pub mod neutron_star_api;
 pub mod obs_api;
+pub mod obs_archive_api;
 pub mod outflows_api;
 pub mod pdr_astrochem_api;
 pub mod perf_api;
@@ -50,6 +53,7 @@ pub mod radio_api;
 pub mod regions_api;
 pub mod reionization_api;
 pub mod remote_ssh;
+pub mod sed_fitter_api;
 pub mod selection_api;
 pub mod shocks_api;
 pub mod starforge_api;
@@ -63,6 +67,7 @@ pub mod timeseries_api;
 pub mod tng_api;
 pub mod tng_spectra;
 pub mod transients_api;
+pub mod trident_yt_api;
 pub mod universal_import_api;
 pub mod vo_api;
 pub mod voigt_api;
@@ -849,6 +854,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(ai_workspace::openrouter_pkce_exchange_handler),
         )
         .route("/api/ai/execute", post(ai_workspace::execute_post_handler))
+        .route(
+            "/api/ai/agent/plan-and-run",
+            post(ai_workspace::agent_plan_and_run_handler),
+        )
         .route("/api/check-update", get(routes_system::check_update_handler))
         .route("/api/telemetry", get(routes_system::telemetry_handler))
         .route("/api/perf/telemetry", get(perf_api::perf_telemetry_handler))
@@ -872,6 +881,8 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/cloudy/emissivities",
             get(routes_spectra::cloudy_emissivities_handler),
         )
+        .route("/api/toolkits/cloudy/run", post(cloudy_toolkit_run_handler))
+        .route("/api/toolkits/cloudy/status", get(cloudy_toolkit_status_handler))
         .route("/api/kinematics/cog", get(routes_spectra::kinematics_cog_handler))
         .route("/api/kinematics/xcorr", post(routes_spectra::kinematics_xcorr_handler))
         .route(
@@ -1030,14 +1041,48 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         // VPFIT / VoigtFit Multi-Component Absorber Studio
         .route("/api/toolkits/vpfit/run", post(vpfit_toolkit_run_handler))
         .route("/api/toolkits/vpfit/bridge", get(vpfit_toolkit_bridge_handler))
+        // External Astronomy Toolkits: yt / Trident / SALSA Multi-Code Studio
+        .route(
+            "/api/toolkits/trident-yt/status",
+            get(trident_yt_api::trident_yt_status_handler),
+        )
+        .route(
+            "/api/toolkits/trident-yt/run",
+            post(trident_yt_api::trident_yt_run_handler),
+        )
+        // Broadband SED Bayesian MCMC Fitter Lab
+        .route("/api/sed-fitter/run", post(sed_fitter_api::sed_fitter_run_handler))
+        .route(
+            "/api/sed-fitter/presets",
+            get(sed_fitter_api::sed_fitter_presets_handler),
+        )
         // Hugging Face Disk-Cached Proxy, Hosted Sightlines, Portals & WebSockets
         .route("/api/hf-cache", get(routes_hosted::hf_cache_query_handler))
         .route("/api/hf/{*path}", get(routes_hosted::hf_proxy_handler))
         .route("/api/hosted/catalog", get(routes_hosted::hosted_catalog_handler))
         .route("/api/hosted/spectrum", get(routes_hosted::hosted_spectrum_handler))
+        // Observational Spectrum Archive Fetcher (SSRF-safe allowlisted MAST/ESO/KOA/SDSS)
+        .route(
+            "/api/obs-archive/catalog",
+            get(obs_archive_api::obs_archive_catalog_handler),
+        )
+        .route(
+            "/api/obs-archive/fetch",
+            post(obs_archive_api::obs_archive_fetch_handler),
+        )
         .route("/portals/{*path}", get(routes_hosted::portals_asset_handler))
+        .route(
+            "/api/jwst-nebular/presets",
+            get(jwst_nebular_api::presets_handler),
+        )
+        .route(
+            "/api/jwst-nebular/analyze",
+            post(jwst_nebular_api::analyze_handler),
+        )
         .route("/ws/telemetry", get(routes_system::ws_telemetry_handler))
-        .route("/ws/live", get(live_rpc::ws_live_handler));
+        .route("/ws/live", get(live_rpc::ws_live_handler))
+        .route("/api/camels/analyze", post(camels_api::camels_analyze_handler))
+        .route("/api/camels/export", post(camels_api::camels_export_handler));
 
     let guard_state = (state.clone(), Arc::clone(&extra_origins_arc));
     let api = routes_labs::mount_science_lab_routes(core_routes)
@@ -1170,37 +1215,93 @@ pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Erro
     .await
 }
 
+const VPFIT_BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
+const VPFIT_BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+static VPFIT_BRIDGE_CACHE: std::sync::OnceLock<
+    tokio::sync::Mutex<Option<(std::time::Instant, cgs_core::VpfitBridgeStatus)>>,
+> = std::sync::OnceLock::new();
+
 async fn vpfit_toolkit_run_handler(
     axum::Json(req): axum::Json<cgs_core::VpfitRequest>,
 ) -> impl axum::response::IntoResponse {
-    match cgs_core::evaluate_vpfit_studio(&req) {
-        Ok(res) => (axum::http::StatusCode::OK, axum::Json(serde_json::json!(res))),
-        Err(msg) => (
+    match tokio::task::spawn_blocking(move || cgs_core::evaluate_vpfit_studio(&req)).await {
+        Ok(Ok(res)) => (axum::http::StatusCode::OK, axum::Json(serde_json::json!(res))),
+        Ok(Err(msg)) => (
             axum::http::StatusCode::BAD_REQUEST,
             axum::Json(serde_json::json!({ "error": msg })),
+        ),
+        Err(_) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": "VPFIT evaluation task failed" })),
         ),
     }
 }
 
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Probe `PATH` for a matching executable and return only its command basename
+/// (never exposing raw host filesystem paths over the HTTP API).
 fn find_executable_in_path(names: &[&str]) -> Option<String> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         for name in names {
             let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate.to_string_lossy().into_owned());
+            if is_executable_file(&candidate) {
+                return Some((*name).to_string());
             }
         }
     }
     None
 }
 
-fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
-    let vpfit_path = find_executable_in_path(&["vpfit", "vpfit12", "rdgen"]);
-    let voigtfit_path = find_executable_in_path(&["VoigtFit", "voigtfit"]);
+fn fallback_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
+    cgs_core::VpfitBridgeStatus {
+        native_engine: "HaloSight Native Rust Faddeeva/Voigt Engine".to_string(),
+        native_available: true,
+        vpfit: cgs_core::VpfitExternalToolStatus {
+            name: "VPFIT (Carswell & Webb 2014)".to_string(),
+            available: false,
+            executable_path: None,
+            install_hint: "Install VPFIT v12+ from https://people.ast.cam.ac.uk/~rfc/vpfit.html"
+                .to_string(),
+            invocation_example: "vpfit < vpfit.f26".to_string(),
+        },
+        voigtfit: cgs_core::VpfitExternalToolStatus {
+            name: "VoigtFit (Krogager 2018)".to_string(),
+            available: false,
+            executable_path: None,
+            install_hint: "pip install VoigtFit".to_string(),
+            invocation_example: "python3 run_voigtfit.py".to_string(),
+        },
+        recommended_mode: "native_rust".to_string(),
+        workflow_note: "Evaluate tied thermal/turbulent models instantaneously in the native Rust engine, then export vpfit.f26 or run_voigtfit.py for local full-covariance minimization."
+            .to_string(),
+    }
+}
 
-    let vpfit_available = vpfit_path.is_some();
-    let voigtfit_available = voigtfit_path.is_some();
+fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
+    let vpfit_cmd = find_executable_in_path(&["vpfit", "vpfit12", "rdgen"]);
+    let voigtfit_cmd = find_executable_in_path(&["VoigtFit", "voigtfit"]);
+
+    let vpfit_available = vpfit_cmd.is_some();
+    let voigtfit_available = voigtfit_cmd.is_some();
     let recommended_mode = if vpfit_available || voigtfit_available {
         "dual_engine_bridge"
     } else {
@@ -1214,7 +1315,7 @@ fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
         vpfit: cgs_core::VpfitExternalToolStatus {
             name: "VPFIT (Carswell & Webb 2014)".to_string(),
             available: vpfit_available,
-            executable_path: vpfit_path,
+            executable_path: vpfit_cmd,
             install_hint: "Install VPFIT v12+ from https://people.ast.cam.ac.uk/~rfc/vpfit.html"
                 .to_string(),
             invocation_example: "vpfit < vpfit.f26".to_string(),
@@ -1222,7 +1323,7 @@ fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
         voigtfit: cgs_core::VpfitExternalToolStatus {
             name: "VoigtFit (Krogager 2018)".to_string(),
             available: voigtfit_available,
-            executable_path: voigtfit_path,
+            executable_path: voigtfit_cmd,
             install_hint: "pip install VoigtFit".to_string(),
             invocation_example: "python3 run_voigtfit.py".to_string(),
         },
@@ -1233,10 +1334,37 @@ fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
 }
 
 async fn vpfit_toolkit_bridge_handler() -> impl axum::response::IntoResponse {
-    (
-        axum::http::StatusCode::OK,
-        axum::Json(detect_vpfit_bridge_status()),
+    let cache = VPFIT_BRIDGE_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = cache.lock().await;
+    if let Some((cached_at, ref status)) = *guard {
+        if cached_at.elapsed() < VPFIT_BRIDGE_CACHE_TTL {
+            return (axum::http::StatusCode::OK, axum::Json(status.clone()));
+        }
+    }
+    let status = match tokio::time::timeout(
+        VPFIT_BRIDGE_PROBE_TIMEOUT,
+        tokio::task::spawn_blocking(detect_vpfit_bridge_status),
     )
+    .await
+    {
+        Ok(Ok(detected)) => detected,
+        _ => fallback_vpfit_bridge_status(),
+    };
+    *guard = Some((std::time::Instant::now(), status.clone()));
+    (axum::http::StatusCode::OK, axum::Json(status))
+}
+
+/// Run the CLOUDY Photoionization & Cooling Studio (`POST /api/toolkits/cloudy/run`).
+async fn cloudy_toolkit_run_handler(
+    axum::Json(req): axum::Json<cgs_core::cloudy_toolkit::CloudyToolkitRequest>,
+) -> axum::Json<cgs_core::cloudy_toolkit::CloudyToolkitResponse> {
+    axum::Json(cgs_core::cloudy_toolkit::run_cloudy_toolkit(&req))
+}
+
+/// Report local external CLOUDY engine bridge status (`GET /api/toolkits/cloudy/status`).
+async fn cloudy_toolkit_status_handler(
+) -> axum::Json<cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus> {
+    axum::Json(cgs_core::cloudy_toolkit::detect_local_cloudy_bridge())
 }
 
 #[cfg(test)]
