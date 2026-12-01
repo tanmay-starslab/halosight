@@ -926,12 +926,14 @@ fn compute_abundances(
     )
 }
 
-/// Evaluate exact ODE right-hand side at cosmic time `t_gyr` given state `st` and SFR history.
+/// Evaluate exact ODE right-hand side at cosmic time `t_gyr` given state `st`, committed SFR
+/// history, and any pending in-flight substep accumulator within the current macro-step.
 fn evaluate_rhs(
     t_gyr: f64,
     st: &EvoState,
     params: &ResolvedChemParams,
     history: &[SfrHistoryNode],
+    pending: Option<SfrHistoryNode>,
 ) -> (EvoState, ChannelRates) {
     let mut d = EvoState::zeros();
     let mut rates = ChannelRates::default();
@@ -986,7 +988,7 @@ fn evaluate_rhs(
     let mut vms_sfr_conv = 0.0;
 
     if !params.closed_box_analytical {
-        for node in history {
+        for node in history.iter().copied().chain(pending) {
             let dt = t_gyr - node.t_gyr;
             if dt <= 0.0 {
                 continue;
@@ -1149,6 +1151,53 @@ const MAX_RK4_STIFFNESS: f64 = 0.5;
 /// Maximum cosmic-time span [Gyr] per aggregated SFR history node used in DTD convolutions.
 const MAX_HISTORY_DT_GYR: f64 = 0.05;
 
+/// Compute the maximum cosmic-time span [Gyr] per aggregated SFR history node so nodes are
+/// committed at a cadence strictly shorter than the shortest active delayed-enrichment kernel
+/// (VMS 2 Myr turn-on when active, otherwise SN Ia `tau_ia` or AGB 45 Myr).
+#[inline]
+fn max_history_dt_gyr(params: &ResolvedChemParams) -> f64 {
+    if params.closed_box_analytical {
+        return MAX_HISTORY_DT_GYR;
+    }
+    let tau_ia_gyr = params.tau_ia_myr * 1.0e-3;
+    let shortest_delay = if params.vms_nitrogen_boost > 0.0 {
+        0.002_f64.min(tau_ia_gyr)
+    } else {
+        tau_ia_gyr.min(0.045)
+    };
+    (0.5 * shortest_delay).min(MAX_HISTORY_DT_GYR)
+}
+
+/// Build an aggregated [`SfrHistoryNode`] from the current substep accumulator if non-empty.
+#[inline]
+fn pending_history_node(
+    t_start: f64,
+    dt_acc: f64,
+    dm_acc: f64,
+    dm_t_acc: f64,
+    dm_z_acc: f64,
+) -> Option<SfrHistoryNode> {
+    if dt_acc <= 0.0 {
+        return None;
+    }
+    let t_node = if dm_acc > 0.0 {
+        dm_t_acc / dm_acc
+    } else {
+        t_start + 0.5 * dt_acc
+    };
+    let z_node = if dm_acc > 0.0 {
+        dm_z_acc / dm_acc
+    } else {
+        0.0
+    };
+    Some(SfrHistoryNode {
+        t_gyr: t_node,
+        dt_gyr: dt_acc,
+        sfr_msun_gyr: dm_acc / dt_acc.max(1.0e-12),
+        z_solar: z_node,
+    })
+}
+
 /// Conservative upper bound on the stiffest relaxation eigenvalue $|\lambda_{\max}|$ [Gyr^-1]
 /// over a macro-step starting at `t_start`.
 #[inline]
@@ -1305,7 +1354,8 @@ fn evolve_chemical_model_with_params(params: ResolvedChemParams) -> ChemEvoResul
         });
     };
 
-    let (_, init_rates) = evaluate_rhs(times[0], &st, &params, &history);
+    let max_hist_dt = max_history_dt_gyr(&params);
+    let (_, init_rates) = evaluate_rhs(times[0], &st, &params, &history, None);
     push_step(
         times[0],
         &st,
@@ -1342,14 +1392,21 @@ fn evolve_chemical_model_with_params(params: ResolvedChemParams) -> ChemEvoResul
             };
             let h = t_sub_end - t_sub;
             let t_sub_mid = t_sub + 0.5 * h;
+            let pending = pending_history_node(
+                hist_t_start,
+                hist_dt_acc,
+                hist_dm_acc,
+                hist_dm_t_acc,
+                hist_dm_z_acc,
+            );
 
-            let (k1, _) = evaluate_rhs(t_sub, &st, &params, &history);
+            let (k1, _) = evaluate_rhs(t_sub, &st, &params, &history, pending);
             let s2 = st.add_scaled(&k1, 0.5 * h);
-            let (k2, _) = evaluate_rhs(t_sub_mid, &s2, &params, &history);
+            let (k2, _) = evaluate_rhs(t_sub_mid, &s2, &params, &history, pending);
             let s3 = st.add_scaled(&k2, 0.5 * h);
-            let (k3, _) = evaluate_rhs(t_sub_mid, &s3, &params, &history);
+            let (k3, _) = evaluate_rhs(t_sub_mid, &s3, &params, &history, pending);
             let s4 = st.add_scaled(&k3, h);
-            let (k4, r_end) = evaluate_rhs(t_sub_end, &s4, &params, &history);
+            let (k4, r_end) = evaluate_rhs(t_sub_end, &s4, &params, &history, pending);
             rates_end = r_end;
 
             // Accumulate midpoint SFR & metallicity in history buffer for accurate DTD convolutions
@@ -1371,23 +1428,16 @@ fn evolve_chemical_model_with_params(params: ResolvedChemParams) -> ChemEvoResul
 
             st = st.rk4_combine(&k1, &k2, &k3, &k4, h);
 
-            if hist_dt_acc >= MAX_HISTORY_DT_GYR || sub + 1 == n_sub {
-                let t_node = if hist_dm_acc > 0.0 {
-                    hist_dm_t_acc / hist_dm_acc
-                } else {
-                    hist_t_start + 0.5 * hist_dt_acc
-                };
-                let z_node = if hist_dm_acc > 0.0 {
-                    hist_dm_z_acc / hist_dm_acc
-                } else {
-                    0.0
-                };
-                history.push(SfrHistoryNode {
-                    t_gyr: t_node,
-                    dt_gyr: hist_dt_acc,
-                    sfr_msun_gyr: hist_dm_acc / hist_dt_acc.max(1.0e-12),
-                    z_solar: z_node,
-                });
+            if hist_dt_acc >= max_hist_dt || sub + 1 == n_sub {
+                if let Some(node) = pending_history_node(
+                    hist_t_start,
+                    hist_dt_acc,
+                    hist_dm_acc,
+                    hist_dm_t_acc,
+                    hist_dm_z_acc,
+                ) {
+                    history.push(node);
+                }
                 hist_t_start = t_sub_end;
                 hist_dt_acc = 0.0;
                 hist_dm_acc = 0.0;
@@ -2382,5 +2432,86 @@ mod tests {
         };
         let res_deplete = evolve_chemical_model(&req_deplete);
         assert_chem_result_finite_nonneg_conserving(&res_deplete, "Zero-inflow depletion corner");
+    }
+
+    #[test]
+    fn pending_substep_stars_participate_in_delayed_vms_and_snia_yields() {
+        // 1. Direct RHS check: stars still in the pending accumulator (not yet flushed to `history`)
+        // must immediately contribute to delayed VMS (2-15 Myr) and SN Ia (>= 25 Myr) yields.
+        let req = ChemEvoRequest {
+            preset: Some("jwst_highz_starburst".to_string()),
+            sfe_gyr_inv: Some(6.0),
+            eta_m: Some(8.0),
+            tau_ia_myr: Some(25.0),
+            vms_nitrogen_boost: Some(2.5),
+            t_max_gyr: Some(5.0),
+            n_steps: Some(80),
+            ..Default::default()
+        };
+        let params = resolve_chem_params(&req);
+        let mut st = EvoState::zeros();
+        st.m_gas = 1.0e9;
+
+        let pending = pending_history_node(0.0, 0.01, 1.0e8, 0.005 * 1.0e8, 0.1 * 1.0e8)
+            .expect("non-empty pending node");
+        // At t = 0.035 Gyr, dt = 0.030 Gyr >= 25 Myr SN Ia delay and inside VMS kernel.
+        let (_, rates_without_pending) = evaluate_rhs(0.035, &st, &params, &[], None);
+        let (_, rates_with_pending) = evaluate_rhs(0.035, &st, &params, &[], Some(pending));
+        assert!(
+            rates_without_pending.fe_snia == 0.0,
+            "expected zero SN Ia rate with empty history and no pending node"
+        );
+        assert!(
+            rates_with_pending.fe_snia > 0.0,
+            "pending substep stars must contribute to SN Ia Fe yield"
+        );
+        assert!(
+            rates_with_pending.n_vms > rates_without_pending.n_vms,
+            "pending substep stars must contribute to delayed VMS N yield"
+        );
+
+        // 2. Macro-step accuracy check: coarse (n_steps=80, late macro dt > 80 Myr) stiff run with
+        // VMS + minimum 25 Myr SN Ia delay must closely match the high-resolution (n_steps=2000)
+        // reference on N/O track, VMS N, SN Ia Fe, and [alpha/Fe].
+        let res_80 = evolve_chemical_model(&req);
+        assert_chem_result_finite_nonneg_conserving(&res_80, "VMS+min-tauIa stiff n_steps=80");
+
+        let mut ref_params = resolve_chem_params(&req);
+        ref_params.n_steps = 2000;
+        let res_ref = evolve_chemical_model_with_params(ref_params);
+        assert_chem_result_finite_nonneg_conserving(&res_ref, "VMS+min-tauIa stiff n_steps=2000");
+
+        let last_80 = res_80.steps.last().unwrap();
+        let last_ref = res_ref.steps.last().unwrap();
+        assert_rel_close(
+            last_80.cum_n_vms,
+            last_ref.cum_n_vms,
+            1.5e-2,
+            "VMS+min-tauIa cum_n_vms",
+        );
+        assert_rel_close(
+            last_80.cum_fe_snia,
+            last_ref.cum_fe_snia,
+            1.5e-2,
+            "VMS+min-tauIa cum_fe_snia",
+        );
+        assert!(
+            (res_80.peak_log_n_o - res_ref.peak_log_n_o).abs() < 0.02,
+            "VMS peak log(N/O) mismatch: n80={:.4}, ref={:.4}",
+            res_80.peak_log_n_o,
+            res_ref.peak_log_n_o
+        );
+        assert!(
+            (last_80.log_n_o - last_ref.log_n_o).abs() < 0.02,
+            "VMS final log(N/O) mismatch: n80={:.4}, ref={:.4}",
+            last_80.log_n_o,
+            last_ref.log_n_o
+        );
+        assert!(
+            (last_80.alpha_fe - last_ref.alpha_fe).abs() < 0.02,
+            "min-tauIa final [alpha/Fe] mismatch: n80={:.4}, ref={:.4}",
+            last_80.alpha_fe,
+            last_ref.alpha_fe
+        );
     }
 }
