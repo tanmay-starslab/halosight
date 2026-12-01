@@ -1405,14 +1405,17 @@ def load_parttype0_multifile(
         if m0_default <= 0.0:
             m0_default = 1e-5
 
+        vel_unit_kms = unit_vel_cms / UNIT_VEL_CMS
+        b_unit_ug = np.sqrt(unit_mass_g / (unit_len_cm ** 3)) * unit_vel_cms * 1.0e6
+
         if sim_code == "SWIFT" and "Units" in f0:
             # SWIFT u is comoving with a-scale exponent -3(gamma-1) = -2: u_phys = a^-2 u.
             u_scale = (unit_vel_cms ** 2) / (a ** 2)
             coord_scale = (unit_len_cm / UNIT_LENGTH_CM) * a
             mass_scale_msun = unit_mass_g / MSUN_G
             rho_to_cgs = (unit_mass_g / (unit_len_cm ** 3)) / (a ** 3)
-            vel_scale = 1.0
-            b_scale_ug = 1.0e6  # SWIFT physical Gauss -> uG
+            vel_scale = vel_unit_kms
+            b_scale_ug = b_unit_ug / max(a * a, 1e-12)
             unit_time_yr = (unit_len_cm / max(unit_vel_cms, 1.0)) / YR_TO_S
             mdot_scale_msun_yr = mass_scale_msun / max(unit_time_yr, 1e-30)
             egy_scale_erg = (unit_mass_g * (unit_vel_cms ** 2)) / 1.0e53
@@ -1421,9 +1424,9 @@ def load_parttype0_multifile(
             coord_scale = (unit_len_cm / UNIT_LENGTH_CM) * (a / h)
             mass_scale_msun = (unit_mass_g / MSUN_G) / h
             rho_to_cgs = (unit_mass_g / (unit_len_cm ** 3)) * (h ** 2) / (a ** 3)
-            vel_scale = np.sqrt(a)
-            # Arepo/Gadget MagneticField -> physical uG via h * a^(-2) * 2.60
-            b_scale_ug = (h / max(a * a, 1e-12)) * AREPO_B_TO_UG
+            vel_scale = np.sqrt(a) * vel_unit_kms
+            # Arepo/Gadget/GIZMO MagneticField -> physical uG via (h / a^2) * sqrt(U_M / U_L^3) * U_V * 1e6
+            b_scale_ug = (h / max(a * a, 1e-12)) * b_unit_ug
             unit_time_yr = (unit_len_cm / max(unit_vel_cms, 1.0)) / YR_TO_S
             mdot_scale_msun_yr = (unit_mass_g / MSUN_G) / max(unit_time_yr, 1e-30)
             # Units of 10^53 erg so f32 never overflows
@@ -1442,12 +1445,27 @@ def load_parttype0_multifile(
             continue
         active_shard_indices.append(idx)
 
-    # Metadata-only pass across active shards to read dataset lengths
+    # Metadata-only pass across active shards to read dataset lengths and optional-field presence
     shard_counts: list[int] = [0] * shards_total
+    has_bfield = False
+    has_ne = False
+    has_sfr = False
+    has_dust = False
     for idx in active_shard_indices:
         with _open_h5(shards[idx]) as sf:
             if "PartType0" in sf and "Coordinates" in sf["PartType0"]:
-                shard_counts[idx] = int(sf["PartType0"]["Coordinates"].shape[0])
+                pt0_meta = sf["PartType0"]
+                cnt = int(pt0_meta["Coordinates"].shape[0])
+                shard_counts[idx] = cnt
+                if cnt > 0:
+                    if _first_present(pt0_meta, ("MagneticField", "MagneticFields", "BField")) is not None:
+                        has_bfield = True
+                    if _first_present(pt0_meta, ("ElectronAbundance",)) is not None:
+                        has_ne = True
+                    if _first_present(pt0_meta, ("StarFormationRate", "StarFormationRates", "SFR")) is not None:
+                        has_sfr = True
+                    if _first_present(pt0_meta, ("Dust_Masses", "DustMasses", "DustMass")) is not None:
+                        has_dust = True
 
     n_total = sum(shard_counts[idx] for idx in active_shard_indices)
     if n_total == 0:
@@ -1492,10 +1510,6 @@ def load_parttype0_multifile(
     ne_parts = []
     sfr_parts = []
     dust_parts = []
-    has_bfield = False
-    has_ne = False
-    has_sfr = False
-    has_dust = False
 
     shards_read = 0
     raw_cells_scanned = 0
@@ -1542,15 +1556,6 @@ def load_parttype0_multifile(
             bfield_key = _first_present(pt0, ("MagneticField", "MagneticFields", "BField"))
             sfr_key = _first_present(pt0, ("StarFormationRate", "StarFormationRates", "SFR"))
             dust_key = _first_present(pt0, ("Dust_Masses", "DustMasses", "DustMass"))
-
-            if bfield_key is not None:
-                has_bfield = True
-            if xe_key is not None:
-                has_ne = True
-            if sfr_key is not None:
-                has_sfr = True
-            if dust_key is not None:
-                has_dust = True
 
             for s0, s1, local_stride in plan:
                 c_raw = np.asarray(pt0["Coordinates"][s0:s1], dtype=np.float64)
@@ -2250,12 +2255,21 @@ def write_cgs1(
     if num_bh > 0:
         flags |= CGS1_FLAG_BLACK_HOLES
 
+    num_cells = int(meta["num_cells"])
+
+    def _checked_bytes(name: str, arr, expected_len: int) -> bytes:
+        if len(arr) != expected_len:
+            raise ValueError(
+                f"CGS1 array '{name}' length {len(arr)} does not match expected {expected_len}"
+            )
+        return memoryview(arr).tobytes()
+
     cx, cy, cz = meta["center_kpc"]
     header = struct.pack(
         "<4sIQddddddII",
         b"CGS1",
         CGS1_VERSION,
-        meta["num_cells"],
+        num_cells,
         meta["redshift"],
         meta["box_size_kpc"],
         cx,
@@ -2280,18 +2294,18 @@ def write_cgs1(
         "mass_msun",
         "x_hi",
     ):
-        stream.write(memoryview(arrays[key]).tobytes())
+        stream.write(_checked_bytes(key, arrays[key], num_cells))
 
     # Optional CGS1 v3 gas multi-physics blocks
     if flags & CGS1_FLAG_BFIELD:
         for key in ("bx_ug", "by_ug", "bz_ug"):
-            stream.write(memoryview(arrays[key]).tobytes())
+            stream.write(_checked_bytes(key, arrays[key], num_cells))
     if flags & CGS1_FLAG_NE:
-        stream.write(memoryview(arrays["ne_cm3"]).tobytes())
+        stream.write(_checked_bytes("ne_cm3", arrays["ne_cm3"], num_cells))
     if flags & CGS1_FLAG_SFR:
-        stream.write(memoryview(arrays["sfr_msun_yr"]).tobytes())
+        stream.write(_checked_bytes("sfr_msun_yr", arrays["sfr_msun_yr"], num_cells))
     if flags & CGS1_FLAG_DUST:
-        stream.write(memoryview(arrays["dust_msun"]).tobytes())
+        stream.write(_checked_bytes("dust_msun", arrays["dust_msun"], num_cells))
 
     # Disk frame (xhat, yhat, lhat) + optional PartType4 star particles
     xh = meta["xhat"]

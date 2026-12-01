@@ -779,7 +779,7 @@ export class PynbodyToolkitModal {
 
             <div class="pynbody-tk-field">
               <div class="pynbody-tk-field-row">
-                <label for="pynbody-rd">Disk Scale Length R_d (kpc)</label>
+                <label for="pynbody-rd">Disk Scale Length R<sub>d</sub> (kpc)</label>
                 <span class="pynbody-tk-field-val" data-val="disk_scale_kpc">3.4</span>
               </div>
               <input id="pynbody-rd" type="range" class="pynbody-tk-range" data-ctrl="disk_scale_kpc"
@@ -788,7 +788,7 @@ export class PynbodyToolkitModal {
 
             <div class="pynbody-tk-field">
               <div class="pynbody-tk-field-row">
-                <label for="pynbody-fgas">Cold Gas Fraction f_gas</label>
+                <label for="pynbody-fgas">Cold Gas Fraction f<sub>gas</sub></label>
                 <span class="pynbody-tk-field-val" data-val="gas_fraction">0.14</span>
               </div>
               <input id="pynbody-fgas" type="range" class="pynbody-tk-range" data-ctrl="gas_fraction"
@@ -797,7 +797,7 @@ export class PynbodyToolkitModal {
 
             <div class="pynbody-tk-field">
               <div class="pynbody-tk-field-row">
-                <label for="pynbody-siggas">Gas Dispersion \u03c3_gas (km/s)</label>
+                <label for="pynbody-siggas">Gas Dispersion &sigma;<sub>gas</sub> (km s<sup>&minus;1</sup>)</label>
                 <span class="pynbody-tk-field-val" data-val="sigma_gas_kms">14.0</span>
               </div>
               <input id="pynbody-siggas" type="range" class="pynbody-tk-range" data-ctrl="sigma_gas_kms"
@@ -826,27 +826,27 @@ export class PynbodyToolkitModal {
           <main class="pynbody-tk-main">
             <section class="pynbody-tk-kpis" aria-label="Halo and Disk Summary Metrics">
               <div class="pynbody-tk-kpi">
-                <div class="pynbody-tk-kpi-label">R\u2082\u2080\u2080 (kpc)</div>
+                <div class="pynbody-tk-kpi-label">R<sub>200</sub> (kpc)</div>
                 <div class="pynbody-tk-kpi-val" data-kpi="r200">--</div>
               </div>
               <div class="pynbody-tk-kpi">
-                <div class="pynbody-tk-kpi-label">V_max (km/s)</div>
+                <div class="pynbody-tk-kpi-label">V<sub>max</sub> (km s<sup>&minus;1</sup>)</div>
                 <div class="pynbody-tk-kpi-val" data-kpi="vmax">--</div>
               </div>
               <div class="pynbody-tk-kpi">
-                <div class="pynbody-tk-kpi-label">D/T_kin</div>
+                <div class="pynbody-tk-kpi-label">D/T<sub>kin</sub></div>
                 <div class="pynbody-tk-kpi-val" data-kpi="dt">--</div>
               </div>
               <div class="pynbody-tk-kpi">
-                <div class="pynbody-tk-kpi-label">B/T_Abadi</div>
+                <div class="pynbody-tk-kpi-label">B/T<sub>Abadi</sub></div>
                 <div class="pynbody-tk-kpi-val" data-kpi="bt">--</div>
               </div>
               <div class="pynbody-tk-kpi">
-                <div class="pynbody-tk-kpi-label">min Q_eff</div>
+                <div class="pynbody-tk-kpi-label">min Q<sub>eff</sub></div>
                 <div class="pynbody-tk-kpi-val" data-kpi="qmin">--</div>
               </div>
               <div class="pynbody-tk-kpi">
-                <div class="pynbody-tk-kpi-label">SFR (M\u2609/yr)</div>
+                <div class="pynbody-tk-kpi-label">SFR (M<sub>\u2609</sub> yr<sup>&minus;1</sup>)</div>
                 <div class="pynbody-tk-kpi-val" data-kpi="sfr">--</div>
               </div>
             </section>
@@ -1318,9 +1318,9 @@ export class PynbodyToolkitModal {
     ctx.font = `10.5px ${UI_MONO}`;
     ctx.textAlign = 'left';
     ctx.fillStyle = '#38bdf8';
-    ctx.fillText('Q_eff', x0 + 10, y0 + 14);
+    ctx.fillText('Qeff', x0 + 10, y0 + 14);
     ctx.fillStyle = '#a78bfa';
-    ctx.fillText('Q_gas', x0 + 62, y0 + 14);
+    ctx.fillText('Qgas', x0 + 62, y0 + 14);
     ctx.fillStyle = '#f87171';
     ctx.fillText('Q = 1 unstable', x0 + 118, y0 + 14);
   }
@@ -1329,7 +1329,7 @@ export class PynbodyToolkitModal {
     const prep = this.prepCanvas('circ');
     if (!prep || circ.bins.length < 2) return;
     const { ctx, w, h } = prep;
-    const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Circularity j_z / j_circ', 'Normalized PDF');
+    const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Circularity jz / jcirc', 'Normalized PDF');
 
     const epsMin = -1.2;
     const epsMax = 1.2;
@@ -1379,7 +1379,7 @@ export class PynbodyToolkitModal {
     const prep = this.prepCanvas('tangos-mass');
     if (!prep || track.length < 2) return;
     const { ctx, w, h } = prep;
-    const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Cosmic Time (Gyr)', 'log10 Mass (solar masses)');
+    const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Cosmic Time (Gyr)', 'log\u2081\u2080(M / M\u2609)');
 
     const tMin = track[0].cosmic_time_gyr;
     const tMax = Math.max(track[track.length - 1].cosmic_time_gyr, tMin + 0.5);
@@ -1389,9 +1389,9 @@ export class PynbodyToolkitModal {
     const mapY = (m: number) => y0 + ph - ((m - yMin) / (yMax - yMin)) * ph;
 
     const curves: Array<{ label: string; color: string; fn: (p: TangosTrackPoint) => number }> = [
-      { label: 'M200', color: '#60a5fa', fn: (p) => p.log_m200_msun },
-      { label: 'Mstar', color: '#34d399', fn: (p) => p.log_mstar_msun },
-      { label: 'MBH', color: '#f472b6', fn: (p) => p.log_mbh_msun },
+      { label: 'M\u2082\u2080\u2080', color: '#60a5fa', fn: (p) => p.log_m200_msun },
+      { label: 'M*', color: '#34d399', fn: (p) => p.log_mstar_msun },
+      { label: 'M(BH)', color: '#f472b6', fn: (p) => p.log_mbh_msun },
     ];
 
     for (const pt of track) {

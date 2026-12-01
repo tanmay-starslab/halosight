@@ -1015,7 +1015,7 @@ export class RadexToolkitModal {
     ctx.fillStyle = muted;
     ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
-    ctx.fillText('Upper Rotational Quantum Number J_up', padL + plotW / 2, cssH - 8);
+    ctx.fillText('Upper Rotational Quantum Number J(up)', padL + plotW / 2, cssH - 8);
   }
 
   private drawDiagnosticsCanvas(res: RadexRunResponse): void {
@@ -1105,7 +1105,7 @@ export class RadexToolkitModal {
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.textAlign = 'left';
     ctx.fillText(
-      `Excitation Temperature T_ex (K) vs LTE ceiling T_kin = ${fmtFinite(res.config.t_kin_k, 1)} K`,
+      `Excitation Temperature T(ex) (K) vs LTE ceiling T(kin) = ${fmtFinite(res.config.t_kin_k, 1)} K`,
       padL,
       16,
     );
@@ -1145,6 +1145,6 @@ export class RadexToolkitModal {
     ctx.fillStyle = text;
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.textAlign = 'left';
-    ctx.fillText('Line Center Optical Depth tau vs J_up', padL, midY + 14);
+    ctx.fillText('Line Center Optical Depth \u03c4 vs J(up)', padL, midY + 14);
   }
 }

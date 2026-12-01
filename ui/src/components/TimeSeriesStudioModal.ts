@@ -10,6 +10,16 @@ export type TimeSeriesFieldId = 'nh' | 'temp' | 'z' | 'ovi' | 'bmag';
 export type TimeSeriesViewId = 'face' | 'edge';
 export type PlaybackMode = 'loop' | 'boomerang';
 
+export function formatTimeSeriesFieldUnits(raw: string): string {
+  return String(raw ?? '')
+    .trim()
+    .replace(/\blog10\b/g, 'log\u2081\u2080')
+    .replace(/cm\^-3/g, 'cm\u207b\u00b3')
+    .replace(/\bZsun\b/g, 'Z\u2609')
+    .replace(/\bMsun\b/g, 'M\u2609')
+    .replace(/\buG\b/g, '\u03bcG');
+}
+
 interface EpochDescriptor {
   epoch_idx: number;
   snap_num: number;
@@ -1446,7 +1456,7 @@ export class TimeSeriesStudioModal {
   ): void {
     const nEpochs = this.manifest?.sequence.epochs.length ?? 0;
     this.statusPill.textContent = `${nEpochs} epochs | Cache ${cached}/${maxCached} | MPB Locked`;
-    this.lockedBadge.textContent = `Locked [${bounds[0].toFixed(2)}, ${bounds[1].toFixed(2)}] ${units}`;
+    this.lockedBadge.textContent = `Locked [${bounds[0].toFixed(2)}, ${bounds[1].toFixed(2)}] ${formatTimeSeriesFieldUnits(units)}`;
   }
 
   private updateReadouts(frame: TimeSeriesFrameResponse): void {
@@ -1659,7 +1669,7 @@ export class TimeSeriesStudioModal {
     ctx.font = `500 9px ${UI_SANS}`;
     ctx.fillStyle = 'rgba(203, 213, 225, 0.78)';
     ctx.textBaseline = 'bottom';
-    ctx.fillText(frame.field_units, cbX - 2, cbY - 5);
+    ctx.fillText(formatTimeSeriesFieldUnits(frame.field_units), cbX - 2, cbY - 5);
 
     ctx.restore();
   }
@@ -1695,7 +1705,7 @@ export class TimeSeriesStudioModal {
         bColor: cvd ? '#0072b2' : '#38bdf8',
         aVals: epochs.map((e) => e.sfr_msun_yr),
         bVals: epochs.map((e) => e.log_n_ovi),
-        aFmt: (v) => `${fmtCompact(v, 1)} Msun/yr`,
+        aFmt: (v) => `${fmtCompact(v, 1)} M\u2609 yr\u207b\u00b9`,
         bFmt: (v) => v.toFixed(2),
       },
       {

@@ -243,7 +243,8 @@ void main() {
         if (te > tk) { k = max(k, int(floor((te - ta) / h - jit))); continue; } }
       /* tune2 near fade: material closer to the camera than uNear.x is left out, fading in by uNear.y, so cells right in
          front of the lens no longer swell into out-of-focus discs when the camera is inside the halo */
-      float hw = h * smoothstep(uNear.x, uNear.y, tk); if (hw <= 0.0) continue;
+      float nearF = uNear.y > uNear.x ? smoothstep(uNear.x, uNear.y, tk) : 1.0;
+      float hw = h * nearF; if (hw <= 0.0) continue;
       if (velMode && lg >= 0 && !(uMode == 1 && A > 0.99)) {
         /* vel3d: weight w (density) and the premultiplied velocity at p, mixed with the coarser level like the gas */
         float w = wVal(p, lg); vec4 m = velVal(p, lg); if (cg >= 0) { w = mix(wVal(p, cg), w, mg); m = mix(velVal(p, cg), m, mg); }
@@ -305,7 +306,7 @@ void main() {
     }
     /* tune1: a vignette at the limb of the r = uMask0 sphere (rays whose closest approach to the centre is within the
        outer 25 %; tune2: was 15 %), so wide views show no hard disc edge where the L0 mask cuts the CGM; columns are not changed */
-    if (gHave.x > 0.0) { float bimp = length(cross(o, d)); gas = mix(uBg, gas, smoothstep(uMask0, 0.75 * uMask0, bimp)); }
+    if (gHave.x > 0.0 && uMask0 > 0.0) { float bimp = length(cross(o, d)); gas = mix(uBg, gas, 1.0 - smoothstep(0.75 * uMask0, uMask0, bimp)); }
   } else gas = uBg;                  /* gas layer off or not resident yet: stars over the background */
   vec3 star = starOn ? uStarMix * lupton(sumS) : vec3(0.0);
   /* tune3: the faint stellar envelope fades out below a floor of its max channel (uStarFloor .. 3 uStarFloor), so it no
@@ -470,7 +471,8 @@ void main() {
     for (int k = k0; k < 4096; k++) {
       if (k >= n || it >= 4096 || A > 0.99) break; it++;
       float tk = ta + (float(k) + jit) * h; vec3 p = o + d * tk;
-      float hw = h * smoothstep(uNear.x, uNear.y, tk) * (1.0 - capF(p)); if (hw <= 0.0) continue;
+      float nearF = uNear.y > uNear.x ? smoothstep(uNear.x, uNear.y, tk) : 1.0;
+      float hw = h * nearF * (1.0 - capF(p)); if (hw <= 0.0) continue;
       float fogw = (uFog.y > uFog.x ? 1.0 - smoothstep(uFog.x, uFog.y, tk) : 1.0) * focW(p);
       if (velMode) {
         float w = wVal(p, lg); vec4 m = velVal(p, lg); if (cg >= 0) { w = mix(wVal(p, cg), w, mg); m = mix(velVal(p, cg), m, mg); }

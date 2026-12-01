@@ -39,14 +39,14 @@ pub(crate) async fn try_fetch_remote_hf_bytes(
     }
 
     let host = cache::extract_url_host(&upstream_url);
-    if !state.circuit_breaker.allow_request(&host) {
+    let Some(permit) = state.circuit_breaker.allow_request(&host) else {
         state.inc_circuit_open_skip();
         if let Some(stale) = stale_fallback {
             state.inc_stale_serve();
             return Some(stale);
         }
         return None;
-    }
+    };
 
     let resp = match state
         .hosted_http_client
@@ -57,7 +57,7 @@ pub(crate) async fn try_fetch_remote_hf_bytes(
     {
         Ok(r) => r,
         Err(_) => {
-            state.circuit_breaker.record_failure(&host);
+            permit.record_failure();
             if let Some(stale) = stale_fallback {
                 state.inc_stale_serve();
                 return Some(stale);
@@ -67,7 +67,9 @@ pub(crate) async fn try_fetch_remote_hf_bytes(
     };
     if !resp.status().is_success() {
         if is_upstream_circuit_failure(resp.status()) {
-            state.circuit_breaker.record_failure(&host);
+            permit.record_failure();
+        } else {
+            permit.record_success();
         }
         if let Some(stale) = stale_fallback {
             state.inc_stale_serve();
@@ -78,7 +80,7 @@ pub(crate) async fn try_fetch_remote_hf_bytes(
     let bytes = match read_body_capped(resp).await {
         Ok(b) => b,
         Err(e) => {
-            e.record(state, &host);
+            e.record(permit);
             if let Some(stale) = stale_fallback {
                 state.inc_stale_serve();
                 return Some(stale);
@@ -86,7 +88,7 @@ pub(crate) async fn try_fetch_remote_hf_bytes(
             return None;
         }
     };
-    state.circuit_breaker.record_success(&host);
+    permit.record_success();
     state.inc_disk_cache_miss();
     if let Some(p) = state.cache.safe_path(entry.scale, &rel) {
         atomic_write_disk_cache(&state.cache, &p, bytes.clone()).await;
@@ -260,7 +262,7 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
 
     // 2. Check per-host circuit breaker before hitting upstream
     let host = cache::extract_url_host(&upstream_url);
-    if !state.circuit_breaker.allow_request(&host) {
+    let Some(permit) = state.circuit_breaker.allow_request(&host) else {
         state.inc_circuit_open_skip();
         if let Some(stale) = stale_fallback {
             state.inc_stale_serve();
@@ -276,13 +278,13 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
             })),
         )
             .into_response();
-    }
+    };
 
     // 3. Fetch from Hugging Face and store atomically in local disk cache
     let resp = match state.hosted_http_client.get(&upstream_url).send().await {
         Ok(r) => r,
         Err(e) => {
-            state.circuit_breaker.record_failure(&host);
+            permit.record_failure();
             if let Some(stale) = stale_fallback {
                 state.inc_stale_serve();
                 let mut headers = HeaderMap::new();
@@ -302,7 +304,9 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
 
     if !resp.status().is_success() {
         if is_upstream_circuit_failure(resp.status()) {
-            state.circuit_breaker.record_failure(&host);
+            permit.record_failure();
+        } else {
+            permit.record_success();
         }
         if let Some(stale) = stale_fallback {
             state.inc_stale_serve();
@@ -323,7 +327,7 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
     let bytes = match read_body_capped(resp).await {
         Ok(b) => b,
         Err(e) => {
-            e.record(&state, &host);
+            e.record(permit);
             if let Some(stale) = stale_fallback {
                 state.inc_stale_serve();
                 let mut headers = HeaderMap::new();
@@ -339,7 +343,7 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
         }
     };
 
-    state.circuit_breaker.record_success(&host);
+    permit.record_success();
     state.inc_disk_cache_miss();
     if let Some(p) = state.cache.safe_path(entry.scale, &rel) {
         atomic_write_disk_cache(&state.cache, &p, bytes.clone()).await;
@@ -379,10 +383,12 @@ impl std::fmt::Display for BodyError {
 }
 
 impl BodyError {
-    /// Record a transport failure on the breaker; an oversized file says nothing about the host.
-    fn record(&self, state: &AppState, host: &str) {
-        if matches!(self, Self::Read(_)) {
-            state.circuit_breaker.record_failure(host);
+    /// Record the outcome on the circuit permit: a transport read failure counts against
+    /// the host, whereas `TooLarge` proves the upstream host is reachable and healthy.
+    fn record(&self, permit: cache::CircuitPermit) {
+        match self {
+            Self::Read(_) => permit.record_failure(),
+            Self::TooLarge => permit.record_success(),
         }
     }
 }
@@ -596,7 +602,7 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
 
     // 2. Per-host circuit breaker check
     let host = cache::extract_url_host(raw_url);
-    if !state.circuit_breaker.allow_request(&host) {
+    let Some(permit) = state.circuit_breaker.allow_request(&host) else {
         state.inc_circuit_open_skip();
         if let Some(stale) = stale_fallback {
             state.inc_stale_serve();
@@ -616,13 +622,13 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
             })),
         )
             .into_response();
-    }
+    };
 
     // 3. Cache miss or stale revalidation: fetch from Hugging Face and persist atomically
     let resp = match state.hosted_http_client.get(&upstream_url).send().await {
         Ok(r) => r,
         Err(e) => {
-            state.circuit_breaker.record_failure(&host);
+            permit.record_failure();
             if let Some(stale) = stale_fallback {
                 state.inc_stale_serve();
                 let mut headers = HeaderMap::new();
@@ -642,7 +648,9 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
 
     if !resp.status().is_success() {
         if is_upstream_circuit_failure(resp.status()) {
-            state.circuit_breaker.record_failure(&host);
+            permit.record_failure();
+        } else {
+            permit.record_success();
         }
         if let Some(stale) = stale_fallback {
             state.inc_stale_serve();
@@ -663,7 +671,7 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
     let bytes = match read_body_capped(resp).await {
         Ok(b) => b,
         Err(e) => {
-            e.record(&state, &host);
+            e.record(permit);
             if let Some(stale) = stale_fallback {
                 state.inc_stale_serve();
                 let mut headers = HeaderMap::new();
@@ -679,7 +687,7 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
         }
     };
 
-    state.circuit_breaker.record_success(&host);
+    permit.record_success();
     state.inc_disk_cache_miss();
     atomic_write_disk_cache(&state.cache, &cache_path, bytes.clone()).await;
     state.invalidate_stats_cache();
@@ -757,7 +765,7 @@ pub(crate) async fn portals_asset_handler(
     //  `/portals/favicon.ico`, `/portals/site.webmanifest`).
     if trimmed == "favicon.ico" || trimmed == "site.webmanifest" {
         if let Some(cgm_path) = safe_join_relative(&state.portals_dir.join("cgm"), trimmed) {
-            if let Ok(bytes) = tokio::fs::read(&cgm_path).await {
+            if let Some(bytes) = read_confined_portal_file(&state.portals_dir, &cgm_path).await {
                 let mut headers = HeaderMap::new();
                 headers.insert(
                     header::CONTENT_TYPE,
@@ -965,7 +973,7 @@ pub(crate) async fn portals_asset_handler(
             }
 
             let host = cache::extract_url_host(&upstream_url);
-            if !state.circuit_breaker.allow_request(&host) {
+            let Some(permit) = state.circuit_breaker.allow_request(&host) else {
                 state.inc_circuit_open_skip();
                 if let Some(stale) = stale_fallback {
                     state.inc_stale_serve();
@@ -974,12 +982,13 @@ pub(crate) async fn portals_asset_handler(
                     headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
                     return (StatusCode::OK, headers, stale).into_response();
                 }
-            } else {
-                match state.hosted_http_client.get(&upstream_url).send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        match read_body_capped(resp).await {
-                            Ok(bytes) => {
-                            state.circuit_breaker.record_success(&host);
+                return (StatusCode::NOT_FOUND, "Portal asset not found").into_response();
+            };
+            match state.hosted_http_client.get(&upstream_url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    match read_body_capped(resp).await {
+                        Ok(bytes) => {
+                            permit.record_success();
                             state.inc_disk_cache_miss();
                             atomic_write_disk_cache(&state.cache, &cache_path, bytes.clone()).await;
                             state.invalidate_stats_cache();
@@ -990,26 +999,27 @@ pub(crate) async fn portals_asset_handler(
                             );
                             headers.insert("x-cgs-cache", HeaderValue::from_static("MISS"));
                             return (StatusCode::OK, headers, bytes).into_response();
-                            }
-                            Err(e) => e.record(&state, &host),
                         }
-                    }
-                    Ok(resp) => {
-                        if is_upstream_circuit_failure(resp.status()) {
-                            state.circuit_breaker.record_failure(&host);
-                        }
-                    }
-                    Err(_) => {
-                        state.circuit_breaker.record_failure(&host);
+                        Err(e) => e.record(permit),
                     }
                 }
-                if let Some(stale) = stale_fallback {
-                    state.inc_stale_serve();
-                    let mut headers = HeaderMap::new();
-                    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                    headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-                    return (StatusCode::OK, headers, stale).into_response();
+                Ok(resp) => {
+                    if is_upstream_circuit_failure(resp.status()) {
+                        permit.record_failure();
+                    } else {
+                        permit.record_success();
+                    }
                 }
+                Err(_) => {
+                    permit.record_failure();
+                }
+            }
+            if let Some(stale) = stale_fallback {
+                state.inc_stale_serve();
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+                return (StatusCode::OK, headers, stale).into_response();
             }
         }
     }
@@ -1067,10 +1077,10 @@ pub const MAX_DECOMPRESSED_TNGS_BYTES: usize = 32 * 1024 * 1024;
 pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result<DecodedTngs, String> {
     let owned_raw: Vec<u8>;
     let raw: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        let mut decoder = flate2::read::GzDecoder::new(bytes)
+        let mut limited = flate2::read::GzDecoder::new(bytes)
             .take((MAX_DECOMPRESSED_TNGS_BYTES as u64).saturating_add(1));
         let mut decompressed = Vec::new();
-        decoder
+        limited
             .read_to_end(&mut decompressed)
             .map_err(|e| format!("failed to gzip-decompress TNGS binary: {e}"))?;
         if decompressed.len() > MAX_DECOMPRESSED_TNGS_BYTES {
@@ -1615,7 +1625,7 @@ pub(crate) async fn fetch_hosted_asset_bytes(
         }
 
         let host = cache::extract_url_host(&full_url);
-        if !state.circuit_breaker.allow_request(&host) {
+        let Some(permit) = state.circuit_breaker.allow_request(&host) else {
             state.inc_circuit_open_skip();
             if let Some(stale) = stale_fallback {
                 state.inc_stale_serve();
@@ -1625,12 +1635,12 @@ pub(crate) async fn fetch_hosted_asset_bytes(
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("Upstream circuit breaker open for host {host}"),
             ));
-        }
+        };
 
         let resp = match state.hosted_http_client.get(&full_url).send().await {
             Ok(r) => r,
             Err(e) => {
-                state.circuit_breaker.record_failure(&host);
+                permit.record_failure();
                 if let Some(stale) = stale_fallback {
                     state.inc_stale_serve();
                     return Ok((stale, "STALE"));
@@ -1640,7 +1650,9 @@ pub(crate) async fn fetch_hosted_asset_bytes(
         };
         if !resp.status().is_success() {
             if is_upstream_circuit_failure(resp.status()) {
-                state.circuit_breaker.record_failure(&host);
+                permit.record_failure();
+            } else {
+                permit.record_success();
             }
             if let Some(stale) = stale_fallback {
                 state.inc_stale_serve();
@@ -1652,7 +1664,7 @@ pub(crate) async fn fetch_hosted_asset_bytes(
         let bytes = match read_body_capped(resp).await {
             Ok(b) => b,
             Err(e) => {
-                e.record(state, &host);
+                e.record(permit);
                 if let Some(stale) = stale_fallback {
                     state.inc_stale_serve();
                     return Ok((stale, "STALE"));
@@ -1660,7 +1672,7 @@ pub(crate) async fn fetch_hosted_asset_bytes(
                 return Err((StatusCode::BAD_GATEWAY, format!("Failed reading HF body: {e}")));
             }
         };
-        state.circuit_breaker.record_success(&host);
+        permit.record_success();
         state.inc_disk_cache_miss();
         atomic_write_disk_cache(&state.cache, &cache_path, bytes.clone()).await;
         state.invalidate_stats_cache();
@@ -1678,7 +1690,7 @@ pub(crate) async fn fetch_hosted_asset_bytes(
         let local_path = safe_join_relative(&state.portals_dir, &effective_rel)
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid portal asset path".to_string()))?;
 
-        if let Ok(bytes) = tokio::fs::read(&local_path).await {
+        if let Some(bytes) = read_confined_portal_file(&state.portals_dir, &local_path).await {
             return Ok((bytes, "BUNDLED"));
         }
 
@@ -1699,35 +1711,38 @@ pub(crate) async fn fetch_hosted_asset_bytes(
                 }
             }
             let host = cache::extract_url_host(&upstream_url);
-            if !state.circuit_breaker.allow_request(&host) {
-                state.inc_circuit_open_skip();
+            if let Some(permit) = state.circuit_breaker.allow_request(&host) {
+                match state.hosted_http_client.get(&upstream_url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        match read_body_capped(resp).await {
+                            Ok(bytes) => {
+                                permit.record_success();
+                                state.inc_disk_cache_miss();
+                                atomic_write_disk_cache(&state.cache, &cache_path, bytes.clone())
+                                    .await;
+                                state.invalidate_stats_cache();
+                                return Ok((bytes.into(), "MISS"));
+                            }
+                            Err(e) => e.record(permit),
+                        }
+                    }
+                    Ok(resp) => {
+                        if is_upstream_circuit_failure(resp.status()) {
+                            permit.record_failure();
+                        } else {
+                            permit.record_success();
+                        }
+                    }
+                    Err(_) => {
+                        permit.record_failure();
+                    }
+                }
                 if let Some(stale) = stale_fallback {
                     state.inc_stale_serve();
                     return Ok((stale, "STALE"));
                 }
             } else {
-                match state.hosted_http_client.get(&upstream_url).send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        match read_body_capped(resp).await {
-                            Ok(bytes) => {
-                            state.circuit_breaker.record_success(&host);
-                            state.inc_disk_cache_miss();
-                            atomic_write_disk_cache(&state.cache, &cache_path, bytes.clone()).await;
-                            state.invalidate_stats_cache();
-                            return Ok((bytes.into(), "MISS"));
-                            }
-                            Err(e) => e.record(state, &host),
-                        }
-                    }
-                    Ok(resp) => {
-                        if is_upstream_circuit_failure(resp.status()) {
-                            state.circuit_breaker.record_failure(&host);
-                        }
-                    }
-                    Err(_) => {
-                        state.circuit_breaker.record_failure(&host);
-                    }
-                }
+                state.inc_circuit_open_skip();
                 if let Some(stale) = stale_fallback {
                     state.inc_stale_serve();
                     return Ok((stale, "STALE"));
@@ -2303,6 +2318,77 @@ mod tests {
         assert!(
             !verify_open_file_confined(&escaped_handle, &canonical_base, &canonical_inside).await,
             "open file handle pointing outside portals_dir must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn body_error_too_large_settles_half_open_circuit_permit_as_success() {
+        let t0 = std::time::Instant::now();
+        let cb = cache::CircuitBreakerRegistry::new(2, Duration::from_secs(30));
+        let host = "huggingface.co";
+        cb.record_failure_at(host, t0);
+        cb.record_failure_at(host, t0 + Duration::from_secs(1));
+        let t_probe = t0 + Duration::from_secs(32);
+        let permit = cb.allow_request_at(host, t_probe).expect("half-open probe permitted");
+        BodyError::TooLarge.record(permit);
+        assert_eq!(cb.state_at(host, t_probe), cache::CircuitState::Closed);
+        assert!(cb.allow_request_at(host, t_probe).is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fetch_hosted_asset_bytes_and_favicon_block_symlink_escape() {
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use std::os::unix::fs::symlink;
+        use tower::ServiceExt;
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-hosted-symlink-escape-{uniq}"));
+        let portals_dir = root.join("portals");
+        let cgm_dir = portals_dir.join("cgm");
+        let cgm_data_dir = cgm_dir.join("data");
+        let outside_dir = root.join("outside");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&cgm_data_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let secret = outside_dir.join("secret.txt");
+        std::fs::write(&secret, b"SUPER_SECRET_HOST_DATA").unwrap();
+        symlink(&secret, cgm_dir.join("favicon.ico")).unwrap();
+        symlink(&secret, cgm_data_dir.join("escape.json")).unwrap();
+
+        let mut state = AppState::new(root.join("ui"), cache_dir);
+        state.portals_dir = portals_dir;
+
+        // 1. fetch_hosted_asset_bytes must NOT follow symlinks outside portals_dir
+        let fetch_res = fetch_hosted_asset_bytes(&state, "/portals/cgm/", "data/escape.json").await;
+        assert!(
+            fetch_res.is_err(),
+            "fetch_hosted_asset_bytes must block symlink escape outside portals_dir"
+        );
+
+        // 2. /portals/favicon.ico fast-path must NOT follow symlinks outside portals_dir
+        let app = crate::build_router(state);
+        let fav_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/favicon.ico")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(fav_resp.status(), StatusCode::OK);
+        let fav_body = fav_resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            !String::from_utf8_lossy(&fav_body).contains("SUPER_SECRET_HOST_DATA"),
+            "favicon fast-path leaked outside symlink target"
         );
 
         let _ = std::fs::remove_dir_all(&root);
