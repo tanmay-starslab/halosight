@@ -1112,7 +1112,7 @@ pub(crate) async fn local_viz_superres_handler(
     let want_binary = req_headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|a| a.contains("application/octet-stream"));
+        .is_some_and(|a| a.to_ascii_lowercase().contains("application/octet-stream"));
 
     let Some(mut voronoi_field) = VoronoiField::from_name(&req.field) else {
         return (
@@ -1457,7 +1457,7 @@ pub(crate) async fn local_viz_clipmap_handler(
     let want_binary = req_headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|a| a.contains("application/octet-stream"));
+        .is_some_and(|a| a.to_ascii_lowercase().contains("application/octet-stream"));
     if !vec3_is_finite(req.center_kpc)
         || !req.half_size_kpc.is_finite()
         || req.half_size_kpc <= 0.0

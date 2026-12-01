@@ -876,7 +876,7 @@ impl AppState {
 
         enum ObjectInflightSlot {
             Leader(ObjectInflightGuard),
-            Follower(tokio::sync::futures::OwnedNotified),
+            Follower(std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>),
         }
 
         struct ObjectInflightGuard {
@@ -887,9 +887,9 @@ impl AppState {
 
         impl Drop for ObjectInflightGuard {
             fn drop(&mut self) {
-                if let Ok(mut map) = self.inflight.lock() {
-                    map.remove(&self.key);
-                }
+                let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                map.remove(&self.key);
+                drop(map);
                 self.notify.notify_waiters();
             }
         }
@@ -913,7 +913,11 @@ impl AppState {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 if let Some(notify) = map.get(&cache_key) {
-                    ObjectInflightSlot::Follower(Arc::clone(notify).notified_owned())
+                    // Pin and register the waiter while still holding `map` so a leader dropping
+                    // `ObjectInflightGuard` immediately after lookup cannot lose our wakeup.
+                    let mut notified = Box::pin(Arc::clone(notify).notified_owned());
+                    notified.as_mut().enable();
+                    ObjectInflightSlot::Follower(notified)
                 } else {
                     let notify = Arc::new(tokio::sync::Notify::new());
                     map.insert(cache_key.clone(), Arc::clone(&notify));
@@ -1877,6 +1881,30 @@ fn verify_auth_token(
     false
 }
 
+/// Downgrade `public` Cache-Control directives to `private` so token-protected responses
+/// are never stored by a shared reverse proxy when `CGS_AUTH_TOKEN` is enabled.
+fn rewrite_public_cache_control_to_private(raw: &str) -> Option<String> {
+    let mut changed = false;
+    let parts: Vec<&str> = raw
+        .split(',')
+        .map(|part| {
+            let trimmed = part.trim();
+            if trimmed.eq_ignore_ascii_case("public") {
+                changed = true;
+                "private"
+            } else {
+                trimmed
+            }
+        })
+        .filter(|part| !part.is_empty())
+        .collect();
+    if changed {
+        Some(parts.join(", "))
+    } else {
+        None
+    }
+}
+
 /// Reject API/WS/portal requests lacking `CGS_AUTH_TOKEN` (Bearer header, `cgs_token` cookie,
 /// or `?token=` for WebSockets). The static UI fallback is mounted after this layer and stays
 /// unauthenticated.
@@ -1889,8 +1917,27 @@ async fn auth_token_middleware(
     let query = axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())
         .ok()
         .and_then(|q| q.0.token);
+    let auth_enabled = state
+        .auth_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| !t.is_empty());
     if verify_auth_token(state.auth_token.as_deref(), query.as_deref(), req.headers()) {
-        return next.run(req).await;
+        let mut resp = next.run(req).await;
+        if auth_enabled {
+            if let Some(new_cc) = resp
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok())
+                .and_then(rewrite_public_cache_control_to_private)
+            {
+                if let Ok(val) = HeaderValue::from_str(&new_cc) {
+                    resp.headers_mut()
+                        .insert(axum::http::header::CACHE_CONTROL, val);
+                }
+            }
+        }
+        return resp;
     }
     (
         axum::http::StatusCode::UNAUTHORIZED,

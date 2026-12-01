@@ -18,32 +18,71 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 
+/// Result published by a single-flight leader to coalesced followers.
+#[derive(Debug, Clone)]
+pub(crate) enum HostedInflightOutcome {
+    /// Leader populated the fresh disk cache entry; followers should re-read from disk.
+    Populated,
+    /// Leader failed upstream without populating fresh cache; followers should reuse this
+    /// failure (or their own stale fallback) rather than re-electing and re-hitting upstream.
+    Failed(StatusCode, String),
+}
+
+pub struct HostedInflightState {
+    notify: Arc<Notify>,
+    outcome: Mutex<Option<HostedInflightOutcome>>,
+}
+
 /// Per-`AppState` single-flight coalescing map keyed by canonical disk `cache_path` so concurrent
 /// requests for the same uncached HF volume cube, catalog, or portal fallback asset only issue one
-/// upstream download while followers await completion and read from the populated disk cache.
-pub type HostedInflightMap = Arc<Mutex<HashMap<PathBuf, Arc<Notify>>>>;
+/// upstream download while followers await completion and read from the populated disk cache
+/// (or reuse the leader's failure / stale fallback without cascading timeouts).
+pub type HostedInflightMap = Arc<Mutex<HashMap<PathBuf, Arc<HostedInflightState>>>>;
 
 pub fn new_hosted_inflight() -> HostedInflightMap {
     Arc::new(Mutex::new(HashMap::new()))
 }
 
+pub(crate) struct HostedInflightWaiter {
+    state: Arc<HostedInflightState>,
+    notified: std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>,
+}
+
+impl HostedInflightWaiter {
+    pub(crate) async fn wait(self) -> Option<HostedInflightOutcome> {
+        self.notified.await;
+        self.state
+            .outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
 pub(crate) enum HostedInflightSlot {
     Leader(HostedInflightGuard),
-    Follower(tokio::sync::futures::OwnedNotified),
+    Follower(HostedInflightWaiter),
 }
 
 pub(crate) struct HostedInflightGuard {
     inflight: HostedInflightMap,
     key: PathBuf,
-    notify: Arc<Notify>,
+    state: Arc<HostedInflightState>,
+}
+
+impl HostedInflightGuard {
+    pub(crate) fn finish(self, outcome: HostedInflightOutcome) {
+        *self.state.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+        drop(self);
+    }
 }
 
 impl Drop for HostedInflightGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.inflight.lock() {
-            map.remove(&self.key);
-        }
-        self.notify.notify_waiters();
+        let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.key);
+        drop(map);
+        self.state.notify.notify_waiters();
     }
 }
 
@@ -52,15 +91,26 @@ pub(crate) fn acquire_hosted_inflight_slot(
     key: &Path,
 ) -> HostedInflightSlot {
     let mut map = inflight.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(notify) = map.get(key) {
-        return HostedInflightSlot::Follower(Arc::clone(notify).notified_owned());
+    if let Some(state) = map.get(key) {
+        // Pin and register the waiter while still holding `map` so a leader dropping
+        // `HostedInflightGuard` immediately after lookup cannot lose our wakeup.
+        let state_arc = Arc::clone(state);
+        let mut notified = Box::pin(Arc::clone(&state_arc.notify).notified_owned());
+        notified.as_mut().enable();
+        return HostedInflightSlot::Follower(HostedInflightWaiter {
+            state: state_arc,
+            notified,
+        });
     }
-    let notify = Arc::new(Notify::new());
-    map.insert(key.to_path_buf(), Arc::clone(&notify));
+    let state = Arc::new(HostedInflightState {
+        notify: Arc::new(Notify::new()),
+        outcome: Mutex::new(None),
+    });
+    map.insert(key.to_path_buf(), Arc::clone(&state));
     HostedInflightSlot::Leader(HostedInflightGuard {
         inflight: Arc::clone(inflight),
         key: key.to_path_buf(),
-        notify,
+        state,
     })
 }
 
@@ -313,7 +363,7 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
     // 1. Check local disk cache first (with TTL freshness for stale-while-revalidate) and
     //    single-flight coalesce concurrent cache misses for the same `cache_path`.
     let mut stale_fallback: Option<Vec<u8>> = None;
-    let _inflight_guard = loop {
+    let inflight_guard = loop {
         if let Some(read) = cache_read(&state.cache, cache_path.clone()).await {
             match read.status {
                 DiskCacheEntryStatus::Fresh => {
@@ -330,16 +380,23 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
             break None;
         };
         match acquire_hosted_inflight_slot(&state.hosted_inflight, path_key) {
-            HostedInflightSlot::Follower(notified) => {
-                notified.await;
-                continue;
-            }
+            HostedInflightSlot::Follower(waiter) => match waiter.wait().await {
+                Some(HostedInflightOutcome::Failed(status, msg)) => {
+                    if let Some(stale) = stale_fallback {
+                        state.inc_stale_serve();
+                        return make_hf_resp("STALE", "public, max-age=300", stale);
+                    }
+                    return (status, Json(serde_json::json!({ "error": msg }))).into_response();
+                }
+                Some(HostedInflightOutcome::Populated) | None => continue,
+            },
             HostedInflightSlot::Leader(guard) => {
                 // Re-check disk cache in case a sibling populated it before we took the slot.
                 if let Some(read) = cache_read(&state.cache, cache_path.clone()).await {
                     match read.status {
                         DiskCacheEntryStatus::Fresh => {
                             state.inc_disk_cache_hit();
+                            guard.finish(HostedInflightOutcome::Populated);
                             return make_hf_resp("HIT", "public, max-age=86400", read.bytes);
                         }
                         DiskCacheEntryStatus::Stale => {
@@ -352,19 +409,25 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
         }
     };
 
+    let finish_failure = |guard: Option<HostedInflightGuard>, status: StatusCode, msg: String| {
+        if let Some(g) = guard {
+            g.finish(HostedInflightOutcome::Failed(status, msg));
+        }
+    };
+
     // 2. Check per-host circuit breaker before hitting upstream
     let host = cache::extract_url_host(&upstream_url);
     let Some(permit) = state.circuit_breaker.allow_request(&host) else {
         state.inc_circuit_open_skip();
+        let msg = format!("Upstream circuit breaker open for host {host}");
+        finish_failure(inflight_guard, StatusCode::SERVICE_UNAVAILABLE, msg.clone());
         if let Some(stale) = stale_fallback {
             state.inc_stale_serve();
             return make_hf_resp("STALE", "public, max-age=300", stale);
         }
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "error": format!("Upstream circuit breaker open for host {host}")
-            })),
+            Json(serde_json::json!({ "error": msg })),
         )
             .into_response();
     };
@@ -374,15 +437,15 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
         Ok(r) => r,
         Err(e) => {
             permit.record_failure();
+            let msg = format!("Upstream HF fetch failed for {upstream_url}: {e}");
+            finish_failure(inflight_guard, StatusCode::BAD_GATEWAY, msg.clone());
             if let Some(stale) = stale_fallback {
                 state.inc_stale_serve();
                 return make_hf_resp("STALE", "public, max-age=300", stale);
             }
             return (
                 StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({
-                    "error": format!("Upstream HF fetch failed for {upstream_url}: {e}")
-                })),
+                Json(serde_json::json!({ "error": msg })),
             )
                 .into_response();
         }
@@ -394,30 +457,29 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
         } else {
             permit.record_success();
         }
+        let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        let msg = format!("Upstream HF returned HTTP {}", resp.status());
+        finish_failure(inflight_guard, status, msg.clone());
         if let Some(stale) = stale_fallback {
             state.inc_stale_serve();
             return make_hf_resp("STALE", "public, max-age=300", stale);
         }
-        return (
-            StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-            Json(serde_json::json!({
-                "error": format!("Upstream HF returned HTTP {}", resp.status())
-            })),
-        )
-            .into_response();
+        return (status, Json(serde_json::json!({ "error": msg }))).into_response();
     }
 
     let bytes = match read_body_capped(resp).await {
         Ok(b) => b,
         Err(e) => {
             e.record(permit);
+            let msg = format!("Failed reading HF body: {e}");
+            finish_failure(inflight_guard, StatusCode::BAD_GATEWAY, msg.clone());
             if let Some(stale) = stale_fallback {
                 state.inc_stale_serve();
                 return make_hf_resp("STALE", "public, max-age=300", stale);
             }
             return (
                 StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({ "error": format!("Failed reading HF body: {e}") })),
+                Json(serde_json::json!({ "error": msg })),
             )
                 .into_response();
         }
@@ -429,18 +491,11 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
         atomic_write_disk_cache(&state.cache, p, bytes.clone()).await;
     }
     state.invalidate_stats_cache();
-
-    let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    headers.insert("x-cgs-cache", HeaderValue::from_static("MISS"));
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=86400"),
-    );
-    if precompressed {
-        headers.insert("x-cgs-precompressed", HeaderValue::from_static("1"));
+    if let Some(g) = inflight_guard {
+        g.finish(HostedInflightOutcome::Populated);
     }
-    (StatusCode::OK, headers, bytes).into_response()
+
+    make_hf_resp("MISS", "public, max-age=86400", bytes.to_vec())
 }
 
 #[derive(Debug, Deserialize)]
@@ -666,25 +721,28 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
 
     let content_type = proxy_content_type(path_part);
     let precompressed = is_precompressed_path(path_part);
+    let make_hf_cache_resp = |cache_tag: &'static str, cache_control: &'static str, body: Vec<u8>| {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        headers.insert("x-cgs-cache", HeaderValue::from_static(cache_tag));
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(cache_control),
+        );
+        if precompressed {
+            headers.insert("x-cgs-precompressed", HeaderValue::from_static("1"));
+        }
+        (StatusCode::OK, headers, body).into_response()
+    };
 
     // 1. Local SSD cache hit (< 2 ms), with stale fallback if TTL expired + single-flight coalescing
     let mut stale_fallback: Option<Vec<u8>> = None;
-    let _inflight_guard = loop {
+    let inflight_guard = loop {
         if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
             match read.status {
                 DiskCacheEntryStatus::Fresh => {
                     state.inc_disk_cache_hit();
-                    let mut headers = HeaderMap::new();
-                    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                    headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
-                    headers.insert(
-                        header::CACHE_CONTROL,
-                        HeaderValue::from_static("public, max-age=86400"),
-                    );
-                    if precompressed {
-                        headers.insert("x-cgs-precompressed", HeaderValue::from_static("1"));
-                    }
-                    return (StatusCode::OK, headers, read.bytes).into_response();
+                    return make_hf_cache_resp("HIT", "public, max-age=86400", read.bytes);
                 }
                 DiskCacheEntryStatus::Stale => {
                     stale_fallback = Some(read.bytes);
@@ -692,32 +750,23 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
             }
         }
         match acquire_hosted_inflight_slot(&state.hosted_inflight, &cache_path) {
-            HostedInflightSlot::Follower(notified) => {
-                notified.await;
-                continue;
-            }
+            HostedInflightSlot::Follower(waiter) => match waiter.wait().await {
+                Some(HostedInflightOutcome::Failed(status, msg)) => {
+                    if let Some(stale) = stale_fallback {
+                        state.inc_stale_serve();
+                        return make_hf_cache_resp("STALE", "public, max-age=300", stale);
+                    }
+                    return (status, Json(serde_json::json!({ "error": msg }))).into_response();
+                }
+                Some(HostedInflightOutcome::Populated) | None => continue,
+            },
             HostedInflightSlot::Leader(guard) => {
                 if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
                     match read.status {
                         DiskCacheEntryStatus::Fresh => {
                             state.inc_disk_cache_hit();
-                            let mut headers = HeaderMap::new();
-                            headers.insert(
-                                header::CONTENT_TYPE,
-                                HeaderValue::from_static(content_type),
-                            );
-                            headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
-                            headers.insert(
-                                header::CACHE_CONTROL,
-                                HeaderValue::from_static("public, max-age=86400"),
-                            );
-                            if precompressed {
-                                headers.insert(
-                                    "x-cgs-precompressed",
-                                    HeaderValue::from_static("1"),
-                                );
-                            }
-                            return (StatusCode::OK, headers, read.bytes).into_response();
+                            guard.finish(HostedInflightOutcome::Populated);
+                            return make_hf_cache_resp("HIT", "public, max-age=86400", read.bytes);
                         }
                         DiskCacheEntryStatus::Stale => {
                             stale_fallback = Some(read.bytes);
@@ -733,22 +782,18 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
     let host = cache::extract_url_host(raw_url);
     let Some(permit) = state.circuit_breaker.allow_request(&host) else {
         state.inc_circuit_open_skip();
+        let msg = format!("Upstream circuit breaker open for host {host}");
+        inflight_guard.finish(HostedInflightOutcome::Failed(
+            StatusCode::SERVICE_UNAVAILABLE,
+            msg.clone(),
+        ));
         if let Some(stale) = stale_fallback {
             state.inc_stale_serve();
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-            headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-            headers.insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=300"),
-            );
-            return (StatusCode::OK, headers, stale).into_response();
+            return make_hf_cache_resp("STALE", "public, max-age=300", stale);
         }
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "error": format!("Upstream circuit breaker open for host {host}")
-            })),
+            Json(serde_json::json!({ "error": msg })),
         )
             .into_response();
     };
@@ -758,18 +803,18 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
         Ok(r) => r,
         Err(e) => {
             permit.record_failure();
+            let msg = format!("Upstream HF fetch failed for {raw_url}: {e}");
+            inflight_guard.finish(HostedInflightOutcome::Failed(
+                StatusCode::BAD_GATEWAY,
+                msg.clone(),
+            ));
             if let Some(stale) = stale_fallback {
                 state.inc_stale_serve();
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-                return (StatusCode::OK, headers, stale).into_response();
+                return make_hf_cache_resp("STALE", "public, max-age=300", stale);
             }
             return (
                 StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({
-                    "error": format!("Upstream HF fetch failed for {raw_url}: {e}")
-                })),
+                Json(serde_json::json!({ "error": msg })),
             )
                 .into_response();
         }
@@ -781,36 +826,32 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
         } else {
             permit.record_success();
         }
+        let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        let msg = format!("Upstream HF returned HTTP {}", resp.status());
+        inflight_guard.finish(HostedInflightOutcome::Failed(status, msg.clone()));
         if let Some(stale) = stale_fallback {
             state.inc_stale_serve();
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-            headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-            return (StatusCode::OK, headers, stale).into_response();
+            return make_hf_cache_resp("STALE", "public, max-age=300", stale);
         }
-        return (
-            StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-            Json(serde_json::json!({
-                "error": format!("Upstream HF returned HTTP {}", resp.status())
-            })),
-        )
-            .into_response();
+        return (status, Json(serde_json::json!({ "error": msg }))).into_response();
     }
 
     let bytes = match read_body_capped(resp).await {
         Ok(b) => b,
         Err(e) => {
             e.record(permit);
+            let msg = format!("Failed reading HF body: {e}");
+            inflight_guard.finish(HostedInflightOutcome::Failed(
+                StatusCode::BAD_GATEWAY,
+                msg.clone(),
+            ));
             if let Some(stale) = stale_fallback {
                 state.inc_stale_serve();
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-                return (StatusCode::OK, headers, stale).into_response();
+                return make_hf_cache_resp("STALE", "public, max-age=300", stale);
             }
             return (
                 StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({ "error": format!("Failed reading HF body: {e}") })),
+                Json(serde_json::json!({ "error": msg })),
             )
                 .into_response();
         }
@@ -820,18 +861,9 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
     state.inc_disk_cache_miss();
     atomic_write_disk_cache(&state.cache, &cache_path, bytes.clone()).await;
     state.invalidate_stats_cache();
+    inflight_guard.finish(HostedInflightOutcome::Populated);
 
-    let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    headers.insert("x-cgs-cache", HeaderValue::from_static("MISS"));
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=86400"),
-    );
-    if precompressed {
-        headers.insert("x-cgs-precompressed", HeaderValue::from_static("1"));
-    }
-    (StatusCode::OK, headers, bytes).into_response()
+    make_hf_cache_resp("MISS", "public, max-age=86400", bytes.to_vec())
 }
 
 /// Resolve an upstream fallback URL for large optional portal assets not bundled inside
@@ -1063,6 +1095,13 @@ pub(crate) async fn portals_asset_handler(
     }
 
     let content_type = guess_content_type(&effective_rel);
+    let is_html = content_type.starts_with("text/html")
+        || effective_rel.to_ascii_lowercase().ends_with(".html");
+    let portal_fresh_cc = if is_html {
+        "no-cache"
+    } else {
+        "public, max-age=3600"
+    };
 
     let make_portal_resp =
         |extra_name: &'static str, extra_val: &'static str, cache_control: &'static str, bytes: Vec<u8>| {
@@ -1080,7 +1119,7 @@ pub(crate) async fn portals_asset_handler(
             return make_portal_resp(
                 "x-cgs-portal-source",
                 "bundled",
-                "public, max-age=3600",
+                portal_fresh_cc,
                 bytes,
             );
         }
@@ -1093,7 +1132,7 @@ pub(crate) async fn portals_asset_handler(
                 return make_portal_resp(
                     "x-cgs-portal-source",
                     "bundled-cgm",
-                    "public, max-age=3600",
+                    portal_fresh_cc,
                     bytes,
                 );
             }
@@ -1114,7 +1153,7 @@ pub(crate) async fn portals_asset_handler(
                         return make_portal_resp(
                             "x-cgs-portal-source",
                             "bundled-shared",
-                            "public, max-age=3600",
+                            portal_fresh_cc,
                             bytes,
                         );
                     }
@@ -1128,7 +1167,7 @@ pub(crate) async fn portals_asset_handler(
         let fallback_root = state.cache.root().join("portals-fallback");
         if let Some(cache_path) = safe_join_relative(&fallback_root, &effective_rel) {
             let mut stale_fallback: Option<Vec<u8>> = None;
-            let _inflight_guard = loop {
+            let inflight_guard = loop {
                 if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
                     match read.status {
                         DiskCacheEntryStatus::Fresh => {
@@ -1136,7 +1175,7 @@ pub(crate) async fn portals_asset_handler(
                             return make_portal_resp(
                                 "x-cgs-cache",
                                 "HIT",
-                                "public, max-age=3600",
+                                portal_fresh_cc,
                                 read.bytes,
                             );
                         }
@@ -1146,20 +1185,33 @@ pub(crate) async fn portals_asset_handler(
                     }
                 }
                 match acquire_hosted_inflight_slot(&state.hosted_inflight, &cache_path) {
-                    HostedInflightSlot::Follower(notified) => {
-                        notified.await;
-                        continue;
-                    }
+                    HostedInflightSlot::Follower(waiter) => match waiter.wait().await {
+                        Some(HostedInflightOutcome::Failed(_, _)) => {
+                            if let Some(stale) = stale_fallback {
+                                state.inc_stale_serve();
+                                return make_portal_resp(
+                                    "x-cgs-cache",
+                                    "STALE",
+                                    "public, max-age=300",
+                                    stale,
+                                );
+                            }
+                            return (StatusCode::NOT_FOUND, "Portal asset not found")
+                                .into_response();
+                        }
+                        Some(HostedInflightOutcome::Populated) | None => continue,
+                    },
                     HostedInflightSlot::Leader(guard) => {
                         if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await
                         {
                             match read.status {
                                 DiskCacheEntryStatus::Fresh => {
                                     state.inc_disk_cache_hit();
+                                    guard.finish(HostedInflightOutcome::Populated);
                                     return make_portal_resp(
                                         "x-cgs-cache",
                                         "HIT",
-                                        "public, max-age=3600",
+                                        portal_fresh_cc,
                                         read.bytes,
                                     );
                                 }
@@ -1176,6 +1228,10 @@ pub(crate) async fn portals_asset_handler(
             let host = cache::extract_url_host(&upstream_url);
             let Some(permit) = state.circuit_breaker.allow_request(&host) else {
                 state.inc_circuit_open_skip();
+                inflight_guard.finish(HostedInflightOutcome::Failed(
+                    StatusCode::NOT_FOUND,
+                    "Portal asset not found".to_string(),
+                ));
                 if let Some(stale) = stale_fallback {
                     state.inc_stale_serve();
                     return make_portal_resp(
@@ -1195,10 +1251,11 @@ pub(crate) async fn portals_asset_handler(
                             state.inc_disk_cache_miss();
                             atomic_write_disk_cache(&state.cache, &cache_path, bytes.clone()).await;
                             state.invalidate_stats_cache();
+                            inflight_guard.finish(HostedInflightOutcome::Populated);
                             return make_portal_resp(
                                 "x-cgs-cache",
                                 "MISS",
-                                "public, max-age=3600",
+                                portal_fresh_cc,
                                 bytes.to_vec(),
                             );
                         }
@@ -1216,6 +1273,10 @@ pub(crate) async fn portals_asset_handler(
                     permit.record_failure();
                 }
             }
+            inflight_guard.finish(HostedInflightOutcome::Failed(
+                StatusCode::NOT_FOUND,
+                "Portal asset not found".to_string(),
+            ));
             if let Some(stale) = stale_fallback {
                 state.inc_stale_serve();
                 return make_portal_resp("x-cgs-cache", "STALE", "public, max-age=300", stale);
@@ -1811,7 +1872,7 @@ pub(crate) async fn fetch_hosted_asset_bytes(
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid HF cache path".to_string()))?;
 
         let mut stale_fallback: Option<Vec<u8>> = None;
-        let _inflight_guard = loop {
+        let inflight_guard = loop {
             if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
                 match read.status {
                     DiskCacheEntryStatus::Fresh => {
@@ -1824,15 +1885,22 @@ pub(crate) async fn fetch_hosted_asset_bytes(
                 }
             }
             match acquire_hosted_inflight_slot(&state.hosted_inflight, &cache_path) {
-                HostedInflightSlot::Follower(notified) => {
-                    notified.await;
-                    continue;
-                }
+                HostedInflightSlot::Follower(waiter) => match waiter.wait().await {
+                    Some(HostedInflightOutcome::Failed(status, msg)) => {
+                        if let Some(stale) = stale_fallback {
+                            state.inc_stale_serve();
+                            return Ok((stale, "STALE"));
+                        }
+                        return Err((status, msg));
+                    }
+                    Some(HostedInflightOutcome::Populated) | None => continue,
+                },
                 HostedInflightSlot::Leader(guard) => {
                     if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
                         match read.status {
                             DiskCacheEntryStatus::Fresh => {
                                 state.inc_disk_cache_hit();
+                                guard.finish(HostedInflightOutcome::Populated);
                                 return Ok((read.bytes, "HIT"));
                             }
                             DiskCacheEntryStatus::Stale => {
@@ -1848,25 +1916,32 @@ pub(crate) async fn fetch_hosted_asset_bytes(
         let host = cache::extract_url_host(&full_url);
         let Some(permit) = state.circuit_breaker.allow_request(&host) else {
             state.inc_circuit_open_skip();
+            let msg = format!("Upstream circuit breaker open for host {host}");
+            inflight_guard.finish(HostedInflightOutcome::Failed(
+                StatusCode::SERVICE_UNAVAILABLE,
+                msg.clone(),
+            ));
             if let Some(stale) = stale_fallback {
                 state.inc_stale_serve();
                 return Ok((stale, "STALE"));
             }
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("Upstream circuit breaker open for host {host}"),
-            ));
+            return Err((StatusCode::SERVICE_UNAVAILABLE, msg));
         };
 
         let resp = match state.hosted_http_client.get(&full_url).send().await {
             Ok(r) => r,
             Err(e) => {
                 permit.record_failure();
+                let msg = format!("Upstream HF fetch failed: {e}");
+                inflight_guard.finish(HostedInflightOutcome::Failed(
+                    StatusCode::BAD_GATEWAY,
+                    msg.clone(),
+                ));
                 if let Some(stale) = stale_fallback {
                     state.inc_stale_serve();
                     return Ok((stale, "STALE"));
                 }
-                return Err((StatusCode::BAD_GATEWAY, format!("Upstream HF fetch failed: {e}")));
+                return Err((StatusCode::BAD_GATEWAY, msg));
             }
         };
         if !resp.status().is_success() {
@@ -1875,28 +1950,36 @@ pub(crate) async fn fetch_hosted_asset_bytes(
             } else {
                 permit.record_success();
             }
+            let st = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let msg = format!("Upstream HF returned HTTP {}", resp.status());
+            inflight_guard.finish(HostedInflightOutcome::Failed(st, msg.clone()));
             if let Some(stale) = stale_fallback {
                 state.inc_stale_serve();
                 return Ok((stale, "STALE"));
             }
-            let st = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-            return Err((st, format!("Upstream HF returned HTTP {}", resp.status())));
+            return Err((st, msg));
         }
         let bytes = match read_body_capped(resp).await {
             Ok(b) => b,
             Err(e) => {
                 e.record(permit);
+                let msg = format!("Failed reading HF body: {e}");
+                inflight_guard.finish(HostedInflightOutcome::Failed(
+                    StatusCode::BAD_GATEWAY,
+                    msg.clone(),
+                ));
                 if let Some(stale) = stale_fallback {
                     state.inc_stale_serve();
                     return Ok((stale, "STALE"));
                 }
-                return Err((StatusCode::BAD_GATEWAY, format!("Failed reading HF body: {e}")));
+                return Err((StatusCode::BAD_GATEWAY, msg));
             }
         };
         permit.record_success();
         state.inc_disk_cache_miss();
         atomic_write_disk_cache(&state.cache, &cache_path, bytes.clone()).await;
         state.invalidate_stats_cache();
+        inflight_guard.finish(HostedInflightOutcome::Populated);
         return Ok((bytes.into(), "MISS"));
     }
 
@@ -1920,7 +2003,7 @@ pub(crate) async fn fetch_hosted_asset_bytes(
             let cache_path = safe_join_relative(&fallback_root, &effective_rel)
                 .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid fallback cache path".to_string()))?;
             let mut stale_fallback: Option<Vec<u8>> = None;
-            let _inflight_guard = loop {
+            let inflight_guard = loop {
                 if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
                     match read.status {
                         DiskCacheEntryStatus::Fresh => {
@@ -1933,16 +2016,23 @@ pub(crate) async fn fetch_hosted_asset_bytes(
                     }
                 }
                 match acquire_hosted_inflight_slot(&state.hosted_inflight, &cache_path) {
-                    HostedInflightSlot::Follower(notified) => {
-                        notified.await;
-                        continue;
-                    }
+                    HostedInflightSlot::Follower(waiter) => match waiter.wait().await {
+                        Some(HostedInflightOutcome::Failed(status, msg)) => {
+                            if let Some(stale) = stale_fallback {
+                                state.inc_stale_serve();
+                                return Ok((stale, "STALE"));
+                            }
+                            return Err((status, msg));
+                        }
+                        Some(HostedInflightOutcome::Populated) | None => continue,
+                    },
                     HostedInflightSlot::Leader(guard) => {
                         if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await
                         {
                             match read.status {
                                 DiskCacheEntryStatus::Fresh => {
                                     state.inc_disk_cache_hit();
+                                    guard.finish(HostedInflightOutcome::Populated);
                                     return Ok((read.bytes, "HIT"));
                                 }
                                 DiskCacheEntryStatus::Stale => {
@@ -1965,6 +2055,7 @@ pub(crate) async fn fetch_hosted_asset_bytes(
                                 atomic_write_disk_cache(&state.cache, &cache_path, bytes.clone())
                                     .await;
                                 state.invalidate_stats_cache();
+                                inflight_guard.finish(HostedInflightOutcome::Populated);
                                 return Ok((bytes.into(), "MISS"));
                             }
                             Err(e) => e.record(permit),
@@ -1981,12 +2072,20 @@ pub(crate) async fn fetch_hosted_asset_bytes(
                         permit.record_failure();
                     }
                 }
+                inflight_guard.finish(HostedInflightOutcome::Failed(
+                    StatusCode::NOT_FOUND,
+                    format!("Portal asset not found: {effective_rel}"),
+                ));
                 if let Some(stale) = stale_fallback {
                     state.inc_stale_serve();
                     return Ok((stale, "STALE"));
                 }
             } else {
                 state.inc_circuit_open_skip();
+                inflight_guard.finish(HostedInflightOutcome::Failed(
+                    StatusCode::NOT_FOUND,
+                    format!("Portal asset not found: {effective_rel}"),
+                ));
                 if let Some(stale) = stale_fallback {
                     state.inc_stale_serve();
                     return Ok((stale, "STALE"));

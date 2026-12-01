@@ -7657,14 +7657,18 @@ use std::io::Read;
             let inf = Arc::clone(&inflight);
             let k = key.clone();
             let w = Arc::clone(&woke);
-            let notified = match routes_hosted::acquire_hosted_inflight_slot(&inf, &k) {
+            let waiter = match routes_hosted::acquire_hosted_inflight_slot(&inf, &k) {
                 routes_hosted::HostedInflightSlot::Follower(n) => n,
                 routes_hosted::HostedInflightSlot::Leader(_) => {
                     panic!("concurrent acquirer must be follower");
                 }
             };
             handles.push(tokio::spawn(async move {
-                notified.await;
+                let outcome = waiter.wait().await;
+                assert!(matches!(
+                    outcome,
+                    Some(routes_hosted::HostedInflightOutcome::Populated)
+                ));
                 w.fetch_add(1, Ordering::SeqCst);
             }));
         }
@@ -7672,11 +7676,35 @@ use std::io::Read;
         tokio::task::yield_now().await;
         assert_eq!(woke.load(Ordering::SeqCst), 0);
 
-        drop(leader_guard);
+        leader_guard.finish(routes_hosted::HostedInflightOutcome::Populated);
         for h in handles {
             h.await.unwrap();
         }
         assert_eq!(woke.load(Ordering::SeqCst), 4);
+        assert!(inflight.lock().unwrap().is_empty());
+
+        // Also verify leader failures are published directly to followers so they do not
+        // re-elect and serialize repeated upstream timeouts.
+        let leader_fail = match routes_hosted::acquire_hosted_inflight_slot(&inflight, &key) {
+            routes_hosted::HostedInflightSlot::Leader(g) => g,
+            routes_hosted::HostedInflightSlot::Follower(_) => panic!("expected leader"),
+        };
+        let follower_fail = match routes_hosted::acquire_hosted_inflight_slot(&inflight, &key) {
+            routes_hosted::HostedInflightSlot::Follower(w) => w,
+            routes_hosted::HostedInflightSlot::Leader(_) => panic!("expected follower"),
+        };
+        leader_fail.finish(routes_hosted::HostedInflightOutcome::Failed(
+            StatusCode::BAD_GATEWAY,
+            "upstream timeout".to_string(),
+        ));
+        let fail_outcome = tokio::time::timeout(Duration::from_secs(2), follower_fail.wait())
+            .await
+            .expect("follower must wake immediately on published failure");
+        assert!(matches!(
+            fail_outcome,
+            Some(routes_hosted::HostedInflightOutcome::Failed(StatusCode::BAD_GATEWAY, ref m))
+                if m == "upstream timeout"
+        ));
         assert!(inflight.lock().unwrap().is_empty());
     }
 
@@ -7785,6 +7813,11 @@ use std::io::Read;
             "<html>portal</html>",
         )
         .unwrap();
+        std::fs::write(
+            portals_dir.join("cgm").join("app.js"),
+            "export const ok = true;",
+        )
+        .unwrap();
 
         let mut state = AppState::new(&ui_dir, &cache_dir);
         state.portals_dir = portals_dir;
@@ -7840,7 +7873,7 @@ use std::io::Read;
             Some("no-cache")
         );
 
-        // 2. /portals/cgm/index.html -> Cache-Control + ETag + 304
+        // 2. /portals/cgm/index.html -> Cache-Control: no-cache + ETag + 304
         let portal_resp = app
             .clone()
             .oneshot(
@@ -7857,7 +7890,7 @@ use std::io::Read;
                 .headers()
                 .get(header::CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok()),
-            Some("public, max-age=3600")
+            Some("no-cache")
         );
         let portal_etag = portal_resp
             .headers()
@@ -7885,6 +7918,27 @@ use std::io::Read;
             .unwrap()
             .to_bytes()
             .is_empty());
+
+        // 2b. Non-HTML portal asset /portals/cgm/app.js -> public, max-age=3600 + ETag
+        let portal_js = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/cgm/app.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(portal_js.status(), StatusCode::OK);
+        assert_eq!(
+            portal_js
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=3600")
+        );
+        assert!(portal_js.headers().get(header::ETAG).is_some());
 
         // 3. /api/hf/cgm/catalog.json -> Cache-Control: public, max-age=86400
         let hf_resp = app
@@ -8132,5 +8186,85 @@ use std::io::Read;
             );
         }
     }
+
+    #[tokio::test]
+    async fn test_w60_hosted_inflight_follower_does_not_hang_when_leader_drops_immediately() {
+        let inflight = routes_hosted::new_hosted_inflight();
+        let key = PathBuf::from("/tmp/cgs-w60-lost-wakeup-test.u8.gz");
+
+        let leader_guard = match routes_hosted::acquire_hosted_inflight_slot(&inflight, &key) {
+            routes_hosted::HostedInflightSlot::Leader(guard) => guard,
+            routes_hosted::HostedInflightSlot::Follower(_) => {
+                panic!("first caller must become leader")
+            }
+        };
+
+        let follower_a = match routes_hosted::acquire_hosted_inflight_slot(&inflight, &key) {
+            routes_hosted::HostedInflightSlot::Follower(notified) => notified,
+            routes_hosted::HostedInflightSlot::Leader(_) => {
+                panic!("second caller must become follower")
+            }
+        };
+        let follower_b = match routes_hosted::acquire_hosted_inflight_slot(&inflight, &key) {
+            routes_hosted::HostedInflightSlot::Follower(notified) => notified,
+            routes_hosted::HostedInflightSlot::Leader(_) => {
+                panic!("third caller must become follower")
+            }
+        };
+
+        // Drop leader guard BEFORE either follower polls its notified future.
+        drop(leader_guard);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert!(follower_a.wait().await.is_none());
+            assert!(follower_b.wait().await.is_none());
+        })
+        .await
+        .expect("followers must not hang when leader drops before first poll");
+    }
+
+    #[tokio::test]
+    async fn test_w60_auth_token_downgrades_public_cache_control_to_private() {
+        let cache_dir = test_temp::unique_test_dir("w60-auth-private-cc");
+        let portals_dir = test_temp::unique_test_dir("w60-auth-portals");
+        std::fs::create_dir_all(portals_dir.join("cgm")).unwrap();
+        std::fs::write(
+            portals_dir.join("cgm").join("app.js"),
+            "export const secret = 1;",
+        )
+        .unwrap();
+
+        let mut state = AppState::new("ui/dist", &cache_dir);
+        state.portals_dir = portals_dir;
+        state.auth_token = Some("super-secret-w60-token".to_string());
+        let app = build_router(state);
+
+        for (uri, expected_cc) in [
+            ("/portals/cgm/app.js", "private, max-age=3600"),
+            ("/api/ions", "private, max-age=3600"),
+            ("/api/toolkits/ppxf/status", "private, max-age=60"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, "Bearer super-secret-w60-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "authed GET {uri}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_cc),
+                "token-protected {uri} must never emit public Cache-Control"
+            );
+        }
+    }
+
 
 
