@@ -12,9 +12,10 @@
 //!    and ISM photoelectric absorption $e^{-N_H \sigma_{\rm ISM}(E)}$.
 //! 3. Relativistic ray-traced Fe K$\alpha$ ($6.40\,\mathrm{keV}$) diskline profile
 //!    ($2.5\text{--}8.5\,\mathrm{keV}$, 160 bins) integrating exact Kerr equatorial redshift +
-//!    Keplerian Doppler boosting + Beloborodov (2002) light-bending + Liouville $g^3$ intensity
-//!    transformation across $(r, \phi)$, comparing active spin $a_*$ against $a_* = 0.98$ and
-//!    Schwarzschild ($a_* = 0$) reference curves.
+//!    Keplerian Doppler boosting + Beloborodov (2002) light-bending + Liouville $g^4$ specific
+//!    energy-flux transformation ($F_E\,dE = g^4 I_{E,\rm em}\,d\Omega_{\rm obs}$; Fabian et al.
+//!    1989, MNRAS, 238, 729; Laor 1991, ApJ, 376, 90) across $(r, \phi)$, comparing active spin
+//!    $a_*$ against $a_* = 0.98$ and Schwarzschild ($a_* = 0$) reference curves.
 //! 4. Outburst Hardness-Intensity Diagram (HID "Turtle-Head" Q-Diagram, Fender, Belloni & Gallo
 //!    2004) with Jet Line & spectral state tracking, plus Merloni, Heinz & di Matteo (2003) /
 //!    Plotkin+12 Radio/X-Ray Fundamental Plane of Black Hole Activity spanning stellar-mass BHXRBs
@@ -625,12 +626,39 @@ struct RawFeProfile {
     red_wing_frac_lt45: f64,
 }
 
+/// Compute the relativistic Fe K-alpha specific energy-flux ($F_E \propto g^4$) diskline
+/// profile on `energies` [keV], normalized to peak = 1.0.
+///
+/// By Liouville's theorem, $I_{E_{\rm obs}}(E_{\rm obs}) = g^3 I_{E_{\rm em}}(E_{\rm obs}/g)$.
+/// For a monochromatic rest-frame fluorescent line $I_{E_{\rm em}}(E_{\rm em}) \propto \delta(E_{\rm em} - E_0)$,
+/// $\delta(E_{\rm obs}/g - E_0) = g\,\delta(E_{\rm obs} - g E_0)$, so the observed specific energy
+/// flux from each disk patch scales as $F_E\,dE_{\rm obs} = g^4 I_{E_{\rm em}}\,d\Omega_{\rm obs}$
+/// (Fabian et al. 1989, MNRAS, 238, 729; Laor 1991, ApJ, 376, 90). Photon flux $N_E = F_E / E_{\rm obs}$
+/// scales as $g^3$.
 fn compute_fe_diskline_grid(
     energies: &[f64],
     spin_a: f64,
     r_in_over_isco: f64,
     inclination_deg: f64,
     emissivity_q: f64,
+) -> RawFeProfile {
+    compute_fe_diskline_grid_with_beaming_exp(
+        energies,
+        spin_a,
+        r_in_over_isco,
+        inclination_deg,
+        emissivity_q,
+        4,
+    )
+}
+
+fn compute_fe_diskline_grid_with_beaming_exp(
+    energies: &[f64],
+    spin_a: f64,
+    r_in_over_isco: f64,
+    inclination_deg: f64,
+    emissivity_q: f64,
+    beaming_exp: i32,
 ) -> RawFeProfile {
     let n_bins = energies.len();
     let e_min = energies[0];
@@ -671,9 +699,12 @@ fn compute_fe_diskline_grid(
             let phi = (ip as f64 + 0.5) * d_phi;
             let (g, cos_alpha, area_boost) = kerr_disk_redshift_factor(r, phi, inc_rad, a);
             let e_obs = FE_KA_REST_KEV * g;
-            // Laor (1991) limb darkening (1 + 2.06 mu) + Liouville g^3 intensity boosting
+            // Laor (1991, ApJ, 376, 90) limb darkening (1 + 2.06 mu) + relativistic beaming:
+            // Liouville's theorem gives I_E(E_obs) = g^3 I_{E,em}(E_obs/g), and for a monochromatic
+            // line delta(E_obs/g - E_0) = g delta(E_obs - g E_0), yielding F_E dE_obs = g^4 I_{E,em} dOmega
+            // (Fabian et al. 1989, MNRAS, 238, 729; Laor 1991, ApJ, 376, 90), whereas photon flux N_E ~ g^3.
             let limb = 1.0 + 2.06 * cos_alpha;
-            let flux_elem = g.powi(3) * radial_weight * d_phi * limb * area_boost;
+            let flux_elem = g.powi(beaming_exp) * radial_weight * d_phi * limb * area_boost;
             if !flux_elem.is_finite() || flux_elem <= 0.0 {
                 continue;
             }
@@ -1511,6 +1542,117 @@ mod tests {
             prev_r = r;
             prev_eta = eta;
         }
+    }
+
+    #[test]
+    fn test_fe_ka_diskline_g4_energy_flux_beaming_scaling() {
+        // Verify Fabian et al. (1989, MNRAS, 238, 729) & Laor (1991, ApJ, 376, 90):
+        // For a monochromatic rest-frame line I_{E,em} ~ delta(E_em - E_0),
+        // Liouville's theorem gives F_E dE_obs = g^4 I_{E,em} dOmega_obs,
+        // whereas photon flux N_E = F_E / E_obs scales as g^3.
+        // Therefore, for any two observed energies E_1, E_2 inside the line,
+        //   (F_E(E_2) / F_E(E_1)) / (N_E(E_2) / N_E(E_1)) == E_2 / E_1 == g_2 / g_1.
+        let n_fe = 160usize;
+        let fe_e_min = 2.5_f64;
+        let fe_e_max = 8.5_f64;
+        let energies: Vec<f64> = (0..n_fe)
+            .map(|i| fe_e_min + (fe_e_max - fe_e_min) * (i as f64) / (n_fe - 1) as f64)
+            .collect();
+
+        // High-spin, high-inclination Kerr disk (a* = 0.98, i = 60 deg) produces both
+        // a strong red wing (g ~ 0.5, E ~ 3.2 keV) and a Doppler-boosted blue horn (g ~ 1.15-1.2).
+        let spin_a = 0.98;
+        let r_in_over_isco = 1.0;
+        let inc_deg = 60.0;
+        let emiss_q = 4.5;
+
+        let fe_energy = compute_fe_diskline_grid(&energies, spin_a, r_in_over_isco, inc_deg, emiss_q);
+        let fe_photon = compute_fe_diskline_grid_with_beaming_exp(
+            &energies,
+            spin_a,
+            r_in_over_isco,
+            inc_deg,
+            emiss_q,
+            3,
+        );
+
+        // Locate red-wing bin near g = 0.5 (E ~ 3.2 keV) and blue-horn peak bin
+        let idx_red = energies
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (*a - 3.2).abs().total_cmp(&(*b - 3.2).abs()))
+            .map(|(i, _)| i)
+            .unwrap();
+        let idx_blue = energies
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                (*a - fe_energy.blue_horn_kev)
+                    .abs()
+                    .total_cmp(&(*b - fe_energy.blue_horn_kev).abs())
+            })
+            .map(|(i, _)| i)
+            .unwrap();
+
+        let e_red = energies[idx_red];
+        let e_blue = energies[idx_blue];
+        let g_red = e_red / FE_KA_REST_KEV;
+        let g_blue = e_blue / FE_KA_REST_KEV;
+        let expected_beaming_ratio = g_blue / g_red; // == e_blue / e_red (~2.3x)
+
+        assert!(
+            fe_energy.bins[idx_red] > 1.0e-3 && fe_photon.bins[idx_red] > 1.0e-3,
+            "Red wing at {:.2} keV must be well populated",
+            e_red
+        );
+        let ratio_energy_g4 = fe_energy.bins[idx_blue] / fe_energy.bins[idx_red];
+        let ratio_photon_g3 = fe_photon.bins[idx_blue] / fe_photon.bins[idx_red];
+        let observed_beaming_ratio = ratio_energy_g4 / ratio_photon_g3;
+
+        // Exact analytical scaling F_E / N_E = g (small ~2% tolerance for sigma=0.055 keV Gaussian kernel)
+        let rel_err = (observed_beaming_ratio - expected_beaming_ratio).abs() / expected_beaming_ratio;
+        assert!(
+            rel_err < 0.03,
+            "Blue-horn/red-wing F_E(g^4) vs N_E(g^3) ratio mismatch: got {:.4}, expected E_blue/E_red = {:.4} (rel_err={:.4})",
+            observed_beaming_ratio,
+            expected_beaming_ratio,
+            rel_err
+        );
+        assert!(
+            observed_beaming_ratio > 2.0,
+            "Expected >2x blue-horn/red-wing enhancement for g^4 vs g^3 at i=60 deg, got {:.3}",
+            observed_beaming_ratio
+        );
+
+        // Verify pointwise F_E(E) / N_E(E) proportionality to g = E / E_0 across the line interior
+        let idx_ref = energies
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (*a - 5.0).abs().total_cmp(&(*b - 5.0).abs()))
+            .map(|(i, _)| i)
+            .unwrap();
+        let e_ref = energies[idx_ref];
+        let norm_ref = fe_energy.bins[idx_ref] / fe_photon.bins[idx_ref];
+        for (i, &e) in energies.iter().enumerate() {
+            if (3.2..=6.6).contains(&e) {
+                let obs = (fe_energy.bins[i] / fe_photon.bins[i]) / norm_ref;
+                let expected = e / e_ref;
+                let err = (obs - expected).abs() / expected;
+                assert!(
+                    err < 0.02,
+                    "At E={:.2} keV: (F_E/N_E) normalized to E_ref={:.2} keV = {:.4}, expected {:.4} (err={:.4})",
+                    e,
+                    e_ref,
+                    obs,
+                    expected,
+                    err
+                );
+            }
+        }
+
+        // Physical consistency: g^4 energy flux weights higher-energy blue photons more than g^3 photon flux
+        assert!(fe_energy.centroid_kev > fe_photon.centroid_kev);
+        assert!(fe_energy.red_wing_frac_lt45 < fe_photon.red_wing_frac_lt45);
     }
 
     #[test]

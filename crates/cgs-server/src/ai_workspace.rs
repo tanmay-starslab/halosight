@@ -15,6 +15,8 @@
 //! - `POST /api/ai/proxy` — strict SSRF-validated BYO-LLM relay (Anthropic, OpenAI, Gemini,
 //!   local Ollama / OpenAI-compatible) with an 8 MiB response cap, timeout, no redirects,
 //!   and ZERO logging or persistence of API keys.
+//! - `POST /api/ai/execute` — policy-gated live tool-execution bus dispatching allowlisted
+//!   CGS scientific tools with task trace recording and automatic artifact registration.
 
 use axum::{
     extract::{Path, Query, State},
@@ -110,6 +112,8 @@ pub struct AiToolSpec {
     pub description: String,
     pub read_only: bool,
     pub requires_confirmation: bool,
+    #[serde(default)]
+    pub executable: bool,
     pub input_schema: Value,
 }
 
@@ -136,6 +140,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 description: "Cast a physical sightline through the loaded 3D gas snapshot and extract column densities, optical depths, and synthetic absorption spectra.".into(),
                 read_only: true,
                 requires_confirmation: false,
+                executable: true,
                 input_schema: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -158,6 +163,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 description: "Fit multi-component Voigt profiles to an absorption spectrum, returning column densities log10(N), Doppler parameters b, velocity centroids, and reduced chi-squared.".into(),
                 read_only: true,
                 requires_confirmation: false,
+                executable: true,
                 input_schema: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -180,6 +186,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 description: "Synthesize Voronoi-exact SALSA absorption spectra from an IllustrisTNG halo cutout across selected UV, EUV, and X-ray ions.".into(),
                 read_only: true,
                 requires_confirmation: true,
+                executable: false,
                 input_schema: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -202,6 +209,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 description: "Render a 2D projected physical field map (density, temperature, metallicity, X-ray surface brightness, SZ y-parameter) of the loaded snapshot.".into(),
                 read_only: true,
                 requires_confirmation: false,
+                executable: false,
                 input_schema: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -223,6 +231,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 description: "Run a multi-sightline statistical absorber survey measuring covering fractions, radial column-density profiles, and equivalent width distributions.".into(),
                 read_only: true,
                 requires_confirmation: true,
+                executable: false,
                 input_schema: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -243,6 +252,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 description: "Export active spectra, Voigt fit tables, or provenance metadata as publication-ready CSV, JSON, FITS, or BibTeX artifacts.".into(),
                 read_only: false,
                 requires_confirmation: false,
+                executable: false,
                 input_schema: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -252,6 +262,125 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                         "include_provenance": { "type": "boolean" }
                     },
                     "required": ["format"]
+                }),
+            },
+            AiToolSpec {
+                name: "tng_spectra_catalog".into(),
+                title: "TNG SALSA Spectra Catalog".into(),
+                category: "simulations".into(),
+                method: "GET".into(),
+                endpoint: "/api/tng/spectra/catalog".into(),
+                description: "List available IllustrisTNG SALSA synthetic absorption spectrum simulations, redshifts, instruments, ions, and sightline configurations.".into(),
+                read_only: true,
+                requires_confirmation: false,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {}
+                }),
+            },
+            AiToolSpec {
+                name: "obs_crossmatch".into(),
+                title: "Observational Survey Cross-Match".into(),
+                category: "statistics".into(),
+                method: "POST".into(),
+                endpoint: "/api/obs/crossmatch".into(),
+                description: "Cross-match simulated radial profiles against built-in CGM/IGM observational surveys (e.g., COS-Halos, CUBS, CASBaH) using KS tests and limit-aware reduced chi-squared.".into(),
+                read_only: true,
+                requires_confirmation: false,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "survey_id": { "type": "string" },
+                        "ion": { "type": "string" },
+                        "sub_sample": { "type": "string" },
+                        "sim_x": { "type": "array", "items": { "type": "number" } },
+                        "sim_y": { "type": "array", "items": { "type": "number" } }
+                    },
+                    "required": ["survey_id", "sim_x", "sim_y"]
+                }),
+            },
+            AiToolSpec {
+                name: "survey_catalog".into(),
+                title: "Absorber Catalog Survey".into(),
+                category: "statistics".into(),
+                method: "POST".into(),
+                endpoint: "/api/survey/absorber-catalog".into(),
+                description: "Cast a multi-sightline absorber catalog survey through the active simulation snapshot and compute covering fractions, radial column-density profiles, and CDDF statistics.".into(),
+                read_only: true,
+                requires_confirmation: true,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "num_rays": { "type": "integer", "minimum": 1, "maximum": 1000 },
+                        "b_min_kpc": { "type": "number", "minimum": 0.0 },
+                        "b_max_kpc": { "type": "number", "minimum": 1.0 },
+                        "seed": { "type": "integer" },
+                        "ions": { "type": "array", "items": { "type": "string" } }
+                    }
+                }),
+            },
+            AiToolSpec {
+                name: "export_citations".into(),
+                title: "Export Reproducibility Citations".into(),
+                category: "export".into(),
+                method: "POST".into(),
+                endpoint: "/api/project/export-citation".into(),
+                description: "Export a reproducible project citation card in BibTeX, Markdown, or Methods text format with SHA-256/FNV-1a provenance fingerprints.".into(),
+                read_only: true,
+                requires_confirmation: false,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "format": { "type": "string", "enum": ["bibtex", "markdown", "methods"] }
+                    }
+                }),
+            },
+            AiToolSpec {
+                name: "list_artifacts".into(),
+                title: "List Workspace Artifacts".into(),
+                category: "workspace".into(),
+                method: "GET".into(),
+                endpoint: "/api/ai/artifacts".into(),
+                description: "List versioned scientific artifacts stored in the active Agent Workspace, optionally filtered by task_id.".into(),
+                read_only: true,
+                requires_confirmation: false,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "task_id": { "type": "string" }
+                    }
+                }),
+            },
+            AiToolSpec {
+                name: "save_artifact".into(),
+                title: "Save Workspace Artifact".into(),
+                category: "workspace".into(),
+                method: "POST".into(),
+                endpoint: "/api/ai/artifacts".into(),
+                description: "Store a versioned scientific artifact (CSV, JSON, Markdown, BibTeX, SVG, FITS, or text) in the Agent Workspace.".into(),
+                read_only: false,
+                requires_confirmation: false,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "name": { "type": "string" },
+                        "format": { "type": "string", "enum": ["csv", "json", "markdown", "bibtex", "svg", "fits", "text"] },
+                        "summary": { "type": "string" },
+                        "content": { "type": "string" }
+                    },
+                    "required": ["name", "format", "content"]
                 }),
             },
         ],
@@ -2157,6 +2286,882 @@ pub async fn proxy_post_handler(
 }
 
 // ============================================================================
+// Live Tool-Execution Bus (`POST /api/ai/execute`)
+// ============================================================================
+
+/// Execution policy governing whether a tool call may run automatically or requires
+/// explicit user confirmation (`confirmed: true`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolExecutionPolicy {
+    /// Require `confirmed: true` before executing any tool.
+    Ask,
+    /// Auto-execute read-only, non-heavy tools; require `confirmed: true` for mutating or heavy tools.
+    #[default]
+    AutoReadonly,
+    /// Auto-execute all allowlisted tools without confirmation.
+    FullAuto,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ExecutableToolMeta {
+    name: &'static str,
+    read_only: bool,
+    requires_confirmation: bool,
+}
+
+/// Strictly allowlisted CGS scientific tools executable via `POST /api/ai/execute`.
+const EXECUTABLE_TOOLS: &[ExecutableToolMeta] = &[
+    ExecutableToolMeta {
+        name: "raycast",
+        read_only: true,
+        requires_confirmation: false,
+    },
+    ExecutableToolMeta {
+        name: "voigt_fit",
+        read_only: true,
+        requires_confirmation: false,
+    },
+    ExecutableToolMeta {
+        name: "tng_spectra_catalog",
+        read_only: true,
+        requires_confirmation: false,
+    },
+    ExecutableToolMeta {
+        name: "obs_crossmatch",
+        read_only: true,
+        requires_confirmation: false,
+    },
+    ExecutableToolMeta {
+        name: "survey_catalog",
+        read_only: true,
+        requires_confirmation: true,
+    },
+    ExecutableToolMeta {
+        name: "export_citations",
+        read_only: true,
+        requires_confirmation: false,
+    },
+    ExecutableToolMeta {
+        name: "list_artifacts",
+        read_only: true,
+        requires_confirmation: false,
+    },
+    ExecutableToolMeta {
+        name: "save_artifact",
+        read_only: false,
+        requires_confirmation: false,
+    },
+];
+
+fn lookup_executable_tool(name: &str) -> Option<ExecutableToolMeta> {
+    EXECUTABLE_TOOLS
+        .iter()
+        .copied()
+        .find(|meta| meta.name == name)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AiExecuteRequest {
+    pub tool: String,
+    #[serde(default)]
+    pub arguments: Value,
+    #[serde(default)]
+    pub policy: ToolExecutionPolicy,
+    #[serde(default)]
+    pub allowed_tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub confirmed: bool,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub task_title: Option<String>,
+    #[serde(default)]
+    pub skill_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub register_artifact: bool,
+    #[serde(default)]
+    pub artifact_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AiExecuteResponse {
+    pub ok: bool,
+    pub tool: String,
+    pub policy: ToolExecutionPolicy,
+    pub latency_ms: u64,
+    pub task: AiTask,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<AiArtifact>,
+    pub result: Value,
+}
+
+async fn decode_handler_response(resp: Response) -> (StatusCode, Value) {
+    let status = resp.status();
+    let bytes = match axum::body::to_bytes(resp.into_body(), MAX_ARTIFACT_BYTES * 4).await {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": format!("Failed to read tool response body: {err}") }),
+            );
+        }
+    };
+    let val = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        json!({ "text": text })
+    });
+    (status, val)
+}
+
+fn parse_optional_finite_f64(args: &Value, key: &str, default: f64) -> Result<f64, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            let n = v
+                .as_f64()
+                .ok_or_else(|| format!("{key} must be a finite number"))?;
+            if !n.is_finite() {
+                return Err(format!("{key} must be a finite number"));
+            }
+            Ok(n)
+        }
+    }
+}
+
+fn build_raycast_request(args: &Value) -> Result<crate::routes_spectra::RayCastApiRequest, String> {
+    if args.get("ray").is_some() {
+        return serde_json::from_value(args.clone())
+            .map_err(|e| format!("Invalid raycast request payload: {e}"));
+    }
+    let impact_kpc = parse_optional_finite_f64(args, "impact_kpc", 50.0)?;
+    if !impact_kpc.is_finite() || !(0.0..=5000.0).contains(&impact_kpc) {
+        return Err("impact_kpc must be a finite number in [0, 5000]".into());
+    }
+    let azimuth_deg = parse_optional_finite_f64(args, "azimuth_deg", 0.0)?;
+    if !azimuth_deg.is_finite() {
+        return Err("azimuth_deg must be a finite number".into());
+    }
+    let inclination_deg = parse_optional_finite_f64(args, "inclination_deg", 0.0)?;
+    if !inclination_deg.is_finite() || !(0.0..=90.0).contains(&inclination_deg) {
+        return Err("inclination_deg must be a finite number in [0, 90]".into());
+    }
+    let length_kpc = parse_optional_finite_f64(args, "length_kpc", 400.0)?.clamp(10.0, 20_000.0);
+
+    // Rotate the observer frame around the y-axis by `inclination_deg`:
+    // - At inclination_deg = 0° (face-on): direction = [0, 0, 1], sky plane = xy.
+    // - At inclination_deg = 90° (edge-on): direction = [1, 0, 0], sky plane = yz.
+    // Closest approach to the halo origin is at s = length_kpc / 2 with exact distance `impact_kpc`.
+    let az = azimuth_deg.to_radians();
+    let inc = inclination_deg.to_radians();
+    let direction = [inc.sin(), 0.0, inc.cos()];
+    let impact_dir = [az.cos() * inc.cos(), az.sin(), -az.cos() * inc.sin()];
+    let half_len = 0.5 * length_kpc;
+    let origin_kpc = [
+        impact_kpc * impact_dir[0] - half_len * direction[0],
+        impact_kpc * impact_dir[1] - half_len * direction[1],
+        impact_kpc * impact_dir[2] - half_len * direction[2],
+    ];
+    let mut ray_obj = json!({
+        "origin_kpc": origin_kpc,
+        "direction": direction,
+        "length_kpc": length_kpc,
+    });
+    if let Some(z) = args.get("redshift").and_then(Value::as_f64) {
+        ray_obj["redshift"] = json!(z);
+    }
+    let mut synth = cgs_core::voigt::SynthesisConfig::default();
+    if let Some(snr) = args.get("snr").and_then(Value::as_f64) {
+        synth.snr = Some(snr);
+    }
+    if let Some(run_fit) = args.get("run_voigt_fit").and_then(Value::as_bool) {
+        synth.run_voigt_fit = run_fit;
+    } else {
+        synth.run_voigt_fit = false;
+    }
+    let mut payload = json!({
+        "ray": ray_obj,
+        "synthesis": synth,
+        "include_samples": args.get("include_samples").and_then(Value::as_bool).unwrap_or(false),
+    });
+    for key in ["object_id", "scale", "suite", "model"] {
+        if let Some(val) = args.get(key) {
+            payload[key] = val.clone();
+        }
+    }
+    serde_json::from_value(payload).map_err(|e| format!("Invalid raycast arguments: {e}"))
+}
+
+fn build_voigt_request(args: &Value) -> Result<cgs_core::voigt_fit::VoigtLmRequest, String> {
+    if args.get("transitions").is_some() {
+        return serde_json::from_value(args.clone())
+            .map_err(|e| format!("Invalid voigt_fit payload: {e}"));
+    }
+    if let Some(preset) = args.get("preset").and_then(Value::as_str) {
+        let demo = cgs_core::voigt_fit::build_demo_spectrum(preset);
+        return Ok(cgs_core::voigt_fit::VoigtLmRequest {
+            transitions: vec![cgs_core::voigt_fit::TransitionSpectrumInput {
+                line_id: Some(demo.line_id),
+                label: Some(demo.label),
+                lambda_rest_a: Some(demo.lambda_rest_a),
+                f_osc: Some(demo.f_osc),
+                gamma_s: Some(demo.gamma_s),
+                vel_kms: demo.vel_kms,
+                flux: demo.flux_norm,
+                flux_err: demo.flux_err,
+                resolving_power: demo.resolving_power,
+                lsf: None,
+            }],
+            resolving_power: demo.resolving_power,
+            lsf: None,
+            initial_components: Vec::new(),
+            max_iterations: args
+                .get("max_iterations")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            object_name: Some(demo.object_name),
+        });
+    }
+    let vel_kms: Vec<f64> = args
+        .get("velocity_kms")
+        .or_else(|| args.get("vel_kms"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .ok_or_else(|| {
+            "voigt_fit requires 'transitions', 'preset', or ('velocity_kms' and 'flux')".to_string()
+        })?;
+    let flux: Vec<f64> = args
+        .get("flux")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .ok_or_else(|| "voigt_fit requires numeric 'flux' array".to_string())?;
+    let flux_err: Vec<f64> = args
+        .get("flux_err")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_else(|| vec![0.05; flux.len()]);
+    let ion = args
+        .get("ion")
+        .or_else(|| args.get("line_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("H I 1216")
+        .to_string();
+
+    Ok(cgs_core::voigt_fit::VoigtLmRequest {
+        transitions: vec![cgs_core::voigt_fit::TransitionSpectrumInput {
+            line_id: Some(ion.clone()),
+            label: Some(ion),
+            lambda_rest_a: None,
+            f_osc: None,
+            gamma_s: None,
+            vel_kms,
+            flux,
+            flux_err,
+            resolving_power: args.get("resolving_power").and_then(Value::as_f64),
+            lsf: None,
+        }],
+        resolving_power: args.get("resolving_power").and_then(Value::as_f64),
+        lsf: None,
+        initial_components: Vec::new(),
+        max_iterations: args
+            .get("max_iterations")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize),
+        v_fit_min_kms: None,
+        v_fit_max_kms: None,
+        object_name: args
+            .get("object_name")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+    })
+}
+
+fn store_artifact_internal(
+    state: &AppState,
+    name: &str,
+    format: &str,
+    task_id: Option<String>,
+    summary: String,
+    content: String,
+) -> Result<AiArtifact, (StatusCode, String)> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 160 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Artifact name must be 1 to 160 characters".into(),
+        ));
+    }
+    let Some(mime_type) = mime_for_format(format) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Unsupported artifact format (expected csv, json, markdown, bibtex, svg, fits, or text)".into(),
+        ));
+    };
+    let size_bytes = content.len();
+    if size_bytes > MAX_ARTIFACT_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Artifact content exceeds 2 MiB limit".into(),
+        ));
+    }
+
+    let id = state.ai_workspace.alloc_id("art");
+    let ts = now_ms();
+
+    let Ok(mut guard) = state.ai_workspace.inner.artifacts.write() else {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Artifact store lock poisoned".into(),
+        ));
+    };
+    let next_ver = guard
+        .iter()
+        .filter(|a| a.name == trimmed)
+        .map(|a| a.version)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let art = AiArtifact {
+        id,
+        name: trimmed.to_string(),
+        version: next_ver,
+        format: format.trim().to_ascii_lowercase(),
+        mime_type: mime_type.to_string(),
+        task_id: task_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        summary: summary.trim().to_string(),
+        content,
+        size_bytes,
+        created_at_ms: ts,
+    };
+    if guard.len() >= MAX_ARTIFACTS {
+        guard.remove(0);
+    }
+    guard.push(art.clone());
+    Ok(art)
+}
+
+/// `POST /api/ai/execute` — policy-gated live tool-execution bus.
+pub async fn execute_post_handler(
+    State(state): State<AppState>,
+    Json(req): Json<AiExecuteRequest>,
+) -> Response {
+    let tool = req.tool.trim().to_string();
+    let Some(meta) = lookup_executable_tool(&tool) else {
+        let allowed: Vec<&str> = EXECUTABLE_TOOLS.iter().map(|t| t.name).collect();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": format!("Tool '{tool}' is not in the executable allowlist"),
+                "allowed_tools": allowed,
+            })),
+        )
+            .into_response();
+    };
+
+    if let Some(ref custom_allowlist) = req.allowed_tools {
+        let permitted = custom_allowlist
+            .iter()
+            .any(|entry| entry.trim().eq_ignore_ascii_case(&tool));
+        if !permitted {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false,
+                    "tool": tool,
+                    "error": format!("Tool '{tool}' is blocked by the active tool allowlist"),
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let needs_confirm = match req.policy {
+        ToolExecutionPolicy::Ask => true,
+        ToolExecutionPolicy::AutoReadonly => !meta.read_only || meta.requires_confirmation,
+        ToolExecutionPolicy::FullAuto => false,
+    };
+    if needs_confirm && !req.confirmed {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "tool": tool,
+                "policy": req.policy,
+                "requires_confirmation": true,
+                "error": format!(
+                    "Tool '{tool}' requires explicit confirmation under policy '{:?}' (pass confirmed: true)",
+                    req.policy
+                ),
+            })),
+        )
+            .into_response();
+    }
+
+    let ts_start = now_ms();
+    let started = Instant::now();
+
+    // Create a new task or attach to an existing task_id.
+    let (task_id, cancel_flag): (String, Option<Arc<AtomicBool>>) = if let Some(existing_id) = req
+        .task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let existing_flag = state
+            .ai_workspace
+            .inner
+            .cancel_flags
+            .read()
+            .ok()
+            .and_then(|flags| flags.get(existing_id).cloned());
+        let Ok(mut guard) = state.ai_workspace.inner.tasks.write() else {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Task store lock poisoned");
+        };
+        let Some(task) = guard.iter_mut().find(|t| t.id == existing_id) else {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                format!("Unknown task_id: {existing_id}"),
+            );
+        };
+        let already_cancelled = existing_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+            || task.status == AiTaskStatus::Cancelled;
+        if already_cancelled {
+            task.status = AiTaskStatus::Cancelled;
+            let cancelled_task = task.clone();
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "tool": tool,
+                    "policy": req.policy,
+                    "cancelled": true,
+                    "task": cancelled_task,
+                    "error": format!("Task '{existing_id}' has been cancelled"),
+                })),
+            )
+                .into_response();
+        }
+        task.status = AiTaskStatus::Running;
+        task.updated_at_ms = ts_start;
+        task.tool_trace.push(ToolCallTrace {
+            tool: tool.clone(),
+            status: "started".into(),
+            summary: format!("Executing {tool}"),
+            timestamp_ms: ts_start,
+        });
+        (existing_id.to_string(), existing_flag)
+    } else {
+        let id = state.ai_workspace.alloc_id("task");
+        let title = req
+            .task_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("Execute {tool}"));
+        let task = AiTask {
+            id: id.clone(),
+            title,
+            status: AiTaskStatus::Running,
+            progress: 15,
+            skill_id: req
+                .skill_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            automation_id: None,
+            summary: format!("Running tool {tool}"),
+            tool_trace: vec![ToolCallTrace {
+                tool: tool.clone(),
+                status: "started".into(),
+                summary: format!("Executing {tool}"),
+                timestamp_ms: ts_start,
+            }],
+            created_at_ms: ts_start,
+            updated_at_ms: ts_start,
+        };
+        let new_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
+            flags.insert(id.clone(), new_flag.clone());
+        }
+        if let Ok(mut guard) = state.ai_workspace.inner.tasks.write() {
+            if guard.len() >= MAX_TASKS {
+                let removed = guard.remove(0);
+                if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
+                    flags.remove(&removed.id);
+                }
+            }
+            guard.push(task);
+        }
+        (id, Some(new_flag))
+    };
+
+    let args = if req.arguments.is_null() {
+        json!({})
+    } else {
+        req.arguments.clone()
+    };
+
+    // Dispatch to the internal CGS handler.
+    let mut created_artifact: Option<AiArtifact> = None;
+    let (status, result_val): (StatusCode, Value) = match tool.as_str() {
+        "raycast" => match build_raycast_request(&args) {
+            Ok(ray_req) => {
+                let query: crate::routes_spectra::RayCastQuery =
+                    serde_json::from_value(json!({})).unwrap_or_else(|_| {
+                        serde_json::from_str("{}").expect("empty RayCastQuery")
+                    });
+                let resp = crate::routes_spectra::ray_cast_handler(
+                    State(state.clone()),
+                    Query(query),
+                    Json(ray_req),
+                )
+                .await;
+                decode_handler_response(resp).await
+            }
+            Err(msg) => (StatusCode::BAD_REQUEST, json!({ "error": msg })),
+        },
+        "voigt_fit" => match build_voigt_request(&args) {
+            Ok(voigt_req) => {
+                let resp = crate::voigt_api::voigt_fit_handler(Json(voigt_req)).await;
+                decode_handler_response(resp).await
+            }
+            Err(msg) => (StatusCode::BAD_REQUEST, json!({ "error": msg })),
+        },
+        "tng_spectra_catalog" => {
+            let resp = crate::tng_spectra::tng_spectra_catalog_handler(State(state.clone()))
+                .await
+                .into_response();
+            decode_handler_response(resp).await
+        }
+        "obs_crossmatch" => {
+            match serde_json::from_value::<crate::obs_api::ObsCrossmatchRequest>(args.clone()) {
+                Ok(obs_req) => {
+                    let resp = crate::obs_api::obs_crossmatch_handler(
+                        State(state.clone()),
+                        Json(obs_req),
+                    )
+                    .await;
+                    decode_handler_response(resp).await
+                }
+                Err(err) => (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("Invalid obs_crossmatch arguments: {err}") }),
+                ),
+            }
+        }
+        "survey_catalog" => {
+            let mut survey_args = args.clone();
+            if let Some(obj) = survey_args.as_object_mut() {
+                if !obj.contains_key("num_rays") && !obj.contains_key("n_rays") {
+                    obj.insert("num_rays".into(), json!(8));
+                }
+            }
+            match serde_json::from_value::<crate::routes_simulation::SurveyAbsorberCatalogRequest>(
+                survey_args,
+            ) {
+                Ok(survey_req) => {
+                    let query: crate::routes_simulation::SurveyAbsorberCatalogQuery =
+                        serde_json::from_value(json!({})).unwrap_or_else(|_| {
+                            serde_json::from_str("{}").expect("empty SurveyAbsorberCatalogQuery")
+                        });
+                    let resp = crate::routes_simulation::survey_absorber_catalog_handler(
+                        State(state.clone()),
+                        Query(query),
+                        Json(survey_req),
+                    )
+                    .await;
+                    decode_handler_response(resp).await
+                }
+                Err(err) => (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("Invalid survey_catalog arguments: {err}") }),
+                ),
+            }
+        }
+        "export_citations" => {
+            let mut cite_args = args.clone();
+            if let Some(obj) = cite_args.as_object_mut() {
+                if !obj.contains_key("format") {
+                    obj.insert("format".into(), json!("bibtex"));
+                }
+            }
+            match serde_json::from_value::<crate::project_api::ProjectExportCitationApiRequest>(
+                cite_args,
+            ) {
+                Ok(cite_req) => {
+                    let resp =
+                        crate::project_api::project_export_citation_handler(Json(cite_req)).await;
+                    decode_handler_response(resp).await
+                }
+                Err(err) => (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("Invalid export_citations arguments: {err}") }),
+                ),
+            }
+        }
+        "list_artifacts" => {
+            let filter_task = args
+                .get("task_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let artifacts: Vec<AiArtifact> = state
+                .ai_workspace
+                .inner
+                .artifacts
+                .read()
+                .map(|g| {
+                    g.iter()
+                        .filter(|a| {
+                            filter_task
+                                .as_deref()
+                                .is_none_or(|tid| a.task_id.as_deref() == Some(tid))
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let count = artifacts.len();
+            (
+                StatusCode::OK,
+                json!({ "count": count, "artifacts": artifacts }),
+            )
+        }
+        "save_artifact" => match serde_json::from_value::<CreateArtifactRequest>(args.clone()) {
+            Ok(save_req) => {
+                let target_task = save_req.task_id.or_else(|| Some(task_id.clone()));
+                match store_artifact_internal(
+                    &state,
+                    &save_req.name,
+                    &save_req.format,
+                    target_task,
+                    save_req.summary.unwrap_or_default(),
+                    save_req.content,
+                ) {
+                    Ok(art) => {
+                        let val = json!({ "artifact": art });
+                        created_artifact = Some(art);
+                        (StatusCode::CREATED, val)
+                    }
+                    Err((code, msg)) => (code, json!({ "error": msg })),
+                }
+            }
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                json!({ "error": format!("Invalid save_artifact arguments: {err}") }),
+            ),
+        },
+        _ => (
+            StatusCode::BAD_REQUEST,
+            json!({ "error": format!("Unsupported tool '{tool}'") }),
+        ),
+    };
+
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let ts_end = now_ms();
+    let ok = status.is_success();
+    let cancelled_pre_artifact = cancel_flag
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::SeqCst))
+        || state
+            .ai_workspace
+            .inner
+            .tasks
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.iter()
+                    .find(|t| t.id == task_id)
+                    .map(|t| t.status == AiTaskStatus::Cancelled)
+            })
+            .unwrap_or(false);
+
+    // Auto-register artifact for successful scientific tool calls (skip if cancelled).
+    if ok
+        && !cancelled_pre_artifact
+        && req.register_artifact
+        && created_artifact.is_none()
+        && tool != "list_artifacts"
+        && tool != "save_artifact"
+    {
+        let (art_name, art_format, art_content) = if tool == "export_citations" {
+            let fmt = result_val
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("bibtex");
+            let norm_fmt = match fmt {
+                "bibtex" | "bib" => "bibtex",
+                "markdown" | "md" => "markdown",
+                _ => "text",
+            };
+            let ext = match norm_fmt {
+                "bibtex" => "bib",
+                "markdown" => "md",
+                _ => "txt",
+            };
+            let default_name = result_val
+                .get("filename")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("citations.{ext}"));
+            let content = result_val
+                .get("content")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| serde_json::to_string_pretty(&result_val).unwrap_or_default());
+            (
+                req.artifact_name.clone().unwrap_or(default_name),
+                norm_fmt.to_string(),
+                content,
+            )
+        } else {
+            let serialized = serde_json::to_string_pretty(&result_val).unwrap_or_default();
+            let bounded = if serialized.len() > MAX_ARTIFACT_BYTES {
+                serde_json::to_string_pretty(&json!({
+                    "tool": tool,
+                    "truncated": true,
+                    "original_bytes": serialized.len(),
+                    "note": "Tool output exceeded 2 MiB artifact cap; stored compact summary."
+                }))
+                .unwrap_or_default()
+            } else {
+                serialized
+            };
+            (
+                req.artifact_name
+                    .clone()
+                    .unwrap_or_else(|| format!("{tool}_output.json")),
+                "json".to_string(),
+                bounded,
+            )
+        };
+
+        if let Ok(art) = store_artifact_internal(
+            &state,
+            &art_name,
+            &art_format,
+            Some(task_id.clone()),
+            format!("Auto-captured output from tool '{tool}' ({latency_ms} ms)"),
+            art_content,
+        ) {
+            created_artifact = Some(art);
+        }
+    }
+
+    // Finalize task trace, preserving Cancelled state if the task was cancelled mid-flight.
+    let (updated_task, was_cancelled) = {
+        let Ok(mut guard) = state.ai_workspace.inner.tasks.write() else {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Task store lock poisoned");
+        };
+        if let Some(task) = guard.iter_mut().find(|t| t.id == task_id) {
+            let cancelled_now = cancel_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::SeqCst))
+                || task.status == AiTaskStatus::Cancelled;
+            task.updated_at_ms = ts_end;
+            if cancelled_now {
+                task.status = AiTaskStatus::Cancelled;
+                task.summary = format!("Cancelled during {tool}");
+                task.tool_trace.push(ToolCallTrace {
+                    tool: tool.clone(),
+                    status: "cancelled".into(),
+                    summary: format!("Cancelled during {tool}"),
+                    timestamp_ms: ts_end,
+                });
+                (task.clone(), true)
+            } else if ok {
+                task.status = AiTaskStatus::Completed;
+                task.progress = 100;
+                task.summary = match &created_artifact {
+                    Some(art) => format!(
+                        "Completed {tool} in {latency_ms} ms (artifact {} v{})",
+                        art.name, art.version
+                    ),
+                    None => format!("Completed {tool} in {latency_ms} ms"),
+                };
+                task.tool_trace.push(ToolCallTrace {
+                    tool: tool.clone(),
+                    status: "completed".into(),
+                    summary: task.summary.clone(),
+                    timestamp_ms: ts_end,
+                });
+                (task.clone(), false)
+            } else {
+                let err_msg = result_val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Tool execution failed");
+                task.status = AiTaskStatus::Failed;
+                task.summary = format!("Failed {tool}: {err_msg}");
+                task.tool_trace.push(ToolCallTrace {
+                    tool: tool.clone(),
+                    status: "failed".into(),
+                    summary: err_msg.to_string(),
+                    timestamp_ms: ts_end,
+                });
+                (task.clone(), false)
+            }
+        } else {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Task disappeared during execution",
+            );
+        }
+    };
+
+    if was_cancelled {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "tool": tool,
+                "policy": req.policy,
+                "latency_ms": latency_ms,
+                "cancelled": true,
+                "task": updated_task,
+                "error": format!("Task '{task_id}' was cancelled during execution"),
+            })),
+        )
+            .into_response();
+    }
+
+    if !ok {
+        return (
+            status,
+            Json(json!({
+                "ok": false,
+                "tool": tool,
+                "policy": req.policy,
+                "latency_ms": latency_ms,
+                "task": updated_task,
+                "error": result_val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Tool execution failed"),
+                "result": result_val,
+            })),
+        )
+            .into_response();
+    }
+
+    Json(AiExecuteResponse {
+        ok: true,
+        tool,
+        policy: req.policy,
+        latency_ms,
+        task: updated_task,
+        artifact: created_artifact,
+        result: result_val,
+    })
+    .into_response()
+}
+
+// ============================================================================
 // Offline Unit & Integration Tests
 // ============================================================================
 
@@ -3189,5 +4194,630 @@ mod tests {
                 .is_err()
         );
         assert!(build_loopback_probe_client("cosmic-gas-studio-test").is_ok());
+    }
+
+
+    #[tokio::test]
+    async fn execute_enforces_policies_and_allowlists() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("exec-policy")));
+
+        // 1. Unknown tool -> 400 Bad Request
+        let bad_tool = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "tool": "rm_rf_everything" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_tool.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Blocked by per-request allowed_tools -> 403 Forbidden
+        let blocked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "tng_spectra_catalog",
+                            "allowed_tools": ["raycast", "voigt_fit"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+
+        // 3. Policy "ask" blocks read-only tool without confirmed: true -> 409 Conflict
+        let ask_blocked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "tng_spectra_catalog",
+                            "policy": "ask"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ask_blocked.status(), StatusCode::CONFLICT);
+        let ask_body = read_json(ask_blocked).await;
+        assert_eq!(ask_body["requires_confirmation"], true);
+
+        // 4. Policy "ask" with confirmed: true succeeds
+        let ask_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "tng_spectra_catalog",
+                            "policy": "ask",
+                            "confirmed": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ask_ok.status(), StatusCode::OK);
+
+        // 5. Policy "auto_readonly" blocks mutating save_artifact and heavy survey_catalog without confirmed
+        for gated_tool in ["save_artifact", "survey_catalog"] {
+            let gated = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/ai/execute")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "tool": gated_tool,
+                                "policy": "auto_readonly",
+                                "arguments": {}
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                gated.status(),
+                StatusCode::CONFLICT,
+                "expected {gated_tool} to require confirmation under auto_readonly"
+            );
+        }
+
+        // 6. Policy "full_auto" allows mutating save_artifact without confirmed: true
+        let full_auto_ok = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "save_artifact",
+                            "policy": "full_auto",
+                            "arguments": {
+                                "name": "policy_check.txt",
+                                "format": "text",
+                                "content": "ok"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full_auto_ok.status(), StatusCode::OK);
+        let full_body = read_json(full_auto_ok).await;
+        assert_eq!(full_body["ok"], true);
+        assert_eq!(full_body["artifact"]["name"], "policy_check.txt");
+    }
+
+    #[tokio::test]
+    async fn execute_dispatches_scientific_tools_records_traces_and_artifacts() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("exec-tools")));
+
+        // Load instant synthetic demo-cgm snapshot so raycast and survey_catalog execute against live gas cells.
+        let open_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/snapshot/open")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "path_or_preset": "demo-cgm",
+                            "num_cells": 4000
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(open_resp.status(), StatusCode::OK);
+
+        // 1. tng_spectra_catalog (auto_readonly)
+        let cat_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "tng_spectra_catalog",
+                            "policy": "auto_readonly"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cat_resp.status(), StatusCode::OK);
+        let cat_json = read_json(cat_resp).await;
+        assert_eq!(cat_json["ok"], true);
+        assert!(cat_json["result"]["simulations"].is_array());
+        assert_eq!(cat_json["task"]["status"], "completed");
+        assert!(cat_json["artifact"]["id"].is_string());
+
+        // 2. export_citations -> auto-registers BibTeX artifact
+        let cite_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "export_citations",
+                            "arguments": { "format": "bibtex" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cite_resp.status(), StatusCode::OK);
+        let cite_json = read_json(cite_resp).await;
+        assert_eq!(cite_json["ok"], true);
+        assert_eq!(cite_json["artifact"]["format"], "bibtex");
+        assert!(cite_json["result"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("@"));
+
+        // 3. obs_crossmatch against built-in COS-Halos OVI
+        let obs_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "obs_crossmatch",
+                            "arguments": {
+                                "survey_id": "cos_halos",
+                                "ion": "OVI",
+                                "sub_sample": "SF",
+                                "sim_x": [0.1, 0.25, 0.4, 0.6],
+                                "sim_y": [14.8, 14.55, 14.32, 13.95]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(obs_resp.status(), StatusCode::OK);
+        let obs_json = read_json(obs_resp).await;
+        assert_eq!(obs_json["ok"], true);
+        assert!(obs_json["result"]["ks_p"].is_number());
+
+        // 4. raycast with simplified impact_kpc arguments
+        let ray_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "raycast",
+                            "arguments": {
+                                "impact_kpc": 45.0,
+                                "ions": ["H I", "O VI"]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ray_resp.status(), StatusCode::OK);
+        let ray_json = read_json(ray_resp).await;
+        assert_eq!(ray_json["ok"], true);
+        assert!(ray_json["result"].is_object());
+
+        // 5. voigt_fit with demo preset
+        let voigt_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "voigt_fit",
+                            "arguments": {
+                                "preset": "cos_ovi",
+                                "max_iterations": 20
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(voigt_resp.status(), StatusCode::OK);
+        let voigt_json = read_json(voigt_resp).await;
+        assert_eq!(voigt_json["ok"], true);
+        assert!(voigt_json["result"]["components"].is_array());
+
+        // 6. survey_catalog with confirmed: true
+        let survey_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "survey_catalog",
+                            "confirmed": true,
+                            "arguments": {
+                                "num_rays": 4,
+                                "b_min_kpc": 15.0,
+                                "b_max_kpc": 120.0,
+                                "seed": 42
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(survey_resp.status(), StatusCode::OK);
+        let survey_json = read_json(survey_resp).await;
+        assert_eq!(survey_json["ok"], true);
+
+        // 7. list_artifacts sees all auto-registered artifacts
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "tool": "list_artifacts" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_json = read_json(list_resp).await;
+        assert!(list_json["result"]["count"].as_u64().unwrap_or(0) >= 6);
+
+        // 8. Verify tasks registry recorded all traces
+        let tasks_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/ai/tasks")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tasks_resp.status(), StatusCode::OK);
+        let tasks_json = read_json(tasks_resp).await;
+        assert!(tasks_json["tasks"].as_array().unwrap().len() >= 7);
+    }
+
+    #[tokio::test]
+    async fn execute_attaches_to_existing_task_and_rejects_unknown_task_id() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("exec-attach")));
+
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "tng_spectra_catalog",
+                            "task_title": "Multi-step CGM workflow"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let first_json = read_json(first).await;
+        let task_id = first_json["task"]["id"].as_str().unwrap().to_string();
+
+        let second = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "export_citations",
+                            "task_id": task_id,
+                            "arguments": { "format": "markdown" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        let second_json = read_json(second).await;
+        assert_eq!(second_json["task"]["id"], task_id);
+        assert!(second_json["task"]["tool_trace"].as_array().unwrap().len() >= 4);
+
+        let missing = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "list_artifacts",
+                            "task_id": "task-does-not-exist"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn tools_manifest_executable_flag_matches_allowlist() {
+        let manifest = build_tools_manifest();
+        let manifest_exec: std::collections::HashSet<&str> = manifest
+            .tools
+            .iter()
+            .filter(|t| t.executable)
+            .map(|t| t.name.as_str())
+            .collect();
+        let allowlist: std::collections::HashSet<&str> =
+            EXECUTABLE_TOOLS.iter().map(|t| t.name).collect();
+        assert_eq!(manifest_exec, allowlist);
+        for non_exec in ["tng_spectra", "field_map", "survey", "export"] {
+            let spec = manifest
+                .tools
+                .iter()
+                .find(|t| t.name == non_exec)
+                .unwrap_or_else(|| panic!("expected {non_exec} in manifest"));
+            assert!(!spec.executable, "{non_exec} must have executable == false");
+        }
+    }
+
+    #[test]
+    fn build_raycast_request_applies_inclination_and_validates_angles() {
+        // Face-on default (inclination_deg = 0): direction = [0, 0, 1]
+        let face_on = build_raycast_request(&json!({
+            "impact_kpc": 50.0,
+            "azimuth_deg": 90.0,
+            "length_kpc": 400.0
+        }))
+        .expect("face-on raycast");
+        assert!((face_on.ray.direction[0]).abs() < 1e-12);
+        assert!((face_on.ray.direction[1]).abs() < 1e-12);
+        assert!((face_on.ray.direction[2] - 1.0).abs() < 1e-12);
+        assert!((face_on.ray.origin_kpc[0]).abs() < 1e-12);
+        assert!((face_on.ray.origin_kpc[1] - 50.0).abs() < 1e-12);
+        assert!((face_on.ray.origin_kpc[2] + 200.0).abs() < 1e-12);
+
+        // Inclined sightline (inclination_deg = 60, azimuth_deg = 35, impact_kpc = 42)
+        let inclined = build_raycast_request(&json!({
+            "impact_kpc": 42.0,
+            "azimuth_deg": 35.0,
+            "inclination_deg": 60.0,
+            "length_kpc": 300.0
+        }))
+        .expect("inclined raycast");
+        let d = inclined.ray.direction;
+        let d_norm = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        assert!((d_norm - 1.0).abs() < 1e-12, "direction must be unit length");
+        assert!((d[0] - 60.0_f64.to_radians().sin()).abs() < 1e-12);
+        assert!((d[1]).abs() < 1e-12);
+        assert!((d[2] - 60.0_f64.to_radians().cos()).abs() < 1e-12);
+
+        // Midpoint along the ray must be perpendicular to direction with exact impact parameter 42 kpc
+        let mid = [
+            inclined.ray.origin_kpc[0] + 0.5 * inclined.ray.length_kpc * d[0],
+            inclined.ray.origin_kpc[1] + 0.5 * inclined.ray.length_kpc * d[1],
+            inclined.ray.origin_kpc[2] + 0.5 * inclined.ray.length_kpc * d[2],
+        ];
+        let dot = mid[0] * d[0] + mid[1] * d[1] + mid[2] * d[2];
+        assert!(dot.abs() < 1e-10, "midpoint must be perpendicular to ray direction");
+        let b = (mid[0] * mid[0] + mid[1] * mid[1] + mid[2] * mid[2]).sqrt();
+        assert!((b - 42.0).abs() < 1e-10, "impact parameter must match 42 kpc, got {b}");
+
+        // Edge-on (inclination_deg = 90): direction = [1, 0, 0]
+        let edge_on = build_raycast_request(&json!({
+            "impact_kpc": 25.0,
+            "inclination_deg": 90.0
+        }))
+        .expect("edge-on raycast");
+        assert!((edge_on.ray.direction[0] - 1.0).abs() < 1e-12);
+        assert!(edge_on.ray.direction[2].abs() < 1e-12);
+
+        // Invalid / out-of-range / non-numeric angles are rejected
+        assert!(build_raycast_request(&json!({ "impact_kpc": 20.0, "inclination_deg": -1.0 })).is_err());
+        assert!(build_raycast_request(&json!({ "impact_kpc": 20.0, "inclination_deg": 95.0 })).is_err());
+        assert!(build_raycast_request(&json!({ "impact_kpc": 20.0, "inclination_deg": "NaN" })).is_err());
+        assert!(build_raycast_request(&json!({ "impact_kpc": 20.0, "azimuth_deg": "inf" })).is_err());
+    }
+
+    #[tokio::test]
+    async fn execute_preserves_cancelled_task_state_on_attach_and_flag() {
+        let ws = AiWorkspaceState::new(temp_skills_dir("exec-cancel"));
+        let app = test_app_with_workspace(ws.clone());
+
+        // 1. Create a task and cancel it via /api/ai/tasks/{id}/cancel
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/tasks")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "title": "Cancellable workflow" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let task_id = read_json(create_resp).await["task"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let cancel_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/ai/tasks/{task_id}/cancel"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_resp.status(), StatusCode::OK);
+
+        // 2. Attempting to execute a tool attached to the cancelled task returns 409 and keeps Cancelled
+        let exec_cancelled = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "list_artifacts",
+                            "task_id": task_id
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec_cancelled.status(), StatusCode::CONFLICT);
+        let body = read_json(exec_cancelled).await;
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["cancelled"], true);
+        assert_eq!(body["task"]["status"], "cancelled");
+
+        // 3. Create a second task where only cancel_flags is flipped to true before attach
+        let create_resp2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/tasks")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "title": "Flag-cancelled workflow" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let task_id2 = read_json(create_resp2).await["task"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        if let Ok(flags) = ws.inner.cancel_flags.read() {
+            if let Some(flag) = flags.get(&task_id2) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        let exec_flagged = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "tng_spectra_catalog",
+                            "task_id": task_id2
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec_flagged.status(), StatusCode::CONFLICT);
+        let body2 = read_json(exec_flagged).await;
+        assert_eq!(body2["cancelled"], true);
+        assert_eq!(body2["task"]["status"], "cancelled");
     }
 }

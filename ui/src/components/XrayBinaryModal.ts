@@ -534,7 +534,7 @@ export class XrayBinaryModal {
             <div class="xrb-physics-box">
               <div class="xrb-physics-title">Relativistic Ray-Trace Kernel</div>
               <div class="xrb-physics-line">Exact BPT72 Kerr ISCO &amp; Novikov-Thorne diskbb</div>
-              <div class="xrb-physics-line">Liouville g<sup>3</sup> + Beloborodov light bending</div>
+              <div class="xrb-physics-line">Relativistic F<sub>E</sub> &prop; g<sup>4</sup> (I<sub>E</sub> &prop; g<sup>3</sup>) + Beloborodov light bending</div>
               <div class="xrb-physics-line">Fender+04 HID Q-loop &amp; Merloni+03 FP</div>
             </div>
           </aside>
@@ -1358,7 +1358,7 @@ export class XrayBinaryModal {
     ctx.save();
     ctx.translate(15, padT + ph / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillText('Normalized Relativistic Fe Kα Flux', 0, 0);
+    ctx.fillText('Normalized Relativistic Fe Kα Energy Flux F_E', 0, 0);
     ctx.restore();
   }
 

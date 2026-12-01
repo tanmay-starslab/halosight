@@ -1533,7 +1533,7 @@ pub fn synthesize_proto_disk(req: &ProtoDiskRequest) -> ProtoDiskResult {
     let pix_arcsec = pix_au / distance_pc;
     let sigma_beam_px = (beam_fwhm_arcsec / 2.354_820_045) / pix_arcsec.max(1e-6);
 
-    let pa_rad = (pa_deg - 90.0).to_radians();
+    let pa_rad = pa_deg.to_radians();
     let cos_pa = pa_rad.cos();
     let sin_pa = pa_rad.sin();
     let sin_i = inc_deg.to_radians().sin();
@@ -1554,9 +1554,9 @@ pub fn synthesize_proto_disk(req: &ProtoDiskRequest) -> ProtoDiskResult {
         for ix in 0..n {
             let x_east = ((ix as f64 + 0.5) / n as f64 - 0.5) * 2.0 * fov_radius_au;
 
-            // Rotate into disk major (u) & minor (v) axes
-            let u_disk = x_east * cos_pa + y_north * sin_pa;
-            let v_sky = -x_east * sin_pa + y_north * cos_pa;
+            // Rotate into disk major (u) & minor (v) axes (astronomical PA: East of North)
+            let u_disk = x_east * sin_pa + y_north * cos_pa;
+            let v_sky = -x_east * cos_pa + y_north * sin_pa;
             let v_disk = v_sky / cos_i;
             let r_au = (u_disk * u_disk + v_disk * v_disk).sqrt();
             let idx = iy * n + ix;
@@ -1973,5 +1973,143 @@ mod tests {
         }
         let bib = format_proto_disk_bibtex();
         assert!(bib.contains("@ARTICLE{Kanagawa2015") && bib.contains("@ARTICLE{Pinte2018"));
+    }
+
+    /// Compute intensity-weighted second moments (M_xx, M_yy, M_xy) in sky-plane
+    /// `(x_east, y_north)` coordinates and the resulting principal major-axis PA
+    /// measured East of North in `[0, 180)` degrees.
+    fn continuum_second_moments(res: &ProtoDiskResult) -> (f64, f64, f64, f64) {
+        let n = res.grid_size;
+        let fov = res.fov_radius_au;
+        let mut m_xx = 0.0_f64;
+        let mut m_yy = 0.0_f64;
+        let mut m_xy = 0.0_f64;
+        for iy in 0..n {
+            let y_sky = ((iy as f64 + 0.5) / n as f64 - 0.5) * 2.0 * fov;
+            let y_north = -y_sky;
+            for ix in 0..n {
+                let x_east = ((ix as f64 + 0.5) / n as f64 - 0.5) * 2.0 * fov;
+                let w = res.continuum_map_mjy_beam[iy * n + ix];
+                m_xx += w * x_east * x_east;
+                m_yy += w * y_north * y_north;
+                m_xy += w * x_east * y_north;
+            }
+        }
+        // Unit major-axis vector u = (sin PA, cos PA) maximizes u^T M u:
+        // tan(2 PA) = 2 M_xy / (M_yy - M_xx)
+        let pa_deg = (0.5 * (2.0 * m_xy).atan2(m_yy - m_xx))
+            .to_degrees()
+            .rem_euclid(180.0);
+        (m_xx, m_yy, m_xy, pa_deg)
+    }
+
+    /// Angular separation between two position angles modulo 180 degrees.
+    fn pa_diff_deg(a: f64, b: f64) -> f64 {
+        let d = (a - b).rem_euclid(180.0);
+        d.min(180.0 - d)
+    }
+
+    #[test]
+    fn test_sky_pa_projection_cardinal_and_diagonal_axes() {
+        let base_req = |pa_deg: f64| ProtoDiskRequest {
+            preset: ProtoDiskPreset::Hd163296,
+            band: AlmaBand::Band6,
+            inclination_deg: Some(60.0),
+            pa_deg: Some(pa_deg),
+            grid_size: 96,
+            n_radial: 120,
+            ..Default::default()
+        };
+
+        // 1. PA = 0 deg: major axis strictly North-South (x_east = 0)
+        let res_0 = synthesize_proto_disk(&base_req(0.0));
+        let (mxx_0, myy_0, mxy_0, pa_0) = continuum_second_moments(&res_0);
+        assert!(
+            myy_0 > 2.0 * mxx_0,
+            "At PA=0 deg, North-South moment M_yy ({myy_0:.3e}) must strongly exceed M_xx ({mxx_0:.3e})"
+        );
+        assert!(
+            mxy_0.abs() / myy_0 < 1e-12,
+            "At PA=0 deg, cross moment M_xy ({mxy_0:.3e}) must vanish"
+        );
+        assert!(
+            pa_diff_deg(pa_0, 0.0) < 1e-10,
+            "At PA=0 deg, measured PA = {pa_0:.6} deg must be 0 deg (North-South)"
+        );
+
+        // 2. PA = 45 deg (East of North): major axis strictly along x_east = +y_north (NOT 135 deg)
+        let res_45 = synthesize_proto_disk(&base_req(45.0));
+        let (mxx_45, myy_45, mxy_45, pa_45) = continuum_second_moments(&res_45);
+        assert!(
+            mxy_45 > 0.0,
+            "At PA=45 deg, M_xy ({mxy_45:.3e}) must be strictly positive (NE-SW, x_east = +y_north), not reflected to 135 deg"
+        );
+        assert!(
+            (mxx_45 - myy_45).abs() / mxx_45 < 1e-12,
+            "At PA=45 deg, M_xx ({mxx_45:.3e}) and M_yy ({myy_45:.3e}) must be equal by symmetry"
+        );
+        assert!(
+            pa_diff_deg(pa_45, 45.0) < 1e-10,
+            "At PA=45 deg, measured PA = {pa_45:.6} deg must be 45 deg (not 135 deg)"
+        );
+
+        // Directly verify bright ridge along x_east = +y_north (NE/SW) vs x_east = -y_north (NW/SE)
+        let n = res_45.grid_size;
+        let mut flux_ne_sw = 0.0_f64;
+        let mut flux_nw_se = 0.0_f64;
+        for iy in 0..n {
+            let y_north = -(((iy as f64 + 0.5) / n as f64 - 0.5) * 2.0);
+            for ix in 0..n {
+                let x_east = ((ix as f64 + 0.5) / n as f64 - 0.5) * 2.0;
+                let val = res_45.continuum_map_mjy_beam[iy * n + ix];
+                if x_east * y_north > 0.0 {
+                    flux_ne_sw += val;
+                } else {
+                    flux_nw_se += val;
+                }
+            }
+        }
+        assert!(
+            flux_ne_sw > flux_nw_se * 1.15,
+            "At PA=45 deg, NE+SW flux ({flux_ne_sw:.3}) must significantly exceed NW+SE flux ({flux_nw_se:.3})"
+        );
+
+        // 3. PA = 90 deg: major axis strictly East-West (y_north = 0)
+        let res_90 = synthesize_proto_disk(&base_req(90.0));
+        let (mxx_90, myy_90, mxy_90, pa_90) = continuum_second_moments(&res_90);
+        assert!(
+            mxx_90 > 2.0 * myy_90,
+            "At PA=90 deg, East-West moment M_xx ({mxx_90:.3e}) must strongly exceed M_yy ({myy_90:.3e})"
+        );
+        assert!(
+            mxy_90.abs() / mxx_90 < 1e-12,
+            "At PA=90 deg, cross moment M_xy ({mxy_90:.3e}) must vanish"
+        );
+        assert!(
+            pa_diff_deg(pa_90, 90.0) < 1e-10,
+            "At PA=90 deg, measured PA = {pa_90:.6} deg must be 90 deg (East-West)"
+        );
+    }
+
+    #[test]
+    fn test_sky_pa_projection_recovers_alma_preset_angles() {
+        for target_pa in [45.7, 85.8, 133.3, 138.0, 152.0] {
+            let req = ProtoDiskRequest {
+                preset: ProtoDiskPreset::Hd163296,
+                band: AlmaBand::Band6,
+                inclination_deg: Some(60.0),
+                pa_deg: Some(target_pa),
+                grid_size: 96,
+                n_radial: 120,
+                ..Default::default()
+            };
+            let res = synthesize_proto_disk(&req);
+            let (_, _, _, measured_pa) = continuum_second_moments(&res);
+            let err = pa_diff_deg(measured_pa, target_pa);
+            assert!(
+                err < 0.5,
+                "Target PA={target_pa:.1} deg rendered at {measured_pa:.2} deg (error {err:.2} deg)"
+            );
+        }
     }
 }

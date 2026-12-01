@@ -5,9 +5,11 @@ import { describe, it } from 'node:test';
 import {
   AGENT_DASHBOARD_TABPANEL_ID,
   AGENT_DASHBOARD_TABS,
+  EXECUTABLE_TOOL_PRESETS,
   TRIGGER_LABELS,
   agentDashboardTabId,
   buildAiProxyRequestPayload,
+  buildMcpBridgeConfig,
   formatByteSize,
   hasDetectedEnvKeyForProvider,
   normalizeSettingsBaseUrlForProxy,
@@ -197,5 +199,41 @@ describe('AgentDashboardModal (Orca-Style AI Science Workspace)', () => {
     assert.ok(code.includes('detectLocalAiProviders('), 'must query /api/ai/providers/detect');
     assert.ok(code.includes('name="use_server_env"'), 'must expose user-selectable use_server_env checkbox');
     assert.ok(code.includes('buildAiProxyRequestPayload('), 'sendProxyPrompt must build payload via buildAiProxyRequestPayload');
+  });
+
+  it('exposes live tool quick-runner presets, execution log, and 1-click MCP bridge config', () => {
+    assert.equal(EXECUTABLE_TOOL_PRESETS.length, 8);
+    assert.deepEqual(
+      EXECUTABLE_TOOL_PRESETS.map((p) => p.name),
+      [
+        'tng_spectra_catalog',
+        'export_citations',
+        'raycast',
+        'voigt_fit',
+        'obs_crossmatch',
+        'survey_catalog',
+        'list_artifacts',
+        'save_artifact',
+      ],
+    );
+
+    const cfg = JSON.parse(buildMcpBridgeConfig('http://127.0.0.1:8790/')) as {
+      mcpServers: {
+        'cosmic-gas-studio': {
+          command: string;
+          args: string[];
+          env: { CGS_URL: string };
+        };
+      };
+    };
+    assert.equal(cfg.mcpServers['cosmic-gas-studio'].command, 'python3');
+    assert.deepEqual(cfg.mcpServers['cosmic-gas-studio'].args, ['scripts/cgs_mcp_server.py']);
+    assert.equal(cfg.mcpServers['cosmic-gas-studio'].env.CGS_URL, 'http://127.0.0.1:8790');
+
+    const code = readSrc('components/AgentDashboardModal.ts');
+    assert.ok(code.includes("'/api/ai/execute'"), 'must dispatch quick-runner to POST /api/ai/execute');
+    assert.ok(code.includes('data-tool-runner'), 'must render Run Tool / Skill quick-runner card');
+    assert.ok(code.includes('data-exec-log'), 'must render live execution log');
+    assert.ok(code.includes('data-copy-mcp-config'), 'must expose 1-click Copy MCP Config button');
   });
 });

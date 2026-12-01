@@ -1287,7 +1287,7 @@ export class ProtoDiskModal {
     ctx.clip();
 
     const fovAu = d.fov_radius_au;
-    const paRad = ((d.pa_deg - 90) * Math.PI) / 180;
+    const paRad = (d.pa_deg * Math.PI) / 180;
     const cosPa = Math.cos(paRad);
     const sinPa = Math.sin(paRad);
     const cosI = Math.max(0.2, Math.cos((d.inclination_deg * Math.PI) / 180));
@@ -1295,8 +1295,8 @@ export class ProtoDiskModal {
     const diskToPixel = (rAu: number, phiRad: number): [number, number] => {
       const u = rAu * Math.cos(phiRad);
       const vSky = rAu * Math.sin(phiRad) * cosI;
-      const xEast = u * cosPa - vSky * sinPa;
-      const yNorth = u * sinPa + vSky * cosPa;
+      const xEast = u * sinPa - vSky * cosPa;
+      const yNorth = u * cosPa + vSky * sinPa;
       const px = x0 + (0.5 + xEast / (2 * fovAu)) * boxSize;
       const py = y0 + (0.5 - yNorth / (2 * fovAu)) * boxSize;
       return [px, py];

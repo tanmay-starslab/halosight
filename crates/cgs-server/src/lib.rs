@@ -58,6 +58,7 @@ pub mod stellar_wind_api;
 pub mod substructure_api;
 pub mod svo_api;
 pub mod tap_archive_api;
+pub mod terminal_api;
 pub mod timeseries_api;
 pub mod tng_api;
 pub mod tng_spectra;
@@ -291,6 +292,7 @@ pub struct AppState {
     pub tng_archive_downloads: tng_spectra::TngArchiveDownloadStore,
     pub remote_ssh: remote_ssh::RemoteSshManager,
     pub notebook: jupyter_bridge::NotebookBridgeState,
+    pub terminal: terminal_api::TerminalState,
     /// When set (`CGS_AUTH_TOKEN`, used by remote workers), every API/WS/portal route requires it.
     pub auth_token: Option<String>,
     pub ui_dir: PathBuf,
@@ -355,6 +357,7 @@ impl AppState {
             remote_ssh,
             notebook: jupyter_bridge::NotebookBridgeState::new()
                 .with_token_protected(auth_token.is_some()),
+            terminal: terminal_api::TerminalState::new(),
             auth_token,
             ui_dir: ui_dir.into(),
             portals_dir: PathBuf::from("portals"),
@@ -442,6 +445,12 @@ impl AppState {
     /// Override the Remote SSH & HPC Cluster manager (useful for deterministic mock-runner tests).
     pub fn with_remote_ssh_manager(mut self, manager: remote_ssh::RemoteSshManager) -> Self {
         self.remote_ssh = manager;
+        self
+    }
+
+    /// Override the opt-in Local Terminal execution flag (useful for deterministic security tests).
+    pub fn with_terminal_enabled(mut self, enabled: bool) -> Self {
+        self.terminal = self.terminal.with_enabled_override(enabled);
         self
     }
 
@@ -827,6 +836,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/ai/oauth/openrouter/exchange",
             post(ai_workspace::openrouter_pkce_exchange_handler),
         )
+        .route("/api/ai/execute", post(ai_workspace::execute_post_handler))
         .route("/api/check-update", get(routes_system::check_update_handler))
         .route("/api/telemetry", get(routes_system::telemetry_handler))
         .route("/api/perf/telemetry", get(perf_api::perf_telemetry_handler))
@@ -995,6 +1005,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/notebook/snippets",
             get(jupyter_bridge::notebook_snippets_handler),
+        )
+        // Opt-In Local Terminal & CLI Workbench
+        .route(
+            "/api/terminal/status",
+            get(terminal_api::terminal_status_handler),
+        )
+        .route(
+            "/api/terminal/exec",
+            post(terminal_api::terminal_exec_handler),
         )
         // Hugging Face Disk-Cached Proxy, Hosted Sightlines, Portals & WebSockets
         .route("/api/hf-cache", get(routes_hosted::hf_cache_query_handler))

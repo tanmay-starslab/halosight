@@ -936,6 +936,7 @@ function bootstrap(): void {
   let openUniversalImporter = (_demoId?: string): void => {};
   let openAdaptiveLod = (): void => {};
   let toggleNotebookConsole = (_snippetId?: string): void => {};
+  let toggleTerminalDrawer = (): void => {};
   let openLyaMcrt = (): void => {};
   let openPerfProfiler = (): void => {};
   let openArchiveCollector = (): void => {};
@@ -3252,6 +3253,17 @@ function bootstrap(): void {
     lazyModalBase,
   );
 
+  const terminalDrawer = createLazyModal(
+    'terminalDrawer',
+    () => import('./components/TerminalDrawer'),
+    (m) =>
+      new m.TerminalDrawer({
+        apiBase: API_BASE,
+        onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
+
   // Register eager studio modals, drawers, and overlays with centralized ModalManager.
   // All code-split Science Lab modals are already registered synchronously via `createLazyModal(...)`.
   modalManager.register({
@@ -3624,6 +3636,16 @@ function bootstrap(): void {
     void notebookConsoleDrawer.openWith((inst) => {
       inst.open(snippetId);
       header.setNotebookConsoleOpen(true);
+    });
+  };
+
+  toggleTerminalDrawer = () => {
+    if (terminalDrawer.isOpen()) {
+      modalManager.close('terminalDrawer');
+      return;
+    }
+    void terminalDrawer.openWith((inst) => {
+      inst.open();
     });
   };
 
@@ -4215,6 +4237,7 @@ function bootstrap(): void {
       onOpenAgentDashboard: () => {
         void agentDashboardModal.open();
       },
+      onToggleLocalTerminal: () => toggleTerminalDrawer(),
       onOpenExplainer: () => openSpectrumExplainer(),
       onOpenScalingExplorer: () => openScalingExplorer(),
       onOpenDiskIsm: () => openDiskIsmLab(),
@@ -4401,6 +4424,7 @@ function bootstrap(): void {
     onOpenAgentDashboard: () => {
       void agentDashboardModal.open();
     },
+    onToggleLocalTerminal: () => toggleTerminalDrawer(),
   });
 
   modalManager.register({
@@ -5031,10 +5055,7 @@ function bootstrap(): void {
       return;
     }
 
-    if (
-      ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && lowerKey === 'j') ||
-      (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && (e.key === '`' || e.code === 'Backquote'))
-    ) {
+    if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && lowerKey === 'j') {
       e.preventDefault();
       toggleNotebookConsole();
       return;
@@ -5064,6 +5085,18 @@ function bootstrap(): void {
     if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && lowerKey === 'o') {
       e.preventDefault();
       modalManager.open('hdf5', () => store.patch({ hdf5ModalOpen: true }));
+      return;
+    }
+
+    if (
+      e.ctrlKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      !e.altKey &&
+      (e.key === '`' || e.code === 'Backquote')
+    ) {
+      e.preventDefault();
+      toggleTerminalDrawer();
       return;
     }
 
