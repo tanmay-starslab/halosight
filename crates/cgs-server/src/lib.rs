@@ -19,6 +19,7 @@ pub mod cosmo_evo_api;
 pub mod cosmic_rays_api;
 pub mod dm_halos_api;
 pub mod dust_pol_api;
+pub mod emcee_dynesty_api;
 pub mod exoplanet_api;
 pub mod fits_export_api;
 pub mod frb_api;
@@ -1253,6 +1254,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         // XSPEC / Sherpa X-Ray Spectral Fitting Studio (Dual-Engine)
         .route("/api/toolkits/xspec/run", post(xspec_toolkit_run_handler))
         .route("/api/toolkits/xspec/status", get(xspec_toolkit_status_handler))
+        // emcee / dynesty Bayesian MCMC & Nested Sampling Studio (Dual-Engine)
+        .route(
+            "/api/toolkits/emcee-dynesty/run",
+            post(emcee_dynesty_api::emcee_dynesty_run_handler),
+        )
+        .route(
+            "/api/toolkits/emcee-dynesty/status",
+            get(emcee_dynesty_api::emcee_dynesty_status_handler),
+        )
         .route("/api/camels/analyze", post(camels_api::camels_analyze_handler))
         .route("/api/camels/export", post(camels_api::camels_export_handler));
 

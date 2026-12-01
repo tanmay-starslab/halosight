@@ -1,0 +1,1180 @@
+import { API_BASE } from '../api/client';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { escapeHtml } from '../utils/mathFormat';
+import { iconSvg } from './IconSprite';
+
+export type EmceeDynestyPresetId =
+  | 'exoplanet_rv'
+  | 'galaxy_rotation'
+  | 'schechter_lf'
+  | 'powerlaw_sed';
+
+export type EmceeDynestyTabId = 'corner' | 'fit' | 'diagnostics' | 'export';
+
+interface DataPoint {
+  x: number;
+  y_obs: number;
+  y_err: number;
+  y_true: number;
+}
+
+interface PredictivePoint {
+  x: number;
+  y_median: number;
+  y_lo68: number;
+  y_hi68: number;
+  y_lo95: number;
+  y_hi95: number;
+  y_null: number;
+}
+
+interface ParameterPosterior {
+  name: string;
+  symbol: string;
+  unit: string;
+  prior_min: number;
+  prior_max: number;
+  truth: number;
+  mcmc_median: number;
+  mcmc_err_minus: number;
+  mcmc_err_plus: number;
+  mcmc_map: number;
+  nested_median: number;
+  nested_err_minus: number;
+  nested_err_plus: number;
+  r_hat: number;
+  tau_int: number;
+  ess: number;
+  hist_centers: number[];
+  mcmc_density: number[];
+  nested_density: number[];
+}
+
+interface CornerPair2D {
+  param_x: number;
+  param_y: number;
+  x_centers: number[];
+  y_centers: number[];
+  density: number[];
+  grid_size: number;
+  level_68: number;
+  level_95: number;
+  correlation: number;
+}
+
+interface TraceSeries {
+  steps: number[];
+  walkers: number[][][];
+  burn_in_step: number;
+}
+
+interface NestedTracePoint {
+  neg_ln_x: number;
+  log_l: number;
+  log_z: number;
+  weight: number;
+}
+
+interface InferenceSummary {
+  mcmc_acceptance_fraction: number;
+  mcmc_max_r_hat: number;
+  mcmc_mean_tau_int: number;
+  mcmc_min_ess: number;
+  mcmc_total_samples: number;
+  mcmc_converged: boolean;
+  nested_log_z: number;
+  nested_log_z_err: number;
+  nested_information_h: number;
+  nested_iterations: number;
+  nested_ess: number;
+  null_log_z: number;
+  delta_log_z: number;
+  bayes_factor_interpretation: string;
+  reduced_chi2: number;
+  bic_model: number;
+  bic_null: number;
+  delta_bic: number;
+}
+
+interface EmceeDynestyResponse {
+  preset_id: EmceeDynestyPresetId;
+  preset_label: string;
+  model: EmceeDynestyPresetId;
+  x_label: string;
+  y_label: string;
+  null_model_label: string;
+  n_walkers: number;
+  n_steps: number;
+  n_live: number;
+  dynamic_nested: boolean;
+  summary: InferenceSummary;
+  parameters: ParameterPosterior[];
+  corner_pairs: CornerPair2D[];
+  data: DataPoint[];
+  predictive: PredictivePoint[];
+  trace: TraceSeries;
+  nested_trace: NestedTracePoint[];
+  python_script: string;
+  bibtex: string;
+}
+
+interface EmceeDynestyBridgeStatus {
+  toolkit: string;
+  native_engine: string;
+  native_available: boolean;
+  external_engine: string;
+  emcee_available: boolean;
+  dynesty_available: boolean;
+  external_available: boolean;
+  emcee_version: string | null;
+  dynesty_version: string | null;
+  export_format: string;
+  mode: string;
+  message: string;
+}
+
+export interface EmceeDynestyParams {
+  preset: EmceeDynestyPresetId | null;
+  model: EmceeDynestyPresetId;
+  nWalkers: number;
+  nSteps: number;
+  burnInFrac: number;
+  stretchA: number;
+  nLive: number;
+  dlogzTol: number;
+  dynamicNested: boolean;
+  noiseScale: number;
+  nData: number;
+  seed: number;
+}
+
+export interface EmceeDynestyToolkitModalOptions {
+  onNotify?: (message: string, sub?: string) => void;
+  onClose?: () => void;
+}
+
+export interface EmceeDynestyOpenOptions {
+  presetId?: string | null;
+  preset?: string | null;
+  popout?: boolean;
+}
+
+export const PRESET_DEFAULTS: Record<EmceeDynestyPresetId, EmceeDynestyParams> = {
+  exoplanet_rv: {
+    preset: 'exoplanet_rv',
+    model: 'exoplanet_rv',
+    nWalkers: 24,
+    nSteps: 360,
+    burnInFrac: 0.3,
+    stretchA: 2.0,
+    nLive: 60,
+    dlogzTol: 0.1,
+    dynamicNested: true,
+    noiseScale: 1.0,
+    nData: 24,
+    seed: 42,
+  },
+  galaxy_rotation: {
+    preset: 'galaxy_rotation',
+    model: 'galaxy_rotation',
+    nWalkers: 24,
+    nSteps: 360,
+    burnInFrac: 0.3,
+    stretchA: 2.0,
+    nLive: 60,
+    dlogzTol: 0.1,
+    dynamicNested: true,
+    noiseScale: 1.0,
+    nData: 22,
+    seed: 108,
+  },
+  schechter_lf: {
+    preset: 'schechter_lf',
+    model: 'schechter_lf',
+    nWalkers: 24,
+    nSteps: 360,
+    burnInFrac: 0.3,
+    stretchA: 2.0,
+    nLive: 60,
+    dlogzTol: 0.1,
+    dynamicNested: true,
+    noiseScale: 1.0,
+    nData: 20,
+    seed: 256,
+  },
+  powerlaw_sed: {
+    preset: 'powerlaw_sed',
+    model: 'powerlaw_sed',
+    nWalkers: 24,
+    nSteps: 360,
+    burnInFrac: 0.3,
+    stretchA: 2.0,
+    nLive: 60,
+    dlogzTol: 0.1,
+    dynamicNested: true,
+    noiseScale: 1.0,
+    nData: 24,
+    seed: 512,
+  },
+};
+
+export function normalizePresetId(raw: string | null | undefined): EmceeDynestyPresetId | null {
+  if (!raw) return null;
+  const key = raw.trim().toLowerCase().replace(/-/g, '_');
+  if (key === 'exoplanet_rv' || key === 'rv' || key === 'kepler') return 'exoplanet_rv';
+  if (key === 'galaxy_rotation' || key === 'rotation_curve' || key === 'nfw_rotation') {
+    return 'galaxy_rotation';
+  }
+  if (key === 'schechter_lf' || key === 'schechter') return 'schechter_lf';
+  if (key === 'powerlaw_sed' || key === 'sed' || key === 'power_law_sed') return 'powerlaw_sed';
+  return null;
+}
+
+export function fmtFinite(val: number, digits = 2, fallback = '--'): string {
+  if (!Number.isFinite(val)) return fallback;
+  return val.toFixed(digits);
+}
+
+export function fmtSigned(val: number, digits = 2, fallback = '--'): string {
+  if (!Number.isFinite(val)) return fallback;
+  return `${val >= 0 ? '+' : ''}${val.toFixed(digits)}`;
+}
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+export class EmceeDynestyToolkitModal {
+  public readonly el: HTMLDivElement;
+  private readonly opts: EmceeDynestyToolkitModalOptions;
+  private dialog: HTMLDivElement | null = null;
+  private previouslyFocused: HTMLElement | null = null;
+  private isOpen = false;
+  private activeTab: EmceeDynestyTabId = 'corner';
+  private params: EmceeDynestyParams = { ...PRESET_DEFAULTS.exoplanet_rv };
+  private lastResponse: EmceeDynestyResponse | null = null;
+  private runAbort: AbortController | null = null;
+  private statusAbort: AbortController | null = null;
+  private runGeneration = 0;
+  private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
+  private resizeHandler: (() => void) | null = null;
+  private unbindTablist: (() => void) | null = null;
+
+  constructor(opts: EmceeDynestyToolkitModalOptions = {}) {
+    this.opts = opts;
+    this.el = document.createElement('div');
+    this.el.className = 'modal-overlay emcee-dynesty-overlay';
+    this.el.setAttribute('aria-hidden', 'true');
+  }
+
+  public open(openOpts?: EmceeDynestyOpenOptions): void {
+    const requestedPreset = normalizePresetId(openOpts?.presetId ?? openOpts?.preset ?? null);
+    if (requestedPreset) {
+      this.params = { ...PRESET_DEFAULTS[requestedPreset] };
+    }
+
+    if (!this.dialog) {
+      this.mount();
+    }
+    if (!this.dialog) return;
+
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    this.isOpen = true;
+    this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+    this.syncControlsFromParams();
+    this.updateTabUi();
+
+    const firstFocusable = this.dialog.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+    (firstFocusable ?? this.dialog).focus();
+
+    void this.fetchStatus();
+    void this.runInference();
+  }
+
+  public close(): void {
+    if (!this.isOpen) return;
+    this.isOpen = false;
+    this.cancelPendingWork();
+    this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
+    this.opts.onClose?.();
+  }
+
+  public destroy(): void {
+    this.cancelPendingWork();
+    if (this.unbindTablist) {
+      this.unbindTablist();
+      this.unbindTablist = null;
+    }
+    if (this.keydownHandler) {
+      document.removeEventListener('keydown', this.keydownHandler);
+      this.keydownHandler = null;
+    }
+    if (this.resizeHandler) {
+      window.removeEventListener('resize', this.resizeHandler);
+      this.resizeHandler = null;
+    }
+    this.el.remove();
+    this.dialog = null;
+    this.isOpen = false;
+  }
+
+  private cancelPendingWork(): void {
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    this.runAbort?.abort();
+    this.runAbort = null;
+    this.statusAbort?.abort();
+    this.statusAbort = null;
+  }
+
+  private mount(): void {
+    const dialog = document.createElement('div');
+    dialog.className = 'modal-dialog emcee-dynesty-dialog';
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-label', 'emcee / dynesty Bayesian MCMC and Nested Sampling Studio');
+    dialog.tabIndex = -1;
+
+    dialog.innerHTML = `
+      <div class="modal-header emcee-dynesty-header">
+        <div class="modal-title-group">
+          <span class="modal-icon">${iconSvg('scatter', 18)}</span>
+          <div>
+            <h2>emcee / dynesty Bayesian Studio</h2>
+            <p class="modal-subtitle">Affine-invariant ensemble MCMC and dynamic nested sampling evidence</p>
+          </div>
+        </div>
+        <div class="emcee-dynesty-header-actions">
+          <span class="toolkit-status-pill" data-role="bridge-pill">Native Rust Ready</span>
+          <button type="button" class="btn-icon" data-action="close" aria-label="Close Bayesian Studio">&times;</button>
+        </div>
+      </div>
+
+      <div class="emcee-dynesty-body">
+        <aside class="emcee-dynesty-sidebar" aria-label="Sampler and Model Controls">
+          <div class="control-section">
+            <label class="control-label" for="ed-preset-select">Astrophysics Model</label>
+            <select id="ed-preset-select" class="control-select" data-control="preset">
+              <option value="exoplanet_rv">Exoplanet Radial Velocity (Keplerian)</option>
+              <option value="galaxy_rotation">Galaxy Rotation Curve (NFW + Disk)</option>
+              <option value="schechter_lf">Schechter Luminosity Function</option>
+              <option value="powerlaw_sed">Power-Law + Modified Blackbody SED</option>
+            </select>
+          </div>
+
+          <div class="control-section">
+            <div class="control-section-title">emcee Ensemble MCMC</div>
+            <label class="slider-row">
+              <span>Walkers <strong data-val="nWalkers">24</strong></span>
+              <input type="range" min="12" max="48" step="2" value="24" data-param="nWalkers" />
+            </label>
+            <label class="slider-row">
+              <span>Steps <strong data-val="nSteps">360</strong></span>
+              <input type="range" min="120" max="800" step="40" value="360" data-param="nSteps" />
+            </label>
+            <label class="slider-row">
+              <span>Burn-in Fraction <strong data-val="burnInFrac">0.30</strong></span>
+              <input type="range" min="0.10" max="0.55" step="0.05" value="0.30" data-param="burnInFrac" />
+            </label>
+            <label class="slider-row">
+              <span>Stretch Scale a <strong data-val="stretchA">2.00</strong></span>
+              <input type="range" min="1.30" max="3.50" step="0.10" value="2.00" data-param="stretchA" />
+            </label>
+          </div>
+
+          <div class="control-section">
+            <div class="control-section-title">dynesty Nested Sampling</div>
+            <label class="slider-row">
+              <span>Live Points <strong data-val="nLive">60</strong></span>
+              <input type="range" min="24" max="140" step="4" value="60" data-param="nLive" />
+            </label>
+            <label class="slider-row">
+              <span>dln(Z) Tolerance <strong data-val="dlogzTol">0.10</strong></span>
+              <input type="range" min="0.02" max="0.50" step="0.02" value="0.10" data-param="dlogzTol" />
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" checked data-param="dynamicNested" />
+              <span>Dynamic Nested Refinement</span>
+            </label>
+          </div>
+
+          <div class="control-section">
+            <div class="control-section-title">Mock Observations</div>
+            <label class="slider-row">
+              <span>Noise Scale <strong data-val="noiseScale">1.00</strong></span>
+              <input type="range" min="0.40" max="2.20" step="0.10" value="1.00" data-param="noiseScale" />
+            </label>
+            <label class="slider-row">
+              <span>Data Points <strong data-val="nData">24</strong></span>
+              <input type="range" min="12" max="48" step="2" value="24" data-param="nData" />
+            </label>
+          </div>
+
+          <div class="control-actions">
+            <button type="button" class="btn-primary" data-action="run">Run Inference</button>
+            <button type="button" class="btn-secondary" data-action="reseed">New Seed</button>
+          </div>
+        </aside>
+
+        <section class="emcee-dynesty-main">
+          <div class="kpi-strip" data-role="kpi-strip" aria-live="polite">
+            <div class="kpi-card">
+              <span class="kpi-label">Evidence ln(Z)</span>
+              <strong class="kpi-value" data-kpi="logZ">--</strong>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Bayes Factor Delta ln(Z)</span>
+              <strong class="kpi-value" data-kpi="deltaLogZ">--</strong>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Max R-hat</span>
+              <strong class="kpi-value" data-kpi="rHat">--</strong>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Mean tau_int</span>
+              <strong class="kpi-value" data-kpi="tauInt">--</strong>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Acceptance</span>
+              <strong class="kpi-value" data-kpi="acceptance">--</strong>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Reduced chi2</span>
+              <strong class="kpi-value" data-kpi="chi2">--</strong>
+            </div>
+          </div>
+
+          <div class="tablist-bar" role="tablist" aria-label="Bayesian Studio Views" data-role="tablist">
+            <button type="button" role="tab" id="ed-tab-corner" aria-selected="true" aria-controls="ed-panel-corner" data-tab="corner" tabindex="0">Corner Posteriors</button>
+            <button type="button" role="tab" id="ed-tab-fit" aria-selected="false" aria-controls="ed-panel-fit" data-tab="fit" tabindex="-1">Model Fit</button>
+            <button type="button" role="tab" id="ed-tab-diagnostics" aria-selected="false" aria-controls="ed-panel-diagnostics" data-tab="diagnostics" tabindex="-1">Chains & Evidence</button>
+            <button type="button" role="tab" id="ed-tab-export" aria-selected="false" aria-controls="ed-panel-export" data-tab="export" tabindex="-1">Python & BibTeX</button>
+          </div>
+
+          <div class="emcee-dynesty-panels">
+            <div id="ed-panel-corner" role="tabpanel" aria-labelledby="ed-tab-corner" data-panel="corner">
+              <canvas class="studio-canvas" data-canvas="corner" width="680" height="440"></canvas>
+              <div class="param-table-wrap" data-role="param-table"></div>
+            </div>
+            <div id="ed-panel-fit" role="tabpanel" aria-labelledby="ed-tab-fit" data-panel="fit" hidden>
+              <canvas class="studio-canvas" data-canvas="fit" width="680" height="440"></canvas>
+              <div class="evidence-banner" data-role="evidence-banner"></div>
+            </div>
+            <div id="ed-panel-diagnostics" role="tabpanel" aria-labelledby="ed-tab-diagnostics" data-panel="diagnostics" hidden>
+              <canvas class="studio-canvas" data-canvas="diagnostics" width="680" height="440"></canvas>
+            </div>
+            <div id="ed-panel-export" role="tabpanel" aria-labelledby="ed-tab-export" data-panel="export" hidden>
+              <div class="export-toolbar">
+                <button type="button" class="btn-secondary" data-action="copy-script">Copy run_emcee_dynesty.py</button>
+                <button type="button" class="btn-secondary" data-action="download-script">Download Script</button>
+                <button type="button" class="btn-secondary" data-action="copy-bibtex">Copy BibTeX</button>
+              </div>
+              <pre class="code-preview" data-role="script-preview"></pre>
+              <pre class="code-preview" data-role="bibtex-preview"></pre>
+            </div>
+          </div>
+        </section>
+      </div>
+    `;
+
+    this.el.appendChild(dialog);
+    if (!this.el.isConnected) {
+      document.body.appendChild(this.el);
+    }
+    this.dialog = dialog;
+
+    this.bindEvents();
+  }
+
+  private bindEvents(): void {
+    if (!this.dialog) return;
+
+    this.el.addEventListener('click', (e) => {
+      if (e.target === this.el) {
+        this.close();
+      }
+    });
+
+    this.dialog.querySelector('[data-action="close"]')?.addEventListener('click', () => {
+      this.close();
+    });
+
+    this.dialog.querySelector('[data-action="run"]')?.addEventListener('click', () => {
+      void this.runInference();
+    });
+
+    this.dialog.querySelector('[data-action="reseed"]')?.addEventListener('click', () => {
+      this.params.preset = null;
+      this.params.seed = (this.params.seed + 7919) % 100000;
+      void this.runInference();
+    });
+
+    const presetSelect = this.dialog.querySelector<HTMLSelectElement>('[data-control="preset"]');
+    presetSelect?.addEventListener('change', () => {
+      const next = normalizePresetId(presetSelect.value) ?? 'exoplanet_rv';
+      this.params = { ...PRESET_DEFAULTS[next] };
+      this.syncControlsFromParams();
+      void this.runInference();
+    });
+
+    const inputs = this.dialog.querySelectorAll<HTMLInputElement>('[data-param]');
+    inputs.forEach((input) => {
+      input.addEventListener('input', () => {
+        const key = input.dataset.param as keyof EmceeDynestyParams | undefined;
+        if (!key) return;
+        // Manual edit clears preset to null so backend preserves explicit slider values
+        this.params.preset = null;
+        if (input.type === 'checkbox') {
+          (this.params as unknown as Record<string, unknown>)[key] = input.checked;
+        } else {
+          const val = Number(input.value);
+          if (Number.isFinite(val)) {
+            (this.params as unknown as Record<string, unknown>)[key] = val;
+          }
+        }
+        this.updateValueBadges();
+        this.scheduleDebouncedRun();
+      });
+    });
+
+    const tablist = this.dialog.querySelector<HTMLElement>('[data-role="tablist"]');
+    const tabs = Array.from(this.dialog.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    if (tablist && tabs.length > 0) {
+      this.unbindTablist = bindRovingTablist(tablist, '[role="tab"]');
+      tabs.forEach((tab) => {
+        tab.addEventListener('click', () => {
+          const id = tab.dataset.tab as EmceeDynestyTabId | undefined;
+          if (!id) return;
+          this.activeTab = id;
+          this.updateTabUi();
+          this.renderActiveCanvas();
+        });
+      });
+    }
+
+    this.dialog.querySelector('[data-action="copy-script"]')?.addEventListener('click', () => {
+      if (!this.lastResponse) return;
+      void navigator.clipboard?.writeText(this.lastResponse.python_script);
+      this.opts.onNotify?.('Copied run_emcee_dynesty.py', 'Ready for local Python emcee/dynesty');
+    });
+
+    this.dialog.querySelector('[data-action="download-script"]')?.addEventListener('click', () => {
+      if (!this.lastResponse) return;
+      const blob = new Blob([this.lastResponse.python_script], { type: 'text/x-python' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'run_emcee_dynesty.py';
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    this.dialog.querySelector('[data-action="copy-bibtex"]')?.addEventListener('click', () => {
+      if (!this.lastResponse) return;
+      void navigator.clipboard?.writeText(this.lastResponse.bibtex);
+      this.opts.onNotify?.('Copied BibTeX citations', 'Foreman-Mackey+13 & Speagle 2020');
+    });
+
+    this.keydownHandler = (e: KeyboardEvent) => {
+      if (!this.isOpen || !this.dialog) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        this.close();
+        return;
+      }
+      if (e.key === 'Tab') {
+        const focusables = Array.from(
+          this.dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        ).filter((el) => el.offsetParent !== null);
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    document.addEventListener('keydown', this.keydownHandler);
+
+    this.resizeHandler = () => {
+      if (this.isOpen && this.lastResponse) {
+        this.renderActiveCanvas();
+      }
+    };
+    window.addEventListener('resize', this.resizeHandler);
+  }
+
+  private syncControlsFromParams(): void {
+    if (!this.dialog) return;
+    const presetSelect = this.dialog.querySelector<HTMLSelectElement>('[data-control="preset"]');
+    if (presetSelect) {
+      presetSelect.value = this.params.model;
+    }
+    const setInput = (key: string, val: number | boolean) => {
+      const el = this.dialog?.querySelector<HTMLInputElement>(`[data-param="${key}"]`);
+      if (!el) return;
+      if (typeof val === 'boolean') {
+        el.checked = val;
+      } else {
+        el.value = String(val);
+      }
+    };
+    setInput('nWalkers', this.params.nWalkers);
+    setInput('nSteps', this.params.nSteps);
+    setInput('burnInFrac', this.params.burnInFrac);
+    setInput('stretchA', this.params.stretchA);
+    setInput('nLive', this.params.nLive);
+    setInput('dlogzTol', this.params.dlogzTol);
+    setInput('dynamicNested', this.params.dynamicNested);
+    setInput('noiseScale', this.params.noiseScale);
+    setInput('nData', this.params.nData);
+    this.updateValueBadges();
+  }
+
+  private updateValueBadges(): void {
+    if (!this.dialog) return;
+    const setBadge = (key: string, text: string) => {
+      const el = this.dialog?.querySelector<HTMLElement>(`[data-val="${key}"]`);
+      if (el) el.textContent = text;
+    };
+    setBadge('nWalkers', String(this.params.nWalkers));
+    setBadge('nSteps', String(this.params.nSteps));
+    setBadge('burnInFrac', fmtFinite(this.params.burnInFrac, 2));
+    setBadge('stretchA', fmtFinite(this.params.stretchA, 2));
+    setBadge('nLive', String(this.params.nLive));
+    setBadge('dlogzTol', fmtFinite(this.params.dlogzTol, 2));
+    setBadge('noiseScale', fmtFinite(this.params.noiseScale, 2));
+    setBadge('nData', String(this.params.nData));
+  }
+
+  private updateTabUi(): void {
+    if (!this.dialog) return;
+    const tabs = Array.from(this.dialog.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    syncRovingTablistState(tabs, (tab) => tab.dataset.tab === this.activeTab);
+
+    const panels = this.dialog.querySelectorAll<HTMLElement>('[data-panel]');
+    panels.forEach((panel) => {
+      panel.hidden = panel.dataset.panel !== this.activeTab;
+    });
+  }
+
+  private scheduleDebouncedRun(): void {
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer);
+    }
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = null;
+      void this.runInference();
+    }, 180);
+  }
+
+  private async fetchStatus(): Promise<void> {
+    this.statusAbort?.abort();
+    const controller = new AbortController();
+    this.statusAbort = controller;
+    try {
+      const res = await fetch(`${API_BASE}/api/toolkits/emcee-dynesty/status`, {
+        signal: controller.signal,
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as EmceeDynestyBridgeStatus;
+      const pill = this.dialog?.querySelector<HTMLElement>('[data-role="bridge-pill"]');
+      if (pill) {
+        if (data.emcee_available && data.dynesty_available) {
+          pill.textContent = `Dual Engine (emcee ${data.emcee_version ?? ''} + dynesty ${data.dynesty_version ?? ''})`.trim();
+        } else if (data.emcee_available) {
+          pill.textContent = `Native Rust + emcee ${data.emcee_version ?? ''}`.trim();
+        } else if (data.dynesty_available) {
+          pill.textContent = `Native Rust + dynesty ${data.dynesty_version ?? ''}`.trim();
+        } else {
+          pill.textContent = 'Native Rust Dual-Engine';
+        }
+        pill.title = data.message;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+    }
+  }
+
+  private async runInference(): Promise<void> {
+    this.runAbort?.abort();
+    const controller = new AbortController();
+    this.runAbort = controller;
+    const gen = ++this.runGeneration;
+
+    try {
+      const payload = {
+        preset: this.params.preset,
+        model: this.params.model,
+        n_walkers: this.params.nWalkers,
+        n_steps: this.params.nSteps,
+        burn_in_frac: this.params.burnInFrac,
+        stretch_a: this.params.stretchA,
+        n_live: this.params.nLive,
+        dlogz_tol: this.params.dlogzTol,
+        dynamic_nested: this.params.dynamicNested,
+        noise_scale: this.params.noiseScale,
+        n_data: this.params.nData,
+        seed: this.params.seed,
+      };
+      const res = await fetch(`${API_BASE}/api/toolkits/emcee-dynesty/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      if (!res.ok || gen !== this.runGeneration) return;
+      const data = (await res.json()) as EmceeDynestyResponse;
+      if (gen !== this.runGeneration) return;
+      this.lastResponse = data;
+      this.renderResults(data);
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      this.opts.onNotify?.('Bayesian inference error', 'Could not complete emcee/dynesty run');
+    }
+  }
+
+  private renderResults(resp: EmceeDynestyResponse): void {
+    if (!this.dialog) return;
+    const s = resp.summary;
+    const setKpi = (key: string, text: string) => {
+      const el = this.dialog?.querySelector<HTMLElement>(`[data-kpi="${key}"]`);
+      if (el) el.textContent = text;
+    };
+
+    setKpi('logZ', `${fmtFinite(s.nested_log_z, 2)} +/- ${fmtFinite(s.nested_log_z_err, 2)}`);
+    setKpi('deltaLogZ', `${fmtSigned(s.delta_log_z, 2)}`);
+    setKpi('rHat', fmtFinite(s.mcmc_max_r_hat, 3));
+    setKpi('tauInt', fmtFinite(s.mcmc_mean_tau_int, 1));
+    setKpi('acceptance', `${fmtFinite(s.mcmc_acceptance_fraction * 100, 1)}%`);
+    setKpi('chi2', fmtFinite(s.reduced_chi2, 2));
+
+    const tableWrap = this.dialog.querySelector<HTMLElement>('[data-role="param-table"]');
+    if (tableWrap) {
+      const rows = resp.parameters
+        .map(
+          (p) => `
+          <tr>
+            <td>${escapeHtml(p.symbol)}${p.unit ? ` (${escapeHtml(p.unit)})` : ''}</td>
+            <td>${fmtFinite(p.truth, 3)}</td>
+            <td>${fmtFinite(p.mcmc_median, 3)} (+${fmtFinite(p.mcmc_err_plus, 3)} / -${fmtFinite(p.mcmc_err_minus, 3)})</td>
+            <td>${fmtFinite(p.nested_median, 3)} (+${fmtFinite(p.nested_err_plus, 3)} / -${fmtFinite(p.nested_err_minus, 3)})</td>
+            <td>${fmtFinite(p.r_hat, 3)}</td>
+            <td>${fmtFinite(p.tau_int, 1)}</td>
+            <td>${fmtFinite(p.ess, 0)}</td>
+          </tr>`,
+        )
+        .join('');
+      tableWrap.innerHTML = `
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Parameter</th>
+              <th>Truth</th>
+              <th>emcee Median</th>
+              <th>dynesty Median</th>
+              <th>R-hat</th>
+              <th>tau_int</th>
+              <th>ESS</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      `;
+    }
+
+    const banner = this.dialog.querySelector<HTMLElement>('[data-role="evidence-banner"]');
+    if (banner) {
+      banner.textContent = `Model comparison vs ${resp.null_model_label}: Delta ln(Z) = ${fmtSigned(s.delta_log_z, 2)} (${s.bayes_factor_interpretation}), Delta BIC = ${fmtSigned(s.delta_bic, 1)}, H = ${fmtFinite(s.nested_information_h, 2)} nats`;
+    }
+
+    const scriptPreview = this.dialog.querySelector<HTMLElement>('[data-role="script-preview"]');
+    if (scriptPreview) {
+      scriptPreview.textContent = resp.python_script;
+    }
+    const bibtexPreview = this.dialog.querySelector<HTMLElement>('[data-role="bibtex-preview"]');
+    if (bibtexPreview) {
+      bibtexPreview.textContent = resp.bibtex;
+    }
+
+    this.renderActiveCanvas();
+  }
+
+  private renderActiveCanvas(): void {
+    if (!this.lastResponse || !this.dialog) return;
+    if (this.activeTab === 'corner') {
+      this.drawCornerPlot(this.lastResponse);
+    } else if (this.activeTab === 'fit') {
+      this.drawModelFit(this.lastResponse);
+    } else if (this.activeTab === 'diagnostics') {
+      this.drawDiagnostics(this.lastResponse);
+    }
+  }
+
+  private drawCornerPlot(resp: EmceeDynestyResponse): void {
+    const canvas = this.dialog?.querySelector<HTMLCanvasElement>('[data-canvas="corner"]');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#0d1117';
+    ctx.fillRect(0, 0, w, h);
+
+    const n = Math.min(3, resp.parameters.length);
+    const padL = 56;
+    const padB = 34;
+    const padT = 20;
+    const padR = 16;
+    const gap = 10;
+    const cellW = (w - padL - padR - gap * (n - 1)) / n;
+    const cellH = (h - padT - padB - gap * (n - 1)) / n;
+
+    for (let row = 0; row < n; row++) {
+      for (let col = 0; col <= row; col++) {
+        const x0 = padL + col * (cellW + gap);
+        const y0 = padT + row * (cellH + gap);
+
+        ctx.fillStyle = '#141b24';
+        ctx.fillRect(x0, y0, cellW, cellH);
+        ctx.strokeStyle = '#2d3748';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x0, y0, cellW, cellH);
+
+        if (row === col) {
+          const p = resp.parameters[row];
+          const maxD = Math.max(
+            1e-9,
+            ...p.mcmc_density,
+            ...p.nested_density,
+          );
+          const bins = p.hist_centers.length;
+          const bw = cellW / Math.max(1, bins);
+
+          // emcee 1D histogram bars
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.45)';
+          for (let b = 0; b < bins; b++) {
+            const bh = (p.mcmc_density[b] / maxD) * (cellH - 12);
+            ctx.fillRect(x0 + b * bw, y0 + cellH - bh, Math.max(1, bw - 1), bh);
+          }
+
+          // dynesty 1D weighted density line
+          ctx.strokeStyle = '#f59e0b';
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          for (let b = 0; b < bins; b++) {
+            const px = x0 + (b + 0.5) * bw;
+            const py = y0 + cellH - (p.nested_density[b] / maxD) * (cellH - 12);
+            if (b === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.stroke();
+
+          // Truth vertical marker
+          const lo = p.hist_centers[0] ?? p.prior_min;
+          const hi = p.hist_centers[bins - 1] ?? p.prior_max;
+          const tx = x0 + ((p.truth - lo) / Math.max(1e-9, hi - lo)) * cellW;
+          if (tx >= x0 && tx <= x0 + cellW) {
+            ctx.strokeStyle = '#34d399';
+            ctx.setLineDash([3, 3]);
+            ctx.beginPath();
+            ctx.moveTo(tx, y0);
+            ctx.lineTo(tx, y0 + cellH);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+
+          ctx.fillStyle = '#e2e8f0';
+          ctx.font = '11px monospace';
+          ctx.fillText(`${p.symbol} = ${fmtFinite(p.mcmc_median, 2)}`, x0 + 6, y0 + 14);
+        } else {
+          const pair = resp.corner_pairs.find((c) => c.param_x === col && c.param_y === row);
+          if (pair && pair.grid_size > 0) {
+            const g = pair.grid_size;
+            const maxV = Math.max(1e-9, ...pair.density);
+            const cw = cellW / g;
+            const ch = cellH / g;
+            for (let iy = 0; iy < g; iy++) {
+              for (let ix = 0; ix < g; ix++) {
+                const v = pair.density[iy * g + ix];
+                if (v <= 0) continue;
+                const alpha = Math.min(0.9, (v / maxV) * 0.85);
+                if (v >= pair.level_68) {
+                  ctx.fillStyle = `rgba(56, 189, 248, ${alpha.toFixed(2)})`;
+                } else if (v >= pair.level_95) {
+                  ctx.fillStyle = `rgba(99, 102, 241, ${(alpha * 0.8).toFixed(2)})`;
+                } else {
+                  ctx.fillStyle = `rgba(71, 85, 105, ${(alpha * 0.45).toFixed(2)})`;
+                }
+                ctx.fillRect(x0 + ix * cw, y0 + cellH - (iy + 1) * ch, cw + 0.5, ch + 0.5);
+              }
+            }
+            ctx.fillStyle = '#cbd5e1';
+            ctx.font = '10px monospace';
+            ctx.fillText(`r = ${fmtSigned(pair.correlation, 2)}`, x0 + 6, y0 + 13);
+          }
+        }
+
+        if (row === n - 1) {
+          ctx.fillStyle = '#94a3b8';
+          ctx.font = '11px sans-serif';
+          ctx.fillText(resp.parameters[col].symbol, x0 + 4, h - 10);
+        }
+        if (col === 0 && row > 0) {
+          ctx.fillStyle = '#94a3b8';
+          ctx.font = '11px sans-serif';
+          ctx.fillText(resp.parameters[row].symbol, 6, y0 + cellH * 0.5);
+        }
+      }
+    }
+
+    // Legend in upper-right empty space
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillRect(w - 170, 26, 12, 8);
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = '11px sans-serif';
+    ctx.fillText('emcee MCMC', w - 152, 34);
+
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(w - 170, 48);
+    ctx.lineTo(w - 158, 48);
+    ctx.stroke();
+    ctx.fillText('dynesty Nested', w - 152, 52);
+
+    ctx.strokeStyle = '#34d399';
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(w - 170, 66);
+    ctx.lineTo(w - 158, 66);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillText('Ground Truth', w - 152, 70);
+  }
+
+  private drawModelFit(resp: EmceeDynestyResponse): void {
+    const canvas = this.dialog?.querySelector<HTMLCanvasElement>('[data-canvas="fit"]');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#0d1117';
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 62;
+    const padR = 20;
+    const padT = 24;
+    const padB = 42;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
+
+    const xs = resp.predictive.map((p) => p.x);
+    const ys = [
+      ...resp.predictive.map((p) => p.y_lo95),
+      ...resp.predictive.map((p) => p.y_hi95),
+      ...resp.predictive.map((p) => p.y_null),
+      ...resp.data.map((d) => d.y_obs - d.y_err),
+      ...resp.data.map((d) => d.y_obs + d.y_err),
+    ].filter(Number.isFinite);
+
+    const xMin = Math.min(...xs);
+    const xMax = Math.max(...xs);
+    const yMin = Math.min(...ys);
+    const yMax = Math.max(...ys);
+    const mapX = (x: number) => padL + ((x - xMin) / Math.max(1e-9, xMax - xMin)) * pw;
+    const mapY = (y: number) => padT + ph - ((y - yMin) / Math.max(1e-9, yMax - yMin)) * ph;
+
+    ctx.strokeStyle = '#2d3748';
+    ctx.strokeRect(padL, padT, pw, ph);
+
+    // 95% credible band
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+    ctx.beginPath();
+    resp.predictive.forEach((p, idx) => {
+      const px = mapX(p.x);
+      const py = mapY(p.y_hi95);
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    for (let i = resp.predictive.length - 1; i >= 0; i--) {
+      ctx.lineTo(mapX(resp.predictive[i].x), mapY(resp.predictive[i].y_lo95));
+    }
+    ctx.closePath();
+    ctx.fill();
+
+    // 68% credible band
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.30)';
+    ctx.beginPath();
+    resp.predictive.forEach((p, idx) => {
+      const px = mapX(p.x);
+      const py = mapY(p.y_hi68);
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    for (let i = resp.predictive.length - 1; i >= 0; i--) {
+      ctx.lineTo(mapX(resp.predictive[i].x), mapY(resp.predictive[i].y_lo68));
+    }
+    ctx.closePath();
+    ctx.fill();
+
+    // Null baseline dashed curve
+    ctx.strokeStyle = '#94a3b8';
+    ctx.setLineDash([5, 4]);
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    resp.predictive.forEach((p, idx) => {
+      const px = mapX(p.x);
+      const py = mapY(p.y_null);
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Posterior median curve
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    resp.predictive.forEach((p, idx) => {
+      const px = mapX(p.x);
+      const py = mapY(p.y_median);
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+
+    // Observations + error bars
+    ctx.strokeStyle = '#f8fafc';
+    ctx.fillStyle = '#f59e0b';
+    ctx.lineWidth = 1.2;
+    for (const d of resp.data) {
+      const px = mapX(d.x);
+      const py = mapY(d.y_obs);
+      ctx.beginPath();
+      ctx.moveTo(px, mapY(d.y_obs - d.y_err));
+      ctx.lineTo(px, mapY(d.y_obs + d.y_err));
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(px, py, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '12px sans-serif';
+    ctx.fillText(resp.x_label, padL + pw * 0.42, h - 12);
+    ctx.fillText(resp.y_label, padL + 8, padT + 14);
+  }
+
+  private drawDiagnostics(resp: EmceeDynestyResponse): void {
+    const canvas = this.dialog?.querySelector<HTMLCanvasElement>('[data-canvas="diagnostics"]');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#0d1117';
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 56;
+    const padR = 20;
+    const topH = 185;
+    const botY = 235;
+    const botH = 170;
+    const pw = w - padL - padR;
+
+    // Top panel: emcee walker traces for parameter 0
+    ctx.strokeStyle = '#2d3748';
+    ctx.strokeRect(padL, 20, pw, topH);
+    const steps = resp.trace.steps;
+    const chains0 = resp.trace.walkers[0] ?? [];
+    if (steps.length > 1 && chains0.length > 0) {
+      const flat = chains0.flat();
+      const yMin = Math.min(...flat);
+      const yMax = Math.max(...flat);
+      const sMax = Math.max(1, steps[steps.length - 1]);
+      const colors = ['#38bdf8', '#818cf8', '#34d399', '#fbbf24', '#f472b6', '#a78bfa'];
+
+      chains0.forEach((chain, ci) => {
+        ctx.strokeStyle = colors[ci % colors.length];
+        ctx.globalAlpha = 0.72;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        chain.forEach((v, si) => {
+          const px = padL + (steps[si] / sMax) * pw;
+          const py = 20 + topH - ((v - yMin) / Math.max(1e-9, yMax - yMin)) * topH;
+          if (si === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.stroke();
+      });
+      ctx.globalAlpha = 1.0;
+
+      // Burn-in marker
+      const bx = padL + (resp.trace.burn_in_step / sMax) * pw;
+      ctx.strokeStyle = '#ef4444';
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(bx, 20);
+      ctx.lineTo(bx, 20 + topH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = '11px sans-serif';
+    ctx.fillText(
+      `emcee Walker Traces (${resp.parameters[0]?.symbol ?? 'param 0'})  |  Red line: burn-in`,
+      padL + 8,
+      36,
+    );
+
+    // Bottom panel: dynesty cumulative log(Z) vs -ln(X)
+    ctx.strokeStyle = '#2d3748';
+    ctx.strokeRect(padL, botY, pw, botH);
+    const nt = resp.nested_trace;
+    if (nt.length > 1) {
+      const xMax = Math.max(1e-6, ...nt.map((p) => p.neg_ln_x));
+      const finiteLz = nt.map((p) => p.log_z).filter(Number.isFinite);
+      const zMin = Math.min(...finiteLz);
+      const zMax = Math.max(...finiteLz);
+
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      nt.forEach((pt, idx) => {
+        if (!Number.isFinite(pt.log_z)) return;
+        const px = padL + (pt.neg_ln_x / xMax) * pw;
+        const py = botY + botH - ((pt.log_z - zMin) / Math.max(1e-9, zMax - zMin)) * (botH - 16) - 8;
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillText(
+      `dynesty Cumulative Evidence ln(Z) = ${fmtFinite(resp.summary.nested_log_z, 2)} vs -ln(X)`,
+      padL + 8,
+      botY + 16,
+    );
+  }
+}

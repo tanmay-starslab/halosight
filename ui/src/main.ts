@@ -998,6 +998,7 @@ function bootstrap(): void {
   let openCigaleToolkit = (): void => {};
   let openPhoebeToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
   let openGizmoFireToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
+  let openEmceeDynestyToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openSedFitter = (): void => {};
   let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
@@ -1584,6 +1585,12 @@ function bootstrap(): void {
     'gizmoFireToolkit',
     () => import('./components/GizmoFireToolkitModal'),
     (m) => new m.GizmoFireToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const emceeDynestyToolkitModal = createLazyModal(
+    'emceeDynestyToolkit',
+    () => import('./components/EmceeDynestyToolkitModal'),
+    (m) => new m.EmceeDynestyToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const sedFitterModal = createLazyModal(
@@ -2769,6 +2776,12 @@ function bootstrap(): void {
       case 'pcigale':
         openCigaleToolkit();
         return true;
+      case 'emcee-dynesty':
+      case 'emcee-dynesty-toolkit':
+      case 'emcee':
+      case 'dynesty':
+        openEmceeDynestyToolkit({ presetId: presetId ?? null });
+        return true;
       case 'neutron-star':
       case 'tov':
         openNeutronStar();
@@ -3950,6 +3963,10 @@ function bootstrap(): void {
     void gizmoFireToolkitModal.open(opts);
   };
 
+  openEmceeDynestyToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
+    void emceeDynestyToolkitModal.open(opts);
+  };
+
   openSedFitter = () => {
     void sedFitterModal.open();
   };
@@ -4955,6 +4972,7 @@ function bootstrap(): void {
     onOpenCigaleToolkit: () => openCigaleToolkit(),
     onOpenPhoebeToolkit: () => openPhoebeToolkit(),
     onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
+    onOpenEmceeDynestyToolkit: () => openEmceeDynestyToolkit(),
     onOpenSedFitter: () => openSedFitter(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenScaleLadder: () => openScaleLadder(),

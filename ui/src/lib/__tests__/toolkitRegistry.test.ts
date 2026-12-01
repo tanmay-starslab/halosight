@@ -79,7 +79,7 @@ afterEach(() => {
 
 describe('ExternalToolkitSpec registry', () => {
   it('pre-populates all flagship toolkits and extended built-in toolkits with complete metadata and citations', () => {
-    const expectedFlagshipIds = ['prospector', 'cloudy', 'trident', 'galfit', 'vpfit', 'ppxf', 'radex', 'eazy-sextractor', 'pyneb', 'cigale', 'xspec', 'skirt'];
+    const expectedFlagshipIds = ['prospector', 'cloudy', 'trident', 'galfit', 'vpfit', 'ppxf', 'radex', 'eazy-sextractor', 'pyneb', 'cigale', 'xspec', 'skirt', 'emcee-dynesty'];
     const expectedIds = [...expectedFlagshipIds, ...EXTENDED_TOOLKIT_SPECS.map((s) => s.id)];
     assert.equal(FLAGSHIP_TOOLKIT_SPECS.length, expectedFlagshipIds.length);
     assert.equal(PLANNED_TOOLKIT_CAPACITY, 38);
