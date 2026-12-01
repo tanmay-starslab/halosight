@@ -12,9 +12,13 @@
   Written in Rust (<code>cgs-core</code>, <code>cgs-server</code>, <code>cgs-cli</code>), TypeScript/WebGL2 (<code>ui/</code>), and Tauri 2.0.
 </p>
 
-![HaloSight real-time WebGL2 FIRE-2 m12f high-speed 3D orbit and zoom film showing volumetric gas, dark dust lanes, resolved stars, linked CGM sightline spectra, and Dual-Engine astronomy toolkits](docs/media/halosight-hero.gif)
+<p align="center">
+  <img src="docs/media/halosight-hero.gif" alt="HaloSight real-time WebGL2 FIRE-2 m12f high-speed 3D orbit and zoom film showing volumetric gas, dark dust lanes, resolved stars, linked CGM sightline spectra, and Dual-Engine astronomy toolkits" width="760">
+</p>
 
-*HaloSight real-time WebGL2 science film on FIRE-2 `m12f`: high-speed 3D orbit and zoom through multiphase volumetric gas, dark dust lanes, and resolved stars, linked to live CGM sightline absorption spectra and Dual-Engine astronomy toolkits.*
+<p align="center">
+  <em>HaloSight real-time WebGL2 science film on FIRE-2 <code>m12f</code>: high-speed 3D orbit and zoom through multiphase volumetric gas, dark dust lanes, and resolved stars, linked to live CGM sightline absorption spectra and Dual-Engine astronomy toolkits.</em>
+</p>
 
 ---
 
