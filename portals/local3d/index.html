@@ -143,16 +143,34 @@ function isAllowedOrigin(origin) {
     : origin === expectedOrigin || isTauriParentOrigin;
 }
 
+function parseReferrerOrigin(raw) {
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    if (u.origin && u.origin !== "null") return u.origin;
+    if (u.protocol === "tauri:" && u.host === "localhost") {
+      return "tauri://localhost";
+    }
+    return u.origin;
+  } catch {
+    return null;
+  }
+}
+
 let resolvedParentOrigin = null;
 try {
-  if (document.referrer) {
-    const refOrigin = new URL(document.referrer).origin;
-    if (isAllowedOrigin(refOrigin)) {
-      resolvedParentOrigin = refOrigin;
-    }
+  const ancestorOrigin = window.location.ancestorOrigins?.[0];
+  if (ancestorOrigin && isAllowedOrigin(ancestorOrigin)) {
+    resolvedParentOrigin = ancestorOrigin;
   }
 } catch {
-  // Ignore malformed referrer URL
+  // Ignore unavailable ancestorOrigins
+}
+if (!resolvedParentOrigin && document.referrer) {
+  const refOrigin = parseReferrerOrigin(document.referrer);
+  if (refOrigin && isAllowedOrigin(refOrigin)) {
+    resolvedParentOrigin = refOrigin;
+  }
 }
 
 function resolveParentTargetOrigin() {

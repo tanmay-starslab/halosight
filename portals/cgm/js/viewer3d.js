@@ -1380,21 +1380,25 @@ vec3 starAt(vec3 p, int l) {`)
   }
   /* fix-ui FE-06: WebGL context loss. three.js rebuilds its GL state on restore and re-uploads every texture that still
      has its bytes; the cubes dropped theirs after upload, so they are dropped here and requested again (from CacheStorage) */
-  let ctxLost = false, losses = 0, restoreTimer = 0, gaveUp = false;
+  let ctxLost = false, losses = 0, restoreTimer = 0, gaveUp = false, disposed = false;
   const giveUp = () => {
-    if (gaveUp) return; gaveUp = true; clearTimeout(restoreTimer);
+    if (gaveUp || disposed) return; gaveUp = true; clearTimeout(restoreTimer);
     el.classList.add("v3d-gl-off");
     say("This device ran out of graphics memory for the 3D view. The spectra, sightlines and ray picking still work. Reload the page to try 3D again with lighter settings.", true);
     try { viewer?.hooks?.onGLOff?.(); } catch { /* none */ }
   };
-  canvas.addEventListener("webglcontextlost", ev => { ev.preventDefault(); ctxLost = true; losses++;
+  const onCtxLost = ev => {
+    if (disposed) return;
+    ev.preventDefault(); ctxLost = true; losses++;
     /* the next viewer in this session (reload, galaxy switch) starts in the constrained profile */
     try { sessionStorage.setItem(LITE_KEY, "1"); } catch { /* private mode */ }
     window.tngTier?.apply();   // perf R5: a context loss puts the page on the low tier for the rest of the session
     if (losses >= 2) { giveUp(); return; }
     say("The 3D view ran short of graphics memory. Restoring it with lighter settings…", true);
-    clearTimeout(restoreTimer); restoreTimer = setTimeout(giveUp, 4000); });
-  canvas.addEventListener("webglcontextrestored", () => { ctxLost = false; clearTimeout(restoreTimer);
+    clearTimeout(restoreTimer); restoreTimer = setTimeout(giveUp, 4000); };
+  const onCtxRestored = () => {
+    if (disposed) return;
+    ctxLost = false; clearTimeout(restoreTimer);
     if (gaveUp) return;
     /* lighter from here on: pixel ratio 1 or less, no stars, half the texture budget */
     BUDGET = Math.min(BUDGET, 128e6); layer.stars = false; setPR(Math.min(curPR, 1));
@@ -1404,7 +1408,9 @@ vec3 starAt(vec3 p, int l) {`)
     lastCmap = null; calibrated = ""; accK = 0;
     if (!manifest || !species) { say(""); render(); return; }
     bindAll(); applyTf();
-    ensure().then(() => { bindAll(); say(""); }).catch(x => { if (x instanceof HostError) hostMessage(x); else say(`Could not restore the 3D view: ${x.message}`, true); }); });
+    ensure().then(() => { bindAll(); say(""); }).catch(x => { if (x instanceof HostError) hostMessage(x); else say(`Could not restore the 3D view: ${x.message}`, true); }); };
+  canvas.addEventListener("webglcontextlost", onCtxLost);
+  canvas.addEventListener("webglcontextrestored", onCtxRestored);
   function hostMessage(x) {
     const host = x.host || "the data host";
     say(`The 3D data host (${host}) is unreachable. Sightlines, ray picking and the spectra still work.`, true, false, x.message.slice(0, 300));
@@ -2848,7 +2854,9 @@ vec3 starAt(vec3 p, int l) {`)
     drawNow: () => draw(true), volScene, setSpecies, setPreset, setTransfer, setWeight, setLines, select: id => select(id), refreshLines, resize, render, bench, nearestLine,
     setDepthBounds, setProjectionMode, setFov, setColorbarAutoRange, hVis,
     setMode, setStars, setGuides, toggleFullscreen, levels, gpuBytes, texKeys: () => [...TEX.keys()], movingQuality: () => movGov.state(),
-    dispose() { loadTok++; anim++; progMsg = null; ENGINE = null; io?.disconnect(); if (spinRaf) cancelAnimationFrame(spinRaf); spinRaf = 0;
+    dispose() { disposed = true; clearTimeout(restoreTimer); loadTok++; anim++; progMsg = null; ENGINE = null; io?.disconnect(); if (spinRaf) cancelAnimationFrame(spinRaf); spinRaf = 0;
+      canvas.removeEventListener("webglcontextlost", onCtxLost);
+      canvas.removeEventListener("webglcontextrestored", onCtxRestored);
       document.removeEventListener("pointerdown", onDocClickSave);
       document.removeEventListener("visibilitychange", spinKick); if (thumbHost && thumbClick) thumbHost.removeEventListener("click", thumbClick); ctlBox.remove(); clearTimeout(quietT); clearTimeout(progT); clearTimeout(liveT); if (accT) cancelAnimationFrame(accT); accT = 0; if (calPoll) cancelAnimationFrame(calPoll); calPoll = 0;
       if (fallbackFs) toggleFullscreen(false); else if (fsEl() === el) document.exitFullscreen?.().catch(() => {});
