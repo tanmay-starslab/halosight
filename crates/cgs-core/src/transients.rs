@@ -1226,7 +1226,7 @@ pub fn compute_transient_lightcurve(req: &TransientLightcurveRequest) -> Transie
     let d_l_mpc = req
         .distance_mpc
         .or(spec.distance_mpc)
-        .filter(|v| v.is_finite() && *v > 0.01)
+        .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or_else(|| transient_luminosity_distance_mpc(z))
         .clamp(0.01, 1.0e6);
     let distance_modulus = 5.0 * (d_l_mpc.log10() + 5.0);
@@ -2629,5 +2629,17 @@ mod tests {
         let json = serde_json::to_string(&lc).expect("serialize TransientLightcurveResult");
         let _: TransientLightcurveResult =
             serde_json::from_str(&json).expect("round-trip deserialize TransientLightcurveResult");
+
+        // Lower clamp boundary (0.01 Mpc) and sub-floor positive values must clamp to 0.01 Mpc
+        // rather than falling back to the redshift-derived luminosity distance.
+        for d_in in [0.01, 0.005] {
+            let req_lo = TransientLightcurveRequest {
+                distance_mpc: Some(d_in),
+                ..Default::default()
+            };
+            let lc_lo = compute_transient_lightcurve(&req_lo);
+            assert!((lc_lo.distance_mpc - 0.01).abs() < 1e-12);
+            assert!(lc_lo.distance_modulus.is_finite());
+        }
     }
 }
