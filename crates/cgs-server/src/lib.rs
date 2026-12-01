@@ -37,6 +37,7 @@ pub mod interop_api;
 pub mod jupyter_bridge;
 pub mod jwst_nebular_api;
 pub mod lensing_api;
+pub mod lenstronomy_toolkit_api;
 pub mod live_rpc;
 pub mod local_viz;
 pub mod lss_bao_api;
@@ -1252,6 +1253,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         // CIGALE UV-to-Radio Energy-Balance SED Studio (Dual-Engine)
         .route("/api/toolkits/cigale/run", post(cigale_toolkit_run_handler))
         .route("/api/toolkits/cigale/status", get(cigale_toolkit_status_handler))
+        // lenstronomy Strong Gravitational Lensing Studio (Dual-Engine)
+        .route(
+            "/api/toolkits/lenstronomy/run",
+            post(lenstronomy_toolkit_api::lenstronomy_toolkit_run_handler),
+        )
+        .route(
+            "/api/toolkits/lenstronomy/status",
+            get(lenstronomy_toolkit_api::lenstronomy_toolkit_status_handler),
+        )
         // AREPO / SubLink Moving-Mesh Voronoi & Merger-Tree Studio (Dual-Engine)
         .route(
             "/api/toolkits/arepo-sublink/run",
