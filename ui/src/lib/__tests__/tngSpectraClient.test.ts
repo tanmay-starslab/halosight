@@ -23,15 +23,23 @@ import {
   formatArchiveProgress,
   formatSalsaLineSummary,
   loadLocalTngSpectra,
+  matchesSalsaArchiveSelection,
+  matchesSalsaSightlineContext,
   parseContentDispositionFilename,
   pollTngArchiveDownload,
+  resolveEffectiveSalsaLocalPath,
+  resolveReusableMatchedSightlines,
   resolveSalsaPickRequest,
   resolveSimulationSelectionForLoadMode,
+  salsaArchiveSelectionKey,
   salsaPayloadToIonSpectra,
   salsaPayloadToPinnedRef,
   salsaSightlinesToHostedEntries,
+  shouldAutoPopulateSalsaLocalPath,
   snapForSalsaRedshift,
   startTngArchiveDownload,
+  type SalsaArchiveSelection,
+  type SalsaSightlineMatchContext,
   type TemetConvertedLine,
   type TngArchiveDownloadJob,
   type TngSightlineEntry,
@@ -965,5 +973,154 @@ describe('PR #502 review fixes: simulation mode gating, integral filtering, full
     assert.ok(body.includes('min-height: 24px'), '.tng-salsa-file-item must set min-height: 24px');
     assert.ok(body.includes('display: flex'), '.tng-salsa-file-item must use flex layout');
     assert.ok(body.includes('align-items: center'), '.tng-salsa-file-item must vertically center text');
+  });
+});
+
+describe('PR #459 follow-up: stale SALSA local path and matched sightline invalidation', () => {
+  const baseSelection: SalsaArchiveSelection = {
+    sim: 'TNG50-1',
+    snap: 99,
+    config: 'n1000d2-fullbox',
+    instrument: 'COS-G130M',
+    ion: 'OVI',
+  };
+
+  it('only auto-populates local_path when the finished spectra archive matches the current selection', () => {
+    const completedJob = {
+      local_path: '/cache/abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_COS-G130M_OVI.hdf5',
+      integral_field: null,
+    };
+
+    assert.equal(
+      shouldAutoPopulateSalsaLocalPath(completedJob, baseSelection, { ...baseSelection }),
+      true,
+    );
+    assert.equal(
+      matchesSalsaArchiveSelection(baseSelection, { ...baseSelection }),
+      true,
+    );
+    assert.equal(
+      salsaArchiveSelectionKey(baseSelection),
+      'TNG50-1|99|n1000d2-fullbox|COS-G130M|OVI',
+    );
+
+    // Changing any of simulation, snapshot, config, instrument, or ion during download blocks auto-populate
+    const changedSelections: SalsaArchiveSelection[] = [
+      { ...baseSelection, sim: 'TNG100-1' },
+      { ...baseSelection, snap: 67 },
+      { ...baseSelection, config: 'n2000d2-rndfullbox' },
+      { ...baseSelection, instrument: 'idealized' },
+      { ...baseSelection, ion: 'CIV' },
+    ];
+    for (const changed of changedSelections) {
+      assert.equal(
+        shouldAutoPopulateSalsaLocalPath(completedJob, baseSelection, changed),
+        false,
+      );
+    }
+
+    // Integral downloads and empty local paths must not populate the spectra local-path input
+    assert.equal(
+      shouldAutoPopulateSalsaLocalPath(
+        { local_path: '/cache/integral_dm.hdf5', integral_field: 'dm' },
+        baseSelection,
+        baseSelection,
+      ),
+      false,
+    );
+    assert.equal(
+      shouldAutoPopulateSalsaLocalPath(
+        { local_path: '   ', integral_field: null },
+        baseSelection,
+        baseSelection,
+      ),
+      false,
+    );
+    assert.equal(
+      shouldAutoPopulateSalsaLocalPath(completedJob, null, baseSelection),
+      false,
+    );
+  });
+
+  it('suppresses auto-populated local_path when the target request selection differs', () => {
+    const path = '/cache/abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_COS-G130M_OVI.hdf5';
+    assert.equal(resolveEffectiveSalsaLocalPath(path, baseSelection, baseSelection), path);
+    assert.equal(
+      resolveEffectiveSalsaLocalPath(path, baseSelection, { ...baseSelection, ion: 'MgII' }),
+      undefined,
+    );
+    assert.equal(
+      resolveEffectiveSalsaLocalPath(path, baseSelection, { ...baseSelection, sim: 'TNG100-1' }),
+      undefined,
+    );
+    // Manually entered (unbound) path is still forwarded when non-empty
+    assert.equal(
+      resolveEffectiveSalsaLocalPath(`  ${path}  `, null, { ...baseSelection, ion: 'MgII' }),
+      path,
+    );
+    assert.equal(resolveEffectiveSalsaLocalPath('   ', null, baseSelection), undefined);
+  });
+
+  it('invalidates cached matched sightlines when selection or active cutout position changes', () => {
+    const sightlines = makeSampleSightlines();
+    const matchedCtx: SalsaSightlineMatchContext = {
+      ...baseSelection,
+      subhaloPosCkpcH: [12500, 18400, 1000],
+    };
+
+    assert.equal(matchesSalsaSightlineContext(matchedCtx, { ...matchedCtx }), true);
+    assert.deepEqual(
+      resolveReusableMatchedSightlines(sightlines, matchedCtx, {
+        ...matchedCtx,
+        subhaloPosCkpcH: [12500, 18400, 1000],
+      }),
+      sightlines,
+    );
+
+    // Changing sim, snap, config, instrument, ion, or active cutout pos invalidates reuse
+    const staleContexts: SalsaSightlineMatchContext[] = [
+      { ...matchedCtx, sim: 'TNG100-1' },
+      { ...matchedCtx, snap: 67 },
+      { ...matchedCtx, config: 'n2000d2-rndfullbox' },
+      { ...matchedCtx, instrument: 'idealized' },
+      { ...matchedCtx, ion: 'HI' },
+      { ...matchedCtx, subhaloPosCkpcH: [9999, 18400, 1000] },
+      { ...matchedCtx, subhaloPosCkpcH: null },
+    ];
+    for (const ctx of staleContexts) {
+      assert.equal(resolveReusableMatchedSightlines(sightlines, matchedCtx, ctx), null);
+    }
+
+    // Empty sightlines or missing stored context must not be reused
+    assert.equal(resolveReusableMatchedSightlines([], matchedCtx, matchedCtx), null);
+    assert.equal(resolveReusableMatchedSightlines(sightlines, null, matchedCtx), null);
+  });
+
+  it('wires selection invalidation and cutout context checks into TngApiTab', () => {
+    const tabSrc = readFileSync(resolve(process.cwd(), 'src/components/TngApiTab.ts'), 'utf8');
+    assert.ok(
+      tabSrc.includes('this.salsaInstrumentSelect.addEventListener(\'change\''),
+      'TngApiTab must listen for instrument changes to invalidate stale local_path/sightlines',
+    );
+    assert.ok(
+      tabSrc.includes('this.salsaIonSelect.addEventListener(\'change\''),
+      'TngApiTab must listen for ion changes to invalidate stale local_path/sightlines',
+    );
+    assert.ok(
+      tabSrc.includes('shouldAutoPopulateSalsaLocalPath('),
+      'finishArchiveDownload must gate local_path auto-population on selection match',
+    );
+    assert.ok(
+      tabSrc.includes('resolveReusableMatchedSightlines('),
+      'handleExportSalsaSightlines must verify sightline match context before reusing cached sightlines',
+    );
+    assert.ok(
+      tabSrc.includes('this.setActiveCutoutPos(item.meta?.pos_ckpc_h ?? null)'),
+      'opening a cached cutout must invalidate previous matched sightlines via setActiveCutoutPos',
+    );
+    assert.ok(
+      tabSrc.includes('this.setActiveCutoutPos(res.meta?.pos_ckpc_h ?? null)'),
+      'fetching a new cutout must invalidate previous matched sightlines via setActiveCutoutPos',
+    );
   });
 });

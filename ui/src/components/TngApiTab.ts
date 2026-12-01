@@ -42,14 +42,21 @@ import {
   formatArchiveProgress,
   formatSalsaLineSummary,
   loadLocalTngSpectra,
+  matchesSalsaSightlineContext,
   pollTngArchiveDownload,
   preferredSimulationForConfig,
+  resolveEffectiveSalsaLocalPath,
+  resolveReusableMatchedSightlines,
   resolveSalsaPickRequest,
   resolveSimulationSelectionForLoadMode,
+  salsaArchiveSelectionKey,
+  shouldAutoPopulateSalsaLocalPath,
   snapForSalsaRedshift,
   startTngArchiveDownload,
   zTagForSalsaSnapshot,
   type CachedTngSpectrumEntry,
+  type SalsaArchiveSelection,
+  type SalsaSightlineMatchContext,
   type TngArchiveDownloadJob,
   type TngLoadedSalsaEvent,
   type TngLoadMode,
@@ -476,6 +483,10 @@ export class TngApiTab {
   private salsaCachedStripEl!: HTMLElement;
   private activeCutoutPosCkpcH: [number, number, number] | null = null;
   private lastMatchedSightlines: TngSightlineEntry[] = [];
+  private lastMatchedSightlinesContext: SalsaSightlineMatchContext | null = null;
+  private sightlineMatchEpoch = 0;
+  private salsaLocalPathSelection: SalsaArchiveSelection | null = null;
+  private lastSalsaSelectionKey: string | null = null;
   private archivePolling = false;
   private archivePollTimer: number | null = null;
   private archivePollEpoch = 0;
@@ -1241,6 +1252,7 @@ export class TngApiTab {
     this.simSelect.addEventListener('change', () => {
       this.populateSalsaConfigsForSelectedSim(true);
       this.populateSalsaIntegralFields();
+      this.syncSalsaSelectionState();
     });
 
     this.salsaConfigSelect.addEventListener('change', () => {
@@ -1255,6 +1267,19 @@ export class TngApiTab {
         }
         this.populateSalsaIntegralFields();
       }
+      this.syncSalsaSelectionState();
+    });
+
+    this.salsaInstrumentSelect.addEventListener('change', () => {
+      this.syncSalsaSelectionState();
+    });
+
+    this.salsaIonSelect.addEventListener('change', () => {
+      this.syncSalsaSelectionState();
+    });
+
+    this.salsaLocalPathInput.addEventListener('input', () => {
+      this.salsaLocalPathSelection = null;
     });
 
     this.salsaInfoBtn.addEventListener('click', (e) => {
@@ -1340,12 +1365,14 @@ export class TngApiTab {
       if (val !== 'custom') {
         this.snapNumInput.value = val;
       }
+      this.syncSalsaSelectionState();
     });
 
     this.snapNumInput.addEventListener('input', () => {
       const num = Number(this.snapNumInput.value);
       const match = this.presets.find((p) => p.snap === num);
       this.snapPresetSelect.value = match ? String(match.snap) : 'custom';
+      this.syncSalsaSelectionState();
     });
 
     const syncApiKey = (normalizeInput: boolean) => {
@@ -1562,6 +1589,7 @@ export class TngApiTab {
       this.snapNumInput.value = String(preset.snap);
       const matched = this.presets.find((p) => p.snap === preset.snap);
       this.snapPresetSelect.value = matched ? String(matched.snap) : 'custom';
+      this.syncSalsaSelectionState();
     }
     this.sortFieldSelect.value = this.sortField;
     this.sortDirBtn.textContent = this.sortDesc ? 'Desc' : 'Asc';
@@ -2509,7 +2537,7 @@ export class TngApiTab {
       this.setStatus(summary, 'success');
 
       await this.refreshMetadata();
-      this.activeCutoutPosCkpcH = res.meta?.pos_ckpc_h ?? null;
+      this.setActiveCutoutPos(res.meta?.pos_ckpc_h ?? null);
       await this.onOpenCutout({
         path: res.cutout_path,
         sim: res.sim,
@@ -2659,7 +2687,7 @@ export class TngApiTab {
             `Opening cached ${item.sim} Snap ${item.snap} Subhalo ${item.subhalo_id} from SSD...`,
             'loading',
           );
-          this.activeCutoutPosCkpcH = item.meta?.pos_ckpc_h ?? null;
+          this.setActiveCutoutPos(item.meta?.pos_ckpc_h ?? null);
           void this.onOpenCutout({
             path: item.path,
             sim: item.sim,
@@ -2753,6 +2781,7 @@ export class TngApiTab {
     this.populateSimulationsSelect();
     this.populateSalsaConfigsForSelectedSim(true);
     this.populateSalsaIntegralFields();
+    this.syncSalsaSelectionState();
 
     const fetchBtnSpan = this.fetchOpenBtn.querySelector('span');
     if (fetchBtnSpan) {
@@ -2863,6 +2892,47 @@ export class TngApiTab {
     this.salsaDownloadIntegralBtn.disabled = disabled;
   }
 
+  private getCurrentSalsaArchiveSelection(): SalsaArchiveSelection {
+    return {
+      sim: this.getSelectedSim(),
+      snap: this.getSelectedSnap(),
+      config: this.salsaConfigSelect.value || 'n1000d2-fullbox',
+      instrument: this.salsaInstrumentSelect.value || 'idealized',
+      ion: this.salsaIonSelect.value || 'OVI',
+    };
+  }
+
+  private clearMatchedSightlines(): void {
+    this.sightlineMatchEpoch += 1;
+    this.lastMatchedSightlines = [];
+    this.lastMatchedSightlinesContext = null;
+  }
+
+  private setActiveCutoutPos(pos: [number, number, number] | null): void {
+    this.activeCutoutPosCkpcH = pos ? [pos[0], pos[1], pos[2]] : null;
+    this.clearMatchedSightlines();
+  }
+
+  private syncSalsaSelectionState(): void {
+    const selection = this.getCurrentSalsaArchiveSelection();
+    const key = salsaArchiveSelectionKey(selection);
+    if (this.lastSalsaSelectionKey !== null && key !== this.lastSalsaSelectionKey) {
+      this.salsaLocalPathInput.value = '';
+      this.salsaLocalPathSelection = null;
+    }
+    this.lastSalsaSelectionKey = key;
+
+    if (
+      this.lastMatchedSightlinesContext &&
+      !matchesSalsaSightlineContext(this.lastMatchedSightlinesContext, {
+        ...selection,
+        subhaloPosCkpcH: this.activeCutoutPosCkpcH,
+      })
+    ) {
+      this.clearMatchedSightlines();
+    }
+  }
+
   private setSalsaStatus(message: string, kind: 'loading' | 'success' | 'error'): void {
     this.salsaStatusBoxEl.hidden = false;
     this.salsaStatusBoxEl.dataset.status = kind;
@@ -2871,14 +2941,15 @@ export class TngApiTab {
 
   private async handleLoadSalsaSpectrum(): Promise<void> {
     if (this.busy) return;
-    const sim = this.getSelectedSim();
-    const snap = this.getSelectedSnap();
+    const selection = this.getCurrentSalsaArchiveSelection();
+    const { sim, snap, config, instrument, ion } = selection;
     const zTag = zTagForSalsaSnapshot(snap, this.salsaCatalog.redshifts);
-    const config = this.salsaConfigSelect.value || 'n1000d2-fullbox';
-    const instrument = this.salsaInstrumentSelect.value || 'idealized';
-    const ion = this.salsaIonSelect.value || 'OVI';
     const pickMode = (this.salsaPickModeSelect.value || 'index') as TngSightlinePickMode;
-    const localPath = this.salsaLocalPathInput.value.trim();
+    const localPath = resolveEffectiveSalsaLocalPath(
+      this.salsaLocalPathInput.value,
+      this.salsaLocalPathSelection,
+      selection,
+    );
 
     const resolved = resolveSalsaPickRequest({
       loadMode: this.loadMode,
@@ -2908,7 +2979,7 @@ export class TngApiTab {
           ion,
           index: indexVal,
           subhalo_pos_ckpc_h: resolved.subhaloPos,
-          local_path: localPath.length > 0 ? localPath : undefined,
+          local_path: localPath,
         },
         this.getSessionApiKey(),
       );
@@ -2948,12 +3019,24 @@ export class TngApiTab {
     const config = this.salsaConfigSelect.value || 'n1000d2-fullbox';
     const instrument = this.salsaInstrumentSelect.value || 'idealized';
     const ion = this.salsaIonSelect.value || 'OVI';
-    const localPath = this.salsaLocalPathInput.value.trim();
+    const targetSelection: SalsaArchiveSelection = { sim, snap, config, instrument, ion };
+    const localPath = resolveEffectiveSalsaLocalPath(
+      this.salsaLocalPathInput.value,
+      this.salsaLocalPathSelection,
+      targetSelection,
+    );
+
+    this.clearMatchedSightlines();
+    const matchEpoch = this.sightlineMatchEpoch;
 
     let sightlines: TngSightlineEntry[] = [];
     let selectedIndex: number | 'random' | 'nearest' = 'random';
 
     if (subhaloPos) {
+      const matchContext: SalsaSightlineMatchContext = {
+        ...targetSelection,
+        subhaloPosCkpcH: [subhaloPos[0], subhaloPos[1], subhaloPos[2]],
+      };
       try {
         const slRes = await fetchTngSightlines(
           {
@@ -2966,12 +3049,15 @@ export class TngApiTab {
             subhalo_pos_ckpc_h: subhaloPos,
             max_b_kpc: 250,
             limit: 16,
-            local_path: localPath.length > 0 ? localPath : undefined,
+            local_path: localPath,
           },
           this.getSessionApiKey(),
         );
         sightlines = slRes.sightlines;
-        this.lastMatchedSightlines = sightlines;
+        if (matchEpoch === this.sightlineMatchEpoch) {
+          this.lastMatchedSightlines = sightlines;
+          this.lastMatchedSightlinesContext = matchContext;
+        }
         if (sightlines.length > 0) {
           selectedIndex = sightlines[0].ray_index;
         }
@@ -2997,7 +3083,7 @@ export class TngApiTab {
           ion,
           index: selectedIndex,
           subhalo_pos_ckpc_h: subhaloPos ?? undefined,
-          local_path: localPath.length > 0 ? localPath : undefined,
+          local_path: localPath,
         },
         this.getSessionApiKey(),
       );
@@ -3123,12 +3209,9 @@ export class TngApiTab {
 
   private async handleDownloadSalsaArchive(): Promise<void> {
     if (this.busy || this.archivePolling) return;
-    const sim = this.getSelectedSim();
-    const snap = this.getSelectedSnap();
+    const selection = this.getCurrentSalsaArchiveSelection();
+    const { sim, snap, config, instrument, ion } = selection;
     const zTag = zTagForSalsaSnapshot(snap, this.salsaCatalog.redshifts);
-    const config = this.salsaConfigSelect.value || 'n1000d2-fullbox';
-    const instrument = this.salsaInstrumentSelect.value || 'idealized';
-    const ion = this.salsaIonSelect.value || 'OVI';
 
     this.stopArchivePolling();
     const epoch = this.archivePollEpoch;
@@ -3150,7 +3233,7 @@ export class TngApiTab {
       this.updateArchiveProgressUi(job);
 
       if (job.status === 'completed') {
-        this.finishArchiveDownload(job);
+        this.finishArchiveDownload(job, selection);
         return;
       }
       if (job.status === 'failed') {
@@ -3160,7 +3243,7 @@ export class TngApiTab {
       }
 
       this.updateActiveArchiveStatus(job);
-      this.scheduleArchivePoll(job.job_id, epoch);
+      this.scheduleArchivePoll(job.job_id, epoch, selection);
     } catch (err) {
       if (epoch !== this.archivePollEpoch) return;
       this.stopArchivePolling();
@@ -3201,7 +3284,7 @@ export class TngApiTab {
       this.updateArchiveProgressUi(job);
 
       if (job.status === 'completed') {
-        this.finishArchiveDownload(job);
+        this.finishArchiveDownload(job, null);
         return;
       }
       if (job.status === 'failed') {
@@ -3211,7 +3294,7 @@ export class TngApiTab {
       }
 
       this.updateActiveArchiveStatus(job);
-      this.scheduleArchivePoll(job.job_id, epoch);
+      this.scheduleArchivePoll(job.job_id, epoch, null);
     } catch (err) {
       if (epoch !== this.archivePollEpoch) return;
       this.stopArchivePolling();
@@ -3337,6 +3420,7 @@ export class TngApiTab {
               'success',
             );
           }
+          this.syncSalsaSelectionState();
         });
         frag.appendChild(row);
       }
@@ -3360,13 +3444,21 @@ export class TngApiTab {
     );
   }
 
-  private scheduleArchivePoll(jobId: string, epoch: number): void {
+  private scheduleArchivePoll(
+    jobId: string,
+    epoch: number,
+    requestedSelection: SalsaArchiveSelection | null,
+  ): void {
     this.archivePollTimer = window.setTimeout(() => {
-      void this.pollArchiveJobOnce(jobId, epoch);
+      void this.pollArchiveJobOnce(jobId, epoch, requestedSelection);
     }, 750);
   }
 
-  private async pollArchiveJobOnce(jobId: string, epoch: number): Promise<void> {
+  private async pollArchiveJobOnce(
+    jobId: string,
+    epoch: number,
+    requestedSelection: SalsaArchiveSelection | null,
+  ): Promise<void> {
     if (epoch !== this.archivePollEpoch) return;
     try {
       const job = await pollTngArchiveDownload(jobId);
@@ -3374,7 +3466,7 @@ export class TngApiTab {
       this.updateArchiveProgressUi(job);
 
       if (job.status === 'completed') {
-        this.finishArchiveDownload(job);
+        this.finishArchiveDownload(job, requestedSelection);
         return;
       }
       if (job.status === 'failed') {
@@ -3384,7 +3476,7 @@ export class TngApiTab {
       }
 
       this.updateActiveArchiveStatus(job);
-      this.scheduleArchivePoll(jobId, epoch);
+      this.scheduleArchivePoll(jobId, epoch, requestedSelection);
     } catch (err) {
       if (epoch !== this.archivePollEpoch) return;
       this.stopArchivePolling();
@@ -3392,14 +3484,28 @@ export class TngApiTab {
     }
   }
 
-  private finishArchiveDownload(job: TngArchiveDownloadJob): void {
+  private finishArchiveDownload(
+    job: TngArchiveDownloadJob,
+    requestedSelection: SalsaArchiveSelection | null,
+  ): void {
     this.stopArchivePolling();
-    if (job.local_path) {
+    const currentSelection = this.getCurrentSalsaArchiveSelection();
+    const populateLocalPath = shouldAutoPopulateSalsaLocalPath(
+      job,
+      requestedSelection,
+      currentSelection,
+    );
+    if (populateLocalPath && job.local_path && requestedSelection) {
       this.salsaLocalPathInput.value = job.local_path;
+      this.salsaLocalPathSelection = { ...requestedSelection };
     }
     const sourceTag = job.cache_hit ? 'SSD cache' : 'downloaded';
+    const mismatchBit =
+      job.local_path && !job.integral_field && !populateLocalPath
+        ? ' (selection changed during download; local path left unchanged)'
+        : '';
     this.setSalsaStatus(
-      `Archive ready (${sourceTag}): ${job.filename} (${formatBytes(job.bytes_downloaded)})`,
+      `Archive ready (${sourceTag}): ${job.filename} (${formatBytes(job.bytes_downloaded)})${mismatchBit}`,
       'success',
     );
     void this.refreshSalsaMetadata();
@@ -3419,14 +3525,24 @@ export class TngApiTab {
 
   private async handleExportSalsaSightlines(format: TngSightlineExportFormat): Promise<void> {
     if (this.busy) return;
-    const sim = this.getSelectedSim();
-    const snap = this.getSelectedSnap();
-    const config = this.salsaConfigSelect.value || 'n1000d2-fullbox';
-    const instrument = this.salsaInstrumentSelect.value || 'COS-G130M';
-    const ion = this.salsaIonSelect.value || 'OVI';
-    const localPath = this.salsaLocalPathInput.value.trim();
+    const selection = this.getCurrentSalsaArchiveSelection();
+    const { sim, snap, config, instrument, ion } = selection;
+    const currentContext: SalsaSightlineMatchContext = {
+      ...selection,
+      subhaloPosCkpcH: this.activeCutoutPosCkpcH,
+    };
+    const reusableSightlines = resolveReusableMatchedSightlines(
+      this.lastMatchedSightlines,
+      this.lastMatchedSightlinesContext,
+      currentContext,
+    );
+    const localPath = resolveEffectiveSalsaLocalPath(
+      this.salsaLocalPathInput.value,
+      this.salsaLocalPathSelection,
+      selection,
+    );
 
-    if (this.lastMatchedSightlines.length === 0 && !this.activeCutoutPosCkpcH) {
+    if (!reusableSightlines && !this.activeCutoutPosCkpcH) {
       this.setSalsaStatus(
         'Load a cutout or match sightlines first to export sightline tables.',
         'error',
@@ -3438,13 +3554,13 @@ export class TngApiTab {
     this.setSalsaStatus(`Exporting SALSA sightlines as ${format.toUpperCase()}...`, 'loading');
     try {
       const result = await exportTngSightlines(
-        this.lastMatchedSightlines.length > 0
+        reusableSightlines
           ? {
               format,
               sim,
               snap,
               config,
-              sightlines: this.lastMatchedSightlines,
+              sightlines: reusableSightlines,
             }
           : {
               format,
@@ -3456,7 +3572,7 @@ export class TngApiTab {
               subhalo_pos_ckpc_h: this.activeCutoutPosCkpcH ?? undefined,
               max_b_kpc: 250,
               limit: 32,
-              local_path: localPath.length > 0 ? localPath : undefined,
+              local_path: localPath,
             },
         this.getSessionApiKey(),
       );
@@ -3509,6 +3625,7 @@ export class TngApiTab {
           this.salsaPickModeSelect.value = 'index';
           this.salsaRayIndexWrapEl.hidden = false;
           this.salsaRayIndexInput.value = String(item.ray_index);
+          this.syncSalsaSelectionState();
           void this.handleLoadSalsaSpectrum();
         });
       frag.appendChild(chip);
