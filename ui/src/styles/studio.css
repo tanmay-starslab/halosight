@@ -1043,8 +1043,8 @@ button {
   right: 0;
   top: 50%;
   transform: translateY(-55%);
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   border-radius: 999px;
   display: grid;
   place-items: center;
@@ -3455,8 +3455,8 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: none;
   border-radius: 999px;
@@ -5165,6 +5165,10 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
 
 .hf-status.error {
   color: #f87171;
+}
+
+[data-theme='light'] .hf-status.error {
+  color: #b91c1c;
 }
 
 .hf-actions {
@@ -8717,7 +8721,8 @@ input[type='range'].studio-range:focus-visible {
 .spectra-caliper-clear,
 [data-caliper-latex],
 .spectra-caliper-latex {
-  height: 18px;
+  min-height: 24px;
+  min-width: 24px;
   padding: 0 6px;
   border-radius: 5px;
   font-family: var(--font-sans);
@@ -9999,7 +10004,8 @@ input[type='range'].studio-range:focus-visible {
 }
 
 .spectra-xcorr-ref-btn {
-  height: 18px;
+  min-height: 24px;
+  min-width: 24px;
   padding: 0 5px;
   border-radius: 4px;
   border: 1px solid transparent;
@@ -10675,8 +10681,8 @@ input[type='range'].studio-range:focus-visible {
 }
 
 .se-ref-clear {
-  width: 16px;
-  height: 16px;
+  width: 24px;
+  height: 24px;
   border-radius: 50%;
   display: inline-flex;
   align-items: center;
@@ -13213,8 +13219,8 @@ html[data-font-scale='120'] {
 .settings-search-clear {
   position: absolute;
   right: 6px;
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -15747,8 +15753,8 @@ html[data-font-scale='120'] {
 }
 
 .rcm-del-btn {
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   border-radius: 5px;
   display: grid;
   place-items: center;
@@ -15759,6 +15765,11 @@ html[data-font-scale='120'] {
 .rcm-del-btn:hover {
   background: rgba(239, 68, 68, 0.16);
   color: #f87171;
+}
+
+[data-theme='light'] .rcm-del-btn:hover {
+  background: rgba(185, 28, 28, 0.12);
+  color: #b91c1c;
 }
 
 .rcm-main {

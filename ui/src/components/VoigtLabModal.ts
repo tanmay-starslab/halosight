@@ -823,6 +823,20 @@ export class VoigtLabModal {
   private contNodesInfoEl!: HTMLElement;
 
   private ro: ResizeObserver | null = null;
+  private readonly onWindowPointerUp = (): void => {
+    if (this.draggingCompIdx !== null) {
+      this.draggingCompIdx = null;
+      this.canvasEl.classList.remove('is-dragging');
+      this.renderComponentTable();
+    }
+  };
+  private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === 'Escape' && this.openState) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.close();
+    }
+  };
   private unsubStore: (() => void) | null = null;
 
   constructor(opts: VoigtLabModalOptions = {}) {
@@ -1207,13 +1221,7 @@ export class VoigtLabModal {
     // Canvas pointer interactions (drag component tick, click-to-place, hover readout)
     this.canvasEl.addEventListener('pointerdown', (ev) => this.onCanvasPointerDown(ev));
     this.canvasEl.addEventListener('pointermove', (ev) => this.onCanvasPointerMove(ev));
-    window.addEventListener('pointerup', () => {
-      if (this.draggingCompIdx !== null) {
-        this.draggingCompIdx = null;
-        this.canvasEl.classList.remove('is-dragging');
-        this.renderComponentTable();
-      }
-    });
+    window.addEventListener('pointerup', this.onWindowPointerUp);
     this.canvasEl.addEventListener('pointerleave', () => {
       this.hoverVel = null;
       this.hoverReadoutEl.textContent =
@@ -1221,13 +1229,7 @@ export class VoigtLabModal {
       this.drawCanvas();
     });
 
-    window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && this.openState) {
-        e.preventDefault();
-        e.stopPropagation();
-        this.close();
-      }
-    });
+    window.addEventListener('keydown', this.onWindowKeyDown);
 
     this.ro = new ResizeObserver(() => {
       if (this.openState) this.drawCanvas();
@@ -2616,6 +2618,8 @@ export class VoigtLabModal {
   }
 
   destroy(): void {
+    window.removeEventListener('pointerup', this.onWindowPointerUp);
+    window.removeEventListener('keydown', this.onWindowKeyDown);
     this.ro?.disconnect();
     this.unsubStore?.();
     this.el.remove();

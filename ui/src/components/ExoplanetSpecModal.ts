@@ -1,6 +1,7 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
+import { safeFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -1095,32 +1096,32 @@ export class ExoplanetSpecModal {
     this.kpiStripEl.innerHTML = `
       <div class="exospec-kpi">
         <span class="exospec-kpi-label">${formatMathHtml('Scale Height $H$ & $\\mu$')}</span>
-        <span class="exospec-kpi-val mono">${d.scale_height_km.toFixed(1)} km</span>
-        <span class="exospec-kpi-sub">μ = ${d.mean_mol_weight_amu.toFixed(2)} amu | g = ${d.surface_gravity_ms2.toFixed(1)} m/s<sup>2</sup></span>
+        <span class="exospec-kpi-val mono">${safeFixed(d.scale_height_km, 1)} km</span>
+        <span class="exospec-kpi-sub">μ = ${safeFixed(d.mean_mol_weight_amu, 2)} amu | g = ${safeFixed(d.surface_gravity_ms2, 1)} m/s<sup>2</sup></span>
       </div>
       <div class="exospec-kpi">
         <span class="exospec-kpi-label">${formatMathHtml('Baseline $(R_p/R_\\star)^2$')}</span>
-        <span class="exospec-kpi-val mono">${Math.round(d.baseline_transit_ppm).toLocaleString()} ppm</span>
-        <span class="exospec-kpi-sub">${radiusStr} | 1<i>H</i> = ${d.scale_height_signal_ppm.toFixed(1)} ppm</span>
+        <span class="exospec-kpi-val mono">${Number.isFinite(d.baseline_transit_ppm) ? Math.round(d.baseline_transit_ppm).toLocaleString() : '—'} ppm</span>
+        <span class="exospec-kpi-sub">${radiusStr} | 1<i>H</i> = ${safeFixed(d.scale_height_signal_ppm, 1)} ppm</span>
       </div>
       <div class="exospec-kpi">
         <span class="exospec-kpi-label">Bandpass Amplitude</span>
-        <span class="exospec-kpi-val mono">${d.transit_amplitude_ppm.toFixed(0)} ppm</span>
-        <span class="exospec-kpi-sub"><i>P</i><sub>cloud</sub> = ${pCloudStr} | Haze ${d.haze_factor.toFixed(1)}×</span>
+        <span class="exospec-kpi-val mono">${safeFixed(d.transit_amplitude_ppm, 0)} ppm</span>
+        <span class="exospec-kpi-sub"><i>P</i><sub>cloud</sub> = ${pCloudStr} | Haze ${safeFixed(d.haze_factor, 1)}×</span>
       </div>
       <div class="exospec-kpi">
         <span class="exospec-kpi-label">Strongest Detection</span>
-        <span class="exospec-kpi-val mono">${topDet ? `${speciesHtml(topDet.species_id)} ${topDet.detection_sigma.toFixed(1)}σ` : '—'}</span>
-        <span class="exospec-kpi-sub">${d.n_transits} transit${d.n_transits === 1 ? '' : 's'} | χ<sup>2</sup><sub>ν</sub> = ${d.chi2_reduced.toFixed(2)}</span>
+        <span class="exospec-kpi-val mono">${topDet ? `${speciesHtml(topDet.species_id)} ${safeFixed(topDet.detection_sigma, 1)}σ` : '—'}</span>
+        <span class="exospec-kpi-sub">${d.n_transits} transit${d.n_transits === 1 ? '' : 's'} | χ<sup>2</sup><sub>ν</sub> = ${safeFixed(d.chi2_reduced, 2)}</span>
       </div>
       <div class="exospec-kpi">
         <span class="exospec-kpi-label">${formatMathHtml('Secondary Eclipse $F_p/F_\\star$')}</span>
-        <span class="exospec-kpi-val mono">${d.peak_eclipse_ppm.toFixed(0)} ppm</span>
-        <span class="exospec-kpi-sub">Peak | Mean ${d.mean_eclipse_ppm.toFixed(0)} ppm</span>
+        <span class="exospec-kpi-val mono">${safeFixed(d.peak_eclipse_ppm, 0)} ppm</span>
+        <span class="exospec-kpi-sub">Peak | Mean ${safeFixed(d.mean_eclipse_ppm, 0)} ppm</span>
       </div>
       <div class="exospec-kpi">
         <span class="exospec-kpi-label">${formatMathHtml('Brightness Temp $T_B$')}</span>
-        <span class="exospec-kpi-val mono">${Math.round(d.mean_brightness_temp_k)} K</span>
+        <span class="exospec-kpi-val mono">${Number.isFinite(d.mean_brightness_temp_k) ? Math.round(d.mean_brightness_temp_k) : '—'} K</span>
         <span class="exospec-kpi-sub">${d.has_thermal_inversion ? 'Stratospheric Inversion' : 'Non-Inverted Guillot'}</span>
       </div>
     `;
