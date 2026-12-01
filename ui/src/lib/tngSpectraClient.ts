@@ -579,18 +579,50 @@ function resolveHeaders(apiKey?: string, includeJson = false): Record<string, st
   return headers;
 }
 
+export class TngSpectraNotFoundError extends Error {
+  readonly requestedFilename: string | null;
+  readonly availableFiles: TngSpectraFileEntry[];
+
+  constructor(
+    message: string,
+    requestedFilename: string | null = null,
+    availableFiles: TngSpectraFileEntry[] = [],
+  ) {
+    super(message);
+    this.name = 'TngSpectraNotFoundError';
+    this.requestedFilename = requestedFilename;
+    this.availableFiles = availableFiles;
+  }
+}
+
 async function parseJsonOrThrow<T>(res: Response, fallbackPrefix: string): Promise<T> {
   if (!res.ok) {
     let detail = `${fallbackPrefix} (HTTP ${res.status})`;
+    let requestedFilename: string | null = null;
+    let availableFiles: TngSpectraFileEntry[] = [];
     try {
-      const body = (await res.json()) as { error?: string; message?: string };
+      const body = (await res.json()) as {
+        error?: string;
+        message?: string;
+        requested_filename?: string;
+        available_files?: TngSpectraFileEntry[];
+      };
       if (typeof body.error === 'string' && body.error.trim()) {
         detail = body.error.trim();
       } else if (typeof body.message === 'string' && body.message.trim()) {
         detail = body.message.trim();
       }
+      if (typeof body.requested_filename === 'string' && body.requested_filename.trim()) {
+        requestedFilename = body.requested_filename.trim();
+      }
+      if (Array.isArray(body.available_files)) {
+        availableFiles = body.available_files;
+      }
     } catch {
       // keep HTTP status message
+    }
+    if (res.status === 404 && (requestedFilename || availableFiles.length > 0)) {
+      throw new TngSpectraNotFoundError(detail, requestedFilename, availableFiles);
     }
     throw new Error(detail);
   }
@@ -1010,6 +1042,117 @@ export function filterConfigsForSimulation(
   const allowed = new Set(sim.sightline_configs);
   const filtered = configs.filter((c) => allowed.has(c.key));
   return filtered.length > 0 ? filtered : configs;
+}
+
+/**
+ * Return LOS integral fields (`dm`, `frm`) supported by the chosen simulation.
+ * Returns an empty array when the simulation hosts no SALSA LOS integrals (e.g. `TNG-Cluster`
+ * or non-SALSA cutout simulations like `TNG100-1`).
+ */
+export function filterIntegralFieldsForSimulation(
+  simName: string,
+  allFields: SalsaIntegralFieldSpec[],
+  sims: SalsaSimulationSpec[] = FALLBACK_SALSA_SIMULATIONS,
+): SalsaIntegralFieldSpec[] {
+  const sim = sims.find((s) => s.name === simName);
+  if (!sim || !Array.isArray(sim.integral_fields) || sim.integral_fields.length === 0) {
+    return [];
+  }
+  const allowed = new Set(sim.integral_fields);
+  return allFields.filter((f) => allowed.has(f.key));
+}
+
+/**
+ * Resolve which simulations are selectable in `TngApiTab` for the active load mode.
+ * - `spectra_only`: all published SALSA simulations (including spectra-only partner sims
+ *   `Eagle100-1` and `Simba100-1`).
+ * - `cutout_only` and `cutout_and_spectra`: only backend-supported TNG cutout simulations
+ *   (excluding spectra-only partner sims so cutout / subhalo / merger-tree requests never 400).
+ */
+export function resolveSimulationSelectionForLoadMode<T extends { name: string }>(
+  loadMode: TngLoadMode,
+  cutoutSims: T[],
+  salsaSims: SalsaSimulationSpec[],
+  previousSim: string,
+): {
+  mode: 'spectra_only' | 'cutout';
+  allowedNames: string[];
+  selectedSim: string;
+} {
+  if (loadMode === 'spectra_only') {
+    const allowedNames = salsaSims.map((s) => s.name);
+    const selectedSim = allowedNames.includes(previousSim)
+      ? previousSim
+      : (allowedNames[0] ?? 'TNG50-1');
+    return { mode: 'spectra_only', allowedNames, selectedSim };
+  }
+
+  const allowedNames = cutoutSims.map((s) => s.name);
+  const fallback = allowedNames.includes('TNG50-1')
+    ? 'TNG50-1'
+    : (allowedNames[0] ?? 'TNG50-1');
+  const selectedSim = allowedNames.includes(previousSim) ? previousSim : fallback;
+  return { mode: 'cutout', allowedNames, selectedSim };
+}
+
+/**
+ * Case-insensitive multi-token filter for hosted SALSA files (spectra + DM/FRM integrals).
+ * Matches against filename, simulation, z_tag (with or without `z=`), config, instrument,
+ * ion/integral field, and `integral`/`los` keywords for integral archives.
+ */
+export function filterSalsaHostedFiles(
+  files: TngSpectraFileEntry[],
+  query: string,
+): TngSpectraFileEntry[] {
+  const trimmed = query.trim().toLowerCase();
+  if (!trimmed) return files;
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return files;
+  return files.filter((file) => {
+    const haystack = [
+      file.filename,
+      file.sim,
+      file.z_tag,
+      `z=${file.z_tag}`,
+      file.config,
+      file.instrument,
+      file.ion,
+      file.is_integral ? 'integral los' : 'spectrum spectra',
+      file.cached_locally ? 'ssd cached' : '',
+    ]
+      .join(' ')
+      .toLowerCase();
+    return tokens.every((tok) => haystack.includes(tok));
+  });
+}
+
+/**
+ * Given a sightline config key (e.g. `n50d2-rndzoomhalos`) and the current simulation,
+ * return the current simulation if it supports that config, otherwise the first active
+ * SALSA simulation that supports it (e.g. `TNG-Cluster` for `n50d2-rndzoomhalos`).
+ */
+export function preferredSimulationForConfig(
+  configKey: string,
+  currentSim: string,
+  sims: SalsaSimulationSpec[] = FALLBACK_SALSA_SIMULATIONS,
+): string {
+  const cur = sims.find((s) => s.name === currentSim);
+  if (cur && cur.sightline_configs.includes(configKey)) {
+    return currentSim;
+  }
+  const supporting = sims.find((s) => s.sightline_configs.includes(configKey));
+  return supporting ? supporting.name : currentSim;
+}
+
+/**
+ * Map a TNG snapshot number (e.g. `99`, `59`, `13`) to its canonical SALSA `z_tag` (`"0.0"`, `"0.7"`, `"6.0"`).
+ */
+export function zTagForSalsaSnapshot(
+  snap: number,
+  epochs: SalsaEpochSpec[] = FALLBACK_SALSA_REDSHIFTS,
+): string | undefined {
+  const found = epochs.find((e) => e.tng_snapshot === snap);
+  return found?.z_tag;
 }
 
 export interface SalsaPickValidationResult {

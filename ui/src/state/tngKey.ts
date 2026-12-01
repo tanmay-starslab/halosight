@@ -1,8 +1,13 @@
 /**
- * Shared IllustrisTNG session API key state (in-memory + tab-only `sessionStorage`).
- * Never written to `localStorage` or disk. Shared across `TngApiTab` and `SettingsModal`.
+ * Shared IllustrisTNG API key state.
+ * Persists across browser sessions in `localStorage` by default, with an explicit
+ * `Session only` opt-in toggle (`sessionStorage`) and `clearTngApiKey()` forget control.
+ * Never logged, exported in configs/reports, or written to server disk.
+ * Shared across `TngApiTab` and `SettingsModal`.
  */
 
+const LOCAL_KEY_STORAGE = 'cgs_tng_api_key';
+const SESSION_ONLY_STORAGE = 'cgs_tng_session_only';
 const SESSION_KEY_STORAGE = 'cgs_tng_session_api_key';
 const SESSION_REMEMBER_STORAGE = 'cgs_tng_remember_session';
 
@@ -59,48 +64,143 @@ export function cleanTngApiKey(raw: string): string {
   return cleaned;
 }
 
-/**
- * Default to `true` (keep in tab `sessionStorage`) unless explicitly unchecked by the user.
- */
-export function isTngRememberSessionEnabled(): boolean {
+function safeGetItem(storage: Storage | undefined, key: string): string | null {
   try {
-    const raw = sessionStorage.getItem(SESSION_REMEMBER_STORAGE);
-    if (raw === '0' || raw === 'false') return false;
-    return true;
+    return storage?.getItem(key) ?? null;
   } catch {
-    return true;
+    return null;
   }
 }
 
-export function setTngRememberSessionEnabled(enabled: boolean): void {
+function safeSetItem(storage: Storage | undefined, key: string, value: string): void {
   try {
-    sessionStorage.setItem(SESSION_REMEMBER_STORAGE, enabled ? '1' : '0');
-    if (enabled && memoryApiKey) {
-      sessionStorage.setItem(SESSION_KEY_STORAGE, memoryApiKey);
-    } else if (!enabled) {
-      sessionStorage.removeItem(SESSION_KEY_STORAGE);
-    }
+    storage?.setItem(key, value);
   } catch {
-    // sessionStorage unavailable
+    // storage unavailable
   }
+}
+
+function safeRemoveItem(storage: Storage | undefined, key: string): void {
+  try {
+    storage?.removeItem(key);
+  } catch {
+    // storage unavailable
+  }
+}
+
+function getLocalStorage(): Storage | undefined {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function getSessionStorage(): Storage | undefined {
+  try {
+    return typeof sessionStorage !== 'undefined' ? sessionStorage : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Returns `true` when the user opted into `Session only` mode (`sessionStorage`).
+ * Defaults to `false` (persistent `localStorage` across sessions).
+ */
+export function isTngSessionOnlyMode(): boolean {
+  const raw = safeGetItem(getLocalStorage(), SESSION_ONLY_STORAGE);
+  if (raw === '1' || raw === 'true') return true;
+  if (raw === '0' || raw === 'false') return false;
+  return false;
+}
+
+/**
+ * Toggle between persistent `localStorage` (default, `sessionOnly = false`) and
+ * tab-scoped `sessionStorage` (`sessionOnly = true`). Moves any active key cleanly
+ * between stores without losing it.
+ */
+export function setTngSessionOnlyMode(sessionOnly: boolean): void {
+  hydrateOnce();
+  const ls = getLocalStorage();
+  const ss = getSessionStorage();
+  safeSetItem(ls, SESSION_ONLY_STORAGE, sessionOnly ? '1' : '0');
+  safeSetItem(ss, SESSION_REMEMBER_STORAGE, sessionOnly ? '0' : '1');
+  if (sessionOnly) {
+    safeRemoveItem(ls, LOCAL_KEY_STORAGE);
+    if (memoryApiKey) {
+      safeSetItem(ss, SESSION_KEY_STORAGE, memoryApiKey);
+    } else {
+      safeRemoveItem(ss, SESSION_KEY_STORAGE);
+    }
+  } else {
+    safeRemoveItem(ss, SESSION_KEY_STORAGE);
+    if (memoryApiKey) {
+      safeSetItem(ls, LOCAL_KEY_STORAGE, memoryApiKey);
+    } else {
+      safeRemoveItem(ls, LOCAL_KEY_STORAGE);
+    }
+  }
+}
+
+/**
+ * Backwards-compatible alias: returns `true` when persistent storage is enabled
+ * (i.e. NOT in session-only mode).
+ */
+export function isTngRememberSessionEnabled(): boolean {
+  return !isTngSessionOnlyMode();
+}
+
+/**
+ * Backwards-compatible alias: `enabled = true` persists across sessions (`localStorage`),
+ * `enabled = false` switches to `Session only` (`sessionStorage`).
+ */
+export function setTngRememberSessionEnabled(enabled: boolean): void {
+  setTngSessionOnlyMode(!enabled);
 }
 
 function hydrateOnce(): void {
   if (initialized) return;
   initialized = true;
-  if (!isTngRememberSessionEnabled()) return;
-  try {
-    const saved = sessionStorage.getItem(SESSION_KEY_STORAGE);
+  const ls = getLocalStorage();
+  const ss = getSessionStorage();
+  const sessionOnly = isTngSessionOnlyMode();
+
+  if (sessionOnly) {
+    safeRemoveItem(ls, LOCAL_KEY_STORAGE);
+    const saved = safeGetItem(ss, SESSION_KEY_STORAGE);
     if (saved) {
       const cleaned = cleanTngApiKey(saved);
       memoryApiKey = cleaned;
       if (cleaned !== saved) {
-        if (cleaned) sessionStorage.setItem(SESSION_KEY_STORAGE, cleaned);
-        else sessionStorage.removeItem(SESSION_KEY_STORAGE);
+        if (cleaned) safeSetItem(ss, SESSION_KEY_STORAGE, cleaned);
+        else safeRemoveItem(ss, SESSION_KEY_STORAGE);
       }
     }
-  } catch {
-    // sessionStorage unavailable
+    return;
+  }
+
+  // Persistent mode (default): prefer localStorage, migrating any legacy sessionStorage key.
+  const localSaved = safeGetItem(ls, LOCAL_KEY_STORAGE);
+  if (localSaved) {
+    const cleaned = cleanTngApiKey(localSaved);
+    memoryApiKey = cleaned;
+    if (cleaned !== localSaved) {
+      if (cleaned) safeSetItem(ls, LOCAL_KEY_STORAGE, cleaned);
+      else safeRemoveItem(ls, LOCAL_KEY_STORAGE);
+    }
+    safeRemoveItem(ss, SESSION_KEY_STORAGE);
+    return;
+  }
+
+  const legacySessionSaved = safeGetItem(ss, SESSION_KEY_STORAGE);
+  if (legacySessionSaved) {
+    const cleaned = cleanTngApiKey(legacySessionSaved);
+    memoryApiKey = cleaned;
+    if (cleaned) {
+      safeSetItem(ls, LOCAL_KEY_STORAGE, cleaned);
+    }
+    safeRemoveItem(ss, SESSION_KEY_STORAGE);
   }
 }
 
@@ -109,24 +209,31 @@ export function getTngSessionApiKey(): string | undefined {
   return memoryApiKey.length > 0 ? memoryApiKey : undefined;
 }
 
-export function setTngSessionApiKey(raw: string, remember?: boolean): string {
+export function setTngSessionApiKey(raw: string, rememberAcrossSessions?: boolean): string {
   hydrateOnce();
   const cleaned = cleanTngApiKey(raw);
   const changed = cleaned !== memoryApiKey;
   memoryApiKey = cleaned;
 
-  const shouldRemember = remember !== undefined ? remember : isTngRememberSessionEnabled();
-  try {
-    if (remember !== undefined) {
-      sessionStorage.setItem(SESSION_REMEMBER_STORAGE, shouldRemember ? '1' : '0');
-    }
-    if (shouldRemember && cleaned) {
-      sessionStorage.setItem(SESSION_KEY_STORAGE, cleaned);
-    } else {
-      sessionStorage.removeItem(SESSION_KEY_STORAGE);
-    }
-  } catch {
-    // sessionStorage unavailable
+  const ls = getLocalStorage();
+  const ss = getSessionStorage();
+  const sessionOnly =
+    rememberAcrossSessions !== undefined ? !rememberAcrossSessions : isTngSessionOnlyMode();
+
+  if (rememberAcrossSessions !== undefined) {
+    safeSetItem(ls, SESSION_ONLY_STORAGE, sessionOnly ? '1' : '0');
+    safeSetItem(ss, SESSION_REMEMBER_STORAGE, sessionOnly ? '0' : '1');
+  }
+
+  if (!cleaned) {
+    safeRemoveItem(ls, LOCAL_KEY_STORAGE);
+    safeRemoveItem(ss, SESSION_KEY_STORAGE);
+  } else if (sessionOnly) {
+    safeRemoveItem(ls, LOCAL_KEY_STORAGE);
+    safeSetItem(ss, SESSION_KEY_STORAGE, cleaned);
+  } else {
+    safeRemoveItem(ss, SESSION_KEY_STORAGE);
+    safeSetItem(ls, LOCAL_KEY_STORAGE, cleaned);
   }
 
   if (changed) {
@@ -141,10 +248,26 @@ export function setTngSessionApiKey(raw: string, remember?: boolean): string {
   return cleaned;
 }
 
+/**
+ * Explicitly forget/clear the TNG API key from memory, `localStorage`, and `sessionStorage`.
+ */
+export function clearTngApiKey(): void {
+  setTngSessionApiKey('');
+}
+
 export function subscribeTngSessionApiKey(listener: KeyListener): () => void {
   hydrateOnce();
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
   };
+}
+
+/**
+ * Reset module hydration state for isolated unit tests.
+ */
+export function resetTngKeyStateForTests(): void {
+  memoryApiKey = '';
+  initialized = false;
+  listeners.clear();
 }
