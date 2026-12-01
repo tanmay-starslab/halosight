@@ -7005,12 +7005,12 @@ export class SpectraPane {
       this.localSurveyBtn.disabled = this.localSurveyBusy;
       this.localSurveyBtn.classList.toggle('is-busy', this.localSurveyBusy);
       if (this.localSurveyBusy) {
-        this.localSurveyBtn.title = `Casting ${this.localSurveySelectedCount} SALSA Voronoi rays in parallel…`;
+        this.localSurveyBtn.dataset.tip = `Casting ${this.localSurveySelectedCount} SALSA Voronoi rays in parallel…`;
       } else if (hasSurvey && this.localSurveyElapsedMs !== null) {
         const sec = (this.localSurveyElapsedMs / 1000).toFixed(2);
-        this.localSurveyBtn.title = `Re-cast survey (last: ${this.localSurveyEntries.length} rays in ${sec}s, ${this.localSurveyModel})`;
+        this.localSurveyBtn.dataset.tip = `Re-cast survey (last: ${this.localSurveyEntries.length} rays in ${sec}s, ${this.localSurveyModel})`;
       } else {
-        this.localSurveyBtn.title = `Cast ${this.localSurveySelectedCount} exact SALSA rays in parallel (/api/simulation/cast-survey)`;
+        this.localSurveyBtn.dataset.tip = `Cast ${this.localSurveySelectedCount} exact SALSA rays in parallel (/api/simulation/cast-survey)`;
       }
     }
     if (this.localSurveyCaretBtn) {
@@ -7258,25 +7258,25 @@ export class SpectraPane {
           const posInMatches = this.finderMatches.findIndex((m) => m.id === this.activeHosted?.sid);
           const posLabel = posInMatches >= 0 ? String(posInMatches + 1) : matchCount > 0 ? '–' : '0';
           this.sightlineIndexEl.innerHTML = `Ray ${posLabel} / ${matchCount} <span class="sightline-filtered-tag">(filtered)</span>`;
-          this.sightlineIndexEl.title = `Smart Sightline Finder (⌘J) — ${matchCount} matching of ${this.activeHosted.catalogSize} total rays`;
+          this.sightlineIndexEl.dataset.tip = `${matchCount} matching of ${this.activeHosted.catalogSize} total rays`;
           if (this.sfPrevBtn) {
             this.sfPrevBtn.disabled = matchCount === 0;
-            this.sfPrevBtn.title = 'Previous matching sightline (←)';
+            this.sfPrevBtn.dataset.tipTitle = 'Previous matching sightline';
           }
           if (this.sfNextBtn) {
             this.sfNextBtn.disabled = matchCount === 0;
-            this.sfNextBtn.title = 'Next matching sightline (→)';
+            this.sfNextBtn.dataset.tipTitle = 'Next matching sightline';
           }
         } else {
           this.sightlineIndexEl.textContent = `Ray ${this.activeHosted.sightlineIndex + 1} / ${this.activeHosted.catalogSize}`;
-          this.sightlineIndexEl.title = 'Open Smart Sightline Finder & Scientific Filter (⌘J / Ctrl+J)';
+          this.sightlineIndexEl.dataset.tip = 'Query and rank sightlines by Strong O VI, LLS/DLA, Multiphase, Outflow, or Disk geometry.';
           if (this.sfPrevBtn) {
             this.sfPrevBtn.disabled = false;
-            this.sfPrevBtn.title = 'Previous hosted sightline (←)';
+            this.sfPrevBtn.dataset.tipTitle = 'Previous Sightline';
           }
           if (this.sfNextBtn) {
             this.sfNextBtn.disabled = false;
-            this.sfNextBtn.title = 'Next hosted sightline (→)';
+            this.sfNextBtn.dataset.tipTitle = 'Next Sightline';
           }
         }
         if (this.sightlineBEl) {

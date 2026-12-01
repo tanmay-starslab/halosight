@@ -12965,6 +12965,18 @@ input[type='range'].studio-range:focus-visible {
   transform: none !important;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .cgs-tooltip-card {
+    transition: none !important;
+    transform: none !important;
+  }
+}
+
+/* Prevent any stray CSS attr() pseudo-tooltip from double-rendering alongside .cgs-tooltip-card */
+[data-tooltip]::after {
+  content: none !important;
+}
+
 [data-theme='light'] .cgs-tooltip-card {
   background: rgba(254, 254, 251, 0.98);
   color: #111318;
