@@ -1387,3 +1387,136 @@ export function formatArchiveProgress(job: TngArchiveDownloadJob): ArchiveProgre
     isTerminal: job.status === 'completed' || job.status === 'failed',
   };
 }
+
+export interface SalsaArchiveSelection {
+  sim: string;
+  snap: number;
+  config: string;
+  instrument: string;
+  ion: string;
+}
+
+export interface SalsaSightlineMatchContext extends SalsaArchiveSelection {
+  subhaloPosCkpcH: [number, number, number] | null;
+}
+
+export interface ActiveTngCutoutPos {
+  sim: string;
+  snap: number;
+  posCkpcH: [number, number, number];
+}
+
+/**
+ * Return the active cutout's subhalo position only when it belongs to the target
+ * simulation and snapshot; prevents rematching a cutout's coordinates against a
+ * different simulation or snapshot.
+ */
+export function resolveActiveCutoutPosForSelection(
+  activeCutout: ActiveTngCutoutPos | null | undefined,
+  target: Pick<SalsaArchiveSelection, 'sim' | 'snap'>,
+): [number, number, number] | null {
+  if (!activeCutout) return null;
+  if (activeCutout.sim.trim() !== target.sim.trim()) return null;
+  if (activeCutout.snap !== target.snap) return null;
+  return [
+    activeCutout.posCkpcH[0],
+    activeCutout.posCkpcH[1],
+    activeCutout.posCkpcH[2],
+  ];
+}
+
+/**
+ * Canonical key for a SALSA spectra archive selection (sim, snap, config, instrument, ion).
+ */
+export function salsaArchiveSelectionKey(sel: SalsaArchiveSelection): string {
+  return [
+    sel.sim.trim(),
+    String(sel.snap),
+    sel.config.trim(),
+    sel.instrument.trim(),
+    sel.ion.trim(),
+  ].join('|');
+}
+
+export function matchesSalsaArchiveSelection(
+  a: SalsaArchiveSelection | null | undefined,
+  b: SalsaArchiveSelection | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return salsaArchiveSelectionKey(a) === salsaArchiveSelectionKey(b);
+}
+
+/**
+ * Only auto-populate the SALSA local-path input when a spectra archive download finishes
+ * and the UI selection still matches the job's requested selection.
+ */
+export function shouldAutoPopulateSalsaLocalPath(
+  job: Pick<TngArchiveDownloadJob, 'local_path' | 'integral_field'>,
+  requestedSelection: SalsaArchiveSelection | null | undefined,
+  currentSelection: SalsaArchiveSelection,
+): boolean {
+  const path = typeof job.local_path === 'string' ? job.local_path.trim() : '';
+  if (!path) return false;
+  if (job.integral_field) return false;
+  return matchesSalsaArchiveSelection(requestedSelection, currentSelection);
+}
+
+/**
+ * Return the local HDF5 path to forward for a SALSA request, suppressing any
+ * auto-populated path whose bound selection no longer matches the target request.
+ */
+export function resolveEffectiveSalsaLocalPath(
+  inputPath: string,
+  boundSelection: SalsaArchiveSelection | null | undefined,
+  targetSelection: SalsaArchiveSelection,
+): string | undefined {
+  const trimmed = inputPath.trim();
+  if (!trimmed) return undefined;
+  if (boundSelection && !matchesSalsaArchiveSelection(boundSelection, targetSelection)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+/**
+ * Return true only when an auto-populated SALSA local path is bound to a previous
+ * selection that no longer matches the new selection. Manually entered (unbound)
+ * paths return false so they are preserved across dropdown changes.
+ */
+export function shouldClearSalsaLocalPathOnSelectionChange(
+  boundSelection: SalsaArchiveSelection | null | undefined,
+  nextSelection: SalsaArchiveSelection,
+): boolean {
+  if (!boundSelection) return false;
+  return !matchesSalsaArchiveSelection(boundSelection, nextSelection);
+}
+
+export function matchesSalsaSightlineContext(
+  a: SalsaSightlineMatchContext | null | undefined,
+  b: SalsaSightlineMatchContext | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  if (!matchesSalsaArchiveSelection(a, b)) return false;
+  if (a.subhaloPosCkpcH === null || b.subhaloPosCkpcH === null) {
+    return a.subhaloPosCkpcH === b.subhaloPosCkpcH;
+  }
+  return (
+    a.subhaloPosCkpcH[0] === b.subhaloPosCkpcH[0] &&
+    a.subhaloPosCkpcH[1] === b.subhaloPosCkpcH[1] &&
+    a.subhaloPosCkpcH[2] === b.subhaloPosCkpcH[2]
+  );
+}
+
+/**
+ * Only reuse cached matched sightlines when they are non-empty and their match context
+ * matches the current selection and active cutout position.
+ */
+export function resolveReusableMatchedSightlines(
+  sightlines: TngSightlineEntry[],
+  matchedContext: SalsaSightlineMatchContext | null | undefined,
+  currentContext: SalsaSightlineMatchContext,
+): TngSightlineEntry[] | null {
+  if (sightlines.length === 0) return null;
+  if (!matchesSalsaSightlineContext(matchedContext, currentContext)) return null;
+  return sightlines;
+}
