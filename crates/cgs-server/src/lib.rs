@@ -9,6 +9,7 @@ pub mod blazar_neutrino_api;
 pub mod blind_finder_api;
 pub mod bounded_http;
 pub mod cache;
+pub mod camb_class_toolkit_api;
 pub mod camels_api;
 pub mod catalog_api;
 pub mod chat;
@@ -37,6 +38,7 @@ pub mod interop_api;
 pub mod jupyter_bridge;
 pub mod jwst_nebular_api;
 pub mod lensing_api;
+pub mod lenstronomy_toolkit_api;
 pub mod live_rpc;
 pub mod local_viz;
 pub mod lss_bao_api;
@@ -62,6 +64,7 @@ pub mod proto_disk_api;
 pub mod pynbody_toolkit_api;
 pub mod pyneb_toolkit_api;
 pub mod radio_api;
+pub mod ramses_toolkit_api;
 pub mod rebound_toolkit_api;
 pub mod regions_api;
 pub mod reionization_api;
@@ -1252,6 +1255,33 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         // CIGALE UV-to-Radio Energy-Balance SED Studio (Dual-Engine)
         .route("/api/toolkits/cigale/run", post(cigale_toolkit_run_handler))
         .route("/api/toolkits/cigale/status", get(cigale_toolkit_status_handler))
+        // RAMSES / Pymses AMR Octree Hydrodynamics Studio (Dual-Engine)
+        .route(
+            "/api/toolkits/ramses/run",
+            post(ramses_toolkit_api::ramses_toolkit_run_handler),
+        )
+        .route(
+            "/api/toolkits/ramses/status",
+            get(ramses_toolkit_api::ramses_toolkit_status_handler),
+        )
+        // CAMB / CLASS Boltzmann Cosmology Studio (Dual-Engine)
+        .route(
+            "/api/toolkits/camb-class/run",
+            post(camb_class_toolkit_api::camb_class_toolkit_run_handler),
+        )
+        .route(
+            "/api/toolkits/camb-class/status",
+            get(camb_class_toolkit_api::camb_class_toolkit_status_handler),
+        )
+        // lenstronomy Strong Gravitational Lensing Studio (Dual-Engine)
+        .route(
+            "/api/toolkits/lenstronomy/run",
+            post(lenstronomy_toolkit_api::lenstronomy_toolkit_run_handler),
+        )
+        .route(
+            "/api/toolkits/lenstronomy/status",
+            get(lenstronomy_toolkit_api::lenstronomy_toolkit_status_handler),
+        )
         // AREPO / SubLink Moving-Mesh Voronoi & Merger-Tree Studio (Dual-Engine)
         .route(
             "/api/toolkits/arepo-sublink/run",

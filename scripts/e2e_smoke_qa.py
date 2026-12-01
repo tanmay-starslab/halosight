@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Wave 65C Reusable Headless Playwright E2E Regression Suite for Cosmic Gas Studio.
+"""Wave 65C Reusable Headless Playwright E2E Regression Suite for HaloSight.
 
-Verifies 8 critical end-to-end invariants against a live Cosmic Gas Studio server:
+Verifies 8 critical end-to-end invariants against a live HaloSight server:
   1. Boot health (GET /api/health, 0 console errors, 0 uncaught page errors,
      0 failed local API requests).
   2. Responsive TopHeader <= 69px at both 1440x900 and 1024x700 viewports.
@@ -20,7 +20,7 @@ Verifies 8 critical end-to-end invariants against a live Cosmic Gas Studio serve
      validates a live .cgsproj.json snapshot via /api/project/validate (HTTP 200).
 
 Usage:
-  python scripts/e2e_smoke_qa.py --url http://127.0.0.1:19125
+  python scripts/e2e_smoke_qa.py --url http://127.0.0.1:8790
 
 Exits 0 when all 8 checks pass, 1 on any regression, and 2 if Playwright is missing.
 """
@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 import urllib.error
@@ -53,6 +54,61 @@ except ImportError as exc:  # pragma: no cover
 MAX_HEADER_HEIGHT_PX = 69.0
 EXPECTED_WORKFLOW_COUNT = 10
 EXPECTED_WORKFLOW_CATEGORIES = 5
+MAX_HEALTH_RESPONSE_BYTES = 1024 * 1024  # 1 MiB
+DEFAULT_SERVER_URL = "http://127.0.0.1:8790"
+
+
+def validate_base_url(url: str) -> str:
+    """Validate that url uses http:// or https:// and specifies a hostname."""
+    cleaned = url.strip().rstrip("/")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError(
+            f"Invalid server URL {url!r}: expected http:// or https:// with a hostname"
+        )
+    return cleaned
+
+
+def _origin_tuple(url: str) -> Optional[Tuple[str, str, int]]:
+    """Return normalized (scheme, hostname, effective_port) for http(s) URLs, else None."""
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    try:
+        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    except ValueError:
+        return None
+    return (scheme, parsed.hostname.lower(), port)
+
+
+def is_same_origin(request_url: str, base_url: str) -> bool:
+    """Return True iff request_url shares scheme, hostname, and effective port with base_url."""
+    req_origin = _origin_tuple(request_url)
+    base_origin = _origin_tuple(base_url)
+    return req_origin is not None and req_origin == base_origin
+
+
+def attach_origin_scoped_auth(context: object, base_url: str, auth_token: str) -> None:
+    """Attach Authorization: Bearer <token> only to requests matching base_url's origin."""
+    if "\r" in auth_token or "\n" in auth_token:
+        raise ValueError("Invalid CGS_AUTH_TOKEN: CR/LF characters are not allowed")
+    target_origin = _origin_tuple(validate_base_url(base_url))
+    if target_origin is None:
+        raise ValueError(f"Invalid server URL {base_url!r}")
+
+    def _route_handler(route: object) -> None:
+        req = getattr(route, "request")
+        req_url = str(getattr(req, "url", ""))
+        if _origin_tuple(req_url) == target_origin:
+            headers = dict(getattr(req, "headers", {}) or {})
+            if not any(k.lower() == "authorization" for k in headers):
+                headers["Authorization"] = f"Bearer {auth_token}"
+            getattr(route, "continue_")(headers=headers)
+        else:
+            getattr(route, "continue_")()
+
+    getattr(context, "route")("**/*", _route_handler)
 
 
 @dataclass
@@ -131,13 +187,29 @@ class RuntimeErrorTracker:
         return errs
 
 
-def fetch_health(base_url: str, timeout_s: float) -> dict:
-    health_url = f"{base_url.rstrip('/')}/api/health"
-    req = urllib.request.Request(health_url, headers={"Accept": "application/json"})
+def fetch_health(
+    base_url: str,
+    timeout_s: float,
+    auth_token: Optional[str] = None,
+) -> dict:
+    safe_base = validate_base_url(base_url)
+    health_url = f"{safe_base}/api/health"
+    headers = {"Accept": "application/json"}
+    token = auth_token if auth_token is not None else (os.environ.get("CGS_AUTH_TOKEN") or None)
+    if token:
+        if "\r" in token or "\n" in token:
+            raise ValueError("Invalid CGS_AUTH_TOKEN: CR/LF characters are not allowed")
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(health_url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         if resp.status != 200:
             raise AssertionError(f"GET /api/health returned HTTP {resp.status}")
-        raw = resp.read().decode("utf-8")
+        raw_bytes = resp.read(MAX_HEALTH_RESPONSE_BYTES + 1)
+        if len(raw_bytes) > MAX_HEALTH_RESPONSE_BYTES:
+            raise AssertionError(
+                f"GET /api/health response exceeded {MAX_HEALTH_RESPONSE_BYTES} bytes"
+            )
+        raw = raw_bytes.decode("utf-8")
         data = json.loads(raw)
         if not isinstance(data, dict):
             raise AssertionError(f"GET /api/health returned non-object JSON: {type(data)}")
@@ -529,12 +601,12 @@ def run_check(index: int, name: str, fn: Callable[[], str]) -> CheckResult:
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run Cosmic Gas Studio 8-invariant headless Playwright E2E regression suite."
+        description="Run HaloSight 8-invariant headless Playwright E2E regression suite."
     )
     parser.add_argument(
         "--url",
-        default="http://127.0.0.1:19125",
-        help="Base URL of the running cgs-server instance (default: http://127.0.0.1:19125)",
+        default=DEFAULT_SERVER_URL,
+        help=f"Base URL of the running cgs-server instance (default: {DEFAULT_SERVER_URL})",
     )
     parser.add_argument(
         "--timeout-ms",
@@ -557,10 +629,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
-    base_url = args.url.rstrip("/")
+    base_url = validate_base_url(args.url)
     timeout_ms = max(3000, int(args.timeout_ms))
+    auth_token = os.environ.get("CGS_AUTH_TOKEN") or None
+    if auth_token and ("\r" in auth_token or "\n" in auth_token):
+        raise ValueError("Invalid CGS_AUTH_TOKEN: CR/LF characters are not allowed")
 
-    print(f"=== Cosmic Gas Studio Headless Playwright E2E Smoke QA ({base_url}) ===")
+    print(f"=== HaloSight Headless Playwright E2E Smoke QA ({base_url}) ===")
 
     results: List[CheckResult] = []
     tracker = RuntimeErrorTracker(base_url)
@@ -585,6 +660,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             device_scale_factor=1,
             reduced_motion="reduce",
         )
+        if auth_token:
+            attach_origin_scoped_auth(context, base_url, auth_token)
         if not args.full_gpu:
             context.add_init_script(
                 """(() => {

@@ -8,17 +8,22 @@
 //!   and recomputes all dependent two-zone temperatures, intersections, abundances, and script
 //!   consistently (with clean auto-fallback to `native_rust`).
 
+use std::ffi::OsStr;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use axum::Json;
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
 use cgs_core::pyneb_toolkit::{
     DensityDiagnostic, PynebEngineMode, PynebExternalEngineStatus, PynebToolkitRequest,
-    PynebToolkitResponse, TempDiagnostic, run_pyneb_toolkit,
-    run_pyneb_toolkit_with_primary_override,
+    TempDiagnostic, run_pyneb_toolkit, run_pyneb_toolkit_with_primary_override,
 };
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{Mutex, Semaphore};
 
@@ -28,16 +33,133 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Bounded timeout for executing a local PyNeb `getCrossTemDen` call.
 const RUN_TIMEOUT: Duration = Duration::from_secs(6);
+/// Maximum stdout bytes buffered for toolkit probe and PyNeb JSON bridge responses (64 KiB).
+pub(crate) const TOOLKIT_PROBE_MAX_STDOUT_BYTES: usize = 64 * 1024;
 /// Maximum concurrent local Python subprocesses to prevent fork exhaustion.
 const MAX_CONCURRENT_SUBPROCESSES: usize = 2;
 /// Maximum wait to acquire a local subprocess slot before falling back to native Rust.
 const SEMAPHORE_WAIT: Duration = Duration::from_millis(1500);
+
+#[derive(Debug)]
+pub(crate) struct BoundedCommandOutput {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stderr: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub(crate) enum BoundedCommandError {
+    Spawn(std::io::Error),
+    Io(std::io::Error),
+    Timeout,
+}
+
+async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> Result<(Vec<u8>, bool), std::io::Error> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let remaining = limit.saturating_sub(buf.len());
+        if remaining > 0 {
+            let take = n.min(remaining);
+            buf.extend_from_slice(&chunk[..take]);
+            if n > remaining {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+    Ok((buf, truncated))
+}
+
+/// Spawn a subprocess with `stdin(null)`, `kill_on_drop(true)`, bounded async stdout/stderr
+/// readers, and explicit `child.kill().await` + `child.wait().await` reaping on timeout.
+/// Passing `max_stderr_bytes == 0` redirects stderr to `/dev/null`.
+pub(crate) async fn run_bounded_command<S: AsRef<OsStr>>(
+    program: &str,
+    args: &[S],
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<BoundedCommandOutput, BoundedCommandError> {
+    let capture_stderr = max_stderr_bytes > 0;
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(BoundedCommandError::Spawn)?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        BoundedCommandError::Io(std::io::Error::other("subprocess stdout pipe unavailable"))
+    })?;
+    let stderr = if capture_stderr {
+        Some(child.stderr.take().ok_or_else(|| {
+            BoundedCommandError::Io(std::io::Error::other("subprocess stderr pipe unavailable"))
+        })?)
+    } else {
+        None
+    };
+
+    let run_fut = async {
+        let stderr_fut = async {
+            match stderr {
+                Some(pipe) => read_bounded_stream(pipe, max_stderr_bytes).await,
+                None => Ok((Vec::new(), false)),
+            }
+        };
+        let (out_res, err_res, status_res) = tokio::join!(
+            read_bounded_stream(stdout, max_stdout_bytes),
+            stderr_fut,
+            child.wait()
+        );
+        let (stdout_bytes, stdout_truncated) = out_res.map_err(BoundedCommandError::Io)?;
+        let (stderr_bytes, _stderr_truncated) = err_res.map_err(BoundedCommandError::Io)?;
+        let status = status_res.map_err(BoundedCommandError::Io)?;
+        Ok::<_, BoundedCommandError>(BoundedCommandOutput {
+            status,
+            stdout: stdout_bytes,
+            stdout_truncated,
+            stderr: stderr_bytes,
+        })
+    };
+
+    match tokio::time::timeout(timeout, run_fut).await {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(BoundedCommandError::Timeout)
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct CachedProbe {
     status: PynebExternalEngineStatus,
     /// Internal executable path/name kept server-side only (never exposed in HTTP JSON).
     internal_bin: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ProbeOutcome {
+    probe: CachedProbe,
+    /// False for transient outcomes (worker-pool busy, timeout) so they never poison `PROBE_CACHE`.
+    cacheable: bool,
 }
 
 static PROBE_CACHE: OnceLock<Mutex<Option<(Instant, CachedProbe)>>> = OnceLock::new();
@@ -76,7 +198,7 @@ fn sanitize_executable_label(raw: &str) -> String {
 }
 
 /// Execute a single bounded local probe of whether `pyneb` is importable.
-async fn probe_local_pyneb_uncached() -> CachedProbe {
+async fn probe_local_pyneb_uncached() -> ProbeOutcome {
     let py_bin = resolve_python_bin();
     let py_label = sanitize_executable_label(&py_bin);
 
@@ -84,101 +206,134 @@ async fn probe_local_pyneb_uncached() -> CachedProbe {
     {
         Ok(Ok(permit)) => permit,
         _ => {
-            return CachedProbe {
-                status: PynebExternalEngineStatus {
-                    available: false,
-                    python_executable: Some(py_label),
-                    pyneb_version: None,
-                    default_engine: "native_rust".to_string(),
-                    message:
-                        "Local PyNeb probe skipped while worker pool is busy; using native 5-level Rust solver."
-                            .to_string(),
+            return ProbeOutcome {
+                probe: CachedProbe {
+                    status: PynebExternalEngineStatus {
+                        available: false,
+                        python_executable: Some(py_label),
+                        pyneb_version: None,
+                        default_engine: "native_rust".to_string(),
+                        message:
+                            "Local PyNeb probe skipped while worker pool is busy; using native 5-level Rust solver."
+                                .to_string(),
+                    },
+                    internal_bin: None,
                 },
-                internal_bin: None,
+                cacheable: false,
             };
         }
     };
 
-    let mut cmd = Command::new(&py_bin);
-    cmd.args([
+    let args = [
         "-c",
         "import pyneb as pn; print(getattr(pn, '__version__', 'installed'))",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .kill_on_drop(true);
-
-    match tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await {
-        Ok(Ok(out)) if out.status.success() => {
+    ];
+    match run_bounded_command(
+        &py_bin,
+        &args,
+        PROBE_TIMEOUT,
+        TOOLKIT_PROBE_MAX_STDOUT_BYTES,
+        0,
+    )
+    .await
+    {
+        Ok(out) if out.status.success() && !out.stdout_truncated => {
             let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let version = if ver.is_empty() {
                 "installed".to_string()
             } else {
                 ver.chars().take(32).collect()
             };
-            CachedProbe {
-                status: PynebExternalEngineStatus {
-                    available: true,
-                    python_executable: Some(py_label),
-                    pyneb_version: Some(version.clone()),
-                    default_engine: "native_rust".to_string(),
-                    message: format!(
-                        "Local PyNeb {version} detected; both Native Rust and External PyNeb engines are ready."
-                    ),
+            ProbeOutcome {
+                probe: CachedProbe {
+                    status: PynebExternalEngineStatus {
+                        available: true,
+                        python_executable: Some(py_label),
+                        pyneb_version: Some(version.clone()),
+                        default_engine: "native_rust".to_string(),
+                        message: format!(
+                            "Local PyNeb {version} detected; both Native Rust and External PyNeb engines are ready."
+                        ),
+                    },
+                    internal_bin: Some(py_bin),
                 },
-                internal_bin: Some(py_bin),
+                cacheable: true,
             }
         }
-        Ok(Ok(_)) => CachedProbe {
-            status: PynebExternalEngineStatus {
-                available: false,
-                python_executable: Some(py_label),
-                pyneb_version: None,
-                default_engine: "native_rust".to_string(),
-                message:
-                    "Local Python pyneb package is not installed; using native 5-level Rust solver."
+        Ok(_) => ProbeOutcome {
+            probe: CachedProbe {
+                status: PynebExternalEngineStatus {
+                    available: false,
+                    python_executable: Some(py_label),
+                    pyneb_version: None,
+                    default_engine: "native_rust".to_string(),
+                    message:
+                        "Local Python pyneb package is not installed; using native 5-level Rust solver."
+                            .to_string(),
+                },
+                internal_bin: None,
+            },
+            cacheable: true,
+        },
+        Err(BoundedCommandError::Spawn(_)) => ProbeOutcome {
+            probe: CachedProbe {
+                status: PynebExternalEngineStatus {
+                    available: false,
+                    python_executable: None,
+                    pyneb_version: None,
+                    default_engine: "native_rust".to_string(),
+                    message: "Local Python runtime not found; using native 5-level Rust solver."
                         .to_string(),
+                },
+                internal_bin: None,
             },
-            internal_bin: None,
+            cacheable: true,
         },
-        Ok(Err(_)) => CachedProbe {
-            status: PynebExternalEngineStatus {
-                available: false,
-                python_executable: None,
-                pyneb_version: None,
-                default_engine: "native_rust".to_string(),
-                message: "Local Python runtime not found; using native 5-level Rust solver."
-                    .to_string(),
+        Err(BoundedCommandError::Timeout) | Err(BoundedCommandError::Io(_)) => ProbeOutcome {
+            probe: CachedProbe {
+                status: PynebExternalEngineStatus {
+                    available: false,
+                    python_executable: Some(py_label),
+                    pyneb_version: None,
+                    default_engine: "native_rust".to_string(),
+                    message: "Local PyNeb probe timed out; using native 5-level Rust solver."
+                        .to_string(),
+                },
+                internal_bin: None,
             },
-            internal_bin: None,
-        },
-        Err(_) => CachedProbe {
-            status: PynebExternalEngineStatus {
-                available: false,
-                python_executable: Some(py_label),
-                pyneb_version: None,
-                default_engine: "native_rust".to_string(),
-                message: "Local PyNeb probe timed out; using native 5-level Rust solver."
-                    .to_string(),
-            },
-            internal_bin: None,
+            cacheable: false,
         },
     }
 }
 
-/// Cached (`OnceLock` + TTL), bounded-timeout local Python `pyneb` probe.
-async fn probe_local_pyneb_cached() -> CachedProbe {
-    let cache = PROBE_CACHE.get_or_init(|| Mutex::new(None));
+async fn resolve_probe_with_cache<F, Fut>(
+    cache: &Mutex<Option<(Instant, CachedProbe)>>,
+    ttl: Duration,
+    probe_fn: F,
+) -> CachedProbe
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ProbeOutcome>,
+{
     let mut guard = cache.lock().await;
     if let Some((captured_at, ref cached)) = *guard {
-        if captured_at.elapsed() < PROBE_CACHE_TTL {
+        if captured_at.elapsed() < ttl {
             return cached.clone();
         }
     }
-    let fresh = probe_local_pyneb_uncached().await;
-    *guard = Some((Instant::now(), fresh.clone()));
-    fresh
+    let outcome = probe_fn().await;
+    if outcome.cacheable {
+        *guard = Some((Instant::now(), outcome.probe.clone()));
+    }
+    outcome.probe
+}
+
+/// Cached (`OnceLock` + TTL), bounded-timeout local Python `pyneb` probe.
+/// Transient failures (worker-pool contention or probe timeout) are not cached so they
+/// cannot poison `PROBE_CACHE` for 60 seconds.
+async fn probe_local_pyneb_cached() -> CachedProbe {
+    let cache = PROBE_CACHE.get_or_init(|| Mutex::new(None));
+    resolve_probe_with_cache(cache, PROBE_CACHE_TTL, probe_local_pyneb_uncached).await
 }
 
 /// Probe whether `pyneb` is importable in the local Python environment (cached with TTL).
@@ -223,25 +378,27 @@ async fn run_local_pyneb_cross_tem_den(
         "print(json.dumps({'te_k': tem_f, 'ne_cm3': den_f}))\n"
     );
 
-    let mut cmd = Command::new(py_bin);
-    cmd.args([
-        "-c",
-        PY_BRIDGE_SCRIPT,
-        t_key,
-        d_key,
-        &format!("{t_val:.8}"),
-        &format!("{d_val:.8}"),
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .kill_on_drop(true);
+    let t_arg = format!("{t_val:.8}");
+    let d_arg = format!("{d_val:.8}");
+    let args = ["-c", PY_BRIDGE_SCRIPT, t_key, d_key, &t_arg, &d_arg];
 
-    let output = tokio::time::timeout(RUN_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| "Local PyNeb execution timed out.".to_string())?
-        .map_err(|_| "Failed to launch local Python runtime.".to_string())?;
+    let output = run_bounded_command(
+        py_bin,
+        &args,
+        RUN_TIMEOUT,
+        TOOLKIT_PROBE_MAX_STDOUT_BYTES,
+        0,
+    )
+    .await
+    .map_err(|err| match err {
+        BoundedCommandError::Timeout => "Local PyNeb execution timed out.".to_string(),
+        BoundedCommandError::Spawn(_) => "Failed to launch local Python runtime.".to_string(),
+        BoundedCommandError::Io(_) => "Failed reading output from local PyNeb bridge.".to_string(),
+    })?;
 
+    if output.stdout_truncated {
+        return Err("Local PyNeb bridge output exceeded maximum allowed size.".to_string());
+    }
     if !output.status.success() {
         return Err("Local PyNeb bridge exited with non-zero status.".to_string());
     }
@@ -270,10 +427,20 @@ pub async fn pyneb_toolkit_status_handler() -> Json<PynebExternalEngineStatus> {
 }
 
 /// Handler for `POST /api/toolkits/pyneb/run`.
-pub async fn pyneb_toolkit_run_handler(
-    Json(req): Json<PynebToolkitRequest>,
-) -> Json<PynebToolkitResponse> {
-    let mut response = run_pyneb_toolkit(&req);
+pub async fn pyneb_toolkit_run_handler(Json(req): Json<PynebToolkitRequest>) -> Response {
+    let req_native = req.clone();
+    let mut response = match tokio::task::spawn_blocking(move || run_pyneb_toolkit(&req_native))
+        .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("PyNeb toolkit worker failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
 
     if req.engine_mode == PynebEngineMode::ExternalPyneb {
         let probe = probe_local_pyneb_cached().await;
@@ -283,8 +450,23 @@ pub async fn pyneb_toolkit_run_handler(
                     Ok((ext_te, ext_ne)) => {
                         let native_te = response.te_primary_k;
                         let native_ne = response.ne_primary_cm3;
-                        let mut ext_response =
-                            run_pyneb_toolkit_with_primary_override(&req, Some((ext_te, ext_ne)));
+                        let req_ext = req.clone();
+                        let mut ext_response = match tokio::task::spawn_blocking(move || {
+                            run_pyneb_toolkit_with_primary_override(&req_ext, Some((ext_te, ext_ne)))
+                        })
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(e) => {
+                                return (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(serde_json::json!({
+                                        "error": format!("PyNeb external override worker failed: {e}")
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                        };
                         ext_response.engine_used = "external_pyneb".to_string();
                         let ver = probe.status.pyneb_version.as_deref().unwrap_or("local");
                         ext_response.external_engine_note = Some(format!(
@@ -306,7 +488,7 @@ pub async fn pyneb_toolkit_run_handler(
         }
     }
 
-    Json(response)
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 #[cfg(test)]
@@ -322,5 +504,85 @@ mod tests {
         );
         assert_eq!(sanitize_executable_label("python3"), "python3");
         assert_eq!(sanitize_executable_label(""), "python3");
+    }
+
+    #[tokio::test]
+    async fn transient_probe_failure_does_not_poison_cache() {
+        let cache = Mutex::new(None);
+        let transient = resolve_probe_with_cache(&cache, PROBE_CACHE_TTL, || async {
+            ProbeOutcome {
+                probe: CachedProbe {
+                    status: PynebExternalEngineStatus {
+                        available: false,
+                        python_executable: Some("python3".to_string()),
+                        pyneb_version: None,
+                        default_engine: "native_rust".to_string(),
+                        message: "Local PyNeb probe skipped while worker pool is busy".to_string(),
+                    },
+                    internal_bin: None,
+                },
+                cacheable: false,
+            }
+        })
+        .await;
+        assert!(!transient.status.available);
+        assert!(
+            cache.lock().await.is_none(),
+            "transient busy/timeout probe must not populate PROBE_CACHE"
+        );
+
+        let healthy = resolve_probe_with_cache(&cache, PROBE_CACHE_TTL, || async {
+            ProbeOutcome {
+                probe: CachedProbe {
+                    status: PynebExternalEngineStatus {
+                        available: true,
+                        python_executable: Some("python3".to_string()),
+                        pyneb_version: Some("1.1.18".to_string()),
+                        default_engine: "native_rust".to_string(),
+                        message: "ready".to_string(),
+                    },
+                    internal_bin: Some("python3".to_string()),
+                },
+                cacheable: true,
+            }
+        })
+        .await;
+        assert!(healthy.status.available);
+        assert!(cache.lock().await.is_some());
+
+        // Subsequent call within TTL returns cached healthy result without invoking probe_fn.
+        let cached = resolve_probe_with_cache(&cache, PROBE_CACHE_TTL, || async {
+            panic!("cacheable probe should have been served from cache");
+        })
+        .await;
+        assert!(cached.status.available);
+        assert_eq!(cached.status.pyneb_version.as_deref(), Some("1.1.18"));
+    }
+
+    #[tokio::test]
+    async fn run_bounded_command_enforces_stdout_cap_and_timeout() {
+        let out = run_bounded_command(
+            "python3",
+            &["-c", "print('A' * 4096)"],
+            Duration::from_secs(3),
+            128,
+            0,
+        )
+        .await
+        .expect("bounded python stdout command should succeed");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 128);
+        assert!(out.stdout_truncated);
+
+        let err = run_bounded_command(
+            "python3",
+            &["-c", "import time; time.sleep(5)"],
+            Duration::from_millis(120),
+            1024,
+            0,
+        )
+        .await
+        .expect_err("hung subprocess must time out and be killed");
+        assert!(matches!(err, BoundedCommandError::Timeout));
     }
 }
