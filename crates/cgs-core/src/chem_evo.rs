@@ -936,6 +936,7 @@ fn evaluate_rhs(
     let mut d = EvoState::zeros();
     let mut rates = ChannelRates::default();
 
+    let m_gas_pos = st.m_gas.max(0.0);
     let m_gas = st.m_gas.max(1.0);
     let one_minus_r = 1.0 - params.return_fraction;
 
@@ -944,7 +945,7 @@ fn evaluate_rhs(
         Some(tq) if t_gyr > tq => (-(t_gyr - tq) / 0.25).exp(),
         _ => 1.0,
     };
-    let sfr = (params.sfe_gyr_inv * m_gas * quench_fac).max(0.0);
+    let sfr = (params.sfe_gyr_inv * m_gas_pos * quench_fac).max(0.0);
 
     // Pristine cosmological inflow rate [Msun / Gyr]
     let mdot_inflow = if params.closed_box_analytical || params.inflow_mass_msun <= 0.0 {
@@ -1010,8 +1011,6 @@ fn evaluate_rhs(
 
     // Current ISM gas-phase & dust metal fractions
     let m_cgm_safe = st.m_cgm.max(1.0);
-    // Relaxation timescale for ISM gas <-> dust exchange
-    const TAU_DUST_GYR: f64 = 0.06;
 
     for i in 0..NUM_METALS {
         // 1. Prompt CCSN production
@@ -1140,10 +1139,58 @@ pub fn peeples14_benchmark() -> Peeples14Benchmark {
     }
 }
 
+/// Relaxation timescale for ISM gas <-> dust exchange [Gyr].
+const TAU_DUST_GYR: f64 = 0.06;
+
+/// Maximum allowed RK4 stiffness product $|\lambda_{\max}| \Delta t_{\rm sub}$ per sub-step
+/// (well inside classical RK4's real stability limit of 2.785).
+const MAX_RK4_STIFFNESS: f64 = 0.5;
+
+/// Maximum cosmic-time span [Gyr] per aggregated SFR history node used in DTD convolutions.
+const MAX_HISTORY_DT_GYR: f64 = 0.05;
+
+/// Conservative upper bound on the stiffest relaxation eigenvalue $|\lambda_{\max}|$ [Gyr^-1]
+/// over a macro-step starting at `t_start`.
+#[inline]
+fn max_stiffness_rate(t_start: f64, params: &ResolvedChemParams) -> f64 {
+    let one_minus_r = 1.0 - params.return_fraction;
+    let quench_max = match params.quench_time_gyr {
+        Some(tq) if t_start > tq => (-(t_start - tq) / 0.25).exp(),
+        _ => 1.0,
+    };
+    let sfe_eff = params.sfe_gyr_inv * quench_max;
+    let eta_m_eff = if params.closed_box_analytical {
+        0.0
+    } else {
+        params.eta_m
+    };
+    let wind_boost_max = if params.vms_nitrogen_boost > 0.0 {
+        1.28
+    } else {
+        1.0
+    };
+    let lambda_dep = (one_minus_r + eta_m_eff * wind_boost_max) * sfe_eff;
+    let lambda_dust = if params.closed_box_analytical || params.f_dust <= 0.0 {
+        0.0
+    } else {
+        1.0 / TAU_DUST_GYR
+    };
+    let lambda_rec = if params.closed_box_analytical {
+        0.0
+    } else {
+        params.recycle_rate_gyr_inv
+    };
+    lambda_dust + lambda_dep + lambda_rec
+}
+
 /// Run the 4th-order Runge-Kutta (RK4) multi-zone chemical evolution integrator.
 pub fn evolve_chemical_model(req: &ChemEvoRequest) -> ChemEvoResult {
-    let t0 = std::time::Instant::now();
     let params = resolve_chem_params(req);
+    evolve_chemical_model_with_params(params)
+}
+
+fn evolve_chemical_model_with_params(params: ResolvedChemParams) -> ChemEvoResult {
+    let t0 = std::time::Instant::now();
 
     // Build a graded time grid: fine resolution early (to resolve tau_Ia ~ 40-100 Myr cleanly)
     // transitioning smoothly to uniform resolution up to t_max_gyr.
@@ -1270,35 +1317,85 @@ pub fn evolve_chemical_model(req: &ChemEvoRequest) -> ChemEvoResult {
 
     for idx in 0..n_steps {
         let t = times[idx];
-        let dt = times[idx + 1] - t;
-        let t_mid = t + 0.5 * dt;
         let t_end = times[idx + 1];
+        let dt = t_end - t;
 
-        let (k1, _) = evaluate_rhs(t, &st, &params, &history);
-        let s2 = st.add_scaled(&k1, 0.5 * dt);
-        let (k2, _) = evaluate_rhs(t_mid, &s2, &params, &history);
-        let s3 = st.add_scaled(&k2, 0.5 * dt);
-        let (k3, _) = evaluate_rhs(t_mid, &s3, &params, &history);
-        let s4 = st.add_scaled(&k3, dt);
-        let (k4, rates_end) = evaluate_rhs(t_end, &s4, &params, &history);
+        // Dynamic stability-bounded RK4 sub-stepping so |lambda_max| * dt_sub <= MAX_RK4_STIFFNESS
+        // (well inside classical RK4's real stability limit of 2.785).
+        let lam_max = max_stiffness_rate(t, &params);
+        let n_sub = ((dt * lam_max / MAX_RK4_STIFFNESS).ceil() as usize).max(1);
+        let dt_sub = dt / n_sub as f64;
 
-        // Record midpoint SFR & metallicity in history buffer for exact DTD convolutions
-        let quench_mid = match params.quench_time_gyr {
-            Some(tq) if t_mid > tq => (-(t_mid - tq) / 0.25).exp(),
-            _ => 1.0,
-        };
-        let m_gas_mid = 0.5 * (s2.m_gas + s3.m_gas).max(0.0);
-        let z_mid_solar = (0.5 * (s2.total_ism_metals() + s3.total_ism_metals())
-            / m_gas_mid.max(1.0))
-            / SOLAR_Z_MASS;
-        history.push(SfrHistoryNode {
-            t_gyr: t_mid,
-            dt_gyr: dt,
-            sfr_msun_gyr: (params.sfe_gyr_inv * m_gas_mid * quench_mid).max(0.0),
-            z_solar: z_mid_solar,
-        });
+        let mut rates_end = ChannelRates::default();
+        let mut hist_dt_acc = 0.0_f64;
+        let mut hist_dm_acc = 0.0_f64;
+        let mut hist_dm_t_acc = 0.0_f64;
+        let mut hist_dm_z_acc = 0.0_f64;
+        let mut hist_t_start = t;
 
-        st = st.rk4_combine(&k1, &k2, &k3, &k4, dt);
+        for sub in 0..n_sub {
+            let t_sub = t + (sub as f64) * dt_sub;
+            let t_sub_end = if sub + 1 == n_sub {
+                t_end
+            } else {
+                t + ((sub + 1) as f64) * dt_sub
+            };
+            let h = t_sub_end - t_sub;
+            let t_sub_mid = t_sub + 0.5 * h;
+
+            let (k1, _) = evaluate_rhs(t_sub, &st, &params, &history);
+            let s2 = st.add_scaled(&k1, 0.5 * h);
+            let (k2, _) = evaluate_rhs(t_sub_mid, &s2, &params, &history);
+            let s3 = st.add_scaled(&k2, 0.5 * h);
+            let (k3, _) = evaluate_rhs(t_sub_mid, &s3, &params, &history);
+            let s4 = st.add_scaled(&k3, h);
+            let (k4, r_end) = evaluate_rhs(t_sub_end, &s4, &params, &history);
+            rates_end = r_end;
+
+            // Accumulate midpoint SFR & metallicity in history buffer for accurate DTD convolutions
+            let quench_mid = match params.quench_time_gyr {
+                Some(tq) if t_sub_mid > tq => (-(t_sub_mid - tq) / 0.25).exp(),
+                _ => 1.0,
+            };
+            let m_gas_mid = (0.5 * (s2.m_gas + s3.m_gas)).max(0.0);
+            let sfr_mid = (params.sfe_gyr_inv * m_gas_mid * quench_mid).max(0.0);
+            let dm_sub = sfr_mid * h;
+            let z_mid_solar = (0.5 * (s2.total_ism_metals() + s3.total_ism_metals()).max(0.0)
+                / m_gas_mid.max(1.0))
+                / SOLAR_Z_MASS;
+
+            hist_dt_acc += h;
+            hist_dm_acc += dm_sub;
+            hist_dm_t_acc += dm_sub * t_sub_mid;
+            hist_dm_z_acc += dm_sub * z_mid_solar;
+
+            st = st.rk4_combine(&k1, &k2, &k3, &k4, h);
+
+            if hist_dt_acc >= MAX_HISTORY_DT_GYR || sub + 1 == n_sub {
+                let t_node = if hist_dm_acc > 0.0 {
+                    hist_dm_t_acc / hist_dm_acc
+                } else {
+                    hist_t_start + 0.5 * hist_dt_acc
+                };
+                let z_node = if hist_dm_acc > 0.0 {
+                    hist_dm_z_acc / hist_dm_acc
+                } else {
+                    0.0
+                };
+                history.push(SfrHistoryNode {
+                    t_gyr: t_node,
+                    dt_gyr: hist_dt_acc,
+                    sfr_msun_gyr: hist_dm_acc / hist_dt_acc.max(1.0e-12),
+                    z_solar: z_node,
+                });
+                hist_t_start = t_sub_end;
+                hist_dt_acc = 0.0;
+                hist_dm_acc = 0.0;
+                hist_dm_t_acc = 0.0;
+                hist_dm_z_acc = 0.0;
+            }
+        }
+
         push_step(
             t_end,
             &st,
@@ -2062,5 +2159,228 @@ mod tests {
         assert!(bench.apogee_high_alpha.len() >= 6);
         assert!(bench.jwst_highz_galaxies.iter().any(|g| g.name == "GN-z11"));
         assert!(bench.sdss_no_sequence.len() >= 6);
+    }
+
+    fn assert_chem_result_finite_nonneg_conserving(res: &ChemEvoResult, label: &str) {
+        assert!(!res.steps.is_empty(), "{label}: empty steps");
+        assert!(
+            res.max_conservation_rel_error.is_finite() && res.max_conservation_rel_error < 1.0e-6,
+            "{label}: max_conservation_rel_error={:.3e}",
+            res.max_conservation_rel_error
+        );
+        for (i, s) in res.steps.iter().enumerate() {
+            for (field, val) in [
+                ("m_gas_msun", s.m_gas_msun),
+                ("m_star_msun", s.m_star_msun),
+                ("m_cgm_msun", s.m_cgm_msun),
+                ("m_igm_msun", s.m_igm_msun),
+                ("sfr_msun_yr", s.sfr_msun_yr),
+                ("z_total", s.z_total),
+                ("z_solar", s.z_solar),
+                ("m_z_produced_msun", s.m_z_produced_msun),
+                ("m_z_reservoirs_sum_msun", s.m_z_reservoirs_sum_msun),
+            ] {
+                assert!(
+                    val.is_finite() && val >= 0.0,
+                    "{label}: step {i} (t={:.4}) {field}={val:.3e} must be finite and >= 0",
+                    s.time_gyr
+                );
+            }
+            for (field, val) in [
+                ("fe_h", s.fe_h),
+                ("alpha_fe", s.alpha_fe),
+                ("oh_12_plus_log", s.oh_12_plus_log),
+                ("log_n_o", s.log_n_o),
+                ("log_c_o", s.log_c_o),
+            ] {
+                assert!(
+                    val.is_finite(),
+                    "{label}: step {i} (t={:.4}) {field}={val:.3e} must be finite",
+                    s.time_gyr
+                );
+            }
+        }
+
+        let b = &res.metal_budget;
+        assert!(
+            b.conservation_rel_error.is_finite() && b.conservation_rel_error < 1.0e-6,
+            "{label}: budget conservation_rel_error={:.3e}",
+            b.conservation_rel_error
+        );
+        for (field, val) in [
+            ("m_z_stars_msun", b.m_z_stars_msun),
+            ("m_z_ism_gas_msun", b.m_z_ism_gas_msun),
+            ("m_z_dust_msun", b.m_z_dust_msun),
+            ("m_z_cgm_total_msun", b.m_z_cgm_total_msun),
+            ("m_z_ejected_igm_msun", b.m_z_ejected_igm_msun),
+            ("total_metals_produced_msun", b.total_metals_produced_msun),
+            ("m_star_msun", b.m_star_msun),
+        ] {
+            assert!(
+                val.is_finite() && val >= 0.0,
+                "{label}: metal_budget.{field}={val:.3e} must be finite and >= 0"
+            );
+        }
+        let frac_sum =
+            b.frac_stars + b.frac_ism_gas + b.frac_dust + b.frac_cgm_total + b.frac_ejected_igm;
+        assert!(
+            (frac_sum - 1.0).abs() < 1.0e-6,
+            "{label}: reservoir fractions must sum to 1.0, got {frac_sum:.8}"
+        );
+    }
+
+    fn assert_rel_close(actual: f64, reference: f64, tol: f64, name: &str) {
+        let scale = reference.abs().max(1.0);
+        let rel = (actual - reference).abs() / scale;
+        assert!(
+            rel <= tol,
+            "{name}: actual={actual:.6e}, ref={reference:.6e}, rel_err={rel:.3e} > tol={tol:.3e}"
+        );
+    }
+
+    #[test]
+    fn stiff_dust_milky_way_n80_is_stable_and_matches_high_res_reference() {
+        let mut req = ChemEvoPreset::MilkyWayDisk.default_request();
+        req.n_steps = Some(80);
+        let res_80 = evolve_chemical_model(&req);
+        assert_chem_result_finite_nonneg_conserving(&res_80, "MW n_steps=80");
+
+        let mut ref_params = resolve_chem_params(&req);
+        ref_params.n_steps = 2000;
+        let res_ref = evolve_chemical_model_with_params(ref_params);
+        assert_chem_result_finite_nonneg_conserving(&res_ref, "MW n_steps=2000");
+
+        let last_80 = res_80.steps.last().unwrap();
+        let last_ref = res_ref.steps.last().unwrap();
+        assert_rel_close(last_80.m_gas_msun, last_ref.m_gas_msun, 1.0e-2, "MW m_gas");
+        assert_rel_close(last_80.m_star_msun, last_ref.m_star_msun, 1.0e-2, "MW m_star");
+        assert_rel_close(last_80.m_cgm_msun, last_ref.m_cgm_msun, 1.0e-2, "MW m_cgm");
+        assert_rel_close(
+            res_80.metal_budget.m_z_ism_gas_msun,
+            res_ref.metal_budget.m_z_ism_gas_msun,
+            1.0e-2,
+            "MW m_z_ism_gas",
+        );
+        assert_rel_close(
+            res_80.metal_budget.m_z_dust_msun,
+            res_ref.metal_budget.m_z_dust_msun,
+            1.0e-2,
+            "MW m_z_dust",
+        );
+        assert_rel_close(
+            res_80.metal_budget.m_z_stars_msun,
+            res_ref.metal_budget.m_z_stars_msun,
+            1.0e-2,
+            "MW m_z_stars",
+        );
+        assert_rel_close(
+            res_80.metal_budget.m_z_cgm_total_msun,
+            res_ref.metal_budget.m_z_cgm_total_msun,
+            1.0e-2,
+            "MW m_z_cgm",
+        );
+        assert!(
+            (last_80.fe_h - last_ref.fe_h).abs() < 0.02,
+            "MW [Fe/H] mismatch: n80={:.4}, ref={:.4}",
+            last_80.fe_h,
+            last_ref.fe_h
+        );
+        assert!(
+            (last_80.alpha_fe - last_ref.alpha_fe).abs() < 0.02,
+            "MW [alpha/Fe] mismatch: n80={:.4}, ref={:.4}",
+            last_80.alpha_fe,
+            last_ref.alpha_fe
+        );
+    }
+
+    #[test]
+    fn stiff_high_sfe_high_eta_corner_n80_is_stable_and_matches_high_res_reference() {
+        let mut req = ChemEvoPreset::MilkyWayDisk.default_request();
+        req.sfe_gyr_inv = Some(8.0);
+        req.eta_m = Some(12.0);
+        req.n_steps = Some(80);
+
+        let res_80 = evolve_chemical_model(&req);
+        assert_chem_result_finite_nonneg_conserving(&res_80, "High-SFE/eta n_steps=80");
+
+        let mut ref_params = resolve_chem_params(&req);
+        ref_params.n_steps = 2000;
+        let res_ref = evolve_chemical_model_with_params(ref_params);
+        assert_chem_result_finite_nonneg_conserving(&res_ref, "High-SFE/eta n_steps=2000");
+
+        let last_80 = res_80.steps.last().unwrap();
+        let last_ref = res_ref.steps.last().unwrap();
+        assert_rel_close(last_80.m_gas_msun, last_ref.m_gas_msun, 1.0e-2, "Stiff m_gas");
+        assert_rel_close(last_80.m_star_msun, last_ref.m_star_msun, 1.0e-2, "Stiff m_star");
+        assert_rel_close(last_80.m_cgm_msun, last_ref.m_cgm_msun, 1.0e-2, "Stiff m_cgm");
+        assert_rel_close(
+            res_80.metal_budget.m_z_ism_gas_msun,
+            res_ref.metal_budget.m_z_ism_gas_msun,
+            1.0e-2,
+            "Stiff m_z_ism_gas",
+        );
+        assert_rel_close(
+            res_80.metal_budget.m_z_dust_msun,
+            res_ref.metal_budget.m_z_dust_msun,
+            1.0e-2,
+            "Stiff m_z_dust",
+        );
+        assert_rel_close(
+            res_80.metal_budget.m_z_stars_msun,
+            res_ref.metal_budget.m_z_stars_msun,
+            1.0e-2,
+            "Stiff m_z_stars",
+        );
+        assert_rel_close(
+            res_80.metal_budget.m_z_cgm_total_msun,
+            res_ref.metal_budget.m_z_cgm_total_msun,
+            1.0e-2,
+            "Stiff m_z_cgm",
+        );
+        assert!(
+            (last_80.fe_h - last_ref.fe_h).abs() < 0.02,
+            "Stiff [Fe/H] mismatch: n80={:.4}, ref={:.4}",
+            last_80.fe_h,
+            last_ref.fe_h
+        );
+    }
+
+    #[test]
+    fn extreme_clamped_api_corners_stay_finite_and_non_negative() {
+        // Corner 1: Maximum stiffness across every clamped parameter simultaneously
+        let req_max_stiff = ChemEvoRequest {
+            preset: Some("jwst_highz_starburst".to_string()),
+            sfe_gyr_inv: Some(8.0),
+            eta_m: Some(12.0),
+            tau_ia_myr: Some(25.0),
+            f_dust: Some(0.85),
+            f_esc: Some(0.5),
+            inflow_mass_msun: Some(1.0e11),
+            inflow_timescale_gyr: Some(0.08),
+            initial_gas_msun: Some(1.0e10),
+            recycle_rate_gyr_inv: Some(2.0),
+            t_max_gyr: Some(13.8),
+            quench_time_gyr: None,
+            vms_nitrogen_boost: Some(3.0),
+            closed_box_analytical: Some(false),
+            n_steps: Some(80),
+            ..Default::default()
+        };
+        let res_max = evolve_chemical_model(&req_max_stiff);
+        assert_chem_result_finite_nonneg_conserving(&res_max, "Max-stiff clamped corner");
+
+        // Corner 2: Zero inflow & zero recycling with rapid gas exhaustion
+        let req_deplete = ChemEvoRequest {
+            preset: Some("milky_way_disk".to_string()),
+            sfe_gyr_inv: Some(8.0),
+            eta_m: Some(12.0),
+            inflow_mass_msun: Some(0.0),
+            initial_gas_msun: Some(1.0e7),
+            recycle_rate_gyr_inv: Some(0.0),
+            n_steps: Some(80),
+            ..Default::default()
+        };
+        let res_deplete = evolve_chemical_model(&req_deplete);
+        assert_chem_result_finite_nonneg_conserving(&res_deplete, "Zero-inflow depletion corner");
     }
 }
