@@ -17,7 +17,7 @@
 use crate::cosmo_evolution::COSMO_H0_KMS_MPC;
 use crate::ionization::IonId;
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const C_KMS: f64 = 299_792.458;
 const KPC_PER_MPC: f64 = 1000.0;
@@ -50,31 +50,31 @@ pub struct ColumnStatsConfig {
 }
 
 /// Covering fraction above one threshold.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoveringFraction {
     pub log_n_min: f64,
-    /// Differential `f_c` in each annulus.
-    pub f_c: Vec<f64>,
-    /// Cumulative `f_c(<R)` inside each annulus' outer edge.
-    pub f_c_cumulative: Vec<f64>,
+    /// Differential `f_c` in each annulus (`None` when the annulus has no pixels).
+    pub f_c: Vec<Option<f64>>,
+    /// Cumulative `f_c(<R)` inside each annulus' outer edge (`None` when no pixels lie inside).
+    pub f_c_cumulative: Vec<Option<f64>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColumnStats {
     pub n_pixels: usize,
     /// Absorption path of one pixel.
     pub dx_per_pixel: f64,
     /// CDDF bin centres in `log10 N` (0.1 dex bins, occupied range only).
     pub cddf_log_n: Vec<f64>,
-    /// `f(N, X) = d^2 n / (dN dX)` [cm^2].
-    pub cddf: Vec<f64>,
+    /// `f(N, X) = d^2 n / (dN dX)` [cm^2] (`None` when absorption path is zero or non-finite).
+    pub cddf: Vec<Option<f64>>,
     pub cddf_count: Vec<u64>,
     /// Radial bin edges in `R / R_vir` (`n_bins + 1` values).
     pub r_rvir_edges: Vec<f64>,
     pub pixels_per_bin: Vec<usize>,
-    pub log_n_p16: Vec<f64>,
-    pub log_n_p50: Vec<f64>,
-    pub log_n_p84: Vec<f64>,
+    pub log_n_p16: Vec<Option<f64>>,
+    pub log_n_p50: Vec<Option<f64>>,
+    pub log_n_p84: Vec<Option<f64>>,
     pub covering: Vec<CoveringFraction>,
 }
 
@@ -97,12 +97,13 @@ pub fn default_thresholds(ion: IonId) -> Vec<f64> {
 }
 
 /// Nearest-rank percentile of an ascending slice (`p` in `[0, 1]`).
-fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+fn percentile_sorted(sorted: &[f64], p: f64) -> Option<f64> {
     if sorted.is_empty() {
-        return f64::NAN;
+        return None;
     }
     let idx = (p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
+    let val = sorted[idx.min(sorted.len() - 1)];
+    val.is_finite().then_some(val)
 }
 
 /// CDDF, covering fractions and `log N` percentiles of a row-major `width x height` column map
@@ -155,9 +156,10 @@ pub fn column_statistics(
             let d_n = 10f64.powf(hi) - 10f64.powf(lo);
             cddf_log_n.push(lo + 0.5 / CDDF_BINS_PER_DEX);
             cddf.push(if path_total.is_finite() && path_total > 0.0 {
-                c as f64 / (path_total * d_n)
+                let v = c as f64 / (path_total * d_n);
+                v.is_finite().then_some(v)
             } else {
-                f64::NAN
+                None
             });
             cddf_count.push(c);
         }
@@ -215,14 +217,14 @@ pub fn column_statistics(
                 hits_cum += hits;
                 n_cum += b.len();
                 f_c.push(if b.is_empty() {
-                    f64::NAN
+                    None
                 } else {
-                    hits as f64 / b.len() as f64
+                    Some(hits as f64 / b.len() as f64)
                 });
                 f_c_cumulative.push(if n_cum == 0 {
-                    f64::NAN
+                    None
                 } else {
-                    hits_cum as f64 / n_cum as f64
+                    Some(hits_cum as f64 / n_cum as f64)
                 });
             }
             CoveringFraction {
@@ -286,14 +288,14 @@ mod tests {
         assert_eq!(s.cddf_count[0], (w * h) as u64);
         let d_n = 10f64.powf(14.1) - 10f64.powf(14.0);
         let expected = 1.0 / (s.dx_per_pixel * d_n);
-        assert!((s.cddf[0] / expected - 1.0).abs() < 1e-9);
+        assert!((s.cddf[0].unwrap() / expected - 1.0).abs() < 1e-9);
 
         for b in 0..10 {
-            assert_eq!(s.covering[0].f_c[b], 1.0);
-            assert_eq!(s.covering[1].f_c[b], 1.0);
-            assert_eq!(s.covering[2].f_c[b], 0.0);
-            assert_eq!(s.covering[0].f_c_cumulative[b], 1.0);
-            assert!((s.log_n_p50[b] - 14.05).abs() < 1e-5);
+            assert_eq!(s.covering[0].f_c[b], Some(1.0));
+            assert_eq!(s.covering[1].f_c[b], Some(1.0));
+            assert_eq!(s.covering[2].f_c[b], Some(0.0));
+            assert_eq!(s.covering[0].f_c_cumulative[b], Some(1.0));
+            assert!((s.log_n_p50[b].unwrap() - 14.05).abs() < 1e-5);
             assert_eq!(s.log_n_p16[b], s.log_n_p84[b]);
         }
         // Inscribed circle: 32 kpc / 100 kpc.
@@ -332,29 +334,28 @@ mod tests {
         for b in 2..20 {
             let r_mid = 0.5 * (s.r_rvir_edges[b] + s.r_rvir_edges[b + 1]);
             let expected = 15.0 - 2.0 * (r_mid / 0.1).log10();
+            let p16 = s.log_n_p16[b].unwrap();
+            let p50 = s.log_n_p50[b].unwrap();
+            let p84 = s.log_n_p84[b].unwrap();
             assert!(
-                (s.log_n_p50[b] - expected).abs() < 0.03,
-                "bin {b}: median {} vs {expected}",
-                s.log_n_p50[b]
+                (p50 - expected).abs() < 0.03,
+                "bin {b}: median {p50} vs {expected}",
             );
-            assert!(s.log_n_p16[b] <= s.log_n_p50[b] && s.log_n_p50[b] <= s.log_n_p84[b]);
+            assert!(p16 <= p50 && p50 <= p84);
         }
         // N >= 1e14 inside R = 0.1 * sqrt(10) R_vir = 0.316 R_vir; the map reaches 1.0 R_vir
         // (edges every 0.05 R_vir), so annuli fully inside are covered and fully outside are not.
         let fc = &s.covering[0];
         for b in 0..20 {
             if s.r_rvir_edges[b + 1] <= 0.316 {
-                assert_eq!(fc.f_c[b], 1.0, "bin {b}");
+                assert_eq!(fc.f_c[b], Some(1.0), "bin {b}");
             } else if s.r_rvir_edges[b] >= 0.317 {
-                assert_eq!(fc.f_c[b], 0.0, "bin {b}");
+                assert_eq!(fc.f_c[b], Some(0.0), "bin {b}");
             }
         }
         // Cumulative covering inside R_vir = area ratio (0.316 / 1.0)^2 = 0.1 to pixel accuracy.
-        assert!(
-            (fc.f_c_cumulative[19] - 0.1).abs() < 0.005,
-            "{}",
-            fc.f_c_cumulative[19]
-        );
+        let fc_cum_19 = fc.f_c_cumulative[19].unwrap();
+        assert!((fc_cum_19 - 0.1).abs() < 0.005, "{fc_cum_19}");
     }
 
     #[test]
@@ -367,7 +368,7 @@ mod tests {
             .cddf_log_n
             .iter()
             .zip(&s.cddf)
-            .map(|(&l, &f)| f * (10f64.powf(l + 0.05) - 10f64.powf(l - 0.05)))
+            .map(|(&l, &f)| f.unwrap() * (10f64.powf(l + 0.05) - 10f64.powf(l - 0.05)))
             .sum::<f64>()
             * s.dx_per_pixel
             * s.n_pixels as f64;
@@ -388,20 +389,20 @@ mod tests {
     fn non_finite_config_fields_produce_safe_bounded_stats() {
         let vals = vec![1.0e14_f32; 64];
 
-        // Non-finite redshift or depth -> dx_per_pixel = 0, CDDF = NaN (not 0 from dividing by Inf)
+        // Non-finite redshift or depth -> dx_per_pixel = 0, CDDF = None (not 0 from dividing by Inf)
         for bad_z in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let mut c = cfg(vec![13.5]);
             c.redshift = bad_z;
             let s = column_statistics(&vals, 8, 8, &c);
             assert_eq!(s.dx_per_pixel, 0.0);
-            assert!(s.cddf.iter().all(|v| v.is_nan()));
+            assert!(s.cddf.iter().all(Option::is_none));
         }
         for bad_depth in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -5.0] {
             let mut c = cfg(vec![13.5]);
             c.depth_kpc = bad_depth;
             let s = column_statistics(&vals, 8, 8, &c);
             assert_eq!(s.dx_per_pixel, 0.0);
-            assert!(s.cddf.iter().all(|v| v.is_nan()));
+            assert!(s.cddf.iter().all(Option::is_none));
         }
 
         // Non-finite or non-positive pix_kpc -> finite edges, no pixels binned
@@ -411,6 +412,9 @@ mod tests {
             let s = column_statistics(&vals, 8, 8, &c);
             assert!(s.r_rvir_edges.iter().all(|e| e.is_finite()));
             assert!(s.pixels_per_bin.iter().all(|&n| n == 0));
+            assert!(s.log_n_p50.iter().all(Option::is_none));
+            assert!(s.covering[0].f_c.iter().all(Option::is_none));
+            assert!(s.covering[0].f_c_cumulative.iter().all(Option::is_none));
         }
 
         // Non-finite rvir_kpc or r_max_rvir -> safe fallbacks with finite edges
@@ -422,5 +426,28 @@ mod tests {
             assert!(s.r_rvir_edges.iter().all(|e| e.is_finite()));
             assert_eq!(s.pixels_per_bin.iter().sum::<usize>(), 52); // inscribed circle of 8x8 grid
         }
+    }
+
+    #[test]
+    fn empty_radial_bin_emits_none_and_roundtrips_json() {
+        // On a 64x64 map with 50 radial bins, bin 0 has dr * rvir = 0.64 < sqrt(0.5) * pix_kpc (~0.707),
+        // so bin 0 is empty and must serialize as JSON null and deserialize cleanly as None.
+        let vals = vec![1.0e14_f32; 64 * 64];
+        let mut c = cfg(vec![13.5]);
+        c.n_radial_bins = 50;
+        let s = column_statistics(&vals, 64, 64, &c);
+        assert_eq!(s.pixels_per_bin[0], 0);
+        assert_eq!(s.log_n_p16[0], None);
+        assert_eq!(s.log_n_p50[0], None);
+        assert_eq!(s.log_n_p84[0], None);
+        assert_eq!(s.covering[0].f_c[0], None);
+        assert_eq!(s.covering[0].f_c_cumulative[0], None);
+
+        let json = serde_json::to_string(&s).expect("serialize ColumnStats");
+        let decoded: ColumnStats =
+            serde_json::from_str(&json).expect("round-trip deserialize ColumnStats");
+        assert_eq!(decoded.log_n_p50[0], None);
+        assert_eq!(decoded.covering[0].f_c[0], None);
+        assert!(decoded.log_n_p50.iter().flatten().all(|v| v.is_finite()));
     }
 }
