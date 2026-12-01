@@ -523,15 +523,22 @@ fn load_catalog_tables_blocking(req: &CatalogLoadRequest) -> Result<Vec<CatalogT
                 ));
             }
             for child in children {
-                if expanded_files.len() >= MAX_CATALOG_FILES {
-                    break;
-                }
                 let child_canonical = std::fs::canonicalize(&child).unwrap_or(child);
                 if seen_files.insert(child_canonical.clone()) {
+                    if expanded_files.len() >= MAX_CATALOG_FILES {
+                        return Err(format!(
+                            "Too many catalog files after expanding directories (maximum {MAX_CATALOG_FILES})"
+                        ));
+                    }
                     expanded_files.push(child_canonical);
                 }
             }
-        } else if expanded_files.len() < MAX_CATALOG_FILES && seen_files.insert(canonical.clone()) {
+        } else if seen_files.insert(canonical.clone()) {
+            if expanded_files.len() >= MAX_CATALOG_FILES {
+                return Err(format!(
+                    "Too many catalog files after expanding directories (maximum {MAX_CATALOG_FILES})"
+                ));
+            }
             expanded_files.push(canonical);
         }
     }
@@ -1017,5 +1024,36 @@ mod tests {
             cap_err.contains("Too many catalog paths"),
             "expected path count cap error, got: {cap_err}"
         );
+
+        // 3. Expanded directories exceeding MAX_CATALOG_FILES unique files must error, not truncate
+        let tmp_dir = std::env::temp_dir().join("cgs-w57-catalog-expand-cap");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let dir_a = tmp_dir.join("dir_a");
+        let dir_b = tmp_dir.join("dir_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        for i in 0..13 {
+            std::fs::write(dir_a.join(format!("a_{i:02}.csv")), "SubhaloID,Val\n1,2.0\n").unwrap();
+            std::fs::write(dir_b.join(format!("b_{i:02}.csv")), "SubhaloID,Val\n1,3.0\n").unwrap();
+        }
+        let expand_req = CatalogLoadRequest {
+            paths: vec![
+                dir_a.to_string_lossy().into_owned(),
+                dir_b.to_string_lossy().into_owned(),
+            ],
+            snapshot: None,
+            group: None,
+            join_mode: JoinMode::Inner,
+            append: false,
+            demo_bundle: None,
+            max_rows: None,
+        };
+        let expand_err = load_catalog_tables_blocking(&expand_req)
+            .expect_err("expanded unique files > MAX_CATALOG_FILES must be rejected");
+        assert!(
+            expand_err.contains("Too many catalog files"),
+            "expected expanded file count cap error, got: {expand_err}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

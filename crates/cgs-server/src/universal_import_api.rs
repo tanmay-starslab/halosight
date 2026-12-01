@@ -39,6 +39,20 @@ const ALLOWED_IMPORT_EXTS: &[&str] = &[
     "cgs-snap", "npz",
 ];
 
+fn is_extensionless_enzo_param_name(path: &Path) -> bool {
+    if path.extension().is_some() {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let upper = name.to_ascii_uppercase();
+    let Some(suffix) = upper.strip_prefix("RD").or_else(|| upper.strip_prefix("DD")) else {
+        return false;
+    };
+    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn sanitized_file_label(path: &Path) -> String {
     path.file_name()
         .and_then(|s| s.to_str())
@@ -111,9 +125,14 @@ fn validate_import_path(raw: &str) -> Result<PathBuf, UniversalImportError> {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !ALLOWED_IMPORT_EXTS.contains(&ext.as_str()) {
+    if !ALLOWED_IMPORT_EXTS.contains(&ext.as_str()) && !is_extensionless_enzo_param_name(&canonical) {
+        let ext_desc = if ext.is_empty() {
+            "(none)".to_string()
+        } else {
+            format!(".{ext}")
+        };
         return Err(UniversalImportError::InvalidFormat(format!(
-            "Unsupported import file extension '.{ext}' for '{}'",
+            "Unsupported import file extension '{ext_desc}' for '{}'",
             sanitized_file_label(&canonical)
         )));
     }
@@ -859,6 +878,26 @@ mod tests {
             "missing file error must not leak parent directory: {miss_txt}"
         );
         assert!(miss_txt.contains("missing_snap.csv"));
+
+        // 6. Accept advertised extensionless Enzo parameter files (RD00XX / DD00XX), reject arbitrary extensionless files
+        let enzo_rd = tmp_dir.join("RD0042");
+        let enzo_dd = tmp_dir.join("DD0046");
+        let plain_no_ext = tmp_dir.join("README");
+        std::fs::write(&enzo_rd, "InitialTime = 1.0\n").unwrap();
+        std::fs::write(&enzo_dd, "InitialTime = 2.0\n").unwrap();
+        std::fs::write(&plain_no_ext, "not an enzo file\n").unwrap();
+        assert!(
+            validate_import_path(&enzo_rd.to_string_lossy()).is_ok(),
+            "RD0042 Enzo parameter file must be accepted"
+        );
+        assert!(
+            validate_import_path(&enzo_dd.to_string_lossy()).is_ok(),
+            "DD0046 Enzo parameter file must be accepted"
+        );
+        assert!(
+            validate_import_path(&plain_no_ext.to_string_lossy()).is_err(),
+            "arbitrary extensionless file must be rejected"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
