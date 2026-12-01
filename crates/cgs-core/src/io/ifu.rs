@@ -333,6 +333,12 @@ impl IfuCube {
         let nx = self.cube.nx;
         let ny = self.cube.ny;
         let nspec = self.cube.nz;
+        let v_axis = &self.spectral_axis.velocity_kms;
+        let data = &self.cube.data;
+        let total_voxels = nx.saturating_mul(ny).saturating_mul(nspec);
+        if nx == 0 || ny == 0 || nspec == 0 || data.len() < total_voxels || v_axis.len() < nspec {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
         let c0 = ch_min.min(nspec.saturating_sub(1));
         let c1 = ch_max.min(nspec.saturating_sub(1)).max(c0);
         let dv = self.spectral_axis.dv_kms.abs().max(1e-6);
@@ -343,8 +349,6 @@ impl IfuCube {
         };
         let pix_thresh = clip_sigma * self.rms_noise;
         let stride_z = nx * ny;
-        let v_axis = &self.spectral_axis.velocity_kms;
-        let data = &self.cube.data;
 
         let rows: Vec<(f64, f64, f64)> = (0..(nx * ny))
             .into_par_iter()
@@ -446,6 +450,46 @@ impl IfuCube {
             0.0
         };
 
+        let total_voxels = nx.saturating_mul(ny).saturating_mul(nspec);
+        if nx == 0
+            || ny == 0
+            || nspec == 0
+            || self.cube.data.len() < total_voxels
+            || self.spectral_axis.velocity_kms.len() < nspec
+        {
+            return MomentMaps {
+                nx,
+                ny,
+                ch_min: c0,
+                ch_max: c1,
+                channel: ch,
+                channel_v_kms: self
+                    .spectral_axis
+                    .velocity_kms
+                    .get(ch)
+                    .copied()
+                    .unwrap_or(0.0),
+                sigma_clip: clip,
+                rms_noise: self.rms_noise,
+                threshold: clip * self.rms_noise,
+                dv_kms: dv,
+                m0: Vec::new(),
+                m1: Vec::new(),
+                m2: Vec::new(),
+                channel_slice: Vec::new(),
+                m0_min: 0.0,
+                m0_max: 0.0,
+                m1_min: 0.0,
+                m1_max: 0.0,
+                m2_min: 0.0,
+                m2_max: 0.0,
+                slice_min: 0.0,
+                slice_max: 0.0,
+                valid_spaxels: 0,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            };
+        }
+
         let (m0_raw, m1_raw, m2_raw) = self.compute_moments_raw(c0, c1, clip);
 
         let to_opt = |v: f64| -> Option<f32> {
@@ -524,6 +568,19 @@ impl IfuCube {
         let nx = self.cube.nx;
         let ny = self.cube.ny;
         let nspec = self.cube.nz;
+        let total_voxels = nx.saturating_mul(ny).saturating_mul(nspec);
+        if nx == 0 || ny == 0 || nspec == 0 || self.cube.data.len() < total_voxels {
+            return Err(format!(
+                "IFU cube data is empty or truncated for dimensions ({nx}, {ny}, {nspec}) (len={})",
+                self.cube.data.len()
+            ));
+        }
+        if self.spectral_axis.velocity_kms.len() < nspec {
+            return Err(format!(
+                "IFU spectral axis length ({}) is shorter than nspec ({nspec})",
+                self.spectral_axis.velocity_kms.len()
+            ));
+        }
         if x >= nx || y >= ny {
             return Err(format!(
                 "Spaxel ({x}, {y}) out of bounds for cube dimensions ({nx}, {ny}, {nspec})"
@@ -576,7 +633,12 @@ impl IfuCube {
         if !peak_flux.is_finite() {
             peak_flux = 0.0;
         }
-        let peak_v_kms = self.spectral_axis.velocity_kms[peak_idx];
+        let peak_v_kms = self
+            .spectral_axis
+            .velocity_kms
+            .get(peak_idx)
+            .copied()
+            .unwrap_or(0.0);
 
         // Compute intensity-weighted centroid and dispersion over positive flux above 20% of peak (or 2*rms)
         let weight_floor = (0.15 * peak_flux).max(1.5 * self.rms_noise * inv_n.sqrt());
@@ -663,8 +725,11 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
     {
         let scale_to_kms = if cunit_l == "km/s" || cunit_l == "km s-1" || cunit_l == "kms-1" {
             1.0
-        } else if cunit_l == "m/s" || cunit_l == "m s-1" || cunit_l.is_empty() {
-            // Standard FITS WCS uses m/s for velocity unless km/s is explicit
+        } else if cunit_l == "m/s" || cunit_l == "m s-1" || cunit_l == "ms-1" {
+            1e-3
+        } else if cunit_l.is_empty() {
+            // Standard FITS WCS uses m/s for velocity unless km/s is explicit;
+            // reserve the magnitude heuristic solely for missing CUNIT3.
             if cdelt3.abs() > 100.0 || crval3.abs() > 1e4 {
                 1e-3
             } else {
@@ -798,8 +863,9 @@ fn estimate_cube_rms(cube: &FitsCube3D) -> f64 {
     let nx = cube.nx;
     let ny = cube.ny;
     let nz = cube.nz;
-    let stride_z = nx * ny;
-    if stride_z == 0 || nz == 0 {
+    let stride_z = nx.saturating_mul(ny);
+    let total_voxels = stride_z.saturating_mul(nz);
+    if stride_z == 0 || nz == 0 || cube.data.len() < total_voxels {
         return 0.0;
     }
 
@@ -1009,5 +1075,111 @@ mod tests {
         assert!(moments.m0_max > 0.0);
         let sp = ifu.extract_spaxel(35, 35, 1, None, None).unwrap();
         assert_eq!(sp.flux.len(), 26);
+    }
+
+    #[test]
+    fn test_derive_spectral_axis_explicit_ms_units_and_empty_heuristic() {
+        let make_cube = |cunit3: &str, crval3: f64, cdelt3: f64| FitsCube3D {
+            data: vec![1.0_f32; 4],
+            nx: 1,
+            ny: 1,
+            nz: 4,
+            ctype: [
+                "RA---TAN".to_string(),
+                "DEC--TAN".to_string(),
+                "VOPT".to_string(),
+            ],
+            cunit: ["deg".to_string(), "deg".to_string(), cunit3.to_string()],
+            crval: [0.0, 0.0, crval3],
+            cdelt: [-0.001, 0.001, cdelt3],
+            crpix: [1.0, 1.0, 1.0],
+            unit: "Jy/beam".to_string(),
+            object: "Unit-Test".to_string(),
+            telescope: "UNIT".to_string(),
+            rest_freq_hz: None,
+            rest_wav_m: None,
+            vmin: 1.0,
+            vmax: 1.0,
+            finite_count: 4,
+        };
+
+        // Explicit m/s variants must ALWAYS convert with 1e-3 even for small magnitudes
+        for unit in ["m/s", "m s-1", "ms-1", "M/S"] {
+            let axis = derive_spectral_axis(&make_cube(unit, 500.0, 50.0));
+            assert!(
+                (axis.velocity_kms[0] - 0.5).abs() < 1e-9,
+                "unit={unit}: expected 0.5 km/s, got {}",
+                axis.velocity_kms[0]
+            );
+            assert!(
+                (axis.dv_kms - 0.05).abs() < 1e-9,
+                "unit={unit}: expected dv=0.05 km/s, got {}",
+                axis.dv_kms
+            );
+        }
+
+        // Empty CUNIT3 still uses magnitude heuristic
+        let small_empty = derive_spectral_axis(&make_cube("", 500.0, 50.0));
+        assert!((small_empty.velocity_kms[0] - 500.0).abs() < 1e-9);
+        let large_empty = derive_spectral_axis(&make_cube("", 50_000.0, 500.0));
+        assert!((large_empty.velocity_kms[0] - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_ifu_guards_empty_and_truncated_cubes_without_panicking() {
+        let base_cube = |nx: usize, ny: usize, nz: usize, data: Vec<f32>| FitsCube3D {
+            data,
+            nx,
+            ny,
+            nz,
+            ctype: [
+                "RA---TAN".to_string(),
+                "DEC--TAN".to_string(),
+                "VOPT".to_string(),
+            ],
+            cunit: ["deg".to_string(), "deg".to_string(), "km/s".to_string()],
+            crval: [0.0, 0.0, 0.0],
+            cdelt: [-0.001, 0.001, 10.0],
+            crpix: [1.0, 1.0, 1.0],
+            unit: "Jy/beam".to_string(),
+            object: "Empty-Test".to_string(),
+            telescope: "UNIT".to_string(),
+            rest_freq_hz: None,
+            rest_wav_m: None,
+            vmin: 1.0,
+            vmax: 1.0,
+            finite_count: 4,
+        };
+
+        // 1. Zero-dimension cubes (nx=0, ny=0, nz=0)
+        for (nx, ny, nz) in [(0, 4, 4), (4, 0, 4), (4, 4, 0)] {
+            let ifu = IfuCube::from_fits_cube(base_cube(nx, ny, nz, Vec::new()), "zero".into(), "t".into());
+            let (m0, m1, m2) = ifu.compute_moments_raw(0, 10, 0.0);
+            assert!(m0.is_empty() && m1.is_empty() && m2.is_empty());
+            let mm = ifu.compute_moments(0, 10, 0.0, Some(0));
+            assert!(mm.m0.is_empty() && mm.channel_slice.is_empty());
+            assert!(ifu.extract_spaxel(0, 0, 0, None, None).is_err());
+        }
+
+        // 2. Truncated data buffer
+        let trunc_ifu = IfuCube::from_fits_cube(base_cube(4, 4, 8, vec![1.0; 10]), "trunc".into(), "t".into());
+        let (m0, m1, m2) = trunc_ifu.compute_moments_raw(0, 7, 0.0);
+        assert!(m0.is_empty() && m1.is_empty() && m2.is_empty());
+        let mm = trunc_ifu.compute_moments(0, 7, 0.0, Some(3));
+        assert!(mm.m0.is_empty() && mm.channel_slice.is_empty());
+        assert!(trunc_ifu.extract_spaxel(1, 1, 0, None, None).is_err());
+
+        // 3. Spectral axis shorter than nspec
+        let mut short_axis_ifu = IfuCube::from_fits_cube(
+            base_cube(2, 2, 4, vec![1.0; 16]),
+            "short-axis".into(),
+            "t".into(),
+        );
+        short_axis_ifu.spectral_axis.velocity_kms.truncate(2);
+        let (m0, m1, m2) = short_axis_ifu.compute_moments_raw(0, 3, 0.0);
+        assert!(m0.is_empty() && m1.is_empty() && m2.is_empty());
+        let mm = short_axis_ifu.compute_moments(0, 3, 0.0, Some(3));
+        assert!(mm.m0.is_empty() && mm.channel_slice.is_empty());
+        assert!(short_axis_ifu.extract_spaxel(0, 0, 0, None, None).is_err());
     }
 }

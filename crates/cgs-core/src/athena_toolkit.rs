@@ -1,0 +1,2032 @@
+//! Athena++ / PLUTO Grid MHD Simulation Studio (Stone+20, Mignone+07).
+//!
+//! Native Rust finite-volume conservative 1D/2D ideal MHD & hydrodynamics solver
+//! supporting HLL and HLLD (Miyoshi & Kusano 2005) Riemann solvers with MUSCL
+//! piecewise-linear reconstruction (MC / Minmod limiters), CFL-controlled time
+//! stepping, exact flux-accounted conservation diagnostics, canonical `athinput`
+//! and `pluto.ini` input-deck exporters, BibTeX citations, and a cached,
+//! bounded-timeout local Athena++ / PLUTO binary probe.
+
+use serde::{Deserialize, Serialize};
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Minimum density floor to guarantee strict positivity.
+const RHO_FLOOR: f64 = 1e-8;
+/// Minimum thermal pressure floor to guarantee strict positivity.
+const P_FLOOR: f64 = 1e-8;
+/// Maximum number of time steps per interactive run.
+const MAX_STEPS_CAP: usize = 2000;
+/// Maximum 1D grid cells.
+const MAX_NX_1D: usize = 512;
+/// Minimum 1D grid cells.
+const MIN_NX_1D: usize = 32;
+/// Maximum 2D grid cells per axis.
+const MAX_N_2D: usize = 96;
+/// Minimum 2D grid cells per axis.
+const MIN_N_2D: usize = 16;
+/// Maximum probe timeout per subprocess (3 probes * 900ms <= 3s total budget).
+const PROBE_TIMEOUT: Duration = Duration::from_millis(900);
+/// Shared total deadline across all external binary probes.
+const PROBE_TOTAL_BUDGET: Duration = Duration::from_secs(3);
+/// Bridge status cache TTL (60 seconds).
+const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Combined BibTeX citations for Athena++ (Stone+20), PLUTO (Mignone+07),
+/// and the HLLD Riemann solver (Miyoshi & Kusano 2005).
+pub const ATHENA_PLUTO_BIBTEX: &str = r#"@article{Stone2020AthenaPP,
+  author  = {Stone, James M. and Tomida, Kengo and White, Christopher J. and Felker, Kyle G.},
+  title   = {The Athena++ Adaptive Mesh Refinement Framework: Design and Magnetohydrodynamic Solvers},
+  journal = {ApJS},
+  year    = {2020},
+  volume  = {249},
+  number  = {1},
+  pages   = {4},
+  doi     = {10.3847/1538-4365/ab929b}
+}
+
+@article{Mignone2007PLUTO,
+  author  = {Mignone, A. and Bodo, G. and Massaglia, S. and Matsakos, T. and Tesileanu, O. and Zanni, C. and Ferrari, A.},
+  title   = {PLUTO: A Numerical Code for Computational Astrophysics},
+  journal = {ApJS},
+  year    = {2007},
+  volume  = {170},
+  number  = {1},
+  pages   = {228--242},
+  doi     = {10.1086/513316}
+}
+
+@article{Miyoshi2005HLLD,
+  author  = {Miyoshi, Takahiro and Kusano, Kanya},
+  title   = {A multi-state HLL approximate Riemann solver for ideal magnetohydrodynamics},
+  journal = {Journal of Computational Physics},
+  year    = {2005},
+  volume  = {208},
+  number  = {1},
+  pages   = {315--344},
+  doi     = {10.1016/j.jcp.2005.02.017}
+}"#;
+
+/// Supported canonical astrophysical MHD / hydro test problems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AthenaProblemPreset {
+    SodShockTube,
+    BrioWuMhd,
+    SedovTaylorBlast,
+    KelvinHelmholtz,
+}
+
+impl AthenaProblemPreset {
+    pub fn from_str_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "sod" | "sod_shock" | "sod_shock_tube" => Some(Self::SodShockTube),
+            "brio_wu" | "briowu" | "brio_wu_mhd" => Some(Self::BrioWuMhd),
+            "sedov" | "sedov_taylor" | "sedov_taylor_blast" | "blast" => {
+                Some(Self::SedovTaylorBlast)
+            }
+            "kh" | "kelvin_helmholtz" | "kelvin-helmholtz" => Some(Self::KelvinHelmholtz),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::SodShockTube => "sod_shock_tube",
+            Self::BrioWuMhd => "brio_wu_mhd",
+            Self::SedovTaylorBlast => "sedov_taylor_blast",
+            Self::KelvinHelmholtz => "kelvin_helmholtz",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SodShockTube => "Sod Shock Tube (1D Hydro)",
+            Self::BrioWuMhd => "Brio-Wu MHD Shock (1D MHD)",
+            Self::SedovTaylorBlast => "Sedov-Taylor Blast Wave (2D)",
+            Self::KelvinHelmholtz => "Kelvin-Helmholtz Instability (2D)",
+        }
+    }
+
+    pub fn dimensions(self) -> u8 {
+        match self {
+            Self::SodShockTube | Self::BrioWuMhd => 1,
+            Self::SedovTaylorBlast | Self::KelvinHelmholtz => 2,
+        }
+    }
+
+    pub fn is_mhd_default(self) -> bool {
+        matches!(self, Self::BrioWuMhd)
+    }
+}
+
+/// Approximate Riemann solver selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiemannSolverKind {
+    Hll,
+    Hlld,
+}
+
+impl RiemannSolverKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hll => "hll",
+            Self::Hlld => "hlld",
+        }
+    }
+}
+
+/// TVD slope limiter for MUSCL piecewise-linear reconstruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlopeLimiterKind {
+    Minmod,
+    Mc,
+    None,
+}
+
+impl SlopeLimiterKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Minmod => "minmod",
+            Self::Mc => "mc",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Request parameters for the Athena++ / PLUTO Grid MHD Studio.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AthenaRunRequest {
+    #[serde(default = "default_preset")]
+    pub preset: AthenaProblemPreset,
+    #[serde(default = "default_run_name")]
+    pub run_name: String,
+    #[serde(default = "default_riemann_solver")]
+    pub riemann_solver: RiemannSolverKind,
+    #[serde(default = "default_limiter")]
+    pub slope_limiter: SlopeLimiterKind,
+    #[serde(default = "default_nx")]
+    pub nx: usize,
+    #[serde(default = "default_ny")]
+    pub ny: usize,
+    #[serde(default = "default_gamma")]
+    pub gamma: f64,
+    #[serde(default = "default_cfl")]
+    pub cfl: f64,
+    #[serde(default = "default_t_end")]
+    pub t_end: f64,
+    /// Optional ambient / guide magnetic field strength (dimensionless Lorentz-Heaviside units).
+    #[serde(default)]
+    pub b0: f64,
+    /// Optional blast energy (Sedov-Taylor) or velocity perturbation amplitude (Kelvin-Helmholtz).
+    #[serde(default = "default_perturbation")]
+    pub perturbation: f64,
+    /// Maximum time steps (capped at 2000).
+    #[serde(default = "default_max_steps")]
+    pub max_steps: usize,
+}
+
+fn default_preset() -> AthenaProblemPreset {
+    AthenaProblemPreset::BrioWuMhd
+}
+fn default_run_name() -> String {
+    "brio_wu_mhd".to_string()
+}
+fn default_riemann_solver() -> RiemannSolverKind {
+    RiemannSolverKind::Hlld
+}
+fn default_limiter() -> SlopeLimiterKind {
+    SlopeLimiterKind::Mc
+}
+fn default_nx() -> usize {
+    200
+}
+fn default_ny() -> usize {
+    48
+}
+fn default_gamma() -> f64 {
+    2.0
+}
+fn default_cfl() -> f64 {
+    0.4
+}
+fn default_t_end() -> f64 {
+    0.1
+}
+fn default_perturbation() -> f64 {
+    0.05
+}
+fn default_max_steps() -> usize {
+    800
+}
+
+impl Default for AthenaRunRequest {
+    fn default() -> Self {
+        Self::from_preset(AthenaProblemPreset::BrioWuMhd)
+    }
+}
+
+impl AthenaRunRequest {
+    /// Build a physically calibrated preset request.
+    pub fn from_preset(preset: AthenaProblemPreset) -> Self {
+        match preset {
+            AthenaProblemPreset::SodShockTube => Self {
+                preset,
+                run_name: "sod_shock_tube".to_string(),
+                riemann_solver: RiemannSolverKind::Hlld,
+                slope_limiter: SlopeLimiterKind::Mc,
+                nx: 200,
+                ny: 1,
+                gamma: 1.4,
+                cfl: 0.4,
+                t_end: 0.20,
+                b0: 0.0,
+                perturbation: 0.0,
+                max_steps: 600,
+            },
+            AthenaProblemPreset::BrioWuMhd => Self {
+                preset,
+                run_name: "brio_wu_mhd".to_string(),
+                riemann_solver: RiemannSolverKind::Hlld,
+                slope_limiter: SlopeLimiterKind::Mc,
+                nx: 200,
+                ny: 1,
+                gamma: 2.0,
+                cfl: 0.4,
+                t_end: 0.10,
+                b0: 0.75,
+                perturbation: 0.0,
+                max_steps: 600,
+            },
+            AthenaProblemPreset::SedovTaylorBlast => Self {
+                preset,
+                run_name: "sedov_taylor_blast".to_string(),
+                riemann_solver: RiemannSolverKind::Hll,
+                slope_limiter: SlopeLimiterKind::Minmod,
+                nx: 48,
+                ny: 48,
+                gamma: 5.0 / 3.0,
+                cfl: 0.35,
+                t_end: 0.08,
+                b0: 0.0,
+                perturbation: 1.0,
+                max_steps: 400,
+            },
+            AthenaProblemPreset::KelvinHelmholtz => Self {
+                preset,
+                run_name: "kelvin_helmholtz".to_string(),
+                riemann_solver: RiemannSolverKind::Hlld,
+                slope_limiter: SlopeLimiterKind::Mc,
+                nx: 48,
+                ny: 48,
+                gamma: 5.0 / 3.0,
+                cfl: 0.35,
+                t_end: 0.80,
+                b0: 0.0,
+                perturbation: 0.05,
+                max_steps: 500,
+            },
+        }
+    }
+}
+
+/// 1D cell sample for profile plotting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Profile1DSample {
+    pub x: f64,
+    pub rho: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub pressure: f64,
+    pub bx: f64,
+    pub by: f64,
+    pub mach: f64,
+    pub plasma_beta: f64,
+}
+
+/// 2D flattened row-major grid snapshot (`ny` rows of `nx` columns).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Grid2DSnapshot {
+    pub nx: usize,
+    pub ny: usize,
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+    pub rho: Vec<f64>,
+    pub pressure: Vec<f64>,
+    pub speed: Vec<f64>,
+    pub b_mag: Vec<f64>,
+}
+
+/// Exact flux-accounted conservation and physical diagnostics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConservationDiagnostics {
+    pub initial_mass: f64,
+    pub final_mass: f64,
+    pub mass_rel_error: f64,
+    pub initial_momentum_x: f64,
+    pub final_momentum_x: f64,
+    pub momentum_x_abs_error: f64,
+    pub initial_total_energy: f64,
+    pub final_total_energy: f64,
+    pub energy_rel_error: f64,
+    pub thermal_energy: f64,
+    pub kinetic_energy: f64,
+    pub magnetic_energy: f64,
+    pub max_div_b: f64,
+    pub peak_density: f64,
+    pub min_density: f64,
+    pub peak_mach: f64,
+    pub min_plasma_beta: f64,
+    pub steps_taken: usize,
+    pub time_reached: f64,
+    pub last_dt: f64,
+    pub boundary_condition: String,
+    pub reached_t_end: bool,
+}
+
+/// Full simulation result returned by `run_athena_studio`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AthenaRunResponse {
+    pub toolkit_id: String,
+    pub engine_mode: String,
+    pub preset: AthenaProblemPreset,
+    pub preset_label: String,
+    pub dimensions: u8,
+    pub config: AthenaRunRequest,
+    pub diagnostics: ConservationDiagnostics,
+    pub profile_1d: Vec<Profile1DSample>,
+    pub grid_2d: Option<Grid2DSnapshot>,
+    pub athinput: String,
+    pub pluto_ini: String,
+    pub bibtex: String,
+}
+
+/// Local external Athena++ / PLUTO bridge status (no raw filesystem paths exposed).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AthenaPlutoBridgeStatus {
+    pub toolkit_id: String,
+    pub native_engine: String,
+    pub native_available: bool,
+    pub athena_available: bool,
+    pub athena_version: Option<String>,
+    pub pluto_available: bool,
+    pub pluto_version: Option<String>,
+    pub external_bridge_ready: bool,
+    pub install_hint: String,
+}
+
+/// Sanitize any string identifier to `[A-Za-z0-9_-]` (max 64 chars) to prevent
+/// script / config-file injection in `athinput` and `pluto.ini`.
+pub fn sanitize_identifier(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Sanitize a version string extracted from an external binary so no raw paths
+/// or control characters leak into API responses.
+fn sanitize_version_token(raw: &str) -> Option<String> {
+    let first_line = raw.lines().next()?.trim();
+    // Extract a compact version-like token if present, otherwise sanitized short header.
+    for token in first_line.split_whitespace() {
+        let stripped = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.');
+        if stripped.chars().any(|c| c.is_ascii_digit())
+            && !stripped.contains('/')
+            && !stripped.contains('\\')
+        {
+            let clean: String = stripped
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+                .take(48)
+                .collect();
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+/// Validate request fields, explicitly rejecting NaN / Inf inputs.
+pub fn validate_and_clamp_request(req: &AthenaRunRequest) -> Result<AthenaRunRequest, String> {
+    for (name, val) in [
+        ("gamma", req.gamma),
+        ("cfl", req.cfl),
+        ("t_end", req.t_end),
+        ("b0", req.b0),
+        ("perturbation", req.perturbation),
+    ] {
+        if !val.is_finite() {
+            return Err(format!("Parameter '{name}' must be a finite number"));
+        }
+    }
+
+    let dim = req.preset.dimensions();
+    let nx = if dim == 1 {
+        req.nx.clamp(MIN_NX_1D, MAX_NX_1D)
+    } else {
+        req.nx.clamp(MIN_N_2D, MAX_N_2D)
+    };
+    let ny = if dim == 1 {
+        1
+    } else {
+        req.ny.clamp(MIN_N_2D, MAX_N_2D)
+    };
+
+    let cfl_max = if dim == 1 { 0.80 } else { 0.45 };
+    let clamped = AthenaRunRequest {
+        preset: req.preset,
+        run_name: sanitize_identifier(&req.run_name, req.preset.id()),
+        riemann_solver: req.riemann_solver,
+        slope_limiter: req.slope_limiter,
+        nx,
+        ny,
+        gamma: req.gamma.clamp(1.05, 2.5),
+        cfl: req.cfl.clamp(0.05, cfl_max),
+        t_end: req.t_end.clamp(0.005, 2.5),
+        b0: req.b0.clamp(-5.0, 5.0),
+        perturbation: req.perturbation.clamp(0.0, 5.0),
+        max_steps: req.max_steps.clamp(1, MAX_STEPS_CAP),
+    };
+    Ok(clamped)
+}
+
+/// Primitive ideal-MHD state.
+#[derive(Debug, Clone, Copy, Default)]
+struct Prim {
+    rho: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    p: f64,
+    bx: f64,
+    by: f64,
+    bz: f64,
+}
+
+/// Conserved ideal-MHD state: (rho, mx, my, mz, E, Bx, By, Bz).
+#[derive(Debug, Clone, Copy, Default)]
+struct Cons {
+    rho: f64,
+    mx: f64,
+    my: f64,
+    mz: f64,
+    e: f64,
+    bx: f64,
+    by: f64,
+    bz: f64,
+}
+
+impl Cons {
+    fn add_scaled(self, flux_diff: Cons, scale: f64) -> Cons {
+        Cons {
+            rho: self.rho + scale * flux_diff.rho,
+            mx: self.mx + scale * flux_diff.mx,
+            my: self.my + scale * flux_diff.my,
+            mz: self.mz + scale * flux_diff.mz,
+            e: self.e + scale * flux_diff.e,
+            bx: self.bx + scale * flux_diff.bx,
+            by: self.by + scale * flux_diff.by,
+            bz: self.bz + scale * flux_diff.bz,
+        }
+    }
+
+    fn sub(self, other: Cons) -> Cons {
+        Cons {
+            rho: self.rho - other.rho,
+            mx: self.mx - other.mx,
+            my: self.my - other.my,
+            mz: self.mz - other.mz,
+            e: self.e - other.e,
+            bx: self.bx - other.bx,
+            by: self.by - other.by,
+            bz: self.bz - other.bz,
+        }
+    }
+
+    fn average(self, other: Cons) -> Cons {
+        Cons {
+            rho: 0.5 * (self.rho + other.rho),
+            mx: 0.5 * (self.mx + other.mx),
+            my: 0.5 * (self.my + other.my),
+            mz: 0.5 * (self.mz + other.mz),
+            e: 0.5 * (self.e + other.e),
+            bx: 0.5 * (self.bx + other.bx),
+            by: 0.5 * (self.by + other.by),
+            bz: 0.5 * (self.bz + other.bz),
+        }
+    }
+
+    /// Swap x and y components so the 1D x-direction Riemann solver can be reused for y-sweeps.
+    fn swap_xy(self) -> Cons {
+        Cons {
+            rho: self.rho,
+            mx: self.my,
+            my: self.mx,
+            mz: self.mz,
+            e: self.e,
+            bx: self.by,
+            by: self.bx,
+            bz: self.bz,
+        }
+    }
+}
+
+impl Prim {
+    fn to_cons(self, gamma: f64) -> Cons {
+        let rho = self.rho.max(RHO_FLOOR);
+        let p = self.p.max(P_FLOOR);
+        let v2 = self.vx * self.vx + self.vy * self.vy + self.vz * self.vz;
+        let b2 = self.bx * self.bx + self.by * self.by + self.bz * self.bz;
+        let e = p / (gamma - 1.0) + 0.5 * rho * v2 + 0.5 * b2;
+        Cons {
+            rho,
+            mx: rho * self.vx,
+            my: rho * self.vy,
+            mz: rho * self.vz,
+            e,
+            bx: self.bx,
+            by: self.by,
+            bz: self.bz,
+        }
+    }
+
+    fn from_cons(u: Cons, gamma: f64) -> Prim {
+        let rho = if u.rho.is_finite() {
+            u.rho.max(RHO_FLOOR)
+        } else {
+            RHO_FLOOR
+        };
+        let inv_rho = 1.0 / rho;
+        let vx = u.mx * inv_rho;
+        let vy = u.my * inv_rho;
+        let vz = u.mz * inv_rho;
+        let ke = 0.5 * rho * (vx * vx + vy * vy + vz * vz);
+        let me = 0.5 * (u.bx * u.bx + u.by * u.by + u.bz * u.bz);
+        let raw_p = (gamma - 1.0) * (u.e - ke - me);
+        let p = if raw_p.is_finite() {
+            raw_p.max(P_FLOOR)
+        } else {
+            P_FLOOR
+        };
+        Prim {
+            rho,
+            vx,
+            vy,
+            vz,
+            p,
+            bx: u.bx,
+            by: u.by,
+            bz: u.bz,
+        }
+    }
+
+    fn swap_xy(self) -> Prim {
+        Prim {
+            rho: self.rho,
+            vx: self.vy,
+            vy: self.vx,
+            vz: self.vz,
+            p: self.p,
+            bx: self.by,
+            by: self.bx,
+            bz: self.bz,
+        }
+    }
+
+    fn sound_speed(self, gamma: f64) -> f64 {
+        (gamma * self.p.max(P_FLOOR) / self.rho.max(RHO_FLOOR)).sqrt()
+    }
+
+    /// Fast magnetosonic wave speed along the x-axis.
+    fn fast_speed_x(self, gamma: f64) -> f64 {
+        let rho = self.rho.max(RHO_FLOOR);
+        let a2 = gamma * self.p.max(P_FLOOR) / rho;
+        let b2 = self.bx * self.bx + self.by * self.by + self.bz * self.bz;
+        let va2 = b2 / rho;
+        let vax2 = (self.bx * self.bx) / rho;
+        let sum = a2 + va2;
+        let disc = (sum * sum - 4.0 * a2 * vax2).max(0.0).sqrt();
+        (0.5 * (sum + disc)).max(0.0).sqrt()
+    }
+}
+
+/// Physical MHD flux in the x-direction for a given primitive state.
+fn flux_x(w: Prim, gamma: f64) -> Cons {
+    let u = w.to_cons(gamma);
+    let b2 = w.bx * w.bx + w.by * w.by + w.bz * w.bz;
+    let pt = w.p + 0.5 * b2;
+    let vb = w.vx * w.bx + w.vy * w.by + w.vz * w.bz;
+    Cons {
+        rho: u.mx,
+        mx: u.mx * w.vx + pt - w.bx * w.bx,
+        my: u.my * w.vx - w.bx * w.by,
+        mz: u.mz * w.vx - w.bx * w.bz,
+        e: (u.e + pt) * w.vx - w.bx * vb,
+        bx: 0.0,
+        by: w.by * w.vx - w.bx * w.vy,
+        bz: w.bz * w.vx - w.bx * w.vz,
+    }
+}
+
+/// HLL approximate Riemann flux in the x-direction.
+fn riemann_hll_x(wl: Prim, wr: Prim, gamma: f64) -> Cons {
+    let cfl = wl.fast_speed_x(gamma);
+    let cfr = wr.fast_speed_x(gamma);
+    let sl = (wl.vx - cfl).min(wr.vx - cfr);
+    let sr = (wl.vx + cfl).max(wr.vx + cfr);
+
+    let fl = flux_x(wl, gamma);
+    let fr = flux_x(wr, gamma);
+
+    if sl >= 0.0 {
+        return fl;
+    }
+    if sr <= 0.0 {
+        return fr;
+    }
+
+    let ul = wl.to_cons(gamma);
+    let ur = wr.to_cons(gamma);
+    let denom = (sr - sl).max(1e-12);
+    let inv = 1.0 / denom;
+
+    Cons {
+        rho: (sr * fl.rho - sl * fr.rho + sl * sr * (ur.rho - ul.rho)) * inv,
+        mx: (sr * fl.mx - sl * fr.mx + sl * sr * (ur.mx - ul.mx)) * inv,
+        my: (sr * fl.my - sl * fr.my + sl * sr * (ur.my - ul.my)) * inv,
+        mz: (sr * fl.mz - sl * fr.mz + sl * sr * (ur.mz - ul.mz)) * inv,
+        e: (sr * fl.e - sl * fr.e + sl * sr * (ur.e - ul.e)) * inv,
+        bx: 0.0,
+        by: (sr * fl.by - sl * fr.by + sl * sr * (ur.by - ul.by)) * inv,
+        bz: (sr * fl.bz - sl * fr.bz + sl * sr * (ur.bz - ul.bz)) * inv,
+    }
+}
+
+/// HLLD approximate Riemann flux in the x-direction (Miyoshi & Kusano 2005).
+/// Resolves fast magnetosonic, Alfvén, and contact discontinuities with
+/// automatic degeneracy fallback to HLL when denominators approach zero.
+fn riemann_hlld_x(wl_in: Prim, wr_in: Prim, gamma: f64) -> Cons {
+    let bx = 0.5 * (wl_in.bx + wr_in.bx);
+    let mut wl = wl_in;
+    let mut wr = wr_in;
+    wl.bx = bx;
+    wr.bx = bx;
+
+    let cfl = wl.fast_speed_x(gamma);
+    let cfr = wr.fast_speed_x(gamma);
+    let sl = (wl.vx - cfl).min(wr.vx - cfr);
+    let sr = (wl.vx + cfl).max(wr.vx + cfr);
+
+    let fl = flux_x(wl, gamma);
+    let fr = flux_x(wr, gamma);
+    if sl >= 0.0 {
+        return fl;
+    }
+    if sr <= 0.0 {
+        return fr;
+    }
+
+    let ul = wl.to_cons(gamma);
+    let ur = wr.to_cons(gamma);
+
+    let ptl = wl.p + 0.5 * (bx * bx + wl.by * wl.by + wl.bz * wl.bz);
+    let ptr = wr.p + 0.5 * (bx * bx + wr.by * wr.by + wr.bz * wr.bz);
+
+    let sm_denom = wr.rho * (sr - wr.vx) - wl.rho * (sl - wl.vx);
+    if sm_denom.abs() < 1e-12 || !sm_denom.is_finite() {
+        return riemann_hll_x(wl, wr, gamma);
+    }
+    let sm = ((sr - wr.vx) * wr.rho * wr.vx - (sl - wl.vx) * wl.rho * wl.vx - ptr + ptl) / sm_denom;
+    let pt_star = ((sr - wr.vx) * wr.rho * ptl - (sl - wl.vx) * wl.rho * ptr
+        + wl.rho * wr.rho * (sr - wr.vx) * (sl - wl.vx) * (wr.vx - wl.vx))
+        / sm_denom;
+
+    let dl = sl - sm;
+    let dr = sr - sm;
+    if dl.abs() < 1e-12 || dr.abs() < 1e-12 || !dl.is_finite() || !dr.is_finite() {
+        return riemann_hll_x(wl, wr, gamma);
+    }
+    let rho_l_star = wl.rho * (sl - wl.vx) / dl;
+    let rho_r_star = wr.rho * (sr - wr.vx) / dr;
+
+    if !(rho_l_star > RHO_FLOOR && rho_r_star > RHO_FLOOR && pt_star.is_finite()) {
+        return riemann_hll_x(wl, wr, gamma);
+    }
+
+    // Star states U_L* and U_R*
+    let build_star = |w: Prim, u: Cons, pt: f64, s_k: f64, rho_star: f64| -> (Cons, f64, f64, f64, f64) {
+        let denom = w.rho * (s_k - w.vx) * (s_k - sm) - bx * bx;
+        let (vy_s, vz_s, by_s, bz_s) = if denom.abs() < 1e-10 * pt_star.abs().max(1.0) {
+            (w.vy, w.vz, w.by, w.bz)
+        } else {
+            let inv_d = 1.0 / denom;
+            let vy_s = w.vy - bx * w.by * (sm - w.vx) * inv_d;
+            let vz_s = w.vz - bx * w.bz * (sm - w.vx) * inv_d;
+            let num_b = w.rho * (s_k - w.vx) * (s_k - w.vx) - bx * bx;
+            let by_s = w.by * num_b * inv_d;
+            let bz_s = w.bz * num_b * inv_d;
+            (vy_s, vz_s, by_s, bz_s)
+        };
+        let vb = w.vx * bx + w.vy * w.by + w.vz * w.bz;
+        let vb_s = sm * bx + vy_s * by_s + vz_s * bz_s;
+        let ds = s_k - sm;
+        let e_s = ((s_k - w.vx) * u.e - pt * w.vx + pt_star * sm + bx * (vb - vb_s))
+            / ds.abs().max(1e-12).copysign(ds);
+        let u_s = Cons {
+            rho: rho_star,
+            mx: rho_star * sm,
+            my: rho_star * vy_s,
+            mz: rho_star * vz_s,
+            e: e_s,
+            bx,
+            by: by_s,
+            bz: bz_s,
+        };
+        (u_s, vy_s, vz_s, by_s, bz_s)
+    };
+
+    let (ul_s, vyl_s, vzl_s, byl_s, bzl_s) = build_star(wl, ul, ptl, sl, rho_l_star);
+    let (ur_s, vyr_s, vzr_s, byr_s, bzr_s) = build_star(wr, ur, ptr, sr, rho_r_star);
+
+    let sqrt_rho_l = rho_l_star.sqrt();
+    let sqrt_rho_r = rho_r_star.sqrt();
+    let sl_star = sm - bx.abs() / sqrt_rho_l;
+    let sr_star = sm + bx.abs() / sqrt_rho_r;
+
+    if bx.abs() < 1e-10 {
+        // Pure hydro / transverse-B HLLC limit
+        let flux = if sm >= 0.0 {
+            fl.add_scaled(ul_s.sub(ul), sl)
+        } else {
+            fr.add_scaled(ur_s.sub(ur), sr)
+        };
+        return if flux.rho.is_finite() && flux.e.is_finite() {
+            flux
+        } else {
+            riemann_hll_x(wl, wr, gamma)
+        };
+    }
+
+    if sl_star >= 0.0 {
+        return fl.add_scaled(ul_s.sub(ul), sl);
+    }
+    if sr_star <= 0.0 {
+        return fr.add_scaled(ur_s.sub(ur), sr);
+    }
+
+    // Double-star states U_L** and U_R**
+    let sign_bx = if bx >= 0.0 { 1.0 } else { -1.0 };
+    let inv_sum_sqrt = 1.0 / (sqrt_rho_l + sqrt_rho_r);
+    let vy_ss = (sqrt_rho_l * vyl_s + sqrt_rho_r * vyr_s + (byr_s - byl_s) * sign_bx) * inv_sum_sqrt;
+    let vz_ss = (sqrt_rho_l * vzl_s + sqrt_rho_r * vzr_s + (bzr_s - bzl_s) * sign_bx) * inv_sum_sqrt;
+    let by_ss = (sqrt_rho_l * byr_s + sqrt_rho_r * byl_s
+        + sqrt_rho_l * sqrt_rho_r * (vyr_s - vyl_s) * sign_bx)
+        * inv_sum_sqrt;
+    let bz_ss = (sqrt_rho_l * bzr_s + sqrt_rho_r * bzl_s
+        + sqrt_rho_l * sqrt_rho_r * (vzr_s - vzl_s) * sign_bx)
+        * inv_sum_sqrt;
+
+    let vb_ss = sm * bx + vy_ss * by_ss + vz_ss * bz_ss;
+
+    let flux = if sm >= 0.0 {
+        let vb_ls = sm * bx + vyl_s * byl_s + vzl_s * bzl_s;
+        let e_lss = ul_s.e - sqrt_rho_l * (vb_ls - vb_ss) * sign_bx;
+        let ul_ss = Cons {
+            rho: rho_l_star,
+            mx: rho_l_star * sm,
+            my: rho_l_star * vy_ss,
+            mz: rho_l_star * vz_ss,
+            e: e_lss,
+            bx,
+            by: by_ss,
+            bz: bz_ss,
+        };
+        fl.add_scaled(ul_s.sub(ul), sl)
+            .add_scaled(ul_ss.sub(ul_s), sl_star)
+    } else {
+        let vb_rs = sm * bx + vyr_s * byr_s + vzr_s * bzr_s;
+        let e_rss = ur_s.e + sqrt_rho_r * (vb_rs - vb_ss) * sign_bx;
+        let ur_ss = Cons {
+            rho: rho_r_star,
+            mx: rho_r_star * sm,
+            my: rho_r_star * vy_ss,
+            mz: rho_r_star * vz_ss,
+            e: e_rss,
+            bx,
+            by: by_ss,
+            bz: bz_ss,
+        };
+        fr.add_scaled(ur_s.sub(ur), sr)
+            .add_scaled(ur_ss.sub(ur_s), sr_star)
+    };
+
+    if flux.rho.is_finite() && flux.e.is_finite() {
+        flux
+    } else {
+        riemann_hll_x(wl, wr, gamma)
+    }
+}
+
+fn riemann_flux_x(wl: Prim, wr: Prim, gamma: f64, solver: RiemannSolverKind) -> Cons {
+    match solver {
+        RiemannSolverKind::Hll => riemann_hll_x(wl, wr, gamma),
+        RiemannSolverKind::Hlld => riemann_hlld_x(wl, wr, gamma),
+    }
+}
+
+fn limit_slope(dl: f64, dr: f64, limiter: SlopeLimiterKind) -> f64 {
+    match limiter {
+        SlopeLimiterKind::None => 0.0,
+        SlopeLimiterKind::Minmod => {
+            if dl * dr <= 0.0 {
+                0.0
+            } else if dl.abs() < dr.abs() {
+                dl
+            } else {
+                dr
+            }
+        }
+        SlopeLimiterKind::Mc => {
+            if dl * dr <= 0.0 {
+                0.0
+            } else {
+                let c = 0.5 * (dl + dr);
+                let m = 2.0 * dl.abs().min(dr.abs());
+                c.abs().min(m).copysign(c)
+            }
+        }
+    }
+}
+
+fn slope_prim(wm: Prim, w0: Prim, wp: Prim, limiter: SlopeLimiterKind) -> Prim {
+    Prim {
+        rho: limit_slope(w0.rho - wm.rho, wp.rho - w0.rho, limiter),
+        vx: limit_slope(w0.vx - wm.vx, wp.vx - w0.vx, limiter),
+        vy: limit_slope(w0.vy - wm.vy, wp.vy - w0.vy, limiter),
+        vz: limit_slope(w0.vz - wm.vz, wp.vz - w0.vz, limiter),
+        p: limit_slope(w0.p - wm.p, wp.p - w0.p, limiter),
+        bx: limit_slope(w0.bx - wm.bx, wp.bx - w0.bx, limiter),
+        by: limit_slope(w0.by - wm.by, wp.by - w0.by, limiter),
+        bz: limit_slope(w0.bz - wm.bz, wp.bz - w0.bz, limiter),
+    }
+}
+
+fn reconstruct_face(w: Prim, slope: Prim, half_sign: f64) -> Prim {
+    let rho = w.rho + half_sign * slope.rho;
+    let p = w.p + half_sign * slope.p;
+    if rho <= RHO_FLOOR || p <= P_FLOOR {
+        return w;
+    }
+    Prim {
+        rho,
+        vx: w.vx + half_sign * slope.vx,
+        vy: w.vy + half_sign * slope.vy,
+        vz: w.vz + half_sign * slope.vz,
+        p,
+        bx: w.bx + half_sign * slope.bx,
+        by: w.by + half_sign * slope.by,
+        bz: w.bz + half_sign * slope.bz,
+    }
+}
+
+/// Perform a 1D conservative finite-volume sweep on a slice of `n` cells with
+/// either periodic or zero-gradient outflow boundaries.
+/// Returns `(updated_cells, left_boundary_flux, right_boundary_flux)`.
+fn sweep_1d(
+    cells: &[Cons],
+    dx: f64,
+    dt: f64,
+    gamma: f64,
+    solver: RiemannSolverKind,
+    limiter: SlopeLimiterKind,
+    periodic: bool,
+) -> (Vec<Cons>, Cons, Cons) {
+    let n = cells.len();
+    let prims: Vec<Prim> = cells.iter().map(|&u| Prim::from_cons(u, gamma)).collect();
+
+    let get_prim = |idx: isize| -> Prim {
+        if periodic {
+            let m = ((idx % n as isize) + n as isize) as usize % n;
+            prims[m]
+        } else {
+            let clamped = idx.clamp(0, (n as isize) - 1) as usize;
+            prims[clamped]
+        }
+    };
+
+    let mut slopes = vec![Prim::default(); n];
+    for i in 0..n {
+        let ii = i as isize;
+        slopes[i] = slope_prim(get_prim(ii - 1), prims[i], get_prim(ii + 1), limiter);
+    }
+
+    // Compute n + 1 interface fluxes F_{i - 1/2} for i = 0..=n
+    let mut fluxes = vec![Cons::default(); n + 1];
+    for i in 0..=n {
+        let (wl, wr) = if i == 0 {
+            if periodic {
+                (
+                    reconstruct_face(prims[n - 1], slopes[n - 1], 0.5),
+                    reconstruct_face(prims[0], slopes[0], -0.5),
+                )
+            } else {
+                (prims[0], prims[0])
+            }
+        } else if i == n {
+            if periodic {
+                (
+                    reconstruct_face(prims[n - 1], slopes[n - 1], 0.5),
+                    reconstruct_face(prims[0], slopes[0], -0.5),
+                )
+            } else {
+                (prims[n - 1], prims[n - 1])
+            }
+        } else {
+            (
+                reconstruct_face(prims[i - 1], slopes[i - 1], 0.5),
+                reconstruct_face(prims[i], slopes[i], -0.5),
+            )
+        };
+        fluxes[i] = riemann_flux_x(wl, wr, gamma, solver);
+    }
+
+    let dtdx = dt / dx;
+    let mut next = Vec::with_capacity(n);
+    for i in 0..n {
+        let df = fluxes[i + 1].sub(fluxes[i]);
+        let mut u_new = cells[i].add_scaled(df, -dtdx);
+        if !u_new.rho.is_finite() || u_new.rho < RHO_FLOOR {
+            u_new.rho = RHO_FLOOR;
+        }
+        next.push(u_new);
+    }
+
+    (next, fluxes[0], fluxes[n])
+}
+
+/// Run a 1D shock-tube simulation (Sod or Brio-Wu) with RK2 time integration.
+fn simulate_1d(cfg: &AthenaRunRequest) -> (Vec<Profile1DSample>, ConservationDiagnostics) {
+    let n = cfg.nx;
+    let dx = 1.0 / n as f64;
+    let gamma = cfg.gamma;
+    let periodic = false;
+
+    let mut cells = Vec::with_capacity(n);
+    for i in 0..n {
+        let x = (i as f64 + 0.5) * dx;
+        let left = x < 0.5;
+        let w = match cfg.preset {
+            AthenaProblemPreset::SodShockTube => {
+                if left {
+                    Prim {
+                        rho: 1.0,
+                        vx: 0.0,
+                        vy: 0.0,
+                        vz: 0.0,
+                        p: 1.0,
+                        bx: cfg.b0,
+                        by: 0.0,
+                        bz: 0.0,
+                    }
+                } else {
+                    Prim {
+                        rho: 0.125,
+                        vx: 0.0,
+                        vy: 0.0,
+                        vz: 0.0,
+                        p: 0.1,
+                        bx: cfg.b0,
+                        by: 0.0,
+                        bz: 0.0,
+                    }
+                }
+            }
+            AthenaProblemPreset::BrioWuMhd => {
+                if left {
+                    Prim {
+                        rho: 1.0,
+                        vx: 0.0,
+                        vy: 0.0,
+                        vz: 0.0,
+                        p: 1.0,
+                        bx: cfg.b0,
+                        by: 1.0,
+                        bz: 0.0,
+                    }
+                } else {
+                    Prim {
+                        rho: 0.125,
+                        vx: 0.0,
+                        vy: 0.0,
+                        vz: 0.0,
+                        p: 0.1,
+                        bx: cfg.b0,
+                        by: -1.0,
+                        bz: 0.0,
+                    }
+                }
+            }
+            _ => unreachable!("1D solver only called for 1D presets"),
+        };
+        cells.push(w.to_cons(gamma));
+    }
+
+    let sum_conserved = |grid: &[Cons]| -> (f64, f64, f64) {
+        let mut m = 0.0;
+        let mut px = 0.0;
+        let mut e = 0.0;
+        for u in grid {
+            m += u.rho * dx;
+            px += u.mx * dx;
+            e += u.e * dx;
+        }
+        (m, px, e)
+    };
+
+    let (init_mass, init_px, init_energy) = sum_conserved(&cells);
+    let mut net_bdy_mass = 0.0;
+    let mut net_bdy_px = 0.0;
+    let mut net_bdy_energy = 0.0;
+
+    let mut t = 0.0;
+    let mut steps = 0;
+    let mut last_dt = 0.0;
+
+    while t < cfg.t_end && steps < cfg.max_steps {
+        let mut max_speed = 1e-6_f64;
+        for &u in &cells {
+            let w = Prim::from_cons(u, gamma);
+            let s = w.vx.abs() + w.fast_speed_x(gamma);
+            if s.is_finite() && s > max_speed {
+                max_speed = s;
+            }
+        }
+        let mut dt = cfg.cfl * dx / max_speed;
+        if t + dt > cfg.t_end {
+            dt = cfg.t_end - t;
+        }
+        if dt <= 0.0 {
+            break;
+        }
+
+        // RK2 (Heun) conservative update
+        let (stage1, fl1, fr1) = sweep_1d(
+            &cells,
+            dx,
+            dt,
+            gamma,
+            cfg.riemann_solver,
+            cfg.slope_limiter,
+            periodic,
+        );
+        let (stage2, fl2, fr2) = sweep_1d(
+            &stage1,
+            dx,
+            dt,
+            gamma,
+            cfg.riemann_solver,
+            cfg.slope_limiter,
+            periodic,
+        );
+        for i in 0..n {
+            cells[i] = cells[i].average(stage2[i]);
+        }
+
+        // Track exact boundary flux integrals for conservation verification
+        net_bdy_mass += 0.5 * dt * ((fl1.rho - fr1.rho) + (fl2.rho - fr2.rho));
+        net_bdy_px += 0.5 * dt * ((fl1.mx - fr1.mx) + (fl2.mx - fr2.mx));
+        net_bdy_energy += 0.5 * dt * ((fl1.e - fr1.e) + (fl2.e - fr2.e));
+
+        t += dt;
+        last_dt = dt;
+        steps += 1;
+    }
+
+    let (final_mass, final_px, final_energy) = sum_conserved(&cells);
+    let expected_mass = init_mass + net_bdy_mass;
+    let expected_px = init_px + net_bdy_px;
+    let expected_energy = init_energy + net_bdy_energy;
+
+    let mass_rel_error = (final_mass - expected_mass).abs() / init_mass.abs().max(1e-12);
+    let momentum_x_abs_error = (final_px - expected_px).abs();
+    let energy_rel_error = (final_energy - expected_energy).abs() / init_energy.abs().max(1e-12);
+
+    let mut thermal_energy = 0.0;
+    let mut kinetic_energy = 0.0;
+    let mut magnetic_energy = 0.0;
+    let mut peak_density = 0.0_f64;
+    let mut min_density = f64::INFINITY;
+    let mut peak_mach = 0.0_f64;
+    let mut min_beta = f64::INFINITY;
+
+    let mut profile = Vec::with_capacity(n);
+    for (i, &u) in cells.iter().enumerate() {
+        let x = (i as f64 + 0.5) * dx;
+        let w = Prim::from_cons(u, gamma);
+        let v2 = w.vx * w.vx + w.vy * w.vy + w.vz * w.vz;
+        let b2 = w.bx * w.bx + w.by * w.by + w.bz * w.bz;
+        let cs = w.sound_speed(gamma).max(1e-12);
+        let mach = v2.sqrt() / cs;
+        let beta = if b2 > 1e-14 { 2.0 * w.p / b2 } else { 1e6 };
+
+        thermal_energy += (w.p / (gamma - 1.0)) * dx;
+        kinetic_energy += 0.5 * w.rho * v2 * dx;
+        magnetic_energy += 0.5 * b2 * dx;
+        peak_density = peak_density.max(w.rho);
+        min_density = min_density.min(w.rho);
+        peak_mach = peak_mach.max(mach);
+        if b2 > 1e-14 {
+            min_beta = min_beta.min(beta);
+        }
+
+        profile.push(Profile1DSample {
+            x,
+            rho: w.rho,
+            vx: w.vx,
+            vy: w.vy,
+            pressure: w.p,
+            bx: w.bx,
+            by: w.by,
+            mach,
+            plasma_beta: beta.min(1e6),
+        });
+    }
+
+    let diag = ConservationDiagnostics {
+        initial_mass: init_mass,
+        final_mass,
+        mass_rel_error,
+        initial_momentum_x: init_px,
+        final_momentum_x: final_px,
+        momentum_x_abs_error,
+        initial_total_energy: init_energy,
+        final_total_energy: final_energy,
+        energy_rel_error,
+        thermal_energy,
+        kinetic_energy,
+        magnetic_energy,
+        max_div_b: 0.0, // Exact in 1D since Bx is spatially uniform
+        peak_density,
+        min_density: if min_density.is_finite() { min_density } else { 0.0 },
+        peak_mach,
+        min_plasma_beta: if min_beta.is_finite() { min_beta } else { 1e6 },
+        steps_taken: steps,
+        time_reached: t,
+        last_dt,
+        boundary_condition: "outflow".to_string(),
+        reached_t_end: (cfg.t_end - t).abs() <= 1e-9,
+    };
+
+    (profile, diag)
+}
+
+/// Run a 2D finite-volume simulation (Sedov-Taylor blast or Kelvin-Helmholtz)
+/// using Strang dimensional splitting (X-Y / Y-X alternation) with periodic boundaries.
+fn simulate_2d(
+    cfg: &AthenaRunRequest,
+) -> (Vec<Profile1DSample>, Grid2DSnapshot, ConservationDiagnostics) {
+    let nx = cfg.nx;
+    let ny = cfg.ny;
+    let gamma = cfg.gamma;
+    let (x_min, x_max, y_min, y_max) = match cfg.preset {
+        AthenaProblemPreset::SedovTaylorBlast => (-0.5, 0.5, -0.5, 0.5),
+        _ => (0.0, 1.0, 0.0, 1.0),
+    };
+    let dx = (x_max - x_min) / nx as f64;
+    let dy = (y_max - y_min) / ny as f64;
+    let dv = dx * dy;
+    let periodic = true;
+
+    let mut grid = vec![Cons::default(); nx * ny];
+    match cfg.preset {
+        AthenaProblemPreset::SedovTaylorBlast => {
+            let r0 = (2.2 * dx.max(dy)).max(0.045);
+            let e_blast = cfg.perturbation.max(0.1);
+            // Gaussian energy deposit normalized so integral equals e_blast
+            let mut weights = vec![0.0_f64; nx * ny];
+            let mut w_sum = 0.0;
+            for j in 0..ny {
+                let y = y_min + (j as f64 + 0.5) * dy;
+                for i in 0..nx {
+                    let x = x_min + (i as f64 + 0.5) * dx;
+                    let r2 = x * x + y * y;
+                    let w = (-r2 / (r0 * r0)).exp();
+                    weights[j * nx + i] = w;
+                    w_sum += w * dv;
+                }
+            }
+            for j in 0..ny {
+                for i in 0..nx {
+                    let idx = j * nx + i;
+                    let e_th_local = e_blast * weights[idx] / w_sum.max(1e-12);
+                    let p_local = 1e-3 + (gamma - 1.0) * e_th_local;
+                    let prim = Prim {
+                        rho: 1.0,
+                        vx: 0.0,
+                        vy: 0.0,
+                        vz: 0.0,
+                        p: p_local,
+                        bx: cfg.b0,
+                        by: 0.0,
+                        bz: 0.0,
+                    };
+                    grid[idx] = prim.to_cons(gamma);
+                }
+            }
+        }
+        AthenaProblemPreset::KelvinHelmholtz => {
+            let amp = cfg.perturbation.max(0.005);
+            let smooth = 0.025;
+            let sigma = 0.05;
+            for j in 0..ny {
+                let y = y_min + (j as f64 + 0.5) * dy;
+                // Smooth double shear layer centered at y = 0.25 and y = 0.75
+                let s1 = 0.5 * (1.0 + ((y - 0.25) / smooth).tanh());
+                let s2 = 0.5 * (1.0 + ((0.75 - y) / smooth).tanh());
+                let strip = s1 * s2; // ~1 inside [0.25, 0.75], ~0 outside
+                let rho = 1.0 + 1.0 * strip;
+                let vx = -0.5 + 1.0 * strip;
+                let env = (-((y - 0.25) / sigma).powi(2)).exp()
+                    + (-((y - 0.75) / sigma).powi(2)).exp();
+                for i in 0..nx {
+                    let x = x_min + (i as f64 + 0.5) * dx;
+                    let vy = amp * (2.0 * std::f64::consts::PI * 2.0 * x).sin() * env;
+                    let prim = Prim {
+                        rho,
+                        vx,
+                        vy,
+                        vz: 0.0,
+                        p: 2.5,
+                        bx: cfg.b0,
+                        by: 0.0,
+                        bz: 0.0,
+                    };
+                    grid[j * nx + i] = prim.to_cons(gamma);
+                }
+            }
+        }
+        _ => unreachable!("2D solver only called for 2D presets"),
+    }
+
+    let sum_2d = |g: &[Cons]| -> (f64, f64, f64) {
+        let mut m = 0.0;
+        let mut px = 0.0;
+        let mut e = 0.0;
+        for u in g {
+            m += u.rho * dv;
+            px += u.mx * dv;
+            e += u.e * dv;
+        }
+        (m, px, e)
+    };
+
+    let (init_mass, init_px, init_energy) = sum_2d(&grid);
+    let mut t = 0.0;
+    let mut steps = 0;
+    let mut last_dt = 0.0;
+
+    let sweep_x_all = |g: &mut [Cons], dt_step: f64| {
+        for j in 0..ny {
+            let row = &g[j * nx..(j + 1) * nx];
+            let (updated, _, _) = sweep_1d(
+                row,
+                dx,
+                dt_step,
+                gamma,
+                cfg.riemann_solver,
+                cfg.slope_limiter,
+                periodic,
+            );
+            g[j * nx..(j + 1) * nx].copy_from_slice(&updated);
+        }
+    };
+
+    let sweep_y_all = |g: &mut [Cons], dt_step: f64| {
+        let mut col = vec![Cons::default(); ny];
+        for i in 0..nx {
+            for j in 0..ny {
+                col[j] = g[j * nx + i].swap_xy();
+            }
+            let (updated, _, _) = sweep_1d(
+                &col,
+                dy,
+                dt_step,
+                gamma,
+                cfg.riemann_solver,
+                cfg.slope_limiter,
+                periodic,
+            );
+            for j in 0..ny {
+                g[j * nx + i] = updated[j].swap_xy();
+            }
+        }
+    };
+
+    while t < cfg.t_end && steps < cfg.max_steps {
+        let mut max_rate = 1e-6_f64;
+        for &u in &grid {
+            let w = Prim::from_cons(u, gamma);
+            let cfx = w.fast_speed_x(gamma);
+            let cfy = w.swap_xy().fast_speed_x(gamma);
+            let rate = (w.vx.abs() + cfx) / dx + (w.vy.abs() + cfy) / dy;
+            if rate.is_finite() && rate > max_rate {
+                max_rate = rate;
+            }
+        }
+        let mut dt = cfg.cfl / max_rate;
+        if t + dt > cfg.t_end {
+            dt = cfg.t_end - t;
+        }
+        if dt <= 0.0 {
+            break;
+        }
+
+        // Strang-alternating dimensional split keeps exact conservation in periodic 2D
+        if steps % 2 == 0 {
+            sweep_x_all(&mut grid, dt);
+            sweep_y_all(&mut grid, dt);
+        } else {
+            sweep_y_all(&mut grid, dt);
+            sweep_x_all(&mut grid, dt);
+        }
+
+        t += dt;
+        last_dt = dt;
+        steps += 1;
+    }
+
+    let (final_mass, final_px, final_energy) = sum_2d(&grid);
+    let mass_rel_error = (final_mass - init_mass).abs() / init_mass.abs().max(1e-12);
+    let momentum_x_abs_error = (final_px - init_px).abs();
+    let energy_rel_error = (final_energy - init_energy).abs() / init_energy.abs().max(1e-12);
+
+    let mut thermal_energy = 0.0;
+    let mut kinetic_energy = 0.0;
+    let mut magnetic_energy = 0.0;
+    let mut peak_density = 0.0_f64;
+    let mut min_density = f64::INFINITY;
+    let mut peak_mach = 0.0_f64;
+    let mut min_beta = f64::INFINITY;
+    let mut max_div_b = 0.0_f64;
+
+    let mut rho_2d = Vec::with_capacity(nx * ny);
+    let mut p_2d = Vec::with_capacity(nx * ny);
+    let mut speed_2d = Vec::with_capacity(nx * ny);
+    let mut bmag_2d = Vec::with_capacity(nx * ny);
+
+    for j in 0..ny {
+        for i in 0..nx {
+            let u = grid[j * nx + i];
+            let w = Prim::from_cons(u, gamma);
+            let v2 = w.vx * w.vx + w.vy * w.vy + w.vz * w.vz;
+            let b2 = w.bx * w.bx + w.by * w.by + w.bz * w.bz;
+            let cs = w.sound_speed(gamma).max(1e-12);
+            let mach = v2.sqrt() / cs;
+            let beta = if b2 > 1e-14 { 2.0 * w.p / b2 } else { 1e6 };
+
+            thermal_energy += (w.p / (gamma - 1.0)) * dv;
+            kinetic_energy += 0.5 * w.rho * v2 * dv;
+            magnetic_energy += 0.5 * b2 * dv;
+            peak_density = peak_density.max(w.rho);
+            min_density = min_density.min(w.rho);
+            peak_mach = peak_mach.max(mach);
+            if b2 > 1e-14 {
+                min_beta = min_beta.min(beta);
+            }
+
+            // Centered finite-difference div(B) diagnostic
+            let ip = (i + 1) % nx;
+            let im = (i + nx - 1) % nx;
+            let jp = (j + 1) % ny;
+            let jm = (j + ny - 1) % ny;
+            let div_b = ((grid[j * nx + ip].bx - grid[j * nx + im].bx) / (2.0 * dx)
+                + (grid[jp * nx + i].by - grid[jm * nx + i].by) / (2.0 * dy))
+                .abs();
+            if div_b.is_finite() {
+                max_div_b = max_div_b.max(div_b);
+            }
+
+            rho_2d.push(w.rho);
+            p_2d.push(w.p);
+            speed_2d.push(v2.sqrt());
+            bmag_2d.push(b2.sqrt());
+        }
+    }
+
+    // Extract mid-plane 1D slice along y = mid for profile inspection
+    let j_mid = ny / 2;
+    let mut profile_1d = Vec::with_capacity(nx);
+    for i in 0..nx {
+        let x = x_min + (i as f64 + 0.5) * dx;
+        let w = Prim::from_cons(grid[j_mid * nx + i], gamma);
+        let v2 = w.vx * w.vx + w.vy * w.vy + w.vz * w.vz;
+        let b2 = w.bx * w.bx + w.by * w.by + w.bz * w.bz;
+        let cs = w.sound_speed(gamma).max(1e-12);
+        profile_1d.push(Profile1DSample {
+            x,
+            rho: w.rho,
+            vx: w.vx,
+            vy: w.vy,
+            pressure: w.p,
+            bx: w.bx,
+            by: w.by,
+            mach: v2.sqrt() / cs,
+            plasma_beta: if b2 > 1e-14 { (2.0 * w.p / b2).min(1e6) } else { 1e6 },
+        });
+    }
+
+    let snapshot = Grid2DSnapshot {
+        nx,
+        ny,
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+        rho: rho_2d,
+        pressure: p_2d,
+        speed: speed_2d,
+        b_mag: bmag_2d,
+    };
+
+    let diag = ConservationDiagnostics {
+        initial_mass: init_mass,
+        final_mass,
+        mass_rel_error,
+        initial_momentum_x: init_px,
+        final_momentum_x: final_px,
+        momentum_x_abs_error,
+        initial_total_energy: init_energy,
+        final_total_energy: final_energy,
+        energy_rel_error,
+        thermal_energy,
+        kinetic_energy,
+        magnetic_energy,
+        max_div_b,
+        peak_density,
+        min_density: if min_density.is_finite() { min_density } else { 0.0 },
+        peak_mach,
+        min_plasma_beta: if min_beta.is_finite() { min_beta } else { 1e6 },
+        steps_taken: steps,
+        time_reached: t,
+        last_dt,
+        boundary_condition: "periodic".to_string(),
+        reached_t_end: (cfg.t_end - t).abs() <= 1e-9,
+    };
+
+    (profile_1d, snapshot, diag)
+}
+
+/// Generate a canonical, sanitized Athena++ `athinput` parameter file (Stone+20).
+pub fn generate_athinput(cfg: &AthenaRunRequest) -> String {
+    let run_id = sanitize_identifier(&cfg.run_name, cfg.preset.id());
+    let dim = cfg.preset.dimensions();
+    let (x1min, x1max, x2min, x2max, bc) = match cfg.preset {
+        AthenaProblemPreset::SedovTaylorBlast => (-0.5, 0.5, -0.5, 0.5, "periodic"),
+        AthenaProblemPreset::KelvinHelmholtz => (0.0, 1.0, 0.0, 1.0, "periodic"),
+        _ => (0.0, 1.0, -0.5, 0.5, "outflow"),
+    };
+    let pgen = match cfg.preset {
+        AthenaProblemPreset::SodShockTube | AthenaProblemPreset::BrioWuMhd => "shock_tube",
+        AthenaProblemPreset::SedovTaylorBlast => "blast",
+        AthenaProblemPreset::KelvinHelmholtz => "kh",
+    };
+    let flux_flag = cfg.riemann_solver.as_str();
+    let xorder = match cfg.slope_limiter {
+        SlopeLimiterKind::None => 1,
+        SlopeLimiterKind::Minmod | SlopeLimiterKind::Mc => 2,
+    };
+    let mhd_flag = if cfg.b0.abs() > 0.0 || cfg.preset == AthenaProblemPreset::BrioWuMhd {
+        "-b "
+    } else {
+        ""
+    };
+
+    format!(
+        "# Athena++ Input Deck generated by HaloSight Grid MHD Studio\n\
+         # Reference: Stone et al. (2020), ApJS, 249, 4\n\
+         # Configure: python configure.py --prob {pgen} {mhd_flag}--flux {flux_flag}\n\n\
+         <comment>\n\
+         problem   = {label}\n\
+         reference = Stone et al. (2020), ApJS, 249, 4\n\n\
+         <job>\n\
+         problem_id = {run_id}\n\n\
+         <output1>\n\
+         file_type  = tab\n\
+         variable   = prim\n\
+         dt         = {dt_out:.4}\n\n\
+         <time>\n\
+         cfl_number = {cfl:.3}\n\
+         nlim       = {nlim}\n\
+         tlim       = {t_end:.4}\n\
+         integrator = vl2\n\
+         xorder     = {xorder}\n\n\
+         <mesh>\n\
+         nx1        = {nx}\n\
+         x1min      = {x1min:.3}\n\
+         x1max      = {x1max:.3}\n\
+         ix1_bc     = {bc}\n\
+         ox1_bc     = {bc}\n\n\
+         nx2        = {ny}\n\
+         x2min      = {x2min:.3}\n\
+         x2max      = {x2max:.3}\n\
+         ix2_bc     = {bc}\n\
+         ox2_bc     = {bc}\n\n\
+         nx3        = 1\n\
+         x3min      = -0.500\n\
+         x3max      = 0.500\n\
+         ix3_bc     = periodic\n\
+         ox3_bc     = periodic\n\n\
+         <hydro>\n\
+         gamma      = {gamma:.5}\n\n\
+         <problem>\n\
+         preset     = {preset_id}\n\
+         dimensions = {dim}\n\
+         b0         = {b0:.4}\n\
+         amp        = {amp:.4}\n",
+        pgen = pgen,
+        mhd_flag = mhd_flag,
+        flux_flag = flux_flag,
+        label = cfg.preset.label(),
+        run_id = run_id,
+        dt_out = (cfg.t_end / 10.0).max(0.005),
+        cfl = cfg.cfl,
+        nlim = cfg.max_steps,
+        t_end = cfg.t_end,
+        xorder = xorder,
+        nx = cfg.nx,
+        x1min = x1min,
+        x1max = x1max,
+        bc = bc,
+        ny = if dim == 1 { 1 } else { cfg.ny },
+        x2min = x2min,
+        x2max = x2max,
+        gamma = cfg.gamma,
+        preset_id = cfg.preset.id(),
+        dim = dim,
+        b0 = cfg.b0,
+        amp = cfg.perturbation,
+    )
+}
+
+/// Generate a canonical, sanitized PLUTO `pluto.ini` parameter file (Mignone+07).
+pub fn generate_pluto_ini(cfg: &AthenaRunRequest) -> String {
+    let run_id = sanitize_identifier(&cfg.run_name, cfg.preset.id());
+    let dim = cfg.preset.dimensions();
+    let (x1min, x1max, x2min, x2max, bc) = match cfg.preset {
+        AthenaProblemPreset::SedovTaylorBlast => (-0.5, 0.5, -0.5, 0.5, "periodic"),
+        AthenaProblemPreset::KelvinHelmholtz => (0.0, 1.0, 0.0, 1.0, "periodic"),
+        _ => (0.0, 1.0, 0.0, 1.0, "outflow"),
+    };
+    let solver_name = match cfg.riemann_solver {
+        RiemannSolverKind::Hll => "hll",
+        RiemannSolverKind::Hlld => "hlld",
+    };
+
+    format!(
+        "# PLUTO 4.4 Input Deck generated by HaloSight Grid MHD Studio\n\
+         # Reference: Mignone et al. (2007), ApJS, 170, 228\n\
+         # Run ID: {run_id}\n\n\
+         [Grid]\n\
+         X1-grid    1    {x1min:.3}    {nx}    u    {x1max:.3}\n\
+         X2-grid    1    {x2min:.3}    {ny}    u    {x2max:.3}\n\
+         X3-grid    1    0.000    1    u    1.000\n\n\
+         [Time]\n\
+         CFL              {cfl:.3}\n\
+         CFL_max_var      1.1\n\
+         tstop            {t_end:.4}\n\
+         first_dt         1.e-4\n\n\
+         [Solver]\n\
+         Solver           {solver}\n\n\
+         [Boundary]\n\
+         X1-beg           {bc}\n\
+         X1-end           {bc}\n\
+         X2-beg           {bc}\n\
+         X2-end           {bc}\n\
+         X3-beg           periodic\n\
+         X3-end           periodic\n\n\
+         [Static Grid Output]\n\
+         uservar          0\n\
+         dbl              {dt_out:.4}   -1   single_file\n\
+         vtk              {dt_out:.4}   -1   single_file\n\
+         log              10\n\n\
+         [Parameters]\n\
+         GAMMA            {gamma:.5}\n\
+         B0_FIELD         {b0:.4}\n\
+         PERTURBATION     {amp:.4}\n\
+         PRESET_ID        {preset_id}\n",
+        run_id = run_id,
+        x1min = x1min,
+        nx = cfg.nx,
+        x1max = x1max,
+        x2min = x2min,
+        ny = if dim == 1 { 1 } else { cfg.ny },
+        x2max = x2max,
+        cfl = cfg.cfl,
+        t_end = cfg.t_end,
+        solver = solver_name,
+        bc = bc,
+        dt_out = (cfg.t_end / 10.0).max(0.005),
+        gamma = cfg.gamma,
+        b0 = cfg.b0,
+        amp = cfg.perturbation,
+        preset_id = cfg.preset.id(),
+    )
+}
+
+/// Run the full Athena++ / PLUTO Grid MHD Studio simulation.
+pub fn run_athena_studio(req: &AthenaRunRequest) -> Result<AthenaRunResponse, String> {
+    let cfg = validate_and_clamp_request(req)?;
+    let dim = cfg.preset.dimensions();
+
+    let (profile_1d, grid_2d, diagnostics) = if dim == 1 {
+        let (prof, diag) = simulate_1d(&cfg);
+        (prof, None, diag)
+    } else {
+        let (prof, snap, diag) = simulate_2d(&cfg);
+        (prof, Some(snap), diag)
+    };
+
+    let athinput = generate_athinput(&cfg);
+    let pluto_ini = generate_pluto_ini(&cfg);
+
+    Ok(AthenaRunResponse {
+        toolkit_id: "athena".to_string(),
+        engine_mode: format!(
+            "Native Rust FV-MHD ({}, {})",
+            cfg.riemann_solver.as_str().to_uppercase(),
+            cfg.slope_limiter.as_str().to_uppercase()
+        ),
+        preset: cfg.preset,
+        preset_label: cfg.preset.label().to_string(),
+        dimensions: dim,
+        config: cfg,
+        diagnostics,
+        profile_1d,
+        grid_2d,
+        athinput,
+        pluto_ini,
+        bibtex: ATHENA_PLUTO_BIBTEX.to_string(),
+    })
+}
+
+/// Run a read-only external binary probe with a strict timeout, killing and
+/// reaping the child process if it exceeds `timeout`.
+fn probe_binary_version(program: &str, args: &[&str], timeout: Duration) -> (bool, Option<String>) {
+    if timeout.is_zero() {
+        return (false, None);
+    }
+    let mut child = match Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return (false, None),
+    };
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return (false, None);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return (false, None);
+            }
+        }
+    };
+
+    let Some(st) = status else {
+        return (false, None);
+    };
+    let mut out = String::new();
+    if let Some(stdout) = child.stdout.take() {
+        let _ = stdout.take(4096).read_to_string(&mut out);
+    }
+    if out.trim().is_empty() {
+        if let Some(stderr) = child.stderr.take() {
+            let _ = stderr.take(4096).read_to_string(&mut out);
+        }
+    }
+    let version = sanitize_version_token(&out);
+    (st.success() || version.is_some(), version)
+}
+
+static BRIDGE_STATUS_CACHE: OnceLock<Mutex<Option<(Instant, AthenaPlutoBridgeStatus)>>> =
+    OnceLock::new();
+
+/// Cached (60s TTL), bounded-timeout (<= 3s total) probe for local Athena++ and PLUTO binaries.
+/// Never exposes raw host filesystem paths or `sys.executable`.
+pub fn detect_athena_pluto_bridge() -> AthenaPlutoBridgeStatus {
+    let cache = BRIDGE_STATUS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < BRIDGE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let probe_start = Instant::now();
+    let probe_with_budget = |program: &str, args: &[&str]| -> (bool, Option<String>) {
+        let remaining = PROBE_TOTAL_BUDGET.saturating_sub(probe_start.elapsed());
+        let budget = remaining.min(PROBE_TIMEOUT);
+        probe_binary_version(program, args, budget)
+    };
+
+    let (athena_ok, athena_ver) = {
+        let (ok1, v1) = probe_with_budget("athena", &["-v"]);
+        if ok1 {
+            (ok1, v1)
+        } else {
+            probe_with_budget("athena++", &["-v"])
+        }
+    };
+    let (pluto_ok, pluto_ver) = probe_with_budget("pluto", &["-v"]);
+
+    let status = AthenaPlutoBridgeStatus {
+        toolkit_id: "athena".to_string(),
+        native_engine: "cgs-core::athena_toolkit (Rust FV-MHD)".to_string(),
+        native_available: true,
+        athena_available: athena_ok,
+        athena_version: athena_ver,
+        pluto_available: pluto_ok,
+        pluto_version: pluto_ver,
+        external_bridge_ready: athena_ok || pluto_ok,
+        install_hint: "git clone https://github.com/PrincetonUniversity/athena.git && python configure.py --prob shock_tube -b --flux hlld".to_string(),
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), status.clone()));
+    }
+    status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sod_shock_tube_conserves_mass_momentum_energy_and_captures_shock() {
+        let req = AthenaRunRequest::from_preset(AthenaProblemPreset::SodShockTube);
+        let resp = run_athena_studio(&req).expect("Sod shock tube should succeed");
+        assert_eq!(resp.dimensions, 1);
+        assert_eq!(resp.profile_1d.len(), 200);
+        assert!(resp.grid_2d.is_none());
+        assert!(resp.diagnostics.reached_t_end);
+        assert!(
+            resp.diagnostics.mass_rel_error < 1e-10,
+            "mass conservation error too large: {}",
+            resp.diagnostics.mass_rel_error
+        );
+        assert!(
+            resp.diagnostics.energy_rel_error < 1e-10,
+            "energy conservation error too large: {}",
+            resp.diagnostics.energy_rel_error
+        );
+        assert!(
+            resp.diagnostics.momentum_x_abs_error < 1e-10,
+            "momentum conservation error too large: {}",
+            resp.diagnostics.momentum_x_abs_error
+        );
+        // Shock wave should propagate right of x = 0.5 into undisturbed right state
+        let mid_idx = resp.profile_1d.len() * 65 / 100;
+        let far_right = resp.profile_1d.last().unwrap();
+        assert!(
+            resp.profile_1d[mid_idx].rho > 0.25,
+            "expected post-shock density plateau near x=0.65, got {}",
+            resp.profile_1d[mid_idx].rho
+        );
+        assert!((far_right.rho - 0.125).abs() < 1e-3);
+        assert!(resp.diagnostics.peak_mach > 0.8);
+    }
+
+    #[test]
+    fn brio_wu_mhd_preserves_div_b_and_conservation_with_hlld() {
+        let req = AthenaRunRequest::from_preset(AthenaProblemPreset::BrioWuMhd);
+        let resp = run_athena_studio(&req).expect("Brio-Wu MHD should succeed");
+        assert_eq!(resp.dimensions, 1);
+        assert!(resp.diagnostics.reached_t_end);
+        assert!(resp.diagnostics.mass_rel_error < 1e-10);
+        assert!(resp.diagnostics.energy_rel_error < 1e-10);
+        assert_eq!(resp.diagnostics.max_div_b, 0.0);
+        assert!(resp.diagnostics.magnetic_energy > 0.1);
+        // All Bx values must remain strictly equal to 0.75
+        for s in &resp.profile_1d {
+            assert!((s.bx - 0.75).abs() < 1e-12);
+            assert!(s.rho.is_finite() && s.rho > 0.0);
+            assert!(s.pressure.is_finite() && s.pressure > 0.0);
+        }
+        // Compound wave + transverse By reversal should be present
+        let min_by = resp
+            .profile_1d
+            .iter()
+            .map(|s| s.by)
+            .fold(f64::INFINITY, f64::min);
+        let max_by = resp
+            .profile_1d
+            .iter()
+            .map(|s| s.by)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(min_by < -0.8 && max_by > 0.8);
+    }
+
+    #[test]
+    fn sedov_taylor_2d_blast_conserves_energy_and_forms_expanding_shell() {
+        let req = AthenaRunRequest::from_preset(AthenaProblemPreset::SedovTaylorBlast);
+        let resp = run_athena_studio(&req).expect("Sedov-Taylor 2D blast should succeed");
+        assert_eq!(resp.dimensions, 2);
+        let snap = resp.grid_2d.as_ref().expect("2D snapshot expected");
+        assert_eq!(snap.rho.len(), snap.nx * snap.ny);
+        assert!(resp.diagnostics.mass_rel_error < 1e-10);
+        assert!(resp.diagnostics.energy_rel_error < 1e-10);
+        // Expanding blast shell compresses gas above ambient rho = 1.0 and evacuates core
+        assert!(
+            resp.diagnostics.peak_density > 1.5,
+            "expected shock shell compression, got {}",
+            resp.diagnostics.peak_density
+        );
+        assert!(
+            resp.diagnostics.min_density < 0.8,
+            "expected evacuated blast core, got {}",
+            resp.diagnostics.min_density
+        );
+    }
+
+    #[test]
+    fn kelvin_helmholtz_2d_conserves_mass_and_energy_and_grows_vorticity() {
+        let mut req = AthenaRunRequest::from_preset(AthenaProblemPreset::KelvinHelmholtz);
+        req.t_end = 0.4;
+        let resp = run_athena_studio(&req).expect("Kelvin-Helmholtz 2D should succeed");
+        assert_eq!(resp.dimensions, 2);
+        assert!(resp.diagnostics.mass_rel_error < 1e-10);
+        assert!(resp.diagnostics.energy_rel_error < 1e-10);
+        assert!(resp.diagnostics.kinetic_energy > 0.1);
+        assert!(resp.diagnostics.thermal_energy > 1.0);
+    }
+
+    #[test]
+    fn rejects_nan_and_infinity_inputs() {
+        let mut req = AthenaRunRequest::from_preset(AthenaProblemPreset::SodShockTube);
+        req.gamma = f64::NAN;
+        assert!(run_athena_studio(&req).is_err());
+
+        req.gamma = 1.4;
+        req.cfl = f64::INFINITY;
+        assert!(run_athena_studio(&req).is_err());
+
+        req.cfl = 0.4;
+        req.t_end = f64::NEG_INFINITY;
+        assert!(run_athena_studio(&req).is_err());
+
+        req.t_end = 0.2;
+        req.b0 = f64::NAN;
+        assert!(run_athena_studio(&req).is_err());
+    }
+
+    #[test]
+    fn sanitizes_identifiers_and_exports_valid_decks_and_bibtex() {
+        let mut req = AthenaRunRequest::from_preset(AthenaProblemPreset::BrioWuMhd);
+        req.run_name = "my_run; rm -rf / && $(evil)\n<job>".to_string();
+        req.nx = 99999; // should clamp to MAX_NX_1D
+        req.max_steps = 50;
+        let resp = run_athena_studio(&req).expect("clamped run should succeed");
+        assert_eq!(resp.config.nx, MAX_NX_1D);
+        assert_eq!(resp.config.run_name, "my_runrm-rfeviljob");
+        assert!(resp.athinput.contains("problem_id = my_runrm-rfeviljob"));
+        assert!(!resp.athinput.contains("rm -rf"));
+        assert!(resp.pluto_ini.contains("[Grid]"));
+        assert!(resp.pluto_ini.contains("Solver           hlld"));
+        assert!(resp.bibtex.contains("Stone2020AthenaPP"));
+        assert!(resp.bibtex.contains("Mignone2007PLUTO"));
+    }
+
+    #[test]
+    fn hlld_produces_distinct_and_sharper_results_than_hll() {
+        // Direct interface check: subsonic/transonic Brio-Wu jump must not fall back to HLL
+        let wl = Prim {
+            rho: 1.0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            p: 1.0,
+            bx: 0.75,
+            by: 1.0,
+            bz: 0.0,
+        };
+        let wr = Prim {
+            rho: 0.125,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            p: 0.1,
+            bx: 0.75,
+            by: -1.0,
+            bz: 0.0,
+        };
+        let f_hll = riemann_hll_x(wl, wr, 2.0);
+        let f_hlld = riemann_hlld_x(wl, wr, 2.0);
+        assert!(f_hlld.rho.is_finite() && f_hlld.e.is_finite());
+        assert!(
+            (f_hlld.rho - f_hll.rho).abs() > 1e-3 || (f_hlld.by - f_hll.by).abs() > 1e-3,
+            "HLLD flux unexpectedly matched HLL (silent fallback): hlld={f_hlld:?}, hll={f_hll:?}"
+        );
+
+        // Full Brio-Wu MHD run comparison: HLLD vs HLL must produce distinct solutions
+        let mut req_hlld = AthenaRunRequest::from_preset(AthenaProblemPreset::BrioWuMhd);
+        req_hlld.riemann_solver = RiemannSolverKind::Hlld;
+        req_hlld.nx = 160;
+        let mut req_hll = req_hlld.clone();
+        req_hll.riemann_solver = RiemannSolverKind::Hll;
+
+        let resp_hlld = run_athena_studio(&req_hlld).expect("Brio-Wu HLLD should succeed");
+        let resp_hll = run_athena_studio(&req_hll).expect("Brio-Wu HLL should succeed");
+        assert!(resp_hlld.diagnostics.mass_rel_error < 1e-10);
+        assert!(resp_hlld.diagnostics.energy_rel_error < 1e-10);
+
+        let max_rho_diff = resp_hlld
+            .profile_1d
+            .iter()
+            .zip(resp_hll.profile_1d.iter())
+            .map(|(a, b)| (a.rho - b.rho).abs())
+            .fold(0.0_f64, f64::max);
+        let max_by_diff = resp_hlld
+            .profile_1d
+            .iter()
+            .zip(resp_hll.profile_1d.iter())
+            .map(|(a, b)| (a.by - b.by).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_rho_diff > 1e-2 && max_by_diff > 1e-2,
+            "HLLD and HLL Brio-Wu profiles should differ meaningfully (max_rho_diff={max_rho_diff}, max_by_diff={max_by_diff})"
+        );
+
+        // Full Sod shock tube comparison: HLLD (HLLC limit) resolves contact discontinuity sharper than HLL
+        let mut sod_hlld = AthenaRunRequest::from_preset(AthenaProblemPreset::SodShockTube);
+        sod_hlld.riemann_solver = RiemannSolverKind::Hlld;
+        sod_hlld.slope_limiter = SlopeLimiterKind::None; // First-order isolates Riemann solver diffusivity
+        sod_hlld.nx = 160;
+        let mut sod_hll = sod_hlld.clone();
+        sod_hll.riemann_solver = RiemannSolverKind::Hll;
+
+        let r_sod_hlld = run_athena_studio(&sod_hlld).expect("Sod HLLD should succeed");
+        let r_sod_hll = run_athena_studio(&sod_hll).expect("Sod HLL should succeed");
+        // Contact discontinuity sits near x in [0.60, 0.78] at t = 0.2
+        let max_contact_grad = |profile: &[Profile1DSample]| -> f64 {
+            profile
+                .windows(2)
+                .filter(|w| w[0].x >= 0.60 && w[1].x <= 0.78)
+                .map(|w| (w[1].rho - w[0].rho).abs())
+                .fold(0.0_f64, f64::max)
+        };
+        let grad_hlld = max_contact_grad(&r_sod_hlld.profile_1d);
+        let grad_hll = max_contact_grad(&r_sod_hll.profile_1d);
+        assert!(
+            grad_hlld > grad_hll,
+            "expected HLLD contact gradient ({grad_hlld}) to be sharper than HLL ({grad_hll})"
+        );
+    }
+
+    #[test]
+    fn bridge_probe_is_safe_and_never_exposes_paths() {
+        assert!(
+            PROBE_TIMEOUT * 3 <= PROBE_TOTAL_BUDGET && PROBE_TOTAL_BUDGET <= Duration::from_secs(3),
+            "worst-case 3-probe budget must stay <= 3s"
+        );
+        let status = detect_athena_pluto_bridge();
+        assert_eq!(status.toolkit_id, "athena");
+        assert!(status.native_available);
+        if let Some(ref v) = status.athena_version {
+            assert!(!v.contains('/'));
+            assert!(!v.contains('\\'));
+        }
+        if let Some(ref v) = status.pluto_version {
+            assert!(!v.contains('/'));
+            assert!(!v.contains('\\'));
+        }
+    }
+}

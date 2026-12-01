@@ -26,11 +26,30 @@ use cgs_core::tap_archive::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LIVE_TAP_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CACHED_LIST_ITEMS: usize = 40;
 const MAX_CUSTOM_SURVEYS: usize = 32;
+const LIVE_TAP_TIMEOUT: Duration = Duration::from_secs(7);
+
+static TAP_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+/// Build a redirect-safe HTTP client for IVOA TAP POST queries (`Policy::none()`)
+/// so allowlisted TAP endpoints cannot redirect requests to arbitrary or internal hosts.
+pub(crate) fn build_tap_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(LIVE_TAP_TIMEOUT)
+        .build()
+        .expect("failed to build redirect-safe TAP HTTP client")
+}
+
+fn tap_http_client() -> &'static reqwest::Client {
+    TAP_HTTP_CLIENT.get_or_init(build_tap_http_client)
+}
 
 fn tap_cache_dir(state: &AppState) -> PathBuf {
     state.cache.root().join("tap")
@@ -307,11 +326,10 @@ async fn execute_tap_query_with_cache(
             ("QUERY", sanitized_adql.as_str()),
         ];
 
-        let resp_res = state
-            .http_client
+        let resp_res = tap_http_client()
             .post(&validated_url)
             .form(&form_params)
-            .timeout(Duration::from_secs(7))
+            .timeout(LIVE_TAP_TIMEOUT)
             .send()
             .await;
 
@@ -1278,5 +1296,68 @@ mod tests {
         assert_eq!(j6["custom_count"].as_u64().unwrap(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn tap_http_client_refuses_ssrf_redirects() {
+        use axum::routing::{get, post};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let secret_hit = Arc::new(AtomicBool::new(false));
+        let secret_hit_get = secret_hit.clone();
+        let secret_hit_post = secret_hit.clone();
+
+        let mock_tap = axum::Router::new()
+            .route(
+                "/tap/sync",
+                post(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "/internal-secret")],
+                        "redirecting",
+                    )
+                }),
+            )
+            .route(
+                "/internal-secret",
+                get(move || {
+                    let hit = secret_hit_get.clone();
+                    async move {
+                        hit.store(true, Ordering::SeqCst);
+                        (StatusCode::OK, "secret-data")
+                    }
+                })
+                .post(move || {
+                    let hit = secret_hit_post.clone();
+                    async move {
+                        hit.store(true, Ordering::SeqCst);
+                        (StatusCode::OK, "secret-data")
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_tap).await;
+        });
+
+        let client = super::build_tap_http_client();
+        let resp = client
+            .post(format!("http://{addr}/tap/sync"))
+            .form(&[("REQUEST", "doQuery"), ("LANG", "ADQL")])
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        assert!(
+            !secret_hit.load(Ordering::SeqCst),
+            "TAP client with Policy::none() must not follow 3xx redirects"
+        );
+        server_handle.abort();
     }
 }

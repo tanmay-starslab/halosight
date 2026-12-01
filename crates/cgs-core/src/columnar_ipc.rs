@@ -814,17 +814,35 @@ fn decode_batch_payload(
                 columns.push(ColumnarArray::Int64(vals));
             }
             ColumnarDtype::Utf8 => {
-                let total_utf8 = cur
+                let total_utf8_u64 = cur
                     .read_u64::<LittleEndian>()
-                    .map_err(|_| ColumnarIpcError::Truncated("missing utf8 byte length".into()))?
-                    as usize;
-                let n_offsets = num_rows + 1;
+                    .map_err(|_| ColumnarIpcError::Truncated("missing utf8 byte length".into()))?;
+                let total_utf8 = usize::try_from(total_utf8_u64).map_err(|_| {
+                    ColumnarIpcError::CorruptFraming(format!(
+                        "column '{}' utf8 byte length exceeds platform usize",
+                        field.name
+                    ))
+                })?;
+                let n_offsets = num_rows.checked_add(1).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming("utf8 offsets count overflow".into())
+                })?;
                 let off_bytes = n_offsets.checked_mul(4).ok_or_else(|| {
                     ColumnarIpcError::CorruptFraming("utf8 offsets byte length overflow".into())
                 })?;
-                let off_padded = off_bytes + pad8(off_bytes);
+                let off_padded = off_bytes.checked_add(pad8(off_bytes)).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming(format!(
+                        "column '{}' utf8 padded offsets length overflow",
+                        field.name
+                    ))
+                })?;
                 let off_pos = cur.position() as usize;
-                if off_pos + off_padded > payload.len() {
+                let off_end = off_pos.checked_add(off_padded).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming(format!(
+                        "column '{}' utf8 offsets end offset overflow",
+                        field.name
+                    ))
+                })?;
+                if off_end > payload.len() {
                     return Err(ColumnarIpcError::Truncated(format!(
                         "column '{}' utf8 offsets truncated",
                         field.name
@@ -834,18 +852,35 @@ fn decode_batch_payload(
                 for _ in 0..n_offsets {
                     offsets.push(cur.read_u32::<LittleEndian>()? as usize);
                 }
-                cur.set_position((off_pos + off_padded) as u64);
+                cur.set_position(off_end as u64);
 
                 let data_pos = cur.position() as usize;
-                let data_padded = total_utf8 + pad8(total_utf8);
-                if data_pos + data_padded > payload.len() {
+                let data_padded = total_utf8.checked_add(pad8(total_utf8)).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming(format!(
+                        "column '{}' utf8 padded data length overflow",
+                        field.name
+                    ))
+                })?;
+                let data_end_padded = data_pos.checked_add(data_padded).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming(format!(
+                        "column '{}' utf8 data buffer end offset overflow",
+                        field.name
+                    ))
+                })?;
+                if data_end_padded > payload.len() {
                     return Err(ColumnarIpcError::Truncated(format!(
                         "column '{}' utf8 data buffer truncated",
                         field.name
                     )));
                 }
-                let data_slice = &payload[data_pos..data_pos + total_utf8];
-                cur.set_position((data_pos + data_padded) as u64);
+                let data_end = data_pos.checked_add(total_utf8).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming(format!(
+                        "column '{}' utf8 slice end offset overflow",
+                        field.name
+                    ))
+                })?;
+                let data_slice = &payload[data_pos..data_end];
+                cur.set_position(data_end_padded as u64);
 
                 let mut vals = Vec::with_capacity(num_rows);
                 for w in offsets.windows(2) {
@@ -1312,5 +1347,29 @@ mod tests {
                 .expect("convert arrow table to GasSnapshot");
         assert_eq!(rebuilt.len(), 256);
         assert_eq!(diag.num_gas_cells, 256);
+    }
+
+    #[test]
+    fn test_decode_batch_payload_rejects_utf8_length_overflow() {
+        let schema = ColumnarSchema {
+            fields: vec![ColumnarField::new("name", ColumnarDtype::Utf8, None)],
+            metadata: BTreeMap::new(),
+        };
+        for malicious_len in [u64::MAX, u64::MAX - 3, u64::MAX - 7] {
+            let mut payload = Vec::new();
+            payload.write_u64::<LittleEndian>(1).unwrap(); // num_rows = 1
+            payload.write_u32::<LittleEndian>(1).unwrap(); // num_cols = 1
+            payload.write_u32::<LittleEndian>(0).unwrap(); // pad
+            payload.write_u64::<LittleEndian>(malicious_len).unwrap(); // total_utf8
+            // offsets for 1 row: [0, 0] (8 bytes, already 8-byte aligned)
+            payload.write_u32::<LittleEndian>(0).unwrap();
+            payload.write_u32::<LittleEndian>(0).unwrap();
+
+            let err = decode_batch_payload(&payload, &schema).unwrap_err();
+            assert!(
+                matches!(err, ColumnarIpcError::CorruptFraming(_)),
+                "expected CorruptFraming for total_utf8={malicious_len}, got {err:?}"
+            );
+        }
     }
 }

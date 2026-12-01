@@ -123,12 +123,12 @@ const MAP_CATALOG: ReadonlyArray<{
 }> = [
   { id: 'xray_soft', label: 'Soft X-Ray SB (0.5-2 keV)', shortUnit: 'erg/s/cm²/arcmin²', diverging: false, cmap: 'magma' },
   { id: 'xray_hard', label: 'Hard X-Ray SB (2-10 keV)', shortUnit: 'erg/s/cm²/arcmin²', diverging: false, cmap: 'magma' },
-  { id: 't_sl', label: 'Mazzotta T_sl', shortUnit: 'keV', diverging: false, cmap: 'magma' },
+  { id: 't_sl', label: 'Mazzotta Tₛₗ', shortUnit: 'keV', diverging: false, cmap: 'magma' },
   { id: 'compton_y', label: 'tSZ Compton-y', shortUnit: 'dimensionless', diverging: false, cmap: 'viridis' },
   { id: 'ksz', label: 'Kinetic SZ ΔT_kSZ', shortUnit: 'μK', diverging: true, cmap: 'diverging' },
   { id: 'frb_dm', label: 'FRB Dispersion Measure', shortUnit: 'pc cm⁻³', diverging: false, cmap: 'viridis' },
   { id: 'faraday_rm', label: 'Faraday Rotation Measure', shortUnit: 'rad m⁻²', diverging: true, cmap: 'diverging' },
-  { id: 'hi_column', label: 'HI 21 cm N_HI', shortUnit: 'cm⁻²', diverging: false, cmap: 'viridis' },
+  { id: 'hi_column', label: 'H I 21 cm N(H I)', shortUnit: 'cm⁻²', diverging: false, cmap: 'viridis' },
   { id: 'hi_moment1', label: 'HI Velocity Moment-1', shortUnit: 'km s⁻¹', diverging: true, cmap: 'diverging' },
 ];
 

@@ -890,8 +890,13 @@ pub fn inspect_fits_header(bytes: &[u8]) -> Result<FitsHeaderSummary, String> {
         other => return Err(format!("Unsupported FITS BITPIX value: {other}")),
     };
     let naxis = naxis.ok_or_else(|| "Missing mandatory NAXIS card".to_string())?;
+    if naxis > 999 {
+        return Err(format!(
+            "FITS NAXIS value {naxis} exceeds FITS standard maximum (999)"
+        ));
+    }
 
-    let mut axes = Vec::with_capacity(naxis);
+    let mut axes = Vec::with_capacity(naxis.min(16));
     for ax in 1..=naxis {
         let dim = axes_map
             .iter()
@@ -913,7 +918,10 @@ pub fn inspect_fits_header(bytes: &[u8]) -> Result<FitsHeaderSummary, String> {
         .checked_mul(bytes_per_pixel)
         .ok_or_else(|| "FITS data byte size overflow".to_string())?;
     let data_blocks = raw_data_bytes.div_ceil(FITS_BLOCK_BYTES);
-    let required_bytes = data_offset_bytes + data_blocks * FITS_BLOCK_BYTES;
+    let required_bytes = data_blocks
+        .checked_mul(FITS_BLOCK_BYTES)
+        .and_then(|b| data_offset_bytes.checked_add(b))
+        .ok_or_else(|| "FITS block size overflow".to_string())?;
     if bytes.len() < required_bytes {
         return Err(format!(
             "FITS data section truncated: have {} bytes, need at least {} bytes",
@@ -1659,5 +1667,44 @@ mod tests {
         let athena_fits = write_fits_3d(&[1e4_f32; 8], 2, 2, 2, &athena_meta).unwrap();
         let athena_hdr = inspect_fits_header(&athena_fits).unwrap();
         assert_eq!(athena_hdr.simcode, "Athena++");
+    }
+
+    #[test]
+    fn test_inspect_fits_header_rejects_excessive_naxis_and_block_overflow() {
+        let make_block = |cards: &[&str]| -> Vec<u8> {
+            let mut block = vec![b' '; FITS_BLOCK_BYTES];
+            for (i, card) in cards.iter().enumerate() {
+                let bytes = card.as_bytes();
+                let start = i * FITS_CARD_BYTES;
+                block[start..start + bytes.len()].copy_from_slice(bytes);
+            }
+            block
+        };
+
+        // 1. NAXIS > 999 must be rejected without allocating huge axes Vec
+        let bad_naxis = make_block(&[
+            "SIMPLE  =                    T",
+            "BITPIX  =                    8",
+            "NAXIS   =                 1000",
+            "END",
+        ]);
+        let err = inspect_fits_header(&bad_naxis).unwrap_err();
+        assert!(err.contains("NAXIS"), "unexpected error: {err}");
+
+        // 2. NAXIS1 near usize::MAX causing data_blocks * FITS_BLOCK_BYTES overflow
+        let near_max = usize::MAX - 10;
+        let naxis1_card = format!("NAXIS1  = {near_max}");
+        let overflow_blocks = make_block(&[
+            "SIMPLE  =                    T",
+            "BITPIX  =                    8",
+            "NAXIS   =                    1",
+            &naxis1_card,
+            "END",
+        ]);
+        let err = inspect_fits_header(&overflow_blocks).unwrap_err();
+        assert!(
+            err.contains("overflow"),
+            "expected block size overflow error, got: {err}"
+        );
     }
 }

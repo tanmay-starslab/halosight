@@ -173,13 +173,44 @@ pub fn inspect_fits_header(path: &Path) -> Result<FitsHeader, IoError> {
     parse_fits_header_from_reader(&mut reader)
 }
 
-/// Parse a FITS primary header from any `Read` stream, stopping right at the 2880-byte
-/// block boundary immediately preceding the pixel data payload.
-pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHeader, IoError> {
+const MAX_MEF_HDUS: usize = 64;
+
+struct RawHduHeader {
+    simple_ok: bool,
+    xtension: Option<String>,
+    bitpix: Option<i32>,
+    naxis: Option<usize>,
+    axis_lens: [usize; 8],
+    pcount: u64,
+    gcount: u64,
+    bscale: f64,
+    bzero: f64,
+    ctype: [String; 3],
+    cunit: [String; 3],
+    crval: [f64; 3],
+    cdelt: [f64; 3],
+    cdelt_seen: [bool; 3],
+    cd_diag: [Option<f64>; 3],
+    crpix: [f64; 3],
+    unit: String,
+    object: String,
+    telescope: String,
+    rest_freq_hz: Option<f64>,
+    rest_wav_m: Option<f64>,
+    header_blocks: usize,
+}
+
+fn read_raw_hdu_header<R: Read>(
+    reader: &mut R,
+    is_primary: bool,
+) -> Result<Option<RawHduHeader>, IoError> {
     let mut simple_ok = false;
+    let mut xtension: Option<String> = None;
     let mut bitpix: Option<i32> = None;
     let mut naxis: Option<usize> = None;
     let mut axis_lens = [0usize; 8];
+    let mut pcount = 0u64;
+    let mut gcount = 1u64;
     let mut bscale = 1.0f64;
     let mut bzero = 0.0f64;
 
@@ -202,13 +233,18 @@ pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHead
     let mut found_end = false;
 
     while blocks_read < MAX_HEADER_BLOCKS {
-        reader.read_exact(&mut block).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                IoError::InvalidFits("unexpected EOF while reading FITS header blocks".into())
-            } else {
-                IoError::Io(e)
+        match reader.read_exact(&mut block) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                if !is_primary && blocks_read == 0 {
+                    return Ok(None);
+                }
+                return Err(IoError::InvalidFits(
+                    "unexpected EOF while reading FITS header blocks".into(),
+                ));
             }
-        })?;
+            Err(e) => return Err(IoError::Io(e)),
+        }
         blocks_read += 1;
 
         for card_idx in 0..(FITS_BLOCK_BYTES / FITS_CARD_BYTES) {
@@ -236,6 +272,9 @@ pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHead
                 "SIMPLE" => {
                     simple_ok = parse_fits_value(val_slice) == "T";
                 }
+                "XTENSION" => {
+                    xtension = Some(parse_fits_value(val_slice));
+                }
                 "BITPIX" => {
                     bitpix = parse_fits_i64(val_slice).map(|v| v as i32);
                 }
@@ -243,6 +282,20 @@ pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHead
                     if let Some(n) = parse_fits_i64(val_slice) {
                         if n >= 0 {
                             naxis = Some(n as usize);
+                        }
+                    }
+                }
+                "PCOUNT" => {
+                    if let Some(v) = parse_fits_i64(val_slice) {
+                        if v >= 0 {
+                            pcount = v as u64;
+                        }
+                    }
+                }
+                "GCOUNT" => {
+                    if let Some(v) = parse_fits_i64(val_slice) {
+                        if v >= 1 {
+                            gcount = v as u64;
                         }
                     }
                 }
@@ -343,15 +396,70 @@ pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHead
             "FITS header END card not found within header limit".into(),
         ));
     }
-    if !simple_ok {
-        return Err(IoError::InvalidFits(
-            "FITS primary HDU missing SIMPLE = T".into(),
-        ));
-    }
 
-    let bitpix = bitpix.ok_or_else(|| IoError::InvalidFits("missing BITPIX keyword".into()))?;
+    Ok(Some(RawHduHeader {
+        simple_ok,
+        xtension,
+        bitpix,
+        naxis,
+        axis_lens,
+        pcount,
+        gcount,
+        bscale,
+        bzero,
+        ctype,
+        cunit,
+        crval,
+        cdelt,
+        cdelt_seen,
+        cd_diag,
+        crpix,
+        unit,
+        object,
+        telescope,
+        rest_freq_hz,
+        rest_wav_m,
+        header_blocks: blocks_read,
+    }))
+}
+
+fn skip_hdu_payload<R: Read>(reader: &mut R, raw: &RawHduHeader) -> Result<usize, IoError> {
+    let naxis = raw.naxis.unwrap_or(0);
+    let mut payload_elems = if naxis == 0 { 0u64 } else { 1u64 };
+    for &dim in raw.axis_lens.iter().take(naxis.min(8)) {
+        payload_elems = payload_elems.saturating_mul(dim as u64);
+    }
+    let elem_bytes = (raw.bitpix.unwrap_or(8).unsigned_abs() as u64) / 8;
+    let raw_bytes = payload_elems
+        .saturating_add(raw.pcount)
+        .saturating_mul(raw.gcount.max(1))
+        .saturating_mul(elem_bytes);
+    let padded_blocks = usize::try_from(raw_bytes.div_ceil(FITS_BLOCK_BYTES as u64))
+        .map_err(|_| IoError::InvalidFits("FITS skipped HDU payload exceeds addressable blocks".into()))?;
+    let mut scratch = [0u8; FITS_BLOCK_BYTES];
+    for _ in 0..padded_blocks {
+        reader.read_exact(&mut scratch).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                IoError::InvalidFits("unexpected EOF while skipping FITS extension payload".into())
+            } else {
+                IoError::Io(e)
+            }
+        })?;
+    }
+    Ok(padded_blocks)
+}
+
+fn finalize_image_hdu(
+    mut raw: RawHduHeader,
+    total_blocks_read: usize,
+) -> Result<FitsHeader, IoError> {
+    let bitpix = raw
+        .bitpix
+        .ok_or_else(|| IoError::InvalidFits("missing BITPIX keyword".into()))?;
     let bpp = bitpix_bytes(bitpix)?;
-    let naxis = naxis.ok_or_else(|| IoError::InvalidFits("missing NAXIS keyword".into()))?;
+    let naxis = raw
+        .naxis
+        .ok_or_else(|| IoError::InvalidFits("missing NAXIS keyword".into()))?;
 
     if !(2..=4).contains(&naxis) {
         return Err(IoError::InvalidFits(format!(
@@ -359,7 +467,7 @@ pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHead
         )));
     }
 
-    let axes = axis_lens[..naxis].to_vec();
+    let axes = raw.axis_lens[..naxis].to_vec();
     if axes.contains(&0) {
         return Err(IoError::InvalidFits(format!(
             "zero-length axis in FITS dimensions: {axes:?}"
@@ -393,9 +501,9 @@ pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHead
         .ok_or_else(|| IoError::InvalidFits("FITS data byte size overflow".into()))?;
 
     for i in 0..3 {
-        if !cdelt_seen[i] {
-            if let Some(v) = cd_diag[i] {
-                cdelt[i] = v;
+        if !raw.cdelt_seen[i] {
+            if let Some(v) = raw.cd_diag[i] {
+                raw.cdelt[i] = v;
             }
         }
     }
@@ -405,21 +513,81 @@ pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHead
         axes,
         dims_3d,
         bitpix,
-        bscale,
-        bzero,
-        data_offset_bytes: (blocks_read * FITS_BLOCK_BYTES) as u64,
+        bscale: raw.bscale,
+        bzero: raw.bzero,
+        data_offset_bytes: (total_blocks_read * FITS_BLOCK_BYTES) as u64,
         data_bytes,
-        ctype,
-        cunit,
-        crval,
-        cdelt,
-        crpix,
-        unit,
-        object,
-        telescope,
-        rest_freq_hz,
-        rest_wav_m,
+        ctype: raw.ctype,
+        cunit: raw.cunit,
+        crval: raw.crval,
+        cdelt: raw.cdelt,
+        crpix: raw.crpix,
+        unit: raw.unit,
+        object: raw.object,
+        telescope: raw.telescope,
+        rest_freq_hz: raw.rest_freq_hz,
+        rest_wav_m: raw.rest_wav_m,
     })
+}
+
+/// Parse a FITS primary (or Multi-Extension FITS `IMAGE`) header from any `Read` stream,
+/// stopping right at the 2880-byte block boundary immediately preceding the pixel data payload.
+pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHeader, IoError> {
+    let primary = read_raw_hdu_header(reader, true)?
+        .ok_or_else(|| IoError::InvalidFits("unexpected EOF while reading FITS primary header".into()))?;
+    if !primary.simple_ok {
+        return Err(IoError::InvalidFits(
+            "FITS primary HDU missing SIMPLE = T".into(),
+        ));
+    }
+
+    let mut total_blocks_read = primary.header_blocks;
+    let primary_naxis = primary
+        .naxis
+        .ok_or_else(|| IoError::InvalidFits("missing NAXIS keyword".into()))?;
+
+    if primary_naxis == 0 {
+        let primary_object = primary.object.clone();
+        let primary_telescope = primary.telescope.clone();
+        let primary_rest_freq_hz = primary.rest_freq_hz;
+        let primary_rest_wav_m = primary.rest_wav_m;
+
+        total_blocks_read += skip_hdu_payload(reader, &primary)?;
+
+        for _ in 0..MAX_MEF_HDUS {
+            let Some(mut ext) = read_raw_hdu_header(reader, false)? else {
+                break;
+            };
+            total_blocks_read += ext.header_blocks;
+            let is_image = ext
+                .xtension
+                .as_deref()
+                .is_some_and(|x| x.trim().eq_ignore_ascii_case("IMAGE"));
+            let ext_naxis = ext.naxis.unwrap_or(0);
+            if is_image && (2..=4).contains(&ext_naxis) {
+                if ext.object.is_empty() {
+                    ext.object = primary_object;
+                }
+                if ext.telescope.is_empty() {
+                    ext.telescope = primary_telescope;
+                }
+                if ext.rest_freq_hz.is_none() {
+                    ext.rest_freq_hz = primary_rest_freq_hz;
+                }
+                if ext.rest_wav_m.is_none() {
+                    ext.rest_wav_m = primary_rest_wav_m;
+                }
+                return finalize_image_hdu(ext, total_blocks_read);
+            }
+            total_blocks_read += skip_hdu_payload(reader, &ext)?;
+        }
+
+        return Err(IoError::InvalidFits(
+            "FITS primary HDU has NAXIS=0 and no subsequent 2D-4D IMAGE HDU was found".into(),
+        ));
+    }
+
+    finalize_image_hdu(primary, total_blocks_read)
 }
 
 /// Load a full 2D/3D/4D (with degenerate `NAXIS4=1`) FITS cube from disk into `FitsCube3D`.
@@ -676,5 +844,75 @@ mod tests {
         assert_eq!(cube64.finite_count, 3);
         assert_eq!(cube64.vmin, -2.5);
         assert_eq!(cube64.vmax, 4.25);
+    }
+
+    #[test]
+    fn test_parse_mef_primary_naxis0_skips_bintable_and_loads_image_ext() {
+        // HDU 0: Primary HDU with NAXIS = 0 (common in MUSE/JWST/HST MEF cubes)
+        let hdu0 = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T / Standard FITS",
+                "BITPIX  =                    8",
+                "NAXIS   =                    0",
+                "EXTEND  =                    T",
+                "OBJECT  = 'NGC-4254-MEF'       / Primary metadata",
+                "TELESCOP= 'VLT-MUSE'",
+            ],
+            &[],
+        );
+
+        // HDU 1: BINTABLE extension to be skipped
+        let hdu1 = build_fits_bytes(
+            &[
+                "XTENSION= 'BINTABLE'           / Binary table extension",
+                "BITPIX  =                    8",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    8",
+                "NAXIS2  =                    2",
+                "PCOUNT  =                    0",
+                "GCOUNT  =                    1",
+            ],
+            &[0u8; 16],
+        );
+
+        // HDU 2: 3D IMAGE extension with actual cube payload
+        let (nx, ny, nz) = (2, 2, 2);
+        let mut payload = Vec::with_capacity(nx * ny * nz * 4);
+        for v in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0] {
+            payload.extend_from_slice(&v.to_be_bytes());
+        }
+        let hdu2 = build_fits_bytes(
+            &[
+                "XTENSION= 'IMAGE   '           / Image extension",
+                "BITPIX  =                  -32",
+                "NAXIS   =                    3",
+                "NAXIS1  =                    2",
+                "NAXIS2  =                    2",
+                "NAXIS3  =                    2",
+                "PCOUNT  =                    0",
+                "GCOUNT  =                    1",
+                "BUNIT   = '1e-20 erg/s/cm2/A'",
+            ],
+            &payload,
+        );
+
+        let mut mef = Vec::new();
+        mef.extend_from_slice(&hdu0);
+        mef.extend_from_slice(&hdu1);
+        mef.extend_from_slice(&hdu2);
+
+        let cube = parse_fits_cube_from_bytes(&mef).unwrap();
+        assert_eq!((cube.nx, cube.ny, cube.nz), (2, 2, 2));
+        assert_eq!(cube.data, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        assert_eq!(cube.object, "NGC-4254-MEF");
+        assert_eq!(cube.telescope, "VLT-MUSE");
+        assert_eq!(cube.unit, "1e-20 erg/s/cm2/A");
+        assert_eq!(cube.get(1, 1, 1), Some(8.0));
+
+        // Primary NAXIS=0 with no IMAGE extension must return InvalidFits error
+        let mut no_img = Vec::new();
+        no_img.extend_from_slice(&hdu0);
+        no_img.extend_from_slice(&hdu1);
+        assert!(parse_fits_cube_from_bytes(&no_img).is_err());
     }
 }

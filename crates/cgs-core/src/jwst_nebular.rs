@@ -1135,9 +1135,16 @@ pub fn analyze_jwst_nebular(req: &JwstNebularRequest) -> Result<JwstNebularAnaly
         return Err("[N II] 6584 flux must be positive and finite".to_string());
     }
 
+    if let Some(z) = req.redshift {
+        if !z.is_finite() {
+            return Err("Redshift must be finite".to_string());
+        }
+    }
+
     let redshift = req
         .redshift
         .or_else(|| preset.as_ref().map(|p| p.redshift))
+        .filter(|z| z.is_finite())
         .unwrap_or(7.28)
         .clamp(0.0, 20.0);
 
@@ -1175,25 +1182,25 @@ pub fn analyze_jwst_nebular(req: &JwstNebularRequest) -> Result<JwstNebularAnaly
     let dered = NebularLineFluxes {
         oii_3726: fluxes
             .oii_3726
-            .filter(|&v| v > 0.0)
+            .filter(|&v| v.is_finite() && v > 0.0)
             .map(|v| deredden_flux(v, WAVE_OII_3726_A, applied_ebv, req.dust_law)),
         oii_3729: fluxes
             .oii_3729
-            .filter(|&v| v > 0.0)
+            .filter(|&v| v.is_finite() && v > 0.0)
             .map(|v| deredden_flux(v, WAVE_OII_3729_A, applied_ebv, req.dust_law)),
         oiii_4363: fluxes
             .oiii_4363
-            .filter(|&v| v > 0.0)
+            .filter(|&v| v.is_finite() && v > 0.0)
             .map(|v| deredden_flux(v, WAVE_OIII_4363_A, applied_ebv, req.dust_law)),
         hbeta_4861: deredden_flux(fluxes.hbeta_4861, WAVE_HBETA_4861_A, applied_ebv, req.dust_law),
         oiii_4959: fluxes
             .oiii_4959
-            .filter(|&v| v > 0.0)
+            .filter(|&v| v.is_finite() && v > 0.0)
             .map(|v| deredden_flux(v, WAVE_OIII_4959_A, applied_ebv, req.dust_law)),
         oiii_5007: deredden_flux(fluxes.oiii_5007, WAVE_OIII_5007_A, applied_ebv, req.dust_law),
         oi_6300: fluxes
             .oi_6300
-            .filter(|&v| v > 0.0)
+            .filter(|&v| v.is_finite() && v > 0.0)
             .map(|v| deredden_flux(v, WAVE_OI_6300_A, applied_ebv, req.dust_law)),
         halpha_6563: deredden_flux(
             fluxes.halpha_6563,
@@ -1204,13 +1211,15 @@ pub fn analyze_jwst_nebular(req: &JwstNebularRequest) -> Result<JwstNebularAnaly
         nii_6584: deredden_flux(fluxes.nii_6584, WAVE_NII_6584_A, applied_ebv, req.dust_law),
         sii_6716: fluxes
             .sii_6716
-            .filter(|&v| v > 0.0)
+            .filter(|&v| v.is_finite() && v > 0.0)
             .map(|v| deredden_flux(v, WAVE_SII_6716_A, applied_ebv, req.dust_law)),
         sii_6731: fluxes
             .sii_6731
-            .filter(|&v| v > 0.0)
+            .filter(|&v| v.is_finite() && v > 0.0)
             .map(|v| deredden_flux(v, WAVE_SII_6731_A, applied_ebv, req.dust_law)),
-        ew_halpha_angstrom: fluxes.ew_halpha_angstrom.filter(|&v| v > 0.0),
+        ew_halpha_angstrom: fluxes
+            .ew_halpha_angstrom
+            .filter(|&v| v.is_finite() && v > 0.0),
     };
 
     let f_4959 = dered
@@ -1792,5 +1801,58 @@ mod tests {
             !caption_line.contains("100%"),
             "unescaped percent sign found in caption: {caption_line}"
         );
+    }
+
+    #[test]
+    fn analyze_jwst_nebular_rejects_non_finite_redshift_and_filters_non_finite_optional_fluxes() {
+        // 1. Non-finite req.redshift must be rejected
+        for bad_z in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = analyze_jwst_nebular(&JwstNebularRequest {
+                preset_id: Some(JwstNebularPresetId::JadesGsZ7),
+                label: None,
+                redshift: Some(bad_z),
+                dust_law: DustLaw::Cardelli89,
+                apply_dust_correction: true,
+                fluxes: None,
+            })
+            .unwrap_err();
+            assert!(
+                err.to_lowercase().contains("redshift"),
+                "expected redshift error for z={bad_z}, got: {err}"
+            );
+        }
+
+        // 2. Non-finite optional emission-line fluxes (NaN / +inf) must be filtered out
+        let mut fluxes = find_preset(JwstNebularPresetId::JadesGsZ7).fluxes;
+        fluxes.oii_3726 = Some(f64::INFINITY);
+        fluxes.oii_3729 = Some(f64::NAN);
+        fluxes.oiii_4363 = Some(f64::INFINITY);
+        fluxes.oiii_4959 = Some(f64::INFINITY);
+        fluxes.oi_6300 = Some(f64::INFINITY);
+        fluxes.sii_6716 = Some(f64::INFINITY);
+        fluxes.sii_6731 = Some(f64::NAN);
+        fluxes.ew_halpha_angstrom = Some(f64::INFINITY);
+
+        let res = analyze_jwst_nebular(&JwstNebularRequest {
+            preset_id: None,
+            label: Some("NonFinite Optional Test".to_string()),
+            redshift: Some(7.0),
+            dust_law: DustLaw::Cardelli89,
+            apply_dust_correction: true,
+            fluxes: Some(fluxes),
+        })
+        .expect("analysis should succeed with non-finite optional fluxes filtered out");
+
+        assert!(res.dereddened_fluxes.oii_3726.is_none());
+        assert!(res.dereddened_fluxes.oii_3729.is_none());
+        assert!(res.dereddened_fluxes.oiii_4363.is_none());
+        assert!(res.dereddened_fluxes.oiii_4959.is_none());
+        assert!(res.dereddened_fluxes.oi_6300.is_none());
+        assert!(res.dereddened_fluxes.sii_6716.is_none());
+        assert!(res.dereddened_fluxes.sii_6731.is_none());
+        assert!(res.dereddened_fluxes.ew_halpha_angstrom.is_none());
+        assert!(res.ne_oii.is_none());
+        assert!(res.ne_sii.is_none());
+        assert!(res.direct_te.is_none());
     }
 }
