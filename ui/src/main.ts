@@ -960,6 +960,7 @@ function bootstrap(): void {
   let openHabitabilityEbm = (): void => {};
   let openStellarEvo = (): void => {};
   let openStellarWind = (): void => {};
+  let openEazySextractor = (): void => {};
   let openCosmoEvolution = (): void => {};
   let openGalacticDynamics = (): void => {};
   let openOutflowsLab = (): void => {};
@@ -1517,6 +1518,12 @@ function bootstrap(): void {
     'stellarWind',
     () => import('./components/StellarWindModal'),
     (m) => new m.StellarWindModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const eazySextractorToolkitModal = createLazyModal(
+    'eazySextractorToolkit',
+    () => import('./components/EazySextractorToolkitModal'),
+    (m) => new m.EazySextractorToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const cosmoEvolutionModal = createLazyModal(
@@ -3517,6 +3524,10 @@ function bootstrap(): void {
     void stellarWindModal.open();
   };
 
+  openEazySextractor = () => {
+    void eazySextractorToolkitModal.open();
+  };
+
   openCosmoEvolution = () => {
     void cosmoEvolutionModal.open();
   };
@@ -4438,6 +4449,7 @@ function bootstrap(): void {
     onOpenDustPolarization: () => openDustPolarization(),
     onOpenProtoDisk: () => openProtoDisk(),
     onOpenStellarWind: () => openStellarWind(),
+    onOpenEazySextractor: () => openEazySextractor(),
     onOpenXrismSz: () => openXrismSz(),
     onOpenGwSmbh: () => openGwSmbh(),
     onOpenAgnSmbh: () => openAgnSmbh(),
