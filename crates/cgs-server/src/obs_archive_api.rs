@@ -777,12 +777,19 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
     let mut offset = 0usize;
     let mut hdu_index = 0usize;
 
-    while offset + FITS_BLOCK_BYTES <= data.len() && hdu_index < 16 {
+    while offset
+        .checked_add(FITS_BLOCK_BYTES)
+        .is_some_and(|end| end <= data.len())
+        && hdu_index < 16
+    {
         let mut cards: Vec<(String, String)> = Vec::new();
         let mut found_end = false;
         let mut header_end = offset;
 
-        while header_end + FITS_BLOCK_BYTES <= data.len() {
+        while header_end
+            .checked_add(FITS_BLOCK_BYTES)
+            .is_some_and(|end| end <= data.len())
+        {
             let block = &data[header_end..header_end + FITS_BLOCK_BYTES];
             header_end += FITS_BLOCK_BYTES;
             for chunk in block.as_chunks::<FITS_CARD_BYTES>().0 {
@@ -2575,5 +2582,27 @@ wavelength,flux,ivar
                 "overflowing TFORM1 layout ({tform_wf}) should be rejected cleanly"
             );
         }
+
+        // Also ensure saturating padded_bytes (offset == usize::MAX) does not overflow
+        // `offset + FITS_BLOCK_BYTES` on the next HDU loop iteration.
+        let mut huge_hdr = [b' '; FITS_BLOCK_BYTES];
+        for (i, card) in [
+            "SIMPLE  =                    T",
+            "BITPIX  =                   64",
+            "NAXIS   =                    2",
+            "NAXIS1  =  4611686018427387904",
+            "NAXIS2  =                    8",
+            "END",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let b = card.as_bytes();
+            huge_hdr[i * FITS_CARD_BYTES..i * FITS_CARD_BYTES + b.len()].copy_from_slice(b);
+        }
+        assert!(
+            parse_spectrum_bytes(&huge_hdr).is_err(),
+            "saturating HDU payload size should terminate cleanly without offset overflow"
+        );
     }
 }
