@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Local HDF5 3D Renderer — Cosmic Gas Studio</title>
+<title>Local HDF5 3D Renderer — HaloSight</title>
 <link rel="stylesheet" href="/portals/cgm/css/tokens.css">
 <link rel="stylesheet" href="/portals/cgm/css/page.css">
 <style>
@@ -349,7 +349,7 @@ window.addEventListener("message", (ev) => {
         viewer.drawNow?.();
         const a = document.createElement("a");
         a.href = canvas.toDataURL("image/png");
-        a.download = `cosmic-gas-studio-local3d-${Date.now()}.png`;
+        a.download = `halosight-local3d-${Date.now()}.png`;
         a.click();
       } catch (e) {
         console.warn("PNG export failed:", e);

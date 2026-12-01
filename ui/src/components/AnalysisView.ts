@@ -10905,16 +10905,16 @@ export class AnalysisView {
     const safeObj = u.state.activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
     const filename =
       this.analysisMode === 'map'
-        ? `cosmic-gas-studio_map_${safeObj}_2x.png`
+        ? `halosight_map_${safeObj}_2x.png`
         : this.analysisMode === 'profiles'
-        ? `cosmic-gas-studio_radial_profiles_${safeObj}_2x.png`
+        ? `halosight_radial_profiles_${safeObj}_2x.png`
         : this.analysisMode === 'azimuthal'
-          ? `cosmic-gas-studio_azimuthal_${safeObj}_${this.selectedIon}_2x.png`
+          ? `halosight_azimuthal_${safeObj}_${this.selectedIon}_2x.png`
           : this.analysisMode === 'los'
-            ? `cosmic-gas-studio_los_profile_${safeObj}_2x.png`
+            ? `halosight_los_profile_${safeObj}_2x.png`
             : this.analysisMode === 'fc-ion'
-              ? `cosmic-gas-studio_fc_ion_${safeObj}_${this.selectedIon}_vs_${this.selectedIonX}_2x.png`
-              : `cosmic-gas-studio_analysis_${safeObj}_${this.selectedIon}_2x.png`;
+              ? `halosight_fc_ion_${safeObj}_${this.selectedIon}_vs_${this.selectedIonX}_2x.png`
+              : `halosight_analysis_${safeObj}_${this.selectedIon}_2x.png`;
 
     off.toBlob((blob) => {
       if (!blob) return;
@@ -10948,6 +10948,7 @@ export class AnalysisView {
     this.mapFcAbort?.abort();
     if (this.mapFcTimer) clearTimeout(this.mapFcTimer);
     this.azimuthalAbort?.abort();
+    this.mapPanel.destroy();
     this.profilesPanel.destroy();
     this.resizeObserver.disconnect();
   }
