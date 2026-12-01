@@ -4,6 +4,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type ChemPresetId =
   | 'milky_way_disk'
   | 'jwst_highz_starburst'
@@ -250,6 +251,7 @@ function fmtPct(f: number): string {
 }
 
 export class ChemEvoModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: ChemEvoModalOptions;
 
@@ -803,6 +805,7 @@ export class ChemEvoModal {
   }
 
   open(): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (this.openState) return;
     this.openState = true;
     this.el.classList.add('open');
@@ -822,6 +825,7 @@ export class ChemEvoModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -831,6 +835,8 @@ export class ChemEvoModal {
   }
 
   destroy(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.ro?.disconnect();
     this.unsubStore?.();
     this.abortCtrl?.abort();

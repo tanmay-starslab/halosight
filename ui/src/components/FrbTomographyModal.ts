@@ -4,6 +4,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type FrbTabId = 'macquart' | 'halo' | 'partition' | 'catalog';
 
 interface MacquartCurvePoint {
@@ -748,6 +749,9 @@ function ensureStyles(): void {
 }
 
 export class FrbTomographyModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubStore: (() => void) | null = null;
+  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openState = false;
   private activeTab: FrbTabId = 'macquart';
@@ -780,12 +784,13 @@ export class FrbTomographyModal {
     ensureStyles();
     this.opts = opts;
     this.el = document.createElement('div');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.className = 'modal-backdrop frb-backdrop';
     this.el.setAttribute('data-modal', 'frb-tomography');
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_st, changed) => {
+    this._unsubStore = store.subscribe((_st, changed) => {
       if (this.openState && (changed.has('theme') || changed.has('colorblindSafe'))) {
         requestAnimationFrame(() => this.redrawActiveTab());
       }
@@ -797,6 +802,9 @@ export class FrbTomographyModal {
   }
 
   open(tab?: FrbTabId): void {
+    this.el.setAttribute('aria-hidden', 'false');
+    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openState = true;
     this.el.classList.add('open');
@@ -815,6 +823,9 @@ export class FrbTomographyModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.el.setAttribute('aria-hidden', 'true');
+    this.resizeObserver?.disconnect();
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -1234,7 +1245,7 @@ export class FrbTomographyModal {
         if (this.openState) this.redrawActiveTab();
       });
       const card = this.el.querySelector('.frb-card');
-      if (card) this.resizeObserver.observe(card);
+      if (card) this._roTargetEl = card;
     }
   }
 
@@ -2520,5 +2531,16 @@ export class FrbTomographyModal {
       align: 'center',
     });
     ctx.restore();
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }

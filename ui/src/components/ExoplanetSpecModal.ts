@@ -5,6 +5,7 @@ import { safeFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type ExoplanetTabId = 'transmission' | 'opacity' | 'tp-eclipse' | 'benchmarks';
 export type ExoplanetPresetId = 'wasp39b' | 'k2_18b' | 'trappist1e' | 'hd209458b' | 'wasp96b';
 export type JwstInstrumentId = 'nirspec_prism' | 'nirspec_g395h' | 'miri_lrs';
@@ -398,6 +399,8 @@ const PRESET_DEFAULTS: Record<ExoplanetPresetId, LocalPresetDefaults> = {
 };
 
 export class ExoplanetSpecModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: ExoplanetTabId = 'transmission';
@@ -468,6 +471,8 @@ export class ExoplanetSpecModal {
   }
 
   open(tab?: ExoplanetTabId): void {
+    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -483,6 +488,8 @@ export class ExoplanetSpecModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.resizeObserver?.disconnect();
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests(true);
@@ -493,6 +500,8 @@ export class ExoplanetSpecModal {
   }
 
   dispose(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.openFlag = false;
     this.cancelPendingRequests(true);
     this.resizeObserver?.disconnect();
@@ -935,7 +944,7 @@ export class ExoplanetSpecModal {
         if (this.openFlag) this.redrawActiveTab();
       });
       const mainEl = this.el.querySelector('.exospec-main');
-      if (mainEl) this.resizeObserver.observe(mainEl);
+      if (mainEl) this._roTargetEl = mainEl;
     }
 
     this.syncSliderInputs();
@@ -2450,5 +2459,16 @@ export class ExoplanetSpecModal {
       weight: '600',
     });
     ctx.restore();
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.el.remove();
   }
 }

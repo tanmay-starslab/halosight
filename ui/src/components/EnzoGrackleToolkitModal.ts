@@ -437,6 +437,7 @@ export class EnzoGrackleToolkitModal {
       document.addEventListener('keydown', this.boundKeydown);
       uisfx.play('popover-open');
       requestAnimationFrame(() => {
+        if (!this.openFlag) return;
         this.dialogEl.focus();
       });
     }
@@ -447,7 +448,10 @@ export class EnzoGrackleToolkitModal {
     if (!this.data || shouldApplyPreset) {
       void this.runModel();
     } else {
-      requestAnimationFrame(() => this.drawActiveCanvas());
+      requestAnimationFrame(() => {
+        if (!this.openFlag) return;
+        this.drawActiveCanvas();
+      });
     }
   }
 
@@ -956,7 +960,7 @@ export class EnzoGrackleToolkitModal {
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const st = (await resp.json()) as EnzoGrackleEngineStatus;
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || this.statusAbort !== ctrl || !this.openFlag) return;
       this.engineChecked = true;
       const enzoTag = st.enzo_available ? `Enzo ${st.enzo_version ?? 'ready'}` : 'Enzo not installed';
       const grackleTag = st.pygrackle_available
@@ -969,7 +973,8 @@ export class EnzoGrackleToolkitModal {
         <div>Local Bridge: ${escapeHtml(enzoTag)}, ${escapeHtml(grackleTag)}, ${escapeHtml(ytTag)}</div>
       `;
     } catch (err) {
-      if ((err as Error)?.name === 'AbortError') return;
+      if ((err as { name?: string } | null)?.name === 'AbortError') return;
+      if (this.statusAbort !== ctrl || !this.openFlag) return;
       this.engineEl.textContent = 'Native Rust Engine: Ready (local bridge check unavailable)';
     }
   }

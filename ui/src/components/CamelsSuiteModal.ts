@@ -4,6 +4,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type CamelsSetKind = '1P' | 'LH';
 export type CamelsIonId = 'ovi' | 'mgii' | 'civ';
 
@@ -83,6 +84,7 @@ interface PlotSeries {
 }
 
 export class CamelsSuiteModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
 
@@ -132,6 +134,7 @@ export class CamelsSuiteModal {
   }
 
   open(): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (!this.openFlag) {
       this.previousFocus =
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -154,6 +157,7 @@ export class CamelsSuiteModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.resizeObserver?.disconnect();
@@ -774,5 +778,16 @@ export class CamelsSuiteModal {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
     ctx.fillText(cfg.xLabel, padL + pw / 2, h - 2);
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.el.remove();
   }
 }

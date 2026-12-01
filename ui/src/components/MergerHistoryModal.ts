@@ -14,6 +14,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export interface MergerHistoryModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -512,6 +513,7 @@ function ensureMergerHistoryStyles(): void {
 }
 
 export class MergerHistoryModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: MergerHistoryModalOptions;
 
@@ -758,6 +760,7 @@ export class MergerHistoryModal {
   }
 
   open(initialPreset?: HistoryDemoPreset): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
@@ -773,6 +776,7 @@ export class MergerHistoryModal {
   }
 
   close(opts: { silent?: boolean } = {}): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -2126,5 +2130,16 @@ export class MergerHistoryModal {
   dispose(): void {
     this.ro?.disconnect();
     this.unsubStore?.();
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.ro?.disconnect();
+    this.ro = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.el.remove();
   }
 }

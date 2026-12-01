@@ -661,6 +661,13 @@ pub fn synthesize_xray_microcalorimeter(
 
     let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
     let sigma_lsf2 = sigma_lsf * sigma_lsf;
+    let one_plus_z = 1.0 + z;
+    let e_rest_0 = e_min * one_plus_z;
+    let de_rest = de * one_plus_z;
+    let e_rest_pow_neg03: Vec<f64> = energy_kev
+        .iter()
+        .map(|&e_obs| (e_obs * one_plus_z).max(1e-4).powf(-0.30))
+        .collect();
 
     let acc = cells
         .par_iter()
@@ -688,13 +695,23 @@ pub fn synthesize_xray_microcalorimeter(
             a.tmw_den += mass_proxy;
 
             // Thermal bremsstrahlung continuum evaluated at rest energy E_rest = E_obs * (1 + z)
-            let cont_pref = BREMS_PREFACTOR_CGS * ne_nh_v * t_k.sqrt().recip() * (1.0 + z);
-            for (j, &e_obs) in energy_kev.iter().enumerate() {
-                let e_rest = e_obs * (1.0 + z);
-                let x = e_rest / t_kev;
-                if x < 70.0 {
-                    let g_ff = brems_gaunt_factor(e_rest, t_kev);
-                    a.cont[j] += cont_pref * g_ff * (-x).exp();
+            // Using uniform energy grid recurrence for exp(-E_rest / T_keV) and separable Gaunt factor.
+            let x_0 = e_rest_0 / t_kev;
+            if x_0 < 70.0 {
+                let cont_pref = BREMS_PREFACTOR_CGS * ne_nh_v * t_k.sqrt().recip() * one_plus_z;
+                let t_pow = t_kev.powf(0.30);
+                let dx = de_rest / t_kev;
+                let exp_step = (-dx).exp();
+                let mut exp_val = (-x_0).exp();
+                let mut x = x_0;
+                for j in 0..n_bins {
+                    if x >= 70.0 {
+                        break;
+                    }
+                    let g_ff = (t_pow * e_rest_pow_neg03[j]).clamp(0.75, 2.5);
+                    a.cont[j] += cont_pref * g_ff * exp_val;
+                    exp_val *= exp_step;
+                    x += dx;
                 }
             }
 
@@ -1213,6 +1230,74 @@ mod tests {
         assert!(
             peak_xrism > peak_acis * 4.0,
             "XRISM 5 eV should show dramatically sharper Fe XXV peak than Chandra ACIS 130 eV ({peak_xrism} vs {peak_acis})"
+        );
+    }
+
+    #[test]
+    fn test_microcalorimeter_bremsstrahlung_recurrence_parity() {
+        let cells = vec![
+            XrayBeamCell {
+                temp_k: 2.0e6,
+                ne_cm3: 1.5e-3,
+                nh_cm3: 1.2e-3,
+                metallicity_zsun: 0.3,
+                v_los_kms: -45.0,
+                vol_cm3: 1.0e66,
+            },
+            XrayBeamCell {
+                temp_k: 4.5e7,
+                ne_cm3: 3.0e-3,
+                nh_cm3: 2.5e-3,
+                metallicity_zsun: 0.8,
+                v_los_kms: 110.0,
+                vol_cm3: 2.0e66,
+            },
+            XrayBeamCell {
+                temp_k: 1.2e8,
+                ne_cm3: 8.0e-4,
+                nh_cm3: 7.0e-4,
+                metallicity_zsun: 0.5,
+                v_los_kms: 15.0,
+                vol_cm3: 5.0e65,
+            },
+        ];
+        let cfg = XraySynthesisConfig {
+            instrument: XrayInstrument::XrismResolve,
+            line_complex: XrayLineComplex::FeXXV,
+            redshift: 0.25,
+            num_bins: 2048,
+        };
+        let spec = synthesize_xray_microcalorimeter(&cells, &cfg);
+        assert_eq!(spec.energy_kev.len(), 2048);
+
+        // Compute direct reference continuum using brems_gaunt_factor and (-x).exp() per bin
+        let z = cfg.redshift;
+        let mut ref_cont = vec![0.0_f64; spec.energy_kev.len()];
+        for cell in &cells {
+            let t_k = cell.temp_k;
+            let t_kev = t_k * K_B_KEV_K;
+            let ne_nh_v = cell.ne_cm3 * cell.nh_cm3 * cell.vol_cm3;
+            let cont_pref = BREMS_PREFACTOR_CGS * ne_nh_v * t_k.sqrt().recip() * (1.0 + z);
+            for (j, &e_obs) in spec.energy_kev.iter().enumerate() {
+                let e_rest = e_obs * (1.0 + z);
+                let x = e_rest / t_kev;
+                if x < 70.0 {
+                    let g_ff = brems_gaunt_factor(e_rest, t_kev);
+                    ref_cont[j] += cont_pref * g_ff * (-x).exp();
+                }
+            }
+        }
+
+        let mut max_rel = 0.0_f64;
+        for (&got, &expected) in spec.continuum.iter().zip(ref_cont.iter()) {
+            let rel = (got - expected).abs() / expected.abs().max(1e-30);
+            if rel > max_rel {
+                max_rel = rel;
+            }
+        }
+        assert!(
+            max_rel <= 1e-12,
+            "bremsstrahlung continuum recurrence parity exceeded 1e-12: max_rel={max_rel:.3e}"
         );
     }
 }

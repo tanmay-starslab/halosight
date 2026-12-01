@@ -9,6 +9,7 @@
 use crate::cache::LruTtlCache;
 use crate::AppState;
 use axum::{
+    body::Bytes,
     extract::{Path as AxumPath, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -66,7 +67,7 @@ pub fn default_local_viz_n() -> usize {
 
 #[derive(Debug, Clone)]
 pub struct CachedLocalVizLevel {
-    pub gz: Vec<u8>,
+    pub gz: Bytes,
     pub z1: f32,
     pub z2: f32,
     pub stretch: StretchMode,
@@ -910,7 +911,7 @@ fn compute_single_level_gz(
         stretch,
     )
     .ok_or_else(|| format!("Invalid voxel level index {level_idx}"))?;
-    let gz = gzip_fast(&lvl.data).map_err(|e| format!("gzip error: {e}"))?;
+    let gz = Bytes::from(gzip_fast(&lvl.data).map_err(|e| format!("gzip error: {e}"))?);
     Ok((
         CachedLocalVizLevel {
             gz,
@@ -1147,7 +1148,7 @@ fn decode_derived_level(raw: &[u8], stretch: StretchMode) -> Option<CachedLocalV
     let z1 = f32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
     let z2 = f32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
     Some(CachedLocalVizLevel {
-        gz: raw[12..].to_vec(),
+        gz: Bytes::copy_from_slice(&raw[12..]),
         z1,
         z2,
         stretch,
@@ -1676,5 +1677,31 @@ mod tests {
             acquire_inflight_slot(&inflight, &key),
             InflightSlot::Leader(_)
         ));
+    }
+
+    #[test]
+    fn test_cached_local_viz_level_gz_clone_is_zero_copy() {
+        let payload = vec![0x1f, 0x8b, 0x08, 0x00, 1, 2, 3, 4, 5, 6, 7, 8];
+        let level = CachedLocalVizLevel {
+            gz: Bytes::from(payload.clone()),
+            z1: -3.5,
+            z2: 1.5,
+            stretch: StretchMode::Manifest,
+        };
+        let cloned_bytes = level.gz.clone();
+        assert_eq!(cloned_bytes.as_ref(), payload.as_slice());
+        // Bytes::clone increments the atomic refcount without copying the underlying buffer
+        assert_eq!(
+            level.gz.as_ptr(),
+            cloned_bytes.as_ptr(),
+            "CachedLocalVizLevel::gz clone must be O(1) zero-copy Bytes refcount share"
+        );
+
+        let encoded = encode_derived_level(&level);
+        let decoded = decode_derived_level(&encoded, StretchMode::Manifest)
+            .expect("round-trip decode_derived_level");
+        assert_eq!(decoded.gz.as_ref(), payload.as_slice());
+        assert_eq!(decoded.z1, level.z1);
+        assert_eq!(decoded.z2, level.z2);
     }
 }
