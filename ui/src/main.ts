@@ -119,6 +119,7 @@ import { uisfx } from './utils/uisfx';
 
 const OPEN_MODAL_SELECTOR =
   '.modal-backdrop.open, .vo-backdrop.open, .ion-zoom-backdrop.open, .palette-backdrop.open';
+const OPEN_MODAL_DIALOG_SELECTOR = '[role="dialog"][aria-modal="true"]';
 
 const FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -132,15 +133,34 @@ const FOCUSABLE_SELECTOR = [
 function isElementVisible(el: HTMLElement): boolean {
   if (!el.isConnected || el.hidden) return false;
   if (el.closest('[hidden]')) return false;
+  if (el.getAttribute('aria-hidden') === 'true' || el.closest('[aria-hidden="true"]')) {
+    return false;
+  }
   const style = window.getComputedStyle(el);
   if (style.display === 'none' || style.visibility === 'hidden') return false;
   return el.getClientRects().length > 0;
 }
 
-function getOpenModalBackdrops(): HTMLElement[] {
-  return Array.from(document.querySelectorAll<HTMLElement>(OPEN_MODAL_SELECTOR)).filter(
-    isElementVisible,
-  );
+export function getOpenModalBackdrops(): HTMLElement[] {
+  const seen = new Set<HTMLElement>();
+  const open: HTMLElement[] = [];
+
+  for (const el of document.querySelectorAll<HTMLElement>(OPEN_MODAL_SELECTOR)) {
+    if (isElementVisible(el) && !seen.has(el)) {
+      seen.add(el);
+      open.push(el);
+    }
+  }
+
+  for (const dialog of document.querySelectorAll<HTMLElement>(OPEN_MODAL_DIALOG_SELECTOR)) {
+    if (!isElementVisible(dialog) || seen.has(dialog)) continue;
+    // Deduplicate dialogs that already live inside a tracked open backdrop
+    if (open.some((backdrop) => backdrop.contains(dialog))) continue;
+    seen.add(dialog);
+    open.push(dialog);
+  }
+
+  return open;
 }
 
 function getModalDialogContainer(backdrop: HTMLElement): HTMLElement {
@@ -191,7 +211,12 @@ export function installModalFocusTrap(): () => void {
       'button, a[href], [role="button"], [role="menuitem"], [tabindex]:not([tabindex="-1"]), input, select, textarea',
     );
     const target = resolveReturnFocusTarget(interactive ?? candidate);
-    if (target && !isInsideAnyOpenModal(target) && !target.closest(OPEN_MODAL_SELECTOR)) {
+    if (
+      target &&
+      !isInsideAnyOpenModal(target) &&
+      !target.closest(OPEN_MODAL_SELECTOR) &&
+      !target.closest(OPEN_MODAL_DIALOG_SELECTOR)
+    ) {
       lastOutsideTrigger = target;
     }
   };
@@ -327,7 +352,7 @@ export function installModalFocusTrap(): () => void {
     subtree: true,
     childList: true,
     attributes: true,
-    attributeFilter: ['class', 'hidden', 'style'],
+    attributeFilter: ['class', 'hidden', 'style', 'aria-hidden'],
   });
 
   document.addEventListener('pointerdown', onPointerDown, true);
