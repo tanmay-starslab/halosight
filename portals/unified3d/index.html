@@ -4832,7 +4832,7 @@ function attachParcel3DLayer(v) {
       void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); gl_PointSize = uDot; }`,
     fragmentShader: `uniform vec3 uCol; uniform float uA; out vec4 o;
       void main() { vec2 p = gl_PointCoord * 2.0 - 1.0; float r = length(p); if (r > 1.0) discard;
-        float core = smoothstep(0.36, 0.08, r);
+        float core = 1.0 - smoothstep(0.08, 0.36, r);
         float halo = exp(-r * r * 5.2) * 0.72;
         float ring = exp(-pow((r - 0.62) * 7.5, 2.0)) * 0.55;
         vec3 col = mix(uCol, vec3(1.0, 0.98, 0.90), core * 0.82);
@@ -5014,7 +5014,7 @@ function syncParcelWebGL(triggerRender) {
     viewer.renderer.getDrawingBufferSize(res);
     const pr = viewer.renderer.getPixelRatio();
     if (parcelGlowUniforms) {
-      parcelGlowUniforms.uRes.value.set(res.x / 2, res.y / 2);
+      parcelGlowUniforms.uRes.value.set(Math.max(1, res.x / 2), Math.max(1, res.y / 2));
       parcelGlowUniforms.uPx.value = (2.6 + 2.4 * eVal) * pr;
       parcelGlowUniforms.uCol.value.copy(accent);
       parcelGlowUniforms.uA.value = 0.44 * eVal;
@@ -5317,7 +5317,7 @@ function attachPartType3DLayer(v) {
         vec2 p = gl_PointCoord * 2.0 - 1.0;
         float r = length(p);
         if (r > 1.0) discard;
-        float core = smoothstep(0.32, 0.16, r);
+        float core = 1.0 - smoothstep(0.16, 0.32, r);
         float photonRing = exp(-pow((r - 0.44) * 7.8, 2.0));
         float outerGlow = exp(-pow((r - 0.48) * 3.4, 2.0)) * 0.42;
         vec3 col = mix(uCol, vec3(0.03, 0.03, 0.05), core);
@@ -5430,17 +5430,33 @@ function syncSubsetBadgeDOM() {
   if (!badge) return;
   if (!subsetState.active || subsetState.mode === "off") {
     badge.hidden = true;
-    badge.innerHTML = "";
+    badge.textContent = "";
     return;
   }
   const fm = `${(subsetState.massFraction * 100).toFixed(1)}%`;
   const fv = `${(subsetState.volumeFraction * 100).toFixed(1)}%`;
   const modeLabel = subsetState.mode === "isolate" ? "Isolate" : "Dim Rest";
+  const rawColor = typeof subsetState.color === "string" ? subsetState.color.trim() : "";
+  const safeColor = /^#[0-9a-f]{3,8}$/i.test(rawColor) ? rawColor : "#38bdf8";
+
   badge.hidden = false;
-  badge.innerHTML = `<span class="subset-swatch" style="background:${subsetState.color};"></span>`
-    + `<span>${subsetState.name || "Subset"}</span>`
-    + `<span>| f_M ${fm} | f_V ${fv}</span>`
-    + `<span class="subset-mode-tag">${modeLabel}</span>`;
+  badge.textContent = "";
+
+  const swatch = document.createElement("span");
+  swatch.className = "subset-swatch";
+  swatch.style.background = safeColor;
+
+  const nameSpan = document.createElement("span");
+  nameSpan.textContent = subsetState.name || "Subset";
+
+  const statsSpan = document.createElement("span");
+  statsSpan.textContent = `| f_M ${fm} | f_V ${fv}`;
+
+  const modeSpan = document.createElement("span");
+  modeSpan.className = "subset-mode-tag";
+  modeSpan.textContent = modeLabel;
+
+  badge.append(swatch, nameSpan, statsSpan, modeSpan);
 }
 
 function rebuildSubset3DVisuals() {
@@ -5527,7 +5543,7 @@ function rebuildSubset3DVisuals() {
         float r2 = dot(p, p);
         if (r2 > 1.0) discard;
         float glow = exp(-r2 * 3.4);
-        float core = smoothstep(0.45, 0.0, sqrt(r2));
+        float core = 1.0 - smoothstep(0.0, 0.45, sqrt(r2));
         vec3 c = mix(uCol, vec3(1.0), core * 0.42);
         o = vec4(c, clamp(glow * uAlpha, 0.0, 0.95));
       }`,
@@ -6586,7 +6602,7 @@ function attachDopplerRay3DLayer(v) {
         vec2 p = gl_PointCoord * 2.0 - 1.0;
         float r = length(p);
         if (r > 1.0) discard;
-        float core = smoothstep(0.76, 0.44, r);
+        float core = 1.0 - smoothstep(0.44, 0.76, r);
         float ring = smoothstep(0.48, 0.72, r) * (1.0 - smoothstep(0.78, 1.0, r));
         vec3 edge = uLight > 0.5 ? vec3(0.10, 0.11, 0.14) : vec3(1.0);
         vec3 col = mix(edge, vCol, core);
@@ -6621,8 +6637,8 @@ function attachDopplerRay3DLayer(v) {
         vec2 p = gl_PointCoord * 2.0 - 1.0;
         float r = length(p);
         if (r > 1.0) discard;
-        float hotCore = smoothstep(0.26, 0.04, r);
-        float body = smoothstep(0.62, 0.34, r);
+        float hotCore = 1.0 - smoothstep(0.04, 0.26, r);
+        float body = 1.0 - smoothstep(0.34, 0.62, r);
         float ring = exp(-pow((r - 0.58) * 10.5, 2.0));
         float halo = exp(-r * r * 4.2) * (uLight > 0.5 ? 0.45 : 0.76);
         vec3 coreLift = mix(vCol, vec3(1.0, 0.99, 0.96), hotCore * 0.34);
@@ -6980,6 +6996,7 @@ function captureHomeCameraPose(v) {
     target: v.controls.target.clone(),
     up: v.camera.up.clone().normalize(),
     dist: Math.max(1e-3, v.camera.position.distanceTo(v.controls.target)),
+    zoom: Number.isFinite(v.camera.zoom) && v.camera.zoom > 0 ? v.camera.zoom : 1,
   };
 }
 
@@ -7055,10 +7072,17 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
   const c0 = controls.target.clone();
   const baseDist = homeCameraPose ? homeCameraPose.dist : Math.max(110, camera.position.distanceTo(c0));
   const curDist = clampNum(camera.position.distanceTo(c0), baseDist * 0.14, baseDist * 9.0);
+  const minZoom = Number.isFinite(controls.minZoom) && controls.minZoom > 0 ? controls.minZoom : 0.12;
+  const maxZoom = Number.isFinite(controls.maxZoom) && controls.maxZoom > 0 ? controls.maxZoom : 16;
+  const baseZoom = homeCameraPose && Number.isFinite(homeCameraPose.zoom) && homeCameraPose.zoom > 0
+    ? homeCameraPose.zoom
+    : 1;
+  const curZoom = Number.isFinite(camera.zoom) && camera.zoom > 0 ? camera.zoom : baseZoom;
 
   let targetPos;
   let targetCtr;
   let targetUp;
+  let targetZoom = curZoom;
 
   if (preset === "face-on") {
     // Azimuth 0, elevation ~0 from disk normal (looking straight down Lv)
@@ -7098,6 +7122,7 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
     targetCtr = new T.Vector3(0, 0, 0);
     targetPos = targetCtr.clone().addScaledVector(dir, baseDist * 0.44);
     targetUp = upFor(dir);
+    targetZoom = clampNum(baseZoom / 0.44, minZoom, maxZoom);
   } else if (preset === "wide-halo") {
     // Wide panoramic framing showing the full circumgalactic halo
     const elev = (35.264 * Math.PI) / 180;
@@ -7111,11 +7136,13 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
     targetCtr = new T.Vector3(0, 0, 0);
     targetPos = targetCtr.clone().addScaledVector(dir, baseDist * 1.46);
     targetUp = upFor(dir);
+    targetZoom = clampNum(baseZoom / 1.46, minZoom, maxZoom);
   } else {
     // 'reset': default home view + default zoom
     targetPos = homeCameraPose ? homeCameraPose.pos.clone() : camera.position.clone();
     targetCtr = homeCameraPose ? homeCameraPose.target.clone() : new T.Vector3(0, 0, 0);
     targetUp = homeCameraPose ? homeCameraPose.up.clone() : upFor(targetPos.clone().normalize());
+    targetZoom = clampNum(baseZoom, minZoom, maxZoom);
   }
 
   cancelCameraPresetAnimation({ clearActive: false });
@@ -7150,6 +7177,10 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
     curUp.lerpVectors(u0, targetUp, ease);
     if (curUp.lengthSq() < 1e-6) curUp.copy(upFor(dir));
     camera.up.copy(curUp.normalize());
+    if (camera.isOrthographicCamera) {
+      camera.zoom = clampNum(curZoom + (targetZoom - curZoom) * ease, minZoom, maxZoom);
+      camera.updateProjectionMatrix();
+    }
     camera.lookAt(controls.target);
     controls.update();
     viewer.render?.();
@@ -7218,11 +7249,33 @@ function applyCameraStep(step) {
   if (kind === "orbit") {
     const dAz = ((Number(step.dAzimuthDeg) || 0) * Math.PI) / 180;
     const dEl = ((Number(step.dElevationDeg) || 0) * Math.PI) / 180;
-    const sph = new T.Spherical().setFromVector3(off);
-    sph.theta -= dAz;
-    sph.phi = clampNum(sph.phi - dEl, 0.08, Math.PI - 0.08);
-    off.setFromSpherical(sph);
-    camera.position.copy(controls.target).add(off);
+    const r = off.length();
+    if (r > 1e-8) {
+      const upAxis = camera.up.lengthSq() > 1e-8
+        ? camera.up.clone().normalize()
+        : new T.Vector3(0, 1, 0);
+      if (dAz !== 0) {
+        off.applyAxisAngle(upAxis, -dAz);
+      }
+      if (dEl !== 0) {
+        const offDir = off.clone().divideScalar(r);
+        const polar = Math.acos(clampNum(offDir.dot(upAxis), -1, 1));
+        const nextPolar = clampNum(polar - dEl, 0.08, Math.PI - 0.08);
+        const actualEl = polar - nextPolar;
+        if (Math.abs(actualEl) > 1e-8) {
+          const elevAxis = new T.Vector3().crossVectors(off, upAxis);
+          if (elevAxis.lengthSq() < 1e-8) {
+            elevAxis.crossVectors(
+              upAxis,
+              Math.abs(upAxis.x) < 0.9 ? new T.Vector3(1, 0, 0) : new T.Vector3(0, 0, 1),
+            );
+          }
+          elevAxis.normalize();
+          off.applyAxisAngle(elevAxis, actualEl);
+        }
+      }
+      camera.position.copy(controls.target).add(off);
+    }
   } else if (kind === "pan") {
     const dx = Number(step.dx) || 0;
     const dy = Number(step.dy) || 0;
@@ -7236,10 +7289,18 @@ function applyCameraStep(step) {
   } else if (kind === "zoom") {
     const factor = Number(step.factor);
     if (!Number.isFinite(factor) || factor <= 0) return false;
-    const nextDist = clampNum(off.length() * factor, baseDist * 0.14, baseDist * 9.0);
-    if (off.lengthSq() > 1e-8) {
-      off.normalize().multiplyScalar(nextDist);
-      camera.position.copy(controls.target).add(off);
+    if (camera.isOrthographicCamera) {
+      const minZoom = Number.isFinite(controls.minZoom) && controls.minZoom > 0 ? controls.minZoom : 0.12;
+      const maxZoom = Number.isFinite(controls.maxZoom) && controls.maxZoom > 0 ? controls.maxZoom : 16;
+      const curZoom = Number.isFinite(camera.zoom) && camera.zoom > 0 ? camera.zoom : 1;
+      camera.zoom = clampNum(curZoom / factor, minZoom, maxZoom);
+      camera.updateProjectionMatrix();
+    } else {
+      const nextDist = clampNum(off.length() * factor, baseDist * 0.14, baseDist * 9.0);
+      if (off.lengthSq() > 1e-8) {
+        off.normalize().multiplyScalar(nextDist);
+        camera.position.copy(controls.target).add(off);
+      }
     }
   }
 
@@ -8410,6 +8471,16 @@ function disposeStage() {
   disposeParcel3DLayer();
   disposePartType3DLayer();
   disposeDopplerRay3DLayer();
+  clearSubsetGeometry();
+  if (subsetOverlayGroup) {
+    viewer?.scene?.remove(subsetOverlayGroup);
+    subsetOverlayGroup = null;
+  }
+  disposeSvoWireframe3D();
+  if (svoWireframeGroup) {
+    viewer?.scene?.remove(svoWireframeGroup);
+    svoWireframeGroup = null;
+  }
   try {
     disposeWebGpuHook?.();
   } catch {
@@ -8548,6 +8619,23 @@ app.loadHostedCatalog().finally(() => {
 });
 
 window.addEventListener("message", (ev) => {
+  if (ev.source && ev.source !== window.parent && ev.source !== window) return;
+  const expectedOrigin = window.location.origin;
+  const isLoopbackHost =
+    window.location.hostname === "127.0.0.1" ||
+    window.location.hostname === "localhost" ||
+    window.location.hostname === "::1" ||
+    window.location.hostname === "[::1]";
+  const isTauriParentOrigin =
+    isLoopbackHost &&
+    (ev.origin === "tauri://localhost" ||
+      ev.origin === "http://tauri.localhost" ||
+      ev.origin === "https://tauri.localhost");
+  const originAllowed =
+    expectedOrigin === "null"
+      ? ev.origin === "null"
+      : ev.origin === expectedOrigin || isTauriParentOrigin;
+  if (!originAllowed) return;
   const msg = ev.data;
   if (!msg || typeof msg !== "object") return;
   if (msg.type === "cgs-cancel-load") {
@@ -8723,7 +8811,7 @@ window.addEventListener("message", (ev) => {
         viewer.drawNow?.();
         const a = document.createElement("a");
         a.href = canvas.toDataURL("image/png");
-        a.download = `cosmic-gas-studio-3d-${Date.now()}.png`;
+        a.download = `halosight-3d-${Date.now()}.png`;
         a.click();
       } catch (e) {
         console.warn("PNG export failed:", e);

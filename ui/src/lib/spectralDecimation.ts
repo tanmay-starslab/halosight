@@ -98,7 +98,7 @@ export function decimateMinMaxPairs(
   const n = pairs.length;
   const buckets = Math.floor(maxBuckets);
   if (n === 0 || !Number.isFinite(buckets) || buckets <= 0 || n <= buckets * 2) {
-    return pairs.slice();
+    return pairs.filter((pt) => Number.isFinite(pt.v) && Number.isFinite(pt.f));
   }
 
   const out: Array<{ v: number; f: number }> = [];

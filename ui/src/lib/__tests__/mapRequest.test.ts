@@ -69,4 +69,15 @@ describe('map request builder', () => {
     assert.equal(lutOffset(0.5, 0, 1) % 4, 0);
     assert.equal(lutOffset(3, 2, 2), 0);
   });
+
+  it('guards non-finite inputs and overflowed ranges in lutOffset', () => {
+    assert.equal(lutOffset(Number.NaN, 0, 1), 0);
+    assert.equal(lutOffset(Number.POSITIVE_INFINITY, 0, 1), 0);
+    assert.equal(lutOffset(0.5, Number.NaN, 1), 0);
+    assert.equal(lutOffset(0.5, 0, Number.POSITIVE_INFINITY), 0);
+    assert.equal(lutOffset(0.5, Number.NEGATIVE_INFINITY, 1), 0);
+    // Extreme finite bounds where hi - lo overflows to Infinity
+    assert.equal(lutOffset(1e308, -1e308, 1e308), 0);
+    assert.equal(Number.isFinite(lutOffset(1e308, -1e308, 1e308)), true);
+  });
 });

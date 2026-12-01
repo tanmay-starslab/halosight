@@ -109,6 +109,8 @@ export class CamelsSuiteModal {
   private pthCanvas!: HTMLCanvasElement;
   private fcCanvas!: HTMLCanvasElement;
   private resizeObserver: ResizeObserver | null = null;
+  private unsubStore: (() => void) | null = null;
+  private previousFocus: HTMLElement | null = null;
 
   constructor(private opts: CamelsSuiteModalOptions = {}) {
     this.el = document.createElement('div');
@@ -117,7 +119,7 @@ export class CamelsSuiteModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.renderTable();
         this.redrawAllPlots();
@@ -130,9 +132,18 @@ export class CamelsSuiteModal {
   }
 
   open(): void {
+    if (!this.openFlag) {
+      this.previousFocus =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    const card = this.el.querySelector<HTMLElement>('.camels-card');
+    if (card && this.resizeObserver) {
+      this.resizeObserver.observe(card);
+    }
+    card?.focus();
     uisfx.play('popover-open');
     if (!this.data) {
       void this.runAnalysis();
@@ -145,10 +156,30 @@ export class CamelsSuiteModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.resizeObserver?.disconnect();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
+    const prev = this.previousFocus;
+    this.previousFocus = null;
+    if (prev && prev.isConnected) {
+      prev.focus();
+    }
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  dispose(): void {
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.previousFocus = null;
+    this.openFlag = false;
+    this.el.remove();
   }
 
   private renderShell(): void {
@@ -381,7 +412,6 @@ export class CamelsSuiteModal {
       this.resizeObserver = new ResizeObserver(() => {
         if (this.openFlag) this.redrawAllPlots();
       });
-      this.resizeObserver.observe(card);
     }
   }
 

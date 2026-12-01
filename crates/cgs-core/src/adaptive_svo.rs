@@ -711,7 +711,7 @@ impl AdaptiveSvo {
         build_node_recursive(
             &cells,
             &all_ids,
-            &all_ids,
+            all_ids.clone(),
             None,
             0,
             [0, 0, 0],
@@ -898,12 +898,8 @@ impl AdaptiveSvo {
         }
     }
 
-    /// Evaluate the exact continuous SPH M4 scalar field at any world point `pos_kpc`
-    /// using `candidate_cells`. Because every brick evaluates the exact same continuous field
-    /// formula at shared world coordinates, ghost aprons match adjacent bricks to `< 1e-6`.
-    pub fn evaluate_continuous_point(&self, pos_kpc: [f64; 3], candidate_cells: &[u32]) -> f32 {
-        let (num, den) = self.eval_sph_accum(pos_kpc, candidate_cells);
-
+    #[inline]
+    fn finalize_sph_value(&self, num: f64, den: f64) -> f32 {
         if self.is_extensive {
             if num > 1e-55 && num.is_finite() {
                 num.log10() as f32
@@ -926,6 +922,14 @@ impl AdaptiveSvo {
         } else {
             f32::NAN
         }
+    }
+
+    /// Evaluate the exact continuous SPH M4 scalar field at any world point `pos_kpc`
+    /// using `candidate_cells`. Because every brick evaluates the exact same continuous field
+    /// formula at shared world coordinates, ghost aprons match adjacent bricks to `< 1e-6`.
+    pub fn evaluate_continuous_point(&self, pos_kpc: [f64; 3], candidate_cells: &[u32]) -> f32 {
+        let (num, den) = self.eval_sph_accum(pos_kpc, candidate_cells);
+        self.finalize_sph_value(num, den)
     }
 
     /// Evaluate linear density (e.g., `n_H [cm^-3]`) at any world coordinate for exact column-density
@@ -959,37 +963,94 @@ impl AdaptiveSvo {
         let p2 = p * p;
         let total = p * p2;
         let dx = (2.0 * node.half_size_kpc) / (b as f64);
+        let inv_dx = 1.0 / dx;
         let min_x = node.center_kpc[0] - node.half_size_kpc;
         let min_y = node.center_kpc[1] - node.half_size_kpc;
         let min_z = node.center_kpc[2] - node.half_size_kpc;
+        let max_idx_f = (p - 1) as f64;
 
-        // Gather all cells overlapping the padded brick `[min - dx, max + dx]`
-        // (guaranteed to include neighbors across brick faces!)
-        let padded_half = node.half_size_kpc + dx;
-        let candidates: Vec<u32> = pool
-            .iter()
-            .copied()
-            .filter(|&cid| {
-                let c = &self.cells[cid as usize];
-                let margin = padded_half + c.h_kpc;
-                (c.x - node.center_kpc[0]).abs() <= margin
-                    && (c.y - node.center_kpc[1]).abs() <= margin
-                    && (c.z - node.center_kpc[2]).abs() <= margin
-            })
-            .collect();
+        // Cell-centric scatter into `(B + 2)^3` accumulators: O(sum_c V_c) instead of O(P^3 * C).
+        // Iterating cells in pool order preserves exact accumulation order with `eval_sph_accum`.
+        let mut num = vec![0.0_f64; total];
+        let mut den = if self.is_extensive {
+            Vec::new()
+        } else {
+            vec![0.0_f64; total]
+        };
 
-        let mut values = vec![f32::NAN; total];
-        values.par_chunks_mut(p2).enumerate().for_each(|(pz, slab)| {
-            let wz = min_z + (pz as f64 - 0.5) * dx;
-            for py in 0..p {
-                let wy = min_y + (py as f64 - 0.5) * dx;
-                let row = py * p;
-                for px in 0..p {
-                    let wx = min_x + (px as f64 - 0.5) * dx;
-                    slab[row + px] = self.evaluate_continuous_point([wx, wy, wz], &candidates);
+        let is_extensive = self.is_extensive;
+        let cells = &self.cells;
+        for &cid in pool {
+            let c = &cells[cid as usize];
+            let r_vox = c.h_kpc * inv_dx;
+
+            let gz = (c.z - min_z) * inv_dx + 0.5;
+            let z_lo_f = (gz - r_vox).floor();
+            let z_hi_f = (gz + r_vox).ceil();
+            if z_hi_f < 0.0 || z_lo_f > max_idx_f {
+                continue;
+            }
+            let gy = (c.y - min_y) * inv_dx + 0.5;
+            let y_lo_f = (gy - r_vox).floor();
+            let y_hi_f = (gy + r_vox).ceil();
+            if y_hi_f < 0.0 || y_lo_f > max_idx_f {
+                continue;
+            }
+            let gx = (c.x - min_x) * inv_dx + 0.5;
+            let x_lo_f = (gx - r_vox).floor();
+            let x_hi_f = (gx + r_vox).ceil();
+            if x_hi_f < 0.0 || x_lo_f > max_idx_f {
+                continue;
+            }
+
+            let iz0 = z_lo_f.max(0.0) as usize;
+            let iz1 = (z_hi_f as usize).min(p - 1);
+            let iy0 = y_lo_f.max(0.0) as usize;
+            let iy1 = (y_hi_f as usize).min(p - 1);
+            let ix0 = x_lo_f.max(0.0) as usize;
+            let ix1 = (x_hi_f as usize).min(p - 1);
+
+            for pz in iz0..=iz1 {
+                let dz = (min_z + (pz as f64 - 0.5) * dx) - c.z;
+                let dz2 = dz * dz;
+                if dz2 >= c.h2 {
+                    continue;
+                }
+                let slab_off = pz * p2;
+                for py in iy0..=iy1 {
+                    let dy = (min_y + (py as f64 - 0.5) * dx) - c.y;
+                    let dyz2 = dz2 + dy * dy;
+                    if dyz2 >= c.h2 {
+                        continue;
+                    }
+                    let row_off = slab_off + py * p;
+                    for px in ix0..=ix1 {
+                        let dx_v = (min_x + (px as f64 - 0.5) * dx) - c.x;
+                        let dist2 = dyz2 + dx_v * dx_v;
+                        if dist2 >= c.h2 {
+                            continue;
+                        }
+                        let w_s = sph_cubic_spline(dist2.sqrt() * c.inv_h);
+                        let idx = row_off + px;
+                        num[idx] += c.norm_num_weight * w_s;
+                        if !is_extensive {
+                            den[idx] += c.norm_den_weight * w_s;
+                        }
+                    }
                 }
             }
-        });
+        }
+
+        let mut values = Vec::with_capacity(total);
+        if is_extensive {
+            for &n_val in &num {
+                values.push(self.finalize_sph_value(n_val, 0.0));
+            }
+        } else {
+            for (&n_val, &d_val) in num.iter().zip(den.iter()) {
+                values.push(self.finalize_sph_value(n_val, d_val));
+            }
+        }
 
         let mut min_val = f32::INFINITY;
         let mut max_val = f32::NEG_INFINITY;
@@ -1381,26 +1442,146 @@ impl AdaptiveSvo {
         let hw = self.domain_half_size_kpc;
         let c = self.domain_center_kpc;
         let span = 2.0 * hw;
+        let total = res * res;
+        let dx_pix = span / (res as f64);
+        let inv_dx_pix = 1.0 / dx_pix;
+        let max_idx_f = (res - 1) as f64;
+        let coords: Vec<f64> = (0..res)
+            .map(|i| -hw + ((i as f64 + 0.5) / (res as f64)) * span)
+            .collect();
 
-        let mut raw_values = vec![f32::NAN; res * res];
-        raw_values.par_chunks_mut(res).enumerate().for_each(|(row, slab)| {
-            let v_frac = (row as f64 + 0.5) / (res as f64);
-            let v_world = -hw + v_frac * span;
-            for (col, slot) in slab.iter_mut().enumerate() {
-                let u_frac = (col as f64 + 0.5) / (res as f64);
-                let u_world = -hw + u_frac * span;
-                let pos = match ax {
-                    "x" => [c[0], c[1] + u_world, c[2] + v_world],
-                    "y" => [c[0] + u_world, c[1], c[2] + v_world],
-                    _ => [c[0] + u_world, c[1] + v_world, c[2]],
-                };
-                if let Some(leaf) = self.find_leaf_at(pos) {
-                    if !leaf.empty {
-                        *slot = self.evaluate_continuous_point(pos, &leaf.overlap_cells);
+        let hotspot_ids: std::collections::HashSet<u32> =
+            self.hotspots.iter().map(|h| h.node_id).collect();
+
+        let mut bricks = Vec::new();
+        let mut has_empty_leaf_with_overlap = false;
+        for node in &self.nodes {
+            if !node.is_leaf {
+                continue;
+            }
+            let (plane_c, u_c, v_c) = match ax {
+                "x" => (
+                    node.center_kpc[0] - c[0],
+                    node.center_kpc[1] - c[1],
+                    node.center_kpc[2] - c[2],
+                ),
+                "y" => (
+                    node.center_kpc[1] - c[1],
+                    node.center_kpc[0] - c[0],
+                    node.center_kpc[2] - c[2],
+                ),
+                _ => (
+                    node.center_kpc[2] - c[2],
+                    node.center_kpc[0] - c[0],
+                    node.center_kpc[1] - c[1],
+                ),
+            };
+            if plane_c.abs() > node.half_size_kpc + 1e-9 {
+                continue;
+            }
+            if node.empty && !node.overlap_cells.is_empty() {
+                has_empty_leaf_with_overlap = true;
+            }
+            let u0 = (((u_c - node.half_size_kpc) + hw) / span).clamp(0.0, 1.0) as f32;
+            let u1 = (((u_c + node.half_size_kpc) + hw) / span).clamp(0.0, 1.0) as f32;
+            let v0 = (((v_c - node.half_size_kpc) + hw) / span).clamp(0.0, 1.0) as f32;
+            let v1 = (((v_c + node.half_size_kpc) + hw) / span).clamp(0.0, 1.0) as f32;
+            bricks.push(SliceBrickBox {
+                node_id: node.id,
+                depth: node.depth,
+                u0,
+                v0,
+                u1,
+                v1,
+                empty: node.empty,
+                gradient_score: node.gradient_score,
+                is_hotspot: hotspot_ids.contains(&node.id),
+            });
+        }
+
+        // Cell-centric 2D scatter: reject cells that do not cross the midplane in O(1),
+        // then scatter each crossing cell's 2D footprint onto the slice.
+        let mut num = vec![0.0_f64; total];
+        let mut den = if self.is_extensive {
+            Vec::new()
+        } else {
+            vec![0.0_f64; total]
+        };
+        let is_extensive = self.is_extensive;
+        for cell in &self.cells {
+            let (p_diff, u_rel, v_rel) = match ax {
+                "x" => (c[0] - cell.x, cell.y - c[1], cell.z - c[2]),
+                "y" => (c[1] - cell.y, cell.x - c[0], cell.z - c[2]),
+                _ => (c[2] - cell.z, cell.x - c[0], cell.y - c[1]),
+            };
+            let dp2 = p_diff * p_diff;
+            if dp2 >= cell.h2 {
+                continue;
+            }
+            let r_pix = (cell.h2 - dp2).sqrt() * inv_dx_pix;
+            let v_center_pix = (v_rel + hw) * inv_dx_pix - 0.5;
+            let v_lo_f = (v_center_pix - r_pix).floor();
+            let v_hi_f = (v_center_pix + r_pix).ceil();
+            if v_hi_f < 0.0 || v_lo_f > max_idx_f {
+                continue;
+            }
+            let u_center_pix = (u_rel + hw) * inv_dx_pix - 0.5;
+            let u_lo_f = (u_center_pix - r_pix).floor();
+            let u_hi_f = (u_center_pix + r_pix).ceil();
+            if u_hi_f < 0.0 || u_lo_f > max_idx_f {
+                continue;
+            }
+            let v0 = v_lo_f.max(0.0) as usize;
+            let v1 = (v_hi_f as usize).min(res - 1);
+            let u0 = u_lo_f.max(0.0) as usize;
+            let u1 = (u_hi_f as usize).min(res - 1);
+
+            for row in v0..=v1 {
+                let dv = coords[row] - v_rel;
+                let dpv2 = dp2 + dv * dv;
+                if dpv2 >= cell.h2 {
+                    continue;
+                }
+                let row_off = row * res;
+                for (col, &u_coord) in coords.iter().enumerate().take(u1 + 1).skip(u0) {
+                    let du = u_coord - u_rel;
+                    let dist2 = dpv2 + du * du;
+                    if dist2 >= cell.h2 {
+                        continue;
+                    }
+                    let w_s = sph_cubic_spline(dist2.sqrt() * cell.inv_h);
+                    let idx = row_off + col;
+                    num[idx] += cell.norm_num_weight * w_s;
+                    if !is_extensive {
+                        den[idx] += cell.norm_den_weight * w_s;
                     }
                 }
             }
-        });
+        }
+
+        let mut raw_values = vec![f32::NAN; total];
+        for (row, &v_world) in coords.iter().enumerate() {
+            let row_off = row * res;
+            for (col, &u_world) in coords.iter().enumerate() {
+                let idx = row_off + col;
+                let n_val = num[idx];
+                let d_val = if is_extensive { 0.0 } else { den[idx] };
+                if n_val == 0.0 && d_val == 0.0 {
+                    continue;
+                }
+                if has_empty_leaf_with_overlap {
+                    let pos = match ax {
+                        "x" => [c[0], c[1] + u_world, c[2] + v_world],
+                        "y" => [c[0] + u_world, c[1], c[2] + v_world],
+                        _ => [c[0] + u_world, c[1] + v_world, c[2]],
+                    };
+                    if self.find_leaf_at(pos).is_none_or(|leaf| leaf.empty) {
+                        continue;
+                    }
+                }
+                raw_values[idx] = self.finalize_sph_value(n_val, d_val);
+            }
+        }
 
         let mut min_val = f32::INFINITY;
         let mut max_val = f32::NEG_INFINITY;
@@ -1426,51 +1607,6 @@ impl AdaptiveSvo {
             .into_iter()
             .map(|v| if v.is_finite() { v } else { empty_sentinel })
             .collect();
-
-        let hotspot_ids: std::collections::HashSet<u32> =
-            self.hotspots.iter().map(|h| h.node_id).collect();
-
-        let mut bricks = Vec::new();
-        for node in &self.nodes {
-            if !node.is_leaf {
-                continue;
-            }
-            let (plane_c, u_c, v_c) = match ax {
-                "x" => (
-                    node.center_kpc[0] - c[0],
-                    node.center_kpc[1] - c[1],
-                    node.center_kpc[2] - c[2],
-                ),
-                "y" => (
-                    node.center_kpc[1] - c[1],
-                    node.center_kpc[0] - c[0],
-                    node.center_kpc[2] - c[2],
-                ),
-                _ => (
-                    node.center_kpc[2] - c[2],
-                    node.center_kpc[0] - c[0],
-                    node.center_kpc[1] - c[1],
-                ),
-            };
-            if plane_c.abs() > node.half_size_kpc + 1e-9 {
-                continue;
-            }
-            let u0 = (((u_c - node.half_size_kpc) + hw) / span).clamp(0.0, 1.0) as f32;
-            let u1 = (((u_c + node.half_size_kpc) + hw) / span).clamp(0.0, 1.0) as f32;
-            let v0 = (((v_c - node.half_size_kpc) + hw) / span).clamp(0.0, 1.0) as f32;
-            let v1 = (((v_c + node.half_size_kpc) + hw) / span).clamp(0.0, 1.0) as f32;
-            bricks.push(SliceBrickBox {
-                node_id: node.id,
-                depth: node.depth,
-                u0,
-                v0,
-                u1,
-                v1,
-                empty: node.empty,
-                gradient_score: node.gradient_score,
-                is_hotspot: hotspot_ids.contains(&node.id),
-            });
-        }
 
         SvoMidplaneSlice {
             axis: ax.to_string(),
@@ -1796,7 +1932,7 @@ pub fn run_svo_benchmark(snapshot: &GasSnapshot, config: SvoBenchmarkConfig) -> 
 fn build_node_recursive(
     cells: &[PreparedCell],
     contained: &[u32],
-    overlap: &[u32],
+    overlap: Vec<u32>,
     parent_id: Option<u32>,
     depth: u8,
     grid_coord: [u32; 3],
@@ -1811,31 +1947,11 @@ fn build_node_recursive(
     let brick_size = cfg.normalized_brick_size();
     let voxel_size_kpc = (2.0 * half_size_kpc) / (brick_size as f64);
 
-    // `overlap` below the root includes the one-voxel ghost-apron margin; node statistics keep
-    // using only the cells that touch the node itself.
-    let touching_cells: Vec<u32>;
-    let touching: &[u32] = if depth == 0 {
-        overlap
-    } else {
-        touching_cells = overlap
-            .iter()
-            .copied()
-            .filter(|&cid| {
-                let c = &cells[cid as usize];
-                let margin = half_size_kpc + c.h_kpc;
-                (c.x - center_kpc[0]).abs() <= margin
-                    && (c.y - center_kpc[1]).abs() <= margin
-                    && (c.z - center_kpc[2]).abs() <= margin
-            })
-            .collect();
-        &touching_cells
-    };
-
-    // Compute local statistics over contained cells (falling back to overlap cells for boundary bounds)
-    let stat_slice = if !contained.is_empty() {
-        contained
-    } else {
-        touching
+    let is_touching = |c: &PreparedCell| -> bool {
+        let margin = half_size_kpc + c.h_kpc;
+        (c.x - center_kpc[0]).abs() <= margin
+            && (c.y - center_kpc[1]).abs() <= margin
+            && (c.z - center_kpc[2]).abs() <= margin
     };
 
     let mut min_val = f32::INFINITY;
@@ -1849,8 +1965,9 @@ fn build_node_recursive(
     let mut max_mach = 0.0_f32;
     let mut finite_count = 0usize;
 
-    for &cid in stat_slice {
-        let c = &cells[cid as usize];
+    // `overlap` below the root includes the one-voxel ghost-apron margin; compute touching
+    // counts and local statistics inline without allocating a temporary `touching_cells` Vec.
+    let mut accum_cell = |c: &PreparedCell| {
         if c.log_val.is_finite() {
             finite_count += 1;
             if c.log_val < min_val {
@@ -1879,9 +1996,49 @@ fn build_node_recursive(
         if c.mach_proxy > max_mach {
             max_mach = c.mach_proxy;
         }
-    }
+    };
 
-    let empty = touching.is_empty()
+    let touching_count: usize = if !contained.is_empty() {
+        for &cid in contained {
+            accum_cell(&cells[cid as usize]);
+        }
+        if depth == 0 {
+            overlap.len()
+        } else if contained.len() >= 2 {
+            // Every contained cell is within `half_size_kpc <= half_size_kpc + h_kpc`, so
+            // `touching_count >= contained.len() >= 2`.
+            contained.len()
+        } else {
+            // `contained.len() == 1`: we only need to know whether `touching_count >= 2`.
+            let mut count = 0usize;
+            for &cid in &overlap {
+                if is_touching(&cells[cid as usize]) {
+                    count += 1;
+                    if count >= 2 {
+                        break;
+                    }
+                }
+            }
+            count
+        }
+    } else if depth == 0 {
+        for &cid in &overlap {
+            accum_cell(&cells[cid as usize]);
+        }
+        overlap.len()
+    } else {
+        let mut count = 0usize;
+        for &cid in &overlap {
+            let c = &cells[cid as usize];
+            if is_touching(c) {
+                count += 1;
+                accum_cell(c);
+            }
+        }
+        count
+    };
+
+    let empty = touching_count == 0
         || finite_count == 0
         || (!cfg.field.is_linear_velocity() && max_val <= cfg.empty_log_threshold);
 
@@ -1907,7 +2064,7 @@ fn build_node_recursive(
     };
     let shock_term = ((max_mach - 2.0).max(0.0) * 0.12).min(1.5);
     // Gradient contrast score combining density contrast, thermal phase transition, and shocks
-    let gradient_score = if contained.len() >= 2 || (!empty && touching.len() >= 2) {
+    let gradient_score = if contained.len() >= 2 || (!empty && touching_count >= 2) {
         delta_rho + 0.65 * delta_temp + shock_term
     } else {
         0.0
@@ -1973,11 +2130,142 @@ fn build_node_recursive(
     let morton_local = morton3_encode(grid_coord[0], grid_coord[1], grid_coord[2]);
     let morton_key = ((depth as u64) << 56) | (morton_local & 0x00ff_ffff_ffff_ffff);
 
+    if !should_refine {
+        nodes.push(SvoNode {
+            id,
+            parent_id,
+            children: [None; 8],
+            is_leaf: true,
+            depth,
+            morton_key,
+            grid_coord,
+            center_kpc,
+            half_size_kpc,
+            voxel_size_kpc,
+            min_val,
+            max_val,
+            mean_val,
+            empty,
+            cell_count: contained.len() as u32,
+            h_min_kpc: h_min_f32,
+            gradient_score,
+            refinement_reason,
+            overlap_cells: overlap,
+        });
+        return id;
+    }
+
+    // Partition contained cells into 8 octants
+    let mut child_contained: [Vec<u32>; 8] = Default::default();
+    for &cid in contained {
+        let c = &cells[cid as usize];
+        let oct = octant_of([c.x, c.y, c.z], center_kpc);
+        child_contained[oct].push(cid);
+    }
+
+    let child_half = half_size_kpc * 0.5;
+    let child_pad = child_half + (2.0 * child_half) / (brick_size as f64);
+
+    if depth == 0 {
+        // Rayon-parallelize the 8 top-level octree branches into independent local node arrays,
+        // then merge in deterministic octant order so node IDs and layout match sequential DFS.
+        let subtrees: Vec<Vec<SvoNode>> = child_contained
+            .into_par_iter()
+            .enumerate()
+            .map(|(oct, oct_contained)| {
+                let ox = (oct & 1) as u32;
+                let oy = ((oct >> 1) & 1) as u32;
+                let oz = ((oct >> 2) & 1) as u32;
+                let child_center = [
+                    center_kpc[0] + if ox == 1 { child_half } else { -child_half },
+                    center_kpc[1] + if oy == 1 { child_half } else { -child_half },
+                    center_kpc[2] + if oz == 1 { child_half } else { -child_half },
+                ];
+                let child_coord = [
+                    (grid_coord[0] << 1) | ox,
+                    (grid_coord[1] << 1) | oy,
+                    (grid_coord[2] << 1) | oz,
+                ];
+                let child_overlap: Vec<u32> = overlap
+                    .iter()
+                    .copied()
+                    .filter(|&cid| {
+                        let c = &cells[cid as usize];
+                        let margin = child_pad + c.h_kpc;
+                        (c.x - child_center[0]).abs() <= margin
+                            && (c.y - child_center[1]).abs() <= margin
+                            && (c.z - child_center[2]).abs() <= margin
+                    })
+                    .collect();
+
+                let mut sub_nodes = Vec::with_capacity(64);
+                build_node_recursive(
+                    cells,
+                    &oct_contained,
+                    child_overlap,
+                    None,
+                    depth + 1,
+                    child_coord,
+                    child_center,
+                    child_half,
+                    cfg,
+                    domain_center,
+                    domain_half_size,
+                    &mut sub_nodes,
+                );
+                sub_nodes
+            })
+            .collect();
+
+        nodes.push(SvoNode {
+            id,
+            parent_id,
+            children: [None; 8],
+            is_leaf: false,
+            depth,
+            morton_key,
+            grid_coord,
+            center_kpc,
+            half_size_kpc,
+            voxel_size_kpc,
+            min_val,
+            max_val,
+            mean_val,
+            empty,
+            cell_count: contained.len() as u32,
+            h_min_kpc: h_min_f32,
+            gradient_score,
+            refinement_reason,
+            overlap_cells: overlap,
+        });
+
+        let mut child_ids = [None; 8];
+        for (oct, sub_nodes) in subtrees.into_iter().enumerate() {
+            let base_offset = nodes.len() as u32;
+            child_ids[oct] = Some(base_offset);
+            nodes.reserve(sub_nodes.len());
+            for mut sn in sub_nodes {
+                sn.id += base_offset;
+                sn.parent_id = match sn.parent_id {
+                    None => Some(id),
+                    Some(p) => Some(p + base_offset),
+                };
+                for cid in sn.children.iter_mut().flatten() {
+                    *cid += base_offset;
+                }
+                nodes.push(sn);
+            }
+        }
+        nodes[id as usize].children = child_ids;
+        return id;
+    }
+
+    // Reserve slot for this interior node and move `overlap` in after filtering children.
     nodes.push(SvoNode {
         id,
         parent_id,
         children: [None; 8],
-        is_leaf: !should_refine,
+        is_leaf: false,
         depth,
         morton_key,
         grid_coord,
@@ -1992,24 +2280,11 @@ fn build_node_recursive(
         h_min_kpc: h_min_f32,
         gradient_score,
         refinement_reason,
-        overlap_cells: overlap.to_vec(),
+        overlap_cells: Vec::new(),
     });
 
-    if !should_refine {
-        return id;
-    }
-
-    // Partition contained cells into 8 octants
-    let mut child_contained: [Vec<u32>; 8] = Default::default();
-    for &cid in contained {
-        let c = &cells[cid as usize];
-        let oct = octant_of([c.x, c.y, c.z], center_kpc);
-        child_contained[oct].push(cid);
-    }
-
-    let child_half = half_size_kpc * 0.5;
     let mut child_ids = [None; 8];
-    for oct in 0..8usize {
+    for (oct, oct_contained) in child_contained.into_iter().enumerate() {
         let ox = (oct & 1) as u32;
         let oy = ((oct >> 1) & 1) as u32;
         let oz = ((oct >> 2) & 1) as u32;
@@ -2032,7 +2307,7 @@ fn build_node_recursive(
                 let c = &cells[cid as usize];
                 // One extra child voxel so the list also covers the ghost apron; same float
                 // expression as pack_ghost_apron_brick's `padded_half + h`.
-                let margin = child_half + (2.0 * child_half) / (brick_size as f64) + c.h_kpc;
+                let margin = child_pad + c.h_kpc;
                 (c.x - child_center[0]).abs() <= margin
                     && (c.y - child_center[1]).abs() <= margin
                     && (c.z - child_center[2]).abs() <= margin
@@ -2041,8 +2316,8 @@ fn build_node_recursive(
 
         let cid = build_node_recursive(
             cells,
-            &child_contained[oct],
-            &child_overlap,
+            &oct_contained,
+            child_overlap,
             Some(id),
             depth + 1,
             child_coord,
@@ -2057,6 +2332,7 @@ fn build_node_recursive(
     }
 
     nodes[id as usize].children = child_ids;
+    nodes[id as usize].overlap_cells = overlap;
     id
 }
 
@@ -2722,5 +2998,129 @@ mod tests {
         assert!(report.sightline_traversal_us.is_finite() && report.sightline_traversal_us > 0.0);
         assert!(report.dense_traversal_us.is_finite() && report.dense_traversal_us > 0.0);
         assert!(report.column_density_rel_diff.is_finite() && report.column_density_rel_diff >= 0.0);
+    }
+
+    #[test]
+    fn test_scatter_brick_and_midplane_exact_equivalence_to_gather() {
+        let snap = build_off_center_cloud_snapshot();
+        for field in [VolumeField::NH, VolumeField::T, VolumeField::Vz] {
+            let cfg = AdaptiveSvoConfig {
+                field,
+                refinement_mode: RefinementMode::SimulationDriven,
+                max_depth: 3,
+                brick_size: 8,
+                ..Default::default()
+            };
+            let svo = AdaptiveSvo::build(&snap, cfg.clone());
+            let svo2 = AdaptiveSvo::build(&snap, cfg);
+
+            // Deterministic parallel octree build invariants
+            assert_eq!(svo.nodes.len(), svo2.nodes.len());
+            for (idx, (a, b)) in svo.nodes.iter().zip(svo2.nodes.iter()).enumerate() {
+                assert_eq!(a.id as usize, idx);
+                assert_eq!(a.id, b.id);
+                assert_eq!(a.parent_id, b.parent_id);
+                assert_eq!(a.children, b.children);
+                assert_eq!(a.morton_key, b.morton_key);
+                assert_eq!(a.overlap_cells, b.overlap_cells);
+                for &cid in a.children.iter().flatten() {
+                    assert_eq!(svo.nodes[cid as usize].parent_id, Some(a.id));
+                }
+            }
+
+            // Brick scatter vs reference point-gather equivalence
+            let sample_leaves: Vec<&SvoNode> = svo
+                .nodes
+                .iter()
+                .filter(|n| n.is_leaf && !n.empty)
+                .take(6)
+                .collect();
+            assert!(!sample_leaves.is_empty());
+            for node in sample_leaves {
+                let brick = svo.pack_ghost_apron_brick(node.id).unwrap();
+                let b = svo.config.normalized_brick_size();
+                let p = b + 2;
+                let dx = (2.0 * node.half_size_kpc) / (b as f64);
+                let min_x = node.center_kpc[0] - node.half_size_kpc;
+                let min_y = node.center_kpc[1] - node.half_size_kpc;
+                let min_z = node.center_kpc[2] - node.half_size_kpc;
+
+                for pz in 0..p {
+                    let wz = min_z + (pz as f64 - 0.5) * dx;
+                    for py in 0..p {
+                        let wy = min_y + (py as f64 - 0.5) * dx;
+                        for px in 0..p {
+                            let wx = min_x + (px as f64 - 0.5) * dx;
+                            let expected =
+                                svo.evaluate_continuous_point([wx, wy, wz], &node.overlap_cells);
+                            let actual = brick.values[pz * p * p + py * p + px];
+                            if expected.is_nan() {
+                                assert!(
+                                    actual.is_nan(),
+                                    "{field:?}: expected NaN at ({px},{py},{pz}), got {actual}"
+                                );
+                            } else {
+                                assert!(
+                                    (actual - expected).abs() <= 1e-6 * expected.abs().max(1.0),
+                                    "{field:?}: brick mismatch at ({px},{py},{pz}): {actual} vs {expected}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Midplane 2D scatter vs reference per-pixel 3D gather equivalence
+            let res = 40usize;
+            let hw = svo.domain_half_size_kpc;
+            let c = svo.domain_center_kpc;
+            let span = 2.0 * hw;
+            for ax in ["x", "y", "z"] {
+                let slice = svo.render_midplane_slice(ax, res);
+                let mut ref_raw = vec![f32::NAN; res * res];
+                for row in 0..res {
+                    let v_world = -hw + ((row as f64 + 0.5) / res as f64) * span;
+                    for col in 0..res {
+                        let u_world = -hw + ((col as f64 + 0.5) / res as f64) * span;
+                        let pos = match ax {
+                            "x" => [c[0], c[1] + u_world, c[2] + v_world],
+                            "y" => [c[0] + u_world, c[1], c[2] + v_world],
+                            _ => [c[0] + u_world, c[1] + v_world, c[2]],
+                        };
+                        if let Some(leaf) = svo.find_leaf_at(pos) {
+                            if !leaf.empty {
+                                ref_raw[row * res + col] =
+                                    svo.evaluate_continuous_point(pos, &leaf.overlap_cells);
+                            }
+                        }
+                    }
+                }
+                let mut min_v = f32::INFINITY;
+                let mut max_v = f32::NEG_INFINITY;
+                for &v in &ref_raw {
+                    if v.is_finite() {
+                        min_v = min_v.min(v);
+                        max_v = max_v.max(v);
+                    }
+                }
+                if !min_v.is_finite() {
+                    min_v = -6.0;
+                    max_v = 0.0;
+                }
+                if (max_v - min_v).abs() < 1e-4 {
+                    max_v = min_v + 1.0;
+                }
+                let sentinel = min_v - 0.5;
+                assert!((slice.min_val - min_v).abs() <= 1e-5 * min_v.abs().max(1.0));
+                assert!((slice.max_val - max_v).abs() <= 1e-5 * max_v.abs().max(1.0));
+                for (i, (&actual, &r)) in slice.values.iter().zip(ref_raw.iter()).enumerate() {
+                    let expected = if r.is_finite() { r } else { sentinel };
+                    assert!(
+                        (actual - expected).abs() <= 1e-5 * expected.abs().max(1.0),
+                        "{field:?} axis={ax} pix={i}: actual={actual} vs expected={expected}"
+                    );
+                }
+            }
+        }
     }
 }

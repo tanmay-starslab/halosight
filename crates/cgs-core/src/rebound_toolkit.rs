@@ -1,0 +1,2124 @@
+//! REBOUND Symplectic N-Body Dynamics Studio (`rebound_toolkit`).
+//!
+//! Native Rust dual-engine symplectic N-body integrator modeled on REBOUND
+//! (Rein & Liu 2012, A&A, 537, A128; Rein & Tamayo 2015, MNRAS, 452, 376):
+//! - **WHFast** (second-order Drift-Kick-Drift Wisdom-Holman symplectic mapping
+//!   in Jacobi coordinates with an exact Stumpff universal-variable Kepler solver).
+//! - **Velocity-Verlet (Leapfrog)** (second-order Kick-Drift-Kick Cartesian
+//!   symplectic integrator for arbitrary mass ratios and binary SMBHs).
+//! - Exact energy (`dE/E`) and angular-momentum (`dL/L`) conservation diagnostics.
+//! - Osculating Keplerian orbital elements (`a`, `e`, `i`, `omega`, `Omega`) and
+//!   Kozai-Lidov integral (`sqrt(1 - e^2) cos(i)`).
+//! - Variational MEGNO (`Y(t)`, `<Y(t)>`) chaos indicator (Cincotta & Simo 2000;
+//!   Rein & Tamayo 2016) with Lyapunov timescale estimate.
+//! - Reproducible `run_rebound.py` exporter, BibTeX citations, and a cached,
+//!   bounded-timeout read-only local Python `rebound` bridge probe.
+
+use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Two pi: one orbital period at a = 1 AU around 1 M_sun in G = 1 units.
+const TWO_PI: f64 = 2.0 * PI;
+/// Physical time unit for SMBH binary preset (M_unit = 1e8 M_sun, L_unit = 1 pc) in kyr.
+/// v_unit = sqrt(G * 1e8 M_sun / 1 pc) = 655.8138 km/s -> T_unit = 1 pc / v_unit = 1.49099 kyr.
+const SMBH_TIME_UNIT_KYR: f64 = 1.490_99;
+/// Maximum number of integration steps allowed per request to guarantee bounded latency.
+const MAX_INTEGRATION_STEPS: usize = 20_000;
+/// Cache TTL for the local Python `rebound` bridge probe.
+const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Hard upper bound for subprocess probe execution (<= 3 s).
+const BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
+
+/// Clamp `val` into `[min, max]`, substituting `fallback` if `val` is NaN or infinite.
+#[inline]
+fn finite_clamp(val: f64, min: f64, max: f64, fallback: f64) -> f64 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        fallback.clamp(min, max)
+    }
+}
+
+/// Canonical BibTeX citations for REBOUND, WHFast, and MEGNO.
+pub const REBOUND_BIBTEX: &str = r#"@ARTICLE{Rein2012AA...537A.128R,
+       author = {{Rein}, H. and {Liu}, S.-F.},
+        title = "{REBOUND: an open-source multi-purpose N-body code for collisional dynamics}",
+      journal = {Astronomy \& Astrophysics},
+         year = 2012,
+        month = jan,
+       volume = {537},
+          eid = {A128},
+        pages = {A128},
+          doi = {10.1051/0004-6361/201118085}
+}
+
+@ARTICLE{Rein2015MNRAS.452..376R,
+       author = {{Rein}, Hanno and {Tamayo}, Daniel},
+        title = "{WHFAST: a fast and unbiased implementation of a symplectic Wisdom-Holman integrator for long-term gravitational simulations}",
+      journal = {Monthly Notices of the Royal Astronomical Society},
+         year = 2015,
+        month = sep,
+       volume = {452},
+       number = {1},
+        pages = {376-388},
+          doi = {10.1093/mnras/stv1257}
+}
+
+@ARTICLE{Cincotta2000AAS..147..205C,
+       author = {{Cincotta}, P.~M. and {Sim{\'o}}, C.},
+        title = "{Simple tools to study global dynamics in non-axisymmetric galactic potentials - I}",
+      journal = {Astronomy and Astrophysics Supplement Series},
+         year = 2000,
+        month = dec,
+       volume = {147},
+        pages = {205-228},
+          doi = {10.1051/aas:2000108}
+}"#;
+
+/// Symplectic integration algorithm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReboundIntegrator {
+    /// Wisdom-Holman Drift-Kick-Drift symplectic mapping in Jacobi coordinates (Rein & Tamayo 2015).
+    #[default]
+    Whfast,
+    /// Second-order Kick-Drift-Kick Cartesian Velocity-Verlet (Leapfrog) integrator.
+    VelocityVerlet,
+}
+
+impl ReboundIntegrator {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Whfast => "WHFast (Wisdom-Holman Jacobi DKD)",
+            Self::VelocityVerlet => "Velocity-Verlet (Cartesian Leapfrog KDK)",
+        }
+    }
+
+    pub const fn rebound_name(self) -> &'static str {
+        match self {
+            Self::Whfast => "whfast",
+            Self::VelocityVerlet => "leapfrog",
+        }
+    }
+}
+
+/// Curated astrophysical N-body presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReboundPresetId {
+    /// Resonant multi-planet exoplanet architecture (inner super-Earth + 2 resonant giants).
+    #[default]
+    ExoplanetResonant,
+    /// Hierarchical triple exhibiting von Zeipel-Lidov-Kozai eccentricity-inclination oscillations.
+    KozaiLidovTriple,
+    /// Eccentric binary supermassive black hole surrounded by a circumbinary particle ring.
+    BinarySmbhDisk,
+    /// Outer Solar System giant planets (Jupiter, Saturn, Uranus, Neptune).
+    SolarSystemGiants,
+}
+
+impl ReboundPresetId {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ExoplanetResonant => "Resonant Exoplanet System",
+            Self::KozaiLidovTriple => "Hierarchical Triple (Kozai-Lidov)",
+            Self::BinarySmbhDisk => "Binary SMBH & Circumbinary Disk",
+            Self::SolarSystemGiants => "Outer Solar System Giants",
+        }
+    }
+
+    pub const fn length_unit(self) -> &'static str {
+        match self {
+            Self::BinarySmbhDisk => "pc",
+            _ => "AU",
+        }
+    }
+
+    pub const fn time_unit(self) -> &'static str {
+        match self {
+            Self::BinarySmbhDisk => "kyr",
+            _ => "yr",
+        }
+    }
+
+    pub const fn mass_unit(self) -> &'static str {
+        match self {
+            Self::BinarySmbhDisk => "10^8 M_sun",
+            _ => "M_sun",
+        }
+    }
+
+    /// Physical time units per internal `G = 1` unit.
+    pub const fn physical_time_per_code_unit(self) -> f64 {
+        match self {
+            Self::BinarySmbhDisk => SMBH_TIME_UNIT_KYR,
+            _ => 1.0 / TWO_PI,
+        }
+    }
+}
+
+/// Request payload for `POST /api/toolkits/rebound/run` and [`run_rebound_toolkit`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReboundToolkitRequest {
+    pub preset: ReboundPresetId,
+    pub integrator: ReboundIntegrator,
+    /// Total integration duration in physical time units (`yr` or `kyr`).
+    pub t_end: f64,
+    /// Fixed symplectic timestep in physical time units (`yr` or `kyr`).
+    pub dt: f64,
+    /// Number of diagnostic/trajectory snapshots along `[0, t_end]`.
+    pub n_samples: usize,
+    /// Plummer gravitational softening length in physical length units (`AU` or `pc`).
+    pub softening: f64,
+    /// Mutual inclination [deg] of the outer perturber (relevant for Kozai-Lidov / resonant systems).
+    pub perturber_inclination_deg: f64,
+    /// Eccentricity of the outer perturber or SMBH binary.
+    pub perturber_eccentricity: f64,
+    /// Companion/planet mass scale multiplier (explore stability vs chaos).
+    pub mass_ratio_scale: f64,
+    /// Whether to integrate the variational tangent vector for MEGNO chaos diagnostics.
+    pub enable_megno: bool,
+}
+
+impl Default for ReboundToolkitRequest {
+    fn default() -> Self {
+        Self {
+            preset: ReboundPresetId::ExoplanetResonant,
+            integrator: ReboundIntegrator::Whfast,
+            t_end: 40.0,
+            dt: 0.01,
+            n_samples: 180,
+            softening: 0.0,
+            perturber_inclination_deg: 2.5,
+            perturber_eccentricity: 0.05,
+            mass_ratio_scale: 1.0,
+            enable_megno: true,
+        }
+    }
+}
+
+/// Preset metadata returned to the GUI for one-click loading.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReboundPresetInfo {
+    pub id: ReboundPresetId,
+    pub name: String,
+    pub regime: String,
+    pub params: ReboundToolkitRequest,
+}
+
+/// Return all curated presets with physically validated default parameters.
+pub fn rebound_presets() -> Vec<ReboundPresetInfo> {
+    vec![
+        ReboundPresetInfo {
+            id: ReboundPresetId::ExoplanetResonant,
+            name: "Resonant Exoplanets (1:2:4)".to_string(),
+            regime: "Exoplanet Dynamics".to_string(),
+            params: ReboundToolkitRequest {
+                preset: ReboundPresetId::ExoplanetResonant,
+                integrator: ReboundIntegrator::Whfast,
+                t_end: 40.0,
+                dt: 0.01,
+                n_samples: 180,
+                softening: 0.0,
+                perturber_inclination_deg: 2.5,
+                perturber_eccentricity: 0.05,
+                mass_ratio_scale: 1.0,
+                enable_megno: true,
+            },
+        },
+        ReboundPresetInfo {
+            id: ReboundPresetId::KozaiLidovTriple,
+            name: "Kozai-Lidov Triple (i = 72 deg)".to_string(),
+            regime: "Secular Triple".to_string(),
+            params: ReboundToolkitRequest {
+                preset: ReboundPresetId::KozaiLidovTriple,
+                integrator: ReboundIntegrator::Whfast,
+                t_end: 250.0,
+                dt: 0.025,
+                n_samples: 220,
+                softening: 0.0,
+                perturber_inclination_deg: 72.0,
+                perturber_eccentricity: 0.20,
+                mass_ratio_scale: 1.0,
+                enable_megno: true,
+            },
+        },
+        ReboundPresetInfo {
+            id: ReboundPresetId::BinarySmbhDisk,
+            name: "Binary SMBH & Circumbinary Disk".to_string(),
+            regime: "Galactic Nuclei".to_string(),
+            params: ReboundToolkitRequest {
+                preset: ReboundPresetId::BinarySmbhDisk,
+                integrator: ReboundIntegrator::VelocityVerlet,
+                t_end: 180.0,
+                dt: 0.05,
+                n_samples: 200,
+                softening: 0.01,
+                perturber_inclination_deg: 8.0,
+                perturber_eccentricity: 0.25,
+                mass_ratio_scale: 1.0,
+                enable_megno: true,
+            },
+        },
+        ReboundPresetInfo {
+            id: ReboundPresetId::SolarSystemGiants,
+            name: "Outer Solar System Giants".to_string(),
+            regime: "Planetary Secular".to_string(),
+            params: ReboundToolkitRequest {
+                preset: ReboundPresetId::SolarSystemGiants,
+                integrator: ReboundIntegrator::Whfast,
+                t_end: 200.0,
+                dt: 0.05,
+                n_samples: 200,
+                softening: 0.0,
+                perturber_inclination_deg: 1.77,
+                perturber_eccentricity: 0.056,
+                mass_ratio_scale: 1.0,
+                enable_megno: true,
+            },
+        },
+    ]
+}
+
+/// Local external Python `rebound` engine bridge availability status.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReboundExternalBridgeStatus {
+    pub available: bool,
+    pub python_path: Option<String>,
+    pub rebound_version: Option<String>,
+    pub engine_mode: String,
+    pub install_hint: String,
+}
+
+/// Probe whether the user's local environment has the Python `rebound` package installed.
+///
+/// Read-only, zero user-controlled shell interpolation, bounded timeout (`<= 2.5 s`),
+/// and cached for 60 seconds via `OnceLock<Mutex<...>>`.
+pub fn detect_local_rebound_bridge() -> ReboundExternalBridgeStatus {
+    static CACHE: OnceLock<Mutex<Option<(Instant, ReboundExternalBridgeStatus)>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+
+    if let Ok(guard) = lock.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < BRIDGE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let status = probe_local_rebound_uncached();
+
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((Instant::now(), status.clone()));
+    }
+    status
+}
+
+fn probe_local_rebound_uncached() -> ReboundExternalBridgeStatus {
+    // Fixed allowlist of Python interpreter names — no shell, no user input.
+    const CANDIDATES: [&str; 2] = ["python3", "python"];
+    probe_candidates_with_deadline(&CANDIDATES, BRIDGE_PROBE_TIMEOUT)
+}
+
+fn probe_candidates_with_deadline(
+    candidates: &[&str],
+    total_timeout: Duration,
+) -> ReboundExternalBridgeStatus {
+    let deadline = Instant::now() + total_timeout;
+
+    for &bin in candidates {
+        if Instant::now() >= deadline {
+            break;
+        }
+
+        let child_res = Command::new(bin)
+            .args([
+                "-c",
+                "import rebound; print(getattr(rebound, '__version__', 'installed'))",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+
+        let mut child = match child_res {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+
+        let exited = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(remaining.min(Duration::from_millis(25)));
+                }
+                Err(_) => break None,
+            }
+        };
+
+        if let Some(status) = exited {
+            if status.success() {
+                let mut version = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    use std::io::Read;
+                    let mut buf = [0u8; 128];
+                    if let Ok(n) = out.read(&mut buf) {
+                        version = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+                    }
+                }
+                let ver_clean = if version.is_empty() {
+                    "installed".to_string()
+                } else {
+                    version
+                };
+                return ReboundExternalBridgeStatus {
+                    available: true,
+                    python_path: Some(bin.to_string()),
+                    rebound_version: Some(ver_clean.clone()),
+                    engine_mode: format!("Native Rust + Local REBOUND {ver_clean}"),
+                    install_hint: "Local Python rebound package detected; export run_rebound.py for full C99 WHFast/IAS15 runs.".to_string(),
+                };
+            }
+        }
+    }
+
+    ReboundExternalBridgeStatus {
+        available: false,
+        python_path: None,
+        rebound_version: None,
+        engine_mode: "Native Rust Engine".to_string(),
+        install_hint: "Install REBOUND locally via `pip install rebound` to run exported run_rebound.py scripts.".to_string(),
+    }
+}
+
+/// 3D vector helper for clean N-body algebra.
+#[derive(Debug, Clone, Copy, Default)]
+struct Vec3 {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+impl Vec3 {
+    #[inline]
+    const fn new(x: f64, y: f64, z: f64) -> Self {
+        Self { x, y, z }
+    }
+
+    #[inline]
+    fn add(self, o: Self) -> Self {
+        Self::new(self.x + o.x, self.y + o.y, self.z + o.z)
+    }
+
+    #[inline]
+    fn sub(self, o: Self) -> Self {
+        Self::new(self.x - o.x, self.y - o.y, self.z - o.z)
+    }
+
+    #[inline]
+    fn scale(self, s: f64) -> Self {
+        Self::new(self.x * s, self.y * s, self.z * s)
+    }
+
+    #[inline]
+    fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+
+    #[inline]
+    fn dot(self, o: Self) -> f64 {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
+
+    #[inline]
+    fn cross(self, o: Self) -> Self {
+        Self::new(
+            self.y * o.z - self.z * o.y,
+            self.z * o.x - self.x * o.z,
+            self.x * o.y - self.y * o.x,
+        )
+    }
+
+    #[inline]
+    fn norm2(self) -> f64 {
+        self.dot(self)
+    }
+
+    #[inline]
+    fn norm(self) -> f64 {
+        self.norm2().sqrt()
+    }
+}
+
+/// Internal particle state.
+#[derive(Debug, Clone)]
+struct Body {
+    name: String,
+    color: String,
+    mass: f64,
+    pos: Vec3,
+    vel: Vec3,
+}
+
+/// Osculating Keplerian orbital elements at one snapshot.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct OrbitalElements {
+    /// Semi-major axis `a` in physical length units.
+    pub a: f64,
+    /// Eccentricity `e` (dimensionless, >= 0).
+    pub e: f64,
+    /// Inclination `i` [deg] in `[0, 180]`.
+    pub inc_deg: f64,
+    /// Argument of pericenter `omega` [deg] in `[0, 360)`.
+    pub omega_deg: f64,
+    /// Longitude of ascending node `Omega` [deg] in `[0, 360)`.
+    pub big_omega_deg: f64,
+    /// Kozai-Lidov parameter `sqrt(1 - e^2) * cos(i)` (clamped for hyperbolic orbits).
+    pub kozai_integral: f64,
+}
+
+/// Per-body sampled trajectory and orbital element history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BodyTrajectory {
+    pub name: String,
+    pub color: String,
+    pub mass: f64,
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
+    pub z: Vec<f64>,
+    /// Final osculating Keplerian elements (None for primary body index 0).
+    pub final_elements: Option<OrbitalElements>,
+    /// Time series of semi-major axis `a(t)` (empty for primary body).
+    pub a_series: Vec<f64>,
+    /// Time series of eccentricity `e(t)` (empty for primary body).
+    pub e_series: Vec<f64>,
+    /// Time series of inclination `i(t)` [deg] (empty for primary body).
+    pub inc_deg_series: Vec<f64>,
+    /// Time series of argument of pericenter `omega(t)` [deg] (empty for primary body).
+    pub omega_deg_series: Vec<f64>,
+    /// Time series of longitude of ascending node `Omega(t)` [deg] (empty for primary body).
+    pub big_omega_deg_series: Vec<f64>,
+}
+
+/// Summary conservation and chaos diagnostics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReboundDiagnostics {
+    pub total_steps: usize,
+    pub effective_dt: f64,
+    pub energy_initial: f64,
+    pub energy_final: f64,
+    pub max_rel_energy_error: f64,
+    pub rms_rel_energy_error: f64,
+    pub angmom_initial: f64,
+    pub angmom_final: f64,
+    pub max_rel_angmom_error: f64,
+    pub megno_final: f64,
+    pub megno_mean_final: f64,
+    pub chaos_regime: String,
+    pub lyapunov_time: Option<f64>,
+    pub tracked_body_name: String,
+    pub kozai_e_min: f64,
+    pub kozai_e_max: f64,
+    pub kozai_inc_min_deg: f64,
+    pub kozai_inc_max_deg: f64,
+}
+
+/// Complete response returned by [`run_rebound_toolkit`] and `POST /api/toolkits/rebound/run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReboundToolkitResponse {
+    pub preset: ReboundPresetId,
+    pub preset_label: String,
+    pub integrator: ReboundIntegrator,
+    pub integrator_label: String,
+    pub length_unit: String,
+    pub time_unit: String,
+    pub mass_unit: String,
+    pub t_end: f64,
+    pub dt: f64,
+    pub times: Vec<f64>,
+    pub rel_energy_error: Vec<f64>,
+    pub rel_angmom_error: Vec<f64>,
+    pub megno_series: Vec<f64>,
+    pub megno_mean_series: Vec<f64>,
+    pub bodies: Vec<BodyTrajectory>,
+    pub diagnostics: ReboundDiagnostics,
+    pub run_rebound_py: String,
+    pub bibtex: String,
+    pub presets: Vec<ReboundPresetInfo>,
+    pub external_bridge: ReboundExternalBridgeStatus,
+    pub elapsed_ms: f64,
+}
+
+/// Convert Keplerian elements `(a, e, inc, omega, big_omega, true_anom)` around gravitational
+/// parameter `mu = G * M_central` to Cartesian `(pos, vel)`.
+fn kepler_to_cartesian(
+    mu: f64,
+    a: f64,
+    e: f64,
+    inc_rad: f64,
+    omega_rad: f64,
+    big_omega_rad: f64,
+    true_anom_rad: f64,
+) -> (Vec3, Vec3) {
+    let e_c = e.clamp(0.0, 0.99);
+    let a_c = a.max(1.0e-6);
+    let mu_c = mu.max(1.0e-12);
+    let p = a_c * (1.0 - e_c * e_c);
+    let r = p / (1.0 + e_c * true_anom_rad.cos());
+
+    // Position and velocity in perifocal frame
+    let cos_f = true_anom_rad.cos();
+    let sin_f = true_anom_rad.sin();
+    let x_p = r * cos_f;
+    let y_p = r * sin_f;
+    let fac = (mu_c / p).sqrt();
+    let vx_p = -fac * sin_f;
+    let vy_p = fac * (e_c + cos_f);
+
+    // 3-1-3 Euler rotation (Omega, inc, omega)
+    let (so, co) = big_omega_rad.sin_cos();
+    let (si, ci) = inc_rad.sin_cos();
+    let (sw, cw) = omega_rad.sin_cos();
+
+    let p11 = co * cw - so * sw * ci;
+    let p12 = -co * sw - so * cw * ci;
+    let p21 = so * cw + co * sw * ci;
+    let p22 = -so * sw + co * cw * ci;
+    let p31 = sw * si;
+    let p32 = cw * si;
+
+    let pos = Vec3::new(
+        p11 * x_p + p12 * y_p,
+        p21 * x_p + p22 * y_p,
+        p31 * x_p + p32 * y_p,
+    );
+    let vel = Vec3::new(
+        p11 * vx_p + p12 * vy_p,
+        p21 * vx_p + p22 * vy_p,
+        p31 * vx_p + p32 * vy_p,
+    );
+    (pos, vel)
+}
+
+/// Convert relative Cartesian `(r, v)` around central gravitational parameter `mu`
+/// into osculating Keplerian elements with NaN/Inf-free handling of circular and planar orbits.
+fn cartesian_to_kepler(r: Vec3, v: Vec3, mu: f64) -> OrbitalElements {
+    let r_mag = r.norm().max(1.0e-12);
+    let v2 = v.norm2();
+    let mu_c = mu.max(1.0e-12);
+
+    // Specific angular momentum h = r x v
+    let h = r.cross(v);
+    let h_mag = h.norm();
+
+    // Specific orbital energy -> semi-major axis a
+    let eps = 0.5 * v2 - mu_c / r_mag;
+    let a = if eps.abs() > 1.0e-12 {
+        (-mu_c / (2.0 * eps)).clamp(-1.0e6, 1.0e6)
+    } else {
+        1.0e6
+    };
+
+    // Eccentricity vector e_vec = (v x h) / mu - r / |r|
+    let e_vec = v.cross(h).scale(1.0 / mu_c).sub(r.scale(1.0 / r_mag));
+    let e = e_vec.norm().clamp(0.0, 100.0);
+
+    // Inclination i = acos(h_z / |h|)
+    let inc_rad = if h_mag > 1.0e-14 {
+        (h.z / h_mag).clamp(-1.0, 1.0).acos()
+    } else {
+        0.0
+    };
+
+    // Node vector n = k x h = (-h_y, h_x, 0)
+    let n = Vec3::new(-h.y, h.x, 0.0);
+    let n_mag = n.norm();
+
+    // Longitude of ascending node Omega
+    let mut big_omega_rad = if n_mag > 1.0e-12 {
+        let mut om = (n.x / n_mag).clamp(-1.0, 1.0).acos();
+        if n.y < 0.0 {
+            om = TWO_PI - om;
+        }
+        om
+    } else {
+        0.0
+    };
+
+    // Argument of pericenter omega
+    let mut omega_rad = if n_mag > 1.0e-12 && e > 1.0e-10 {
+        let mut w = (n.dot(e_vec) / (n_mag * e)).clamp(-1.0, 1.0).acos();
+        if e_vec.z < 0.0 {
+            w = TWO_PI - w;
+        }
+        w
+    } else if e > 1.0e-10 {
+        let mut w = e_vec.y.atan2(e_vec.x);
+        if w < 0.0 {
+            w += TWO_PI;
+        }
+        w
+    } else {
+        0.0
+    };
+
+    if !big_omega_rad.is_finite() {
+        big_omega_rad = 0.0;
+    }
+    if !omega_rad.is_finite() {
+        omega_rad = 0.0;
+    }
+
+    let kozai_integral = (1.0 - e * e).max(0.0).sqrt() * inc_rad.cos();
+
+    OrbitalElements {
+        a,
+        e,
+        inc_deg: inc_rad.to_degrees(),
+        omega_deg: omega_rad.to_degrees().rem_euclid(360.0),
+        big_omega_deg: big_omega_rad.to_degrees().rem_euclid(360.0),
+        kozai_integral,
+    }
+}
+
+/// Stumpff functions `c2(z)` and `c3(z)` for the universal-variable Kepler solver.
+#[inline]
+fn stumpff_c2_c3(z: f64) -> (f64, f64) {
+    if z > 1.0e-6 {
+        let s = z.sqrt();
+        let c2 = (1.0 - s.cos()) / z;
+        let c3 = (s - s.sin()) / (z * s);
+        (c2, c3)
+    } else if z < -1.0e-6 {
+        let s = (-z).sqrt().min(700.0);
+        let neg_z = s * s;
+        let c2 = (s.cosh() - 1.0) / neg_z;
+        let c3 = (s.sinh() - s) / (neg_z * s);
+        (c2, c3)
+    } else {
+        // Taylor series around z = 0
+        let c2 = 0.5 - z / 24.0 + (z * z) / 720.0;
+        let c3 = 1.0 / 6.0 - z / 120.0 + (z * z) / 5040.0;
+        (c2, c3)
+    }
+}
+
+/// Exact universal-variable Kepler drift of `(r, v)` over timestep `dt` around `mu`.
+/// Used as the Drift operator in WHFast (Rein & Tamayo 2015).
+fn kepler_drift(r0: Vec3, v0: Vec3, mu: f64, dt: f64) -> (Vec3, Vec3) {
+    let r0_mag = r0.norm();
+    if r0_mag < 1.0e-12 || mu < 1.0e-14 || dt.abs() < 1.0e-15 {
+        return (r0.add(v0.scale(dt)), v0);
+    }
+
+    let v0_sq = v0.norm2();
+    let alpha = 2.0 / r0_mag - v0_sq / mu; // 1 / a
+    let vr0 = r0.dot(v0) / mu.sqrt();
+    let sqrt_mu = mu.sqrt();
+
+    // Initial guess for universal anomaly chi
+    let mut chi = if alpha > 1.0e-8 {
+        sqrt_mu * dt * alpha
+    } else if alpha < -1.0e-8 {
+        let a = 1.0 / alpha;
+        dt.signum()
+            * (-a).sqrt()
+            * ((-2.0 * mu * alpha * dt)
+                / (r0.dot(v0) + dt.signum() * (-mu * a).sqrt() * (1.0 - r0_mag * alpha)))
+                .abs()
+                .max(1.0e-6)
+                .ln()
+    } else {
+        sqrt_mu * dt / r0_mag
+    };
+
+    if !chi.is_finite() {
+        chi = sqrt_mu * dt / r0_mag;
+    }
+
+    // Bounded Newton-Raphson iteration on universal Kepler equation
+    for _ in 0..40 {
+        let z = alpha * chi * chi;
+        let (c2, c3) = stumpff_c2_c3(z);
+        let r_val = chi * chi * c2 + vr0 * chi * (1.0 - z * c3) + r0_mag * (1.0 - z * c2);
+        let f_val = vr0 * chi * chi * c2
+            + (1.0 - r0_mag * alpha) * chi * chi * chi * c3
+            + r0_mag * chi
+            - sqrt_mu * dt;
+        let df_val = r_val.max(1.0e-12);
+        let dchi = f_val / df_val;
+        if !dchi.is_finite() {
+            break;
+        }
+        chi -= dchi.clamp(-2.0, 2.0);
+        if dchi.abs() < 1.0e-13 {
+            break;
+        }
+    }
+
+    let z = alpha * chi * chi;
+    let (c2, c3) = stumpff_c2_c3(z);
+    let f = 1.0 - (chi * chi / r0_mag) * c2;
+    let g = dt - (chi * chi * chi / sqrt_mu) * c3;
+
+    let r1 = r0.scale(f).add(v0.scale(g));
+    let r1_mag = r1.norm().max(1.0e-12);
+    let f_dot = (sqrt_mu / (r1_mag * r0_mag)) * chi * (z * c3 - 1.0);
+    let g_dot = 1.0 - (chi * chi / r1_mag) * c2;
+    let v1 = r0.scale(f_dot).add(v0.scale(g_dot));
+
+    if r1.is_finite() && v1.is_finite() {
+        (r1, v1)
+    } else {
+        (r0.add(v0.scale(dt)), v0)
+    }
+}
+
+/// Compact tuple specification for Keplerian preset body initialization.
+type OrbitBodySpec = (&'static str, &'static str, f64, f64, f64, f64, f64, f64, f64);
+
+/// Build the initial barycentric N-body configuration for a preset.
+fn build_preset_bodies(req: &ReboundToolkitRequest) -> Vec<Body> {
+    let inc_pert = finite_clamp(req.perturber_inclination_deg, 0.0, 175.0, 2.5).to_radians();
+    let ecc_pert = finite_clamp(req.perturber_eccentricity, 0.0, 0.85, 0.05);
+    let m_scale = finite_clamp(req.mass_ratio_scale, 0.1, 10.0, 1.0);
+
+    let mut bodies = match req.preset {
+        ReboundPresetId::ExoplanetResonant => {
+            let m_star = 1.0;
+            let specs: [OrbitBodySpec; 3] = [
+                (
+                    "Planet b (Inner)",
+                    "#38bdf8",
+                    3.0e-5 * m_scale,
+                    0.629_960_5,
+                    0.02,
+                    0.4_f64.to_radians(),
+                    0.2,
+                    0.0,
+                    0.1,
+                ),
+                (
+                    "Planet c (2:1 MMR)",
+                    "#f59e0b",
+                    9.5e-4 * m_scale,
+                    1.00,
+                    0.04,
+                    1.2_f64.to_radians(),
+                    1.1,
+                    0.8,
+                    1.8,
+                ),
+                (
+                    "Planet d (4:1 Outer)",
+                    "#a78bfa",
+                    3.5e-4 * m_scale,
+                    1.587_401_1,
+                    ecc_pert,
+                    inc_pert,
+                    2.4,
+                    1.6,
+                    3.5,
+                ),
+            ];
+            let mut list = vec![Body {
+                name: "Host Star".to_string(),
+                color: "#fde047".to_string(),
+                mass: m_star,
+                pos: Vec3::default(),
+                vel: Vec3::default(),
+            }];
+            let mut m_enc = m_star;
+            for (name, color, m, a, e, inc, w, om, f) in specs {
+                let (pos, vel) = kepler_to_cartesian(m_enc + m, a, e, inc, w, om, f);
+                m_enc += m;
+                list.push(Body {
+                    name: name.to_string(),
+                    color: color.to_string(),
+                    mass: m,
+                    pos,
+                    vel,
+                });
+            }
+            list
+        }
+        ReboundPresetId::KozaiLidovTriple => {
+            let m0 = 1.0;
+            let m1 = 1.0e-3 * m_scale;
+            let m2 = 0.5 * m_scale.clamp(0.2, 4.0);
+            let (r1, v1) = kepler_to_cartesian(m0 + m1, 1.0, 0.05, 0.0, 0.3, 0.0, 0.4);
+            let (r2, v2) = kepler_to_cartesian(m0 + m1 + m2, 5.5, ecc_pert, inc_pert, 0.8, 0.0, 1.2);
+            vec![
+                Body {
+                    name: "Primary Star".to_string(),
+                    color: "#fde047".to_string(),
+                    mass: m0,
+                    pos: Vec3::default(),
+                    vel: Vec3::default(),
+                },
+                Body {
+                    name: "Inner Planet".to_string(),
+                    color: "#38bdf8".to_string(),
+                    mass: m1,
+                    pos: r1,
+                    vel: v1,
+                },
+                Body {
+                    name: "Outer Companion".to_string(),
+                    color: "#f97316".to_string(),
+                    mass: m2,
+                    pos: r2,
+                    vel: v2,
+                },
+            ]
+        }
+        ReboundPresetId::BinarySmbhDisk => {
+            let m1 = 0.6;
+            let m2 = (0.4 * m_scale).clamp(0.05, 1.0);
+            let m_tot = m1 + m2;
+            let a_bin = 1.0;
+            let (r_rel, v_rel) = kepler_to_cartesian(m_tot, a_bin, ecc_pert, 0.0, 0.0, 0.0, 0.0);
+            let mut list = vec![
+                Body {
+                    name: "SMBH Primary".to_string(),
+                    color: "#f43f5e".to_string(),
+                    mass: m1,
+                    pos: r_rel.scale(-m2 / m_tot),
+                    vel: v_rel.scale(-m2 / m_tot),
+                },
+                Body {
+                    name: "SMBH Secondary".to_string(),
+                    color: "#fb923c".to_string(),
+                    mass: m2,
+                    pos: r_rel.scale(m1 / m_tot),
+                    vel: v_rel.scale(m1 / m_tot),
+                },
+            ];
+            let ring_specs: [(&str, &str, f64, f64, f64); 3] = [
+                ("Disk Ring 2.8 pc", "#38bdf8", 2.8, 0.03, 0.5),
+                ("Disk Ring 3.8 pc", "#34d399", 3.8, 0.02, 2.3),
+                ("Disk Ring 5.0 pc", "#a78bfa", 5.0, 0.02, 4.1),
+            ];
+            for (name, color, a_ring, e_ring, phase) in ring_specs {
+                let (pos, vel) =
+                    kepler_to_cartesian(m_tot, a_ring, e_ring, inc_pert, 0.4, 0.2, phase);
+                list.push(Body {
+                    name: name.to_string(),
+                    color: color.to_string(),
+                    mass: 1.0e-6,
+                    pos,
+                    vel,
+                });
+            }
+            list
+        }
+        ReboundPresetId::SolarSystemGiants => {
+            let m_sun = 1.0;
+            let giants: [OrbitBodySpec; 4] = [
+                (
+                    "Jupiter",
+                    "#f59e0b",
+                    9.54588e-4 * m_scale,
+                    5.2044,
+                    0.0489,
+                    1.303_f64.to_radians(),
+                    273.87_f64.to_radians(),
+                    100.46_f64.to_radians(),
+                    0.35,
+                ),
+                (
+                    "Saturn",
+                    "#eab308",
+                    2.85886e-4 * m_scale,
+                    9.5826,
+                    ecc_pert,
+                    2.485_f64.to_radians(),
+                    339.39_f64.to_radians(),
+                    113.66_f64.to_radians(),
+                    1.60,
+                ),
+                (
+                    "Uranus",
+                    "#38bdf8",
+                    4.36624e-5 * m_scale,
+                    19.191,
+                    0.0472,
+                    0.773_f64.to_radians(),
+                    96.99_f64.to_radians(),
+                    74.00_f64.to_radians(),
+                    3.10,
+                ),
+                (
+                    "Neptune",
+                    "#6366f1",
+                    5.15139e-5 * m_scale,
+                    30.07,
+                    0.0086,
+                    inc_pert,
+                    276.34_f64.to_radians(),
+                    131.78_f64.to_radians(),
+                    4.90,
+                ),
+            ];
+            let mut list = vec![Body {
+                name: "Sun".to_string(),
+                color: "#fde047".to_string(),
+                mass: m_sun,
+                pos: Vec3::default(),
+                vel: Vec3::default(),
+            }];
+            let mut m_enc = m_sun;
+            for (name, color, m, a, e, inc, w, om, f) in giants {
+                let (pos, vel) = kepler_to_cartesian(m_enc + m, a, e, inc, w, om, f);
+                m_enc += m;
+                list.push(Body {
+                    name: name.to_string(),
+                    color: color.to_string(),
+                    mass: m,
+                    pos,
+                    vel,
+                });
+            }
+            list
+        }
+    };
+
+    // Shift to exact center-of-mass frame so linear momentum P = 0
+    let mut m_tot = 0.0;
+    let mut com_r = Vec3::default();
+    let mut com_v = Vec3::default();
+    for b in &bodies {
+        m_tot += b.mass;
+        com_r = com_r.add(b.pos.scale(b.mass));
+        com_v = com_v.add(b.vel.scale(b.mass));
+    }
+    if m_tot > 0.0 {
+        com_r = com_r.scale(1.0 / m_tot);
+        com_v = com_v.scale(1.0 / m_tot);
+        for b in &mut bodies {
+            b.pos = b.pos.sub(com_r);
+            b.vel = b.vel.sub(com_v);
+        }
+    }
+    bodies
+}
+
+/// Compute pairwise gravitational accelerations (G = 1, optional Plummer softening `eps2`).
+fn compute_accelerations(pos: &[Vec3], masses: &[f64], eps2: f64, acc: &mut [Vec3]) {
+    let n = pos.len();
+    for a in acc.iter_mut() {
+        *a = Vec3::default();
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let d = pos[j].sub(pos[i]);
+            let r2 = d.norm2() + eps2;
+            let inv_r3 = 1.0 / (r2 * r2.sqrt());
+            let f_ij = d.scale(inv_r3);
+            acc[i] = acc[i].add(f_ij.scale(masses[j]));
+            acc[j] = acc[j].sub(f_ij.scale(masses[i]));
+        }
+    }
+}
+
+/// Compute variational (linearized) gravitational accelerations for MEGNO tangent state `(dr, dv)`.
+fn compute_variational_accelerations(
+    pos: &[Vec3],
+    masses: &[f64],
+    eps2: f64,
+    dr: &[Vec3],
+    dacc: &mut [Vec3],
+) {
+    let n = pos.len();
+    for a in dacc.iter_mut() {
+        *a = Vec3::default();
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let r_ij = pos[j].sub(pos[i]);
+            let dr_ij = dr[j].sub(dr[i]);
+            let r2 = r_ij.norm2() + eps2;
+            let r = r2.sqrt();
+            let inv_r3 = 1.0 / (r2 * r);
+            let inv_r5 = inv_r3 / r2;
+            let r_dot_dr = r_ij.dot(dr_ij);
+            // d/dt (dv_i) += m_j * (dr_ij / r^3 - 3 (r_ij . dr_ij) r_ij / r^5)
+            let term = dr_ij
+                .scale(inv_r3)
+                .sub(r_ij.scale(3.0 * r_dot_dr * inv_r5));
+            dacc[i] = dacc[i].add(term.scale(masses[j]));
+            dacc[j] = dacc[j].sub(term.scale(masses[i]));
+        }
+    }
+}
+
+/// Total gravitational + kinetic energy (G = 1).
+fn total_energy(pos: &[Vec3], vel: &[Vec3], masses: &[f64], eps2: f64) -> f64 {
+    let n = pos.len();
+    let mut ke = 0.0;
+    let mut pe = 0.0;
+    for i in 0..n {
+        ke += 0.5 * masses[i] * vel[i].norm2();
+        for j in (i + 1)..n {
+            let r = (pos[j].sub(pos[i]).norm2() + eps2).sqrt();
+            pe -= masses[i] * masses[j] / r;
+        }
+    }
+    ke + pe
+}
+
+/// Total angular momentum vector `L = sum m_i (r_i x v_i)`.
+fn total_angular_momentum(pos: &[Vec3], vel: &[Vec3], masses: &[f64]) -> Vec3 {
+    let mut l = Vec3::default();
+    for i in 0..pos.len() {
+        l = l.add(pos[i].cross(vel[i]).scale(masses[i]));
+    }
+    l
+}
+
+/// Convert Cartesian `(pos, vel)` to Jacobi `(jac_r, jac_v)` and interior cumulative masses `eta`.
+fn cartesian_to_jacobi(
+    pos: &[Vec3],
+    vel: &[Vec3],
+    masses: &[f64],
+    jac_r: &mut [Vec3],
+    jac_v: &mut [Vec3],
+    eta: &mut [f64],
+) {
+    let n = pos.len();
+    let mut m_sum = masses[0];
+    let mut cm_r = pos[0].scale(masses[0]);
+    let mut cm_v = vel[0].scale(masses[0]);
+    eta[0] = m_sum;
+
+    for i in 1..n {
+        let inv_m = 1.0 / m_sum;
+        jac_r[i] = pos[i].sub(cm_r.scale(inv_m));
+        jac_v[i] = vel[i].sub(cm_v.scale(inv_m));
+        m_sum += masses[i];
+        eta[i] = m_sum;
+        cm_r = cm_r.add(pos[i].scale(masses[i]));
+        cm_v = cm_v.add(vel[i].scale(masses[i]));
+    }
+    jac_r[0] = cm_r.scale(1.0 / m_sum);
+    jac_v[0] = cm_v.scale(1.0 / m_sum);
+}
+
+/// Convert Jacobi `(jac_r, jac_v)` back to Cartesian `(pos, vel)`.
+fn jacobi_to_cartesian(
+    jac_r: &[Vec3],
+    jac_v: &[Vec3],
+    masses: &[f64],
+    eta: &[f64],
+    pos: &mut [Vec3],
+    vel: &mut [Vec3],
+) {
+    let n = jac_r.len();
+    let mut cm_r = jac_r[0];
+    let mut cm_v = jac_v[0];
+    for i in (1..n).rev() {
+        let fac = eta[i - 1] / eta[i];
+        pos[i] = cm_r.add(jac_r[i].scale(fac));
+        vel[i] = cm_v.add(jac_v[i].scale(fac));
+        let m_fac = masses[i] / eta[i];
+        cm_r = cm_r.sub(jac_r[i].scale(m_fac));
+        cm_v = cm_v.sub(jac_v[i].scale(m_fac));
+    }
+    pos[0] = cm_r;
+    vel[0] = cm_v;
+}
+
+/// Reusable scratch buffers for WHFast Jacobi stepping.
+struct WhfastScratch {
+    jac_r: Vec<Vec3>,
+    jac_v: Vec<Vec3>,
+    eta: Vec<f64>,
+    acc: Vec<Vec3>,
+}
+
+/// Perform one WHFast (Wisdom-Holman DKD) symplectic step in Jacobi coordinates.
+fn step_whfast(
+    pos: &mut [Vec3],
+    vel: &mut [Vec3],
+    masses: &[f64],
+    eps2: f64,
+    dt: f64,
+    scratch: &mut WhfastScratch,
+) {
+    let n = pos.len();
+    let half_dt = 0.5 * dt;
+
+    // 1. Convert to Jacobi & Drift half step
+    cartesian_to_jacobi(
+        pos,
+        vel,
+        masses,
+        &mut scratch.jac_r,
+        &mut scratch.jac_v,
+        &mut scratch.eta,
+    );
+    scratch.jac_r[0] = scratch.jac_r[0].add(scratch.jac_v[0].scale(half_dt));
+    for i in 1..n {
+        let (r_new, v_new) =
+            kepler_drift(scratch.jac_r[i], scratch.jac_v[i], scratch.eta[i], half_dt);
+        scratch.jac_r[i] = r_new;
+        scratch.jac_v[i] = v_new;
+    }
+
+    // 2. Kick step: full N-body acceleration minus Keplerian Jacobi central term
+    jacobi_to_cartesian(
+        &scratch.jac_r,
+        &scratch.jac_v,
+        masses,
+        &scratch.eta,
+        pos,
+        vel,
+    );
+    compute_accelerations(pos, masses, eps2, &mut scratch.acc);
+
+    // Transform full Cartesian acceleration to Jacobi acceleration and subtract Kepler term
+    let mut m_sum = masses[0];
+    let mut cm_a = scratch.acc[0].scale(masses[0]);
+    for i in 1..n {
+        let a_jac_full = scratch.acc[i].sub(cm_a.scale(1.0 / m_sum));
+        let r_j = scratch.jac_r[i];
+        let r2 = r_j.norm2();
+        let a_kep = if r2 > 1.0e-24 {
+            r_j.scale(-scratch.eta[i] / (r2 * r2.sqrt()))
+        } else {
+            Vec3::default()
+        };
+        let a_int = a_jac_full.sub(a_kep);
+        scratch.jac_v[i] = scratch.jac_v[i].add(a_int.scale(dt));
+
+        m_sum += masses[i];
+        cm_a = cm_a.add(scratch.acc[i].scale(masses[i]));
+    }
+
+    // 3. Drift second half step & transform back to Cartesian
+    scratch.jac_r[0] = scratch.jac_r[0].add(scratch.jac_v[0].scale(half_dt));
+    for i in 1..n {
+        let (r_new, v_new) =
+            kepler_drift(scratch.jac_r[i], scratch.jac_v[i], scratch.eta[i], half_dt);
+        scratch.jac_r[i] = r_new;
+        scratch.jac_v[i] = v_new;
+    }
+    jacobi_to_cartesian(
+        &scratch.jac_r,
+        &scratch.jac_v,
+        masses,
+        &scratch.eta,
+        pos,
+        vel,
+    );
+}
+
+/// Perform one Velocity-Verlet (Kick-Drift-Kick) symplectic step.
+fn step_velocity_verlet(
+    pos: &mut [Vec3],
+    vel: &mut [Vec3],
+    masses: &[f64],
+    eps2: f64,
+    dt: f64,
+    acc: &mut [Vec3],
+) {
+    let half_dt = 0.5 * dt;
+    for i in 0..pos.len() {
+        vel[i] = vel[i].add(acc[i].scale(half_dt));
+        pos[i] = pos[i].add(vel[i].scale(dt));
+    }
+    compute_accelerations(pos, masses, eps2, acc);
+    for i in 0..pos.len() {
+        vel[i] = vel[i].add(acc[i].scale(half_dt));
+    }
+}
+
+/// Mutable variational tangent-vector and MEGNO integral state.
+struct MegnoState {
+    dr: Vec<Vec3>,
+    dv: Vec<Vec3>,
+    dacc: Vec<Vec3>,
+    shadow_pos: Vec<Vec3>,
+    shadow_vel: Vec<Vec3>,
+    interp_pos: Vec<Vec3>,
+    y_int: f64,
+    y_mean_int: f64,
+}
+
+/// Advance the variational tangent vector `(dr, dv)` by one adaptive-substepped
+/// symplectic leapfrog step (`omega_max * dt_sub <= 0.3`) and update the
+/// Cincotta-Simo MEGNO integrals `(y_int, y_mean_int)` using `t_k = t_start + dt`.
+#[allow(clippy::too_many_arguments)]
+fn step_megno_variational(
+    pos_prev: &[Vec3],
+    pos_next: &[Vec3],
+    masses: &[f64],
+    eps2: f64,
+    dt: f64,
+    t_start: f64,
+    state: &mut MegnoState,
+) {
+    let n = pos_prev.len();
+    let mut omega_max = 0.0_f64;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let r2_prev = pos_prev[j].sub(pos_prev[i]).norm2() + eps2;
+            let r2_next = pos_next[j].sub(pos_next[i]).norm2() + eps2;
+            let r2 = r2_prev.min(r2_next);
+            let r3 = r2 * r2.sqrt();
+            if r3 > 1.0e-18 {
+                let w = ((masses[i] + masses[j]) / r3).sqrt();
+                if w > omega_max {
+                    omega_max = w;
+                }
+            }
+        }
+    }
+
+    let n_sub = ((omega_max * dt) / 0.3).ceil().clamp(1.0, 64.0) as usize;
+    let dt_sub = dt / (n_sub as f64);
+    let half_dt = 0.5 * dt_sub;
+
+    for sub in 0..n_sub {
+        let u0 = (sub as f64) / (n_sub as f64);
+        let u1 = ((sub + 1) as f64) / (n_sub as f64);
+
+        // Kick 1 at substep start position
+        if n_sub == 1 {
+            compute_variational_accelerations(pos_prev, masses, eps2, &state.dr, &mut state.dacc);
+        } else {
+            for i in 0..n {
+                state.interp_pos[i] = pos_prev[i].scale(1.0 - u0).add(pos_next[i].scale(u0));
+            }
+            compute_variational_accelerations(
+                &state.interp_pos,
+                masses,
+                eps2,
+                &state.dr,
+                &mut state.dacc,
+            );
+        }
+        for i in 0..n {
+            state.dv[i] = state.dv[i].add(state.dacc[i].scale(half_dt));
+            state.dr[i] = state.dr[i].add(state.dv[i].scale(dt_sub));
+        }
+
+        // Kick 2 at substep end position
+        if n_sub == 1 {
+            compute_variational_accelerations(pos_next, masses, eps2, &state.dr, &mut state.dacc);
+        } else {
+            for i in 0..n {
+                state.interp_pos[i] = pos_prev[i].scale(1.0 - u1).add(pos_next[i].scale(u1));
+            }
+            compute_variational_accelerations(
+                &state.interp_pos,
+                masses,
+                eps2,
+                &state.dr,
+                &mut state.dacc,
+            );
+        }
+        for i in 0..n {
+            state.dv[i] = state.dv[i].add(state.dacc[i].scale(half_dt));
+        }
+
+        // Compute d(ln ||delta||)/dt = (delta . delta_dot) / ||delta||^2
+        let mut delta2 = 0.0;
+        let mut delta_dot_delta_prime = 0.0;
+        for i in 0..n {
+            delta2 += state.dr[i].norm2() + state.dv[i].norm2();
+            delta_dot_delta_prime +=
+                state.dr[i].dot(state.dv[i]) + state.dv[i].dot(state.dacc[i]);
+        }
+        if delta2 > 1.0e-30 && delta2.is_finite() {
+            let t_sub_mid = t_start + ((sub as f64) + 0.5) * dt_sub;
+            let t_sub_end = t_start + ((sub as f64) + 1.0) * dt_sub;
+            let rate = (delta_dot_delta_prime / delta2).clamp(-1.0e3, 1.0e3);
+            state.y_int += rate * t_sub_mid * dt_sub;
+            let y_now = if t_sub_end > 1.0e-12 {
+                2.0 * state.y_int / t_sub_end
+            } else {
+                0.0
+            };
+            state.y_mean_int += y_now * dt_sub;
+
+            // Periodic renormalization to avoid overflow in strongly chaotic orbits
+            let norm = delta2.sqrt();
+            if norm > 1.0e3 || norm < 1.0e-3 {
+                let inv = 1.0 / norm;
+                for i in 0..n {
+                    state.dr[i] = state.dr[i].scale(inv);
+                    state.dv[i] = state.dv[i].scale(inv);
+                }
+            }
+        }
+    }
+}
+
+/// Advance the variational tangent vector `(dr, dv)` consistently with the WHFast
+/// Jacobi Kepler-drift + kick map using a unit-normalized shadow trajectory, and
+/// update the Cincotta-Simo MEGNO integrals with `t_k = t_start + dt`.
+#[allow(clippy::too_many_arguments)]
+fn step_megno_whfast(
+    pos_prev: &[Vec3],
+    vel_prev: &[Vec3],
+    pos_next: &[Vec3],
+    vel_next: &[Vec3],
+    masses: &[f64],
+    eps2: f64,
+    dt: f64,
+    t_start: f64,
+    scratch: &mut WhfastScratch,
+    state: &mut MegnoState,
+) {
+    let n = pos_prev.len();
+    let mut norm2_before = 0.0;
+    for i in 0..n {
+        norm2_before += state.dr[i].norm2() + state.dv[i].norm2();
+    }
+    if !(norm2_before > 1.0e-30 && norm2_before.is_finite()) {
+        return;
+    }
+    let inv_norm = 1.0 / norm2_before.sqrt();
+    // Keep shadow perturbation strictly in the optimal linear finite-difference regime
+    const EPS_SHADOW: f64 = 1.0e-7;
+    for i in 0..n {
+        let dr_u = state.dr[i].scale(inv_norm);
+        let dv_u = state.dv[i].scale(inv_norm);
+        state.shadow_pos[i] = pos_prev[i].add(dr_u.scale(EPS_SHADOW));
+        state.shadow_vel[i] = vel_prev[i].add(dv_u.scale(EPS_SHADOW));
+    }
+
+    step_whfast(
+        &mut state.shadow_pos,
+        &mut state.shadow_vel,
+        masses,
+        eps2,
+        dt,
+        scratch,
+    );
+
+    let inv_eps = 1.0 / EPS_SHADOW;
+    let mut norm2_after = 0.0;
+    for i in 0..n {
+        let dr_new = state.shadow_pos[i].sub(pos_next[i]).scale(inv_eps);
+        let dv_new = state.shadow_vel[i].sub(vel_next[i]).scale(inv_eps);
+        if dr_new.is_finite() && dv_new.is_finite() {
+            state.dr[i] = dr_new;
+            state.dv[i] = dv_new;
+            norm2_after += dr_new.norm2() + dv_new.norm2();
+        }
+    }
+
+    if norm2_after > 1.0e-30 && norm2_after.is_finite() {
+        let norm_after = norm2_after.sqrt();
+        // Since we normalized to unit norm before stepping, ln(||delta_k|| / ||delta_{k-1}||) = ln(norm_after)
+        let d_ln = norm_after.ln().clamp(-10.0, 10.0);
+        let t_mid = t_start + 0.5 * dt;
+        let t_end = t_start + dt;
+        state.y_int += d_ln * t_mid;
+        let y_now = if t_end > 1.0e-12 {
+            2.0 * state.y_int / t_end
+        } else {
+            0.0
+        };
+        state.y_mean_int += y_now * dt;
+
+        // Re-normalize tangent vector to unit norm for the next step
+        let inv_after = 1.0 / norm_after;
+        for i in 0..n {
+            state.dr[i] = state.dr[i].scale(inv_after);
+            state.dv[i] = state.dv[i].scale(inv_after);
+        }
+    }
+}
+
+/// Generate a reproducible Python 3 script that runs this exact simulation in `rebound`.
+fn generate_run_rebound_py(
+    req: &ReboundToolkitRequest,
+    bodies: &[Body],
+    effective_dt_code: f64,
+) -> String {
+    let t_end = finite_clamp(req.t_end, 1.0, 5000.0, 40.0);
+    let soft = finite_clamp(req.softening, 0.0, 0.5, 0.0);
+    let n_samples = req.n_samples.clamp(32, 400);
+    let time_scale = req.preset.physical_time_per_code_unit();
+    let t_end_code = t_end / time_scale;
+    let dt_code = effective_dt_code;
+
+    let mut s = String::with_capacity(2048);
+    s.push_str("#!/usr/bin/env python3\n");
+    s.push_str("# HaloSight Dual-Engine Export — REBOUND Symplectic N-Body Studio\n");
+    s.push_str("# Citations: Rein & Liu (2012, A&A 537, A128); Rein & Tamayo (2015, MNRAS 452, 376)\n");
+    s.push_str("import numpy as np\n");
+    s.push_str("import rebound\n\n");
+    s.push_str(&format!(
+        "sim = rebound.Simulation()\nsim.G = 1.0  # Length: {}, Mass: {}, Time unit: {:.6} {}\n",
+        req.preset.length_unit(),
+        req.preset.mass_unit(),
+        time_scale,
+        req.preset.time_unit()
+    ));
+    s.push_str(&format!(
+        "sim.integrator = \"{}\"\n",
+        req.integrator.rebound_name()
+    ));
+    s.push_str(&format!("sim.dt = {:.6e}\n", dt_code));
+    if soft > 0.0 {
+        s.push_str(&format!("sim.softening = {:.6e}\n", soft));
+    }
+    s.push_str("\n# Initial barycentric particle state\n");
+    for b in bodies {
+        s.push_str(&format!(
+            "sim.add(m={:.8e}, x={:.8e}, y={:.8e}, z={:.8e}, vx={:.8e}, vy={:.8e}, vz={:.8e})  # {}\n",
+            b.mass, b.pos.x, b.pos.y, b.pos.z, b.vel.x, b.vel.y, b.vel.z, b.name
+        ));
+    }
+    s.push_str("sim.move_to_com()\n");
+    if req.enable_megno {
+        s.push_str("sim.init_megno()\n");
+    }
+    s.push_str(&format!(
+        "\nE0 = sim.energy()\nL0 = np.linalg.norm(sim.angular_momentum())\ntimes = np.linspace(0.0, {:.6e}, {})\n",
+        t_end_code, n_samples
+    ));
+    s.push_str("dE_rel, dL_rel, megno = [], [], []\n");
+    s.push_str("for t in times:\n");
+    s.push_str("    sim.integrate(t, exact_finish_time=0)\n");
+    s.push_str("    dE_rel.append(abs((sim.energy() - E0) / E0))\n");
+    s.push_str("    dL_rel.append(abs((np.linalg.norm(sim.angular_momentum()) - L0) / max(L0, 1e-30)))\n");
+    if req.enable_megno {
+        s.push_str("    megno.append(sim.megno() if t > 0 else 0.0)\n");
+    }
+    s.push_str("\nprint(f\"Max |dE/E0| = {max(dE_rel):.3e}, Max |dL/L0| = {max(dL_rel):.3e}\")\n");
+    if req.enable_megno {
+        s.push_str("print(f\"Final <Y> MEGNO = {megno[-1]:.4f}\")\n");
+    }
+    s.push_str("for i, o in enumerate(sim.orbits(), start=1):\n");
+    s.push_str("    print(f\"Body {i}: a={o.a:.4f}, e={o.e:.4f}, i={np.degrees(o.inc):.2f} deg\")\n");
+    s
+}
+
+/// Run the native Rust symplectic N-body simulation and return full diagnostics and exports.
+pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitResponse {
+    let t0 = Instant::now();
+
+    let t_end = finite_clamp(req.t_end, 1.0, 5000.0, 40.0);
+    let dt_req = finite_clamp(req.dt, 1.0e-4, 2.0, 0.01);
+    let n_samples = req.n_samples.clamp(32, 400);
+    let softening = finite_clamp(req.softening, 0.0, 0.5, 0.0);
+    let eps2 = softening * softening;
+
+    let time_scale = req.preset.physical_time_per_code_unit();
+    let t_end_code = t_end / time_scale;
+    let dt_code_req = dt_req / time_scale;
+
+    // Bound total step count to MAX_INTEGRATION_STEPS so server latency stays low.
+    let raw_steps = (t_end_code / dt_code_req).ceil().max(n_samples as f64) as usize;
+    let total_steps = raw_steps.clamp(n_samples, MAX_INTEGRATION_STEPS);
+    let dt_code = t_end_code / (total_steps as f64);
+    let effective_dt_phys = dt_code * time_scale;
+
+    let init_bodies = build_preset_bodies(req);
+    let n_bodies = init_bodies.len();
+    let masses: Vec<f64> = init_bodies.iter().map(|b| b.mass).collect();
+    let mut pos: Vec<Vec3> = init_bodies.iter().map(|b| b.pos).collect();
+    let mut vel: Vec<Vec3> = init_bodies.iter().map(|b| b.vel).collect();
+
+    // Scratch buffers
+    let mut whfast_scratch = WhfastScratch {
+        jac_r: vec![Vec3::default(); n_bodies],
+        jac_v: vec![Vec3::default(); n_bodies],
+        eta: vec![0.0_f64; n_bodies],
+        acc: vec![Vec3::default(); n_bodies],
+    };
+    compute_accelerations(&pos, &masses, eps2, &mut whfast_scratch.acc);
+
+    // Variational tangent state for MEGNO (deterministic unit-norm initial perturbation)
+    let mut megno_state = MegnoState {
+        dr: vec![Vec3::default(); n_bodies],
+        dv: vec![Vec3::default(); n_bodies],
+        dacc: vec![Vec3::default(); n_bodies],
+        shadow_pos: vec![Vec3::default(); n_bodies],
+        shadow_vel: vec![Vec3::default(); n_bodies],
+        interp_pos: vec![Vec3::default(); n_bodies],
+        y_int: 0.0,
+        y_mean_int: 0.0,
+    };
+    let mut pos_prev = pos.clone();
+    let mut vel_prev = vel.clone();
+    if req.enable_megno && n_bodies >= 2 {
+        // Seed deterministic orthogonal perturbation across non-primary bodies
+        let mut norm2 = 0.0;
+        for i in 1..n_bodies {
+            let phase = (i as f64) * 1.137;
+            megno_state.dr[i] = Vec3::new(phase.cos(), phase.sin(), 0.35 * (2.0 * phase).cos());
+            megno_state.dv[i] = Vec3::new(-0.5 * phase.sin(), 0.5 * phase.cos(), 0.25 * phase.sin());
+            norm2 += megno_state.dr[i].norm2() + megno_state.dv[i].norm2();
+        }
+        let inv = 1.0 / norm2.sqrt().max(1.0e-12);
+        for i in 1..n_bodies {
+            megno_state.dr[i] = megno_state.dr[i].scale(inv);
+            megno_state.dv[i] = megno_state.dv[i].scale(inv);
+        }
+    }
+
+    // Initial invariants
+    let energy_initial = total_energy(&pos, &vel, &masses, eps2);
+    let angmom_initial = total_angular_momentum(&pos, &vel, &masses).norm();
+    let e_denom = energy_initial.abs().max(1.0e-12);
+    let l_denom = angmom_initial.abs().max(1.0e-12);
+
+    // Output storage
+    let mut times = Vec::with_capacity(n_samples);
+    let mut rel_energy_error = Vec::with_capacity(n_samples);
+    let mut rel_angmom_error = Vec::with_capacity(n_samples);
+    let mut megno_series = Vec::with_capacity(n_samples);
+    let mut megno_mean_series = Vec::with_capacity(n_samples);
+
+    let mut traj: Vec<BodyTrajectory> = init_bodies
+        .iter()
+        .enumerate()
+        .map(|(idx, b)| BodyTrajectory {
+            name: b.name.clone(),
+            color: b.color.clone(),
+            mass: b.mass,
+            x: Vec::with_capacity(n_samples),
+            y: Vec::with_capacity(n_samples),
+            z: Vec::with_capacity(n_samples),
+            final_elements: None,
+            a_series: if idx > 0 {
+                Vec::with_capacity(n_samples)
+            } else {
+                Vec::new()
+            },
+            e_series: if idx > 0 {
+                Vec::with_capacity(n_samples)
+            } else {
+                Vec::new()
+            },
+            inc_deg_series: if idx > 0 {
+                Vec::with_capacity(n_samples)
+            } else {
+                Vec::new()
+            },
+            omega_deg_series: if idx > 0 {
+                Vec::with_capacity(n_samples)
+            } else {
+                Vec::new()
+            },
+            big_omega_deg_series: if idx > 0 {
+                Vec::with_capacity(n_samples)
+            } else {
+                Vec::new()
+            },
+        })
+        .collect();
+
+    let mut max_rel_e = 0.0_f64;
+    let mut sum_sq_rel_e = 0.0_f64;
+    let mut max_rel_l = 0.0_f64;
+
+    // Helper closure to record one snapshot
+    let mut record_snapshot = |t_code: f64,
+                               pos_s: &[Vec3],
+                               vel_s: &[Vec3],
+                               y_i: f64,
+                               y_m_i: f64| {
+        let e_now = total_energy(pos_s, vel_s, &masses, eps2);
+        let l_now = total_angular_momentum(pos_s, vel_s, &masses).norm();
+        let rel_e = (e_now - energy_initial) / e_denom;
+        let rel_l = (l_now - angmom_initial) / l_denom;
+
+        max_rel_e = max_rel_e.max(rel_e.abs());
+        sum_sq_rel_e += rel_e * rel_e;
+        max_rel_l = max_rel_l.max(rel_l.abs());
+
+        times.push(t_code * time_scale);
+        rel_energy_error.push(if rel_e.is_finite() { rel_e } else { 0.0 });
+        rel_angmom_error.push(if rel_l.is_finite() { rel_l } else { 0.0 });
+
+        let (y_val, y_mean_val) = if req.enable_megno && t_code > 1.0e-12 {
+            let yv = (2.0 * y_i / t_code).clamp(-100.0, 500.0);
+            let ym = (y_m_i / t_code).clamp(-100.0, 500.0);
+            (yv, ym)
+        } else {
+            (0.0, 0.0)
+        };
+        megno_series.push(y_val);
+        megno_mean_series.push(y_mean_val);
+
+        // Compute Jacobi coordinates for clean osculating elements
+        let mut m_enc = masses[0];
+        let mut cm_r = pos_s[0].scale(masses[0]);
+        let mut cm_v = vel_s[0].scale(masses[0]);
+        traj[0].x.push(pos_s[0].x);
+        traj[0].y.push(pos_s[0].y);
+        traj[0].z.push(pos_s[0].z);
+
+        for i in 1..n_bodies {
+            traj[i].x.push(pos_s[i].x);
+            traj[i].y.push(pos_s[i].y);
+            traj[i].z.push(pos_s[i].z);
+
+            let r_rel = pos_s[i].sub(cm_r.scale(1.0 / m_enc));
+            let v_rel = vel_s[i].sub(cm_v.scale(1.0 / m_enc));
+            let mu = m_enc + masses[i];
+            let elems = cartesian_to_kepler(r_rel, v_rel, mu);
+
+            traj[i].a_series.push(elems.a);
+            traj[i].e_series.push(elems.e);
+            traj[i].inc_deg_series.push(elems.inc_deg);
+            traj[i].omega_deg_series.push(elems.omega_deg);
+            traj[i].big_omega_deg_series.push(elems.big_omega_deg);
+            traj[i].final_elements = Some(elems);
+
+            m_enc += masses[i];
+            cm_r = cm_r.add(pos_s[i].scale(masses[i]));
+            cm_v = cm_v.add(vel_s[i].scale(masses[i]));
+        }
+    };
+
+    // Snapshot 0 at t = 0
+    record_snapshot(0.0, &pos, &vel, 0.0, 0.0);
+
+    let mut next_sample_idx = 1usize;
+    let sample_stride = (total_steps as f64) / ((n_samples - 1) as f64);
+
+    for step in 1..=total_steps {
+        let t_start = ((step - 1) as f64) * dt_code;
+        if req.enable_megno {
+            pos_prev.copy_from_slice(&pos);
+            vel_prev.copy_from_slice(&vel);
+        }
+
+        match req.integrator {
+            ReboundIntegrator::Whfast => {
+                step_whfast(
+                    &mut pos,
+                    &mut vel,
+                    &masses,
+                    eps2,
+                    dt_code,
+                    &mut whfast_scratch,
+                );
+            }
+            ReboundIntegrator::VelocityVerlet => {
+                step_velocity_verlet(
+                    &mut pos,
+                    &mut vel,
+                    &masses,
+                    eps2,
+                    dt_code,
+                    &mut whfast_scratch.acc,
+                );
+            }
+        }
+
+        if req.enable_megno && n_bodies >= 2 {
+            match req.integrator {
+                ReboundIntegrator::Whfast => {
+                    step_megno_whfast(
+                        &pos_prev,
+                        &vel_prev,
+                        &pos,
+                        &vel,
+                        &masses,
+                        eps2,
+                        dt_code,
+                        t_start,
+                        &mut whfast_scratch,
+                        &mut megno_state,
+                    );
+                }
+                ReboundIntegrator::VelocityVerlet => {
+                    step_megno_variational(
+                        &pos_prev,
+                        &pos,
+                        &masses,
+                        eps2,
+                        dt_code,
+                        t_start,
+                        &mut megno_state,
+                    );
+                }
+            }
+        }
+
+        let target_step = ((next_sample_idx as f64) * sample_stride).round() as usize;
+        if next_sample_idx < n_samples && (step >= target_step || step == total_steps) {
+            record_snapshot(
+                (step as f64) * dt_code,
+                &pos,
+                &vel,
+                megno_state.y_int,
+                megno_state.y_mean_int,
+            );
+            next_sample_idx += 1;
+        }
+    }
+
+    let energy_final = total_energy(&pos, &vel, &masses, eps2);
+    let angmom_final = total_angular_momentum(&pos, &vel, &masses).norm();
+    let n_rec = rel_energy_error.len().max(1) as f64;
+    let rms_rel_e = (sum_sq_rel_e / n_rec).sqrt();
+
+    let megno_final = *megno_series.last().unwrap_or(&0.0);
+    let megno_mean_final = *megno_mean_series.last().unwrap_or(&0.0);
+
+    let (chaos_regime, lyapunov_time) = if !req.enable_megno {
+        ("Disabled".to_string(), None)
+    } else if megno_mean_final > 2.6 {
+        let lyap = (t_end / (2.0 * megno_mean_final.max(1.0e-6))).clamp(1.0e-3, 1.0e9);
+        ("Chaotic".to_string(), Some(lyap))
+    } else if megno_mean_final < 1.5 {
+        ("Periodic / Resonant".to_string(), None)
+    } else {
+        ("Quasi-Periodic (Regular)".to_string(), None)
+    };
+
+    // Tracked inner body for Kozai-Lidov / secular excursion summary
+    let tracked_idx = if n_bodies > 1 { 1 } else { 0 };
+    let tracked_body_name = traj[tracked_idx].name.clone();
+    let kozai_e_min = traj[tracked_idx]
+        .e_series
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let kozai_e_max = traj[tracked_idx]
+        .e_series
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let kozai_inc_min_deg = traj[tracked_idx]
+        .inc_deg_series
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let kozai_inc_max_deg = traj[tracked_idx]
+        .inc_deg_series
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    let run_rebound_py = generate_run_rebound_py(req, &init_bodies, dt_code);
+
+    ReboundToolkitResponse {
+        preset: req.preset,
+        preset_label: req.preset.label().to_string(),
+        integrator: req.integrator,
+        integrator_label: req.integrator.label().to_string(),
+        length_unit: req.preset.length_unit().to_string(),
+        time_unit: req.preset.time_unit().to_string(),
+        mass_unit: req.preset.mass_unit().to_string(),
+        t_end,
+        dt: effective_dt_phys,
+        times,
+        rel_energy_error,
+        rel_angmom_error,
+        megno_series,
+        megno_mean_series,
+        bodies: traj,
+        diagnostics: ReboundDiagnostics {
+            total_steps,
+            effective_dt: effective_dt_phys,
+            energy_initial,
+            energy_final,
+            max_rel_energy_error: max_rel_e,
+            rms_rel_energy_error: rms_rel_e,
+            angmom_initial,
+            angmom_final,
+            max_rel_angmom_error: max_rel_l,
+            megno_final,
+            megno_mean_final,
+            chaos_regime,
+            lyapunov_time,
+            tracked_body_name,
+            kozai_e_min: if kozai_e_min.is_finite() { kozai_e_min } else { 0.0 },
+            kozai_e_max: if kozai_e_max.is_finite() { kozai_e_max } else { 0.0 },
+            kozai_inc_min_deg: if kozai_inc_min_deg.is_finite() {
+                kozai_inc_min_deg
+            } else {
+                0.0
+            },
+            kozai_inc_max_deg: if kozai_inc_max_deg.is_finite() {
+                kozai_inc_max_deg
+            } else {
+                0.0
+            },
+        },
+        run_rebound_py,
+        bibtex: REBOUND_BIBTEX.to_string(),
+        presets: rebound_presets(),
+        external_bridge: detect_local_rebound_bridge(),
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_whfast_conserves_energy_and_angular_momentum_on_resonant_exoplanets() {
+        let req = ReboundToolkitRequest {
+            preset: ReboundPresetId::ExoplanetResonant,
+            integrator: ReboundIntegrator::Whfast,
+            t_end: 25.0,
+            dt: 0.008,
+            n_samples: 120,
+            softening: 0.0,
+            ..Default::default()
+        };
+        let resp = run_rebound_toolkit(&req);
+        assert_eq!(resp.times.len(), resp.rel_energy_error.len());
+        assert!(resp.times.len() >= 100);
+        assert!(
+            resp.diagnostics.max_rel_energy_error < 1.0e-5,
+            "WHFast energy error too large: {:e}",
+            resp.diagnostics.max_rel_energy_error
+        );
+        assert!(
+            resp.diagnostics.max_rel_angmom_error < 1.0e-10,
+            "WHFast angular momentum error too large: {:e}",
+            resp.diagnostics.max_rel_angmom_error
+        );
+        // Verify all outputs are finite
+        assert!(resp.rel_energy_error.iter().all(|v| v.is_finite()));
+        assert!(resp.rel_angmom_error.iter().all(|v| v.is_finite()));
+        assert!(resp.megno_mean_series.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_velocity_verlet_conserves_binary_smbh_invariants() {
+        let req = ReboundToolkitRequest {
+            preset: ReboundPresetId::BinarySmbhDisk,
+            integrator: ReboundIntegrator::VelocityVerlet,
+            t_end: 80.0,
+            dt: 0.02,
+            n_samples: 100,
+            softening: 0.0,
+            ..Default::default()
+        };
+        let resp = run_rebound_toolkit(&req);
+        assert_eq!(resp.length_unit, "pc");
+        assert_eq!(resp.time_unit, "kyr");
+        assert!(
+            resp.diagnostics.max_rel_energy_error < 1.0e-3,
+            "Velocity-Verlet energy error too large: {:e}",
+            resp.diagnostics.max_rel_energy_error
+        );
+        assert!(
+            resp.diagnostics.max_rel_angmom_error < 1.0e-10,
+            "Velocity-Verlet angular momentum error too large: {:e}",
+            resp.diagnostics.max_rel_angmom_error
+        );
+    }
+
+    #[test]
+    fn test_kozai_lidov_triple_drives_eccentricity_oscillations() {
+        let req = ReboundToolkitRequest {
+            preset: ReboundPresetId::KozaiLidovTriple,
+            integrator: ReboundIntegrator::Whfast,
+            t_end: 250.0,
+            dt: 0.025,
+            n_samples: 180,
+            perturber_inclination_deg: 72.0,
+            perturber_eccentricity: 0.2,
+            mass_ratio_scale: 1.0,
+            enable_megno: true,
+            ..Default::default()
+        };
+        let resp = run_rebound_toolkit(&req);
+        assert!(
+            resp.diagnostics.kozai_e_max > resp.diagnostics.kozai_e_min + 0.15,
+            "Expected significant Kozai-Lidov eccentricity excitation, got min={} max={}",
+            resp.diagnostics.kozai_e_min,
+            resp.diagnostics.kozai_e_max
+        );
+        assert!(
+            resp.diagnostics.max_rel_energy_error < 1.0e-4,
+            "Kozai-Lidov energy conservation degraded: {:e}",
+            resp.diagnostics.max_rel_energy_error
+        );
+    }
+
+    #[test]
+    fn test_kepler_roundtrip_and_exact_two_body_whfast() {
+        let mu = 1.001;
+        let (r0, v0) = kepler_to_cartesian(
+            mu,
+            1.45,
+            0.32,
+            24.0_f64.to_radians(),
+            115.0_f64.to_radians(),
+            48.0_f64.to_radians(),
+            0.9,
+        );
+        let elems = cartesian_to_kepler(r0, v0, mu);
+        assert!((elems.a - 1.45).abs() < 1.0e-11);
+        assert!((elems.e - 0.32).abs() < 1.0e-11);
+        assert!((elems.inc_deg - 24.0).abs() < 1.0e-9);
+        assert!((elems.omega_deg - 115.0).abs() < 1.0e-9);
+        assert!((elems.big_omega_deg - 48.0).abs() < 1.0e-9);
+
+        // Exact Kepler drift over one full orbital period returns to initial state
+        let period = TWO_PI * (1.45_f64.powi(3) / mu).sqrt();
+        let (r1, v1) = kepler_drift(r0, v0, mu, period);
+        assert!(r1.sub(r0).norm() < 1.0e-11);
+        assert!(v1.sub(v0).norm() < 1.0e-11);
+    }
+
+    #[test]
+    fn test_nan_inf_inputs_are_clamped_and_exporters_are_valid() {
+        let req = ReboundToolkitRequest {
+            preset: ReboundPresetId::SolarSystemGiants,
+            integrator: ReboundIntegrator::Whfast,
+            t_end: f64::NAN,
+            dt: f64::INFINITY,
+            n_samples: 0,
+            softening: f64::NEG_INFINITY,
+            perturber_inclination_deg: f64::NAN,
+            perturber_eccentricity: 99.0,
+            mass_ratio_scale: -5.0,
+            enable_megno: true,
+        };
+        let resp = run_rebound_toolkit(&req);
+        assert!(resp.t_end.is_finite() && resp.t_end > 0.0);
+        assert!(resp.dt.is_finite() && resp.dt > 0.0);
+        assert!(resp.diagnostics.energy_initial.is_finite());
+        assert!(resp.diagnostics.energy_final.is_finite());
+        assert!(resp.diagnostics.megno_mean_final.is_finite());
+        assert!(resp.run_rebound_py.contains("import rebound"));
+        assert!(resp.run_rebound_py.contains("sim.integrator = \"whfast\""));
+        assert!(resp.run_rebound_py.contains("sim.init_megno()"));
+        assert!(resp.bibtex.contains("Rein2012AA...537A.128R"));
+        assert!(resp.bibtex.contains("Rein2015MNRAS.452..376R"));
+    }
+
+    #[test]
+    fn test_local_bridge_probe_returns_well_formed_status() {
+        let status = detect_local_rebound_bridge();
+        assert!(!status.engine_mode.is_empty());
+        assert!(!status.install_hint.is_empty());
+        // Second call hits the 60s OnceLock cache cleanly
+        let status2 = detect_local_rebound_bridge();
+        assert_eq!(status.available, status2.available);
+        assert_eq!(status.engine_mode, status2.engine_mode);
+    }
+
+    #[test]
+    fn test_megno_whfast_regular_orbit_stable_at_default_and_large_dt() {
+        for dt in [0.01, 0.1] {
+            let req = ReboundToolkitRequest {
+                preset: ReboundPresetId::ExoplanetResonant,
+                integrator: ReboundIntegrator::Whfast,
+                t_end: 40.0,
+                dt,
+                n_samples: 120,
+                enable_megno: true,
+                ..Default::default()
+            };
+            let resp = run_rebound_toolkit(&req);
+            assert!(
+                resp.diagnostics.megno_mean_final.is_finite()
+                    && resp.diagnostics.megno_mean_final < 2.6,
+                "Expected regular MEGNO < 2.6 for WHFast at dt={dt}, got {} ({})",
+                resp.diagnostics.megno_mean_final,
+                resp.diagnostics.chaos_regime
+            );
+            assert_ne!(resp.diagnostics.chaos_regime, "Chaotic");
+        }
+    }
+
+    #[test]
+    fn test_exoplanet_resonant_exact_1_2_4_mmr_period_ratios() {
+        let req = ReboundToolkitRequest {
+            preset: ReboundPresetId::ExoplanetResonant,
+            ..Default::default()
+        };
+        let bodies = build_preset_bodies(&req);
+        assert_eq!(bodies.len(), 4);
+        let mut m_enc = bodies[0].mass;
+        let mut cm_r = bodies[0].pos.scale(bodies[0].mass);
+        let mut cm_v = bodies[0].vel.scale(bodies[0].mass);
+        let mut periods = Vec::new();
+        for b in &bodies[1..] {
+            let r_rel = b.pos.sub(cm_r.scale(1.0 / m_enc));
+            let v_rel = b.vel.sub(cm_v.scale(1.0 / m_enc));
+            let mu = m_enc + b.mass;
+            let elems = cartesian_to_kepler(r_rel, v_rel, mu);
+            periods.push(TWO_PI * (elems.a.powi(3) / mu).sqrt());
+            m_enc += b.mass;
+            cm_r = cm_r.add(b.pos.scale(b.mass));
+            cm_v = cm_v.add(b.vel.scale(b.mass));
+        }
+        let ratio_21 = periods[1] / periods[0];
+        let ratio_41 = periods[2] / periods[0];
+        assert!(
+            ((ratio_21 - 2.0) / 2.0).abs() < 0.01,
+            "Expected 2:1 inner period ratio (within 1%), got {ratio_21:.4}"
+        );
+        assert!(
+            ((ratio_41 - 4.0) / 4.0).abs() < 0.01,
+            "Expected 4:1 outer period ratio (within 1%), got {ratio_41:.4}"
+        );
+    }
+
+    #[test]
+    fn test_hyperbolic_stumpff_guard_and_all_component_finiteness() {
+        let (c2, c3) = stumpff_c2_c3(-1.0e8);
+        assert!(c2.is_finite() && c2 > 0.0);
+        assert!(c3.is_finite() && c3 > 0.0);
+
+        // Strongly hyperbolic flyby (v >> v_esc)
+        let r0 = Vec3::new(1.0, 0.2, -0.3);
+        let v0 = Vec3::new(0.5, 15.0, 4.0);
+        let (r1, v1) = kepler_drift(r0, v0, 1.0, 5.0);
+        assert!(r1.is_finite());
+        assert!(v1.is_finite());
+    }
+
+    #[test]
+    fn test_shared_probe_deadline_bounds_total_wall_time() {
+        let t0 = Instant::now();
+        let status = probe_candidates_with_deadline(
+            &["__nonexistent_python_a__", "__nonexistent_python_b__"],
+            Duration::from_millis(120),
+        );
+        assert!(!status.available);
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_run_rebound_py_exports_effective_capped_timestep() {
+        let req = ReboundToolkitRequest {
+            preset: ReboundPresetId::ExoplanetResonant,
+            integrator: ReboundIntegrator::Whfast,
+            t_end: 500.0,
+            dt: 0.002,
+            n_samples: 100,
+            ..Default::default()
+        };
+        let resp = run_rebound_toolkit(&req);
+        assert_eq!(resp.diagnostics.total_steps, MAX_INTEGRATION_STEPS);
+        let expected_dt_code = resp.diagnostics.effective_dt
+            / req.preset.physical_time_per_code_unit();
+        let expected_line = format!("sim.dt = {:.6e}", expected_dt_code);
+        assert!(
+            resp.run_rebound_py.contains(&expected_line),
+            "Expected run_rebound.py to contain `{expected_line}`, got:\n{}",
+            resp.run_rebound_py
+        );
+    }
+}

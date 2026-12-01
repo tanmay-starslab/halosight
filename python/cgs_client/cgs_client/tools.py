@@ -1,4 +1,4 @@
-"""User Python Tools SDK for HaloSight / Cosmic Gas Studio (Agentic Workbench Phase C).
+"""User Python Tools SDK for HaloSight (Agentic Workbench Phase C).
 
 Allows astronomers to author custom Python tools in ~10 lines of code using the
 ``@halosight_tool`` decorator, automatically generating JSON Schema (``inputSchema``)

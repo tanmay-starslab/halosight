@@ -187,6 +187,29 @@ const SESSION_STORAGE_KEY = 'cgs_macro_recorder_v1';
 const MAX_STEPS = 500;
 const COALESCE_WINDOW_MS = 1400;
 
+const KNOWN_MACRO_STEP_TYPES: ReadonlySet<string> = new Set<MacroStepKind['type']>([
+  'load_snapshot',
+  'fetch_tng_subhalo',
+  'set_camera',
+  'set_rendering',
+  'cast_sightline',
+  'fit_voigt_multiplet',
+  'compute_radial_profiles',
+  'compute_galaxy_props',
+  'run_bayesian_absorber',
+  'run_outflow_analysis',
+  'run_dm_halo_fit',
+  'run_igm_p1d',
+  'run_mhd_topology',
+  'export_fits',
+  'export_votable',
+  'generate_bibtex',
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 function defaultServerUrl(): string {
   if (API_BASE && /^https?:\/\//i.test(API_BASE)) {
     return API_BASE.replace(/\/+$/, '');
@@ -654,7 +677,7 @@ export class MacroStore {
   importBundle(rawJson: string): { ok: boolean; error?: string; stepCount?: number } {
     try {
       const parsed = JSON.parse(rawJson) as Partial<MacroPipeline> | null;
-      if (!parsed || typeof parsed !== 'object') {
+      if (!isPlainObject(parsed)) {
         return { ok: false, error: 'JSON root must be an object' };
       }
       if (parsed.schema_version && parsed.schema_version !== '1.0') {
@@ -666,13 +689,37 @@ export class MacroStore {
       if (!Array.isArray(parsed.steps)) {
         return { ok: false, error: 'Missing "steps" array in .cgs-macro.json bundle' };
       }
-      const cleanSteps = parsed.steps.slice(0, MAX_STEPS).map((s, idx) => ({
-        id: typeof s.id === 'string' && s.id.trim() ? s.id : `step-${idx + 1}`,
-        label: typeof s.label === 'string' && s.label.trim() ? s.label : `Step ${idx + 1}`,
-        enabled: typeof s.enabled === 'boolean' ? s.enabled : true,
-        timestamp_iso: typeof s.timestamp_iso === 'string' ? s.timestamp_iso : null,
-        kind: s.kind,
-      }));
+      const cleanSteps: MacroStep[] = [];
+      const rawSteps = parsed.steps.slice(0, MAX_STEPS);
+      for (let idx = 0; idx < rawSteps.length; idx++) {
+        const s: unknown = rawSteps[idx];
+        if (!isPlainObject(s)) {
+          return {
+            ok: false,
+            error: `Malformed step at index ${idx}: expected a plain object`,
+          };
+        }
+        const kind = s.kind;
+        if (!isPlainObject(kind)) {
+          return {
+            ok: false,
+            error: `Malformed step at index ${idx}: missing or invalid "kind" object`,
+          };
+        }
+        if (typeof kind.type !== 'string' || !KNOWN_MACRO_STEP_TYPES.has(kind.type)) {
+          return {
+            ok: false,
+            error: `Malformed step at index ${idx}: unknown step kind "${String(kind.type)}"`,
+          };
+        }
+        cleanSteps.push({
+          id: typeof s.id === 'string' && s.id.trim() ? s.id : `step-${idx + 1}`,
+          label: typeof s.label === 'string' && s.label.trim() ? s.label : `Step ${idx + 1}`,
+          enabled: typeof s.enabled === 'boolean' ? s.enabled : true,
+          timestamp_iso: typeof s.timestamp_iso === 'string' ? s.timestamp_iso : null,
+          kind: kind as unknown as MacroStepKind,
+        });
+      }
       const overrides: Record<string, MacroParam> = {};
       if (Array.isArray(parsed.params)) {
         for (const p of parsed.params) {

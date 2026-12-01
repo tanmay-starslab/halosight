@@ -521,7 +521,31 @@ function describeImpactRegime(scale: string, bKpc: number): string {
   return 'beyond R_200c in the CGM-to-IGM transition zone';
 }
 
-function resolveConfiguredApiBase(explicit?: string): string | null {
+function validateTrustedApiBase(raw: string, pageOrigin?: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+  if (parsed.username || parsed.password) {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+  const isSameOrigin = Boolean(pageOrigin && pageOrigin !== 'null' && parsed.origin === pageOrigin);
+  if (!isLoopback && !isSameOrigin) {
+    return null;
+  }
+  return trimmed.replace(/\/+$/, '');
+}
+
+export function resolveConfiguredApiBase(explicit?: string): string | null {
   if (explicit !== undefined) {
     return explicit.trim().replace(/\/+$/, '');
   }
@@ -530,15 +554,18 @@ function resolveConfiguredApiBase(explicit?: string): string | null {
   if (typeof win.__CGS_CHAT_API__ === 'string' && win.__CGS_CHAT_API__.trim()) {
     return win.__CGS_CHAT_API__.trim().replace(/\/+$/, '');
   }
+  const pageOrigin = typeof window.location?.origin === 'string' ? window.location.origin : undefined;
   try {
     const params = new URLSearchParams(window.location.search);
     const qp = params.get('chatApi') || params.get('api');
-    if (qp && /^https?:\/\//i.test(qp.trim())) {
-      return qp.trim().replace(/\/+$/, '');
+    if (qp) {
+      const trusted = validateTrustedApiBase(qp, pageOrigin);
+      if (trusted !== null) return trusted;
     }
     const stored = window.localStorage.getItem('cgs.chatApi');
-    if (stored && /^https?:\/\//i.test(stored.trim())) {
-      return stored.trim().replace(/\/+$/, '');
+    if (stored) {
+      const trusted = validateTrustedApiBase(stored, pageOrigin);
+      if (trusted !== null) return trusted;
     }
   } catch {
     // ignore storage or URL parsing restrictions

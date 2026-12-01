@@ -1,0 +1,1345 @@
+import { API_BASE } from '../api/client';
+import { store } from '../state/store';
+import { escapeHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
+
+export type LenstronomyPresetId =
+  | 'rxj1131_quad'
+  | 'he0435_cross'
+  | 'slacs_einstein_ring'
+  | 'wfi2033_subhalo'
+  | 'b1608_double';
+
+export type LenstronomyTabId = 'image' | 'maps' | 'cosmography' | 'export';
+
+interface LensingCosmologySummary {
+  z_lens: number;
+  z_source: number;
+  h0_kms_mpc: number;
+  omega_m: number;
+  d_l_mpc: number;
+  d_s_mpc: number;
+  d_ls_mpc: number;
+  d_dt_mpc: number;
+  sigma_crit_msun_kpc2: number;
+  r_einstein_kpc: number;
+  m_einstein_msun: number;
+  sigma_v_kms: number;
+  subhalo_rs_arcsec: number;
+  subhalo_kappa_s: number;
+}
+
+interface LensedImageSolution {
+  label: string;
+  x_arcsec: number;
+  y_arcsec: number;
+  radius_arcsec: number;
+  kappa: number;
+  gamma: number;
+  magnification: number;
+  abs_magnification: number;
+  flux_ratio_vs_first: number;
+  parity: string;
+  fermat_potential_arcsec2: number;
+  delta_fermat_arcsec2: number;
+  time_delay_days: number;
+  residual_arcsec: number;
+}
+
+interface CurvePoint2D {
+  x: number;
+  y: number;
+}
+
+interface H0DelayPoint {
+  h0_kms_mpc: number;
+  d_dt_mpc: number;
+  max_delay_days: number;
+  second_delay_days: number;
+}
+
+interface LenstronomySummary {
+  image_configuration: string;
+  num_images: number;
+  total_magnification: number;
+  max_time_delay_days: number;
+  max_fermat_diff_arcsec2: number;
+  e1_ellipticity: number;
+  e2_ellipticity: number;
+  gamma1_ext: number;
+  gamma2_ext: number;
+  peak_convergence: number;
+  source_flux_magnification: number;
+}
+
+interface LenstronomyResponse {
+  preset_id: string | null;
+  preset_label: string;
+  grid_size: number;
+  fov_half_arcsec: number;
+  pixel_scale_arcsec: number;
+  cosmology: LensingCosmologySummary;
+  summary: LenstronomySummary;
+  images: LensedImageSolution[];
+  tangential_critical: CurvePoint2D[];
+  radial_critical: CurvePoint2D[];
+  tangential_caustic: CurvePoint2D[];
+  radial_caustic: CurvePoint2D[];
+  h0_delay_curve: H0DelayPoint[];
+  lensed_image: number[];
+  convergence_map: number[];
+  magnification_map: number[];
+  fermat_potential_map: number[];
+  deflection_mag_map: number[];
+  run_lenstronomy_py: string;
+  bibtex: string;
+}
+
+interface LenstronomyEngineStatus {
+  toolkit: string;
+  native_engine: string;
+  native_available: boolean;
+  external_engine: string;
+  external_available: boolean;
+  python_available: boolean;
+  external_version: string | null;
+  export_format: string;
+  mode: string;
+  message: string;
+}
+
+export interface LenstronomyToolkitModalOptions {
+  onNotify?: (message: string, sub?: string) => void;
+  onClose?: () => void;
+}
+
+export interface LenstronomyOpenOptions {
+  presetId?: string | null;
+}
+
+export interface LenstronomyParams {
+  preset: LenstronomyPresetId | null;
+  zLens: number;
+  zSource: number;
+  h0KmsMpc: number;
+  omegaM: number;
+  thetaE: number;
+  axisRatioQ: number;
+  lensPaDeg: number;
+  gammaExt: number;
+  gammaExtPaDeg: number;
+  subhaloEnabled: boolean;
+  subhaloLog10M200: number;
+  subhaloC200: number;
+  subhaloX: number;
+  subhaloY: number;
+  sourceX: number;
+  sourceY: number;
+  sourceReff: number;
+  sourceSersicN: number;
+  sourceAxisRatio: number;
+  sourcePaDeg: number;
+  fovHalfArcsec: number;
+}
+
+export const LENSTRONOMY_PRESETS: Record<LenstronomyPresetId, LenstronomyParams> = {
+  rxj1131_quad: {
+    preset: 'rxj1131_quad',
+    zLens: 0.295,
+    zSource: 0.654,
+    h0KmsMpc: 73.3,
+    omegaM: 0.30,
+    thetaE: 1.63,
+    axisRatioQ: 0.78,
+    lensPaDeg: -32,
+    gammaExt: 0.089,
+    gammaExtPaDeg: 24,
+    subhaloEnabled: false,
+    subhaloLog10M200: 9.2,
+    subhaloC200: 18.0,
+    subhaloX: 1.15,
+    subhaloY: 0.75,
+    sourceX: 0.14,
+    sourceY: -0.06,
+    sourceReff: 0.22,
+    sourceSersicN: 1.5,
+    sourceAxisRatio: 0.75,
+    sourcePaDeg: 20.0,
+    fovHalfArcsec: 3.6,
+  },
+  he0435_cross: {
+    preset: 'he0435_cross',
+    zLens: 0.454,
+    zSource: 1.693,
+    h0KmsMpc: 71.7,
+    omegaM: 0.30,
+    thetaE: 1.22,
+    axisRatioQ: 0.85,
+    lensPaDeg: -12,
+    gammaExt: 0.045,
+    gammaExtPaDeg: 38,
+    subhaloEnabled: false,
+    subhaloLog10M200: 8.8,
+    subhaloC200: 20.0,
+    subhaloX: -0.95,
+    subhaloY: 0.65,
+    sourceX: 0.03,
+    sourceY: 0.02,
+    sourceReff: 0.16,
+    sourceSersicN: 2.0,
+    sourceAxisRatio: 0.85,
+    sourcePaDeg: 0.0,
+    fovHalfArcsec: 2.8,
+  },
+  slacs_einstein_ring: {
+    preset: 'slacs_einstein_ring',
+    zLens: 0.222,
+    zSource: 0.609,
+    h0KmsMpc: 67.4,
+    omegaM: 0.315,
+    thetaE: 1.4,
+    axisRatioQ: 0.92,
+    lensPaDeg: 15,
+    gammaExt: 0.025,
+    gammaExtPaDeg: -40,
+    subhaloEnabled: false,
+    subhaloLog10M200: 9.0,
+    subhaloC200: 16.0,
+    subhaloX: 1.25,
+    subhaloY: 0.4,
+    sourceX: 0.015,
+    sourceY: 0.01,
+    sourceReff: 0.28,
+    sourceSersicN: 1.2,
+    sourceAxisRatio: 0.80,
+    sourcePaDeg: 35.0,
+    fovHalfArcsec: 3.2,
+  },
+  wfi2033_subhalo: {
+    preset: 'wfi2033_subhalo',
+    zLens: 0.658,
+    zSource: 1.662,
+    h0KmsMpc: 71.6,
+    omegaM: 0.30,
+    thetaE: 1.12,
+    axisRatioQ: 0.8,
+    lensPaDeg: 28,
+    gammaExt: 0.105,
+    gammaExtPaDeg: -18,
+    subhaloEnabled: true,
+    subhaloLog10M200: 9.7,
+    subhaloC200: 18.0,
+    subhaloX: 0.95,
+    subhaloY: 0.45,
+    sourceX: 0.09,
+    sourceY: 0.04,
+    sourceReff: 0.18,
+    sourceSersicN: 1.8,
+    sourceAxisRatio: 0.78,
+    sourcePaDeg: -15.0,
+    fovHalfArcsec: 2.8,
+  },
+  b1608_double: {
+    preset: 'b1608_double',
+    zLens: 0.63,
+    zSource: 1.394,
+    h0KmsMpc: 71.0,
+    omegaM: 0.30,
+    thetaE: 1.05,
+    axisRatioQ: 0.74,
+    lensPaDeg: 50,
+    gammaExt: 0.06,
+    gammaExtPaDeg: -25,
+    subhaloEnabled: false,
+    subhaloLog10M200: 9.0,
+    subhaloC200: 18.0,
+    subhaloX: -0.8,
+    subhaloY: -0.6,
+    sourceX: 0.36,
+    sourceY: 0.18,
+    sourceReff: 0.2,
+    sourceSersicN: 1.5,
+    sourceAxisRatio: 0.70,
+    sourcePaDeg: 10.0,
+    fovHalfArcsec: 2.8,
+  },
+};
+
+export function buildLenstronomyRunPayload(params: LenstronomyParams, gridSize = 64) {
+  return {
+    preset: params.preset,
+    z_lens: params.zLens,
+    z_source: Math.max(params.zSource, params.zLens + 0.06),
+    h0_kms_mpc: params.h0KmsMpc,
+    omega_m: params.omegaM,
+    theta_e_arcsec: params.thetaE,
+    axis_ratio_q: params.axisRatioQ,
+    lens_pa_deg: params.lensPaDeg,
+    gamma_ext: params.gammaExt,
+    gamma_ext_pa_deg: params.gammaExtPaDeg,
+    subhalo_enabled: params.subhaloEnabled,
+    subhalo_log10_m200: params.subhaloLog10M200,
+    subhalo_c200: params.subhaloC200,
+    subhalo_x_arcsec: params.subhaloX,
+    subhalo_y_arcsec: params.subhaloY,
+    source_x_arcsec: params.sourceX,
+    source_y_arcsec: params.sourceY,
+    source_r_eff_arcsec: params.sourceReff,
+    source_sersic_n: params.sourceSersicN,
+    source_axis_ratio: params.sourceAxisRatio,
+    source_pa_deg: params.sourcePaDeg,
+    fov_half_arcsec: params.fovHalfArcsec,
+    grid_size: gridSize,
+  };
+}
+
+export function normalizeLenstronomyPresetId(raw: string | null | undefined): LenstronomyPresetId | null {
+  if (!raw) return null;
+  const key = raw.trim().toLowerCase();
+  if (key in LENSTRONOMY_PRESETS) return key as LenstronomyPresetId;
+  if (key === 'rxj1131' || key === 'h0licow') return 'rxj1131_quad';
+  if (key === 'he0435' || key === 'einstein_cross') return 'he0435_cross';
+  if (key === 'slacs' || key === 'einstein_ring') return 'slacs_einstein_ring';
+  if (key === 'wfi2033' || key === 'subhalo') return 'wfi2033_subhalo';
+  if (key === 'b1608' || key === 'double') return 'b1608_double';
+  return null;
+}
+
+export function fmtFinite(val: number, digits = 2, suffix = ''): string {
+  if (!Number.isFinite(val)) return '--';
+  return `${val.toFixed(digits)}${suffix}`;
+}
+
+export function fmtDelayDays(val: number): string {
+  if (!Number.isFinite(val) || val < 0) return '--';
+  if (val >= 100) return `${val.toFixed(1)} d`;
+  return `${val.toFixed(2)} d`;
+}
+
+export function fmtMassSci(val: number): string {
+  if (!Number.isFinite(val) || val <= 0) return '--';
+  const exp = Math.floor(Math.log10(val));
+  const mant = val / Math.pow(10, exp);
+  return `${mant.toFixed(2)} × 10<sup>${exp}</sup> M<sub>☉</sub>`;
+}
+
+const UI_SANS =
+  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
+
+const TAB_ORDER: readonly LenstronomyTabId[] = ['image', 'maps', 'cosmography', 'export'];
+
+function downloadTextFile(filename: string, content: string): void {
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function infernoColor(t: number): [number, number, number] {
+  const v = Math.max(0, Math.min(1, t));
+  // Smooth perceptually uniform inferno-like ramp
+  const r = Math.round(255 * Math.min(1, Math.pow(v, 0.55) * 1.15));
+  const g = Math.round(255 * Math.max(0, Math.min(1, (v - 0.18) * 1.18)));
+  const b = Math.round(255 * Math.max(0, Math.min(1, Math.sin(v * Math.PI * 0.92) * 0.65 + (v > 0.78 ? (v - 0.78) * 3.5 : 0))));
+  return [r, g, b];
+}
+
+function viridisColor(t: number): [number, number, number] {
+  const v = Math.max(0, Math.min(1, t));
+  const r = Math.round(255 * Math.max(0, Math.min(1, 0.27 - 0.2 * v + 0.92 * v * v)));
+  const g = Math.round(255 * Math.max(0, Math.min(1, 0.02 + 0.88 * v)));
+  const b = Math.round(255 * Math.max(0, Math.min(1, 0.33 + 0.35 * Math.sin(v * Math.PI) - 0.2 * v)));
+  return [r, g, b];
+}
+
+function divergingColor(signedNorm: number): [number, number, number] {
+  const v = Math.max(-1, Math.min(1, signedNorm));
+  if (v >= 0) {
+    return [
+      Math.round(30 + 215 * v),
+      Math.round(36 + 125 * v * (1 - 0.35 * v)),
+      Math.round(48 + 30 * (1 - v)),
+    ];
+  }
+  const a = -v;
+  return [
+    Math.round(30 + 35 * (1 - a)),
+    Math.round(36 + 150 * a),
+    Math.round(48 + 195 * a),
+  ];
+}
+
+export class LenstronomyToolkitModal {
+  readonly el: HTMLElement;
+  private openFlag = false;
+  private activeTab: LenstronomyTabId = 'image';
+  private params: LenstronomyParams = { ...LENSTRONOMY_PRESETS.rxj1131_quad };
+  private data: LenstronomyResponse | null = null;
+  private fetchTimer: number | null = null;
+  private reqSeq = 0;
+  private runAbort: AbortController | null = null;
+  private statusAbort: AbortController | null = null;
+  private previousFocus: HTMLElement | null = null;
+
+  private showCritCurves = true;
+  private showCaustics = true;
+  private showImageLabels = true;
+
+  private canvas!: HTMLCanvasElement;
+  private statusEl!: HTMLElement;
+  private engineEl!: HTMLElement;
+  private kpiEl!: HTMLElement;
+  private imagesBodyEl!: HTMLElement;
+  private scriptEl!: HTMLPreElement;
+  private bibtexEl!: HTMLPreElement;
+  private presetSelectEl!: HTMLSelectElement;
+  private tabButtons: HTMLButtonElement[] = [];
+  private tabPanels = new Map<LenstronomyTabId, HTMLElement>();
+
+  private readonly onKeyDownBound: (e: KeyboardEvent) => void;
+  private readonly onResizeBound: () => void;
+  private readonly opts: LenstronomyToolkitModalOptions;
+
+  constructor(opts: LenstronomyToolkitModalOptions = {}) {
+    this.opts = opts;
+    this.el = document.createElement('div');
+    this.el.className = 'modal-backdrop lenstronomy-backdrop';
+    this.el.hidden = true;
+    this.el.setAttribute('aria-hidden', 'true');
+
+    this.onKeyDownBound = (e: KeyboardEvent) => this.handleKeyDown(e);
+    this.onResizeBound = () => {
+      if (this.openFlag) this.renderActiveCanvas();
+    };
+
+    this.buildDom();
+    this.bindEvents();
+  }
+
+  private buildDom(): void {
+    this.el.innerHTML = `
+      <div class="studio-modal lenstronomy-modal" role="dialog" aria-modal="true" aria-label="lenstronomy Strong Gravitational Lensing Studio">
+        <header class="lenstronomy-header">
+          <div class="lenstronomy-title-block">
+            <span class="lenstronomy-kicker">Dual-Engine Strong Lensing Studio</span>
+            <h2>lenstronomy Gravitational Lensing</h2>
+          </div>
+          <div class="lenstronomy-header-meta">
+            <span class="lenstronomy-engine-pill" data-role="engine">Native Rust SIE + Shear + NFW</span>
+            <span class="lenstronomy-status" data-role="status" role="status" aria-live="polite">Ready</span>
+            <button type="button" class="lenstronomy-close" data-action="close" aria-label="Close lenstronomy studio">
+              ${iconSvg('close')}
+            </button>
+          </div>
+        </header>
+
+        <div class="lenstronomy-body">
+          <aside class="lenstronomy-controls" aria-label="Lens and Source Parameters">
+            <div class="lenstronomy-field">
+              <label for="lens-preset">Benchmark Lens System</label>
+              <select id="lens-preset" data-role="preset">
+                <option value="rxj1131_quad">RXJ1131-1231 (H0LiCOW Quad)</option>
+                <option value="he0435_cross">HE 0435-1223 (Einstein Cross)</option>
+                <option value="slacs_einstein_ring">SLACS J0946+1006 (Einstein Ring)</option>
+                <option value="wfi2033_subhalo">WFI 2033-4723 (NFW Subhalo Quad)</option>
+                <option value="b1608_double">B1608+656 (Fold / Double)</option>
+                <option value="custom">Custom Configuration</option>
+              </select>
+            </div>
+
+            <div class="lenstronomy-slider-group">
+              <div class="lenstronomy-slider">
+                <div class="lenstronomy-slider-head">
+                  <label for="lens-theta-e">Einstein Radius <em>&theta;</em><sub>E</sub> (&Prime;)</label>
+                  <span data-val="thetaE">1.63&Prime;</span>
+                </div>
+                <input id="lens-theta-e" type="range" min="0.30" max="3.50" step="0.02" value="1.63" data-param="thetaE" />
+              </div>
+
+              <div class="lenstronomy-slider">
+                <div class="lenstronomy-slider-head">
+                  <label for="lens-q">Axis Ratio <em>q</em> = <em>b</em>/<em>a</em></label>
+                  <span data-val="axisRatioQ">0.78</span>
+                </div>
+                <input id="lens-q" type="range" min="0.35" max="1.00" step="0.01" value="0.78" data-param="axisRatioQ" />
+              </div>
+
+              <div class="lenstronomy-slider">
+                <div class="lenstronomy-slider-head">
+                  <label for="lens-pa">Lens PA <em>&phi;</em><sub>L</sub> (&deg;)</label>
+                  <span data-val="lensPaDeg">-32&deg;</span>
+                </div>
+                <input id="lens-pa" type="range" min="-90" max="90" step="2" value="-32" data-param="lensPaDeg" />
+              </div>
+
+              <div class="lenstronomy-slider">
+                <div class="lenstronomy-slider-head">
+                  <label for="lens-gamma">External Shear <em>&gamma;</em><sub>ext</sub></label>
+                  <span data-val="gammaExt">0.089</span>
+                </div>
+                <input id="lens-gamma" type="range" min="0.000" max="0.250" step="0.005" value="0.089" data-param="gammaExt" />
+              </div>
+
+              <div class="lenstronomy-slider">
+                <div class="lenstronomy-slider-head">
+                  <label for="lens-bx">Source <em>&beta;</em><sub>x</sub> (&Prime;)</label>
+                  <span data-val="sourceX">0.14&Prime;</span>
+                </div>
+                <input id="lens-bx" type="range" min="-0.80" max="0.80" step="0.01" value="0.14" data-param="sourceX" />
+              </div>
+
+              <div class="lenstronomy-slider">
+                <div class="lenstronomy-slider-head">
+                  <label for="lens-by">Source <em>&beta;</em><sub>y</sub> (&Prime;)</label>
+                  <span data-val="sourceY">-0.06&Prime;</span>
+                </div>
+                <input id="lens-by" type="range" min="-0.80" max="0.80" step="0.01" value="-0.06" data-param="sourceY" />
+              </div>
+
+              <div class="lenstronomy-slider">
+                <div class="lenstronomy-slider-head">
+                  <label for="lens-reff">Source <em>R</em><sub>eff</sub> (&Prime;)</label>
+                  <span data-val="sourceReff">0.22&Prime;</span>
+                </div>
+                <input id="lens-reff" type="range" min="0.06" max="0.60" step="0.02" value="0.22" data-param="sourceReff" />
+              </div>
+
+              <div class="lenstronomy-slider">
+                <div class="lenstronomy-slider-head">
+                  <label for="lens-h0">Hubble Constant <em>H</em><sub>0</sub></label>
+                  <span data-val="h0KmsMpc">73.3</span>
+                </div>
+                <input id="lens-h0" type="range" min="55.0" max="85.0" step="0.5" value="73.3" data-param="h0KmsMpc" />
+              </div>
+
+              <div class="lenstronomy-slider">
+                <div class="lenstronomy-slider-head">
+                  <label for="lens-zl">Lens Redshift <em>z</em><sub>l</sub></label>
+                  <span data-val="zLens">0.295</span>
+                </div>
+                <input id="lens-zl" type="range" min="0.08" max="1.20" step="0.01" value="0.295" data-param="zLens" />
+              </div>
+
+              <div class="lenstronomy-slider">
+                <div class="lenstronomy-slider-head">
+                  <label for="lens-zs">Source Redshift <em>z</em><sub>s</sub></label>
+                  <span data-val="zSource">0.654</span>
+                </div>
+                <input id="lens-zs" type="range" min="0.30" max="3.50" step="0.02" value="0.654" data-param="zSource" />
+              </div>
+            </div>
+
+            <div class="lenstronomy-subhalo-box">
+              <label class="lenstronomy-check">
+                <input type="checkbox" data-param-bool="subhaloEnabled" />
+                NFW Dark-Matter Subhalo Perturber
+              </label>
+              <div class="lenstronomy-slider" data-subhalo-control>
+                <div class="lenstronomy-slider-head">
+                  <label for="lens-sub-m">log<sub>10</sub>(<em>M</em><sub>200</sub> / M<sub>☉</sub>)</label>
+                  <span data-val="subhaloLog10M200">9.20</span>
+                </div>
+                <input id="lens-sub-m" type="range" min="7.5" max="11.0" step="0.1" value="9.2" data-param="subhaloLog10M200" />
+              </div>
+            </div>
+
+            <div class="lenstronomy-overlays" aria-label="Overlay Controls">
+              <label><input type="checkbox" data-overlay="crit" checked /> Critical Curves</label>
+              <label><input type="checkbox" data-overlay="caustic" checked /> Caustics</label>
+              <label><input type="checkbox" data-overlay="labels" checked /> Image Markers</label>
+            </div>
+          </aside>
+
+          <main class="lenstronomy-stage">
+            <div class="lenstronomy-kpi-strip" data-role="kpi"></div>
+
+            <div class="lenstronomy-tablist" role="tablist" aria-label="lenstronomy Diagnostic Views">
+              <button type="button" role="tab" id="lens-tab-image" aria-selected="true" aria-controls="lens-panel-image" tabindex="0" data-tab="image">Lensed Image</button>
+              <button type="button" role="tab" id="lens-tab-maps" aria-selected="false" aria-controls="lens-panel-maps" tabindex="-1" data-tab="maps">Convergence &amp; Magnification</button>
+              <button type="button" role="tab" id="lens-tab-cosmography" aria-selected="false" aria-controls="lens-panel-cosmography" tabindex="-1" data-tab="cosmography">Fermat &amp; H0 Cosmography</button>
+              <button type="button" role="tab" id="lens-tab-export" aria-selected="false" aria-controls="lens-panel-export" tabindex="-1" data-tab="export">Python &amp; BibTeX</button>
+            </div>
+
+            <div class="lenstronomy-canvas-wrap" data-role="canvas-wrap">
+              <canvas class="lenstronomy-canvas" aria-label="Strong Gravitational Lensing Visualization"></canvas>
+            </div>
+
+            <section id="lens-panel-image" role="tabpanel" aria-labelledby="lens-tab-image" data-panel="image" class="lenstronomy-panel">
+              <h3>Solved Multiple Images &amp; Fermat Time Delays</h3>
+              <div class="lenstronomy-table-wrap">
+                <table class="lenstronomy-table">
+                  <thead>
+                    <tr>
+                      <th>Image</th>
+                      <th>Position (&Prime;)</th>
+                      <th>&kappa;</th>
+                      <th>&mu;</th>
+                      <th>Flux Ratio</th>
+                      <th>Parity</th>
+                      <th>&Delta;&tau; (&Prime;&sup2;)</th>
+                      <th>&Delta;t (days)</th>
+                    </tr>
+                  </thead>
+                  <tbody data-role="images-body"></tbody>
+                </table>
+              </div>
+            </section>
+
+            <section id="lens-panel-maps" role="tabpanel" aria-labelledby="lens-tab-maps" data-panel="maps" class="lenstronomy-panel" hidden>
+              <p class="lenstronomy-caption">
+                Left panel shows projected surface mass convergence &kappa;(x, y) with tangential critical contours. Right panel displays signed magnification &mu;(x, y) separating positive-parity minima from negative-parity saddle points.
+              </p>
+            </section>
+
+            <section id="lens-panel-cosmography" role="tabpanel" aria-labelledby="lens-tab-cosmography" data-panel="cosmography" class="lenstronomy-panel" hidden>
+              <p class="lenstronomy-caption">
+                Left panel maps the excess Fermat potential &tau;(x, y) with stationary image points. Right panel plots the maximum arrival time delay &Delta;t versus Hubble constant H<sub>0</sub> against Planck 67.4 and SH0ES 73.3 benchmarks.
+              </p>
+            </section>
+
+            <section id="lens-panel-export" role="tabpanel" aria-labelledby="lens-tab-export" data-panel="export" class="lenstronomy-panel" hidden>
+              <div class="lenstronomy-export-bar">
+                <button type="button" class="lenstronomy-btn" data-action="copy-py">Copy run_lenstronomy.py</button>
+                <button type="button" class="lenstronomy-btn" data-action="download-py">Download run_lenstronomy.py</button>
+                <button type="button" class="lenstronomy-btn" data-action="copy-bib">Copy BibTeX</button>
+              </div>
+              <pre class="lenstronomy-code" data-role="script"></pre>
+              <pre class="lenstronomy-code lenstronomy-bib" data-role="bibtex"></pre>
+            </section>
+          </main>
+        </div>
+      </div>
+    `;
+
+    this.canvas = this.el.querySelector('canvas.lenstronomy-canvas') as HTMLCanvasElement;
+    this.statusEl = this.el.querySelector('[data-role="status"]') as HTMLElement;
+    this.engineEl = this.el.querySelector('[data-role="engine"]') as HTMLElement;
+    this.kpiEl = this.el.querySelector('[data-role="kpi"]') as HTMLElement;
+    this.imagesBodyEl = this.el.querySelector('[data-role="images-body"]') as HTMLElement;
+    this.scriptEl = this.el.querySelector('[data-role="script"]') as HTMLPreElement;
+    this.bibtexEl = this.el.querySelector('[data-role="bibtex"]') as HTMLPreElement;
+    this.presetSelectEl = this.el.querySelector('[data-role="preset"]') as HTMLSelectElement;
+    this.tabButtons = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    for (const id of TAB_ORDER) {
+      const panel = this.el.querySelector<HTMLElement>(`[data-panel="${id}"]`);
+      if (panel) this.tabPanels.set(id, panel);
+    }
+  }
+
+  private bindEvents(): void {
+    this.el.addEventListener('click', (e) => {
+      if (e.target === this.el) {
+        this.close();
+      }
+    });
+
+    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+
+    this.presetSelectEl.addEventListener('change', () => {
+      const val = this.presetSelectEl.value;
+      const presetId = normalizeLenstronomyPresetId(val);
+      if (presetId) {
+        this.params = { ...LENSTRONOMY_PRESETS[presetId] };
+        this.syncControlsFromParams();
+        this.scheduleSolve(0);
+      } else {
+        this.params.preset = null;
+        this.scheduleSolve(0);
+      }
+    });
+
+    this.el.querySelectorAll<HTMLInputElement>('input[data-param]').forEach((input) => {
+      input.addEventListener('input', () => {
+        const key = input.dataset.param as keyof LenstronomyParams;
+        const num = Number(input.value);
+        if (!Number.isFinite(num)) return;
+        (this.params as unknown as Record<string, unknown>)[key] = num;
+        // Clear preset to null on manual parameter edit
+        this.params.preset = null;
+        this.presetSelectEl.value = 'custom';
+        this.syncReadouts();
+        this.scheduleSolve(110);
+      });
+    });
+
+    this.el.querySelectorAll<HTMLInputElement>('input[data-param-bool]').forEach((input) => {
+      input.addEventListener('change', () => {
+        const key = input.dataset.paramBool as keyof LenstronomyParams;
+        (this.params as unknown as Record<string, unknown>)[key] = input.checked;
+        this.params.preset = null;
+        this.presetSelectEl.value = 'custom';
+        this.syncSubhaloVisibility();
+        this.scheduleSolve(0);
+      });
+    });
+
+    this.el.querySelectorAll<HTMLInputElement>('input[data-overlay]').forEach((input) => {
+      input.addEventListener('change', () => {
+        const key = input.dataset.overlay;
+        if (key === 'crit') this.showCritCurves = input.checked;
+        if (key === 'caustic') this.showCaustics = input.checked;
+        if (key === 'labels') this.showImageLabels = input.checked;
+        this.renderActiveCanvas();
+      });
+    });
+
+    for (const btn of this.tabButtons) {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.tab as LenstronomyTabId | undefined;
+        if (tab) this.selectTab(tab, false);
+      });
+      btn.addEventListener('keydown', (e) => this.handleTabKeyDown(e));
+    }
+
+    this.el.querySelector('[data-action="copy-py"]')?.addEventListener('click', () => {
+      if (!this.data) return;
+      void navigator.clipboard?.writeText(this.data.run_lenstronomy_py);
+      this.opts.onNotify?.('Copied run_lenstronomy.py', this.data.preset_label);
+    });
+
+    this.el.querySelector('[data-action="download-py"]')?.addEventListener('click', () => {
+      if (!this.data) return;
+      downloadTextFile('run_lenstronomy.py', this.data.run_lenstronomy_py);
+      this.opts.onNotify?.('Downloaded run_lenstronomy.py', this.data.preset_label);
+    });
+
+    this.el.querySelector('[data-action="copy-bib"]')?.addEventListener('click', () => {
+      if (!this.data) return;
+      void navigator.clipboard?.writeText(this.data.bibtex);
+      this.opts.onNotify?.('Copied lenstronomy BibTeX', 'Birrer & Amara (2018)');
+    });
+  }
+
+  private handleTabKeyDown(e: KeyboardEvent): void {
+    const idx = TAB_ORDER.indexOf(this.activeTab);
+    if (idx < 0) return;
+    let nextIdx = idx;
+    if (e.key === 'ArrowRight') {
+      nextIdx = (idx + 1) % TAB_ORDER.length;
+    } else if (e.key === 'ArrowLeft') {
+      nextIdx = (idx - 1 + TAB_ORDER.length) % TAB_ORDER.length;
+    } else if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = TAB_ORDER.length - 1;
+    } else {
+      return;
+    }
+    e.preventDefault();
+    this.selectTab(TAB_ORDER[nextIdx], true);
+  }
+
+  private selectTab(tab: LenstronomyTabId, moveFocus: boolean): void {
+    this.activeTab = tab;
+    for (const btn of this.tabButtons) {
+      const isSelected = btn.dataset.tab === tab;
+      btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+      btn.tabIndex = isSelected ? 0 : -1;
+      if (isSelected && moveFocus) {
+        btn.focus();
+      }
+    }
+    for (const [id, panel] of this.tabPanels.entries()) {
+      panel.hidden = id !== tab;
+    }
+    const canvasWrap = this.el.querySelector<HTMLElement>('[data-role="canvas-wrap"]');
+    if (canvasWrap) {
+      canvasWrap.hidden = tab === 'export';
+    }
+    if (tab !== 'export') {
+      this.renderActiveCanvas();
+    }
+  }
+
+  private getFocusableElements(): HTMLElement[] {
+    const dialog = this.el.querySelector<HTMLElement>('[role="dialog"]');
+    if (!dialog) return [];
+    const selector =
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    return Array.from(dialog.querySelectorAll<HTMLElement>(selector)).filter(
+      (el) => !el.hidden && el.offsetParent !== null,
+    );
+  }
+
+  private handleKeyDown(e: KeyboardEvent): void {
+    if (!this.openFlag) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      this.close();
+      return;
+    }
+    if (e.key === 'Tab') {
+      const focusables = this.getFocusableElements();
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      if (e.shiftKey) {
+        if (!active || active === first || !this.el.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (!active || active === last || !this.el.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  }
+
+  private syncControlsFromParams(): void {
+    this.presetSelectEl.value = this.params.preset ?? 'custom';
+    this.el.querySelectorAll<HTMLInputElement>('input[data-param]').forEach((input) => {
+      const key = input.dataset.param as keyof LenstronomyParams;
+      const val = this.params[key];
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        input.value = String(val);
+      }
+    });
+    const subCheck = this.el.querySelector<HTMLInputElement>('input[data-param-bool="subhaloEnabled"]');
+    if (subCheck) subCheck.checked = this.params.subhaloEnabled;
+    this.syncSubhaloVisibility();
+    this.syncReadouts();
+  }
+
+  private syncSubhaloVisibility(): void {
+    const ctrl = this.el.querySelector<HTMLElement>('[data-subhalo-control]');
+    if (ctrl) ctrl.hidden = !this.params.subhaloEnabled;
+  }
+
+  private syncReadouts(): void {
+    const setVal = (key: string, text: string) => {
+      const el = this.el.querySelector<HTMLElement>(`[data-val="${key}"]`);
+      if (el) el.textContent = text;
+    };
+    setVal('thetaE', `${fmtFinite(this.params.thetaE, 2)}"`);
+    setVal('axisRatioQ', fmtFinite(this.params.axisRatioQ, 2));
+    setVal('lensPaDeg', `${fmtFinite(this.params.lensPaDeg, 0)}°`);
+    setVal('gammaExt', fmtFinite(this.params.gammaExt, 3));
+    setVal('sourceX', `${fmtFinite(this.params.sourceX, 2)}"`);
+    setVal('sourceY', `${fmtFinite(this.params.sourceY, 2)}"`);
+    setVal('sourceReff', `${fmtFinite(this.params.sourceReff, 2)}"`);
+    setVal('h0KmsMpc', fmtFinite(this.params.h0KmsMpc, 1));
+    setVal('zLens', fmtFinite(this.params.zLens, 3));
+    setVal('zSource', fmtFinite(this.params.zSource, 3));
+    setVal('subhaloLog10M200', fmtFinite(this.params.subhaloLog10M200, 2));
+  }
+
+  isOpen(): boolean {
+    return this.openFlag;
+  }
+
+  open(opts?: LenstronomyOpenOptions): void {
+    const requestedPreset = normalizeLenstronomyPresetId(opts?.presetId);
+    if (requestedPreset) {
+      this.params = { ...LENSTRONOMY_PRESETS[requestedPreset] };
+    }
+    this.previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    this.openFlag = true;
+    this.el.hidden = false;
+    this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+    window.addEventListener('keydown', this.onKeyDownBound);
+    window.addEventListener('resize', this.onResizeBound);
+    this.syncControlsFromParams();
+    this.selectTab(this.activeTab, false);
+    uisfx.play('popover-open');
+
+    // WCAG 2.2 AA: move focus into the dialog on open
+    requestAnimationFrame(() => {
+      if (!this.openFlag) return;
+      const focusables = this.getFocusableElements();
+      focusables[0]?.focus();
+    });
+
+    void this.fetchEngineStatus();
+    this.scheduleSolve(0);
+  }
+
+  close(opts?: { silent?: boolean }): void {
+    if (!this.openFlag) return;
+    this.openFlag = false;
+    this.el.hidden = true;
+    this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
+    this.cancelPendingWork();
+    window.removeEventListener('keydown', this.onKeyDownBound);
+    window.removeEventListener('resize', this.onResizeBound);
+    if (!opts?.silent) uisfx.play('popover-close');
+    if (this.previousFocus && document.contains(this.previousFocus)) {
+      this.previousFocus.focus();
+    }
+    this.previousFocus = null;
+    this.opts.onClose?.();
+  }
+
+  destroy(): void {
+    this.close();
+    this.el.remove();
+  }
+
+  private cancelPendingWork(): void {
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.runAbort?.abort();
+    this.runAbort = null;
+    this.statusAbort?.abort();
+    this.statusAbort = null;
+  }
+
+  private scheduleSolve(delayMs: number): void {
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    if (delayMs <= 0) {
+      void this.runSolve();
+      return;
+    }
+    this.fetchTimer = window.setTimeout(() => {
+      this.fetchTimer = null;
+      void this.runSolve();
+    }, delayMs);
+  }
+
+  private async fetchEngineStatus(): Promise<void> {
+    this.statusAbort?.abort();
+    const controller = new AbortController();
+    this.statusAbort = controller;
+    try {
+      const res = await fetch(`${API_BASE}/api/toolkits/lenstronomy/status`, {
+        signal: controller.signal,
+      });
+      if (!res.ok) return;
+      const status = (await res.json()) as LenstronomyEngineStatus;
+      if (this.statusAbort !== controller || !this.openFlag) return;
+      if (status.external_available && status.external_version) {
+        this.engineEl.textContent = `Native Rust + lenstronomy ${status.external_version}`;
+      } else {
+        this.engineEl.textContent = 'Native Rust SIE + Shear + NFW';
+      }
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return;
+    }
+  }
+
+  private async runSolve(): Promise<void> {
+    if (!this.openFlag) return;
+    const seq = ++this.reqSeq;
+    this.runAbort?.abort();
+    const controller = new AbortController();
+    this.runAbort = controller;
+    this.statusEl.textContent = 'Solving lens equation...';
+
+    const payload = buildLenstronomyRunPayload(this.params, 64);
+
+    try {
+      const res = await fetch(`${API_BASE}/api/toolkits/lenstronomy/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      if (seq !== this.reqSeq || !this.openFlag) return;
+      if (!res.ok) {
+        const errText = await res.text();
+        this.statusEl.textContent = `Solver error (${res.status})`;
+        this.opts.onNotify?.('lenstronomy solver error', errText.slice(0, 120));
+        return;
+      }
+      const data = (await res.json()) as LenstronomyResponse;
+      if (seq !== this.reqSeq || !this.openFlag) return;
+      this.data = data;
+      this.statusEl.textContent = `${data.summary.image_configuration} (${data.summary.num_images} images)`;
+      this.renderKpis(data);
+      this.renderImagesTable(data);
+      this.scriptEl.textContent = data.run_lenstronomy_py;
+      this.bibtexEl.textContent = data.bibtex;
+      this.renderActiveCanvas();
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return;
+      if (seq !== this.reqSeq) return;
+      this.statusEl.textContent = 'Connection error';
+    }
+  }
+
+  private renderKpis(data: LenstronomyResponse): void {
+    const c = data.cosmology;
+    const s = data.summary;
+    this.kpiEl.innerHTML = `
+      <div class="lenstronomy-kpi">
+        <span class="lenstronomy-kpi-label">Configuration</span>
+        <strong>${escapeHtml(s.image_configuration)}</strong>
+      </div>
+      <div class="lenstronomy-kpi">
+        <span class="lenstronomy-kpi-label">Total |&mu;|</span>
+        <strong>${fmtFinite(s.total_magnification, 2, 'x')}</strong>
+      </div>
+      <div class="lenstronomy-kpi">
+        <span class="lenstronomy-kpi-label">Max &Delta;t</span>
+        <strong>${fmtDelayDays(s.max_time_delay_days)}</strong>
+      </div>
+      <div class="lenstronomy-kpi">
+        <span class="lenstronomy-kpi-label">D<sub>&Delta;t</sub></span>
+        <strong>${fmtFinite(c.d_dt_mpc, 0, ' Mpc')}</strong>
+      </div>
+      <div class="lenstronomy-kpi">
+        <span class="lenstronomy-kpi-label">Einstein Mass</span>
+        <strong>${fmtMassSci(c.m_einstein_msun)}</strong>
+      </div>
+      <div class="lenstronomy-kpi">
+        <span class="lenstronomy-kpi-label">&sigma;<sub>v</sub></span>
+        <strong>${fmtFinite(c.sigma_v_kms, 0, ' km/s')}</strong>
+      </div>
+    `;
+  }
+
+  private renderImagesTable(data: LenstronomyResponse): void {
+    if (data.images.length === 0) {
+      this.imagesBodyEl.innerHTML = '<tr><td colspan="8">No multiple images solved in window.</td></tr>';
+      return;
+    }
+    this.imagesBodyEl.innerHTML = data.images
+      .map(
+        (img) => `
+          <tr>
+            <td><strong>${escapeHtml(img.label)}</strong></td>
+            <td>(${fmtFinite(img.x_arcsec, 3)}, ${fmtFinite(img.y_arcsec, 3)})</td>
+            <td>${fmtFinite(img.kappa, 3)}</td>
+            <td>${fmtFinite(img.magnification, 2)}</td>
+            <td>${fmtFinite(img.flux_ratio_vs_first, 2)}</td>
+            <td>${escapeHtml(img.parity)}</td>
+            <td>${fmtFinite(img.delta_fermat_arcsec2, 3)}</td>
+            <td>${fmtDelayDays(img.time_delay_days)}</td>
+          </tr>
+        `,
+      )
+      .join('');
+  }
+
+  private renderActiveCanvas(): void {
+    if (!this.data || this.activeTab === 'export') return;
+    const rect = this.canvas.getBoundingClientRect();
+    const cssW = Math.max(320, Math.floor(rect.width || 680));
+    const cssH = Math.max(260, Math.floor(rect.height || 340));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (this.canvas.width !== Math.round(cssW * dpr) || this.canvas.height !== Math.round(cssH * dpr)) {
+      this.canvas.width = Math.round(cssW * dpr);
+      this.canvas.height = Math.round(cssH * dpr);
+    }
+    const ctx = this.canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    const isLight = store.get().theme === 'light';
+    const bg = isLight ? '#fcfcf9' : '#0b0d13';
+    const text = isLight ? '#111318' : '#f1f5f9';
+    const muted = isLight ? '#4b5563' : '#94a3b8';
+    const border = isLight ? 'rgba(17,19,24,0.22)' : 'rgba(255,255,255,0.18)';
+
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    if (this.activeTab === 'image') {
+      this.drawLensedImagePanel(ctx, 0, 0, cssW, cssH, text, muted, border);
+    } else if (this.activeTab === 'maps') {
+      const half = Math.floor(cssW / 2);
+      this.drawHeatmapPanel(ctx, 0, 0, half, cssH, this.data.convergence_map, 'Convergence kappa(x, y)', 'viridis', text, border, true);
+      this.drawHeatmapPanel(ctx, half, 0, cssW - half, cssH, this.data.magnification_map, 'Signed Magnification mu(x, y)', 'diverging', text, border, true);
+    } else if (this.activeTab === 'cosmography') {
+      const half = Math.floor(cssW / 2);
+      this.drawHeatmapPanel(ctx, 0, 0, half, cssH, this.data.fermat_potential_map, 'Excess Fermat Potential tau(x, y)', 'inferno', text, border, false);
+      this.drawH0CurvePanel(ctx, half, 0, cssW - half, cssH, text, muted, border);
+    }
+
+    ctx.restore();
+  }
+
+  private drawRasterField(
+    ctx: CanvasRenderingContext2D,
+    px: number,
+    py: number,
+    size: number,
+    field: number[],
+    n: number,
+    palette: 'inferno' | 'viridis' | 'diverging',
+  ): void {
+    const off = document.createElement('canvas');
+    off.width = n;
+    off.height = n;
+    const octx = off.getContext('2d');
+    if (!octx) return;
+    const imgData = octx.createImageData(n, n);
+    const buf = imgData.data;
+
+    let minV = Infinity;
+    let maxV = -Infinity;
+    for (let i = 0; i < field.length; i++) {
+      const v = field[i];
+      if (!Number.isFinite(v)) continue;
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }
+    if (!Number.isFinite(minV) || !Number.isFinite(maxV) || maxV <= minV) {
+      minV = 0;
+      maxV = 1;
+    }
+
+    for (let iy = 0; iy < n; iy++) {
+      // Flip y so +y is up on sky
+      const srcY = n - 1 - iy;
+      for (let ix = 0; ix < n; ix++) {
+        const v = field[srcY * n + ix] ?? 0;
+        let rgb: [number, number, number];
+        if (palette === 'diverging') {
+          const norm = Math.asinh(v * 0.25) / Math.asinh(8.0);
+          rgb = divergingColor(norm);
+        } else {
+          const norm = Math.sqrt(Math.max(0, (v - minV) / (maxV - minV)));
+          rgb = palette === 'inferno' ? infernoColor(norm) : viridisColor(norm);
+        }
+        const outIdx = (iy * n + ix) * 4;
+        buf[outIdx] = rgb[0];
+        buf[outIdx + 1] = rgb[1];
+        buf[outIdx + 2] = rgb[2];
+        buf[outIdx + 3] = 255;
+      }
+    }
+    octx.putImageData(imgData, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(off, px, py, size, size);
+  }
+
+  private drawLensedImagePanel(
+    ctx: CanvasRenderingContext2D,
+    x0: number,
+    y0: number,
+    w: number,
+    h: number,
+    text: string,
+    muted: string,
+    border: string,
+  ): void {
+    const data = this.data!;
+    const pad = 34;
+    const size = Math.max(120, Math.min(w - pad * 2, h - pad * 2));
+    const px = x0 + Math.floor((w - size) / 2);
+    const py = y0 + Math.floor((h - size) / 2) + 6;
+    const fov = data.fov_half_arcsec;
+
+    const toPx = (ax: number, ay: number): [number, number] => [
+      px + ((ax + fov) / (2 * fov)) * size,
+      py + ((fov - ay) / (2 * fov)) * size,
+    ];
+
+    this.drawRasterField(ctx, px, py, size, data.lensed_image, data.grid_size, 'inferno');
+
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(px, py, size, size);
+
+    if (this.showCritCurves) {
+      this.drawPointCloud(ctx, data.tangential_critical, toPx, '#38bdf8', 1.6);
+      this.drawPointCloud(ctx, data.radial_critical, toPx, '#a78bfa', 1.4);
+    }
+    if (this.showCaustics) {
+      this.drawPointCloud(ctx, data.tangential_caustic, toPx, '#facc15', 1.7);
+      this.drawPointCloud(ctx, data.radial_caustic, toPx, '#fb923c', 1.3);
+    }
+
+    // Source position crosshair
+    const [sx, sy] = toPx(this.params.sourceX, this.params.sourceY);
+    ctx.strokeStyle = '#fde047';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(sx - 5, sy);
+    ctx.lineTo(sx + 5, sy);
+    ctx.moveTo(sx, sy - 5);
+    ctx.lineTo(sx, sy + 5);
+    ctx.stroke();
+
+    // Optional NFW subhalo ring
+    if (this.params.subhaloEnabled) {
+      const [hx, hy] = toPx(this.params.subhaloX, this.params.subhaloY);
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 7, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Solved point-source images A, B, C, D
+    if (this.showImageLabels) {
+      ctx.font = `600 11px ${UI_SANS}`;
+      for (const img of data.images) {
+        const [ix, iy] = toPx(img.x_arcsec, img.y_arcsec);
+        ctx.fillStyle = img.parity === 'minimum' ? '#22d3ee' : '#f472b6';
+        ctx.beginPath();
+        ctx.arc(ix, iy, 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#090b10';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(img.label, ix + 6, iy - 5);
+      }
+    }
+
+    ctx.fillStyle = text;
+    ctx.font = `600 12px ${UI_SANS}`;
+    ctx.fillText(`Ray-Traced Lensed Sersic Image (FOV +/-${fov.toFixed(1)}")`, px, py - 10);
+
+    ctx.fillStyle = muted;
+    ctx.font = `11px ${UI_SANS}`;
+    ctx.fillText('Cyan: Critical Curves   Gold: Caustics   Dots: Solved Images', px, py + size + 16);
+  }
+
+  private drawHeatmapPanel(
+    ctx: CanvasRenderingContext2D,
+    x0: number,
+    y0: number,
+    w: number,
+    h: number,
+    field: number[],
+    title: string,
+    palette: 'inferno' | 'viridis' | 'diverging',
+    text: string,
+    border: string,
+    overlayCrit: boolean,
+  ): void {
+    const data = this.data!;
+    const pad = 28;
+    const size = Math.max(110, Math.min(w - pad * 2, h - pad * 2));
+    const px = x0 + Math.floor((w - size) / 2);
+    const py = y0 + Math.floor((h - size) / 2) + 8;
+    const fov = data.fov_half_arcsec;
+
+    this.drawRasterField(ctx, px, py, size, field, data.grid_size, palette);
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(px, py, size, size);
+
+    const toPx = (ax: number, ay: number): [number, number] => [
+      px + ((ax + fov) / (2 * fov)) * size,
+      py + ((fov - ay) / (2 * fov)) * size,
+    ];
+
+    if (overlayCrit && this.showCritCurves) {
+      this.drawPointCloud(ctx, data.tangential_critical, toPx, '#ffffff', 1.3);
+    } else if (!overlayCrit && this.showImageLabels) {
+      for (const img of data.images) {
+        const [ix, iy] = toPx(img.x_arcsec, img.y_arcsec);
+        ctx.fillStyle = '#38bdf8';
+        ctx.beginPath();
+        ctx.arc(ix, iy, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    ctx.fillStyle = text;
+    ctx.font = `600 12px ${UI_SANS}`;
+    ctx.fillText(title, px, py - 10);
+  }
+
+  private drawH0CurvePanel(
+    ctx: CanvasRenderingContext2D,
+    x0: number,
+    y0: number,
+    w: number,
+    h: number,
+    text: string,
+    muted: string,
+    border: string,
+  ): void {
+    const curve = this.data!.h0_delay_curve;
+    const padL = 46;
+    const padR = 18;
+    const padT = 34;
+    const padB = 34;
+    const pw = Math.max(100, w - padL - padR);
+    const ph = Math.max(100, h - padT - padB);
+    const px = x0 + padL;
+    const py = y0 + padT;
+
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(px, py, pw, ph);
+
+    const hMin = 55;
+    const hMax = 85;
+    const maxDt = Math.max(1, ...curve.map((pt) => pt.max_delay_days)) * 1.12;
+    const toX = (h0: number) => px + ((h0 - hMin) / (hMax - hMin)) * pw;
+    const toY = (dt: number) => py + ph - (Math.max(0, dt) / maxDt) * ph;
+
+    // Reference vertical lines for Planck (67.4) and SH0ES (73.3)
+    const drawRef = (h0: number, color: string, label: string) => {
+      const rx = toX(h0);
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(rx, py);
+      ctx.lineTo(rx, py + ph);
+      ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = color;
+      ctx.font = `10px ${UI_SANS}`;
+      ctx.fillText(label, rx + 3, py + 12);
+    };
+    drawRef(67.4, '#60a5fa', 'Planck 67.4');
+    drawRef(73.3, '#f59e0b', 'SH0ES 73.3');
+
+    // Plot max time-delay curve
+    ctx.strokeStyle = '#34d399';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    curve.forEach((pt, idx) => {
+      const cx = toX(pt.h0_kms_mpc);
+      const cy = toY(pt.max_delay_days);
+      if (idx === 0) ctx.moveTo(cx, cy);
+      else ctx.lineTo(cx, cy);
+    });
+    ctx.stroke();
+
+    // Active H_0 marker
+    const curX = toX(this.params.h0KmsMpc);
+    const curY = toY(this.data!.summary.max_time_delay_days);
+    ctx.fillStyle = '#f43f5e';
+    ctx.beginPath();
+    ctx.arc(curX, curY, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = text;
+    ctx.font = `600 12px ${UI_SANS}`;
+    ctx.fillText('Time-Delay Cosmography: Delta t vs H0', px, py - 10);
+
+    ctx.fillStyle = muted;
+    ctx.font = `10px ${UI_SANS}`;
+    ctx.fillText('H0 [km/s/Mpc]', px + pw / 2 - 34, py + ph + 22);
+    ctx.fillText(`${maxDt.toFixed(0)} d`, x0 + 6, py + 10);
+    ctx.fillText('0 d', x0 + 18, py + ph);
+  }
+
+  private drawPointCloud(
+    ctx: CanvasRenderingContext2D,
+    pts: CurvePoint2D[],
+    toPx: (ax: number, ay: number) => [number, number],
+    color: string,
+    radius: number,
+  ): void {
+    ctx.fillStyle = color;
+    for (let i = 0; i < pts.length; i++) {
+      const [cx, cy] = toPx(pts[i].x, pts[i].y);
+      ctx.fillRect(cx - radius * 0.5, cy - radius * 0.5, radius, radius);
+    }
+  }
+}
