@@ -7347,3 +7347,179 @@ use std::io::Read;
         }
     }
 
+    #[tokio::test]
+    async fn test_continuum_fit_enforces_max_iter_windows_and_sigma_clip_bounds() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cont-bounds");
+        let app = build_router(state);
+        let vel_kms = vec![-100.0, -50.0, 0.0, 50.0, 100.0];
+        let flux = vec![1.0, 1.0, 0.5, 1.0, 1.0];
+
+        // 1. Reject max_iter > 32
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/spectra/continuum-fit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "vel_kms": vel_kms,
+                            "flux": flux,
+                            "max_iter": 1000
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Reject windows.len() > 256
+        let too_many_windows: Vec<[f64; 2]> = (0..300).map(|i| [i as f64, (i + 1) as f64]).collect();
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/spectra/continuum-fit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "vel_kms": vel_kms,
+                            "flux": flux,
+                            "windows": too_many_windows
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Reject non-positive sigma_clip
+        let r3 = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/spectra/continuum-fit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "vel_kms": vel_kms,
+                            "flux": flux,
+                            "sigma_clip": 0.0
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_compound_ray_cast_rejects_excessive_wrap_amplification() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-compound-wraps");
+        let app = build_router(state);
+
+        // Request total_length_kpc / box_size_kpc >> 256 -> 400 Bad Request
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/raycast/compound")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "object_id": "cgm-488530",
+                            "origin_kpc": [0.0, 0.0, 0.0],
+                            "direction": [1.0, 0.0, 0.0],
+                            "total_length_kpc": 500_000.0,
+                            "box_size": 100.0,
+                            "include_samples": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_spectra_export_azimuthal_and_cog_offloaded_endpoints_succeed() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-offload");
+        let app = build_router(state);
+
+        // 1. Curve of Growth (spawn_blocking)
+        let r_cog = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/kinematics/cog?ion=OVI&b=10,25")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_cog.status(), StatusCode::OK);
+
+        // 2. Azimuthal profile (spawn_blocking)
+        let r_az = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/kinematics/azimuthal")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "az_deg": [5.0, 20.0, 45.0, 75.0, 88.0],
+                            "log_n": [14.2, 13.8, 13.5, 14.5, 14.9],
+                            "threshold": 14.0,
+                            "n_bins": 3
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_az.status(), StatusCode::OK);
+
+        // 3. Spectrum export ASCII & FITS (spawn_blocking)
+        for fmt in ["ascii", "fits"] {
+            let r_exp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/spectrum/export")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "format": fmt,
+                                "object": "TNG50-472",
+                                "ion": "OVI",
+                                "vel_kms": [-100.0, 0.0, 100.0],
+                                "flux": [1.0, 0.4, 1.0],
+                                "error": [0.02, 0.02, 0.02],
+                                "tau": [0.0, 0.9, 0.0]
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_exp.status(), StatusCode::OK);
+        }
+    }
+
+

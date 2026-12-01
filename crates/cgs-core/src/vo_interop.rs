@@ -385,8 +385,33 @@ fn find_tag_block<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     Some(&xml[open_end..close_start])
 }
 
+/// Maximum VOTable XML input size accepted by [`parse_votable_xml`] (512 KiB).
+pub const MAX_VOTABLE_XML_BYTES: usize = 512 * 1024;
+/// Maximum number of `<PARAM>` elements accepted by [`parse_votable_xml`].
+pub const MAX_VOTABLE_PARAMS: usize = 512;
+/// Maximum number of `<FIELD>` elements accepted by [`parse_votable_xml`].
+pub const MAX_VOTABLE_FIELDS: usize = 512;
+/// Maximum number of `<TR>` rows accepted by [`parse_votable_xml`].
+pub const MAX_VOTABLE_ROWS: usize = 50_000;
+/// Maximum total `<TD>` cells accepted by [`parse_votable_xml`].
+pub const MAX_VOTABLE_CELLS: usize = 500_000;
+
+/// Maximum row count accepted by dynamic catalog VOTable builders.
+pub const MAX_DYNAMIC_CATALOG_ROWS: usize = 10_000;
+/// Maximum distinct column count accepted by dynamic catalog VOTable builders.
+pub const MAX_DYNAMIC_CATALOG_COLS: usize = 256;
+/// Maximum `rows * cols` cell count accepted by dynamic catalog VOTable builders.
+pub const MAX_DYNAMIC_CATALOG_CELLS: usize = 500_000;
+
 /// Parse an IVOA VOTable 1.3/1.4 XML string (`TABLEDATA`) into a [`VotableDocument`].
 pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
+    if xml.len() > MAX_VOTABLE_XML_BYTES {
+        return Err(format!(
+            "VOTable XML size ({} bytes) exceeds maximum allowed {} bytes",
+            xml.len(),
+            MAX_VOTABLE_XML_BYTES
+        ));
+    }
     if !xml.contains("<VOTABLE") {
         return Err("Missing <VOTABLE> root element".to_string());
     }
@@ -423,6 +448,7 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
     // Parse <PARAM> elements
     let mut params = Vec::new();
     let mut cursor = 0usize;
+    let mut no_more_param_close = false;
     while let Some(rel) = xml[cursor..].find("<PARAM") {
         let start = cursor + rel;
         let Some(end_rel) = xml[start..].find('>') else {
@@ -432,10 +458,16 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
         let tag = &xml[start..tag_end];
         let self_closing = tag.ends_with("/>");
         let param_desc = if !self_closing {
-            if let Some(close_rel) = xml[tag_end..].find("</PARAM>") {
-                let inner = &xml[tag_end..tag_end + close_rel];
-                cursor = tag_end + close_rel + "</PARAM>".len();
-                find_tag_block(inner, "DESCRIPTION").map(|d| unescape_xml(d.trim()))
+            if !no_more_param_close {
+                if let Some(close_rel) = xml[tag_end..].find("</PARAM>") {
+                    let inner = &xml[tag_end..tag_end + close_rel];
+                    cursor = tag_end + close_rel + "</PARAM>".len();
+                    find_tag_block(inner, "DESCRIPTION").map(|d| unescape_xml(d.trim()))
+                } else {
+                    no_more_param_close = true;
+                    cursor = tag_end;
+                    None
+                }
             } else {
                 cursor = tag_end;
                 None
@@ -445,6 +477,11 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
             None
         };
         if let Some(name) = extract_xml_attr(tag, "name") {
+            if params.len() >= MAX_VOTABLE_PARAMS {
+                return Err(format!(
+                    "VOTable <PARAM> count exceeds maximum allowed {MAX_VOTABLE_PARAMS}"
+                ));
+            }
             let value = extract_xml_attr(tag, "value").unwrap_or_default();
             let datatype = extract_xml_attr(tag, "datatype")
                 .map(|d| VotableDatatype::from_xml_str(&d))
@@ -464,6 +501,7 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
     // Parse <FIELD> elements
     let mut fields = Vec::new();
     cursor = 0;
+    let mut no_more_field_close = false;
     while let Some(rel) = xml[cursor..].find("<FIELD") {
         let start = cursor + rel;
         let Some(end_rel) = xml[start..].find('>') else {
@@ -473,10 +511,16 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
         let tag = &xml[start..tag_end];
         let self_closing = tag.ends_with("/>");
         let field_desc = if !self_closing {
-            if let Some(close_rel) = xml[tag_end..].find("</FIELD>") {
-                let inner = &xml[tag_end..tag_end + close_rel];
-                cursor = tag_end + close_rel + "</FIELD>".len();
-                find_tag_block(inner, "DESCRIPTION").map(|d| unescape_xml(d.trim()))
+            if !no_more_field_close {
+                if let Some(close_rel) = xml[tag_end..].find("</FIELD>") {
+                    let inner = &xml[tag_end..tag_end + close_rel];
+                    cursor = tag_end + close_rel + "</FIELD>".len();
+                    find_tag_block(inner, "DESCRIPTION").map(|d| unescape_xml(d.trim()))
+                } else {
+                    no_more_field_close = true;
+                    cursor = tag_end;
+                    None
+                }
             } else {
                 cursor = tag_end;
                 None
@@ -485,6 +529,11 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
             cursor = tag_end;
             None
         };
+        if fields.len() >= MAX_VOTABLE_FIELDS {
+            return Err(format!(
+                "VOTable <FIELD> count exceeds maximum allowed {MAX_VOTABLE_FIELDS}"
+            ));
+        }
         let name = extract_xml_attr(tag, "name")
             .or_else(|| extract_xml_attr(tag, "ID"))
             .unwrap_or_else(|| format!("col_{}", fields.len()));
@@ -509,6 +558,7 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
 
     // Parse <TABLEDATA><TR><TD>...</TD></TR></TABLEDATA>
     let mut rows = Vec::new();
+    let mut total_cells = 0usize;
     if let Some(td_block) = find_tag_block(xml, "TABLEDATA") {
         let mut tr_pos = 0usize;
         while let Some(tr_rel) = td_block[tr_pos..].find("<TR") {
@@ -520,19 +570,32 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
             let Some(tr_close_rel) = td_block[tr_body_start..].find("</TR>") else {
                 break;
             };
+            if rows.len() >= MAX_VOTABLE_ROWS {
+                return Err(format!(
+                    "VOTable <TR> row count exceeds maximum allowed {MAX_VOTABLE_ROWS}"
+                ));
+            }
             let tr_body = &td_block[tr_body_start..tr_body_start + tr_close_rel];
             tr_pos = tr_body_start + tr_close_rel + "</TR>".len();
 
-            let mut row = Vec::with_capacity(fields.len());
+            // Do not pre-allocate `fields.len()` per row: untrusted XML can pair many
+            // <FIELD> tags with thousands of empty <TR></TR> rows to amplify memory.
+            let mut row = Vec::new();
             let mut cell_pos = 0usize;
             while let Some(td_rel) = tr_body[cell_pos..].find("<TD") {
                 let td_start = cell_pos + td_rel;
                 let Some(td_open_end) = tr_body[td_start..].find('>') else {
                     break;
                 };
+                if total_cells >= MAX_VOTABLE_CELLS {
+                    return Err(format!(
+                        "VOTable total <TD> cell count exceeds maximum allowed {MAX_VOTABLE_CELLS}"
+                    ));
+                }
                 let td_tag = &tr_body[td_start..=td_start + td_open_end];
                 if td_tag.ends_with("/>") {
                     row.push(String::new());
+                    total_cells += 1;
                     cell_pos = td_start + td_open_end + 1;
                     continue;
                 }
@@ -542,6 +605,7 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
                 };
                 let cell_raw = &tr_body[td_body_start..td_body_start + td_close_rel];
                 row.push(unescape_xml(cell_raw.trim()));
+                total_cells += 1;
                 cell_pos = td_body_start + td_close_rel + "</TD>".len();
             }
             rows.push(row);
@@ -1335,21 +1399,76 @@ pub fn build_catalog_table_votable(table: &CatalogTable, max_rows: usize) -> Vot
     }
 }
 
+/// Validate dynamic catalog row/column/cell caps before materializing a dense VOTable.
+pub fn validate_dynamic_catalog_rows(json_rows: &[Map<String, Value>]) -> Result<(), String> {
+    if json_rows.len() > MAX_DYNAMIC_CATALOG_ROWS {
+        return Err(format!(
+            "catalog_rows count ({}) exceeds maximum allowed {MAX_DYNAMIC_CATALOG_ROWS}",
+            json_rows.len()
+        ));
+    }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for row in json_rows {
+        for key in row.keys() {
+            if seen.insert(key.as_str()) && seen.len() > MAX_DYNAMIC_CATALOG_COLS {
+                return Err(format!(
+                    "catalog_rows distinct column count exceeds maximum allowed {MAX_DYNAMIC_CATALOG_COLS}"
+                ));
+            }
+        }
+    }
+    let cells = json_rows.len().saturating_mul(seen.len());
+    if cells > MAX_DYNAMIC_CATALOG_CELLS {
+        return Err(format!(
+            "catalog_rows dense cell count ({} rows x {} cols = {cells}) exceeds maximum allowed {MAX_DYNAMIC_CATALOG_CELLS}",
+            json_rows.len(),
+            seen.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Fallible version of [`build_dynamic_catalog_votable`] that rejects inputs exceeding
+/// [`MAX_DYNAMIC_CATALOG_ROWS`], [`MAX_DYNAMIC_CATALOG_COLS`], or [`MAX_DYNAMIC_CATALOG_CELLS`].
+pub fn try_build_dynamic_catalog_votable(
+    table_name: &str,
+    description: &str,
+    json_rows: &[Map<String, Value>],
+) -> Result<VotableDocument, String> {
+    validate_dynamic_catalog_rows(json_rows)?;
+    Ok(build_dynamic_catalog_votable(
+        table_name,
+        description,
+        json_rows,
+    ))
+}
+
 /// Build an IVOA VOTable 1.4 document from dynamic JSON row objects (e.g., active sightline catalog or atlas slice).
+/// Enforces strict row, column, and dense cell caps so untrusted inputs cannot trigger quadratic OOM.
 pub fn build_dynamic_catalog_votable(
     table_name: &str,
     description: &str,
     json_rows: &[Map<String, Value>],
 ) -> VotableDocument {
+    let capped_rows = &json_rows[..json_rows.len().min(MAX_DYNAMIC_CATALOG_ROWS)];
     let mut col_names: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    for row in json_rows {
+    'outer: for row in capped_rows {
         for key in row.keys() {
             if seen.insert(key.clone()) {
                 col_names.push(key.clone());
+                if col_names.len() >= MAX_DYNAMIC_CATALOG_COLS {
+                    break 'outer;
+                }
             }
         }
     }
+    let max_rows_for_cells = if col_names.is_empty() {
+        capped_rows.len()
+    } else {
+        (MAX_DYNAMIC_CATALOG_CELLS / col_names.len()).min(capped_rows.len())
+    };
+    let effective_rows = &capped_rows[..max_rows_for_cells];
 
     let fields: Vec<VotableField> = col_names
         .iter()
@@ -1357,7 +1476,7 @@ pub fn build_dynamic_catalog_votable(
             let mut has_num = false;
             let mut has_str = false;
             let mut all_int = true;
-            for row in json_rows {
+            for row in effective_rows {
                 match row.get(name) {
                     Some(Value::Number(n)) => {
                         has_num = true;
@@ -1398,7 +1517,7 @@ pub fn build_dynamic_catalog_votable(
         })
         .collect();
 
-    let rows: Vec<Vec<String>> = json_rows
+    let rows: Vec<Vec<String>> = effective_rows
         .iter()
         .map(|row| {
             col_names

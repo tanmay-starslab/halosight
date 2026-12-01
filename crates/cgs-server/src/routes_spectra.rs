@@ -359,12 +359,20 @@ pub(crate) async fn kinematics_cog_handler(Query(q): Query<KinematicsCogQuery>) 
         }
     };
 
-    match compute_cog_curves(&q.ion, &b_values) {
-        Some(cog) => (StatusCode::OK, Json::<CogResponse>(cog)).into_response(),
-        None => (
+    let ion = q.ion;
+    match tokio::task::spawn_blocking(move || compute_cog_curves(&ion, &b_values)).await {
+        Ok(Some(cog)) => (StatusCode::OK, Json::<CogResponse>(cog)).into_response(),
+        Ok(None) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": format!("Unknown ion '{}'", q.ion),
+                "error": "Unknown ion requested for Curve of Growth",
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("Curve of Growth worker failed: {e}"),
             })),
         )
             .into_response(),
@@ -521,6 +529,41 @@ pub(crate) async fn spectra_continuum_fit_handler(
         )
             .into_response();
     }
+    if req.max_iter > cgs_core::kinematics::MAX_CONTINUUM_ITER {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "max_iter ({}) exceeds maximum allowed {}",
+                    req.max_iter,
+                    cgs_core::kinematics::MAX_CONTINUUM_ITER
+                ),
+            })),
+        )
+            .into_response();
+    }
+    if req.windows.len() > cgs_core::kinematics::MAX_CONTINUUM_WINDOWS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "windows count ({}) exceeds maximum allowed {}",
+                    req.windows.len(),
+                    cgs_core::kinematics::MAX_CONTINUUM_WINDOWS
+                ),
+            })),
+        )
+            .into_response();
+    }
+    if !req.sigma_clip.is_finite() || req.sigma_clip <= 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "sigma_clip must be a positive finite number",
+            })),
+        )
+            .into_response();
+    }
 
     let task = tokio::task::spawn_blocking(move || {
         let windows: Vec<(f64, f64)> = req.windows.iter().map(|&[a, b]| (a, b)).collect();
@@ -649,8 +692,24 @@ pub(crate) async fn kinematics_azimuthal_handler(Json(req): Json<KinematicsAzimu
             .into_response();
     }
 
-    let res = compute_azimuthal_profile(&req.az_deg, &req.log_n, req.threshold, req.n_bins);
-    (StatusCode::OK, Json::<AzimuthalProfileResult>(res)).into_response()
+    let az_deg = req.az_deg;
+    let log_n = req.log_n;
+    let threshold = req.threshold;
+    let n_bins = req.n_bins;
+    match tokio::task::spawn_blocking(move || {
+        compute_azimuthal_profile(&az_deg, &log_n, threshold, n_bins)
+    })
+    .await
+    {
+        Ok(res) => (StatusCode::OK, Json::<AzimuthalProfileResult>(res)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("Azimuthal profile worker failed: {e}"),
+            })),
+        )
+            .into_response(),
+    }
 }
 
 const MAX_THERMAL_DECOMP_PAIRS: usize = 512;
@@ -1111,39 +1170,72 @@ pub(crate) async fn spectrum_export_handler(Json(req): Json<SpectrumExportReques
     let ion_tok = sanitize_filename_token(&meta.ion, "ion");
 
     match fmt.as_str() {
-        "fits" => match write_spectrum_fits_1d(&req.vel_kms, &req.flux, &req.error, &req.tau, &meta)
-        {
-            Ok(bytes) => {
-                let mut headers = HeaderMap::new();
-                headers.insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/fits"),
-                );
-                let disp = format!("attachment; filename=\"cgs_{obj_tok}_{ion_tok}.fits\"");
-                if let Ok(val) = HeaderValue::from_str(&disp) {
-                    headers.insert(header::CONTENT_DISPOSITION, val);
+        "fits" => {
+            let vel_kms = req.vel_kms;
+            let flux = req.flux;
+            let error = req.error;
+            let tau = req.tau;
+            match tokio::task::spawn_blocking(move || {
+                write_spectrum_fits_1d(&vel_kms, &flux, &error, &tau, &meta)
+            })
+            .await
+            {
+                Ok(Ok(bytes)) => {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/fits"),
+                    );
+                    let disp = format!("attachment; filename=\"cgs_{obj_tok}_{ion_tok}.fits\"");
+                    if let Ok(val) = HeaderValue::from_str(&disp) {
+                        headers.insert(header::CONTENT_DISPOSITION, val);
+                    }
+                    (StatusCode::OK, headers, bytes).into_response()
                 }
-                (StatusCode::OK, headers, bytes).into_response()
+                Ok(Err(err)) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": err.to_string() })),
+                )
+                    .into_response(),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": format!("Spectrum FITS export worker failed: {e}"),
+                    })),
+                )
+                    .into_response(),
             }
-            Err(err) => (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": err.to_string() })),
-            )
-                .into_response(),
-        },
+        }
         "ascii" => {
-            let text =
-                format_spectrum_ascii(&req.vel_kms, &req.flux, &req.error, &req.tau, &meta);
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/plain; charset=utf-8"),
-            );
-            let disp = format!("attachment; filename=\"cgs_{obj_tok}_{ion_tok}.dat\"");
-            if let Ok(val) = HeaderValue::from_str(&disp) {
-                headers.insert(header::CONTENT_DISPOSITION, val);
+            let vel_kms = req.vel_kms;
+            let flux = req.flux;
+            let error = req.error;
+            let tau = req.tau;
+            match tokio::task::spawn_blocking(move || {
+                format_spectrum_ascii(&vel_kms, &flux, &error, &tau, &meta)
+            })
+            .await
+            {
+                Ok(text) => {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/plain; charset=utf-8"),
+                    );
+                    let disp = format!("attachment; filename=\"cgs_{obj_tok}_{ion_tok}.dat\"");
+                    if let Ok(val) = HeaderValue::from_str(&disp) {
+                        headers.insert(header::CONTENT_DISPOSITION, val);
+                    }
+                    (StatusCode::OK, headers, text).into_response()
+                }
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": format!("Spectrum ASCII export worker failed: {e}"),
+                    })),
+                )
+                    .into_response(),
             }
-            (StatusCode::OK, headers, text).into_response()
         }
         other => (
             StatusCode::BAD_REQUEST,
@@ -1577,11 +1669,29 @@ pub(crate) async fn compound_ray_cast_handler(
         Err(resp) => return *resp,
     };
 
+    const MAX_COMPOUND_SERIALIZED_SAMPLES: usize = 50_000;
+    let periodic_box_kpc = cgs_core::raycast::periodic_box_size_kpc(&loaded.snapshot, &loaded.index);
+    if !periodic_box_kpc.is_finite() || periodic_box_kpc <= 0.0 {
+        return bad("Snapshot has invalid periodic box_size_kpc".to_string());
+    }
+    let effective_wraps = req.total_length_kpc / periodic_box_kpc;
+    if effective_wraps > cgs_core::raycast::MAX_COMPOUND_RAY_BOX_WRAPS as f64 {
+        return bad(format!(
+            "total_length_kpc / box_size_kpc ({effective_wraps:.1}) exceeds maximum allowed {} wraps",
+            cgs_core::raycast::MAX_COMPOUND_RAY_BOX_WRAPS
+        ));
+    }
+
     let counters = state.counters.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     let res = tokio::task::spawn_blocking(move || {
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
         let t_total = std::time::Instant::now();
         let z0 = req.z_start.unwrap_or(loaded.snapshot.meta.redshift).max(0.0);
-        let mut compound = cgs_core::cast_compound_periodic_ray(
+        let mut compound = cgs_core::raycast::cast_compound_periodic_ray_cancellable(
             &loaded.snapshot,
             &loaded.index,
             req.origin_kpc,
@@ -1589,7 +1699,11 @@ pub(crate) async fn compound_ray_cast_handler(
             req.total_length_kpc,
             z0,
             req.hubble_flow,
-        );
+            Some(&cancelled),
+        )?;
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
         if model != IonizationModel::Cloudy17Fg11 {
             // Re-evaluate per-sample ion densities at each sample's local z(s) under active model
             let mut cols = [0.0_f64; 16];
@@ -1599,6 +1713,9 @@ pub(crate) async fn compound_ray_cast_handler(
                 .iter_mut()
                 .zip(compound.sample_redshifts.iter())
             {
+                if cancelled.load(Ordering::Acquire) {
+                    return None;
+                }
                 let dens = cgs_core::all_16_ion_densities_with_model(
                     sample.nh_cm3,
                     sample.temp_k,
@@ -1613,6 +1730,9 @@ pub(crate) async fn compound_ray_cast_handler(
                 }
             }
             compound.ray.column_densities_cm2 = cols;
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return None;
         }
 
         let spectra = if req.include_spectra {
@@ -1631,13 +1751,17 @@ pub(crate) async fn compound_ray_cast_handler(
         }
 
         let num_cells_intersected = compound.ray.samples.len();
-        let (samples, sample_redshifts) = if req.include_samples {
+        let (mut samples, mut sample_redshifts) = if req.include_samples {
             (compound.ray.samples, compound.sample_redshifts)
         } else {
             (Vec::new(), Vec::new())
         };
+        if samples.len() > MAX_COMPOUND_SERIALIZED_SAMPLES {
+            samples.truncate(MAX_COMPOUND_SERIALIZED_SAMPLES);
+            sample_redshifts.truncate(MAX_COMPOUND_SERIALIZED_SAMPLES);
+        }
 
-        CompoundRayCastApiResponse {
+        Some(CompoundRayCastApiResponse {
             model: model.id(),
             model_label: model.label(),
             z_start: compound.z_start,
@@ -1660,12 +1784,13 @@ pub(crate) async fn compound_ray_cast_handler(
             sample_redshifts,
             spectra,
             elapsed_ms,
-        }
+        })
     })
     .await;
 
     match res {
-        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Some(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(None) => StatusCode::REQUEST_TIMEOUT.into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({

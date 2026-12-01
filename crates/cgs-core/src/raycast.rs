@@ -1309,6 +1309,16 @@ fn resolve_periodic_box(snapshot: &GasSnapshot, index: &SpatialIndex) -> ([f64; 
     (box_origin, l_box)
 }
 
+/// Maximum effective periodic wrap ratio (`total_length_kpc / box_size_kpc`) allowed for API requests.
+pub const MAX_COMPOUND_RAY_BOX_WRAPS: usize = 256;
+/// Hard ceiling on periodic slab-intersection wrap segments inside compound raycasting.
+pub const MAX_COMPOUND_RAY_SLAB_SEGMENTS: usize = 1_024;
+
+/// Return the resolved periodic box side length [kpc] for `snapshot` and `index`.
+pub fn periodic_box_size_kpc(snapshot: &GasSnapshot, index: &SpatialIndex) -> f64 {
+    resolve_periodic_box(snapshot, index).1
+}
+
 /// Cast a compound cosmological light-ray that wraps across periodic cubic simulation
 /// boundaries via exact slab intersection (`yt` / `Trident` `make_compound_ray`).
 ///
@@ -1326,6 +1336,42 @@ pub fn cast_compound_periodic_ray(
     z_start: f64,
     hubble_flow: bool,
 ) -> CompoundRayResult {
+    cast_compound_periodic_ray_cancellable(
+        snapshot,
+        index,
+        origin_kpc,
+        direction,
+        total_length_kpc,
+        z_start,
+        hubble_flow,
+        None,
+    )
+    .expect("uncancellable compound raycast should never return None")
+}
+
+/// Cancellable variant of [`cast_compound_periodic_ray`].
+///
+/// Periodically checks `cancelled` across wrap batches and before cell physics evaluation;
+/// returns `None` immediately when cancellation is observed.
+#[allow(clippy::too_many_arguments)]
+pub fn cast_compound_periodic_ray_cancellable(
+    snapshot: &GasSnapshot,
+    index: &SpatialIndex,
+    origin_kpc: [f64; 3],
+    direction: [f64; 3],
+    total_length_kpc: f64,
+    z_start: f64,
+    hubble_flow: bool,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<CompoundRayResult> {
+    let is_cancelled = || {
+        cancelled
+            .map(|c| c.load(std::sync::atomic::Ordering::Acquire))
+            .unwrap_or(false)
+    };
+    if is_cancelled() {
+        return None;
+    }
     let t0 = Instant::now();
     let has_bfield = snapshot.has_bfield();
     let z0 = if z_start.is_finite() {
@@ -1355,7 +1401,7 @@ pub fn cast_compound_periodic_ray(
         || dir_norm_sq <= 1e-24;
 
     if snapshot.is_empty() || effective_length_kpc <= 0.0 || invalid_ray {
-        return CompoundRayResult {
+        return Some(CompoundRayResult {
             z_start: z0,
             z_end: z0,
             delta_z: 0.0,
@@ -1381,7 +1427,7 @@ pub fn cast_compound_periodic_ray(
                 elapsed_ms: 0.0,
             },
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        };
+        });
     }
 
     let norm = (direction[0] * direction[0]
@@ -1403,7 +1449,7 @@ pub fn cast_compound_periodic_ray(
     let max_wraps = (((effective_length_kpc / l_box).ceil() as usize)
         .saturating_mul(4)
         .saturating_add(64))
-    .min(100_000);
+    .min(MAX_COMPOUND_RAY_SLAB_SEGMENTS);
 
     // 1. Precompute periodic slab-intersection segment geometry sequentially (O(N_wraps) arithmetic).
     struct WrapSpec {
@@ -1481,20 +1527,26 @@ pub fn cast_compound_periodic_ray(
         }
     }
 
-    const WRAP_TRACE_BATCH_SIZE: usize = 256;
+    const WRAP_TRACE_BATCH_SIZE: usize = 32;
 
     // 2. Precompute monotonic z(s) lookup table once (O(L_total)) and trace all periodic-wrap
     //    KD-tree segments in bounded parallel batches so per-wrap trace buffers are drained and
     //    released per batch instead of accumulating simultaneously across all wraps.
-    let (z_lut, (raw_cells, wrap_cell_counts)) = rayon::join(
+    let (z_lut, traced_opt) = rayon::join(
         || RedshiftProperLut::new(z0, effective_length_kpc),
         || {
             let mut raw_cells: Vec<(usize, f64, f64)> = Vec::new();
             let mut wrap_cell_counts: Vec<usize> = Vec::with_capacity(wrap_specs.len());
             for batch in wrap_specs.chunks(WRAP_TRACE_BATCH_SIZE) {
+                if is_cancelled() {
+                    return None;
+                }
                 let batch_traced: Vec<Vec<(usize, f64, f64)>> = batch
                     .par_iter()
                     .map(|spec| {
+                        if is_cancelled() {
+                            return Vec::new();
+                        }
                         let mut seg_cells = index.trace_voronoi_bisector_unclipped(
                             snapshot,
                             spec.origin_kpc,
@@ -1514,6 +1566,9 @@ pub fn cast_compound_periodic_ray(
                     })
                     .collect();
 
+                if is_cancelled() {
+                    return None;
+                }
                 let batch_cells: usize = batch_traced.iter().map(Vec::len).sum();
                 raw_cells.reserve(batch_cells);
                 for (spec, seg_cells) in batch.iter().zip(batch_traced) {
@@ -1523,9 +1578,14 @@ pub fn cast_compound_periodic_ray(
                     }
                 }
             }
-            (raw_cells, wrap_cell_counts)
+            Some((raw_cells, wrap_cell_counts))
         },
     );
+
+    let (raw_cells, wrap_cell_counts) = traced_opt?;
+    if is_cancelled() {
+        return None;
+    }
 
     let mut segments: Vec<CompoundRaySegment> = Vec::with_capacity(wrap_specs.len());
 
@@ -1649,7 +1709,7 @@ pub fn cast_compound_periodic_ray(
         covered_path_kpc,
     };
 
-    CompoundRayResult {
+    Some(CompoundRayResult {
         z_start: z0,
         z_end,
         delta_z,
@@ -1671,7 +1731,7 @@ pub fn cast_compound_periodic_ray(
             elapsed_ms,
         },
         elapsed_ms,
-    }
+    })
 }
 
 #[cfg(test)]

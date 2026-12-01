@@ -663,6 +663,11 @@ fn median_f64(values: &mut [f64]) -> f64 {
     }
 }
 
+/// Maximum number of continuum anchor windows accepted by [`fit_legendre_continuum`].
+pub const MAX_CONTINUUM_WINDOWS: usize = 256;
+/// Maximum number of sigma-clipping iterations accepted by [`fit_legendre_continuum`].
+pub const MAX_CONTINUUM_ITER: usize = 32;
+
 /// Fit an interactive local continuum $C(v)$ using orthonormal Legendre polynomials
 /// $P_0 \dots P_d$ ($0 \le d \le 4$) via weighted least squares with iterative $\sigma$-clipping
 /// and exact parameter covariance propagation $\sigma_C(v) = \sqrt{\mathbf{p}(u)^T \mathbf{\Sigma} \mathbf{p}(u)}$.
@@ -675,7 +680,7 @@ fn median_f64(values: &mut [f64]) -> f64 {
 ///   are considered and iterative $\sigma$-clipping rejects absorption troughs.
 /// * `degree` - Polynomial degree, clamped to `0..=4`.
 /// * `sigma_clip` - Rejection threshold in $\sigma$ (disabled if `<= 0.0` or non-finite).
-/// * `max_iter` - Maximum number of $\sigma$-clipping iterations.
+/// * `max_iter` - Maximum number of $\sigma$-clipping iterations (clamped to [`MAX_CONTINUUM_ITER`]).
 pub fn fit_legendre_continuum(
     vel_kms: &[f64],
     flux: &[f64],
@@ -687,6 +692,7 @@ pub fn fit_legendre_continuum(
 ) -> ContinuumFitResult {
     let n = vel_kms.len().min(flux.len());
     let req_degree = degree.min(4);
+    let max_iter = max_iter.min(MAX_CONTINUUM_ITER);
     if n == 0 {
         return ContinuumFitResult {
             degree: req_degree,
@@ -757,9 +763,10 @@ pub fn fit_legendre_continuum(
         })
         .collect();
 
-    // Normalize anchor windows
+    // Normalize anchor windows (capped to prevent O(N * W) DoS)
     let norm_windows: Vec<(f64, f64)> = windows
         .iter()
+        .take(MAX_CONTINUUM_WINDOWS)
         .filter_map(|&(a, b)| {
             if a.is_finite() && b.is_finite() {
                 Some(if a <= b { (a, b) } else { (b, a) })

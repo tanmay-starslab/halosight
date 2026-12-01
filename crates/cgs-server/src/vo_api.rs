@@ -18,6 +18,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use bytes::Bytes;
 use cgs_core::{
     io::{write_spectrum_fits_1d, SpectrumExportMeta},
     profiles::{compute_radial_profiles, RadialProfileRequest},
@@ -31,10 +32,10 @@ use cgs_core::{
         build_catalog_table_votable, build_dynamic_catalog_votable, build_radial_profiles_votable,
         build_samp_message, build_voigt_components_votable, build_xmlrpc_call,
         export_session_bundle, generate_citations, parse_samp_lockfile, parse_votable_xml,
-        parse_xmlrpc_response, validate_loopback_samp_url, validate_session_bundle,
-        voigt_rows_from_spectra, write_votable_xml, AbsorberSummaryRow, CitationContext,
-        SampLockfile, SessionStatePayload, VoigtComponentRow, VotableDocument, VotableField,
-        XmlRpcValue,
+        parse_xmlrpc_response, try_build_dynamic_catalog_votable, validate_dynamic_catalog_rows,
+        validate_loopback_samp_url, validate_session_bundle, voigt_rows_from_spectra,
+        write_votable_xml, AbsorberSummaryRow, CitationContext, SampLockfile, SessionStatePayload,
+        VoigtComponentRow, VotableDocument, VotableField, XmlRpcValue, MAX_VOTABLE_XML_BYTES,
     },
     voigt::{
         synthesize_all_16_ions, SynthesisConfig, MAX_FIT_PIXELS, MAX_SYNTHESIS_PIXELS,
@@ -50,9 +51,12 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_STAGED_ASSETS: usize = 32;
+const MAX_STAGED_ASSET_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STAGED_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const STAGED_ASSET_TTL: Duration = Duration::from_secs(300);
 const SAMP_OFFLINE_MSG: &str =
     "No active SAMP hub detected — launch TOPCAT, Aladin, or DS9 to enable 1-click broadcast";
 
@@ -64,33 +68,91 @@ pub struct StagedVoAsset {
     pub id: String,
     pub content_type: String,
     pub filename: String,
-    pub bytes: Vec<u8>,
+    pub bytes: Bytes,
+    created_at: Instant,
 }
 
-/// Bounded FIFO store for staged SAMP broadcast payloads.
-#[derive(Debug, Default)]
+/// Bounded FIFO + byte-budget + TTL store for staged SAMP broadcast payloads.
+#[derive(Debug)]
 pub struct VoStagedStore {
     items: VecDeque<StagedVoAsset>,
+    total_bytes: usize,
+    ttl: Duration,
+}
+
+impl Default for VoStagedStore {
+    fn default() -> Self {
+        Self {
+            items: VecDeque::new(),
+            total_bytes: 0,
+            ttl: STAGED_ASSET_TTL,
+        }
+    }
 }
 
 impl VoStagedStore {
-    pub fn insert(&mut self, content_type: impl Into<String>, filename: impl Into<String>, bytes: Vec<u8>) -> String {
+    #[cfg(test)]
+    fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            items: VecDeque::new(),
+            total_bytes: 0,
+            ttl,
+        }
+    }
+
+    fn evict_expired(&mut self) {
+        let ttl = self.ttl;
+        while let Some(front) = self.items.front() {
+            if front.created_at.elapsed() >= ttl {
+                if let Some(removed) = self.items.pop_front() {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn insert(
+        &mut self,
+        content_type: impl Into<String>,
+        filename: impl Into<String>,
+        bytes: impl Into<Bytes>,
+    ) -> Result<String, String> {
+        let bytes = bytes.into();
+        if bytes.len() > MAX_STAGED_ASSET_BYTES {
+            return Err(format!(
+                "Staged VO asset size ({} bytes) exceeds maximum allowed {MAX_STAGED_ASSET_BYTES} bytes",
+                bytes.len()
+            ));
+        }
+        self.evict_expired();
+        while self.items.len() >= MAX_STAGED_ASSETS
+            || self.total_bytes.saturating_add(bytes.len()) > MAX_STAGED_TOTAL_BYTES
+        {
+            let Some(removed) = self.items.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+        }
         let seq = STAGED_SEQ.fetch_add(1, Ordering::Relaxed);
         let id = format!("cgs-vo-{seq}");
-        if self.items.len() >= MAX_STAGED_ASSETS {
-            self.items.pop_front();
-        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
         self.items.push_back(StagedVoAsset {
             id: id.clone(),
             content_type: content_type.into(),
             filename: filename.into(),
             bytes,
+            created_at: Instant::now(),
         });
-        id
+        Ok(id)
     }
 
     pub fn get(&self, id: &str) -> Option<StagedVoAsset> {
-        self.items.iter().find(|a| a.id == id).cloned()
+        self.items
+            .iter()
+            .find(|a| a.id == id && a.created_at.elapsed() < self.ttl)
+            .cloned()
     }
 }
 
@@ -220,10 +282,24 @@ pub struct VotableJsonResponse {
     pub xml: String,
 }
 
+fn sanitize_content_disposition_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned.starts_with('.') {
+        "cgs-asset.dat".to_string()
+    } else {
+        cleaned
+    }
+}
+
 fn build_votable_for_request(
     state: &AppState,
     req: &VotableExportRequest,
-) -> (VotableDocument, String) {
+) -> Result<(VotableDocument, String), String> {
     let kind = req.kind.trim().to_ascii_lowercase();
     let obj_name = req
         .object_name
@@ -259,7 +335,7 @@ fn build_votable_for_request(
                 synthesize_absorber_summary_from_state(state, req, &sightline_id, b_kpc, redshift)
             };
             let doc = build_absorber_summary_votable(obj_name, suite, redshift, &rows);
-            (doc, format!("cgs-{slug}-absorber-summary.vot"))
+            Ok((doc, format!("cgs-{slug}-absorber-summary.vot")))
         }
         "radial_profiles" | "radial" | "profiles" => {
             let loaded = resolve_active_or_object_snapshot(
@@ -275,7 +351,7 @@ fn build_votable_for_request(
             let prof = compute_radial_profiles(&loaded.snapshot, &prof_req);
             let doc = build_radial_profiles_votable(obj_name, suite, &prof);
             let slug = sanitize_filename_slug(obj_name);
-            (doc, format!("cgs-{slug}-radial-profiles.vot"))
+            Ok((doc, format!("cgs-{slug}-radial-profiles.vot")))
         }
         "catalog" | "galaxies" | "sightlines" => {
             let slug = sanitize_filename_slug(obj_name);
@@ -290,15 +366,15 @@ fn build_votable_for_request(
                         "Sightline & galaxy catalog ({} rows) exported by Cosmic Gas Studio v{ENGINE_VERSION} for {obj_name} ({suite}).",
                         rows.len()
                     );
-                    let doc = build_dynamic_catalog_votable(&tname, &desc, rows);
-                    return (doc, format!("cgs-{slug}-catalog.vot"));
+                    let doc = try_build_dynamic_catalog_votable(&tname, &desc, rows)?;
+                    return Ok((doc, format!("cgs-{slug}-catalog.vot")));
                 }
             }
             // Priority 2: attached joined catalog table in server CatalogStore
             if let Ok(store_guard) = state.catalog_store.read() {
                 if let Some(first_table) = store_guard.tables.first() {
                     let doc = build_catalog_table_votable(first_table, 5_000);
-                    return (doc, format!("cgs-{}-catalog.vot", sanitize_filename_slug(&first_table.name)));
+                    return Ok((doc, format!("cgs-{}-catalog.vot", sanitize_filename_slug(&first_table.name))));
                 }
             }
             // Priority 3: Atlas Registry summary catalog
@@ -321,7 +397,7 @@ fn build_votable_for_request(
                 &format!("Cosmic Gas Studio v{ENGINE_VERSION} Multi-Scale Atlas Catalog"),
                 &atlas_rows,
             );
-            (doc, "cgs-atlas-catalog.vot".to_string())
+            Ok((doc, "cgs-atlas-catalog.vot".to_string()))
         }
         _ => {
             // "components" (default): Active Sightline Voigt Components & Column Densities
@@ -344,7 +420,7 @@ fn build_votable_for_request(
                 synthesize_voigt_rows_from_state(state, req, &sightline_id, b_kpc, redshift)
             };
             let doc = build_voigt_components_votable(obj_name, suite, redshift, &rows);
-            (doc, format!("cgs-{slug}-voigt-components.vot"))
+            Ok((doc, format!("cgs-{slug}-voigt-components.vot")))
         }
     }
 }
@@ -453,17 +529,33 @@ pub async fn vo_votable_handler(
 ) -> Response {
     let format = req.response_format.trim().to_ascii_lowercase();
     let kind = req.kind.trim().to_ascii_lowercase();
+    if let Some(ref rows) = req.catalog_rows {
+        if let Err(err) = validate_dynamic_catalog_rows(rows) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err })),
+            )
+                .into_response();
+        }
+    }
     let state_clone = state.clone();
 
     let built = tokio::task::spawn_blocking(move || {
-        let (doc, filename) = build_votable_for_request(&state_clone, &req);
+        let (doc, filename) = build_votable_for_request(&state_clone, &req)?;
         let xml = write_votable_xml(&doc);
-        (doc, filename, xml)
+        Ok::<_, String>((doc, filename, xml))
     })
     .await;
 
     let (doc, filename, xml) = match built {
-        Ok(v) => v,
+        Ok(Ok(v)) => v,
+        Ok(Err(err)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err })),
+            )
+                .into_response();
+        }
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -507,27 +599,72 @@ pub struct VotableParseRequest {
 
 /// `POST /api/vo/votable/parse` — Parse an uploaded IVOA VOTable XML into structured preview metadata.
 pub async fn vo_votable_parse_handler(Json(req): Json<VotableParseRequest>) -> Response {
-    let max_preview = req.max_preview_rows.unwrap_or(25).clamp(1, 200);
-    match parse_votable_xml(&req.xml) {
-        Ok(doc) => {
-            let preview_rows: Vec<Vec<String>> = doc.rows.iter().take(max_preview).cloned().collect();
+    if req.xml.len() > MAX_VOTABLE_XML_BYTES {
+        return (
+            StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "ok": true,
-                "resource_name": doc.resource_name,
-                "table_id": doc.table_id,
-                "table_name": doc.table_name,
-                "description": doc.description,
-                "coosys": doc.coosys,
-                "params": doc.params,
-                "fields": doc.fields,
-                "row_count": doc.rows.len(),
-                "preview_rows": preview_rows,
-            }))
-            .into_response()
-        }
-        Err(err) => (
+                "ok": false,
+                "error": format!(
+                    "VOTable XML size ({} bytes) exceeds maximum allowed {MAX_VOTABLE_XML_BYTES} bytes",
+                    req.xml.len()
+                )
+            })),
+        )
+            .into_response();
+    }
+    let max_preview = req.max_preview_rows.unwrap_or(25).clamp(1, 200);
+    let xml = req.xml;
+    let parsed = tokio::task::spawn_blocking(move || {
+        parse_votable_xml(&xml).map(|doc| {
+            let row_count = doc.rows.len();
+            let preview_rows: Vec<Vec<String>> = doc.rows.into_iter().take(max_preview).collect();
+            (
+                doc.resource_name,
+                doc.table_id,
+                doc.table_name,
+                doc.description,
+                doc.coosys,
+                doc.params,
+                doc.fields,
+                row_count,
+                preview_rows,
+            )
+        })
+    })
+    .await;
+
+    match parsed {
+        Ok(Ok((
+            resource_name,
+            table_id,
+            table_name,
+            description,
+            coosys,
+            params,
+            fields,
+            row_count,
+            preview_rows,
+        ))) => Json(serde_json::json!({
+            "ok": true,
+            "resource_name": resource_name,
+            "table_id": table_id,
+            "table_name": table_name,
+            "description": description,
+            "coosys": coosys,
+            "params": params,
+            "fields": fields,
+            "row_count": row_count,
+            "preview_rows": preview_rows,
+        }))
+        .into_response(),
+        Ok(Err(err)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": format!("VOTable parser worker failed: {e}") })),
         )
             .into_response(),
     }
@@ -882,6 +1019,23 @@ pub async fn execute_samp_broadcast(
         ));
     }
 
+    if let Some(ref rows) = req.catalog_rows {
+        if let Err(err) = validate_dynamic_catalog_rows(rows) {
+            return Err((StatusCode::BAD_REQUEST, err));
+        }
+    }
+    if let Some(ref prebuilt) = req.votable_xml {
+        if prebuilt.len() > MAX_VOTABLE_XML_BYTES {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "votable_xml size ({} bytes) exceeds maximum allowed {MAX_VOTABLE_XML_BYTES} bytes",
+                    prebuilt.len()
+                ),
+            ));
+        }
+    }
+
     let obj_name = req
         .object_name
         .clone()
@@ -893,162 +1047,7 @@ pub async fn execute_samp_broadcast(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("Cosmic Gas Studio - {obj_name}"));
 
-    // Stage artifact on local loopback HTTP if this MType carries a URL payload
-    let (staged_url, filename, table_id) = match mtype.as_str() {
-        "table.load.votable" => {
-            let (xml, fname) = if let Some(ref prebuilt) = req.votable_xml {
-                (prebuilt.clone(), format!("cgs-{}.vot", sanitize_filename_slug(&obj_name)))
-            } else {
-                let vot_req = VotableExportRequest {
-                    kind: req.votable_kind.clone(),
-                    response_format: "xml".into(),
-                    object_id: req.object_id.clone(),
-                    object_name: Some(obj_name.clone()),
-                    scale: req.scale.clone(),
-                    suite: req.suite.clone(),
-                    redshift: req.redshift,
-                    impact_b_kpc: req.impact_b_kpc,
-                    sightline_id: None,
-                    resolving_power: None,
-                    snr: None,
-                    n_bins: None,
-                    components: req.components.clone(),
-                    absorber_summary: None,
-                    catalog_rows: req.catalog_rows.clone(),
-                    table_name: Some(display_name.clone()),
-                };
-                let state_clone = state.clone();
-                tokio::task::spawn_blocking(move || {
-                    let (doc, fname) = build_votable_for_request(&state_clone, &vot_req);
-                    (write_votable_xml(&doc), fname)
-                })
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("VOTable staging failed: {e}")))?
-            };
-            let asset_id = state
-                .vo_staged
-                .write()
-                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Staged store lock error".into()))?
-                .insert("application/x-votable+xml; charset=utf-8", fname.clone(), xml.into_bytes());
-            (
-                Some(format!("{base_url}/api/vo/temp/{asset_id}.vot")),
-                Some(fname),
-                Some(asset_id),
-            )
-        }
-        "image.load.fits" => {
-            let state_clone = state.clone();
-            let oid = req.object_id.clone();
-            let scale = req.scale.clone();
-            let suite = req.suite.clone();
-            let map_kind_raw = req.map_kind.clone().unwrap_or_else(|| "xray_sb".into());
-            let (fits_bytes, fname) = tokio::task::spawn_blocking(move || {
-                let loaded = resolve_active_or_object_snapshot(
-                    &state_clone,
-                    oid.as_deref(),
-                    scale.as_deref(),
-                    suite.as_deref(),
-                );
-                let kind = match map_kind_raw.to_ascii_lowercase().as_str() {
-                    "compton_y" | "sz" => ProjectionMapKind::ComptonY,
-                    "frb_dm" | "dm" => ProjectionMapKind::FrbDm,
-                    "faraday_rm" | "rm" => ProjectionMapKind::FaradayRm,
-                    _ => ProjectionMapKind::XraySoftSb,
-                };
-                let cfg = ProjectionConfig {
-                    maps: vec![kind],
-                    size: 96,
-                    half_extent_kpc: 0.0,
-                    camera: ProjectionCamera::from_view_name(&loaded.snapshot, "face"),
-                };
-                let bundle = project_multi_messenger_maps(&loaded.snapshot, &cfg);
-                let bytes = bundle
-                    .maps
-                    .first()
-                    .map(|m| export_projected_map_fits(&bundle, m))
-                    .unwrap_or_default();
-                let slug = sanitize_filename_slug(&loaded.snapshot.meta.name);
-                (bytes, format!("cgs-{slug}-{map_kind_raw}.fits"))
-            })
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("FITS map staging failed: {e}")))?;
-
-            let asset_id = state
-                .vo_staged
-                .write()
-                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Staged store lock error".into()))?
-                .insert("application/fits", fname.clone(), fits_bytes);
-            (
-                Some(format!("{base_url}/api/vo/temp/{asset_id}.fits")),
-                Some(fname),
-                Some(asset_id),
-            )
-        }
-        "spectrum.load.ssa-generic" => {
-            let state_clone = state.clone();
-            let oid = req.object_id.clone();
-            let scale = req.scale.clone();
-            let suite = req.suite.clone();
-            let b_kpc = req.impact_b_kpc.unwrap_or(45.0).max(0.0);
-            let redshift = req.redshift.unwrap_or(0.0);
-            let obj_label = obj_name.clone();
-            let (fits_bytes, fname) = tokio::task::spawn_blocking(move || {
-                let loaded = resolve_active_or_object_snapshot(
-                    &state_clone,
-                    oid.as_deref(),
-                    scale.as_deref(),
-                    suite.as_deref(),
-                );
-                let ray_res = loaded
-                    .index
-                    .cast_ray(&loaded.snapshot, &vo_full_box_ray(&loaded, b_kpc, redshift));
-                let synth_cfg = redshift_space_window(&ray_res.samples, SynthesisConfig::default());
-                let spectra = synthesize_all_16_ions(&ray_res.samples, &synth_cfg);
-                let spec = spectra
-                    .iter()
-                    .find(|s| s.name == "OVI")
-                    .or_else(|| spectra.first());
-                let bytes = if let Some(sp) = spec {
-                    let meta = SpectrumExportMeta {
-                        object: obj_label.clone(),
-                        ion: sp.label.clone(),
-                        lambda_rest_a: sp.lambda_a,
-                        redshift,
-                        resolving_power: 18_000.0,
-                        snr: 25.0,
-                    };
-                    write_spectrum_fits_1d(
-                        &sp.velocity_kms,
-                        &sp.flux_observed,
-                        &sp.flux_err,
-                        &sp.tau,
-                        &meta,
-                    )
-                    .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                let slug = sanitize_filename_slug(&obj_label);
-                (bytes, format!("cgs-{slug}-spectrum.fits"))
-            })
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("1D FITS spectrum staging failed: {e}")))?;
-
-            let asset_id = state
-                .vo_staged
-                .write()
-                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Staged store lock error".into()))?
-                .insert("application/fits", fname.clone(), fits_bytes);
-            (
-                Some(format!("{base_url}/api/vo/temp/{asset_id}.fits")),
-                Some(fname),
-                Some(asset_id),
-            )
-        }
-        _ => (None, None, None),
-    };
-
-    // Connect to local SAMP hub, register, declareMetadata, notifyAll, and unregister cleanly
+    // Verify local SAMP hub availability and register BEFORE staging any asset in memory
     let (_path, lockfile) = match load_local_samp_lockfile(lockfile_override).await {
         Ok(v) => v,
         Err(msg) => {
@@ -1056,8 +1055,8 @@ pub async fn execute_samp_broadcast(
                 ok: false,
                 hub_detected: false,
                 mtype,
-                staged_url,
-                filename,
+                staged_url: None,
+                filename: None,
                 hub_url: None,
                 recipients_notified: 0,
                 status_message: msg,
@@ -1079,8 +1078,8 @@ pub async fn execute_samp_broadcast(
                 ok: false,
                 hub_detected: false,
                 mtype,
-                staged_url,
-                filename,
+                staged_url: None,
+                filename: None,
                 hub_url: Some(lockfile.hub_xmlrpc_url),
                 recipients_notified: 0,
                 status_message: SAMP_OFFLINE_MSG.to_string(),
@@ -1100,13 +1099,242 @@ pub async fn execute_samp_broadcast(
             ok: false,
             hub_detected: true,
             mtype,
-            staged_url,
-            filename,
+            staged_url: None,
+            filename: None,
             hub_url: Some(lockfile.hub_xmlrpc_url),
             recipients_notified: 0,
             status_message: "SAMP hub registration did not return samp.private-key".to_string(),
         });
     }
+
+    // Stage artifact on local loopback HTTP only after confirming an active SAMP hub registration
+    type StagedArtifact = (Option<String>, Option<String>, Option<String>);
+    let stage_result: Result<StagedArtifact, (StatusCode, String)> =
+        match mtype.as_str() {
+            "table.load.votable" => {
+                let built: Result<(String, String), (StatusCode, String)> =
+                    if let Some(prebuilt) = req.votable_xml.clone() {
+                        let fname = format!("cgs-{}.vot", sanitize_filename_slug(&obj_name));
+                        tokio::task::spawn_blocking(move || {
+                            let doc = parse_votable_xml(&prebuilt)?;
+                            Ok::<_, String>((write_votable_xml(&doc), fname))
+                        })
+                        .await
+                        .map_err(|e| {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("VOTable validation failed: {e}"),
+                            )
+                        })
+                        .and_then(|r| r.map_err(|e| (StatusCode::BAD_REQUEST, e)))
+                    } else {
+                        let vot_req = VotableExportRequest {
+                            kind: req.votable_kind.clone(),
+                            response_format: "xml".into(),
+                            object_id: req.object_id.clone(),
+                            object_name: Some(obj_name.clone()),
+                            scale: req.scale.clone(),
+                            suite: req.suite.clone(),
+                            redshift: req.redshift,
+                            impact_b_kpc: req.impact_b_kpc,
+                            sightline_id: None,
+                            resolving_power: None,
+                            snr: None,
+                            n_bins: None,
+                            components: req.components.clone(),
+                            absorber_summary: None,
+                            catalog_rows: req.catalog_rows.clone(),
+                            table_name: Some(display_name.clone()),
+                        };
+                        let state_clone = state.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let (doc, fname) = build_votable_for_request(&state_clone, &vot_req)?;
+                            Ok::<_, String>((write_votable_xml(&doc), fname))
+                        })
+                        .await
+                        .map_err(|e| {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("VOTable staging failed: {e}"),
+                            )
+                        })
+                        .and_then(|r| r.map_err(|e| (StatusCode::BAD_REQUEST, e)))
+                    };
+                built.and_then(|(xml, fname)| {
+                    let asset_id = state
+                        .vo_staged
+                        .write()
+                        .map_err(|_| {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "Staged store lock error".into(),
+                            )
+                        })?
+                        .insert(
+                            "application/x-votable+xml; charset=utf-8",
+                            fname.clone(),
+                            xml.into_bytes(),
+                        )
+                        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+                    Ok((
+                        Some(format!("{base_url}/api/vo/temp/{asset_id}.vot")),
+                        Some(fname),
+                        Some(asset_id),
+                    ))
+                })
+            }
+            "image.load.fits" => {
+                let state_clone = state.clone();
+                let oid = req.object_id.clone();
+                let scale = req.scale.clone();
+                let suite = req.suite.clone();
+                let map_kind_raw = req.map_kind.clone().unwrap_or_else(|| "xray_sb".into());
+                let built = tokio::task::spawn_blocking(move || {
+                    let loaded = resolve_active_or_object_snapshot(
+                        &state_clone,
+                        oid.as_deref(),
+                        scale.as_deref(),
+                        suite.as_deref(),
+                    );
+                    let (kind, canonical_kind) = match map_kind_raw.to_ascii_lowercase().as_str() {
+                        "compton_y" | "sz" => (ProjectionMapKind::ComptonY, "compton_y"),
+                        "frb_dm" | "dm" => (ProjectionMapKind::FrbDm, "frb_dm"),
+                        "faraday_rm" | "rm" => (ProjectionMapKind::FaradayRm, "faraday_rm"),
+                        _ => (ProjectionMapKind::XraySoftSb, "xray_sb"),
+                    };
+                    let cfg = ProjectionConfig {
+                        maps: vec![kind],
+                        size: 96,
+                        half_extent_kpc: 0.0,
+                        camera: ProjectionCamera::from_view_name(&loaded.snapshot, "face"),
+                    };
+                    let bundle = project_multi_messenger_maps(&loaded.snapshot, &cfg);
+                    let bytes = bundle
+                        .maps
+                        .first()
+                        .map(|m| export_projected_map_fits(&bundle, m))
+                        .unwrap_or_default();
+                    let slug = sanitize_filename_slug(&loaded.snapshot.meta.name);
+                    (bytes, format!("cgs-{slug}-{canonical_kind}.fits"))
+                })
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("FITS map staging failed: {e}"),
+                    )
+                });
+
+                built.and_then(|(fits_bytes, fname)| {
+                    let asset_id = state
+                        .vo_staged
+                        .write()
+                        .map_err(|_| {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "Staged store lock error".into(),
+                            )
+                        })?
+                        .insert("application/fits", fname.clone(), fits_bytes)
+                        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+                    Ok((
+                        Some(format!("{base_url}/api/vo/temp/{asset_id}.fits")),
+                        Some(fname),
+                        Some(asset_id),
+                    ))
+                })
+            }
+            "spectrum.load.ssa-generic" => {
+                let state_clone = state.clone();
+                let oid = req.object_id.clone();
+                let scale = req.scale.clone();
+                let suite = req.suite.clone();
+                let b_kpc = req.impact_b_kpc.unwrap_or(45.0).max(0.0);
+                let redshift = req.redshift.unwrap_or(0.0);
+                let obj_label = obj_name.clone();
+                let built = tokio::task::spawn_blocking(move || {
+                    let loaded = resolve_active_or_object_snapshot(
+                        &state_clone,
+                        oid.as_deref(),
+                        scale.as_deref(),
+                        suite.as_deref(),
+                    );
+                    let ray_res = loaded
+                        .index
+                        .cast_ray(&loaded.snapshot, &vo_full_box_ray(&loaded, b_kpc, redshift));
+                    let synth_cfg =
+                        redshift_space_window(&ray_res.samples, SynthesisConfig::default());
+                    let spectra = synthesize_all_16_ions(&ray_res.samples, &synth_cfg);
+                    let spec = spectra
+                        .iter()
+                        .find(|s| s.name == "OVI")
+                        .or_else(|| spectra.first());
+                    let bytes = if let Some(sp) = spec {
+                        let meta = SpectrumExportMeta {
+                            object: obj_label.clone(),
+                            ion: sp.label.clone(),
+                            lambda_rest_a: sp.lambda_a,
+                            redshift,
+                            resolving_power: 18_000.0,
+                            snr: 25.0,
+                        };
+                        write_spectrum_fits_1d(
+                            &sp.velocity_kms,
+                            &sp.flux_observed,
+                            &sp.flux_err,
+                            &sp.tau,
+                            &meta,
+                        )
+                        .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let slug = sanitize_filename_slug(&obj_label);
+                    (bytes, format!("cgs-{slug}-spectrum.fits"))
+                })
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("1D FITS spectrum staging failed: {e}"),
+                    )
+                });
+
+                built.and_then(|(fits_bytes, fname)| {
+                    let asset_id = state
+                        .vo_staged
+                        .write()
+                        .map_err(|_| {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "Staged store lock error".into(),
+                            )
+                        })?
+                        .insert("application/fits", fname.clone(), fits_bytes)
+                        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+                    Ok((
+                        Some(format!("{base_url}/api/vo/temp/{asset_id}.fits")),
+                        Some(fname),
+                        Some(asset_id),
+                    ))
+                })
+            }
+            _ => Ok((None, None, None)),
+        };
+
+    let (staged_url, filename, table_id) = match stage_result {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = samp_xmlrpc_post(
+                &state.samp_http_client,
+                &lockfile.hub_xmlrpc_url,
+                "samp.hub.unregister",
+                &[XmlRpcValue::String(priv_key)],
+            )
+            .await;
+            return Err(err);
+        }
+    };
 
     let mut meta = BTreeMap::new();
     meta.insert("samp.name".into(), XmlRpcValue::String("Cosmic Gas Studio".into()));
@@ -1212,9 +1440,19 @@ pub async fn vo_samp_staged_handler(
             if let Ok(ct) = HeaderValue::from_str(&a.content_type) {
                 headers.insert(header::CONTENT_TYPE, ct);
             }
-            if let Ok(cd) = HeaderValue::from_str(&format!("inline; filename=\"{}\"", a.filename)) {
+            let safe_name = sanitize_content_disposition_filename(&a.filename);
+            if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\""))
+            {
                 headers.insert(header::CONTENT_DISPOSITION, cd);
             }
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            headers.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("default-src 'none'; sandbox"),
+            );
             (StatusCode::OK, headers, a.bytes).into_response()
         }
         None => (
@@ -1824,5 +2062,384 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn api_votable_parse_enforces_size_field_row_caps_and_linear_time() {
+        let app = build_router(test_state());
+
+        // 1. Oversized XML (> 512 KiB) rejected with 400 Bad Request
+        let oversized = format!(
+            "<VOTABLE><RESOURCE><TABLE><FIELD name=\"a\"/><DATA><TABLEDATA>{}</TABLEDATA></DATA></TABLE></RESOURCE></VOTABLE>",
+            "A".repeat(MAX_VOTABLE_XML_BYTES + 1024)
+        );
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vo/votable/parse")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "xml": oversized }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Excessive <FIELD> count (> 512) rejected with 400 Bad Request
+        let many_fields = format!(
+            "<VOTABLE><RESOURCE><TABLE>{}<DATA><TABLEDATA></TABLEDATA></DATA></TABLE></RESOURCE></VOTABLE>",
+            "<FIELD name=\"c\"/>".repeat(520)
+        );
+        let resp2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vo/votable/parse")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "xml": many_fields }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Many <FIELD> tags + thousands of empty <TR></TR> rows does not OOM
+        let empty_rows_xml = format!(
+            "<VOTABLE><RESOURCE><TABLE>{}<DATA><TABLEDATA>{}</TABLEDATA></DATA></TABLE></RESOURCE></VOTABLE>",
+            "<FIELD name=\"c\"/>".repeat(400),
+            "<TR></TR>".repeat(10_000)
+        );
+        let resp3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vo/votable/parse")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "xml": empty_rows_xml, "max_preview_rows": 5 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp3.status(), StatusCode::OK);
+        let json3: Value =
+            serde_json::from_slice(&resp3.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(json3["row_count"].as_u64(), Some(10_000));
+
+        // 4. Unclosed <PARAM> tags followed by large body finish linearly without O(N^2) blowup
+        let unclosed_params = format!(
+            "<VOTABLE><RESOURCE><TABLE>{}<FIELD name=\"x\"/>{}<DATA><TABLEDATA><TR><TD>1</TD></TR></TABLEDATA></DATA></TABLE></RESOURCE></VOTABLE>",
+            "<PARAM name=\"p\" value=\"1\">".repeat(400),
+            " ".repeat(200_000)
+        );
+        let t0 = Instant::now();
+        let resp4 = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vo/votable/parse")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "xml": unclosed_params }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp4.status(), StatusCode::OK);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "unclosed <PARAM> parsing took too long: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn api_votable_and_samp_reject_quadratic_catalog_rows() {
+        let state = test_state();
+        let app = build_router(state.clone());
+
+        // 300 single-key rows with distinct keys exceed MAX_DYNAMIC_CATALOG_COLS (256)
+        let rows: Vec<Map<String, Value>> = (0..300)
+            .map(|i| {
+                let mut m = Map::new();
+                m.insert(format!("k{i}"), Value::from(1));
+                m
+            })
+            .collect();
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vo/votable")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "kind": "catalog",
+                            "catalog_rows": rows
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // execute_samp_broadcast also rejects excessive distinct columns with 400
+        let err = execute_samp_broadcast(
+            &state,
+            "http://127.0.0.1:19041",
+            SampBroadcastRequest {
+                mtype: "table.load.votable".into(),
+                votable_kind: "catalog".into(),
+                votable_xml: None,
+                name: Some("Wide Catalog".into()),
+                object_id: None,
+                object_name: None,
+                scale: None,
+                suite: None,
+                redshift: None,
+                impact_b_kpc: None,
+                components: None,
+                catalog_rows: Some(rows),
+                map_kind: None,
+                ra_deg: None,
+                dec_deg: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("quadratic catalog_rows must be rejected");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn samp_staged_assets_prevent_xss_header_injection_and_offline_staging() {
+        let state = test_state();
+        let missing_lockfile = std::env::temp_dir().join(format!(
+            "cgs-missing-samp-{}.samp",
+            STAGED_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+
+        // 1. Offline hub must NOT stage votable_xml or return staged_url
+        let offline = execute_samp_broadcast(
+            &state,
+            "http://127.0.0.1:19041",
+            SampBroadcastRequest {
+                mtype: "table.load.votable".into(),
+                votable_kind: "components".into(),
+                votable_xml: Some(
+                    "<VOTABLE><RESOURCE><TABLE><FIELD name=\"a\"/><DATA><TABLEDATA><TR><TD>1</TD></TR></TABLEDATA></DATA></TABLE></RESOURCE></VOTABLE>".into(),
+                ),
+                name: None,
+                object_id: None,
+                object_name: Some("XSS-Test".into()),
+                scale: None,
+                suite: None,
+                redshift: None,
+                impact_b_kpc: None,
+                components: None,
+                catalog_rows: None,
+                map_kind: None,
+                ra_deg: None,
+                dec_deg: None,
+            },
+            Some(&missing_lockfile),
+        )
+        .await
+        .expect("offline broadcast returns ok:false response");
+        assert!(!offline.hub_detected);
+        assert!(offline.staged_url.is_none());
+        assert_eq!(state.vo_staged.read().unwrap().items.len(), 0);
+
+        // 2. Active mock hub: raw XHTML script payload is stripped via parse+re-serialize,
+        //    staged response uses attachment + nosniff + sandbox CSP, and map_kind cannot inject headers.
+        let mock_hub = Router::new().route(
+            "/xmlrpc",
+            post(|body: String| async move {
+                let resp_val = if body.contains("samp.hub.register") {
+                    let mut m = BTreeMap::new();
+                    m.insert("samp.private-key".into(), XmlRpcValue::String("pk-xss".into()));
+                    XmlRpcValue::Struct(m)
+                } else if body.contains("samp.hub.notifyAll") {
+                    XmlRpcValue::Array(vec![XmlRpcValue::String("topcat-1".into())])
+                } else {
+                    XmlRpcValue::String("ok".into())
+                };
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/xml")],
+                    build_xmlrpc_response(&resp_val),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_hub).await;
+        });
+        let lockfile_path = std::env::temp_dir().join(format!(
+            "cgs-mock-samp-xss-{}.samp",
+            STAGED_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(
+            &lockfile_path,
+            format!(
+                "samp.secret=s\nsamp.hub.xmlrpc.url=http://127.0.0.1:{}/xmlrpc\nsamp.profile.version=1.3\n",
+                addr.port()
+            ),
+        )
+        .unwrap();
+
+        let xss_xml = r#"<VOTABLE><RESOURCE><TABLE><FIELD name="a"/><script xmlns="http://www.w3.org/1999/xhtml">alert(1)</script><DATA><TABLEDATA><TR><TD>ok</TD></TR></TABLEDATA></DATA></TABLE></RESOURCE></VOTABLE>"#;
+        let b_vot = execute_samp_broadcast(
+            &state,
+            "http://127.0.0.1:19041",
+            SampBroadcastRequest {
+                mtype: "table.load.votable".into(),
+                votable_kind: "components".into(),
+                votable_xml: Some(xss_xml.into()),
+                name: None,
+                object_id: None,
+                object_name: Some("Safe".into()),
+                scale: None,
+                suite: None,
+                redshift: None,
+                impact_b_kpc: None,
+                components: None,
+                catalog_rows: None,
+                map_kind: None,
+                ra_deg: None,
+                dec_deg: None,
+            },
+            Some(&lockfile_path),
+        )
+        .await
+        .expect("re-serialized votable broadcast succeeds");
+        let staged_path = b_vot
+            .staged_url
+            .as_deref()
+            .unwrap()
+            .strip_prefix("http://127.0.0.1:19041")
+            .unwrap()
+            .to_string();
+
+        let app = build_router(state.clone());
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(&staged_path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cd = resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(cd.starts_with("attachment; filename="), "expected attachment, got {cd}");
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "default-src 'none'; sandbox"
+        );
+        let body_str =
+            String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec())
+                .unwrap();
+        assert!(
+            !body_str.contains("<script"),
+            "re-serialized VOTable must not contain raw <script tag: {body_str}"
+        );
+
+        // 3. Header injection attempt in map_kind is neutralized
+        let b_fits = execute_samp_broadcast(
+            &state,
+            "http://127.0.0.1:19041",
+            SampBroadcastRequest {
+                mtype: "image.load.fits".into(),
+                votable_kind: "components".into(),
+                votable_xml: None,
+                name: None,
+                object_id: None,
+                object_name: Some("TNG50-1 #472".into()),
+                scale: Some("CGM".into()),
+                suite: Some("TNG50-1".into()),
+                redshift: Some(0.0),
+                impact_b_kpc: None,
+                components: None,
+                catalog_rows: None,
+                map_kind: Some("xray_sb\"; filename=\"evil.html".into()),
+                ra_deg: None,
+                dec_deg: None,
+            },
+            Some(&lockfile_path),
+        )
+        .await
+        .expect("fits broadcast succeeds");
+        let fname = b_fits.filename.as_deref().unwrap();
+        assert!(
+            !fname.contains('"') && !fname.contains(';') && fname.ends_with("-xray_sb.fits"),
+            "unexpected unsanitized filename: {fname}"
+        );
+
+        let _ = std::fs::remove_file(&lockfile_path);
+        hub_handle.abort();
+    }
+
+    #[test]
+    fn vo_staged_store_enforces_byte_caps_ttl_and_zero_copy_clone() {
+        let mut store = VoStagedStore::with_ttl(Duration::from_millis(40));
+
+        // 1. Rejects single asset > MAX_STAGED_ASSET_BYTES
+        let too_big = vec![0u8; MAX_STAGED_ASSET_BYTES + 1];
+        assert!(store.insert("application/fits", "big.fits", too_big).is_err());
+
+        // 2. O(1) zero-copy Bytes clone shares the same buffer pointer
+        let id_ok = store
+            .insert("application/fits", "ok.fits", vec![42u8; 4096])
+            .expect("valid asset inserts");
+        let a1 = store.get(&id_ok).expect("present");
+        let a2 = store.get(&id_ok).expect("present");
+        assert_eq!(a1.bytes.as_ptr(), a2.bytes.as_ptr());
+
+        // 3. TTL expiry drops stale entry
+        std::thread::sleep(Duration::from_millis(55));
+        assert!(store.get(&id_ok).is_none());
+
+        // 4. Total byte budget evicts oldest entries so total_bytes <= MAX_STAGED_TOTAL_BYTES
+        let mut store2 = VoStagedStore::default();
+        let chunk = MAX_STAGED_ASSET_BYTES; // 2 MiB
+        let mut ids = Vec::new();
+        for i in 0..10 {
+            let id = store2
+                .insert("application/fits", format!("f{i}.fits"), vec![i as u8; chunk])
+                .expect("2 MiB asset fits");
+            ids.push(id);
+            assert!(store2.total_bytes <= MAX_STAGED_TOTAL_BYTES);
+        }
+        assert!(store2.get(&ids[0]).is_none(), "oldest asset should be evicted");
+        assert!(store2.get(ids.last().unwrap()).is_some(), "newest asset retained");
     }
 }
