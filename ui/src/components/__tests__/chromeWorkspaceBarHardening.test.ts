@@ -255,6 +255,7 @@ describe('W53 Chrome & Workspace Bar UI Hardening', () => {
       save: () => {},
       restore: () => {},
       scale: () => {},
+      setTransform: () => {},
       fillRect: () => {},
       strokeRect: () => {},
       drawImage: () => {

@@ -23,6 +23,7 @@ import {
   type PinnedComparisonRef,
 } from '../state/comparison';
 import { store } from '../state/store';
+import { escapeCsvCell, escapeLatex } from '../lib/exportUtils';
 import {
   pointInPolygon2D,
   selectionStore,
@@ -467,20 +468,6 @@ function escapeHtml(raw: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
-}
-
-function escapeLatex(raw: string): string {
-  return raw
-    .replace(/\\/g, '\\textbackslash{}')
-    .replace(/([_%&#${}])/g, '\\$1');
-}
-
-function escapeCsvCell(raw: string | number): string {
-  const s = String(raw);
-  if (/[",\n\r]/.test(s)) {
-    return `"${s.replace(/"/g, '""')}"`;
-  }
-  return s;
 }
 
 function computeMedian(values: number[]): number | null {
@@ -2959,7 +2946,7 @@ export class ScalingExplorerModal {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `cgs_catalog_${q.x_meta.key}_vs_${q.y_meta.key}.csv`;
+      a.download = `halosight_catalog_${q.x_meta.key}_vs_${q.y_meta.key}.csv`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -3007,7 +2994,7 @@ export class ScalingExplorerModal {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `cgs_scaling_${this.presetId}_${this.scaleFilter.toLowerCase()}.csv`;
+    a.download = `halosight_scaling_${this.presetId}_${this.scaleFilter.toLowerCase()}.csv`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -3128,8 +3115,8 @@ export class ScalingExplorerModal {
     a.href = dataUrl;
     a.download =
       this.mode === 'supplementary' && this.suppQuery
-        ? `cgs_catalog_${this.suppQuery.x_meta.key}_vs_${this.suppQuery.y_meta.key}.png`
-        : `cgs_scaling_${this.presetId}_${this.scaleFilter.toLowerCase()}.png`;
+        ? `halosight_catalog_${this.suppQuery.x_meta.key}_vs_${this.suppQuery.y_meta.key}.png`
+        : `halosight_scaling_${this.presetId}_${this.scaleFilter.toLowerCase()}.png`;
     document.body.appendChild(a);
     a.click();
     a.remove();

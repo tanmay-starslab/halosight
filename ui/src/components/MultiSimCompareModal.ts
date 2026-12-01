@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { CATALOG_OBJECTS } from '../data/catalog';
 import { store } from '../state/store';
@@ -2095,12 +2096,7 @@ export class MultiSimCompareModal {
     if (!this.data) return;
     uisfx.play('click');
     const blob = new Blob([this.data.csv_summary], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `cgs_compare_${this.data.sim_a.id}_vs_${this.data.sim_b.id}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, `halosight_compare_${this.data.sim_a.id}_vs_${this.data.sim_b.id}.csv`);
     this.opts.onNotify?.('Exported Multi-Sim CSV', `${this.data.sim_a.suite} vs ${this.data.sim_b.suite}`);
   }
 
@@ -2112,12 +2108,7 @@ export class MultiSimCompareModal {
       this.opts.onNotify?.('Copied ApJ LaTeX Table', 'Deluxetable discrepancy scorecard ready to paste');
     } catch {
       const blob = new Blob([this.data.apj_latex], { type: 'text/plain;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `cgs_compare_${this.data.sim_a.id}_vs_${this.data.sim_b.id}.tex`;
-      a.click();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, `halosight_compare_${this.data.sim_a.id}_vs_${this.data.sim_b.id}.tex`);
       this.opts.onNotify?.('Downloaded ApJ LaTeX Table', 'Saved .tex scorecard');
     }
   }
@@ -2128,7 +2119,7 @@ export class MultiSimCompareModal {
     const url = this.stageCanvasEl.toDataURL('image/png');
     const a = document.createElement('a');
     a.href = url;
-    a.download = `cgs_compare_${this.data.sim_a.id}_vs_${this.data.sim_b.id}_${this.field}.png`;
+    a.download = `halosight_compare_${this.data.sim_a.id}_vs_${this.data.sim_b.id}_${this.field}.png`;
     a.click();
     this.opts.onNotify?.('Exported Comparison PNG', `${this.data.field_label} synchronized viewports`);
   }

@@ -1584,7 +1584,7 @@ export class VoInteropModal {
   private async downloadSessionBundle(): Promise<void> {
     if (!this.lastSessionBundle) await this.fetchSessionBundle();
     const obj = store.get().activeObject;
-    const filename = `cgs-session-${sanitizeSlug(obj.name)}.cgs.json`;
+    const filename = `halosight-session-${sanitizeSlug(obj.name)}.cgs.json`;
     const text = this.lastSessionBundle
       ? JSON.stringify(this.lastSessionBundle, null, 2)
       : this.sessionPreviewEl.textContent || '{}';

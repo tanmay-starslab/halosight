@@ -1738,7 +1738,7 @@ export class ProjectBundleModal {
           : this.latestReport?.reproducibility.markdown ?? '';
       if (fallback) {
         triggerFileDownload(
-          format === 'bibtex' ? 'cgs_reproducibility.bib' : 'cgs_reproducibility.md',
+          format === 'bibtex' ? 'halosight_reproducibility.bib' : 'halosight_reproducibility.md',
           fallback,
           'text/plain',
         );

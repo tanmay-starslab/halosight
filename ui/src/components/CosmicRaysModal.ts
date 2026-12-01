@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
@@ -1166,14 +1167,7 @@ export class CosmicRaysModal {
         return;
       }
       const blob = new Blob([text], { type: format === 'csv' ? 'text/csv;charset=utf-8' : 'text/plain;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = format === 'csv' ? `cgs_cosmic_rays_${this.result.source_id}.csv` : `cgs_cosmic_rays_${this.result.source_id}.tex`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, format === 'csv' ? `halosight_cosmic_rays_${this.result.source_id}.csv` : `halosight_cosmic_rays_${this.result.source_id}.tex`);
       this.opts.onNotify?.(
         format === 'csv' ? 'Exported Cosmic Ray CSV' : 'Exported ApJ LaTeX Table',
         this.result.source_label,
