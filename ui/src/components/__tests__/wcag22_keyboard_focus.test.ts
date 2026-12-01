@@ -284,3 +284,51 @@ describe('WCAG 2.2 SC 2.5.8 target size and global prefers-reduced-motion (Issue
     assert.ok(macroSrc.includes('@media (prefers-reduced-motion: reduce)'));
   });
 });
+
+describe('3D Controls drawer WAI-ARIA tablist/tabpanel & narrow-viewport preset pill clearance (PR #503)', () => {
+  it('keeps .cgs-cam-preset-pill at top: 374px on viewports <= 1180px so it clears #v3d-left-rail', () => {
+    const css = uiSrc('styles/studio.css');
+    const narrowBlockMatch = css.match(
+      /@media\s*\(max-width:\s*1180px\)\s*\{[\s\S]*?\.viewport-root\s+\.cgs-cam-preset-pill\s*\{([^}]*)\}/,
+    );
+    assert.ok(narrowBlockMatch, 'expected @media (max-width: 1180px) rule for .viewport-root .cgs-cam-preset-pill');
+    const decls = narrowBlockMatch[1];
+    assert.ok(
+      /top:\s*374px\s*;/.test(decls),
+      `expected top: 374px in <=1180px media query, got: ${decls.trim()}`,
+    );
+    assert.ok(!/top:\s*246px\s*;/.test(decls), 'stale top: 246px override must not be present');
+  });
+
+  it('wires id, aria-controls, roving tabindex, and tabpanel aria-labelledby on 3D drawer tabs', () => {
+    const u3dSrc = repoSrc('portals/unified3d/index.html');
+
+    for (const tab of ['render', 'field', 'overlays', 'camera'] as const) {
+      const expectedSelected = tab === 'render' ? 'true' : 'false';
+      const expectedTabindex = tab === 'render' ? '0' : '-1';
+      const re = new RegExp(
+        `<button[^>]*id="v3d-tab-${tab}"[^>]*role="tab"[^>]*aria-selected="${expectedSelected}"[^>]*aria-controls="v3d-controls-scroll"[^>]*tabindex="${expectedTabindex}"[^>]*data-drawer-tab-btn="${tab}"`,
+      );
+      assert.ok(re.test(u3dSrc), `missing complete WAI-ARIA tab attributes on v3d-tab-${tab}`);
+    }
+
+    assert.ok(
+      /<div[^>]*id="v3d-controls-scroll"[^>]*role="tabpanel"[^>]*aria-labelledby="v3d-tab-render"/.test(
+        u3dSrc,
+      ),
+      '#v3d-controls-scroll must declare role="tabpanel" and initial aria-labelledby="v3d-tab-render"',
+    );
+
+    const setDrawerTabMatch = u3dSrc.match(/function setDrawerTab\([\s\S]*?\n\}/);
+    assert.ok(setDrawerTabMatch, 'expected setDrawerTab function in portals/unified3d/index.html');
+    const fnBody = setDrawerTabMatch[0];
+    assert.ok(
+      fnBody.includes('btn.setAttribute("tabindex", isAct ? "0" : "-1")'),
+      'setDrawerTab must update roving tabindex on each .drawer-tab-btn',
+    );
+    assert.ok(
+      fnBody.includes('drawerScrollEl.setAttribute("aria-labelledby", `v3d-tab-${next}`)'),
+      'setDrawerTab must sync aria-labelledby on #v3d-controls-scroll',
+    );
+  });
+});
