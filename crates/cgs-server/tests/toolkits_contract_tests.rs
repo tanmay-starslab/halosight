@@ -2,7 +2,7 @@
 //! (`Closes #683`).
 //!
 //! Boots the real Axum `Router` via `cgs_server::build_router(AppState)` in-process and exercises
-//! ALL 25 merged Dual-Engine toolkit API route pairs (`/status` | `/bridge` | `/engines` and `/run`)
+//! ALL 26 merged Dual-Engine toolkit API route pairs (`/status` | `/bridge` | `/engines` and `/run`)
 //! via `tower::ServiceExt::oneshot`, verifying:
 //! 1. Discovery endpoints return HTTP 200 JSON and NEVER leak raw host filesystem paths
 //!    (`/home/`, `/Users/`, `/usr/bin/`, `C:\`, `sys.executable`).
@@ -39,9 +39,15 @@ fn empty_object() -> Value {
     json!({})
 }
 
-/// All 25 merged Dual-Engine toolkits mounted under `/api/toolkits/*`.
+/// All 26 merged Dual-Engine toolkits mounted under `/api/toolkits/*`.
 fn all_toolkits() -> Vec<ToolkitContractSpec> {
     vec![
+        ToolkitContractSpec {
+            name: "arepo-sublink",
+            discovery_route: "/api/toolkits/arepo-sublink/status",
+            run_route: "/api/toolkits/arepo-sublink/run",
+            default_payload: empty_object,
+        },
         ToolkitContractSpec {
             name: "athena",
             discovery_route: "/api/toolkits/athena/status",
@@ -218,10 +224,8 @@ fn unique_temp_cache_dir(label: &str) -> PathBuf {
 
 fn build_test_app(label: &str, auth_token: Option<&str>) -> (Router, PathBuf) {
     let cache_dir = unique_temp_cache_dir(label);
-    let mut state = AppState::new("nonexistent-ui-dir", &cache_dir);
-    if let Some(token) = auth_token {
-        state = state.with_auth_token(token);
-    }
+    let state = AppState::new("nonexistent-ui-dir", &cache_dir)
+        .with_auth_token(auth_token.unwrap_or(""));
     (build_router(state), cache_dir)
 }
 
@@ -317,6 +321,11 @@ fn audit_finite_scientific_json(route: &str, value: &Value, path: &str) -> usize
         }
         Value::Array(items) => {
             let has_number = items.iter().any(Value::is_number);
+            let all_null = !items.is_empty() && items.iter().all(Value::is_null);
+            assert!(
+                !all_null,
+                "route {route} emitted all-null array (possible non-finite serialization) at {path}"
+            );
             let mut count = 0;
             for (idx, item) in items.iter().enumerate() {
                 let child = format!("{path}[{idx}]");
@@ -345,7 +354,7 @@ fn audit_finite_scientific_json(route: &str, value: &Value, path: &str) -> usize
 async fn toolkits_discovery_endpoints_return_200_json_without_host_path_leaks() {
     let (app, cache_dir) = build_test_app("discovery", None);
     let toolkits = all_toolkits();
-    assert_eq!(toolkits.len(), 25, "expected all 25 merged Dual-Engine toolkits");
+    assert_eq!(toolkits.len(), 26, "expected all 26 merged Dual-Engine toolkits");
 
     for tk in &toolkits {
         let (status, raw) = send_raw_request(
@@ -614,7 +623,7 @@ async fn toolkits_auth_middleware_enforces_bearer_token_when_configured() {
             tk.run_route,
             Some("application/json"),
             Some(wrong_bearer),
-            Body::from(payload),
+            Body::from(payload.clone()),
         )
         .await;
         assert_eq!(
@@ -624,23 +633,25 @@ async fn toolkits_auth_middleware_enforces_bearer_token_when_configured() {
             tk.name,
             tk.run_route
         );
-    }
 
-    // 6. Verify an authenticated POST /run succeeds with HTTP 200.
-    let (status, raw) = send_raw_request(
-        &app,
-        Method::POST,
-        "/api/toolkits/cloudy/run",
-        Some("application/json"),
-        Some(&valid_bearer),
-        Body::from("{}"),
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "authenticated POST /api/toolkits/cloudy/run must return 200 (got {status}: {raw})"
-    );
+        // 6. Run route with valid Bearer token -> 200
+        let (status, raw) = send_raw_request(
+            &app,
+            Method::POST,
+            tk.run_route,
+            Some("application/json"),
+            Some(&valid_bearer),
+            Body::from(payload),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "toolkit '{}' run {} must allow valid Bearer token (got {status}: {raw})",
+            tk.name,
+            tk.run_route
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
