@@ -52,6 +52,7 @@ export type LabHubActionKey =
   | 'onOpenLyaMcrt'
   | 'onOpenMultiSimCompare'
   | 'onOpenTridentYtToolkit'
+  | 'onOpenHalotoolsToolkit'
   | 'onOpenGalpyToolkit'
   | 'onOpenScalingExplorer'
   | 'onOpenIfuViewer'
@@ -714,6 +715,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cosmology-exoplanets',
     icon: 'morph-web',
     keywords: ['lss', 'bao', 'power spectrum', 'cosmology', 'desi', 'clustering'],
+  },
+  {
+    id: 'halotools',
+    actionKey: 'onOpenHalotoolsToolkit',
+    title: 'halotools / halomod HOD Studio',
+    description: 'Model Zheng+07 HOD, 1h+2h galaxy P(k), projected w_p(r_p), and galaxy bias.',
+    category: 'cosmology-exoplanets',
+    icon: 'morph-web',
+    keywords: ['halotools', 'halomod', 'hod', 'zheng07', 'clustering', 'bias', 'satellite', 'sdss', 'boss', 'desi'],
   },
   {
     id: 'cmb-spectra',

@@ -978,6 +978,7 @@ function bootstrap(): void {
   let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openTridentYtToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openHalotoolsToolkit = (_opts?: { popout?: boolean }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
   let openVoigtLab = (): void => {};
   let openVpfitToolkit = (_opts?: { preset?: string | null; popout?: boolean }): void => {};
@@ -1414,6 +1415,16 @@ function bootstrap(): void {
       new m.TridentYtToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('trident'),
+      }),
+    lazyModalBase,
+  );
+  const halotoolsToolkitModal = createLazyModal(
+    'halotoolsToolkit',
+    () => import('./components/HalotoolsToolkitModal'),
+    (m) =>
+      new m.HalotoolsToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('halotools'),
       }),
     lazyModalBase,
   );
@@ -2635,6 +2646,11 @@ function bootstrap(): void {
       case 'trident-yt-toolkit':
         openTridentYtToolkit();
         return true;
+      case 'halotools':
+      case 'halomod':
+      case 'halotools-toolkit':
+        openHalotoolsToolkit();
+        return true;
       case 'galpy-gala':
       case 'galpy':
       case 'gala':
@@ -3727,6 +3743,10 @@ function bootstrap(): void {
     void tridentYtToolkitModal.open(opts);
   };
 
+  openHalotoolsToolkit = (opts?: { popout?: boolean }) => {
+    void halotoolsToolkitModal.open(opts);
+  };
+
   openGalpyToolkit = (opts?: { popout?: boolean }) => {
     void galpyToolkitModal.open(opts);
   };
@@ -4790,6 +4810,7 @@ function bootstrap(): void {
     onOpenLyaMcrt: () => openLyaMcrt(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenTridentYtToolkit: () => openTridentYtToolkit(),
+    onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenIfuViewer: () => openIfuViewer(),
