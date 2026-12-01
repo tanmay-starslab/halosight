@@ -752,7 +752,8 @@ async function create(app, opts = {}) {
   /* the page's CSS zoom on <html> (112 % on large screens) stretches the canvas: render that many more pixels so the 3D view
      stays sharp; the per-device cap (1.0 phones, 1.5 desktop) still bounds the cost */
   const cssZoom = () => parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
-  const calcPR = () => Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : mobile ? 1.0 : 1.5) * (isSoftGL ? 1 : cssZoom());
+  let prCap = Infinity;
+  const calcPR = () => Math.min(prCap, Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : mobile ? 1.0 : 1.5) * (isSoftGL ? 1 : cssZoom()));
   let PR = calcPR(), exactPR = PR, accMax = isSoftGL ? 1 : 8;
   const movGov = createMovingGovernor({start: lowTier ? 0 : mobile ? 2 : 3, max: lowTier ? 1 : MOVING_LADDER.length - 1});
   let movingPR = Math.min(PR * movGov.rung.scale, exactPR), movingSpv = movGov.rung.spv, movingShade = movGov.rung.shade;
@@ -764,6 +765,7 @@ async function create(app, opts = {}) {
   let camera = perspCam, projMode = "persp", curFov = FOV, depthBounds = [0, 1];
   const controls = new OrbitControls(camera, canvas); controls.enableDamping = false;
   controls.minDistance = manifest?.levels?.L4 ? 0.4 : manifest?.levels?.L3 ? 1.5 : 15; controls.maxDistance = 5600;
+  controls.minZoom = 0.05; controls.maxZoom = 200;
   controls.zoomSpeed = 1.2; controls.keys = {};
 
   /* ---- the cube mesh (local = disk frame) ---- */
@@ -1401,7 +1403,9 @@ vec3 starAt(vec3 p, int l) {`)
     ctxLost = false; clearTimeout(restoreTimer);
     if (gaveUp) return;
     /* lighter from here on: pixel ratio 1 or less, no stars, half the texture budget */
-    BUDGET = Math.min(BUDGET, 128e6); layer.stars = false; setPR(Math.min(curPR, 1));
+    BUDGET = Math.min(BUDGET, 128e6); layer.stars = false;
+    prCap = Math.min(prCap, 1); PR = Math.min(PR, 1); exactPR = Math.min(exactPR, 1);
+    syncMovingRung(); setPR(exactPR);
     for (const [key, it] of [...TEX]) if (!it.tex.image?.data) TEX.delete(key);
     for (const sl of [...SLOT.gas, ...SLOT.w]) U[sl].value = RM.empty1; for (const sl of [...SLOT.stars, ...SLOT.vel]) U[sl].value = RM.empty4;
     U.uGasHave.value.set(0, 0, 0); U.uWHave.value.set(0, 0, 0); U.uStarHave.value.set(0, 0, 0); U.uVelHave.value.set(0, 0, 0); FADE.clear();
@@ -2867,18 +2871,27 @@ vec3 starAt(vec3 p, int l) {`)
       for (const h of liquidSegHandles) h?.dispose?.();
       liquidSegHandles.length = 0;
       tfEd.dispose?.();
-      macTex?.dispose(); macTex = null;
-      ring.geometry.dispose(); ring.material.dispose();
+      const disposedRes = new Set();
+      const disposeObj = (res) => { if (res && typeof res.dispose === "function" && !disposedRes.has(res)) { disposedRes.add(res); res.dispose(); } };
+      for (const sc of [scene, volScene, blitScene]) {
+        sc.traverse?.(obj => {
+          disposeObj(obj.geometry);
+          if (Array.isArray(obj.material)) obj.material.forEach(disposeObj);
+          else disposeObj(obj.material);
+        });
+      }
+      disposeObj(macTex); macTex = null;
+      disposeObj(ring.geometry); disposeObj(ring.material);
       if (typeof arrow.dispose === "function") arrow.dispose();
-      else arrow.children.forEach(c => { c.geometry?.dispose(); c.material?.dispose(); });
-      lines.geometry.dispose(); lineMat.dispose();
-      for (const c of [...selGroup.children]) { selGroup.remove(c); c.geometry?.dispose(); }
-      selMat.dispose(); dotMat.dispose();
-      volMesh.geometry.dispose(); blitGeom.dispose();
-      for (const o of TEX.values()) o.tex.dispose();
+      else arrow.children.forEach(c => { disposeObj(c.geometry); disposeObj(c.material); });
+      disposeObj(lines.geometry); disposeObj(lineMat);
+      for (const c of [...selGroup.children]) { selGroup.remove(c); disposeObj(c.geometry); }
+      disposeObj(selMat); disposeObj(dotMat);
+      disposeObj(volMesh.geometry); disposeObj(blitGeom);
+      for (const o of TEX.values()) disposeObj(o.tex);
       TEX.clear();
-      RM.empty1?.dispose(); RM.empty4?.dispose(); tfTex?.dispose();
-      RM.lutTex.dispose(); RM.material.dispose(); accRT.dispose(); blitMat.dispose(); controls.dispose();
+      disposeObj(RM.empty1); disposeObj(RM.empty4); disposeObj(RM.tfTex); disposeObj(tfTex);
+      disposeObj(RM.lutTex); disposeObj(RM.material); disposeObj(accRT); disposeObj(blitMat); controls.dispose();
       renderer.forceContextLoss?.(); renderer.dispose(); el.remove(); }});
   if (loader) loader.prune().catch(() => {});
   setStars({}); setGuides({ring: false, scale: true}); markMode(mode);
