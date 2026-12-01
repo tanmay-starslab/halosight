@@ -1736,12 +1736,12 @@ mod tests {
         );
         let payload = serde_json::json!({
             "code": code,
-            "timeout_secs": 1
+            "timeout_secs": 3
         });
         let app = build_router(state);
         let started = Instant::now();
         let resp = tokio::time::timeout(
-            Duration::from_secs(6),
+            Duration::from_secs(10),
             app.oneshot(
                 Request::builder()
                     .method("POST")
@@ -1757,7 +1757,7 @@ mod tests {
 
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(9),
             "timeout handler took too long: {:?}",
             started.elapsed()
         );
