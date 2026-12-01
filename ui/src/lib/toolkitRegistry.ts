@@ -33,7 +33,8 @@ export type FlagshipToolkitId =
   | 'vpfit'
   | 'ppxf'
   | 'pyneb'
-  | 'cigale';
+  | 'cigale'
+  | 'emcee-dynesty';
 
 export type ToolkitId = FlagshipToolkitId | (string & {});
 
@@ -262,6 +263,31 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     deepLinkLabId: 'cigale-toolkit',
     keywords: ['cigale', 'pcigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio'],
   },
+  {
+    id: 'emcee-dynesty',
+    name: 'emcee / dynesty',
+    domain: 'general',
+    domainLabel: 'Bayesian Inference & Statistics',
+    summary: 'Affine-invariant ensemble MCMC and dynamic nested sampling for posterior estimation and Bayesian evidence.',
+    citation: 'Foreman-Mackey et al. (2013), PASP, 125, 306; Speagle (2020), MNRAS, 493, 3132',
+    bibtex: `@article{ForemanMackey2013emcee,
+  author  = {Foreman-Mackey, Daniel and Hogg, David W. and Lang, Dustin and Goodman, Jonathan},
+  title   = {emcee: The MCMC Hammer},
+  journal = {PASP},
+  year    = {2013},
+  volume  = {125},
+  number  = {925},
+  pages   = {306},
+  doi     = {10.1086/670067}
+}`,
+    nativeEngineLabel: 'Instant Rust MCMC + Nested Sampler',
+    externalCodeName: 'emcee / dynesty',
+    installCmd: 'pip install emcee dynesty',
+    canonicalDeckFilename: 'run_emcee_dynesty.py',
+    supportsPopout: true,
+    deepLinkLabId: 'emcee-dynesty-toolkit',
+    keywords: ['emcee', 'dynesty', 'mcmc', 'nested sampling', 'bayesian', 'evidence', 'corner', 'bayes factor'],
+  },
 ] as const;
 
 const registryMap = new Map<string, ExternalToolkitSpec>();
@@ -282,6 +308,10 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   pyneb_toolkit: 'pyneb',
   'cigale-toolkit': 'cigale',
   pcigale: 'cigale',
+  'emcee-dynesty-toolkit': 'emcee-dynesty',
+  emcee_dynesty: 'emcee-dynesty',
+  emcee: 'emcee-dynesty',
+  dynesty: 'emcee-dynesty',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
@@ -523,6 +553,18 @@ export function generateCanonicalDeckPreview(
         `    normalise = False`,
         `  [[redshifting]]`,
         `    redshift = ${z.toFixed(4)}`,
+      ].join('\n');
+
+    case 'emcee-dynesty':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import emcee`,
+        `import dynesty`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `sampler = emcee.EnsembleSampler(24, 3, log_prob, moves=emcee.moves.StretchMove(a=2.0))`,
+        `sampler.run_mcmc(p0, 360, progress=False)`,
+        `dsampler = dynesty.DynamicNestedSampler(log_likelihood, prior_transform, ndim=3, nlive=60)`,
+        `dsampler.run_nested(dlogz_init=0.10, print_progress=False)`,
       ].join('\n');
 
     default:

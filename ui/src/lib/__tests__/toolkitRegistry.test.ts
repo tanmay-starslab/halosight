@@ -78,7 +78,7 @@ afterEach(() => {
 
 describe('ExternalToolkitSpec registry', () => {
   it('pre-populates all flagship toolkits with complete metadata and citations', () => {
-    const expectedIds = ['prospector', 'cloudy', 'trident', 'galfit', 'vpfit', 'ppxf', 'pyneb', 'cigale'];
+    const expectedIds = ['prospector', 'cloudy', 'trident', 'galfit', 'vpfit', 'ppxf', 'pyneb', 'cigale', 'emcee-dynesty'];
     assert.equal(FLAGSHIP_TOOLKIT_SPECS.length, expectedIds.length);
     assert.equal(PLANNED_TOOLKIT_CAPACITY, 38);
 
