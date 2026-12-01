@@ -586,6 +586,9 @@ function ensureVoigtLabStyles(): void {
       border-radius: 5px;
       font-size: 10.5px;
       font-weight: 700;
+      color: #0b0f19;
+    }
+    [data-theme='light'] .vl-comp-badge {
       color: #ffffff;
     }
     .vl-num-input {
@@ -741,6 +744,24 @@ function getCompColors(): string[] {
   const st = store.get();
   if (st.colorblindSafe) return COMP_COLORS_CVD;
   return st.theme === 'light' ? COMP_COLORS_LIGHT : COMP_COLORS_DARK;
+}
+
+export function badgeForegroundForHex(bgHex: string): '#0b0f19' | '#ffffff' {
+  const clean = bgHex.replace('#', '');
+  if (clean.length !== 6) return '#0b0f19';
+  const toLinear = (v: number) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return '#0b0f19';
+  const lumBg = 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+  const lumDark = 0.00483; // relative luminance of #0b0f19
+  const contrastDark = (Math.max(lumBg, lumDark) + 0.05) / (Math.min(lumBg, lumDark) + 0.05);
+  const contrastWhite = 1.05 / (lumBg + 0.05);
+  return contrastDark >= contrastWhite ? '#0b0f19' : '#ffffff';
 }
 
 function gaussianConvolveSimple(flux: number[], dvKms: number, r: number): number[] {
@@ -1840,9 +1861,10 @@ export class VoigtLabModal {
               : `± ${c.b_err_kms.toFixed(2)}`
             : 'unfitted';
         const errCls = c.log_n_err_dex !== null && !c.fixed ? 'vl-err-sub has-fit' : 'vl-err-sub';
+        const badgeFg = badgeForegroundForHex(color);
         return `
           <tr data-comp-row="${idx}">
-            <td><span class="vl-comp-badge" style="background:${color};">C${idx + 1}</span></td>
+            <td><span class="vl-comp-badge" style="background:${color};color:${badgeFg};">C${idx + 1}</span></td>
             <td>
               <input type="number" step="0.5" class="vl-num-input" data-comp-field="v" data-idx="${idx}" value="${c.v_center_kms.toFixed(1)}" aria-label="Component ${idx + 1} velocity" />
               <span class="${errCls}">${vErrStr}</span>

@@ -442,6 +442,11 @@ function ensureStyles(): void {
       color: var(--text-primary, #f1f5f9);
     }
     .jwst-neb-btn.primary {
+      background: var(--accent, #60a5fa);
+      border-color: var(--accent, #60a5fa);
+      color: var(--text-on-accent, #0b0f19);
+    }
+    [data-theme='light'] .jwst-neb-btn.primary {
       background: var(--accent, #2563eb);
       border-color: var(--accent, #2563eb);
       color: #ffffff;
@@ -471,6 +476,11 @@ function ensureStyles(): void {
       cursor: pointer;
     }
     .jwst-neb-tab.active {
+      background: var(--accent, #60a5fa);
+      border-color: var(--accent, #60a5fa);
+      color: var(--text-on-accent, #0b0f19);
+    }
+    [data-theme='light'] .jwst-neb-tab.active {
       background: var(--accent, #2563eb);
       border-color: var(--accent, #2563eb);
       color: #ffffff;

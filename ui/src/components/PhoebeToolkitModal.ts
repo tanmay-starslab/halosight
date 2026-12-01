@@ -605,14 +605,14 @@ export class PhoebeToolkitModal {
                 <button type="button" id="phoebe-copy-script" class="btn-secondary">Copy Script</button>
                 <button type="button" id="phoebe-download-script" class="btn-secondary">Download run_phoebe.py</button>
               </div>
-              <pre id="phoebe-script-pre" style="margin:0;padding:12px;max-height:380px;overflow:auto;background:#0b1120;border-radius:8px;font-size:0.78rem;line-height:1.45;"></pre>
+              <pre id="phoebe-script-pre" style="margin:0;padding:12px;max-height:380px;overflow:auto;background:var(--bg-elevated, var(--bg-subtle));color:var(--text-primary);border:1px solid var(--border-hairline);border-radius:8px;font-size:0.78rem;line-height:1.45;"></pre>
             </div>
 
             <div id="phoebe-panel-bibtex" role="tabpanel" aria-labelledby="phoebe-tab-bibtex" hidden>
               <div style="display:flex;gap:8px;margin-bottom:8px;">
                 <button type="button" id="phoebe-copy-bibtex" class="btn-secondary">Copy BibTeX</button>
               </div>
-              <pre id="phoebe-bibtex-pre" style="margin:0;padding:12px;max-height:380px;overflow:auto;background:#0b1120;border-radius:8px;font-size:0.78rem;line-height:1.45;"></pre>
+              <pre id="phoebe-bibtex-pre" style="margin:0;padding:12px;max-height:380px;overflow:auto;background:var(--bg-elevated, var(--bg-subtle));color:var(--text-primary);border:1px solid var(--border-hairline);border-radius:8px;font-size:0.78rem;line-height:1.45;"></pre>
             </div>
           </section>
         </div>
@@ -919,7 +919,7 @@ export class PhoebeToolkitModal {
       kpiGrid.innerHTML = kpis
         .map(
           ([label, value]) => `
-            <div style="padding:8px 10px;border-radius:8px;background:rgba(15,23,42,0.75);border:1px solid rgba(148,163,184,0.18);">
+            <div style="padding:8px 10px;border-radius:8px;background:var(--bg-elevated, var(--bg-subtle));border:1px solid var(--border-hairline);">
               <div style="font-size:0.70rem;opacity:0.74;">${escapeHtml(label)}</div>
               <div style="font-size:0.88rem;font-weight:600;margin-top:2px;">${escapeHtml(value)}</div>
             </div>
