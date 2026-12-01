@@ -1621,6 +1621,13 @@ export class ExportModal {
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
     }
 
+    // Invalidate any stale 3D/spectra capture from prior modal sessions so switching
+    // back to 'figure' or clicking Download PNG always captures the current scene.
+    this.previewReqId++;
+    this.cached3dDataUrl = null;
+    this.cached3dImg = null;
+    this.cachedRightCanvases = [];
+
     const ctx = this.opts.getContext();
     this.figureTheme = ctx.theme === 'light' ? 'light' : 'dark';
     this.syncThemeButtons();
@@ -1769,8 +1776,6 @@ export class ExportModal {
     this.ensemblePanelEl.hidden = !isEnsemble;
     this.sessionPanelEl.hidden = !isSession;
     this.scriptPanelEl.hidden = !isScript;
-    this.figureStatusEl.hidden = !isFigure;
-    this.sessionStatusEl.hidden = !isSession;
     const saveBtn = this.el.querySelector<HTMLButtonElement>('[data-session-save]');
     if (saveBtn) {
       saveBtn.className = isSession ? 'primary-btn' : 'mini-pill-btn';
@@ -1817,20 +1822,38 @@ export class ExportModal {
   }
 
   private setFigureStatus(text: string, tone: 'neutral' | 'ok' | 'error' = 'neutral'): void {
-    if (text) this.setCatalogStatus('');
+    if (text) {
+      this.sessionStatusEl.textContent = '';
+      this.sessionStatusEl.hidden = true;
+      this.catalogStatusEl.textContent = '';
+      this.catalogStatusEl.hidden = true;
+    }
     this.figureStatusEl.textContent = text;
+    this.figureStatusEl.hidden = text.length === 0;
     this.figureStatusEl.classList.toggle('is-ok', tone === 'ok');
     this.figureStatusEl.classList.toggle('is-error', tone === 'error');
   }
 
   private setSessionStatus(text: string, tone: 'neutral' | 'ok' | 'error' = 'neutral'): void {
-    if (text) this.setCatalogStatus('');
+    if (text) {
+      this.figureStatusEl.textContent = '';
+      this.figureStatusEl.hidden = true;
+      this.catalogStatusEl.textContent = '';
+      this.catalogStatusEl.hidden = true;
+    }
     this.sessionStatusEl.textContent = text;
+    this.sessionStatusEl.hidden = text.length === 0;
     this.sessionStatusEl.classList.toggle('is-ok', tone === 'ok');
     this.sessionStatusEl.classList.toggle('is-error', tone === 'error');
   }
 
   private setCatalogStatus(text: string, tone: 'neutral' | 'ok' | 'error' = 'neutral'): void {
+    if (text) {
+      this.figureStatusEl.textContent = '';
+      this.figureStatusEl.hidden = true;
+      this.sessionStatusEl.textContent = '';
+      this.sessionStatusEl.hidden = true;
+    }
     this.catalogStatusEl.textContent = text;
     this.catalogStatusEl.hidden = text.length === 0;
     this.catalogStatusEl.classList.toggle('is-ok', tone === 'ok');

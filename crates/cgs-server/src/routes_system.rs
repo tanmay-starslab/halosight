@@ -786,6 +786,129 @@ pub(crate) async fn cache_clear_handler(State(state): State<AppState>) -> Json<C
     Json(res)
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct CacheQuotaRequest {
+    pub(crate) quota_mb: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct CacheQuotaResponse {
+    pub(crate) quota_mb: u64,
+    pub(crate) evicted_files: u64,
+    pub(crate) freed_mb: f64,
+    pub(crate) remaining_mb: f64,
+}
+
+/// Evict oldest-modified files beneath `cache_root` until total disk usage is `<= max_bytes`.
+/// Never follows or deletes symlinks, and refuses shallow roots.
+pub(crate) fn enforce_cache_quota_safely(
+    cache_root: &std::path::Path,
+    max_bytes: u64,
+) -> (u64, u64, u64) {
+    let Ok(root_meta) = std::fs::symlink_metadata(cache_root) else {
+        return (0, 0, 0);
+    };
+    if root_meta.file_type().is_symlink() {
+        return (0, 0, 0);
+    }
+    let Ok(canonical_root) = std::fs::canonicalize(cache_root) else {
+        return (0, 0, 0);
+    };
+    if canonical_root.parent().is_none() || canonical_root.components().count() < 2 {
+        return (0, 0, 0);
+    }
+
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut dirs_to_visit = vec![canonical_root.clone()];
+    let mut subdirs_postorder = Vec::new();
+    let mut total_bytes = 0_u64;
+
+    while let Some(cur) = dirs_to_visit.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if !path.starts_with(&canonical_root) {
+                continue;
+            }
+            if ft.is_dir() {
+                subdirs_postorder.push(path.clone());
+                dirs_to_visit.push(path);
+            } else if ft.is_file() {
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let len = meta.len();
+                let mtime = meta
+                    .modified()
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                total_bytes = total_bytes.saturating_add(len);
+                files.push((path, len, mtime));
+            }
+        }
+    }
+
+    if total_bytes <= max_bytes {
+        return (0, 0, total_bytes);
+    }
+
+    // Oldest-modified first (LRU-like eviction by mtime).
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+
+    let mut evicted_files = 0_u64;
+    let mut freed_bytes = 0_u64;
+    for (path, len, _) in files {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            evicted_files += 1;
+            freed_bytes = freed_bytes.saturating_add(len);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+
+    for dir in subdirs_postorder.into_iter().rev() {
+        if dir != canonical_root && dir.starts_with(&canonical_root) {
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+
+    (evicted_files, freed_bytes, total_bytes)
+}
+
+pub(crate) async fn cache_quota_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CacheQuotaRequest>,
+) -> Json<CacheQuotaResponse> {
+    let quota_mb = req.quota_mb.clamp(256, 4096);
+    let max_bytes = quota_mb.saturating_mul(1024 * 1024);
+    let cache_root = state.cache.root().to_path_buf();
+    let (evicted_files, freed_bytes, remaining_bytes) =
+        tokio::task::spawn_blocking(move || enforce_cache_quota_safely(&cache_root, max_bytes))
+            .await
+            .unwrap_or((0, 0, 0));
+    if evicted_files > 0 {
+        state.invalidate_stats_cache();
+        if let Ok(mut guard) = state.telemetry_cache.write() {
+            *guard = None;
+        }
+    }
+    Json(CacheQuotaResponse {
+        quota_mb,
+        evicted_files,
+        freed_mb: (freed_bytes as f64) / (1024.0 * 1024.0),
+        remaining_mb: (remaining_bytes as f64) / (1024.0 * 1024.0),
+    })
+}
+
 pub(crate) async fn ws_telemetry_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
@@ -1506,6 +1629,36 @@ mod bounded_http_tests {
         );
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_enforce_cache_quota_evicts_oldest_files_to_ceiling() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-cache-quota-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let f1 = tmp_dir.join("old.bin");
+        let f2 = tmp_dir.join("mid.bin");
+        let f3 = tmp_dir.join("new.bin");
+        std::fs::write(&f1, vec![0u8; 4096]).unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        std::fs::write(&f2, vec![0u8; 4096]).unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        std::fs::write(&f3, vec![0u8; 4096]).unwrap();
+
+        let (evicted, freed, remaining) = enforce_cache_quota_safely(&tmp_dir, 5000);
+        assert_eq!(evicted, 2, "must evict 2 oldest 4 KiB files to fit under 5000 B");
+        assert_eq!(freed, 8192);
+        assert_eq!(remaining, 4096);
+        assert!(!f1.exists());
+        assert!(!f2.exists());
+        assert!(f3.exists(), "newest file must be retained");
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
