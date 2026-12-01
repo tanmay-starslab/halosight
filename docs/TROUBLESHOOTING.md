@@ -2,13 +2,13 @@
 
 ---
 
-## macOS says "Cosmic Gas Studio.app is damaged and can't be opened"
+## macOS says "HaloSight.app is damaged and can't be opened"
 
 **Cause:** Release `.dmg` builds are currently ad-hoc signed rather than Apple-notarized, so macOS Gatekeeper attaches a quarantine attribute on download.
 
-**Fix:** Drag **Cosmic Gas Studio.app** into `/Applications` and run once in Terminal:
+**Fix:** Drag **HaloSight.app** into `/Applications` and run once in Terminal:
 ```bash
-xattr -cr "/Applications/Cosmic Gas Studio.app"
+xattr -cr "/Applications/HaloSight.app"
 ```
 
 ---

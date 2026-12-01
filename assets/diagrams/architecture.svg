@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 430" width="1120" height="430" role="img" aria-labelledby="arch-title arch-desc">
-  <title id="arch-title">Cosmic Gas Studio System Architecture</title>
+  <title id="arch-title">HaloSight System Architecture</title>
   <desc id="arch-desc">Four-tier architecture showing Tauri and Browser UI, cgs-server Tokio and Axum HTTP/WebSocket layer, pure-Rust cgs-core astrophysical compute engine, and local HDF5/FITS/NPZ plus Hugging Face SSD cache storage.</desc>
   <defs>
     <marker id="arr-gold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
