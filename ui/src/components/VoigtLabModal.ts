@@ -585,6 +585,9 @@ function ensureVoigtLabStyles(): void {
       border-radius: 5px;
       font-size: 10.5px;
       font-weight: 700;
+      color: #0b0f19;
+    }
+    [data-theme='light'] .vl-comp-badge {
       color: #ffffff;
     }
     .vl-num-input {
