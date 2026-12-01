@@ -1000,10 +1000,15 @@ fn recover_microcalorimeter_kinematics(
         let Some(delta) = solve_3x3(h, g) else {
             break;
         };
+        if !delta.iter().all(|v| v.is_finite()) {
+            break;
+        }
 
         let next_amp = (amp + delta[0]).max(1e-12);
         let next_v = (v_bulk + delta[1]).clamp(-3000.0, 3000.0);
-        let next_s = (sigma_obs + delta[2]).clamp(sigma_lsf * 0.995, 0.15 * e0_obs);
+        let lo_s = sigma_lsf * 0.995;
+        let hi_s = (0.15 * e0_obs).max(lo_s * 1.5);
+        let next_s = (sigma_obs + delta[2]).clamp(lo_s, hi_s);
 
         eval_model(next_amp, next_v, next_s, &mut m_try);
         let mut next_err = 0.0_f64;
@@ -1299,5 +1304,37 @@ mod tests {
             max_rel <= 1e-12,
             "bremsstrahlung continuum recurrence parity exceeded 1e-12: max_rel={max_rel:.3e}"
         );
+    }
+
+    #[test]
+    fn microcalorimeter_recovery_handles_broad_lsf_at_high_redshift() {
+        let cells = vec![XrayBeamCell {
+            temp_k: 2.5e6,
+            ne_cm3: 2.0e-3,
+            nh_cm3: 1.7e-3,
+            metallicity_zsun: 0.6,
+            v_los_kms: 45.0,
+            vol_cm3: 1.0e66,
+        }];
+        for (instrument, redshift) in [
+            (XrayInstrument::ChandraAcis, 0.8),
+            (XrayInstrument::Erosita, 1.6),
+        ] {
+            let cfg = XraySynthesisConfig {
+                instrument,
+                line_complex: XrayLineComplex::OVII,
+                redshift,
+                num_bins: 512,
+            };
+            let spec = synthesize_xray_microcalorimeter(&cells, &cfg);
+            assert!(
+                spec.recovered_v_bulk_kms.is_finite(),
+                "v_bulk should be finite for {instrument:?} at z={redshift}"
+            );
+            assert!(
+                spec.recovered_sigma_turb_kms.is_finite(),
+                "sigma_turb should be finite for {instrument:?} at z={redshift}"
+            );
+        }
     }
 }

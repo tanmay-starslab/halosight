@@ -829,7 +829,9 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
             .saturating_add(pcount)
             .saturating_mul(gcount)
             .saturating_mul(elem_bytes);
-        let padded_bytes = data_bytes.div_ceil(FITS_BLOCK_BYTES) * FITS_BLOCK_BYTES;
+        let padded_bytes = data_bytes
+            .div_ceil(FITS_BLOCK_BYTES)
+            .saturating_mul(FITS_BLOCK_BYTES);
         let payload_end = header_end.saturating_add(data_bytes).min(data.len());
         let payload = &data[header_end..payload_end];
 
@@ -901,8 +903,16 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
                     layout_valid = false;
                     break;
                 };
+                let Some(next_offset) = col_offset.checked_add(byte_width) else {
+                    layout_valid = false;
+                    break;
+                };
+                if next_offset > naxis1 {
+                    layout_valid = false;
+                    break;
+                }
                 cols.push((name, col_offset, repeat, code, unit));
-                col_offset = col_offset.saturating_add(byte_width);
+                col_offset = next_offset;
             }
             if !layout_valid {
                 offset = header_end.saturating_add(padded_bytes);
@@ -942,7 +952,9 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
                         if wave.len() >= MAX_SPECTRUM_PIXELS {
                             break;
                         }
-                        let base = row * naxis1;
+                        let Some(base) = row.checked_mul(naxis1) else {
+                            break;
+                        };
                         if base >= payload.len() {
                             break;
                         }
@@ -950,14 +962,32 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
                             if wave.len() >= MAX_SPECTRUM_PIXELS {
                                 break;
                             }
-                            let ws = base + w_off + i * w_sz;
-                            let fs = base + f_off + i * f_sz;
-                            if ws + w_sz > payload.len() || fs + f_sz > payload.len() {
+                            let Some(ws) = i
+                                .checked_mul(w_sz)
+                                .and_then(|off| base.checked_add(w_off)?.checked_add(off))
+                            else {
                                 break;
-                            }
+                            };
+                            let Some(ws_end) = ws.checked_add(w_sz) else {
+                                break;
+                            };
+                            let Some(fs) = i
+                                .checked_mul(f_sz)
+                                .and_then(|off| base.checked_add(f_off)?.checked_add(off))
+                            else {
+                                break;
+                            };
+                            let Some(fs_end) = fs.checked_add(f_sz) else {
+                                break;
+                            };
+                            let (Some(w_slice), Some(f_slice)) =
+                                (payload.get(ws..ws_end), payload.get(fs..fs_end))
+                            else {
+                                break;
+                            };
                             if let (Some(wv), Some(fv)) = (
-                                read_fits_scalar_f64(&payload[ws..ws + w_sz], w_code),
-                                read_fits_scalar_f64(&payload[fs..fs + f_sz], f_code),
+                                read_fits_scalar_f64(w_slice, w_code),
+                                read_fits_scalar_f64(f_slice, f_code),
                             ) {
                                 let w =
                                     (if is_loglam { 10.0_f64.powf(wv) } else { wv }) * wave_scale;
@@ -971,16 +1001,20 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
                                     {
                                         if *e_rep == w_rep {
                                             let e_sz = fits_type_size(*e_code).unwrap_or(4);
-                                            let es = base + e_off + i * e_sz;
-                                            let e_val = if es + e_sz <= payload.len() {
-                                                read_fits_scalar_f64(
-                                                    &payload[es..es + e_sz],
-                                                    *e_code,
-                                                )
-                                                .map(|raw_e| {
-                                                    convert_err_or_ivar(raw_e, e_name == "IVAR")
+                                            let e_slice = i
+                                                .checked_mul(e_sz)
+                                                .and_then(|off| {
+                                                    base.checked_add(*e_off)?.checked_add(off)
                                                 })
-                                                .unwrap_or(MASKED_FLUX_ERR)
+                                                .and_then(|es| {
+                                                    payload.get(es..es.checked_add(e_sz)?)
+                                                });
+                                            let e_val = if let Some(slice) = e_slice {
+                                                read_fits_scalar_f64(slice, *e_code)
+                                                    .map(|raw_e| {
+                                                        convert_err_or_ivar(raw_e, e_name == "IVAR")
+                                                    })
+                                                    .unwrap_or(MASKED_FLUX_ERR)
                                             } else {
                                                 MASKED_FLUX_ERR
                                             };
@@ -995,15 +1029,29 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
                     // Scalar-per-row layout (e.g. SDSS spec FITS BINTABLE)
                     let n_rows = naxis2.min(MAX_SPECTRUM_PIXELS);
                     for row in 0..n_rows {
-                        let base = row * naxis1;
-                        let ws = base + w_off;
-                        let fs = base + f_off;
-                        if ws + w_sz > payload.len() || fs + f_sz > payload.len() {
+                        let Some(base) = row.checked_mul(naxis1) else {
                             break;
-                        }
+                        };
+                        let Some(ws) = base.checked_add(w_off) else {
+                            break;
+                        };
+                        let Some(ws_end) = ws.checked_add(w_sz) else {
+                            break;
+                        };
+                        let Some(fs) = base.checked_add(f_off) else {
+                            break;
+                        };
+                        let Some(fs_end) = fs.checked_add(f_sz) else {
+                            break;
+                        };
+                        let (Some(w_slice), Some(f_slice)) =
+                            (payload.get(ws..ws_end), payload.get(fs..fs_end))
+                        else {
+                            break;
+                        };
                         if let (Some(wv), Some(fv)) = (
-                            read_fits_scalar_f64(&payload[ws..ws + w_sz], w_code),
-                            read_fits_scalar_f64(&payload[fs..fs + f_sz], f_code),
+                            read_fits_scalar_f64(w_slice, w_code),
+                            read_fits_scalar_f64(f_slice, f_code),
                         ) {
                             let w = (if is_loglam { 10.0_f64.powf(wv) } else { wv }) * wave_scale;
                             if w.is_finite() && fv.is_finite() {
@@ -1016,9 +1064,11 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
                                 {
                                     if *e_rep == 1 {
                                         let e_sz = fits_type_size(*e_code).unwrap_or(4);
-                                        let es = base + e_off;
-                                        let e_val = if es + e_sz <= payload.len() {
-                                            read_fits_scalar_f64(&payload[es..es + e_sz], *e_code)
+                                        let e_slice = base
+                                            .checked_add(*e_off)
+                                            .and_then(|es| payload.get(es..es.checked_add(e_sz)?));
+                                        let e_val = if let Some(slice) = e_slice {
+                                            read_fits_scalar_f64(slice, *e_code)
                                                 .map(|raw_e| {
                                                     convert_err_or_ivar(raw_e, e_name == "IVAR")
                                                 })
@@ -2469,6 +2519,60 @@ wavelength,flux,ivar
                 (parsed.wavelength_a[1] - expected1).abs() < 1e-4,
                 "CUNIT1={cunit}: got {}, expected {expected1}",
                 parsed.wavelength_a[1]
+            );
+        }
+    }
+
+    #[test]
+    fn fits_bintable_rejects_overflowing_tform_offsets_without_panic() {
+        let mut primary = [b' '; FITS_BLOCK_BYTES];
+        for (i, card) in [
+            "SIMPLE  =                    T",
+            "BITPIX  =                    8",
+            "NAXIS   =                    0",
+            "EXTEND  =                    T",
+            "END",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let b = card.as_bytes();
+            primary[i * FITS_CARD_BYTES..i * FITS_CARD_BYTES + b.len()].copy_from_slice(b);
+        }
+
+        // Test both scalar-per-row (1E) and vector-per-row (4E) after a huge TFORM1
+        for (tform_wf, naxis1) in [("1E", 16usize), ("4E", 64usize)] {
+            let mut ext_hdr = [b' '; FITS_BLOCK_BYTES];
+            let cards = [
+                "XTENSION= 'BINTABLE'",
+                "BITPIX  =                    8",
+                "NAXIS   =                    2",
+                &format!("NAXIS1  = {naxis1:>20}"),
+                "NAXIS2  =                    4",
+                "PCOUNT  =                    0",
+                "GCOUNT  =                    1",
+                "TFIELDS =                    3",
+                "TTYPE1  = 'PAD     '",
+                "TFORM1  = '18446744073709551613B'",
+                "TTYPE2  = 'WAVELENGTH'",
+                &format!("TFORM2  = '{tform_wf}'"),
+                "TTYPE3  = 'FLUX    '",
+                &format!("TFORM3  = '{tform_wf}'"),
+                "END",
+            ];
+            for (i, card) in cards.iter().enumerate() {
+                let b = card.as_bytes();
+                ext_hdr[i * FITS_CARD_BYTES..i * FITS_CARD_BYTES + b.len()].copy_from_slice(b);
+            }
+            let payload = vec![0u8; FITS_BLOCK_BYTES];
+            let mut fits_bytes = Vec::with_capacity(FITS_BLOCK_BYTES * 3);
+            fits_bytes.extend_from_slice(&primary);
+            fits_bytes.extend_from_slice(&ext_hdr);
+            fits_bytes.extend_from_slice(&payload);
+
+            assert!(
+                parse_spectrum_bytes(&fits_bytes).is_err(),
+                "overflowing TFORM1 layout ({tform_wf}) should be rejected cleanly"
             );
         }
     }
