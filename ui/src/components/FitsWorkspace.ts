@@ -25,6 +25,7 @@ import {
 } from '../lib/fitsWorkspaceSync';
 import { store } from '../state/store';
 import type { CosmicObject } from '../types';
+import { isValidImageDataDimensions } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import {
@@ -1092,100 +1093,104 @@ export class FitsWorkspace {
     const ctx = this.canvasEl.getContext('2d');
     if (!ctx) return;
     const st = store.get();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.fillStyle = st.theme === 'light' ? '#0d1522' : '#060911';
-    ctx.fillRect(0, 0, cssW, cssH);
+    try {
+      ctx.fillStyle = st.theme === 'light' ? '#0d1522' : '#060911';
+      ctx.fillRect(0, 0, cssW, cssH);
 
-    const mapRect = this.computeMapRect(cssW, cssH);
-    const { width, height, values } = desc;
+      const mapRect = this.computeMapRect(cssW, cssH);
+      const { width, height, values } = desc;
+      if (!isValidImageDataDimensions(width, height)) return;
 
-    const cmapName = st.colorblindSafe
-      ? 'cividis'
-      : desc.diverging
-        ? 'coolwarm'
-        : st.transfer.colormap || 'inferno';
-    const cacheKey = `${this.inspector.getStretchCacheKey()}|${cmapName}`;
+      const cmapName = st.colorblindSafe
+        ? 'cividis'
+        : desc.diverging
+          ? 'coolwarm'
+          : st.transfer.colormap || 'inferno';
+      const cacheKey = `${this.inspector.getStretchCacheKey()}|${cmapName}`;
 
-    let offscreen: HTMLCanvasElement | null = null;
-    if (
-      this.rasterCache &&
-      this.rasterCache.map === desc &&
-      this.rasterCache.key === cacheKey
-    ) {
-      offscreen = this.rasterCache.canvas;
-    } else {
-      let lo = Infinity;
-      let hi = -Infinity;
-      for (let i = 0; i < values.length; i++) {
-        const v = values[i];
-        if (v === null || !Number.isFinite(v)) continue;
-        if (v < lo) lo = v;
-        if (v > hi) hi = v;
-      }
-      if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
-        lo = 0;
-        hi = 1;
-      }
+      let offscreen: HTMLCanvasElement | null = null;
+      if (
+        this.rasterCache &&
+        this.rasterCache.map === desc &&
+        this.rasterCache.key === cacheKey
+      ) {
+        offscreen = this.rasterCache.canvas;
+      } else {
+        let lo = Infinity;
+        let hi = -Infinity;
+        for (let i = 0; i < values.length; i++) {
+          const v = values[i];
+          if (v === null || !Number.isFinite(v)) continue;
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+        }
+        if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
+          lo = 0;
+          hi = 1;
+        }
 
-      const sctx = prepareStretchContext(
-        values,
-        lo,
-        hi,
-        this.inspector.getStretch(),
-        Boolean(desc.diverging),
-        false,
-        this.inspector.getContrast(),
-        this.inspector.getBias(),
-      );
+        const sctx = prepareStretchContext(
+          values,
+          lo,
+          hi,
+          this.inspector.getStretch(),
+          Boolean(desc.diverging),
+          false,
+          this.inspector.getContrast(),
+          this.inspector.getBias(),
+        );
 
-      const table = lut(cmapName);
+        const table = lut(cmapName);
 
-      const nextCanvas = document.createElement('canvas');
-      nextCanvas.width = width;
-      nextCanvas.height = height;
-      const octx = nextCanvas.getContext('2d');
-      if (octx) {
-        const img = octx.createImageData(width, height);
-        const data = img.data;
-        for (let iy = 0; iy < height; iy++) {
-          const srcRow = desc.yUp ? height - 1 - iy : iy;
-          for (let ix = 0; ix < width; ix++) {
-            const val = values[srcRow * width + ix];
-            const pxIdx = (iy * width + ix) * 4;
-            if (val === null || !Number.isFinite(val)) {
-              data[pxIdx] = 12;
-              data[pxIdx + 1] = 16;
-              data[pxIdx + 2] = 24;
-              data[pxIdx + 3] = 255;
-            } else {
-              const u = evalStretchValue(sctx, val);
-              const lutIdx = Math.max(0, Math.min(255, Math.round(u * 255))) * 4;
-              data[pxIdx] = table[lutIdx];
-              data[pxIdx + 1] = table[lutIdx + 1];
-              data[pxIdx + 2] = table[lutIdx + 2];
-              data[pxIdx + 3] = 255;
+        const nextCanvas = document.createElement('canvas');
+        nextCanvas.width = width;
+        nextCanvas.height = height;
+        const octx = nextCanvas.getContext('2d');
+        if (octx) {
+          const img = octx.createImageData(width, height);
+          const data = img.data;
+          for (let iy = 0; iy < height; iy++) {
+            const srcRow = desc.yUp ? height - 1 - iy : iy;
+            for (let ix = 0; ix < width; ix++) {
+              const val = values[srcRow * width + ix];
+              const pxIdx = (iy * width + ix) * 4;
+              if (val === null || !Number.isFinite(val)) {
+                data[pxIdx] = 12;
+                data[pxIdx + 1] = 16;
+                data[pxIdx + 2] = 24;
+                data[pxIdx + 3] = 255;
+              } else {
+                const u = evalStretchValue(sctx, val);
+                const lutIdx = Math.max(0, Math.min(255, Math.round(u * 255))) * 4;
+                data[pxIdx] = table[lutIdx];
+                data[pxIdx + 1] = table[lutIdx + 1];
+                data[pxIdx + 2] = table[lutIdx + 2];
+                data[pxIdx + 3] = 255;
+              }
             }
           }
+          octx.putImageData(img, 0, 0);
+          offscreen = nextCanvas;
+          this.rasterCache = { map: desc, key: cacheKey, canvas: nextCanvas };
         }
-        octx.putImageData(img, 0, 0);
-        offscreen = nextCanvas;
-        this.rasterCache = { map: desc, key: cacheKey, canvas: nextCanvas };
       }
+
+      if (offscreen) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(offscreen, mapRect.x, mapRect.y, mapRect.w, mapRect.h);
+      }
+
+      ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(mapRect.x + 0.5, mapRect.y + 0.5, mapRect.w - 1, mapRect.h - 1);
+
+      this.drawSightlineOverlay(ctx, mapRect);
+      this.inspector.drawMapOverlays(ctx, mapRect, desc);
+    } finally {
+      ctx.restore();
     }
-
-    if (offscreen) {
-      ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(offscreen, mapRect.x, mapRect.y, mapRect.w, mapRect.h);
-    }
-
-    ctx.strokeStyle = 'rgba(255,255,255,0.18)';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(mapRect.x + 0.5, mapRect.y + 0.5, mapRect.w - 1, mapRect.h - 1);
-
-    this.drawSightlineOverlay(ctx, mapRect);
-    this.inspector.drawMapOverlays(ctx, mapRect, desc);
-    ctx.restore();
   }
 
   destroy(): void {

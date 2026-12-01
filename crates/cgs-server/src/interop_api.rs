@@ -401,8 +401,12 @@ pub async fn ifu_load_handler(
     let res = tokio::task::spawn_blocking(move || -> Result<IfuLoadResponse, String> {
         let cube = if let Some(raw_path) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let canonical = validate_local_file_path(raw_path, ALLOWED_FITS_EXTS, "FITS IFU cube")?;
-            IfuCube::from_fits_path(&canonical)
-                .map_err(|e| format!("Failed to load FITS IFU cube '{}': {e}", canonical.display()))?
+            IfuCube::from_fits_path(&canonical).map_err(|e| {
+                format!(
+                    "Failed to load FITS IFU cube '{}': {e}",
+                    sanitized_file_label(&canonical)
+                )
+            })?
         } else {
             let demo_id = req
                 .demo
@@ -1112,5 +1116,42 @@ mod tests {
                 .unwrap();
         assert!(ray_json["total_nh_cm2"].as_f64().unwrap() > 1e20);
         assert_eq!(ray_json["spectra"].as_array().unwrap().len(), 16);
+    }
+
+    #[tokio::test]
+    async fn test_ifu_load_error_redacts_host_path() {
+        let app = make_test_app();
+        let tmp_dir = std::env::temp_dir().join("cgs-w57-ifu-secret-dir");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let corrupt_fits = tmp_dir.join("corrupt_cube.fits");
+        std::fs::write(&corrupt_fits, b"NOT_A_VALID_FITS_FILE").unwrap();
+
+        let resp = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ifu/load")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": corrupt_fits.to_string_lossy() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = String::from_utf8(
+            resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        )
+        .unwrap();
+        assert!(
+            !body.contains("cgs-w57-ifu-secret-dir"),
+            "IFU error must redact parent host path: {body}"
+        );
+        assert!(body.contains("corrupt_cube.fits"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -1,4 +1,5 @@
 import { copyTextToClipboard } from '../lib/kinematics';
+import { escapeLatex } from '../lib/exportUtils';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -153,13 +154,7 @@ function escapeXml(str: string): string {
 }
 
 function escapeLatexText(str: string): string {
-  return str
-    .replace(/\\/g, '\\textbackslash{}')
-    .replace(/_/g, '\\_')
-    .replace(/%/g, '\\%')
-    .replace(/&/g, '\\&')
-    .replace(/#/g, '\\#')
-    .replace(/\$/g, '\\$');
+  return escapeLatex(str);
 }
 
 function sanitizeSlug(raw: string): string {
@@ -1233,7 +1228,7 @@ export class FigureComposerModal {
     return [
       `\\begin{${env}}[htbp]`,
       `  \\centering`,
-      `  \\includegraphics[width=${widthSpec}]{cgs_${slug}.pdf}`,
+      `  \\includegraphics[width=${widthSpec}]{halosight_${slug}.pdf}`,
       `  \\caption{${captionEsc}}`,
       `  \\label{fig:${slug}}`,
       `\\end{${env}}`,
@@ -1368,10 +1363,10 @@ export class FigureComposerModal {
     const ctx = this.lastCtx ?? this.opts.getContext();
     const svg = this.buildVectorSvg();
     const slug = sanitizeSlug(`${ctx.galaxyLabel}-${this.layout}-${this.journal}`);
-    triggerDownload(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }), `cgs_${slug}.svg`);
+    triggerDownload(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }), `halosight_${slug}.svg`);
     uisfx.play('select');
-    this.statusEl.textContent = `Exported cgs_${slug}.svg`;
-    this.opts.onNotify?.('Exported Vector SVG figure', `cgs_${slug}.svg`);
+    this.statusEl.textContent = `Exported halosight_${slug}.svg`;
+    this.opts.onNotify?.('Exported Vector SVG figure', `halosight_${slug}.svg`);
   }
 
   private async export300DpiPng(): Promise<void> {
@@ -1395,7 +1390,7 @@ export class FigureComposerModal {
       const rawBytes = new Uint8Array(await blob.arrayBuffer());
       const withDpi = injectPngDpi(rawBytes, 300);
       const slug = sanitizeSlug(`${ctx.galaxyLabel}-${this.layout}-${this.journal}`);
-      triggerDownload(new Blob([withDpi.buffer as ArrayBuffer], { type: 'image/png' }), `cgs_${slug}_300dpi.png`);
+      triggerDownload(new Blob([withDpi.buffer as ArrayBuffer], { type: 'image/png' }), `halosight_${slug}_300dpi.png`);
       uisfx.play('select');
       this.statusEl.textContent = `Exported ${width}×${height} 300 DPI PNG`;
       this.opts.onNotify?.('Exported 300 DPI PNG figure', `${width}×${height} px`);

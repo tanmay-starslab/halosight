@@ -205,11 +205,18 @@ pub async fn archive_providers_handler(State(state): State<AppState>) -> Json<Ar
         .map(|g| g.len())
         .unwrap_or(0);
 
+    let cache_label = cache_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tap_archive")
+        .to_string();
+
     Json(ArchiveProvidersResponse {
         providers: builtin_tap_providers(),
         presets: builtin_tap_presets(),
         cached_datasets,
-        cache_dir: cache_dir.display().to_string(),
+        cache_dir: cache_label,
         ingested_survey_count,
     })
 }
@@ -1136,6 +1143,12 @@ mod tests {
             serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(j1["providers"].as_array().unwrap().len(), 5);
         assert_eq!(j1["presets"].as_array().unwrap().len(), 6);
+        let cache_dir_str = j1["cache_dir"].as_str().unwrap();
+        assert_eq!(cache_dir_str, "tap");
+        assert!(
+            !cache_dir_str.contains('/') && !cache_dir_str.contains('\\'),
+            "cache_dir must not leak host filesystem path: {cache_dir_str}"
+        );
 
         // 2. POST /api/archive/cone-search (offline mirror + SHA-256 disk cache round-trip)
         let cone_req = serde_json::json!({

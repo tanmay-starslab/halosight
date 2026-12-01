@@ -1,4 +1,6 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 
 export type PhoebeMorphology = 'detached' | 'semi_detached' | 'contact';
@@ -339,6 +341,7 @@ export class PhoebeToolkitModal {
   private isOpen = false;
   private previouslyFocused: HTMLElement | null = null;
   private onKeyDownBound: ((e: KeyboardEvent) => void) | null = null;
+  private resizeObserver: ResizeObserver | null = null;
 
   constructor(callbacks: PhoebeToolkitModalCallbacks = {}) {
     this.callbacks = callbacks;
@@ -362,6 +365,19 @@ export class PhoebeToolkitModal {
       this.buildDom();
     }
     if (!this.overlay) return;
+    if (!this.resizeObserver) {
+      this.resizeObserver = observeElementResize(
+        this.overlay.querySelector('.phoebe-main') ?? this.overlay,
+        () => {
+          if (!this.isOpen || !this.lastResult) return;
+          if (this.activeTab === 'lc_rv') {
+            this.drawLightCurveAndRv(this.lastResult);
+          } else if (this.activeTab === 'roche') {
+            this.drawRocheGeometry(this.lastResult);
+          }
+        },
+      );
+    }
 
     this.previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -404,6 +420,8 @@ export class PhoebeToolkitModal {
 
   public destroy(): void {
     this.close();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     if (this.overlay) {
       this.overlay.remove();
       this.overlay = null;
@@ -727,12 +745,7 @@ export class PhoebeToolkitModal {
     this.overlay.querySelector('#phoebe-download-script')?.addEventListener('click', () => {
       if (!this.lastResult) return;
       const blob = new Blob([this.lastResult.run_phoebe_py], { type: 'text/x-python' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'run_phoebe.py';
-      a.click();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, 'run_phoebe.py');
     });
 
     this.overlay.querySelector('#phoebe-copy-bibtex')?.addEventListener('click', () => {
@@ -930,12 +943,9 @@ export class PhoebeToolkitModal {
 
   private drawLightCurveAndRv(data: PhoebeRunResponse): void {
     const canvas = this.overlay?.querySelector<HTMLCanvasElement>('#phoebe-lc-rv-canvas');
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const w = canvas.width;
-    const h = canvas.height;
+    const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = '#0b1120';
     ctx.fillRect(0, 0, w, h);
@@ -1064,12 +1074,9 @@ export class PhoebeToolkitModal {
 
   private drawRocheGeometry(data: PhoebeRunResponse): void {
     const canvas = this.overlay?.querySelector<HTMLCanvasElement>('#phoebe-roche-canvas');
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const w = canvas.width;
-    const h = canvas.height;
+    const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = '#0b1120';
     ctx.fillRect(0, 0, w, h);

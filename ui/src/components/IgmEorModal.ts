@@ -1701,7 +1701,7 @@ export class IgmEorModal {
     if (!this.benchmarks) return;
     const text = this.benchmarks.references.map((r) => r.bibtex).join('\n\n');
     void navigator.clipboard?.writeText(text).catch(() => {});
-    downloadTextFile('cgs_igm_eor_references.bib', text, 'application/x-bibtex;charset=utf-8');
+    downloadTextFile('halosight_igm_eor_references.bib', text, 'application/x-bibtex;charset=utf-8');
     uisfx.play('select');
     this.opts.onNotify?.('Exported IGM/EoR BibTeX', `${this.benchmarks.references.length} papers`);
   }

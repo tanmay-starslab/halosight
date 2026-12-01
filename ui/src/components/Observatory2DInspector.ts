@@ -18,6 +18,7 @@ import {
 } from '../lib/fitsObservatoryMath';
 import { decimateMinMaxEnvelope } from '../lib/spectralDecimation';
 import { store } from '../state/store';
+import { isValidImageDataDimensions } from '../utils/canvasHiDpi';
 import { uisfx } from '../utils/uisfx';
 
 export type ContourAutoMode = 'sigma' | 'linear' | 'log';
@@ -832,6 +833,7 @@ export class Observatory2DInspector {
 
   private keydownHandler: (e: KeyboardEvent) => void;
   private unsubStore: (() => void) | null = null;
+  private resizeObserver: ResizeObserver | null = null;
 
   constructor(opts: Observatory2DInspectorOptions) {
     this.opts = opts;
@@ -849,6 +851,19 @@ export class Observatory2DInspector {
     this.ds9OverlayEl = this.buildDs9Overlay();
 
     this.bindToolbarEvents();
+
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => {
+        if (!this.opts.isHostOpen()) return;
+        this.redrawProfiler();
+        this.drawHistogram(this.lastStats);
+        this.drawPvDiagram();
+      });
+      this.resizeObserver.observe(this.xSparkCanvas);
+      this.resizeObserver.observe(this.ySparkCanvas);
+      this.resizeObserver.observe(this.histCanvas);
+      this.resizeObserver.observe(this.pvCanvas);
+    }
 
     this.keydownHandler = (e: KeyboardEvent) => {
       if (!this.opts.isHostOpen()) return;
@@ -2076,7 +2091,7 @@ export class Observatory2DInspector {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `cgs_${this.opts.scopeId}_regions.reg`;
+      a.download = `halosight_${this.opts.scopeId}_regions.reg`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -2611,6 +2626,7 @@ export class Observatory2DInspector {
     const plotH = Math.max(30, H - padT - padB);
 
     // Rasterize PV 2D array to offscreen canvas
+    if (!isValidImageDataDimensions(pv.n_pos, pv.n_vel)) return;
     const off = document.createElement('canvas');
     off.width = pv.n_pos;
     off.height = pv.n_vel;
@@ -2784,7 +2800,7 @@ export class Observatory2DInspector {
         .replace(/[^a-z0-9]+/g, '_')
         .replace(/^_+|_+$/g, '')
         .slice(0, 28) || 'map';
-      const filename = `cgs_${slug}_2d.fits`;
+      const filename = `halosight_${slug}_2d.fits`;
       const url = URL.createObjectURL(new Blob([blob], { type: 'application/fits' }));
       const a = document.createElement('a');
       a.href = url;
@@ -2975,6 +2991,8 @@ export class Observatory2DInspector {
   destroy(): void {
     window.removeEventListener('keydown', this.keydownHandler);
     this.unsubStore?.();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     this.statsAbort?.abort();
     this.pvAbort?.abort();
     this.contourAbort?.abort();

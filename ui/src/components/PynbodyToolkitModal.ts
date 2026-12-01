@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { buildToolkitUrl } from '../state/workspaceRouter';
@@ -1460,12 +1461,7 @@ export class PynbodyToolkitModal {
   private exportPython(): void {
     if (!this.lastResponse) return;
     const blob = new Blob([this.lastResponse.run_pynbody_tangos_py], { type: 'text/x-python' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'run_pynbody_tangos.py';
-    a.click();
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, 'run_pynbody_tangos.py');
     this.opts.onNotify?.('Exported run_pynbody_tangos.py', 'Ready to execute with local pynbody and tangos');
   }
 

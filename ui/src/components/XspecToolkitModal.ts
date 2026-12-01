@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { escapeHtml } from '../utils/mathFormat';
@@ -794,12 +795,7 @@ export class XspecToolkitModal {
       const text = this.activeScriptText();
       if (!text) return;
       const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = this.activeScriptFilename();
-      a.click();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, this.activeScriptFilename());
       this.options.onNotify?.('Exported X-ray script', this.activeScriptFilename());
     });
   }

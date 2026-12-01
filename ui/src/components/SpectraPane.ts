@@ -19,6 +19,7 @@ import {
   type VelocityXcorrResult,
 } from '../api/client';
 import { decimateMinMaxEnvelope } from '../lib/spectralDecimation';
+import { escapeLatex } from '../lib/exportUtils';
 import {
   SPECTRA_INTUITION_CARD_IDS,
   getScienceExplainer,
@@ -925,11 +926,7 @@ function computeCaliperIonRatios(
 }
 
 function escapeWindowedLatex(text: string): string {
-  return text
-    .replace(/\\/g, '\\textbackslash{}')
-    .replace(/([#$%&_{}])/g, '\\$1')
-    .replace(/\^/g, '\\textasciicircum{}')
-    .replace(/~/g, '\\textasciitilde{}');
+  return escapeLatex(text);
 }
 
 function formatWindowedWaveLatex(lambda0A: number): string {

@@ -1966,7 +1966,7 @@ export class TimeSeriesStudioModal {
 
       const bytes = encodeAnimatedGif89a(exportW, exportH, gifFrames);
       const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'image/gif' });
-      const fname = `cgs_evolution_${this.preset}_${this.field}_${this.view}.gif`;
+      const fname = `halosight_evolution_${this.preset}_${this.field}_${this.view}.gif`;
       downloadBlob(fname, blob);
       uisfx.play('select');
       this.options.onNotify?.(
@@ -2043,7 +2043,7 @@ export class TimeSeriesStudioModal {
         activeRecorder.stop();
       }
       const blob = await done;
-      const fname = `cgs_evolution_${this.preset}_${this.field}_${this.view}.webm`;
+      const fname = `halosight_evolution_${this.preset}_${this.field}_${this.view}.webm`;
       downloadBlob(fname, blob);
       uisfx.play('select');
       this.options.onNotify?.(
@@ -2102,7 +2102,7 @@ export class TimeSeriesStudioModal {
 
       const zipBytes = buildZipArchive(zipEntries);
       const blob = new Blob([zipBytes.buffer as ArrayBuffer], { type: 'application/zip' });
-      const fname = `cgs_evolution_pngs_${this.preset}_${this.field}_${this.view}.zip`;
+      const fname = `halosight_evolution_pngs_${this.preset}_${this.field}_${this.view}.zip`;
       downloadBlob(fname, blob);
       uisfx.play('select');
       this.options.onNotify?.(

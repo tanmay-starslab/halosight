@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
 import {
@@ -1191,12 +1192,7 @@ export class PpxfToolkitModal {
     });
     body.querySelector('[data-dl-py]')?.addEventListener('click', () => {
       const blob = new Blob([pyCode], { type: 'text/x-python;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `run_ppxf_${this.preset}.py`;
-      a.click();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, `run_ppxf_${this.preset}.py`);
       this.opts.onNotify?.('Downloaded run_ppxf.py');
     });
     body.querySelector('[data-copy-bib]')?.addEventListener('click', () => {
