@@ -51,6 +51,7 @@ export type LabHubActionKey =
   | 'onOpenIfuViewer'
   | 'onOpenFrbTomography'
   | 'onOpenJwstAlma'
+  | 'onOpenJwstNebular'
   | 'onOpenExplainer'
   | 'onOpenOutflowsLab'
   | 'onOpenDiskIsm'
@@ -276,6 +277,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'jwst-prism',
     keywords: ['jwst', 'alma', 'nircam', 'nirspec', 'photometry', 'submm'],
+  },
+  {
+    id: 'jwst-nebular',
+    actionKey: 'onOpenJwstNebular',
+    title: 'JWST BPT & Nebular Diagnostics',
+    description: 'Analyze NIRSpec/MIRI BPT, VO87, WHAN, direct Tₑ, and doublet nₑ.',
+    category: 'cgm-spectroscopy',
+    icon: 'jwst-prism',
+    keywords: ['jwst', 'nirspec', 'miri', 'bpt', 'vo87', 'whan', 'metallicity', 'te', 'ne'],
   },
   {
     id: 'spectrum-explainer',

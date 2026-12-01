@@ -28,6 +28,7 @@ pub mod history_api;
 pub mod igm_eor_api;
 pub mod interop_api;
 pub mod jupyter_bridge;
+pub mod jwst_nebular_api;
 pub mod lensing_api;
 pub mod live_rpc;
 pub mod local_viz;
@@ -1048,6 +1049,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(obs_archive_api::obs_archive_fetch_handler),
         )
         .route("/portals/{*path}", get(routes_hosted::portals_asset_handler))
+        .route(
+            "/api/jwst-nebular/presets",
+            get(jwst_nebular_api::presets_handler),
+        )
+        .route(
+            "/api/jwst-nebular/analyze",
+            post(jwst_nebular_api::analyze_handler),
+        )
         .route("/ws/telemetry", get(routes_system::ws_telemetry_handler))
         .route("/ws/live", get(live_rpc::ws_live_handler))
         .route("/api/camels/analyze", post(camels_api::camels_analyze_handler))
