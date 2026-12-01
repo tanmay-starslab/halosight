@@ -264,6 +264,7 @@ pub struct AppState {
     pub svo_cache: Arc<RwLock<svo_api::SvoCache>>,
     pub local_viz_cache: Arc<RwLock<local_viz::LocalVizCache>>,
     pub local_viz_prewarming: Arc<Mutex<HashSet<local_viz::LocalVizPrewarmKey>>>,
+    pub local_viz_inflight: local_viz::LocalVizInflightLevels,
     pub object_cache: Arc<RwLock<cache::LruTtlCache<String, Arc<LoadedSnapshot>>>>,
     pub counters: Arc<RwLock<PerfCounters>>,
     pub latency_tracker: Arc<cgs_core::perf_accel::EndpointLatencyTracker>,
@@ -325,6 +326,7 @@ impl AppState {
             svo_cache: Arc::new(RwLock::new(svo_api::SvoCache::default())),
             local_viz_cache: Arc::new(RwLock::new(local_viz::new_local_viz_cache())),
             local_viz_prewarming: Arc::new(Mutex::new(HashSet::new())),
+            local_viz_inflight: local_viz::new_local_viz_inflight(),
             object_cache: Arc::new(RwLock::new(cache::LruTtlCache::new(
                 OBJECT_CACHE_LIMIT,
                 OBJECT_CACHE_MAX_BYTES,
