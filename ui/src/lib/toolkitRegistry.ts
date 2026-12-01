@@ -214,10 +214,41 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   },
 ] as const;
 
+export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
+  {
+    id: 'colossus',
+    name: 'COLOSSUS',
+    domain: 'cosmology',
+    domainLabel: 'Cosmology & Dark Matter Halos',
+    summary: 'Linear P(k), halo mass functions, Diemer & Joyce (2019) c(M, z), and DK14 splashback profiles.',
+    citation: 'Diemer (2018), ApJS, 239, 35',
+    bibtex: `@article{Diemer2018Colossus,
+  author  = {Diemer, Benedikt},
+  title   = {COLOSSUS: A Python Toolkit for Cosmology, Large-scale Structure, and Dark Matter Halos},
+  journal = {ApJS},
+  year    = {2018},
+  volume  = {239},
+  number  = {2},
+  pages   = {35},
+  doi     = {10.3847/1538-4365/aaee8c}
+}`,
+    nativeEngineLabel: 'Instant Rust COLOSSUS Engine',
+    externalCodeName: 'COLOSSUS',
+    installCmd: 'pip install colossus numpy scipy',
+    canonicalDeckFilename: 'run_colossus.py',
+    supportsPopout: true,
+    deepLinkLabId: 'colossus-toolkit',
+    keywords: ['cosmology', 'colossus', 'splashback', 'dk14', 'concentration', 'hmf', 'tinker08', 'despali16', 'diemer19', 'nfw', 'einasto'],
+  },
+] as const;
+
 const registryMap = new Map<string, ExternalToolkitSpec>();
 
 function seedFlagshipToolkits(): void {
   for (const spec of FLAGSHIP_TOOLKIT_SPECS) {
+    registryMap.set(spec.id, spec);
+  }
+  for (const spec of EXTENDED_TOOLKIT_SPECS) {
     registryMap.set(spec.id, spec);
   }
 }
@@ -228,6 +259,8 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'trident-yt': 'trident',
   tridentyt: 'trident',
   'trident-yt-toolkit': 'trident',
+  'colossus-toolkit': 'colossus',
+  'colossus-studio': 'colossus',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
@@ -441,6 +474,17 @@ export function generateCanonicalDeckPreview(
         `    start=[0.0, 180.0],  # [V (km/s), sigma (km/s)]`,
         `    degree=4, mdegree=4, moments=4,`,
         `)`,
+      ].join('\n');
+
+    case 'colossus':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `from colossus.cosmology import cosmology`,
+        `from colossus.halo import concentration, splashback`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `cosmo = cosmology.setCosmology("planck18")`,
+        `c200c = concentration.concentration(1e14, "200c", ${z.toFixed(4)}, model="diemer19")`,
+        `R_sp, M_sp, _ = splashback.splashbackRadius(${z.toFixed(4)}, mdef="200m", Gamma=2.0, model="diemer20")`,
       ].join('\n');
 
     default:
