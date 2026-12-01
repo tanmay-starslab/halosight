@@ -733,7 +733,8 @@ pub fn run_arepo_sublink_toolkit(
         let log10_mbh_z = mbh_z.log10();
 
         // Eddington ratio evolves from higher accretion at early times down to f_edd_now
-        let f_edd_early = (f_edd_now * (1.0 + 3.5 * (z - z_final).max(0.0))).clamp(f_edd_now, 0.85);
+        let f_edd_early =
+            (f_edd_now * (1.0 + 3.5 * (z - z_final).max(0.0))).clamp(f_edd_now, f_edd_now.max(0.85));
         let f_edd_z = (f_edd_now + (f_edd_early - f_edd_now) * (1.0 - u).powf(1.4))
             .clamp(1.0e-6, 1.5);
         let chi_z = weinberger_chi_threshold(mbh_z, chi_0, chi_beta);
@@ -1531,6 +1532,27 @@ mod tests {
             .expect("mw preset should succeed");
         assert!(mw.run_sublink_py.contains("SNAP_NUM = 99"));
         assert!(!mw.run_sublink_py.contains("SUBFIND_ID ="));
+    }
+
+    #[test]
+    fn super_eddington_f_edd_now_does_not_panic_in_clamp() {
+        for f_edd in [0.86, 1.2, 1.5] {
+            let req = ArepoSublinkRequest {
+                preset: None,
+                f_edd_now: f_edd,
+                ..Default::default()
+            };
+            let res = run_arepo_sublink_toolkit(&req)
+                .unwrap_or_else(|e| panic!("f_edd_now={f_edd} should succeed, got {e}"));
+            assert!(!res.mpb_track.is_empty());
+            for pt in &res.mpb_track {
+                assert!(
+                    pt.f_edd.is_finite() && (1.0e-6..=1.5).contains(&pt.f_edd),
+                    "f_edd out of bounds: {}",
+                    pt.f_edd
+                );
+            }
+        }
     }
 
     #[test]
