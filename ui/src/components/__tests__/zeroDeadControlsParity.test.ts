@@ -3,9 +3,17 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { computeClientCacheLimits, getClientCacheLimits } from '../../api/client';
+import {
+  computeClientCacheLimits,
+  getClientCacheLimits,
+  synthesize16IonSpectra,
+  syncServerCacheQuota,
+} from '../../api/client';
 import { getObservatoryState, setObservedRedshift } from '../../lib/observatories';
 import {
+  computeAngularDiameterDistanceMpc,
+  computeKpcPerArcsec,
+  computeVirialRadiusScale,
   getCosmologyPresetSpec,
   getInstrumentPresetSpec,
   settingsStore,
@@ -138,9 +146,9 @@ describe('Wave 59C Zero-Dead-Controls & Interactive Parity UI Hardening', () => 
         `rest frame should show unscaled v, got: ${hudEl.textContent}`,
       );
 
-      // 1d. ionizationTable wires into CloudyToolkitModal
+      // 1d. ionizationTable wires into CloudyToolkitModal (real 'cie' SED, not HM12)
       const cloudy = Object.create(CloudyToolkitModal.prototype) as Record<string, unknown>;
-      cloudy.params = { sed: 'hm12', include_cmb: true };
+      cloudy.params = { sed: 'hm12', include_cmb: true, log_t_eval: 5.5, constant_temperature_log: null };
       const fakeSedEl = { value: 'hm12' };
       const fakeCmbEl = { checked: true };
       cloudy.el = {
@@ -151,15 +159,44 @@ describe('Wave 59C Zero-Dead-Controls & Interactive Parity UI Hardening', () => 
       assert.equal((cloudy.params as { sed: string }).sed, 'fg20');
       assert.equal(fakeSedEl.value, 'fg20');
       assert.equal((cloudy.params as { include_cmb: boolean }).include_cmb, true);
+      assert.equal((cloudy.params as { constant_temperature_log: number | null }).constant_temperature_log, null);
 
       (cloudy.applyIonizationTableDefault as (t: 'hm12' | 'fg20' | 'cie') => void).call(cloudy, 'cie');
+      assert.equal((cloudy.params as { sed: string }).sed, 'cie', 'CIE must use dedicated cie SED, not hm12');
+      assert.equal(fakeSedEl.value, 'cie');
       assert.equal((cloudy.params as { include_cmb: boolean }).include_cmb, false);
       assert.equal(fakeCmbEl.checked, false);
+      assert.equal((cloudy.params as { constant_temperature_log: number | null }).constant_temperature_log, 5.5);
 
-      // 1e. cosmologyPreset resolves distinct H0/omegaM specs and updates SpectraPane provenance
+      // 1e. cosmologyPreset resolves distinct H0/omegaM specs and produces distinct D_A, kpc/arcsec, and R_vir scales
       assert.equal(getCosmologyPresetSpec('planck18').H0, 67.36);
       assert.equal(getCosmologyPresetSpec('wmap9').H0, 69.32);
       assert.equal(getCosmologyPresetSpec('tng').H0, 67.74);
+      const dAPlanck = computeAngularDiameterDistanceMpc(0.5, 'planck18');
+      const dAWmap = computeAngularDiameterDistanceMpc(0.5, 'wmap9');
+      assert.ok(dAPlanck > 1200 && dAPlanck < 1400, `Planck18 D_A(z=0.5) expected ~1290 Mpc, got ${dAPlanck}`);
+      assert.ok(Math.abs(dAPlanck - dAWmap) > 10, 'Planck18 and WMAP9 must produce distinct D_A(z=0.5)');
+      assert.ok(computeKpcPerArcsec(0.5, 'planck18') > 5.5 && computeKpcPerArcsec(0.5, 'planck18') < 7.0);
+      assert.ok(computeVirialRadiusScale('wmap9', 0, 'planck18') < 1.0, 'Higher H0 in WMAP9 gives smaller R_200c');
+
+      // 1f. bypassLsf on synthetic path preserves intrinsic profile
+      const activeObj = store.get().activeObject;
+      const activeRay = store.get().ray;
+      const lowRCtrl = { ...store.get().spectraControls, rUV: 3000, rEUV: 3000, rXray: 500 };
+      const synBypass = synthesize16IonSpectra(activeObj, activeRay, lowRCtrl, true);
+      const synConv = synthesize16IonSpectra(activeObj, activeRay, lowRCtrl, false);
+      const maxBypassDiff = Math.max(
+        ...Array.from(synBypass[0].voigtFit, (v, i) => Math.abs(v - synBypass[0].intrinsic[i])),
+      );
+      assert.ok(maxBypassDiff < 1e-6, `bypassLsf=true synthetic voigtFit must equal intrinsic, diff=${maxBypassDiff}`);
+      const maxConvDiff = Math.max(
+        ...Array.from(synConv[0].voigtFit, (v, i) => Math.abs(v - synConv[0].intrinsic[i])),
+      );
+      assert.ok(maxConvDiff > 1e-4, 'bypassLsf=false synthetic voigtFit must be LSF-convolved');
+
+      // 1g. settingsStore initial constructor sync includes defaultInstrument & lsfMode
+      const settingsSrc = readUi('state/settingsStore.ts');
+      assert.match(settingsSrc, /'defaultInstrument'[\s\S]{0,60}'lsfMode'/);
     } finally {
       settingsStore.update({
         defaultInstrument: prevSettings.defaultInstrument,
@@ -180,12 +217,15 @@ describe('Wave 59C Zero-Dead-Controls & Interactive Parity UI Hardening', () => 
       settingsStore.update({ cacheQuotaMb: 256 });
       const low = getClientCacheLimits();
       assert.equal(low.quotaMb, 256);
+      assert.equal(low.maxBytes, 256 * 1024 * 1024);
       assert.deepEqual(low, computeClientCacheLimits(256));
 
       settingsStore.update({ cacheQuotaMb: 4096 });
       const high = getClientCacheLimits();
       assert.equal(high.quotaMb, 4096);
+      assert.equal(high.maxBytes, 4096 * 1024 * 1024);
       assert.ok(high.binMax > low.binMax && high.catalogMax > low.catalogMax);
+      assert.equal(typeof syncServerCacheQuota, 'function');
 
       // Verify RemoteComputeModal seeds and subscribes to slurmPartition & slurmCores
       const rcmSrc = readUi('components/RemoteComputeModal.ts');

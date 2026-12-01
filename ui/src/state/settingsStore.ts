@@ -337,6 +337,60 @@ export function getCosmologyPresetSpec(preset: CosmologyPreset): CosmologyPreset
   return COSMOLOGY_PRESET_SPECS[preset] ?? COSMOLOGY_PRESET_SPECS.planck18;
 }
 
+const C_LIGHT_KMS = 299792.458;
+
+/**
+ * Flat-ΛCDM dimensionless Hubble parameter E(z) = H(z) / H_0.
+ */
+export function computeHubbleE(z: number, preset: CosmologyPreset): number {
+  const cosmo = getCosmologyPresetSpec(preset);
+  const zp1 = Math.max(1, 1 + (Number.isFinite(z) && z > 0 ? z : 0));
+  return Math.sqrt(cosmo.omegaM * zp1 * zp1 * zp1 + cosmo.omegaL);
+}
+
+/**
+ * Flat-ΛCDM angular-diameter distance D_A(z) [Mpc] via composite Simpson quadrature.
+ */
+export function computeAngularDiameterDistanceMpc(z: number, preset: CosmologyPreset): number {
+  if (!Number.isFinite(z) || z <= 0) return 0;
+  const cosmo = getCosmologyPresetSpec(preset);
+  const n = 64; // even for Simpson's rule
+  const dz = z / n;
+  let sum = 1 / computeHubbleE(0, preset) + 1 / computeHubbleE(z, preset);
+  for (let i = 1; i < n; i++) {
+    const zi = i * dz;
+    sum += (i % 2 === 0 ? 2 : 4) / computeHubbleE(zi, preset);
+  }
+  const dComovingMpc = (C_LIGHT_KMS / cosmo.H0) * (dz / 3) * sum;
+  return dComovingMpc / (1 + z);
+}
+
+/**
+ * Physical transverse scale [kpc / arcsec] at redshift z for the active cosmology preset.
+ */
+export function computeKpcPerArcsec(z: number, preset: CosmologyPreset): number {
+  const dAMpc = computeAngularDiameterDistanceMpc(z, preset);
+  if (dAMpc <= 0) return 0;
+  return dAMpc * 1000 * (Math.PI / 648000);
+}
+
+/**
+ * Ratio R_200c(preset, z) / R_200c(refPreset, z) at fixed halo mass M_200c,
+ * where R_200c ∝ H(z)^(-2/3).
+ */
+export function computeVirialRadiusScale(
+  preset: CosmologyPreset,
+  z = 0,
+  refPreset: CosmologyPreset = 'tng',
+): number {
+  const c = getCosmologyPresetSpec(preset);
+  const r = getCosmologyPresetSpec(refPreset);
+  const hActive = c.H0 * computeHubbleE(z, preset);
+  const hRef = r.H0 * computeHubbleE(z, refPreset);
+  if (!(hActive > 0) || !(hRef > 0)) return 1;
+  return Math.pow(hRef / hActive, 2 / 3);
+}
+
 export type CacheQuotaMb = 256 | 512 | 1024 | 2048 | 4096;
 
 export type AiProviderId = 'anthropic' | 'openai' | 'gemini' | 'openrouter' | 'ollama';
@@ -1446,7 +1500,14 @@ export class SettingsStore {
     };
 
     this.syncExternalStores(
-      new Set<keyof StudioSettings>(['theme', 'colorblindSafe', 'soundEnabled', 'cacheQuotaMb']),
+      new Set<keyof StudioSettings>([
+        'theme',
+        'colorblindSafe',
+        'soundEnabled',
+        'defaultInstrument',
+        'lsfMode',
+        'cacheQuotaMb',
+      ]),
     );
     this.applyDomAttributes();
     this.persist();

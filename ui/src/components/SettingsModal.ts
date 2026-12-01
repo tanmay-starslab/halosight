@@ -1,5 +1,5 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
-import { API_BASE } from '../api/client';
+import { API_BASE, syncServerCacheQuota } from '../api/client';
 import {
   buildOpenRouterAuthUrl,
   createPkcePair,
@@ -1692,9 +1692,14 @@ export class SettingsModal {
           case 'cosmologyPreset':
             settingsStore.update({ cosmologyPreset: val as CosmologyPreset });
             break;
-          case 'cacheQuotaMb':
-            settingsStore.update({ cacheQuotaMb: Number(val) as CacheQuotaMb });
+          case 'cacheQuotaMb': {
+            const nextQuota = Number(val) as CacheQuotaMb;
+            settingsStore.update({ cacheQuotaMb: nextQuota });
+            void syncServerCacheQuota(nextQuota).then(() => {
+              if (this.openState) void this.refreshDiagnostics();
+            });
             break;
+          }
           case 'aiProvider': {
             const nextProvider = val as AiProviderId;
             this.abortAiTestProbe();

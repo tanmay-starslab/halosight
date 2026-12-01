@@ -7,7 +7,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
-export type CloudySedKind = 'hm12' | 'fg20' | 'agn_power_law' | 'blackbody';
+export type CloudySedKind = 'hm12' | 'fg20' | 'agn_power_law' | 'blackbody' | 'cie';
 
 export interface CloudyToolkitParams {
   title: string;
@@ -602,10 +602,13 @@ export class CloudyToolkitModal {
   }
 
   private applyIonizationTableDefault(table: IonizationTableId): void {
-    const nextSed: CloudySedKind = table === 'fg20' ? 'fg20' : 'hm12';
+    const nextSed: CloudySedKind =
+      table === 'cie' ? 'cie' : table === 'fg20' ? 'fg20' : 'hm12';
     const includeCmb = table !== 'cie';
     this.params.sed = nextSed;
     this.params.include_cmb = includeCmb;
+    this.params.constant_temperature_log =
+      table === 'cie' ? this.params.log_t_eval : null;
     const sedEl = this.el.querySelector<HTMLSelectElement>('[data-ctrl="sed"]');
     if (sedEl) sedEl.value = nextSed;
     const cmbEl = this.el.querySelector<HTMLInputElement>('[data-ctrl="include_cmb"]');
@@ -697,6 +700,7 @@ export class CloudyToolkitModal {
                 <option value="fg20">FG20 UVB (Faucher-Gigu&egrave;re 2020)</option>
                 <option value="agn_power_law">AGN Power-Law Continuum</option>
                 <option value="blackbody">Stellar Blackbody</option>
+                <option value="cie">CIE (Collisional Ionization Equilibrium)</option>
               </select>
             </div>
 

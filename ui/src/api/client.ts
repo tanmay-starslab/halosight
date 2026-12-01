@@ -1387,6 +1387,7 @@ const hostedSightlineCompsCache = new Map<string, CachedSightlineComponents>();
 
 export interface ClientCacheLimits {
   quotaMb: number;
+  maxBytes: number;
   catalogMax: number;
   binMax: number;
   compsBundleMax: number;
@@ -1398,6 +1399,7 @@ export function computeClientCacheLimits(quotaMb: number): ClientCacheLimits {
   const scale = safeMb / 1024;
   return {
     quotaMb: safeMb,
+    maxBytes: safeMb * 1024 * 1024,
     catalogMax: Math.max(4, Math.round(24 * scale)),
     binMax: Math.max(4, Math.round(32 * scale)),
     compsBundleMax: Math.max(2, Math.round(8 * scale)),
@@ -1407,11 +1409,105 @@ export function computeClientCacheLimits(quotaMb: number): ClientCacheLimits {
 
 let activeClientCacheLimits: ClientCacheLimits = computeClientCacheLimits(1024);
 
+/** Per-map byte accounting so variable-sized entries respect the MB quota ceiling. */
+const cacheEntryBytes = new WeakMap<Map<unknown, unknown>, Map<unknown, number>>();
+
+function getByteTable<K, V>(map: Map<K, V>): Map<unknown, number> {
+  const raw = map as unknown as Map<unknown, unknown>;
+  let tbl = cacheEntryBytes.get(raw);
+  if (!tbl) {
+    tbl = new Map<unknown, number>();
+    cacheEntryBytes.set(raw, tbl);
+  }
+  return tbl;
+}
+
+function estimateCacheValueBytes(val: unknown): number {
+  if (val === null || val === undefined) return 64;
+  if (typeof val === 'string') return val.length * 2 + 32;
+  if (typeof val === 'number' || typeof val === 'boolean') return 16;
+  if (ArrayBuffer.isView(val)) return val.byteLength + 64;
+  if (Array.isArray(val)) {
+    let total = 64;
+    const n = val.length;
+    if (n > 0) {
+      const sampleCount = Math.min(n, 8);
+      let sampleBytes = 0;
+      for (let i = 0; i < sampleCount; i++) sampleBytes += estimateCacheValueBytes(val[i]);
+      total += Math.round((sampleBytes / sampleCount) * n);
+    }
+    return total;
+  }
+  if (typeof val === 'object') {
+    let total = 64;
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      total += k.length * 2 + estimateCacheValueBytes(v);
+    }
+    return total;
+  }
+  return 64;
+}
+
+function getAllHostedCaches(): Array<Map<unknown, unknown>> {
+  return [
+    hostedCatalogCache as unknown as Map<unknown, unknown>,
+    hostedBinCache as unknown as Map<unknown, unknown>,
+    hostedCompsBundleCache as unknown as Map<unknown, unknown>,
+    hostedSightlineCompsCache as unknown as Map<unknown, unknown>,
+  ];
+}
+
+export function getClientCacheBytes(): number {
+  let total = 0;
+  for (const m of getAllHostedCaches()) {
+    const tbl = cacheEntryBytes.get(m);
+    if (!tbl) continue;
+    for (const b of tbl.values()) total += b;
+  }
+  return total;
+}
+
 function trimLruMap<K, V>(map: Map<K, V>, maxSize: number): void {
+  const tbl = getByteTable(map);
   while (map.size > maxSize) {
     const oldest = map.keys().next().value;
     if (oldest === undefined) break;
     map.delete(oldest);
+    tbl.delete(oldest);
+  }
+}
+
+function enforceByteBudget(maxBytes: number): void {
+  let total = getClientCacheBytes();
+  if (total <= maxBytes) return;
+  const caches = getAllHostedCaches();
+  let progressed = true;
+  while (total > maxBytes && progressed) {
+    progressed = false;
+    // Evict oldest entry from whichever cache currently holds the most bytes
+    let targetMap: Map<unknown, unknown> | null = null;
+    let targetBytes = 0;
+    for (const m of caches) {
+      if (m.size === 0) continue;
+      const tbl = cacheEntryBytes.get(m);
+      let mBytes = 0;
+      if (tbl) {
+        for (const b of tbl.values()) mBytes += b;
+      }
+      if (mBytes >= targetBytes) {
+        targetBytes = mBytes;
+        targetMap = m;
+      }
+    }
+    if (!targetMap) break;
+    const oldest = targetMap.keys().next().value;
+    if (oldest === undefined) break;
+    const tbl = cacheEntryBytes.get(targetMap);
+    const evicted = tbl?.get(oldest) ?? 0;
+    targetMap.delete(oldest);
+    tbl?.delete(oldest);
+    total = Math.max(0, total - evicted);
+    progressed = true;
   }
 }
 
@@ -1425,13 +1521,48 @@ export function applyClientCacheQuota(quotaMb: number): ClientCacheLimits {
   trimLruMap(hostedBinCache, activeClientCacheLimits.binMax);
   trimLruMap(hostedCompsBundleCache, activeClientCacheLimits.compsBundleMax);
   trimLruMap(hostedSightlineCompsCache, activeClientCacheLimits.sightlineCompsMax);
+  enforceByteBudget(activeClientCacheLimits.maxBytes);
   return { ...activeClientCacheLimits };
 }
 
+export interface ServerCacheQuotaResult {
+  quota_mb: number;
+  evicted_files: number;
+  freed_mb: number;
+  remaining_mb: number;
+}
+
+/**
+ * Push the active cache quota ceiling to cgs-server (`POST /api/cache/quota`) so cached
+ * HDF5 cutouts, volume bricks, and SSD artifacts on disk are evicted to `<= quotaMb`.
+ */
+export async function syncServerCacheQuota(
+  quotaMb: number,
+  signal?: AbortSignal,
+): Promise<ServerCacheQuotaResult | null> {
+  const safeMb = computeClientCacheLimits(quotaMb).quotaMb;
+  try {
+    const res = await fetch(`${API_BASE}/api/cache/quota`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quota_mb: safeMb }),
+      signal,
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as ServerCacheQuotaResult;
+  } catch {
+    return null;
+  }
+}
+
 function lruSet<K, V>(map: Map<K, V>, key: K, val: V, maxSize: number): void {
+  const tbl = getByteTable(map);
   map.delete(key);
+  tbl.delete(key);
   map.set(key, val);
+  tbl.set(key, estimateCacheValueBytes(val));
   trimLruMap(map, maxSize);
+  enforceByteBudget(activeClientCacheLimits.maxBytes);
 }
 
 async function fetchHostedCatalogCached(
@@ -1867,12 +1998,13 @@ function buildVoigtFineFlux(
 
 const ION_META_BY_KEY = new Map(IONS_16.map((ion) => [ion.ion, ion]));
 
-function buildHostedIonSpectra(
+export function buildHostedIonSpectra(
   entry: HostedSightlineEntry,
   decoded: DecodedTngs,
   compsData: CachedSightlineComponents,
   controls: SpectraControls,
   catalogIons?: string[],
+  bypassLsf = false,
 ): { spectra: IonSpectrum[]; componentsByIonId: Record<string, HostedComponentDetail[]>; totalComponents: number } {
   const vSys = decoded.vSys !== null && Number.isFinite(decoded.vSys) ? decoded.vSys : (Number(entry.v_sys) || 0);
   const vWin = controls.velWindow;
@@ -1902,10 +2034,18 @@ function buildHostedIonSpectra(
     const band = meta?.band ?? (line.rest < 100 ? 'X-ray' : line.rest < 912 ? 'EUV' : 'UV');
     const wavelengthA = Number.isFinite(line.rest) && line.rest > 0 ? line.rest : (meta?.wavelengthA ?? 1215.67);
     const label = meta?.label ?? `${ionKey} ${wavelengthA >= 100 ? Math.round(wavelengthA) : wavelengthA.toFixed(1)}`;
-    const R = band === 'UV' ? controls.rUV : band === 'EUV' ? controls.rEUV : controls.rXray;
+    const R = bypassLsf
+      ? 0
+      : band === 'UV'
+        ? controls.rUV
+        : band === 'EUV'
+          ? controls.rEUV
+          : controls.rXray;
 
     const intrinsic = sampleLineLinear(velocity, line, vSys);
-    const lsfFlux = sampleLineWithLsf(velocity, line.flux, line.u0, line.du, vSys, R, line.du);
+    const lsfFlux = bypassLsf
+      ? new Float32Array(intrinsic)
+      : sampleLineWithLsf(velocity, line.flux, line.u0, line.du, vSys, R, line.du);
 
     const detailComps = compsData.ions[ionKey] ?? [];
     componentsByIonId[ionId] = detailComps;
@@ -1918,7 +2058,7 @@ function buildHostedIonSpectra(
         f: meta?.fOsc ?? 0.2,
         gamma_s: meta?.gamma ?? 1e8,
       };
-      const padV = Math.max(80, (C_KMS / Math.max(300, R)) * 3);
+      const padV = R > 0 ? Math.max(80, (C_KMS / Math.max(300, R)) * 3) : 80;
       const fineDu = Math.max(0.5, Math.min(2.0, (2 * (vWin + padV)) / 2400));
       const fineModel = buildVoigtFineFlux(atom, detailComps, -vWin - padV, vWin + padV, fineDu);
       voigtFit = sampleLineWithLsf(velocity, fineModel.flux, fineModel.u0, fineModel.du, 0, R, 0);
@@ -1980,9 +2120,10 @@ async function fetchRealHostedSightlineSpectrum(params: {
   controls: SpectraControls;
   sightlineId?: string | null;
   matchRayGeometry?: boolean;
+  bypassLsf?: boolean;
   signal?: AbortSignal;
 }): Promise<CastSightlineResult | null> {
-  const { object, ray, controls, sightlineId, matchRayGeometry, signal } = params;
+  const { object, ray, controls, sightlineId, matchRayGeometry, bypassLsf = false, signal } = params;
   const baseUrl = resolveHostedBaseUrl(object);
   if (!baseUrl) return null;
 
@@ -2012,6 +2153,7 @@ async function fetchRealHostedSightlineSpectrum(params: {
     compsData,
     controls,
     catRes.catalog.ions,
+    bypassLsf,
   );
   if (built.spectra.length === 0) return null;
 
@@ -2149,6 +2291,7 @@ export async function castSightlineRay(params: {
   matchRayGeometry?: boolean;
   rayEndpoints?: { p0: [number, number, number]; p1: [number, number, number] } | null;
   model?: 'c17-fg11' | 'c23-fg20';
+  bypassLsf?: boolean;
   signal?: AbortSignal;
 }): Promise<CastSightlineResult> {
   const {
@@ -2161,6 +2304,7 @@ export async function castSightlineRay(params: {
     matchRayGeometry,
     rayEndpoints,
     model,
+    bypassLsf = false,
     signal,
   } = params;
   const t0 = performance.now();
@@ -2177,6 +2321,7 @@ export async function castSightlineRay(params: {
         controls,
         sightlineId,
         matchRayGeometry,
+        bypassLsf,
         signal,
       });
       if (hostedRes) {
@@ -2253,10 +2398,10 @@ export async function castSightlineRay(params: {
           v_max_kms: controls.velWindow,
           num_pixels: 241,
           b_turb_kms: 5.0,
-          resolving_power: controls.rUV,
-          resolving_power_euv: controls.rEUV,
-          resolving_power_xray: controls.rXray,
-          ...(controls.uvLsf && (controls.bandFilter === 'ALL' || controls.bandFilter === 'UV')
+          resolving_power: bypassLsf ? 0 : controls.rUV,
+          resolving_power_euv: bypassLsf ? 0 : controls.rEUV,
+          resolving_power_xray: bypassLsf ? 0 : controls.rXray,
+          ...(!bypassLsf && controls.uvLsf && (controls.bandFilter === 'ALL' || controls.bandFilter === 'UV')
             ? { lsf: controls.uvLsf }
             : {}),
           snr: controls.snr,
@@ -2366,7 +2511,7 @@ export async function castSightlineRay(params: {
     lastError = err instanceof Error ? err.message : String(err);
   }
 
-  const spectra = synthesize16IonSpectra(object, ray, controls);
+  const spectra = synthesize16IonSpectra(object, ray, controls, bypassLsf);
   return {
     spectra,
     latencyMs: performance.now() - t0,
@@ -2383,10 +2528,11 @@ export const OFFLINE_PREVIEW_PROVENANCE = 'Offline procedural preview (not simul
  * Offline procedural preview used only when no backend answers: toy cloud columns, exact Voigt
  * profiles, Gaussian LSF applied to the flux, and Gaussian noise of sigma = 1/(S/N).
  */
-function synthesize16IonSpectra(
+export function synthesize16IonSpectra(
   object: CosmicObject,
   ray: RayGeometry,
   controls: SpectraControls,
+  bypassLsf = false,
 ): IonSpectrum[] {
   const nPix = 240;
   const vMax = controls.velWindow;
@@ -2429,9 +2575,13 @@ function synthesize16IonSpectra(
   const cKmS = 299792.458;
 
   return IONS_16.map((ion, ionIdx) => {
-    const R =
-      ion.band === 'UV' ? controls.rUV :
-      ion.band === 'EUV' ? controls.rEUV : controls.rXray;
+    const R = bypassLsf
+      ? 0
+      : ion.band === 'UV'
+        ? controls.rUV
+        : ion.band === 'EUV'
+          ? controls.rEUV
+          : controls.rXray;
 
     const rng = mulberry32(objSeed ^ (ionIdx * 2654435761) ^ Math.round(ray.impactB * 1000) ^ Math.round(ray.azimuthDeg * 10));
 
@@ -2461,7 +2611,9 @@ function synthesize16IonSpectra(
     }
 
     // Exact Voigt tau on a fine grid, then the instrument LSF is applied to the flux (not to tau).
-    const pad = 5 * (cKmS / Math.max(300, R)) + 3 * Math.max(0, ...components.map((c) => c.bDoppler));
+    const pad =
+      (R > 0 ? 5 * (cKmS / Math.max(300, R)) : 0) +
+      3 * Math.max(0, ...components.map((c) => c.bDoppler));
     const fine = buildVoigtFineFlux(
       { lam0_A: ion.wavelengthA, f: ion.fOsc, gamma_s: ion.gamma },
       components.map((c) => ({ v: c.vCenter, logN: c.logN, b: c.bDoppler })),
@@ -2470,13 +2622,16 @@ function synthesize16IonSpectra(
       0.5,
     );
     const intrinsic = sampleLineWithLsf(velocity, fine.flux, fine.u0, fine.du, 0, 0, 0);
-    const voigtFit = sampleLineWithLsf(velocity, fine.flux, fine.u0, fine.du, 0, Math.max(300, R), 0);
+    const voigtFit =
+      R > 0
+        ? sampleLineWithLsf(velocity, fine.flux, fine.u0, fine.du, 0, Math.max(300, R), 0)
+        : new Float32Array(intrinsic);
     let ewKmS = 0;
     for (let i = 0; i < fine.flux.length; i++) ewKmS += (1 - fine.flux[i]) * fine.du;
 
     // Gaussian noise; controls.snr is per resolution element
     const noisy = new Float32Array(nPix);
-    const sigmaNoise = 1 / snrPerPixel(Math.max(2, controls.snr), dv, Math.max(300, R));
+    const sigmaNoise = 1 / snrPerPixel(Math.max(2, controls.snr), dv, R > 0 ? Math.max(300, R) : 0);
     for (let i = 0; i < nPix; i++) {
       // Box-Muller
       const u1 = Math.max(1e-6, rng());
