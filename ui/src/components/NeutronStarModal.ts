@@ -1,6 +1,6 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
-import { escapeHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -2260,7 +2260,7 @@ export class NeutronStarModal {
       if (labelLpd > lpdMin + 0.5 && labelLpd < lpdMax - 0.5) {
         ctx.font = `500 9px ${UI_MONO}`;
         ctx.fillStyle = theme.cyan;
-        ctx.fillText(`10^${logB} G`, xOf(labelLp), yOf(labelLpd) - 3);
+        drawMathText(ctx, `10^{${logB}} G`, xOf(labelLp), yOf(labelLpd) - 3, { align: 'left', size: 9, weight: 500, color: theme.cyan, family: UI_MONO });
       }
     }
 
@@ -2390,7 +2390,7 @@ export class NeutronStarModal {
     }
     ctx.textAlign = 'right';
     for (let lpd = -21; lpd <= -9; lpd += 2) {
-      ctx.fillText(`10^${lpd}`, pad.l - 6, yOf(lpd) + 3.5);
+      drawMathText(ctx, `10^{${lpd}}`, pad.l - 6, yOf(lpd) + 3.5, { align: 'right', size: 10, color: theme.textMuted, family: UI_MONO });
     }
 
     ctx.textAlign = 'center';
@@ -2468,7 +2468,7 @@ export class NeutronStarModal {
       ctx.font = `500 9.5px ${UI_MONO}`;
       ctx.fillStyle = theme.textMuted;
       ctx.textAlign = 'left';
-      ctx.fillText(`10^${le.toFixed(1)}`, pad.l + bw + 5, y + rowH * 0.66);
+      drawMathText(ctx, `10^{${le.toFixed(1)}}`, pad.l + bw + 5, y + rowH * 0.66, { align: 'left', size: 9.5, weight: 500, color: theme.textMuted, family: UI_MONO });
     });
 
     ctx.strokeStyle = theme.border;

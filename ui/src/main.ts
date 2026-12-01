@@ -4059,7 +4059,7 @@ function bootstrap(): void {
     viewport.setDopplerRayEnabled(next);
     showToast(
       next ? '3D Doppler Sightline Ribbon enabled' : '3D Doppler Sightline Ribbon hidden',
-      'v_los blue-to-amber velocity ribbon with absorber beads',
+      'vₗₒₛ blue-to-amber velocity ribbon with absorber beads',
     );
   };
 

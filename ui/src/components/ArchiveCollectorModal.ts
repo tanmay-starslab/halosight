@@ -741,7 +741,7 @@ export class ArchiveCollectorModal {
             data-arch-tab="crossmatch"
             aria-selected="false"
             data-tip-title="Galaxy–QSO Pair Cross-Match"
-            data-tip="Compute Planck18 impact parameters rho [kpc], rho/R_200, and absorber velocity offsets dv [km/s]."
+            data-tip="Compute Planck18 impact parameters ρ [kpc], ρ/R₂₀₀, and absorber velocity offsets Δv [km s⁻¹]."
           >3. Galaxy–QSO Pair Cross-Match</button>
           <button
             type="button"
@@ -986,7 +986,7 @@ export class ArchiveCollectorModal {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
       this.crossmatchResult = data;
-      this.statusEl.textContent = `Matched ${data.pair_count} Galaxy–QSO pairs (${data.inner_cgm_count} within R_200)`;
+      this.statusEl.textContent = `Matched ${data.pair_count} Galaxy–QSO pairs (${data.inner_cgm_count} within R₂₀₀)`;
     } catch (err) {
       this.errorMsg = err instanceof Error ? err.message : 'Cross-match failed';
       this.statusEl.textContent = 'Cross-match requires both galaxies and background QSOs';

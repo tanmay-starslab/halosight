@@ -57,7 +57,7 @@ export interface TFContext {
 }
 
 export const THOR_NOTE =
-  'THOR gas phases (Byrohl & Nelson 2025, arXiv:2507.11603): peaks at 2e4 K (blue), 1e5 K (orange) and 3e5 K (red), brightness weighted by n_H.';
+  'THOR gas phases (Byrohl & Nelson 2025, arXiv:2507.11603): peaks at 2×10⁴ K (blue), 10⁵ K (orange) and 3×10⁵ K (red), brightness weighted by nₕ.';
 
 export const THOR = {
   field: 'T',
@@ -73,7 +73,7 @@ export const THOR = {
 
 export const NELSON16_WMIN = 0.03;
 export const NELSON16_NOTE =
-  'Temperature shells after Nelson et al. 2016 (MNRAS 460, 2881, Fig. 13): 4 Gaussians at 10^4.5, 10^5, 10^5.5 and 10^6 K, blue to red.';
+  'Temperature shells after Nelson et al. 2016 (MNRAS 460, 2881, Fig. 13): 4 Gaussians at 10⁴.⁵, 10⁵, 10⁵.⁵ and 10⁶ K, blue to red.';
 
 export const NELSON16 = {
   field: 'T',
