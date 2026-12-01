@@ -503,24 +503,35 @@ fn build_telemetry_response(state: &AppState, cached: CachedTelemetryStats) -> T
 }
 
 pub(crate) const MAX_TELEMETRY_WS_CLIENTS: usize = 16;
+pub(crate) const TELEMETRY_WS_MAX_MESSAGE_BYTES: usize = 4096;
+pub(crate) const TELEMETRY_WS_MAX_FRAME_BYTES: usize = 4096;
+pub(crate) const TELEMETRY_WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const TELEMETRY_WS_PING_INTERVAL: Duration = Duration::from_secs(20);
+pub(crate) const TELEMETRY_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 static ACTIVE_TELEMETRY_WS_CLIENTS: AtomicUsize = AtomicUsize::new(0);
 
-struct TelemetryWsClientGuard;
+struct TelemetryWsClientGuard {
+    counter: &'static AtomicUsize,
+}
 
 impl TelemetryWsClientGuard {
     fn try_acquire() -> Option<Self> {
-        let mut cur = ACTIVE_TELEMETRY_WS_CLIENTS.load(Ordering::Acquire);
+        Self::try_acquire_from(&ACTIVE_TELEMETRY_WS_CLIENTS)
+    }
+
+    fn try_acquire_from(counter: &'static AtomicUsize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
         loop {
             if cur >= MAX_TELEMETRY_WS_CLIENTS {
                 return None;
             }
-            match ACTIVE_TELEMETRY_WS_CLIENTS.compare_exchange_weak(
+            match counter.compare_exchange_weak(
                 cur,
                 cur + 1,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Some(Self),
+                Ok(_) => return Some(Self { counter }),
                 Err(actual) => cur = actual,
             }
         }
@@ -529,7 +540,7 @@ impl TelemetryWsClientGuard {
 
 impl Drop for TelemetryWsClientGuard {
     fn drop(&mut self) {
-        ACTIVE_TELEMETRY_WS_CLIENTS.fetch_sub(1, Ordering::AcqRel);
+        self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -923,22 +934,80 @@ pub(crate) async fn ws_telemetry_handler(
         )
             .into_response();
     };
-    ws.on_upgrade(move |socket| handle_ws_telemetry(socket, state, guard))
+    ws.max_message_size(TELEMETRY_WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(TELEMETRY_WS_MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| handle_ws_telemetry(socket, state, guard))
+}
+
+async fn send_telemetry_ws_message(
+    socket: &mut WebSocket,
+    msg: Message,
+    timeout: Duration,
+) -> bool {
+    matches!(tokio::time::timeout(timeout, socket.send(msg)).await, Ok(Ok(())))
 }
 
 async fn handle_ws_telemetry(
+    socket: WebSocket,
+    state: AppState,
+    guard: TelemetryWsClientGuard,
+) {
+    handle_ws_telemetry_with_timeouts(
+        socket,
+        state,
+        guard,
+        Duration::from_secs(1),
+        TELEMETRY_WS_PING_INTERVAL,
+        TELEMETRY_WS_IDLE_TIMEOUT,
+        TELEMETRY_WS_SEND_TIMEOUT,
+    )
+    .await;
+}
+
+async fn handle_ws_telemetry_with_timeouts(
     mut socket: WebSocket,
     state: AppState,
     _guard: TelemetryWsClientGuard,
+    push_interval: Duration,
+    ping_interval_dur: Duration,
+    idle_timeout: Duration,
+    send_timeout: Duration,
 ) {
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    let mut interval = tokio::time::interval(push_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_activity = tokio::time::Instant::now();
+    let mut ping_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + ping_interval_dur,
+        ping_interval_dur,
+    );
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
+            _ = ping_interval.tick() => {
+                if tokio::time::Instant::now().saturating_duration_since(last_activity) >= idle_timeout {
+                    break;
+                }
+                if !send_telemetry_ws_message(
+                    &mut socket,
+                    Message::Ping(bytes::Bytes::from_static(b"cgs-tel-hb")),
+                    send_timeout,
+                )
+                .await
+                {
+                    break;
+                }
+            }
             _ = interval.tick() => {
                 let snap = collect_telemetry_async(&state).await;
                 if let Ok(text) = serde_json::to_string(&snap) {
-                    if socket.send(Message::Text(text.into())).await.is_err() {
+                    if !send_telemetry_ws_message(
+                        &mut socket,
+                        Message::Text(text.into()),
+                        send_timeout,
+                    )
+                    .await
+                    {
                         break;
                     }
                 }
@@ -947,11 +1016,22 @@ async fn handle_ws_telemetry(
                 match incoming {
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     Some(Ok(Message::Ping(payload))) => {
-                        if socket.send(Message::Pong(payload)).await.is_err() {
+                        last_activity = tokio::time::Instant::now();
+                        if !send_telemetry_ws_message(
+                            &mut socket,
+                            Message::Pong(payload),
+                            send_timeout,
+                        )
+                        .await
+                        {
                             break;
                         }
                     }
-                    Some(Ok(_)) => {}
+                    Some(Ok(Message::Pong(_)))
+                    | Some(Ok(Message::Text(_)))
+                    | Some(Ok(Message::Binary(_))) => {
+                        last_activity = tokio::time::Instant::now();
+                    }
                 }
             }
         }
@@ -1626,6 +1706,102 @@ mod bounded_http_tests {
         assert!(
             cb.allow_request(&host).is_some(),
             "subsequent request must not be permanently blocked after 404 probe"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn ws_telemetry_idle_client_receives_ping_and_releases_slot() {
+        use axum::{routing::get, Router};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert_eq!(TELEMETRY_WS_MAX_MESSAGE_BYTES, 4096);
+        assert_eq!(TELEMETRY_WS_MAX_FRAME_BYTES, 4096);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-ws-telemetry-idle-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        static TEST_TELEMETRY_CLIENTS: AtomicUsize = AtomicUsize::new(0);
+        let state = AppState::new(tmp_dir.join("ui"), tmp_dir.clone());
+        // Pre-warm the telemetry stats cache so the initial t=0 tick does not stall
+        // behind a cold sysinfo /proc scan under parallel test load.
+        let _ = collect_telemetry_async(&state).await;
+
+        let state_for_route = state.clone();
+        let app = Router::new().route(
+            "/ws/telemetry-test",
+            get(move |ws: WebSocketUpgrade| {
+                let st = state_for_route.clone();
+                async move {
+                    let guard =
+                        TelemetryWsClientGuard::try_acquire_from(&TEST_TELEMETRY_CLIENTS).unwrap();
+                    ws.max_message_size(TELEMETRY_WS_MAX_MESSAGE_BYTES)
+                        .max_frame_size(TELEMETRY_WS_MAX_FRAME_BYTES)
+                        .on_upgrade(move |socket| {
+                            handle_ws_telemetry_with_timeouts(
+                                socket,
+                                st,
+                                guard,
+                                Duration::from_millis(120),
+                                Duration::from_millis(40),
+                                Duration::from_millis(300),
+                                Duration::from_millis(500),
+                            )
+                        })
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let upgrade_req = format!(
+            "GET /ws/telemetry-test HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(upgrade_req.as_bytes()).await.unwrap();
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 4096];
+        let read_res = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                    Err(_) => break,
+                }
+            }
+        })
+        .await;
+        assert!(
+            read_res.is_ok(),
+            "server must close unresponsive /ws/telemetry client on idle timeout"
+        );
+        assert!(
+            received.windows(b"cgs-tel-hb".len()).any(|w| w == b"cgs-tel-hb"),
+            "expected server Ping heartbeat payload 'cgs-tel-hb'"
+        );
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            TEST_TELEMETRY_CLIENTS.load(Ordering::Acquire),
+            0,
+            "stalled /ws/telemetry client must release TelemetryWsClientGuard on idle timeout"
         );
 
         server.abort();

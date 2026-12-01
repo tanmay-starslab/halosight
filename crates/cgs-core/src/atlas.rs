@@ -7,6 +7,7 @@
 //! - **IGM**: 6 whole-box volumes (`25 kpc -- 303 Mpc`)
 
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -214,6 +215,28 @@ fn is_temp_cache_file(path: &Path) -> bool {
         .is_some_and(|name| name.ends_with(".tmp") || name.ends_with(".cgs-tmp"))
 }
 
+/// RAII guard pinning a cache path against concurrent TTL/LRU pruning until dropped.
+pub struct DiskCachePinGuard {
+    pinned: Arc<Mutex<HashMap<PathBuf, usize>>>,
+    path: PathBuf,
+}
+
+impl Drop for DiskCachePinGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .pinned
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = map.get_mut(&self.path) {
+            if *count <= 1 {
+                map.remove(&self.path);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 /// Local disk cache for Hugging Face atlas artifacts with path-traversal protection,
 /// atomic `tmp + rename` writes, separate mutable-JSON vs. binary TTLs, and a throttled
 /// LRU byte-quota pruner (`CGS_CACHE_MAX_MB`, default 4096 MB).
@@ -225,6 +248,7 @@ pub struct DiskCache {
     binary_ttl: Duration,
     prune_interval: Duration,
     last_prune: Arc<Mutex<Option<Instant>>>,
+    pinned: Arc<Mutex<HashMap<PathBuf, usize>>>,
 }
 
 impl DiskCache {
@@ -236,6 +260,22 @@ impl DiskCache {
             binary_ttl: DEFAULT_DISK_CACHE_BINARY_TTL,
             prune_interval: DEFAULT_DISK_CACHE_PRUNE_INTERVAL,
             last_prune: Arc::new(Mutex::new(None)),
+            pinned: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Pin `path` so concurrent TTL/LRU prune sweeps will not delete it until the returned
+    /// guard is dropped.
+    pub fn pin_path(&self, path: &Path) -> DiskCachePinGuard {
+        let key = path.to_path_buf();
+        let mut map = self
+            .pinned
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *map.entry(key.clone()).or_insert(0) += 1;
+        DiskCachePinGuard {
+            pinned: Arc::clone(&self.pinned),
+            path: key,
         }
     }
 
@@ -356,7 +396,7 @@ impl DiskCache {
             return Err(err);
         }
 
-        let _ = self.prune_if_due();
+        let _ = self.prune_if_due_excluding(Some(path));
         Ok(())
     }
 
@@ -371,6 +411,12 @@ impl DiskCache {
     /// Run a quota + TTL prune sweep if at least `prune_interval` (default 10 min) has elapsed
     /// since the last sweep.
     pub fn prune_if_due(&self) -> Option<DiskPruneReport> {
+        self.prune_if_due_excluding(None)
+    }
+
+    /// Run a throttled quota + TTL prune sweep while excluding `protected` (in addition to any
+    /// paths currently pinned via [`Self::pin_path`]).
+    pub fn prune_if_due_excluding(&self, protected: Option<&Path>) -> Option<DiskPruneReport> {
         let now = Instant::now();
         {
             let mut guard = self.last_prune.lock().ok()?;
@@ -381,22 +427,38 @@ impl DiskCache {
             }
             *guard = Some(now);
         }
-        Some(self.prune_now())
+        Some(self.prune_at_excluding(SystemTime::now(), protected))
     }
 
     /// Immediately prune expired entries (honoring mutable `.json` vs immutable binary TTLs)
     /// and evict oldest files (LRU by access/modification time) until total cache size is
     /// within `self.max_bytes`.
     pub fn prune_now(&self) -> DiskPruneReport {
-        self.prune_at(SystemTime::now())
+        self.prune_at_excluding(SystemTime::now(), None)
     }
 
     /// Clock-injectable prune sweep for deterministic TTL & byte-quota tests.
     pub fn prune_at(&self, now: SystemTime) -> DiskPruneReport {
+        self.prune_at_excluding(now, None)
+    }
+
+    /// Clock-injectable prune sweep that never deletes `protected` or any pinned path.
+    pub fn prune_at_excluding(&self, now: SystemTime, protected: Option<&Path>) -> DiskPruneReport {
         let mut report = DiskPruneReport::default();
         if !self.root.is_dir() {
             return report;
         }
+
+        let pinned_paths: HashSet<PathBuf> = self
+            .pinned
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        let is_protected = |p: &Path| {
+            protected.is_some_and(|ex| ex == p) || pinned_paths.contains(p)
+        };
 
         struct Candidate {
             path: PathBuf,
@@ -443,7 +505,7 @@ impl DiskCache {
 
                 let ttl = self.ttl_for_path(&path);
                 let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
-                if age > ttl {
+                if age > ttl && !is_protected(&path) {
                     if fs::remove_file(&path).is_ok() {
                         report.expired_removed += 1;
                         report.bytes_freed = report.bytes_freed.saturating_add(size);
@@ -474,6 +536,9 @@ impl DiskCache {
             for cand in live {
                 if total_bytes <= self.max_bytes {
                     break;
+                }
+                if is_protected(&cand.path) {
+                    continue;
                 }
                 if fs::remove_file(&cand.path).is_ok() {
                     total_bytes = total_bytes.saturating_sub(cand.size);

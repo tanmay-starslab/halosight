@@ -310,6 +310,7 @@ pub struct AppState {
     pub vo_staged: Arc<RwLock<vo_api::VoStagedStore>>,
     pub cache: Arc<DiskCache>,
     pub derived_cache: Arc<DerivedDiskCache>,
+    pub hf_downloads: routes_hosted::HfDownloadCoordinator,
     pub circuit_breaker: cache::CircuitBreakerRegistry,
     pub http_client: reqwest::Client,
     /// Dedicated redirect-safe HTTP client for hosted asset & Hugging Face fetches so upstream
@@ -389,6 +390,7 @@ impl AppState {
             vo_staged: Arc::new(RwLock::new(vo_api::VoStagedStore::default())),
             cache: Arc::new(DiskCache::new(cache_dir_buf.clone())),
             derived_cache: Arc::new(DerivedDiskCache::new(cache_dir_buf)),
+            hf_downloads: routes_hosted::HfDownloadCoordinator::new(),
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
             http_client,
             hosted_http_client,
