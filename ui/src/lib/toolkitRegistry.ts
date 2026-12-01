@@ -31,7 +31,8 @@ export type FlagshipToolkitId =
   | 'trident'
   | 'galfit'
   | 'vpfit'
-  | 'ppxf';
+  | 'ppxf'
+  | 'pyneb';
 
 export type ToolkitId = FlagshipToolkitId | (string & {});
 
@@ -212,6 +213,30 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     deepLinkLabId: 'ppxf',
     keywords: ['kinematics', 'losvd', 'dispersion', 'ifu', 'muse', 'stellar', 'emission'],
   },
+  {
+    id: 'pyneb',
+    name: 'PyNeb',
+    domain: 'photoionization',
+    domainLabel: 'Photoionization & Nebular',
+    summary: '5-level collisionally excited line diagnostics and ionic abundance synthesis.',
+    citation: 'Luridiana et al. (2015), A&A, 573, A42',
+    bibtex: `@article{Luridiana2015PyNeb,
+  author  = {Luridiana, V. and Morisset, C. and Shaw, R. A.},
+  title   = {PyNeb: a new tool for analyzing emission lines. I. Code description and validation of results},
+  journal = {A&A},
+  year    = {2015},
+  volume  = {573},
+  pages   = {A42},
+  doi     = {10.1051/0004-6361/201323152}
+}`,
+    nativeEngineLabel: 'Instant Rust 5-Level Solver',
+    externalCodeName: 'PyNeb',
+    installCmd: 'pip install PyNeb',
+    canonicalDeckFilename: 'run_pyneb.py',
+    supportsPopout: true,
+    deepLinkLabId: 'pyneb-toolkit',
+    keywords: ['pyneb', 'nebular', 'oiii', 'nii', 'sii', 'temperature', 'density', 'abundance', 'icf'],
+  },
 ] as const;
 
 const registryMap = new Map<string, ExternalToolkitSpec>();
@@ -228,6 +253,8 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'trident-yt': 'trident',
   tridentyt: 'trident',
   'trident-yt-toolkit': 'trident',
+  'pyneb-toolkit': 'pyneb',
+  pyneb_toolkit: 'pyneb',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
@@ -441,6 +468,17 @@ export function generateCanonicalDeckPreview(
         `    start=[0.0, 180.0],  # [V (km/s), sigma (km/s)]`,
         `    degree=4, mdegree=4, moments=4,`,
         `)`,
+      ].join('\n');
+
+    case 'pyneb':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import pyneb as pn`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `diags = pn.Diagnostics()`,
+        `tem, den = diags.getCrossTemDen("[OIII] 4363/5007", "[SII] 6731/6716", 0.0046, 1.0 / 0.85)`,
+        `O3 = pn.Atom("O", 3)`,
+        `ab_O2p = O3.getIonAbundance(int_ratio=350.0, tem=tem, den=den, wave=5007)`,
       ].join('\n');
 
     default:
