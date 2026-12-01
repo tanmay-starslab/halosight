@@ -953,6 +953,7 @@ function bootstrap(): void {
   let openMultiSimCompare = (): void => {};
   let openTridentYtToolkit = (_opts?: { popout?: boolean }): void => {};
   let openVoigtLab = (): void => {};
+  let openVpfitToolkit = (_opts?: { preset?: string | null; popout?: boolean }): void => {};
   let openBlindFinder = (): void => {};
   let openBayesianLab = (_presetId?: string): void => {};
   let openVoInterop = (_tab?: VoInteropTabId): void => {};
@@ -1394,6 +1395,16 @@ function bootstrap(): void {
       new m.VoigtLabModal({
         getActiveSpectra: () => spectra.getActiveSpectra(),
         onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
+  const vpfitToolkitModal = createLazyModal(
+    'vpfitToolkit',
+    () => import('./components/VpfitToolkitModal'),
+    (m) =>
+      new m.VpfitToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('vpfit'),
       }),
     lazyModalBase,
   );
@@ -2411,6 +2422,11 @@ function bootstrap(): void {
       case 'voigt-lab':
       case 'voigt':
         openVoigtLab();
+        return true;
+      case 'vpfit':
+      case 'vpfit-toolkit':
+      case 'voigtfit':
+        openVpfitToolkit({ preset: presetId ?? undefined });
         return true;
       case 'agn-smbh':
       case 'agn':
@@ -3729,6 +3745,10 @@ function bootstrap(): void {
     void voigtLabModal.open('demo_cos_ovi');
   };
 
+  openVpfitToolkit = (opts?: { preset?: string | null; popout?: boolean }) => {
+    void vpfitToolkitModal.open(opts);
+  };
+
   openBlindFinder = () => {
     void blindFinderModal.open();
   };
@@ -4613,6 +4633,7 @@ function bootstrap(): void {
 
   const labsHubModal = new LabsHubModal({
     onOpenVoigtLab: () => openVoigtLab(),
+    onOpenVpfitToolkit: () => openVpfitToolkit(),
     onOpenCloudyToolkit: () => openCloudyToolkit(),
     onOpenBlindFinder: () => openBlindFinder(),
     onOpenBayesianLab: () => openBayesianLab(),

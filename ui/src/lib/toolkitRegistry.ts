@@ -188,7 +188,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     installCmd: 'conda install -c conda-forge vpfit',
     canonicalDeckFilename: 'vpfit_fort.26',
     supportsPopout: true,
-    deepLinkLabId: 'voigt-lab',
+    deepLinkLabId: 'vpfit-toolkit',
     keywords: ['voigt', 'aod', 'column density', 'doppler', 'quasar', 'absorber', 'hires'],
   },
   {
@@ -339,6 +339,8 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'skirt-radmc3d': 'skirt',
   'skirt-radmc3d-toolkit': 'skirt',
   radmc3d: 'skirt',
+  'vpfit-toolkit': 'vpfit',
+  voigtfit: 'vpfit',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {

@@ -1066,6 +1066,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/skirt/engines",
             get(skirt_toolkit_engines_handler),
         )
+        // VPFIT / VoigtFit Multi-Component Absorber Studio
+        .route("/api/toolkits/vpfit/run", post(vpfit_toolkit_run_handler))
+        .route("/api/toolkits/vpfit/bridge", get(vpfit_toolkit_bridge_handler))
         // External Astronomy Toolkits: yt / Trident / SALSA Multi-Code Studio
         .route(
             "/api/toolkits/trident-yt/status",
@@ -1381,6 +1384,145 @@ async fn xspec_toolkit_status_handler() -> axum::Json<cgs_core::xspec_toolkit::X
             ],
         });
     axum::Json(status)
+}
+
+const VPFIT_BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
+const VPFIT_BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+static VPFIT_BRIDGE_CACHE: std::sync::OnceLock<
+    tokio::sync::Mutex<Option<(std::time::Instant, cgs_core::VpfitBridgeStatus)>>,
+> = std::sync::OnceLock::new();
+
+async fn vpfit_toolkit_run_handler(
+    axum::Json(req): axum::Json<cgs_core::VpfitRequest>,
+) -> impl axum::response::IntoResponse {
+    match tokio::task::spawn_blocking(move || cgs_core::evaluate_vpfit_studio(&req)).await {
+        Ok(Ok(res)) => (axum::http::StatusCode::OK, axum::Json(serde_json::json!(res))),
+        Ok(Err(msg)) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": msg })),
+        ),
+        Err(_) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": "VPFIT evaluation task failed" })),
+        ),
+    }
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Probe `PATH` for a matching executable and return only its command basename
+/// (never exposing raw host filesystem paths over the HTTP API).
+fn find_executable_in_path(names: &[&str]) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some((*name).to_string());
+            }
+        }
+    }
+    None
+}
+
+fn fallback_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
+    cgs_core::VpfitBridgeStatus {
+        native_engine: "HaloSight Native Rust Faddeeva/Voigt Engine".to_string(),
+        native_available: true,
+        vpfit: cgs_core::VpfitExternalToolStatus {
+            name: "VPFIT (Carswell & Webb 2014)".to_string(),
+            available: false,
+            executable_path: None,
+            install_hint: "Install VPFIT v12+ from https://people.ast.cam.ac.uk/~rfc/vpfit.html"
+                .to_string(),
+            invocation_example: "vpfit < vpfit.f26".to_string(),
+        },
+        voigtfit: cgs_core::VpfitExternalToolStatus {
+            name: "VoigtFit (Krogager 2018)".to_string(),
+            available: false,
+            executable_path: None,
+            install_hint: "pip install VoigtFit".to_string(),
+            invocation_example: "python3 run_voigtfit.py".to_string(),
+        },
+        recommended_mode: "native_rust".to_string(),
+        workflow_note: "Evaluate tied thermal/turbulent models instantaneously in the native Rust engine, then export vpfit.f26 or run_voigtfit.py for local full-covariance minimization."
+            .to_string(),
+    }
+}
+
+fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
+    let vpfit_cmd = find_executable_in_path(&["vpfit", "vpfit12", "rdgen"]);
+    let voigtfit_cmd = find_executable_in_path(&["VoigtFit", "voigtfit"]);
+
+    let vpfit_available = vpfit_cmd.is_some();
+    let voigtfit_available = voigtfit_cmd.is_some();
+    let recommended_mode = if vpfit_available || voigtfit_available {
+        "dual_engine_bridge"
+    } else {
+        "native_rust"
+    }
+    .to_string();
+
+    cgs_core::VpfitBridgeStatus {
+        native_engine: "HaloSight Native Rust Faddeeva/Voigt Engine".to_string(),
+        native_available: true,
+        vpfit: cgs_core::VpfitExternalToolStatus {
+            name: "VPFIT (Carswell & Webb 2014)".to_string(),
+            available: vpfit_available,
+            executable_path: vpfit_cmd,
+            install_hint: "Install VPFIT v12+ from https://people.ast.cam.ac.uk/~rfc/vpfit.html"
+                .to_string(),
+            invocation_example: "vpfit < vpfit.f26".to_string(),
+        },
+        voigtfit: cgs_core::VpfitExternalToolStatus {
+            name: "VoigtFit (Krogager 2018)".to_string(),
+            available: voigtfit_available,
+            executable_path: voigtfit_cmd,
+            install_hint: "pip install VoigtFit".to_string(),
+            invocation_example: "python3 run_voigtfit.py".to_string(),
+        },
+        recommended_mode,
+        workflow_note: "Evaluate tied thermal/turbulent models instantaneously in the native Rust engine, then export vpfit.f26 or run_voigtfit.py for local full-covariance minimization."
+            .to_string(),
+    }
+}
+
+async fn vpfit_toolkit_bridge_handler() -> impl axum::response::IntoResponse {
+    let cache = VPFIT_BRIDGE_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = cache.lock().await;
+    if let Some((cached_at, ref status)) = *guard {
+        if cached_at.elapsed() < VPFIT_BRIDGE_CACHE_TTL {
+            return (axum::http::StatusCode::OK, axum::Json(status.clone()));
+        }
+    }
+    let status = match tokio::time::timeout(
+        VPFIT_BRIDGE_PROBE_TIMEOUT,
+        tokio::task::spawn_blocking(detect_vpfit_bridge_status),
+    )
+    .await
+    {
+        Ok(Ok(detected)) => detected,
+        _ => fallback_vpfit_bridge_status(),
+    };
+    *guard = Some((std::time::Instant::now(), status.clone()));
+    (axum::http::StatusCode::OK, axum::Json(status))
 }
 
 /// Run the CLOUDY Photoionization & Cooling Studio (`POST /api/toolkits/cloudy/run`).
