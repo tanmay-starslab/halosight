@@ -352,83 +352,93 @@ impl IfuCube {
             0.0
         };
         let pix_thresh = clip_sigma * self.rms_noise;
+        const MOMENT_STRIP: usize = 256;
         let stride_z = nx * ny;
+        let min_m0 = if clip_sigma > 0.0 {
+            pix_thresh * dv * 1.25
+        } else {
+            0.0
+        };
 
-        let rows: Vec<(f64, f64, f64)> = (0..(nx * ny))
-            .into_par_iter()
-            .map(|xy| {
-                let mut sum_all = 0.0_f64;
-                let mut sum_w = 0.0_f64;
-                let mut sum_wv = 0.0_f64;
-                let mut peak = f64::NEG_INFINITY;
-                let mut finite_any = false;
+        let mut m0_vec = vec![f64::NAN; stride_z];
+        let mut m1_vec = vec![f64::NAN; stride_z];
+        let mut m2_vec = vec![f64::NAN; stride_z];
 
-                for ch in c0..=c1 {
-                    let val = data[xy + ch * stride_z] as f64;
-                    if !val.is_finite() {
-                        continue;
-                    }
-                    finite_any = true;
-                    if val > peak {
-                        peak = val;
-                    }
+        m0_vec
+            .par_chunks_mut(MOMENT_STRIP)
+            .zip(m1_vec.par_chunks_mut(MOMENT_STRIP))
+            .zip(m2_vec.par_chunks_mut(MOMENT_STRIP))
+            .enumerate()
+            .for_each(|(strip_idx, ((m0_c, m1_c), m2_c))| {
+                let xy0 = strip_idx * MOMENT_STRIP;
+                let w = m0_c.len();
+                let mut sum_all = [0.0_f64; MOMENT_STRIP];
+                let mut sum_w = [0.0_f64; MOMENT_STRIP];
+                let mut mean_v = [0.0_f64; MOMENT_STRIP];
+                let mut m2_v = [0.0_f64; MOMENT_STRIP];
+                let mut peak = [f64::NEG_INFINITY; MOMENT_STRIP];
+                let mut finite_any = [false; MOMENT_STRIP];
+
+                // Single L1-streaming pass across channels using West/Welford weighted variance
+                for (ch, &v_ch) in v_axis.iter().enumerate().take(c1 + 1).skip(c0) {
+                    let row = &data[ch * stride_z + xy0..ch * stride_z + xy0 + w];
                     if clip_sigma <= 0.0 {
-                        sum_all += val;
-                        if val > 0.0 {
-                            sum_w += val;
-                            sum_wv += val * v_axis[ch];
+                        for k in 0..w {
+                            let val = row[k] as f64;
+                            if !val.is_finite() {
+                                continue;
+                            }
+                            finite_any[k] = true;
+                            if val > peak[k] {
+                                peak[k] = val;
+                            }
+                            sum_all[k] += val;
+                            if val > 0.0 {
+                                let w_new = sum_w[k] + val;
+                                let delta = v_ch - mean_v[k];
+                                mean_v[k] += (val / w_new) * delta;
+                                let delta2 = v_ch - mean_v[k];
+                                m2_v[k] += val * delta * delta2;
+                                sum_w[k] = w_new;
+                            }
                         }
-                    } else if val >= pix_thresh {
-                        sum_all += val;
-                        sum_w += val;
-                        sum_wv += val * v_axis[ch];
+                    } else {
+                        for k in 0..w {
+                            let val = row[k] as f64;
+                            if !val.is_finite() {
+                                continue;
+                            }
+                            finite_any[k] = true;
+                            if val > peak[k] {
+                                peak[k] = val;
+                            }
+                            if val >= pix_thresh {
+                                sum_all[k] += val;
+                                let w_new = sum_w[k] + val;
+                                let delta = v_ch - mean_v[k];
+                                mean_v[k] += (val / w_new) * delta;
+                                let delta2 = v_ch - mean_v[k];
+                                m2_v[k] += val * delta * delta2;
+                                sum_w[k] = w_new;
+                            }
+                        }
                     }
                 }
 
-                if !finite_any {
-                    return (f64::NAN, f64::NAN, f64::NAN);
-                }
-
-                let m0 = sum_all * dv;
-                let min_m0 = if clip_sigma > 0.0 {
-                    pix_thresh * dv * 1.25
-                } else {
-                    0.0
-                };
-                if sum_w <= 0.0 || (clip_sigma > 0.0 && (peak < pix_thresh || m0 < min_m0)) {
-                    return (m0, f64::NAN, f64::NAN);
-                }
-
-                let m1 = sum_wv / sum_w;
-                let mut sum_w_dv2 = 0.0_f64;
-                for ch in c0..=c1 {
-                    let val = data[xy + ch * stride_z] as f64;
-                    if !val.is_finite() {
+                for k in 0..w {
+                    if !finite_any[k] {
                         continue;
                     }
-                    let include = if clip_sigma <= 0.0 {
-                        val > 0.0
-                    } else {
-                        val >= pix_thresh
-                    };
-                    if include {
-                        let diff = v_axis[ch] - m1;
-                        sum_w_dv2 += val * diff * diff;
+                    let m0 = sum_all[k] * dv;
+                    m0_c[k] = m0;
+                    if sum_w[k] <= 0.0 || (clip_sigma > 0.0 && (peak[k] < pix_thresh || m0 < min_m0)) {
+                        continue;
                     }
+                    m1_c[k] = mean_v[k];
+                    m2_c[k] = (m2_v[k] / sum_w[k]).max(0.0).sqrt();
                 }
-                let m2 = (sum_w_dv2 / sum_w).max(0.0).sqrt();
-                (m0, m1, m2)
-            })
-            .collect();
+            });
 
-        let mut m0_vec = Vec::with_capacity(nx * ny);
-        let mut m1_vec = Vec::with_capacity(nx * ny);
-        let mut m2_vec = Vec::with_capacity(nx * ny);
-        for (a, b, c) in rows {
-            m0_vec.push(a);
-            m1_vec.push(b);
-            m2_vec.push(c);
-        }
         (m0_vec, m1_vec, m2_vec)
     }
 
@@ -498,7 +508,75 @@ impl IfuCube {
             };
         }
 
-        let (m0_raw, m1_raw, m2_raw) = self.compute_moments_raw(c0, c1, clip);
+        const MOMENT_STRIP: usize = 256;
+        let stride_z = nx * ny;
+        let data = &self.cube.data;
+        let v_axis = &self.spectral_axis.velocity_kms;
+        let pix_thresh = clip * self.rms_noise;
+        let min_m0 = if clip > 0.0 {
+            pix_thresh * dv * 1.25
+        } else {
+            0.0
+        };
+        let slice_offset = ch * stride_z;
+
+        let mut m0: Vec<Option<f32>> = vec![None; stride_z];
+        let mut m1: Vec<Option<f32>> = vec![None; stride_z];
+        let mut m2: Vec<Option<f32>> = vec![None; stride_z];
+        let mut channel_slice: Vec<Option<f32>> = vec![None; stride_z];
+
+        #[derive(Clone, Copy)]
+        struct StripStats {
+            m0_min: f32,
+            m0_max: f32,
+            m0_any: bool,
+            m1_min: f32,
+            m1_max: f32,
+            m1_any: bool,
+            m2_min: f32,
+            m2_max: f32,
+            m2_any: bool,
+            sl_min: f32,
+            sl_max: f32,
+            sl_any: bool,
+            valid_spaxels: usize,
+        }
+        impl StripStats {
+            fn identity() -> Self {
+                Self {
+                    m0_min: f32::INFINITY,
+                    m0_max: f32::NEG_INFINITY,
+                    m0_any: false,
+                    m1_min: f32::INFINITY,
+                    m1_max: f32::NEG_INFINITY,
+                    m1_any: false,
+                    m2_min: f32::INFINITY,
+                    m2_max: f32::NEG_INFINITY,
+                    m2_any: false,
+                    sl_min: f32::INFINITY,
+                    sl_max: f32::NEG_INFINITY,
+                    sl_any: false,
+                    valid_spaxels: 0,
+                }
+            }
+            fn merge(self, o: Self) -> Self {
+                Self {
+                    m0_min: self.m0_min.min(o.m0_min),
+                    m0_max: self.m0_max.max(o.m0_max),
+                    m0_any: self.m0_any || o.m0_any,
+                    m1_min: self.m1_min.min(o.m1_min),
+                    m1_max: self.m1_max.max(o.m1_max),
+                    m1_any: self.m1_any || o.m1_any,
+                    m2_min: self.m2_min.min(o.m2_min),
+                    m2_max: self.m2_max.max(o.m2_max),
+                    m2_any: self.m2_any || o.m2_any,
+                    sl_min: self.sl_min.min(o.sl_min),
+                    sl_max: self.sl_max.max(o.sl_max),
+                    sl_any: self.sl_any || o.sl_any,
+                    valid_spaxels: self.valid_spaxels + o.valid_spaxels,
+                }
+            }
+        }
 
         let to_opt = |v: f64| -> Option<f32> {
             if v.is_finite() {
@@ -509,28 +587,130 @@ impl IfuCube {
             }
         };
 
-        let m0: Vec<Option<f32>> = m0_raw.iter().map(|&v| to_opt(v)).collect();
-        let m1: Vec<Option<f32>> = m1_raw.iter().map(|&v| to_opt(v)).collect();
-        let m2: Vec<Option<f32>> = m2_raw.iter().map(|&v| to_opt(v)).collect();
-        let valid_spaxels = m1.iter().filter(|v| v.is_some()).count();
+        let stats = m0
+            .par_chunks_mut(MOMENT_STRIP)
+            .zip(m1.par_chunks_mut(MOMENT_STRIP))
+            .zip(m2.par_chunks_mut(MOMENT_STRIP))
+            .zip(channel_slice.par_chunks_mut(MOMENT_STRIP))
+            .enumerate()
+            .map(|(strip_idx, (((m0_c, m1_c), m2_c), sl_c))| {
+                let xy0 = strip_idx * MOMENT_STRIP;
+                let w = m0_c.len();
+                let mut sum_all = [0.0_f64; MOMENT_STRIP];
+                let mut sum_w = [0.0_f64; MOMENT_STRIP];
+                let mut mean_v = [0.0_f64; MOMENT_STRIP];
+                let mut m2_v = [0.0_f64; MOMENT_STRIP];
+                let mut peak = [f64::NEG_INFINITY; MOMENT_STRIP];
+                let mut finite_any = [false; MOMENT_STRIP];
 
-        let stride_z = nx * ny;
-        let slice_offset = ch * stride_z;
-        let channel_slice: Vec<Option<f32>> = (0..stride_z)
-            .map(|xy| {
-                let v = self.cube.data[slice_offset + xy];
-                if v.is_finite() {
-                    Some(v)
-                } else {
-                    None
+                for (c_idx, &v_ch) in v_axis.iter().enumerate().take(c1 + 1).skip(c0) {
+                    let row = &data[c_idx * stride_z + xy0..c_idx * stride_z + xy0 + w];
+                    if clip <= 0.0 {
+                        for k in 0..w {
+                            let val = row[k] as f64;
+                            if !val.is_finite() {
+                                continue;
+                            }
+                            finite_any[k] = true;
+                            if val > peak[k] {
+                                peak[k] = val;
+                            }
+                            sum_all[k] += val;
+                            if val > 0.0 {
+                                let w_new = sum_w[k] + val;
+                                let delta = v_ch - mean_v[k];
+                                mean_v[k] += (val / w_new) * delta;
+                                let delta2 = v_ch - mean_v[k];
+                                m2_v[k] += val * delta * delta2;
+                                sum_w[k] = w_new;
+                            }
+                        }
+                    } else {
+                        for k in 0..w {
+                            let val = row[k] as f64;
+                            if !val.is_finite() {
+                                continue;
+                            }
+                            finite_any[k] = true;
+                            if val > peak[k] {
+                                peak[k] = val;
+                            }
+                            if val >= pix_thresh {
+                                sum_all[k] += val;
+                                let w_new = sum_w[k] + val;
+                                let delta = v_ch - mean_v[k];
+                                mean_v[k] += (val / w_new) * delta;
+                                let delta2 = v_ch - mean_v[k];
+                                m2_v[k] += val * delta * delta2;
+                                sum_w[k] = w_new;
+                            }
+                        }
+                    }
                 }
-            })
-            .collect();
 
-        let (m0_min, m0_max) = finite_minmax_opt(&m0);
-        let (m1_min, m1_max) = finite_minmax_opt(&m1);
-        let (m2_min, m2_max) = finite_minmax_opt(&m2);
-        let (slice_min, slice_max) = finite_minmax_opt(&channel_slice);
+                let mut st = StripStats::identity();
+                let sl_row = &data[slice_offset + xy0..slice_offset + xy0 + w];
+                for k in 0..w {
+                    let sv = sl_row[k];
+                    if sv.is_finite() {
+                        sl_c[k] = Some(sv);
+                        st.sl_min = st.sl_min.min(sv);
+                        st.sl_max = st.sl_max.max(sv);
+                        st.sl_any = true;
+                    }
+                    if !finite_any[k] {
+                        continue;
+                    }
+                    let m0_val = sum_all[k] * dv;
+                    if let Some(f0) = to_opt(m0_val) {
+                        m0_c[k] = Some(f0);
+                        st.m0_min = st.m0_min.min(f0);
+                        st.m0_max = st.m0_max.max(f0);
+                        st.m0_any = true;
+                    }
+                    if sum_w[k] <= 0.0 || (clip > 0.0 && (peak[k] < pix_thresh || m0_val < min_m0)) {
+                        continue;
+                    }
+                    if let Some(f1) = to_opt(mean_v[k]) {
+                        m1_c[k] = Some(f1);
+                        st.m1_min = st.m1_min.min(f1);
+                        st.m1_max = st.m1_max.max(f1);
+                        st.m1_any = true;
+                        st.valid_spaxels += 1;
+                    }
+                    let m2_val = (m2_v[k] / sum_w[k]).max(0.0).sqrt();
+                    if let Some(f2) = to_opt(m2_val) {
+                        m2_c[k] = Some(f2);
+                        st.m2_min = st.m2_min.min(f2);
+                        st.m2_max = st.m2_max.max(f2);
+                        st.m2_any = true;
+                    }
+                }
+                st
+            })
+            .reduce(StripStats::identity, StripStats::merge);
+
+        let (m0_min, m0_max) = if stats.m0_any {
+            (stats.m0_min, stats.m0_max)
+        } else {
+            (0.0, 0.0)
+        };
+        let (m1_min, m1_max) = if stats.m1_any {
+            (stats.m1_min, stats.m1_max)
+        } else {
+            (0.0, 0.0)
+        };
+        let (m2_min, m2_max) = if stats.m2_any {
+            (stats.m2_min, stats.m2_max)
+        } else {
+            (0.0, 0.0)
+        };
+        let (slice_min, slice_max) = if stats.sl_any {
+            (stats.sl_min, stats.sl_max)
+        } else {
+            (0.0, 0.0)
+        };
+        let valid_spaxels = stats.valid_spaxels;
 
         MomentMaps {
             nx,
@@ -931,6 +1111,7 @@ fn estimate_cube_rms(cube: &FitsCube3D) -> f64 {
     }
 }
 
+#[cfg(test)]
 fn finite_minmax_opt(arr: &[Option<f32>]) -> (f32, f32) {
     let mut mn = f32::INFINITY;
     let mut mx = f32::NEG_INFINITY;
@@ -1287,6 +1468,138 @@ mod tests {
                 assert!(ax.velocity_kms.iter().all(|v| v.is_finite()));
                 assert!(ax.dv_kms.is_finite());
             }
+        }
+    }
+
+    #[test]
+    fn test_single_pass_strip_moments_exact_parity_with_two_pass_reference() {
+        let (nx, ny, nz) = (24usize, 20usize, 32usize);
+        let stride_z = nx * ny;
+        let mut data = vec![0.0_f32; stride_z * nz];
+        for ch in 0..nz {
+            let v_ch = 1500.0 + (ch as f64) * 15.0; // high offset to test numerical stability
+            for xy in 0..stride_z {
+                if xy == 5 && ch % 3 == 0 {
+                    data[ch * stride_z + xy] = f32::NAN;
+                    continue;
+                }
+                if xy == 7 {
+                    data[ch * stride_z + xy] = f32::NAN;
+                    continue;
+                }
+                let center = 1650.0 + ((xy % 13) as f64) * 12.0;
+                let sigma = 25.0 + ((xy % 7) as f64) * 5.0;
+                let dv = v_ch - center;
+                let amp = 2.0 + ((xy % 11) as f64) * 0.5;
+                let noise = (((xy * 31 + ch * 17) % 19) as f64 - 9.0) * 0.02;
+                data[ch * stride_z + xy] = (amp * (-0.5 * (dv / sigma).powi(2)).exp() + noise) as f32;
+            }
+        }
+        let cube = FitsCube3D {
+            data,
+            nx,
+            ny,
+            nz,
+            ctype: ["RA---TAN".into(), "DEC--TAN".into(), "VOPT".into()],
+            cunit: ["deg".into(), "deg".into(), "km/s".into()],
+            crval: [0.0, 0.0, 1500.0],
+            cdelt: [-0.001, 0.001, 15.0],
+            crpix: [1.0, 1.0, 1.0],
+            unit: "Jy".into(),
+            object: "ParityCube".into(),
+            telescope: "UNIT".into(),
+            rest_freq_hz: None,
+            rest_wav_m: None,
+            vmin: -0.2,
+            vmax: 8.0,
+            finite_count: stride_z * nz,
+        };
+        let ifu = IfuCube::from_fits_cube(cube, "Parity".into(), "test".into());
+        let v_axis = &ifu.spectral_axis.velocity_kms;
+        let dv = ifu.spectral_axis.dv_kms.abs().max(1e-6);
+
+        for clip in [0.0_f64, 2.5_f64] {
+            let (m0_fast, m1_fast, m2_fast) = ifu.compute_moments_raw(2, 29, clip);
+            let mm = ifu.compute_moments(2, 29, clip, Some(15));
+            let pix_thresh = clip * ifu.rms_noise;
+            let min_m0 = if clip > 0.0 { pix_thresh * dv * 1.25 } else { 0.0 };
+
+            let mut ref_valid = 0usize;
+            for xy in 0..stride_z {
+                let mut sum_all = 0.0_f64;
+                let mut sum_w = 0.0_f64;
+                let mut sum_wv = 0.0_f64;
+                let mut peak = f64::NEG_INFINITY;
+                let mut finite_any = false;
+                for ch in 2..=29 {
+                    let val = ifu.cube.data[xy + ch * stride_z] as f64;
+                    if !val.is_finite() {
+                        continue;
+                    }
+                    finite_any = true;
+                    peak = peak.max(val);
+                    if clip <= 0.0 {
+                        sum_all += val;
+                        if val > 0.0 {
+                            sum_w += val;
+                            sum_wv += val * v_axis[ch];
+                        }
+                    } else if val >= pix_thresh {
+                        sum_all += val;
+                        sum_w += val;
+                        sum_wv += val * v_axis[ch];
+                    }
+                }
+                if !finite_any {
+                    assert!(m0_fast[xy].is_nan() && m1_fast[xy].is_nan() && m2_fast[xy].is_nan());
+                    assert!(mm.m0[xy].is_none() && mm.m1[xy].is_none() && mm.m2[xy].is_none());
+                    continue;
+                }
+                let ref_m0 = sum_all * dv;
+                assert!(
+                    (m0_fast[xy] - ref_m0).abs() <= 1e-12 * ref_m0.abs().max(1.0),
+                    "m0 mismatch at xy={xy}"
+                );
+                if sum_w <= 0.0 || (clip > 0.0 && (peak < pix_thresh || ref_m0 < min_m0)) {
+                    assert!(m1_fast[xy].is_nan() && m2_fast[xy].is_nan());
+                    assert!(mm.m1[xy].is_none() && mm.m2[xy].is_none());
+                    continue;
+                }
+                ref_valid += 1;
+                let ref_m1 = sum_wv / sum_w;
+                let mut sum_w_dv2 = 0.0_f64;
+                for ch in 2..=29 {
+                    let val = ifu.cube.data[xy + ch * stride_z] as f64;
+                    if !val.is_finite() {
+                        continue;
+                    }
+                    if (clip <= 0.0 && val > 0.0) || (clip > 0.0 && val >= pix_thresh) {
+                        let d = v_axis[ch] - ref_m1;
+                        sum_w_dv2 += val * d * d;
+                    }
+                }
+                let ref_m2 = (sum_w_dv2 / sum_w).max(0.0).sqrt();
+                assert!(
+                    (m1_fast[xy] - ref_m1).abs() <= 1e-12 * ref_m1.abs().max(1.0),
+                    "m1 mismatch at xy={xy}: {} vs {}",
+                    m1_fast[xy],
+                    ref_m1
+                );
+                assert!(
+                    (m2_fast[xy] - ref_m2).abs() <= 1e-12 * ref_m2.abs().max(1.0),
+                    "m2 mismatch at xy={xy}: {} vs {}",
+                    m2_fast[xy],
+                    ref_m2
+                );
+                assert_eq!(mm.m0[xy], Some(m0_fast[xy] as f32));
+                assert_eq!(mm.m1[xy], Some(m1_fast[xy] as f32));
+                assert_eq!(mm.m2[xy], Some(m2_fast[xy] as f32));
+            }
+            assert_eq!(mm.valid_spaxels, ref_valid);
+            assert_eq!((mm.m0_min, mm.m0_max), finite_minmax_opt(&mm.m0));
+            assert_eq!((mm.m1_min, mm.m1_max), finite_minmax_opt(&mm.m1));
+            assert_eq!((mm.m2_min, mm.m2_max), finite_minmax_opt(&mm.m2));
+            assert_eq!((mm.slice_min, mm.slice_max), finite_minmax_opt(&mm.channel_slice));
         }
     }
 }
