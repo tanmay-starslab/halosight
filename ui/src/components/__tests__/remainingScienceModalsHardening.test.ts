@@ -3,7 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { IONS_16 } from '../../data/catalog';
-import { resolveModalFocusTrapTarget } from '../../lib/modalFocusTrap';
+import { isElementFocusable, resolveModalFocusTrapTarget } from '../../lib/modalFocusTrap';
 import { escapeHtml } from '../../utils/mathFormat';
 import {
   encodeBytesToBase64,
@@ -200,5 +200,48 @@ describe('Wave 50E Remaining Non-Toolkit Science Modals — Security, Correctnes
 
     assert.deepEqual(ariaHiddenViolations, [], `Missing aria-hidden in: ${ariaHiddenViolations.join(', ')}`);
     assert.deepEqual(trapViolations, [], `Missing focus trap in: ${trapViolations.join(', ')}`);
+  });
+
+  it('Codex P2: isElementFocusable excludes controls inside CSS-hidden ancestors (display:none / visibility:hidden)', () => {
+    const origGetComputedStyle = globalThis.getComputedStyle;
+    const styleMap = new Map<unknown, { display: string; visibility: string }>();
+    const makeNode = (
+      style: { display: string; visibility: string },
+      parent: HTMLElement | null = null,
+    ): HTMLElement => {
+      const node = {
+        hidden: false,
+        disabled: false,
+        parentElement: parent,
+        getAttribute: () => null,
+        closest: () => null,
+      } as unknown as HTMLElement;
+      styleMap.set(node, style);
+      return node;
+    };
+
+    try {
+      (globalThis as unknown as { getComputedStyle: (el: unknown) => { display: string; visibility: string } }).getComputedStyle =
+        (el: unknown) => styleMap.get(el) ?? { display: 'block', visibility: 'visible' };
+
+      const dialog = makeNode({ display: 'flex', visibility: 'visible' });
+      const activePane = makeNode({ display: 'block', visibility: 'visible' }, dialog);
+      const hiddenPane = makeNode({ display: 'none', visibility: 'visible' }, dialog);
+      const invisPane = makeNode({ display: 'block', visibility: 'hidden' }, dialog);
+
+      const visibleBtn = makeNode({ display: 'inline-block', visibility: 'visible' }, activePane);
+      const btnInHiddenPane = makeNode({ display: 'inline-block', visibility: 'visible' }, hiddenPane);
+      const btnInInvisPane = makeNode({ display: 'inline-block', visibility: '' }, invisPane);
+
+      assert.equal(isElementFocusable(visibleBtn, dialog), true);
+      assert.equal(isElementFocusable(btnInHiddenPane, dialog), false);
+      assert.equal(isElementFocusable(btnInInvisPane, dialog), false);
+    } finally {
+      if (origGetComputedStyle) {
+        globalThis.getComputedStyle = origGetComputedStyle;
+      } else {
+        delete (globalThis as unknown as { getComputedStyle?: unknown }).getComputedStyle;
+      }
+    }
   });
 });

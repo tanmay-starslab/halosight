@@ -16,18 +16,43 @@ export const MODAL_FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
-export function isElementFocusable(el: HTMLElement): boolean {
+export function isElementFocusable(el: HTMLElement, root?: HTMLElement): boolean {
   if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
   if ('disabled' in el && Boolean((el as HTMLButtonElement).disabled)) return false;
   if (typeof el.closest === 'function' && el.closest('[hidden], [aria-hidden="true"]')) {
     return false;
   }
   if (typeof getComputedStyle === 'function') {
+    let elVisibility = '';
     try {
-      const style = getComputedStyle(el);
-      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      const selfStyle = getComputedStyle(el);
+      if (
+        selfStyle.display === 'none' ||
+        selfStyle.visibility === 'hidden' ||
+        selfStyle.visibility === 'collapse'
+      ) {
+        return false;
+      }
+      elVisibility = selfStyle.visibility;
     } catch {
       // Ignore in mock/JSDOM environments
+    }
+    let ancestor: HTMLElement | null = el.parentElement;
+    while (ancestor) {
+      try {
+        const style = getComputedStyle(ancestor);
+        if (style.display === 'none') return false;
+        if (
+          (style.visibility === 'hidden' || style.visibility === 'collapse') &&
+          elVisibility !== 'visible'
+        ) {
+          return false;
+        }
+      } catch {
+        // Ignore in mock/JSDOM environments
+      }
+      if (root && ancestor === root) break;
+      ancestor = ancestor.parentElement;
     }
   }
   return true;
@@ -36,7 +61,7 @@ export function isElementFocusable(el: HTMLElement): boolean {
 export function getModalFocusableElements(container: HTMLElement): HTMLElement[] {
   if (typeof container.querySelectorAll !== 'function') return [];
   return Array.from(container.querySelectorAll<HTMLElement>(MODAL_FOCUSABLE_SELECTOR)).filter(
-    isElementFocusable,
+    (el) => isElementFocusable(el, container),
   );
 }
 

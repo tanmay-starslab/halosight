@@ -713,6 +713,7 @@ export class ArchiveCollectorModal {
   private obsFetchedSpectrum: ObsArchiveSpectrumPayload | null = null;
   private busy = false;
   private busyGeneration = 0;
+  private busyOps = new Set<AbortController>();
   private errorMsg: string | null = null;
   private opAborts = new Map<string, AbortController>();
   private opGenerations = new Map<string, number>();
@@ -892,10 +893,18 @@ export class ArchiveCollectorModal {
     key: 'obsCatalog' | 'obsSpectrum' | 'providers' | 'coneSearch' | 'adql' | 'crossmatch' | 'ingest',
     opts?: { setsBusy?: boolean; supersede?: Array<'coneSearch' | 'adql'> },
   ): { controller: AbortController; gen: number; busyGen: number } {
-    this.opAborts.get(key)?.abort();
+    const prevKeyCtrl = this.opAborts.get(key);
+    if (prevKeyCtrl) {
+      prevKeyCtrl.abort();
+      this.busyOps.delete(prevKeyCtrl);
+    }
     if (opts?.supersede) {
       for (const other of opts.supersede) {
-        this.opAborts.get(other)?.abort();
+        const prevOtherCtrl = this.opAborts.get(other);
+        if (prevOtherCtrl) {
+          prevOtherCtrl.abort();
+          this.busyOps.delete(prevOtherCtrl);
+        }
         this.opAborts.delete(other);
         this.opGenerations.set(other, (this.opGenerations.get(other) ?? 0) + 1);
       }
@@ -907,6 +916,7 @@ export class ArchiveCollectorModal {
     let busyGen = this.busyGeneration;
     if (opts?.setsBusy) {
       busyGen = ++this.busyGeneration;
+      this.busyOps.add(controller);
       this.busy = true;
     }
     return { controller, gen, busyGen };
@@ -916,15 +926,23 @@ export class ArchiveCollectorModal {
     return this.opGenerations.get(key) === gen && !controller.signal.aborted;
   }
 
-  private finishOp(key: string, controller: AbortController, busyGen?: number): boolean {
+  private finishOp(
+    key: string,
+    controller: AbortController,
+    gen?: number,
+    busyGen?: number,
+  ): boolean {
     if (this.opAborts.get(key) === controller) {
       this.opAborts.delete(key);
     }
-    if (busyGen !== undefined && busyGen === this.busyGeneration) {
-      this.busy = false;
-      return true;
+    const wasBusyOp = this.busyOps.delete(controller);
+    if (wasBusyOp || (busyGen !== undefined && busyGen === this.busyGeneration)) {
+      this.busy = this.busyOps.size > 0;
     }
-    return false;
+    if (gen !== undefined) {
+      return this.isOpCurrent(key, gen, controller);
+    }
+    return busyGen !== undefined && busyGen === this.busyGeneration;
   }
 
   private isAbortErr(err: unknown, controller: AbortController): boolean {
@@ -936,6 +954,7 @@ export class ArchiveCollectorModal {
       ctrl.abort();
     }
     this.opAborts.clear();
+    this.busyOps.clear();
     for (const key of Array.from(this.opGenerations.keys())) {
       this.opGenerations.set(key, (this.opGenerations.get(key) ?? 0) + 1);
     }
@@ -1041,7 +1060,7 @@ export class ArchiveCollectorModal {
       this.errorMsg = err instanceof Error ? err.message : 'Observed spectrum fetch failed';
       this.statusEl.textContent = 'Spectrum fetch error';
     } finally {
-      if (this.finishOp('obsSpectrum', controller, busyGen)) {
+      if (this.finishOp('obsSpectrum', controller, gen, busyGen)) {
         this.renderBody();
       }
     }
@@ -1129,7 +1148,7 @@ export class ArchiveCollectorModal {
       this.errorMsg = err instanceof Error ? err.message : 'Cone search failed';
       this.statusEl.textContent = 'Cone search error';
     } finally {
-      if (this.finishOp('coneSearch', controller, busyGen)) {
+      if (this.finishOp('coneSearch', controller, gen, busyGen)) {
         this.renderBody();
       }
     }
@@ -1170,7 +1189,7 @@ export class ArchiveCollectorModal {
       this.errorMsg = err instanceof Error ? err.message : 'ADQL query blocked or failed';
       this.statusEl.textContent = 'ADQL validation / execution error';
     } finally {
-      if (this.finishOp('adql', controller, busyGen)) {
+      if (this.finishOp('adql', controller, gen, busyGen)) {
         this.renderBody();
       }
     }
@@ -1210,7 +1229,7 @@ export class ArchiveCollectorModal {
       this.errorMsg = err instanceof Error ? err.message : 'Cross-match failed';
       this.statusEl.textContent = 'Cross-match requires both galaxies and background QSOs';
     } finally {
-      if (this.finishOp('crossmatch', controller, busyGen)) {
+      if (this.finishOp('crossmatch', controller, gen, busyGen)) {
         this.renderBody();
         requestAnimationFrame(() => this.drawCrossmatchCanvases());
       }
@@ -1265,7 +1284,7 @@ export class ArchiveCollectorModal {
       this.statusEl.textContent = 'Ingest failed';
       return null;
     } finally {
-      if (this.finishOp('ingest', controller, busyGen)) {
+      if (this.finishOp('ingest', controller, gen, busyGen)) {
         this.renderBody();
       }
     }
