@@ -22,8 +22,10 @@
 use crate::snapshot::GasSnapshot;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::fmt::Write as FmtWrite;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 // ============================================================================
@@ -175,6 +177,116 @@ impl std::ops::Mul for Complex64 {
     }
 }
 
+/// Cached 1D radix-2 FFT plan (bit-reversal table + exact per-stage twiddle factors).
+struct FftPlan1D {
+    n: usize,
+    bit_rev: Vec<usize>,
+    twiddles_fwd: Vec<Complex64>,
+    twiddles_inv: Vec<Complex64>,
+}
+
+impl FftPlan1D {
+    fn new(n: usize) -> Self {
+        assert!(
+            n.is_power_of_two(),
+            "fft_1d_radix2 requires power-of-two length, got {n}"
+        );
+        let mut bit_rev = vec![0usize; n];
+        let mut j = 0usize;
+        for slot in bit_rev.iter_mut().skip(1) {
+            let mut bit = n >> 1;
+            while j & bit != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j ^= bit;
+            *slot = j;
+        }
+
+        let mut twiddles_fwd = vec![Complex64::default(); n.saturating_sub(1)];
+        let mut twiddles_inv = vec![Complex64::default(); n.saturating_sub(1)];
+        let mut len = 2usize;
+        while len <= n {
+            let half = len >> 1;
+            let offset = half - 1;
+            let step = 2.0 * PI / (len as f64);
+            for k in 0..half {
+                let ang = step * (k as f64);
+                let (s, c) = ang.sin_cos();
+                twiddles_fwd[offset + k] = Complex64::new(c, -s);
+                twiddles_inv[offset + k] = Complex64::new(c, s);
+            }
+            len <<= 1;
+        }
+
+        Self {
+            n,
+            bit_rev,
+            twiddles_fwd,
+            twiddles_inv,
+        }
+    }
+
+    #[inline]
+    fn fft_in_place(&self, buf: &mut [Complex64], inverse: bool) {
+        let n = self.n;
+        debug_assert_eq!(buf.len(), n);
+        if n <= 1 {
+            return;
+        }
+
+        for (i, &j) in self.bit_rev.iter().enumerate() {
+            if i < j {
+                buf.swap(i, j);
+            }
+        }
+
+        let twiddles = if inverse {
+            &self.twiddles_inv
+        } else {
+            &self.twiddles_fwd
+        };
+
+        let mut len = 2usize;
+        while len <= n {
+            let half = len >> 1;
+            let stage_tw = &twiddles[half - 1..half - 1 + half];
+            for chunk in buf.chunks_exact_mut(len) {
+                let (lo, hi) = chunk.split_at_mut(half);
+                for k in 0..half {
+                    let u = lo[k];
+                    let v = hi[k] * stage_tw[k];
+                    lo[k] = u + v;
+                    hi[k] = u - v;
+                }
+            }
+            len <<= 1;
+        }
+
+        if inverse {
+            let inv_n = 1.0 / (n as f64);
+            for x in buf.iter_mut() {
+                *x = x.scale(inv_n);
+            }
+        }
+    }
+}
+
+fn get_or_build_fft_plan(n: usize) -> Arc<FftPlan1D> {
+    static PLAN_CACHE: OnceLock<Mutex<HashMap<usize, Arc<FftPlan1D>>>> = OnceLock::new();
+    let cache = PLAN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(p) = guard.get(&n) {
+            return Arc::clone(p);
+        }
+    }
+    let built = Arc::new(FftPlan1D::new(n));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(n, Arc::clone(&built));
+    }
+    built
+}
+
 /// In-place 1D radix-2 Cooley-Tukey FFT.
 ///
 /// Forward (`inverse = false`): $X_k = \sum_{j=0}^{N-1} x_j e^{-2\pi i j k / N}$.
@@ -190,100 +302,84 @@ pub fn fft_1d_radix2(buf: &mut [Complex64], inverse: bool) {
         n.is_power_of_two(),
         "fft_1d_radix2 requires power-of-two length, got {n}"
     );
-
-    // Bit-reversal permutation
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            buf.swap(i, j);
-        }
-    }
-
-    // Iterative Cooley-Tukey butterflies
-    let sign = if inverse { 1.0 } else { -1.0 };
-    let mut len = 2usize;
-    while len <= n {
-        let ang = sign * 2.0 * PI / (len as f64);
-        let wlen = Complex64::new(ang.cos(), ang.sin());
-        let half = len >> 1;
-        for start in (0..n).step_by(len) {
-            let mut w = Complex64::new(1.0, 0.0);
-            for k in 0..half {
-                let u = buf[start + k];
-                let v = buf[start + k + half] * w;
-                buf[start + k] = u + v;
-                buf[start + k + half] = u - v;
-                w = w * wlen;
-            }
-        }
-        len <<= 1;
-    }
-
-    if inverse {
-        let inv_n = 1.0 / (n as f64);
-        for x in buf.iter_mut() {
-            *x = x.scale(inv_n);
-        }
-    }
+    let plan = get_or_build_fft_plan(n);
+    plan.fft_in_place(buf, inverse);
 }
 
 /// In-place separable 3D radix-2 Cooley-Tukey FFT on row-major `(nx, ny, nz)` buffer
-/// (`idx = (ix * ny + iy) * nz + iz`), parallelized across slices with `rayon`.
+/// (`idx = (ix * ny + iy) * nz + iz`), parallelized across slices with `rayon`,
+/// cached twiddle tables, and zero per-pencil heap allocations.
 pub fn fft_3d_radix2(buf: &mut [Complex64], nx: usize, ny: usize, nz: usize, inverse: bool) {
     assert!(
         nx.is_power_of_two() && ny.is_power_of_two() && nz.is_power_of_two(),
         "fft_3d_radix2 requires power-of-two dimensions, got ({nx}, {ny}, {nz})"
     );
-    assert_eq!(
-        buf.len(),
-        nx * ny * nz,
-        "fft_3d_radix2 buffer length mismatch"
-    );
+    let slab_size = ny * nz;
+    let total = nx * slab_size;
+    assert_eq!(buf.len(), total, "fft_3d_radix2 buffer length mismatch");
+
+    let plan_z = get_or_build_fft_plan(nz);
+    let plan_y = if ny == nz {
+        Arc::clone(&plan_z)
+    } else {
+        get_or_build_fft_plan(ny)
+    };
+    let plan_x = if nx == nz {
+        Arc::clone(&plan_z)
+    } else if nx == ny {
+        Arc::clone(&plan_y)
+    } else {
+        get_or_build_fft_plan(nx)
+    };
 
     // 1. Transform along z (contiguous rows of length nz)
     buf.par_chunks_exact_mut(nz).for_each(|row| {
-        fft_1d_radix2(row, inverse);
+        plan_z.fft_in_place(row, inverse);
     });
 
-    // 2. Transform along y for each x-slab
-    let slab_size = ny * nz;
-    buf.par_chunks_exact_mut(slab_size).for_each(|slab| {
-        let mut col = vec![Complex64::default(); ny];
-        for iz in 0..nz {
-            for iy in 0..ny {
-                col[iy] = slab[iy * nz + iz];
+    // 2. Transform along y for each x-slab (one reusable column buffer per Rayon thread)
+    buf.par_chunks_exact_mut(slab_size)
+        .for_each_init(|| vec![Complex64::default(); ny], |col, slab| {
+            for iz in 0..nz {
+                for iy in 0..ny {
+                    col[iy] = slab[iy * nz + iz];
+                }
+                plan_y.fft_in_place(col, inverse);
+                for iy in 0..ny {
+                    slab[iy * nz + iz] = col[iy];
+                }
             }
-            fft_1d_radix2(&mut col, inverse);
-            for iy in 0..ny {
-                slab[iy * nz + iz] = col[iy];
-            }
-        }
-    });
+        });
 
-    // 3. Transform along x for each (iy, iz) pencil
-    let pencils: Vec<Vec<Complex64>> = (0..slab_size)
-        .into_par_iter()
-        .map(|yz| {
-            let mut pencil = vec![Complex64::default(); nx];
+    // 3. Transform along x using a single contiguous scratch buffer (zero per-pencil heap allocs)
+    let mut transposed = vec![Complex64::default(); total];
+    const BLOCK: usize = 16;
+    let block = BLOCK.min(slab_size).max(1);
+    transposed
+        .par_chunks_mut(block * nx)
+        .enumerate()
+        .for_each(|(blk_idx, dst_blk)| {
+            let yz_base = blk_idx * block;
+            let count = dst_blk.len() / nx;
             for ix in 0..nx {
-                pencil[ix] = buf[ix * slab_size + yz];
+                let src_row = &buf[ix * slab_size + yz_base..ix * slab_size + yz_base + count];
+                for p in 0..count {
+                    dst_blk[p * nx + ix] = src_row[p];
+                }
             }
-            fft_1d_radix2(&mut pencil, inverse);
-            pencil
-        })
-        .collect();
+            for p in 0..count {
+                plan_x.fft_in_place(&mut dst_blk[p * nx..(p + 1) * nx], inverse);
+            }
+        });
 
-    for (yz, pencil) in pencils.into_iter().enumerate() {
-        for (ix, val) in pencil.into_iter().enumerate() {
-            buf[ix * slab_size + yz] = val;
-        }
-    }
+    // Parallel scatter back to x-slabs
+    buf.par_chunks_exact_mut(slab_size)
+        .enumerate()
+        .for_each(|(ix, slab)| {
+            for (yz, dst) in slab.iter_mut().enumerate() {
+                *dst = transposed[yz * nx + ix];
+            }
+        });
 }
 
 // ============================================================================
@@ -3628,5 +3724,68 @@ mod tests {
             ((measured_peak - expected_peak) / expected_peak).abs() < 0.02,
             "Absorber peak Doppler tau mismatch: measured={measured_peak:.6e}, expected={expected_peak:.6e}"
         );
+    }
+
+    #[test]
+    fn test_fft_3d_radix2_matches_direct_dft_reference_to_1e11() {
+        let (nx, ny, nz) = (8usize, 4usize, 16usize);
+        let total = nx * ny * nz;
+        let mut input = Vec::with_capacity(total);
+        for ix in 0..nx {
+            for iy in 0..ny {
+                for iz in 0..nz {
+                    let f = (ix * 23 + iy * 11 + iz * 5) as f64;
+                    input.push(Complex64::new((0.31 * f).sin(), (0.19 * f - 0.4).cos()));
+                }
+            }
+        }
+
+        let direct_dft3d = |src: &[Complex64], inverse: bool| -> Vec<Complex64> {
+            let sign = if inverse { 1.0 } else { -1.0 };
+            let scale = if inverse { 1.0 / (total as f64) } else { 1.0 };
+            let mut out = vec![Complex64::default(); total];
+            for kx in 0..nx {
+                for ky in 0..ny {
+                    for kz in 0..nz {
+                        let mut sum = Complex64::default();
+                        for ix in 0..nx {
+                            let px = (kx * ix) as f64 / (nx as f64);
+                            for iy in 0..ny {
+                                let py = (ky * iy) as f64 / (ny as f64);
+                                for iz in 0..nz {
+                                    let pz = (kz * iz) as f64 / (nz as f64);
+                                    let ang = sign * 2.0 * PI * (px + py + pz);
+                                    let (s, c) = ang.sin_cos();
+                                    sum = sum
+                                        + src[(ix * ny + iy) * nz + iz] * Complex64::new(c, s);
+                                }
+                            }
+                        }
+                        out[(kx * ny + ky) * nz + kz] = sum.scale(scale);
+                    }
+                }
+            }
+            out
+        };
+
+        let mut fwd = input.clone();
+        fft_3d_radix2(&mut fwd, nx, ny, nz, false);
+        let ref_fwd = direct_dft3d(&input, false);
+        let max_fwd_err = fwd
+            .iter()
+            .zip(ref_fwd.iter())
+            .map(|(a, b)| (a.re - b.re).abs().max((a.im - b.im).abs()))
+            .fold(0.0_f64, f64::max);
+        assert!(max_fwd_err < 1e-11, "igm_eor 3D FFT forward max err = {max_fwd_err:.3e}");
+
+        let mut inv = fwd.clone();
+        fft_3d_radix2(&mut inv, nx, ny, nz, true);
+        let ref_inv = direct_dft3d(&fwd, true);
+        let max_inv_err = inv
+            .iter()
+            .zip(ref_inv.iter())
+            .map(|(a, b)| (a.re - b.re).abs().max((a.im - b.im).abs()))
+            .fold(0.0_f64, f64::max);
+        assert!(max_inv_err < 1e-11, "igm_eor 3D FFT inverse max err = {max_inv_err:.3e}");
     }
 }
