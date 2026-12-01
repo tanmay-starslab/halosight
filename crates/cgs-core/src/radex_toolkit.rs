@@ -39,6 +39,10 @@ const TAU_CONVERGENCE_TOL: f64 = 1.0e-5;
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Hard upper bound for external subprocess probe timeout (<= 3 seconds).
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Explicit identifier for the native solver's analytic collisional rate approximation.
+pub const COLLISION_RATE_MODEL_NATIVE: &str = "analytic_lamda_calibrated_approximation";
+/// Explicit provenance disclosure for the native solver's collisional rate model.
+pub const COLLISION_RATE_PROVENANCE_NOTE: &str = "Native Rust solver uses an analytic LAMDA-calibrated H2 collisional rate approximation rather than state- and temperature-resolved LAMDA tables. Export radex.inp or run_despotic.py for exact LAMDA-table radiative transfer.";
 
 /// Canonical BibTeX citations for RADEX and DESPOTIC.
 pub const RADEX_DESPOTIC_BIBTEX: &str = r#"@article{vanderTak2007Radex,
@@ -332,6 +336,8 @@ pub struct RadexSummaryMetrics {
 pub struct RadexRunResponse {
     pub toolkit_id: String,
     pub engine_mode: String,
+    pub collision_rate_model: String,
+    pub provenance_note: String,
     pub config: RadexRunRequest,
     pub summary: RadexSummaryMetrics,
     pub transitions: Vec<RadexTransitionResult>,
@@ -347,6 +353,7 @@ pub struct RadexRunResponse {
 pub struct RadexBridgeStatus {
     pub toolkit_id: String,
     pub native_engine: String,
+    pub collision_rate_model: String,
     pub external_available: bool,
     pub radex_available: bool,
     pub despotic_available: bool,
@@ -431,7 +438,9 @@ pub fn einstein_a_linear_rotor(molecule: RadexMolecule, j_upper: usize) -> f64 {
     prefactor * nu_hz.powi(3) * mu_cgs * mu_cgs * (jf / (2.0 * jf + 1.0))
 }
 
-/// Downward collisional rate coefficient K_{u -> l}(T_kin) in cm^3 s^-1 with H2.
+/// Analytic LAMDA-calibrated downward collisional rate approximation K_{u -> l}(T_kin)
+/// in cm^3 s^-1 with H2 (used by the native Rust solver; exact state- and temperature-resolved
+/// LAMDA tables are used when running the exported `radex.inp` / `run_despotic.py` decks).
 ///
 /// Upward rates are computed from exact detailed balance so LTE is guaranteed at high n_H2.
 fn downward_collision_rate(molecule: RadexMolecule, u: usize, l: usize, t_kin_k: f64) -> f64 {
@@ -505,6 +514,29 @@ fn photon_occupation(nu_hz: f64, temp_k: f64) -> f64 {
         0.0
     } else {
         1.0 / x.exp_m1()
+    }
+}
+
+/// Compute excitation temperature T_ex (K) from statistical-weight population ratio
+/// `(n_l * g_u) / (n_u * g_l)`.
+///
+/// Preserves the negative sign for weak population inversions (`-1e-7 < ln(ratio) < 0`)
+/// so that negative optical depth (`tau < 0`) yields positive maser emission rather than
+/// spurious absorption.
+fn excitation_temperature_from_ratio(t_nu: f64, ratio: f64, t_bg_k: f64) -> f64 {
+    if ratio > 0.0 && ratio.is_finite() {
+        let ln_r = ratio.ln();
+        if ln_r.abs() < 1.0e-7 {
+            if ln_r < 0.0 {
+                -1.0e4
+            } else {
+                1.0e5
+            }
+        } else {
+            (t_nu / ln_r).clamp(-1.0e4, 1.0e5)
+        }
+    } else {
+        t_bg_k
     }
 }
 
@@ -744,17 +776,7 @@ pub fn run_radex_studio(raw_req: &RadexRunRequest) -> RadexRunResponse {
         let pop_u = pops[u];
         let pop_l = pops[l];
         let ratio = (pop_l * weights[u]) / (pop_u * weights[l]).max(1.0e-300);
-        let t_ex_k = if ratio > 0.0 && ratio.is_finite() {
-            let ln_r = ratio.ln();
-            if ln_r.abs() < 1.0e-7 {
-                // Near infinite excitation temperature (borderline inversion)
-                1.0e5 * ln_r.signum().max(1.0)
-            } else {
-                (t_nu / ln_r).clamp(-1.0e4, 1.0e5)
-            }
-        } else {
-            req.t_bg_k
-        };
+        let t_ex_k = excitation_temperature_from_ratio(t_nu, ratio, req.t_bg_k);
 
         let tau = taus[idx];
         let beta = betas[idx];
@@ -861,7 +883,9 @@ pub fn run_radex_studio(raw_req: &RadexRunRequest) -> RadexRunResponse {
 
     RadexRunResponse {
         toolkit_id: "radex".to_string(),
-        engine_mode: "dual_engine_native_radex_despotic".to_string(),
+        engine_mode: "native_analytic_lamda_approx".to_string(),
+        collision_rate_model: COLLISION_RATE_MODEL_NATIVE.to_string(),
+        provenance_note: COLLISION_RATE_PROVENANCE_NOTE.to_string(),
         config: req,
         summary,
         transitions,
@@ -1057,12 +1081,13 @@ print(json.dumps(out))";
     let active_mode = if external_available {
         "dual_engine_local_bridge_ready".to_string()
     } else {
-        "native_rust_radex_despotic_engine".to_string()
+        "native_analytic_lamda_approx".to_string()
     };
 
     let status = RadexBridgeStatus {
         toolkit_id: "radex".to_string(),
         native_engine: "cgs-core::radex_toolkit".to_string(),
+        collision_rate_model: COLLISION_RATE_MODEL_NATIVE.to_string(),
         external_available,
         radex_available,
         despotic_available,
@@ -1271,6 +1296,55 @@ mod tests {
         assert!(
             !serialized.contains("/usr/") && !serialized.contains("/home/"),
             "Bridge status must never expose host filesystem paths: {serialized}"
+        );
+        assert_eq!(status.collision_rate_model, COLLISION_RATE_MODEL_NATIVE);
+    }
+
+    #[test]
+    fn test_weak_population_inversion_preserves_negative_tex_and_maser_emission() {
+        let nu_hz = transition_freq_ghz(RadexMolecule::Co, 1) * 1.0e9;
+        let t_nu = H_OVER_K * nu_hz;
+        let t_bg_k = 2.7255;
+
+        // Weak population inversion: -1e-7 < ln(ratio) < 0
+        let ratio_weak_inv = (-5.0e-8_f64).exp();
+        let t_ex_inv = excitation_temperature_from_ratio(t_nu, ratio_weak_inv, t_bg_k);
+        assert!(
+            t_ex_inv < 0.0,
+            "Weak population inversion must yield negative T_ex, got {t_ex_inv}"
+        );
+        assert_eq!(t_ex_inv, -1.0e4);
+
+        // Combined with negative optical depth (tau < 0), emergent T_R must be positive (maser emission)
+        let tau_maser = -0.25_f64;
+        let j_ex = planck_j_nu_k(nu_hz, t_ex_inv);
+        let j_bg = planck_j_nu_k(nu_hz, t_bg_k);
+        let one_minus_e = -(-tau_maser).clamp(-50.0, 50.0).exp_m1();
+        let t_r_maser = (j_ex - j_bg) * one_minus_e;
+        assert!(
+            t_r_maser > 0.0,
+            "Weak inversion with tau < 0 must produce positive maser emission T_R, got {t_r_maser}"
+        );
+
+        // Non-inverted near-zero branch (0 <= ln(ratio) < 1e-7) must stay positive
+        let ratio_weak_pos = (5.0e-8_f64).exp();
+        let t_ex_pos = excitation_temperature_from_ratio(t_nu, ratio_weak_pos, t_bg_k);
+        assert_eq!(t_ex_pos, 1.0e5);
+    }
+
+    #[test]
+    fn test_provenance_metadata_discloses_analytic_lamda_approximation() {
+        let res = run_radex_studio(&RadexRunRequest::default());
+        assert_eq!(res.collision_rate_model, COLLISION_RATE_MODEL_NATIVE);
+        assert!(
+            res.provenance_note.contains("analytic LAMDA-calibrated"),
+            "Provenance note must disclose analytic LAMDA approximation: {}",
+            res.provenance_note
+        );
+        assert!(
+            res.provenance_note.contains("radex.inp")
+                && res.provenance_note.contains("run_despotic.py"),
+            "Provenance note must point to exported decks for exact LAMDA runs"
         );
     }
 }

@@ -23,8 +23,24 @@ pub async fn radex_run_handler(
     };
 
     if let (Some(base_map), Some(override_map)) = (base.as_object_mut(), raw_payload.as_object()) {
+        let explicit_preset_str = override_map
+            .get("preset")
+            .and_then(|v| v.as_str())
+            .is_some();
+        let has_custom_override = override_map
+            .iter()
+            .any(|(k, v)| k != "preset" && !v.is_null());
+
+        if override_map.get("preset").is_some_and(Value::is_null)
+            || (!explicit_preset_str && has_custom_override)
+        {
+            base_map.insert("preset".to_string(), Value::Null);
+        }
+
         for (k, v) in override_map {
-            if !v.is_null() {
+            if k == "preset" && v.is_null() {
+                base_map.insert(k.clone(), Value::Null);
+            } else if !v.is_null() {
                 base_map.insert(k.clone(), v.clone());
             }
         }
@@ -154,5 +170,74 @@ mod tests {
             serde_json::from_str(&text).expect("parse RadexBridgeStatus");
         assert_eq!(parsed.toolkit_id, "radex");
         assert_eq!(parsed.native_engine, "cgs-core::radex_toolkit");
+        assert_eq!(
+            parsed.collision_rate_model,
+            "analytic_lamda_calibrated_approximation"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_radex_run_endpoint_preserves_explicit_null_preset_and_custom_overrides() {
+        let app = test_router();
+        let body = serde_json::json!({
+            "preset": null,
+            "t_kin_k": 42.0,
+            "log_n_h2": 3.5
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/radex/run")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("build request");
+
+        let resp = app.oneshot(req).await.expect("dispatch request");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect body")
+            .to_bytes();
+        let parsed: cgs_core::RadexRunResponse =
+            serde_json::from_slice(&bytes).expect("parse RadexRunResponse");
+
+        assert_eq!(
+            parsed.config.preset, None,
+            "Explicit preset: null must clear preset provenance"
+        );
+        assert!((parsed.config.t_kin_k - 42.0).abs() < 1e-6);
+        assert!((parsed.config.log_n_h2 - 3.5).abs() < 1e-6);
+        assert_eq!(
+            parsed.collision_rate_model,
+            "analytic_lamda_calibrated_approximation"
+        );
+
+        // Also verify omitted preset with custom parameter override clears preset provenance
+        let app2 = test_router();
+        let body2 = serde_json::json!({
+            "t_kin_k": 55.0
+        });
+        let req2 = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/radex/run")
+            .header("content-type", "application/json")
+            .body(Body::from(body2.to_string()))
+            .expect("build request");
+        let resp2 = app2.oneshot(req2).await.expect("dispatch request");
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let bytes2 = resp2
+            .into_body()
+            .collect()
+            .await
+            .expect("collect body")
+            .to_bytes();
+        let parsed2: cgs_core::RadexRunResponse =
+            serde_json::from_slice(&bytes2).expect("parse RadexRunResponse");
+        assert_eq!(
+            parsed2.config.preset, None,
+            "Custom overrides without preset must clear default preset provenance"
+        );
+        assert!((parsed2.config.t_kin_k - 55.0).abs() < 1e-6);
     }
 }

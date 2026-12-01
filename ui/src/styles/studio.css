@@ -38014,6 +38014,16 @@ html[data-font-scale='120'] {
   overflow-y: auto;
 }
 
+.radex-provenance-note {
+  font-size: 0.76rem;
+  line-height: 1.4;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.25));
+  color: var(--text-muted, #94a3b8);
+}
+
 .radex-kpi-strip {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));

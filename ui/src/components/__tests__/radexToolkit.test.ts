@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   RADEX_PRESETS,
+  computeSledYAxisScale,
   fmtFinite,
   fmtSciFinite,
   formatRadexParamHtml,
@@ -83,5 +84,34 @@ describe('RadexToolkitModal (Dual-Engine RADEX / DESPOTIC Non-LTE Studio)', () =
     assert.ok(!main.includes('const dlToolkit ='));
     assert.ok(registry.includes("id: 'radex'"));
     assert.ok(registry.includes("deepLinkLabId: 'radex'"));
+  });
+
+  it('supports signed SLED y-axis scaling for absorption and mixed-sign fluxes and discloses analytic LAMDA provenance', () => {
+    const emission = computeSledYAxisScale([1e-8, 5e-8, 2e-8]);
+    assert.equal(emission.hasNegative, false);
+    assert.equal(emission.hasPositive, true);
+    assert.equal(emission.minFlux, 0);
+    assert.equal(emission.maxFlux, 5e-8);
+    assert.equal(emission.zeroFraction, 1);
+
+    const absorption = computeSledYAxisScale([-2e-8, -8e-8, -3e-8]);
+    assert.equal(absorption.hasNegative, true);
+    assert.equal(absorption.hasPositive, false);
+    assert.equal(absorption.minFlux, -8e-8);
+    assert.equal(absorption.maxFlux, 0);
+    assert.equal(absorption.zeroFraction, 0);
+
+    const mixed = computeSledYAxisScale([4e-8, -2e-8, 1e-8]);
+    assert.equal(mixed.hasNegative, true);
+    assert.equal(mixed.hasPositive, true);
+    assert.equal(mixed.minFlux, -2e-8);
+    assert.equal(mixed.maxFlux, 4e-8);
+    assert.ok(Math.abs(mixed.zeroFraction - 4 / 6) < 1e-9);
+
+    const code = readSrc('components/RadexToolkitModal.ts');
+    assert.ok(code.includes('data-radex-provenance'));
+    assert.ok(code.includes('analytic LAMDA-calibrated'));
+    assert.ok(!code.includes('Math.max(0, t.surface_flux_cgs)'));
+    assert.ok(code.includes('computeSledYAxisScale(rawFluxes)'));
   });
 });

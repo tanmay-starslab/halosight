@@ -69,6 +69,8 @@ export interface RadexSummaryMetrics {
 export interface RadexRunResponse {
   toolkit_id: string;
   engine_mode: string;
+  collision_rate_model?: string;
+  provenance_note?: string;
   config: RadexRunConfig;
   summary: RadexSummaryMetrics;
   transitions: RadexTransitionResult[];
@@ -80,6 +82,7 @@ export interface RadexRunResponse {
 export interface RadexBridgeStatus {
   toolkit_id: string;
   native_engine: string;
+  collision_rate_model?: string;
   external_available: boolean;
   radex_available: boolean;
   despotic_available: boolean;
@@ -160,6 +163,54 @@ export function fmtSciFinite(value: number | null | undefined, digits = 2, fallb
   return value.toExponential(digits);
 }
 
+export interface SledYAxisScale {
+  minFlux: number;
+  maxFlux: number;
+  hasNegative: boolean;
+  hasPositive: boolean;
+  zeroFraction: number;
+}
+
+export function computeSledYAxisScale(fluxes: number[]): SledYAxisScale {
+  const finite = fluxes.filter((f) => Number.isFinite(f));
+  if (finite.length === 0) {
+    return {
+      minFlux: 0,
+      maxFlux: 1e-12,
+      hasNegative: false,
+      hasPositive: false,
+      zeroFraction: 1,
+    };
+  }
+  const rawMin = Math.min(...finite);
+  const rawMax = Math.max(...finite);
+  const hasNegative = rawMin < 0;
+  const hasPositive = rawMax > 0;
+
+  if (!hasNegative) {
+    const maxFlux = Math.max(rawMax, 1e-12);
+    return {
+      minFlux: 0,
+      maxFlux,
+      hasNegative: false,
+      hasPositive,
+      zeroFraction: 1,
+    };
+  }
+
+  const minFlux = Math.min(rawMin, -1e-12);
+  const maxFlux = hasPositive ? Math.max(rawMax, 1e-12) : 0;
+  const span = Math.max(maxFlux - minFlux, 1e-12);
+  const zeroFraction = maxFlux / span;
+  return {
+    minFlux,
+    maxFlux,
+    hasNegative: true,
+    hasPositive,
+    zeroFraction,
+  };
+}
+
 export function formatRadexParamHtml(name: string): string {
   switch (name) {
     case 't_kin_k':
@@ -209,6 +260,7 @@ export class RadexToolkitModal {
   private bibtexPreEl: HTMLElement | null = null;
   private statusEl: HTMLElement | null = null;
   private bridgeBadgeEl: HTMLElement | null = null;
+  private provenanceEl: HTMLElement | null = null;
 
   constructor(opts: RadexToolkitModalOptions = {}) {
     this.opts = opts;
@@ -320,10 +372,10 @@ export class RadexToolkitModal {
         <div class="radex-header">
           <div class="radex-header-title-group">
             <h2 class="radex-title">RADEX / DESPOTIC Non-LTE Molecular Line RT Studio</h2>
-            <p class="radex-subtitle">Escape-probability statistical equilibrium solver (van der Tak et al. 2007, Krumholz 2014)</p>
+            <p class="radex-subtitle">Escape-probability statistical equilibrium (native analytic LAMDA-calibrated approximation; export radex.inp / run_despotic.py for exact LAMDA tables)</p>
           </div>
           <div class="radex-header-actions">
-            <span class="radex-bridge-badge" data-radex-bridge aria-live="polite">Native Rust Solver</span>
+            <span class="radex-bridge-badge" data-radex-bridge aria-live="polite">Native Analytic LAMDA Approx</span>
             <button type="button" class="radex-action-btn" data-radex-popout aria-label="Open in pop-out window">Pop Out</button>
             <button type="button" class="radex-close-btn" data-radex-close aria-label="Close RADEX studio">Close</button>
           </div>
@@ -398,6 +450,9 @@ export class RadexToolkitModal {
           </aside>
 
           <section class="radex-main" aria-label="Radiative transfer visualizations and outputs">
+            <div class="radex-provenance-note" data-radex-provenance>
+              Native Rust solver uses an analytic LAMDA-calibrated H<sub>2</sub> collisional rate approximation. Export <code>radex.inp</code> or <code>run_despotic.py</code> for exact state-resolved LAMDA tables.
+            </div>
             <div class="radex-kpi-strip" data-radex-kpis></div>
 
             <div class="radex-tabs" role="tablist" aria-label="RADEX output views">
@@ -466,6 +521,7 @@ export class RadexToolkitModal {
     this.bibtexPreEl = this.el.querySelector('[data-radex-bibtex-pre]');
     this.statusEl = this.el.querySelector('[data-radex-status]');
     this.bridgeBadgeEl = this.el.querySelector('[data-radex-bridge]');
+    this.provenanceEl = this.el.querySelector('[data-radex-provenance]');
 
     this.bindEvents();
   }
@@ -643,7 +699,7 @@ export class RadexToolkitModal {
           if (data.spectralradex_available) parts.push('SpectralRadex');
           this.bridgeBadgeEl.textContent = `Local Bridge: ${parts.join(', ')}`;
         } else {
-          this.bridgeBadgeEl.textContent = 'Native Rust Non-LTE Engine';
+          this.bridgeBadgeEl.textContent = 'Native Analytic LAMDA Approx';
         }
       }
     } catch {
@@ -698,6 +754,10 @@ export class RadexToolkitModal {
     if (this.statusEl) {
       const convLabel = s.converged ? 'Converged' : 'Max iterations reached';
       this.statusEl.textContent = `${convLabel} in ${s.iterations} iter (sum x = ${fmtFinite(s.population_sum, 4)})`;
+    }
+
+    if (this.provenanceEl && res.provenance_note) {
+      this.provenanceEl.textContent = res.provenance_note;
     }
 
     if (this.kpiStripEl) {
@@ -801,23 +861,28 @@ export class RadexToolkitModal {
     const text = isLight ? '#0f172a' : '#e2e8f0';
     const muted = isLight ? '#475569' : '#94a3b8';
     const accent = isLight ? '#0284c7' : '#38bdf8';
+    const absorptionColor = isLight ? '#e11d48' : '#fb7185';
+    const zeroLineColor = isLight ? 'rgba(15,23,42,0.45)' : 'rgba(226,232,240,0.45)';
     const peakColor = isLight ? '#d97706' : '#fbbf24';
 
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, cssW, cssH);
 
-    const padL = 62;
+    const transitions = res.transitions;
+    if (transitions.length === 0) return;
+
+    const rawFluxes = transitions.map((t) =>
+      Number.isFinite(t.surface_flux_cgs) ? t.surface_flux_cgs : 0,
+    );
+    const scale = computeSledYAxisScale(rawFluxes);
+    const span = Math.max(scale.maxFlux - scale.minFlux, 1e-12);
+
+    const padL = scale.hasNegative ? 70 : 62;
     const padR = 24;
     const padT = 30;
     const padB = 40;
     const plotW = cssW - padL - padR;
     const plotH = cssH - padT - padB;
-
-    const transitions = res.transitions;
-    if (transitions.length === 0) return;
-
-    const fluxes = transitions.map((t) => Math.max(0, t.surface_flux_cgs));
-    const maxFlux = Math.max(...fluxes, 1e-12);
     const n = transitions.length;
 
     // Gridlines
@@ -830,34 +895,83 @@ export class RadexToolkitModal {
       ctx.lineTo(padL + plotW, y);
       ctx.stroke();
 
-      const val = maxFlux * (1 - i / 4);
+      const val = scale.maxFlux - (span * i) / 4;
       ctx.fillStyle = muted;
       ctx.font = `11px ${UI_MONO}`;
       ctx.textAlign = 'right';
-      ctx.fillText(val.toExponential(1), padL - 8, y + 4);
+      const label = Math.abs(val) < 1e-30 ? '0.0e+0' : val.toExponential(1);
+      ctx.fillText(label, padL - 8, y + 4);
     }
 
-    // SLED polyline and points
+    // SLED coordinate mapping (signed y-axis when negative absorption fluxes exist)
     const xAt = (idx: number) =>
       n === 1 ? padL + plotW / 2 : padL + (idx / (n - 1)) * plotW;
-    const yAt = (flux: number) => padT + plotH * (1 - Math.max(0, flux) / maxFlux);
+    const yAt = (flux: number) => {
+      const clamped = Number.isFinite(flux) ? flux : 0;
+      return padT + plotH * ((scale.maxFlux - clamped) / span);
+    };
+    const zeroY = padT + plotH * scale.zeroFraction;
 
-    ctx.strokeStyle = accent;
+    if (scale.hasNegative) {
+      ctx.save();
+      ctx.strokeStyle = zeroLineColor;
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.moveTo(padL, zeroY);
+      ctx.lineTo(padL + plotW, zeroY);
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.fillStyle = muted;
+      ctx.font = `10px ${UI_MONO}`;
+      ctx.textAlign = 'right';
+      ctx.fillText('0', padL + plotW, Math.max(padT + 10, zeroY - 4));
+    }
+
+    // Peak highlight: strongest emission if positive fluxes exist, else deepest absorption
+    let peakJ = res.summary.peak_sled_j_upper;
+    if (scale.hasNegative && !scale.hasPositive) {
+      let minIdx = 0;
+      for (let i = 1; i < rawFluxes.length; i++) {
+        if (rawFluxes[i] < rawFluxes[minIdx]) minIdx = i;
+      }
+      peakJ = transitions[minIdx].j_upper;
+    }
+
+    // Vertical stems from zero baseline when absorption lines are present
+    if (scale.hasNegative) {
+      transitions.forEach((_t, i) => {
+        const flux = rawFluxes[i];
+        const x = xAt(i);
+        const y = yAt(flux);
+        ctx.strokeStyle = flux < 0 ? absorptionColor : accent;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(x, zeroY);
+        ctx.lineTo(x, y);
+        ctx.stroke();
+      });
+    }
+
+    // SLED polyline
+    ctx.strokeStyle = scale.hasNegative && !scale.hasPositive ? absorptionColor : accent;
     ctx.lineWidth = 2.2;
     ctx.beginPath();
-    transitions.forEach((t, i) => {
+    transitions.forEach((_t, i) => {
       const x = xAt(i);
-      const y = yAt(t.surface_flux_cgs);
+      const y = yAt(rawFluxes[i]);
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     });
     ctx.stroke();
 
     transitions.forEach((t, i) => {
+      const flux = rawFluxes[i];
       const x = xAt(i);
-      const y = yAt(t.surface_flux_cgs);
-      const isPeak = t.j_upper === res.summary.peak_sled_j_upper;
-      ctx.fillStyle = isPeak ? peakColor : accent;
+      const y = yAt(flux);
+      const isPeak = t.j_upper === peakJ;
+      ctx.fillStyle = isPeak ? peakColor : flux < 0 ? absorptionColor : accent;
       ctx.beginPath();
       ctx.arc(x, y, isPeak ? 5.5 : 3.8, 0, Math.PI * 2);
       ctx.fill();
@@ -869,14 +983,16 @@ export class RadexToolkitModal {
     });
 
     // Titles
+    const modeSuffix = scale.hasNegative
+      ? scale.hasPositive
+        ? ' (Signed: Emission / Absorption)'
+        : ' (Absorption)'
+      : '';
+    const titleText = `${res.summary.molecule} SLED Surface Flux${modeSuffix}`;
     ctx.fillStyle = text;
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.textAlign = 'left';
-    ctx.fillText(
-      `${res.summary.molecule} Spectral Line Energy Distribution (SLED) - Surface Flux`,
-      padL,
-      18,
-    );
+    ctx.fillText(titleText, padL, 18);
 
     ctx.fillStyle = muted;
     ctx.font = `11px ${UI_SANS}`;
