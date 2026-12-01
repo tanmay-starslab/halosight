@@ -1663,9 +1663,7 @@ mod tests {
         base.ne_cm3 = base.nh_cm3.iter().map(|&nh| nh * 1.05).collect();
 
         let mut with_nan_z = base.clone();
-        for z in &mut with_nan_z.metallicity_zsun {
-            *z = f32::NAN;
-        }
+        with_nan_z.metallicity_zsun.fill(f32::NAN);
 
         let cfg = ProjectionConfig {
             maps: vec![
@@ -1693,15 +1691,17 @@ mod tests {
             ProjectionMapKind::FaradayRm,
             ProjectionMapKind::HiColumn,
         ] {
-            let m0 = b_base.maps.iter().find(|m| m.kind == kind).unwrap();
-            let m1 = b_nan_z.maps.iter().find(|m| m.kind == kind).unwrap();
+            let key = kind.id();
+            let m0 = b_base.maps.iter().find(|m| m.kind == key).unwrap();
+            let m1 = b_nan_z.maps.iter().find(|m| m.kind == key).unwrap();
             assert_eq!(m0.values, m1.values, "map {kind:?} should be preserved when only metallicity is NaN");
         }
         // X-ray soft SB skips NaN-metallicity cells cleanly (finite, zero)
+        let xray_key = ProjectionMapKind::XraySoftSb.id();
         let xray_nan = b_nan_z
             .maps
             .iter()
-            .find(|m| m.kind == ProjectionMapKind::XraySoftSb)
+            .find(|m| m.kind == xray_key)
             .unwrap();
         assert!(xray_nan.values.iter().all(|v| v.is_finite() && *v == 0.0));
     }
