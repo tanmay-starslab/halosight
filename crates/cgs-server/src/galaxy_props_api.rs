@@ -519,6 +519,7 @@ mod tests {
             index: cgs_core::SpatialIndex::build(&snap),
             snapshot: snap,
             source: "test:zero-copy".to_string(),
+            version: 0,
         });
         let loaded_arc_ptr = Arc::as_ptr(&loaded);
         *state.loaded.write().unwrap() = Some(loaded);
