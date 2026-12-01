@@ -1321,8 +1321,8 @@ export class RadioObservatoryModal {
 
     const w50Color = cvd ? '#e69f00' : isLight ? '#b06a00' : '#f4c152';
     const w20Color = cvd ? '#d55e00' : isLight ? '#b83c24' : '#f28268';
-    drawCaliper(d.w50_v_left_kms, d.w50_v_right_kms, 0.5, `W_50 ${d.w50_kms.toFixed(0)} km s^-1`, w50Color);
-    drawCaliper(d.w20_v_left_kms, d.w20_v_right_kms, 0.2, `W_20 ${d.w20_kms.toFixed(0)} km s^-1`, w20Color);
+    drawCaliper(d.w50_v_left_kms, d.w50_v_right_kms, 0.5, `W₅₀ ${d.w50_kms.toFixed(0)} km s⁻¹`, w50Color);
+    drawCaliper(d.w20_v_left_kms, d.w20_v_right_kms, 0.2, `W₂₀ ${d.w20_kms.toFixed(0)} km s⁻¹`, w20Color);
 
     // Axes & labels
     const axisStroke = isLight ? 'rgba(17, 19, 24, 0.28)' : 'rgba(255, 255, 255, 0.22)';

@@ -30,6 +30,15 @@ FORBIDDEN_DOTS = ("\u00b7", "\u2022")
 UI_SOURCE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".css", ".html")
 RAW_LATEX_RE = re.compile(r"\$[^$\n]+\$")
 JS_TEMPLATE_EXPR_RE = re.compile(r"\$\{[^}]*\}")
+RAW_MATH_UI_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:log_10|M_sun|cm\^-2|cm\^-3|Mpc\^-3|km\s+s\^-1|erg\s+s\^-1|(?<!\w)s\^-1|yr\^-1)(?![A-Za-z0-9_])"
+)
+MATH_HELPER_RE = re.compile(
+    r"\b(?:formatMathHtml|drawMathText|formatInlineLatexHtml|measureMathText|formatCatalogMassHtml|drawLogAxes|drawPanelFrame|drawLegend)\s*\("
+)
+LATEX_EXPORT_RE = re.compile(
+    r"\\(?:colhead|caption|tablecomments|begin\{|end\{|toprule|midrule|bottomrule|hline|tablehead)"
+)
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)")
 HTML_LINK_RE = re.compile(r"""(?:src|href)=["']([^"']+)["']""")
 
@@ -89,6 +98,61 @@ def check_no_raw_latex_in_filltext(root: Path) -> Tuple[int, List[str]]:
                     f"{rel}:{lineno}: raw LaTeX '{match.group(0)}' inside fillText(): {snippet}"
                 )
     return len(files), violations
+
+
+def check_no_raw_math_in_ui_strings(root: Path) -> Tuple[int, List[str]]:
+    """Catch raw log_10, M_sun, cm^-2, cm^-3, s^-1, Mpc^-3, yr^-1 in user-visible UI strings.
+
+    Allows:
+    - Input strings passed directly to HaloSight's math formatters (formatMathHtml, drawMathText,
+      formatInlineLatexHtml, measureMathText, formatCatalogMassHtml, drawLogAxes).
+    - AskChatDrawer.ts knowledge-base text (rendered through formatInlineLatexHtml).
+    - LaTeX table export lines and Python code snippet strings.
+    - Pure comments and unit test files under __tests__/.
+    """
+    ui_src = root / "ui" / "src"
+    if not ui_src.is_dir():
+        return 0, ["ui/src not found"]
+
+    targets: List[Path] = []
+    for dirpath, _, filenames in os.walk(ui_src):
+        if "__tests__" in dirpath:
+            continue
+        for fname in sorted(filenames):
+            if fname.endswith((".ts", ".tsx", ".html")) and fname not in (
+                "mathFormat.ts",
+                "AskChatDrawer.ts",
+            ):
+                targets.append(Path(dirpath) / fname)
+
+    violations: List[str] = []
+    for path in targets:
+        rel = path.relative_to(root).as_posix()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith(("//", "*", "/*")):
+                continue
+            if "pythonSnippet" in line or "pythonCode" in line:
+                continue
+            if LATEX_EXPORT_RE.search(line):
+                continue
+            code_part = re.sub(r"(?<!:)//.*$", "", line)
+            match = RAW_MATH_UI_RE.search(code_part)
+            if not match:
+                continue
+            # Allow when inside a math helper call (same line or up to 12 lines above for multi-line drawLogAxes/drawMathText)
+            ctx_window = "\n".join(lines[max(0, idx - 12) : idx + 1])
+            if MATH_HELPER_RE.search(ctx_window) and "fillText(" not in line and ".textContent" not in line and "data-tip" not in line:
+                continue
+            # Also allow xTitle variable immediately passed to drawMathText on next 3 lines
+            fwd_window = "\n".join(lines[idx : min(len(lines), idx + 4)])
+            if "drawMathText(" in fwd_window and "fillText(" not in line and ".textContent" not in line and "data-tip" not in line:
+                continue
+            violations.append(
+                f"{rel}:{idx + 1}: raw math token '{match.group(0)}' in UI string: {stripped[:110]}"
+            )
+    return len(targets), violations
 
 
 def check_modal_registration_parity(root: Path) -> Tuple[int, List[str]]:
@@ -239,6 +303,7 @@ def main() -> int:
     checks = [
         ("No middle dots / bullets (U+00B7, U+2022)", check_no_middle_dots),
         ("No raw LaTeX $...$ in canvas fillText()", check_no_raw_latex_in_filltext),
+        ("No raw math tokens (log_10, M_sun, cm^-2, cm^-3, s^-1) in UI strings", check_no_raw_math_in_ui_strings),
         ("ModalManager registration parity in ui/src/main.ts", check_modal_registration_parity),
         ("Valid local relative links in README.md", check_readme_relative_links),
         ("No tracked files under ui/node_modules", check_git_node_modules_untracked),
@@ -258,7 +323,7 @@ def main() -> int:
         print(f"\nAUDIT FAILED with {len(all_violations)} violation(s).")
         return 1
 
-    print("\nALL 5 UI & README INVARIANTS PASSED.")
+    print(f"\nALL {len(checks)} UI & README INVARIANTS PASSED.")
     return 0
 
 

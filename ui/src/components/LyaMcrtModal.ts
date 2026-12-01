@@ -716,7 +716,7 @@ export class LyaMcrtModal {
               <span class="lya-slider-hint">10<sup>3</sup> K (cold) to 10<sup>5</sup> K (warm CGM)</span>
             </div>
 
-            <div class="lya-slider-group" data-tip-title="Dust Optical Depth" data-tip="Dust absorption + Henyey-Greenstein scattering (albedo A = 0.32). tau_dust = 0 enforces f_esc = 1.0.">
+            <div class="lya-slider-group" data-tip-title="Dust Optical Depth" data-tip="Dust absorption + Henyey-Greenstein scattering (albedo A = 0.32). τ_dust = 0 enforces f(esc) = 1.0.">
               <div class="lya-slider-top">
                 <span>Dust Optical Depth &tau;<sub>dust</sub></span>
                 <span class="lya-slider-val" data-val="tau_dust">0.25</span>
@@ -725,7 +725,7 @@ export class LyaMcrtModal {
               <span class="lya-slider-hint">0.00 (dust-free) to 2.00 (dusty)</span>
             </div>
 
-            <div class="lya-slider-group" data-tip-title="Clumpy Covering Factor" data-tip="Gronke+16 multiphase clumping factor f_c; f_c < 1 opens optically thin interclump LyC channels.">
+            <div class="lya-slider-group" data-tip-title="Clumpy Covering Factor" data-tip="Gronke+16 multiphase clumping factor fc; fc < 1 opens optically thin interclump LyC channels.">
               <div class="lya-slider-top">
                 <span>Covering Factor <i>f</i><sub>c</sub></span>
                 <span class="lya-slider-val" data-val="clump_covering_factor">1.00</span>
@@ -1389,8 +1389,12 @@ export class LyaMcrtModal {
     ctx.save();
     ctx.translate(16, pad.t + ph * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
-    ctx.fillText('LyC Escape Fraction f_esc(LyC)', 0, 0);
+    drawMathText(ctx, 'LyC Escape Fraction f_{esc}(LyC)', 0, 0, {
+      align: 'center',
+      color: pal.text,
+      size: 11.5,
+      weight: 600,
+    });
     ctx.restore();
   }
 
@@ -1508,9 +1512,14 @@ export class LyaMcrtModal {
     for (let rk = 0; rk <= rMax; rk += 10) {
       ctx.fillText(String(rk), toX(rk), pad.t + ph + 16);
     }
-    ctx.textAlign = 'right';
     for (let lsb = -20; lsb <= -16; lsb += 1) {
-      ctx.fillText(`10^${lsb}`, pad.l - 7, toY(lsb) + 4);
+      drawMathText(ctx, `10^{${lsb}}`, pad.l - 7, toY(lsb) + 4, {
+        align: 'right',
+        color: pal.muted,
+        size: 11,
+        weight: 500,
+        family: UI_MONO,
+      });
     }
 
     // Legend (top-right)
@@ -1540,7 +1549,12 @@ export class LyaMcrtModal {
     ctx.save();
     ctx.translate(15, pad.t + ph * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillText('SB_Lya [erg s^-1 cm^-2 arcsec^-2]', 0, 0);
+    drawMathText(ctx, 'SB_{Lyα} [erg s^{-1} cm^{-2} arcsec^{-2}]', 0, 0, {
+      align: 'center',
+      color: pal.text,
+      size: 11.5,
+      weight: 600,
+    });
     ctx.restore();
   }
 
@@ -1585,10 +1599,12 @@ export class LyaMcrtModal {
     ctx.fillText(`${(maxFrac * 100).toFixed(0)}%`, pad.l - 5, pad.t + 10);
     ctx.fillText('0%', pad.l - 5, pad.t + ph);
 
-    ctx.fillStyle = pal.text;
-    ctx.font = `600 11px ${UI_SANS}`;
-    ctx.textAlign = 'center';
-    ctx.fillText('log10(1 + N_scat)', pad.l + pw * 0.5, h - 6);
+    drawMathText(ctx, 'log_{10}(1 + N_{scat})', pad.l + pw * 0.5, h - 6, {
+      align: 'center',
+      color: pal.text,
+      size: 11,
+      weight: 600,
+    });
   }
 
   private drawTrajectoriesCanvas(canvas: HTMLCanvasElement, r: LyaMcrtResult): void {

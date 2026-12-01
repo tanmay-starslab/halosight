@@ -923,12 +923,12 @@ export class ShocksCavitiesModal {
             <button type="button" class="sc-seg-btn ${this.rpsPreset === 'demo_jellyfish' ? 'active' : ''}" data-rps-preset="demo_jellyfish">Demo Jellyfish</button>
           </div>
           <label class="sc-slider-group">
-            <span>n_env</span>
+            <span><i>n</i><sub>env</sub></span>
             <input type="range" min="-5.0" max="-1.5" step="0.05" value="${logN.toFixed(2)}" data-rps-nenv />
-            <span class="sc-mono-val" data-slot="rps-nenv-val">${fmtSci(nVal, 2)} cm^-3</span>
+            <span class="sc-mono-val" data-slot="rps-nenv-val">${fmtSci(nVal, 2)} cm<sup>−3</sup></span>
           </label>
           <label class="sc-slider-group">
-            <span>v_rel</span>
+            <span><i>v</i><sub>rel</sub></span>
             <input type="range" min="100" max="2500" step="25" value="${Math.round(vRel)}" data-rps-vrel />
             <span class="sc-mono-val" data-slot="rps-vrel-val">${Math.round(vRel)} km/s</span>
           </label>
@@ -952,7 +952,7 @@ export class ShocksCavitiesModal {
       nSlider?.addEventListener('input', () => {
         const lv = parseFloat(nSlider.value);
         this.rpsLogNEnv = lv;
-        if (nValEl) nValEl.textContent = `${fmtSci(Math.pow(10, lv), 2)} cm^-3`;
+        if (nValEl) nValEl.textContent = `${fmtSci(Math.pow(10, lv), 2)} cm⁻³`;
         this.scheduleRpsFetch();
       });
       const vSlider = this.subbarEl.querySelector<HTMLInputElement>('[data-rps-vrel]');

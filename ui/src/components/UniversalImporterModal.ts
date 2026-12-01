@@ -197,10 +197,10 @@ const MAPPING_FIELDS: readonly MappingFieldSpec[] = [
   { key: 'x', label: 'Position X', required: true, hint: 'x_kpc' },
   { key: 'y', label: 'Position Y', required: true, hint: 'y_kpc' },
   { key: 'z', label: 'Position Z', required: true, hint: 'z_kpc' },
-  { key: 'density', label: 'Density (rho / n_H)', required: false, hint: 'cm^-3' },
+  { key: 'density', label: 'Density (ρ / nₕ)', required: false, hint: 'cm⁻³' },
   { key: 'temperature', label: 'Temp / Int. Energy (T / u)', required: false, hint: 'K' },
   { key: 'mass', label: 'Cell / Particle Mass', required: false, hint: 'Msun' },
-  { key: 'metallicity', label: 'Metallicity (Z)', required: false, hint: 'Z_sun' },
+  { key: 'metallicity', label: 'Metallicity (Z)', required: false, hint: 'Z☉' },
   { key: 'hsml', label: 'Smoothing / Cell Size', required: false, hint: 'kpc' },
   { key: 'vx', label: 'Velocity Vx', required: false, hint: 'km/s' },
   { key: 'vy', label: 'Velocity Vy', required: false, hint: 'km/s' },
@@ -276,7 +276,7 @@ const FALLBACK_DEMOS: DemoFixtureInfo[] = [
     title: 'Astropy ECSV Catalog',
     code: 'ECSV',
     format_id: 'astropy_ecsv',
-    subtitle: '# %ECSV 1.0 YAML units (kpc, cm^-3, K, uG)',
+    subtitle: '# %ECSV 1.0 YAML units (kpc, cm⁻³, K, μG)',
     filename: 'cgm_multiphase_clouds.ecsv',
     scale: 'CGM',
     redshift: 0.15,
@@ -442,9 +442,9 @@ export class UniversalImporterModal {
                   <option value="gadget4">Gadget-4 / AREPO (ckpc/h, 1e10 Msun/h, km/s, u)</option>
                   <option value="ramses">RAMSES Code Units (unit_l, unit_d, unit_t)</option>
                   <option value="enzo">Enzo Code Units (LengthUnits, DensityUnits, TimeUnits)</option>
-                  <option value="tipsy">Tipsy / ChaNGa (kpc, Msun, km/s, g/cm^3, K)</option>
-                  <option value="astro_kpc_msun_kms">Astro (kpc, Msun, km/s, cm^-3, K)</option>
-                  <option value="cgs">CGS (cm, g, cm/s, g/cm^3, K)</option>
+                  <option value="tipsy">Tipsy / ChaNGa (kpc, M☉, km s⁻¹, g cm⁻³, K)</option>
+                  <option value="astro_kpc_msun_kms">Astro (kpc, M☉, km s⁻¹, cm⁻³, K)</option>
+                  <option value="cgs">CGS (cm, g, cm s⁻¹, g cm⁻³, K)</option>
                 </select>
               </label>
 
@@ -462,10 +462,10 @@ export class UniversalImporterModal {
               <label class="uimp-field">
                 <span>Density Unit</span>
                 <select class="uimp-select" data-slot="density-unit">
-                  <option value="nh_cm3">n_H [cm^-3]</option>
-                  <option value="g_per_cm3">rho [g/cm^3]</option>
-                  <option value="msun_per_kpc3">Msun / kpc^3</option>
-                  <option value="msun1e10_per_kpc3">1e10 Msun / kpc^3</option>
+                  <option value="nh_cm3">nₕ [cm⁻³]</option>
+                  <option value="g_per_cm3">ρ [g cm⁻³]</option>
+                  <option value="msun_per_kpc3">M☉ kpc⁻³</option>
+                  <option value="msun1e10_per_kpc3">10¹⁰ M☉ kpc⁻³</option>
                   <option value="code_unit">Code Unit (U_rho)</option>
                 </select>
               </label>
@@ -484,9 +484,9 @@ export class UniversalImporterModal {
               <label class="uimp-field">
                 <span>Metallicity</span>
                 <select class="uimp-select" data-slot="met-unit">
-                  <option value="z_solar">Z / Z_sun</option>
+                  <option value="z_solar">Z / Z☉</option>
                   <option value="mass_fraction">Mass Fraction</option>
-                  <option value="log_z_solar">log10(Z / Z_sun)</option>
+                  <option value="log_z_solar">log₁₀(Z / Z☉)</option>
                 </select>
               </label>
 
@@ -502,7 +502,7 @@ export class UniversalImporterModal {
 
               <div class="uimp-checks-row">
                 <label class="uimp-check"><input type="checkbox" data-slot="comoving-a" /><span>Comoving a scaling</span></label>
-                <label class="uimp-check"><input type="checkbox" data-slot="little-h" /><span>Little-h (h^-1) scaling</span></label>
+                <label class="uimp-check"><input type="checkbox" data-slot="little-h" /><span>Little-h (h<sup>−1</sup>) scaling</span></label>
               </div>
             </div>
 
@@ -914,14 +914,14 @@ export class UniversalImporterModal {
         <span class="uimp-kpi-sub">${escapeHtml(dmStarNote)}</span>
       </div>
       <div class="uimp-kpi">
-        <span class="uimp-kpi-label">Box / R_vir</span>
+        <span class="uimp-kpi-label">Box / <i>R</i><sub>vir</sub></span>
         <strong class="uimp-kpi-val mono">${d.box_size_kpc.toFixed(1)} kpc</strong>
-        <span class="uimp-kpi-sub">R_vir ${d.rvir_kpc.toFixed(1)} kpc | ${escapeHtml(d.inferred_scale)}</span>
+        <span class="uimp-kpi-sub"><i>R</i><sub>vir</sub> ${d.rvir_kpc.toFixed(1)} kpc | ${escapeHtml(d.inferred_scale)}</span>
       </div>
       <div class="uimp-kpi">
         <span class="uimp-kpi-label">Total Gas Mass</span>
         <strong class="uimp-kpi-val mono">${escapeHtml(formatMassMsun(d.total_gas_mass_msun))}</strong>
-        <span class="uimp-kpi-sub">med log n_H ${d.log_nh_hist.p50.toFixed(2)}</span>
+        <span class="uimp-kpi-sub">med log <i>n</i><sub>H</sub> ${d.log_nh_hist.p50.toFixed(2)}</span>
       </div>
       <div class="uimp-kpi">
         <span class="uimp-kpi-label">Redshift / Temp</span>
@@ -999,7 +999,7 @@ export class UniversalImporterModal {
       axisColor,
       textPrimary,
       textMuted,
-      'log10 n_H [cm^-3]',
+      'log₁₀ nₕ [cm⁻³]',
     );
 
     this.drawSingleHist(

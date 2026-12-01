@@ -3793,7 +3793,7 @@ export class SpectraPane {
               tabindex="-1"
               data-view="analysis"
               data-tip-title="CGM / ICM Statistical Analysis"
-              data-tip="Radial N_ion(b), T–n_H phase diagram, covering fractions, LOS profiles, and azimuthal bimodality."
+              data-tip="Radial N(ion)(b), T–nₕ phase diagram, covering fractions, LOS profiles, and azimuthal bimodality."
               data-tip-physics="CLOUDY c17.03 / FG20 approx.  |  Wilson 68% CI  |  Obs Crossmatch"
             >Analysis</button>
           </div>
@@ -4059,7 +4059,7 @@ export class SpectraPane {
                 data-spectra-view="stack"
                 data-tip-title="Aligned Velocity Stack &amp; Caliper"
                 data-tip="Stack ions by ionization energy on a shared velocity axis. Drag to measure windowed EW &amp; ion ratios."
-                data-tip-physics="Ordered low → high IP  |  Interactive [v_min, v_max] caliper"
+                data-tip-physics="Ordered low → high IP  |  Interactive [v(min), v(max)] caliper"
                 data-tip-shortcut="V"
               >Stack</button>
             </div>
@@ -4435,7 +4435,7 @@ export class SpectraPane {
         data-multimessenger-strip
         data-tip-title="Multi-Messenger LOS Integrals (FRB &amp; SZ)"
         data-tip="Line-of-sight Dispersion Measure, Faraday Rotation Measure, thermal SZ Compton-y, and kinetic SZ ΔT."
-        data-tip-physics="DM = ∫ n_e dl  |  RM ∝ ∫ n_e B_∥ dl  |  y = (σ_T / m_e c²) ∫ P_e dl"
+        data-tip-physics="DM = ∫ nₑ dl  |  RM ∝ ∫ nₑ B∥ dl  |  y = (σT / mₑ c²) ∫ Pₑ dl"
         data-tip-placement="top"
         role="region"
         aria-label="Multi-Messenger LOS Integrals (FRB DM, Faraday RM, tSZ, kSZ)"
@@ -4466,7 +4466,7 @@ export class SpectraPane {
           data-action="open-explainer"
           data-tip-title="How Was This Spectrum Made?"
           data-tip="Interactive 5-case radiative-transfer walkthrough covering ISM, CGM, ICM, IGM, and SALSA Voronoi sightlines."
-          data-tip-physics="Voronoi Ray → CLOUDY f_ion → Voigt τ(v) → LSF Convolution"
+          data-tip-physics="Voronoi Ray → CLOUDY f(ion) → Voigt τ(v) → LSF Convolution"
           data-tip-placement="top"
           aria-label="How Was This Spectrum Made?"
         >
@@ -7534,7 +7534,7 @@ export class SpectraPane {
       const name = spacedIonName(a.ion);
       const tip =
         `s ${a.sStartKpc.toFixed(1)} to ${a.sEndKpc.toFixed(1)} kpc, \u03c3_v ${a.sigmaVKms.toFixed(1)} km/s, ` +
-        `log T ${a.logT.toFixed(2)}, log n_H ${a.logNH.toFixed(2)}, log Z ${a.logZ.toFixed(2)}`;
+        `log T ${a.logT.toFixed(2)}, log nₕ ${a.logNH.toFixed(2)}, log Z ${a.logZ.toFixed(2)}`;
       const label = `${name} absorber, log N ${a.logN.toFixed(1)}, v ${v} km/s; ${tip}`;
       return (
         `<button type="button" class="spectra-abs-chip" data-abs-idx="${i}" title="${escapeHtml(tip)}" aria-label="${escapeHtml(label)}">` +
@@ -7590,10 +7590,10 @@ export class SpectraPane {
       `</div>`;
     this.multiMessengerStripEl.title =
       `Exact SALSA Voronoi sightline integrals (L = ${mm.path_length_kpc.toFixed(1)} kpc)\n` +
-      `FRB DM = ∫ n_e / (1+z) dl = ${mm.dm_pc_cm3.toPrecision(5)} pc cm^-3\n` +
-      `Faraday RM = 0.8119 ∫ n_e (B_par / (1+z)^2) dl = ${mm.has_bfield ? `${mm.rm_rad_m2.toPrecision(5)} rad m^-2` : 'unavailable (no B-field in snapshot)'}\n` +
-      `tSZ Compton-y = (sigma_T / m_e c^2) ∫ n_e k_B T dl = ${mm.compton_y.toExponential(3)}\n` +
-      `kSZ Delta T = -(sigma_T / c) T_CMB ∫ n_e v_los dl = ${mm.ksz_dt_uk.toPrecision(4)} uK (b_kSZ = ${mm.ksz_b.toExponential(3)})`;
+      `FRB DM = ∫ nₑ / (1+z) dl = ${mm.dm_pc_cm3.toPrecision(5)} pc cm⁻³\n` +
+      `Faraday RM = 0.8119 ∫ nₑ (B∥ / (1+z)²) dl = ${mm.has_bfield ? `${mm.rm_rad_m2.toPrecision(5)} rad m⁻²` : 'unavailable (no B-field in snapshot)'}\n` +
+      `tSZ Compton-y = (σT / mₑ c²) ∫ nₑ kB T dl = ${mm.compton_y.toExponential(3)}\n` +
+      `kSZ ΔT = −(σT / c) T(CMB) ∫ nₑ vₗₒₛ dl = ${mm.ksz_dt_uk.toPrecision(4)} μK (b(kSZ) = ${mm.ksz_b.toExponential(3)})`;
     this.multiMessengerStripEl.hidden = false;
   }
 
@@ -8354,7 +8354,7 @@ export class SpectraPane {
 
       const rightFontSize = pw >= 165 ? 11.5 : 11;
       ctx.font = `500 ${rightFontSize}px ${UI_FONT}`;
-      const fullLogN = `log_10 N ${spec.logNTotal.toFixed(1)}`;
+      const fullLogN = `log₁₀ N ${spec.logNTotal.toFixed(1)}`;
       const shortLogN = `N ${spec.logNTotal.toFixed(1)}`;
       const useFullLogN = pw >= 148;
       const rightLabel = useFullLogN ? fullLogN : shortLogN;
@@ -8475,7 +8475,7 @@ export class SpectraPane {
       ctx.fillText(hintTxt, plotX + plotW * 0.5, headerMidY);
     }
     ctx.font = `600 10.5px ${UI_SANS}`;
-    const rightHdrText = caliperActive ? 'W_r  log_10 N_{AOD}' : 'log_10 N [cm^-2]';
+    const rightHdrText = caliperActive ? 'W_{r}  log₁₀ N_{AOD}' : 'log₁₀ N [cm⁻²]';
     const rightHdrWidth = Math.ceil(measureMathText(ctx, rightHdrText).width);
     ctx.fillStyle = caliperActive ? pal.accentText : pal.textMuted;
     drawMathText(ctx, rightHdrText, w - layout.padRight - 2, headerMidY, { align: 'right', baseline: 'middle' });
