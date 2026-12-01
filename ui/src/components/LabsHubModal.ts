@@ -65,6 +65,7 @@ export type LabHubActionKey =
   | 'onOpenPpxfToolkit'
   | 'onOpenProspectorToolkit'
   | 'onOpenCigaleToolkit'
+  | 'onOpenLenstronomyToolkit'
   | 'onOpenSedFitter'
   | 'onOpenTimeSeries'
   | 'onOpenScaleLadder'
@@ -412,6 +413,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'jwst-prism',
     keywords: ['cigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio', 'pcigale'],
+  },
+  {
+    id: 'lenstronomy-toolkit',
+    actionKey: 'onOpenLenstronomyToolkit',
+    title: 'lenstronomy Strong Lensing',
+    description: 'SIE + external shear + NFW subhalo strong lensing maps, caustics, and H0 time-delay cosmography.',
+    category: 'cosmology-exoplanets',
+    icon: 'morph-web',
+    keywords: ['lenstronomy', 'strong lensing', 'einstein ring', 'quad quasar', 'caustics', 'fermat', 'h0'],
   },
   {
     id: 'sed-fitter',

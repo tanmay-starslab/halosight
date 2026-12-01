@@ -961,6 +961,7 @@ function bootstrap(): void {
   let openPpxfToolkit = (_opts?: { fullWindow?: boolean; preset?: string }): void => {};
   let openProspectorToolkit = (_opts?: { popout?: boolean; preset?: string | null }): void => {};
   let openCigaleToolkit = (): void => {};
+  let openLenstronomyToolkit = (_opts?: { presetId?: string | null }): void => {};
   let openSedFitter = (): void => {};
   let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
@@ -1457,6 +1458,12 @@ function bootstrap(): void {
     'cigaleToolkit',
     () => import('./components/CigaleToolkitModal'),
     (m) => new m.CigaleToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const lenstronomyToolkitModal = createLazyModal(
+    'lenstronomyToolkit',
+    () => import('./components/LenstronomyToolkitModal'),
+    (m) => new m.LenstronomyToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const sedFitterModal = createLazyModal(
@@ -2497,6 +2504,10 @@ function bootstrap(): void {
       case 'cigale-toolkit':
       case 'pcigale':
         openCigaleToolkit();
+        return true;
+      case 'lenstronomy':
+      case 'lenstronomy-toolkit':
+        openLenstronomyToolkit({ presetId: presetId ?? undefined });
         return true;
       case 'neutron-star':
       case 'tov':
@@ -3623,6 +3634,10 @@ function bootstrap(): void {
     void cigaleToolkitModal.open();
   };
 
+  openLenstronomyToolkit = (opts?: { presetId?: string | null }) => {
+    void lenstronomyToolkitModal.open(opts);
+  };
+
   openSedFitter = () => {
     void sedFitterModal.open();
   };
@@ -4602,6 +4617,7 @@ function bootstrap(): void {
     onOpenPpxfToolkit: () => openPpxfToolkit(),
     onOpenProspectorToolkit: () => openProspectorToolkit(),
     onOpenCigaleToolkit: () => openCigaleToolkit(),
+    onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
     onOpenSedFitter: () => openSedFitter(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenScaleLadder: () => openScaleLadder(),

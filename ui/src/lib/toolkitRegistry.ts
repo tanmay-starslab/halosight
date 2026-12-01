@@ -33,7 +33,8 @@ export type FlagshipToolkitId =
   | 'vpfit'
   | 'ppxf'
   | 'pyneb'
-  | 'cigale';
+  | 'cigale'
+  | 'lenstronomy';
 
 export type ToolkitId = FlagshipToolkitId | (string & {});
 
@@ -262,6 +263,30 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     deepLinkLabId: 'cigale-toolkit',
     keywords: ['cigale', 'pcigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio'],
   },
+  {
+    id: 'lenstronomy',
+    name: 'lenstronomy',
+    domain: 'cosmology',
+    domainLabel: 'Strong Gravitational Lensing',
+    summary: 'SIE + external shear + NFW subhalo strong lensing maps, critical curves, caustics, and Fermat time-delay H0 cosmography.',
+    citation: 'Birrer & Amara (2018), Phys. Dark Univ., 22, 189; Birrer et al. (2021), JOSS, 6(62), 3283',
+    bibtex: `@article{Birrer2018Lenstronomy,
+  author  = {Birrer, S. and Amara, A.},
+  title   = {lenstronomy: Multi-purpose gravitational lens modelling software package},
+  journal = {Physics of the Dark Universe},
+  year    = {2018},
+  volume  = {22},
+  pages   = {189-201},
+  doi     = {10.1016/j.dark.2018.11.002}
+}`,
+    nativeEngineLabel: 'Instant Rust SIE + Shear + NFW Lensing',
+    externalCodeName: 'lenstronomy (Python)',
+    installCmd: 'pip install lenstronomy',
+    canonicalDeckFilename: 'run_lenstronomy.py',
+    supportsPopout: true,
+    deepLinkLabId: 'lenstronomy-toolkit',
+    keywords: ['lenstronomy', 'strong lensing', 'einstein ring', 'quad quasar', 'sie', 'nfw', 'caustics', 'time delay', 'h0'],
+  },
 ] as const;
 
 const registryMap = new Map<string, ExternalToolkitSpec>();
@@ -282,6 +307,8 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   pyneb_toolkit: 'pyneb',
   'cigale-toolkit': 'cigale',
   pcigale: 'cigale',
+  'lenstronomy-toolkit': 'lenstronomy',
+  lenstronomy_toolkit: 'lenstronomy',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
@@ -523,6 +550,18 @@ export function generateCanonicalDeckPreview(
         `    normalise = False`,
         `  [[redshifting]]`,
         `    redshift = ${z.toFixed(4)}`,
+      ].join('\n');
+
+    case 'lenstronomy':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `# Target: ${target} | Scale: ${scale} | z_lens=${z.toFixed(4)}`,
+        `from lenstronomy.LensModel.lens_model import LensModel`,
+        `from lenstronomy.LensModel.Solver.lens_equation_solver import LensEquationSolver`,
+        `lens_model = LensModel(['SIE', 'SHEAR'])`,
+        `kwargs_lens = [{'theta_E': 1.63, 'e1': 0.054, 'e2': -0.111, 'center_x': 0.0, 'center_y': 0.0}, {'gamma1': 0.060, 'gamma2': 0.066}]`,
+        `solver = LensEquationSolver(lens_model)`,
+        `x_img, y_img = solver.image_position_from_source(0.14, -0.06, kwargs_lens)`,
       ].join('\n');
 
     default:
