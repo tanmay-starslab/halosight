@@ -10,8 +10,9 @@
 //! - `GET /api/ai/skills`, `POST /api/ai/skills` — built-in astrophysics starter skills plus
 //!   path-traversal-safe user Markdown skills loaded from `~/.config/cosmic-gas-studio/skills/*.md`
 //!   via `tokio::task::spawn_blocking`.
-//! - `GET /api/ai/automations`, `POST /api/ai/automations` — declarative trigger rules
-//!   (`on_snapshot_load`, `on_cutout_fetch`, `manual_pipeline`) chaining skills and tools.
+//! - `GET /api/ai/automations`, `POST /api/ai/automations`, `POST /api/ai/automations/{id}/run` —
+//!   declarative trigger rules (`on_snapshot_load`, `on_cutout_fetch`, `manual_pipeline`) chaining
+//!   skills and tools, plus policy-gated live execution with bounded run history.
 //! - `POST /api/ai/proxy` — strict SSRF-validated BYO-LLM relay (Anthropic, OpenAI, Gemini,
 //!   local Ollama / OpenAI-compatible) with an 8 MiB response cap, timeout, no redirects,
 //!   and ZERO logging or persistence of API keys.
@@ -41,6 +42,7 @@ use crate::AppState;
 pub const MAX_TASKS: usize = 500;
 pub const MAX_ARTIFACTS: usize = 500;
 pub const MAX_AUTOMATIONS: usize = 200;
+pub const MAX_AUTOMATION_RUN_HISTORY: usize = 20;
 pub const MAX_ARTIFACT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SKILL_BYTES: usize = 256 * 1024;
 pub const MAX_PROXY_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -724,6 +726,41 @@ pub struct AutomationStep {
     pub args: Value,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationRunStatus {
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutomationStepOutcome {
+    pub tool: String,
+    pub ok: bool,
+    pub status_code: u16,
+    pub latency_ms: u64,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
+    pub result: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutomationRunRecord {
+    pub run_id: String,
+    pub task_id: String,
+    pub status: AutomationRunStatus,
+    pub policy: ToolExecutionPolicy,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_name: Option<String>,
+    pub latency_ms: u64,
+    pub steps_executed: usize,
+    pub ran_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiAutomation {
     pub id: String,
@@ -734,6 +771,98 @@ pub struct AiAutomation {
     pub description: String,
     pub steps: Vec<AutomationStep>,
     pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_status: Option<AutomationRunStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_artifact_id: Option<String>,
+    #[serde(default)]
+    pub run_history: Vec<AutomationRunRecord>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ToolAllowlistInput {
+    List(Vec<String>),
+    Map(HashMap<String, bool>),
+}
+
+impl ToolAllowlistInput {
+    pub fn is_allowed(&self, tool: &str) -> bool {
+        let needle = tool.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        match self {
+            Self::List(list) => list
+                .iter()
+                .any(|entry| entry.trim().eq_ignore_ascii_case(needle)),
+            Self::Map(map) => {
+                if let Some((_, allowed)) = map
+                    .iter()
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case(needle))
+                {
+                    return *allowed;
+                }
+                let parent_key = match needle.to_ascii_lowercase().as_str() {
+                    "tng_spectra_catalog" => Some("tng_spectra"),
+                    "survey_catalog" | "obs_crossmatch" => Some("survey"),
+                    "export_citations" | "save_artifact" => Some("export"),
+                    "list_artifacts" => Some("raycast"),
+                    _ => None,
+                };
+                if let Some(parent) = parent_key {
+                    if let Some((_, allowed)) = map
+                        .iter()
+                        .find(|(k, _)| k.trim().eq_ignore_ascii_case(parent))
+                    {
+                        return *allowed;
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunAutomationRequest {
+    #[serde(default, alias = "policy")]
+    pub tool_policy: ToolExecutionPolicy,
+    #[serde(default, alias = "aiToolAllowlist", alias = "ai_tool_allowlist")]
+    pub allowed_tools: Option<ToolAllowlistInput>,
+    #[serde(default)]
+    pub confirmed: bool,
+    #[serde(default = "default_true")]
+    pub register_artifact: bool,
+    #[serde(default)]
+    pub artifact_name: Option<String>,
+}
+
+impl Default for RunAutomationRequest {
+    fn default() -> Self {
+        Self {
+            tool_policy: ToolExecutionPolicy::AutoReadonly,
+            allowed_tools: None,
+            confirmed: false,
+            register_artifact: true,
+            artifact_name: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RunAutomationResponse {
+    pub ok: bool,
+    pub automation: AiAutomation,
+    pub run: AutomationRunRecord,
+    pub task: AiTask,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<AiArtifact>,
+    pub steps: Vec<AutomationStepOutcome>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -778,6 +907,11 @@ fn starter_automations() -> Vec<AiAutomation> {
                 },
             ],
             updated_at_ms: ts,
+            last_run_at: None,
+            last_run_status: None,
+            last_run_summary: None,
+            last_artifact_id: None,
+            run_history: Vec::new(),
         },
         AiAutomation {
             id: "auto-cutout-salsa".into(),
@@ -794,6 +928,11 @@ fn starter_automations() -> Vec<AiAutomation> {
                 },
             ],
             updated_at_ms: ts,
+            last_run_at: None,
+            last_run_status: None,
+            last_run_summary: None,
+            last_artifact_id: None,
+            run_history: Vec::new(),
         },
     ]
 }
@@ -1822,7 +1961,7 @@ pub async fn automations_post_handler(
         .map(ToString::to_string)
         .unwrap_or_else(|| state.ai_workspace.alloc_id("auto"));
 
-    let automation = AiAutomation {
+    let mut automation = AiAutomation {
         id: id.clone(),
         name: name.to_string(),
         trigger: req.trigger,
@@ -1834,6 +1973,11 @@ pub async fn automations_post_handler(
             .unwrap_or_default(),
         steps: req.steps,
         updated_at_ms: now_ms(),
+        last_run_at: None,
+        last_run_status: None,
+        last_run_summary: None,
+        last_artifact_id: None,
+        run_history: Vec::new(),
     };
 
     let Ok(mut guard) = state.ai_workspace.inner.automations.write() else {
@@ -1843,6 +1987,11 @@ pub async fn automations_post_handler(
         );
     };
     if let Some(existing) = guard.iter_mut().find(|a| a.id == id) {
+        automation.last_run_at = existing.last_run_at;
+        automation.last_run_status = existing.last_run_status;
+        automation.last_run_summary = existing.last_run_summary.clone();
+        automation.last_artifact_id = existing.last_artifact_id.clone();
+        automation.run_history = existing.run_history.clone();
         *existing = automation.clone();
         return Json(json!({ "automation": automation })).into_response();
     }
@@ -2888,6 +3037,172 @@ fn store_artifact_internal(
     Ok(art)
 }
 
+/// Shared scientific tool-execution bus used by both `POST /api/ai/execute`
+/// and `POST /api/ai/automations/{id}/run`.
+pub async fn execute_scientific_tool(
+    state: &AppState,
+    tool: &str,
+    args: &Value,
+    task_id: &str,
+) -> (StatusCode, Value, Option<AiArtifact>) {
+    let mut created_artifact: Option<AiArtifact> = None;
+    let (status, result_val): (StatusCode, Value) = match tool {
+        "raycast" => match build_raycast_request(args) {
+            Ok(ray_req) => {
+                let query: crate::routes_spectra::RayCastQuery =
+                    serde_json::from_value(json!({})).unwrap_or_else(|_| {
+                        serde_json::from_str("{}").expect("empty RayCastQuery")
+                    });
+                let resp = crate::routes_spectra::ray_cast_handler(
+                    State(state.clone()),
+                    Query(query),
+                    Json(ray_req),
+                )
+                .await;
+                decode_handler_response(resp).await
+            }
+            Err(msg) => (StatusCode::BAD_REQUEST, json!({ "error": msg })),
+        },
+        "voigt_fit" => match build_voigt_request(args) {
+            Ok(voigt_req) => {
+                let resp = crate::voigt_api::voigt_fit_handler(Json(voigt_req)).await;
+                decode_handler_response(resp).await
+            }
+            Err(msg) => (StatusCode::BAD_REQUEST, json!({ "error": msg })),
+        },
+        "tng_spectra_catalog" => {
+            let resp = crate::tng_spectra::tng_spectra_catalog_handler(State(state.clone()))
+                .await
+                .into_response();
+            decode_handler_response(resp).await
+        }
+        "obs_crossmatch" => {
+            match serde_json::from_value::<crate::obs_api::ObsCrossmatchRequest>(args.clone()) {
+                Ok(obs_req) => {
+                    let resp = crate::obs_api::obs_crossmatch_handler(
+                        State(state.clone()),
+                        Json(obs_req),
+                    )
+                    .await;
+                    decode_handler_response(resp).await
+                }
+                Err(err) => (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("Invalid obs_crossmatch arguments: {err}") }),
+                ),
+            }
+        }
+        "survey_catalog" => {
+            let mut survey_args = args.clone();
+            if let Some(obj) = survey_args.as_object_mut() {
+                if !obj.contains_key("num_rays") && !obj.contains_key("n_rays") {
+                    obj.insert("num_rays".into(), json!(8));
+                }
+            }
+            match serde_json::from_value::<crate::routes_simulation::SurveyAbsorberCatalogRequest>(
+                survey_args,
+            ) {
+                Ok(survey_req) => {
+                    let query: crate::routes_simulation::SurveyAbsorberCatalogQuery =
+                        serde_json::from_value(json!({})).unwrap_or_else(|_| {
+                            serde_json::from_str("{}").expect("empty SurveyAbsorberCatalogQuery")
+                        });
+                    let resp = crate::routes_simulation::survey_absorber_catalog_handler(
+                        State(state.clone()),
+                        Query(query),
+                        Json(survey_req),
+                    )
+                    .await;
+                    decode_handler_response(resp).await
+                }
+                Err(err) => (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("Invalid survey_catalog arguments: {err}") }),
+                ),
+            }
+        }
+        "export_citations" => {
+            let mut cite_args = args.clone();
+            if let Some(obj) = cite_args.as_object_mut() {
+                if !obj.contains_key("format") {
+                    obj.insert("format".into(), json!("bibtex"));
+                }
+            }
+            match serde_json::from_value::<crate::project_api::ProjectExportCitationApiRequest>(
+                cite_args,
+            ) {
+                Ok(cite_req) => {
+                    let resp =
+                        crate::project_api::project_export_citation_handler(Json(cite_req)).await;
+                    decode_handler_response(resp).await
+                }
+                Err(err) => (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("Invalid export_citations arguments: {err}") }),
+                ),
+            }
+        }
+        "list_artifacts" => {
+            let filter_task = args
+                .get("task_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let artifacts: Vec<AiArtifact> = state
+                .ai_workspace
+                .inner
+                .artifacts
+                .read()
+                .map(|g| {
+                    g.iter()
+                        .filter(|a| {
+                            filter_task
+                                .as_deref()
+                                .is_none_or(|tid| a.task_id.as_deref() == Some(tid))
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let count = artifacts.len();
+            (
+                StatusCode::OK,
+                json!({ "count": count, "artifacts": artifacts }),
+            )
+        }
+        "save_artifact" => match serde_json::from_value::<CreateArtifactRequest>(args.clone()) {
+            Ok(save_req) => {
+                let target_task = save_req.task_id.or_else(|| Some(task_id.to_string()));
+                match store_artifact_internal(
+                    state,
+                    &save_req.name,
+                    &save_req.format,
+                    target_task,
+                    save_req.summary.unwrap_or_default(),
+                    save_req.content,
+                ) {
+                    Ok(art) => {
+                        let val = json!({ "artifact": art });
+                        created_artifact = Some(art);
+                        (StatusCode::CREATED, val)
+                    }
+                    Err((code, msg)) => (code, json!({ "error": msg })),
+                }
+            }
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                json!({ "error": format!("Invalid save_artifact arguments: {err}") }),
+            ),
+        },
+        _ => (
+            StatusCode::BAD_REQUEST,
+            json!({ "error": format!("Unsupported tool '{tool}'") }),
+        ),
+    };
+    (status, result_val, created_artifact)
+}
+
 /// `POST /api/ai/execute` — policy-gated live tool-execution bus.
 pub async fn execute_post_handler(
     State(state): State<AppState>,
@@ -3054,162 +3369,9 @@ pub async fn execute_post_handler(
         req.arguments.clone()
     };
 
-    // Dispatch to the internal CGS handler.
-    let mut created_artifact: Option<AiArtifact> = None;
-    let (status, result_val): (StatusCode, Value) = match tool.as_str() {
-        "raycast" => match build_raycast_request(&args) {
-            Ok(ray_req) => {
-                let query: crate::routes_spectra::RayCastQuery =
-                    serde_json::from_value(json!({})).unwrap_or_else(|_| {
-                        serde_json::from_str("{}").expect("empty RayCastQuery")
-                    });
-                let resp = crate::routes_spectra::ray_cast_handler(
-                    State(state.clone()),
-                    Query(query),
-                    Json(ray_req),
-                )
-                .await;
-                decode_handler_response(resp).await
-            }
-            Err(msg) => (StatusCode::BAD_REQUEST, json!({ "error": msg })),
-        },
-        "voigt_fit" => match build_voigt_request(&args) {
-            Ok(voigt_req) => {
-                let resp = crate::voigt_api::voigt_fit_handler(Json(voigt_req)).await;
-                decode_handler_response(resp).await
-            }
-            Err(msg) => (StatusCode::BAD_REQUEST, json!({ "error": msg })),
-        },
-        "tng_spectra_catalog" => {
-            let resp = crate::tng_spectra::tng_spectra_catalog_handler(State(state.clone()))
-                .await
-                .into_response();
-            decode_handler_response(resp).await
-        }
-        "obs_crossmatch" => {
-            match serde_json::from_value::<crate::obs_api::ObsCrossmatchRequest>(args.clone()) {
-                Ok(obs_req) => {
-                    let resp = crate::obs_api::obs_crossmatch_handler(
-                        State(state.clone()),
-                        Json(obs_req),
-                    )
-                    .await;
-                    decode_handler_response(resp).await
-                }
-                Err(err) => (
-                    StatusCode::BAD_REQUEST,
-                    json!({ "error": format!("Invalid obs_crossmatch arguments: {err}") }),
-                ),
-            }
-        }
-        "survey_catalog" => {
-            let mut survey_args = args.clone();
-            if let Some(obj) = survey_args.as_object_mut() {
-                if !obj.contains_key("num_rays") && !obj.contains_key("n_rays") {
-                    obj.insert("num_rays".into(), json!(8));
-                }
-            }
-            match serde_json::from_value::<crate::routes_simulation::SurveyAbsorberCatalogRequest>(
-                survey_args,
-            ) {
-                Ok(survey_req) => {
-                    let query: crate::routes_simulation::SurveyAbsorberCatalogQuery =
-                        serde_json::from_value(json!({})).unwrap_or_else(|_| {
-                            serde_json::from_str("{}").expect("empty SurveyAbsorberCatalogQuery")
-                        });
-                    let resp = crate::routes_simulation::survey_absorber_catalog_handler(
-                        State(state.clone()),
-                        Query(query),
-                        Json(survey_req),
-                    )
-                    .await;
-                    decode_handler_response(resp).await
-                }
-                Err(err) => (
-                    StatusCode::BAD_REQUEST,
-                    json!({ "error": format!("Invalid survey_catalog arguments: {err}") }),
-                ),
-            }
-        }
-        "export_citations" => {
-            let mut cite_args = args.clone();
-            if let Some(obj) = cite_args.as_object_mut() {
-                if !obj.contains_key("format") {
-                    obj.insert("format".into(), json!("bibtex"));
-                }
-            }
-            match serde_json::from_value::<crate::project_api::ProjectExportCitationApiRequest>(
-                cite_args,
-            ) {
-                Ok(cite_req) => {
-                    let resp =
-                        crate::project_api::project_export_citation_handler(Json(cite_req)).await;
-                    decode_handler_response(resp).await
-                }
-                Err(err) => (
-                    StatusCode::BAD_REQUEST,
-                    json!({ "error": format!("Invalid export_citations arguments: {err}") }),
-                ),
-            }
-        }
-        "list_artifacts" => {
-            let filter_task = args
-                .get("task_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let artifacts: Vec<AiArtifact> = state
-                .ai_workspace
-                .inner
-                .artifacts
-                .read()
-                .map(|g| {
-                    g.iter()
-                        .filter(|a| {
-                            filter_task
-                                .as_deref()
-                                .is_none_or(|tid| a.task_id.as_deref() == Some(tid))
-                        })
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            let count = artifacts.len();
-            (
-                StatusCode::OK,
-                json!({ "count": count, "artifacts": artifacts }),
-            )
-        }
-        "save_artifact" => match serde_json::from_value::<CreateArtifactRequest>(args.clone()) {
-            Ok(save_req) => {
-                let target_task = save_req.task_id.or_else(|| Some(task_id.clone()));
-                match store_artifact_internal(
-                    &state,
-                    &save_req.name,
-                    &save_req.format,
-                    target_task,
-                    save_req.summary.unwrap_or_default(),
-                    save_req.content,
-                ) {
-                    Ok(art) => {
-                        let val = json!({ "artifact": art });
-                        created_artifact = Some(art);
-                        (StatusCode::CREATED, val)
-                    }
-                    Err((code, msg)) => (code, json!({ "error": msg })),
-                }
-            }
-            Err(err) => (
-                StatusCode::BAD_REQUEST,
-                json!({ "error": format!("Invalid save_artifact arguments: {err}") }),
-            ),
-        },
-        _ => (
-            StatusCode::BAD_REQUEST,
-            json!({ "error": format!("Unsupported tool '{tool}'") }),
-        ),
-    };
+    // Dispatch to the shared scientific tool-execution bus.
+    let (status, result_val, mut created_artifact) =
+        execute_scientific_tool(&state, &tool, &args, &task_id).await;
 
     let latency_ms = started.elapsed().as_millis() as u64;
     let ts_end = now_ms();
@@ -3406,6 +3568,522 @@ pub async fn execute_post_handler(
         task: updated_task,
         artifact: created_artifact,
         result: result_val,
+    })
+    .into_response()
+}
+
+/// `POST /api/ai/automations/{id}/run` — policy-gated live science automation runner
+/// with reproducible run history and versioned artifact registration.
+pub async fn automations_run_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<RunAutomationRequest>>,
+) -> Response {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let trimmed_id = id.trim();
+
+    let automation = {
+        let Ok(guard) = state.ai_workspace.inner.automations.read() else {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Automation store lock poisoned",
+            );
+        };
+        guard.iter().find(|a| a.id == trimmed_id).cloned()
+    };
+
+    let Some(automation) = automation else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            format!("Unknown automation id: {trimmed_id}"),
+        );
+    };
+
+    if !automation.enabled {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "automation_id": automation.id,
+                "disabled": true,
+                "error": format!(
+                    "Automation '{}' is disabled; enable it before running",
+                    automation.name
+                ),
+            })),
+        )
+            .into_response();
+    }
+
+    // Load skills if any automation step references kind == "skill".
+    let needs_skills = automation
+        .steps
+        .iter()
+        .any(|st| st.kind.trim().eq_ignore_ascii_case("skill"));
+    let all_skills: Vec<AiSkill> = if needs_skills {
+        let mut skills = builtin_skills();
+        let dir = state.ai_workspace.inner.skills_dir.clone();
+        if let Ok(user_skills) =
+            tokio::task::spawn_blocking(move || load_user_skills_blocking(&dir)).await
+        {
+            for us in user_skills {
+                if let Some(pos) = skills.iter().position(|s| s.id == us.id) {
+                    skills[pos] = us;
+                } else {
+                    skills.push(us);
+                }
+            }
+        }
+        skills
+    } else {
+        Vec::new()
+    };
+
+    // Resolve all automation steps to concrete allowlisted scientific tool invocations
+    // BEFORE executing any step so policy / allowlist failures are atomic.
+    let mut resolved_steps: Vec<(ExecutableToolMeta, Value)> = Vec::new();
+    let allowed_list: Vec<&str> = EXECUTABLE_TOOLS.iter().map(|t| t.name).collect();
+
+    for step in &automation.steps {
+        let kind = step.kind.trim();
+        let target = step.target.trim();
+        let step_args = if step.args.is_null() {
+            json!({})
+        } else {
+            step.args.clone()
+        };
+
+        if kind.eq_ignore_ascii_case("tool") {
+            let Some(meta) = lookup_executable_tool(target) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "automation_id": automation.id,
+                        "error": format!("Tool '{target}' is not in the executable allowlist"),
+                        "allowed_tools": allowed_list,
+                    })),
+                )
+                    .into_response();
+            };
+            resolved_steps.push((meta, step_args));
+        } else if kind.eq_ignore_ascii_case("skill") {
+            let Some(skill) = all_skills.iter().find(|s| s.id == target) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "automation_id": automation.id,
+                        "error": format!("Unknown skill '{target}' in automation step"),
+                    })),
+                )
+                    .into_response();
+            };
+            // Respect allowlist across all tools declared by the skill.
+            if let Some(ref custom_allowlist) = req.allowed_tools {
+                for declared in &skill.tools {
+                    if !custom_allowlist.is_allowed(declared) {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({
+                                "ok": false,
+                                "automation_id": automation.id,
+                                "tool": declared,
+                                "error": format!(
+                                    "Tool '{declared}' required by skill '{target}' is blocked by the active tool allowlist"
+                                ),
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            let exec_metas: Vec<ExecutableToolMeta> = skill
+                .tools
+                .iter()
+                .filter_map(|t| lookup_executable_tool(t.trim()))
+                .collect();
+            if exec_metas.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "automation_id": automation.id,
+                        "error": format!("Skill '{target}' has no executable scientific tools"),
+                        "allowed_tools": allowed_list,
+                    })),
+                )
+                    .into_response();
+            }
+            for meta in exec_metas {
+                resolved_steps.push((meta, step_args.clone()));
+            }
+        } else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "automation_id": automation.id,
+                    "error": format!("Unsupported automation step kind '{kind}'"),
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    if resolved_steps.is_empty() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Automation resolved to zero executable steps",
+        );
+    }
+
+    // Atomic pre-flight check: allowlist and tool_policy / confirmed gate.
+    for (meta, _) in &resolved_steps {
+        if let Some(ref custom_allowlist) = req.allowed_tools {
+            if !custom_allowlist.is_allowed(meta.name) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "ok": false,
+                        "automation_id": automation.id,
+                        "tool": meta.name,
+                        "error": format!(
+                            "Tool '{}' is blocked by the active tool allowlist",
+                            meta.name
+                        ),
+                    })),
+                )
+                    .into_response();
+            }
+        }
+
+        let needs_confirm = match req.tool_policy {
+            ToolExecutionPolicy::Ask => true,
+            ToolExecutionPolicy::AutoReadonly => !meta.read_only || meta.requires_confirmation,
+            ToolExecutionPolicy::FullAuto => false,
+        };
+        if needs_confirm && !req.confirmed {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "automation_id": automation.id,
+                    "tool": meta.name,
+                    "policy": req.tool_policy,
+                    "requires_confirmation": true,
+                    "error": format!(
+                        "Tool '{}' requires explicit confirmation under policy '{:?}' (pass confirmed: true)",
+                        meta.name, req.tool_policy
+                    ),
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    // Create tracked task for this automation run.
+    let ts_start = now_ms();
+    let started = Instant::now();
+    let run_id = state.ai_workspace.alloc_id("run");
+    let task_id = state.ai_workspace.alloc_id("task");
+    let total_steps = resolved_steps.len();
+
+    let initial_task = AiTask {
+        id: task_id.clone(),
+        title: format!("Automation: {}", automation.name),
+        status: AiTaskStatus::Running,
+        progress: 10,
+        skill_id: None,
+        automation_id: Some(automation.id.clone()),
+        summary: format!(
+            "Running {} step(s) for automation '{}'",
+            total_steps, automation.name
+        ),
+        tool_trace: Vec::new(),
+        created_at_ms: ts_start,
+        updated_at_ms: ts_start,
+    };
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
+        flags.insert(task_id.clone(), cancel_flag);
+    }
+    if let Ok(mut guard) = state.ai_workspace.inner.tasks.write() {
+        if guard.len() >= MAX_TASKS {
+            let removed = guard.remove(0);
+            if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
+                flags.remove(&removed.id);
+            }
+        }
+        guard.push(initial_task);
+    }
+
+    // Execute each step sequentially through the shared scientific tool-execution bus.
+    let mut step_outcomes: Vec<AutomationStepOutcome> = Vec::with_capacity(total_steps);
+    let mut last_step_artifact: Option<AiArtifact> = None;
+    let mut failed_status: Option<StatusCode> = None;
+    let mut failed_error: Option<String> = None;
+
+    for (idx, (meta, step_args)) in resolved_steps.iter().enumerate() {
+        let step_started = Instant::now();
+        let step_ts = now_ms();
+        if let Ok(mut guard) = state.ai_workspace.inner.tasks.write() {
+            if let Some(task) = guard.iter_mut().find(|t| t.id == task_id) {
+                task.updated_at_ms = step_ts;
+                task.progress = (((idx * 80) / total_steps.max(1)) + 10).min(95) as u8;
+                task.tool_trace.push(ToolCallTrace {
+                    tool: meta.name.to_string(),
+                    status: "started".into(),
+                    summary: format!("Executing step {}/{}: {}", idx + 1, total_steps, meta.name),
+                    timestamp_ms: step_ts,
+                });
+            }
+        }
+
+        let (step_status, step_val, step_art) =
+            execute_scientific_tool(&state, meta.name, step_args, &task_id).await;
+        let step_latency_ms = step_started.elapsed().as_millis() as u64;
+        let step_ok = step_status.is_success();
+
+        let step_summary = if step_ok {
+            format!("Completed {} in {} ms", meta.name, step_latency_ms)
+        } else {
+            let msg = step_val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Tool execution failed");
+            format!("Failed {}: {}", meta.name, msg)
+        };
+
+        let step_art_id = step_art.as_ref().map(|a| a.id.clone());
+        if let Some(art) = step_art {
+            last_step_artifact = Some(art);
+        }
+
+        step_outcomes.push(AutomationStepOutcome {
+            tool: meta.name.to_string(),
+            ok: step_ok,
+            status_code: step_status.as_u16(),
+            latency_ms: step_latency_ms,
+            summary: step_summary.clone(),
+            artifact_id: step_art_id,
+            result: step_val.clone(),
+        });
+
+        let step_done_ts = now_ms();
+        if let Ok(mut guard) = state.ai_workspace.inner.tasks.write() {
+            if let Some(task) = guard.iter_mut().find(|t| t.id == task_id) {
+                task.updated_at_ms = step_done_ts;
+                task.tool_trace.push(ToolCallTrace {
+                    tool: meta.name.to_string(),
+                    status: if step_ok { "completed" } else { "failed" }.into(),
+                    summary: step_summary,
+                    timestamp_ms: step_done_ts,
+                });
+            }
+        }
+
+        if !step_ok {
+            failed_status = Some(step_status);
+            failed_error = Some(
+                step_val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Automation step failed")
+                    .to_string(),
+            );
+            break;
+        }
+    }
+
+    let total_latency_ms = started.elapsed().as_millis() as u64;
+    let ts_end = now_ms();
+    let run_ok = failed_status.is_none();
+
+    // Register a versioned artifact for the completed automation run.
+    let mut final_artifact: Option<AiArtifact> = None;
+    if run_ok && req.register_artifact {
+        if resolved_steps.len() == 1 && last_step_artifact.is_some() {
+            final_artifact = last_step_artifact;
+        } else {
+            let safe_slug: String = automation
+                .id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let art_name = req
+                .artifact_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("{safe_slug}_run.json"));
+            let bundle = json!({
+                "run_id": run_id,
+                "automation_id": automation.id,
+                "automation_name": automation.name,
+                "task_id": task_id,
+                "policy": req.tool_policy,
+                "ran_at_ms": ts_end,
+                "latency_ms": total_latency_ms,
+                "steps": step_outcomes,
+            });
+            let serialized = serde_json::to_string_pretty(&bundle).unwrap_or_default();
+            let bounded = if serialized.len() > MAX_ARTIFACT_BYTES {
+                serde_json::to_string_pretty(&json!({
+                    "run_id": run_id,
+                    "automation_id": automation.id,
+                    "truncated": true,
+                    "original_bytes": serialized.len(),
+                    "steps_executed": step_outcomes.len(),
+                }))
+                .unwrap_or_default()
+            } else {
+                serialized
+            };
+            if let Ok(art) = store_artifact_internal(
+                &state,
+                &art_name,
+                "json",
+                Some(task_id.clone()),
+                format!(
+                    "Automation '{}' run ({} step(s), {} ms)",
+                    automation.name,
+                    step_outcomes.len(),
+                    total_latency_ms
+                ),
+                bounded,
+            ) {
+                final_artifact = Some(art);
+            }
+        }
+    }
+
+    let run_status = if run_ok {
+        AutomationRunStatus::Completed
+    } else {
+        AutomationRunStatus::Failed
+    };
+
+    let run_summary = if run_ok {
+        match &final_artifact {
+            Some(art) => format!(
+                "Completed {} step(s) in {} ms ({} v{})",
+                step_outcomes.len(),
+                total_latency_ms,
+                art.name,
+                art.version
+            ),
+            None => format!(
+                "Completed {} step(s) in {} ms",
+                step_outcomes.len(),
+                total_latency_ms
+            ),
+        }
+    } else {
+        format!(
+            "Failed at step {}/{}: {}",
+            step_outcomes.len(),
+            total_steps,
+            failed_error.as_deref().unwrap_or("Tool execution failed")
+        )
+    };
+
+    let run_record = AutomationRunRecord {
+        run_id: run_id.clone(),
+        task_id: task_id.clone(),
+        status: run_status,
+        policy: req.tool_policy,
+        summary: run_summary.clone(),
+        artifact_id: final_artifact.as_ref().map(|a| a.id.clone()),
+        artifact_name: final_artifact
+            .as_ref()
+            .map(|a| format!("{} v{}", a.name, a.version)),
+        latency_ms: total_latency_ms,
+        steps_executed: step_outcomes.len(),
+        ran_at_ms: ts_end,
+    };
+
+    // Finalize task record.
+    let updated_task = {
+        let Ok(mut guard) = state.ai_workspace.inner.tasks.write() else {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Task store lock poisoned");
+        };
+        if let Some(task) = guard.iter_mut().find(|t| t.id == task_id) {
+            task.updated_at_ms = ts_end;
+            task.status = if run_ok {
+                AiTaskStatus::Completed
+            } else {
+                AiTaskStatus::Failed
+            };
+            task.progress = if run_ok { 100 } else { task.progress };
+            task.summary = run_summary.clone();
+            task.clone()
+        } else {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Task disappeared during automation run",
+            );
+        }
+    };
+
+    // Persist last-run metadata and bounded run_history on the automation record.
+    let updated_automation = {
+        let Ok(mut guard) = state.ai_workspace.inner.automations.write() else {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Automation store lock poisoned",
+            );
+        };
+        if let Some(entry) = guard.iter_mut().find(|a| a.id == automation.id) {
+            entry.last_run_at = Some(ts_end);
+            entry.last_run_status = Some(run_status);
+            entry.last_run_summary = Some(run_summary.clone());
+            if let Some(ref art) = final_artifact {
+                entry.last_artifact_id = Some(art.id.clone());
+            }
+            entry.updated_at_ms = ts_end;
+            entry.run_history.push(run_record.clone());
+            while entry.run_history.len() > MAX_AUTOMATION_RUN_HISTORY {
+                entry.run_history.remove(0);
+            }
+            entry.clone()
+        } else {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Automation disappeared during run",
+            );
+        }
+    };
+
+    if let Some(err_status) = failed_status {
+        return (
+            err_status,
+            Json(json!({
+                "ok": false,
+                "automation": updated_automation,
+                "run": run_record,
+                "task": updated_task,
+                "steps": step_outcomes,
+                "error": failed_error.unwrap_or_else(|| "Automation step failed".into()),
+            })),
+        )
+            .into_response();
+    }
+
+    Json(RunAutomationResponse {
+        ok: true,
+        automation: updated_automation,
+        run: run_record,
+        task: updated_task,
+        artifact: final_artifact,
+        steps: step_outcomes,
     })
     .into_response()
 }
@@ -5201,5 +5879,425 @@ mod tests {
         let body2 = read_json(exec_flagged).await;
         assert_eq!(body2["cancelled"], true);
         assert_eq!(body2["task"]["status"], "cancelled");
+    }
+
+    #[tokio::test]
+    async fn automations_run_readonly_records_metadata_and_versioned_artifact() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("auto-run-ro")));
+
+        let save = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "auto-ro-catalog-cite",
+                            "name": "Read-only Catalog & Citations",
+                            "trigger": "manual_pipeline",
+                            "enabled": true,
+                            "require_confirmation": false,
+                            "steps": [
+                                { "kind": "tool", "target": "tng_spectra_catalog", "args": {} },
+                                { "kind": "tool", "target": "export_citations", "args": { "format": "bibtex" } }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save.status(), StatusCode::CREATED);
+
+        // First run under auto_readonly without confirmed succeeds for read-only steps
+        let run1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations/auto-ro-catalog-cite/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool_policy": "auto_readonly",
+                            "confirmed": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run1.status(), StatusCode::OK);
+        let body1 = read_json(run1).await;
+        assert_eq!(body1["ok"], true);
+        assert_eq!(body1["steps"].as_array().unwrap().len(), 2);
+        assert_eq!(body1["automation"]["last_run_status"], "completed");
+        assert!(body1["automation"]["last_run_at"].as_u64().unwrap() > 0);
+        assert!(body1["automation"]["last_run_summary"]
+            .as_str()
+            .unwrap()
+            .contains("Completed 2 step(s)"));
+        let art1_id = body1["artifact"]["id"].as_str().unwrap().to_string();
+        assert_eq!(body1["artifact"]["version"], 1);
+        assert_eq!(body1["automation"]["last_artifact_id"], art1_id);
+        assert_eq!(
+            body1["automation"]["run_history"].as_array().unwrap().len(),
+            1
+        );
+
+        // Second run increments versioned artifact to v2 and appends run_history
+        let run2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations/auto-ro-catalog-cite/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run2.status(), StatusCode::OK);
+        let body2 = read_json(run2).await;
+        assert_eq!(body2["artifact"]["version"], 2);
+        assert_eq!(
+            body2["automation"]["run_history"].as_array().unwrap().len(),
+            2
+        );
+
+        // GET /api/ai/automations persists last-run fields and history
+        let list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/ai/automations")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let list_body = read_json(list).await;
+        let saved = list_body["automations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "auto-ro-catalog-cite")
+            .unwrap();
+        assert_eq!(saved["last_run_status"], "completed");
+        assert_eq!(saved["last_artifact_id"], body2["artifact"]["id"]);
+        assert_eq!(saved["run_history"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn automations_run_enforces_policy_and_allowlist_for_write_tools() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("auto-run-gate")));
+
+        let save = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "auto-write-note",
+                            "name": "Save Science Note",
+                            "trigger": "manual_pipeline",
+                            "enabled": true,
+                            "require_confirmation": true,
+                            "steps": [
+                                {
+                                    "kind": "tool",
+                                    "target": "save_artifact",
+                                    "args": {
+                                        "name": "auto_note.md",
+                                        "format": "markdown",
+                                        "summary": "Automation write test",
+                                        "content": "# Automated Note"
+                                    }
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save.status(), StatusCode::CREATED);
+
+        // 1. Write tool blocked under auto_readonly without confirmation
+        let blocked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations/auto-write-note/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool_policy": "auto_readonly",
+                            "confirmed": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::CONFLICT);
+        let blocked_body = read_json(blocked).await;
+        assert_eq!(blocked_body["ok"], false);
+        assert_eq!(blocked_body["requires_confirmation"], true);
+
+        // 2. Blocked under ask policy without confirmation
+        let blocked_ask = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations/auto-write-note/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool_policy": "ask",
+                            "confirmed": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked_ask.status(), StatusCode::CONFLICT);
+
+        // 3. Blocked by aiToolAllowlist even when confirmed: true
+        let blocked_allowlist = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations/auto-write-note/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool_policy": "full_auto",
+                            "confirmed": true,
+                            "aiToolAllowlist": { "raycast": true, "export": false }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked_allowlist.status(), StatusCode::FORBIDDEN);
+
+        // Verify zero artifacts were created by the blocked attempts
+        let arts_before = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/ai/artifacts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            read_json(arts_before).await["artifacts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // 4. Succeeds under auto_readonly when confirmed: true
+        let confirmed_run = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations/auto-write-note/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool_policy": "auto_readonly",
+                            "confirmed": true,
+                            "aiToolAllowlist": { "export": true }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(confirmed_run.status(), StatusCode::OK);
+        let conf_body = read_json(confirmed_run).await;
+        assert_eq!(conf_body["ok"], true);
+        assert_eq!(conf_body["artifact"]["name"], "auto_note.md");
+        assert_eq!(conf_body["artifact"]["version"], 1);
+        assert_eq!(
+            conf_body["automation"]["last_artifact_id"],
+            conf_body["artifact"]["id"]
+        );
+
+        // 5. Succeeds under full_auto without confirmed
+        let full_auto_run = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations/auto-write-note/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool_policy": "full_auto",
+                            "confirmed": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full_auto_run.status(), StatusCode::OK);
+        let fa_body = read_json(full_auto_run).await;
+        assert_eq!(fa_body["artifact"]["version"], 2);
+    }
+
+    #[tokio::test]
+    async fn automations_run_rejects_disabled_automation() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("auto-run-off")));
+
+        let save = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "auto-disabled-rule",
+                            "name": "Disabled Pipeline",
+                            "trigger": "manual_pipeline",
+                            "enabled": false,
+                            "require_confirmation": false,
+                            "steps": [{ "kind": "tool", "target": "list_artifacts", "args": {} }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save.status(), StatusCode::CREATED);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations/auto-disabled-rule/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool_policy": "full_auto",
+                            "confirmed": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = read_json(resp).await;
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["disabled"], true);
+    }
+
+    #[tokio::test]
+    async fn automations_run_caps_run_history_at_limit() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("auto-run-cap")));
+
+        let save = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "auto-history-cap",
+                            "name": "History Cap Probe",
+                            "trigger": "manual_pipeline",
+                            "enabled": true,
+                            "require_confirmation": false,
+                            "steps": [{ "kind": "tool", "target": "list_artifacts", "args": {} }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save.status(), StatusCode::CREATED);
+
+        let total_runs = MAX_AUTOMATION_RUN_HISTORY + 5;
+        let mut last_run_id = String::new();
+        let mut last_version = 0u64;
+
+        for _ in 0..total_runs {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/ai/automations/auto-history-cap/run")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({ "tool_policy": "auto_readonly" }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = read_json(resp).await;
+            last_run_id = body["run"]["run_id"].as_str().unwrap().to_string();
+            last_version = body["artifact"]["version"].as_u64().unwrap();
+            let history_len = body["automation"]["run_history"].as_array().unwrap().len();
+            assert!(history_len <= MAX_AUTOMATION_RUN_HISTORY);
+        }
+
+        assert_eq!(last_version, total_runs as u64);
+
+        let list = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/ai/automations")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let list_body = read_json(list).await;
+        let auto = list_body["automations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "auto-history-cap")
+            .unwrap();
+        let history = auto["run_history"].as_array().unwrap();
+        assert_eq!(history.len(), MAX_AUTOMATION_RUN_HISTORY);
+        assert_eq!(history.last().unwrap()["run_id"], last_run_id);
     }
 }

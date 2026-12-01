@@ -9,8 +9,10 @@ import {
   TRIGGER_LABELS,
   agentDashboardTabId,
   buildAiProxyRequestPayload,
+  buildAutomationRunRequestPayload,
   buildMcpBridgeConfig,
   filterAgentManifest,
+  formatAutomationLastRun,
   formatByteSize,
   hasDetectedEnvKeyForProvider,
   normalizeSettingsBaseUrlForProxy,
@@ -380,5 +382,65 @@ describe('AgentDashboardModal (Orca-Style AI Science Workspace)', () => {
     assert.ok(code.includes('data-tool-runner'), 'must render Run Tool / Skill quick-runner card');
     assert.ok(code.includes('data-exec-log'), 'must render live execution log');
     assert.ok(code.includes('data-copy-mcp-config'), 'must expose 1-click Copy MCP Config button');
+  });
+
+  it('wires Run Now automation execution, concise last-run status, artifact jump, and allowlist enforcement', () => {
+    const allowlist = { ...getDefaultAiToolAllowlist(), export: false };
+
+    // Executable write/export tools map cleanly to allowlist keys
+    const blockedWrite = validateAgentAutomationExecution(
+      { enabled: true, steps: [{ kind: 'tool', target: 'save_artifact' }] },
+      [],
+      allowlist,
+    );
+    assert.equal(blockedWrite.allowed, false);
+    if (!blockedWrite.allowed) {
+      assert.deepEqual(blockedWrite.blockedTools, ['export']);
+    }
+
+    const allowedReadOnly = validateAgentAutomationExecution(
+      { enabled: true, steps: [{ kind: 'tool', target: 'tng_spectra_catalog' }] },
+      [],
+      allowlist,
+    );
+    assert.equal(allowedReadOnly.allowed, true);
+
+    const payload = buildAutomationRunRequestPayload({
+      policy: 'auto_readonly',
+      confirmed: false,
+      allowlist,
+    });
+    assert.equal(payload.tool_policy, 'auto_readonly');
+    assert.equal(payload.confirmed, false);
+    assert.equal(payload.aiToolAllowlist?.export, false);
+
+    assert.equal(formatAutomationLastRun({}), 'Never run');
+    assert.equal(
+      formatAutomationLastRun({
+        last_run_at: 1700000000000,
+        last_run_status: 'completed',
+        last_run_summary: 'Completed 1 step(s) in 12 ms',
+        run_history: [
+          {
+            run_id: 'run-1',
+            task_id: 'task-1',
+            status: 'completed',
+            policy: 'auto_readonly',
+            summary: 'Completed 1 step(s) in 12 ms',
+            latency_ms: 12,
+            steps_executed: 1,
+            ran_at_ms: 1700000000000,
+          },
+        ],
+      }),
+      'Completed — Completed 1 step(s) in 12 ms — 1 run',
+    );
+
+    const code = readSrc('components/AgentDashboardModal.ts');
+    assert.ok(code.includes('data-run-auto='), 'must render Run Now button per automation');
+    assert.ok(code.includes("'Run Now'"), 'must label the automation trigger button Run Now');
+    assert.ok(code.includes('data-auto-last-run='), 'must render concise last-run status row');
+    assert.ok(code.includes('data-jump-auto-artifact='), 'must expose View Artifact jump button');
+    assert.ok(code.includes('/api/ai/automations/'), 'must call POST /api/ai/automations/{id}/run');
   });
 });
