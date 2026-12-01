@@ -192,6 +192,8 @@ function ensureFitsWorkspaceStyles(): void {
     }
     .cgs-fits-body > .obs2d-pv-panel {
       flex-shrink: 0;
+      height: clamp(148px, 24vh, 220px);
+      min-height: 140px;
       margin: 0 10px 8px;
     }
     .cgs-fits-body > .obs2d-drawer {

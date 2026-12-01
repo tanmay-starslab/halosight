@@ -141,6 +141,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       '.agent-ws-backdrop',
       '.arepo-modal-backdrop',
       '.emcee-dynesty-overlay',
+      '.enzo-backdrop',
     ];
     for (const sel of modalSelectors) {
       assert.match(extractRuleBody(studioCss, sel), /z-index:\s*var\(--z-modal\);/);
@@ -257,5 +258,112 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     assert.ok(msColor, 'Expected Light Mode color override on .ms-header-icon');
     const msRatio = contrastRatio(parseHexRgb(msColor[1]), surface2);
     assert.ok(msRatio >= 4.5, `Expected >= 4.5:1 for Light Mode .ms-header-icon, got ${msRatio.toFixed(2)}:1`);
+  });
+
+  it('defines --accent-primary, --bg-elevated, and --bg-input in both Dark and Light themes with WCAG AA button contrast', () => {
+    assert.equal(getVarValue(darkThemeBlock, '--bg-elevated'), 'var(--bg-surface-2)');
+    assert.equal(getVarValue(lightThemeBlock, '--bg-elevated'), 'var(--bg-surface-2)');
+    assert.equal(getVarValue(darkThemeBlock, '--bg-input'), 'var(--bg-surface-2)');
+    assert.equal(getVarValue(lightThemeBlock, '--bg-input'), '#ffffff');
+
+    const darkAccent = parseHexRgb(getVarValue(darkThemeBlock, '--accent-primary'));
+    const lightAccent = parseHexRgb(getVarValue(lightThemeBlock, '--accent-primary'));
+    const white: [number, number, number] = [255, 255, 255];
+
+    const darkBtnRatio = contrastRatio(white, darkAccent);
+    assert.ok(
+      darkBtnRatio >= 4.5,
+      `Expected Dark Mode --accent-primary button text contrast >= 4.5:1, got ${darkBtnRatio.toFixed(2)}:1`,
+    );
+
+    const lightBtnRatio = contrastRatio(white, lightAccent);
+    assert.ok(
+      lightBtnRatio >= 4.5,
+      `Expected Light Mode --accent-primary button text contrast >= 4.5:1, got ${lightBtnRatio.toFixed(2)}:1`,
+    );
+  });
+
+  it('gives FitsWorkspace .obs2d-pv-panel explicit height and min-height so PV canvas never collapses to 0px', () => {
+    const fitsWorkspaceTs = readFileSync(
+      resolve(process.cwd(), 'src/components/FitsWorkspace.ts'),
+      'utf8',
+    );
+    const pvPanelRule = extractRuleBody(fitsWorkspaceTs, '.cgs-fits-body > .obs2d-pv-panel');
+    assert.match(pvPanelRule, /height:\s*clamp\(/);
+    assert.match(pvPanelRule, /min-height:\s*140px;/);
+  });
+
+  it('allows Spectra primary toolbar to wrap cleanly and never clips scrubber or Controls toggle', () => {
+    const spectraPaneTs = readFileSync(
+      resolve(process.cwd(), 'src/components/SpectraPane.ts'),
+      'utf8',
+    );
+    const rowPrimary = extractRuleBody(spectraPaneTs, '.spectra-row-primary');
+    assert.match(rowPrimary, /flex-wrap:\s*wrap;/);
+    assert.doesNotMatch(rowPrimary, /flex-wrap:\s*nowrap;/);
+
+    const scrubberGroup = extractRuleBody(spectraPaneTs, '.spectra-scrubber-group');
+    assert.match(scrubberGroup, /min-width:\s*0;/);
+    assert.match(scrubberGroup, /flex-shrink:\s*1;/);
+
+    const studioPrimaryRules = [
+      ...studioCss.matchAll(/\.studio-shell\s+\.spectra-row-primary\s*\{([^}]*)\}/g),
+    ].map((m) => m[1]);
+    assert.ok(studioPrimaryRules.length >= 2, 'Expected responsive .studio-shell .spectra-row-primary rules');
+    for (const body of studioPrimaryRules) {
+      assert.doesNotMatch(body, /flex-wrap:\s*nowrap;/);
+    }
+  });
+
+  it('prevents horizontal clipping in .labs-hub-controls and .labs-hub-search-wrap on narrow viewports', () => {
+    const controls = extractRuleBody(studioCss, '.labs-hub-controls');
+    assert.match(controls, /flex-wrap:\s*wrap;/);
+    assert.match(controls, /min-width:\s*0;/);
+
+    const searchWrap = extractRuleBody(studioCss, '.labs-hub-search-wrap');
+    assert.match(searchWrap, /flex:\s*1\s+1\s+180px;/);
+    assert.match(searchWrap, /min-width:\s*0;/);
+    assert.match(searchWrap, /max-width:\s*340px;/);
+  });
+
+  it('prevents 1fr grid clipping and uses theme-aware code preview surface in Enzo/Grackle modal', () => {
+    assert.match(
+      extractRuleBody(studioCss, '.enzo-body'),
+      /grid-template-columns:\s*290px\s+minmax\(0,\s*1fr\);/,
+    );
+    assert.match(
+      extractRuleBody(studioCss, '.enzo-amr-grid'),
+      /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+minmax\(0,\s*1fr\);/,
+    );
+    const amrWraps = extractRuleBody(studioCss, '.enzo-amr-table-wrap,\n.enzo-export-wrap');
+    assert.match(amrWraps, /min-width:\s*0;/);
+
+    const codePre = extractRuleBody(studioCss, '.enzo-code-pre');
+    assert.match(codePre, /background:\s*var\(--bg-canvas\);/);
+    assert.match(codePre, /border:\s*1px solid var\(--border-hairline\);/);
+  });
+
+  it('positions .terminal-drawer above .status-bar without overlap', () => {
+    const drawer = extractRuleBody(studioCss, '.terminal-drawer');
+    const bottomMatch = drawer.match(/bottom:\s*(\d+)px;/);
+    assert.ok(bottomMatch, 'Expected pixel bottom offset on .terminal-drawer');
+    assert.ok(
+      Number(bottomMatch[1]) >= 32,
+      `Expected .terminal-drawer bottom >= 32px to clear .status-bar, got ${bottomMatch[1]}px`,
+    );
+  });
+
+  it('meets WCAG 2.2 AA (>= 4.5:1) contrast for Light Mode .arepo-badge-major and .arepo-badge-minor', () => {
+    for (const sel of [
+      "[data-theme='light'] .arepo-badge-major",
+      "[data-theme='light'] .arepo-badge-minor",
+    ]) {
+      const rule = extractRuleBody(studioCss, sel);
+      const bgMatch = rule.match(/background:\s*(#[0-9a-fA-F]{6});/);
+      const fgMatch = rule.match(/color:\s*(#[0-9a-fA-F]{6});/);
+      assert.ok(bgMatch && fgMatch, `Expected hex background and color on ${sel}`);
+      const ratio = contrastRatio(parseHexRgb(fgMatch[1]), parseHexRgb(bgMatch[1]));
+      assert.ok(ratio >= 4.5, `Expected >= 4.5:1 contrast for ${sel}, got ${ratio.toFixed(2)}:1`);
+    }
   });
 });
