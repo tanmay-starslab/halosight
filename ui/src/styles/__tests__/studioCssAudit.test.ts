@@ -148,6 +148,15 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
 
     assert.match(extractRuleBody(studioCss, '.ion-zoom-backdrop'), /z-index:\s*var\(--z-modal-top\);/);
     assert.match(extractRuleBody(studioCss, '.palette-backdrop'), /z-index:\s*var\(--z-palette\);/);
+    const commandPaletteTs = readFileSync(
+      resolve(process.cwd(), 'src/components/CommandPalette.ts'),
+      'utf8',
+    );
+    assert.match(
+      commandPaletteTs,
+      /this\.el\.className\s*=\s*['"][^'"]*\bpalette-backdrop\b[^'"]*['"]/,
+      'CommandPalette root backdrop must include the palette-backdrop class so --z-palette applies',
+    );
     assert.match(extractRuleBody(studioCss, '.cgs-dnd-overlay'), /z-index:\s*var\(--z-dnd\);/);
     assert.match(extractRuleBody(studioCss, '.cgs-toast'), /z-index:\s*var\(--z-toast\);/);
   });
