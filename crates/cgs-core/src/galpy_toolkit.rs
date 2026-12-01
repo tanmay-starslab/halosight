@@ -20,6 +20,7 @@
 //!   Releases leading and trailing tracer particles from instantaneous Lagrange
 //!   points along the progenitor orbit and integrates them in the full 3D potential.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::io::Read;
@@ -657,31 +658,33 @@ pub fn compute_rotation_curve(cfg: &PotentialConfig) -> Vec<RotationCurvePoint> 
     out
 }
 
-/// Integrate a single 6D state forward by `dt_gyr` using symplectic Leapfrog (KDK).
+/// Integrate a single 6D state forward by `dt_gyr` using symplectic Leapfrog (KDK)
+/// with First-Same-As-Last (FSAL) acceleration reuse: `acc` holds the acceleration
+/// at `(pos, t_cur)` on entry and is updated to `(pos_new, t_next_gyr)` on exit.
 #[inline]
-fn step_leapfrog(
+fn step_leapfrog_fsal(
     cfg: &PotentialConfig,
     pos: &mut [f64; 3],
     vel: &mut [f64; 3],
-    t_gyr: f64,
+    acc: &mut [f64; 3],
+    t_next_gyr: f64,
     dt_gyr: f64,
 ) {
     let half_dt = 0.5 * dt_gyr * KMS_GYR_TO_KPC;
     let full_dt = dt_gyr * KMS_GYR_TO_KPC;
 
-    let a0 = acceleration(cfg, pos[0], pos[1], pos[2], t_gyr);
-    vel[0] += half_dt * a0[0];
-    vel[1] += half_dt * a0[1];
-    vel[2] += half_dt * a0[2];
+    vel[0] += half_dt * acc[0];
+    vel[1] += half_dt * acc[1];
+    vel[2] += half_dt * acc[2];
 
     pos[0] += full_dt * vel[0];
     pos[1] += full_dt * vel[1];
     pos[2] += full_dt * vel[2];
 
-    let a1 = acceleration(cfg, pos[0], pos[1], pos[2], t_gyr + dt_gyr);
-    vel[0] += half_dt * a1[0];
-    vel[1] += half_dt * a1[1];
-    vel[2] += half_dt * a1[2];
+    *acc = acceleration(cfg, pos[0], pos[1], pos[2], t_next_gyr);
+    vel[0] += half_dt * acc[0];
+    vel[1] += half_dt * acc[1];
+    vel[2] += half_dt * acc[2];
 }
 
 /// Integrate a single 6D state forward by `dt_gyr` using 4th-order Runge-Kutta (RK4).
@@ -793,13 +796,21 @@ fn integrate_orbit(req: &GalpyToolkitRequest) -> (Vec<OrbitPoint>, f64, f64, f64
     let mut pts = Vec::with_capacity((req.n_steps / stride) + 2);
     pts.push(p0);
 
+    let mut acc = if matches!(req.integrator, IntegratorKind::Leapfrog) {
+        acceleration(&req.potential, pos[0], pos[1], pos[2], 0.0)
+    } else {
+        [0.0; 3]
+    };
+
     for step in 1..=req.n_steps {
         let t_prev = (step - 1) as f64 * dt;
+        let t_now = step as f64 * dt;
         match req.integrator {
-            IntegratorKind::Leapfrog => step_leapfrog(&req.potential, &mut pos, &mut vel, t_prev, dt),
+            IntegratorKind::Leapfrog => {
+                step_leapfrog_fsal(&req.potential, &mut pos, &mut vel, &mut acc, t_now, dt)
+            }
             IntegratorKind::Rk4 => step_rk4(&req.potential, &mut pos, &mut vel, t_prev, dt),
         }
-        let t_now = step as f64 * dt;
         let pt = make_point(t_now, pos, vel);
 
         let rel_e = ((pt.energy_kms2 - e0) / e_scale).abs();
@@ -1259,25 +1270,44 @@ fn generate_fardal_stream(req: &GalpyToolkitRequest) -> Vec<StreamParticle> {
     // 1. Integrate progenitor along the full orbit and record snapshots
     let mut prog_pos = [req.initial.x_kpc, req.initial.y_kpc, req.initial.z_kpc];
     let mut prog_vel = [req.initial.vx_kms, req.initial.vy_kms, req.initial.vz_kms];
+    let mut prog_acc = if matches!(req.integrator, IntegratorKind::Leapfrog) {
+        acceleration(&req.potential, prog_pos[0], prog_pos[1], prog_pos[2], 0.0)
+    } else {
+        [0.0; 3]
+    };
     let mut prog_states = Vec::with_capacity(n_substeps_total + 1);
     prog_states.push((0.0_f64, prog_pos, prog_vel));
     for s in 1..=n_substeps_total {
         let t_prev = (s - 1) as f64 * dt;
+        let t_now = s as f64 * dt;
         match req.integrator {
-            IntegratorKind::Leapfrog => {
-                step_leapfrog(&req.potential, &mut prog_pos, &mut prog_vel, t_prev, dt)
-            }
+            IntegratorKind::Leapfrog => step_leapfrog_fsal(
+                &req.potential,
+                &mut prog_pos,
+                &mut prog_vel,
+                &mut prog_acc,
+                t_now,
+                dt,
+            ),
             IntegratorKind::Rk4 => {
                 step_rk4(&req.potential, &mut prog_pos, &mut prog_vel, t_prev, dt)
             }
         }
-        prog_states.push((s as f64 * dt, prog_pos, prog_vel));
+        prog_states.push((t_now, prog_pos, prog_vel));
+    }
+
+    struct StreamRelease {
+        idx: usize,
+        t_rel: f64,
+        pos: [f64; 3],
+        vel: [f64; 3],
+        arm_label: &'static str,
     }
 
     let mut rng = Rng64::new(req.stream.seed);
-    let mut particles = Vec::with_capacity(n_pairs * 2);
+    let mut releases: Vec<StreamRelease> = Vec::with_capacity(n_pairs * 2);
 
-    // 2. Release leading & trailing pairs across [0, 0.92 * t_total] and integrate to t_total
+    // 2. Pre-sample leading & trailing release states serially with rng for exact determinism
     for k in 0..n_pairs {
         let idx = ((k as f64 / n_pairs as f64) * (n_substeps_total as f64 * 0.92)) as usize;
         let idx = idx.min(n_substeps_total.saturating_sub(1));
@@ -1341,31 +1371,62 @@ fn generate_fardal_stream(req: &GalpyToolkitRequest) -> Vec<StreamParticle> {
             let dv_t = -sign * v_scale * (0.3 + 0.4 * rng.normal());
             let dv_z = v_scale * 0.4 * rng.normal();
 
-            let mut sp = [
+            let sp = [
                 p[0] + dr_off * r_hat[0] + dz_off * z_hat[0],
                 p[1] + dr_off * r_hat[1] + dz_off * z_hat[1],
                 p[2] + dr_off * r_hat[2] + dz_off * z_hat[2],
             ];
-            let mut sv = [
+            let sv = [
                 v[0] + dv_r * r_hat[0] + dv_t * t_hat[0] + dv_z * z_hat[0],
                 v[1] + dv_r * r_hat[1] + dv_t * t_hat[1] + dv_z * z_hat[1],
                 v[2] + dv_r * r_hat[2] + dv_t * t_hat[2] + dv_z * z_hat[2],
             ];
 
-            for s in idx..n_substeps_total {
-                let t_cur = s as f64 * dt;
-                match req.integrator {
-                    IntegratorKind::Leapfrog => {
-                        step_leapfrog(&req.potential, &mut sp, &mut sv, t_cur, dt)
+            releases.push(StreamRelease {
+                idx,
+                t_rel,
+                pos: sp,
+                vel: sv,
+                arm_label,
+            });
+        }
+    }
+
+    // 3. Integrate all independent stream particles in parallel to t_total
+    let potential = &req.potential;
+    let integrator = req.integrator;
+    let t_total_gyr = req.t_total_gyr;
+
+    releases
+        .into_par_iter()
+        .map(|rel| {
+            let StreamRelease {
+                idx,
+                t_rel,
+                pos: mut sp,
+                vel: mut sv,
+                arm_label,
+            } = rel;
+            match integrator {
+                IntegratorKind::Leapfrog => {
+                    let mut sa = acceleration(potential, sp[0], sp[1], sp[2], idx as f64 * dt);
+                    for s in idx..n_substeps_total {
+                        let t_next = (s + 1) as f64 * dt;
+                        step_leapfrog_fsal(potential, &mut sp, &mut sv, &mut sa, t_next, dt);
                     }
-                    IntegratorKind::Rk4 => step_rk4(&req.potential, &mut sp, &mut sv, t_cur, dt),
+                }
+                IntegratorKind::Rk4 => {
+                    for s in idx..n_substeps_total {
+                        let t_cur = s as f64 * dt;
+                        step_rk4(potential, &mut sp, &mut sv, t_cur, dt);
+                    }
                 }
             }
 
-            let phi_end = potential_value(&req.potential, sp[0], sp[1], sp[2], req.t_total_gyr);
+            let phi_end = potential_value(potential, sp[0], sp[1], sp[2], t_total_gyr);
             let ke_end = 0.5 * (sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2]);
             let lz_end = sp[0] * sv[1] - sp[1] * sv[0];
-            particles.push(StreamParticle {
+            StreamParticle {
                 x_kpc: sp[0],
                 y_kpc: sp[1],
                 z_kpc: sp[2],
@@ -1377,11 +1438,9 @@ fn generate_fardal_stream(req: &GalpyToolkitRequest) -> Vec<StreamParticle> {
                 lz_kpc_kms: lz_end,
                 release_t_gyr: t_rel,
                 arm: arm_label.to_string(),
-            });
-        }
-    }
-
-    particles
+            }
+        })
+        .collect()
 }
 
 /// Built-in realistic Galactic dynamics presets.
@@ -2307,6 +2366,77 @@ mod tests {
         if let Some(ver) = status.python_version {
             assert!(!ver.contains('/'));
             assert!(!ver.contains('\\'));
+        }
+    }
+
+    #[test]
+    fn leapfrog_fsal_and_parallel_fardal_stream_parity() {
+        fn ref_step_leapfrog(
+            cfg: &PotentialConfig,
+            pos: &mut [f64; 3],
+            vel: &mut [f64; 3],
+            t_gyr: f64,
+            dt_gyr: f64,
+        ) {
+            let half_dt = 0.5 * dt_gyr * KMS_GYR_TO_KPC;
+            let full_dt = dt_gyr * KMS_GYR_TO_KPC;
+            let a0 = acceleration(cfg, pos[0], pos[1], pos[2], t_gyr);
+            for i in 0..3 {
+                vel[i] += half_dt * a0[i];
+                pos[i] += full_dt * vel[i];
+            }
+            let a1 = acceleration(cfg, pos[0], pos[1], pos[2], t_gyr + dt_gyr);
+            for i in 0..3 {
+                vel[i] += half_dt * a1[i];
+            }
+        }
+
+        // Test both axisymmetric and rotating-bar potentials
+        for &include_bar in &[false, true] {
+            let cfg = PotentialConfig {
+                include_bar,
+                ..PotentialConfig::default()
+            };
+            let mut p_ref = [8.2, 0.5, 0.4];
+            let mut v_ref = [15.0, 215.0, 25.0];
+            let mut p_fsal = p_ref;
+            let mut v_fsal = v_ref;
+            let mut acc = acceleration(&cfg, p_fsal[0], p_fsal[1], p_fsal[2], 0.0);
+
+            let n_steps = 400usize;
+            let dt = 1.0 / n_steps as f64;
+            for step in 1..=n_steps {
+                let t_prev = (step - 1) as f64 * dt;
+                let t_now = step as f64 * dt;
+                ref_step_leapfrog(&cfg, &mut p_ref, &mut v_ref, t_prev, dt);
+                step_leapfrog_fsal(&cfg, &mut p_fsal, &mut v_fsal, &mut acc, t_now, dt);
+            }
+            for i in 0..3 {
+                let p_rel = (p_fsal[i] - p_ref[i]).abs() / p_ref[i].abs().max(1.0);
+                let v_rel = (v_fsal[i] - v_ref[i]).abs() / v_ref[i].abs().max(1.0);
+                assert!(
+                    p_rel <= 1e-12 && v_rel <= 1e-12,
+                    "FSAL leapfrog mismatch (bar={include_bar}, axis={i}): p_rel={p_rel}, v_rel={v_rel}"
+                );
+            }
+        }
+
+        // Parallel Fardal stream must be deterministic across repeated runs
+        let mut req = GalpyToolkitRequest::default();
+        req.stream.enabled = true;
+        req.stream.n_particles = 60;
+        req.stream.seed = 12345;
+        req.n_steps = 200;
+        let s1 = generate_fardal_stream(&req);
+        let s2 = generate_fardal_stream(&req);
+        assert_eq!(s1.len(), 60);
+        assert_eq!(s1.len(), s2.len());
+        for (a, b) in s1.iter().zip(s2.iter()) {
+            assert_eq!(a.x_kpc.to_bits(), b.x_kpc.to_bits());
+            assert_eq!(a.y_kpc.to_bits(), b.y_kpc.to_bits());
+            assert_eq!(a.z_kpc.to_bits(), b.z_kpc.to_bits());
+            assert_eq!(a.vx_kms.to_bits(), b.vx_kms.to_bits());
+            assert_eq!(a.arm, b.arm);
         }
     }
 }

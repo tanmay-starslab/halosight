@@ -7,6 +7,7 @@
 //! and `pluto.ini` input-deck exporters, BibTeX citations, and a cached,
 //! bounded-timeout local Athena++ / PLUTO binary probe.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -903,79 +904,126 @@ fn reconstruct_face(w: Prim, slope: Prim, half_sign: f64) -> Prim {
     }
 }
 
+/// Reusable per-sweep scratch buffers to eliminate per-sweep heap allocations
+/// in 1D RK2 and 2D Strang-split sweeps.
+struct SweepScratch {
+    prims: Vec<Prim>,
+    slopes: Vec<Prim>,
+    fluxes: Vec<Cons>,
+    next: Vec<Cons>,
+}
+
+impl SweepScratch {
+    fn new(n: usize) -> Self {
+        Self {
+            prims: vec![Prim::default(); n],
+            slopes: vec![Prim::default(); n],
+            fluxes: vec![Cons::default(); n + 1],
+            next: vec![Cons::default(); n],
+        }
+    }
+
+    fn ensure_len(&mut self, n: usize) {
+        if self.prims.len() != n {
+            self.prims.resize(n, Prim::default());
+            self.slopes.resize(n, Prim::default());
+            self.fluxes.resize(n + 1, Cons::default());
+            self.next.resize(n, Cons::default());
+        }
+    }
+}
+
 /// Perform a 1D conservative finite-volume sweep on a slice of `n` cells with
-/// either periodic or zero-gradient outflow boundaries.
-/// Returns `(updated_cells, left_boundary_flux, right_boundary_flux)`.
-fn sweep_1d(
+/// either periodic or zero-gradient outflow boundaries, writing updated cells
+/// into `scratch.next[..n]` and returning `(left_boundary_flux, right_boundary_flux)`.
+#[allow(clippy::too_many_arguments)]
+fn sweep_1d_into(
     cells: &[Cons],
+    scratch: &mut SweepScratch,
     dx: f64,
     dt: f64,
     gamma: f64,
     solver: RiemannSolverKind,
     limiter: SlopeLimiterKind,
     periodic: bool,
-) -> (Vec<Cons>, Cons, Cons) {
+) -> (Cons, Cons) {
     let n = cells.len();
-    let prims: Vec<Prim> = cells.iter().map(|&u| Prim::from_cons(u, gamma)).collect();
+    if n == 0 {
+        return (Cons::default(), Cons::default());
+    }
+    scratch.ensure_len(n);
 
-    let get_prim = |idx: isize| -> Prim {
-        if periodic {
-            let m = ((idx % n as isize) + n as isize) as usize % n;
-            prims[m]
-        } else {
-            let clamped = idx.clamp(0, (n as isize) - 1) as usize;
-            prims[clamped]
+    let prims = &mut scratch.prims[..n];
+    for (p, &u) in prims.iter_mut().zip(cells.iter()) {
+        *p = Prim::from_cons(u, gamma);
+    }
+
+    let slopes = &mut scratch.slopes[..n];
+    if n == 1 {
+        slopes[0] = slope_prim(prims[0], prims[0], prims[0], limiter);
+    } else {
+        let left0 = if periodic { prims[n - 1] } else { prims[0] };
+        slopes[0] = slope_prim(left0, prims[0], prims[1], limiter);
+        for i in 1..(n - 1) {
+            slopes[i] = slope_prim(prims[i - 1], prims[i], prims[i + 1], limiter);
         }
-    };
-
-    let mut slopes = vec![Prim::default(); n];
-    for i in 0..n {
-        let ii = i as isize;
-        slopes[i] = slope_prim(get_prim(ii - 1), prims[i], get_prim(ii + 1), limiter);
+        let right_last = if periodic { prims[0] } else { prims[n - 1] };
+        slopes[n - 1] = slope_prim(prims[n - 2], prims[n - 1], right_last, limiter);
     }
 
     // Compute n + 1 interface fluxes F_{i - 1/2} for i = 0..=n
-    let mut fluxes = vec![Cons::default(); n + 1];
-    for i in 0..=n {
-        let (wl, wr) = if i == 0 {
-            if periodic {
-                (
-                    reconstruct_face(prims[n - 1], slopes[n - 1], 0.5),
-                    reconstruct_face(prims[0], slopes[0], -0.5),
-                )
-            } else {
-                (prims[0], prims[0])
-            }
-        } else if i == n {
-            if periodic {
-                (
-                    reconstruct_face(prims[n - 1], slopes[n - 1], 0.5),
-                    reconstruct_face(prims[0], slopes[0], -0.5),
-                )
-            } else {
-                (prims[n - 1], prims[n - 1])
-            }
-        } else {
-            (
-                reconstruct_face(prims[i - 1], slopes[i - 1], 0.5),
-                reconstruct_face(prims[i], slopes[i], -0.5),
-            )
-        };
+    let fluxes = &mut scratch.fluxes[..=n];
+    let (wl0, wr0) = if periodic {
+        (
+            reconstruct_face(prims[n - 1], slopes[n - 1], 0.5),
+            reconstruct_face(prims[0], slopes[0], -0.5),
+        )
+    } else {
+        (prims[0], prims[0])
+    };
+    fluxes[0] = riemann_flux_x(wl0, wr0, gamma, solver);
+
+    for i in 1..n {
+        let wl = reconstruct_face(prims[i - 1], slopes[i - 1], 0.5);
+        let wr = reconstruct_face(prims[i], slopes[i], -0.5);
         fluxes[i] = riemann_flux_x(wl, wr, gamma, solver);
     }
 
+    // In periodic mode the right seam (i == n) is identical to the left seam (i == 0).
+    if periodic {
+        fluxes[n] = fluxes[0];
+    } else {
+        fluxes[n] = riemann_flux_x(prims[n - 1], prims[n - 1], gamma, solver);
+    }
+
     let dtdx = dt / dx;
-    let mut next = Vec::with_capacity(n);
+    let next = &mut scratch.next[..n];
     for i in 0..n {
         let df = fluxes[i + 1].sub(fluxes[i]);
         let mut u_new = cells[i].add_scaled(df, -dtdx);
         if !u_new.rho.is_finite() || u_new.rho < RHO_FLOOR {
             u_new.rho = RHO_FLOOR;
         }
-        next.push(u_new);
+        next[i] = u_new;
     }
 
-    (next, fluxes[0], fluxes[n])
+    (fluxes[0], fluxes[n])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sweep_1d_in_place(
+    cells: &mut [Cons],
+    scratch: &mut SweepScratch,
+    dx: f64,
+    dt: f64,
+    gamma: f64,
+    solver: RiemannSolverKind,
+    limiter: SlopeLimiterKind,
+    periodic: bool,
+) -> (Cons, Cons) {
+    let bdy = sweep_1d_into(cells, scratch, dx, dt, gamma, solver, limiter, periodic);
+    cells.copy_from_slice(&scratch.next[..cells.len()]);
+    bdy
 }
 
 /// Run a 1D shock-tube simulation (Sod or Brio-Wu) with RK2 time integration.
@@ -1065,6 +1113,8 @@ fn simulate_1d(cfg: &AthenaRunRequest) -> (Vec<Profile1DSample>, ConservationDia
     let mut t = 0.0;
     let mut steps = 0;
     let mut last_dt = 0.0;
+    let mut scratch = SweepScratch::new(n);
+    let mut stage1 = vec![Cons::default(); n];
 
     while t < cfg.t_end && steps < cfg.max_steps {
         let mut max_speed = 1e-6_f64;
@@ -1083,9 +1133,10 @@ fn simulate_1d(cfg: &AthenaRunRequest) -> (Vec<Profile1DSample>, ConservationDia
             break;
         }
 
-        // RK2 (Heun) conservative update
-        let (stage1, fl1, fr1) = sweep_1d(
+        // RK2 (Heun) conservative update using reusable scratch buffers
+        let (fl1, fr1) = sweep_1d_into(
             &cells,
+            &mut scratch,
             dx,
             dt,
             gamma,
@@ -1093,8 +1144,10 @@ fn simulate_1d(cfg: &AthenaRunRequest) -> (Vec<Profile1DSample>, ConservationDia
             cfg.slope_limiter,
             periodic,
         );
-        let (stage2, fl2, fr2) = sweep_1d(
+        stage1.copy_from_slice(&scratch.next[..n]);
+        let (fl2, fr2) = sweep_1d_into(
             &stage1,
+            &mut scratch,
             dx,
             dt,
             gamma,
@@ -1102,8 +1155,8 @@ fn simulate_1d(cfg: &AthenaRunRequest) -> (Vec<Profile1DSample>, ConservationDia
             cfg.slope_limiter,
             periodic,
         );
-        for i in 0..n {
-            cells[i] = cells[i].average(stage2[i]);
+        for (cell, &s2) in cells.iter_mut().zip(scratch.next[..n].iter()) {
+            *cell = cell.average(s2);
         }
 
         // Track exact boundary flux integrals for conservation verification
@@ -1298,55 +1351,67 @@ fn simulate_2d(
     let mut t = 0.0;
     let mut steps = 0;
     let mut last_dt = 0.0;
+    let mut transposed = vec![Cons::default(); nx * ny];
+    let riemann_solver = cfg.riemann_solver;
+    let slope_limiter = cfg.slope_limiter;
 
     let sweep_x_all = |g: &mut [Cons], dt_step: f64| {
-        for j in 0..ny {
-            let row = &g[j * nx..(j + 1) * nx];
-            let (updated, _, _) = sweep_1d(
-                row,
-                dx,
-                dt_step,
-                gamma,
-                cfg.riemann_solver,
-                cfg.slope_limiter,
-                periodic,
-            );
-            g[j * nx..(j + 1) * nx].copy_from_slice(&updated);
-        }
+        g.par_chunks_mut(nx).for_each_init(
+            || SweepScratch::new(nx),
+            |scratch, row| {
+                sweep_1d_in_place(
+                    row,
+                    scratch,
+                    dx,
+                    dt_step,
+                    gamma,
+                    riemann_solver,
+                    slope_limiter,
+                    periodic,
+                );
+            },
+        );
     };
 
-    let sweep_y_all = |g: &mut [Cons], dt_step: f64| {
-        let mut col = vec![Cons::default(); ny];
-        for i in 0..nx {
-            for j in 0..ny {
-                col[j] = g[j * nx + i].swap_xy();
+    let sweep_y_all = |g: &mut [Cons], trans: &mut [Cons], dt_step: f64| {
+        let g_ref: &[Cons] = g;
+        trans.par_chunks_mut(ny).enumerate().for_each_init(
+            || SweepScratch::new(ny),
+            |scratch, (i, col)| {
+                for j in 0..ny {
+                    col[j] = g_ref[j * nx + i].swap_xy();
+                }
+                sweep_1d_in_place(
+                    col,
+                    scratch,
+                    dy,
+                    dt_step,
+                    gamma,
+                    riemann_solver,
+                    slope_limiter,
+                    periodic,
+                );
+            },
+        );
+        let trans_ref: &[Cons] = trans;
+        g.par_chunks_mut(nx).enumerate().for_each(|(j, row)| {
+            for (i, cell) in row.iter_mut().enumerate() {
+                *cell = trans_ref[i * ny + j].swap_xy();
             }
-            let (updated, _, _) = sweep_1d(
-                &col,
-                dy,
-                dt_step,
-                gamma,
-                cfg.riemann_solver,
-                cfg.slope_limiter,
-                periodic,
-            );
-            for j in 0..ny {
-                g[j * nx + i] = updated[j].swap_xy();
-            }
-        }
+        });
     };
 
     while t < cfg.t_end && steps < cfg.max_steps {
-        let mut max_rate = 1e-6_f64;
-        for &u in &grid {
-            let w = Prim::from_cons(u, gamma);
-            let cfx = w.fast_speed_x(gamma);
-            let cfy = w.swap_xy().fast_speed_x(gamma);
-            let rate = (w.vx.abs() + cfx) / dx + (w.vy.abs() + cfy) / dy;
-            if rate.is_finite() && rate > max_rate {
-                max_rate = rate;
-            }
-        }
+        let max_rate = grid
+            .par_iter()
+            .map(|&u| {
+                let w = Prim::from_cons(u, gamma);
+                let cfx = w.fast_speed_x(gamma);
+                let cfy = w.swap_xy().fast_speed_x(gamma);
+                let rate = (w.vx.abs() + cfx) / dx + (w.vy.abs() + cfy) / dy;
+                if rate.is_finite() { rate } else { 1e-6_f64 }
+            })
+            .reduce(|| 1e-6_f64, f64::max);
         let mut dt = cfg.cfl / max_rate;
         if t + dt > cfg.t_end {
             dt = cfg.t_end - t;
@@ -1358,9 +1423,9 @@ fn simulate_2d(
         // Strang-alternating dimensional split keeps exact conservation in periodic 2D
         if steps % 2 == 0 {
             sweep_x_all(&mut grid, dt);
-            sweep_y_all(&mut grid, dt);
+            sweep_y_all(&mut grid, &mut transposed, dt);
         } else {
-            sweep_y_all(&mut grid, dt);
+            sweep_y_all(&mut grid, &mut transposed, dt);
             sweep_x_all(&mut grid, dt);
         }
 
@@ -2027,6 +2092,122 @@ mod tests {
         if let Some(ref v) = status.pluto_version {
             assert!(!v.contains('/'));
             assert!(!v.contains('\\'));
+        }
+    }
+
+    #[test]
+    fn sweep_1d_scratch_and_periodic_seam_parity() {
+        // Reference naive sweep_1d (original per-call allocation & duplicate periodic seam)
+        fn ref_sweep_1d(
+            cells: &[Cons],
+            dx: f64,
+            dt: f64,
+            gamma: f64,
+            solver: RiemannSolverKind,
+            limiter: SlopeLimiterKind,
+            periodic: bool,
+        ) -> (Vec<Cons>, Cons, Cons) {
+            let n = cells.len();
+            let prims: Vec<Prim> = cells.iter().map(|&u| Prim::from_cons(u, gamma)).collect();
+            let get_prim = |idx: isize| -> Prim {
+                if periodic {
+                    let m = ((idx % n as isize) + n as isize) as usize % n;
+                    prims[m]
+                } else {
+                    prims[idx.clamp(0, (n as isize) - 1) as usize]
+                }
+            };
+            let mut slopes = vec![Prim::default(); n];
+            for i in 0..n {
+                let ii = i as isize;
+                slopes[i] = slope_prim(get_prim(ii - 1), prims[i], get_prim(ii + 1), limiter);
+            }
+            let mut fluxes = vec![Cons::default(); n + 1];
+            for i in 0..=n {
+                let (wl, wr) = if i == 0 || i == n {
+                    if periodic {
+                        (
+                            reconstruct_face(prims[n - 1], slopes[n - 1], 0.5),
+                            reconstruct_face(prims[0], slopes[0], -0.5),
+                        )
+                    } else if i == 0 {
+                        (prims[0], prims[0])
+                    } else {
+                        (prims[n - 1], prims[n - 1])
+                    }
+                } else {
+                    (
+                        reconstruct_face(prims[i - 1], slopes[i - 1], 0.5),
+                        reconstruct_face(prims[i], slopes[i], -0.5),
+                    )
+                };
+                fluxes[i] = riemann_flux_x(wl, wr, gamma, solver);
+            }
+            let dtdx = dt / dx;
+            let mut next = Vec::with_capacity(n);
+            for i in 0..n {
+                let df = fluxes[i + 1].sub(fluxes[i]);
+                let mut u_new = cells[i].add_scaled(df, -dtdx);
+                if !u_new.rho.is_finite() || u_new.rho < RHO_FLOOR {
+                    u_new.rho = RHO_FLOOR;
+                }
+                next.push(u_new);
+            }
+            (next, fluxes[0], fluxes[n])
+        }
+
+        let n = 48;
+        let gamma = 5.0 / 3.0;
+        let cells: Vec<Cons> = (0..n)
+            .map(|i| {
+                let x = (i as f64 + 0.5) / n as f64;
+                Prim {
+                    rho: 1.0 + 0.4 * (2.0 * std::f64::consts::PI * x).sin(),
+                    vx: 0.3 * (4.0 * std::f64::consts::PI * x).cos(),
+                    vy: -0.2 * (2.0 * std::f64::consts::PI * x).sin(),
+                    vz: 0.05,
+                    p: 1.5 + 0.3 * (2.0 * std::f64::consts::PI * x).cos(),
+                    bx: 0.75,
+                    by: 0.5 * (2.0 * std::f64::consts::PI * x).sin(),
+                    bz: 0.1,
+                }
+                .to_cons(gamma)
+            })
+            .collect();
+
+        let mut scratch = SweepScratch::new(1); // intentionally undersized to exercise ensure_len
+        for &periodic in &[true, false] {
+            for &solver in &[RiemannSolverKind::Hll, RiemannSolverKind::Hlld] {
+                for &limiter in &[
+                    SlopeLimiterKind::Mc,
+                    SlopeLimiterKind::Minmod,
+                    SlopeLimiterKind::None,
+                ] {
+                    let (ref_next, ref_fl, ref_fr) =
+                        ref_sweep_1d(&cells, 1.0 / n as f64, 0.002, gamma, solver, limiter, periodic);
+                    let (fl, fr) = sweep_1d_into(
+                        &cells,
+                        &mut scratch,
+                        1.0 / n as f64,
+                        0.002,
+                        gamma,
+                        solver,
+                        limiter,
+                        periodic,
+                    );
+                    assert_eq!(fl.rho.to_bits(), ref_fl.rho.to_bits());
+                    assert_eq!(fr.rho.to_bits(), ref_fr.rho.to_bits());
+                    assert_eq!(fl.e.to_bits(), ref_fl.e.to_bits());
+                    assert_eq!(fr.e.to_bits(), ref_fr.e.to_bits());
+                    for i in 0..n {
+                        assert_eq!(scratch.next[i].rho.to_bits(), ref_next[i].rho.to_bits());
+                        assert_eq!(scratch.next[i].mx.to_bits(), ref_next[i].mx.to_bits());
+                        assert_eq!(scratch.next[i].my.to_bits(), ref_next[i].my.to_bits());
+                        assert_eq!(scratch.next[i].e.to_bits(), ref_next[i].e.to_bits());
+                        assert_eq!(scratch.next[i].by.to_bits(), ref_next[i].by.to_bits());
+                    }
+                }
+            }
         }
     }
 }

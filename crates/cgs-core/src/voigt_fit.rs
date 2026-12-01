@@ -1322,82 +1322,91 @@ fn auto_seed_components(tr: &ResolvedTransition, max_k: usize) -> Vec<VoigtCompo
     out
 }
 
-/// Solve a linear system $M x = b$ ($n \times n$) via Gaussian elimination with partial pivoting.
-fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
-    let n = b.len();
-    if n == 0 || a.len() != n {
-        return Some(Vec::new());
+/// Solve a linear system $M x = b$ ($n \times n$, row-major flat buffer) in-place via
+/// Gaussian elimination with partial pivoting. Returns `false` if singular.
+fn solve_linear_system_flat(n: usize, a: &mut [f64], b: &mut [f64], x: &mut [f64]) -> bool {
+    if n == 0 {
+        return true;
+    }
+    if a.len() < n * n || b.len() < n || x.len() < n {
+        return false;
     }
     for col in 0..n {
         let mut pivot_row = col;
-        let mut pivot_abs = a[col][col].abs();
-        for (row, r_vals) in a.iter().enumerate().skip(col + 1) {
-            let v = r_vals[col].abs();
+        let mut pivot_abs = a[col * n + col].abs();
+        for row in (col + 1)..n {
+            let v = a[row * n + col].abs();
             if v > pivot_abs {
                 pivot_abs = v;
                 pivot_row = row;
             }
         }
         if !pivot_abs.is_finite() || pivot_abs < 1e-18 {
-            return None;
+            return false;
         }
         if pivot_row != col {
-            a.swap(col, pivot_row);
+            for k in col..n {
+                a.swap(col * n + k, pivot_row * n + k);
+            }
             b.swap(col, pivot_row);
         }
-        let diag = a[col][col];
+        let diag = a[col * n + col];
         for row in (col + 1)..n {
-            let factor = a[row][col] / diag;
+            let factor = a[row * n + col] / diag;
             if factor == 0.0 {
                 continue;
             }
-            a[row][col] = 0.0;
+            a[row * n + col] = 0.0;
+            let col_off = col * n;
+            let row_off = row * n;
             for k in (col + 1)..n {
-                a[row][k] -= factor * a[col][k];
+                a[row_off + k] -= factor * a[col_off + k];
             }
             b[row] -= factor * b[col];
         }
     }
-    let mut x = vec![0.0_f64; n];
     for row in (0..n).rev() {
         let mut s = b[row];
+        let row_off = row * n;
         for k in (row + 1)..n {
-            s -= a[row][k] * x[k];
+            s -= a[row_off + k] * x[k];
         }
-        let d = a[row][row];
+        let d = a[row_off + row];
         if !d.is_finite() || d.abs() < 1e-18 {
-            return None;
+            return false;
         }
         x[row] = s / d;
     }
-    Some(x)
+    true
 }
 
-/// Invert a symmetric positive-(semi)definite $n \times n$ matrix via Gauss-Jordan with partial
-/// pivoting; falls back to tiny ridge regularization only if strictly rank-deficient.
-fn invert_matrix(mat: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let n = mat.len();
-    if n == 0 {
+/// Invert a symmetric positive-(semi)definite $n \times n$ matrix (row-major flat slice)
+/// via Gauss-Jordan with partial pivoting; falls back to tiny ridge regularization only
+/// if strictly rank-deficient.
+fn invert_matrix_flat(n: usize, mat: &[f64]) -> Vec<Vec<f64>> {
+    if n == 0 || mat.len() < n * n {
         return Vec::new();
     }
+    let cols = 2 * n;
+    let mut aug = vec![0.0_f64; n * cols];
     for &ridge in &[0.0, 1e-12, 1e-9, 1e-6, 1e-3] {
-        let mut aug = vec![vec![0.0_f64; 2 * n]; n];
+        aug.fill(0.0);
         for i in 0..n {
-            for j in 0..n {
-                aug[i][j] = mat[i][j];
-            }
+            let dst = i * cols;
+            let src = i * n;
+            aug[dst..dst + n].copy_from_slice(&mat[src..src + n]);
             if ridge > 0.0 {
-                aug[i][i] += ridge * mat[i][i].abs().max(1.0);
+                aug[dst + i] += ridge * mat[src + i].abs().max(1.0);
             }
-            aug[i][n + i] = 1.0;
+            aug[dst + n + i] = 1.0;
         }
 
         let mut ok = true;
         for col in 0..n {
             let mut pivot_row = col;
-            let mut pivot_abs = aug[col][col].abs();
-            for (row, r_vals) in aug.iter().enumerate().skip(col + 1) {
-                let v = r_vals[col].abs();
+            let mut pivot_abs = aug[col * cols + col].abs();
+            for row in (col + 1)..n {
+                let v = aug[row * cols + col].abs();
                 if v > pivot_abs {
                     pivot_abs = v;
                     pivot_row = row;
@@ -1408,32 +1417,35 @@ fn invert_matrix(mat: &[Vec<f64>]) -> Vec<Vec<f64>> {
                 break;
             }
             if pivot_row != col {
-                aug.swap(col, pivot_row);
+                for k in col..cols {
+                    aug.swap(col * cols + k, pivot_row * cols + k);
+                }
             }
-            let inv_diag = 1.0 / aug[col][col];
-            for val in aug[col].iter_mut().skip(col) {
-                *val *= inv_diag;
+            let col_off = col * cols;
+            let inv_diag = 1.0 / aug[col_off + col];
+            for k in col..cols {
+                aug[col_off + k] *= inv_diag;
             }
             for row in 0..n {
                 if row == col {
                     continue;
                 }
-                let factor = aug[row][col];
+                let row_off = row * cols;
+                let factor = aug[row_off + col];
                 if factor == 0.0 {
                     continue;
                 }
-                for k in col..(2 * n) {
-                    let sub = factor * aug[col][k];
-                    aug[row][k] -= sub;
+                for k in col..cols {
+                    let sub = factor * aug[col_off + k];
+                    aug[row_off + k] -= sub;
                 }
             }
         }
         if ok {
             let mut inv = vec![vec![0.0_f64; n]; n];
-            for i in 0..n {
-                for j in 0..n {
-                    inv[i][j] = aug[i][n + j];
-                }
+            for (i, row) in inv.iter_mut().enumerate() {
+                let src = i * cols + n;
+                row.copy_from_slice(&aug[src..src + n]);
             }
             return inv;
         }
@@ -1617,47 +1629,74 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
         .map(|t| t.mask.iter().filter(|&&m| m).count())
         .sum();
 
-    let eval_residuals_and_chi2 = |c_state: &[CompState],
-                                   u: &mut [f64],
-                                   h: &mut [f64],
-                                   tau: &mut [f64],
-                                   flux: &mut [f64]|
-     -> (Vec<f64>, f64, Vec<Vec<f64>>) {
-        let mut r = Vec::with_capacity(n_data);
+    // Pre-allocated scratch buffers hoisted outside the LM loop (zero per-iter/substep allocs)
+    let mut jac_flat = vec![0.0_f64; n_params * n_data];
+    let mut comp_taus_flat = vec![0.0_f64; n_comp * max_pix];
+    let mut tau_total_buf = vec![0.0_f64; max_pix];
+    let mut flux_total_buf = vec![0.0_f64; max_pix];
+    let mut c_plus = comps.clone();
+    let mut c_minus = comps.clone();
+    let mut cand_comps = comps.clone();
+    let mut h_flat = vec![0.0_f64; n_params * n_params];
+    let mut damped_flat = vec![0.0_f64; n_params * n_params];
+    let mut grad = vec![0.0_f64; n_params];
+    let mut rhs_buf = vec![0.0_f64; n_params];
+    let mut delta_buf = vec![0.0_f64; n_params];
+    let mut residuals = vec![0.0_f64; n_data];
+    let mut trial_res = vec![0.0_f64; n_data];
+    let mut models: Vec<Vec<f64>> = transitions
+        .iter()
+        .map(|t| vec![0.0_f64; t.vel_kms.len()])
+        .collect();
+    let mut trial_models: Vec<Vec<f64>> = transitions
+        .iter()
+        .map(|t| vec![0.0_f64; t.vel_kms.len()])
+        .collect();
+
+    let eval_residuals_and_chi2_into = |c_state: &[CompState],
+                                        u: &mut [f64],
+                                        h: &mut [f64],
+                                        tau: &mut [f64],
+                                        flux: &mut [f64],
+                                        res_out: &mut [f64],
+                                        models_out: &mut [Vec<f64>]|
+     -> f64 {
         let mut chi2 = 0.0_f64;
-        let mut models = Vec::with_capacity(transitions.len());
-        for tr in &transitions {
+        let mut r_idx = 0usize;
+        for (tr, m) in transitions.iter().zip(models_out.iter_mut()) {
             let n_tr = tr.vel_kms.len();
-            let mut m = vec![0.0_f64; n_tr];
-            eval_transition_model_into(tr, c_state, u, h, tau, flux, &mut m);
+            eval_transition_model_into(tr, c_state, u, h, tau, flux, m);
             for i in 0..n_tr {
                 if tr.mask[i] {
                     let ri = (tr.flux[i] - m[i]) / tr.flux_err[i];
                     chi2 += ri * ri;
-                    r.push(ri);
+                    res_out[r_idx] = ri;
+                    r_idx += 1;
                 }
             }
-            models.push(m);
         }
-        (r, chi2, models)
+        chi2
     };
 
-    let compute_jacobian = |c_state: &[CompState],
-                            u: &mut [f64],
-                            h: &mut [f64],
-                            tau_plus: &mut [f64],
-                            tau_minus: &mut [f64],
-                            flux_diff: &mut [f64],
-                            m_diff: &mut [f64]|
-     -> Vec<Vec<f64>> {
-        // J[p][data_idx] = (d M_i / d theta_p) / sigma_i
-        // Cache per-component tau profiles per transition to avoid O(K^2) redundant Voigt
-        // evaluations, and exploit linearity of LSF convolution L(F_+ - F_-) = L(F_+) - L(F_-)
-        // to cut LSF convolutions in half.
-        let mut jac = vec![vec![0.0_f64; n_data]; n_params];
-        let mut c_plus = c_state.to_vec();
-        let mut c_minus = c_state.to_vec();
-        let mut comp_taus: Vec<Vec<f64>> = vec![vec![0.0_f64; max_pix]; c_state.len()];
+    #[allow(clippy::too_many_arguments)]
+    let compute_jacobian_into = |c_state: &[CompState],
+                                 u: &mut [f64],
+                                 h: &mut [f64],
+                                 tau_plus: &mut [f64],
+                                 tau_minus: &mut [f64],
+                                 flux_diff: &mut [f64],
+                                 m_diff: &mut [f64],
+                                 comp_taus: &mut [f64],
+                                 tau_total: &mut [f64],
+                                 flux_total: &mut [f64],
+                                 c_p: &mut [CompState],
+                                 c_m: &mut [CompState],
+                                 jac: &mut [f64]| {
+        // J[p * n_data + data_idx] = (d M_i / d theta_p) / sigma_i
+        // Cache per-component tau profiles + tau_total + exp(-tau_total) once per transition:
+        // - LogN uses exact analytic derivative: dF/d(log10 N_k) = -ln(10) * tau_k * exp(-tau_tot)
+        // - V/B subtract only changed component(s) from tau_total (O(K*N_pix) total work)
+        jac.fill(0.0);
         let mut d_offset = 0usize;
 
         for tr in &transitions {
@@ -1666,96 +1705,92 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
             let lambda_cm = tr.lambda_rest_a * 1e-8;
             let coeff_tau = SQRT_PI_E2_OVER_MEC * tr.f_osc * lambda_cm;
 
+            tau_total[..n_tr].fill(0.0);
             for (ci, &c) in c_state.iter().enumerate() {
-                eval_single_component_tau_into(
-                    tr,
-                    c,
-                    lambda_cm,
-                    coeff_tau,
-                    u,
-                    h,
-                    &mut comp_taus[ci][..n_tr],
-                );
+                let ct = &mut comp_taus[ci * max_pix..ci * max_pix + n_tr];
+                eval_single_component_tau_into(tr, c, lambda_cm, coeff_tau, u, h, ct);
+                for i in 0..n_tr {
+                    tau_total[i] += ct[i];
+                }
+            }
+            for i in 0..n_tr {
+                flux_total[i] = (-tau_total[i].min(500.0)).exp();
             }
 
             for (p, &slot) in slots.iter().enumerate() {
-                c_plus.copy_from_slice(c_state);
-                c_minus.copy_from_slice(c_state);
-                let step = match slot {
-                    ParamSlot::V(idx) => {
-                        let h_step = 0.05;
-                        c_plus[idx].v = (c_state[idx].v + h_step).min(v_hi);
-                        c_minus[idx].v = (c_state[idx].v - h_step).max(v_lo);
-                        apply_ties(&mut c_plus, &guesses);
-                        apply_ties(&mut c_minus, &guesses);
-                        c_plus[idx].v - c_minus[idx].v
-                    }
-                    ParamSlot::LogN(idx) => {
-                        let h_step = 1.5e-3;
-                        c_plus[idx].log_n = (c_state[idx].log_n + h_step).min(LOG_N_MAX);
-                        c_minus[idx].log_n = (c_state[idx].log_n - h_step).max(LOG_N_MIN);
-                        c_plus[idx].log_n - c_minus[idx].log_n
-                    }
-                    ParamSlot::B(idx) => {
-                        let h_step = (0.005 * c_state[idx].b).clamp(0.02, 0.25);
-                        c_plus[idx].b = (c_state[idx].b + h_step).min(B_KMS_MAX);
-                        c_minus[idx].b = (c_state[idx].b - h_step).max(B_KMS_MIN);
-                        apply_ties(&mut c_plus, &guesses);
-                        apply_ties(&mut c_minus, &guesses);
-                        c_plus[idx].b - c_minus[idx].b
-                    }
-                };
-                if step.abs() < 1e-12 {
-                    continue;
-                }
-                let inv_step = 1.0 / step;
-
-                tau_plus[..n_tr].fill(0.0);
                 match slot {
                     ParamSlot::LogN(idx) => {
-                        // Optical depth scales linearly with N = 10^log_n; zero Voigt calls needed.
-                        for (ci, ct) in comp_taus.iter().enumerate() {
-                            if ci == idx {
-                                continue;
-                            }
-                            for i in 0..n_tr {
-                                tau_plus[i] += ct[i];
-                            }
-                        }
-                        let base_n = 10.0_f64.powf(c_state[idx].log_n.clamp(LOG_N_MIN, LOG_N_MAX));
-                        let scale_plus =
-                            10.0_f64.powf(c_plus[idx].log_n.clamp(LOG_N_MIN, LOG_N_MAX)) / base_n;
-                        let scale_minus =
-                            10.0_f64.powf(c_minus[idx].log_n.clamp(LOG_N_MIN, LOG_N_MAX)) / base_n;
-                        let ct_idx = &comp_taus[idx][..n_tr];
+                        // Exact analytic derivative: d(exp(-tau_tot))/d(log10 N_k) = -ln(10) * tau_k * exp(-tau_tot)
+                        let ct_idx = &comp_taus[idx * max_pix..idx * max_pix + n_tr];
                         for i in 0..n_tr {
-                            let base = tau_plus[i];
-                            tau_plus[i] = base + ct_idx[i] * scale_plus;
-                            tau_minus[i] = base + ct_idx[i] * scale_minus;
+                            flux_diff[i] = if tau_total[i] < 500.0 {
+                                -std::f64::consts::LN_10 * ct_idx[i] * flux_total[i]
+                            } else {
+                                0.0
+                            };
+                        }
+                        tr.lsf_plan
+                            .convolve_into(&flux_diff[..n_tr], &mut m_diff[..n_tr]);
+
+                        let jac_row = &mut jac[p * n_data..(p + 1) * n_data];
+                        let mut d_idx = d_offset;
+                        for i in 0..n_tr {
+                            if tr.mask[i] {
+                                jac_row[d_idx] = m_diff[i] / tr.flux_err[i];
+                                d_idx += 1;
+                            }
                         }
                     }
-                    ParamSlot::V(_) | ParamSlot::B(_) => {
-                        for (ci, ct) in comp_taus.iter().enumerate() {
-                            let unchanged = c_plus[ci].v == c_state[ci].v
-                                && c_plus[ci].b == c_state[ci].b
-                                && c_minus[ci].v == c_state[ci].v
-                                && c_minus[ci].b == c_state[ci].b;
-                            if unchanged {
+                    ParamSlot::V(idx) | ParamSlot::B(idx) => {
+                        c_p.copy_from_slice(c_state);
+                        c_m.copy_from_slice(c_state);
+                        let step = match slot {
+                            ParamSlot::V(_) => {
+                                let h_step = 0.05;
+                                c_p[idx].v = (c_state[idx].v + h_step).min(v_hi);
+                                c_m[idx].v = (c_state[idx].v - h_step).max(v_lo);
+                                apply_ties(c_p, &guesses);
+                                apply_ties(c_m, &guesses);
+                                c_p[idx].v - c_m[idx].v
+                            }
+                            ParamSlot::B(_) => {
+                                let h_step = (0.005 * c_state[idx].b).clamp(0.02, 0.25);
+                                c_p[idx].b = (c_state[idx].b + h_step).min(B_KMS_MAX);
+                                c_m[idx].b = (c_state[idx].b - h_step).max(B_KMS_MIN);
+                                apply_ties(c_p, &guesses);
+                                apply_ties(c_m, &guesses);
+                                c_p[idx].b - c_m[idx].b
+                            }
+                            ParamSlot::LogN(_) => unreachable!(),
+                        };
+                        if step.abs() < 1e-12 {
+                            continue;
+                        }
+                        let inv_step = 1.0 / step;
+
+                        tau_plus[..n_tr].copy_from_slice(&tau_total[..n_tr]);
+                        for ci in 0..c_state.len() {
+                            let changed = c_p[ci].v != c_state[ci].v
+                                || c_p[ci].b != c_state[ci].b
+                                || c_m[ci].v != c_state[ci].v
+                                || c_m[ci].b != c_state[ci].b;
+                            if changed {
+                                let ct = &comp_taus[ci * max_pix..ci * max_pix + n_tr];
                                 for i in 0..n_tr {
-                                    tau_plus[i] += ct[i];
+                                    tau_plus[i] = (tau_plus[i] - ct[i]).max(0.0);
                                 }
                             }
                         }
                         tau_minus[..n_tr].copy_from_slice(&tau_plus[..n_tr]);
                         for ci in 0..c_state.len() {
-                            let changed = c_plus[ci].v != c_state[ci].v
-                                || c_plus[ci].b != c_state[ci].b
-                                || c_minus[ci].v != c_state[ci].v
-                                || c_minus[ci].b != c_state[ci].b;
+                            let changed = c_p[ci].v != c_state[ci].v
+                                || c_p[ci].b != c_state[ci].b
+                                || c_m[ci].v != c_state[ci].v
+                                || c_m[ci].b != c_state[ci].b;
                             if changed {
                                 add_single_component_tau_into(
                                     tr,
-                                    c_plus[ci],
+                                    c_p[ci],
                                     lambda_cm,
                                     coeff_tau,
                                     u,
@@ -1764,7 +1799,7 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
                                 );
                                 add_single_component_tau_into(
                                     tr,
-                                    c_minus[ci],
+                                    c_m[ci],
                                     lambda_cm,
                                     coeff_tau,
                                     u,
@@ -1773,40 +1808,49 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
                                 );
                             }
                         }
-                    }
-                }
 
-                for i in 0..n_tr {
-                    flux_diff[i] = (-tau_plus[i].min(500.0)).exp() - (-tau_minus[i].min(500.0)).exp();
-                }
-                tr.lsf_plan
-                    .convolve_into(&flux_diff[..n_tr], &mut m_diff[..n_tr]);
+                        for i in 0..n_tr {
+                            flux_diff[i] =
+                                (-tau_plus[i].min(500.0)).exp() - (-tau_minus[i].min(500.0)).exp();
+                        }
+                        tr.lsf_plan
+                            .convolve_into(&flux_diff[..n_tr], &mut m_diff[..n_tr]);
 
-                let mut d_idx = d_offset;
-                for i in 0..n_tr {
-                    if tr.mask[i] {
-                        jac[p][d_idx] = m_diff[i] * inv_step / tr.flux_err[i];
-                        d_idx += 1;
+                        let jac_row = &mut jac[p * n_data..(p + 1) * n_data];
+                        let mut d_idx = d_offset;
+                        for i in 0..n_tr {
+                            if tr.mask[i] {
+                                jac_row[d_idx] = m_diff[i] * inv_step / tr.flux_err[i];
+                                d_idx += 1;
+                            }
+                        }
                     }
                 }
             }
             d_offset += n_tr_masked;
         }
-        jac
     };
 
-    let (mut residuals, mut chi2, mut models) =
-        eval_residuals_and_chi2(&comps, &mut u_buf, &mut h_buf, &mut tau_buf, &mut flux_buf);
+    let mut chi2 = eval_residuals_and_chi2_into(
+        &comps,
+        &mut u_buf,
+        &mut h_buf,
+        &mut tau_buf,
+        &mut flux_buf,
+        &mut residuals,
+        &mut models,
+    );
 
     let max_iter = req.max_iterations.unwrap_or(80).clamp(1, 200);
     let mut lambda = 1e-2_f64;
     let mut converged = n_params == 0;
     let mut iterations = 0usize;
+    let mut h_valid = false;
 
     if n_params > 0 {
         for iter in 0..max_iter {
             iterations = iter + 1;
-            let jac = compute_jacobian(
+            compute_jacobian_into(
                 &comps,
                 &mut u_buf,
                 &mut h_buf,
@@ -1814,84 +1858,95 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
                 &mut flux_buf,
                 &mut m_plus_buf,
                 &mut m_minus_buf,
+                &mut comp_taus_flat,
+                &mut tau_total_buf,
+                &mut flux_total_buf,
+                &mut c_plus,
+                &mut c_minus,
+                &mut jac_flat,
             );
 
             // Build normal matrix H = J^T J and gradient g = J^T r
-            let mut h_mat = vec![vec![0.0_f64; n_params]; n_params];
-            let mut grad = vec![0.0_f64; n_params];
             for p in 0..n_params {
-                let jp = &jac[p];
+                let jp = &jac_flat[p * n_data..(p + 1) * n_data];
                 let mut gp = 0.0_f64;
                 for k in 0..n_data {
                     gp += jp[k] * residuals[k];
                 }
                 grad[p] = gp;
                 for q in p..n_params {
-                    let jq = &jac[q];
+                    let jq = &jac_flat[q * n_data..(q + 1) * n_data];
                     let mut sum = 0.0_f64;
                     for k in 0..n_data {
                         sum += jp[k] * jq[k];
                     }
-                    h_mat[p][q] = sum;
-                    h_mat[q][p] = sum;
+                    h_flat[p * n_params + q] = sum;
+                    h_flat[q * n_params + p] = sum;
                 }
             }
+            h_valid = true;
 
             let mut accepted = false;
             for _sub in 0..12 {
-                let mut damped = h_mat.clone();
+                damped_flat.copy_from_slice(&h_flat);
                 for p in 0..n_params {
-                    let diag_scale = h_mat[p][p].abs().max(1e-4);
-                    damped[p][p] += lambda * diag_scale;
+                    let diag_scale = h_flat[p * n_params + p].abs().max(1e-4);
+                    damped_flat[p * n_params + p] += lambda * diag_scale;
                 }
-                let Some(delta) = solve_linear_system(damped, grad.clone()) else {
+                rhs_buf.copy_from_slice(&grad);
+                if !solve_linear_system_flat(n_params, &mut damped_flat, &mut rhs_buf, &mut delta_buf)
+                {
                     lambda = (lambda * 10.0).min(1e10);
                     continue;
-                };
+                }
 
                 // Clamp per-step trust region to prevent wild jumps on flat regions
-                let mut cand = comps.clone();
+                cand_comps.copy_from_slice(&comps);
                 let mut max_rel_step = 0.0_f64;
                 for (p, &slot) in slots.iter().enumerate() {
-                    let d = delta[p];
+                    let d = delta_buf[p];
                     if !d.is_finite() {
                         continue;
                     }
                     match slot {
                         ParamSlot::V(idx) => {
                             let step = d.clamp(-40.0, 40.0);
-                            cand[idx].v = (cand[idx].v + step).clamp(v_lo, v_hi);
+                            cand_comps[idx].v = (cand_comps[idx].v + step).clamp(v_lo, v_hi);
                             max_rel_step = max_rel_step.max(step.abs() / 10.0);
                         }
                         ParamSlot::LogN(idx) => {
                             let step = d.clamp(-1.0, 1.0);
-                            cand[idx].log_n = (cand[idx].log_n + step).clamp(LOG_N_MIN, LOG_N_MAX);
+                            cand_comps[idx].log_n =
+                                (cand_comps[idx].log_n + step).clamp(LOG_N_MIN, LOG_N_MAX);
                             max_rel_step = max_rel_step.max(step.abs());
                         }
                         ParamSlot::B(idx) => {
                             let step = d.clamp(-25.0, 25.0);
-                            cand[idx].b = (cand[idx].b + step).clamp(B_KMS_MIN, B_KMS_MAX);
+                            cand_comps[idx].b = (cand_comps[idx].b + step).clamp(B_KMS_MIN, B_KMS_MAX);
                             max_rel_step = max_rel_step.max(step.abs() / 10.0);
                         }
                     }
                 }
-                apply_ties(&mut cand, &guesses);
+                apply_ties(&mut cand_comps, &guesses);
 
-                let (cand_res, cand_chi2, cand_models) = eval_residuals_and_chi2(
-                    &cand,
+                let cand_chi2 = eval_residuals_and_chi2_into(
+                    &cand_comps,
                     &mut u_buf,
                     &mut h_buf,
                     &mut tau_buf,
                     &mut flux_buf,
+                    &mut trial_res,
+                    &mut trial_models,
                 );
                 if cand_chi2.is_finite() && cand_chi2 < chi2 {
                     let d_chi2 = chi2 - cand_chi2;
-                    comps = cand;
-                    residuals = cand_res;
-                    models = cand_models;
+                    comps.copy_from_slice(&cand_comps);
+                    std::mem::swap(&mut residuals, &mut trial_res);
+                    std::mem::swap(&mut models, &mut trial_models);
                     chi2 = cand_chi2;
                     lambda = (lambda / 3.0).max(1e-9);
                     accepted = true;
+                    h_valid = false;
                     if d_chi2 < 1e-7 * chi2.max(1.0) && max_rel_step < 1e-4 {
                         converged = true;
                     }
@@ -1915,27 +1970,36 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
 
     let cov_scale = chi2_red.max(1.0);
     let covariance: Vec<Vec<f64>> = if n_params > 0 {
-        let jac = compute_jacobian(
-            &comps,
-            &mut u_buf,
-            &mut h_buf,
-            &mut tau_buf,
-            &mut flux_buf,
-            &mut m_plus_buf,
-            &mut m_minus_buf,
-        );
-        let mut h_mat = vec![vec![0.0_f64; n_params]; n_params];
-        for p in 0..n_params {
-            for q in p..n_params {
-                let mut s = 0.0_f64;
-                for k in 0..n_data {
-                    s += jac[p][k] * jac[q][k];
+        if !h_valid {
+            compute_jacobian_into(
+                &comps,
+                &mut u_buf,
+                &mut h_buf,
+                &mut tau_buf,
+                &mut flux_buf,
+                &mut m_plus_buf,
+                &mut m_minus_buf,
+                &mut comp_taus_flat,
+                &mut tau_total_buf,
+                &mut flux_total_buf,
+                &mut c_plus,
+                &mut c_minus,
+                &mut jac_flat,
+            );
+            for p in 0..n_params {
+                let jp = &jac_flat[p * n_data..(p + 1) * n_data];
+                for q in p..n_params {
+                    let jq = &jac_flat[q * n_data..(q + 1) * n_data];
+                    let mut s = 0.0_f64;
+                    for k in 0..n_data {
+                        s += jp[k] * jq[k];
+                    }
+                    h_flat[p * n_params + q] = s;
+                    h_flat[q * n_params + p] = s;
                 }
-                h_mat[p][q] = s;
-                h_mat[q][p] = s;
             }
         }
-        let mut inv = invert_matrix(&h_mat);
+        let mut inv = invert_matrix_flat(n_params, &h_flat);
         for row in &mut inv {
             for val in row.iter_mut() {
                 *val *= cov_scale;
@@ -5516,5 +5580,189 @@ mod tests {
         data.resize(FITS_BLOCK_BYTES, 0);
         fits.extend_from_slice(&data);
         assert!(parse_fits_1d_spectrum(&fits, None, None, None, None).is_err());
+    }
+
+    #[test]
+    fn voigt_lm_flat_linear_algebra_and_analytic_logn_parity() {
+        // 1. Flat linear system solver & matrix inverter parity (<= 1e-12)
+        let n = 4usize;
+        let a_orig = vec![
+            4.0, 1.0, 0.5, 0.2,
+            1.0, 3.5, 0.3, 0.1,
+            0.5, 0.3, 2.5, 0.4,
+            0.2, 0.1, 0.4, 2.0,
+        ];
+        let b_orig = vec![1.5, -2.0, 3.0, 0.5];
+        let mut a = a_orig.clone();
+        let mut b = b_orig.clone();
+        let mut x = vec![0.0; n];
+        assert!(solve_linear_system_flat(n, &mut a, &mut b, &mut x));
+        for i in 0..n {
+            let mut ax_i = 0.0;
+            for j in 0..n {
+                ax_i += a_orig[i * n + j] * x[j];
+            }
+            assert!(
+                (ax_i - b_orig[i]).abs() <= 1e-12,
+                "solve_linear_system_flat residual too large at row {i}: {ax_i} vs {}",
+                b_orig[i]
+            );
+        }
+        let inv = invert_matrix_flat(n, &a_orig);
+        for i in 0..n {
+            for j in 0..n {
+                let mut prod = 0.0;
+                for (k, inv_row) in inv.iter().enumerate() {
+                    prod += a_orig[i * n + k] * inv_row[j];
+                }
+                let expected = if i == j { 1.0 } else { 0.0 };
+                assert!(
+                    (prod - expected).abs() <= 1e-12,
+                    "invert_matrix_flat error at ({i},{j}): {prod} vs {expected}"
+                );
+            }
+        }
+
+        // 2. Analytic LogN derivative matches central finite difference to <= 1e-10
+        //    and multi-component blended Voigt LM fit converges to true parameters
+        let n_pix = 121usize;
+        let vel: Vec<f64> = (0..n_pix).map(|i| -120.0 + 2.0 * (i as f64)).collect();
+        let true_comps = [
+            VoigtComponentGuess {
+                v_center_kms: -18.0,
+                log10_n_cm2: 14.1,
+                b_kms: 16.0,
+                fixed: false,
+                fix_v: false,
+                fix_log_n: false,
+                fix_b: false,
+                tie_v_to: None,
+                tie_b_to: None,
+            },
+            VoigtComponentGuess {
+                v_center_kms: 22.0,
+                log10_n_cm2: 13.7,
+                b_kms: 24.0,
+                fixed: false,
+                fix_v: false,
+                fix_log_n: false,
+                fix_b: false,
+                tie_v_to: None,
+                tie_b_to: None,
+            },
+        ];
+        let lam = 1031.9261_f64; // O VI 1032
+        let f_osc = 0.1325_f64;
+        let gamma = 4.17e8_f64;
+        let tr_state = ResolvedTransition {
+            line_id: "OVI_1032".to_string(),
+            label: "O VI 1032".to_string(),
+            vel_kms: vel.clone(),
+            flux: vec![1.0; n_pix],
+            flux_err: vec![0.02; n_pix],
+            mask: vec![true; n_pix],
+            lambda_rest_a: lam,
+            f_osc,
+            gamma_s: gamma,
+            lsf_plan: LsfPlan::build(n_pix, 2.0, lam, Some(20_000.0), None),
+        };
+        let comp_states = [
+            CompState { v: -18.0, log_n: 14.1, b: 16.0 },
+            CompState { v: 22.0, log_n: 13.7, b: 24.0 },
+        ];
+        let mut u = vec![0.0; n_pix];
+        let mut h = vec![0.0; n_pix];
+        let mut tau = vec![0.0; n_pix];
+        let mut flux = vec![0.0; n_pix];
+        let mut synth_flux = vec![0.0; n_pix];
+        eval_transition_model_into(
+            &tr_state,
+            &comp_states,
+            &mut u,
+            &mut h,
+            &mut tau,
+            &mut flux,
+            &mut synth_flux,
+        );
+
+        // Verify analytic dF/d(log10 N) vs high-precision central difference (h = 1e-6)
+        let h_fd = 1e-6;
+        let mut c_p = comp_states;
+        let mut c_m = comp_states;
+        c_p[0].log_n += h_fd;
+        c_m[0].log_n -= h_fd;
+        let mut m_p = vec![0.0; n_pix];
+        let mut m_m = vec![0.0; n_pix];
+        eval_transition_model_into(&tr_state, &c_p, &mut u, &mut h, &mut tau, &mut flux, &mut m_p);
+        eval_transition_model_into(&tr_state, &c_m, &mut u, &mut h, &mut tau, &mut flux, &mut m_m);
+        let lambda_cm = lam * 1e-8;
+        let coeff_tau = SQRT_PI_E2_OVER_MEC * f_osc * lambda_cm;
+        let mut tau0 = vec![0.0; n_pix];
+        let mut tau1 = vec![0.0; n_pix];
+        eval_single_component_tau_into(&tr_state, comp_states[0], lambda_cm, coeff_tau, &mut u, &mut h, &mut tau0);
+        eval_single_component_tau_into(&tr_state, comp_states[1], lambda_cm, coeff_tau, &mut u, &mut h, &mut tau1);
+        let raw_deriv: Vec<f64> = (0..n_pix)
+            .map(|i| {
+                let tt = tau0[i] + tau1[i];
+                -std::f64::consts::LN_10 * tau0[i] * (-tt).exp()
+            })
+            .collect();
+        let mut analytic_deriv = vec![0.0; n_pix];
+        tr_state.lsf_plan.convolve_into(&raw_deriv, &mut analytic_deriv);
+        for i in 0..n_pix {
+            let fd_deriv = (m_p[i] - m_m[i]) / (2.0 * h_fd);
+            assert!(
+                (analytic_deriv[i] - fd_deriv).abs() <= 1e-9,
+                "analytic LogN derivative mismatch at pixel {i}: analytic={} vs fd={}",
+                analytic_deriv[i],
+                fd_deriv
+            );
+        }
+
+        // Run full LM fit from perturbed initial guesses
+        let perturbed_guesses = vec![
+            VoigtComponentGuess {
+                v_center_kms: -14.0,
+                log10_n_cm2: 13.8,
+                b_kms: 20.0,
+                ..true_comps[0].clone()
+            },
+            VoigtComponentGuess {
+                v_center_kms: 26.0,
+                log10_n_cm2: 13.4,
+                b_kms: 19.0,
+                ..true_comps[1].clone()
+            },
+        ];
+        let req = VoigtLmRequest {
+            transitions: vec![TransitionSpectrumInput {
+                line_id: Some("OVI_1032".to_string()),
+                label: Some("O VI 1032".to_string()),
+                vel_kms: vel,
+                flux: synth_flux,
+                flux_err: vec![0.02; n_pix],
+                lambda_rest_a: Some(lam),
+                f_osc: Some(f_osc),
+                gamma_s: Some(gamma),
+                resolving_power: Some(20_000.0),
+                lsf: None,
+            }],
+            resolving_power: Some(20_000.0),
+            lsf: None,
+            initial_components: perturbed_guesses,
+            max_iterations: Some(80),
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            object_name: None,
+        };
+        let res = fit_voigt_lm(&req).expect("2-component Voigt LM fit should succeed");
+        assert!(res.converged, "expected convergence");
+        assert!(res.chi2 < 1e-6, "expected near-zero chi2 on noiseless data, got {}", res.chi2);
+        assert!((res.components[0].v_center_kms - (-18.0)).abs() < 1e-3);
+        assert!((res.components[0].log10_n_cm2 - 14.1).abs() < 1e-3);
+        assert!((res.components[0].b_kms - 16.0).abs() < 1e-3);
+        assert!((res.components[1].v_center_kms - 22.0).abs() < 1e-3);
+        assert!((res.components[1].log10_n_cm2 - 13.7).abs() < 1e-3);
+        assert!((res.components[1].b_kms - 24.0).abs() < 1e-3);
     }
 }
