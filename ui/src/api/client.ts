@@ -1385,14 +1385,53 @@ const hostedCompsBundleCache = new Map<string, ParsedComponentsBundle | null>();
 const hostedCompsBundleInFlight = new Map<string, Promise<ParsedComponentsBundle | null>>();
 const hostedSightlineCompsCache = new Map<string, CachedSightlineComponents>();
 
-function lruSet<K, V>(map: Map<K, V>, key: K, val: V, maxSize: number): void {
-  map.delete(key);
-  map.set(key, val);
+export interface ClientCacheLimits {
+  quotaMb: number;
+  catalogMax: number;
+  binMax: number;
+  compsBundleMax: number;
+  sightlineCompsMax: number;
+}
+
+export function computeClientCacheLimits(quotaMb: number): ClientCacheLimits {
+  const safeMb = Number.isFinite(quotaMb) ? Math.max(256, Math.min(4096, Math.round(quotaMb))) : 1024;
+  const scale = safeMb / 1024;
+  return {
+    quotaMb: safeMb,
+    catalogMax: Math.max(4, Math.round(24 * scale)),
+    binMax: Math.max(4, Math.round(32 * scale)),
+    compsBundleMax: Math.max(2, Math.round(8 * scale)),
+    sightlineCompsMax: Math.max(8, Math.round(64 * scale)),
+  };
+}
+
+let activeClientCacheLimits: ClientCacheLimits = computeClientCacheLimits(1024);
+
+function trimLruMap<K, V>(map: Map<K, V>, maxSize: number): void {
   while (map.size > maxSize) {
     const oldest = map.keys().next().value;
     if (oldest === undefined) break;
     map.delete(oldest);
   }
+}
+
+export function getClientCacheLimits(): ClientCacheLimits {
+  return { ...activeClientCacheLimits };
+}
+
+export function applyClientCacheQuota(quotaMb: number): ClientCacheLimits {
+  activeClientCacheLimits = computeClientCacheLimits(quotaMb);
+  trimLruMap(hostedCatalogCache, activeClientCacheLimits.catalogMax);
+  trimLruMap(hostedBinCache, activeClientCacheLimits.binMax);
+  trimLruMap(hostedCompsBundleCache, activeClientCacheLimits.compsBundleMax);
+  trimLruMap(hostedSightlineCompsCache, activeClientCacheLimits.sightlineCompsMax);
+  return { ...activeClientCacheLimits };
+}
+
+function lruSet<K, V>(map: Map<K, V>, key: K, val: V, maxSize: number): void {
+  map.delete(key);
+  map.set(key, val);
+  trimLruMap(map, maxSize);
 }
 
 async function fetchHostedCatalogCached(
@@ -1401,7 +1440,7 @@ async function fetchHostedCatalogCached(
 ): Promise<{ catalog: HostedCatalog; cacheStatus: string } | null> {
   const hit = hostedCatalogCache.get(baseUrl);
   if (hit) {
-    lruSet(hostedCatalogCache, baseUrl, hit, 24);
+    lruSet(hostedCatalogCache, baseUrl, hit, activeClientCacheLimits.catalogMax);
     return hit;
   }
   const existing = hostedCatalogInFlight.get(baseUrl);
@@ -1417,7 +1456,7 @@ async function fetchHostedCatalogCached(
       const cacheStatus =
         res.headers.get('x-cgs-cache') ?? res.headers.get('x-cgs-portal-source') ?? 'SSD';
       const entry = { catalog: raw, cacheStatus };
-      lruSet(hostedCatalogCache, baseUrl, entry, 24);
+      lruSet(hostedCatalogCache, baseUrl, entry, activeClientCacheLimits.catalogMax);
       return entry;
     } catch (err) {
       if (signal?.aborted) throw err;
@@ -1450,7 +1489,7 @@ async function fetchHostedBinCached(
   const key = `${baseUrl}|${sid}`;
   const hit = hostedBinCache.get(key);
   if (hit) {
-    lruSet(hostedBinCache, key, hit, 32);
+    lruSet(hostedBinCache, key, hit, activeClientCacheLimits.binMax);
     return hit;
   }
   const existing = hostedBinInFlight.get(key);
@@ -1466,7 +1505,7 @@ async function fetchHostedBinCached(
       const cacheStatus =
         res.headers.get('x-cgs-cache') ?? res.headers.get('x-cgs-portal-source') ?? 'SSD';
       const val = { decoded, cacheStatus };
-      lruSet(hostedBinCache, key, val, 32);
+      lruSet(hostedBinCache, key, val, activeClientCacheLimits.binMax);
       return val;
     } catch (err) {
       if (signal?.aborted) throw err;
@@ -1486,7 +1525,7 @@ async function fetchHostedComponentsBundleCached(
 ): Promise<ParsedComponentsBundle | null> {
   if (hostedCompsBundleCache.has(baseUrl)) {
     const val = hostedCompsBundleCache.get(baseUrl) ?? null;
-    lruSet(hostedCompsBundleCache, baseUrl, val, 8);
+    lruSet(hostedCompsBundleCache, baseUrl, val, activeClientCacheLimits.compsBundleMax);
     return val;
   }
   const existing = hostedCompsBundleInFlight.get(baseUrl);
@@ -1497,7 +1536,7 @@ async function fetchHostedComponentsBundleCached(
     try {
       const res = await fetch(url, { signal });
       if (!res.ok) {
-        lruSet(hostedCompsBundleCache, baseUrl, null, 8);
+        lruSet(hostedCompsBundleCache, baseUrl, null, activeClientCacheLimits.compsBundleMax);
         return null;
       }
       const raw = (await res.json()) as Record<string, unknown>;
@@ -1519,7 +1558,7 @@ async function fetchHostedComponentsBundleCached(
             ? (raw.aod as Record<string, Record<string, unknown>>)
             : {},
       };
-      lruSet(hostedCompsBundleCache, baseUrl, bundle, 8);
+      lruSet(hostedCompsBundleCache, baseUrl, bundle, activeClientCacheLimits.compsBundleMax);
       return bundle;
     } catch (err) {
       if (signal?.aborted) throw err;
@@ -1541,7 +1580,7 @@ async function fetchHostedSightlineComponents(
   const key = `${baseUrl}|${sid}`;
   const hit = hostedSightlineCompsCache.get(key);
   if (hit) {
-    lruSet(hostedSightlineCompsCache, key, hit, 64);
+    lruSet(hostedSightlineCompsCache, key, hit, activeClientCacheLimits.sightlineCompsMax);
     return hit;
   }
 
@@ -1552,7 +1591,7 @@ async function fetchHostedSightlineComponents(
       ? normalizeComponentsForEntry(bundle.entries[sid], bundle.compKeys, bundle.aod[sid])
       : {};
     const val: CachedSightlineComponents = { ions, atomic: bundle?.atomic ?? {} };
-    lruSet(hostedSightlineCompsCache, key, val, 64);
+    lruSet(hostedSightlineCompsCache, key, val, activeClientCacheLimits.sightlineCompsMax);
     return val;
   }
 
@@ -1587,7 +1626,7 @@ async function fetchHostedSightlineComponents(
           const topAod = (aodMap?.[sid] as Record<string, unknown> | undefined) ?? aodMap;
           const ions = normalizeComponentsForEntry(entryRaw, compKeys, topAod);
           const val: CachedSightlineComponents = { ions, atomic: parseAtomicMap(raw.params) };
-          lruSet(hostedSightlineCompsCache, key, val, 64);
+          lruSet(hostedSightlineCompsCache, key, val, activeClientCacheLimits.sightlineCompsMax);
           return val;
         }
       }
@@ -1602,7 +1641,7 @@ async function fetchHostedSightlineComponents(
     ? normalizeComponentsForEntry(bundle.entries[sid], bundle.compKeys, bundle.aod[sid])
     : {};
   const val: CachedSightlineComponents = { ions, atomic: bundle?.atomic ?? {} };
-  lruSet(hostedSightlineCompsCache, key, val, 64);
+  lruSet(hostedSightlineCompsCache, key, val, activeClientCacheLimits.sightlineCompsMax);
   return val;
 }
 

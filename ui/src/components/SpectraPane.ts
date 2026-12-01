@@ -97,6 +97,7 @@ import type {
 } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { bandResolvingPower, reconvolveServerSpectrum, serverIonIndex } from '../lib/lsf';
+import { getCosmologyPresetSpec, settingsStore } from '../state/settingsStore';
 import { modelChangeRecasts } from '../lib/castModel';
 import { drawMathText, escapeHtml, formatMathHtml, measureMathText } from '../utils/mathFormat';
 import {
@@ -2578,6 +2579,7 @@ export class SpectraPane {
   private unsubComparison!: () => void;
   private unsubObservatory!: () => void;
   private unsubShowExplanations!: () => void;
+  private unsubSettings: (() => void) | null = null;
   private intuitionStripEl!: HTMLElement;
   private intuitionBodyEl!: HTMLElement;
   private intuitionToggleBtn!: HTMLButtonElement;
@@ -2722,6 +2724,25 @@ export class SpectraPane {
     });
     this.unsubShowExplanations = subscribeShowExplanations(() => {
       this.syncPhysicalIntuition(store.get().uiMode);
+    });
+    this.unsubSettings = settingsStore.subscribe((_settings, changed) => {
+      if (changed.has('lsfMode')) {
+        const st = store.get();
+        if (this.lastSource === 'rust-local') {
+          this.reconvolveSpectra(st);
+          this.syncInspector();
+          this.draw();
+        } else {
+          void this.castRay();
+        }
+      }
+      if (changed.has('velocityFrame')) {
+        this.syncInspector();
+        this.syncProvenance(store.get());
+        this.draw();
+      } else if (changed.has('ionizationTable') || changed.has('cosmologyPreset')) {
+        this.syncProvenance(store.get());
+      }
     });
     window.addEventListener('message', this.onWindowMessageBound);
     window.addEventListener('cgs:select-sightline', this.onSelectSightlineBound);
@@ -3922,9 +3943,10 @@ export class SpectraPane {
   /** Re-convolve server spectra for the current R and S/N without another raycast. */
   private reconvolveSpectra(st: StudioState): void {
     const c = st.spectraControls;
+    const bypassLsf = settingsStore.get().lsfMode === 'none';
     this.spectra = this.spectra.map((sp, i) => {
       const idx = serverIonIndex(sp.ionId);
-      const r = bandResolvingPower(sp.band, c);
+      const r = bypassLsf ? 0 : bandResolvingPower(sp.band, c);
       return reconvolveServerSpectrum(sp, idx >= 0 ? idx : i, r, c.snr, this.lastNoiseSeed);
     });
     if (this.anomaliesDerived) this.lastAnomalies = this.deriveClientAnomalies(this.spectra);
@@ -7196,7 +7218,6 @@ export class SpectraPane {
               ),
             );
             const flux = spec.voigtFit[pix] ?? spec.intrinsic[pix] ?? 1;
-            const vTxt = formatSignedVelocity(this.hoverVel);
             let extraTxt = `logN ${spec.logNTotal.toFixed(2)}`;
             if (this.caliperRange) {
               const kin = computeWindowedKinematicsForIon(
@@ -7209,7 +7230,12 @@ export class SpectraPane {
                 kin.logNAod > 0 ? `${kin.saturated ? '>' : ''}${kin.logNAod.toFixed(2)}` : '—';
               extraTxt = `W ${formatCaliperEw(kin.ewMa)} mÅ  N ${nPart}`;
             }
-            this.hoverReadout.textContent = `${spec.label}  v = ${vTxt} km/s  F=${flux.toFixed(3)}  ${extraTxt}`;
+            const isObsFrame = settingsStore.get().velocityFrame === 'observed';
+            const zFrame = isObsFrame ? (getObservatoryState().zObs || store.get().activeObject.redshift || 0) : 0;
+            const vDisp = isObsFrame ? this.hoverVel * (1 + zFrame) : this.hoverVel;
+            const vTag = isObsFrame ? 'v_obs' : 'v';
+            const vDispTxt = formatSignedVelocity(vDisp);
+            this.hoverReadout.textContent = `${spec.label}  ${vTag} = ${vDispTxt} km/s  F=${flux.toFixed(3)}  ${extraTxt}`;
             this.hoverReadout.classList.add('visible');
             this.scheduleHoverHighlight(spec, this.hoverVel);
           } else {
@@ -7256,7 +7282,11 @@ export class SpectraPane {
           refMatch && Number.isFinite(spec.logNTotal) && Number.isFinite(refMatch.logNTotal)
             ? `  ΔlogN=${spec.logNTotal - refMatch.logNTotal >= 0 ? '+' : ''}${(spec.logNTotal - refMatch.logNTotal).toFixed(2)}`
             : '';
-        this.hoverReadout.textContent = `${spec.label}  v=${this.hoverVel >= 0 ? '+' : ''}${this.hoverVel.toFixed(0)} km/s  F=${flux.toFixed(3)}  logN=${spec.logNTotal.toFixed(2)}${deltaTxt}  EW=${spec.ewMilliA.toFixed(0)} mÅ`;
+        const isObsFrame = settingsStore.get().velocityFrame === 'observed';
+        const zFrame = isObsFrame ? (getObservatoryState().zObs || store.get().activeObject.redshift || 0) : 0;
+        const vDisp = isObsFrame ? this.hoverVel * (1 + zFrame) : this.hoverVel;
+        const vTag = isObsFrame ? 'v_obs' : 'v';
+        this.hoverReadout.textContent = `${spec.label}  ${vTag}=${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(0)} km/s  F=${flux.toFixed(3)}  logN=${spec.logNTotal.toFixed(2)}${deltaTxt}  EW=${spec.ewMilliA.toFixed(0)} mÅ`;
         this.hoverReadout.classList.add('visible');
         this.scheduleHoverHighlight(spec, this.hoverVel);
         this.draw();
@@ -7564,6 +7594,20 @@ export class SpectraPane {
         this.provenanceDetailEl.setAttribute('data-tip-title', modeLabel);
         this.provenanceDetailEl.setAttribute('data-tip', 'Live Rust SALSA + CLOUDY synthesis.');
       }
+
+      const physSettings = settingsStore.get();
+      const cosmo = getCosmologyPresetSpec(physSettings.cosmologyPreset);
+      const ionTableTag = physSettings.ionizationTable.toUpperCase();
+      const frameTag = physSettings.velocityFrame === 'observed' ? 'obs' : 'rest';
+      this.provenanceDetailEl.dataset.ionizationTable = physSettings.ionizationTable;
+      this.provenanceDetailEl.dataset.cosmologyPreset = physSettings.cosmologyPreset;
+      this.provenanceDetailEl.dataset.velocityFrame = physSettings.velocityFrame;
+      const existingTip = this.provenanceDetailEl.getAttribute('data-tip') ?? '';
+      const physSummary = `${ionTableTag} | ${cosmo.label} (H0=${cosmo.H0}) | ${frameTag} frame`;
+      this.provenanceDetailEl.setAttribute(
+        'data-tip',
+        existingTip ? `${existingTip} (${physSummary})` : physSummary,
+      );
     }
 
     const activeBText =
@@ -8239,6 +8283,7 @@ export class SpectraPane {
   }
 
   private getVisibleSpectra(): IonSpectrum[] {
+    if (this.viewMode === 'detectability') return this.spectra;
     const filter = store.get().spectraControls.bandFilter;
     if (filter === 'ALL') return this.spectra;
     return this.spectra.filter((s) => s.band === filter);
@@ -9825,6 +9870,8 @@ export class SpectraPane {
     this.unsubCompareMode();
     this.unsubObservatory();
     this.unsubShowExplanations();
+    this.unsubSettings?.();
+    this.unsubSettings = null;
     this.unsubSelection();
     if (this.pendingFrame) {
       cancelAnimationFrame(this.pendingFrame);

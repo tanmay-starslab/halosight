@@ -1,4 +1,6 @@
 import type { ScaleId, ThemeMode } from '../types';
+import { applyClientCacheQuota } from '../api/client';
+import { setObservatoryPreset } from '../lib/observatories';
 import { uisfx } from '../utils/uisfx';
 import { store } from './store';
 
@@ -229,6 +231,111 @@ export type VelocityFrame = 'rest' | 'observed';
 export type IonizationTableId = 'hm12' | 'fg20' | 'cie';
 export type ContinuumOrder = 1 | 2 | 3 | 4;
 export type CosmologyPreset = 'planck18' | 'wmap9' | 'tng';
+
+export interface InstrumentPresetSpec {
+  id: InstrumentPreset;
+  label: string;
+  observatoryId: string;
+  rUV?: number;
+  rXray?: number;
+  snr: number;
+  uvLsf?: 'cos_g130m_lp4' | 'cos_g160m_lp4';
+}
+
+export const INSTRUMENT_PRESET_SPECS: Readonly<Record<InstrumentPreset, InstrumentPresetSpec>> = {
+  COS_G130M: {
+    id: 'COS_G130M',
+    label: 'HST/COS G130M',
+    observatoryId: 'hst-cos',
+    rUV: 18000,
+    snr: 25,
+    uvLsf: 'cos_g130m_lp4',
+  },
+  COS_G160M: {
+    id: 'COS_G160M',
+    label: 'HST/COS G160M',
+    observatoryId: 'hst-cos',
+    rUV: 18000,
+    snr: 25,
+    uvLsf: 'cos_g160m_lp4',
+  },
+  STIS_E140M: {
+    id: 'STIS_E140M',
+    label: 'HST/STIS E140M',
+    observatoryId: 'hst-cos',
+    rUV: 45800,
+    snr: 30,
+  },
+  HIRES: {
+    id: 'HIRES',
+    label: 'Keck/HIRES',
+    observatoryId: 'keck-hires',
+    rUV: 45000,
+    snr: 40,
+  },
+  UVES: {
+    id: 'UVES',
+    label: 'VLT/UVES',
+    observatoryId: 'vlt-uves',
+    rUV: 50000,
+    snr: 45,
+  },
+  XRISM_RESOLVE: {
+    id: 'XRISM_RESOLVE',
+    label: 'XRISM/Resolve',
+    observatoryId: 'athena-xifu',
+    rXray: 1200,
+    snr: 20,
+  },
+};
+
+export function getInstrumentPresetSpec(preset: InstrumentPreset): InstrumentPresetSpec {
+  return INSTRUMENT_PRESET_SPECS[preset] ?? INSTRUMENT_PRESET_SPECS.COS_G130M;
+}
+
+export interface CosmologyPresetSpec {
+  id: CosmologyPreset;
+  label: string;
+  H0: number;
+  omegaM: number;
+  omegaL: number;
+  omegaB: number;
+  h: number;
+}
+
+export const COSMOLOGY_PRESET_SPECS: Readonly<Record<CosmologyPreset, CosmologyPresetSpec>> = {
+  planck18: {
+    id: 'planck18',
+    label: 'Planck 18',
+    H0: 67.36,
+    omegaM: 0.3153,
+    omegaL: 0.6847,
+    omegaB: 0.0493,
+    h: 0.6736,
+  },
+  wmap9: {
+    id: 'wmap9',
+    label: 'WMAP9',
+    H0: 69.32,
+    omegaM: 0.2865,
+    omegaL: 0.7135,
+    omegaB: 0.04628,
+    h: 0.6932,
+  },
+  tng: {
+    id: 'tng',
+    label: 'TNG (Planck 15)',
+    H0: 67.74,
+    omegaM: 0.3089,
+    omegaL: 0.6911,
+    omegaB: 0.0486,
+    h: 0.6774,
+  },
+};
+
+export function getCosmologyPresetSpec(preset: CosmologyPreset): CosmologyPresetSpec {
+  return COSMOLOGY_PRESET_SPECS[preset] ?? COSMOLOGY_PRESET_SPECS.planck18;
+}
 
 export type CacheQuotaMb = 256 | 512 | 1024 | 2048 | 4096;
 
@@ -1339,7 +1446,7 @@ export class SettingsStore {
     };
 
     this.syncExternalStores(
-      new Set<keyof StudioSettings>(['theme', 'colorblindSafe', 'soundEnabled']),
+      new Set<keyof StudioSettings>(['theme', 'colorblindSafe', 'soundEnabled', 'cacheQuotaMb']),
     );
     this.applyDomAttributes();
     this.persist();
@@ -1620,6 +1727,24 @@ export class SettingsStore {
           this.syncingStore = false;
         }
       }
+
+      if (changed.has('defaultInstrument') || changed.has('lsfMode')) {
+        const spec = getInstrumentPresetSpec(this.state.defaultInstrument);
+        const uvLsf = this.state.lsfMode === 'instrument' ? spec.uvLsf : undefined;
+        const scPatch: Partial<ReturnType<typeof store.get>['spectraControls']> = { uvLsf };
+        if (changed.has('defaultInstrument')) {
+          if (spec.rUV !== undefined) scPatch.rUV = spec.rUV;
+          if (spec.rXray !== undefined) scPatch.rXray = spec.rXray;
+          scPatch.snr = spec.snr;
+          setObservatoryPreset(spec.observatoryId);
+        }
+        this.syncingStore = true;
+        try {
+          store.updateSpectraControls(scPatch);
+        } finally {
+          this.syncingStore = false;
+        }
+      }
     }
 
     if (!opts.skipSoundSync && changed.has('soundEnabled')) {
@@ -1631,6 +1756,10 @@ export class SettingsStore {
           this.syncingSound = false;
         }
       }
+    }
+
+    if (changed.has('cacheQuotaMb')) {
+      applyClientCacheQuota(this.state.cacheQuotaMb);
     }
   }
 
@@ -1657,6 +1786,13 @@ export class SettingsStore {
       el.dataset.terminalFontSize = String(s.terminalFontSize);
       el.dataset.terminalHeightPx = String(s.terminalHeightPx);
       el.dataset.terminalAutoSave = String(s.terminalAutoSaveArtifacts);
+      el.dataset.defaultInstrument = s.defaultInstrument;
+      el.dataset.lsfMode = s.lsfMode;
+      el.dataset.velocityFrame = s.velocityFrame;
+      el.dataset.ionizationTable = s.ionizationTable;
+      el.dataset.continuumOrder = String(s.continuumOrder);
+      el.dataset.cosmologyPreset = s.cosmologyPreset;
+      el.dataset.cacheQuotaMb = String(s.cacheQuotaMb);
       if (el === document.documentElement && el.style && typeof el.style.setProperty === 'function') {
         el.style.setProperty('--cgs-font-scale', `${(s.fontScale / 100).toFixed(2)}`);
         if (s.colorblindSafe) {

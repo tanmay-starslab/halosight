@@ -8,6 +8,7 @@ import {
   type HostedSightlineMeta,
 } from '../api/client';
 import { IONS_16 } from '../data/catalog';
+import { settingsStore } from '../state/settingsStore';
 import {
   computeSembachSavageKinematics,
   drawContinuumOverlay,
@@ -2429,7 +2430,8 @@ export class IonZoomModal {
   private caliperKinematicsSS: SembachSavageKinematics | null = null;
   private measureMode = false;
   private continuumMode = false;
-  private continuumDegree = 1;
+  private continuumDegree: number = settingsStore.get().continuumOrder;
+  private unsubscribeSettings: (() => void) | null = null;
   private continuumWindows: ContinuumWindow[] = [];
   private continuumFit: ContinuumFitResult | null = null;
   private continuumShowNormalized = false;
@@ -2529,6 +2531,33 @@ export class IonZoomModal {
         this.syncLineOverlayControls();
         this.draw();
       }
+    });
+
+    this.syncContinuumDegreeButtons();
+    this.unsubscribeSettings = settingsStore.subscribe((settings, changed) => {
+      if (changed.has('continuumOrder')) {
+        this.continuumDegree = settings.continuumOrder;
+        this.syncContinuumDegreeButtons();
+        if (this.openState && this.context) {
+          this.recomputeContinuumFit();
+          this.recomputeActiveKinematics();
+          this.recomputeCaliperKinematics();
+          this.syncHeaderAndTable();
+          this.draw();
+        }
+      }
+      if (changed.has('velocityFrame') && this.openState && this.context) {
+        this.syncHeaderAndTable();
+        this.draw();
+      }
+    });
+  }
+
+  private syncContinuumDegreeButtons(): void {
+    this.el.querySelectorAll<HTMLButtonElement>('[data-cont-deg]').forEach((b) => {
+      const active = Number(b.dataset.contDeg) === this.continuumDegree;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', String(active));
     });
   }
 
@@ -4145,6 +4174,8 @@ export class IonZoomModal {
     window.removeEventListener('keydown', this.onKeyDownBound);
     this.unsubscribeStore();
     this.unsubscribeObservatory();
+    this.unsubscribeSettings?.();
+    this.unsubscribeSettings = null;
     if (this.copyResetTimer !== null) {
       window.clearTimeout(this.copyResetTimer);
       this.copyResetTimer = null;
@@ -5023,13 +5054,20 @@ export class IonZoomModal {
     const tau = Math.max(0, -Math.log(Math.max(1e-4, Math.min(1, fMod))));
     const res = this.residualsNorm[idx] ?? 0;
 
+    const isObsFrame = settingsStore.get().velocityFrame === 'observed';
+    const zFrame = isObsFrame ? (getObservatoryState().zObs || this.getHostRedshift() || 0) : 0;
+    const vDisp = isObsFrame ? vKms * (1 + zFrame) : vKms;
+    const vTag = isObsFrame ? 'v_obs' : 'v';
+
     if (this.xAxisMode === 'wave') {
       const atom = getAtomicParams(spec);
-      const lam = velocityToRestWavelength(vKms, atom.lam0A);
+      const lamRest = velocityToRestWavelength(vKms, atom.lam0A);
+      const lam = isObsFrame ? lamRest * (1 + zFrame) : lamRest;
+      const lamTag = isObsFrame ? 'λ_obs' : 'λ_rest';
       const lamDec = atom.lam0A >= 100 ? 3 : 4;
-      this.hudEl.textContent = `λ_rest = ${lam.toFixed(lamDec)} Å (v = ${vKms >= 0 ? '+' : ''}${vKms.toFixed(1)} km/s)   F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})${cmpSuffix}   τ = ${tau.toFixed(3)}   O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
+      this.hudEl.textContent = `${lamTag} = ${lam.toFixed(lamDec)} Å (${vTag} = ${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(1)} km/s)   F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})${cmpSuffix}   τ = ${tau.toFixed(3)}   O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
     } else {
-      this.hudEl.textContent = `v = ${vKms >= 0 ? '+' : ''}${vKms.toFixed(1)} km/s   F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})${cmpSuffix}   τ = ${tau.toFixed(3)}   O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
+      this.hudEl.textContent = `${vTag} = ${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(1)} km/s   F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})${cmpSuffix}   τ = ${tau.toFixed(3)}   O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
     }
     this.hudEl.classList.add('visible');
   }
@@ -8176,6 +8214,8 @@ export class IonZoomModal {
     this.ro?.disconnect();
     this.ro = null;
     this.unsubscribeStore?.();
+    this.unsubscribeSettings?.();
+    this.unsubscribeSettings = null;
     this.el.remove();
   }
 }
