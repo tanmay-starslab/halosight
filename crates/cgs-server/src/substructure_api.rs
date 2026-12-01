@@ -272,7 +272,7 @@ mod tests {
     async fn test_substructure_endpoints_end_to_end() {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-w45b-test"),
+            crate::test_temp::unique_test_dir("cgs-w45b-test"),
         );
         let app = build_router(state);
 

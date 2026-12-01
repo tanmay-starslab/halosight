@@ -2259,3 +2259,68 @@ async fn skirt_toolkit_engines_handler() -> axum::response::Response {
             .into_response(),
     }
 }
+
+#[cfg(test)]
+pub(crate) mod test_temp {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// Return a unique test directory path scoped by PID and a process-wide atomic counter,
+    /// preventing collisions across parallel tests, concurrent `cargo test` runs, and multiple
+    /// users on shared hosts.
+    pub(crate) fn unique_test_dir(tag: &str) -> PathBuf {
+        let seq = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("{tag}-{}-{seq}", std::process::id()))
+    }
+
+    /// RAII-managed unique test directory that cleans itself up on drop.
+    pub(crate) struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        pub(crate) fn new(tag: &str) -> Self {
+            let path = unique_test_dir(tag);
+            let _ = std::fs::create_dir_all(&path);
+            Self(path)
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TestTempDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn unique_test_dir_scopes_by_pid_and_monotonic_counter() {
+        let a = unique_test_dir("cgs-scope-check");
+        let b = unique_test_dir("cgs-scope-check");
+        assert_ne!(a, b);
+        let pid = std::process::id().to_string();
+        assert!(a.to_string_lossy().contains(&pid));
+        assert!(b.to_string_lossy().contains(&pid));
+    }
+
+    #[test]
+    fn test_temp_dir_creates_and_cleans_up_on_drop() {
+        let dir_path = {
+            let dir = TestTempDir::new("cgs-raii-check");
+            let p = dir.path().to_path_buf();
+            assert!(p.is_dir());
+            std::fs::write(p.join("marker.txt"), b"ok").unwrap();
+            p
+        };
+        assert!(!dir_path.exists());
+    }
+}

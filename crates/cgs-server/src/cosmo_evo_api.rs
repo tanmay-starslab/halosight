@@ -254,7 +254,7 @@ mod tests {
     async fn test_cosmo_evo_all_routes_http_200_and_finite() {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-w61b-cosmo-evo-test"),
+            crate::test_temp::unique_test_dir("cgs-w61b-cosmo-evo-test"),
         );
         let app = build_router(state);
 

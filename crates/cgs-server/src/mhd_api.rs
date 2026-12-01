@@ -451,7 +451,7 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_router() -> axum::Router {
-        let state = AppState::new("nonexistent-ui-dir", std::env::temp_dir().join("cgs-w44a-test"));
+        let state = AppState::new("nonexistent-ui-dir", crate::test_temp::unique_test_dir("cgs-w44a-test"));
         build_router(state)
     }
 

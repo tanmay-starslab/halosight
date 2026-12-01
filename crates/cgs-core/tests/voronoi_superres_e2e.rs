@@ -6,11 +6,11 @@ use cgs_core::raycast::SpatialIndex;
 use cgs_core::snapshot::{GasSnapshot, SimFormat, SnapshotMeta};
 use cgs_core::volume::VolumeField;
 use cgs_core::voronoi_render::{
-    render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField,
+    render_voronoi_frame, render_voronoi_frame_with_row_hook, LocalVoronoiIndex, VoronoiCamera,
+    VoronoiField,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Once};
 
 const KPC_TO_CM: f64 = 3.085677581491367e21;
 
@@ -332,30 +332,52 @@ fn test_atomic_cancellation_aborts_immediately() {
         field: VoronoiField::ColumnDensityNh,
     };
 
-    // 1. Pre-bumped cancel token (token = 8 > seq = 7) must return None instantly
+    // 1. Pre-bumped cancel token (token = 8 > seq = 7) must return None before starting any row
     let token = Arc::new(AtomicU64::new(8));
-    let t0 = Instant::now();
-    let res = render_voronoi_frame(&idx, &snap, &cam, 1, Some(&token), 7);
+    let rows_started = AtomicUsize::new(0);
+    let res = render_voronoi_frame_with_row_hook(&idx, &snap, &cam, 1, Some(&token), 7, |_| {
+        rows_started.fetch_add(1, Ordering::SeqCst);
+    });
     assert!(res.is_none(), "Stale sequence must be cancelled immediately");
-    assert!(
-        t0.elapsed().as_secs_f64() * 1000.0 < 5.0,
-        "Pre-cancelled render must abort in < 5 ms"
+    assert_eq!(
+        rows_started.load(Ordering::SeqCst),
+        0,
+        "Pre-cancelled render must abort before starting any scanline"
     );
 
-    // 2. Concurrent mid-render cancellation from a background thread
+    // 2. Deterministic concurrent mid-render cancellation synchronized via barriers
     let live_token = Arc::new(AtomicU64::new(10));
+    let entered_render = Arc::new(Barrier::new(2));
+    let token_bumped = Arc::new(Barrier::new(2));
+    let sync_once = Once::new();
+
     let bumper = Arc::clone(&live_token);
+    let entered_bg = Arc::clone(&entered_render);
+    let bumped_bg = Arc::clone(&token_bumped);
     let handle = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        bumper.store(11, Ordering::Relaxed);
+        entered_bg.wait();
+        bumper.store(11, Ordering::SeqCst);
+        bumped_bg.wait();
     });
-    let t1 = Instant::now();
-    let aborted = render_voronoi_frame(&idx, &snap, &cam, 1, Some(&live_token), 10);
+
+    let aborted = render_voronoi_frame_with_row_hook(
+        &idx,
+        &snap,
+        &cam,
+        1,
+        Some(&live_token),
+        10,
+        |_| {
+            sync_once.call_once(|| {
+                entered_render.wait();
+                token_bumped.wait();
+            });
+        },
+    );
     handle.join().unwrap();
-    let abort_ms = t1.elapsed().as_secs_f64() * 1000.0;
     assert!(
         aborted.is_none(),
-        "Mid-render token bump must abort frame and return None (took {abort_ms:.2} ms)"
+        "Mid-render token bump must abort frame and return None"
     );
 }
 

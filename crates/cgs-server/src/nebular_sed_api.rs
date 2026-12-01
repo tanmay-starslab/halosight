@@ -369,7 +369,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_nebular_sed_analyze_and_fits_endpoints() {
-        let state = AppState::new("nonexistent-ui-dir", std::env::temp_dir().join("cgs-w41a-test"));
+        let state = AppState::new("nonexistent-ui-dir", crate::test_temp::unique_test_dir("cgs-w41a-test"));
         let app = build_router(state);
 
         // 1. Unified /api/nebular-sed/analyze

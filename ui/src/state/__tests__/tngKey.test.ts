@@ -1,4 +1,4 @@
-import { describe, it, beforeEach } from 'node:test';
+import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
@@ -37,8 +37,12 @@ class MemoryStorage implements Storage {
 describe('tngKey persistent localStorage + session-only toggle', () => {
   let ls: MemoryStorage;
   let ss: MemoryStorage;
+  let prevLocalStorageDesc: PropertyDescriptor | undefined;
+  let prevSessionStorageDesc: PropertyDescriptor | undefined;
 
   beforeEach(() => {
+    prevLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    prevSessionStorageDesc = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
     ls = new MemoryStorage();
     ss = new MemoryStorage();
     Object.defineProperty(globalThis, 'localStorage', {
@@ -52,6 +56,20 @@ describe('tngKey persistent localStorage + session-only toggle', () => {
       writable: true,
     });
     resetTngKeyStateForTests();
+  });
+
+  afterEach(() => {
+    resetTngKeyStateForTests();
+    if (prevLocalStorageDesc) {
+      Object.defineProperty(globalThis, 'localStorage', prevLocalStorageDesc);
+    } else {
+      delete (globalThis as Record<string, unknown>).localStorage;
+    }
+    if (prevSessionStorageDesc) {
+      Object.defineProperty(globalThis, 'sessionStorage', prevSessionStorageDesc);
+    } else {
+      delete (globalThis as Record<string, unknown>).sessionStorage;
+    }
   });
 
   it('persists TNG API key in localStorage by default across reloads', () => {

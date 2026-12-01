@@ -328,6 +328,21 @@ fn probe_candidates_with_deadline(
     candidates: &[&str],
     total_timeout: Duration,
 ) -> ReboundExternalBridgeStatus {
+    probe_candidates_with_args_and_deadline(
+        candidates,
+        &[
+            "-c",
+            "import rebound; print(getattr(rebound, '__version__', 'installed'))",
+        ],
+        total_timeout,
+    )
+}
+
+fn probe_candidates_with_args_and_deadline(
+    candidates: &[&str],
+    args: &[&str],
+    total_timeout: Duration,
+) -> ReboundExternalBridgeStatus {
     let deadline = Instant::now() + total_timeout;
 
     for &bin in candidates {
@@ -336,10 +351,7 @@ fn probe_candidates_with_deadline(
         }
 
         let child_res = Command::new(bin)
-            .args([
-                "-c",
-                "import rebound; print(getattr(rebound, '__version__', 'installed'))",
-            ])
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -2091,13 +2103,32 @@ mod tests {
 
     #[test]
     fn test_shared_probe_deadline_bounds_total_wall_time() {
+        // Exercise the real timeout & process-kill path with sleeping subprocesses
+        // across two candidates sharing a single 120 ms deadline.
+        #[cfg(unix)]
+        let (candidates, args): ([&str; 2], [&str; 2]) = (["sh", "sh"], ["-c", "sleep 10"]);
+        #[cfg(not(unix))]
+        let (candidates, args): ([&str; 2], [&str; 3]) = (
+            ["python3", "python3"],
+            ["-I", "-c", "import time; time.sleep(10)"],
+        );
+
         let t0 = Instant::now();
-        let status = probe_candidates_with_deadline(
-            &["__nonexistent_python_a__", "__nonexistent_python_b__"],
+        let status = probe_candidates_with_args_and_deadline(
+            &candidates,
+            &args,
             Duration::from_millis(120),
         );
+        let elapsed = t0.elapsed();
         assert!(!status.available);
-        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "expected sleeping probe to actually hit the shared deadline, elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shared probe deadline must bound total wall time across candidates, elapsed={elapsed:?}"
+        );
     }
 
     #[test]
