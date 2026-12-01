@@ -24,7 +24,7 @@ pub async fn colossus_status_handler() -> Response {
             Json(ColossusExternalBridgeStatus {
                 native_engine: "cgs-core::colossus_toolkit (Rust)".to_string(),
                 native_available: true,
-                python_executable: None,
+                python_version: None,
                 colossus_available: false,
                 colossus_version: None,
                 numpy_available: false,
@@ -134,6 +134,13 @@ mod tests {
         let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
         let status_val: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
         assert_eq!(status_val["native_available"], true);
+        assert!(
+            status_val.get("python_executable").is_none(),
+            "status endpoint must never expose host python_executable path"
+        );
+        if let Some(py_ver) = status_val.get("python_version").and_then(|v| v.as_str()) {
+            assert!(!py_ver.contains('/') && !py_ver.contains('\\'));
+        }
         assert!(status_val["install_command"]
             .as_str()
             .unwrap()

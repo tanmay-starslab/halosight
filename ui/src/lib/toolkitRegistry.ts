@@ -480,11 +480,12 @@ export function generateCanonicalDeckPreview(
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `from colossus.cosmology import cosmology`,
-        `from colossus.halo import concentration, splashback`,
+        `from colossus.halo import concentration, mass_defs, splashback`,
         `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
         `cosmo = cosmology.setCosmology("planck18")`,
         `c200c = concentration.concentration(1e14, "200c", ${z.toFixed(4)}, model="diemer19")`,
-        `R_sp, M_sp, _ = splashback.splashbackRadius(${z.toFixed(4)}, mdef="200m", Gamma=2.0, model="diemer20")`,
+        `M200m, R200m, _ = mass_defs.changeMassDefinition(1e14, c200c, ${z.toFixed(4)}, "200c", "200m")`,
+        `R_sp_kpc, _ = splashback.splashbackRadius(${z.toFixed(4)}, mdef="200m", R=R200m, Gamma=2.0, model="diemer20")`,
       ].join('\n');
 
     default:

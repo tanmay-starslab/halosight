@@ -240,7 +240,7 @@ pub struct ProfilePoint {
 pub struct ColossusExternalBridgeStatus {
     pub native_engine: String,
     pub native_available: bool,
-    pub python_executable: Option<String>,
+    pub python_version: Option<String>,
     pub colossus_available: bool,
     pub colossus_version: Option<String>,
     pub numpy_available: bool,
@@ -762,17 +762,27 @@ fn c200c_dutton14(mass_h_msun: f64, z: f64) -> f64 {
     10.0_f64.powf(log10_c).clamp(1.2, 60.0)
 }
 
-/// Convert NFW concentration c_200c to c_200m assuming an NFW profile (Hu & Kravtsov 2003).
-fn convert_c200c_to_c200m(c200c: f64, omega_m_z: f64) -> (f64, f64) {
-    // Solve M_NFW(c200m) / c200m^3 = omega_m_z * M_NFW(c200c) / c200c^3
-    let f_nfw = |c: f64| ((1.0 + c).ln() - c / (1.0 + c)) / (c * c * c);
-    let target = omega_m_z * f_nfw(c200c);
-    let mut lo = c200c;
-    let mut hi = (c200c * 4.5).max(15.0);
-    while f_nfw(hi) > target && hi < 500.0 {
+/// Convert an NFW halo concentration between two critical-density overdensity thresholds
+/// `delta_c_from` and `delta_c_to` (Hu & Kravtsov 2003).
+/// Returns `(c_to, r_to_over_r_from, m_to_over_m_from)`.
+fn convert_nfw_overdensity(c_from: f64, delta_c_from: f64, delta_c_to: f64) -> (f64, f64, f64) {
+    let g_nfw = |c: f64| (1.0 + c).ln() - c / (1.0 + c);
+    let f_nfw = |c: f64| g_nfw(c) / (c * c * c);
+    let c_in = c_from.max(0.2);
+    if (delta_c_to - delta_c_from).abs() < 1e-12 {
+        return (c_in, 1.0, 1.0);
+    }
+    let ratio = (delta_c_to / delta_c_from.max(1e-6)).max(1e-6);
+    let target = ratio * f_nfw(c_in);
+    let mut lo = 0.05_f64;
+    let mut hi = (c_in * 5.0).max(20.0);
+    while f_nfw(lo) < target && lo > 1e-4 {
+        lo *= 0.5;
+    }
+    while f_nfw(hi) > target && hi < 2000.0 {
         hi *= 1.5;
     }
-    for _ in 0..40 {
+    for _ in 0..48 {
         let mid = 0.5 * (lo + hi);
         if f_nfw(mid) > target {
             lo = mid;
@@ -780,8 +790,15 @@ fn convert_c200c_to_c200m(c200c: f64, omega_m_z: f64) -> (f64, f64) {
             hi = mid;
         }
     }
-    let c200m = 0.5 * (lo + hi);
-    let r200m_over_r200c = c200m / c200c.max(1e-6);
+    let c_to = 0.5 * (lo + hi);
+    let r_ratio = c_to / c_in;
+    let m_ratio = g_nfw(c_to) / g_nfw(c_in).max(1e-12);
+    (c_to, r_ratio, m_ratio)
+}
+
+/// Convert NFW concentration c_200c to c_200m assuming an NFW profile (Hu & Kravtsov 2003).
+fn convert_c200c_to_c200m(c200c: f64, omega_m_z: f64) -> (f64, f64) {
+    let (c200m, r200m_over_r200c, _) = convert_nfw_overdensity(c200c, 200.0, 200.0 * omega_m_z);
     (c200m, r200m_over_r200c)
 }
 
@@ -885,7 +902,15 @@ Install:   pip install colossus numpy scipy
 import numpy as np
 from colossus.cosmology import cosmology
 from colossus.lss import mass_function, peaks
-from colossus.halo import concentration, profile_nfw, profile_einasto, profile_dk14, splashback
+from colossus.halo import (
+    concentration,
+    mass_adv,
+    mass_defs,
+    profile_dk14,
+    profile_einasto,
+    profile_nfw,
+    splashback,
+)
 
 # 1. Configure exact flat LambdaCDM cosmology from HaloSight GUI
 params = {{
@@ -899,7 +924,7 @@ params = {{
 cosmo = cosmology.setCosmology("halosight_{cname}", params)
 
 z = {z:.4}
-M_halo = 10.0 ** {logm:.3}  # h^-1 Msun
+M_halo = 10.0 ** {logm:.3}  # h^-1 Msun in mdef="{mdef}"
 Gamma = {gamma:.3}
 mdef = "{mdef}"
 
@@ -916,18 +941,30 @@ dn_dlnM = mass_function.massFunction(
     M_grid, z, mdef=mdef, model="{hmf}", q_out="dndlnM"
 )
 
-# 4. Concentration-Mass Relation c(M, z)
+# 4. Concentration-Mass Relation c(M, z) and consistent mass-definition conversion
 c_grid = concentration.concentration(M_grid, "200c", z, model="{cmod}")
-c_halo = float(concentration.concentration(M_halo, "200c", z, model="{cmod}"))
+if mdef == "200c":
+    M200c = M_halo
+    c200c = float(concentration.concentration(M200c, "200c", z, model="{cmod}"))
+else:
+    M200c, _, c200c = mass_adv.changeMassDefinitionCModel(
+        M_halo, z, mdef, "200c", c_model="{cmod}"
+    )
+    M200c = float(M200c)
+    c200c = float(c200c)
+M200m, R200m, c200m = mass_defs.changeMassDefinition(M200c, c200c, z, "200c", "200m")
 
 # 5. Halo Density Profiles (NFW, Einasto, DK14) and Splashback Radius R_sp
-p_nfw = profile_nfw.NFWProfile(M=M_halo, c=c_halo, z=z, mdef="200c")
-p_ein = profile_einasto.EinastoProfile(M=M_halo, c=c_halo, z=z, mdef="200c")
+p_nfw = profile_nfw.NFWProfile(M=M200c, c=c200c, z=z, mdef="200c")
+p_ein = profile_einasto.EinastoProfile(M=M200c, c=c200c, z=z, mdef="200c")
 p_dk14 = profile_dk14.getDK14ProfileWithOuterTerms(
-    M=M_halo, c=c_halo, z=z, mdef="200c", outer_terms=["pl"]
+    M=M200c, c=c200c, z=z, mdef="200c", outer_terms=["pl"]
 )
-R_sp, M_sp, _ = splashback.splashbackRadius(
-    z, mdef="200m", Gamma=Gamma, model="diemer20", statistic="median"
+R_sp_over_R200m, _ = splashback.splashbackModel(
+    "RspR200m", Gamma=Gamma, z=z, model="diemer20", statistic="median"
+)
+R_sp_kpc, _ = splashback.splashbackRadius(
+    z, mdef="200m", R=R200m, Gamma=Gamma, model="diemer20", statistic="median"
 )
 
 r_kpc = np.logspace(1.0, 3.8, {npts})  # physical kpc/h
@@ -936,8 +973,8 @@ rho_ein = p_ein.density(r_kpc)
 rho_dk14 = p_dk14.density(r_kpc)
 
 print(f"Cosmology: {cname} (Om0={{params['Om0']}}, h={{params['H0']/100:.4f}}, sigma8={{params['sigma8']}})")
-print(f"Target Halo: log10(M)={logm:.2} h^-1 Msun at z={{z:.2f}}, c200c={{c_halo:.2f}} (native preview: {c_preview:.2})")
-print(f"Splashback R_sp / R_200m (Gamma={{Gamma:.2f}}): {{R_sp:.3f}}")
+print(f"Target Halo: log10(M_{mdef})={logm:.2} h^-1 Msun at z={{z:.2f}}, c200c={{c200c:.2f}} (native preview: {c_preview:.2})")
+print(f"Splashback R_sp (Gamma={{Gamma:.2f}}): {{R_sp_kpc:.1f}} h^-1 kpc (R_sp / R_200m = {{R_sp_over_R200m:.3f}})")
 "#,
         h0 = req.h * 100.0,
         om = req.omega_m,
@@ -1130,22 +1167,56 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
     }
 
     // 3. Target Halo Properties & Density Profiles (NFW, Einasto, DK14 + Splashback)
+    // Interpret target_mass in the user's selected mass definition cfg.mdef (matching HMF),
+    // and convert consistently to (M200c, c200c, R200c, R200m) via Hu & Kravtsov (2003).
     let target_mass = 10.0_f64.powf(cfg.log10_halo_mass);
     let target_rl = cosmo.lagrangian_radius(target_mass);
     let target_sigma = (cosmo.sigma_r_z0(target_rl) * d_z).max(1e-6);
     let target_nu = (delta_c / target_sigma).clamp(0.1, 20.0);
-    let target_neff = cosmo.n_eff_at_r(0.41 * target_rl);
-    let target_c200c = match cfg.conc_model {
-        ConcentrationModel::Diemer19 => c200c_diemer19(target_nu, target_neff, f_z),
-        ConcentrationModel::Dutton14 => c200c_dutton14(target_mass, z),
-        ConcentrationModel::Ishiyama21 => {
-            c200c_ishiyama21(target_nu, cosmo.n_eff_at_r(1.10 * target_rl), f_z)
+
+    let eval_c200c = |m200c: f64| -> f64 {
+        match cfg.conc_model {
+            ConcentrationModel::Diemer19 => {
+                let rl = cosmo.lagrangian_radius(m200c);
+                let sig = (cosmo.sigma_r_z0(rl) * d_z).max(1e-6);
+                let nu_m = (delta_c / sig).clamp(0.1, 20.0);
+                let neff = cosmo.n_eff_at_r(0.41 * rl);
+                c200c_diemer19(nu_m, neff, f_z)
+            }
+            ConcentrationModel::Dutton14 => c200c_dutton14(m200c, z),
+            ConcentrationModel::Ishiyama21 => {
+                let rl = cosmo.lagrangian_radius(m200c);
+                let sig = (cosmo.sigma_r_z0(rl) * d_z).max(1e-6);
+                let nu_m = (delta_c / sig).clamp(0.1, 20.0);
+                c200c_ishiyama21(nu_m, cosmo.n_eff_at_r(1.10 * rl), f_z)
+            }
         }
     };
+
+    let delta_c_def = match cfg.mdef {
+        MassDefinition::M200c => 200.0,
+        MassDefinition::M200m => 200.0 * om_z,
+        MassDefinition::Vir => delta_vir_c,
+    };
+
+    let mut target_m200c = target_mass;
+    let mut target_c200c = eval_c200c(target_m200c);
+    if cfg.mdef != MassDefinition::M200c {
+        for _ in 0..10 {
+            let (_, _, m_def_over_m200c) = convert_nfw_overdensity(target_c200c, 200.0, delta_c_def);
+            let next_m200c = (target_mass / m_def_over_m200c.max(1e-6)).clamp(1.0e8, 1.0e17);
+            let rel_err = (next_m200c - target_m200c).abs() / target_m200c.max(1e-30);
+            target_m200c = next_m200c;
+            target_c200c = eval_c200c(target_m200c);
+            if rel_err < 1e-8 {
+                break;
+            }
+        }
+    }
     let (target_c200m, r200m_over_r200c) = convert_c200c_to_c200m(target_c200c, om_z);
 
     // Physical radii in h^-1 kpc (R200c from M200c = (4/3) pi 200 rho_crit(z) R200c^3)
-    let r200c_mpc_h = (3.0 * target_mass / (4.0 * PI * 200.0 * rho_crit_z)).cbrt();
+    let r200c_mpc_h = (3.0 * target_m200c / (4.0 * PI * 200.0 * rho_crit_z)).cbrt();
     let r200c_kpc_h = r200c_mpc_h * 1000.0;
     let r200m_kpc_h = r200c_kpc_h * r200m_over_r200c;
     let rs_kpc_h = r200c_kpc_h / target_c200c.max(0.5);
@@ -1155,8 +1226,9 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
     let target_r_sp_kpc_h = r_sp_over_r200m * r200m_kpc_h;
 
     // NFW normalization: rho_s in (h^-1 Msun) / (h^-1 kpc)^3
+    // Guarantees M_NFW(<R200c) == target_m200c and M_NFW(<R_mdef) == target_mass
     let g_c = (1.0 + target_c200c).ln() - target_c200c / (1.0 + target_c200c);
-    let rho_s_nfw = target_mass / (4.0 * PI * rs_kpc_h.powi(3) * g_c.max(1e-8));
+    let rho_s_nfw = target_m200c / (4.0 * PI * rs_kpc_h.powi(3) * g_c.max(1e-8));
 
     // Einasto shape parameter alpha_E(nu) (Gao et al. 2008) & mass normalization
     let einasto_alpha = (0.155 + 0.0095 * target_nu * target_nu).clamp(0.10, 0.40);
@@ -1164,7 +1236,7 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
         let x = (r_kpc / rs_kpc_h).max(1e-6);
         ((-2.0 / einasto_alpha) * (x.powf(einasto_alpha) - 1.0)).exp()
     };
-    // Normalize Einasto so M_Ein(<R200c) == target_mass
+    // Normalize Einasto so M_Ein(<R200c) == target_m200c (matching NFW)
     let ein_int_steps = 160usize;
     let mut ein_m_int = 0.0;
     let lnr_min = (1.0e-3 * r200c_kpc_h).ln();
@@ -1175,7 +1247,7 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
         let w = if i == 0 || i == ein_int_steps { 0.5 } else { 1.0 };
         ein_m_int += w * 4.0 * PI * r * r * r * ein_raw(r) * dlnr_ein;
     }
-    let rho_s_einasto = target_mass / ein_m_int.max(1e-30);
+    let rho_s_einasto = target_m200c / ein_m_int.max(1e-30);
 
     // DK14 profile parameters (Diemer & Kravtsov 2014) coupled to R_sp
     let rho_m_z_kpc = rho_m_z * 1.0e-9; // (h^-1 Msun) / (h^-1 kpc)^3
@@ -1290,7 +1362,7 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
 
 #[derive(Debug, Deserialize)]
 struct PyColossusProbe {
-    python: Option<String>,
+    python_version: Option<String>,
     colossus: Option<String>,
     numpy: bool,
     scipy: bool,
@@ -1300,7 +1372,7 @@ fn fallback_native_bridge_status() -> ColossusExternalBridgeStatus {
     ColossusExternalBridgeStatus {
         native_engine: "cgs-core::colossus_toolkit (Rust)".to_string(),
         native_available: true,
-        python_executable: None,
+        python_version: None,
         colossus_available: false,
         colossus_version: None,
         numpy_available: false,
@@ -1341,7 +1413,7 @@ pub fn probe_colossus_python_bounded(
                 return Some(ColossusExternalBridgeStatus {
                     native_engine: "cgs-core::colossus_toolkit (Rust)".to_string(),
                     native_available: true,
-                    python_executable: parsed.python,
+                    python_version: parsed.python_version,
                     colossus_available,
                     colossus_version: parsed.colossus,
                     numpy_available: parsed.numpy,
@@ -1384,7 +1456,7 @@ pub fn detect_local_colossus_bridge() -> ColossusExternalBridgeStatus {
         }
     }
 
-    const PROBE_CODE: &str = r#"import importlib.metadata as md, importlib.util as iu, json, sys
+    const PROBE_CODE: &str = r#"import importlib.metadata as md, importlib.util as iu, json, platform
 def pkg_ver(name):
     if iu.find_spec(name) is None:
         return None
@@ -1392,7 +1464,7 @@ def pkg_ver(name):
         return md.version(name)
     except Exception:
         return "installed"
-print(json.dumps({"python": sys.executable, "colossus": pkg_ver("colossus"), "numpy": iu.find_spec("numpy") is not None, "scipy": iu.find_spec("scipy") is not None}))"#;
+print(json.dumps({"python_version": platform.python_version(), "colossus": pkg_ver("colossus"), "numpy": iu.find_spec("numpy") is not None, "scipy": iu.find_spec("scipy") is not None}))"#;
 
     let status = probe_colossus_python_bounded(
         "python3",
@@ -1567,9 +1639,91 @@ mod tests {
 
         let res = run_colossus_toolkit(&ColossusToolkitRequest::default()).expect("default run");
         assert!(res.run_colossus_py.contains("from colossus.cosmology import cosmology"));
-        assert!(res.run_colossus_py.contains("splashback.splashbackRadius"));
+        assert!(res.run_colossus_py.contains("splashback.splashbackRadius("));
+        assert!(res.run_colossus_py.contains("R=R200m"));
+        assert!(res.run_colossus_py.contains("R_sp_kpc, _ = splashback.splashbackRadius("));
+        assert!(res.run_colossus_py.contains("splashback.splashbackModel("));
+        assert!(res.run_colossus_py.contains("mass_adv.changeMassDefinitionCModel"));
+        assert!(res.run_colossus_py.contains("mass_defs.changeMassDefinition"));
+        assert!(
+            !res.run_colossus_py.contains("R_sp, M_sp, _"),
+            "Exported script must unpack 2-tuple from splashbackRadius, not 3-tuple"
+        );
         assert!(res.bibtex.contains("Diemer2018Colossus"));
         assert!(res.bibtex.contains("Diemer2019Concentration"));
+    }
+
+    #[test]
+    fn target_halo_profiles_honor_selected_mdef() {
+        let base = ColossusToolkitRequest {
+            redshift: 0.0,
+            log10_halo_mass: 14.0,
+            ..ColossusToolkitRequest::default()
+        };
+        let res_200m = run_colossus_toolkit(&ColossusToolkitRequest {
+            mdef: MassDefinition::M200m,
+            ..base.clone()
+        })
+        .expect("200m run");
+        let res_vir = run_colossus_toolkit(&ColossusToolkitRequest {
+            mdef: MassDefinition::Vir,
+            ..base.clone()
+        })
+        .expect("vir run");
+        let res_200c = run_colossus_toolkit(&ColossusToolkitRequest {
+            mdef: MassDefinition::M200c,
+            ..base
+        })
+        .expect("200c run");
+
+        // At z=0, 200*Omega_m (~62) < Delta_vir,c (~103) < 200, so for a fixed numerical
+        // mass 10^14 Msun/h, M_200c=10^14 is a larger physical halo than M_vir=10^14 > M_200m=10^14.
+        assert!(
+            res_200m.target_r200c_kpc_h < res_vir.target_r200c_kpc_h
+                && res_vir.target_r200c_kpc_h < res_200c.target_r200c_kpc_h,
+            "R200c must scale with selected mdef: 200m={}, vir={}, 200c={}",
+            res_200m.target_r200c_kpc_h,
+            res_vir.target_r200c_kpc_h,
+            res_200c.target_r200c_kpc_h
+        );
+        assert!(
+            res_200m.target_r_sp_kpc_h < res_vir.target_r_sp_kpc_h
+                && res_vir.target_r_sp_kpc_h < res_200c.target_r_sp_kpc_h,
+            "Splashback radius R_sp must honor selected mdef"
+        );
+
+        // Verify exact spherical overdensity closure for 200m and 200c
+        let target_mass = 1.0e14;
+        let rho_m0 = res_200m.omega_m * RHO_CRIT_0;
+        let r200m_mpc = res_200m.target_r200m_kpc_h / 1000.0;
+        let m200m_check = (4.0 / 3.0) * PI * 200.0 * rho_m0 * r200m_mpc.powi(3);
+        assert!(
+            ((m200m_check - target_mass) / target_mass).abs() < 1e-3,
+            "200m run must satisfy M(<R200m) == target_mass, got {m200m_check:.4e}"
+        );
+
+        let r200c_mpc = res_200c.target_r200c_kpc_h / 1000.0;
+        let m200c_check = (4.0 / 3.0) * PI * 200.0 * RHO_CRIT_0 * r200c_mpc.powi(3);
+        assert!(
+            ((m200c_check - target_mass) / target_mass).abs() < 1e-6,
+            "200c run must satisfy M(<R200c) == target_mass, got {m200c_check:.4e}"
+        );
+    }
+
+    #[test]
+    fn bridge_status_never_exposes_host_filesystem_path() {
+        let status = detect_local_colossus_bridge();
+        let json = serde_json::to_value(&status).expect("serialize status");
+        assert!(
+            json.get("python_executable").is_none(),
+            "python_executable must not be exposed in API payload"
+        );
+        if let Some(ver) = status.python_version.as_deref() {
+            assert!(
+                !ver.contains('/') && !ver.contains('\\'),
+                "python_version must be a version string, not a path: {ver}"
+            );
+        }
     }
 
     #[test]

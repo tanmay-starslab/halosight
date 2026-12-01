@@ -79,7 +79,7 @@ interface ProfilePoint {
 interface ColossusExternalBridgeStatus {
   native_engine: string;
   native_available: boolean;
-  python_executable: string | null;
+  python_version: string | null;
   colossus_available: boolean;
   colossus_version: string | null;
   numpy_available: boolean;
@@ -146,6 +146,50 @@ export const DEFAULT_COLOSSUS_PARAMS: ColossusToolkitParams = {
   conc_model: 'diemer19',
   include_bao: true,
   grid_points: 72,
+};
+
+export const SLIDER_DEBOUNCE_MS = 150;
+
+export const COLOSSUS_PRESET_MAP: Readonly<Record<string, ColossusToolkitParams>> = {
+  planck18_cluster: { ...DEFAULT_COLOSSUS_PARAMS },
+  mw_halo: {
+    ...DEFAULT_COLOSSUS_PARAMS,
+    cosmology_name: 'planck18',
+    log10_halo_mass: 12.1,
+    gamma_accretion: 1.2,
+    redshift: 0.0,
+  },
+  high_z_cluster: {
+    ...DEFAULT_COLOSSUS_PARAMS,
+    cosmology_name: 'planck18',
+    log10_halo_mass: 14.8,
+    gamma_accretion: 3.2,
+    redshift: 0.5,
+  },
+  wmap9_group: {
+    ...DEFAULT_COLOSSUS_PARAMS,
+    cosmology_name: 'wmap9',
+    omega_m: 0.2865,
+    omega_b: 0.04628,
+    h: 0.6932,
+    sigma8: 0.82,
+    n_s: 0.9608,
+    redshift: 0.2,
+    log10_halo_mass: 13.3,
+    gamma_accretion: 1.8,
+  },
+  bolshoi_highz: {
+    ...DEFAULT_COLOSSUS_PARAMS,
+    cosmology_name: 'bolshoi',
+    omega_m: 0.27,
+    omega_b: 0.0469,
+    h: 0.7,
+    sigma8: 0.82,
+    n_s: 0.95,
+    redshift: 2.0,
+    log10_halo_mass: 13.5,
+    gamma_accretion: 3.8,
+  },
 };
 
 export function formatColossusNumber(value: number | null | undefined, digits = 2): string {
@@ -413,6 +457,8 @@ export class ColossusToolkitModal {
   private lastResult: ColossusToolkitResponse | null = null;
   private bridgeStatus: ColossusExternalBridgeStatus | null = null;
   private abortCtrl: AbortController | null = null;
+  private runDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingPresetId: string | null = null;
   private requestGen = 0;
   private isOpen = false;
   private keyHandler: ((e: KeyboardEvent) => void) | null = null;
@@ -437,12 +483,11 @@ export class ColossusToolkitModal {
     this.isOpen = true;
     uisfx.play('popover-open');
 
-    if (opts?.presetId && this.lastResult?.presets) {
-      const found = this.lastResult.presets.find((p) => p.id === opts.presetId);
-      if (found) {
-        this.params = { ...found.params };
-        this.syncInputsFromParams();
-      }
+    if (opts?.presetId) {
+      const applied = this.applyPresetById(opts.presetId);
+      this.pendingPresetId = applied ? null : opts.presetId;
+    } else {
+      this.pendingPresetId = null;
     }
 
     void this.fetchBridgeStatus();
@@ -450,6 +495,7 @@ export class ColossusToolkitModal {
   }
 
   public close(): void {
+    this.clearDebounceTimer();
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     if (this.backdrop) {
@@ -627,14 +673,23 @@ export class ColossusToolkitModal {
 
   private bindEvents(root: HTMLDivElement): void {
     root.querySelectorAll<HTMLInputElement>('input[type="range"][data-ctrl]').forEach((input) => {
-      input.addEventListener('input', () => {
+      const updateSliderParam = () => {
         const key = input.dataset.ctrl as keyof ColossusToolkitParams;
         const digits = Number(input.dataset.digits ?? '2');
         const val = Number(input.value);
-        if (!Number.isFinite(val)) return;
+        if (!Number.isFinite(val)) return false;
         (this.params as unknown as Record<string, unknown>)[key] = val;
         const readout = root.querySelector<HTMLElement>(`[data-val="${key}"]`);
         if (readout) readout.textContent = formatColossusNumber(val, digits);
+        return true;
+      };
+      input.addEventListener('input', () => {
+        if (!updateSliderParam()) return;
+        this.scheduleDebouncedRun();
+      });
+      input.addEventListener('change', () => {
+        if (!updateSliderParam()) return;
+        this.clearDebounceTimer();
         void this.runModel();
       });
     });
@@ -658,10 +713,8 @@ export class ColossusToolkitModal {
 
     const presetSel = root.querySelector<HTMLSelectElement>('[data-ctrl="preset"]');
     presetSel?.addEventListener('change', () => {
-      const preset = this.lastResult?.presets?.find((p) => p.id === presetSel.value);
-      if (preset) {
-        this.params = { ...preset.params };
-        this.syncInputsFromParams();
+      if (this.applyPresetById(presetSel.value)) {
+        this.pendingPresetId = null;
         void this.runModel();
       }
     });
@@ -696,6 +749,34 @@ export class ColossusToolkitModal {
     root.querySelector('[data-action="copy-bib"]')?.addEventListener('click', copyBib);
     root.querySelector('[data-action="copy-bib-inline"]')?.addEventListener('click', copyBib);
     root.querySelector('[data-action="popout"]')?.addEventListener('click', () => this.openPopout());
+  }
+
+  private clearDebounceTimer(): void {
+    if (this.runDebounceTimer !== null) {
+      clearTimeout(this.runDebounceTimer);
+      this.runDebounceTimer = null;
+    }
+  }
+
+  private scheduleDebouncedRun(): void {
+    this.clearDebounceTimer();
+    this.runDebounceTimer = setTimeout(() => {
+      this.runDebounceTimer = null;
+      if (this.isOpen) {
+        void this.runModel();
+      }
+    }, SLIDER_DEBOUNCE_MS);
+  }
+
+  private applyPresetById(presetId: string): boolean {
+    const serverPreset = this.lastResult?.presets?.find((p) => p.id === presetId)?.params;
+    const presetParams = serverPreset ?? COLOSSUS_PRESET_MAP[presetId];
+    if (!presetParams) return false;
+    this.params = { ...presetParams };
+    this.syncInputsFromParams();
+    const presetSel = this.backdrop?.querySelector<HTMLSelectElement>('[data-ctrl="preset"]');
+    if (presetSel) presetSel.value = presetId;
+    return true;
   }
 
   private syncInputsFromParams(): void {
@@ -758,8 +839,9 @@ export class ColossusToolkitModal {
     if (!el || !this.bridgeStatus) return;
     if (this.bridgeStatus.colossus_available) {
       const ver = this.bridgeStatus.colossus_version ? ` v${this.bridgeStatus.colossus_version}` : '';
+      const pyVer = this.bridgeStatus.python_version ? `Python ${this.bridgeStatus.python_version}` : 'Python 3';
       el.textContent = `Dual-Engine Ready (Rust + colossus${ver})`;
-      el.title = `Local Python: ${this.bridgeStatus.python_executable ?? 'python3'}`;
+      el.title = `Dual-engine local bridge ready (${pyVer})`;
     } else {
       el.textContent = 'Native Rust Engine';
       el.title = `Optional local bridge: ${this.bridgeStatus.install_command}`;
@@ -767,6 +849,7 @@ export class ColossusToolkitModal {
   }
 
   private async runModel(): Promise<void> {
+    this.clearDebounceTimer();
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
@@ -783,6 +866,14 @@ export class ColossusToolkitModal {
       const data = (await resp.json()) as ColossusToolkitResponse;
       if (gen !== this.requestGen) return;
       this.lastResult = data;
+      if (this.pendingPresetId) {
+        const pending = this.pendingPresetId;
+        this.pendingPresetId = null;
+        if (this.applyPresetById(pending)) {
+          void this.runModel();
+          return;
+        }
+      }
       this.renderAll();
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError') return;

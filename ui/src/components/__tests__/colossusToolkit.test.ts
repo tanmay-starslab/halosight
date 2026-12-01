@@ -2,9 +2,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
-import { DEFAULT_COLOSSUS_PARAMS, formatColossusNumber } from '../ColossusToolkitModal';
+import {
+  COLOSSUS_PRESET_MAP,
+  DEFAULT_COLOSSUS_PARAMS,
+  SLIDER_DEBOUNCE_MS,
+  formatColossusNumber,
+} from '../ColossusToolkitModal';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
-import { getToolkitById } from '../../lib/toolkitRegistry';
+import { generateCanonicalDeckPreview, getToolkitById } from '../../lib/toolkitRegistry';
 
 const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -73,5 +78,44 @@ describe('ColossusToolkitModal helpers and registration invariants', () => {
     assert.match(modalSrc, /signal:\s*ctrl\.signal/);
     assert.match(modalSrc, /this\.abortCtrl\?\.abort\(\)/);
     assert.match(modalSrc, /url\.searchParams\.delete\('workflow'\)/);
+  });
+
+  it('debounces slider input, supports deep-linked presets, avoids host path leakage, and emits valid COLOSSUS deck', () => {
+    const modalSrc = src('components/ColossusToolkitModal.ts');
+
+    // Security: no raw host filesystem path leakage
+    assert.ok(
+      !modalSrc.includes('python_executable'),
+      'ColossusToolkitModal.ts must not reference python_executable',
+    );
+    assert.match(modalSrc, /python_version/);
+
+    // Performance: slider input debounced and cleared on close()
+    assert.ok(SLIDER_DEBOUNCE_MS >= 100 && SLIDER_DEBOUNCE_MS <= 500);
+    assert.match(modalSrc, /scheduleDebouncedRun\(/);
+    assert.match(modalSrc, /clearDebounceTimer\(/);
+
+    // UX: deep-linked preset map + pendingPresetId fallback + select sync
+    for (const id of ['planck18_cluster', 'mw_halo', 'high_z_cluster', 'wmap9_group', 'bolshoi_highz']) {
+      assert.ok(COLOSSUS_PRESET_MAP[id], `Missing preset '${id}' in COLOSSUS_PRESET_MAP`);
+    }
+    assert.equal(COLOSSUS_PRESET_MAP.mw_halo.log10_halo_mass, 12.1);
+    assert.equal(COLOSSUS_PRESET_MAP.bolshoi_highz.redshift, 2.0);
+    assert.match(modalSrc, /pendingPresetId/);
+    assert.match(modalSrc, /applyPresetById\(/);
+
+    // Exported deck preview validity: 2-tuple splashbackRadius with R=R200m
+    const spec = getToolkitById('colossus');
+    assert.ok(spec);
+    const deck = generateCanonicalDeckPreview(spec, {
+      objectName: 'Abell 2744',
+      scale: 'Cluster',
+      redshift: 0.308,
+      impactB: 1.0,
+    });
+    assert.ok(deck.includes('mass_defs.changeMassDefinition'));
+    assert.ok(deck.includes('R_sp_kpc, _ = splashback.splashbackRadius('));
+    assert.ok(deck.includes('R=R200m'));
+    assert.ok(!deck.includes('R_sp, M_sp, _'));
   });
 });
