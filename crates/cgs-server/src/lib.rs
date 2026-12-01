@@ -68,6 +68,7 @@ pub mod tng_api;
 pub mod tng_spectra;
 pub mod transients_api;
 pub mod trident_yt_api;
+pub mod halotools_toolkit_api;
 pub mod universal_import_api;
 pub mod vo_api;
 pub mod voigt_api;
@@ -1046,6 +1047,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/trident-yt/run",
             post(trident_yt_api::trident_yt_run_handler),
+        )
+        // External Astronomy Toolkits: halotools / halomod HOD & Galaxy-Halo Clustering Studio
+        .route(
+            "/api/toolkits/halotools/status",
+            get(halotools_toolkit_api::halotools_status_handler),
+        )
+        .route(
+            "/api/toolkits/halotools/run",
+            post(halotools_toolkit_api::halotools_run_handler),
         )
         // Broadband SED Bayesian MCMC Fitter Lab
         .route("/api/sed-fitter/run", post(sed_fitter_api::sed_fitter_run_handler))

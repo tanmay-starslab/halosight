@@ -214,10 +214,41 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   },
 ] as const;
 
+export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
+  {
+    id: 'halotools',
+    name: 'halotools / halomod',
+    domain: 'cosmology',
+    domainLabel: 'HOD & Galaxy Clustering',
+    summary: 'Zheng+07 5-parameter HOD, 1-halo + 2-halo P_gg(k), projected w_p(r_p), and galaxy bias.',
+    citation: 'Hearin et al. (2017), AJ, 154, 190; Murray et al. (2021), A&C, 36, 100487',
+    bibtex: `@article{Hearin2017Halotools,
+  author  = {Hearin, Andrew P. and Campbell, Duncan and Tollerud, Erik and Behroozi, Peter and Diemer, Benedikt and Goldbaum, Nathan J. and Jennings, Elise and Leauthaud, Alexie and Mao, Yao-Yuan and More, Surhud and Parejko, John and Sinha, Manodeep and Sip{\\H{o}}cz, Brigitta and Zentner, Andrew},
+  title   = {Forward Modeling of Large-scale Structure: An Open-source Approach with Halotools},
+  journal = {AJ},
+  year    = {2017},
+  volume  = {154},
+  number  = {5},
+  pages   = {190},
+  doi     = {10.3847/1538-3881/aa859f}
+}`,
+    nativeEngineLabel: 'Instant Rust Halo Model Engine',
+    externalCodeName: 'halotools + halomod',
+    installCmd: 'pip install halotools halomod',
+    canonicalDeckFilename: 'run_halotools.py',
+    supportsPopout: true,
+    deepLinkLabId: 'halotools',
+    keywords: ['halotools', 'halomod', 'hod', 'zheng07', 'clustering', 'power spectrum', 'wp', 'bias', 'satellite'],
+  },
+] as const;
+
 const registryMap = new Map<string, ExternalToolkitSpec>();
 
 function seedFlagshipToolkits(): void {
   for (const spec of FLAGSHIP_TOOLKIT_SPECS) {
+    registryMap.set(spec.id, spec);
+  }
+  for (const spec of EXTENDED_TOOLKIT_SPECS) {
     registryMap.set(spec.id, spec);
   }
 }
@@ -228,6 +259,9 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'trident-yt': 'trident',
   tridentyt: 'trident',
   'trident-yt-toolkit': 'trident',
+  halomod: 'halotools',
+  'halotools-halomod': 'halotools',
+  'halotools-toolkit': 'halotools',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
@@ -441,6 +475,20 @@ export function generateCanonicalDeckPreview(
         `    start=[0.0, 180.0],  # [V (km/s), sigma (km/s)]`,
         `    degree=4, mdegree=4, moments=4,`,
         `)`,
+      ].join('\n');
+
+    case 'halotools':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `from halotools.empirical_models import PrebuiltHodModelFactory`,
+        `from halomod import TracerHaloModel`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `model = PrebuiltHodModelFactory("zheng07", redshift=${z.toFixed(4)})`,
+        `model.param_dict.update({`,
+        `    "logMmin": 12.78, "sigma_logM": 0.68,`,
+        `    "logM0": 12.71, "logM1": 13.76, "alpha": 1.15,`,
+        `})`,
+        `hm = TracerHaloModel(z=${z.toFixed(4)}, hod_model="Zheng07")`,
       ].join('\n');
 
     default:

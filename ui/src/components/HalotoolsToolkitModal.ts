@@ -1,0 +1,1286 @@
+import { API_BASE } from '../api/client';
+import { workspaceRouter } from '../state/workspaceRouter';
+import { escapeHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+
+export type HaloModelFamilyId = 'tinker10' | 'sheth_tormen';
+
+export type HodSurveyPresetId =
+  | 'sdss_mr21'
+  | 'sdss_mr20'
+  | 'boss_cmass'
+  | 'desi_lrg'
+  | 'desi_elg';
+
+export interface HalotoolsRequestPayload {
+  preset: HodSurveyPresetId | null;
+  log_m_min: number;
+  sigma_log_m: number;
+  log_m0: number;
+  log_m1: number;
+  alpha: number;
+  modulate_with_cen: boolean;
+  redshift: number;
+  pi_max_mpc_h: number;
+  sat_conc_ratio: number;
+  halo_model: HaloModelFamilyId;
+  omega_m: number;
+  omega_b: number;
+  h: number;
+  sigma_8: number;
+  n_s: number;
+}
+
+export interface HodPresetMeta {
+  id: HodSurveyPresetId;
+  label: string;
+  reference: string;
+  redshift: number;
+  log_m_min: number;
+  sigma_log_m: number;
+  log_m0: number;
+  log_m1: number;
+  alpha: number;
+  pi_max_mpc_h: number;
+}
+
+export interface HodMassPoint {
+  log_m_msun_h: number;
+  n_cen: number;
+  n_sat: number;
+  n_tot: number;
+  dndlnm: number;
+  halo_bias: number;
+  c200: number;
+}
+
+export interface PowerSpectrumPoint {
+  k_h_mpc: number;
+  p_lin: number;
+  p_1h_cs: number;
+  p_1h_ss: number;
+  p_1h: number;
+  p_2h: number;
+  p_gg: number;
+}
+
+export interface ProjectedCorrPoint {
+  rp_mpc_h: number;
+  wp_1h: number;
+  wp_2h: number;
+  wp_tot: number;
+  xi_tot: number;
+}
+
+export interface HalotoolsSummary {
+  n_gal_h3_mpc3: number;
+  n_cen_h3_mpc3: number;
+  n_sat_h3_mpc3: number;
+  f_sat: number;
+  b_gal: number;
+  mean_log_m_halo: number;
+  growth_factor_d_z: number;
+  r0_mpc_h: number;
+  k_cross_h_mpc: number;
+}
+
+export interface HalotoolsResultPayload {
+  request: HalotoolsRequestPayload;
+  presets: HodPresetMeta[];
+  summary: HalotoolsSummary;
+  hod_curve: HodMassPoint[];
+  power_spectrum: PowerSpectrumPoint[];
+  projected_corr: ProjectedCorrPoint[];
+  run_halotools_py: string;
+  bibtex: string;
+}
+
+export interface HalotoolsEngineStatus {
+  native_engine: string;
+  native_available: boolean;
+  python_executable: string | null;
+  halotools_available: boolean;
+  halotools_version: string | null;
+  halomod_available: boolean;
+  halomod_version: string | null;
+  external_bridge_ready: boolean;
+  install_command: string;
+}
+
+export interface HalotoolsToolkitModalOptions {
+  onNotify?: (message: string, sub?: string) => void;
+  onClose?: () => void;
+  onPopOut?: () => void;
+}
+
+type ActiveTab = 'charts' | 'script' | 'bibtex';
+
+export const HOD_PRESETS: readonly HodPresetMeta[] = [
+  {
+    id: 'sdss_mr21',
+    label: 'SDSS DR7 (M_r < -21.0)',
+    reference: 'Zehavi et al. (2011), ApJ, 736, 59',
+    redshift: 0.1,
+    log_m_min: 12.78,
+    sigma_log_m: 0.68,
+    log_m0: 12.71,
+    log_m1: 13.76,
+    alpha: 1.15,
+    pi_max_mpc_h: 60.0,
+  },
+  {
+    id: 'sdss_mr20',
+    label: 'SDSS DR7 (M_r < -20.0)',
+    reference: 'Zehavi et al. (2011), ApJ, 736, 59',
+    redshift: 0.05,
+    log_m_min: 11.96,
+    sigma_log_m: 0.38,
+    log_m0: 12.01,
+    log_m1: 13.28,
+    alpha: 1.16,
+    pi_max_mpc_h: 60.0,
+  },
+  {
+    id: 'boss_cmass',
+    label: 'BOSS DR12 CMASS',
+    reference: 'Reid et al. (2014), MNRAS, 444, 476',
+    redshift: 0.57,
+    log_m_min: 13.09,
+    sigma_log_m: 0.596,
+    log_m0: 13.077,
+    log_m1: 14.0,
+    alpha: 1.013,
+    pi_max_mpc_h: 80.0,
+  },
+  {
+    id: 'desi_lrg',
+    label: 'DESI Year-1 LRG',
+    reference: 'Yuan et al. (2024), MNRAS, 530, 947',
+    redshift: 0.7,
+    log_m_min: 12.89,
+    sigma_log_m: 0.27,
+    log_m0: 12.8,
+    log_m1: 14.08,
+    alpha: 1.2,
+    pi_max_mpc_h: 60.0,
+  },
+  {
+    id: 'desi_elg',
+    label: 'DESI Year-1 ELG',
+    reference: 'Rocher et al. (2023), JCAP, 10, 016',
+    redshift: 1.0,
+    log_m_min: 11.65,
+    sigma_log_m: 0.35,
+    log_m0: 11.6,
+    log_m1: 13.2,
+    alpha: 0.85,
+    pi_max_mpc_h: 40.0,
+  },
+] as const;
+
+export function defaultHalotoolsRequest(presetId: HodSurveyPresetId = 'sdss_mr21'): HalotoolsRequestPayload {
+  const p = HOD_PRESETS.find((item) => item.id === presetId) ?? HOD_PRESETS[0];
+  return {
+    preset: p.id,
+    log_m_min: p.log_m_min,
+    sigma_log_m: p.sigma_log_m,
+    log_m0: p.log_m0,
+    log_m1: p.log_m1,
+    alpha: p.alpha,
+    modulate_with_cen: true,
+    redshift: p.redshift,
+    pi_max_mpc_h: p.pi_max_mpc_h,
+    sat_conc_ratio: 1.0,
+    halo_model: 'tinker10',
+    omega_m: 0.3111,
+    omega_b: 0.049,
+    h: 0.6766,
+    sigma_8: 0.8102,
+    n_s: 0.9665,
+  };
+}
+
+function fmtNum(val: number | null | undefined, digits = 2, fallback = '--'): string {
+  return typeof val === 'number' && Number.isFinite(val) ? val.toFixed(digits) : fallback;
+}
+
+function fmtSci(val: number | null | undefined, digits = 2, fallback = '--'): string {
+  return typeof val === 'number' && Number.isFinite(val) ? val.toExponential(digits) : fallback;
+}
+
+let styleInjected = false;
+
+function injectStyles(): void {
+  if (styleInjected || typeof document === 'undefined') return;
+  styleInjected = true;
+  const style = document.createElement('style');
+  style.id = 'halotools-toolkit-styles';
+  style.textContent = `
+.ht-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  background: var(--modal-scrim);
+  backdrop-filter: blur(8px);
+  padding: 20px;
+}
+.ht-backdrop.open {
+  display: flex;
+}
+.ht-backdrop.ht-popout {
+  padding: 0;
+  background: var(--bg-canvas);
+}
+.ht-dialog {
+  width: min(1320px, 96vw);
+  height: min(860px, 92vh);
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface-solid);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow-modal);
+  color: var(--text-primary);
+  overflow: hidden;
+  font-family: var(--font-sans);
+}
+.ht-backdrop.ht-popout .ht-dialog {
+  width: 100vw;
+  height: 100vh;
+  border-radius: 0;
+  border: none;
+}
+.ht-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  flex-wrap: wrap;
+}
+.ht-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ht-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.ht-subtitle {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.ht-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  color: var(--text-secondary);
+}
+.ht-badge.ready {
+  border-color: rgba(16, 185, 129, 0.45);
+  color: #10b981;
+}
+.ht-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ht-btn {
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-2, var(--bg-hover));
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.ht-btn:hover {
+  border-color: var(--accent-primary, #38bdf8);
+}
+.ht-btn.primary {
+  background: var(--accent-primary, #0ea5e9);
+  border-color: transparent;
+  color: #ffffff;
+}
+.ht-btn:focus-visible,
+.ht-input:focus-visible,
+.ht-select:focus-visible,
+.ht-tab:focus-visible {
+  outline: 2px solid var(--accent-primary, #38bdf8);
+  outline-offset: 2px;
+}
+.ht-body {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 310px 1fr;
+  min-height: 0;
+  overflow: hidden;
+}
+@media (max-width: 900px) {
+  .ht-body {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
+  }
+}
+.ht-sidebar {
+  border-right: 1px solid var(--border-hairline);
+  padding: 14px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: var(--bg-surface);
+}
+.ht-section-title {
+  margin: 0 0 6px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-secondary);
+}
+.ht-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+.ht-field-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ht-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.ht-val {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.ht-input,
+.ht-select {
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+.ht-range {
+  width: 100%;
+  accent-color: var(--accent-primary, #0ea5e9);
+}
+.ht-main {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+.ht-kpi-bar {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+@media (max-width: 1080px) {
+  .ht-kpi-bar {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+.ht-kpi {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+}
+.ht-kpi-label {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+.ht-kpi-value {
+  font-size: 13.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  margin-top: 2px;
+}
+.ht-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+.ht-tab {
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.ht-tab[aria-selected="true"] {
+  background: var(--bg-canvas);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.ht-tabpanel {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px;
+}
+.ht-charts-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.ht-chart-card {
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ht-chart-card.wide {
+  grid-column: span 2;
+}
+@media (max-width: 960px) {
+  .ht-charts-grid {
+    grid-template-columns: 1fr;
+  }
+  .ht-chart-card.wide {
+    grid-column: span 1;
+  }
+}
+.ht-chart-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.ht-canvas {
+  width: 100%;
+  height: 245px;
+  display: block;
+  border-radius: 6px;
+  background: #0b1020;
+}
+.ht-code-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ht-code-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ht-pre {
+  margin: 0;
+  padding: 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: #0b1020;
+  color: #e2e8f0;
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-x: auto;
+  white-space: pre;
+}
+.ht-status-line {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-left: auto;
+}
+`;
+  document.head.appendChild(style);
+}
+
+export class HalotoolsToolkitModal {
+  public readonly el: HTMLDivElement;
+  private readonly opts: HalotoolsToolkitModalOptions;
+  private domMounted = false;
+  private isOpenFlag = false;
+  private isPopoutMode = false;
+  private activeTab: ActiveTab = 'charts';
+  private req: HalotoolsRequestPayload = defaultHalotoolsRequest('sdss_mr21');
+  private result: HalotoolsResultPayload | null = null;
+  private engineStatus: HalotoolsEngineStatus | null = null;
+  private errorMessage: string | null = null;
+
+  private runAbort: AbortController | null = null;
+  private statusAbort: AbortController | null = null;
+  private runRequestGen = 0;
+  private statusRequestGen = 0;
+
+  constructor(opts: HalotoolsToolkitModalOptions = {}) {
+    this.opts = opts;
+    this.el = typeof document !== 'undefined' ? document.createElement('div') : (null as unknown as HTMLDivElement);
+    if (this.el) {
+      this.el.className = 'ht-backdrop';
+    }
+  }
+
+  public isOpen(): boolean {
+    return this.isOpenFlag;
+  }
+
+  public open(options?: { popout?: boolean; presetId?: HodSurveyPresetId }): void {
+    injectStyles();
+    this.isPopoutMode = Boolean(options?.popout);
+    if (options?.presetId) {
+      this.req = defaultHalotoolsRequest(options.presetId);
+    }
+    this.ensureDom();
+    if (!this.el) return;
+    this.isOpenFlag = true;
+    this.el.classList.add('open');
+    this.el.classList.toggle('ht-popout', this.isPopoutMode);
+    this.syncControlsToState();
+    void this.fetchEngineStatus();
+    void this.runModel();
+  }
+
+  public close(): void {
+    this.abortPendingRequests();
+    this.isOpenFlag = false;
+    if (this.el) {
+      this.el.classList.remove('open');
+    }
+    this.opts.onClose?.();
+  }
+
+  public destroy(): void {
+    this.abortPendingRequests();
+    if (this.el) {
+      this.el.remove();
+      this.domMounted = false;
+    }
+  }
+
+  private abortPendingRequests(): void {
+    this.runRequestGen += 1;
+    this.statusRequestGen += 1;
+    if (this.runAbort) {
+      this.runAbort.abort();
+      this.runAbort = null;
+    }
+    if (this.statusAbort) {
+      this.statusAbort.abort();
+      this.statusAbort = null;
+    }
+  }
+
+  private ensureDom(): void {
+    if (this.domMounted || typeof document === 'undefined' || !this.el) return;
+    this.domMounted = true;
+    const backdrop = this.el;
+    backdrop.innerHTML = `
+      <div class="ht-dialog" role="dialog" aria-modal="true" aria-labelledby="ht-modal-title">
+        <div class="ht-header">
+          <div class="ht-title-group">
+            <h2 class="ht-title" id="ht-modal-title">halotools / halomod HOD Studio</h2>
+            <span class="ht-subtitle">Zheng+07 5-Parameter HOD, 1h+2h P<sub>gg</sub>(k), and w<sub>p</sub>(r<sub>p</sub>)</span>
+            <span class="ht-badge" id="ht-engine-badge" aria-live="polite">Checking local bridge...</span>
+          </div>
+          <div class="ht-header-actions">
+            <button type="button" class="ht-btn" id="ht-popout-btn" aria-label="Pop out halotools studio in new window">Pop Out</button>
+            <button type="button" class="ht-btn primary" id="ht-run-btn">Run Model</button>
+            <button type="button" class="ht-btn" id="ht-close-btn" aria-label="Close halotools studio">Close</button>
+          </div>
+        </div>
+        <div class="ht-body">
+          <aside class="ht-sidebar" aria-label="HOD and Cosmology Parameters">
+            <div>
+              <h3 class="ht-section-title">Survey Preset</h3>
+              <div class="ht-field">
+                <label class="ht-label" for="ht-preset-select">Literature HOD Fit</label>
+                <select class="ht-select" id="ht-preset-select">
+                  ${HOD_PRESETS.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)}</option>`).join('')}
+                </select>
+              </div>
+              <div class="ht-field">
+                <label class="ht-label" for="ht-hmf-select">Halo Mass Function &amp; Bias</label>
+                <select class="ht-select" id="ht-hmf-select">
+                  <option value="tinker10">Tinker et al. (2008 / 2010)</option>
+                  <option value="sheth_tormen">Sheth &amp; Tormen (1999 / 2001)</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <h3 class="ht-section-title">Zheng+07 5-Parameter HOD</h3>
+              <div class="ht-field">
+                <div class="ht-field-row">
+                  <label class="ht-label" for="ht-log-m-min">log<sub>10</sub>(M<sub>min</sub> / h<sup>-1</sup> M<sub>&#9737;</sub>)</label>
+                  <span class="ht-val" id="ht-log-m-min-val">12.78</span>
+                </div>
+                <input class="ht-range" id="ht-log-m-min" type="range" min="10.5" max="14.5" step="0.02" value="12.78" />
+              </div>
+
+              <div class="ht-field">
+                <div class="ht-field-row">
+                  <label class="ht-label" for="ht-sigma-log-m">&sigma;<sub>log M</sub></label>
+                  <span class="ht-val" id="ht-sigma-log-m-val">0.68</span>
+                </div>
+                <input class="ht-range" id="ht-sigma-log-m" type="range" min="0.05" max="1.50" step="0.01" value="0.68" />
+              </div>
+
+              <div class="ht-field">
+                <div class="ht-field-row">
+                  <label class="ht-label" for="ht-log-m0">log<sub>10</sub>(M<sub>0</sub> / h<sup>-1</sup> M<sub>&#9737;</sub>)</label>
+                  <span class="ht-val" id="ht-log-m0-val">12.71</span>
+                </div>
+                <input class="ht-range" id="ht-log-m0" type="range" min="10.0" max="14.8" step="0.02" value="12.71" />
+              </div>
+
+              <div class="ht-field">
+                <div class="ht-field-row">
+                  <label class="ht-label" for="ht-log-m1">log<sub>10</sub>(M<sub>1</sub> / h<sup>-1</sup> M<sub>&#9737;</sub>)</label>
+                  <span class="ht-val" id="ht-log-m1-val">13.76</span>
+                </div>
+                <input class="ht-range" id="ht-log-m1" type="range" min="11.5" max="15.5" step="0.02" value="13.76" />
+              </div>
+
+              <div class="ht-field">
+                <div class="ht-field-row">
+                  <label class="ht-label" for="ht-alpha">Satellite Slope &alpha;</label>
+                  <span class="ht-val" id="ht-alpha-val">1.15</span>
+                </div>
+                <input class="ht-range" id="ht-alpha" type="range" min="0.40" max="1.80" step="0.01" value="1.15" />
+              </div>
+
+              <div class="ht-field">
+                <label class="ht-label" for="ht-modulate-cen">
+                  <input type="checkbox" id="ht-modulate-cen" checked />
+                  Modulate &lt;N<sub>sat</sub>&gt; by &lt;N<sub>cen</sub>&gt;
+                </label>
+              </div>
+            </div>
+
+            <div>
+              <h3 class="ht-section-title">Redshift &amp; Projection</h3>
+              <div class="ht-field">
+                <div class="ht-field-row">
+                  <label class="ht-label" for="ht-redshift">Redshift z</label>
+                  <span class="ht-val" id="ht-redshift-val">0.10</span>
+                </div>
+                <input class="ht-range" id="ht-redshift" type="range" min="0.00" max="3.00" step="0.05" value="0.10" />
+              </div>
+
+              <div class="ht-field">
+                <div class="ht-field-row">
+                  <label class="ht-label" for="ht-pi-max">&pi;<sub>max</sub> (h<sup>-1</sup> Mpc)</label>
+                  <span class="ht-val" id="ht-pi-max-val">60</span>
+                </div>
+                <input class="ht-range" id="ht-pi-max" type="range" min="10" max="150" step="5" value="60" />
+              </div>
+
+              <div class="ht-field">
+                <div class="ht-field-row">
+                  <label class="ht-label" for="ht-sat-conc">c<sub>sat</sub> / c<sub>DM</sub></label>
+                  <span class="ht-val" id="ht-sat-conc-val">1.00</span>
+                </div>
+                <input class="ht-range" id="ht-sat-conc" type="range" min="0.30" max="2.50" step="0.05" value="1.00" />
+              </div>
+            </div>
+          </aside>
+
+          <section class="ht-main">
+            <div class="ht-kpi-bar" aria-label="Derived Clustering Observables">
+              <div class="ht-kpi">
+                <div class="ht-kpi-label">n<sub>g</sub> (h<sup>3</sup> Mpc<sup>-3</sup>)</div>
+                <div class="ht-kpi-value" id="ht-kpi-ng">--</div>
+              </div>
+              <div class="ht-kpi">
+                <div class="ht-kpi-label">Galaxy Bias b<sub>g</sub>(z)</div>
+                <div class="ht-kpi-value" id="ht-kpi-bg">--</div>
+              </div>
+              <div class="ht-kpi">
+                <div class="ht-kpi-label">Satellite Fraction f<sub>sat</sub></div>
+                <div class="ht-kpi-value" id="ht-kpi-fsat">--</div>
+              </div>
+              <div class="ht-kpi">
+                <div class="ht-kpi-label">Mean log<sub>10</sub>(M<sub>h</sub>)</div>
+                <div class="ht-kpi-value" id="ht-kpi-mh">--</div>
+              </div>
+              <div class="ht-kpi">
+                <div class="ht-kpi-label">r<sub>0</sub> (h<sup>-1</sup> Mpc)</div>
+                <div class="ht-kpi-value" id="ht-kpi-r0">--</div>
+              </div>
+              <div class="ht-kpi">
+                <div class="ht-kpi-label">k<sub>1h/2h</sub> (h Mpc<sup>-1</sup>)</div>
+                <div class="ht-kpi-value" id="ht-kpi-kcross">--</div>
+              </div>
+            </div>
+
+            <div class="ht-tabs" role="tablist" aria-label="halotools studio views">
+              <button type="button" class="ht-tab" role="tab" id="ht-tab-charts" aria-selected="true" aria-controls="ht-panel-charts">HOD &amp; Clustering</button>
+              <button type="button" class="ht-tab" role="tab" id="ht-tab-script" aria-selected="false" aria-controls="ht-panel-script">run_halotools.py</button>
+              <button type="button" class="ht-tab" role="tab" id="ht-tab-bibtex" aria-selected="false" aria-controls="ht-panel-bibtex">BibTeX</button>
+              <span class="ht-status-line" id="ht-status-line" aria-live="polite">Ready</span>
+            </div>
+
+            <div class="ht-tabpanel" id="ht-panel-charts" role="tabpanel" aria-labelledby="ht-tab-charts">
+              <div class="ht-charts-grid">
+                <div class="ht-chart-card">
+                  <h4 class="ht-chart-title">Zheng+07 Halo Occupation &lt;N(M)&gt;</h4>
+                  <canvas class="ht-canvas" id="ht-canvas-hod" width="520" height="245"></canvas>
+                </div>
+                <div class="ht-chart-card">
+                  <h4 class="ht-chart-title">Projected Correlation w<sub>p</sub>(r<sub>p</sub>)</h4>
+                  <canvas class="ht-canvas" id="ht-canvas-wp" width="520" height="245"></canvas>
+                </div>
+                <div class="ht-chart-card wide">
+                  <h4 class="ht-chart-title">1-Halo + 2-Halo Galaxy Power Spectrum P<sub>gg</sub>(k)</h4>
+                  <canvas class="ht-canvas" id="ht-canvas-pk" width="1060" height="245"></canvas>
+                </div>
+              </div>
+            </div>
+
+            <div class="ht-tabpanel" id="ht-panel-script" role="tabpanel" aria-labelledby="ht-tab-script" hidden>
+              <div class="ht-code-wrap">
+                <div class="ht-code-actions">
+                  <button type="button" class="ht-btn" id="ht-copy-script">Copy Python Script</button>
+                  <button type="button" class="ht-btn primary" id="ht-download-script">Download run_halotools.py</button>
+                </div>
+                <pre class="ht-pre" id="ht-script-pre"></pre>
+              </div>
+            </div>
+
+            <div class="ht-tabpanel" id="ht-panel-bibtex" role="tabpanel" aria-labelledby="ht-tab-bibtex" hidden>
+              <div class="ht-code-wrap">
+                <div class="ht-code-actions">
+                  <button type="button" class="ht-btn" id="ht-copy-bibtex">Copy BibTeX</button>
+                  <button type="button" class="ht-btn primary" id="ht-download-bibtex">Download halotools.bib</button>
+                </div>
+                <pre class="ht-pre" id="ht-bibtex-pre"></pre>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    `;
+
+    backdrop.addEventListener('click', (ev) => {
+      if (ev.target === backdrop && !this.isPopoutMode) {
+        this.close();
+      }
+    });
+
+    document.body.appendChild(backdrop);
+    this.bindEvents();
+  }
+
+  private bindEvents(): void {
+    if (!this.el) return;
+    const q = <T extends HTMLElement>(sel: string) => this.el.querySelector<T>(sel);
+
+    q('#ht-close-btn')?.addEventListener('click', () => {
+      uisfx.play('click');
+      this.close();
+    });
+
+    q('#ht-popout-btn')?.addEventListener('click', () => {
+      uisfx.play('click');
+      if (this.opts.onPopOut) {
+        this.opts.onPopOut();
+      } else {
+        workspaceRouter.popOutToolkit('halotools');
+      }
+    });
+
+    q('#ht-run-btn')?.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.runModel();
+    });
+
+    q<HTMLSelectElement>('#ht-preset-select')?.addEventListener('change', (ev) => {
+      const id = (ev.target as HTMLSelectElement).value as HodSurveyPresetId;
+      this.req = defaultHalotoolsRequest(id);
+      this.syncControlsToState();
+      void this.runModel();
+    });
+
+    q<HTMLSelectElement>('#ht-hmf-select')?.addEventListener('change', (ev) => {
+      this.req.halo_model = (ev.target as HTMLSelectElement).value as HaloModelFamilyId;
+      void this.runModel();
+    });
+
+    const bindRange = (
+      id: string,
+      valId: string,
+      digits: number,
+      assign: (v: number) => void,
+    ) => {
+      const input = q<HTMLInputElement>(id);
+      const valEl = q<HTMLElement>(valId);
+      if (!input) return;
+      input.addEventListener('input', () => {
+        const v = Number(input.value);
+        if (Number.isFinite(v)) {
+          assign(v);
+          if (valEl) valEl.textContent = v.toFixed(digits);
+        }
+      });
+      input.addEventListener('change', () => {
+        void this.runModel();
+      });
+    };
+
+    bindRange('#ht-log-m-min', '#ht-log-m-min-val', 2, (v) => {
+      this.req.log_m_min = v;
+    });
+    bindRange('#ht-sigma-log-m', '#ht-sigma-log-m-val', 2, (v) => {
+      this.req.sigma_log_m = v;
+    });
+    bindRange('#ht-log-m0', '#ht-log-m0-val', 2, (v) => {
+      this.req.log_m0 = v;
+    });
+    bindRange('#ht-log-m1', '#ht-log-m1-val', 2, (v) => {
+      this.req.log_m1 = v;
+    });
+    bindRange('#ht-alpha', '#ht-alpha-val', 2, (v) => {
+      this.req.alpha = v;
+    });
+    bindRange('#ht-redshift', '#ht-redshift-val', 2, (v) => {
+      this.req.redshift = v;
+    });
+    bindRange('#ht-pi-max', '#ht-pi-max-val', 0, (v) => {
+      this.req.pi_max_mpc_h = v;
+    });
+    bindRange('#ht-sat-conc', '#ht-sat-conc-val', 2, (v) => {
+      this.req.sat_conc_ratio = v;
+    });
+
+    q<HTMLInputElement>('#ht-modulate-cen')?.addEventListener('change', (ev) => {
+      this.req.modulate_with_cen = (ev.target as HTMLInputElement).checked;
+      void this.runModel();
+    });
+
+    const tabMap: Array<[ActiveTab, string, string]> = [
+      ['charts', '#ht-tab-charts', '#ht-panel-charts'],
+      ['script', '#ht-tab-script', '#ht-panel-script'],
+      ['bibtex', '#ht-tab-bibtex', '#ht-panel-bibtex'],
+    ];
+
+    for (const [tabId, btnSel] of tabMap) {
+      q(btnSel)?.addEventListener('click', () => {
+        this.activeTab = tabId;
+        for (const [tid, bSel, pSel] of tabMap) {
+          const active = tid === this.activeTab;
+          q(bSel)?.setAttribute('aria-selected', active ? 'true' : 'false');
+          const panel = q<HTMLElement>(pSel);
+          if (panel) panel.hidden = !active;
+        }
+        if (this.activeTab === 'charts') {
+          this.renderCharts();
+        }
+      });
+    }
+
+    q('#ht-copy-script')?.addEventListener('click', () => {
+      if (this.result?.run_halotools_py) {
+        this.copyText(this.result.run_halotools_py, 'run_halotools.py');
+      }
+    });
+
+    q('#ht-download-script')?.addEventListener('click', () => {
+      if (this.result?.run_halotools_py) {
+        this.downloadText(this.result.run_halotools_py, 'run_halotools.py', 'text/x-python');
+      }
+    });
+
+    q('#ht-copy-bibtex')?.addEventListener('click', () => {
+      if (this.result?.bibtex) {
+        this.copyText(this.result.bibtex, 'BibTeX citations');
+      }
+    });
+
+    q('#ht-download-bibtex')?.addEventListener('click', () => {
+      if (this.result?.bibtex) {
+        this.downloadText(this.result.bibtex, 'halotools_halomod.bib', 'application/x-bibtex');
+      }
+    });
+  }
+
+  private syncControlsToState(): void {
+    if (!this.el) return;
+    const setRange = (sel: string, valSel: string, val: number, digits: number) => {
+      const inp = this.el?.querySelector<HTMLInputElement>(sel);
+      const lbl = this.el?.querySelector<HTMLElement>(valSel);
+      if (inp) inp.value = String(val);
+      if (lbl) lbl.textContent = val.toFixed(digits);
+    };
+    const presetSel = this.el.querySelector<HTMLSelectElement>('#ht-preset-select');
+    if (presetSel && this.req.preset) presetSel.value = this.req.preset;
+    const hmfSel = this.el.querySelector<HTMLSelectElement>('#ht-hmf-select');
+    if (hmfSel) hmfSel.value = this.req.halo_model;
+
+    setRange('#ht-log-m-min', '#ht-log-m-min-val', this.req.log_m_min, 2);
+    setRange('#ht-sigma-log-m', '#ht-sigma-log-m-val', this.req.sigma_log_m, 2);
+    setRange('#ht-log-m0', '#ht-log-m0-val', this.req.log_m0, 2);
+    setRange('#ht-log-m1', '#ht-log-m1-val', this.req.log_m1, 2);
+    setRange('#ht-alpha', '#ht-alpha-val', this.req.alpha, 2);
+    setRange('#ht-redshift', '#ht-redshift-val', this.req.redshift, 2);
+    setRange('#ht-pi-max', '#ht-pi-max-val', this.req.pi_max_mpc_h, 0);
+    setRange('#ht-sat-conc', '#ht-sat-conc-val', this.req.sat_conc_ratio, 2);
+
+    const modChk = this.el.querySelector<HTMLInputElement>('#ht-modulate-cen');
+    if (modChk) modChk.checked = this.req.modulate_with_cen;
+  }
+
+  private async fetchEngineStatus(): Promise<void> {
+    if (this.statusAbort) this.statusAbort.abort();
+    const controller = new AbortController();
+    this.statusAbort = controller;
+    const gen = ++this.statusRequestGen;
+
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/halotools/status`, {
+        signal: controller.signal,
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = (await resp.json()) as HalotoolsEngineStatus;
+      if (gen !== this.statusRequestGen || !this.isOpenFlag) return;
+      this.engineStatus = data;
+      this.renderEngineBadge();
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return;
+      if (gen !== this.statusRequestGen || !this.isOpenFlag) return;
+      this.renderEngineBadge();
+    }
+  }
+
+  private renderEngineBadge(): void {
+    const badge = this.el?.querySelector<HTMLElement>('#ht-engine-badge');
+    if (!badge) return;
+    if (!this.engineStatus) {
+      badge.textContent = 'Native Rust Engine Active';
+      badge.classList.add('ready');
+      return;
+    }
+    const parts: string[] = ['Native Rust'];
+    if (this.engineStatus.halotools_available) {
+      parts.push(`halotools ${this.engineStatus.halotools_version ?? ''}`.trim());
+    }
+    if (this.engineStatus.halomod_available) {
+      parts.push(`halomod ${this.engineStatus.halomod_version ?? ''}`.trim());
+    }
+    if (!this.engineStatus.external_bridge_ready) {
+      parts.push('Python Bridge Optional');
+    }
+    badge.textContent = parts.join(' | ');
+    badge.classList.toggle('ready', this.engineStatus.native_available);
+  }
+
+  private async runModel(): Promise<void> {
+    if (this.runAbort) this.runAbort.abort();
+    const controller = new AbortController();
+    this.runAbort = controller;
+    const gen = ++this.runRequestGen;
+
+    this.errorMessage = null;
+    this.updateStatusLine('Evaluating halo model...');
+
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/halotools/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(this.req),
+        signal: controller.signal,
+      });
+      const payload = (await resp.json()) as HalotoolsResultPayload & { error?: string };
+      if (!resp.ok) {
+        throw new Error(payload.error || `HTTP ${resp.status}`);
+      }
+      if (gen !== this.runRequestGen || !this.isOpenFlag) return;
+
+      this.result = payload;
+      this.renderResults();
+      this.updateStatusLine(
+        `Evaluated z=${fmtNum(this.req.redshift, 2)} (${payload.power_spectrum.length} k-bins, ${payload.projected_corr.length} r_p-bins)`,
+      );
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return;
+      if (gen !== this.runRequestGen || !this.isOpenFlag) return;
+      this.errorMessage = err instanceof Error ? err.message : 'Model evaluation failed';
+      this.updateStatusLine(`Error: ${this.errorMessage}`);
+    }
+  }
+
+  private updateStatusLine(text: string): void {
+    const el = this.el?.querySelector<HTMLElement>('#ht-status-line');
+    if (el) el.textContent = text;
+  }
+
+  private renderResults(): void {
+    if (!this.el || !this.result) return;
+    const s = this.result.summary;
+    const setKpi = (sel: string, text: string) => {
+      const el = this.el?.querySelector<HTMLElement>(sel);
+      if (el) el.textContent = text;
+    };
+    setKpi('#ht-kpi-ng', fmtSci(s.n_gal_h3_mpc3, 2));
+    setKpi('#ht-kpi-bg', fmtNum(s.b_gal, 2));
+    setKpi('#ht-kpi-fsat', Number.isFinite(s.f_sat) ? `${(s.f_sat * 100).toFixed(1)}%` : '--');
+    setKpi('#ht-kpi-mh', fmtNum(s.mean_log_m_halo, 2));
+    setKpi('#ht-kpi-r0', fmtNum(s.r0_mpc_h, 2));
+    setKpi('#ht-kpi-kcross', fmtNum(s.k_cross_h_mpc, 2));
+
+    const scriptPre = this.el.querySelector<HTMLElement>('#ht-script-pre');
+    if (scriptPre) scriptPre.textContent = this.result.run_halotools_py;
+
+    const bibPre = this.el.querySelector<HTMLElement>('#ht-bibtex-pre');
+    if (bibPre) bibPre.textContent = this.result.bibtex;
+
+    if (this.activeTab === 'charts') {
+      this.renderCharts();
+    }
+  }
+
+  private renderCharts(): void {
+    if (!this.el || !this.result) return;
+    this.drawHodChart();
+    this.drawWpChart();
+    this.drawPkChart();
+  }
+
+  private drawLogPlot(
+    canvasSel: string,
+    xLabel: string,
+    yLabel: string,
+    xRange: [number, number],
+    yRange: [number, number],
+    series: Array<{ label: string; color: string; dashed?: boolean; pts: Array<[number, number]> }>,
+  ): void {
+    const canvas = this.el?.querySelector<HTMLCanvasElement>(canvasSel);
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#0b1020';
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 56;
+    const padR = 18;
+    const padT = 18;
+    const padB = 36;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+
+    const [lxMin, lxMax] = xRange;
+    const [lyMin, lyMax] = yRange;
+    const toX = (lx: number) => padL + ((lx - lxMin) / Math.max(lxMax - lxMin, 1e-6)) * plotW;
+    const toY = (ly: number) => padT + (1 - (ly - lyMin) / Math.max(lyMax - lyMin, 1e-6)) * plotH;
+
+    // Grid lines
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+    ctx.lineWidth = 1;
+    for (let lx = Math.ceil(lxMin); lx <= Math.floor(lxMax); lx += 1) {
+      const px = toX(lx);
+      ctx.beginPath();
+      ctx.moveTo(px, padT);
+      ctx.lineTo(px, padT + plotH);
+      ctx.stroke();
+    }
+    for (let ly = Math.ceil(lyMin); ly <= Math.floor(lyMax); ly += 1) {
+      const py = toY(ly);
+      ctx.beginPath();
+      ctx.moveTo(padL, py);
+      ctx.lineTo(padL + plotW, py);
+      ctx.stroke();
+    }
+
+    // Axes frame
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
+    ctx.strokeRect(padL, padT, plotW, plotH);
+
+    // Tick labels
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '11px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    for (let lx = Math.ceil(lxMin); lx <= Math.floor(lxMax); lx += 1) {
+      ctx.fillText(String(lx), toX(lx), padT + plotH + 14);
+    }
+    ctx.textAlign = 'right';
+    for (let ly = Math.ceil(lyMin); ly <= Math.floor(lyMax); ly += 1) {
+      ctx.fillText(String(ly), padL - 6, toY(ly) + 4);
+    }
+
+    // Axis titles
+    ctx.fillStyle = '#cbd5e1';
+    ctx.textAlign = 'center';
+    ctx.fillText(xLabel, padL + plotW / 2, h - 6);
+    ctx.save();
+    ctx.translate(14, padT + plotH / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillText(yLabel, 0, 0);
+    ctx.restore();
+
+    // Curves (clipped to plot box)
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, plotW, plotH);
+    ctx.clip();
+
+    for (const s of series) {
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = s.dashed ? 1.6 : 2.2;
+      ctx.setLineDash(s.dashed ? [5, 4] : []);
+      ctx.beginPath();
+      let started = false;
+      for (const [lx, ly] of s.pts) {
+        if (!Number.isFinite(lx) || !Number.isFinite(ly)) continue;
+        const px = toX(lx);
+        const py = toY(ly);
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+    ctx.setLineDash([]);
+
+    // Legend (top-right inside plot)
+    let legX = padL + 10;
+    const legY = padT + 14;
+    ctx.font = '11px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    for (const s of series) {
+      ctx.fillStyle = s.color;
+      ctx.fillRect(legX, legY - 4, 12, 3);
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillText(s.label, legX + 16, legY);
+      legX += ctx.measureText(s.label).width + 30;
+    }
+  }
+
+  private drawHodChart(): void {
+    if (!this.result) return;
+    const curve = this.result.hod_curve;
+    const toPts = (fn: (pt: HodMassPoint) => number): Array<[number, number]> =>
+      curve
+        .map((pt) => [pt.log_m_msun_h, Math.log10(Math.max(fn(pt), 1e-4))] as [number, number])
+        .filter(([, ly]) => ly > -3.5);
+
+    this.drawLogPlot(
+      '#ht-canvas-hod',
+      'log\u2081\u2080(M / h\u207b\u00b9 M\u2609)',
+      'log\u2081\u2080 <N(M)>',
+      [10.5, 15.5],
+      [-2.5, 2.5],
+      [
+        { label: 'Total', color: '#38bdf8', pts: toPts((p) => p.n_tot) },
+        { label: 'Central', color: '#10b981', dashed: true, pts: toPts((p) => p.n_cen) },
+        { label: 'Satellite', color: '#f59e0b', dashed: true, pts: toPts((p) => p.n_sat) },
+      ],
+    );
+  }
+
+  private drawWpChart(): void {
+    if (!this.result) return;
+    const corr = this.result.projected_corr;
+    const toPts = (fn: (pt: ProjectedCorrPoint) => number): Array<[number, number]> =>
+      corr
+        .map((pt) => [Math.log10(pt.rp_mpc_h), Math.log10(Math.max(fn(pt), 1e-3))] as [number, number])
+        .filter(([, ly]) => ly > -2.5);
+
+    this.drawLogPlot(
+      '#ht-canvas-wp',
+      'log\u2081\u2080(r\u209a / h\u207b\u00b9 Mpc)',
+      'log\u2081\u2080(w\u209a / h\u207b\u00b9 Mpc)',
+      [-1.0, 1.65],
+      [-0.5, 3.5],
+      [
+        { label: 'Total w\u209a', color: '#38bdf8', pts: toPts((p) => p.wp_tot) },
+        { label: '1-Halo', color: '#f59e0b', dashed: true, pts: toPts((p) => p.wp_1h) },
+        { label: '2-Halo', color: '#a78bfa', dashed: true, pts: toPts((p) => p.wp_2h) },
+      ],
+    );
+  }
+
+  private drawPkChart(): void {
+    if (!this.result) return;
+    const pk = this.result.power_spectrum;
+    const toPts = (fn: (pt: PowerSpectrumPoint) => number): Array<[number, number]> =>
+      pk
+        .map((pt) => [Math.log10(pt.k_h_mpc), Math.log10(Math.max(fn(pt), 1e-4))] as [number, number])
+        .filter(([, ly]) => ly > -3.5);
+
+    this.drawLogPlot(
+      '#ht-canvas-pk',
+      'log\u2081\u2080(k / h Mpc\u207b\u00b9)',
+      'log\u2081\u2080(P(k) / h\u207b\u00b3 Mpc\u00b3)',
+      [-3.0, 1.5],
+      [0.0, 5.5],
+      [
+        { label: 'Total P_gg', color: '#38bdf8', pts: toPts((p) => p.p_gg) },
+        { label: '1-Halo', color: '#f59e0b', dashed: true, pts: toPts((p) => p.p_1h) },
+        { label: '2-Halo', color: '#a78bfa', dashed: true, pts: toPts((p) => p.p_2h) },
+        { label: 'Linear Matter', color: '#64748b', dashed: true, pts: toPts((p) => p.p_lin) },
+      ],
+    );
+  }
+
+  private copyText(text: string, label: string): void {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text).then(() => {
+        this.opts.onNotify?.(`Copied ${label}`);
+      });
+    }
+  }
+
+  private downloadText(content: string, filename: string, mime: string): void {
+    if (typeof document === 'undefined' || typeof URL === 'undefined') return;
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    this.opts.onNotify?.(`Downloaded ${filename}`);
+  }
+}
