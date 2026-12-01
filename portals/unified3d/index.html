@@ -2185,12 +2185,12 @@
       <button type="button" class="drawer-close-btn" id="pill-close-drawer" title="Close Controls (Esc)" aria-label="Close 3D controls">×</button>
     </div>
     <div class="drawer-tabs" id="v3d-drawer-tabs" role="tablist" aria-label="3D control categories">
-      <button type="button" class="drawer-tab-btn active" role="tab" aria-selected="true" data-drawer-tab-btn="render">Render</button>
-      <button type="button" class="drawer-tab-btn" role="tab" aria-selected="false" data-drawer-tab-btn="field">Field</button>
-      <button type="button" class="drawer-tab-btn" role="tab" aria-selected="false" data-drawer-tab-btn="overlays">Overlays</button>
-      <button type="button" class="drawer-tab-btn" role="tab" aria-selected="false" data-drawer-tab-btn="camera">Camera</button>
+      <button type="button" id="v3d-tab-render" class="drawer-tab-btn active" role="tab" aria-selected="true" aria-controls="v3d-controls-scroll" tabindex="0" data-drawer-tab-btn="render">Render</button>
+      <button type="button" id="v3d-tab-field" class="drawer-tab-btn" role="tab" aria-selected="false" aria-controls="v3d-controls-scroll" tabindex="-1" data-drawer-tab-btn="field">Field</button>
+      <button type="button" id="v3d-tab-overlays" class="drawer-tab-btn" role="tab" aria-selected="false" aria-controls="v3d-controls-scroll" tabindex="-1" data-drawer-tab-btn="overlays">Overlays</button>
+      <button type="button" id="v3d-tab-camera" class="drawer-tab-btn" role="tab" aria-selected="false" aria-controls="v3d-controls-scroll" tabindex="-1" data-drawer-tab-btn="camera">Camera</button>
     </div>
-    <div id="v3d-controls-scroll" class="drawer-scroll-body">
+    <div id="v3d-controls-scroll" class="drawer-scroll-body" role="tabpanel" aria-labelledby="v3d-tab-render">
       <section id="v3d-quality-card" class="v3d-superres-card" data-drawer-tab="render" aria-label="Volume Resolution and Stellar Source">
       <div class="v3d-superres-head">
         <span class="v3d-superres-title">Volume Quality &amp; Stars</span>
@@ -7672,8 +7672,12 @@ function setDrawerTab(tab, { silent = false } = {}) {
     const isAct = btn.dataset.drawerTabBtn === next;
     btn.classList.toggle("active", isAct);
     btn.setAttribute("aria-selected", String(isAct));
+    btn.setAttribute("tabindex", isAct ? "0" : "-1");
   }
-  if (drawerScrollEl) drawerScrollEl.scrollTop = 0;
+  if (drawerScrollEl) {
+    drawerScrollEl.setAttribute("aria-labelledby", `v3d-tab-${next}`);
+    drawerScrollEl.scrollTop = 0;
+  }
   if (next === "render") {
     requestAnimationFrame(() => viewer?.tfEditor?.redraw?.());
   }
@@ -7687,11 +7691,15 @@ for (const btn of drawerTabBtns) {
   });
 }
 drawerTabsEl?.addEventListener("keydown", (e) => {
-  if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+  if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
   const idx = DRAWER_TABS.indexOf(activeDrawerTab);
   if (idx < 0) return;
   e.preventDefault();
-  const nextIdx = (idx + (e.key === "ArrowRight" ? 1 : -1) + DRAWER_TABS.length) % DRAWER_TABS.length;
+  let nextIdx = idx;
+  if (e.key === "ArrowRight") nextIdx = (idx + 1) % DRAWER_TABS.length;
+  else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + DRAWER_TABS.length) % DRAWER_TABS.length;
+  else if (e.key === "Home") nextIdx = 0;
+  else if (e.key === "End") nextIdx = DRAWER_TABS.length - 1;
   const nextTab = DRAWER_TABS[nextIdx];
   setDrawerTab(nextTab);
   drawerTabBtns.find((b) => b.dataset.drawerTabBtn === nextTab)?.focus?.();
