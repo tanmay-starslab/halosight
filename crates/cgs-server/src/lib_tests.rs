@@ -3669,19 +3669,21 @@ use std::io::Read;
 
         // 3. Background prewarm populates L1..L4 asynchronously without blocking L0
         let ver = state.current_snapshot_version();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let all_warm = state.local_viz_cache.read().unwrap().contains_fresh(&(
-                ver,
-                "nH".to_string(),
-                16,
-                4,
-            ));
-            if all_warm || Instant::now() >= deadline {
-                break;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let all_warm = loop {
+            let warm = {
+                let cache = state.local_viz_cache.read().unwrap();
+                (1..5).all(|li| cache.contains_fresh(&(ver, "nH".to_string(), 16, li)))
+            };
+            if warm || Instant::now() >= deadline {
+                break warm;
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
-        }
+        };
+        assert!(
+            all_warm,
+            "Timed out waiting 30s for background prewarm to populate L1..L4 in local_viz_cache"
+        );
 
         for li in 1..5 {
             let uri = format!("/api/local-viz/gas/L{li}/nH.u8.gz?n=16");
