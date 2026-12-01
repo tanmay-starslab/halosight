@@ -295,7 +295,7 @@ function ensureStyles(): void {
       position: fixed;
       inset: 0;
       z-index: 9400;
-      background: rgba(6, 10, 18, 0.78);
+      background: var(--modal-scrim, rgba(6, 10, 18, 0.78));
       backdrop-filter: blur(8px);
       display: flex;
       align-items: center;
@@ -306,11 +306,11 @@ function ensureStyles(): void {
     .ramses-dialog {
       width: min(1240px, 96vw);
       height: min(860px, 92vh);
-      background: #0d1320;
-      color: #e6edf7;
-      border: 1px solid rgba(120, 165, 225, 0.25);
+      background: var(--bg-surface-solid, #0d1320);
+      color: var(--text-primary, #e6edf7);
+      border: 1px solid var(--border-strong, rgba(120, 165, 225, 0.25));
       border-radius: 14px;
-      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+      box-shadow: var(--shadow-modal, 0 24px 64px rgba(0, 0, 0, 0.55));
       display: flex;
       flex-direction: column;
       overflow: hidden;
@@ -322,12 +322,12 @@ function ensureStyles(): void {
       justify-content: space-between;
       gap: 12px;
       padding: 14px 18px;
-      border-bottom: 1px solid rgba(120, 165, 225, 0.18);
-      background: rgba(15, 23, 38, 0.9);
+      border-bottom: 1px solid var(--border-subtle, rgba(120, 165, 225, 0.18));
+      background: var(--bg-chrome, rgba(15, 23, 38, 0.9));
     }
     .ramses-title-wrap { display: flex; flex-direction: column; gap: 2px; }
-    .ramses-title { margin: 0; font-size: 16px; font-weight: 600; color: #f4f8ff; }
-    .ramses-sub { margin: 0; font-size: 12px; color: #9ab0cc; }
+    .ramses-title { margin: 0; font-size: 16px; font-weight: 600; color: var(--text-primary, #f4f8ff); }
+    .ramses-sub { margin: 0; font-size: 12px; color: var(--text-muted, #9ab0cc); }
     .ramses-header-actions { display: flex; align-items: center; gap: 10px; }
     .ramses-status-pill {
       font-size: 11px;
@@ -339,8 +339,8 @@ function ensureStyles(): void {
     }
     .ramses-close {
       background: transparent;
-      border: 1px solid rgba(148, 163, 184, 0.35);
-      color: #e2e8f0;
+      border: 1px solid var(--border-strong, rgba(148, 163, 184, 0.35));
+      color: var(--text-primary, #e2e8f0);
       border-radius: 8px;
       width: 32px;
       height: 32px;
@@ -348,7 +348,7 @@ function ensureStyles(): void {
       cursor: pointer;
     }
     .ramses-close:hover, .ramses-close:focus-visible {
-      background: rgba(148, 163, 184, 0.2);
+      background: var(--bg-hover, rgba(148, 163, 184, 0.2));
       outline: 2px solid #38bdf8;
       outline-offset: 2px;
     }
@@ -361,19 +361,19 @@ function ensureStyles(): void {
     }
     .ramses-controls {
       padding: 14px 16px;
-      border-right: 1px solid rgba(120, 165, 225, 0.16);
+      border-right: 1px solid var(--border-subtle, rgba(120, 165, 225, 0.16));
       overflow-y: auto;
       display: flex;
       flex-direction: column;
       gap: 12px;
-      background: rgba(11, 17, 29, 0.72);
+      background: var(--bg-surface, rgba(11, 17, 29, 0.72));
     }
     .ramses-field { display: flex; flex-direction: column; gap: 4px; }
-    .ramses-field label { font-size: 12px; color: #cbd5e1; font-weight: 500; }
+    .ramses-field label { font-size: 12px; color: var(--text-secondary, #cbd5e1); font-weight: 500; }
     .ramses-field select, .ramses-field input[type="text"] {
-      background: #131d31;
-      color: #f1f5f9;
-      border: 1px solid rgba(120, 165, 225, 0.28);
+      background: var(--bg-canvas, #131d31);
+      color: var(--text-primary, #f1f5f9);
+      border: 1px solid var(--border-strong, rgba(120, 165, 225, 0.28));
       border-radius: 6px;
       padding: 6px 8px;
       font-size: 12px;
@@ -383,11 +383,11 @@ function ensureStyles(): void {
       display: flex;
       justify-content: space-between;
       font-size: 12px;
-      color: #cbd5e1;
+      color: var(--text-secondary, #cbd5e1);
     }
     .ramses-slider-head span { font-family: var(--font-mono, monospace); color: #7dd3fc; }
     .ramses-slider input[type="range"] { width: 100%; accent-color: #38bdf8; }
-    .ramses-toggles { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: #dbeafe; }
+    .ramses-toggles { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-secondary, #dbeafe); }
     .ramses-toggles label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
     .ramses-stage {
       padding: 14px 18px;
@@ -403,24 +403,24 @@ function ensureStyles(): void {
       gap: 10px;
     }
     .ramses-kpi {
-      background: rgba(18, 28, 46, 0.85);
-      border: 1px solid rgba(120, 165, 225, 0.18);
+      background: var(--bg-surface-2, rgba(18, 28, 46, 0.85));
+      border: 1px solid var(--border-subtle, rgba(120, 165, 225, 0.18));
       border-radius: 10px;
       padding: 9px 11px;
     }
-    .ramses-kpi-label { font-size: 11px; color: #94a3b8; }
-    .ramses-kpi-val { font-size: 15px; font-weight: 600; color: #f8fafc; margin-top: 2px; }
+    .ramses-kpi-label { font-size: 11px; color: var(--text-muted, #94a3b8); }
+    .ramses-kpi-val { font-size: 15px; font-weight: 600; color: var(--text-primary, #f8fafc); margin-top: 2px; }
     .ramses-kpi-sub { font-size: 11px; color: #7dd3fc; margin-top: 2px; }
     .ramses-tabs {
       display: flex;
       gap: 6px;
-      border-bottom: 1px solid rgba(120, 165, 225, 0.16);
+      border-bottom: 1px solid var(--border-subtle, rgba(120, 165, 225, 0.16));
       padding-bottom: 6px;
     }
     .ramses-tab {
       background: transparent;
       border: 1px solid transparent;
-      color: #94a3b8;
+      color: var(--text-muted, #94a3b8);
       padding: 6px 12px;
       border-radius: 7px;
       font-size: 12px;
@@ -434,8 +434,8 @@ function ensureStyles(): void {
     }
     .ramses-tab:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
     .ramses-plot-wrap {
-      background: #0a101b;
-      border: 1px solid rgba(120, 165, 225, 0.18);
+      background: var(--canvas-bg, #0a101b);
+      border: 1px solid var(--border-subtle, rgba(120, 165, 225, 0.18));
       border-radius: 10px;
       padding: 8px;
       height: 290px;
@@ -449,8 +449,8 @@ function ensureStyles(): void {
       min-height: 210px;
     }
     .ramses-panel {
-      background: rgba(15, 23, 38, 0.85);
-      border: 1px solid rgba(120, 165, 225, 0.16);
+      background: var(--bg-surface-2, rgba(15, 23, 38, 0.85));
+      border: 1px solid var(--border-subtle, rgba(120, 165, 225, 0.16));
       border-radius: 10px;
       padding: 10px 12px;
       display: flex;
@@ -464,24 +464,24 @@ function ensureStyles(): void {
       justify-content: space-between;
       gap: 8px;
     }
-    .ramses-panel h3 { margin: 0; font-size: 13px; color: #e2e8f0; }
+    .ramses-panel h3 { margin: 0; font-size: 13px; color: var(--text-primary, #e2e8f0); }
     .ramses-table-wrap { max-height: 190px; overflow: auto; }
     .ramses-table { width: 100%; border-collapse: collapse; font-size: 11px; }
     .ramses-table th, .ramses-table td {
       padding: 4px 6px;
       text-align: right;
-      border-bottom: 1px solid rgba(120, 165, 225, 0.12);
+      border-bottom: 1px solid var(--border-subtle, rgba(120, 165, 225, 0.12));
     }
     .ramses-table th:first-child, .ramses-table td:first-child { text-align: left; }
     .ramses-code {
       margin: 0;
       padding: 8px;
-      background: #080d16;
-      border: 1px solid rgba(120, 165, 225, 0.16);
+      background: var(--canvas-bg, #080d16);
+      border: 1px solid var(--border-subtle, rgba(120, 165, 225, 0.16));
       border-radius: 6px;
       font-family: var(--font-mono, monospace);
       font-size: 11px;
-      color: #cbd5e1;
+      color: var(--text-secondary, #cbd5e1);
       max-height: 165px;
       overflow: auto;
       white-space: pre;
@@ -499,6 +499,49 @@ function ensureStyles(): void {
       background: rgba(56, 189, 248, 0.28);
       outline: 2px solid #38bdf8;
       outline-offset: 2px;
+    }
+    [data-theme='light'] .ramses-dialog {
+      background: var(--bg-surface-solid, #fcfcf9);
+      color: var(--text-primary, #111318);
+      border-color: var(--border-strong, rgba(17, 19, 24, 0.18));
+      box-shadow: var(--shadow-modal, 0 20px 56px rgba(17, 19, 24, 0.22));
+    }
+    [data-theme='light'] .ramses-header,
+    [data-theme='light'] .ramses-controls {
+      background: var(--bg-chrome, #f5f5f0);
+      border-color: var(--border-subtle, rgba(17, 19, 24, 0.12));
+    }
+    [data-theme='light'] .ramses-status-pill {
+      background: rgba(2, 132, 199, 0.12);
+      border-color: rgba(2, 132, 199, 0.35);
+      color: #0369a1;
+    }
+    [data-theme='light'] .ramses-field select,
+    [data-theme='light'] .ramses-field input[type="text"] {
+      background: #ffffff;
+      color: #141821;
+      border-color: rgba(17, 19, 24, 0.22);
+    }
+    [data-theme='light'] .ramses-slider-head span,
+    [data-theme='light'] .ramses-kpi-sub {
+      color: #0369a1;
+    }
+    [data-theme='light'] .ramses-kpi,
+    [data-theme='light'] .ramses-panel {
+      background: #f3f3ee;
+      border-color: rgba(17, 19, 24, 0.12);
+    }
+    [data-theme='light'] .ramses-tab.active,
+    [data-theme='light'] .ramses-btn {
+      background: rgba(2, 132, 199, 0.12);
+      border-color: rgba(2, 132, 199, 0.35);
+      color: #0c4a6e;
+    }
+    [data-theme='light'] .ramses-plot-wrap,
+    [data-theme='light'] .ramses-code {
+      background: #f7f7f2;
+      border-color: rgba(17, 19, 24, 0.14);
+      color: #1e293b;
     }
     @media (max-width: 960px) {
       .ramses-body { grid-template-columns: 1fr; }
