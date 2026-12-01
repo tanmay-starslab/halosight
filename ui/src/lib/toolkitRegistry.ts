@@ -33,7 +33,8 @@ export type FlagshipToolkitId =
   | 'vpfit'
   | 'ppxf'
   | 'pyneb'
-  | 'cigale';
+  | 'cigale'
+  | 'xspec';
 
 export type ToolkitId = FlagshipToolkitId | (string & {});
 
@@ -262,6 +263,30 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     deepLinkLabId: 'cigale-toolkit',
     keywords: ['cigale', 'pcigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio'],
   },
+  {
+    id: 'xspec',
+    name: 'XSPEC / Sherpa',
+    domain: 'high-energy',
+    domainLabel: 'X-Ray Spectral Fitting',
+    summary: 'Composable absorbed thermal, power-law, and disk blackbody X-ray spectral fitting (0.3-10 keV).',
+    citation: 'Arnaud (1996), ASPC, 101, 17; Freeman et al. (2001), SPIE, 4477, 76',
+    bibtex: `@INPROCEEDINGS{Arnaud1996ASPC..101...17A,
+  author    = {{Arnaud}, K. A.},
+  title     = "{XSPEC: The First Ten Years}",
+  booktitle = {Astronomical Data Analysis Software and Systems V},
+  year      = 1996,
+  series    = {ASP Conference Series},
+  volume    = {101},
+  pages     = {17}
+}`,
+    nativeEngineLabel: 'Instant Rust XSPEC / Sherpa Engine',
+    externalCodeName: 'HEASoft XSPEC v12 + CIAO Sherpa',
+    installCmd: 'conda install -c https://cxc.cfa.harvard.edu/conda/ciao sherpa',
+    canonicalDeckFilename: 'xspec_fit.xcm',
+    supportsPopout: true,
+    deepLinkLabId: 'xspec-toolkit',
+    keywords: ['xray', 'x-ray', 'xspec', 'sherpa', 'phabs', 'apec', 'diskbb', 'chandra', 'xmm', 'xrism', 'cstat'],
+  },
 ] as const;
 
 const registryMap = new Map<string, ExternalToolkitSpec>();
@@ -282,6 +307,10 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   pyneb_toolkit: 'pyneb',
   'cigale-toolkit': 'cigale',
   pcigale: 'cigale',
+  'xspec-toolkit': 'xspec',
+  xspec_toolkit: 'xspec',
+  'xspec-sherpa': 'xspec',
+  sherpa: 'xspec',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
@@ -523,6 +552,28 @@ export function generateCanonicalDeckPreview(
         `    normalise = False`,
         `  [[redshifting]]`,
         `    redshift = ${z.toFixed(4)}`,
+      ].join('\n');
+
+    case 'xspec':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `data 1:1 ${targetStem}.pha`,
+        `ignore **-0.3 10.0-**`,
+        `statistic cstat`,
+        `abund wilm`,
+        `xsect vern`,
+        `model phabs*(apec + powerlaw)`,
+        `0.08000  0.001  0.0  0.0  50.0  50.0`,
+        `0.8500   0.01   0.1  0.1  20.0  20.0`,
+        `0.6000   0.01   0.0  0.0   5.0   5.0`,
+        `${z.toFixed(4)} -1`,
+        `4.000000e-3  1e-4  0.0  0.0  10.0  10.0`,
+        `1.8500   0.01   0.5  0.5   4.5   4.5`,
+        `1.200000e-2  1e-4  0.0  0.0  10.0  10.0`,
+        `fit 100`,
+        `flux 0.5 2.0`,
+        `flux 2.0 10.0`,
       ].join('\n');
 
     default:

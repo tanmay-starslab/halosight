@@ -1103,6 +1103,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         // CIGALE UV-to-Radio Energy-Balance SED Studio (Dual-Engine)
         .route("/api/toolkits/cigale/run", post(cigale_toolkit_run_handler))
         .route("/api/toolkits/cigale/status", get(cigale_toolkit_status_handler))
+        // XSPEC / Sherpa X-Ray Spectral Fitting Studio (Dual-Engine)
+        .route("/api/toolkits/xspec/run", post(xspec_toolkit_run_handler))
+        .route("/api/toolkits/xspec/status", get(xspec_toolkit_status_handler))
         .route("/api/camels/analyze", post(camels_api::camels_analyze_handler))
         .route("/api/camels/export", post(camels_api::camels_export_handler));
 
@@ -1333,6 +1336,45 @@ async fn prospector_bridge_handler() -> Result<
             )
         })?;
     Ok(axum::Json(status))
+}
+
+async fn xspec_toolkit_run_handler(
+    axum::Json(req): axum::Json<cgs_core::xspec_toolkit::XspecToolkitRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match tokio::task::spawn_blocking(move || cgs_core::xspec_toolkit::run_xspec_toolkit(&req)).await
+    {
+        Ok(Ok(resp)) => (axum::http::StatusCode::OK, axum::Json(resp)).into_response(),
+        Ok(Err(msg)) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(err) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("XSPEC worker failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn xspec_toolkit_status_handler() -> axum::Json<cgs_core::xspec_toolkit::XspecBridgeStatus> {
+    let status = tokio::task::spawn_blocking(cgs_core::xspec_toolkit::detect_external_xspec_bridge)
+        .await
+        .unwrap_or_else(|_| cgs_core::xspec_toolkit::XspecBridgeStatus {
+            native_engine: "cgs-core::xspec_toolkit".to_string(),
+            native_available: true,
+            xspec_available: false,
+            sherpa_available: false,
+            sherpa_version: None,
+            active_mode: "native_rust".to_string(),
+            export_formats: vec![
+                "xspec_fit.xcm".to_string(),
+                "run_sherpa.py".to_string(),
+                "xspec_sherpa_refs.bib".to_string(),
+            ],
+        });
+    axum::Json(status)
 }
 
 /// Run the CLOUDY Photoionization & Cooling Studio (`POST /api/toolkits/cloudy/run`).

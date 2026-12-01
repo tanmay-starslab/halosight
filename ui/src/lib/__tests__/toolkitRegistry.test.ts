@@ -78,7 +78,7 @@ afterEach(() => {
 
 describe('ExternalToolkitSpec registry', () => {
   it('pre-populates all flagship toolkits with complete metadata and citations', () => {
-    const expectedIds = ['prospector', 'cloudy', 'trident', 'galfit', 'vpfit', 'ppxf', 'pyneb', 'cigale'];
+    const expectedIds = ['prospector', 'cloudy', 'trident', 'galfit', 'vpfit', 'ppxf', 'pyneb', 'cigale', 'xspec'];
     assert.equal(FLAGSHIP_TOOLKIT_SPECS.length, expectedIds.length);
     assert.equal(PLANNED_TOOLKIT_CAPACITY, 38);
 
@@ -167,8 +167,10 @@ describe('ExternalToolkitSpec registry', () => {
     assert.equal(filterToolkitSpecs('voigt absorber').map((s) => s.id).join(','), 'vpfit');
     assert.equal(filterToolkitSpecs('sersic').map((s) => s.id).join(','), 'galfit');
     assert.equal(filterToolkitSpecs('fsps sed').map((s) => s.id).join(','), 'prospector');
+    assert.equal(filterToolkitSpecs('xspec sherpa').map((s) => s.id).join(','), 'xspec');
     assert.equal(filterToolkitSpecs('pcigale radio').map((s) => s.id).join(','), 'cigale');
     assert.equal(filterToolkitSpecs('', 'photoionization').map((s) => s.id).join(','), 'cloudy,pyneb');
+    assert.equal(filterToolkitSpecs('', 'high-energy').map((s) => s.id).join(','), 'xspec');
     assert.equal(filterToolkitSpecs('ppxf', 'morphology').length, 0);
   });
 

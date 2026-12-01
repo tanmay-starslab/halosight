@@ -79,6 +79,7 @@ export type LabHubActionKey =
   | 'onOpenGwSmbh'
   | 'onOpenAgnSmbh'
   | 'onOpenXrayBinary'
+  | 'onOpenXspecToolkit'
   | 'onOpenNeutronStar'
   | 'onOpenBlazarNeutrino'
   | 'onOpenGrbAfterglow'
@@ -540,6 +541,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'high-energy',
     icon: 'explainer',
     keywords: ['xray', 'binary', 'xrb', 'accretion', 'corona', 'black hole'],
+  },
+  {
+    id: 'xspec-toolkit',
+    actionKey: 'onOpenXspecToolkit',
+    title: 'XSPEC / Sherpa Spectral Studio',
+    description: 'Fit 0.3-10 keV X-ray spectra with phabs, apec, powerlaw, and diskbb.',
+    category: 'high-energy',
+    icon: 'explainer',
+    keywords: ['xspec', 'sherpa', 'xray', 'phabs', 'apec', 'diskbb', 'cstat', 'chandra', 'xmm', 'xrism'],
   },
   {
     id: 'neutron-star',
