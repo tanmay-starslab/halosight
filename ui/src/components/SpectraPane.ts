@@ -99,6 +99,10 @@ import { AnalysisView } from './AnalysisView';
 import { iconSvg } from './IconSprite';
 import type { IonVoigtRefitPayload, IonZoomModal } from './IonZoomModal';
 import {
+  spectrumTableToIonSpectrum,
+  type ParsedSpectrumTable,
+} from '../lib/fileDropRouter';
+import {
   buildSalsaProvenanceLabel,
   buildSalsaSpectraOnlyProvenance,
   findMatchingCgsSpectrum,
@@ -3083,6 +3087,25 @@ export class SpectraPane {
     } else if (prevMode === 'spectra_only') {
       void this.castRay();
     }
+  }
+
+  loadImportedSpectrumTable(table: ParsedSpectrumTable): IonSpectrum {
+    const spec = spectrumTableToIonSpectrum(table);
+    this.abortCtrl?.abort();
+    this.externalSalsaPayload = null;
+    this.externalSalsaMode = null;
+    this.spectra = [spec];
+    this.selectedIonId = spec.ionId;
+    this.lastSource = 'rust-local';
+    this.lastProvenance = sanitizeDots(`Imported 1D table: ${table.filename} (${table.rowCount} samples)`);
+    this.viewMode = 'spectra';
+    const st = store.get();
+    this.syncProvenance(st);
+    this.syncControls(st);
+    this.syncInspector();
+    this.syncSalsaBanner();
+    this.draw();
+    return spec;
   }
 
   private syncSalsaBanner(): void {

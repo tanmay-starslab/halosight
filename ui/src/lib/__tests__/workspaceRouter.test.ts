@@ -12,10 +12,14 @@ import {
 } from '../../state/workspaceRouter';
 import {
   classifyDroppedFile,
+  decompressGzipBuffer,
+  isGzipBuffer,
+  isGzippedFitsFilename,
   isSupportedDroppedFile,
   parseSimpleFits2D,
   parseSpectrumTableText,
   pickPrimaryDroppedFile,
+  spectrumTableToIonSpectrum,
 } from '../fileDropRouter';
 
 class MockBroadcastHub {
@@ -252,4 +256,181 @@ test('parseSimpleFits2D and parseSpectrumTableText parse valid astronomy payload
   assert.equal(table.xLabel, 'vel_kms');
   assert.equal(table.yLabel, 'flux_norm');
   assert.equal(table.y[2], Math.fround(0.22));
+});
+
+test('WorkspaceRouter popOut avoids noopener null-return bug and nulls opener', () => {
+  const router = new WorkspaceRouter({ initialWorkspace: 'cgm', autoConnect: false });
+  const prevWindow = (globalThis as { window?: unknown }).window;
+
+  let seenFeatures: unknown = 'UNSET';
+  const fakeWin: { opener: unknown } = { opener: { sentinel: true } };
+  (globalThis as { window?: unknown }).window = {
+    location: { href: 'http://127.0.0.1:19160/?theme=dark' },
+    open: (_url: string, _target?: string, features?: string) => {
+      seenFeatures = features;
+      return fakeWin;
+    },
+  };
+  try {
+    const res = router.popOut('fits');
+    assert.equal(res.opened, true);
+    assert.equal(seenFeatures, undefined);
+    assert.equal(fakeWin.opener, null);
+    assert.equal(new URL(res.url).searchParams.get('workspace'), 'fits');
+
+    // When popup is genuinely blocked, window.open returns null -> opened: false
+    (globalThis as { window?: unknown }).window = {
+      location: { href: 'http://127.0.0.1:19160/?theme=dark' },
+      open: () => null,
+    };
+    const blocked = router.popOut('spectra');
+    assert.equal(blocked.opened, false);
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
+});
+
+test('WorkspaceRouter broadcasts bye on disconnectChannel and decrements peer count', () => {
+  const hub = new MockBroadcastHub();
+  const factory = hub.createFactory();
+
+  const tabA = new WorkspaceRouter({
+    initialWorkspace: 'cgm',
+    senderId: 'tab-a',
+    channelFactory: factory,
+  });
+  const tabB = new WorkspaceRouter({
+    initialWorkspace: 'fits',
+    senderId: 'tab-b',
+    channelFactory: factory,
+  });
+
+  const peerCountsA: number[] = [];
+  tabA.onPeerCountChange((count) => peerCountsA.push(count));
+  assert.equal(tabA.getPeerCount(), 1);
+  assert.equal(tabB.getPeerCount(), 1);
+
+  tabB.disconnectChannel();
+  assert.equal(tabA.getPeerCount(), 0);
+  assert.deepEqual(peerCountsA, [0]);
+
+  tabA.disconnectChannel();
+});
+
+test('WorkspaceRouter sends current state snapshot on hello-ack handshake', () => {
+  const hub = new MockBroadcastHub();
+  const factory = hub.createFactory();
+
+  const mainTab = new WorkspaceRouter({
+    initialWorkspace: 'cgm',
+    senderId: 'main-tab',
+    channelFactory: factory,
+  });
+  mainTab.setStateProvider(() => ({
+    objectId: 'tng50_subhalo_99',
+    scale: 'ICM',
+    theme: 'light',
+    ray: { impactB: 0.42, azimuthDeg: 215, inclinationDeg: 72 },
+  }));
+
+  const popoutTab = new WorkspaceRouter({
+    initialWorkspace: 'spectra',
+    senderId: 'popout-tab',
+    autoConnect: false,
+  });
+  const received: WorkspaceSyncPayload[] = [];
+  popoutTab.onRemoteSync((payload) => {
+    received.push(payload);
+    assert.equal(popoutTab.isApplyingRemoteSync(), true);
+  });
+
+  popoutTab.connectChannel(factory);
+  assert.equal(received.length, 1);
+  assert.equal(received[0].objectId, 'tng50_subhalo_99');
+  assert.equal(received[0].scale, 'ICM');
+  assert.equal(received[0].theme, 'light');
+  assert.deepEqual(received[0].ray, { impactB: 0.42, azimuthDeg: 215, inclinationDeg: 72 });
+
+  mainTab.disconnectChannel();
+  popoutTab.disconnectChannel();
+});
+
+test('parseSimpleFits2D rejects invalid BITPIX and excessive dimensions/pixel counts', () => {
+  const makeHeaderOnlyFits = (bitpix: number, naxis1: number, naxis2: number): ArrayBuffer => {
+    const cards = [
+      'SIMPLE  =                    T / standard FITS',
+      `BITPIX  = ${String(bitpix).padStart(20, ' ')}`,
+      'NAXIS   =                    2',
+      `NAXIS1  = ${String(naxis1).padStart(20, ' ')}`,
+      `NAXIS2  = ${String(naxis2).padStart(20, ' ')}`,
+      'END',
+    ];
+    const header = new Uint8Array(2880);
+    header.fill(0x20);
+    const enc = new TextEncoder();
+    cards.forEach((c, idx) => header.set(enc.encode(c), idx * 80));
+    return header.buffer;
+  };
+
+  // BITPIX = 0 previously bypassed byteLength check and tried to allocate Float32Array(naxis1 * naxis2)
+  assert.equal(parseSimpleFits2D(makeHeaderOnlyFits(0, 50000, 50000)), null);
+  assert.equal(parseSimpleFits2D(makeHeaderOnlyFits(24, 4, 4)), null);
+  assert.equal(parseSimpleFits2D(makeHeaderOnlyFits(-32, 20000, 2)), null);
+  assert.equal(parseSimpleFits2D(makeHeaderOnlyFits(8, 5000, 5000)), null);
+});
+
+test('decompressGzipBuffer round-trips gzipped 2D FITS and enforces maxBytes cap', async () => {
+  assert.equal(isGzippedFitsFilename('jwst_nircam.fits.gz'), true);
+  assert.equal(isGzippedFitsFilename('jwst_nircam.fits'), false);
+
+  const rawFits = buildMinimalFits2D(2, 2, [10, 20, 30, 40]);
+  assert.equal(isGzipBuffer(rawFits), false);
+
+  if (typeof CompressionStream === 'undefined' || typeof DecompressionStream === 'undefined') {
+    return;
+  }
+
+  const cs = new CompressionStream('gzip');
+  const compressedBuf = await new Response(new Blob([rawFits]).stream().pipeThrough(cs)).arrayBuffer();
+  assert.equal(isGzipBuffer(compressedBuf), true);
+
+  const decompressed = await decompressGzipBuffer(compressedBuf);
+  assert.ok(decompressed);
+  const parsed = parseSimpleFits2D(decompressed, 'jwst_nircam.fits.gz');
+  assert.ok(parsed);
+  assert.deepEqual(Array.from(parsed.values), [10, 20, 30, 40]);
+
+  // Enforce maxBytes cap against gzip bombs
+  const rejected = await decompressGzipBuffer(compressedBuf, 512);
+  assert.equal(rejected, null);
+});
+
+test('spectrumTableToIonSpectrum converts velocity and wavelength tables to IonSpectrum', () => {
+  const velTable = parseSpectrumTableText(
+    ['vel_kms,flux', '-100,1.0', '-50,0.6', '0,0.2', '50,0.7', '100,1.0'].join('\n'),
+    'cos_ovi.csv',
+  );
+  assert.ok(velTable);
+  const velSpec = spectrumTableToIonSpectrum(velTable);
+  assert.equal(velSpec.label, 'cos_ovi');
+  assert.equal(velSpec.velocity.length, 5);
+  assert.equal(velSpec.velocity[2], 0);
+  assert.equal(velSpec.noisy[2], Math.fround(0.2));
+  assert.ok(velSpec.ewMilliA > 0);
+
+  const waveTable = parseSpectrumTableText(
+    ['wavelength_A,flux', '1215.0,100', '1215.5,40', '1216.0,100', '1216.5,100'].join('\n'),
+    'lya_obs.tsv',
+  );
+  assert.ok(waveTable);
+  const waveSpec = spectrumTableToIonSpectrum(waveTable);
+  assert.equal(waveSpec.label, 'lya_obs');
+  assert.ok(Math.abs(waveSpec.wavelengthA - 1215.75) < 0.01);
+  assert.equal(waveSpec.noisy.length, 4);
+  // Flux > 1.5 should be auto-normalized near 1.0
+  assert.ok(waveSpec.noisy[0] > 0.9 && waveSpec.noisy[0] <= 1.05);
 });

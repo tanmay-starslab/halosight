@@ -50,7 +50,7 @@ export interface WorkspaceSyncPayload {
 export interface WorkspaceSyncMessage {
   senderId: string;
   ts: number;
-  kind: 'state-sync' | 'hello' | 'hello-ack';
+  kind: 'state-sync' | 'hello' | 'hello-ack' | 'bye';
   payload?: WorkspaceSyncPayload;
 }
 
@@ -216,6 +216,8 @@ export class WorkspaceRouter {
   private readonly workspaceListeners = new Set<(ws: WorkspaceId) => void>();
   private readonly syncListeners = new Set<(payload: WorkspaceSyncPayload) => void>();
   private readonly peerListeners = new Set<(peerCount: number) => void>();
+  private stateProvider: (() => WorkspaceSyncPayload | null | undefined) | null = null;
+  private unloadHandler: (() => void) | null = null;
   private applyingRemote = false;
 
   constructor(opts?: {
@@ -288,6 +290,18 @@ export class WorkspaceRouter {
     };
   }
 
+  setStateProvider(fn: (() => WorkspaceSyncPayload | null | undefined) | null): void {
+    this.stateProvider = fn;
+  }
+
+  announcePresence(): boolean {
+    return this.postRaw({
+      senderId: this.senderId,
+      ts: Date.now(),
+      kind: 'hello',
+    });
+  }
+
   connectChannel(factory: BroadcastChannelFactory = defaultChannelFactory): boolean {
     this.disconnectChannel();
     let ch: BroadcastChannelLike | null = null;
@@ -301,16 +315,29 @@ export class WorkspaceRouter {
     ch.onmessage = (event: { data: unknown }) => {
       this.handleIncomingMessage(event?.data);
     };
-    this.postRaw({
-      senderId: this.senderId,
-      ts: Date.now(),
-      kind: 'hello',
-    });
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      this.unloadHandler = () => {
+        this.disconnectChannel();
+      };
+      window.addEventListener('pagehide', this.unloadHandler);
+      window.addEventListener('beforeunload', this.unloadHandler);
+    }
+    this.announcePresence();
     return true;
   }
 
   disconnectChannel(): void {
+    if (this.unloadHandler && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('pagehide', this.unloadHandler);
+      window.removeEventListener('beforeunload', this.unloadHandler);
+      this.unloadHandler = null;
+    }
     if (this.channel) {
+      this.postRaw({
+        senderId: this.senderId,
+        ts: Date.now(),
+        kind: 'bye',
+      });
       try {
         this.channel.onmessage = null;
         this.channel.close();
@@ -318,6 +345,10 @@ export class WorkspaceRouter {
         // ignore close errors
       }
       this.channel = null;
+    }
+    if (this.peers.size > 0) {
+      this.peers.clear();
+      this.notifyPeerListeners();
     }
   }
 
@@ -339,10 +370,43 @@ export class WorkspaceRouter {
       return { url, opened: false };
     }
     try {
-      const win = window.open(url, '_blank', 'noopener');
-      return { url, opened: Boolean(win) };
+      const win = window.open(url, '_blank');
+      if (win) {
+        try {
+          win.opener = null;
+        } catch {
+          // ignore restricted opener setter errors
+        }
+        return { url, opened: true };
+      }
+      return { url, opened: false };
     } catch {
       return { url, opened: false };
+    }
+  }
+
+  private notifyPeerListeners(): void {
+    for (const fn of this.peerListeners) {
+      try {
+        fn(this.peers.size);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private applyRemotePayload(payload: WorkspaceSyncPayload): void {
+    this.applyingRemote = true;
+    try {
+      for (const fn of this.syncListeners) {
+        try {
+          fn(payload);
+        } catch {
+          // isolate listener errors
+        }
+      }
+    } finally {
+      this.applyingRemote = false;
     }
   }
 
@@ -363,24 +427,42 @@ export class WorkspaceRouter {
       return;
     }
 
+    if (msg.kind === 'bye') {
+      if (this.peers.delete(msg.senderId)) {
+        this.notifyPeerListeners();
+      }
+      return;
+    }
+
     const prevPeers = this.peers.size;
     this.peers.add(msg.senderId);
     if (this.peers.size !== prevPeers) {
-      for (const fn of this.peerListeners) {
-        try {
-          fn(this.peers.size);
-        } catch {
-          // ignore
-        }
-      }
+      this.notifyPeerListeners();
     }
 
     if (msg.kind === 'hello') {
+      let snapshot: WorkspaceSyncPayload | null = null;
+      if (this.stateProvider) {
+        try {
+          snapshot = sanitizeSyncPayload(this.stateProvider());
+        } catch {
+          snapshot = null;
+        }
+      }
       this.postRaw({
         senderId: this.senderId,
         ts: Date.now(),
         kind: 'hello-ack',
+        ...(snapshot ? { payload: snapshot } : {}),
       });
+      return;
+    }
+
+    if (msg.kind === 'hello-ack') {
+      const payload = sanitizeSyncPayload(msg.payload);
+      if (payload) {
+        this.applyRemotePayload(payload);
+      }
       return;
     }
 
@@ -388,18 +470,7 @@ export class WorkspaceRouter {
     const payload = sanitizeSyncPayload(msg.payload);
     if (!payload) return;
 
-    this.applyingRemote = true;
-    try {
-      for (const fn of this.syncListeners) {
-        try {
-          fn(payload);
-        } catch {
-          // isolate listener errors
-        }
-      }
-    } finally {
-      this.applyingRemote = false;
-    }
+    this.applyRemotePayload(payload);
   }
 }
 

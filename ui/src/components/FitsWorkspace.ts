@@ -1,4 +1,12 @@
-import { parseSimpleFits2D, type ParsedSimpleFits2D } from '../lib/fileDropRouter';
+import {
+  decompressGzipBuffer,
+  isGzipBuffer,
+  isGzippedFitsFilename,
+  MAX_DROPPED_FITS_BYTES,
+  MAX_DROPPED_TEXT_BYTES,
+  parseSimpleFits2D,
+  type ParsedSimpleFits2D,
+} from '../lib/fileDropRouter';
 import { store } from '../state/store';
 import type { CosmicObject } from '../types';
 import { escapeHtml } from '../utils/mathFormat';
@@ -393,12 +401,31 @@ export class FitsWorkspace {
 
   async loadFitsFile(file: File): Promise<boolean> {
     try {
-      const buf = await file.arrayBuffer();
+      if (file.size > MAX_DROPPED_FITS_BYTES) {
+        const limitMb = Math.round(MAX_DROPPED_FITS_BYTES / (1024 * 1024));
+        this.opts.onNotify?.(
+          'FITS file too large for quick 2D loader',
+          `${file.name} exceeds ${limitMb} MB — open in IFU Cube for streaming`,
+        );
+        return false;
+      }
+      let buf = await file.arrayBuffer();
+      if (isGzippedFitsFilename(file.name) || isGzipBuffer(buf)) {
+        const decompressed = await decompressGzipBuffer(buf, MAX_DROPPED_FITS_BYTES);
+        if (!decompressed) {
+          this.opts.onNotify?.(
+            'Unable to decompress FITS file',
+            `${file.name} exceeds size limit or uses unsupported compression`,
+          );
+          return false;
+        }
+        buf = decompressed;
+      }
       const parsed = parseSimpleFits2D(buf, file.name);
       if (!parsed) {
         this.opts.onNotify?.(
           'FITS file routed to 2D Workspace',
-          `${file.name} (compressed or multi-extension FITS can be opened in IFU Cube)`,
+          `${file.name} (multi-extension or unsupported FITS can be opened in IFU Cube)`,
         );
         return false;
       }
@@ -429,6 +456,11 @@ export class FitsWorkspace {
 
   async loadDs9RegionsFile(file: File): Promise<boolean> {
     try {
+      if (file.size > MAX_DROPPED_TEXT_BYTES) {
+        const limitMb = Math.round(MAX_DROPPED_TEXT_BYTES / (1024 * 1024));
+        this.opts.onNotify?.('DS9 region file too large', `${file.name} exceeds ${limitMb} MB limit`);
+        return false;
+      }
       const text = await file.text();
       const textarea = this.inspector.ds9OverlayEl.querySelector<HTMLTextAreaElement>('textarea');
       if (textarea) {

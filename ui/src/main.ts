@@ -47,6 +47,7 @@ import { WorkflowStepper } from './components/WorkflowStepper';
 import { APP_VERSION, CATALOG_OBJECTS, EMISSION_LINE_MAP } from './data/catalog';
 import {
   classifyDroppedFile,
+  MAX_DROPPED_TEXT_BYTES,
   parseSpectrumTableText,
   pickPrimaryDroppedFile,
 } from './lib/fileDropRouter';
@@ -1130,6 +1131,9 @@ function bootstrap(): void {
     const prev = store.get().uiMode;
     if (mode === 'explorer') {
       modalManager.closeAll({ silent: true, includeNonExclusive: true });
+      if (workspaceRouter.getActive() !== 'cgm') {
+        activateWorkspace('cgm');
+      }
     }
     store.setUiMode(mode);
     requestAnimationFrame(handleResize);
@@ -4797,8 +4801,12 @@ function bootstrap(): void {
         store.selectObject(candidate);
       }
     }
+    const afterObj = store.get();
+    if (payload.scale && payload.scale !== afterObj.activeScale) {
+      store.patch({ activeScale: payload.scale });
+    }
     if (payload.ray) {
-      const r = cur.ray;
+      const r = afterObj.ray;
       if (
         Math.abs(r.impactB - payload.ray.impactB) > 1e-4 ||
         Math.abs(r.azimuthDeg - payload.ray.azimuthDeg) > 1e-3 ||
@@ -4808,6 +4816,18 @@ function bootstrap(): void {
       }
     }
   });
+
+  workspaceRouter.setStateProvider(() => {
+    const st = store.get();
+    return {
+      objectId: st.activeObject.id,
+      scale: st.activeScale,
+      theme: st.theme,
+      colorblindSafe: st.colorblindSafe,
+      ray: { ...st.ray },
+    };
+  });
+  workspaceRouter.announcePresence();
 
   const body = document.createElement('div');
   body.className = 'studio-body';
@@ -5532,18 +5552,30 @@ function bootstrap(): void {
       void fitsWorkspace.loadDs9RegionsFile(file);
     },
     onRouteSpectrumTableFile: (file) => {
-      void file.text().then((text) => {
-        const parsed = parseSpectrumTableText(text, file.name);
-        if (parsed) {
-          showToast(
-            'Loaded 1D Spectrum Table',
-            `${parsed.filename} (${parsed.rowCount} samples: ${parsed.xLabel} vs ${parsed.yLabel})`,
-          );
-        } else {
-          openUniversalImporter();
-          showToast('Opened Universal Importer', file.name);
-        }
-      });
+      if (file.size > MAX_DROPPED_TEXT_BYTES) {
+        const limitMb = Math.round(MAX_DROPPED_TEXT_BYTES / (1024 * 1024));
+        showToast('Spectrum table too large', `${file.name} exceeds ${limitMb} MB limit`);
+        return;
+      }
+      void file
+        .text()
+        .then((text) => {
+          const parsed = parseSpectrumTableText(text, file.name);
+          if (parsed) {
+            spectra.loadImportedSpectrumTable(parsed);
+            showToast(
+              'Loaded 1D Spectrum Table',
+              `${parsed.filename} (${parsed.rowCount} samples: ${parsed.xLabel} vs ${parsed.yLabel})`,
+            );
+          } else {
+            openUniversalImporter();
+            showToast('Opened Universal Importer', file.name);
+          }
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast('Failed to read spectrum file', msg);
+        });
     },
     onRouteNativeFitsPath: (fullPath) => {
       openIfuViewer(fullPath);

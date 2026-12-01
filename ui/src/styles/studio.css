@@ -12776,10 +12776,6 @@ input[type='range'].studio-range:focus-visible {
   grid-template-rows: 40px auto 1fr;
 }
 
-[data-density='compact'][data-perf-footer='false'] .studio-shell {
-  grid-template-rows: 40px 1fr;
-}
-
 [data-density='compact'] .top-header {
   height: 40px;
 }
