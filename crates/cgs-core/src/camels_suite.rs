@@ -704,8 +704,8 @@ pub fn format_camels_apj_latex(result: &CamelsAnalyzeResult) -> String {
     out.push_str("\\begin{deluxetable*}{lcccccccc}\n");
     out.push_str("\\tablecaption{CAMELS Hydrodynamical Suite Comparison ($\\Omega_m=");
     out.push_str(&format!(
-        "{:.2}$, $\\sigma_8={:.2}$, $A_{{\\mathrm{{SN1}}}}={:.2}$, $A_{{\\mathrm{{AGN1}}}}={:.2}$, $\\log_{{10}}(M_{{200c}}/M_\\odot)={:.2}$, $z={:.2}$)\\label{{tab:camels_suite}}}}\n",
-        p.omega_m, p.sigma_8, p.a_sn1, p.a_agn1, p.log10_m_halo, p.z
+        "{:.2}$, $\\sigma_8={:.2}$, $A_{{\\mathrm{{SN1}}}}={:.2}$, $A_{{\\mathrm{{SN2}}}}={:.2}$, $A_{{\\mathrm{{AGN1}}}}={:.2}$, $A_{{\\mathrm{{AGN2}}}}={:.2}$, $\\log_{{10}}(M_{{200c}}/M_\\odot)={:.2}$, $z={:.2}$)\\label{{tab:camels_suite}}}}\n",
+        p.omega_m, p.sigma_8, p.a_sn1, p.a_sn2, p.a_agn1, p.a_agn2, p.log10_m_halo, p.z
     ));
     out.push_str("\\tablehead{\n");
     out.push_str(
@@ -872,7 +872,9 @@ mod tests {
             omega_m: 0.32,
             sigma_8: 0.82,
             a_sn1: 1.5,
+            a_sn2: 1.25,
             a_agn1: 2.0,
+            a_agn2: 1.75,
             set_kind: CamelsSetKind::LatinHypercube,
             ..Default::default()
         });
@@ -885,6 +887,10 @@ mod tests {
 
         let tex = format_camels_apj_latex(&res);
         assert!(tex.contains("\\begin{deluxetable*}{lcccccccc}"));
+        assert!(tex.contains("$A_{\\mathrm{SN1}}=1.50$"));
+        assert!(tex.contains("$A_{\\mathrm{SN2}}=1.25$"));
+        assert!(tex.contains("$A_{\\mathrm{AGN1}}=2.00$"));
+        assert!(tex.contains("$A_{\\mathrm{AGN2}}=1.75$"));
         assert!(tex.contains("IllustrisTNG &"));
         assert!(tex.contains("SIMBA &"));
         assert!(tex.contains("Astrid &"));

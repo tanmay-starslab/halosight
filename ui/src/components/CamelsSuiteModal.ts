@@ -119,6 +119,7 @@ export class CamelsSuiteModal {
 
     store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
+        this.renderTable();
         this.redrawAllPlots();
       }
     });
@@ -136,6 +137,7 @@ export class CamelsSuiteModal {
     if (!this.data) {
       void this.runAnalysis();
     } else {
+      this.renderTable();
       requestAnimationFrame(() => this.redrawAllPlots());
     }
   }
@@ -466,7 +468,7 @@ export class CamelsSuiteModal {
       const res = (await resp.json()) as CamelsAnalyzeResult;
       if (seq !== this.reqSeq) return;
       this.data = res;
-      this.statusEl.textContent = `R200c = ${res.params.r200c_kpc.toFixed(0)} kpc`;
+      this.statusEl.textContent = `R₂₀₀c = ${res.params.r200c_kpc.toFixed(0)} kpc`;
       this.renderTable();
       this.redrawAllPlots();
     } catch (err) {
@@ -500,7 +502,7 @@ export class CamelsSuiteModal {
 
   private suiteColor(id: string, isLight: boolean): string {
     if (id === 'illustris_tng') return isLight ? '#1d4ed8' : '#60a5fa';
-    if (id === 'simba') return isLight ? '#c2410c' : '#fb923c';
+    if (id === 'simba') return isLight ? '#9a3412' : '#fb923c';
     return isLight ? '#047857' : '#34d399';
   }
 
@@ -537,7 +539,6 @@ export class CamelsSuiteModal {
     }));
     this.drawLinePlot(this.fbCanvas, fbSeries, {
       xLabel: 'r / R₂₀₀c',
-      yLabel: 'f_b / f_b,cos',
       xLog: true,
       xMin: 0.05,
       xMax: 2.5,
@@ -547,19 +548,30 @@ export class CamelsSuiteModal {
       isLight,
     });
 
+    let pkMin = Infinity;
+    let pkMax = -Infinity;
     const pkSeries: PlotSeries[] = this.data.suites.map((s) => ({
       label: s.suite_label,
       color: this.suiteColor(s.suite_id, isLight),
-      points: s.pk_suppression.map((p) => ({ x: p.k_hmpc, y: p.pk_ratio })),
+      points: s.pk_suppression.map((p) => {
+        if (p.pk_ratio < pkMin) pkMin = p.pk_ratio;
+        if (p.pk_ratio > pkMax) pkMax = p.pk_ratio;
+        return { x: p.k_hmpc, y: p.pk_ratio };
+      }),
     }));
+    const pkYMin = Number.isFinite(pkMin)
+      ? Math.max(0.15, Math.min(0.45, Math.floor((pkMin - 0.05) * 20) / 20))
+      : 0.2;
+    const pkYMax = Number.isFinite(pkMax)
+      ? Math.max(1.15, Math.ceil((pkMax + 0.05) * 20) / 20)
+      : 1.15;
     this.drawLinePlot(this.pkCanvas, pkSeries, {
       xLabel: 'k (h Mpc⁻¹)',
-      yLabel: 'P(k) / P_DMO',
       xLog: true,
       xMin: 0.05,
       xMax: 20.0,
-      yMin: 0.45,
-      yMax: 1.15,
+      yMin: pkYMin,
+      yMax: pkYMax,
       refY: 1.0,
       isLight,
     });
@@ -578,7 +590,6 @@ export class CamelsSuiteModal {
     }));
     this.drawLinePlot(this.pthCanvas, pthSeries, {
       xLabel: 'r / R₂₀₀c',
-      yLabel: 'log₁₀ P_th',
       xLog: true,
       xMin: 0.05,
       xMax: 2.5,
@@ -595,10 +606,8 @@ export class CamelsSuiteModal {
         y: this.activeIon === 'ovi' ? p.fc_ovi : this.activeIon === 'mgii' ? p.fc_mgii : p.fc_civ,
       })),
     }));
-    const ionName = this.activeIon === 'ovi' ? 'O VI' : this.activeIon === 'mgii' ? 'Mg II' : 'C IV';
     this.drawLinePlot(this.fcCanvas, fcSeries, {
       xLabel: 'r / R₂₀₀c',
-      yLabel: `f_c (${ionName})`,
       xLog: true,
       xMin: 0.05,
       xMax: 2.5,
@@ -613,7 +622,6 @@ export class CamelsSuiteModal {
     series: PlotSeries[],
     cfg: {
       xLabel: string;
-      yLabel: string;
       xLog: boolean;
       xMin: number;
       xMax: number;
