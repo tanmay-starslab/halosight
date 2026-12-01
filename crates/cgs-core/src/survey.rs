@@ -727,13 +727,12 @@ pub fn compute_cddf(
     let hi_edge = ((max_v / w).floor() + 1.0) * w;
     let n_bins = (((hi_edge - lo_edge) / w).round() as usize).clamp(1, 64);
     let actual_w = (hi_edge - lo_edge) / (n_bins as f64);
-    let inv_actual_w = 1.0 / actual_w;
     let max_bin = (n_bins - 1) as isize;
 
     let mut counts = vec![0usize; n_bins];
     for &v in log10_n_values {
         if v.is_finite() {
-            let bi = (((v - lo_edge) * inv_actual_w).floor() as isize).clamp(0, max_bin) as usize;
+            let bi = (((v - lo_edge) / actual_w).floor() as isize).clamp(0, max_bin) as usize;
             counts[bi] += 1;
         }
     }
@@ -2400,6 +2399,16 @@ mod tests {
         assert!(compute_cddf(&[f64::NAN, f64::INFINITY], dx, w).is_empty());
         assert!(compute_cddf(&vals, 0.0, w).is_empty());
         assert!(compute_cddf(&vals, f64::NAN, w).is_empty());
+
+        // Exact bin-edge parity with non-power-of-two width (w = 0.3):
+        // lo_edge = 12.0, edges at 12.0, 12.3, 12.6, 12.9, 13.2 -> 12.9 must land in bin 3.
+        let edge_vals = vec![12.0, 12.9, 13.1];
+        let edge_bins = compute_cddf(&edge_vals, 1.0, 0.3);
+        assert_eq!(edge_bins.len(), 4);
+        assert_eq!(edge_bins[0].count, 1);
+        assert_eq!(edge_bins[1].count, 0);
+        assert_eq!(edge_bins[2].count, 0);
+        assert_eq!(edge_bins[3].count, 2);
 
         // 2. median_option parity against sorted baseline
         for case in [
