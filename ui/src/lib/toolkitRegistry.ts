@@ -214,10 +214,41 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   },
 ] as const;
 
+export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
+  {
+    id: 'gizmo-fire',
+    name: 'GIZMO / FIRE-2',
+    domain: 'dynamics',
+    domainLabel: 'Feedback & Outflow Studio',
+    summary: 'Bursty SFH, feedback loading, multiphase CGM outflow profiles, and KS depletion diagnostics.',
+    citation: 'Hopkins (2015), MNRAS, 450, 53; Wetzel et al. (2023), ApJS, 265, 44',
+    bibtex: `@article{Wetzel2023FIRE2DR1,
+  author  = {Wetzel, Andrew and Hayward, Christopher C. and Sanderson, Robyn E. and Hopkins, Philip F.},
+  title   = {Public Data Release of the FIRE-2 Cosmological Zoom-in Simulations of Galaxy Formation},
+  journal = {ApJS},
+  year    = {2023},
+  volume  = {265},
+  number  = {2},
+  pages   = {44},
+  doi     = {10.3847/1538-4365/acb99a}
+}`,
+    nativeEngineLabel: 'Instant Rust FIRE-2 Engine',
+    externalCodeName: 'gizmo_analysis + fire_studio',
+    installCmd: 'pip install gizmo_analysis fire_studio h5py',
+    canonicalDeckFilename: 'run_gizmo_analysis.py',
+    supportsPopout: true,
+    deepLinkLabId: 'gizmo-fire',
+    keywords: ['gizmo', 'fire', 'fire-2', 'outflow', 'feedback', 'sfh', 'cgm', 'wetzel', 'hopkins'],
+  },
+] as const;
+
 const registryMap = new Map<string, ExternalToolkitSpec>();
 
 function seedFlagshipToolkits(): void {
   for (const spec of FLAGSHIP_TOOLKIT_SPECS) {
+    registryMap.set(spec.id, spec);
+  }
+  for (const spec of EXTENDED_TOOLKIT_SPECS) {
     registryMap.set(spec.id, spec);
   }
 }
@@ -228,6 +259,10 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'trident-yt': 'trident',
   tridentyt: 'trident',
   'trident-yt-toolkit': 'trident',
+  gizmo_fire: 'gizmo-fire',
+  'gizmo-fire-toolkit': 'gizmo-fire',
+  fire2: 'gizmo-fire',
+  gizmo: 'gizmo-fire',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
@@ -440,6 +475,18 @@ export function generateCanonicalDeckPreview(
         `    templates, galaxy_flux, noise, velscale,`,
         `    start=[0.0, 180.0],  # [V (km/s), sigma (km/s)]`,
         `    degree=4, mdegree=4, moments=4,`,
+        `)`,
+      ].join('\n');
+
+    case 'gizmo-fire':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import gizmo_analysis as gizmo`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `part = gizmo.io.Read.read_snapshots(`,
+        `    ["gas", "star"], "redshift", ${z.toFixed(4)},`,
+        `    simulation_directory=${JSON.stringify(`./${targetStem}`)},`,
+        `    assign_hosts=True,`,
         `)`,
       ].join('\n');
 

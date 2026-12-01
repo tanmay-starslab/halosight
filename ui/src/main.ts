@@ -960,6 +960,7 @@ function bootstrap(): void {
   let openMockSps = (): void => {};
   let openPpxfToolkit = (_opts?: { fullWindow?: boolean; preset?: string }): void => {};
   let openProspectorToolkit = (_opts?: { popout?: boolean; preset?: string | null }): void => {};
+  let openGizmoFireToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openSedFitter = (): void => {};
   let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
@@ -1443,6 +1444,12 @@ function bootstrap(): void {
     'prospectorToolkit',
     () => import('./components/ProspectorToolkitModal'),
     (m) => new m.ProspectorToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const gizmoFireToolkitModal = createLazyModal(
+    'gizmoFireToolkit',
+    () => import('./components/GizmoFireToolkitModal'),
+    (m) => new m.GizmoFireToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const sedFitterModal = createLazyModal(
@@ -2436,6 +2443,10 @@ function bootstrap(): void {
       case 'prospector':
       case 'prospector-toolkit':
         openProspectorToolkit({ preset: presetId ?? null });
+        return true;
+      case 'gizmo-fire':
+      case 'gizmo-fire-toolkit':
+        openGizmoFireToolkit({ presetId: presetId ?? null });
         return true;
       case 'lensing':
       case 'lensing-phase-space':
@@ -3592,6 +3603,10 @@ function bootstrap(): void {
     void prospectorToolkitModal.open(opts);
   };
 
+  openGizmoFireToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
+    void gizmoFireToolkitModal.open(opts);
+  };
+
   openSedFitter = () => {
     void sedFitterModal.open();
   };
@@ -4570,6 +4585,7 @@ function bootstrap(): void {
     onOpenMockSps: () => openMockSps(),
     onOpenPpxfToolkit: () => openPpxfToolkit(),
     onOpenProspectorToolkit: () => openProspectorToolkit(),
+    onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
     onOpenSedFitter: () => openSedFitter(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenScaleLadder: () => openScaleLadder(),
