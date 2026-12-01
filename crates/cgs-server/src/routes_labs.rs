@@ -173,6 +173,10 @@ pub fn mount_science_lab_routes(router: Router<AppState>) -> Router<AppState> {
             get(tng_spectra::tng_spectra_download_archive_status_handler),
         )
         .route(
+            "/api/tng/spectra/archive/status",
+            get(tng_spectra::tng_spectra_archive_status_list_handler),
+        )
+        .route(
             "/api/tng/spectra/export-sightlines",
             post(tng_spectra::tng_spectra_export_sightlines_handler),
         )

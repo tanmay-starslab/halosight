@@ -1431,10 +1431,14 @@ export class AgnSmbhModal {
           : lam >= 0.05
             ? `${lam.toFixed(2)} um`
             : `${(eEv / 1000).toFixed(2)} keV`;
-      this.sedReadoutEl.textContent = `lam=${lamLbl} | log(nu L_nu)=${fmtLog10(s.nu_lnu_total_obs[bestI])} | Disk=${fmtLog10(s.nu_lnu_disk_obs[bestI])} | Torus=${fmtLog10(s.nu_lnu_torus[bestI])}`;
+      this.sedReadoutEl.innerHTML = formatMathHtml(
+        `$\\lambda$=${lamLbl} | $\\log(\\nu L_\\nu)$=${fmtLog10(s.nu_lnu_total_obs[bestI])} | Disk=${fmtLog10(s.nu_lnu_disk_obs[bestI])} | Torus=${fmtLog10(s.nu_lnu_torus[bestI])}`,
+      );
       void targetLam;
     } else {
-      this.sedReadoutEl.textContent = `${s.agn_type} | A_V=${s.a_v_mag.toFixed(1)} mag | alpha_OX=${s.alpha_ox.toFixed(2)}`;
+      this.sedReadoutEl.innerHTML = formatMathHtml(
+        `${s.agn_type} | $A_V$=${s.a_v_mag.toFixed(1)} mag | $\\alpha_{\\rm OX}$=${s.alpha_ox.toFixed(2)}`,
+      );
     }
 
     // Axes frame
@@ -1726,9 +1730,13 @@ export class AgnSmbhModal {
     ctx.fillText(`i = ${Math.round(s.inclination_deg)} deg`, 10, 18);
     ctx.fillStyle = s.inclination_deg >= 62 ? th.coral : th.emerald;
     ctx.fillText(s.agn_type, 10, 33);
-    ctx.fillStyle = th.muted;
-    ctx.font = `10px ${UI_MONO}`;
-    ctx.fillText(`R_sub = ${s.r_sub_pc < 0.1 ? s.r_sub_pc.toFixed(3) : s.r_sub_pc.toFixed(2)} pc`, 10, h - 10);
+    drawMathText(
+      ctx,
+      `R_{sub} = ${s.r_sub_pc < 0.1 ? s.r_sub_pc.toFixed(3) : s.r_sub_pc.toFixed(2)} pc`,
+      10,
+      h - 10,
+      { align: 'left', size: 10, color: th.muted, family: UI_MONO },
+    );
     if (tx < w - 55) {
       ctx.fillStyle = th.muted;
       ctx.font = `9.5px ${UI_SANS}`;
@@ -1829,12 +1837,16 @@ export class AgnSmbhModal {
     ctx.strokeRect(padL, padT, pw, ph);
 
     // Inline labels
-    ctx.fillStyle = th.blue;
+    drawMathText(ctx, 'Continuum L_{5100} (DRW, offset +0.42)', padL + 8, padT + 14, {
+      align: 'left',
+      size: 10,
+      weight: 600,
+      color: th.blue,
+    });
+    ctx.fillStyle = th.amber;
     ctx.font = `600 10px ${UI_SANS}`;
     ctx.textAlign = 'left';
-    ctx.fillText('Continuum L_5100 (DRW, offset +0.42)', padL + 8, padT + 14);
-    ctx.fillStyle = th.amber;
-    ctx.fillText(`${r.line_species} Echo (convolved, offset -0.42)`, padL + 8, padT + ph - 8);
+    ctx.fillText(`${r.line_species} Echo (convolved, offset −0.42)`, padL + 8, padT + ph - 8);
 
     drawMathText(ctx, 'Monitoring Time t [rest days]', padL + pw * 0.5, h - 6, {
       align: 'center',
@@ -1842,7 +1854,9 @@ export class AgnSmbhModal {
       color: th.text,
     });
 
-    this.reverbReadoutEl.textContent = `tau_true=${r.tau_true_days.toFixed(1)} d | tau_cent=${r.tau_cent_days.toFixed(1)} +/- ${r.tau_cent_err_days.toFixed(1)} d | r_max=${r.r_max_iccf.toFixed(3)}`;
+    this.reverbReadoutEl.innerHTML = formatMathHtml(
+      `$\\tau_{\\rm true}$=${r.tau_true_days.toFixed(1)} d | $\\tau_{\\rm cent}$=${r.tau_cent_days.toFixed(1)} $\\pm$ ${r.tau_cent_err_days.toFixed(1)} d | $r_{\\max}$=${r.r_max_iccf.toFixed(3)}`,
+    );
   }
 
   private drawReverbIccf(): void {
@@ -1979,14 +1993,25 @@ export class AgnSmbhModal {
     ctx.strokeRect(padL, padT, pw, ph);
 
     // Legend top-right
-    ctx.font = `600 9.5px ${UI_SANS}`;
-    ctx.textAlign = 'right';
-    ctx.fillStyle = th.cyan;
-    ctx.fillText(`ICCF(tau) | r_max = ${r.r_max_iccf.toFixed(2)}`, padL + pw - 8, padT + 14);
-    ctx.fillStyle = th.emerald;
-    ctx.fillText(`Psi(tau): ${r.geometry_label}`, padL + pw - 8, padT + 27);
-    ctx.fillStyle = th.gold;
-    ctx.fillText(`tau_cent = ${r.tau_cent_days.toFixed(1)} d (true ${r.tau_true_days.toFixed(1)} d)`, padL + pw - 8, padT + 40);
+    drawMathText(ctx, `ICCF(τ) | r_{max} = ${r.r_max_iccf.toFixed(2)}`, padL + pw - 8, padT + 14, {
+      align: 'right',
+      size: 9.5,
+      weight: 600,
+      color: th.cyan,
+    });
+    drawMathText(ctx, `Ψ(τ): ${r.geometry_label}`, padL + pw - 8, padT + 27, {
+      align: 'right',
+      size: 9.5,
+      weight: 600,
+      color: th.emerald,
+    });
+    drawMathText(
+      ctx,
+      `τ_{cent} = ${r.tau_cent_days.toFixed(1)} d (true ${r.tau_true_days.toFixed(1)} d)`,
+      padL + pw - 8,
+      padT + 40,
+      { align: 'right', size: 9.5, weight: 600, color: th.gold },
+    );
 
     drawMathText(ctx, 'Time Lag τ [days]', padL + pw * 0.5, h - 6, {
       align: 'center',
@@ -2127,11 +2152,17 @@ export class AgnSmbhModal {
     ctx.font = `600 10px ${UI_SANS}`;
     ctx.textAlign = 'left';
     ctx.fillText('Virial Mass Recovery', cx0 + 8, cy0 + 15);
-    ctx.fillStyle = th.text;
-    ctx.font = `10px ${UI_MONO}`;
-    ctx.fillText(`log M_vir = ${r.log_m_bh_virial.toFixed(2)} (true ${r.log_m_bh_true.toFixed(2)})`, cx0 + 8, cy0 + 31);
+    drawMathText(
+      ctx,
+      `log M_{vir} = ${r.log_m_bh_virial.toFixed(2)} (true ${r.log_m_bh_true.toFixed(2)})`,
+      cx0 + 8,
+      cy0 + 31,
+      { align: 'left', size: 10, color: th.text, family: UI_MONO },
+    );
     ctx.fillStyle = th.muted;
-    ctx.fillText(`FWHM = ${Math.round(r.fwhm_kms)} km/s | f = ${r.virial_factor_f.toFixed(2)}`, cx0 + 8, cy0 + 46);
+    ctx.font = `10px ${UI_MONO}`;
+    ctx.textAlign = 'left';
+    ctx.fillText(`FWHM = ${Math.round(r.fwhm_kms)} km s⁻¹ | f = ${r.virial_factor_f.toFixed(2)}`, cx0 + 8, cy0 + 46);
 
     drawMathText(ctx, 'log_10(L_{5100} [erg s^-1])', padL + pw * 0.5, h - 8, {
       align: 'center',
@@ -2782,10 +2813,14 @@ export class AgnSmbhModal {
     ctx.strokeRect(padL, padT, pw, ph);
 
     // Zone labels & Bondi diagnostics summary card
+    drawMathText(ctx, 'Quenched Regime (E_{AGN} > E_{bind})', padL + 8, padT + 15, {
+      align: 'left',
+      size: 10,
+      weight: 600,
+      color: th.coral,
+    });
     ctx.font = `600 10px ${UI_SANS}`;
     ctx.textAlign = 'left';
-    ctx.fillStyle = th.coral;
-    ctx.fillText('Quenched Regime (E_AGN > E_bind)', padL + 8, padT + 15);
     ctx.fillStyle = th.emerald;
     ctx.fillText('Star-Forming Bound Halo', padL + 8, padT + ph - 10);
 
@@ -2800,12 +2835,27 @@ export class AgnSmbhModal {
     ctx.fillStyle = th.gold;
     ctx.font = `600 10px ${UI_SANS}`;
     ctx.fillText(sc.quenching_status, cx0 + 8, cy0 + 15);
-    ctx.fillStyle = th.text;
-    ctx.font = `10px ${UI_MONO}`;
-    ctx.fillText(`E_AGN/E_bind=${sc.e_agn_over_e_bind.toFixed(2)} | t_cool=${sc.t_cool_gyr.toFixed(2)} Gyr`, cx0 + 8, cy0 + 32);
-    ctx.fillStyle = th.muted;
-    ctx.fillText(`c_s=${Math.round(sc.sound_speed_kms)} km/s | chi_kin=${fmtSci(sc.chi_kin_threshold, 1)}`, cx0 + 8, cy0 + 47);
-    ctx.fillText(`eta_BZ=${sc.eta_kinetic_bz.toFixed(3)} | lam_B=${fmtSci(sc.lambda_bondi, 1)}`, cx0 + 8, cy0 + 61);
+    drawMathText(
+      ctx,
+      `E_{AGN}/E_{bind}=${sc.e_agn_over_e_bind.toFixed(2)} | t_{cool}=${sc.t_cool_gyr.toFixed(2)} Gyr`,
+      cx0 + 8,
+      cy0 + 32,
+      { align: 'left', size: 10, color: th.text, family: UI_MONO },
+    );
+    drawMathText(
+      ctx,
+      `c_{s}=${Math.round(sc.sound_speed_kms)} km s^{-1} | χ_{kin}=${fmtSci(sc.chi_kin_threshold, 1)}`,
+      cx0 + 8,
+      cy0 + 47,
+      { align: 'left', size: 10, color: th.muted, family: UI_MONO },
+    );
+    drawMathText(
+      ctx,
+      `η_{BZ}=${sc.eta_kinetic_bz.toFixed(3)} | λ_{B}=${fmtSci(sc.lambda_bondi, 1)}`,
+      cx0 + 8,
+      cy0 + 61,
+      { align: 'left', size: 10, color: th.muted, family: UI_MONO },
+    );
 
     drawMathText(ctx, 'Host Stellar Mass log_10(M_* / M_⊙)', padL + pw * 0.5, h - 8, {
       align: 'center',

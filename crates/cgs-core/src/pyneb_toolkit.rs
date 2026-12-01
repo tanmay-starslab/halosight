@@ -850,6 +850,7 @@ pub fn generate_run_pyneb_script(req: &PynebToolkitRequest, te_k: f64, ne_cm3: f
     let i_o2 = sanitize_finite(req.flux_o2_3727_hb, 1e-6, 1e4, default_i_o2_3727());
     let i_n2 = sanitize_finite(req.flux_n2_6584_hb, 1e-6, 1e4, default_i_n2_6584());
     let i_s2 = sanitize_finite(req.flux_s2_6724_hb, 1e-6, 1e4, default_i_s2_6724());
+    let i_he2 = sanitize_finite(req.flux_he2_4686_hb, 0.0, 1e3, 0.0);
     let te_safe = sanitize_finite(te_k, 1_000.0, 100_000.0, 10_000.0);
     let ne_safe = sanitize_finite(ne_cm3, 1.0, 1.0e8, 100.0);
 
@@ -864,6 +865,16 @@ pub fn generate_run_pyneb_script(req: &PynebToolkitRequest, te_k: f64, ne_cm3: f
         DensityDiagnostic::Sii6716_6731 => 1.0 / r_s2.max(1e-6),
         DensityDiagnostic::Oii3729_3726 => 1.0 / r_o2.max(1e-6),
         DensityDiagnostic::Ariv4711_4740 => 1.0 / r_ar4.max(1e-6),
+    };
+    let (te_high_expr, te_low_expr) = match req.primary_temp_diag {
+        TempDiagnostic::Oiii4363_5007 => (
+            "tem if np.isfinite(tem) else te_o3",
+            "te_n2 if np.isfinite(te_n2) else 0.7 * te_high + 3000.0",
+        ),
+        TempDiagnostic::Nii5755_6584 => (
+            "te_o3 if np.isfinite(te_o3) else tem",
+            "tem if np.isfinite(tem) else (te_n2 if np.isfinite(te_n2) else 0.7 * te_high + 3000.0)",
+        ),
     };
 
     format!(
@@ -894,31 +905,39 @@ tem, den = diags.getCrossTemDen(
 print(f"Cross-intersection ({t_key} vs {d_key}): T_e = {{tem:.1f}} K, n_e = {{den:.1f}} cm^-3")
 print(f"HaloSight reference solver: T_e = {te_safe:.1} K, n_e = {ne_safe:.1} cm^-3")
 
-# 3. Evaluate additional diagnostic curves
+# 3. Evaluate additional diagnostic curves and two-zone temperatures
+te_o3 = O3.getTemDen(int_ratio={r_o3:.6}, den=den, wave1=4363, wave2=5007)
 te_n2 = N2.getTemDen(int_ratio={r_n2:.6}, den=den, wave1=5755, wave2=6584)
 ne_o2 = O2.getTemDen(int_ratio={r_o2:.6}, tem=tem, wave1=3729, wave2=3726)
 ne_ar4 = Ar4.getTemDen(int_ratio={r_ar4:.6}, tem=tem, wave1=4711, wave2=4740)
-print(f"T_e([N II]) = {{te_n2:.1f}} K | n_e([O II]) = {{ne_o2:.1f}} cm^-3 | n_e([Ar IV]) = {{ne_ar4:.1f}} cm^-3")
+print(f"T_e([O III]) = {{te_o3:.1f}} K | T_e([N II]) = {{te_n2:.1f}} K | n_e([O II]) = {{ne_o2:.1f}} cm^-3 | n_e([Ar IV]) = {{ne_ar4:.1f}} cm^-3")
 
-# 4. Ionic abundances relative to H+ (de-reddened fluxes normalized to Hbeta = 100)
-te_low = te_n2 if np.isfinite(te_n2) else 0.7 * tem + 3000.0
-ab_O2p = O3.getIonAbundance(int_ratio={i_o3:.4} * 100.0, tem=tem, den=den, wave=5007)
+# 4. Two-zone ionic abundances relative to H+ (de-reddened fluxes normalized to Hbeta = 100)
+te_high = {te_high_expr}
+te_low = {te_low_expr}
+ab_O2p = O3.getIonAbundance(int_ratio={i_o3:.4} * 100.0, tem=te_high, den=den, wave=5007)
 ab_Op = O2.getIonAbundance(int_ratio={i_o2:.4} * 100.0, tem=te_low, den=den, to_eval="L(3726)+L(3729)")
 ab_Np = N2.getIonAbundance(int_ratio={i_n2:.4} * 100.0, tem=te_low, den=den, wave=6584)
 ab_Sp = S2.getIonAbundance(int_ratio={i_s2:.4} * 100.0, tem=te_low, den=den, to_eval="L(6716)+L(6731)")
 
 # 5. Total elemental abundances with Ionization Correction Factors (ICFs)
-icf = pn.ICF()
-atom_abun = {{"O2": ab_Op, "O3": ab_O2p, "N2": ab_Np, "S2": ab_Sp}}
-o_h = ab_Op + ab_O2p
-icf_n = o_h / ab_Op if ab_Op > 0 else 1.0
+# Delgado-Inglada et al. (2014) / Peimbert & Costero (1969) / Stasinska (1978)
+flux_he2_4686_hb = {i_he2:.4}
+icf_o = (1.0 + 0.08 * flux_he2_4686_hb) ** (2.0 / 3.0)
+o_h = (ab_Op + ab_O2p) * icf_o
+icf_n = float(np.clip(o_h / ab_Op, 1.0, 50.0)) if ab_Op > 0 else 1.0
 n_h = ab_Np * icf_n
+o_frac_low = float(np.clip(ab_Op / o_h, 0.01, 0.99)) if o_h > 0 else 0.5
+icf_s = float(np.clip((1.0 - (1.0 - o_frac_low) ** 3) ** (-1.0 / 3.0), 1.0, 20.0))
+s_h = ab_Sp * icf_s
 print(f"O+/H+  = {{ab_Op:.3e}} | 12+log10(O+/H+)  = {{12.0 + np.log10(ab_Op):.3f}}")
 print(f"O2+/H+ = {{ab_O2p:.3e}} | 12+log10(O2+/H+) = {{12.0 + np.log10(ab_O2p):.3f}}")
 print(f"N+/H+  = {{ab_Np:.3e}} | 12+log10(N+/H+)  = {{12.0 + np.log10(ab_Np):.3f}}")
 print(f"S+/H+  = {{ab_Sp:.3e}} | 12+log10(S+/H+)  = {{12.0 + np.log10(ab_Sp):.3f}}")
+print(f"ICF(O) = {{icf_o:.3f}} | ICF(N) = {{icf_n:.3f}} | ICF(S) = {{icf_s:.3f}}")
 print(f"Total 12 + log10(O/H) = {{12.0 + np.log10(o_h):.3f}}")
-print(f"Total log10(N/O)      = {{np.log10(n_h / o_h):.3f}}")
+print(f"Total 12 + log10(N/H) = {{12.0 + np.log10(n_h):.3f}} | log10(N/O) = {{np.log10(n_h / o_h):.3f}}")
+print(f"Total 12 + log10(S/H) = {{12.0 + np.log10(s_h):.3f}}")
 "#,
         preset = preset,
         t_key = t_key,
@@ -927,18 +946,33 @@ print(f"Total log10(N/O)      = {{np.log10(n_h / o_h):.3f}}")
         d_val_pyneb = d_val_pyneb,
         te_safe = te_safe,
         ne_safe = ne_safe,
+        r_o3 = r_o3,
         r_n2 = r_n2,
         r_o2 = r_o2,
         r_ar4 = r_ar4,
+        te_high_expr = te_high_expr,
+        te_low_expr = te_low_expr,
         i_o3 = i_o3,
         i_o2 = i_o2,
         i_n2 = i_n2,
         i_s2 = i_s2,
+        i_he2 = i_he2,
     )
 }
 
 /// Run the full PyNeb Nebular Diagnostics & Ionic Abundance Studio calculation.
 pub fn run_pyneb_toolkit(req: &PynebToolkitRequest) -> PynebToolkitResponse {
+    run_pyneb_toolkit_with_primary_override(req, None)
+}
+
+/// Run the full PyNeb Nebular Diagnostics & Ionic Abundance Studio calculation, optionally
+/// overriding the primary `(T_e, n_e)` intersection (for example, from an external local PyNeb
+/// `getCrossTemDen` solve) and recomputing all dependent two-zone temperatures, ionic/total
+/// abundances, primary intersection row, and reproduction script consistently.
+pub fn run_pyneb_toolkit_with_primary_override(
+    req: &PynebToolkitRequest,
+    primary_override: Option<(f64, f64)>,
+) -> PynebToolkitResponse {
     let n_pts = req.grid_points.clamp(16, 64);
     let preset_clean = sanitize_preset_label(&req.preset);
 
@@ -990,11 +1024,57 @@ pub fn run_pyneb_toolkit(req: &PynebToolkitRequest) -> PynebToolkitResponse {
         }
     }
 
+    let mut applied_override = false;
+    if let Some((ext_te, ext_ne)) = primary_override {
+        if ext_te.is_finite() && ext_ne.is_finite() && ext_te > 0.0 && ext_ne > 0.0 {
+            let te_clamped = ext_te.clamp(1_000.0, 100_000.0);
+            let ne_clamped = ext_ne.clamp(1.0, 1.0e8);
+            te_primary = te_clamped;
+            ne_primary = ne_clamped;
+            applied_override = true;
+            if let Some(primary_row) = intersections.iter_mut().find(|row| row.is_primary) {
+                primary_row.te_k = te_clamped;
+                primary_row.ne_cm3 = ne_clamped;
+                primary_row.log_ne = ne_clamped.log10();
+            } else {
+                intersections.push(CrossIntersection {
+                    temp_diag: req.primary_temp_diag.label().to_string(),
+                    density_diag: req.primary_density_diag.label().to_string(),
+                    te_k: te_clamped,
+                    ne_cm3: ne_clamped,
+                    log_ne: ne_clamped.log10(),
+                    iterations: 1,
+                    is_primary: true,
+                });
+            }
+        }
+    }
+
     // Two-zone temperatures: T_e(high) from [O III], T_e(low) from [N II] or Garnett (1992).
-    let te_high = solve_te_at_ne(TempDiagnostic::Oiii4363_5007, r_o3, ne_primary)
-        .unwrap_or(te_primary);
-    let te_low = solve_te_at_ne(TempDiagnostic::Nii5755_6584, r_n2, ne_primary)
-        .unwrap_or(0.7 * te_high + 3_000.0);
+    // When an external primary override is applied, pin the selected primary zone to te_primary
+    // and evaluate the complementary zone at ne_primary so all abundances remain self-consistent.
+    let (te_high, te_low) = if applied_override {
+        match req.primary_temp_diag {
+            TempDiagnostic::Oiii4363_5007 => {
+                let high = te_primary;
+                let low = solve_te_at_ne(TempDiagnostic::Nii5755_6584, r_n2, ne_primary)
+                    .unwrap_or(0.7 * high + 3_000.0);
+                (high, low)
+            }
+            TempDiagnostic::Nii5755_6584 => {
+                let low = te_primary;
+                let high = solve_te_at_ne(TempDiagnostic::Oiii4363_5007, r_o3, ne_primary)
+                    .unwrap_or(te_primary);
+                (high, low)
+            }
+        }
+    } else {
+        let high = solve_te_at_ne(TempDiagnostic::Oiii4363_5007, r_o3, ne_primary)
+            .unwrap_or(te_primary);
+        let low = solve_te_at_ne(TempDiagnostic::Nii5755_6584, r_n2, ne_primary)
+            .unwrap_or(0.7 * high + 3_000.0);
+        (high, low)
+    };
 
     // 2. Build diagnostic locus curves across log10(n_e) in [1.0, 5.5] and T_e in [5000, 25000] K.
     let mut curves = Vec::with_capacity(5);
@@ -1279,5 +1359,65 @@ mod tests {
         assert!(res.curves.iter().all(|c| c.log_ne.len() <= 64));
         assert!(!res.preset.contains('"'));
         assert!(!res.preset.contains(';'));
+    }
+
+    #[test]
+    fn exported_script_uses_o3_temp_for_o2p_and_applies_all_icfs() {
+        let mut req = PynebToolkitRequest::preset("ngc7027");
+        req.primary_temp_diag = TempDiagnostic::Nii5755_6584;
+        req.flux_he2_4686_hb = 0.42;
+
+        let res = run_pyneb_toolkit(&req);
+        let script = &res.run_pyneb_py;
+
+        assert!(script.contains("te_o3 = O3.getTemDen("));
+        assert!(script.contains("te_high = te_o3 if np.isfinite(te_o3) else tem"));
+        assert!(script.contains("O3.getIonAbundance(") && script.contains("tem=te_high"));
+        assert!(!script.contains("pn.ICF()"));
+        assert!(!script.contains("atom_abun"));
+        assert!(script.contains("flux_he2_4686_hb = 0.4200"));
+        assert!(script.contains("icf_o = (1.0 + 0.08 * flux_he2_4686_hb) ** (2.0 / 3.0)"));
+        assert!(script.contains("icf_s = "));
+        assert!(script.contains("Total 12 + log10(S/H)"));
+    }
+
+    #[test]
+    fn primary_override_recomputes_all_dependent_outputs_consistently() {
+        let mut req = PynebToolkitRequest::preset("orion");
+        req.primary_temp_diag = TempDiagnostic::Oiii4363_5007;
+        let native = run_pyneb_toolkit(&req);
+        let ext_te = 11_250.0;
+        let ext_ne = 2_400.0;
+        let overridden = run_pyneb_toolkit_with_primary_override(&req, Some((ext_te, ext_ne)));
+
+        assert!((overridden.te_primary_k - ext_te).abs() < 1e-9);
+        assert!((overridden.ne_primary_cm3 - ext_ne).abs() < 1e-9);
+        assert!((overridden.log_ne_primary - ext_ne.log10()).abs() < 1e-9);
+        assert!((overridden.te_high_k - ext_te).abs() < 1e-9);
+
+        let primary_row = overridden
+            .intersections
+            .iter()
+            .find(|r| r.is_primary)
+            .expect("primary intersection row");
+        assert!((primary_row.te_k - ext_te).abs() < 1e-9);
+        assert!((primary_row.ne_cm3 - ext_ne).abs() < 1e-9);
+        assert!((primary_row.log_ne - ext_ne.log10()).abs() < 1e-9);
+
+        for row in &overridden.ionic_abundances {
+            assert!((row.ne_used_cm3 - ext_ne).abs() < 1e-9);
+            if row.ion == "O2+" {
+                assert!((row.te_used_k - overridden.te_high_k).abs() < 1e-9);
+            } else {
+                assert!((row.te_used_k - overridden.te_low_k).abs() < 1e-9);
+            }
+        }
+        assert!(
+            (overridden.total_abundances.log12_o_h - native.total_abundances.log12_o_h).abs()
+                > 1e-3,
+            "Overridden abundances should reflect external (Te, ne)"
+        );
+        assert!(overridden.run_pyneb_py.contains("11250.0 K"));
+        assert!(overridden.run_pyneb_py.contains("2400.0 cm^-3"));
     }
 }

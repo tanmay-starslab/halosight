@@ -450,6 +450,10 @@ export class PynebToolkitModal {
   private errorMsg: string | null = null;
   private readonly onNotify?: (msg: string, sub?: string) => void;
   private unsubscribeTheme?: () => void;
+  private runAbortController: AbortController | null = null;
+  private statusAbortController: AbortController | null = null;
+  private runRequestGen = 0;
+  private statusRequestGen = 0;
 
   constructor(opts: PynebToolkitModalOptions = {}) {
     this.onNotify = opts.onNotify;
@@ -497,6 +501,17 @@ export class PynebToolkitModal {
   close(_opts?: { silent?: boolean }): void {
     this.openFlag = false;
     this.el.classList.remove('open');
+    this.runRequestGen += 1;
+    this.statusRequestGen += 1;
+    if (this.runAbortController) {
+      this.runAbortController.abort();
+      this.runAbortController = null;
+    }
+    if (this.statusAbortController) {
+      this.statusAbortController.abort();
+      this.statusAbortController = null;
+    }
+    this.loading = false;
   }
 
   private renderShell(): void {
@@ -1030,17 +1045,40 @@ export class PynebToolkitModal {
   }
 
   private async fetchEngineStatus(): Promise<void> {
+    if (this.statusAbortController) {
+      this.statusAbortController.abort();
+    }
+    const controller = new AbortController();
+    this.statusAbortController = controller;
+    const gen = ++this.statusRequestGen;
+
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/pyneb/status`);
+      const resp = await fetch(`${API_BASE}/api/toolkits/pyneb/status`, {
+        signal: controller.signal,
+      });
+      if (gen !== this.statusRequestGen || controller.signal.aborted || !this.openFlag) return;
       if (!resp.ok) return;
-      this.engineStatus = (await resp.json()) as PynebExternalEngineStatus;
+      const parsed = (await resp.json()) as PynebExternalEngineStatus;
+      if (gen !== this.statusRequestGen || controller.signal.aborted || !this.openFlag) return;
+      this.engineStatus = parsed;
       this.renderSidebar();
     } catch {
-      // Status probe is optional; native Rust solver remains active.
+      // Status probe is optional or was aborted; native Rust solver remains active.
+    } finally {
+      if (this.statusAbortController === controller) {
+        this.statusAbortController = null;
+      }
     }
   }
 
   private async runCalculation(): Promise<void> {
+    if (this.runAbortController) {
+      this.runAbortController.abort();
+    }
+    const controller = new AbortController();
+    this.runAbortController = controller;
+    const gen = ++this.runRequestGen;
+
     this.loading = true;
     this.errorMsg = null;
     this.renderSidebar();
@@ -1050,17 +1088,36 @@ export class PynebToolkitModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.req),
+        signal: controller.signal,
       });
+      if (gen !== this.runRequestGen || controller.signal.aborted || !this.openFlag) return;
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
-      this.data = (await resp.json()) as PynebResponse;
+      const parsed = (await resp.json()) as PynebResponse;
+      if (gen !== this.runRequestGen || controller.signal.aborted || !this.openFlag) return;
+      this.data = parsed;
     } catch (err) {
+      if (
+        gen !== this.runRequestGen ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        !this.openFlag
+      ) {
+        return;
+      }
       this.errorMsg = err instanceof Error ? err.message : 'Failed to run PyNeb solver';
     } finally {
-      this.loading = false;
-      this.renderSidebar();
-      this.renderMain();
+      if (this.runAbortController === controller) {
+        this.runAbortController = null;
+      }
+      if (gen === this.runRequestGen) {
+        this.loading = false;
+        if (this.openFlag) {
+          this.renderSidebar();
+          this.renderMain();
+        }
+      }
     }
   }
 }

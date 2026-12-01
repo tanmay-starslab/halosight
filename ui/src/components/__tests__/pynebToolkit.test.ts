@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
+import { getToolkitById, normalizeToolkitId } from '../../lib/toolkitRegistry';
 
 const readUi = (rel: string): string => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -46,5 +47,23 @@ describe('PynebToolkitModal registration, Dual-Engine wiring, and WCAG 2.2 AA in
     for (const call of fillTextCalls) {
       assert.equal(/\$[^$]+\$/.test(call), false, `Raw LaTeX in fillText: ${call}`);
     }
+  });
+
+  it('registers ?toolkit=pyneb pop-out parity and guards in-flight fetches with AbortController', () => {
+    const spec = getToolkitById('pyneb');
+    assert.ok(spec, 'pyneb toolkit spec missing from toolkitRegistry');
+    assert.equal(spec.supportsPopout, true);
+    assert.equal(spec.deepLinkLabId, 'pyneb-toolkit');
+    assert.equal(normalizeToolkitId('pyneb-toolkit'), 'pyneb');
+
+    const mainSrc = readUi('main.ts');
+    assert.match(mainSrc, /case 'pyneb-toolkit':\s*case 'pyneb':\s*openPynebToolkit\(\);/);
+
+    const modalSrc = readUi('components/PynebToolkitModal.ts');
+    assert.match(modalSrc, /new AbortController\(\)/);
+    assert.match(modalSrc, /this\.runRequestGen/);
+    assert.match(modalSrc, /this\.statusRequestGen/);
+    assert.match(modalSrc, /this\.runAbortController\.abort\(\)/);
+    assert.match(modalSrc, /this\.statusAbortController\.abort\(\)/);
   });
 });

@@ -6,6 +6,7 @@ pub mod bayesian_api;
 pub mod blazar_neutrino_api;
 pub mod blind_finder_api;
 pub mod cache;
+pub mod camels_api;
 pub mod catalog_api;
 pub mod chat;
 pub mod chem_evo_api;
@@ -27,6 +28,7 @@ pub mod history_api;
 pub mod igm_eor_api;
 pub mod interop_api;
 pub mod jupyter_bridge;
+pub mod jwst_nebular_api;
 pub mod lensing_api;
 pub mod live_rpc;
 pub mod local_viz;
@@ -41,6 +43,7 @@ pub mod morph_env_api;
 pub mod nebular_sed_api;
 pub mod neutron_star_api;
 pub mod obs_api;
+pub mod obs_archive_api;
 pub mod outflows_api;
 pub mod pdr_astrochem_api;
 pub mod perf_api;
@@ -51,6 +54,7 @@ pub mod radio_api;
 pub mod regions_api;
 pub mod reionization_api;
 pub mod remote_ssh;
+pub mod sed_fitter_api;
 pub mod selection_api;
 pub mod shocks_api;
 pub mod starforge_api;
@@ -64,6 +68,7 @@ pub mod timeseries_api;
 pub mod tng_api;
 pub mod tng_spectra;
 pub mod transients_api;
+pub mod trident_yt_api;
 pub mod universal_import_api;
 pub mod vo_api;
 pub mod voigt_api;
@@ -850,6 +855,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(ai_workspace::openrouter_pkce_exchange_handler),
         )
         .route("/api/ai/execute", post(ai_workspace::execute_post_handler))
+        .route(
+            "/api/ai/agent/plan-and-run",
+            post(ai_workspace::agent_plan_and_run_handler),
+        )
         .route("/api/check-update", get(routes_system::check_update_handler))
         .route("/api/telemetry", get(routes_system::telemetry_handler))
         .route("/api/perf/telemetry", get(perf_api::perf_telemetry_handler))
@@ -873,6 +882,8 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/cloudy/emissivities",
             get(routes_spectra::cloudy_emissivities_handler),
         )
+        .route("/api/toolkits/cloudy/run", post(cloudy_toolkit_run_handler))
+        .route("/api/toolkits/cloudy/status", get(cloudy_toolkit_status_handler))
         .route("/api/kinematics/cog", get(routes_spectra::kinematics_cog_handler))
         .route("/api/kinematics/xcorr", post(routes_spectra::kinematics_xcorr_handler))
         .route(
@@ -1037,14 +1048,48 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/pyneb/run",
             post(pyneb_toolkit_api::pyneb_toolkit_run_handler),
         )
+        // External Astronomy Toolkits: yt / Trident / SALSA Multi-Code Studio
+        .route(
+            "/api/toolkits/trident-yt/status",
+            get(trident_yt_api::trident_yt_status_handler),
+        )
+        .route(
+            "/api/toolkits/trident-yt/run",
+            post(trident_yt_api::trident_yt_run_handler),
+        )
+        // Broadband SED Bayesian MCMC Fitter Lab
+        .route("/api/sed-fitter/run", post(sed_fitter_api::sed_fitter_run_handler))
+        .route(
+            "/api/sed-fitter/presets",
+            get(sed_fitter_api::sed_fitter_presets_handler),
+        )
         // Hugging Face Disk-Cached Proxy, Hosted Sightlines, Portals & WebSockets
         .route("/api/hf-cache", get(routes_hosted::hf_cache_query_handler))
         .route("/api/hf/{*path}", get(routes_hosted::hf_proxy_handler))
         .route("/api/hosted/catalog", get(routes_hosted::hosted_catalog_handler))
         .route("/api/hosted/spectrum", get(routes_hosted::hosted_spectrum_handler))
+        // Observational Spectrum Archive Fetcher (SSRF-safe allowlisted MAST/ESO/KOA/SDSS)
+        .route(
+            "/api/obs-archive/catalog",
+            get(obs_archive_api::obs_archive_catalog_handler),
+        )
+        .route(
+            "/api/obs-archive/fetch",
+            post(obs_archive_api::obs_archive_fetch_handler),
+        )
         .route("/portals/{*path}", get(routes_hosted::portals_asset_handler))
+        .route(
+            "/api/jwst-nebular/presets",
+            get(jwst_nebular_api::presets_handler),
+        )
+        .route(
+            "/api/jwst-nebular/analyze",
+            post(jwst_nebular_api::analyze_handler),
+        )
         .route("/ws/telemetry", get(routes_system::ws_telemetry_handler))
-        .route("/ws/live", get(live_rpc::ws_live_handler));
+        .route("/ws/live", get(live_rpc::ws_live_handler))
+        .route("/api/camels/analyze", post(camels_api::camels_analyze_handler))
+        .route("/api/camels/export", post(camels_api::camels_export_handler));
 
     let guard_state = (state.clone(), Arc::clone(&extra_origins_arc));
     let api = routes_labs::mount_science_lab_routes(core_routes)
@@ -1175,6 +1220,19 @@ pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Erro
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
+}
+
+/// Run the CLOUDY Photoionization & Cooling Studio (`POST /api/toolkits/cloudy/run`).
+async fn cloudy_toolkit_run_handler(
+    axum::Json(req): axum::Json<cgs_core::cloudy_toolkit::CloudyToolkitRequest>,
+) -> axum::Json<cgs_core::cloudy_toolkit::CloudyToolkitResponse> {
+    axum::Json(cgs_core::cloudy_toolkit::run_cloudy_toolkit(&req))
+}
+
+/// Report local external CLOUDY engine bridge status (`GET /api/toolkits/cloudy/status`).
+async fn cloudy_toolkit_status_handler(
+) -> axum::Json<cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus> {
+    axum::Json(cgs_core::cloudy_toolkit::detect_local_cloudy_bridge())
 }
 
 #[cfg(test)]
