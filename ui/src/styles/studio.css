@@ -38554,6 +38554,391 @@ html[data-font-scale='120'] {
     grid-template-columns: 1fr;
   }
 }
+
+
+/* ===== AREPO / SubLink Moving-Mesh Voronoi & Merger-Tree Studio ===== */
+.arepo-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(5, 8, 16, 0.72);
+  backdrop-filter: blur(8px);
+}
+
+.arepo-modal-backdrop.open {
+  display: flex;
+}
+
+.arepo-card {
+  width: min(1240px, 96vw);
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  overflow: hidden;
+  color: var(--text-primary);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+}
+
+.arepo-card:focus {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: -2px;
+}
+
+.arepo-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-chrome);
+}
+
+.arepo-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.arepo-title-group h2 {
+  margin: 0;
+  font-size: var(--fs-md);
+  font-weight: 600;
+}
+
+.arepo-subtitle {
+  display: block;
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+}
+
+.arepo-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  color: var(--accent-primary);
+}
+
+.arepo-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.arepo-btn {
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+
+.arepo-btn:hover {
+  border-color: var(--accent-primary);
+}
+
+.arepo-btn-primary {
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
+  color: #ffffff;
+}
+
+.arepo-close {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.arepo-close:hover {
+  color: var(--text-primary);
+  border-color: var(--accent-primary);
+}
+
+.arepo-body {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  gap: 14px;
+  padding: 14px 16px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+.arepo-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-right: 6px;
+  border-right: 1px solid var(--border-hairline);
+}
+
+.arepo-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.arepo-field label {
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+}
+
+.arepo-field select {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-size: var(--fs-xs);
+}
+
+.arepo-slider-group {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.arepo-slider {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.arepo-slider-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+}
+
+.arepo-slider-head span {
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+}
+
+.arepo-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.arepo-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.arepo-kpi {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.arepo-kpi-label {
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+
+.arepo-kpi-val {
+  font-size: var(--fs-xs);
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+}
+
+.arepo-tablist {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid var(--border-hairline);
+  padding-bottom: 6px;
+}
+
+.arepo-tab {
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+
+.arepo-tab.active {
+  background: var(--bg-elevated);
+  border-color: var(--accent-primary);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.arepo-plot-wrap {
+  height: 250px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.arepo-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.arepo-lower-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  min-height: 185px;
+}
+
+.arepo-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  min-width: 0;
+}
+
+.arepo-panel h3 {
+  margin: 0;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+
+.arepo-export-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.arepo-export-tabs {
+  display: flex;
+  gap: 4px;
+}
+
+.arepo-mini-tab {
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-family: var(--font-mono);
+  cursor: pointer;
+}
+
+.arepo-mini-tab.active {
+  background: var(--bg-canvas);
+  border-color: var(--accent-primary);
+  color: var(--text-primary);
+}
+
+.arepo-table-wrap {
+  overflow: auto;
+  max-height: 165px;
+}
+
+.arepo-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+
+.arepo-table th,
+.arepo-table td {
+  padding: 4px 6px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.arepo-table th {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.arepo-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  text-transform: uppercase;
+  font-weight: 600;
+}
+
+.arepo-badge-major {
+  background: rgba(239, 68, 68, 0.18);
+  color: #f87171;
+}
+
+.arepo-badge-minor {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+}
+
+.arepo-code-pre {
+  margin: 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow: auto;
+  max-height: 165px;
+  flex: 1;
+}
+
+.arepo-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 16px;
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-chrome);
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+}
+
+@media (max-width: 960px) {
+  .arepo-body {
+    grid-template-columns: 1fr;
+  }
+  .arepo-kpi-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .arepo-lower-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* ===== Pop-Out Companion Window Shell Override ===== */
 /* Placed last with !important so density, perf-footer, and explorer-mode shell rules never re-introduce a 26px bottom strip or 4px top gap. */
 [data-popout='true'] .studio-shell {

@@ -996,6 +996,7 @@ function bootstrap(): void {
   let openMesaToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openAthenaToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openCigaleToolkit = (): void => {};
+  let openArepoSublinkToolkit = (_opts?: { presetId?: string | null }): void => {};
   let openPhoebeToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
   let openGizmoFireToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openEmceeDynestyToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
@@ -1573,6 +1574,12 @@ function bootstrap(): void {
     'cigaleToolkit',
     () => import('./components/CigaleToolkitModal'),
     (m) => new m.CigaleToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const arepoSublinkToolkitModal = createLazyModal(
+    'arepoSublinkToolkit',
+    () => import('./components/ArepoSublinkToolkitModal'),
+    (m) => new m.ArepoSublinkToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const phoebeToolkitModal = createLazyModal(
@@ -2776,6 +2783,12 @@ function bootstrap(): void {
       case 'pcigale':
         openCigaleToolkit();
         return true;
+      case 'arepo-sublink':
+      case 'arepo-sublink-toolkit':
+      case 'arepo':
+      case 'sublink':
+        openArepoSublinkToolkit({ presetId });
+        return true;
       case 'emcee-dynesty':
       case 'emcee-dynesty-toolkit':
       case 'emcee':
@@ -3955,6 +3968,10 @@ function bootstrap(): void {
     void cigaleToolkitModal.open();
   };
 
+  openArepoSublinkToolkit = (opts?: { presetId?: string | null }) => {
+    void arepoSublinkToolkitModal.open(opts);
+  };
+
   openPhoebeToolkit = (opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }) => {
     void phoebeToolkitModal.open(opts);
   };
@@ -4970,6 +4987,7 @@ function bootstrap(): void {
     onOpenMesaToolkit: () => openMesaToolkit(),
     onOpenAthenaToolkit: () => openAthenaToolkit(),
     onOpenCigaleToolkit: () => openCigaleToolkit(),
+    onOpenArepoSublinkToolkit: () => openArepoSublinkToolkit(),
     onOpenPhoebeToolkit: () => openPhoebeToolkit(),
     onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
     onOpenEmceeDynestyToolkit: () => openEmceeDynestyToolkit(),
