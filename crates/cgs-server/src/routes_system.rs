@@ -503,24 +503,35 @@ fn build_telemetry_response(state: &AppState, cached: CachedTelemetryStats) -> T
 }
 
 pub(crate) const MAX_TELEMETRY_WS_CLIENTS: usize = 16;
+pub(crate) const TELEMETRY_WS_MAX_MESSAGE_BYTES: usize = 4096;
+pub(crate) const TELEMETRY_WS_MAX_FRAME_BYTES: usize = 4096;
+pub(crate) const TELEMETRY_WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const TELEMETRY_WS_PING_INTERVAL: Duration = Duration::from_secs(20);
+pub(crate) const TELEMETRY_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 static ACTIVE_TELEMETRY_WS_CLIENTS: AtomicUsize = AtomicUsize::new(0);
 
-struct TelemetryWsClientGuard;
+struct TelemetryWsClientGuard {
+    counter: &'static AtomicUsize,
+}
 
 impl TelemetryWsClientGuard {
     fn try_acquire() -> Option<Self> {
-        let mut cur = ACTIVE_TELEMETRY_WS_CLIENTS.load(Ordering::Acquire);
+        Self::try_acquire_from(&ACTIVE_TELEMETRY_WS_CLIENTS)
+    }
+
+    fn try_acquire_from(counter: &'static AtomicUsize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
         loop {
             if cur >= MAX_TELEMETRY_WS_CLIENTS {
                 return None;
             }
-            match ACTIVE_TELEMETRY_WS_CLIENTS.compare_exchange_weak(
+            match counter.compare_exchange_weak(
                 cur,
                 cur + 1,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Some(Self),
+                Ok(_) => return Some(Self { counter }),
                 Err(actual) => cur = actual,
             }
         }
@@ -529,7 +540,7 @@ impl TelemetryWsClientGuard {
 
 impl Drop for TelemetryWsClientGuard {
     fn drop(&mut self) {
-        ACTIVE_TELEMETRY_WS_CLIENTS.fetch_sub(1, Ordering::AcqRel);
+        self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -786,6 +797,129 @@ pub(crate) async fn cache_clear_handler(State(state): State<AppState>) -> Json<C
     Json(res)
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct CacheQuotaRequest {
+    pub(crate) quota_mb: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct CacheQuotaResponse {
+    pub(crate) quota_mb: u64,
+    pub(crate) evicted_files: u64,
+    pub(crate) freed_mb: f64,
+    pub(crate) remaining_mb: f64,
+}
+
+/// Evict oldest-modified files beneath `cache_root` until total disk usage is `<= max_bytes`.
+/// Never follows or deletes symlinks, and refuses shallow roots.
+pub(crate) fn enforce_cache_quota_safely(
+    cache_root: &std::path::Path,
+    max_bytes: u64,
+) -> (u64, u64, u64) {
+    let Ok(root_meta) = std::fs::symlink_metadata(cache_root) else {
+        return (0, 0, 0);
+    };
+    if root_meta.file_type().is_symlink() {
+        return (0, 0, 0);
+    }
+    let Ok(canonical_root) = std::fs::canonicalize(cache_root) else {
+        return (0, 0, 0);
+    };
+    if canonical_root.parent().is_none() || canonical_root.components().count() < 2 {
+        return (0, 0, 0);
+    }
+
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut dirs_to_visit = vec![canonical_root.clone()];
+    let mut subdirs_postorder = Vec::new();
+    let mut total_bytes = 0_u64;
+
+    while let Some(cur) = dirs_to_visit.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if !path.starts_with(&canonical_root) {
+                continue;
+            }
+            if ft.is_dir() {
+                subdirs_postorder.push(path.clone());
+                dirs_to_visit.push(path);
+            } else if ft.is_file() {
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let len = meta.len();
+                let mtime = meta
+                    .modified()
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                total_bytes = total_bytes.saturating_add(len);
+                files.push((path, len, mtime));
+            }
+        }
+    }
+
+    if total_bytes <= max_bytes {
+        return (0, 0, total_bytes);
+    }
+
+    // Oldest-modified first (LRU-like eviction by mtime).
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+
+    let mut evicted_files = 0_u64;
+    let mut freed_bytes = 0_u64;
+    for (path, len, _) in files {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            evicted_files += 1;
+            freed_bytes = freed_bytes.saturating_add(len);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+
+    for dir in subdirs_postorder.into_iter().rev() {
+        if dir != canonical_root && dir.starts_with(&canonical_root) {
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+
+    (evicted_files, freed_bytes, total_bytes)
+}
+
+pub(crate) async fn cache_quota_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CacheQuotaRequest>,
+) -> Json<CacheQuotaResponse> {
+    let quota_mb = req.quota_mb.clamp(256, 4096);
+    let max_bytes = quota_mb.saturating_mul(1024 * 1024);
+    let cache_root = state.cache.root().to_path_buf();
+    let (evicted_files, freed_bytes, remaining_bytes) =
+        tokio::task::spawn_blocking(move || enforce_cache_quota_safely(&cache_root, max_bytes))
+            .await
+            .unwrap_or((0, 0, 0));
+    if evicted_files > 0 {
+        state.invalidate_stats_cache();
+        if let Ok(mut guard) = state.telemetry_cache.write() {
+            *guard = None;
+        }
+    }
+    Json(CacheQuotaResponse {
+        quota_mb,
+        evicted_files,
+        freed_mb: (freed_bytes as f64) / (1024.0 * 1024.0),
+        remaining_mb: (remaining_bytes as f64) / (1024.0 * 1024.0),
+    })
+}
+
 pub(crate) async fn ws_telemetry_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
@@ -800,22 +934,80 @@ pub(crate) async fn ws_telemetry_handler(
         )
             .into_response();
     };
-    ws.on_upgrade(move |socket| handle_ws_telemetry(socket, state, guard))
+    ws.max_message_size(TELEMETRY_WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(TELEMETRY_WS_MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| handle_ws_telemetry(socket, state, guard))
+}
+
+async fn send_telemetry_ws_message(
+    socket: &mut WebSocket,
+    msg: Message,
+    timeout: Duration,
+) -> bool {
+    matches!(tokio::time::timeout(timeout, socket.send(msg)).await, Ok(Ok(())))
 }
 
 async fn handle_ws_telemetry(
+    socket: WebSocket,
+    state: AppState,
+    guard: TelemetryWsClientGuard,
+) {
+    handle_ws_telemetry_with_timeouts(
+        socket,
+        state,
+        guard,
+        Duration::from_secs(1),
+        TELEMETRY_WS_PING_INTERVAL,
+        TELEMETRY_WS_IDLE_TIMEOUT,
+        TELEMETRY_WS_SEND_TIMEOUT,
+    )
+    .await;
+}
+
+async fn handle_ws_telemetry_with_timeouts(
     mut socket: WebSocket,
     state: AppState,
     _guard: TelemetryWsClientGuard,
+    push_interval: Duration,
+    ping_interval_dur: Duration,
+    idle_timeout: Duration,
+    send_timeout: Duration,
 ) {
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    let mut interval = tokio::time::interval(push_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_activity = tokio::time::Instant::now();
+    let mut ping_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + ping_interval_dur,
+        ping_interval_dur,
+    );
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
+            _ = ping_interval.tick() => {
+                if tokio::time::Instant::now().saturating_duration_since(last_activity) >= idle_timeout {
+                    break;
+                }
+                if !send_telemetry_ws_message(
+                    &mut socket,
+                    Message::Ping(bytes::Bytes::from_static(b"cgs-tel-hb")),
+                    send_timeout,
+                )
+                .await
+                {
+                    break;
+                }
+            }
             _ = interval.tick() => {
                 let snap = collect_telemetry_async(&state).await;
                 if let Ok(text) = serde_json::to_string(&snap) {
-                    if socket.send(Message::Text(text.into())).await.is_err() {
+                    if !send_telemetry_ws_message(
+                        &mut socket,
+                        Message::Text(text.into()),
+                        send_timeout,
+                    )
+                    .await
+                    {
                         break;
                     }
                 }
@@ -824,11 +1016,22 @@ async fn handle_ws_telemetry(
                 match incoming {
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     Some(Ok(Message::Ping(payload))) => {
-                        if socket.send(Message::Pong(payload)).await.is_err() {
+                        last_activity = tokio::time::Instant::now();
+                        if !send_telemetry_ws_message(
+                            &mut socket,
+                            Message::Pong(payload),
+                            send_timeout,
+                        )
+                        .await
+                        {
                             break;
                         }
                     }
-                    Some(Ok(_)) => {}
+                    Some(Ok(Message::Pong(_)))
+                    | Some(Ok(Message::Text(_)))
+                    | Some(Ok(Message::Binary(_))) => {
+                        last_activity = tokio::time::Instant::now();
+                    }
                 }
             }
         }
@@ -1506,6 +1709,132 @@ mod bounded_http_tests {
         );
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn ws_telemetry_idle_client_receives_ping_and_releases_slot() {
+        use axum::{routing::get, Router};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert_eq!(TELEMETRY_WS_MAX_MESSAGE_BYTES, 4096);
+        assert_eq!(TELEMETRY_WS_MAX_FRAME_BYTES, 4096);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-ws-telemetry-idle-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        static TEST_TELEMETRY_CLIENTS: AtomicUsize = AtomicUsize::new(0);
+        let state = AppState::new(tmp_dir.join("ui"), tmp_dir.clone());
+        // Pre-warm the telemetry stats cache so the initial t=0 tick does not stall
+        // behind a cold sysinfo /proc scan under parallel test load.
+        let _ = collect_telemetry_async(&state).await;
+
+        let state_for_route = state.clone();
+        let app = Router::new().route(
+            "/ws/telemetry-test",
+            get(move |ws: WebSocketUpgrade| {
+                let st = state_for_route.clone();
+                async move {
+                    let guard =
+                        TelemetryWsClientGuard::try_acquire_from(&TEST_TELEMETRY_CLIENTS).unwrap();
+                    ws.max_message_size(TELEMETRY_WS_MAX_MESSAGE_BYTES)
+                        .max_frame_size(TELEMETRY_WS_MAX_FRAME_BYTES)
+                        .on_upgrade(move |socket| {
+                            handle_ws_telemetry_with_timeouts(
+                                socket,
+                                st,
+                                guard,
+                                Duration::from_millis(120),
+                                Duration::from_millis(40),
+                                Duration::from_millis(300),
+                                Duration::from_millis(500),
+                            )
+                        })
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let upgrade_req = format!(
+            "GET /ws/telemetry-test HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(upgrade_req.as_bytes()).await.unwrap();
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 4096];
+        let read_res = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                    Err(_) => break,
+                }
+            }
+        })
+        .await;
+        assert!(
+            read_res.is_ok(),
+            "server must close unresponsive /ws/telemetry client on idle timeout"
+        );
+        assert!(
+            received.windows(b"cgs-tel-hb".len()).any(|w| w == b"cgs-tel-hb"),
+            "expected server Ping heartbeat payload 'cgs-tel-hb'"
+        );
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            TEST_TELEMETRY_CLIENTS.load(Ordering::Acquire),
+            0,
+            "stalled /ws/telemetry client must release TelemetryWsClientGuard on idle timeout"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_enforce_cache_quota_evicts_oldest_files_to_ceiling() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-cache-quota-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let f1 = tmp_dir.join("old.bin");
+        let f2 = tmp_dir.join("mid.bin");
+        let f3 = tmp_dir.join("new.bin");
+        std::fs::write(&f1, vec![0u8; 4096]).unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        std::fs::write(&f2, vec![0u8; 4096]).unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        std::fs::write(&f3, vec![0u8; 4096]).unwrap();
+
+        let (evicted, freed, remaining) = enforce_cache_quota_safely(&tmp_dir, 5000);
+        assert_eq!(evicted, 2, "must evict 2 oldest 4 KiB files to fit under 5000 B");
+        assert_eq!(freed, 8192);
+        assert_eq!(remaining, 4096);
+        assert!(!f1.exists());
+        assert!(!f2.exists());
+        assert!(f3.exists(), "newest file must be retained");
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

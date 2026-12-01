@@ -2403,6 +2403,20 @@ export class AnalysisView {
     return this.selectedCloudyModel;
   }
 
+  setSelectedCloudyModel(model: CloudyModelId): boolean {
+    const nextModel = normalizeCloudyModelId(model);
+    if (nextModel === this.selectedCloudyModel) return false;
+    this.selectedCloudyModel = nextModel;
+    if (this.cloudyModelSelect) {
+      this.cloudyModelSelect.value = nextModel;
+    }
+    this.syncCloudyToggleUi();
+    this.ensureCloudyLocusLoaded();
+    this.ensureCloudyRatioLoaded();
+    this.draw();
+    return true;
+  }
+
   /**
    * Inject a Rayon-parallel local simulation sightline survey catalog into AnalysisView,
    * immediately populating Radial & Phase, Covering & Ratios, Azimuthal, and Halo Ensemble export.

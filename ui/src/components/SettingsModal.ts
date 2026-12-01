@@ -1,5 +1,5 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
-import { API_BASE } from '../api/client';
+import { API_BASE, syncServerCacheQuota } from '../api/client';
 import {
   buildOpenRouterAuthUrl,
   createPkcePair,
@@ -1692,9 +1692,14 @@ export class SettingsModal {
           case 'cosmologyPreset':
             settingsStore.update({ cosmologyPreset: val as CosmologyPreset });
             break;
-          case 'cacheQuotaMb':
-            settingsStore.update({ cacheQuotaMb: Number(val) as CacheQuotaMb });
+          case 'cacheQuotaMb': {
+            const nextQuota = Number(val) as CacheQuotaMb;
+            settingsStore.update({ cacheQuotaMb: nextQuota });
+            void syncServerCacheQuota(nextQuota).then(() => {
+              if (this.openState) void this.refreshDiagnostics();
+            });
             break;
+          }
           case 'aiProvider': {
             const nextProvider = val as AiProviderId;
             this.abortAiTestProbe();
@@ -2532,7 +2537,7 @@ export class SettingsModal {
 
       setPill('engine-mode-badge', modeLabel, 'on');
       setText('cache-hit-rate', hitRate);
-      setText('cache-disk', `${diskMb} MB (${files} files)`);
+      setText('cache-disk', `${diskMb} MB / ${settingsStore.get().cacheQuotaMb} MB (${files} files)`);
       setText('cache-rss', rss);
       setText('cache-uptime', `${cores} cores  |  ${uptime}`);
     } else {
@@ -2563,7 +2568,10 @@ export class SettingsModal {
       if (controller.signal.aborted) return;
       if (statusEl) statusEl.textContent = 'Local provider detection unavailable (server offline).';
     } finally {
-      if (detectBtn) detectBtn.disabled = false;
+      if (this.detectAbort === controller) {
+        this.detectAbort = null;
+        if (detectBtn) detectBtn.disabled = false;
+      }
     }
   }
 
@@ -2651,17 +2659,15 @@ export class SettingsModal {
   }
 
   dispose(): void {
-    this.close({ silent: true });
-    this.unsubSettings?.();
-    this.unsubSettings = null;
-    this.unsubStore?.();
-    this.unsubStore = null;
+    this.destroy();
   }
 
   destroy(): void {
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;
+    this.unsubSettings?.();
+    this.unsubSettings = null;
     this.unsubStore?.();
     this.unsubStore = null;
     this.el.remove();

@@ -380,9 +380,11 @@ fn reference_facility_for_line(line_id: &str) -> (&'static str, f64) {
 ///   $(1 + z)^{-4}$ Tolman surface-brightness dimming (Tolman 1930, PNAS 16, 511) directly in
 ///   log space before evaluating facility detectability:
 ///   `log_sb = log_emissivity + log10(path_kpc * CM_PER_KPC) - LOG10_4PI_ARCSEC2_PER_SR - 4 * log10(1 + z)`.
-/// - Out-of-bounds phase-space coordinates are clamped to valid CLOUDY table bounds; non-positive
-///   or non-finite `path_kpc` defaults safely to `1.0` kpc; negative or non-finite `redshift`
-///   clamps safely to `0.0`.
+/// - `log_t` is clamped to `[T_MIN, T_MAX]`, while `log_nh` and `log_z_sun` are guarded to wide
+///   finite ranges (`[-12.0, 8.0]` and `[-10.0, 2.0]`) so [`log10_emissivity`] can perform
+///   log-linear extrapolation outside the CLOUDY table edges (e.g., primordial `Z = 10^-5 Z_sun`).
+///   Non-positive or non-finite `path_kpc` defaults safely to `1.0` kpc; negative or non-finite
+///   `redshift` clamps safely to `0.0`.
 pub fn evaluate_all_emissivities_at_z(
     log_nh: f64,
     log_t: f64,
@@ -391,7 +393,7 @@ pub fn evaluate_all_emissivities_at_z(
     redshift: f64,
 ) -> CloudyEmissivitiesResponse {
     let log_nh_eff = if log_nh.is_finite() {
-        log_nh.clamp(NH_MIN, NH_MAX)
+        log_nh.clamp(-12.0, 8.0)
     } else {
         NH_MIN
     };
@@ -401,7 +403,7 @@ pub fn evaluate_all_emissivities_at_z(
         T_MIN
     };
     let log_z_eff = if log_z_sun.is_finite() {
-        log_z_sun.clamp(Z_MIN, Z_MAX)
+        log_z_sun.clamp(-10.0, 2.0)
     } else {
         0.0
     };
@@ -670,9 +672,9 @@ mod tests {
         );
 
         let clamped = evaluate_all_emissivities(-99.0, 15.0, 9.0, 10.0);
-        assert!((clamped.log_nh - NH_MIN).abs() < 1e-12);
+        assert!((clamped.log_nh - (-12.0)).abs() < 1e-12);
         assert!((clamped.log_t - T_MAX).abs() < 1e-12);
-        assert!((clamped.log_z_sun - Z_MAX).abs() < 1e-12);
+        assert!((clamped.log_z_sun - 2.0).abs() < 1e-12);
     }
 
     #[test]
@@ -804,6 +806,32 @@ mod tests {
             !ha3.detectable,
             "Ha_6563 should remain undetectable at z=3 after -2.408 dex dimming (log_sb={:.3})",
             ha3.log_sb
+        );
+    }
+
+    #[test]
+    fn test_evaluate_all_emissivities_at_z_extrapolates_primordial_metallicity() {
+        // At log_z_sun = -5.0 (10^-5 Z_sun), metal lines must extrapolate ~2 dex below Z_MIN = -3.0
+        // rather than clamping to -3.0, while H lines remain invariant.
+        let at_z_m3 = evaluate_all_emissivities_at_z(-2.0, 4.8, -3.0, 10.0, 15.0);
+        let at_z_m5 = evaluate_all_emissivities_at_z(-2.0, 4.8, -5.0, 10.0, 15.0);
+        assert!((at_z_m5.log_z_sun - (-5.0)).abs() < 1e-12);
+
+        let oiii_m3 = at_z_m3.lines.iter().find(|l| l.id == "OIII_5007").unwrap();
+        let oiii_m5 = at_z_m5.lines.iter().find(|l| l.id == "OIII_5007").unwrap();
+        let drop_dex = oiii_m3.log_emissivity - oiii_m5.log_emissivity;
+        assert!(
+            drop_dex > 1.5 && drop_dex < 2.5,
+            "OIII_5007 should drop by ~2 dex from Z=1e-3 to 1e-5 Z_sun, got drop={drop_dex:.3} dex"
+        );
+
+        let ha_m3 = at_z_m3.lines.iter().find(|l| l.id == "Ha_6563").unwrap();
+        let ha_m5 = at_z_m5.lines.iter().find(|l| l.id == "Ha_6563").unwrap();
+        assert!(
+            (ha_m3.log_emissivity - ha_m5.log_emissivity).abs() < 0.05,
+            "Ha_6563 should remain invariant with metallicity: {} vs {}",
+            ha_m3.log_emissivity,
+            ha_m5.log_emissivity
         );
     }
 }

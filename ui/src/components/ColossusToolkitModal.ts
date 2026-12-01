@@ -1,6 +1,7 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
+import { getCosmologyPresetSpec, settingsStore, type CosmologyPreset } from '../state/settingsStore';
 import { buildToolkitUrl } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
@@ -468,12 +469,31 @@ export class ColossusToolkitModal {
   private previouslyFocused: HTMLElement | null = null;
   private keyHandler: ((e: KeyboardEvent) => void) | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private unsubSettings: (() => void) | null = null;
 
   constructor(opts: ColossusToolkitModalOptions = {}) {
     this.opts = opts;
     this.el = document.createElement('div');
     this.el.className = 'colossus-tk-backdrop';
     this.el.setAttribute('aria-hidden', 'true');
+    this.applyCosmologyPreset(settingsStore.get().cosmologyPreset);
+    this.unsubSettings = settingsStore.subscribe((settings, changed) => {
+      if (changed.has('cosmologyPreset')) {
+        this.applyCosmologyPreset(settings.cosmologyPreset);
+        if (this.isOpen) {
+          this.syncInputsFromParams();
+          void this.runModel();
+        }
+      }
+    });
+  }
+
+  private applyCosmologyPreset(preset: CosmologyPreset): void {
+    const spec = getCosmologyPresetSpec(preset);
+    this.params.cosmology_name = spec.id === 'tng' ? 'planck15' : spec.id;
+    this.params.omega_m = spec.omegaM;
+    this.params.omega_b = spec.omegaB;
+    this.params.h = spec.h;
   }
 
   public open(opts?: { popout?: boolean; presetId?: string }): void {
@@ -539,6 +559,8 @@ export class ColossusToolkitModal {
 
   public destroy(): void {
     this.close();
+    this.unsubSettings?.();
+    this.unsubSettings = null;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     if (this.keyHandler) {
