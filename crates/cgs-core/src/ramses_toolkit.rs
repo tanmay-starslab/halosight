@@ -507,6 +507,27 @@ fn run_command_bounded(program: &str, args: &[&str], deadline: Instant) -> Optio
     }
 }
 
+fn python_probe_candidates_from_env(cgs_python: Option<&str>) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Some(py) = cgs_python {
+        let trimmed = py.trim();
+        if !trimmed.is_empty() {
+            candidates.push(trimmed.to_string());
+        }
+    }
+    for fallback in ["python3", "python"] {
+        if !candidates.iter().any(|c| c == fallback) {
+            candidates.push(fallback.to_string());
+        }
+    }
+    candidates
+}
+
+fn python_probe_candidates() -> Vec<String> {
+    let env_py = std::env::var("CGS_PYTHON").ok();
+    python_probe_candidates_from_env(env_py.as_deref())
+}
+
 /// Execute an uncached bounded-timeout (`<= 2.5s` shared deadline) local probe for
 /// `ramses` binary and Python `pymses` / `yt` packages. Never exposes filesystem paths.
 fn probe_local_ramses_bridge_uncached() -> RamsesBridgeStatus {
@@ -545,19 +566,30 @@ fn probe_local_ramses_bridge_uncached() -> RamsesBridgeStatus {
         "        print(f'{mod}=0:')\n"
     );
 
-    if Instant::now() < deadline {
-        if let Some((ok, out)) = run_command_bounded("python3", &["-c", PY_PROBE], deadline) {
+    for py_bin in python_probe_candidates() {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if let Some((ok, out)) = run_command_bounded(&py_bin, &["-c", PY_PROBE], deadline) {
             if ok {
                 for line in out.lines() {
-                    if let Some(rest) = line.strip_prefix("pymses=1:") {
-                        pymses_available = true;
-                        pymses_version = sanitize_version_token(rest)
-                            .or_else(|| Some("installed".to_string()));
-                    } else if let Some(rest) = line.strip_prefix("yt=1:") {
-                        yt_available = true;
-                        yt_version = sanitize_version_token(rest)
-                            .or_else(|| Some("installed".to_string()));
+                    if !pymses_available {
+                        if let Some(rest) = line.strip_prefix("pymses=1:") {
+                            pymses_available = true;
+                            pymses_version = sanitize_version_token(rest)
+                                .or_else(|| Some("installed".to_string()));
+                        }
                     }
+                    if !yt_available {
+                        if let Some(rest) = line.strip_prefix("yt=1:") {
+                            yt_available = true;
+                            yt_version = sanitize_version_token(rest)
+                                .or_else(|| Some("installed".to_string()));
+                        }
+                    }
+                }
+                if pymses_available && yt_available {
+                    break;
                 }
             }
         }
@@ -1502,5 +1534,29 @@ mod tests {
         assert!(!serialized.contains("/usr/"), "must not leak filesystem paths");
         assert!(!serialized.contains("/bin/"), "must not leak filesystem paths");
         assert!(!serialized.contains("sys.executable"));
+    }
+
+    #[test]
+    fn python_probe_candidates_prioritize_cgs_python_and_deduplicate() {
+        assert_eq!(
+            python_probe_candidates_from_env(Some(" /opt/venv/bin/python ")),
+            vec![
+                "/opt/venv/bin/python".to_string(),
+                "python3".to_string(),
+                "python".to_string(),
+            ]
+        );
+        assert_eq!(
+            python_probe_candidates_from_env(Some("python")),
+            vec!["python".to_string(), "python3".to_string()]
+        );
+        assert_eq!(
+            python_probe_candidates_from_env(Some("")),
+            vec!["python3".to_string(), "python".to_string()]
+        );
+        assert_eq!(
+            python_probe_candidates_from_env(None),
+            vec!["python3".to_string(), "python".to_string()]
+        );
     }
 }
