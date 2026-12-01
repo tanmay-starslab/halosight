@@ -1,6 +1,7 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { safeExp, safeFixed } from '../utils/safeFormat';
 import { iconSvg } from './IconSprite';
@@ -456,6 +457,7 @@ export class CambClassToolkitModal {
   private unbindTablist: (() => void) | null = null;
   private boundKeydown: ((e: KeyboardEvent) => void) | null = null;
   private boundResize: (() => void) | null = null;
+  private resizeObserver: ResizeObserver | null = null;
 
   constructor(opts: CambClassToolkitModalOptions = {}) {
     this.opts = opts;
@@ -477,6 +479,17 @@ export class CambClassToolkitModal {
       this.buildDom();
     }
     if (!this.root) return;
+    if (!this.resizeObserver) {
+      this.resizeObserver = observeElementResize(
+        this.root.querySelector('.camb-modal-body') ?? this.root,
+        () => {
+          if (this.isOpenState && this.lastResponse) {
+            this.renderCmbCanvas();
+            this.renderPkCanvas();
+          }
+        },
+      );
+    }
 
     const rawPreset = openOpts?.presetId?.trim().toLowerCase().replace(/-/g, '_');
     if (rawPreset && PRESET_ALIAS_MAP[rawPreset]) {
@@ -520,6 +533,8 @@ export class CambClassToolkitModal {
   public destroy(): void {
     this.cancelPendingWork();
     this.detachGlobalListeners();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     if (this.unbindTablist) {
       this.unbindTablist();
       this.unbindTablist = null;
@@ -1052,16 +1067,15 @@ export class CambClassToolkitModal {
   private renderCmbCanvas(): void {
     if (!this.root || !this.lastResponse) return;
     const canvas = this.root.querySelector<HTMLCanvasElement>('#camb-cmb-canvas');
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const width = Math.max(320, Math.floor(rect.width || 720));
-    const height = Math.max(240, Math.floor(rect.height || 360));
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    canvas.width = width * dpr;
-    canvas.height = height * dpr;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.scale(dpr, dpr);
+    const setup = prepareHiDpiCanvas(canvas, {
+      minSize: 16,
+      minW: 320,
+      minH: 240,
+      fallbackW: 720,
+      fallbackH: 360,
+    });
+    if (!setup) return;
+    const { ctx, w: width, h: height } = setup;
 
     ctx.clearRect(0, 0, width, height);
     const pad = { left: 68, right: 24, top: 28, bottom: 42 };
@@ -1193,16 +1207,15 @@ export class CambClassToolkitModal {
   private renderPkCanvas(): void {
     if (!this.root || !this.lastResponse) return;
     const canvas = this.root.querySelector<HTMLCanvasElement>('#camb-pk-canvas');
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const width = Math.max(320, Math.floor(rect.width || 720));
-    const height = Math.max(240, Math.floor(rect.height || 360));
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    canvas.width = width * dpr;
-    canvas.height = height * dpr;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.scale(dpr, dpr);
+    const setup = prepareHiDpiCanvas(canvas, {
+      minSize: 16,
+      minW: 320,
+      minH: 240,
+      fallbackW: 720,
+      fallbackH: 360,
+    });
+    if (!setup) return;
+    const { ctx, w: width, h: height } = setup;
 
     ctx.clearRect(0, 0, width, height);
     const pad = { left: 68, right: 24, top: 28, bottom: 42 };

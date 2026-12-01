@@ -1,6 +1,7 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { buildToolkitUrl } from '../state/workspaceRouter';
+import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -476,12 +477,19 @@ export class RockstarToolkitModal {
   private isOpenFlag = false;
   private previouslyFocused: HTMLElement | null = null;
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
+  private resizeObserver: ResizeObserver | null = null;
 
   constructor(opts: RockstarToolkitModalOptions = {}) {
     this.opts = opts;
     injectRockstarToolkitStyles();
     this.ensureDom();
     this.el = this.backdrop!;
+    this.resizeObserver = observeElementResize(
+      this.backdrop?.querySelector('.rockstar-tk-main') ?? this.backdrop,
+      () => {
+        if (this.isOpenFlag && this.result) this.renderActiveVisual();
+      },
+    );
   }
 
   public isOpen(): boolean {
@@ -546,6 +554,8 @@ export class RockstarToolkitModal {
 
   public destroy(): void {
     this.close();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     if (this.keydownHandler) {
       document.removeEventListener('keydown', this.keydownHandler);
       this.keydownHandler = null;
@@ -1069,11 +1079,10 @@ export class RockstarToolkitModal {
   private drawPhaseSpaceCanvas(): void {
     const canvas = this.backdrop?.querySelector<HTMLCanvasElement>('[data-canvas="phase"]');
     if (!canvas || !this.result) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     const r = this.result;
-    const w = canvas.width;
-    const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = '#070d17';
     ctx.fillRect(0, 0, w, h);
@@ -1193,11 +1202,10 @@ export class RockstarToolkitModal {
   private drawShmfCanvas(): void {
     const canvas = this.backdrop?.querySelector<HTMLCanvasElement>('[data-canvas="shmf"]');
     if (!canvas || !this.result) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     const bins = this.result.shmf;
-    const w = canvas.width;
-    const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = '#070d17';
     ctx.fillRect(0, 0, w, h);
@@ -1289,13 +1297,11 @@ export class RockstarToolkitModal {
   private drawMahCanvas(): void {
     const canvas = this.backdrop?.querySelector<HTMLCanvasElement>('[data-canvas="mah"]');
     if (!canvas || !this.result) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
     const track = this.result.mah_track;
     if (track.length < 2) return;
-
-    const w = canvas.width;
-    const h = canvas.height;
+    const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = '#070d17';
     ctx.fillRect(0, 0, w, h);

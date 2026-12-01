@@ -398,7 +398,7 @@ export class ProspectorToolkitModal {
   public destroy(): void {
     this.close();
     document.removeEventListener('keydown', this.handleKeyDown);
-    this.el.remove();
+    this.dispose();
   }
 
   private applyPreset(presetId: ProspectorPresetId, triggerRun = true): void {

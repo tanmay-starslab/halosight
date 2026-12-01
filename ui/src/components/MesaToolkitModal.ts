@@ -2,6 +2,7 @@ import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
+import { prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { uisfx } from '../utils/uisfx';
 
 export type MesaWindScheme = 'reimers' | 'blocker' | 'dutch' | 'none';
@@ -998,16 +999,9 @@ export class MesaToolkitModal {
     h: number;
     isLight: boolean;
   } | null {
-    if (!canvas) return null;
-    const rect = canvas.getBoundingClientRect();
-    const w = Math.max(320, Math.round(rect.width || canvas.width));
-    const h = Math.max(220, Math.round(rect.height || canvas.height));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const setup = prepareHiDpiCanvas(canvas, { minSize: 16, minW: 320, minH: 220 });
+    if (!setup) return null;
+    const { ctx, w, h } = setup;
     const isLight = store.get().theme === 'light';
     ctx.fillStyle = isLight ? '#f8fafc' : '#0b1220';
     ctx.fillRect(0, 0, w, h);

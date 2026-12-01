@@ -1,6 +1,7 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
+import { isValidImageDataDimensions } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
@@ -1411,6 +1412,7 @@ export class EazySextractorToolkitModal {
     const oy = (h - size) * 0.5;
 
     // Render 2D image into offscreen canvas
+    if (!isValidImageDataDimensions(sep.width, sep.height)) return;
     const off = document.createElement('canvas');
     off.width = sep.width;
     off.height = sep.height;
