@@ -15,16 +15,35 @@ Environment variables:
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "cosmic-gas-studio-mcp"
 SERVER_VERSION = "0.1.0"
+
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024  # 8 MiB cap on HTTP response reads
+
+# Fallback allowlist matching `EXECUTABLE_TOOLS` in crates/cgs-server/src/ai_workspace.rs
+# when talking to a server manifest that omits the `executable` boolean field.
+EXECUTABLE_TOOL_NAMES = frozenset(
+    {
+        "raycast",
+        "voigt_fit",
+        "tng_spectra_catalog",
+        "obs_crossmatch",
+        "survey_catalog",
+        "export_citations",
+        "list_artifacts",
+        "save_artifact",
+    }
+)
 
 JSONRPC_PARSE_ERROR = -32700
 JSONRPC_INVALID_REQUEST = -32600
@@ -35,6 +54,59 @@ JSONRPC_INTERNAL_ERROR = -32603
 HttpRequester = Callable[[str, str, Optional[Dict[str, Any]], Dict[str, str], float], Tuple[int, Dict[str, Any]]]
 
 
+def validate_base_url(raw_url: str) -> str:
+    """Validate that a CGS URL uses http:// or https:// with a non-empty host."""
+    cleaned = raw_url.strip()
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError(
+            f"Invalid CGS_URL '{raw_url}': only http:// and https:// URLs with a host are allowed"
+        )
+    return cleaned.rstrip("/")
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block cross-host, cross-port, or scheme-changing redirects to prevent Bearer token leaks."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Optional[urllib.request.Request]:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        orig = urllib.parse.urlsplit(req.full_url)
+        dest = urllib.parse.urlsplit(resolved)
+        if dest.scheme.lower() not in ("http", "https") or (
+            dest.scheme.lower(),
+            (dest.hostname or "").lower(),
+            dest.port,
+        ) != (
+            orig.scheme.lower(),
+            (orig.hostname or "").lower(),
+            orig.port,
+        ):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"Blocked cross-host redirect to {resolved}",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _read_bounded(stream: Any, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
+    """Read at most `max_bytes` from an HTTP response stream."""
+    data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise RuntimeError(f"HTTP response exceeded {max_bytes} byte limit")
+    return data
+
+
 def default_http_request(
     method: str,
     url: str,
@@ -43,19 +115,22 @@ def default_http_request(
     timeout_s: float,
 ) -> Tuple[int, Dict[str, Any]]:
     """Perform an HTTP request using Python stdlib urllib only."""
+    validate_base_url(url)
     data = None
     req_headers = dict(headers)
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         req_headers.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    opener = urllib.request.build_opener(_SameOriginRedirectHandler)
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+        with opener.open(req, timeout=timeout_s) as resp:
+            raw = _read_bounded(resp, MAX_RESPONSE_BYTES).decode("utf-8", errors="replace")
             body = json.loads(raw) if raw.strip() else {}
             return int(resp.status), body if isinstance(body, dict) else {"result": body}
     except urllib.error.HTTPError as err:
-        raw = err.read().decode("utf-8", errors="replace")
+        raw_bytes = err.read(MAX_RESPONSE_BYTES) if err.fp is not None else b""
+        raw = raw_bytes.decode("utf-8", errors="replace")
         try:
             body = json.loads(raw) if raw.strip() else {"error": str(err)}
         except json.JSONDecodeError:
@@ -65,11 +140,40 @@ def default_http_request(
         raise RuntimeError(f"Unable to reach Cosmic Gas Studio at {url}: {err.reason}") from err
 
 
-def _convert_manifest_tool(spec: Dict[str, Any]) -> Dict[str, Any]:
+def _is_executable_tool(spec: Dict[str, Any]) -> bool:
+    """Return True if a `/api/ai/tools` spec is executable via `/api/ai/execute`."""
+    if "executable" in spec:
+        return bool(spec.get("executable"))
+    return str(spec.get("name", "")) in EXECUTABLE_TOOL_NAMES
+
+
+def _tool_needs_confirmation(spec: Dict[str, Any], policy: str) -> bool:
+    if policy == "ask":
+        return True
+    if policy == "auto_readonly":
+        return (not bool(spec.get("read_only", True))) or bool(spec.get("requires_confirmation", False))
+    return False
+
+
+def _convert_manifest_tool(spec: Dict[str, Any], policy: str = "auto_readonly") -> Dict[str, Any]:
     """Convert a CGS `/api/ai/tools` tool spec to an MCP Tool descriptor."""
-    schema = spec.get("input_schema")
-    if not isinstance(schema, dict):
+    raw_schema = spec.get("input_schema")
+    if isinstance(raw_schema, dict):
+        schema = copy.deepcopy(raw_schema)
+    else:
         schema = {"type": "object", "properties": {}}
+    if _tool_needs_confirmation(spec, policy):
+        props = schema.get("properties")
+        if not isinstance(props, dict):
+            props = {}
+            schema["properties"] = props
+        props.setdefault(
+            "confirmed",
+            {
+                "type": "boolean",
+                "description": "Set to true to explicitly confirm execution when required by server policy.",
+            },
+        )
     return {
         "name": str(spec.get("name", "")),
         "description": str(spec.get("description") or spec.get("title") or ""),
@@ -89,7 +193,7 @@ class CgsMcpServer:
         http_request: HttpRequester = default_http_request,
     ) -> None:
         raw_url = base_url if base_url is not None else os.environ.get("CGS_URL", "http://127.0.0.1:8790")
-        self.base_url = raw_url.rstrip("/")
+        self.base_url = validate_base_url(raw_url)
         self.auth_token = auth_token if auth_token is not None else os.environ.get("CGS_AUTH_TOKEN", "")
         raw_policy = policy if policy is not None else os.environ.get("CGS_TOOL_POLICY", "auto_readonly")
         self.policy = raw_policy if raw_policy in ("ask", "auto_readonly", "full_auto") else "auto_readonly"
@@ -170,7 +274,9 @@ class CgsMcpServer:
                 )
             raw_tools = body.get("tools", [])
             mcp_tools: List[Dict[str, Any]] = [
-                _convert_manifest_tool(t) for t in raw_tools if isinstance(t, dict) and t.get("name")
+                _convert_manifest_tool(t, self.policy)
+                for t in raw_tools
+                if isinstance(t, dict) and t.get("name") and _is_executable_tool(t)
             ]
             return self._ok(req_id, {"tools": mcp_tools})
 
@@ -184,11 +290,24 @@ class CgsMcpServer:
             if not isinstance(arguments, dict):
                 return self._err(req_id, JSONRPC_INVALID_PARAMS, "tools/call 'arguments' must be an object")
 
+            clean_arguments = dict(arguments)
+            arg_confirmed = clean_arguments.pop("confirmed", None)
+            if arg_confirmed is not None:
+                if not isinstance(arg_confirmed, bool):
+                    return self._err(
+                        req_id,
+                        JSONRPC_INVALID_PARAMS,
+                        "tools/call 'confirmed' argument must be a boolean",
+                    )
+                confirmed = arg_confirmed
+            else:
+                confirmed = bool(params.get("confirmed", False))
+
             exec_payload: Dict[str, Any] = {
                 "tool": tool_name.strip(),
-                "arguments": arguments,
-                "policy": params.get("policy") or self.policy,
-                "confirmed": bool(params.get("confirmed", False)),
+                "arguments": clean_arguments,
+                "policy": self.policy,
+                "confirmed": confirmed,
             }
             if isinstance(params.get("task_id"), str) and params["task_id"].strip():
                 exec_payload["task_id"] = params["task_id"].strip()

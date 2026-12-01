@@ -104,6 +104,8 @@ pub struct AiToolSpec {
     pub description: String,
     pub read_only: bool,
     pub requires_confirmation: bool,
+    #[serde(default)]
+    pub executable: bool,
     pub input_schema: Value,
 }
 
@@ -130,6 +132,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 description: "Cast a physical sightline through the loaded 3D gas snapshot and extract column densities, optical depths, and synthetic absorption spectra.".into(),
                 read_only: true,
                 requires_confirmation: false,
+                executable: true,
                 input_schema: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -152,6 +155,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 description: "Fit multi-component Voigt profiles to an absorption spectrum, returning column densities log10(N), Doppler parameters b, velocity centroids, and reduced chi-squared.".into(),
                 read_only: true,
                 requires_confirmation: false,
+                executable: true,
                 input_schema: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -174,6 +178,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 description: "Synthesize Voronoi-exact SALSA absorption spectra from an IllustrisTNG halo cutout across selected UV, EUV, and X-ray ions.".into(),
                 read_only: true,
                 requires_confirmation: true,
+                executable: false,
                 input_schema: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -196,6 +201,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 description: "Render a 2D projected physical field map (density, temperature, metallicity, X-ray surface brightness, SZ y-parameter) of the loaded snapshot.".into(),
                 read_only: true,
                 requires_confirmation: false,
+                executable: false,
                 input_schema: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -217,6 +223,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 description: "Run a multi-sightline statistical absorber survey measuring covering fractions, radial column-density profiles, and equivalent width distributions.".into(),
                 read_only: true,
                 requires_confirmation: true,
+                executable: false,
                 input_schema: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -237,6 +244,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 description: "Export active spectra, Voigt fit tables, or provenance metadata as publication-ready CSV, JSON, FITS, or BibTeX artifacts.".into(),
                 read_only: false,
                 requires_confirmation: false,
+                executable: false,
                 input_schema: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -257,6 +265,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 description: "List available IllustrisTNG SALSA synthetic absorption spectrum simulations, redshifts, instruments, ions, and sightline configurations.".into(),
                 read_only: true,
                 requires_confirmation: false,
+                executable: true,
                 input_schema: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -272,6 +281,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 description: "Cross-match simulated radial profiles against built-in CGM/IGM observational surveys (e.g., COS-Halos, CUBS, CASBaH) using KS tests and limit-aware reduced chi-squared.".into(),
                 read_only: true,
                 requires_confirmation: false,
+                executable: true,
                 input_schema: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -294,6 +304,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 description: "Cast a multi-sightline absorber catalog survey through the active simulation snapshot and compute covering fractions, radial column-density profiles, and CDDF statistics.".into(),
                 read_only: true,
                 requires_confirmation: true,
+                executable: true,
                 input_schema: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -315,6 +326,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 description: "Export a reproducible project citation card in BibTeX, Markdown, or Methods text format with SHA-256/FNV-1a provenance fingerprints.".into(),
                 read_only: true,
                 requires_confirmation: false,
+                executable: true,
                 input_schema: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -332,6 +344,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 description: "List versioned scientific artifacts stored in the active Agent Workspace, optionally filtered by task_id.".into(),
                 read_only: true,
                 requires_confirmation: false,
+                executable: true,
                 input_schema: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -349,6 +362,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 description: "Store a versioned scientific artifact (CSV, JSON, Markdown, BibTeX, SVG, FITS, or text) in the Agent Workspace.".into(),
                 read_only: false,
                 requires_confirmation: false,
+                executable: true,
                 input_schema: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -1824,32 +1838,57 @@ async fn decode_handler_response(resp: Response) -> (StatusCode, Value) {
     (status, val)
 }
 
+fn parse_optional_finite_f64(args: &Value, key: &str, default: f64) -> Result<f64, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            let n = v
+                .as_f64()
+                .ok_or_else(|| format!("{key} must be a finite number"))?;
+            if !n.is_finite() {
+                return Err(format!("{key} must be a finite number"));
+            }
+            Ok(n)
+        }
+    }
+}
+
 fn build_raycast_request(args: &Value) -> Result<crate::routes_spectra::RayCastApiRequest, String> {
     if args.get("ray").is_some() {
         return serde_json::from_value(args.clone())
             .map_err(|e| format!("Invalid raycast request payload: {e}"));
     }
-    let impact_kpc = args
-        .get("impact_kpc")
-        .and_then(Value::as_f64)
-        .unwrap_or(50.0);
+    let impact_kpc = parse_optional_finite_f64(args, "impact_kpc", 50.0)?;
     if !impact_kpc.is_finite() || !(0.0..=5000.0).contains(&impact_kpc) {
         return Err("impact_kpc must be a finite number in [0, 5000]".into());
     }
-    let azimuth_deg = args
-        .get("azimuth_deg")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let length_kpc = args
-        .get("length_kpc")
-        .and_then(Value::as_f64)
-        .unwrap_or(400.0)
-        .clamp(10.0, 20_000.0);
+    let azimuth_deg = parse_optional_finite_f64(args, "azimuth_deg", 0.0)?;
+    if !azimuth_deg.is_finite() {
+        return Err("azimuth_deg must be a finite number".into());
+    }
+    let inclination_deg = parse_optional_finite_f64(args, "inclination_deg", 0.0)?;
+    if !inclination_deg.is_finite() || !(0.0..=90.0).contains(&inclination_deg) {
+        return Err("inclination_deg must be a finite number in [0, 90]".into());
+    }
+    let length_kpc = parse_optional_finite_f64(args, "length_kpc", 400.0)?.clamp(10.0, 20_000.0);
+
+    // Rotate the observer frame around the y-axis by `inclination_deg`:
+    // - At inclination_deg = 0° (face-on): direction = [0, 0, 1], sky plane = xy.
+    // - At inclination_deg = 90° (edge-on): direction = [1, 0, 0], sky plane = yz.
+    // Closest approach to the halo origin is at s = length_kpc / 2 with exact distance `impact_kpc`.
     let az = azimuth_deg.to_radians();
-    let origin_kpc = [impact_kpc * az.cos(), impact_kpc * az.sin(), -0.5 * length_kpc];
+    let inc = inclination_deg.to_radians();
+    let direction = [inc.sin(), 0.0, inc.cos()];
+    let impact_dir = [az.cos() * inc.cos(), az.sin(), -az.cos() * inc.sin()];
+    let half_len = 0.5 * length_kpc;
+    let origin_kpc = [
+        impact_kpc * impact_dir[0] - half_len * direction[0],
+        impact_kpc * impact_dir[1] - half_len * direction[1],
+        impact_kpc * impact_dir[2] - half_len * direction[2],
+    ];
     let mut ray_obj = json!({
         "origin_kpc": origin_kpc,
-        "direction": [0.0, 0.0, 1.0],
+        "direction": direction,
         "length_kpc": length_kpc,
     });
     if let Some(z) = args.get("redshift").and_then(Value::as_f64) {
@@ -2086,12 +2125,19 @@ pub async fn execute_post_handler(
     let started = Instant::now();
 
     // Create a new task or attach to an existing task_id.
-    let task_id = if let Some(existing_id) = req
+    let (task_id, cancel_flag): (String, Option<Arc<AtomicBool>>) = if let Some(existing_id) = req
         .task_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        let existing_flag = state
+            .ai_workspace
+            .inner
+            .cancel_flags
+            .read()
+            .ok()
+            .and_then(|flags| flags.get(existing_id).cloned());
         let Ok(mut guard) = state.ai_workspace.inner.tasks.write() else {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Task store lock poisoned");
         };
@@ -2101,6 +2147,26 @@ pub async fn execute_post_handler(
                 format!("Unknown task_id: {existing_id}"),
             );
         };
+        let already_cancelled = existing_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+            || task.status == AiTaskStatus::Cancelled;
+        if already_cancelled {
+            task.status = AiTaskStatus::Cancelled;
+            let cancelled_task = task.clone();
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "tool": tool,
+                    "policy": req.policy,
+                    "cancelled": true,
+                    "task": cancelled_task,
+                    "error": format!("Task '{existing_id}' has been cancelled"),
+                })),
+            )
+                .into_response();
+        }
         task.status = AiTaskStatus::Running;
         task.updated_at_ms = ts_start;
         task.tool_trace.push(ToolCallTrace {
@@ -2109,7 +2175,7 @@ pub async fn execute_post_handler(
             summary: format!("Executing {tool}"),
             timestamp_ms: ts_start,
         });
-        existing_id.to_string()
+        (existing_id.to_string(), existing_flag)
     } else {
         let id = state.ai_workspace.alloc_id("task");
         let title = req
@@ -2141,8 +2207,9 @@ pub async fn execute_post_handler(
             created_at_ms: ts_start,
             updated_at_ms: ts_start,
         };
+        let new_flag = Arc::new(AtomicBool::new(false));
         if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
-            flags.insert(id.clone(), Arc::new(AtomicBool::new(false)));
+            flags.insert(id.clone(), new_flag.clone());
         }
         if let Ok(mut guard) = state.ai_workspace.inner.tasks.write() {
             if guard.len() >= MAX_TASKS {
@@ -2153,7 +2220,7 @@ pub async fn execute_post_handler(
             }
             guard.push(task);
         }
-        id
+        (id, Some(new_flag))
     };
 
     let args = if req.arguments.is_null() {
@@ -2322,9 +2389,25 @@ pub async fn execute_post_handler(
     let latency_ms = started.elapsed().as_millis() as u64;
     let ts_end = now_ms();
     let ok = status.is_success();
+    let cancelled_pre_artifact = cancel_flag
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::SeqCst))
+        || state
+            .ai_workspace
+            .inner
+            .tasks
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.iter()
+                    .find(|t| t.id == task_id)
+                    .map(|t| t.status == AiTaskStatus::Cancelled)
+            })
+            .unwrap_or(false);
 
-    // Auto-register artifact for successful scientific tool calls.
+    // Auto-register artifact for successful scientific tool calls (skip if cancelled).
     if ok
+        && !cancelled_pre_artifact
         && req.register_artifact
         && created_artifact.is_none()
         && tool != "list_artifacts"
@@ -2394,14 +2477,28 @@ pub async fn execute_post_handler(
         }
     }
 
-    // Finalize task trace.
-    let updated_task = {
+    // Finalize task trace, preserving Cancelled state if the task was cancelled mid-flight.
+    let (updated_task, was_cancelled) = {
         let Ok(mut guard) = state.ai_workspace.inner.tasks.write() else {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Task store lock poisoned");
         };
         if let Some(task) = guard.iter_mut().find(|t| t.id == task_id) {
+            let cancelled_now = cancel_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::SeqCst))
+                || task.status == AiTaskStatus::Cancelled;
             task.updated_at_ms = ts_end;
-            if ok {
+            if cancelled_now {
+                task.status = AiTaskStatus::Cancelled;
+                task.summary = format!("Cancelled during {tool}");
+                task.tool_trace.push(ToolCallTrace {
+                    tool: tool.clone(),
+                    status: "cancelled".into(),
+                    summary: format!("Cancelled during {tool}"),
+                    timestamp_ms: ts_end,
+                });
+                (task.clone(), true)
+            } else if ok {
                 task.status = AiTaskStatus::Completed;
                 task.progress = 100;
                 task.summary = match &created_artifact {
@@ -2417,6 +2514,7 @@ pub async fn execute_post_handler(
                     summary: task.summary.clone(),
                     timestamp_ms: ts_end,
                 });
+                (task.clone(), false)
             } else {
                 let err_msg = result_val
                     .get("error")
@@ -2430,8 +2528,8 @@ pub async fn execute_post_handler(
                     summary: err_msg.to_string(),
                     timestamp_ms: ts_end,
                 });
+                (task.clone(), false)
             }
-            task.clone()
         } else {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2439,6 +2537,22 @@ pub async fn execute_post_handler(
             );
         }
     };
+
+    if was_cancelled {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "tool": tool,
+                "policy": req.policy,
+                "latency_ms": latency_ms,
+                "cancelled": true,
+                "task": updated_task,
+                "error": format!("Task '{task_id}' was cancelled during execution"),
+            })),
+        )
+            .into_response();
+    }
 
     if !ok {
         return (
@@ -3509,5 +3623,193 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn tools_manifest_executable_flag_matches_allowlist() {
+        let manifest = build_tools_manifest();
+        let manifest_exec: std::collections::HashSet<&str> = manifest
+            .tools
+            .iter()
+            .filter(|t| t.executable)
+            .map(|t| t.name.as_str())
+            .collect();
+        let allowlist: std::collections::HashSet<&str> =
+            EXECUTABLE_TOOLS.iter().map(|t| t.name).collect();
+        assert_eq!(manifest_exec, allowlist);
+        for non_exec in ["tng_spectra", "field_map", "survey", "export"] {
+            let spec = manifest
+                .tools
+                .iter()
+                .find(|t| t.name == non_exec)
+                .unwrap_or_else(|| panic!("expected {non_exec} in manifest"));
+            assert!(!spec.executable, "{non_exec} must have executable == false");
+        }
+    }
+
+    #[test]
+    fn build_raycast_request_applies_inclination_and_validates_angles() {
+        // Face-on default (inclination_deg = 0): direction = [0, 0, 1]
+        let face_on = build_raycast_request(&json!({
+            "impact_kpc": 50.0,
+            "azimuth_deg": 90.0,
+            "length_kpc": 400.0
+        }))
+        .expect("face-on raycast");
+        assert!((face_on.ray.direction[0]).abs() < 1e-12);
+        assert!((face_on.ray.direction[1]).abs() < 1e-12);
+        assert!((face_on.ray.direction[2] - 1.0).abs() < 1e-12);
+        assert!((face_on.ray.origin_kpc[0]).abs() < 1e-12);
+        assert!((face_on.ray.origin_kpc[1] - 50.0).abs() < 1e-12);
+        assert!((face_on.ray.origin_kpc[2] + 200.0).abs() < 1e-12);
+
+        // Inclined sightline (inclination_deg = 60, azimuth_deg = 35, impact_kpc = 42)
+        let inclined = build_raycast_request(&json!({
+            "impact_kpc": 42.0,
+            "azimuth_deg": 35.0,
+            "inclination_deg": 60.0,
+            "length_kpc": 300.0
+        }))
+        .expect("inclined raycast");
+        let d = inclined.ray.direction;
+        let d_norm = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        assert!((d_norm - 1.0).abs() < 1e-12, "direction must be unit length");
+        assert!((d[0] - 60.0_f64.to_radians().sin()).abs() < 1e-12);
+        assert!((d[1]).abs() < 1e-12);
+        assert!((d[2] - 60.0_f64.to_radians().cos()).abs() < 1e-12);
+
+        // Midpoint along the ray must be perpendicular to direction with exact impact parameter 42 kpc
+        let mid = [
+            inclined.ray.origin_kpc[0] + 0.5 * inclined.ray.length_kpc * d[0],
+            inclined.ray.origin_kpc[1] + 0.5 * inclined.ray.length_kpc * d[1],
+            inclined.ray.origin_kpc[2] + 0.5 * inclined.ray.length_kpc * d[2],
+        ];
+        let dot = mid[0] * d[0] + mid[1] * d[1] + mid[2] * d[2];
+        assert!(dot.abs() < 1e-10, "midpoint must be perpendicular to ray direction");
+        let b = (mid[0] * mid[0] + mid[1] * mid[1] + mid[2] * mid[2]).sqrt();
+        assert!((b - 42.0).abs() < 1e-10, "impact parameter must match 42 kpc, got {b}");
+
+        // Edge-on (inclination_deg = 90): direction = [1, 0, 0]
+        let edge_on = build_raycast_request(&json!({
+            "impact_kpc": 25.0,
+            "inclination_deg": 90.0
+        }))
+        .expect("edge-on raycast");
+        assert!((edge_on.ray.direction[0] - 1.0).abs() < 1e-12);
+        assert!(edge_on.ray.direction[2].abs() < 1e-12);
+
+        // Invalid / out-of-range / non-numeric angles are rejected
+        assert!(build_raycast_request(&json!({ "impact_kpc": 20.0, "inclination_deg": -1.0 })).is_err());
+        assert!(build_raycast_request(&json!({ "impact_kpc": 20.0, "inclination_deg": 95.0 })).is_err());
+        assert!(build_raycast_request(&json!({ "impact_kpc": 20.0, "inclination_deg": "NaN" })).is_err());
+        assert!(build_raycast_request(&json!({ "impact_kpc": 20.0, "azimuth_deg": "inf" })).is_err());
+    }
+
+    #[tokio::test]
+    async fn execute_preserves_cancelled_task_state_on_attach_and_flag() {
+        let ws = AiWorkspaceState::new(temp_skills_dir("exec-cancel"));
+        let app = test_app_with_workspace(ws.clone());
+
+        // 1. Create a task and cancel it via /api/ai/tasks/{id}/cancel
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/tasks")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "title": "Cancellable workflow" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let task_id = read_json(create_resp).await["task"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let cancel_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/ai/tasks/{task_id}/cancel"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_resp.status(), StatusCode::OK);
+
+        // 2. Attempting to execute a tool attached to the cancelled task returns 409 and keeps Cancelled
+        let exec_cancelled = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "list_artifacts",
+                            "task_id": task_id
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec_cancelled.status(), StatusCode::CONFLICT);
+        let body = read_json(exec_cancelled).await;
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["cancelled"], true);
+        assert_eq!(body["task"]["status"], "cancelled");
+
+        // 3. Create a second task where only cancel_flags is flipped to true before attach
+        let create_resp2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/tasks")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "title": "Flag-cancelled workflow" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let task_id2 = read_json(create_resp2).await["task"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        if let Ok(flags) = ws.inner.cancel_flags.read() {
+            if let Some(flag) = flags.get(&task_id2) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        let exec_flagged = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "tng_spectra_catalog",
+                            "task_id": task_id2
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec_flagged.status(), StatusCode::CONFLICT);
+        let body2 = read_json(exec_flagged).await;
+        assert_eq!(body2["cancelled"], true);
+        assert_eq!(body2["task"]["status"], "cancelled");
     }
 }
