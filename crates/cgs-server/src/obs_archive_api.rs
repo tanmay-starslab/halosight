@@ -456,12 +456,38 @@ fn build_obs_archive_http_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("Failed to construct SSRF-safe HTTP client: {e}"))
 }
 
+struct FallibleOnceCache<T: 'static> {
+    cell: OnceLock<T>,
+    init_lock: std::sync::Mutex<()>,
+}
+
+impl<T: 'static> FallibleOnceCache<T> {
+    const fn new() -> Self {
+        Self {
+            cell: OnceLock::new(),
+            init_lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    fn get_or_try_init<E, F>(&self, init: F) -> Result<&T, E>
+    where
+        F: FnOnce() -> Result<T, E>,
+    {
+        if let Some(val) = self.cell.get() {
+            return Ok(val);
+        }
+        let _guard = self.init_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(val) = self.cell.get() {
+            return Ok(val);
+        }
+        let val = init()?;
+        Ok(self.cell.get_or_init(|| val))
+    }
+}
+
 fn obs_archive_http_client() -> Result<&'static reqwest::Client, String> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(build_obs_archive_http_client)
-        .as_ref()
-        .map_err(Clone::clone)
+    static CLIENT: FallibleOnceCache<reqwest::Client> = FallibleOnceCache::new();
+    CLIENT.get_or_try_init(build_obs_archive_http_client)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2301,6 +2327,23 @@ wavelength,flux,ivar
         let c1 = obs_archive_http_client().expect("shared HTTP client should initialize");
         let c2 = obs_archive_http_client().expect("shared HTTP client should be reused");
         assert!(std::ptr::eq(c1, c2), "obs_archive_http_client must reuse OnceLock instance");
+    }
+
+    #[test]
+    fn fallible_once_cache_retries_after_transient_init_error() {
+        static TEST_CACHE: FallibleOnceCache<u64> = FallibleOnceCache::new();
+        let first = TEST_CACHE.get_or_try_init(|| Err::<u64, _>("transient tls error"));
+        assert!(first.is_err(), "transient failure should propagate");
+
+        let second = TEST_CACHE
+            .get_or_try_init(|| Ok::<u64, &str>(42))
+            .expect("retry after transient failure must succeed");
+        assert_eq!(*second, 42);
+
+        let third = TEST_CACHE
+            .get_or_try_init(|| Err::<u64, _>("must not re-run after Ok"))
+            .expect("cached Ok value must be reused");
+        assert!(std::ptr::eq(second, third));
     }
 
     #[test]

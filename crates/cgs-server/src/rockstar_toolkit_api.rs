@@ -5,6 +5,7 @@
 //! - `POST /api/toolkits/rockstar/run`: Runs the 6D phase-space ROCKSTAR halo/subhalo finder,
 //!   spherical overdensities, Bullock/Peebles spin, SHMF, Consistent-Trees MAH, and exporters.
 
+use crate::pyneb_toolkit_api::{run_bounded_command, TOOLKIT_PROBE_MAX_STDOUT_BYTES};
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -14,7 +15,6 @@ use cgs_core::rockstar_toolkit::{
     detect_local_rockstar_binary, run_rockstar_toolkit, RockstarToolkitRequest,
 };
 use serde::{Deserialize, Serialize};
-use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -54,18 +54,10 @@ async fn probe_python_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Option<PyProbeOutput> {
-    let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-
-    let output = tokio::time::timeout(timeout, cmd.output())
+    let output = run_bounded_command(program, args, timeout, TOOLKIT_PROBE_MAX_STDOUT_BYTES, 0)
         .await
-        .ok()?
         .ok()?;
-    if !output.status.success() {
+    if output.stdout_truncated || !output.status.success() {
         return None;
     }
     serde_json::from_slice::<PyProbeOutput>(&output.stdout).ok()
@@ -84,7 +76,15 @@ def pkg_ver(name):
         return "installed"
 print(json.dumps({"ytree": pkg_ver("ytree"), "halotools": pkg_ver("halotools"), "pynbody": pkg_ver("pynbody")}))"#;
 
-    let bin_status = detect_local_rockstar_binary();
+    let bin_status = tokio::task::spawn_blocking(detect_local_rockstar_binary)
+        .await
+        .unwrap_or_else(|_| cgs_core::rockstar_toolkit::RockstarBinaryStatus {
+            rockstar_available: false,
+            consistent_trees_available: false,
+            engine_mode: "Native Rust 6D Phase-Space Engine (Instant)".to_string(),
+            install_hint: "Install ROCKSTAR / Consistent-Trees or run native Rust 6D FOF"
+                .to_string(),
+        });
     let py = probe_python_with_timeout("python3", &["-I", "-c", PROBE_CODE], PROBE_TIMEOUT).await;
 
     let (ytree_version, halotools_version, pynbody_version) = match py {
