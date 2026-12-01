@@ -264,7 +264,11 @@ impl GasFeatureSample {
 #[inline]
 pub fn approx_cooling_lambda_cgs(temp_k: f64, z_zsun: f64) -> f64 {
     let lt = temp_k.max(100.0).log10();
-    let z = z_zsun.clamp(1e-3, 10.0);
+    let z = if z_zsun.is_finite() {
+        z_zsun.clamp(0.0, 10.0)
+    } else {
+        0.0
+    };
     // H/He peak near logT ~ 4.2 + metal line bump near logT ~ 5.2 + bremsstrahlung > 6.5
     let h_peak = 10.0_f64.powf(-21.6 - 5.5 * (lt - 4.25).powi(2));
     let metal_peak = z * 10.0_f64.powf(-21.1 - 1.55 * (lt - 5.15).powi(2));
@@ -278,9 +282,16 @@ pub fn approx_cooling_lambda_cgs(temp_k: f64, z_zsun: f64) -> f64 {
     (h_peak + metal_peak + fe_peak + brem + low_t).max(1e-28)
 }
 
-/// Compute $\log_{10}(t_{\rm cool} / t_{\rm ff})$ for a cell at radius `r_kpc` inside a halo with `rvir_kpc`.
+/// Compute $\log_{10}(t_{\rm cool} / t_{\rm ff})$ for a cell at radius `r_kpc` inside a halo with `rvir_kpc` at `redshift`.
 #[inline]
-pub fn compute_log10_tcool_tff(nh_cm3: f64, temp_k: f64, z_zsun: f64, r_kpc: f64, rvir_kpc: f64) -> f64 {
+pub fn compute_log10_tcool_tff(
+    nh_cm3: f64,
+    temp_k: f64,
+    z_zsun: f64,
+    r_kpc: f64,
+    rvir_kpc: f64,
+    redshift: f64,
+) -> f64 {
     let nh = nh_cm3.max(1e-10);
     let t = temp_k.max(10.0);
     let ne = nh * if t > 1.2e4 { 1.16 } else { 0.12 };
@@ -289,11 +300,12 @@ pub fn compute_log10_tcool_tff(nh_cm3: f64, temp_k: f64, z_zsun: f64, r_kpc: f64
     let n_tot = nh * 2.16;
     let t_cool_s = (1.5 * n_tot * K_B_ERG * t) / (ne * nh * lambda).max(1e-50);
 
-    // NFW-like free-fall time scaled from R_vir (v_vir ~ R_vir / 1.0 kpc -> ~200 km/s at R_vir=200 kpc)
-    let r_eff_kpc = r_kpc.max(0.05 * rvir_kpc.max(1.0));
-    let m200_msun = 1.0e12 * (rvir_kpc.max(1.0) / 206.0).powi(3);
-    let frac = (r_eff_kpc / rvir_kpc.max(1.0)).clamp(0.02, 2.0);
-    let m_enc_g = (m200_msun * (frac / (0.25 + frac)).powf(1.3)).max(1e7) * MSUN_G;
+    // NFW-like free-fall time using cosmological M200c(R_vir, z) (includes E(z)^2)
+    let rvir_eff = rvir_kpc.max(0.1);
+    let r_eff_kpc = r_kpc.max(0.05 * rvir_eff);
+    let m200_msun = crate::profiles::infer_m200c_from_r200c(rvir_eff, redshift);
+    let frac = (r_eff_kpc / rvir_eff).clamp(0.02, 2.0);
+    let m_enc_g = (m200_msun * (frac / (0.25 + frac)).powf(1.3)).max(1e5) * MSUN_G;
     let r_cm = r_eff_kpc * KPC_CM;
     let g_cgs = (G_CGS * m_enc_g) / (r_cm * r_cm);
     let t_ff_s = (2.0 * r_cm / g_cgs.max(1e-20)).sqrt();
@@ -397,7 +409,7 @@ pub fn extract_samples_from_snapshot(
                 vr_kms: vr.clamp(-2500.0, 2500.0),
                 vrot_kms: vrot.clamp(-1500.0, 1500.0),
                 log10_pth: pth.log10(),
-                log10_tcool_tff: compute_log10_tcool_tff(nh, t, z, r, rvir),
+                log10_tcool_tff: compute_log10_tcool_tff(nh, t, z, r, rvir, snap.meta.redshift),
                 log10_b: b_ug.log10(),
                 truth_phase: None,
                 injected_outlier: false,
@@ -548,7 +560,7 @@ pub fn generate_synthetic_ml_dataset(
         let nh = 10.0_f64.powf(log_nh);
         let t = 10.0_f64.powf(log_t);
         let log10_pth = log_nh + log_t;
-        let log10_tcool_tff = compute_log10_tcool_tff(nh, t, z_zsun, r_kpc, rvir_kpc);
+        let log10_tcool_tff = compute_log10_tcool_tff(nh, t, z_zsun, r_kpc, rvir_kpc, 0.0);
 
         out.push(GasFeatureSample {
             cell_index: i,
@@ -648,7 +660,7 @@ pub fn generate_synthetic_ml_dataset(
             vr_kms: vr,
             vrot_kms: vrot,
             log10_pth: log_nh + log_t,
-            log10_tcool_tff: compute_log10_tcool_tff(nh, t, z_zsun, r_kpc, rvir_kpc),
+            log10_tcool_tff: compute_log10_tcool_tff(nh, t, z_zsun, r_kpc, rvir_kpc, 0.0),
             log10_b: b_log,
             truth_phase: None,
             injected_outlier: true,
@@ -3878,5 +3890,36 @@ mod tests {
             }
             assert_eq!(opt.labels, ref_lbl, "GMM ({cov:?}) labels mismatch");
         }
+    }
+
+    #[test]
+    fn tcool_tff_and_cooling_lambda_extreme_redshift_and_primordial_metallicity() {
+        // 1. Cosmological E(z)^2 scaling: at z = 15, rho_crit(15)/rho_crit(0) = E(15)^2 ~ 1266
+        //    so t_ff drops by E(15) and log10(t_cool / t_ff) increases by +0.5 * log10(E(15)^2) ~ +1.55 dex.
+        let r0 = compute_log10_tcool_tff(1.0e-3, 1.0e6, 0.3, 30.0, 150.0, 0.0);
+        let r15 = compute_log10_tcool_tff(1.0e-3, 1.0e6, 0.3, 30.0, 150.0, 15.0);
+        let ez15_sq =
+            crate::profiles::rho_crit_msun_kpc3(15.0) / crate::profiles::rho_crit_msun_kpc3(0.0);
+        let expected_shift = 0.5 * ez15_sq.log10();
+        let actual_shift = r15 - r0;
+        assert!(
+            (actual_shift - expected_shift).abs() < 1.0e-9,
+            "z=15 tcool/tff shift mismatch: got {actual_shift:.6} dex, expected {expected_shift:.6} dex (r0={r0:.3}, r15={r15:.3})"
+        );
+
+        // 2. Primordial metallicity Z = 0 and 1e-5 Z_sun must not be floored to 1e-3 Z_sun
+        let lam_m3 = approx_cooling_lambda_cgs(1.5e5, 1.0e-3);
+        let lam_m5 = approx_cooling_lambda_cgs(1.5e5, 1.0e-5);
+        let lam_0 = approx_cooling_lambda_cgs(1.5e5, 0.0);
+        let lam_10 = approx_cooling_lambda_cgs(1.5e5, 10.0);
+        assert!(lam_0.is_finite() && lam_0 > 0.0);
+        assert!(lam_m5.is_finite() && lam_m5 < lam_m3 * 0.5);
+        // Metal cooling contribution above primordial H/He+brem must scale linearly by 100x
+        let metal_ratio = (lam_m5 - lam_0) / (lam_m3 - lam_0);
+        assert!(
+            (metal_ratio - 0.01).abs() < 1.0e-6,
+            "Z=1e-5 metal cooling contribution should be 0.01x of Z=1e-3, got {metal_ratio:.6}"
+        );
+        assert!(lam_10.is_finite() && lam_10 > lam_m3 * 100.0);
     }
 }

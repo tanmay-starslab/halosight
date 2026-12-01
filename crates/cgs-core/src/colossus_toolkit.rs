@@ -754,11 +754,12 @@ fn c200c_ishiyama21(nu: f64, n_eff: f64, alpha_eff: f64) -> f64 {
     (big_c * x).clamp(1.2, 60.0)
 }
 
-/// Dutton & Maccio (2014) c_200c(M, z) power-law relation.
+/// Dutton & Maccio (2014) c_200c(M, z) power-law relation (calibrated for z in [0, 5]).
 fn c200c_dutton14(mass_h_msun: f64, z: f64) -> f64 {
-    let a_z = 0.520 + (0.905 - 0.520) * (-0.617 * z.powf(1.21)).exp();
-    let b_z = -0.101 + 0.026 * z;
-    let log10_c = a_z + b_z * (mass_h_msun / 1.0e12).log10();
+    let z_eff = if z.is_finite() { z.clamp(0.0, 5.0) } else { 0.0 };
+    let a_z = 0.520 + (0.905 - 0.520) * (-0.617 * z_eff.powf(1.21)).exp();
+    let b_z = (-0.101 + 0.026 * z_eff).min(0.0);
+    let log10_c = a_z + b_z * (mass_h_msun.max(1.0) / 1.0e12).log10();
     10.0_f64.powf(log10_c).clamp(1.2, 60.0)
 }
 
@@ -1736,5 +1737,27 @@ mod tests {
         );
         assert!(res.is_none());
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn dutton14_c200c_extreme_z_and_mass_no_inversion_or_nan() {
+        let masses = [1.0e8_f64, 1.0e12, 10.0_f64.powf(15.5)];
+        for z in [-1.0_f64, 0.0, 2.0, 4.0, 5.0, 10.0, 15.0] {
+            let cs: Vec<f64> = masses.iter().map(|&m| c200c_dutton14(m, z)).collect();
+            for (&m, &c) in masses.iter().zip(cs.iter()) {
+                assert!(c.is_finite() && (1.2..=60.0).contains(&c), "z={z} m={m:.2e} -> c={c}");
+            }
+            assert!(
+                cs[0] >= cs[1] && cs[1] >= cs[2],
+                "c(M, z={z}) inverted with mass: {:?}",
+                cs
+            );
+        }
+        // At z = 15, cluster concentration must stay near the high-z plateau (~3.35), never 34.0
+        let c_cluster_z15 = c200c_dutton14(10.0_f64.powf(15.5), 15.0);
+        assert!(
+            c_cluster_z15 < 5.0,
+            "z=15 cluster c200c should be < 5.0, got {c_cluster_z15}"
+        );
     }
 }

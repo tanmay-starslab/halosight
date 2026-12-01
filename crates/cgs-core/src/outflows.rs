@@ -794,16 +794,16 @@ struct ResolvedGalaxyMeta {
 fn resolve_galaxy_meta(snap: &GasSnapshot, req: &OutflowAnalysisRequest) -> ResolvedGalaxyMeta {
     let center = snap.effective_center_kpc();
     let (x_hat, y_hat, l_hat) = orthonormal_disk_basis(snap.meta.lhat);
-    let rvir_kpc = if snap.meta.rvir_kpc.is_finite() && snap.meta.rvir_kpc > 15.0 {
+    let rvir_kpc = if snap.meta.rvir_kpc.is_finite() && snap.meta.rvir_kpc >= 0.1 {
         snap.meta.rvir_kpc
     } else {
         160.0
     };
-    let z = snap.meta.redshift.clamp(0.0, 12.0);
+    let z = snap.meta.redshift.clamp(0.0, 20.0);
     let m200c_msun = req
         .m200c_override_msun
-        .filter(|m| m.is_finite() && *m > 1.0e8)
-        .unwrap_or_else(|| infer_m200c_from_rvir(rvir_kpc, z).max(1.0e10));
+        .filter(|m| m.is_finite() && *m >= 1.0e6)
+        .unwrap_or_else(|| infer_m200c_from_rvir(rvir_kpc, z).max(1.0e6));
     let c200 = nfw_concentration_c200(m200c_msun, z);
 
     // Sum SFR from explicit cell SFR column or estimate from dense star-forming gas (n_H > 0.1 cm^-3)
@@ -822,7 +822,7 @@ fn resolve_galaxy_meta(snap: &GasSnapshot, req: &OutflowAnalysisRequest) -> Reso
         let r2 = dx * dx + dy * dy + dz * dz;
         let r = r2.sqrt();
         let m = (snap.mass_msun[i] as f64).max(0.0);
-        let z_zsun = (snap.metallicity_zsun[i] as f64).clamp(1.0e-3, 10.0);
+        let z_zsun = (snap.metallicity_zsun[i] as f64).clamp(1.0e-5, 10.0);
         let nh = (snap.nh_cm3[i] as f64).max(0.0);
         let t = (snap.temp_k[i] as f64).max(10.0);
 
@@ -880,7 +880,7 @@ fn resolve_galaxy_meta(snap: &GasSnapshot, req: &OutflowAnalysisRequest) -> Reso
         });
 
     let z_ism_zsun = if ism_mass > 0.0 {
-        (ism_z_mass / ism_mass).clamp(0.05, 4.0)
+        (ism_z_mass / ism_mass).clamp(1.0e-5, 10.0)
     } else {
         // Mass-metallicity relation fallback
         let log_m = m_star_msun.log10();
@@ -1057,7 +1057,7 @@ pub fn compute_loading_profiles(
                     }
                     let temp = (snap.temp_k[i] as f64).max(10.0);
                     let z_frac =
-                        (snap.metallicity_zsun[i] as f64).clamp(1.0e-4, 10.0) * Z_SOLAR_MASS_FRAC;
+                        (snap.metallicity_zsun[i] as f64).clamp(1.0e-5, 10.0) * Z_SOLAR_MASS_FRAC;
                     let phase3 = ThermalPhase3::classify(temp);
                     let phase4 = ThermalPhase4::classify(temp);
 
@@ -1146,7 +1146,7 @@ pub fn compute_loading_profiles(
 
     let sfr = meta.sfr_msun_yr.max(1.0e-6);
     let edot_sn = EPSILON_SN_ERG_S_PER_MSUN_YR * sfr;
-    let z_ism_frac = (meta.z_ism_zsun * Z_SOLAR_MASS_FRAC).max(1.0e-5);
+    let z_ism_frac = (meta.z_ism_zsun * Z_SOLAR_MASS_FRAC).max(1.0e-5 * Z_SOLAR_MASS_FRAC);
     let mdot_z_ism_norm = z_ism_frac * sfr;
     let mdot_z_yield_norm = METAL_YIELD_YZ * sfr;
     let pdot_sn = P_STAR_OVER_M_STAR_KMS * sfr;
@@ -4006,5 +4006,57 @@ mod tests {
         let decoded: BernoulliDiagnosticsResult =
             serde_json::from_str(&json).expect("round-trip deserialize BernoulliDiagnosticsResult");
         assert_eq!(decoded.map_vr_kms.len(), bern.map_vr_kms.len());
+    }
+
+    #[test]
+    fn resolve_galaxy_meta_preserves_dwarf_highz_and_primordial_metallicity() {
+        // 1. 10^8 M_sun dwarf at z = 0 (R_200c = 9.82 kpc <= 15 kpc) with primordial Z = 1e-5 Z_sun
+        let mut dwarf = build_uniform_foreground_slab(0.5, 1.0e4, 1.0e-5, 50.0, 2.0, 1.0, 1.0, 4, 2, 0.5);
+        dwarf.meta.rvir_kpc = 9.82;
+        dwarf.meta.redshift = 0.0;
+        let meta_dwarf = resolve_galaxy_meta(&dwarf, &OutflowAnalysisRequest::default());
+        assert!(
+            (meta_dwarf.rvir_kpc - 9.82).abs() < 1e-9,
+            "dwarf rvir_kpc should not be replaced by 160 kpc, got {}",
+            meta_dwarf.rvir_kpc
+        );
+        assert!(
+            meta_dwarf.m200c_msun < 5.0e8,
+            "dwarf m200c_msun should stay ~1e8 M_sun, got {:.3e}",
+            meta_dwarf.m200c_msun
+        );
+        assert!(
+            (meta_dwarf.z_ism_zsun - 1.0e-5).abs() < 1.0e-7,
+            "primordial ISM metallicity should stay 1e-5 Z_sun, got {:.3e}",
+            meta_dwarf.z_ism_zsun
+        );
+
+        // 2. Explicit m200c_override_msun = 1e8 must be accepted without 1e10 floor
+        let req_override = OutflowAnalysisRequest {
+            m200c_override_msun: Some(1.0e8),
+            ..Default::default()
+        };
+        let meta_override = resolve_galaxy_meta(&dwarf, &req_override);
+        assert!(
+            (meta_override.m200c_msun - 1.0e8).abs() < 1.0,
+            "explicit m200c_override_msun=1e8 was rejected: got {:.3e}",
+            meta_override.m200c_msun
+        );
+
+        // 3. 10^10 M_sun halo at z = 15 (R_200c = 4.19 kpc <= 15 kpc)
+        let mut highz = build_uniform_foreground_slab(0.5, 1.0e4, 1.0e-5, 80.0, 1.5, 1.0, 1.0, 4, 2, 0.5);
+        highz.meta.rvir_kpc = 4.19;
+        highz.meta.redshift = 15.0;
+        let meta_z15 = resolve_galaxy_meta(&highz, &OutflowAnalysisRequest::default());
+        assert!(
+            (meta_z15.rvir_kpc - 4.19).abs() < 1e-9,
+            "z=15 halo rvir_kpc should be preserved, got {}",
+            meta_z15.rvir_kpc
+        );
+        assert!(
+            meta_z15.m200c_msun > 5.0e9 && meta_z15.m200c_msun < 2.0e10,
+            "z=15 R_vir=4.19 kpc halo should infer ~1e10 M_sun, got {:.3e}",
+            meta_z15.m200c_msun
+        );
     }
 }

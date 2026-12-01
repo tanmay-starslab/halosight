@@ -581,11 +581,12 @@ fn hmf_and_bias(sigma: f64, z: f64, model: HaloModelFamily) -> (f64, f64) {
     }
 }
 
-/// Dutton & Maccio (2014) $c_{200}(M, z)$ concentration-mass relation (M in $h^{-1} M_\odot$).
+/// Dutton & Maccio (2014) $c_{200}(M, z)$ concentration-mass relation (M in $h^{-1} M_\odot$, calibrated for $z \in [0, 5]$).
 fn dutton_maccio_c200(m_msun_h: f64, z: f64) -> f64 {
-    let a = 0.520 + (0.905 - 0.520) * (-0.617 * z.powf(1.21)).exp();
-    let b = -0.101 + 0.026 * z;
-    let log10_c = a + b * (m_msun_h / 1e12).log10();
+    let z_eff = if z.is_finite() { z.clamp(0.0, 5.0) } else { 0.0 };
+    let a = 0.520 + (0.905 - 0.520) * (-0.617 * z_eff.powf(1.21)).exp();
+    let b = (-0.101 + 0.026 * z_eff).min(0.0);
+    let log10_c = a + b * (m_msun_h.max(1.0) / 1e12).log10();
     10.0_f64.powf(log10_c).clamp(2.0, 25.0)
 }
 
@@ -1461,5 +1462,22 @@ mod tests {
                 "Corrected Tinker08 f(sigma, z={z})={f_sig} should exceed buggy alpha=0.145 value {f_buggy}"
             );
         }
+    }
+
+    #[test]
+    fn dutton_maccio_c200_extreme_z_and_mass_no_inversion_or_nan() {
+        let masses = [1.0e8_f64, 1.0e12, 10.0_f64.powf(15.5)];
+        for z in [-1.0_f64, 0.0, 3.0, 5.0, 15.0] {
+            let cs: Vec<f64> = masses.iter().map(|&m| dutton_maccio_c200(m, z)).collect();
+            for (&m, &c) in masses.iter().zip(cs.iter()) {
+                assert!(c.is_finite() && (2.0..=25.0).contains(&c), "z={z} m={m:.2e} -> c={c}");
+            }
+            assert!(
+                cs[0] >= cs[1] && cs[1] >= cs[2],
+                "dutton_maccio_c200 inverted at z={z}: {:?}",
+                cs
+            );
+        }
+        assert!(dutton_maccio_c200(10.0_f64.powf(15.5), 15.0) < 5.0);
     }
 }
