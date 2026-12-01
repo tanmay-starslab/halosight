@@ -507,46 +507,78 @@ pub fn project_multi_messenger_maps(
             let nh_raw = snapshot.nh_cm3[i] as f64;
             let temp_raw = snapshot.temp_k[i] as f64;
             let z_met_raw = snapshot.metallicity_zsun[i] as f64;
-            if !nh_raw.is_finite() || !temp_raw.is_finite() || !z_met_raw.is_finite() {
-                return a;
-            }
-            let nh = nh_raw.max(0.0);
-            let x_hi = snapshot.neutral_fraction(i);
-            let ne = snapshot.electron_density_with_neutral_fraction(i, x_hi);
-            let temp_k = temp_raw.max(0.0);
-            let z_met = z_met_raw.max(0.0);
+            let nh_valid = nh_raw.is_finite();
+            let temp_valid = temp_raw.is_finite();
+            let z_met_valid = z_met_raw.is_finite();
+            let nh = if nh_valid { nh_raw.max(0.0) } else { 0.0 };
+            let temp_k = if temp_valid { temp_raw.max(0.0) } else { 0.0 };
+            let z_met = if z_met_valid { z_met_raw.max(0.0) } else { 0.0 };
+            let x_hi_raw = snapshot.neutral_fraction(i);
+            let x_hi_valid = x_hi_raw.is_finite();
+            let x_hi = if x_hi_valid { x_hi_raw } else { 0.0 };
+            let ne_raw = snapshot.electron_density_with_neutral_fraction(i, x_hi_raw);
+            let ne_valid = ne_raw.is_finite();
+            let ne = if ne_valid { ne_raw.max(0.0) } else { 0.0 };
             let vol_kpc3 = cell_volume_kpc3(snapshot, i);
             let vol_cm3 = vol_kpc3 * KPC3_TO_CM3;
-            if !x_hi.is_finite() || !ne.is_finite() || !vol_kpc3.is_finite() || !vol_cm3.is_finite()
-            {
+            if !vol_kpc3.is_finite() || !vol_cm3.is_finite() {
                 return a;
             }
 
-            // Global halo/cluster physical integrals
-            let eps_soft = if temp_k >= XRAY_T_MIN_K {
-                ne * nh * xray_cooling_soft_cgs(temp_k, z_met)
+            // Global halo/cluster physical integrals (guarded per derived quantity so
+            // e.g. missing metallicity does not drop a cell from SZ, DM, RM, or HI maps)
+            let eps_soft = if nh_valid
+                && ne_valid
+                && temp_valid
+                && z_met_valid
+                && temp_k >= XRAY_T_MIN_K
+            {
+                let v = ne * nh * xray_cooling_soft_cgs(temp_k, z_met);
+                if v.is_finite() { v } else { 0.0 }
             } else {
                 0.0
             };
-            let eps_hard = if temp_k >= XRAY_T_MIN_K {
-                ne * nh * xray_cooling_hard_cgs(temp_k, z_met)
+            let eps_hard = if nh_valid
+                && ne_valid
+                && temp_valid
+                && z_met_valid
+                && temp_k >= XRAY_T_MIN_K
+            {
+                let v = ne * nh * xray_cooling_hard_cgs(temp_k, z_met);
+                if v.is_finite() { v } else { 0.0 }
             } else {
                 0.0
             };
-            a.lx_soft += eps_soft * vol_cm3;
-            a.lx_hard += eps_hard * vol_cm3;
+            let lx_soft_cell = eps_soft * vol_cm3;
+            if lx_soft_cell.is_finite() {
+                a.lx_soft += lx_soft_cell;
+            }
+            let lx_hard_cell = eps_hard * vol_cm3;
+            if lx_hard_cell.is_finite() {
+                a.lx_hard += lx_hard_cell;
+            }
             // Compute T^{-3/4} once via two sqrts (exact to ~1 ULP and ~10x faster than powf(-0.75))
-            let w_sl_cell = if temp_k >= TSL_T_MIN_K {
+            let w_sl_cell = if nh_valid && ne_valid && temp_valid && temp_k >= TSL_T_MIN_K {
                 let inv_sqrt_t = 1.0 / temp_k.sqrt();
                 let t_m075 = inv_sqrt_t * inv_sqrt_t.sqrt();
                 let w_sl = ne * nh * t_m075 * vol_kpc3;
-                a.tsl_num_global += w_sl * (temp_k * K_B_KEV_K);
-                a.tsl_den_global += w_sl;
-                w_sl
+                let w_sl_t = w_sl * (temp_k * K_B_KEV_K);
+                if w_sl.is_finite() && w_sl_t.is_finite() {
+                    a.tsl_num_global += w_sl_t;
+                    a.tsl_den_global += w_sl;
+                    w_sl
+                } else {
+                    0.0
+                }
             } else {
                 0.0
             };
-            let y_integrand_kpc2 = tsz_prefactor * ne * temp_k * (vol_kpc3 * KPC_TO_CM);
+            let y_integrand_kpc2 = if ne_valid && temp_valid {
+                let y = tsz_prefactor * ne * temp_k * (vol_kpc3 * KPC_TO_CM);
+                if y.is_finite() { y } else { 0.0 }
+            } else {
+                0.0
+            };
             if r2_3d <= r500_sq {
                 a.y500_3d += y_integrand_kpc2;
             }
@@ -653,7 +685,7 @@ pub fn project_multi_messenger_maps(
                         vals[m_idx] = y_integrand_kpc2 * inv_w_sum_area;
                     }
                     ProjectionMapKind::Ksz => {
-                        if v_los_valid {
+                        if ne_valid && v_los_valid {
                             vals[m_idx] = ksz_prefactor
                                 * ne
                                 * v_los
@@ -662,10 +694,12 @@ pub fn project_multi_messenger_maps(
                         }
                     }
                     ProjectionMapKind::FrbDm => {
-                        vals[m_idx] = ne * inv_1pz * (vol_kpc3 * KPC_TO_PC) * inv_w_sum_area;
+                        if ne_valid {
+                            vals[m_idx] = ne * inv_1pz * (vol_kpc3 * KPC_TO_PC) * inv_w_sum_area;
+                        }
                     }
                     ProjectionMapKind::FaradayRm => {
-                        if b_par_valid {
+                        if ne_valid && b_par_valid {
                             vals[m_idx] = RM_PREFACTOR
                                 * ne
                                 * b_par
@@ -675,7 +709,9 @@ pub fn project_multi_messenger_maps(
                         }
                     }
                     ProjectionMapKind::HiColumn => {
-                        vals[m_idx] = nh * x_hi * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
+                        if nh_valid && x_hi_valid {
+                            vals[m_idx] = nh * x_hi * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
+                        }
                     }
                     ProjectionMapKind::IonColumn(ion) => {
                         let n_ion =
@@ -685,7 +721,7 @@ pub fn project_multi_messenger_maps(
                         }
                     }
                     ProjectionMapKind::HiMoment1 => {
-                        if v_los_valid {
+                        if nh_valid && x_hi_valid && v_los_valid {
                             let w_hi = nh * x_hi * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
                             vals[m_idx] = w_hi * v_los;
                             if let Some(r_idx) = ratio_slots[m_idx] {
@@ -1615,5 +1651,58 @@ mod tests {
                 m.kind
             );
         }
+    }
+
+    #[test]
+    fn project_multi_messenger_maps_preserves_non_metallicity_maps_when_z_is_nan() {
+        let mut base = GasSnapshot::generate_synthetic_cgm(32, 23);
+        base.bx_ug = vec![2.0; base.len()];
+        base.by_ug = vec![-1.0; base.len()];
+        base.bz_ug = vec![1.5; base.len()];
+        base.x_hi = vec![0.1; base.len()];
+        base.ne_cm3 = base.nh_cm3.iter().map(|&nh| nh * 1.05).collect();
+
+        let mut with_nan_z = base.clone();
+        for z in &mut with_nan_z.metallicity_zsun {
+            *z = f32::NAN;
+        }
+
+        let cfg = ProjectionConfig {
+            maps: vec![
+                ProjectionMapKind::XraySoftSb,
+                ProjectionMapKind::ComptonY,
+                ProjectionMapKind::Ksz,
+                ProjectionMapKind::FrbDm,
+                ProjectionMapKind::FaradayRm,
+                ProjectionMapKind::HiColumn,
+            ],
+            size: 16,
+            half_extent_kpc: 200.0,
+            camera: ProjectionCamera::from_angles(0.0, 0.0, 0.0),
+        };
+        let b_base = project_multi_messenger_maps(&base, &cfg);
+        let b_nan_z = project_multi_messenger_maps(&with_nan_z, &cfg);
+
+        // ComptonY, y500, kSZ, FRB DM, Faraday RM, and HI column do not depend on metallicity
+        assert!(b_nan_z.y500_kpc2.is_finite());
+        assert!((b_nan_z.y500_kpc2 - b_base.y500_kpc2).abs() <= 1e-12 * b_base.y500_kpc2.abs().max(1.0));
+        for kind in [
+            ProjectionMapKind::ComptonY,
+            ProjectionMapKind::Ksz,
+            ProjectionMapKind::FrbDm,
+            ProjectionMapKind::FaradayRm,
+            ProjectionMapKind::HiColumn,
+        ] {
+            let m0 = b_base.maps.iter().find(|m| m.kind == kind).unwrap();
+            let m1 = b_nan_z.maps.iter().find(|m| m.kind == kind).unwrap();
+            assert_eq!(m0.values, m1.values, "map {kind:?} should be preserved when only metallicity is NaN");
+        }
+        // X-ray soft SB skips NaN-metallicity cells cleanly (finite, zero)
+        let xray_nan = b_nan_z
+            .maps
+            .iter()
+            .find(|m| m.kind == ProjectionMapKind::XraySoftSb)
+            .unwrap();
+        assert!(xray_nan.values.iter().all(|v| v.is_finite() && *v == 0.0));
     }
 }
