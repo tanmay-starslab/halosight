@@ -489,10 +489,16 @@ pub fn analyze_shocks(
             let up1 = probe_idx(1.0);
             let dn1 = probe_idx(-1.0);
             let my_conv = -g.div_v;
-            if up1 != i && (-grads[up1].div_v) > my_conv * 1.0001 {
+            // Asymmetric tie-break along +/- n_s: `conv_up > my_conv * TIE_EPS` and
+            // `conv_dn * TIE_EPS >= my_conv` are exact logical complements for an
+            // adjacent pair (A, B) with up1(A) == B and dn1(B) == A, so equal-convergence
+            // planar shock layers retain strictly one layer (post-shock) instead of doubling
+            // shock surface area A_s and dissipation E_diss.
+            const TIE_EPS: f64 = 1.0 + 1.0e-4;
+            if up1 != i && (-grads[up1].div_v) > my_conv * TIE_EPS {
                 return None;
             }
-            if dn1 != i && (-grads[dn1].div_v) >= my_conv * 1.0001 {
+            if dn1 != i && (-grads[dn1].div_v) * TIE_EPS >= my_conv {
                 return None;
             }
 
@@ -1210,6 +1216,24 @@ pub fn analyze_rps(
         }
     };
 
+    let star_disk_coords = |i: usize| -> (f64, f64, f64) {
+        if stars_synthesized {
+            // Synthesized demo stars are already generated in the local (0, 0, 0) z-aligned disk frame.
+            (
+                stars.x_kpc[i] as f64,
+                stars.y_kpc[i] as f64,
+                stars.z_kpc[i] as f64,
+            )
+        } else {
+            let rel = [
+                stars.x_kpc[i] as f64 - center[0],
+                stars.y_kpc[i] as f64 - center[1],
+                stars.z_kpc[i] as f64 - center[2],
+            ];
+            (dot3(rel, x_hat), dot3(rel, y_hat), dot3(rel, l_hat))
+        }
+    };
+
     // Estimate stellar bulk velocity & spatial extent
     let mut m_star_tot = 0.0_f64;
     let mut v_star_sum = [0.0_f64; 3];
@@ -1223,13 +1247,7 @@ pub fn analyze_rps(
         if !m.is_finite() || m <= 0.0 {
             continue;
         }
-        let rel = [
-            stars.x_kpc[i] as f64 - center[0],
-            stars.y_kpc[i] as f64 - center[1],
-            stars.z_kpc[i] as f64 - center[2],
-        ];
-        let rx = dot3(rel, x_hat);
-        let ry = dot3(rel, y_hat);
+        let (rx, ry, _) = star_disk_coords(i);
         let rc = (rx * rx + ry * ry).sqrt();
         m_star_tot += m;
         star_radii.push((rc, m));
@@ -1342,19 +1360,12 @@ pub fn analyze_rps(
     let mut star_mass_bin = vec![0.0_f64; n_bins];
     let mut gas_mass_bin = vec![0.0_f64; n_bins];
 
-    for i in 0..stars.len() {
-        let m = (stars.mass_msun[i] as f64).max(0.0);
+    for (i, &mass_f32) in stars.mass_msun.iter().enumerate() {
+        let m = (mass_f32 as f64).max(0.0);
         if !m.is_finite() || m <= 0.0 {
             continue;
         }
-        let rel = [
-            stars.x_kpc[i] as f64 - center[0],
-            stars.y_kpc[i] as f64 - center[1],
-            stars.z_kpc[i] as f64 - center[2],
-        ];
-        let rx = dot3(rel, x_hat);
-        let ry = dot3(rel, y_hat);
-        let rz = dot3(rel, l_hat);
+        let (rx, ry, rz) = star_disk_coords(i);
         if rz.abs() > z_disk_cut {
             continue;
         }
@@ -1365,6 +1376,11 @@ pub fn analyze_rps(
         }
     }
 
+    // Unified cold/warm disk-gas temperature cut [K] used consistently in both
+    // total_disk_gas_mass (denominator) and m_stripped_disk / m_tail_extra (numerator)
+    // so that m_stripped_disk <= total_disk_gas_mass and f_strip <= 1 naturally.
+    const RPS_DISK_GAS_T_MAX_K: f64 = 2.0e5;
+
     // Parallel reduction for disk gas annuli + stripped tail dipole
     let gas_acc: (Vec<f64>, f64, Vec<(f64, f64)>) = (0..snap.len())
         .into_par_iter()
@@ -1372,7 +1388,7 @@ pub fn analyze_rps(
             || (vec![0.0_f64; n_bins], 0.0_f64, Vec::new()),
             |mut acc, i| {
                 let tk = snap.temp_k[i] as f64;
-                if tk > 2.0e5 {
+                if tk > RPS_DISK_GAS_T_MAX_K {
                     return acc;
                 }
                 let m = (snap.mass_msun[i] as f64).max(0.0);
@@ -1482,7 +1498,7 @@ pub fn analyze_rps(
             || (0.0_f64, 0.0_f64, [0.0_f64; 3], 0.0_f64),
             |mut acc, i| {
                 let tk = snap.temp_k[i] as f64;
-                if tk > 3.0e5 {
+                if tk > RPS_DISK_GAS_T_MAX_K {
                     return acc;
                 }
                 let m = (snap.mass_msun[i] as f64).max(0.0);
@@ -3091,6 +3107,328 @@ mod tests {
                 ratio_4pv
             );
             assert!(matched.jet_power_erg_s > 1e43);
+        }
+    }
+
+    #[test]
+    fn planar_shock_thinning_keeps_single_layer_area_and_ediss() {
+        // make_planar_shock_tube uses ny=10, nz=10, dx=2.0 kpc -> single shock-plane layer
+        // has exactly 100 cells and geometric area A_s = 100 * 4 = 400 kpc^2.
+        // With symmetric `* 1.0001` thinning, both equal-convergence adjacent layers survived,
+        // doubling num_shock_cells (~200), A_s (~800 kpc^2), and E_diss (~2x analytic).
+        let m_true = 5.0_f64;
+        let snap = make_planar_shock_tube(m_true);
+        let res = analyze_shocks(&snap, None, &ShockAnalysisRequest::default(), "thinning");
+
+        let expected_cells = 10usize * 10usize;
+        let dx = 2.0_f64;
+        let expected_area_kpc2 = expected_cells as f64 * dx * dx;
+
+        let nh1 = 1.0e-3_f64;
+        let t1 = 1.0e6_f64;
+        let rho1 = cell_rho_cgs(nh1);
+        let vs_cms = m_true * sound_speed_cms(t1);
+        let f_kin = 0.5 * rho1 * vs_cms * vs_cms * vs_cms;
+        let f_diss = kang07_thermal_efficiency(m_true);
+        let expected_e_diss = f_diss * f_kin * (expected_area_kpc2 * KPC_TO_CM * KPC_TO_CM);
+
+        let total_area_kpc2: f64 = res.spectrum.iter().map(|b| b.area_kpc2).sum();
+
+        assert!(
+            res.num_shock_cells >= 80 && res.num_shock_cells <= expected_cells,
+            "Planar shock thinning must retain a single layer (<= {expected_cells} cells), got {}",
+            res.num_shock_cells
+        );
+        let area_rel_err = (total_area_kpc2 - expected_area_kpc2).abs() / expected_area_kpc2;
+        assert!(
+            area_rel_err < 0.15,
+            "Shock surface area A_s={total_area_kpc2:.1} kpc^2 should match single-layer {expected_area_kpc2:.1} kpc^2 (rel_err={area_rel_err:.3})"
+        );
+        let ediss_rel_err = (res.e_diss_total_erg_s - expected_e_diss).abs() / expected_e_diss;
+        assert!(
+            ediss_rel_err < 0.15,
+            "Shock E_diss={:.3e} erg/s should match single-layer analytic {:.3e} erg/s (rel_err={ediss_rel_err:.3})",
+            res.e_diss_total_erg_s,
+            expected_e_diss
+        );
+    }
+
+    #[test]
+    fn rps_f_strip_uses_consistent_disk_temperature_cut() {
+        // Construct a disk with:
+        // - Inner cold disk (R = 3 kpc, T = 1e4 K, total M = 1.0e9 Msun) -> retained (R < R_strip)
+        // - Outer cold disk (R = 14 kpc, T = 1e4 K, total M = 1.0e9 Msun) -> stripped (R >= R_strip)
+        // - Outer warm gas (R = 14 kpc, T = 2.5e5 K, total M = 5.0e9 Msun) -> between 2e5 K and 3e5 K!
+        // With the old 2e5 K denominator vs 3e5 K numerator bug, m_stripped_disk was 6e9 Msun
+        // while total_disk_gas_mass was 2e9 Msun, inflating f_strip to 1.0 (clamped from 3.0).
+        // With a unified 2e5 K cut, f_strip must be exactly 0.5.
+        let n_phi = 36usize;
+        let mut sx = Vec::new();
+        let mut sy = Vec::new();
+        let mut sz = Vec::new();
+        let mut sm = Vec::new();
+        let mut gx = Vec::new();
+        let mut gy = Vec::new();
+        let mut gz = Vec::new();
+        let mut gm = Vec::new();
+        let mut gt = Vec::new();
+
+        // Strong inner stellar ring (R = 3 kpc) and weak outer stellar ring (R = 14 kpc)
+        for ip in 0..n_phi {
+            let phi = (ip as f64 + 0.5) * (TAU / n_phi as f64);
+            let (c, s) = (phi.cos(), phi.sin());
+            // Inner ring: R = 3 kpc
+            sx.push((3.0 * c) as f32);
+            sy.push((3.0 * s) as f32);
+            sz.push(0.0);
+            sm.push((1.0e10 / n_phi as f64) as f32);
+            gx.push((3.0 * c) as f32);
+            gy.push((3.0 * s) as f32);
+            gz.push(0.0);
+            gm.push((1.0e9 / n_phi as f64) as f32);
+            gt.push(1.0e4_f32);
+
+            // Outer ring cold gas: R = 14 kpc, T = 1e4 K
+            sx.push((14.0 * c) as f32);
+            sy.push((14.0 * s) as f32);
+            sz.push(0.0);
+            sm.push((1.0e8 / n_phi as f64) as f32);
+            gx.push((14.0 * c) as f32);
+            gy.push((14.0 * s) as f32);
+            gz.push(0.0);
+            gm.push((1.0e9 / n_phi as f64) as f32);
+            gt.push(1.0e4_f32);
+
+            // Outer ring warm gas: R = 14 kpc, T = 2.5e5 K (above 2e5 K, below 3e5 K)
+            gx.push((14.0 * c) as f32);
+            gy.push((14.0 * s) as f32);
+            gz.push(0.0);
+            gm.push((5.0e9 / n_phi as f64) as f32);
+            gt.push(2.5e5_f32);
+        }
+
+        let n_star = sx.len();
+        let n_gas = gx.len();
+        let stars = StarParticles {
+            x_kpc: sx,
+            y_kpc: sy,
+            z_kpc: sz,
+            hsml_kpc: vec![0.2; n_star],
+            lum_g: vec![1.0; n_star],
+            lum_r: vec![1.0; n_star],
+            lum_i: vec![1.0; n_star],
+            vx_kms: vec![0.0; n_star],
+            vy_kms: vec![0.0; n_star],
+            vz_kms: vec![0.0; n_star],
+            mass_msun: sm,
+            age_gyr: vec![4.0; n_star],
+            metallicity_zsun: vec![1.0; n_star],
+        };
+        let snap = GasSnapshot {
+            meta: SnapshotMeta {
+                name: "Consistent T-Cut RPS Test".to_string(),
+                format: SimFormat::Synthetic,
+                num_cells: n_gas,
+                redshift: 0.0,
+                box_size_kpc: 60.0,
+                center_kpc: [0.0, 0.0, 0.0],
+                rvir_kpc: 100.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+            },
+            x_kpc: gx,
+            y_kpc: gy,
+            z_kpc: gz,
+            vx_kms: vec![0.0; n_gas],
+            vy_kms: vec![0.0; n_gas],
+            vz_kms: vec![0.0; n_gas],
+            nh_cm3: vec![1.0; n_gas],
+            temp_k: gt,
+            metallicity_zsun: vec![1.0; n_gas],
+            hsml_kpc: vec![0.2; n_gas],
+            mass_msun: gm,
+            x_hi: vec![0.8; n_gas],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: Some(stars),
+            black_holes: None,
+        };
+
+        // Pick P_ram intermediate between inner ring P_rest and outer ring P_rest
+        let res = analyze_rps(
+            &snap,
+            &RpsAnalysisRequest {
+                preset: None,
+                n_env_cm3: Some(1.0e-3),
+                v_rel_kms: Some(1000.0),
+                r_max_kpc: Some(20.0),
+                radial_bins: Some(10),
+            },
+            "tcut",
+        );
+
+        assert!(
+            res.r_strip_kpc > 3.0 && res.r_strip_kpc < 14.0,
+            "Expected R_strip between inner (3 kpc) and outer (14 kpc) rings, got {:.3}",
+            res.r_strip_kpc
+        );
+        assert!(
+            (res.total_disk_gas_mass_msun - 2.0e9).abs() / 2.0e9 < 1e-4,
+            "Expected 2.0e9 Msun of <=2e5 K disk gas, got {:.3e}",
+            res.total_disk_gas_mass_msun
+        );
+        assert!(
+            (res.f_strip - 0.5).abs() < 1e-4,
+            "Expected exact f_strip = 0.5 with unified disk-gas temperature cut, got {:.6}",
+            res.f_strip
+        );
+    }
+
+    #[test]
+    fn rps_synthesized_stars_invariant_to_world_center_and_disk_tilt() {
+        // Build a gas-only (stars: None) exponential disk in two frames:
+        // 1) local (0, 0, 0) with lhat = (0, 0, 1)
+        // 2) shifted center = (125, -80, 240) kpc with tilted lhat = (0.6, 0.0, 0.8)
+        // Synthesized demo stars are generated in the local (0,0,0) z-aligned frame and must
+        // not be shifted or rotated out of the disk when snap.stars is absent.
+        let make_gas_only_disk = |center: [f64; 3], lhat: [f64; 3]| -> GasSnapshot {
+            let (xh, yh, lh) = orthonormal_disk_basis(lhat);
+            let n_rad = 48usize;
+            let n_phi = 24usize;
+            let r_max = 20.0_f64;
+            let dr = r_max / n_rad as f64;
+            let dphi = TAU / n_phi as f64;
+            let rd = 4.0_f64;
+
+            let mut gx = Vec::with_capacity(n_rad * n_phi);
+            let mut gy = Vec::with_capacity(n_rad * n_phi);
+            let mut gz = Vec::with_capacity(n_rad * n_phi);
+            let mut gm = Vec::with_capacity(n_rad * n_phi);
+
+            for ir in 0..n_rad {
+                let r_in = ir as f64 * dr;
+                let r_out = r_in + dr;
+                let r_mid = 0.5 * (r_in + r_out);
+                let area = 0.5 * (r_out * r_out - r_in * r_in) * dphi;
+                let mg = 1.2e8 * (-r_mid / rd).exp() * area;
+                for ip in 0..n_phi {
+                    let phi = (ip as f64 + 0.5) * dphi;
+                    let lx = r_mid * phi.cos();
+                    let ly = r_mid * phi.sin();
+                    let lz = 0.0_f64;
+                    let wx = center[0] + lx * xh[0] + ly * yh[0] + lz * lh[0];
+                    let wy = center[1] + lx * xh[1] + ly * yh[1] + lz * lh[1];
+                    let wz = center[2] + lx * xh[2] + ly * yh[2] + lz * lh[2];
+                    gx.push(wx as f32);
+                    gy.push(wy as f32);
+                    gz.push(wz as f32);
+                    gm.push(mg as f32);
+                }
+            }
+            let n = gx.len();
+            GasSnapshot {
+                meta: SnapshotMeta {
+                    name: "Gas-Only Disk".to_string(),
+                    format: SimFormat::Synthetic,
+                    num_cells: n,
+                    redshift: 0.0,
+                    box_size_kpc: 600.0,
+                    center_kpc: center,
+                    rvir_kpc: 150.0,
+                    eeos_reconstructed_cells: 0,
+                    eeos_cold_fraction: 0.0,
+                    xhat: xh,
+                    yhat: yh,
+                    lhat: lh,
+                },
+                x_kpc: gx,
+                y_kpc: gy,
+                z_kpc: gz,
+                vx_kms: vec![0.0; n],
+                vy_kms: vec![0.0; n],
+                vz_kms: vec![0.0; n],
+                nh_cm3: vec![1.0; n],
+                temp_k: vec![1.0e4; n],
+                metallicity_zsun: vec![1.0; n],
+                hsml_kpc: vec![0.25; n],
+                mass_msun: gm,
+                x_hi: vec![0.8; n],
+                bx_ug: Vec::new(),
+                by_ug: Vec::new(),
+                bz_ug: Vec::new(),
+                ne_cm3: Vec::new(),
+                sfr_msun_yr: Vec::new(),
+                dust_msun: Vec::new(),
+                stars: None,
+                black_holes: None,
+            }
+        };
+
+        let req = RpsAnalysisRequest {
+            preset: None,
+            n_env_cm3: Some(1.5e-3),
+            v_rel_kms: Some(900.0),
+            r_max_kpc: Some(20.0),
+            radial_bins: Some(16),
+        };
+        let snap_ref = make_gas_only_disk([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let snap_shifted = make_gas_only_disk([125.0, -80.0, 240.0], [0.6, 0.0, 0.8]);
+
+        let res_ref = analyze_rps(&snap_ref, &req, "ref");
+        let res_shifted = analyze_rps(&snap_shifted, &req, "shifted");
+
+        assert!(res_ref.stars_synthesized);
+        assert!(res_shifted.stars_synthesized);
+
+        let binned_star_ref: f64 = res_ref.radial_profile.iter().map(|b| b.star_mass_msun).sum();
+        let binned_star_shifted: f64 = res_shifted
+            .radial_profile
+            .iter()
+            .map(|b| b.star_mass_msun)
+            .sum();
+        assert!(
+            binned_star_shifted > 1.0e10,
+            "Synthesized stars must remain in disk after center shift & tilt, got {binned_star_shifted:.3e} Msun"
+        );
+        assert!(
+            (binned_star_shifted - binned_star_ref).abs() / binned_star_ref < 1e-6,
+            "Binned synthesized stellar mass must be invariant: ref={binned_star_ref:.6e}, shifted={binned_star_shifted:.6e}"
+        );
+        assert!(
+            res_ref.r_strip_kpc > 1.0 && res_ref.r_strip_kpc < 20.0,
+            "Expected interior R_strip for test disk, got {:.3}",
+            res_ref.r_strip_kpc
+        );
+        let r_strip_rel_err =
+            (res_shifted.r_strip_kpc - res_ref.r_strip_kpc).abs() / res_ref.r_strip_kpc;
+        assert!(
+            r_strip_rel_err < 1e-3,
+            "R_strip must be invariant to center/tilt when stars are synthesized: ref={:.4}, shifted={:.4}",
+            res_ref.r_strip_kpc,
+            res_shifted.r_strip_kpc
+        );
+        for (a, b) in res_ref
+            .radial_profile
+            .iter()
+            .zip(res_shifted.radial_profile.iter())
+        {
+            let diff_star =
+                (a.sigma_star_msun_kpc2 - b.sigma_star_msun_kpc2).abs()
+                    / a.sigma_star_msun_kpc2.max(1.0);
+            assert!(
+                diff_star < 1e-6,
+                "Sigma_star mismatch at r={:.2}: ref={:.4e}, shifted={:.4e}",
+                a.r_mid_kpc,
+                a.sigma_star_msun_kpc2,
+                b.sigma_star_msun_kpc2
+            );
         }
     }
 }
