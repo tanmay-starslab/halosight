@@ -63,6 +63,7 @@ export type LabHubActionKey =
   | 'onOpenMorphEnv'
   | 'onOpenMhdTopology'
   | 'onOpenDustPolarization'
+  | 'onOpenSkirtToolkit'
   | 'onOpenProtoDisk'
   | 'onOpenStellarWind'
   | 'onOpenXrismSz'
@@ -385,6 +386,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'mhd-field',
     keywords: ['dust', 'polarization', 'stokes', 'magnetic', 'planck'],
+  },
+  {
+    id: 'skirt-radmc3d-toolkit',
+    actionKey: 'onOpenSkirtToolkit',
+    title: 'SKIRT / RADMC-3D Studio',
+    description: '3D dust radiative transfer, UV-to-mm SED, mock ALMA maps, and .ski export.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['skirt', 'radmc3d', 'dust', 'radiative transfer', 'sed', 'alma', 'attenuation', 'ski'],
   },
   {
     id: 'proto-disk',

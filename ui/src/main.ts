@@ -939,6 +939,7 @@ function bootstrap(): void {
   let openRadioObservatory = (): void => {};
   let openMhdTopology = (): void => {};
   let openDustPolarization = (): void => {};
+  let openSkirtToolkit = (): void => {};
   let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openVoigtLab = (): void => {};
@@ -1313,6 +1314,12 @@ function bootstrap(): void {
     'dustPolarization',
     () => import('./components/DustPolarizationModal'),
     (m) => new m.DustPolarizationModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const skirtToolkitModal = createLazyModal(
+    'skirtToolkit',
+    () => import('./components/SkirtToolkitModal'),
+    (m) => new m.SkirtToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const frbTomographyModal = createLazyModal(
@@ -3401,6 +3408,10 @@ function bootstrap(): void {
     void dustPolarizationModal.open();
   };
 
+  openSkirtToolkit = () => {
+    void skirtToolkitModal.open();
+  };
+
   openFrbTomography = () => {
     void frbTomographyModal.open();
   };
@@ -4436,6 +4447,7 @@ function bootstrap(): void {
     onOpenMorphEnv: () => openMorphEnv(),
     onOpenMhdTopology: () => openMhdTopology(),
     onOpenDustPolarization: () => openDustPolarization(),
+    onOpenSkirtToolkit: () => openSkirtToolkit(),
     onOpenProtoDisk: () => openProtoDisk(),
     onOpenStellarWind: () => openStellarWind(),
     onOpenXrismSz: () => openXrismSz(),

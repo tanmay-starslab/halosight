@@ -1,0 +1,1319 @@
+import { API_BASE } from '../api/client';
+import { store } from '../state/store';
+import { escapeHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
+
+export type SkirtTabId = 'maps' | 'sed' | 'export';
+export type SkirtExportSubTab = 'ski' | 'radmc3d_inp' | 'run_py' | 'bibtex';
+
+interface SkirtPresetSpec {
+  id: string;
+  label: string;
+  inclination_deg: number;
+  log10_mstar_msun: number;
+  sfr_msun_yr: number;
+  dust_to_metal_ratio: number;
+  log10_mdust_msun: number;
+  scale_radius_kpc: number;
+  dust_scale_height_kpc: number;
+  stellar_scale_height_kpc: number;
+  dust_mix: string;
+  dust_beta: number;
+  redshift: number;
+  alma_band_um: number;
+}
+
+interface SkirtSedPoint {
+  wavelength_um: number;
+  k_ext_ratio: number;
+  albedo: number;
+  intrinsic_stellar_lsun: number;
+  direct_stellar_lsun: number;
+  scattered_light_lsun: number;
+  attenuated_stellar_lsun: number;
+  dust_emission_lsun: number;
+  total_lsun: number;
+  total_flux_mjy: number;
+}
+
+interface SkirtInclinationPoint {
+  inclination_deg: number;
+  tau_v: number;
+  a_v_mag: number;
+  a_fuv_mag: number;
+  f_absorbed: number;
+}
+
+interface SkirtExternalEngineStatus {
+  active_engine: string;
+  dual_engine_mode: string;
+  skirt_cli_detected: boolean;
+  skirt_cli_path: string | null;
+  radmc3d_cli_detected: boolean;
+  radmc3d_cli_path: string | null;
+  recommended_skirt_command: string;
+  recommended_radmc3d_command: string;
+}
+
+interface SkirtToolkitResponse {
+  preset: string;
+  dust_mix: string;
+  dust_mix_label: string;
+  inclination_deg: number;
+  log10_mstar_msun: number;
+  log10_mdust_msun: number;
+  sfr_msun_yr: number;
+  dust_to_metal_ratio: number;
+  scale_radius_kpc: number;
+  dust_scale_height_kpc: number;
+  stellar_scale_height_kpc: number;
+  dust_beta: number;
+  redshift: number;
+  optical_band_um: number;
+  alma_band_um: number;
+  tau_v_face_on: number;
+  tau_v_inclined: number;
+  a_v_mag: number;
+  a_v_face_on_mag: number;
+  a_v_edge_on_mag: number;
+  a_fuv_mag: number;
+  f_absorbed: number;
+  energy_balance_ratio: number;
+  t_dust_k: number;
+  l_bol_stellar_lsun: number;
+  l_ir_lsun: number;
+  v_band_scattered_fraction: number;
+  alma_flux_mjy: number;
+  sed: SkirtSedPoint[];
+  inclination_curve: SkirtInclinationPoint[];
+  map_size: number;
+  fov_kpc: number;
+  optical_map: number[];
+  optical_map_peak_mjy_sr: number;
+  alma_map: number[];
+  alma_map_peak_mjy_sr: number;
+  tau_v_map: number[];
+  tau_v_map_peak: number;
+  skirt_ski_xml: string;
+  radmc3d_inp: string;
+  run_radmc3d_py: string;
+  bibtex: string;
+  presets: SkirtPresetSpec[];
+  engine_status?: SkirtExternalEngineStatus;
+}
+
+export interface SkirtToolkitModalOptions {
+  onClose?: () => void;
+  onNotify?: (title: string, subtitle?: string) => void;
+}
+
+type RgbStop = readonly [number, number, number];
+
+const OPTICAL_STOPS: readonly RgbStop[] = [
+  [8, 10, 18],
+  [28, 42, 74],
+  [78, 108, 152],
+  [175, 196, 218],
+  [248, 240, 224],
+  [255, 252, 244],
+];
+
+const ALMA_STOPS: readonly RgbStop[] = [
+  [12, 8, 20],
+  [68, 18, 72],
+  [158, 44, 62],
+  [226, 114, 34],
+  [248, 196, 74],
+  [255, 248, 210],
+];
+
+const TAU_STOPS: readonly RgbStop[] = [
+  [10, 14, 24],
+  [24, 64, 96],
+  [36, 134, 142],
+  [108, 194, 128],
+  [236, 226, 114],
+];
+
+function sampleRgb(stops: readonly RgbStop[], tRaw: number): [number, number, number] {
+  const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
+  const scaled = t * (stops.length - 1);
+  const idx = Math.min(stops.length - 2, Math.floor(scaled));
+  const frac = scaled - idx;
+  const a = stops[idx];
+  const b = stops[idx + 1];
+  return [
+    Math.round(a[0] + (b[0] - a[0]) * frac),
+    Math.round(a[1] + (b[1] - a[1]) * frac),
+    Math.round(a[2] + (b[2] - a[2]) * frac),
+  ];
+}
+
+function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function fmtNum(val: number, digits = 2): string {
+  if (!Number.isFinite(val)) return '--';
+  if (Math.abs(val) >= 1e4 || (Math.abs(val) > 0 && Math.abs(val) < 1e-2)) {
+    return val.toExponential(digits);
+  }
+  return val.toFixed(digits);
+}
+
+interface PlotTheme {
+  isLight: boolean;
+  bg: string;
+  panelBg: string;
+  border: string;
+  grid: string;
+  text: string;
+  textSec: string;
+  gold: string;
+  cyan: string;
+  emerald: string;
+  rose: string;
+  violet: string;
+  orange: string;
+}
+
+function getPlotTheme(): PlotTheme {
+  const isLight =
+    store.get().theme === 'light' ||
+    document.documentElement.getAttribute('data-theme') === 'light';
+  if (isLight) {
+    return {
+      isLight: true,
+      bg: '#f7f7f3',
+      panelBg: '#ffffff',
+      border: 'rgba(17, 19, 24, 0.24)',
+      grid: 'rgba(17, 19, 24, 0.10)',
+      text: '#0f141e',
+      textSec: '#334155',
+      gold: '#9a5b04',
+      cyan: '#0369a1',
+      emerald: '#047857',
+      rose: '#be123c',
+      violet: '#6d28d9',
+      orange: '#c2410c',
+    };
+  }
+  return {
+    isLight: false,
+    bg: '#090b10',
+    panelBg: '#0d111a',
+    border: 'rgba(255, 255, 255, 0.18)',
+    grid: 'rgba(255, 255, 255, 0.08)',
+    text: '#f4f6fa',
+    textSec: '#94a3b8',
+    gold: '#f5b942',
+    cyan: '#38bdf8',
+    emerald: '#34d399',
+    rose: '#fb7185',
+    violet: '#a78bfa',
+    orange: '#fb923c',
+  };
+}
+
+function setupHiDpiCanvas(canvas: HTMLCanvasElement): {
+  ctx: CanvasRenderingContext2D;
+  w: number;
+  h: number;
+} | null {
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(200, Math.floor(rect.width || canvas.clientWidth || 420));
+  const h = Math.max(160, Math.floor(rect.height || canvas.clientHeight || 280));
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w, h };
+}
+
+let skirtStylesInjected = false;
+
+function ensureSkirtStyles(): void {
+  if (skirtStylesInjected) return;
+  skirtStylesInjected = true;
+  const style = document.createElement('style');
+  style.id = 'skirt-toolkit-modal-styles';
+  style.textContent = `
+    .skirt-backdrop { z-index: 1200; }
+    .skirt-card {
+      width: min(1180px, 95vw);
+      max-height: 91vh;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-panel, #0e1118);
+      color: var(--text-primary, #f1f5f9);
+      border: 1px solid var(--border-subtle, rgba(255,255,255,0.14));
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+    }
+    [data-theme="light"] .skirt-card {
+      background: #ffffff;
+      color: #0f172a;
+      border-color: rgba(15, 23, 42, 0.18);
+      box-shadow: 0 20px 48px rgba(15, 23, 42, 0.18);
+    }
+    .skirt-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border-subtle, rgba(255,255,255,0.12));
+    }
+    .skirt-title-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .skirt-title { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
+    .skirt-badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(245, 185, 66, 0.16);
+      color: #f5b942;
+      border: 1px solid rgba(245, 185, 66, 0.35);
+      white-space: nowrap;
+    }
+    [data-theme="light"] .skirt-badge {
+      background: rgba(154, 91, 4, 0.12);
+      color: #854d0e;
+      border-color: rgba(154, 91, 4, 0.30);
+    }
+    .skirt-header-actions { display: flex; align-items: center; gap: 8px; }
+    .skirt-body {
+      display: grid;
+      grid-template-columns: 270px minmax(0, 1fr);
+      min-height: 0;
+      flex: 1;
+      overflow: hidden;
+    }
+    @media (max-width: 860px) {
+      .skirt-body { grid-template-columns: 1fr; overflow-y: auto; }
+    }
+    .skirt-sidebar {
+      padding: 12px 14px;
+      border-right: 1px solid var(--border-subtle, rgba(255,255,255,0.12));
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      background: rgba(255, 255, 255, 0.02);
+    }
+    [data-theme="light"] .skirt-sidebar {
+      background: #f8fafc;
+      border-right-color: rgba(15, 23, 42, 0.12);
+    }
+    .skirt-field { display: flex; flex-direction: column; gap: 4px; }
+    .skirt-label-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      font-size: 12px;
+      color: var(--text-secondary, #cbd5e1);
+    }
+    [data-theme="light"] .skirt-label-row { color: #334155; }
+    .skirt-val { font-family: var(--font-mono, monospace); font-size: 11.5px; font-weight: 600; }
+    .skirt-select, .skirt-btn {
+      font-size: 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border-subtle, rgba(255,255,255,0.16));
+      background: var(--bg-input, rgba(255,255,255,0.05));
+      color: inherit;
+      padding: 6px 8px;
+    }
+    [data-theme="light"] .skirt-select,
+    [data-theme="light"] .skirt-btn {
+      background: #ffffff;
+      border-color: rgba(15, 23, 42, 0.22);
+      color: #0f172a;
+    }
+    .skirt-btn { cursor: pointer; font-weight: 550; }
+    .skirt-btn:hover { border-color: #38bdf8; }
+    [data-theme="light"] .skirt-btn:hover { border-color: #0369a1; }
+    .skirt-btn-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+    .skirt-main {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 12px 16px;
+      gap: 10px;
+    }
+    .skirt-kpi-strip {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 8px;
+    }
+    @media (max-width: 980px) {
+      .skirt-kpi-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+    .skirt-kpi {
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border-subtle, rgba(255,255,255,0.12));
+      background: rgba(255,255,255,0.03);
+    }
+    [data-theme="light"] .skirt-kpi {
+      background: #f8fafc;
+      border-color: rgba(15, 23, 42, 0.14);
+    }
+    .skirt-kpi-label { font-size: 11px; color: var(--text-secondary, #94a3b8); }
+    [data-theme="light"] .skirt-kpi-label { color: #475569; }
+    .skirt-kpi-val { font-size: 14px; font-weight: 650; font-family: var(--font-mono, monospace); margin-top: 2px; }
+    .skirt-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border-subtle, rgba(255,255,255,0.12)); padding-bottom: 8px; }
+    .skirt-tab {
+      padding: 6px 12px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary, #94a3b8);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    [data-theme="light"] .skirt-tab { color: #475569; }
+    .skirt-tab[aria-selected="true"] {
+      background: rgba(56, 189, 248, 0.15);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: #f8fafc;
+    }
+    [data-theme="light"] .skirt-tab[aria-selected="true"] {
+      background: rgba(3, 105, 161, 0.12);
+      border-color: rgba(3, 105, 161, 0.40);
+      color: #0369a1;
+    }
+    .skirt-pane { display: none; flex-direction: column; gap: 10px; flex: 1; min-height: 0; }
+    .skirt-pane.active { display: flex; }
+    .skirt-map-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 980px) {
+      .skirt-map-grid { grid-template-columns: 1fr; }
+    }
+    .skirt-plot-box {
+      border: 1px solid var(--border-subtle, rgba(255,255,255,0.12));
+      border-radius: 8px;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      background: rgba(255,255,255,0.02);
+    }
+    [data-theme="light"] .skirt-plot-box {
+      background: #ffffff;
+      border-color: rgba(15, 23, 42, 0.14);
+    }
+    .skirt-plot-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .skirt-canvas { width: 100%; height: 230px; display: block; border-radius: 6px; }
+    .skirt-sed-grid { display: grid; grid-template-columns: 1.55fr 1fr; gap: 10px; }
+    @media (max-width: 980px) {
+      .skirt-sed-grid { grid-template-columns: 1fr; }
+    }
+    .skirt-sed-canvas { width: 100%; height: 300px; display: block; border-radius: 6px; }
+    .skirt-hover-bar {
+      font-size: 12px;
+      font-family: var(--font-mono, monospace);
+      color: var(--text-secondary, #cbd5e1);
+      padding: 6px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-subtle, rgba(255,255,255,0.10));
+    }
+    [data-theme="light"] .skirt-hover-bar { color: #334155; border-color: rgba(15, 23, 42, 0.14); }
+    .skirt-code-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .skirt-code-pre {
+      margin: 0;
+      padding: 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-subtle, rgba(255,255,255,0.12));
+      background: rgba(0, 0, 0, 0.32);
+      color: #e2e8f0;
+      font-family: var(--font-mono, monospace);
+      font-size: 11.5px;
+      line-height: 1.45;
+      overflow: auto;
+      max-height: 360px;
+      white-space: pre;
+    }
+    [data-theme="light"] .skirt-code-pre {
+      background: #f8fafc;
+      color: #0f172a;
+      border-color: rgba(15, 23, 42, 0.16);
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+export class SkirtToolkitModal {
+  readonly el: HTMLElement;
+  private openFlag = false;
+  private activeTab: SkirtTabId = 'maps';
+  private exportSubTab: SkirtExportSubTab = 'ski';
+
+  private preset = 'mw_spiral';
+  private inclinationDeg = 60.0;
+  private log10Mstar = 10.6;
+  private sfr = 2.5;
+  private dustToMetal = 0.30;
+  private scaleRadiusKpc = 3.2;
+  private dustScaleHeightKpc = 0.22;
+  private dustMix = 'themis';
+  private dustBeta = 1.80;
+  private redshift = 0.01;
+  private almaBandUm = 870.0;
+  private numPhotons = 1_000_000;
+
+  private data: SkirtToolkitResponse | null = null;
+  private reqSeq = 0;
+  private fetchTimer: number | null = null;
+  private unsubscribeStore: (() => void) | null = null;
+  private onKeyDownBound: (ev: KeyboardEvent) => void;
+
+  private kpiStripEl!: HTMLElement;
+  private hoverReadoutEl!: HTMLElement;
+  private statusEl!: HTMLElement;
+  private engineStatusEl!: HTMLElement;
+  private codePreEl!: HTMLElement;
+  private optCanvas!: HTMLCanvasElement;
+  private almaCanvas!: HTMLCanvasElement;
+  private tauCanvas!: HTMLCanvasElement;
+  private sedCanvas!: HTMLCanvasElement;
+  private incCanvas!: HTMLCanvasElement;
+
+  constructor(private opts: SkirtToolkitModalOptions = {}) {
+    ensureSkirtStyles();
+    this.el = document.createElement('div');
+    this.el.className = 'modal-backdrop skirt-backdrop';
+    this.el.setAttribute('aria-hidden', 'true');
+    this.onKeyDownBound = (ev: KeyboardEvent) => {
+      if (this.openFlag && ev.key === 'Escape') {
+        ev.preventDefault();
+        this.close();
+      }
+    };
+    this.renderShell();
+    this.bindEvents();
+    document.addEventListener('keydown', this.onKeyDownBound);
+
+    this.unsubscribeStore = store.subscribe((_state, changed) => {
+      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
+        this.redrawAll();
+      }
+    });
+  }
+
+  isOpen(): boolean {
+    return this.openFlag;
+  }
+
+  open(tab?: SkirtTabId): void {
+    if (tab) this.activeTab = tab;
+    this.openFlag = true;
+    this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+    uisfx.play('popover-open');
+    this.syncTabs();
+    if (!this.data) {
+      void this.runModel();
+    } else {
+      requestAnimationFrame(() => this.redrawAll());
+    }
+  }
+
+  close(opts?: { silent?: boolean }): void {
+    if (!this.openFlag) return;
+    this.openFlag = false;
+    this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    if (!opts?.silent) uisfx.play('popover-close');
+    this.opts.onClose?.();
+  }
+
+  dispose(): void {
+    document.removeEventListener('keydown', this.onKeyDownBound);
+    this.unsubscribeStore?.();
+    this.unsubscribeStore = null;
+  }
+
+  private renderShell(): void {
+    this.el.innerHTML = `
+      <div class="skirt-card" role="dialog" aria-modal="true" aria-label="SKIRT and RADMC-3D 3D Dust Radiative Transfer Studio" tabindex="-1">
+        <header class="skirt-header">
+          <div class="skirt-title-row">
+            <h2 class="skirt-title">SKIRT / RADMC-3D 3D Dust Radiative Transfer</h2>
+            <span class="skirt-badge">SKIRT 9 / RADMC-3D</span>
+            <span class="skirt-val" data-role="status">Ready</span>
+          </div>
+          <div class="skirt-header-actions">
+            <button type="button" class="skirt-btn" data-action="download-ski">Export .ski</button>
+            <button type="button" class="skirt-btn" data-action="download-radmc3d">Export radmc3d.inp</button>
+            <button type="button" class="icon-btn" data-action="close" aria-label="Close SKIRT RADMC-3D studio">${iconSvg('close', 16)}</button>
+          </div>
+        </header>
+        <div class="skirt-body">
+          <aside class="skirt-sidebar">
+            <div class="skirt-field">
+              <div class="skirt-label-row"><label for="skirt-preset">Galaxy Preset</label></div>
+              <select id="skirt-preset" class="skirt-select" data-input="preset">
+                <option value="mw_spiral">Milky Way Spiral (60°)</option>
+                <option value="edge_on_dust_lane">NGC 891 Edge-On Dust Lane (89°)</option>
+                <option value="starburst_ulirg">Arp 220 Starburst ULIRG</option>
+                <option value="high_z_submm">z = 2.5 Dusty Sub-mm Galaxy</option>
+                <option value="compact_quiescent">Face-On Early Spiral (15°)</option>
+              </select>
+            </div>
+            <div class="skirt-field">
+              <div class="skirt-label-row">
+                <label for="skirt-inc">Inclination i</label>
+                <span class="skirt-val" data-readout="inclination_deg">60°</span>
+              </div>
+              <input id="skirt-inc" type="range" min="0" max="90" step="1" value="60" data-input="inclination_deg" />
+              <div class="skirt-btn-row">
+                <button type="button" class="skirt-btn" data-inc="0">0° Face</button>
+                <button type="button" class="skirt-btn" data-inc="60">60° Disk</button>
+                <button type="button" class="skirt-btn" data-inc="89">89° Edge</button>
+              </div>
+            </div>
+            <div class="skirt-field">
+              <div class="skirt-label-row"><label for="skirt-mix">Dust Grain Mix</label></div>
+              <select id="skirt-mix" class="skirt-select" data-input="dust_mix">
+                <option value="themis">THEMIS (Jones+17)</option>
+                <option value="zubko">Zubko+04 BARE-GR-S</option>
+                <option value="draine_li">Draine &amp; Li (2007) MW</option>
+              </select>
+            </div>
+            <div class="skirt-field">
+              <div class="skirt-label-row">
+                <label for="skirt-mstar">log₁₀(M<sub>★</sub> / M<sub>⊙</sub>)</label>
+                <span class="skirt-val" data-readout="log10_mstar">10.60</span>
+              </div>
+              <input id="skirt-mstar" type="range" min="8.5" max="11.8" step="0.05" value="10.6" data-input="log10_mstar" />
+            </div>
+            <div class="skirt-field">
+              <div class="skirt-label-row">
+                <label for="skirt-sfr">SFR (M<sub>⊙</sub> yr<sup>−1</sup>)</label>
+                <span class="skirt-val" data-readout="sfr">2.5</span>
+              </div>
+              <input id="skirt-sfr" type="range" min="0.2" max="250" step="0.5" value="2.5" data-input="sfr" />
+            </div>
+            <div class="skirt-field">
+              <div class="skirt-label-row">
+                <label for="skirt-dtm">Dust-to-Metal Ratio</label>
+                <span class="skirt-val" data-readout="dtm">0.30</span>
+              </div>
+              <input id="skirt-dtm" type="range" min="0.08" max="0.60" step="0.02" value="0.30" data-input="dtm" />
+            </div>
+            <div class="skirt-field">
+              <div class="skirt-label-row">
+                <label for="skirt-rd">Disk Scale Radius R<sub>d</sub> (kpc)</label>
+                <span class="skirt-val" data-readout="scale_radius_kpc">3.2</span>
+              </div>
+              <input id="skirt-rd" type="range" min="0.8" max="8.0" step="0.1" value="3.2" data-input="scale_radius_kpc" />
+            </div>
+            <div class="skirt-field">
+              <div class="skirt-label-row">
+                <label for="skirt-zd">Dust Scale Height z<sub>d</sub> (kpc)</label>
+                <span class="skirt-val" data-readout="dust_scale_height_kpc">0.22</span>
+              </div>
+              <input id="skirt-zd" type="range" min="0.08" max="1.0" step="0.02" value="0.22" data-input="dust_scale_height_kpc" />
+            </div>
+            <div class="skirt-field">
+              <div class="skirt-label-row">
+                <label for="skirt-beta">FIR Emissivity β</label>
+                <span class="skirt-val" data-readout="dust_beta">1.80</span>
+              </div>
+              <input id="skirt-beta" type="range" min="1.2" max="2.3" step="0.05" value="1.80" data-input="dust_beta" />
+            </div>
+            <div class="skirt-field">
+              <div class="skirt-label-row"><label for="skirt-alma">ALMA Sub-mm Band</label></div>
+              <select id="skirt-alma" class="skirt-select" data-input="alma_band_um">
+                <option value="870">870 μm (ALMA Band 7)</option>
+                <option value="1300">1300 μm (ALMA Band 6)</option>
+                <option value="450">450 μm (ALMA Band 9)</option>
+              </select>
+            </div>
+            <div class="skirt-field">
+              <div class="skirt-label-row"><label for="skirt-nphot">MC Photon Packets</label></div>
+              <select id="skirt-nphot" class="skirt-select" data-input="num_photons">
+                <option value="200000">2 × 10⁵ (Fast)</option>
+                <option value="1000000" selected>1 × 10⁶ (Standard)</option>
+                <option value="5000000">5 × 10⁶ (Publication)</option>
+              </select>
+            </div>
+          </aside>
+          <section class="skirt-main">
+            <div class="skirt-kpi-strip" data-role="kpi-strip"></div>
+            <div class="skirt-tabs" role="tablist" aria-label="SKIRT Studio Views">
+              <button type="button" class="skirt-tab" role="tab" data-tab="maps" aria-selected="true">2D Mock Maps</button>
+              <button type="button" class="skirt-tab" role="tab" data-tab="sed" aria-selected="false">UV-to-mm SED &amp; Inclination</button>
+              <button type="button" class="skirt-tab" role="tab" data-tab="export" aria-selected="false">SKIRT .ski &amp; RADMC-3D Export</button>
+            </div>
+            <div class="skirt-pane active" data-pane="maps">
+              <div class="skirt-map-grid">
+                <div class="skirt-plot-box">
+                  <div class="skirt-plot-head">
+                    <span>Optical Continuum (0.55 μm)</span>
+                    <span class="skirt-val" data-role="opt-peak">--</span>
+                  </div>
+                  <canvas class="skirt-canvas" data-canvas="optical"></canvas>
+                </div>
+                <div class="skirt-plot-box">
+                  <div class="skirt-plot-head">
+                    <span data-role="alma-title">ALMA Sub-mm Dust (870 μm)</span>
+                    <span class="skirt-val" data-role="alma-peak">--</span>
+                  </div>
+                  <canvas class="skirt-canvas" data-canvas="alma"></canvas>
+                </div>
+                <div class="skirt-plot-box">
+                  <div class="skirt-plot-head">
+                    <span>Optical Depth τ<sub>V</sub>(x, y)</span>
+                    <span class="skirt-val" data-role="tau-peak">--</span>
+                  </div>
+                  <canvas class="skirt-canvas" data-canvas="tau"></canvas>
+                </div>
+              </div>
+              <div class="skirt-hover-bar" data-role="hover-readout">Hover any 2D map to inspect spatial coordinates, surface brightness, and optical depth τ<sub>V</sub>.</div>
+            </div>
+            <div class="skirt-pane" data-pane="sed">
+              <div class="skirt-sed-grid">
+                <div class="skirt-plot-box">
+                  <div class="skirt-plot-head">
+                    <span>Emergent SED (0.1 to 1000 μm)</span>
+                    <span class="skirt-val">λL<sub>λ</sub> (L<sub>⊙</sub>)</span>
+                  </div>
+                  <canvas class="skirt-sed-canvas" data-canvas="sed"></canvas>
+                </div>
+                <div class="skirt-plot-box">
+                  <div class="skirt-plot-head">
+                    <span>Inclination Attenuation A<sub>V</sub>(i)</span>
+                    <span class="skirt-val">mag vs deg</span>
+                  </div>
+                  <canvas class="skirt-sed-canvas" data-canvas="inc"></canvas>
+                </div>
+              </div>
+            </div>
+            <div class="skirt-pane" data-pane="export">
+              <div class="skirt-hover-bar" data-role="engine-status">Dual-Engine: Native Rust 3D RT preview active | Checking local SKIRT 9 / RADMC-3D binaries...</div>
+              <div class="skirt-code-bar">
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  <button type="button" class="skirt-btn" data-export-tab="ski" aria-pressed="true">halosight.ski (XML)</button>
+                  <button type="button" class="skirt-btn" data-export-tab="radmc3d_inp" aria-pressed="false">radmc3d.inp</button>
+                  <button type="button" class="skirt-btn" data-export-tab="run_py" aria-pressed="false">run_radmc3d.py</button>
+                  <button type="button" class="skirt-btn" data-export-tab="bibtex" aria-pressed="false">BibTeX</button>
+                </div>
+                <div style="display:flex;gap:6px;">
+                  <button type="button" class="skirt-btn" data-action="copy-code">Copy</button>
+                  <button type="button" class="skirt-btn" data-action="download-code">Download</button>
+                </div>
+              </div>
+              <pre class="skirt-code-pre" data-role="code-pre"></pre>
+            </div>
+          </section>
+        </div>
+      </div>
+    `;
+
+    this.kpiStripEl = this.el.querySelector('[data-role="kpi-strip"]') as HTMLElement;
+    this.hoverReadoutEl = this.el.querySelector('[data-role="hover-readout"]') as HTMLElement;
+    this.statusEl = this.el.querySelector('[data-role="status"]') as HTMLElement;
+    this.engineStatusEl = this.el.querySelector('[data-role="engine-status"]') as HTMLElement;
+    this.codePreEl = this.el.querySelector('[data-role="code-pre"]') as HTMLElement;
+    this.optCanvas = this.el.querySelector('[data-canvas="optical"]') as HTMLCanvasElement;
+    this.almaCanvas = this.el.querySelector('[data-canvas="alma"]') as HTMLCanvasElement;
+    this.tauCanvas = this.el.querySelector('[data-canvas="tau"]') as HTMLCanvasElement;
+    this.sedCanvas = this.el.querySelector('[data-canvas="sed"]') as HTMLCanvasElement;
+    this.incCanvas = this.el.querySelector('[data-canvas="inc"]') as HTMLCanvasElement;
+  }
+
+  private bindEvents(): void {
+    this.el.addEventListener('click', (ev) => {
+      if (ev.target === this.el) {
+        this.close();
+        return;
+      }
+      const target = (ev.target as HTMLElement | null)?.closest<HTMLElement>(
+        '[data-action], [data-tab], [data-inc], [data-export-tab]',
+      );
+      if (!target) return;
+
+      const action = target.dataset.action;
+      if (action === 'close') {
+        this.close();
+      } else if (action === 'download-ski' && this.data) {
+        downloadTextFile('halosight.ski', this.data.skirt_ski_xml, 'application/xml;charset=utf-8');
+        this.opts.onNotify?.('Exported halosight.ski', 'SKIRT 9 XML parameter file');
+      } else if (action === 'download-radmc3d' && this.data) {
+        downloadTextFile('radmc3d.inp', this.data.radmc3d_inp);
+        this.opts.onNotify?.('Exported radmc3d.inp', 'RADMC-3D parameter file');
+      } else if (action === 'copy-code') {
+        const text = this.activeExportText();
+        void navigator.clipboard?.writeText(text);
+        this.opts.onNotify?.('Copied to clipboard', this.activeExportFilename());
+      } else if (action === 'download-code') {
+        downloadTextFile(this.activeExportFilename(), this.activeExportText());
+        this.opts.onNotify?.(`Downloaded ${this.activeExportFilename()}`);
+      }
+
+      if (target.dataset.tab) {
+        this.activeTab = target.dataset.tab as SkirtTabId;
+        this.syncTabs();
+        requestAnimationFrame(() => this.redrawAll());
+      }
+      if (target.dataset.inc !== undefined) {
+        this.inclinationDeg = Number(target.dataset.inc);
+        const slider = this.el.querySelector<HTMLInputElement>('[data-input="inclination_deg"]');
+        if (slider) slider.value = String(this.inclinationDeg);
+        this.syncReadouts();
+        this.scheduleRun();
+      }
+      if (target.dataset.exportTab) {
+        this.exportSubTab = target.dataset.exportTab as SkirtExportSubTab;
+        this.renderCodePreview();
+      }
+    });
+
+    const onInput = (ev: Event): void => {
+      const el = ev.target as HTMLInputElement | HTMLSelectElement | null;
+      const key = el?.dataset.input;
+      if (!el || !key) return;
+
+      if (key === 'preset') {
+        this.applyPreset(el.value);
+        return;
+      }
+      if (key === 'inclination_deg') this.inclinationDeg = Number(el.value);
+      else if (key === 'dust_mix') this.dustMix = el.value;
+      else if (key === 'log10_mstar') this.log10Mstar = Number(el.value);
+      else if (key === 'sfr') this.sfr = Number(el.value);
+      else if (key === 'dtm') this.dustToMetal = Number(el.value);
+      else if (key === 'scale_radius_kpc') this.scaleRadiusKpc = Number(el.value);
+      else if (key === 'dust_scale_height_kpc') this.dustScaleHeightKpc = Number(el.value);
+      else if (key === 'dust_beta') this.dustBeta = Number(el.value);
+      else if (key === 'alma_band_um') this.almaBandUm = Number(el.value);
+      else if (key === 'num_photons') this.numPhotons = Number(el.value);
+
+      this.syncReadouts();
+      this.scheduleRun();
+    };
+    this.el.addEventListener('input', onInput);
+    this.el.addEventListener('change', onInput);
+
+    for (const canvas of [this.optCanvas, this.almaCanvas, this.tauCanvas]) {
+      canvas.addEventListener('mousemove', (ev) => this.handleMapHover(canvas, ev));
+    }
+  }
+
+  private applyPreset(presetId: string): void {
+    this.preset = presetId;
+    const found = this.data?.presets.find((p) => p.id === presetId);
+    if (found) {
+      this.inclinationDeg = found.inclination_deg;
+      this.log10Mstar = found.log10_mstar_msun;
+      this.sfr = found.sfr_msun_yr;
+      this.dustToMetal = found.dust_to_metal_ratio;
+      this.scaleRadiusKpc = found.scale_radius_kpc;
+      this.dustScaleHeightKpc = found.dust_scale_height_kpc;
+      this.dustMix = found.dust_mix;
+      this.dustBeta = found.dust_beta;
+      this.redshift = found.redshift;
+      this.almaBandUm = found.alma_band_um;
+      this.syncControlsFromState();
+    }
+    this.syncReadouts();
+    void this.runModel();
+  }
+
+  private syncControlsFromState(): void {
+    const setVal = (key: string, val: string | number): void => {
+      const el = this.el.querySelector<HTMLInputElement | HTMLSelectElement>(`[data-input="${key}"]`);
+      if (el) el.value = String(val);
+    };
+    setVal('inclination_deg', this.inclinationDeg);
+    setVal('dust_mix', this.dustMix);
+    setVal('log10_mstar', this.log10Mstar);
+    setVal('sfr', this.sfr);
+    setVal('dtm', this.dustToMetal);
+    setVal('scale_radius_kpc', this.scaleRadiusKpc);
+    setVal('dust_scale_height_kpc', this.dustScaleHeightKpc);
+    setVal('dust_beta', this.dustBeta);
+    setVal('alma_band_um', this.almaBandUm);
+  }
+
+  private syncReadouts(): void {
+    const setText = (key: string, text: string): void => {
+      const el = this.el.querySelector<HTMLElement>(`[data-readout="${key}"]`);
+      if (el) el.textContent = text;
+    };
+    setText('inclination_deg', `${Math.round(this.inclinationDeg)}°`);
+    setText('log10_mstar', this.log10Mstar.toFixed(2));
+    setText('sfr', this.sfr.toFixed(1));
+    setText('dtm', this.dustToMetal.toFixed(2));
+    setText('scale_radius_kpc', this.scaleRadiusKpc.toFixed(1));
+    setText('dust_scale_height_kpc', this.dustScaleHeightKpc.toFixed(2));
+    setText('dust_beta', this.dustBeta.toFixed(2));
+  }
+
+  private syncTabs(): void {
+    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+      btn.setAttribute('aria-selected', String(btn.dataset.tab === this.activeTab));
+    });
+    this.el.querySelectorAll<HTMLElement>('[data-pane]').forEach((pane) => {
+      pane.classList.toggle('active', pane.dataset.pane === this.activeTab);
+    });
+  }
+
+  private scheduleRun(): void {
+    if (this.fetchTimer !== null) window.clearTimeout(this.fetchTimer);
+    this.fetchTimer = window.setTimeout(() => {
+      this.fetchTimer = null;
+      void this.runModel();
+    }, 110);
+  }
+
+  private async runModel(): Promise<void> {
+    const seq = ++this.reqSeq;
+    this.statusEl.textContent = 'Running...';
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/skirt/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          preset: this.preset,
+          inclination_deg: this.inclinationDeg,
+          log10_mstar_msun: this.log10Mstar,
+          sfr_msun_yr: this.sfr,
+          dust_to_metal_ratio: this.dustToMetal,
+          scale_radius_kpc: this.scaleRadiusKpc,
+          dust_scale_height_kpc: this.dustScaleHeightKpc,
+          dust_mix: this.dustMix,
+          dust_beta: this.dustBeta,
+          redshift: this.redshift,
+          alma_band_um: this.almaBandUm,
+          map_size: 48,
+          num_photons: this.numPhotons,
+        }),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const json = (await resp.json()) as SkirtToolkitResponse;
+      if (seq !== this.reqSeq) return;
+      this.data = json;
+      this.statusEl.textContent = json.dust_mix_label;
+      this.renderKpis();
+      this.renderCodePreview();
+      requestAnimationFrame(() => this.redrawAll());
+    } catch (err) {
+      if (seq !== this.reqSeq) return;
+      this.statusEl.textContent = 'Error';
+      this.opts.onNotify?.('SKIRT preview failed', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private renderKpis(): void {
+    if (!this.data) return;
+    const d = this.data;
+    this.kpiStripEl.innerHTML = `
+      <div class="skirt-kpi">
+        <div class="skirt-kpi-label">τ<sub>V</sub>(i)</div>
+        <div class="skirt-kpi-val">${escapeHtml(fmtNum(d.tau_v_inclined, 2))}</div>
+      </div>
+      <div class="skirt-kpi">
+        <div class="skirt-kpi-label">A<sub>V</sub>(i) (0°→90°)</div>
+        <div class="skirt-kpi-val">${escapeHtml(fmtNum(d.a_v_mag, 2))} mag</div>
+      </div>
+      <div class="skirt-kpi">
+        <div class="skirt-kpi-label">T<sub>dust</sub></div>
+        <div class="skirt-kpi-val">${escapeHtml(fmtNum(d.t_dust_k, 1))} K</div>
+      </div>
+      <div class="skirt-kpi">
+        <div class="skirt-kpi-label">Absorbed f<sub>abs</sub></div>
+        <div class="skirt-kpi-val">${escapeHtml(fmtNum(d.f_absorbed * 100, 1))}%</div>
+      </div>
+      <div class="skirt-kpi">
+        <div class="skirt-kpi-label">F<sub>ALMA</sub> (${Math.round(d.alma_band_um)} μm)</div>
+        <div class="skirt-kpi-val">${escapeHtml(fmtNum(d.alma_flux_mjy, 2))} mJy</div>
+      </div>
+      <div class="skirt-kpi">
+        <div class="skirt-kpi-label">L<sub>IR</sub> / L<sub>abs</sub></div>
+        <div class="skirt-kpi-val">${escapeHtml(fmtNum(d.energy_balance_ratio, 3))}</div>
+      </div>
+    `;
+    const optPeak = this.el.querySelector<HTMLElement>('[data-role="opt-peak"]');
+    const almaPeak = this.el.querySelector<HTMLElement>('[data-role="alma-peak"]');
+    const tauPeak = this.el.querySelector<HTMLElement>('[data-role="tau-peak"]');
+    const almaTitle = this.el.querySelector<HTMLElement>('[data-role="alma-title"]');
+    if (optPeak) optPeak.textContent = `${fmtNum(d.optical_map_peak_mjy_sr, 2)} MJy/sr`;
+    if (almaPeak) almaPeak.textContent = `${fmtNum(d.alma_map_peak_mjy_sr, 2)} MJy/sr`;
+    if (tauPeak) tauPeak.textContent = `max ${fmtNum(d.tau_v_map_peak, 2)}`;
+    if (almaTitle) almaTitle.textContent = `ALMA Sub-mm Dust (${Math.round(d.alma_band_um)} μm)`;
+  }
+
+  private activeExportText(): string {
+    if (!this.data) return '';
+    if (this.exportSubTab === 'ski') return this.data.skirt_ski_xml;
+    if (this.exportSubTab === 'radmc3d_inp') return this.data.radmc3d_inp;
+    if (this.exportSubTab === 'run_py') return this.data.run_radmc3d_py;
+    return this.data.bibtex;
+  }
+
+  private activeExportFilename(): string {
+    if (this.exportSubTab === 'ski') return 'halosight.ski';
+    if (this.exportSubTab === 'radmc3d_inp') return 'radmc3d.inp';
+    if (this.exportSubTab === 'run_py') return 'run_radmc3d.py';
+    return 'skirt_radmc3d.bib';
+  }
+
+  private renderCodePreview(): void {
+    this.codePreEl.textContent = this.activeExportText();
+    this.el.querySelectorAll<HTMLButtonElement>('[data-export-tab]').forEach((btn) => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.exportTab === this.exportSubTab));
+    });
+    const eng = this.data?.engine_status;
+    if (eng) {
+      const skirtTag = eng.skirt_cli_detected ? 'SKIRT 9 CLI detected' : 'SKIRT 9 CLI not on PATH (export ready)';
+      const radmcTag = eng.radmc3d_cli_detected ? 'RADMC-3D CLI detected' : 'RADMC-3D CLI not on PATH (export ready)';
+      this.engineStatusEl.textContent =
+        `Dual-Engine: Native Rust RT active | ${skirtTag} | ${radmcTag}`;
+    }
+  }
+
+  private redrawAll(): void {
+    if (!this.data || !this.openFlag) return;
+    if (this.activeTab === 'maps') {
+      this.draw2dMap(this.optCanvas, this.data.optical_map, this.data.map_size, OPTICAL_STOPS, true);
+      this.draw2dMap(this.almaCanvas, this.data.alma_map, this.data.map_size, ALMA_STOPS, true);
+      this.draw2dMap(this.tauCanvas, this.data.tau_v_map, this.data.map_size, TAU_STOPS, false);
+    } else if (this.activeTab === 'sed') {
+      this.drawSedPlot();
+      this.drawInclinationPlot();
+    }
+  }
+
+  private draw2dMap(
+    canvas: HTMLCanvasElement,
+    grid: number[],
+    n: number,
+    stops: readonly RgbStop[],
+    asinhStretch: boolean,
+  ): void {
+    const setup = setupHiDpiCanvas(canvas);
+    if (!setup || n <= 0 || grid.length !== n * n) return;
+    const { ctx, w, h } = setup;
+    const theme = getPlotTheme();
+    ctx.fillStyle = theme.bg;
+    ctx.fillRect(0, 0, w, h);
+
+    let vmax = 0;
+    for (let i = 0; i < grid.length; i++) {
+      if (grid[i] > vmax) vmax = grid[i];
+    }
+    if (vmax <= 0) vmax = 1;
+
+    const pad = 10;
+    const side = Math.min(w - 2 * pad, h - 2 * pad);
+    const ox = Math.floor((w - side) / 2);
+    const oy = Math.floor((h - side) / 2);
+
+    const off = document.createElement('canvas');
+    off.width = n;
+    off.height = n;
+    const octx = off.getContext('2d');
+    if (!octx) return;
+    const img = octx.createImageData(n, n);
+    for (let py = 0; py < n; py++) {
+      for (let px = 0; px < n; px++) {
+        const val = Math.max(0, grid[(n - 1 - py) * n + px]);
+        const frac = asinhStretch
+          ? Math.asinh((val / vmax) * 18.0) / Math.asinh(18.0)
+          : Math.min(1, val / vmax);
+        const [r, g, b] = sampleRgb(stops, frac);
+        const idx = (py * n + px) * 4;
+        img.data[idx] = r;
+        img.data[idx + 1] = g;
+        img.data[idx + 2] = b;
+        img.data[idx + 3] = 255;
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(off, ox, oy, side, side);
+
+    ctx.strokeStyle = theme.border;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(ox, oy, side, side);
+
+    // FOV scale bar.
+    if (this.data) {
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+      ctx.fillRect(ox + 6, oy + side - 22, 86, 16);
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = '10.5px monospace';
+      ctx.fillText(`FOV ${this.data.fov_kpc.toFixed(1)} kpc`, ox + 10, oy + side - 10);
+    }
+  }
+
+  private handleMapHover(canvas: HTMLCanvasElement, ev: MouseEvent): void {
+    if (!this.data) return;
+    const rect = canvas.getBoundingClientRect();
+    const w = rect.width;
+    const h = rect.height;
+    const pad = 10;
+    const side = Math.min(w - 2 * pad, h - 2 * pad);
+    const ox = (w - side) / 2;
+    const oy = (h - side) / 2;
+    const fx = (ev.clientX - rect.left - ox) / side;
+    const fy = (ev.clientY - rect.top - oy) / side;
+    if (fx < 0 || fx > 1 || fy < 0 || fy > 1) return;
+
+    const n = this.data.map_size;
+    const ix = Math.min(n - 1, Math.max(0, Math.floor(fx * n)));
+    const iy = Math.min(n - 1, Math.max(0, Math.floor((1 - fy) * n)));
+    const idx = iy * n + ix;
+    const xKpc = ((ix + 0.5) / n - 0.5) * this.data.fov_kpc;
+    const yKpc = ((iy + 0.5) / n - 0.5) * this.data.fov_kpc;
+    const optVal = this.data.optical_map[idx] ?? 0;
+    const almaVal = this.data.alma_map[idx] ?? 0;
+    const tauVal = this.data.tau_v_map[idx] ?? 0;
+    this.hoverReadoutEl.textContent =
+      `x = ${xKpc.toFixed(2)} kpc, y = ${yKpc.toFixed(2)} kpc | Optical: ${fmtNum(optVal, 2)} MJy/sr | ALMA: ${fmtNum(almaVal, 2)} MJy/sr | τ(V): ${fmtNum(tauVal, 2)}`;
+  }
+
+  private drawSedPlot(): void {
+    if (!this.data) return;
+    const setup = setupHiDpiCanvas(this.sedCanvas);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
+    const theme = getPlotTheme();
+    const sed = this.data.sed;
+    if (sed.length === 0) return;
+
+    ctx.fillStyle = theme.panelBg;
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 52;
+    const padR = 16;
+    const padT = 18;
+    const padB = 34;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
+
+    const xMin = Math.log10(0.1);
+    const xMax = Math.log10(1000.0);
+
+    let peakL = 1;
+    for (const p of sed) {
+      peakL = Math.max(peakL, p.intrinsic_stellar_lsun, p.total_lsun, p.dust_emission_lsun);
+    }
+    const yMax = Math.ceil(Math.log10(peakL) + 0.3);
+    const yMin = yMax - 4.5;
+
+    const toX = (lam: number): number => padL + ((Math.log10(lam) - xMin) / (xMax - xMin)) * pw;
+    const toY = (val: number): number => {
+      const lv = Math.log10(Math.max(val, 10 ** (yMin - 1)));
+      return padT + (1 - (lv - yMin) / (yMax - yMin)) * ph;
+    };
+
+    // Gridlines.
+    ctx.strokeStyle = theme.grid;
+    ctx.lineWidth = 1;
+    ctx.font = '10.5px monospace';
+    ctx.fillStyle = theme.textSec;
+    for (const lamTick of [0.1, 1, 10, 100, 1000]) {
+      const x = toX(lamTick);
+      ctx.beginPath();
+      ctx.moveTo(x, padT);
+      ctx.lineTo(x, padT + ph);
+      ctx.stroke();
+      ctx.fillText(`${lamTick} μm`, x - 14, padT + ph + 14);
+    }
+    for (let ly = Math.ceil(yMin); ly <= Math.floor(yMax); ly++) {
+      const y = padT + (1 - (ly - yMin) / (yMax - yMin)) * ph;
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(padL + pw, y);
+      ctx.stroke();
+      ctx.fillText(`10^${ly}`, 6, y + 3);
+    }
+
+    const drawCurve = (
+      accessor: (p: SkirtSedPoint) => number,
+      color: string,
+      width: number,
+      dash: number[] = [],
+    ): void => {
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.setLineDash(dash);
+      ctx.beginPath();
+      let started = false;
+      for (const p of sed) {
+        const v = accessor(p);
+        if (v <= 10 ** (yMin - 0.5)) {
+          started = false;
+          continue;
+        }
+        const x = toX(p.wavelength_um);
+        const y = Math.min(padT + ph, Math.max(padT, toY(v)));
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    drawCurve((p) => p.intrinsic_stellar_lsun, theme.textSec, 1.4, [4, 4]);
+    drawCurve((p) => p.attenuated_stellar_lsun, theme.cyan, 1.8);
+    drawCurve((p) => p.scattered_light_lsun, theme.violet, 1.5, [2, 3]);
+    drawCurve((p) => p.dust_emission_lsun, theme.orange, 1.8);
+    drawCurve((p) => p.total_lsun, theme.gold, 2.3);
+
+    ctx.strokeStyle = theme.border;
+    ctx.strokeRect(padL, padT, pw, ph);
+
+    // Compact legend.
+    const legend: Array<[string, string]> = [
+      ['Total', theme.gold],
+      ['Intrinsic', theme.textSec],
+      ['Attenuated', theme.cyan],
+      ['Scattered', theme.violet],
+      ['Dust + PAH', theme.orange],
+    ];
+    let lx = padL + 8;
+    const ly = padT + 12;
+    ctx.font = '10px sans-serif';
+    for (const [label, color] of legend) {
+      ctx.fillStyle = color;
+      ctx.fillRect(lx, ly - 6, 10, 3);
+      ctx.fillStyle = theme.text;
+      ctx.fillText(label, lx + 13, ly - 1);
+      lx += ctx.measureText(label).width + 24;
+    }
+  }
+
+  private drawInclinationPlot(): void {
+    if (!this.data) return;
+    const setup = setupHiDpiCanvas(this.incCanvas);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
+    const theme = getPlotTheme();
+    const curve = this.data.inclination_curve;
+    if (curve.length === 0) return;
+
+    ctx.fillStyle = theme.panelBg;
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 42;
+    const padR = 14;
+    const padT = 18;
+    const padB = 34;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
+
+    let maxA = 1.0;
+    for (const pt of curve) {
+      maxA = Math.max(maxA, pt.a_fuv_mag, pt.a_v_mag);
+    }
+    maxA = Math.ceil(maxA * 1.15);
+
+    const toX = (deg: number): number => padL + (deg / 90.0) * pw;
+    const toY = (mag: number): number => padT + (1 - mag / maxA) * ph;
+
+    ctx.strokeStyle = theme.grid;
+    ctx.lineWidth = 1;
+    ctx.font = '10.5px monospace';
+    ctx.fillStyle = theme.textSec;
+    for (const deg of [0, 30, 60, 90]) {
+      const x = toX(deg);
+      ctx.beginPath();
+      ctx.moveTo(x, padT);
+      ctx.lineTo(x, padT + ph);
+      ctx.stroke();
+      ctx.fillText(`${deg}°`, x - 8, padT + ph + 14);
+    }
+    const ySteps = 4;
+    for (let i = 0; i <= ySteps; i++) {
+      const val = (maxA * i) / ySteps;
+      const y = toY(val);
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(padL + pw, y);
+      ctx.stroke();
+      ctx.fillText(val.toFixed(1), 6, y + 3);
+    }
+
+    const drawSeries = (getter: (p: SkirtInclinationPoint) => number, color: string): void => {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      curve.forEach((pt, idx) => {
+        const x = toX(pt.inclination_deg);
+        const y = toY(getter(pt));
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    };
+
+    drawSeries((p) => p.a_fuv_mag, theme.rose);
+    drawSeries((p) => p.a_v_mag, theme.cyan);
+
+    // Current inclination marker.
+    const cx = toX(this.data.inclination_deg);
+    const cy = toY(this.data.a_v_mag);
+    ctx.strokeStyle = theme.gold;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(cx, padT);
+    ctx.lineTo(cx, padT + ph);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = theme.gold;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = theme.border;
+    ctx.strokeRect(padL, padT, pw, ph);
+
+    ctx.font = '10px sans-serif';
+    ctx.fillStyle = theme.rose;
+    ctx.fillRect(padL + 8, padT + 8, 10, 3);
+    ctx.fillStyle = theme.text;
+    ctx.fillText('FUV (0.15 μm)', padL + 22, padT + 13);
+    ctx.fillStyle = theme.cyan;
+    ctx.fillRect(padL + 106, padT + 8, 10, 3);
+    ctx.fillStyle = theme.text;
+    ctx.fillText('V-band (0.55 μm)', padL + 120, padT + 13);
+  }
+}

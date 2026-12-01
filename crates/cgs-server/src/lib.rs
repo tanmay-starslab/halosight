@@ -1027,6 +1027,12 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/terminal/exec",
             post(terminal_api::terminal_exec_handler),
         )
+        // SKIRT / RADMC-3D 3D Dust Radiative Transfer Studio
+        .route("/api/toolkits/skirt/run", post(skirt_toolkit_run_handler))
+        .route(
+            "/api/toolkits/skirt/engines",
+            get(skirt_toolkit_engines_handler),
+        )
         // Hugging Face Disk-Cached Proxy, Hosted Sightlines, Portals & WebSockets
         .route("/api/hf-cache", get(routes_hosted::hf_cache_query_handler))
         .route("/api/hf/{*path}", get(routes_hosted::hf_proxy_handler))
@@ -1170,3 +1176,24 @@ pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Erro
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;
+
+/// `POST /api/toolkits/skirt/run` — Run SKIRT / RADMC-3D 3D Dust Radiative Transfer preview
+/// and generate `halosight.ski`, `radmc3d.inp`, `run_radmc3d.py`, and BibTeX exports.
+async fn skirt_toolkit_run_handler(
+    axum::Json(req): axum::Json<cgs_core::skirt_toolkit::SkirtToolkitRequest>,
+) -> axum::Json<cgs_core::skirt_toolkit::SkirtToolkitResponse> {
+    let resp = tokio::task::spawn_blocking(move || cgs_core::skirt_toolkit::run_skirt_toolkit(&req))
+        .await
+        .expect("skirt toolkit worker panicked");
+    axum::Json(resp)
+}
+
+/// `GET /api/toolkits/skirt/engines` — Report Dual-Engine availability for native Rust preview
+/// and optional local `skirt` / `radmc3d` binaries on `PATH`.
+async fn skirt_toolkit_engines_handler(
+) -> axum::Json<cgs_core::skirt_toolkit::SkirtExternalEngineStatus> {
+    let status = tokio::task::spawn_blocking(cgs_core::skirt_toolkit::detect_local_rt_engines)
+        .await
+        .expect("skirt engine probe panicked");
+    axum::Json(status)
+}
