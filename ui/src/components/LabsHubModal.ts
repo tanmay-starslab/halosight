@@ -57,6 +57,7 @@ export type LabHubActionKey =
   | 'onOpenPdrAstrochem'
   | 'onOpenGalacticDynamics'
   | 'onOpenMockSps'
+  | 'onOpenCigaleToolkit'
   | 'onOpenTimeSeries'
   | 'onOpenScaleLadder'
   | 'onOpenMergerHistory'
@@ -331,6 +332,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'jwst-prism',
     keywords: ['sps', 'sed', 'stellar population', 'dust', 'attenuation'],
+  },
+  {
+    id: 'cigale-toolkit',
+    actionKey: 'onOpenCigaleToolkit',
+    title: 'CIGALE UV-to-Radio SED',
+    description: 'Energy-balance stellar, dust, AGN torus, and radio SEDs with pcigale.ini export.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['cigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio', 'pcigale'],
   },
   {
     id: 'time-series',

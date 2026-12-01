@@ -948,6 +948,7 @@ function bootstrap(): void {
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
   let openMockSps = (): void => {};
+  let openCigaleToolkit = (): void => {};
   let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
@@ -1393,6 +1394,12 @@ function bootstrap(): void {
     'mockSps',
     () => import('./components/MockSpsModal'),
     (m) => new m.MockSpsModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const cigaleToolkitModal = createLazyModal(
+    'cigaleToolkit',
+    () => import('./components/CigaleToolkitModal'),
+    (m) => new m.CigaleToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const substructureLabModal = createLazyModal(
@@ -3465,6 +3472,10 @@ function bootstrap(): void {
     void mockSpsModal.open();
   };
 
+  openCigaleToolkit = () => {
+    void cigaleToolkitModal.open();
+  };
+
   openProtoDisk = () => {
     void protoDiskModal.open();
   };
@@ -4430,6 +4441,7 @@ function bootstrap(): void {
     onOpenPdrAstrochem: () => openPdrAstrochem(),
     onOpenGalacticDynamics: () => openGalacticDynamics(),
     onOpenMockSps: () => openMockSps(),
+    onOpenCigaleToolkit: () => openCigaleToolkit(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenScaleLadder: () => openScaleLadder(),
     onOpenMergerHistory: () => openMergerHistory(),

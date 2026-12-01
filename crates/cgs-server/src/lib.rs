@@ -1034,7 +1034,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/hosted/spectrum", get(routes_hosted::hosted_spectrum_handler))
         .route("/portals/{*path}", get(routes_hosted::portals_asset_handler))
         .route("/ws/telemetry", get(routes_system::ws_telemetry_handler))
-        .route("/ws/live", get(live_rpc::ws_live_handler));
+        .route("/ws/live", get(live_rpc::ws_live_handler))
+        // CIGALE UV-to-Radio Energy-Balance SED Studio (Dual-Engine)
+        .route("/api/toolkits/cigale/run", post(cigale_toolkit_run_handler))
+        .route("/api/toolkits/cigale/status", get(cigale_toolkit_status_handler));
 
     let guard_state = (state.clone(), Arc::clone(&extra_origins_arc));
     let api = routes_labs::mount_science_lab_routes(core_routes)
@@ -1165,6 +1168,242 @@ pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Erro
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
+}
+
+#[derive(Debug, serde::Deserialize, Default)]
+pub struct CigaleToolkitApiRequest {
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub redshift: Option<f64>,
+    #[serde(default)]
+    pub log10_mstar_msun: Option<f64>,
+    #[serde(default)]
+    pub sfr_msun_yr: Option<f64>,
+    #[serde(default)]
+    pub age_gyr: Option<f64>,
+    #[serde(default)]
+    pub tau_main_gyr: Option<f64>,
+    #[serde(default)]
+    pub metallicity: Option<f64>,
+    #[serde(default)]
+    pub av_mag: Option<f64>,
+    #[serde(default)]
+    pub uv_bump_amplitude: Option<f64>,
+    #[serde(default)]
+    pub powerlaw_slope: Option<f64>,
+    #[serde(default)]
+    pub dust_model: Option<String>,
+    #[serde(default)]
+    pub q_pah: Option<f64>,
+    #[serde(default)]
+    pub u_min: Option<f64>,
+    #[serde(default)]
+    pub gamma_dust: Option<f64>,
+    #[serde(default)]
+    pub alpha_dale: Option<f64>,
+    #[serde(default)]
+    pub agn_model: Option<String>,
+    #[serde(default)]
+    pub frac_agn: Option<f64>,
+    #[serde(default)]
+    pub viewing_angle_deg: Option<f64>,
+    #[serde(default)]
+    pub tau_97: Option<f64>,
+    #[serde(default)]
+    pub q_ir: Option<f64>,
+    #[serde(default)]
+    pub alpha_sync: Option<f64>,
+    #[serde(default)]
+    pub r_agn_radio: Option<f64>,
+    #[serde(default)]
+    pub num_points: Option<usize>,
+}
+
+/// `POST /api/toolkits/cigale/run` — Run the CIGALE UV-to-Radio Energy-Balance SED engine.
+pub async fn cigale_toolkit_run_handler(
+    axum::Json(payload): axum::Json<CigaleToolkitApiRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use cgs_core::cigale_toolkit::{
+        run_cigale_sed, CigaleAgnModel, CigaleDustModel, CigalePreset,
+    };
+
+    let preset = match payload.preset.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match CigalePreset::from_name(raw) {
+            Some(p) => p,
+            None => {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({
+                        "error": format!("Unsupported CIGALE preset '{raw}'")
+                    })),
+                )
+                    .into_response();
+            }
+        },
+        _ => CigalePreset::StarFormingSpiral,
+    };
+
+    let mut req = preset.default_request();
+    if let Some(raw) = payload.dust_model.as_deref().filter(|s| !s.trim().is_empty()) {
+        match CigaleDustModel::from_name(raw) {
+            Some(m) => req.dust_model = m,
+            None => {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({
+                        "error": format!("Unsupported CIGALE dust_model '{raw}'")
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    if let Some(raw) = payload.agn_model.as_deref().filter(|s| !s.trim().is_empty()) {
+        match CigaleAgnModel::from_name(raw) {
+            Some(m) => req.agn_model = m,
+            None => {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({
+                        "error": format!("Unsupported CIGALE agn_model '{raw}'")
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if let Some(v) = payload.redshift.filter(|v| v.is_finite()) {
+        req.redshift = v;
+    }
+    if let Some(v) = payload.log10_mstar_msun.filter(|v| v.is_finite()) {
+        req.log10_mstar_msun = v;
+    }
+    if let Some(v) = payload.sfr_msun_yr.filter(|v| v.is_finite()) {
+        req.sfr_msun_yr = v;
+    }
+    if let Some(v) = payload.age_gyr.filter(|v| v.is_finite()) {
+        req.age_gyr = v;
+    }
+    if let Some(v) = payload.tau_main_gyr.filter(|v| v.is_finite()) {
+        req.tau_main_gyr = v;
+    }
+    if let Some(v) = payload.metallicity.filter(|v| v.is_finite()) {
+        req.metallicity = v;
+    }
+    if let Some(v) = payload.av_mag.filter(|v| v.is_finite()) {
+        req.av_mag = v;
+    }
+    if let Some(v) = payload.uv_bump_amplitude.filter(|v| v.is_finite()) {
+        req.uv_bump_amplitude = v;
+    }
+    if let Some(v) = payload.powerlaw_slope.filter(|v| v.is_finite()) {
+        req.powerlaw_slope = v;
+    }
+    if let Some(v) = payload.q_pah.filter(|v| v.is_finite()) {
+        req.q_pah = v;
+    }
+    if let Some(v) = payload.u_min.filter(|v| v.is_finite()) {
+        req.u_min = v;
+    }
+    if let Some(v) = payload.gamma_dust.filter(|v| v.is_finite()) {
+        req.gamma_dust = v;
+    }
+    if let Some(v) = payload.alpha_dale.filter(|v| v.is_finite()) {
+        req.alpha_dale = v;
+    }
+    if let Some(v) = payload.frac_agn.filter(|v| v.is_finite()) {
+        req.frac_agn = v;
+    }
+    if let Some(v) = payload.viewing_angle_deg.filter(|v| v.is_finite()) {
+        req.viewing_angle_deg = v;
+    }
+    if let Some(v) = payload.tau_97.filter(|v| v.is_finite()) {
+        req.tau_97 = v;
+    }
+    if let Some(v) = payload.q_ir.filter(|v| v.is_finite()) {
+        req.q_ir = v;
+    }
+    if let Some(v) = payload.alpha_sync.filter(|v| v.is_finite()) {
+        req.alpha_sync = v;
+    }
+    if let Some(v) = payload.r_agn_radio.filter(|v| v.is_finite()) {
+        req.r_agn_radio = v;
+    }
+    if let Some(n) = payload.num_points {
+        req.num_points = n;
+    }
+
+    let result = run_cigale_sed(&req);
+    (axum::http::StatusCode::OK, axum::Json(result)).into_response()
+}
+
+/// Dual-engine status payload for the CIGALE toolkit (native Rust + optional local `pcigale` CLI).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CigaleEngineStatus {
+    pub toolkit: String,
+    pub native_engine: String,
+    pub native_available: bool,
+    pub external_engine: String,
+    pub external_available: bool,
+    pub external_binary: Option<String>,
+    pub external_version: Option<String>,
+    pub export_format: String,
+    pub mode: String,
+}
+
+fn detect_local_pcigale() -> CigaleEngineStatus {
+    let mut external_binary: Option<String> = None;
+    let mut external_version: Option<String> = None;
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("pcigale");
+            if candidate.is_file() {
+                external_binary = Some(candidate.to_string_lossy().into_owned());
+                if let Ok(output) = std::process::Command::new(&candidate)
+                    .arg("--version")
+                    .output()
+                {
+                    let combined = if !output.stdout.is_empty() {
+                        String::from_utf8_lossy(&output.stdout).into_owned()
+                    } else {
+                        String::from_utf8_lossy(&output.stderr).into_owned()
+                    };
+                    if let Some(line) = combined
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                    {
+                        let bounded: String = line.chars().take(120).collect();
+                        external_version = Some(bounded);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    CigaleEngineStatus {
+        toolkit: "cigale".to_string(),
+        native_engine: "cgs-core::cigale_toolkit".to_string(),
+        native_available: true,
+        external_engine: "pcigale".to_string(),
+        external_available: external_binary.is_some(),
+        external_binary,
+        external_version,
+        export_format: "pcigale.ini".to_string(),
+        mode: "dual_engine".to_string(),
+    }
+}
+
+/// `GET /api/toolkits/cigale/status` — Report Dual-Engine availability (native Rust + optional local `pcigale`).
+pub async fn cigale_toolkit_status_handler() -> axum::Json<CigaleEngineStatus> {
+    static CACHED_STATUS: std::sync::OnceLock<CigaleEngineStatus> = std::sync::OnceLock::new();
+    let status = CACHED_STATUS.get_or_init(detect_local_pcigale).clone();
+    axum::Json(status)
 }
 
 #[cfg(test)]

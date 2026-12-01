@@ -1,0 +1,969 @@
+import { API_BASE } from '../api/client';
+import { store } from '../state/store';
+import { escapeHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
+
+export type CigalePresetId =
+  | 'star_forming_spiral'
+  | 'ulirg_starburst'
+  | 'type1_quasar_host'
+  | 'type2_obscured_agn'
+  | 'highz_smg';
+
+export type CigaleDustModelId = 'draine_li2014' | 'dale2014';
+export type CigaleAgnModelId = 'skirtor2016' | 'fritz2006';
+
+interface CigaleSedPoint {
+  lambda_rest_um: number;
+  lambda_obs_um: number;
+  nu_rest_hz: number;
+  nu_l_nu_stellar_int_lsun: number;
+  nu_l_nu_stellar_att_lsun: number;
+  nu_l_nu_dust_lsun: number;
+  nu_l_nu_agn_lsun: number;
+  nu_l_nu_radio_lsun: number;
+  nu_l_nu_total_lsun: number;
+  f_nu_total_mjy: number;
+  attenuation_mag: number;
+}
+
+interface CigaleBandFlux {
+  band: string;
+  regime: string;
+  lambda_obs_um: number;
+  f_nu_mjy: number;
+  ab_mag: number | null;
+}
+
+interface CigaleEnergySummary {
+  l_stellar_int_lsun: number;
+  l_stellar_att_lsun: number;
+  l_abs_lsun: number;
+  l_dust_lsun: number;
+  energy_balance_rel_err: number;
+  dust_reprocessed_fraction: number;
+  l_agn_bol_lsun: number;
+  l_agn_ir_lsun: number;
+  l_ir_total_lsun: number;
+  l_radio_1p4ghz_w_hz: number;
+  m_dust_msun: number;
+  luminosity_distance_mpc: number;
+  ebv_mag: number;
+}
+
+interface CigaleResponse {
+  preset_id: string;
+  preset_label: string;
+  dust_model: CigaleDustModelId;
+  agn_model: CigaleAgnModelId;
+  redshift: number;
+  lambda_min_um: number;
+  lambda_max_um: number;
+  summary: CigaleEnergySummary;
+  sed: CigaleSedPoint[];
+  photometry: CigaleBandFlux[];
+  pcigale_ini: string;
+  bibtex: string;
+}
+
+interface CigaleEngineStatus {
+  toolkit: string;
+  native_engine: string;
+  native_available: boolean;
+  external_engine: string;
+  external_available: boolean;
+  external_binary: string | null;
+  external_version: string | null;
+  export_format: string;
+  mode: string;
+}
+
+export interface CigaleToolkitModalOptions {
+  onNotify?: (message: string, sub?: string) => void;
+  onClose?: () => void;
+}
+
+export interface CigaleParams {
+  preset: CigalePresetId;
+  redshift: number;
+  log10Mstar: number;
+  sfr: number;
+  avMag: number;
+  dustModel: CigaleDustModelId;
+  qPah: number;
+  uMin: number;
+  alphaDale: number;
+  agnModel: CigaleAgnModelId;
+  fracAgn: number;
+  viewingAngle: number;
+  qIr: number;
+  alphaSync: number;
+  rAgnRadio: number;
+}
+
+export const PRESET_DEFAULTS: Record<CigalePresetId, CigaleParams> = {
+  star_forming_spiral: {
+    preset: 'star_forming_spiral',
+    redshift: 0.05,
+    log10Mstar: 10.6,
+    sfr: 8.5,
+    avMag: 1.15,
+    dustModel: 'draine_li2014',
+    qPah: 2.5,
+    uMin: 4.0,
+    alphaDale: 2.0,
+    agnModel: 'skirtor2016',
+    fracAgn: 0.05,
+    viewingAngle: 65,
+    qIr: 2.58,
+    alphaSync: 0.8,
+    rAgnRadio: 0,
+  },
+  ulirg_starburst: {
+    preset: 'ulirg_starburst',
+    redshift: 0.15,
+    log10Mstar: 10.9,
+    sfr: 220,
+    avMag: 3.2,
+    dustModel: 'draine_li2014',
+    qPah: 1.77,
+    uMin: 22.0,
+    alphaDale: 1.5,
+    agnModel: 'skirtor2016',
+    fracAgn: 0.2,
+    viewingAngle: 70,
+    qIr: 2.48,
+    alphaSync: 0.78,
+    rAgnRadio: 0,
+  },
+  type1_quasar_host: {
+    preset: 'type1_quasar_host',
+    redshift: 0.5,
+    log10Mstar: 11.1,
+    sfr: 35,
+    avMag: 0.9,
+    dustModel: 'draine_li2014',
+    qPah: 2.5,
+    uMin: 10.0,
+    alphaDale: 1.8,
+    agnModel: 'skirtor2016',
+    fracAgn: 0.65,
+    viewingAngle: 20,
+    qIr: 2.55,
+    alphaSync: 0.75,
+    rAgnRadio: 15,
+  },
+  type2_obscured_agn: {
+    preset: 'type2_obscured_agn',
+    redshift: 0.8,
+    log10Mstar: 11.0,
+    sfr: 45,
+    avMag: 2.1,
+    dustModel: 'draine_li2014',
+    qPah: 1.12,
+    uMin: 12.0,
+    alphaDale: 1.75,
+    agnModel: 'fritz2006',
+    fracAgn: 0.5,
+    viewingAngle: 75,
+    qIr: 2.52,
+    alphaSync: 0.82,
+    rAgnRadio: 5,
+  },
+  highz_smg: {
+    preset: 'highz_smg',
+    redshift: 2.5,
+    log10Mstar: 11.2,
+    sfr: 450,
+    avMag: 3.8,
+    dustModel: 'dale2014',
+    qPah: 1.77,
+    uMin: 30.0,
+    alphaDale: 1.45,
+    agnModel: 'skirtor2016',
+    fracAgn: 0.15,
+    viewingAngle: 70,
+    qIr: 2.4,
+    alphaSync: 0.8,
+    rAgnRadio: 0,
+  },
+};
+
+const UI_SANS =
+  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
+
+interface CigalePlotPalette {
+  bg: string;
+  grid: string;
+  border: string;
+  text: string;
+  textMuted: string;
+  total: string;
+  stellarInt: string;
+  stellarAtt: string;
+  dust: string;
+  agn: string;
+  radio: string;
+}
+
+function getPlotPalette(): CigalePlotPalette {
+  const isLight = store.get().theme === 'light';
+  if (isLight) {
+    return {
+      bg: '#fcfcf9',
+      grid: 'rgba(17, 19, 24, 0.11)',
+      border: 'rgba(17, 19, 24, 0.24)',
+      text: '#111318',
+      textMuted: '#4b515e',
+      total: '#111318',
+      stellarInt: '#64748b',
+      stellarAtt: '#1d4ed8',
+      dust: '#c2410c',
+      agn: '#7e22ce',
+      radio: '#047857',
+    };
+  }
+  return {
+    bg: '#0c0d12',
+    grid: 'rgba(255, 255, 255, 0.09)',
+    border: 'rgba(255, 255, 255, 0.22)',
+    text: '#f4f5f7',
+    textMuted: '#a1a8b8',
+    total: '#f8fafc',
+    stellarInt: '#94a3b8',
+    stellarAtt: '#60a5fa',
+    dust: '#fb923c',
+    agn: '#c084fc',
+    radio: '#34d399',
+  };
+}
+
+function toSuperscript(n: number): string {
+  const map: Record<string, string> = {
+    '-': '⁻',
+    '0': '⁰',
+    '1': '¹',
+    '2': '²',
+    '3': '³',
+    '4': '⁴',
+    '5': '⁵',
+    '6': '⁶',
+    '7': '⁷',
+    '8': '⁸',
+    '9': '⁹',
+  };
+  return String(n)
+    .split('')
+    .map((ch) => map[ch] ?? ch)
+    .join('');
+}
+
+export function fmtSci(val: number, digits = 2): string {
+  if (!Number.isFinite(val) || val <= 0) return '0';
+  const exp = Math.floor(Math.log10(val));
+  const mant = val / Math.pow(10, exp);
+  return `${mant.toFixed(digits)} × 10<sup>${exp}</sup>`;
+}
+
+export function fmtFluxMjy(val: number): string {
+  if (!Number.isFinite(val) || val <= 0) return '--';
+  if (val >= 100) return `${val.toFixed(1)} mJy`;
+  if (val >= 1) return `${val.toFixed(2)} mJy`;
+  if (val >= 1e-3) return `${(val * 1e3).toFixed(1)} μJy`;
+  return `${val.toExponential(1)} mJy`;
+}
+
+function downloadTextFile(filename: string, content: string): void {
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export class CigaleToolkitModal {
+  readonly el: HTMLElement;
+  private openFlag = false;
+  private params: CigaleParams = { ...PRESET_DEFAULTS.star_forming_spiral };
+  private data: CigaleResponse | null = null;
+  private fetchTimer: number | null = null;
+  private reqSeq = 0;
+
+  private showTotal = true;
+  private showStellarInt = true;
+  private showStellarAtt = true;
+  private showDust = true;
+  private showAgn = true;
+  private showRadio = true;
+
+  private canvas!: HTMLCanvasElement;
+  private statusEl!: HTMLElement;
+  private engineEl!: HTMLElement;
+  private kpiEl!: HTMLElement;
+  private photBodyEl!: HTMLElement;
+  private iniPreviewEl!: HTMLPreElement;
+  private resizeObserver: ResizeObserver | null = null;
+  private engineChecked = false;
+
+  constructor(private opts: CigaleToolkitModalOptions = {}) {
+    this.el = document.createElement('div');
+    this.el.className = 'modal-backdrop cigale-backdrop';
+    this.el.setAttribute('aria-hidden', 'true');
+    this.renderShell();
+    this.bindEvents();
+
+    store.subscribe((_state, changed) => {
+      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
+        this.drawSed();
+      }
+    });
+  }
+
+  isOpen(): boolean {
+    return this.openFlag;
+  }
+
+  open(): void {
+    this.openFlag = true;
+    this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+    uisfx.play('popover-open');
+    if (!this.engineChecked) {
+      this.engineChecked = true;
+      void this.checkEngineStatus();
+    }
+    if (!this.data) {
+      void this.runModel();
+    } else {
+      requestAnimationFrame(() => this.drawSed());
+    }
+  }
+
+  close(opts?: { silent?: boolean }): void {
+    if (!this.openFlag) return;
+    this.openFlag = false;
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
+    if (!opts?.silent) uisfx.play('popover-close');
+    this.opts.onClose?.();
+  }
+
+  private renderShell(): void {
+    this.el.innerHTML = `
+      <div class="cigale-card" role="dialog" aria-modal="true" aria-label="CIGALE UV-to-Radio Energy-Balance SED Studio" tabindex="-1">
+        <header class="cigale-header">
+          <div class="cigale-title-group">
+            <span class="cigale-icon">${iconSvg('jwst-prism')}</span>
+            <div>
+              <h2>CIGALE UV-to-Radio SED Studio</h2>
+              <span class="cigale-subtitle">Boquien et al. (2019), Yang et al. (2022) — 0.1 μm to 1 m Energy Balance</span>
+            </div>
+          </div>
+          <div class="cigale-header-actions">
+            <button type="button" class="cigale-btn cigale-btn-primary" data-action="download-ini">Export pcigale.ini</button>
+            <button type="button" class="cigale-btn" data-action="copy-bibtex">Copy BibTeX</button>
+            <button type="button" class="cigale-close" data-action="close" aria-label="Close CIGALE Studio">&times;</button>
+          </div>
+        </header>
+
+        <div class="cigale-body">
+          <aside class="cigale-controls" aria-label="SED Parameters">
+            <div class="cigale-field">
+              <label for="cigale-preset">Galaxy Preset</label>
+              <select id="cigale-preset" data-param="preset">
+                <option value="star_forming_spiral">Main-Sequence Spiral</option>
+                <option value="ulirg_starburst">Dusty ULIRG Starburst</option>
+                <option value="type1_quasar_host">Type 1 Quasar Host</option>
+                <option value="type2_obscured_agn">Obscured Type 2 AGN</option>
+                <option value="highz_smg">High-z Sub-mm Galaxy</option>
+              </select>
+            </div>
+
+            <div class="cigale-row-2">
+              <div class="cigale-field">
+                <label for="cigale-dust-model">Dust Template</label>
+                <select id="cigale-dust-model" data-param="dustModel">
+                  <option value="draine_li2014">Draine &amp; Li (dl2014)</option>
+                  <option value="dale2014">Dale+14 (dale2014)</option>
+                </select>
+              </div>
+              <div class="cigale-field">
+                <label for="cigale-agn-model">AGN Torus</label>
+                <select id="cigale-agn-model" data-param="agnModel">
+                  <option value="skirtor2016">SKIRTOR (2016)</option>
+                  <option value="fritz2006">Fritz (2006)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="cigale-slider-group">
+              <div class="cigale-slider">
+                <div class="cigale-slider-head">
+                  <label for="cigale-z">Redshift <em>z</em></label>
+                  <span data-val="redshift">0.05</span>
+                </div>
+                <input id="cigale-z" type="range" min="0.01" max="5.0" step="0.01" value="0.05" data-param="redshift" />
+              </div>
+
+              <div class="cigale-slider">
+                <div class="cigale-slider-head">
+                  <label for="cigale-mstar">log<sub>10</sub>(<em>M</em><sub>★</sub> / M<sub>☉</sub>)</label>
+                  <span data-val="log10Mstar">10.60</span>
+                </div>
+                <input id="cigale-mstar" type="range" min="8.0" max="12.0" step="0.05" value="10.6" data-param="log10Mstar" />
+              </div>
+
+              <div class="cigale-slider">
+                <div class="cigale-slider-head">
+                  <label for="cigale-sfr">SFR (M<sub>☉</sub> yr<sup>&minus;1</sup>)</label>
+                  <span data-val="sfr">8.5</span>
+                </div>
+                <input id="cigale-sfr" type="range" min="0.1" max="500" step="0.5" value="8.5" data-param="sfr" />
+              </div>
+
+              <div class="cigale-slider">
+                <div class="cigale-slider-head">
+                  <label for="cigale-av">Attenuation <em>A</em><sub>V</sub> (mag)</label>
+                  <span data-val="avMag">1.15</span>
+                </div>
+                <input id="cigale-av" type="range" min="0.0" max="5.0" step="0.05" value="1.15" data-param="avMag" />
+              </div>
+
+              <div class="cigale-slider">
+                <div class="cigale-slider-head">
+                  <label for="cigale-umin">Radiation Field <em>U</em><sub>min</sub></label>
+                  <span data-val="uMin">4.0</span>
+                </div>
+                <input id="cigale-umin" type="range" min="0.5" max="50" step="0.5" value="4.0" data-param="uMin" />
+              </div>
+
+              <div class="cigale-slider">
+                <div class="cigale-slider-head">
+                  <label for="cigale-fagn">AGN Fraction <em>f</em><sub>AGN</sub></label>
+                  <span data-val="fracAgn">0.05</span>
+                </div>
+                <input id="cigale-fagn" type="range" min="0.0" max="0.90" step="0.01" value="0.05" data-param="fracAgn" />
+              </div>
+
+              <div class="cigale-slider">
+                <div class="cigale-slider-head">
+                  <label for="cigale-angle">Viewing Angle <em>&theta;</em> (&deg;)</label>
+                  <span data-val="viewingAngle">65&deg;</span>
+                </div>
+                <input id="cigale-angle" type="range" min="0" max="90" step="5" value="65" data-param="viewingAngle" />
+              </div>
+
+              <div class="cigale-slider">
+                <div class="cigale-slider-head">
+                  <label for="cigale-qir">FIR-Radio <em>q</em><sub>IR</sub></label>
+                  <span data-val="qIr">2.58</span>
+                </div>
+                <input id="cigale-qir" type="range" min="1.5" max="3.4" step="0.02" value="2.58" data-param="qIr" />
+              </div>
+
+              <div class="cigale-slider">
+                <div class="cigale-slider-head">
+                  <label for="cigale-ragn">Radio-Loud <em>R</em><sub>AGN</sub></label>
+                  <span data-val="rAgnRadio">0</span>
+                </div>
+                <input id="cigale-ragn" type="range" min="0" max="100" step="1" value="0" data-param="rAgnRadio" />
+              </div>
+            </div>
+
+            <div class="cigale-layers" aria-label="SED Component Overlays">
+              <label><input type="checkbox" data-layer="total" checked /> Total SED</label>
+              <label><input type="checkbox" data-layer="stellarInt" checked /> Intrinsic Stellar</label>
+              <label><input type="checkbox" data-layer="stellarAtt" checked /> Attenuated Stellar</label>
+              <label><input type="checkbox" data-layer="dust" checked /> Dust IR</label>
+              <label><input type="checkbox" data-layer="agn" checked /> AGN Torus</label>
+              <label><input type="checkbox" data-layer="radio" checked /> Radio</label>
+            </div>
+          </aside>
+
+          <main class="cigale-stage">
+            <div class="cigale-kpi-strip" data-role="kpi"></div>
+
+            <div class="cigale-plot-wrap">
+              <canvas class="cigale-canvas" aria-label="Decomposed UV-to-Radio SED"></canvas>
+            </div>
+
+            <div class="cigale-lower-grid">
+              <section class="cigale-panel">
+                <h3>Synthetic UV-to-Radio Photometry</h3>
+                <div class="cigale-table-wrap">
+                  <table class="cigale-table">
+                    <thead>
+                      <tr>
+                        <th>Band</th>
+                        <th>Regime</th>
+                        <th>&lambda;<sub>obs</sub> (μm)</th>
+                        <th><em>F</em><sub>&nu;</sub></th>
+                        <th>AB mag</th>
+                      </tr>
+                    </thead>
+                    <tbody data-role="phot-body"></tbody>
+                  </table>
+                </div>
+              </section>
+
+              <section class="cigale-panel">
+                <div class="cigale-panel-head">
+                  <h3>pcigale.ini Preview</h3>
+                  <button type="button" class="cigale-btn cigale-btn-sm" data-action="copy-ini">Copy</button>
+                </div>
+                <pre class="cigale-ini-pre" data-role="ini-preview"></pre>
+              </section>
+            </div>
+          </main>
+        </div>
+
+        <footer class="cigale-footer">
+          <span data-role="status">Ready</span>
+          <span data-role="engine-status">Native Rust Engine</span>
+          <span>Strict energy balance: <em>L</em><sub>dust</sub> = <em>L</em><sub>abs</sub></span>
+        </footer>
+      </div>
+    `;
+
+    this.canvas = this.el.querySelector('.cigale-canvas') as HTMLCanvasElement;
+    this.statusEl = this.el.querySelector('[data-role="status"]') as HTMLElement;
+    this.engineEl = this.el.querySelector('[data-role="engine-status"]') as HTMLElement;
+    this.kpiEl = this.el.querySelector('[data-role="kpi"]') as HTMLElement;
+    this.photBodyEl = this.el.querySelector('[data-role="phot-body"]') as HTMLElement;
+    this.iniPreviewEl = this.el.querySelector('[data-role="ini-preview"]') as HTMLPreElement;
+
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => {
+        if (this.openFlag && this.data) {
+          this.drawSed();
+        }
+      });
+      this.resizeObserver.observe(this.canvas);
+    }
+  }
+
+  private bindEvents(): void {
+    this.el.addEventListener('click', (ev) => {
+      if (ev.target === this.el) {
+        this.close();
+        return;
+      }
+      const btn = (ev.target as HTMLElement).closest('[data-action]') as HTMLElement | null;
+      if (!btn) return;
+      const action = btn.dataset.action;
+      if (action === 'close') {
+        this.close();
+      } else if (action === 'download-ini' && this.data) {
+        downloadTextFile('pcigale.ini', this.data.pcigale_ini);
+        this.opts.onNotify?.('Exported pcigale.ini', this.data.preset_label);
+      } else if (action === 'copy-ini' && this.data) {
+        void navigator.clipboard?.writeText(this.data.pcigale_ini);
+        this.opts.onNotify?.('Copied pcigale.ini', 'Ready for pcigale run');
+      } else if (action === 'copy-bibtex' && this.data) {
+        void navigator.clipboard?.writeText(this.data.bibtex);
+        this.opts.onNotify?.('Copied BibTeX', 'Boquien+19 & Yang+22');
+      }
+    });
+
+    this.el.addEventListener('input', (ev) => {
+      const target = ev.target as HTMLInputElement | HTMLSelectElement;
+      const param = target.dataset.param as keyof CigaleParams | undefined;
+      if (!param) return;
+
+      if (param === 'preset') {
+        const presetId = target.value as CigalePresetId;
+        this.params = { ...PRESET_DEFAULTS[presetId] };
+        this.syncControls();
+        this.scheduleRun();
+        return;
+      }
+
+      if (param === 'dustModel') {
+        this.params.dustModel = target.value as CigaleDustModelId;
+      } else if (param === 'agnModel') {
+        this.params.agnModel = target.value as CigaleAgnModelId;
+      } else {
+        const num = Number(target.value);
+        if (Number.isFinite(num)) {
+          (this.params as unknown as Record<string, number>)[param] = num;
+        }
+      }
+      this.syncValueReadouts();
+      this.scheduleRun();
+    });
+
+    this.el.addEventListener('change', (ev) => {
+      const target = ev.target as HTMLInputElement;
+      const layer = target.dataset.layer;
+      if (!layer) return;
+      if (layer === 'total') this.showTotal = target.checked;
+      else if (layer === 'stellarInt') this.showStellarInt = target.checked;
+      else if (layer === 'stellarAtt') this.showStellarAtt = target.checked;
+      else if (layer === 'dust') this.showDust = target.checked;
+      else if (layer === 'agn') this.showAgn = target.checked;
+      else if (layer === 'radio') this.showRadio = target.checked;
+      this.drawSed();
+    });
+  }
+
+  private syncControls(): void {
+    const setInput = (param: string, val: string | number) => {
+      const el = this.el.querySelector(`[data-param="${param}"]`) as
+        | HTMLInputElement
+        | HTMLSelectElement
+        | null;
+      if (el) el.value = String(val);
+    };
+    setInput('preset', this.params.preset);
+    setInput('dustModel', this.params.dustModel);
+    setInput('agnModel', this.params.agnModel);
+    setInput('redshift', this.params.redshift);
+    setInput('log10Mstar', this.params.log10Mstar);
+    setInput('sfr', this.params.sfr);
+    setInput('avMag', this.params.avMag);
+    setInput('uMin', this.params.uMin);
+    setInput('fracAgn', this.params.fracAgn);
+    setInput('viewingAngle', this.params.viewingAngle);
+    setInput('qIr', this.params.qIr);
+    setInput('rAgnRadio', this.params.rAgnRadio);
+    this.syncValueReadouts();
+  }
+
+  private syncValueReadouts(): void {
+    const setVal = (key: string, text: string) => {
+      const el = this.el.querySelector(`[data-val="${key}"]`);
+      if (el) el.textContent = text;
+    };
+    setVal('redshift', this.params.redshift.toFixed(2));
+    setVal('log10Mstar', this.params.log10Mstar.toFixed(2));
+    setVal('sfr', this.params.sfr.toFixed(1));
+    setVal('avMag', this.params.avMag.toFixed(2));
+    setVal('uMin', this.params.uMin.toFixed(1));
+    setVal('fracAgn', this.params.fracAgn.toFixed(2));
+    setVal('viewingAngle', `${Math.round(this.params.viewingAngle)}°`);
+    setVal('qIr', this.params.qIr.toFixed(2));
+    setVal('rAgnRadio', `${Math.round(this.params.rAgnRadio)}`);
+  }
+
+  private scheduleRun(): void {
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+    }
+    this.fetchTimer = window.setTimeout(() => {
+      this.fetchTimer = null;
+      void this.runModel();
+    }, 80);
+  }
+
+  private async checkEngineStatus(): Promise<void> {
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/cigale/status`);
+      if (!resp.ok) return;
+      const status = (await resp.json()) as CigaleEngineStatus;
+      if (status.external_available) {
+        const ver = status.external_version ? ` (${status.external_version})` : '';
+        this.engineEl.textContent = `Native Rust Engine | Local pcigale detected${ver}`;
+      } else {
+        this.engineEl.textContent = 'Native Rust Engine | Local pcigale not installed (pcigale.ini export ready)';
+      }
+    } catch {
+      this.engineEl.textContent = 'Native Rust Engine';
+    }
+  }
+
+  private async runModel(): Promise<void> {
+    const seq = ++this.reqSeq;
+    this.statusEl.textContent = 'Synthesizing panchromatic SED...';
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/cigale/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          preset: this.params.preset,
+          redshift: this.params.redshift,
+          log10_mstar_msun: this.params.log10Mstar,
+          sfr_msun_yr: this.params.sfr,
+          av_mag: this.params.avMag,
+          dust_model: this.params.dustModel,
+          q_pah: this.params.qPah,
+          u_min: this.params.uMin,
+          alpha_dale: this.params.alphaDale,
+          agn_model: this.params.agnModel,
+          frac_agn: this.params.fracAgn,
+          viewing_angle_deg: this.params.viewingAngle,
+          q_ir: this.params.qIr,
+          alpha_sync: this.params.alphaSync,
+          r_agn_radio: this.params.rAgnRadio,
+          num_points: 360,
+        }),
+      });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const payload = (await resp.json()) as CigaleResponse;
+      if (seq !== this.reqSeq) return;
+      this.data = payload;
+      this.renderResults();
+      this.statusEl.textContent = `${payload.preset_label} (${payload.sed.length} grid points)`;
+    } catch (err) {
+      if (seq !== this.reqSeq) return;
+      const msg = err instanceof Error ? err.message : 'Request failed';
+      this.statusEl.textContent = `Error: ${msg}`;
+    }
+  }
+
+  private renderResults(): void {
+    if (!this.data) return;
+    const s = this.data.summary;
+    const balPct = (s.energy_balance_rel_err * 100).toExponential(1);
+
+    this.kpiEl.innerHTML = `
+      <div class="cigale-kpi">
+        <span class="cigale-kpi-label"><em>L</em><sub>abs</sub> (UV/Opt)</span>
+        <span class="cigale-kpi-val">${fmtSci(s.l_abs_lsun)} L<sub>☉</sub></span>
+      </div>
+      <div class="cigale-kpi">
+        <span class="cigale-kpi-label"><em>L</em><sub>dust</sub> (IR)</span>
+        <span class="cigale-kpi-val">${fmtSci(s.l_dust_lsun)} L<sub>☉</sub></span>
+      </div>
+      <div class="cigale-kpi cigale-kpi-ok">
+        <span class="cigale-kpi-label">|&Delta;<em>L</em>| / <em>L</em><sub>abs</sub></span>
+        <span class="cigale-kpi-val">${escapeHtml(balPct)}%</span>
+      </div>
+      <div class="cigale-kpi">
+        <span class="cigale-kpi-label"><em>M</em><sub>dust</sub></span>
+        <span class="cigale-kpi-val">${fmtSci(s.m_dust_msun)} M<sub>☉</sub></span>
+      </div>
+      <div class="cigale-kpi">
+        <span class="cigale-kpi-label"><em>L</em><sub>1.4 GHz</sub></span>
+        <span class="cigale-kpi-val">${fmtSci(s.l_radio_1p4ghz_w_hz)} W Hz<sup>&minus;1</sup></span>
+      </div>
+      <div class="cigale-kpi">
+        <span class="cigale-kpi-label"><em>D</em><sub>L</sub>(<em>z</em>)</span>
+        <span class="cigale-kpi-val">${Number.isFinite(s.luminosity_distance_mpc) ? `${s.luminosity_distance_mpc.toFixed(0)} Mpc` : '--'}</span>
+      </div>
+    `;
+
+    this.photBodyEl.innerHTML = this.data.photometry
+      .map(
+        (b) => `
+          <tr>
+            <td>${escapeHtml(b.band)}</td>
+            <td>${escapeHtml(b.regime)}</td>
+            <td>${b.lambda_obs_um >= 1000 ? b.lambda_obs_um.toExponential(1) : b.lambda_obs_um.toFixed(2)}</td>
+            <td>${escapeHtml(fmtFluxMjy(b.f_nu_mjy))}</td>
+            <td>${b.ab_mag !== null && Number.isFinite(b.ab_mag) ? b.ab_mag.toFixed(2) : '--'}</td>
+          </tr>
+        `,
+      )
+      .join('');
+
+    this.iniPreviewEl.textContent = this.data.pcigale_ini;
+    requestAnimationFrame(() => this.drawSed());
+  }
+
+  private drawSed(): void {
+    if (!this.data || !this.canvas) return;
+    const rect = this.canvas.getBoundingClientRect();
+    const w = Math.max(320, Math.floor(rect.width || 640));
+    const h = Math.max(240, Math.floor(rect.height || 320));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (this.canvas.width !== Math.round(w * dpr) || this.canvas.height !== Math.round(h * dpr)) {
+      this.canvas.width = Math.round(w * dpr);
+      this.canvas.height = Math.round(h * dpr);
+    }
+    const ctx = this.canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const pal = getPlotPalette();
+    ctx.fillStyle = pal.bg;
+    ctx.fillRect(0, 0, w, h);
+
+    const pad = { left: 66, right: 20, top: 28, bottom: 44 };
+    const pw = w - pad.left - pad.right;
+    const ph = h - pad.top - pad.bottom;
+
+    // X-axis: log10(lambda_rest_um) from -1 (0.1 um) to 6 (1 m)
+    const xMin = -1.0;
+    const xMax = 6.0;
+
+    // Auto-scale Y-axis in log10(nu * L_nu / L_sun)
+    let yPeak = 6.0;
+    for (const pt of this.data.sed) {
+      const m = Math.max(pt.nu_l_nu_total_lsun, pt.nu_l_nu_stellar_int_lsun);
+      if (m > 0) {
+        yPeak = Math.max(yPeak, Math.log10(m));
+      }
+    }
+    const yMax = Math.ceil(yPeak + 0.5);
+    const yMin = yMax - 9.0;
+
+    const toX = (lamUm: number) => pad.left + ((Math.log10(lamUm) - xMin) / (xMax - xMin)) * pw;
+    const toY = (nuLnu: number) => {
+      const lv = Math.log10(Math.max(nuLnu, Math.pow(10, yMin - 1)));
+      return pad.top + ((yMax - lv) / (yMax - yMin)) * ph;
+    };
+
+    // Gridlines
+    ctx.strokeStyle = pal.grid;
+    ctx.lineWidth = 1;
+    ctx.font = `11px ${UI_SANS}`;
+    ctx.fillStyle = pal.textMuted;
+
+    const xTicks: [number, string][] = [
+      [-1, '0.1 μm'],
+      [0, '1 μm'],
+      [1, '10 μm'],
+      [2, '100 μm'],
+      [3, '1 mm'],
+      [4, '1 cm'],
+      [5, '10 cm'],
+      [6, '1 m'],
+    ];
+    ctx.textAlign = 'center';
+    for (const [lx, lbl] of xTicks) {
+      const x = pad.left + ((lx - xMin) / (xMax - xMin)) * pw;
+      ctx.beginPath();
+      ctx.moveTo(x, pad.top);
+      ctx.lineTo(x, pad.top + ph);
+      ctx.stroke();
+      ctx.fillText(lbl, x, pad.top + ph + 16);
+    }
+
+    ctx.textAlign = 'right';
+    for (let ly = Math.ceil(yMin); ly <= yMax; ly += 1) {
+      const y = pad.top + ((yMax - ly) / (yMax - yMin)) * ph;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(pad.left + pw, y);
+      ctx.stroke();
+      if (ly % 2 === 0 || yMax - yMin <= 6) {
+        ctx.fillText(`10${toSuperscript(ly)}`, pad.left - 8, y + 4);
+      }
+    }
+
+    // Regime band headers along top
+    const regimes: [number, number, string][] = [
+      [-1, -0.4, 'UV'],
+      [-0.4, 0.0, 'Opt'],
+      [0.0, 1.4, 'NIR/MIR'],
+      [1.4, 3.0, 'FIR/Sub-mm'],
+      [3.0, 6.0, 'Radio'],
+    ];
+    ctx.textAlign = 'center';
+    ctx.fillStyle = pal.textMuted;
+    ctx.font = `10px ${UI_SANS}`;
+    for (const [a, b, label] of regimes) {
+      const mid = pad.left + (((a + b) * 0.5 - xMin) / (xMax - xMin)) * pw;
+      ctx.fillText(label, mid, pad.top - 8);
+    }
+
+    // Clip plot area
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(pad.left, pad.top, pw, ph);
+    ctx.clip();
+
+    const plotSeries = (
+      getter: (p: CigaleSedPoint) => number,
+      color: string,
+      width: number,
+      dash: number[] = [],
+    ) => {
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.setLineDash(dash);
+      ctx.beginPath();
+      let started = false;
+      for (const pt of this.data!.sed) {
+        const val = getter(pt);
+        if (val <= Math.pow(10, yMin - 0.5)) {
+          started = false;
+          continue;
+        }
+        const x = toX(pt.lambda_rest_um);
+        const y = toY(val);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    if (this.showStellarInt) {
+      plotSeries((p) => p.nu_l_nu_stellar_int_lsun, pal.stellarInt, 1.4, [4, 4]);
+    }
+    if (this.showStellarAtt) {
+      plotSeries((p) => p.nu_l_nu_stellar_att_lsun, pal.stellarAtt, 1.8);
+    }
+    if (this.showDust) {
+      plotSeries((p) => p.nu_l_nu_dust_lsun, pal.dust, 1.8);
+    }
+    if (this.showAgn) {
+      plotSeries((p) => p.nu_l_nu_agn_lsun, pal.agn, 1.8);
+    }
+    if (this.showRadio) {
+      plotSeries((p) => p.nu_l_nu_radio_lsun, pal.radio, 1.8);
+    }
+    if (this.showTotal) {
+      plotSeries((p) => p.nu_l_nu_total_lsun, pal.total, 2.4);
+    }
+    ctx.restore();
+
+    // Frame border
+    ctx.strokeStyle = pal.border;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(pad.left, pad.top, pw, ph);
+
+    // Axis titles
+    ctx.fillStyle = pal.text;
+    ctx.font = `11.5px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.fillText('Rest-Frame Wavelength λ', pad.left + pw * 0.5, h - 8);
+
+    ctx.save();
+    ctx.translate(16, pad.top + ph * 0.5);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillText('νLν (L☉)', 0, 0);
+    ctx.restore();
+
+    // Compact legend (top-right inside plot)
+    const legendItems: [string, string, boolean][] = [
+      ['Total', pal.total, this.showTotal],
+      ['Stellar (int)', pal.stellarInt, this.showStellarInt],
+      ['Stellar (att)', pal.stellarAtt, this.showStellarAtt],
+      ['Dust IR', pal.dust, this.showDust],
+      ['AGN Torus', pal.agn, this.showAgn],
+      ['Radio', pal.radio, this.showRadio],
+    ];
+    let lx = pad.left + pw - 10;
+    const ly = pad.top + 14;
+    ctx.font = `10.5px ${UI_SANS}`;
+    ctx.textAlign = 'right';
+    for (let i = legendItems.length - 1; i >= 0; i--) {
+      const [label, color, visible] = legendItems[i];
+      if (!visible) continue;
+      const tw = ctx.measureText(label).width;
+      ctx.fillStyle = pal.text;
+      ctx.fillText(label, lx, ly);
+      ctx.fillStyle = color;
+      ctx.fillRect(lx - tw - 12, ly - 6, 8, 3);
+      lx -= tw + 22;
+    }
+  }
+}
