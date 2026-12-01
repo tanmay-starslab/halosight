@@ -957,6 +957,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/perf/hdf5-plan", post(perf_api::perf_hdf5_plan_handler))
         .route("/api/stats", get(routes_system::stats_handler))
         .route("/api/cache/clear", post(routes_system::cache_clear_handler))
+        .route("/api/cache/quota", post(routes_system::cache_quota_handler))
         .route("/api/catalogs", get(routes_system::catalogs_handler))
         .route("/api/ions", get(routes_system::ions_handler))
         .route("/api/emission-lines", get(routes_system::emission_lines_handler))

@@ -28,7 +28,7 @@
 use crate::snapshot::GasSnapshot;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::fmt::Write as _;
 use std::time::Instant;
@@ -1348,7 +1348,7 @@ pub fn compute_silhouette_score(mat: &StandardizedMatrix, labels: &[i32]) -> f64
     if n < 3 {
         return 0.0;
     }
-    let mut cluster_members: HashMap<i32, Vec<usize>> = HashMap::new();
+    let mut cluster_members: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
     for (i, &lbl) in labels.iter().enumerate() {
         if lbl >= 0 {
             cluster_members.entry(lbl).or_default().push(i);
@@ -1370,7 +1370,7 @@ pub fn compute_silhouette_score(mat: &StandardizedMatrix, labels: &[i32]) -> f64
         return 0.0;
     }
 
-    let sum_s: f64 = eval_indices
+    let scores: Vec<f64> = eval_indices
         .par_iter()
         .map(|&i| {
             let my_lbl = labels[i];
@@ -1407,7 +1407,8 @@ pub fn compute_silhouette_score(mat: &StandardizedMatrix, labels: &[i32]) -> f64
                 0.0
             }
         })
-        .sum();
+        .collect();
+    let sum_s: f64 = scores.into_iter().sum();
 
     (sum_s / (eval_indices.len() as f64)).clamp(-1.0, 1.0)
 }
@@ -1416,7 +1417,7 @@ pub fn compute_silhouette_score(mat: &StandardizedMatrix, labels: &[i32]) -> f64
 pub fn compute_calinski_harabasz(mat: &StandardizedMatrix, labels: &[i32]) -> f64 {
     let n_all = mat.n_samples;
     let d = mat.n_features;
-    let mut groups: HashMap<i32, Vec<usize>> = HashMap::new();
+    let mut groups: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
     for (i, &lbl) in labels.iter().enumerate() {
         if lbl >= 0 {
             groups.entry(lbl).or_default().push(i);
@@ -1617,10 +1618,12 @@ pub fn fit_gmm(
     let mut prev_ll = f64::NEG_INFINITY;
     let mut total_ll = 0.0;
     let d_log_2pi = (d as f64) * (2.0 * PI).ln();
-    let num_threads = rayon::current_num_threads().max(1);
-    let e_chunk_rows = n.div_ceil(num_threads).max(64);
-    let m_num_chunks = num_threads.min(n.div_ceil(256).max(1));
-    let m_chunk_len = n.div_ceil(m_num_chunks).max(1);
+    // Fixed chunk sizes independent of Rayon thread count for bit-for-bit deterministic EM
+    const GMM_E_CHUNK_ROWS: usize = 256;
+    const GMM_M_CHUNK_ROWS: usize = 256;
+    let e_chunk_rows = GMM_E_CHUNK_ROWS;
+    let m_chunk_len = GMM_M_CHUNK_ROWS;
+    let m_num_chunks = n.div_ceil(m_chunk_len).max(1);
 
     let mut log_weights = vec![0.0; k_eff];
     let mut diag_inv_vars = vec![vec![1.0; d]; k_eff];
@@ -1657,11 +1660,11 @@ pub fn fit_gmm(
             Vec::new()
         };
 
-        // Parallel E-step over contiguous sample chunks with per-chunk scratch buffers
+        // Parallel E-step over fixed-size contiguous chunks with deterministic sequential sum
         total_ll = if n == 0 {
             0.0
         } else {
-            resp_flat
+            let chunk_lls: Vec<f64> = resp_flat
                 .par_chunks_mut(e_chunk_rows * k_eff)
                 .enumerate()
                 .map(|(chunk_idx, resp_chunk)| {
@@ -1712,7 +1715,8 @@ pub fn fit_gmm(
                     }
                     chunk_ll
                 })
-                .sum()
+                .collect();
+            chunk_lls.into_iter().sum()
         };
 
         if (total_ll - prev_ll).abs() < 1e-4 * (1.0 + total_ll.abs()) && _iter > 3 {
@@ -1721,10 +1725,11 @@ pub fn fit_gmm(
         prev_ll = total_ll;
 
         // Parallel M-step Pass 1: accumulate cluster weights nk and weighted sums for means
+        // using fixed-order sequential merge across deterministic chunks
         let (nk_tot, mean_num) = if n == 0 {
             (vec![0.0; k_eff], vec![0.0; k_eff * d])
         } else {
-            (0..m_num_chunks)
+            let partials: Vec<(Vec<f64>, Vec<f64>)> = (0..m_num_chunks)
                 .into_par_iter()
                 .map(|chunk_idx| {
                     let start = chunk_idx * m_chunk_len;
@@ -1745,16 +1750,18 @@ pub fn fit_gmm(
                     }
                     (nk_loc, mean_loc)
                 })
-                .reduce_with(|(mut nka, mut ma), (nkb, mb)| {
-                    for c in 0..k_eff {
-                        nka[c] += nkb[c];
-                    }
-                    for idx in 0..ma.len() {
-                        ma[idx] += mb[idx];
-                    }
-                    (nka, ma)
-                })
-                .unwrap_or_else(|| (vec![0.0; k_eff], vec![0.0; k_eff * d]))
+                .collect();
+            let mut nk_tot = vec![0.0; k_eff];
+            let mut mean_num = vec![0.0; k_eff * d];
+            for (nkb, mb) in partials {
+                for c in 0..k_eff {
+                    nk_tot[c] += nkb[c];
+                }
+                for (dst, src) in mean_num.iter_mut().zip(mb.iter()) {
+                    *dst += *src;
+                }
+            }
+            (nk_tot, mean_num)
         };
 
         let mut nk_clamped = vec![1e-9; k_eff];
@@ -1768,7 +1775,8 @@ pub fn fit_gmm(
             }
         }
 
-        // Parallel M-step Pass 2: accumulate diagonal variances and (if Full) upper-triangular covariances
+        // Parallel M-step Pass 2: accumulate diagonal variances and (if Full) upper-triangular
+        // covariances using fixed-order sequential merge across deterministic chunks
         let is_full = covariance == GmmCovariance::Full;
         let (diag_num, cov_num) = if n == 0 {
             (
@@ -1776,7 +1784,7 @@ pub fn fit_gmm(
                 if is_full { vec![0.0; k_eff * d * d] } else { Vec::new() },
             )
         } else {
-            (0..m_num_chunks)
+            let partials: Vec<(Vec<f64>, Vec<f64>)> = (0..m_num_chunks)
                 .into_par_iter()
                 .map(|chunk_idx| {
                     let start = chunk_idx * m_chunk_len;
@@ -1814,21 +1822,22 @@ pub fn fit_gmm(
                     }
                     (d_loc, c_loc)
                 })
-                .reduce_with(|(mut da, mut ca), (db, cb)| {
-                    for idx in 0..da.len() {
-                        da[idx] += db[idx];
-                    }
-                    for idx in 0..ca.len() {
-                        ca[idx] += cb[idx];
-                    }
-                    (da, ca)
-                })
-                .unwrap_or_else(|| {
-                    (
-                        vec![0.0; k_eff * d],
-                        if is_full { vec![0.0; k_eff * d * d] } else { Vec::new() },
-                    )
-                })
+                .collect();
+            let mut diag_num = vec![0.0; k_eff * d];
+            let mut cov_num = if is_full {
+                vec![0.0; k_eff * d * d]
+            } else {
+                Vec::new()
+            };
+            for (db, cb) in partials {
+                for (dst, src) in diag_num.iter_mut().zip(db.iter()) {
+                    *dst += *src;
+                }
+                for (dst, src) in cov_num.iter_mut().zip(cb.iter()) {
+                    *dst += *src;
+                }
+            }
+            (diag_num, cov_num)
         };
 
         for c in 0..k_eff {
@@ -2379,9 +2388,9 @@ pub fn adjusted_rand_index(truth: &[usize], pred: &[i32]) -> f64 {
     if n < 2 {
         return 0.0;
     }
-    let mut contingency: HashMap<(usize, i32), usize> = HashMap::new();
-    let mut row_sums: HashMap<usize, usize> = HashMap::new();
-    let mut col_sums: HashMap<i32, usize> = HashMap::new();
+    let mut contingency: BTreeMap<(usize, i32), usize> = BTreeMap::new();
+    let mut row_sums: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut col_sums: BTreeMap<i32, usize> = BTreeMap::new();
     for i in 0..n {
         *contingency.entry((truth[i], pred[i])).or_insert(0) += 1;
         *row_sums.entry(truth[i]).or_insert(0) += 1;
@@ -3877,6 +3886,82 @@ mod tests {
                 }
             }
             assert_eq!(opt.labels, ref_lbl, "GMM ({cov:?}) labels mismatch");
+        }
+    }
+
+    #[test]
+    fn test_gmm_and_clustering_metrics_are_thread_count_deterministic() {
+        let mut rng = SplitMix64::new(0x59A5_9A59);
+        let n = 700usize;
+        let d = 5usize;
+        let mut data = Vec::with_capacity(n * d);
+        let mut truth = Vec::with_capacity(n);
+        for i in 0..n {
+            let cluster = i % 4;
+            truth.push(cluster);
+            for j in 0..d {
+                let center = ((cluster as f64) - 1.5) * 1.8 + ((j as f64) * 0.3);
+                data.push(center + rng.next_gaussian() * 0.45);
+            }
+        }
+        let mat = StandardizedMatrix {
+            n_samples: n,
+            n_features: d,
+            features: MlFeatureId::ALL[..d].to_vec(),
+            centers: vec![0.0; d],
+            scales: vec![1.0; d],
+            data,
+        };
+
+        let pool_1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("1-thread pool");
+        let pool_4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("4-thread pool");
+
+        for cov in [GmmCovariance::Diagonal, GmmCovariance::Full] {
+            let (fit1, sil1, ch1, ari1) = pool_1.install(|| {
+                let fit = fit_gmm(&mat, 4, cov, 9001);
+                let sil = compute_silhouette_score(&mat, &fit.labels);
+                let ch = compute_calinski_harabasz(&mat, &fit.labels);
+                let ari = adjusted_rand_index(&truth, &fit.labels);
+                (fit, sil, ch, ari)
+            });
+            let (fit4, sil4, ch4, ari4) = pool_4.install(|| {
+                let fit = fit_gmm(&mat, 4, cov, 9001);
+                let sil = compute_silhouette_score(&mat, &fit.labels);
+                let ch = compute_calinski_harabasz(&mat, &fit.labels);
+                let ari = adjusted_rand_index(&truth, &fit.labels);
+                (fit, sil, ch, ari)
+            });
+
+            assert_eq!(
+                fit1.log_likelihood.to_bits(),
+                fit4.log_likelihood.to_bits(),
+                "GMM ({cov:?}) log_likelihood must be bit-for-bit identical across 1 vs 4 threads"
+            );
+            assert_eq!(fit1.bic.to_bits(), fit4.bic.to_bits());
+            assert_eq!(fit1.labels, fit4.labels);
+            assert_eq!(fit1.weights, fit4.weights);
+            assert_eq!(fit1.means, fit4.means);
+            assert_eq!(
+                sil1.to_bits(),
+                sil4.to_bits(),
+                "Silhouette score must be bit-for-bit identical across 1 vs 4 threads"
+            );
+            assert_eq!(
+                ch1.to_bits(),
+                ch4.to_bits(),
+                "Calinski-Harabasz must be bit-for-bit identical across 1 vs 4 threads"
+            );
+            assert_eq!(
+                ari1.to_bits(),
+                ari4.to_bits(),
+                "Adjusted Rand Index must be bit-for-bit identical across 1 vs 4 threads"
+            );
         }
     }
 }

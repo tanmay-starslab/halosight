@@ -1,12 +1,13 @@
 import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
+import { settingsStore, type IonizationTableId } from '../state/settingsStore';
 import { store } from '../state/store';
 import { buildToolkitUrl } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
-export type CloudySedKind = 'hm12' | 'fg20' | 'agn_power_law' | 'blackbody';
+export type CloudySedKind = 'hm12' | 'fg20' | 'agn_power_law' | 'blackbody' | 'cie';
 
 export interface CloudyToolkitParams {
   title: string;
@@ -553,6 +554,7 @@ export class CloudyToolkitModal {
   private popoutFlag = false;
   private previousFocus: HTMLElement | null = null;
   private params: CloudyToolkitParams = { ...DEFAULT_CLOUDY_PARAMS };
+  private unsubSettings: (() => void) | null = null;
   private useCustomU = false;
   private data: CloudyToolkitResponse | null = null;
   private fetchTimer: number | null = null;
@@ -581,6 +583,7 @@ export class CloudyToolkitModal {
     this.el.className = 'modal-backdrop cloudy-tk-backdrop';
     this.el.setAttribute('aria-hidden', 'true');
     this.render();
+    this.applyIonizationTableDefault(settingsStore.get().ionizationTable);
     this.bindEvents();
 
     store.subscribe((_state, changed) => {
@@ -588,6 +591,28 @@ export class CloudyToolkitModal {
         this.drawAllPlots();
       }
     });
+    this.unsubSettings = settingsStore.subscribe((settings, changed) => {
+      if (changed.has('ionizationTable')) {
+        this.applyIonizationTableDefault(settings.ionizationTable);
+        if (this.openFlag) {
+          void this.runModel();
+        }
+      }
+    });
+  }
+
+  private applyIonizationTableDefault(table: IonizationTableId): void {
+    const nextSed: CloudySedKind =
+      table === 'cie' ? 'cie' : table === 'fg20' ? 'fg20' : 'hm12';
+    const includeCmb = table !== 'cie';
+    this.params.sed = nextSed;
+    this.params.include_cmb = includeCmb;
+    this.params.constant_temperature_log =
+      table === 'cie' ? this.params.log_t_eval : null;
+    const sedEl = this.el.querySelector<HTMLSelectElement>('[data-ctrl="sed"]');
+    if (sedEl) sedEl.value = nextSed;
+    const cmbEl = this.el.querySelector<HTMLInputElement>('[data-ctrl="include_cmb"]');
+    if (cmbEl) cmbEl.checked = includeCmb;
   }
 
   isOpen(): boolean {
@@ -675,6 +700,7 @@ export class CloudyToolkitModal {
                 <option value="fg20">FG20 UVB (Faucher-Gigu&egrave;re 2020)</option>
                 <option value="agn_power_law">AGN Power-Law Continuum</option>
                 <option value="blackbody">Stellar Blackbody</option>
+                <option value="cie">CIE (Collisional Ionization Equilibrium)</option>
               </select>
             </div>
 
@@ -1362,5 +1388,13 @@ export class CloudyToolkitModal {
   private detachResizeObserver(): void {
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this.unsubSettings?.();
+    this.unsubSettings = null;
+    this.detachResizeObserver();
+    this.el.remove();
   }
 }
