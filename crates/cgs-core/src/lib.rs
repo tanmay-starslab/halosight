@@ -32,6 +32,7 @@ pub mod blind_finder;
 pub mod catalog;
 pub mod chem_evo;
 pub mod clipmap;
+pub mod cloudy_toolkit;
 pub mod cmb_spectra;
 pub mod column_stats;
 pub mod columnar_ipc;

@@ -1501,6 +1501,15 @@ function bootstrap(): void {
     (m) => new m.PdrAstrochemModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
+  const cloudyToolkitModal = createLazyModal(
+    'cloudyToolkit',
+    () => import('./components/CloudyToolkitModal'),
+    (m) => new m.CloudyToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const openCloudyToolkit = (opts?: { popout?: boolean; presetId?: string }) => {
+    void cloudyToolkitModal.open(opts);
+  };
   const habitabilityEbmModal = createLazyModal(
     'habitabilityEbm',
     () => import('./components/HabitabilityEbmModal'),
@@ -2293,6 +2302,11 @@ function bootstrap(): void {
       case 'bayesian-lab':
       case 'bayesian':
         openBayesianLab(presetId ?? undefined);
+        return true;
+      case 'cloudy':
+      case 'cloudy-toolkit':
+      case 'cloudy-studio':
+        openCloudyToolkit({ presetId: presetId ?? undefined });
         return true;
       case 'voigt-lab':
       case 'voigt':
@@ -4413,6 +4427,7 @@ function bootstrap(): void {
 
   const labsHubModal = new LabsHubModal({
     onOpenVoigtLab: () => openVoigtLab(),
+    onOpenCloudyToolkit: () => openCloudyToolkit(),
     onOpenBlindFinder: () => openBlindFinder(),
     onOpenBayesianLab: () => openBayesianLab(),
     onOpenIonZoom: () => openIonZoomFromHub(),
@@ -5688,9 +5703,20 @@ function bootstrap(): void {
     if (dlPalette) {
       applyPaletteFromParam(dlPalette);
     }
+    const dlToolkit = (deepParams.get('toolkit') ?? '').trim().toLowerCase();
     const dlLab = (deepParams.get('lab') ?? '').trim();
     const dlPreset = deepParams.get('preset')?.trim() ?? null;
-    if (dlLab && !deepLinkedWorkflow) {
+    if (dlToolkit && !deepLinkedWorkflow) {
+      if (dlToolkit === 'cloudy' || dlToolkit === 'cloudy-toolkit' || dlToolkit === 'cloudy-studio') {
+        requestAnimationFrame(() => {
+          openCloudyToolkit({ popout: true, presetId: dlPreset ?? undefined });
+        });
+      } else {
+        requestAnimationFrame(() => {
+          openLabByDeepLinkId(dlToolkit, dlPreset);
+        });
+      }
+    } else if (dlLab && !deepLinkedWorkflow) {
       requestAnimationFrame(() => {
         openLabByDeepLinkId(dlLab, dlPreset);
       });

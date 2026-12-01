@@ -872,6 +872,8 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/cloudy/emissivities",
             get(routes_spectra::cloudy_emissivities_handler),
         )
+        .route("/api/toolkits/cloudy/run", post(cloudy_toolkit_run_handler))
+        .route("/api/toolkits/cloudy/status", get(cloudy_toolkit_status_handler))
         .route("/api/kinematics/cog", get(routes_spectra::kinematics_cog_handler))
         .route("/api/kinematics/xcorr", post(routes_spectra::kinematics_xcorr_handler))
         .route(
@@ -1165,6 +1167,19 @@ pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Erro
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
+}
+
+/// Run the CLOUDY Photoionization & Cooling Studio (`POST /api/toolkits/cloudy/run`).
+async fn cloudy_toolkit_run_handler(
+    axum::Json(req): axum::Json<cgs_core::cloudy_toolkit::CloudyToolkitRequest>,
+) -> axum::Json<cgs_core::cloudy_toolkit::CloudyToolkitResponse> {
+    axum::Json(cgs_core::cloudy_toolkit::run_cloudy_toolkit(&req))
+}
+
+/// Report local external CLOUDY engine bridge status (`GET /api/toolkits/cloudy/status`).
+async fn cloudy_toolkit_status_handler(
+) -> axum::Json<cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus> {
+    axum::Json(cgs_core::cloudy_toolkit::detect_local_cloudy_bridge())
 }
 
 #[cfg(test)]
