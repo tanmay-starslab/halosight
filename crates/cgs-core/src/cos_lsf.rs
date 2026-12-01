@@ -30,6 +30,14 @@ const FFT_KERNEL_CACHE_CAP: usize = 16;
 /// Maximum number of cached radix-2 FFT twiddle plans retained per thread.
 const FFT_PLAN_CACHE_CAP: usize = 16;
 
+/// Maximum `fft_len` eligible for thread-local caching (plans, kernel spectra, and scratch
+/// buffers). Larger grids still use the radix-2 FFT path via temporary buffers dropped on
+/// return, preventing unbounded per-thread memory retention.
+const FFT_MAX_CACHED_LEN: usize = 1 << 16;
+
+/// Maximum total bytes of cached FFT kernel spectra retained per thread.
+const FFT_KERNEL_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 /// Instrument line spread function used in place of the Gaussian `c/R` kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -175,7 +183,7 @@ impl CosLsf {
         }
         // Edge padding makes offsets beyond n pixels redundant, so n bounds the kernel.
         let radius = self.kernel_radius(lambda_a, dv_kms, n);
-        if should_use_fft(n, radius) {
+        if should_use_fft(n, radius) && flux.iter().all(|v| v.is_finite()) {
             return self.convolve_fft_cached(flux, dv_kms, lambda_a, radius);
         }
         let kernel = self.kernel(lambda_a, dv_kms, n);
@@ -191,6 +199,10 @@ impl CosLsf {
         radius: usize,
     ) -> Vec<f64> {
         let n = flux.len();
+        let fft_len = (n + 2 * radius).next_power_of_two();
+        if fft_len > FFT_MAX_CACHED_LEN {
+            return self.convolve_fft_uncached(flux, dv_kms, lambda_a, radius);
+        }
         let key = FftKernelKey {
             lsf: self,
             n,
@@ -204,8 +216,8 @@ impl CosLsf {
                 let kernel = self.kernel(lambda_a, dv_kms, n);
                 let actual_radius = kernel.len() / 2;
                 debug_assert_eq!(actual_radius, radius);
-                let fft_len = (n + 2 * actual_radius).next_power_of_two();
-                (kernel, actual_radius, fft_len)
+                let actual_fft_len = (n + 2 * actual_radius).next_power_of_two();
+                (kernel, actual_radius, actual_fft_len)
             });
             convolve_fft_with_cached_kernel(
                 flux,
@@ -214,6 +226,33 @@ impl CosLsf {
                 &mut cache.scratch_im,
             )
         })
+    }
+
+    fn convolve_fft_uncached(
+        self,
+        flux: &[f64],
+        dv_kms: f64,
+        lambda_a: f64,
+        radius: usize,
+    ) -> Vec<f64> {
+        let n = flux.len();
+        let kernel = self.kernel(lambda_a, dv_kms, n);
+        let actual_radius = kernel.len() / 2;
+        debug_assert_eq!(actual_radius, radius);
+        let fft_len = (n + 2 * actual_radius).next_power_of_two();
+        let plan = Radix2Plan::new(fft_len);
+        let (k_re, k_im) = build_wrapped_kernel_spectrum(&kernel, &plan);
+        let mut buf_re = Vec::new();
+        let mut buf_im = Vec::new();
+        convolve_fft_with_spectrum(
+            flux,
+            actual_radius,
+            &plan,
+            &k_re,
+            &k_im,
+            &mut buf_re,
+            &mut buf_im,
+        )
     }
 
     /// FWHM of the tabulated core [km/s] at `lambda_a` (wings excluded).
@@ -293,9 +332,12 @@ fn convolve_direct_with_kernel(flux: &[f64], kernel: &[f64], radius: usize) -> V
         let left_clamp = radius - i;
         let right_clamp_j = (radius + n - i).min(klen);
         let in_len = right_clamp_j - left_clamp;
-        *slot = first_val * prefix[left_clamp]
-            + dot_product(&flux[..in_len], &kernel[left_clamp..right_clamp_j])
-            + last_val * suffix[right_clamp_j];
+        let mut sum = first_val * prefix[left_clamp]
+            + dot_product(&flux[..in_len], &kernel[left_clamp..right_clamp_j]);
+        if right_clamp_j < klen {
+            sum += last_val * suffix[right_clamp_j];
+        }
+        *slot = sum;
     }
 
     // Interior: completely branchless contiguous slice dot products.
@@ -419,6 +461,27 @@ struct CachedFftKernel {
     k_im: Vec<f64>,
 }
 
+impl CachedFftKernel {
+    fn approx_bytes(&self) -> usize {
+        (self.k_re.len() + self.k_im.len()) * std::mem::size_of::<f64>()
+    }
+}
+
+fn build_wrapped_kernel_spectrum(kernel: &[f64], plan: &Radix2Plan) -> (Vec<f64>, Vec<f64>) {
+    let fft_len = plan.n;
+    // Place reversed kernel in circular order so circular convolution computes
+    // `out[i] = sum_{j=0}^{2*radius} x[i + j] * kernel[j]` without wrap-around:
+    // `b[0] = kernel[0]`, `b[fft_len - j] = kernel[j]` for `j = 1..=2*radius`.
+    let mut k_re = vec![0.0_f64; fft_len];
+    let mut k_im = vec![0.0_f64; fft_len];
+    k_re[0] = kernel[0];
+    for (j, &w) in kernel.iter().enumerate().skip(1) {
+        k_re[fft_len - j] = w;
+    }
+    plan.fft_inplace::<false>(&mut k_re, &mut k_im);
+    (k_re, k_im)
+}
+
 struct FftCache {
     plans: Vec<Rc<Radix2Plan>>,
     kernels: Vec<Rc<CachedFftKernel>>,
@@ -436,6 +499,10 @@ impl FftCache {
         }
     }
 
+    fn cached_kernel_bytes(&self) -> usize {
+        self.kernels.iter().map(|e| e.approx_bytes()).sum()
+    }
+
     fn get_or_build_plan(&mut self, fft_len: usize) -> Rc<Radix2Plan> {
         if let Some(pos) = self.plans.iter().position(|p| p.n == fft_len) {
             let plan = self.plans.remove(pos);
@@ -443,10 +510,12 @@ impl FftCache {
             return plan;
         }
         let plan = Rc::new(Radix2Plan::new(fft_len));
-        if self.plans.len() >= FFT_PLAN_CACHE_CAP {
-            self.plans.remove(0);
+        if fft_len <= FFT_MAX_CACHED_LEN {
+            if self.plans.len() >= FFT_PLAN_CACHE_CAP {
+                self.plans.remove(0);
+            }
+            self.plans.push(Rc::clone(&plan));
         }
-        self.plans.push(Rc::clone(&plan));
         plan
     }
 
@@ -462,17 +531,7 @@ impl FftCache {
 
         let (kernel, radius, fft_len) = build_kernel();
         let plan = self.get_or_build_plan(fft_len);
-
-        // Place reversed kernel in circular order so circular convolution computes
-        // `out[i] = sum_{j=0}^{2*radius} x[i + j] * kernel[j]` without wrap-around:
-        // `b[0] = kernel[0]`, `b[fft_len - j] = kernel[j]` for `j = 1..=2*radius`.
-        let mut k_re = vec![0.0_f64; fft_len];
-        let mut k_im = vec![0.0_f64; fft_len];
-        k_re[0] = kernel[0];
-        for (j, &w) in kernel.iter().enumerate().skip(1) {
-            k_re[fft_len - j] = w;
-        }
-        plan.fft_inplace::<false>(&mut k_re, &mut k_im);
+        let (k_re, k_im) = build_wrapped_kernel_spectrum(&kernel, &plan);
 
         let entry = Rc::new(CachedFftKernel {
             key,
@@ -481,10 +540,16 @@ impl FftCache {
             k_re,
             k_im,
         });
-        if self.kernels.len() >= FFT_KERNEL_CACHE_CAP {
-            self.kernels.remove(0);
+        let entry_bytes = entry.approx_bytes();
+        if fft_len <= FFT_MAX_CACHED_LEN && entry_bytes <= FFT_KERNEL_CACHE_MAX_BYTES {
+            while !self.kernels.is_empty()
+                && (self.kernels.len() >= FFT_KERNEL_CACHE_CAP
+                    || self.cached_kernel_bytes() + entry_bytes > FFT_KERNEL_CACHE_MAX_BYTES)
+            {
+                self.kernels.remove(0);
+            }
+            self.kernels.push(Rc::clone(&entry));
         }
-        self.kernels.push(Rc::clone(&entry));
         entry
     }
 }
@@ -504,9 +569,28 @@ fn convolve_fft_with_cached_kernel(
     buf_re: &mut Vec<f64>,
     buf_im: &mut Vec<f64>,
 ) -> Vec<f64> {
+    convolve_fft_with_spectrum(
+        flux,
+        cached.radius,
+        &cached.plan,
+        &cached.k_re,
+        &cached.k_im,
+        buf_re,
+        buf_im,
+    )
+}
+
+fn convolve_fft_with_spectrum(
+    flux: &[f64],
+    radius: usize,
+    plan: &Radix2Plan,
+    k_re: &[f64],
+    k_im: &[f64],
+    buf_re: &mut Vec<f64>,
+    buf_im: &mut Vec<f64>,
+) -> Vec<f64> {
     let n = flux.len();
-    let radius = cached.radius;
-    let fft_len = cached.plan.n;
+    let fft_len = plan.n;
     debug_assert!(fft_len >= n + 2 * radius);
 
     buf_re.resize(fft_len, 0.0);
@@ -520,10 +604,8 @@ fn convolve_fft_with_cached_kernel(
     buf_re[n + 2 * radius..fft_len].fill(0.0);
     buf_im[..fft_len].fill(0.0);
 
-    cached.plan.fft_inplace::<false>(&mut buf_re[..fft_len], &mut buf_im[..fft_len]);
+    plan.fft_inplace::<false>(&mut buf_re[..fft_len], &mut buf_im[..fft_len]);
 
-    let k_re = &cached.k_re;
-    let k_im = &cached.k_im;
     for k in 0..fft_len {
         let ar = buf_re[k];
         let ai = buf_im[k];
@@ -533,7 +615,7 @@ fn convolve_fft_with_cached_kernel(
         buf_im[k] = ar * bi + ai * br;
     }
 
-    cached.plan.fft_inplace::<true>(&mut buf_re[..fft_len], &mut buf_im[..fft_len]);
+    plan.fft_inplace::<true>(&mut buf_re[..fft_len], &mut buf_im[..fft_len]);
 
     buf_re[..n].to_vec()
 }
@@ -852,5 +934,166 @@ mod tests {
         // Recomputing after eviction must still match the original output bit-for-bit.
         let after_evict = CosLsf::CosG130mLp4.convolve(&flux, dv, 1260.4);
         assert_eq!(first, after_evict);
+    }
+
+    fn assert_matches_reference_with_non_finite(got: &[f64], ref_out: &[f64], label: &str) {
+        assert_eq!(got.len(), ref_out.len(), "{label}: length mismatch");
+        for (i, (&g, &r)) in got.iter().zip(ref_out.iter()).enumerate() {
+            if r.is_finite() {
+                assert!(
+                    g.is_finite() && (g - r).abs() < 1e-12,
+                    "{label} idx={i}: expected finite {r}, got {g} (diff={:.3e})",
+                    (g - r).abs()
+                );
+            } else {
+                // Collapsed boundary prefix/suffix sums turn `Inf * w + Inf * 0.0` into
+                // `Inf * (w + 0.0) = Inf`, so non-finite taps within +-radius may yield
+                // either Inf or NaN while finite pixels outside +-radius must match exactly.
+                assert!(
+                    !g.is_finite(),
+                    "{label} idx={i}: expected non-finite (ref={r}), got finite {g}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_flux_matches_reference_in_direct_and_fft_regimes() {
+        let lsf = CosLsf::CosG130mLp4;
+        let lam = 1260.4;
+
+        // 1. Direct regime (2 * R < n): non-finite at flux[n - 1] must NOT poison 0..R.
+        let n_direct = 257usize;
+        let dv_direct = 25.0;
+        let r_direct = lsf.kernel_radius(lam, dv_direct, n_direct);
+        assert!(!should_use_fft(n_direct, r_direct));
+        assert!(2 * r_direct < n_direct);
+        let k_direct = lsf.kernel(lam, dv_direct, n_direct);
+
+        for (bad_idx, bad_val) in [
+            (n_direct - 1, f64::INFINITY),
+            (n_direct - 1, f64::NEG_INFINITY),
+            (n_direct - 1, f64::NAN),
+            (0, f64::INFINITY),
+            (n_direct / 2, f64::NAN),
+            (n_direct / 2, f64::INFINITY),
+        ] {
+            let mut flux = synthetic_asymmetric_flux(n_direct);
+            flux[bad_idx] = bad_val;
+            let ref_out = convolve_reference(&flux, &k_direct);
+            let got = lsf.convolve(&flux, dv_direct, lam);
+            assert_matches_reference_with_non_finite(
+                &got,
+                &ref_out,
+                &format!("direct bad_idx={bad_idx} bad_val={bad_val}"),
+            );
+            // Explicitly assert left boundary stays finite when only flux[n - 1] is non-finite.
+            if bad_idx == n_direct - 1 {
+                assert!(
+                    got[..r_direct].iter().all(|v| v.is_finite()),
+                    "left boundary poisoned by flux[n-1]={bad_val}"
+                );
+            }
+        }
+
+        // 2. Wide-kernel FFT-eligible regime: non-finite flux must fall back to direct
+        //    so NaN/Inf stays localized to +-radius instead of poisoning the whole array.
+        let n_wide = 1024usize;
+        let dv_wide = 2.0;
+        let r_wide = lsf.kernel_radius(lam, dv_wide, n_wide);
+        assert!(should_use_fft(n_wide, r_wide));
+        assert!(2 * r_wide < n_wide);
+        let k_wide = lsf.kernel(lam, dv_wide, n_wide);
+
+        for (bad_idx, bad_val) in [
+            (n_wide - 1, f64::INFINITY),
+            (n_wide - 1, f64::NAN),
+            (n_wide / 2, f64::NAN),
+            (n_wide / 2, f64::NEG_INFINITY),
+        ] {
+            let mut flux = synthetic_asymmetric_flux(n_wide);
+            flux[bad_idx] = bad_val;
+            let ref_out = convolve_reference(&flux, &k_wide);
+            let got = lsf.convolve(&flux, dv_wide, lam);
+            assert_matches_reference_with_non_finite(
+                &got,
+                &ref_out,
+                &format!("wide bad_idx={bad_idx} bad_val={bad_val}"),
+            );
+            // Pixels strictly beyond +-radius of bad_idx must remain finite.
+            if bad_idx == n_wide - 1 {
+                assert!(got[..r_wide].iter().all(|v| v.is_finite()));
+            } else {
+                assert!(got[0].is_finite() && got[n_wide - 1].is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn fft_cache_bounds_memory_for_oversized_and_many_large_grids() {
+        // Run on a dedicated thread so FFT_CACHE starts clean.
+        std::thread::spawn(|| {
+            let lsf = CosLsf::CosG130mLp4;
+            let lam = 1260.4;
+            let dv = 5.0;
+
+            // Oversized grid: n == FFT_MAX_CACHED_LEN, so n + 2*R > FFT_MAX_CACHED_LEN
+            // and fft_len == 2 * FFT_MAX_CACHED_LEN. Must still use FFT accurately without
+            // caching the plan/kernel or growing thread-local scratch buffers.
+            let n_big = FFT_MAX_CACHED_LEN;
+            let r_big = lsf.kernel_radius(lam, dv, n_big);
+            assert!(should_use_fft(n_big, r_big));
+            assert!((n_big + 2 * r_big).next_power_of_two() > FFT_MAX_CACHED_LEN);
+
+            let flux_big = synthetic_asymmetric_flux(n_big);
+            let got_big = lsf.convolve(&flux_big, dv, lam);
+            let k_big = lsf.kernel(lam, dv, n_big);
+            let direct_big = convolve_direct_with_kernel(&flux_big, &k_big, r_big);
+            let max_diff = got_big
+                .iter()
+                .zip(&direct_big)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(max_diff < 1e-12, "oversized uncached FFT diff={max_diff:.3e}");
+
+            FFT_CACHE.with(|cell| {
+                let cache = cell.borrow();
+                assert!(cache.plans.is_empty(), "oversized plan must not be cached");
+                assert!(cache.kernels.is_empty(), "oversized kernel must not be cached");
+                assert_eq!(cache.scratch_re.capacity(), 0, "oversized scratch_re retained");
+                assert_eq!(cache.scratch_im.capacity(), 0, "oversized scratch_im retained");
+            });
+
+            // Many max-cacheable grids (fft_len == FFT_MAX_CACHED_LEN, 1 MiB per kernel):
+            // byte budget must cap retained kernel memory and scratch buffers.
+            let n_max_cached = 40_000usize;
+            let r_cached = lsf.kernel_radius(lam, dv, n_max_cached);
+            assert!(should_use_fft(n_max_cached, r_cached));
+            assert_eq!(
+                (n_max_cached + 2 * r_cached).next_power_of_two(),
+                FFT_MAX_CACHED_LEN
+            );
+            let flux_cached = synthetic_asymmetric_flux(n_max_cached);
+            for k in 0..8 {
+                let out = lsf.convolve(&flux_cached, dv, 1150.0 + k as f64 * 15.0);
+                assert_eq!(out.len(), n_max_cached);
+            }
+
+            FFT_CACHE.with(|cell| {
+                let cache = cell.borrow();
+                assert!(
+                    cache.cached_kernel_bytes() <= FFT_KERNEL_CACHE_MAX_BYTES,
+                    "kernel cache bytes {} exceeded budget {}",
+                    cache.cached_kernel_bytes(),
+                    FFT_KERNEL_CACHE_MAX_BYTES
+                );
+                assert!(cache.kernels.len() <= FFT_KERNEL_CACHE_CAP);
+                assert!(cache.plans.iter().all(|p| p.n <= FFT_MAX_CACHED_LEN));
+                assert!(cache.scratch_re.capacity() <= FFT_MAX_CACHED_LEN);
+                assert!(cache.scratch_im.capacity() <= FFT_MAX_CACHED_LEN);
+            });
+        })
+        .join()
+        .expect("fft cache memory-bound test thread panicked");
     }
 }
