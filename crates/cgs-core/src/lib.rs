@@ -89,6 +89,7 @@ pub mod prospector_toolkit;
 pub mod proto_disk;
 pub mod pyneb_toolkit;
 pub mod radio;
+pub mod ramses_toolkit;
 pub mod raycast;
 pub mod regions;
 pub mod reionization;

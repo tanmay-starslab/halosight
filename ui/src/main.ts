@@ -961,6 +961,7 @@ function bootstrap(): void {
   let openPpxfToolkit = (_opts?: { fullWindow?: boolean; preset?: string }): void => {};
   let openProspectorToolkit = (_opts?: { popout?: boolean; preset?: string | null }): void => {};
   let openCigaleToolkit = (): void => {};
+  let openRamsesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openSedFitter = (): void => {};
   let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
@@ -1457,6 +1458,12 @@ function bootstrap(): void {
     'cigaleToolkit',
     () => import('./components/CigaleToolkitModal'),
     (m) => new m.CigaleToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const ramsesToolkitModal = createLazyModal(
+    'ramsesToolkit',
+    () => import('./components/RamsesToolkitModal'),
+    (m) => new m.RamsesToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const sedFitterModal = createLazyModal(
@@ -2497,6 +2504,11 @@ function bootstrap(): void {
       case 'cigale-toolkit':
       case 'pcigale':
         openCigaleToolkit();
+        return true;
+      case 'ramses':
+      case 'ramses-toolkit':
+      case 'pymses':
+        openRamsesToolkit({ presetId: presetId ?? undefined });
         return true;
       case 'neutron-star':
       case 'tov':
@@ -3623,6 +3635,10 @@ function bootstrap(): void {
     void cigaleToolkitModal.open();
   };
 
+  openRamsesToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
+    void ramsesToolkitModal.open(opts);
+  };
+
   openSedFitter = () => {
     void sedFitterModal.open();
   };
@@ -4602,6 +4618,7 @@ function bootstrap(): void {
     onOpenPpxfToolkit: () => openPpxfToolkit(),
     onOpenProspectorToolkit: () => openProspectorToolkit(),
     onOpenCigaleToolkit: () => openCigaleToolkit(),
+    onOpenRamsesToolkit: () => openRamsesToolkit(),
     onOpenSedFitter: () => openSedFitter(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenScaleLadder: () => openScaleLadder(),

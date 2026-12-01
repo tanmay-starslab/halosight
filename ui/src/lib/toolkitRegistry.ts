@@ -33,7 +33,8 @@ export type FlagshipToolkitId =
   | 'vpfit'
   | 'ppxf'
   | 'pyneb'
-  | 'cigale';
+  | 'cigale'
+  | 'ramses';
 
 export type ToolkitId = FlagshipToolkitId | (string & {});
 
@@ -262,6 +263,30 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     deepLinkLabId: 'cigale-toolkit',
     keywords: ['cigale', 'pcigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio'],
   },
+  {
+    id: 'ramses',
+    name: 'RAMSES / Pymses',
+    domain: 'dynamics',
+    domainLabel: 'AMR Octree Hydrodynamics',
+    summary: 'Adaptive octree refinement, Truelove Jeans floor, and RT/MHD turbulent star formation.',
+    citation: 'Teyssier (2002), A&A, 385, 337; Rosdahl et al. (2013), MNRAS, 436, 2188',
+    bibtex: `@article{Teyssier2002Ramses,
+  author  = {Teyssier, Romain},
+  title   = {Cosmological hydrodynamics with adaptive mesh refinement. A new high resolution code called RAMSES},
+  journal = {A&A},
+  year    = {2002},
+  volume  = {385},
+  pages   = {337--364},
+  doi     = {10.1051/0004-6361:20011817}
+}`,
+    nativeEngineLabel: 'Instant Rust AMR Octree Solver',
+    externalCodeName: 'RAMSES / Pymses / yt',
+    installCmd: 'pip install pymses yt',
+    canonicalDeckFilename: 'ramses.nml',
+    supportsPopout: true,
+    deepLinkLabId: 'ramses-toolkit',
+    keywords: ['ramses', 'pymses', 'amr', 'octree', 'truelove', 'jeans', 'mhd', 'rt', 'mach'],
+  },
 ] as const;
 
 const registryMap = new Map<string, ExternalToolkitSpec>();
@@ -282,6 +307,9 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   pyneb_toolkit: 'pyneb',
   'cigale-toolkit': 'cigale',
   pcigale: 'cigale',
+  'ramses-toolkit': 'ramses',
+  pymses: 'ramses',
+  'ramses-pymses': 'ramses',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
@@ -523,6 +551,28 @@ export function generateCanonicalDeckPreview(
         `    normalise = False`,
         `  [[redshifting]]`,
         `    redshift = ${z.toFixed(4)}`,
+      ].join('\n');
+
+    case 'ramses':
+      return [
+        `! ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `! Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `&RUN_PARAMS`,
+        `cosmo=.true.`,
+        `hydro=.true.`,
+        `rt=.true.`,
+        `/`,
+        `&AMR_PARAMS`,
+        `levelmin=8`,
+        `levelmax=18`,
+        `boxlen=25.0`,
+        `/`,
+        `&PHYSICS_PARAMS`,
+        `T2_star=100.0`,
+        `g_star=2.0`,
+        `n_star=10.0`,
+        `eps_star=0.02`,
+        `/`,
       ].join('\n');
 
     default:

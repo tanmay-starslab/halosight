@@ -65,6 +65,7 @@ export type LabHubActionKey =
   | 'onOpenPpxfToolkit'
   | 'onOpenProspectorToolkit'
   | 'onOpenCigaleToolkit'
+  | 'onOpenRamsesToolkit'
   | 'onOpenSedFitter'
   | 'onOpenTimeSeries'
   | 'onOpenScaleLadder'
@@ -412,6 +413,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'jwst-prism',
     keywords: ['cigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio', 'pcigale'],
+  },
+  {
+    id: 'ramses-toolkit',
+    actionKey: 'onOpenRamsesToolkit',
+    title: 'RAMSES / Pymses AMR Studio',
+    description: 'Adaptive octree refinement, Truelove Jeans floor, RT/MHD turbulent SFE, and ramses.nml export.',
+    category: 'galaxy-ism',
+    icon: 'sliders',
+    keywords: ['ramses', 'pymses', 'amr', 'octree', 'truelove', 'jeans', 'mhd', 'rt', 'mach', 'nml'],
   },
   {
     id: 'sed-fitter',
