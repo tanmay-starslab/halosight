@@ -376,6 +376,7 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     assert.equal(controller.isVisible(), true);
 
     mockDoc.dispatch('pointerout', { target: btn, relatedTarget: mockDoc.body });
+    await wait(180);
     assert.equal(controller.isVisible(), false);
   });
 
@@ -583,8 +584,39 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
 
     // Leave B
     mockDoc.dispatch('pointerout', { target: btnB, relatedTarget: mockDoc.body });
+    await wait(180);
     assert.equal(controller.isVisible(), false);
     assert.equal(btnB.getAttribute('aria-describedby'), 'desc-b', 'Anchor B aria-describedby must be restored');
+  });
+
+  it('satisfies WCAG 1.4.13 (Hoverable): stays visible when pointer moves onto tooltip card and hides after leaving', async () => {
+    const btn = mockDoc.createElement('button');
+    btn.setAttribute('data-tip-title', 'Hoverable Tooltip');
+    mockDoc.body.appendChild(btn);
+
+    controller.install();
+    const tipEl = controller.getTooltipElement() as unknown as MockElement;
+    const titleSlot = tipEl.children[0].children[0];
+
+    // Show tooltip by hovering anchor
+    mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+    await wait(150);
+    assert.equal(controller.isVisible(), true);
+
+    // Leave anchor into gap (grace timer starts, tooltip remains visible during grace window)
+    mockDoc.dispatch('pointerout', { target: btn, relatedTarget: mockDoc.body });
+    assert.equal(controller.isVisible(), true);
+
+    // Pointer arrives on tooltip card before grace window expires -> cancels hide
+    await wait(50);
+    mockDoc.dispatch('pointerover', { target: titleSlot, pointerType: 'mouse' });
+    await wait(180);
+    assert.equal(controller.isVisible(), true, 'tooltip must remain visible while hovered');
+
+    // Leaving tooltip card hides after grace window
+    mockDoc.dispatch('pointerout', { target: titleSlot, relatedTarget: mockDoc.body });
+    await wait(180);
+    assert.equal(controller.isVisible(), false, 'tooltip must hide after pointer leaves tooltip card');
   });
 
   it('renders math typography via XSS-safe formatMathHtml() with cgs-math class across tooltip slots', async () => {

@@ -407,10 +407,16 @@ export function spectrumTableToIonSpectrum(table: ParsedSpectrumTable): IonSpect
 
   const xLabelLower = table.xLabel.toLowerCase();
   const isWavelengthAxis =
-    /(wave|lam|ang|nm|um|micron)/.test(xLabelLower) ||
+    /(wave|lam|ang|micron|\u03bcm|\u00b5m|(?:^|[^a-z])(?:nm|um)(?![a-z]))/.test(xLabelLower) ||
     (!/(vel|kms|km\/s|dv)/.test(xLabelLower) && minX > 100 && maxX > minX);
 
-  const wavelengthA = isWavelengthAxis && midX > 0 ? midX : 1215.67;
+  const wavelengthToAngstromScale = /(?:micron|\u03bcm|\u00b5m|(?:^|[^a-z])um(?![a-z]))/.test(xLabelLower)
+    ? 1e4
+    : /(?:nanometer|(?:^|[^a-z])nm(?![a-z]))/.test(xLabelLower)
+      ? 10
+      : 1;
+
+  const wavelengthA = isWavelengthAxis && midX > 0 ? midX * wavelengthToAngstromScale : 1215.67;
   const velocity = new Float32Array(pairs.length);
   for (let i = 0; i < pairs.length; i++) {
     if (isWavelengthAxis && midX > 0) {

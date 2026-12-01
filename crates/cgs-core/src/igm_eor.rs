@@ -1732,9 +1732,11 @@ fn synthesize_highz_igm_skewers(
                 delta_sk[i] = d;
                 temp_sk[i] = t;
 
-                // Fluctuating Gunn-Peterson Approximation (FGPA): tau ~ Delta^2 * T^-0.7
+                // Fluctuating Gunn-Peterson Approximation (FGPA): tau ~ Delta^2 * T^-0.7.
+                // `t` already includes the Hui-Gnedin T(Delta) = T_0 * Delta^(gamma - 1) scaling,
+                // so `(t0_k / t)^0.7` supplies the Delta^(-0.7*(gamma - 1)) factor without double-counting.
                 let tau_fgpa =
-                    target_tau0 * 0.62 * d.powf(2.0 - 0.7 * (gamma - 1.0)) * (t0_k / t).powf(0.7) * patch_mod[i];
+                    target_tau0 * 0.62 * (d * d) * (t0_k / t).powf(0.7) * patch_mod[i];
                 tau_raw[i] = tau_fgpa.max(1e-6);
             }
 
@@ -2925,8 +2927,10 @@ pub fn compute_eor_21cm_analysis(req: &Eor21cmRequest) -> Eor21cmResult {
         }
     }
 
-    // Build Zel'dovich RSD gradient cube (1/H) dv_par / dr_par = -(k_z^2 / k^2) * delta_m(k)
-    let rsd_cube: Vec<f64> = if req.include_rsd {
+    // Build Zel'dovich RSD gradient cube (1/H) dv_par / dr_par = -(k_z^2 / k^2) * delta_m(k).
+    // Inverse-FFT the unnormalized Fourier field now while `delta_k` is intact, then apply the
+    // exact same `target_rms / raw_rms` normalization as `delta_m_cube` below.
+    let mut rsd_raw_k: Option<Vec<Complex64>> = if req.include_rsd {
         let mut rsd_k = vec![Complex64::default(); n3];
         for ix in 0..n {
             let kx = signed_freq(ix);
@@ -2944,9 +2948,9 @@ pub fn compute_eor_21cm_analysis(req: &Eor21cmRequest) -> Eor21cmResult {
             }
         }
         fft_3d_radix2(&mut rsd_k, n, n, n, true);
-        rsd_k.into_iter().map(|c| c.re.clamp(-0.65, 1.5)).collect()
+        Some(rsd_k)
     } else {
-        vec![0.0_f64; n3]
+        None
     };
 
     // Build smoothed density field for excursion-set ionized H II bubbles
@@ -2977,10 +2981,19 @@ pub fn compute_eor_21cm_analysis(req: &Eor21cmRequest) -> Eor21cmResult {
         .sqrt()
         .max(1e-12);
     let target_rms = (0.22 * growth).clamp(0.08, 0.45);
+    let delta_scale = target_rms / raw_rms;
     let delta_m_cube: Vec<f64> = delta_real_k
         .iter()
-        .map(|c| (c.re * (target_rms / raw_rms)).clamp(-0.92, 6.0))
+        .map(|c| (c.re * delta_scale).clamp(-0.92, 6.0))
         .collect();
+    let rsd_cube: Vec<f64> = if let Some(rsd_k) = rsd_raw_k.take() {
+        rsd_k
+            .into_iter()
+            .map(|c| (c.re * delta_scale).clamp(-0.65, 1.5))
+            .collect()
+    } else {
+        vec![0.0_f64; n3]
+    };
 
     // Excursion-set ionization field: ionize the highest-density smoothed peaks to match exact target_x_hii
     let x_hii_cube: Vec<f64> = if target_x_hii <= 1e-9 {
@@ -3787,5 +3800,89 @@ mod tests {
             .map(|(a, b)| (a.re - b.re).abs().max((a.im - b.im).abs()))
             .fold(0.0_f64, f64::max);
         assert!(max_inv_err < 1e-11, "igm_eor 3D FFT inverse max err = {max_inv_err:.3e}");
+    }
+
+    #[test]
+    fn test_fgpa_skewer_optical_depth_does_not_double_count_temperature_density_exponent() {
+        // At z = 3.0 (< 4.7), patchy_strength = 0 so patch_mod == 1.0 everywhere.
+        // Periodic Gaussian thermal Doppler broadening conserves the integrated (mean) optical depth
+        // because the k = 0 Fourier kernel weight is 1.0. Thus the mean tau across all pixels must
+        // match the exact FGPA formula: target_tau0 * 0.62 * Delta^2 * (T_0 / T)^0.7.
+        let z = 3.0;
+        let t0_k = 12_000.0;
+        let gamma = 1.5;
+        let ens = synthesize_highz_igm_skewers(z, 16, 256, 80.0, t0_k, gamma, 42);
+        let target_tau0 = empirical_tau_eff_target(z);
+
+        let mean_tau_actual: f64 = ens
+            .tau_hi_skewers
+            .iter()
+            .flat_map(|sk| sk.iter().copied())
+            .sum::<f64>()
+            / (ens.all_delta.len() as f64);
+
+        let mean_tau_fgpa: f64 = ens
+            .all_delta
+            .iter()
+            .zip(ens.all_temp.iter())
+            .map(|(&d, &t)| (target_tau0 * 0.62 * (d * d) * (t0_k / t).powf(0.7)).max(1e-6))
+            .sum::<f64>()
+            / (ens.all_delta.len() as f64);
+
+        let mean_tau_double_counted: f64 = ens
+            .all_delta
+            .iter()
+            .zip(ens.all_temp.iter())
+            .map(|(&d, &t)| {
+                (target_tau0 * 0.62 * d.powf(2.0 - 0.7 * (gamma - 1.0)) * (t0_k / t).powf(0.7))
+                    .max(1e-6)
+            })
+            .sum::<f64>()
+            / (ens.all_delta.len() as f64);
+
+        // Allow a small (~2%) positive bias from clamping slight FFT ringing in deep voids to 1e-7.
+        let rel_err = (mean_tau_actual - mean_tau_fgpa).abs() / mean_tau_fgpa;
+        assert!(
+            rel_err < 0.03,
+            "FGPA mean optical depth mismatch: actual={mean_tau_actual:.6e}, expected={mean_tau_fgpa:.6e}, double_counted={mean_tau_double_counted:.6e}, rel_err={rel_err:.3e}"
+        );
+        assert!(
+            (mean_tau_actual - mean_tau_double_counted).abs() / mean_tau_fgpa > 0.25,
+            "Test should distinguish true FGPA from double-counted exponent: actual={mean_tau_actual:.6e}, double_counted={mean_tau_double_counted:.6e}"
+        );
+    }
+
+    #[test]
+    fn test_eor_21cm_rsd_matches_kaiser_variance_boost_consistently_across_grid_sizes() {
+        // For a fully neutral IGM (x_HII = 0, T_s >> T_CMB), linear Kaiser (1987) RSD boosts
+        // delta T_b variance by <(1 + mu^2)^2> = 28/15 ~= 1.867 independent of grid resolution N.
+        // Without rescaling rsd_cube by target_rms / raw_rms, the RSD amplitude is grid-size
+        // dependent and breaks Kaiser anisotropy.
+        for grid_n in [16usize, 32usize] {
+            let base = Eor21cmRequest {
+                redshift: 8.0,
+                grid_n,
+                box_size_hmpc: 200.0,
+                mean_x_hii: 0.0,
+                spin_regime: SpinTempRegime::Saturated,
+                spin_temp_k: None,
+                include_rsd: false,
+                fov_deg: 20.0,
+                seed: 2026,
+            };
+            let no_rsd = compute_eor_21cm_analysis(&base);
+            let with_rsd = compute_eor_21cm_analysis(&Eor21cmRequest {
+                include_rsd: true,
+                ..base
+            });
+
+            let var_ratio = (with_rsd.tb_rms_mk / no_rsd.tb_rms_mk.max(1e-9)).powi(2);
+            assert!(
+                (1.35..=2.40).contains(&var_ratio),
+                "grid_n={grid_n}: Kaiser RSD variance boost ratio {var_ratio:.3} outside physical range [1.35, 2.40] around 28/15 = 1.867 (rms_no_rsd={:.3}, rms_rsd={:.3})",
+                no_rsd.tb_rms_mk,
+                with_rsd.tb_rms_mk
+            );
+        }
     }
 }

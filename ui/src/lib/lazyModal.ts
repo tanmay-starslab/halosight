@@ -15,6 +15,10 @@ export interface LazyModalOptions<T extends ModalHandle> {
   mountRoot: HTMLElement;
   /** Optional custom open-state probe (defaults to `instance.isOpen()` or `instance.isModalOpen()`). */
   isOpen?: (instance: T) => boolean;
+  /** Optional open-state probe used while the chunk is not yet loaded (for store-driven modals). */
+  isOpenWhenUnloaded?: () => boolean;
+  /** Optional close handler used when closing while the chunk is not yet loaded (e.g. resetting store flags). */
+  onCloseWhenUnloaded?: (opts?: { silent?: boolean }) => void;
   nonExclusive?: boolean;
   dismissOnEscape?: boolean;
   suppressShortcuts?: boolean;
@@ -100,14 +104,19 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
 
   const isOpen = (): boolean => {
     if (pendingOpen) return true;
-    return instance ? checkOpen(instance) : false;
+    if (instance) return checkOpen(instance);
+    return opts.isOpenWhenUnloaded ? opts.isOpenWhenUnloaded() : false;
   };
 
   const close = (closeOpts?: { silent?: boolean }): void => {
     openToken += 1;
     pendingOpen = false;
-    if (instance && checkOpen(instance)) {
-      instance.close(closeOpts);
+    if (instance) {
+      if (checkOpen(instance)) {
+        instance.close(closeOpts);
+      }
+    } else if (opts.onCloseWhenUnloaded) {
+      opts.onCloseWhenUnloaded(closeOpts);
     }
   };
 

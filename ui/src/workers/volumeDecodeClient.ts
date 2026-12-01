@@ -39,6 +39,13 @@ interface PendingJob {
   t0: number;
 }
 
+class VolumeDecodeDisposedError extends Error {
+  constructor() {
+    super('VolumeDecodeClient disposed');
+    this.name = 'VolumeDecodeDisposedError';
+  }
+}
+
 export class VolumeDecodeClient {
   private worker: Worker | null = null;
   private workerEnabled = false;
@@ -87,16 +94,13 @@ export class VolumeDecodeClient {
       };
       worker.onerror = () => {
         // Degrade cleanly to synchronous fallback if worker script fails at runtime.
-        this.workerEnabled = false;
-        this.fallbackUsed = true;
-        if (this.worker) {
-          this.worker.terminate();
-          this.worker = null;
-        }
-        for (const [, job] of this.pending) {
-          job.reject(new Error('Volume decode WebWorker errored; falling back to main thread'));
-        }
-        this.pending.clear();
+        this.handleWorkerFailure('Volume decode WebWorker errored; falling back to main thread');
+      };
+      worker.onmessageerror = () => {
+        // Degrade cleanly if worker message deserialization fails.
+        this.handleWorkerFailure(
+          'Volume decode WebWorker message deserialization failed; falling back to main thread',
+        );
       };
 
       this.worker = worker;
@@ -108,6 +112,20 @@ export class VolumeDecodeClient {
       this.fallbackUsed = true;
       return false;
     }
+  }
+
+  private handleWorkerFailure(reason: string): void {
+    this.workerEnabled = false;
+    this.fallbackUsed = true;
+    if (this.worker) {
+      this.worker.terminate();
+      this.worker = null;
+    }
+    const err = new Error(reason);
+    for (const [, job] of this.pending) {
+      job.reject(err);
+    }
+    this.pending.clear();
   }
 
   private recordStats(bytes: number, elapsedMs: number): void {
@@ -147,12 +165,17 @@ export class VolumeDecodeClient {
             buffer,
             options,
           };
-          this.worker!.postMessage(req, [buffer]);
+          try {
+            this.worker!.postMessage(req, [buffer]);
+          } catch (postErr) {
+            this.pending.delete(id);
+            reject(postErr);
+          }
         });
         return result;
       } catch (err) {
         // If the buffer was not detached (postMessage failed before transfer), fall back synchronously
-        if (buffer.byteLength > 0) {
+        if (!(err instanceof VolumeDecodeDisposedError) && buffer.byteLength > 0) {
           this.fallbackUsed = true;
           const tSync = performance.now();
           const res = decodeVolumeBufferCore(buffer, options);
@@ -199,11 +222,16 @@ export class VolumeDecodeClient {
             buffer,
             options,
           };
-          this.worker!.postMessage(req, [buffer]);
+          try {
+            this.worker!.postMessage(req, [buffer]);
+          } catch (postErr) {
+            this.pending.delete(id);
+            reject(postErr);
+          }
         });
         return result;
       } catch (err) {
-        if (buffer.byteLength > 0) {
+        if (!(err instanceof VolumeDecodeDisposedError) && buffer.byteLength > 0) {
           this.fallbackUsed = true;
           const tSync = performance.now();
           const res = decodeSvoBrickBufferCore(buffer, options);
@@ -239,6 +267,11 @@ export class VolumeDecodeClient {
       this.worker = null;
     }
     this.workerEnabled = false;
+    this.initialized = false;
+    const err = new VolumeDecodeDisposedError();
+    for (const [, job] of this.pending) {
+      job.reject(err);
+    }
     this.pending.clear();
   }
 }

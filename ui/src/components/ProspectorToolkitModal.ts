@@ -318,6 +318,7 @@ export class ProspectorToolkitModal {
     }
     this.ensureDom();
     this.el.hidden = false;
+    this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.toggle('toolkit-popout-overlay', this.popoutMode);
     this.openState = true;
@@ -372,6 +373,7 @@ export class ProspectorToolkitModal {
     if (!this.openState) return;
     this.openState = false;
     this.el.hidden = true;
+    this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     document.removeEventListener('keydown', this.handleKeyDown);
     if (this.runTimer !== null) {
