@@ -14,9 +14,12 @@ use crate::stretch::{
     compute_stretch_limits, minmax_limits, percentile_limits, quantize_with_stretch, StretchMode,
 };
 use crate::volume::VolumeField;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Physical unit family used to decide whether two fields share a quantitative locked
 /// display range (`same_units = true`) or require matched independent foreground ZScale
@@ -751,96 +754,324 @@ impl Complex {
     }
 }
 
-/// In-place 1D radix-2 Cooley-Tukey FFT (requires `buf.len().is_power_of_two()`).
-fn fft_1d_radix2(buf: &mut [Complex], inverse: bool) {
-    let n = buf.len();
-    if n <= 1 {
-        return;
-    }
-    // Bit-reversal permutation
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while (j & bit) != 0 {
+/// Cached 1D radix-2 FFT plan (bit-reversal table + exact per-stage twiddle factors).
+struct Radix2Plan {
+    n: usize,
+    bit_rev: Vec<usize>,
+    twiddles_fwd: Vec<Complex>,
+    twiddles_inv: Vec<Complex>,
+}
+
+impl Radix2Plan {
+    fn new(n: usize) -> Self {
+        debug_assert!(n.is_power_of_two());
+        let mut bit_rev = vec![0usize; n];
+        let mut j = 0usize;
+        for slot in bit_rev.iter_mut().skip(1) {
+            let mut bit = n >> 1;
+            while (j & bit) != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
             j ^= bit;
-            bit >>= 1;
+            *slot = j;
         }
-        j ^= bit;
-        if i < j {
-            buf.swap(i, j);
+
+        let mut twiddles_fwd = vec![Complex::default(); n.saturating_sub(1)];
+        let mut twiddles_inv = vec![Complex::default(); n.saturating_sub(1)];
+        let mut len = 2usize;
+        while len <= n {
+            let half = len >> 1;
+            let offset = half - 1;
+            let step = 2.0 * PI / (len as f64);
+            for k in 0..half {
+                let ang = step * (k as f64);
+                let (s, c) = ang.sin_cos();
+                twiddles_fwd[offset + k] = Complex::new(c, -s);
+                twiddles_inv[offset + k] = Complex::new(c, s);
+            }
+            len <<= 1;
+        }
+
+        Self {
+            n,
+            bit_rev,
+            twiddles_fwd,
+            twiddles_inv,
         }
     }
 
-    let sign = if inverse { 1.0 } else { -1.0 };
-    let mut len = 2usize;
-    while len <= n {
-        let ang = sign * 2.0 * PI / (len as f64);
-        let wlen = Complex::new(ang.cos(), ang.sin());
-        let half = len >> 1;
-        for chunk in buf.chunks_exact_mut(len) {
-            let mut w = Complex::new(1.0, 0.0);
-            for k in 0..half {
-                let u = chunk[k];
-                let v = chunk[k + half].mul(w);
-                chunk[k] = u.add(v);
-                chunk[k + half] = u.sub(v);
-                w = w.mul(wlen);
+    #[inline]
+    fn fft_in_place(&self, buf: &mut [Complex], inverse: bool) {
+        let n = self.n;
+        debug_assert_eq!(buf.len(), n);
+        if n <= 1 {
+            return;
+        }
+
+        for (i, &j) in self.bit_rev.iter().enumerate() {
+            if i < j {
+                buf.swap(i, j);
             }
         }
-        len <<= 1;
-    }
 
-    if inverse {
-        let inv_n = 1.0 / (n as f64);
-        for c in buf.iter_mut() {
-            c.re *= inv_n;
-            c.im *= inv_n;
+        let twiddles = if inverse {
+            &self.twiddles_inv
+        } else {
+            &self.twiddles_fwd
+        };
+
+        let mut len = 2usize;
+        while len <= n {
+            let half = len >> 1;
+            let stage_tw = &twiddles[half - 1..half - 1 + half];
+            for chunk in buf.chunks_exact_mut(len) {
+                let (lo, hi) = chunk.split_at_mut(half);
+                for k in 0..half {
+                    let u = lo[k];
+                    let v = hi[k].mul(stage_tw[k]);
+                    lo[k] = u.add(v);
+                    hi[k] = u.sub(v);
+                }
+            }
+            len <<= 1;
+        }
+
+        if inverse {
+            let inv_n = 1.0 / (n as f64);
+            for c in buf.iter_mut() {
+                c.re *= inv_n;
+                c.im *= inv_n;
+            }
         }
     }
 }
 
-/// Exact 1D DFT fallback for non-power-of-two dimensions.
+fn get_or_build_radix2_plan(n: usize) -> Arc<Radix2Plan> {
+    static RADIX2_CACHE: OnceLock<Mutex<HashMap<usize, Arc<Radix2Plan>>>> = OnceLock::new();
+    let cache = RADIX2_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(p) = guard.get(&n) {
+            return Arc::clone(p);
+        }
+    }
+    let built = Arc::new(Radix2Plan::new(n));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(n, Arc::clone(&built));
+    }
+    built
+}
+
+/// Cached O(N log N) Bluestein chirp-Z FFT plan for arbitrary non-power-of-two lengths.
+struct BluesteinPlan {
+    n: usize,
+    m: usize,
+    radix2: Arc<Radix2Plan>,
+    chirp_fwd: Vec<Complex>,
+    chirp_inv: Vec<Complex>,
+    b_hat_fwd: Vec<Complex>,
+    b_hat_inv: Vec<Complex>,
+}
+
+impl BluesteinPlan {
+    fn new(n: usize) -> Self {
+        let m = (2 * n - 1).next_power_of_two();
+        let radix2 = get_or_build_radix2_plan(m);
+
+        let two_n = (2 * n) as u64;
+        let inv_n_pi = PI / (n as f64);
+        let mut chirp_fwd = Vec::with_capacity(n);
+        let mut chirp_inv = Vec::with_capacity(n);
+        for k in 0..n {
+            let k_u64 = k as u64;
+            let rem = (k_u64.wrapping_mul(k_u64)) % two_n;
+            let ang = inv_n_pi * (rem as f64);
+            let (s, c) = ang.sin_cos();
+            chirp_fwd.push(Complex::new(c, -s));
+            chirp_inv.push(Complex::new(c, s));
+        }
+
+        let mut b_hat_fwd = vec![Complex::default(); m];
+        let mut b_hat_inv = vec![Complex::default(); m];
+        b_hat_fwd[0] = Complex::new(1.0, 0.0);
+        b_hat_inv[0] = Complex::new(1.0, 0.0);
+        for k in 1..n {
+            let cf = chirp_fwd[k].conj();
+            let ci = chirp_inv[k].conj();
+            b_hat_fwd[k] = cf;
+            b_hat_fwd[m - k] = cf;
+            b_hat_inv[k] = ci;
+            b_hat_inv[m - k] = ci;
+        }
+        radix2.fft_in_place(&mut b_hat_fwd, false);
+        radix2.fft_in_place(&mut b_hat_inv, false);
+
+        Self {
+            n,
+            m,
+            radix2,
+            chirp_fwd,
+            chirp_inv,
+            b_hat_fwd,
+            b_hat_inv,
+        }
+    }
+
+    #[inline]
+    fn execute(&self, buf: &mut [Complex], scratch: &mut [Complex], inverse: bool) {
+        let n = self.n;
+        let m = self.m;
+        debug_assert_eq!(buf.len(), n);
+        debug_assert!(scratch.len() >= m);
+        let a = &mut scratch[..m];
+
+        let (chirp, b_hat) = if inverse {
+            (&self.chirp_inv, &self.b_hat_inv)
+        } else {
+            (&self.chirp_fwd, &self.b_hat_fwd)
+        };
+
+        for k in 0..n {
+            a[k] = buf[k].mul(chirp[k]);
+        }
+        a[n..m].fill(Complex::default());
+
+        self.radix2.fft_in_place(a, false);
+        for j in 0..m {
+            a[j] = a[j].mul(b_hat[j]);
+        }
+        self.radix2.fft_in_place(a, true);
+
+        if inverse {
+            let inv_n = 1.0 / (n as f64);
+            for k in 0..n {
+                let c = a[k].mul(chirp[k]);
+                buf[k] = Complex::new(c.re * inv_n, c.im * inv_n);
+            }
+        } else {
+            for k in 0..n {
+                buf[k] = a[k].mul(chirp[k]);
+            }
+        }
+    }
+}
+
+enum DftPlan1D {
+    Radix2(Arc<Radix2Plan>),
+    Bluestein(BluesteinPlan),
+}
+
+impl DftPlan1D {
+    fn new(n: usize) -> Self {
+        if n <= 1 || n.is_power_of_two() {
+            Self::Radix2(get_or_build_radix2_plan(n.max(1)))
+        } else {
+            Self::Bluestein(BluesteinPlan::new(n))
+        }
+    }
+
+    #[inline]
+    fn scratch_len(&self) -> usize {
+        match self {
+            Self::Radix2(_) => 0,
+            Self::Bluestein(b) => b.m,
+        }
+    }
+
+    #[inline]
+    fn execute(&self, buf: &mut [Complex], scratch: &mut [Complex], inverse: bool) {
+        if buf.len() <= 1 {
+            return;
+        }
+        match self {
+            Self::Radix2(plan) => plan.fft_in_place(buf, inverse),
+            Self::Bluestein(plan) => plan.execute(buf, scratch, inverse),
+        }
+    }
+}
+
+fn get_or_build_dft_plan(n: usize) -> Arc<DftPlan1D> {
+    static DFT_CACHE: OnceLock<Mutex<HashMap<usize, Arc<DftPlan1D>>>> = OnceLock::new();
+    let cache = DFT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(p) = guard.get(&n) {
+            return Arc::clone(p);
+        }
+    }
+    let built = Arc::new(DftPlan1D::new(n));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(n, Arc::clone(&built));
+    }
+    built
+}
+
+/// Exact O(N log N) 1D DFT (radix-2 Cooley-Tukey for power-of-two lengths,
+/// cached Bluestein chirp-Z FFT for arbitrary non-power-of-two lengths).
+#[allow(dead_code)]
 fn dft_1d(buf: &mut [Complex], inverse: bool) {
     let n = buf.len();
     if n <= 1 {
         return;
     }
-    if n.is_power_of_two() {
-        fft_1d_radix2(buf, inverse);
-        return;
-    }
-    let sign = if inverse { 1.0 } else { -1.0 };
-    let scale = if inverse { 1.0 / (n as f64) } else { 1.0 };
-    let mut out = vec![Complex::default(); n];
-    for (k, out_k) in out.iter_mut().enumerate() {
-        let mut sum = Complex::default();
-        let base_ang = sign * 2.0 * PI * (k as f64) / (n as f64);
-        for (t, &x) in buf.iter().enumerate() {
-            let ang = base_ang * (t as f64);
-            sum = sum.add(x.mul(Complex::new(ang.cos(), ang.sin())));
-        }
-        *out_k = Complex::new(sum.re * scale, sum.im * scale);
-    }
-    buf.copy_from_slice(&out);
+    let plan = get_or_build_dft_plan(n);
+    let mut scratch = vec![Complex::default(); plan.scratch_len()];
+    plan.execute(buf, &mut scratch, inverse);
+}
+
+/// Cache-blocked parallel rectangular transpose: `src (rows x cols)` -> `dst (cols x rows)`.
+fn transpose_rect_par(src: &[Complex], dst: &mut [Complex], rows: usize, cols: usize) {
+    debug_assert_eq!(src.len(), rows * cols);
+    debug_assert_eq!(dst.len(), rows * cols);
+    const TILE: usize = 16;
+    let strip_cols = TILE.min(cols).max(1);
+    dst.par_chunks_mut(strip_cols * rows)
+        .enumerate()
+        .for_each(|(strip_idx, dst_strip)| {
+            let c0 = strip_idx * strip_cols;
+            let local_cols = dst_strip.len() / rows;
+            let mut r0 = 0usize;
+            while r0 < rows {
+                let r_end = (r0 + TILE).min(rows);
+                for lc in 0..local_cols {
+                    let c = c0 + lc;
+                    let dst_row = lc * rows;
+                    for r in r0..r_end {
+                        dst_strip[dst_row + r] = src[r * cols + c];
+                    }
+                }
+                r0 = r_end;
+            }
+        });
 }
 
 fn fft_2d(grid: &mut [Complex], width: usize, height: usize, inverse: bool) {
-    // Transform rows
-    for y in 0..height {
-        let row = &mut grid[y * width..(y + 1) * width];
-        dft_1d(row, inverse);
-    }
-    // Transform columns
-    let mut col = vec![Complex::default(); height];
-    for x in 0..width {
-        for y in 0..height {
-            col[y] = grid[y * width + x];
-        }
-        dft_1d(&mut col, inverse);
-        for y in 0..height {
-            grid[y * width + x] = col[y];
-        }
-    }
+    debug_assert_eq!(grid.len(), width * height);
+    let plan_row = get_or_build_dft_plan(width);
+    let plan_col = if height == width {
+        Arc::clone(&plan_row)
+    } else {
+        get_or_build_dft_plan(height)
+    };
+
+    // 1. Parallel row transforms (contiguous, one reusable Bluestein scratch per Rayon thread)
+    let row_scratch_len = plan_row.scratch_len();
+    grid.par_chunks_exact_mut(width)
+        .for_each_init(|| vec![Complex::default(); row_scratch_len], |scratch, row| {
+            plan_row.execute(row, scratch, inverse);
+        });
+
+    // 2. Parallel transpose -> parallel column transforms -> parallel transpose back
+    let mut transposed = vec![Complex::default(); width * height];
+    transpose_rect_par(grid, &mut transposed, height, width);
+
+    let col_scratch_len = plan_col.scratch_len();
+    transposed
+        .par_chunks_exact_mut(height)
+        .for_each_init(|| vec![Complex::default(); col_scratch_len], |scratch, col| {
+            plan_col.execute(col, scratch, inverse);
+        });
+
+    transpose_rect_par(&transposed, grid, width, height);
 }
 
 /// Estimate 2D sub-pixel translational shift `(dx, dy)` between two aligned projections `img_a`
@@ -883,28 +1114,40 @@ pub fn estimate_subpixel_shift_2d(
     let mean_a = mean_finite(img_a);
     let mean_b = mean_finite(img_b);
 
-    let mut fa: Vec<Complex> = img_a
+    // Pack both real zero-mean images into a single complex 2D FFT: f_ab = a + i*b
+    let mut f_ab: Vec<Complex> = img_a
         .iter()
-        .map(|&v| Complex::new(if v.is_finite() { (v as f64) - mean_a } else { 0.0 }, 0.0))
-        .collect();
-    let mut fb: Vec<Complex> = img_b
-        .iter()
-        .map(|&v| Complex::new(if v.is_finite() { (v as f64) - mean_b } else { 0.0 }, 0.0))
+        .zip(img_b.iter())
+        .map(|(&va, &vb)| {
+            Complex::new(
+                if va.is_finite() { (va as f64) - mean_a } else { 0.0 },
+                if vb.is_finite() { (vb as f64) - mean_b } else { 0.0 },
+            )
+        })
         .collect();
 
-    fft_2d(&mut fa, width, height, false);
-    fft_2d(&mut fb, width, height, false);
+    fft_2d(&mut f_ab, width, height, false);
 
-    // Cross-power spectrum R = (F_b * conj(F_a)) / (|F_b * conj(F_a)| + eps)
+    // Unpack F_a, F_b via exact 2D Hermitian symmetry and form cross-power spectrum F_b * conj(F_a)
     let mut cross = vec![Complex::default(); expected];
     let mut max_mag = 0.0_f64;
-    for i in 0..expected {
-        let prod = fb[i].mul(fa[i].conj());
-        let mag = prod.norm();
-        if mag > max_mag {
-            max_mag = mag;
+    for y in 0..height {
+        let my = if y == 0 { 0 } else { height - y };
+        let row_y = y * width;
+        let row_my = my * width;
+        for x in 0..width {
+            let mx = if x == 0 { 0 } else { width - x };
+            let z = f_ab[row_y + x];
+            let zm = f_ab[row_my + mx];
+            let fa = Complex::new(0.5 * (z.re + zm.re), 0.5 * (z.im - zm.im));
+            let fb = Complex::new(0.5 * (z.im + zm.im), 0.5 * (zm.re - z.re));
+            let prod = fb.mul(fa.conj());
+            let mag = prod.norm();
+            if mag > max_mag {
+                max_mag = mag;
+            }
+            cross[row_y + x] = prod;
         }
-        cross[i] = prod;
     }
 
     if max_mag <= 1e-18 {
@@ -1251,5 +1494,141 @@ mod tests {
         let a_max = *res.quantized_a.iter().max().unwrap();
         let b_max = *res.quantized_b.iter().max().unwrap();
         assert!(a_max >= 240 && b_max >= 180);
+    }
+
+    #[test]
+    fn test_non_pow2_dft_and_fft2d_match_direct_reference_to_1e11() {
+        let direct_dft_1d = |src: &[Complex], inverse: bool| -> Vec<Complex> {
+            let n = src.len();
+            let sign = if inverse { 1.0 } else { -1.0 };
+            let scale = if inverse { 1.0 / (n as f64) } else { 1.0 };
+            let mut out = vec![Complex::default(); n];
+            for (k, out_k) in out.iter_mut().enumerate() {
+                let mut sum = Complex::default();
+                let base_ang = sign * 2.0 * PI * (k as f64) / (n as f64);
+                for (t, &x) in src.iter().enumerate() {
+                    let (s, c) = (base_ang * (t as f64)).sin_cos();
+                    sum = sum.add(x.mul(Complex::new(c, s)));
+                }
+                *out_k = Complex::new(sum.re * scale, sum.im * scale);
+            }
+            out
+        };
+
+        // 1. 1D Bluestein & radix-2 equivalence across primes, odd composites, and even non-pow2
+        for &n in &[5usize, 7, 12, 15, 16, 23, 30, 37, 48, 60] {
+            let input: Vec<Complex> = (0..n)
+                .map(|i| {
+                    let f = i as f64;
+                    Complex::new((0.43 * f + 0.1).sin(), (0.29 * f - 0.7).cos())
+                })
+                .collect();
+
+            let mut fwd = input.clone();
+            dft_1d(&mut fwd, false);
+            let ref_fwd = direct_dft_1d(&input, false);
+            let max_fwd_err = fwd
+                .iter()
+                .zip(ref_fwd.iter())
+                .map(|(a, b)| (a.re - b.re).abs().max((a.im - b.im).abs()))
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_fwd_err < 1e-11,
+                "1D DFT forward mismatch for n={n}: max_err={max_fwd_err:.3e}"
+            );
+
+            let mut inv = fwd.clone();
+            dft_1d(&mut inv, true);
+            let ref_inv = direct_dft_1d(&fwd, true);
+            let max_inv_err = inv
+                .iter()
+                .zip(ref_inv.iter())
+                .map(|(a, b)| (a.re - b.re).abs().max((a.im - b.im).abs()))
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_inv_err < 1e-11,
+                "1D DFT inverse mismatch for n={n}: max_err={max_inv_err:.3e}"
+            );
+        }
+
+        // 2. 2D rectangular non-power-of-two FFT equivalence
+        for &(w, h) in &[(15usize, 11usize), (12, 20), (17, 16)] {
+            let input: Vec<Complex> = (0..(w * h))
+                .map(|i| {
+                    let f = i as f64;
+                    Complex::new((0.17 * f).sin(), (0.31 * f + 0.2).cos())
+                })
+                .collect();
+
+            let direct_2d = |src: &[Complex], inverse: bool| -> Vec<Complex> {
+                let mut tmp = src.to_vec();
+                for y in 0..h {
+                    let row_res = direct_dft_1d(&tmp[y * w..(y + 1) * w], inverse);
+                    tmp[y * w..(y + 1) * w].copy_from_slice(&row_res);
+                }
+                let mut col = vec![Complex::default(); h];
+                for x in 0..w {
+                    for y in 0..h {
+                        col[y] = tmp[y * w + x];
+                    }
+                    let col_res = direct_dft_1d(&col, inverse);
+                    for y in 0..h {
+                        tmp[y * w + x] = col_res[y];
+                    }
+                }
+                tmp
+            };
+
+            let mut fwd = input.clone();
+            fft_2d(&mut fwd, w, h, false);
+            let ref_fwd = direct_2d(&input, false);
+            let max_fwd_err = fwd
+                .iter()
+                .zip(ref_fwd.iter())
+                .map(|(a, b)| (a.re - b.re).abs().max((a.im - b.im).abs()))
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_fwd_err < 1e-11,
+                "2D FFT forward mismatch for {w}x{h}: max_err={max_fwd_err:.3e}"
+            );
+
+            let mut inv = fwd.clone();
+            fft_2d(&mut inv, w, h, true);
+            let ref_inv = direct_2d(&fwd, true);
+            let max_inv_err = inv
+                .iter()
+                .zip(ref_inv.iter())
+                .map(|(a, b)| (a.re - b.re).abs().max((a.im - b.im).abs()))
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_inv_err < 1e-11,
+                "2D FFT inverse mismatch for {w}x{h}: max_err={max_inv_err:.3e}"
+            );
+        }
+
+        // 3. End-to-end subpixel phase-correlation shift on prime non-pow2 image (37 x 29)
+        let (w, h) = (37usize, 29usize);
+        let shift_x = 3.25_f64;
+        let shift_y = -2.4_f64;
+        let sample_blob = |x: f64, y: f64| -> f32 {
+            let b1 = (-((x - 14.0).powi(2) + (y - 11.0).powi(2)) / 10.0).exp();
+            let b2 = 0.7 * (-((x - 24.0).powi(2) + (y - 19.0).powi(2)) / 7.5).exp();
+            (b1 + b2) as f32
+        };
+        let mut img_a = vec![0.0_f32; w * h];
+        let mut img_b = vec![0.0_f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                img_a[y * w + x] = sample_blob(x as f64, y as f64);
+                img_b[y * w + x] = sample_blob(x as f64 - shift_x, y as f64 - shift_y);
+            }
+        }
+        let res = estimate_subpixel_shift_2d(&img_a, &img_b, w, h).expect("non-pow2 shift");
+        assert!(
+            (res.dx - shift_x).abs() < 0.08 && (res.dy - shift_y).abs() < 0.08,
+            "expected shift ({shift_x}, {shift_y}), got ({:.4}, {:.4})",
+            res.dx,
+            res.dy
+        );
     }
 }
