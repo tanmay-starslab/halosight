@@ -1674,10 +1674,13 @@ pub(crate) async fn compound_ray_cast_handler(
     if !periodic_box_kpc.is_finite() || periodic_box_kpc <= 0.0 {
         return bad("Snapshot has invalid periodic box_size_kpc".to_string());
     }
-    let effective_wraps = req.total_length_kpc / periodic_box_kpc;
+    let z0 = req.z_start.unwrap_or(loaded.snapshot.meta.redshift).max(0.0);
+    let effective_length_kpc =
+        cgs_core::raycast::effective_compound_ray_length_kpc(z0, req.total_length_kpc);
+    let effective_wraps = effective_length_kpc / periodic_box_kpc;
     if effective_wraps > cgs_core::raycast::MAX_COMPOUND_RAY_BOX_WRAPS as f64 {
         return bad(format!(
-            "total_length_kpc / box_size_kpc ({effective_wraps:.1}) exceeds maximum allowed {} wraps",
+            "effective_length_kpc / box_size_kpc ({effective_wraps:.1}) exceeds maximum allowed {} wraps",
             cgs_core::raycast::MAX_COMPOUND_RAY_BOX_WRAPS
         ));
     }
@@ -1690,7 +1693,6 @@ pub(crate) async fn compound_ray_cast_handler(
             return None;
         }
         let t_total = std::time::Instant::now();
-        let z0 = req.z_start.unwrap_or(loaded.snapshot.meta.redshift).max(0.0);
         let mut compound = cgs_core::raycast::cast_compound_periodic_ray_cancellable(
             &loaded.snapshot,
             &loaded.index,

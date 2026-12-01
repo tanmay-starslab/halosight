@@ -584,6 +584,20 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
         return Err("VOTable contains no <FIELD> definitions".to_string());
     }
 
+    if let Some(data_block) = find_tag_block(xml, "DATA") {
+        let data_upper = data_block.to_ascii_uppercase();
+        if !data_upper.contains("<TABLEDATA")
+            && (data_upper.contains("<BINARY2")
+                || data_upper.contains("<BINARY")
+                || data_upper.contains("<FITS"))
+        {
+            return Err(
+                "Unsupported VOTable <DATA> encoding: only TABLEDATA serialization is supported (BINARY, BINARY2, and FITS encodings are not supported)"
+                    .to_string(),
+            );
+        }
+    }
+
     // Parse <TABLEDATA><TR><TD>...</TD></TR></TABLEDATA>
     let mut rows = Vec::new();
     let mut total_cells = 0usize;

@@ -1319,6 +1319,20 @@ pub fn periodic_box_size_kpc(snapshot: &GasSnapshot, index: &SpatialIndex) -> f6
     resolve_periodic_box(snapshot, index).1
 }
 
+/// Return the horizon-truncated proper ray length [kpc] for a compound ray starting at `z_start`.
+pub fn effective_compound_ray_length_kpc(z_start: f64, total_length_kpc: f64) -> f64 {
+    let z0 = if z_start.is_finite() {
+        z_start.clamp(0.0, Z_HORIZON_MAX)
+    } else {
+        0.0
+    };
+    if total_length_kpc.is_finite() && total_length_kpc > 0.0 {
+        total_length_kpc.min(max_proper_length_to_horizon_kpc(z0))
+    } else {
+        0.0
+    }
+}
+
 /// Cast a compound cosmological light-ray that wraps across periodic cubic simulation
 /// boundaries via exact slab intersection (`yt` / `Trident` `make_compound_ray`).
 ///
@@ -1385,12 +1399,7 @@ pub fn cast_compound_periodic_ray_cancellable(
 
     // Truncate the ray at the cosmic lookback horizon c * t_univ(z0) (z <= Z_HORIZON_MAX)
     // so gas columns and multi-messenger integrals never accumulate past the beginning of the universe.
-    let horizon_kpc = max_proper_length_to_horizon_kpc(z0);
-    let effective_length_kpc = if total_length_kpc.is_finite() && total_length_kpc > 0.0 {
-        total_length_kpc.min(horizon_kpc)
-    } else {
-        0.0
-    };
+    let effective_length_kpc = effective_compound_ray_length_kpc(z0, total_length_kpc);
 
     let dir_norm_sq = direction[0] * direction[0]
         + direction[1] * direction[1]
@@ -1527,13 +1536,19 @@ pub fn cast_compound_periodic_ray_cancellable(
         }
     }
 
+    // Use the actual traced cumulative length `s_cum` for cosmology and summary metrics so that
+    // if `MAX_COMPOUND_RAY_SLAB_SEGMENTS` caps a direct core call, `total_length_kpc`, `z_end`,
+    // `delta_z`, `delta_x`, and `multi_messenger.path_length_kpc` stay consistent with the
+    // segments and column densities actually integrated.
+    let actual_length_kpc = s_cum;
+
     const WRAP_TRACE_BATCH_SIZE: usize = 32;
 
     // 2. Precompute monotonic z(s) lookup table once (O(L_total)) and trace all periodic-wrap
     //    KD-tree segments in bounded parallel batches so per-wrap trace buffers are drained and
     //    released per batch instead of accumulating simultaneously across all wraps.
     let (z_lut, traced_opt) = rayon::join(
-        || RedshiftProperLut::new(z0, effective_length_kpc),
+        || RedshiftProperLut::new(z0, actual_length_kpc),
         || {
             let mut raw_cells: Vec<(usize, f64, f64)> = Vec::new();
             let mut wrap_cell_counts: Vec<usize> = Vec::with_capacity(wrap_specs.len());
@@ -1705,7 +1720,7 @@ pub fn cast_compound_periodic_ray_cancellable(
         ksz_b: ksz_b_acc,
         ksz_dt_uk: ksz_b_acc * T_CMB_K * 1.0e6,
         has_bfield,
-        path_length_kpc: effective_length_kpc,
+        path_length_kpc: actual_length_kpc,
         covered_path_kpc,
     };
 
@@ -1714,7 +1729,7 @@ pub fn cast_compound_periodic_ray_cancellable(
         z_end,
         delta_z,
         delta_x,
-        total_length_kpc: effective_length_kpc,
+        total_length_kpc: actual_length_kpc,
         covered_length_kpc: covered_path_kpc,
         box_size_kpc: l_box,
         box_origin_kpc: box_origin,
@@ -3490,5 +3505,46 @@ mod tests {
             assert!(res.ray.samples.is_empty());
             assert_eq!(res.ray.total_nh_cm2, 0.0);
         }
+    }
+
+    #[test]
+    fn test_cast_compound_periodic_ray_slab_cap_keeps_metrics_consistent() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(64)).unwrap();
+        snap.meta.box_size_kpc = 100.0;
+        let index = SpatialIndex::build(&snap);
+        // Request 200,000 kpc in a 100 kpc box (2,000 axis-aligned wraps > MAX_COMPOUND_RAY_SLAB_SEGMENTS = 1,024).
+        let res = cast_compound_periodic_ray(
+            &snap,
+            &index,
+            [10.0, 20.0, 30.0],
+            [1.0, 0.0, 0.0],
+            200_000.0,
+            0.0,
+            false,
+        );
+        assert_eq!(res.n_wraps, MAX_COMPOUND_RAY_SLAB_SEGMENTS);
+        let seg_sum: f64 = res.segments.iter().map(|s| s.length_kpc).sum();
+        assert!(
+            (res.total_length_kpc - seg_sum).abs() < 1e-6,
+            "total_length_kpc ({}) must equal actual traced segment sum ({seg_sum})",
+            res.total_length_kpc
+        );
+        assert!(
+            (res.ray.multi_messenger.path_length_kpc - res.total_length_kpc).abs() < 1e-6,
+            "multi_messenger.path_length_kpc must match actual traced total_length_kpc"
+        );
+        assert!(
+            (res.covered_length_kpc - res.total_length_kpc).abs() / res.total_length_kpc.max(1.0)
+                < 1e-3,
+            "covered_length_kpc ({}) must match actual traced total_length_kpc ({})",
+            res.covered_length_kpc,
+            res.total_length_kpc
+        );
+        let expected_z_end = RedshiftProperLut::new(0.0, res.total_length_kpc).z_end();
+        assert!(
+            (res.z_end - expected_z_end).abs() < 1e-9,
+            "z_end ({}) must match redshift at actual traced length ({expected_z_end})",
+            res.z_end
+        );
     }
 }

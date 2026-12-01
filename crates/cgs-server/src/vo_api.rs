@@ -2161,6 +2161,35 @@ mod tests {
             "unclosed <PARAM> parsing took too long: {:?}",
             t0.elapsed()
         );
+
+        // 5. Non-TABLEDATA VOTable encodings (BINARY / BINARY2 / FITS) are rejected instead of silently dropping rows
+        let app5 = build_router(test_state());
+        for enc in [
+            "<BINARY><STREAM encoding=\"base64\">AAAA</STREAM></BINARY>",
+            "<BINARY2><STREAM encoding=\"base64\">AAAA</STREAM></BINARY2>",
+            "<FITS><STREAM href=\"file:///tmp/x.fits\"/></FITS>",
+        ] {
+            let xml = format!(
+                "<VOTABLE><RESOURCE><TABLE><FIELD name=\"a\"/><DATA>{enc}</DATA></TABLE></RESOURCE></VOTABLE>"
+            );
+            let resp5 = app5
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/vo/votable/parse")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::json!({ "xml": xml }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp5.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for non-TABLEDATA encoding: {enc}"
+            );
+        }
     }
 
     #[tokio::test]

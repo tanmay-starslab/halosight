@@ -7428,6 +7428,7 @@ use std::io::Read;
 
         // Request total_length_kpc / box_size_kpc >> 256 -> 400 Bad Request
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -7449,6 +7450,31 @@ use std::io::Read;
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // At high redshift (z_start = 20), horizon-truncated effective length (~55 Mpc) in a
+        // ~1 Mpc box is ~55 wraps (<= 256), even when requested total_length_kpc is 500,000 kpc.
+        let resp_hi_z = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/raycast/compound")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "object_id": "cgm-488530",
+                            "origin_kpc": [0.0, 0.0, 0.0],
+                            "direction": [1.0, 0.0, 0.0],
+                            "total_length_kpc": 500_000.0,
+                            "z_start": 20.0,
+                            "include_samples": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_hi_z.status(), StatusCode::OK);
     }
 
     #[tokio::test]
