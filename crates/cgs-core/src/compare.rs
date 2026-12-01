@@ -990,9 +990,15 @@ impl DftPlan1D {
     }
 }
 
-fn get_or_build_dft_plan(n: usize) -> Arc<DftPlan1D> {
+const MAX_DFT_CACHE_ENTRIES: usize = 64;
+
+fn dft_cache() -> &'static Mutex<HashMap<usize, Arc<DftPlan1D>>> {
     static DFT_CACHE: OnceLock<Mutex<HashMap<usize, Arc<DftPlan1D>>>> = OnceLock::new();
-    let cache = DFT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    DFT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_or_build_dft_plan(n: usize) -> Arc<DftPlan1D> {
+    let cache = dft_cache();
     if let Ok(guard) = cache.lock() {
         if let Some(p) = guard.get(&n) {
             return Arc::clone(p);
@@ -1000,6 +1006,9 @@ fn get_or_build_dft_plan(n: usize) -> Arc<DftPlan1D> {
     }
     let built = Arc::new(DftPlan1D::new(n));
     if let Ok(mut guard) = cache.lock() {
+        if !guard.contains_key(&n) && guard.len() >= MAX_DFT_CACHE_ENTRIES {
+            guard.clear();
+        }
         guard.insert(n, Arc::clone(&built));
     }
     built
@@ -1630,5 +1639,17 @@ mod tests {
             res.dx,
             res.dy
         );
+    }
+
+    #[test]
+    fn dft_plan_cache_is_bounded() {
+        for n in 2..(2 + MAX_DFT_CACHE_ENTRIES + 32) {
+            let _ = get_or_build_dft_plan(n);
+            let len = dft_cache().lock().expect("dft cache lock").len();
+            assert!(
+                len <= MAX_DFT_CACHE_ENTRIES,
+                "DFT_CACHE exceeded cap: len={len} > {MAX_DFT_CACHE_ENTRIES} after n={n}"
+            );
+        }
     }
 }
