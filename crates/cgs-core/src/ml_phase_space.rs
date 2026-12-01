@@ -3443,11 +3443,7 @@ pub fn format_ml_csv(result: &MlClusterResult) -> String {
 }
 
 fn escape_latex(s: &str) -> String {
-    s.replace('\\', r"\textbackslash{}")
-        .replace('&', r"\&")
-        .replace('%', r"\%")
-        .replace('_', r"\_")
-        .replace('#', r"\#")
+    crate::vo_interop::escape_latex(s)
 }
 
 /// Format publication-ready ApJ `deluxetable*` LaTeX cluster astrophysics & top-anomaly table.

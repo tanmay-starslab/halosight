@@ -214,5 +214,9 @@ describe('LabsHubModal WCAG 2.2 AA ARIA linkage and focus trap', () => {
     assert.ok(modalSrc.includes('resolveFocusTrapTarget('), 'handleKeydown must delegate to resolveFocusTrapTarget');
     assert.ok(modalSrc.includes('this.windowEl.contains(active)'), 'Focus trap must check containment in .labs-hub-window');
     assert.ok(modalSrc.includes('tabindex="-1"'), '.labs-hub-window must be programmatically focusable as fallback');
+    assert.ok(
+      modalSrc.includes('this.toolkitsGridEl.querySelector<HTMLButtonElement>(\'[data-action="open-toolkit"]\')'),
+      'Search Enter/ArrowDown must fall back to toolkitsGridEl open-toolkit button',
+    );
   });
 });
