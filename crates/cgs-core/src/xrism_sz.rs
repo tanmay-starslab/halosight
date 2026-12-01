@@ -947,19 +947,24 @@ fn derive_params_from_snapshot(snapshot: &GasSnapshot) -> XrismClusterPresetSpec
     base
 }
 
-/// Joint 8-parameter Gauss-Newton fit to the Fe-K complex `(z, y, x, w, Lyα2, Lyα1)` recovering
+/// Joint Levenberg-Marquardt fit to the Fe-K complex `(z, y, x, w, Lyα2, Lyα1)` recovering
 /// the Doppler-shifted Fe XXV `z` centroid `mu_z` and total Gaussian width `sigma_z` (keV).
 ///
 /// The initialization window, fitting window, step clamps, and width bounds all scale with the
-/// rest-frame instrumental LSF `sigma_lsf_rest_kev = (1 + redshift) * sigma_lsf_obs_kev` so
-/// high-redshift and broad-LSF requests where neighboring Fe XXV/XXVI wings overlap remain
-/// unbiased.
+/// rest-frame instrumental LSF `sigma_lsf_rest_kev = (1 + redshift) * sigma_lsf_obs_kev`.
+/// To prevent amplitude/centroid collinearity when the six line profiles overlap heavily under
+/// broad LSF or high turbulence, a 3-parameter tied-ratio LM fit `(scale, mu_z, sigma_z)` using
+/// the CIE relative line weights `rel_line_weights` (`[z, y, x, w, Lyα2, Lyα1]`) is performed
+/// first. Only when the recovered line width leaves neighboring lines well-resolved
+/// (`sigma_z < 0.7 * (E_x - E_y)`) does the solver refine with an 8-parameter free-amplitude
+/// LM pass, strictly accepting only residual-decreasing steps.
 fn fit_fe_k_complex(
     energy_kev: &[f64],
     line_flux: &[f64],
     e_z_guess: f64,
     sigma_lsf_rest_kev: f64,
     w_rs_broaden: f64,
+    rel_line_weights: [f64; 6],
 ) -> (f64, f64) {
     const N_LINES: usize = 6;
     const N_PARAMS: usize = N_LINES + 2;
@@ -980,6 +985,13 @@ fn fit_fe_k_complex(
         ratios[4] * ratios[4],
         ratios[5] * ratios[5],
     ];
+
+    let w_sum_raw: f64 = rel_line_weights.iter().map(|v| v.max(0.0)).sum();
+    let weights: [f64; N_LINES] = if w_sum_raw > 0.0 {
+        rel_line_weights.map(|v| v.max(0.0) / w_sum_raw)
+    } else {
+        [1.0 / (N_LINES as f64); N_LINES]
+    };
 
     let sig_lsf = sigma_lsf_rest_kev.max(0.0);
     let sig_lsf2 = sig_lsf * sig_lsf;
@@ -1015,6 +1027,14 @@ fn fit_fe_k_complex(
     let lo_win = e_z_guess - pad;
     let hi_win = e_z_guess * ratios[N_LINES - 1] + pad;
 
+    let n_win = energy_kev
+        .iter()
+        .filter(|&&e| e >= lo_win && e <= hi_win)
+        .count();
+    if n_win < N_LINES {
+        return (e_z_guess, sig_lsf.max(0.003));
+    }
+
     let line_sigmas = |sz: f64| -> ([f64; N_LINES], [f64; N_LINES]) {
         let var_intr = (sz * sz - sig_lsf2).max(0.0);
         let mut sk = [0.0; N_LINES];
@@ -1024,50 +1044,171 @@ fn fit_fe_k_complex(
             dsk_dsz[k] = if var_intr > 0.0 {
                 scale2[k] * sz / sk[k]
             } else {
-                1.0
+                scale2[k]
             };
         }
         (sk, dsk_dsz)
     };
 
-    // Initialize line amplitudes via damped linear least squares at (mu_z, sigma_z)
+    let min_sig = sig_lsf.max(5e-5);
+    let max_sig = (4.0 * sig_lsf + 0.08).max(0.08);
+    let max_mu_step = (0.5 * sig_lsf).max(0.015);
+    let max_mu_shift = (0.05 * e_z_guess).max(0.15);
+    let mu_min = e_z_guess - max_mu_shift;
+    let mu_max = e_z_guess + max_mu_shift;
+
+    // Stage 1: 3-parameter tied-ratio Levenberg-Marquardt fit `(scale, mu_z, sigma_z)`.
+    // Tying the integrated flux ratios to `weights` eliminates the amplitude-centroid
+    // collinearity when the 6 Gaussian profiles overlap heavily under broad LSF.
+    let eval_tied_sse = |scale: f64, mu: f64, sz: f64| -> f64 {
+        let (sk, _) = line_sigmas(sz);
+        let mut sse = 0.0;
+        for (&e, &obs) in energy_kev.iter().zip(line_flux.iter()) {
+            if e < lo_win || e > hi_win {
+                continue;
+            }
+            let mut model = 0.0;
+            for k in 0..N_LINES {
+                let z = (e - mu * ratios[k]) / sk[k];
+                model += (weights[k] / sk[k]) * (-0.5 * z * z).exp();
+            }
+            let r = obs - scale * model;
+            sse += r * r;
+        }
+        sse
+    };
+
     let (sk_init, _) = line_sigmas(sigma_z);
-    let mut h0 = [[0.0_f64; N_LINES]; N_LINES];
-    let mut g0 = [0.0_f64; N_LINES];
-    let mut n_win = 0_usize;
+    let mut bb = 0.0;
+    let mut by = 0.0;
+    let mut obs_norm2 = 0.0;
     for (&e, &obs) in energy_kev.iter().zip(line_flux.iter()) {
         if e < lo_win || e > hi_win {
             continue;
         }
-        n_win += 1;
-        let mut basis = [0.0_f64; N_LINES];
+        let mut basis = 0.0;
         for k in 0..N_LINES {
             let z = (e - mu_z * ratios[k]) / sk_init[k];
-            basis[k] = (-0.5 * z * z).exp();
+            basis += (weights[k] / sk_init[k]) * (-0.5 * z * z).exp();
         }
-        for a in 0..N_LINES {
-            g0[a] += basis[a] * obs;
-            for b in 0..N_LINES {
-                h0[a][b] += basis[a] * basis[b];
+        bb += basis * basis;
+        by += basis * obs;
+        obs_norm2 += obs * obs;
+    }
+    let mut scale = if bb > 0.0 { (by / bb).max(1e-12) } else { peak_z.max(1e-12) };
+    let mut sse = eval_tied_sse(scale, mu_z, sigma_z);
+    let mut lambda = 1e-4_f64;
+
+    for _ in 0..40 {
+        if sse <= 1e-26 * obs_norm2.max(1.0) {
+            break;
+        }
+        let (sk, dsk_dsz) = line_sigmas(sigma_z);
+        let mut h = [[0.0_f64; 3]; 3];
+        let mut g = [0.0_f64; 3];
+
+        for (&e, &obs) in energy_kev.iter().zip(line_flux.iter()) {
+            if e < lo_win || e > hi_win {
+                continue;
+            }
+            let mut basis = 0.0;
+            let mut d_mu = 0.0;
+            let mut d_sig = 0.0;
+            for k in 0..N_LINES {
+                let z = (e - mu_z * ratios[k]) / sk[k];
+                let ex = (-0.5 * z * z).exp();
+                let bk = (weights[k] / sk[k]) * ex;
+                let mk = scale * bk;
+                basis += bk;
+                d_mu += mk * z * (ratios[k] / sk[k]);
+                d_sig += mk * (z * z - 1.0) * (dsk_dsz[k] / sk[k]);
+            }
+            let j = [basis, d_mu, d_sig];
+            let r = obs - scale * basis;
+            for a in 0..3 {
+                g[a] += j[a] * r;
+                for b in 0..3 {
+                    h[a][b] += j[a] * j[b];
+                }
             }
         }
+
+        let mut accepted = false;
+        let mut converged = false;
+        let max_sig_step = (0.5 * sigma_z).max(0.005);
+        for _ in 0..8 {
+            let mut h_damp = h;
+            for (a, row) in h_damp.iter_mut().enumerate() {
+                row[a] += lambda * row[a].max(1e-12);
+            }
+            if let Some(d) = solve_linear(h_damp, g) {
+                let cand_scale = (scale + d[0]).max(1e-12);
+                let cand_mu = (mu_z + d[1].clamp(-max_mu_step, max_mu_step)).clamp(mu_min, mu_max);
+                let cand_sig = (sigma_z + d[2].clamp(-max_sig_step, max_sig_step))
+                    .clamp(min_sig, max_sig);
+                let cand_sse = eval_tied_sse(cand_scale, cand_mu, cand_sig);
+                if cand_sse < sse {
+                    let dm = (cand_mu - mu_z).abs();
+                    let ds = (cand_sig - sigma_z).abs();
+                    scale = cand_scale;
+                    mu_z = cand_mu;
+                    sigma_z = cand_sig;
+                    sse = cand_sse;
+                    lambda = (lambda * 0.3).max(1e-12);
+                    accepted = true;
+                    if dm < 1e-10 && ds < 1e-10 {
+                        converged = true;
+                    }
+                    break;
+                }
+            }
+            lambda = (lambda * 5.0).min(1e10);
+        }
+        if !accepted || converged {
+            break;
+        }
     }
-    if n_win < N_LINES {
-        return (e_z_guess, sig_lsf.max(0.003));
+
+    // Stage 2: Only when neighboring Fe XXV lines are well-resolved (`sigma_z < 0.7 * (E_x - E_y)`),
+    // refine with an 8-parameter free-amplitude Levenberg-Marquardt pass initialized from Stage 1.
+    // Under broad LSF or strong turbulent blending, freeing all 6 amplitudes is collinear with
+    // `mu_z`, so we retain the constrained tied-ratio solution.
+    let min_line_sep_kev = FE25_X_KEV - FE25_Y_KEV;
+    if sigma_z >= 0.7 * min_line_sep_kev || sse <= 1e-22 * obs_norm2.max(1.0) {
+        return (mu_z, sigma_z);
     }
-    for (a, row) in h0.iter_mut().enumerate() {
-        row[a] += 1e-10 * row[a].max(1.0);
+
+    let (sk_stage1, _) = line_sigmas(sigma_z);
+    let mut amps = [0.0_f64; N_LINES];
+    for k in 0..N_LINES {
+        amps[k] = (scale * weights[k] / sk_stage1[k]).max(0.0);
     }
-    let mut amps = match solve_linear(h0, g0) {
-        Some(sol) => sol.map(|v| v.max(0.0)),
-        None => [peak_z, 0.55 * peak_z, 0.5 * peak_z, peak_z, 0.25 * peak_z, 0.5 * peak_z],
+
+    let eval_free_sse = |a_vec: &[f64; N_LINES], mu: f64, sz: f64| -> f64 {
+        let (sk, _) = line_sigmas(sz);
+        let mut err2 = 0.0;
+        for (&e, &obs) in energy_kev.iter().zip(line_flux.iter()) {
+            if e < lo_win || e > hi_win {
+                continue;
+            }
+            let mut model = 0.0;
+            for k in 0..N_LINES {
+                let z = (e - mu * ratios[k]) / sk[k];
+                model += a_vec[k] * (-0.5 * z * z).exp();
+            }
+            let r = obs - model;
+            err2 += r * r;
+        }
+        err2
     };
 
-    let min_sig = sig_lsf.max(5e-5);
-    let max_sig = (4.0 * sig_lsf + 0.08).max(0.08);
-    let max_mu_step = (0.5 * sig_lsf).max(0.015);
+    let mut free_sse = eval_free_sse(&amps, mu_z, sigma_z);
+    let mut free_lambda = 1e-4_f64;
 
-    for _ in 0..28 {
+    for _ in 0..24 {
+        if free_sse <= 1e-26 * obs_norm2.max(1.0) {
+            break;
+        }
         let (sk, dsk_dsz) = line_sigmas(sigma_z);
         let mut h = [[0.0_f64; N_PARAMS]; N_PARAMS];
         let mut g = [0.0_f64; N_PARAMS];
@@ -1099,17 +1240,43 @@ fn fit_fe_k_complex(
                 }
             }
         }
-        for (a, row) in h.iter_mut().enumerate() {
-            row[a] += 1e-11 * row[a].max(1.0);
-        }
-        if let Some(d) = solve_linear(h, g) {
-            for k in 0..N_LINES {
-                amps[k] = (amps[k] + d[k]).max(0.0);
+
+        let mut accepted = false;
+        let max_sig_step = (0.5 * sigma_z).max(0.005);
+        for _ in 0..8 {
+            let mut h_damp = h;
+            for (a, row) in h_damp.iter_mut().enumerate() {
+                row[a] += free_lambda * row[a].max(1e-12);
             }
-            mu_z += d[N_LINES].clamp(-max_mu_step, max_mu_step);
-            let max_sig_step = (0.5 * sigma_z).max(0.005);
-            sigma_z = (sigma_z + d[N_LINES + 1].clamp(-max_sig_step, max_sig_step))
-                .clamp(min_sig, max_sig);
+            if let Some(d) = solve_linear(h_damp, g) {
+                let mut cand_amps = amps;
+                for k in 0..N_LINES {
+                    cand_amps[k] = (amps[k] + d[k]).max(0.0);
+                }
+                let cand_mu =
+                    (mu_z + d[N_LINES].clamp(-max_mu_step, max_mu_step)).clamp(mu_min, mu_max);
+                let cand_sig = (sigma_z + d[N_LINES + 1].clamp(-max_sig_step, max_sig_step))
+                    .clamp(min_sig, max_sig);
+                let cand_sse = eval_free_sse(&cand_amps, cand_mu, cand_sig);
+                if cand_sse < free_sse {
+                    let dm = (cand_mu - mu_z).abs();
+                    let ds = (cand_sig - sigma_z).abs();
+                    amps = cand_amps;
+                    mu_z = cand_mu;
+                    sigma_z = cand_sig;
+                    free_sse = cand_sse;
+                    free_lambda = (free_lambda * 0.3).max(1e-12);
+                    accepted = true;
+                    if dm < 1e-10 && ds < 1e-10 {
+                        return (mu_z, sigma_z);
+                    }
+                    break;
+                }
+            }
+            free_lambda = (free_lambda * 5.0).min(1e10);
+        }
+        if !accepted {
+            break;
         }
     }
     (mu_z, sigma_z)
@@ -1364,12 +1531,21 @@ pub fn synthesize_xrism_fe_k_spectrum(
     } else {
         1.0
     };
+    let rel_line_weights = [
+        emis[3],
+        emis[2],
+        emis[1],
+        emis[0] * w_escape,
+        emis[5],
+        emis[4],
+    ];
     let (fit_e_z, fit_sigma_z_kev) = fit_fe_k_complex(
         &energy_rest_kev,
         &line_only,
         z_guess,
         sigma_lsf_rest_kev,
         w_rs_broaden,
+        rel_line_weights,
     );
     let recovered_v_bulk_kms = (1.0 - fit_e_z / FE25_Z_KEV) * XRISM_C_KMS;
     let sigma_th_z_kev = fit_e_z * th_frac;
@@ -2786,6 +2962,163 @@ mod tests {
             res_extreme.fwhm_recovery_error_pct,
             res_extreme.recovered_fwhm_ev,
             res_extreme.true_total_fwhm_ev
+        );
+        assert!(
+            (res_extreme.recovered_v_bulk_kms - 100.0).abs() < 2.0,
+            "Extreme broad-LSF bulk velocity drifted: got {:.2} vs 100.0 km/s",
+            res_extreme.recovered_v_bulk_kms
+        );
+    }
+
+    #[test]
+    fn test_broad_lsf_centroid_recovery_constrained_against_collinearity() {
+        // Exact Codex P1 regression case: broad rest-frame LSF (300 eV FWHM at z=1, lsf=150 eV)
+        // where the 6 Fe-K profiles strongly overlap. Previously drifted to ~+621 km/s.
+        let codex_req = XrismSpectrumRequest {
+            preset: XrismClusterPreset::Perseus,
+            kt_kev: Some(5.0),
+            sigma_turb_kms: Some(200.0),
+            v_bulk_kms: Some(0.0),
+            z_fe_solar: Some(0.65),
+            tau_w: Some(1.8),
+            redshift: Some(1.0),
+            exposure_ks: 100.0,
+            fwhm_lsf_ev: 150.0,
+            e_min_kev: 6.40,
+            e_max_kev: 7.10,
+            num_bins: 701,
+            seed: 42,
+        };
+        let codex_res = synthesize_xrism_fe_k_spectrum(None, &codex_req);
+        assert!(
+            codex_res.recovered_v_bulk_kms.abs() < 1.0,
+            "Codex P1 broad-LSF centroid drifted: got {:.2} km/s (expected 0.0 km/s)",
+            codex_res.recovered_v_bulk_kms
+        );
+        assert!(
+            codex_res.fwhm_recovery_error_pct < 0.1,
+            "Codex P1 broad-LSF FWHM error {:.4}% >= 0.1% (rec={:.3} vs true={:.3} eV)",
+            codex_res.fwhm_recovery_error_pct,
+            codex_res.recovered_fwhm_ev,
+            codex_res.true_total_fwhm_ev
+        );
+        let rel_turb = (codex_res.recovered_sigma_turb_kms - 200.0).abs() / 200.0;
+        assert!(
+            rel_turb < 0.02,
+            "Codex P1 broad-LSF sigma_turb off: got {:.2} vs 200.0 km/s",
+            codex_res.recovered_sigma_turb_kms
+        );
+
+        // Sweep shifted bulk velocities and temperatures under extreme broad LSF (300–450 eV rest FWHM)
+        let broad_cases = [
+            // (kt_kev, redshift, fwhm_lsf_ev, sigma_turb_kms, v_bulk_kms, tau_w)
+            (5.0_f64, 1.0_f64, 150.0_f64, 200.0_f64, -800.0_f64, 1.8_f64),
+            (5.0, 1.0, 150.0, 200.0, 500.0, 1.8),
+            (2.0, 1.0, 150.0, 150.0, -350.0, 2.5),
+            (12.0, 1.5, 120.0, 350.0, 600.0, 0.8),
+            (5.0, 2.0, 150.0, 0.0, -250.0, 1.8),
+        ];
+        for &(kt_kev, redshift, fwhm_lsf_ev, sigma_turb, v_bulk, tau_w) in &broad_cases {
+            let req = XrismSpectrumRequest {
+                kt_kev: Some(kt_kev),
+                sigma_turb_kms: Some(sigma_turb),
+                v_bulk_kms: Some(v_bulk),
+                tau_w: Some(tau_w),
+                redshift: Some(redshift),
+                fwhm_lsf_ev,
+                ..codex_req.clone()
+            };
+            let res = synthesize_xrism_fe_k_spectrum(None, &req);
+            assert!(
+                (res.recovered_v_bulk_kms - v_bulk).abs() < 2.0,
+                "Broad-LSF bulk velocity drifted for kT={kt_kev}, z={redshift}, lsf={fwhm_lsf_ev}: got {:.2} vs {v_bulk:.2} km/s",
+                res.recovered_v_bulk_kms
+            );
+            assert!(
+                res.fwhm_recovery_error_pct < 0.2,
+                "Broad-LSF FWHM error {:.3}% >= 0.2% for kT={kt_kev}, z={redshift}, lsf={fwhm_lsf_ev}",
+                res.fwhm_recovery_error_pct
+            );
+        }
+
+        // Verify direct `fit_fe_k_complex` genuinely converges to the true centroid from perturbed
+        // initial guesses (±500 km/s) under broad LSF rather than merely sticking to `e_z_guess`.
+        let line_only: Vec<f64> = codex_res
+            .counts_model
+            .iter()
+            .zip(codex_res.continuum_counts.iter())
+            .map(|(&tot, &cont)| (tot - cont).max(0.0))
+            .collect();
+        let emis = cie_fe_k_emissivities(5.0, 0.65);
+        let w_escape = 1.0 / (1.0 + 0.5 * 1.8);
+        let rel_weights = [emis[3], emis[2], emis[1], emis[0] * w_escape, emis[5], emis[4]];
+        let sigma_lsf_rest_kev = (150.0 * 1e-3) * XRISM_FWHM_TO_SIGMA * 2.0;
+        let w_rs_broaden = (1.0 + 0.06 * 1.8_f64).sqrt();
+
+        for &perturb_kms in &[-500.0_f64, 500.0_f64] {
+            let perturbed_guess = FE25_Z_KEV * (1.0 - perturb_kms / XRISM_C_KMS);
+            let (fit_e_z, fit_sig_z) = fit_fe_k_complex(
+                &codex_res.energy_rest_kev,
+                &line_only,
+                perturbed_guess,
+                sigma_lsf_rest_kev,
+                w_rs_broaden,
+                rel_weights,
+            );
+            let rec_v = (1.0 - fit_e_z / FE25_Z_KEV) * XRISM_C_KMS;
+            assert!(
+                rec_v.abs() < 1.0,
+                "Broad-LSF fit failed to recover true centroid from {perturb_kms:+.0} km/s perturbed guess: got {rec_v:.2} km/s"
+            );
+            let rec_fwhm_ev = fit_sig_z * XRISM_SIGMA_TO_FWHM * 1000.0;
+            let fwhm_err_pct =
+                ((rec_fwhm_ev - codex_res.true_total_fwhm_ev).abs() / codex_res.true_total_fwhm_ev)
+                    * 100.0;
+            assert!(
+                fwhm_err_pct < 0.2,
+                "Broad-LSF fit FWHM error {:.3}% from {perturb_kms:+.0} km/s perturbed guess",
+                fwhm_err_pct
+            );
+        }
+
+        // Verify high-resolution XRISM Resolve (5 eV LSF) still refines free amplitudes accurately
+        // even when relative weights passed to `fit_fe_k_complex` are uniform/mismatched.
+        let hres_req = XrismSpectrumRequest {
+            kt_kev: Some(5.0),
+            sigma_turb_kms: Some(164.0),
+            v_bulk_kms: Some(120.0),
+            tau_w: Some(2.0),
+            redshift: Some(0.0179),
+            fwhm_lsf_ev: 5.0,
+            ..codex_req
+        };
+        let hres = synthesize_xrism_fe_k_spectrum(None, &hres_req);
+        let hres_line_only: Vec<f64> = hres
+            .counts_model
+            .iter()
+            .zip(hres.continuum_counts.iter())
+            .map(|(&tot, &cont)| (tot - cont).max(0.0))
+            .collect();
+        let hres_lsf_rest = (5.0 * 1e-3) * XRISM_FWHM_TO_SIGMA * (1.0 + 0.0179);
+        let hres_guess = FE25_Z_KEV * (1.0 - 120.0 / XRISM_C_KMS);
+        let (fit_e_z, fit_sig_z) = fit_fe_k_complex(
+            &hres.energy_rest_kev,
+            &hres_line_only,
+            hres_guess,
+            hres_lsf_rest,
+            (1.0 + 0.06 * 2.0_f64).sqrt(),
+            [1.0; 6], // intentionally uniform / mismatched weights
+        );
+        let hres_rec_v = (1.0 - fit_e_z / FE25_Z_KEV) * XRISM_C_KMS;
+        let hres_rec_fwhm = fit_sig_z * XRISM_SIGMA_TO_FWHM * 1000.0;
+        assert!(
+            (hres_rec_v - 120.0).abs() < 1.0,
+            "High-res XRISM free-amplitude refinement drifted: got {hres_rec_v:.2} vs 120.0 km/s"
+        );
+        assert!(
+            ((hres_rec_fwhm - hres.true_total_fwhm_ev).abs() / hres.true_total_fwhm_ev) < 0.005,
+            "High-res XRISM free-amplitude FWHM off: got {hres_rec_fwhm:.3} vs {:.3} eV",
+            hres.true_total_fwhm_ev
         );
     }
 }
