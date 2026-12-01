@@ -779,8 +779,8 @@ pub fn decompose_rotation_curve(
     upsilon_disk: f64,
     upsilon_bulge: f64,
 ) -> Vec<DecomposedCurvePoint> {
-    let ud = upsilon_disk.clamp(0.05, 5.0);
-    let ub = upsilon_bulge.clamp(0.05, 5.0);
+    let ud = if upsilon_disk.is_finite() { upsilon_disk.clamp(0.05, 5.0) } else { 0.5 };
+    let ub = if upsilon_bulge.is_finite() { upsilon_bulge.clamp(0.05, 5.0) } else { 0.7 };
 
     let mut out: Vec<DecomposedCurvePoint> = points
         .iter()
@@ -900,8 +900,17 @@ pub fn extract_rotation_curve_from_snapshot(
     n_bins: usize,
 ) -> (Vec<RotationCurvePoint>, f64, f64, f64) {
     let nb = n_bins.clamp(12, 40);
-    let rvir = snap.meta.rvir_kpc.clamp(35.0, 450.0);
-    let z = snap.meta.redshift.max(0.0);
+    let rvir = if snap.meta.rvir_kpc.is_finite() {
+        snap.meta.rvir_kpc.clamp(35.0, 450.0)
+    } else {
+        200.0
+    };
+    let z = if snap.meta.redshift.is_finite() {
+        snap.meta.redshift.max(0.0)
+    } else {
+        0.0
+    };
+    let [cx, cy, cz] = snap.effective_center_kpc();
 
     // Resolve or synthesize star particles
     let stars_owned = match &snap.stars {
@@ -912,6 +921,11 @@ pub fn extract_rotation_curve_from_snapshot(
             let m_star = 4.8e10 * (rvir / 220.0).powi(3);
             Some(synthesize_demo_disk_bulge_stars(4000, rd, v_flat, 0.76, m_star, 0xD45A_0045))
         }
+    };
+    let [scx, scy, scz] = if stars_owned.is_some() {
+        [0.0, 0.0, 0.0]
+    } else {
+        [cx, cy, cz]
     };
     let stars = match (&snap.stars, &stars_owned) {
         (_, Some(s)) => s,
@@ -927,10 +941,10 @@ pub fn extract_rotation_curve_from_snapshot(
             if !m.is_finite() || m <= 0.0 {
                 return None;
             }
-            let r = ((snap.x_kpc[i] as f64).powi(2)
-                + (snap.y_kpc[i] as f64).powi(2)
-                + (snap.z_kpc[i] as f64).powi(2))
-            .sqrt();
+            let dx = snap.x_kpc[i] as f64 - cx;
+            let dy = snap.y_kpc[i] as f64 - cy;
+            let dz = snap.z_kpc[i] as f64 - cz;
+            let r = (dx * dx + dy * dy + dz * dz).sqrt();
             if r.is_finite() { Some((r, m)) } else { None }
         })
         .collect();
@@ -945,9 +959,9 @@ pub fn extract_rotation_curve_from_snapshot(
         if !m.is_finite() || m <= 0.0 {
             continue;
         }
-        let x = stars.x_kpc[i] as f64;
-        let y = stars.y_kpc[i] as f64;
-        let zc = stars.z_kpc[i] as f64;
+        let x = stars.x_kpc[i] as f64 - scx;
+        let y = stars.y_kpc[i] as f64 - scy;
+        let zc = stars.z_kpc[i] as f64 - scz;
         let r = (x * x + y * y + zc * zc).sqrt();
         if !r.is_finite() {
             continue;
@@ -2252,8 +2266,8 @@ pub fn analyze_dm_halos(req: &DmHaloAnalysisRequest) -> Result<DmHaloAnalysisRes
         .map(|i| r_lo * (r_hi / r_lo).powf(i as f64 / (n_grid - 1) as f64))
         .collect();
 
-    let z = req.redshift.max(0.0);
-    let r_eff = req.r_eff_kpc.clamp(0.2, 40.0);
+    let z = if req.redshift.is_finite() { req.redshift.max(0.0) } else { 0.0 };
+    let r_eff = if req.r_eff_kpc.is_finite() { req.r_eff_kpc.clamp(0.2, 40.0) } else { 3.0 };
 
     // Fit all 4 models in parallel across Rayon threads
     let kinds = [
@@ -2937,6 +2951,69 @@ mod tests {
                 );
                 assert!(!cols[11].is_empty(), "row {i} missing rar_res_dex");
             }
+        }
+    }
+
+    #[test]
+    fn extract_rotation_curve_respects_effective_center_kpc() {
+        let orig = GasSnapshot::load_preset("demo-cgm", Some(6_000)).unwrap();
+        let (pts_orig, r_eff_orig, _, _) = extract_rotation_curve_from_snapshot(&orig, 16);
+
+        let mut shifted = orig.clone();
+        let shift = [500.0_f64, -300.0_f64, 250.0_f64];
+        shifted.meta.center_kpc = shift;
+        for i in 0..shifted.len() {
+            shifted.x_kpc[i] += shift[0] as f32;
+            shifted.y_kpc[i] += shift[1] as f32;
+            shifted.z_kpc[i] += shift[2] as f32;
+        }
+        if let Some(stars) = shifted.stars.as_mut() {
+            for i in 0..stars.len() {
+                stars.x_kpc[i] += shift[0] as f32;
+                stars.y_kpc[i] += shift[1] as f32;
+                stars.z_kpc[i] += shift[2] as f32;
+            }
+        }
+
+        let (pts_shift, r_eff_shift, _, _) = extract_rotation_curve_from_snapshot(&shifted, 16);
+        assert_eq!(pts_orig.len(), pts_shift.len());
+        assert!(
+            (r_eff_orig - r_eff_shift).abs() < 0.05,
+            "r_eff mismatch after center shift: orig={r_eff_orig}, shift={r_eff_shift}"
+        );
+        let max_v_gas = pts_shift.iter().map(|p| p.v_gas_kms).fold(0.0_f64, f64::max);
+        let max_v_disk = pts_shift.iter().map(|p| p.v_disk_kms).fold(0.0_f64, f64::max);
+        assert!(max_v_gas > 1.0, "v_gas should not vanish for off-origin snapshot");
+        assert!(max_v_disk > 10.0, "v_disk should not vanish for off-origin snapshot");
+        for (a, b) in pts_orig.iter().zip(pts_shift.iter()) {
+            assert!(
+                (a.v_gas_kms - b.v_gas_kms).abs() < 0.5,
+                "v_gas mismatch at r={}: {} vs {}",
+                a.r_kpc,
+                a.v_gas_kms,
+                b.v_gas_kms
+            );
+            assert!(
+                (a.v_disk_kms - b.v_disk_kms).abs() < 0.5,
+                "v_disk mismatch at r={}: {} vs {}",
+                a.r_kpc,
+                a.v_disk_kms,
+                b.v_disk_kms
+            );
+            assert!(
+                (a.v_bulge_kms - b.v_bulge_kms).abs() < 0.5,
+                "v_bulge mismatch at r={}: {} vs {}",
+                a.r_kpc,
+                a.v_bulge_kms,
+                b.v_bulge_kms
+            );
+        }
+
+        // Also verify NaN M/L values in decompose_rotation_curve do not poison output
+        let dec = decompose_rotation_curve(&pts_orig, f64::NAN, f64::NAN);
+        assert!(!dec.is_empty());
+        for p in &dec {
+            assert!(p.v_bar_kms.is_finite() && p.v_dm_inferred_kms.is_finite());
         }
     }
 }

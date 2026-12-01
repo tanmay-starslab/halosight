@@ -7,6 +7,7 @@
 //!   derived bias $b_g(z)$ and satellite fraction $f_{\mathrm{sat}}$, and canonical
 //!   `run_halotools.py` + BibTeX exporters.
 
+use crate::pyneb_toolkit_api::{run_bounded_command, TOOLKIT_PROBE_MAX_STDOUT_BYTES};
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -14,7 +15,6 @@ use axum::{
 };
 use cgs_core::halotools_toolkit::{run_halotools_toolkit, HalotoolsRequest, HalotoolsResult};
 use serde::{Deserialize, Serialize};
-use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -63,18 +63,10 @@ async fn probe_python_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Option<PyProbeOutput> {
-    let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-
-    let output = tokio::time::timeout(timeout, cmd.output())
+    let output = run_bounded_command(program, args, timeout, TOOLKIT_PROBE_MAX_STDOUT_BYTES, 0)
         .await
-        .ok()?
         .ok()?;
-    if !output.status.success() {
+    if output.stdout_truncated || !output.status.success() {
         return None;
     }
     serde_json::from_slice::<PyProbeOutput>(&output.stdout).ok()

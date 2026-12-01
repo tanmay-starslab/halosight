@@ -1126,20 +1126,28 @@ pub fn analyze_xray_binary(req_in: &XrayBinaryRequest) -> XrayBinaryResult {
     let t0 = Instant::now();
     let spec = bhxrb_preset_spec(req_in.preset);
 
+    let sanitize = |val: f64, default: f64, lo: f64, hi: f64| -> f64 {
+        if val.is_finite() {
+            val.clamp(lo, hi)
+        } else {
+            default.clamp(lo, hi)
+        }
+    };
+
     let req = XrayBinaryRequest {
         preset: req_in.preset,
-        m_bh_msun: req_in.m_bh_msun.clamp(3.0, 50.0),
-        spin_a: req_in.spin_a.clamp(-0.998, 0.998),
-        inclination_deg: req_in.inclination_deg.clamp(5.0, 85.0),
-        distance_kpc: req_in.distance_kpc.clamp(0.5, 100.0),
-        edd_fraction: req_in.edd_fraction.clamp(0.001, 2.0),
-        photon_index_gamma: req_in.photon_index_gamma.clamp(1.4, 2.8),
-        e_cut_kev: req_in.e_cut_kev.clamp(20.0, 300.0),
-        scattering_frac: req_in.scattering_frac.clamp(0.02, 0.95),
-        emissivity_q: req_in.emissivity_q.clamp(2.5, 7.0),
-        reflection_frac: req_in.reflection_frac.clamp(0.0, 3.0),
-        nh_1e22_cm2: req_in.nh_1e22_cm2.clamp(0.01, 10.0),
-        r_in_over_isco: req_in.r_in_over_isco.clamp(1.0, 12.0),
+        m_bh_msun: sanitize(req_in.m_bh_msun, spec.m_bh_msun, 3.0, 50.0),
+        spin_a: sanitize(req_in.spin_a, spec.spin_a, -0.998, 0.998),
+        inclination_deg: sanitize(req_in.inclination_deg, spec.inclination_deg, 5.0, 85.0),
+        distance_kpc: sanitize(req_in.distance_kpc, spec.distance_kpc, 0.5, 100.0),
+        edd_fraction: sanitize(req_in.edd_fraction, spec.edd_fraction, 0.001, 2.0),
+        photon_index_gamma: sanitize(req_in.photon_index_gamma, spec.photon_index_gamma, 1.4, 2.8),
+        e_cut_kev: sanitize(req_in.e_cut_kev, spec.e_cut_kev, 20.0, 300.0),
+        scattering_frac: sanitize(req_in.scattering_frac, spec.scattering_frac, 0.02, 0.95),
+        emissivity_q: sanitize(req_in.emissivity_q, spec.emissivity_q, 2.5, 7.0),
+        reflection_frac: sanitize(req_in.reflection_frac, spec.reflection_frac, 0.0, 3.0),
+        nh_1e22_cm2: sanitize(req_in.nh_1e22_cm2, spec.nh_1e22_cm2, 0.01, 10.0),
+        r_in_over_isco: sanitize(req_in.r_in_over_isco, spec.r_in_over_isco, 1.0, 12.0),
     };
 
     let rg_km = bhxrb_rg_km(req.m_bh_msun);
@@ -1791,5 +1799,32 @@ mod tests {
         assert!(bib.contains("2021Sci...371.1046M"));
         assert!(bib.contains("2019Natur.565..198K"));
         assert_eq!(xray_binary_bibtex_refs().len(), 10);
+    }
+
+    #[test]
+    fn analyze_xray_binary_sanitizes_nan_and_inf_inputs() {
+        let baseline = analyze_xray_binary(&XrayBinaryRequest::from_preset(BhxrbPreset::CygnusX1));
+        let nan_req = XrayBinaryRequest {
+            preset: BhxrbPreset::CygnusX1,
+            m_bh_msun: f64::NAN,
+            spin_a: f64::NAN,
+            inclination_deg: f64::INFINITY,
+            distance_kpc: f64::NAN,
+            edd_fraction: f64::NEG_INFINITY,
+            photon_index_gamma: f64::NAN,
+            e_cut_kev: f64::NAN,
+            scattering_frac: f64::NAN,
+            emissivity_q: f64::NAN,
+            reflection_frac: f64::NAN,
+            nh_1e22_cm2: f64::NAN,
+            r_in_over_isco: f64::NAN,
+        };
+        let res = analyze_xray_binary(&nan_req);
+        assert!(res.r_isco_rg.is_finite() && res.eta_efficiency.is_finite());
+        assert!(res.kt_in_kev.is_finite() && res.hardness_ratio.is_finite());
+        assert!((res.r_isco_rg - baseline.r_isco_rg).abs() < 1e-12);
+        assert!((res.eta_efficiency - baseline.eta_efficiency).abs() < 1e-12);
+        assert!(res.fe_line_profile.iter().all(|p| p.flux_active.is_finite()));
+        assert!(res.sed.iter().all(|p| p.ef_e_total_abs.is_finite()));
     }
 }

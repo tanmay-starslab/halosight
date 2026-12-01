@@ -1079,32 +1079,33 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
     let t0 = Instant::now();
     let spec = req.preset.spec();
 
-    let r_p_rjup = req.r_p_rjup.unwrap_or(spec.r_p_rjup).clamp(0.04, 2.80);
-    let m_p_mjup = req.m_p_mjup.unwrap_or(spec.m_p_mjup).clamp(0.0005, 15.0);
-    let r_star_rsun = req.r_star_rsun.unwrap_or(spec.r_star_rsun).clamp(0.08, 3.0);
-    let t_star_k = req.t_star_k.unwrap_or(spec.t_star_k).clamp(2300.0, 9500.0);
-    let t_eq_k = req.t_eq_k.unwrap_or(spec.t_eq_k).clamp(150.0, 3200.0);
-    let t_int_k = req.t_int_k.unwrap_or(spec.t_int_k).clamp(20.0, 600.0);
-    let gamma_guillot = req.gamma_guillot.unwrap_or(spec.gamma_guillot).clamp(0.08, 6.0);
+    let r_p_rjup = req.r_p_rjup.filter(|v| v.is_finite()).unwrap_or(spec.r_p_rjup).clamp(0.04, 2.80);
+    let m_p_mjup = req.m_p_mjup.filter(|v| v.is_finite()).unwrap_or(spec.m_p_mjup).clamp(0.0005, 15.0);
+    let r_star_rsun = req.r_star_rsun.filter(|v| v.is_finite()).unwrap_or(spec.r_star_rsun).clamp(0.08, 3.0);
+    let t_star_k = req.t_star_k.filter(|v| v.is_finite()).unwrap_or(spec.t_star_k).clamp(2300.0, 9500.0);
+    let t_eq_k = req.t_eq_k.filter(|v| v.is_finite()).unwrap_or(spec.t_eq_k).clamp(150.0, 3200.0);
+    let t_int_k = req.t_int_k.filter(|v| v.is_finite()).unwrap_or(spec.t_int_k).clamp(20.0, 600.0);
+    let gamma_guillot = req.gamma_guillot.filter(|v| v.is_finite()).unwrap_or(spec.gamma_guillot).clamp(0.08, 6.0);
     let bg_gas = req.background_gas.unwrap_or(spec.background_gas);
     let p_cloud_bar = req
         .p_cloud_bar
+        .filter(|v| v.is_finite())
         .unwrap_or_else(|| 10.0_f64.powf(spec.log10_p_cloud_bar))
         .clamp(1.0e-5, 100.0);
-    let haze_factor = req.haze_factor.unwrap_or(spec.haze_factor).clamp(0.1, 200.0);
+    let haze_factor = req.haze_factor.filter(|v| v.is_finite()).unwrap_or(spec.haze_factor).clamp(0.1, 200.0);
     let n_transits = req.n_transits.unwrap_or(spec.default_n_transits).clamp(1, 200);
     let instrument = req.instrument;
 
     let log10_vmrs: [f64; N_SPECIES] = [
-        req.log10_h2o.unwrap_or(spec.log10_h2o).clamp(-13.0, -0.3),
-        req.log10_co2.unwrap_or(spec.log10_co2).clamp(-13.0, -0.3),
-        req.log10_ch4.unwrap_or(spec.log10_ch4).clamp(-13.0, -0.3),
-        req.log10_co.unwrap_or(spec.log10_co).clamp(-13.0, -0.3),
-        req.log10_so2.unwrap_or(spec.log10_so2).clamp(-13.0, -1.0),
-        req.log10_nh3.unwrap_or(spec.log10_nh3).clamp(-13.0, -1.0),
-        req.log10_o3.unwrap_or(spec.log10_o3).clamp(-13.0, -1.0),
-        req.log10_na.unwrap_or(spec.log10_na).clamp(-13.0, -2.0),
-        req.log10_k.unwrap_or(spec.log10_k).clamp(-13.0, -2.0),
+        req.log10_h2o.filter(|v| v.is_finite()).unwrap_or(spec.log10_h2o).clamp(-13.0, -0.3),
+        req.log10_co2.filter(|v| v.is_finite()).unwrap_or(spec.log10_co2).clamp(-13.0, -0.3),
+        req.log10_ch4.filter(|v| v.is_finite()).unwrap_or(spec.log10_ch4).clamp(-13.0, -0.3),
+        req.log10_co.filter(|v| v.is_finite()).unwrap_or(spec.log10_co).clamp(-13.0, -0.3),
+        req.log10_so2.filter(|v| v.is_finite()).unwrap_or(spec.log10_so2).clamp(-13.0, -1.0),
+        req.log10_nh3.filter(|v| v.is_finite()).unwrap_or(spec.log10_nh3).clamp(-13.0, -1.0),
+        req.log10_o3.filter(|v| v.is_finite()).unwrap_or(spec.log10_o3).clamp(-13.0, -1.0),
+        req.log10_na.filter(|v| v.is_finite()).unwrap_or(spec.log10_na).clamp(-13.0, -2.0),
+        req.log10_k.filter(|v| v.is_finite()).unwrap_or(spec.log10_k).clamp(-13.0, -2.0),
     ];
 
     let (mu_amu, vmrs, bg_vmr) = compute_mean_molecular_weight(bg_gas, &log10_vmrs);
@@ -2145,5 +2146,41 @@ mod tests {
         assert_eq!(bm.presets.len(), 5);
         assert_eq!(bm.benchmarks.len(), 5);
         assert!(bm.bibtex_refs.len() >= 6);
+    }
+
+    #[test]
+    fn analyze_exoplanet_spectrum_sanitizes_nan_and_inf_inputs() {
+        let baseline = analyze_exoplanet_spectrum(&ExoplanetSpecRequest::default());
+        let nan_req = ExoplanetSpecRequest {
+            r_p_rjup: Some(f64::NAN),
+            m_p_mjup: Some(f64::INFINITY),
+            r_star_rsun: Some(f64::NAN),
+            t_star_k: Some(f64::NEG_INFINITY),
+            t_eq_k: Some(f64::NAN),
+            t_int_k: Some(f64::NAN),
+            gamma_guillot: Some(f64::NAN),
+            p_cloud_bar: Some(f64::NAN),
+            haze_factor: Some(f64::NAN),
+            log10_h2o: Some(f64::NAN),
+            log10_co2: Some(f64::NAN),
+            log10_ch4: Some(f64::NAN),
+            log10_co: Some(f64::NAN),
+            log10_so2: Some(f64::NAN),
+            log10_nh3: Some(f64::NAN),
+            log10_o3: Some(f64::NAN),
+            log10_na: Some(f64::NAN),
+            log10_k: Some(f64::NAN),
+            ..Default::default()
+        };
+        let res = analyze_exoplanet_spectrum(&nan_req);
+        assert!(res.scale_height_km.is_finite() && res.scale_height_km > 0.0);
+        assert!(res.mean_mol_weight_amu.is_finite());
+        assert!((res.scale_height_km - baseline.scale_height_km).abs() < 1e-12);
+        assert!((res.mean_mol_weight_amu - baseline.mean_mol_weight_amu).abs() < 1e-12);
+        for p in &res.spectrum {
+            assert!(p.transit_depth_ppm.is_finite() && p.transit_depth_ppm > 0.0);
+            assert!(p.eclipse_depth_ppm.is_finite() && p.eclipse_depth_ppm >= 0.0);
+            assert!(p.brightness_temp_k.is_finite() && p.brightness_temp_k > 0.0);
+        }
     }
 }

@@ -539,11 +539,12 @@ fn hmf_and_bias(sigma: f64, z: f64, model: HaloModelFamily) -> (f64, f64) {
     let nu = DELTA_C / sig;
     match model {
         HaloModelFamily::Tinker10 => {
-            // Tinker+08 Delta = 200m multiplicity with redshift evolution
+            // Tinker+08 Delta = 200m multiplicity with redshift evolution (Eqs. 7-8)
             let zp1 = 1.0 + z.max(0.0);
             let a_amp = 0.186 * zp1.powf(-0.14);
             let a_exp = 1.47 * zp1.powf(-0.06);
-            let b_par = 2.57 * zp1.powf(-0.145);
+            let alpha_b = 10.0_f64.powf(-(0.75 / (200.0_f64 / 75.0).log10()).powf(1.2));
+            let b_par = 2.57 * zp1.powf(-alpha_b);
             let c_par = 1.19;
             let f_sig = a_amp * ((sig / b_par).powf(-a_exp) + 1.0) * (-c_par / (sig * sig)).exp();
 
@@ -1016,30 +1017,56 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
         }
     }
 
-    // 4. Compute 3D correlation function xi(r) via spherical Bessel transform of P(k),
-    //    then projected correlation w_p(r_p) = 2 * int_0^{pi_max} xi(sqrt(rp^2 + pi^2)) d(pi).
+    // 4. Compute 3D correlation function xi(r) via Filon-trapezoidal spherical Bessel transform
+    //    of P(k), then projected correlation w_p(r_p) = 2 * int_0^{pi_max} xi(sqrt(rp^2 + pi^2)) d(pi).
+    //    Rewriting xi(r) = int_{k_min}^{k_max} f(k) sin(kr) dk with
+    //    f(k) = k P(k) exp(-k^2 / 25^2) / (2 pi^2 r) and integrating the piecewise-linear envelope
+    //    against sin(kr) analytically eliminates Nyquist aliasing at large k*r.
     let eval_xi_components = |r: f64| -> (f64, f64) {
         let mut xi_1h = 0.0;
         let mut xi_2h = 0.0;
         // High-k Gaussian damping at k_damp = 25 h/Mpc to eliminate finite-k_max ringing
         let k_damp_inv2 = 1.0 / (25.0 * 25.0);
-        for (idx, pt) in power_spectrum.iter().enumerate() {
-            let kv = pt.k_h_mpc;
-            let kr = kv * r;
-            let j0 = if kr < 1e-4 {
-                1.0 - kr * kr / 6.0
+        let inv_2pi2 = 1.0 / (2.0 * PI * PI);
+        let inv_r2 = 1.0 / (r * r);
+        let inv_r3 = inv_r2 / r;
+
+        for pair in power_spectrum.windows(2) {
+            let k0 = pair[0].k_h_mpc;
+            let k1 = pair[1].k_h_mpc;
+            let h = k1 - k0;
+            let w0 = k0 * (-k0 * k0 * k_damp_inv2).exp() * inv_2pi2;
+            let w1 = k1 * (-k1 * k1 * k_damp_inv2).exp() * inv_2pi2;
+            let dtheta = r * h;
+
+            if dtheta < 1e-3 {
+                // Small-angle fallback: trapezoidal rule on k^2 P(k) j0(kr) exp(-k^2/625) / (2 pi^2)
+                let kr0 = k0 * r;
+                let kr1 = k1 * r;
+                let j0_0 = if kr0 < 1e-4 {
+                    1.0 - kr0 * kr0 / 6.0
+                } else {
+                    kr0.sin() / kr0
+                };
+                let j0_1 = if kr1 < 1e-4 {
+                    1.0 - kr1 * kr1 / 6.0
+                } else {
+                    kr1.sin() / kr1
+                };
+                let c0 = 0.5 * h * w0 * k0 * j0_0;
+                let c1 = 0.5 * h * w1 * k1 * j0_1;
+                xi_1h += c0 * pair[0].p_1h + c1 * pair[1].p_1h;
+                xi_2h += c0 * pair[0].p_2h + c1 * pair[1].p_2h;
             } else {
-                kr.sin() / kr
-            };
-            let taper = (-kv * kv * k_damp_inv2).exp();
-            let weight = if idx == 0 || idx == n_k_out - 1 {
-                0.5
-            } else {
-                1.0
-            } * d_lnk_out;
-            let fac = weight * kv.powi(3) * j0 * taper / (2.0 * PI * PI);
-            xi_1h += fac * pt.p_1h;
-            xi_2h += fac * pt.p_2h;
+                // Analytical Filon-trapezoidal quadrature of int_{k0}^{k1} [f0 + (f1-f0)(k-k0)/h] sin(kr) dk
+                let theta0 = k0 * r;
+                let theta1 = k1 * r;
+                let ds_term = (theta1.sin() - theta0.sin()) * inv_r3 / h;
+                let wt0 = w0 * (theta0.cos() * inv_r2 - ds_term);
+                let wt1 = w1 * (-theta1.cos() * inv_r2 + ds_term);
+                xi_1h += wt0 * pair[0].p_1h + wt1 * pair[1].p_1h;
+                xi_2h += wt0 * pair[0].p_2h + wt1 * pair[1].p_2h;
+            }
         }
         (xi_1h, xi_2h)
     };
@@ -1377,5 +1404,62 @@ mod tests {
             "Signed projection through large-scale negative xi_2h must reduce wp_2h at pi_max=200 \
              relative to pi_max=100 (wp2h_200={wp2h_200}, wp2h_100={wp2h_100})"
         );
+    }
+
+    #[test]
+    fn filon_bessel_transform_eliminates_nyquist_aliasing_in_one_halo_term() {
+        let req = HalotoolsRequest::default();
+        let res = run_halotools_toolkit(&req).unwrap();
+
+        // Beyond typical halo virial diameters (~10 Mpc/h), the 1-halo projected correlation
+        // wp_1h(r_p) must decay smoothly to near zero instead of aliasing to O(10-35) Mpc/h.
+        for pt in &res.projected_corr {
+            if pt.rp_mpc_h >= 10.0 {
+                assert!(
+                    pt.wp_1h.abs() < 1.0,
+                    "1-halo wp_1h({}) = {} shows Nyquist aliasing (expected |wp_1h| < 1.0)",
+                    pt.rp_mpc_h,
+                    pt.wp_1h
+                );
+            }
+        }
+        // At r_p ~ 40 Mpc/h, wp_tot must be dominated by the 2-halo term (wp_1h ~ 0.08 vs wp_2h ~ 1.67).
+        let outer = res.projected_corr.last().unwrap();
+        assert!(
+            outer.wp_1h.abs() < 0.10 * outer.wp_2h.abs().max(1.0),
+            "Outer wp_1h ({}) should be negligible vs wp_2h ({})",
+            outer.wp_1h,
+            outer.wp_2h
+        );
+    }
+
+    #[test]
+    fn tinker08_redshift_evolution_uses_exact_alpha_for_delta_200m() {
+        let sigma = 1.2;
+        let alpha_expected = 10.0_f64.powf(-(0.75 / (200.0_f64 / 75.0).log10()).powf(1.2));
+        assert!(
+            (alpha_expected - 0.01067).abs() < 1e-4,
+            "alpha(200) should be ~0.01067, got {alpha_expected}"
+        );
+
+        for z in [1.0, 5.0] {
+            let (f_sig, _) = hmf_and_bias(sigma, z, HaloModelFamily::Tinker10);
+            let zp1 = 1.0 + z;
+            let a_amp = 0.186 * zp1.powf(-0.14);
+            let a_exp = 1.47 * zp1.powf(-0.06);
+            let b_par = 2.57 * zp1.powf(-alpha_expected);
+            let f_expected = a_amp * ((sigma / b_par).powf(-a_exp) + 1.0) * (-1.19 / (sigma * sigma)).exp();
+            assert!(
+                (f_sig - f_expected).abs() < 1e-12,
+                "Tinker08 f(sigma, z={z}) mismatch: got {f_sig}, expected {f_expected}"
+            );
+            // Verify high-z HMF is not artificially suppressed by the old 0.145 exponent
+            let b_buggy = 2.57 * zp1.powf(-0.145);
+            let f_buggy = a_amp * ((sigma / b_buggy).powf(-a_exp) + 1.0) * (-1.19 / (sigma * sigma)).exp();
+            assert!(
+                f_sig > f_buggy * 1.05,
+                "Corrected Tinker08 f(sigma, z={z})={f_sig} should exceed buggy alpha=0.145 value {f_buggy}"
+            );
+        }
     }
 }

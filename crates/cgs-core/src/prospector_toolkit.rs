@@ -835,12 +835,12 @@ fn dust_ir_pah_shape(wave_um: f64) -> f64 {
     (warm + cold + 0.22 * pah).max(0.0)
 }
 
-/// Build rest-frame wavelength grid [0.092 um .. 28.0 um] with extra resolution around
-/// optical emission lines and 4000 A break.
+/// Build rest-frame wavelength grid [0.02 um .. 28.0 um] with extra resolution around
+/// the Lyman limit, optical emission lines, and 4000 A break.
 fn build_rest_wavelength_grid() -> Vec<f64> {
-    let mut grid = Vec::with_capacity(280);
-    let n_log = 220usize;
-    let log_min = 0.092_f64.ln();
+    let mut grid = Vec::with_capacity(320);
+    let n_log = 260usize;
+    let log_min = 0.02_f64.ln();
     let log_max = 28.0_f64.ln();
     for i in 0..n_log {
         let f = i as f64 / (n_log - 1) as f64;
@@ -848,7 +848,7 @@ fn build_rest_wavelength_grid() -> Vec<f64> {
     }
     // Add dense sampling around major nebular lines so lines are resolved cleanly
     let key_lines_um = [
-        0.1216, 0.3727, 0.4340, 0.4861, 0.4959, 0.5007, 0.6563, 0.6584, 0.6717, 1.8751,
+        0.0912, 0.1216, 0.3727, 0.4340, 0.4861, 0.4959, 0.5007, 0.6563, 0.6584, 0.6717, 1.8751,
     ];
     for &lam0 in &key_lines_um {
         for &offset in &[-0.0025, -0.0010, 0.0, 0.0010, 0.0025] {
@@ -965,8 +965,6 @@ fn evaluate_forward_sed(req: &ProspectorRunRequest) -> ForwardSedInternal {
     // Integrate bolometric stellar luminosity and absorbed energy for energy-balanced dust IR
     let mut l_bol_erg_s = 0.0;
     let mut l_abs_erg_s = 0.0;
-    let mut ir_shape_norm = 0.0;
-    let mut agn_shape_norm = 0.0;
     let mut ir_shape = vec![0.0_f64; n];
     let mut agn_shape = vec![0.0_f64; n];
     for (j, &lam) in wave_rest.iter().enumerate() {
@@ -981,8 +979,32 @@ fn evaluate_forward_sed(req: &ProspectorRunRequest) -> ForwardSedInternal {
         let abs1 = (l_nu_int[j] - l_nu_att[j]).max(0.0);
         let abs2 = (l_nu_int[j + 1] - l_nu_att[j + 1]).max(0.0);
         l_abs_erg_s += 0.5 * (abs1 + abs2) * dnu;
-        ir_shape_norm += 0.5 * (ir_shape[j] + ir_shape[j + 1]) * dnu;
-        agn_shape_norm += 0.5 * (agn_shape[j] + agn_shape[j + 1]) * dnu;
+    }
+
+    // Integrate dust IR and AGN torus template normalizations over a full IR grid extending
+    // to 1000 um so the 32 K cold-dust component (~90-160 um peak) is properly accounted for
+    // instead of dumping 100% of bolometric L_IR into the <= 28 um MIR/PAH window.
+    let n_ir_quad = 240usize;
+    let ln_ir_min = 0.5_f64.ln();
+    let ln_ir_max = 1000.0_f64.ln();
+    let mut ir_shape_norm = 0.0;
+    let mut agn_shape_norm = 0.0;
+    let mut prev_lam = 0.5_f64;
+    let mut prev_ir = dust_ir_pah_shape(prev_lam);
+    let mut prev_agn = nenkova_agn_torus_shape(prev_lam, req.agn_tau);
+    for k in 1..n_ir_quad {
+        let f = k as f64 / (n_ir_quad - 1) as f64;
+        let lam = (ln_ir_min + f * (ln_ir_max - ln_ir_min)).exp();
+        let cur_ir = dust_ir_pah_shape(lam);
+        let cur_agn = nenkova_agn_torus_shape(lam, req.agn_tau);
+        let nu1 = C_CGS / (prev_lam * 1.0e-4);
+        let nu2 = C_CGS / (lam * 1.0e-4);
+        let dnu = (nu1 - nu2).abs();
+        ir_shape_norm += 0.5 * (prev_ir + cur_ir) * dnu;
+        agn_shape_norm += 0.5 * (prev_agn + cur_agn) * dnu;
+        prev_lam = lam;
+        prev_ir = cur_ir;
+        prev_agn = cur_agn;
     }
 
     let ir_scale = if ir_shape_norm > 0.0 {
@@ -999,14 +1021,17 @@ fn evaluate_forward_sed(req: &ProspectorRunRequest) -> ForwardSedInternal {
 
     let mut sed = Vec::with_capacity(n);
     for (j, &lam_rest) in wave_rest.iter().enumerate() {
+        let lam_obs = lam_rest * zp1;
+        // Apply Madau (1995) IGM attenuation along the line of sight to stellar + nebular emission
+        let t_igm = crate::sed_fitter::madau1995_igm_transmission(lam_obs, req.redshift);
         let f_int = l_nu_int[j] * lnu_to_ujy;
-        let f_ste = l_nu_att[j] * lnu_to_ujy;
-        let f_neb = l_nu_neb[j] * lnu_to_ujy;
+        let f_ste = l_nu_att[j] * t_igm * lnu_to_ujy;
+        let f_neb = l_nu_neb[j] * t_igm * lnu_to_ujy;
         let f_ir = ir_shape[j] * ir_scale * lnu_to_ujy;
         let f_agn = agn_shape[j] * agn_scale * lnu_to_ujy;
         sed.push(ProspectorSedPoint {
             rest_wave_um: lam_rest,
-            obs_wave_um: lam_rest * zp1,
+            obs_wave_um: lam_obs,
             total_flux_ujy: f_ste + f_neb + f_ir + f_agn,
             stellar_flux_ujy: f_ste,
             intrinsic_flux_ujy: f_int,
@@ -1029,9 +1054,16 @@ fn evaluate_forward_sed(req: &ProspectorRunRequest) -> ForwardSedInternal {
 
 /// Integrate synthetic broadband flux F_nu [microJy] through a Gaussian-tapered top-hat bandpass.
 fn integrate_filter_flux_ujy(sed: &[ProspectorSedPoint], lambda_eff_um: f64, width_um: f64) -> f64 {
+    if sed.is_empty() {
+        return 0.0;
+    }
     let half_w = 0.5 * width_um;
     let lam_lo = (lambda_eff_um - 1.5 * half_w).max(0.05);
     let lam_hi = lambda_eff_um + 1.5 * half_w;
+
+    if lam_hi < sed[0].obs_wave_um || lam_lo > sed[sed.len() - 1].obs_wave_um {
+        return 0.0;
+    }
 
     let mut num = 0.0;
     let mut den = 0.0;
@@ -2065,5 +2097,94 @@ mod tests {
         assert!(script.contains("2.000000e-8"));
         assert!(script.contains("True,"));
         assert!(script.contains("False,"));
+    }
+
+    #[test]
+    fn test_highz_lyman_dropout_bands_drop_out_and_out_of_range_filters_return_zero() {
+        let req = ProspectorRunRequest {
+            preset: Some("jwst_highz_burst".to_string()),
+            redshift: 6.20,
+            log_mass: 9.2,
+            dust2: 0.15,
+            fagn: 0.0,
+            ..Default::default()
+        };
+        let res = run_prospector_studio(&req);
+
+        // Rest-frame grid must extend blueward of the 912 A (0.0912 um) Lyman limit
+        assert!(
+            res.sed[0].rest_wave_um <= 0.025,
+            "rest grid must start <= 0.025 um, got {}",
+            res.sed[0].rest_wave_um
+        );
+
+        let flux_of = |id: &str| -> f64 {
+            res.photometry
+                .iter()
+                .find(|b| b.filter_id == id)
+                .map(|b| b.model_flux_ujy)
+                .unwrap_or_else(|| panic!("missing filter {id}"))
+        };
+
+        // Rest-UV continuum redward of Ly-alpha at z=6.2 (Ly-alpha obs = 0.8755 um)
+        let f_uv_cont = flux_of("jwst_f150w");
+        assert!(f_uv_cont > 0.0, "rest-UV continuum must be positive");
+
+        // GALEX FUV/NUV and SDSS u/g lie completely blueward of Lyman-break at z=6.2
+        for dropout_id in ["galex_FUV", "galex_NUV", "sdss_u0", "sdss_g0"] {
+            let f_drop = flux_of(dropout_id);
+            assert!(
+                f_drop < 1e-3 * f_uv_cont,
+                "High-z dropout band {dropout_id} should drop out (got {f_drop:.3e} vs F150W={f_uv_cont:.3e})"
+            );
+        }
+
+        // At z=14, sed[0].obs_wave_um = 0.02 * 15 = 0.30 um > GALEX FUV upper edge -> strictly 0.0
+        let z14_req = ProspectorRunRequest {
+            redshift: 14.0,
+            ..req
+        };
+        let z14_res = run_prospector_studio(&z14_req);
+        let fuv_z14 = z14_res
+            .photometry
+            .iter()
+            .find(|b| b.filter_id == "galex_FUV")
+            .unwrap()
+            .model_flux_ujy;
+        assert_eq!(
+            fuv_z14, 0.0,
+            "Out-of-range blueward filter at z=14 must return 0.0, not endpoint-clamped flux"
+        );
+    }
+
+    #[test]
+    fn test_cold_dust_ir_normalization_preserves_mir_energy_fraction() {
+        let req = ProspectorRunRequest {
+            redshift: 0.1,
+            log_mass: 10.8,
+            dust2: 1.2,
+            fagn: 0.0,
+            ..Default::default()
+        };
+        let fwd = evaluate_forward_sed(&req);
+        let dl_cm = prospector_luminosity_distance_mpc(req.redshift) * MPC_CM;
+        let zp1 = 1.0 + req.redshift;
+        let ujy_to_lnu = (JY_TO_CGS * 1.0e-6) * (4.0 * PI * dl_cm * dl_cm) / zp1;
+
+        // Integrate dust IR luminosity contained within the <= 28 um rest-frame SED grid
+        let mut l_ir_mir_erg_s = 0.0;
+        for pair in fwd.sed.windows(2) {
+            let nu1 = C_CGS / (pair[0].rest_wave_um * 1.0e-4);
+            let nu2 = C_CGS / (pair[1].rest_wave_um * 1.0e-4);
+            let dnu = (nu1 - nu2).abs();
+            let l1 = pair[0].dust_ir_flux_ujy * ujy_to_lnu;
+            let l2 = pair[1].dust_ir_flux_ujy * ujy_to_lnu;
+            l_ir_mir_erg_s += 0.5 * (l1 + l2) * dnu;
+        }
+        let mir_frac = (l_ir_mir_erg_s / L_SUN_CGS) / fwd.l_ir_lsun.max(1e-30);
+        assert!(
+            mir_frac > 0.02 && mir_frac < 0.55,
+            "MIR (<=28 um) should carry a realistic fraction of bolometric L_IR (not ~100%); got {mir_frac:.4}"
+        );
     }
 }
