@@ -190,6 +190,28 @@ function downloadTextFile(filename: string, content: string, mime = 'text/plain;
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+const SUPERSCRIPT_MAP: Record<string, string> = {
+  '-': '⁻',
+  '0': '⁰',
+  '1': '¹',
+  '2': '²',
+  '3': '³',
+  '4': '⁴',
+  '5': '⁵',
+  '6': '⁶',
+  '7': '⁷',
+  '8': '⁸',
+  '9': '⁹',
+};
+
+function formatPowerOfTen(exp: number): string {
+  const sup = String(exp)
+    .split('')
+    .map((ch) => SUPERSCRIPT_MAP[ch] ?? ch)
+    .join('');
+  return `10${sup}`;
+}
+
 function formatParamHtml(name: string): string {
   switch (name) {
     case 'log_mstar':
@@ -464,7 +486,8 @@ export class SedFitterModal {
   private nSteps = 420;
   private photometry: SedPhotometryBand[] = [];
   private result: SedFitterResult | null = null;
-  private running = false;
+  private runGeneration = 0;
+  private activeAbortController: AbortController | null = null;
 
   private presetSelect!: HTMLSelectElement;
   private redshiftInput!: HTMLInputElement;
@@ -518,6 +541,9 @@ export class SedFitterModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.runGeneration += 1;
+    this.activeAbortController?.abort();
+    this.activeAbortController = null;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
@@ -582,9 +608,9 @@ export class SedFitterModal {
 
         <nav class="sed-tabs" role="tablist">
           <div class="sed-tab-list">
-            <button type="button" class="sed-tab-btn active" role="tab" data-tab="sed">SED &amp; Residuals</button>
-            <button type="button" class="sed-tab-btn" role="tab" data-tab="posteriors">Posteriors</button>
-            <button type="button" class="sed-tab-btn" role="tab" data-tab="photometry">Photometry</button>
+            <button type="button" class="sed-tab-btn active" role="tab" aria-selected="true" data-tab="sed">SED &amp; Residuals</button>
+            <button type="button" class="sed-tab-btn" role="tab" aria-selected="false" data-tab="posteriors">Posteriors</button>
+            <button type="button" class="sed-tab-btn" role="tab" aria-selected="false" data-tab="photometry">Photometry</button>
           </div>
           <div class="sed-status" data-el="status">Ready</div>
         </nav>
@@ -592,13 +618,13 @@ export class SedFitterModal {
         <div class="sed-body">
           <div class="sed-kpis" data-el="kpis"></div>
 
-          <div class="sed-panel active" data-panel="sed">
+          <div class="sed-panel active" role="tabpanel" aria-hidden="false" data-panel="sed">
             <div class="sed-canvas-wrap">
               <canvas class="sed-canvas" data-el="sed-canvas"></canvas>
             </div>
           </div>
 
-          <div class="sed-panel" data-panel="posteriors">
+          <div class="sed-panel" role="tabpanel" aria-hidden="true" data-panel="posteriors">
             <div class="sed-canvas-wrap">
               <canvas class="sed-corner-canvas" data-el="corner-canvas"></canvas>
             </div>
@@ -609,14 +635,14 @@ export class SedFitterModal {
                   <th>Median (16th&#8211;84th)</th>
                   <th>MAP</th>
                   <th>Std</th>
-                  <th>R-hat</th>
+                  <th>R̂</th>
                 </tr>
               </thead>
               <tbody data-el="post-tbody"></tbody>
             </table>
           </div>
 
-          <div class="sed-panel" data-panel="photometry">
+          <div class="sed-panel" role="tabpanel" aria-hidden="true" data-panel="photometry">
             <table class="sed-table">
               <thead>
                 <tr>
@@ -686,6 +712,8 @@ export class SedFitterModal {
       const spec = this.presets.find((p) => p.id === this.selectedPresetId);
       if (spec) {
         this.applyPresetSpec(spec);
+      } else {
+        this.photometry = [];
       }
       void this.runFit();
     });
@@ -715,10 +743,14 @@ export class SedFitterModal {
 
   private syncTabs(): void {
     this.el.querySelectorAll<HTMLElement>('.sed-tab-btn').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.tab === this.activeTab);
+      const active = btn.dataset.tab === this.activeTab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
     });
     this.el.querySelectorAll<HTMLElement>('.sed-panel').forEach((panel) => {
-      panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
+      const active = panel.dataset.panel === this.activeTab;
+      panel.classList.toggle('active', active);
+      panel.setAttribute('aria-hidden', active ? 'false' : 'true');
     });
   }
 
@@ -733,6 +765,7 @@ export class SedFitterModal {
   }
 
   private async loadPresetsAndRun(): Promise<void> {
+    const startGen = this.runGeneration;
     this.statusEl.textContent = 'Loading presets...';
     try {
       const resp = await fetch(`${API_BASE}/api/sed-fitter/presets`);
@@ -746,23 +779,30 @@ export class SedFitterModal {
           const initial = this.presets.find((p) => p.id === this.selectedPresetId) ?? this.presets[0];
           this.selectedPresetId = initial.id;
           this.presetSelect.value = initial.id;
-          this.applyPresetSpec(initial);
+          if (this.runGeneration === startGen) {
+            this.applyPresetSpec(initial);
+          }
         }
       }
     } catch {
       // Fallback to server-side preset resolution on runFit
     }
-    await this.runFit();
+    if (this.runGeneration === startGen) {
+      await this.runFit();
+    }
   }
 
   private async runFit(): Promise<void> {
-    if (this.running) return;
-    this.running = true;
+    const gen = ++this.runGeneration;
+    this.activeAbortController?.abort();
+    const controller = new AbortController();
+    this.activeAbortController = controller;
     this.statusEl.textContent = 'Sampling MCMC...';
 
+    const useServerPreset = this.photometry.length < 3;
     const payload = {
-      preset_id: this.photometry.length >= 3 ? null : this.selectedPresetId,
-      redshift: this.redshift,
+      preset_id: useServerPreset ? this.selectedPresetId : null,
+      ...(useServerPreset ? {} : { redshift: this.redshift }),
       dust_law: this.dustLaw,
       include_agn: this.includeAgn,
       apply_igm: this.applyIgm,
@@ -779,14 +819,19 @@ export class SedFitterModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
+      if (gen !== this.runGeneration) return;
       if (!resp.ok) {
         const err = (await resp.json().catch(() => ({}))) as { error?: string };
         throw new Error(err.error || `HTTP ${resp.status}`);
       }
       const res = (await resp.json()) as SedFitterResult;
+      if (gen !== this.runGeneration) return;
       const elapsed = Math.round(performance.now() - t0);
       this.result = res;
+      this.redshift = res.redshift;
+      this.redshiftInput.value = res.redshift.toFixed(2);
       this.photometry = res.band_residuals.map((b) => ({
         band: b.band,
         flux_ujy: b.flux_obs_ujy,
@@ -798,13 +843,24 @@ export class SedFitterModal {
       this.renderKpis(res);
       this.renderPosteriorTable(res);
       this.renderPhotometryTable(res);
-      requestAnimationFrame(() => this.redrawCanvases());
+      requestAnimationFrame(() => {
+        if (gen === this.runGeneration) this.redrawCanvases();
+      });
     } catch (err) {
+      if (
+        gen !== this.runGeneration ||
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       this.statusEl.textContent = `Error: ${msg}`;
       this.opts.onNotify?.('SED MCMC fit failed', msg);
     } finally {
-      this.running = false;
+      if (this.activeAbortController === controller) {
+        this.activeAbortController = null;
+      }
     }
   }
 
@@ -865,8 +921,8 @@ export class SedFitterModal {
             <td>${escapeHtml(b.band)}</td>
             <td>${escapeHtml(b.survey)}</td>
             <td>${b.lambda_eff_um.toFixed(3)}</td>
-            <td><input type="number" step="any" data-phot-idx="${idx}" data-phot-field="flux" value="${b.flux_obs_ujy.toPrecision(4)}" /></td>
-            <td><input type="number" step="any" data-phot-idx="${idx}" data-phot-field="err" value="${b.flux_err_ujy.toPrecision(3)}" /></td>
+            <td><input type="number" step="any" data-phot-idx="${idx}" data-phot-field="flux" aria-label="Observed flux for ${escapeHtml(b.band)} in microJanskys" value="${b.flux_obs_ujy.toPrecision(4)}" /></td>
+            <td><input type="number" step="any" data-phot-idx="${idx}" data-phot-field="err" aria-label="Flux uncertainty for ${escapeHtml(b.band)} in microJanskys" value="${b.flux_err_ujy.toPrecision(3)}" /></td>
             <td>${b.flux_model_ujy.toPrecision(4)}</td>
             <td>${b.residual_sigma >= 0 ? '+' : ''}${b.residual_sigma.toFixed(2)}</td>
           </tr>
@@ -970,7 +1026,7 @@ export class SedFitterModal {
       ctx.moveTo(padL, y);
       ctx.lineTo(padL + plotW, y);
       ctx.stroke();
-      ctx.fillText(`10^${d}`, padL - 7, y + 4);
+      ctx.fillText(formatPowerOfTen(d), padL - 7, y + 4);
     }
 
     // 16-84% posterior envelope
@@ -1121,7 +1177,7 @@ export class SedFitterModal {
 
     const dims: Array<{ key: keyof SedPosteriorSample; label: string }> = [
       { key: 'log_mstar', label: 'log₁₀(M★/M☉)' },
-      { key: 'a_v', label: 'A_V (mag)' },
+      { key: 'a_v', label: 'Aᵥ (mag)' },
       { key: 'age_gyr', label: 'Age (Gyr)' },
       { key: 'log_sfr', label: 'log₁₀(SFR)' },
     ];

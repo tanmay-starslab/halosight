@@ -222,8 +222,10 @@ pub struct SedFitterRequest {
     #[serde(default)]
     pub preset_id: Option<String>,
     /// Target spectroscopic or fixed redshift $z \ge 0.001$.
-    #[serde(default = "default_redshift")]
-    pub redshift: f64,
+    /// When omitted (`None`), defaults to the selected preset's redshift if `preset_id` is given,
+    /// otherwise `0.5`.
+    #[serde(default)]
+    pub redshift: Option<f64>,
     /// Dust attenuation law (`calzetti2000`, `smc`, `charlot_fall2000`).
     #[serde(default)]
     pub dust_law: DustLaw,
@@ -276,7 +278,7 @@ impl Default for SedFitterRequest {
     fn default() -> Self {
         Self {
             preset_id: Some("star_forming_spiral".to_string()),
-            redshift: default_redshift(),
+            redshift: None,
             dust_law: DustLaw::Calzetti2000,
             include_agn: false,
             apply_igm: true,
@@ -1223,8 +1225,18 @@ struct InternalBounds {
 
 impl InternalBounds {
     fn from_priors(priors: &SedPriorBounds, cosmic_age: f64, include_agn: bool) -> Result<Self, String> {
-        let age_hi = priors.age_gyr[1].min(cosmic_age.max(0.15));
-        let age_lo = priors.age_gyr[0].max(0.01).min(age_hi - 0.02);
+        if !priors.age_gyr[0].is_finite() || !priors.age_gyr[1].is_finite() {
+            return Err("Invalid age_gyr prior bounds: values must be finite.".to_string());
+        }
+        const MIN_AGE_GYR: f64 = 0.01;
+        let age_lo = priors.age_gyr[0].max(MIN_AGE_GYR);
+        let age_hi = priors.age_gyr[1].min(cosmic_age);
+        if !age_lo.is_finite() || !age_hi.is_finite() || age_lo <= 0.0 || age_lo >= age_hi {
+            return Err(format!(
+                "Invalid age_gyr prior [{:.4}, {:.4}] Gyr: empty intersection with valid cosmic age range [{:.2}, {:.4}] Gyr.",
+                priors.age_gyr[0], priors.age_gyr[1], MIN_AGE_GYR, cosmic_age
+            ));
+        }
         let tau_lo = priors.tau_gyr[0].max(0.01).log10();
         let tau_hi = priors.tau_gyr[1].max(0.02).log10();
 
@@ -1481,7 +1493,7 @@ fn compute_split_rhat(chains: &[Vec<f64>]) -> f64 {
         / ((m - 1) as f64);
     let w_var = vars.iter().sum::<f64>() / (m as f64);
     if w_var <= 1.0e-18 {
-        return 1.0;
+        return if b_var <= 1.0e-18 { 1.0 } else { 999.0 };
     }
     let var_hat = ((n - 1.0) / n) * w_var + (1.0 / n) * b_var;
     (var_hat / w_var).sqrt().max(1.0)
@@ -1590,29 +1602,41 @@ pub fn format_sed_apj_latex(result: &SedFitterResult) -> String {
 
 /// Run the Broadband SED Bayesian MCMC Fitter.
 pub fn run_sed_mcmc(req: &SedFitterRequest) -> Result<SedFitterResult, String> {
-    if !req.redshift.is_finite() || req.redshift < 0.001 || req.redshift > 20.0 {
+    // Resolve preset if provided (used for default redshift and/or default photometry)
+    let preset = if let Some(pid) = &req.preset_id {
+        Some(
+            builtin_sed_presets()
+                .into_iter()
+                .find(|p| p.id == *pid)
+                .ok_or_else(|| format!("Unknown SED preset_id '{pid}'."))?,
+        )
+    } else {
+        None
+    };
+
+    let redshift = req
+        .redshift
+        .or_else(|| preset.as_ref().map(|p| p.redshift))
+        .unwrap_or_else(default_redshift);
+
+    if !redshift.is_finite() || !(0.001..=20.0).contains(&redshift) {
         return Err(format!(
-            "Redshift must be in [0.001, 20.0], got {}.",
-            req.redshift
+            "Redshift must be in [0.001, 20.0], got {redshift}."
         ));
     }
 
     // Resolve photometry (either directly supplied or from preset_id)
     let raw_phot = if !req.photometry.is_empty() {
         req.photometry.clone()
-    } else if let Some(pid) = &req.preset_id {
-        builtin_sed_presets()
-            .into_iter()
-            .find(|p| p.id == *pid)
-            .map(|p| p.photometry)
-            .ok_or_else(|| format!("Unknown SED preset_id '{pid}'."))?
+    } else if let Some(p) = preset {
+        p.photometry
     } else {
         return Err("Provide either photometry bands or a preset_id.".to_string());
     };
 
     let bands = resolve_photometry(&raw_phot)?;
-    let cosmic_age = cosmic_age_gyr(req.redshift);
-    let dl_mpc = luminosity_distance_mpc(req.redshift);
+    let cosmic_age = cosmic_age_gyr(redshift);
+    let dl_mpc = luminosity_distance_mpc(redshift);
     let dl_cm = dl_mpc * MPC_TO_CM;
 
     let bounds = InternalBounds::from_priors(&req.priors, cosmic_age, req.include_agn)?;
@@ -1634,7 +1658,7 @@ pub fn run_sed_mcmc(req: &SedFitterRequest) -> Result<SedFitterResult, String> {
     let map_seed = find_map_seed(
         &bands,
         &bounds,
-        req.redshift,
+        redshift,
         req.dust_law,
         req.include_agn,
         req.apply_igm,
@@ -1660,7 +1684,7 @@ pub fn run_sed_mcmc(req: &SedFitterRequest) -> Result<SedFitterResult, String> {
         let (ll, chi2) = log_likelihood_theta(
             &th,
             &bands,
-            req.redshift,
+            redshift,
             req.dust_law,
             req.include_agn,
             req.apply_igm,
@@ -1714,7 +1738,7 @@ pub fn run_sed_mcmc(req: &SedFitterRequest) -> Result<SedFitterResult, String> {
                     let (ll_prop, chi2_prop) = log_likelihood_theta(
                         &prop,
                         &bands,
-                        req.redshift,
+                        redshift,
                         req.dust_law,
                         req.include_agn,
                         req.apply_igm,
@@ -1788,7 +1812,7 @@ pub fn run_sed_mcmc(req: &SedFitterRequest) -> Result<SedFitterResult, String> {
         let f_mod = predict_band_flux_ujy(
             b.lambda_eff_um,
             b.width_um,
-            req.redshift,
+            redshift,
             &best_fit,
             req.dust_law,
             req.apply_igm,
@@ -1864,7 +1888,7 @@ pub fn run_sed_mcmc(req: &SedFitterRequest) -> Result<SedFitterResult, String> {
         let lam_obs = 10.0_f64.powf(log_lmin + frac * (log_lmax - log_lmin));
         let (fs, fd, fa, igm_t) = evaluate_sed_flux_components_with_quad(
             lam_obs,
-            req.redshift,
+            redshift,
             &best_fit,
             req.dust_law,
             req.apply_igm,
@@ -1877,7 +1901,7 @@ pub fn run_sed_mcmc(req: &SedFitterRequest) -> Result<SedFitterResult, String> {
         for (p, q) in &env_draws {
             let (es, ed, ea, _) = evaluate_sed_flux_components_with_quad(
                 lam_obs,
-                req.redshift,
+                redshift,
                 p,
                 req.dust_law,
                 req.apply_igm,
@@ -1900,7 +1924,7 @@ pub fn run_sed_mcmc(req: &SedFitterRequest) -> Result<SedFitterResult, String> {
 
         sed_curve.push(SedCurvePoint {
             lambda_obs_um: lam_obs,
-            lambda_rest_um: lam_obs / (1.0 + req.redshift),
+            lambda_rest_um: lam_obs / (1.0 + redshift),
             flux_total_ujy: f_tot,
             flux_stellar_ujy: fs,
             flux_dust_ujy: fd,
@@ -1916,7 +1940,7 @@ pub fn run_sed_mcmc(req: &SedFitterRequest) -> Result<SedFitterResult, String> {
     let acceptance_fraction = (n_accept as f64) / (n_total.max(1) as f64);
 
     let mut result = SedFitterResult {
-        redshift: req.redshift,
+        redshift,
         cosmic_age_gyr: cosmic_age,
         luminosity_distance_mpc: dl_mpc,
         dust_law: req.dust_law,
@@ -2030,15 +2054,15 @@ mod tests {
 
         let req = SedFitterRequest {
             preset_id: None,
-            redshift: 0.30,
+            redshift: Some(0.30),
             dust_law: DustLaw::Calzetti2000,
             include_agn: false,
             apply_igm: true,
             photometry: phot,
             priors: SedPriorBounds::default(),
             n_walkers: 32,
-            n_steps: 420,
-            burn_fraction: 0.35,
+            n_steps: 1800,
+            burn_fraction: 0.50,
             seed: 1234,
         };
 
@@ -2049,10 +2073,26 @@ mod tests {
             "acceptance={}",
             res.acceptance_fraction
         );
+        for post in &res.posteriors {
+            assert!(
+                post.r_hat.is_finite() && post.r_hat < 1.5,
+                "noiseless r_hat for {} is non-converged: {}",
+                post.name,
+                post.r_hat
+            );
+        }
 
         let p_mass = find_post(&res, "log_mstar");
         let p_av = find_post(&res, "a_v");
         let p_age = find_post(&res, "age_gyr");
+        for post in [p_mass, p_av, p_age] {
+            assert!(
+                post.r_hat.is_finite() && post.r_hat < 1.35,
+                "noiseless primary r_hat for {} did not converge: {}",
+                post.name,
+                post.r_hat
+            );
+        }
 
         let z_mass = (p_mass.p50 - true_params.log_mstar).abs() / p_mass.std.max(0.05);
         let z_av = (p_av.p50 - true_params.a_v).abs() / p_av.std.max(0.05);
@@ -2123,25 +2163,41 @@ mod tests {
 
         let req = SedFitterRequest {
             preset_id: None,
-            redshift: 1.20,
+            redshift: Some(1.20),
             dust_law: DustLaw::CharlotFall2000,
             include_agn: true,
             apply_igm: true,
             photometry: phot,
             priors: SedPriorBounds::default(),
             n_walkers: 32,
-            n_steps: 480,
-            burn_fraction: 0.35,
+            n_steps: 1800,
+            burn_fraction: 0.50,
             seed: 5678,
         };
 
         let res = run_sed_mcmc(&req).expect("noisy AGN SED MCMC failed");
         assert!(res.reduced_chi2 < 3.0, "reduced_chi2={}", res.reduced_chi2);
+        for post in &res.posteriors {
+            assert!(
+                post.r_hat.is_finite() && post.r_hat < 1.5,
+                "noisy r_hat for {} is non-converged: {}",
+                post.name,
+                post.r_hat
+            );
+        }
 
         let p_mass = find_post(&res, "log_mstar");
         let p_av = find_post(&res, "a_v");
         let p_age = find_post(&res, "age_gyr");
         let p_agn = find_post(&res, "f_agn");
+        for post in [p_mass, p_av, p_age, p_agn] {
+            assert!(
+                post.r_hat.is_finite() && post.r_hat < 1.35,
+                "noisy primary r_hat for {} did not converge: {}",
+                post.name,
+                post.r_hat
+            );
+        }
 
         let z_mass = (p_mass.p50 - true_params.log_mstar).abs() / p_mass.std.max(0.05);
         let z_av = (p_av.p50 - true_params.a_v).abs() / p_av.std.max(0.05);
@@ -2175,6 +2231,69 @@ mod tests {
             true_params.f_agn,
             p_agn.p50,
             p_agn.std
+        );
+    }
+
+    #[test]
+    fn impossible_age_prior_returns_error() {
+        // 1. Lower bound above cosmic age at z = 5.5 (~1.03 Gyr)
+        let cosmic_age_hi_z = cosmic_age_gyr(5.5);
+        assert!(cosmic_age_hi_z < 1.5);
+        let mut priors = SedPriorBounds {
+            age_gyr: [2.0, 5.0],
+            ..Default::default()
+        };
+        let err = InternalBounds::from_priors(&priors, cosmic_age_hi_z, false)
+            .err()
+            .expect("age prior above cosmic age must return Err");
+        assert!(err.contains("age_gyr"), "unexpected error: {err}");
+
+        // 2. Upper bound below minimum physical age (0.01 Gyr) — would previously go negative
+        priors.age_gyr = [0.002, 0.008];
+        assert!(
+            InternalBounds::from_priors(&priors, 10.0, false).is_err(),
+            "age prior below MIN_AGE_GYR must return Err"
+        );
+
+        // 3. Inverted bounds
+        priors.age_gyr = [4.0, 1.0];
+        assert!(
+            InternalBounds::from_priors(&priors, 10.0, false).is_err(),
+            "inverted age prior must return Err"
+        );
+    }
+
+    #[test]
+    fn split_rhat_flags_frozen_diverging_chains() {
+        // Two walkers frozen at distinct values: w_var == 0, b_var > 0
+        let diverging = vec![vec![1.0; 24], vec![2.5; 24]];
+        let r_div = compute_split_rhat(&diverging);
+        assert!(r_div.is_finite(), "sentinel must be finite/JSON-safe");
+        assert!(r_div > 10.0, "frozen diverging chains must not look converged: r_hat={r_div}");
+        let json = serde_json::to_string(&r_div).expect("r_hat must serialize cleanly to JSON");
+        assert_ne!(json, "null");
+
+        // Identical constant chains: both w_var == 0 and b_var == 0 -> 1.0
+        let identical = vec![vec![1.0; 24], vec![1.0; 24]];
+        let r_same = compute_split_rhat(&identical);
+        assert!((r_same - 1.0).abs() < 1.0e-12, "identical chains r_hat={r_same}");
+    }
+
+    #[test]
+    fn preset_id_without_redshift_defaults_to_preset_redshift() {
+        let req: SedFitterRequest = serde_json::from_value(serde_json::json!({
+            "preset_id": "jwst_highz_lbg",
+            "n_walkers": 16,
+            "n_steps": 120,
+            "seed": 7
+        }))
+        .expect("deserialize request without redshift");
+        assert!(req.redshift.is_none());
+        let res = run_sed_mcmc(&req).expect("run_sed_mcmc with preset default redshift");
+        assert!(
+            (res.redshift - 5.50).abs() < 1.0e-9,
+            "expected preset redshift 5.50, got {}",
+            res.redshift
         );
     }
 }
