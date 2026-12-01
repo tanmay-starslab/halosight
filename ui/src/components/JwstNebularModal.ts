@@ -15,7 +15,7 @@ export type JwstPresetId =
   | 'local_seyfert2'
   | 'local_liner_retired';
 
-interface NebularLineFluxes {
+export interface NebularLineFluxes {
   oii_3726?: number | null;
   oii_3729?: number | null;
   oiii_4363?: number | null;
@@ -28,6 +28,94 @@ interface NebularLineFluxes {
   sii_6716?: number | null;
   sii_6731?: number | null;
   ew_halpha_angstrom?: number | null;
+}
+
+export type FluxValidationResult =
+  | { ok: true; fluxes: NebularLineFluxes }
+  | { ok: false; error: string; invalidKeys: string[] };
+
+const REQUIRED_FLUX_FIELDS: ReadonlyArray<{ key: keyof NebularLineFluxes; label: string }> = [
+  { key: 'hbeta_4861', label: 'Hβ λ4861' },
+  { key: 'oiii_5007', label: '[O III] λ5007' },
+  { key: 'halpha_6563', label: 'Hα λ6563' },
+  { key: 'nii_6584', label: '[N II] λ6584' },
+];
+
+const OPTIONAL_FLUX_FIELDS: ReadonlyArray<{ key: keyof NebularLineFluxes; label: string }> = [
+  { key: 'oii_3726', label: '[O II] λ3726' },
+  { key: 'oii_3729', label: '[O II] λ3729' },
+  { key: 'oiii_4363', label: '[O III] λ4363' },
+  { key: 'oi_6300', label: '[O I] λ6300' },
+  { key: 'sii_6716', label: '[S II] λ6716' },
+  { key: 'sii_6731', label: '[S II] λ6731' },
+  { key: 'ew_halpha_angstrom', label: 'EW(Hα)' },
+];
+
+/**
+ * Validate and parse raw form strings into `NebularLineFluxes`.
+ * Rejects missing, zero, negative, or non-numeric required fluxes rather than
+ * silently substituting fallback values.
+ */
+export function parseAndValidateFluxInputs(raw: Record<string, string | undefined>): FluxValidationResult {
+  const invalidReqLabels: string[] = [];
+  const invalidOptLabels: string[] = [];
+  const invalidKeys: string[] = [];
+  const reqValues: Record<string, number> = {};
+  const optValues: Record<string, number | null> = {};
+
+  for (const field of REQUIRED_FLUX_FIELDS) {
+    const str = (raw[field.key] ?? '').trim();
+    const n = Number(str);
+    if (!str || !Number.isFinite(n) || n <= 0) {
+      invalidReqLabels.push(field.label);
+      invalidKeys.push(field.key);
+    } else {
+      reqValues[field.key] = n;
+    }
+  }
+
+  for (const field of OPTIONAL_FLUX_FIELDS) {
+    const str = (raw[field.key] ?? '').trim();
+    if (!str) {
+      optValues[field.key] = null;
+      continue;
+    }
+    const n = Number(str);
+    if (!Number.isFinite(n) || n < 0) {
+      invalidOptLabels.push(field.label);
+      invalidKeys.push(field.key);
+    } else {
+      optValues[field.key] = n > 0 ? n : null;
+    }
+  }
+
+  if (invalidKeys.length > 0) {
+    const parts: string[] = [];
+    if (invalidReqLabels.length > 0) {
+      parts.push(`Required flux must be a positive number (> 0): ${invalidReqLabels.join(', ')}.`);
+    }
+    if (invalidOptLabels.length > 0) {
+      parts.push(`Optional flux must be non-negative or blank: ${invalidOptLabels.join(', ')}.`);
+    }
+    return { ok: false, error: parts.join(' '), invalidKeys };
+  }
+
+  return {
+    ok: true,
+    fluxes: {
+      oii_3726: optValues.oii_3726,
+      oii_3729: optValues.oii_3729,
+      oiii_4363: optValues.oiii_4363,
+      hbeta_4861: reqValues.hbeta_4861,
+      oiii_5007: reqValues.oiii_5007,
+      oi_6300: optValues.oi_6300,
+      halpha_6563: reqValues.halpha_6563,
+      nii_6584: reqValues.nii_6584,
+      sii_6716: optValues.sii_6716,
+      sii_6731: optValues.sii_6731,
+      ew_halpha_angstrom: optValues.ew_halpha_angstrom,
+    },
+  };
 }
 
 interface JwstNebularPresetSpec {
@@ -314,6 +402,10 @@ function ensureStyles(): void {
       font-size: 12px;
       font-family: var(--font-mono, monospace);
     }
+    .jwst-neb-field input[aria-invalid="true"] {
+      border-color: #ef4444;
+      box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.35);
+    }
     .jwst-neb-flux-grid {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -512,8 +604,8 @@ export class JwstNebularModal {
                 <div class="jwst-neb-field">
                   <label for="jwst-neb-dust">Dust Law</label>
                   <select id="jwst-neb-dust">
-                    <option value="cardelli89">Cardelli+89 (R<sub>V</sub>=3.1)</option>
-                    <option value="calzetti00">Calzetti+00 (R<sub>V</sub>=4.05)</option>
+                    <option value="cardelli89">Cardelli+89 (Rᵥ = 3.1)</option>
+                    <option value="calzetti00">Calzetti+00 (Rᵥ = 4.05)</option>
                   </select>
                 </div>
               </div>
@@ -525,20 +617,20 @@ export class JwstNebularModal {
             <div class="jwst-neb-section">
               <div class="jwst-neb-section-title">Observed Line Fluxes (Relative)</div>
               <div class="jwst-neb-flux-grid">
-                <div class="jwst-neb-field"><label>[O II] λ3726</label><input data-flux="oii_3726" type="number" step="any" min="0" /></div>
-                <div class="jwst-neb-field"><label>[O II] λ3729</label><input data-flux="oii_3729" type="number" step="any" min="0" /></div>
-                <div class="jwst-neb-field"><label>[O III] λ4363</label><input data-flux="oiii_4363" type="number" step="any" min="0" /></div>
-                <div class="jwst-neb-field"><label>Hβ λ4861</label><input data-flux="hbeta_4861" type="number" step="any" min="0.001" /></div>
-                <div class="jwst-neb-field"><label>[O III] λ5007</label><input data-flux="oiii_5007" type="number" step="any" min="0.001" /></div>
-                <div class="jwst-neb-field"><label>[O I] λ6300</label><input data-flux="oi_6300" type="number" step="any" min="0" /></div>
-                <div class="jwst-neb-field"><label>Hα λ6563</label><input data-flux="halpha_6563" type="number" step="any" min="0.001" /></div>
-                <div class="jwst-neb-field"><label>[N II] λ6584</label><input data-flux="nii_6584" type="number" step="any" min="0.001" /></div>
-                <div class="jwst-neb-field"><label>[S II] λ6716</label><input data-flux="sii_6716" type="number" step="any" min="0" /></div>
-                <div class="jwst-neb-field"><label>[S II] λ6731</label><input data-flux="sii_6731" type="number" step="any" min="0" /></div>
+                <div class="jwst-neb-field"><label for="jwst-neb-flux-oii_3726">[O II] λ3726</label><input id="jwst-neb-flux-oii_3726" data-flux="oii_3726" type="number" step="any" min="0" /></div>
+                <div class="jwst-neb-field"><label for="jwst-neb-flux-oii_3729">[O II] λ3729</label><input id="jwst-neb-flux-oii_3729" data-flux="oii_3729" type="number" step="any" min="0" /></div>
+                <div class="jwst-neb-field"><label for="jwst-neb-flux-oiii_4363">[O III] λ4363</label><input id="jwst-neb-flux-oiii_4363" data-flux="oiii_4363" type="number" step="any" min="0" /></div>
+                <div class="jwst-neb-field"><label for="jwst-neb-flux-hbeta_4861">Hβ λ4861</label><input id="jwst-neb-flux-hbeta_4861" data-flux="hbeta_4861" type="number" step="any" min="0.001" required aria-required="true" /></div>
+                <div class="jwst-neb-field"><label for="jwst-neb-flux-oiii_5007">[O III] λ5007</label><input id="jwst-neb-flux-oiii_5007" data-flux="oiii_5007" type="number" step="any" min="0.001" required aria-required="true" /></div>
+                <div class="jwst-neb-field"><label for="jwst-neb-flux-oi_6300">[O I] λ6300</label><input id="jwst-neb-flux-oi_6300" data-flux="oi_6300" type="number" step="any" min="0" /></div>
+                <div class="jwst-neb-field"><label for="jwst-neb-flux-halpha_6563">Hα λ6563</label><input id="jwst-neb-flux-halpha_6563" data-flux="halpha_6563" type="number" step="any" min="0.001" required aria-required="true" /></div>
+                <div class="jwst-neb-field"><label for="jwst-neb-flux-nii_6584">[N II] λ6584</label><input id="jwst-neb-flux-nii_6584" data-flux="nii_6584" type="number" step="any" min="0.001" required aria-required="true" /></div>
+                <div class="jwst-neb-field"><label for="jwst-neb-flux-sii_6716">[S II] λ6716</label><input id="jwst-neb-flux-sii_6716" data-flux="sii_6716" type="number" step="any" min="0" /></div>
+                <div class="jwst-neb-field"><label for="jwst-neb-flux-sii_6731">[S II] λ6731</label><input id="jwst-neb-flux-sii_6731" data-flux="sii_6731" type="number" step="any" min="0" /></div>
               </div>
               <div class="jwst-neb-field">
-                <label>EW(Hα) [Å] (for WHAN)</label>
-                <input data-flux="ew_halpha_angstrom" type="number" step="any" min="0" />
+                <label for="jwst-neb-flux-ew_halpha_angstrom">EW(Hα) [Å] (for WHAN)</label>
+                <input id="jwst-neb-flux-ew_halpha_angstrom" data-flux="ew_halpha_angstrom" type="number" step="any" min="0" />
               </div>
             </div>
             <div class="jwst-neb-actions">
@@ -546,17 +638,17 @@ export class JwstNebularModal {
               <button type="button" class="jwst-neb-btn" data-action="csv">CSV</button>
               <button type="button" class="jwst-neb-btn" data-action="latex">ApJ LaTeX</button>
             </div>
-            <div class="jwst-neb-error" id="jwst-neb-error"></div>
+            <div class="jwst-neb-error" id="jwst-neb-error" role="alert" aria-live="assertive"></div>
           </div>
           <div class="jwst-neb-main">
-            <div class="jwst-neb-tabs" role="tablist">
-              <button type="button" class="jwst-neb-tab active" data-tab="bpt_nii">BPT [N II]</button>
-              <button type="button" class="jwst-neb-tab" data-tab="vo87_sii">VO87 [S II]</button>
-              <button type="button" class="jwst-neb-tab" data-tab="vo87_oi">VO87 [O I]</button>
-              <button type="button" class="jwst-neb-tab" data-tab="whan">WHAN</button>
+            <div class="jwst-neb-tabs" role="tablist" aria-label="Diagnostic diagram views">
+              <button type="button" class="jwst-neb-tab active" role="tab" aria-selected="true" data-tab="bpt_nii">BPT [N II]</button>
+              <button type="button" class="jwst-neb-tab" role="tab" aria-selected="false" data-tab="vo87_sii">VO87 [S II]</button>
+              <button type="button" class="jwst-neb-tab" role="tab" aria-selected="false" data-tab="vo87_oi">VO87 [O I]</button>
+              <button type="button" class="jwst-neb-tab" role="tab" aria-selected="false" data-tab="whan">WHAN</button>
             </div>
             <div class="jwst-neb-canvas-wrap">
-              <canvas class="jwst-neb-canvas"></canvas>
+              <canvas class="jwst-neb-canvas" role="img" aria-label="Classic BPT ([N II]) Diagram"></canvas>
             </div>
             <div class="jwst-neb-cards" id="jwst-neb-cards"></div>
           </div>
@@ -618,7 +710,11 @@ export class JwstNebularModal {
         const tab = btn.dataset.tab as JwstDiagramTab | undefined;
         if (!tab) return;
         this.activeTab = tab;
-        this.el.querySelectorAll('.jwst-neb-tab').forEach((b) => b.classList.toggle('active', b === btn));
+        this.el.querySelectorAll<HTMLButtonElement>('.jwst-neb-tab').forEach((b) => {
+          const isSelected = b === btn;
+          b.classList.toggle('active', isSelected);
+          b.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+        });
         this.renderCanvas();
       });
     });
@@ -629,6 +725,7 @@ export class JwstNebularModal {
   }
 
   private applyPresetToInputs(preset: JwstNebularPresetSpec): void {
+    this.clearValidationMarks();
     this.redshiftInput.value = preset.redshift.toFixed(2);
     const f = preset.fluxes;
     const setVal = (key: string, val: number | null | undefined) => {
@@ -649,30 +746,19 @@ export class JwstNebularModal {
     setVal('ew_halpha_angstrom', f.ew_halpha_angstrom);
   }
 
-  private readFluxesFromInputs(): NebularLineFluxes {
-    const numOpt = (key: string): number | null => {
-      const raw = this.fluxInputs[key]?.value.trim() ?? '';
-      if (!raw) return null;
-      const n = Number(raw);
-      return Number.isFinite(n) && n > 0 ? n : null;
-    };
-    const numReq = (key: string, fallback: number): number => {
-      const n = Number(this.fluxInputs[key]?.value ?? '');
-      return Number.isFinite(n) && n > 0 ? n : fallback;
-    };
-    return {
-      oii_3726: numOpt('oii_3726'),
-      oii_3729: numOpt('oii_3729'),
-      oiii_4363: numOpt('oiii_4363'),
-      hbeta_4861: numReq('hbeta_4861', 100),
-      oiii_5007: numReq('oiii_5007', 500),
-      oi_6300: numOpt('oi_6300'),
-      halpha_6563: numReq('halpha_6563', 286),
-      nii_6584: numReq('nii_6584', 20),
-      sii_6716: numOpt('sii_6716'),
-      sii_6731: numOpt('sii_6731'),
-      ew_halpha_angstrom: numOpt('ew_halpha_angstrom'),
-    };
+  private clearValidationMarks(): void {
+    this.redshiftInput.removeAttribute('aria-invalid');
+    for (const inp of Object.values(this.fluxInputs)) {
+      inp.removeAttribute('aria-invalid');
+    }
+  }
+
+  private readFluxesFromInputs(): FluxValidationResult {
+    const raw: Record<string, string> = {};
+    for (const [key, inp] of Object.entries(this.fluxInputs)) {
+      raw[key] = inp.value;
+    }
+    return parseAndValidateFluxInputs(raw);
   }
 
   async open(): Promise<void> {
@@ -722,23 +808,42 @@ export class JwstNebularModal {
 
   private async runAnalysis(presetOverride?: JwstPresetId): Promise<void> {
     this.showError(null);
-    const redshift = Number(this.redshiftInput.value);
+    this.clearValidationMarks();
+    const rawZ = this.redshiftInput.value.trim();
+    const redshift = Number(rawZ);
     const dustLaw = (this.dustLawSelect.value as DustLawId) || 'cardelli89';
     const applyDust = this.dustToggle.checked;
-    const body = presetOverride
-      ? {
-          preset_id: presetOverride,
-          redshift: Number.isFinite(redshift) ? redshift : undefined,
-          dust_law: dustLaw,
-          apply_dust_correction: applyDust,
+
+    let body: Record<string, unknown>;
+    if (presetOverride) {
+      body = {
+        preset_id: presetOverride,
+        redshift: rawZ && Number.isFinite(redshift) && redshift >= 0 ? redshift : undefined,
+        dust_law: dustLaw,
+        apply_dust_correction: applyDust,
+      };
+    } else {
+      if (!rawZ || !Number.isFinite(redshift) || redshift < 0) {
+        this.redshiftInput.setAttribute('aria-invalid', 'true');
+        this.showError('Redshift z must be a non-negative number (≥ 0).');
+        return;
+      }
+      const parsed = this.readFluxesFromInputs();
+      if (!parsed.ok) {
+        for (const key of parsed.invalidKeys) {
+          this.fluxInputs[key]?.setAttribute('aria-invalid', 'true');
         }
-      : {
-          preset_id: (this.presetSelect.value as JwstPresetId) || undefined,
-          redshift: Number.isFinite(redshift) ? redshift : 7.28,
-          dust_law: dustLaw,
-          apply_dust_correction: applyDust,
-          fluxes: this.readFluxesFromInputs(),
-        };
+        this.showError(parsed.error);
+        return;
+      }
+      body = {
+        preset_id: (this.presetSelect.value as JwstPresetId) || undefined,
+        redshift,
+        dust_law: dustLaw,
+        apply_dust_correction: applyDust,
+        fluxes: parsed.fluxes,
+      };
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/jwst-nebular/analyze`, {
@@ -872,6 +977,7 @@ export class JwstNebularModal {
       yLabel = 'log₁₀(EW(Hα) / Å)';
       title = 'WHAN Diagram (Cid Fernandes+11)';
     }
+    this.canvas.setAttribute('aria-label', title);
 
     const sx = (x: number) => pad.l + ((x - xMin) / (xMax - xMin)) * pw;
     const sy = (y: number) => pad.t + (1 - (y - yMin) / (yMax - yMin)) * ph;

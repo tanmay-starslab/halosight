@@ -933,7 +933,7 @@ pub fn get_jwst_nebular_presets() -> Vec<JwstNebularPresetSpec> {
     vec![
         JwstNebularPresetSpec {
             id: JwstNebularPresetId::JadesGsZ7,
-            label: "JADES-GS-z7.28 (Direct T_e)".to_string(),
+            label: "JADES-GS-z7.28 (Direct Tₑ)".to_string(),
             survey: "JADES".to_string(),
             instrument: "JWST NIRSpec MSA + MIRI".to_string(),
             redshift: 7.28,
@@ -962,7 +962,7 @@ pub fn get_jwst_nebular_presets() -> Vec<JwstNebularPresetSpec> {
             instrument: "JWST NIRSpec Prism + G395M".to_string(),
             redshift: 8.68,
             citation: "Larson et al. (2023); Tang et al. (2023)".to_string(),
-            summary: "Epoch-of-reionization z = 8.68 broad-line AGN host with extreme [O III]/Hbeta."
+            summary: "Epoch-of-reionization z = 8.68 broad-line AGN host with extreme [O III]/Hβ."
                 .to_string(),
             fluxes: NebularLineFluxes {
                 oii_3726: Some(32.0),
@@ -986,7 +986,7 @@ pub fn get_jwst_nebular_presets() -> Vec<JwstNebularPresetSpec> {
             instrument: "JWST NIRSpec MSA".to_string(),
             redshift: 8.50,
             citation: "Curti et al. (2023); Trump et al. (2023)".to_string(),
-            summary: "Ultra-low-metallicity z = 8.50 ERO benchmark with hot T_e ~ 20,000 K."
+            summary: "Ultra-low-metallicity z = 8.50 ERO benchmark with hot Tₑ ~ 20,000 K."
                 .to_string(),
             fluxes: NebularLineFluxes {
                 oii_3726: Some(12.5),
@@ -1082,7 +1082,7 @@ pub fn get_jwst_nebular_presets() -> Vec<JwstNebularPresetSpec> {
             instrument: "Optical Reference".to_string(),
             redshift: 0.04,
             citation: "Cid Fernandes et al. (2011)".to_string(),
-            summary: "Low-EW(Halpha) retired galaxy that mimics LINER ratios in BPT/VO87."
+            summary: "Low-EW(Hα) retired galaxy that mimics LINER ratios in BPT/VO87."
                 .to_string(),
             fluxes: NebularLineFluxes {
                 oii_3726: Some(95.0),
@@ -1217,10 +1217,8 @@ pub fn analyze_jwst_nebular(req: &JwstNebularRequest) -> Result<JwstNebularAnaly
         .oiii_4959
         .unwrap_or(dered.oiii_5007 / OIII_5007_4959_RATIO);
     let f_oii_sum = match (dered.oii_3726, dered.oii_3729) {
-        (Some(a), Some(b)) => Some(a + b),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
+        (Some(a), Some(b)) if a > 0.0 && b > 0.0 => Some(a + b),
+        _ => None,
     };
 
     // 2. Preliminary T_e([O III]) for density scaling
@@ -1446,10 +1444,32 @@ pub fn format_jwst_nebular_csv(res: &JwstNebularAnalysisResult) -> String {
     out
 }
 
+/// Escape all TeX-special characters (`\`, `{`, `}`, `$`, `&`, `#`, `_`, `%`, `~`, `^`)
+/// in user-supplied text before embedding in a LaTeX document.
+fn escape_latex_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\textbackslash{}"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '$' => out.push_str("\\$"),
+            '&' => out.push_str("\\&"),
+            '#' => out.push_str("\\#"),
+            '_' => out.push_str("\\_"),
+            '%' => out.push_str("\\%"),
+            '~' => out.push_str("\\textasciitilde{}"),
+            '^' => out.push_str("\\textasciicircum{}"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Export nebular diagnostic results as an ApJ `deluxetable` LaTeX snippet.
 pub fn format_jwst_nebular_apj_latex(res: &JwstNebularAnalysisResult) -> String {
     let mut out = String::with_capacity(1400);
-    let escaped_label = res.label.replace('_', "\\_");
+    let escaped_label = escape_latex_text(&res.label);
     let _ = writeln!(out, "\\begin{{deluxetable}}{{lcc}}");
     let _ = writeln!(
         out,
@@ -1488,7 +1508,7 @@ pub fn format_jwst_nebular_apj_latex(res: &JwstNebularAnalysisResult) -> String 
         "$E(B-V)$ ($\\mathrm{{H}}\\alpha/\\mathrm{{H}}\\beta = {:.2}$) & ${:.3}$\\,mag & {} \\\\",
         res.dust.observed_ha_hb,
         res.dust.e_b_minus_v,
-        res.dust.law_label.replace('_', "\\_")
+        escape_latex_text(&res.dust.law_label)
     );
     let _ = writeln!(
         out,
@@ -1648,5 +1668,129 @@ mod tests {
             assert!(!res.curves.bpt_nii_ka03.is_empty());
             assert!(!res.curves.bpt_nii_highz_jwst.is_empty());
         }
+    }
+
+    #[test]
+    fn oii_single_component_does_not_fabricate_doublet_sum() {
+        let base_fluxes = NebularLineFluxes {
+            oii_3726: Some(18.0),
+            oii_3729: Some(21.0),
+            oiii_4363: Some(15.2),
+            hbeta_4861: 100.0,
+            oiii_4959: Some(225.0),
+            oiii_5007: 670.0,
+            oi_6300: None,
+            halpha_6563: 286.0,
+            nii_6584: 10.0,
+            sii_6716: None,
+            sii_6731: None,
+            ew_halpha_angstrom: None,
+        };
+
+        // Both components present -> [O II]-dependent diagnostics are computed
+        let full = analyze_jwst_nebular(&JwstNebularRequest {
+            preset_id: None,
+            label: Some("Both O II".to_string()),
+            redshift: Some(7.0),
+            dust_law: DustLaw::Cardelli89,
+            apply_dust_correction: true,
+            fluxes: Some(base_fluxes.clone()),
+        })
+        .expect("full doublet should succeed");
+        assert!(full.ne_oii.is_some());
+        assert!(full.strong_line.log_r23.is_some());
+        assert!(full.strong_line.log_o32.is_some());
+        assert!(full.strong_line.oh_r23_sanders24.is_some());
+        assert!(full.strong_line.log_u_o32.is_some());
+        assert!(
+            full.direct_te
+                .as_ref()
+                .and_then(|t| t.log_o1plus_h)
+                .is_some()
+        );
+
+        // Only lambda3726 supplied -> must NOT treat single line as full doublet
+        let mut only_3726 = base_fluxes.clone();
+        only_3726.oii_3729 = None;
+        let res_3726 = analyze_jwst_nebular(&JwstNebularRequest {
+            preset_id: None,
+            label: Some("Only 3726".to_string()),
+            redshift: Some(7.0),
+            dust_law: DustLaw::Cardelli89,
+            apply_dust_correction: true,
+            fluxes: Some(only_3726),
+        })
+        .expect("single 3726 should still analyze non-OII diagnostics");
+        assert!(res_3726.ne_oii.is_none());
+        assert!(res_3726.strong_line.log_r23.is_none());
+        assert!(res_3726.strong_line.log_o32.is_none());
+        assert!(res_3726.strong_line.oh_r23_branch.is_none());
+        assert!(res_3726.strong_line.oh_r23_sanders24.is_none());
+        assert!(res_3726.strong_line.log_u_o32.is_none());
+        assert!(
+            res_3726
+                .direct_te
+                .as_ref()
+                .and_then(|t| t.log_o1plus_h)
+                .is_none()
+        );
+
+        // Only lambda3729 supplied -> must NOT treat single line as full doublet
+        let mut only_3729 = base_fluxes;
+        only_3729.oii_3726 = None;
+        let res_3729 = analyze_jwst_nebular(&JwstNebularRequest {
+            preset_id: None,
+            label: Some("Only 3729".to_string()),
+            redshift: Some(7.0),
+            dust_law: DustLaw::Cardelli89,
+            apply_dust_correction: true,
+            fluxes: Some(only_3729),
+        })
+        .expect("single 3729 should still analyze non-OII diagnostics");
+        assert!(res_3729.ne_oii.is_none());
+        assert!(res_3729.strong_line.log_r23.is_none());
+        assert!(res_3729.strong_line.log_o32.is_none());
+        assert!(res_3729.strong_line.oh_r23_branch.is_none());
+        assert!(res_3729.strong_line.oh_r23_sanders24.is_none());
+        assert!(res_3729.strong_line.log_u_o32.is_none());
+        assert!(
+            res_3729
+                .direct_te
+                .as_ref()
+                .and_then(|t| t.log_o1plus_h)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn latex_export_escapes_all_tex_special_characters_in_custom_label() {
+        let nasty_label = r"JADES_100% & #1 {a} $x^2$ ~ \foo";
+        let expected_escaped =
+            r"JADES\_100\% \& \#1 \{a\} \$x\textasciicircum{}2\$ \textasciitilde{} \textbackslash{}foo";
+        assert_eq!(escape_latex_text(nasty_label), expected_escaped);
+
+        let res = analyze_jwst_nebular(&JwstNebularRequest {
+            preset_id: Some(JwstNebularPresetId::JadesGsZ7),
+            label: Some(nasty_label.to_string()),
+            redshift: None,
+            dust_law: DustLaw::Cardelli89,
+            apply_dust_correction: true,
+            fluxes: None,
+        })
+        .expect("custom label analysis should succeed");
+
+        let caption_line = res
+            .apj_latex
+            .lines()
+            .find(|l| l.starts_with("\\tablecaption{"))
+            .expect("tablecaption line must exist");
+        assert!(
+            caption_line.contains(expected_escaped),
+            "caption did not escape all TeX specials: {caption_line}"
+        );
+        assert!(
+            !caption_line.contains("100%"),
+            "unescaped percent sign found in caption: {caption_line}"
+        );
     }
 }

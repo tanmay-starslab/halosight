@@ -203,7 +203,7 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     id: 'jwst-nebular',
     actionKey: 'onOpenJwstNebular',
     title: 'JWST BPT & Nebular Diagnostics',
-    description: 'Analyze NIRSpec/MIRI BPT, VO87, WHAN, direct Te, and doublet ne.',
+    description: 'Analyze NIRSpec/MIRI BPT, VO87, WHAN, direct Tₑ, and doublet nₑ.',
     category: 'cgm-spectroscopy',
     icon: 'jwst-prism',
     keywords: ['jwst', 'nirspec', 'miri', 'bpt', 'vo87', 'whan', 'metallicity', 'te', 'ne'],
