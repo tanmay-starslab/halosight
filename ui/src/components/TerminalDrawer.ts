@@ -5,8 +5,8 @@ import { uisfx } from '../utils/uisfx';
 
 export interface TerminalStatusPayload {
   enabled: boolean;
-  shell: string;
-  cwd: string;
+  shell?: string;
+  cwd?: string;
   requires_auth: boolean;
   loopback_bind?: boolean;
   max_output_bytes?: number;
@@ -421,13 +421,15 @@ export class TerminalDrawer {
     this.statusPillEl.textContent = enabled ? 'Enabled' : 'Disabled';
     this.statusPillEl.className = `terminal-status-pill ${enabled ? 'is-enabled' : 'is-disabled'}`;
 
-    const shellBase = this.status.shell.split(/[\\/]/).pop() || this.status.shell;
     this.metaEl.innerHTML = '';
 
-    const shellChip = document.createElement('span');
-    shellChip.className = 'terminal-meta-chip';
-    shellChip.textContent = shellBase;
-    this.metaEl.appendChild(shellChip);
+    if (this.status.shell) {
+      const shellBase = this.status.shell.split(/[\\/]/).pop() || this.status.shell;
+      const shellChip = document.createElement('span');
+      shellChip.className = 'terminal-meta-chip';
+      shellChip.textContent = shellBase;
+      this.metaEl.appendChild(shellChip);
+    }
 
     if (this.status.cwd) {
       const cwdChip = document.createElement('span');
@@ -626,7 +628,7 @@ export class TerminalDrawer {
         this.entries.push({
           id,
           command: trimmed,
-          cwd: this.status.cwd,
+          cwd: this.status.cwd ?? '',
           exit_code: null,
           stdout: '',
           stderr: '',
@@ -643,7 +645,7 @@ export class TerminalDrawer {
         const entry: TerminalEntry = {
           id,
           command: data.command ?? trimmed,
-          cwd: data.cwd ?? this.status.cwd,
+          cwd: data.cwd ?? this.status.cwd ?? '',
           exit_code: data.exit_code ?? null,
           stdout: data.stdout ?? '',
           stderr: data.stderr ?? '',
@@ -660,7 +662,7 @@ export class TerminalDrawer {
       this.entries.push({
         id,
         command: trimmed,
-        cwd: this.status.cwd,
+        cwd: this.status.cwd ?? '',
         exit_code: null,
         stdout: '',
         stderr: '',

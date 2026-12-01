@@ -418,8 +418,24 @@ pub(crate) async fn kinematics_xcorr_handler(Json(req): Json<KinematicsXcorrRequ
             .into_response();
     }
 
-    let res = compute_velocity_xcorr(&req.vel_kms, &req.flux_a, &req.flux_b, req.max_lag_kms);
-    (StatusCode::OK, Json::<VelocityXcorrResult>(res)).into_response()
+    let vel_kms = req.vel_kms;
+    let flux_a = req.flux_a;
+    let flux_b = req.flux_b;
+    let max_lag_kms = req.max_lag_kms;
+    match tokio::task::spawn_blocking(move || {
+        compute_velocity_xcorr(&vel_kms, &flux_a, &flux_b, max_lag_kms)
+    })
+    .await
+    {
+        Ok(res) => (StatusCode::OK, Json::<VelocityXcorrResult>(res)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("Velocity cross-correlation worker failed: {e}"),
+            })),
+        )
+            .into_response(),
+    }
 }
 
 fn default_continuum_degree() -> usize {

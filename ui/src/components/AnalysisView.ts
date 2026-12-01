@@ -60,7 +60,7 @@ import type {
   StudioState,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
-import { drawMathText, formatMathHtml } from '../utils/mathFormat';
+import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 import {
   ObsOverlayPicker,
@@ -7040,7 +7040,7 @@ export class AnalysisView {
       let chosenPair: { act: string; refLbl: string } | null = null;
       outerFc: for (const tc of titleCandidates) {
         ctx.font = `600 13.5px ${UI_SANS}`;
-        const tw = ctx.measureText(tc).width;
+        const tw = measureMathText(ctx, tc).width;
         const availW = rightEdge - (plot.x + tw + 12);
         ctx.font = `500 11.5px ${UI_MONO}`;
         for (const lp of legendPairs) {
@@ -7054,10 +7054,11 @@ export class AnalysisView {
       }
 
       ctx.font = `600 13.5px ${UI_SANS}`;
-      ctx.fillStyle = pal.textPrimary;
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'alphabetic';
-      ctx.fillText(chosenTitle, plot.x, card.y + 20);
+      drawMathText(ctx, chosenTitle, plot.x, card.y + 20, {
+        align: 'left',
+        baseline: 'alphabetic',
+        color: pal.textPrimary,
+      });
 
       if (chosenPair) {
         ctx.save();
@@ -7098,11 +7099,11 @@ export class AnalysisView {
       if (overallN > 0) {
         outerSingle: for (const tc of titleCandidates) {
           ctx.font = `600 13.5px ${UI_SANS}`;
-          const tw = ctx.measureText(tc).width;
+          const tw = measureMathText(ctx, tc).width;
           const availW = rightEdge - (plot.x + tw + 12);
           ctx.font = `500 11.5px ${UI_MONO}`;
           for (const bc of badgeCandidates) {
-            if (ctx.measureText(bc).width + 16 <= availW) {
+            if (measureMathText(ctx, bc).width + 16 <= availW) {
               chosenTitle = tc;
               chosenBadge = bc;
               break outerSingle;
@@ -7114,16 +7115,17 @@ export class AnalysisView {
       }
 
       ctx.font = `600 13.5px ${UI_SANS}`;
-      ctx.fillStyle = pal.textPrimary;
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'alphabetic';
-      ctx.fillText(chosenTitle, plot.x, card.y + 20);
+      drawMathText(ctx, chosenTitle, plot.x, card.y + 20, {
+        align: 'left',
+        baseline: 'alphabetic',
+        color: pal.textPrimary,
+      });
 
       // Integrated overall f_c pill badge in top-right header
       if (chosenBadge) {
         ctx.save();
         ctx.font = `500 11.5px ${UI_MONO}`;
-        const bw = ctx.measureText(chosenBadge).width + 14;
+        const bw = measureMathText(ctx, chosenBadge).width + 14;
         const bh = 20;
         const bx = rightEdge - bw;
         const by = card.y + 5;
@@ -7134,10 +7136,11 @@ export class AnalysisView {
         ctx.roundRect(bx, by, bw, bh, 5);
         ctx.fill();
         ctx.stroke();
-        ctx.fillStyle = pal.accentText;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(chosenBadge, bx + bw * 0.5, by + bh * 0.5 + 0.5);
+        drawMathText(ctx, chosenBadge, bx + bw * 0.5, by + bh * 0.5 + 0.5, {
+          align: 'center',
+          baseline: 'middle',
+          color: pal.accentText,
+        });
         ctx.restore();
       }
     }
@@ -8447,8 +8450,8 @@ export class AnalysisView {
     ctx.font = `500 11.5px ${UI_MONO}`;
     const nhLeg = '━ log₁₀ n_H';
     const tLeg = '━ log₁₀ T';
-    const wNhLeg = ctx.measureText(nhLeg).width;
-    const wTLeg = ctx.measureText(tLeg).width;
+    const wNhLeg = measureMathText(ctx, nhLeg).width;
+    const wTLeg = measureMathText(ctx, tLeg).width;
     const legendW = wNhLeg + 12 + wTLeg;
 
     let chosenTitle = shortTitle;
@@ -8476,11 +8479,16 @@ export class AnalysisView {
 
     if (showLegend) {
       ctx.font = `600 11.5px ${UI_MONO}`;
-      ctx.textAlign = 'right';
-      ctx.fillStyle = pal.losTText;
-      ctx.fillText(tLeg, rightEdge, card.y + 18.5);
-      ctx.fillStyle = pal.losNhText;
-      ctx.fillText(nhLeg, rightEdge - wTLeg - 12, card.y + 18.5);
+      drawMathText(ctx, tLeg, rightEdge, card.y + 18.5, {
+        align: 'right',
+        baseline: 'alphabetic',
+        color: pal.losTText,
+      });
+      drawMathText(ctx, nhLeg, rightEdge - wTLeg - 12, card.y + 18.5, {
+        align: 'right',
+        baseline: 'alphabetic',
+        color: pal.losNhText,
+      });
       ctx.textAlign = 'left';
     }
 

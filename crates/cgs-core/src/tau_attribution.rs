@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ionization::IonId;
 use crate::raycast::RayCellSample;
-use crate::voigt::{oversample_factor, synthesize_ion_spectrum, synthesize_ion_spectrum_with_k, SynthesisConfig};
+use crate::voigt::{CellTauEvaluator, SynthesisConfig};
 
 /// Maximum number of cells returned in [`TauAttribution::cells`] (largest tau first).
 pub const MAX_ATTRIBUTED_CELLS: usize = 64;
@@ -78,47 +78,35 @@ pub fn attribute_tau(
     } else {
         (v_hi_kms, v_lo_kms)
     };
-    let cell_cfg = SynthesisConfig {
-        resolving_power: None,
-        resolving_power_euv: None,
-        resolving_power_xray: None,
-        snr: None,
-        run_voigt_fit: false,
-        // Sanitise with R first so the grid matches the spectrum's (R caps num_pixels).
-        ..cfg.sanitized()
-    };
-    let grid = synthesize_ion_spectrum(ion, &[], &cell_cfg).velocity_kms;
-    // One sub-sampling factor for the whole ray, as in the spectrum, so per-cell tau sums to it.
-    let k = oversample_factor(ion, samples, &cell_cfg);
-    let pix: Vec<usize> = (0..grid.len())
-        .filter(|&p| grid[p] >= v_lo && grid[p] <= v_hi)
-        .collect();
-    let n = pix.len();
+    let mut eval = CellTauEvaluator::new(ion, samples, cfg, v_lo, v_hi);
+    let n = eval.pix.len();
     let mut tau = vec![0.0; n];
     let mut w_t = vec![0.0; n];
     let mut w_nh = vec![0.0; n];
     let mut w_z = vec![0.0; n];
     let mut w_s = vec![0.0; n];
+    let mut t_cell = vec![0.0; n];
     let mut cells = Vec::new();
 
     for cell in samples {
-        if n == 0 || cell.ion_densities[ion.index()] <= 0.0 {
+        if !eval.eval_cell_into(cell, &mut t_cell) {
             continue;
         }
-        let t_cell = synthesize_ion_spectrum_with_k(ion, std::slice::from_ref(cell), &cell_cfg, k).tau;
         // Same log floors as the LOS profile (raycast.rs).
         let log_t = cell.temp_k.max(1.0).log10();
         let log_nh = cell.nh_cm3.max(1e-30).log10();
         let log_z = cell.z_zsun.max(1e-10).log10();
         let mut sum = 0.0;
-        for (k, &p) in pix.iter().enumerate() {
-            let w = t_cell[p];
-            tau[k] += w;
-            w_t[k] += w * log_t;
-            w_nh[k] += w * log_nh;
-            w_z[k] += w * log_z;
-            w_s[k] += w * cell.s_kpc;
-            sum += w;
+        for idx in 0..n {
+            let w = t_cell[idx];
+            if w != 0.0 {
+                tau[idx] += w;
+                w_t[idx] += w * log_t;
+                w_nh[idx] += w * log_nh;
+                w_z[idx] += w * log_z;
+                w_s[idx] += w * cell.s_kpc;
+                sum += w;
+            }
         }
         if sum > 0.0 {
             cells.push(CellTau {
@@ -153,7 +141,7 @@ pub fn attribute_tau(
         ion,
         v_lo_kms: v_lo,
         v_hi_kms: v_hi,
-        velocity_kms: pix.iter().map(|&p| grid[p]).collect(),
+        velocity_kms: eval.pix.iter().map(|&p| eval.grid[p]).collect(),
         log_t: per_pixel(&w_t),
         log_nh: per_pixel(&w_nh),
         log_z: per_pixel(&w_z),
@@ -173,6 +161,7 @@ pub fn attribute_tau(
 mod tests {
     use super::*;
     use crate::ionization::NUM_IONS;
+    use crate::voigt::{oversample_factor, synthesize_ion_spectrum, synthesize_ion_spectrum_with_k};
 
     fn slab(
         ion: IonId,
@@ -277,5 +266,77 @@ mod tests {
         assert!((a.mean_log_t.unwrap() - 3.0e5_f64.log10()).abs() < 0.01);
         let empty = attribute_tau(ion, &[], &cfg, -600.0, 600.0);
         assert!(empty.mean_log_t.is_none() && empty.cells.is_empty());
+    }
+
+    #[test]
+    fn direct_cell_tau_matches_full_spectrum_reference_below_1e12() {
+        let ion = IonId::MgII;
+        // Mix of narrow cold, strong saturated (damping wings), warm broad, out-of-window,
+        // and zero-density cells.
+        let samples = vec![
+            slab(ion, 1, -80.0, -450.0, 1.0e4, 1e-3, 1.2e-9),
+            slab(ion, 2, -25.0, -12.0, 8.0e3, 2e-2, 4.0e-8), // strong saturated + cold (k > 1)
+            slab(ion, 3, 5.0, 8.0, 2.5e5, 3e-4, 2.5e-9),
+            slab(ion, 4, 45.0, 35.0, 1.2e6, 5e-5, 9.0e-10),
+            slab(ion, 5, 90.0, 480.0, 5.0e4, 1e-3, 3.0e-9),
+            slab(ion, 6, 10.0, 0.0, 1.0e4, 1e-3, 0.0), // zero ion density
+        ];
+        let cfg = SynthesisConfig {
+            num_pixels: 151,
+            b_turb_kms: 0.0,
+            ..SynthesisConfig::default()
+        };
+        let cell_cfg = SynthesisConfig {
+            resolving_power: None,
+            resolving_power_euv: None,
+            resolving_power_xray: None,
+            snr: None,
+            run_voigt_fit: false,
+            ..cfg.sanitized()
+        };
+        let grid = synthesize_ion_spectrum(ion, &[], &cell_cfg).velocity_kms;
+        let k = oversample_factor(ion, &samples, &cell_cfg);
+        assert!(k > 1, "expected oversampling k > 1 for cold MgII");
+
+        for (v_lo, v_hi) in [(-600.0, 600.0), (-60.0, 60.0), (200.0, 300.0)] {
+            let actual = attribute_tau(ion, &samples, &cfg, v_lo, v_hi);
+            let pix: Vec<usize> = (0..grid.len())
+                .filter(|&p| grid[p] >= v_lo && grid[p] <= v_hi)
+                .collect();
+            let mut ref_tau = vec![0.0; pix.len()];
+            let mut ref_wt = vec![0.0; pix.len()];
+            for cell in &samples {
+                if cell.ion_densities[ion.index()] <= 0.0 {
+                    continue;
+                }
+                let t_c =
+                    synthesize_ion_spectrum_with_k(ion, std::slice::from_ref(cell), &cell_cfg, k)
+                        .tau;
+                let lt = cell.temp_k.max(1.0).log10();
+                for (i, &p) in pix.iter().enumerate() {
+                    ref_tau[i] += t_c[p];
+                    ref_wt[i] += t_c[p] * lt;
+                }
+            }
+            assert_eq!(actual.tau.len(), ref_tau.len());
+            for i in 0..ref_tau.len() {
+                assert!(
+                    (actual.tau[i] - ref_tau[i]).abs() <= 1e-12 * ref_tau[i].abs().max(1e-30),
+                    "window=({v_lo},{v_hi}) pix={i}: {} vs {}",
+                    actual.tau[i],
+                    ref_tau[i]
+                );
+                if ref_tau[i] > 0.0 {
+                    let exp_lt = ref_wt[i] / ref_tau[i];
+                    let act_lt = actual.log_t[i].unwrap();
+                    assert!(
+                        (act_lt - exp_lt).abs() <= 1e-12 * exp_lt.abs().max(1.0),
+                        "window=({v_lo},{v_hi}) log_t pix={i}: {act_lt} vs {exp_lt}"
+                    );
+                } else {
+                    assert!(actual.log_t[i].is_none());
+                }
+            }
+        }
     }
 }
