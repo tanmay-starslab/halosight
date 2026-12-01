@@ -694,23 +694,30 @@ pub fn compute_hse_mass_profile(
         .map(|i| (ne_cm3[i].max(1e-30) * kt_kev[i].max(1e-30)).ln())
         .collect();
 
-    // Evaluate exact Lagrange polynomial derivative at x_eval using stencil indices `idx`
-    let lagrange_deriv = |idx: &[usize], x_eval: f64| -> f64 {
+    // Evaluate exact Lagrange polynomial derivative at x_eval using stencil indices `idx`.
+    // Returns `None` if the stencil is singular (duplicate or non-finite nodes).
+    let lagrange_deriv = |idx: &[usize], x_eval: f64| -> Option<f64> {
+        if idx.len() < 2 || !x_eval.is_finite() {
+            return None;
+        }
         let mut deriv = 0.0;
         for &j in idx {
             let xj = ln_r[j];
+            if !xj.is_finite() || !ln_p[j].is_finite() {
+                return None;
+            }
             let mut denom = 1.0;
             for &m in idx {
                 if m != j {
                     let diff = xj - ln_r[m];
                     if !diff.is_finite() || diff.abs() < 1e-12 {
-                        return 0.0;
+                        return None;
                     }
                     denom *= diff;
                 }
             }
             if !denom.is_finite() || denom.abs() < 1e-30 {
-                return 0.0;
+                return None;
             }
             let mut num = 0.0;
             for &k in idx {
@@ -727,12 +734,47 @@ pub fn compute_hse_mass_profile(
             }
             deriv += ln_p[j] * (num / denom);
         }
-        if deriv.is_finite() { deriv } else { 0.0 }
+        if deriv.is_finite() { Some(deriv) } else { None }
+    };
+
+    // Fallback stencil builder when the default window contains duplicate or invalid radii:
+    // collect up to `max_pts` nearest indices with distinct finite positive radii around `i`.
+    let build_unique_stencil = |i: usize, max_pts: usize| -> Vec<usize> {
+        if !r_kpc[i].is_finite() || r_kpc[i] <= 0.0 || !ln_r[i].is_finite() || !ln_p[i].is_finite() {
+            return Vec::new();
+        }
+        let mut unique = Vec::with_capacity(max_pts);
+        unique.push(i);
+        let try_add = |k: usize, unique: &mut Vec<usize>| {
+            if unique.len() >= max_pts {
+                return;
+            }
+            if !r_kpc[k].is_finite() || r_kpc[k] <= 0.0 || !ln_r[k].is_finite() || !ln_p[k].is_finite() {
+                return;
+            }
+            if unique.iter().all(|&u| (ln_r[k] - ln_r[u]).abs() >= 1e-12) {
+                unique.push(k);
+            }
+        };
+        for d in 1..n {
+            if unique.len() >= max_pts {
+                break;
+            }
+            if i >= d {
+                try_add(i - d, &mut unique);
+            }
+            if i + d < n {
+                try_add(i + d, &mut unique);
+            }
+        }
+        unique
     };
 
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        let dln_p = if n >= 5 {
+        let dln_p = if !r_kpc[i].is_finite() || r_kpc[i] <= 0.0 {
+            0.0
+        } else if n >= 5 {
             let stencil: [usize; 5] = if i < 2 {
                 [0, 1, 2, 3, 4]
             } else if i + 2 >= n {
@@ -740,7 +782,10 @@ pub fn compute_hse_mass_profile(
             } else {
                 [i - 2, i - 1, i, i + 1, i + 2]
             };
-            lagrange_deriv(&stencil, ln_r[i])
+            lagrange_deriv(&stencil, ln_r[i]).unwrap_or_else(|| {
+                let unique = build_unique_stencil(i, 5);
+                lagrange_deriv(&unique, ln_r[i]).unwrap_or(0.0)
+            })
         } else if n >= 3 {
             let stencil: [usize; 3] = if i == 0 {
                 [0, 1, 2]
@@ -749,7 +794,10 @@ pub fn compute_hse_mass_profile(
             } else {
                 [i - 1, i, i + 1]
             };
-            lagrange_deriv(&stencil, ln_r[i])
+            lagrange_deriv(&stencil, ln_r[i]).unwrap_or_else(|| {
+                let unique = build_unique_stencil(i, 3);
+                lagrange_deriv(&unique, ln_r[i]).unwrap_or(0.0)
+            })
         } else {
             let dr = ln_r[1] - ln_r[0];
             if !dr.is_finite() || dr.abs() < 1e-12 {
@@ -3160,16 +3208,16 @@ mod tests {
 
     #[test]
     fn compute_hse_mass_profile_handles_duplicate_and_nonpositive_radii() {
-        // 5-point stencil with duplicate radii
+        // 5-point stencil with duplicate radii: fallback to unique-radius stencil preserves positive masses
         let m5 = compute_hse_mass_profile(
             &[10.0, 20.0, 20.0, 50.0, 100.0],
             &[1e-2, 5e-3, 4e-3, 1e-3, 2e-4],
             &[5.0, 5.5, 5.5, 6.0, 4.5],
         );
         assert_eq!(m5.len(), 5);
-        assert!(m5.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(m5.iter().all(|v| v.is_finite() && *v > 0.0), "expected positive masses with unique-radius fallback, got {m5:?}");
 
-        // 3-point stencil with non-positive radii (clamped to same 1e-30 floor)
+        // 3-point stencil with non-positive radii (only 1 valid positive radius -> safe zeros)
         let m3 = compute_hse_mass_profile(&[0.0, -5.0, 10.0], &[1e-2, 8e-3, 3e-3], &[4.0, 4.0, 4.0]);
         assert_eq!(m3.len(), 3);
         assert!(m3.iter().all(|v| v.is_finite() && *v >= 0.0));
