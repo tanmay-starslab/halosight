@@ -862,6 +862,10 @@ export class LabsHubModal {
           aria-labelledby="${labsHubTabId(this.activeCategory)}"
           data-slot="body"
         >
+          <div class="beginner-callout labs-beginner-callout" data-beginner-callout="labs-intuition" role="note" aria-label="Beginner scientific intuition">
+            <span class="beginner-callout-badge">Guide</span>
+            <span class="beginner-callout-text">Start with Spectrum Explainer or Voigt Line Lab to build intuition for how halo gas temperature, density, and velocity shape absorption lines.</span>
+          </div>
           <div class="labs-hub-grid" data-slot="grid"></div>
           <div class="labs-hub-empty" data-slot="empty" hidden>
             <p class="labs-hub-empty-msg">No labs match your filter.</p>

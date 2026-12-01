@@ -89,6 +89,11 @@ function installFakeDom() {
     style: {
       setProperty: (k: string, v: string) => styleProps.set(k, v),
       getPropertyValue: (k: string) => styleProps.get(k) ?? '',
+      removeProperty: (k: string) => {
+        const prev = styleProps.get(k) ?? '';
+        styleProps.delete(k);
+        return prev;
+      },
     },
   };
   const fakeFavicon = {
@@ -889,14 +894,67 @@ describe('settingsStore', () => {
       assert.equal(settingsStore.get().terminalAutoSaveArtifacts, true);
       assert.equal(settingsStore.get().showBeginnerExplanations, false);
 
+      // Partial JSON import with only workspaceLayoutPreset expands split ratio & density
+      settingsStore.reset();
+      const partialPresetImport = settingsStore.importJson(
+        JSON.stringify({ workspaceLayoutPreset: 'spectra_focus' }),
+      );
+      assert.equal(partialPresetImport.ok, true);
+      assert.equal(settingsStore.get().workspaceLayoutPreset, 'spectra_focus');
+      assert.equal(
+        settingsStore.get().defaultSpectraSplitPct,
+        getWorkspaceLayoutPresetSpec('spectra_focus').spectraSplitPct,
+      );
+      assert.equal(settingsStore.get().uiDensity, 'standard');
+
+      // Explicit split/density in partial import takes precedence over preset defaults
+      const explicitOverrideImport = settingsStore.importJson(
+        JSON.stringify({ workspaceLayoutPreset: 'compact', defaultSpectraSplitPct: 52 }),
+      );
+      assert.equal(explicitOverrideImport.ok, true);
+      assert.equal(settingsStore.get().workspaceLayoutPreset, 'compact');
+      assert.equal(settingsStore.get().defaultSpectraSplitPct, 52);
+      assert.equal(settingsStore.get().uiDensity, 'compact');
+
+      // Colorblind-Safe Mode clears inline --accent* overrides so [data-cvd='true'] tokens win
+      settingsStore.reset();
+      settingsStore.update({ accentTheme: 'amethyst', colorblindSafe: false });
+      assert.equal(env.styleProps.get('--accent-text'), getAccentThemeOption('amethyst').dark.accentText);
+
+      settingsStore.update({ colorblindSafe: true });
+      for (const prop of [
+        '--accent',
+        '--accent-soft',
+        '--accent-border',
+        '--accent-text',
+        '--focus-ring',
+        '--focus-ring-soft',
+      ]) {
+        assert.equal(env.styleProps.has(prop), false, `CVD mode must clear inline ${prop}`);
+      }
+
+      // Switching accentTheme or light/dark theme while CVD mode is active keeps inline --accent* cleared
+      settingsStore.update({ accentTheme: 'solar', themePreference: 'light' });
+      assert.equal(env.styleProps.has('--accent-text'), false);
+      assert.equal(env.styleProps.has('--accent-border'), false);
+      assert.equal(env.styleProps.has('--accent-soft'), false);
+
+      // Disabling CVD mode restores the active accentTheme palette
+      settingsStore.update({ colorblindSafe: false });
+      assert.equal(env.styleProps.get('--accent-text'), getAccentThemeOption('solar').light.accentText);
+      assert.equal(env.styleProps.get('--accent-border'), getAccentThemeOption('solar').light.accentBorder);
+
       settingsStore.reset();
     } finally {
       env.restore();
     }
 
-    // Verify SettingsModal, TerminalDrawer, and studio.css wiring
+    // Verify SettingsModal, TerminalDrawer, beginner callouts, and studio.css wiring
     const modalSrc = readFileSync(resolve(process.cwd(), 'src/components/SettingsModal.ts'), 'utf8');
     const termSrc = readFileSync(resolve(process.cwd(), 'src/components/TerminalDrawer.ts'), 'utf8');
+    const explorerSrc = readFileSync(resolve(process.cwd(), 'src/components/ExplorerHud.ts'), 'utf8');
+    const spectraSrc = readFileSync(resolve(process.cwd(), 'src/components/SpectraPane.ts'), 'utf8');
+    const labsSrc = readFileSync(resolve(process.cwd(), 'src/components/LabsHubModal.ts'), 'utf8');
     const cssSrc = readFileSync(resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
 
     assert.ok(modalSrc.includes('data-setting-seg="accentTheme"'));
@@ -910,9 +968,13 @@ describe('settingsStore', () => {
     assert.ok(termSrc.includes('--cgs-terminal-height'));
     assert.ok(termSrc.includes('terminalAutoSaveArtifacts'));
 
+    assert.ok(explorerSrc.includes('data-beginner-callout='));
+    assert.ok(spectraSrc.includes('data-beginner-callout='));
+    assert.ok(labsSrc.includes('data-beginner-callout='));
+
     for (const themeId of ['sapphire', 'solar', 'emerald', 'amethyst', 'graphite']) {
-      assert.ok(cssSrc.includes(`[data-theme='dark'][data-accent-theme='${themeId}']`));
-      assert.ok(cssSrc.includes(`[data-theme='light'][data-accent-theme='${themeId}']`));
+      assert.ok(cssSrc.includes(`[data-theme='dark'][data-accent-theme='${themeId}']:not([data-cvd='true'])`));
+      assert.ok(cssSrc.includes(`[data-theme='light'][data-accent-theme='${themeId}']:not([data-cvd='true'])`));
     }
     assert.ok(cssSrc.includes('var(--cgs-terminal-height'));
     assert.ok(cssSrc.includes('var(--cgs-terminal-font-size'));

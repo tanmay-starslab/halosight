@@ -1409,15 +1409,7 @@ export class SettingsStore {
     return () => this.listeners.delete(fn);
   }
 
-  update(partial: Partial<StudioSettings>): void {
-    const sanitized = sanitizeSettingsPatch(
-      partial as Record<string, unknown>,
-      this.state.aiProvider,
-      this.state.aiProfiles,
-      this.state.aiToolAllowlist,
-    );
-    if (Object.keys(sanitized).length === 0) return;
-
+  private expandWorkspaceLayoutPreset(sanitized: Partial<StudioSettings>): void {
     if (sanitized.workspaceLayoutPreset !== undefined) {
       const preset = getWorkspaceLayoutPresetSpec(sanitized.workspaceLayoutPreset);
       if (sanitized.defaultSpectraSplitPct === undefined) {
@@ -1427,6 +1419,18 @@ export class SettingsStore {
         sanitized.uiDensity = preset.uiDensity;
       }
     }
+  }
+
+  update(partial: Partial<StudioSettings>): void {
+    const sanitized = sanitizeSettingsPatch(
+      partial as Record<string, unknown>,
+      this.state.aiProvider,
+      this.state.aiProfiles,
+      this.state.aiToolAllowlist,
+    );
+    if (Object.keys(sanitized).length === 0) return;
+
+    this.expandWorkspaceLayoutPreset(sanitized);
 
     this.applyInternalPatch(normalizeAiSettingsPatch(sanitized, this.state));
   }
@@ -1504,6 +1508,7 @@ export class SettingsStore {
       if (Object.keys(sanitized).length === 0) {
         return { ok: false, appliedKeys: [], error: 'No recognized settings found in JSON' };
       }
+      this.expandWorkspaceLayoutPreset(sanitized);
       const normalized = normalizeAiSettingsPatch(sanitized, this.state);
       const keys = Object.keys(normalized) as Array<keyof StudioSettings>;
       this.applyInternalPatch(normalized);
@@ -1654,12 +1659,23 @@ export class SettingsStore {
       el.dataset.terminalAutoSave = String(s.terminalAutoSaveArtifacts);
       if (el === document.documentElement && el.style && typeof el.style.setProperty === 'function') {
         el.style.setProperty('--cgs-font-scale', `${(s.fontScale / 100).toFixed(2)}`);
-        el.style.setProperty('--accent', accentTokens.accent);
-        el.style.setProperty('--accent-soft', accentTokens.accentSoft);
-        el.style.setProperty('--accent-border', accentTokens.accentBorder);
-        el.style.setProperty('--accent-text', accentTokens.accentText);
-        el.style.setProperty('--focus-ring', accentTokens.focusRing);
-        el.style.setProperty('--focus-ring-soft', accentTokens.focusRingSoft);
+        if (s.colorblindSafe) {
+          if (typeof el.style.removeProperty === 'function') {
+            el.style.removeProperty('--accent');
+            el.style.removeProperty('--accent-soft');
+            el.style.removeProperty('--accent-border');
+            el.style.removeProperty('--accent-text');
+            el.style.removeProperty('--focus-ring');
+            el.style.removeProperty('--focus-ring-soft');
+          }
+        } else {
+          el.style.setProperty('--accent', accentTokens.accent);
+          el.style.setProperty('--accent-soft', accentTokens.accentSoft);
+          el.style.setProperty('--accent-border', accentTokens.accentBorder);
+          el.style.setProperty('--accent-text', accentTokens.accentText);
+          el.style.setProperty('--focus-ring', accentTokens.focusRing);
+          el.style.setProperty('--focus-ring-soft', accentTokens.focusRingSoft);
+        }
         el.style.setProperty('--cgs-terminal-font-size', `${s.terminalFontSize}px`);
         el.style.setProperty('--cgs-terminal-height', `${s.terminalHeightPx}px`);
       }

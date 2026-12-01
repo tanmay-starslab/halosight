@@ -211,6 +211,8 @@ export class TerminalDrawer {
   private returnFocusEl: HTMLElement | null = null;
   private autoSaveArtifacts = false;
   private unsubSettings: (() => void) | null = null;
+  private destroyed = false;
+  private savingEntryIds = new Set<string>();
 
   constructor(opts: TerminalDrawerOptions = {}) {
     this.apiBase = opts.apiBase ?? API_BASE;
@@ -532,12 +534,13 @@ export class TerminalDrawer {
         badges.appendChild(truncBadge);
       }
 
+      const isSaving = this.savingEntryIds.has(entry.id);
       const saveBtn = document.createElement('button');
       saveBtn.type = 'button';
       saveBtn.className = 'terminal-btn terminal-btn-artifact';
       saveBtn.dataset.saveArtifact = entry.id;
-      saveBtn.textContent = entry.savedArtifactLabel ?? 'Save as Artifact';
-      saveBtn.disabled = Boolean(entry.savedArtifactLabel);
+      saveBtn.textContent = entry.savedArtifactLabel ?? (isSaving ? 'Saving...' : 'Save as Artifact');
+      saveBtn.disabled = Boolean(entry.savedArtifactLabel) || isSaving;
       saveBtn.addEventListener('click', () => {
         void this.saveAsArtifact(entry, saveBtn);
       });
@@ -582,6 +585,7 @@ export class TerminalDrawer {
         return;
       }
       const data = (await resp.json()) as TerminalStatusPayload;
+      if (this.destroyed) return;
       this.status = data;
       this.renderStatus();
       this.renderLog();
@@ -667,6 +671,7 @@ export class TerminalDrawer {
       });
     } finally {
       this.running = false;
+      if (this.destroyed) return;
       this.renderStatus();
       this.renderLog();
       if (this.openState && !this.inputEl.disabled) {
@@ -676,6 +681,8 @@ export class TerminalDrawer {
   }
 
   async saveAsArtifact(entry: TerminalEntry, btn: HTMLButtonElement): Promise<void> {
+    if (this.destroyed || entry.savedArtifactLabel || this.savingEntryIds.has(entry.id)) return;
+    this.savingEntryIds.add(entry.id);
     btn.disabled = true;
     btn.textContent = 'Saving...';
     try {
@@ -691,18 +698,23 @@ export class TerminalDrawer {
         throw new Error(errBody.error || `HTTP ${resp.status}`);
       }
       const data = (await resp.json()) as { artifact?: { name: string; version: number } };
+      if (this.destroyed) return;
       const ver = data.artifact?.version ?? 1;
       entry.savedArtifactLabel = `Saved v${ver}`;
       btn.textContent = entry.savedArtifactLabel;
       uisfx.play('click');
       this.onNotify?.('Saved Terminal Artifact', `${data.artifact?.name ?? payload.name} v${ver}`);
     } catch (err) {
-      btn.disabled = false;
-      btn.textContent = 'Save as Artifact';
-      this.onNotify?.(
-        'Artifact Save Failed',
-        err instanceof Error ? err.message : 'Could not save terminal output',
-      );
+      if (!this.destroyed) {
+        btn.disabled = false;
+        btn.textContent = 'Save as Artifact';
+        this.onNotify?.(
+          'Artifact Save Failed',
+          err instanceof Error ? err.message : 'Could not save terminal output',
+        );
+      }
+    } finally {
+      this.savingEntryIds.delete(entry.id);
     }
   }
 
@@ -743,7 +755,8 @@ export class TerminalDrawer {
   }
 
   private async autoSaveEntryArtifact(entry: TerminalEntry): Promise<void> {
-    if (entry.savedArtifactLabel) return;
+    if (this.destroyed || entry.savedArtifactLabel || this.savingEntryIds.has(entry.id)) return;
+    this.savingEntryIds.add(entry.id);
     try {
       const payload = buildTerminalArtifactPayload(entry);
       const resp = await fetch(`${this.apiBase}/api/ai/artifacts`, {
@@ -754,16 +767,23 @@ export class TerminalDrawer {
       });
       if (!resp.ok) return;
       const data = (await resp.json()) as { artifact?: { name: string; version: number } };
+      if (this.destroyed) return;
       const ver = data.artifact?.version ?? 1;
       entry.savedArtifactLabel = `Saved v${ver}`;
-      this.renderLog();
       this.onNotify?.('Auto-Saved Terminal Artifact', `${data.artifact?.name ?? payload.name} v${ver}`);
     } catch {
       // silent fallback for auto-save
+    } finally {
+      this.savingEntryIds.delete(entry.id);
+      if (!this.destroyed) {
+        this.renderLog();
+      }
     }
   }
 
   destroy(): void {
+    this.destroyed = true;
+    this.savingEntryIds.clear();
     this.unsubSettings?.();
     this.unsubSettings = null;
     this.el.remove();

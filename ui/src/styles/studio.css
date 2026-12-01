@@ -36518,7 +36518,7 @@ html[data-font-scale='120'] {
    Customizable Accent Themes (WCAG 2.2 AA Dark & Light), Layout, Terminal & Callouts
    ============================================================================ */
 
-[data-theme='dark'][data-accent-theme='sapphire'] {
+[data-theme='dark'][data-accent-theme='sapphire']:not([data-cvd='true']) {
   --accent: #60a5fa;
   --accent-soft: rgba(59, 130, 246, 0.16);
   --accent-border: rgba(96, 165, 250, 0.48);
@@ -36527,7 +36527,7 @@ html[data-font-scale='120'] {
   --focus-ring-soft: rgba(96, 165, 250, 0.22);
 }
 
-[data-theme='light'][data-accent-theme='sapphire'] {
+[data-theme='light'][data-accent-theme='sapphire']:not([data-cvd='true']) {
   --accent: #1d4ed8;
   --accent-soft: rgba(29, 78, 216, 0.12);
   --accent-border: rgba(29, 78, 216, 0.48);
@@ -36536,7 +36536,7 @@ html[data-font-scale='120'] {
   --focus-ring-soft: rgba(29, 78, 216, 0.18);
 }
 
-[data-theme='dark'][data-accent-theme='solar'] {
+[data-theme='dark'][data-accent-theme='solar']:not([data-cvd='true']) {
   --accent: #dca843;
   --accent-soft: rgba(217, 164, 65, 0.15);
   --accent-border: rgba(217, 164, 65, 0.46);
@@ -36545,7 +36545,7 @@ html[data-font-scale='120'] {
   --focus-ring-soft: rgba(220, 168, 67, 0.22);
 }
 
-[data-theme='light'][data-accent-theme='solar'] {
+[data-theme='light'][data-accent-theme='solar']:not([data-cvd='true']) {
   --accent: #9a6508;
   --accent-soft: rgba(154, 101, 8, 0.14);
   --accent-border: rgba(154, 101, 8, 0.50);
@@ -36554,7 +36554,7 @@ html[data-font-scale='120'] {
   --focus-ring-soft: rgba(154, 101, 8, 0.18);
 }
 
-[data-theme='dark'][data-accent-theme='emerald'] {
+[data-theme='dark'][data-accent-theme='emerald']:not([data-cvd='true']) {
   --accent: #34d399;
   --accent-soft: rgba(16, 185, 129, 0.16);
   --accent-border: rgba(52, 211, 153, 0.46);
@@ -36563,7 +36563,7 @@ html[data-font-scale='120'] {
   --focus-ring-soft: rgba(52, 211, 153, 0.22);
 }
 
-[data-theme='light'][data-accent-theme='emerald'] {
+[data-theme='light'][data-accent-theme='emerald']:not([data-cvd='true']) {
   --accent: #047857;
   --accent-soft: rgba(4, 120, 87, 0.13);
   --accent-border: rgba(4, 120, 87, 0.48);
@@ -36572,7 +36572,7 @@ html[data-font-scale='120'] {
   --focus-ring-soft: rgba(4, 120, 87, 0.18);
 }
 
-[data-theme='dark'][data-accent-theme='amethyst'] {
+[data-theme='dark'][data-accent-theme='amethyst']:not([data-cvd='true']) {
   --accent: #a78bfa;
   --accent-soft: rgba(139, 92, 246, 0.18);
   --accent-border: rgba(167, 139, 250, 0.48);
@@ -36581,7 +36581,7 @@ html[data-font-scale='120'] {
   --focus-ring-soft: rgba(167, 139, 250, 0.22);
 }
 
-[data-theme='light'][data-accent-theme='amethyst'] {
+[data-theme='light'][data-accent-theme='amethyst']:not([data-cvd='true']) {
   --accent: #6d28d9;
   --accent-soft: rgba(109, 40, 217, 0.12);
   --accent-border: rgba(109, 40, 217, 0.48);
@@ -36590,7 +36590,7 @@ html[data-font-scale='120'] {
   --focus-ring-soft: rgba(109, 40, 217, 0.18);
 }
 
-[data-theme='dark'][data-accent-theme='graphite'] {
+[data-theme='dark'][data-accent-theme='graphite']:not([data-cvd='true']) {
   --accent: #d4d4d8;
   --accent-soft: rgba(212, 212, 216, 0.14);
   --accent-border: rgba(212, 212, 216, 0.42);
@@ -36599,7 +36599,7 @@ html[data-font-scale='120'] {
   --focus-ring-soft: rgba(228, 228, 231, 0.20);
 }
 
-[data-theme='light'][data-accent-theme='graphite'] {
+[data-theme='light'][data-accent-theme='graphite']:not([data-cvd='true']) {
   --accent: #27272a;
   --accent-soft: rgba(39, 39, 42, 0.10);
   --accent-border: rgba(39, 39, 42, 0.42);
@@ -36689,6 +36689,45 @@ html[data-font-scale='120'] {
   color: var(--accent-text);
   border-color: var(--accent-border);
   background: var(--accent-soft);
+}
+
+.spectra-beginner-callout,
+.labs-beginner-callout {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-secondary);
+  font-size: var(--fs-xs, 11.5px);
+  line-height: 1.38;
+}
+
+.spectra-beginner-callout {
+  margin: 0 10px 6px;
+  flex-shrink: 0;
+}
+
+.labs-beginner-callout {
+  margin: 0 0 12px;
+}
+
+.beginner-callout-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.beginner-callout-text {
+  min-width: 0;
 }
 
 [data-beginner-explanations='false'] [data-beginner-callout],
