@@ -468,13 +468,71 @@ async fn resolve_confined_path(
     }
 }
 
-/// Read a portal file only after confirming its canonical path stays inside `base`.
+/// Validate an already-open file handle against `canonical_base` so a rename/symlink
+/// swap between path canonicalization and `open()` cannot read a file outside `base`.
+async fn verify_open_file_confined(
+    file: &tokio::fs::File,
+    canonical_base: &std::path::Path,
+    canonical_target: &std::path::Path,
+) -> bool {
+    let Ok(fd_meta) = file.metadata().await else {
+        return false;
+    };
+    if !fd_meta.is_file() {
+        return false;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let proc_fd = format!("/proc/self/fd/{}", file.as_raw_fd());
+        if let Ok(fd_path) = tokio::fs::read_link(&proc_fd).await {
+            return fd_path.starts_with(canonical_base);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(rechecked) = tokio::fs::canonicalize(canonical_target).await else {
+            return false;
+        };
+        if !rechecked.starts_with(canonical_base) {
+            return false;
+        }
+        let Ok(path_meta) = tokio::fs::metadata(&rechecked).await else {
+            return false;
+        };
+        fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (canonical_base, canonical_target);
+        true
+    }
+}
+
+/// Read a portal file after confirming both its canonical path and the opened file
+/// handle remain strictly confined inside `base` (eliminating check/use races).
 async fn read_confined_portal_file(
     base: &std::path::Path,
     candidate: &std::path::Path,
 ) -> Option<Vec<u8>> {
-    let resolved = resolve_confined_path(base, candidate).await?;
-    tokio::fs::read(&resolved).await.ok()
+    use tokio::io::AsyncReadExt;
+
+    let canonical_base = tokio::fs::canonicalize(base).await.ok()?;
+    let canonical_target = tokio::fs::canonicalize(candidate).await.ok()?;
+    if !canonical_target.starts_with(&canonical_base) {
+        return None;
+    }
+    let mut file = tokio::fs::File::open(&canonical_target).await.ok()?;
+    if !verify_open_file_confined(&file, &canonical_base, &canonical_target).await {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).await.ok()?;
+    Some(bytes)
 }
 
 /// Transparent local SSD cache proxy for Hugging Face datasets under `tanmay-starslab`:
@@ -842,7 +900,7 @@ pub(crate) async fn portals_asset_handler(
 
     // 1. Serve directly from bundled portals/ directory (strictly confined inside portals_dir)
     if let Some(resolved_file) = resolved_local {
-        if let Ok(bytes) = tokio::fs::read(&resolved_file).await {
+        if let Some(bytes) = read_confined_portal_file(&state.portals_dir, &resolved_file).await {
             let mut headers = HeaderMap::new();
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
             headers.insert("x-cgs-portal-source", HeaderValue::from_static("bundled"));
@@ -2181,6 +2239,44 @@ mod tests {
         assert!(
             !String::from_utf8_lossy(&esc_body).contains("TOP_SECRET_OUTSIDE_PORTALS"),
             "symlink escape leaked outside file"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verify_open_file_confined_rejects_handle_outside_portals_base() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-portal-fd-confine-{uniq}"));
+        let portals_dir = root.join("portals");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&portals_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let inside_file = portals_dir.join("ok.txt");
+        let outside_file = outside_dir.join("secret.txt");
+        std::fs::write(&inside_file, b"INSIDE").unwrap();
+        std::fs::write(&outside_file, b"OUTSIDE").unwrap();
+
+        let canonical_base = tokio::fs::canonicalize(&portals_dir).await.unwrap();
+        let canonical_inside = tokio::fs::canonicalize(&inside_file).await.unwrap();
+
+        let ok_handle = tokio::fs::File::open(&canonical_inside).await.unwrap();
+        assert!(
+            verify_open_file_confined(&ok_handle, &canonical_base, &canonical_inside).await,
+            "in-tree open file handle must be accepted"
+        );
+
+        // Simulate a TOCTOU swap where the opened fd actually points to an outside file
+        // even though the previously validated path was inside canonical_base.
+        let escaped_handle = tokio::fs::File::open(&outside_file).await.unwrap();
+        assert!(
+            !verify_open_file_confined(&escaped_handle, &canonical_base, &canonical_inside).await,
+            "open file handle pointing outside portals_dir must be rejected"
         );
 
         let _ = std::fs::remove_dir_all(&root);
