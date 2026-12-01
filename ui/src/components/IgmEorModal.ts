@@ -1135,7 +1135,7 @@ export class IgmEorModal {
               data-igm-rsd
               aria-pressed="true"
               data-tip-title="Redshift-Space Distortions"
-              data-tip="Toggle Zel'dovich peculiar velocity gradient term [1 + (1/H) dv_par/dr_par]^-1."
+              data-tip="Toggle Zel'dovich peculiar velocity gradient term [1 + (1/H) dv∥/dr∥]⁻¹."
             >
               RSD: ON
             </button>
@@ -1727,11 +1727,11 @@ export class IgmEorModal {
           <span class="igm-kpi-label">${formatMathHtml('Slope $\\gamma$ ($R^2$)')}</span>
           <span class="igm-kpi-val">${d.thermal_state.gamma.toFixed(3)} ± ${d.thermal_state.gamma_err.toFixed(3)}</span>
         </div>
-        <div class="igm-kpi" data-tip-title="Longest Dark Gap" data-tip="Maximum contiguous stretch with F < 0.05 in comoving h^-1 Mpc.">
+        <div class="igm-kpi" data-tip-title="Longest Dark Gap" data-tip="Maximum contiguous stretch with F < 0.05 in comoving h⁻¹ Mpc.">
           <span class="igm-kpi-label">Max Dark Gap</span>
           <span class="igm-kpi-val">${d.dark_gaps.max_gap_hmpc.toFixed(1)} h⁻¹ Mpc</span>
         </div>
-        <div class="igm-kpi" data-tip-title="He II / H I Opacity Ratio" data-tip="Median eta = N_HeII / N_HI = 4 tau_HeII / tau_HI probing UV background hardness.">
+        <div class="igm-kpi" data-tip-title="He II / H I Opacity Ratio" data-tip="Median η = N(He II) / N(H I) = 4 τ(He II) / τ(H I) probing UV background hardness.">
           <span class="igm-kpi-label">${formatMathHtml('He II / H I $\\eta$')}</span>
           <span class="igm-kpi-val">${d.heii_ratio.eta_median.toFixed(0)} [${d.heii_ratio.eta_p16.toFixed(0)}–${d.heii_ratio.eta_p84.toFixed(0)}]</span>
         </div>
@@ -1756,7 +1756,7 @@ export class IgmEorModal {
           <span class="igm-kpi-label">${formatMathHtml('$x_{\\rm HI}$ / $x_{\\rm HII}$')}</span>
           <span class="igm-kpi-val">${e.mean_x_hi.toFixed(2)} / ${e.mean_x_hii.toFixed(2)}</span>
         </div>
-        <div class="igm-kpi" data-tip-title="Peak 21 cm Power" data-tip="Maximum spherical dimensionless 21 cm power spectrum Delta^2_21(k) in mK^2.">
+        <div class="igm-kpi" data-tip-title="Peak 21 cm Power" data-tip="Maximum spherical dimensionless 21 cm power spectrum Δ²₂₁(k) in mK².">
           <span class="igm-kpi-label">${formatMathHtml('Peak $\\Delta^2_{21}(k)$')}</span>
           <span class="igm-kpi-val">${peakD2.toFixed(2)} mK²</span>
         </div>
@@ -2730,7 +2730,7 @@ export class IgmEorModal {
       ctx.fillStyle = pal.muted;
       ctx.font = `11px ${UI_SANS}`;
       ctx.textAlign = 'center';
-      ctx.fillText('Null 21 cm signal (delta T_b = 0)', pad.l + pw / 2, pad.t + ph / 2);
+      drawMathText(ctx, 'Null 21 cm signal (δT_{b} = 0)', pad.l + pw / 2, pad.t + ph / 2, { align: 'center', size: 11, color: pal.muted });
     }
 
     ctx.restore();
@@ -2841,14 +2841,21 @@ export class IgmEorModal {
     drawWedgeLine(cyl.wedge_slope_horizon, '#fbbf24', true);
     drawWedgeLine(cyl.wedge_slope_fov, '#38bdf8', false);
 
-    // Region annotations
+    // Region annotations with translucent dark scrims for WCAG AA contrast on bright colormap cells
     ctx.font = `bold 11px ${UI_SANS}`;
+    const eorLabel = 'EoR Window (Clean)';
+    const wedgeLabel = 'Foreground Wedge';
+    const eorW = ctx.measureText(eorLabel).width;
+    const wedgeW = ctx.measureText(wedgeLabel).width;
+    ctx.fillStyle = 'rgba(10, 14, 22, 0.72)';
+    ctx.fillRect(pad.l + 6, pad.t + 8, eorW + 8, 17);
+    ctx.fillRect(pad.l + pw - wedgeW - 14, pad.t + ph - 24, wedgeW + 8, 17);
     ctx.fillStyle = '#ffffff';
     ctx.textAlign = 'left';
-    ctx.fillText('EoR Window (Clean)', pad.l + 10, pad.t + 20);
+    ctx.fillText(eorLabel, pad.l + 10, pad.t + 20);
     ctx.fillStyle = '#fde68a';
     ctx.textAlign = 'right';
-    ctx.fillText('Foreground Wedge', pad.l + pw - 10, pad.t + ph - 12);
+    ctx.fillText(wedgeLabel, pad.l + pw - 10, pad.t + ph - 12);
 
     ctx.restore();
 
@@ -3070,7 +3077,7 @@ export class IgmEorModal {
       ctx.fillStyle = pal.muted;
       ctx.font = `11px ${UI_SANS}`;
       ctx.textAlign = 'center';
-      ctx.fillText('Fully neutral box (x_HII = 0.00): no ionized bubbles', pad.l + pw / 2, pad.t + ph / 2);
+      drawMathText(ctx, 'Fully neutral box (x_{HII} = 0.00): no ionized bubbles', pad.l + pw / 2, pad.t + ph / 2, { align: 'center', size: 11, color: pal.muted });
     }
 
     ctx.strokeStyle = pal.axis;

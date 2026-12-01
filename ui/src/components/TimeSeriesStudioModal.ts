@@ -724,6 +724,23 @@ export class TimeSeriesStudioModal {
   private frameRequestSeq = 0;
   private playTimer: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
+    if (!this.openState) return;
+    const tag = (document.activeElement?.tagName ?? '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (e.code === 'Space') {
+      e.preventDefault();
+      this.togglePlayback();
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      this.stopPlayback();
+      this.setTFloat(this.tFloat - (this.smoothSubframes ? 0.25 : 1.0));
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      this.stopPlayback();
+      this.setTFloat(this.tFloat + (this.smoothSubframes ? 0.25 : 1.0));
+    }
+  };
   private offscreenCanvas: HTMLCanvasElement;
   private offscreenCtx: CanvasRenderingContext2D;
 
@@ -787,6 +804,14 @@ export class TimeSeriesStudioModal {
       uisfx.play('popover-close');
     }
     this.options.onClose?.();
+  }
+
+  destroy(): void {
+    this.stopPlayback();
+    window.removeEventListener('keydown', this.onWindowKeyDown);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.el.remove();
   }
 
   private renderShell(): void {
@@ -877,7 +902,7 @@ export class TimeSeriesStudioModal {
 
             <div class="ts-spark-card">
               <div class="ts-spark-head">
-                <span class="ts-spark-title">Central n_e &amp; T_sl</span>
+                <span class="ts-spark-title">Central <i>n</i><sub>e</sub> &amp; <i>T</i><sub>sl</sub></span>
                 <span class="ts-spark-vals" data-spark-vals="1"></span>
               </div>
               <div class="ts-spark-canvas-wrap" data-spark-wrap="1">
@@ -1132,23 +1157,7 @@ export class TimeSeriesStudioModal {
     });
 
     // Spacebar play/pause when modal is open
-    window.addEventListener('keydown', (e) => {
-      if (!this.openState) return;
-      const tag = (document.activeElement?.tagName ?? '').toLowerCase();
-      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
-      if (e.code === 'Space') {
-        e.preventDefault();
-        this.togglePlayback();
-      } else if (e.key === 'ArrowLeft') {
-        e.preventDefault();
-        this.stopPlayback();
-        this.setTFloat(this.tFloat - (this.smoothSubframes ? 0.25 : 1.0));
-      } else if (e.key === 'ArrowRight') {
-        e.preventDefault();
-        this.stopPlayback();
-        this.setTFloat(this.tFloat + (this.smoothSubframes ? 0.25 : 1.0));
-      }
-    });
+    window.addEventListener('keydown', this.onWindowKeyDown);
 
     const stage = this.el.querySelector('.ts-stage');
     if (stage && typeof ResizeObserver !== 'undefined') {
@@ -1332,9 +1341,9 @@ export class TimeSeriesStudioModal {
       <span class="ts-readout-sep"></span>
       <span class="ts-readout-item"><span>log N(OVI)</span><b>${m.log_n_ovi.toFixed(2)}</b></span>
       <span class="ts-readout-sep"></span>
-      <span class="ts-readout-item"><span>T_sl</span><b>${fmtCompact(m.t_sl_kev, 2)} keV</b></span>
+      <span class="ts-readout-item"><span><i>T</i><sub>sl</sub></span><b>${fmtCompact(m.t_sl_kev, 2)} keV</b></span>
       <span class="ts-readout-sep"></span>
-      <span class="ts-readout-item"><span>K_0</span><b>${fmtCompact(m.k0_kev_cm2, 1)}</b></span>
+      <span class="ts-readout-item"><span><i>K</i><sub>0</sub></span><b>${fmtCompact(m.k0_kev_cm2, 1)}</b></span>
       <span class="ts-readout-sep"></span>
       <span class="ts-readout-item"><span>DM</span><b>${fmtCompact(m.frb_dm_pc_cm3, 0)}</b></span>
     `;
@@ -1576,7 +1585,7 @@ export class TimeSeriesStudioModal {
         bColor: cvd ? '#d55e00' : '#fb7185',
         aVals: epochs.map((e) => e.central_ne_cm3),
         bVals: epochs.map((e) => e.t_sl_kev),
-        aFmt: (v) => `${fmtCompact(v, 3)} cm^-3`,
+        aFmt: (v) => `${fmtCompact(v, 3)} cm⁻³`,
         bFmt: (v) => `${fmtCompact(v, 2)} keV`,
       },
       {
@@ -1587,7 +1596,7 @@ export class TimeSeriesStudioModal {
         bColor: cvd ? '#cc79a7' : '#fb923c',
         aVals: epochs.map((e) => e.frb_dm_pc_cm3),
         bVals: epochs.map((e) => e.compton_y),
-        aFmt: (v) => `${fmtCompact(v, 0)} pc/cm^3`,
+        aFmt: (v) => `${fmtCompact(v, 0)} pc cm⁻³`,
         bFmt: (v) => fmtCompact(v, 2),
       },
     ];

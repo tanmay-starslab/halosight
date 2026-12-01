@@ -207,6 +207,12 @@ async function copyToClipboard(text: string): Promise<boolean> {
 export class RemoteComputeModal {
   readonly el: HTMLElement;
   private openState = false;
+  private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === 'Escape' && this.openState) {
+      e.preventDefault();
+      this.close();
+    }
+  };
   private opts: RemoteComputeModalOptions;
 
   private profiles: RemoteClusterProfile[] = [];
@@ -295,6 +301,11 @@ export class RemoteComputeModal {
     this.el.classList.remove('open');
     if (!options.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  destroy(): void {
+    window.removeEventListener('keydown', this.onWindowKeyDown);
+    this.el.remove();
   }
 
   /** Background status sync for TopHeader pill on startup. */
@@ -613,12 +624,7 @@ export class RemoteComputeModal {
       if (e.target === this.el) this.close();
     });
 
-    window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && this.openState) {
-        e.preventDefault();
-        this.close();
-      }
-    });
+    window.addEventListener('keydown', this.onWindowKeyDown);
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
       this.close();

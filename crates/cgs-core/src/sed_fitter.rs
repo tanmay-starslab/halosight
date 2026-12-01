@@ -1,0 +1,2299 @@
+//! Broadband SED Bayesian MCMC Fitter (Prospector / Bagpipes-style).
+//!
+//! Forward model:
+//! - Delayed-$\tau$ star formation history: $\mathrm{SFR}(t) \propto t\,e^{-t/\tau}$
+//! - Composite stellar population across stellar mass $M_*$, age $t_{\mathrm{age}}$,
+//!   e-folding time $\tau$, and metallicity $\log_{10}(Z/Z_\odot)$
+//! - Dust attenuation $A_V$: Calzetti (2000), SMC (Gordon et al. 2003), or Charlot & Fall (2000)
+//! - Optional mid-IR clumpy torus AGN component ($f_{\mathrm{AGN}}$)
+//! - Madau (1995) IGM Lyman-series and Lyman-continuum attenuation
+//! - Broadband photometry across GALEX, SDSS, 2MASS, JWST NIRCam & MIRI, and Spitzer bands
+//!
+//! Inference:
+//! - Affine-Invariant Ensemble MCMC (Goodman & Weare 2010 stretch move)
+//! - Recovers `log_mstar`, `log_sfr`, `a_v`, `age_gyr`, `log_z_zsun` (plus `tau_gyr` and optional `f_agn`)
+//!   with 16/50/84th percentile posteriors, reduced $\chi^2$, best-fit SED + residuals,
+//!   and CSV / ApJ LaTeX `deluxetable*` export.
+
+use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
+
+// Physical constants (CGS)
+const C_LIGHT_CGS: f64 = 2.997_924_58e10; // cm/s
+const H_PLANCK_CGS: f64 = 6.626_070_15e-27; // erg s
+const K_BOLTZ_CGS: f64 = 1.380_649e-16; // erg/K
+const MPC_TO_CM: f64 = 3.085_677_581_491_367e24;
+const L_SUN_CGS: f64 = 3.828e33; // erg/s
+const UJY_TO_CGS: f64 = 1.0e-29; // 1 uJy = 1e-29 erg s^-1 cm^-2 Hz^-1
+
+// Planck18 flat LCDM cosmology
+const H0_KMS_MPC: f64 = 67.4;
+const OMEGA_M: f64 = 0.315;
+const OMEGA_L: f64 = 0.685;
+
+// ============================================================================
+// Filter Catalog (GALEX, SDSS, 2MASS, JWST NIRCam & MIRI, Spitzer)
+// ============================================================================
+
+/// Broadband photometric filter definition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BroadbandFilter {
+    pub id: String,
+    pub survey: String,
+    pub lambda_eff_um: f64,
+    pub width_um: f64,
+}
+
+/// Returns the built-in catalog of 27 broadband filters across
+/// GALEX, SDSS, 2MASS, JWST NIRCam & MIRI, and Spitzer.
+#[allow(clippy::approx_constant)]
+pub fn builtin_broadband_filters() -> Vec<BroadbandFilter> {
+    let raw: &[(&str, &str, f64, f64)] = &[
+        // GALEX
+        ("GALEX_FUV", "GALEX", 0.1528, 0.0269),
+        ("GALEX_NUV", "GALEX", 0.2271, 0.0616),
+        // SDSS
+        ("SDSS_u", "SDSS", 0.3551, 0.0558),
+        ("SDSS_g", "SDSS", 0.4686, 0.1158),
+        ("SDSS_r", "SDSS", 0.6166, 0.1111),
+        ("SDSS_i", "SDSS", 0.7480, 0.1045),
+        ("SDSS_z", "SDSS", 0.8932, 0.1124),
+        // 2MASS
+        ("2MASS_J", "2MASS", 1.235, 0.162),
+        ("2MASS_H", "2MASS", 1.662, 0.251),
+        ("2MASS_Ks", "2MASS", 2.159, 0.262),
+        // JWST NIRCam
+        ("NIRCam_F090W", "JWST NIRCam", 0.902, 0.194),
+        ("NIRCam_F115W", "JWST NIRCam", 1.154, 0.225),
+        ("NIRCam_F150W", "JWST NIRCam", 1.501, 0.318),
+        ("NIRCam_F200W", "JWST NIRCam", 1.989, 0.457),
+        ("NIRCam_F277W", "JWST NIRCam", 2.762, 0.683),
+        ("NIRCam_F356W", "JWST NIRCam", 3.568, 0.781),
+        ("NIRCam_F444W", "JWST NIRCam", 4.421, 1.029),
+        // JWST MIRI
+        ("MIRI_F560W", "JWST MIRI", 5.60, 1.20),
+        ("MIRI_F770W", "JWST MIRI", 7.70, 2.20),
+        ("MIRI_F1000W", "JWST MIRI", 10.00, 2.00),
+        ("MIRI_F1500W", "JWST MIRI", 15.00, 3.00),
+        ("MIRI_F2100W", "JWST MIRI", 21.00, 5.00),
+        // Spitzer IRAC & MIPS
+        ("Spitzer_IRAC1", "Spitzer", 3.550, 0.750),
+        ("Spitzer_IRAC2", "Spitzer", 4.493, 1.015),
+        ("Spitzer_IRAC3", "Spitzer", 5.731, 1.425),
+        ("Spitzer_IRAC4", "Spitzer", 7.872, 2.905),
+        ("Spitzer_MIPS24", "Spitzer", 23.68, 4.70),
+    ];
+
+    raw.iter()
+        .map(|&(id, survey, lam, w)| BroadbandFilter {
+            id: id.to_string(),
+            survey: survey.to_string(),
+            lambda_eff_um: lam,
+            width_um: w,
+        })
+        .collect()
+}
+
+/// Look up a built-in filter by ID (case-insensitive, supports short aliases).
+pub fn find_broadband_filter(id: &str) -> Option<BroadbandFilter> {
+    let norm = id.trim().to_ascii_lowercase();
+    builtin_broadband_filters().into_iter().find(|f| {
+        f.id.to_ascii_lowercase() == norm
+            || f.id
+                .split('_')
+                .nth(1)
+                .map(|s| s.to_ascii_lowercase() == norm)
+                .unwrap_or(false)
+    })
+}
+
+// ============================================================================
+// Public Request / Response Types
+// ============================================================================
+
+/// Dust attenuation law choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DustLaw {
+    #[default]
+    Calzetti2000,
+    Smc,
+    CharlotFall2000,
+}
+
+impl DustLaw {
+    pub fn label(self) -> &'static str {
+        match self {
+            DustLaw::Calzetti2000 => "Calzetti (2000)",
+            DustLaw::Smc => "SMC (Gordon+03)",
+            DustLaw::CharlotFall2000 => "Charlot & Fall (2000)",
+        }
+    }
+}
+
+/// Single observed photometric flux measurement.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhotometryBandInput {
+    /// Filter identifier (e.g. `"SDSS_g"`, `"NIRCam_F200W"`, `"GALEX_FUV"`).
+    pub band: String,
+    /// Observed flux density in microJanskys ($\mu\mathrm{Jy}$).
+    pub flux_ujy: f64,
+    /// $1\sigma$ flux uncertainty in microJanskys ($\mu\mathrm{Jy}$).
+    pub flux_err_ujy: f64,
+    /// Optional custom effective wavelength in $\mu\mathrm{m}$ (overrides catalog if provided).
+    #[serde(default)]
+    pub lambda_eff_um: Option<f64>,
+    /// Optional custom bandwidth in $\mu\mathrm{m}$.
+    #[serde(default)]
+    pub width_um: Option<f64>,
+}
+
+/// Parameter vector for the broadband SED forward model.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct SedModelParams {
+    /// $\log_{10}(M_* / M_\odot)$
+    pub log_mstar: f64,
+    /// Stellar population age $t_{\mathrm{age}}$ in Gyr
+    pub age_gyr: f64,
+    /// Delayed-$\tau$ e-folding timescale $\tau$ in Gyr
+    pub tau_gyr: f64,
+    /// Metallicity $\log_{10}(Z / Z_\odot)$
+    pub log_z_zsun: f64,
+    /// V-band dust attenuation $A_V$ in magnitudes
+    pub a_v: f64,
+    /// Optional mid-IR torus AGN luminosity fraction $f_{\mathrm{AGN}} \in [0, 0.9]$
+    #[serde(default)]
+    pub f_agn: f64,
+}
+
+/// Prior bounds for SED MCMC inference.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SedPriorBounds {
+    #[serde(default = "default_log_mstar_bounds")]
+    pub log_mstar: [f64; 2],
+    #[serde(default = "default_age_gyr_bounds")]
+    pub age_gyr: [f64; 2],
+    #[serde(default = "default_tau_gyr_bounds")]
+    pub tau_gyr: [f64; 2],
+    #[serde(default = "default_log_z_bounds")]
+    pub log_z_zsun: [f64; 2],
+    #[serde(default = "default_av_bounds")]
+    pub a_v: [f64; 2],
+    #[serde(default = "default_f_agn_bounds")]
+    pub f_agn: [f64; 2],
+}
+
+fn default_log_mstar_bounds() -> [f64; 2] {
+    [7.0, 12.5]
+}
+fn default_age_gyr_bounds() -> [f64; 2] {
+    [0.05, 13.0]
+}
+fn default_tau_gyr_bounds() -> [f64; 2] {
+    [0.05, 10.0]
+}
+fn default_log_z_bounds() -> [f64; 2] {
+    [-1.5, 0.4]
+}
+fn default_av_bounds() -> [f64; 2] {
+    [0.0, 4.0]
+}
+fn default_f_agn_bounds() -> [f64; 2] {
+    [0.0, 0.85]
+}
+
+impl Default for SedPriorBounds {
+    fn default() -> Self {
+        Self {
+            log_mstar: default_log_mstar_bounds(),
+            age_gyr: default_age_gyr_bounds(),
+            tau_gyr: default_tau_gyr_bounds(),
+            log_z_zsun: default_log_z_bounds(),
+            a_v: default_av_bounds(),
+            f_agn: default_f_agn_bounds(),
+        }
+    }
+}
+
+/// Request payload for `POST /api/sed-fitter/run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SedFitterRequest {
+    /// Optional preset ID to populate photometry when `photometry` is empty.
+    #[serde(default)]
+    pub preset_id: Option<String>,
+    /// Target spectroscopic or fixed redshift $z \ge 0.001$.
+    /// When omitted (`None`), defaults to the selected preset's redshift if `preset_id` is given,
+    /// otherwise `0.5`.
+    #[serde(default)]
+    pub redshift: Option<f64>,
+    /// Dust attenuation law (`calzetti2000`, `smc`, `charlot_fall2000`).
+    #[serde(default)]
+    pub dust_law: DustLaw,
+    /// Whether to include the mid-IR torus AGN component ($f_{\mathrm{AGN}}$) as a free parameter.
+    #[serde(default)]
+    pub include_agn: bool,
+    /// Whether to apply Madau (1995) IGM Lyman-forest attenuation.
+    #[serde(default = "default_true")]
+    pub apply_igm: bool,
+    /// Observed broadband photometry bands.
+    #[serde(default)]
+    pub photometry: Vec<PhotometryBandInput>,
+    /// Prior bounds for MCMC parameters.
+    #[serde(default)]
+    pub priors: SedPriorBounds,
+    /// Number of affine-invariant ensemble walkers (even, clamped to 16..=64).
+    #[serde(default = "default_n_walkers")]
+    pub n_walkers: usize,
+    /// Total MCMC steps per walker (clamped to 120..=2000).
+    #[serde(default = "default_n_steps")]
+    pub n_steps: usize,
+    /// Fraction of steps discarded as burn-in (clamped to 0.15..=0.6).
+    #[serde(default = "default_burn_frac")]
+    pub burn_fraction: f64,
+    /// Deterministic RNG seed.
+    #[serde(default = "default_seed")]
+    pub seed: u64,
+}
+
+fn default_redshift() -> f64 {
+    0.5
+}
+fn default_true() -> bool {
+    true
+}
+fn default_n_walkers() -> usize {
+    32
+}
+fn default_n_steps() -> usize {
+    450
+}
+fn default_burn_frac() -> f64 {
+    0.35
+}
+fn default_seed() -> u64 {
+    42_2025
+}
+
+impl Default for SedFitterRequest {
+    fn default() -> Self {
+        Self {
+            preset_id: Some("star_forming_spiral".to_string()),
+            redshift: None,
+            dust_law: DustLaw::Calzetti2000,
+            include_agn: false,
+            apply_igm: true,
+            photometry: Vec::new(),
+            priors: SedPriorBounds::default(),
+            n_walkers: default_n_walkers(),
+            n_steps: default_n_steps(),
+            burn_fraction: default_burn_frac(),
+            seed: default_seed(),
+        }
+    }
+}
+
+/// Summary statistics for a single recovered parameter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SedPosteriorSummary {
+    pub name: String,
+    pub label: String,
+    pub unit: String,
+    pub p16: f64,
+    pub p50: f64,
+    pub p84: f64,
+    pub mean: f64,
+    pub std: f64,
+    pub map_value: f64,
+    pub r_hat: f64,
+}
+
+/// Observed vs best-fit model photometry for a single band.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SedBandResidual {
+    pub band: String,
+    pub survey: String,
+    pub lambda_eff_um: f64,
+    pub width_um: f64,
+    pub flux_obs_ujy: f64,
+    pub flux_err_ujy: f64,
+    pub flux_model_ujy: f64,
+    pub ab_mag_obs: f64,
+    pub ab_mag_model: f64,
+    pub residual_sigma: f64,
+}
+
+/// Single wavelength point on the best-fit SED curve.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SedCurvePoint {
+    pub lambda_obs_um: f64,
+    pub lambda_rest_um: f64,
+    pub flux_total_ujy: f64,
+    pub flux_stellar_ujy: f64,
+    pub flux_dust_ujy: f64,
+    pub flux_agn_ujy: f64,
+    pub flux_p16_ujy: f64,
+    pub flux_p84_ujy: f64,
+    pub igm_transmission: f64,
+}
+
+/// Thinned posterior sample for corner plots and diagnostics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SedPosteriorSample {
+    pub log_mstar: f64,
+    pub log_sfr: f64,
+    pub a_v: f64,
+    pub age_gyr: f64,
+    pub log_z_zsun: f64,
+    pub tau_gyr: f64,
+    pub f_agn: f64,
+}
+
+/// Built-in galaxy preset specification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SedPresetSpec {
+    pub id: String,
+    pub name: String,
+    pub redshift: f64,
+    pub dust_law: DustLaw,
+    pub include_agn: bool,
+    pub true_params: SedModelParams,
+    pub snr: f64,
+    pub photometry: Vec<PhotometryBandInput>,
+}
+
+/// Full output of the Broadband SED Bayesian MCMC Fitter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SedFitterResult {
+    pub redshift: f64,
+    pub cosmic_age_gyr: f64,
+    pub luminosity_distance_mpc: f64,
+    pub dust_law: DustLaw,
+    pub include_agn: bool,
+    pub apply_igm: bool,
+    pub n_walkers: usize,
+    pub n_steps: usize,
+    pub burn_steps: usize,
+    pub n_posterior_draws: usize,
+    pub acceptance_fraction: f64,
+    pub chi2_best: f64,
+    pub dof: usize,
+    pub reduced_chi2: f64,
+    pub log_likelihood_best: f64,
+    pub best_fit: SedModelParams,
+    pub best_fit_log_sfr: f64,
+    pub best_fit_mass_weighted_age_gyr: f64,
+    pub posteriors: Vec<SedPosteriorSummary>,
+    pub band_residuals: Vec<SedBandResidual>,
+    pub sed_curve: Vec<SedCurvePoint>,
+    pub samples: Vec<SedPosteriorSample>,
+    pub csv_export: String,
+    pub latex_export: String,
+}
+
+// ============================================================================
+// Cosmology Helpers
+// ============================================================================
+
+/// Dimensionless Hubble parameter $E(z) = \sqrt{\Omega_m(1+z)^3 + \Omega_\Lambda}$.
+pub fn cosmo_e_z(z: f64) -> f64 {
+    let zp1 = 1.0 + z.max(0.0);
+    (OMEGA_M * zp1 * zp1 * zp1 + OMEGA_L).sqrt()
+}
+
+/// Luminosity distance $d_L(z)$ in Mpc (Planck18 flat $\Lambda$CDM).
+pub fn luminosity_distance_mpc(z: f64) -> f64 {
+    let z = z.max(1.0e-5);
+    let n = 64usize;
+    let dz = z / (n as f64);
+    let mut sum = 0.0;
+    for i in 0..=n {
+        let zi = (i as f64) * dz;
+        let w = if i == 0 || i == n {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        sum += w / cosmo_e_z(zi);
+    }
+    let dc_mpc = (299_792.458 / H0_KMS_MPC) * (dz / 3.0) * sum;
+    dc_mpc * (1.0 + z)
+}
+
+/// Age of the Universe $t_{\mathrm{univ}}(z)$ in Gyr (Planck18 flat $\Lambda$CDM).
+pub fn cosmic_age_gyr(z: f64) -> f64 {
+    // Analytical flat LCDM cosmic time:
+    // t(z) = (2 / (3 H0 sqrt(Omega_L))) * asinh(sqrt(Omega_L / Omega_m) * (1+z)^(-3/2))
+    let h0_gyr_inv = H0_KMS_MPC / 977.792_221_673; // Gyr^-1
+    let zp1 = 1.0 + z.max(0.0);
+    let x = (OMEGA_L / OMEGA_M).sqrt() * zp1.powf(-1.5);
+    (2.0 / (3.0 * h0_gyr_inv * OMEGA_L.sqrt())) * x.asinh()
+}
+
+/// Convert flux density in $\mu\mathrm{Jy}$ to AB magnitude.
+pub fn ujy_to_ab_mag(flux_ujy: f64) -> f64 {
+    if flux_ujy <= 1.0e-12 {
+        35.0
+    } else {
+        23.9 - 2.5 * flux_ujy.log10()
+    }
+}
+
+// ============================================================================
+// Dust Attenuation Laws & Madau (1995) IGM Transmission
+// ============================================================================
+
+/// Ratio $A(\lambda) / A_V$ for a given rest-frame wavelength $\lambda_{\mathrm{rest}}$ in $\mu\mathrm{m}$.
+pub fn dust_attenuation_ratio(lambda_rest_um: f64, law: DustLaw, is_young_birth_cloud: bool) -> f64 {
+    let lam = lambda_rest_um.clamp(0.05, 50.0);
+    match law {
+        DustLaw::Calzetti2000 => {
+            // Calzetti et al. (2000), R_V = 4.05
+            const RV: f64 = 4.05;
+            let k_lam = if lam < 0.12 {
+                // Smooth UV extrapolation below 0.12 um
+                let k_012 = 2.659 * (-2.156 + 1.509 / 0.12 - 0.198 / (0.12 * 0.12) + 0.011 / (0.12_f64.powi(3))) + RV;
+                k_012 * (0.12 / lam).powf(0.85)
+            } else if lam <= 0.63 {
+                2.659 * (-2.156 + 1.509 / lam - 0.198 / (lam * lam) + 0.011 / (lam * lam * lam)) + RV
+            } else if lam <= 2.20 {
+                2.659 * (-1.857 + 1.040 / lam) + RV
+            } else {
+                // Smooth power-law tail into mid-IR
+                let k_22 = 2.659 * (-1.857 + 1.040 / 2.20) + RV;
+                k_22.max(0.05) * (2.20 / lam).powf(1.6)
+            };
+            (k_lam / RV).max(0.0)
+        }
+        DustLaw::Smc => {
+            // Gordon et al. (2003) SMC Bar average (steep UV, no 2175 A bump)
+            if lam <= 2.20 {
+                (0.55 / lam).powf(1.22)
+            } else {
+                (0.55 / 2.20_f64).powf(1.22) * (2.20 / lam).powf(1.7)
+            }
+        }
+        DustLaw::CharlotFall2000 => {
+            // Charlot & Fall (2000) two-component power-law:
+            // diffuse ISM (t > 10 Myr) has index -0.7; birth clouds (t <= 10 Myr) have 2.5x optical depth
+            let base = (0.55 / lam).powf(0.7);
+            if is_young_birth_cloud {
+                2.5 * base
+            } else {
+                base
+            }
+        }
+    }
+}
+
+/// Madau (1995) IGM Lyman-series and Lyman-continuum transmission $T_{\mathrm{IGM}} \in [0, 1]$.
+pub fn madau1995_igm_transmission(lambda_obs_um: f64, z: f64) -> f64 {
+    if z <= 1.0e-4 {
+        return 1.0;
+    }
+    let lam_obs_a = lambda_obs_um * 1.0e4;
+    let zp1 = 1.0 + z;
+    let lam_rest_a = lam_obs_a / zp1;
+    if lam_rest_a >= 1215.67 {
+        return 1.0;
+    }
+
+    // Lyman series line blanketing (Ly-alpha through Ly-delta, Madau 1995 Table 1)
+    const LY_LINES: [(f64, f64); 4] = [
+        (1215.67, 0.0036),
+        (1025.72, 0.0017),
+        (972.54, 0.0012),
+        (949.74, 0.00093),
+    ];
+
+    let mut tau = 0.0;
+    for &(lam_j, a_j) in &LY_LINES {
+        if lam_obs_a < lam_j * zp1 && lam_obs_a > lam_j {
+            tau += a_j * (lam_obs_a / lam_j).powf(3.46);
+        }
+    }
+
+    // Photoelectric Lyman-continuum absorption (lambda_rest < 911.75 A, Madau 1995 Eq. 16)
+    const LAM_L: f64 = 911.75;
+    if lam_obs_a < LAM_L * zp1 {
+        let x_c = (lam_obs_a / LAM_L).max(1.0);
+        let x_em = zp1;
+        let tau_cont = 0.25 * x_c.powi(3) * (x_em.powf(0.46) - x_c.powf(0.46))
+            + 9.4 * x_c.powf(1.5) * (x_em.powf(0.18) - x_c.powf(0.18))
+            - 0.7 * x_c.powi(3) * (x_c.powf(-1.32) - x_em.powf(-1.32))
+            - 0.023 * (x_em.powf(1.68) - x_c.powf(1.68));
+        tau += tau_cont.max(0.0);
+    }
+
+    (-tau.clamp(0.0, 50.0)).exp()
+}
+
+// ============================================================================
+// Delayed-Tau SFH & Composite Stellar Population Forward Model
+// ============================================================================
+
+/// Chabrier (2003) IMF surviving stellar mass fraction for age `age_gyr`.
+pub fn surviving_mass_fraction(age_gyr: f64) -> f64 {
+    let f = 1.0 - 0.055 * (1.0 + age_gyr.max(1.0e-4) / 0.0014).ln();
+    f.clamp(0.56, 1.0)
+}
+
+/// Instantaneous SFR ($M_\odot\,\mathrm{yr}^{-1}$) and mass-weighted age (Gyr)
+/// for a delayed-$\tau$ SFH normalized to surviving stellar mass $M_* = 10^{\log M_*}$.
+pub fn delayed_tau_sfr_and_mw_age(log_mstar: f64, age_gyr: f64, tau_gyr: f64) -> (f64, f64) {
+    let m_star = 10.0_f64.powf(log_mstar);
+    let age = age_gyr.max(1.0e-3);
+    let tau = tau_gyr.max(1.0e-3);
+    let x = age / tau;
+    let ex = (-x).exp();
+
+    // Integral I_1 = int_0^age t e^(-t/tau) dt = tau^2 [1 - (1 + x) e^(-x)]
+    let denom = if x < 1.0e-3 {
+        0.5 * x * x - x * x * x / 3.0
+    } else {
+        1.0 - (1.0 + x) * ex
+    };
+    let i1 = tau * tau * denom.max(1.0e-12);
+
+    // Surviving fraction
+    let f_surv = surviving_mass_fraction(age);
+    let m_formed = m_star / f_surv;
+    let norm_a = m_formed / i1; // M_sun / Gyr^2
+    let sfr_msun_yr = (norm_a * age * ex) / 1.0e9;
+
+    // Mean formation time <t_form> = (int_0^age t^2 e^(-t/tau) dt) / I_1
+    // int_0^age t^2 e^(-t/tau) dt = tau^3 [2 - (2 + 2x + x^2) e^(-x)]
+    let num2 = if x < 1.0e-3 {
+        x * x * x / 3.0 - 0.25 * x.powi(4)
+    } else {
+        2.0 - (2.0 + 2.0 * x + x * x) * ex
+    };
+    let mean_t_form = tau * (num2 / denom.max(1.0e-12));
+    let mw_age = (age - mean_t_form).clamp(0.0, age);
+
+    (sfr_msun_yr.max(1.0e-6), mw_age)
+}
+
+/// Normalized Planck function $B_\nu(\lambda, T)$ scaled so $\int B_\nu d\nu = 1$
+/// (returns $\pi B_\nu / (\sigma T^4)$ in $\mathrm{Hz}^{-1}$).
+#[inline]
+fn normalized_planck_nu(lambda_um: f64, temp_k: f64) -> f64 {
+    let lam_cm = lambda_um * 1.0e-4;
+    let nu = C_LIGHT_CGS / lam_cm;
+    let x = (H_PLANCK_CGS * nu) / (K_BOLTZ_CGS * temp_k.max(10.0));
+    if x > 700.0 {
+        return 0.0;
+    }
+    let exp_m1 = if x < 1.0e-5 {
+        x * (1.0 + 0.5 * x)
+    } else {
+        x.exp() - 1.0
+    };
+    // Normalization: int_0^inf x^3 / (e^x - 1) dx = pi^4 / 15
+    // So f(nu) dnu = (15 / pi^4) * (h / (k T)) * x^3 / (e^x - 1) dnu
+    let h_over_kt = H_PLANCK_CGS / (K_BOLTZ_CGS * temp_k.max(10.0));
+    (15.0 / PI.powi(4)) * h_over_kt * (x * x * x) / exp_m1
+}
+
+/// Single Simple Stellar Population (SSP) rest-frame specific luminosity
+/// $L_{\nu,\mathrm{SSP}}(\lambda_{\mathrm{rest}})$ in $\mathrm{erg\,s^{-1}\,Hz^{-1}\,M_\odot^{-1}}$.
+///
+/// Calibrated to BC03 / FSPS Chabrier-IMF broadband colors from FUV to MIR:
+/// - Age- and metallicity-dependent turnoff/MS + RGB temperatures
+/// - Balmer / 4000 A break ($D_n 4000$)
+/// - 1.6 um $\mathrm{H}^-$ opacity bump
+/// - Lyman continuum break at 912 A
+/// - Metallicity UV line blanketing
+fn ssp_luminosity_nu_per_msun(lambda_rest_um: f64, t_ssp_gyr: f64, log_z_zsun: f64) -> f64 {
+    let t = t_ssp_gyr.max(0.002);
+    let z_shift = log_z_zsun.clamp(-2.0, 0.6);
+
+    // Bolometric luminosity per M_sun (in L_sun / M_sun), calibrated to Chabrier IMF SSP:
+    // ~150 L_sun/M_sun at 3 Myr, ~15 at 50 Myr, ~1.2 at 1 Gyr, ~0.25 at 10 Gyr.
+    let l_bol_per_msun = 1.15 * t.powf(-0.82) * 10.0_f64.powf(-0.14 * z_shift);
+
+    // Main-sequence turnoff effective temperature (K)
+    let log_t = t.log10();
+    let t_ms = (6_600.0 * 10.0_f64.powf(-0.26 * log_t) * 10.0_f64.powf(-0.075 * z_shift))
+        .clamp(3_900.0, 34_000.0);
+
+    // Red Giant Branch / cool stars effective temperature (K)
+    let t_rgb = (3_550.0 * 10.0_f64.powf(-0.045 * z_shift) * (1.0 - 0.04 * log_t.clamp(-2.0, 1.1)))
+        .clamp(2_850.0, 4_100.0);
+
+    // Fraction of bolometric luminosity in cool RGB/AGB component (rises with age)
+    let f_rgb = (0.12 + 0.56 / (1.0 + (-2.4 * (log_t + 0.85)).exp())).clamp(0.08, 0.72);
+    let f_ms = 1.0 - f_rgb;
+
+    let mut shape = f_ms * normalized_planck_nu(lambda_rest_um, t_ms)
+        + f_rgb * normalized_planck_nu(lambda_rest_um, t_rgb);
+
+    // Balmer / 4000 A break (smooth step across 0.365 - 0.405 um)
+    let break_amp = (0.15 + 0.52 * (1.0 / (1.0 + (-2.2 * (log_t + 0.55)).exp()))
+        + 0.14 * (z_shift + 0.5).clamp(-0.8, 1.0))
+    .clamp(0.05, 0.82);
+    let step_4000 = 1.0 / (1.0 + ((lambda_rest_um - 0.388) / 0.018).exp());
+    shape *= 1.0 - break_amp * step_4000;
+
+    // Metallicity UV line blanketing for lambda < 0.45 um
+    if lambda_rest_um < 0.45 {
+        let uv_weight = ((0.45 - lambda_rest_um) / 0.30).clamp(0.0, 1.0);
+        shape *= 10.0_f64.powf(-0.22 * z_shift * uv_weight);
+    }
+
+    // 1.6 um H-minus opacity bump (prominent in populations older than ~100 Myr)
+    let h_bump_age = 1.0 / (1.0 + (-3.0 * (log_t + 1.0)).exp());
+    let h_bump = 1.0 + 0.22 * h_bump_age * (-0.5 * ((lambda_rest_um - 1.62) / 0.28).powi(2)).exp();
+    shape *= h_bump;
+
+    // Lyman limit break at 912 A (0.0912 um)
+    if lambda_rest_um < 0.0912 {
+        shape *= 0.01;
+    }
+
+    l_bol_per_msun * L_SUN_CGS * shape
+}
+
+/// Dust re-emission template (modified blackbody + PAH bands at 6.2, 7.7, 8.6, 11.3 um)
+/// normalized to unit frequency integral ($\mathrm{Hz}^{-1}$).
+fn dust_reemission_nu(lambda_rest_um: f64, t_dust_k: f64) -> f64 {
+    if lambda_rest_um < 2.5 {
+        return 0.0;
+    }
+    // Warm + cold dust modified blackbody mixture
+    let cold = 0.82 * normalized_planck_nu(lambda_rest_um, t_dust_k);
+    let warm = 0.18 * normalized_planck_nu(lambda_rest_um, (t_dust_k * 2.8).min(180.0));
+    // PAH emission features in MIR (6.2, 7.7, 8.6, 11.3 um)
+    let pah_peaks = [(6.2, 0.25, 0.20), (7.7, 0.45, 0.42), (8.6, 0.25, 0.16), (11.3, 0.35, 0.22)];
+    let mut pah = 0.0;
+    for &(lam0, sig, amp) in &pah_peaks {
+        let g = (-0.5 * ((lambda_rest_um - lam0) / sig).powi(2)).exp();
+        pah += amp * g;
+    }
+    // Scale PAH contribution so it integrates to ~12% of warm dust
+    let pah_nu = pah * 2.5e-14;
+    cold + warm + pah_nu
+}
+
+/// Clumpy mid-IR AGN torus template (Nenkova et al. 2008 / Fritz et al. 2006 style),
+/// normalized to unit frequency integral ($\mathrm{Hz}^{-1}$).
+fn agn_torus_nu(lambda_rest_um: f64) -> f64 {
+    // Multi-temperature graphite/silicate torus (T = 1100 K, 520 K, 230 K)
+    let hot = 0.28 * normalized_planck_nu(lambda_rest_um, 1_100.0);
+    let mid = 0.48 * normalized_planck_nu(lambda_rest_um, 520.0);
+    let cool = 0.24 * normalized_planck_nu(lambda_rest_um, 230.0);
+    // Mild 9.7 um silicate absorption trough
+    let sil_abs = 1.0 - 0.28 * (-0.5 * ((lambda_rest_um - 9.7) / 1.1).powi(2)).exp();
+    (hot + mid + cool) * sil_abs
+}
+
+/// Precomputed quadrature weights for a delayed-$\tau$ SFH at given `(age_gyr, tau_gyr)`.
+struct SfhQuadrature {
+    /// Lookback SSP ages $t_{\rm ssp}$ in Gyr
+    ssp_ages: [f64; 10],
+    /// Formed stellar mass weights (in $M_\odot$) per bin
+    mass_weights: [f64; 10],
+    /// Total bolometric stellar luminosity (erg/s) for dust energy balance
+    total_bol_lum_cgs: f64,
+}
+
+fn build_sfh_quadrature(log_mstar: f64, age_gyr: f64, tau_gyr: f64, log_z_zsun: f64) -> SfhQuadrature {
+    // 10-point Gauss-Legendre nodes/weights on [0, 1], mapped with power-law spacing
+    // u -> s = u^2 so young populations (small t_ssp) are finely resolved!
+    const GL_X: [f64; 10] = [
+        0.013_046_735_741_414_14,
+        0.067_468_316_655_507_75,
+        0.160_295_215_850_487_8,
+        0.283_302_302_935_376_4,
+        0.425_562_830_509_184_4,
+        0.574_437_169_490_815_6,
+        0.716_697_697_064_623_6,
+        0.839_704_784_149_512_2,
+        0.932_531_683_344_492_3,
+        0.986_953_264_258_585_9,
+    ];
+    const GL_W: [f64; 10] = [
+        0.033_335_672_154_344_07,
+        0.074_725_674_575_290_3,
+        0.109_543_181_257_991_02,
+        0.134_633_359_654_998_18,
+        0.147_762_112_357_376_44,
+        0.147_762_112_357_376_44,
+        0.134_633_359_654_998_18,
+        0.109_543_181_257_991_02,
+        0.074_725_674_575_290_3,
+        0.033_335_672_154_344_07,
+    ];
+
+    let age = age_gyr.max(0.01);
+    let tau = tau_gyr.max(0.01);
+    let m_star = 10.0_f64.powf(log_mstar);
+    let m_formed = m_star / surviving_mass_fraction(age);
+
+    let mut ssp_ages = [0.0_f64; 10];
+    let mut raw_w = [0.0_f64; 10];
+    let mut w_sum = 0.0;
+
+    for i in 0..10 {
+        let u = GL_X[i];
+        let s = u * u; // t_ssp / age
+        let ds_du = 2.0 * u;
+        let t_ssp = (s * age).max(0.002);
+        let t_form = (age - t_ssp).max(0.0);
+        let sfr_unnorm = t_form * (-t_form / tau).exp();
+        let w = sfr_unnorm * ds_du * GL_W[i];
+        ssp_ages[i] = t_ssp;
+        raw_w[i] = w;
+        w_sum += w;
+    }
+
+    let scale = if w_sum > 1.0e-30 {
+        m_formed / w_sum
+    } else {
+        m_formed / 10.0
+    };
+    let mut mass_weights = [0.0_f64; 10];
+    let mut total_bol_lum_cgs = 0.0;
+    let z_factor = 10.0_f64.powf(-0.14 * log_z_zsun.clamp(-2.0, 0.6));
+
+    for i in 0..10 {
+        mass_weights[i] = if w_sum > 1.0e-30 {
+            raw_w[i] * scale
+        } else {
+            scale
+        };
+        total_bol_lum_cgs +=
+            mass_weights[i] * 1.15 * ssp_ages[i].powf(-0.82) * z_factor * L_SUN_CGS;
+    }
+
+    SfhQuadrature {
+        ssp_ages,
+        mass_weights,
+        total_bol_lum_cgs,
+    }
+}
+
+/// Evaluate rest-frame SED components (stellar attenuated, dust IR, AGN torus)
+/// at observed wavelength `lambda_obs_um`, returning fluxes in $\mu\mathrm{Jy}$.
+pub fn evaluate_sed_flux_components_ujy(
+    lambda_obs_um: f64,
+    redshift: f64,
+    params: &SedModelParams,
+    dust_law: DustLaw,
+    apply_igm: bool,
+    dl_cm: f64,
+) -> (f64, f64, f64, f64) {
+    let quad = build_sfh_quadrature(params.log_mstar, params.age_gyr, params.tau_gyr, params.log_z_zsun);
+    evaluate_sed_flux_components_with_quad(
+        lambda_obs_um,
+        redshift,
+        params,
+        dust_law,
+        apply_igm,
+        dl_cm,
+        &quad,
+    )
+}
+
+fn evaluate_sed_flux_components_with_quad(
+    lambda_obs_um: f64,
+    redshift: f64,
+    params: &SedModelParams,
+    dust_law: DustLaw,
+    apply_igm: bool,
+    dl_cm: f64,
+    quad: &SfhQuadrature,
+) -> (f64, f64, f64, f64) {
+    let zp1 = 1.0 + redshift.max(0.0);
+    let lam_rest = lambda_obs_um / zp1;
+
+    // 1. Attenuated stellar continuum
+    let a_ratio_old = dust_attenuation_ratio(lam_rest, dust_law, false);
+    let a_ratio_young = dust_attenuation_ratio(lam_rest, dust_law, true);
+    let atten_old = 10.0_f64.powf(-0.4 * params.a_v.max(0.0) * a_ratio_old);
+    let atten_young = 10.0_f64.powf(-0.4 * params.a_v.max(0.0) * a_ratio_young);
+
+    let mut l_nu_stellar = 0.0;
+    for i in 0..10 {
+        let t_ssp = quad.ssp_ages[i];
+        let atten = if t_ssp <= 0.01 { atten_young } else { atten_old };
+        l_nu_stellar +=
+            quad.mass_weights[i] * ssp_luminosity_nu_per_msun(lam_rest, t_ssp, params.log_z_zsun) * atten;
+    }
+
+    // 2. Energy-balanced dust re-emission (approximate absorbed fraction from A_V)
+    let f_abs = (1.0 - (-0.75 * params.a_v.max(0.0)).exp()).clamp(0.0, 0.96);
+    let l_dust_bol = quad.total_bol_lum_cgs * f_abs;
+    let t_dust_k = (26.0 + 4.0 * redshift.min(5.0)).clamp(24.0, 50.0);
+    let l_nu_dust = l_dust_bol * dust_reemission_nu(lam_rest, t_dust_k);
+
+    // 3. Optional clumpy torus AGN component
+    let f_agn = params.f_agn.clamp(0.0, 0.9);
+    let l_nu_agn = if f_agn > 1.0e-6 {
+        let l_agn_bol = (f_agn / (1.0 - f_agn).max(0.1)) * quad.total_bol_lum_cgs * 0.35;
+        l_agn_bol * agn_torus_nu(lam_rest)
+    } else {
+        0.0
+    };
+
+    // 4. Madau (1995) IGM transmission
+    let igm_t = if apply_igm {
+        madau1995_igm_transmission(lambda_obs_um, redshift)
+    } else {
+        1.0
+    };
+
+    let geom = (zp1 * igm_t) / (4.0 * PI * dl_cm * dl_cm * UJY_TO_CGS);
+    (
+        l_nu_stellar * geom,
+        l_nu_dust * geom,
+        l_nu_agn * geom,
+        igm_t,
+    )
+}
+
+/// Predict broadband flux in $\mu\mathrm{Jy}$ for a filter using 3-point passband quadrature.
+#[allow(clippy::too_many_arguments)]
+fn predict_band_flux_ujy(
+    lambda_eff_um: f64,
+    width_um: f64,
+    redshift: f64,
+    params: &SedModelParams,
+    dust_law: DustLaw,
+    apply_igm: bool,
+    dl_cm: f64,
+    quad: &SfhQuadrature,
+) -> f64 {
+    let hw = (0.32 * width_um).min(0.45 * lambda_eff_um);
+    let nodes = [
+        (lambda_eff_um - hw, 0.25),
+        (lambda_eff_um, 0.50),
+        (lambda_eff_um + hw, 0.25),
+    ];
+    let mut flux = 0.0;
+    for &(lam, w) in &nodes {
+        let (fs, fd, fa, _) = evaluate_sed_flux_components_with_quad(
+            lam.max(0.05),
+            redshift,
+            params,
+            dust_law,
+            apply_igm,
+            dl_cm,
+            quad,
+        );
+        flux += w * (fs + fd + fa);
+    }
+    flux
+}
+
+/// Synthesize mock broadband photometry for a given set of filters and true parameters.
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_mock_photometry(
+    band_ids: &[&str],
+    redshift: f64,
+    true_params: &SedModelParams,
+    dust_law: DustLaw,
+    apply_igm: bool,
+    snr: f64,
+    add_noise: bool,
+    seed: u64,
+) -> Vec<PhotometryBandInput> {
+    let dl_cm = luminosity_distance_mpc(redshift) * MPC_TO_CM;
+    let quad = build_sfh_quadrature(
+        true_params.log_mstar,
+        true_params.age_gyr,
+        true_params.tau_gyr,
+        true_params.log_z_zsun,
+    );
+    let mut rng = SplitMix64::new(seed);
+    let snr = snr.max(1.0);
+    let mut out = Vec::with_capacity(band_ids.len());
+
+    for &band_id in band_ids {
+        if let Some(filt) = find_broadband_filter(band_id) {
+            let f_true = predict_band_flux_ujy(
+                filt.lambda_eff_um,
+                filt.width_um,
+                redshift,
+                true_params,
+                dust_law,
+                apply_igm,
+                dl_cm,
+                &quad,
+            );
+            let f_err = (f_true / snr).max(1.0e-4);
+            let f_obs = if add_noise {
+                (f_true + f_err * rng.normal()).max(1.0e-5)
+            } else {
+                f_true
+            };
+            out.push(PhotometryBandInput {
+                band: filt.id,
+                flux_ujy: f_obs,
+                flux_err_ujy: f_err,
+                lambda_eff_um: Some(filt.lambda_eff_um),
+                width_um: Some(filt.width_um),
+            });
+        }
+    }
+    out
+}
+
+/// Built-in galaxy presets covering UV-to-MIR surveys.
+pub fn builtin_sed_presets() -> Vec<SedPresetSpec> {
+    let mut presets = Vec::new();
+
+    // 1. z = 0.25 Star-Forming Spiral (GALEX + SDSS + 2MASS + Spitzer)
+    let p1 = SedModelParams {
+        log_mstar: 10.35,
+        age_gyr: 4.2,
+        tau_gyr: 2.5,
+        log_z_zsun: -0.05,
+        a_v: 0.65,
+        f_agn: 0.0,
+    };
+    presets.push(SedPresetSpec {
+        id: "star_forming_spiral".to_string(),
+        name: "Star-Forming Spiral (z = 0.25)".to_string(),
+        redshift: 0.25,
+        dust_law: DustLaw::Calzetti2000,
+        include_agn: false,
+        true_params: p1,
+        snr: 18.0,
+        photometry: synthesize_mock_photometry(
+            &[
+                "GALEX_FUV",
+                "GALEX_NUV",
+                "SDSS_u",
+                "SDSS_g",
+                "SDSS_r",
+                "SDSS_i",
+                "SDSS_z",
+                "2MASS_J",
+                "2MASS_H",
+                "2MASS_Ks",
+                "Spitzer_IRAC1",
+                "Spitzer_IRAC2",
+                "Spitzer_IRAC4",
+            ],
+            0.25,
+            &p1,
+            DustLaw::Calzetti2000,
+            true,
+            18.0,
+            true,
+            101,
+        ),
+    });
+
+    // 2. z = 0.60 Quiescent Massive Elliptical
+    let p2 = SedModelParams {
+        log_mstar: 11.15,
+        age_gyr: 5.8,
+        tau_gyr: 0.35,
+        log_z_zsun: 0.15,
+        a_v: 0.15,
+        f_agn: 0.0,
+    };
+    presets.push(SedPresetSpec {
+        id: "quiescent_elliptical".to_string(),
+        name: "Quiescent Elliptical (z = 0.60)".to_string(),
+        redshift: 0.60,
+        dust_law: DustLaw::Calzetti2000,
+        include_agn: false,
+        true_params: p2,
+        snr: 20.0,
+        photometry: synthesize_mock_photometry(
+            &[
+                "SDSS_u",
+                "SDSS_g",
+                "SDSS_r",
+                "SDSS_i",
+                "SDSS_z",
+                "NIRCam_F115W",
+                "NIRCam_F150W",
+                "NIRCam_F200W",
+                "NIRCam_F277W",
+                "NIRCam_F356W",
+                "NIRCam_F444W",
+            ],
+            0.60,
+            &p2,
+            DustLaw::Calzetti2000,
+            true,
+            20.0,
+            true,
+            202,
+        ),
+    });
+
+    // 3. z = 1.50 Dusty Starburst with Torus AGN (JWST NIRCam + MIRI)
+    let p3 = SedModelParams {
+        log_mstar: 10.75,
+        age_gyr: 1.8,
+        tau_gyr: 1.2,
+        log_z_zsun: 0.0,
+        a_v: 1.85,
+        f_agn: 0.32,
+    };
+    presets.push(SedPresetSpec {
+        id: "dusty_agn_starburst".to_string(),
+        name: "Dusty AGN Host (z = 1.50)".to_string(),
+        redshift: 1.50,
+        dust_law: DustLaw::CharlotFall2000,
+        include_agn: true,
+        true_params: p3,
+        snr: 16.0,
+        photometry: synthesize_mock_photometry(
+            &[
+                "SDSS_g",
+                "SDSS_r",
+                "SDSS_i",
+                "NIRCam_F090W",
+                "NIRCam_F115W",
+                "NIRCam_F150W",
+                "NIRCam_F200W",
+                "NIRCam_F277W",
+                "NIRCam_F356W",
+                "NIRCam_F444W",
+                "MIRI_F770W",
+                "MIRI_F1000W",
+                "MIRI_F1500W",
+                "MIRI_F2100W",
+            ],
+            1.50,
+            &p3,
+            DustLaw::CharlotFall2000,
+            true,
+            16.0,
+            true,
+            303,
+        ),
+    });
+
+    // 4. z = 5.50 JWST High-z Lyman-Break Galaxy (Madau IGM dropout + SMC dust)
+    let p4 = SedModelParams {
+        log_mstar: 9.45,
+        age_gyr: 0.45,
+        tau_gyr: 0.30,
+        log_z_zsun: -0.75,
+        a_v: 0.35,
+        f_agn: 0.0,
+    };
+    presets.push(SedPresetSpec {
+        id: "jwst_highz_lbg".to_string(),
+        name: "JWST High-z LBG (z = 5.50)".to_string(),
+        redshift: 5.50,
+        dust_law: DustLaw::Smc,
+        include_agn: false,
+        true_params: p4,
+        snr: 15.0,
+        photometry: synthesize_mock_photometry(
+            &[
+                "SDSS_g",
+                "SDSS_r",
+                "NIRCam_F090W",
+                "NIRCam_F115W",
+                "NIRCam_F150W",
+                "NIRCam_F200W",
+                "NIRCam_F277W",
+                "NIRCam_F356W",
+                "NIRCam_F444W",
+                "MIRI_F770W",
+            ],
+            5.50,
+            &p4,
+            DustLaw::Smc,
+            true,
+            15.0,
+            true,
+            404,
+        ),
+    });
+
+    presets
+}
+
+// ============================================================================
+// Deterministic PRNG (SplitMix64)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15),
+        }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn uniform(&mut self) -> f64 {
+        let v = self.next_u64() >> 11;
+        (v as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    #[inline]
+    fn normal(&mut self) -> f64 {
+        let u1 = self.uniform().max(1.0e-15);
+        let u2 = self.uniform();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+    }
+}
+
+// ============================================================================
+// Resolved Photometry & Log-Posterior
+// ============================================================================
+
+struct ResolvedBand {
+    band: String,
+    survey: String,
+    lambda_eff_um: f64,
+    width_um: f64,
+    flux_obs_ujy: f64,
+    flux_err_ujy: f64,
+}
+
+fn resolve_photometry(inputs: &[PhotometryBandInput]) -> Result<Vec<ResolvedBand>, String> {
+    if inputs.len() < 3 {
+        return Err("At least 3 photometric bands are required for SED fitting.".to_string());
+    }
+    let mut bands = Vec::with_capacity(inputs.len());
+    for item in inputs {
+        if !item.flux_ujy.is_finite() || !item.flux_err_ujy.is_finite() || item.flux_err_ujy <= 0.0
+        {
+            return Err(format!(
+                "Invalid flux or uncertainty for band '{}': flux={}, err={}",
+                item.band, item.flux_ujy, item.flux_err_ujy
+            ));
+        }
+        let catalog_hit = find_broadband_filter(&item.band);
+        let (survey, lam, width) = match (catalog_hit, item.lambda_eff_um) {
+            (Some(f), None) => (f.survey, f.lambda_eff_um, item.width_um.unwrap_or(f.width_um)),
+            (Some(f), Some(l)) => (f.survey, l, item.width_um.unwrap_or(f.width_um)),
+            (None, Some(l)) => (
+                "Custom".to_string(),
+                l,
+                item.width_um.unwrap_or(0.2 * l),
+            ),
+            (None, None) => {
+                return Err(format!(
+                    "Unknown filter '{}' and no custom lambda_eff_um provided.",
+                    item.band
+                ));
+            }
+        };
+        if !lam.is_finite() || lam <= 0.02 || lam > 1000.0 {
+            return Err(format!("Invalid wavelength {} um for band '{}'.", lam, item.band));
+        }
+        bands.push(ResolvedBand {
+            band: item.band.clone(),
+            survey,
+            lambda_eff_um: lam,
+            width_um: width.max(0.01 * lam),
+            flux_obs_ujy: item.flux_ujy,
+            flux_err_ujy: item.flux_err_ujy,
+        });
+    }
+    bands.sort_by(|a, b| {
+        a.lambda_eff_um
+            .partial_cmp(&b.lambda_eff_um)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    Ok(bands)
+}
+
+#[derive(Clone, Copy)]
+struct InternalBounds {
+    lo: [f64; 6],
+    hi: [f64; 6],
+    dim: usize,
+}
+
+impl InternalBounds {
+    fn from_priors(priors: &SedPriorBounds, cosmic_age: f64, include_agn: bool) -> Result<Self, String> {
+        if !priors.age_gyr[0].is_finite() || !priors.age_gyr[1].is_finite() {
+            return Err("Invalid age_gyr prior bounds: values must be finite.".to_string());
+        }
+        const MIN_AGE_GYR: f64 = 0.01;
+        let age_lo = priors.age_gyr[0].max(MIN_AGE_GYR);
+        let age_hi = priors.age_gyr[1].min(cosmic_age);
+        if !age_lo.is_finite() || !age_hi.is_finite() || age_lo <= 0.0 || age_lo >= age_hi {
+            return Err(format!(
+                "Invalid age_gyr prior [{:.4}, {:.4}] Gyr: empty intersection with valid cosmic age range [{:.2}, {:.4}] Gyr.",
+                priors.age_gyr[0], priors.age_gyr[1], MIN_AGE_GYR, cosmic_age
+            ));
+        }
+        let tau_lo = priors.tau_gyr[0].max(0.01).log10();
+        let tau_hi = priors.tau_gyr[1].max(0.02).log10();
+
+        let lo = [
+            priors.log_mstar[0],
+            age_lo,
+            tau_lo,
+            priors.log_z_zsun[0],
+            priors.a_v[0].max(0.0),
+            priors.f_agn[0].clamp(0.0, 0.89),
+        ];
+        let hi = [
+            priors.log_mstar[1],
+            age_hi,
+            tau_hi,
+            priors.log_z_zsun[1],
+            priors.a_v[1].max(0.05),
+            priors.f_agn[1].clamp(0.01, 0.90),
+        ];
+        let dim = if include_agn { 6 } else { 5 };
+        for d in 0..dim {
+            if !lo[d].is_finite() || !hi[d].is_finite() || lo[d] >= hi[d] {
+                return Err(format!("Invalid prior bounds for dimension {d}."));
+            }
+        }
+        Ok(Self { lo, hi, dim })
+    }
+
+    #[inline]
+    fn in_bounds(&self, theta: &[f64; 6]) -> bool {
+        for d in 0..self.dim {
+            if theta[d] < self.lo[d] || theta[d] > self.hi[d] {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[inline]
+fn theta_to_params(theta: &[f64; 6], include_agn: bool) -> SedModelParams {
+    SedModelParams {
+        log_mstar: theta[0],
+        age_gyr: theta[1],
+        tau_gyr: 10.0_f64.powf(theta[2]),
+        log_z_zsun: theta[3],
+        a_v: theta[4],
+        f_agn: if include_agn { theta[5] } else { 0.0 },
+    }
+}
+
+fn log_likelihood_theta(
+    theta: &[f64; 6],
+    bands: &[ResolvedBand],
+    redshift: f64,
+    dust_law: DustLaw,
+    include_agn: bool,
+    apply_igm: bool,
+    dl_cm: f64,
+) -> (f64, f64) {
+    let params = theta_to_params(theta, include_agn);
+    let quad = build_sfh_quadrature(params.log_mstar, params.age_gyr, params.tau_gyr, params.log_z_zsun);
+    let mut chi2 = 0.0;
+    for b in bands {
+        let f_mod = predict_band_flux_ujy(
+            b.lambda_eff_um,
+            b.width_um,
+            redshift,
+            &params,
+            dust_law,
+            apply_igm,
+            dl_cm,
+            &quad,
+        );
+        let r = (b.flux_obs_ujy - f_mod) / b.flux_err_ujy;
+        chi2 += r * r;
+    }
+    (-0.5 * chi2, chi2)
+}
+
+/// Fast coarse search + coordinate refinement to find a strong MAP starting point.
+fn find_map_seed(
+    bands: &[ResolvedBand],
+    bounds: &InternalBounds,
+    redshift: f64,
+    dust_law: DustLaw,
+    include_agn: bool,
+    apply_igm: bool,
+    dl_cm: f64,
+) -> [f64; 6] {
+    let mut best_theta = [0.0_f64; 6];
+    for d in 0..bounds.dim {
+        best_theta[d] = 0.5 * (bounds.lo[d] + bounds.hi[d]);
+    }
+    let mut best_ll = f64::NEG_INFINITY;
+
+    // Coarse grid over (age, a_v, log_z, f_agn) with analytic log_mstar scaling
+    let ages: [f64; 5] = [0.15, 0.45, 1.2, 3.0, 6.0];
+    let avs: [f64; 4] = [0.1, 0.5, 1.2, 2.2];
+    let log_taus: [f64; 3] = [-0.6, 0.0, 0.5];
+    let log_zs: [f64; 2] = [-0.6, 0.0];
+    let agn_grid: &[f64] = if include_agn { &[0.02, 0.25, 0.55] } else { &[0.0] };
+
+    for &age_raw in &ages {
+        let age = age_raw.clamp(bounds.lo[1], bounds.hi[1]);
+        for &av_raw in &avs {
+            let av = av_raw.clamp(bounds.lo[4], bounds.hi[4]);
+            for &lt_raw in &log_taus {
+                let lt = lt_raw.clamp(bounds.lo[2], bounds.hi[2]);
+                for &lz_raw in &log_zs {
+                    let lz = lz_raw.clamp(bounds.lo[3], bounds.hi[3]);
+                    for &fa_raw in agn_grid {
+                        let fa = if include_agn {
+                            fa_raw.clamp(bounds.lo[5], bounds.hi[5])
+                        } else {
+                            0.0
+                        };
+                        // Evaluate at reference log_mstar = 10.0, then analytically scale mass!
+                        let ref_params = SedModelParams {
+                            log_mstar: 10.0,
+                            age_gyr: age,
+                            tau_gyr: 10.0_f64.powf(lt),
+                            log_z_zsun: lz,
+                            a_v: av,
+                            f_agn: fa,
+                        };
+                        let quad = build_sfh_quadrature(
+                            ref_params.log_mstar,
+                            ref_params.age_gyr,
+                            ref_params.tau_gyr,
+                            ref_params.log_z_zsun,
+                        );
+                        let mut num = 0.0;
+                        let mut den = 0.0;
+                        for b in bands {
+                            let f_ref = predict_band_flux_ujy(
+                                b.lambda_eff_um,
+                                b.width_um,
+                                redshift,
+                                &ref_params,
+                                dust_law,
+                                apply_igm,
+                                dl_cm,
+                                &quad,
+                            );
+                            let inv_var = 1.0 / (b.flux_err_ujy * b.flux_err_ujy);
+                            num += b.flux_obs_ujy * f_ref * inv_var;
+                            den += f_ref * f_ref * inv_var;
+                        }
+                        if den <= 1.0e-30 || num <= 0.0 {
+                            continue;
+                        }
+                        let scale = (num / den).clamp(1.0e-4, 1.0e4);
+                        let lm = (10.0 + scale.log10()).clamp(bounds.lo[0], bounds.hi[0]);
+                        let cand = [lm, age, lt, lz, av, fa];
+                        let (ll, _) = log_likelihood_theta(
+                            &cand,
+                            bands,
+                            redshift,
+                            dust_law,
+                            include_agn,
+                            apply_igm,
+                            dl_cm,
+                        );
+                        if ll > best_ll {
+                            best_ll = ll;
+                            best_theta = cand;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Coordinate pattern-search polish (fast local convergence before ensemble initialization)
+    let mut step: [f64; 6] = [0.25, 0.35, 0.25, 0.25, 0.25, 0.12];
+    for _iter in 0..14 {
+        let mut improved = false;
+        for d in 0..bounds.dim {
+            let s = step[d].min(0.25 * (bounds.hi[d] - bounds.lo[d]));
+            for &dir in &[-1.0_f64, 1.0_f64] {
+                let mut cand = best_theta;
+                cand[d] = (cand[d] + dir * s).clamp(bounds.lo[d], bounds.hi[d]);
+                let (ll, _) = log_likelihood_theta(
+                    &cand,
+                    bands,
+                    redshift,
+                    dust_law,
+                    include_agn,
+                    apply_igm,
+                    dl_cm,
+                );
+                if ll > best_ll {
+                    best_ll = ll;
+                    best_theta = cand;
+                    improved = true;
+                }
+            }
+        }
+        if !improved {
+            for s in &mut step {
+                *s *= 0.5;
+            }
+        }
+    }
+
+    best_theta
+}
+
+// ============================================================================
+// Statistics, Diagnostics & Export Formatters
+// ============================================================================
+
+fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = q.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    let frac = idx - (lo as f64);
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+fn compute_split_rhat(chains: &[Vec<f64>]) -> f64 {
+    // Split each walker chain in half and compute Gelman-Rubin R-hat
+    let mut halves: Vec<&[f64]> = Vec::with_capacity(chains.len() * 2);
+    for ch in chains {
+        if ch.len() >= 4 {
+            let mid = ch.len() / 2;
+            halves.push(&ch[..mid]);
+            halves.push(&ch[mid..2 * mid]);
+        }
+    }
+    let m = halves.len();
+    if m < 2 {
+        return 1.0;
+    }
+    let n = halves[0].len() as f64;
+    let mut means = Vec::with_capacity(m);
+    let mut vars = Vec::with_capacity(m);
+    for h in &halves {
+        let mu = h.iter().sum::<f64>() / n;
+        let var = h.iter().map(|&v| (v - mu) * (v - mu)).sum::<f64>() / (n - 1.0).max(1.0);
+        means.push(mu);
+        vars.push(var);
+    }
+    let grand_mean = means.iter().sum::<f64>() / (m as f64);
+    let b_var = n
+        * means
+            .iter()
+            .map(|&mu| (mu - grand_mean) * (mu - grand_mean))
+            .sum::<f64>()
+        / ((m - 1) as f64);
+    let w_var = vars.iter().sum::<f64>() / (m as f64);
+    if w_var <= 1.0e-18 {
+        return if b_var <= 1.0e-18 { 1.0 } else { 999.0 };
+    }
+    let var_hat = ((n - 1.0) / n) * w_var + (1.0 / n) * b_var;
+    (var_hat / w_var).sqrt().max(1.0)
+}
+
+fn summarize_parameter(
+    name: &str,
+    label: &str,
+    unit: &str,
+    chains: &[Vec<f64>],
+    map_value: f64,
+) -> SedPosteriorSummary {
+    let mut all: Vec<f64> = chains.iter().flat_map(|c| c.iter().copied()).collect();
+    all.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = all.len().max(1) as f64;
+    let mean = all.iter().sum::<f64>() / n;
+    let var = all.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / n;
+    SedPosteriorSummary {
+        name: name.to_string(),
+        label: label.to_string(),
+        unit: unit.to_string(),
+        p16: quantile_sorted(&all, 0.16),
+        p50: quantile_sorted(&all, 0.50),
+        p84: quantile_sorted(&all, 0.84),
+        mean,
+        std: var.sqrt(),
+        map_value,
+        r_hat: compute_split_rhat(chains),
+    }
+}
+
+/// Format posterior summary + photometry residuals as CSV.
+pub fn format_sed_csv(result: &SedFitterResult) -> String {
+    let mut out = String::new();
+    out.push_str("# HaloSight Broadband SED Bayesian MCMC Summary\n");
+    out.push_str(&format!(
+        "# redshift={:.4}, dust_law={}, reduced_chi2={:.3}, acceptance={:.3}\n",
+        result.redshift,
+        result.dust_law.label(),
+        result.reduced_chi2,
+        result.acceptance_fraction
+    ));
+    out.push_str("parameter,unit,p16,p50,p84,mean,std,map,r_hat\n");
+    for p in &result.posteriors {
+        out.push_str(&format!(
+            "{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.3}\n",
+            p.name, p.unit, p.p16, p.p50, p.p84, p.mean, p.std, p.map_value, p.r_hat
+        ));
+    }
+    out.push_str("\n# Photometry Residuals\n");
+    out.push_str("band,survey,lambda_eff_um,flux_obs_ujy,flux_err_ujy,flux_model_ujy,residual_sigma\n");
+    for b in &result.band_residuals {
+        out.push_str(&format!(
+            "{},{},{:.4},{:.5e},{:.5e},{:.5e},{:.3}\n",
+            b.band,
+            b.survey,
+            b.lambda_eff_um,
+            b.flux_obs_ujy,
+            b.flux_err_ujy,
+            b.flux_model_ujy,
+            b.residual_sigma
+        ));
+    }
+    out
+}
+
+/// Format posterior summary as a publication-ready ApJ `deluxetable*`.
+pub fn format_sed_apj_latex(result: &SedFitterResult) -> String {
+    let mut out = String::new();
+    out.push_str("\\begin{deluxetable*}{lccc}\n");
+    out.push_str("\\tablecaption{Broadband SED Bayesian MCMC Posterior Summary ");
+    out.push_str(&format!(
+        "($z = {:.3}$, {}, $\\chi^2_\\nu = {:.2}$)}}\n",
+        result.redshift,
+        result.dust_law.label(),
+        result.reduced_chi2
+    ));
+    out.push_str("\\tablehead{\\colhead{Parameter} & \\colhead{Median ($16\\text{--}84\\%$)} & \\colhead{MAP} & \\colhead{$\\hat{R}$}}\n");
+    out.push_str("\\startdata\n");
+    for p in &result.posteriors {
+        let plus = p.p84 - p.p50;
+        let minus = p.p50 - p.p16;
+        let tex_name = match p.name.as_str() {
+            "log_mstar" => "$\\log_{10}(M_* / M_\\odot)$",
+            "log_sfr" => "$\\log_{10}(\\mathrm{SFR} / M_\\odot\\,\\mathrm{yr}^{-1})$",
+            "a_v" => "$A_V$ (mag)",
+            "age_gyr" => "$t_{\\mathrm{age}}$ (Gyr)",
+            "log_z_zsun" => "$\\log_{10}(Z / Z_\\odot)$",
+            "tau_gyr" => "$\\tau$ (Gyr)",
+            "f_agn" => "$f_{\\mathrm{AGN}}$",
+            _ => p.label.as_str(),
+        };
+        out.push_str(&format!(
+            "{} & ${:.3}^{{+{:.3}}}_{{-{:.3}}}$ & ${:.3}$ & ${:.3}$ \\\\\n",
+            tex_name, p.p50, plus, minus, p.map_value, p.r_hat
+        ));
+    }
+    out.push_str("\\enddata\n");
+    out.push_str("\\end{deluxetable*}\n");
+    out
+}
+
+// ============================================================================
+// Main Affine-Invariant Ensemble MCMC Driver (Goodman & Weare 2010)
+// ============================================================================
+
+/// Run the Broadband SED Bayesian MCMC Fitter.
+pub fn run_sed_mcmc(req: &SedFitterRequest) -> Result<SedFitterResult, String> {
+    // Resolve preset if provided (used for default redshift and/or default photometry)
+    let preset = if let Some(pid) = &req.preset_id {
+        Some(
+            builtin_sed_presets()
+                .into_iter()
+                .find(|p| p.id == *pid)
+                .ok_or_else(|| format!("Unknown SED preset_id '{pid}'."))?,
+        )
+    } else {
+        None
+    };
+
+    let redshift = req
+        .redshift
+        .or_else(|| preset.as_ref().map(|p| p.redshift))
+        .unwrap_or_else(default_redshift);
+
+    if !redshift.is_finite() || !(0.001..=20.0).contains(&redshift) {
+        return Err(format!(
+            "Redshift must be in [0.001, 20.0], got {redshift}."
+        ));
+    }
+
+    // Resolve photometry (either directly supplied or from preset_id)
+    let raw_phot = if !req.photometry.is_empty() {
+        req.photometry.clone()
+    } else if let Some(p) = preset {
+        p.photometry
+    } else {
+        return Err("Provide either photometry bands or a preset_id.".to_string());
+    };
+
+    let bands = resolve_photometry(&raw_phot)?;
+    let cosmic_age = cosmic_age_gyr(redshift);
+    let dl_mpc = luminosity_distance_mpc(redshift);
+    let dl_cm = dl_mpc * MPC_TO_CM;
+
+    let bounds = InternalBounds::from_priors(&req.priors, cosmic_age, req.include_agn)?;
+    let dim = bounds.dim;
+
+    // Clamp ensemble configuration
+    let mut n_walkers = req.n_walkers.clamp(16, 64);
+    if n_walkers % 2 == 1 {
+        n_walkers += 1;
+    }
+    let n_steps = req.n_steps.clamp(120, 2000);
+    let burn_frac = req.burn_fraction.clamp(0.15, 0.60);
+    let burn_steps = ((n_steps as f64) * burn_frac).round() as usize;
+    let keep_steps = n_steps.saturating_sub(burn_steps).max(1);
+
+    let mut rng = SplitMix64::new(req.seed);
+
+    // 1. Fast MAP initialization
+    let map_seed = find_map_seed(
+        &bands,
+        &bounds,
+        redshift,
+        req.dust_law,
+        req.include_agn,
+        req.apply_igm,
+        dl_cm,
+    );
+
+    // 2. Initialize walkers in a compact ball around MAP
+    let init_sigma: [f64; 6] = [0.08, 0.12, 0.12, 0.12, 0.08, 0.04];
+    let mut walkers = vec![[0.0_f64; 6]; n_walkers];
+    let mut log_probs = vec![f64::NEG_INFINITY; n_walkers];
+    let mut best_ll = f64::NEG_INFINITY;
+    let mut best_chi2 = f64::INFINITY;
+    let mut best_theta = map_seed;
+
+    for w in 0..n_walkers {
+        let mut th = map_seed;
+        if w > 0 {
+            for d in 0..dim {
+                let s = init_sigma[d].min(0.15 * (bounds.hi[d] - bounds.lo[d]));
+                th[d] = (map_seed[d] + s * rng.normal()).clamp(bounds.lo[d], bounds.hi[d]);
+            }
+        }
+        let (ll, chi2) = log_likelihood_theta(
+            &th,
+            &bands,
+            redshift,
+            req.dust_law,
+            req.include_agn,
+            req.apply_igm,
+            dl_cm,
+        );
+        walkers[w] = th;
+        log_probs[w] = ll;
+        if ll > best_ll {
+            best_ll = ll;
+            best_chi2 = chi2;
+            best_theta = th;
+        }
+    }
+
+    // 3. Goodman & Weare (2010) stretch-move ensemble MCMC
+    const STRETCH_A: f64 = 2.0;
+    let half = n_walkers / 2;
+    let mut n_accept = 0usize;
+    let mut n_total = 0usize;
+
+    // Per-walker post-burn-in chains for each tracked parameter
+    let mut ch_log_mstar = vec![Vec::with_capacity(keep_steps); n_walkers];
+    let mut ch_log_sfr = vec![Vec::with_capacity(keep_steps); n_walkers];
+    let mut ch_a_v = vec![Vec::with_capacity(keep_steps); n_walkers];
+    let mut ch_age_gyr = vec![Vec::with_capacity(keep_steps); n_walkers];
+    let mut ch_log_z = vec![Vec::with_capacity(keep_steps); n_walkers];
+    let mut ch_tau_gyr = vec![Vec::with_capacity(keep_steps); n_walkers];
+    let mut ch_f_agn = vec![Vec::with_capacity(keep_steps); n_walkers];
+
+    for step in 0..n_steps {
+        for sub in 0..2 {
+            let (active_start, active_end, comp_start) = if sub == 0 {
+                (0, half, half)
+            } else {
+                (half, n_walkers, 0)
+            };
+
+            for k in active_start..active_end {
+                let partner = comp_start + ((rng.next_u64() as usize) % half);
+                // Draw z from g(z) ~ 1/sqrt(z) on [1/a, a]
+                let u = rng.uniform();
+                let z = ((STRETCH_A - 1.0) * u + 1.0).powi(2) / STRETCH_A;
+
+                let mut prop = [0.0_f64; 6];
+                for d in 0..dim {
+                    prop[d] = walkers[partner][d] + z * (walkers[k][d] - walkers[partner][d]);
+                }
+
+                n_total += 1;
+                if bounds.in_bounds(&prop) {
+                    let (ll_prop, chi2_prop) = log_likelihood_theta(
+                        &prop,
+                        &bands,
+                        redshift,
+                        req.dust_law,
+                        req.include_agn,
+                        req.apply_igm,
+                        dl_cm,
+                    );
+                    let log_acc = ((dim - 1) as f64) * z.ln() + (ll_prop - log_probs[k]);
+                    if log_acc >= 0.0 || rng.uniform().max(1.0e-15).ln() < log_acc {
+                        walkers[k] = prop;
+                        log_probs[k] = ll_prop;
+                        n_accept += 1;
+                        if ll_prop > best_ll {
+                            best_ll = ll_prop;
+                            best_chi2 = chi2_prop;
+                            best_theta = prop;
+                        }
+                    }
+                }
+            }
+        }
+
+        if step >= burn_steps {
+            for w in 0..n_walkers {
+                let p = theta_to_params(&walkers[w], req.include_agn);
+                let (sfr, _) = delayed_tau_sfr_and_mw_age(p.log_mstar, p.age_gyr, p.tau_gyr);
+                ch_log_mstar[w].push(p.log_mstar);
+                ch_log_sfr[w].push(sfr.log10());
+                ch_a_v[w].push(p.a_v);
+                ch_age_gyr[w].push(p.age_gyr);
+                ch_log_z[w].push(p.log_z_zsun);
+                ch_tau_gyr[w].push(p.tau_gyr);
+                if req.include_agn {
+                    ch_f_agn[w].push(p.f_agn);
+                }
+            }
+        }
+    }
+
+    // 4. Posterior summaries
+    let best_fit = theta_to_params(&best_theta, req.include_agn);
+    let (best_sfr, best_mw_age) =
+        delayed_tau_sfr_and_mw_age(best_fit.log_mstar, best_fit.age_gyr, best_fit.tau_gyr);
+    let best_fit_log_sfr = best_sfr.log10();
+
+    let mut posteriors = vec![
+        summarize_parameter("log_mstar", "log₁₀(M* / M☉)", "dex", &ch_log_mstar, best_fit.log_mstar),
+        summarize_parameter("log_sfr", "log₁₀(SFR)", "M☉ yr⁻¹", &ch_log_sfr, best_fit_log_sfr),
+        summarize_parameter("a_v", "A_V", "mag", &ch_a_v, best_fit.a_v),
+        summarize_parameter("age_gyr", "Age", "Gyr", &ch_age_gyr, best_fit.age_gyr),
+        summarize_parameter("log_z_zsun", "log₁₀(Z / Z☉)", "dex", &ch_log_z, best_fit.log_z_zsun),
+        summarize_parameter("tau_gyr", "τ", "Gyr", &ch_tau_gyr, best_fit.tau_gyr),
+    ];
+    if req.include_agn {
+        posteriors.push(summarize_parameter(
+            "f_agn",
+            "f_AGN",
+            "frac",
+            &ch_f_agn,
+            best_fit.f_agn,
+        ));
+    }
+
+    // 5. Observed vs best-fit photometry residuals
+    let best_quad = build_sfh_quadrature(
+        best_fit.log_mstar,
+        best_fit.age_gyr,
+        best_fit.tau_gyr,
+        best_fit.log_z_zsun,
+    );
+    let mut band_residuals = Vec::with_capacity(bands.len());
+    for b in &bands {
+        let f_mod = predict_band_flux_ujy(
+            b.lambda_eff_um,
+            b.width_um,
+            redshift,
+            &best_fit,
+            req.dust_law,
+            req.apply_igm,
+            dl_cm,
+            &best_quad,
+        );
+        band_residuals.push(SedBandResidual {
+            band: b.band.clone(),
+            survey: b.survey.clone(),
+            lambda_eff_um: b.lambda_eff_um,
+            width_um: b.width_um,
+            flux_obs_ujy: b.flux_obs_ujy,
+            flux_err_ujy: b.flux_err_ujy,
+            flux_model_ujy: f_mod,
+            ab_mag_obs: ujy_to_ab_mag(b.flux_obs_ujy),
+            ab_mag_model: ujy_to_ab_mag(f_mod),
+            residual_sigma: (b.flux_obs_ujy - f_mod) / b.flux_err_ujy,
+        });
+    }
+
+    // 6. Thinned posterior samples (up to 360 draws) for corner plots & SED uncertainty envelope
+    let total_draws = n_walkers * keep_steps;
+    let target_samples = 360usize.min(total_draws);
+    let stride = (total_draws / target_samples.max(1)).max(1);
+    let mut samples = Vec::with_capacity(target_samples);
+    let mut idx = 0usize;
+    for s in 0..keep_steps {
+        for w in 0..n_walkers {
+            if idx.is_multiple_of(stride) && samples.len() < target_samples {
+                samples.push(SedPosteriorSample {
+                    log_mstar: ch_log_mstar[w][s],
+                    log_sfr: ch_log_sfr[w][s],
+                    a_v: ch_a_v[w][s],
+                    age_gyr: ch_age_gyr[w][s],
+                    log_z_zsun: ch_log_z[w][s],
+                    tau_gyr: ch_tau_gyr[w][s],
+                    f_agn: if req.include_agn { ch_f_agn[w][s] } else { 0.0 },
+                });
+            }
+            idx += 1;
+        }
+    }
+
+    // 7. Best-fit SED curve + 16-84th percentile posterior envelope (120 log-spaced points)
+    let env_count = samples.len().min(48);
+    let env_step = (samples.len() / env_count.max(1)).max(1);
+    let env_draws: Vec<(SedModelParams, SfhQuadrature)> = samples
+        .iter()
+        .step_by(env_step)
+        .take(env_count)
+        .map(|s| {
+            let p = SedModelParams {
+                log_mstar: s.log_mstar,
+                age_gyr: s.age_gyr,
+                tau_gyr: s.tau_gyr,
+                log_z_zsun: s.log_z_zsun,
+                a_v: s.a_v,
+                f_agn: s.f_agn,
+            };
+            let q = build_sfh_quadrature(p.log_mstar, p.age_gyr, p.tau_gyr, p.log_z_zsun);
+            (p, q)
+        })
+        .collect();
+
+    let n_wave = 120usize;
+    let log_lmin = 0.11_f64.log10();
+    let log_lmax = 30.0_f64.log10();
+    let mut sed_curve = Vec::with_capacity(n_wave);
+    let mut env_buf = Vec::with_capacity(env_draws.len());
+
+    for i in 0..n_wave {
+        let frac = (i as f64) / ((n_wave - 1) as f64);
+        let lam_obs = 10.0_f64.powf(log_lmin + frac * (log_lmax - log_lmin));
+        let (fs, fd, fa, igm_t) = evaluate_sed_flux_components_with_quad(
+            lam_obs,
+            redshift,
+            &best_fit,
+            req.dust_law,
+            req.apply_igm,
+            dl_cm,
+            &best_quad,
+        );
+        let f_tot = fs + fd + fa;
+
+        env_buf.clear();
+        for (p, q) in &env_draws {
+            let (es, ed, ea, _) = evaluate_sed_flux_components_with_quad(
+                lam_obs,
+                redshift,
+                p,
+                req.dust_law,
+                req.apply_igm,
+                dl_cm,
+                q,
+            );
+            env_buf.push(es + ed + ea);
+        }
+        env_buf.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p16 = if env_buf.is_empty() {
+            f_tot
+        } else {
+            quantile_sorted(&env_buf, 0.16)
+        };
+        let p84 = if env_buf.is_empty() {
+            f_tot
+        } else {
+            quantile_sorted(&env_buf, 0.84)
+        };
+
+        sed_curve.push(SedCurvePoint {
+            lambda_obs_um: lam_obs,
+            lambda_rest_um: lam_obs / (1.0 + redshift),
+            flux_total_ujy: f_tot,
+            flux_stellar_ujy: fs,
+            flux_dust_ujy: fd,
+            flux_agn_ujy: fa,
+            flux_p16_ujy: p16,
+            flux_p84_ujy: p84,
+            igm_transmission: igm_t,
+        });
+    }
+
+    let dof = bands.len().saturating_sub(dim).max(1);
+    let reduced_chi2 = best_chi2 / (dof as f64);
+    let acceptance_fraction = (n_accept as f64) / (n_total.max(1) as f64);
+
+    let mut result = SedFitterResult {
+        redshift,
+        cosmic_age_gyr: cosmic_age,
+        luminosity_distance_mpc: dl_mpc,
+        dust_law: req.dust_law,
+        include_agn: req.include_agn,
+        apply_igm: req.apply_igm,
+        n_walkers,
+        n_steps,
+        burn_steps,
+        n_posterior_draws: total_draws,
+        acceptance_fraction,
+        chi2_best: best_chi2,
+        dof,
+        reduced_chi2,
+        log_likelihood_best: best_ll,
+        best_fit,
+        best_fit_log_sfr,
+        best_fit_mass_weighted_age_gyr: best_mw_age,
+        posteriors,
+        band_residuals,
+        sed_curve,
+        samples,
+        csv_export: String::new(),
+        latex_export: String::new(),
+    };
+    result.csv_export = format_sed_csv(&result);
+    result.latex_export = format_sed_apj_latex(&result);
+
+    Ok(result)
+}
+
+// ============================================================================
+// Unit Tests (Physics + Noiseless & Noisy Synthetic Recovery within 2-sigma)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_post<'a>(res: &'a SedFitterResult, name: &str) -> &'a SedPosteriorSummary {
+        res.posteriors
+            .iter()
+            .find(|p| p.name == name)
+            .expect("posterior summary missing")
+    }
+
+    #[test]
+    fn madau1995_igm_suppresses_lyman_forest_at_high_z() {
+        // Above rest-frame Ly-alpha (1215.67 A), transmission is unity
+        let t_red = madau1995_igm_transmission(1.0, 5.0); // rest = 1667 A
+        assert!((t_red - 1.0).abs() < 1.0e-12);
+
+        // In Lyman-alpha forest at z = 5 (obs = 0.65 um -> rest = 1083 A)
+        let t_forest = madau1995_igm_transmission(0.65, 5.0);
+        assert!(t_forest < 0.4 && t_forest > 0.0, "t_forest={t_forest}");
+
+        // Below Lyman limit at z = 5 (obs = 0.50 um -> rest = 833 A)
+        let t_lyc = madau1995_igm_transmission(0.50, 5.0);
+        assert!(t_lyc < 0.02, "t_lyc={t_lyc}");
+    }
+
+    #[test]
+    fn dust_laws_monotonically_increase_toward_uv() {
+        for law in [DustLaw::Calzetti2000, DustLaw::Smc, DustLaw::CharlotFall2000] {
+            let k_uv = dust_attenuation_ratio(0.20, law, false);
+            let k_v = dust_attenuation_ratio(0.55, law, false);
+            let k_ir = dust_attenuation_ratio(2.00, law, false);
+            assert!(k_uv > k_v && k_v > k_ir, "law={law:?}: {k_uv}, {k_v}, {k_ir}");
+            assert!((k_v - 1.0).abs() < 0.05, "law={law:?} A_V norm={k_v}");
+        }
+        // Charlot & Fall birth clouds have 2.5x optical depth of diffuse ISM
+        let cf_ism = dust_attenuation_ratio(0.55, DustLaw::CharlotFall2000, false);
+        let cf_bc = dust_attenuation_ratio(0.55, DustLaw::CharlotFall2000, true);
+        assert!((cf_bc / cf_ism - 2.5).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn synthetic_recovery_noiseless_within_2sigma() {
+        let true_params = SedModelParams {
+            log_mstar: 10.40,
+            age_gyr: 3.50,
+            tau_gyr: 1.50,
+            log_z_zsun: -0.10,
+            a_v: 0.75,
+            f_agn: 0.0,
+        };
+        let bands = [
+            "GALEX_FUV",
+            "GALEX_NUV",
+            "SDSS_u",
+            "SDSS_g",
+            "SDSS_r",
+            "SDSS_i",
+            "SDSS_z",
+            "2MASS_J",
+            "2MASS_H",
+            "2MASS_Ks",
+            "Spitzer_IRAC1",
+            "Spitzer_IRAC2",
+            "Spitzer_IRAC4",
+        ];
+        let phot = synthesize_mock_photometry(
+            &bands,
+            0.30,
+            &true_params,
+            DustLaw::Calzetti2000,
+            true,
+            25.0,
+            false, // noiseless
+            77,
+        );
+
+        let req = SedFitterRequest {
+            preset_id: None,
+            redshift: Some(0.30),
+            dust_law: DustLaw::Calzetti2000,
+            include_agn: false,
+            apply_igm: true,
+            photometry: phot,
+            priors: SedPriorBounds::default(),
+            n_walkers: 32,
+            n_steps: 1800,
+            burn_fraction: 0.50,
+            seed: 1234,
+        };
+
+        let res = run_sed_mcmc(&req).expect("noiseless SED MCMC failed");
+        assert!(res.reduced_chi2 < 0.25, "reduced_chi2={}", res.reduced_chi2);
+        assert!(
+            res.acceptance_fraction > 0.15 && res.acceptance_fraction < 0.85,
+            "acceptance={}",
+            res.acceptance_fraction
+        );
+        for post in &res.posteriors {
+            assert!(
+                post.r_hat.is_finite() && post.r_hat < 1.5,
+                "noiseless r_hat for {} is non-converged: {}",
+                post.name,
+                post.r_hat
+            );
+        }
+
+        let p_mass = find_post(&res, "log_mstar");
+        let p_av = find_post(&res, "a_v");
+        let p_age = find_post(&res, "age_gyr");
+        for post in [p_mass, p_av, p_age] {
+            assert!(
+                post.r_hat.is_finite() && post.r_hat < 1.35,
+                "noiseless primary r_hat for {} did not converge: {}",
+                post.name,
+                post.r_hat
+            );
+        }
+
+        let z_mass = (p_mass.p50 - true_params.log_mstar).abs() / p_mass.std.max(0.05);
+        let z_av = (p_av.p50 - true_params.a_v).abs() / p_av.std.max(0.05);
+        let z_age = (p_age.p50 - true_params.age_gyr).abs() / p_age.std.max(0.25);
+
+        assert!(
+            z_mass < 2.0,
+            "log_mstar recovery > 2sigma: true={}, p50={}, std={}",
+            true_params.log_mstar,
+            p_mass.p50,
+            p_mass.std
+        );
+        assert!(
+            z_av < 2.0,
+            "a_v recovery > 2sigma: true={}, p50={}, std={}",
+            true_params.a_v,
+            p_av.p50,
+            p_av.std
+        );
+        assert!(
+            z_age < 2.0,
+            "age_gyr recovery > 2sigma: true={}, p50={}, std={}",
+            true_params.age_gyr,
+            p_age.p50,
+            p_age.std
+        );
+        assert!(res.csv_export.contains("log_mstar"));
+        assert!(res.latex_export.contains("\\begin{deluxetable*}"));
+    }
+
+    #[test]
+    fn synthetic_recovery_noisy_with_agn_within_2sigma() {
+        let true_params = SedModelParams {
+            log_mstar: 10.70,
+            age_gyr: 2.20,
+            tau_gyr: 1.00,
+            log_z_zsun: 0.0,
+            a_v: 1.35,
+            f_agn: 0.30,
+        };
+        let bands = [
+            "SDSS_u",
+            "SDSS_g",
+            "SDSS_r",
+            "SDSS_i",
+            "NIRCam_F090W",
+            "NIRCam_F115W",
+            "NIRCam_F150W",
+            "NIRCam_F200W",
+            "NIRCam_F277W",
+            "NIRCam_F356W",
+            "NIRCam_F444W",
+            "MIRI_F770W",
+            "MIRI_F1000W",
+            "MIRI_F1500W",
+            "MIRI_F2100W",
+        ];
+        let phot = synthesize_mock_photometry(
+            &bands,
+            1.20,
+            &true_params,
+            DustLaw::CharlotFall2000,
+            true,
+            18.0,
+            true, // noisy
+            909,
+        );
+
+        let req = SedFitterRequest {
+            preset_id: None,
+            redshift: Some(1.20),
+            dust_law: DustLaw::CharlotFall2000,
+            include_agn: true,
+            apply_igm: true,
+            photometry: phot,
+            priors: SedPriorBounds::default(),
+            n_walkers: 32,
+            n_steps: 1800,
+            burn_fraction: 0.50,
+            seed: 5678,
+        };
+
+        let res = run_sed_mcmc(&req).expect("noisy AGN SED MCMC failed");
+        assert!(res.reduced_chi2 < 3.0, "reduced_chi2={}", res.reduced_chi2);
+        for post in &res.posteriors {
+            assert!(
+                post.r_hat.is_finite() && post.r_hat < 1.5,
+                "noisy r_hat for {} is non-converged: {}",
+                post.name,
+                post.r_hat
+            );
+        }
+
+        let p_mass = find_post(&res, "log_mstar");
+        let p_av = find_post(&res, "a_v");
+        let p_age = find_post(&res, "age_gyr");
+        let p_agn = find_post(&res, "f_agn");
+        for post in [p_mass, p_av, p_age, p_agn] {
+            assert!(
+                post.r_hat.is_finite() && post.r_hat < 1.35,
+                "noisy primary r_hat for {} did not converge: {}",
+                post.name,
+                post.r_hat
+            );
+        }
+
+        let z_mass = (p_mass.p50 - true_params.log_mstar).abs() / p_mass.std.max(0.05);
+        let z_av = (p_av.p50 - true_params.a_v).abs() / p_av.std.max(0.05);
+        let z_age = (p_age.p50 - true_params.age_gyr).abs() / p_age.std.max(0.25);
+        let z_agn = (p_agn.p50 - true_params.f_agn).abs() / p_agn.std.max(0.05);
+
+        assert!(
+            z_mass < 2.0,
+            "noisy log_mstar > 2sigma: true={}, p50={}, std={}",
+            true_params.log_mstar,
+            p_mass.p50,
+            p_mass.std
+        );
+        assert!(
+            z_av < 2.0,
+            "noisy a_v > 2sigma: true={}, p50={}, std={}",
+            true_params.a_v,
+            p_av.p50,
+            p_av.std
+        );
+        assert!(
+            z_age < 2.0,
+            "noisy age_gyr > 2sigma: true={}, p50={}, std={}",
+            true_params.age_gyr,
+            p_age.p50,
+            p_age.std
+        );
+        assert!(
+            z_agn < 2.0,
+            "noisy f_agn > 2sigma: true={}, p50={}, std={}",
+            true_params.f_agn,
+            p_agn.p50,
+            p_agn.std
+        );
+    }
+
+    #[test]
+    fn impossible_age_prior_returns_error() {
+        // 1. Lower bound above cosmic age at z = 5.5 (~1.03 Gyr)
+        let cosmic_age_hi_z = cosmic_age_gyr(5.5);
+        assert!(cosmic_age_hi_z < 1.5);
+        let mut priors = SedPriorBounds {
+            age_gyr: [2.0, 5.0],
+            ..Default::default()
+        };
+        let err = InternalBounds::from_priors(&priors, cosmic_age_hi_z, false)
+            .err()
+            .expect("age prior above cosmic age must return Err");
+        assert!(err.contains("age_gyr"), "unexpected error: {err}");
+
+        // 2. Upper bound below minimum physical age (0.01 Gyr) — would previously go negative
+        priors.age_gyr = [0.002, 0.008];
+        assert!(
+            InternalBounds::from_priors(&priors, 10.0, false).is_err(),
+            "age prior below MIN_AGE_GYR must return Err"
+        );
+
+        // 3. Inverted bounds
+        priors.age_gyr = [4.0, 1.0];
+        assert!(
+            InternalBounds::from_priors(&priors, 10.0, false).is_err(),
+            "inverted age prior must return Err"
+        );
+    }
+
+    #[test]
+    fn split_rhat_flags_frozen_diverging_chains() {
+        // Two walkers frozen at distinct values: w_var == 0, b_var > 0
+        let diverging = vec![vec![1.0; 24], vec![2.5; 24]];
+        let r_div = compute_split_rhat(&diverging);
+        assert!(r_div.is_finite(), "sentinel must be finite/JSON-safe");
+        assert!(r_div > 10.0, "frozen diverging chains must not look converged: r_hat={r_div}");
+        let json = serde_json::to_string(&r_div).expect("r_hat must serialize cleanly to JSON");
+        assert_ne!(json, "null");
+
+        // Identical constant chains: both w_var == 0 and b_var == 0 -> 1.0
+        let identical = vec![vec![1.0; 24], vec![1.0; 24]];
+        let r_same = compute_split_rhat(&identical);
+        assert!((r_same - 1.0).abs() < 1.0e-12, "identical chains r_hat={r_same}");
+    }
+
+    #[test]
+    fn preset_id_without_redshift_defaults_to_preset_redshift() {
+        let req: SedFitterRequest = serde_json::from_value(serde_json::json!({
+            "preset_id": "jwst_highz_lbg",
+            "n_walkers": 16,
+            "n_steps": 120,
+            "seed": 7
+        }))
+        .expect("deserialize request without redshift");
+        assert!(req.redshift.is_none());
+        let res = run_sed_mcmc(&req).expect("run_sed_mcmc with preset default redshift");
+        assert!(
+            (res.redshift - 5.50).abs() < 1.0e-9,
+            "expected preset redshift 5.50, got {}",
+            res.redshift
+        );
+    }
+}

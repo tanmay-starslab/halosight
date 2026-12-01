@@ -583,9 +583,10 @@ struct PreparedCell {
     y: f64,
     z: f64,
     h_kpc: f64,
-    vol_kpc3: f64,
-    mass_msun: f64,
-    linear_val: f64,
+    h2: f64,
+    inv_h: f64,
+    norm_num_weight: f64,
+    norm_den_weight: f64,
     log_val: f32,
     log_rho: f32,
     log_temp: f32,
@@ -671,14 +672,27 @@ impl AdaptiveSvo {
                 let c_s = (1.380649e-16 * temp / (0.62 * PROTON_MASS_G)).sqrt() * 1e-5;
                 let mach_proxy = (v_mag / c_s.max(5.0)).min(25.0) as f32;
 
+                let lin = if linear_val.is_finite() { linear_val } else { 0.0 };
+                let h_clamped = h_kpc.max(1e-4);
+                let h2 = h_clamped * h_clamped;
+                let inv_h = 1.0 / h_clamped;
+                let kernel_norm = M4_3D_NORM / (h2 * h_clamped);
+                let norm_num_weight = if is_extensive {
+                    lin * vol_kpc3 * kernel_norm
+                } else {
+                    mass * lin * kernel_norm
+                };
+                let norm_den_weight = mass * kernel_norm;
+
                 PreparedCell {
                     x,
                     y,
                     z,
                     h_kpc,
-                    vol_kpc3,
-                    mass_msun: mass,
-                    linear_val: if linear_val.is_finite() { linear_val } else { 0.0 },
+                    h2,
+                    inv_h,
+                    norm_num_weight,
+                    norm_den_weight,
                     log_val,
                     log_rho: nh.log10() as f32,
                     log_temp: temp.log10() as f32,
@@ -841,35 +855,54 @@ impl AdaptiveSvo {
         }
     }
 
+    /// Evaluate the pre-normalized SPH M4 numerator/denominator accumulators at `pos_kpc`
+    /// using precomputed per-cell reciprocal kernel constants (zero divisions in the hot loop).
+    #[inline]
+    fn eval_sph_accum(&self, pos_kpc: [f64; 3], candidate_cells: &[u32]) -> (f64, f64) {
+        let px = pos_kpc[0];
+        let py = pos_kpc[1];
+        let pz = pos_kpc[2];
+        let cells = &self.cells;
+        if self.is_extensive {
+            let mut num = 0.0_f64;
+            for &cid_u32 in candidate_cells {
+                let c = &cells[cid_u32 as usize];
+                let dx = px - c.x;
+                let dy = py - c.y;
+                let dz = pz - c.z;
+                let dist2 = dx * dx + dy * dy + dz * dz;
+                if dist2 >= c.h2 {
+                    continue;
+                }
+                let w_s = sph_cubic_spline(dist2.sqrt() * c.inv_h);
+                num += c.norm_num_weight * w_s;
+            }
+            (num, 0.0)
+        } else {
+            let mut num = 0.0_f64;
+            let mut den = 0.0_f64;
+            for &cid_u32 in candidate_cells {
+                let c = &cells[cid_u32 as usize];
+                let dx = px - c.x;
+                let dy = py - c.y;
+                let dz = pz - c.z;
+                let dist2 = dx * dx + dy * dy + dz * dz;
+                if dist2 >= c.h2 {
+                    continue;
+                }
+                let w_s = sph_cubic_spline(dist2.sqrt() * c.inv_h);
+                num += c.norm_num_weight * w_s;
+                den += c.norm_den_weight * w_s;
+            }
+            (num, den)
+        }
+    }
+
     /// Evaluate the exact continuous SPH M4 scalar field at any world point `pos_kpc`
     /// using `candidate_cells`. Because every brick evaluates the exact same continuous field
     /// formula at shared world coordinates, ghost aprons match adjacent bricks to `< 1e-6`.
     pub fn evaluate_continuous_point(&self, pos_kpc: [f64; 3], candidate_cells: &[u32]) -> f32 {
-        let mut num = 0.0_f64;
-        let mut den = 0.0_f64;
-        for &cid_u32 in candidate_cells {
-            let c = &self.cells[cid_u32 as usize];
-            let dx = pos_kpc[0] - c.x;
-            let dy = pos_kpc[1] - c.y;
-            let dz = pos_kpc[2] - c.z;
-            let dist2 = dx * dx + dy * dy + dz * dz;
-            let h = c.h_kpc.max(1e-4);
-            let h2 = h * h;
-            if dist2 >= h2 {
-                continue;
-            }
-            let q = dist2.sqrt() / h;
-            let w = sph_cubic_spline(q) * (M4_3D_NORM / (h2 * h));
-            if w <= 0.0 {
-                continue;
-            }
-            if self.is_extensive {
-                num += c.linear_val * c.vol_kpc3 * w;
-            } else {
-                num += c.mass_msun * c.linear_val * w;
-                den += c.mass_msun * w;
-            }
-        }
+        let (num, den) = self.eval_sph_accum(pos_kpc, candidate_cells);
 
         if self.is_extensive {
             if num > 1e-55 && num.is_finite() {
@@ -898,31 +931,7 @@ impl AdaptiveSvo {
     /// Evaluate linear density (e.g., `n_H [cm^-3]`) at any world coordinate for exact column-density
     /// integration and Beer-Lambert optical-depth verification.
     pub fn evaluate_continuous_linear(&self, pos_kpc: [f64; 3], candidate_cells: &[u32]) -> f64 {
-        let mut num = 0.0_f64;
-        let mut den = 0.0_f64;
-        for &cid_u32 in candidate_cells {
-            let c = &self.cells[cid_u32 as usize];
-            let dx = pos_kpc[0] - c.x;
-            let dy = pos_kpc[1] - c.y;
-            let dz = pos_kpc[2] - c.z;
-            let dist2 = dx * dx + dy * dy + dz * dz;
-            let h = c.h_kpc.max(1e-4);
-            let h2 = h * h;
-            if dist2 >= h2 {
-                continue;
-            }
-            let q = dist2.sqrt() / h;
-            let w = sph_cubic_spline(q) * (M4_3D_NORM / (h2 * h));
-            if w <= 0.0 {
-                continue;
-            }
-            if self.is_extensive {
-                num += c.linear_val * c.vol_kpc3 * w;
-            } else {
-                num += c.mass_msun * c.linear_val * w;
-                den += c.mass_msun * w;
-            }
-        }
+        let (num, den) = self.eval_sph_accum(pos_kpc, candidate_cells);
         if self.is_extensive {
             num.max(0.0)
         } else if den > 0.0 {
@@ -1202,9 +1211,8 @@ impl AdaptiveSvo {
         });
 
         let sub = step_subdivisions.clamp(1, 8) as f64;
+        let kappa = kappa_cm2.max(0.0);
         let mut column_cm2 = 0.0_f64;
-        let mut tau = 0.0_f64;
-        let mut transmittance = 1.0_f64;
         let mut nodes_visited = 0usize;
         let mut nodes_skipped = 0usize;
         let mut voxel_samples = 0usize;
@@ -1228,6 +1236,7 @@ impl AdaptiveSvo {
             let n_steps = ((seg_len / ds_target).ceil() as usize).max(1);
             let ds = seg_len / (n_steps as f64);
             let ds_cm = ds * KPC_CM;
+            let mut seg_val_sum = 0.0_f64;
 
             for i in 0..n_steps {
                 let t = seg_start + (i as f64 + 0.5) * ds;
@@ -1236,17 +1245,15 @@ impl AdaptiveSvo {
                     norm_ray.origin_kpc[1] + dir[1] * t,
                     norm_ray.origin_kpc[2] + dir[2] * t,
                 ];
-                let val_lin = self.evaluate_continuous_linear(pos, &node.overlap_cells);
-                voxel_samples += 1;
-                let d_col = val_lin * ds_cm;
-                column_cm2 += d_col;
-                let d_tau = kappa_cm2.max(0.0) * d_col;
-                tau += d_tau;
-                // Beer-Lambert step-size-corrected opacity across arbitrary LOD ds
-                let alpha_step = 1.0 - (-d_tau).exp();
-                transmittance *= 1.0 - alpha_step;
+                seg_val_sum += self.evaluate_continuous_linear(pos, &node.overlap_cells);
             }
+            voxel_samples += n_steps;
+            column_cm2 += seg_val_sum * ds_cm;
         }
+
+        // Exact Beer-Lambert step-size-invariant transmittance: prod exp(-d_tau_i) == exp(-sum d_tau_i)
+        let tau = kappa * column_cm2;
+        let transmittance = (-tau).exp();
 
         SvoRaymarchResult {
             column_density_cm2: column_cm2,
@@ -1290,25 +1297,47 @@ impl AdaptiveSvo {
         let ds_cm = ds * KPC_CM;
         let all_cells = &self.nodes[0].overlap_cells;
 
-        let mut column_cm2 = 0.0_f64;
-        let mut tau = 0.0_f64;
-        let mut transmittance = 1.0_f64;
+        let val_sum: f64 = if n_steps >= 64 && n_steps.saturating_mul(all_cells.len()) >= 16_384 {
+            // Deterministic chunked parallel summation in fixed chunk order
+            let n_threads = rayon::current_num_threads().max(1);
+            let chunk_size = n_steps.div_ceil(n_threads).max(16);
+            let n_chunks = n_steps.div_ceil(chunk_size);
+            let partials: Vec<f64> = (0..n_chunks)
+                .into_par_iter()
+                .map(|c| {
+                    let start = c * chunk_size;
+                    let end = (start + chunk_size).min(n_steps);
+                    let mut acc = 0.0_f64;
+                    for i in start..end {
+                        let t = t0 + (i as f64 + 0.5) * ds;
+                        let pos = [
+                            norm_ray.origin_kpc[0] + dir[0] * t,
+                            norm_ray.origin_kpc[1] + dir[1] * t,
+                            norm_ray.origin_kpc[2] + dir[2] * t,
+                        ];
+                        acc += self.evaluate_continuous_linear(pos, all_cells);
+                    }
+                    acc
+                })
+                .collect();
+            partials.iter().sum()
+        } else {
+            let mut acc = 0.0_f64;
+            for i in 0..n_steps {
+                let t = t0 + (i as f64 + 0.5) * ds;
+                let pos = [
+                    norm_ray.origin_kpc[0] + dir[0] * t,
+                    norm_ray.origin_kpc[1] + dir[1] * t,
+                    norm_ray.origin_kpc[2] + dir[2] * t,
+                ];
+                acc += self.evaluate_continuous_linear(pos, all_cells);
+            }
+            acc
+        };
 
-        for i in 0..n_steps {
-            let t = t0 + (i as f64 + 0.5) * ds;
-            let pos = [
-                norm_ray.origin_kpc[0] + dir[0] * t,
-                norm_ray.origin_kpc[1] + dir[1] * t,
-                norm_ray.origin_kpc[2] + dir[2] * t,
-            ];
-            let val_lin = self.evaluate_continuous_linear(pos, all_cells);
-            let d_col = val_lin * ds_cm;
-            column_cm2 += d_col;
-            let d_tau = kappa_cm2.max(0.0) * d_col;
-            tau += d_tau;
-            let alpha_step = 1.0 - (-d_tau).exp();
-            transmittance *= 1.0 - alpha_step;
-        }
+        let column_cm2 = val_sum * ds_cm;
+        let tau = kappa_cm2.max(0.0) * column_cm2;
+        let transmittance = (-tau).exp();
 
         SvoRaymarchResult {
             column_density_cm2: column_cm2,

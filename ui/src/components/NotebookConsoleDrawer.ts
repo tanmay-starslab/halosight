@@ -88,7 +88,7 @@ const FALLBACK_SNIPPETS: NotebookSnippetItem[] = [
     title: 'Extract O VI Column Profile',
     category: 'CGM Radial Physics',
     description:
-      'Query radial thermodynamic shells via CgsClient and plot log n_H(r) and log T(r) across the O VI ionization window.',
+      'Query radial thermodynamic shells via CgsClient and plot log nₕ(r) and log T(r) across the O VI ionization window.',
     produces_plot: true,
     code: [
       '# Extract Radial CGM Profiles & O VI Ionization Window',
@@ -115,7 +115,7 @@ const FALLBACK_SNIPPETS: NotebookSnippetItem[] = [
     title: 'Compare TNG50 vs FIRE-2 Radial Entropy',
     category: 'Cross-Suite Comparison',
     description:
-      'Compare TNG50-1 and FIRE-2 radial gas entropy profiles K(r/R_200c) with KS and Wasserstein-1 discrepancy metrics.',
+      'Compare TNG50-1 and FIRE-2 radial gas entropy profiles K(r/R₂₀₀c) with KS and Wasserstein-1 discrepancy metrics.',
     produces_plot: true,
     code: [
       '# Synchronized TNG50-1 vs FIRE-2 Multi-Simulation Entropy Comparison',

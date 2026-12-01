@@ -29,6 +29,7 @@ pub mod atlas;
 pub mod bayesian_absorber;
 pub mod blazar_neutrino;
 pub mod blind_finder;
+pub mod camels_suite;
 pub mod catalog;
 pub mod chem_evo;
 pub mod clipmap;
@@ -59,6 +60,7 @@ pub mod hih2;
 pub mod igm_eor;
 pub mod io;
 pub mod ionization;
+pub mod jwst_nebular;
 pub mod kinematics;
 pub mod lensing;
 pub mod lss_bao;
@@ -87,6 +89,7 @@ pub mod raycast;
 pub mod regions;
 pub mod reionization;
 pub mod roi;
+pub mod sed_fitter;
 pub mod selection;
 pub mod shocks;
 pub mod snapshot;
@@ -165,6 +168,11 @@ pub use blind_finder::{
     DoubletRatioCheck, FinderExportPayload, FinderPresetInfo, MatchedFilterResult,
     MatchedSystemLine, DEFAULT_CONTINUUM_POLY_ORDER, DEFAULT_DELTA_BIC_THRESHOLD,
     DEFAULT_FILTER_SCALES_KMS, DEFAULT_MAX_BIC_COMPONENTS, DEFAULT_SIGMA_THRESH,
+};
+pub use camels_suite::{
+    analyze_camels_suite, format_camels_apj_latex, format_camels_csv, CamelsAnalyzeRequest,
+    CamelsAnalyzeResult, CamelsParamsResolved, CamelsPkPoint, CamelsRadialPoint, CamelsSetKind,
+    CamelsSuite, CamelsSuitePrediction, CamelsSuiteSummary, CAMELS_H, CAMELS_OMEGA_B,
 };
 pub use catalog::{
     build_demo_tng50_bundle, detect_catalog_family, enrich_column_metadata, load_csv_catalog,
@@ -712,6 +720,15 @@ pub use radio::{
     Hi21cmProfileResult, Hi21cmRequest, RadioBand, RadioFitsLayer, SparcGalaxyPoint,
     SynchrotronMapResult, SynchrotronRequest, BTFR_INTERCEPT, BTFR_SCATTER_DEX, BTFR_SLOPE,
 };
+pub use sed_fitter::{
+    builtin_broadband_filters, builtin_sed_presets, delayed_tau_sfr_and_mw_age,
+    dust_attenuation_ratio, evaluate_sed_flux_components_ujy, find_broadband_filter,
+    format_sed_apj_latex, format_sed_csv, madau1995_igm_transmission, run_sed_mcmc,
+    surviving_mass_fraction, synthesize_mock_photometry, ujy_to_ab_mag, BroadbandFilter,
+    DustLaw as SedDustLaw, PhotometryBandInput, SedBandResidual, SedCurvePoint, SedFitterRequest,
+    SedFitterResult, SedModelParams, SedPosteriorSample, SedPosteriorSummary, SedPresetSpec,
+    SedPriorBounds,
+};
 pub use xray::{
     extract_beam_cells, synthesize_xray_microcalorimeter, XrayBeamCell, XrayInstrument,
     XrayLineComplex, XrayLineComponent, XrayLineMarker, XrayMicrocalorimeterSpectrum,
@@ -727,6 +744,22 @@ pub use xray_binary::{
     BhxrbRadialPoint, FeLineBin, FundamentalPlaneAnchor, HidTrackPoint, KerrSpinPoint,
     XrayBinaryBenchmarksBundle, XrayBinaryBibtexRef, XrayBinaryRequest, XrayBinaryResult,
     BHXRB_L_EDD_PER_MSUN, DISK_COLOR_FACTOR_FCOL, FE_KA_REST_KEV, HID_JET_LINE_HR,
+};
+pub use jwst_nebular::{
+    analyze_jwst_nebular, balmer_decrement_ebv, calzetti00_k_lambda, cardelli89_k_lambda,
+    classify_bpt_nii as jwst_classify_bpt_nii, classify_vo87_oi, classify_vo87_sii,
+    classify_whan as jwst_classify_whan, compute_direct_te_metallicity,
+    compute_strong_line_metallicity, deredden_flux, direct_te_oiii_k, doublet_electron_density,
+    dust_k_lambda, electron_density_oii, electron_density_sii, format_jwst_nebular_apj_latex,
+    format_jwst_nebular_csv, get_jwst_nebular_presets, jwst_highz_bpt_nii_curve,
+    jwst_highz_bpt_shift, kauffmann03_bpt_nii, kewley01_bpt_nii, kewley01_vo87_oi,
+    kewley01_vo87_sii, kewley06_sy_liner_oi, kewley06_sy_liner_sii, oii_ratio_from_ne,
+    sample_diagnostic_curves, schawinski07_sy_liner_nii, sii_ratio_from_ne, BenchmarkPlotPoint,
+    BptNiiClass, CurvePoint, DensityRegime, DiagnosticClassification, DiagnosticCurves,
+    DirectTeResult, DustExtinctionResult, DustLaw as JwstDustLaw, ElectronDensityEstimate,
+    JwstNebularAnalysisResult, JwstNebularPresetId, JwstNebularPresetSpec, JwstNebularRequest,
+    NebularLineFluxes, StrongLineMetallicity, Vo87Class, WhanClass, BALMER_CASE_B_HA_HB,
+    OIII_5007_4959_RATIO,
 };
 pub use xrism_sz::{
     analytical_beta_model_compton_y, cie_fe_k_emissivities, compute_hse_mass_profile,

@@ -1645,7 +1645,7 @@ export class MultiSimCompareModal {
       `−${d.residual_abs_max.toFixed(1)} (B > A)`,
       '0.0',
       `+${d.residual_abs_max.toFixed(1)} (A > B)`,
-      'Signed Residual Δ = log_10(A) − log_10(B) [dex]',
+      'Signed Residual Δ = log₁₀(A) − log₁₀(B) [dex]',
     );
 
     // Suite physics context footer when vertical headroom exists
@@ -1810,12 +1810,12 @@ export class MultiSimCompareModal {
     // Axis labels
     const yTitle =
       this.radialMetric === 'T'
-        ? 'log_10(T / K)'
+        ? 'log₁₀(T / K)'
         : this.radialMetric === 'K'
-          ? 'log_10(K / keV cm^2)'
+          ? 'log₁₀(K / keV cm²)'
           : this.radialMetric === 'Z'
-            ? 'log_10(Z / Z_sun)'
-            : 'log_10(n_e / cm^-3)';
+            ? 'log₁₀(Z / Z☉)'
+            : 'log₁₀(nₑ / cm⁻³)';
     drawMathText(ctx, 'r / R_200c', pad.l + pw * 0.5, h - 3, {
       size: 10,
       color: ink,
