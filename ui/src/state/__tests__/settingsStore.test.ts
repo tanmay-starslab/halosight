@@ -11,11 +11,14 @@ import {
   clearAiProviderApiKey,
   clearAiSessionApiKey,
   clearAllAiProviderApiKeys,
+  filterAllowedAiTools,
+  findBlockedAiTools,
   getAiKeyStorageMode,
   getAiProviderApiKey,
   getAiSessionApiKey,
   getDefaultSettings,
   isAiSessionStorageOptIn,
+  isAiToolAllowed,
   resolveAiFallbackChain,
   sanitizeAiApiKey,
   sanitizeBaseUrl,
@@ -580,5 +583,76 @@ describe('settingsStore', () => {
       /padding:\s*2px\s+4px/.test(linkBtnMatch[0]),
       '.settings-link-btn must provide non-zero padding',
     );
+  });
+
+  it('preserves omitted aiProfiles and aiToolAllowlist entries on partial importJson()', () => {
+    const env = installFakeDom();
+    try {
+      settingsStore.reset();
+
+      // Customize multiple provider profiles and allowlist entries
+      settingsStore.updateAiProviderProfile('anthropic', {
+        baseUrl: 'https://anthropic.custom.example/v1',
+        modelId: 'claude-opus-4-20250514',
+        temperature: 0.7,
+        maxOutputTokens: 8192,
+      });
+      settingsStore.updateAiProviderProfile('openai', {
+        baseUrl: 'https://openai.custom.example/v1',
+        modelId: 'gpt-4.1',
+        temperature: 0.5,
+      });
+      settingsStore.updateAiProviderProfile('ollama', {
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        modelId: 'qwen2.5:14b',
+      });
+      settingsStore.setAiToolAllowed('slurm', true);
+
+      // Import a partial payload touching only openai.modelId and export allowlist
+      const res = settingsStore.importJson(
+        JSON.stringify({
+          aiProfiles: {
+            openai: { modelId: 'gpt-4.1-mini' },
+          },
+          aiToolAllowlist: {
+            export: false,
+          },
+        }),
+      );
+      assert.equal(res.ok, true);
+
+      const st = settingsStore.get();
+      // Omitted provider profiles must remain intact
+      assert.equal(st.aiProfiles.anthropic.baseUrl, 'https://anthropic.custom.example/v1');
+      assert.equal(st.aiProfiles.anthropic.modelId, 'claude-opus-4-20250514');
+      assert.equal(st.aiProfiles.anthropic.temperature, 0.7);
+      assert.equal(st.aiProfiles.anthropic.maxOutputTokens, 8192);
+      assert.equal(st.aiProfiles.ollama.baseUrl, 'http://127.0.0.1:11434/v1');
+      assert.equal(st.aiProfiles.ollama.modelId, 'qwen2.5:14b');
+
+      // Partially updated provider preserves its omitted fields
+      assert.equal(st.aiProfiles.openai.modelId, 'gpt-4.1-mini');
+      assert.equal(st.aiProfiles.openai.baseUrl, 'https://openai.custom.example/v1');
+      assert.equal(st.aiProfiles.openai.temperature, 0.5);
+
+      // Partial allowlist preserves omitted customized entries
+      assert.equal(st.aiToolAllowlist.export, false);
+      assert.equal(st.aiToolAllowlist.slurm, true);
+      assert.equal(st.aiToolAllowlist.raycast, true);
+
+      // Allowlist enforcement helpers reflect the updated state
+      assert.equal(isAiToolAllowed('export'), false);
+      assert.equal(isAiToolAllowed('slurm'), true);
+      assert.equal(isAiToolAllowed('unknown_tool'), false);
+      assert.deepEqual(findBlockedAiTools(['raycast', 'export', 'export']), ['export']);
+      assert.deepEqual(
+        filterAllowedAiTools([{ name: 'raycast' }, { name: 'export' }]).map((t) => t.name),
+        ['raycast'],
+      );
+
+      settingsStore.reset();
+    } finally {
+      env.restore();
+    }
   });
 });

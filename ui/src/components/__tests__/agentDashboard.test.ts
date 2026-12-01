@@ -7,9 +7,15 @@ import {
   AGENT_DASHBOARD_TABS,
   TRIGGER_LABELS,
   agentDashboardTabId,
+  filterAgentManifest,
   formatByteSize,
+  validateAgentAutomationExecution,
+  validateAgentTaskExecution,
+  type AiSkill,
+  type AiToolsManifest,
 } from '../AgentDashboardModal';
 import { resolveFocusTrapTarget } from '../LabsHubModal';
+import { getDefaultAiToolAllowlist } from '../../state/settingsStore';
 
 const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -108,5 +114,144 @@ describe('AgentDashboardModal (Orca-Style AI Science Workspace)', () => {
     assert.ok(code.includes('resolveFocusTrapTarget('), 'must delegate wrap-around to resolveFocusTrapTarget');
     assert.ok(code.includes('this.dialogEl.contains(active)'), 'focus trap must check containment in .agent-ws-dialog');
     assert.ok(code.includes('dialog.tabIndex = -1'), '.agent-ws-dialog must be programmatically focusable as fallback');
+  });
+
+  it('enforces aiToolAllowlist across tasks, skills, automations, and MCP manifest and listens for cgs:ai-config-changed', () => {
+    const skills: AiSkill[] = [
+      {
+        id: 'cgm-absorber-census',
+        title: 'CGM Absorber Census',
+        description: 'Census skill',
+        source: 'builtin',
+        tools: ['survey', 'raycast', 'export'],
+        body: '# Census',
+      },
+      {
+        id: 'read-only-ray',
+        title: 'Read-Only Ray',
+        description: 'Raycast only',
+        source: 'user',
+        tools: ['raycast'],
+        body: '# Ray',
+      },
+    ];
+
+    const allowlist = { ...getDefaultAiToolAllowlist(), export: false };
+
+    // Direct task execution with disabled write-capable tool (`export`) is blocked
+    const exportTask = validateAgentTaskExecution({ tool: 'export' }, skills, allowlist);
+    assert.equal(exportTask.allowed, false);
+    if (!exportTask.allowed) {
+      assert.deepEqual(exportTask.blockedTools, ['export']);
+    }
+
+    // Direct task execution with default-disabled HPC tool (`slurm`) is blocked
+    const slurmTask = validateAgentTaskExecution({ tool: 'slurm' }, skills, allowlist);
+    assert.equal(slurmTask.allowed, false);
+    if (!slurmTask.allowed) {
+      assert.deepEqual(slurmTask.blockedTools, ['slurm']);
+    }
+
+    // Running a skill that depends on disabled `export` is blocked even if primary tool is `survey`
+    const blockedSkillTask = validateAgentTaskExecution(
+      { skill_id: 'cgm-absorber-census', tool: 'survey' },
+      skills,
+      allowlist,
+    );
+    assert.equal(blockedSkillTask.allowed, false);
+    if (!blockedSkillTask.allowed) {
+      assert.deepEqual(blockedSkillTask.blockedTools, ['export']);
+    }
+
+    // Running an allowed read-only skill is permitted
+    const okSkillTask = validateAgentTaskExecution(
+      { skill_id: 'read-only-ray', tool: 'raycast' },
+      skills,
+      allowlist,
+    );
+    assert.equal(okSkillTask.allowed, true);
+
+    // Enabling an automation referencing disabled `export` (directly or via skill) is blocked
+    const blockedAuto = validateAgentAutomationExecution(
+      {
+        enabled: true,
+        steps: [
+          { kind: 'skill', target: 'cgm-absorber-census' },
+          { kind: 'tool', target: 'export' },
+        ],
+      },
+      skills,
+      allowlist,
+    );
+    assert.equal(blockedAuto.allowed, false);
+    if (!blockedAuto.allowed) {
+      assert.deepEqual(blockedAuto.blockedTools, ['export']);
+    }
+
+    // Disabling an automation is always permitted even when its tools are blocked
+    const disableAuto = validateAgentAutomationExecution(
+      {
+        enabled: false,
+        steps: [{ kind: 'tool', target: 'export' }],
+      },
+      skills,
+      allowlist,
+    );
+    assert.equal(disableAuto.allowed, true);
+
+    // Copied MCP manifest excludes disabled tools
+    const manifest: AiToolsManifest = {
+      schema_version: '2025-03-26',
+      server: 'cosmic-gas-studio/test',
+      mcp_compatible: true,
+      tools: [
+        {
+          name: 'raycast',
+          title: 'Cast Ray',
+          category: 'spectroscopy',
+          method: 'POST',
+          endpoint: '/api/raycast',
+          description: 'Raycast',
+          read_only: true,
+          requires_confirmation: false,
+          input_schema: {},
+        },
+        {
+          name: 'export',
+          title: 'Export',
+          category: 'export',
+          method: 'POST',
+          endpoint: '/api/spectrum/export',
+          description: 'Export',
+          read_only: false,
+          requires_confirmation: false,
+          input_schema: {},
+        },
+      ],
+    };
+    const filtered = filterAgentManifest(manifest, allowlist);
+    assert.deepEqual(
+      filtered.tools.map((t) => t.name),
+      ['raycast'],
+    );
+
+    // Structural wiring checks on AgentDashboardModal.ts
+    const code = readSrc('components/AgentDashboardModal.ts');
+    assert.ok(
+      code.includes("window.addEventListener('cgs:ai-config-changed', this.onAiConfigChanged)"),
+      'AgentDashboardModal must listen for cgs:ai-config-changed events',
+    );
+    assert.ok(
+      code.includes('validateAgentTaskExecution(payload, this.skills, this.toolAllowlist)'),
+      'createTask must enforce aiToolAllowlist before calling /api/ai/tasks',
+    );
+    assert.ok(
+      code.includes('validateAgentAutomationExecution(payload, this.skills, this.toolAllowlist)'),
+      'saveAutomation must enforce aiToolAllowlist before calling /api/ai/automations',
+    );
+    assert.ok(
+      code.includes('filterAgentManifest(this.manifest, this.toolAllowlist)'),
+      'Copy Manifest must filter out disabled tools',
+    );
   });
 });

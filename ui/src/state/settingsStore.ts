@@ -762,6 +762,46 @@ export function sanitizeAiToolAllowlist(
   return out;
 }
 
+/** Check whether a tool ID is permitted by the active (or supplied) AI tool allowlist. Fail-closed for unknown tools. */
+export function isAiToolAllowed(
+  toolId: string,
+  allowlist?: Record<AiToolId, boolean>,
+): boolean {
+  const normalized = typeof toolId === 'string' ? toolId.trim().toLowerCase() : '';
+  if (!normalized) return false;
+  const list = allowlist ?? settingsStore.get().aiToolAllowlist;
+  if (Object.prototype.hasOwnProperty.call(list, normalized)) {
+    return Boolean(list[normalized as AiToolId]);
+  }
+  return false;
+}
+
+/** Return deduplicated tool IDs from `toolIds` that are blocked by the AI tool allowlist. */
+export function findBlockedAiTools(
+  toolIds: readonly string[],
+  allowlist?: Record<AiToolId, boolean>,
+): string[] {
+  const seen = new Set<string>();
+  const blocked: string[] = [];
+  for (const raw of toolIds) {
+    const normalized = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    if (!isAiToolAllowed(normalized, allowlist)) {
+      blocked.push(normalized);
+    }
+  }
+  return blocked;
+}
+
+/** Filter a list of tool specs to only those enabled in the AI tool allowlist. */
+export function filterAllowedAiTools<T extends { name: string }>(
+  tools: readonly T[],
+  allowlist?: Record<AiToolId, boolean>,
+): T[] {
+  return tools.filter((t) => isAiToolAllowed(t.name, allowlist));
+}
+
 export function resolveAiFallbackChain(
   primary: AiProviderId,
   fallback: AiFallbackProviderId,
@@ -849,6 +889,8 @@ export function getDefaultSettings(): StudioSettings {
 export function sanitizeSettingsPatch(
   raw: Record<string, unknown>,
   currentProvider?: AiProviderId,
+  currentProfiles?: Record<AiProviderId, AiProviderProfile>,
+  currentAllowlist?: Record<AiToolId, boolean>,
 ): Partial<StudioSettings> {
   const out: Partial<StudioSettings> = {};
   if (typeof raw.tooltipsEnabled === 'boolean') out.tooltipsEnabled = raw.tooltipsEnabled;
@@ -913,9 +955,10 @@ export function sanitizeSettingsPatch(
   if (raw.aiProfiles && typeof raw.aiProfiles === 'object' && !Array.isArray(raw.aiProfiles)) {
     const rawProfiles = raw.aiProfiles as Record<string, unknown>;
     const defaults = getDefaultAiProfiles();
+    const baseProfiles = currentProfiles ?? defaults;
     const profiles = {} as Record<AiProviderId, AiProviderProfile>;
     for (const p of AI_PROVIDER_ORDER) {
-      profiles[p] = sanitizeAiProviderProfile(p, rawProfiles[p], defaults[p]);
+      profiles[p] = sanitizeAiProviderProfile(p, rawProfiles[p], baseProfiles[p] ?? defaults[p]);
     }
     out.aiProfiles = profiles;
   }
@@ -925,7 +968,7 @@ export function sanitizeSettingsPatch(
     typeof raw.aiToolAllowlist === 'object' &&
     !Array.isArray(raw.aiToolAllowlist)
   ) {
-    out.aiToolAllowlist = sanitizeAiToolAllowlist(raw.aiToolAllowlist);
+    out.aiToolAllowlist = sanitizeAiToolAllowlist(raw.aiToolAllowlist, currentAllowlist);
   }
   if (isValidAiFallbackProvider(raw.aiFallbackProvider)) {
     out.aiFallbackProvider =
@@ -1089,6 +1132,8 @@ export class SettingsStore {
     const sanitized = sanitizeSettingsPatch(
       partial as Record<string, unknown>,
       this.state.aiProvider,
+      this.state.aiProfiles,
+      this.state.aiToolAllowlist,
     );
     if (Object.keys(sanitized).length === 0) return;
 
@@ -1151,7 +1196,12 @@ export class SettingsStore {
         root.settings && typeof root.settings === 'object' && !Array.isArray(root.settings)
           ? (root.settings as Record<string, unknown>)
           : root;
-      const sanitized = sanitizeSettingsPatch(candidate, this.state.aiProvider);
+      const sanitized = sanitizeSettingsPatch(
+        candidate,
+        this.state.aiProvider,
+        this.state.aiProfiles,
+        this.state.aiToolAllowlist,
+      );
       if (Object.keys(sanitized).length === 0) {
         return { ok: false, appliedKeys: [], error: 'No recognized settings found in JSON' };
       }
