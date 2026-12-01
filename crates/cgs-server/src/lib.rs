@@ -849,6 +849,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(ai_workspace::openrouter_pkce_exchange_handler),
         )
         .route("/api/ai/execute", post(ai_workspace::execute_post_handler))
+        .route(
+            "/api/ai/agent/plan-and-run",
+            post(ai_workspace::agent_plan_and_run_handler),
+        )
         .route("/api/check-update", get(routes_system::check_update_handler))
         .route("/api/telemetry", get(routes_system::telemetry_handler))
         .route("/api/perf/telemetry", get(perf_api::perf_telemetry_handler))
