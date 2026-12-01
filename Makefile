@@ -1,4 +1,4 @@
-# Cosmic Gas Studio — Developer & Verification Makefile
+# HaloSight — Developer & Verification Makefile
 # Run `make help` for available targets.
 
 SHELL := /usr/bin/env bash
@@ -15,7 +15,7 @@ QA_OUT ?= qa-gallery
 .PHONY: help setup dev check test qa bench desktop icons clean
 
 help:
-	@echo "Cosmic Gas Studio — Makefile Targets"
+	@echo "HaloSight — Makefile Targets"
 	@echo "  make setup    Install UI dependencies and build release workspace + UI bundle"
 	@echo "  make dev      Build UI if needed and start cgs-server on http://127.0.0.1:$(PORT)"
 	@echo "  make check    Full CI parity: cargo clippy (-D warnings), cargo test, tsc + vite build"
@@ -23,8 +23,8 @@ help:
 	@echo "  make qa       Run 68-step Playwright visual regression, a11y & SSD cache suite"
 	@echo "  make bench    Run release-mode cgs-cli physics & voxelization benchmarks"
 	@echo "  make desktop  Build native Tauri 2.0 desktop installer bundle"
-	@echo "  make icons    Regenerate supersampled native OS app icons (PNG, ICO, ICNS)"
-	@echo "  make clean    Remove build artifacts (target/, ui/dist/, qa-gallery/)"
+	@echo "  make icons    Regenerate native OS app icons (PNG, ICO, ICNS) from HaloSight artwork"
+	@echo "  make clean    Remove build artifacts (target/, src-tauri/target/, ui/dist/, qa-gallery/)"
 
 setup:
 	cd ui && $(NPM) ci && $(NPM) run build
@@ -53,7 +53,6 @@ bench:
 	./target/release/cgs bench --cells 200000 --resolution 128
 
 desktop:
-	cd ui && $(NPM) ci && $(NPM) run build
 	cd src-tauri && $(CARGO) tauri build
 
 icons:
@@ -61,4 +60,4 @@ icons:
 
 clean:
 	$(CARGO) clean
-	rm -rf ui/dist $(QA_OUT)
+	rm -rf src-tauri/target ui/dist $(QA_OUT)

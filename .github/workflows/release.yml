@@ -70,15 +70,34 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: v__VERSION__
-          releaseName: "Cosmic Gas Studio v__VERSION__"
+          releaseName: "HaloSight v__VERSION__"
           releaseBody: |
-            ### Cosmic Gas Studio v__VERSION__
+            ### HaloSight v__VERSION__
 
             **Standalone Native Desktop Installers** (bundled with the pure-Rust `cgs-core` engine + embedded `cgs-server` + CLOUDY c17.03 12-line emission LUT):
             - **macOS (Apple Silicon M1/M2/M3/M4)**: `.dmg` (`aarch64`)
             - **macOS (Intel)**: `.dmg` (`x64`)
             - **Windows (x64)**: `.msi` / NSIS `.exe`
             - **Linux (x64)**: `.AppImage` / `.deb`
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: publish-tauri
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Undraft release once all platform builds succeed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')
+          TAG="v${VERSION}"
+          echo "Publishing draft release ${TAG}..."
+          gh release edit "${TAG}" --draft=false
