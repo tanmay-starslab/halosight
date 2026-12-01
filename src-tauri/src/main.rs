@@ -19,7 +19,7 @@ fn build_native_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
     let session = MenuItemBuilder::with_id("menu:session", "Save / Load Research Session…")
         .accelerator("CmdOrCtrl+S")
         .build(handle)?;
-    let quit_item = PredefinedMenuItem::quit(handle, Some("Quit Cosmic Gas Studio"))?;
+    let quit_item = PredefinedMenuItem::quit(handle, Some("Quit HaloSight"))?;
 
     let file_menu = SubmenuBuilder::new(handle, "File")
         .item(&open_hdf5)
@@ -78,7 +78,7 @@ fn build_native_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
 
     #[cfg(target_os = "macos")]
     let builder = {
-        let app_menu = SubmenuBuilder::new(handle, "Cosmic Gas Studio")
+        let app_menu = SubmenuBuilder::new(handle, "HaloSight")
             .about(None)
             .separator()
             .services()

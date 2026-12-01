@@ -7,25 +7,13 @@ import { uisfx } from '../utils/uisfx';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
-export const GITHUB_REPO_URL = 'https://github.com/tanmay-starslab/cosmic-gas-studio';
+export const GITHUB_REPO_URL = 'https://github.com/tanmay-starslab/halosight';
 
 const THEME_SUN_SVG = iconSvg('sun', 13);
 const THEME_MOON_SVG = iconSvg('moon', 13);
 const ASK_ICON_SVG = iconSvg('ask', 13);
 const SETTINGS_ICON_SVG = iconSvg('settings', 14);
 const SIDEBAR_ICON_SVG = iconSvg('sidebar', 14);
-
-export const COSMIC_LOGO_SVG = `
-<svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-  <ellipse cx="12" cy="12" rx="9.5" ry="5.6" transform="rotate(-24 12 12)" stroke="currentColor" stroke-width="1.35" opacity="0.88"/>
-  <ellipse cx="12" cy="12" rx="5.2" ry="3.0" transform="rotate(-24 12 12)" stroke="var(--gold)" stroke-width="1.15" opacity="0.85"/>
-  <line x1="2.5" y1="18.2" x2="21.5" y2="5.8" stroke="var(--gold)" stroke-width="1.35" stroke-linecap="round"/>
-  <line x1="7.2" y1="13.8" x2="8.5" y2="15.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
-  <line x1="11.4" y1="11.0" x2="12.7" y2="13.0" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
-  <line x1="15.6" y1="8.3" x2="16.9" y2="10.3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
-  <circle cx="12" cy="12" r="1.7" fill="currentColor"/>
-</svg>
-`;
 
 export interface TopHeaderActions {
   onRecenter: () => void;
