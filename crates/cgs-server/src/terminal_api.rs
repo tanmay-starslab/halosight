@@ -243,6 +243,77 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
     (buf, truncated)
 }
 
+/// Send `SIGKILL` to the dedicated Unix process group (`-pgid`).
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    // SAFETY: POSIX `kill(-pgid, SIGKILL)` with `pgid > 1` targets only the
+    // dedicated process group created via `Command::process_group(0)`.
+    // Guarding `pgid > 1` guarantees `-pgid <= -2` (never 0 or -1).
+    extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const SIGKILL: std::ffi::c_int = 9;
+    if let Ok(pgid) = i32::try_from(pid) {
+        if pgid > 1 {
+            unsafe {
+                let _ = kill(-pgid, SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
+
+/// RAII guard that ensures the child's entire Unix process group is killed and
+/// background pipe-reader tasks are aborted if the handler times out or is
+/// dropped (e.g. on HTTP client disconnect).
+struct ProcessGroupGuard {
+    pgid: Option<u32>,
+    stdout_abort: tokio::task::AbortHandle,
+    stderr_abort: tokio::task::AbortHandle,
+    active: bool,
+}
+
+impl ProcessGroupGuard {
+    fn new(
+        pgid: Option<u32>,
+        stdout_abort: tokio::task::AbortHandle,
+        stderr_abort: tokio::task::AbortHandle,
+    ) -> Self {
+        Self {
+            pgid,
+            stdout_abort,
+            stderr_abort,
+            active: true,
+        }
+    }
+
+    fn kill_group(&self) {
+        if let Some(pid) = self.pgid {
+            kill_process_group(pid);
+        }
+    }
+
+    fn abort_readers(&self) {
+        self.stdout_abort.abort();
+        self.stderr_abort.abort();
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.kill_group();
+            self.abort_readers();
+        }
+    }
+}
+
 /// `POST /api/terminal/exec`
 pub async fn terminal_exec_handler(
     State(state): State<AppState>,
@@ -309,6 +380,12 @@ pub async fn terminal_exec_handler(
     {
         cmd.arg("-c").arg(command);
     }
+    #[cfg(unix)]
+    {
+        // Isolate the shell and all descendants in their own process group so
+        // timeout or client-disconnect cleanup can SIGKILL the entire tree (-pgid).
+        cmd.process_group(0);
+    }
 
     cmd.current_dir(&cwd)
         .stdin(Stdio::null())
@@ -336,6 +413,7 @@ pub async fn terminal_exec_handler(
         }
     };
 
+    let child_pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -352,6 +430,12 @@ pub async fn terminal_exec_handler(
         }
     });
 
+    let mut guard = ProcessGroupGuard::new(
+        child_pid,
+        stdout_task.abort_handle(),
+        stderr_task.abort_handle(),
+    );
+
     let wait_result =
         tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await;
 
@@ -359,14 +443,40 @@ pub async fn terminal_exec_handler(
         Ok(Ok(status)) => (status.code(), false),
         Ok(Err(_)) => (None, false),
         Err(_) => {
+            guard.kill_group();
             let _ = child.kill().await;
-            let _ = child.wait().await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
             (None, true)
         }
     };
 
-    let (mut stdout_bytes, stdout_trunc) = stdout_task.await.unwrap_or_default();
-    let (mut stderr_bytes, stderr_trunc) = stderr_task.await.unwrap_or_default();
+    // Bound pipe draining so a descendant holding stdout/stderr open cannot hang
+    // the handler past the timeout.
+    let drain_budget = if timed_out {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_secs(2)
+    };
+    let ((mut stdout_bytes, stdout_trunc), (mut stderr_bytes, stderr_trunc)) =
+        match tokio::time::timeout(drain_budget, async {
+            let (out, err) = tokio::join!(stdout_task, stderr_task);
+            (out.unwrap_or_default(), err.unwrap_or_default())
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(_) => {
+                guard.kill_group();
+                guard.abort_readers();
+                ((Vec::new(), false), (Vec::new(), false))
+            }
+        };
+
+    if timed_out {
+        guard.kill_group();
+        guard.abort_readers();
+    }
+    guard.disarm();
 
     // Enforce combined 512 KiB cap across stdout + stderr.
     let mut truncated = stdout_trunc || stderr_trunc;
@@ -642,5 +752,150 @@ mod tests {
         assert!(!should_redact_env_key("PATH"));
         assert!(!should_redact_env_key("HOME"));
         assert!(!should_redact_env_key("USER"));
+    }
+
+    #[cfg(unix)]
+    fn is_pid_alive(pid: i32) -> bool {
+        extern "C" {
+            fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        // SAFETY: signal 0 checks process existence without delivering a signal.
+        unsafe { kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_exec_kills_backgrounded_child_process_group_on_timeout() {
+        let state = test_state().with_terminal_enabled(true);
+        let app = build_router(state);
+
+        let pid_file = std::env::temp_dir().join(format!(
+            "cgs-terminal-bg-timeout-{}.pid",
+            std::process::id()
+        ));
+        let pid_tmp = pid_file.with_extension("pid.tmp");
+        let _ = std::fs::remove_file(&pid_file);
+        let _ = std::fs::remove_file(&pid_tmp);
+
+        let cmd = format!(
+            "sleep 300 & pid=$!; echo \"$pid\" > '{}' && mv '{}' '{}'; wait",
+            pid_tmp.display(),
+            pid_tmp.display(),
+            pid_file.display()
+        );
+        let payload = serde_json::json!({
+            "command": cmd,
+            "timeout_secs": 1,
+        });
+
+        let started = Instant::now();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/exec")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!(body["timed_out"], true);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "handler hung past timeout on backgrounded child: elapsed={elapsed:?}"
+        );
+
+        let bg_pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("background child pid file should have been written")
+            .trim()
+            .parse()
+            .expect("background child pid should be an integer");
+        let _ = std::fs::remove_file(&pid_file);
+        let _ = std::fs::remove_file(&pid_tmp);
+
+        // Allow brief kernel reaping window after SIGKILL to -pgid.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while is_pid_alive(bg_pid) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !is_pid_alive(bg_pid),
+            "backgrounded child pid {bg_pid} survived process-group SIGKILL on timeout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_exec_drop_guard_kills_process_group_on_client_disconnect() {
+        let state = test_state().with_terminal_enabled(true);
+        let app = build_router(state);
+
+        let pid_file = std::env::temp_dir().join(format!(
+            "cgs-terminal-bg-disconnect-{}.pid",
+            std::process::id()
+        ));
+        let pid_tmp = pid_file.with_extension("pid.tmp");
+        let _ = std::fs::remove_file(&pid_file);
+        let _ = std::fs::remove_file(&pid_tmp);
+
+        let cmd = format!(
+            "sleep 300 & pid=$!; echo \"$pid\" > '{}' && mv '{}' '{}'; wait",
+            pid_tmp.display(),
+            pid_tmp.display(),
+            pid_file.display()
+        );
+        let payload = serde_json::json!({
+            "command": cmd,
+            "timeout_secs": 30,
+        });
+
+        let handle = tokio::spawn(async move {
+            app.oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/exec")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+        });
+
+        // Wait until the backgrounded `sleep 300` has spawned and written its PID.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        let mut bg_pid: Option<i32> = None;
+        while Instant::now() < wait_deadline {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                if let Ok(parsed) = raw.trim().parse::<i32>() {
+                    if parsed > 1 {
+                        bg_pid = Some(parsed);
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let bg_pid = bg_pid.expect("backgrounded child pid file should appear before disconnect");
+
+        // Simulate HTTP client disconnect by aborting/dropping the request future.
+        handle.abort();
+        let _ = handle.await;
+
+        let _ = std::fs::remove_file(&pid_file);
+        let _ = std::fs::remove_file(&pid_tmp);
+
+        let kill_deadline = Instant::now() + Duration::from_secs(2);
+        while is_pid_alive(bg_pid) && Instant::now() < kill_deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !is_pid_alive(bg_pid),
+            "backgrounded child pid {bg_pid} survived client disconnect drop guard"
+        );
     }
 }
