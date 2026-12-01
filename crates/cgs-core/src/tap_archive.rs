@@ -1478,7 +1478,10 @@ pub fn velocity_offset_kms(z_abs: f64, z_gal: f64) -> f64 {
 /// Estimate virial radius $R_{200}$ [kpc] from stellar mass $\log_{10}(M_\star / M_\odot)$ and $z$
 /// using a smooth Moster+13-inspired SMHM scaling when `r200_kpc` is not explicitly provided.
 pub fn estimate_r200_kpc(log_mstar: Option<f64>, redshift: f64) -> f64 {
-    let lm = log_mstar.unwrap_or(10.5).clamp(7.5, 12.2);
+    let lm = log_mstar
+        .filter(|v| v.is_finite())
+        .unwrap_or(10.5)
+        .clamp(7.5, 12.2);
     // Approximate log10(M200 / Msun) from stellar mass around the knee log M* ~ 10.6 -> log M200 ~ 12.1
     let log_m200 = if lm <= 10.6 {
         12.1 + 0.52 * (lm - 10.6)
@@ -1487,7 +1490,12 @@ pub fn estimate_r200_kpc(log_mstar: Option<f64>, redshift: f64) -> f64 {
     };
     let m200 = 10.0_f64.powf(log_m200);
     // Planck18 E(z)
-    let ez2 = 0.315 * (1.0 + redshift.max(0.0)).powi(3) + 0.685;
+    let z_safe = if redshift.is_finite() {
+        redshift.max(0.0)
+    } else {
+        0.0
+    };
+    let ez2 = 0.315 * (1.0 + z_safe).powi(3) + 0.685;
     // rho_crit(0) = 1.262e2 Msun / kpc^3 for H0 = 67.4 km/s/Mpc
     let rho_crit_z = 126.2 * ez2;
     let r200_3 = (3.0 * m200) / (4.0 * std::f64::consts::PI * 200.0 * rho_crit_z);
@@ -1893,5 +1901,33 @@ mod tests {
         // Exact analytical check on velocity offset: z_gal=0.2, z_abs=0.2004 -> dv = c*0.0004/1.2 ≈ 99.93 km/s
         let dv = velocity_offset_kms(0.2004, 0.2000);
         assert!((dv - 99.9308).abs() < 0.05);
+    }
+
+    #[test]
+    fn estimate_r200_kpc_guards_non_finite_log_mstar_and_redshift() {
+        let fiducial = estimate_r200_kpc(None, 0.0);
+        assert!(fiducial.is_finite() && (25.0..=2500.0).contains(&fiducial));
+
+        for bad_lm in [Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY)] {
+            let r = estimate_r200_kpc(bad_lm, 0.0);
+            assert!(
+                (r - fiducial).abs() < 1e-12,
+                "non-finite log_mstar {:?} should fall back to default 10.5 -> {}, got {}",
+                bad_lm,
+                fiducial,
+                r
+            );
+        }
+
+        for bad_z in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let r = estimate_r200_kpc(Some(10.5), bad_z);
+            assert!(
+                (r - fiducial).abs() < 1e-12,
+                "non-finite redshift {:?} should fall back to z=0 -> {}, got {}",
+                bad_z,
+                fiducial,
+                r
+            );
+        }
     }
 }
