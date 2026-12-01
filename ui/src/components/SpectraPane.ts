@@ -20,6 +20,17 @@ import {
 } from '../api/client';
 import { decimateMinMaxEnvelope } from '../lib/spectralDecimation';
 import {
+  SPECTRA_INTUITION_CARD_IDS,
+  getScienceExplainer,
+  getScienceExplainerForIon,
+  readExplainerCollapsed,
+  readShowExplanationsOverride,
+  shouldDisplayPhysicalIntuition,
+  subscribeShowExplanations,
+  toggleShowExplanationsPreference,
+  writeExplainerCollapsed,
+} from '../lib/scienceExplainer';
+import {
   clearPinnedRef,
   cloneIonSpectra,
   formatShortCompareLabel,
@@ -2516,6 +2527,17 @@ export class SpectraPane {
   private pinnedRef: PinnedComparisonRef | null = getPinnedRef();
   private unsubComparison!: () => void;
   private unsubObservatory!: () => void;
+  private unsubShowExplanations!: () => void;
+  private intuitionStripEl!: HTMLElement;
+  private intuitionBodyEl!: HTMLElement;
+  private intuitionToggleBtn!: HTMLButtonElement;
+  private intuitionObservableEl!: HTMLElement;
+  private intuitionRegimeEl!: HTMLElement;
+  private intuitionTextEl!: HTMLElement;
+  private intuitionPillsEl!: HTMLElement;
+  private showExplanationsBtn: HTMLButtonElement | null = null;
+  private intuitionCollapsed = false;
+  private manualIntuitionCardId: string | null = null;
   private unsubSelection!: () => void;
   private subsetContribStripEl!: HTMLElement;
   private subsetContribBadgeEl!: HTMLElement;
@@ -2600,16 +2622,17 @@ export class SpectraPane {
       const detail = (ev as CustomEvent<{ ionId?: string } | null>).detail;
       const ionId = detail?.ionId;
       if (!ionId) return;
-      this.selectedIonId = ionId;
       this.zoomIonId = ionId;
-      this.notifyIonFocusChange(ionId);
+      this.setSelectedIonId(ionId);
       this.syncInspector();
       this.syncDetectabilityIonSelection();
       this.syncSelectedHighlight();
       this.draw();
     };
+    this.intuitionCollapsed = readExplainerCollapsed('spectra');
     this.render();
     this.syncControls(store.get());
+    this.syncPhysicalIntuition(store.get().uiMode);
     this.syncObservatoryUi(getObservatoryState());
     this.syncProvenance(store.get());
     this.syncComparisonUi();
@@ -2643,6 +2666,9 @@ export class SpectraPane {
       this.syncEmissionSbStrip(store.get());
       this.draw();
     });
+    this.unsubShowExplanations = subscribeShowExplanations(() => {
+      this.syncPhysicalIntuition(store.get().uiMode);
+    });
     window.addEventListener('message', this.onWindowMessageBound);
     window.addEventListener('cgs:select-sightline', this.onSelectSightlineBound);
     window.addEventListener('cgs:step-sightline', this.onStepSightlineBound);
@@ -2651,6 +2677,9 @@ export class SpectraPane {
 
     store.subscribe((state, changed) => {
       this.syncControls(state);
+      if (changed.has('uiMode')) {
+        this.syncPhysicalIntuition(state.uiMode);
+      }
       const nextKey = this.buildCastKey(state);
       const nextLsfKey = this.buildLsfKey(state);
       const lsfChanged = nextLsfKey !== this.lastLsfKey;
@@ -2803,7 +2832,14 @@ export class SpectraPane {
       .map((entry) => entry.spec);
   }
 
+  private setSelectedIonId(ionId: string | null): void {
+    this.selectedIonId = ionId;
+    this.notifyIonFocusChange(ionId);
+  }
+
   private notifyIonFocusChange(ionId: string | null): void {
+    this.manualIntuitionCardId = null;
+    this.syncPhysicalIntuition(store.get().uiMode);
     if (!ionId) return;
     const spec = this.spectra.find((s) => s.ionId === ionId) ?? null;
     const ionKey = spec ? this.getIonSpeciesKey(spec) : ionId.split('_')[0];
@@ -2893,7 +2929,7 @@ export class SpectraPane {
         this.syncSelectedHighlight();
         this.draw();
       } else if (this.selectedIonId) {
-        this.selectedIonId = null;
+        this.setSelectedIonId(null);
         this.syncInspector();
         this.syncDetectabilityIonSelection();
         this.syncSelectedHighlight();
@@ -3032,7 +3068,7 @@ export class SpectraPane {
       this.abortCtrl?.abort();
       if (converted.length > 0) {
         this.spectra = converted;
-        this.selectedIonId = converted[0].ionId;
+        this.setSelectedIonId(converted[0].ionId);
       }
       this.lastSource = 'rust-local';
       this.lastProvenance = sanitizeDots(buildSalsaProvenanceLabel(payload));
@@ -3095,7 +3131,7 @@ export class SpectraPane {
     this.externalSalsaPayload = null;
     this.externalSalsaMode = null;
     this.spectra = [spec];
-    this.selectedIonId = spec.ionId;
+    this.setSelectedIonId(spec.ionId);
     this.lastSource = 'rust-local';
     this.lastProvenance = sanitizeDots(`Imported 1D table: ${table.filename} (${table.rowCount} samples)`);
     this.viewMode = 'spectra';
@@ -3640,9 +3676,8 @@ export class SpectraPane {
   }
 
   openIonZoom(spec: IonSpectrum): void {
-    this.selectedIonId = spec.ionId;
     this.zoomIonId = spec.ionId;
-    this.notifyIonFocusChange(spec.ionId);
+    this.setSelectedIonId(spec.ionId);
     this.syncInspector();
     this.syncDetectabilityIonSelection();
     this.syncSelectedHighlight();
@@ -3758,6 +3793,18 @@ export class SpectraPane {
     const finderIonOptionsHtml = SIGHTLINE_FINDER_IONS.map(
       (ion) => `<option value="${ion.id}"${ion.id === 'OVI' ? ' selected' : ''}>${ion.label}</option>`,
     ).join('');
+    const intuitionPillsHtml = SPECTRA_INTUITION_CARD_IDS.map((id) => {
+      const card = getScienceExplainer(id);
+      if (!card) return '';
+      return `
+        <button
+          type="button"
+          class="physical-intuition-pill"
+          data-intuition-id="${escapeHtml(card.id)}"
+          aria-pressed="false"
+        >${escapeHtml(card.observable)}</button>
+      `;
+    }).join('');
 
     this.el.innerHTML = `
       <div class="spectra-toolbar">
@@ -4106,6 +4153,10 @@ export class SpectraPane {
                       <span class="swatch swatch-voigt"></span>
                       <span>Voigt</span>
                     </button>
+                    <button type="button" role="checkbox" aria-checked="false" class="spectra-layer-check" data-action="toggle-explanations" title="Toggle Physical Intuition explanations">
+                      <span class="check-box" aria-hidden="true">✓</span>
+                      <span>Show Explanations</span>
+                    </button>
                   </div>
                 </div>
 
@@ -4320,6 +4371,32 @@ export class SpectraPane {
         <span class="beginner-callout-badge">Intuition</span>
         <span class="beginner-callout-text">Dips in normalized flux trace intervening halo gas absorbing background quasar light; velocity v = 0 km/s marks the host galaxy systemic frame.</span>
       </div>
+
+      <section
+        class="physical-intuition-strip physical-intuition-strip--compact"
+        data-slot="physical-intuition-strip"
+        aria-label="Physical Intuition"
+        hidden
+      >
+        <button
+          type="button"
+          class="physical-intuition-head"
+          data-action="toggle-intuition-collapse"
+          aria-expanded="true"
+          aria-controls="spectra-intuition-body"
+        >
+          <span class="physical-intuition-kicker">Physical Intuition</span>
+          <span class="physical-intuition-observable" data-slot="intuition-observable">Voigt b-parameter &amp; log N</span>
+          <span class="physical-intuition-regime" data-slot="intuition-regime">Absorption line fitting</span>
+          <span class="physical-intuition-chevron" aria-hidden="true"></span>
+        </button>
+        <div id="spectra-intuition-body" class="physical-intuition-body" data-slot="intuition-body">
+          <p class="physical-intuition-text" data-slot="intuition-text"></p>
+          <div class="physical-intuition-pills" data-slot="intuition-pills" role="group" aria-label="Spectra observables">
+            ${intuitionPillsHtml}
+          </div>
+        </div>
+      </section>
 
       <div class="spectra-canvas-wrap" data-slot="canvas-wrap">
         <canvas
@@ -4762,7 +4839,74 @@ export class SpectraPane {
     this.azInput = this.el.querySelector('[data-slider="azimuth"]')!;
     this.incInput = this.el.querySelector('[data-slider="inclination"]')!;
 
+    this.intuitionStripEl = this.el.querySelector<HTMLElement>('[data-slot="physical-intuition-strip"]')!;
+    this.intuitionBodyEl = this.el.querySelector<HTMLElement>('[data-slot="intuition-body"]')!;
+    this.intuitionToggleBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-intuition-collapse"]')!;
+    this.intuitionObservableEl = this.el.querySelector<HTMLElement>('[data-slot="intuition-observable"]')!;
+    this.intuitionRegimeEl = this.el.querySelector<HTMLElement>('[data-slot="intuition-regime"]')!;
+    this.intuitionTextEl = this.el.querySelector<HTMLElement>('[data-slot="intuition-text"]')!;
+    this.intuitionPillsEl = this.el.querySelector<HTMLElement>('[data-slot="intuition-pills"]')!;
+    this.showExplanationsBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-explanations"]');
+
+    this.showExplanationsBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      uisfx.play('select');
+      const uiMode = store.get().uiMode;
+      toggleShowExplanationsPreference(uiMode);
+      this.syncPhysicalIntuition(uiMode);
+    });
+
+    this.intuitionToggleBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.intuitionCollapsed = !this.intuitionCollapsed;
+      writeExplainerCollapsed('spectra', this.intuitionCollapsed);
+      this.syncPhysicalIntuition(store.get().uiMode);
+    });
+
+    this.intuitionPillsEl.addEventListener('click', (e) => {
+      const pill = (e.target as HTMLElement).closest<HTMLButtonElement>('.physical-intuition-pill');
+      if (!pill) return;
+      const nextId = pill.dataset.intuitionId ?? null;
+      if (!nextId) return;
+      uisfx.play('select');
+      this.manualIntuitionCardId = nextId;
+      this.syncPhysicalIntuition(store.get().uiMode);
+    });
+
     this.bindEvents();
+  }
+
+  private syncPhysicalIntuition(uiMode: 'explorer' | 'research'): void {
+    if (!this.intuitionStripEl) return;
+    const showOverride = readShowExplanationsOverride();
+    const visible = shouldDisplayPhysicalIntuition(uiMode, showOverride);
+    this.intuitionStripEl.hidden = !visible;
+    this.intuitionStripEl.classList.toggle('collapsed', this.intuitionCollapsed);
+    this.intuitionBodyEl.hidden = this.intuitionCollapsed;
+    this.intuitionToggleBtn.setAttribute('aria-expanded', String(!this.intuitionCollapsed));
+
+    if (this.showExplanationsBtn) {
+      this.showExplanationsBtn.setAttribute('aria-checked', String(visible));
+    }
+
+    const activeSpec = this.selectedIonId
+      ? this.spectra.find((s) => s.ionId === this.selectedIonId) ?? null
+      : null;
+    const ionLookup = activeSpec ? this.getIonSpeciesKey(activeSpec) : this.selectedIonId;
+    const card =
+      (this.manualIntuitionCardId ? getScienceExplainer(this.manualIntuitionCardId) : null) ??
+      getScienceExplainerForIon(ionLookup);
+
+    this.intuitionObservableEl.textContent = card.observable;
+    this.intuitionRegimeEl.textContent = card.regime;
+    this.intuitionTextEl.textContent = card.intuition;
+
+    const pills = this.intuitionPillsEl.querySelectorAll<HTMLButtonElement>('.physical-intuition-pill');
+    for (const pill of pills) {
+      const active = pill.dataset.intuitionId === card.id;
+      pill.classList.toggle('active', active);
+      pill.setAttribute('aria-pressed', String(active));
+    }
   }
 
   private applyObservatoryPresetToStore(preset: ObservatoryPreset): void {
@@ -4894,8 +5038,7 @@ export class SpectraPane {
         const spec = this.getVisibleSpectra().find((s) => s.ionId === ionId);
         if (!spec) return;
         uisfx.play('select');
-        this.selectedIonId = this.selectedIonId === spec.ionId ? null : spec.ionId;
-        this.notifyIonFocusChange(this.selectedIonId);
+        this.setSelectedIonId(this.selectedIonId === spec.ionId ? null : spec.ionId);
         this.syncInspector();
         this.syncDetectabilityIonSelection();
         this.syncSelectedHighlight();
@@ -6112,7 +6255,7 @@ export class SpectraPane {
 
     this.inspectorEl.querySelector('[data-action="close-inspector"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
-      this.selectedIonId = null;
+      this.setSelectedIonId(null);
       this.syncInspector();
       this.syncDetectabilityIonSelection();
       this.syncSelectedHighlight();
@@ -6680,8 +6823,7 @@ export class SpectraPane {
           const hit = dl.railRows.find((r) => y >= r.y && y <= r.y + r.h);
           if (hit) {
             uisfx.play('select');
-            this.selectedIonId = this.selectedIonId === hit.spec.ionId ? null : hit.spec.ionId;
-            this.notifyIonFocusChange(this.selectedIonId);
+            this.setSelectedIonId(this.selectedIonId === hit.spec.ionId ? null : hit.spec.ionId);
             this.syncInspector();
             this.syncDetectabilityIonSelection();
             this.syncSelectedHighlight();
@@ -6716,8 +6858,7 @@ export class SpectraPane {
       if (!hit) return;
       const spec = visible[hit.idx];
       uisfx.play('select');
-      this.selectedIonId = this.selectedIonId === spec.ionId ? null : spec.ionId;
-      this.notifyIonFocusChange(this.selectedIonId);
+      this.setSelectedIonId(this.selectedIonId === spec.ionId ? null : spec.ionId);
       this.syncInspector();
       this.syncDetectabilityIonSelection();
       this.syncSelectedHighlight();
@@ -9494,6 +9635,7 @@ export class SpectraPane {
     this.unsubComparison();
     this.unsubCompareMode();
     this.unsubObservatory();
+    this.unsubShowExplanations();
     this.unsubSelection();
     this.abortCtrl?.abort();
     this.cancelHoverHighlight();
