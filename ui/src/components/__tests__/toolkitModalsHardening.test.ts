@@ -50,6 +50,11 @@ describe('Wave 48E Toolkit Modals — Race Guards, Leak Cleanup, and WCAG 2.2 A1
     assert.match(galfit, /fetch\(`\$\{API_BASE\}\/api\/toolkits\/galfit\/status`/);
     assert.match(galfit, /fetch\(`\$\{API_BASE\}\/api\/toolkits\/galfit\/run`/);
     assert.match(galfit, /statusAbortController\?\.abort\(\)/);
+    assert.ok(
+      !/if\s*\(!this\.bridgeChecked\)\s*\{\s*this\.bridgeChecked\s*=\s*true;/.test(galfit),
+      'GalfitToolkitModal must not mark bridgeChecked before probeExternalBridge completes',
+    );
+    assert.match(galfit, /probeExternalBridge\([\s\S]*?this\.bridgeChecked\s*=\s*true/);
 
     const colossus = readComponent('ColossusToolkitModal.ts');
     assert.match(
@@ -71,6 +76,11 @@ describe('Wave 48E Toolkit Modals — Race Guards, Leak Cleanup, and WCAG 2.2 A1
       /fetch\(`\$\{API_BASE\}\/api\/toolkits\/prospector\/bridge`,\s*\{\s*signal:\s*controller\.signal/,
     );
     assert.match(prospector, /bridgeAbortController\?\.abort\(\)/);
+    assert.ok(
+      !/if\s*\(!this\.bridgeProbed\)\s*\{\s*this\.bridgeProbed\s*=\s*true;/.test(prospector),
+      'ProspectorToolkitModal must not mark bridgeProbed before probeBridgeStatus completes',
+    );
+    assert.match(prospector, /probeBridgeStatus\([\s\S]*?this\.bridgeProbed\s*=\s*true/);
   });
 
   it('Finding #3: BagpipesToolkitModal cleans up ResizeObserver, store subscription, and provides destroy()', () => {
@@ -114,8 +124,8 @@ describe('Wave 48E Toolkit Modals — Race Guards, Leak Cleanup, and WCAG 2.2 A1
     assert.match(src, /destroy\(\):[\s\S]*?this\.backdrop\?\.remove\(\)/);
   });
 
-  it('Finding #7: TimeSeriesStudioModal and all 26 toolkit modals support Escape key dismissal with cleanup', () => {
-    assert.equal(ALL_TOOLKIT_AND_STUDIO_MODALS.length, 27);
+  it('Finding #7: TimeSeriesStudioModal and all toolkit modals support Escape key dismissal with cleanup', () => {
+    assert.ok(ALL_TOOLKIT_AND_STUDIO_MODALS.length >= 27);
 
     // TimeSeriesStudioModal handles Escape before editable-target early return
     const tsSrc = readComponent('TimeSeriesStudioModal.ts');

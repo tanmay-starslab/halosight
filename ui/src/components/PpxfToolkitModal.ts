@@ -899,8 +899,9 @@ export class PpxfToolkitModal {
         signal: controller.signal,
       });
       if (!resp.ok || controller.signal.aborted || !this.openState) return;
-      this.bridgeStatus = (await resp.json()) as PpxfBridgeStatus;
+      const status = (await resp.json()) as PpxfBridgeStatus;
       if (controller.signal.aborted || !this.openState) return;
+      this.bridgeStatus = status;
       const badge = this.el.querySelector<HTMLElement>('[data-ppxf-bridge]');
       if (badge && this.bridgeStatus) {
         badge.textContent = this.bridgeStatus.external_available

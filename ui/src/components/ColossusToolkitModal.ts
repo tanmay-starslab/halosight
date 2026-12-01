@@ -848,8 +848,9 @@ export class ColossusToolkitModal {
         signal: ctrl.signal,
       });
       if (!resp.ok || ctrl.signal.aborted || !this.isOpen) return;
-      this.bridgeStatus = (await resp.json()) as ColossusExternalBridgeStatus;
+      const status = (await resp.json()) as ColossusExternalBridgeStatus;
       if (ctrl.signal.aborted || !this.isOpen) return;
+      this.bridgeStatus = status;
       this.renderBridgeBadge();
     } catch {
       // Keep native Rust badge if probe is unavailable or aborted

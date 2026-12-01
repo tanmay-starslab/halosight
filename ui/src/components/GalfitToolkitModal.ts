@@ -565,7 +565,6 @@ export class GalfitToolkitModal {
     );
     (firstFocusable ?? dialog).focus();
     if (!this.bridgeChecked) {
-      this.bridgeChecked = true;
       void this.probeExternalBridge();
     }
     if (!this.lastResult || presetOverride) {
@@ -829,6 +828,7 @@ export class GalfitToolkitModal {
       if (!res.ok || controller.signal.aborted || !this.isOpenFlag) return;
       const status = (await res.json()) as ExternalMorphologyBridgeStatus;
       if (controller.signal.aborted || !this.isOpenFlag) return;
+      this.bridgeChecked = true;
       if (status.engine_mode === 'dual_engine') {
         const parts: string[] = [];
         if (status.galfit_available) parts.push('GALFIT');

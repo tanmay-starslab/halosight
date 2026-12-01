@@ -461,6 +461,7 @@ export class CambClassToolkitModal {
     this.el.className = 'camb-modal-backdrop hidden';
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.setAttribute('aria-labelledby', 'camb-class-modal-title');
   }
 
@@ -485,6 +486,7 @@ export class CambClassToolkitModal {
     this.previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.root.classList.remove('hidden');
+    this.root.setAttribute('aria-hidden', 'false');
     this.isOpenState = true;
 
     const initialFocus = this.root.querySelector<HTMLElement>('#camb-preset-select, .camb-close-btn');
@@ -500,6 +502,7 @@ export class CambClassToolkitModal {
     this.cancelPendingWork();
     if (this.root) {
       this.root.classList.add('hidden');
+      this.root.setAttribute('aria-hidden', 'true');
     }
     this.previouslyFocused?.focus();
     this.previouslyFocused = null;

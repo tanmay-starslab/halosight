@@ -330,7 +330,6 @@ export class ProspectorToolkitModal {
     (firstFocusable ?? dialog).focus();
     uisfx.play('popover-open');
     if (!this.bridgeProbed) {
-      this.bridgeProbed = true;
       void this.probeBridgeStatus();
     }
     void this.runModel();
@@ -345,8 +344,10 @@ export class ProspectorToolkitModal {
         signal: controller.signal,
       });
       if (!resp.ok || controller.signal.aborted || !this.openState) return;
-      this.bridgeStatus = (await resp.json()) as ProspectorBridgeStatus;
+      const status = (await resp.json()) as ProspectorBridgeStatus;
       if (controller.signal.aborted || !this.openState) return;
+      this.bridgeStatus = status;
+      this.bridgeProbed = true;
       this.updateBridgeBadge();
     } catch {
       // Non-fatal: keep default native engine badge
