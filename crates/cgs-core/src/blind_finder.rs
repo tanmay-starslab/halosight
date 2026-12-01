@@ -269,6 +269,50 @@ fn mad_sigma(vals: &[f64]) -> f64 {
     1.4826 * median_f64(&dev)
 }
 
+/// Compute a robust, strictly positive characteristic flux scale for a spectrum
+/// so relative error and continuum floors remain invariant across arbitrary flux
+/// calibrations (e.g. unit-normalized ~1.0 vs. physical $10^{-17}\text{--}10^{-13}$
+/// $\mathrm{erg\,s^{-1}\,cm^{-2}\,\AA^{-1}}$).
+fn characteristic_flux_scale(flux: &[f64]) -> f64 {
+    let abs_finite: Vec<f64> = flux
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(f64::abs)
+        .collect();
+    if abs_finite.is_empty() {
+        return 1.0;
+    }
+    let med = median_f64(&abs_finite);
+    if med.is_finite() && med > 0.0 {
+        return med;
+    }
+    let rms =
+        (abs_finite.iter().map(|&v| v * v).sum::<f64>() / (abs_finite.len() as f64)).sqrt();
+    if rms.is_finite() && rms > 0.0 {
+        return rms;
+    }
+    let max_abs = abs_finite.iter().copied().fold(0.0_f64, f64::max);
+    if max_abs.is_finite() && max_abs > 0.0 {
+        max_abs
+    } else {
+        1.0
+    }
+}
+
+/// Robust fallback pixel-to-pixel noise estimate (DER_SNR style) with a
+/// scale-invariant relative floor tied to [`characteristic_flux_scale`].
+fn estimate_der_sigma(flux: &[f64]) -> f64 {
+    let flux_scale = characteristic_flux_scale(flux);
+    let mut diffs: Vec<f64> = Vec::with_capacity(flux.len().saturating_sub(2));
+    for i in 1..flux.len().saturating_sub(1) {
+        if flux[i - 1].is_finite() && flux[i].is_finite() && flux[i + 1].is_finite() {
+            diffs.push((2.0 * flux[i] - flux[i - 1] - flux[i + 1]).abs());
+        }
+    }
+    (0.6052697 * median_f64(&diffs)).max(flux_scale * 1e-4)
+}
+
 /// Fit a smooth Chebyshev polynomial continuum $C(\lambda)$ across raw flux $F(\lambda)$
 /// using iterative asymmetric sigma-clipping (clipping absorption dips below $-\text{clip\_low}\,\sigma$
 /// and cosmic rays above $+\text{clip\_high}\,\sigma$).
@@ -302,32 +346,33 @@ pub fn estimate_continuum(
         .map(|&w| 2.0 * (w - w_min) / w_span - 1.0)
         .collect();
 
-    // Robust fallback error scale from pixel-to-pixel first differences (DER_SNR style)
-    let mut diffs: Vec<f64> = Vec::with_capacity(n.saturating_sub(2));
-    for i in 1..(n - 1) {
-        if flux[i - 1].is_finite() && flux[i].is_finite() && flux[i + 1].is_finite() {
-            diffs.push((2.0 * flux[i] - flux[i - 1] - flux[i + 1]).abs());
-        }
-    }
-    let der_sigma = (0.6052697 * median_f64(&diffs)).max(1e-4);
+    // Normalize flux and errors by the spectrum's characteristic flux scale so that all
+    // internal floors, linear-system weights, and ridges are strictly scale-invariant
+    // (supporting both unit-normalized and physical 1e-17..1e-13 erg/s/cm^2/A spectra).
+    let flux_scale = characteristic_flux_scale(&flux[..n]);
+    let inv_scale = 1.0 / flux_scale;
+    let err_floor = flux_scale * 1e-6;
+    let der_sigma = estimate_der_sigma(&flux[..n]);
 
-    let errs: Vec<f64> = (0..n)
+    let flux_s: Vec<f64> = flux[..n].iter().map(|&f| f * inv_scale).collect();
+    let errs_s: Vec<f64> = (0..n)
         .map(|i| {
             flux_err
                 .get(i)
                 .copied()
-                .filter(|e| e.is_finite() && *e > 1e-6)
+                .filter(|e| e.is_finite() && *e > err_floor)
                 .unwrap_or(der_sigma)
+                * inv_scale
         })
         .collect();
 
     let mut kept: Vec<bool> = (0..n)
-        .map(|i| wave_a[i].is_finite() && flux[i].is_finite() && flux[i] > 0.0)
+        .map(|i| wave_a[i].is_finite() && flux_s[i].is_finite() && flux_s[i] > 0.0)
         .collect();
     if kept.iter().filter(|&&k| k).count() < m + 2 {
         // Allow non-positive flux values if spectrum is already near zero or noisy
         for i in 0..n {
-            kept[i] = wave_a[i].is_finite() && flux[i].is_finite();
+            kept[i] = wave_a[i].is_finite() && flux_s[i].is_finite();
         }
     }
     if kept.iter().filter(|&&k| k).count() < m + 2 {
@@ -336,7 +381,7 @@ pub fn estimate_continuum(
 
     let mut basis = vec![0.0_f64; m];
     let mut coeffs = vec![0.0_f64; m];
-    let mut continuum = vec![1.0_f64; n];
+    let mut continuum_s = vec![1.0_f64; n];
     let mut normal_mat = vec![vec![0.0_f64; m]; m];
     let mut iterations = 0usize;
 
@@ -349,8 +394,8 @@ pub fn estimate_continuum(
                 continue;
             }
             eval_chebyshev_basis(xs[i], order, &mut basis);
-            let w = 1.0 / (errs[i] * errs[i]);
-            let y = flux[i];
+            let w = 1.0 / (errs_s[i] * errs_s[i]);
+            let y = flux_s[i];
             for r in 0..m {
                 let wr = w * basis[r];
                 aty[r] += wr * y;
@@ -379,29 +424,29 @@ pub fn estimate_continuum(
             for k in 0..m {
                 val += coeffs[k] * basis[k];
             }
-            continuum[i] = val;
+            continuum_s[i] = val;
         }
 
-        // Compute robust residual scatter across currently kept pixels
+        // Compute robust residual scatter across currently kept pixels (dimensionless units)
         let kept_res: Vec<f64> = (0..n)
             .filter(|&i| kept[i])
-            .map(|i| flux[i] - continuum[i])
+            .map(|i| flux_s[i] - continuum_s[i])
             .collect();
         let scatter = mad_sigma(&kept_res).max(1e-6);
 
         let mut next_kept = vec![false; n];
         let mut deep_dips = vec![false; n];
         for i in 0..n {
-            if !wave_a[i].is_finite() || !flux[i].is_finite() {
+            if !wave_a[i].is_finite() || !flux_s[i].is_finite() {
                 continue;
             }
-            let r = flux[i] - continuum[i];
+            let r = flux_s[i] - continuum_s[i];
             // Use the tighter of formal error and robust MAD scatter on early passes so
             // deep lines do not inflate scatter and escape clipping.
             let sig_i = if iter < 2 {
-                errs[i].min(scatter * 1.35).max(errs[i] * 0.7)
+                errs_s[i].min(scatter * 1.35).max(errs_s[i] * 0.7)
             } else {
-                errs[i].max(scatter * 0.5)
+                errs_s[i].max(scatter * 0.5)
             };
             let z = r / sig_i.max(1e-6);
             if z < -clip_lo || z > clip_hi {
@@ -428,8 +473,8 @@ pub fn estimate_continuum(
         let min_keep = (m + 4).max(n / 5);
         if next_kept.iter().filter(|&&k| k).count() < min_keep {
             let mut ranked: Vec<(usize, f64)> = (0..n)
-                .filter(|&i| wave_a[i].is_finite() && flux[i].is_finite())
-                .map(|i| (i, (flux[i] - continuum[i]) / errs[i].max(1e-6)))
+                .filter(|&i| wave_a[i].is_finite() && flux_s[i].is_finite())
+                .map(|i| (i, (flux_s[i] - continuum_s[i]) / errs_s[i].max(1e-6)))
                 .collect();
             // Prefer pixels closest to or slightly above current continuum (excluding cosmic rays)
             ranked.sort_by(|a, b| {
@@ -454,24 +499,25 @@ pub fn estimate_continuum(
     let mut n_kept = 0usize;
     for i in 0..n {
         if kept[i] {
-            let r = flux[i] - continuum[i];
+            let r = flux_s[i] - continuum_s[i];
             sq_sum += r * r;
-            let z = r / errs[i].max(1e-6);
+            let z = r / errs_s[i].max(1e-6);
             chi2 += z * z;
             n_kept += 1;
         }
     }
     let dof = n_kept.saturating_sub(m).max(1) as f64;
     let chi2_red = chi2 / dof;
-    let rms = (sq_sum / (n_kept.max(1) as f64)).sqrt();
+    let rms = (sq_sum / (n_kept.max(1) as f64)).sqrt() * flux_scale;
     let cov = invert_small_matrix(&normal_mat);
     let cov_scale = chi2_red.max(1.0);
 
+    let mut continuum = vec![flux_scale; n];
     let mut continuum_err = vec![0.0_f64; n];
     let mut flux_norm = vec![1.0_f64; n];
     let mut flux_norm_err = vec![0.03_f64; n];
 
-    let fallback_c = median_f64(&continuum).abs().max(1e-4);
+    let fallback_c_s = median_f64(&continuum_s).abs().max(1e-4);
     for i in 0..n {
         eval_chebyshev_basis(xs[i], order, &mut basis);
         let mut var_c = 0.0_f64;
@@ -482,18 +528,18 @@ pub fn estimate_continuum(
             }
             var_c += basis[r] * row_dot;
         }
-        let c_val = if continuum[i].is_finite() && continuum[i] > 1e-6 {
-            continuum[i]
+        let c_val_s = if continuum_s[i].is_finite() && continuum_s[i] > 1e-6 {
+            continuum_s[i]
         } else {
-            fallback_c
+            fallback_c_s
         };
-        continuum[i] = c_val;
-        let c_err = (var_c.max(0.0) * cov_scale).sqrt();
-        continuum_err[i] = c_err;
+        let c_err_s = (var_c.max(0.0) * cov_scale).sqrt();
+        continuum[i] = c_val_s * flux_scale;
+        continuum_err[i] = c_err_s * flux_scale;
 
-        let f_norm = flux[i] / c_val;
-        let rel_f = errs[i] / c_val;
-        let rel_c = (f_norm * c_err) / c_val;
+        let f_norm = flux_s[i] / c_val_s;
+        let rel_f = errs_s[i] / c_val_s;
+        let rel_c = (f_norm * c_err_s) / c_val_s;
         flux_norm[i] = if f_norm.is_finite() { f_norm } else { 1.0 };
         flux_norm_err[i] = (rel_f * rel_f + rel_c * rel_c).sqrt().max(1e-4);
     }
@@ -933,9 +979,10 @@ struct DoubletSeedSpec {
     short_id: &'static str,
     /// Longer wavelength line ID (e.g. `CIV_1551`, `MgII_2803`, `FeII_2600`, `HI_1216`).
     long_id: &'static str,
-    /// Expected optically-thin EW ratio $W(\text{short}) / W(\text{long})$ (or inverted if `short_is_strong == false`).
+    /// Expected optically-thin EW ratio $W(\text{strong}) / W(\text{weak}) = (f_{\rm strong}\,\lambda_{\rm strong}^2) / (f_{\rm weak}\,\lambda_{\rm weak}^2)$
+    /// in the linear curve-of-growth limit ($W_\lambda \propto N f \lambda_0^2$).
     thin_ratio_strong_over_weak: f64,
-    /// True if `short_id` is the stronger oscillator-strength transition (true for all 2:1 alkali-like doublets).
+    /// True if `short_id` is the stronger ($f\lambda^2$) transition (true for all 2:1 alkali-like doublets).
     short_is_strong: bool,
     /// True for canonical 2:1 alkali-like doublets where $1.0 \le W_{\rm blue}/W_{\rm red} \le 2.3$ applies strictly.
     is_canonical_2to1: bool,
@@ -947,7 +994,7 @@ const DOUBLET_SEED_SPECS: &[DoubletSeedSpec] = &[
         ion: "Mg II",
         short_id: "MgII_2796",
         long_id: "MgII_2803",
-        thin_ratio_strong_over_weak: 2.01,
+        thin_ratio_strong_over_weak: 2.0025,
         short_is_strong: true,
         is_canonical_2to1: true,
     },
@@ -956,7 +1003,7 @@ const DOUBLET_SEED_SPECS: &[DoubletSeedSpec] = &[
         ion: "C IV",
         short_id: "CIV_1548",
         long_id: "CIV_1551",
-        thin_ratio_strong_over_weak: 2.00,
+        thin_ratio_strong_over_weak: 1.9976,
         short_is_strong: true,
         is_canonical_2to1: true,
     },
@@ -965,7 +1012,7 @@ const DOUBLET_SEED_SPECS: &[DoubletSeedSpec] = &[
         ion: "Si IV",
         short_id: "SiIV_1394",
         long_id: "SiIV_1403",
-        thin_ratio_strong_over_weak: 2.02,
+        thin_ratio_strong_over_weak: 1.9938,
         short_is_strong: true,
         is_canonical_2to1: true,
     },
@@ -974,7 +1021,7 @@ const DOUBLET_SEED_SPECS: &[DoubletSeedSpec] = &[
         ion: "O VI",
         short_id: "OVI_1032",
         long_id: "OVI_1038",
-        thin_ratio_strong_over_weak: 2.01,
+        thin_ratio_strong_over_weak: 1.9917,
         short_is_strong: true,
         is_canonical_2to1: true,
     },
@@ -983,7 +1030,7 @@ const DOUBLET_SEED_SPECS: &[DoubletSeedSpec] = &[
         ion: "N V",
         short_id: "NV_1239",
         long_id: "NV_1243",
-        thin_ratio_strong_over_weak: 2.01,
+        thin_ratio_strong_over_weak: 1.9949,
         short_is_strong: true,
         is_canonical_2to1: true,
     },
@@ -992,7 +1039,7 @@ const DOUBLET_SEED_SPECS: &[DoubletSeedSpec] = &[
         ion: "Fe II",
         short_id: "FeII_2587",
         long_id: "FeII_2600",
-        thin_ratio_strong_over_weak: 3.46,
+        thin_ratio_strong_over_weak: 3.5009,
         short_is_strong: false,
         is_canonical_2to1: false,
     },
@@ -1001,7 +1048,7 @@ const DOUBLET_SEED_SPECS: &[DoubletSeedSpec] = &[
         ion: "Fe II",
         short_id: "FeII_2383",
         long_id: "FeII_2600",
-        thin_ratio_strong_over_weak: 1.34,
+        thin_ratio_strong_over_weak: 1.1225,
         short_is_strong: true,
         is_canonical_2to1: false,
     },
@@ -1010,7 +1057,7 @@ const DOUBLET_SEED_SPECS: &[DoubletSeedSpec] = &[
         ion: "Fe II",
         short_id: "FeII_2344",
         long_id: "FeII_2600",
-        thin_ratio_strong_over_weak: 2.10,
+        thin_ratio_strong_over_weak: 2.5836,
         short_is_strong: false,
         is_canonical_2to1: false,
     },
@@ -1019,7 +1066,7 @@ const DOUBLET_SEED_SPECS: &[DoubletSeedSpec] = &[
         ion: "H I",
         short_id: "HI_1026",
         long_id: "HI_1216",
-        thin_ratio_strong_over_weak: 5.26,
+        thin_ratio_strong_over_weak: 7.3926,
         short_is_strong: false,
         is_canonical_2to1: false,
     },
@@ -1028,7 +1075,7 @@ const DOUBLET_SEED_SPECS: &[DoubletSeedSpec] = &[
         ion: "Al III",
         short_id: "AlIII_1855",
         long_id: "AlIII_1863",
-        thin_ratio_strong_over_weak: 2.01,
+        thin_ratio_strong_over_weak: 1.9934,
         short_is_strong: true,
         is_canonical_2to1: true,
     },
@@ -1037,7 +1084,7 @@ const DOUBLET_SEED_SPECS: &[DoubletSeedSpec] = &[
         ion: "Ca II",
         short_id: "CaII_3935",
         long_id: "CaII_3970",
-        thin_ratio_strong_over_weak: 2.01,
+        thin_ratio_strong_over_weak: 1.9761,
         short_is_strong: true,
         is_canonical_2to1: true,
     },
@@ -2394,11 +2441,7 @@ pub fn parse_blind_spectrum_text(text: &str) -> Result<ParsedBlindSpectrum, Stri
     let mut err_s: Vec<f64> = order.iter().map(|&i| err[i]).collect();
 
     if !has_err {
-        let mut diffs = Vec::with_capacity(flux_s.len());
-        for i in 1..(flux_s.len() - 1) {
-            diffs.push((2.0 * flux_s[i] - flux_s[i - 1] - flux_s[i + 1]).abs());
-        }
-        let sigma = (0.6052697 * median_f64(&diffs)).max(1e-4);
+        let sigma = estimate_der_sigma(&flux_s);
         err_s.fill(sigma);
     }
 
@@ -2495,7 +2538,7 @@ pub fn run_blind_finder(req: &BlindFindRequest) -> Result<BlindFindResult, Strin
             let err = if req.flux_err.len() >= n {
                 req.flux_err[..n].to_vec()
             } else {
-                vec![0.03; n]
+                vec![estimate_der_sigma(&req.flux_raw[..n]); n]
             };
             (
                 req.preset
@@ -3149,6 +3192,216 @@ mod tests {
             assert!(csv.contains("log10_N_cm2"));
             assert!(tex.contains("\\begin{deluxetable*}"));
             assert!(tex.contains("\\end{deluxetable*}"));
+        }
+    }
+
+    #[test]
+    fn test_doublet_seed_specs_optically_thin_ew_ratios_include_lambda_squared() {
+        for spec in DOUBLET_SEED_SPECS {
+            let l_short = lookup_line(spec.short_id)
+                .unwrap_or_else(|| panic!("Missing catalog entry for {}", spec.short_id));
+            let l_long = lookup_line(spec.long_id)
+                .unwrap_or_else(|| panic!("Missing catalog entry for {}", spec.long_id));
+            let (l_strong, l_weak) = if spec.short_is_strong {
+                (l_short, l_long)
+            } else {
+                (l_long, l_short)
+            };
+            let exact_thin_ratio = (l_strong.f_osc * l_strong.lambda_rest_a.powi(2))
+                / (l_weak.f_osc * l_weak.lambda_rest_a.powi(2));
+            assert!(
+                exact_thin_ratio >= 1.0,
+                "{}: short_is_strong={} inverted; exact f*lambda^2 ratio = {:.4}",
+                spec.name,
+                spec.short_is_strong,
+                exact_thin_ratio
+            );
+            assert!(
+                (spec.thin_ratio_strong_over_weak - exact_thin_ratio).abs() < 5e-4,
+                "{}: expected f*lambda^2 ratio {:.4}, got {:.4}",
+                spec.name,
+                exact_thin_ratio,
+                spec.thin_ratio_strong_over_weak
+            );
+        }
+
+        // Spot-check wide-separation multiplets where (lambda_strong / lambda_weak)^2 is large
+        let find_ratio = |name: &str| {
+            DOUBLET_SEED_SPECS
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("Missing spec {name}"))
+                .thin_ratio_strong_over_weak
+        };
+        assert!((find_ratio("H I Lyβ/Lyα") - 7.3926).abs() < 1e-4);
+        assert!((find_ratio("Fe II 2344/2600") - 2.5836).abs() < 1e-4);
+        assert!((find_ratio("Fe II 2383/2600") - 1.1225).abs() < 1e-4);
+        assert!((find_ratio("Fe II 2587/2600") - 3.5009).abs() < 1e-4);
+
+        // Verify an optically-thin H I Ly-alpha / Ly-beta pair (EW ratio = 7.3926)
+        // is classified as consistent and optically thin by identify_doublet_systems.
+        let z_true = 0.2500_f64;
+        let lya = lookup_line("HI_1216").unwrap();
+        let lyb = lookup_line("HI_1026").unwrap();
+        let ew_lyb_obs = 0.040_f64;
+        let ew_lya_obs = ew_lyb_obs * 7.3926;
+        let lam_lyb = lyb.lambda_rest_a * (1.0 + z_true);
+        let lam_lya = lya.lambda_rest_a * (1.0 + z_true);
+        let detections = vec![
+            DetectedLine {
+                index: 0,
+                lambda_obs_a: lam_lyb,
+                lambda_err_a: 0.01,
+                lambda_min_a: lam_lyb - 0.15,
+                lambda_max_a: lam_lyb + 0.15,
+                pix_start: 10,
+                pix_end: 20,
+                significance_sigma: 8.0,
+                best_scale_kms: 20.0,
+                ew_obs_a: ew_lyb_obs,
+                ew_obs_err_a: 0.004,
+                fwhm_a: 0.19,
+                fwhm_kms: 45.0,
+                v_min_kms: -35.0,
+                v_max_kms: 35.0,
+                flux_min: 0.80,
+                peak_tau_a: -(0.80_f64).ln(),
+            },
+            DetectedLine {
+                index: 1,
+                lambda_obs_a: lam_lya,
+                lambda_err_a: 0.01,
+                lambda_min_a: lam_lya - 0.25,
+                lambda_max_a: lam_lya + 0.25,
+                pix_start: 100,
+                pix_end: 120,
+                significance_sigma: 22.0,
+                best_scale_kms: 20.0,
+                ew_obs_a: ew_lya_obs,
+                ew_obs_err_a: 0.010,
+                fwhm_a: 0.23,
+                fwhm_kms: 45.0,
+                v_min_kms: -50.0,
+                v_max_kms: 50.0,
+                flux_min: 0.45,
+                peak_tau_a: -(0.45_f64).ln(),
+            },
+        ];
+        let systems = identify_doublet_systems(&detections, 60.0);
+        assert!(
+            !systems.is_empty(),
+            "Expected H I Ly-beta/Ly-alpha system to be identified"
+        );
+        let hi_check = systems[0]
+            .doublet_checks
+            .iter()
+            .find(|c| c.doublet_name == "H I Lyβ/Lyα")
+            .expect("Expected H I Ly-beta/Ly-alpha doublet check");
+        assert!(hi_check.ratio_consistent);
+        assert_eq!(hi_check.regime_label, "Optically thin multiplet");
+        assert!((hi_check.expected_thin_ratio - 7.3926).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_scale_invariant_continuum_and_blind_finder_physical_flux() {
+        let base = build_benchmark_spectrum("cos_ovi_civ");
+        let cfg = ContinuumConfig::default();
+        let cont_unit = estimate_continuum(&base.wave_a, &base.flux_raw, &base.flux_err, &cfg)
+            .expect("unit-scale continuum fit should succeed");
+
+        // Verify strict scale invariance across real UV/optical physical flux scales (1e-17..1e-13 erg/s/cm^2/A)
+        for &scale in &[1e-17_f64, 1e-15, 1e-13] {
+            let f_scaled: Vec<f64> = base.flux_raw.iter().map(|&f| f * scale).collect();
+            let e_scaled: Vec<f64> = base.flux_err.iter().map(|&e| e * scale).collect();
+            let cont_s = estimate_continuum(&base.wave_a, &f_scaled, &e_scaled, &cfg)
+                .unwrap_or_else(|err| panic!("continuum fit failed at scale {scale:.0e}: {err}"));
+
+            assert_eq!(cont_s.kept_mask, cont_unit.kept_mask);
+            assert!(
+                (cont_s.continuum_chi2_red - cont_unit.continuum_chi2_red).abs() < 1e-9,
+                "chi2_red mismatch at scale {scale:.0e}: {} vs {}",
+                cont_s.continuum_chi2_red,
+                cont_unit.continuum_chi2_red
+            );
+            let rel_rms_err = (cont_s.continuum_rms / scale - cont_unit.continuum_rms).abs()
+                / cont_unit.continuum_rms.max(1e-12);
+            assert!(
+                rel_rms_err < 1e-9,
+                "continuum_rms did not scale linearly at {scale:.0e}: rel_err={rel_rms_err:.3e}"
+            );
+
+            for i in 0..base.wave_a.len() {
+                let rel_c_err = (cont_s.continuum[i] / scale - cont_unit.continuum[i]).abs()
+                    / cont_unit.continuum[i].abs().max(1e-12);
+                assert!(
+                    rel_c_err < 1e-9,
+                    "continuum[{i}] did not scale linearly at {scale:.0e}: rel_err={rel_c_err:.3e}"
+                );
+                assert!(
+                    (cont_s.flux_norm[i] - cont_unit.flux_norm[i]).abs() < 1e-9,
+                    "flux_norm[{i}] not invariant at {scale:.0e}: {} vs {}",
+                    cont_s.flux_norm[i],
+                    cont_unit.flux_norm[i]
+                );
+                assert!(
+                    (cont_s.flux_norm_err[i] - cont_unit.flux_norm_err[i]).abs() < 1e-9,
+                    "flux_norm_err[{i}] not invariant at {scale:.0e}: {} vs {}",
+                    cont_s.flux_norm_err[i],
+                    cont_unit.flux_norm_err[i]
+                );
+            }
+        }
+
+        // Verify 2-column ASCII parsing (no error column) at 1e-15 erg/s/cm^2/A estimates physical DER_SNR
+        let phys_scale = 1e-15_f64;
+        let mut ascii_2col = String::from("# wave_A flux_erg_s_cm2_A\n");
+        for (&w, &f) in base.wave_a.iter().zip(base.flux_raw.iter()) {
+            ascii_2col.push_str(&format!("{w:.4} {:.8e}\n", f * phys_scale));
+        }
+        let (_w_p, f_p, e_p) =
+            parse_blind_spectrum_text(&ascii_2col).expect("2-column physical ASCII parse");
+        let med_f = median_f64(&f_p);
+        assert!(
+            e_p[0] > 0.0 && e_p[0] < med_f * 0.25 && e_p[0] > med_f * 1e-4,
+            "Expected physical DER_SNR error scaled to ~{:.2e}, got {:.2e}",
+            med_f * 0.03,
+            e_p[0]
+        );
+
+        // End-to-end blind finder at 1e-15 erg/s/cm^2/A (both with explicit flux_err and empty flux_err)
+        let f_phys: Vec<f64> = base.flux_raw.iter().map(|&f| f * phys_scale).collect();
+        let e_phys: Vec<f64> = base.flux_err.iter().map(|&e| e * phys_scale).collect();
+        for (label, err_vec) in [("with_err", e_phys), ("no_err", Vec::new())] {
+            let res = run_blind_finder(&BlindFindRequest {
+                preset: None,
+                text: None,
+                wave_a: base.wave_a.clone(),
+                flux_raw: f_phys.clone(),
+                flux_err: err_vec,
+                object_name: Some(format!("Physical Flux COS ({label})")),
+                resolving_power: Some(base.resolving_power),
+                sigma_thresh: DEFAULT_SIGMA_THRESH,
+                poly_order: DEFAULT_CONTINUUM_POLY_ORDER,
+                doublet_vel_tol_kms: 60.0,
+                auto_deblend_top: false,
+                max_components: 3,
+                delta_bic_threshold: 6.0,
+            })
+            .unwrap_or_else(|e| panic!("run_blind_finder failed at 1e-15 ({label}): {e}"));
+            assert!(
+                !res.systems.is_empty(),
+                "Expected detections at 1e-15 erg/s/cm^2/A ({label})"
+            );
+            let top = &res.systems[0];
+            assert!(
+                (top.z_abs - 0.2270).abs() < 5e-4,
+                "Expected z ~ 0.2270 at 1e-15 ({label}), got {}",
+                top.z_abs
+            );
+            assert!(
+                top.matched_lines.iter().any(|l| l.ion == "O VI"),
+                "Expected O VI match at 1e-15 ({label})"
+            );
         }
     }
 }
