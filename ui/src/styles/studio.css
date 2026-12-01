@@ -37871,6 +37871,339 @@ html[data-font-scale='120'] {
   }
 }
 
+/* ===== Athena++ / PLUTO Grid MHD Simulation Studio ===== */
+.athena-modal-card {
+  width: min(1180px, 95vw);
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.athena-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.athena-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.athena-subtitle {
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+}
+
+.athena-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.athena-bridge-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-2);
+  color: var(--text-primary);
+}
+
+.athena-layout {
+  display: grid;
+  grid-template-columns: 310px minmax(0, 1fr);
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.athena-sidebar {
+  padding: 14px;
+  border-right: 1px solid var(--border-hairline);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.athena-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.athena-section-title {
+  margin: 0;
+  font-size: var(--fs-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-secondary);
+}
+
+.athena-preset-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 6px;
+}
+
+.athena-preset-btn {
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-2);
+  color: var(--text-primary);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+
+.athena-preset-btn.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface-2));
+  font-weight: 600;
+}
+
+.athena-field-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+}
+
+.athena-field-row select {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-2);
+  color: var(--text-primary);
+  font-size: var(--fs-sm);
+}
+
+.athena-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.athena-slider-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+}
+
+.athena-slider-val {
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+}
+
+.athena-run-actions {
+  margin-top: 4px;
+}
+
+.athena-run-btn {
+  width: 100%;
+}
+
+.athena-main {
+  padding: 14px 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.athena-status-bar {
+  font-size: var(--fs-xs);
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-2);
+}
+
+.athena-status-bar.is-error {
+  color: #f87171;
+  border-color: rgba(248, 113, 113, 0.45);
+}
+
+.athena-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.athena-kpi-card {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.athena-kpi-label {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.athena-kpi-value {
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--text-primary);
+}
+
+.athena-tabs {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid var(--border-hairline);
+  padding-bottom: 6px;
+}
+
+.athena-tab-btn {
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+
+.athena-tab-btn.is-active {
+  color: var(--text-primary);
+  border-color: var(--border-hairline);
+  background: var(--surface-2);
+  font-weight: 600;
+}
+
+.athena-field2d-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.athena-field2d-label {
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+}
+
+.athena-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+
+.athena-chip.is-active {
+  color: var(--text-primary);
+  border-color: var(--accent);
+}
+
+.athena-canvas-wrap {
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--canvas-bg);
+  overflow: hidden;
+  min-height: 320px;
+}
+
+.athena-energy-wrap {
+  min-height: 165px;
+  margin-bottom: 12px;
+}
+
+.athena-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.athena-diag-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-sm);
+}
+
+.athena-diag-table th,
+.athena-diag-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-hairline);
+  text-align: left;
+}
+
+.athena-diag-table td:last-child {
+  font-family: var(--font-mono);
+}
+
+.athena-deck-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.athena-deck-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.athena-deck-btns {
+  display: flex;
+  gap: 8px;
+}
+
+.athena-code-block {
+  margin: 0;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--canvas-bg);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow: auto;
+  max-height: 260px;
+}
+
+.athena-bib-block {
+  max-height: 160px;
+}
+
+@media (max-width: 900px) {
+  .athena-layout {
+    grid-template-columns: 1fr;
+  }
+  .athena-sidebar {
+    border-right: none;
+    border-bottom: 1px solid var(--border-hairline);
+  }
+  .athena-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 /* === CIGALE UV-to-Radio Energy-Balance SED Studio === */
 .cigale-backdrop {
   align-items: center;
@@ -38221,8 +38554,6 @@ html[data-font-scale='120'] {
     grid-template-columns: 1fr;
   }
 }
-
-
 /* ===== Pop-Out Companion Window Shell Override ===== */
 /* Placed last with !important so density, perf-footer, and explorer-mode shell rules never re-introduce a 26px bottom strip or 4px top gap. */
 [data-popout='true'] .studio-shell {

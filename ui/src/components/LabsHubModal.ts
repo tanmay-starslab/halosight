@@ -71,6 +71,7 @@ export type LabHubActionKey =
   | 'onOpenBagpipesToolkit'
   | 'onOpenPpxfToolkit'
   | 'onOpenProspectorToolkit'
+  | 'onOpenAthenaToolkit'
   | 'onOpenCigaleToolkit'
   | 'onOpenSedFitter'
   | 'onOpenTimeSeries'
@@ -541,6 +542,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'mhd-field',
     keywords: ['mhd', 'magnetic', 'plasma beta', 'faraday', 'streamlines'],
+  },
+  {
+    id: 'athena-toolkit',
+    actionKey: 'onOpenAthenaToolkit',
+    title: 'Athena++ / PLUTO MHD Studio',
+    description: '1D/2D HLL and HLLD grid MHD shocks, Sedov-Taylor blast, and Kelvin-Helmholtz.',
+    category: 'galaxy-ism',
+    icon: 'mhd-field',
+    keywords: ['athena', 'pluto', 'mhd', 'hlld', 'hll', 'sod', 'brio-wu', 'sedov', 'kelvin-helmholtz'],
   },
   {
     id: 'dust-polarization',

@@ -991,6 +991,7 @@ function bootstrap(): void {
   let openBagpipesToolkit = (): void => {};
   let openPpxfToolkit = (_opts?: { fullWindow?: boolean; preset?: string }): void => {};
   let openProspectorToolkit = (_opts?: { popout?: boolean; preset?: string | null }): void => {};
+  let openAthenaToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openCigaleToolkit = (): void => {};
   let openSedFitter = (): void => {};
   let openSubstructureLab = (): void => {};
@@ -1532,6 +1533,12 @@ function bootstrap(): void {
     'prospectorToolkit',
     () => import('./components/ProspectorToolkitModal'),
     (m) => new m.ProspectorToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const athenaToolkitModal = createLazyModal(
+    'athenaToolkit',
+    () => import('./components/AthenaToolkitModal'),
+    (m) => new m.AthenaToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const cigaleToolkitModal = createLazyModal(
@@ -2621,6 +2628,12 @@ function bootstrap(): void {
       case 'prospector':
       case 'prospector-toolkit':
         openProspectorToolkit({ preset: presetId ?? null });
+        return true;
+      case 'athena':
+      case 'athena-toolkit':
+      case 'athena-pluto':
+      case 'pluto':
+        openAthenaToolkit({ presetId: presetId ?? null });
         return true;
       case 'lensing':
       case 'lensing-phase-space':
@@ -3841,6 +3854,10 @@ function bootstrap(): void {
     void prospectorToolkitModal.open(opts);
   };
 
+  openAthenaToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
+    void athenaToolkitModal.open(opts);
+  };
+
   openCigaleToolkit = () => {
     void cigaleToolkitModal.open();
   };
@@ -4843,6 +4860,7 @@ function bootstrap(): void {
     onOpenBagpipesToolkit: () => openBagpipesToolkit(),
     onOpenPpxfToolkit: () => openPpxfToolkit(),
     onOpenProspectorToolkit: () => openProspectorToolkit(),
+    onOpenAthenaToolkit: () => openAthenaToolkit(),
     onOpenCigaleToolkit: () => openCigaleToolkit(),
     onOpenSedFitter: () => openSedFitter(),
     onOpenTimeSeries: () => openTimeSeries(),
