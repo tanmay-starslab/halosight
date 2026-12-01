@@ -892,7 +892,8 @@ fn find_3d_fof_groups(particles: &[Particle], link_len: f64, min_size: usize) ->
         }
     }
 
-    let mut groups: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    let mut groups: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
     for i in 0..n {
         let root = uf.find(i);
         groups.entry(root).or_default().push(i);
@@ -901,7 +902,7 @@ fn find_3d_fof_groups(particles: &[Particle], link_len: f64, min_size: usize) ->
         .into_values()
         .filter(|g| g.len() >= min_size)
         .collect();
-    out.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    out.sort_by_key(|a| (std::cmp::Reverse(a.len()), a.first().copied().unwrap_or(usize::MAX)));
     out
 }
 
@@ -1042,7 +1043,8 @@ fn rockstar_6d_subgroups(
         }
     }
 
-    let mut raw_subs: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    let mut raw_subs: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
     for (a, &p_idx) in group.iter().enumerate() {
         raw_subs.entry(uf.find(a)).or_default().push(p_idx);
     }
@@ -1054,7 +1056,7 @@ fn rockstar_6d_subgroups(
     if seeds.is_empty() {
         return vec![group.to_vec()];
     }
-    seeds.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    seeds.sort_by_key(|a| (std::cmp::Reverse(a.len()), a.first().copied().unwrap_or(usize::MAX)));
 
     // Compute 6D seed centers & dispersions, then assign unlinked group particles to nearest seed
     struct SeedCenter {
@@ -2395,5 +2397,66 @@ mod tests {
         );
         let total_assigned: usize = opt_subs.iter().map(Vec::len).sum();
         assert_eq!(total_assigned, base.len());
+    }
+
+    #[test]
+    fn test_equal_size_fof_and_6d_subgroups_have_deterministic_tie_breaking() {
+        // Construct 3 equal-sized 3D FOF groups of 4 particles each at well-separated positions
+        let mut particles_3d = Vec::new();
+        for cluster in 0..3 {
+            let base_x = (cluster as f64) * 100.0;
+            for k in 0..4 {
+                particles_3d.push(Particle {
+                    pos: [base_x + (k as f64) * 0.1, 0.0, 0.0],
+                    vel: [0.0, 0.0, 0.0],
+                    mass: 1.0,
+                });
+            }
+        }
+        let expected_3d = vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7], vec![8, 9, 10, 11]];
+        for _ in 0..20 {
+            let groups = find_3d_fof_groups(&particles_3d, 1.0, 4);
+            assert_eq!(
+                groups, expected_3d,
+                "equal-sized 3D FOF groups must be deterministically ordered by first particle index"
+            );
+        }
+
+        // Construct 2 symmetric equal-sized 6D subhalos inside a single base group plus an
+        // equidistant unlinked particle at the exact midpoint (0, 0, 0) / (0, 0, 0)
+        let mut particles_6d = Vec::new();
+        for k in 0..6 {
+            particles_6d.push(Particle {
+                pos: [-10.0 + (k as f64) * 0.05, 0.0, 0.0],
+                vel: [-100.0 + (k as f64) * 0.1, 0.0, 0.0],
+                mass: 1.0,
+            });
+        }
+        for k in 0..6 {
+            particles_6d.push(Particle {
+                pos: [10.0 - (k as f64) * 0.05, 0.0, 0.0],
+                vel: [100.0 - (k as f64) * 0.1, 0.0, 0.0],
+                mass: 1.0,
+            });
+        }
+        // Equidistant unlinked particle whose assignment depends on deterministic seed order
+        particles_6d.push(Particle {
+            pos: [0.0, 0.0, 0.0],
+            vel: [0.0, 0.0, 0.0],
+            mass: 1.0,
+        });
+        let base_group: Vec<usize> = (0..particles_6d.len()).collect();
+        let reference = rockstar_6d_subgroups(&particles_6d, &base_group, 0.9, 5);
+        assert_eq!(reference.len(), 2);
+        // Seed starting at particle 0 must always be ordered first and win the tie for particle 12
+        assert_eq!(reference[0].first().copied(), Some(0));
+        assert!(reference[0].contains(&12));
+        for _ in 0..20 {
+            let subs = rockstar_6d_subgroups(&particles_6d, &base_group, 0.9, 5);
+            assert_eq!(
+                subs, reference,
+                "equal-sized 6D subhalo seeds and tie-broken particle assignments must be deterministic"
+            );
+        }
     }
 }
