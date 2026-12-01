@@ -4,6 +4,7 @@ import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type NeutronStarTabId = 'tov' | 'interior' | 'pulsar' | 'radio';
 export type EosPresetId = 'sly4' | 'ap4' | 'mpa1' | 'h4' | 'dd2';
 
@@ -364,6 +365,8 @@ interface PulsarHitTarget {
 }
 
 export class NeutronStarModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubStore: (() => void) | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: NeutronStarTabId = 'tov';
@@ -414,7 +417,7 @@ export class NeutronStarModal {
     this.render();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this._unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && changed.has('theme')) {
         this.renderActiveTabVisuals();
       }
@@ -426,6 +429,7 @@ export class NeutronStarModal {
   }
 
   open(): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (this.openFlag) return;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -439,6 +443,7 @@ export class NeutronStarModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.el.classList.remove('open');
@@ -2683,5 +2688,16 @@ export class NeutronStarModal {
       ctx.fillStyle = theme.textSec;
       ctx.fillText(item.label, legX + 23, yy);
     });
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }

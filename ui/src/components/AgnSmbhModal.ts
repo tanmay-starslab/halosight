@@ -4,6 +4,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type AgnTabId = 'sed' | 'reverberation' | 'scaling' | 'feedback';
 export type BlrGeometryId = 'thin_shell' | 'keplerian_disk' | 'biconical_outflow';
 export type AgnPresetId =
@@ -461,6 +462,8 @@ function prepCanvas(canvas: HTMLCanvasElement): { ctx: CanvasRenderingContext2D;
 }
 
 export class AgnSmbhModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private readonly opts: AgnSmbhModalOptions;
   private openState = false;
@@ -545,6 +548,8 @@ export class AgnSmbhModal {
   }
 
   open(): void {
+    if (this.resizeObs && this._roTargetEl) this.resizeObs.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
@@ -559,6 +564,8 @@ export class AgnSmbhModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.resizeObs?.disconnect();
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.cancelPendingRequests();
@@ -569,6 +576,8 @@ export class AgnSmbhModal {
   }
 
   dispose(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.openState = false;
     this.cancelPendingRequests();
     this.resizeObs?.disconnect();
@@ -837,7 +846,7 @@ export class AgnSmbhModal {
         this.resizeObs = new ResizeObserver(() => {
           if (this.openState) this.drawActiveTab();
         });
-        this.resizeObs.observe(card);
+        this._roTargetEl = card;
       }
     }
   }
@@ -2905,5 +2914,16 @@ export class AgnSmbhModal {
       color: th.text,
     });
     ctx.restore();
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.resizeObs?.disconnect();
+    this.resizeObs = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.el.remove();
   }
 }

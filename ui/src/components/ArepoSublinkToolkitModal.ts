@@ -290,8 +290,10 @@ export class ArepoSublinkToolkitModal {
   }
 
   open(openOpts?: { presetId?: string | null }): void {
-    this.previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (!this.openFlag) {
+      this.previouslyFocused =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
 
     if (openOpts?.presetId && isValidArepoPreset(openOpts.presetId)) {
       this.params = { ...PRESET_DEFAULTS[openOpts.presetId] };

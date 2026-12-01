@@ -4,6 +4,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type MockSpsTabId = 'imaging' | 'spectrum' | 'kauffmann' | 'gradients';
 export type SpsPresetId =
   | 'fire2_spiral'
@@ -327,6 +328,9 @@ function fmtSigned(v: number, digits = 2): string {
 }
 
 export class MockSpsModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubStore: (() => void) | null = null;
+  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: MockSpsTabId = 'imaging';
@@ -380,7 +384,7 @@ export class MockSpsModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this._unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -392,6 +396,8 @@ export class MockSpsModal {
   }
 
   open(tab?: MockSpsTabId): void {
+    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -406,6 +412,8 @@ export class MockSpsModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.resizeObserver?.disconnect();
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.el.classList.remove('open');
@@ -840,7 +848,7 @@ export class MockSpsModal {
         if (this.openFlag) this.redrawActiveTab();
       });
       const mainEl = this.el.querySelector('.sps-main');
-      if (mainEl) this.resizeObserver.observe(mainEl);
+      if (mainEl) this._roTargetEl = mainEl;
     }
   }
 
@@ -2122,5 +2130,16 @@ export class MockSpsModal {
       font: `600 11px ${UI_SANS}`,
     });
     ctx.restore();
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }

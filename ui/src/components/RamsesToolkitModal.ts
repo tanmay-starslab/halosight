@@ -552,8 +552,10 @@ export class RamsesToolkitModal {
       this.params = { ...RAMSES_PRESET_DEFAULTS[deepPreset] };
     }
 
-    this.previousFocus =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (!this.isOpenFlag) {
+      this.previousFocus =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     this.isOpenFlag = true;
     this.root.hidden = false;
     this.root.setAttribute('aria-hidden', 'false');
@@ -598,6 +600,7 @@ export class RamsesToolkitModal {
   }
 
   private clearTimersAndRequests(): void {
+    this.runGen += 1;
     if (this.debounceTimer !== null) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -653,10 +656,12 @@ export class RamsesToolkitModal {
     if (focusables.length === 0) return;
     const first = focusables[0];
     const last = focusables[focusables.length - 1];
-    if (e.shiftKey && document.activeElement === first) {
+    const active = document.activeElement;
+    const inside = active !== null && dialog.contains(active);
+    if (e.shiftKey && (!inside || active === first)) {
       e.preventDefault();
       last.focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
+    } else if (!e.shiftKey && (!inside || active === last)) {
       e.preventDefault();
       first.focus();
     }
@@ -768,6 +773,7 @@ export class RamsesToolkitModal {
           </aside>
 
           <main class="ramses-stage">
+            <div class="ramses-error-banner" data-role="run-error" role="alert" hidden style="padding:8px 12px;border-radius:6px;background:rgba(239,68,68,0.14);border:1px solid rgba(248,113,113,0.45);color:#fecaca;font-size:12px;"></div>
             <div class="ramses-kpi-strip" data-role="kpi"></div>
 
             <div class="ramses-tabs" role="tablist" aria-label="Diagnostic Plot Views" data-tablist="plot">
@@ -1037,13 +1043,49 @@ export class RamsesToolkitModal {
         body: JSON.stringify(payload),
         signal: ctrl.signal,
       });
-      if (!res.ok) return;
+      if (!this.isOpenFlag || ctrl.signal.aborted || gen !== this.runGen) return;
+      if (!res.ok) {
+        let detail = `RAMSES simulation request failed (HTTP ${res.status})`;
+        const rawText = await res.text().catch(() => '');
+        if (!this.isOpenFlag || ctrl.signal.aborted || gen !== this.runGen) return;
+        if (rawText.trim()) {
+          try {
+            const parsed = JSON.parse(rawText) as { error?: string; message?: string };
+            detail = parsed.error ?? parsed.message ?? rawText.trim();
+          } catch {
+            detail = rawText.trim();
+          }
+        }
+        this.setRunError(detail);
+        this.opts.onNotify?.('RAMSES simulation error', detail);
+        return;
+      }
       const data = (await res.json()) as RamsesToolkitResponse;
-      if (ctrl.signal.aborted || gen !== this.runGen) return;
+      if (!this.isOpenFlag || ctrl.signal.aborted || gen !== this.runGen) return;
+      this.setRunError(null);
       this.lastResponse = data;
       this.renderAll();
     } catch (err) {
-      if ((err as Error)?.name === 'AbortError') return;
+      if ((err as { name?: string } | null)?.name === 'AbortError') return;
+      if (!this.isOpenFlag || ctrl.signal.aborted || gen !== this.runGen) return;
+      const detail =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Unable to reach RAMSES AMR API endpoint.';
+      this.setRunError(detail);
+      this.opts.onNotify?.('RAMSES simulation error', detail);
+    }
+  }
+
+  private setRunError(message: string | null): void {
+    const el = this.root?.querySelector<HTMLElement>('[data-role="run-error"]');
+    if (!el) return;
+    if (!message) {
+      el.hidden = true;
+      el.textContent = '';
+    } else {
+      el.hidden = false;
+      el.textContent = message;
     }
   }
 

@@ -5,6 +5,7 @@ import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathForm
 import { safeFixed, safeLog10Fixed } from '../utils/safeFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type LensingPhaseModalTab = 'lensing' | 'phase-space';
 export type LensingPresetId = 'cluster_macs_nfw' | 'galaxy_sie_lens' | 'active';
 export type LensingLayerId = 'lensed_arc' | 'kappa' | 'gamma' | 'mu';
@@ -756,6 +757,7 @@ interface MapViewportRect {
 }
 
 export class LensingPhaseSpaceModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: LensingPhaseSpaceModalOptions;
   private openState = false;
@@ -815,6 +817,7 @@ export class LensingPhaseSpaceModal {
   }
 
   open(initialTab?: LensingPhaseModalTab): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (initialTab) {
       this.activeTab = initialTab;
     }
@@ -827,6 +830,7 @@ export class LensingPhaseSpaceModal {
   }
 
   close(options: { silent?: boolean } = {}): void {
+    this._focusTrap?.deactivate({ restoreFocus: !options?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.draggingSource = false;
@@ -838,6 +842,8 @@ export class LensingPhaseSpaceModal {
   }
 
   destroy(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     window.removeEventListener('resize', this.onWindowResize);
     this.unsubStore?.();
     this.unsubStore = null;
