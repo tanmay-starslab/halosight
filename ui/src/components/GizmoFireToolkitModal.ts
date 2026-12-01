@@ -474,6 +474,15 @@ function ensureStyles(): void {
   document.head.appendChild(style);
 }
 
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
 export class GizmoFireToolkitModal {
   public readonly el: HTMLDivElement;
   private readonly opts: GizmoFireToolkitModalOptions;
@@ -491,6 +500,7 @@ export class GizmoFireToolkitModal {
   private debounceTimer: number | null = null;
   private resizeHandler: (() => void) | null = null;
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
+  private previousFocusEl: HTMLElement | null = null;
 
   constructor(opts: GizmoFireToolkitModalOptions = {}) {
     this.opts = opts;
@@ -529,6 +539,17 @@ export class GizmoFireToolkitModal {
     ensureStyles();
     this.isPopout = Boolean(openOpts.popout);
 
+    const activeEl =
+      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    if (
+      !this.isOpenFlag &&
+      activeEl &&
+      typeof activeEl.focus === 'function' &&
+      !this.overlay?.contains(activeEl)
+    ) {
+      this.previousFocusEl = activeEl;
+    }
+
     const requestedPreset = resolveGizmoFirePresetId(openOpts.presetId ?? openOpts.preset);
     if (requestedPreset) {
       this.config = this.buildPresetConfig(requestedPreset);
@@ -545,17 +566,28 @@ export class GizmoFireToolkitModal {
       this.overlay.style.display = 'flex';
     }
     this.isOpenFlag = true;
+    this.focusInitialElement();
 
     void this.fetchBridgeStatus();
     void this.runModel();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this.cancelPendingWork();
     if (this.overlay) {
       this.overlay.style.display = 'none';
     }
     this.isOpenFlag = false;
+    const restoreTarget = this.previousFocusEl;
+    this.previousFocusEl = null;
+    if (
+      !opts?.silent &&
+      restoreTarget &&
+      restoreTarget.isConnected !== false &&
+      typeof restoreTarget.focus === 'function'
+    ) {
+      restoreTarget.focus();
+    }
     this.opts.onClose?.();
   }
 
@@ -573,7 +605,63 @@ export class GizmoFireToolkitModal {
       this.overlay.remove();
       this.overlay = null;
     }
+    this.previousFocusEl = null;
     this.isOpenFlag = false;
+  }
+
+  private isElementVisible(el: HTMLElement): boolean {
+    let cur: HTMLElement | null = el;
+    while (cur && cur !== this.overlay) {
+      if (cur.hidden || cur.getAttribute('aria-hidden') === 'true') return false;
+      if (cur.style && (cur.style.display === 'none' || cur.style.visibility === 'hidden')) {
+        return false;
+      }
+      cur = cur.parentElement;
+    }
+    return true;
+  }
+
+  private getFocusableElements(): HTMLElement[] {
+    if (!this.overlay) return [];
+    const nodes = Array.from(this.overlay.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+    return nodes.filter((el) => this.isElementVisible(el));
+  }
+
+  private focusInitialElement(): void {
+    if (!this.overlay) return;
+    const focusables = this.getFocusableElements();
+    if (focusables.length > 0) {
+      focusables[0].focus();
+      return;
+    }
+    const dialog = this.overlay.querySelector<HTMLElement>('.gf-dialog');
+    dialog?.focus();
+  }
+
+  private trapFocus(e: KeyboardEvent): void {
+    if (!this.overlay) return;
+    const focusables = this.getFocusableElements();
+    if (focusables.length === 0) {
+      e.preventDefault();
+      const dialog = this.overlay.querySelector<HTMLElement>('.gf-dialog');
+      dialog?.focus();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active =
+      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    const inside = active !== null && this.overlay.contains(active);
+
+    if (e.shiftKey) {
+      if (!inside || active === first) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (!inside || active === last) {
+      e.preventDefault();
+      first.focus();
+    }
   }
 
   private cancelPendingWork(): void {
@@ -614,7 +702,7 @@ export class GizmoFireToolkitModal {
       .join('');
 
     overlay.innerHTML = `
-      <div class="gf-dialog">
+      <div class="gf-dialog" tabindex="-1">
         <header class="gf-header">
           <div class="gf-title-group">
             <h2 id="gf-modal-title">GIZMO / FIRE-2 Feedback &amp; Outflow Analysis Studio</h2>
@@ -862,8 +950,14 @@ export class GizmoFireToolkitModal {
     window.addEventListener('resize', this.resizeHandler);
 
     this.keydownHandler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && this.isOpenFlag && !this.isPopout) {
+      if (!this.isOpenFlag) return;
+      if (e.key === 'Escape' && !this.isPopout) {
+        e.preventDefault();
         this.close();
+        return;
+      }
+      if (e.key === 'Tab') {
+        this.trapFocus(e);
       }
     };
     window.addEventListener('keydown', this.keydownHandler);

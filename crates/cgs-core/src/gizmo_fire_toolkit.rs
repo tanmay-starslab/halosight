@@ -560,6 +560,48 @@ pub fn evaluate_ks_point(
     }
 }
 
+/// Compute SFR averaged over an exact centered 100 Myr (`0.10 Gyr`) window via
+/// time-weighted bin overlap on a uniform SFH grid of spacing `dt_gyr`.
+///
+/// On coarse grids where `dt_gyr >= 0.10 Gyr`, the 100 Myr window falls wholly
+/// within bin `bin_idx`, returning `raw_sfr[bin_idx]` without smearing across
+/// neighboring multi-hundred-Myr bins.
+fn compute_sfr_100myr_overlap(
+    raw_sfr: &[f64],
+    bin_idx: usize,
+    dt_gyr: f64,
+    sfh_window_gyr: f64,
+) -> f64 {
+    const HALF_WINDOW_GYR: f64 = 0.05; // 100 Myr full window
+    let n = raw_sfr.len();
+    if n == 0 || bin_idx >= n || !dt_gyr.is_finite() || dt_gyr <= 0.0 {
+        return 0.0;
+    }
+    let center_gyr = (bin_idx as f64 + 0.5) * dt_gyr;
+    let w_lo = (center_gyr - HALF_WINDOW_GYR).max(0.0);
+    let w_hi = (center_gyr + HALF_WINDOW_GYR).min(sfh_window_gyr);
+    let j_lo = ((w_lo / dt_gyr).floor().max(0.0) as usize).min(n - 1);
+    let j_hi = ((w_hi / dt_gyr).ceil().max(0.0) as usize).min(n);
+
+    let mut weighted_sum = 0.0_f64;
+    let mut weight_total = 0.0_f64;
+    for (j, &sfr_val) in raw_sfr.iter().enumerate().take(j_hi).skip(j_lo) {
+        let bin_lo = (j as f64) * dt_gyr;
+        let bin_hi = ((j + 1) as f64) * dt_gyr;
+        let overlap = (bin_hi.min(w_hi) - bin_lo.max(w_lo)).max(0.0);
+        if overlap > 0.0 {
+            weighted_sum += sfr_val * overlap;
+            weight_total += overlap;
+        }
+    }
+
+    if weight_total > 0.0 {
+        weighted_sum / weight_total
+    } else {
+        raw_sfr[bin_idx]
+    }
+}
+
 /// Run the full native Rust GIZMO / FIRE-2 Feedback & Outflow Analysis Studio.
 pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult, String> {
     let preset_enum = match req.preset.as_deref() {
@@ -678,8 +720,7 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
         raw_sfr10.push(sfr_val);
     }
 
-    // 100 Myr moving average for SFR_100
-    let smooth_half_bins = ((0.05 / dt_gyr).round() as usize).max(1);
+    // Exact time-weighted 100 Myr overlap average for SFR_100
     let mut sfh_timeline = Vec::with_capacity(n_sfh_bins);
     let mut total_mass_formed = 0.0_f64;
     let mut sum_sfr = 0.0_f64;
@@ -689,9 +730,7 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
 
     for i in 0..n_sfh_bins {
         let lookback_gyr = (i as f64 + 0.5) * dt_gyr;
-        let lo = i.saturating_sub(smooth_half_bins);
-        let hi = (i + smooth_half_bins + 1).min(n_sfh_bins);
-        let sfr_100 = raw_sfr10[lo..hi].iter().sum::<f64>() / ((hi - lo) as f64);
+        let sfr_100 = compute_sfr_100myr_overlap(&raw_sfr10, i, dt_gyr, sfh_window_gyr);
         let sfr_10 = raw_sfr10[i];
         let burst_ratio = (sfr_10 / sfr_100.max(1.0e-6)).clamp(0.05, 30.0);
 
@@ -1256,6 +1295,63 @@ mod tests {
         // Bursty preset has strictly higher measured scatter in log10(SFR)
         assert!(
             res_bursty.summary.measured_sigma_sfr_dex > res_calm.summary.measured_sigma_sfr_dex
+        );
+    }
+
+    #[test]
+    fn sfr_100myr_exact_time_weighted_overlap_across_fine_and_coarse_grids() {
+        // 1. Coarse grid: sfh_window_gyr = 6.0, n_sfh_bins = 24 => dt_gyr = 250 Myr (> 100 Myr).
+        // The centered 100 Myr window lies strictly inside each 250 Myr bin, so SFR_100 must
+        // equal SFR_10 with zero smearing across neighboring 250 Myr bins.
+        let coarse_req = GizmoFireRequest {
+            preset: Some("m12f_bursty_z2".to_string()),
+            sfh_window_gyr: Some(6.0),
+            n_sfh_bins: Some(24),
+            seed: Some(11),
+            ..Default::default()
+        };
+        let coarse_res = run_gizmo_fire_toolkit(&coarse_req).unwrap();
+        assert_eq!(coarse_res.sfh_timeline.len(), 24);
+        for pt in &coarse_res.sfh_timeline {
+            let rel = (pt.sfr_100myr_msun_yr - pt.sfr_10myr_msun_yr).abs()
+                / pt.sfr_10myr_msun_yr.max(1.0e-12);
+            assert!(
+                rel < 1e-12,
+                "coarse 250 Myr bin must not smear across neighbors: sfr10={} sfr100={}",
+                pt.sfr_10myr_msun_yr,
+                pt.sfr_100myr_msun_yr
+            );
+            assert!((pt.burst_ratio - 1.0).abs() < 1e-12);
+        }
+
+        // 2. Intermediate grid: dt = 80 Myr => 100 Myr centered window overlaps
+        //    10 Myr of bin (i-1), 80 Myr of bin i, and 10 Myr of bin (i+1).
+        let synthetic_mid = [10.0, 50.0, 20.0, 5.0];
+        let sfr_mid = compute_sfr_100myr_overlap(&synthetic_mid, 1, 0.08, 0.32);
+        let expected_mid = (10.0 * 0.01 + 50.0 * 0.08 + 20.0 * 0.01) / 0.10;
+        assert!(
+            (sfr_mid - expected_mid).abs() < 1e-12,
+            "expected {expected_mid}, got {sfr_mid}"
+        );
+
+        // 3. Fine grid: dt = 25 Myr => centered 100 Myr window around bin 2 (center 62.5 Myr)
+        //    spans [12.5, 112.5] Myr: 12.5 Myr of bin 0, 25 Myr each of bins 1..=3, 12.5 Myr of bin 4.
+        let synthetic_fine = [2.0, 4.0, 10.0, 6.0, 8.0, 100.0];
+        let sfr_fine = compute_sfr_100myr_overlap(&synthetic_fine, 2, 0.025, 0.15);
+        let expected_fine =
+            (2.0 * 0.0125 + 4.0 * 0.025 + 10.0 * 0.025 + 6.0 * 0.025 + 8.0 * 0.0125) / 0.10;
+        assert!(
+            (sfr_fine - expected_fine).abs() < 1e-12,
+            "expected {expected_fine}, got {sfr_fine}"
+        );
+
+        // 4. Boundary bin 0 (center 12.5 Myr): window clamped to [0, 62.5] Myr
+        //    => 25 Myr of bin 0, 25 Myr of bin 1, 12.5 Myr of bin 2.
+        let sfr_edge = compute_sfr_100myr_overlap(&synthetic_fine, 0, 0.025, 0.15);
+        let expected_edge = (2.0 * 0.025 + 4.0 * 0.025 + 10.0 * 0.0125) / 0.0625;
+        assert!(
+            (sfr_edge - expected_edge).abs() < 1e-12,
+            "expected {expected_edge}, got {sfr_edge}"
         );
     }
 

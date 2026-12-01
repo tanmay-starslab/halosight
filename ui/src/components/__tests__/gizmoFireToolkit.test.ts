@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   GIZMO_FIRE_PRESETS,
+  GizmoFireToolkitModal,
   fmtFinite,
   resolveGizmoFirePresetId,
 } from '../GizmoFireToolkitModal';
@@ -86,5 +87,159 @@ describe('GizmoFireToolkitModal (GIZMO / FIRE-2 Feedback & Outflow Studio)', () 
     assert.ok(main.includes("'gizmoFireToolkit'"));
     assert.ok(main.includes("case 'gizmo-fire':"));
     assert.ok(!main.includes('const dlToolkit ='), 'must not duplicate ?toolkit= handling in main.ts');
+  });
+
+  it('implements WCAG 2.2 AA dialog focus management: initial focus, Tab trap, and focus restore', () => {
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    const prevFetch = (globalThis as Record<string, unknown>).fetch;
+
+    const keydownListeners: Array<(e: KeyboardEvent) => void> = [];
+    let activeEl: unknown = null;
+
+    const makeMockControl = (id: string, opts?: { hidden?: boolean; display?: string }) => {
+      const ctrl = {
+        id,
+        hidden: opts?.hidden ?? false,
+        isConnected: true,
+        parentElement: null as unknown,
+        style: { display: opts?.display ?? '', visibility: '' },
+        attrs: new Map<string, string>(),
+        focusCalls: 0,
+        getAttribute(name: string) {
+          return this.attrs.get(name) ?? null;
+        },
+        setAttribute(name: string, val: string) {
+          this.attrs.set(name, val);
+        },
+        addEventListener() {},
+        focus() {
+          this.focusCalls += 1;
+          activeEl = ctrl;
+        },
+      };
+      return ctrl;
+    };
+
+    const triggerBtn = makeMockControl('trigger-btn');
+    const firstControl = makeMockControl('first-control');
+    const hiddenControl = makeMockControl('hidden-control', { display: 'none' });
+    const lastControl = makeMockControl('last-control');
+    const dialogEl = makeMockControl('gf-dialog');
+    const overlayControls = [firstControl, hiddenControl, lastControl];
+
+    const overlayEl = {
+      id: '',
+      className: '',
+      innerHTML: '',
+      style: { display: '' },
+      attrs: new Map<string, string>(),
+      classList: { toggle() {} },
+      setAttribute(name: string, val: string) {
+        this.attrs.set(name, val);
+      },
+      getAttribute(name: string) {
+        return this.attrs.get(name) ?? null;
+      },
+      addEventListener() {},
+      remove() {},
+      contains(target: unknown) {
+        return target === overlayEl || target === dialogEl || overlayControls.includes(target as typeof firstControl);
+      },
+      querySelector(sel: string) {
+        if (sel === '.gf-dialog') return dialogEl;
+        return null;
+      },
+      querySelectorAll(sel: string) {
+        if (sel.includes('button:not([disabled])')) return overlayControls;
+        return [];
+      },
+    };
+
+    const fakeDoc = {
+      get activeElement() {
+        return activeEl;
+      },
+      head: { appendChild() {} },
+      body: { appendChild() {} },
+      getElementById() {
+        return {};
+      },
+      createElement() {
+        return overlayEl;
+      },
+    };
+
+    const fakeWin = {
+      addEventListener(type: string, fn: (e: KeyboardEvent) => void) {
+        if (type === 'keydown') keydownListeners.push(fn);
+      },
+      removeEventListener(type: string, fn: (e: KeyboardEvent) => void) {
+        if (type === 'keydown') {
+          const idx = keydownListeners.indexOf(fn);
+          if (idx >= 0) keydownListeners.splice(idx, 1);
+        }
+      },
+      setTimeout,
+      clearTimeout,
+    };
+
+    (globalThis as Record<string, unknown>).document = fakeDoc;
+    (globalThis as Record<string, unknown>).window = fakeWin;
+    (globalThis as Record<string, unknown>).fetch = () => new Promise(() => {});
+
+    try {
+      activeEl = triggerBtn;
+      const modal = new GizmoFireToolkitModal();
+
+      // 1. Opening moves focus from invoking trigger into the first visible focusable control
+      modal.open();
+      assert.equal(modal.isOpen(), true);
+      assert.equal(activeEl, firstControl);
+      assert.equal(firstControl.focusCalls, 1);
+      assert.equal(hiddenControl.focusCalls, 0);
+
+      // 2. Shift+Tab on first focusable control wraps to last visible focusable control
+      let prevented = 0;
+      const dispatchKey = (key: string, shiftKey = false) => {
+        const ev = {
+          key,
+          shiftKey,
+          preventDefault() {
+            prevented += 1;
+          },
+        } as unknown as KeyboardEvent;
+        for (const fn of [...keydownListeners]) fn(ev);
+      };
+
+      dispatchKey('Tab', true);
+      assert.equal(prevented, 1);
+      assert.equal(activeEl, lastControl);
+
+      // 3. Tab on last focusable control wraps back to first visible focusable control
+      dispatchKey('Tab', false);
+      assert.equal(prevented, 2);
+      assert.equal(activeEl, firstControl);
+
+      // 4. Non-silent close restores focus to the invoking trigger
+      modal.close();
+      assert.equal(modal.isOpen(), false);
+      assert.equal(activeEl, triggerBtn);
+      assert.equal(triggerBtn.focusCalls, 1);
+
+      // 5. Silent close (e.g. ModalManager switching modals) does NOT steal focus back
+      modal.open();
+      assert.equal(activeEl, firstControl);
+      modal.close({ silent: true });
+      assert.equal(modal.isOpen(), false);
+      assert.equal(activeEl, firstControl);
+      assert.equal(triggerBtn.focusCalls, 1);
+
+      modal.destroy();
+    } finally {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+      (globalThis as Record<string, unknown>).window = prevWindow;
+      (globalThis as Record<string, unknown>).fetch = prevFetch;
+    }
   });
 });
