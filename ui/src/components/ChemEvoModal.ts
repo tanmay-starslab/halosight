@@ -828,6 +828,9 @@ export class ChemEvoModal {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
+    this.cancelPendingRequests();
+    this.ro?.disconnect();
+    this.ro = null;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
@@ -835,11 +838,28 @@ export class ChemEvoModal {
   }
 
   destroy(): void {
+    this.openState = false;
+    this.cancelPendingRequests();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.ro?.disconnect();
+    this.ro = null;
     this.unsubStore?.();
+    this.unsubStore = null;
+  }
+
+  dispose(): void {
+    this.destroy();
+  }
+
+  private cancelPendingRequests(): void {
+    if (this.sliderDebounce !== null) {
+      window.clearTimeout(this.sliderDebounce);
+      this.sliderDebounce = null;
+    }
     this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.reqSeq += 1;
   }
 
   private buildRequestBody(): Record<string, unknown> {
@@ -890,15 +910,17 @@ export class ChemEvoModal {
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const json = (await resp.json()) as ChemEvoResult;
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.evo = json;
       this.statusEl.textContent = `${json.steps.length} steps | ${json.elapsed_ms.toFixed(1)} ms`;
       this.renderKpis();
       this.renderBudgetStackedBar();
       this.redrawActiveCanvas();
     } catch (err) {
-      if ((err as Error)?.name === 'AbortError') return;
+      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
       this.statusEl.textContent = 'Backend offline';
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 

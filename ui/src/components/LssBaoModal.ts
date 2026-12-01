@@ -422,8 +422,6 @@ const PRESET_LOCAL_DEFAULTS: Record<
 
 export class LssBaoModal {
   private _focusTrap: ModalFocusTrap | null = null;
-  private _unsubStore: (() => void) | null = null;
-  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: LssBaoTabId = 'pk';
@@ -468,6 +466,10 @@ export class LssBaoModal {
   private biasCanvas!: HTMLCanvasElement;
 
   private resizeObserver: ResizeObserver | null = null;
+  private abortCtrl: AbortController | null = null;
+  private benchAbortCtrl: AbortController | null = null;
+  private needsRefresh = false;
+  private unsubStore: (() => void) | null = null;
 
   constructor(private opts: LssBaoModalOptions = {}) {
     this.el = document.createElement('div');
@@ -476,7 +478,7 @@ export class LssBaoModal {
     this.renderShell();
     this.bindEvents();
 
-    this._unsubStore = store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -488,30 +490,82 @@ export class LssBaoModal {
   }
 
   open(tab?: LssBaoTabId): void {
-    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
     (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
+    this.attachResizeObserver();
     this.syncTabButtons();
-    if (!this.data || !this.benchmarks) {
-      void this.refreshAll(true);
+    if (this.needsRefresh || !this.data || !this.benchmarks) {
+      this.needsRefresh = false;
+      void this.refreshAll(!this.benchmarks);
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
   }
 
   close(opts?: { silent?: boolean }): void {
-    this.resizeObserver?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.cancelPendingRequests(true);
+    this.detachResizeObserver();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  destroy(): void {
+    this.openFlag = false;
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.cancelPendingRequests(true);
+    this.detachResizeObserver();
+    this.unsubStore?.();
+    this.unsubStore = null;
+  }
+
+  dispose(): void {
+    this.destroy();
+  }
+
+  private cancelPendingRequests(markDirty = false): void {
+    const hadPending =
+      this.fetchTimer !== null ||
+      this.abortCtrl !== null ||
+      this.benchAbortCtrl !== null;
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.benchAbortCtrl?.abort();
+    this.benchAbortCtrl = null;
+    this.reqSeq += 1;
+    if (hadPending && markDirty) {
+      this.needsRefresh = true;
+    }
+  }
+
+  private attachResizeObserver(): void {
+    if (this.resizeObserver || typeof ResizeObserver === 'undefined') return;
+    const card = this.el.querySelector('.lss-card');
+    if (!card) return;
+    this.resizeObserver = new ResizeObserver(() => {
+      if (this.openFlag && this.data) {
+        this.redrawActiveTab();
+      }
+    });
+    this.resizeObserver.observe(card);
+  }
+
+  private detachResizeObserver(): void {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
   }
 
   private renderShell(): void {
@@ -951,16 +1005,6 @@ export class LssBaoModal {
     bindToggle('no-wiggle', (c) => (this.showNoWiggle = c));
     bindToggle('euclid-band', (c) => (this.showEuclidBand = c));
     bindToggle('z0-ref', (c) => (this.showZ0Ref = c));
-
-    const card = this.el.querySelector('.lss-card');
-    if (card && typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver(() => {
-        if (this.openFlag && this.data) {
-          this.redrawActiveTab();
-        }
-      });
-      this._roTargetEl = card;
-    }
   }
 
   private applyPresetDefaults(preset: LssPresetId): void {
@@ -1057,27 +1101,39 @@ export class LssBaoModal {
   }
 
   private async fetchBenchmarks(): Promise<void> {
+    this.benchAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.benchAbortCtrl = ctrl;
     try {
-      const resp = await fetch(`${API_BASE}/api/lss/benchmarks`);
+      const resp = await fetch(`${API_BASE}/api/lss/benchmarks`, { signal: ctrl.signal });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      this.benchmarks = (await resp.json()) as LssBenchmarksBundle;
+      const bench = (await resp.json()) as LssBenchmarksBundle;
+      if (ctrl.signal.aborted) return;
+      this.benchmarks = bench;
     } catch (err) {
+      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError') return;
       this.opts.onNotify?.('LSS benchmarks unavailable', String(err));
+    } finally {
+      if (this.benchAbortCtrl === ctrl) this.benchAbortCtrl = null;
     }
   }
 
   private async fetchAnalysis(): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Solving...';
     try {
       const resp = await fetch(`${API_BASE}/api/lss/analyze`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(this.buildRequestPayload()),
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const json = (await resp.json()) as LssBaoResult;
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.data = json;
       this.statusEl.textContent = `z = ${json.z.toFixed(2)} | ${json.elapsed_ms.toFixed(1)} ms`;
       this.updateKpis();
@@ -1085,9 +1141,11 @@ export class LssBaoModal {
       this.updateTables();
       this.redrawActiveTab();
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('LSS / BAO analysis failed', String(err));
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
@@ -2833,14 +2891,4 @@ export class LssBaoModal {
     ctx.fillText(`Active Survey Bias b₁`, lx + 30, yRow3 + 3);
   }
 
-  destroy(): void {
-    this.close({ silent: true });
-    this._focusTrap?.destroy();
-    this._focusTrap = null;
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
-    this._unsubStore?.();
-    this._unsubStore = null;
-    this.el.remove();
-  }
 }

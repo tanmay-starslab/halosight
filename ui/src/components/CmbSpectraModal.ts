@@ -365,7 +365,6 @@ function fmtSciShort(val: number): string {
 
 export class CmbSpectraModal {
   private _focusTrap: ModalFocusTrap | null = null;
-  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: CmbTabId = 'tt';
@@ -420,13 +419,13 @@ export class CmbSpectraModal {
   }
 
   open(tab?: CmbTabId): void {
-    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
     (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
+    this.attachResizeObserver();
     this.syncTabButtons();
     if (this.needsRefresh || !this.data || !this.benchmarks) {
       this.needsRefresh = false;
@@ -437,11 +436,11 @@ export class CmbSpectraModal {
   }
 
   close(opts?: { silent?: boolean }): void {
-    this.resizeObserver?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests(true);
+    this.detachResizeObserver();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
@@ -457,6 +456,25 @@ export class CmbSpectraModal {
     this.resizeObserver = null;
     this.unsubStore?.();
     this.unsubStore = null;
+  }
+
+  destroy(): void {
+    this.dispose();
+  }
+
+  private attachResizeObserver(): void {
+    if (this.resizeObserver || typeof ResizeObserver === 'undefined') return;
+    const card = this.el.querySelector('.cmb-card');
+    if (!card) return;
+    this.resizeObserver = new ResizeObserver(() => {
+      if (this.openFlag) this.redrawActiveTab();
+    });
+    this.resizeObserver.observe(card);
+  }
+
+  private detachResizeObserver(): void {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
   }
 
   private cancelPendingRequests(markDirty = false): void {
@@ -874,14 +892,6 @@ export class CmbSpectraModal {
     this.el.querySelector('[data-action="export-bibtex"]')?.addEventListener('click', () => {
       void this.handleExport('bibtex');
     });
-
-    const card = this.el.querySelector('.cmb-card');
-    if (card && typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver(() => {
-        if (this.openFlag) this.redrawActiveTab();
-      });
-      this._roTargetEl = card;
-    }
 
     this.syncSliderInputsAndReadouts();
   }
@@ -2409,14 +2419,4 @@ export class CmbSpectraModal {
     }
   }
 
-  destroy(): void {
-    this.close({ silent: true });
-    this._focusTrap?.destroy();
-    this._focusTrap = null;
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
-    this.unsubStore?.();
-    this.unsubStore = null;
-    this.el.remove();
-  }
 }
