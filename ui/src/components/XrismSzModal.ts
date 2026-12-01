@@ -435,7 +435,10 @@ export class XrismSzModal {
   private ymCanvas!: HTMLCanvasElement;
   private lxtCanvas!: HTMLCanvasElement;
 
+  private abortCtrl: AbortController | null = null;
+  private needsRefresh = false;
   private resizeObserver: ResizeObserver | null = null;
+  private unsubStore: (() => void) | null = null;
 
   constructor(private opts: XrismSzModalOptions = {}) {
     this.el = document.createElement('div');
@@ -444,7 +447,7 @@ export class XrismSzModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -462,8 +465,9 @@ export class XrismSzModal {
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
     this.syncTabButtons();
-    if (!this.specData || !this.szData || !this.benchmarks) {
-      void this.refreshAll(true);
+    if (this.needsRefresh || !this.specData || !this.szData || !this.benchmarks) {
+      this.needsRefresh = false;
+      void this.refreshAll(!this.benchmarks);
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
@@ -472,10 +476,35 @@ export class XrismSzModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.cancelPendingRequests(true);
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  dispose(): void {
+    this.openFlag = false;
+    this.cancelPendingRequests(true);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+  }
+
+  private cancelPendingRequests(markDirty = false): void {
+    const hadPending = this.fetchTimer !== null || this.abortCtrl !== null;
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.reqSeq += 1;
+    if (hadPending) {
+      this.loading = false;
+      if (markDirty) this.needsRefresh = true;
+    }
   }
 
   private renderShell(): void {
@@ -879,6 +908,10 @@ export class XrismSzModal {
   }
 
   private async refreshAll(includeBenchmarks: boolean): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
+    this.needsRefresh = false;
     const seq = ++this.reqSeq;
     this.loading = true;
     this.statusEl.textContent = 'Synthesizing...';
@@ -887,6 +920,7 @@ export class XrismSzModal {
       const specReq = fetch(`${API_BASE}/api/xrism/spectrum`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(this.buildSpectrumPayload()),
       }).then((r) => {
         if (!r.ok) throw new Error(`Spectrum HTTP ${r.status}`);
@@ -896,6 +930,7 @@ export class XrismSzModal {
       const szReq = fetch(`${API_BASE}/api/xrism/sz-hydrostatic`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(this.buildSzPayload()),
       }).then((r) => {
         if (!r.ok) throw new Error(`SZ/HSE HTTP ${r.status}`);
@@ -904,14 +939,14 @@ export class XrismSzModal {
 
       const benchReq =
         includeBenchmarks || !this.benchmarks
-          ? fetch(`${API_BASE}/api/xrism/benchmarks`).then((r) => {
+          ? fetch(`${API_BASE}/api/xrism/benchmarks`, { signal: ctrl.signal }).then((r) => {
               if (!r.ok) throw new Error(`Benchmarks HTTP ${r.status}`);
               return r.json() as Promise<XrismBenchmarksBundle>;
             })
           : Promise.resolve(this.benchmarks);
 
       const [spec, sz, bench] = await Promise.all([specReq, szReq, benchReq]);
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
 
       this.specData = spec;
       this.szData = sz;
@@ -924,10 +959,12 @@ export class XrismSzModal {
       this.renderBenchmarkTable();
       requestAnimationFrame(() => this.redrawActiveTab());
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.loading = false;
       const msg = err instanceof Error ? err.message : String(err);
       this.statusEl.textContent = `Error: ${msg}`;
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 

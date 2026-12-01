@@ -1527,6 +1527,9 @@ fn read_tipsy_header_le(bytes: &[u8]) -> Option<TipsyHeader> {
     })
 }
 
+/// Upper bound on particle count per species in an in-memory Tipsy binary buffer.
+const MAX_TIPSY_PARTICLES: usize = 20_000_000;
+
 fn tipsy_header_plausible(h: &TipsyHeader, total_len: usize) -> bool {
     if !h.time.is_finite() || h.time < -1e6 || h.time > 1e12 {
         return false;
@@ -1542,8 +1545,16 @@ fn tipsy_header_plausible(h: &TipsyHeader, total_len: usize) -> bool {
         return false;
     }
     // Check expected byte length if full buffer is present (32-byte header or 28-byte unpadded header)
-    let expected_body = (h.nsph as u64) * 48 + (h.ndark as u64) * 36 + (h.nstar as u64) * 44;
-    if total_len as u64 == 32 + expected_body || total_len as u64 == 28 + expected_body {
+    let Some(expected_body) = (h.nsph as u64)
+        .checked_mul(48)
+        .and_then(|v| (h.ndark as u64).checked_mul(36).and_then(|d| v.checked_add(d)))
+        .and_then(|v| (h.nstar as u64).checked_mul(44).and_then(|s| v.checked_add(s)))
+    else {
+        return false;
+    };
+    if expected_body.checked_add(32) == Some(total_len as u64)
+        || expected_body.checked_add(28) == Some(total_len as u64)
+    {
         return true;
     }
     // If only a header snippet was passed, accept reasonable particle counts (< 2e9)
@@ -1576,7 +1587,14 @@ pub fn write_tipsy_binary(
     stars: &[TipsyStarParticle],
     big_endian: bool,
 ) -> Result<Vec<u8>, UniversalImportError> {
-    let mut buf = Vec::with_capacity(32 + gas.len() * 48 + dark.len() * 36 + stars.len() * 44);
+    let cap = gas
+        .len()
+        .checked_mul(48)
+        .and_then(|v| dark.len().checked_mul(36).and_then(|d| v.checked_add(d)))
+        .and_then(|v| stars.len().checked_mul(44).and_then(|s| v.checked_add(s)))
+        .and_then(|v| v.checked_add(32))
+        .ok_or_else(|| UniversalImportError::InvalidFormat("Tipsy output buffer size overflow".into()))?;
+    let mut buf = Vec::with_capacity(cap);
     if big_endian {
         buf.write_f64::<BigEndian>(header.time)?;
         buf.write_i32::<BigEndian>(header.nbodies)?;
@@ -1686,15 +1704,30 @@ pub fn parse_tipsy_binary(
     let nsph = hdr.nsph as usize;
     let ndark = hdr.ndark as usize;
     let nstar = hdr.nstar as usize;
-    let expected_body = nsph * 48 + ndark * 36 + nstar * 44;
-    let header_len = if bytes.len() == 28 + expected_body {
+    if nsph > MAX_TIPSY_PARTICLES || ndark > MAX_TIPSY_PARTICLES || nstar > MAX_TIPSY_PARTICLES {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Tipsy particle count exceeds maximum allowed ({MAX_TIPSY_PARTICLES}): nsph={nsph}, ndark={ndark}, nstar={nstar}"
+        )));
+    }
+    let expected_body = nsph
+        .checked_mul(48)
+        .and_then(|v| ndark.checked_mul(36).and_then(|d| v.checked_add(d)))
+        .and_then(|v| nstar.checked_mul(44).and_then(|s| v.checked_add(s)))
+        .ok_or_else(|| UniversalImportError::InvalidFormat("Tipsy payload byte size overflow".into()))?;
+    let expected_28 = expected_body
+        .checked_add(28)
+        .ok_or_else(|| UniversalImportError::InvalidFormat("Tipsy header+body size overflow".into()))?;
+    let expected_32 = expected_body
+        .checked_add(32)
+        .ok_or_else(|| UniversalImportError::InvalidFormat("Tipsy header+body size overflow".into()))?;
+    let header_len = if bytes.len() == expected_28 {
         28usize
-    } else if bytes.len() >= 32 + expected_body {
+    } else if bytes.len() >= expected_32 {
         32usize
     } else {
         return Err(UniversalImportError::InvalidFormat(format!(
             "Tipsy payload truncated: expected {} bytes, got {}",
-            32 + expected_body,
+            expected_32,
             bytes.len()
         )));
     };
@@ -1739,8 +1772,13 @@ pub fn parse_tipsy_binary(
     }
 
     // Advance past dark matter particles
-    let dm_bytes = ndark * 36;
-    let next_pos = cur.position() + dm_bytes as u64;
+    let dm_bytes = (ndark as u64)
+        .checked_mul(36)
+        .ok_or_else(|| UniversalImportError::InvalidFormat("Tipsy DM byte offset overflow".into()))?;
+    let next_pos = cur
+        .position()
+        .checked_add(dm_bytes)
+        .ok_or_else(|| UniversalImportError::InvalidFormat("Tipsy cursor position overflow".into()))?;
     cur.set_position(next_pos);
 
     // Parse optional star particles into StarParticles
@@ -1760,17 +1798,18 @@ pub fn parse_tipsy_binary(
             age_gyr: Vec::with_capacity(nstar),
             metallicity_zsun: Vec::with_capacity(nstar),
         };
+        let finite_or = |v: f32, default: f32| if v.is_finite() { v } else { default };
         for _ in 0..nstar {
-            let sm = read_f32(&mut cur)?;
-            let sx = read_f32(&mut cur)?;
-            let sy = read_f32(&mut cur)?;
-            let sz = read_f32(&mut cur)?;
-            let svx = read_f32(&mut cur)?;
-            let svy = read_f32(&mut cur)?;
-            let svz = read_f32(&mut cur)?;
-            let smet = read_f32(&mut cur)?;
-            let tform = read_f32(&mut cur)?;
-            let eps = read_f32(&mut cur)?;
+            let sm = finite_or(read_f32(&mut cur)?, 1.0).max(0.0);
+            let sx = finite_or(read_f32(&mut cur)?, 0.0);
+            let sy = finite_or(read_f32(&mut cur)?, 0.0);
+            let sz = finite_or(read_f32(&mut cur)?, 0.0);
+            let svx = finite_or(read_f32(&mut cur)?, 0.0);
+            let svy = finite_or(read_f32(&mut cur)?, 0.0);
+            let svz = finite_or(read_f32(&mut cur)?, 0.0);
+            let smet = finite_or(read_f32(&mut cur)?, 0.0).max(0.0);
+            let tform = finite_or(read_f32(&mut cur)?, 0.0);
+            let eps = finite_or(read_f32(&mut cur)?, 0.0).max(0.0);
             let _phi = read_f32(&mut cur)?;
             sp.x_kpc.push(sx);
             sp.y_kpc.push(sy);
@@ -1823,8 +1862,9 @@ pub fn parse_tipsy_binary(
         .collect();
 
     let bo = if is_be { "big_endian" } else { "little_endian" };
-    let redshift = if hdr.time > 0.0 && hdr.time <= 1.0 {
-        (1.0 / hdr.time - 1.0).max(0.0)
+    let redshift = if hdr.time >= 1e-6 && hdr.time <= 1.0 {
+        let z = 1.0 / hdr.time - 1.0;
+        if z.is_finite() { z.max(0.0) } else { 0.0 }
     } else {
         0.0
     };
@@ -5474,5 +5514,60 @@ x,y,z,vx,vy,vz,rho,T,mass,Z
         assert_rel_close(sp.vx_kms[0] as f64, 250.0, 1e-4, "star vx_kms");
         assert_rel_close(sp.vy_kms[0] as f64, -100.0, 1e-4, "star vy_kms");
         assert_rel_close(sp.metallicity_zsun[0] as f64, 0.5, 1e-4, "star metallicity_zsun");
+    }
+
+    #[test]
+    fn test_tipsy_binary_guards_overflow_and_non_finite_star_and_time_fields() {
+        // 1. Header claiming 50M gas particles in a 32-byte buffer must be rejected without OOM
+        let mut huge_hdr = Vec::with_capacity(32);
+        huge_hdr.write_f64::<BigEndian>(1.0).unwrap();
+        huge_hdr.write_i32::<BigEndian>(50_000_000).unwrap();
+        huge_hdr.write_i32::<BigEndian>(3).unwrap();
+        huge_hdr.write_i32::<BigEndian>(50_000_000).unwrap();
+        huge_hdr.write_i32::<BigEndian>(0).unwrap();
+        huge_hdr.write_i32::<BigEndian>(0).unwrap();
+        huge_hdr.write_i32::<BigEndian>(0).unwrap();
+        assert!(parse_tipsy_binary(&huge_hdr, "huge.tipsy").is_err());
+
+        // 2. Subnormal time (1e-320) and NaN/Inf star fields must yield finite redshift and stars
+        let hdr = TipsyHeader {
+            time: 1e-320,
+            nbodies: 2,
+            ndim: 3,
+            nsph: 1,
+            ndark: 0,
+            nstar: 1,
+            pad: 0,
+        };
+        let gas = vec![TipsyGasParticle {
+            mass: 1.0,
+            pos: [0.0, 0.0, 0.0],
+            vel: [0.0, 0.0, 0.0],
+            rho: 1e-24,
+            temp: 1e4,
+            hsmooth: 1.0,
+            metals: 0.01,
+            phi: 0.0,
+        }];
+        let stars = vec![TipsyStarParticle {
+            mass: f32::INFINITY,
+            pos: [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+            vel: [f32::NAN, 0.0, 0.0],
+            metals: f32::NAN,
+            tform: f32::NAN,
+            eps: f32::INFINITY,
+            phi: 0.0,
+        }];
+        let bin = write_tipsy_binary(&hdr, &gas, &[], &stars, true).unwrap();
+        let parsed = parse_tipsy_binary(&bin, "nan_stars.tipsy").unwrap();
+        assert!(parsed.redshift.is_finite());
+        let sp = parsed.stars.expect("stars must be present");
+        assert!(sp.x_kpc[0].is_finite());
+        assert!(sp.y_kpc[0].is_finite());
+        assert!(sp.z_kpc[0].is_finite());
+        assert!(sp.mass_msun[0].is_finite());
+        assert!(sp.lum_g[0].is_finite());
+        assert!(sp.age_gyr[0].is_finite());
+        assert!(sp.metallicity_zsun[0].is_finite());
     }
 }

@@ -4141,10 +4141,12 @@ export async function fetchGalaxyKinematics(
     subhalo_id?: number;
     fallback_preset?: string;
   } = {},
+  opts?: { signal?: AbortSignal },
 ): Promise<GalaxyKinematicsResponse> {
   const res = await fetch(`${API_BASE}/api/analysis/galaxy-kinematics`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal: opts?.signal,
     body: JSON.stringify(req),
   });
   if (!res.ok) {
@@ -4161,10 +4163,12 @@ export async function fetchHiH2Analysis(
     subhalo_id?: number;
     fallback_preset?: string;
   } = {},
+  opts?: { signal?: AbortSignal },
 ): Promise<HiH2AnalysisResponse> {
   const res = await fetch(`${API_BASE}/api/analysis/hih2`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal: opts?.signal,
     body: JSON.stringify(req),
   });
   if (!res.ok) {

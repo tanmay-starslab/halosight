@@ -705,6 +705,38 @@ function ensureStyles(): void {
   document.head.appendChild(style);
 }
 
+/**
+ * Compute pixel length and label for the burned-in physical kpc scale bar.
+ * Returns null if extent, scale bar, or plot size is non-positive or non-finite
+ * so the canvas never computes NaN widths or renders "NaN kpc".
+ */
+export function computeScaleBarLayout(
+  halfExtentKpc: number,
+  scaleBarKpc: number,
+  plotSide: number,
+): { barPx: number; label: string } | null {
+  const totalExtentKpc = 2 * halfExtentKpc;
+  if (
+    !Number.isFinite(totalExtentKpc) ||
+    totalExtentKpc <= 0 ||
+    !Number.isFinite(scaleBarKpc) ||
+    scaleBarKpc <= 0 ||
+    !Number.isFinite(plotSide) ||
+    plotSide <= 0
+  ) {
+    return null;
+  }
+  const rawBarPx = (scaleBarKpc / totalExtentKpc) * plotSide;
+  if (!Number.isFinite(rawBarPx) || rawBarPx <= 0) {
+    return null;
+  }
+  const barPx = Math.max(28, Math.min(plotSide * 0.4, rawBarPx));
+  return {
+    barPx,
+    label: `${scaleBarKpc.toFixed(0)} kpc`,
+  };
+}
+
 export class TimeSeriesStudioModal {
   readonly el: HTMLElement;
   private openState = false;
@@ -1573,29 +1605,30 @@ export class TimeSeriesStudioModal {
     ctx.fillText(hudLines[2], plotX + 8 + hudPadX, plotY + 8 + hudPadY + lineH * 2);
 
     // Burned-in Bottom-Left physical kpc scale bar
-    const totalExtentKpc = 2 * frame.half_extent_kpc;
-    const barKpc = frame.scale_bar_kpc;
-    const barPx = Math.max(28, Math.min(plotSide * 0.4, (barKpc / totalExtentKpc) * plotSide));
-    const barX = plotX + 14;
-    const barY = plotY + plotSide - 18;
-    ctx.fillStyle = 'rgba(8, 11, 18, 0.65)';
-    ctx.fillRect(barX - 6, barY - 16, barPx + 12, 24);
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(barX, barY);
-    ctx.lineTo(barX + barPx, barY);
-    ctx.moveTo(barX, barY - 3);
-    ctx.lineTo(barX, barY + 3);
-    ctx.moveTo(barX + barPx, barY - 3);
-    ctx.lineTo(barX + barPx, barY + 3);
-    ctx.stroke();
-    ctx.font = `600 10px ${UI_MONO}`;
-    ctx.fillStyle = '#ffffff';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText(`${barKpc.toFixed(0)} kpc`, barX + barPx * 0.5, barY - 4);
-    ctx.textAlign = 'left';
+    const scaleBar = computeScaleBarLayout(frame.half_extent_kpc, frame.scale_bar_kpc, plotSide);
+    if (scaleBar) {
+      const { barPx, label } = scaleBar;
+      const barX = plotX + 14;
+      const barY = plotY + plotSide - 18;
+      ctx.fillStyle = 'rgba(8, 11, 18, 0.65)';
+      ctx.fillRect(barX - 6, barY - 16, barPx + 12, 24);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(barX, barY);
+      ctx.lineTo(barX + barPx, barY);
+      ctx.moveTo(barX, barY - 3);
+      ctx.lineTo(barX, barY + 3);
+      ctx.moveTo(barX + barPx, barY - 3);
+      ctx.lineTo(barX + barPx, barY + 3);
+      ctx.stroke();
+      ctx.font = `600 10px ${UI_MONO}`;
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(label, barX + barPx * 0.5, barY - 4);
+      ctx.textAlign = 'left';
+    }
 
     // Burned-in Right Locked Global Colorbar
     const cbX = plotX + plotSide + 12;
@@ -1922,7 +1955,6 @@ export class TimeSeriesStudioModal {
       }
 
       const bytes = encodeAnimatedGif89a(exportW, exportH, gifFrames);
-      (window as unknown as Record<string, unknown>).__cgsTimeSeriesLastGifBytes = bytes;
       const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'image/gif' });
       const fname = `cgs_evolution_${this.preset}_${this.field}_${this.view}.gif`;
       downloadBlob(fname, blob);
@@ -1956,6 +1988,8 @@ export class TimeSeriesStudioModal {
     }
     this.stopPlayback();
     this.setExportBusy(true, 'Recording WebM...');
+    let stream: MediaStream | null = null;
+    let recorder: MediaRecorder | null = null;
     try {
       const timestamps = this.buildExportTimestamps();
       const frames = await this.fetchAllExportFrames(timestamps);
@@ -1971,24 +2005,33 @@ export class TimeSeriesStudioModal {
         'video/webm',
       ];
       const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? '';
-      const stream = scratch.captureStream(this.fps);
-      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      stream = scratch.captureStream(this.fps);
+      recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      const activeRecorder = recorder;
       const chunks: BlobPart[] = [];
-      recorder.ondataavailable = (ev) => {
+      activeRecorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) chunks.push(ev.data);
       };
-      const done = new Promise<Blob>((resolve) => {
-        recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
+      const done = new Promise<Blob>((resolve, reject) => {
+        activeRecorder.onstop = () => resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
+        activeRecorder.onerror = (ev) => {
+          const recErr = (ev as Event & { error?: DOMException | Error }).error;
+          reject(recErr instanceof Error ? recErr : new Error('MediaRecorder failed'));
+        };
       });
+      // Prevent unhandled rejection if recorder.onerror fires while rendering frames
+      done.catch(() => {});
 
-      recorder.start();
+      activeRecorder.start();
       const frameDelay = Math.max(40, Math.round(1000 / this.fps));
       for (let i = 0; i < frames.length; i++) {
         this.exportStatusEl.textContent = `Recording WebM ${i + 1}/${frames.length}...`;
         this.renderFrameToCanvas(scratch, frames[i], exportW, exportH);
         await new Promise((r) => window.setTimeout(r, frameDelay));
       }
-      recorder.stop();
+      if (activeRecorder.state !== 'inactive') {
+        activeRecorder.stop();
+      }
       const blob = await done;
       const fname = `cgs_evolution_${this.preset}_${this.field}_${this.view}.webm`;
       downloadBlob(fname, blob);
@@ -2002,6 +2045,14 @@ export class TimeSeriesStudioModal {
       const msg = err instanceof Error ? err.message : String(err);
       this.options.onNotify?.('WebM export failed', msg);
     } finally {
+      if (recorder && recorder.state !== 'inactive') {
+        try {
+          recorder.stop();
+        } catch {
+          // Ignore stop errors during cleanup if recorder already errored or stopped
+        }
+      }
+      stream?.getTracks().forEach((t) => t.stop());
       this.setExportBusy(false, '');
     }
   }
