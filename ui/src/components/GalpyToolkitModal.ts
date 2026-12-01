@@ -517,6 +517,8 @@ export class GalpyToolkitModal {
     }
   };
 
+  private previouslyFocused: HTMLElement | null = null;
+
   constructor(opts: GalpyToolkitModalOptions = {}) {
     this.opts = opts;
     ensureStyles();
@@ -531,11 +533,20 @@ export class GalpyToolkitModal {
 
   public open(opts?: { popout?: boolean }): void {
     ensureStyles();
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.isPopout = Boolean(opts?.popout);
     this.backdrop.classList.toggle('popout', this.isPopout);
     this.backdrop.classList.add('open');
+    this.backdrop.setAttribute('aria-hidden', 'false');
     this.isOpen = true;
     document.addEventListener('keydown', this.onKeyDown);
+    const dialog = this.backdrop.querySelector<HTMLElement>('[role="dialog"], .galpy-tk-card') ?? this.backdrop;
+    if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
     uisfx.play('popover-open');
     void this.fetchBridgeStatus();
     void this.runSimulation();
@@ -546,9 +557,20 @@ export class GalpyToolkitModal {
     this.abortPendingRequests();
     this.isOpen = false;
     this.backdrop.classList.remove('open');
+    this.backdrop.setAttribute('aria-hidden', 'true');
     document.removeEventListener('keydown', this.onKeyDown);
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  public destroy(): void {
+    this.close({ silent: true });
+    document.removeEventListener('keydown', this.onKeyDown);
+    this.backdrop.remove();
   }
 
   private abortPendingRequests(): void {
@@ -568,6 +590,7 @@ export class GalpyToolkitModal {
     const backdrop = this.backdrop;
     backdrop.className = 'galpy-tk-backdrop';
     backdrop.setAttribute('role', 'presentation');
+    backdrop.setAttribute('aria-hidden', 'true');
     backdrop.addEventListener('click', (e) => {
       if (e.target === backdrop && !this.isPopout) {
         this.close();

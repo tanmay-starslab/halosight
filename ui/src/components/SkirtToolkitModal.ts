@@ -503,6 +503,7 @@ export class SkirtToolkitModal {
   private tauCanvas!: HTMLCanvasElement;
   private sedCanvas!: HTMLCanvasElement;
   private incCanvas!: HTMLCanvasElement;
+  private previouslyFocused: HTMLElement | null = null;
 
   constructor(private opts: SkirtToolkitModalOptions = {}) {
     ensureSkirtStyles();
@@ -531,10 +532,18 @@ export class SkirtToolkitModal {
   }
 
   open(tab?: SkirtTabId): void {
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    const dialog = this.el.querySelector<HTMLElement>('[role="dialog"], .skirt-card') ?? this.el;
+    if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
     uisfx.play('popover-open');
     this.syncTabs();
     if (!this.data) {
@@ -556,6 +565,10 @@ export class SkirtToolkitModal {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
     }
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
   }

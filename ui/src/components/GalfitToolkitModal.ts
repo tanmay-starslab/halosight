@@ -1,3 +1,4 @@
+import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
@@ -501,7 +502,9 @@ export class GalfitToolkitModal {
   private isOpenFlag = false;
   private fullWindowMode = false;
   private fitAbortController: AbortController | null = null;
+  private statusAbortController: AbortController | null = null;
   private fitRequestGen = 0;
+  private previouslyFocused: HTMLElement | null = null;
 
   private presetId = 'exp_disk_n1';
   private includeExpDisk = false;
@@ -547,11 +550,20 @@ export class GalfitToolkitModal {
       const twoCompChk = this.el.querySelector<HTMLInputElement>('[data-gf-twocomp]');
       if (twoCompChk) twoCompChk.checked = this.includeExpDisk;
     }
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.el.classList.toggle('gf-fullwindow', this.fullWindowMode);
     this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
     this.el.style.display = 'flex';
     this.isOpenFlag = true;
     window.addEventListener('keydown', this.handleKeyDown);
+    const dialog = this.el.querySelector<HTMLElement>('.gf-card') ?? this.el;
+    if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
     if (!this.bridgeChecked) {
       this.bridgeChecked = true;
       void this.probeExternalBridge();
@@ -569,12 +581,29 @@ export class GalfitToolkitModal {
     this.fitRequestGen += 1;
     this.fitAbortController?.abort();
     this.fitAbortController = null;
+    this.statusAbortController?.abort();
+    this.statusAbortController = null;
     window.removeEventListener('keydown', this.handleKeyDown);
     this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.style.display = 'none';
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
     if (!opts?.silent) {
       this.opts.onClose?.();
     }
+  }
+
+  public destroy(): void {
+    this.close({ silent: true });
+    window.removeEventListener('keydown', this.handleKeyDown);
+    this.fitAbortController?.abort();
+    this.fitAbortController = null;
+    this.statusAbortController?.abort();
+    this.statusAbortController = null;
+    this.el.remove();
   }
 
   private buildDom(): HTMLElement {
@@ -583,6 +612,7 @@ export class GalfitToolkitModal {
     backdrop.style.display = 'none';
     backdrop.setAttribute('role', 'dialog');
     backdrop.setAttribute('aria-modal', 'true');
+    backdrop.setAttribute('aria-hidden', 'true');
     backdrop.setAttribute('aria-label', 'GALFIT / statmorph 2D Morphology Studio');
 
     backdrop.addEventListener('click', (ev) => {
@@ -789,10 +819,16 @@ export class GalfitToolkitModal {
   private async probeExternalBridge(): Promise<void> {
     const pill = this.el.querySelector<HTMLElement>('[data-gf-engine]');
     if (!pill) return;
+    this.statusAbortController?.abort();
+    const controller = new AbortController();
+    this.statusAbortController = controller;
     try {
-      const res = await fetch('/api/toolkits/galfit/status');
-      if (!res.ok) return;
+      const res = await fetch(`${API_BASE}/api/toolkits/galfit/status`, {
+        signal: controller.signal,
+      });
+      if (!res.ok || controller.signal.aborted || !this.isOpenFlag) return;
       const status = (await res.json()) as ExternalMorphologyBridgeStatus;
+      if (controller.signal.aborted || !this.isOpenFlag) return;
       if (status.engine_mode === 'dual_engine') {
         const parts: string[] = [];
         if (status.galfit_available) parts.push('GALFIT');
@@ -804,7 +840,11 @@ export class GalfitToolkitModal {
         pill.title = status.install_hint;
       }
     } catch {
-      // Offline / static preview: keep Native Rust default
+      // Offline / static preview or aborted: keep Native Rust default
+    } finally {
+      if (this.statusAbortController === controller) {
+        this.statusAbortController = null;
+      }
     }
   }
 
@@ -816,7 +856,7 @@ export class GalfitToolkitModal {
     this.setStatus('Fitting 2D model...');
 
     try {
-      const res = await fetch('/api/toolkits/galfit/run', {
+      const res = await fetch(`${API_BASE}/api/toolkits/galfit/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,

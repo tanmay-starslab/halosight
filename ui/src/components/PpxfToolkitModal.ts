@@ -255,7 +255,15 @@ export class PpxfToolkitModal {
   private resizeObserver: ResizeObserver | null = null;
   private styleInjected = false;
   private fitAbortController: AbortController | null = null;
+  private bridgeAbortController: AbortController | null = null;
   private fitRequestGen = 0;
+  private previouslyFocused: HTMLElement | null = null;
+  private readonly handleKeyDown = (e: KeyboardEvent): void => {
+    if (this.openState && e.key === 'Escape' && !this.fullWindowMode) {
+      e.preventDefault();
+      this.close();
+    }
+  };
 
   constructor(opts: PpxfToolkitModalOptions = {}) {
     this.opts = opts;
@@ -264,6 +272,7 @@ export class PpxfToolkitModal {
     this.el.className = 'cgs-modal-backdrop ppxf-toolkit-backdrop';
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.setAttribute('aria-label', 'pPXF Full-Spectrum Stellar Kinematics & Gas Studio');
     this.el.hidden = true;
 
@@ -308,8 +317,18 @@ export class PpxfToolkitModal {
       }
     }
 
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.openState = true;
     this.el.hidden = false;
+    this.el.setAttribute('aria-hidden', 'false');
+    document.addEventListener('keydown', this.handleKeyDown);
+    const dialog = this.el.querySelector<HTMLElement>('.ppxf-dialog') ?? this.el;
+    if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
     uisfx.play('popover-open');
     if (!this.bridgeStatus) {
       void this.probeBridgeStatus();
@@ -327,14 +346,24 @@ export class PpxfToolkitModal {
       this.fitAbortController.abort();
       this.fitAbortController = null;
     }
+    if (this.bridgeAbortController) {
+      this.bridgeAbortController.abort();
+      this.bridgeAbortController = null;
+    }
     this.loading = false;
   }
 
   public close(opts?: { silent?: boolean }): void {
     this.cancelInFlightFit();
+    document.removeEventListener('keydown', this.handleKeyDown);
     if (!this.openState) return;
     this.openState = false;
     this.el.hidden = true;
+    this.el.setAttribute('aria-hidden', 'true');
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
     if (!opts?.silent) {
       uisfx.play('popover-close');
     }
@@ -342,6 +371,7 @@ export class PpxfToolkitModal {
 
   public destroy(): void {
     this.cancelInFlightFit();
+    document.removeEventListener('keydown', this.handleKeyDown);
     this.unsubscribeTheme?.();
     this.resizeObserver?.disconnect();
     this.el.remove();
@@ -861,10 +891,16 @@ export class PpxfToolkitModal {
   }
 
   private async probeBridgeStatus(): Promise<void> {
+    this.bridgeAbortController?.abort();
+    const controller = new AbortController();
+    this.bridgeAbortController = controller;
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/ppxf/status`);
-      if (!resp.ok) return;
+      const resp = await fetch(`${API_BASE}/api/toolkits/ppxf/status`, {
+        signal: controller.signal,
+      });
+      if (!resp.ok || controller.signal.aborted || !this.openState) return;
       this.bridgeStatus = (await resp.json()) as PpxfBridgeStatus;
+      if (controller.signal.aborted || !this.openState) return;
       const badge = this.el.querySelector<HTMLElement>('[data-ppxf-bridge]');
       if (badge && this.bridgeStatus) {
         badge.textContent = this.bridgeStatus.external_available
@@ -876,6 +912,10 @@ export class PpxfToolkitModal {
       }
     } catch {
       // Non-fatal: native Rust engine remains available
+    } finally {
+      if (this.bridgeAbortController === controller) {
+        this.bridgeAbortController = null;
+      }
     }
   }
 

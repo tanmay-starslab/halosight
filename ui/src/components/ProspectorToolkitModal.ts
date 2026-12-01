@@ -284,6 +284,14 @@ export class ProspectorToolkitModal {
   private statusEl: HTMLElement | null = null;
   private bridgeBadgeEl: HTMLElement | null = null;
   private hoverReadoutEl: HTMLElement | null = null;
+  private bridgeAbortController: AbortController | null = null;
+  private previouslyFocused: HTMLElement | null = null;
+  private readonly handleKeyDown = (e: KeyboardEvent): void => {
+    if (this.openState && e.key === 'Escape' && !this.popoutMode) {
+      e.preventDefault();
+      this.close();
+    }
+  };
 
   constructor(opts: ProspectorToolkitModalOptions = {}) {
     this.opts = opts;
@@ -292,6 +300,7 @@ export class ProspectorToolkitModal {
     this.el.hidden = true;
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.setAttribute('aria-label', 'Prospector Dual-Engine SED Studio');
     document.body.appendChild(this.el);
   }
@@ -301,14 +310,24 @@ export class ProspectorToolkitModal {
   }
 
   public open(options?: { popout?: boolean; preset?: string | null }): void {
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.popoutMode = Boolean(options?.popout);
     if (options?.preset && options.preset in PROSPECTOR_PRESETS) {
       this.applyPreset(options.preset as ProspectorPresetId, false);
     }
     this.ensureDom();
     this.el.hidden = false;
+    this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.toggle('toolkit-popout-overlay', this.popoutMode);
     this.openState = true;
+    document.addEventListener('keydown', this.handleKeyDown);
+    const dialog = this.el.querySelector<HTMLElement>('.prospector-modal-card, .modal-card') ?? this.el;
+    if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
     uisfx.play('popover-open');
     if (!this.bridgeProbed) {
       this.bridgeProbed = true;
@@ -318,13 +337,23 @@ export class ProspectorToolkitModal {
   }
 
   private async probeBridgeStatus(): Promise<void> {
+    this.bridgeAbortController?.abort();
+    const controller = new AbortController();
+    this.bridgeAbortController = controller;
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/prospector/bridge`);
-      if (!resp.ok) return;
+      const resp = await fetch(`${API_BASE}/api/toolkits/prospector/bridge`, {
+        signal: controller.signal,
+      });
+      if (!resp.ok || controller.signal.aborted || !this.openState) return;
       this.bridgeStatus = (await resp.json()) as ProspectorBridgeStatus;
+      if (controller.signal.aborted || !this.openState) return;
       this.updateBridgeBadge();
     } catch {
       // Non-fatal: keep default native engine badge
+    } finally {
+      if (this.bridgeAbortController === controller) {
+        this.bridgeAbortController = null;
+      }
     }
   }
 
@@ -342,6 +371,8 @@ export class ProspectorToolkitModal {
     if (!this.openState) return;
     this.openState = false;
     this.el.hidden = true;
+    this.el.setAttribute('aria-hidden', 'true');
+    document.removeEventListener('keydown', this.handleKeyDown);
     if (this.runTimer !== null) {
       window.clearTimeout(this.runTimer);
       this.runTimer = null;
@@ -349,9 +380,21 @@ export class ProspectorToolkitModal {
     this.runRequestGen += 1;
     this.runAbortController?.abort();
     this.runAbortController = null;
+    this.bridgeAbortController?.abort();
+    this.bridgeAbortController = null;
     this.loading = false;
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
     uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  public destroy(): void {
+    this.close();
+    document.removeEventListener('keydown', this.handleKeyDown);
+    this.el.remove();
   }
 
   private applyPreset(presetId: ProspectorPresetId, triggerRun = true): void {

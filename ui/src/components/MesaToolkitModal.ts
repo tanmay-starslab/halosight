@@ -319,6 +319,13 @@ export class MesaToolkitModal {
   private bibtexPreEl: HTMLElement | null = null;
   private statusEl: HTMLElement | null = null;
   private bridgeBadgeEl: HTMLElement | null = null;
+  private previouslyFocused: HTMLElement | null = null;
+  private readonly handleKeyDown = (e: KeyboardEvent): void => {
+    if (this.openState && e.key === 'Escape' && !this.popoutMode) {
+      e.preventDefault();
+      this.close();
+    }
+  };
 
   constructor(opts: MesaToolkitModalOptions = {}) {
     this.opts = opts;
@@ -327,6 +334,7 @@ export class MesaToolkitModal {
     this.el.hidden = true;
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.setAttribute('aria-label', 'MESA 1D Stellar Evolution and Kippenhahn Studio');
     document.body.appendChild(this.el);
   }
@@ -383,9 +391,19 @@ export class MesaToolkitModal {
     if (configChanged) {
       this.syncInputsFromConfig();
     }
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.el.hidden = false;
+    this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.toggle('toolkit-popout-overlay', this.popoutMode);
     this.openState = true;
+    document.addEventListener('keydown', this.handleKeyDown);
+    const dialog = this.el.querySelector<HTMLElement>('.mesa-modal-card, .modal-card') ?? this.el;
+    if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
     uisfx.play('popover-open');
     if (!this.bridgeProbed) {
       this.bridgeProbed = true;
@@ -398,6 +416,8 @@ export class MesaToolkitModal {
     if (!this.openState) return;
     this.openState = false;
     this.el.hidden = true;
+    this.el.setAttribute('aria-hidden', 'true');
+    document.removeEventListener('keydown', this.handleKeyDown);
     if (this.runTimer !== null) {
       window.clearTimeout(this.runTimer);
       this.runTimer = null;
@@ -409,12 +429,17 @@ export class MesaToolkitModal {
     this.statusAbortController = null;
     this.loading = false;
     this.el.setAttribute('aria-busy', 'false');
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
     uisfx.play('popover-close');
     this.opts.onClose?.();
   }
 
   public destroy(): void {
     this.close();
+    document.removeEventListener('keydown', this.handleKeyDown);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.unsubTheme?.();

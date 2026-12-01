@@ -508,6 +508,9 @@ export class GizmoFireToolkitModal {
     this.el = typeof document !== 'undefined'
       ? document.createElement('div')
       : ({} as HTMLDivElement);
+    if (typeof document !== 'undefined') {
+      this.el.setAttribute('aria-hidden', 'true');
+    }
   }
 
   private buildPresetConfig(preset: GizmoFirePresetId): GizmoFireConfig {
@@ -564,6 +567,7 @@ export class GizmoFireToolkitModal {
 
     if (this.overlay) {
       this.overlay.style.display = 'flex';
+      this.overlay.setAttribute('aria-hidden', 'false');
     }
     this.isOpenFlag = true;
     this.focusInitialElement();
@@ -576,6 +580,7 @@ export class GizmoFireToolkitModal {
     this.cancelPendingWork();
     if (this.overlay) {
       this.overlay.style.display = 'none';
+      this.overlay.setAttribute('aria-hidden', 'true');
     }
     this.isOpenFlag = false;
     const restoreTarget = this.previousFocusEl;

@@ -598,6 +598,13 @@ export class PynbodyToolkitModal {
   private statusAbortCtrl: AbortController | null = null;
   private fetchTimer: ReturnType<typeof setTimeout> | null = null;
   private requestGen = 0;
+  private previouslyFocused: HTMLElement | null = null;
+  private readonly keydownHandler = (e: KeyboardEvent): void => {
+    if (this.isOpen && e.key === 'Escape' && !this.isPopout) {
+      e.preventDefault();
+      this.close();
+    }
+  };
 
   constructor(opts: PynbodyToolkitModalOptions = {}) {
     this.opts = opts;
@@ -606,16 +613,29 @@ export class PynbodyToolkitModal {
     this.el.className = 'pynbody-tk-backdrop';
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.setAttribute('aria-labelledby', 'pynbody-tk-title');
     this.mount();
   }
 
   public open(options?: { popout?: boolean; presetId?: string }): void {
     ensureStyles();
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.isPopout = Boolean(options?.popout);
     this.isOpen = true;
     this.backdrop?.classList.add('open');
     this.backdrop?.classList.toggle('popout', this.isPopout);
+    this.backdrop?.setAttribute('aria-hidden', 'false');
+    document.addEventListener('keydown', this.keydownHandler);
+    const dialog = this.backdrop?.querySelector<HTMLElement>('.pynbody-tk-card') ?? this.backdrop;
+    if (dialog) {
+      if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+      const firstFocusable = dialog.querySelector<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      );
+      (firstFocusable ?? dialog).focus();
+    }
     uisfx.play('popover-open');
 
     if (options?.presetId) {
@@ -648,9 +668,22 @@ export class PynbodyToolkitModal {
     this.statusAbortCtrl?.abort();
     this.statusAbortCtrl = null;
     this.requestGen += 1;
+    document.removeEventListener('keydown', this.keydownHandler);
     this.backdrop?.classList.remove('open');
+    this.backdrop?.setAttribute('aria-hidden', 'true');
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
     uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  public destroy(): void {
+    this.close();
+    document.removeEventListener('keydown', this.keydownHandler);
+    this.el.remove();
+    this.backdrop = null;
   }
 
   public isModalOpen(): boolean {
@@ -891,12 +924,6 @@ export class PynbodyToolkitModal {
 
     backdrop.addEventListener('click', (e) => {
       if (e.target === backdrop && !this.isPopout) {
-        this.close();
-      }
-    });
-
-    document.addEventListener('keydown', (e) => {
-      if (this.isOpen && e.key === 'Escape' && !this.isPopout) {
         this.close();
       }
     });

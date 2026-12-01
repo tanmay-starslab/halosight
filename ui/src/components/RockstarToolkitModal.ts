@@ -473,6 +473,7 @@ export class RockstarToolkitModal {
   private statusAbortCtrl: AbortController | null = null;
   private requestGen = 0;
   private isOpenFlag = false;
+  private previouslyFocused: HTMLElement | null = null;
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
 
   constructor(opts: RockstarToolkitModalOptions = {}) {
@@ -491,9 +492,20 @@ export class RockstarToolkitModal {
     this.ensureDom();
     if (!this.backdrop) return;
 
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.isOpenFlag = true;
     this.backdrop.classList.add('is-open');
     this.backdrop.setAttribute('aria-hidden', 'false');
+    if (this.keydownHandler) {
+      document.addEventListener('keydown', this.keydownHandler);
+    }
+    const dialog = this.backdrop.querySelector<HTMLElement>('.rockstar-tk-modal') ?? this.backdrop;
+    if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
     uisfx.play('popover-open');
 
     let applyPresetId: string | undefined;
@@ -517,11 +529,28 @@ export class RockstarToolkitModal {
     this.statusAbortCtrl?.abort();
     this.statusAbortCtrl = null;
     this.isOpenFlag = false;
+    if (this.keydownHandler) {
+      document.removeEventListener('keydown', this.keydownHandler);
+    }
     if (this.backdrop) {
       this.backdrop.classList.remove('is-open');
       this.backdrop.setAttribute('aria-hidden', 'true');
     }
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
     this.opts.onClose?.();
+  }
+
+  public destroy(): void {
+    this.close();
+    if (this.keydownHandler) {
+      document.removeEventListener('keydown', this.keydownHandler);
+      this.keydownHandler = null;
+    }
+    this.backdrop?.remove();
+    this.backdrop = null;
   }
 
   private ensureDom(): void {
@@ -779,7 +808,6 @@ export class RockstarToolkitModal {
         this.close();
       }
     };
-    document.addEventListener('keydown', this.keydownHandler);
     document.body.appendChild(backdrop);
     this.backdrop = backdrop;
   }

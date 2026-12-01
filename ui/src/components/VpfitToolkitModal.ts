@@ -480,6 +480,13 @@ export class VpfitToolkitModal {
   private evalAbort: AbortController | null = null;
   private bridgeAbort: AbortController | null = null;
   private unsubscribeStore: (() => void) | null = null;
+  private previouslyFocused: HTMLElement | null = null;
+  private readonly handleKeyDown = (e: KeyboardEvent): void => {
+    if (this.openState && e.key === 'Escape' && !this.el.classList.contains('vpfit-popout')) {
+      e.preventDefault();
+      this.close();
+    }
+  };
 
   private presetSelectEl!: HTMLSelectElement;
   private zInputEl!: HTMLInputElement;
@@ -776,10 +783,19 @@ export class VpfitToolkitModal {
   }
 
   open(opts?: { preset?: string | null; popout?: boolean }): void {
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.openState = true;
     this.el.classList.add('open');
     this.el.classList.toggle('vpfit-popout', Boolean(opts?.popout));
     this.el.setAttribute('aria-hidden', 'false');
+    document.addEventListener('keydown', this.handleKeyDown);
+    const dialog = this.el.querySelector<HTMLElement>('.vpfit-dialog') ?? this.el;
+    if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
     uisfx.play('popover-open');
 
     if (opts?.preset) {
@@ -802,6 +818,7 @@ export class VpfitToolkitModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openState) return;
     this.openState = false;
+    document.removeEventListener('keydown', this.handleKeyDown);
     this.fetchSeq += 1;
     this.bridgeSeq += 1;
     this.evalAbort?.abort();
@@ -814,6 +831,10 @@ export class VpfitToolkitModal {
       window.clearTimeout(this.pendingTimer);
       this.pendingTimer = null;
     }
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
     if (!opts?.silent) {
       uisfx.play('popover-close');
       this.opts.onClose?.();
@@ -822,6 +843,7 @@ export class VpfitToolkitModal {
 
   dispose(): void {
     this.openState = false;
+    document.removeEventListener('keydown', this.handleKeyDown);
     this.fetchSeq += 1;
     this.bridgeSeq += 1;
     this.evalAbort?.abort();

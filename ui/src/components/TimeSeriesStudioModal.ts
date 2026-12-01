@@ -722,11 +722,22 @@ export class TimeSeriesStudioModal {
 
   private manifest: TimeSeriesManifestResponse | null = null;
   private activeFrame: TimeSeriesFrameResponse | null = null;
+  private openRequestSeq = 0;
   private frameRequestSeq = 0;
+  private openAbort: AbortController | null = null;
+  private frameAbort: AbortController | null = null;
+  private exportAbort: AbortController | null = null;
+  private unsubStore: (() => void) | null = null;
+  private previouslyFocused: HTMLElement | null = null;
   private playTimer: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
     if (!this.openState) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      this.close();
+      return;
+    }
     const tag = (document.activeElement?.tagName ?? '').toLowerCase();
     if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
     if (e.code === 'Space') {
@@ -769,15 +780,35 @@ export class TimeSeriesStudioModal {
     ensureStyles();
     this.el = document.createElement('div');
     this.el.className = 'modal-backdrop ts-backdrop';
+    this.el.setAttribute('aria-hidden', 'true');
     this.offscreenCanvas = document.createElement('canvas');
     this.offscreenCtx = this.offscreenCanvas.getContext('2d')!;
     this.renderShell();
     this.bindEvents();
-    store.subscribe((_st, changed) => {
+    this.unsubStore = store.subscribe((_st, changed) => {
       if (this.openState && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawAll();
       }
     });
+  }
+
+  private static isAbortError(err: unknown): boolean {
+    return (
+      (err instanceof DOMException && err.name === 'AbortError') ||
+      (err instanceof Error && err.name === 'AbortError') ||
+      (typeof err === 'object' && err !== null && (err as { name?: string }).name === 'AbortError')
+    );
+  }
+
+  private abortPendingRequests(): void {
+    this.openRequestSeq += 1;
+    this.frameRequestSeq += 1;
+    this.openAbort?.abort();
+    this.openAbort = null;
+    this.frameAbort?.abort();
+    this.frameAbort = null;
+    this.exportAbort?.abort();
+    this.exportAbort = null;
   }
 
   isOpen(): boolean {
@@ -786,8 +817,19 @@ export class TimeSeriesStudioModal {
 
   open(): void {
     if (this.openState) return;
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.openState = true;
     this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+    const dialog = this.el.querySelector<HTMLElement>('.ts-card');
+    if (dialog) {
+      if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+      const firstFocusable = dialog.querySelector<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      );
+      (firstFocusable ?? dialog).focus();
+    }
     uisfx.play('popover-open');
     if (!this.manifest) {
       void this.openSequence();
@@ -799,8 +841,14 @@ export class TimeSeriesStudioModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openState) return;
     this.stopPlayback();
+    this.abortPendingRequests();
     this.openState = false;
     this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
     if (!opts?.silent) {
       uisfx.play('popover-close');
     }
@@ -809,9 +857,14 @@ export class TimeSeriesStudioModal {
 
   destroy(): void {
     this.stopPlayback();
+    this.abortPendingRequests();
+    this.unsubStore?.();
+    this.unsubStore = null;
     window.removeEventListener('keydown', this.onWindowKeyDown);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    this.openState = false;
+    this.previouslyFocused = null;
     this.el.remove();
   }
 
@@ -1258,13 +1311,21 @@ export class TimeSeriesStudioModal {
       body.demo_preset = this.preset === 'local' ? 'evolving_cgm_outflow' : this.preset;
     }
 
+    this.openAbort?.abort();
+    const controller = new AbortController();
+    this.openAbort = controller;
+    const seq = ++this.openRequestSeq;
+
     try {
       const resp = await fetch(`${API_BASE}/api/timeseries/open`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify(body),
       });
+      if (seq !== this.openRequestSeq || controller.signal.aborted) return;
       const json = (await resp.json()) as TimeSeriesManifestResponse & { error?: string };
+      if (seq !== this.openRequestSeq || controller.signal.aborted) return;
       if (!resp.ok || json.error) {
         throw new Error(json.error ?? `HTTP ${resp.status}`);
       }
@@ -1277,18 +1338,33 @@ export class TimeSeriesStudioModal {
       this.updateHeaderMeta(json.locked_joint_bounds, json.active_field_units, json.cached_frames, json.max_cached_frames);
       await this.fetchFrame(this.tFloat);
     } catch (err) {
+      if (
+        seq !== this.openRequestSeq ||
+        controller.signal.aborted ||
+        TimeSeriesStudioModal.isAbortError(err)
+      ) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       this.statusPill.textContent = `Error: ${msg}`;
       this.options.onNotify?.('Failed to open time-series sequence', msg);
+    } finally {
+      if (this.openAbort === controller) {
+        this.openAbort = null;
+      }
     }
   }
 
   private async fetchFrame(tVal: number): Promise<TimeSeriesFrameResponse | null> {
+    this.frameAbort?.abort();
+    const controller = new AbortController();
+    this.frameAbort = controller;
     const seq = ++this.frameRequestSeq;
     try {
       const resp = await fetch(`${API_BASE}/api/timeseries/frame`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           t_float: tVal,
           field: this.field,
@@ -1296,26 +1372,37 @@ export class TimeSeriesStudioModal {
           include_slice: false,
         }),
       });
+      if (seq !== this.frameRequestSeq || controller.signal.aborted) return null;
       const json = (await resp.json()) as TimeSeriesFrameResponse & { error?: string };
+      if (seq !== this.frameRequestSeq || controller.signal.aborted) return null;
       if (!resp.ok || json.error) {
         throw new Error(json.error ?? `HTTP ${resp.status}`);
       }
-      if (seq === this.frameRequestSeq) {
-        this.activeFrame = json;
-        this.updateHeaderMeta(
-          json.locked_joint_bounds,
-          json.field_units,
-          json.cached_frames,
-          json.max_cached_frames,
-        );
-        this.updateReadouts(json);
-        this.redrawAll();
-      }
+      this.activeFrame = json;
+      this.updateHeaderMeta(
+        json.locked_joint_bounds,
+        json.field_units,
+        json.cached_frames,
+        json.max_cached_frames,
+      );
+      this.updateReadouts(json);
+      this.redrawAll();
       return json;
     } catch (err) {
+      if (
+        seq !== this.frameRequestSeq ||
+        controller.signal.aborted ||
+        TimeSeriesStudioModal.isAbortError(err)
+      ) {
+        return null;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       this.statusPill.textContent = `Frame error: ${msg}`;
       return null;
+    } finally {
+      if (this.frameAbort === controller) {
+        this.frameAbort = null;
+      }
     }
   }
 
@@ -1776,23 +1863,36 @@ export class TimeSeriesStudioModal {
   }
 
   private async fetchAllExportFrames(timestamps: number[]): Promise<TimeSeriesFrameResponse[]> {
+    this.exportAbort?.abort();
+    const controller = new AbortController();
+    this.exportAbort = controller;
     const frames: TimeSeriesFrameResponse[] = [];
-    for (let i = 0; i < timestamps.length; i++) {
-      this.exportStatusEl.textContent = `Rendering ${i + 1}/${timestamps.length}...`;
-      const resp = await fetch(`${API_BASE}/api/timeseries/frame`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          t_float: timestamps[i],
-          field: this.field,
-          view: this.view,
-          include_slice: false,
-        }),
-      });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status} at t=${timestamps[i]}`);
-      frames.push((await resp.json()) as TimeSeriesFrameResponse);
+    try {
+      for (let i = 0; i < timestamps.length; i++) {
+        if (controller.signal.aborted) {
+          throw new DOMException('Export aborted', 'AbortError');
+        }
+        this.exportStatusEl.textContent = `Rendering ${i + 1}/${timestamps.length}...`;
+        const resp = await fetch(`${API_BASE}/api/timeseries/frame`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            t_float: timestamps[i],
+            field: this.field,
+            view: this.view,
+            include_slice: false,
+          }),
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} at t=${timestamps[i]}`);
+        frames.push((await resp.json()) as TimeSeriesFrameResponse);
+      }
+      return frames;
+    } finally {
+      if (this.exportAbort === controller) {
+        this.exportAbort = null;
+      }
     }
-    return frames;
   }
 
   /**
@@ -1833,6 +1933,7 @@ export class TimeSeriesStudioModal {
       );
       return bytes;
     } catch (err) {
+      if (TimeSeriesStudioModal.isAbortError(err)) return null;
       const msg = err instanceof Error ? err.message : String(err);
       this.options.onNotify?.('GIF export failed', msg);
       return null;
@@ -1897,6 +1998,7 @@ export class TimeSeriesStudioModal {
         `${fname} (${frames.length} frames, ${(blob.size / 1024).toFixed(1)} KB)`,
       );
     } catch (err) {
+      if (TimeSeriesStudioModal.isAbortError(err)) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.options.onNotify?.('WebM export failed', msg);
     } finally {
@@ -1947,6 +2049,7 @@ export class TimeSeriesStudioModal {
         `${fname} (${zipEntries.length} crisp PNG frames)`,
       );
     } catch (err) {
+      if (TimeSeriesStudioModal.isAbortError(err)) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.options.onNotify?.('PNG frame export failed', msg);
     } finally {
