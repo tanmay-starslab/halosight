@@ -86,5 +86,17 @@ describe('ReboundToolkitModal helpers, registration, and UI invariants', () => {
     assert.match(modalSrc, /url\.searchParams\.delete\('workflow'\)/);
     assert.match(modalSrc, /url\.searchParams\.delete\('step'\)/);
     assert.match(modalSrc, /url\.searchParams\.delete\('lab'\)/);
+
+    // Non-snapping slider steps for all presets (dt=0.025, inc=1.77, ecc=0.056)
+    assert.match(modalSrc, /id="rebound-dt"[^>]*step="0\.001"/);
+    assert.match(modalSrc, /id="rebound-inc"[^>]*step="0\.01"/);
+    assert.match(modalSrc, /id="rebound-ecc"[^>]*step="0\.001"/);
+
+    // WAI-ARIA Tabs parity: roving tabindex + Left/Right/Home/End keyboard navigation
+    assert.match(modalSrc, /role="tab"[^>]*tabindex="0"/);
+    assert.match(modalSrc, /role="tab"[^>]*tabindex="-1"/);
+    assert.match(modalSrc, /e\.key\s*===\s*'ArrowRight'/);
+    assert.match(modalSrc, /e\.key\s*===\s*'ArrowLeft'/);
+    assert.match(modalSrc, /setAttribute\('tabindex'/);
   });
 });

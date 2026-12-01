@@ -4,20 +4,31 @@
 //! - `POST /api/toolkits/rebound/run`: Run native Rust WHFast / Velocity-Verlet simulation.
 //! - `GET /api/toolkits/rebound/status`: Report local external Python `rebound` bridge status.
 
+use axum::http::StatusCode;
 use axum::Json;
 use cgs_core::rebound_toolkit::{
     detect_local_rebound_bridge, run_rebound_toolkit, ReboundExternalBridgeStatus,
     ReboundToolkitRequest, ReboundToolkitResponse,
 };
 
+/// Map a blocking-task join failure into an HTTP 500 JSON error response.
+fn simulation_join_error(err: tokio::task::JoinError) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({
+            "error": format!("REBOUND simulation task failed: {err}")
+        })),
+    )
+}
+
 /// Run the REBOUND Symplectic N-Body Dynamics Studio (`POST /api/toolkits/rebound/run`).
 pub async fn rebound_toolkit_run_handler(
     Json(req): Json<ReboundToolkitRequest>,
-) -> Json<ReboundToolkitResponse> {
+) -> Result<Json<ReboundToolkitResponse>, (StatusCode, Json<serde_json::Value>)> {
     let resp = tokio::task::spawn_blocking(move || run_rebound_toolkit(&req))
         .await
-        .unwrap_or_else(|_| run_rebound_toolkit(&ReboundToolkitRequest::default()));
-    Json(resp)
+        .map_err(simulation_join_error)?;
+    Ok(Json(resp))
 }
 
 /// Report local external Python `rebound` bridge status (`GET /api/toolkits/rebound/status`).
@@ -96,5 +107,20 @@ mod tests {
         assert!(json["diagnostics"]["max_rel_energy_error"].as_f64().unwrap() < 1.0e-3);
         assert!(json["run_rebound_py"].as_str().unwrap().contains("import rebound"));
         assert!(json["bibtex"].as_str().unwrap().contains("Rein2012"));
+    }
+
+    #[tokio::test]
+    async fn test_simulation_join_error_maps_to_http_500() {
+        let err = tokio::task::spawn_blocking(|| -> () {
+            panic!("synthetic solver panic");
+        })
+        .await
+        .unwrap_err();
+        let (status, axum::Json(payload)) = super::simulation_join_error(err);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(payload["error"]
+            .as_str()
+            .unwrap()
+            .contains("REBOUND simulation task failed"));
     }
 }

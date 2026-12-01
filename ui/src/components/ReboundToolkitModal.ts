@@ -676,7 +676,7 @@ export class ReboundToolkitModal {
                 <label for="rebound-dt">Symplectic Timestep (dt)</label>
                 <span class="rebound-tk-val" data-val="dt">0.010</span>
               </div>
-              <input id="rebound-dt" class="rebound-tk-range" type="range" min="0.002" max="0.1" step="0.002" value="0.01" data-ctrl="dt" />
+              <input id="rebound-dt" class="rebound-tk-range" type="range" min="0.001" max="0.1" step="0.001" value="0.01" data-ctrl="dt" />
             </div>
 
             <div class="rebound-tk-field">
@@ -684,7 +684,7 @@ export class ReboundToolkitModal {
                 <label for="rebound-inc">Perturber Inclination (deg)</label>
                 <span class="rebound-tk-val" data-val="perturber_inclination_deg">2.5</span>
               </div>
-              <input id="rebound-inc" class="rebound-tk-range" type="range" min="0" max="150" step="0.5" value="2.5" data-ctrl="perturber_inclination_deg" />
+              <input id="rebound-inc" class="rebound-tk-range" type="range" min="0" max="150" step="0.01" value="2.5" data-ctrl="perturber_inclination_deg" />
             </div>
 
             <div class="rebound-tk-field">
@@ -692,7 +692,7 @@ export class ReboundToolkitModal {
                 <label for="rebound-ecc">Perturber Eccentricity</label>
                 <span class="rebound-tk-val" data-val="perturber_eccentricity">0.05</span>
               </div>
-              <input id="rebound-ecc" class="rebound-tk-range" type="range" min="0" max="0.75" step="0.01" value="0.05" data-ctrl="perturber_eccentricity" />
+              <input id="rebound-ecc" class="rebound-tk-range" type="range" min="0" max="0.75" step="0.001" value="0.05" data-ctrl="perturber_eccentricity" />
             </div>
 
             <div class="rebound-tk-field">
@@ -721,9 +721,9 @@ export class ReboundToolkitModal {
             <div class="rebound-tk-kpi-grid" data-slot="kpis"></div>
 
             <div class="rebound-tk-tablist" role="tablist" aria-label="REBOUND Studio Views">
-              <button type="button" class="rebound-tk-tab" role="tab" id="rebound-tab-orbits" aria-selected="true" aria-controls="rebound-panel-orbits" data-tab="orbits">Orbits &amp; Elements</button>
-              <button type="button" class="rebound-tk-tab" role="tab" id="rebound-tab-conservation" aria-selected="false" aria-controls="rebound-panel-conservation" data-tab="conservation">Conservation &amp; MEGNO</button>
-              <button type="button" class="rebound-tk-tab" role="tab" id="rebound-tab-export" aria-selected="false" aria-controls="rebound-panel-export" data-tab="export">Python &amp; BibTeX</button>
+              <button type="button" class="rebound-tk-tab" role="tab" id="rebound-tab-orbits" aria-selected="true" tabindex="0" aria-controls="rebound-panel-orbits" data-tab="orbits">Orbits &amp; Elements</button>
+              <button type="button" class="rebound-tk-tab" role="tab" id="rebound-tab-conservation" aria-selected="false" tabindex="-1" aria-controls="rebound-panel-conservation" data-tab="conservation">Conservation &amp; MEGNO</button>
+              <button type="button" class="rebound-tk-tab" role="tab" id="rebound-tab-export" aria-selected="false" tabindex="-1" aria-controls="rebound-panel-export" data-tab="export">Python &amp; BibTeX</button>
             </div>
 
             <div id="rebound-panel-orbits" class="rebound-tk-panel active" role="tabpanel" aria-labelledby="rebound-tab-orbits">
@@ -815,11 +815,29 @@ export class ReboundToolkitModal {
       this.opts.onNotify?.('Copied BibTeX', 'Rein & Liu (2012), Rein & Tamayo (2015)');
     });
 
-    // Tab switching
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+    // Tab switching + WAI-ARIA Left/Right/Home/End keyboard navigation
+    const tabButtons = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]'));
+    tabButtons.forEach((btn, idx) => {
       btn.addEventListener('click', () => {
         const next = btn.dataset.tab as ActiveTab;
         this.setActiveTab(next);
+      });
+      btn.addEventListener('keydown', (e) => {
+        let nextIdx = -1;
+        if (e.key === 'ArrowRight') {
+          nextIdx = (idx + 1) % tabButtons.length;
+        } else if (e.key === 'ArrowLeft') {
+          nextIdx = (idx - 1 + tabButtons.length) % tabButtons.length;
+        } else if (e.key === 'Home') {
+          nextIdx = 0;
+        } else if (e.key === 'End') {
+          nextIdx = tabButtons.length - 1;
+        }
+        if (nextIdx >= 0) {
+          e.preventDefault();
+          const target = tabButtons[nextIdx];
+          this.setActiveTab(target.dataset.tab as ActiveTab, true);
+        }
       });
     });
 
@@ -865,10 +883,15 @@ export class ReboundToolkitModal {
     });
   }
 
-  private setActiveTab(tab: ActiveTab): void {
+  private setActiveTab(tab: ActiveTab, focusTab = false): void {
     this.activeTab = tab;
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.setAttribute('aria-selected', btn.dataset.tab === tab ? 'true' : 'false');
+      const isSelected = btn.dataset.tab === tab;
+      btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+      btn.setAttribute('tabindex', isSelected ? '0' : '-1');
+      if (isSelected && focusTab) {
+        btn.focus();
+      }
     });
     const panels: Record<ActiveTab, string> = {
       orbits: '#rebound-panel-orbits',
@@ -955,10 +978,12 @@ export class ReboundToolkitModal {
       const el = this.el.querySelector(`[data-val="${slot}"]`);
       if (el) el.textContent = text;
     };
+    const incDigits = Math.abs(this.params.perturber_inclination_deg * 10 - Math.round(this.params.perturber_inclination_deg * 10)) > 1e-6 ? 2 : 1;
+    const eccDigits = Math.abs(this.params.perturber_eccentricity * 100 - Math.round(this.params.perturber_eccentricity * 100)) > 1e-6 ? 3 : 2;
     setText('t_end', `${this.params.t_end.toFixed(1)} ${unitT}`);
     setText('dt', `${this.params.dt.toFixed(3)} ${unitT}`);
-    setText('perturber_inclination_deg', `${this.params.perturber_inclination_deg.toFixed(1)}\u00b0`);
-    setText('perturber_eccentricity', this.params.perturber_eccentricity.toFixed(2));
+    setText('perturber_inclination_deg', `${this.params.perturber_inclination_deg.toFixed(incDigits)}\u00b0`);
+    setText('perturber_eccentricity', this.params.perturber_eccentricity.toFixed(eccDigits));
     setText('mass_ratio_scale', `${this.params.mass_ratio_scale.toFixed(2)}x`);
     setText('softening', `${this.params.softening.toFixed(3)} ${unitL}`);
   }

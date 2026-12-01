@@ -321,8 +321,20 @@ pub fn detect_local_rebound_bridge() -> ReboundExternalBridgeStatus {
 fn probe_local_rebound_uncached() -> ReboundExternalBridgeStatus {
     // Fixed allowlist of Python interpreter names — no shell, no user input.
     const CANDIDATES: [&str; 2] = ["python3", "python"];
+    probe_candidates_with_deadline(&CANDIDATES, BRIDGE_PROBE_TIMEOUT)
+}
 
-    for bin in CANDIDATES {
+fn probe_candidates_with_deadline(
+    candidates: &[&str],
+    total_timeout: Duration,
+) -> ReboundExternalBridgeStatus {
+    let deadline = Instant::now() + total_timeout;
+
+    for &bin in candidates {
+        if Instant::now() >= deadline {
+            break;
+        }
+
         let child_res = Command::new(bin)
             .args([
                 "-c",
@@ -338,17 +350,17 @@ fn probe_local_rebound_uncached() -> ReboundExternalBridgeStatus {
             Err(_) => continue,
         };
 
-        let start = Instant::now();
         let exited = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) => {
-                    if start.elapsed() >= BRIDGE_PROBE_TIMEOUT {
+                    if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
                         break None;
                     }
-                    std::thread::sleep(Duration::from_millis(25));
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(remaining.min(Duration::from_millis(25)));
                 }
                 Err(_) => break None,
             }
@@ -416,6 +428,11 @@ impl Vec3 {
     #[inline]
     fn scale(self, s: f64) -> Self {
         Self::new(self.x * s, self.y * s, self.z * s)
+    }
+
+    #[inline]
+    fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
     }
 
     #[inline]
@@ -683,9 +700,10 @@ fn stumpff_c2_c3(z: f64) -> (f64, f64) {
         let c3 = (s - s.sin()) / (z * s);
         (c2, c3)
     } else if z < -1.0e-6 {
-        let s = (-z).sqrt();
-        let c2 = (s.cosh() - 1.0) / (-z);
-        let c3 = (s.sinh() - s) / ((-z) * s);
+        let s = (-z).sqrt().min(700.0);
+        let neg_z = s * s;
+        let c2 = (s.cosh() - 1.0) / neg_z;
+        let c3 = (s.sinh() - s) / (neg_z * s);
         (c2, c3)
     } else {
         // Taylor series around z = 0
@@ -739,6 +757,9 @@ fn kepler_drift(r0: Vec3, v0: Vec3, mu: f64, dt: f64) -> (Vec3, Vec3) {
             - sqrt_mu * dt;
         let df_val = r_val.max(1.0e-12);
         let dchi = f_val / df_val;
+        if !dchi.is_finite() {
+            break;
+        }
         chi -= dchi.clamp(-2.0, 2.0);
         if dchi.abs() < 1.0e-13 {
             break;
@@ -756,7 +777,7 @@ fn kepler_drift(r0: Vec3, v0: Vec3, mu: f64, dt: f64) -> (Vec3, Vec3) {
     let g_dot = 1.0 - (chi * chi / r1_mag) * c2;
     let v1 = r0.scale(f_dot).add(v0.scale(g_dot));
 
-    if r1.x.is_finite() && v1.x.is_finite() {
+    if r1.is_finite() && v1.is_finite() {
         (r1, v1)
     } else {
         (r0.add(v0.scale(dt)), v0)
@@ -780,7 +801,7 @@ fn build_preset_bodies(req: &ReboundToolkitRequest) -> Vec<Body> {
                     "Planet b (Inner)",
                     "#38bdf8",
                     3.0e-5 * m_scale,
-                    0.55,
+                    0.629_960_5,
                     0.02,
                     0.4_f64.to_radians(),
                     0.2,
@@ -802,7 +823,7 @@ fn build_preset_bodies(req: &ReboundToolkitRequest) -> Vec<Body> {
                     "Planet d (4:1 Outer)",
                     "#a78bfa",
                     3.5e-4 * m_scale,
-                    1.62,
+                    1.587_401_1,
                     ecc_pert,
                     inc_pert,
                     2.4,
@@ -1227,73 +1248,213 @@ struct MegnoState {
     dr: Vec<Vec3>,
     dv: Vec<Vec3>,
     dacc: Vec<Vec3>,
+    shadow_pos: Vec<Vec3>,
+    shadow_vel: Vec<Vec3>,
+    interp_pos: Vec<Vec3>,
     y_int: f64,
     y_mean_int: f64,
 }
 
-/// Advance the variational tangent vector `(dr, dv)` by one symplectic leapfrog step
-/// and update the Cincotta-Simo MEGNO integrals `(y_int, y_mean_int)`.
+/// Advance the variational tangent vector `(dr, dv)` by one adaptive-substepped
+/// symplectic leapfrog step (`omega_max * dt_sub <= 0.3`) and update the
+/// Cincotta-Simo MEGNO integrals `(y_int, y_mean_int)` using `t_k = t_start + dt`.
+#[allow(clippy::too_many_arguments)]
 fn step_megno_variational(
     pos_prev: &[Vec3],
     pos_next: &[Vec3],
     masses: &[f64],
     eps2: f64,
     dt: f64,
-    t_mid: f64,
+    t_start: f64,
     state: &mut MegnoState,
 ) {
-    let half_dt = 0.5 * dt;
-    // Kick 1 using start-of-step positions
-    compute_variational_accelerations(pos_prev, masses, eps2, &state.dr, &mut state.dacc);
-    for i in 0..state.dr.len() {
-        state.dv[i] = state.dv[i].add(state.dacc[i].scale(half_dt));
-        state.dr[i] = state.dr[i].add(state.dv[i].scale(dt));
-    }
-    // Kick 2 using end-of-step positions
-    compute_variational_accelerations(pos_next, masses, eps2, &state.dr, &mut state.dacc);
-    for i in 0..state.dr.len() {
-        state.dv[i] = state.dv[i].add(state.dacc[i].scale(half_dt));
+    let n = pos_prev.len();
+    let mut omega_max = 0.0_f64;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let r2_prev = pos_prev[j].sub(pos_prev[i]).norm2() + eps2;
+            let r2_next = pos_next[j].sub(pos_next[i]).norm2() + eps2;
+            let r2 = r2_prev.min(r2_next);
+            let r3 = r2 * r2.sqrt();
+            if r3 > 1.0e-18 {
+                let w = ((masses[i] + masses[j]) / r3).sqrt();
+                if w > omega_max {
+                    omega_max = w;
+                }
+            }
+        }
     }
 
-    // Compute d(ln ||delta||)/dt = (delta . delta_dot) / ||delta||^2
-    let mut delta2 = 0.0;
-    let mut delta_dot_delta_prime = 0.0;
-    for i in 0..state.dr.len() {
-        delta2 += state.dr[i].norm2() + state.dv[i].norm2();
-        delta_dot_delta_prime +=
-            state.dr[i].dot(state.dv[i]) + state.dv[i].dot(state.dacc[i]);
-    }
-    if delta2 > 1.0e-30 && delta2.is_finite() {
-        let rate = (delta_dot_delta_prime / delta2).clamp(-1.0e3, 1.0e3);
-        state.y_int += rate * t_mid * dt;
-        let y_now = if t_mid > 1.0e-12 {
-            2.0 * state.y_int / t_mid
+    let n_sub = ((omega_max * dt) / 0.3).ceil().clamp(1.0, 64.0) as usize;
+    let dt_sub = dt / (n_sub as f64);
+    let half_dt = 0.5 * dt_sub;
+
+    for sub in 0..n_sub {
+        let u0 = (sub as f64) / (n_sub as f64);
+        let u1 = ((sub + 1) as f64) / (n_sub as f64);
+
+        // Kick 1 at substep start position
+        if n_sub == 1 {
+            compute_variational_accelerations(pos_prev, masses, eps2, &state.dr, &mut state.dacc);
         } else {
-            0.0
-        };
-        state.y_mean_int += y_now * dt;
+            for i in 0..n {
+                state.interp_pos[i] = pos_prev[i].scale(1.0 - u0).add(pos_next[i].scale(u0));
+            }
+            compute_variational_accelerations(
+                &state.interp_pos,
+                masses,
+                eps2,
+                &state.dr,
+                &mut state.dacc,
+            );
+        }
+        for i in 0..n {
+            state.dv[i] = state.dv[i].add(state.dacc[i].scale(half_dt));
+            state.dr[i] = state.dr[i].add(state.dv[i].scale(dt_sub));
+        }
 
-        // Periodic renormalization to avoid overflow in strongly chaotic orbits
-        let norm = delta2.sqrt();
-        if norm > 1.0e3 || norm < 1.0e-3 {
-            let inv = 1.0 / norm;
-            for i in 0..state.dr.len() {
-                state.dr[i] = state.dr[i].scale(inv);
-                state.dv[i] = state.dv[i].scale(inv);
+        // Kick 2 at substep end position
+        if n_sub == 1 {
+            compute_variational_accelerations(pos_next, masses, eps2, &state.dr, &mut state.dacc);
+        } else {
+            for i in 0..n {
+                state.interp_pos[i] = pos_prev[i].scale(1.0 - u1).add(pos_next[i].scale(u1));
+            }
+            compute_variational_accelerations(
+                &state.interp_pos,
+                masses,
+                eps2,
+                &state.dr,
+                &mut state.dacc,
+            );
+        }
+        for i in 0..n {
+            state.dv[i] = state.dv[i].add(state.dacc[i].scale(half_dt));
+        }
+
+        // Compute d(ln ||delta||)/dt = (delta . delta_dot) / ||delta||^2
+        let mut delta2 = 0.0;
+        let mut delta_dot_delta_prime = 0.0;
+        for i in 0..n {
+            delta2 += state.dr[i].norm2() + state.dv[i].norm2();
+            delta_dot_delta_prime +=
+                state.dr[i].dot(state.dv[i]) + state.dv[i].dot(state.dacc[i]);
+        }
+        if delta2 > 1.0e-30 && delta2.is_finite() {
+            let t_sub_mid = t_start + ((sub as f64) + 0.5) * dt_sub;
+            let t_sub_end = t_start + ((sub as f64) + 1.0) * dt_sub;
+            let rate = (delta_dot_delta_prime / delta2).clamp(-1.0e3, 1.0e3);
+            state.y_int += rate * t_sub_mid * dt_sub;
+            let y_now = if t_sub_end > 1.0e-12 {
+                2.0 * state.y_int / t_sub_end
+            } else {
+                0.0
+            };
+            state.y_mean_int += y_now * dt_sub;
+
+            // Periodic renormalization to avoid overflow in strongly chaotic orbits
+            let norm = delta2.sqrt();
+            if norm > 1.0e3 || norm < 1.0e-3 {
+                let inv = 1.0 / norm;
+                for i in 0..n {
+                    state.dr[i] = state.dr[i].scale(inv);
+                    state.dv[i] = state.dv[i].scale(inv);
+                }
             }
         }
     }
 }
 
+/// Advance the variational tangent vector `(dr, dv)` consistently with the WHFast
+/// Jacobi Kepler-drift + kick map using a unit-normalized shadow trajectory, and
+/// update the Cincotta-Simo MEGNO integrals with `t_k = t_start + dt`.
+#[allow(clippy::too_many_arguments)]
+fn step_megno_whfast(
+    pos_prev: &[Vec3],
+    vel_prev: &[Vec3],
+    pos_next: &[Vec3],
+    vel_next: &[Vec3],
+    masses: &[f64],
+    eps2: f64,
+    dt: f64,
+    t_start: f64,
+    scratch: &mut WhfastScratch,
+    state: &mut MegnoState,
+) {
+    let n = pos_prev.len();
+    let mut norm2_before = 0.0;
+    for i in 0..n {
+        norm2_before += state.dr[i].norm2() + state.dv[i].norm2();
+    }
+    if !(norm2_before > 1.0e-30 && norm2_before.is_finite()) {
+        return;
+    }
+    let inv_norm = 1.0 / norm2_before.sqrt();
+    // Keep shadow perturbation strictly in the optimal linear finite-difference regime
+    const EPS_SHADOW: f64 = 1.0e-7;
+    for i in 0..n {
+        let dr_u = state.dr[i].scale(inv_norm);
+        let dv_u = state.dv[i].scale(inv_norm);
+        state.shadow_pos[i] = pos_prev[i].add(dr_u.scale(EPS_SHADOW));
+        state.shadow_vel[i] = vel_prev[i].add(dv_u.scale(EPS_SHADOW));
+    }
+
+    step_whfast(
+        &mut state.shadow_pos,
+        &mut state.shadow_vel,
+        masses,
+        eps2,
+        dt,
+        scratch,
+    );
+
+    let inv_eps = 1.0 / EPS_SHADOW;
+    let mut norm2_after = 0.0;
+    for i in 0..n {
+        let dr_new = state.shadow_pos[i].sub(pos_next[i]).scale(inv_eps);
+        let dv_new = state.shadow_vel[i].sub(vel_next[i]).scale(inv_eps);
+        if dr_new.is_finite() && dv_new.is_finite() {
+            state.dr[i] = dr_new;
+            state.dv[i] = dv_new;
+            norm2_after += dr_new.norm2() + dv_new.norm2();
+        }
+    }
+
+    if norm2_after > 1.0e-30 && norm2_after.is_finite() {
+        let norm_after = norm2_after.sqrt();
+        // Since we normalized to unit norm before stepping, ln(||delta_k|| / ||delta_{k-1}||) = ln(norm_after)
+        let d_ln = norm_after.ln().clamp(-10.0, 10.0);
+        let t_mid = t_start + 0.5 * dt;
+        let t_end = t_start + dt;
+        state.y_int += d_ln * t_mid;
+        let y_now = if t_end > 1.0e-12 {
+            2.0 * state.y_int / t_end
+        } else {
+            0.0
+        };
+        state.y_mean_int += y_now * dt;
+
+        // Re-normalize tangent vector to unit norm for the next step
+        let inv_after = 1.0 / norm_after;
+        for i in 0..n {
+            state.dr[i] = state.dr[i].scale(inv_after);
+            state.dv[i] = state.dv[i].scale(inv_after);
+        }
+    }
+}
+
 /// Generate a reproducible Python 3 script that runs this exact simulation in `rebound`.
-fn generate_run_rebound_py(req: &ReboundToolkitRequest, bodies: &[Body]) -> String {
+fn generate_run_rebound_py(
+    req: &ReboundToolkitRequest,
+    bodies: &[Body],
+    effective_dt_code: f64,
+) -> String {
     let t_end = finite_clamp(req.t_end, 1.0, 5000.0, 40.0);
-    let dt = finite_clamp(req.dt, 1.0e-4, 2.0, 0.01);
     let soft = finite_clamp(req.softening, 0.0, 0.5, 0.0);
     let n_samples = req.n_samples.clamp(32, 400);
     let time_scale = req.preset.physical_time_per_code_unit();
     let t_end_code = t_end / time_scale;
-    let dt_code = dt / time_scale;
+    let dt_code = effective_dt_code;
 
     let mut s = String::with_capacity(2048);
     s.push_str("#!/usr/bin/env python3\n");
@@ -1388,10 +1549,14 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
         dr: vec![Vec3::default(); n_bodies],
         dv: vec![Vec3::default(); n_bodies],
         dacc: vec![Vec3::default(); n_bodies],
+        shadow_pos: vec![Vec3::default(); n_bodies],
+        shadow_vel: vec![Vec3::default(); n_bodies],
+        interp_pos: vec![Vec3::default(); n_bodies],
         y_int: 0.0,
         y_mean_int: 0.0,
     };
     let mut pos_prev = pos.clone();
+    let mut vel_prev = vel.clone();
     if req.enable_megno && n_bodies >= 2 {
         // Seed deterministic orthogonal perturbation across non-primary bodies
         let mut norm2 = 0.0;
@@ -1531,9 +1696,10 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
     let sample_stride = (total_steps as f64) / ((n_samples - 1) as f64);
 
     for step in 1..=total_steps {
-        let t_mid = ((step as f64) - 0.5) * dt_code;
+        let t_start = ((step - 1) as f64) * dt_code;
         if req.enable_megno {
             pos_prev.copy_from_slice(&pos);
+            vel_prev.copy_from_slice(&vel);
         }
 
         match req.integrator {
@@ -1560,15 +1726,33 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
         }
 
         if req.enable_megno && n_bodies >= 2 {
-            step_megno_variational(
-                &pos_prev,
-                &pos,
-                &masses,
-                eps2,
-                dt_code,
-                t_mid,
-                &mut megno_state,
-            );
+            match req.integrator {
+                ReboundIntegrator::Whfast => {
+                    step_megno_whfast(
+                        &pos_prev,
+                        &vel_prev,
+                        &pos,
+                        &vel,
+                        &masses,
+                        eps2,
+                        dt_code,
+                        t_start,
+                        &mut whfast_scratch,
+                        &mut megno_state,
+                    );
+                }
+                ReboundIntegrator::VelocityVerlet => {
+                    step_megno_variational(
+                        &pos_prev,
+                        &pos,
+                        &masses,
+                        eps2,
+                        dt_code,
+                        t_start,
+                        &mut megno_state,
+                    );
+                }
+            }
         }
 
         let target_step = ((next_sample_idx as f64) * sample_stride).round() as usize;
@@ -1627,7 +1811,7 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
         .copied()
         .fold(f64::NEG_INFINITY, f64::max);
 
-    let run_rebound_py = generate_run_rebound_py(req, &init_bodies);
+    let run_rebound_py = generate_run_rebound_py(req, &init_bodies, dt_code);
 
     ReboundToolkitResponse {
         preset: req.preset,
@@ -1831,5 +2015,110 @@ mod tests {
         let status2 = detect_local_rebound_bridge();
         assert_eq!(status.available, status2.available);
         assert_eq!(status.engine_mode, status2.engine_mode);
+    }
+
+    #[test]
+    fn test_megno_whfast_regular_orbit_stable_at_default_and_large_dt() {
+        for dt in [0.01, 0.1] {
+            let req = ReboundToolkitRequest {
+                preset: ReboundPresetId::ExoplanetResonant,
+                integrator: ReboundIntegrator::Whfast,
+                t_end: 40.0,
+                dt,
+                n_samples: 120,
+                enable_megno: true,
+                ..Default::default()
+            };
+            let resp = run_rebound_toolkit(&req);
+            assert!(
+                resp.diagnostics.megno_mean_final.is_finite()
+                    && resp.diagnostics.megno_mean_final < 2.6,
+                "Expected regular MEGNO < 2.6 for WHFast at dt={dt}, got {} ({})",
+                resp.diagnostics.megno_mean_final,
+                resp.diagnostics.chaos_regime
+            );
+            assert_ne!(resp.diagnostics.chaos_regime, "Chaotic");
+        }
+    }
+
+    #[test]
+    fn test_exoplanet_resonant_exact_1_2_4_mmr_period_ratios() {
+        let req = ReboundToolkitRequest {
+            preset: ReboundPresetId::ExoplanetResonant,
+            ..Default::default()
+        };
+        let bodies = build_preset_bodies(&req);
+        assert_eq!(bodies.len(), 4);
+        let mut m_enc = bodies[0].mass;
+        let mut cm_r = bodies[0].pos.scale(bodies[0].mass);
+        let mut cm_v = bodies[0].vel.scale(bodies[0].mass);
+        let mut periods = Vec::new();
+        for b in &bodies[1..] {
+            let r_rel = b.pos.sub(cm_r.scale(1.0 / m_enc));
+            let v_rel = b.vel.sub(cm_v.scale(1.0 / m_enc));
+            let mu = m_enc + b.mass;
+            let elems = cartesian_to_kepler(r_rel, v_rel, mu);
+            periods.push(TWO_PI * (elems.a.powi(3) / mu).sqrt());
+            m_enc += b.mass;
+            cm_r = cm_r.add(b.pos.scale(b.mass));
+            cm_v = cm_v.add(b.vel.scale(b.mass));
+        }
+        let ratio_21 = periods[1] / periods[0];
+        let ratio_41 = periods[2] / periods[0];
+        assert!(
+            ((ratio_21 - 2.0) / 2.0).abs() < 0.01,
+            "Expected 2:1 inner period ratio (within 1%), got {ratio_21:.4}"
+        );
+        assert!(
+            ((ratio_41 - 4.0) / 4.0).abs() < 0.01,
+            "Expected 4:1 outer period ratio (within 1%), got {ratio_41:.4}"
+        );
+    }
+
+    #[test]
+    fn test_hyperbolic_stumpff_guard_and_all_component_finiteness() {
+        let (c2, c3) = stumpff_c2_c3(-1.0e8);
+        assert!(c2.is_finite() && c2 > 0.0);
+        assert!(c3.is_finite() && c3 > 0.0);
+
+        // Strongly hyperbolic flyby (v >> v_esc)
+        let r0 = Vec3::new(1.0, 0.2, -0.3);
+        let v0 = Vec3::new(0.5, 15.0, 4.0);
+        let (r1, v1) = kepler_drift(r0, v0, 1.0, 5.0);
+        assert!(r1.is_finite());
+        assert!(v1.is_finite());
+    }
+
+    #[test]
+    fn test_shared_probe_deadline_bounds_total_wall_time() {
+        let t0 = Instant::now();
+        let status = probe_candidates_with_deadline(
+            &["__nonexistent_python_a__", "__nonexistent_python_b__"],
+            Duration::from_millis(120),
+        );
+        assert!(!status.available);
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_run_rebound_py_exports_effective_capped_timestep() {
+        let req = ReboundToolkitRequest {
+            preset: ReboundPresetId::ExoplanetResonant,
+            integrator: ReboundIntegrator::Whfast,
+            t_end: 500.0,
+            dt: 0.002,
+            n_samples: 100,
+            ..Default::default()
+        };
+        let resp = run_rebound_toolkit(&req);
+        assert_eq!(resp.diagnostics.total_steps, MAX_INTEGRATION_STEPS);
+        let expected_dt_code = resp.diagnostics.effective_dt
+            / req.preset.physical_time_per_code_unit();
+        let expected_line = format!("sim.dt = {:.6e}", expected_dt_code);
+        assert!(
+            resp.run_rebound_py.contains(&expected_line),
+            "Expected run_rebound.py to contain `{expected_line}`, got:\n{}",
+            resp.run_rebound_py
+        );
     }
 }
