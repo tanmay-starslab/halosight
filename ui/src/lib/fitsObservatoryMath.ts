@@ -428,7 +428,11 @@ export function parseRaString(raw: string): number | null {
 export function parseDecString(raw: string): number | null {
   const s = raw.trim();
   if (!s) return null;
-  if (s.includes(':') || /[dDmMsS'"]/.test(s)) {
+  if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[dD]?$/.test(s)) {
+    const num = Number(s.replace(/[dD]$/, ''));
+    return Number.isFinite(num) && num >= -90 && num <= 90 ? num : null;
+  }
+  if (s.includes(':') || /[mMsS'"]/.test(s) || /[dD]\s*\d/.test(s)) {
     const sign = s.startsWith('-') ? -1 : 1;
     const unsigned = s.replace(/^[+-]/, '');
     const cleaned = unsigned.replace(/[dDmMsS'"]/g, ':').replace(/:+$/, '');
@@ -440,8 +444,7 @@ export function parseDecString(raw: string): number | null {
     const val = sign * (d + m / 60 + sec / 3600);
     return val >= -90 && val <= 90 ? val : null;
   }
-  const num = Number(s.replace(/[dD]$/, ''));
-  return Number.isFinite(num) && num >= -90 && num <= 90 ? num : null;
+  return null;
 }
 
 /** Pick a clean astronomical tick step in degrees for a given angular span. */

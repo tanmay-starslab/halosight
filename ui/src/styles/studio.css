@@ -13048,6 +13048,7 @@ input[type='range'].studio-range:focus-visible {
 .cgs-tooltip-card.visible {
   opacity: 1;
   transform: translateY(0) scale(1);
+  pointer-events: auto;
 }
 
 [data-reduced-motion='true'] .cgs-tooltip-card {

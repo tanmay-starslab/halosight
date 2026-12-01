@@ -135,6 +135,16 @@ describe('fitsObservatoryMath: WCS Projections (TAN / SIN / CAR)', () => {
     const decParsed = parseDecString('-27:47:29.0');
     assert.ok(raParsed !== null && Math.abs(raParsed - 187.7059167) < 1e-4);
     assert.ok(decParsed !== null && Math.abs(decParsed - -27.7913889) < 1e-4);
+
+    // Standard DS9 decimal-degree declinations with trailing d/D suffix
+    assert.equal(parseDecString('+45.5d'), 45.5);
+    assert.equal(parseDecString('-12.34d'), -12.34);
+    assert.equal(parseDecString('45.5D'), 45.5);
+    assert.equal(parseDecString('-90d'), -90);
+    assert.equal(parseDecString('+91.0d'), null);
+    // Sexagesimal with d/m/s delimiters still works
+    assert.equal(parseDecString('+45d30m00s'), 45.5);
+    assert.equal(parseDecString('-12d30m00s'), -12.5);
   });
 
   it('generates iso-RA and iso-Dec sky grid curves inside the image', () => {

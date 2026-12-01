@@ -61,6 +61,9 @@ const CGS3_MAGIC_1 = 0x47; // 'G'
 const CGS3_MAGIC_2 = 0x53; // 'S'
 const CGS3_MAGIC_3 = 0x33; // '3'
 const CGS3_HEADER_BYTES = 32;
+const MAX_LEVEL_COUNT = 16;
+const MAX_VOLUME_DIM = 1024;
+const MAX_SVO_PADDED_DIM = 256;
 
 interface Cgs3Header {
   version: number;
@@ -224,12 +227,31 @@ export function decodeVolumeBufferCore(
   options: DecodeVolumeOptions = {},
 ): DecodedVolumeBufferResult {
   const t0 = performance.now();
-  const levelCount = Math.max(1, options.levelCount ?? 1);
+  const rawLevelCount = options.levelCount ?? 1;
+  if (
+    !Number.isFinite(rawLevelCount) ||
+    !Number.isInteger(rawLevelCount) ||
+    rawLevelCount < 1 ||
+    rawLevelCount > MAX_LEVEL_COUNT
+  ) {
+    throw new Error(
+      `Invalid levelCount (${rawLevelCount}); expected integer in [1, ${MAX_LEVEL_COUNT}]`,
+    );
+  }
+  const levelCount = rawLevelCount;
   const isEmission = Boolean(options.isEmission);
   const packUint8 = Boolean(options.packUint8);
-  const histBins = Math.max(4, Math.min(256, options.histogramBins ?? 32));
+  const rawHistBins = options.histogramBins ?? 32;
+  const histBins = Number.isFinite(rawHistBins)
+    ? Math.max(4, Math.min(256, Math.floor(rawHistBins)))
+    : 32;
 
   const cgs3 = tryParseCgs3Header(buffer);
+  if (cgs3 && (cgs3.dimX !== cgs3.dimY || cgs3.dimX !== cgs3.dimZ)) {
+    throw new Error(
+      `Invalid CGS3 volume header: non-cubic dimensions (${cgs3.dimX}x${cgs3.dimY}x${cgs3.dimZ})`,
+    );
+  }
   const byteOffset = cgs3 ? CGS3_HEADER_BYTES : 0;
   const encoding: 'f32' | 'u8' = cgs3 ? cgs3.dtype : (options.encoding ?? 'f32');
   const payloadBytes = buffer.byteLength - byteOffset;
@@ -241,7 +263,7 @@ export function decodeVolumeBufferCore(
     const perLevel = Math.floor(payloadBytes / levelCount);
     cubeDim = cgs3 ? cgs3.dimX : Math.round(Math.cbrt(perLevel));
     const expectedPerLevel = cubeDim * cubeDim * cubeDim;
-    if (cubeDim < 2 || expectedPerLevel * levelCount > payloadBytes) {
+    if (cubeDim < 2 || cubeDim > MAX_VOLUME_DIM || expectedPerLevel * levelCount > payloadBytes) {
       throw new Error(
         `Invalid u8 volume buffer length (${payloadBytes} bytes for ${levelCount} level(s))`,
       );
@@ -268,7 +290,7 @@ export function decodeVolumeBufferCore(
     const perLevel = Math.floor(totalFloats / levelCount);
     cubeDim = cgs3 ? cgs3.dimX : Math.round(Math.cbrt(perLevel));
     const expectedPerLevel = cubeDim * cubeDim * cubeDim;
-    if (cubeDim < 2 || expectedPerLevel * levelCount !== totalFloats) {
+    if (cubeDim < 2 || cubeDim > MAX_VOLUME_DIM || expectedPerLevel * levelCount !== totalFloats) {
       throw new Error(
         `Invalid f32 volume buffer length (${totalFloats} floats for ${levelCount} level(s))`,
       );
@@ -299,9 +321,23 @@ export function decodeSvoBrickBufferCore(
   options: DecodeSvoBrickOptions,
 ): DecodedSvoBrickResult {
   const t0 = performance.now();
-  const paddedDim = Math.max(2, options.paddedDim);
+  const rawPaddedDim = options.paddedDim;
+  if (
+    !Number.isFinite(rawPaddedDim) ||
+    !Number.isInteger(rawPaddedDim) ||
+    rawPaddedDim < 2 ||
+    rawPaddedDim > MAX_SVO_PADDED_DIM
+  ) {
+    throw new Error(
+      `Invalid SVO brick paddedDim (${rawPaddedDim}); expected integer in [2, ${MAX_SVO_PADDED_DIM}]`,
+    );
+  }
+  const paddedDim = rawPaddedDim;
   const expected = paddedDim * paddedDim * paddedDim;
-  const histBins = Math.max(4, Math.min(64, options.histogramBins ?? 16));
+  const rawHistBins = options.histogramBins ?? 16;
+  const histBins = Number.isFinite(rawHistBins)
+    ? Math.max(4, Math.min(64, Math.floor(rawHistBins)))
+    : 16;
 
   const src = new Uint8Array(buffer);
   const count = Math.min(src.length, expected);
@@ -319,6 +355,9 @@ export function decodeSvoBrickBufferCore(
     if (b > 0) nonEmptyVoxels++;
     const bin = Math.min(lastBin, Math.floor(norm * histBins));
     histogram[bin]++;
+  }
+  if (count < expected) {
+    histogram[0] += expected - count;
   }
 
   return {
