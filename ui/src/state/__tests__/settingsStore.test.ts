@@ -4,9 +4,11 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   AI_PROVIDER_DEFAULTS,
+  BRAND_LOGO_OPTIONS,
   SETTINGS_STORAGE_KEY,
   clearAiSessionApiKey,
   getAiSessionApiKey,
+  getBrandLogoOption,
   getDefaultSettings,
   isAiSessionStorageOptIn,
   sanitizeAiApiKey,
@@ -53,10 +55,28 @@ function installFakeDom() {
       getPropertyValue: (k: string) => styleProps.get(k) ?? '',
     },
   };
+  const fakeFavicon = {
+    rel: 'icon',
+    type: 'image/png',
+    href: '/brand/halosight-solar-sapphire-64.png',
+  };
+  const fakeLogoImg = {
+    dataset: {} as Record<string, string>,
+    src: '/brand/halosight-solar-sapphire-64.png',
+    alt: 'HaloSight (Solar Sapphire)',
+    getAttribute(attr: string) {
+      return attr === 'src' ? this.src : null;
+    },
+  };
   Object.defineProperty(globalThis, 'localStorage', { value: local, configurable: true });
   Object.defineProperty(globalThis, 'sessionStorage', { value: session, configurable: true });
   Object.defineProperty(globalThis, 'document', {
-    value: { documentElement: fakeEl, body: fakeEl },
+    value: {
+      documentElement: fakeEl,
+      body: fakeEl,
+      querySelector: (sel: string) => (sel === 'link[rel="icon"]' ? fakeFavicon : null),
+      querySelectorAll: (sel: string) => (sel === '.brand-logo-img' ? [fakeLogoImg] : []),
+    },
     configurable: true,
   });
 
@@ -64,6 +84,8 @@ function installFakeDom() {
     local,
     session,
     fakeEl,
+    fakeFavicon,
+    fakeLogoImg,
     styleProps,
     restore() {
       Object.defineProperty(globalThis, 'localStorage', { value: prevLocal, configurable: true });
@@ -328,5 +350,49 @@ describe('settingsStore', () => {
 
     assert.ok(cssSrc.includes('var(--cgs-font-scale'), 'studio.css must wire var(--cgs-font-scale)');
     assert.ok(cssSrc.includes('264px'), 'studio.css must widen settings sidebar rail to at least 264px');
+  });
+
+  it('defaults brandLogo to solar_sapphire, validates variants, persists, and syncs favicon + DOM', () => {
+    assert.equal(getDefaultSettings().brandLogo, 'solar_sapphire');
+    assert.equal(BRAND_LOGO_OPTIONS.length, 4);
+    assert.deepEqual(
+      BRAND_LOGO_OPTIONS.map((o) => o.id),
+      ['solar_sapphire', 'liquid_crystal', 'obsidian_gloss', 'chromatic_glass'],
+    );
+    assert.equal(getBrandLogoOption('solar_sapphire').faviconSrc, '/brand/halosight-solar-sapphire-64.png');
+
+    assert.equal(sanitizeSettingsPatch({ brandLogo: 'liquid_crystal' }).brandLogo, 'liquid_crystal');
+    assert.equal(sanitizeSettingsPatch({ brandLogo: 'obsidian_gloss' }).brandLogo, 'obsidian_gloss');
+    assert.equal(sanitizeSettingsPatch({ brandLogo: 'chromatic_glass' }).brandLogo, 'chromatic_glass');
+    assert.equal(sanitizeSettingsPatch({ brandLogo: 'not_a_real_logo' }).brandLogo, undefined);
+
+    const env = installFakeDom();
+    try {
+      settingsStore.reset();
+      assert.equal(settingsStore.get().brandLogo, 'solar_sapphire');
+
+      settingsStore.update({ brandLogo: 'chromatic_glass' });
+      assert.equal(settingsStore.get().brandLogo, 'chromatic_glass');
+      assert.equal(env.fakeEl.dataset.brandLogo, 'chromatic_glass');
+      assert.equal(env.fakeFavicon.href, '/brand/halosight-chromatic-glass-64.png');
+      assert.equal(env.fakeFavicon.type, 'image/png');
+      assert.equal(env.fakeLogoImg.src, '/brand/halosight-chromatic-glass-64.png');
+      assert.equal(env.fakeLogoImg.alt, 'HaloSight (Chromatic Glass)');
+
+      const persisted = JSON.parse(env.local.getItem(SETTINGS_STORAGE_KEY) ?? '{}') as Record<string, unknown>;
+      assert.equal(persisted.brandLogo, 'chromatic_glass');
+
+      settingsStore.reset();
+      assert.equal(settingsStore.get().brandLogo, 'solar_sapphire');
+      assert.equal(env.fakeEl.dataset.brandLogo, 'solar_sapphire');
+      assert.equal(env.fakeFavicon.href, '/brand/halosight-solar-sapphire-64.png');
+      assert.equal(env.fakeLogoImg.src, '/brand/halosight-solar-sapphire-64.png');
+    } finally {
+      env.restore();
+    }
+
+    const modalSrc = readFileSync(resolve(process.cwd(), 'src/components/SettingsModal.ts'), 'utf8');
+    assert.ok(modalSrc.includes('data-setting-seg="brandLogo"'), 'SettingsModal must render brandLogo picker tiles');
+    assert.ok(modalSrc.includes('BRAND_LOGO_OPTIONS'), 'SettingsModal must render all BRAND_LOGO_OPTIONS');
   });
 });

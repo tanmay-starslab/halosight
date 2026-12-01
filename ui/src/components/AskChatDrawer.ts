@@ -1660,7 +1660,7 @@ function ensureAskDrawerStyles(): void {
 }
 
 /**
- * Local astrophysics knowledge engine grounded in Cosmic Gas Studio's 4 portals
+ * Local astrophysics knowledge engine grounded in HaloSight's 4 portals
  * (ISM, CGM, ICM, IGM), CLOUDY c17.03, SALSA/THOR/Trident synthetic spectra,
  * Voigt profiles, detectability, and live sightline context.
  */
@@ -1691,7 +1691,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
     return {
       heading: 'How Synthetic Absorption Spectra Are Made',
       paragraphs: [
-        'Cosmic Gas Studio forward-models mock quasar absorption spectra directly from 3D cosmological hydrodynamical simulations in four physical stages. ' +
+        'HaloSight forward-models mock quasar absorption spectra directly from 3D cosmological hydrodynamical simulations in four physical stages. ' +
           ionListText,
       ],
       points: [
@@ -1752,7 +1752,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
     return {
       heading: 'Collisional (CIE) vs Photoionization (PIE) Equilibrium',
       paragraphs: [
-        'In Cosmic Gas Studio, ion fractions are evaluated from CLOUDY c17.03 equilibrium grids where collisional and radiative ionization act simultaneously across density nH, temperature T, and redshift z.',
+        'In HaloSight, ion fractions are evaluated from CLOUDY c17.03 equilibrium grids where collisional and radiative ionization act simultaneously across density nH, temperature T, and redshift z.',
         contextHint,
       ],
       points: [
@@ -1937,7 +1937,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
     return {
       heading: 'Voigt Profiles & the Curve of Growth',
       paragraphs: [
-        'Absorption lines in Cosmic Gas Studio are modeled with Voigt profiles H(a, u), which convolve a Gaussian Doppler core (thermal motion plus non-thermal turbulence, b = sqrt(2 k_B T / m + b_turb^2)) with Lorentzian natural damping wings.',
+        'Absorption lines in HaloSight are modeled with Voigt profiles H(a, u), which convolve a Gaussian Doppler core (thermal motion plus non-thermal turbulence, b = sqrt(2 k_B T / m + b_turb^2)) with Lorentzian natural damping wings.',
       ],
       points: [
         {
@@ -1981,7 +1981,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
             'Cool low ions (H I, Mg II) are clumpy with high f_c in the inner halo that drops steeply beyond ~ 0.5 R_200c, whereas volume-filling warm-hot ions (O VI, Ne VIII, O VII) maintain higher covering fractions out to and beyond R_200c.',
         },
         {
-          label: 'Measuring f_c in Cosmic Gas Studio',
+          label: 'Measuring f_c in HaloSight',
           detail:
             'Use the Analysis tab (f_c & Ion Profiles) to inspect radial and azimuthal covering statistics across the full sightline catalog, or drag a 3D ROI box (B or Alt+Drag) to compute local f_c over an n × n ray bundle.',
         },
@@ -2161,7 +2161,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
     return {
       heading: 'Four Cosmic Gas Scales (901 Objects Across 12+ Simulation Suites)',
       paragraphs: [
-        `Cosmic Gas Studio unifies four astrophysical portals spanning 10 orders of magnitude in physical length. You are currently in ${scale} viewing ${ctx.galaxyName} (${ctx.suite}).`,
+        `HaloSight unifies four astrophysical portals spanning 10 orders of magnitude in physical length. You are currently in ${scale} viewing ${ctx.galaxyName} (${ctx.suite}).`,
       ],
       points: [
         {
@@ -2205,7 +2205,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
       : 'Cast or select a sightline to inspect live ion column densities.';
 
   return {
-    heading: `Cosmic Gas Studio Assistant (${scale} Context)`,
+    heading: `HaloSight Assistant (${scale} Context)`,
     paragraphs: [
       `Currently viewing ${ctx.galaxyName} (${ctx.suite}, z = ${zStr}) at ${bStr} on the ${ctx.activeTab} tab. ${topSummary}`,
       'I can explain your active sightline, any of the 16 UV/EUV/X-ray ions (H I through Fe XVII), CIE vs PIE ionization in CLOUDY c17.03, SALSA/THOR/Trident synthetic spectra, Voigt profiles and the Curve of Growth, covering fractions, HST/COS or Athena X-IFU detectability, ROI n × n bundles, T–nH phase diagrams, and 3D dust laws.',
@@ -2294,7 +2294,7 @@ export class AskChatDrawer {
     this.el.className = 'ask-drawer';
     this.el.setAttribute('data-ask-drawer', '');
     this.el.setAttribute('role', 'dialog');
-    this.el.setAttribute('aria-label', 'Ask Cosmic Gas Studio');
+    this.el.setAttribute('aria-label', 'Ask HaloSight');
     this.el.setAttribute('aria-modal', 'false');
     this.el.setAttribute('aria-hidden', 'true');
     this.el.tabIndex = -1;
@@ -2348,7 +2348,7 @@ export class AskChatDrawer {
 
     const title = document.createElement('h2');
     title.className = 'ask-drawer-title';
-    title.textContent = 'Ask Cosmic Gas Studio';
+    title.textContent = 'Ask HaloSight';
 
     const subtitle = document.createElement('p');
     subtitle.className = 'ask-drawer-subtitle';

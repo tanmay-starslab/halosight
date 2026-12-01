@@ -731,7 +731,7 @@ export class Viewport3D {
     iframe.style.border = '0';
     iframe.style.display = 'block';
     iframe.style.background = state.theme === 'light' ? '#ecece8' : '#05070b';
-    iframe.title = 'Cosmic Gas Studio Unified 3D Renderer';
+    iframe.title = 'HaloSight Unified 3D Renderer';
     iframe.allow = 'camera; microphone; fullscreen; accelerometer; gyroscope';
     iframe.src = this.buildIframeUrl(state, this.activeLoadId);
     this.iframe = iframe;

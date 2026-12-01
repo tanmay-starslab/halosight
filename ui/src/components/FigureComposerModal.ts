@@ -712,7 +712,7 @@ export class FigureComposerModal {
     this.lastCtx = ctx;
     this.figureTitle = `${ctx.galaxyLabel} (${ctx.suite}, ${ctx.scale}, z = ${formatNum(ctx.redshift, 2)})`;
     this.figureCaption =
-      `Multi-panel Cosmic Gas Studio synthesis of ${ctx.galaxyLabel} (${ctx.suite}, z = ${formatNum(ctx.redshift, 2)}, ` +
+      `Multi-panel HaloSight synthesis of ${ctx.galaxyLabel} (${ctx.suite}, z = ${formatNum(ctx.redshift, 2)}, ` +
       `R_200c = ${formatNum(ctx.rVirKpc, 0)} kpc) along sightline b = ${formatNum(ctx.bKpc, 1)} kpc ` +
       `(R = ${Math.round(ctx.resolvingPower)}, S/N = ${Math.round(ctx.snr)}). ` +
       `Panels show the 3D ${ctx.fieldLabel} volume projection, 16-ion FP64 Faddeeva Voigt absorption stack, and radial thermodynamic profile.`;
@@ -957,7 +957,7 @@ export class FigureComposerModal {
     g.textBaseline = 'bottom';
     const journalSpec = JOURNAL_SPECS[this.journal];
     g.fillText(
-      `Cosmic Gas Studio  |  ${journalSpec.label}  |  300 DPI Publication Composite`,
+      `HaloSight  |  ${journalSpec.label}  |  300 DPI Publication Composite`,
       pad,
       h - Math.round(pad * 0.5),
     );
@@ -1334,7 +1334,7 @@ export class FigureComposerModal {
       `<text x="${pad}" y="${pad + 16}" fill="${ink}" font-size="16" font-weight="600" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(this.figureTitle || ctx.galaxyLabel)}</text>`,
       `<text x="${pad}" y="${pad + 33}" fill="${muted}" font-size="11" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(subtitle)}</text>`,
       ...panelSvgChunks,
-      `<text x="${pad}" y="${h - Math.round(pad * 0.45)}" fill="${muted}" font-size="10" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(`Cosmic Gas Studio | ${JOURNAL_SPECS[this.journal].label} | Vector SVG`)}</text>`,
+      `<text x="${pad}" y="${h - Math.round(pad * 0.45)}" fill="${muted}" font-size="10" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(`HaloSight | ${JOURNAL_SPECS[this.journal].label} | Vector SVG`)}</text>`,
       `</svg>`,
     ].join('\n');
   }

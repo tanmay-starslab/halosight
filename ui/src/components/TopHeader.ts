@@ -1,6 +1,6 @@
 import { APP_VERSION } from '../data/catalog';
 import { macroStore, type MacroStoreState } from '../state/macroStore';
-import { settingsStore } from '../state/settings';
+import { getBrandLogoOption, settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import type { LayoutMode, StudioState, UiMode } from '../types';
 import { uisfx } from '../utils/uisfx';
@@ -223,6 +223,7 @@ export class TopHeader {
   }
 
   private render(): void {
+    const initialLogo = getBrandLogoOption(settingsStore.get().brandLogo);
     this.el.innerHTML = `
       <div class="header-left">
         <button
@@ -237,8 +238,17 @@ export class TopHeader {
         </button>
 
         <div class="brand-mark">
-          <span class="brand-logo">${COSMIC_LOGO_SVG}</span>
-          <span class="brand-title">Cosmic Gas Studio</span>
+          <span class="brand-logo">
+            <img
+              class="brand-logo-img"
+              src="${initialLogo.faviconSrc}"
+              alt="HaloSight (${initialLogo.label})"
+              width="22"
+              height="22"
+              decoding="async"
+            />
+          </span>
+          <span class="brand-title">HaloSight</span>
         </div>
 
         <nav class="menu-bar" aria-label="Application menu">
@@ -426,7 +436,7 @@ export class TopHeader {
             >Help</button>
             <div class="menu-dropdown" data-dropdown="help" role="menu">
               <button class="menu-option" role="menuitem" data-cmd="toggle-ask">
-                <span>Ask Cosmic Gas Studio</span>
+                <span>Ask HaloSight</span>
                 <span class="menu-kbd">A</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-explainer">
@@ -449,7 +459,7 @@ export class TopHeader {
                 <span>Check for Updates…</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="help-about">
-                <span>About Cosmic Gas Studio v${APP_VERSION}</span>
+                <span>About HaloSight v${APP_VERSION}</span>
               </button>
             </div>
           </div>
@@ -540,7 +550,7 @@ export class TopHeader {
           data-action="toggle-ask"
           data-tip-title="Ask about the current sightline"
           data-tip-shortcut="A"
-          aria-label="Ask Cosmic Gas Studio"
+          aria-label="Ask HaloSight"
           aria-expanded="false"
         >
           ${ASK_ICON_SVG}
@@ -805,12 +815,22 @@ export class TopHeader {
   }
 
   private syncSettings(): void {
-    const showStatus = settingsStore.get().showPerfFooter;
+    const s = settingsStore.get();
+    const showStatus = s.showPerfFooter;
     const sb = this.el.querySelector('[data-check="statusBar"]');
     if (sb) sb.textContent = showStatus ? '✓' : '';
     this.el
       .querySelector('[data-cmd="toggle-status-bar"]')
       ?.setAttribute('aria-checked', String(showStatus));
+
+    const logoOpt = getBrandLogoOption(s.brandLogo);
+    const logoImg = this.el.querySelector<HTMLImageElement>('.brand-logo-img');
+    if (logoImg) {
+      if (logoImg.getAttribute('src') !== logoOpt.faviconSrc) {
+        logoImg.src = logoOpt.faviconSrc;
+      }
+      logoImg.alt = `HaloSight (${logoOpt.label})`;
+    }
   }
 
   private runCommand(cmd: string): void {

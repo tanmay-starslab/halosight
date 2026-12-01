@@ -1,10 +1,10 @@
 import { API_BASE, checkForUpdates } from '../api/client';
 import { APP_VERSION } from '../data/catalog';
+import { getBrandLogoOption, settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import type { HelpTabId, UpdateCheckResult } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
-import { COSMIC_LOGO_SVG } from './TopHeader';
 
 const BIBTEX_ALL = `@article{Nelson2019TNG,
   author  = {{Nelson}, D. and {Springel}, V. and {Pillepich}, A. and {Rodriguez-Gomez}, V. and {Torrey}, P. and {Genel}, S. and {Vogelsberger}, M. and {Pakmor}, R. and {Marinacci}, F. and {Weinberger}, R. and {Kelley}, L. and {Lovell}, M. and {Diemer}, B. and {Hernquist}, L.},
@@ -420,13 +420,14 @@ export class HelpModal {
   }
 
   private renderHelp(): void {
+    const logoOpt = getBrandLogoOption(settingsStore.get().brandLogo);
     this.el.innerHTML = `
       <div class="help-card" role="dialog" aria-modal="true" aria-labelledby="cgs-help-title" tabindex="-1">
         <div class="help-header">
           <div class="help-brand">
-            <span class="brand-logo">${COSMIC_LOGO_SVG}</span>
+            <span class="brand-logo"><img class="brand-logo-img" src="${logoOpt.faviconSrc}" alt="HaloSight (${logoOpt.label})" width="22" height="22" decoding="async" /></span>
             <div>
-              <div id="cgs-help-title" class="help-title">Cosmic Gas Studio <span class="mono" style="font-weight:400;color:var(--text-muted);font-size:11.5px;">v${APP_VERSION}</span></div>
+              <div id="cgs-help-title" class="help-title">HaloSight <span class="mono" style="font-weight:400;color:var(--text-muted);font-size:11.5px;">v${APP_VERSION}</span></div>
               <div class="help-subtitle">Multi-Scale Astrophysical Gas Visualizer &amp; Synthetic Voigt Spectrograph</div>
             </div>
           </div>
@@ -787,7 +788,7 @@ export class HelpModal {
       case 'quickstart':
         return `
           <h3>Quick Start</h3>
-          <p><strong>Cosmic Gas Studio</strong> is a desktop &amp; browser astrophysical workstation spanning 10 orders of magnitude in physical scale — from <strong>31 AU</strong> molecular filaments to <strong>303 Mpc</strong> cosmic web volumes.</p>
+          <p><strong>HaloSight</strong> is a desktop &amp; browser astrophysical workstation spanning 10 orders of magnitude in physical scale — from <strong>31 AU</strong> molecular filaments to <strong>303 Mpc</strong> cosmic web volumes.</p>
           <ul>
             <li><strong>Select a Cosmic Scale &amp; Object:</strong> Use the left Object Rail (toggleable with <kbd>[</kbd>) or press <kbd>⌘K</kbd> to fuzzy-search all <strong>901 catalog objects</strong> immediately. Pin favorite halos with the star icon (<code>★</code>) and filter them via the <strong>Saved</strong> pill.</li>
             <li><strong>Explore in 3D:</strong> Left-drag to orbit, Right-drag or Shift+Left-drag to pan, Scroll/pinch to zoom, Click inside the cube to re-aim the 3D sightline beam, Double-click to zoom into a sub-volume at higher LOD.</li>
@@ -910,7 +911,7 @@ export class HelpModal {
             <h3 style="margin:0;">Data Credits &amp; Citations</h3>
             <button type="button" class="primary-btn" data-action="copy-bibtex">Copy All BibTeX</button>
           </div>
-          <p>Cosmic Gas Studio integrates public simulation data releases, photoionization tables, and analysis pipelines from the astrophysical community:</p>
+          <p>HaloSight integrates public simulation data releases, photoionization tables, and analysis pipelines from the astrophysical community:</p>
           <ul>
             <li><strong>IllustrisTNG (TNG50-1, TNG100-1, TNG300-1) &amp; TNG-Cluster:</strong> Nelson et al. (2019), Pillepich et al. (2019), Nelson et al. (2024); <code>temet</code> thermodynamic analysis framework.</li>
             <li><strong>FIRE-2:</strong> Wetzel et al. (2023), Hopkins et al. (2018) Latte &amp; FIRE-2 public data release.</li>
@@ -928,14 +929,15 @@ export class HelpModal {
   }
 
   private renderUpdate(): void {
+    const logoOpt = getBrandLogoOption(settingsStore.get().brandLogo);
     this.updateEl.innerHTML = `
       <div class="palette-card" style="width:min(460px, calc(100vw - 32px));padding:18px;gap:14px;" role="dialog" aria-modal="true" aria-label="Check for Updates" aria-labelledby="cgs-update-title" tabindex="-1">
         <div style="display:flex;align-items:center;justify-content:space-between;">
           <div style="display:flex;align-items:center;gap:9px;">
-            <span class="brand-logo">${COSMIC_LOGO_SVG}</span>
+            <span class="brand-logo"><img class="brand-logo-img" src="${logoOpt.faviconSrc}" alt="HaloSight (${logoOpt.label})" width="22" height="22" decoding="async" /></span>
             <div>
               <div id="cgs-update-title" style="font-size:14px;font-weight:600;color:var(--text-primary);">Software Update</div>
-              <div class="mono" style="font-size:11px;color:var(--text-muted);">Cosmic Gas Studio v${APP_VERSION}</div>
+              <div class="mono" style="font-size:11px;color:var(--text-muted);">HaloSight v${APP_VERSION}</div>
             </div>
           </div>
           <button type="button" class="icon-btn" data-action="close-update" aria-label="Close update dialog">${iconSvg('close', 14)}</button>

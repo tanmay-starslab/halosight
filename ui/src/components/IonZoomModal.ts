@@ -5636,7 +5636,7 @@ export class IonZoomModal {
         h - 11,
       );
       ctx.textAlign = 'right';
-      ctx.fillText(`Cosmic Gas Studio — ${cleanSource}`, plotX + plotW, h - 11);
+      ctx.fillText(`HaloSight — ${cleanSource}`, plotX + plotW, h - 11);
     }
 
     // Plot card frame
@@ -6276,7 +6276,7 @@ export class IonZoomModal {
         h - 11,
       );
       ctx.textAlign = 'right';
-      ctx.fillText(`Cosmic Gas Studio — ${cleanSource}`, plotX + plotW, h - 11);
+      ctx.fillText(`HaloSight — ${cleanSource}`, plotX + plotW, h - 11);
     }
 
     // Main plot card background
@@ -7088,7 +7088,7 @@ export class IonZoomModal {
         h - 11,
       );
       ctx.textAlign = 'right';
-      ctx.fillText(`Cosmic Gas Studio — ${cleanSource}`, plotX + plotW, h - 11);
+      ctx.fillText(`HaloSight — ${cleanSource}`, plotX + plotW, h - 11);
     }
 
     // X-axis tick positions (shared by both flux and residual panels)

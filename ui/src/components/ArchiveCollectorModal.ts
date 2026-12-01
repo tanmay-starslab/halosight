@@ -1000,7 +1000,7 @@ export class ArchiveCollectorModal {
   private async ingestActiveDataset(usePairs = false): Promise<ArchiveIngestResponse | null> {
     this.busy = true;
     this.errorMsg = null;
-    this.statusEl.textContent = 'Ingesting dataset into Cosmic Gas Studio...';
+    this.statusEl.textContent = 'Ingesting dataset into HaloSight...';
     this.renderBody();
     try {
       const payload: Record<string, unknown> = {

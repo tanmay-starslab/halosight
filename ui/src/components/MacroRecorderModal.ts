@@ -7,7 +7,7 @@
  * Right column: 4 live compiled preview tabs — Jupyter `.ipynb` Preview (cell-by-cell cards),
  * Python `.py`, Batch Sweep, and `.cgs-macro.json`.
  * Footer actions: Download `.ipynb`, Download `.py`, Copy Code, Save/Load `.cgs-macro.json`,
- * and Step-by-Step Live Replay inside Cosmic Gas Studio.
+ * and Step-by-Step Live Replay inside HaloSight.
  */
 
 import { API_BASE } from '../api/client';
@@ -1071,7 +1071,7 @@ export class MacroRecorderModal {
               class="mrm-btn mrm-btn-primary"
               data-action="replay"
               data-tip-title="Replay Pipeline Inside Studio"
-              data-tip="Step through every enabled action live inside Cosmic Gas Studio with visual step highlighting."
+              data-tip="Step through every enabled action live inside HaloSight with visual step highlighting."
             >Replay Pipeline</button>
           </div>
         </div>
@@ -1217,7 +1217,7 @@ export class MacroRecorderModal {
       this.stepListEl.innerHTML = `
         <div class="mrm-empty">
           No steps recorded yet.<br />
-          Click <strong>Record</strong> and interact with Cosmic Gas Studio, or click <strong>Load Sample CGM Pipeline</strong> to explore instant <code>.ipynb</code> &amp; <code>.py</code> compilation.
+          Click <strong>Record</strong> and interact with HaloSight, or click <strong>Load Sample CGM Pipeline</strong> to explore instant <code>.ipynb</code> &amp; <code>.py</code> compilation.
         </div>
       `;
     } else {

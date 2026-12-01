@@ -1184,7 +1184,7 @@ export class ProjectBundleModal {
     });
 
     const syncMeta = () => {
-      this.draftBundle.title = this.titleInput.value.trim() || 'Untitled Cosmic Gas Studio Project';
+      this.draftBundle.title = this.titleInput.value.trim() || 'Untitled HaloSight Project';
       this.draftBundle.author = this.authorInput.value.trim();
       this.draftBundle.notes = this.notesInput.value.trim();
       this.draftBundle.fingerprint = '';
@@ -1496,7 +1496,7 @@ export class ProjectBundleModal {
       this.renderTemplates();
     } catch {
       this.templatesGridEl.innerHTML =
-        '<div class="pb-recent-sub">Starter project templates require a running Cosmic Gas Studio server.</div>';
+        '<div class="pb-recent-sub">Starter project templates require a running HaloSight server.</div>';
     }
   }
 

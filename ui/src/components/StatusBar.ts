@@ -108,7 +108,7 @@ export class StatusBar {
           href="${GITHUB_REPO_URL}"
           target="_blank"
           rel="noopener noreferrer"
-          title="Cosmic Gas Studio on GitHub (Issues &amp; Releases)"
+          title="HaloSight on GitHub (Issues &amp; Releases)"
           style="text-decoration:none;"
           data-action="open-github"
         >

@@ -2010,7 +2010,7 @@ export class MergerHistoryModal {
     const h = this.history;
     if (!h) return;
     const lines: string[] = [
-      `# Cosmic Gas Studio Assembly History | sim=${h.meta.sim_name} | subhalo_id=${h.meta.subhalo_id} | source=${h.meta.source_kind}`,
+      `# HaloSight Assembly History | sim=${h.meta.sim_name} | subhalo_id=${h.meta.subhalo_id} | source=${h.meta.source_kind}`,
       'snap_num,redshift,lookback_gyr,subfind_id,m200c_msun,mstar_msun,mstar_insitu_msun,mstar_exsitu_msun,mgas_msun,sfr_msun_yr,ssfr_yr_inv,z_gas_zsun,rhalf_star_kpc,mbh_msun,mdot_bh_msun_yr,eddington_ratio,chi_kin_threshold,cum_egy_therm_erg,cum_egy_kin_erg',
     ];
     for (const p of h.mpb) {

@@ -63,7 +63,7 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     title: 'Studio & Export',
     items: [
       { keys: ['Shift+E'], description: 'Toggle Explorer / Research Mode' },
-      { keys: ['A'], description: 'Ask Cosmic Gas Studio (Chat)' },
+      { keys: ['A'], description: 'Ask HaloSight (Chat)' },
       { keys: ['E'], description: 'Export Studio & Session' },
       { keys: ['T'], description: 'Dark / Light Theme' },
       { keys: ['L'], description: 'Copy Shareable Link' },
