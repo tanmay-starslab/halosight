@@ -757,6 +757,25 @@ pub fn render_voronoi_frame(
     cancel_token: Option<&AtomicU64>,
     seq: u64,
 ) -> Option<VoronoiFrame> {
+    render_voronoi_frame_with_row_hook(index, snapshot, cam, pass_stride, cancel_token, seq, |_| {})
+}
+
+/// Internal/test hook variant of [`render_voronoi_frame`] that invokes `on_row_start(py)`
+/// after entering a non-cancelled scanline so tests can synchronize mid-render cancellation
+/// deterministically without wall-clock sleeps.
+#[doc(hidden)]
+pub fn render_voronoi_frame_with_row_hook<F>(
+    index: &LocalVoronoiIndex,
+    snapshot: &GasSnapshot,
+    cam: &VoronoiCamera,
+    pass_stride: usize,
+    cancel_token: Option<&AtomicU64>,
+    seq: u64,
+    on_row_start: F,
+) -> Option<VoronoiFrame>
+where
+    F: Fn(usize) + Sync,
+{
     if is_cancelled(cancel_token, seq) {
         return None;
     }
@@ -893,6 +912,7 @@ pub fn render_voronoi_frame(
                 aborted.store(true, Ordering::Relaxed);
                 return;
             }
+            on_row_start(py);
 
             let v = 1.0 - ((py as f64 + 0.5) * inv_out_h) * 2.0;
             // Hoist scanline-invariant origin / direction base vectors out of the px loop

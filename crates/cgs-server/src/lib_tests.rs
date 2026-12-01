@@ -519,8 +519,8 @@ use std::io::Read;
 
     #[tokio::test]
     async fn test_hf_cache_proxy_validation_and_portal_serving() {
-        let tmp_cache = std::env::temp_dir().join("cgs-server-test-hf-cache-v4");
-        let _ = std::fs::remove_dir_all(&tmp_cache);
+        let tmp_cache_guard = crate::test_temp::TestTempDir::new("cgs-server-test-hf-cache-v4");
+        let tmp_cache = tmp_cache_guard.path().to_path_buf();
         let hf_cached_file = tmp_cache.join("hf/test-repo/resolve/main/cube.bin");
         std::fs::create_dir_all(hf_cached_file.parent().unwrap()).unwrap();
         std::fs::write(&hf_cached_file, b"CGS_CUBE_BYTES_1234").unwrap();
@@ -1089,8 +1089,9 @@ use std::io::Read;
         }
 
         // 2. End-to-end SSD-cached HF hosted catalog + gzipped TNGS v2 spectrum + components.json
-        let tmp_cache = std::env::temp_dir().join("cgs-server-test-hosted-spectra");
-        let _ = std::fs::remove_dir_all(&tmp_cache);
+        let tmp_cache_guard =
+            crate::test_temp::TestTempDir::new("cgs-server-test-hosted-spectra");
+        let tmp_cache = tmp_cache_guard.path().to_path_buf();
         let hf_obj_dir = tmp_cache.join("hf/tng50-mwm31-web-3/resolve/main/342447");
         std::fs::create_dir_all(hf_obj_dir.join("s")).unwrap();
 
@@ -6025,7 +6026,7 @@ use std::io::Read;
     /// unset, and disable Python execution by default.
     #[tokio::test]
     async fn test_auth_token_gates_api_routes_and_disables_python() {
-        let tmp = std::env::temp_dir().join("cgs-auth-token-test");
+        let tmp = crate::test_temp::unique_test_dir("cgs-auth-token-test");
         let open = build_router(AppState::new(&tmp, &tmp));
         let gated_state = AppState::new(&tmp, &tmp).with_auth_token("s3cret-token");
         assert!(

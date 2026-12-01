@@ -353,12 +353,16 @@ export class LiveRpcClient {
   }
 
   private handleMessage(raw: string): void {
-    let msg: Record<string, unknown>;
+    let parsed: unknown;
     try {
-      msg = JSON.parse(raw) as Record<string, unknown>;
+      parsed = JSON.parse(raw);
     } catch {
       return;
     }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return;
+    }
+    const msg = parsed as Record<string, unknown>;
 
     // Response to an outbound request
     if (typeof msg.id === 'number' && this.pending.has(msg.id)) {
@@ -375,17 +379,28 @@ export class LiveRpcClient {
 
     // Inbound server push notification
     const method = typeof msg.method === 'string' ? msg.method : '';
-    const params = (msg.params && typeof msg.params === 'object' ? msg.params : {}) as Record<
-      string,
-      unknown
-    >;
+    const params = (
+      msg.params && typeof msg.params === 'object' && !Array.isArray(msg.params)
+        ? msg.params
+        : {}
+    ) as Record<string, unknown>;
 
-    if (method === 'connected' && params.state && typeof params.state === 'object') {
+    if (
+      method === 'connected' &&
+      params.state &&
+      typeof params.state === 'object' &&
+      !Array.isArray(params.state)
+    ) {
       this.lastState = params.state as LiveSessionState;
       return;
     }
 
-    if (method === 'state_updated' && params.state && typeof params.state === 'object') {
+    if (
+      method === 'state_updated' &&
+      params.state &&
+      typeof params.state === 'object' &&
+      !Array.isArray(params.state)
+    ) {
       const change = typeof params.change === 'string' ? params.change : 'unknown';
       const nextState = params.state as LiveSessionState;
       this.lastState = nextState;
@@ -401,7 +416,11 @@ export class LiveRpcClient {
   }
 
   private applyStateToStudio(change: string, state: LiveSessionState): void {
-    if (change === 'projection_bounds' || change === 'resync') {
+    if (
+      (change === 'projection_bounds' || change === 'resync') &&
+      state.depth_bounds &&
+      typeof state.depth_bounds === 'object'
+    ) {
       const near = state.depth_bounds.start_dist;
       const far = state.depth_bounds.dist_max;
       postTo3DStage({
@@ -425,7 +444,11 @@ export class LiveRpcClient {
       }
     }
 
-    if (change === 'camera' || change === 'resync') {
+    if (
+      (change === 'camera' || change === 'resync') &&
+      state.camera &&
+      typeof state.camera === 'object'
+    ) {
       const cam = state.camera;
       const projMode = cam.projection === 'ortho' ? 'ortho' : 'persp';
       if (cam.preset) {
@@ -458,11 +481,13 @@ export class LiveRpcClient {
     }
 
     if (change === 'field') {
-      const upperScale = state.scale.toUpperCase() as ScaleId;
-      if (VALID_SCALES.has(upperScale) && store.get().activeScale !== upperScale) {
-        store.patch({ activeScale: upperScale });
+      if (typeof state.scale === 'string') {
+        const upperScale = state.scale.toUpperCase() as ScaleId;
+        if (VALID_SCALES.has(upperScale) && store.get().activeScale !== upperScale) {
+          store.patch({ activeScale: upperScale });
+        }
       }
-      if (state.field && store.get().activeField !== state.field) {
+      if (typeof state.field === 'string' && state.field && store.get().activeField !== state.field) {
         store.patch({ activeField: state.field as FieldId });
       }
     }

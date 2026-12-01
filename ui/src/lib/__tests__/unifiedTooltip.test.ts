@@ -238,10 +238,6 @@ class MockMutationObserver {
   }
 }
 
-function wait(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 describe('UnifiedTooltipController — single tooltip, zero native duplicates', () => {
   let prevDocument: unknown;
   let prevWindow: unknown;
@@ -277,7 +273,8 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     (globalThis as Record<string, unknown>).MutationObserver = prevMutationObserver;
   });
 
-  it('strips native title from elements with both title and data-tooltip and renders exactly ONE tooltip', async () => {
+  it('strips native title from elements with both title and data-tooltip and renders exactly ONE tooltip', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const btn = mockDoc.createElement('button');
     btn.setAttribute('title', 'Legacy native tooltip');
     btn.setAttribute('data-tooltip', 'Unified Custom Tooltip');
@@ -292,7 +289,7 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
 
     // Hover the button
     mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
-    await wait(150);
+    t.mock.timers.tick(120);
 
     // Strictly ONE tooltip element in the entire document
     const tooltipNodes = mockDoc.querySelectorAll('[data-cgs-tooltip]');
@@ -307,7 +304,8 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     assert.equal(btn.hasAttribute('title'), false);
   });
 
-  it('promotes elements with only native title to data-cgs-title while preserving aria-label', async () => {
+  it('promotes elements with only native title to data-cgs-title while preserving aria-label', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const btnNoAria = mockDoc.createElement('button');
     btnNoAria.setAttribute('title', 'Reset 3D Camera (R)');
     mockDoc.body.appendChild(btnNoAria);
@@ -328,7 +326,7 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     assert.equal(btnWithAria.getAttribute('aria-label'), 'Existing Screen Reader Label');
 
     mockDoc.dispatch('pointerover', { target: btnNoAria, pointerType: 'mouse' });
-    await wait(150);
+    t.mock.timers.tick(120);
 
     assert.equal(controller.isVisible(), true);
     const tipEl = controller.getTooltipElement() as unknown as MockElement;
@@ -354,7 +352,8 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     assert.equal(parent.getAttribute('data-cgs-title'), 'Parent Native Title');
   });
 
-  it('cleanly hides tooltip on Escape and pointerout', async () => {
+  it('cleanly hides tooltip on Escape and pointerout', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const btn = mockDoc.createElement('button');
     btn.setAttribute('data-tip-title', 'Export CSV');
     mockDoc.body.appendChild(btn);
@@ -363,7 +362,7 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
 
     // Show via hover, then dismiss with Escape
     mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
-    await wait(150);
+    t.mock.timers.tick(120);
     assert.equal(controller.isVisible(), true);
 
     mockDoc.dispatch('keydown', { key: 'Escape' });
@@ -372,11 +371,11 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
 
     // Show again via hover, then dismiss with pointerout
     mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
-    await wait(150);
+    t.mock.timers.tick(120);
     assert.equal(controller.isVisible(), true);
 
     mockDoc.dispatch('pointerout', { target: btn, relatedTarget: mockDoc.body });
-    await wait(180);
+    t.mock.timers.tick(180);
     assert.equal(controller.isVisible(), false);
   });
 
@@ -409,7 +408,8 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     assert.equal(outer.hasAttribute('title'), false);
   });
 
-  it('preserves and restores pre-existing aria-describedby across show->hide and cancelled delay', async () => {
+  it('preserves and restores pre-existing aria-describedby across show->hide and cancelled delay', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const btn = mockDoc.createElement('button');
     btn.setAttribute('data-tip-title', 'Zoom to Fit');
     btn.setAttribute('aria-describedby', 'existing-help-id');
@@ -430,7 +430,7 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
 
     // 2. Hover and let delay expire: tooltip ID appended alongside existing token
     mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
-    await wait(150);
+    t.mock.timers.tick(120);
     assert.equal(controller.isVisible(), true);
     assert.equal(btn.getAttribute('aria-describedby'), `existing-help-id ${tipEl.id}`);
 
@@ -490,7 +490,8 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     assert.equal(authoredBtn.getAttribute('aria-label'), 'Author Custom Label');
   });
 
-  it('shows tooltip on focusin and hides/restores aria-describedby on focusout', async () => {
+  it('shows tooltip on focusin and hides/restores aria-describedby on focusout', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const btn = mockDoc.createElement('button');
     btn.setAttribute('data-tip-title', 'Keyboard Control');
     btn.setAttribute('aria-describedby', 'kbd-hint');
@@ -500,7 +501,7 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     const tipEl = controller.getTooltipElement() as unknown as MockElement;
 
     mockDoc.dispatch('focusin', { target: btn });
-    await wait(150);
+    t.mock.timers.tick(120);
     assert.equal(controller.isVisible(), true);
     assert.equal(btn.getAttribute('aria-describedby'), `kbd-hint ${tipEl.id}`);
 
@@ -509,7 +510,8 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     assert.equal(btn.getAttribute('aria-describedby'), 'kbd-hint');
   });
 
-  it('updates visible tooltip on dynamic title mutation and ignores self-removal record', async () => {
+  it('updates visible tooltip on dynamic title mutation and ignores self-removal record', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const btn = mockDoc.createElement('button');
     btn.setAttribute('title', 'Play Animation');
     mockDoc.body.appendChild(btn);
@@ -521,7 +523,7 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     const titleSlot = tipEl.children[0].children[0];
 
     mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
-    await wait(150);
+    t.mock.timers.tick(120);
     assert.equal(controller.isVisible(), true);
     assert.equal(titleSlot.textContent, 'Play Animation');
 
@@ -552,7 +554,8 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     assert.equal(btn.hasAttribute('aria-label'), false);
   });
 
-  it('switches cleanly between anchors while preserving each anchor aria-describedby', async () => {
+  it('switches cleanly between anchors while preserving each anchor aria-describedby', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const btnA = mockDoc.createElement('button');
     btnA.setAttribute('data-tip-title', 'Anchor A');
     btnA.setAttribute('aria-describedby', 'desc-a');
@@ -569,7 +572,7 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
 
     // Show on A
     mockDoc.dispatch('pointerover', { target: btnA, pointerType: 'mouse' });
-    await wait(150);
+    t.mock.timers.tick(120);
     assert.equal(controller.isVisible(), true);
     assert.equal(titleSlot.textContent, 'Anchor A');
     assert.equal(btnA.getAttribute('aria-describedby'), `desc-a ${tipEl.id}`);
@@ -584,12 +587,13 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
 
     // Leave B
     mockDoc.dispatch('pointerout', { target: btnB, relatedTarget: mockDoc.body });
-    await wait(180);
+    t.mock.timers.tick(180);
     assert.equal(controller.isVisible(), false);
     assert.equal(btnB.getAttribute('aria-describedby'), 'desc-b', 'Anchor B aria-describedby must be restored');
   });
 
-  it('satisfies WCAG 1.4.13 (Hoverable): stays visible when pointer moves onto tooltip card and hides after leaving', async () => {
+  it('satisfies WCAG 1.4.13 (Hoverable): stays visible when pointer moves onto tooltip card and hides after leaving', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const btn = mockDoc.createElement('button');
     btn.setAttribute('data-tip-title', 'Hoverable Tooltip');
     mockDoc.body.appendChild(btn);
@@ -600,7 +604,7 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
 
     // Show tooltip by hovering anchor
     mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
-    await wait(150);
+    t.mock.timers.tick(120);
     assert.equal(controller.isVisible(), true);
 
     // Leave anchor into gap (grace timer starts, tooltip remains visible during grace window)
@@ -608,18 +612,19 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     assert.equal(controller.isVisible(), true);
 
     // Pointer arrives on tooltip card before grace window expires -> cancels hide
-    await wait(50);
+    t.mock.timers.tick(50);
     mockDoc.dispatch('pointerover', { target: titleSlot, pointerType: 'mouse' });
-    await wait(180);
+    t.mock.timers.tick(180);
     assert.equal(controller.isVisible(), true, 'tooltip must remain visible while hovered');
 
     // Leaving tooltip card hides after grace window
     mockDoc.dispatch('pointerout', { target: titleSlot, relatedTarget: mockDoc.body });
-    await wait(180);
+    t.mock.timers.tick(180);
     assert.equal(controller.isVisible(), false, 'tooltip must hide after pointer leaves tooltip card');
   });
 
-  it('renders math typography via XSS-safe formatMathHtml() with cgs-math class across tooltip slots', async () => {
+  it('renders math typography via XSS-safe formatMathHtml() with cgs-math class across tooltip slots', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     settingsStore.update({ tooltipShowPhysics: true });
     const btn = mockDoc.createElement('button');
     btn.setAttribute('data-tip-title', 'Goodness of Fit chi^2 & F_CR');
@@ -638,7 +643,7 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     assert.equal(physicsSlot.classList.contains('cgs-math'), true);
 
     mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
-    await wait(150);
+    t.mock.timers.tick(120);
     assert.equal(controller.isVisible(), true);
 
     // Real mathematical typography rendered in HTML
@@ -653,7 +658,8 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     assert.ok(bodySlot.innerHTML.includes('&lt;img'));
   });
 
-  it('reflects dynamic setAttribute("data-tip", ...) updates even when static data-tip-title is present', async () => {
+  it('reflects dynamic setAttribute("data-tip", ...) updates even when static data-tip-title is present', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const btn = mockDoc.createElement('button');
     btn.setAttribute('data-tip-title', 'Copy LaTeX Kinematics Table');
     btn.setAttribute('data-tip', 'Copy 12-ion LaTeX kinematics table');
@@ -665,7 +671,7 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
 
     btn.setAttribute('data-tip', 'Copy 16-ion LaTeX kinematics table');
     mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
-    await wait(150);
+    t.mock.timers.tick(120);
     assert.equal(controller.isVisible(), true);
     assert.equal(bodySlot.textContent, 'Copy 16-ion LaTeX kinematics table');
   });

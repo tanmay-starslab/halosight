@@ -328,6 +328,21 @@ fn probe_candidates_with_deadline(
     candidates: &[&str],
     total_timeout: Duration,
 ) -> ReboundExternalBridgeStatus {
+    probe_candidates_with_args_and_deadline(
+        candidates,
+        &[
+            "-c",
+            "import rebound; print(getattr(rebound, '__version__', 'installed'))",
+        ],
+        total_timeout,
+    )
+}
+
+fn probe_candidates_with_args_and_deadline(
+    candidates: &[&str],
+    args: &[&str],
+    total_timeout: Duration,
+) -> ReboundExternalBridgeStatus {
     let deadline = Instant::now() + total_timeout;
 
     for &bin in candidates {
@@ -336,10 +351,7 @@ fn probe_candidates_with_deadline(
         }
 
         let child_res = Command::new(bin)
-            .args([
-                "-c",
-                "import rebound; print(getattr(rebound, '__version__', 'installed'))",
-            ])
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1151,16 +1163,49 @@ fn jacobi_to_cartesian(
     vel[0] = cm_v;
 }
 
-/// Reusable scratch buffers for WHFast Jacobi stepping.
+/// Reusable scratch buffers for WHFast Jacobi stepping (with DKD fusion state).
 struct WhfastScratch {
     jac_r: Vec<Vec3>,
     jac_v: Vec<Vec3>,
     eta: Vec<f64>,
     acc: Vec<Vec3>,
+    /// Whether `jac_r`/`jac_v`/`eta` currently hold a valid Jacobi state.
+    in_jacobi: bool,
+    /// Whether a trailing half-step `kepler_drift(dt/2)` is pending (for DKD fusion).
+    half_drifted: bool,
 }
 
-/// Perform one WHFast (Wisdom-Holman DKD) symplectic step in Jacobi coordinates.
-fn step_whfast(
+impl WhfastScratch {
+    fn new(n_bodies: usize) -> Self {
+        Self {
+            jac_r: vec![Vec3::default(); n_bodies],
+            jac_v: vec![Vec3::default(); n_bodies],
+            eta: vec![0.0_f64; n_bodies],
+            acc: vec![Vec3::default(); n_bodies],
+            in_jacobi: false,
+            half_drifted: false,
+        }
+    }
+}
+
+/// Drift Jacobi coordinates forward by `dt_drift` (center-of-mass linearly,
+/// remaining bodies via universal Kepler solver).
+#[inline]
+fn whfast_drift(scratch: &mut WhfastScratch, dt_drift: f64) {
+    let n = scratch.jac_r.len();
+    scratch.jac_r[0] = scratch.jac_r[0].add(scratch.jac_v[0].scale(dt_drift));
+    for i in 1..n {
+        let (r_new, v_new) =
+            kepler_drift(scratch.jac_r[i], scratch.jac_v[i], scratch.eta[i], dt_drift);
+        scratch.jac_r[i] = r_new;
+        scratch.jac_v[i] = v_new;
+    }
+}
+
+/// Apply the WHFast interaction kick in Jacobi coordinates (full N-body acceleration
+/// minus the Keplerian Jacobi central term).
+#[inline]
+fn whfast_kick(
     pos: &mut [Vec3],
     vel: &mut [Vec3],
     masses: &[f64],
@@ -1169,26 +1214,6 @@ fn step_whfast(
     scratch: &mut WhfastScratch,
 ) {
     let n = pos.len();
-    let half_dt = 0.5 * dt;
-
-    // 1. Convert to Jacobi & Drift half step
-    cartesian_to_jacobi(
-        pos,
-        vel,
-        masses,
-        &mut scratch.jac_r,
-        &mut scratch.jac_v,
-        &mut scratch.eta,
-    );
-    scratch.jac_r[0] = scratch.jac_r[0].add(scratch.jac_v[0].scale(half_dt));
-    for i in 1..n {
-        let (r_new, v_new) =
-            kepler_drift(scratch.jac_r[i], scratch.jac_v[i], scratch.eta[i], half_dt);
-        scratch.jac_r[i] = r_new;
-        scratch.jac_v[i] = v_new;
-    }
-
-    // 2. Kick step: full N-body acceleration minus Keplerian Jacobi central term
     jacobi_to_cartesian(
         &scratch.jac_r,
         &scratch.jac_v,
@@ -1199,7 +1224,6 @@ fn step_whfast(
     );
     compute_accelerations(pos, masses, eps2, &mut scratch.acc);
 
-    // Transform full Cartesian acceleration to Jacobi acceleration and subtract Kepler term
     let mut m_sum = masses[0];
     let mut cm_a = scratch.acc[0].scale(masses[0]);
     for i in 1..n {
@@ -1217,23 +1241,85 @@ fn step_whfast(
         m_sum += masses[i];
         cm_a = cm_a.add(scratch.acc[i].scale(masses[i]));
     }
+}
 
-    // 3. Drift second half step & transform back to Cartesian
-    scratch.jac_r[0] = scratch.jac_r[0].add(scratch.jac_v[0].scale(half_dt));
-    for i in 1..n {
-        let (r_new, v_new) =
-            kepler_drift(scratch.jac_r[i], scratch.jac_v[i], scratch.eta[i], half_dt);
-        scratch.jac_r[i] = r_new;
-        scratch.jac_v[i] = v_new;
+/// Complete a pending WHFast trailing half-drift and transform back to Cartesian.
+#[inline]
+fn whfast_sync(
+    pos: &mut [Vec3],
+    vel: &mut [Vec3],
+    masses: &[f64],
+    dt: f64,
+    scratch: &mut WhfastScratch,
+) {
+    if scratch.half_drifted {
+        whfast_drift(scratch, 0.5 * dt);
+        jacobi_to_cartesian(
+            &scratch.jac_r,
+            &scratch.jac_v,
+            masses,
+            &scratch.eta,
+            pos,
+            vel,
+        );
+        scratch.half_drifted = false;
     }
-    jacobi_to_cartesian(
-        &scratch.jac_r,
-        &scratch.jac_v,
-        masses,
-        &scratch.eta,
-        pos,
-        vel,
-    );
+}
+
+/// Perform one WHFast (Wisdom-Holman DKD) symplectic step with drift-kick-drift fusion:
+/// consecutive non-synced steps fuse the trailing `dt/2` and leading `dt/2` Kepler drifts
+/// into a single `kepler_drift(dt)` and stay in Jacobi coordinates, cutting Kepler solves
+/// and Cartesian<->Jacobi transforms by ~49%.
+fn step_whfast_fused(
+    pos: &mut [Vec3],
+    vel: &mut [Vec3],
+    masses: &[f64],
+    eps2: f64,
+    dt: f64,
+    scratch: &mut WhfastScratch,
+    sync: bool,
+) {
+    if !scratch.in_jacobi {
+        cartesian_to_jacobi(
+            pos,
+            vel,
+            masses,
+            &mut scratch.jac_r,
+            &mut scratch.jac_v,
+            &mut scratch.eta,
+        );
+        scratch.in_jacobi = true;
+        scratch.half_drifted = false;
+    }
+
+    if !scratch.half_drifted {
+        whfast_drift(scratch, 0.5 * dt);
+        scratch.half_drifted = true;
+    } else {
+        whfast_drift(scratch, dt);
+    }
+
+    whfast_kick(pos, vel, masses, eps2, dt, scratch);
+
+    if sync {
+        whfast_sync(pos, vel, masses, dt, scratch);
+    }
+}
+
+/// Perform one standalone synchronized WHFast (Wisdom-Holman DKD) symplectic step.
+#[allow(dead_code)]
+fn step_whfast(
+    pos: &mut [Vec3],
+    vel: &mut [Vec3],
+    masses: &[f64],
+    eps2: f64,
+    dt: f64,
+    scratch: &mut WhfastScratch,
+) {
+    scratch.in_jacobi = false;
+    scratch.half_drifted = false;
+    step_whfast_fused(pos, vel, masses, eps2, dt, scratch, true);
+    scratch.in_jacobi = false;
 }
 
 /// Perform one Velocity-Verlet (Kick-Drift-Kick) symplectic step.
@@ -1261,16 +1347,21 @@ struct MegnoState {
     dr: Vec<Vec3>,
     dv: Vec<Vec3>,
     dacc: Vec<Vec3>,
+    /// Whether `dacc` already holds `compute_variational_accelerations(pos_prev, ..., dr)` (FSAL).
+    dacc_valid: bool,
     shadow_pos: Vec<Vec3>,
     shadow_vel: Vec<Vec3>,
+    /// Previous squared Jacobi shadow separation norm for fused WHFast MEGNO.
+    shadow_prev_norm2: f64,
     interp_pos: Vec<Vec3>,
     y_int: f64,
     y_mean_int: f64,
 }
 
 /// Advance the variational tangent vector `(dr, dv)` by one adaptive-substepped
-/// symplectic leapfrog step (`omega_max * dt_sub <= 0.3`) and update the
-/// Cincotta-Simo MEGNO integrals `(y_int, y_mean_int)` using `t_k = t_start + dt`.
+/// symplectic leapfrog step (`omega_max * dt_sub <= 0.3`) using FSAL acceleration
+/// reuse across substeps and steps, and update the Cincotta-Simo MEGNO integrals
+/// `(y_int, y_mean_int)` using `t_k = t_start + dt`.
 #[allow(clippy::too_many_arguments)]
 fn step_megno_variational(
     pos_prev: &[Vec3],
@@ -1302,32 +1393,23 @@ fn step_megno_variational(
     let dt_sub = dt / (n_sub as f64);
     let half_dt = 0.5 * dt_sub;
 
+    // FSAL: evaluate variational acceleration at u0 = 0 (pos_prev) once if not already cached
+    if !state.dacc_valid {
+        compute_variational_accelerations(pos_prev, masses, eps2, &state.dr, &mut state.dacc);
+        state.dacc_valid = true;
+    }
+
     for sub in 0..n_sub {
-        let u0 = (sub as f64) / (n_sub as f64);
         let u1 = ((sub + 1) as f64) / (n_sub as f64);
 
-        // Kick 1 at substep start position
-        if n_sub == 1 {
-            compute_variational_accelerations(pos_prev, masses, eps2, &state.dr, &mut state.dacc);
-        } else {
-            for i in 0..n {
-                state.interp_pos[i] = pos_prev[i].scale(1.0 - u0).add(pos_next[i].scale(u0));
-            }
-            compute_variational_accelerations(
-                &state.interp_pos,
-                masses,
-                eps2,
-                &state.dr,
-                &mut state.dacc,
-            );
-        }
+        // Kick 1 using FSAL state.dacc (evaluated at u0) + Drift
         for i in 0..n {
             state.dv[i] = state.dv[i].add(state.dacc[i].scale(half_dt));
             state.dr[i] = state.dr[i].add(state.dv[i].scale(dt_sub));
         }
 
-        // Kick 2 at substep end position
-        if n_sub == 1 {
+        // Kick 2 at substep end position u1 (reused as Kick 1 for substep sub + 1)
+        if sub + 1 == n_sub {
             compute_variational_accelerations(pos_next, masses, eps2, &state.dr, &mut state.dacc);
         } else {
             for i in 0..n {
@@ -1365,78 +1447,57 @@ fn step_megno_variational(
             };
             state.y_mean_int += y_now * dt_sub;
 
-            // Periodic renormalization to avoid overflow in strongly chaotic orbits
+            // Periodic renormalization to avoid overflow in strongly chaotic orbits;
+            // variational acceleration is linear in dr, so scaling dacc preserves FSAL.
             let norm = delta2.sqrt();
             if norm > 1.0e3 || norm < 1.0e-3 {
                 let inv = 1.0 / norm;
                 for i in 0..n {
                     state.dr[i] = state.dr[i].scale(inv);
                     state.dv[i] = state.dv[i].scale(inv);
+                    state.dacc[i] = state.dacc[i].scale(inv);
                 }
             }
         }
     }
 }
 
-/// Advance the variational tangent vector `(dr, dv)` consistently with the WHFast
-/// Jacobi Kepler-drift + kick map using a unit-normalized shadow trajectory, and
-/// update the Cincotta-Simo MEGNO integrals with `t_k = t_start + dt`.
+/// Update Cincotta-Simo MEGNO integrals from a fused WHFast shadow trajectory
+/// directly in Jacobi coordinates at a consistent unsynchronized post-kick phase
+/// on every step (independent of snapshot output cadence).
 #[allow(clippy::too_many_arguments)]
-fn step_megno_whfast(
-    pos_prev: &[Vec3],
-    vel_prev: &[Vec3],
-    pos_next: &[Vec3],
-    vel_next: &[Vec3],
+fn step_megno_whfast_fused(
+    main_scratch: &WhfastScratch,
+    shadow_scratch: &mut WhfastScratch,
     masses: &[f64],
     eps2: f64,
     dt: f64,
     t_start: f64,
-    scratch: &mut WhfastScratch,
     state: &mut MegnoState,
 ) {
-    let n = pos_prev.len();
-    let mut norm2_before = 0.0;
-    for i in 0..n {
-        norm2_before += state.dr[i].norm2() + state.dv[i].norm2();
-    }
-    if !(norm2_before > 1.0e-30 && norm2_before.is_finite()) {
-        return;
-    }
-    let inv_norm = 1.0 / norm2_before.sqrt();
-    // Keep shadow perturbation strictly in the optimal linear finite-difference regime
     const EPS_SHADOW: f64 = 1.0e-7;
-    for i in 0..n {
-        let dr_u = state.dr[i].scale(inv_norm);
-        let dv_u = state.dv[i].scale(inv_norm);
-        state.shadow_pos[i] = pos_prev[i].add(dr_u.scale(EPS_SHADOW));
-        state.shadow_vel[i] = vel_prev[i].add(dv_u.scale(EPS_SHADOW));
-    }
-
-    step_whfast(
+    step_whfast_fused(
         &mut state.shadow_pos,
         &mut state.shadow_vel,
         masses,
         eps2,
         dt,
-        scratch,
+        shadow_scratch,
+        false,
     );
 
-    let inv_eps = 1.0 / EPS_SHADOW;
+    let n = main_scratch.jac_r.len();
     let mut norm2_after = 0.0;
     for i in 0..n {
-        let dr_new = state.shadow_pos[i].sub(pos_next[i]).scale(inv_eps);
-        let dv_new = state.shadow_vel[i].sub(vel_next[i]).scale(inv_eps);
-        if dr_new.is_finite() && dv_new.is_finite() {
-            state.dr[i] = dr_new;
-            state.dv[i] = dv_new;
-            norm2_after += dr_new.norm2() + dv_new.norm2();
+        let dr = shadow_scratch.jac_r[i].sub(main_scratch.jac_r[i]);
+        let dv = shadow_scratch.jac_v[i].sub(main_scratch.jac_v[i]);
+        if dr.is_finite() && dv.is_finite() {
+            norm2_after += dr.norm2() + dv.norm2();
         }
     }
 
-    if norm2_after > 1.0e-30 && norm2_after.is_finite() {
-        let norm_after = norm2_after.sqrt();
-        // Since we normalized to unit norm before stepping, ln(||delta_k|| / ||delta_{k-1}||) = ln(norm_after)
-        let d_ln = norm_after.ln().clamp(-10.0, 10.0);
+    if norm2_after > 1.0e-30 && norm2_after.is_finite() && state.shadow_prev_norm2 > 1.0e-30 {
+        let d_ln = (0.5 * (norm2_after / state.shadow_prev_norm2).ln()).clamp(-10.0, 10.0);
         let t_mid = t_start + 0.5 * dt;
         let t_end = t_start + dt;
         state.y_int += d_ln * t_mid;
@@ -1447,11 +1508,18 @@ fn step_megno_whfast(
         };
         state.y_mean_int += y_now * dt;
 
-        // Re-normalize tangent vector to unit norm for the next step
-        let inv_after = 1.0 / norm_after;
-        for i in 0..n {
-            state.dr[i] = state.dr[i].scale(inv_after);
-            state.dv[i] = state.dv[i].scale(inv_after);
+        // Rescale shadow perturbation in Jacobi coordinates when it drifts outside [1e-9, 1e-5]
+        if !(1.0e-18..=1.0e-10).contains(&norm2_after) {
+            let scale = EPS_SHADOW / norm2_after.sqrt();
+            for i in 0..n {
+                let dr = shadow_scratch.jac_r[i].sub(main_scratch.jac_r[i]);
+                let dv = shadow_scratch.jac_v[i].sub(main_scratch.jac_v[i]);
+                shadow_scratch.jac_r[i] = main_scratch.jac_r[i].add(dr.scale(scale));
+                shadow_scratch.jac_v[i] = main_scratch.jac_v[i].add(dv.scale(scale));
+            }
+            state.shadow_prev_norm2 = EPS_SHADOW * EPS_SHADOW;
+        } else {
+            state.shadow_prev_norm2 = norm2_after;
         }
     }
 }
@@ -1549,12 +1617,8 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
     let mut vel: Vec<Vec3> = init_bodies.iter().map(|b| b.vel).collect();
 
     // Scratch buffers
-    let mut whfast_scratch = WhfastScratch {
-        jac_r: vec![Vec3::default(); n_bodies],
-        jac_v: vec![Vec3::default(); n_bodies],
-        eta: vec![0.0_f64; n_bodies],
-        acc: vec![Vec3::default(); n_bodies],
-    };
+    let mut whfast_scratch = WhfastScratch::new(n_bodies);
+    let mut shadow_scratch = WhfastScratch::new(n_bodies);
     compute_accelerations(&pos, &masses, eps2, &mut whfast_scratch.acc);
 
     // Variational tangent state for MEGNO (deterministic unit-norm initial perturbation)
@@ -1562,14 +1626,15 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
         dr: vec![Vec3::default(); n_bodies],
         dv: vec![Vec3::default(); n_bodies],
         dacc: vec![Vec3::default(); n_bodies],
+        dacc_valid: false,
         shadow_pos: vec![Vec3::default(); n_bodies],
         shadow_vel: vec![Vec3::default(); n_bodies],
+        shadow_prev_norm2: 0.0,
         interp_pos: vec![Vec3::default(); n_bodies],
         y_int: 0.0,
         y_mean_int: 0.0,
     };
     let mut pos_prev = pos.clone();
-    let mut vel_prev = vel.clone();
     if req.enable_megno && n_bodies >= 2 {
         // Seed deterministic orthogonal perturbation across non-primary bodies
         let mut norm2 = 0.0;
@@ -1583,6 +1648,38 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
         for i in 1..n_bodies {
             megno_state.dr[i] = megno_state.dr[i].scale(inv);
             megno_state.dv[i] = megno_state.dv[i].scale(inv);
+        }
+        if matches!(req.integrator, ReboundIntegrator::Whfast) {
+            const EPS_SHADOW: f64 = 1.0e-7;
+            for i in 0..n_bodies {
+                megno_state.shadow_pos[i] = pos[i].add(megno_state.dr[i].scale(EPS_SHADOW));
+                megno_state.shadow_vel[i] = vel[i].add(megno_state.dv[i].scale(EPS_SHADOW));
+            }
+            cartesian_to_jacobi(
+                &pos,
+                &vel,
+                &masses,
+                &mut whfast_scratch.jac_r,
+                &mut whfast_scratch.jac_v,
+                &mut whfast_scratch.eta,
+            );
+            whfast_scratch.in_jacobi = true;
+            cartesian_to_jacobi(
+                &megno_state.shadow_pos,
+                &megno_state.shadow_vel,
+                &masses,
+                &mut shadow_scratch.jac_r,
+                &mut shadow_scratch.jac_v,
+                &mut shadow_scratch.eta,
+            );
+            shadow_scratch.in_jacobi = true;
+            let mut jac_norm2 = 0.0;
+            for i in 0..n_bodies {
+                let dr = shadow_scratch.jac_r[i].sub(whfast_scratch.jac_r[i]);
+                let dv = shadow_scratch.jac_v[i].sub(whfast_scratch.jac_v[i]);
+                jac_norm2 += dr.norm2() + dv.norm2();
+            }
+            megno_state.shadow_prev_norm2 = jac_norm2;
         }
     }
 
@@ -1710,20 +1807,24 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
 
     for step in 1..=total_steps {
         let t_start = ((step - 1) as f64) * dt_code;
-        if req.enable_megno {
+        let target_step = ((next_sample_idx as f64) * sample_stride).round() as usize;
+        let is_snapshot =
+            next_sample_idx < n_samples && (step >= target_step || step == total_steps);
+
+        if req.enable_megno && matches!(req.integrator, ReboundIntegrator::VelocityVerlet) {
             pos_prev.copy_from_slice(&pos);
-            vel_prev.copy_from_slice(&vel);
         }
 
         match req.integrator {
             ReboundIntegrator::Whfast => {
-                step_whfast(
+                step_whfast_fused(
                     &mut pos,
                     &mut vel,
                     &masses,
                     eps2,
                     dt_code,
                     &mut whfast_scratch,
+                    false,
                 );
             }
             ReboundIntegrator::VelocityVerlet => {
@@ -1741,16 +1842,13 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
         if req.enable_megno && n_bodies >= 2 {
             match req.integrator {
                 ReboundIntegrator::Whfast => {
-                    step_megno_whfast(
-                        &pos_prev,
-                        &vel_prev,
-                        &pos,
-                        &vel,
+                    step_megno_whfast_fused(
+                        &whfast_scratch,
+                        &mut shadow_scratch,
                         &masses,
                         eps2,
                         dt_code,
                         t_start,
-                        &mut whfast_scratch,
                         &mut megno_state,
                     );
                 }
@@ -1768,8 +1866,14 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
             }
         }
 
-        let target_step = ((next_sample_idx as f64) * sample_stride).round() as usize;
-        if next_sample_idx < n_samples && (step >= target_step || step == total_steps) {
+        if is_snapshot {
+            if matches!(req.integrator, ReboundIntegrator::Whfast) {
+                whfast_sync(&mut pos, &mut vel, &masses, dt_code, &mut whfast_scratch);
+                if req.enable_megno && n_bodies >= 2 && shadow_scratch.half_drifted {
+                    whfast_drift(&mut shadow_scratch, 0.5 * dt_code);
+                    shadow_scratch.half_drifted = false;
+                }
+            }
             record_snapshot(
                 (step as f64) * dt_code,
                 &pos,
@@ -1779,6 +1883,10 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
             );
             next_sample_idx += 1;
         }
+    }
+
+    if matches!(req.integrator, ReboundIntegrator::Whfast) {
+        whfast_sync(&mut pos, &mut vel, &masses, dt_code, &mut whfast_scratch);
     }
 
     let energy_final = total_energy(&pos, &vel, &masses, eps2);
@@ -2104,13 +2212,32 @@ mod tests {
 
     #[test]
     fn test_shared_probe_deadline_bounds_total_wall_time() {
+        // Exercise the real timeout & process-kill path with sleeping subprocesses
+        // across two candidates sharing a single 120 ms deadline.
+        #[cfg(unix)]
+        let (candidates, args): ([&str; 2], [&str; 1]) = (["sleep", "sleep"], ["10"]);
+        #[cfg(not(unix))]
+        let (candidates, args): ([&str; 2], [&str; 3]) = (
+            ["python3", "python3"],
+            ["-I", "-c", "import time; time.sleep(10)"],
+        );
+
         let t0 = Instant::now();
-        let status = probe_candidates_with_deadline(
-            &["__nonexistent_python_a__", "__nonexistent_python_b__"],
+        let status = probe_candidates_with_args_and_deadline(
+            &candidates,
+            &args,
             Duration::from_millis(120),
         );
+        let elapsed = t0.elapsed();
         assert!(!status.available);
-        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "expected sleeping probe to actually hit the shared deadline, elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shared probe deadline must bound total wall time across candidates, elapsed={elapsed:?}"
+        );
     }
 
     #[test]
@@ -2132,6 +2259,240 @@ mod tests {
             resp.run_rebound_py.contains(&expected_line),
             "Expected run_rebound.py to contain `{expected_line}`, got:\n{}",
             resp.run_rebound_py
+        );
+    }
+
+    #[test]
+    fn test_whfast_fused_parity_with_unfused() {
+        let req = ReboundToolkitRequest {
+            preset: ReboundPresetId::ExoplanetResonant,
+            integrator: ReboundIntegrator::Whfast,
+            ..Default::default()
+        };
+        let bodies = build_preset_bodies(&req);
+        let n = bodies.len();
+        let masses: Vec<f64> = bodies.iter().map(|b| b.mass).collect();
+        let mut pos_unfused: Vec<Vec3> = bodies.iter().map(|b| b.pos).collect();
+        let mut vel_unfused: Vec<Vec3> = bodies.iter().map(|b| b.vel).collect();
+        let mut pos_fused = pos_unfused.clone();
+        let mut vel_fused = vel_unfused.clone();
+
+        let mut scratch_unfused = WhfastScratch::new(n);
+        let mut scratch_fused = WhfastScratch::new(n);
+        let dt = 0.02;
+        let eps2 = 0.0;
+        let total_steps = 200usize;
+
+        for step in 1..=total_steps {
+            step_whfast(
+                &mut pos_unfused,
+                &mut vel_unfused,
+                &masses,
+                eps2,
+                dt,
+                &mut scratch_unfused,
+            );
+            let sync = step % 25 == 0 || step == total_steps;
+            step_whfast_fused(
+                &mut pos_fused,
+                &mut vel_fused,
+                &masses,
+                eps2,
+                dt,
+                &mut scratch_fused,
+                sync,
+            );
+            if sync {
+                for i in 0..n {
+                    let dp = pos_fused[i].sub(pos_unfused[i]).norm();
+                    let p_scale = pos_unfused[i].norm().max(1.0);
+                    let dv = vel_fused[i].sub(vel_unfused[i]).norm();
+                    let v_scale = vel_unfused[i].norm().max(1.0);
+                    assert!(
+                        dp / p_scale <= 1e-12 && dv / v_scale <= 1e-12,
+                        "WHFast fused mismatch at step {step}, body {i}: dp/p={:.3e}, dv/v={:.3e}",
+                        dp / p_scale,
+                        dv / v_scale
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_megno_variational_fsal_parity() {
+        // Reference non-FSAL step_megno_variational (evaluates Kick 1 and Kick 2 every substep)
+        fn ref_step_megno_variational(
+            pos_prev: &[Vec3],
+            pos_next: &[Vec3],
+            masses: &[f64],
+            eps2: f64,
+            dt: f64,
+            t_start: f64,
+            state: &mut MegnoState,
+        ) {
+            let n = pos_prev.len();
+            let mut omega_max = 0.0_f64;
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    let r2 = (pos_prev[j].sub(pos_prev[i]).norm2() + eps2)
+                        .min(pos_next[j].sub(pos_next[i]).norm2() + eps2);
+                    let r3 = r2 * r2.sqrt();
+                    if r3 > 1.0e-18 {
+                        omega_max = omega_max.max(((masses[i] + masses[j]) / r3).sqrt());
+                    }
+                }
+            }
+            let n_sub = ((omega_max * dt) / 0.3).ceil().clamp(1.0, 64.0) as usize;
+            let dt_sub = dt / (n_sub as f64);
+            let half_dt = 0.5 * dt_sub;
+
+            for sub in 0..n_sub {
+                let u0 = (sub as f64) / (n_sub as f64);
+                let u1 = ((sub + 1) as f64) / (n_sub as f64);
+                if n_sub == 1 {
+                    compute_variational_accelerations(pos_prev, masses, eps2, &state.dr, &mut state.dacc);
+                } else {
+                    for i in 0..n {
+                        state.interp_pos[i] = pos_prev[i].scale(1.0 - u0).add(pos_next[i].scale(u0));
+                    }
+                    compute_variational_accelerations(&state.interp_pos, masses, eps2, &state.dr, &mut state.dacc);
+                }
+                for i in 0..n {
+                    state.dv[i] = state.dv[i].add(state.dacc[i].scale(half_dt));
+                    state.dr[i] = state.dr[i].add(state.dv[i].scale(dt_sub));
+                }
+                if n_sub == 1 {
+                    compute_variational_accelerations(pos_next, masses, eps2, &state.dr, &mut state.dacc);
+                } else {
+                    for i in 0..n {
+                        state.interp_pos[i] = pos_prev[i].scale(1.0 - u1).add(pos_next[i].scale(u1));
+                    }
+                    compute_variational_accelerations(&state.interp_pos, masses, eps2, &state.dr, &mut state.dacc);
+                }
+                for i in 0..n {
+                    state.dv[i] = state.dv[i].add(state.dacc[i].scale(half_dt));
+                }
+                let mut delta2 = 0.0;
+                let mut ddp = 0.0;
+                for i in 0..n {
+                    delta2 += state.dr[i].norm2() + state.dv[i].norm2();
+                    ddp += state.dr[i].dot(state.dv[i]) + state.dv[i].dot(state.dacc[i]);
+                }
+                if delta2 > 1.0e-30 && delta2.is_finite() {
+                    let t_sub_mid = t_start + ((sub as f64) + 0.5) * dt_sub;
+                    let t_sub_end = t_start + ((sub as f64) + 1.0) * dt_sub;
+                    let rate = (ddp / delta2).clamp(-1.0e3, 1.0e3);
+                    state.y_int += rate * t_sub_mid * dt_sub;
+                    let y_now = if t_sub_end > 1.0e-12 { 2.0 * state.y_int / t_sub_end } else { 0.0 };
+                    state.y_mean_int += y_now * dt_sub;
+                    let norm = delta2.sqrt();
+                    if norm > 1.0e3 || norm < 1.0e-3 {
+                        let inv = 1.0 / norm;
+                        for i in 0..n {
+                            state.dr[i] = state.dr[i].scale(inv);
+                            state.dv[i] = state.dv[i].scale(inv);
+                        }
+                    }
+                }
+            }
+        }
+
+        let req = ReboundToolkitRequest {
+            preset: ReboundPresetId::BinarySmbhDisk,
+            integrator: ReboundIntegrator::VelocityVerlet,
+            ..Default::default()
+        };
+        let bodies = build_preset_bodies(&req);
+        let n = bodies.len();
+        let masses: Vec<f64> = bodies.iter().map(|b| b.mass).collect();
+        let mut pos: Vec<Vec3> = bodies.iter().map(|b| b.pos).collect();
+        let mut vel: Vec<Vec3> = bodies.iter().map(|b| b.vel).collect();
+        let mut acc = vec![Vec3::default(); n];
+        let eps2 = 1e-4;
+        compute_accelerations(&pos, &masses, eps2, &mut acc);
+
+        let make_megno = || -> MegnoState {
+            let mut dr = vec![Vec3::default(); n];
+            let mut dv = vec![Vec3::default(); n];
+            // Start near renormalization threshold to exercise both n_sub > 1 and renorm scaling
+            dr[1] = Vec3::new(900.0, 200.0, 50.0);
+            dv[1] = Vec3::new(-100.0, 300.0, 25.0);
+            MegnoState {
+                dr,
+                dv,
+                dacc: vec![Vec3::default(); n],
+                dacc_valid: false,
+                shadow_pos: vec![Vec3::default(); n],
+                shadow_vel: vec![Vec3::default(); n],
+                shadow_prev_norm2: 0.0,
+                interp_pos: vec![Vec3::default(); n],
+                y_int: 0.0,
+                y_mean_int: 0.0,
+            }
+        };
+        let mut st_fsal = make_megno();
+        let mut st_ref = make_megno();
+
+        let dt = 0.05; // large enough to force n_sub > 1
+        for step in 0..40 {
+            let pos_prev = pos.clone();
+            step_velocity_verlet(&mut pos, &mut vel, &masses, eps2, dt, &mut acc);
+            let t_start = (step as f64) * dt;
+            step_megno_variational(&pos_prev, &pos, &masses, eps2, dt, t_start, &mut st_fsal);
+            ref_step_megno_variational(&pos_prev, &pos, &masses, eps2, dt, t_start, &mut st_ref);
+        }
+
+        let y_rel = (st_fsal.y_int - st_ref.y_int).abs() / st_ref.y_int.abs().max(1.0);
+        let ym_rel =
+            (st_fsal.y_mean_int - st_ref.y_mean_int).abs() / st_ref.y_mean_int.abs().max(1.0);
+        assert!(
+            y_rel <= 1e-12 && ym_rel <= 1e-12,
+            "MEGNO variational FSAL mismatch: y_rel={y_rel:.3e}, ym_rel={ym_rel:.3e}"
+        );
+        for i in 0..n {
+            let dr_rel = st_fsal.dr[i].sub(st_ref.dr[i]).norm() / st_ref.dr[i].norm().max(1.0);
+            let dv_rel = st_fsal.dv[i].sub(st_ref.dv[i]).norm() / st_ref.dv[i].norm().max(1.0);
+            assert!(
+                dr_rel <= 1e-12 && dv_rel <= 1e-12,
+                "MEGNO variational FSAL tangent mismatch at body {i}: dr_rel={dr_rel:.3e}, dv_rel={dv_rel:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_whfast_megno_invariant_to_sample_cadence() {
+        let req_coarse = ReboundToolkitRequest {
+            preset: ReboundPresetId::ExoplanetResonant,
+            integrator: ReboundIntegrator::Whfast,
+            t_end: 25.0,
+            dt: 0.02,
+            n_samples: 32,
+            enable_megno: true,
+            ..Default::default()
+        };
+        let req_fine = ReboundToolkitRequest {
+            n_samples: 200,
+            ..req_coarse.clone()
+        };
+        let r_coarse = run_rebound_toolkit(&req_coarse);
+        let r_fine = run_rebound_toolkit(&req_fine);
+        let y_rel = (r_coarse.diagnostics.megno_final - r_fine.diagnostics.megno_final).abs()
+            / r_fine.diagnostics.megno_final.abs().max(1.0);
+        let ym_rel =
+            (r_coarse.diagnostics.megno_mean_final - r_fine.diagnostics.megno_mean_final).abs()
+                / r_fine.diagnostics.megno_mean_final.abs().max(1.0);
+        // Modulo ~1e-13 Kepler Newton tolerance / EPS_SHADOW (1e-7) = ~1e-6 drift-splitting rounding,
+        // WHFast MEGNO must be invariant to output snapshot cadence (n_samples).
+        assert!(
+            y_rel <= 1e-5 && ym_rel <= 1e-5,
+            "WHFast MEGNO must be invariant to n_samples: coarse=({}, {}) vs fine=({}, {}) (rel={:.3e}, {:.3e})",
+            r_coarse.diagnostics.megno_final,
+            r_coarse.diagnostics.megno_mean_final,
+            r_fine.diagnostics.megno_final,
+            r_fine.diagnostics.megno_mean_final,
+            y_rel,
+            ym_rel
         );
     }
 

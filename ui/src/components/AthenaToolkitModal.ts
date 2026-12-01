@@ -1,5 +1,6 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -728,8 +729,8 @@ export class AthenaToolkitModal {
             : kind === 'pluto'
               ? this.result.pluto_ini
               : this.result.bibtex;
-        void navigator.clipboard?.writeText(text).then(() => {
-          this.opts.onNotify?.('Copied to clipboard', kind);
+        void copyTextToClipboard(text).then((ok) => {
+          this.opts.onNotify?.(ok ? 'Copied to clipboard' : 'Copy unavailable', kind);
         });
         return;
       }

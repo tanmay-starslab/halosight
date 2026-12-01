@@ -430,7 +430,7 @@ mod tests {
     fn test_router() -> axum::Router {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-w49b-perf-test"),
+            crate::test_temp::unique_test_dir("cgs-w49b-perf-test"),
         );
         build_router(state)
     }

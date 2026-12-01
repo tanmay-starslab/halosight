@@ -13,6 +13,7 @@
 //! 3. Canonical configuration & script exporters (`zphot.param`, `default.sex`, `run_sep.py`)
 //!    and BibTeX citations.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BinaryHeap, VecDeque};
 use std::process::{Command, Output, Stdio};
@@ -628,6 +629,26 @@ pub fn evaluate_rest_template_fnu(idx: usize, lam_um: f64) -> f64 {
     }
 }
 
+/// Evaluate redshifted & bandpass-averaged template flux density for all `NUM_EAZY_TEMPLATES`
+/// templates simultaneously in band `lam_obs_um` at redshift `z`, computing `igm_transmission`
+/// once per bandpass sub-sample instead of 5x redundantly.
+fn evaluate_observed_all_templates_fnu(lam_obs_um: f64, z: f64) -> [f64; NUM_EAZY_TEMPLATES] {
+    const OFFSETS: [f64; 5] = [-0.07, -0.035, 0.0, 0.035, 0.07];
+    const WEIGHTS: [f64; 5] = [0.12, 0.24, 0.28, 0.24, 0.12];
+    let one_plus_z = 1.0 + z.max(0.0);
+    let mut sums = [0.0_f64; NUM_EAZY_TEMPLATES];
+    for (&off, &w) in OFFSETS.iter().zip(WEIGHTS.iter()) {
+        let lam_s = lam_obs_um * (1.0 + off);
+        let lam_rest = lam_s / one_plus_z;
+        let t_igm = igm_transmission(lam_rest, z);
+        for (k, slot) in sums.iter_mut().enumerate() {
+            let f_rest = evaluate_rest_template_fnu(k, lam_rest);
+            *slot += w * f_rest * t_igm;
+        }
+    }
+    sums
+}
+
 /// Evaluate redshifted & bandpass-averaged template flux density in band `lam_obs_um` at redshift `z`.
 /// Uses 5-point Gauss-like sub-sampling across a +/-8% bandpass so spectral breaks & emission lines
 /// are smoothly integrated rather than aliased.
@@ -832,23 +853,32 @@ pub fn run_eazy_photoz(req: &EazyRequest) -> EazyResult {
     // Approximate K-band AB magnitude from flux in uJy: m_AB = 23.9 - 2.5 log10(f_uJy).
     let k_mag_approx = 23.9 - 2.5 * ref_flux.max(1e-4).log10();
 
+    let grid_results: Vec<(f64, f64, [f64; NUM_EAZY_TEMPLATES])> = (0..=n_steps)
+        .into_par_iter()
+        .map_init(
+            || vec![[0.0_f64; NUM_EAZY_TEMPLATES]; bands.len()],
+            |a_cols, s| {
+                let z = z_min + (s as f64) * actual_step;
+                for (i, band) in bands.iter().enumerate() {
+                    let inv_s = inv_sigmas[i];
+                    let f_all = evaluate_observed_all_templates_fnu(band.lambda_um, z);
+                    for k in 0..NUM_EAZY_TEMPLATES {
+                        a_cols[i][k] = f_all[k] * inv_s;
+                    }
+                }
+                let (weights, chi2) = solve_nnls_k5(a_cols, &b_vec);
+                (z, chi2, weights)
+            },
+        )
+        .collect();
+
     let mut zs = Vec::with_capacity(n_steps + 1);
     let mut chi2s = Vec::with_capacity(n_steps + 1);
     let mut all_weights = Vec::with_capacity(n_steps + 1);
-    let mut a_cols = vec![[0.0_f64; NUM_EAZY_TEMPLATES]; bands.len()];
-
     let mut chi2_min = f64::INFINITY;
     let mut best_idx = 0usize;
 
-    for s in 0..=n_steps {
-        let z = z_min + (s as f64) * actual_step;
-        for (i, band) in bands.iter().enumerate() {
-            let inv_s = inv_sigmas[i];
-            for (k, slot) in a_cols[i].iter_mut().enumerate() {
-                *slot = evaluate_observed_template_fnu(k, band.lambda_um, z) * inv_s;
-            }
-        }
-        let (weights, chi2) = solve_nnls_k5(&a_cols, &b_vec);
+    for (s, (z, chi2, weights)) in grid_results.into_iter().enumerate() {
         if chi2 < chi2_min {
             chi2_min = chi2;
             best_idx = s;
@@ -950,10 +980,12 @@ pub fn run_eazy_photoz(req: &EazyRequest) -> EazyResult {
     let odds = (eval_cdf(z_peak + odds_dz) - eval_cdf(z_peak - odds_dz)).clamp(0.0, 1.0);
 
     // Best-fit SED model fluxes at z_peak (re-solve NNLS at refined z_peak).
+    let mut a_cols = vec![[0.0_f64; NUM_EAZY_TEMPLATES]; bands.len()];
     for (i, band) in bands.iter().enumerate() {
         let inv_s = inv_sigmas[i];
-        for (k, slot) in a_cols[i].iter_mut().enumerate() {
-            *slot = evaluate_observed_template_fnu(k, band.lambda_um, z_peak) * inv_s;
+        let f_all = evaluate_observed_all_templates_fnu(band.lambda_um, z_peak);
+        for k in 0..NUM_EAZY_TEMPLATES {
+            a_cols[i][k] = f_all[k] * inv_s;
         }
     }
     let (best_weights, chi2_peak) = solve_nnls_k5(&a_cols, &b_vec);
@@ -1205,55 +1237,79 @@ pub fn synthesize_2d_field(
 }
 
 fn median_of_slice(vals: &mut [f64]) -> f64 {
-    if vals.is_empty() {
+    let n = vals.len();
+    if n == 0 {
         return 0.0;
     }
-    vals.sort_by(|a, b| a.total_cmp(b));
-    let mid = vals.len() / 2;
-    if vals.len() % 2 == 1 {
-        vals[mid]
+    let mid = n / 2;
+    let (_, &mut upper, _) = vals.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    if n % 2 == 1 {
+        upper
     } else {
-        0.5 * (vals[mid - 1] + vals[mid])
+        let lower = vals[..mid]
+            .iter()
+            .copied()
+            .max_by(|a, b| a.total_cmp(b))
+            .unwrap_or(upper);
+        0.5 * (lower + upper)
     }
 }
 
-/// Iterative 3-sigma clipped background & RMS estimator (SExtractor / SEP mesh cell).
-fn sigma_clipped_back_rms(pixels: &[f64]) -> (f64, f64) {
+/// Reusable scratch buffers for zero-allocation sigma-clipped background estimation across mesh cells.
+struct SigmaClipScratch {
+    active: Vec<f64>,
+    scratch: Vec<f64>,
+    devs: Vec<f64>,
+}
+
+impl SigmaClipScratch {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            active: Vec::with_capacity(cap),
+            scratch: Vec::with_capacity(cap),
+            devs: Vec::with_capacity(cap),
+        }
+    }
+}
+
+/// Iterative 3-sigma clipped background & RMS estimator (SExtractor / SEP mesh cell)
+/// reusing caller-provided scratch buffers.
+fn sigma_clipped_back_rms_with_scratch(pixels: &[f64], buf: &mut SigmaClipScratch) -> (f64, f64) {
     if pixels.is_empty() {
         return (0.0, 1.0);
     }
-    let mut active: Vec<f64> = pixels.iter().copied().filter(|v| v.is_finite()).collect();
-    if active.is_empty() {
+    buf.active.clear();
+    buf.active.extend(pixels.iter().copied().filter(|v| v.is_finite()));
+    if buf.active.is_empty() {
         return (0.0, 1.0);
     }
 
     let mut med = 0.0;
 
     for _ in 0..4 {
-        let mut scratch = active.clone();
-        med = median_of_slice(&mut scratch);
-        let mut devs: Vec<f64> = active.iter().map(|&v| (v - med).abs()).collect();
-        let mad = median_of_slice(&mut devs);
+        buf.scratch.clear();
+        buf.scratch.extend_from_slice(&buf.active);
+        med = median_of_slice(&mut buf.scratch);
+        buf.devs.clear();
+        buf.devs.extend(buf.active.iter().map(|&v| (v - med).abs()));
+        let mad = median_of_slice(&mut buf.devs);
         let sigma = (1.4826 * mad).max(1e-6);
         let lo = med - 3.0 * sigma;
         let hi = med + 3.0 * sigma;
-        let next: Vec<f64> = active
-            .iter()
-            .copied()
-            .filter(|&v| v >= lo && v <= hi)
-            .collect();
-        if next.len() == active.len() || next.len() < 4 {
+        let keep_count = buf.active.iter().filter(|&&v| v >= lo && v <= hi).count();
+        if keep_count == buf.active.len() || keep_count < 4 {
             break;
         }
-        active = next;
+        buf.active.retain(|&v| v >= lo && v <= hi);
     }
 
-    let mean = active.iter().sum::<f64>() / (active.len() as f64);
-    let var = active
+    let mean = buf.active.iter().sum::<f64>() / (buf.active.len() as f64);
+    let var = buf
+        .active
         .iter()
         .map(|&v| (v - mean).powi(2))
         .sum::<f64>()
-        / (active.len().max(1) as f64);
+        / (buf.active.len().max(1) as f64);
     let std_rms = var.sqrt().max(1e-6);
 
     // SExtractor mode estimator when moderately skewed; fall back to median otherwise.
@@ -1263,6 +1319,13 @@ fn sigma_clipped_back_rms(pixels: &[f64]) -> (f64, f64) {
         med
     };
     (mode, std_rms)
+}
+
+/// Iterative 3-sigma clipped background & RMS estimator (SExtractor / SEP mesh cell).
+#[allow(dead_code)]
+fn sigma_clipped_back_rms(pixels: &[f64]) -> (f64, f64) {
+    let mut buf = SigmaClipScratch::with_capacity(pixels.len());
+    sigma_clipped_back_rms_with_scratch(pixels, &mut buf)
 }
 
 /// 2D median filter of size `k x k` (odd `k`) on a coarse mesh.
@@ -1421,19 +1484,21 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
     let mut raw_back = vec![0.0_f64; mesh_nx * mesh_ny];
     let mut raw_rms = vec![1.0_f64; mesh_nx * mesh_ny];
 
+    let mut cell = Vec::with_capacity(back_size * back_size);
+    let mut clip_scratch = SigmaClipScratch::with_capacity(back_size * back_size);
     for my in 0..mesh_ny {
         let y0 = my * back_size;
         let y1 = (y0 + back_size).min(height);
         for mx in 0..mesh_nx {
             let x0 = mx * back_size;
             let x1 = (x0 + back_size).min(width);
-            let mut cell = Vec::with_capacity((x1 - x0) * (y1 - y0));
+            cell.clear();
             for y in y0..y1 {
                 for x in x0..x1 {
                     cell.push(image[y * width + x]);
                 }
             }
-            let (b, r) = sigma_clipped_back_rms(&cell);
+            let (b, r) = sigma_clipped_back_rms_with_scratch(&cell, &mut clip_scratch);
             raw_back[my * mesh_nx + mx] = b;
             raw_rms[my * mesh_nx + mx] = r;
         }
@@ -1512,6 +1577,8 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
     let mut segmap = vec![0u32; width * height];
     let mut final_objects: Vec<(Vec<usize>, bool)> = Vec::new();
     let mut in_comp = vec![false; width * height];
+    let mut labels = vec![0usize; width * height];
+    let mut heap = BinaryHeap::new();
 
     for comp in &components {
         for &idx in comp {
@@ -1603,8 +1670,7 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
             final_objects.push((comp.clone(), false));
         } else {
             // Watershed flood from seeds in descending order of filtered flux.
-            let mut labels = vec![0usize; width * height];
-            let mut heap = BinaryHeap::new();
+            heap.clear();
             for (s_i, &sidx) in seeds.iter().enumerate() {
                 let lbl = s_i + 1;
                 labels[sidx] = lbl;
@@ -1649,6 +1715,7 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
                 if lbl >= 1 && lbl <= seeds.len() {
                     buckets[lbl - 1].push(idx);
                 }
+                labels[idx] = 0;
             }
             let valid_children: Vec<Vec<usize>> = buckets
                 .into_iter()
@@ -2557,5 +2624,71 @@ mod tests {
             "probe timeout should return promptly, took {:?}",
             elapsed
         );
+    }
+
+    #[test]
+    fn test_all_templates_fnu_matches_single_template_within_1e12() {
+        for &z in &[0.0, 0.45, 2.3, 6.8, 11.2] {
+            for &lam_um in &[0.44, 0.90, 1.50, 2.77, 4.44] {
+                let all = evaluate_observed_all_templates_fnu(lam_um, z);
+                for (k, &val) in all.iter().enumerate() {
+                    let single = evaluate_observed_template_fnu(k, lam_um, z);
+                    let rel = (val - single).abs() / single.abs().max(1e-30);
+                    assert!(
+                        rel <= 1e-12,
+                        "Template {k} parity mismatch at z={z}, lam={lam_um}: rel={rel}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_sigma_clipped_back_rms_scratch_and_select_median_parity() {
+        let mut rng = LcgRng::new(0x5EED_1234_5678_9ABC);
+        let mut cell = Vec::with_capacity(64);
+        for i in 0..64 {
+            let mut v = 10.0 + 2.5 * rng.normal();
+            if i % 13 == 0 {
+                v += 35.0; // bright source outliers
+            }
+            cell.push(v);
+        }
+
+        // Reference implementation using full sort_by and fresh Vec allocations.
+        let mut active: Vec<f64> = cell.iter().copied().filter(|v| v.is_finite()).collect();
+        let mut med_ref = 0.0;
+        let sort_median = |s: &mut [f64]| -> f64 {
+            s.sort_by(|a, b| a.total_cmp(b));
+            let m = s.len() / 2;
+            if s.len() % 2 == 1 { s[m] } else { 0.5 * (s[m - 1] + s[m]) }
+        };
+        for _ in 0..4 {
+            let mut sc = active.clone();
+            med_ref = sort_median(&mut sc);
+            let mut devs: Vec<f64> = active.iter().map(|&v| (v - med_ref).abs()).collect();
+            let mad = sort_median(&mut devs);
+            let sigma = (1.4826 * mad).max(1e-6);
+            let lo = med_ref - 3.0 * sigma;
+            let hi = med_ref + 3.0 * sigma;
+            let next: Vec<f64> = active.iter().copied().filter(|&v| v >= lo && v <= hi).collect();
+            if next.len() == active.len() || next.len() < 4 {
+                break;
+            }
+            active = next;
+        }
+        let mean_ref = active.iter().sum::<f64>() / active.len() as f64;
+        let var_ref = active.iter().map(|&v| (v - mean_ref).powi(2)).sum::<f64>() / active.len() as f64;
+        let rms_ref = var_ref.sqrt().max(1e-6);
+        let mode_ref = if (mean_ref - med_ref).abs() / rms_ref <= 0.3 {
+            2.5 * med_ref - 1.5 * mean_ref
+        } else {
+            med_ref
+        };
+
+        let mut buf = SigmaClipScratch::with_capacity(64);
+        let (mode_fast, rms_fast) = sigma_clipped_back_rms_with_scratch(&cell, &mut buf);
+        assert!((mode_fast - mode_ref).abs() / mode_ref.abs().max(1e-30) <= 1e-12);
+        assert!((rms_fast - rms_ref).abs() / rms_ref.abs().max(1e-30) <= 1e-12);
     }
 }
