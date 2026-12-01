@@ -1928,7 +1928,7 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
     let aic = chi2 + 2.0 * (n_params as f64);
     let bic = chi2 + (n_params as f64) * ((n_data.max(1) as f64).ln());
 
-    let cov_scale = chi2_red.clamp(1.0, 1.0e12);
+    let cov_scale = chi2_red.max(1.0);
     let covariance: Vec<Vec<f64>> = if n_params > 0 {
         let jac = compute_jacobian(
             &comps,
@@ -1954,7 +1954,13 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
         for row in &mut inv {
             for val in row.iter_mut() {
                 let scaled = *val * cov_scale;
-                *val = if scaled.is_finite() { scaled } else { 0.0 };
+                if !scaled.is_finite() {
+                    return Err(
+                        "Voigt fit covariance overflowed to a non-finite value; check flux and flux_err scaling"
+                            .into(),
+                    );
+                }
+                *val = scaled;
             }
         }
         inv
@@ -2025,6 +2031,12 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
     } else {
         0.0
     };
+    if !log10_n_total_err.is_finite() {
+        return Err(
+            "Voigt fit total column uncertainty overflowed to a non-finite value; check flux and flux_err scaling"
+                .into(),
+        );
+    }
 
     // Build fitted components list
     let fitted_components: Vec<FittedVoigtComponent> = (0..n_comp)
@@ -5579,9 +5591,10 @@ mod tests {
         req_large.transitions[0].flux = vec![1.0e10; n];
         let res = fit_voigt_lm(&req_large).expect("bounded large flux should fit cleanly");
         assert!(res.chi2.is_finite());
-        assert!(res.chi2_red.is_finite());
+        assert!(res.chi2_red.is_finite() && res.chi2_red > 1.0e12);
         assert!(res.aic.is_finite());
         assert!(res.bic.is_finite());
+        assert!(res.log10_n_total_err.is_finite());
         assert!(res
             .covariance
             .iter()
