@@ -493,6 +493,7 @@ pub(crate) async fn volume_compare_handler(
     let include_quantized = req.include_quantized;
     let compute_shift_2d = req.compute_shift_2d;
 
+    let encoding_worker = encoding.clone();
     let res = tokio::task::spawn_blocking(move || {
         let req_a = VolumeRequest {
             center_kpc,
@@ -528,11 +529,27 @@ pub(crate) async fn volume_compare_handler(
         } else {
             None
         };
-        Ok::<_, String>((cmp, shift_2d))
+        // Offload multi-MB f32 byte conversion and Base64 encoding to the blocking worker
+        let f32_bytes = if encoding_worker == "f32" {
+            Some(cmp.to_f32_le_bytes())
+        } else {
+            None
+        };
+        let quantized_b64 = if encoding_worker != "u8" && encoding_worker != "f32" && include_quantized
+        {
+            Some((
+                encode_base64(&cmp.quantized_a),
+                encode_base64(&cmp.quantized_b),
+                encode_base64(&cmp.quantized_delta),
+            ))
+        } else {
+            None
+        };
+        Ok::<_, String>((cmp, shift_2d, f32_bytes, quantized_b64))
     })
     .await;
 
-    let (cmp, shift_2d) = match res {
+    let (cmp, shift_2d, f32_bytes, quantized_b64) = match res {
         Ok(Ok(v)) => v,
         Ok(Err(msg)) => {
             return (
@@ -589,9 +606,13 @@ pub(crate) async fn volume_compare_handler(
             HeaderValue::from_static("application/octet-stream"),
         );
         headers.insert("x-cgs-dtype", HeaderValue::from_static("f32"));
-        return (StatusCode::OK, headers, cmp.to_f32_le_bytes()).into_response();
+        return (StatusCode::OK, headers, f32_bytes.unwrap_or_default()).into_response();
     }
 
+    let (quantized_a_b64, quantized_b_b64, quantized_delta_b64) = match quantized_b64 {
+        Some((a, b, d)) => (Some(a), Some(b), Some(d)),
+        None => (None, None, None),
+    };
     let payload = VolumeCompareResponse {
         mode: cmp.mode.as_str().to_string(),
         stretch: cmp.stretch.as_str().to_string(),
@@ -618,21 +639,9 @@ pub(crate) async fn volume_compare_handler(
         empty_both_voxels: cmp.empty_both_voxels,
         elapsed_ms,
         shift_2d,
-        quantized_a_b64: if include_quantized {
-            Some(encode_base64(&cmp.quantized_a))
-        } else {
-            None
-        },
-        quantized_b_b64: if include_quantized {
-            Some(encode_base64(&cmp.quantized_b))
-        } else {
-            None
-        },
-        quantized_delta_b64: if include_quantized {
-            Some(encode_base64(&cmp.quantized_delta))
-        } else {
-            None
-        },
+        quantized_a_b64,
+        quantized_b_b64,
+        quantized_delta_b64,
     };
     (StatusCode::OK, headers, Json(payload)).into_response()
 }
@@ -750,6 +759,7 @@ async fn execute_multilevel_volume_request(
         .unwrap_or(StretchMode::Manifest);
     let counters = state.counters.clone();
 
+    let want_binary = encoding != "json";
     let res = tokio::task::spawn_blocking(move || {
         let mv = voxelize_multilevel_with_stretch(
             &loaded.snapshot,
@@ -763,12 +773,17 @@ async fn execute_multilevel_volume_request(
             c.last_voxelize_ms = Some(mv.elapsed_ms);
             c.total_voxelizations += 1;
         }
-        mv
+        let body = if want_binary {
+            Some(mv.to_concatenated_bytes())
+        } else {
+            None
+        };
+        (mv, body)
     })
     .await;
 
-    let mv = match res {
-        Ok(m) => m,
+    let (mv, body_opt) = match res {
+        Ok(v) => v,
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -872,7 +887,7 @@ async fn execute_multilevel_volume_request(
             .map(|v| headers.insert("x-cgs-sb-max", v));
     }
 
-    let body = mv.to_concatenated_bytes();
+    let body = body_opt.unwrap_or_default();
     (StatusCode::OK, headers, body).into_response()
 }
 
