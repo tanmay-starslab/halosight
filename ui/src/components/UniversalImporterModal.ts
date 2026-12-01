@@ -5,6 +5,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type UnitPresetId =
   | 'astro_kpc_msun_kms'
   | 'cgs'
@@ -321,6 +322,8 @@ export interface UniversalImporterModalCallbacks {
 }
 
 export class UniversalImporterModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubStore: (() => void) | null = null;
   readonly el: HTMLElement;
   private openState = false;
   private catalog: ImportFormatsCatalog | null = null;
@@ -357,11 +360,12 @@ export class UniversalImporterModal {
 
   constructor(private callbacks: UniversalImporterModalCallbacks = {}) {
     this.el = document.createElement('div');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.className = 'modal-backdrop uimp-backdrop';
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this._unsubStore = store.subscribe((_state, changed) => {
       if (changed.has('theme') && this.openState && this.report) {
         requestAnimationFrame(() => this.drawHistograms());
       }
@@ -373,6 +377,8 @@ export class UniversalImporterModal {
   }
 
   open(initialDemoId?: string): void {
+    this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openState = true;
     this.el.classList.add('open');
     uisfx.play('popover-open');
@@ -383,6 +389,8 @@ export class UniversalImporterModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.el.setAttribute('aria-hidden', 'true');
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -1194,5 +1202,14 @@ export class UniversalImporterModal {
   private setStatus(msg: string, isError: boolean): void {
     this.statusEl.textContent = msg;
     this.statusEl.classList.toggle('is-error', isError);
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }

@@ -19,6 +19,7 @@ import { iconSvg } from './IconSprite';
 import { TngApiTab, type TngOpenCutoutPayload } from './TngApiTab';
 import type { TngLoadedSalsaEvent } from '../lib/tngSpectraClient';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 interface FsEntry {
   name: string;
   path: string;
@@ -944,6 +945,8 @@ export interface Hdf5ModalOptions {
 }
 
 export class Hdf5Modal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubStore: (() => void) | null = null;
   readonly el: HTMLElement;
   private readonly opts: Hdf5ModalOptions;
   private pathInput!: HTMLInputElement;
@@ -1024,7 +1027,7 @@ export class Hdf5Modal {
       }
     };
 
-    store.subscribe((state, changed) => {
+    this._unsubStore = store.subscribe((state, changed) => {
       if (changed.has('hdf5ModalOpen')) {
         syncOpenState(state.hdf5ModalOpen);
       }
@@ -1036,11 +1039,13 @@ export class Hdf5Modal {
   }
 
   open(tab?: 'local' | 'tng' | 'catalogs'): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.setActiveTab(tab);
     store.patch({ hdf5ModalOpen: true });
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!store.get().hdf5ModalOpen) return;
     if (!opts?.silent) uisfx.play('popover-close');
     store.patch({ hdf5ModalOpen: false });
@@ -2481,5 +2486,14 @@ export class Hdf5Modal {
       this.catFeedbackEl.classList.add('is-error');
       this.catFeedbackEl.textContent = `Clear failed: ${err instanceof Error ? err.message : String(err)}`;
     }
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }

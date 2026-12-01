@@ -454,6 +454,7 @@ export class CambClassToolkitModal {
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private unbindTablist: (() => void) | null = null;
   private boundKeydown: ((e: KeyboardEvent) => void) | null = null;
+  private boundResize: (() => void) | null = null;
 
   constructor(opts: CambClassToolkitModalOptions = {}) {
     this.opts = opts;
@@ -483,11 +484,14 @@ export class CambClassToolkitModal {
       this.syncControlsFromParams();
     }
 
-    this.previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (!this.isOpenState) {
+      this.previouslyFocused =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     this.root.classList.remove('hidden');
     this.root.setAttribute('aria-hidden', 'false');
     this.isOpenState = true;
+    this.attachGlobalListeners();
 
     const initialFocus = this.root.querySelector<HTMLElement>('#camb-preset-select, .camb-close-btn');
     initialFocus?.focus();
@@ -500,24 +504,24 @@ export class CambClassToolkitModal {
     if (!this.isOpenState) return;
     this.isOpenState = false;
     this.cancelPendingWork();
+    this.detachGlobalListeners();
     if (this.root) {
       this.root.classList.add('hidden');
       this.root.setAttribute('aria-hidden', 'true');
     }
-    this.previouslyFocused?.focus();
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
     this.previouslyFocused = null;
     this.opts.onClose?.();
   }
 
   public destroy(): void {
     this.cancelPendingWork();
+    this.detachGlobalListeners();
     if (this.unbindTablist) {
       this.unbindTablist();
       this.unbindTablist = null;
-    }
-    if (this.boundKeydown) {
-      document.removeEventListener('keydown', this.boundKeydown);
-      this.boundKeydown = null;
     }
     this.root?.remove();
     this.root = null;
@@ -525,6 +529,8 @@ export class CambClassToolkitModal {
   }
 
   private cancelPendingWork(): void {
+    this.runRequestGen += 1;
+    this.statusRequestGen += 1;
     if (this.debounceTimer !== null) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -536,6 +542,59 @@ export class CambClassToolkitModal {
     if (this.statusAbortController) {
       this.statusAbortController.abort();
       this.statusAbortController = null;
+    }
+  }
+
+  private attachGlobalListeners(): void {
+    if (!this.boundKeydown) {
+      this.boundKeydown = (e: KeyboardEvent) => {
+        if (!this.isOpenState || !this.root) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          this.close();
+          return;
+        }
+        if (e.key === 'Tab') {
+          const focusable = Array.from(
+            this.root.querySelectorAll<HTMLElement>(
+              'button:not([disabled]), select:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+            ),
+          ).filter((el) => el.offsetParent !== null);
+          if (focusable.length === 0) return;
+          const first = focusable[0];
+          const last = focusable[focusable.length - 1];
+          const active = document.activeElement;
+          const inside = active !== null && this.root.contains(active);
+          if (e.shiftKey && (!inside || active === first)) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && (!inside || active === last)) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+      };
+      document.addEventListener('keydown', this.boundKeydown);
+    }
+    if (!this.boundResize) {
+      this.boundResize = () => {
+        if (this.isOpenState && this.lastResponse) {
+          this.renderCmbCanvas();
+          this.renderPkCanvas();
+        }
+      };
+      window.addEventListener('resize', this.boundResize);
+    }
+  }
+
+  private detachGlobalListeners(): void {
+    if (this.boundKeydown) {
+      document.removeEventListener('keydown', this.boundKeydown);
+      this.boundKeydown = null;
+    }
+    if (this.boundResize) {
+      window.removeEventListener('resize', this.boundResize);
+      this.boundResize = null;
     }
   }
 
@@ -813,33 +872,6 @@ export class CambClassToolkitModal {
       this.opts.onNotify?.('Downloaded export', this.currentExportFilename());
     });
 
-    // Keyboard Escape + Tab focus trap
-    this.boundKeydown = (e: KeyboardEvent) => {
-      if (!this.isOpenState || !this.root) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        this.close();
-        return;
-      }
-      if (e.key === 'Tab') {
-        const focusable = Array.from(
-          this.root.querySelectorAll<HTMLElement>(
-            'button:not([disabled]), select:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
-          ),
-        ).filter((el) => el.offsetParent !== null);
-        if (focusable.length === 0) return;
-        const first = focusable[0];
-        const last = focusable[focusable.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
-          e.preventDefault();
-          last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    document.addEventListener('keydown', this.boundKeydown);
   }
 
   private syncControlsFromParams(): void {
@@ -918,9 +950,9 @@ export class CambClassToolkitModal {
       const res = await fetch(`${API_BASE}/api/toolkits/camb-class/status`, {
         signal: ctrl.signal,
       });
-      if (!res.ok || gen !== this.statusRequestGen) return;
+      if (!this.isOpenState || !res.ok || gen !== this.statusRequestGen) return;
       const data = (await res.json()) as CambClassEngineStatus;
-      if (gen !== this.statusRequestGen) return;
+      if (!this.isOpenState || gen !== this.statusRequestGen) return;
       const pill = this.root?.querySelector<HTMLElement>('#camb-status-pill');
       if (pill) {
         if (data.camb_available && data.classy_available) {
@@ -973,14 +1005,15 @@ export class CambClassToolkitModal {
         body: JSON.stringify(payload),
         signal: ctrl.signal,
       });
-      if (gen !== this.runRequestGen) return;
+      if (!this.isOpenState || gen !== this.runRequestGen) return;
       if (!res.ok) {
         const errObj = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!this.isOpenState || gen !== this.runRequestGen) return;
         this.showError(errObj.error ?? `Solver request failed (HTTP ${res.status})`);
         return;
       }
       const data = (await res.json()) as CambClassResponse;
-      if (gen !== this.runRequestGen) return;
+      if (!this.isOpenState || gen !== this.runRequestGen) return;
       this.lastResponse = data;
       this.showError(null);
       this.updateKpis();
@@ -989,8 +1022,8 @@ export class CambClassToolkitModal {
       this.renderDerivedTable();
       this.renderExportPane();
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') return;
-      if (gen !== this.runRequestGen) return;
+      if ((err as { name?: string } | null)?.name === 'AbortError') return;
+      if (!this.isOpenState || gen !== this.runRequestGen) return;
       this.showError('Unable to reach CAMB / CLASS Boltzmann API endpoint.');
     }
   }

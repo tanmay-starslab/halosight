@@ -3,6 +3,7 @@ import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import {
   evalStretchValue,
   Observatory2DInspector,
@@ -253,6 +254,7 @@ function drawStar(
 }
 
 export class RadioObservatoryModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: RadioObservatoryModalOptions;
 
@@ -647,6 +649,7 @@ export class RadioObservatoryModal {
   }
 
   open(initialSource?: RadioSourceId): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (initialSource) {
       this.source = initialSource;
       const sel = this.el.querySelector<HTMLSelectElement>('[data-slot="ro-source"]');
@@ -663,6 +666,7 @@ export class RadioObservatoryModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -1568,6 +1572,8 @@ export class RadioObservatoryModal {
   }
 
   destroy(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     window.removeEventListener('keydown', this.onWindowKeyDown);
     this.detachCanvas?.();
     this.inspector.destroy();

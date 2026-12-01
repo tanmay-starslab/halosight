@@ -11,6 +11,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export interface DiskIsmModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -378,6 +379,8 @@ function downloadBlob(blob: Blob, filename: string): void {
 }
 
 export class DiskIsmModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private isOpen = false;
   private model: H2ModelId = 'br06';
@@ -415,6 +418,7 @@ export class DiskIsmModal {
   constructor(private opts: DiskIsmModalOptions = {}) {
     ensureDiskIsmStyles();
     this.el = document.createElement('div');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.className = 'modal-backdrop';
     this.el.dataset.modal = 'disk-ism';
     this.renderShell();
@@ -430,6 +434,9 @@ export class DiskIsmModal {
   }
 
   open(): void {
+    this.el.setAttribute('aria-hidden', 'false');
+    if (this.ro && this._roTargetEl) this.ro.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (this.isOpen) return;
     this.isOpen = true;
     uisfx.play('popover-open');
@@ -440,6 +447,9 @@ export class DiskIsmModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.el.setAttribute('aria-hidden', 'true');
+    this.ro?.disconnect();
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.isOpen = false;
     this.cancelPendingRequests();
@@ -449,6 +459,8 @@ export class DiskIsmModal {
   }
 
   dispose(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.isOpen = false;
     this.cancelPendingRequests();
     this.ro?.disconnect();
@@ -595,7 +607,7 @@ export class DiskIsmModal {
       this.ro = new ResizeObserver(() => {
         if (this.isOpen) this.drawAllPanels();
       });
-      this.ro.observe(grid);
+      this._roTargetEl = grid;
     }
   }
 
@@ -1483,5 +1495,16 @@ export class DiskIsmModal {
       downloadBlob(blob, `${slug || 'galaxy'}_disk_ism_${this.model}.png`);
       this.opts.onNotify?.('Exported 4-Panel PNG', `${this.model.toUpperCase()} publication figure`);
     }, 'image/png');
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.ro?.disconnect();
+    this.ro = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.el.remove();
   }
 }

@@ -860,7 +860,10 @@ export class LenstronomyToolkitModal {
     if (requestedPreset) {
       this.params = { ...LENSTRONOMY_PRESETS[requestedPreset] };
     }
-    this.previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (!this.openFlag) {
+      this.previousFocus =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     this.openFlag = true;
     this.el.hidden = false;
     this.el.classList.add('open');

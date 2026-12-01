@@ -720,4 +720,11 @@ export class SpectrumExplainerModal {
       },
     );
   }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this.unsubscribeStore?.();
+    this.unsubscribeStore = null;
+    this.el.remove();
+  }
 }

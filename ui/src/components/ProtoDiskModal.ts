@@ -5,6 +5,7 @@ import { safeExp, safeFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type ProtoDiskTabId = 'continuum' | 'kinematics' | 'snowlines' | 'drift';
 export type ProtoDiskPresetId = 'hl_tau' | 'as_209' | 'hd_163296' | 'tw_hya' | 'elias_24';
 export type AlmaBandId = 'band6' | 'band7';
@@ -367,6 +368,9 @@ const PRESET_LOCAL_DEFAULTS: Record<
 };
 
 export class ProtoDiskModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubStore: (() => void) | null = null;
+  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: ProtoDiskTabId = 'continuum';
@@ -419,7 +423,7 @@ export class ProtoDiskModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this._unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -431,6 +435,8 @@ export class ProtoDiskModal {
   }
 
   open(tab?: ProtoDiskTabId): void {
+    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -445,6 +451,8 @@ export class ProtoDiskModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.resizeObserver?.disconnect();
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.el.classList.remove('open');
@@ -891,7 +899,7 @@ export class ProtoDiskModal {
         if (this.openFlag) this.redrawActiveTab();
       });
       const mainEl = this.el.querySelector('.pdisk-main');
-      if (mainEl) this.resizeObserver.observe(mainEl);
+      if (mainEl) this._roTargetEl = mainEl;
     }
 
     this.syncSliderInputs();
@@ -2475,5 +2483,16 @@ export class ProtoDiskModal {
       const adv = drawMathText(ctx, lbl, lx + 14, 14, { color: th.textSec, size: 9.5, family: UI_SANS });
       lx += adv + 20;
     }
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }

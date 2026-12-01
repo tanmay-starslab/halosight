@@ -4,6 +4,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type GwSmbhTabId = 'strain' | 'hardening' | 'sgwb' | 'recoil';
 export type GwPresetId = 'lisa_golden' | 'nanograv_pta' | 'jwst_seed' | 'tng50_merger' | 'gw150914';
 
@@ -356,6 +357,8 @@ function fmtGyr(gyr: number): string {
 }
 
 export class GwSmbhModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: GwSmbhTabId = 'strain';
@@ -419,6 +422,8 @@ export class GwSmbhModal {
   }
 
   open(tab?: GwSmbhTabId): void {
+    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -434,6 +439,8 @@ export class GwSmbhModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.resizeObserver?.disconnect();
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests(true);
@@ -444,6 +451,8 @@ export class GwSmbhModal {
   }
 
   dispose(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.openFlag = false;
     this.cancelPendingRequests(true);
     this.resizeObserver?.disconnect();
@@ -837,7 +846,7 @@ export class GwSmbhModal {
         });
       });
       const mainEl = this.el.querySelector('.gw-main');
-      if (mainEl) this.resizeObserver.observe(mainEl);
+      if (mainEl) this._roTargetEl = mainEl;
     }
   }
 
@@ -2156,6 +2165,16 @@ export class GwSmbhModal {
     drawMathText(ctx, 'UV/Optical Disk', padL + 10, padT + 15, { size: 9.8, weight: 600, color: th.violet, align: 'left' });
     drawMathText(ctx, 'X-Ray (2-10 keV)', padL + 112, padT + 15, { size: 9.8, weight: 600, color: th.cyan, align: 'left' });
     drawMathText(ctx, 'Radio Afterglow', padL + 220, padT + 15, { size: 9.8, weight: 600, color: th.orange, align: 'left' });
+  }
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.el.remove();
   }
 }
 
