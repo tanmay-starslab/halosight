@@ -15,7 +15,7 @@ function liquify(group, items, isOn) {
   const drop = document.createElement("span");
   drop.className = "ldrop"; drop.setAttribute("aria-hidden", "true");
   group.prepend(drop); group.classList.add("liquid");
-  let cur = null, settleT = 0, raf = 0;   // raf: a placement is queued
+  let cur = null, settleT = 0, raf = 0, ro = null, disposed = false;   // raf: a placement is queued
   const setPos = t => {
     drop.style.setProperty("--dl", t.offsetLeft + "px");
     drop.style.setProperty("--dr", (group.clientWidth - (t.offsetLeft + t.offsetWidth)) + "px");
@@ -27,6 +27,7 @@ function liquify(group, items, isOn) {
     drop.classList.remove("off"); cur = t;
   }
   function place(animate) {
+    if (disposed) return;
     const t = items().find(isOn);
     if (!t) { drop.classList.add("off"); cur = null; return; }
     if (!t.offsetWidth) return;                      // hidden: the ResizeObserver places it once shown
@@ -39,21 +40,34 @@ function liquify(group, items, isOn) {
     setPos(t); cur = t;
   }
   place(false);
-  requestAnimationFrame(() => requestAnimationFrame(() => group.classList.add("ready")));
+  requestAnimationFrame(() => requestAnimationFrame(() => { if (!disposed) group.classList.add("ready"); }));
   if (typeof ResizeObserver === "function") {
-    const ro = new ResizeObserver(() => { const t = items().find(isOn); if (t && t.offsetWidth) jump(t); });
+    ro = new ResizeObserver(() => { if (disposed) return; const t = items().find(isOn); if (t && t.offsetWidth) jump(t); });
     ro.observe(group); items().forEach(b => ro.observe(b));
   }
-  drop.addEventListener("animationend", ev => { if (ev.animationName === "ldrop-ripple") drop.classList.remove("settle"); });
+  const onAnimEnd = ev => { if (ev.animationName === "ldrop-ripple") drop.classList.remove("settle"); };
+  drop.addEventListener("animationend", onAnimEnd);
   // one placement per burst of checked writes (a sync loop over all radios), in a microtask so a busy 3D frame loop cannot delay it
-  const kick = () => { if (!raf) { raf = 1; queueMicrotask(() => { raf = 0; place(true); }); } };
-  return {drop, place, kick};
+  const kick = () => { if (!raf && !disposed) { raf = 1; queueMicrotask(() => { raf = 0; if (!disposed) place(true); }); } };
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    clearTimeout(settleT);
+    ro?.disconnect();
+    ro = null;
+    drop.removeEventListener("animationend", onAnimEnd);
+    drop.remove();
+    group.classList.remove("liquid", "ready");
+  };
+  return {drop, place, kick, dispose};
 }
 
 export function initLiquidTabs(list) {
   const L = liquify(list, () => [...list.querySelectorAll("[role=tab]")], b => b.getAttribute("aria-selected") === "true");
   if (!L) return null;
-  new MutationObserver(() => L.place(true)).observe(list, {subtree: true, attributes: true, attributeFilter: ["aria-selected"]});
+  const mo = new MutationObserver(() => L.place(true));
+  mo.observe(list, {subtree: true, attributes: true, attributeFilter: ["aria-selected"]});
+  L.drop.dispose = () => { mo.disconnect(); L.dispose(); };
   return L.drop;
 }
 
@@ -63,6 +77,8 @@ export function initLiquidTabs(list) {
    checked setter of every radio sharing a name with the row (within its radiogroup, else the document) is wrapped on
    the instance to nudge the drop. Inputs, names, ids and handlers are untouched. */
 const SEGS = new Set();
+let segChangeBound = false;
+const onSegChange = () => SEGS.forEach(k => k());
 const CHECKED = typeof HTMLInputElement === "function" ? Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "checked") : null;
 function watchChecked(i, kick) {
   if (!i.__lqKicks) {
@@ -77,14 +93,38 @@ export function initLiquidSeg(group) {
   const labels = () => [...group.querySelectorAll(":scope>label")];
   const L = liquify(group, labels, l => { const i = l.querySelector("input"); return !!(i && i.checked); });
   if (!L) return null;
-  if (!SEGS.size) document.addEventListener("change", () => SEGS.forEach(k => k()), true);
+  if (!segChangeBound) {
+    document.addEventListener("change", onSegChange, true);
+    segChangeBound = true;
+  }
   SEGS.add(L.kick);
+  const watchedInputs = [];
   if (CHECKED) {
     const scope = group.closest("[role=radiogroup]") || group.getRootNode();
     const names = new Set([...group.querySelectorAll(":scope>label>input[type=radio]")].map(i => i.name).filter(Boolean));
-    for (const i of group.querySelectorAll(":scope>label>input")) watchChecked(i, L.kick);
-    for (const n of names) for (const i of scope.querySelectorAll(`input[type=radio][name="${CSS.escape(n)}"]`)) watchChecked(i, L.kick);
+    const seen = new Set();
+    const watch = i => {
+      if (seen.has(i)) return;
+      seen.add(i);
+      watchChecked(i, L.kick);
+      watchedInputs.push(i);
+    };
+    for (const i of group.querySelectorAll(":scope>label>input")) watch(i);
+    for (const n of names) for (const i of scope.querySelectorAll(`input[type=radio][name="${CSS.escape(n)}"]`)) watch(i);
   }
+  const dispose = () => {
+    SEGS.delete(L.kick);
+    if (!SEGS.size && segChangeBound) {
+      document.removeEventListener("change", onSegChange, true);
+      segChangeBound = false;
+    }
+    for (const i of watchedInputs) {
+      i.__lqKicks?.delete(L.kick);
+    }
+    watchedInputs.length = 0;
+    L.dispose();
+  };
+  L.drop.dispose = dispose;
   return L.drop;
 }
 
