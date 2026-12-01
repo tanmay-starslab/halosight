@@ -331,6 +331,53 @@ describe('UX & Workflow modals XSS, race cancellation, listener cleanup & WCAG f
 
       assert.equal((modal.hdf5Plan as { dataset_name: string }).dataset_name, 'NewerPlan');
 
+      // Slow telemetry poll must not be aborted by auto-refresh timer ticks (skipIfInFlight: true)
+      const slowPoll = deferred<Response>();
+      const nextPoll = deferred<Response>();
+      let telemetryCalls = 0;
+      const telemetrySignals: AbortSignal[] = [];
+      globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+        if (init?.signal) telemetrySignals.push(init.signal);
+        telemetryCalls += 1;
+        return telemetryCalls === 1 ? slowPoll.promise : nextPoll.promise;
+      }) as typeof fetch;
+
+      modal.telemetry = null;
+      modal.updateTelemetryDom = () => {};
+      modal.renderCapabilitiesRow = () => {};
+      modal.updateMemoryDom = () => {};
+      modal.el = {
+        querySelector: () => null,
+        remove: () => {},
+      };
+
+      const poll1 = (modal.fetchTelemetry as (opts?: { skipIfInFlight?: boolean }) => Promise<void>).call(modal);
+      await (modal.fetchTelemetry as (opts?: { skipIfInFlight?: boolean }) => Promise<void>).call(modal, {
+        skipIfInFlight: true,
+      });
+
+      assert.equal(telemetryCalls, 1, 'auto-refresh tick must skip while a slow telemetry poll is in flight');
+      assert.equal(telemetrySignals[0].aborted, false, 'active slow telemetry poll must not be aborted');
+
+      slowPoll.resolve(makeJsonResponse({ rss_source: 'slow-ok' }));
+      await poll1;
+      assert.equal((modal.telemetry as { rss_source: string }).rss_source, 'slow-ok');
+      assert.equal(modal.telemetryAbortCtrl, null, 'telemetryAbortCtrl must clear after poll completes');
+
+      const poll2 = (modal.fetchTelemetry as (opts?: { skipIfInFlight?: boolean }) => Promise<void>).call(modal, {
+        skipIfInFlight: true,
+      });
+      assert.equal(telemetryCalls, 2, 'next auto-refresh tick must proceed after prior poll finishes');
+      nextPoll.resolve(makeJsonResponse({ rss_source: 'next-ok' }));
+      await poll2;
+      assert.equal((modal.telemetry as { rss_source: string }).rss_source, 'next-ok');
+
+      assert.match(
+        src,
+        /fetchTelemetry\(\{\s*skipIfInFlight:\s*true\s*\}\)/,
+        'startAutoRefresh must pass skipIfInFlight: true to fetchTelemetry',
+      );
+
       (modal.destroy as () => void).call(modal);
       assert.equal(unsubCalled, 1, 'destroy() must invoke unsubStore()');
     } finally {

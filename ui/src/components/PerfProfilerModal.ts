@@ -1464,7 +1464,7 @@ export class PerfProfilerModal {
     if (!this.autoRefresh || !this.openFlag) return;
     this.refreshTimer = window.setInterval(() => {
       if (this.openFlag && this.autoRefresh) {
-        void this.fetchTelemetry();
+        void this.fetchTelemetry({ skipIfInFlight: true });
       }
     }, 2000);
   }
@@ -1547,7 +1547,10 @@ export class PerfProfilerModal {
       .join('');
   }
 
-  private async fetchTelemetry(): Promise<void> {
+  private async fetchTelemetry(opts?: { skipIfInFlight?: boolean }): Promise<void> {
+    if (opts?.skipIfInFlight && this.telemetryAbortCtrl) {
+      return;
+    }
     this.telemetryAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.telemetryAbortCtrl = ctrl;
@@ -1573,6 +1576,10 @@ export class PerfProfilerModal {
       if (statusBadge) {
         statusBadge.textContent = 'Offline / Hosted Mode';
         statusBadge.classList.remove('is-ok');
+      }
+    } finally {
+      if (this.telemetryAbortCtrl === ctrl) {
+        this.telemetryAbortCtrl = null;
       }
     }
   }
@@ -1963,6 +1970,10 @@ export class PerfProfilerModal {
       if (!this.openFlag || ctrl.signal.aborted || seq !== this.hdf5PlanSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.options.onNotify?.('Streaming plan error', msg);
+    } finally {
+      if (this.hdf5PlanAbortCtrl === ctrl) {
+        this.hdf5PlanAbortCtrl = null;
+      }
     }
   }
 
