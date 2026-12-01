@@ -3,9 +3,15 @@ import { copyTextToClipboard } from '../lib/kinematics';
 import { detectLocalAiProviders, type DetectedAiProviders } from '../lib/aiAuth';
 import {
   AI_PROVIDER_DEFAULTS,
+  AI_TOOL_ORDER,
+  filterAllowedAiTools,
+  findBlockedAiTools,
   getAiSessionApiKey,
+  isAiToolAllowed,
   settingsStore,
   type AiProviderId,
+  type AiProviderRuntimeConfig,
+  type AiToolId,
   type StudioSettings,
 } from '../state/settingsStore';
 import { resolveFocusTrapTarget } from './LabsHubModal';
@@ -110,6 +116,86 @@ export interface AgentDashboardModalOptions {
   fetchImpl?: typeof fetch;
   onNotify?: (title: string, subtitle?: string) => void;
   onClose?: () => void;
+  getToolAllowlist?: () => Record<AiToolId, boolean>;
+}
+
+export type ToolAllowlistCheckResult =
+  | { allowed: true }
+  | { allowed: false; blockedTools: string[]; reason: string };
+
+/**
+ * Enforce the user's AI tool allowlist before executing an agent task or skill.
+ * Checks both the explicit `tool` parameter and all tools declared by `skill_id`.
+ */
+export function validateAgentTaskExecution(
+  payload: { tool?: string; skill_id?: string },
+  skills: readonly AiSkill[],
+  allowlist: Record<AiToolId, boolean>,
+): ToolAllowlistCheckResult {
+  const requiredTools: string[] = [];
+  if (payload.tool && payload.tool.trim()) {
+    requiredTools.push(payload.tool.trim());
+  }
+  if (payload.skill_id && payload.skill_id.trim()) {
+    const skill = skills.find((s) => s.id === payload.skill_id?.trim());
+    if (skill) {
+      requiredTools.push(...skill.tools);
+    }
+  }
+  const blockedTools = findBlockedAiTools(requiredTools, allowlist);
+  if (blockedTools.length > 0) {
+    return {
+      allowed: false,
+      blockedTools,
+      reason: `Blocked by AI tool allowlist: ${blockedTools.join(', ')} disabled in Settings (AI & Agent Providers).`,
+    };
+  }
+  return { allowed: true };
+}
+
+/**
+ * Enforce the user's AI tool allowlist before enabling or creating an active automation.
+ * Disabling an automation (`enabled === false`) is always permitted.
+ */
+export function validateAgentAutomationExecution(
+  payload: { enabled?: boolean; steps: readonly AutomationStep[] },
+  skills: readonly AiSkill[],
+  allowlist: Record<AiToolId, boolean>,
+): ToolAllowlistCheckResult {
+  if (payload.enabled === false) {
+    return { allowed: true };
+  }
+  const requiredTools: string[] = [];
+  for (const step of payload.steps) {
+    if (step.kind === 'tool' && step.target.trim()) {
+      requiredTools.push(step.target.trim());
+    } else if (step.kind === 'skill' && step.target.trim()) {
+      const skill = skills.find((s) => s.id === step.target.trim());
+      if (skill) {
+        requiredTools.push(...skill.tools);
+      }
+    }
+  }
+  const blockedTools = findBlockedAiTools(requiredTools, allowlist);
+  if (blockedTools.length > 0) {
+    return {
+      allowed: false,
+      blockedTools,
+      reason: `Blocked by AI tool allowlist: automation requires disabled tool(s): ${blockedTools.join(', ')}.`,
+    };
+  }
+  return { allowed: true };
+}
+
+/** Return a copy of the MCP tool manifest restricted to tools enabled in the allowlist. */
+export function filterAgentManifest(
+  manifest: AiToolsManifest,
+  allowlist: Record<AiToolId, boolean>,
+): AiToolsManifest {
+  return {
+    ...manifest,
+    tools: filterAllowedAiTools(manifest.tools, allowlist),
+  };
 }
 
 export const AGENT_DASHBOARD_TABS: ReadonlyArray<{ id: AgentDashboardTab; label: string }> = [
@@ -359,7 +445,9 @@ export class AgentDashboardModal {
   private readonly fetchImpl: typeof fetch;
   private readonly onNotify?: (title: string, subtitle?: string) => void;
   private readonly onClose?: () => void;
+  private readonly getToolAllowlist: () => Record<AiToolId, boolean>;
 
+  private toolAllowlist: Record<AiToolId, boolean>;
   private openState = false;
   private activeTab: AgentDashboardTab = 'tasks';
   private openerEl: HTMLElement | null = null;
@@ -407,6 +495,9 @@ export class AgentDashboardModal {
     this.fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
     this.onNotify = options.onNotify;
     this.onClose = options.onClose;
+    this.getToolAllowlist =
+      options.getToolAllowlist ?? (() => settingsStore.get().aiToolAllowlist);
+    this.toolAllowlist = { ...this.getToolAllowlist() };
 
     this.syncProxyConfigFromSettings(settingsStore.get());
     settingsStore.subscribe((settings, changed) => {
@@ -547,7 +638,21 @@ export class AgentDashboardModal {
     );
   }
 
+  private readonly onAiConfigChanged = (ev: Event): void => {
+    const detail = (ev as CustomEvent<AiProviderRuntimeConfig | undefined>).detail;
+    const nextAllowlist = detail?.toolAllowlist ?? this.getToolAllowlist();
+    this.toolAllowlist = { ...nextAllowlist };
+    if (this.openState) {
+      this.renderNav();
+      this.renderBody();
+    }
+  };
+
   private bindGlobalEvents(): void {
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('cgs:ai-config-changed', this.onAiConfigChanged);
+    }
+
     this.el.addEventListener('keydown', (ev) => {
       if (!this.openState) return;
       if (ev.key === 'Escape') {
@@ -585,6 +690,7 @@ export class AgentDashboardModal {
     if (tab && AGENT_DASHBOARD_TABS.some((t) => t.id === tab)) {
       this.activeTab = tab;
     }
+    this.toolAllowlist = { ...this.getToolAllowlist() };
     this.openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.openState = true;
     this.el.hidden = false;
@@ -682,7 +788,9 @@ export class AgentDashboardModal {
       case 'automations':
         return this.automations.length;
       case 'tools':
-        return this.manifest?.tools.length ?? 0;
+        return this.manifest
+          ? filterAllowedAiTools(this.manifest.tools, this.toolAllowlist).length
+          : 0;
     }
   }
 
@@ -775,6 +883,16 @@ export class AgentDashboardModal {
   }
 
   private renderTasksPane(): void {
+    const allowedTools = AI_TOOL_ORDER.filter((t) => isAiToolAllowed(t, this.toolAllowlist));
+    const hasAllowedTools = allowedTools.length > 0;
+    const toolOptionsHtml = AI_TOOL_ORDER.map((toolId) => {
+      const allowed = isAiToolAllowed(toolId, this.toolAllowlist);
+      const selected = allowed && toolId === allowedTools[0] ? ' selected' : '';
+      const disabled = allowed ? '' : ' disabled';
+      const label = allowed ? toolId : `${toolId} (disabled in Settings)`;
+      return `<option value="${escapeHtml(toolId)}"${selected}${disabled}>${escapeHtml(label)}</option>`;
+    }).join('');
+
     const form = document.createElement('form');
     form.className = 'agent-ws-form-card';
     form.innerHTML = `
@@ -800,17 +918,12 @@ export class AgentDashboardModal {
         </label>
         <label class="agent-ws-field">
           <span>Tool</span>
-          <select name="tool">
-            <option value="raycast">raycast</option>
-            <option value="voigt_fit">voigt_fit</option>
-            <option value="tng_spectra">tng_spectra</option>
-            <option value="field_map">field_map</option>
-            <option value="survey">survey</option>
-            <option value="export">export</option>
+          <select name="tool" ${hasAllowedTools ? '' : 'disabled'}>
+            ${toolOptionsHtml}
           </select>
         </label>
         <div class="agent-ws-form-actions">
-          <button type="submit" class="agent-ws-btn agent-ws-btn-primary">Create Task</button>
+          <button type="submit" class="agent-ws-btn agent-ws-btn-primary" ${hasAllowedTools ? '' : 'disabled'}>Create Task</button>
         </div>
       </div>
     `;
@@ -997,10 +1110,15 @@ export class AgentDashboardModal {
 
     for (const skill of this.skills) {
       const expanded = this.expandedSkillId === skill.id;
+      const blockedTools = findBlockedAiTools(skill.tools, this.toolAllowlist);
+      const isBlocked = blockedTools.length > 0;
       const card = document.createElement('article');
       card.className = 'agent-ws-card';
       const toolsHtml = skill.tools
-        .map((t) => `<code class="agent-ws-code">${escapeHtml(t)}</code>`)
+        .map((t) => {
+          const allowed = isAiToolAllowed(t, this.toolAllowlist);
+          return `<code class="agent-ws-code${allowed ? '' : ' is-blocked'}">${escapeHtml(allowed ? t : `${t} (blocked)`)}</code>`;
+        })
         .join('');
       card.innerHTML = `
         <div class="agent-ws-card-top">
@@ -1011,7 +1129,7 @@ export class AgentDashboardModal {
           </div>
           <div class="agent-ws-card-actions">
             <button type="button" class="agent-ws-btn" data-view-skill="${escapeHtml(skill.id)}">${expanded ? 'Hide' : 'Inspect'}</button>
-            <button type="button" class="agent-ws-btn agent-ws-btn-primary" data-run-skill="${escapeHtml(skill.id)}">Run</button>
+            <button type="button" class="agent-ws-btn agent-ws-btn-primary" data-run-skill="${escapeHtml(skill.id)}" ${isBlocked ? `disabled title="${escapeHtml(`Blocked by AI tool allowlist: ${blockedTools.join(', ')}`)}"` : ''}>${isBlocked ? 'Blocked' : 'Run'}</button>
           </div>
         </div>
         <p class="agent-ws-desc">${escapeHtml(skill.description)}</p>
@@ -1027,7 +1145,9 @@ export class AgentDashboardModal {
           title: `Skill: ${skill.title}`,
           skill_id: skill.id,
           tool: skill.tools[0] ?? 'raycast',
-        }).then(() => this.setTab('tasks'));
+        }).then((ok) => {
+          if (ok) this.setTab('tasks');
+        });
       });
       list.append(card);
     }
@@ -1424,14 +1544,16 @@ export class AgentDashboardModal {
     });
     toolsHeader.querySelector<HTMLButtonElement>('[data-copy-manifest]')?.addEventListener('click', () => {
       if (!this.manifest) return;
-      void copyTextToClipboard(JSON.stringify(this.manifest, null, 2));
-      this.onNotify?.('Copied MCP tool manifest', 'GET /api/ai/tools');
+      const filtered = filterAgentManifest(this.manifest, this.toolAllowlist);
+      void copyTextToClipboard(JSON.stringify(filtered, null, 2));
+      this.onNotify?.('Copied MCP tool manifest', `${filtered.tools.length} allowed tools`);
     });
     this.bodyEl.append(toolsHeader);
 
     const list = document.createElement('div');
     list.className = 'agent-ws-list';
     for (const tool of this.manifest?.tools ?? []) {
+      const allowed = isAiToolAllowed(tool.name, this.toolAllowlist);
       const card = document.createElement('article');
       card.className = 'agent-ws-card';
       card.innerHTML = `
@@ -1441,6 +1563,7 @@ export class AgentDashboardModal {
             <code class="agent-ws-code">${escapeHtml(tool.name)}</code>
             <span class="agent-ws-badge">${escapeHtml(tool.method)} ${escapeHtml(tool.endpoint)}</span>
             <span class="agent-ws-badge">${tool.requires_confirmation ? 'Confirm first' : 'Read-safe'}</span>
+            <span class="agent-ws-badge">${allowed ? 'Allowed' : 'Blocked in Settings'}</span>
           </div>
         </div>
         <p class="agent-ws-desc">${escapeHtml(tool.description)}</p>
@@ -1454,7 +1577,16 @@ export class AgentDashboardModal {
     title: string;
     skill_id?: string;
     tool?: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
+    this.toolAllowlist = { ...this.getToolAllowlist() };
+    const check = validateAgentTaskExecution(payload, this.skills, this.toolAllowlist);
+    if (!check.allowed) {
+      this.errorBanner = check.reason;
+      this.updateStatusBanner();
+      this.onNotify?.('Blocked by AI tool allowlist', check.blockedTools.join(', '));
+      return false;
+    }
+
     try {
       const res = await this.fetchImpl(this.apiUrl('/api/ai/tasks'), {
         method: 'POST',
@@ -1465,12 +1597,14 @@ export class AgentDashboardModal {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
         this.errorBanner = err.error ?? 'Failed to create task';
         this.updateStatusBanner();
-        return;
+        return false;
       }
       await this.refreshAll();
+      return true;
     } catch {
       this.errorBanner = 'Failed to create task';
       this.updateStatusBanner();
+      return false;
     }
   }
 
@@ -1552,7 +1686,16 @@ export class AgentDashboardModal {
     name: string;
     trigger: AiAutomation['trigger'];
     steps: AutomationStep[];
-  }): Promise<void> {
+  }): Promise<boolean> {
+    this.toolAllowlist = { ...this.getToolAllowlist() };
+    const check = validateAgentAutomationExecution(payload, this.skills, this.toolAllowlist);
+    if (!check.allowed) {
+      this.errorBanner = check.reason;
+      this.updateStatusBanner();
+      this.onNotify?.('Blocked by AI tool allowlist', check.blockedTools.join(', '));
+      return false;
+    }
+
     try {
       const res = await this.fetchImpl(this.apiUrl('/api/ai/automations'), {
         method: 'POST',
@@ -1563,12 +1706,14 @@ export class AgentDashboardModal {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
         this.errorBanner = err.error ?? 'Failed to save automation';
         this.updateStatusBanner();
-        return;
+        return false;
       }
       await this.refreshAll();
+      return true;
     } catch {
       this.errorBanner = 'Failed to save automation';
       this.updateStatusBanner();
+      return false;
     }
   }
 

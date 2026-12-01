@@ -8,13 +8,20 @@ import {
 } from '../lib/aiAuth';
 import {
   AI_PROVIDER_DEFAULTS,
-  clearAiSessionApiKey,
-  getAiSessionApiKey,
-  isAiSessionStorageOptIn,
-  setAiSessionApiKey,
-  setAiSessionStorageOptIn,
+  AI_PROVIDER_ORDER,
+  AI_TOOL_CATALOG,
+  clearAiProviderApiKey,
+  getAiKeyStorageMode,
+  getAiProviderApiKey,
+  sanitizeBaseUrl,
+  setAiKeyStorageMode,
+  setAiProviderApiKey,
   settingsStore,
+  type AiFallbackProviderId,
+  type AiKeyStorageMode,
   type AiProviderId,
+  type AiReasoningEffort,
+  type AiToolId,
   type AiToolPolicy,
   type CacheQuotaMb,
   type CameraProjectionMode,
@@ -138,6 +145,88 @@ function formatDuration(sec: number | undefined): string {
   return `${h}h ${m % 60}m`;
 }
 
+interface AiProxyTestPayload {
+  ok?: boolean;
+  status?: string;
+  provider?: string;
+  model?: string;
+  latency_ms?: number;
+  http_status?: number;
+  message?: string;
+  error?: string;
+}
+
+function resolveAiToolsEndpointUrl(): string {
+  try {
+    if (API_BASE && /^https?:\/\//i.test(API_BASE)) {
+      return `${API_BASE.replace(/\/+$/, '')}/api/ai/tools`;
+    }
+    if (typeof window !== 'undefined' && window.location?.origin) {
+      return `${window.location.origin}${API_BASE}/api/ai/tools`;
+    }
+  } catch {
+    // fallback below
+  }
+  return '/api/ai/tools';
+}
+
+function buildMcpBridgeSnippet(toolsUrl: string, settings: StudioSettings): string {
+  const allowedTools = AI_TOOL_CATALOG.filter((t) => settings.aiToolAllowlist[t.id]).map(
+    (t) => t.id,
+  );
+  return JSON.stringify(
+    {
+      mcpServers: {
+        'cosmic-gas-studio': {
+          transport: 'http-tools',
+          manifestUrl: toolsUrl,
+          toolPolicy: settings.aiToolPolicy,
+          allowedTools,
+        },
+      },
+    },
+    null,
+    2,
+  );
+}
+
+function renderProviderProfileCards(): string {
+  return AI_PROVIDER_ORDER.map((id) => {
+    const def = AI_PROVIDER_DEFAULTS[id];
+    return `
+      <button
+        type="button"
+        class="settings-provider-card${id === 'anthropic' ? ' active' : ''}"
+        data-ai-provider-card="${id}"
+        aria-pressed="${id === 'anthropic' ? 'true' : 'false'}"
+      >
+        <div class="settings-provider-card-top">
+          <span class="settings-provider-name">${escapeHtml(def.shortLabel)}</span>
+          <span class="settings-provider-dot" data-ai-provider-dot="${id}" aria-hidden="true"></span>
+        </div>
+        <div class="settings-provider-model mono" data-ai-provider-model="${id}">${escapeHtml(def.modelId)}</div>
+        <div class="settings-provider-meta" data-ai-provider-status="${id}">${def.requiresKey ? 'No key' : 'Local'}</div>
+      </button>
+    `;
+  }).join('');
+}
+
+function renderToolAllowlistChips(): string {
+  return AI_TOOL_CATALOG.map(
+    (tool) => `
+      <label class="settings-tool-chip" data-ai-tool-chip="${tool.id}">
+        <input
+          type="checkbox"
+          data-ai-tool-toggle="${tool.id}"
+          ${tool.defaultEnabled ? 'checked' : ''}
+        />
+        <span class="settings-tool-name mono">${escapeHtml(tool.label)}</span>
+        <span class="settings-tool-scope is-${tool.scope}">${escapeHtml(tool.scope)}</span>
+      </label>
+    `,
+  ).join('');
+}
+
 function renderShortcutTableRows(): string {
   return SHORTCUT_GROUPS.map((group) => {
     const rows = group.items
@@ -166,6 +255,8 @@ export class SettingsModal {
   private searchQuery = '';
   private readonly opts: SettingsModalOptions;
   private diagAbort: AbortController | null = null;
+  private aiTestAbort: AbortController | null = null;
+  private aiKeyVisible = false;
   private detectAbort: AbortController | null = null;
   private lastDetected: DetectedAiProviders | null = null;
   private unsubSettings: (() => void) | null = null;
@@ -213,6 +304,8 @@ export class SettingsModal {
     this.el.classList.remove('open');
     this.diagAbort?.abort();
     this.diagAbort = null;
+    this.abortAiTestProbe();
+    this.resetAiKeyInputState();
     this.detectAbort?.abort();
     this.detectAbort = null;
     if (!opts.silent) {
@@ -946,11 +1039,11 @@ export class SettingsModal {
             </section>
 
             <!-- 5. AI & Agent Providers -->
-            <section id="cgs-settings-panel-ai_providers" class="settings-pane" data-settings-pane="ai_providers" role="tabpanel" aria-labelledby="cgs-settings-tab-ai_providers" hidden>
+            <section id="cgs-settings-panel-ai_providers" class="settings-pane settings-ai-pane" data-settings-pane="ai_providers" role="tabpanel" aria-labelledby="cgs-settings-tab-ai_providers" hidden>
               <div class="settings-pane-head settings-pane-head-row">
                 <div>
                   <h3 class="settings-pane-title">AI &amp; Agent Providers</h3>
-                  <p class="settings-pane-desc">Bring-your-own LLM provider, local provider detection, OpenRouter OAuth PKCE, and tool execution policy.</p>
+                  <p class="settings-pane-desc">Multi-provider BYO-LLM profiles, local detection, OpenRouter OAuth PKCE, credential governance, tool allowlist, and MCP bridge.</p>
                 </div>
                 <button type="button" class="mini-pill-btn" data-action="refresh-diag">
                   ${iconSvg('refresh', 12)}
@@ -958,6 +1051,7 @@ export class SettingsModal {
                 </button>
               </div>
 
+              <!-- 5.0 Zero-Friction Authentication -->
               <div class="settings-group">
                 <div class="settings-row settings-row-stack" data-search-row data-search-keywords="detect local providers env ollama claude codex gemini cli openrouter oauth google pkce sign in">
                   <div class="settings-row-top">
@@ -989,61 +1083,116 @@ export class SettingsModal {
                 </div>
               </div>
 
-              <div class="settings-group">
-                <div class="settings-row" data-search-row data-search-keywords="ai provider anthropic openai gemini openrouter ollama llm byo">
-                  <div class="settings-row-text">
-                    <div class="settings-row-title">BYO-AI Provider</div>
-                    <div class="settings-row-sub">Select upstream LLM provider or local Ollama server.</div>
+              <!-- 5a. Multi-Provider Profile Cards -->
+              <div class="settings-provider-grid" role="group" aria-label="AI provider profiles" data-search-row data-search-keywords="ai provider anthropic openai gemini openrouter ollama local custom llm profile">
+                ${renderProviderProfileCards()}
+              </div>
+
+              <!-- 5b. Active Provider Configuration & Key Storage -->
+              <div class="settings-group settings-ai-profile-card">
+                <div class="settings-ai-card-head" data-search-row data-search-keywords="test connection health check latency provider status">
+                  <div class="settings-ai-card-title-wrap">
+                    <span class="settings-ai-card-title" data-slot="ai-active-provider-title">Anthropic</span>
+                    <span class="settings-status-pill is-off" data-slot="ai-key-badge">No Key</span>
                   </div>
-                  <div class="segmented settings-seg" role="group" aria-label="AI provider">
-                    <button type="button" class="segmented-btn active" data-setting-seg="aiProvider" data-value="anthropic">Anthropic</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="aiProvider" data-value="openai">OpenAI</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="aiProvider" data-value="gemini">Gemini</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="aiProvider" data-value="openrouter">OpenRouter</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="aiProvider" data-value="ollama">Local Ollama</button>
+                  <div class="settings-ai-test-wrap">
+                    <span class="settings-ai-test-result mono" data-slot="ai-test-result" role="status" aria-live="polite"></span>
+                    <button type="button" class="mini-pill-btn settings-ai-test-btn" data-action="test-ai-connection">
+                      ${iconSvg('shield-check', 12)}
+                      <span>Test Connection</span>
+                    </button>
                   </div>
                 </div>
 
-                <div class="settings-row" data-search-row data-search-keywords="ai base url endpoint api host ollama">
-                  <div class="settings-row-text">
-                    <div class="settings-row-title">Base URL</div>
-                    <div class="settings-row-sub">HTTP(S) endpoint for API requests.</div>
+                <div class="settings-ai-form-grid">
+                  <div class="settings-ai-field" data-search-row data-search-keywords="ai model preset picker claude gpt gemini openrouter llama">
+                    <label class="settings-ai-label" for="cgs-ai-model-preset">Model Preset</label>
+                    <select id="cgs-ai-model-preset" class="settings-select settings-ai-select mono" data-slot="ai-model-preset" aria-label="AI model preset"></select>
                   </div>
-                  <input
-                    type="url"
-                    class="settings-text-input settings-text-input-md mono"
-                    data-setting-input="aiBaseUrl"
-                    value="https://api.anthropic.com"
-                    aria-label="AI provider base URL"
-                    autocomplete="off"
-                    spellcheck="false"
-                  />
+
+                  <div class="settings-ai-field" data-search-row data-search-keywords="ai model id custom override claude gpt gemini llama">
+                    <label class="settings-ai-label" for="cgs-ai-model-id">Model ID (Custom Override)</label>
+                    <input
+                      id="cgs-ai-model-id"
+                      type="text"
+                      class="settings-text-input mono"
+                      data-setting-input="aiModelId"
+                      value="claude-sonnet-4-20250514"
+                      aria-label="AI model identifier"
+                      autocomplete="off"
+                      spellcheck="false"
+                    />
+                  </div>
+
+                  <div class="settings-ai-field settings-ai-field-span2" data-search-row data-search-keywords="ai base url endpoint api host ollama openrouter custom">
+                    <div class="settings-ai-label-row">
+                      <label class="settings-ai-label" for="cgs-ai-base-url">Base URL (credential-free HTTP/HTTPS)</label>
+                      <button type="button" class="settings-link-btn" data-action="reset-ai-url">Reset default</button>
+                    </div>
+                    <input
+                      id="cgs-ai-base-url"
+                      type="url"
+                      class="settings-text-input mono"
+                      data-setting-input="aiBaseUrl"
+                      value="https://api.anthropic.com"
+                      aria-label="AI provider base URL"
+                      autocomplete="off"
+                      spellcheck="false"
+                    />
+                    <div class="settings-ai-hint" data-slot="ai-url-hint" hidden></div>
+                  </div>
                 </div>
 
-                <div class="settings-row" data-search-row data-search-keywords="ai model id claude gpt gemini llama">
-                  <div class="settings-row-text">
-                    <div class="settings-row-title">Model ID</div>
-                    <div class="settings-row-sub">Model identifier sent to the selected provider.</div>
+                <div class="settings-ai-tuning-row" data-search-row data-search-keywords="reasoning effort low medium high temperature max output tokens">
+                  <div class="settings-ai-tuning-item">
+                    <span class="settings-ai-label">Reasoning Effort</span>
+                    <div class="segmented settings-seg" role="group" aria-label="Reasoning effort">
+                      <button type="button" class="segmented-btn" data-ai-effort="low">Low</button>
+                      <button type="button" class="segmented-btn active" data-ai-effort="medium">Med</button>
+                      <button type="button" class="segmented-btn" data-ai-effort="high">High</button>
+                    </div>
                   </div>
-                  <input
-                    type="text"
-                    class="settings-text-input settings-text-input-md mono"
-                    data-setting-input="aiModelId"
-                    value="claude-sonnet-4-20250514"
-                    aria-label="AI model identifier"
-                    autocomplete="off"
-                    spellcheck="false"
-                  />
+
+                  <div class="settings-ai-tuning-item">
+                    <label class="settings-ai-label" for="cgs-ai-temp">Temperature</label>
+                    <input
+                      id="cgs-ai-temp"
+                      type="number"
+                      class="settings-text-input settings-text-input-xs mono"
+                      data-slot="ai-temperature"
+                      min="0"
+                      max="2"
+                      step="0.1"
+                      value="0.2"
+                      aria-label="Sampling temperature"
+                    />
+                  </div>
+
+                  <div class="settings-ai-tuning-item">
+                    <label class="settings-ai-label" for="cgs-ai-max-tokens">Max Output Tokens</label>
+                    <input
+                      id="cgs-ai-max-tokens"
+                      type="number"
+                      class="settings-text-input settings-text-input-sm mono"
+                      data-slot="ai-max-tokens"
+                      min="256"
+                      max="32768"
+                      step="256"
+                      value="4096"
+                      aria-label="Max output tokens"
+                    />
+                  </div>
                 </div>
 
-                <div class="settings-row settings-row-stack" data-search-row data-search-keywords="ai api key secret token session">
-                  <div class="settings-row-top">
-                    <div class="settings-row-text">
-                      <div class="settings-row-title">
-                        <span>Provider API Key</span>
-                        <span class="settings-status-pill is-off" data-slot="ai-key-badge">Not Set</span>
-                      </div>
-                      <div class="settings-row-sub">Kept in memory only unless sessionStorage opt-in is enabled. Never exported or logged.</div>
+                <div class="settings-ai-key-box" data-search-row data-search-keywords="ai api key secret token session remember device storage">
+                  <div class="settings-ai-key-head">
+                    <div>
+                      <div class="settings-row-title">Provider API Key</div>
+                      <div class="settings-row-sub">Strictly excluded from JSON exports and server logs.</div>
+                    </div>
+                    <div class="segmented settings-seg" role="group" aria-label="API key storage mode">
+                      <button type="button" class="segmented-btn active" data-ai-key-mode="session">Session Only</button>
+                      <button type="button" class="segmented-btn" data-ai-key-mode="device">Remember on Device</button>
                     </div>
                   </div>
                   <div class="settings-inline-form">
@@ -1051,26 +1200,24 @@ export class SettingsModal {
                       type="password"
                       class="settings-text-input mono"
                       data-slot="ai-key-input"
-                      placeholder="Optional BYO-AI key (never written to localStorage)"
+                      placeholder="Paste provider API key..."
                       aria-label="AI provider API key"
                       autocomplete="off"
                       spellcheck="false"
                     />
-                    <button type="button" class="mini-pill-btn" data-action="save-ai-key">Save Key</button>
-                    <button type="button" class="mini-pill-btn" data-action="clear-ai-key" hidden>Clear Key</button>
-                  </div>
-                  <div class="settings-inline-check">
-                    <label class="settings-checkbox-label">
-                      <input type="checkbox" data-slot="ai-remember-session" />
-                      <span>Opt in to tab sessionStorage (cleared when tab closes)</span>
-                    </label>
+                    <button type="button" class="mini-pill-btn" data-action="toggle-ai-key-vis" aria-pressed="false">Show</button>
+                    <button type="button" class="mini-pill-btn" data-action="save-ai-key">Save</button>
+                    <button type="button" class="mini-pill-btn" data-action="clear-ai-key" hidden>Clear</button>
                   </div>
                 </div>
+              </div>
 
+              <!-- 5c. Agent Runtime & Tool Governance -->
+              <div class="settings-group">
                 <div class="settings-row" data-search-row data-search-keywords="tool execution policy agent ask auto compute">
                   <div class="settings-row-text">
                     <div class="settings-row-title">Tool Execution Policy</div>
-                    <div class="settings-row-sub">Confirmation gate before agents run scientific compute tools.</div>
+                    <div class="settings-row-sub">Confirmation gate before agents invoke scientific compute tools.</div>
                   </div>
                   <div class="segmented settings-seg" role="group" aria-label="Tool execution policy">
                     <button type="button" class="segmented-btn active" data-setting-seg="aiToolPolicy" data-value="ask">Ask Before Compute</button>
@@ -1078,8 +1225,77 @@ export class SettingsModal {
                     <button type="button" class="segmented-btn" data-setting-seg="aiToolPolicy" data-value="full_auto">Full Auto</button>
                   </div>
                 </div>
+
+                <div class="settings-row settings-row-stack" data-search-row data-search-keywords="tool allowlist raycast voigt_fit tng_spectra field_map survey export slurm permissions">
+                  <div class="settings-row-top">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">Per-Tool Allowlist</div>
+                      <div class="settings-row-sub">Enable or restrict individual scientific tools exposed to the agent runtime.</div>
+                    </div>
+                  </div>
+                  <div class="settings-tool-grid" role="group" aria-label="Agent tool allowlist">
+                    ${renderToolAllowlistChips()}
+                  </div>
+                </div>
+
+                <div class="settings-ai-gov-grid" data-search-row data-search-keywords="fallback provider chain max tool steps token budget cap">
+                  <div class="settings-ai-field">
+                    <label class="settings-ai-label" for="cgs-ai-fallback">Fallback Provider</label>
+                    <select id="cgs-ai-fallback" class="settings-select settings-ai-select" data-slot="ai-fallback-provider" aria-label="Fallback AI provider">
+                      <option value="none">None (fail fast)</option>
+                      <option value="anthropic">Anthropic</option>
+                      <option value="openai">OpenAI</option>
+                      <option value="gemini">Google Gemini</option>
+                      <option value="openrouter">OpenRouter</option>
+                      <option value="ollama">Local Ollama / Custom</option>
+                    </select>
+                  </div>
+
+                  <div class="settings-ai-field">
+                    <label class="settings-ai-label" for="cgs-ai-max-steps">Max Tool Steps</label>
+                    <input
+                      id="cgs-ai-max-steps"
+                      type="number"
+                      class="settings-text-input mono"
+                      data-slot="ai-max-steps"
+                      min="1"
+                      max="50"
+                      step="1"
+                      value="12"
+                      aria-label="Maximum tool steps per run"
+                    />
+                  </div>
+
+                  <div class="settings-ai-field">
+                    <label class="settings-ai-label" for="cgs-ai-token-budget">Token Budget Cap</label>
+                    <input
+                      id="cgs-ai-token-budget"
+                      type="number"
+                      class="settings-text-input mono"
+                      data-slot="ai-token-budget"
+                      min="2048"
+                      max="200000"
+                      step="1024"
+                      value="32000"
+                      aria-label="Agent token budget cap"
+                    />
+                  </div>
+                </div>
               </div>
 
+              <!-- 5d. External Agent / MCP Bridge -->
+              <div class="settings-diag-card settings-diag-card-wide settings-mcp-card" data-search-row data-search-keywords="mcp external agent bridge orca claude code codex antigravity api ai tools copy config">
+                <div class="settings-diag-head">
+                  <div class="settings-ai-card-title-wrap">
+                    <span class="settings-diag-title">External Agent / MCP Bridge</span>
+                    <code class="settings-mcp-url mono" data-slot="ai-tools-url">GET /api/ai/tools</code>
+                  </div>
+                  <button type="button" class="mini-pill-btn" data-action="copy-mcp-config">Copy Config</button>
+                </div>
+                <pre class="settings-mcp-pre mono" data-slot="ai-mcp-snippet"></pre>
+              </div>
+
+              <!-- 5e. Built-in Ask Endpoint Status -->
               <div class="settings-diag-card settings-diag-card-wide" data-diag-card="chat">
                 <div class="settings-diag-head">
                   <span class="settings-diag-title">Built-in Ask Endpoint Status</span>
@@ -1290,17 +1506,11 @@ export class SettingsModal {
             break;
           case 'aiProvider': {
             const nextProvider = val as AiProviderId;
-            const cur = settingsStore.get();
-            const prevDefaults = AI_PROVIDER_DEFAULTS[cur.aiProvider];
-            const nextDefaults = AI_PROVIDER_DEFAULTS[nextProvider];
-            const patch: Partial<StudioSettings> = { aiProvider: nextProvider };
-            if (!cur.aiBaseUrl || cur.aiBaseUrl === prevDefaults.baseUrl) {
-              patch.aiBaseUrl = nextDefaults.baseUrl;
-            }
-            if (!cur.aiModelId || cur.aiModelId === prevDefaults.modelId) {
-              patch.aiModelId = nextDefaults.modelId;
-            }
-            settingsStore.update(patch);
+            this.abortAiTestProbe();
+            this.resetAiKeyInputState();
+            this.setAiTestFeedback('', 'idle');
+            this.setAiUrlHint('');
+            settingsStore.update({ aiProvider: nextProvider });
             break;
           }
           case 'aiToolPolicy':
@@ -1308,6 +1518,125 @@ export class SettingsModal {
             break;
         }
       });
+    });
+
+    // Multi-provider profile cards
+    this.el.querySelectorAll<HTMLButtonElement>('[data-ai-provider-card]').forEach((card) => {
+      card.addEventListener('click', () => {
+        const nextProvider = card.dataset.aiProviderCard as AiProviderId;
+        if (!nextProvider) return;
+        uisfx.play('select');
+        this.abortAiTestProbe();
+        this.resetAiKeyInputState();
+        this.setAiTestFeedback('', 'idle');
+        this.setAiUrlHint('');
+        settingsStore.update({ aiProvider: nextProvider });
+      });
+    });
+
+    // Model preset selector -> updates active provider profile modelId
+    const presetSel = this.el.querySelector<HTMLSelectElement>('[data-slot="ai-model-preset"]');
+    presetSel?.addEventListener('change', () => {
+      if (presetSel.value === '__custom__') {
+        const modelInput = this.el.querySelector<HTMLInputElement>('[data-setting-input="aiModelId"]');
+        modelInput?.focus();
+        modelInput?.select();
+        return;
+      }
+      uisfx.play('select');
+      const cur = settingsStore.get();
+      settingsStore.updateAiProviderProfile(cur.aiProvider, { modelId: presetSel.value });
+    });
+
+    // Reset Base URL to provider default
+    this.el.querySelector('[data-action="reset-ai-url"]')?.addEventListener('click', () => {
+      const cur = settingsStore.get();
+      const defUrl = AI_PROVIDER_DEFAULTS[cur.aiProvider].baseUrl;
+      uisfx.play('select');
+      this.setAiUrlHint('');
+      settingsStore.updateAiProviderProfile(cur.aiProvider, { baseUrl: defUrl });
+    });
+
+    // Reasoning effort segmented buttons
+    this.el.querySelectorAll<HTMLButtonElement>('[data-ai-effort]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const effort = btn.dataset.aiEffort as AiReasoningEffort;
+        if (!effort) return;
+        uisfx.play('select');
+        const cur = settingsStore.get();
+        settingsStore.updateAiProviderProfile(cur.aiProvider, { reasoningEffort: effort });
+      });
+    });
+
+    // Temperature & Max Output Tokens
+    const tempInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-temperature"]');
+    tempInput?.addEventListener('change', () => {
+      const cur = settingsStore.get();
+      settingsStore.updateAiProviderProfile(cur.aiProvider, {
+        temperature: Number(tempInput.value),
+      });
+    });
+    const maxTokInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-max-tokens"]');
+    maxTokInput?.addEventListener('change', () => {
+      const cur = settingsStore.get();
+      settingsStore.updateAiProviderProfile(cur.aiProvider, {
+        maxOutputTokens: Number(maxTokInput.value),
+      });
+    });
+
+    // Tool allowlist checkboxes
+    this.el.querySelectorAll<HTMLInputElement>('[data-ai-tool-toggle]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const toolId = cb.dataset.aiToolToggle as AiToolId;
+        if (!toolId) return;
+        uisfx.play(cb.checked ? 'toggle-on' : 'toggle-off');
+        settingsStore.setAiToolAllowed(toolId, cb.checked);
+      });
+    });
+
+    // Fallback provider, max tool steps, token budget
+    const fallbackSel = this.el.querySelector<HTMLSelectElement>('[data-slot="ai-fallback-provider"]');
+    fallbackSel?.addEventListener('change', () => {
+      uisfx.play('select');
+      settingsStore.update({
+        aiFallbackProvider: fallbackSel.value as AiFallbackProviderId,
+      });
+    });
+    const maxStepsInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-max-steps"]');
+    maxStepsInput?.addEventListener('change', () => {
+      settingsStore.update({ aiMaxToolSteps: Number(maxStepsInput.value) });
+    });
+    const tokenBudgetInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-token-budget"]');
+    tokenBudgetInput?.addEventListener('change', () => {
+      settingsStore.update({ aiTokenBudget: Number(tokenBudgetInput.value) });
+    });
+
+    // Test Connection button
+    this.el.querySelector('[data-action="test-ai-connection"]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.testAiProviderConnection();
+    });
+
+    // Copy MCP / External Agent config snippet
+    this.el.querySelector('[data-action="copy-mcp-config"]')?.addEventListener('click', async () => {
+      const btn = this.el.querySelector<HTMLButtonElement>('[data-action="copy-mcp-config"]');
+      const snippet = buildMcpBridgeSnippet(resolveAiToolsEndpointUrl(), settingsStore.get());
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(snippet);
+        }
+        uisfx.play('select');
+        if (btn) {
+          const prev = btn.textContent;
+          btn.textContent = 'Copied!';
+          window.setTimeout(() => {
+            btn.textContent = prev || 'Copy Config';
+          }, 1500);
+        }
+        this.opts.onNotify?.('MCP config copied', 'Ready to paste into Orca, Claude Code, Codex, or Antigravity');
+      } catch {
+        this.opts.onNotify?.('Copy failed', 'Select and copy the JSON snippet directly');
+      }
     });
 
     // Range sliders
@@ -1338,9 +1667,19 @@ export class SettingsModal {
         if (key === 'slurmPartition') {
           settingsStore.update({ slurmPartition: input.value });
         } else if (key === 'aiBaseUrl') {
-          settingsStore.update({ aiBaseUrl: input.value });
+          const cur = settingsStore.get();
+          const defUrl = AI_PROVIDER_DEFAULTS[cur.aiProvider].baseUrl;
+          const sanitized = sanitizeBaseUrl(input.value, '');
+          if (!sanitized) {
+            this.setAiUrlHint('Invalid URL (must be credential-free http:// or https://). Restored previous value.');
+            input.value = cur.aiProfiles[cur.aiProvider]?.baseUrl ?? defUrl;
+            return;
+          }
+          this.setAiUrlHint('');
+          settingsStore.updateAiProviderProfile(cur.aiProvider, { baseUrl: sanitized });
         } else if (key === 'aiModelId') {
-          settingsStore.update({ aiModelId: input.value });
+          const cur = settingsStore.get();
+          settingsStore.updateAiProviderProfile(cur.aiProvider, { modelId: input.value });
         }
       });
     });
@@ -1387,32 +1726,58 @@ export class SettingsModal {
       void this.refreshDiagnostics();
     });
 
-    // BYO-AI key session controls
+    // BYO-AI key storage controls (per-provider)
     const aiKeyInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-key-input"]');
-    const aiRemember = this.el.querySelector<HTMLInputElement>('[data-slot="ai-remember-session"]');
-    aiRemember?.addEventListener('change', () => {
-      setAiSessionStorageOptIn(aiRemember.checked);
-      this.syncKeyBadges();
+    const toggleKeyVisBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-ai-key-vis"]');
+    toggleKeyVisBtn?.addEventListener('click', () => {
+      this.aiKeyVisible = !this.aiKeyVisible;
+      if (aiKeyInput) {
+        aiKeyInput.type = this.aiKeyVisible ? 'text' : 'password';
+      }
+      toggleKeyVisBtn.textContent = this.aiKeyVisible ? 'Hide' : 'Show';
+      toggleKeyVisBtn.setAttribute('aria-pressed', String(this.aiKeyVisible));
     });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-ai-key-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.aiKeyMode as AiKeyStorageMode;
+        if (mode !== 'session' && mode !== 'device') return;
+        const provider = settingsStore.get().aiProvider;
+        setAiKeyStorageMode(provider, mode);
+        uisfx.play('select');
+        this.syncKeyBadges();
+      });
+    });
+
     this.el.querySelector('[data-action="save-ai-key"]')?.addEventListener('click', () => {
       if (!aiKeyInput) return;
-      const saved = setAiSessionApiKey(aiKeyInput.value, aiRemember?.checked ?? false);
-      aiKeyInput.value = '';
+      const provider = settingsStore.get().aiProvider;
+      const mode = getAiKeyStorageMode(provider);
+      const saved = setAiProviderApiKey(provider, aiKeyInput.value, mode);
+      this.resetAiKeyInputState();
       uisfx.play('select');
       if (saved) {
         this.opts.onNotify?.(
-          'AI provider key set',
-          aiRemember?.checked ? 'Stored in tab sessionStorage' : 'Held in memory for this page only',
+          `${AI_PROVIDER_DEFAULTS[provider].shortLabel} API key saved`,
+          mode === 'device'
+            ? 'Remembered on this device (excluded from JSON exports)'
+            : 'Stored for this browser session only',
         );
       } else {
-        this.opts.onNotify?.('AI provider key cleared', 'No key active');
+        this.opts.onNotify?.('API key rejected or empty', 'No key saved (keys must have no spaces or control characters)');
       }
       this.syncKeyBadges();
     });
+
     this.el.querySelector('[data-action="clear-ai-key"]')?.addEventListener('click', () => {
-      clearAiSessionApiKey();
+      const provider = settingsStore.get().aiProvider;
+      clearAiProviderApiKey(provider);
+      if (aiKeyInput) aiKeyInput.value = '';
       uisfx.play('select');
-      this.opts.onNotify?.('AI provider key cleared', 'Removed from memory and sessionStorage');
+      this.opts.onNotify?.(
+        `${AI_PROVIDER_DEFAULTS[provider].shortLabel} API key cleared`,
+        'Removed from memory, sessionStorage, and localStorage',
+      );
       this.syncKeyBadges();
     });
 
@@ -1428,6 +1793,8 @@ export class SettingsModal {
     this.el.querySelector('[data-action="use-detected-ollama"]')?.addEventListener('click', () => {
       const firstModel = this.lastDetected?.ollama.models[0] || AI_PROVIDER_DEFAULTS.ollama.modelId;
       uisfx.play('select');
+      this.abortAiTestProbe();
+      this.resetAiKeyInputState();
       settingsStore.update({
         aiProvider: 'ollama',
         aiBaseUrl: AI_PROVIDER_DEFAULTS.ollama.baseUrl,
@@ -1501,6 +1868,97 @@ export class SettingsModal {
     });
   }
 
+  private resetAiKeyInputState(): void {
+    const aiKeyInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-key-input"]');
+    const toggleKeyVisBtn = this.el.querySelector<HTMLButtonElement>(
+      '[data-action="toggle-ai-key-vis"]',
+    );
+    this.aiKeyVisible = false;
+    if (aiKeyInput) {
+      aiKeyInput.value = '';
+      aiKeyInput.type = 'password';
+    }
+    if (toggleKeyVisBtn) {
+      toggleKeyVisBtn.textContent = 'Show';
+      toggleKeyVisBtn.setAttribute('aria-pressed', 'false');
+    }
+  }
+
+  private abortAiTestProbe(): void {
+    this.aiTestAbort?.abort();
+    this.aiTestAbort = null;
+    const btn = this.el.querySelector<HTMLButtonElement>('[data-action="test-ai-connection"]');
+    if (btn) btn.disabled = false;
+  }
+
+  private setAiUrlHint(msg: string): void {
+    const hint = this.el.querySelector<HTMLElement>('[data-slot="ai-url-hint"]');
+    if (!hint) return;
+    hint.textContent = msg;
+    hint.hidden = !msg;
+  }
+
+  private setAiTestFeedback(text: string, tone: 'idle' | 'pending' | 'ok' | 'err'): void {
+    const el = this.el.querySelector<HTMLElement>('[data-slot="ai-test-result"]');
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle('is-ok', tone === 'ok');
+    el.classList.toggle('is-err', tone === 'err');
+    el.classList.toggle('is-pending', tone === 'pending');
+  }
+
+  private async testAiProviderConnection(): Promise<void> {
+    this.aiTestAbort?.abort();
+    const controller = new AbortController();
+    this.aiTestAbort = controller;
+
+    const btn = this.el.querySelector<HTMLButtonElement>('[data-action="test-ai-connection"]');
+    if (btn) btn.disabled = true;
+    this.setAiTestFeedback('Probing...', 'pending');
+
+    const settings = settingsStore.get();
+    const provider = settings.aiProvider;
+    const profile = settings.aiProfiles[provider];
+    const apiKey = getAiProviderApiKey(provider);
+
+    try {
+      const res = await fetch(`${API_BASE}/api/ai/proxy/test`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          provider,
+          model: profile.modelId,
+          endpoint_url: profile.baseUrl,
+          api_key: apiKey ?? undefined,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as AiProxyTestPayload;
+      if (controller.signal.aborted) return;
+
+      if (!res.ok) {
+        this.setAiTestFeedback(data.error || `HTTP ${res.status}`, 'err');
+        return;
+      }
+
+      const lat = typeof data.latency_ms === 'number' ? `${data.latency_ms} ms` : '';
+      if (data.ok) {
+        this.setAiTestFeedback(lat ? `${data.message || 'Connected'} | ${lat}` : (data.message || 'Connected'), 'ok');
+      } else {
+        const msg = data.message || data.status || 'Connection failed';
+        this.setAiTestFeedback(lat && data.status !== 'missing_key' ? `${msg} | ${lat}` : msg, 'err');
+      }
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      this.setAiTestFeedback(err instanceof Error ? err.message : 'Probe failed', 'err');
+    } finally {
+      if (this.aiTestAbort === controller) {
+        this.aiTestAbort = null;
+        if (btn) btn.disabled = false;
+      }
+    }
+  }
+
   private syncKeyBadges(): void {
     const hasTng = Boolean(getTngSessionApiKey());
     const clearTngBtn = this.el.querySelector<HTMLButtonElement>('[data-action="clear-tng-key"]');
@@ -1508,18 +1966,156 @@ export class SettingsModal {
     const tngRemember = this.el.querySelector<HTMLInputElement>('[data-slot="tng-remember-session"]');
     if (tngRemember) tngRemember.checked = isTngRememberSessionEnabled();
 
-    const hasAi = Boolean(getAiSessionApiKey());
+    const settings = settingsStore.get();
+    const activeProvider = settings.aiProvider;
+    const activeDef = AI_PROVIDER_DEFAULTS[activeProvider];
+    const hasAi = Boolean(getAiProviderApiKey(activeProvider));
+    const mode = getAiKeyStorageMode(activeProvider);
+
     const aiBadge = this.el.querySelector<HTMLElement>('[data-slot="ai-key-badge"]');
     if (aiBadge) {
-      const optIn = isAiSessionStorageOptIn();
-      aiBadge.textContent = hasAi ? (optIn ? 'Session Saved' : 'In Memory') : 'Not Set';
-      aiBadge.classList.toggle('is-on', hasAi);
-      aiBadge.classList.toggle('is-off', !hasAi);
+      if (!activeDef.requiresKey && !hasAi) {
+        aiBadge.textContent = 'Local (No Key)';
+        aiBadge.classList.add('is-on');
+        aiBadge.classList.remove('is-off');
+      } else if (hasAi) {
+        aiBadge.textContent = mode === 'device' ? 'Device Saved' : 'Session Key';
+        aiBadge.classList.add('is-on');
+        aiBadge.classList.remove('is-off');
+      } else {
+        aiBadge.textContent = 'No Key';
+        aiBadge.classList.remove('is-on');
+        aiBadge.classList.add('is-off');
+      }
     }
     const clearAiBtn = this.el.querySelector<HTMLButtonElement>('[data-action="clear-ai-key"]');
     if (clearAiBtn) clearAiBtn.hidden = !hasAi;
-    const aiRemember = this.el.querySelector<HTMLInputElement>('[data-slot="ai-remember-session"]');
-    if (aiRemember) aiRemember.checked = isAiSessionStorageOptIn();
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-ai-key-mode]').forEach((btn) => {
+      const isActive = btn.dataset.aiKeyMode === mode;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-pressed', String(isActive));
+    });
+
+    // Update per-provider card status indicators
+    for (const p of AI_PROVIDER_ORDER) {
+      const def = AI_PROVIDER_DEFAULTS[p];
+      const pHasKey = Boolean(getAiProviderApiKey(p));
+      const pMode = getAiKeyStorageMode(p);
+      const dot = this.el.querySelector<HTMLElement>(`[data-ai-provider-dot="${p}"]`);
+      if (dot) {
+        dot.classList.toggle('is-ready', pHasKey || !def.requiresKey);
+      }
+      const statusEl = this.el.querySelector<HTMLElement>(`[data-ai-provider-status="${p}"]`);
+      if (statusEl) {
+        if (!def.requiresKey && !pHasKey) {
+          statusEl.textContent = 'Local';
+        } else if (pHasKey) {
+          statusEl.textContent = pMode === 'device' ? 'Device key' : 'Session key';
+        } else {
+          statusEl.textContent = 'No key';
+        }
+      }
+    }
+  }
+
+  private syncAiProvidersUI(settings: StudioSettings): void {
+    const active = settings.aiProvider;
+    const def = AI_PROVIDER_DEFAULTS[active];
+    const profile = settings.aiProfiles[active];
+
+    // Profile cards
+    for (const p of AI_PROVIDER_ORDER) {
+      const card = this.el.querySelector<HTMLButtonElement>(`[data-ai-provider-card="${p}"]`);
+      if (card) {
+        const isActive = p === active;
+        card.classList.toggle('active', isActive);
+        card.setAttribute('aria-pressed', String(isActive));
+      }
+      const modelEl = this.el.querySelector<HTMLElement>(`[data-ai-provider-model="${p}"]`);
+      if (modelEl && settings.aiProfiles[p]) {
+        modelEl.textContent = settings.aiProfiles[p].modelId;
+      }
+    }
+
+    const titleEl = this.el.querySelector<HTMLElement>('[data-slot="ai-active-provider-title"]');
+    if (titleEl) titleEl.textContent = def.label;
+
+    // Model preset dropdown
+    const presetSel = this.el.querySelector<HTMLSelectElement>('[data-slot="ai-model-preset"]');
+    if (presetSel) {
+      const optionsHtml = [
+        ...def.modelPresets.map(
+          (m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`,
+        ),
+        '<option value="__custom__">Custom model ID...</option>',
+      ].join('');
+      if (presetSel.dataset.provider !== active) {
+        presetSel.innerHTML = optionsHtml;
+        presetSel.dataset.provider = active;
+      }
+      presetSel.value = def.modelPresets.includes(profile.modelId) ? profile.modelId : '__custom__';
+    }
+
+    // Reasoning effort
+    this.el.querySelectorAll<HTMLButtonElement>('[data-ai-effort]').forEach((btn) => {
+      const isActive = btn.dataset.aiEffort === profile.reasoningEffort;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-pressed', String(isActive));
+    });
+
+    // Temperature & Max Output Tokens
+    const tempInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-temperature"]');
+    if (tempInput && document.activeElement !== tempInput) {
+      tempInput.value = String(profile.temperature);
+    }
+    const maxTokInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-max-tokens"]');
+    if (maxTokInput && document.activeElement !== maxTokInput) {
+      maxTokInput.value = String(profile.maxOutputTokens);
+    }
+
+    // Key placeholder
+    const aiKeyInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-key-input"]');
+    if (aiKeyInput) {
+      aiKeyInput.placeholder = def.requiresKey
+        ? `Paste ${def.shortLabel} API key...`
+        : 'Optional bearer token for custom local endpoint...';
+    }
+
+    // Per-tool allowlist checkboxes
+    this.el.querySelectorAll<HTMLInputElement>('[data-ai-tool-toggle]').forEach((cb) => {
+      const id = cb.dataset.aiToolToggle as AiToolId;
+      if (id && id in settings.aiToolAllowlist) {
+        cb.checked = Boolean(settings.aiToolAllowlist[id]);
+        cb.closest('[data-ai-tool-chip]')?.classList.toggle('is-enabled', cb.checked);
+      }
+    });
+
+    // Fallback provider (disable active provider to prevent self-fallback)
+    const fallbackSel = this.el.querySelector<HTMLSelectElement>('[data-slot="ai-fallback-provider"]');
+    if (fallbackSel) {
+      Array.from(fallbackSel.options).forEach((opt) => {
+        opt.disabled = opt.value === active;
+      });
+      fallbackSel.value =
+        settings.aiFallbackProvider === active ? 'none' : settings.aiFallbackProvider;
+    }
+
+    const maxStepsInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-max-steps"]');
+    if (maxStepsInput && document.activeElement !== maxStepsInput) {
+      maxStepsInput.value = String(settings.aiMaxToolSteps);
+    }
+    const tokenBudgetInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-token-budget"]');
+    if (tokenBudgetInput && document.activeElement !== tokenBudgetInput) {
+      tokenBudgetInput.value = String(settings.aiTokenBudget);
+    }
+
+    // MCP bridge URL & snippet
+    const toolsUrl = resolveAiToolsEndpointUrl();
+    const urlEl = this.el.querySelector<HTMLElement>('[data-slot="ai-tools-url"]');
+    if (urlEl) urlEl.textContent = `GET ${toolsUrl}`;
+    const snippetEl = this.el.querySelector<HTMLElement>('[data-slot="ai-mcp-snippet"]');
+    if (snippetEl) snippetEl.textContent = buildMcpBridgeSnippet(toolsUrl, settings);
   }
 
   private syncUI(settings: StudioSettings): void {
@@ -1606,6 +2202,7 @@ export class SettingsModal {
       coresInput.value = String(settings.slurmCores);
     }
 
+    this.syncAiProvidersUI(settings);
     this.syncKeyBadges();
   }
 

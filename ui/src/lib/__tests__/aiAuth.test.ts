@@ -248,8 +248,9 @@ describe('Zero-Friction AI Auth (RFC 7636 PKCE + Local Provider Detection)', () 
     assert.ok(modalSrc.includes('data-action="openrouter-oauth-signin"'), 'Missing OpenRouter OAuth button');
     assert.ok(modalSrc.includes('data-slot="ai-detected-badges"'), 'Missing detected provider badges container');
     assert.ok(
-      modalSrc.includes('data-setting-seg="aiProvider" data-value="openrouter"'),
-      'Missing OpenRouter provider segmented button',
+      modalSrc.includes('data-setting-seg="aiProvider" data-value="openrouter"') ||
+        (modalSrc.includes('data-ai-provider-card=') && modalSrc.includes('AI_PROVIDER_ORDER')),
+      'Missing OpenRouter provider selector',
     );
     assert.ok(!modalSrc.includes('\u00b7'), 'SettingsModal must not contain middle-dot separators');
     assert.ok(!modalSrc.includes('\u2022'), 'SettingsModal must not contain bullet dot separators');
