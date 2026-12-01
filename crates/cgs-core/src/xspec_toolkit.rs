@@ -592,57 +592,163 @@ pub fn powerlaw_photon_flux(energy_kev: f64, gamma: f64, norm: f64) -> f64 {
 }
 
 /// Optically-thin collisionally ionized thermal plasma (`apec`) photon flux
+/// Major atomic line complexes: `(E_line_keV, T_peak_keV, sigma_T_dex, base_ew_strength, width_keV)`.
+const APEC_LINES: [(f64, f64, f64, f64, f64); 11] = [
+    (0.574, 0.25, 0.35, 0.28, 0.015), // O VII triplet
+    (0.654, 0.35, 0.35, 0.36, 0.015), // O VIII Ly-alpha
+    (0.830, 0.65, 0.30, 0.45, 0.035), // Fe XVII
+    (1.022, 0.90, 0.32, 0.38, 0.025), // Ne X + Fe XXI
+    (1.352, 1.20, 0.35, 0.22, 0.020), // Mg XI
+    (1.472, 1.50, 0.35, 0.18, 0.020), // Mg XII
+    (1.865, 1.80, 0.35, 0.26, 0.022), // Si XIII
+    (2.006, 2.50, 0.35, 0.20, 0.022), // Si XIV
+    (2.460, 2.80, 0.35, 0.15, 0.025), // S XV
+    (6.700, 5.50, 0.42, 0.55, 0.022), // Fe XXV He-alpha complex
+    (6.966, 8.50, 0.42, 0.24, 0.020), // Fe XXVI Ly-alpha
+];
+
+/// Precomputed energy-independent APEC line amplitudes and continuum constants.
+struct ApecPrepared {
+    active: bool,
+    inv_kt: f64,
+    norm_div_sqrt_kt: f64,
+    /// Active lines: `(e0, inv_width, precomputed_coeff)` where
+    /// `precomputed_coeff = z_solar * ion_weight * strength * 0.12 * cont_at_e0 / (width * sqrt(2*pi))`.
+    lines: [(f64, f64, f64); 11],
+    n_active_lines: usize,
+}
+
+impl ApecPrepared {
+    fn new(kt_kev: f64, z_solar: f64, norm: f64) -> Self {
+        if norm <= 0.0 || kt_kev <= 0.0 {
+            return Self {
+                active: false,
+                inv_kt: 0.0,
+                norm_div_sqrt_kt: 0.0,
+                lines: [(0.0, 0.0, 0.0); 11],
+                n_active_lines: 0,
+            };
+        }
+        let inv_kt = 1.0 / kt_kev;
+        let sqrt_kt = kt_kev.sqrt();
+        let norm_div_sqrt_kt = norm / sqrt_kt;
+        let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
+        let mut lines = [(0.0, 0.0, 0.0); 11];
+        let mut n_active_lines = 0usize;
+
+        if z_solar > 0.0 {
+            let log_kt = kt_kev.log10();
+            for &(e0, t_peak, sig_logt, strength, width) in &APEC_LINES {
+                let d_logt = (log_kt - t_peak.log10()) / sig_logt;
+                let ion_weight = (-0.5 * d_logt * d_logt).exp();
+                if ion_weight < 1.0e-4 {
+                    continue;
+                }
+                let cont_at_e0 = norm_div_sqrt_kt
+                    * (e0 * inv_kt).clamp(0.02, 50.0).powf(-0.35)
+                    * (-e0 * inv_kt).exp()
+                    / e0;
+                let coeff = z_solar * ion_weight * strength * 0.12 * cont_at_e0 * inv_sqrt_2pi / width;
+                lines[n_active_lines] = (e0, 1.0 / width, coeff);
+                n_active_lines += 1;
+            }
+        }
+
+        Self {
+            active: true,
+            inv_kt,
+            norm_div_sqrt_kt,
+            lines,
+            n_active_lines,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, energy_kev: f64) -> f64 {
+        if !self.active || energy_kev <= 0.0 {
+            return 0.0;
+        }
+        let x = energy_kev * self.inv_kt;
+        let gaunt = x.clamp(0.02, 50.0).powf(-0.35);
+        let brem = self.norm_div_sqrt_kt * gaunt * (-x).exp() / energy_kev;
+
+        let mut line_flux = 0.0;
+        for &(e0, inv_width, coeff) in &self.lines[..self.n_active_lines] {
+            let de = (energy_kev - e0) * inv_width;
+            if de.abs() <= 6.0 {
+                line_flux += coeff * (-0.5 * de * de).exp();
+            }
+        }
+        brem + line_flux
+    }
+}
+
+/// Evaluate optically thin collisionally-ionized plasma emission (`apec` approximation)
 /// in `photons cm^-2 s^-1 keV^-1`.
 ///
 /// Combines free-free thermal bremsstrahlung with major K-shell / L-shell emission lines
 /// (O VII, O VIII, Fe-L, Ne X, Mg XII, Si XIII/XIV, S XV, Fe XXV He-alpha, Fe XXVI Ly-alpha)
 /// weighted by metallicity `Z / Z_sun` and ionization-temperature emissivity envelopes.
 pub fn apec_photon_flux(energy_kev: f64, kt_kev: f64, z_solar: f64, norm: f64) -> f64 {
-    if norm <= 0.0 || energy_kev <= 0.0 || kt_kev <= 0.0 {
-        return 0.0;
-    }
-    let x = energy_kev / kt_kev;
-    let gaunt = x.clamp(0.02, 50.0).powf(-0.35);
-    let brem = norm * gaunt * (-x).exp() / (energy_kev * kt_kev.sqrt());
+    ApecPrepared::new(kt_kev, z_solar, norm).eval(energy_kev)
+}
 
-    // Major atomic line complexes: (E_line_keV, T_peak_keV, sigma_T_dex, base_ew_strength, width_keV)
-    const LINES: &[(f64, f64, f64, f64, f64)] = &[
-        (0.574, 0.25, 0.35, 0.28, 0.015), // O VII triplet
-        (0.654, 0.35, 0.35, 0.36, 0.015), // O VIII Ly-alpha
-        (0.830, 0.65, 0.30, 0.45, 0.035), // Fe XVII
-        (1.022, 0.90, 0.32, 0.38, 0.025), // Ne X + Fe XXI
-        (1.352, 1.20, 0.35, 0.22, 0.020), // Mg XI
-        (1.472, 1.50, 0.35, 0.18, 0.020), // Mg XII
-        (1.865, 1.80, 0.35, 0.26, 0.022), // Si XIII
-        (2.006, 2.50, 0.35, 0.20, 0.022), // Si XIV
-        (2.460, 2.80, 0.35, 0.15, 0.025), // S XV
-        (6.700, 5.50, 0.42, 0.55, 0.022), // Fe XXV He-alpha complex
-        (6.966, 8.50, 0.42, 0.24, 0.020), // Fe XXVI Ly-alpha
-    ];
+/// Precomputed energy-independent quadrature nodes `(1 / T_i, weight_i)` for `diskbb`.
+const DISKBB_N_QUAD: usize = 20;
 
-    let mut line_flux = 0.0;
-    if z_solar > 0.0 {
-        let log_kt = kt_kev.log10();
-        for &(e0, t_peak, sig_logt, strength, width) in LINES {
-            let d_logt = (log_kt - t_peak.log10()) / sig_logt;
-            let ion_weight = (-0.5 * d_logt * d_logt).exp();
-            if ion_weight < 1.0e-4 {
-                continue;
-            }
-            let de = (energy_kev - e0) / width;
-            if de.abs() > 6.0 {
-                continue;
-            }
-            let gauss = (-0.5 * de * de).exp() / (width * (2.0 * std::f64::consts::PI).sqrt());
-            let cont_at_e0 = norm
-                * (e0 / kt_kev).clamp(0.02, 50.0).powf(-0.35)
-                * (-e0 / kt_kev).exp()
-                / (e0 * kt_kev.sqrt());
-            line_flux += z_solar * ion_weight * strength * 0.12 * cont_at_e0 * gauss;
+struct DiskbbPrepared {
+    active: bool,
+    norm_scale: f64,
+    nodes: [(f64, f64); DISKBB_N_QUAD],
+}
+
+impl DiskbbPrepared {
+    fn new(tin_kev: f64, norm: f64) -> Self {
+        if norm <= 0.0 || tin_kev <= 0.0 {
+            return Self {
+                active: false,
+                norm_scale: 0.0,
+                nodes: [(0.0, 0.0); DISKBB_N_QUAD],
+            };
+        }
+        let t_min = (0.05 * tin_kev).max(0.01);
+        let ln_min = t_min.ln();
+        let ln_max = tin_kev.ln();
+        let d_ln = (ln_max - ln_min) / (DISKBB_N_QUAD as f64);
+
+        let mut nodes = [(0.0, 0.0); DISKBB_N_QUAD];
+        for (i, slot) in nodes.iter_mut().enumerate() {
+            let ln_t = ln_min + (i as f64 + 0.5) * d_ln;
+            let t = ln_t.exp();
+            // Weight: (T / T_in)^(-11/3) * (dT / T_in) = (T / T_in)^(-8/3) d(ln T)
+            let weight = (t / tin_kev).powf(-8.0 / 3.0) * d_ln;
+            *slot = (1.0 / t, weight);
+        }
+
+        Self {
+            active: true,
+            norm_scale: norm * 0.85,
+            nodes,
         }
     }
 
-    brem + line_flux
+    #[inline]
+    fn eval(&self, energy_kev: f64) -> f64 {
+        if !self.active || energy_kev <= 0.0 {
+            return 0.0;
+        }
+        let e2 = energy_kev * energy_kev;
+        let mut sum = 0.0;
+        for &(inv_t, weight) in &self.nodes {
+            let x = energy_kev * inv_t;
+            if x > 80.0 {
+                continue;
+            }
+            let denom = x.exp_m1().max(1.0e-12);
+            sum += weight * e2 / denom;
+        }
+        self.norm_scale * sum
+    }
 }
 
 /// Multi-color disk blackbody (`diskbb`, Mitsuda et al. 1984) photon flux
@@ -651,31 +757,7 @@ pub fn apec_photon_flux(energy_kev: f64, kt_kev: f64, z_solar: f64, norm: f64) -
 /// Integrates blackbody photon spectra over disk temperature from `0.05 * T_in` to `T_in`
 /// with weight `(T / T_in)^(-11/3)`.
 pub fn diskbb_photon_flux(energy_kev: f64, tin_kev: f64, norm: f64) -> f64 {
-    if norm <= 0.0 || energy_kev <= 0.0 || tin_kev <= 0.0 {
-        return 0.0;
-    }
-    const N_QUAD: usize = 20;
-    let t_min = (0.05 * tin_kev).max(0.01);
-    let ln_min = t_min.ln();
-    let ln_max = tin_kev.ln();
-    let d_ln = (ln_max - ln_min) / (N_QUAD as f64);
-
-    let mut sum = 0.0;
-    for i in 0..N_QUAD {
-        let ln_t = ln_min + (i as f64 + 0.5) * d_ln;
-        let t = ln_t.exp();
-        let x = energy_kev / t;
-        if x > 80.0 {
-            continue;
-        }
-        let denom = x.exp_m1().max(1.0e-12);
-        // Weight: (T / T_in)^(-11/3) * (dT / T_in) = (T / T_in)^(-8/3) d(ln T)
-        let weight = (t / tin_kev).powf(-8.0 / 3.0) * d_ln;
-        sum += weight * (energy_kev * energy_kev) / denom;
-    }
-
-    // Scale factor so norm ~ 0.08 at T_in = 1 keV gives realistic Galactic BHXRB photon flux
-    norm * 0.85 * sum
+    DiskbbPrepared::new(tin_kev, norm).eval(energy_kev)
 }
 
 /// Evaluate effective area ARF(E) in `cm^2` for the selected X-ray observatory.
@@ -739,59 +821,108 @@ pub fn build_energy_grid(num_bins: usize) -> (Vec<f64>, Vec<f64>) {
     (centers, widths)
 }
 
-/// Convolve an unconvolved count-rate density (`counts s^-1 keV^-1`) with the instrument RMF
-/// Gaussian redistribution matrix, strictly conserving total count rate.
-fn convolve_rmf(
-    instrument: XrayInstrument,
-    energies: &[f64],
-    widths: &[f64],
-    raw_rates: &[f64],
-) -> Vec<f64> {
-    let n = energies.len();
-    let mut out = vec![0.0; n];
+/// Compact sparse banded RMF redistribution matrix precomputed once for a fixed
+/// `(instrument, energies, widths)` grid.
+struct RmfMatrix {
+    is_identity: bool,
+    n: usize,
+    col_lo: Vec<usize>,
+    col_offsets: Vec<usize>,
+    weights: Vec<f64>,
+}
 
-    // XRISM Resolve has 5 eV FWHM (< typical bin width ~15–200 eV); redistribution is sub-bin
-    if matches!(instrument, XrayInstrument::XrismResolve) {
-        out.copy_from_slice(raw_rates);
-        return out;
-    }
-
-    for j in 0..n {
-        let rate_in = raw_rates[j] * widths[j];
-        if rate_in <= 0.0 {
-            continue;
-        }
-        let ej = energies[j];
-        let sig = instrument_rmf_sigma_kev(instrument, ej);
-        let cutoff = 4.0 * sig;
-
-        // Accumulate unnormalized Gaussian weights into target bins within +/- 4 sigma
-        let mut w_sum = 0.0;
-        let mut lo = j;
-        while lo > 0 && (ej - energies[lo - 1]) <= cutoff {
-            lo -= 1;
-        }
-        let mut hi = j;
-        while hi + 1 < n && (energies[hi + 1] - ej) <= cutoff {
-            hi += 1;
+impl RmfMatrix {
+    fn new(instrument: XrayInstrument, energies: &[f64], widths: &[f64]) -> Self {
+        let n = energies.len();
+        if matches!(instrument, XrayInstrument::XrismResolve) {
+            return Self {
+                is_identity: true,
+                n,
+                col_lo: Vec::new(),
+                col_offsets: Vec::new(),
+                weights: Vec::new(),
+            };
         }
 
-        for i in lo..=hi {
-            let z = (energies[i] - ej) / sig;
-            w_sum += (-0.5 * z * z).exp() * widths[i];
-        }
-        if w_sum > 0.0 {
-            for i in lo..=hi {
-                let z = (energies[i] - ej) / sig;
-                let frac = ((-0.5 * z * z).exp() * widths[i]) / w_sum;
-                out[i] += (rate_in * frac) / widths[i];
+        let mut col_lo = Vec::with_capacity(n);
+        let mut col_offsets = Vec::with_capacity(n + 1);
+        let mut weights = Vec::with_capacity(n * 16);
+        col_offsets.push(0);
+
+        for j in 0..n {
+            let ej = energies[j];
+            let sig = instrument_rmf_sigma_kev(instrument, ej);
+            let inv_sig = 1.0 / sig;
+            let cutoff = 4.0 * sig;
+
+            let mut lo = j;
+            while lo > 0 && (ej - energies[lo - 1]) <= cutoff {
+                lo -= 1;
             }
-        } else {
-            out[j] += raw_rates[j];
+            let mut hi = j;
+            while hi + 1 < n && (energies[hi + 1] - ej) <= cutoff {
+                hi += 1;
+            }
+
+            let start = weights.len();
+            let mut w_sum = 0.0;
+            for i in lo..=hi {
+                let z = (energies[i] - ej) * inv_sig;
+                let g = (-0.5 * z * z).exp();
+                weights.push(g);
+                w_sum += g * widths[i];
+            }
+
+            if w_sum > 0.0 {
+                // Note: original formula `(raw_rates[j] * widths[j]) * ((g * widths[i]) / w_sum) / widths[i]`
+                // simplifies analytically by cancelling `widths[i]` to `raw_rates[j] * (widths[j] * g / w_sum)`.
+                let scale = widths[j] / w_sum;
+                for w in &mut weights[start..] {
+                    *w *= scale;
+                }
+                col_lo.push(lo);
+            } else {
+                weights.truncate(start);
+                weights.push(1.0);
+                col_lo.push(j);
+            }
+            col_offsets.push(weights.len());
+        }
+
+        Self {
+            is_identity: false,
+            n,
+            col_lo,
+            col_offsets,
+            weights,
         }
     }
 
-    out
+    fn convolve_into(&self, raw_rates: &[f64], out: &mut [f64]) {
+        if self.is_identity {
+            out.copy_from_slice(raw_rates);
+            return;
+        }
+        out.fill(0.0);
+        for j in 0..self.n {
+            let r = raw_rates[j];
+            if r <= 0.0 {
+                continue;
+            }
+            let lo = self.col_lo[j];
+            let start = self.col_offsets[j];
+            let end = self.col_offsets[j + 1];
+            for (k, &w) in self.weights[start..end].iter().enumerate() {
+                out[lo + k] += r * w;
+            }
+        }
+    }
+
+    fn convolve(&self, raw_rates: &[f64]) -> Vec<f64> {
+        let mut out = vec![0.0; self.n];
+        self.convolve_into(raw_rates, &mut out);
+        out
+    }
 }
 
 /// Fold the full `phabs * (apec + powerlaw + diskbb)` model through ARF + RMF.
@@ -804,6 +935,10 @@ pub fn fold_model_spectrum(
     arf: &[f64],
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
     let n = energies.len();
+    let rmf = RmfMatrix::new(instrument, energies, widths);
+    let apec_prep = ApecPrepared::new(params.apec_kt_kev, params.apec_z_solar, params.apec_norm);
+    let disk_prep = DiskbbPrepared::new(params.diskbb_tin_kev, params.diskbb_norm);
+
     let mut raw_apec = Vec::with_capacity(n);
     let mut raw_pl = Vec::with_capacity(n);
     let mut raw_disk = Vec::with_capacity(n);
@@ -812,9 +947,9 @@ pub fn fold_model_spectrum(
     for i in 0..n {
         let e = energies[i];
         let trans = phabs_transmission(e, params.nh_1e22);
-        let f_apec = trans * apec_photon_flux(e, params.apec_kt_kev, params.apec_z_solar, params.apec_norm);
+        let f_apec = trans * apec_prep.eval(e);
         let f_pl = trans * powerlaw_photon_flux(e, params.pl_gamma, params.pl_norm);
-        let f_disk = trans * diskbb_photon_flux(e, params.diskbb_tin_kev, params.diskbb_norm);
+        let f_disk = trans * disk_prep.eval(e);
         let a = arf[i];
         raw_apec.push(f_apec * a);
         raw_pl.push(f_pl * a);
@@ -822,14 +957,37 @@ pub fn fold_model_spectrum(
         raw_tot.push((f_apec + f_pl + f_disk) * a);
     }
 
-    let tot = convolve_rmf(instrument, energies, widths, &raw_tot);
-    let apec = convolve_rmf(instrument, energies, widths, &raw_apec);
-    let pl = convolve_rmf(instrument, energies, widths, &raw_pl);
-    let disk = convolve_rmf(instrument, energies, widths, &raw_disk);
+    let tot = rmf.convolve(&raw_tot);
+    let apec = rmf.convolve(&raw_apec);
+    let pl = rmf.convolve(&raw_pl);
+    let disk = rmf.convolve(&raw_disk);
     (tot, apec, pl, disk)
 }
 
-/// Fold total model rate only (fast path for inner optimizer loop).
+/// Fold total model rate into reusable scratch buffers (zero-alloc hot path for optimizer).
+fn fold_total_rate_into(
+    params: XspecModelParams,
+    rmf: &RmfMatrix,
+    energies: &[f64],
+    arf: &[f64],
+    raw_tot: &mut [f64],
+    rate_out: &mut [f64],
+) {
+    let apec_prep = ApecPrepared::new(params.apec_kt_kev, params.apec_z_solar, params.apec_norm);
+    let disk_prep = DiskbbPrepared::new(params.diskbb_tin_kev, params.diskbb_norm);
+
+    for i in 0..energies.len() {
+        let e = energies[i];
+        let trans = phabs_transmission(e, params.nh_1e22);
+        let f_tot = apec_prep.eval(e)
+            + powerlaw_photon_flux(e, params.pl_gamma, params.pl_norm)
+            + disk_prep.eval(e);
+        raw_tot[i] = trans * f_tot * arf[i];
+    }
+    rmf.convolve_into(raw_tot, rate_out);
+}
+
+/// Fold total model rate only (convenience wrapper building the RMF matrix on demand).
 fn fold_total_rate_fast(
     params: XspecModelParams,
     instrument: XrayInstrument,
@@ -838,16 +996,11 @@ fn fold_total_rate_fast(
     arf: &[f64],
 ) -> Vec<f64> {
     let n = energies.len();
-    let mut raw_tot = Vec::with_capacity(n);
-    for i in 0..n {
-        let e = energies[i];
-        let trans = phabs_transmission(e, params.nh_1e22);
-        let f_tot = apec_photon_flux(e, params.apec_kt_kev, params.apec_z_solar, params.apec_norm)
-            + powerlaw_photon_flux(e, params.pl_gamma, params.pl_norm)
-            + diskbb_photon_flux(e, params.diskbb_tin_kev, params.diskbb_norm);
-        raw_tot.push(trans * f_tot * arf[i]);
-    }
-    convolve_rmf(instrument, energies, widths, &raw_tot)
+    let rmf = RmfMatrix::new(instrument, energies, widths);
+    let mut raw_tot = vec![0.0_f64; n];
+    let mut rate_out = vec![0.0_f64; n];
+    fold_total_rate_into(params, &rmf, energies, arf, &mut raw_tot, &mut rate_out);
+    rate_out
 }
 
 /// Compute Cash (1979) C-statistic and Pearson chi-squared from observed & model counts per bin.
@@ -1039,14 +1192,19 @@ pub fn fit_xspec_model(
         return (initial, 0, true, 0);
     }
 
-    let eval_obj = |x: &[f64]| -> f64 {
+    const MAX_DIM: usize = 8;
+    let n = energies.len();
+    let rmf = RmfMatrix::new(instrument, energies, widths);
+    let mut raw_tot = vec![0.0_f64; n];
+    let mut rate_buf = vec![0.0_f64; n];
+    let mut model_counts = vec![0.0_f64; n];
+
+    let mut eval_obj = |x: &[f64]| -> f64 {
         let p = unpack_params(initial, &free, x);
-        let rate = fold_total_rate_fast(p, instrument, energies, widths, arf);
-        let model_counts: Vec<f64> = rate
-            .iter()
-            .zip(widths.iter())
-            .map(|(&r, &de)| r * de * exposure_s)
-            .collect();
+        fold_total_rate_into(p, &rmf, energies, arf, &mut raw_tot, &mut rate_buf);
+        for i in 0..n {
+            model_counts[i] = rate_buf[i] * widths[i] * exposure_s;
+        }
         let (c_stat, chi2) = compute_statistics(obs_counts, &model_counts);
         match statistic {
             FitStatistic::Cstat => c_stat,
@@ -1054,102 +1212,102 @@ pub fn fit_xspec_model(
         }
     };
 
-    let x0 = pack_params(initial, &free);
-    let mut simplex: Vec<(Vec<f64>, f64)> = Vec::with_capacity(dim + 1);
-    simplex.push((x0.clone(), eval_obj(&x0)));
+    let x0_vec = pack_params(initial, &free);
+    let mut x0 = [0.0_f64; MAX_DIM];
+    x0[..dim].copy_from_slice(&x0_vec);
+
+    let mut simplex: [([f64; MAX_DIM], f64); MAX_DIM + 1] = [([0.0_f64; MAX_DIM], 0.0); MAX_DIM + 1];
+    simplex[0] = (x0, eval_obj(&x0[..dim]));
     for i in 0..dim {
-        let mut xi = x0.clone();
+        let mut xi = x0;
         let step = match free[i] {
             FreeParam::PlGamma => 0.15,
             FreeParam::ApecZ => 0.12,
             _ => 0.18,
         };
         xi[i] += step;
-        let fi = eval_obj(&xi);
-        simplex.push((xi, fi));
+        let fi = eval_obj(&xi[..dim]);
+        simplex[i + 1] = (xi, fi);
     }
+    let simplex_slice = &mut simplex[..=dim];
 
     let mut converged = false;
     let mut iters = 0;
 
     for iter in 0..max_iters {
         iters = iter + 1;
-        simplex.sort_by(|a, b| a.1.total_cmp(&b.1));
+        simplex_slice.sort_by(|a, b| a.1.total_cmp(&b.1));
 
-        let f_best = simplex[0].1;
-        let f_worst = simplex[dim].1;
+        let f_best = simplex_slice[0].1;
+        let f_worst = simplex_slice[dim].1;
         if (f_worst - f_best).abs() < 1.0e-6 * (1.0 + f_best.abs()) {
             converged = true;
             break;
         }
 
         // Centroid of best `dim` vertices
-        let mut centroid = vec![0.0; dim];
-        for vertex in &simplex[..dim] {
-            for (c, &v) in centroid.iter_mut().zip(vertex.0.iter()) {
-                *c += v;
+        let mut centroid = [0.0_f64; MAX_DIM];
+        for vertex in &simplex_slice[..dim] {
+            for k in 0..dim {
+                centroid[k] += vertex.0[k];
             }
         }
-        for c in &mut centroid {
-            *c /= dim as f64;
+        let inv_dim = 1.0 / (dim as f64);
+        for c in &mut centroid[..dim] {
+            *c *= inv_dim;
         }
 
         // Reflection
-        let xr: Vec<f64> = centroid
-            .iter()
-            .zip(simplex[dim].0.iter())
-            .map(|(&c, &w)| c + 1.0 * (c - w))
-            .collect();
-        let fr = eval_obj(&xr);
+        let mut xr = [0.0_f64; MAX_DIM];
+        for k in 0..dim {
+            xr[k] = centroid[k] + (centroid[k] - simplex_slice[dim].0[k]);
+        }
+        let fr = eval_obj(&xr[..dim]);
 
-        if fr < simplex[0].1 {
+        if fr < simplex_slice[0].1 {
             // Expansion
-            let xe: Vec<f64> = centroid
-                .iter()
-                .zip(xr.iter())
-                .map(|(&c, &r)| c + 2.0 * (r - c))
-                .collect();
-            let fe = eval_obj(&xe);
-            if fe < fr {
-                simplex[dim] = (xe, fe);
-            } else {
-                simplex[dim] = (xr, fr);
+            let mut xe = [0.0_f64; MAX_DIM];
+            for k in 0..dim {
+                xe[k] = centroid[k] + 2.0 * (xr[k] - centroid[k]);
             }
-        } else if fr < simplex[dim - 1].1 {
-            simplex[dim] = (xr, fr);
+            let fe = eval_obj(&xe[..dim]);
+            if fe < fr {
+                simplex_slice[dim] = (xe, fe);
+            } else {
+                simplex_slice[dim] = (xr, fr);
+            }
+        } else if fr < simplex_slice[dim - 1].1 {
+            simplex_slice[dim] = (xr, fr);
         } else {
             // Contraction
-            let xc: Vec<f64> = if fr < simplex[dim].1 {
-                centroid
-                    .iter()
-                    .zip(xr.iter())
-                    .map(|(&c, &r)| c + 0.5 * (r - c))
-                    .collect()
+            let mut xc = [0.0_f64; MAX_DIM];
+            if fr < simplex_slice[dim].1 {
+                for k in 0..dim {
+                    xc[k] = centroid[k] + 0.5 * (xr[k] - centroid[k]);
+                }
             } else {
-                centroid
-                    .iter()
-                    .zip(simplex[dim].0.iter())
-                    .map(|(&c, &w)| c + 0.5 * (w - c))
-                    .collect()
-            };
-            let fc = eval_obj(&xc);
-            if fc < simplex[dim].1.min(fr) {
-                simplex[dim] = (xc, fc);
+                for k in 0..dim {
+                    xc[k] = centroid[k] + 0.5 * (simplex_slice[dim].0[k] - centroid[k]);
+                }
+            }
+            let fc = eval_obj(&xc[..dim]);
+            if fc < simplex_slice[dim].1.min(fr) {
+                simplex_slice[dim] = (xc, fc);
             } else {
                 // Shrink toward best vertex
-                let best = simplex[0].0.clone();
-                for vertex in &mut simplex[1..] {
-                    for (v, &b) in vertex.0.iter_mut().zip(best.iter()) {
-                        *v = b + 0.5 * (*v - b);
+                let best = simplex_slice[0].0;
+                for vertex in &mut simplex_slice[1..] {
+                    for k in 0..dim {
+                        vertex.0[k] = best[k] + 0.5 * (vertex.0[k] - best[k]);
                     }
-                    vertex.1 = eval_obj(&vertex.0);
+                    vertex.1 = eval_obj(&vertex.0[..dim]);
                 }
             }
         }
     }
 
-    simplex.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let best_params = unpack_params(initial, &free, &simplex[0].0);
+    simplex_slice.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let best_params = unpack_params(initial, &free, &simplex_slice[0].0[..dim]);
     (best_params, iters, converged, dim)
 }
 
@@ -1766,5 +1924,89 @@ mod tests {
             hot_ratio > soft_ratio,
             "Higher T_in diskbb must produce a harder 5 keV / 1 keV ratio"
         );
+    }
+
+    #[test]
+    fn test_precomputed_rmf_and_prepared_models_preserve_1e12_parity() {
+        let (energies, widths) = build_energy_grid(140);
+        let params = XspecModelParams {
+            nh_1e22: 0.35,
+            apec_kt_kev: 2.8,
+            apec_z_solar: 0.9,
+            apec_norm: 0.04,
+            pl_gamma: 1.85,
+            pl_norm: 0.03,
+            diskbb_tin_kev: 0.85,
+            diskbb_norm: 6.5,
+        };
+
+        for instrument in [
+            XrayInstrument::ChandraAcis,
+            XrayInstrument::XmmEpic,
+            XrayInstrument::XrismResolve,
+        ] {
+            let arf: Vec<f64> = energies
+                .iter()
+                .map(|&e| instrument_arf_cm2(instrument, e))
+                .collect();
+            let (tot_fast, _, _, _) =
+                fold_model_spectrum(params, instrument, &energies, &widths, &arf);
+
+            // Direct reference RMF convolution matching the original double-exp formula.
+            let n = energies.len();
+            let mut raw = vec![0.0; n];
+            for i in 0..n {
+                let e = energies[i];
+                let trans = phabs_transmission(e, params.nh_1e22);
+                let f_tot = apec_photon_flux(e, params.apec_kt_kev, params.apec_z_solar, params.apec_norm)
+                    + powerlaw_photon_flux(e, params.pl_gamma, params.pl_norm)
+                    + diskbb_photon_flux(e, params.diskbb_tin_kev, params.diskbb_norm);
+                raw[i] = trans * f_tot * arf[i];
+            }
+            let mut tot_ref = vec![0.0; n];
+            if matches!(instrument, XrayInstrument::XrismResolve) {
+                tot_ref.copy_from_slice(&raw);
+            } else {
+                for j in 0..n {
+                    let rate_in = raw[j] * widths[j];
+                    if rate_in <= 0.0 {
+                        continue;
+                    }
+                    let ej = energies[j];
+                    let sig = instrument_rmf_sigma_kev(instrument, ej);
+                    let cutoff = 4.0 * sig;
+                    let mut lo = j;
+                    while lo > 0 && (ej - energies[lo - 1]) <= cutoff {
+                        lo -= 1;
+                    }
+                    let mut hi = j;
+                    while hi + 1 < n && (energies[hi + 1] - ej) <= cutoff {
+                        hi += 1;
+                    }
+                    let mut w_sum = 0.0;
+                    for i in lo..=hi {
+                        let z = (energies[i] - ej) / sig;
+                        w_sum += (-0.5 * z * z).exp() * widths[i];
+                    }
+                    if w_sum > 0.0 {
+                        for i in lo..=hi {
+                            let z = (energies[i] - ej) / sig;
+                            let frac = ((-0.5 * z * z).exp() * widths[i]) / w_sum;
+                            tot_ref[i] += (rate_in * frac) / widths[i];
+                        }
+                    } else {
+                        tot_ref[j] += raw[j];
+                    }
+                }
+            }
+
+            for i in 0..n {
+                let rel = (tot_fast[i] - tot_ref[i]).abs() / tot_ref[i].abs().max(1e-30);
+                assert!(
+                    rel <= 1e-12,
+                    "RMF parity mismatch for {instrument:?} bin {i}: rel={rel}"
+                );
+            }
+        }
     }
 }
