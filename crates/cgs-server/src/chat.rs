@@ -54,6 +54,8 @@ pub const MAX_ASSISTANT_TEXT_CHARS: usize = 6000;
 pub const MAX_RESULT_CHARS: usize = 8000;
 pub const MAX_INPUT_DEPTH: usize = 8;
 pub const MAX_PER_CLIENT_DAILY_MAP: usize = 100_000;
+/// Maximum allowed byte size for an upstream chat HTTP response body.
+pub const MAX_UPSTREAM_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 pub const TOOL_NAMES: &[&str] = &[
     "set_instrument",
@@ -1020,6 +1022,7 @@ impl ChatState {
         let http_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(config.timeout_s))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -1740,6 +1743,40 @@ fn sanitize_content_blocks(content_val: &Value) -> Result<Vec<Value>, &'static s
     Ok(out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpstreamBodyError {
+    TooLarge,
+    ReadFailed,
+}
+
+/// Stream an upstream `reqwest::Response` body into memory up to `max_bytes`.
+/// Rejects responses whose `Content-Length` or streamed byte count exceeds `max_bytes`
+/// without buffering unbounded data.
+async fn read_upstream_body_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, UpstreamBodyError> {
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return Err(UpstreamBodyError::TooLarge);
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(max_bytes));
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| UpstreamBodyError::ReadFailed)?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(UpstreamBodyError::TooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 fn parse_retry_after_header(headers: &reqwest::header::HeaderMap, default_s: u64) -> u64 {
     headers
         .get("retry-after")
@@ -2050,8 +2087,7 @@ pub async fn chat_post_handler(
 
     if mode == ChatMode::UpstreamProxy && up_status == 429 {
         let retry = parse_retry_after_header(&up_headers, 30);
-        let detail = up
-            .bytes()
+        let detail = read_upstream_body_limited(up, MAX_UPSTREAM_RESPONSE_BYTES)
             .await
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -2105,9 +2141,26 @@ pub async fn chat_post_handler(
         );
     }
 
-    let up_bytes = match up.bytes().await {
+    let up_bytes = match read_upstream_body_limited(up, MAX_UPSTREAM_RESPONSE_BYTES).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(UpstreamBodyError::TooLarge) => {
+            tracing::warn!(
+                "chat ip={} n_messages={} bytes={} status=502 reason=upstream_body_too_large limit={} latency_ms={} mode={} model={}",
+                iph,
+                n_msg,
+                raw_len,
+                MAX_UPSTREAM_RESPONSE_BYTES,
+                t0.elapsed().as_millis(),
+                mode.as_str(),
+                selected_model
+            );
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                "upstream response too large",
+                None,
+            );
+        }
+        Err(UpstreamBodyError::ReadFailed) => {
             return json_error(
                 StatusCode::BAD_GATEWAY,
                 "unexpected upstream response",
@@ -2969,5 +3022,158 @@ mod tests {
         assert!(state.daily.is_poisoned());
         let snap = state.quota_snapshot("127.0.0.1");
         assert_eq!(snap.client_daily_used, 0);
+    }
+
+    #[tokio::test]
+    async fn test_chat_http_client_does_not_follow_redirects() {
+        let redirect_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&redirect_hits);
+
+        // Bind a listener first so the redirect Location can point to the exact same mock server.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let redirect_target = format!("http://{addr}/leaked");
+
+        let mock = Router::new()
+            .route(
+                "/v1/messages",
+                post(move || {
+                    let loc = redirect_target.clone();
+                    async move {
+                        let mut resp = StatusCode::FOUND.into_response();
+                        resp.headers_mut()
+                            .insert(header::LOCATION, HeaderValue::from_str(&loc).unwrap());
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/leaked",
+                axum::routing::any(move || {
+                    let hits = Arc::clone(&hits_clone);
+                    async move {
+                        hits.fetch_add(1, AtomicOrdering::SeqCst);
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "content": [{"type": "text", "text": "should never be reached"}],
+                                "stop_reason": "end_turn",
+                                "usage": {"input_tokens": 1, "output_tokens": 1}
+                            })),
+                        )
+                    }
+                }),
+            );
+
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let cfg = ChatConfig {
+            anthropic_api_key: Some("sk-ant-secret-do-not-leak".to_string()),
+            anthropic_api_url: format!("http://{addr}/v1/messages"),
+            upstream_url: None,
+            ..Default::default()
+        };
+        let app = build_app_with_chat(ChatState::new(cfg));
+
+        let (st, _, _) = post_chat(
+            &app,
+            json!({"messages": [{"role": "user", "content": "Show HI"}]}),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            redirect_hits.load(AtomicOrdering::SeqCst),
+            0,
+            "chat.http_client must not follow redirects (prevents x-api-key leak)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_chat_upstream_response_body_capped() {
+        use axum::routing::get;
+
+        // 1. Unit-test read_upstream_body_limited with Content-Length and chunked streams
+        let mock_stream = Router::new()
+            .route("/small", get(|| async { "hello world" }))
+            .route("/sized-over", get(|| async { "x".repeat(256) }))
+            .route(
+                "/v1/messages",
+                post(|| async {
+                    // Exceeds MAX_UPSTREAM_RESPONSE_BYTES
+                    let oversized = vec![b'a'; MAX_UPSTREAM_RESPONSE_BYTES + 1024];
+                    (StatusCode::OK, oversized)
+                }),
+            );
+        let base = spawn_mock_server(mock_stream).await;
+
+        let chunked_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chunked_addr = chunked_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = chunked_listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .await;
+                let chunk = format!("{:x}\r\n{}\r\n", 32, "a".repeat(32));
+                for _ in 0..10 {
+                    if sock.write_all(chunk.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        let resp_small = client.get(format!("{base}/small")).send().await.unwrap();
+        let bytes = read_upstream_body_limited(resp_small, 64).await.unwrap();
+        assert_eq!(bytes, b"hello world");
+
+        let resp_sized = client
+            .get(format!("{base}/sized-over"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            read_upstream_body_limited(resp_sized, 64).await,
+            Err(UpstreamBodyError::TooLarge)
+        );
+
+        let resp_chunked = client
+            .get(format!("http://{chunked_addr}/chunked-over"))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp_chunked.content_length().is_none());
+        assert_eq!(
+            read_upstream_body_limited(resp_chunked, 64).await,
+            Err(UpstreamBodyError::TooLarge)
+        );
+
+        // 2. End-to-end: oversized upstream response to /api/chat returns 502
+        let cfg = ChatConfig {
+            anthropic_api_key: Some("sk-ant-test".to_string()),
+            anthropic_api_url: format!("{base}/v1/messages"),
+            upstream_url: None,
+            ..Default::default()
+        };
+        let app = build_app_with_chat(ChatState::new(cfg));
+        let (st, _, body) = post_chat(
+            &app,
+            json!({"messages": [{"role": "user", "content": "Show HI"}]}),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["detail"], "upstream response too large");
     }
 }
