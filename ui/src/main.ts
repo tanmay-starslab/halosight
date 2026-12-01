@@ -958,6 +958,8 @@ function bootstrap(): void {
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
   let openMockSps = (): void => {};
+  let openPpxfToolkit = (_opts?: { fullWindow?: boolean; preset?: string }): void => {};
+  let openProspectorToolkit = (_opts?: { popout?: boolean; preset?: string | null }): void => {};
   let openSedFitter = (): void => {};
   let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
@@ -1429,6 +1431,18 @@ function bootstrap(): void {
     'mockSps',
     () => import('./components/MockSpsModal'),
     (m) => new m.MockSpsModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const ppxfToolkitModal = createLazyModal(
+    'ppxfToolkit',
+    () => import('./components/PpxfToolkitModal'),
+    (m) => new m.PpxfToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const prospectorToolkitModal = createLazyModal(
+    'prospectorToolkit',
+    () => import('./components/ProspectorToolkitModal'),
+    (m) => new m.ProspectorToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const sedFitterModal = createLazyModal(
@@ -2428,6 +2442,14 @@ function bootstrap(): void {
         return true;
       case 'mock-sps':
         openMockSps();
+        return true;
+      case 'ppxf':
+      case 'ppxf-toolkit':
+        openPpxfToolkit({ preset: presetId ?? undefined });
+        return true;
+      case 'prospector':
+      case 'prospector-toolkit':
+        openProspectorToolkit({ preset: presetId ?? null });
         return true;
       case 'lensing':
       case 'lensing-phase-space':
@@ -3576,6 +3598,14 @@ function bootstrap(): void {
     void mockSpsModal.open();
   };
 
+  openPpxfToolkit = (opts?: { fullWindow?: boolean; preset?: string }) => {
+    void ppxfToolkitModal.open(opts);
+  };
+
+  openProspectorToolkit = (opts?: { popout?: boolean; preset?: string | null }) => {
+    void prospectorToolkitModal.open(opts);
+  };
+
   openSedFitter = () => {
     void sedFitterModal.open();
   };
@@ -4553,6 +4583,8 @@ function bootstrap(): void {
     onOpenPdrAstrochem: () => openPdrAstrochem(),
     onOpenGalacticDynamics: () => openGalacticDynamics(),
     onOpenMockSps: () => openMockSps(),
+    onOpenPpxfToolkit: () => openPpxfToolkit(),
+    onOpenProspectorToolkit: () => openProspectorToolkit(),
     onOpenSedFitter: () => openSedFitter(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenScaleLadder: () => openScaleLadder(),

@@ -63,6 +63,8 @@ export type LabHubActionKey =
   | 'onOpenPdrAstrochem'
   | 'onOpenGalacticDynamics'
   | 'onOpenMockSps'
+  | 'onOpenPpxfToolkit'
+  | 'onOpenProspectorToolkit'
   | 'onOpenSedFitter'
   | 'onOpenTimeSeries'
   | 'onOpenScaleLadder'
@@ -391,6 +393,24 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'jwst-prism',
     keywords: ['sps', 'sed', 'stellar population', 'dust', 'attenuation'],
+  },
+  {
+    id: 'ppxf-toolkit',
+    actionKey: 'onOpenPpxfToolkit',
+    title: 'pPXF Kinematics Studio',
+    description: 'Fit Gauss-Hermite stellar LOSVD and nebular emission lines.',
+    category: 'cgm-spectroscopy',
+    icon: 'jwst-prism',
+    keywords: ['ppxf', 'losvd', 'kinematics', 'gauss-hermite', 'sigma', 'cappellari', 'emission'],
+  },
+  {
+    id: 'prospector-toolkit',
+    actionKey: 'onOpenProspectorToolkit',
+    title: 'Prospector SED Studio',
+    description: 'Dual-engine FSPS SED modeling, continuity SFH, and dynesty script export.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['prospector', 'fsps', 'sed', 'sfh', 'dynesty', 'kriek', 'agn'],
   },
   {
     id: 'sed-fitter',
