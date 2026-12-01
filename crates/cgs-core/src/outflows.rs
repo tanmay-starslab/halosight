@@ -854,8 +854,8 @@ fn resolve_galaxy_meta(snap: &GasSnapshot, req: &OutflowAnalysisRequest) -> Reso
         10.0_f64.powf((0.30 * (log_m - 10.0)).clamp(-1.0, 0.45))
     };
 
-    // Characteristic circular velocity at r ~ 2 R_sf (or 0.1 R_vir)
-    let r_vc = (2.0 * r_sf_kpc).clamp(3.0, 0.15 * rvir_kpc);
+    // Characteristic circular velocity at r ~ 2 R_sf (or 0.15 R_vir)
+    let r_vc = (2.0 * r_sf_kpc).clamp(3.0, (0.15 * rvir_kpc).max(3.0));
     let m_dm_enc = m200c_msun * nfw_enclosed_fraction(r_vc, rvir_kpc, c200);
     let m_enc = m_dm_enc + 0.85 * m_star_msun;
     let v_circ_kms = (G_KPC_KMS2_PER_MSUN * m_enc / r_vc).sqrt().clamp(30.0, 600.0);
@@ -960,22 +960,35 @@ pub fn compute_loading_profiles(
         .n_radial_bins
         .unwrap_or(DEFAULT_RADIAL_BINS)
         .clamp(6, 48);
-    let r_min = req.r_min_kpc.unwrap_or(DEFAULT_R_MIN_KPC).clamp(0.2, 50.0);
+    let r_min = req
+        .r_min_kpc
+        .filter(|v| v.is_finite())
+        .unwrap_or(DEFAULT_R_MIN_KPC)
+        .clamp(0.2, 50.0);
     let default_rmax = (0.45 * meta.rvir_kpc).clamp(20.0, 100.0);
     let r_max = req
         .r_max_kpc
+        .filter(|v| v.is_finite())
         .unwrap_or(default_rmax)
         .max(r_min + 2.0)
         .min(300.0);
     let dr = (r_max - r_min) / (n_bins as f64);
 
-    let cone_deg = req.cone_half_angle_deg.unwrap_or(60.0).clamp(15.0, 90.0);
+    let cone_deg = req
+        .cone_half_angle_deg
+        .filter(|v| v.is_finite())
+        .unwrap_or(60.0)
+        .clamp(15.0, 90.0);
     let cos_cone_min = if cone_deg >= 89.9 {
         0.0
     } else {
         cone_deg.to_radians().cos()
     };
-    let v_cut = req.v_cut_kms.unwrap_or(25.0).clamp(0.0, 600.0);
+    let v_cut = req
+        .v_cut_kms
+        .filter(|v| v.is_finite())
+        .unwrap_or(25.0)
+        .clamp(0.0, 600.0);
 
     let n = snap.len();
     let chunk_size = (n / rayon::current_num_threads().max(1)).clamp(512, 8192);
@@ -1293,15 +1306,24 @@ pub fn compute_bernoulli_diagnostics(
     let t0 = Instant::now();
     let meta = resolve_galaxy_meta(snap, req);
     let map_size = req.map_size.unwrap_or(DEFAULT_MAP_SIZE).clamp(32, 128);
-    let r_min = req.r_min_kpc.unwrap_or(DEFAULT_R_MIN_KPC).clamp(0.2, 50.0);
+    let r_min = req
+        .r_min_kpc
+        .filter(|v| v.is_finite())
+        .unwrap_or(DEFAULT_R_MIN_KPC)
+        .clamp(0.2, 50.0);
     let default_rmax = (0.45 * meta.rvir_kpc).clamp(20.0, 100.0);
     let r_max = req
         .r_max_kpc
+        .filter(|v| v.is_finite())
         .unwrap_or(default_rmax)
         .max(r_min + 2.0)
         .min(300.0);
     let half_extent = r_max;
-    let v_cut = req.v_cut_kms.unwrap_or(25.0).clamp(0.0, 600.0);
+    let v_cut = req
+        .v_cut_kms
+        .filter(|v| v.is_finite())
+        .unwrap_or(25.0)
+        .clamp(0.0, 600.0);
 
     let npix = map_size * map_size;
     let mut w_map = vec![0.0_f64; npix];
@@ -3575,5 +3597,42 @@ mod tests {
             col_rec / col_exact,
             rel_err * 100.0
         );
+    }
+
+    #[test]
+    fn dwarf_halo_rvir_between_15_and_20_kpc_does_not_panic() {
+        let mut snap = build_uniform_foreground_slab(0.05, 1.0e4, 0.3, 80.0, 5.0, 2.0, 2.0, 6, 3, 0.5);
+        snap.meta.rvir_kpc = 18.0; // 0.15 * 18.0 = 2.7 < 3.0 previously panicked in f64::clamp
+        let req = OutflowAnalysisRequest::default();
+
+        let loading = compute_loading_profiles(&snap, &req);
+        assert!((loading.rvir_kpc - 18.0).abs() < 1e-9);
+        assert!(loading.v_circ_kms.is_finite() && loading.v_circ_kms > 0.0);
+
+        let bern = compute_bernoulli_diagnostics(&snap, &req);
+        assert!(bern.half_extent_kpc.is_finite() && bern.half_extent_kpc > 0.0);
+    }
+
+    #[test]
+    fn nan_radial_bounds_in_request_do_not_panic() {
+        let snap = build_uniform_foreground_slab(0.05, 1.0e4, 0.5, 100.0, 6.0, 2.0, 2.0, 6, 3, 0.5);
+        let req = OutflowAnalysisRequest {
+            r_min_kpc: Some(f64::NAN),
+            r_max_kpc: Some(f64::NAN),
+            cone_half_angle_deg: Some(f64::NAN),
+            v_cut_kms: Some(f64::NAN),
+            ..Default::default()
+        };
+
+        let loading = compute_loading_profiles(&snap, &req);
+        assert!(loading.r_min_kpc.is_finite());
+        assert!(loading.r_max_kpc.is_finite());
+        assert!(loading.r_min_kpc < loading.r_max_kpc);
+        assert!(loading.ref_radius_kpc.is_finite());
+        assert!(loading.cone_half_angle_deg.is_finite());
+        assert!(loading.v_cut_kms.is_finite());
+
+        let bern = compute_bernoulli_diagnostics(&snap, &req);
+        assert!(bern.half_extent_kpc.is_finite() && bern.half_extent_kpc > 0.0);
     }
 }
