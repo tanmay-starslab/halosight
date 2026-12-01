@@ -1530,11 +1530,7 @@ pub fn format_galactic_dynamics_csv(result: &GalacticDynamicsResult) -> String {
 }
 
 fn escape_latex_cell(s: &str) -> String {
-    s.replace('\\', "\\textbackslash ")
-        .replace('&', "\\&")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
-        .replace('#', "\\#")
+    crate::vo_interop::escape_latex(s)
 }
 
 /// Format a publication-ready AASTeX `deluxetable*` summarizing orbital elements and Gaia DR3 benchmarks.

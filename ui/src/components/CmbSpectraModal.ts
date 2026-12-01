@@ -365,7 +365,6 @@ function fmtSciShort(val: number): string {
 
 export class CmbSpectraModal {
   private _focusTrap: ModalFocusTrap | null = null;
-  private _unsubStore: (() => void) | null = null;
   private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
@@ -397,7 +396,10 @@ export class CmbSpectraModal {
   private bbCanvas!: HTMLCanvasElement;
   private lensCanvas!: HTMLCanvasElement;
 
+  private abortCtrl: AbortController | null = null;
+  private needsRefresh = false;
   private resizeObserver: ResizeObserver | null = null;
+  private unsubStore: (() => void) | null = null;
 
   constructor(private opts: CmbSpectraModalOptions = {}) {
     this.el = document.createElement('div');
@@ -406,7 +408,7 @@ export class CmbSpectraModal {
     this.renderShell();
     this.bindEvents();
 
-    this._unsubStore = store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -426,8 +428,9 @@ export class CmbSpectraModal {
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
     this.syncTabButtons();
-    if (!this.data || !this.benchmarks) {
-      void this.refreshAll(true);
+    if (this.needsRefresh || !this.data || !this.benchmarks) {
+      this.needsRefresh = false;
+      void this.refreshAll(!this.benchmarks);
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
@@ -438,10 +441,36 @@ export class CmbSpectraModal {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.cancelPendingRequests(true);
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  dispose(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.openFlag = false;
+    this.cancelPendingRequests(true);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+  }
+
+  private cancelPendingRequests(markDirty = false): void {
+    const hadPending = this.fetchTimer !== null || this.abortCtrl !== null;
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.reqSeq += 1;
+    if (hadPending && markDirty) {
+      this.needsRefresh = true;
+    }
   }
 
   private renderShell(): void {
@@ -943,6 +972,10 @@ export class CmbSpectraModal {
   }
 
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
+    this.needsRefresh = false;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Computing...';
     try {
@@ -950,21 +983,25 @@ export class CmbSpectraModal {
         fetch(`${API_BASE}/api/cmb/analyze`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
           body: JSON.stringify(this.buildRequestPayload()),
         }),
       ];
       if (loadBenchmarks || !this.benchmarks) {
-        tasks.push(fetch(`${API_BASE}/api/cmb/benchmarks`));
+        tasks.push(fetch(`${API_BASE}/api/cmb/benchmarks`, { signal: ctrl.signal }));
       }
       const resps = await Promise.all(tasks);
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
 
       if (!resps[0].ok) {
         throw new Error(`HTTP ${resps[0].status}`);
       }
       const analysis = (await resps[0].json()) as CmbSpectraResult;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       if (resps[1] && resps[1].ok) {
-        this.benchmarks = (await resps[1].json()) as CmbBenchmarksBundle;
+        const bench = (await resps[1].json()) as CmbBenchmarksBundle;
+        if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+        this.benchmarks = bench;
       }
       this.data = analysis;
       this.statusEl.textContent = `${analysis.elapsed_ms.toFixed(1)} ms | ℓ ≤ 4000`;
@@ -973,9 +1010,11 @@ export class CmbSpectraModal {
       this.updateDynamicBadges();
       this.redrawActiveTab();
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('CMB Spectra request failed', String(err));
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
@@ -2376,8 +2415,8 @@ export class CmbSpectraModal {
     this._focusTrap = null;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
-    this._unsubStore?.();
-    this._unsubStore = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
     this.el.remove();
   }
 }

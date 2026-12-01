@@ -16,6 +16,7 @@ import { ExplorerHud } from './components/ExplorerHud';
 import type { ExportContext } from './components/ExportModal';
 import type { FigureComposerContext } from './components/FigureComposerModal';
 import { FitsWorkspace } from './components/FitsWorkspace';
+import type { HodSurveyPresetId } from './components/HalotoolsToolkitModal';
 import { mountIconSprite } from './components/IconSprite';
 import { LabsHubModal, type LabsHubActions } from './components/LabsHubModal';
 import type { MacroPreviewTabId } from './components/MacroRecorderModal';
@@ -979,7 +980,7 @@ function bootstrap(): void {
   let openMultiSimCompare = (): void => {};
   let openTridentYtToolkit = (_opts?: { popout?: boolean }): void => {};
   let openSwiftToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
-  let openHalotoolsToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
   let openVoigtLab = (): void => {};
   let openVpfitToolkit = (_opts?: { preset?: string | null; popout?: boolean }): void => {};
@@ -2772,6 +2773,7 @@ function bootstrap(): void {
       case 'multisim-compare':
         openMultiSimCompare();
         return true;
+      case 'trident':
       case 'trident-yt':
       case 'tridentyt':
       case 'trident-yt-toolkit':
@@ -2786,7 +2788,9 @@ function bootstrap(): void {
       case 'halotools':
       case 'halomod':
       case 'halotools-toolkit':
-        openHalotoolsToolkit();
+        openHalotoolsToolkit(
+          presetId ? { presetId: presetId as HodSurveyPresetId } : undefined,
+        );
         return true;
       case 'galpy-gala':
       case 'galpy':
@@ -3918,7 +3922,7 @@ function bootstrap(): void {
     void swiftToolkitModal.open(opts);
   };
 
-  openHalotoolsToolkit = (opts?: { popout?: boolean }) => {
+  openHalotoolsToolkit = (opts?: { popout?: boolean; presetId?: HodSurveyPresetId }) => {
     void halotoolsToolkitModal.open(opts);
   };
 

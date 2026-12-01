@@ -380,7 +380,6 @@ function downloadBlob(blob: Blob, filename: string): void {
 
 export class DiskIsmModal {
   private _focusTrap: ModalFocusTrap | null = null;
-  private _unsubStore: (() => void) | null = null;
   private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private isOpen = false;
@@ -412,7 +411,9 @@ export class DiskIsmModal {
   private rotSubEl!: HTMLElement;
   private radSubEl!: HTMLElement;
 
+  private abortCtrl: AbortController | null = null;
   private ro: ResizeObserver | null = null;
+  private unsubStore: (() => void) | null = null;
 
   constructor(private opts: DiskIsmModalOptions = {}) {
     ensureDiskIsmStyles();
@@ -422,7 +423,7 @@ export class DiskIsmModal {
     this.el.dataset.modal = 'disk-ism';
     this.renderShell();
 
-    this._unsubStore = store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.isOpen && changed.has('theme')) {
         this.drawAllPanels();
       }
@@ -451,9 +452,27 @@ export class DiskIsmModal {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.isOpen = false;
+    this.cancelPendingRequests();
     if (!opts?.silent) uisfx.play('popover-close');
     this.el.classList.remove('open');
     this.opts.onClose?.();
+  }
+
+  dispose(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.isOpen = false;
+    this.cancelPendingRequests();
+    this.ro?.disconnect();
+    this.ro = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+  }
+
+  private cancelPendingRequests(): void {
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.reqSeq += 1;
   }
 
   isModalOpen(): boolean {
@@ -621,6 +640,9 @@ export class DiskIsmModal {
   }
 
   private async refreshAll(): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.loading = true;
     this.errorMsg = null;
@@ -629,15 +651,18 @@ export class DiskIsmModal {
     const subhaloId = this.inferActiveSubhaloId();
     try {
       const [kin, h2] = await Promise.all([
-        fetchGalaxyKinematics({ subhalo_id: subhaloId, fallback_preset: 'demo-cgm' }),
-        fetchHiH2Analysis({
-          model: this.model,
-          pixel_kpc: 1.0,
-          subhalo_id: subhaloId,
-          fallback_preset: 'demo-cgm',
-        }),
+        fetchGalaxyKinematics({ subhalo_id: subhaloId, fallback_preset: 'demo-cgm' }, { signal: ctrl.signal }),
+        fetchHiH2Analysis(
+          {
+            model: this.model,
+            pixel_kpc: 1.0,
+            subhalo_id: subhaloId,
+            fallback_preset: 'demo-cgm',
+          },
+          { signal: ctrl.signal },
+        ),
       ]);
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.kinematics = kin;
       this.hih2 = h2;
       this.loading = false;
@@ -645,7 +670,7 @@ export class DiskIsmModal {
       this.updateStatusBar();
       requestAnimationFrame(() => this.drawAllPanels());
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.loading = false;
       this.errorMsg = err instanceof Error ? err.message : String(err);
       this.updateStatusBar();
@@ -653,19 +678,25 @@ export class DiskIsmModal {
   }
 
   private async refreshHiH2Only(): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.loading = true;
     this.errorMsg = null;
     this.updateStatusBar();
     const subhaloId = this.inferActiveSubhaloId();
     try {
-      const h2 = await fetchHiH2Analysis({
-        model: this.model,
-        pixel_kpc: 1.0,
-        subhalo_id: subhaloId,
-        fallback_preset: 'demo-cgm',
-      });
-      if (seq !== this.reqSeq) return;
+      const h2 = await fetchHiH2Analysis(
+        {
+          model: this.model,
+          pixel_kpc: 1.0,
+          subhalo_id: subhaloId,
+          fallback_preset: 'demo-cgm',
+        },
+        { signal: ctrl.signal },
+      );
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.hih2 = h2;
       this.loading = false;
       this.syncHeaderAndPills();
@@ -675,7 +706,7 @@ export class DiskIsmModal {
         this.drawKsPanel();
       });
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.loading = false;
       this.errorMsg = err instanceof Error ? err.message : String(err);
       this.updateStatusBar();
@@ -1472,8 +1503,8 @@ export class DiskIsmModal {
     this._focusTrap = null;
     this.ro?.disconnect();
     this.ro = null;
-    this._unsubStore?.();
-    this._unsubStore = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
     this.el.remove();
   }
 }

@@ -266,7 +266,6 @@ function fmtSigned(v: number, digits = 0): string {
 
 export class MlPhaseSpaceModal {
   private _focusTrap: ModalFocusTrap | null = null;
-  private _unsubStore: (() => void) | null = null;
   private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openState = false;
@@ -288,8 +287,13 @@ export class MlPhaseSpaceModal {
   private loading = false;
   private errorMsg: string | null = null;
   private abortCtrl: AbortController | null = null;
+  private anomAbortCtrl: AbortController | null = null;
+  private anomReqSeq = 0;
   private anomDebounceTimer: number | null = null;
+  private needsClusterRefresh = false;
+  private needsAnomRefresh = false;
   private resizeObserver: ResizeObserver | null = null;
+  private unsubStore: (() => void) | null = null;
 
   private scatterCanvas!: HTMLCanvasElement;
   private diagCanvas!: HTMLCanvasElement;
@@ -328,7 +332,7 @@ export class MlPhaseSpaceModal {
     this.renderShell();
     this.bindEvents();
 
-    this._unsubStore = store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openState && (changed.has('theme') || changed.has('colorblindSafe'))) {
         requestAnimationFrame(() => this.redrawAll());
       }
@@ -343,6 +347,7 @@ export class MlPhaseSpaceModal {
     this.el.setAttribute('aria-hidden', 'false');
     if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
     (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+    const presetChanged = Boolean(initialPreset && initialPreset !== this.preset);
     if (initialPreset) {
       this.preset = initialPreset;
       if (this.presetSelectEl) this.presetSelectEl.value = initialPreset;
@@ -350,8 +355,14 @@ export class MlPhaseSpaceModal {
     this.openState = true;
     this.el.classList.add('open');
     uisfx.play('popover-open');
-    if (!this.result) {
+    if (presetChanged || this.needsClusterRefresh || !this.result) {
+      this.needsClusterRefresh = false;
+      this.needsAnomRefresh = false;
       void this.runClusterAnalysis();
+    } else if (this.needsAnomRefresh) {
+      this.needsAnomRefresh = false;
+      requestAnimationFrame(() => this.redrawAll());
+      void this.refreshAnomaliesOnly();
     } else {
       requestAnimationFrame(() => this.redrawAll());
     }
@@ -364,9 +375,41 @@ export class MlPhaseSpaceModal {
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
-    this.abortCtrl?.abort();
+    this.cancelPendingRequests(true);
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  dispose(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.openState = false;
+    this.cancelPendingRequests(true);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+  }
+
+  private cancelPendingRequests(markDirty = false): void {
+    const hadClusterPending = this.abortCtrl !== null;
+    const hadAnomPending = this.anomDebounceTimer !== null || this.anomAbortCtrl !== null;
+    if (this.anomDebounceTimer !== null) {
+      window.clearTimeout(this.anomDebounceTimer);
+      this.anomDebounceTimer = null;
+    }
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.anomAbortCtrl?.abort();
+    this.anomAbortCtrl = null;
+    this.anomReqSeq += 1;
+    if (hadClusterPending) {
+      this.loading = false;
+      if (markDirty) this.needsClusterRefresh = true;
+    }
+    if (hadAnomPending && markDirty) {
+      this.needsAnomRefresh = true;
+    }
   }
 
   private renderShell(): void {
@@ -758,9 +801,11 @@ export class MlPhaseSpaceModal {
   }
 
   private async runClusterAnalysis(): Promise<void> {
-    this.abortCtrl?.abort();
+    this.cancelPendingRequests();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
+    this.needsClusterRefresh = false;
+    this.needsAnomRefresh = false;
     this.loading = true;
     this.errorMsg = null;
     this.statusTextEl.textContent = 'Running pure-Rust ML phase-space clustering, PCA, manifold & Bayesian anomalies...';
@@ -829,6 +874,8 @@ export class MlPhaseSpaceModal {
       this.loading = false;
       this.errorMsg = err instanceof Error ? err.message : 'ML analysis failed';
       this.statusTextEl.textContent = `Error: ${this.errorMsg}`;
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
@@ -837,11 +884,17 @@ export class MlPhaseSpaceModal {
       void this.runClusterAnalysis();
       return;
     }
+    this.anomAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.anomAbortCtrl = ctrl;
+    this.needsAnomRefresh = false;
+    const seq = ++this.anomReqSeq;
     const objCtx = this.activeObjectContext();
     try {
       const resp = await fetch(`${API_BASE}/api/ml/anomalies`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           preset: this.preset,
           scaling: this.scaling,
@@ -855,8 +908,10 @@ export class MlPhaseSpaceModal {
           ...objCtx,
         }),
       });
+      if (ctrl.signal.aborted || seq !== this.anomReqSeq) return;
       if (!resp.ok) return;
       const anom = (await resp.json()) as MlAnomalyResult;
+      if (ctrl.signal.aborted || seq !== this.anomReqSeq) return;
       this.anomalyResult = anom;
       // Sync live per-point probabilities into scatter points
       if (this.result && anom.per_point_outlier_prob.length === this.result.points.length) {
@@ -880,7 +935,10 @@ export class MlPhaseSpaceModal {
       this.redrawAll();
       this.statusTextEl.textContent = `Updated Bayesian outlier prior (eps_out = ${this.outlierPrior.toFixed(2)}) in ${anom.elapsed_ms.toFixed(1)} ms | ${anom.flagged_count} flagged`;
     } catch {
+      if (ctrl.signal.aborted || seq !== this.anomReqSeq) return;
       // ignore transient slider error
+    } finally {
+      if (this.anomAbortCtrl === ctrl) this.anomAbortCtrl = null;
     }
   }
 
@@ -2092,8 +2150,8 @@ export class MlPhaseSpaceModal {
     this._focusTrap = null;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
-    this._unsubStore?.();
-    this._unsubStore = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
     this.el.remove();
   }
 }

@@ -120,6 +120,59 @@ describe('ExternalToolkitSpec registry', () => {
     assert.equal(normalizeToolkitId('bagpipes-toolkit'), 'bagpipes');
   });
 
+  it('has zero duplicate IDs across all 30 toolkits and round-trips every deepLinkLabId and *-toolkit alias', () => {
+    const combined = [...FLAGSHIP_TOOLKIT_SPECS, ...EXTENDED_TOOLKIT_SPECS];
+    assert.equal(combined.length, 30, 'Expected all 30 Dual-Engine toolkits across flagship + extended');
+
+    const seenIds = new Set<string>();
+    for (const spec of combined) {
+      assert.ok(!seenIds.has(spec.id), `Duplicate toolkit id "${spec.id}" in registry`);
+      seenIds.add(spec.id);
+      assert.ok(spec.deepLinkLabId, `Toolkit "${spec.id}" must declare deepLinkLabId`);
+      assert.equal(
+        normalizeToolkitId(spec.deepLinkLabId),
+        spec.id,
+        `deepLinkLabId "${spec.deepLinkLabId}" must round-trip to "${spec.id}"`,
+      );
+      assert.equal(
+        normalizeToolkitId(`${spec.id}-toolkit`),
+        spec.id,
+        `Alias "${spec.id}-toolkit" must normalize to "${spec.id}"`,
+      );
+    }
+    assert.equal(getToolkitRegistry().length, 30);
+
+    const explicitAliases: ReadonlyArray<readonly [string, string]> = [
+      ['cloudy-toolkit', 'cloudy'],
+      ['cloudy-studio', 'cloudy'],
+      ['prospector-toolkit', 'prospector'],
+      ['galfit-toolkit', 'galfit'],
+      ['statmorph', 'galfit'],
+      ['ppxf-toolkit', 'ppxf'],
+      ['skirt-toolkit', 'skirt'],
+      ['phoebe-toolkit', 'phoebe'],
+      ['emcee-dynesty', 'emcee-dynesty'],
+      ['emcee-dynesty-toolkit', 'emcee-dynesty'],
+      ['arepo-sublink', 'arepo-sublink'],
+      ['arepo-sublink-toolkit', 'arepo-sublink'],
+      ['lenstronomy', 'lenstronomy'],
+      ['lenstronomy-toolkit', 'lenstronomy'],
+      ['camb-class', 'camb-class'],
+      ['camb-class-toolkit', 'camb-class'],
+      ['ramses-pymses', 'ramses'],
+      ['ramses-toolkit', 'ramses'],
+      ['enzo-grackle', 'enzo-grackle'],
+      ['enzo-grackle-toolkit', 'enzo-grackle'],
+    ];
+    for (const [alias, canonical] of explicitAliases) {
+      assert.equal(
+        normalizeToolkitId(alias),
+        canonical,
+        `Expected alias "${alias}" to normalize to "${canonical}"`,
+      );
+    }
+  });
+
   it('enforces UI typography invariants (zero middle dots, zero raw ASCII math)', () => {
     const forbiddenDots = ['\u00b7', '\u2022'];
     const rawMathTokens = ['log_10', 'M_sun', 'cm^-2'];
@@ -314,18 +367,26 @@ describe('?toolkit=<id> pop-out routing and BroadcastChannel sync', () => {
     assert.ok(mainSrc.includes('onFitsChange:'), 'main.ts must wire FitsWorkspace onFitsChange for fitsPath sync');
     assert.ok(mainSrc.includes('fitsPath: activeFitsPath'), 'main.ts must include activeFitsPath in broadcastState and setStateProvider');
 
-    // Every flagship deepLinkLabId must have a matching case in openLabByDeepLinkId
+    // Every built-in toolkit deepLinkLabId (all 30) must have a matching case in openLabByDeepLinkId
     const openLabStart = mainSrc.indexOf('const openLabByDeepLinkId');
     const openLabEnd = mainSrc.indexOf('const captureCurrentProjectBundle');
     assert.ok(openLabStart >= 0 && openLabEnd > openLabStart, 'openLabByDeepLinkId block must exist in main.ts');
     const openLabSwitch = mainSrc.slice(openLabStart, openLabEnd);
-    for (const spec of FLAGSHIP_TOOLKIT_SPECS) {
+    for (const spec of [...FLAGSHIP_TOOLKIT_SPECS, ...EXTENDED_TOOLKIT_SPECS]) {
       if (!spec.deepLinkLabId) continue;
       assert.ok(
         openLabSwitch.includes(`case '${spec.deepLinkLabId}':`),
-        `openLabByDeepLinkId must route flagship toolkit ${spec.id} (${spec.deepLinkLabId})`,
+        `openLabByDeepLinkId must route toolkit ${spec.id} (${spec.deepLinkLabId})`,
       );
     }
+    assert.ok(
+      openLabSwitch.includes("case 'trident':"),
+      "openLabByDeepLinkId must handle ?lab=trident via case 'trident':",
+    );
+    assert.ok(
+      openLabSwitch.includes('openHalotoolsToolkit(\n          presetId ? { presetId: presetId as HodSurveyPresetId } : undefined,'),
+      'openLabByDeepLinkId must forward presetId to openHalotoolsToolkit',
+    );
 
     // ToolkitPopoutView stacking, landmark, focus-preserving slot updates, and finite-safe KPI formatting
     const zMatch = popoutSrc.match(/\.cgs-toolkit-popout\s*\{[\s\S]*?z-index:\s*(\d+)/);

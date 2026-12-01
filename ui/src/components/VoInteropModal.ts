@@ -612,6 +612,8 @@ export class VoInteropModal {
   private activeSurveys = new Set<string>(['COS-Halos']);
   private activeModules = new Set<string>(['radial', 'voronoi']);
   private includeVoInterop = true;
+  private abortCtrls = new Map<string, AbortController>();
+  private reqSeqs = new Map<string, number>();
 
   private subtitleEl!: HTMLElement;
   private footerStatusEl!: HTMLElement;
@@ -669,10 +671,39 @@ export class VoInteropModal {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
+    this.abortAllRequests();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  dispose(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.openState = false;
+    this.abortAllRequests();
+  }
+
+  private beginFetch(channel: string): { ctrl: AbortController; seq: number } {
+    this.abortCtrls.get(channel)?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrls.set(channel, ctrl);
+    const seq = (this.reqSeqs.get(channel) ?? 0) + 1;
+    this.reqSeqs.set(channel, seq);
+    return { ctrl, seq };
+  }
+
+  private isFetchCurrent(channel: string, ctrl: AbortController, seq: number): boolean {
+    return !ctrl.signal.aborted && this.reqSeqs.get(channel) === seq;
+  }
+
+  private abortAllRequests(): void {
+    for (const [channel, ctrl] of this.abortCtrls) {
+      ctrl.abort();
+      this.reqSeqs.set(channel, (this.reqSeqs.get(channel) ?? 0) + 1);
+    }
+    this.abortCtrls.clear();
   }
 
   private syncDefaultsFromActiveScale(): void {
@@ -1212,15 +1243,19 @@ export class VoInteropModal {
   }
 
   private async fetchVotablePreview(): Promise<void> {
+    const { ctrl, seq } = this.beginFetch('votable');
     this.votMetaEl.textContent = 'Building IVOA VOTable 1.4 XML...';
     try {
       const res = await fetch(`${API_BASE}/api/vo/votable`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(this.buildVotableRequestBody(this.votableKind, 'json')),
       });
+      if (!this.isFetchCurrent('votable', ctrl, seq)) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as VotableJsonEnvelope;
+      if (!this.isFetchCurrent('votable', ctrl, seq)) return;
       this.lastVotable = data;
       this.votMetaEl.textContent = `${data.table_name} | ${data.row_count} rows | ${data.field_count} IVOA fields (${data.filename})`;
       this.votUcdRowEl.innerHTML = data.fields
@@ -1236,6 +1271,7 @@ export class VoInteropModal {
           : data.xml;
       this.votPreviewEl.textContent = preview;
     } catch (err) {
+      if (!this.isFetchCurrent('votable', ctrl, seq)) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.votMetaEl.textContent = `VOTable generation unavailable (${msg})`;
       this.votPreviewEl.textContent = `Could not contact /api/vo/votable: ${msg}`;
@@ -1268,13 +1304,17 @@ export class VoInteropModal {
   }
 
   private async inspectUploadedVotable(file: File): Promise<void> {
+    const { ctrl, seq } = this.beginFetch('votable-parse');
     try {
       const xml = await file.text();
+      if (!this.isFetchCurrent('votable-parse', ctrl, seq)) return;
       const res = await fetch(`${API_BASE}/api/vo/votable/parse`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({ xml, max_preview_rows: 15 }),
       });
+      if (!this.isFetchCurrent('votable-parse', ctrl, seq)) return;
       const json = (await res.json()) as {
         ok?: boolean;
         table_name?: string;
@@ -1282,6 +1322,7 @@ export class VoInteropModal {
         fields?: VotableFieldMeta[];
         error?: string;
       };
+      if (!this.isFetchCurrent('votable-parse', ctrl, seq)) return;
       if (!res.ok || !json.ok) {
         this.votParseStatusEl.textContent = `Parse error: ${json.error || `HTTP ${res.status}`}`;
         this.votParseStatusEl.className = 'vo-status-msg warn';
@@ -1292,6 +1333,7 @@ export class VoInteropModal {
       this.votParseStatusEl.className = 'vo-status-msg ok';
       this.setFooterStatus(`Parsed uploaded VOTable (${file.name})`, 'ok');
     } catch (err) {
+      if (!this.isFetchCurrent('votable-parse', ctrl, seq)) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.votParseStatusEl.textContent = `Failed to read VOTable: ${msg}`;
       this.votParseStatusEl.className = 'vo-status-msg warn';
@@ -1299,13 +1341,17 @@ export class VoInteropModal {
   }
 
   private async fetchSampStatus(): Promise<void> {
+    const { ctrl, seq } = this.beginFetch('samp-status');
     try {
-      const res = await fetch(`${API_BASE}/api/vo/samp/status`);
+      const res = await fetch(`${API_BASE}/api/vo/samp/status`, { signal: ctrl.signal });
+      if (!this.isFetchCurrent('samp-status', ctrl, seq)) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const status = (await res.json()) as SampStatusPayload;
+      if (!this.isFetchCurrent('samp-status', ctrl, seq)) return;
       this.lastSampStatus = status;
       this.renderSampStatus(status);
     } catch (err) {
+      if (!this.isFetchCurrent('samp-status', ctrl, seq)) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.renderSampStatus({
         hub_detected: false,
@@ -1372,13 +1418,17 @@ export class VoInteropModal {
       if (rows.length > 0) payload.catalog_rows = rows.slice(0, 500);
     }
 
+    const { ctrl, seq } = this.beginFetch('samp-broadcast');
     try {
       const res = await fetch(`${API_BASE}/api/vo/samp/broadcast`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(payload),
       });
+      if (!this.isFetchCurrent('samp-broadcast', ctrl, seq)) return;
       const data = (await res.json()) as SampBroadcastPayload;
+      if (!this.isFetchCurrent('samp-broadcast', ctrl, seq)) return;
       const lines = [
         `MType: ${data.mtype}`,
         `Status: ${data.status_message}`,
@@ -1398,6 +1448,7 @@ export class VoInteropModal {
         void this.fetchSampStatus();
       }
     } catch (err) {
+      if (!this.isFetchCurrent('samp-broadcast', ctrl, seq)) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.sampLogEl.textContent = `SAMP broadcast request failed: ${msg}`;
       this.setFooterStatus(`SAMP request error: ${msg}`, 'warn');
@@ -1488,19 +1539,24 @@ export class VoInteropModal {
       )
       .join('');
 
+    const { ctrl, seq } = this.beginFetch('session-export');
     try {
       const res = await fetch(`${API_BASE}/api/vo/session/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(payload),
       });
+      if (!this.isFetchCurrent('session-export', ctrl, seq)) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const bundle = (await res.json()) as SessionBundleResponse;
+      if (!this.isFetchCurrent('session-export', ctrl, seq)) return;
       this.lastSessionBundle = bundle;
       this.sessionHashEl.textContent = `SHA-256: ${bundle.sha256_fingerprint.slice(0, 16)}...`;
       this.sessionHashEl.title = bundle.sha256_fingerprint;
       this.sessionPreviewEl.textContent = JSON.stringify(bundle, null, 2);
     } catch (err) {
+      if (!this.isFetchCurrent('session-export', ctrl, seq)) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.sessionHashEl.textContent = 'SHA-256: offline fallback';
       this.sessionPreviewEl.textContent = JSON.stringify(
@@ -1574,13 +1630,17 @@ export class VoInteropModal {
       return;
     }
 
+    const { ctrl, seq } = this.beginFetch('session-validate');
     try {
       const res = await fetch(`${API_BASE}/api/vo/session/validate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(parsed),
       });
+      if (!this.isFetchCurrent('session-validate', ctrl, seq)) return;
       const report = (await res.json()) as SessionValidationResponse;
+      if (!this.isFetchCurrent('session-validate', ctrl, seq)) return;
       if (!report.valid || !report.normalized_bundle) {
         this.sessionValStatusEl.textContent = `Validation failed: ${report.errors.join(' | ') || 'Invalid bundle'}`;
         this.sessionValStatusEl.className = 'vo-status-msg warn';
@@ -1590,6 +1650,7 @@ export class VoInteropModal {
       const normState = report.normalized_bundle.state;
       const flatRestore = this.normalizeBundleToFlatSession(normState);
       await this.opts.onImportSession(flatRestore);
+      if (!this.isFetchCurrent('session-validate', ctrl, seq)) return;
       uisfx.play('select');
       const integrityTag = report.integrity_verified
         ? `SHA-256 verified (${report.computed_sha256.slice(0, 12)})`
@@ -1600,6 +1661,7 @@ export class VoInteropModal {
       this.updateSubtitle();
       void this.fetchSessionBundle();
     } catch (err) {
+      if (!this.isFetchCurrent('session-validate', ctrl, seq)) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.sessionValStatusEl.textContent = `Validation error: ${msg}`;
       this.sessionValStatusEl.className = 'vo-status-msg warn';
@@ -1704,6 +1766,7 @@ export class VoInteropModal {
   }
 
   private async fetchCitations(): Promise<void> {
+    const { ctrl, seq } = this.beginFetch('citations');
     const st = store.get();
     const obj = st.activeObject;
     const ctx = this.opts.getContext();
@@ -1711,6 +1774,7 @@ export class VoInteropModal {
       const res = await fetch(`${API_BASE}/api/vo/citations`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           suite: obj.suite,
           scale: st.activeScale,
@@ -1723,8 +1787,10 @@ export class VoInteropModal {
           include_vo_interop: this.includeVoInterop,
         }),
       });
+      if (!this.isFetchCurrent('citations', ctrl, seq)) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as CitationsPayload;
+      if (!this.isFetchCurrent('citations', ctrl, seq)) return;
       this.lastCitations = data;
 
       this.bibListEl.innerHTML = data.entries
@@ -1743,6 +1809,7 @@ export class VoInteropModal {
       this.bibSoftwareEl.textContent = data.software_latex;
       this.bibPreEl.textContent = data.bibtex;
     } catch (err) {
+      if (!this.isFetchCurrent('citations', ctrl, seq)) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.bibPreEl.textContent = `Could not generate citations: ${msg}`;
     }

@@ -213,11 +213,7 @@ impl CrossmatchResult {
 }
 
 fn escape_latex(s: &str) -> String {
-    s.replace('\\', "\\textbackslash{}")
-        .replace('&', "\\&")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
-        .replace('#', "\\#")
+    crate::vo_interop::escape_latex(s)
 }
 
 /// Optional metadata overrides when parsing a custom CSV/TSV observational table.

@@ -253,9 +253,11 @@ export function createSpectra({box, cv, hitboxes, axis, axisCv, more}, P) {
   box.addEventListener("blur", () => { if (hoverV !== null && !box.matches(":hover")) { hoverV = null; hoverP = null; P.onReadout(null); schedule(); } });
   cv.addEventListener("pointerdown", e => { if (e.pointerType !== "touch") return; const p = panelAt(e.offsetX, e.offsetY);
     if (p && e.offsetY >= p.y) { hoverV = vAt(p, e.offsetX); hoverP = p; P.onReadout(P.readout(p, hoverV)); schedule(); } });
-  new ResizeObserver(() => schedule()).observe(box);
+  const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => schedule()) : null;
+  ro?.observe(box);
 
   return {draw, schedule, geometry: () => G || geometry(), get lastMs() { return lastMs; }, get nDraw() { return nDraw; },
+    dispose() { ro?.disconnect(); if (raf) { cancelAnimationFrame(raf); raf = 0; } },
     refreshReadout() { if (hoverP && hoverV !== null) P.onReadout(P.readout(hoverP, hoverV)); },
     panels() { const g = G || geometry(), r = cv.getBoundingClientRect(), b = box.getBoundingClientRect();
       return g.panels.map(p => ({p, rect: {x: Math.round(r.left + p.x), y: Math.round(r.top + p.y), w: Math.round(p.w), h: Math.round(p.h)}, visible: r.top + p.y + p.h > b.top && r.top + p.y < b.bottom})); }};
