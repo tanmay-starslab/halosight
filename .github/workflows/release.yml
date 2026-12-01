@@ -10,8 +10,38 @@ permissions:
   contents: write
 
 jobs:
+  prepare-release:
+    name: Determine Release Draft State
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      release_draft: ${{ steps.meta.outputs.release_draft }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check existing release state
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')
+          TAG="v${VERSION}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          IS_DRAFT=$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft --jq '.isDraft' 2>/dev/null || echo "true")
+          if [ "${IS_DRAFT}" = "false" ]; then
+            echo "Existing published release ${TAG} detected; keeping releaseDraft=false for asset refresh."
+            echo "release_draft=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Using draft-until-complete publish flow (releaseDraft=true) for ${TAG}."
+            echo "release_draft=true" >> "$GITHUB_OUTPUT"
+          fi
+
   publish-tauri:
     name: Build ${{ matrix.platform }} (${{ matrix.arch }})
+    needs: prepare-release
     strategy:
       fail-fast: false
       matrix:
@@ -79,25 +109,22 @@ jobs:
             - **macOS (Intel)**: `.dmg` (`x64`)
             - **Windows (x64)**: `.msi` / NSIS `.exe`
             - **Linux (x64)**: `.AppImage` / `.deb`
-          releaseDraft: true
+          releaseDraft: ${{ needs.prepare-release.outputs.release_draft == 'true' }}
           prerelease: false
           args: ${{ matrix.args }}
 
   publish-release:
     name: Publish GitHub Release
-    needs: publish-tauri
+    needs: [prepare-release, publish-tauri]
+    if: needs.prepare-release.outputs.release_draft == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Undraft release once all platform builds succeed
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
-          VERSION=$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')
-          TAG="v${VERSION}"
           echo "Publishing draft release ${TAG}..."
-          gh release edit "${TAG}" --draft=false
+          gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --draft=false
