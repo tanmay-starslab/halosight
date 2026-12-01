@@ -91,7 +91,8 @@ export type LabHubActionKey =
   | 'onOpenAdaptiveLod'
   | 'onOpenPerfProfiler'
   | 'onToggleNotebookConsole'
-  | 'onOpenAgentDashboard';
+  | 'onOpenAgentDashboard'
+  | 'onToggleLocalTerminal';
 
 export type LabsHubActions = Partial<Record<LabHubActionKey, () => void>>;
 
@@ -690,6 +691,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'data-compute',
     icon: 'terminal',
     keywords: ['agent', 'ai', 'workspace', 'tasks', 'artifacts', 'skills', 'automations', 'mcp'],
+  },
+  {
+    id: 'local-terminal',
+    actionKey: 'onToggleLocalTerminal',
+    title: 'Local Terminal',
+    description: 'Run opt-in local CLI commands and save outputs as artifacts.',
+    category: 'data-compute',
+    icon: 'terminal',
+    keywords: ['terminal', 'shell', 'cli', 'bash', 'python', 'squeue', 'artifact'],
   },
 ] as const;
 

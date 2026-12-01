@@ -834,16 +834,18 @@ fn build_active_snapshot_field(
     let inv_area = 1.0 / (dx * dx);
     let half_n = 0.5 * (grid_n as f64);
 
+    let [cx, cy, _cz] = snap.effective_center_kpc();
+
     let mut sigma = vec![0.0f64; grid_n * grid_n];
 
-    // 1. Project PartType0 gas mass
+    // 1. Project PartType0 gas mass (offset by effective_center_kpc to align with NFW halo at (0, 0))
     for i in 0..snap.len() {
         deposit_particle_cic_2d(
             &mut sigma,
             grid_n,
             half_extent_kpc,
-            snap.x_kpc[i] as f64,
-            snap.y_kpc[i] as f64,
+            snap.x_kpc[i] as f64 - cx,
+            snap.y_kpc[i] as f64 - cy,
             snap.mass_msun[i] as f64,
             inv_area,
         );
@@ -863,8 +865,8 @@ fn build_active_snapshot_field(
                 &mut sigma,
                 grid_n,
                 half_extent_kpc,
-                stars.x_kpc[i] as f64,
-                stars.y_kpc[i] as f64,
+                stars.x_kpc[i] as f64 - cx,
+                stars.y_kpc[i] as f64 - cy,
                 m,
                 inv_area,
             );
@@ -878,8 +880,8 @@ fn build_active_snapshot_field(
                 &mut sigma,
                 grid_n,
                 half_extent_kpc,
-                bhs.x_kpc[i] as f64,
-                bhs.y_kpc[i] as f64,
+                bhs.x_kpc[i] as f64 - cx,
+                bhs.y_kpc[i] as f64 - cy,
                 bhs.mass_msun[i] as f64,
                 inv_area,
             );
@@ -1902,5 +1904,219 @@ mod tests {
             assert_eq!(cube.unit, layer.bunit());
             assert!(cube.vmax.is_finite());
         }
+    }
+
+    #[test]
+    fn test_active_snapshot_lensing_translation_invariance() {
+        use crate::snapshot::{BlackHoleParticles, SimFormat, SnapshotMeta, StarParticles};
+
+        let make_snapshot = |shift: [f64; 3]| -> GasSnapshot {
+            let [sx, sy, sz] = shift;
+            // PartType0 gas cells spanning [-12, +12] kpc around the halo center
+            let gas_offsets: &[[f64; 3]] = &[
+                [-10.0, -6.0, -4.0],
+                [-4.5, 3.25, -2.0],
+                [0.5, -1.75, 1.5],
+                [5.25, 4.5, 3.0],
+                [10.0, -8.0, 5.0],
+                [-2.0, 9.5, -1.0],
+            ];
+            let gas_masses: &[f32] = &[
+                1.5e10, 2.2e10, 3.0e10, 1.8e10, 1.2e10, 2.5e10,
+            ];
+            let n_gas = gas_offsets.len();
+
+            // PartType4 star particles inside the central bulge/disk
+            let star_offsets: &[[f64; 3]] = &[
+                [-3.25, -2.5, 0.5],
+                [1.75, 2.25, -0.5],
+                [-0.5, 0.75, 0.25],
+                [4.0, -3.5, -1.0],
+            ];
+            let star_masses: &[f32] = &[4.0e10, 5.5e10, 6.0e10, 3.5e10];
+            let n_stars = star_offsets.len();
+
+            // PartType5 SMBH near center
+            let bh_offsets: &[[f64; 3]] = &[[0.25, -0.5, 0.0]];
+            let bh_masses: &[f32] = &[2.0e9];
+
+            GasSnapshot {
+                meta: SnapshotMeta {
+                    name: "lensing-shift-test".to_string(),
+                    format: SimFormat::Synthetic,
+                    num_cells: n_gas,
+                    redshift: 0.30,
+                    box_size_kpc: 50_000.0,
+                    center_kpc: shift,
+                    rvir_kpc: 250.0,
+                    eeos_reconstructed_cells: 0,
+                    eeos_cold_fraction: 0.0,
+                    xhat: [1.0, 0.0, 0.0],
+                    yhat: [0.0, 1.0, 0.0],
+                    lhat: [0.0, 0.0, 1.0],
+                },
+                x_kpc: gas_offsets.iter().map(|p| (p[0] + sx) as f32).collect(),
+                y_kpc: gas_offsets.iter().map(|p| (p[1] + sy) as f32).collect(),
+                z_kpc: gas_offsets.iter().map(|p| (p[2] + sz) as f32).collect(),
+                vx_kms: vec![0.0; n_gas],
+                vy_kms: vec![0.0; n_gas],
+                vz_kms: vec![0.0; n_gas],
+                nh_cm3: vec![1e-2; n_gas],
+                temp_k: vec![1e5; n_gas],
+                metallicity_zsun: vec![0.5; n_gas],
+                hsml_kpc: vec![2.0; n_gas],
+                mass_msun: gas_masses.to_vec(),
+                x_hi: vec![0.0; n_gas],
+                bx_ug: Vec::new(),
+                by_ug: Vec::new(),
+                bz_ug: Vec::new(),
+                ne_cm3: Vec::new(),
+                sfr_msun_yr: Vec::new(),
+                dust_msun: Vec::new(),
+                stars: Some(StarParticles {
+                    x_kpc: star_offsets.iter().map(|p| (p[0] + sx) as f32).collect(),
+                    y_kpc: star_offsets.iter().map(|p| (p[1] + sy) as f32).collect(),
+                    z_kpc: star_offsets.iter().map(|p| (p[2] + sz) as f32).collect(),
+                    hsml_kpc: vec![0.5; n_stars],
+                    lum_g: vec![1.0; n_stars],
+                    lum_r: vec![1.0; n_stars],
+                    lum_i: vec![1.0; n_stars],
+                    vx_kms: vec![0.0; n_stars],
+                    vy_kms: vec![0.0; n_stars],
+                    vz_kms: vec![0.0; n_stars],
+                    mass_msun: star_masses.to_vec(),
+                    age_gyr: vec![5.0; n_stars],
+                    metallicity_zsun: vec![1.0; n_stars],
+                }),
+                black_holes: Some(BlackHoleParticles {
+                    x_kpc: bh_offsets.iter().map(|p| (p[0] + sx) as f32).collect(),
+                    y_kpc: bh_offsets.iter().map(|p| (p[1] + sy) as f32).collect(),
+                    z_kpc: bh_offsets.iter().map(|p| (p[2] + sz) as f32).collect(),
+                    vx_kms: vec![0.0],
+                    vy_kms: vec![0.0],
+                    vz_kms: vec![0.0],
+                    mass_msun: bh_masses.to_vec(),
+                    mdot_msun_yr: vec![0.0],
+                    cum_egy_therm: vec![0.0],
+                    cum_egy_kin: vec![0.0],
+                    eddington_ratio: vec![0.0],
+                }),
+            }
+        };
+
+        let shift = [4200.0, -3100.0, 1900.0];
+        let snap_origin = make_snapshot([0.0, 0.0, 0.0]);
+        let snap_shifted = make_snapshot(shift);
+
+        assert_eq!(snap_origin.effective_center_kpc(), [0.0, 0.0, 0.0]);
+        assert_eq!(snap_shifted.effective_center_kpc(), shift);
+
+        // Build an empty-baryon snapshot with identical halo metadata to measure the NFW-only baseline
+        let mut snap_nfw_only = make_snapshot([0.0, 0.0, 0.0]);
+        snap_nfw_only.mass_msun.fill(0.0);
+        snap_nfw_only.stars = None;
+        snap_nfw_only.black_holes = None;
+
+        let grid_n = 64usize;
+        let z_l = 0.30;
+        let z_s = 1.50;
+        let half_extent = Some(40.0);
+
+        let field_origin =
+            build_active_snapshot_field(&snap_origin, "origin", grid_n, z_l, half_extent);
+        let field_shifted =
+            build_active_snapshot_field(&snap_shifted, "shifted", grid_n, z_l, half_extent);
+        let field_nfw =
+            build_active_snapshot_field(&snap_nfw_only, "nfw_only", grid_n, z_l, half_extent);
+
+        let dx = (2.0 * field_origin.half_extent_kpc) / (grid_n as f64);
+        let pixel_area_kpc2 = dx * dx;
+
+        let expected_baryon_mass_msun: f64 = snap_origin
+            .mass_msun
+            .iter()
+            .map(|&m| m as f64)
+            .sum::<f64>()
+            + snap_origin
+                .stars
+                .as_ref()
+                .unwrap()
+                .mass_msun
+                .iter()
+                .map(|&m| m as f64)
+                .sum::<f64>()
+            + snap_origin
+                .black_holes
+                .as_ref()
+                .unwrap()
+                .mass_msun
+                .iter()
+                .map(|&m| m as f64)
+                .sum::<f64>();
+
+        let baryon_mass_origin: f64 = field_origin
+            .sigma_msun_kpc2
+            .iter()
+            .zip(field_nfw.sigma_msun_kpc2.iter())
+            .map(|(&s, &s_dm)| (s - s_dm) * pixel_area_kpc2)
+            .sum();
+        let baryon_mass_shifted: f64 = field_shifted
+            .sigma_msun_kpc2
+            .iter()
+            .zip(field_nfw.sigma_msun_kpc2.iter())
+            .map(|(&s, &s_dm)| (s - s_dm) * pixel_area_kpc2)
+            .sum();
+
+        // Total projected baryon mass must equal input gas + stars + SMBH mass for both snapshots
+        let rel_origin =
+            (baryon_mass_origin - expected_baryon_mass_msun).abs() / expected_baryon_mass_msun;
+        let rel_shifted =
+            (baryon_mass_shifted - expected_baryon_mass_msun).abs() / expected_baryon_mass_msun;
+        assert!(
+            rel_origin < 1e-6,
+            "Origin baryon mass mismatch: got {baryon_mass_origin:.6e} vs expected {expected_baryon_mass_msun:.6e}"
+        );
+        assert!(
+            rel_shifted < 1e-6,
+            "Shifted baryon mass mismatch (particles dropped?): got {baryon_mass_shifted:.6e} vs expected {expected_baryon_mass_msun:.6e}"
+        );
+        let rel_mass_diff =
+            (baryon_mass_origin - baryon_mass_shifted).abs() / baryon_mass_origin.max(1.0);
+        assert!(
+            rel_mass_diff < 1e-12,
+            "Total baryon lensing mass must be translation-invariant: origin={baryon_mass_origin:.6e} vs shifted={baryon_mass_shifted:.6e}"
+        );
+
+        // Compare full convergence kappa map and Einstein radius through compute_lensing_maps
+        let req = LensingAnalysisRequest {
+            preset: Some("active".to_string()),
+            z_l,
+            z_s,
+            grid_n,
+            half_extent_kpc: half_extent,
+            ..Default::default()
+        };
+        let res_origin = compute_lensing_maps(Some((&snap_origin, "origin")), &req).unwrap();
+        let res_shifted = compute_lensing_maps(Some((&snap_shifted, "shifted")), &req).unwrap();
+
+        assert_eq!(res_origin.kappa_map.len(), res_shifted.kappa_map.len());
+        for (idx, (&k0, &k1)) in res_origin
+            .kappa_map
+            .iter()
+            .zip(res_shifted.kappa_map.iter())
+            .enumerate()
+        {
+            let diff = (k0 - k1).abs();
+            assert!(
+                diff <= 1e-6 * k0.abs().max(1.0),
+                "kappa_map mismatch at pixel {idx}: origin={k0} vs shifted={k1} (diff={diff})"
+            );
+        }
+        assert!(
+            (res_origin.theta_e_arcsec - res_shifted.theta_e_arcsec).abs() < 1e-9,
+            "theta_e_arcsec must be translation-invariant: origin={} vs shifted={}",
+            res_origin.theta_e_arcsec,
+            res_shifted.theta_e_arcsec
+        );
     }
 }

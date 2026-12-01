@@ -1215,16 +1215,6 @@ fn evaluate_core_physics(req: &BlazarNeutrinoRequest) -> CoreEvaluation {
     let l_e_prime = l_e / (gamma * gamma);
     let l_p_prime = l_p / (gamma * gamma);
 
-    // Radiative cooling timescale ratio t_dyn / t_cool -> electron radiative efficiency
-    let t_dyn_prime = r_blob / C_LIGHT_CGS;
-    let t_cool_sync_prime = (3.0 * ME_C2_ERG)
-        / (4.0 * SIGMA_T_CGS * C_LIGHT_CGS * u_b_prime.max(1e-12) * gamma_b.max(2.0));
-    let cooling_eff = (t_dyn_prime / (t_dyn_prime + t_cool_sync_prime)).clamp(0.05, 0.85);
-
-    // Self-consistent synchrotron comoving energy density
-    let l_sync_est_prime = cooling_eff * l_e_prime * (u_b_prime / (u_b_prime + u_ext_prime + 1e-15));
-    let u_sync_prime = l_sync_est_prime / (4.0 * std::f64::consts::PI * r_blob * r_blob * C_LIGHT_CGS);
-
     // Klein-Nishina suppression factor for SSC
     let nu_sync_prime_pk = (4.0 / 3.0) * NU_LARMOR_PER_G * b_g * gamma_b * gamma_b;
     let nu_sync_pk_hz = nu_sync_prime_pk * delta_d / (1.0 + z);
@@ -1243,7 +1233,27 @@ fn evaluate_core_physics(req: &BlazarNeutrinoRequest) -> CoreEvaluation {
     let x_kn_ec = (4.0 * gamma_b * H_PLANCK_CGS * nu_ext_prime) / ME_C2_ERG;
     let f_kn_ec = 1.0 / (1.0 + x_kn_ec).powf(0.85);
 
+    // Radiative cooling timescale ratio t_dyn / t_cool -> electron radiative efficiency.
+    // First-pass estimate includes magnetic + KN-weighted external radiation energy density
+    // to self-consistently estimate u_sync_prime, then iterates once with full
+    // u_tot_cool = u_b_prime + u_sync_prime * f_kn_ssc + u_ext_prime * f_kn_ec.
+    let t_dyn_prime = r_blob / C_LIGHT_CGS;
+    let u_cool_init = (u_b_prime + u_ext_prime * f_kn_ec).max(1e-12);
+    let t_cool_init_prime = (3.0 * ME_C2_ERG)
+        / (4.0 * SIGMA_T_CGS * C_LIGHT_CGS * u_cool_init * gamma_b.max(2.0));
+    let cooling_eff_init = (t_dyn_prime / (t_dyn_prime + t_cool_init_prime)).clamp(0.05, 0.85);
+
+    // Self-consistent synchrotron comoving energy density
+    let l_sync_est_prime =
+        cooling_eff_init * l_e_prime * (u_b_prime / (u_b_prime + u_ext_prime * f_kn_ec + 1e-15));
+    let u_sync_prime =
+        l_sync_est_prime / (4.0 * std::f64::consts::PI * r_blob * r_blob * C_LIGHT_CGS);
+
     let u_tot_cool = u_b_prime + u_sync_prime * f_kn_ssc + u_ext_prime * f_kn_ec + 1e-30;
+    let t_cool_rad_prime = (3.0 * ME_C2_ERG)
+        / (4.0 * SIGMA_T_CGS * C_LIGHT_CGS * u_tot_cool.max(1e-12) * gamma_b.max(2.0));
+    let cooling_eff = (t_dyn_prime / (t_dyn_prime + t_cool_rad_prime)).clamp(0.05, 0.85);
+
     let l_rad_e_prime = cooling_eff * l_e_prime;
     let l_sync_prime = l_rad_e_prime * (u_b_prime / u_tot_cool);
     let l_ssc_prime = l_rad_e_prime * (u_sync_prime * f_kn_ssc / u_tot_cool);
@@ -1315,10 +1325,12 @@ fn evaluate_core_physics(req: &BlazarNeutrinoRequest) -> CoreEvaluation {
     // pp corona spectrum peaks at lower ~1.5-4 TeV with steeper slope matching IceCube NGC 1068
     let e_nu_pp_pk_gev = (0.015 * ep_max_ev * 1e-9 / (1.0 + z)).clamp(800.0, 1.5e4);
 
-    // Total all-flavor neutrino luminosity in observer frame (strictly proportional to L_p!)
+    // Total all-flavor neutrino luminosity in comoving & observer frames (strictly proportional to L_p!)
     // 3/8 of total photopion energy goes into all-flavor neutrinos (1/2 into pi+-, 3/4 of pi+- into 3 nu)
-    let l_nu_pg_obs = 0.375 * f_pgamma_eff * l_p_prime * d4;
-    let l_nu_pp_obs = 0.35 * f_pp_eff * l_p_prime * d4;
+    let l_nu_pg_prime = 0.375 * f_pgamma_eff * l_p_prime;
+    let l_nu_pp_prime = 0.35 * f_pp_eff * l_p_prime;
+    let l_nu_pg_obs = l_nu_pg_prime * d4;
+    let l_nu_pp_obs = l_nu_pp_prime * d4;
 
     // Shape integrals (normalized in d(ln E)) so bolometric integral matches l_nu_obs
     let pg_shape = |e_gev: f64| -> f64 {
@@ -1580,11 +1592,14 @@ fn evaluate_core_physics(req: &BlazarNeutrinoRequest) -> CoreEvaluation {
     let tau_ebl_1tev = dominguez11_ebl_tau(1000.0, z);
 
     // Jet Power Budget (two-sided/single-jet physical energetics)
-    let p_b_erg_s = std::f64::consts::PI * r_blob * r_blob * C_LIGHT_CGS * gamma * gamma * u_b_prime;
+    // Poynting flux P_B = pi * R^2 * Gamma^2 * beta * c * U_B' (vanishes for static beta = 0 coronae).
+    let p_b_erg_s =
+        std::f64::consts::PI * r_blob * r_blob * beta_bulk * C_LIGHT_CGS * gamma * gamma * u_b_prime;
     let p_e_erg_s = l_e;
     let p_p_erg_s = l_p;
-    let p_rad_erg_s = gamma * gamma * (l_sync_prime + l_ssc_prime + l_ec_prime)
-        + (l_nu_pg_obs + l_nu_pp_obs) / (delta_d.powi(4) / (gamma * gamma)).max(1.0);
+    // Intrinsic radiative + neutrino jet power: Gamma^2 * L'_tot, strictly invariant under viewing angle.
+    let p_rad_erg_s = gamma * gamma
+        * (l_sync_prime + l_ssc_prime + l_ec_prime + l_nu_pg_prime + l_nu_pp_prime);
     let p_jet_total_erg_s = p_b_erg_s + p_e_erg_s + p_p_erg_s;
     let l_edd_erg_s = L_EDD_PER_MSUN * m_bh_msun;
     let eddington_ratio = p_jet_total_erg_s / l_edd_erg_s.max(1e30);
@@ -2069,5 +2084,152 @@ mod tests {
         assert!(bib.contains("IceCube2018TXS") && bib.contains("IceCube2022NGC1068"));
         assert!(bib.contains("Dominguez2011EBL") && bib.contains("Ghisellini2017Sequence"));
         assert!(bib.contains("Murase2020Corona") && bib.contains("CTA2019Science"));
+    }
+
+    #[test]
+    fn test_ec_dominated_3c279_cooling_time_and_low_b_fast_cooling() {
+        // Curated 3C 279 FSRQ preset with negligible proton power so p_rad_erg_s = cooling_eff * L_e
+        let mut req_3c279 = BlazarNeutrinoRequest::from_preset(BlazarPreset::Fsrq3c279);
+        req_3c279.log10_l_p_erg_s = 40.0;
+        let res_3c279 = analyze_blazar_neutrino(&req_3c279);
+
+        // Analytical check of cooling timescales for 3C 279 (B = 2 G, Gamma = 18, u_ext = 10^-1.7)
+        let r_blob = 10.0_f64.powf(req_3c279.log10_r_blob_cm);
+        let gamma = req_3c279.gamma_bulk;
+        let gamma_b = 10.0_f64.powf(req_3c279.log10_gamma_b);
+        let u_b_prime = (req_3c279.b_field_g * req_3c279.b_field_g) / (8.0 * std::f64::consts::PI);
+        let u_ext_prime = gamma * gamma * 10.0_f64.powf(req_3c279.log10_u_ext_cgs);
+        let nu_ext_prime = (10.2 * EV_TO_ERG / H_PLANCK_CGS) * gamma;
+        let x_kn_ec = (4.0 * gamma_b * H_PLANCK_CGS * nu_ext_prime) / ME_C2_ERG;
+        let f_kn_ec = 1.0 / (1.0 + x_kn_ec).powf(0.85);
+
+        let t_dyn_prime = r_blob / C_LIGHT_CGS;
+        let t_cool_sync_only = (3.0 * ME_C2_ERG)
+            / (4.0 * SIGMA_T_CGS * C_LIGHT_CGS * u_b_prime * gamma_b);
+        let t_cool_with_ec = (3.0 * ME_C2_ERG)
+            / (4.0 * SIGMA_T_CGS * C_LIGHT_CGS * (u_b_prime + u_ext_prime * f_kn_ec) * gamma_b);
+
+        // EC cooling (including KN suppression) must shorten t_cool by >20x relative to synchrotron-only cooling
+        assert!(
+            t_cool_sync_only / t_cool_with_ec > 20.0,
+            "3C 279 EC cooling must dominate synchrotron cooling by >20x (ratio={})",
+            t_cool_sync_only / t_cool_with_ec
+        );
+        // Fast cooling with EC hits the 0.85 cap (whereas sync-only would be ~0.659)
+        let expected_eff_3c279 = (t_dyn_prime / (t_dyn_prime + t_cool_with_ec)).clamp(0.05, 0.85);
+        assert!((expected_eff_3c279 - 0.85).abs() < 1e-12);
+        let measured_eff_3c279 = res_3c279.power_budget.p_rad_erg_s / res_3c279.l_e_erg_s;
+        assert!(
+            (measured_eff_3c279 - 0.85).abs() < 1e-4,
+            "3C 279 cooling efficiency must include IC cooling and reach 0.85 (got {measured_eff_3c279})"
+        );
+
+        // Low-B EC-dominated jet (B = 0.1 G, same u_ext): sync-only would collapse to 0.05 floor,
+        // while IC-inclusive cooling remains firmly in the fast-cooling regime at 0.85.
+        let mut req_low_b = req_3c279.clone();
+        req_low_b.b_field_g = 0.10;
+        let res_low_b = analyze_blazar_neutrino(&req_low_b);
+        let measured_eff_low_b = res_low_b.power_budget.p_rad_erg_s / res_low_b.l_e_erg_s;
+        assert!(
+            (measured_eff_low_b - 0.85).abs() < 1e-4,
+            "Low-B EC-dominated jet must remain fast-cooling via EC at 0.85 (got {measured_eff_low_b})"
+        );
+    }
+
+    #[test]
+    fn test_beta_zero_poynting_jet_power_vanishes_and_relativistic_matches_analytical() {
+        // Non-relativistic NGC 1068 Seyfert corona: Gamma = 1.0, beta = 0.0 -> P_B = 0
+        let req_ngc = BlazarNeutrinoRequest::from_preset(BlazarPreset::Ngc1068Seyfert);
+        let res_ngc = analyze_blazar_neutrino(&req_ngc);
+        assert_eq!(res_ngc.beta_bulk, 0.0);
+        assert_eq!(
+            res_ngc.power_budget.p_b_erg_s, 0.0,
+            "Static beta=0 corona must have zero relativistic Poynting jet power"
+        );
+        assert_eq!(res_ngc.power_budget.magnetization_sigma, 0.0);
+        assert!(
+            (res_ngc.power_budget.p_jet_total_erg_s
+                - (res_ngc.power_budget.p_e_erg_s + res_ngc.power_budget.p_p_erg_s))
+                .abs()
+                < 1e-12 * res_ngc.power_budget.p_jet_total_erg_s
+        );
+
+        // Relativistic jet (TXS 0506+056): exact analytical P_B = pi * R^2 * Gamma^2 * beta * c * U_B'
+        let req_txs = BlazarNeutrinoRequest::from_preset(BlazarPreset::Txs0506);
+        let res_txs = analyze_blazar_neutrino(&req_txs);
+        let u_b_prime = (res_txs.b_field_g * res_txs.b_field_g) / (8.0 * std::f64::consts::PI);
+        let expected_p_b = std::f64::consts::PI
+            * res_txs.r_blob_cm
+            * res_txs.r_blob_cm
+            * res_txs.beta_bulk
+            * C_LIGHT_CGS
+            * res_txs.gamma_bulk
+            * res_txs.gamma_bulk
+            * u_b_prime;
+        assert!(
+            (res_txs.power_budget.p_b_erg_s - expected_p_b).abs() < 1e-12 * expected_p_b,
+            "Relativistic P_B mismatch: got {}, expected {}",
+            res_txs.power_budget.p_b_erg_s,
+            expected_p_b
+        );
+    }
+
+    #[test]
+    fn test_intrinsic_jet_power_invariant_across_on_axis_and_off_axis_viewing_angles() {
+        let base = BlazarNeutrinoRequest::from_preset(BlazarPreset::Txs0506);
+        let mut req_on = base.clone();
+        req_on.theta_v_deg = 0.0;
+        let res_on = analyze_blazar_neutrino(&req_on);
+
+        let gamma2 = res_on.gamma_bulk * res_on.gamma_bulk;
+        assert!(
+            res_on.doppler_delta_d.powi(4) / gamma2 > 1.0,
+            "On-axis viewing must have delta_D^4 / Gamma^2 > 1"
+        );
+
+        let mut tested_off_axis_below_unity = false;
+        for theta_deg in [2.2, 8.0, 15.0, 25.0, 40.0] {
+            let mut req = base.clone();
+            req.theta_v_deg = theta_deg;
+            let res = analyze_blazar_neutrino(&req);
+
+            let beaming_ratio = res.doppler_delta_d.powi(4) / gamma2;
+            if beaming_ratio < 0.01 {
+                tested_off_axis_below_unity = true;
+            }
+
+            // Observed neutrino flux must drop sharply off-axis as delta_D^4
+            let expected_flux_ratio =
+                (res.doppler_delta_d / res_on.doppler_delta_d).powi(4);
+            let actual_flux_ratio =
+                res.peak_e2_phi_nu_all_cgs / res_on.peak_e2_phi_nu_all_cgs;
+            assert!(
+                (actual_flux_ratio - expected_flux_ratio).abs() < 1e-9 * expected_flux_ratio,
+                "theta={theta_deg} deg: observed neutrino flux must scale as delta_D^4"
+            );
+
+            // Intrinsic jet power budget must be strictly viewing-angle invariant
+            let pb_on = &res_on.power_budget;
+            let pb = &res.power_budget;
+            assert!(
+                (pb.p_rad_erg_s - pb_on.p_rad_erg_s).abs() < 1e-12 * pb_on.p_rad_erg_s,
+                "theta={theta_deg} deg (delta^4/Gamma^2={beaming_ratio:.3e}): p_rad_erg_s broke viewing-angle invariance ({} vs {})",
+                pb.p_rad_erg_s,
+                pb_on.p_rad_erg_s
+            );
+            assert!(
+                (pb.p_b_erg_s - pb_on.p_b_erg_s).abs() < 1e-12 * pb_on.p_b_erg_s,
+                "theta={theta_deg} deg: p_b_erg_s must be viewing-angle invariant"
+            );
+            assert!(
+                (pb.p_jet_total_erg_s - pb_on.p_jet_total_erg_s).abs()
+                    < 1e-12 * pb_on.p_jet_total_erg_s,
+                "theta={theta_deg} deg: p_jet_total_erg_s must be viewing-angle invariant"
+            );
+        }
+        assert!(
+            tested_off_axis_below_unity,
+            "Test must cover deep off-axis angles with delta_D^4 / Gamma^2 < 0.01"
+        );
     }
 }

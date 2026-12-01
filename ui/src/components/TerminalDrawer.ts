@@ -1,0 +1,710 @@
+import { API_BASE } from '../api/client';
+import { escapeHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+
+export interface TerminalStatusPayload {
+  enabled: boolean;
+  shell: string;
+  cwd: string;
+  requires_auth: boolean;
+  loopback_bind?: boolean;
+  max_output_bytes?: number;
+  default_timeout_secs?: number;
+  max_timeout_secs?: number;
+  disabled_reason?: string | null;
+}
+
+export interface TerminalExecPayload {
+  command: string;
+  cwd: string;
+  exit_code: number | null;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  timed_out: boolean;
+  duration_ms: number;
+}
+
+export interface TerminalPreset {
+  readonly id: string;
+  readonly label: string;
+  readonly command: string;
+}
+
+export interface TerminalEntry {
+  id: string;
+  command: string;
+  cwd: string;
+  exit_code: number | null;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  timed_out: boolean;
+  duration_ms: number;
+  error?: string;
+  savedArtifactLabel?: string;
+}
+
+export interface TerminalDrawerOptions {
+  apiBase?: string;
+  onNotify?: (message: string, sub?: string) => void;
+  onClose?: () => void;
+}
+
+export const TERMINAL_PRESETS: readonly TerminalPreset[] = [
+  { id: 'cgs-help', label: 'cgs --help', command: 'cgs --help' },
+  { id: 'python-version', label: 'python3 --version', command: 'python3 --version' },
+  { id: 'squeue-user', label: 'squeue -u $USER', command: 'squeue -u $USER' },
+] as const;
+
+export const OPT_IN_COMMAND_SNIPPET = 'CGS_ENABLE_LOCAL_TERMINAL=1 cgs-server';
+
+export interface HistoryNavResult {
+  cursor: number;
+  value: string;
+  draft: string;
+}
+
+/**
+ * Pure helper for shell-style ArrowUp / ArrowDown command history navigation.
+ * `cursor === -1` means the user is editing the live draft.
+ * `cursor === 0` is the most recent command; `history.length - 1` is the oldest.
+ */
+export function navigateCommandHistory(
+  history: readonly string[],
+  cursor: number,
+  direction: 'up' | 'down',
+  currentValue: string,
+  draft: string,
+): HistoryNavResult {
+  if (history.length === 0) {
+    return { cursor: -1, value: currentValue, draft };
+  }
+  if (direction === 'up') {
+    const nextDraft = cursor === -1 ? currentValue : draft;
+    const nextCursor = Math.min(history.length - 1, cursor + 1);
+    return {
+      cursor: nextCursor,
+      value: history[history.length - 1 - nextCursor] ?? '',
+      draft: nextDraft,
+    };
+  }
+  if (cursor <= -1) {
+    return { cursor: -1, value: currentValue, draft };
+  }
+  if (cursor === 0) {
+    return { cursor: -1, value: draft, draft };
+  }
+  const nextCursor = cursor - 1;
+  return {
+    cursor: nextCursor,
+    value: history[history.length - 1 - nextCursor] ?? '',
+    draft,
+  };
+}
+
+/**
+ * Build the POST /api/ai/artifacts payload from a terminal output entry.
+ */
+export function buildTerminalArtifactPayload(entry: TerminalEntry): {
+  name: string;
+  format: string;
+  summary: string;
+  content: string;
+} {
+  const slug = entry.command
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  const name = `terminal-${slug || 'output'}.txt`;
+  const exitLabel = entry.timed_out
+    ? 'timed out'
+    : entry.exit_code === null
+      ? 'unknown exit'
+      : `exit ${entry.exit_code}`;
+  const summary = `Terminal output for "${entry.command.slice(0, 80)}" (${exitLabel}, ${entry.duration_ms} ms)`;
+
+  const sections: string[] = [
+    `$ ${entry.command}`,
+    `cwd: ${entry.cwd}`,
+    `status: ${exitLabel} (${entry.duration_ms} ms)`,
+  ];
+  if (entry.truncated) {
+    sections.push('note: output truncated at 512 KiB limit');
+  }
+  if (entry.stdout) {
+    sections.push('', '--- stdout ---', entry.stdout);
+  }
+  if (entry.stderr) {
+    sections.push('', '--- stderr ---', entry.stderr);
+  }
+  if (entry.error) {
+    sections.push('', '--- error ---', entry.error);
+  }
+  return {
+    name,
+    format: 'text',
+    summary,
+    content: sections.join('\n'),
+  };
+}
+
+async function copyText(text: string): Promise<boolean> {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // fallback below
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', 'true');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export class TerminalDrawer {
+  readonly el: HTMLElement;
+  private readonly apiBase: string;
+  private readonly onNotify?: (message: string, sub?: string) => void;
+  private readonly onClose?: () => void;
+
+  private readonly statusPillEl: HTMLElement;
+  private readonly metaEl: HTMLElement;
+  private readonly bannerEl: HTMLElement;
+  private readonly presetsEl: HTMLElement;
+  private readonly logEl: HTMLElement;
+  private readonly formEl: HTMLFormElement;
+  private readonly inputEl: HTMLInputElement;
+  private readonly runBtnEl: HTMLButtonElement;
+
+  private openState = false;
+  private running = false;
+  private status: TerminalStatusPayload = {
+    enabled: false,
+    shell: '/bin/sh',
+    cwd: '',
+    requires_auth: false,
+    disabled_reason:
+      'Local terminal execution is disabled by default. Restart cgs-server on loopback (127.0.0.1) with CGS_ENABLE_LOCAL_TERMINAL=1 to enable it.',
+  };
+
+  private entries: TerminalEntry[] = [];
+  private commandHistory: string[] = [];
+  private historyCursor = -1;
+  private historyDraft = '';
+  private entrySeq = 1;
+  private returnFocusEl: HTMLElement | null = null;
+
+  constructor(opts: TerminalDrawerOptions = {}) {
+    this.apiBase = opts.apiBase ?? API_BASE;
+    this.onNotify = opts.onNotify;
+    this.onClose = opts.onClose;
+
+    this.el = document.createElement('section');
+    this.el.className = 'terminal-drawer';
+    this.el.setAttribute('role', 'dialog');
+    this.el.setAttribute('aria-modal', 'false');
+    this.el.setAttribute('aria-label', 'Local Terminal');
+    this.el.hidden = true;
+    this.el.tabIndex = -1;
+
+    const header = document.createElement('div');
+    header.className = 'terminal-drawer-header';
+
+    const titleGroup = document.createElement('div');
+    titleGroup.className = 'terminal-drawer-title-group';
+
+    const title = document.createElement('h2');
+    title.className = 'terminal-drawer-title';
+    title.textContent = 'Local Terminal';
+
+    this.statusPillEl = document.createElement('span');
+    this.statusPillEl.className = 'terminal-status-pill is-disabled';
+    this.statusPillEl.textContent = 'Disabled';
+
+    this.metaEl = document.createElement('div');
+    this.metaEl.className = 'terminal-drawer-meta';
+
+    titleGroup.append(title, this.statusPillEl, this.metaEl);
+
+    const actions = document.createElement('div');
+    actions.className = 'terminal-drawer-actions';
+
+    const refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'terminal-btn';
+    refreshBtn.textContent = 'Refresh';
+    refreshBtn.addEventListener('click', () => {
+      void this.refreshStatus();
+    });
+
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'terminal-btn';
+    clearBtn.textContent = 'Clear';
+    clearBtn.addEventListener('click', () => {
+      this.entries = [];
+      this.renderLog();
+    });
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'terminal-btn terminal-btn-close';
+    closeBtn.setAttribute('aria-label', 'Close Local Terminal');
+    closeBtn.textContent = 'Close';
+    closeBtn.addEventListener('click', () => {
+      this.close();
+    });
+
+    actions.append(refreshBtn, clearBtn, closeBtn);
+    header.append(titleGroup, actions);
+
+    this.bannerEl = document.createElement('div');
+    this.bannerEl.className = 'terminal-optin-banner';
+    this.bannerEl.setAttribute('role', 'status');
+
+    this.presetsEl = document.createElement('div');
+    this.presetsEl.className = 'terminal-presets';
+    this.presetsEl.setAttribute('aria-label', 'Quick command presets');
+    this.renderPresets();
+
+    this.logEl = document.createElement('div');
+    this.logEl.className = 'terminal-log';
+    this.logEl.setAttribute('role', 'log');
+    this.logEl.setAttribute('aria-live', 'polite');
+
+    this.formEl = document.createElement('form');
+    this.formEl.className = 'terminal-input-bar';
+
+    const promptSpan = document.createElement('span');
+    promptSpan.className = 'terminal-prompt';
+    promptSpan.setAttribute('aria-hidden', 'true');
+    promptSpan.textContent = '$';
+
+    this.inputEl = document.createElement('input');
+    this.inputEl.type = 'text';
+    this.inputEl.className = 'terminal-input';
+    this.inputEl.setAttribute('aria-label', 'Terminal command');
+    this.inputEl.setAttribute('autocomplete', 'off');
+    this.inputEl.setAttribute('spellcheck', 'false');
+    this.inputEl.placeholder = 'Enter command (ArrowUp or ArrowDown for history)';
+
+    this.runBtnEl = document.createElement('button');
+    this.runBtnEl.type = 'submit';
+    this.runBtnEl.className = 'terminal-btn terminal-btn-primary';
+    this.runBtnEl.textContent = 'Run';
+
+    this.formEl.append(promptSpan, this.inputEl, this.runBtnEl);
+
+    this.el.append(header, this.bannerEl, this.presetsEl, this.logEl, this.formEl);
+    this.bindEvents();
+    this.renderStatus();
+    this.renderLog();
+  }
+
+  private bindEvents(): void {
+    this.formEl.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const cmd = this.inputEl.value.trim();
+      if (!cmd) return;
+      void this.runCommand(cmd);
+    });
+
+    this.inputEl.addEventListener('keydown', (ev) => {
+      if (ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        const nav = navigateCommandHistory(
+          this.commandHistory,
+          this.historyCursor,
+          'up',
+          this.inputEl.value,
+          this.historyDraft,
+        );
+        this.historyCursor = nav.cursor;
+        this.historyDraft = nav.draft;
+        this.inputEl.value = nav.value;
+      } else if (ev.key === 'ArrowDown') {
+        ev.preventDefault();
+        const nav = navigateCommandHistory(
+          this.commandHistory,
+          this.historyCursor,
+          'down',
+          this.inputEl.value,
+          this.historyDraft,
+        );
+        this.historyCursor = nav.cursor;
+        this.historyDraft = nav.draft;
+        this.inputEl.value = nav.value;
+      }
+    });
+
+    this.el.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.close();
+      }
+    });
+  }
+
+  private renderPresets(): void {
+    this.presetsEl.innerHTML = '';
+    const label = document.createElement('span');
+    label.className = 'terminal-presets-label';
+    label.textContent = 'Presets';
+    this.presetsEl.appendChild(label);
+
+    for (const preset of TERMINAL_PRESETS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'terminal-preset-btn';
+      btn.dataset.presetId = preset.id;
+      btn.textContent = preset.label;
+      btn.addEventListener('click', () => {
+        this.inputEl.value = preset.command;
+        this.historyCursor = -1;
+        if (this.status.enabled && !this.running) {
+          void this.runCommand(preset.command);
+        } else {
+          this.inputEl.focus();
+        }
+      });
+      this.presetsEl.appendChild(btn);
+    }
+  }
+
+  private renderStatus(): void {
+    const enabled = this.status.enabled;
+    this.statusPillEl.textContent = enabled ? 'Enabled' : 'Disabled';
+    this.statusPillEl.className = `terminal-status-pill ${enabled ? 'is-enabled' : 'is-disabled'}`;
+
+    const shellBase = this.status.shell.split(/[\\/]/).pop() || this.status.shell;
+    this.metaEl.innerHTML = '';
+
+    const shellChip = document.createElement('span');
+    shellChip.className = 'terminal-meta-chip';
+    shellChip.textContent = shellBase;
+    this.metaEl.appendChild(shellChip);
+
+    if (this.status.cwd) {
+      const cwdChip = document.createElement('span');
+      cwdChip.className = 'terminal-meta-chip terminal-meta-cwd';
+      cwdChip.title = this.status.cwd;
+      cwdChip.textContent = this.status.cwd;
+      this.metaEl.appendChild(cwdChip);
+    }
+
+    if (this.status.requires_auth) {
+      const authChip = document.createElement('span');
+      authChip.className = 'terminal-meta-chip terminal-meta-auth';
+      authChip.textContent = 'Auth Token';
+      this.metaEl.appendChild(authChip);
+    }
+
+    if (enabled) {
+      this.bannerEl.hidden = true;
+      this.bannerEl.innerHTML = '';
+    } else {
+      this.bannerEl.hidden = false;
+      const reason =
+        this.status.disabled_reason ||
+        'Local terminal execution is disabled by default. Restart cgs-server on loopback with CGS_ENABLE_LOCAL_TERMINAL=1 to enable it.';
+      this.bannerEl.innerHTML = `
+        <div class="terminal-optin-copy">
+          <strong>Opt-in required</strong>
+          <span>${escapeHtml(reason)}</span>
+        </div>
+        <div class="terminal-optin-cmd">
+          <code>${escapeHtml(OPT_IN_COMMAND_SNIPPET)}</code>
+          <button type="button" class="terminal-btn" data-terminal-copy-optin>Copy</button>
+        </div>
+      `;
+      const copyBtn = this.bannerEl.querySelector<HTMLButtonElement>('[data-terminal-copy-optin]');
+      copyBtn?.addEventListener('click', () => {
+        void copyText(OPT_IN_COMMAND_SNIPPET).then((ok) => {
+          if (ok) {
+            copyBtn.textContent = 'Copied';
+            this.onNotify?.('Copied opt-in command', OPT_IN_COMMAND_SNIPPET);
+          }
+        });
+      });
+    }
+
+    this.inputEl.disabled = !enabled || this.running;
+    this.runBtnEl.disabled = !enabled || this.running;
+    this.runBtnEl.textContent = this.running ? 'Running...' : 'Run';
+  }
+
+  private renderLog(): void {
+    this.logEl.innerHTML = '';
+    if (this.entries.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'terminal-empty';
+      empty.textContent = this.status.enabled
+        ? 'Select a preset or enter a command below to run it locally.'
+        : 'Enable local terminal opt-in to run CLI commands and save outputs as artifacts.';
+      this.logEl.appendChild(empty);
+      return;
+    }
+
+    for (const entry of this.entries) {
+      const card = document.createElement('article');
+      card.className = 'terminal-entry';
+      card.dataset.entryId = entry.id;
+
+      const top = document.createElement('div');
+      top.className = 'terminal-entry-head';
+
+      const cmdEl = document.createElement('code');
+      cmdEl.className = 'terminal-entry-cmd';
+      cmdEl.textContent = `$ ${entry.command}`;
+
+      const badges = document.createElement('div');
+      badges.className = 'terminal-entry-badges';
+
+      const statusBadge = document.createElement('span');
+      const ok = !entry.error && !entry.timed_out && entry.exit_code === 0;
+      statusBadge.className = `terminal-exit-badge ${ok ? 'is-ok' : 'is-err'}`;
+      statusBadge.textContent = entry.error
+        ? 'Blocked'
+        : entry.timed_out
+          ? 'Timed Out'
+          : `Exit ${entry.exit_code ?? '?'}`;
+      badges.appendChild(statusBadge);
+
+      const durBadge = document.createElement('span');
+      durBadge.className = 'terminal-dur-badge';
+      durBadge.textContent = `${entry.duration_ms} ms`;
+      badges.appendChild(durBadge);
+
+      if (entry.truncated) {
+        const truncBadge = document.createElement('span');
+        truncBadge.className = 'terminal-exit-badge is-warn';
+        truncBadge.textContent = 'Truncated 512 KiB';
+        badges.appendChild(truncBadge);
+      }
+
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'terminal-btn terminal-btn-artifact';
+      saveBtn.dataset.saveArtifact = entry.id;
+      saveBtn.textContent = entry.savedArtifactLabel ?? 'Save as Artifact';
+      saveBtn.disabled = Boolean(entry.savedArtifactLabel);
+      saveBtn.addEventListener('click', () => {
+        void this.saveAsArtifact(entry, saveBtn);
+      });
+      badges.appendChild(saveBtn);
+
+      top.append(cmdEl, badges);
+      card.appendChild(top);
+
+      if (entry.stdout) {
+        const outPre = document.createElement('pre');
+        outPre.className = 'terminal-output terminal-stdout';
+        outPre.textContent = entry.stdout;
+        card.appendChild(outPre);
+      }
+
+      if (entry.stderr) {
+        const errPre = document.createElement('pre');
+        errPre.className = 'terminal-output terminal-stderr';
+        errPre.textContent = entry.stderr;
+        card.appendChild(errPre);
+      }
+
+      if (entry.error) {
+        const errBox = document.createElement('div');
+        errBox.className = 'terminal-error-note';
+        errBox.textContent = entry.error;
+        card.appendChild(errBox);
+      }
+
+      this.logEl.appendChild(card);
+    }
+
+    this.logEl.scrollTop = this.logEl.scrollHeight;
+  }
+
+  async refreshStatus(): Promise<void> {
+    try {
+      const resp = await fetch(`${this.apiBase}/api/terminal/status`, {
+        credentials: 'same-origin',
+      });
+      if (!resp.ok) {
+        return;
+      }
+      const data = (await resp.json()) as TerminalStatusPayload;
+      this.status = data;
+      this.renderStatus();
+      this.renderLog();
+    } catch {
+      // keep existing status
+    }
+  }
+
+  async runCommand(command: string): Promise<void> {
+    const trimmed = command.trim();
+    if (!trimmed || this.running) return;
+
+    if (this.commandHistory[this.commandHistory.length - 1] !== trimmed) {
+      this.commandHistory.push(trimmed);
+      if (this.commandHistory.length > 100) {
+        this.commandHistory.shift();
+      }
+    }
+    this.historyCursor = -1;
+    this.historyDraft = '';
+    this.inputEl.value = '';
+    this.running = true;
+    this.renderStatus();
+
+    const id = `term-${this.entrySeq++}`;
+    try {
+      const resp = await fetch(`${this.apiBase}/api/terminal/exec`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ command: trimmed }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as Partial<TerminalExecPayload> & {
+        error?: string;
+      };
+
+      if (!resp.ok) {
+        this.entries.push({
+          id,
+          command: trimmed,
+          cwd: this.status.cwd,
+          exit_code: null,
+          stdout: '',
+          stderr: '',
+          truncated: false,
+          timed_out: false,
+          duration_ms: 0,
+          error: data.error || `Command failed (HTTP ${resp.status})`,
+        });
+        if (resp.status === 403) {
+          this.status.enabled = false;
+          this.status.disabled_reason = data.error ?? this.status.disabled_reason;
+        }
+      } else {
+        this.entries.push({
+          id,
+          command: data.command ?? trimmed,
+          cwd: data.cwd ?? this.status.cwd,
+          exit_code: data.exit_code ?? null,
+          stdout: data.stdout ?? '',
+          stderr: data.stderr ?? '',
+          truncated: Boolean(data.truncated),
+          timed_out: Boolean(data.timed_out),
+          duration_ms: data.duration_ms ?? 0,
+        });
+      }
+    } catch (err) {
+      this.entries.push({
+        id,
+        command: trimmed,
+        cwd: this.status.cwd,
+        exit_code: null,
+        stdout: '',
+        stderr: '',
+        truncated: false,
+        timed_out: false,
+        duration_ms: 0,
+        error: err instanceof Error ? err.message : 'Network error executing command',
+      });
+    } finally {
+      this.running = false;
+      this.renderStatus();
+      this.renderLog();
+      if (this.openState && !this.inputEl.disabled) {
+        this.inputEl.focus();
+      }
+    }
+  }
+
+  async saveAsArtifact(entry: TerminalEntry, btn: HTMLButtonElement): Promise<void> {
+    btn.disabled = true;
+    btn.textContent = 'Saving...';
+    try {
+      const payload = buildTerminalArtifactPayload(entry);
+      const resp = await fetch(`${this.apiBase}/api/ai/artifacts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify(payload),
+      });
+      if (!resp.ok) {
+        const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || `HTTP ${resp.status}`);
+      }
+      const data = (await resp.json()) as { artifact?: { name: string; version: number } };
+      const ver = data.artifact?.version ?? 1;
+      entry.savedArtifactLabel = `Saved v${ver}`;
+      btn.textContent = entry.savedArtifactLabel;
+      uisfx.play('click');
+      this.onNotify?.('Saved Terminal Artifact', `${data.artifact?.name ?? payload.name} v${ver}`);
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = 'Save as Artifact';
+      this.onNotify?.(
+        'Artifact Save Failed',
+        err instanceof Error ? err.message : 'Could not save terminal output',
+      );
+    }
+  }
+
+  open(): void {
+    if (!this.openState) {
+      const active = document.activeElement;
+      this.returnFocusEl = active instanceof HTMLElement ? active : null;
+    }
+    this.openState = true;
+    this.el.hidden = false;
+    this.el.classList.add('is-open');
+    uisfx.play('click');
+    void this.refreshStatus().then(() => {
+      if (this.openState) {
+        if (!this.inputEl.disabled) {
+          this.inputEl.focus();
+        } else {
+          this.el.focus();
+        }
+      }
+    });
+  }
+
+  close(): void {
+    if (!this.openState) return;
+    this.openState = false;
+    this.el.classList.remove('is-open');
+    this.el.hidden = true;
+    this.onClose?.();
+    if (this.returnFocusEl && document.contains(this.returnFocusEl)) {
+      this.returnFocusEl.focus();
+    }
+    this.returnFocusEl = null;
+  }
+
+  isOpen(): boolean {
+    return this.openState;
+  }
+
+  destroy(): void {
+    this.el.remove();
+  }
+}
