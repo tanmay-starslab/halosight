@@ -950,6 +950,7 @@ function bootstrap(): void {
   let openDustPolarization = (): void => {};
   let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
+  let openTridentYtToolkit = (_opts?: { popout?: boolean }): void => {};
   let openVoigtLab = (): void => {};
   let openBlindFinder = (): void => {};
   let openBayesianLab = (_presetId?: string): void => {};
@@ -1350,6 +1351,16 @@ function bootstrap(): void {
     'multiSimCompare',
     () => import('./components/MultiSimCompareModal'),
     (m) => new m.MultiSimCompareModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const tridentYtToolkitModal = createLazyModal(
+    'tridentYtToolkit',
+    () => import('./components/TridentYtToolkitModal'),
+    (m) =>
+      new m.TridentYtToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('trident'),
+      }),
     lazyModalBase,
   );
   const voigtLabModal = createLazyModal(
@@ -2423,6 +2434,11 @@ function bootstrap(): void {
       case 'multisim-compare':
         openMultiSimCompare();
         return true;
+      case 'trident-yt':
+      case 'tridentyt':
+      case 'trident-yt-toolkit':
+        openTridentYtToolkit();
+        return true;
       case 'neutron-star':
       case 'tov':
         openNeutronStar();
@@ -3468,6 +3484,10 @@ function bootstrap(): void {
     void multiSimCompareModal.open();
   };
 
+  openTridentYtToolkit = (opts?: { popout?: boolean }) => {
+    void tridentYtToolkitModal.open(opts);
+  };
+
   openJwstAlma = () => {
     void jwstAlmaModal.open();
   };
@@ -4489,6 +4509,7 @@ function bootstrap(): void {
     onOpenIonZoom: () => openIonZoomFromHub(),
     onOpenLyaMcrt: () => openLyaMcrt(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
+    onOpenTridentYtToolkit: () => openTridentYtToolkit(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenIfuViewer: () => openIfuViewer(),
     onOpenFrbTomography: () => openFrbTomography(),
@@ -5892,7 +5913,7 @@ function bootstrap(): void {
     }
     const dlLab = (deepParams.get('lab') ?? '').trim();
     const dlPreset = deepParams.get('preset')?.trim() ?? null;
-    if (dlLab && !deepLinkedWorkflow) {
+    if (dlLab && !deepLinkedWorkflow && !initialToolkit) {
       requestAnimationFrame(() => {
         openLabByDeepLinkId(dlLab, dlPreset);
       });

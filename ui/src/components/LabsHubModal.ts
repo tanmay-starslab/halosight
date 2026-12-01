@@ -47,6 +47,7 @@ export type LabHubActionKey =
   | 'onOpenIonZoom'
   | 'onOpenLyaMcrt'
   | 'onOpenMultiSimCompare'
+  | 'onOpenTridentYtToolkit'
   | 'onOpenScalingExplorer'
   | 'onOpenIfuViewer'
   | 'onOpenFrbTomography'
@@ -233,6 +234,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['compare', 'tng50', 'fire', 'simba', 'eagle', 'benchmark'],
+  },
+  {
+    id: 'trident-yt',
+    actionKey: 'onOpenTridentYtToolkit',
+    title: 'yt / Trident / SALSA Studio',
+    description: 'Multi-code light-ray preview, LSF mock spectra, and Python script export.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['yt', 'trident', 'salsa', 'turk', 'hummels', 'boyd', 'light ray', 'tng', 'fire', 'eagle', 'simba', 'enzo', 'ramses', 'swift'],
   },
   {
     id: 'camels-suite',
