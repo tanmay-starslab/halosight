@@ -913,10 +913,12 @@ class CgsClient:
         if has_camera_params or not has_bounds_params:
             res = self._rpc("set_camera", params)
             if has_bounds_params:
+                # Do not reuse `sequence`: the preceding `set_camera` RPC already
+                # validated and advanced the server's monotonic sequence guard, so
+                # reusing the same `sequence` would be rejected as Superseded (-32001).
                 res = self.set_projection_bounds(
                     start_dist=start_dist,
                     dist_max=dist_max,
-                    sequence=sequence,
                 )
             return res
         return self.set_projection_bounds(

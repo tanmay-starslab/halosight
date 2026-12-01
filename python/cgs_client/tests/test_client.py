@@ -544,14 +544,14 @@ def test_radial_profiles_list_objects_and_set_camera_schema_parity() -> None:
         return {"ok": True, "method": method}
 
     with mock.patch.object(c, "_rpc", side_effect=fake_rpc):
-        c.set_camera(preset="iso", fov=40.0, start_dist=0.1, dist_max=0.9)
-        c.set_camera(start_dist=0.2, dist_max=0.8)
+        c.set_camera(preset="iso", fov=40.0, start_dist=0.1, dist_max=0.9, sequence=7)
+        c.set_camera(start_dist=0.2, dist_max=0.8, sequence=9)
         c.set_projection_bounds(start_dist=0.05, dist_max=0.95)
 
     assert rpc_calls == [
-        ("set_camera", {"preset": "iso", "fov": 40.0}),
+        ("set_camera", {"preset": "iso", "fov": 40.0, "sequence": 7}),
         ("set_projection_bounds", {"start_dist": 0.1, "dist_max": 0.9}),
-        ("set_projection_bounds", {"start_dist": 0.2, "dist_max": 0.8}),
+        ("set_projection_bounds", {"start_dist": 0.2, "dist_max": 0.8, "sequence": 9}),
         ("set_projection_bounds", {"start_dist": 0.05, "dist_max": 0.95}),
     ]
 
