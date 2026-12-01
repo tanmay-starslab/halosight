@@ -88,6 +88,7 @@ pub mod raycast;
 pub mod regions;
 pub mod reionization;
 pub mod roi;
+pub mod sed_fitter;
 pub mod selection;
 pub mod shocks;
 pub mod snapshot;
@@ -705,6 +706,15 @@ pub use radio::{
     sparc_reference_points, synchrotron_prefactor_cgs, BFieldQuiver, BtfrResult, CreModel,
     Hi21cmProfileResult, Hi21cmRequest, RadioBand, RadioFitsLayer, SparcGalaxyPoint,
     SynchrotronMapResult, SynchrotronRequest, BTFR_INTERCEPT, BTFR_SCATTER_DEX, BTFR_SLOPE,
+};
+pub use sed_fitter::{
+    builtin_broadband_filters, builtin_sed_presets, delayed_tau_sfr_and_mw_age,
+    dust_attenuation_ratio, evaluate_sed_flux_components_ujy, find_broadband_filter,
+    format_sed_apj_latex, format_sed_csv, madau1995_igm_transmission, run_sed_mcmc,
+    surviving_mass_fraction, synthesize_mock_photometry, ujy_to_ab_mag, BroadbandFilter,
+    DustLaw as SedDustLaw, PhotometryBandInput, SedBandResidual, SedCurvePoint, SedFitterRequest,
+    SedFitterResult, SedModelParams, SedPosteriorSample, SedPosteriorSummary, SedPresetSpec,
+    SedPriorBounds,
 };
 pub use xray::{
     extract_beam_cells, synthesize_xray_microcalorimeter, XrayBeamCell, XrayInstrument,

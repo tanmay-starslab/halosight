@@ -53,6 +53,7 @@ pub mod radio_api;
 pub mod regions_api;
 pub mod reionization_api;
 pub mod remote_ssh;
+pub mod sed_fitter_api;
 pub mod selection_api;
 pub mod shocks_api;
 pub mod starforge_api;
@@ -1033,6 +1034,12 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/terminal/exec",
             post(terminal_api::terminal_exec_handler),
+        )
+        // Broadband SED Bayesian MCMC Fitter Lab
+        .route("/api/sed-fitter/run", post(sed_fitter_api::sed_fitter_run_handler))
+        .route(
+            "/api/sed-fitter/presets",
+            get(sed_fitter_api::sed_fitter_presets_handler),
         )
         // Hugging Face Disk-Cached Proxy, Hosted Sightlines, Portals & WebSockets
         .route("/api/hf-cache", get(routes_hosted::hf_cache_query_handler))

@@ -60,6 +60,7 @@ export type LabHubActionKey =
   | 'onOpenPdrAstrochem'
   | 'onOpenGalacticDynamics'
   | 'onOpenMockSps'
+  | 'onOpenSedFitter'
   | 'onOpenTimeSeries'
   | 'onOpenScaleLadder'
   | 'onOpenMergerHistory'
@@ -360,6 +361,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'jwst-prism',
     keywords: ['sps', 'sed', 'stellar population', 'dust', 'attenuation'],
+  },
+  {
+    id: 'sed-fitter',
+    actionKey: 'onOpenSedFitter',
+    title: 'Broadband SED MCMC Fitter',
+    description: 'Bayesian affine-invariant MCMC broadband SED fitting with delayed-tau SFH, dust, AGN, and Madau IGM.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['sed', 'mcmc', 'prospector', 'bagpipes', 'photometry', 'sfh', 'dust', 'agn', 'igm', 'jwst'],
   },
   {
     id: 'time-series',
