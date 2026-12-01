@@ -1595,7 +1595,17 @@ function bootstrap(): void {
   const archiveCollectorModal = createLazyModal(
     'archiveCollector',
     () => import('./components/ArchiveCollectorModal'),
-    (m) => new m.ArchiveCollectorModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    (m) =>
+      new m.ArchiveCollectorModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onLoadObservedSpectrum: (payload) => {
+          spectra.loadObservedArchiveSpectrum(payload);
+          showToast(
+            'Loaded Observed Spectrum',
+            `${payload.name} (${payload.instrument}, ${payload.spectrum.n_pixels} px)`,
+          );
+        },
+      }),
     lazyModalBase,
   );
   const shortcutsModal = new ShortcutsModal();

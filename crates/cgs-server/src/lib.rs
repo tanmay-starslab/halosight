@@ -42,6 +42,7 @@ pub mod morph_env_api;
 pub mod nebular_sed_api;
 pub mod neutron_star_api;
 pub mod obs_api;
+pub mod obs_archive_api;
 pub mod outflows_api;
 pub mod pdr_astrochem_api;
 pub mod perf_api;
@@ -1037,6 +1038,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/hf/{*path}", get(routes_hosted::hf_proxy_handler))
         .route("/api/hosted/catalog", get(routes_hosted::hosted_catalog_handler))
         .route("/api/hosted/spectrum", get(routes_hosted::hosted_spectrum_handler))
+        // Observational Spectrum Archive Fetcher (SSRF-safe allowlisted MAST/ESO/KOA/SDSS)
+        .route(
+            "/api/obs-archive/catalog",
+            get(obs_archive_api::obs_archive_catalog_handler),
+        )
+        .route(
+            "/api/obs-archive/fetch",
+            post(obs_archive_api::obs_archive_fetch_handler),
+        )
         .route("/portals/{*path}", get(routes_hosted::portals_asset_handler))
         .route("/ws/telemetry", get(routes_system::ws_telemetry_handler))
         .route("/ws/live", get(live_rpc::ws_live_handler))

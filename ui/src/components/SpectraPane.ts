@@ -126,6 +126,43 @@ import {
 } from '../lib/tngSpectraClient';
 
 const C_KMS = 299792.458;
+
+export interface ObsArchiveSpectrumPayload {
+  target_id: string;
+  name: string;
+  survey: string;
+  archive: string;
+  instrument: string;
+  resolution_r: number;
+  ra_deg?: number | null;
+  dec_deg?: number | null;
+  z_qso?: number | null;
+  z_abs: number;
+  featured_line: string;
+  rest_wavelength_a: number;
+  source_mode: string;
+  cache_hit: boolean;
+  cache_key: string;
+  format_detected: string;
+  notice?: string | null;
+  citation: string;
+  bibcode: string;
+  elapsed_ms: number;
+  spectrum: {
+    ion_id: string;
+    label: string;
+    band: string;
+    wavelength_a: number;
+    wavelength_grid_a: number[];
+    velocity_kms: number[];
+    flux: number[];
+    flux_err: number[];
+    continuum: number[];
+    ew_milli_a: number;
+    snr_median: number;
+    n_pixels: number;
+  };
+}
 const UI_FONT = "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 const UI_SANS = UI_FONT;
 const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
@@ -3134,6 +3171,55 @@ export class SpectraPane {
     this.setSelectedIonId(spec.ionId);
     this.lastSource = 'rust-local';
     this.lastProvenance = sanitizeDots(`Imported 1D table: ${table.filename} (${table.rowCount} samples)`);
+    this.viewMode = 'spectra';
+    const st = store.get();
+    this.syncProvenance(st);
+    this.syncControls(st);
+    this.syncInspector();
+    this.syncSalsaBanner();
+    this.draw();
+    return spec;
+  }
+
+  loadObservedArchiveSpectrum(payload: ObsArchiveSpectrumPayload): IonSpectrum {
+    const raw = payload.spectrum;
+    const n = Math.min(raw.velocity_kms.length, raw.flux.length);
+    const velocity = new Float32Array(n);
+    const flux = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      velocity[i] = Number.isFinite(raw.velocity_kms[i]) ? raw.velocity_kms[i] : 0;
+      flux[i] = Number.isFinite(raw.flux[i]) ? raw.flux[i] : 1;
+    }
+    const band: SpectralBand =
+      raw.band === 'EUV' || raw.band === 'X-ray' ? raw.band : 'UV';
+    const spec: IonSpectrum = {
+      ionId: raw.ion_id || `obs_${payload.target_id}`,
+      label: sanitizeDots(raw.label || payload.name),
+      band,
+      wavelengthA: Number.isFinite(raw.wavelength_a) && raw.wavelength_a > 0 ? raw.wavelength_a : 1215.67,
+      velocity,
+      intrinsic: flux,
+      noisy: new Float32Array(flux),
+      voigtFit: new Float32Array(flux),
+      logNTotal: 0,
+      ewMilliA: Number.isFinite(raw.ew_milli_a) ? raw.ew_milli_a : 0,
+      components: [],
+    };
+    this.abortCtrl?.abort();
+    this.externalSalsaPayload = null;
+    this.externalSalsaMode = null;
+    this.spectra = [spec];
+    this.setSelectedIonId(spec.ionId);
+    this.lastSource = 'rust-local';
+    const modeTag =
+      payload.source_mode === 'live_archive'
+        ? 'Live Archive'
+        : payload.source_mode === 'disk_cache'
+          ? 'Disk Cache'
+          : 'Curated Archive';
+    this.lastProvenance = sanitizeDots(
+      `${payload.name} | ${payload.instrument} R=${Math.round(payload.resolution_r)} | z=${payload.z_abs.toFixed(4)} | ${modeTag}`,
+    );
     this.viewMode = 'spectra';
     const st = store.get();
     this.syncProvenance(st);
