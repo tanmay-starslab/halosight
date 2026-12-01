@@ -2088,8 +2088,8 @@ def run_inference(x_obs, y_obs, y_err, model_fn):
     print("emcee medians:", np.median(flat_samples, axis=0))
 
     if DYNAMIC_NESTED:
-        dsampler = dynesty.DynamicNestedSampler(log_likelihood, prior_transform, ndim=3, nlive=N_LIVE)
-        dsampler.run_nested(dlogz_init=DLOGZ_TOL, print_progress=False)
+        dsampler = dynesty.DynamicNestedSampler(log_likelihood, prior_transform, ndim=3)
+        dsampler.run_nested(nlive_init=N_LIVE, dlogz_init=DLOGZ_TOL, print_progress=False)
     else:
         dsampler = dynesty.NestedSampler(log_likelihood, prior_transform, ndim=3, nlive=N_LIVE)
         dsampler.run_nested(dlogz=DLOGZ_TOL, print_progress=False)
@@ -2811,6 +2811,28 @@ mod tests {
             "bic_null {} != expected {}",
             resp.summary.bic_null,
             expected_bic_null
+        );
+    }
+
+    #[test]
+    fn exported_python_script_uses_valid_dynamic_nested_sampler_api() {
+        let req = EmceeDynestyPreset::ExoplanetRv.default_request();
+        let resp = run_emcee_dynesty_toolkit(&req).expect("exoplanet preset succeeds");
+        assert!(
+            !resp
+                .python_script
+                .contains("DynamicNestedSampler(log_likelihood, prior_transform, ndim=3, nlive="),
+            "DynamicNestedSampler.__init__ does not accept nlive="
+        );
+        assert!(
+            resp.python_script
+                .contains("DynamicNestedSampler(log_likelihood, prior_transform, ndim=3)"),
+            "Expected valid DynamicNestedSampler constructor call"
+        );
+        assert!(
+            resp.python_script
+                .contains("dsampler.run_nested(nlive_init=N_LIVE, dlogz_init=DLOGZ_TOL, print_progress=False)"),
+            "Expected nlive_init=N_LIVE passed to dsampler.run_nested"
         );
     }
 

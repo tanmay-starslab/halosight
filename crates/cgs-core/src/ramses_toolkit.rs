@@ -730,25 +730,34 @@ pub fn generate_ramses_nml(req: &RamsesToolkitRequest) -> String {
     let hydro_flag = ".true.";
     let rt_flag = if req.rt_enabled { ".true." } else { ".false." };
     let riemann_solver = if req.mhd_enabled { "hlld" } else { "hllc" };
-    let n_levels = (req.levelmax.saturating_sub(req.levelmin) + 1) as usize;
+    let levelmin = req.levelmin.clamp(4, 12);
+    let levelmax = req.levelmax.clamp(levelmin + 1, 24);
+    let n_levels = (levelmax - levelmin + 1) as usize;
     let m_refine_list = vec![format!("{:.1}", req.m_refine); n_levels].join(", ");
     let jeans_list = vec![format!("{}", req.jeans_ncells); n_levels].join(", ");
-    let aexp_init = 1.0 / (1.0 + req.redshift.max(0.0));
+    let target_z = if req.redshift.is_finite() {
+        req.redshift.max(0.0)
+    } else {
+        0.0
+    };
+    let z_ini = (target_z * 3.0 + 40.0).clamp(50.0, 120.0);
+    let aexp_init = 1.0 / (1.0 + z_ini);
+    let aout_target = 1.0 / (1.0 + target_z);
 
     let header_meta = if cosmo_enabled {
         format!(
             "! Run: {run_id} | Mode: cosmological | Box: {box_len:.5} Mpc/h | z = {z:.3} | Levels: {lmin}..{lmax}",
             box_len = req.box_len_mpc_h,
-            z = req.redshift,
-            lmin = req.levelmin,
-            lmax = req.levelmax,
+            z = target_z,
+            lmin = levelmin,
+            lmax = levelmax,
         )
     } else {
         format!(
             "! Run: {run_id} | Mode: isolated | Box: {box_len:.5} Mpc | Levels: {lmin}..{lmax}",
             box_len = req.box_len_mpc_h,
-            lmin = req.levelmin,
-            lmax = req.levelmax,
+            lmin = levelmin,
+            lmax = levelmax,
         )
     };
 
@@ -776,6 +785,18 @@ length_y=1.0\n\
 length_z=1.0\n\
 /"
         )
+    };
+
+    let output_params = if cosmo_enabled {
+        format!(
+            "\n&OUTPUT_PARAMS\n\
+noutput=1\n\
+aout={aout:.6}\n\
+/\n",
+            aout = aout_target,
+        )
+    } else {
+        String::new()
     };
 
     let physics_uvb = if cosmo_enabled {
@@ -809,6 +830,7 @@ ngridmax=2000000\n\
 npartmax=4000000\n\
 boxlen={box_len:.6}\n\
 /\n\
+{output_params}\
 \n\
 &HYDRO_PARAMS\n\
 gamma=1.6666667\n\
@@ -834,8 +856,9 @@ interpol_var=1\n\
 interpol_type=0\n\
 /\n",
         box_len = req.box_len_mpc_h,
-        lmin = req.levelmin,
-        lmax = req.levelmax,
+        lmin = levelmin,
+        lmax = levelmax,
+        output_params = output_params,
         cfl = CFL_COURANT,
         riemann = riemann_solver,
         t_floor = req.t_floor_k,
@@ -1489,6 +1512,52 @@ mod tests {
         assert!(!resp.ramses_nml.contains(';'));
         assert!(!resp.pymses_script.contains("rm -rf"));
         assert!(resp.bibtex.contains("Teyssier2002"));
+    }
+
+    #[test]
+    fn generate_ramses_nml_clamps_extreme_levels_without_overflow_or_oom() {
+        let extreme = RamsesToolkitRequest {
+            preset: None,
+            levelmin: 0,
+            levelmax: u32::MAX,
+            ..Default::default()
+        };
+        let nml = generate_ramses_nml(&extreme);
+        assert!(nml.contains("levelmin=4\n"));
+        assert!(nml.contains("levelmax=24\n"));
+        let m_refine_line = nml
+            .lines()
+            .find(|l| l.starts_with("m_refine="))
+            .expect("m_refine line");
+        assert_eq!(m_refine_line.split(',').count(), 21);
+
+        let inverted = RamsesToolkitRequest {
+            preset: None,
+            levelmin: 20,
+            levelmax: 10_000_000,
+            ..Default::default()
+        };
+        let nml_inv = generate_ramses_nml(&inverted);
+        assert!(nml_inv.contains("levelmin=12\n"));
+        assert!(nml_inv.contains("levelmax=24\n"));
+    }
+
+    #[test]
+    fn generate_ramses_nml_emits_initial_aexp_ini_and_target_aout() {
+        let req = RamsesPreset::ClusterIcmMhd.default_request();
+        let resp = run_ramses_toolkit(&req).expect("cluster preset should succeed");
+        // For z = 0.1, z_ini = clamp(0.1 * 3 + 40, 50, 120) = 50 => aexp_ini = 1/51 ~ 0.019608
+        assert!(
+            resp.ramses_nml.contains("aexp_ini=0.019608"),
+            "Expected high-z aexp_ini=0.019608, got:\n{}",
+            resp.ramses_nml
+        );
+        // Target output redshift z = 0.1 => aout = 1/1.1 ~ 0.909091
+        assert!(resp.ramses_nml.contains("&OUTPUT_PARAMS"));
+        assert!(
+            resp.ramses_nml.contains("aout=0.909091"),
+            "Expected target aout=0.909091 in &OUTPUT_PARAMS"
+        );
     }
 
     #[test]
