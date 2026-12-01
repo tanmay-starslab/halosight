@@ -1656,6 +1656,15 @@ function bootstrap(): void {
   const openCloudyToolkit = (opts?: { popout?: boolean; presetId?: string }) => {
     void cloudyToolkitModal.open(opts);
   };
+  const colossusToolkitModal = createLazyModal(
+    'colossusToolkit',
+    () => import('./components/ColossusToolkitModal'),
+    (m) => new m.ColossusToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const openColossusToolkit = (opts?: { popout?: boolean; presetId?: string }) => {
+    void colossusToolkitModal.open(opts);
+  };
   const pynbodyToolkitModal = createLazyModal(
     'pynbodyToolkit',
     () => import('./components/PynbodyToolkitModal'),
@@ -2492,6 +2501,11 @@ function bootstrap(): void {
       case 'cloudy-toolkit':
       case 'cloudy-studio':
         openCloudyToolkit({ presetId: presetId ?? undefined });
+        return true;
+      case 'colossus':
+      case 'colossus-toolkit':
+      case 'colossus-studio':
+        openColossusToolkit({ presetId: presetId ?? undefined });
         return true;
       case 'pynbody':
       case 'tangos':
@@ -4767,6 +4781,7 @@ function bootstrap(): void {
     onOpenVoigtLab: () => openVoigtLab(),
     onOpenVpfitToolkit: () => openVpfitToolkit(),
     onOpenCloudyToolkit: () => openCloudyToolkit(),
+    onOpenColossusToolkit: () => openColossusToolkit(),
     onOpenPynbodyToolkit: () => openPynbodyToolkit(),
     onOpenRockstarToolkit: () => openRockstarToolkit(),
     onOpenBlindFinder: () => openBlindFinder(),

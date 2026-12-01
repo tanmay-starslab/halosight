@@ -37,6 +37,7 @@ pub mod cigale_toolkit;
 pub mod clipmap;
 pub mod cloudy_toolkit;
 pub mod cmb_spectra;
+pub mod colossus_toolkit;
 pub mod column_stats;
 pub mod columnar_ipc;
 pub mod compare;

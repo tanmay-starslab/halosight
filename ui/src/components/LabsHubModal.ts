@@ -44,6 +44,7 @@ export type LabHubActionKey =
   | 'onOpenVoigtLab'
   | 'onOpenVpfitToolkit'
   | 'onOpenCloudyToolkit'
+  | 'onOpenColossusToolkit'
   | 'onOpenPynbodyToolkit'
   | 'onOpenBlindFinder'
   | 'onOpenBayesianLab'
@@ -239,6 +240,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'scatter',
     keywords: ['cloudy', 'photoionization', 'cooling', 'hm12', 'fg20', 'agn', 'hden', 'deck'],
+  },
+  {
+    id: 'colossus-toolkit',
+    actionKey: 'onOpenColossusToolkit',
+    title: 'COLOSSUS Cosmology & Splashback Studio',
+    description: 'Compute P(k), Tinker+08/Despali+16 HMF, DJ19 c(M, z), and DK14 splashback profiles.',
+    category: 'cosmology-exoplanets',
+    icon: 'scatter',
+    keywords: ['colossus', 'cosmology', 'splashback', 'dk14', 'diemer', 'concentration', 'hmf', 'nfw', 'einasto'],
   },
   {
     id: 'pynbody-tangos',

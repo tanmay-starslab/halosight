@@ -11,6 +11,7 @@ pub mod catalog_api;
 pub mod chat;
 pub mod chem_evo_api;
 pub mod cmb_api;
+pub mod colossus_toolkit_api;
 pub mod compare_api;
 pub mod cosmo_evo_api;
 pub mod cosmic_rays_api;
@@ -887,6 +888,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         )
         .route("/api/toolkits/cloudy/run", post(cloudy_toolkit_run_handler))
         .route("/api/toolkits/cloudy/status", get(cloudy_toolkit_status_handler))
+        .route(
+            "/api/toolkits/colossus/run",
+            post(colossus_toolkit_api::colossus_run_handler),
+        )
+        .route(
+            "/api/toolkits/colossus/status",
+            get(colossus_toolkit_api::colossus_status_handler),
+        )
         .route(
             "/api/toolkits/pynbody-tangos/run",
             post(pynbody_toolkit_api::pynbody_run_handler),

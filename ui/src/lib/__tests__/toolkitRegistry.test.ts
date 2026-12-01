@@ -85,9 +85,11 @@ describe('ExternalToolkitSpec registry', () => {
     assert.equal(PLANNED_TOOLKIT_CAPACITY, 38);
 
     const registry = getToolkitRegistry();
+    const registryIds = registry.map((s) => s.id);
     for (const id of expectedIds) {
-      assert.ok(registry.some((s) => s.id === id), `Registry missing toolkit "${id}"`);
+      assert.ok(registryIds.includes(id), `Registry missing toolkit "${id}"`);
     }
+    assert.ok(registryIds.includes('colossus'), 'Missing colossus toolkit in registry');
 
     for (const id of expectedIds) {
       const spec = getToolkitById(id);
