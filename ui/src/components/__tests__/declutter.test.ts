@@ -64,6 +64,21 @@ it('spectra dominate the default split layout', () => {
   assert.equal(MIN_SPLIT_RATIO, 0.22);
 });
 
+it('unified top header embeds workspace switcher and provides clean pop-out companion toolbar', () => {
+  const header = src('components/TopHeader.ts');
+  const wsBar = src('components/WorkspaceBar.ts');
+  const css = src('styles/studio.css');
+
+  assert.ok(header.includes('data-slot="workspace-nav"'), 'TopHeader must host inline workspace switcher');
+  assert.ok(header.includes('new WorkspaceBar('), 'TopHeader must mount WorkspaceBar inline');
+  assert.ok(css.includes('grid-template-rows: 40px 1fr auto;'), 'studio-shell must use a single 40px header row');
+  assert.ok(css.includes("[data-popout='true'] .studio-shell"), 'studio.css must hide parent chrome in pop-out mode');
+  assert.ok(wsBar.includes('class PopoutToolbar'), 'WorkspaceBar must export PopoutToolbar');
+  assert.ok(wsBar.includes('Return to Main Window'), 'PopoutToolbar must include 1-click Return to Main Window');
+  assert.ok(wsBar.includes('height: 24px;'), 'Workspace tabs must meet WCAG 2.2 >= 24px target height');
+  assert.ok(!/[\u00b7\u2022]/.test(wsBar), 'WorkspaceBar must contain zero middle dots');
+});
+
 it('perf HUD carries ray and voxelize telemetry with em-dash fallbacks', () => {
   const hud = src('components/PerfHud.ts');
   assert.ok(hud.includes('data-slot="perf-ray"'), 'PerfHud missing perf-ray slot');

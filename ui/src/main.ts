@@ -32,7 +32,7 @@ import { StatusBar } from './components/StatusBar';
 import { StudioWorkspace } from './components/StudioWorkspace';
 import { installUnifiedTooltip } from './lib/unifiedTooltip';
 import { TopHeader } from './components/TopHeader';
-import { WorkspaceBar } from './components/WorkspaceBar';
+import { PopoutToolbar } from './components/WorkspaceBar';
 import {
   Viewport3D,
   type CameraPreset,
@@ -53,7 +53,12 @@ import {
   pickPrimaryDroppedFile,
 } from './lib/fileDropRouter';
 import { createLazyModal } from './lib/lazyModal';
-import { type WorkspaceId, workspaceRouter } from './state/workspaceRouter';
+import {
+  buildMainWindowUrl,
+  isPopoutSearch,
+  type WorkspaceId,
+  workspaceRouter,
+} from './state/workspaceRouter';
 import { resolveRemoteDisplayTarget } from './lib/remoteQueue';
 import { formatGalaxyFrame, recenterLocalGalaxy } from './lib/galaxyFrame';
 import {
@@ -1109,7 +1114,8 @@ function bootstrap(): void {
     onOpenIonZoom: () => openIonZoomFromHub(),
     onSetUiMode: (mode) => setUiMode(mode),
     onResetSplitRatio: () => split.resetRatio(),
-    onPopOutWorkspace: () => popOutWorkspace(),
+    onSelectWorkspace: (ws) => activateWorkspace(ws),
+    onPopOutWorkspace: (ws) => popOutWorkspace(ws),
   });
 
   const showToast = createToastController(root);
@@ -4746,7 +4752,11 @@ function bootstrap(): void {
       prevCgmLayoutMode = store.get().layoutMode;
     }
 
-    workspaceRouter.setActive(ws, opts);
+    const isPopoutActive = document.documentElement.dataset.popout === 'true';
+    workspaceRouter.setActive(ws, {
+      updateUrl: opts?.updateUrl,
+      popout: isPopoutActive,
+    });
     document.documentElement.dataset.workspace = ws;
 
     const showSplit = ws === 'cgm' || ws === 'spectra';
@@ -4782,9 +4792,35 @@ function bootstrap(): void {
     }
   };
 
-  const workspaceBar = new WorkspaceBar({
-    onSelectWorkspace: (ws) => activateWorkspace(ws),
-    onPopOutWorkspace: (ws) => popOutWorkspace(ws),
+  const initialPopoutMode = isPopoutSearch(window.location.search);
+  document.documentElement.dataset.popout = initialPopoutMode ? 'true' : 'false';
+
+  const returnToMainWindow = () => {
+    const params = new URLSearchParams(window.location.search);
+    const spawnedPopout = (params.get('popout') ?? '').trim().toLowerCase() === '1';
+    document.documentElement.dataset.popout = 'false';
+    try {
+      const cleanUrl = buildMainWindowUrl(window.location.href);
+      if (cleanUrl !== window.location.href && window.history?.replaceState) {
+        window.history.replaceState(window.history.state, '', cleanUrl);
+      }
+    } catch {
+      // ignore history errors
+    }
+    if (spawnedPopout && workspaceRouter.getPeerCount() > 0) {
+      try {
+        window.close();
+      } catch {
+        // fallback to in-place main window mode below
+      }
+    }
+    requestAnimationFrame(() => {
+      handleResize();
+    });
+  };
+
+  const popoutToolbar = new PopoutToolbar({
+    onReturnToMain: () => returnToMainWindow(),
   });
 
   // Live BroadcastChannel sync across popped-out workspace windows
@@ -4868,7 +4904,7 @@ function bootstrap(): void {
   body.className = 'studio-body';
   body.append(rail.el, split.el, fitsWorkspace.el, studioWorkspace.el);
 
-  shell.append(header.el, workspaceBar.el, body, statusBar.el);
+  shell.append(header.el, popoutToolbar.el, body, statusBar.el);
   root.append(
     shell,
     palette.el,
