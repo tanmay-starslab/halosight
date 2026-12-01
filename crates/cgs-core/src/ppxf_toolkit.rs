@@ -837,14 +837,20 @@ fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>
     for col in 0..n {
         let mut pivot_row = col;
         let mut max_val = a[col][col].abs();
+        if !max_val.is_finite() {
+            return None;
+        }
         for (r, row) in a.iter().enumerate().skip(col + 1) {
             let v = row[col].abs();
+            if !v.is_finite() {
+                return None;
+            }
             if v > max_val {
                 max_val = v;
                 pivot_row = r;
             }
         }
-        if max_val < 1e-14 {
+        if max_val < 1e-14 || !max_val.is_finite() {
             return None;
         }
         if pivot_row != col {
@@ -854,6 +860,9 @@ fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>
         let pivot = a[col][col];
         for r in (col + 1)..n {
             let factor = a[r][col] / pivot;
+            if !factor.is_finite() {
+                return None;
+            }
             if factor.abs() > 0.0 {
                 for c in col..n {
                     a[r][c] -= factor * a[col][c];
@@ -869,6 +878,9 @@ fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>
             sum -= a[r][c] * x[c];
         }
         x[r] = sum / a[r][r];
+        if !x[r].is_finite() {
+            return None;
+        }
     }
     Some(x)
 }
@@ -1649,6 +1661,10 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
         }
         last_jtj = jtj.clone();
 
+        if !current.chi2.is_finite() {
+            break;
+        }
+
         // Try damped LM step
         let mut accepted = false;
         for _retry in 0..8 {
@@ -1664,6 +1680,12 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
                     continue;
                 }
             };
+
+            let step_norm = delta
+                .iter()
+                .enumerate()
+                .map(|(j, &d)| (d / fd_steps[j].max(1e-3)).abs())
+                .fold(0.0_f64, f64::max);
 
             let mut candidate = theta.clone();
             for j in 0..p {
@@ -1685,16 +1707,11 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
 
             if ev_c.chi2 < current.chi2 {
                 let rel_improv = (current.chi2 - ev_c.chi2) / current.chi2.max(1e-12);
-                let step_norm = delta
-                    .iter()
-                    .enumerate()
-                    .map(|(j, &d)| (d / fd_steps[j].max(1e-3)).abs())
-                    .fold(0.0_f64, f64::max);
                 theta = candidate;
                 current = ev_c;
                 lambda_lm = (lambda_lm * 0.3).max(1e-7);
                 accepted = true;
-                if rel_improv < 1e-10 && step_norm < 0.02 {
+                if (rel_improv < 1e-7 && step_norm < 0.05) || step_norm < 1e-3 {
                     converged = true;
                 }
                 break;
@@ -1704,9 +1721,6 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
         }
 
         if converged || !accepted {
-            if !accepted {
-                converged = true;
-            }
             break;
         }
     }
@@ -1721,7 +1735,11 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
     let reduced_chi2 = current.chi2 / dof as f64;
 
     // Formal 1-sigma uncertainties from (J^T J)^-1 scaled by sqrt(max(1, reduced_chi2))
-    let cov_scale = reduced_chi2.max(1.0);
+    let cov_scale = if reduced_chi2.is_finite() {
+        reduced_chi2.max(1.0)
+    } else {
+        1.0
+    };
     let mut reg_jtj = last_jtj;
     for (j, row) in reg_jtj.iter_mut().enumerate() {
         row[j] += 1e-9;
@@ -2315,5 +2333,43 @@ mod tests {
             3,
             "mdegree=3 should reduce dof by 3, not 6"
         );
+    }
+
+    #[test]
+    fn test_solve_linear_system_rejects_nonfinite_and_overflow_flux_reports_unconverged_finite_errs() {
+        let inf_mat = vec![vec![f64::INFINITY, 1.0], vec![1.0, 2.0]];
+        assert!(solve_linear_system(inf_mat, vec![1.0, 1.0]).is_none());
+
+        let nan_mat = vec![vec![1.0, f64::NAN], vec![0.0, 1.0]];
+        assert!(solve_linear_system(nan_mat, vec![1.0, 1.0]).is_none());
+
+        // Valid finite custom spectrum whose flux^2 overflows f64::INFINITY in chi2 / J^T J
+        let n = 64usize;
+        let lam_min = 4800.0_f64;
+        let lam_max = 5400.0_f64;
+        let wave: Vec<f64> = (0..n)
+            .map(|i| lam_min * (lam_max / lam_min).powf(i as f64 / (n - 1) as f64))
+            .collect();
+        let res = run_ppxf_fit(&PpxfFitRequest {
+            wavelength_a: Some(wave),
+            flux: Some(vec![1.0e160; n]),
+            flux_err: Some(vec![1.0; n]),
+            fit_gas: Some(true),
+            tie_gas_kinematics: Some(false),
+            fit_moments_4: Some(true),
+            ..Default::default()
+        })
+        .expect("extreme finite flux should return gracefully without NaN uncertainties");
+
+        assert!(
+            !res.converged,
+            "Overflowed/stalled LM fit must report converged = false"
+        );
+        assert!(res.stellar.v_err_kms.is_finite());
+        assert!(res.stellar.sigma_err_kms.is_finite());
+        assert!(res.stellar.h3_err.is_finite());
+        assert!(res.stellar.h4_err.is_finite());
+        assert!(res.gas.v_err_kms.is_finite());
+        assert!(res.gas.sigma_err_kms.is_finite());
     }
 }

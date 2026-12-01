@@ -1155,9 +1155,12 @@ pub fn evaluate_vpfit_studio(req: &VpfitRequest) -> Result<VpfitResult, String> 
         .filter(|c| seen_ions.contains(&c.ion))
         .collect();
 
-    // Build baseline velocity grid
+    // Build baseline velocity grid spanning [vel_min, vel_max] even when n_grid is clamped
     let n_grid = (((vel_max - vel_min) / dv).round() as usize + 1).clamp(21, 1201);
-    let vel_grid: Vec<f64> = (0..n_grid).map(|i| vel_min + (i as f64) * dv).collect();
+    let dv_eff = (vel_max - vel_min) / ((n_grid - 1) as f64);
+    let vel_grid: Vec<f64> = (0..n_grid)
+        .map(|i| vel_min + (i as f64) * dv_eff)
+        .collect();
 
     // Pre-resolve ground-truth preset components for deterministic benchmark synthetic data
     let truth_resolved = resolve_components(
@@ -1692,5 +1695,39 @@ mod tests {
             .ion_spectra
             .iter()
             .all(|s| s.flux_model.iter().all(|&f| (f - 1.0).abs() < 1e-12)));
+    }
+
+    #[test]
+    fn clamped_n_grid_recomputes_dv_eff_to_span_vel_min_to_vel_max() {
+        // Case 1: wide range + fine dv clamps n_grid down to 1201; grid must still span [-2000, +2000]
+        let wide_req = VpfitRequest {
+            vel_min_kms: -2000.0,
+            vel_max_kms: 2000.0,
+            dv_kms: 0.5,
+            ..Default::default()
+        };
+        let wide_res = evaluate_vpfit_studio(&wide_req).expect("wide clamped grid should succeed");
+        let wide_spec = &wide_res.ion_spectra[0];
+        assert_eq!(wide_spec.vel_kms.len(), 1201);
+        assert!((wide_spec.vel_kms[0] - (-2000.0)).abs() < 1e-9);
+        assert!((*wide_spec.vel_kms.last().unwrap() - 2000.0).abs() < 1e-9);
+        assert!(
+            wide_spec.ew_rest_ma > 0.0,
+            "Absorber near v=0 must be captured when n_grid is clamped to 1201"
+        );
+
+        // Case 2: narrow range + coarse dv clamps n_grid up to 21; grid must not overrun +20 km/s
+        let narrow_req = VpfitRequest {
+            vel_min_kms: -20.0,
+            vel_max_kms: 20.0,
+            dv_kms: 25.0,
+            ..Default::default()
+        };
+        let narrow_res =
+            evaluate_vpfit_studio(&narrow_req).expect("narrow clamped grid should succeed");
+        let narrow_spec = &narrow_res.ion_spectra[0];
+        assert_eq!(narrow_spec.vel_kms.len(), 21);
+        assert!((narrow_spec.vel_kms[0] - (-20.0)).abs() < 1e-9);
+        assert!((*narrow_spec.vel_kms.last().unwrap() - 20.0).abs() < 1e-9);
     }
 }

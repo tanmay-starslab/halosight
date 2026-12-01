@@ -1143,7 +1143,9 @@ fn eval_dust_shape(lam_rest_um: f64, t_dust_k: f64, t_warm_k: f64, beta: f64) ->
     // Modified blackbody lambda L_lambda ~ nu * kappa_nu * B_nu(T) ~ lam^-(1+beta) * B_nu(T).
     let nu_rel = 1.0 / lam;
     let cold = nu_rel * lam.powf(-beta) * planck_nu_rel(lam, t_dust_k);
-    let warm = 0.025 * nu_rel * lam.powf(-beta) * planck_nu_rel(lam, t_warm_k);
+    // Bolometric modified-blackbody integral scales as T^(4+beta); normalize so warm carries 2.5% of L_cold.
+    let warm_norm = (t_dust_k / t_warm_k.max(1.0)).powf(4.0 + beta);
+    let warm = 0.025 * warm_norm * nu_rel * lam.powf(-beta) * planck_nu_rel(lam, t_warm_k);
     // PAH features at 3.3, 6.2, 7.7, 8.6, 11.3, 12.7 um.
     let pah_bands: [(f64, f64, f64); 6] = [
         (3.3, 0.14, 0.18),
@@ -1716,5 +1718,49 @@ mod tests {
                 "run_radmc3d.py missing required entry: {required}"
             );
         }
+    }
+
+    #[test]
+    fn test_warm_dust_bolometric_normalization_and_cold_ir_peak() {
+        let t_cold = 22.0_f64;
+        let t_warm = (t_cold * 2.35).clamp(40.0, 180.0);
+        let beta = 1.80_f64;
+        let n = 400usize;
+        let ln_min = 1.0_f64.ln();
+        let ln_max = 3000.0_f64.ln();
+        let d_ln = (ln_max - ln_min) / (n - 1) as f64;
+        let mut l_cold = 0.0;
+        let mut l_warm = 0.0;
+        let warm_norm = (t_cold / t_warm).powf(4.0 + beta);
+        for i in 0..n {
+            let lam = (ln_min + i as f64 * d_ln).exp();
+            let w = if i == 0 || i == n - 1 { 0.5 } else { 1.0 } * d_ln;
+            let nu_rel = 1.0 / lam;
+            l_cold += nu_rel * lam.powf(-beta) * planck_nu_rel(lam, t_cold) * w;
+            l_warm += 0.025 * warm_norm * nu_rel * lam.powf(-beta) * planck_nu_rel(lam, t_warm) * w;
+        }
+        let ratio = l_warm / l_cold;
+        assert!(
+            (ratio - 0.025).abs() < 0.002,
+            "Normalized warm/cold bolometric ratio should be ~0.025, got {ratio:.5}"
+        );
+
+        // Default Milky Way spiral IR peak must lie in the cold dust regime (~100-180 um),
+        // not shifted down to ~50 um by an unnormalized warm blackbody.
+        let resp = run_skirt_toolkit(&SkirtToolkitRequest {
+            map_size: 16,
+            ..Default::default()
+        });
+        let peak_pt = resp
+            .sed
+            .iter()
+            .filter(|p| p.wavelength_um >= 10.0)
+            .max_by(|a, b| a.dust_emission_lsun.total_cmp(&b.dust_emission_lsun))
+            .expect("IR SED points must exist");
+        assert!(
+            peak_pt.wavelength_um >= 90.0 && peak_pt.wavelength_um <= 200.0,
+            "Expected cold-dust IR peak in [90, 200] um, got {:.1} um",
+            peak_pt.wavelength_um
+        );
     }
 }
