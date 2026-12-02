@@ -122,6 +122,16 @@ describe('HaloSight Glossy Prismatic-Glass Science Lab Icons (Pack I4)', () => {
 
     assert.equal(getLabGlassIcon('vpfit-toolkit', 28), null, 'Toolkit IDs must return null to compose cleanly');
     assert.equal(getLabGlassIcon('nonexistent-lab', 28), null, 'Unknown IDs must return null');
+
+    const hubSvg = getLabGlassIcon('voigt-lab', 28, 'hub');
+    const studioSvg = getLabGlassIcon('voigt-lab', 24, 'studio');
+    assert.ok(hubSvg && studioSvg, 'Expected scoped SVGs for hub and studio');
+    const hubIds = new Set([...hubSvg.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+    const studioIds = new Set([...studioSvg.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+    assert.ok(hubIds.size >= 6 && studioIds.size >= 6, 'Expected scoped <defs> IDs in both surfaces');
+    for (const defId of hubIds) {
+      assert.ok(!studioIds.has(defId), `Scoped <defs> ID collision across hub/studio: ${defId}`);
+    }
   });
 
   it('wires getLabGlassIcon cleanly into LabsHubModal.ts and StudioWorkspace.ts', () => {

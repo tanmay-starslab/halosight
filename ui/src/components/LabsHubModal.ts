@@ -54,6 +54,7 @@ import {
   labsHubTabId,
   resolveFocusTrapTarget,
   type LabHubActionKey,
+  type LabHubScienceCategory,
   type LabsHubActions,
   type LabsHubCategoryId,
   type LabsHubModalOptions,
@@ -781,7 +782,7 @@ export class LabsHubModal {
         const favKey = favoriteKeyForLab(entry.id);
         const starred = favorites.has(favKey);
         const catLabel = LABS_HUB_SHORT_CATEGORY_LABELS[entry.category] ?? entry.category;
-        const glassIcon = getLabGlassIcon(entry.id, 28);
+        const glassIcon = getLabGlassIcon(entry.id, 28, 'hub');
         return `
           <div class="labs-hub-card-shell${starred ? ' is-starred' : ''}" data-lab-id="${escapeHtml(entry.id)}">
             <button

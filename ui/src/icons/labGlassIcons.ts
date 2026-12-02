@@ -42,8 +42,9 @@ interface LabGlassSpec {
   readonly renderArtwork: (p: string) => string;
 }
 
-function buildGlassLabSvg(id: string, spec: LabGlassSpec, size = 28): string {
-  const p = `hslab-${id}`;
+function buildGlassLabSvg(id: string, spec: LabGlassSpec, size = 28, scope?: string): string {
+  const safeScope = scope ? scope.replace(/[^a-zA-Z0-9_-]/g, '') : '';
+  const p = safeScope ? `hslab-${id}-${safeScope}` : `hslab-${id}`;
   const { palette } = spec;
   const artwork = spec.renderArtwork(p);
 
@@ -1063,13 +1064,16 @@ export const LAB_GLASS_ICONS: Readonly<Record<string, string>> = Object.freeze(
  * Returns the bespoke glossy prismatic-glass SVG icon for a Science Lab ID,
  * scaled to `size` px, or `null` if the ID is not a Science Lab (e.g. a Dual-Engine Toolkit),
  * allowing clean composition with toolkit icon lookup or fallback sprite icons.
+ * Pass `scope` (e.g. `'hub'` or `'studio'`) when mounting the same icon in multiple
+ * DOM containers simultaneously so `<defs>` IDs remain disjoint across hidden/visible surfaces.
  */
-export function getLabGlassIcon(id: string, size = 28): string | null {
+export function getLabGlassIcon(id: string, size = 28, scope?: string): string | null {
   const spec = LAB_GLASS_SPECS[id];
   if (!spec) return null;
-  if (size === 28) {
+  const safeSize = Number.isFinite(size) && size > 0 ? Math.round(size) : 28;
+  const safeScope = scope ? scope.replace(/[^a-zA-Z0-9_-]/g, '') : '';
+  if (safeSize === 28 && !safeScope) {
     return LAB_GLASS_ICONS[id];
   }
-  const safeSize = Number.isFinite(size) && size > 0 ? Math.round(size) : 28;
-  return buildGlassLabSvg(id, spec, safeSize);
+  return buildGlassLabSvg(id, spec, safeSize, safeScope || undefined);
 }

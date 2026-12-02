@@ -439,7 +439,7 @@ export class StudioWorkspace {
         const favKey = favoriteKeyForLab(entry.id);
         const starred = favorites.has(favKey);
         const catLabel = CATEGORY_SHORT_LABELS[entry.category] ?? entry.category;
-        const glassIcon = getLabGlassIcon(entry.id, 24);
+        const glassIcon = getLabGlassIcon(entry.id, 24, 'studio');
         return `
           <div class="cgs-studio-card-shell${starred ? ' is-starred' : ''}" data-lab-id="${escapeHtml(entry.id)}">
             <button type="button" class="cgs-studio-card" data-lab-action="${entry.actionKey}">
