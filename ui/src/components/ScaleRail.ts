@@ -26,15 +26,42 @@ import { store } from '../state/store';
 import type { CatalogSortId, CosmicObject, ScaleId, StudioState } from '../types';
 import { formatCatalogMassHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
-import { iconSvg } from './IconSprite';
+import { renderShellGlassIcon, type ShellGlassIconName } from '../icons/shellGlassIcons';
 
 const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
 
-const STAR_OUTLINE_SVG = iconSvg('star', 13);
-const STAR_FILLED_SVG = iconSvg('star-filled', 13);
+const STAR_OUTLINE_SVG = renderShellGlassIcon('star-pin', 15);
+const STAR_FILLED_SVG = renderShellGlassIcon('star-filled', 15);
+const RAIL_FAVORITES_SVG = renderShellGlassIcon('rail-favorites', 15);
+const RAIL_COLLAPSE_SVG = renderShellGlassIcon('sidebar-toggle', 16);
+const RAIL_LABS_SVG = renderShellGlassIcon('rail-labs', 15, 'rail-shortcut-icon');
 const CHECK_MARK_SVG =
   '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6.2 5 8.7 9.5 3.5"/></svg>';
-const HEX_LOCAL_SVG = iconSvg('hex', 12, 'obj-local-icon');
+const HEX_LOCAL_SVG = renderShellGlassIcon('status-fits', 14, 'obj-local-icon');
+
+function mapLabShortcutGlassIcon(icon: string): ShellGlassIconName {
+  switch (icon) {
+    case 'ifu-cube':
+    case 'compare':
+      return 'rail-render3d';
+    case 'folder-layers':
+    case 'sliders':
+      return 'rail-layers';
+    case 'scatter':
+    case 'jwst-prism':
+      return 'status-voigt';
+    case 'server-cluster':
+      return 'status-gpu';
+    case 'morph-web':
+    case 'history-tree':
+      return 'rail-explore';
+    case 'timeseries':
+    case 'shockwave':
+      return 'rail-activity';
+    default:
+      return 'rail-labs';
+  }
+}
 
 const CATEGORY_SHORT_LABELS: Readonly<Record<string, string>> = Object.fromEntries(
   LABS_HUB_CATEGORIES.map((c) => [c.id, c.label]),
@@ -203,7 +230,7 @@ export class ScaleRail {
           data-tip-shortcut="⌘B"
           aria-label="Toggle Object Sidebar"
         >
-          ${iconSvg('chevron-left', 14)}
+          ${RAIL_COLLAPSE_SVG}
         </button>
       </div>
 
@@ -243,7 +270,7 @@ export class ScaleRail {
               data-tip="Toggle cross-scale view of your starred favorite halos, clusters, and local snapshots."
               data-tip-shortcut="F"
               data-tip-placement="right"
-            >${STAR_FILLED_SVG}<span>Saved (0)</span></button>
+            >${RAIL_FAVORITES_SVG}<span>Saved (0)</span></button>
           </div>
 
           <div class="rail-param-bar" data-slot="param-bar">
@@ -546,7 +573,7 @@ export class ScaleRail {
     allLabsBtn.dataset.tip = `Open the full Labs Hub window (${LABS_HUB_CATALOG.length} tools).`;
     allLabsBtn.dataset.tipShortcut = '⌘⇧L';
     allLabsBtn.dataset.tipPlacement = 'right';
-    allLabsBtn.innerHTML = `${iconSvg('ifu-cube', 13, 'rail-shortcut-icon')}<span>All Labs</span>`;
+    allLabsBtn.innerHTML = `${RAIL_LABS_SVG}<span>All Labs</span>`;
     allLabsBtn.addEventListener('click', () => {
       uisfx.play('popover-open');
       this.opts.onOpenLabsHub?.();
@@ -561,7 +588,7 @@ export class ScaleRail {
       btn.dataset.tipTitle = entry.title;
       btn.dataset.tip = entry.description;
       btn.dataset.tipPlacement = 'right';
-      btn.innerHTML = `${iconSvg(entry.icon, 13, 'rail-shortcut-icon')}<span>${escapeHtml(entry.title)}</span>`;
+      btn.innerHTML = `${renderShellGlassIcon(mapLabShortcutGlassIcon(entry.icon), 15, 'rail-shortcut-icon')}<span>${escapeHtml(entry.title)}</span>`;
       btn.addEventListener('click', () => this.launchLabEntry(entry));
       frag.appendChild(btn);
     }
@@ -769,7 +796,7 @@ export class ScaleRail {
     this.suiteSelect.classList.toggle('is-saved-mode', isSavedMode);
 
     // Sync Saved toggle button
-    this.savedToggleBtn.innerHTML = `${STAR_FILLED_SVG}<span>Saved (${savedCount})</span>`;
+    this.savedToggleBtn.innerHTML = `${RAIL_FAVORITES_SVG}<span>Saved (${savedCount})</span>`;
     this.savedToggleBtn.classList.toggle('active', isSavedMode);
     this.savedToggleBtn.classList.toggle('has-saved', savedCount > 0);
     this.savedToggleBtn.setAttribute('aria-pressed', String(isSavedMode));

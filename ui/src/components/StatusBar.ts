@@ -2,8 +2,16 @@ import { store } from '../state/store';
 import { activityStore, type ActivitySnapshot } from '../state/activityStore';
 import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { BACKGROUND_ACTIVITY_DRAWER_ID } from './BackgroundActivityDrawer';
 import { GITHUB_REPO_URL } from './TopHeader';
+
+const SB_ORBIT_ICON = renderShellGlassIcon('status-orbit', 14, 'sb-icon');
+const SB_FITS_ICON = renderShellGlassIcon('status-fits', 14, 'sb-icon');
+const SB_GPU_ICON = renderShellGlassIcon('status-gpu', 14, 'sb-icon');
+const SB_SYNC_ICON = renderShellGlassIcon('status-sync', 14, 'sb-icon');
+const SB_ACTIVITY_ICON = renderShellGlassIcon('rail-activity', 14, 'sb-icon');
+const SB_CREDITS_ICON = renderShellGlassIcon('help-compass', 14, 'sb-icon');
 
 function escapeHtml(raw: string): string {
   return raw
@@ -175,6 +183,7 @@ export class StatusBar {
           data-tip-title="Background Activity"
           data-tip="Inspect live background activity, LOD streaming, downloads, and tasks."
         >
+          ${SB_ACTIVITY_ICON}
           <span class="sb-activity-led" data-slot="activity-led" aria-hidden="true"></span>
           <span>Activity</span>
           <span class="sb-activity-count" data-slot="activity-count" hidden>0</span>
@@ -199,7 +208,8 @@ export class StatusBar {
           data-tip-title="Simulation Data Credits"
           data-tip="View simulation data provenance and BibTeX citations."
         >
-          Data Credits
+          ${SB_CREDITS_ICON}
+          <span>Data Credits</span>
         </button>
       </div>
     `;
@@ -246,14 +256,16 @@ export class StatusBar {
 
     this.dotEl.classList.toggle('connected', t.connected);
     this.syncActivity(activityStore.get());
-    this.engineEl.textContent = t.connected
+    const engineLabel = t.connected
       ? this.remoteHost
         ? `Remote: ${this.remoteHost}`
         : 'Connected'
       : 'Offline preview';
+    const engineIcon = t.connected && this.remoteHost ? SB_SYNC_ICON : SB_GPU_ICON;
+    this.engineEl.innerHTML = `${engineIcon}<span class="sb-seg">${escapeHtml(engineLabel)}</span>`;
 
     if (!isLocal) {
-      this.snapshotEl.innerHTML = renderSegments([obj.scale, obj.name]);
+      this.snapshotEl.innerHTML = `${SB_ORBIT_ICON}${renderSegments([obj.scale, obj.name])}`;
       this.snapshotEl.dataset.tipTitle = obj.scale;
       this.snapshotEl.dataset.tip = obj.name;
       return;
@@ -265,7 +277,7 @@ export class StatusBar {
       : /\.(npz|npy)$/.test(localPathLower)
         ? 'Local NPZ'
         : 'Local HDF5';
-    this.snapshotEl.innerHTML = renderSegments([localTag, t.snapshotLabel]);
+    this.snapshotEl.innerHTML = `${SB_FITS_ICON}${renderSegments([localTag, t.snapshotLabel])}`;
     this.snapshotEl.dataset.tipTitle = localTag;
     this.snapshotEl.dataset.tip = t.snapshotLabel;
   }

@@ -6,16 +6,18 @@ import type { WorkspaceId } from '../state/workspaceRouter';
 import type { LayoutMode, StudioState, UiMode } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
-import { iconSvg } from './IconSprite';
+import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { WorkspaceBar } from './WorkspaceBar';
 
 export const GITHUB_REPO_URL = 'https://github.com/tanmay-starslab/halosight';
 
-const THEME_SUN_SVG = iconSvg('sun', 13);
-const THEME_MOON_SVG = iconSvg('moon', 13);
-const ASK_ICON_SVG = iconSvg('ask', 13);
-const SETTINGS_ICON_SVG = iconSvg('settings', 14);
-const SIDEBAR_ICON_SVG = iconSvg('sidebar', 14);
+const THEME_SUN_SVG = renderShellGlassIcon('theme-light', 16);
+const THEME_MOON_SVG = renderShellGlassIcon('theme-dark', 16);
+const ASK_ICON_SVG = renderShellGlassIcon('ask-ai', 15);
+const SETTINGS_ICON_SVG = renderShellGlassIcon('settings-gear', 16);
+const SIDEBAR_ICON_SVG = renderShellGlassIcon('sidebar-toggle', 17);
+const OBJECT_GALAXY_ICON_SVG = renderShellGlassIcon('object-galaxy', 15, 'crumb-icon');
+const SEARCH_PALETTE_ICON_SVG = renderShellGlassIcon('search-palette', 14, 'crumb-search-icon');
 
 export interface TopHeaderActions {
   onRecenter: () => void;
@@ -1215,6 +1217,7 @@ export class TopHeader {
     this.breadcrumbEl.dataset.source = isLocal ? 'rust-local' : 'catalog';
     this.breadcrumbEl.innerHTML = `
       <span class="crumb-track">
+        ${OBJECT_GALAXY_ICON_SVG}
         <span class="crumb-scale">${escapeHtml(obj.scale)}</span>
         <span class="crumb-sep" aria-hidden="true"></span>
         <span class="crumb-name">${escapeHtml(obj.name)}</span>${
@@ -1223,6 +1226,7 @@ export class TopHeader {
             : ''
         }
       </span>
+      ${SEARCH_PALETTE_ICON_SVG}
       <kbd class="kbd crumb-kbd">⌘K</kbd>
     `;
 

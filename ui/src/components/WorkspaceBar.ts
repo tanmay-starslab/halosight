@@ -4,7 +4,7 @@ import { store } from '../state/store';
 import { WORKSPACES, type WorkspaceId, workspaceRouter } from '../state/workspaceRouter';
 import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
-import { iconSvg } from './IconSprite';
+import { renderShellGlassIcon, type ShellGlassIconName } from '../icons/shellGlassIcons';
 
 export interface WorkspaceBarActions {
   onSelectWorkspace: (ws: WorkspaceId) => void;
@@ -15,10 +15,18 @@ export interface PopoutToolbarActions {
   onReturnToMain: () => void;
 }
 
+const WORKSPACE_TAB_ICON: Readonly<Record<WorkspaceId, ShellGlassIconName>> = {
+  cgm: 'tab-3d',
+  fits: 'tab-2d',
+  spectra: 'tab-spectra',
+  studio: 'tab-studio',
+};
+
 const POPOUT_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.5h4v4"/><path d="M13.5 2.5L7.5 8.5"/><path d="M12.5 9.5v3a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3"/></svg>`;
 const RETURN_MAIN_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 4L2.5 8l4 4"/><path d="M3 8h7.5a3 3 0 0 1 3 3v1.5"/></svg>`;
-const THEME_SUN_SVG = iconSvg('sun', 13);
-const THEME_MOON_SVG = iconSvg('moon', 13);
+const THEME_SUN_SVG = renderShellGlassIcon('theme-light', 16);
+const THEME_MOON_SVG = renderShellGlassIcon('theme-dark', 16);
+const SYNC_ICON_SVG = renderShellGlassIcon('status-sync', 14);
 
 let workspaceBarStylesInjected = false;
 function ensureWorkspaceBarStyles(): void {
@@ -407,7 +415,7 @@ export class WorkspaceBar {
           data-tip-title="${ws.label}"
           data-tip="${ws.description}"
           data-tip-shortcut="${ws.shortcutHint}"
-        >${ws.label}</button>
+        >${renderShellGlassIcon(WORKSPACE_TAB_ICON[ws.id], 15, 'cgs-ws-tab-icon')}<span>${ws.label}</span></button>
       `,
     ).join('');
 
@@ -416,6 +424,7 @@ export class WorkspaceBar {
         ${tabsHtml}
       </div>
       <span class="cgs-ws-sync-badge" data-slot="sync-badge" hidden>
+        ${SYNC_ICON_SVG}
         <span class="cgs-ws-sync-dot" aria-hidden="true"></span>
         <span data-slot="sync-count">Synced</span>
       </span>
