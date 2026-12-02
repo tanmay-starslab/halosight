@@ -101,6 +101,8 @@ interface RemoteMessage {
 type RemoteQueryOutcome =
   | { kind: 'ok'; reply: AskReplyBlock; nextHistory: RemoteMessage[] }
   | { kind: 'rate_limited'; status: number; retryAfterSec: number; detail?: string }
+  | { kind: 'aborted' }
+  | { kind: 'error'; reason: string; markUnavailable?: boolean }
   | { kind: 'unavailable' };
 
 interface IonKnowledgeEntry {
@@ -576,21 +578,76 @@ export function resolveConfiguredApiBase(explicit?: string): string | null {
   return null;
 }
 
+export function safeSerializeToolResult(value: unknown, maxChars = 7800): string {
+  const seen = new WeakSet<object>();
+  try {
+    const raw = JSON.stringify(value ?? { ok: true }, (_key, val: unknown) => {
+      if (typeof val === 'bigint') {
+        return val.toString();
+      }
+      if (val !== null && typeof val === 'object') {
+        if (seen.has(val)) {
+          return '[Circular]';
+        }
+        seen.add(val);
+      }
+      return val;
+    });
+    if (typeof raw === 'string') {
+      return raw.slice(0, maxChars);
+    }
+  } catch {
+    // Fall through to safe fallback payload.
+  }
+  return JSON.stringify({ ok: false, error: 'Tool result could not be serialized' });
+}
+
+export function splitMarkdownBlocks(text: string): string[] {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  const blocks: string[] = [];
+  let buf: string[] = [];
+  let inFence = false;
+
+  const flush = () => {
+    const joined = buf.join('\n').trim();
+    if (joined) {
+      blocks.push(joined);
+    }
+    buf = [];
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^```/.test(trimmed)) {
+      inFence = !inFence;
+      buf.push(line);
+      continue;
+    }
+    if (!inFence && trimmed === '') {
+      flush();
+    } else {
+      buf.push(line);
+    }
+  }
+  flush();
+  return blocks;
+}
+
 function appendInlineFormatted(target: HTMLElement, text: string): void {
   // formatInlineLatexHtml escapes all HTML first (XSS-safe), preserves `code`, renders **bold**, $...$ LaTeX, and astro math.
   target.innerHTML = formatInlineLatexHtml(text);
 }
 
-function appendMarkdownParagraph(container: HTMLElement, block: string): void {
-  const lines = block
-    .split('\n')
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length === 0) return;
+export function appendMarkdownParagraph(container: HTMLElement, block: string): void {
+  const rawLines = block.replace(/\r\n?/g, '\n').split('\n');
+  if (rawLines.every((l) => l.trim() === '')) return;
 
   let curList: HTMLUListElement | HTMLOListElement | null = null;
   let curListKind: 'ul' | 'ol' | null = null;
   let paraBuf: string[] = [];
+  let inFence = false;
+  let fenceLang = '';
+  let fenceLines: string[] = [];
 
   const flushPara = () => {
     if (paraBuf.length === 0) return;
@@ -609,9 +666,51 @@ function appendMarkdownParagraph(container: HTMLElement, block: string): void {
     }
   };
 
-  for (const line of lines) {
-    const ulMatch = line.match(/^[-*]\s+(.+)$/);
-    const olMatch = line.match(/^\d+[.)]\s+(.+)$/);
+  const flushFence = () => {
+    const pre = document.createElement('pre');
+    pre.className = 'ask-msg-pre';
+    const code = document.createElement('code');
+    code.className = 'ask-msg-code-block';
+    if (fenceLang) {
+      code.setAttribute('data-lang', fenceLang);
+    }
+    code.textContent = fenceLines.join('\n');
+    pre.appendChild(code);
+    container.appendChild(pre);
+    inFence = false;
+    fenceLang = '';
+    fenceLines = [];
+  };
+
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    const fenceMatch = trimmed.match(/^```([a-zA-Z0-9_+-]*)\s*$/);
+    if (fenceMatch) {
+      if (!inFence) {
+        flushPara();
+        flushList();
+        inFence = true;
+        fenceLang = fenceMatch[1] ?? '';
+        fenceLines = [];
+      } else {
+        flushFence();
+      }
+      continue;
+    }
+
+    if (inFence) {
+      fenceLines.push(rawLine);
+      continue;
+    }
+
+    if (!trimmed) {
+      flushPara();
+      flushList();
+      continue;
+    }
+
+    const ulMatch = trimmed.match(/^[-*]\s+(.+)$/);
+    const olMatch = trimmed.match(/^\d+[.)]\s+(.+)$/);
     if (ulMatch) {
       flushPara();
       if (curListKind !== 'ul') {
@@ -636,8 +735,11 @@ function appendMarkdownParagraph(container: HTMLElement, block: string): void {
       curList!.appendChild(li);
     } else {
       flushList();
-      paraBuf.push(line);
+      paraBuf.push(trimmed);
     }
+  }
+  if (inFence) {
+    flushFence();
   }
   flushPara();
   flushList();
@@ -1164,6 +1266,30 @@ function ensureAskDrawerStyles(): void {
       border-radius: 4px;
       background: color-mix(in srgb, var(--bg-surface-2) 72%, transparent);
       border: 1px solid var(--border-hairline);
+    }
+
+    .ask-msg-pre {
+      margin: 0;
+      padding: 9px 11px;
+      border-radius: 8px;
+      background: color-mix(in srgb, var(--bg-canvas) 82%, transparent);
+      border: 1px solid var(--border-hairline);
+      overflow-x: auto;
+      max-width: 100%;
+    }
+
+    [data-theme='light'] .ask-msg-pre {
+      background: color-mix(in srgb, var(--bg-canvas) 88%, #ffffff);
+    }
+
+    .ask-msg-code-block {
+      display: block;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.48;
+      color: var(--text-primary);
+      white-space: pre;
+      tab-size: 2;
     }
 
     .ask-msg-list {
@@ -2285,6 +2411,8 @@ export class AskChatDrawer {
   private busy = false;
   private remoteAvailable = false;
   private remoteChecked = false;
+  private localConfigHintShown = false;
+  private activeTurnController: AbortController | null = null;
   private quota: ChatQuotaInfo | null = null;
   private openerEl: HTMLElement | null = null;
   private history: HistoryEntry[] = [];
@@ -2688,6 +2816,7 @@ export class AskChatDrawer {
       this.modeDotEl.classList.add('is-remote');
       this.modePillEl.classList.add('is-remote');
       this.modePillEl.setAttribute('data-ask-mode', 'claude');
+      this.modePillEl.title = 'Connected to Claude AI backend';
       this.modeLabelEl.textContent = 'Claude AI';
       if (this.quota && this.quota.clientDailyLimit > 0) {
         const remaining = Math.max(0, this.quota.clientDailyLimit - this.quota.clientDailyUsed);
@@ -2705,6 +2834,8 @@ export class AskChatDrawer {
       this.modeDotEl.classList.remove('is-remote');
       this.modePillEl.classList.remove('is-remote');
       this.modePillEl.setAttribute('data-ask-mode', 'local');
+      this.modePillEl.title =
+        'Local Physics mode. Set ANTHROPIC_API_KEY on the server or configure a BYO-AI provider in Agent Workspace to enable Claude AI.';
       this.modeLabelEl.textContent = 'Local Physics';
       this.quotaBadgeEl.hidden = true;
     }
@@ -3080,25 +3211,49 @@ export class AskChatDrawer {
     return this.remoteAvailable;
   }
 
-  private async postChatTurn(messages: RemoteMessage[]): Promise<Response> {
+  private async postChatTurn(
+    messages: RemoteMessage[],
+    turnSignal: AbortSignal,
+  ): Promise<{ res: Response; timedOut: boolean }> {
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), REMOTE_TIMEOUT_MS);
+    let timedOut = false;
+    const onTurnAbort = () => controller.abort();
+    if (turnSignal.aborted) {
+      controller.abort();
+    } else {
+      turnSignal.addEventListener('abort', onTurnAbort, { once: true });
+    }
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, REMOTE_TIMEOUT_MS);
     try {
-      return await this.fetchImpl(`${this.apiBase}/api/chat`, {
+      const res = await this.fetchImpl(`${this.apiBase}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ messages }),
         signal: controller.signal,
       });
+      return { res, timedOut };
+    } catch (err) {
+      if (timedOut && !turnSignal.aborted) {
+        throw Object.assign(new Error('Request timed out'), { isTimeout: true });
+      }
+      throw err;
     } finally {
       window.clearTimeout(timer);
+      turnSignal.removeEventListener('abort', onTurnAbort);
     }
   }
 
   private async queryRemoteEndpoint(
     question: string,
     ctx: AskStudioContext,
+    turnSignal: AbortSignal,
   ): Promise<RemoteQueryOutcome> {
+    if (turnSignal.aborted) {
+      return { kind: 'aborted' };
+    }
     if (this.apiBase === null || !this.remoteAvailable) {
       return { kind: 'unavailable' };
     }
@@ -3112,7 +3267,9 @@ export class AskChatDrawer {
 
     try {
       for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
-        const res = await this.postChatTurn(working);
+        if (turnSignal.aborted) return { kind: 'aborted' };
+        const { res } = await this.postChatTurn(working, turnSignal);
+        if (turnSignal.aborted) return { kind: 'aborted' };
         if (res.status === 429 || res.status === 503) {
           const retryHeader = res.headers.get('retry-after');
           const parsedRetry = retryHeader ? Number.parseInt(retryHeader, 10) : NaN;
@@ -3131,7 +3288,21 @@ export class AskChatDrawer {
           };
         }
         if (!res.ok) {
-          return { kind: 'unavailable' };
+          const errJson = (await res.json().catch(() => null)) as {
+            detail?: string;
+            error?: string;
+          } | null;
+          const detail =
+            typeof errJson?.detail === 'string'
+              ? errJson.detail
+              : typeof errJson?.error === 'string'
+                ? errJson.error
+                : '';
+          return {
+            kind: 'error',
+            reason: `Claude AI request failed (HTTP ${res.status}${detail ? `: ${detail}` : ''}).`,
+            markUnavailable: res.status === 401 || res.status === 403 || res.status >= 500,
+          };
         }
 
         const payload = (await res.json().catch(() => null)) as {
@@ -3140,7 +3311,13 @@ export class AskChatDrawer {
           answer?: string;
           quota?: Record<string, unknown>;
         } | null;
-        if (!payload) return { kind: 'unavailable' };
+        if (turnSignal.aborted) return { kind: 'aborted' };
+        if (!payload) {
+          return {
+            kind: 'error',
+            reason: 'Claude AI returned an invalid JSON response.',
+          };
+        }
 
         if (payload.quota) {
           this.applyQuotaPayload(payload.quota);
@@ -3189,10 +3366,12 @@ export class AskChatDrawer {
         );
 
         if (payload.stop_reason === 'tool_use' && toolUseBlocks.length > 0 && round < MAX_TOOL_ROUNDS) {
+          if (turnSignal.aborted) return { kind: 'aborted' };
           this.setLoadingPhase('Inspecting spectra…');
           working.push({ role: 'assistant', content: blocks });
           const toolResults: RemoteContentBlock[] = [];
           for (const tu of toolUseBlocks) {
+            if (turnSignal.aborted) return { kind: 'aborted' };
             executedTools.push(describeToolAction(tu.name, tu.input));
             let resultObj: Record<string, unknown>;
             let isError = false;
@@ -3210,7 +3389,8 @@ export class AskChatDrawer {
               isError = true;
               resultObj = { ok: false, error: `Tool ${tu.name} is not wired in this view` };
             }
-            const serialized = JSON.stringify(resultObj ?? { ok: true }).slice(0, 7800);
+            if (turnSignal.aborted) return { kind: 'aborted' };
+            const serialized = safeSerializeToolResult(resultObj ?? { ok: true }, 7800);
             toolResults.push({
               type: 'tool_result',
               tool_use_id: tu.id,
@@ -3231,7 +3411,12 @@ export class AskChatDrawer {
         if (!text && typeof payload.answer === 'string') {
           text = payload.answer.trim();
         }
-        if (!text) return { kind: 'unavailable' };
+        if (!text) {
+          return {
+            kind: 'error',
+            reason: 'Claude AI returned an empty response.',
+          };
+        }
 
         const finalAssistantContent: string | RemoteContentBlock[] =
           blocks.length > 0 && toolUseBlocks.length === 0 ? blocks : text;
@@ -3245,10 +3430,7 @@ export class AskChatDrawer {
           kind: 'ok',
           reply: {
             toolBadges: executedTools.length > 0 ? executedTools : undefined,
-            paragraphs: text
-              .split(/\n{2,}/)
-              .map((p) => p.trim())
-              .filter(Boolean),
+            paragraphs: splitMarkdownBlocks(text),
             actions: wantsExplainerAction
               ? [
                   {
@@ -3262,9 +3444,25 @@ export class AskChatDrawer {
           nextHistory: trimRemoteHistory(working, 16),
         };
       }
-      return { kind: 'unavailable' };
-    } catch {
-      return { kind: 'unavailable' };
+      return {
+        kind: 'error',
+        reason: 'Claude AI reached the maximum tool-use rounds without a final answer.',
+      };
+    } catch (err) {
+      if (turnSignal.aborted) {
+        return { kind: 'aborted' };
+      }
+      if (err && typeof err === 'object' && 'isTimeout' in err && (err as { isTimeout?: boolean }).isTimeout) {
+        return {
+          kind: 'error',
+          reason: 'Claude AI request timed out.',
+        };
+      }
+      return {
+        kind: 'error',
+        reason: 'Could not reach the Claude AI endpoint.',
+        markUnavailable: true,
+      };
     }
   }
 
@@ -3295,6 +3493,11 @@ export class AskChatDrawer {
   close(): void {
     if (!this.opened) return;
     this.opened = false;
+    this.activeTurnController?.abort();
+    this.activeTurnController = null;
+    if (this.busy) {
+      this.setBusy(false);
+    }
     this.el.classList.remove('open');
     this.el.hidden = true;
     this.el.setAttribute('aria-hidden', 'true');
@@ -3339,15 +3542,22 @@ export class AskChatDrawer {
     }
 
     this.appendUserMessage(clean);
+    const turnController = new AbortController();
+    this.activeTurnController = turnController;
     this.setBusy(true);
 
     let reply: AskReplyBlock | null = null;
+    let aborted = false;
     try {
       if (this.apiBase !== null) {
         await this.probeRemoteEndpoint();
-        if (this.remoteAvailable) {
-          const outcome = await this.queryRemoteEndpoint(clean, ctx);
-          if (outcome.kind === 'ok') {
+        if (turnController.signal.aborted) {
+          aborted = true;
+        } else if (this.remoteAvailable) {
+          const outcome = await this.queryRemoteEndpoint(clean, ctx, turnController.signal);
+          if (outcome.kind === 'aborted' || turnController.signal.aborted) {
+            aborted = true;
+          } else if (outcome.kind === 'ok') {
             reply = outcome.reply;
             this.remoteHistory = outcome.nextHistory;
           } else if (outcome.kind === 'rate_limited') {
@@ -3360,14 +3570,41 @@ export class AskChatDrawer {
               ...localReply,
               notice: `${prefix} Answered with Local Physics below.`,
             };
+          } else if (outcome.kind === 'error') {
+            if (outcome.markUnavailable) {
+              this.remoteAvailable = false;
+              this.syncModeIndicator();
+            }
+            const localReply = answerLocally(clean, ctx);
+            reply = {
+              ...localReply,
+              notice: `${outcome.reason} Answered with Local Physics below.`,
+            };
           }
         }
       }
-      if (!reply) {
-        reply = answerLocally(clean, ctx);
+      if (!aborted && !reply) {
+        const localReply = answerLocally(clean, ctx);
+        if (!this.localConfigHintShown && !localReply.notice) {
+          this.localConfigHintShown = true;
+          reply = {
+            ...localReply,
+            notice:
+              'Local Physics mode active (no server ANTHROPIC_API_KEY detected). Set ANTHROPIC_API_KEY on the server or configure a BYO-AI provider in Agent Workspace for Claude AI.',
+          };
+        } else {
+          reply = localReply;
+        }
       }
     } finally {
+      if (this.activeTurnController === turnController) {
+        this.activeTurnController = null;
+      }
       this.setBusy(false);
+    }
+
+    if (aborted || turnController.signal.aborted || !reply) {
+      return;
     }
 
     this.history.push(

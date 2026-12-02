@@ -253,6 +253,53 @@ export function buildAgentPlanAndRunPayload(
   return payload;
 }
 
+const AGENT_RUN_TIMEOUT_MS = 120_000;
+const PROXY_TIMEOUT_MS = 60_000;
+const TOOL_EXEC_TIMEOUT_MS = 60_000;
+const AUTOMATION_RUN_TIMEOUT_MS = 90_000;
+
+export interface GoalRunnerReadiness {
+  mode: 'live_llm' | 'offline_planner' | 'missing_server_key';
+  label: string;
+}
+
+export function computeGoalRunnerReadiness(opts: {
+  provider: string;
+  formApiKey: string;
+  sessionApiKey: string;
+  settingsProvider: string;
+  useServerEnv: boolean;
+  detectedProviders: DetectedAiProviders | null;
+}): GoalRunnerReadiness {
+  const provider = opts.provider.trim();
+  const isLocal = provider === 'ollama' || provider === 'openai_compatible';
+  if (isLocal) {
+    return { mode: 'live_llm', label: `Mode: Live LLM (${provider})` };
+  }
+  const trimmedFormKey = opts.formApiKey.trim();
+  const matchingSessionKey =
+    !opts.settingsProvider || opts.settingsProvider === provider
+      ? opts.sessionApiKey.trim()
+      : '';
+  if (trimmedFormKey || matchingSessionKey) {
+    return { mode: 'live_llm', label: `Mode: Live LLM (${provider}, session key)` };
+  }
+  const supportsEnv = ENV_KEY_PROVIDERS.has(provider);
+  if (opts.useServerEnv && supportsEnv) {
+    if (hasDetectedEnvKeyForProvider(opts.detectedProviders, provider)) {
+      return { mode: 'live_llm', label: `Mode: Live LLM (${provider}, server env key)` };
+    }
+    if (opts.detectedProviders) {
+      return {
+        mode: 'missing_server_key',
+        label: `Mode: ${provider} server key missing (configure key or disable server env)`,
+      };
+    }
+    return { mode: 'live_llm', label: `Mode: Live LLM (${provider}, server env)` };
+  }
+  return { mode: 'offline_planner', label: 'Mode: Offline Planner (no cloud key configured)' };
+}
+
 /**
  * Format a compact step-by-step trace chain such as:
  * `Step 1: raycast -> Step 2: voigt_fit -> Step 3: obs_crossmatch -> Synthesis`
@@ -712,6 +759,10 @@ export class AgentDashboardModal {
   private bodyEl!: HTMLDivElement;
   private unsubSettings: (() => void) | null = null;
   private refreshAbortCtrl: AbortController | null = null;
+  private agentAbortCtrl: AbortController | null = null;
+  private automationAbortCtrl: AbortController | null = null;
+  private proxyAbortCtrl: AbortController | null = null;
+  private execAbortCtrl: AbortController | null = null;
   private refreshSeq = 0;
   private destroyed = false;
 
@@ -930,12 +981,28 @@ export class AgentDashboardModal {
     activeBtn?.focus();
   }
 
+  private abortActiveRequests(): void {
+    this.refreshAbortCtrl?.abort();
+    this.refreshAbortCtrl = null;
+    this.agentAbortCtrl?.abort();
+    this.agentAbortCtrl = null;
+    this.automationAbortCtrl?.abort();
+    this.automationAbortCtrl = null;
+    this.proxyAbortCtrl?.abort();
+    this.proxyAbortCtrl = null;
+    this.execAbortCtrl?.abort();
+    this.execAbortCtrl = null;
+    this.agentBusy = false;
+    this.runningAutomationId = null;
+    this.proxyBusy = false;
+    this.execBusy = false;
+  }
+
   close(opts?: { silent?: boolean }): void {
     this.el.setAttribute('aria-hidden', 'true');
     if (!this.openState) return;
     this.openState = false;
-    this.refreshAbortCtrl?.abort();
-    this.refreshAbortCtrl = null;
+    this.abortActiveRequests();
     this.refreshSeq += 1;
     this.el.hidden = true;
     this.el.classList.remove('open');
@@ -951,8 +1018,7 @@ export class AgentDashboardModal {
   destroy(): void {
     this.destroyed = true;
     this.openState = false;
-    this.refreshAbortCtrl?.abort();
-    this.refreshAbortCtrl = null;
+    this.abortActiveRequests();
     this.refreshSeq += 1;
     this.unsubSettings?.();
     this.unsubSettings = null;
@@ -1176,6 +1242,14 @@ export class AgentDashboardModal {
     const res = this.agentResult;
     const modeLabel =
       res?.mode === 'llm' ? 'Live LLM' : res ? 'Offline Planner' : '';
+    const readiness = computeGoalRunnerReadiness({
+      provider: this.provider,
+      formApiKey: this.sessionApiKey,
+      sessionApiKey: getAiSessionApiKey() ?? '',
+      settingsProvider: settingsStore.get().aiProvider,
+      useServerEnv: this.useServerEnv,
+      detectedProviders: this.detectedProviders,
+    });
     const chainText = res
       ? formatAgentStepChain(res.steps, res.status === 'completed' && Boolean(res.synthesis))
       : '';
@@ -1228,15 +1302,16 @@ export class AgentDashboardModal {
     card.innerHTML = `
       <div class="agent-ws-section-head">
         <h4>Autonomous Goal Runner</h4>
-        ${
-          res
-            ? `<div class="agent-ws-card-title-row">
-                <span class="agent-ws-badge">${escapeHtml(modeLabel)}</span>
-                <span class="agent-ws-pill is-${escapeHtml(res.status === 'completed' ? 'completed' : res.status === 'awaiting_confirmation' ? 'queued' : 'failed')}">${escapeHtml(res.status)}</span>
-                <span class="agent-ws-muted">${res.latency_ms} ms</span>
-              </div>`
-            : ''
-        }
+        <div class="agent-ws-card-title-row">
+          <span class="agent-ws-badge" data-agent-mode-readiness="${escapeHtml(readiness.mode)}">${escapeHtml(readiness.label)}</span>
+          ${
+            res
+              ? `<span class="agent-ws-badge">${escapeHtml(modeLabel)}</span>
+                 <span class="agent-ws-pill is-${escapeHtml(res.status === 'completed' ? 'completed' : res.status === 'awaiting_confirmation' ? 'queued' : 'failed')}">${escapeHtml(res.status)}</span>
+                 <span class="agent-ws-muted">${res.latency_ms} ms</span>`
+              : ''
+          }
+        </div>
       </div>
       <form class="agent-ws-goal-form" data-agent-goal-form>
         <div class="agent-ws-form-row">
@@ -1272,6 +1347,7 @@ export class AgentDashboardModal {
           </label>
           <div class="agent-ws-form-actions">
             <button type="submit" class="agent-ws-btn agent-ws-btn-primary" data-agent-run-btn ${this.agentBusy ? 'disabled' : ''}>${this.agentBusy ? 'Running...' : 'Run Goal'}</button>
+            ${this.agentBusy ? '<button type="button" class="agent-ws-btn" data-agent-cancel-btn>Cancel</button>' : ''}
           </div>
         </div>
       </form>
@@ -1298,6 +1374,10 @@ export class AgentDashboardModal {
       }
       if (!this.agentGoal) return;
       await this.runAutonomousGoal(false);
+    });
+
+    card.querySelector<HTMLButtonElement>('[data-agent-cancel-btn]')?.addEventListener('click', () => {
+      this.agentAbortCtrl?.abort();
     });
 
     card.querySelector<HTMLButtonElement>('[data-agent-confirm-run]')?.addEventListener('click', () => {
@@ -1330,7 +1410,16 @@ export class AgentDashboardModal {
     confirmed: boolean,
     resume?: { taskId?: string; confirmedTool?: string },
   ): Promise<void> {
-    if (this.agentBusy || !this.agentGoal.trim()) return;
+    if (this.destroyed || this.agentBusy || !this.agentGoal.trim()) return;
+    this.agentAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.agentAbortCtrl = ctrl;
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, AGENT_RUN_TIMEOUT_MS);
+
     this.agentBusy = true;
     this.agentError = '';
     this.renderBody();
@@ -1358,8 +1447,11 @@ export class AgentDashboardModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: ctrl.signal,
       });
+      if (this.destroyed || ctrl.signal.aborted) return;
       const data = (await res.json().catch(() => ({}))) as Partial<AgentPlanAndRunResult>;
+      if (this.destroyed || ctrl.signal.aborted) return;
 
       if (data && typeof data.status === 'string') {
         this.agentResult = {
@@ -1396,12 +1488,26 @@ export class AgentDashboardModal {
           (data as { error?: string })?.error ?? `Goal runner failed (HTTP ${res.status})`;
       }
 
-      await this.refreshAll();
+      if (!this.destroyed && this.openState) {
+        await this.refreshAll();
+      }
     } catch {
-      this.agentError = 'Failed to reach /api/ai/agent/plan-and-run';
+      if (!this.destroyed) {
+        if (timedOut) {
+          this.agentError = 'Goal runner request timed out';
+        } else if (ctrl.signal.aborted) {
+          this.agentError = 'Goal runner request cancelled';
+        } else {
+          this.agentError = 'Failed to reach /api/ai/agent/plan-and-run';
+        }
+      }
     } finally {
+      window.clearTimeout(timer);
+      if (this.agentAbortCtrl === ctrl) {
+        this.agentAbortCtrl = null;
+      }
       this.agentBusy = false;
-      if (this.openState) {
+      if (!this.destroyed && this.openState) {
         this.renderBody();
       }
     }
@@ -1793,6 +1899,11 @@ export class AgentDashboardModal {
             <button type="button" class="agent-ws-btn ${!runDisabled ? 'agent-ws-btn-primary' : ''}" data-run-auto="${escapeHtml(auto.id)}" aria-label="${escapeHtml(runLabel)} ${escapeHtml(auto.name)}" title="${escapeHtml(runTitle)}" ${runDisabled ? 'disabled' : ''}>
               ${escapeHtml(runLabel)}
             </button>
+            ${
+              this.runningAutomationId === auto.id
+                ? `<button type="button" class="agent-ws-btn" data-cancel-auto="${escapeHtml(auto.id)}">Cancel</button>`
+                : ''
+            }
             <button type="button" class="agent-ws-btn ${auto.enabled ? 'agent-ws-btn-primary' : ''}" data-toggle-auto="${escapeHtml(auto.id)}">
               ${auto.enabled ? 'Enabled' : 'Disabled'}
             </button>
@@ -1804,6 +1915,9 @@ export class AgentDashboardModal {
       `;
       card.querySelector<HTMLButtonElement>('[data-run-auto]')?.addEventListener('click', () => {
         void this.runAutomation(auto, needsConfirm);
+      });
+      card.querySelector<HTMLButtonElement>('[data-cancel-auto]')?.addEventListener('click', () => {
+        this.automationAbortCtrl?.abort();
       });
       card
         .querySelector<HTMLButtonElement>('[data-jump-auto-artifact]')
@@ -1937,7 +2051,7 @@ export class AgentDashboardModal {
         </label>
         <label class="agent-ws-field agent-ws-grow">
           <span>API Key (session only)</span>
-          <input type="password" name="api_key" autocomplete="off" value="${escapeHtml(this.sessionApiKey)}" placeholder="${escapeHtml(apiKeyPlaceholder)}" />
+          <input type="password" name="api_key" autocomplete="off" placeholder="${escapeHtml(apiKeyPlaceholder)}" />
         </label>
       </div>
       ${
@@ -1969,6 +2083,7 @@ export class AgentDashboardModal {
         <button type="submit" class="agent-ws-btn agent-ws-btn-primary" ${this.proxyBusy ? 'disabled' : ''}>
           ${this.proxyBusy ? 'Running...' : 'Test BYO-AI Relay'}
         </button>
+        ${this.proxyBusy ? '<button type="button" class="agent-ws-btn" data-proxy-cancel-btn>Cancel</button>' : ''}
       </div>
       ${
         this.proxyReply
@@ -1982,6 +2097,15 @@ export class AgentDashboardModal {
           : ''
       }
     `;
+
+    const apiKeyInput = proxyCard.querySelector<HTMLInputElement>('input[name="api_key"]');
+    if (apiKeyInput) {
+      apiKeyInput.value = this.sessionApiKey;
+    }
+
+    proxyCard.querySelector<HTMLButtonElement>('[data-proxy-cancel-btn]')?.addEventListener('click', () => {
+      this.proxyAbortCtrl?.abort();
+    });
 
     const captureFormDraft = () => {
       const fd = new FormData(proxyCard);
@@ -2090,10 +2214,15 @@ export class AgentDashboardModal {
           <button type="submit" class="agent-ws-btn agent-ws-btn-primary" data-run-tool ${this.execBusy ? 'disabled' : ''}>
             ${this.execBusy ? 'Executing...' : 'Run Tool'}
           </button>
+          ${this.execBusy ? '<button type="button" class="agent-ws-btn" data-exec-cancel-btn>Cancel</button>' : ''}
         </div>
       </div>
       ${logHtml}
     `;
+
+    runnerCard.querySelector<HTMLButtonElement>('[data-exec-cancel-btn]')?.addEventListener('click', () => {
+      this.execAbortCtrl?.abort();
+    });
 
     runnerCard.querySelector<HTMLSelectElement>('select[name="tool"]')?.addEventListener('change', (ev) => {
       const nextName = (ev.target as HTMLSelectElement).value;
@@ -2321,6 +2450,16 @@ export class AgentDashboardModal {
       return false;
     }
 
+    if (this.destroyed) return false;
+    this.automationAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.automationAbortCtrl = ctrl;
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, AUTOMATION_RUN_TIMEOUT_MS);
+
     this.runningAutomationId = auto.id;
     this.errorBanner = '';
     this.updateStatusBanner();
@@ -2339,8 +2478,10 @@ export class AgentDashboardModal {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
+          signal: ctrl.signal,
         },
       );
+      if (this.destroyed || ctrl.signal.aborted) return false;
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         requires_confirmation?: boolean;
@@ -2348,6 +2489,7 @@ export class AgentDashboardModal {
         run?: AutomationRunRecord;
         artifact?: AiArtifact;
       };
+      if (this.destroyed || ctrl.signal.aborted) return false;
 
       if (res.status === 409 && data.requires_confirmation) {
         this.pendingConfirmAutomationId = auto.id;
@@ -2363,7 +2505,9 @@ export class AgentDashboardModal {
 
       if (!res.ok || data.ok === false) {
         const capturedError = data.error ?? `Failed to run automation (HTTP ${res.status})`;
-        await this.refreshAll();
+        if (!this.destroyed && this.openState) {
+          await this.refreshAll();
+        }
         this.errorBanner = capturedError;
         return false;
       }
@@ -2374,21 +2518,37 @@ export class AgentDashboardModal {
           ? `Artifact ${data.artifact.name} v${data.artifact.version}`
           : data.run?.summary,
       );
-      await this.refreshAll();
+      if (!this.destroyed && this.openState) {
+        await this.refreshAll();
+      }
       return true;
     } catch {
-      this.errorBanner = 'Failed to run automation';
+      if (!this.destroyed) {
+        if (timedOut) {
+          this.errorBanner = 'Automation run timed out';
+        } else if (ctrl.signal.aborted) {
+          this.errorBanner = 'Automation run cancelled';
+        } else {
+          this.errorBanner = 'Failed to run automation';
+        }
+      }
       return false;
     } finally {
+      window.clearTimeout(timer);
+      if (this.automationAbortCtrl === ctrl) {
+        this.automationAbortCtrl = null;
+      }
       this.runningAutomationId = null;
-      this.updateStatusBanner();
-      this.renderBody();
-      if (restoreFocusToAutoId) {
-        const buttons = this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-run-auto]');
-        for (const btn of buttons) {
-          if (btn.dataset.runAuto === restoreFocusToAutoId && !btn.disabled) {
-            btn.focus();
-            break;
+      if (!this.destroyed && this.openState) {
+        this.updateStatusBanner();
+        this.renderBody();
+        if (restoreFocusToAutoId) {
+          const buttons = this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-run-auto]');
+          for (const btn of buttons) {
+            if (btn.dataset.runAuto === restoreFocusToAutoId && !btn.disabled) {
+              btn.focus();
+              break;
+            }
           }
         }
       }
@@ -2396,6 +2556,16 @@ export class AgentDashboardModal {
   }
 
   private async sendProxyPrompt(): Promise<void> {
+    if (this.destroyed) return;
+    this.proxyAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.proxyAbortCtrl = ctrl;
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, PROXY_TIMEOUT_MS);
+
     this.proxyBusy = true;
     this.errorBanner = '';
     this.updateStatusBanner();
@@ -2416,12 +2586,15 @@ export class AgentDashboardModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: ctrl.signal,
       });
+      if (this.destroyed || ctrl.signal.aborted) return;
       const data = (await res.json().catch(() => ({}))) as {
         content?: string;
         latency_ms?: number;
         error?: string;
       };
+      if (this.destroyed || ctrl.signal.aborted) return;
       if (!res.ok) {
         this.errorBanner = data.error ?? 'BYO-AI proxy request failed';
         this.proxyReply = '';
@@ -2431,15 +2604,30 @@ export class AgentDashboardModal {
         this.proxyLatencyMs = typeof data.latency_ms === 'number' ? data.latency_ms : null;
       }
     } catch {
-      this.errorBanner = 'BYO-AI proxy request failed';
+      if (!this.destroyed) {
+        if (timedOut) {
+          this.errorBanner = 'BYO-AI proxy request timed out';
+        } else if (ctrl.signal.aborted) {
+          this.errorBanner = 'BYO-AI proxy request cancelled';
+        } else {
+          this.errorBanner = 'BYO-AI proxy request failed';
+        }
+      }
     } finally {
+      window.clearTimeout(timer);
+      if (this.proxyAbortCtrl === ctrl) {
+        this.proxyAbortCtrl = null;
+      }
       this.proxyBusy = false;
-      this.updateStatusBanner();
-      this.renderBody();
+      if (!this.destroyed && this.openState) {
+        this.updateStatusBanner();
+        this.renderBody();
+      }
     }
   }
 
   private async runQuickTool(): Promise<void> {
+    if (this.destroyed) return;
     let parsedArgs: Record<string, unknown> = {};
     const trimmed = this.execArgsText.trim();
     if (trimmed) {
@@ -2458,6 +2646,15 @@ export class AgentDashboardModal {
       }
     }
 
+    this.execAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.execAbortCtrl = ctrl;
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, TOOL_EXEC_TIMEOUT_MS);
+
     this.execBusy = true;
     this.errorBanner = '';
     this.updateStatusBanner();
@@ -2473,7 +2670,9 @@ export class AgentDashboardModal {
           policy: this.execPolicy,
           confirmed: this.execConfirmed,
         }),
+        signal: ctrl.signal,
       });
+      if (this.destroyed || ctrl.signal.aborted) return;
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         latency_ms?: number;
@@ -2482,6 +2681,7 @@ export class AgentDashboardModal {
         artifact?: AiArtifact;
         result?: unknown;
       };
+      if (this.destroyed || ctrl.signal.aborted) return;
       const entryId = `exec-${Date.now()}-${this.execLog.length + 1}`;
       if (res.status === 409 && data.requires_confirmation) {
         this.execLog.unshift({
@@ -2522,17 +2722,33 @@ export class AgentDashboardModal {
           timestampMs: Date.now(),
         });
         this.onNotify?.(`Executed ${this.execTool}`, data.artifact ? `Artifact ${data.artifact.name}` : undefined);
-        await this.refreshAll();
+        if (!this.destroyed && this.openState) {
+          await this.refreshAll();
+        }
       }
       if (this.execLog.length > 10) {
         this.execLog = this.execLog.slice(0, 10);
       }
     } catch {
-      this.errorBanner = 'Live tool execution request failed';
+      if (!this.destroyed) {
+        if (timedOut) {
+          this.errorBanner = 'Live tool execution timed out';
+        } else if (ctrl.signal.aborted) {
+          this.errorBanner = 'Live tool execution cancelled';
+        } else {
+          this.errorBanner = 'Live tool execution request failed';
+        }
+      }
     } finally {
+      window.clearTimeout(timer);
+      if (this.execAbortCtrl === ctrl) {
+        this.execAbortCtrl = null;
+      }
       this.execBusy = false;
-      this.updateStatusBanner();
-      this.renderBody();
+      if (!this.destroyed && this.openState) {
+        this.updateStatusBanner();
+        this.renderBody();
+      }
     }
   }
 }
