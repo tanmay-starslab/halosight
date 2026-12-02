@@ -513,9 +513,10 @@ pub fn compute_agn_sed(req: &AgnSedRequest) -> AgnSedResult {
     let l_2500_erg_s = nu_lnu_2500;
 
     // Disk observed inclination & dust extinction
-    let cos_i = inc_deg.to_radians().cos().clamp(0.08, 1.0);
-    // Limb-darkened projection normalized around <cos i> = 0.5 => (1 + 2 cos i)/3 * 2 cos i / 0.83
-    let inc_proj = (cos_i * (1.0 + 2.0 * cos_i) / 1.5).clamp(0.08, 2.0);
+    let cos_i = inc_deg.to_radians().cos().clamp(0.0, 1.0);
+    // Eddington limb-darkened projection (Netzer 1987):
+    // f(mu) = (6/7) * mu * (1 + 2*mu), satisfying int_0^1 f(mu) dmu = 1 (4*pi flux conservation).
+    let inc_proj = (6.0 / 7.0) * cos_i * (1.0 + 2.0 * cos_i);
     let mut nu_lnu_disk_obs = vec![0.0_f64; n_grid];
     for i in 0..n_grid {
         let a_lam = a_v_mag * agn_dust_a_over_av(lambda_um[i]);
@@ -2780,6 +2781,50 @@ mod tests {
         assert!(
             ((ebind_ratio - ez4_z2) / ez4_z2).abs() < 1e-4,
             "E_bind(z=2)/E_bind(z=0) at fixed R_vir should equal E^4(2)={ez4_z2:.4}, got {ebind_ratio:.4}"
+        );
+    }
+
+    #[test]
+    fn test_agn_disk_inclination_projection_conserves_4pi_flux() {
+        // Verify Netzer (1987) Eddington limb-darkened projection f(mu) = (6/7) * mu * (1 + 2*mu):
+        // face-on (i = 0 deg, mu = 1) has A_V = 0 and f(1) = 18/7 = 2.5714 (not clamped at 2.0).
+        let req_face = AgnSedRequest {
+            inclination_deg: 0.0,
+            ..Default::default()
+        };
+        let sed_face = compute_agn_sed(&req_face);
+        // Find optical index (~0.5 um) where disk dominates
+        let idx = sed_face
+            .lambda_um
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                (*a - 0.5)
+                    .abs()
+                    .partial_cmp(&(*b - 0.5).abs())
+                    .unwrap()
+            })
+            .unwrap()
+            .0;
+        // nu_lnu_disk_obs = nu_lnu_disk_int * (inc_proj * 1.0 + 0.015) at A_V = 0
+        let expected_factor = (18.0 / 7.0) + 0.015;
+        let actual_factor = sed_face.nu_lnu_disk_obs[idx] / sed_face.nu_lnu_disk_int[idx];
+        assert!(
+            (actual_factor - expected_factor).abs() < 1e-3,
+            "Face-on disk projection factor must be 18/7 + 0.015 = {expected_factor:.4}, got {actual_factor:.4}"
+        );
+
+        // Verify 4*pi hemispherical flux conservation: int_0^1 f(mu) dmu = 1.0
+        let n_mu = 200usize;
+        let dmu = 1.0 / n_mu as f64;
+        let mut integral = 0.0;
+        for k in 0..n_mu {
+            let mu = (k as f64 + 0.5) * dmu;
+            integral += ((6.0 / 7.0) * mu * (1.0 + 2.0 * mu)) * dmu;
+        }
+        assert!(
+            (integral - 1.0).abs() < 1e-4,
+            "Hemispherical average of Eddington limb-darkened projection must be 1.0, got {integral:.6}"
         );
     }
 }
