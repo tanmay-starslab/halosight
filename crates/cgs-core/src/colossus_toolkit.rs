@@ -21,8 +21,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
-use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1451,58 +1450,36 @@ pub fn probe_colossus_python_bounded(
     args: &[&str],
     timeout: Duration,
 ) -> Option<ColossusExternalBridgeStatus> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let mut stdout = child.stdout.take()?;
-                let mut buf = Vec::new();
-                stdout.read_to_end(&mut buf).ok()?;
-                let parsed: PyColossusProbe = serde_json::from_slice(&buf).ok()?;
-                let colossus_available = parsed.colossus.is_some();
-                return Some(ColossusExternalBridgeStatus {
-                    native_engine: "cgs-core::colossus_toolkit (Rust)".to_string(),
-                    native_available: true,
-                    python_version: parsed.python_version,
-                    colossus_available,
-                    colossus_version: parsed.colossus,
-                    numpy_available: parsed.numpy,
-                    scipy_available: parsed.scipy,
-                    external_bridge_ready: colossus_available,
-                    engine_mode: if colossus_available {
-                        "dual_engine".to_string()
-                    } else {
-                        "native_rust".to_string()
-                    },
-                    install_command: "pip install colossus numpy scipy".to_string(),
-                });
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let output = crate::subprocess_probe::run_bounded_command_timeout(
+        &mut cmd,
+        timeout,
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        0,
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
     }
+    let parsed: PyColossusProbe = serde_json::from_slice(&output.stdout).ok()?;
+    let colossus_available = parsed.colossus.is_some();
+    Some(ColossusExternalBridgeStatus {
+        native_engine: "cgs-core::colossus_toolkit (Rust)".to_string(),
+        native_available: true,
+        python_version: parsed.python_version,
+        colossus_available,
+        colossus_version: parsed.colossus,
+        numpy_available: parsed.numpy,
+        scipy_available: parsed.scipy,
+        external_bridge_ready: colossus_available,
+        engine_mode: if colossus_available {
+            "dual_engine".to_string()
+        } else {
+            "native_rust".to_string()
+        },
+        install_command: "pip install colossus numpy scipy".to_string(),
+    })
 }
 
 /// Safe, cached (`OnceLock` + 60s TTL), bounded-timeout (`<= 3s`) read-only detector

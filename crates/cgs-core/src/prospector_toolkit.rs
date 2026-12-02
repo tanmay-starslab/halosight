@@ -449,69 +449,91 @@ pub struct ProspectorBridgeStatus {
 
 /// Detect whether local Python `prospect`, `fsps`, and `dynesty` packages are available.
 ///
-/// Uses a fixed, non-user-controlled Python probe command and caches the result for the
-/// lifetime of the process so repeated status checks are instantaneous and SSRF-free.
+/// Uses a fixed, non-user-controlled Python probe command with a 3 s timeout, bounded stdout,
+/// stdout redirection during imports, and a 60 s TTL cache so repeated status checks are
+/// instantaneous, deadlock-free, and SSRF-free.
 pub fn detect_prospector_bridge() -> ProspectorBridgeStatus {
-    static CACHED: OnceLock<ProspectorBridgeStatus> = OnceLock::new();
-    CACHED
-        .get_or_init(|| {
-            let probe_script = "import importlib.util as u, json\n\
-                out = {'prospect': None, 'fsps': u.find_spec('fsps') is not None, 'dynesty': u.find_spec('dynesty') is not None}\n\
-                if u.find_spec('prospect') is not None:\n\
-                    try:\n\
-                        import prospect\n\
-                        out['prospect'] = getattr(prospect, '__version__', 'installed')\n\
-                    except Exception:\n\
-                        out['prospect'] = 'installed'\n\
-                print(json.dumps(out))";
+    const PROBE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+    static CACHE: OnceLock<std::sync::Mutex<Option<(std::time::Instant, ProspectorBridgeStatus)>>> =
+        OnceLock::new();
 
-            let mut python_executable = None;
-            let mut prospect_version = None;
-            let mut fsps_available = false;
-            let mut dynesty_available = false;
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < PROBE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
 
-            if let Ok(output) = Command::new("python3")
-                .args(["-c", probe_script])
-                .output()
-            {
-                if output.status.success() {
-                    python_executable = Some("python3".to_string());
-                    if let Ok(stdout) = std::str::from_utf8(&output.stdout) {
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
-                            prospect_version = v
-                                .get("prospect")
-                                .and_then(|x| x.as_str())
-                                .map(ToString::to_string);
-                            fsps_available =
-                                v.get("fsps").and_then(|x| x.as_bool()).unwrap_or(false);
-                            dynesty_available =
-                                v.get("dynesty").and_then(|x| x.as_bool()).unwrap_or(false);
-                        }
-                    }
+    let probe_script = "import importlib.util as u, json, sys\n\
+_out = sys.stdout\n\
+sys.stdout = sys.stderr\n\
+out = {'prospect': None, 'fsps': u.find_spec('fsps') is not None, 'dynesty': u.find_spec('dynesty') is not None}\n\
+if u.find_spec('prospect') is not None:\n\
+    try:\n\
+        import prospect\n\
+        out['prospect'] = str(getattr(prospect, '__version__', 'installed'))\n\
+    except Exception:\n\
+        out['prospect'] = 'installed'\n\
+_out.write(json.dumps(out) + '\\n')\n\
+_out.flush()\n";
+
+    let mut python_executable = None;
+    let mut prospect_version = None;
+    let mut fsps_available = false;
+    let mut dynesty_available = false;
+
+    let mut cmd = Command::new("python3");
+    cmd.args(["-c", probe_script]);
+    if let Ok(output) = crate::subprocess_probe::run_bounded_command_timeout(
+        &mut cmd,
+        PROBE_TIMEOUT,
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        0,
+    ) {
+        if output.status.success() {
+            python_executable = Some("python3".to_string());
+            if let Ok(stdout) = std::str::from_utf8(&output.stdout) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+                    prospect_version = v
+                        .get("prospect")
+                        .and_then(|x| x.as_str())
+                        .map(ToString::to_string);
+                    fsps_available =
+                        v.get("fsps").and_then(|x| x.as_bool()).unwrap_or(false);
+                    dynesty_available =
+                        v.get("dynesty").and_then(|x| x.as_bool()).unwrap_or(false);
                 }
             }
+        }
+    }
 
-            let external_available =
-                prospect_version.is_some() && fsps_available && dynesty_available;
-            let active_mode = if external_available {
-                "dual_engine_local_bridge_ready".to_string()
-            } else {
-                "native_rust_fsps_engine".to_string()
-            };
+    let external_available =
+        prospect_version.is_some() && fsps_available && dynesty_available;
+    let active_mode = if external_available {
+        "dual_engine_local_bridge_ready".to_string()
+    } else {
+        "native_rust_fsps_engine".to_string()
+    };
 
-            ProspectorBridgeStatus {
-                toolkit_id: "prospector".to_string(),
-                native_engine: "cgs-core::prospector_toolkit".to_string(),
-                external_available,
-                python_executable,
-                prospect_version,
-                fsps_available,
-                dynesty_available,
-                active_mode,
-                install_hint: "pip install astro-prospector python-fsps dynesty sedpy".to_string(),
-            }
-        })
-        .clone()
+    let status = ProspectorBridgeStatus {
+        toolkit_id: "prospector".to_string(),
+        native_engine: "cgs-core::prospector_toolkit".to_string(),
+        external_available,
+        python_executable,
+        prospect_version,
+        fsps_available,
+        dynesty_available,
+        active_mode,
+        install_hint: "pip install astro-prospector python-fsps dynesty sedpy".to_string(),
+    };
+
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((std::time::Instant::now(), status.clone()));
+    }
+    status
 }
 
 /// Complete Prospector Dual-Engine response returned by `POST /api/toolkits/prospector/run`.
