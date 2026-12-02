@@ -211,6 +211,7 @@ export class NotebookConsoleDrawer {
   private outputStatusEl!: HTMLElement;
   private outputBodyEl!: HTMLElement;
   private historyListEl!: HTMLElement;
+  private returnFocusEl: HTMLElement | null = null;
 
   constructor(private readonly options: NotebookConsoleDrawerOptions) {
     this.el = document.createElement('aside');
@@ -234,6 +235,11 @@ export class NotebookConsoleDrawer {
 
   open(snippetId?: string): void {
     const wasOpen = this.openState;
+    if (!wasOpen) {
+      const active = document.activeElement;
+      this.returnFocusEl =
+        active instanceof HTMLElement && !this.el.contains(active) ? active : null;
+    }
     this.openState = true;
     this.el.hidden = false;
     this.el.classList.add('open');
@@ -254,6 +260,11 @@ export class NotebookConsoleDrawer {
     this.el.hidden = true;
     if (!opts?.silent) {
       uisfx.play('popover-close');
+    }
+    const target = this.returnFocusEl;
+    this.returnFocusEl = null;
+    if (target && target.isConnected) {
+      target.focus({ preventScroll: true });
     }
     this.options.onClose?.();
   }
@@ -357,7 +368,7 @@ export class NotebookConsoleDrawer {
       <div class="nb-output-section">
         <div class="nb-output-head">
           <span class="nb-section-label">Execution Output</span>
-          <span class="nb-output-status mono" data-slot="output-status">Ready | Shift+Enter to run | 15s cap | 256 KB max</span>
+          <span class="nb-output-status mono" data-slot="output-status" role="status" aria-live="polite">Ready | Shift+Enter to run | 15s cap | 256 KB max</span>
         </div>
         <div class="nb-output-body" data-slot="output-body">
           <div class="nb-empty-state">

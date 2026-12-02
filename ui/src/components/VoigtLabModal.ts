@@ -742,7 +742,15 @@ function ensureVoigtLabStyles(): void {
         width: 58px;
       }
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .vl-card,
+      .vl-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

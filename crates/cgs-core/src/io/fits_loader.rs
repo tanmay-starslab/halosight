@@ -34,6 +34,8 @@ pub struct FitsHeader {
     pub bitpix: i32,
     pub bscale: f64,
     pub bzero: f64,
+    #[serde(default)]
+    pub blank: Option<i64>,
     pub data_offset_bytes: u64,
     pub data_bytes: u64,
     pub ctype: [String; 3],
@@ -62,6 +64,7 @@ impl FitsHeader {
             -64 => "f64",
             16 => "i16",
             32 => "i32",
+            64 => "i64",
             8 => "u8",
             _ => "unknown",
         }
@@ -116,9 +119,9 @@ fn bitpix_bytes(bitpix: i32) -> Result<usize, IoError> {
         8 => Ok(1),
         16 => Ok(2),
         32 | -32 => Ok(4),
-        -64 => Ok(8),
+        64 | -64 => Ok(8),
         other => Err(IoError::InvalidFits(format!(
-            "unsupported BITPIX={other} (expected -32, -64, 16, 32, or 8)"
+            "unsupported BITPIX={other} (expected -32, -64, 8, 16, 32, or 64)"
         ))),
     }
 }
@@ -181,24 +184,40 @@ pub fn inspect_fits_header(path: &Path) -> Result<FitsHeader, IoError> {
 }
 
 const MAX_MEF_HDUS: usize = 64;
+/// FITS Standard §4.4.1.1 permits `NAXIS` in `0..=999`.
+const MAX_FITS_NAXIS: usize = 999;
+
+/// Parse a 2-index FITS matrix keyword suffix like `"1_2"` -> `(0, 1)` for axes `1..=4`.
+fn parse_matrix_indices(suffix: &str) -> Option<(usize, usize)> {
+    let (i_str, j_str) = suffix.split_once('_')?;
+    let i = i_str.parse::<usize>().ok()?;
+    let j = j_str.parse::<usize>().ok()?;
+    if (1..=4).contains(&i) && (1..=4).contains(&j) {
+        Some((i - 1, j - 1))
+    } else {
+        None
+    }
+}
 
 struct RawHduHeader {
     simple_ok: bool,
     xtension: Option<String>,
     bitpix: Option<i32>,
     naxis: Option<usize>,
-    axis_lens: [usize; 8],
+    axis_lens: Vec<usize>,
     pcount: u64,
     gcount: u64,
     bscale: f64,
     bzero: f64,
-    ctype: [String; 3],
-    cunit: [String; 3],
-    crval: [f64; 3],
-    cdelt: [f64; 3],
-    cdelt_seen: [bool; 3],
-    cd_diag: [Option<f64>; 3],
-    crpix: [f64; 3],
+    blank: Option<i64>,
+    ctype: [String; 4],
+    cunit: [String; 4],
+    crval: [f64; 4],
+    cdelt: [f64; 4],
+    cdelt_seen: [bool; 4],
+    cd_matrix: [[Option<f64>; 4]; 4],
+    pc_matrix: [[Option<f64>; 4]; 4],
+    crpix: [f64; 4],
     unit: String,
     object: String,
     telescope: String,
@@ -215,19 +234,21 @@ fn read_raw_hdu_header<R: Read>(
     let mut xtension: Option<String> = None;
     let mut bitpix: Option<i32> = None;
     let mut naxis: Option<usize> = None;
-    let mut axis_lens = [0usize; 8];
+    let mut axis_lens: Vec<usize> = Vec::new();
     let mut pcount = 0u64;
     let mut gcount = 1u64;
     let mut bscale = 1.0f64;
     let mut bzero = 0.0f64;
+    let mut blank: Option<i64> = None;
 
-    let mut ctype = [String::new(), String::new(), String::new()];
-    let mut cunit = [String::new(), String::new(), String::new()];
-    let mut crval = [0.0f64; 3];
-    let mut cdelt = [1.0f64; 3];
-    let mut cdelt_seen = [false; 3];
-    let mut cd_diag = [None::<f64>; 3];
-    let mut crpix = [1.0f64; 3];
+    let mut ctype = [String::new(), String::new(), String::new(), String::new()];
+    let mut cunit = [String::new(), String::new(), String::new(), String::new()];
+    let mut crval = [0.0f64; 4];
+    let mut cdelt = [1.0f64; 4];
+    let mut cdelt_seen = [false; 4];
+    let mut cd_matrix = [[None::<f64>; 4]; 4];
+    let mut pc_matrix = [[None::<f64>; 4]; 4];
+    let mut crpix = [1.0f64; 4];
 
     let mut unit = String::new();
     let mut object = String::new();
@@ -326,6 +347,9 @@ fn read_raw_hdu_header<R: Read>(
                         bzero = v;
                     }
                 }
+                "BLANK" => {
+                    blank = parse_fits_i64(val_slice);
+                }
                 "BUNIT" => {
                     unit = parse_fits_value(val_slice);
                 }
@@ -341,58 +365,60 @@ fn read_raw_hdu_header<R: Read>(
                 "RESTWAV" | "RESTWAVE" => {
                     rest_wav_m = parse_fits_f64(val_slice);
                 }
-                "CD1_1" => {
-                    cd_diag[0] = parse_fits_f64(val_slice);
-                }
-                "CD2_2" => {
-                    cd_diag[1] = parse_fits_f64(val_slice);
-                }
-                "CD3_3" => {
-                    cd_diag[2] = parse_fits_f64(val_slice);
-                }
                 _ => {
                     if let Some(rest) = key.strip_prefix("NAXIS") {
                         if let Ok(idx) = rest.parse::<usize>() {
-                            if (1..=8).contains(&idx) {
+                            if (1..=MAX_FITS_NAXIS).contains(&idx) {
                                 if let Some(v) = parse_fits_i64(val_slice) {
                                     if v >= 0 {
+                                        if axis_lens.len() < idx {
+                                            axis_lens.resize(idx, 0);
+                                        }
                                         axis_lens[idx - 1] = v as usize;
                                     }
                                 }
                             }
                         }
+                    } else if let Some(rest) = key.strip_prefix("CD") {
+                        if let Some((i, j)) = parse_matrix_indices(rest) {
+                            cd_matrix[i][j] = parse_fits_f64(val_slice);
+                        } else if let Some(rest) = key.strip_prefix("CDELT") {
+                            if let Ok(idx) = rest.parse::<usize>() {
+                                if (1..=4).contains(&idx) {
+                                    if let Some(v) = parse_fits_f64(val_slice) {
+                                        cdelt[idx - 1] = v;
+                                        cdelt_seen[idx - 1] = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(rest) = key.strip_prefix("PC") {
+                        if let Some((i, j)) = parse_matrix_indices(rest) {
+                            pc_matrix[i][j] = parse_fits_f64(val_slice);
+                        }
                     } else if let Some(rest) = key.strip_prefix("CTYPE") {
                         if let Ok(idx) = rest.parse::<usize>() {
-                            if (1..=3).contains(&idx) {
+                            if (1..=4).contains(&idx) {
                                 ctype[idx - 1] = parse_fits_value(val_slice);
                             }
                         }
                     } else if let Some(rest) = key.strip_prefix("CUNIT") {
                         if let Ok(idx) = rest.parse::<usize>() {
-                            if (1..=3).contains(&idx) {
+                            if (1..=4).contains(&idx) {
                                 cunit[idx - 1] = parse_fits_value(val_slice);
                             }
                         }
                     } else if let Some(rest) = key.strip_prefix("CRVAL") {
                         if let Ok(idx) = rest.parse::<usize>() {
-                            if (1..=3).contains(&idx) {
+                            if (1..=4).contains(&idx) {
                                 if let Some(v) = parse_fits_f64(val_slice) {
                                     crval[idx - 1] = v;
                                 }
                             }
                         }
-                    } else if let Some(rest) = key.strip_prefix("CDELT") {
-                        if let Ok(idx) = rest.parse::<usize>() {
-                            if (1..=3).contains(&idx) {
-                                if let Some(v) = parse_fits_f64(val_slice) {
-                                    cdelt[idx - 1] = v;
-                                    cdelt_seen[idx - 1] = true;
-                                }
-                            }
-                        }
                     } else if let Some(rest) = key.strip_prefix("CRPIX") {
                         if let Ok(idx) = rest.parse::<usize>() {
-                            if (1..=3).contains(&idx) {
+                            if (1..=4).contains(&idx) {
                                 if let Some(v) = parse_fits_f64(val_slice) {
                                     crpix[idx - 1] = v;
                                 }
@@ -424,12 +450,14 @@ fn read_raw_hdu_header<R: Read>(
         gcount,
         bscale,
         bzero,
+        blank,
         ctype,
         cunit,
         crval,
         cdelt,
         cdelt_seen,
-        cd_diag,
+        cd_matrix,
+        pc_matrix,
         crpix,
         unit,
         object,
@@ -441,14 +469,23 @@ fn read_raw_hdu_header<R: Read>(
 }
 
 fn skip_hdu_payload<R: Read>(reader: &mut R, raw: &RawHduHeader) -> Result<usize, IoError> {
+    let bitpix = raw
+        .bitpix
+        .ok_or_else(|| IoError::InvalidFits("FITS skipped HDU missing BITPIX keyword".into()))?;
+    let elem_bytes = bitpix_bytes(bitpix)? as u64;
     let naxis = raw.naxis.unwrap_or(0);
+    if naxis > MAX_FITS_NAXIS {
+        return Err(IoError::InvalidFits(format!(
+            "FITS skipped HDU NAXIS={naxis} exceeds maximum allowed ({MAX_FITS_NAXIS})"
+        )));
+    }
     let mut payload_elems = if naxis == 0 { 0u64 } else { 1u64 };
-    for &dim in raw.axis_lens.iter().take(naxis.min(8)) {
+    for ax in 0..naxis {
+        let dim = raw.axis_lens.get(ax).copied().unwrap_or(0);
         payload_elems = payload_elems
             .checked_mul(dim as u64)
             .ok_or_else(|| IoError::InvalidFits("FITS skipped HDU axis dimensions overflow".into()))?;
     }
-    let elem_bytes = (raw.bitpix.unwrap_or(8).unsigned_abs() as u64) / 8;
     let raw_bytes = payload_elems
         .checked_add(raw.pcount)
         .and_then(|v| v.checked_mul(raw.gcount.max(1)))
@@ -492,28 +529,31 @@ fn finalize_image_hdu(
         )));
     }
 
-    let axes = raw.axis_lens[..naxis].to_vec();
+    let axes: Vec<usize> = (0..naxis)
+        .map(|ax| raw.axis_lens.get(ax).copied().unwrap_or(0))
+        .collect();
     if axes.contains(&0) {
         return Err(IoError::InvalidFits(format!(
             "zero-length axis in FITS dimensions: {axes:?}"
         )));
     }
 
-    // Squeeze degenerate trailing axes (e.g. NAXIS4 == 1 for Stokes I)
-    let mut squeezed = axes.clone();
-    while squeezed.len() > 3 && squeezed.last() == Some(&1) {
-        squeezed.pop();
-    }
-    if squeezed.len() > 3 {
-        return Err(IoError::InvalidFits(format!(
-            "non-degenerate 4D cube with NAXIS4={} is not directly squeezable to 3D",
-            squeezed[3]
-        )));
+    // Squeeze degenerate axes (len == 1) when reducing 4D -> 3D, preferring trailing
+    // degenerate axes first (e.g. NAXIS4 == 1) and also supporting [RA, DEC, STOKES=1, FREQ].
+    let mut kept_axes: Vec<usize> = (0..naxis).collect();
+    while kept_axes.len() > 3 {
+        if let Some(pos) = kept_axes.iter().rposition(|&ax| axes[ax] == 1) {
+            kept_axes.remove(pos);
+        } else {
+            return Err(IoError::InvalidFits(format!(
+                "non-degenerate 4D cube with axes {axes:?} is not directly squeezable to 3D"
+            )));
+        }
     }
 
-    let dims_3d = match squeezed.len() {
-        2 => [squeezed[0], squeezed[1], 1],
-        3 => [squeezed[0], squeezed[1], squeezed[2]],
+    let dims_3d = match kept_axes.len() {
+        2 => [axes[kept_axes[0]], axes[kept_axes[1]], 1],
+        3 => [axes[kept_axes[0]], axes[kept_axes[1]], axes[kept_axes[2]]],
         _ => unreachable!(),
     };
 
@@ -525,12 +565,61 @@ fn finalize_image_hdu(
         .checked_mul(bpp as u64)
         .ok_or_else(|| IoError::InvalidFits("FITS data byte size overflow".into()))?;
 
-    for i in 0..3 {
-        if !raw.cdelt_seen[i] {
-            if let Some(v) = raw.cd_diag[i] {
-                raw.cdelt[i] = v;
+    // Resolve effective per-axis pixel scale (`cdelt`) accounting for `CDi_j` (including
+    // off-diagonal rotation terms) and `PCi_j` + `CDELTi` transformations.
+    let mut effective_cdelt = raw.cdelt;
+    let has_any_pc = raw
+        .pc_matrix
+        .iter()
+        .any(|row| row.iter().any(Option::is_some));
+    for j in 0..4 {
+        let has_cd_col = (0..4).any(|i| raw.cd_matrix[i][j].is_some());
+        if !raw.cdelt_seen[j] && has_cd_col {
+            let sum_sq: f64 = (0..4)
+                .map(|i| {
+                    let v = raw.cd_matrix[i][j].unwrap_or(0.0);
+                    v * v
+                })
+                .sum();
+            let norm = sum_sq.sqrt();
+            if norm > 0.0 {
+                let sign = match raw.cd_matrix[j][j] {
+                    Some(d) if d < 0.0 => -1.0,
+                    _ => 1.0,
+                };
+                effective_cdelt[j] = sign * norm;
+            } else {
+                effective_cdelt[j] = 0.0;
+            }
+        } else if raw.cdelt_seen[j] && has_any_pc {
+            let sum_sq: f64 = (0..4)
+                .map(|i| {
+                    let pc_ij = raw.pc_matrix[i][j].unwrap_or(if i == j { 1.0 } else { 0.0 });
+                    let prod = raw.cdelt[i] * pc_ij;
+                    prod * prod
+                })
+                .sum();
+            let norm = sum_sq.sqrt();
+            if norm > 0.0 {
+                let diag_pc = raw.pc_matrix[j][j].unwrap_or(1.0);
+                let sign = if raw.cdelt[j] * diag_pc < 0.0 { -1.0 } else { 1.0 };
+                effective_cdelt[j] = sign * norm;
             }
         }
+    }
+    raw.cdelt = effective_cdelt;
+
+    let mut ctype = [String::new(), String::new(), String::new()];
+    let mut cunit = [String::new(), String::new(), String::new()];
+    let mut crval = [0.0f64; 3];
+    let mut cdelt = [1.0f64; 3];
+    let mut crpix = [1.0f64; 3];
+    for (out_idx, &src_ax) in kept_axes.iter().enumerate() {
+        ctype[out_idx] = raw.ctype[src_ax].clone();
+        cunit[out_idx] = raw.cunit[src_ax].clone();
+        crval[out_idx] = raw.crval[src_ax];
+        cdelt[out_idx] = raw.cdelt[src_ax];
+        crpix[out_idx] = raw.crpix[src_ax];
     }
 
     let data_offset_bytes = (total_blocks_read as u64)
@@ -544,13 +633,14 @@ fn finalize_image_hdu(
         bitpix,
         bscale: raw.bscale,
         bzero: raw.bzero,
+        blank: raw.blank,
         data_offset_bytes,
         data_bytes,
-        ctype: raw.ctype,
-        cunit: raw.cunit,
-        crval: raw.crval,
-        cdelt: raw.cdelt,
-        crpix: raw.crpix,
+        ctype,
+        cunit,
+        crval,
+        cdelt,
+        crpix,
         unit: raw.unit,
         object: raw.object,
         telescope: raw.telescope,
@@ -652,6 +742,7 @@ fn load_fits_cube_from_reader<R: Read>(
     let scale_identity = (hdr.bscale - 1.0).abs() <= f64::EPSILON && hdr.bzero == 0.0;
     let bscale = hdr.bscale;
     let bzero = hdr.bzero;
+    let blank = hdr.blank;
 
     // Stream-decode payload in bounded 1 MiB chunks directly into `Vec<f32>`.
     // When the backing file/slice length is known to cover the full payload, pre-allocate
@@ -712,18 +803,36 @@ fn load_fits_cube_from_reader<R: Read>(
                 }
             })),
             16 => data.par_extend(slice.par_chunks_exact(2).map(|c| {
-                let v = i16::from_be_bytes([c[0], c[1]]) as f64;
-                (v * bscale + bzero) as f32
+                let raw = i16::from_be_bytes([c[0], c[1]]);
+                if blank == Some(raw as i64) {
+                    f32::NAN
+                } else {
+                    ((raw as f64) * bscale + bzero) as f32
+                }
             })),
             32 => data.par_extend(slice.par_chunks_exact(4).map(|c| {
-                let v = i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64;
-                (v * bscale + bzero) as f32
+                let raw = i32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+                if blank == Some(raw as i64) {
+                    f32::NAN
+                } else {
+                    ((raw as f64) * bscale + bzero) as f32
+                }
             })),
-            8 => data.par_extend(
-                slice
-                    .par_iter()
-                    .map(|&b| ((b as f64) * bscale + bzero) as f32),
-            ),
+            64 => data.par_extend(slice.par_chunks_exact(8).map(|c| {
+                let raw = i64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+                if blank == Some(raw) {
+                    f32::NAN
+                } else {
+                    ((raw as f64) * bscale + bzero) as f32
+                }
+            })),
+            8 => data.par_extend(slice.par_iter().map(|&b| {
+                if blank == Some(b as i64) {
+                    f32::NAN
+                } else {
+                    ((b as f64) * bscale + bzero) as f32
+                }
+            })),
             other => {
                 return Err(IoError::InvalidFits(format!(
                     "unsupported BITPIX={other}"
@@ -1204,5 +1313,214 @@ mod tests {
         assert_eq!(cube.finite_count, expected_finite);
         assert_eq!(cube.vmin.to_bits(), expected_min.to_bits());
         assert_eq!(cube.vmax.to_bits(), expected_max.to_bits());
+    }
+
+    #[test]
+    fn test_fits_blank_keyword_and_bitpix64() {
+        // 1. BITPIX=16 with BLANK=-32768 and BSCALE/BZERO
+        let mut p16 = Vec::new();
+        for v in [-32768i16, 10, 20, -32768] {
+            p16.extend_from_slice(&v.to_be_bytes());
+        }
+        let fits16 = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                   16",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    2",
+                "NAXIS2  =                    2",
+                "BLANK   =               -32768",
+                "BSCALE  =                  2.0",
+                "BZERO   =                  1.0",
+            ],
+            &p16,
+        );
+        let c16 = parse_fits_cube_from_bytes(&fits16).expect("BITPIX=16 with BLANK must pass");
+        assert!(c16.data[0].is_nan());
+        assert_eq!(c16.data[1], 21.0);
+        assert_eq!(c16.data[2], 41.0);
+        assert!(c16.data[3].is_nan());
+        assert_eq!(c16.finite_count, 2);
+        assert_eq!(c16.vmin, 21.0);
+        assert_eq!(c16.vmax, 41.0);
+
+        // 2. BITPIX=64 with BLANK
+        let mut p64 = Vec::new();
+        for v in [i64::MIN, 5i64, 15i64, 25i64] {
+            p64.extend_from_slice(&v.to_be_bytes());
+        }
+        let fits64 = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                   64",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    2",
+                "NAXIS2  =                    2",
+                "BLANK   = -9223372036854775808",
+            ],
+            &p64,
+        );
+        let hdr64 = parse_fits_header_from_reader(&mut Cursor::new(&fits64)).unwrap();
+        assert_eq!(hdr64.dtype_label(), "i64");
+        assert_eq!(hdr64.bytes_per_pixel().unwrap(), 8);
+        let c64 = parse_fits_cube_from_bytes(&fits64).expect("BITPIX=64 with BLANK must pass");
+        assert!(c64.data[0].is_nan());
+        assert_eq!(c64.finite_count, 3);
+        assert_eq!(c64.vmin, 5.0);
+        assert_eq!(c64.vmax, 25.0);
+    }
+
+    #[test]
+    fn test_fits_4d_stokes_axis3_squeeze_and_rotated_cd_pc() {
+        // 1. 4D [RA, DEC, STOKES=1, FREQ=3] cube preserves axis-4 WCS onto axis 2
+        let mut payload = Vec::new();
+        for i in 0..12 {
+            payload.extend_from_slice(&(i as f32).to_be_bytes());
+        }
+        let fits = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                  -32",
+                "NAXIS   =                    4",
+                "NAXIS1  =                    2",
+                "NAXIS2  =                    2",
+                "NAXIS3  =                    1",
+                "NAXIS4  =                    3",
+                "CTYPE1  = 'RA---SIN'",
+                "CTYPE2  = 'DEC--SIN'",
+                "CTYPE3  = 'STOKES  '",
+                "CTYPE4  = 'FREQ    '",
+                "CUNIT4  = 'Hz      '",
+                "CRVAL4  =          1.4204E+09",
+                "CDELT4  =          1.0000E+05",
+                "CRPIX4  =                  1.0",
+            ],
+            &payload,
+        );
+        let cube = parse_fits_cube_from_bytes(&fits).expect("4D [RA,DEC,STOKES=1,FREQ] must load");
+        assert_eq!((cube.nx, cube.ny, cube.nz), (2, 2, 3));
+        assert_eq!(cube.ctype[2], "FREQ");
+        assert_eq!(cube.cunit[2], "Hz");
+        assert!((cube.crval[2] - 1.4204e9).abs() < 1.0);
+        assert!((cube.cdelt[2] - 1.0e5).abs() < 1e-6);
+
+        // 2. 90-degree rotated CD matrix (CD1_1 = 0, CD1_2 = -s, CD2_1 = s, CD2_2 = 0)
+        let fits_cd = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                  -32",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    2",
+                "NAXIS2  =                    2",
+                "CD1_1   =                  0.0",
+                "CD1_2   =              -0.0002",
+                "CD2_1   =               0.0002",
+                "CD2_2   =                  0.0",
+            ],
+            &[0u8; 16],
+        );
+        let hdr_cd = parse_fits_header_from_reader(&mut Cursor::new(&fits_cd)).unwrap();
+        assert!(
+            (hdr_cd.cdelt[0].abs() - 0.0002).abs() < 1e-12,
+            "rotated CD must not yield cdelt[0]=0, got {}",
+            hdr_cd.cdelt[0]
+        );
+        assert!((hdr_cd.cdelt[1].abs() - 0.0002).abs() < 1e-12);
+
+        // 3. 90-degree rotated PC matrix with CDELT
+        let fits_pc = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                  -32",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    2",
+                "NAXIS2  =                    2",
+                "CDELT1  =              -0.0003",
+                "CDELT2  =               0.0003",
+                "PC1_1   =                  0.0",
+                "PC1_2   =                 -1.0",
+                "PC2_1   =                  1.0",
+                "PC2_2   =                  0.0",
+            ],
+            &[0u8; 16],
+        );
+        let hdr_pc = parse_fits_header_from_reader(&mut Cursor::new(&fits_pc)).unwrap();
+        assert!((hdr_pc.cdelt[0].abs() - 0.0003).abs() < 1e-12);
+        assert!((hdr_pc.cdelt[1].abs() - 0.0003).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_fits_mef_skip_rejects_invalid_bitpix_and_handles_naxis_gt_8() {
+        // 1. Invalid BITPIX=0 in skipped extension HDU must be rejected
+        let mut bad_mef = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                    8",
+                "NAXIS   =                    0",
+            ],
+            &[],
+        );
+        let bad_ext = build_fits_bytes(
+            &[
+                "XTENSION= 'BINTABLE'",
+                "BITPIX  =                    0",
+                "NAXIS   =                    2",
+                "NAXIS1  =                   16",
+                "NAXIS2  =                    4",
+            ],
+            &[0u8; 64],
+        );
+        bad_mef.extend_from_slice(&bad_ext);
+        let err = parse_fits_header_from_reader(&mut Cursor::new(&bad_mef)).unwrap_err();
+        assert!(
+            err.to_string().contains("BITPIX=0"),
+            "expected BITPIX=0 rejection, got {err}"
+        );
+
+        // 2. Skipped extension HDU with NAXIS=9 (axis 9 = 3000 -> 3000 bytes -> 2 FITS blocks)
+        let mut mef_9 = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                    8",
+                "NAXIS   =                    0",
+            ],
+            &[],
+        );
+        let ext_9 = build_fits_bytes(
+            &[
+                "XTENSION= 'UNKNOWN '",
+                "BITPIX  =                    8",
+                "NAXIS   =                    9",
+                "NAXIS1  =                    1",
+                "NAXIS2  =                    1",
+                "NAXIS3  =                    1",
+                "NAXIS4  =                    1",
+                "NAXIS5  =                    1",
+                "NAXIS6  =                    1",
+                "NAXIS7  =                    1",
+                "NAXIS8  =                    1",
+                "NAXIS9  =                 3000",
+            ],
+            &vec![0xAAu8; 3000],
+        );
+        let mut img_payload = Vec::new();
+        for v in [1.0f32, 2.0, 3.0, 4.0] {
+            img_payload.extend_from_slice(&v.to_be_bytes());
+        }
+        let img_ext = build_fits_bytes(
+            &[
+                "XTENSION= 'IMAGE   '",
+                "BITPIX  =                  -32",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    2",
+                "NAXIS2  =                    2",
+            ],
+            &img_payload,
+        );
+        mef_9.extend_from_slice(&ext_9);
+        mef_9.extend_from_slice(&img_ext);
+        let cube = parse_fits_cube_from_bytes(&mef_9)
+            .expect("MEF skipping NAXIS=9 extension must locate subsequent IMAGE HDU");
+        assert_eq!(cube.data, vec![1.0, 2.0, 3.0, 4.0]);
     }
 }

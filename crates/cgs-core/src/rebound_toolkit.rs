@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -350,57 +350,28 @@ fn probe_candidates_with_args_and_deadline(
             break;
         }
 
-        let child_res = Command::new(bin)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
-
-        let mut child = match child_res {
-            Ok(c) => c,
-            Err(_) => continue,
+        let mut cmd = Command::new(bin);
+        cmd.args(args);
+        let Ok(output) =
+            crate::subprocess_probe::run_bounded_command_until(&mut cmd, deadline, 128, 0)
+        else {
+            continue;
         };
 
-        let exited = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    std::thread::sleep(remaining.min(Duration::from_millis(25)));
-                }
-                Err(_) => break None,
-            }
-        };
-
-        if let Some(status) = exited {
-            if status.success() {
-                let mut version = String::new();
-                if let Some(mut out) = child.stdout.take() {
-                    use std::io::Read;
-                    let mut buf = [0u8; 128];
-                    if let Ok(n) = out.read(&mut buf) {
-                        version = String::from_utf8_lossy(&buf[..n]).trim().to_string();
-                    }
-                }
-                let ver_clean = if version.is_empty() {
-                    "installed".to_string()
-                } else {
-                    version
-                };
-                return ReboundExternalBridgeStatus {
-                    available: true,
-                    python_path: Some(bin.to_string()),
-                    rebound_version: Some(ver_clean.clone()),
-                    engine_mode: format!("Native Rust + Local REBOUND {ver_clean}"),
-                    install_hint: "Local Python rebound package detected; export run_rebound.py for full C99 WHFast/IAS15 runs.".to_string(),
-                };
-            }
+        if output.status.success() {
+            let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let ver_clean = if version.is_empty() {
+                "installed".to_string()
+            } else {
+                version
+            };
+            return ReboundExternalBridgeStatus {
+                available: true,
+                python_path: Some(bin.to_string()),
+                rebound_version: Some(ver_clean.clone()),
+                engine_mode: format!("Native Rust + Local REBOUND {ver_clean}"),
+                install_hint: "Local Python rebound package detected; export run_rebound.py for full C99 WHFast/IAS15 runs.".to_string(),
+            };
         }
     }
 

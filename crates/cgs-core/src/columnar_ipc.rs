@@ -36,6 +36,10 @@ const MSG_TYPE_RECORD_BATCH: u8 = 2;
 const MAX_COLUMNS: usize = 4_096;
 /// Hard safety cap on rows per batch to prevent malformed-input OOM.
 const MAX_ROWS_PER_BATCH: usize = 50_000_000;
+/// Hard safety cap on record batches per stream to prevent malformed-input OOM.
+const MAX_BATCHES_PER_STREAM: usize = 65_536;
+/// Hard safety cap on cumulative rows across all batches in a stream.
+const MAX_TOTAL_ROWS: usize = 50_000_000;
 
 /// Errors returned during columnar IPC encoding, decoding, or inspection.
 #[derive(Debug, Error)]
@@ -338,7 +342,10 @@ pub struct ColumnarTable {
 
 impl ColumnarTable {
     pub fn total_rows(&self) -> usize {
-        self.batches.iter().map(|b| b.num_rows).sum()
+        self.batches
+            .iter()
+            .try_fold(0usize, |acc, b| acc.checked_add(b.num_rows))
+            .unwrap_or(usize::MAX)
     }
 
     pub fn num_cols(&self) -> usize {
@@ -353,6 +360,13 @@ impl ColumnarTable {
                 "column count {n_cols} exceeds maximum {MAX_COLUMNS}"
             )));
         }
+        if self.batches.len() > MAX_BATCHES_PER_STREAM {
+            return Err(ColumnarIpcError::SchemaMismatch(format!(
+                "batch count {} exceeds maximum {MAX_BATCHES_PER_STREAM}",
+                self.batches.len()
+            )));
+        }
+        let mut cumulative_rows: usize = 0;
         for (b_idx, batch) in self.batches.iter().enumerate() {
             if batch.columns.len() != n_cols {
                 return Err(ColumnarIpcError::SchemaMismatch(format!(
@@ -364,6 +378,14 @@ impl ColumnarTable {
                 return Err(ColumnarIpcError::SchemaMismatch(format!(
                     "batch {b_idx} row count {} exceeds maximum {MAX_ROWS_PER_BATCH}",
                     batch.num_rows
+                )));
+            }
+            cumulative_rows = cumulative_rows.checked_add(batch.num_rows).ok_or_else(|| {
+                ColumnarIpcError::SchemaMismatch("cumulative row count overflow".into())
+            })?;
+            if cumulative_rows > MAX_TOTAL_ROWS {
+                return Err(ColumnarIpcError::SchemaMismatch(format!(
+                    "cumulative row count {cumulative_rows} exceeds maximum {MAX_TOTAL_ROWS}"
                 )));
             }
             for (c_idx, (field, col)) in self.schema.fields.iter().zip(&batch.columns).enumerate() {
@@ -391,7 +413,6 @@ impl ColumnarTable {
     /// Flatten all numeric columns (`Float64`, `Float32`, `Int64`) across batches into
     /// `f64` vectors suitable for [`crate::universal_import::ParsedRawDataset`].
     pub fn to_numeric_columns(&self) -> NumericColumnarData {
-        let total = self.total_rows();
         let mut columns: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         let mut units: BTreeMap<String, String> = BTreeMap::new();
         let mut dtypes: BTreeMap<String, String> = BTreeMap::new();
@@ -400,7 +421,13 @@ impl ColumnarTable {
             if field.dtype == ColumnarDtype::Utf8 {
                 continue;
             }
-            let mut out = Vec::with_capacity(total);
+            let col_total: usize = self
+                .batches
+                .iter()
+                .filter_map(|b| b.columns.get(c_idx))
+                .map(ColumnarArray::len)
+                .fold(0usize, usize::saturating_add);
+            let mut out = Vec::with_capacity(col_total);
             for batch in &self.batches {
                 if let Some(arr) = batch.columns.get(c_idx) {
                     match arr {
@@ -783,6 +810,7 @@ pub fn decode_columnar_stream(bytes: &[u8]) -> Result<ColumnarTable, ColumnarIpc
 
     let mut schema: Option<ColumnarSchema> = None;
     let mut batches: Vec<ColumnarBatch> = Vec::new();
+    let mut total_rows: usize = 0;
     let mut saw_eos = false;
 
     while (cur.position() as usize) < bytes.len() {
@@ -817,15 +845,33 @@ pub fn decode_columnar_stream(bytes: &[u8]) -> Result<ColumnarTable, ColumnarIpc
 
         match msg_type {
             MSG_TYPE_SCHEMA => {
+                if schema.is_some() {
+                    return Err(ColumnarIpcError::CorruptFraming(
+                        "duplicate Schema message in columnar IPC stream".into(),
+                    ));
+                }
                 schema = Some(decode_schema_payload(payload)?);
             }
             MSG_TYPE_RECORD_BATCH => {
+                if batches.len() >= MAX_BATCHES_PER_STREAM {
+                    return Err(ColumnarIpcError::CorruptFraming(format!(
+                        "record batch count exceeds maximum {MAX_BATCHES_PER_STREAM}"
+                    )));
+                }
                 let s = schema.as_ref().ok_or_else(|| {
                     ColumnarIpcError::CorruptFraming(
                         "encountered RecordBatch before Schema message".into(),
                     )
                 })?;
                 let batch = decode_batch_payload(payload, s)?;
+                total_rows = total_rows.checked_add(batch.num_rows).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming("cumulative row count overflow".into())
+                })?;
+                if total_rows > MAX_TOTAL_ROWS {
+                    return Err(ColumnarIpcError::CorruptFraming(format!(
+                        "cumulative row count {total_rows} exceeds maximum {MAX_TOTAL_ROWS}"
+                    )));
+                }
                 batches.push(batch);
             }
             other => {
@@ -1805,9 +1851,19 @@ pub fn inspect_columnar_bytes(
 
         match msg_type {
             MSG_TYPE_SCHEMA => {
+                if schema.is_some() {
+                    return Err(ColumnarIpcError::CorruptFraming(
+                        "duplicate Schema message in columnar IPC stream".into(),
+                    ));
+                }
                 schema = Some(decode_schema_payload(payload)?);
             }
             MSG_TYPE_RECORD_BATCH => {
+                if batch_count >= MAX_BATCHES_PER_STREAM {
+                    return Err(ColumnarIpcError::CorruptFraming(format!(
+                        "record batch count exceeds maximum {MAX_BATCHES_PER_STREAM}"
+                    )));
+                }
                 let s = schema.as_ref().ok_or_else(|| {
                     ColumnarIpcError::CorruptFraming(
                         "encountered RecordBatch before Schema message".into(),
@@ -1816,7 +1872,14 @@ pub fn inspect_columnar_bytes(
                 let rows_needed = limit.saturating_sub(sample_rows.len());
                 let (b_rows, b_csv) =
                     inspect_batch_payload(payload, s, rows_needed, &mut sample_rows)?;
-                row_count += b_rows;
+                row_count = row_count.checked_add(b_rows).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming("cumulative row count overflow".into())
+                })?;
+                if row_count > MAX_TOTAL_ROWS {
+                    return Err(ColumnarIpcError::CorruptFraming(format!(
+                        "cumulative row count {row_count} exceeds maximum {MAX_TOTAL_ROWS}"
+                    )));
+                }
                 batch_count += 1;
                 data_csv_bytes += b_csv;
             }
@@ -2183,6 +2246,97 @@ mod tests {
         assert!(
             inspect_columnar_bytes(&bad_utf8_bytes, 2).is_err(),
             "inspect must also reject invalid trailing utf8 bytes beyond preview limit"
+        );
+    }
+
+    #[test]
+    fn test_reject_duplicate_schema_frame_and_cumulative_row_overflow() {
+        let write_frame = |out: &mut Vec<u8>, msg_type: u8, payload: &[u8]| {
+            let body_len = 1 + payload.len();
+            out.extend_from_slice(&ARROW_IPC_CONTINUATION.to_le_bytes());
+            out.extend_from_slice(&(body_len as u32).to_le_bytes());
+            out.push(msg_type);
+            out.extend_from_slice(payload);
+            for _ in 0..pad8(body_len) {
+                out.push(0);
+            }
+        };
+
+        // 1. Mid-stream duplicate MSG_TYPE_SCHEMA overwrite attack:
+        //    0-col schema -> 0-col batch claiming 10_000_000 rows -> 1-col Float64 schema -> EOS
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(CGS_ARROW_MAGIC);
+        crafted.extend_from_slice(&CGS_ARROW_VERSION.to_le_bytes());
+        crafted.extend_from_slice(&0u16.to_le_bytes());
+        crafted.extend_from_slice(&0u32.to_le_bytes());
+
+        // 0-column schema payload: meta_count=0, field_count=0
+        let empty_schema = [0u8; 8];
+        write_frame(&mut crafted, MSG_TYPE_SCHEMA, &empty_schema);
+
+        // 0-column batch payload: num_rows = 10_000_000, col_count = 0, pad = 0
+        let mut zero_col_batch = Vec::new();
+        zero_col_batch.extend_from_slice(&10_000_000u64.to_le_bytes());
+        zero_col_batch.extend_from_slice(&0u32.to_le_bytes());
+        zero_col_batch.extend_from_slice(&0u32.to_le_bytes());
+        write_frame(&mut crafted, MSG_TYPE_RECORD_BATCH, &zero_col_batch);
+
+        // Second schema payload with 1 Float64 column "x"
+        let mut second_schema = Vec::new();
+        second_schema.extend_from_slice(&0u32.to_le_bytes()); // meta_count = 0
+        second_schema.extend_from_slice(&1u32.to_le_bytes()); // field_count = 1
+        second_schema.extend_from_slice(&1u32.to_le_bytes()); // name len = 1
+        second_schema.push(b'x');
+        second_schema.push(1u8); // Float64 tag
+        second_schema.push(0u8); // nullable = false
+        second_schema.extend_from_slice(&0u32.to_le_bytes()); // unit len = 0
+        write_frame(&mut crafted, MSG_TYPE_SCHEMA, &second_schema);
+
+        // EOS sentinel
+        crafted.extend_from_slice(&ARROW_IPC_CONTINUATION.to_le_bytes());
+        crafted.extend_from_slice(&0u32.to_le_bytes());
+
+        let err = decode_columnar_stream(&crafted).unwrap_err();
+        assert!(
+            matches!(err, ColumnarIpcError::CorruptFraming(_))
+                && err.to_string().contains("duplicate Schema"),
+            "expected CorruptFraming for duplicate Schema message, got {err:?}"
+        );
+        let inspect_err = inspect_columnar_bytes(&crafted, 5).unwrap_err();
+        assert!(
+            matches!(inspect_err, ColumnarIpcError::CorruptFraming(_))
+                && inspect_err.to_string().contains("duplicate Schema"),
+            "expected inspect CorruptFraming for duplicate Schema message, got {inspect_err:?}"
+        );
+
+        // 2. Cumulative row cap across multiple 0-column batches exceeding MAX_TOTAL_ROWS
+        let mut row_bomb = Vec::new();
+        row_bomb.extend_from_slice(CGS_ARROW_MAGIC);
+        row_bomb.extend_from_slice(&CGS_ARROW_VERSION.to_le_bytes());
+        row_bomb.extend_from_slice(&0u16.to_le_bytes());
+        row_bomb.extend_from_slice(&0u32.to_le_bytes());
+        write_frame(&mut row_bomb, MSG_TYPE_SCHEMA, &empty_schema);
+
+        let mut max_batch = Vec::new();
+        max_batch.extend_from_slice(&(MAX_ROWS_PER_BATCH as u64).to_le_bytes());
+        max_batch.extend_from_slice(&0u32.to_le_bytes());
+        max_batch.extend_from_slice(&0u32.to_le_bytes());
+        write_frame(&mut row_bomb, MSG_TYPE_RECORD_BATCH, &max_batch);
+        write_frame(&mut row_bomb, MSG_TYPE_RECORD_BATCH, &max_batch);
+        row_bomb.extend_from_slice(&ARROW_IPC_CONTINUATION.to_le_bytes());
+        row_bomb.extend_from_slice(&0u32.to_le_bytes());
+
+        let err = decode_columnar_stream(&row_bomb).unwrap_err();
+        assert!(
+            matches!(err, ColumnarIpcError::CorruptFraming(_))
+                && err.to_string().contains("cumulative row count"),
+            "expected CorruptFraming for cumulative row cap, got {err:?}"
+        );
+        let inspect_err = inspect_columnar_bytes(&row_bomb, 5).unwrap_err();
+        assert!(
+            matches!(inspect_err, ColumnarIpcError::CorruptFraming(_))
+                && inspect_err.to_string().contains("cumulative row count"),
+            "expected inspect CorruptFraming for cumulative row cap, got {inspect_err:?}"
         );
     }
 }

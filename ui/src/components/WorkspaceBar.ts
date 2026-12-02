@@ -341,7 +341,17 @@ function ensureWorkspaceBarStyles(): void {
         display: none;
       }
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .cgs-ws-tab,
+      .cgs-ws-popout-btn,
+      .cgs-popout-icon-btn,
+      .cgs-popout-return-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 
