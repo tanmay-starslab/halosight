@@ -925,25 +925,38 @@ export function resolveToolkitGlassIconId(id: string): ToolkitGlassIconId | null
   if (Object.prototype.hasOwnProperty.call(TOOLKIT_GLASS_ICONS, key)) {
     return key as ToolkitGlassIconId;
   }
-  return TOOLKIT_ICON_ALIASES[key] ?? null;
+  if (Object.prototype.hasOwnProperty.call(TOOLKIT_ICON_ALIASES, key)) {
+    return TOOLKIT_ICON_ALIASES[key];
+  }
+  return null;
 }
 
 export function hasToolkitGlassIcon(id: string): boolean {
   return resolveToolkitGlassIconId(id) !== null;
 }
 
+let nextGlassInstanceId = 0;
+
 /**
  * Returns the bespoke glossy prismatic-glass SVG markup for a Dual-Engine Toolkit,
- * sized to `size` px (default 28px). Returns an empty string if `id` does not
- * correspond to a registered toolkit.
+ * sized to `size` px (default 28px). Every invocation scopes its `<defs>` IDs with
+ * a unique instance token so identical toolkits rendered simultaneously across
+ * `StudioWorkspace`, `LabsHubModal`'s toolkit section, and the catalog grid never
+ * collide on DOM `url(#...)` resolution (including when one container is hidden).
+ * Returns an empty string if `id` does not correspond to a registered toolkit.
  */
 export function getToolkitGlassIcon(id: string, size = 28): string {
   const resolved = resolveToolkitGlassIconId(id);
   if (!resolved) return '';
-  const px = Number.isFinite(size) && size > 0 ? Math.round(size) : 28;
+  const px = Number.isFinite(size) && size > 0 ? Math.max(1, Math.round(size)) : 28;
   const raw = TOOLKIT_GLASS_ICONS[resolved];
-  return raw.replace(
-    '<svg class="hs-tk-glass-svg"',
-    `<svg class="hs-tk-glass-svg" width="${px}" height="${px}"`,
-  );
+  const basePrefix = `hstk-${resolved}-`;
+  const instancePrefix = `hstk-${resolved}-i${++nextGlassInstanceId}-`;
+  return raw
+    .split(`id="${basePrefix}`).join(`id="${instancePrefix}`)
+    .split(`url(#${basePrefix}`).join(`url(#${instancePrefix}`)
+    .replace(
+      '<svg class="hs-tk-glass-svg"',
+      `<svg class="hs-tk-glass-svg" width="${px}" height="${px}"`,
+    );
 }

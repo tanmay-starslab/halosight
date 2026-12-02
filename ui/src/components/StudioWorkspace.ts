@@ -210,6 +210,14 @@ function ensureStudioWorkspaceStyles(): void {
       transform: translateY(-1px) scale(1.04);
       filter: brightness(1.06);
     }
+    @media (prefers-reduced-motion: reduce) {
+      .cgs-studio-card-glass-icon {
+        transition: none;
+      }
+      .cgs-studio-card:hover .cgs-studio-card-glass-icon {
+        transform: none;
+      }
+    }
     .cgs-studio-card-glass-icon .hs-tk-glass-svg {
       display: block;
       width: 26px;

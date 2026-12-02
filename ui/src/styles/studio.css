@@ -35603,6 +35603,15 @@ html[data-font-scale='120'] {
   filter: brightness(1.06);
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .labs-hub-toolkit-icon {
+    transition: none;
+  }
+  .labs-hub-toolkit-card:hover .labs-hub-toolkit-icon {
+    transform: none;
+  }
+}
+
 .labs-hub-toolkit-icon .hs-tk-glass-svg {
   display: block;
   width: 30px;

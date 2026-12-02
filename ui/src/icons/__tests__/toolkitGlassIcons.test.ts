@@ -107,4 +107,31 @@ describe('toolkitGlassIcons (Pack I3 — 30 Dual-Engine Toolkits)', () => {
     assert.deepEqual(duplicates, []);
     assert.ok(seen.size >= 180, `Expected at least 180 unique defs IDs, got ${seen.size}`);
   });
+
+  it('scopes <defs> IDs uniquely per getToolkitGlassIcon() render call and guards prototype keys', () => {
+    const first = getToolkitGlassIcon('prospector', 30);
+    const second = getToolkitGlassIcon('prospector-toolkit', 26);
+
+    const extractIds = (svg: string) => [...svg.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+    const extractUrls = (svg: string) => [...svg.matchAll(/url\(#([^)]+)\)/g)].map((m) => m[1]);
+
+    const firstIds = extractIds(first);
+    const secondIds = extractIds(second);
+    assert.ok(firstIds.length >= 6);
+    assert.equal(firstIds.length, secondIds.length);
+    for (const id of firstIds) {
+      assert.ok(!secondIds.includes(id), `Expected distinct per-render defs ID, collided on ${id}`);
+    }
+    for (const ref of extractUrls(first)) {
+      assert.ok(firstIds.includes(ref), `Dangling url(#${ref}) in first render`);
+    }
+    for (const ref of extractUrls(second)) {
+      assert.ok(secondIds.includes(ref), `Dangling url(#${ref}) in second render`);
+    }
+
+    assert.equal(resolveToolkitGlassIconId('toString'), null);
+    assert.equal(resolveToolkitGlassIconId('constructor'), null);
+    assert.equal(hasToolkitGlassIcon('__proto__'), false);
+    assert.ok(getToolkitGlassIcon('cloudy', 0.2).includes('width="1"'));
+  });
 });
