@@ -9,6 +9,7 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'cloudy',
   'trident',
   'galfit',
+  'voigtfit',
   'vpfit',
   'ppxf',
   'radex',
@@ -36,6 +37,7 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'mesa',
   'swift',
   'pyigm',
+  'linetools',
 ] as const;
 
 export const TOOLKIT_ID_ALIASES: Record<string, string> = {
@@ -120,7 +122,9 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'skirt-radmc3d-toolkit': 'skirt',
   radmc3d: 'skirt',
   'vpfit-toolkit': 'vpfit',
-  voigtfit: 'vpfit',
+  'voigtfit-toolkit': 'voigtfit',
+  'voigtfit-studio': 'voigtfit',
+  'jkrogager-voigtfit': 'voigtfit',
   gizmo_fire: 'gizmo-fire',
   'gizmo-fire-toolkit': 'gizmo-fire',
   fire2: 'gizmo-fire',
@@ -129,6 +133,9 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   emcee_dynesty: 'emcee-dynesty',
   emcee: 'emcee-dynesty',
   dynesty: 'emcee-dynesty',
+  'linetools-toolkit': 'linetools',
+  'pypeit-linetools': 'linetools',
+  aodm: 'linetools',
 };
 
 const knownToolkitIds = new Set<string>(BUILTIN_TOOLKIT_IDS);

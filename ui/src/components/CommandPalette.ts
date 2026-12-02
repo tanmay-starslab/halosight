@@ -200,6 +200,7 @@ export interface CommandPaletteActions {
   onOpenGalfitToolkit?: () => void;
   onOpenGalpyToolkit?: () => void;
   onOpenPyigmToolkit?: () => void;
+  onOpenLinetoolsToolkit?: () => void;
   onOpenGizmoFireToolkit?: () => void;
   onOpenHalotoolsToolkit?: () => void;
   onOpenLenstronomyToolkit?: () => void;
@@ -216,6 +217,7 @@ export interface CommandPaletteActions {
   onOpenSkirtToolkit?: () => void;
   onOpenSwiftToolkit?: () => void;
   onOpenTridentYtToolkit?: () => void;
+  onOpenVoigtfitToolkit?: () => void;
   onOpenVpfitToolkit?: () => void;
   onOpenXspecToolkit?: () => void;
 }
@@ -1112,6 +1114,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'linetools CGM Absorption Line Studio',
+      'Dual-Engine Toolkit — Morton 2003 / Cashman+17 catalog, velocity stacks, AODM N_a(v), W_r & multi-ion AbsSystem',
+      'linetools pypeit morton cashman aodm equivalent width velocity stack abssystem cgm igm dla doublet absorption',
+      31,
+      () => this.extraActions.onOpenLinetoolsToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'GIZMO / FIRE-2 Feedback & CGM Toolkit',
       'Dual-Engine Toolkit — Meshless finite-mass hydro, supernovae/stellar feedback & multiphase CGM outflows',
       'gizmo fire fire-2 toolkit dual engine mfm feedback supernova cgm outflows latte',
@@ -1252,6 +1263,15 @@ export class CommandPalette {
       'trident yt toolkit dual engine synthetic spectra absorption ray cgm salsa cos hires',
       32,
       () => this.extraActions.onOpenTridentYtToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'VoigtFit QSO, CGM & DLA Multi-Component Fitter',
+      'Dual-Engine Toolkit — Tied-kinematics multi-ion Faddeeva Voigt synthesis, LM fitting & thermal/turbulent b decomposition',
+      'voigtfit jkrogager toolkit dual engine dla sub-dla cgm qso voigt profile levenberg marquardt thermal turbulent',
+      32,
+      () => this.extraActions.onOpenVoigtfitToolkit?.(),
     );
     this.pushItem(
       items,
