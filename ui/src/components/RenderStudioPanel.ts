@@ -1,0 +1,2572 @@
+/**
+ * Pro-grade 6-tab 3D Render Studio control panel for HaloSight's 3D View.
+ *
+ * Every slider, toggle, segmented control, colormap swatch, camera bookmark,
+ * pro preset, and starred custom bookmark dispatches live typed commands to
+ * `Viewport3D` -> `/portals/unified3d/index.html` -> `viewer3d.js`.
+ *
+ * UI invariants enforced:
+ *  - Zero dot separators (U+00B7 / U+2022), zero emoji, zero native `title`
+ *  - All tooltips via `data-tooltip` (never duplicated with `title` or `data-tip`)
+ *  - WCAG 2.2 AA contrast (>= 4.5:1) in both Dark and Light themes
+ *  - `prefers-reduced-motion` compliant tab swipe and drawer transitions
+ */
+
+export type RenderStudioTabId = 'volume' | 'stars' | 'camera' | 'postfx' | 'slice' | 'presets';
+
+export type StudioColormapId =
+  | 'viridis'
+  | 'inferno'
+  | 'magma'
+  | 'plasma'
+  | 'cividis'
+  | 'turbo'
+  | 'ice-fire';
+
+export type RaymarchQuality = 'draft' | 'balanced' | 'ultra';
+export type ScaleMode = 'log' | 'linear';
+export type StudioProjection = 'persp' | 'ortho';
+export type ToneMappingMode = 'aces' | 'reinhard' | 'linear';
+export type BackdropMode = 'deep-space' | 'pure-black' | 'paper-light';
+export type StudioCameraBookmark =
+  | 'face-on'
+  | 'edge-on'
+  | 'iso'
+  | 'zoom-core'
+  | 'virial-r200c'
+  | 'wide-halo';
+
+export interface RenderStudioVolumeState {
+  opacity: number;
+  gamma: number;
+  densityFloor: number;
+  densityCeiling: number;
+  colormap: StudioColormapId;
+  scaleMode: ScaleMode;
+  quality: RaymarchQuality;
+  isoEnabled: boolean;
+  isoThreshold: number;
+}
+
+export interface RenderStudioStarsState {
+  starsVisible: boolean;
+  pointSize: number;
+  crispness: number;
+  brightness: number;
+  gasStarsBlend: number;
+  dustStrength: number;
+  dustVisible: boolean;
+}
+
+export interface RenderStudioCameraState {
+  autoOrbit: boolean;
+  orbitSpeed: number;
+  orbitReverse: boolean;
+  fov: number;
+  projection: StudioProjection;
+  bookmark: StudioCameraBookmark | null;
+  turntableSweep: boolean;
+}
+
+export interface RenderStudioPostFxState {
+  exposure: number;
+  contrast: number;
+  saturation: number;
+  toneMapping: ToneMappingMode;
+  bloomStrength: number;
+  bloomThreshold: number;
+  vignette: number;
+  backdrop: BackdropMode;
+}
+
+export interface RenderStudioClipState {
+  xMin: number;
+  xMax: number;
+  yMin: number;
+  yMax: number;
+  zMin: number;
+  zMax: number;
+}
+
+export interface RenderStudioOverlaysState {
+  showVirialSphere: boolean;
+  showTriad: boolean;
+  showScaleBar: boolean;
+  showSightlines: boolean;
+  showImpactRings: boolean;
+  showVelocityVectors: boolean;
+}
+
+export interface RenderStudioState {
+  volume: RenderStudioVolumeState;
+  stars: RenderStudioStarsState;
+  camera: RenderStudioCameraState;
+  postfx: RenderStudioPostFxState;
+  clip: RenderStudioClipState;
+  overlays: RenderStudioOverlaysState;
+}
+
+export interface StarredPresetRecord {
+  id: string;
+  name: string;
+  createdAt: number;
+  state: RenderStudioState;
+}
+
+export interface ProLookPreset {
+  id: string;
+  label: string;
+  tag: string;
+  patch: Partial<{
+    volume: Partial<RenderStudioVolumeState>;
+    stars: Partial<RenderStudioStarsState>;
+    camera: Partial<RenderStudioCameraState>;
+    postfx: Partial<RenderStudioPostFxState>;
+    clip: Partial<RenderStudioClipState>;
+    overlays: Partial<RenderStudioOverlaysState>;
+  }>;
+}
+
+export interface RenderStudioHost {
+  applyRenderStudio(state: RenderStudioState): void;
+  applyStudioCamera(camera: RenderStudioCameraState & { reset?: boolean }): void;
+  applyStudioPostFx(postfx: RenderStudioPostFxState): void;
+  applyStudioClip(clip: RenderStudioClipState): void;
+}
+
+export const STARRED_PRESETS_STORAGE_KEY = 'halosight.renderStudio.starredPresets.v1';
+const MAX_STARRED_PRESETS = 24;
+const STYLE_ELEMENT_ID = 'cgs-render-studio-panel-styles';
+
+export interface ColormapSwatchMeta {
+  id: StudioColormapId;
+  label: string;
+  gradient: string;
+}
+
+export const STUDIO_COLORMAPS: readonly ColormapSwatchMeta[] = [
+  {
+    id: 'viridis',
+    label: 'Viridis',
+    gradient: 'linear-gradient(90deg, #440154 0%, #3b528b 28%, #21918c 55%, #5ec962 78%, #fde725 100%)',
+  },
+  {
+    id: 'inferno',
+    label: 'Inferno',
+    gradient: 'linear-gradient(90deg, #000004 0%, #57106e 28%, #bc3754 55%, #f98e09 78%, #fcffa4 100%)',
+  },
+  {
+    id: 'magma',
+    label: 'Magma',
+    gradient: 'linear-gradient(90deg, #000004 0%, #51127c 28%, #b73779 55%, #fb8861 78%, #fcfdbf 100%)',
+  },
+  {
+    id: 'plasma',
+    label: 'Plasma',
+    gradient: 'linear-gradient(90deg, #0d0887 0%, #7e03a8 28%, #cc4778 55%, #f89540 78%, #f0f921 100%)',
+  },
+  {
+    id: 'cividis',
+    label: 'Cividis',
+    gradient: 'linear-gradient(90deg, #002051 0%, #3d4d6c 28%, #7b7b78 55%, #bcaf6f 78%, #fdea45 100%)',
+  },
+  {
+    id: 'turbo',
+    label: 'Turbo',
+    gradient: 'linear-gradient(90deg, #30123b 0%, #28bbec 28%, #a2fc3c 55%, #fb8022 78%, #7a0403 100%)',
+  },
+  {
+    id: 'ice-fire',
+    label: 'Ice-Fire',
+    gradient: 'linear-gradient(90deg, #061838 0%, #1d78c8 25%, #e5eef5 50%, #eb7a28 75%, #6e1008 100%)',
+  },
+];
+
+export const CAMERA_BOOKMARKS: ReadonlyArray<{ id: StudioCameraBookmark; label: string; tip: string }> = [
+  { id: 'face-on', label: 'Face-On', tip: 'Fly to disk angular momentum pole (inclination 0 deg)' },
+  { id: 'edge-on', label: 'Edge-On', tip: 'Fly to galactic midplane edge-on orientation (90 deg)' },
+  { id: 'iso', label: 'Isometric', tip: 'Fly to balanced 35 deg / 45 deg three-quarter view' },
+  { id: 'zoom-core', label: 'Core Zoom', tip: 'Close-up framing on central stellar disk and nucleus' },
+  { id: 'virial-r200c', label: 'Virial R200c', tip: 'Frame full R200c virial radius boundary' },
+  { id: 'wide-halo', label: 'CGM Wide', tip: 'Wide panoramic view across extended circumgalactic halo' },
+];
+
+export const PRO_LOOK_PRESETS: readonly ProLookPreset[] = [
+  {
+    id: 'crisp-fire2-stars',
+    label: 'Crisp FIRE-2 Stars',
+    tag: 'Stars',
+    patch: {
+      volume: { opacity: 0.42, gamma: 0.9, colormap: 'inferno', quality: 'ultra', isoEnabled: false },
+      stars: {
+        starsVisible: true,
+        pointSize: 0.8,
+        crispness: 1.85,
+        brightness: 1.45,
+        gasStarsBlend: 0.78,
+        dustStrength: 1.15,
+        dustVisible: true,
+      },
+      camera: { fov: 32, projection: 'persp', bookmark: 'zoom-core' },
+      postfx: {
+        exposure: 1.15,
+        contrast: 1.18,
+        saturation: 1.12,
+        toneMapping: 'aces',
+        bloomStrength: 0.35,
+        bloomThreshold: 0.74,
+        vignette: 0.22,
+        backdrop: 'pure-black',
+      },
+    },
+  },
+  {
+    id: 'deep-cgm-halo',
+    label: 'Deep CGM Halo',
+    tag: 'Halo',
+    patch: {
+      volume: {
+        opacity: 0.88,
+        gamma: 1.15,
+        densityFloor: -5.4,
+        densityCeiling: -0.4,
+        colormap: 'viridis',
+        scaleMode: 'log',
+        quality: 'balanced',
+        isoEnabled: false,
+      },
+      stars: {
+        starsVisible: true,
+        pointSize: 1.0,
+        crispness: 1.0,
+        brightness: 0.9,
+        gasStarsBlend: 0.32,
+        dustStrength: 0.6,
+        dustVisible: true,
+      },
+      camera: { fov: 42, projection: 'persp', bookmark: 'wide-halo' },
+      postfx: {
+        exposure: 1.08,
+        contrast: 1.06,
+        saturation: 1.05,
+        toneMapping: 'aces',
+        bloomStrength: 0.22,
+        bloomThreshold: 0.68,
+        vignette: 0.18,
+        backdrop: 'deep-space',
+      },
+      overlays: { showVirialSphere: true, showScaleBar: true, showSightlines: true },
+    },
+  },
+  {
+    id: 'multi-phase-volume',
+    label: 'Multi-Phase Volume',
+    tag: 'Volume',
+    patch: {
+      volume: {
+        opacity: 0.92,
+        gamma: 1.25,
+        densityFloor: -5.0,
+        densityCeiling: 0.6,
+        colormap: 'ice-fire',
+        scaleMode: 'log',
+        quality: 'ultra',
+        isoEnabled: true,
+        isoThreshold: 0.48,
+      },
+      stars: {
+        starsVisible: true,
+        pointSize: 0.9,
+        crispness: 1.1,
+        brightness: 0.75,
+        gasStarsBlend: 0.24,
+        dustStrength: 0.4,
+        dustVisible: false,
+      },
+      camera: { fov: 36, projection: 'persp', bookmark: 'iso' },
+      postfx: {
+        exposure: 1.05,
+        contrast: 1.14,
+        saturation: 1.18,
+        toneMapping: 'reinhard',
+        bloomStrength: 0.18,
+        bloomThreshold: 0.76,
+        vignette: 0.1,
+        backdrop: 'deep-space',
+      },
+    },
+  },
+  {
+    id: 'publication-clean',
+    label: 'Publication Clean',
+    tag: 'Print',
+    patch: {
+      volume: {
+        opacity: 0.82,
+        gamma: 1.0,
+        densityFloor: -4.8,
+        densityCeiling: 0.4,
+        colormap: 'cividis',
+        scaleMode: 'log',
+        quality: 'ultra',
+        isoEnabled: false,
+      },
+      stars: {
+        starsVisible: true,
+        pointSize: 0.9,
+        crispness: 1.2,
+        brightness: 1.0,
+        gasStarsBlend: 0.42,
+        dustStrength: 0.8,
+        dustVisible: true,
+      },
+      camera: { fov: 30, projection: 'ortho', bookmark: 'face-on' },
+      postfx: {
+        exposure: 1.0,
+        contrast: 1.05,
+        saturation: 1.0,
+        toneMapping: 'linear',
+        bloomStrength: 0.0,
+        bloomThreshold: 0.9,
+        vignette: 0.0,
+        backdrop: 'paper-light',
+      },
+      overlays: {
+        showVirialSphere: true,
+        showTriad: true,
+        showScaleBar: true,
+        showSightlines: true,
+        showImpactRings: true,
+      },
+    },
+  },
+  {
+    id: 'dust-and-disk',
+    label: 'Dust & Disk',
+    tag: 'Disk',
+    patch: {
+      volume: {
+        opacity: 0.68,
+        gamma: 0.95,
+        densityFloor: -4.2,
+        densityCeiling: 0.8,
+        colormap: 'magma',
+        scaleMode: 'log',
+        quality: 'ultra',
+        isoEnabled: false,
+      },
+      stars: {
+        starsVisible: true,
+        pointSize: 1.1,
+        crispness: 1.55,
+        brightness: 1.3,
+        gasStarsBlend: 0.64,
+        dustStrength: 1.75,
+        dustVisible: true,
+      },
+      camera: { fov: 34, projection: 'persp', bookmark: 'edge-on' },
+      postfx: {
+        exposure: 1.12,
+        contrast: 1.22,
+        saturation: 1.15,
+        toneMapping: 'aces',
+        bloomStrength: 0.28,
+        bloomThreshold: 0.7,
+        vignette: 0.25,
+        backdrop: 'pure-black',
+      },
+    },
+  },
+];
+
+export function createDefaultRenderStudioState(): RenderStudioState {
+  return {
+    volume: {
+      opacity: 0.78,
+      gamma: 1.0,
+      densityFloor: -4.5,
+      densityCeiling: 0.5,
+      colormap: 'inferno',
+      scaleMode: 'log',
+      quality: 'balanced',
+      isoEnabled: false,
+      isoThreshold: 0.45,
+    },
+    stars: {
+      starsVisible: true,
+      pointSize: 1.0,
+      crispness: 1.0,
+      brightness: 1.0,
+      gasStarsBlend: 0.5,
+      dustStrength: 1.0,
+      dustVisible: true,
+    },
+    camera: {
+      autoOrbit: false,
+      orbitSpeed: 18,
+      orbitReverse: false,
+      fov: 35,
+      projection: 'persp',
+      bookmark: null,
+      turntableSweep: false,
+    },
+    postfx: {
+      exposure: 1.0,
+      contrast: 1.0,
+      saturation: 1.0,
+      toneMapping: 'aces',
+      bloomStrength: 0.2,
+      bloomThreshold: 0.72,
+      vignette: 0.15,
+      backdrop: 'deep-space',
+    },
+    clip: {
+      xMin: -1.0,
+      xMax: 1.0,
+      yMin: -1.0,
+      yMax: 1.0,
+      zMin: -1.0,
+      zMax: 1.0,
+    },
+    overlays: {
+      showVirialSphere: false,
+      showTriad: true,
+      showScaleBar: true,
+      showSightlines: true,
+      showImpactRings: false,
+      showVelocityVectors: false,
+    },
+  };
+}
+
+export function cloneRenderStudioState(state: RenderStudioState): RenderStudioState {
+  return {
+    volume: { ...state.volume },
+    stars: { ...state.stars },
+    camera: { ...state.camera },
+    postfx: { ...state.postfx },
+    clip: { ...state.clip },
+    overlays: { ...state.overlays },
+  };
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo;
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function sanitizeLoadedState(raw: unknown): RenderStudioState {
+  const base = createDefaultRenderStudioState();
+  if (!raw || typeof raw !== 'object') return base;
+  const obj = raw as Record<string, unknown>;
+  if (obj.volume && typeof obj.volume === 'object') {
+    const v = obj.volume as Record<string, unknown>;
+    base.volume.opacity = clamp(Number(v.opacity ?? base.volume.opacity), 0.05, 1.0);
+    base.volume.gamma = clamp(Number(v.gamma ?? base.volume.gamma), 0.3, 3.0);
+    base.volume.densityFloor = clamp(Number(v.densityFloor ?? base.volume.densityFloor), -6.0, 0.0);
+    base.volume.densityCeiling = clamp(Number(v.densityCeiling ?? base.volume.densityCeiling), -3.0, 3.0);
+    if (base.volume.densityFloor >= base.volume.densityCeiling) {
+      base.volume.densityCeiling = Math.min(3.0, base.volume.densityFloor + 0.5);
+    }
+    if (typeof v.colormap === 'string' && STUDIO_COLORMAPS.some((c) => c.id === v.colormap)) {
+      base.volume.colormap = v.colormap as StudioColormapId;
+    }
+    if (v.scaleMode === 'log' || v.scaleMode === 'linear') base.volume.scaleMode = v.scaleMode;
+    if (v.quality === 'draft' || v.quality === 'balanced' || v.quality === 'ultra') base.volume.quality = v.quality;
+    if (typeof v.isoEnabled === 'boolean') base.volume.isoEnabled = v.isoEnabled;
+    base.volume.isoThreshold = clamp(Number(v.isoThreshold ?? base.volume.isoThreshold), 0.05, 0.95);
+  }
+  if (obj.stars && typeof obj.stars === 'object') {
+    const s = obj.stars as Record<string, unknown>;
+    if (typeof s.starsVisible === 'boolean') base.stars.starsVisible = s.starsVisible;
+    base.stars.pointSize = clamp(Number(s.pointSize ?? base.stars.pointSize), 0.5, 3.0);
+    base.stars.crispness = clamp(Number(s.crispness ?? base.stars.crispness), 0.2, 2.5);
+    base.stars.brightness = clamp(Number(s.brightness ?? base.stars.brightness), 0.2, 3.0);
+    base.stars.gasStarsBlend = clamp(Number(s.gasStarsBlend ?? base.stars.gasStarsBlend), 0.0, 1.0);
+    base.stars.dustStrength = clamp(Number(s.dustStrength ?? base.stars.dustStrength), 0.0, 2.0);
+    if (typeof s.dustVisible === 'boolean') base.stars.dustVisible = s.dustVisible;
+  }
+  if (obj.camera && typeof obj.camera === 'object') {
+    const c = obj.camera as Record<string, unknown>;
+    if (typeof c.autoOrbit === 'boolean') base.camera.autoOrbit = c.autoOrbit;
+    base.camera.orbitSpeed = clamp(Number(c.orbitSpeed ?? base.camera.orbitSpeed), 0, 60);
+    if (typeof c.orbitReverse === 'boolean') base.camera.orbitReverse = c.orbitReverse;
+    base.camera.fov = clamp(Number(c.fov ?? base.camera.fov), 20, 90);
+    if (c.projection === 'persp' || c.projection === 'ortho') base.camera.projection = c.projection;
+    if (typeof c.bookmark === 'string' && CAMERA_BOOKMARKS.some((b) => b.id === c.bookmark)) {
+      base.camera.bookmark = c.bookmark as StudioCameraBookmark;
+    } else if (c.bookmark === null) {
+      base.camera.bookmark = null;
+    }
+    if (typeof c.turntableSweep === 'boolean') base.camera.turntableSweep = c.turntableSweep;
+  }
+  if (obj.postfx && typeof obj.postfx === 'object') {
+    const p = obj.postfx as Record<string, unknown>;
+    base.postfx.exposure = clamp(Number(p.exposure ?? base.postfx.exposure), 0.3, 2.5);
+    base.postfx.contrast = clamp(Number(p.contrast ?? base.postfx.contrast), 0.5, 2.0);
+    base.postfx.saturation = clamp(Number(p.saturation ?? base.postfx.saturation), 0.0, 2.0);
+    if (p.toneMapping === 'aces' || p.toneMapping === 'reinhard' || p.toneMapping === 'linear') {
+      base.postfx.toneMapping = p.toneMapping;
+    }
+    base.postfx.bloomStrength = clamp(Number(p.bloomStrength ?? base.postfx.bloomStrength), 0.0, 1.5);
+    base.postfx.bloomThreshold = clamp(Number(p.bloomThreshold ?? base.postfx.bloomThreshold), 0.2, 1.0);
+    base.postfx.vignette = clamp(Number(p.vignette ?? base.postfx.vignette), 0.0, 1.0);
+    if (p.backdrop === 'deep-space' || p.backdrop === 'pure-black' || p.backdrop === 'paper-light') {
+      base.postfx.backdrop = p.backdrop;
+    }
+  }
+  if (obj.clip && typeof obj.clip === 'object') {
+    const cl = obj.clip as Record<string, unknown>;
+    base.clip.xMin = clamp(Number(cl.xMin ?? -1), -1, 0.96);
+    base.clip.xMax = clamp(Number(cl.xMax ?? 1), Math.max(-0.96, base.clip.xMin + 0.04), 1);
+    base.clip.yMin = clamp(Number(cl.yMin ?? -1), -1, 0.96);
+    base.clip.yMax = clamp(Number(cl.yMax ?? 1), Math.max(-0.96, base.clip.yMin + 0.04), 1);
+    base.clip.zMin = clamp(Number(cl.zMin ?? -1), -1, 0.96);
+    base.clip.zMax = clamp(Number(cl.zMax ?? 1), Math.max(-0.96, base.clip.zMin + 0.04), 1);
+  }
+  if (obj.overlays && typeof obj.overlays === 'object') {
+    const ov = obj.overlays as Record<string, unknown>;
+    if (typeof ov.showVirialSphere === 'boolean') base.overlays.showVirialSphere = ov.showVirialSphere;
+    if (typeof ov.showTriad === 'boolean') base.overlays.showTriad = ov.showTriad;
+    if (typeof ov.showScaleBar === 'boolean') base.overlays.showScaleBar = ov.showScaleBar;
+    if (typeof ov.showSightlines === 'boolean') base.overlays.showSightlines = ov.showSightlines;
+    if (typeof ov.showImpactRings === 'boolean') base.overlays.showImpactRings = ov.showImpactRings;
+    if (typeof ov.showVelocityVectors === 'boolean') base.overlays.showVelocityVectors = ov.showVelocityVectors;
+  }
+  return base;
+}
+
+export function loadStarredPresets(storage?: Pick<Storage, 'getItem'> | null): StarredPresetRecord[] {
+  try {
+    const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+    if (!store) return [];
+    const raw = store.getItem(STARRED_PRESETS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: StarredPresetRecord[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : '';
+      const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim().slice(0, 48) : '';
+      if (!id || !name) continue;
+      out.push({
+        id,
+        name,
+        createdAt: Number.isFinite(Number(rec.createdAt)) ? Number(rec.createdAt) : Date.now(),
+        state: sanitizeLoadedState(rec.state),
+      });
+      if (out.length >= MAX_STARRED_PRESETS) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function saveStarredPresets(
+  records: StarredPresetRecord[],
+  storage?: Pick<Storage, 'setItem'> | null,
+): boolean {
+  try {
+    const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+    if (!store) return false;
+    store.setItem(STARRED_PRESETS_STORAGE_KEY, JSON.stringify(records.slice(0, MAX_STARRED_PRESETS)));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const TAB_DEFS: ReadonlyArray<{ id: RenderStudioTabId; label: string; tip: string; icon: string }> = [
+  {
+    id: 'volume',
+    label: 'Volume',
+    tip: 'Volume transfer opacity, gamma, density bounds, colormaps, and isosurface',
+    icon: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2 14 5.5 8 9 2 5.5 8 2Z"/><path d="M2 8.5 8 12 14 8.5"/><path d="M2 11.5 8 15 14 11.5"/></svg>',
+  },
+  {
+    id: 'stars',
+    label: 'Stars',
+    tip: 'Starlight point size, PSF sharpness, gas-star blend, and dust attenuation',
+    icon: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.5 9.6 6.4 14.5 8 9.6 9.6 8 14.5 6.4 9.6 1.5 8 6.4 6.4 8 1.5Z"/></svg>',
+  },
+  {
+    id: 'camera',
+    label: 'Camera',
+    tip: 'Auto-orbit speed, FOV, projection mode, camera bookmarks, and turntable',
+    icon: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.75" y="4" width="9.5" height="8" rx="1.5"/><path d="M11.25 6.5 14.5 4.75v6.5L11.25 9.5"/></svg>',
+  },
+  {
+    id: 'postfx',
+    label: 'Post-FX',
+    tip: 'Exposure, contrast, saturation, tone-mapping, bloom, vignette, and backdrop',
+    icon: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.8M8 12.7v1.8M1.5 8h1.8M12.7 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M12.6 3.4l-1.3 1.3M4.7 11.3l-1.3 1.3"/></svg>',
+  },
+  {
+    id: 'slice',
+    label: 'Slice',
+    tip: '3D slab clip planes and spatial overlays (virial sphere, triad, scale bar, vectors)',
+    icon: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="1.5"/><path d="M2.5 8h11M8 2.5v11"/></svg>',
+  },
+  {
+    id: 'presets',
+    label: 'Presets',
+    tip: 'Pro visual presets and starred custom 3D look bookmarks',
+    icon: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 9.7 5.7 13.6 6.2 10.8 8.9 11.5 12.8 8 10.9 4.5 12.8 5.2 8.9 2.4 6.2 6.3 5.7 8 2.2Z"/></svg>',
+  },
+];
+
+function ensureRenderStudioStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(STYLE_ELEMENT_ID)) return;
+  const style = document.createElement('style');
+  style.id = STYLE_ELEMENT_ID;
+  style.textContent = `
+.cgs-rs-root {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 18;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+}
+.cgs-rs-root[hidden] {
+  display: none !important;
+}
+.cgs-rs-toggle {
+  pointer-events: auto;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: rgba(14, 15, 20, 0.88);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #f4f4f5;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 8px 22px rgba(0, 0, 0, 0.44);
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 100ms ease;
+}
+.cgs-rs-toggle:hover {
+  background: rgba(24, 26, 34, 0.94);
+  border-color: rgba(217, 164, 65, 0.55);
+}
+.cgs-rs-toggle[aria-expanded="true"] {
+  background: rgba(34, 28, 16, 0.92);
+  border-color: rgba(217, 164, 65, 0.62);
+  color: #f4d385;
+}
+[data-theme="light"] .cgs-rs-toggle {
+  background: rgba(252, 252, 249, 0.94);
+  border-color: rgba(24, 24, 27, 0.18);
+  color: #18181b;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 8px 20px rgba(24, 24, 27, 0.14);
+}
+[data-theme="light"] .cgs-rs-toggle:hover {
+  background: #ffffff;
+  border-color: rgba(138, 92, 12, 0.52);
+}
+[data-theme="light"] .cgs-rs-toggle[aria-expanded="true"] {
+  background: #f8f1e1;
+  border-color: #8a5c0c;
+  color: #6b4608;
+}
+.cgs-rs-panel {
+  pointer-events: auto;
+  width: 332px;
+  max-height: calc(100vh - 148px);
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  background: rgba(13, 14, 19, 0.92);
+  backdrop-filter: blur(22px) saturate(165%);
+  -webkit-backdrop-filter: blur(22px) saturate(165%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 18px 46px rgba(0, 0, 0, 0.56);
+  color: #f4f4f5;
+  overflow: hidden;
+  transform-origin: top right;
+  transition: opacity 160ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.cgs-rs-panel[hidden] {
+  display: none !important;
+}
+[data-theme="light"] .cgs-rs-panel {
+  background: rgba(252, 252, 249, 0.96);
+  border-color: rgba(24, 24, 27, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.98), 0 16px 38px rgba(24, 24, 27, 0.16);
+  color: #18181b;
+}
+.cgs-rs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 12px 7px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+}
+[data-theme="light"] .cgs-rs-head {
+  border-bottom-color: rgba(24, 24, 27, 0.10);
+}
+.cgs-rs-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.015em;
+  color: #f4f4f5;
+}
+[data-theme="light"] .cgs-rs-title {
+  color: #18181b;
+}
+.cgs-rs-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.cgs-rs-icon-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #d4d4d8;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.cgs-rs-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.10);
+  color: #ffffff;
+}
+[data-theme="light"] .cgs-rs-icon-btn {
+  color: #3f3f46;
+}
+[data-theme="light"] .cgs-rs-icon-btn:hover {
+  background: rgba(24, 24, 27, 0.08);
+  color: #18181b;
+}
+.cgs-rs-tabs {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 2px;
+  padding: 5px 6px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+  background: rgba(255, 255, 255, 0.03);
+}
+[data-theme="light"] .cgs-rs-tabs {
+  border-bottom-color: rgba(24, 24, 27, 0.10);
+  background: rgba(24, 24, 27, 0.035);
+}
+.cgs-rs-tab {
+  position: relative;
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 5px 2px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #c4c4cc;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.1;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.cgs-rs-tab:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: #ffffff;
+}
+.cgs-rs-tab.active {
+  background: rgba(217, 164, 65, 0.20);
+  border-color: rgba(217, 164, 65, 0.52);
+  color: #f6d88b;
+  font-weight: 600;
+}
+[data-theme="light"] .cgs-rs-tab {
+  color: #3f3f46;
+}
+[data-theme="light"] .cgs-rs-tab:hover {
+  background: rgba(24, 24, 27, 0.06);
+  color: #18181b;
+}
+[data-theme="light"] .cgs-rs-tab.active {
+  background: #f5e7c6;
+  border-color: #8a5c0c;
+  color: #5c3a04;
+}
+.cgs-rs-viewport {
+  overflow-x: hidden;
+  overflow-y: auto;
+  max-height: 460px;
+  scrollbar-width: thin;
+}
+.cgs-rs-track {
+  display: flex;
+  width: 600%;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+.cgs-rs-pane {
+  width: calc(100% / 6);
+  flex-shrink: 0;
+  box-sizing: border-box;
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.cgs-rs-pane[hidden] {
+  display: none;
+}
+.cgs-rs-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 9px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+[data-theme="light"] .cgs-rs-section {
+  background: rgba(24, 24, 27, 0.03);
+  border-color: rgba(24, 24, 27, 0.10);
+}
+.cgs-rs-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.055em;
+  color: #c7c7d1;
+}
+[data-theme="light"] .cgs-rs-sec-head {
+  color: #3f3f46;
+}
+.cgs-rs-row {
+  display: grid;
+  grid-template-columns: 94px 1fr 44px;
+  align-items: center;
+  gap: 7px;
+  min-height: 24px;
+}
+.cgs-rs-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #e4e4e7;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+[data-theme="light"] .cgs-rs-label {
+  color: #27272a;
+}
+.cgs-rs-range {
+  width: 100%;
+  margin: 0;
+  accent-color: #d9a441;
+  cursor: pointer;
+  height: 18px;
+}
+[data-theme="light"] .cgs-rs-range {
+  accent-color: #8a5c0c;
+}
+.cgs-rs-val {
+  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  color: #d4d4dc;
+}
+[data-theme="light"] .cgs-rs-val {
+  color: #3f3f46;
+}
+.cgs-rs-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 26px;
+}
+.cgs-rs-switch {
+  appearance: none;
+  position: relative;
+  width: 34px;
+  height: 19px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.12);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+.cgs-rs-switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: #f4f4f5;
+  transition: transform 140ms ease;
+}
+.cgs-rs-switch[aria-checked="true"] {
+  background: #b88420;
+  border-color: #e5bc66;
+}
+.cgs-rs-switch[aria-checked="true"]::after {
+  transform: translateX(15px);
+  background: #ffffff;
+}
+[data-theme="light"] .cgs-rs-switch {
+  border-color: rgba(24, 24, 27, 0.28);
+  background: rgba(24, 24, 27, 0.14);
+}
+[data-theme="light"] .cgs-rs-switch[aria-checked="true"] {
+  background: #8a5c0c;
+  border-color: #6b4608;
+}
+.cgs-rs-seg {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.32);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+}
+[data-theme="light"] .cgs-rs-seg {
+  background: rgba(24, 24, 27, 0.06);
+  border-color: rgba(24, 24, 27, 0.12);
+}
+.cgs-rs-seg-btn {
+  appearance: none;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #d4d4d8;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.cgs-rs-seg-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+}
+.cgs-rs-seg-btn.active {
+  background: rgba(217, 164, 65, 0.24);
+  border-color: rgba(217, 164, 65, 0.54);
+  color: #f8de97;
+  font-weight: 600;
+}
+[data-theme="light"] .cgs-rs-seg-btn {
+  color: #3f3f46;
+}
+[data-theme="light"] .cgs-rs-seg-btn:hover {
+  background: rgba(24, 24, 27, 0.06);
+  color: #18181b;
+}
+[data-theme="light"] .cgs-rs-seg-btn.active {
+  background: #f5e7c6;
+  border-color: #8a5c0c;
+  color: #5c3a04;
+}
+.cgs-rs-cmap-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 5px;
+}
+.cgs-rs-cmap-btn {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px 7px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.03);
+  color: #e4e4e7;
+  font-size: 11px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+.cgs-rs-cmap-btn:hover {
+  border-color: rgba(255, 255, 255, 0.30);
+}
+.cgs-rs-cmap-btn.active {
+  border-color: #d9a441;
+  background: rgba(217, 164, 65, 0.18);
+  color: #f8de97;
+}
+[data-theme="light"] .cgs-rs-cmap-btn {
+  border-color: rgba(24, 24, 27, 0.15);
+  background: #ffffff;
+  color: #27272a;
+}
+[data-theme="light"] .cgs-rs-cmap-btn.active {
+  border-color: #8a5c0c;
+  background: #f5e7c6;
+  color: #5c3a04;
+}
+.cgs-rs-cmap-swatch {
+  display: block;
+  width: 100%;
+  height: 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+[data-theme="light"] .cgs-rs-cmap-swatch {
+  border-color: rgba(24, 24, 27, 0.18);
+}
+.cgs-rs-chip-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 5px;
+}
+.cgs-rs-chip-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  background: rgba(255, 255, 255, 0.04);
+  color: #e4e4e7;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.cgs-rs-chip-btn:hover {
+  background: rgba(255, 255, 255, 0.10);
+  color: #ffffff;
+}
+.cgs-rs-chip-btn.active {
+  background: rgba(217, 164, 65, 0.22);
+  border-color: rgba(217, 164, 65, 0.56);
+  color: #f8de97;
+}
+[data-theme="light"] .cgs-rs-chip-btn {
+  border-color: rgba(24, 24, 27, 0.16);
+  background: #ffffff;
+  color: #27272a;
+}
+[data-theme="light"] .cgs-rs-chip-btn:hover {
+  background: rgba(24, 24, 27, 0.06);
+  color: #18181b;
+}
+[data-theme="light"] .cgs-rs-chip-btn.active {
+  background: #f5e7c6;
+  border-color: #8a5c0c;
+  color: #5c3a04;
+}
+.cgs-rs-preset-card {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: #f4f4f5;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.cgs-rs-preset-card:hover {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(217, 164, 65, 0.48);
+}
+.cgs-rs-preset-card.active {
+  background: rgba(217, 164, 65, 0.20);
+  border-color: rgba(217, 164, 65, 0.60);
+  color: #f8de97;
+}
+[data-theme="light"] .cgs-rs-preset-card {
+  border-color: rgba(24, 24, 27, 0.15);
+  background: #ffffff;
+  color: #18181b;
+}
+[data-theme="light"] .cgs-rs-preset-card:hover {
+  background: rgba(24, 24, 27, 0.05);
+  border-color: #8a5c0c;
+}
+[data-theme="light"] .cgs-rs-preset-card.active {
+  background: #f5e7c6;
+  border-color: #8a5c0c;
+  color: #5c3a04;
+}
+.cgs-rs-preset-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.10);
+  color: #e4e4e7;
+}
+[data-theme="light"] .cgs-rs-preset-tag {
+  background: rgba(24, 24, 27, 0.08);
+  color: #27272a;
+}
+.cgs-rs-star-form {
+  display: flex;
+  gap: 5px;
+}
+.cgs-rs-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(0, 0, 0, 0.34);
+  color: #f4f4f5;
+  font-size: 11.5px;
+}
+.cgs-rs-input::placeholder {
+  color: #a1a1aa;
+}
+[data-theme="light"] .cgs-rs-input {
+  border-color: rgba(24, 24, 27, 0.22);
+  background: #ffffff;
+  color: #18181b;
+}
+[data-theme="light"] .cgs-rs-input::placeholder {
+  color: #52525b;
+}
+.cgs-rs-star-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.cgs-rs-star-item {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.cgs-rs-star-restore {
+  flex: 1;
+  min-width: 0;
+  justify-content: flex-start;
+}
+.cgs-rs-star-empty {
+  font-size: 11px;
+  color: #b4b4be;
+  padding: 4px 2px;
+}
+[data-theme="light"] .cgs-rs-star-empty {
+  color: #52525b;
+}
+.cgs-rs-btn-sm {
+  appearance: none;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e4e4e7;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.cgs-rs-btn-sm:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+[data-theme="light"] .cgs-rs-btn-sm {
+  border-color: rgba(24, 24, 27, 0.20);
+  background: #ffffff;
+  color: #27272a;
+}
+[data-theme="light"] .cgs-rs-btn-sm:hover {
+  background: rgba(24, 24, 27, 0.08);
+  color: #18181b;
+}
+.cgs-rs-toggle:focus-visible,
+.cgs-rs-tab:focus-visible,
+.cgs-rs-icon-btn:focus-visible,
+.cgs-rs-switch:focus-visible,
+.cgs-rs-seg-btn:focus-visible,
+.cgs-rs-cmap-btn:focus-visible,
+.cgs-rs-chip-btn:focus-visible,
+.cgs-rs-preset-card:focus-visible,
+.cgs-rs-btn-sm:focus-visible,
+.cgs-rs-input:focus-visible,
+.cgs-rs-range:focus-visible {
+  outline: 2px solid #e5bc66;
+  outline-offset: 2px;
+}
+[data-theme="light"] .cgs-rs-toggle:focus-visible,
+[data-theme="light"] .cgs-rs-tab:focus-visible,
+[data-theme="light"] .cgs-rs-icon-btn:focus-visible,
+[data-theme="light"] .cgs-rs-switch:focus-visible,
+[data-theme="light"] .cgs-rs-seg-btn:focus-visible,
+[data-theme="light"] .cgs-rs-cmap-btn:focus-visible,
+[data-theme="light"] .cgs-rs-chip-btn:focus-visible,
+[data-theme="light"] .cgs-rs-preset-card:focus-visible,
+[data-theme="light"] .cgs-rs-btn-sm:focus-visible,
+[data-theme="light"] .cgs-rs-input:focus-visible,
+[data-theme="light"] .cgs-rs-range:focus-visible {
+  outline-color: #8a5c0c;
+}
+@media (prefers-reduced-motion: reduce) {
+  .cgs-rs-toggle,
+  .cgs-rs-panel,
+  .cgs-rs-track,
+  .cgs-rs-tab,
+  .cgs-rs-switch,
+  .cgs-rs-switch::after,
+  .cgs-rs-seg-btn,
+  .cgs-rs-cmap-btn,
+  .cgs-rs-chip-btn,
+  .cgs-rs-preset-card {
+    transition: none !important;
+  }
+}
+`;
+  document.head.appendChild(style);
+}
+
+export class RenderStudioPanel {
+  readonly el: HTMLElement;
+  private readonly host: RenderStudioHost;
+  private readonly storage: Storage | null;
+  private state: RenderStudioState;
+  private activeTab: RenderStudioTabId = 'volume';
+  private activePresetId: string | null = null;
+  private open = false;
+  private starredPresets: StarredPresetRecord[] = [];
+
+  private toggleBtn!: HTMLButtonElement;
+  private panelEl!: HTMLElement;
+  private trackEl!: HTMLElement;
+  private tabButtons = new Map<RenderStudioTabId, HTMLButtonElement>();
+  private panes = new Map<RenderStudioTabId, HTMLElement>();
+  private starListEl!: HTMLElement;
+  private starNameInput!: HTMLInputElement;
+
+  constructor(host: RenderStudioHost, opts?: { storage?: Storage | null; initialOpen?: boolean }) {
+    ensureRenderStudioStyles();
+    this.host = host;
+    this.storage = opts?.storage !== undefined ? opts.storage : typeof localStorage !== 'undefined' ? localStorage : null;
+    this.state = createDefaultRenderStudioState();
+    this.starredPresets = loadStarredPresets(this.storage);
+    this.open = Boolean(opts?.initialOpen);
+
+    this.el = document.createElement('div');
+    this.el.className = 'cgs-rs-root';
+    this.el.setAttribute('data-render-studio', '');
+
+    this.buildDom();
+    this.setOpen(this.open);
+    this.setActiveTab('volume');
+    this.syncControlsFromState();
+    this.renderStarredList();
+  }
+
+  getState(): RenderStudioState {
+    return cloneRenderStudioState(this.state);
+  }
+
+  getActiveTab(): RenderStudioTabId {
+    return this.activeTab;
+  }
+
+  isOpen(): boolean {
+    return this.open;
+  }
+
+  setOpen(next: boolean): void {
+    this.open = Boolean(next);
+    this.panelEl.hidden = !this.open;
+    this.toggleBtn.setAttribute('aria-expanded', String(this.open));
+    this.el.dataset.open = String(this.open);
+  }
+
+  toggleOpen(): void {
+    this.setOpen(!this.open);
+  }
+
+  setHidden(hidden: boolean): void {
+    this.el.hidden = hidden;
+  }
+
+  setActiveTab(tab: RenderStudioTabId): void {
+    const idx = TAB_DEFS.findIndex((t) => t.id === tab);
+    if (idx < 0) return;
+    this.activeTab = tab;
+    this.el.dataset.activeTab = tab;
+    for (const [id, btn] of this.tabButtons) {
+      const selected = id === tab;
+      btn.classList.toggle('active', selected);
+      btn.setAttribute('aria-selected', String(selected));
+      btn.tabIndex = selected ? 0 : -1;
+    }
+    for (const [id, pane] of this.panes) {
+      pane.setAttribute('aria-hidden', String(id !== tab));
+    }
+    this.trackEl.style.transform = `translate3d(-${(idx * 100) / TAB_DEFS.length}%, 0, 0)`;
+  }
+
+  applyState(next: RenderStudioState): void {
+    this.state = sanitizeLoadedState(next);
+    this.syncControlsFromState();
+    this.emitAll();
+  }
+
+  applyProPreset(presetId: string): boolean {
+    const preset = PRO_LOOK_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return false;
+    const next = cloneRenderStudioState(this.state);
+    if (preset.patch.volume) Object.assign(next.volume, preset.patch.volume);
+    if (preset.patch.stars) Object.assign(next.stars, preset.patch.stars);
+    if (preset.patch.camera) Object.assign(next.camera, preset.patch.camera);
+    if (preset.patch.postfx) Object.assign(next.postfx, preset.patch.postfx);
+    if (preset.patch.clip) Object.assign(next.clip, preset.patch.clip);
+    if (preset.patch.overlays) Object.assign(next.overlays, preset.patch.overlays);
+    this.state = sanitizeLoadedState(next);
+    this.activePresetId = preset.id;
+    this.syncControlsFromState();
+    this.emitAll();
+    return true;
+  }
+
+  starCurrentPreset(customName?: string): StarredPresetRecord | null {
+    const trimmed = (customName ?? this.starNameInput?.value ?? '').trim();
+    const name = (trimmed || `Look ${this.starredPresets.length + 1}`).slice(0, 48);
+    const rec: StarredPresetRecord = {
+      id: `star-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      name,
+      createdAt: Date.now(),
+      state: cloneRenderStudioState(this.state),
+    };
+    this.starredPresets = [rec, ...this.starredPresets].slice(0, MAX_STARRED_PRESETS);
+    saveStarredPresets(this.starredPresets, this.storage);
+    if (this.starNameInput) this.starNameInput.value = '';
+    this.renderStarredList();
+    return rec;
+  }
+
+  restoreStarredPreset(id: string): boolean {
+    const found = this.starredPresets.find((r) => r.id === id);
+    if (!found) return false;
+    this.activePresetId = null;
+    this.applyState(found.state);
+    return true;
+  }
+
+  deleteStarredPreset(id: string): boolean {
+    const before = this.starredPresets.length;
+    this.starredPresets = this.starredPresets.filter((r) => r.id !== id);
+    if (this.starredPresets.length === before) return false;
+    saveStarredPresets(this.starredPresets, this.storage);
+    this.renderStarredList();
+    return true;
+  }
+
+  getStarredPresets(): StarredPresetRecord[] {
+    return this.starredPresets.map((r) => ({ ...r, state: cloneRenderStudioState(r.state) }));
+  }
+
+  resetAll(): void {
+    this.activePresetId = null;
+    this.state = createDefaultRenderStudioState();
+    this.syncControlsFromState();
+    this.emitAll();
+    this.host.applyStudioCamera({ ...this.state.camera, reset: true });
+  }
+
+  dispose(): void {
+    this.el.remove();
+  }
+
+  private emitRenderStudio(): void {
+    this.host.applyRenderStudio(cloneRenderStudioState(this.state));
+  }
+
+  private emitCamera(reset = false): void {
+    this.host.applyStudioCamera({ ...this.state.camera, ...(reset ? { reset: true } : {}) });
+  }
+
+  private emitPostFx(): void {
+    this.host.applyStudioPostFx({ ...this.state.postfx });
+  }
+
+  private emitClip(): void {
+    this.host.applyStudioClip({ ...this.state.clip });
+  }
+
+  private emitAll(): void {
+    this.emitRenderStudio();
+    this.emitCamera(false);
+    this.emitPostFx();
+    this.emitClip();
+  }
+
+  private buildDom(): void {
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'cgs-rs-toggle';
+    toggle.setAttribute('data-rs-toggle', '');
+    toggle.setAttribute('data-tooltip', 'Open 3D Render Studio controls');
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.setAttribute('aria-controls', 'cgs-render-studio-panel');
+    toggle.innerHTML =
+      '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/><circle cx="5.5" cy="4" r="1.4" fill="currentColor"/><circle cx="10.5" cy="8" r="1.4" fill="currentColor"/><circle cx="6.5" cy="12" r="1.4" fill="currentColor"/></svg><span>Render Studio</span>';
+    toggle.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.toggleOpen();
+    });
+    this.toggleBtn = toggle;
+
+    const panel = document.createElement('section');
+    panel.id = 'cgs-render-studio-panel';
+    panel.className = 'cgs-rs-panel';
+    panel.setAttribute('role', 'region');
+    panel.setAttribute('aria-label', '3D Render Studio');
+    panel.setAttribute('data-rs-panel', '');
+    this.panelEl = panel;
+
+    const head = document.createElement('div');
+    head.className = 'cgs-rs-head';
+    head.innerHTML = `<span class="cgs-rs-title">Render Studio</span>`;
+
+    const headActions = document.createElement('div');
+    headActions.className = 'cgs-rs-head-actions';
+
+    const quickStar = document.createElement('button');
+    quickStar.type = 'button';
+    quickStar.className = 'cgs-rs-icon-btn';
+    quickStar.setAttribute('data-rs-quick-star', '');
+    quickStar.setAttribute('aria-label', 'Star current 3D look');
+    quickStar.setAttribute('data-tooltip', 'Save current 3D look to starred presets');
+    quickStar.innerHTML =
+      '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 9.7 5.7 13.6 6.2 10.8 8.9 11.5 12.8 8 10.9 4.5 12.8 5.2 8.9 2.4 6.2 6.3 5.7 8 2.2Z"/></svg>';
+    quickStar.addEventListener('click', () => {
+      this.starCurrentPreset();
+      this.setActiveTab('presets');
+    });
+
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.className = 'cgs-rs-icon-btn';
+    resetBtn.setAttribute('data-rs-reset-all', '');
+    resetBtn.setAttribute('aria-label', 'Reset Render Studio defaults');
+    resetBtn.setAttribute('data-tooltip', 'Reset all 3D Render Studio controls');
+    resetBtn.innerHTML =
+      '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8a5 5 0 1 0 1.4-3.5L3 6"/><path d="M3 2.8V6h3.2"/></svg>';
+    resetBtn.addEventListener('click', () => this.resetAll());
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'cgs-rs-icon-btn';
+    closeBtn.setAttribute('data-rs-close', '');
+    closeBtn.setAttribute('aria-label', 'Collapse Render Studio');
+    closeBtn.setAttribute('data-tooltip', 'Collapse Render Studio panel');
+    closeBtn.innerHTML =
+      '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>';
+    closeBtn.addEventListener('click', () => this.setOpen(false));
+
+    headActions.append(quickStar, resetBtn, closeBtn);
+    head.appendChild(headActions);
+
+    const tablist = document.createElement('div');
+    tablist.className = 'cgs-rs-tabs';
+    tablist.setAttribute('role', 'tablist');
+    tablist.setAttribute('aria-label', 'Render Studio sections');
+
+    for (const def of TAB_DEFS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cgs-rs-tab';
+      btn.id = `cgs-rs-tab-${def.id}`;
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-controls', `cgs-rs-pane-${def.id}`);
+      btn.setAttribute('aria-selected', 'false');
+      btn.setAttribute('data-rs-tab', def.id);
+      btn.setAttribute('data-tooltip', def.tip);
+      btn.innerHTML = `${def.icon}<span>${def.label}</span>`;
+      btn.addEventListener('click', () => this.setActiveTab(def.id));
+      btn.addEventListener('keydown', (ev) => {
+        const curIdx = TAB_DEFS.findIndex((t) => t.id === def.id);
+        if (ev.key === 'ArrowRight') {
+          ev.preventDefault();
+          const next = TAB_DEFS[(curIdx + 1) % TAB_DEFS.length];
+          this.setActiveTab(next.id);
+          this.tabButtons.get(next.id)?.focus();
+        } else if (ev.key === 'ArrowLeft') {
+          ev.preventDefault();
+          const prev = TAB_DEFS[(curIdx - 1 + TAB_DEFS.length) % TAB_DEFS.length];
+          this.setActiveTab(prev.id);
+          this.tabButtons.get(prev.id)?.focus();
+        }
+      });
+      this.tabButtons.set(def.id, btn);
+      tablist.appendChild(btn);
+    }
+
+    const viewport = document.createElement('div');
+    viewport.className = 'cgs-rs-viewport';
+
+    const track = document.createElement('div');
+    track.className = 'cgs-rs-track';
+    this.trackEl = track;
+
+    track.append(
+      this.buildVolumePane(),
+      this.buildStarsPane(),
+      this.buildCameraPane(),
+      this.buildPostFxPane(),
+      this.buildSlicePane(),
+      this.buildPresetsPane(),
+    );
+
+    viewport.appendChild(track);
+    panel.append(head, tablist, viewport);
+    this.el.append(toggle, panel);
+  }
+
+  private createPane(id: RenderStudioTabId): HTMLElement {
+    const pane = document.createElement('div');
+    pane.className = 'cgs-rs-pane';
+    pane.id = `cgs-rs-pane-${id}`;
+    pane.setAttribute('role', 'tabpanel');
+    pane.setAttribute('aria-labelledby', `cgs-rs-tab-${id}`);
+    pane.setAttribute('data-rs-pane', id);
+    this.panes.set(id, pane);
+    return pane;
+  }
+
+  private createSliderRow(opts: {
+    id: string;
+    label: string;
+    tip: string;
+    min: number;
+    max: number;
+    step: number;
+    format: (v: number) => string;
+    onChange: (v: number) => void;
+  }): HTMLElement {
+    const row = document.createElement('div');
+    row.className = 'cgs-rs-row';
+
+    const lbl = document.createElement('label');
+    lbl.className = 'cgs-rs-label';
+    lbl.htmlFor = `rs-${opts.id}`;
+    lbl.textContent = opts.label;
+
+    const input = document.createElement('input');
+    input.type = 'range';
+    input.id = `rs-${opts.id}`;
+    input.className = 'cgs-rs-range';
+    input.min = String(opts.min);
+    input.max = String(opts.max);
+    input.step = String(opts.step);
+    input.setAttribute('data-rs-control', opts.id);
+    input.setAttribute('data-tooltip', opts.tip);
+
+    const out = document.createElement('output');
+    out.className = 'cgs-rs-val';
+    out.htmlFor = input.id;
+    out.setAttribute('data-rs-output', opts.id);
+
+    input.addEventListener('input', () => {
+      const val = Number(input.value);
+      out.textContent = opts.format(val);
+      this.activePresetId = null;
+      opts.onChange(val);
+    });
+
+    row.append(lbl, input, out);
+    return row;
+  }
+
+  private createToggleRow(opts: {
+    id: string;
+    label: string;
+    tip: string;
+    onChange: (checked: boolean) => void;
+  }): HTMLElement {
+    const row = document.createElement('div');
+    row.className = 'cgs-rs-toggle-row';
+
+    const lbl = document.createElement('span');
+    lbl.className = 'cgs-rs-label';
+    lbl.id = `rs-lbl-${opts.id}`;
+    lbl.textContent = opts.label;
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'cgs-rs-switch';
+    btn.setAttribute('role', 'switch');
+    btn.setAttribute('aria-labelledby', lbl.id);
+    btn.setAttribute('aria-checked', 'false');
+    btn.setAttribute('data-rs-toggle-ctrl', opts.id);
+    btn.setAttribute('data-tooltip', opts.tip);
+    btn.addEventListener('click', () => {
+      const next = btn.getAttribute('aria-checked') !== 'true';
+      btn.setAttribute('aria-checked', String(next));
+      this.activePresetId = null;
+      opts.onChange(next);
+    });
+
+    row.append(lbl, btn);
+    return row;
+  }
+
+  private createSegmented<T extends string>(opts: {
+    id: string;
+    options: ReadonlyArray<{ value: T; label: string; tip: string }>;
+    onChange: (val: T) => void;
+  }): HTMLElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'cgs-rs-seg';
+    wrap.setAttribute('role', 'group');
+    wrap.setAttribute('data-rs-seg', opts.id);
+    for (const opt of opts.options) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cgs-rs-seg-btn';
+      btn.textContent = opt.label;
+      btn.setAttribute('data-rs-seg-val', opt.value);
+      btn.setAttribute('data-tooltip', opt.tip);
+      btn.setAttribute('aria-pressed', 'false');
+      btn.addEventListener('click', () => {
+        this.activePresetId = null;
+        this.markSegmented(opts.id, opt.value);
+        opts.onChange(opt.value);
+      });
+      wrap.appendChild(btn);
+    }
+    return wrap;
+  }
+
+  private buildVolumePane(): HTMLElement {
+    const pane = this.createPane('volume');
+
+    const transferSec = document.createElement('div');
+    transferSec.className = 'cgs-rs-section';
+    transferSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Transfer & Density</span></div>';
+    transferSec.append(
+      this.createSliderRow({
+        id: 'vol-opacity',
+        label: 'Opacity',
+        tip: 'Volume transfer opacity multiplier',
+        min: 0.05,
+        max: 1.0,
+        step: 0.01,
+        format: (v) => v.toFixed(2),
+        onChange: (v) => {
+          this.state.volume.opacity = v;
+          this.emitRenderStudio();
+        },
+      }),
+      this.createSliderRow({
+        id: 'vol-gamma',
+        label: 'Gamma',
+        tip: 'Transfer curve gamma exponent',
+        min: 0.3,
+        max: 3.0,
+        step: 0.05,
+        format: (v) => v.toFixed(2),
+        onChange: (v) => {
+          this.state.volume.gamma = v;
+          this.emitRenderStudio();
+        },
+      }),
+      this.createSliderRow({
+        id: 'vol-floor',
+        label: 'Density Floor',
+        tip: 'Lower log10 density cutoff',
+        min: -6.0,
+        max: 0.0,
+        step: 0.1,
+        format: (v) => v.toFixed(1),
+        onChange: (v) => {
+          this.state.volume.densityFloor = v;
+          if (this.state.volume.densityCeiling <= v + 0.1) {
+            this.state.volume.densityCeiling = Math.min(3.0, +(v + 0.2).toFixed(1));
+            this.setSliderDom('vol-ceil', this.state.volume.densityCeiling, (x) => x.toFixed(1));
+          }
+          this.emitRenderStudio();
+        },
+      }),
+      this.createSliderRow({
+        id: 'vol-ceil',
+        label: 'Density Ceiling',
+        tip: 'Upper log10 density saturation',
+        min: -3.0,
+        max: 3.0,
+        step: 0.1,
+        format: (v) => v.toFixed(1),
+        onChange: (v) => {
+          this.state.volume.densityCeiling = v;
+          if (this.state.volume.densityFloor >= v - 0.1) {
+            this.state.volume.densityFloor = Math.max(-6.0, +(v - 0.2).toFixed(1));
+            this.setSliderDom('vol-floor', this.state.volume.densityFloor, (x) => x.toFixed(1));
+          }
+          this.emitRenderStudio();
+        },
+      }),
+    );
+
+    const cmapSec = document.createElement('div');
+    cmapSec.className = 'cgs-rs-section';
+    cmapSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Colormap</span></div>';
+    const cmapGrid = document.createElement('div');
+    cmapGrid.className = 'cgs-rs-cmap-grid';
+    for (const cm of STUDIO_COLORMAPS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cgs-rs-cmap-btn';
+      btn.setAttribute('data-rs-cmap', cm.id);
+      btn.setAttribute('data-tooltip', `Apply ${cm.label} colormap LUT`);
+      btn.setAttribute('aria-pressed', 'false');
+      btn.innerHTML = `<span>${cm.label}</span><span class="cgs-rs-cmap-swatch" style="background:${cm.gradient}"></span>`;
+      btn.addEventListener('click', () => {
+        this.activePresetId = null;
+        this.state.volume.colormap = cm.id;
+        this.syncColormapDom();
+        this.emitRenderStudio();
+      });
+      cmapGrid.appendChild(btn);
+    }
+    cmapSec.appendChild(cmapGrid);
+
+    const modeSec = document.createElement('div');
+    modeSec.className = 'cgs-rs-section';
+    modeSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Scale & Quality</span></div>';
+    modeSec.append(
+      this.createSegmented<ScaleMode>({
+        id: 'vol-scale',
+        options: [
+          { value: 'log', label: 'Log', tip: 'Logarithmic transfer scale' },
+          { value: 'linear', label: 'Linear', tip: 'Linear transfer scale' },
+        ],
+        onChange: (val) => {
+          this.state.volume.scaleMode = val;
+          this.emitRenderStudio();
+        },
+      }),
+      this.createSegmented<RaymarchQuality>({
+        id: 'vol-quality',
+        options: [
+          { value: 'draft', label: 'Draft', tip: 'Fast draft raymarch step rate' },
+          { value: 'balanced', label: 'Balanced', tip: 'Balanced step quality and frame rate' },
+          { value: 'ultra', label: 'Ultra', tip: 'High-precision oversampled raymarch' },
+        ],
+        onChange: (val) => {
+          this.state.volume.quality = val;
+          this.emitRenderStudio();
+        },
+      }),
+      this.createToggleRow({
+        id: 'vol-iso-on',
+        label: 'Isosurface Band',
+        tip: 'Highlight narrow density isosurface shell',
+        onChange: (checked) => {
+          this.state.volume.isoEnabled = checked;
+          this.emitRenderStudio();
+        },
+      }),
+      this.createSliderRow({
+        id: 'vol-iso-thresh',
+        label: 'Iso Threshold',
+        tip: 'Normalized isosurface level (0.05 to 0.95)',
+        min: 0.05,
+        max: 0.95,
+        step: 0.01,
+        format: (v) => v.toFixed(2),
+        onChange: (v) => {
+          this.state.volume.isoThreshold = v;
+          this.emitRenderStudio();
+        },
+      }),
+    );
+
+    pane.append(transferSec, cmapSec, modeSec);
+    return pane;
+  }
+
+  private buildStarsPane(): HTMLElement {
+    const pane = this.createPane('stars');
+
+    const starSec = document.createElement('div');
+    starSec.className = 'cgs-rs-section';
+    starSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Stellar Field</span></div>';
+    starSec.append(
+      this.createToggleRow({
+        id: 'stars-visible',
+        label: 'Stars Visible',
+        tip: 'Toggle 3D stellar light composite layer',
+        onChange: (checked) => {
+          this.state.stars.starsVisible = checked;
+          this.emitRenderStudio();
+        },
+      }),
+      this.createSliderRow({
+        id: 'stars-size',
+        label: 'Point Size',
+        tip: 'Stellar kernel scale factor',
+        min: 0.5,
+        max: 3.0,
+        step: 0.1,
+        format: (v) => `${v.toFixed(1)}x`,
+        onChange: (v) => {
+          this.state.stars.pointSize = v;
+          this.emitRenderStudio();
+        },
+      }),
+      this.createSliderRow({
+        id: 'stars-crisp',
+        label: 'PSF Sharpness',
+        tip: 'Stellar crispness and asinh stretch sharpness',
+        min: 0.2,
+        max: 2.5,
+        step: 0.05,
+        format: (v) => v.toFixed(2),
+        onChange: (v) => {
+          this.state.stars.crispness = v;
+          this.emitRenderStudio();
+        },
+      }),
+      this.createSliderRow({
+        id: 'stars-bright',
+        label: 'Star Exposure',
+        tip: 'Stellar surface brightness exposure',
+        min: 0.2,
+        max: 3.0,
+        step: 0.05,
+        format: (v) => `${v.toFixed(2)}x`,
+        onChange: (v) => {
+          this.state.stars.brightness = v;
+          this.emitRenderStudio();
+        },
+      }),
+    );
+
+    const blendSec = document.createElement('div');
+    blendSec.className = 'cgs-rs-section';
+    blendSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Blend & Dust</span></div>';
+    blendSec.append(
+      this.createSliderRow({
+        id: 'stars-blend',
+        label: 'Gas / Stars',
+        tip: 'Balance between gas volume (0%) and stellar light (100%)',
+        min: 0.0,
+        max: 1.0,
+        step: 0.02,
+        format: (v) => `${Math.round(v * 100)}%`,
+        onChange: (v) => {
+          this.state.stars.gasStarsBlend = v;
+          this.emitRenderStudio();
+        },
+      }),
+      this.createToggleRow({
+        id: 'dust-visible',
+        label: 'Dust Visible',
+        tip: 'Toggle radiative dust attenuation through the disk',
+        onChange: (checked) => {
+          this.state.stars.dustVisible = checked;
+          this.emitRenderStudio();
+        },
+      }),
+      this.createSliderRow({
+        id: 'dust-strength',
+        label: 'Dust Strength',
+        tip: 'Dust optical depth attenuation multiplier',
+        min: 0.0,
+        max: 2.0,
+        step: 0.05,
+        format: (v) => `${v.toFixed(2)}x`,
+        onChange: (v) => {
+          this.state.stars.dustStrength = v;
+          this.emitRenderStudio();
+        },
+      }),
+    );
+
+    pane.append(starSec, blendSec);
+    return pane;
+  }
+
+  private buildCameraPane(): HTMLElement {
+    const pane = this.createPane('camera');
+
+    const motionSec = document.createElement('div');
+    motionSec.className = 'cgs-rs-section';
+    motionSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Orbit & Optics</span></div>';
+    motionSec.append(
+      this.createToggleRow({
+        id: 'cam-orbit',
+        label: 'Auto-Orbit',
+        tip: 'Play or pause continuous 3D camera orbit',
+        onChange: (checked) => {
+          this.state.camera.autoOrbit = checked;
+          this.emitCamera(false);
+        },
+      }),
+      this.createSliderRow({
+        id: 'cam-speed',
+        label: 'Orbit Speed',
+        tip: 'Angular orbit speed in degrees per second',
+        min: 0,
+        max: 60,
+        step: 1,
+        format: (v) => `${Math.round(v)} deg/s`,
+        onChange: (v) => {
+          this.state.camera.orbitSpeed = v;
+          this.emitCamera(false);
+        },
+      }),
+      this.createToggleRow({
+        id: 'cam-reverse',
+        label: 'Reverse Orbit',
+        tip: 'Reverse auto-orbit rotation direction',
+        onChange: (checked) => {
+          this.state.camera.orbitReverse = checked;
+          this.emitCamera(false);
+        },
+      }),
+      this.createToggleRow({
+        id: 'cam-turntable',
+        label: 'Turntable Sweep',
+        tip: 'Enable smooth elevation rocking during turntable sweep',
+        onChange: (checked) => {
+          this.state.camera.turntableSweep = checked;
+          this.emitCamera(false);
+        },
+      }),
+      this.createSliderRow({
+        id: 'cam-fov',
+        label: 'Field of View',
+        tip: 'Vertical camera field of view (20 to 90 deg)',
+        min: 20,
+        max: 90,
+        step: 1,
+        format: (v) => `${Math.round(v)} deg`,
+        onChange: (v) => {
+          this.state.camera.fov = v;
+          this.emitCamera(false);
+        },
+      }),
+      this.createSegmented<StudioProjection>({
+        id: 'cam-proj',
+        options: [
+          { value: 'persp', label: 'Perspective', tip: 'Perspective 3D camera projection' },
+          { value: 'ortho', label: 'Orthographic', tip: 'Orthographic distortion-free projection' },
+        ],
+        onChange: (val) => {
+          this.state.camera.projection = val;
+          this.emitCamera(false);
+        },
+      }),
+    );
+
+    const bookSec = document.createElement('div');
+    bookSec.className = 'cgs-rs-section';
+    const bookHead = document.createElement('div');
+    bookHead.className = 'cgs-rs-sec-head';
+    bookHead.innerHTML = '<span>Camera Bookmarks</span>';
+
+    const resetCamBtn = document.createElement('button');
+    resetCamBtn.type = 'button';
+    resetCamBtn.className = 'cgs-rs-btn-sm';
+    resetCamBtn.textContent = 'Reset Camera';
+    resetCamBtn.setAttribute('data-rs-cam-reset', '');
+    resetCamBtn.setAttribute('data-tooltip', 'Restore default calibrated camera view');
+    resetCamBtn.addEventListener('click', () => {
+      this.state.camera.bookmark = null;
+      this.syncCameraBookmarksDom();
+      this.emitCamera(true);
+    });
+    bookHead.appendChild(resetCamBtn);
+    bookSec.appendChild(bookHead);
+
+    const bookGrid = document.createElement('div');
+    bookGrid.className = 'cgs-rs-chip-grid';
+    for (const bm of CAMERA_BOOKMARKS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cgs-rs-chip-btn';
+      btn.textContent = bm.label;
+      btn.setAttribute('data-rs-cam-bookmark', bm.id);
+      btn.setAttribute('data-tooltip', bm.tip);
+      btn.setAttribute('aria-pressed', 'false');
+      btn.addEventListener('click', () => {
+        this.state.camera.bookmark = bm.id;
+        this.syncCameraBookmarksDom();
+        this.emitCamera(false);
+      });
+      bookGrid.appendChild(btn);
+    }
+    bookSec.appendChild(bookGrid);
+
+    pane.append(motionSec, bookSec);
+    return pane;
+  }
+
+  private buildPostFxPane(): HTMLElement {
+    const pane = this.createPane('postfx');
+
+    const gradeSec = document.createElement('div');
+    gradeSec.className = 'cgs-rs-section';
+    gradeSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Color & Tone</span></div>';
+    gradeSec.append(
+      this.createSliderRow({
+        id: 'fx-exposure',
+        label: 'Exposure',
+        tip: 'Global HDR tone-mapping exposure',
+        min: 0.3,
+        max: 2.5,
+        step: 0.05,
+        format: (v) => v.toFixed(2),
+        onChange: (v) => {
+          this.state.postfx.exposure = v;
+          this.emitPostFx();
+        },
+      }),
+      this.createSliderRow({
+        id: 'fx-contrast',
+        label: 'Contrast',
+        tip: 'Output tonal contrast',
+        min: 0.5,
+        max: 2.0,
+        step: 0.05,
+        format: (v) => v.toFixed(2),
+        onChange: (v) => {
+          this.state.postfx.contrast = v;
+          this.emitPostFx();
+        },
+      }),
+      this.createSliderRow({
+        id: 'fx-saturation',
+        label: 'Saturation',
+        tip: 'Color chroma saturation',
+        min: 0.0,
+        max: 2.0,
+        step: 0.05,
+        format: (v) => v.toFixed(2),
+        onChange: (v) => {
+          this.state.postfx.saturation = v;
+          this.emitPostFx();
+        },
+      }),
+      this.createSegmented<ToneMappingMode>({
+        id: 'fx-tonemap',
+        options: [
+          { value: 'aces', label: 'ACES Filmic', tip: 'ACES Filmic highlight rolloff' },
+          { value: 'reinhard', label: 'Reinhard', tip: 'Reinhard luminance compression' },
+          { value: 'linear', label: 'Linear', tip: 'Uncompressed linear output' },
+        ],
+        onChange: (val) => {
+          this.state.postfx.toneMapping = val;
+          this.emitPostFx();
+        },
+      }),
+    );
+
+    const opticsSec = document.createElement('div');
+    opticsSec.className = 'cgs-rs-section';
+    opticsSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Bloom & Backdrop</span></div>';
+    opticsSec.append(
+      this.createSliderRow({
+        id: 'fx-bloom-str',
+        label: 'Bloom Strength',
+        tip: 'Bright-core bloom glow intensity',
+        min: 0.0,
+        max: 1.5,
+        step: 0.05,
+        format: (v) => v.toFixed(2),
+        onChange: (v) => {
+          this.state.postfx.bloomStrength = v;
+          this.emitPostFx();
+        },
+      }),
+      this.createSliderRow({
+        id: 'fx-bloom-thr',
+        label: 'Bloom Threshold',
+        tip: 'Luminance threshold for bloom glow',
+        min: 0.2,
+        max: 1.0,
+        step: 0.05,
+        format: (v) => v.toFixed(2),
+        onChange: (v) => {
+          this.state.postfx.bloomThreshold = v;
+          this.emitPostFx();
+        },
+      }),
+      this.createSliderRow({
+        id: 'fx-vignette',
+        label: 'Vignette',
+        tip: 'Subtle peripheral lens vignette darkening',
+        min: 0.0,
+        max: 1.0,
+        step: 0.05,
+        format: (v) => `${Math.round(v * 100)}%`,
+        onChange: (v) => {
+          this.state.postfx.vignette = v;
+          this.emitPostFx();
+        },
+      }),
+      this.createSegmented<BackdropMode>({
+        id: 'fx-backdrop',
+        options: [
+          { value: 'deep-space', label: 'Deep Space', tip: 'Obsidian blue-black deep space backdrop' },
+          { value: 'pure-black', label: 'Pure Black', tip: 'True #000000 backdrop' },
+          { value: 'paper-light', label: 'Paper Light', tip: 'Light publication paper backdrop' },
+        ],
+        onChange: (val) => {
+          this.state.postfx.backdrop = val;
+          this.emitPostFx();
+        },
+      }),
+    );
+
+    pane.append(gradeSec, opticsSec);
+    return pane;
+  }
+
+  private buildSlicePane(): HTMLElement {
+    const pane = this.createPane('slice');
+
+    const clipSec = document.createElement('div');
+    clipSec.className = 'cgs-rs-section';
+    const clipHead = document.createElement('div');
+    clipHead.className = 'cgs-rs-sec-head';
+    clipHead.innerHTML = '<span>3D Slab Clip Planes</span>';
+
+    const resetClipBtn = document.createElement('button');
+    resetClipBtn.type = 'button';
+    resetClipBtn.className = 'cgs-rs-btn-sm';
+    resetClipBtn.textContent = 'Reset Clip';
+    resetClipBtn.setAttribute('data-rs-clip-reset', '');
+    resetClipBtn.setAttribute('data-tooltip', 'Reset X, Y, and Z slab clip planes to full cube');
+    resetClipBtn.addEventListener('click', () => {
+      this.state.clip = { xMin: -1, xMax: 1, yMin: -1, yMax: 1, zMin: -1, zMax: 1 };
+      this.syncClipDom();
+      this.emitClip();
+    });
+    clipHead.appendChild(resetClipBtn);
+    clipSec.appendChild(clipHead);
+
+    const fmtClip = (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}`;
+    clipSec.append(
+      this.createSliderRow({
+        id: 'clip-xmin',
+        label: 'X Min',
+        tip: 'Lower X slab clip plane (-1.0 to +0.96)',
+        min: -1.0,
+        max: 0.96,
+        step: 0.02,
+        format: fmtClip,
+        onChange: (v) => {
+          this.state.clip.xMin = v;
+          if (this.state.clip.xMax < v + 0.04) {
+            this.state.clip.xMax = Math.min(1.0, +(v + 0.04).toFixed(2));
+            this.setSliderDom('clip-xmax', this.state.clip.xMax, fmtClip);
+          }
+          this.emitClip();
+        },
+      }),
+      this.createSliderRow({
+        id: 'clip-xmax',
+        label: 'X Max',
+        tip: 'Upper X slab clip plane (-0.96 to +1.0)',
+        min: -0.96,
+        max: 1.0,
+        step: 0.02,
+        format: fmtClip,
+        onChange: (v) => {
+          this.state.clip.xMax = v;
+          if (this.state.clip.xMin > v - 0.04) {
+            this.state.clip.xMin = Math.max(-1.0, +(v - 0.04).toFixed(2));
+            this.setSliderDom('clip-xmin', this.state.clip.xMin, fmtClip);
+          }
+          this.emitClip();
+        },
+      }),
+      this.createSliderRow({
+        id: 'clip-ymin',
+        label: 'Y Min',
+        tip: 'Lower Y slab clip plane (-1.0 to +0.96)',
+        min: -1.0,
+        max: 0.96,
+        step: 0.02,
+        format: fmtClip,
+        onChange: (v) => {
+          this.state.clip.yMin = v;
+          if (this.state.clip.yMax < v + 0.04) {
+            this.state.clip.yMax = Math.min(1.0, +(v + 0.04).toFixed(2));
+            this.setSliderDom('clip-ymax', this.state.clip.yMax, fmtClip);
+          }
+          this.emitClip();
+        },
+      }),
+      this.createSliderRow({
+        id: 'clip-ymax',
+        label: 'Y Max',
+        tip: 'Upper Y slab clip plane (-0.96 to +1.0)',
+        min: -0.96,
+        max: 1.0,
+        step: 0.02,
+        format: fmtClip,
+        onChange: (v) => {
+          this.state.clip.yMax = v;
+          if (this.state.clip.yMin > v - 0.04) {
+            this.state.clip.yMin = Math.max(-1.0, +(v - 0.04).toFixed(2));
+            this.setSliderDom('clip-ymin', this.state.clip.yMin, fmtClip);
+          }
+          this.emitClip();
+        },
+      }),
+      this.createSliderRow({
+        id: 'clip-zmin',
+        label: 'Z Min',
+        tip: 'Lower Z slab clip plane (-1.0 to +0.96)',
+        min: -1.0,
+        max: 0.96,
+        step: 0.02,
+        format: fmtClip,
+        onChange: (v) => {
+          this.state.clip.zMin = v;
+          if (this.state.clip.zMax < v + 0.04) {
+            this.state.clip.zMax = Math.min(1.0, +(v + 0.04).toFixed(2));
+            this.setSliderDom('clip-zmax', this.state.clip.zMax, fmtClip);
+          }
+          this.emitClip();
+        },
+      }),
+      this.createSliderRow({
+        id: 'clip-zmax',
+        label: 'Z Max',
+        tip: 'Upper Z slab clip plane (-0.96 to +1.0)',
+        min: -0.96,
+        max: 1.0,
+        step: 0.02,
+        format: fmtClip,
+        onChange: (v) => {
+          this.state.clip.zMax = v;
+          if (this.state.clip.zMin > v - 0.04) {
+            this.state.clip.zMin = Math.max(-1.0, +(v - 0.04).toFixed(2));
+            this.setSliderDom('clip-zmin', this.state.clip.zMin, fmtClip);
+          }
+          this.emitClip();
+        },
+      }),
+    );
+
+    const ovSec = document.createElement('div');
+    ovSec.className = 'cgs-rs-section';
+    ovSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Spatial Overlays</span></div>';
+    ovSec.append(
+      this.createToggleRow({
+        id: 'ov-virial',
+        label: 'Virial R200c Sphere',
+        tip: 'Toggle R200c virial radius wire sphere overlay',
+        onChange: (checked) => {
+          this.state.overlays.showVirialSphere = checked;
+          this.emitRenderStudio();
+        },
+      }),
+      this.createToggleRow({
+        id: 'ov-triad',
+        label: 'Coordinate Triad',
+        tip: 'Toggle 3D X, Y, Z coordinate orientation axes',
+        onChange: (checked) => {
+          this.state.overlays.showTriad = checked;
+          this.emitRenderStudio();
+        },
+      }),
+      this.createToggleRow({
+        id: 'ov-scale',
+        label: 'Scale Bar (kpc)',
+        tip: 'Toggle physical length scale bar in kpc',
+        onChange: (checked) => {
+          this.state.overlays.showScaleBar = checked;
+          this.emitRenderStudio();
+        },
+      }),
+      this.createToggleRow({
+        id: 'ov-sightlines',
+        label: 'Sightline Beams',
+        tip: 'Toggle background quasar sightline rays',
+        onChange: (checked) => {
+          this.state.overlays.showSightlines = checked;
+          this.emitRenderStudio();
+        },
+      }),
+      this.createToggleRow({
+        id: 'ov-rings',
+        label: 'Impact Rings',
+        tip: 'Toggle concentric impact-parameter rings (0.25 to 1.0 R200c)',
+        onChange: (checked) => {
+          this.state.overlays.showImpactRings = checked;
+          this.emitRenderStudio();
+        },
+      }),
+      this.createToggleRow({
+        id: 'ov-velvec',
+        label: 'Velocity Vectors',
+        tip: 'Toggle 3D gas inflow and outflow velocity vector arrows',
+        onChange: (checked) => {
+          this.state.overlays.showVelocityVectors = checked;
+          this.emitRenderStudio();
+        },
+      }),
+    );
+
+    pane.append(clipSec, ovSec);
+    return pane;
+  }
+
+  private buildPresetsPane(): HTMLElement {
+    const pane = this.createPane('presets');
+
+    const proSec = document.createElement('div');
+    proSec.className = 'cgs-rs-section';
+    proSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Pro Looks</span></div>';
+    for (const preset of PRO_LOOK_PRESETS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cgs-rs-preset-card';
+      btn.setAttribute('data-rs-pro-preset', preset.id);
+      btn.setAttribute('data-tooltip', `Apply ${preset.label} preset`);
+      btn.setAttribute('aria-pressed', 'false');
+      btn.innerHTML = `<span>${preset.label}</span><span class="cgs-rs-preset-tag">${preset.tag}</span>`;
+      btn.addEventListener('click', () => this.applyProPreset(preset.id));
+      proSec.appendChild(btn);
+    }
+
+    const starSec = document.createElement('div');
+    starSec.className = 'cgs-rs-section';
+    starSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Starred Bookmarks</span></div>';
+
+    const form = document.createElement('div');
+    form.className = 'cgs-rs-star-form';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'cgs-rs-input';
+    input.placeholder = 'Name current look';
+    input.maxLength = 48;
+    input.setAttribute('aria-label', 'Custom preset name');
+    input.setAttribute('data-rs-star-input', '');
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        this.starCurrentPreset();
+      }
+    });
+    this.starNameInput = input;
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'cgs-rs-chip-btn';
+    saveBtn.setAttribute('data-rs-star-save', '');
+    saveBtn.setAttribute('data-tooltip', 'Star and save current 3D render and camera state');
+    saveBtn.innerHTML =
+      '<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M8 2.2 9.7 5.7 13.6 6.2 10.8 8.9 11.5 12.8 8 10.9 4.5 12.8 5.2 8.9 2.4 6.2 6.3 5.7 8 2.2Z"/></svg><span>Star</span>';
+    saveBtn.addEventListener('click', () => this.starCurrentPreset());
+    form.append(input, saveBtn);
+
+    const list = document.createElement('div');
+    list.className = 'cgs-rs-star-list';
+    list.setAttribute('data-rs-star-list', '');
+    this.starListEl = list;
+
+    starSec.append(form, list);
+    pane.append(proSec, starSec);
+    return pane;
+  }
+
+  private renderStarredList(): void {
+    this.starListEl.textContent = '';
+    if (this.starredPresets.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'cgs-rs-star-empty';
+      empty.textContent = 'No starred looks saved yet.';
+      this.starListEl.appendChild(empty);
+      return;
+    }
+    for (const rec of this.starredPresets) {
+      const row = document.createElement('div');
+      row.className = 'cgs-rs-star-item';
+      row.setAttribute('data-rs-star-id', rec.id);
+
+      const restoreBtn = document.createElement('button');
+      restoreBtn.type = 'button';
+      restoreBtn.className = 'cgs-rs-chip-btn cgs-rs-star-restore';
+      restoreBtn.setAttribute('data-rs-star-restore', rec.id);
+      restoreBtn.setAttribute('data-tooltip', `Restore starred look ${rec.name}`);
+      restoreBtn.innerHTML =
+        '<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M8 2.2 9.7 5.7 13.6 6.2 10.8 8.9 11.5 12.8 8 10.9 4.5 12.8 5.2 8.9 2.4 6.2 6.3 5.7 8 2.2Z"/></svg>';
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = rec.name;
+      restoreBtn.appendChild(nameSpan);
+      restoreBtn.addEventListener('click', () => this.restoreStarredPreset(rec.id));
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'cgs-rs-icon-btn';
+      delBtn.setAttribute('data-rs-star-delete', rec.id);
+      delBtn.setAttribute('aria-label', `Delete starred look ${rec.name}`);
+      delBtn.setAttribute('data-tooltip', `Delete ${rec.name}`);
+      delBtn.innerHTML =
+        '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>';
+      delBtn.addEventListener('click', () => this.deleteStarredPreset(rec.id));
+
+      row.append(restoreBtn, delBtn);
+      this.starListEl.appendChild(row);
+    }
+  }
+
+  private setSliderDom(id: string, value: number, format: (v: number) => string): void {
+    const input = this.panelEl.querySelector<HTMLInputElement>(`[data-rs-control="${id}"]`);
+    const out = this.panelEl.querySelector<HTMLElement>(`[data-rs-output="${id}"]`);
+    if (input) input.value = String(value);
+    if (out) out.textContent = format(value);
+  }
+
+  private setToggleDom(id: string, checked: boolean): void {
+    const btn = this.panelEl.querySelector<HTMLButtonElement>(`[data-rs-toggle-ctrl="${id}"]`);
+    if (btn) btn.setAttribute('aria-checked', String(checked));
+  }
+
+  private markSegmented(id: string, value: string): void {
+    const grp = this.panelEl.querySelector(`[data-rs-seg="${id}"]`);
+    if (!grp) return;
+    grp.querySelectorAll<HTMLButtonElement>('[data-rs-seg-val]').forEach((btn) => {
+      const act = btn.getAttribute('data-rs-seg-val') === value;
+      btn.classList.toggle('active', act);
+      btn.setAttribute('aria-pressed', String(act));
+    });
+  }
+
+  private syncColormapDom(): void {
+    this.panelEl.querySelectorAll<HTMLButtonElement>('[data-rs-cmap]').forEach((btn) => {
+      const act = btn.getAttribute('data-rs-cmap') === this.state.volume.colormap;
+      btn.classList.toggle('active', act);
+      btn.setAttribute('aria-pressed', String(act));
+    });
+  }
+
+  private syncCameraBookmarksDom(): void {
+    this.panelEl.querySelectorAll<HTMLButtonElement>('[data-rs-cam-bookmark]').forEach((btn) => {
+      const act = btn.getAttribute('data-rs-cam-bookmark') === this.state.camera.bookmark;
+      btn.classList.toggle('active', act);
+      btn.setAttribute('aria-pressed', String(act));
+    });
+  }
+
+  private syncClipDom(): void {
+    const fmt = (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}`;
+    this.setSliderDom('clip-xmin', this.state.clip.xMin, fmt);
+    this.setSliderDom('clip-xmax', this.state.clip.xMax, fmt);
+    this.setSliderDom('clip-ymin', this.state.clip.yMin, fmt);
+    this.setSliderDom('clip-ymax', this.state.clip.yMax, fmt);
+    this.setSliderDom('clip-zmin', this.state.clip.zMin, fmt);
+    this.setSliderDom('clip-zmax', this.state.clip.zMax, fmt);
+  }
+
+  private syncProPresetsDom(): void {
+    this.panelEl.querySelectorAll<HTMLButtonElement>('[data-rs-pro-preset]').forEach((btn) => {
+      const act = btn.getAttribute('data-rs-pro-preset') === this.activePresetId;
+      btn.classList.toggle('active', act);
+      btn.setAttribute('aria-pressed', String(act));
+    });
+  }
+
+  private syncControlsFromState(): void {
+    const { volume, stars, camera, postfx, overlays } = this.state;
+
+    // Volume
+    this.setSliderDom('vol-opacity', volume.opacity, (v) => v.toFixed(2));
+    this.setSliderDom('vol-gamma', volume.gamma, (v) => v.toFixed(2));
+    this.setSliderDom('vol-floor', volume.densityFloor, (v) => v.toFixed(1));
+    this.setSliderDom('vol-ceil', volume.densityCeiling, (v) => v.toFixed(1));
+    this.syncColormapDom();
+    this.markSegmented('vol-scale', volume.scaleMode);
+    this.markSegmented('vol-quality', volume.quality);
+    this.setToggleDom('vol-iso-on', volume.isoEnabled);
+    this.setSliderDom('vol-iso-thresh', volume.isoThreshold, (v) => v.toFixed(2));
+
+    // Stars & Dust
+    this.setToggleDom('stars-visible', stars.starsVisible);
+    this.setSliderDom('stars-size', stars.pointSize, (v) => `${v.toFixed(1)}x`);
+    this.setSliderDom('stars-crisp', stars.crispness, (v) => v.toFixed(2));
+    this.setSliderDom('stars-bright', stars.brightness, (v) => `${v.toFixed(2)}x`);
+    this.setSliderDom('stars-blend', stars.gasStarsBlend, (v) => `${Math.round(v * 100)}%`);
+    this.setToggleDom('dust-visible', stars.dustVisible);
+    this.setSliderDom('dust-strength', stars.dustStrength, (v) => `${v.toFixed(2)}x`);
+
+    // Camera
+    this.setToggleDom('cam-orbit', camera.autoOrbit);
+    this.setSliderDom('cam-speed', camera.orbitSpeed, (v) => `${Math.round(v)} deg/s`);
+    this.setToggleDom('cam-reverse', camera.orbitReverse);
+    this.setToggleDom('cam-turntable', camera.turntableSweep);
+    this.setSliderDom('cam-fov', camera.fov, (v) => `${Math.round(v)} deg`);
+    this.markSegmented('cam-proj', camera.projection);
+    this.syncCameraBookmarksDom();
+
+    // Post-FX
+    this.setSliderDom('fx-exposure', postfx.exposure, (v) => v.toFixed(2));
+    this.setSliderDom('fx-contrast', postfx.contrast, (v) => v.toFixed(2));
+    this.setSliderDom('fx-saturation', postfx.saturation, (v) => v.toFixed(2));
+    this.markSegmented('fx-tonemap', postfx.toneMapping);
+    this.setSliderDom('fx-bloom-str', postfx.bloomStrength, (v) => v.toFixed(2));
+    this.setSliderDom('fx-bloom-thr', postfx.bloomThreshold, (v) => v.toFixed(2));
+    this.setSliderDom('fx-vignette', postfx.vignette, (v) => `${Math.round(v * 100)}%`);
+    this.markSegmented('fx-backdrop', postfx.backdrop);
+
+    // Slice & Overlays
+    this.syncClipDom();
+    this.setToggleDom('ov-virial', overlays.showVirialSphere);
+    this.setToggleDom('ov-triad', overlays.showTriad);
+    this.setToggleDom('ov-scale', overlays.showScaleBar);
+    this.setToggleDom('ov-sightlines', overlays.showSightlines);
+    this.setToggleDom('ov-rings', overlays.showImpactRings);
+    this.setToggleDom('ov-velvec', overlays.showVelocityVectors);
+
+    // Pro Presets
+    this.syncProPresetsDom();
+  }
+}

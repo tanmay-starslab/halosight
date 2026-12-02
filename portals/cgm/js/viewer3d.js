@@ -865,6 +865,15 @@ vec3 starAt(vec3 p, int l) {`)
       "float sm = max(star.r, max(star.g, star.b)), sm0raw = max(star0.r, max(star0.g, star0.b)), sm0 = uStarFloor > 0.0 ? sm0raw * smoothstep(uStarFloor, 3.0 * uStarFloor, sm0raw) : sm0raw, occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, max(sm, sm0)), s0Tot = sumS0.r + sumS0.g + sumS0.b, rawDustT = (starOn && uDust > 0.0 && s0Tot > 1e-30) ? clamp((sumS.r + sumS.g + sumS.b) / s0Tot, 0.0, 1.0) : 1.0, dustT = mix(1.0, rawDustT, smoothstep(0.03, 0.14, sm0));")
     .replace("vec3 g = mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ));",
       "vec3 g = mix(uBg, gas, gm * (starOn ? uGasW * dustT : 1.0) * (1.0 - occ));");
+  U.uClipMin = {value: new T.Vector3(-1, -1, -1)};
+  U.uClipMax = {value: new T.Vector3(1, 1, 1)};
+  RM.material.fragmentShader = RM.material.fragmentShader
+    .replace("uniform vec2 uDepthBounds;", "uniform vec2 uDepthBounds; uniform vec3 uClipMin, uClipMax;")
+    .replace("vec2 tb = slab(o, d, uHalf.x); float t0 = max(tb.x, 0.0), t1 = tb.y;",
+      `vec2 tb = slab(o, d, uHalf.x);
+  vec3 cInv = 1.0 / d, cA = (uClipMin * uHalf.x - o) * cInv, cB = (uClipMax * uHalf.x - o) * cInv;
+  vec3 cLo = min(cA, cB), cHi = max(cA, cB);
+  float t0 = max(max(tb.x, max(max(cLo.x, cLo.y), cLo.z)), 0.0), t1 = min(tb.y, min(min(cHi.x, cHi.y), cHi.z));`);
   const half = lv => manifest?.levels?.[lv]?.half_kpc ?? {L0: 400, L1: 100, L2: 25, L3: 6.25, L4: 1.5, S0: 400, S1: 100, S2: 25, S3: 6.25, S4: 1.5}[lv];
   U.uHalf.value.set(half("L0"), half("L1"), half("L2")); U.uMask0.value = manifest?.levels?.L0?.r_mask_kpc ?? 400;
   U.uBg.value.set(5 / 255, 7 / 255, 11 / 255);
@@ -895,6 +904,66 @@ vec3 starAt(vec3 p, int l) {`)
   const arrow = new T.ArrowHelper(Lv, new T.Vector3(), 150, GUIDE, 22, 11);
   arrow.children.forEach(c => { c.material.transparent = true; c.material.opacity = 0.6; c.material.depthTest = false; });
   guides.add(ring, arrow); [ring, ...arrow.children].forEach(o => (o.renderOrder = 2));
+
+  /* ---- Render Studio 3D spatial overlays (virial wire sphere, coordinate triad, impact rings, velocity vectors) ---- */
+  const studioOverlays = new T.Group(); scene.add(studioOverlays);
+  const virialWireSphere = new T.LineSegments(
+    new T.WireframeGeometry(new T.SphereGeometry(frame.R200c, 24, 14)),
+    new T.LineBasicMaterial({color: 0xd9a441, transparent: true, opacity: 0.28, depthTest: false}),
+  );
+  virialWireSphere.visible = false; virialWireSphere.renderOrder = 2;
+  studioOverlays.add(virialWireSphere);
+
+  const triadGroup = new T.Group();
+  const triadLen = Math.max(24, frame.R200c * 0.28);
+  const triadX = new T.ArrowHelper(Xv, new T.Vector3(), triadLen, 0xf87171, triadLen * 0.18, triadLen * 0.09);
+  const triadY = new T.ArrowHelper(Yv, new T.Vector3(), triadLen, 0x4ade80, triadLen * 0.18, triadLen * 0.09);
+  const triadZ = new T.ArrowHelper(Lv, new T.Vector3(), triadLen, 0x60a5fa, triadLen * 0.18, triadLen * 0.09);
+  [triadX, triadY, triadZ].forEach(a => { a.children.forEach(c => { c.material.transparent = true; c.material.opacity = 0.78; c.material.depthTest = false; c.renderOrder = 2; }); triadGroup.add(a); });
+  triadGroup.visible = true;
+  studioOverlays.add(triadGroup);
+
+  const impactRingsGroup = new T.Group();
+  for (const frac of [0.25, 0.5, 0.75, 1.0]) {
+    const rKpc = frame.R200c * frac, pts = [];
+    for (let i = 0; i <= 96; i++) {
+      const th = (i / 96) * 2 * Math.PI;
+      pts.push(new T.Vector3().addScaledVector(Xv, rKpc * Math.cos(th)).addScaledVector(Yv, rKpc * Math.sin(th)));
+    }
+    const rLine = new T.Line(
+      new T.BufferGeometry().setFromPoints(pts),
+      new T.LineBasicMaterial({color: 0x7dd3fc, transparent: true, opacity: frac === 1.0 ? 0.5 : 0.3, depthTest: false}),
+    );
+    rLine.renderOrder = 2;
+    impactRingsGroup.add(rLine);
+  }
+  impactRingsGroup.visible = false;
+  studioOverlays.add(impactRingsGroup);
+
+  const velocityVectorsGroup = new T.Group();
+  const vLen = Math.max(18, frame.R200c * 0.18);
+  for (let i = 0; i < 8; i++) {
+    const th = (i / 8) * 2 * Math.PI, r = frame.R200c * 0.36;
+    const orig = new T.Vector3().addScaledVector(Xv, r * Math.cos(th)).addScaledVector(Yv, r * Math.sin(th));
+    const tang = new T.Vector3().addScaledVector(Xv, -Math.sin(th)).addScaledVector(Yv, Math.cos(th)).normalize();
+    const va = new T.ArrowHelper(tang, orig, vLen, 0x38bdf8, vLen * 0.28, vLen * 0.14);
+    va.children.forEach(c => { c.material.transparent = true; c.material.opacity = 0.75; c.material.depthTest = false; c.renderOrder = 2; });
+    velocityVectorsGroup.add(va);
+  }
+  for (const sign of [-1, 1]) {
+    const orig = new T.Vector3().addScaledVector(Lv, sign * frame.R200c * 0.12);
+    const dir = Lv.clone().multiplyScalar(sign);
+    const va = new T.ArrowHelper(dir, orig, vLen * 1.45, 0xfb7185, vLen * 0.34, vLen * 0.16);
+    va.children.forEach(c => { c.material.transparent = true; c.material.opacity = 0.8; c.material.depthTest = false; c.renderOrder = 2; });
+    velocityVectorsGroup.add(va);
+  }
+  velocityVectorsGroup.visible = false;
+  studioOverlays.add(velocityVectorsGroup);
+
+  const vignetteOv = document.createElement("div");
+  vignetteOv.className = "v3d-vignette-ov";
+  vignetteOv.style.cssText = "position:absolute;inset:0;pointer-events:none;z-index:2;opacity:0;transition:opacity 120ms ease;";
+  el.appendChild(vignetteOv);
 
   /* ---- sightlines: one LineSegments with per-vertex alpha ---- */
   const lineMat = new T.LineBasicMaterial({vertexColors: true, transparent: true, depthTest: false, depthWrite: false});
@@ -2880,7 +2949,229 @@ vec3 starAt(vec3 p, int l) {`)
     });
   }
 
+  /* ---- Render Studio Pro Controls Engine Bridge ---- */
+  const EXTRA_STUDIO_LUTS = {
+    plasma: [[13, 8, 135], [126, 3, 168], [204, 71, 120], [248, 149, 64], [240, 249, 33]],
+    turbo: [[48, 18, 59], [40, 187, 236], [162, 252, 60], [251, 128, 34], [122, 4, 3]],
+    "ice-fire": [[6, 24, 56], [29, 120, 200], [229, 238, 245], [235, 122, 40], [110, 16, 8]],
+  };
+  let studioQualitySpv = null;
+  let studioPostFx = {
+    exposure: 1.0, contrast: 1.0, saturation: 1.0, toneMapping: "aces",
+    bloomStrength: 0.2, bloomThreshold: 0.72, vignette: 0.15, backdrop: "deep-space",
+  };
+  let turntableSweepOn = false;
+  let turntablePhase = 0;
+
+  function buildStudioLutBytes(cmapId, gammaVal, scaleMode, isoEnabled, isoThreshold) {
+    const out = new Uint8Array(256 * 4);
+    const stops = EXTRA_STUDIO_LUTS[cmapId];
+    const base = stops ? null : lut(cmapId === "ice-fire" ? "tng_ice" : cmapId, 256);
+    const g = Math.max(0.25, Math.min(3.5, Number(gammaVal) || 1.0));
+    const isLin = scaleMode === "linear";
+    const isoOn = Boolean(isoEnabled);
+    const isoT = Math.max(0.02, Math.min(0.98, Number(isoThreshold) || 0.45));
+    for (let i = 0; i < 256; i++) {
+      let t = i / 255;
+      if (isLin) t = Math.pow(t, 0.72);
+      t = Math.max(0, Math.min(1, Math.pow(t, 1 / g)));
+      let r = 0, gr = 0, b = 0;
+      if (stops) {
+        const pos = t * (stops.length - 1);
+        const idx = Math.min(stops.length - 2, Math.floor(pos));
+        const frac = pos - idx;
+        r = stops[idx][0] + (stops[idx + 1][0] - stops[idx][0]) * frac;
+        gr = stops[idx][1] + (stops[idx + 1][1] - stops[idx][1]) * frac;
+        b = stops[idx][2] + (stops[idx + 1][2] - stops[idx][2]) * frac;
+      } else {
+        const src = Math.min(255, Math.round(t * 255)) * 4;
+        r = base[src]; gr = base[src + 1]; b = base[src + 2];
+      }
+      if (isoOn) {
+        const dist = (i / 255) - isoT;
+        const band = Math.exp(-(dist * dist) / (2 * 0.032 * 0.032));
+        const scale = 0.22 + 0.78 * band;
+        r = Math.min(255, r * scale + band * 75);
+        gr = Math.min(255, gr * scale + band * 75);
+        b = Math.min(255, b * scale + band * 75);
+      }
+      out[i * 4] = Math.round(Math.max(0, Math.min(255, r)));
+      out[i * 4 + 1] = Math.round(Math.max(0, Math.min(255, gr)));
+      out[i * 4 + 2] = Math.round(Math.max(0, Math.min(255, b)));
+      out[i * 4 + 3] = 255;
+    }
+    return out;
+  }
+
+  function setClipPlanes(clip = {}) {
+    const xMin = Number.isFinite(+clip.xMin) ? Math.max(-1, Math.min(0.96, +clip.xMin)) : -1;
+    const xMax = Number.isFinite(+clip.xMax) ? Math.max(xMin + 0.04, Math.min(1, +clip.xMax)) : 1;
+    const yMin = Number.isFinite(+clip.yMin) ? Math.max(-1, Math.min(0.96, +clip.yMin)) : -1;
+    const yMax = Number.isFinite(+clip.yMax) ? Math.max(yMin + 0.04, Math.min(1, +clip.yMax)) : 1;
+    const zMin = Number.isFinite(+clip.zMin) ? Math.max(-1, Math.min(0.96, +clip.zMin)) : -1;
+    const zMax = Number.isFinite(+clip.zMax) ? Math.max(zMin + 0.04, Math.min(1, +clip.zMax)) : 1;
+    if (U.uClipMin) U.uClipMin.value.set(xMin, yMin, zMin);
+    if (U.uClipMax) U.uClipMax.value.set(xMax, yMax, zMax);
+    setDepthBounds((zMin + 1) * 0.5, (zMax + 1) * 0.5);
+    render();
+  }
+
+  function setPostFx(fx = {}) {
+    studioPostFx = {...studioPostFx, ...fx};
+    const exposure = Number.isFinite(+studioPostFx.exposure) ? Math.max(0.3, Math.min(2.5, +studioPostFx.exposure)) : 1.0;
+    const contrast = Number.isFinite(+studioPostFx.contrast) ? Math.max(0.5, Math.min(2.0, +studioPostFx.contrast)) : 1.0;
+    const saturation = Number.isFinite(+studioPostFx.saturation) ? Math.max(0.0, Math.min(2.0, +studioPostFx.saturation)) : 1.0;
+    const bloomStr = Number.isFinite(+studioPostFx.bloomStrength) ? Math.max(0.0, Math.min(1.5, +studioPostFx.bloomStrength)) : 0.2;
+    const bloomThr = Number.isFinite(+studioPostFx.bloomThreshold) ? Math.max(0.2, Math.min(1.0, +studioPostFx.bloomThreshold)) : 0.72;
+    const vignette = Number.isFinite(+studioPostFx.vignette) ? Math.max(0.0, Math.min(1.0, +studioPostFx.vignette)) : 0.15;
+
+    if (studioPostFx.toneMapping === "reinhard" && T.ReinhardToneMapping !== undefined) {
+      renderer.toneMapping = T.ReinhardToneMapping;
+    } else if (studioPostFx.toneMapping === "linear" && T.LinearToneMapping !== undefined) {
+      renderer.toneMapping = T.LinearToneMapping;
+    } else if (T.ACESFilmicToneMapping !== undefined) {
+      renderer.toneMapping = T.ACESFilmicToneMapping;
+    }
+    renderer.toneMappingExposure = exposure;
+
+    if (studioPostFx.backdrop === "pure-black") {
+      U.uBg.value.set(0, 0, 0);
+      renderer.setClearColor(0x000000, 1);
+      el.style.background = "#000000";
+    } else if (studioPostFx.backdrop === "paper-light") {
+      U.uBg.value.set(244 / 255, 243 / 255, 238 / 255);
+      renderer.setClearColor(0xf4f3ee, 1);
+      el.style.background = "#f4f3ee";
+    } else {
+      U.uBg.value.set(5 / 255, 7 / 255, 11 / 255);
+      renderer.setClearColor(0x05070b, 1);
+      el.style.background = "#05070b";
+    }
+
+    const bloomBoost = bloomStr > 0.01 ? 1 + bloomStr * Math.max(0.05, 1.15 - bloomThr) * 0.22 : 1;
+    const effBright = +(exposure * bloomBoost).toFixed(3);
+    const filters = [`brightness(${effBright})`, `contrast(${contrast.toFixed(3)})`, `saturate(${saturation.toFixed(3)})`];
+    if (bloomStr > 0.02) {
+      const blurPx = (2 + bloomStr * 7).toFixed(1);
+      const glowAlpha = Math.min(0.65, bloomStr * 0.35).toFixed(2);
+      filters.push(`drop-shadow(0 0 ${blurPx}px rgba(255, 224, 165, ${glowAlpha}))`);
+    }
+    canvas.style.filter = filters.join(" ");
+
+    if (vignette > 0.005) {
+      const edgeAlpha = Math.min(0.88, vignette * 0.78).toFixed(3);
+      vignetteOv.style.background = `radial-gradient(circle at 50% 50%, rgba(0,0,0,0) 44%, rgba(0,0,0,${edgeAlpha}) 100%)`;
+      vignetteOv.style.opacity = "1";
+    } else {
+      vignetteOv.style.opacity = "0";
+    }
+    if (U.uStarSat) U.uStarSat.value = saturation;
+    render();
+  }
+
+  function setStudioOverlays(ov = {}) {
+    if (ov.showVirialSphere !== undefined) {
+      virialWireSphere.visible = !!ov.showVirialSphere;
+      setGuides({ring: !!ov.showVirialSphere});
+    }
+    if (ov.showTriad !== undefined) triadGroup.visible = !!ov.showTriad;
+    if (ov.showScaleBar !== undefined) setGuides({scale: !!ov.showScaleBar});
+    if (ov.showSightlines !== undefined) setLines(ov.showSightlines ? "all" : "none");
+    if (ov.showImpactRings !== undefined) impactRingsGroup.visible = !!ov.showImpactRings;
+    if (ov.showVelocityVectors !== undefined) velocityVectorsGroup.visible = !!ov.showVelocityVectors;
+    render();
+  }
+
+  function setCameraControls(cam = {}) {
+    if (Number.isFinite(+cam.orbitSpeed)) {
+      const spd = Math.max(0, Math.min(60, +cam.orbitSpeed));
+      orbitDeg = cam.orbitReverse ? -spd : spd;
+    } else if (typeof cam.orbitReverse === "boolean") {
+      orbitDeg = Math.abs(orbitDeg) * (cam.orbitReverse ? -1 : 1);
+    }
+    if (typeof cam.turntableSweep === "boolean") {
+      turntableSweepOn = cam.turntableSweep;
+    }
+    if (typeof cam.autoOrbit === "boolean") {
+      setOrbit(cam.autoOrbit || turntableSweepOn);
+    } else if (turntableSweepOn && !fullOrbit) {
+      setOrbit(true);
+    }
+    if (typeof cam.projection === "string") {
+      setProjectionMode(cam.projection === "ortho" ? "ortho" : "persp");
+    }
+    if (Number.isFinite(+cam.fov)) {
+      setFov(+cam.fov);
+    }
+    render();
+  }
+
+  function applyRenderStudio(state = {}) {
+    if (!state || typeof state !== "object") return;
+    if (state.volume && typeof state.volume === "object") {
+      const v = state.volume;
+      const tfPatch = {};
+      if (Number.isFinite(+v.opacity)) tfPatch.opacity = Math.max(0.05, Math.min(1, +v.opacity));
+      if (Number.isFinite(+v.densityFloor)) tfPatch.lo = +v.densityFloor;
+      if (Number.isFinite(+v.densityCeiling)) tfPatch.hi = +v.densityCeiling;
+      if (typeof v.colormap === "string" && CMAPS.includes(v.colormap)) tfPatch.cmap = v.colormap;
+      if (Object.keys(tfPatch).length > 0) setTransfer(tfPatch);
+      if (v.quality === "draft") studioQualitySpv = 0.65;
+      else if (v.quality === "ultra") studioQualitySpv = 2.2;
+      else if (v.quality === "balanced") studioQualitySpv = 1.2;
+      if (studioQualitySpv !== null && U.uSpv) U.uSpv.value = studioQualitySpv;
+      if (U.uGamma && Number.isFinite(+v.gamma)) U.uGamma.value = Math.max(0.3, Math.min(3.0, +v.gamma));
+      const lutBytes = buildStudioLutBytes(
+        typeof v.colormap === "string" ? v.colormap : "inferno",
+        v.gamma ?? 1.0,
+        v.scaleMode ?? "log",
+        v.isoEnabled ?? false,
+        v.isoThreshold ?? 0.45,
+      );
+      RM.lutTex.image.data.set(lutBytes);
+      RM.lutTex.needsUpdate = true;
+      lastCmap = "__studio_custom__";
+      if (U.uShade) U.uShade.value = v.isoEnabled ? 0.55 : 0.0;
+    }
+    if (state.stars && typeof state.stars === "object") {
+      const s = state.stars;
+      const blend = Number.isFinite(+s.gasStarsBlend) ? Math.max(0, Math.min(1, +s.gasStarsBlend)) : 0.5;
+      const gasMix = Math.min(1, Math.max(0, (1 - blend) * 1.7));
+      const starMix = Math.min(1, Math.max(0, blend * 1.8));
+      const bright = Number.isFinite(+s.brightness) ? Math.max(0.2, Math.min(3.0, +s.brightness)) : 1.0;
+      const crisp = Number.isFinite(+s.crispness) ? Math.max(0.2, Math.min(2.5, +s.crispness)) : 1.0;
+      const mu0 = Math.max(14, Math.min(28, STAR_DEFAULT.mu0 + 2.5 * Math.log10(bright)));
+      const Q = Math.max(0.5, Math.min(40, 8 * crisp));
+      setStars({
+        on: s.starsVisible,
+        dust: s.dustVisible,
+        gasMix,
+        mix: starMix,
+        mu0,
+        Q,
+      });
+      if (U.uDust && Number.isFinite(+s.dustStrength)) {
+        U.uDust.value = s.dustVisible === false ? 0.0 : Math.max(0, Math.min(2.0, +s.dustStrength));
+      }
+      if (U.uLodC && Number.isFinite(+s.pointSize)) {
+        const pt = Math.max(0.5, Math.min(3.0, +s.pointSize));
+        U.uLodC.value.y = Math.max(0.25, LOD_C.stars / pt);
+      }
+    }
+    if (state.overlays && typeof state.overlays === "object") {
+      setStudioOverlays(state.overlays);
+    }
+    if (state.postfx && typeof state.postfx === "object") {
+      setPostFx(state.postfx);
+    }
+    if (state.clip && typeof state.clip === "object") {
+      setClipPlanes(state.clip);
+    }
+    render();
+  }
+
   Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getDeepLink: writeCamUrl, copyCamLink,
+    applyRenderStudio, setCameraControls, setPostFx, setClipPlanes, setStudioOverlays, setOrbit,
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
     availableCompareFields, captureCompareFrames,
     sampleRayVelocityProfile, setSelectedRaySuppressed,
@@ -2999,6 +3290,14 @@ vec3 starAt(vec3 p, int l) {`)
       const rate = th ? THUMB.degPerSec : orbitDeg, ang = rate * Math.min(dt, 250) / 1000 * Math.PI / 180;
       const ax = th ? Lv : orbitAxisVec();
       const off = camera.position.clone().sub(controls.target).applyAxisAngle(ax, ang);
+      if (turntableSweepOn && !th) {
+        turntablePhase += Math.min(dt, 250) / 1000;
+        const elevAxis = new T.Vector3().crossVectors(off, ax).normalize();
+        if (elevAxis.lengthSq() > 1e-6) {
+          const elevDelta = Math.cos(turntablePhase * 0.9) * 0.0045;
+          off.applyAxisAngle(elevAxis, elevDelta);
+        }
+      }
       if (ax !== Lv) camera.up.applyAxisAngle(ax, ang).normalize();   // a tumble turns the whole view rigidly
       camera.position.copy(controls.target).add(off); camera.lookAt(controls.target);
       const t0 = performance.now(); accK = 0; draw(th); stats.thumbFrameMs = performance.now() - t0; }

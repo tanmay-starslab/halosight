@@ -6999,6 +6999,7 @@ function normalizeCameraPreset(raw) {
   if (p === "edge-on" || p === "edge" || p === "edgeon") return "edge-on";
   if (p === "iso" || p === "isometric") return "iso";
   if (p === "zoom-core" || p === "core" || p === "zoomcore") return "zoom-core";
+  if (p === "virial-r200c" || p === "virial" || p === "r200c") return "virial-r200c";
   if (p === "wide-halo" || p === "wide" || p === "widehalo" || p === "halo") return "wide-halo";
   if (p === "reset" || p === "home" || p === "default") return "reset";
   return null;
@@ -7138,6 +7139,20 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
     targetPos = targetCtr.clone().addScaledVector(dir, baseDist * 0.44);
     targetUp = upFor(dir);
     targetZoom = clampNum(baseZoom / 0.44, minZoom, maxZoom);
+  } else if (preset === "virial-r200c") {
+    // Frame the full R200c virial sphere cleanly with ~10% breathing margin
+    const elev = (28 * Math.PI) / 180;
+    const az = (32 * Math.PI) / 180;
+    const cosE = Math.cos(elev);
+    const dir = Lv.clone()
+      .multiplyScalar(Math.sin(elev))
+      .addScaledVector(Xv, cosE * Math.cos(az))
+      .addScaledVector(Yv, cosE * Math.sin(az))
+      .normalize();
+    targetCtr = new T.Vector3(0, 0, 0);
+    targetPos = targetCtr.clone().addScaledVector(dir, baseDist * 1.12);
+    targetUp = upFor(dir);
+    targetZoom = clampNum(baseZoom / 1.12, minZoom, maxZoom);
   } else if (preset === "wide-halo") {
     // Wide panoramic framing showing the full circumgalactic halo
     const elev = (35.264 * Math.PI) / 180;
@@ -8753,6 +8768,21 @@ window.addEventListener("message", (ev) => {
     setRenderMode(msg.mode, { silent: Boolean(msg.silent) });
   } else if (msg.type === "cgs:camera-preset") {
     applyCameraPreset(msg.preset, { silent: Boolean(msg.silent) });
+  } else if (msg.type === "cgs:renderStudio") {
+    if (msg.state && typeof msg.state === "object") {
+      viewer?.applyRenderStudio?.(msg.state);
+    }
+  } else if (msg.type === "cgs:camera") {
+    viewer?.setCameraControls?.(msg);
+    if (msg.reset) {
+      applyCameraPreset("reset", { silent: true });
+    } else if (typeof msg.bookmark === "string" && msg.bookmark) {
+      applyCameraPreset(msg.bookmark, { silent: true });
+    }
+  } else if (msg.type === "cgs:postfx") {
+    viewer?.setPostFx?.(msg);
+  } else if (msg.type === "cgs:clip") {
+    viewer?.setClipPlanes?.(msg);
   } else if (msg.type === "cgs:camera-step") {
     applyCameraStep(msg);
   } else if (msg.type === "cgs:set-depth-bounds") {
