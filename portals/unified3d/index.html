@@ -5381,7 +5381,8 @@ function attachPartType3DLayer(v) {
         void main() {
           vec4 mv = modelViewMatrix * vec4(position, 1.0);
           vNormalV = normalize(normalMatrix * normal);
-          vViewDir = normalize(-mv.xyz);
+          float mvLen = length(mv.xyz);
+          vViewDir = projectionMatrix[3][3] > 0.5 ? vec3(0.0, 0.0, 1.0) : (mvLen > 1e-5 ? -mv.xyz / mvLen : vec3(0.0, 0.0, 1.0));
           gl_Position = projectionMatrix * mv;
         }`,
       fragmentShader: `uniform vec3 uCol; uniform float uAlpha; in vec3 vNormalV; in vec3 vViewDir; out vec4 o;
@@ -5651,17 +5652,19 @@ function rebuildSubset3DVisuals() {
     uniforms: {
       uCol: { value: col },
       uSize: { value: (isIsolate ? 13.5 : 10.5) * pr },
+      uPr: { value: pr },
       uAlpha: { value: isIsolate ? 0.88 : 0.68 },
     },
     transparent: true,
     depthTest: false,
     depthWrite: false,
     blending: T.AdditiveBlending,
-    vertexShader: `uniform float uSize;
+    vertexShader: `uniform float uSize; uniform float uPr;
       void main() {
         vec4 mv = modelViewMatrix * vec4(position, 1.0);
         gl_Position = projectionMatrix * mv;
-        gl_PointSize = clamp(uSize * (280.0 / max(40.0, -mv.z)), 4.0, 22.0);
+        float sizePx = projectionMatrix[3][3] > 0.5 ? uSize : uSize * (280.0 / max(40.0, -mv.z));
+        gl_PointSize = clamp(sizePx, 4.0 * uPr, 22.0 * uPr);
       }`,
     fragmentShader: `uniform vec3 uCol; uniform float uAlpha; out vec4 o;
       void main() {
@@ -5682,6 +5685,7 @@ function rebuildSubset3DVisuals() {
   subsetPointsObj.onBeforeRender = (r) => {
     const prNow = r && typeof r.getPixelRatio === "function" ? r.getPixelRatio() : 1;
     mat.uniforms.uSize.value = baseSubsetSize * prNow;
+    mat.uniforms.uPr.value = prNow;
   };
   grp.add(subsetPointsObj);
 
@@ -6577,29 +6581,45 @@ function rebuildDopplerRayGeometry({ triggerRender = true } = {}) {
   }
 
   // 2. Continuous seamless screen-space fixed-width vertex-colored ribbon mesh along chord (p0 -> p1)
+  // Built as independent pairwise-clipped segments (matching selMat in viewer3d.js) so crossing the camera never stretches a shard.
   if (dopplerRibbonMesh && dopplerRibbonUniforms) {
     dopplerRibbonUniforms.uP0.value.set(p0[0], p0[1], p0[2]);
     dopplerRibbonUniforms.uP1.value.set(p1[0], p1[1], p1[2]);
     const segs = n - 1;
-    const rPos = new Float32Array(n * 2 * 3);
-    const rSide = new Float32Array(n * 2);
-    const rCol = new Float32Array(n * 2 * 3);
+    const rPos = new Float32Array(segs * 4 * 3);
+    const rOther = new Float32Array(segs * 4 * 3);
+    const rSide = new Float32Array(segs * 4);
+    const rCol = new Float32Array(segs * 4 * 3);
+    const rOtherCol = new Float32Array(segs * 4 * 3);
     const rIdx = new Uint32Array(segs * 6);
 
-    for (let i = 0; i < n; i++) {
+    for (let i = 0; i < segs; i++) {
       const a = pts[i];
+      const b = pts[i + 1];
       const ca = cols[i];
-      const v0 = i * 2;
+      const cb = cols[i + 1];
+      const v0 = i * 4;
       const pOff = v0 * 3;
       rPos.set(a, pOff);
       rPos.set(a, pOff + 3);
+      rPos.set(b, pOff + 6);
+      rPos.set(b, pOff + 9);
+      rOther.set(b, pOff);
+      rOther.set(b, pOff + 3);
+      rOther.set(a, pOff + 6);
+      rOther.set(a, pOff + 9);
       rSide[v0] = 1.0;
       rSide[v0 + 1] = -1.0;
+      rSide[v0 + 2] = -1.0;
+      rSide[v0 + 3] = 1.0;
       rCol.set(ca, pOff);
       rCol.set(ca, pOff + 3);
-    }
-    for (let i = 0; i < segs; i++) {
-      const v0 = i * 2;
+      rCol.set(cb, pOff + 6);
+      rCol.set(cb, pOff + 9);
+      rOtherCol.set(cb, pOff);
+      rOtherCol.set(cb, pOff + 3);
+      rOtherCol.set(ca, pOff + 6);
+      rOtherCol.set(ca, pOff + 9);
       const iOff = i * 6;
       rIdx[iOff] = v0;
       rIdx[iOff + 1] = v0 + 1;
@@ -6611,8 +6631,10 @@ function rebuildDopplerRayGeometry({ triggerRender = true } = {}) {
 
     const rg = new T.BufferGeometry();
     rg.setAttribute("position", new T.BufferAttribute(rPos, 3));
+    rg.setAttribute("other", new T.BufferAttribute(rOther, 3));
     rg.setAttribute("side", new T.BufferAttribute(rSide, 1));
     rg.setAttribute("aColor", new T.BufferAttribute(rCol, 3));
+    rg.setAttribute("aOtherColor", new T.BufferAttribute(rOtherCol, 3));
     rg.setIndex(new T.BufferAttribute(rIdx, 1));
     dopplerRibbonMesh.geometry?.dispose?.();
     dopplerRibbonMesh.geometry = rg;
@@ -6698,27 +6720,27 @@ function attachDopplerRay3DLayer(v) {
     depthTest: false,
     depthWrite: false,
     side: T.DoubleSide,
-    vertexShader: `attribute float side; attribute vec3 aColor;
+    vertexShader: `attribute vec3 other; attribute float side; attribute vec3 aColor; attribute vec3 aOtherColor;
       uniform vec2 uRes; uniform float uPx; uniform vec3 uP0; uniform vec3 uP1;
       out vec3 vCol; out float vSide;
       void main() {
         mat4 M = projectionMatrix * modelViewMatrix;
-        vec4 p = M * vec4(position, 1.0);
-        vec4 a = M * vec4(uP0, 1.0), b = M * vec4(uP1, 1.0);
-        if (p.w <= 1e-3 || (a.w <= 1e-3 && b.w <= 1e-3)) {
+        vec4 a = M * vec4(position, 1.0), b = M * vec4(other, 1.0);
+        if (a.w <= 1e-3 && b.w <= 1e-3) {
           gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
           vCol = aColor;
           vSide = side;
           return;
         }
-        if (a.w <= 1e-3) { float f = (1e-3 - a.w) / (b.w - a.w); a = mix(a, b, f); }
+        vec3 col = aColor;
+        if (a.w <= 1e-3) { float f = (1e-3 - a.w) / (b.w - a.w); a = mix(a, b, f); col = mix(aColor, aOtherColor, f); }
         if (b.w <= 1e-3) { float f = (1e-3 - b.w) / (a.w - b.w); b = mix(b, a, f); }
         vec2 sa = a.xy / a.w * uRes, sb = b.xy / b.w * uRes, d = sb - sa;
         d = length(d) > 1e-6 ? normalize(d) : vec2(1.0, 0.0);
         vec2 off = vec2(-d.y, d.x) * side * uPx / uRes;
-        vCol = aColor;
+        vCol = col;
         vSide = side;
-        gl_Position = vec4((p.xy / p.w + off) * p.w, 0.0, p.w);
+        gl_Position = vec4((a.xy / a.w + off) * a.w, 0.0, a.w);
       }`,
     fragmentShader: `uniform float uLight; in vec3 vCol; in float vSide; out vec4 o;
       void main() {
@@ -8739,6 +8761,12 @@ function disposeStage() {
   setTelemetrySubscribed(false);
   telemetryCachedRenderer = "";
   catalogAbort.abort();
+  try {
+    unifiedDprMq?.removeEventListener("change", handleUnifiedDprChange);
+  } catch {
+    // ignore DPR listener cleanup error
+  }
+  unifiedDprMq = null;
   headObserver?.disconnect();
   orbitObserver?.disconnect();
   tfVisObserver?.disconnect();
@@ -8819,6 +8847,7 @@ app.loadHostedCatalog().finally(() => {
     if (v.hooks) {
       v.hooks.onDraw = (renderMs) => {
         recordTelemetryFrame(renderMs);
+        scheduleWebGpuRenderHook?.();
       };
       v.hooks.onDepthBoundsChanged = (bounds) => {
         if (voronoiInspectorAvailable && currentRenderMode !== "clipmap") {
@@ -9364,11 +9393,15 @@ window.addEventListener("message", (ev) => {
     if (canvas) canvas.hidden = mode !== "webgpu";
   };
 
+  let svoBricksAbort = null;
   const syncSvoBricksToWebGpu = async () => {
     if (!webgpuCtrl || cancelled) return;
     const engine = webgpuCtrl.getEngine();
     const gen = webgpuCtrl.getGeneration();
     if (!engine || engine.destroyed || webgpuCtrl.getMode() !== "webgpu") return;
+    svoBricksAbort?.abort();
+    const abortCtrl = new AbortController();
+    svoBricksAbort = abortCtrl;
     const seq = ++svoSyncSeq;
     const isStillValid = () =>
       !cancelled &&
@@ -9436,6 +9469,7 @@ window.addEventListener("message", (ev) => {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
+          signal: abortCtrl.signal,
         });
         if (resp.ok && isStillValid()) {
           const data = await resp.json();
@@ -9491,6 +9525,8 @@ window.addEventListener("message", (ev) => {
     onModeChange: (mode) => {
       if (mode !== "webgpu") {
         svoSyncSeq++;
+        svoBricksAbort?.abort();
+        svoBricksAbort = null;
       }
       syncButtons(mode);
     },
@@ -9509,6 +9545,8 @@ window.addEventListener("message", (ev) => {
 
   const disableWebGpu = () => {
     svoSyncSeq++;
+    svoBricksAbort?.abort();
+    svoBricksAbort = null;
     webgpuCtrl.disable();
   };
 
@@ -9528,11 +9566,17 @@ window.addEventListener("message", (ev) => {
   syncWebGpuSvoBricksHook = syncSvoBricksToWebGpu;
   disposeWebGpuHook = () => {
     svoSyncSeq++;
+    svoBricksAbort?.abort();
+    svoBricksAbort = null;
     webgpuCtrl.dispose();
   };
   resizeWebGpuOverlayHook = () => webgpuCtrl.handleResize();
   attachWebGpuViewerHook = (v) => webgpuCtrl.attachControls(v?.controls || null);
-  scheduleWebGpuRenderHook = () => webgpuCtrl.scheduleRender();
+  scheduleWebGpuRenderHook = () => {
+    if (activeGpuMode === "webgpu") {
+      webgpuCtrl.scheduleRender();
+    }
+  };
 
   toggleRow?.querySelectorAll("[data-v3d-gpu-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -9546,6 +9590,35 @@ window.addEventListener("message", (ev) => {
     });
   });
 })();
+
+var unifiedDprMq = null;
+function handleUnifiedDprChange() {
+  if (cancelled) return;
+  watchUnifiedDpr();
+  invalidateOverlayLayoutCache();
+  viewer?.resize?.();
+  resizeWebGpuOverlayHook?.();
+  if (dopplerRayState.enabled) {
+    syncDopplerRibbonUniforms();
+    viewer?.render?.();
+  }
+  if (partTypeState.dm || partTypeState.smbh) {
+    renderPartTypeOverlay2D(true);
+  }
+  if (currentRenderMode !== "clipmap" && superresLastFrame) {
+    paintSuperresFrame(superresLastFrame);
+  }
+}
+function watchUnifiedDpr() {
+  try {
+    unifiedDprMq?.removeEventListener("change", handleUnifiedDprChange);
+    unifiedDprMq = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    unifiedDprMq.addEventListener("change", handleUnifiedDprChange);
+  } catch {
+    unifiedDprMq = null;
+  }
+}
+watchUnifiedDpr();
 
 window.addEventListener("resize", () => {
   invalidateOverlayLayoutCache();
