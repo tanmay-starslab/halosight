@@ -416,13 +416,13 @@ function ensureStyles(): void {
   border-color: var(--accent, #38bdf8);
 }
 .hs-agama-btn-primary {
-  background: #0284c7;
-  border-color: #0284c7;
+  background: #0369a1;
+  border-color: #0369a1;
   color: #ffffff;
 }
 .hs-agama-btn-primary:hover {
-  background: #0369a1;
-  border-color: #0369a1;
+  background: #075985;
+  border-color: #075985;
 }
 .hs-agama-body {
   display: grid;
@@ -498,8 +498,8 @@ function ensureStyles(): void {
   cursor: pointer;
 }
 .hs-agama-tab[aria-selected="true"] {
-  background: #0284c7;
-  border-color: #0284c7;
+  background: #0369a1;
+  border-color: #0369a1;
   color: #ffffff;
 }
 .hs-agama-kpis {
