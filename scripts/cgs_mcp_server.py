@@ -1289,9 +1289,11 @@ class CgsMcpServer:
             "halosight_maps_render",
             "halosight_maps_fits",
             "halosight_maps_panel_grid",
+            "halosight_halox_run",
             "halosight_pyigm_run",
         ):
             endpoint_map = {
+                "halosight_halox_run": "/api/toolkits/halox/run",
                 "halosight_camels_export": "/api/camels/export",
                 "halosight_jwst_nebular_analyze": "/api/jwst-nebular/analyze",
                 "halosight_linetools_run": "/api/toolkits/linetools/run",
