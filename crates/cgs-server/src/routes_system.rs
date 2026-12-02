@@ -1097,16 +1097,24 @@ pub(crate) async fn catalogs_handler(State(state): State<AppState>) -> Json<Cata
     })
 }
 
-pub(crate) async fn ions_handler() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ions": ION_SPECS }))
+pub(crate) async fn ions_handler(req_headers: axum::http::HeaderMap) -> Response {
+    crate::json_cached_with_etag(
+        &req_headers,
+        &serde_json::json!({ "ions": ION_SPECS }),
+        "public, max-age=3600",
+    )
 }
 
-pub(crate) async fn emission_lines_handler() -> Json<serde_json::Value> {
-    Json(serde_json::json!({
-        "source": CLOUDY_PROVENANCE,
-        "units": "erg s^-1 cm^-2 arcsec^-2",
-        "lines": EMISSION_LINES,
-    }))
+pub(crate) async fn emission_lines_handler(req_headers: axum::http::HeaderMap) -> Response {
+    crate::json_cached_with_etag(
+        &req_headers,
+        &serde_json::json!({
+            "source": CLOUDY_PROVENANCE,
+            "units": "erg s^-1 cm^-2 arcsec^-2",
+            "lines": EMISSION_LINES,
+        }),
+        "public, max-age=3600",
+    )
 }
 
 #[derive(Debug, Deserialize)]

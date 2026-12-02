@@ -501,31 +501,16 @@ async fn ensure_active_snapshot(
     q: &LocalVizQuery,
 ) -> Result<(Arc<crate::LoadedSnapshot>, u64), Box<Response>> {
     if let Some(oid) = q.object_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let oid_owned = oid.to_string();
-        let scale = q.scale.clone();
-        let suite = q.suite.clone();
-        let box_size = q.box_size;
-        let ver = object_cache_version(&oid_owned, scale.as_deref(), suite.as_deref(), box_size);
-        let state_clone = state.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            let entry = state_clone.get_or_build_object_snapshot(
-                &oid_owned,
-                scale.as_deref(),
-                suite.as_deref(),
-                box_size,
-            );
-            (entry, ver)
-        })
-        .await;
-        return res.map_err(|e| {
-            Box::new(
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": format!("Object snapshot worker failed: {e}") })),
-                )
-                    .into_response(),
+        let ver = object_cache_version(oid, q.scale.as_deref(), q.suite.as_deref(), q.box_size);
+        let entry = state
+            .get_or_build_object_snapshot_async(
+                oid,
+                q.scale.as_deref(),
+                q.suite.as_deref(),
+                q.box_size,
             )
-        });
+            .await;
+        return Ok((entry, ver));
     }
 
     if let Some(existing) = state.loaded.read().ok().and_then(|g| g.clone()) {
@@ -1088,31 +1073,28 @@ fn maybe_spawn_prewarm_levels(
                         }
                     };
 
-                    // First check persistent derived disk LRU cache (< 5 ms hit on repeat opens)
-                    let derived_query =
-                        derived_query_for_level(&loaded_bg, field, &cache_field_key, n, li);
-                    let derived_key =
-                        AppState::derived_cache_key_for_snapshot(&loaded_bg, &derived_query);
-                    if let Some(raw_disk) = state_bg.derived_cache.get(&derived_key) {
-                        if let Some(decoded) = decode_derived_level(&raw_disk, stretch) {
-                            let byte_size = decoded.gz.len();
-                            let entry_arc = Arc::new(decoded);
-                            if let Ok(mut cache) = state_bg.local_viz_cache.write() {
-                                let evicted = cache.insert(level_key, entry_arc, byte_size);
-                                if evicted > 0 {
-                                    state_bg.add_local_viz_evictions(evicted as u64);
-                                }
-                            }
-                            drop(inflight_guard);
-                            continue;
-                        }
-                    }
-
+                    // Check persistent derived disk LRU cache and compute inside spawn_blocking
+                    // so multi-MB disk reads never block Tokio async worker threads.
                     let loaded_w = Arc::clone(&loaded_bg);
                     let canonical_w = canonical_bg.clone();
+                    let cache_field_key_w = cache_field_key.clone();
                     let derived_cache_w = Arc::clone(&state_bg.derived_cache);
                     let counters_w = state_bg.counters.clone();
                     let computed = tokio::task::spawn_blocking(move || {
+                        let derived_query = derived_query_for_level(
+                            &loaded_w,
+                            field,
+                            &cache_field_key_w,
+                            n,
+                            li,
+                        );
+                        let derived_key =
+                            AppState::derived_cache_key_for_snapshot(&loaded_w, &derived_query);
+                        if let Some(raw_disk) = derived_cache_w.get(&derived_key) {
+                            if let Some(decoded) = decode_derived_level(&raw_disk, stretch) {
+                                return Ok::<CachedLocalVizLevel, String>(decoded);
+                            }
+                        }
                         let (entry, elapsed_ms) =
                             compute_single_level_gz(&loaded_w, field, &canonical_w, n, li, stretch)?;
                         let blob = encode_derived_level(&entry);
@@ -1233,56 +1215,59 @@ async fn get_or_compute_cached_level(
             }
         }
 
-        // Check persistent derived disk LRU cache (<cache_dir>/derived/) for < 50 ms repeat opens
-        let derived_query =
-            derived_query_for_level(&loaded, field, &cache_field_key, n, level_idx);
-        let derived_key = AppState::derived_cache_key_for_snapshot(&loaded, &derived_query);
-        if let Some(raw_disk) = state.derived_cache.get(&derived_key) {
-            if let Some(decoded) = decode_derived_level(&raw_disk, stretch) {
-                let byte_size = decoded.gz.len();
-                let entry = Arc::new(decoded);
-                if let Ok(mut guard) = state.local_viz_cache.write() {
-                    let evicted = guard.insert(cache_key, Arc::clone(&entry), byte_size);
-                    if evicted > 0 {
-                        state.add_local_viz_evictions(evicted as u64);
-                    }
-                }
-                state.inc_disk_cache_hit();
-                if should_trigger_prewarm(field, level_idx) {
-                    maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
-                }
-                return Ok((entry, "DISK-HIT"));
-            }
-        }
-
-        state.inc_local_viz_miss();
+        // Check persistent derived disk LRU cache (<cache_dir>/derived/) and fall back to
+        // voxelization inside a single `spawn_blocking` task so multi-MB disk reads never block
+        // Tokio async worker threads.
         let loaded_for_worker = Arc::clone(&loaded);
         let counters = state.counters.clone();
         let key_for_worker = canonical_key.clone();
+        let cache_field_key_w = cache_field_key.clone();
         let derived_cache = Arc::clone(&state.derived_cache);
-        let derived_key_for_worker = derived_key;
 
-        let computed = tokio::task::spawn_blocking(move || -> Result<CachedLocalVizLevel, String> {
-            let (entry, elapsed_ms) = compute_single_level_gz(
-                &loaded_for_worker,
-                field,
-                &key_for_worker,
-                n,
-                level_idx,
-                stretch,
-            )?;
-            let blob = encode_derived_level(&entry);
-            let _ = derived_cache.put(&derived_key_for_worker, &blob);
-            if let Ok(mut c) = counters.write() {
-                c.last_voxelize_ms = Some(elapsed_ms);
-                c.total_voxelizations += 1;
-            }
-            Ok(entry)
-        })
+        let computed = tokio::task::spawn_blocking(
+            move || -> Result<(CachedLocalVizLevel, bool), String> {
+                let derived_query = derived_query_for_level(
+                    &loaded_for_worker,
+                    field,
+                    &cache_field_key_w,
+                    n,
+                    level_idx,
+                );
+                let derived_key =
+                    AppState::derived_cache_key_for_snapshot(&loaded_for_worker, &derived_query);
+                if let Some(raw_disk) = derived_cache.get(&derived_key) {
+                    if let Some(decoded) = decode_derived_level(&raw_disk, stretch) {
+                        return Ok((decoded, true));
+                    }
+                }
+                let (entry, elapsed_ms) = compute_single_level_gz(
+                    &loaded_for_worker,
+                    field,
+                    &key_for_worker,
+                    n,
+                    level_idx,
+                    stretch,
+                )?;
+                let blob = encode_derived_level(&entry);
+                let _ = derived_cache.put(&derived_key, &blob);
+                if let Ok(mut c) = counters.write() {
+                    c.last_voxelize_ms = Some(elapsed_ms);
+                    c.total_voxelizations += 1;
+                }
+                Ok((entry, false))
+            },
+        )
         .await;
 
-        let entry = match computed {
-            Ok(Ok(e)) => Arc::new(e),
+        let (entry, cache_status) = match computed {
+            Ok(Ok((e, true))) => {
+                state.inc_disk_cache_hit();
+                (Arc::new(e), "DISK-HIT")
+            }
+            Ok(Ok((e, false))) => {
+                state.inc_local_viz_miss();
+                (Arc::new(e), "MISS")
+            }
             Ok(Err(msg)) => {
                 return Err(Box::new(
                     (
@@ -1315,7 +1300,7 @@ async fn get_or_compute_cached_level(
             maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
         }
 
-        return Ok((entry, "MISS"));
+        return Ok((entry, cache_status));
     }
 }
 
@@ -1391,6 +1376,7 @@ pub async fn gas_cube_handler(
         HeaderValue::from_static("application/octet-stream"),
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert("x-cgs-precompressed", HeaderValue::from_static("1"));
     headers.insert("x-cgs-cache", HeaderValue::from_static(cache_status));
     headers.insert(
         "x-cgs-stretch",
@@ -1460,6 +1446,7 @@ pub async fn stars_cube_handler(
         HeaderValue::from_static("application/octet-stream"),
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert("x-cgs-precompressed", HeaderValue::from_static("1"));
     headers.insert("x-cgs-cache", HeaderValue::from_static(cache_status));
     (StatusCode::OK, headers, level_entry.gz.clone()).into_response()
 }
