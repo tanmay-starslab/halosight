@@ -318,6 +318,15 @@ fn inspect_csv_file(path: &Path) -> Result<serde_json::Value, String> {
 
 fn validate_catalog_child(child: &Path, allowed_roots: &[PathBuf]) -> Result<PathBuf, String> {
     let label = sanitized_file_label(child);
+    if child
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.starts_with('-'))
+    {
+        return Err(format!(
+            "Invalid catalog path '{label}': filename starting with '-' is not permitted"
+        ));
+    }
     let canonical = std::fs::canonicalize(child)
         .map_err(|e| format!("Catalog path '{label}' not found or inaccessible: {e}"))?;
     if !crate::security::is_within_allowed_roots(&canonical, allowed_roots) {
@@ -330,6 +339,14 @@ fn validate_catalog_child(child: &Path, allowed_roots: &[PathBuf]) -> Result<Pat
     {
         return Err(format!(
             "Invalid catalog path '{label}': filename starting with '-' is not permitted"
+        ));
+    }
+    if !canonical.is_file() {
+        return Err(format!("Catalog path '{label}' must be a readable file"));
+    }
+    if !(is_hdf5_path(&canonical) || is_csv_path(&canonical)) {
+        return Err(format!(
+            "Unsupported catalog extension for '{label}'. Supported: .hdf5, .h5, .csv, .tsv"
         ));
     }
     Ok(canonical)

@@ -164,6 +164,18 @@ pub fn global_ip_dns_resolver() -> Arc<GlobalIpDnsResolver> {
     RESOLVER.get_or_init(|| Arc::new(GlobalIpDnsResolver)).clone()
 }
 
+/// Returns `true` iff `url`'s host is an explicit loopback host (`localhost`, `127.0.0.0/8`, `::1`).
+pub fn is_loopback_url(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if lower == "localhost" {
+        return true;
+    }
+    lower.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Sanitize a path down to its basename for safe, non-leaking error messages.
 pub fn sanitized_path_label(path: &Path) -> String {
     path.file_name()

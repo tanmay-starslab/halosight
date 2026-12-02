@@ -13,6 +13,7 @@ import collections
 import hashlib
 import json
 import math
+import numbers
 import os
 import re
 import socket
@@ -34,6 +35,9 @@ _WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024  # 32 MiB cap on HTTP response / error reads
 MAX_WS_HANDSHAKE_BYTES = 64 * 1024  # 64 KiB cap on WebSocket upgrade response headers
 MAX_WS_FRAME_BYTES = 32 * 1024 * 1024  # 32 MiB cap on WebSocket frame / message payloads
+MAX_WS_CONTROL_FRAMES = 64  # Cap consecutive ping/pong frames per recv_text() call
+MAX_SKIPPED_NOTIFICATIONS = 1000  # Cap skipped JSON-RPC notifications per _rpc() call
+MAX_VOLUME_VOXELS = 128 ** 3  # 2,097,152 voxels max for push_numpy_volume
 MAX_NOTIFICATIONS = 1000
 _TOOLKIT_SLUG_RE = re.compile(r"^[a-z0-9_-]+$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -144,16 +148,78 @@ TOOLKIT_STATUS_SUBPATH: dict[str, str] = {
 }
 
 
+def _validate_finite_float(
+    value: Any,
+    name: str,
+    *,
+    min_val: float | None = None,
+    exclusive_min: bool = False,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if min_val is not None:
+        if exclusive_min and fval <= min_val:
+            raise ValueError(f"{name} must be > {min_val}, got {fval}")
+        if not exclusive_min and fval < min_val:
+            raise ValueError(f"{name} must be >= {min_val}, got {fval}")
+    return fval
+
+
+def _validate_positive_int(
+    value: Any,
+    name: str,
+    *,
+    max_val: int | None = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    ival = int(value)
+    if ival < 1:
+        raise ValueError(f"{name} must be >= 1, got {ival}")
+    if max_val is not None and ival > max_val:
+        raise ValueError(f"{name} must be <= {max_val}, got {ival}")
+    return ival
+
+
+def _validate_vec3(value: Sequence[float], name: str) -> list[float]:
+    if isinstance(value, (str, bytes)):
+        raise ValueError(f"{name} must be a 3-element numeric sequence")
+    items = list(value)
+    if len(items) != 3:
+        raise ValueError(f"{name} must have exactly 3 elements, got {len(items)}")
+    return [_validate_finite_float(v, f"{name}[{idx}]") for idx, v in enumerate(items)]
+
+
+def _encode_query_params(query: dict[str, Any]) -> dict[str, str]:
+    clean_q: dict[str, str] = {}
+    for k, v in query.items():
+        if v is None:
+            continue
+        if isinstance(v, numbers.Real) and not isinstance(v, bool) and not math.isfinite(float(v)):
+            raise ValueError(f"Query parameter '{k}' must be finite, got {v!r}")
+        clean_q[k] = str(v)
+    return clean_q
+
+
 def validate_base_url(raw_url: str) -> str:
-    """Validate that a HaloSight URL uses http:// or https:// with a non-empty host."""
+    """Validate that a HaloSight URL uses http:// or https:// with a clean host/path."""
     if not isinstance(raw_url, str):
         raise ValueError(f"Invalid CGS_URL {raw_url!r}: expected a string")
+    if "\r" in raw_url or "\n" in raw_url or any(ord(ch) < 32 for ch in raw_url):
+        raise ValueError(f"Invalid CGS_URL {raw_url!r}: control characters are not permitted")
     cleaned = raw_url.strip()
     parsed = urllib.parse.urlsplit(cleaned)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
         raise ValueError(
             f"Invalid CGS_URL '{raw_url}': only http:// and https:// URLs with a host are allowed"
         )
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Invalid CGS_URL: embedded credentials are not permitted")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Invalid CGS_URL: query strings and fragments are not permitted in base URL")
     return cleaned.rstrip("/")
 
 
@@ -339,9 +405,14 @@ class _StdlibWebSocket:
             self._close_sock_raw()
             raise
 
-    def _read_exact(self, n: int) -> bytes:
+    def _read_exact(self, n: int, *, deadline: float | None = None) -> bytes:
         assert self._sock is not None
         while len(self._buf) < n:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise TimeoutError("WebSocket receive timed out")
+                self._sock.settimeout(remaining)
             chunk = self._sock.recv(max(4096, n - len(self._buf)))
             if not chunk:
                 raise ConnectionError("WebSocket connection closed unexpectedly")
@@ -370,36 +441,48 @@ class _StdlibWebSocket:
     def send_text(self, text: str) -> None:
         self._send_frame(0x1, text.encode("utf-8"))
 
-    def recv_text(self) -> str:
+    def recv_text(self, *, deadline: float | None = None) -> str:
+        effective_deadline = (
+            deadline if deadline is not None else time.monotonic() + self.timeout
+        )
         fragments: list[bytes] = []
         total_bytes = 0
+        control_frames = 0
         while True:
-            b1, b2 = self._read_exact(2)
+            remaining = effective_deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError("WebSocket receive timed out")
+            b1, b2 = self._read_exact(2, deadline=effective_deadline)
             fin = bool(b1 & 0x80)
             opcode = b1 & 0x0F
             masked = bool(b2 & 0x80)
             length = b2 & 0x7F
             if length == 126:
-                length = struct.unpack("!H", self._read_exact(2))[0]
+                length = struct.unpack("!H", self._read_exact(2, deadline=effective_deadline))[0]
             elif length == 127:
-                length = struct.unpack("!Q", self._read_exact(8))[0]
+                length = struct.unpack("!Q", self._read_exact(8, deadline=effective_deadline))[0]
             if length > MAX_WS_FRAME_BYTES:
                 self._close_sock_raw()
                 raise ConnectionError(
                     f"WebSocket frame payload length {length} exceeds {MAX_WS_FRAME_BYTES} byte limit"
                 )
-            mask = self._read_exact(4) if masked else b""
-            payload = self._read_exact(length) if length > 0 else b""
+            mask = self._read_exact(4, deadline=effective_deadline) if masked else b""
+            payload = self._read_exact(length, deadline=effective_deadline) if length > 0 else b""
             if masked:
                 payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
 
             if opcode == 0x8:
                 self.close()
                 raise ConnectionError("WebSocket closed by server")
-            if opcode == 0x9:
-                self._send_frame(0xA, payload)
-                continue
-            if opcode == 0xA:
+            if opcode in (0x9, 0xA):
+                control_frames += 1
+                if control_frames > MAX_WS_CONTROL_FRAMES:
+                    self._close_sock_raw()
+                    raise ConnectionError(
+                        f"WebSocket exceeded {MAX_WS_CONTROL_FRAMES} consecutive control frames"
+                    )
+                if opcode == 0x9:
+                    self._send_frame(0xA, payload)
                 continue
             if opcode in (0x0, 0x1, 0x2):
                 total_bytes += len(payload)
@@ -411,6 +494,9 @@ class _StdlibWebSocket:
                 fragments.append(payload)
                 if fin:
                     return b"".join(fragments).decode("utf-8")
+            else:
+                self._close_sock_raw()
+                raise ConnectionError(f"Unsupported WebSocket opcode 0x{opcode:x}")
 
     def close(self) -> None:
         if self._sock is not None:
@@ -432,6 +518,14 @@ def _encode_f32_le_b64(values: Sequence[float] | Any) -> tuple[str, tuple[int, i
         if arr.ndim != 3:
             raise ValueError(f"Expected 3D array, got shape {arr.shape}")
         nx, ny, nz = (int(arr.shape[0]), int(arr.shape[1]), int(arr.shape[2]))
+        if nx == 0 or ny == 0 or nz == 0:
+            raise ValueError("3D volume cannot be empty")
+        if nx * ny * nz > MAX_VOLUME_VOXELS:
+            raise ValueError(
+                f"3D volume voxel count {nx * ny * nz} exceeds maximum {MAX_VOLUME_VOXELS} (128^3)"
+            )
+        if not bool(_np.isfinite(arr).all()):
+            raise ValueError("3D volume contains non-finite (NaN or Inf) values")
         return base64.b64encode(arr.tobytes()).decode("ascii"), (nx, ny, nz)
 
     # Pure-Python 3D nested list/tuple fallback (zero NumPy required)
@@ -444,6 +538,10 @@ def _encode_f32_le_b64(values: Sequence[float] | Any) -> tuple[str, tuple[int, i
     nz = len(values[0][0])
     if nz == 0:
         raise ValueError("3D volume cannot be empty")
+    if nx * ny * nz > MAX_VOLUME_VOXELS:
+        raise ValueError(
+            f"3D volume voxel count {nx * ny * nz} exceeds maximum {MAX_VOLUME_VOXELS} (128^3)"
+        )
 
     flat = array.array("f")
     for plane in values:
@@ -452,7 +550,9 @@ def _encode_f32_le_b64(values: Sequence[float] | Any) -> tuple[str, tuple[int, i
         for row in plane:
             if len(row) != nz:
                 raise ValueError("Ragged 3D volume along axis 2")
-            flat.extend(float(v) for v in row)
+            for v in row:
+                fv = _validate_finite_float(v, "volume voxel")
+                flat.append(fv)
     if sys.byteorder != "little":
         flat.byteswap()
     return base64.b64encode(flat.tobytes()).decode("ascii"), (nx, ny, nz)
@@ -460,6 +560,14 @@ def _encode_f32_le_b64(values: Sequence[float] | Any) -> tuple[str, tuple[int, i
 
 def _decode_f32_le_b64(b64_str: str, shape: tuple[int, int] | None = None, as_numpy: bool = True) -> Any:
     raw = base64.b64decode(b64_str)
+    if len(raw) > MAX_WS_FRAME_BYTES:
+        raise ValueError(
+            f"Decoded float32 buffer length {len(raw)} exceeds {MAX_WS_FRAME_BYTES} byte limit"
+        )
+    if len(raw) % 4 != 0:
+        raise ValueError(
+            f"Decoded float32 buffer length {len(raw)} is not a multiple of 4 bytes"
+        )
     if as_numpy and _np is not None:
         arr = _np.frombuffer(raw, dtype="<f4").copy()
         if shape is not None and arr.size == shape[0] * shape[1]:
@@ -540,7 +648,7 @@ class CgsClient:
     ) -> Any:
         url = f"{self.base_url}{path}"
         if query:
-            clean_q = {k: str(v) for k, v in query.items() if v is not None}
+            clean_q = _encode_query_params(query)
             if clean_q:
                 url = f"{url}?{urllib.parse.urlencode(clean_q)}"
 
@@ -619,7 +727,7 @@ class CgsClient:
     ) -> bytes:
         url = f"{self.base_url}{path}"
         if query:
-            clean_q = {k: str(v) for k, v in query.items() if v is not None}
+            clean_q = _encode_query_params(query)
             if clean_q:
                 url = f"{url}?{urllib.parse.urlencode(clean_q)}"
 
@@ -702,6 +810,8 @@ class CgsClient:
 
         req_id = self._rpc_id
         self._rpc_id += 1
+        deadline = time.monotonic() + self.timeout
+        skipped_notifications = 0
         try:
             self._ws.send_text(
                 _json_dumps_strict(
@@ -714,7 +824,14 @@ class CgsClient:
                 )
             )
             while True:
-                msg = json.loads(self._ws.recv_text(), parse_constant=_reject_non_finite_json_constant)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"JSON-RPC call '{method}' timed out")
+                raw_text = (
+                    self._ws.recv_text(deadline=deadline)
+                    if isinstance(_StdlibWebSocket, type) and isinstance(self._ws, _StdlibWebSocket)
+                    else self._ws.recv_text()
+                )
+                msg = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
                 if not isinstance(msg, dict):
                     raise ValueError("Expected JSON-RPC object frame")
                 if msg.get("id") == req_id:
@@ -726,6 +843,11 @@ class CgsClient:
                             err.get("data"),
                         )
                     return msg.get("result")
+                skipped_notifications += 1
+                if skipped_notifications > MAX_SKIPPED_NOTIFICATIONS:
+                    raise ConnectionError(
+                        f"JSON-RPC call '{method}' exceeded {MAX_SKIPPED_NOTIFICATIONS} skipped notifications"
+                    )
                 self.notifications.append(msg)
         except LiveRpcError:
             raise
@@ -837,23 +959,46 @@ class CgsClient:
         include_samples: bool = False,
     ) -> dict[str, Any]:
         """Trace a 3D sightline and synthesize all 16 ions via `POST /api/ray/cast`."""
+        origin_vec = _validate_vec3(origin_kpc, "origin_kpc")
+        dir_vec = _validate_vec3(direction, "direction")
+        if math.sqrt(dir_vec[0] ** 2 + dir_vec[1] ** 2 + dir_vec[2] ** 2) <= 1e-12:
+            raise ValueError("direction must be non-zero")
+        length_val = _validate_finite_float(length_kpc, "length_kpc", min_val=0.0, exclusive_min=True)
+        b_turb_val = _validate_finite_float(b_turb_kms, "b_turb_kms", min_val=0.0)
         ray: dict[str, Any] = {
-            "origin_kpc": [float(v) for v in origin_kpc],
-            "direction": [float(v) for v in direction],
-            "length_kpc": float(length_kpc),
+            "origin_kpc": origin_vec,
+            "direction": dir_vec,
+            "length_kpc": length_val,
         }
         if step_kpc is not None:
             ray["step_kpc"] = float(step_kpc)
         if redshift is not None:
-            ray["redshift"] = float(redshift)
+            ray["redshift"] = _validate_finite_float(redshift, "redshift", min_val=0.0)
+
+        rp_val = (
+            _validate_finite_float(resolving_power, "resolving_power", min_val=0.0, exclusive_min=True)
+            if resolving_power is not None
+            else None
+        )
+        snr_val = (
+            _validate_finite_float(snr, "snr", min_val=0.0, exclusive_min=True)
+            if snr is not None
+            else None
+        )
+
+        v_min_val = _validate_finite_float(v_min_kms, "v_min_kms")
+        v_max_val = _validate_finite_float(v_max_kms, "v_max_kms")
+        if v_max_val <= v_min_val:
+            raise ValueError(f"v_max_kms ({v_max_val}) must be > v_min_kms ({v_min_val})")
+        num_pixels_val = _validate_positive_int(num_pixels, "num_pixels")
 
         synthesis: dict[str, Any] = {
-            "v_min_kms": float(v_min_kms),
-            "v_max_kms": float(v_max_kms),
-            "num_pixels": int(num_pixels),
-            "b_turb_kms": float(b_turb_kms),
-            "resolving_power": resolving_power,
-            "snr": snr,
+            "v_min_kms": v_min_val,
+            "v_max_kms": v_max_val,
+            "num_pixels": num_pixels_val,
+            "b_turb_kms": b_turb_val,
+            "resolving_power": rp_val,
+            "snr": snr_val,
             "noise_seed": int(noise_seed),
             "run_voigt_fit": bool(run_voigt_fit),
         }
@@ -869,7 +1014,7 @@ class CgsClient:
         if suite is not None:
             body["suite"] = suite
         if box_size is not None:
-            body["box_size"] = float(box_size)
+            body["box_size"] = _validate_finite_float(box_size, "box_size", min_val=0.0, exclusive_min=True)
         if model is not None:
             body["model"] = model
         return self._request_json("POST", "/api/ray/cast", body)
@@ -891,24 +1036,36 @@ class CgsClient:
         halo_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Compute thermodynamic & metallic radial shell profiles (`POST /api/analysis/radial-profiles`)."""
-        body: dict[str, Any] = {"n_bins": int(n_bins)}
+        body: dict[str, Any] = {"n_bins": _validate_positive_int(n_bins, "n_bins")}
         resolved_demo_scale = demo_scale if demo_scale is not None else scale
         if resolved_demo_scale is not None:
             body["demo_scale"] = resolved_demo_scale
-        if r_min_kpc is not None:
-            body["r_min_kpc"] = float(r_min_kpc)
-        if r_max_kpc is not None:
-            body["r_max_kpc"] = float(r_max_kpc)
+        r_min_val = (
+            _validate_finite_float(r_min_kpc, "r_min_kpc", min_val=0.0)
+            if r_min_kpc is not None
+            else None
+        )
+        r_max_val = (
+            _validate_finite_float(r_max_kpc, "r_max_kpc", min_val=0.0, exclusive_min=True)
+            if r_max_kpc is not None
+            else None
+        )
+        if r_min_val is not None and r_max_val is not None and r_min_val >= r_max_val:
+            raise ValueError(f"r_min_kpc ({r_min_val}) must be < r_max_kpc ({r_max_val})")
+        if r_min_val is not None:
+            body["r_min_kpc"] = r_min_val
+        if r_max_val is not None:
+            body["r_max_kpc"] = r_max_val
         if sector is not None:
             body["sector"] = sector
         if r200c_kpc is not None:
-            body["r200c_kpc"] = float(r200c_kpc)
+            body["r200c_kpc"] = _validate_finite_float(r200c_kpc, "r200c_kpc", min_val=0.0, exclusive_min=True)
         if r500c_kpc is not None:
-            body["r500c_kpc"] = float(r500c_kpc)
+            body["r500c_kpc"] = _validate_finite_float(r500c_kpc, "r500c_kpc", min_val=0.0, exclusive_min=True)
         if m200c_msun is not None:
-            body["m200c_msun"] = float(m200c_msun)
+            body["m200c_msun"] = _validate_finite_float(m200c_msun, "m200c_msun", min_val=0.0, exclusive_min=True)
         if mstar_msun is not None:
-            body["mstar_msun"] = float(mstar_msun)
+            body["mstar_msun"] = _validate_finite_float(mstar_msun, "mstar_msun", min_val=0.0, exclusive_min=True)
         if engine_mode is not None:
             body["engine_mode"] = engine_mode
         if halo_meta is not None:
@@ -1048,6 +1205,20 @@ class CgsClient:
         metallicity_zsun: float | None = None,
     ) -> dict[str, Any]:
         """Push an arbitrary 3D NumPy array (or nested 3D list) into the active CGS server session."""
+        half_extent_val = _validate_finite_float(
+            half_extent_kpc, "half_extent_kpc", min_val=0.0, exclusive_min=True
+        )
+        redshift_val = _validate_finite_float(redshift, "redshift", min_val=0.0)
+        temp_val = (
+            _validate_finite_float(temp_k, "temp_k", min_val=0.0, exclusive_min=True)
+            if temp_k is not None
+            else None
+        )
+        z_val = (
+            _validate_finite_float(metallicity_zsun, "metallicity_zsun", min_val=0.0)
+            if metallicity_zsun is not None
+            else None
+        )
         data_b64, (nx, ny, nz) = _encode_f32_le_b64(arr)
         body: dict[str, Any] = {
             "name": name,
@@ -1055,14 +1226,14 @@ class CgsClient:
             "ny": ny,
             "nz": nz,
             "field_name": field_name,
-            "half_extent_kpc": float(half_extent_kpc),
+            "half_extent_kpc": half_extent_val,
             "data_b64": data_b64,
-            "redshift": float(redshift),
+            "redshift": redshift_val,
         }
-        if temp_k is not None:
-            body["temp_k"] = float(temp_k)
-        if metallicity_zsun is not None:
-            body["metallicity_zsun"] = float(metallicity_zsun)
+        if temp_val is not None:
+            body["temp_k"] = temp_val
+        if z_val is not None:
+            body["metallicity_zsun"] = z_val
         return self._request_json("POST", "/api/volume/push-raw", body)
 
     # ── Live `/ws/live` JSON-RPC 2.0 Control Plane ─────────────────────────
@@ -1230,9 +1401,11 @@ class CgsClient:
         as_numpy: bool = True,
     ) -> dict[str, Any]:
         """Retrieve a live 2D projection frame from `/ws/live` (`numpy.ndarray` when numpy is installed)."""
+        nx_val = _validate_positive_int(nx, "nx")
+        ny_val = _validate_positive_int(ny, "ny")
         params: dict[str, Any] = {
-            "nx": int(nx),
-            "ny": int(ny),
+            "nx": nx_val,
+            "ny": ny_val,
             "components": list(components),
         }
         if field is not None:
