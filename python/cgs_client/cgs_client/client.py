@@ -97,6 +97,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "galapy",
     "galpy-gala",
     "gizmo-fire",
+    "grizli",
     "halotools",
     "halox",
     "lenstronomy",
@@ -1330,6 +1331,20 @@ class CgsClient:
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("halox", body)
+
+    def grizli_status(self) -> dict[str, Any]:
+        """Query Dual-Engine grizli JWST/HST slitless grism bridge readiness (`GET /api/toolkits/grizli/status`)."""
+        return self.toolkit_status("grizli")
+
+    def grizli_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine grizli multi-PA 2D grism forward-modeling, p(z) fitting, and 2D line maps."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("grizli", body)
 
     def msaexp_status(self) -> dict[str, Any]:
         """Query Dual-Engine msaexp JWST NIRSpec MSA bridge readiness (`GET /api/toolkits/msaexp/status`)."""

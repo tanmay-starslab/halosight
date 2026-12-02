@@ -983,6 +983,48 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     ],
   },
   {
+    id: 'grizli',
+    name: 'grizli (JWST/HST Slitless Grism)',
+    domain: 'synthetic-spectra',
+    domainLabel: 'JWST/HST Slitless Grism Spectroscopy',
+    summary:
+      'JWST NIRISS (GR150R/C), NIRCam WFSS, and HST WFC3 (G102/G141) multi-PA 2D dispersed grism beam forward-modeling, contamination subtraction, joint 2D p(z) fitting, and 2D emission-line maps.',
+    citation: 'Brammer (2019), ASCL 1905.001 (gbrammer/grizli); Brammer & Matharu (2021), Zenodo',
+    bibtex: `@software{Brammer2019grizli,
+  author    = {Brammer, Gabriel},
+  title     = {Grizli: Grism redshift and line analysis software},
+  year      = {2019},
+  publisher = {Astrophysics Source Code Library},
+  eid       = {ascl:1905.001},
+  url       = {https://github.com/gbrammer/grizli}
+}`,
+    nativeEngineLabel: 'Instant Rust JWST/HST Grism Core',
+    externalCodeName: 'grizli (gbrammer/grizli)',
+    installCmd: 'pip install grizli astropy eazy',
+    canonicalDeckFilename: 'run_grizli.py',
+    supportsPopout: true,
+    deepLinkLabId: 'grizli',
+    keywords: [
+      'grizli',
+      'jwst',
+      'hst',
+      'niriss',
+      'gr150r',
+      'gr150c',
+      'nircam',
+      'wfss',
+      'wfc3',
+      'g102',
+      'g141',
+      'grism',
+      'slitless',
+      'contamination',
+      'pz',
+      'line-map',
+      'brammer',
+    ],
+  },
+  {
     id: 'rbcodes',
     name: 'rbcodes',
     domain: 'absorption-lines',
@@ -1941,6 +1983,16 @@ export function generateCanonicalDeckPreview(
         `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
         `masses = jnp.logspace(10.0, 15.5, 64)`,
         `jac_s8 = jax.jacfwd(lambda s8: jnp.log(hx_hmf.dn_dlnm(masses, z=${z.toFixed(4)}, sigma8=s8)))(0.8111)`,
+      ].join('\n');
+
+    case 'grizli':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge: gbrammer/grizli)`,
+        `from grizli import multifit, utils`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `mb = multifit.MultiBeam("${target}_00001.beams.fits", fcontam=0.2, psf=True)`,
+        `t0 = utils.load_templates(fwhm=1200, line_complexes=True)`,
+        `fit = mb.fit_redshift(zr=[${Math.max(0.1, z - 0.8).toFixed(2)}, ${(z + 0.8).toFixed(2)}], t0=t0)`,
       ].join('\n');
 
     case 'msaexp':

@@ -327,11 +327,11 @@ function ensureStyles(): void {
 }
 .msaexp-btn:hover { border-color: #38bdf8; }
 .msaexp-btn-primary {
-  background: #0284c7;
+  background: #0369a1;
   border-color: #38bdf8;
   color: #ffffff;
 }
-.msaexp-btn-primary:hover { background: #0369a1; }
+.msaexp-btn-primary:hover { background: #075985; }
 .msaexp-body {
   display: grid;
   grid-template-columns: 310px 1fr;
@@ -378,7 +378,7 @@ function ensureStyles(): void {
   cursor: pointer;
 }
 .msaexp-preset-btn.active {
-  background: #0284c7;
+  background: #0369a1;
   border-color: #38bdf8;
   color: #ffffff;
 }

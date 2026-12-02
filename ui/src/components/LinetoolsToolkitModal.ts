@@ -295,9 +295,12 @@ function ensureStyles(): void {
   cursor: pointer;
 }
 .lt-tk-btn.primary {
-  background: #0284c7;
+  background: #0369a1;
   border-color: #38bdf8;
   color: #ffffff;
+}
+.lt-tk-btn.primary:hover {
+  background: #075985;
 }
 .lt-tk-btn:focus-visible,
 .lt-tk-tab:focus-visible,

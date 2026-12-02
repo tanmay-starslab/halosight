@@ -414,12 +414,12 @@ function ensureStyles(): void {
   border-color: rgba(56, 189, 248, 0.65);
 }
 .vf-tk-btn.primary {
-  background: #0284c7;
+  background: #0369a1;
   border-color: #38bdf8;
   color: #ffffff;
 }
 .vf-tk-btn.primary:hover {
-  background: #0369a1;
+  background: #075985;
 }
 .vf-tk-btn:focus-visible,
 .vf-tk-input:focus-visible,
@@ -666,6 +666,27 @@ function ensureStyles(): void {
 }
 
 /* Light Theme WCAG 2.2 AA Overrides (>= 4.5:1 contrast) */
+[data-theme="light"] .vf-tk-btn {
+  background: #f5f5f0;
+  color: #111318;
+  border-color: #cbd5e1;
+}
+[data-theme="light"] .vf-tk-btn:hover {
+  background: #eaeae2;
+  border-color: #0369a1;
+}
+[data-theme="light"] .vf-tk-btn.primary {
+  background: #0369a1;
+  border-color: #0369a1;
+  color: #ffffff;
+}
+[data-theme="light"] .vf-tk-btn.primary:hover {
+  background: #075985;
+}
+[data-theme="light"] .vf-tk-section {
+  background: #f8f8f4;
+  border-color: #d6d6ce;
+}
 [data-theme="light"] .vf-tk-badge {
   background: #e0f2fe;
   color: #0c4a6e;
@@ -677,17 +698,17 @@ function ensureStyles(): void {
   border-color: #6ee7b7;
 }
 [data-theme="light"] .vf-tk-kpi {
-  background: #f8fafc;
-  border-color: #cbd5e1;
+  background: #f8f8f4;
+  border-color: #d6d6ce;
 }
 [data-theme="light"] .vf-tk-tab[aria-selected="true"] {
   background: #e0f2fe;
-  border-color: #0284c7;
+  border-color: #0369a1;
   color: #0c4a6e;
 }
 [data-theme="light"] .vf-tk-line-pill[aria-pressed="true"] {
   background: #e0f2fe;
-  border-color: #0284c7;
+  border-color: #0369a1;
   color: #0c4a6e;
 }
 [data-theme="light"] .vf-tk-canvas-card {
