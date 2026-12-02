@@ -223,6 +223,7 @@ export interface CommandPaletteActions {
   onOpenProspectorToolkit?: () => void;
   onOpenPynbodyToolkit?: () => void;
   onOpenPynebToolkit?: () => void;
+  onOpenUpstreamRtWorkbench?: () => void;
   onOpenRadexToolkit?: () => void;
   onOpenRamsesToolkit?: () => void;
   onOpenReboundToolkit?: () => void;
@@ -1330,6 +1331,15 @@ export class CommandPalette {
       'pyneb toolkit dual engine nebular diagnostics oiii nii sii temperature density abundance icf',
       31,
       () => this.extraActions.onOpenPynebToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Upstream Photoionization & RT Workbench',
+      'CLOUDY, PyNeb, RASCAS, Powderday, THOR, and SMART native deck generator and runner',
+      'upstream rt photoionization cloudy pyneb rascas powderday thor smart deck cooling',
+      31,
+      () => this.extraActions.onOpenUpstreamRtWorkbench?.(),
     );
     this.pushItem(
       items,

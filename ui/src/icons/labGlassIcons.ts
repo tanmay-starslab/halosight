@@ -1046,6 +1046,18 @@ const LAB_GLASS_SPECS: Readonly<Record<string, LabGlassSpec>> = {
       <line x1="22.5" y1="31" x2="31.5" y2="31" stroke="#38bdf8" stroke-width="2.1" stroke-linecap="round"/>
     `,
   },
+
+  'upstream-rt-workbench': {
+    palette: PAL_PRISM_CYAN,
+    renderArtwork: (p) => `
+      <polygon points="24,10 37,33 11,33" fill="none" stroke="url(#${p}-fg1)" stroke-width="1.7" stroke-linejoin="round"/>
+      <line x1="8" y1="24" x2="18.5" y2="21.5" stroke="#fde68a" stroke-width="1.8" stroke-linecap="round"/>
+      <line x1="29.5" y1="20.5" x2="40" y2="16" stroke="#38bdf8" stroke-width="1.6" stroke-linecap="round"/>
+      <line x1="30.5" y1="23.5" x2="40.5" y2="24" stroke="#34d399" stroke-width="1.6" stroke-linecap="round"/>
+      <line x1="29.5" y1="26.5" x2="40" y2="32" stroke="#f472b6" stroke-width="1.6" stroke-linecap="round"/>
+      <circle cx="24" cy="24" r="3" fill="url(#${p}-fg2)"/>
+    `,
+  },
 };
 
 export const SCIENCE_LAB_GLASS_IDS: readonly string[] = Object.keys(LAB_GLASS_SPECS);

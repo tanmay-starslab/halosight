@@ -96,6 +96,7 @@ export type LabHubActionKey =
   | 'onOpenStellarWind'
   | 'onOpenEazySextractor'
   | 'onOpenPynebToolkit'
+  | 'onOpenUpstreamRtWorkbench'
   | 'onOpenXrismSz'
   | 'onOpenGwSmbh'
   | 'onOpenAgnSmbh'
@@ -842,6 +843,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'jwst-prism',
     keywords: ['pyneb', 'nebular', 'oiii', 'nii', 'sii', 'oii', 'ariv', 'abundance', 'icf'],
+  },
+  {
+    id: 'upstream-rt-workbench',
+    actionKey: 'onOpenUpstreamRtWorkbench',
+    title: 'Upstream RT & Photoionization Workbench',
+    description: 'Generate native decks and execute local CLOUDY, PyNeb, RASCAS, Powderday, THOR, and SMART pipelines.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['cloudy', 'pyneb', 'rascas', 'powderday', 'thor', 'smart', 'photoionization', 'radiative transfer', 'upstream', 'deck'],
   },
 
   // 3. High-Energy & Clusters (12)

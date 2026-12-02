@@ -1101,6 +1101,7 @@ function bootstrap(): void {
   let openCosmicRays = (): void => {};
   let openChemEvo = (): void => {};
   let openPynebToolkit = (): void => {};
+  let openUpstreamRtWorkbench = (): void => {};
   let openXrismSz = (): void => {};
   let openJwstNebular = (): void => {};
   let openGwSmbh = (): void => {};
@@ -1500,6 +1501,12 @@ function bootstrap(): void {
     'pynebToolkit',
     () => import('./components/PynebToolkitModal'),
     (m) => new m.PynebToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const upstreamRtWorkbenchModal = createLazyModal(
+    'upstreamRtWorkbench',
+    () => import('./components/UpstreamRtWorkbenchModal'),
+    (m) => new m.UpstreamRtWorkbenchModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const xspecToolkitModal = createLazyModal(
@@ -3410,6 +3417,10 @@ function bootstrap(): void {
       case 'pyneb':
         openPynebToolkit();
         return true;
+      case 'upstream-rt-workbench':
+      case 'upstream-rt':
+        openUpstreamRtWorkbench();
+        return true;
       case 'cigale':
       case 'cigale-toolkit':
       case 'pcigale':
@@ -4647,6 +4658,10 @@ function bootstrap(): void {
     void pynebToolkitModal.open();
   };
 
+  openUpstreamRtWorkbench = () => {
+    void upstreamRtWorkbenchModal.open();
+  };
+
   openJwstNebular = () => {
     void jwstNebularModal.open();
   };
@@ -5692,6 +5707,7 @@ function bootstrap(): void {
       onOpenProspectorToolkit: () => openProspectorToolkit(),
       onOpenPynbodyToolkit: () => openPynbodyToolkit(),
       onOpenPynebToolkit: () => openPynebToolkit(),
+      onOpenUpstreamRtWorkbench: () => openUpstreamRtWorkbench(),
       onOpenRadexToolkit: () => openRadexToolkit(),
       onOpenRamsesToolkit: () => openRamsesToolkit(),
       onOpenReboundToolkit: () => openReboundToolkit(),
@@ -5848,6 +5864,7 @@ function bootstrap(): void {
     onOpenStellarWind: () => openStellarWind(),
     onOpenEazySextractor: () => openEazySextractor(),
     onOpenPynebToolkit: () => openPynebToolkit(),
+    onOpenUpstreamRtWorkbench: () => openUpstreamRtWorkbench(),
     onOpenXrismSz: () => openXrismSz(),
     onOpenGwSmbh: () => openGwSmbh(),
     onOpenAgnSmbh: () => openAgnSmbh(),
