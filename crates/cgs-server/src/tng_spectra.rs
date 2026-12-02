@@ -1443,11 +1443,27 @@ fn build_no_redirect_client(timeout: Duration) -> Result<reqwest::Client, ApiErr
     reqwest::Client::builder()
         .user_agent(format!("cosmic-gas-studio/{ENGINE_VERSION}"))
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(crate::security::global_ip_dns_resolver())
         .timeout(timeout)
         .build()
         .map_err(|e| {
             ApiError::internal(format!(
                 "Failed to build HTTP client: {}",
+                e.without_url()
+            ))
+        })
+}
+
+fn build_loopback_no_redirect_client(timeout: Duration) -> Result<reqwest::Client, ApiError> {
+    reqwest::Client::builder()
+        .user_agent(format!("cosmic-gas-studio/{ENGINE_VERSION}"))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| {
+            ApiError::internal(format!(
+                "Failed to build loopback HTTP client: {}",
                 e.without_url()
             ))
         })
@@ -1484,6 +1500,12 @@ async fn send_tng_get_following_allowlisted_redirects(
         .map_err(|_| ApiError::bad_request("Failed to construct TNG spectra API URL"))?;
 
     let client = build_no_redirect_client(timeout)?;
+    let loopback_base = crate::security::is_loopback_url(&allowed_base);
+    let loopback_client = if loopback_base {
+        Some(build_loopback_no_redirect_client(timeout)?)
+    } else {
+        None
+    };
 
     for hop in 0..=MAX_REDIRECT_HOPS {
         let host = current
@@ -1495,8 +1517,14 @@ async fn send_tng_get_following_allowlisted_redirects(
             && (same_origin || (current.scheme() == "https" && is_tng_project_host(&host)));
         let send_key_first = may_send_key && (hop == 0 || !url_has_signed_token(&current));
 
+        let hop_client = if loopback_base && crate::security::is_loopback_url(&current) {
+            loopback_client.as_ref().unwrap_or(&client)
+        } else {
+            &client
+        };
+
         let send_once = |with_key: bool| {
-            let mut req = client.get(current.clone());
+            let mut req = hop_client.get(current.clone());
             if with_key {
                 if let Some(k) = api_key {
                     req = req.header("api-key", k);
@@ -1664,7 +1692,10 @@ fn locate_tng_spectra_bridge_script() -> Option<PathBuf> {
     candidates.into_iter().find(|c| c.is_file())
 }
 
-fn validate_local_hdf5_path_blocking(raw_path: &str) -> Result<PathBuf, ApiError> {
+fn validate_local_hdf5_path_blocking(
+    raw_path: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, ApiError> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err(ApiError::bad_request("`path` must not be empty"));
@@ -1674,18 +1705,17 @@ fn validate_local_hdf5_path_blocking(raw_path: &str) -> Result<PathBuf, ApiError
             "`path` contains disallowed control characters",
         ));
     }
-    let path = PathBuf::from(trimmed);
-    if path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(ApiError::bad_request(
-            "`path` must not contain parent directory (`..`) traversal components",
-        ));
-    }
-    let canonical = std::fs::canonicalize(&path).map_err(|_| {
-        ApiError::not_found(format!("Local SALSA HDF5 file not found: {trimmed}"))
-    })?;
+    let canonical = crate::security::validate_confined_local_path(trimmed, allowed_roots, true)
+        .map_err(|msg| {
+            if msg.contains("not found or inaccessible") {
+                ApiError::not_found(format!(
+                    "Local SALSA HDF5 file '{}' not found",
+                    crate::security::sanitized_path_label(Path::new(trimmed))
+                ))
+            } else {
+                ApiError::bad_request(msg)
+            }
+        })?;
     let ext = canonical
         .extension()
         .and_then(|s| s.to_str())
@@ -2342,8 +2372,10 @@ pub async fn tng_spectra_fetch_handler(
                 })?;
                 if let Some(local_path) = req.local_path.as_deref() {
                     let lp = local_path.to_string();
+                    let allowed_roots =
+                        crate::security::allowed_data_roots(Some(state.cache.root()), false);
                     let nearest_idx = tokio::task::spawn_blocking(move || {
-                        let canonical = validate_local_hdf5_path_blocking(&lp)?;
+                        let canonical = validate_local_hdf5_path_blocking(&lp, &allowed_roots)?;
                         let args = vec![
                             "--match-subhalo".to_string(),
                             canonical.display().to_string(),
@@ -2430,8 +2462,10 @@ pub async fn tng_spectra_fetch_handler(
                     ResolvedIndex::Concrete(first.ray_index)
                 } else if let Some(local_path) = req.local_path.as_deref() {
                     let lp = local_path.to_string();
+                    let allowed_roots =
+                        crate::security::allowed_data_roots(Some(state.cache.root()), false);
                     let nearest_idx = tokio::task::spawn_blocking(move || {
-                        let canonical = validate_local_hdf5_path_blocking(&lp)?;
+                        let canonical = validate_local_hdf5_path_blocking(&lp, &allowed_roots)?;
                         let args = vec![
                             "--match-subhalo".to_string(),
                             canonical.display().to_string(),
@@ -2483,8 +2517,9 @@ pub async fn tng_spectra_fetch_handler(
             ResolvedIndex::Random => 0,
         };
         let lp = local_path.to_string();
+        let allowed_roots = crate::security::allowed_data_roots(Some(state.cache.root()), false);
         let raw_json = tokio::task::spawn_blocking(move || {
-            let canonical = validate_local_hdf5_path_blocking(&lp)?;
+            let canonical = validate_local_hdf5_path_blocking(&lp, &allowed_roots)?;
             let args = vec![
                 "--extract".to_string(),
                 canonical.display().to_string(),
@@ -2745,8 +2780,10 @@ async fn compute_tng_spectra_sightlines(
     let cache_root = tng_spectra_cache_dir(state);
     let resolved_local_hdf5: Option<PathBuf> = if let Some(lp) = req.local_path.as_deref() {
         let lp_owned = lp.to_string();
-        let canonical =
-            tokio::task::spawn_blocking(move || validate_local_hdf5_path_blocking(&lp_owned))
+        let allowed_roots = crate::security::allowed_data_roots(Some(state.cache.root()), false);
+        let canonical = tokio::task::spawn_blocking(move || {
+            validate_local_hdf5_path_blocking(&lp_owned, &allowed_roots)
+        })
                 .await
                 .map_err(|e| ApiError::internal(format!("Path validation task failed: {e}")))??;
         Some(canonical)
@@ -3010,6 +3047,7 @@ async fn compute_tng_spectra_sightlines(
 /// Loads, inspects, matches, or extracts from a user-supplied local SALSA HDF5 file via
 /// `scripts/tng_spectra_bridge.py` in `tokio::task::spawn_blocking`.
 pub async fn tng_spectra_load_local_handler(
+    State(state): State<AppState>,
     Json(req): Json<TngSpectraLoadLocalRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let action = match req.action.as_deref() {
@@ -3026,8 +3064,10 @@ pub async fn tng_spectra_load_local_handler(
     }
 
     let raw_path = req.path.clone();
-    let canonical =
-        tokio::task::spawn_blocking(move || validate_local_hdf5_path_blocking(&raw_path))
+    let allowed_roots = crate::security::allowed_data_roots(Some(state.cache.root()), false);
+    let canonical = tokio::task::spawn_blocking(move || {
+        validate_local_hdf5_path_blocking(&raw_path, &allowed_roots)
+    })
             .await
             .map_err(|e| ApiError::internal(format!("Path validation task failed: {e}")))??;
 
@@ -6205,5 +6245,64 @@ with h5py.File({:?}, "w") as f:
         let redacted = strip_url_query_strings("λ=1215Å TOKEN=abc123&ok=1 — end");
         assert!(redacted.contains("TOKEN=<redacted>"));
         assert!(!redacted.contains("abc123"));
+    }
+
+    #[test]
+    fn validate_local_hdf5_path_confines_roots_blocks_dash_and_redacts_404() {
+        let base = crate::test_temp::unique_test_dir("cgs-w72e-salsa-confinement");
+        let allowed = base.join("allowed");
+        let outside = base.join("outside_secret_dir");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let inside = allowed.join("salsa.hdf5");
+        let outside_file = outside.join("secret.hdf5");
+        let dash = allowed.join("-salsa.hdf5");
+        std::fs::write(&inside, b"h5").unwrap();
+        std::fs::write(&outside_file, b"h5").unwrap();
+        std::fs::write(&dash, b"h5").unwrap();
+
+        let roots = vec![std::fs::canonicalize(&allowed).unwrap()];
+        assert!(validate_local_hdf5_path_blocking(inside.to_str().unwrap(), &roots).is_ok());
+
+        let out_err = validate_local_hdf5_path_blocking(outside_file.to_str().unwrap(), &roots)
+            .expect_err("outside-root file must be rejected");
+        assert_eq!(out_err.status, StatusCode::BAD_REQUEST);
+        assert!(!out_err.message.contains("outside_secret_dir"));
+
+        let dash_err = validate_local_hdf5_path_blocking(dash.to_str().unwrap(), &roots)
+            .expect_err("leading-dash file must be rejected");
+        assert_eq!(dash_err.status, StatusCode::BAD_REQUEST);
+
+        let missing_err = validate_local_hdf5_path_blocking(
+            "/nonexistent_secret_prefix/missing_salsa.hdf5",
+            &roots,
+        )
+        .expect_err("missing file must return 404");
+        assert_eq!(missing_err.status, StatusCode::NOT_FOUND);
+        assert!(
+            !missing_err.message.contains("nonexistent_secret_prefix"),
+            "404 error must redact host directory prefix: {}",
+            missing_err.message
+        );
+        assert!(missing_err.message.contains("missing_salsa.hdf5"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn tng_spectra_default_client_pins_global_dns_and_blocks_loopback() {
+        let client = build_no_redirect_client(Duration::from_secs(2))
+            .ok()
+            .expect("build_no_redirect_client");
+        let err = client
+            .get("http://localhost:1/")
+            .send()
+            .await
+            .expect_err("default no-redirect client must block localhost via GlobalIpDnsResolver");
+        assert!(
+            err.to_string().contains("blocked") || err.is_connect(),
+            "expected DNS/connect block, got: {err}"
+        );
     }
 }

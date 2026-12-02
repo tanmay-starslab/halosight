@@ -23,7 +23,7 @@ use cgs_core::perf_accel::{
     EndpointFamilyLatency, StreamingPlanRequest,
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Component, Path};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -378,17 +378,8 @@ pub async fn perf_benchmark_handler(
     }
 }
 
-fn validate_plan_path(raw: &str) -> Result<(), &'static str> {
-    if raw.contains('\0') {
-        return Err("Path contains invalid null byte");
-    }
-    if Path::new(raw)
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err("Parent directory traversal ('..') is not permitted in snapshot path");
-    }
-    Ok(())
+fn validate_plan_path(raw: &str, allowed_roots: &[PathBuf]) -> Result<PathBuf, String> {
+    crate::security::validate_confined_local_path(raw, allowed_roots, true)
 }
 
 /// `POST /api/perf/hdf5-plan`
@@ -396,15 +387,34 @@ pub async fn perf_hdf5_plan_handler(
     State(state): State<AppState>,
     payload: Option<Json<StreamingPlanRequest>>,
 ) -> Response {
-    let req = payload.map_or_else(StreamingPlanRequest::default, |Json(r)| r);
+    let mut req = payload.map_or_else(StreamingPlanRequest::default, |Json(r)| r);
 
-    if let Some(p) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Err(msg) = validate_plan_path(p) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": msg })),
-            )
-                .into_response();
+    if let Some(p) = req
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+    {
+        let allowed_roots = crate::security::allowed_data_roots(Some(state.cache.root()), false);
+        match tokio::task::spawn_blocking(move || validate_plan_path(&p, &allowed_roots)).await {
+            Ok(Ok(canonical)) => {
+                req.path = Some(canonical.to_string_lossy().into_owned());
+            }
+            Ok(Err(msg)) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": msg })),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("Path validation worker failed: {e}") })),
+                )
+                    .into_response();
+            }
         }
     }
 
@@ -551,5 +561,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn validate_plan_path_confines_to_allowed_roots_and_blocks_dash_and_symlink() {
+        let base = crate::test_temp::unique_test_dir("cgs-w72e-perf-confinement");
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let inside_file = allowed.join("snap.hdf5");
+        let outside_file = outside.join("secret.hdf5");
+        let dash_file = allowed.join("-snap.hdf5");
+        std::fs::write(&inside_file, b"test").unwrap();
+        std::fs::write(&outside_file, b"secret").unwrap();
+        std::fs::write(&dash_file, b"dash").unwrap();
+
+        let roots = vec![std::fs::canonicalize(&allowed).unwrap()];
+        assert!(super::validate_plan_path(inside_file.to_str().unwrap(), &roots).is_ok());
+
+        let out_err = super::validate_plan_path(outside_file.to_str().unwrap(), &roots)
+            .expect_err("outside-root file must be rejected");
+        assert!(out_err.contains("outside allowed data roots"), "got: {out_err}");
+        assert!(!out_err.contains("outside/"), "must redact host path: {out_err}");
+
+        let dash_err = super::validate_plan_path(dash_file.to_str().unwrap(), &roots)
+            .expect_err("leading-dash filename must be rejected");
+        assert!(dash_err.contains("'-'"), "got: {dash_err}");
+
+        #[cfg(unix)]
+        {
+            let link = allowed.join("escape.hdf5");
+            std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+            let link_err = super::validate_plan_path(link.to_str().unwrap(), &roots)
+                .expect_err("escaping symlink must be rejected");
+            assert!(link_err.contains("outside allowed data roots"), "got: {link_err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

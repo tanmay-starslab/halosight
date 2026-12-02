@@ -443,8 +443,48 @@ pub async fn pyneb_toolkit_status_handler() -> Json<PynebExternalEngineStatus> {
     Json(probe_local_pyneb().await)
 }
 
+fn validate_pyneb_request(req: &PynebToolkitRequest) -> Result<(), String> {
+    let ratios = [
+        ("ratio_o3_4363_5007", req.ratio_o3_4363_5007),
+        ("ratio_n2_5755_6584", req.ratio_n2_5755_6584),
+        ("ratio_s2_6716_6731", req.ratio_s2_6716_6731),
+        ("ratio_o2_3729_3726", req.ratio_o2_3729_3726),
+        ("ratio_ar4_4711_4740", req.ratio_ar4_4711_4740),
+    ];
+    for (name, val) in ratios {
+        if !val.is_finite() || val <= 0.0 {
+            return Err(format!(
+                "Diagnostic line ratio '{name}' must be a finite positive number (> 0), got {val}"
+            ));
+        }
+    }
+    let fluxes = [
+        ("flux_o3_5007_hb", req.flux_o3_5007_hb),
+        ("flux_o2_3727_hb", req.flux_o2_3727_hb),
+        ("flux_n2_6584_hb", req.flux_n2_6584_hb),
+        ("flux_s2_6724_hb", req.flux_s2_6724_hb),
+        ("flux_he2_4686_hb", req.flux_he2_4686_hb),
+    ];
+    for (name, val) in fluxes {
+        if !val.is_finite() || val < 0.0 {
+            return Err(format!(
+                "Line intensity '{name}' must be a finite non-negative number (>= 0), got {val}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Handler for `POST /api/toolkits/pyneb/run`.
 pub async fn pyneb_toolkit_run_handler(Json(req): Json<PynebToolkitRequest>) -> Response {
+    if let Err(msg) = validate_pyneb_request(&req) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
+
     let req_native = req.clone();
     let mut response = match tokio::task::spawn_blocking(move || run_pyneb_toolkit(&req_native))
         .await
@@ -631,5 +671,46 @@ mod tests {
 
         bad.ratio_o3_4363_5007 = -0.01;
         assert!(clamped_pyneb_cross_tem_den_ratios(&bad).is_err());
+    }
+
+    #[tokio::test]
+    async fn pyneb_run_handler_rejects_invalid_ratios_and_fluxes_with_400() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let state = crate::AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-w72e-pyneb-test"),
+        );
+        let app = crate::build_router(state);
+
+        for bad_body in [
+            r#"{"ratio_o3_4363_5007": 0.0}"#,
+            r#"{"ratio_n2_5755_6584": -0.02}"#,
+            r#"{"ratio_s2_6716_6731": -1.0}"#,
+            r#"{"ratio_o2_3729_3726": 0.0}"#,
+            r#"{"ratio_ar4_4711_4740": -0.5}"#,
+            r#"{"flux_o3_5007_hb": -1.0}"#,
+            r#"{"flux_he2_4686_hb": -0.1}"#,
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/pyneb/run")
+                        .header("content-type", "application/json")
+                        .body(Body::from(bad_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for body {bad_body}"
+            );
+        }
     }
 }

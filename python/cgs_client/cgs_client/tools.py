@@ -921,6 +921,19 @@ def load_user_tools_module(
 # ---------------------------------------------------------------------------
 
 
+_MIN_LOG10_MHALO_MSUN = -5.0
+_MAX_LOG10_MHALO_MSUN = 25.0
+
+
+def _require_finite(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a finite number, got {val!r}")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite, got {val!r}")
+    return fval
+
+
 @halosight_tool(
     name="compute_rest_wavelength",
     description="Convert an observed-frame wavelength (Angstroms) to rest-frame wavelength at redshift z.",
@@ -936,6 +949,10 @@ def compute_rest_wavelength(
         observed_wavelength_angstrom: Observed wavelength in Angstroms (must be > 0).
         redshift: Cosmological or absorber redshift z (must be > -1).
     """
+    observed_wavelength_angstrom = _require_finite(
+        observed_wavelength_angstrom, "observed_wavelength_angstrom"
+    )
+    redshift = _require_finite(redshift, "redshift")
     if observed_wavelength_angstrom <= 0.0:
         raise ValueError("observed_wavelength_angstrom must be > 0")
     if redshift <= -1.0:
@@ -973,6 +990,17 @@ def virial_radius_kpc(
         omega_m: Present-day matter density parameter Omega_m (default 0.3089).
         omega_lambda: Dark energy density parameter Omega_Lambda (default 0.6911).
     """
+    log10_mhalo_msun = _require_finite(log10_mhalo_msun, "log10_mhalo_msun")
+    redshift = _require_finite(redshift, "redshift")
+    overdensity = _require_finite(overdensity, "overdensity")
+    h0_kms_mpc = _require_finite(h0_kms_mpc, "h0_kms_mpc")
+    omega_m = _require_finite(omega_m, "omega_m")
+    omega_lambda = _require_finite(omega_lambda, "omega_lambda")
+
+    if log10_mhalo_msun < _MIN_LOG10_MHALO_MSUN or log10_mhalo_msun > _MAX_LOG10_MHALO_MSUN:
+        raise ValueError(
+            f"log10_mhalo_msun must be in [{_MIN_LOG10_MHALO_MSUN}, {_MAX_LOG10_MHALO_MSUN}]"
+        )
     if redshift < 0.0:
         raise ValueError("redshift must be >= 0")
     if overdensity <= 0.0 or h0_kms_mpc <= 0.0:
@@ -1020,6 +1048,11 @@ def equiv_width_to_linear_log_n(
         rest_wavelength_angstrom: Rest-frame transition wavelength in Angstroms (must be > 0).
         oscillator_strength: Atomic oscillator strength f_lu (dimensionless, must be > 0).
     """
+    rest_ew_angstrom = _require_finite(rest_ew_angstrom, "rest_ew_angstrom")
+    rest_wavelength_angstrom = _require_finite(
+        rest_wavelength_angstrom, "rest_wavelength_angstrom"
+    )
+    oscillator_strength = _require_finite(oscillator_strength, "oscillator_strength")
     if rest_ew_angstrom <= 0.0:
         raise ValueError("rest_ew_angstrom must be > 0")
     if rest_wavelength_angstrom <= 0.0:
