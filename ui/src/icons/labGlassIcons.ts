@@ -509,6 +509,17 @@ const LAB_GLASS_SPECS: Readonly<Record<string, LabGlassSpec>> = {
     `,
   },
 
+  'upstream-sed-workbench': {
+    palette: PAL_PRISM_CYAN,
+    renderArtwork: (p) => `
+      <path d="M8 32C12 20 17 14 23 19C28 23 33 15 40 27" fill="none" stroke="url(#${p}-fg1)" stroke-width="2.2" stroke-linecap="round"/>
+      <rect x="11" y="25" width="9" height="9" rx="2" fill="none" stroke="#38bdf8" stroke-width="1.4"/>
+      <circle cx="15.5" cy="29.5" r="2.2" fill="#38bdf8" fill-opacity="0.7"/>
+      <circle cx="24" cy="18.5" r="2.1" fill="#fbbf24"/>
+      <circle cx="34" cy="19.5" r="2.1" fill="#34d399"/>
+    `,
+  },
+
   'time-series': {
     palette: PAL_EMERALD_COSMO,
     renderArtwork: (p) => `
