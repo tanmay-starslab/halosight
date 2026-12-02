@@ -1,6 +1,7 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
+import { store } from '../state/store';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 
@@ -1247,6 +1248,59 @@ export class SwiftToolkitModal {
     }
   }
 
+  private getCanvasPalette(): {
+    isLight: boolean;
+    bg: string;
+    axis: string;
+    grid: string;
+    text: string;
+    muted: string;
+    legendBg: string;
+    legendBorder: string;
+    cyan: string;
+    emerald: string;
+    amber: string;
+    obs: string;
+    refLine: string;
+  } {
+    const isLight =
+      store.get().theme === 'light' ||
+      (typeof document !== 'undefined' &&
+        document.documentElement.getAttribute('data-theme') === 'light');
+    if (isLight) {
+      return {
+        isLight: true,
+        bg: '#ffffff',
+        axis: 'rgba(15, 23, 42, 0.36)',
+        grid: 'rgba(15, 23, 42, 0.08)',
+        text: '#0f172a',
+        muted: '#475569',
+        legendBg: 'rgba(255, 255, 255, 0.90)',
+        legendBorder: 'rgba(15, 23, 42, 0.16)',
+        cyan: '#0284c7',
+        emerald: '#059669',
+        amber: '#b45309',
+        obs: '#334155',
+        refLine: '#475569',
+      };
+    }
+    return {
+      isLight: false,
+      bg: '#0d1320',
+      axis: 'rgba(148, 163, 184, 0.35)',
+      grid: 'rgba(148, 163, 184, 0.10)',
+      text: '#cbd5e1',
+      muted: '#94a3b8',
+      legendBg: 'rgba(13, 19, 32, 0.84)',
+      legendBorder: 'rgba(148, 163, 184, 0.22)',
+      cyan: '#38bdf8',
+      emerald: '#34d399',
+      amber: '#f59e0b',
+      obs: '#e2e8f0',
+      refLine: '#94a3b8',
+    };
+  }
+
   private setupCanvas(canvas: HTMLCanvasElement | null): {
     ctx: CanvasRenderingContext2D;
     w: number;
@@ -1262,7 +1316,8 @@ export class SwiftToolkitModal {
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = '#0d1320';
+    const pal = this.getCanvasPalette();
+    ctx.fillStyle = pal.bg;
     ctx.fillRect(0, 0, w, h);
     return { ctx, w, h };
   }
@@ -1271,7 +1326,8 @@ export class SwiftToolkitModal {
     const setup = this.setupCanvas(canvas);
     if (!setup || !this.lastResult) return;
     const { ctx, w, h } = setup;
-    const pad = { l: 54, r: 18, t: 18, b: 40 };
+    const pal = this.getCanvasPalette();
+    const pad = { l: 58, r: 18, t: 18, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
 
@@ -1283,19 +1339,22 @@ export class SwiftToolkitModal {
     const toX = (x: number) => pad.l + ((x - xMin) / (xMax - xMin)) * pw;
     const toY = (y: number) => pad.t + ph - ((y - yMin) / (yMax - yMin)) * ph;
 
-    this.drawAxes(ctx, pad, pw, ph, 'log₁₀(M₅₀₀c / M☉)', 'f(<R₅₀₀c)');
+    this.drawAxes(ctx, pad, pw, ph, 'log₁₀(M₅₀₀c / M☉)', 'f(<R₅₀₀c)', {
+      xTicks: [12, 13, 14, 15].map((v) => ({ pos: (v - xMin) / (xMax - xMin), label: String(v) })),
+      yTicks: [0, 0.05, 0.10, 0.15].map((v) => ({ pos: (v - yMin) / (yMax - yMin), label: v.toFixed(2) })),
+    });
 
     // Cosmic Omega_b/Omega_m dashed line
     const yCos = toY(this.lastResult.kpi.cosmic_f_baryon);
     ctx.save();
     ctx.setLineDash([5, 4]);
-    ctx.strokeStyle = '#94a3b8';
+    ctx.strokeStyle = pal.refLine;
     ctx.beginPath();
     ctx.moveTo(pad.l, yCos);
     ctx.lineTo(pad.l + pw, yCos);
     ctx.stroke();
     ctx.restore();
-    ctx.fillStyle = '#94a3b8';
+    ctx.fillStyle = pal.muted;
     ctx.font = '11px monospace';
     ctx.fillText('Ωb/Ωm', pad.l + 6, yCos - 5);
 
@@ -1316,24 +1375,25 @@ export class SwiftToolkitModal {
       ctx.restore();
     };
 
-    drawCurve((p) => p.f_baryon, '#38bdf8');
-    drawCurve((p) => p.f_gas, '#34d399');
-    drawCurve((p) => p.f_star, '#f59e0b');
-    drawCurve((p) => p.f_gas_obs_fiducial, '#e2e8f0', true);
+    drawCurve((p) => p.f_baryon, pal.cyan);
+    drawCurve((p) => p.f_gas, pal.emerald);
+    drawCurve((p) => p.f_star, pal.amber);
+    drawCurve((p) => p.f_gas_obs_fiducial, pal.obs, true);
 
     // Target halo marker (clamped to plot domain so it never overlaps axis labels)
     const tx = toX(clamp(this.lastResult.log_m500c_msun, xMin, xMax));
     const ty = toY(clamp(this.lastResult.kpi.target_f_baryon_500c, yMin, yMax));
-    ctx.fillStyle = '#38bdf8';
+    ctx.fillStyle = pal.cyan;
     ctx.beginPath();
     ctx.arc(tx, ty, 5, 0, Math.PI * 2);
     ctx.fill();
 
-    this.drawLegend(ctx, pad.l + 8, pad.t + 14, [
-      { label: 'f_b (total)', color: '#38bdf8' },
-      { label: 'f_gas', color: '#34d399' },
-      { label: 'f_star', color: '#f59e0b' },
-      { label: 'Obs f_gas', color: '#e2e8f0' },
+    // Place legend in bottom-right clear of the cosmic Omega_b/Omega_m dashed line & label
+    this.drawLegend(ctx, pad.l + pw - 104, pad.t + ph - 62, [
+      { label: 'f_b (total)', color: pal.cyan },
+      { label: 'f_gas', color: pal.emerald },
+      { label: 'f_star', color: pal.amber },
+      { label: 'Obs f_gas', color: pal.obs },
     ]);
   }
 
@@ -1341,14 +1401,20 @@ export class SwiftToolkitModal {
     const setup = this.setupCanvas(canvas);
     if (!setup || !this.lastResult) return;
     const { ctx, w, h } = setup;
-    const pad = { l: 54, r: 18, t: 18, b: 40 };
+    const pal = this.getCanvasPalette();
+    const pad = { l: 58, r: 18, t: 18, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
 
-    const toX = (r: number) => pad.l + ((Math.log10(r) - Math.log10(0.1)) / (Math.log10(2.0) - Math.log10(0.1))) * pw;
+    const logMin = Math.log10(0.1);
+    const logMax = Math.log10(2.0);
+    const toX = (r: number) => pad.l + ((Math.log10(r) - logMin) / (logMax - logMin)) * pw;
     const toY = (y: number) => pad.t + ph - (y / 0.18) * ph;
 
-    this.drawAxes(ctx, pad, pw, ph, 'r / R₅₀₀c (log)', 'Cumulative f(<r)');
+    this.drawAxes(ctx, pad, pw, ph, 'r / R₅₀₀c (log)', 'Cumulative f(<r)', {
+      xTicks: [0.1, 0.3, 1.0, 2.0].map((r) => ({ pos: (Math.log10(r) - logMin) / (logMax - logMin), label: String(r) })),
+      yTicks: [0, 0.05, 0.10, 0.15].map((v) => ({ pos: v / 0.18, label: v.toFixed(2) })),
+    });
 
     const pts = this.lastResult.radial_baryon_profile;
     const drawCurve = (getY: (p: RadialBaryonPoint) => number, color: string) => {
@@ -1363,21 +1429,21 @@ export class SwiftToolkitModal {
       });
       ctx.stroke();
     };
-    drawCurve((p) => p.f_baryon_cum, '#38bdf8');
-    drawCurve((p) => p.f_gas_cum, '#34d399');
-    drawCurve((p) => p.f_star_cum, '#f59e0b');
+    drawCurve((p) => p.f_baryon_cum, pal.cyan);
+    drawCurve((p) => p.f_gas_cum, pal.emerald);
+    drawCurve((p) => p.f_star_cum, pal.amber);
 
     // Vertical R500c marker
     const x1 = toX(1.0);
     ctx.save();
     ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = '#94a3b8';
+    ctx.strokeStyle = pal.refLine;
     ctx.beginPath();
     ctx.moveTo(x1, pad.t);
     ctx.lineTo(x1, pad.t + ph);
     ctx.stroke();
     ctx.restore();
-    ctx.fillStyle = '#94a3b8';
+    ctx.fillStyle = pal.muted;
     ctx.font = '11px monospace';
     ctx.fillText('R₅₀₀c', x1 + 4, pad.t + 14);
   }
@@ -1386,14 +1452,18 @@ export class SwiftToolkitModal {
     const setup = this.setupCanvas(canvas);
     if (!setup || !this.lastResult) return;
     const { ctx, w, h } = setup;
-    const pad = { l: 54, r: 18, t: 18, b: 40 };
+    const pal = this.getCanvasPalette();
+    const pad = { l: 58, r: 18, t: 18, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
 
     const toX = (m: number) => pad.l + ((m - 8.0) / (12.2 - 8.0)) * pw;
     const toY = (lp: number) => pad.t + ph - ((lp - -6.5) / (-1.0 - -6.5)) * ph;
 
-    this.drawAxes(ctx, pad, pw, ph, 'log₁₀(M★ / M☉)', 'log₁₀ Φ [cMpc⁻³ dex⁻¹]');
+    this.drawAxes(ctx, pad, pw, ph, 'log₁₀(M★ / M☉)', 'log₁₀ Φ [cMpc⁻³ dex⁻¹]', {
+      xTicks: [8, 9, 10, 11, 12].map((v) => ({ pos: (v - 8.0) / (12.2 - 8.0), label: String(v) })),
+      yTicks: [-6, -5, -4, -3, -2, -1].map((v) => ({ pos: (v - -6.5) / (-1.0 - -6.5), label: String(v) })),
+    });
 
     const pts = this.lastResult.gsmf;
     const drawCurve = (getY: (p: GsmfPoint) => number, color: string, dashed = false) => {
@@ -1412,12 +1482,12 @@ export class SwiftToolkitModal {
       ctx.restore();
     };
 
-    drawCurve((p) => p.log_phi_model, '#38bdf8');
-    drawCurve((p) => p.log_phi_obs, '#e2e8f0', true);
+    drawCurve((p) => p.log_phi_model, pal.cyan);
+    drawCurve((p) => p.log_phi_obs, pal.obs, true);
 
-    this.drawLegend(ctx, pad.l + 8, pad.t + 14, [
-      { label: 'SWIFT Model', color: '#38bdf8' },
-      { label: 'GAMA z=0 Obs', color: '#e2e8f0' },
+    this.drawLegend(ctx, pad.l + 8, pad.t + 16, [
+      { label: 'SWIFT Model', color: pal.cyan },
+      { label: 'GAMA z=0 Obs', color: pal.obs },
     ]);
   }
 
@@ -1425,7 +1495,8 @@ export class SwiftToolkitModal {
     const setup = this.setupCanvas(canvas);
     if (!setup || !this.lastResult) return;
     const { ctx, w, h } = setup;
-    const pad = { l: 54, r: 18, t: 18, b: 40 };
+    const pal = this.getCanvasPalette();
+    const pad = { l: 58, r: 18, t: 18, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
 
@@ -1435,7 +1506,10 @@ export class SwiftToolkitModal {
       return pad.t + ph - ((lv - -3.5) / (-0.5 - -3.5)) * ph;
     };
 
-    this.drawAxes(ctx, pad, pw, ph, 'Redshift z', 'log₁₀ SFRD [M☉ yr⁻¹ cMpc⁻³]');
+    this.drawAxes(ctx, pad, pw, ph, 'Redshift z', 'log₁₀ SFRD [M☉ yr⁻¹ cMpc⁻³]', {
+      xTicks: [0, 2, 4, 6, 8, 10].map((v) => ({ pos: v / 10.0, label: String(v) })),
+      yTicks: [-3.5, -2.5, -1.5, -0.5].map((v) => ({ pos: (v - -3.5) / (-0.5 - -3.5), label: v.toFixed(1) })),
+    });
 
     const pts = this.lastResult.sfrd_history;
     const drawCurve = (getY: (p: SfrdPoint) => number, color: string, dashed = false) => {
@@ -1454,20 +1528,20 @@ export class SwiftToolkitModal {
       ctx.restore();
     };
 
-    drawCurve((p) => p.sfrd_model, '#34d399');
-    drawCurve((p) => p.sfrd_md14, '#e2e8f0', true);
+    drawCurve((p) => p.sfrd_model, pal.emerald);
+    drawCurve((p) => p.sfrd_md14, pal.obs, true);
 
     // Current redshift marker
     const curX = toX(this.lastResult.redshift);
     const curY = toY(this.lastResult.kpi.sfrd_at_z);
-    ctx.fillStyle = '#34d399';
+    ctx.fillStyle = pal.emerald;
     ctx.beginPath();
     ctx.arc(curX, curY, 5, 0, Math.PI * 2);
     ctx.fill();
 
-    this.drawLegend(ctx, pad.l + 8, pad.t + 14, [
-      { label: 'SWIFT SFRD(z)', color: '#34d399' },
-      { label: 'Madau & Dickinson (2014)', color: '#e2e8f0' },
+    this.drawLegend(ctx, pad.l + 8, pad.t + 16, [
+      { label: 'SWIFT SFRD(z)', color: pal.emerald },
+      { label: 'Madau & Dickinson (2014)', color: pal.obs },
     ]);
   }
 
@@ -1475,7 +1549,8 @@ export class SwiftToolkitModal {
     const setup = this.setupCanvas(canvas);
     if (!setup || !this.lastResult) return;
     const { ctx, w, h } = setup;
-    const pad = { l: 56, r: 20, t: 18, b: 42 };
+    const pal = this.getCanvasPalette();
+    const pad = { l: 58, r: 20, t: 18, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
 
@@ -1501,20 +1576,27 @@ export class SwiftToolkitModal {
       }
     }
 
-    this.drawAxes(ctx, pad, pw, ph, 'log₁₀(nH / cm⁻³)', 'log₁₀(T / K)');
+    const xTicks: Array<{ pos: number; label: string }> = [];
+    const yTicks: Array<{ pos: number; label: string }> = [];
+    for (let i = 0; i <= 4; i++) {
+      const f = i / 4;
+      xTicks.push({ pos: f, label: (pd.log_nh_min + f * (pd.log_nh_max - pd.log_nh_min)).toFixed(1) });
+      yTicks.push({ pos: f, label: (pd.log_t_min + f * (pd.log_t_max - pd.log_t_min)).toFixed(1) });
+    }
+    this.drawAxes(ctx, pad, pw, ph, 'log₁₀(nH / cm⁻³)', 'log₁₀(T / K)', { xTicks, yTicks });
 
     // Mark AGN heating Delta T
     const yAgn =
       pad.t + ph - ((this.req.agn_delta_t_log10 - pd.log_t_min) / (pd.log_t_max - pd.log_t_min)) * ph;
     ctx.save();
     ctx.setLineDash([5, 4]);
-    ctx.strokeStyle = '#fbbf24';
+    ctx.strokeStyle = pal.amber;
     ctx.beginPath();
     ctx.moveTo(pad.l, yAgn);
     ctx.lineTo(pad.l + pw, yAgn);
     ctx.stroke();
     ctx.restore();
-    ctx.fillStyle = '#fbbf24';
+    ctx.fillStyle = pal.amber;
     ctx.font = '11px monospace';
     ctx.fillText(`log₁₀(ΔT AGN / K) = ${fmtFinite(this.req.agn_delta_t_log10, 2)}`, pad.l + 8, yAgn - 5);
   }
@@ -1526,18 +1608,68 @@ export class SwiftToolkitModal {
     ph: number,
     xLabel: string,
     yLabel: string,
+    ticks?: {
+      xTicks?: Array<{ pos: number; label: string }>;
+      yTicks?: Array<{ pos: number; label: string }>;
+    },
   ): void {
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+    const pal = this.getCanvasPalette();
+    ctx.strokeStyle = pal.axis;
     ctx.lineWidth = 1;
     ctx.strokeRect(pad.l, pad.t, pw, ph);
 
-    ctx.fillStyle = '#cbd5e1';
+    if (ticks?.xTicks) {
+      ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      for (const tk of ticks.xTicks) {
+        if (tk.pos < 0 || tk.pos > 1) continue;
+        const x = pad.l + tk.pos * pw;
+        ctx.strokeStyle = pal.grid;
+        ctx.beginPath();
+        ctx.moveTo(x, pad.t);
+        ctx.lineTo(x, pad.t + ph);
+        ctx.stroke();
+        ctx.strokeStyle = pal.axis;
+        ctx.beginPath();
+        ctx.moveTo(x, pad.t + ph);
+        ctx.lineTo(x, pad.t + ph + 4);
+        ctx.stroke();
+        ctx.fillStyle = pal.muted;
+        ctx.fillText(tk.label, x, pad.t + ph + 6);
+      }
+    }
+
+    if (ticks?.yTicks) {
+      ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      for (const tk of ticks.yTicks) {
+        if (tk.pos < 0 || tk.pos > 1) continue;
+        const y = pad.t + ph - tk.pos * ph;
+        ctx.strokeStyle = pal.grid;
+        ctx.beginPath();
+        ctx.moveTo(pad.l, y);
+        ctx.lineTo(pad.l + pw, y);
+        ctx.stroke();
+        ctx.strokeStyle = pal.axis;
+        ctx.beginPath();
+        ctx.moveTo(pad.l - 4, y);
+        ctx.lineTo(pad.l, y);
+        ctx.stroke();
+        ctx.fillStyle = pal.muted;
+        ctx.fillText(tk.label, pad.l - 7, y);
+      }
+    }
+
+    ctx.fillStyle = pal.text;
     ctx.font = '11px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText(xLabel, pad.l + pw / 2, pad.t + ph + 28);
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText(xLabel, pad.l + pw / 2, pad.t + ph + 34);
 
     ctx.save();
-    ctx.translate(15, pad.t + ph / 2);
+    ctx.translate(14, pad.t + ph / 2);
     ctx.rotate(-Math.PI / 2);
     ctx.textAlign = 'center';
     ctx.fillText(yLabel, 0, 0);
@@ -1551,14 +1683,25 @@ export class SwiftToolkitModal {
     y: number,
     items: Array<{ label: string; color: string }>,
   ): void {
+    const pal = this.getCanvasPalette();
     ctx.font = '11px sans-serif';
+    const maxW = items.reduce((m, it) => Math.max(m, ctx.measureText(it.label).width), 0);
+    const boxW = maxW + 24;
+    const boxH = items.length * 14 + 8;
+    ctx.save();
+    ctx.fillStyle = pal.legendBg;
+    ctx.strokeStyle = pal.legendBorder;
+    ctx.lineWidth = 1;
+    ctx.fillRect(x - 5, y - 13, boxW, boxH);
+    ctx.strokeRect(x - 5, y - 13, boxW, boxH);
     let curY = y;
     for (const item of items) {
       ctx.fillStyle = item.color;
       ctx.fillRect(x, curY - 7, 10, 3);
-      ctx.fillStyle = '#e2e8f0';
+      ctx.fillStyle = pal.text;
       ctx.fillText(item.label, x + 14, curY);
       curY += 14;
     }
+    ctx.restore();
   }
 }

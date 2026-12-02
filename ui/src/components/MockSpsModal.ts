@@ -1583,14 +1583,14 @@ export class MockSpsModal {
     ctx.textAlign = 'left';
 
     // Axis titles
-    drawMathText(ctx, 'Rest Wavelength $\\lambda_{\\rm rest}$ (Å)', pad.l + pw * 0.36, h - 8, {
+    drawMathText(ctx, 'Rest Wavelength λ_{rest} (Å)', pad.l + pw * 0.36, h - 8, {
       color: th.text,
       font: `600 11.5px ${UI_SANS}`,
     });
     ctx.save();
     ctx.translate(15, pad.t + ph * 0.65);
     ctx.rotate(-Math.PI / 2);
-    drawMathText(ctx, 'Normalized $F_\\lambda / F_{5500}$', 0, 0, {
+    drawMathText(ctx, 'Normalized F_λ / F_{5500}', 0, 0, {
       color: th.text,
       font: `600 11.5px ${UI_SANS}`,
     });
@@ -1775,14 +1775,14 @@ export class MockSpsModal {
     }
     ctx.textAlign = 'left';
 
-    drawMathText(ctx, 'Balogh+99 $D_n(4000)$', pad.l + pw * 0.36, h - 8, {
+    drawMathText(ctx, 'Balogh+99 D_n(4000)', pad.l + pw * 0.36, h - 8, {
       color: th.text,
       font: `600 11.5px ${UI_SANS}`,
     });
     ctx.save();
     ctx.translate(15, pad.t + ph * 0.65);
     ctx.rotate(-Math.PI / 2);
-    drawMathText(ctx, 'Worthey+97 $\\mathrm{H}\\delta_A$ (Å)', 0, 0, {
+    drawMathText(ctx, 'Worthey+97 Hδ_A (Å)', 0, 0, {
       color: th.text,
       font: `600 11.5px ${UI_SANS}`,
     });
@@ -1910,14 +1910,14 @@ export class MockSpsModal {
     }
     ctx.textAlign = 'left';
 
-    drawMathText(ctx, "Thomas+03 $[\\mathrm{MgFe}]'$ (Å)", pad.l + pw * 0.30, h - 8, {
+    drawMathText(ctx, "Thomas+03 [MgFe]' (Å)", pad.l + pw * 0.30, h - 8, {
       color: th.text,
       font: `600 11.5px ${UI_SANS}`,
     });
     ctx.save();
     ctx.translate(15, pad.t + ph * 0.62);
     ctx.rotate(-Math.PI / 2);
-    drawMathText(ctx, 'Lick $\\mathrm{H}\\beta$ (Å)', 0, 0, {
+    drawMathText(ctx, 'Lick Hβ (Å)', 0, 0, {
       color: th.text,
       font: `600 11.5px ${UI_SANS}`,
     });
@@ -2022,7 +2022,7 @@ export class MockSpsModal {
       ctx.fillText(fmtSigned(zVal, 1), pad.l + pw + 6, pad.t + (ph * i) / 4 + 3.5);
     }
 
-    drawMathText(ctx, 'Normalized Radius $R / R_e$', pad.l + pw * 0.34, h - 8, {
+    drawMathText(ctx, 'Normalized Radius R / R_e', pad.l + pw * 0.34, h - 8, {
       color: th.text,
       font: `600 11.5px ${UI_SANS}`,
     });
@@ -2037,7 +2037,7 @@ export class MockSpsModal {
     ctx.save();
     ctx.translate(w - 10, pad.t + ph * 0.64);
     ctx.rotate(-Math.PI / 2);
-    drawMathText(ctx, '$[\\mathrm{Fe}/\\mathrm{H}]$ (dex)', 0, 0, {
+    drawMathText(ctx, '[Fe/H] (dex)', 0, 0, {
       color: th.emerald,
       font: `600 11px ${UI_SANS}`,
     });
@@ -2166,14 +2166,14 @@ export class MockSpsModal {
       ctx.fillText(`${Math.round(cv * 100)}%`, pad.l + pw + 6, pad.t + (ph * i) / 4 + 3.5);
     }
 
-    drawMathText(ctx, 'Lookback Time $t_{\\rm lookback}$ (Gyr)', pad.l + pw * 0.28, h - 8, {
+    drawMathText(ctx, 'Lookback Time t_{lookback} (Gyr)', pad.l + pw * 0.28, h - 8, {
       color: th.text,
       font: `600 11.5px ${UI_SANS}`,
     });
     ctx.save();
     ctx.translate(14, pad.t + ph * 0.68);
     ctx.rotate(-Math.PI / 2);
-    drawMathText(ctx, 'SFR ($M_\\odot\\,\\mathrm{yr}^{-1}$)', 0, 0, {
+    drawMathText(ctx, 'SFR (M_⊙ yr^{-1})', 0, 0, {
       color: th.cyan,
       font: `600 11px ${UI_SANS}`,
     });
@@ -2181,7 +2181,7 @@ export class MockSpsModal {
     ctx.save();
     ctx.translate(w - 9, pad.t + ph * 0.66);
     ctx.rotate(-Math.PI / 2);
-    drawMathText(ctx, 'Cumulative $M_\\star$', 0, 0, {
+    drawMathText(ctx, 'Cumulative M_★', 0, 0, {
       color: th.orange,
       font: `600 11px ${UI_SANS}`,
     });

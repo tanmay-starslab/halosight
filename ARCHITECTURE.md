@@ -1,9 +1,9 @@
-# Cosmic Gas Studio — System Architecture
+# HaloSight — System Architecture
 
-Cosmic Gas Studio is a unified astrophysical visualization and synthetic spectroscopy workstation structured around a strict separation between **pure-Rust physics compute (`cgs-core`)**, an **asynchronous HTTP/WebSocket workstation server (`cgs-server`)**, a **headless CLI (`cgs-cli`)**, and a **zero-framework TypeScript + WebGL2 frontend (`ui/` + `portals/unified3d/`)** packaged natively with **Tauri 2.0 (`src-tauri/`)**.
+HaloSight is a unified astrophysical visualization and synthetic spectroscopy workstation structured around a strict separation between **pure-Rust physics compute (`cgs-core`)**, an **asynchronous HTTP/WebSocket workstation server (`cgs-server`)**, a **headless CLI (`cgs-cli`)**, and a **zero-framework TypeScript + WebGL2 frontend (`ui/` + `portals/unified3d/`)** packaged natively with **Tauri 2.0 (`src-tauri/`)**.
 
 <div align="center">
-<img src="assets/diagrams/architecture.svg" alt="Cosmic Gas Studio four-tier architecture" width="960">
+<img src="assets/diagrams/architecture.svg" alt="HaloSight four-tier architecture" width="960">
 <br><sub>Source: <code>assets/diagrams/architecture.mmd</code></sub>
 </div>
 
@@ -43,7 +43,7 @@ Cosmic Gas Studio is a unified astrophysical visualization and synthetic spectro
 | `crates/cgs-server/src/lib.rs` | Axum 0.8 router, REST endpoints, `TNGS` v1/v2 binary decoder, HF SSD proxy, 10 s TTL-cached telemetry, `/ws/telemetry`, and static `ui/dist` + `portals/` serving. |
 | `crates/cgs-server/src/local_viz.rs` | Live `tng50-viz/2` manifest and gzipped `L0–L4` gas + `S0–S4` star cube server for local HDF5/FITS/NPZ datasets. |
 | `crates/cgs-server/src/live_rpc.rs` | Bidirectional JSON-RPC 2.0 WebSocket bridge (`/ws/live`, up to 16 clients, monotonic `sequence` `-32001 Superseded` guard, `float32` `(value, weight)` frame export, optional `CGS_LIVE_TOKEN` auth). |
-| `crates/cgs-cli/src/main.rs` | `cgs serve`, `cgs raycast [--latex|--json]`, and `cgs bench` CLI entrypoints. |
+| `crates/cgs-cli/src/main.rs` | `cgs serve`, `cgs raycast [--latex|--json]`, `cgs radial-stats [--latex|--csv|--json]`, and `cgs bench` CLI entrypoints. |
 
 ### Frontend & Native Desktop (`ui/`, `portals/`, `src-tauri/`)
 

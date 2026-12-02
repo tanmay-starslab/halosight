@@ -1718,8 +1718,11 @@ export function formatTickValue(v: number): string {
 }
 
 const cachedAnalysisPalette = createCachedThemePalette<AnalysisPalette>((isLight, cvd) => {
-  const cs = getComputedStyle(document.documentElement);
-  const css = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
+  const domIsLight =
+    typeof document !== 'undefined' &&
+    document.documentElement.getAttribute('data-theme') === 'light';
+  const cs = domIsLight === isLight ? getComputedStyle(document.documentElement) : null;
+  const css = (name: string, fallback: string) => (cs ? cs.getPropertyValue(name).trim() : '') || fallback;
   return {
     isLight,
     canvasBg: css('--canvas-bg', isLight ? '#ebebe5' : '#07080b'),
@@ -5710,12 +5713,14 @@ export class AnalysisView {
     w: number,
     h: number,
     isExport: boolean,
+    themeOverride?: 'light' | 'dark',
   ): void {
     const u = this.lastUpdate;
     if (!u) return;
 
     const st = u.state;
-    const pal = readAnalysisPalette(st.theme === 'light');
+    const isLight = themeOverride !== undefined ? themeOverride === 'light' : st.theme === 'light';
+    const pal = readAnalysisPalette(isLight);
     const isFc = this.analysisMode === 'fc-ion';
     const isLos = this.analysisMode === 'los';
     const isAz = this.analysisMode === 'azimuthal';
@@ -11017,28 +11022,41 @@ export class AnalysisView {
     this.tooltipEl.setAttribute('aria-hidden', 'true');
   }
 
-  exportPng2x(): void {
+  /**
+   * Renders the active analysis mode onto a 2x HiDPI offscreen canvas using an optional
+   * explicit publication theme ('light' | 'dark') without mutating live UI state or
+   * applying destructive color-inversion filters.
+   */
+  renderExportCanvas(themeOverride?: 'light' | 'dark'): HTMLCanvasElement | null {
     const u = this.lastUpdate;
-    if (!u) return;
+    if (!u) return null;
 
     const baseW = Math.max(760, this.gridEl.clientWidth || 760);
     const baseH = Math.max(700, this.gridEl.clientHeight || 700);
-    const scale = 2; // 2x Retina PNG
+    const scale = 2;
 
     const off = document.createElement('canvas');
     off.width = Math.round(baseW * scale);
     off.height = Math.round(baseH * scale);
     const offCtx = off.getContext('2d');
-    if (!offCtx) return;
+    if (!offCtx) return null;
 
     offCtx.setTransform(scale, 0, 0, scale, 0, 0);
     if (this.analysisMode === 'map') {
-      this.mapPanel.renderExportToCanvas(offCtx, baseW, baseH);
+      this.mapPanel.renderExportToCanvas(offCtx, baseW, baseH, themeOverride);
     } else if (this.analysisMode === 'profiles') {
-      this.profilesPanel.renderExportToCanvas(offCtx, baseW, baseH);
+      this.profilesPanel.renderExportToCanvas(offCtx, baseW, baseH, themeOverride);
     } else {
-      this.renderToContext(offCtx, baseW, baseH, true);
+      this.renderToContext(offCtx, baseW, baseH, true, themeOverride);
     }
+    return off;
+  }
+
+  exportPng2x(): void {
+    const u = this.lastUpdate;
+    if (!u) return;
+    const off = this.renderExportCanvas();
+    if (!off) return;
 
     const safeObj = u.state.activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
     const filename =

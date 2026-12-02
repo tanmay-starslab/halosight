@@ -1160,8 +1160,11 @@ function readThemePalette(isLight: boolean): ThemePalette {
 }
 
 function computeThemePalette(isLight: boolean, cvd: boolean): ThemePalette {
-  const cs = getComputedStyle(document.documentElement);
-  const css = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
+  const domIsLight =
+    typeof document !== 'undefined' &&
+    document.documentElement.getAttribute('data-theme') === 'light';
+  const cs = domIsLight === isLight ? getComputedStyle(document.documentElement) : null;
+  const css = (name: string, fallback: string) => (cs ? cs.getPropertyValue(name).trim() : '') || fallback;
 
   return {
     isLight,
@@ -2767,7 +2770,10 @@ export class SpectraPane {
     this.unsubSettings = settingsStore.subscribe((settings, changed) => {
       if (changed.has('lsfMode')) {
         const st = store.get();
-        if (this.lastSource === 'rust-local') {
+        this.lastLsfKey = this.buildLsfKey(st);
+        const hasTabulatedUvLsf =
+          Boolean(st.spectraControls.uvLsf) && settings.lsfMode !== 'none';
+        if (this.lastSource === 'rust-local' && !hasTabulatedUvLsf) {
           this.reconvolveSpectra(st);
           this.syncInspector();
           this.draw();
@@ -2811,8 +2817,11 @@ export class SpectraPane {
       const nextLsfKey = this.buildLsfKey(state);
       const lsfChanged = nextLsfKey !== this.lastLsfKey;
       this.lastLsfKey = nextLsfKey;
-      // Server spectra carry flux_true, so R and S/N changes skip the raycast.
-      const reconvolve = lsfChanged && this.lastSource === 'rust-local';
+      const hasTabulatedUvLsf =
+        Boolean(state.spectraControls.uvLsf) && settingsStore.get().lsfMode !== 'none';
+      // Server spectra carry flux_true, so R and S/N changes skip the raycast only when Gaussian/bypass LSF is active.
+      // When tabulated COS UV LSF is selected, re-cast on the server so tabulated LSF wings are preserved.
+      const reconvolve = lsfChanged && this.lastSource === 'rust-local' && !hasTabulatedUvLsf;
       const needsCast =
         changed.has('activeObject') ||
         changed.has('engineMode') ||
@@ -2831,6 +2840,9 @@ export class SpectraPane {
       }
 
       if (changed.has('activeObject')) {
+        if (Number.isFinite(state.activeObject.redshift)) {
+          setObservedRedshift(state.activeObject.redshift);
+        }
         if (this.externalSalsaMode === 'spectra_only') {
           this.externalSalsaPayload = null;
           this.externalSalsaMode = null;
@@ -2853,6 +2865,19 @@ export class SpectraPane {
         this.syncProvenance(state);
         this.syncComparisonUi();
         this.syncEmissionSbStrip(state);
+      }
+
+      if (changed.has('activeField')) {
+        const fieldKey = state.activeField.toLowerCase();
+        const match = this.spectra.find(
+          (spec) => this.getIonSpeciesKey(spec).toLowerCase() === fieldKey,
+        );
+        if (match && this.selectedIonId !== match.ionId) {
+          this.setSelectedIonId(match.ionId);
+          this.syncSelectedHighlight();
+          this.syncInspector();
+          this.draw();
+        }
       }
 
       if (changed.has('colorblindSafe')) {
@@ -3991,6 +4016,7 @@ export class SpectraPane {
       Math.round(r.azimuthDeg),
       Math.round(r.inclinationDeg),
       c.velWindow,
+      c.uvLsf ?? '',
     ].join('|');
   }
 
@@ -4002,8 +4028,10 @@ export class SpectraPane {
     vTag: string;
   } {
     const isObsFrame = settingsStore.get().velocityFrame === 'observed';
+    const obsZ = getObservatoryState().zObs;
+    const objZ = store.get().activeObject.redshift;
     const zFrame = isObsFrame
-      ? (getObservatoryState().zObs || store.get().activeObject.redshift || 0)
+      ? (Number.isFinite(obsZ) ? obsZ : Number.isFinite(objZ) ? objZ : 0)
       : 0;
     const scale = isObsFrame ? 1 + zFrame : 1;
     return {
@@ -4014,10 +4042,10 @@ export class SpectraPane {
     };
   }
 
-  /** R and S/N only change the LSF and noise, which `reconvolveSpectra` redoes from flux_true. */
+  /** R and S/N only change the LSF and noise, which `reconvolveSpectra` redoes from flux_true (when Gaussian). */
   private buildLsfKey(st: StudioState): string {
     const c = st.spectraControls;
-    return [c.rUV, c.rEUV, c.rXray, c.snr, settingsStore.get().lsfMode].join('|');
+    return [c.rUV, c.rEUV, c.rXray, c.snr, c.uvLsf ?? '', settingsStore.get().lsfMode].join('|');
   }
 
   /** Re-convolve server spectra for the current R and S/N without another raycast. */
@@ -8185,9 +8213,15 @@ export class SpectraPane {
         ? this.deriveClientAnomalies(res.spectra)
         : (res.anomalies ?? []);
       // R or S/N moved while this cast was in flight: catch up without dropping the result.
-      if (this.buildLsfKey(store.get()) !== sentLsfKey) {
-        if (res.source === 'rust-local') this.reconvolveSpectra(store.get());
-        else this.scheduleCast();
+      const curSt = store.get();
+      if (this.buildLsfKey(curSt) !== sentLsfKey) {
+        const hasTabulatedUvLsf =
+          Boolean(curSt.spectraControls.uvLsf) && settingsStore.get().lsfMode !== 'none';
+        if (res.source === 'rust-local' && !hasTabulatedUvLsf) {
+          this.reconvolveSpectra(curSt);
+        } else {
+          this.scheduleCast();
+        }
       }
       if (res.hosted) {
         this.activeHosted = res.hosted;
@@ -8564,7 +8598,6 @@ export class SpectraPane {
     const displayCtx = this.ctx;
     const st = store.get();
     const pal = readThemePalette(st.theme === 'light');
-    const c = st.spectraControls;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
     const visible = this.getVisibleSpectra();
@@ -8608,11 +8641,60 @@ export class SpectraPane {
       this.drawSpectraHoverOverlay(displayCtx, w, h, visible, pal, st);
     };
 
+    this.renderStaticSpectraToContext(ctx, w, h, pal, st, visible);
+    finishLayer();
+  }
+
+  /**
+   * Renders the spectra panel onto a 2x HiDPI offscreen canvas in an explicit
+   * publication theme ('light' | 'dark') without mutating live UI state.
+   */
+  renderExportCanvas(themeOverride?: 'light' | 'dark'): HTMLCanvasElement | null {
+    const visible = this.getVisibleSpectra();
+    if (visible.length === 0) return null;
+    const baseW = Math.max(680, this.canvasWrapCssW || this.canvasWrap.clientWidth || 680);
+    const baseH = Math.max(520, this.canvasWrapCssH || this.canvasWrap.clientHeight || 520);
+    const scale = 2;
+    const off = document.createElement('canvas');
+    off.width = Math.round(baseW * scale);
+    off.height = Math.round(baseH * scale);
+    const ctx = off.getContext('2d');
+    if (!ctx) return null;
+
+    const st = store.get();
+    const isLight = themeOverride !== undefined ? themeOverride === 'light' : st.theme === 'light';
+    const pal = readThemePalette(isLight);
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    ctx.clearRect(0, 0, baseW, baseH);
+    ctx.fillStyle = pal.canvasBg;
+    ctx.fillRect(0, 0, baseW, baseH);
+    ctx.textBaseline = 'alphabetic';
+    ctx.textAlign = 'left';
+    const prevStackLayout = this.lastStackLayout;
+    const prevDetectLayout = this.lastDetectLayout;
+    try {
+      this.renderStaticSpectraToContext(ctx, baseW, baseH, pal, st, visible);
+    } finally {
+      this.lastStackLayout = prevStackLayout;
+      this.lastDetectLayout = prevDetectLayout;
+    }
+    return off;
+  }
+
+  private renderStaticSpectraToContext(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    pal: ThemePalette,
+    st: StudioState,
+    visible: IonSpectrum[],
+  ): void {
+    const c = st.spectraControls;
+
     if (this.viewMode === 'detectability') {
       ctx.save();
       this.drawDetectability(ctx, w, h, visible, pal, st, true);
       ctx.restore();
-      finishLayer();
       return;
     }
 
@@ -8620,7 +8702,6 @@ export class SpectraPane {
       ctx.save();
       this.drawVelocityStack(ctx, w, h, pal, st, true);
       ctx.restore();
-      finishLayer();
       return;
     }
 
@@ -9080,7 +9161,6 @@ export class SpectraPane {
         ctx.fillText(`+${vWinDisp}`, plotX + plotW, tickY);
       }
     }
-    finishLayer();
   }
 
   private drawVelocityStack(

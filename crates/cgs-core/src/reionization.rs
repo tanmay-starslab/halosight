@@ -612,7 +612,7 @@ pub fn evaluate_uvlf(
     let half_span = 4.2 * sigma;
     let dm_step = (2.0 * half_span) / ((N_QUAD - 1) as f64);
     let inv_norm = 1.0 / ((2.0 * std::f64::consts::PI).sqrt() * sigma);
-    let mean_lum_shift = 0.22 * 0.4 * std::f64::consts::LN_10 * sigma * sigma;
+    let mean_lum_shift = 0.5 * 0.4 * std::f64::consts::LN_10 * sigma * sigma;
 
     let mut sum = 0.0;
     for i in 0..N_QUAD {
@@ -1863,9 +1863,47 @@ mod tests {
         let bursty = evaluate_uvlf(-21.0, 12.0, UvlfModelKind::Schechter, 1.4, 1.0, true);
         let boost_dex = (bursty / smooth).log10();
         assert!(
-            boost_dex > 0.6,
-            "Bursty sigma_UV=1.4 should strongly boost bright-end (M_UV=-21) UVLF at z=12, got boost={} dex",
+            boost_dex > 0.3,
+            "Bursty sigma_UV=1.4 should boost bright-end (M_UV=-21) UVLF at z=12, got boost={} dex",
             boost_dex
+        );
+        // Stronger exponential-tail Eddington bias at M_UV = -22
+        let smooth_22 = evaluate_uvlf(-22.0, 12.0, UvlfModelKind::Schechter, 0.0, 1.0, true);
+        let bursty_22 = evaluate_uvlf(-22.0, 12.0, UvlfModelKind::Schechter, 1.4, 1.0, true);
+        let boost_22_dex = (bursty_22 / smooth_22).log10();
+        assert!(
+            boost_22_dex > 1.0,
+            "Bursty sigma_UV=1.4 should strongly boost M_UV=-22 UVLF at z=12, got boost={} dex",
+            boost_22_dex
+        );
+    }
+
+    #[test]
+    fn test_bursty_uvlf_conserves_integrated_uv_luminosity_density() {
+        // Exact Shen+23 Eq. 7 mean-luminosity-conserving shift (+0.5 * 0.4 * ln(10) * sigma^2)
+        // must conserve total integrated UV luminosity density rho_UV = int L_UV(M) Phi(M) dM
+        // when the faint-end slope is convergent (alpha > -2, e.g. z = 5 where alpha = -1.855).
+        let z_conv = 5.0;
+        let m_lo = -26.0;
+        let m_hi = -6.0;
+        let n_steps = 200usize;
+        let dm = (m_hi - m_lo) / n_steps as f64;
+        let integrate_wide = |sigma_uv: f64| -> f64 {
+            let mut sum = 0.0;
+            for i in 0..=n_steps {
+                let m = m_lo + i as f64 * dm;
+                let w = if i == 0 || i == n_steps { 0.5 } else { 1.0 };
+                let phi = evaluate_uvlf(m, z_conv, UvlfModelKind::Schechter, sigma_uv, 0.0, false);
+                sum += w * m_uv_to_l_uv_cgs(m) * phi * dm;
+            }
+            sum
+        };
+        let rho_smooth = integrate_wide(0.0);
+        let rho_bursty = integrate_wide(1.4);
+        let rel_diff = (rho_bursty - rho_smooth).abs() / rho_smooth;
+        assert!(
+            rel_diff < 0.03,
+            "Mean-luminosity-conserving bursty UVLF must conserve total rho_UV at z=5 within 3%: smooth={rho_smooth:.4e}, bursty={rho_bursty:.4e}, rel_diff={rel_diff:.4}"
         );
     }
 
