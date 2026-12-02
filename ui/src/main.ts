@@ -10,6 +10,7 @@ import {
 } from './api/client';
 import { initLiveRpcSync, liveRpcClient } from './api/liveRpc';
 import { copyTextToClipboard } from './lib/kinematics';
+import { normalizeToolkitId } from './lib/toolkitIds';
 import { volumeDecodeClient } from './workers/volumeDecodeClient';
 import type { AskNavigateAction, AskStudioContext } from './components/AskChatDrawer';
 import { ExplorerHud } from './components/ExplorerHud';
@@ -5958,16 +5959,14 @@ function bootstrap(): void {
   };
 
   popOutToolkit = (toolkitId: string) => {
-    void import('./lib/toolkitRegistry').then(({ getToolkitById }) => {
-      const spec = getToolkitById(toolkitId);
-      const res = workspaceRouter.popOutToolkit(spec?.id ?? toolkitId);
-      if (res.opened) {
-        showToast(`Opened ${spec?.name ?? toolkitId} toolkit`, `?toolkit=${spec?.id ?? toolkitId}`);
-      } else {
-        void copyTextReliable(res.url);
-        showToast('Pop-up blocked, toolkit URL copied', res.url);
-      }
-    });
+    const canonicalId = normalizeToolkitId(toolkitId) ?? toolkitId;
+    const res = workspaceRouter.popOutToolkit(canonicalId);
+    if (res.opened) {
+      showToast(`Opened ${canonicalId} toolkit`, `?toolkit=${canonicalId}`);
+    } else {
+      void copyTextReliable(res.url);
+      showToast('Pop-up blocked, toolkit URL copied', res.url);
+    }
   };
 
   const initialPopoutMode = isPopoutSearch(window.location.search);
@@ -6055,11 +6054,19 @@ function bootstrap(): void {
       store.patch({ colorblindSafe: payload.colorblindSafe });
     }
     if (payload.objectId && payload.objectId !== cur.activeObject.id) {
+      const targetId = payload.objectId;
       const candidate =
-        cur.nativeSnapshots.find((o) => o.id === payload.objectId) ??
-        CATALOG_OBJECTS.find((o) => o.id === payload.objectId);
+        cur.nativeSnapshots.find((o) => o.id === targetId) ??
+        CATALOG_OBJECTS.find((o) => o.id === targetId);
       if (candidate) {
         store.selectObject(candidate);
+      } else {
+        void ensureFullCatalogLoaded().then(() => {
+          const late = CATALOG_OBJECTS.find((o) => o.id === targetId);
+          if (late && store.get().activeObject.id !== late.id) {
+            store.selectObject(late);
+          }
+        });
       }
     }
     const afterObj = store.get();

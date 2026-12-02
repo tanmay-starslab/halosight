@@ -173,4 +173,38 @@ describe('w69a UI bundle code-splitting & startup performance', () => {
       'three must not be listed in runtime dependencies',
     );
   });
+
+  it('reconciles persisted/hash non-seed objects after catalog hydration, opens toolkit popouts synchronously, and triggers deferred cast on layout/mode change', () => {
+    const storeSrc = readUi('src/state/store.ts');
+    assert.match(
+      storeSrc,
+      /schedulePendingCatalogReconcile/,
+      'store.ts must reconcile non-seed persisted/hash object IDs after catalog hydration',
+    );
+    assert.match(
+      storeSrc,
+      /ensureFullCatalogLoaded\(\)/,
+      'store.ts must hydrate the full catalog when a persisted/hash object ID misses the seed',
+    );
+
+    const mainSrc = readUi('src/main.ts');
+    const popoutBlock = mainSrc.match(/popOutToolkit\s*=\s*\(toolkitId:\s*string\)\s*=>\s*\{[\s\S]*?\n\s*\};/);
+    assert.ok(popoutBlock, 'main.ts must define popOutToolkit handler');
+    assert.ok(
+      !popoutBlock[0].includes("import('./lib/toolkitRegistry')"),
+      'popOutToolkit must open the popup synchronously without awaiting toolkitRegistry chunk',
+    );
+    assert.match(
+      popoutBlock[0],
+      /workspaceRouter\.popOutToolkit\(/,
+      'popOutToolkit must call workspaceRouter.popOutToolkit synchronously',
+    );
+
+    const spectraSrc = readUi('src/components/SpectraPane.ts');
+    assert.match(
+      spectraSrc,
+      /const workspaceVisible = !opts\?\.deferInitialCast;[\s\S]*?this\.paneVisible = workspaceVisible;/,
+      'SpectraPane must initialize paneVisible from workspace visibility alone so leaving 3D/Explorer triggers deferred cast',
+    );
+  });
 });

@@ -2808,12 +2808,10 @@ export class SpectraPane {
     window.addEventListener('cgs:step-sightline', this.onStepSightlineBound);
     window.addEventListener('cgs:zoom-step-ion', this.onZoomStepIonBound);
     const initState = store.get();
-    const initiallyHidden =
-      Boolean(opts?.deferInitialCast) ||
-      initState.layoutMode === '3d' ||
-      initState.uiMode === 'explorer';
-    this.paneVisible = !initiallyHidden;
-    if (initiallyHidden) {
+    const workspaceVisible = !opts?.deferInitialCast;
+    const layoutVisible = initState.layoutMode !== '3d' && initState.uiMode !== 'explorer';
+    this.paneVisible = workspaceVisible;
+    if (!workspaceVisible || !layoutVisible) {
       this.pendingInitialCast = true;
     } else {
       void this.castRay();
@@ -8302,6 +8300,7 @@ export class SpectraPane {
   }
 
   async castRay(): Promise<void> {
+    this.pendingInitialCast = false;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
