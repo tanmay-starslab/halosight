@@ -1116,10 +1116,8 @@ fn maybe_spawn_prewarm_levels(
                             compute_single_level_gz(&loaded_w, field, &canonical_w, n, li, stretch)?;
                         let blob = encode_derived_level(&entry);
                         let _ = derived_cache_w.put(&derived_key, &blob);
-                        if let Ok(mut c) = counters_w.write() {
-                            c.last_voxelize_ms = Some(elapsed_ms);
-                            c.total_voxelizations += 1;
-                        }
+                        counters_w.set_last_voxelize_ms(elapsed_ms);
+                        counters_w.add_voxelizations(1);
                         Ok::<CachedLocalVizLevel, String>(entry)
                     })
                     .await;
@@ -1195,19 +1193,17 @@ async fn get_or_compute_cached_level(
     let cache_key: LocalVizCacheKey = (ver, cache_field_key.clone(), n, level_idx);
 
     loop {
-        if let Ok(mut guard) = state.local_viz_cache.write() {
-            let (hit, expired_evicted) = guard.get_tracked(&cache_key);
-            if expired_evicted > 0 {
-                state.add_local_viz_evictions(expired_evicted as u64);
+        let (hit, expired_evicted) =
+            crate::cache::lookup_rwlock_cache(&state.local_viz_cache, &cache_key);
+        if expired_evicted > 0 {
+            state.add_local_viz_evictions(expired_evicted as u64);
+        }
+        if let Some(entry) = hit {
+            state.inc_local_viz_hit();
+            if should_trigger_prewarm(field, level_idx) {
+                maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
             }
-            if let Some(entry) = hit {
-                drop(guard);
-                state.inc_local_viz_hit();
-                if should_trigger_prewarm(field, level_idx) {
-                    maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
-                }
-                return Ok((entry, "HIT"));
-            }
+            return Ok((entry, "HIT"));
         }
 
         // Single-flight coalescing: if a prewarm or sibling request is already computing this
@@ -1221,19 +1217,17 @@ async fn get_or_compute_cached_level(
         };
 
         // Re-check in-memory cache in case a sibling populated it right before we took the slot
-        if let Ok(mut guard) = state.local_viz_cache.write() {
-            let (hit, expired_evicted) = guard.get_tracked(&cache_key);
-            if expired_evicted > 0 {
-                state.add_local_viz_evictions(expired_evicted as u64);
+        let (hit, expired_evicted) =
+            crate::cache::lookup_rwlock_cache(&state.local_viz_cache, &cache_key);
+        if expired_evicted > 0 {
+            state.add_local_viz_evictions(expired_evicted as u64);
+        }
+        if let Some(entry) = hit {
+            state.inc_local_viz_hit();
+            if should_trigger_prewarm(field, level_idx) {
+                maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
             }
-            if let Some(entry) = hit {
-                drop(guard);
-                state.inc_local_viz_hit();
-                if should_trigger_prewarm(field, level_idx) {
-                    maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
-                }
-                return Ok((entry, "HIT"));
-            }
+            return Ok((entry, "HIT"));
         }
 
         // Check persistent derived disk LRU cache (<cache_dir>/derived/) and fall back to
@@ -1271,10 +1265,8 @@ async fn get_or_compute_cached_level(
                 )?;
                 let blob = encode_derived_level(&entry);
                 let _ = derived_cache.put(&derived_key, &blob);
-                if let Ok(mut c) = counters.write() {
-                    c.last_voxelize_ms = Some(elapsed_ms);
-                    c.total_voxelizations += 1;
-                }
+                counters.set_last_voxelize_ms(elapsed_ms);
+                counters.add_voxelizations(1);
                 Ok((entry, false))
             },
         )

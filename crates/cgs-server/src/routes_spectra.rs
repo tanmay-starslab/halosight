@@ -1567,11 +1567,9 @@ pub(crate) async fn ray_cast_handler(
         let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
-        if let Ok(mut c) = counters.write() {
-            c.last_raycast_ms = Some(rc.elapsed_ms);
-            c.last_voigt_ms = Some(voigt_ms);
-            c.total_raycasts += 1;
-        }
+        counters.set_last_raycast_ms(rc.elapsed_ms);
+        counters.set_last_voigt_ms(voigt_ms);
+        counters.add_raycasts(1);
 
         let absorbers = spice.map(|cfg| spice_extract_ions(&rc.samples, &ALL_IONS, &cfg));
         Some(RayCastApiResponse {
@@ -1808,10 +1806,8 @@ pub(crate) async fn compound_ray_cast_handler(
         };
 
         let elapsed_ms = t_total.elapsed().as_secs_f64() * 1000.0;
-        if let Ok(mut c) = counters.write() {
-            c.last_raycast_ms = Some(compound.elapsed_ms);
-            c.total_raycasts = c.total_raycasts.saturating_add(1);
-        }
+        counters.set_last_raycast_ms(compound.elapsed_ms);
+        counters.add_raycasts(1);
 
         let num_cells_intersected = compound.ray.samples.len();
         let (mut samples, mut sample_redshifts) = if req.include_samples {
@@ -2084,9 +2080,7 @@ pub(crate) async fn ray_bundle_handler(
             log_n_thresh,
             &cfg,
         );
-        if let Ok(mut c) = counters.write() {
-            c.total_raycasts += (grid_n * grid_n) as u64;
-        }
+        counters.add_raycasts((grid_n * grid_n) as u64);
         bundle
     })
     .await;
@@ -2398,11 +2392,9 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
         let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
-        if let Ok(mut c) = counters.write() {
-            c.last_raycast_ms = Some(rc.elapsed_ms);
-            c.last_voigt_ms = Some(voigt_ms);
-            c.total_raycasts += 1;
-        }
+        counters.set_last_raycast_ms(rc.elapsed_ms);
+        counters.set_last_voigt_ms(voigt_ms);
+        counters.add_raycasts(1);
 
         let absorbers = spice.map(|cfg| spice_extract_ions(&rc.samples, &ALL_IONS, &cfg));
         Some(SpectrumApiResponse {

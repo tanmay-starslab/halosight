@@ -17,6 +17,7 @@ import {
 } from '../state/settingsStore';
 import { resolveFocusTrapTarget } from '../data/labsHubCatalog';
 import { AstroOrcaPanel } from './AstroOrcaPanel';
+import { ClusterWorkbenchPanel } from './ClusterWorkbenchPanel';
 
 export type AgentDashboardTab =
   | 'tasks'
@@ -24,7 +25,8 @@ export type AgentDashboardTab =
   | 'artifacts'
   | 'skills'
   | 'automations'
-  | 'tools';
+  | 'tools'
+  | 'cluster';
 
 export const AGENT_DASHBOARD_TABPANEL_ID = 'agent-ws-tabpanel';
 
@@ -469,6 +471,7 @@ export const AGENT_DASHBOARD_TABS: ReadonlyArray<{ id: AgentDashboardTab; label:
   { id: 'skills', label: 'Skills' },
   { id: 'automations', label: 'Automations' },
   { id: 'tools', label: 'Tools & BYO-AI' },
+  { id: 'cluster', label: 'Cluster / Slurm' },
 ];
 
 export const TRIGGER_LABELS: Record<AiAutomation['trigger'], string> = {
@@ -774,6 +777,8 @@ export class AgentDashboardModal {
   private execAbortCtrl: AbortController | null = null;
   private refreshSeq = 0;
   private destroyed = false;
+  private clusterPanel: ClusterWorkbenchPanel;
+  private clusterJobCount = 0;
   private readonly orcaPanel: AstroOrcaPanel;
 
   constructor(options: AgentDashboardModalOptions = {}) {
@@ -792,6 +797,17 @@ export class AgentDashboardModal {
     this.getToolAllowlist =
       options.getToolAllowlist ?? (() => settingsStore.get().aiToolAllowlist);
     this.toolAllowlist = { ...this.getToolAllowlist() };
+    this.clusterPanel = new ClusterWorkbenchPanel({
+      apiBase: this.apiBase,
+      fetchImpl: this.fetchImpl,
+      onNotify: this.onNotify,
+      onJobCountChange: (count) => {
+        this.clusterJobCount = count;
+        if (this.openState && !this.destroyed) {
+          this.renderNav();
+        }
+      },
+    });
 
     this.syncProxyConfigFromSettings(settingsStore.get());
     this.unsubSettings = settingsStore.subscribe((settings, changed) => {
@@ -1051,6 +1067,7 @@ export class AgentDashboardModal {
     this.openState = false;
     this.orcaPanel?.unmount();
     this.abortActiveRequests();
+    this.clusterPanel?.destroy();
     this.refreshSeq += 1;
     this.unsubSettings?.();
     this.unsubSettings = null;
@@ -1176,6 +1193,8 @@ export class AgentDashboardModal {
         return this.manifest
           ? filterAllowedAiTools(this.manifest.tools, this.toolAllowlist).length
           : 0;
+      case 'cluster':
+        return this.clusterJobCount;
     }
   }
 
@@ -1244,6 +1263,9 @@ export class AgentDashboardModal {
   }
 
   private renderBody(): void {
+    if (this.activeTab !== 'cluster') {
+      this.clusterPanel?.unmount();
+    }
     if (this.activeTab !== 'orchestrator') {
       this.orcaPanel?.unmount();
     }
@@ -1269,6 +1291,9 @@ export class AgentDashboardModal {
         break;
       case 'tools':
         this.renderToolsPane();
+        break;
+      case 'cluster':
+        this.clusterPanel?.mount(this.bodyEl);
         break;
     }
   }

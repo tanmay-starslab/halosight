@@ -29,14 +29,14 @@ import { getDefaultAiToolAllowlist } from '../../state/settingsStore';
 const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
 describe('AgentDashboardModal (Orca-Style AI Science Workspace)', () => {
-  it('defines all 6 Orca-style workspace tabs in expected order (including Orchestrator DAG)', () => {
+  it('defines all 7 Orca-style workspace tabs in expected order (including Orchestrator DAG and Cluster / Slurm)', () => {
     assert.deepEqual(
       AGENT_DASHBOARD_TABS.map((t) => t.id),
-      ['tasks', 'orchestrator', 'artifacts', 'skills', 'automations', 'tools'],
+      ['tasks', 'orchestrator', 'artifacts', 'skills', 'automations', 'tools', 'cluster'],
     );
     assert.deepEqual(
       AGENT_DASHBOARD_TABS.map((t) => t.label),
-      ['Tasks', 'Orchestrator DAG', 'Artifacts', 'Skills', 'Automations', 'Tools & BYO-AI'],
+      ['Tasks', 'Orchestrator DAG', 'Artifacts', 'Skills', 'Automations', 'Tools & BYO-AI', 'Cluster / Slurm'],
     );
   });
 

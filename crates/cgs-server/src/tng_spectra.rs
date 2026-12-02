@@ -1439,18 +1439,26 @@ fn sanitize_reqwest_error(err: reqwest::Error, api_key: Option<&str>) -> String 
     sanitize_error_text(&without_url, api_key)
 }
 
-fn build_no_redirect_client(timeout: Duration) -> Result<reqwest::Client, ApiError> {
-    reqwest::Client::builder()
+static TNG_SPECTRA_HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+fn shared_no_redirect_client() -> Result<&'static reqwest::Client, ApiError> {
+    if let Some(client) = TNG_SPECTRA_HTTP.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
         .user_agent(format!("cosmic-gas-studio/{ENGINE_VERSION}"))
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
         .build()
         .map_err(|e| {
             ApiError::internal(format!(
                 "Failed to build HTTP client: {}",
                 e.without_url()
             ))
-        })
+        })?;
+    let _ = TNG_SPECTRA_HTTP.set(client);
+    Ok(TNG_SPECTRA_HTTP
+        .get()
+        .expect("TNG_SPECTRA_HTTP initialized"))
 }
 
 /// Perform an authenticated GET to the TNG Web API with manual allowlisted redirect
@@ -1483,7 +1491,7 @@ async fn send_tng_get_following_allowlisted_redirects(
     let mut current = reqwest::Url::parse(&initial_url)
         .map_err(|_| ApiError::bad_request("Failed to construct TNG spectra API URL"))?;
 
-    let client = build_no_redirect_client(timeout)?;
+    let client = shared_no_redirect_client()?;
 
     for hop in 0..=MAX_REDIRECT_HOPS {
         let host = current
@@ -1496,7 +1504,7 @@ async fn send_tng_get_following_allowlisted_redirects(
         let send_key_first = may_send_key && (hop == 0 || !url_has_signed_token(&current));
 
         let send_once = |with_key: bool| {
-            let mut req = client.get(current.clone());
+            let mut req = client.get(current.clone()).timeout(timeout);
             if with_key {
                 if let Some(k) = api_key {
                     req = req.header("api-key", k);
