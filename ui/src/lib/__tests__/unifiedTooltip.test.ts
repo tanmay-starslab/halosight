@@ -675,4 +675,66 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     assert.equal(controller.isVisible(), true);
     assert.equal(bodySlot.textContent, 'Copy 16-ion LaTeX kinematics table');
   });
+
+  it('migrates native title to data-tooltip on init and capture-phase pointerenter, while preserving iframe title', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const btn = mockDoc.createElement('button');
+    btn.setAttribute('title', 'Bookmark to Saved');
+    mockDoc.body.appendChild(btn);
+
+    const frame = mockDoc.createElement('iframe');
+    frame.setAttribute('title', 'HaloSight Unified 3D Renderer');
+    mockDoc.body.appendChild(frame);
+
+    controller.install();
+
+    assert.equal(btn.hasAttribute('title'), false, 'button native title must be removed');
+    assert.equal(btn.getAttribute('data-tooltip'), 'Bookmark to Saved', 'title must migrate into data-tooltip');
+    assert.equal(frame.getAttribute('title'), 'HaloSight Unified 3D Renderer', 'iframe title must remain untouched');
+
+    // Late-injected element mutated right before hover is stripped by capture-phase pointerenter
+    const lateBtn = mockDoc.createElement('button');
+    lateBtn.setAttribute('title', 'Late Injected Action');
+    mockDoc.body.appendChild(lateBtn);
+    mockDoc.dispatch('pointerenter', { target: lateBtn, pointerType: 'mouse' });
+
+    assert.equal(lateBtn.hasAttribute('title'), false, 'capture-phase pointerenter must strip late native title');
+    assert.equal(lateBtn.getAttribute('data-tooltip'), 'Late Injected Action');
+
+    mockDoc.dispatch('pointerover', { target: lateBtn, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(controller.isVisible(), true);
+    assert.equal(mockDoc.querySelectorAll('[data-cgs-tooltip]').length, 1, 'strictly one tooltip node must exist');
+
+    // Escape dismisses cleanly
+    mockDoc.dispatch('keydown', { key: 'Escape' });
+    assert.equal(controller.isVisible(), false, 'Escape must dismiss active tooltip');
+  });
+
+  it('normalizes dynamically added DOM subtrees with native title via MutationObserver without leaving title behind', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    controller.install();
+
+    const wrapper = mockDoc.createElement('div');
+    const dynamicBtn = mockDoc.createElement('button');
+    dynamicBtn.setAttribute('title', 'Dynamic Toolbar Control');
+    wrapper.appendChild(dynamicBtn);
+    mockDoc.body.appendChild(wrapper);
+
+    const observer = MockMutationObserver.instances[MockMutationObserver.instances.length - 1];
+    assert.ok(observer, 'MutationObserver must be installed');
+    observer.emit([{ type: 'childList', addedNodes: [wrapper] }]);
+
+    assert.equal(dynamicBtn.hasAttribute('title'), false, 'dynamically added title must be stripped');
+    assert.equal(dynamicBtn.getAttribute('data-tooltip'), 'Dynamic Toolbar Control');
+
+    // Focus-visible also shows strictly one tooltip and Escape dismisses it
+    mockDoc.dispatch('focusin', { target: dynamicBtn });
+    t.mock.timers.tick(220);
+    assert.equal(controller.isVisible(), true);
+    assert.equal(mockDoc.querySelectorAll('[data-cgs-tooltip]').length, 1);
+
+    mockDoc.dispatch('keydown', { key: 'Escape' });
+    assert.equal(controller.isVisible(), false);
+  });
 });

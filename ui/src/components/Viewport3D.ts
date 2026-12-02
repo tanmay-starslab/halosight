@@ -112,6 +112,21 @@ export interface DepthBounds {
   endFrac: number;
 }
 
+export interface StarRenderConfig {
+  on?: boolean;
+  dust?: boolean;
+  dustLaw?: string;
+  dustStrength?: number;
+  mix?: number;
+  gasMix?: number;
+  mu0?: number;
+  Q?: number;
+  sat?: number;
+  crispness?: number;
+  pointSize?: number;
+  bloomStrength?: number;
+}
+
 export interface ColorbarAutoRangeOptions {
   auto?: boolean;
   sigmaClip?: boolean;
@@ -406,6 +421,7 @@ export class Viewport3D {
   private pendingVelocityHighlight: Record<string, unknown> | null = null;
   private pendingCameraPreset: CameraPreset | null = null;
   private pendingExplorerLayer: ExplorerLayerId | null = null;
+  private pendingStarRender: StarRenderConfig | null = null;
   private pendingSpecies: string | null = null;
   private pendingDepthBounds: DepthBounds | null = null;
   private pendingProjection: { mode: ProjectionMode; fov?: number } | null = null;
@@ -629,6 +645,11 @@ export class Viewport3D {
         this.post({ type: 'cgs-toggle-layer', layer: 'stars', value: state.layers.stars });
         this.post({ type: 'cgs-toggle-layer', layer: 'dust', value: state.layers.dust });
         this.post({ type: 'cgs-toggle-layer', layer: 'dustLaw', value: state.layers.dustLaw });
+        this.setStarRender({
+          mix: state.layers.starMix,
+          mu0: state.layers.starMu0,
+          dustStrength: state.layers.dustOpacity,
+        });
         this.post({ type: 'cgs-toggle-layer', layer: 'virialShell', value: state.layers.virialShell });
         this.post({ type: 'cgs-toggle-layer', layer: 'sightline', value: state.layers.sightline });
       }
@@ -991,6 +1012,12 @@ export class Viewport3D {
     this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
     this.post({ type: 'cgs:set-colorblind-safe', enabled: state.colorblindSafe });
     this.post(settingsStore.getIframeSyncPayload());
+    this.post({
+      type: 'cgs:set-star-render',
+      mix: state.layers.starMix,
+      mu0: state.layers.starMu0,
+      dustStrength: state.layers.dustOpacity,
+    });
     if (this.pendingExplorerLayer) {
       const layer = this.pendingExplorerLayer;
       this.pendingExplorerLayer = null;
@@ -999,6 +1026,11 @@ export class Viewport3D {
       const sp = this.pendingSpecies;
       this.pendingSpecies = null;
       this.post({ type: 'cgs:set-species', species: sp });
+    }
+    if (this.pendingStarRender) {
+      const sr = this.pendingStarRender;
+      this.pendingStarRender = null;
+      this.post({ type: 'cgs:set-star-render', ...sr });
     }
     this.postSyncRay(state);
     if (state.autoOrbit) {
@@ -1507,6 +1539,47 @@ export class Viewport3D {
     }
     this.pendingExplorerLayer = null;
     this.post({ type: 'cgs:set-explorer-layer', layer });
+  }
+
+  setStarRender(params: StarRenderConfig): void {
+    const clean: StarRenderConfig = {};
+    if (typeof params.on === 'boolean') clean.on = params.on;
+    if (typeof params.dust === 'boolean') clean.dust = params.dust;
+    if (typeof params.dustLaw === 'string' && params.dustLaw.trim()) clean.dustLaw = params.dustLaw.trim();
+    if (params.dustStrength !== undefined && Number.isFinite(params.dustStrength)) {
+      clean.dustStrength = Math.max(0, Math.min(1.5, params.dustStrength));
+    }
+    if (params.mix !== undefined && Number.isFinite(params.mix)) {
+      clean.mix = Math.max(0, Math.min(1, params.mix));
+    }
+    if (params.gasMix !== undefined && Number.isFinite(params.gasMix)) {
+      clean.gasMix = Math.max(0, Math.min(1, params.gasMix));
+    }
+    if (params.mu0 !== undefined && Number.isFinite(params.mu0)) {
+      clean.mu0 = Math.max(14, Math.min(28, params.mu0));
+    }
+    if (params.Q !== undefined && Number.isFinite(params.Q)) {
+      clean.Q = Math.max(0.5, Math.min(40, params.Q));
+    }
+    if (params.sat !== undefined && Number.isFinite(params.sat)) {
+      clean.sat = Math.max(0, Math.min(3, params.sat));
+    }
+    if (params.crispness !== undefined && Number.isFinite(params.crispness)) {
+      clean.crispness = Math.max(0.5, Math.min(2.0, params.crispness));
+    }
+    if (params.pointSize !== undefined && Number.isFinite(params.pointSize)) {
+      clean.pointSize = Math.max(0.5, Math.min(2.0, params.pointSize));
+    }
+    if (params.bloomStrength !== undefined && Number.isFinite(params.bloomStrength)) {
+      clean.bloomStrength = Math.max(0, Math.min(1.0, params.bloomStrength));
+    }
+    if (Object.keys(clean).length === 0) return;
+    if (!this.iframeReady) {
+      this.pendingStarRender = { ...(this.pendingStarRender ?? {}), ...clean };
+      return;
+    }
+    this.pendingStarRender = null;
+    this.post({ type: 'cgs:set-star-render', ...clean });
   }
 
   getActiveCameraPreset(): CameraPreset | null {
