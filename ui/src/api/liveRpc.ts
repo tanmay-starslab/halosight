@@ -3,7 +3,7 @@
  * between external Python / Jupyter / MCP controllers and the open Cosmic Gas Studio UI.
  */
 
-import { API_BASE } from './client';
+import { API_BASE, getDesktopAuthToken } from './client';
 import { store } from '../state/store';
 import type { FieldId, ScaleId } from '../types';
 
@@ -114,6 +114,9 @@ export function resolveLiveWsUrl(explicitToken?: string): string {
     } catch {
       // ignore
     }
+  }
+  if (!token) {
+    token = getDesktopAuthToken();
   }
 
   return token ? `${base}/ws/live?token=${encodeURIComponent(token)}` : `${base}/ws/live`;
