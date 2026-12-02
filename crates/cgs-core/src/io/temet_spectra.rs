@@ -1185,10 +1185,13 @@ pub fn uniform_fullbox_ray_index(
     n_per_dim: usize,
     n_tiles_per_dim: usize,
 ) -> usize {
-    if n_tiles_per_dim <= 1 || !n_per_dim.is_multiple_of(n_tiles_per_dim) {
-        return ix * n_per_dim + iy;
+    if n_per_dim == 0 || n_tiles_per_dim <= 1 || !n_per_dim.is_multiple_of(n_tiles_per_dim) {
+        return ix.saturating_mul(n_per_dim).saturating_add(iy);
     }
     let tile_n = n_per_dim / n_tiles_per_dim;
+    if tile_n == 0 {
+        return ix.saturating_mul(n_per_dim).saturating_add(iy);
+    }
     let tx = ix / tile_n;
     let ty = iy / tile_n;
     let lx = ix % tile_n;
@@ -2466,5 +2469,13 @@ mod tests {
 
         let siii_1193 = salsa_line_spec("SiII_1193").unwrap();
         assert!((siii_1193.f_osc - 0.5840).abs() < 1e-6);
+    }
+
+    #[test]
+    fn uniform_fullbox_ray_index_zero_n_per_dim_no_div_by_zero() {
+        assert_eq!(uniform_fullbox_ray_index(0, 0, 0, SALSA_FULLBOX_TILES_PER_DIM), 0);
+        assert_eq!(uniform_fullbox_ray_index(3, 5, 0, 4), 5);
+        assert_eq!(uniform_fullbox_ray_index(0, 0, 0, 1), 0);
+        assert_eq!(uniform_fullbox_ray_index(0, 0, 0, 0), 0);
     }
 }

@@ -754,7 +754,7 @@ export class SkirtToolkitModal {
       } else if (action === 'download-radmc3d' && this.data) {
         downloadTextFile(this.data.radmc3d_inp, 'radmc3d.inp');
         this.opts.onNotify?.('Exported radmc3d.inp', 'RADMC-3D parameter file');
-      } else if (action === 'copy-code') {
+      } else if (action === 'copy-code' && this.data) {
         const text = this.activeExportText();
         const filename = this.activeExportFilename();
         void copyTextToClipboard(text).then((ok) => {
@@ -763,7 +763,7 @@ export class SkirtToolkitModal {
             ok ? filename : 'Clipboard access denied',
           );
         });
-      } else if (action === 'download-code') {
+      } else if (action === 'download-code' && this.data) {
         downloadTextFile(this.activeExportText(), this.activeExportFilename());
         this.opts.onNotify?.(`Downloaded ${this.activeExportFilename()}`);
       }

@@ -298,6 +298,10 @@ function injectStyles(): void {
   border-color: rgba(16, 185, 129, 0.45);
   color: #10b981;
 }
+[data-theme="light"] .ht-badge.ready {
+  border-color: rgba(4, 120, 87, 0.45);
+  color: #047857;
+}
 .ht-header-actions {
   display: flex;
   align-items: center;

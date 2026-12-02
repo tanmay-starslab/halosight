@@ -199,11 +199,11 @@ function getPlotTheme(): PlotTheme {
       accent: '#9a6508',
       cyan: '#0369a1',
       blue: '#1d4ed8',
-      emerald: '#15803d',
+      emerald: '#166534',
       rose: '#be123c',
       violet: '#6d28d9',
       orange: '#c2410c',
-      amber: '#b45309',
+      amber: '#92400e',
       teal: '#0f766e',
       slate: '#475569',
     };

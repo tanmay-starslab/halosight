@@ -405,7 +405,9 @@ export function viewPlan({ratio = {}, hVisKpc, mobile = false, stars = false, ha
   if (stars) st.push("S1");
   const order = [...gas.map(L => ["gas", L]), ...st.map(S => ["stars", S])];
   if (fine && r("L2") >= 1) order.push(["gas", "L2"]);
-  if (stars && fine && r("S2") >= 1) order.push(["stars", "S2"]);
+  /* Desktop landscape viewports (shorter height than square stages) can land r("S2") in [0.55, 1.0) at default zoom;
+     load S2 eagerly on desktop so FIRE-2 / TNG50 spiral arms and clusters render at full S2 crispness. */
+  if (stars && fine && r("S2") >= (mobile ? 1 : 0.55)) order.push(["stars", "S2"]);
   if (fine && h < thL3 && (r("L3") >= 0.35 || (hasL3 && !Number.isFinite(ratio.L3)))) order.push(["gas", "L3"]);
   if (stars && fine && h < thL3 && (r("S3") >= 0.35 || r("L3") >= 0.35 || (hasL3 && !Number.isFinite(ratio.S3)))) order.push(["stars", "S3"]);
   if (fine && h < thL4 && (r("L4") >= 0.35 || (hasL4 && !Number.isFinite(ratio.L4)))) order.push(["gas", "L4"]);

@@ -672,10 +672,21 @@ fn compute_fe_diskline_grid_with_beaming_exp(
     let inc_rad = inclination_deg.clamp(5.0, 85.0).to_radians();
     let q = emissivity_q.clamp(2.0, 7.5);
 
-    let n_r = 140usize;
-    let n_phi = 180usize;
-    let d_ln_r = (r_out / r_in).ln() / n_r as f64;
-    let d_phi = 2.0 * PI / n_phi as f64;
+    const N_R: usize = 140;
+    const N_PHI: usize = 180;
+    let d_ln_r = (r_out / r_in).ln() / N_R as f64;
+    let d_phi = 2.0 * PI / N_PHI as f64;
+    let inv_de = 1.0 / de;
+    let ln_r_in = r_in.ln();
+
+    // Hoist inclination trig and azimuthal (sin_phi, cos_phi) table out of the 25,200-cell loop
+    let sin_i = inc_rad.sin();
+    let cos_i = inc_rad.cos().max(0.05);
+    let mut phi_trig = [(0.0_f64, 0.0_f64); N_PHI];
+    for (ip, slot) in phi_trig.iter_mut().enumerate() {
+        let phi = (ip as f64 + 0.5) * d_phi;
+        *slot = phi.sin_cos();
+    }
 
     let mut raw = vec![0.0_f64; n_bins];
     let mut total_flux = 0.0_f64;
@@ -683,28 +694,50 @@ fn compute_fe_diskline_grid_with_beaming_exp(
     let mut weighted_e = 0.0_f64;
 
     let h_corona = 2.8_f64;
+    let h_corona_sq = h_corona * h_corona;
     let r_br = 4.5_f64;
     let dq = (q - 3.0).clamp(0.0, 2.8);
-    for ir in 0..n_r {
-        let ln_r = r_in.ln() + (ir as f64 + 0.5) * d_ln_r;
+    for ir in 0..N_R {
+        let ln_r = ln_r_in + (ir as f64 + 0.5) * d_ln_r;
         let r = ln_r.exp();
         // Lamp-post reflection emissivity (Wilkins & Fabian 2012 / Dauser+13):
         // (r^2 + h^2)^(-3/2) times relativistic light-bending inner focusing inside r_br.
-        let base_em = (r * r + h_corona * h_corona).powf(-1.5);
-        let inner_focus = 1.0 + 0.55 * (r_br / r).powf(dq) / (1.0 + (r / r_br).powi(2));
+        let r_sq = r * r;
+        let base_em = (r_sq + h_corona_sq).powf(-1.5);
+        let r_over_rbr = r / r_br;
+        let inner_focus = 1.0 + 0.55 * (r_br / r).powf(dq) / (1.0 + r_over_rbr * r_over_rbr);
         let emiss = base_em * inner_focus;
-        let radial_weight = emiss * r * r * d_ln_r;
+        let radial_weight = emiss * r_sq * d_ln_r;
 
-        for ip in 0..n_phi {
-            let phi = (ip as f64 + 0.5) * d_phi;
-            let (g, cos_alpha, area_boost) = kerr_disk_redshift_factor(r, phi, inc_rad, a);
+        // Hoist all radial Kerr metric and Beloborodov (2002) light-bending terms out of the phi loop
+        let r_k = r.max(r_isco);
+        let r_sqrt = r_k.sqrt();
+        let r_32 = r_k * r_sqrt;
+        let denom_r32_a = r_32 + a;
+        let omega_k = 1.0 / denom_r32_a;
+        let disc = (r_32 - 3.0 * r_sqrt + 2.0 * a).max(1.0e-5);
+        let inv_ut = (r_sqrt.sqrt() * r_sqrt * disc.sqrt()) / denom_r32_a;
+        let r_bend = 1.95_f64.min(0.85 * r_k);
+        let r_bend_over_r = r_bend / r_k;
+        let cos_alpha = (cos_i * (1.0 - r_bend_over_r) + r_bend_over_r).clamp(0.08, 1.0);
+        let bend_b = (1.0 + 1.0 / r_k).powf(0.24);
+        let omega_b_coeff = omega_k * r_k * sin_i * bend_b;
+        let area_boost_coeff = 0.45 * r_bend_over_r;
+        // Laor (1991, ApJ, 376, 90) limb darkening (1 + 2.06 mu) + relativistic beaming:
+        // Liouville's theorem gives I_E(E_obs) = g^3 I_{E,em}(E_obs/g), and for a monochromatic
+        // line delta(E_obs/g - E_0) = g delta(E_obs - g E_0), yielding F_E dE_obs = g^4 I_{E,em} dOmega
+        // (Fabian et al. 1989, MNRAS, 238, 729; Laor 1991, ApJ, 376, 90), whereas photon flux N_E ~ g^3.
+        let limb = 1.0 + 2.06 * cos_alpha;
+        let ring_weight = radial_weight * d_phi * limb;
+
+        for &(sin_phi, cos_phi) in &phi_trig {
+            let cos_psi = (sin_i * cos_phi).clamp(-0.999, 0.999);
+            let doppler_denom = (1.0 + omega_b_coeff * sin_phi).max(0.22);
+            let g = (inv_ut / doppler_denom).clamp(0.05, 1.65);
+            let area_boost = 1.0 + area_boost_coeff * (1.0 + cos_psi);
+
             let e_obs = FE_KA_REST_KEV * g;
-            // Laor (1991, ApJ, 376, 90) limb darkening (1 + 2.06 mu) + relativistic beaming:
-            // Liouville's theorem gives I_E(E_obs) = g^3 I_{E,em}(E_obs/g), and for a monochromatic
-            // line delta(E_obs/g - E_0) = g delta(E_obs - g E_0), yielding F_E dE_obs = g^4 I_{E,em} dOmega
-            // (Fabian et al. 1989, MNRAS, 238, 729; Laor 1991, ApJ, 376, 90), whereas photon flux N_E ~ g^3.
-            let limb = 1.0 + 2.06 * cos_alpha;
-            let flux_elem = g.powi(beaming_exp) * radial_weight * d_phi * limb * area_boost;
+            let flux_elem = g.powi(beaming_exp) * ring_weight * area_boost;
             if !flux_elem.is_finite() || flux_elem <= 0.0 {
                 continue;
             }
@@ -714,7 +747,7 @@ fn compute_fe_diskline_grid_with_beaming_exp(
                 red_flux_lt45 += flux_elem;
             }
             if e_obs >= e_min && e_obs <= e_max {
-                let pos = (e_obs - e_min) / de;
+                let pos = (e_obs - e_min) * inv_de;
                 let idx = (pos.floor() as usize).min(n_bins - 2);
                 let frac = (pos - idx as f64).clamp(0.0, 1.0);
                 raw[idx] += flux_elem * (1.0 - frac);
@@ -726,17 +759,22 @@ fn compute_fe_diskline_grid_with_beaming_exp(
     // Convolve with light Gaussian kernel (sigma = 0.055 keV) for smooth physical line profile
     let sigma_bins = 0.055 / de;
     let half_w = (3.5 * sigma_bins).ceil() as isize;
+    let half_w_u = half_w.max(0) as usize;
+    let mut gauss_kernel = Vec::with_capacity(half_w_u + 1);
+    for d in 0..=half_w_u {
+        let x = d as f64 / sigma_bins;
+        gauss_kernel.push((-0.5 * x * x).exp());
+    }
     let mut smoothed = vec![0.0_f64; n_bins];
     for i in 0..n_bins {
         let mut acc = 0.0;
         let mut wsum = 0.0;
-        for dj in -half_w..=half_w {
-            let j = i as isize + dj;
-            if j >= 0 && (j as usize) < n_bins {
-                let w = (-0.5 * (dj as f64 / sigma_bins).powi(2)).exp();
-                acc += raw[j as usize] * w;
-                wsum += w;
-            }
+        let j_lo = i.saturating_sub(half_w_u);
+        let j_hi = (i + half_w_u).min(n_bins - 1);
+        for j in j_lo..=j_hi {
+            let w = gauss_kernel[i.abs_diff(j)];
+            acc += raw[j] * w;
+            wsum += w;
         }
         smoothed[i] = if wsum > 0.0 { acc / wsum } else { raw[i] };
     }
@@ -1826,5 +1864,40 @@ mod tests {
         assert!((res.eta_efficiency - baseline.eta_efficiency).abs() < 1e-12);
         assert!(res.fe_line_profile.iter().all(|p| p.flux_active.is_finite()));
         assert!(res.sed.iter().all(|p| p.ef_e_total_abs.is_finite()));
+    }
+
+    #[test]
+    fn fe_diskline_hoisted_kerr_redshift_matches_direct_formula() {
+        let a = 0.92;
+        let inc_rad = 38.0_f64.to_radians();
+        let sin_i = inc_rad.sin();
+        let cos_i = inc_rad.cos().max(0.05);
+        let r_isco = bhxrb_kerr_isco_rg(a);
+        for &r in &[r_isco, r_isco * 2.5, 18.0, 120.0] {
+            let r_k = r.max(r_isco);
+            let r_sqrt = r_k.sqrt();
+            let r_32 = r_k * r_sqrt;
+            let denom_r32_a = r_32 + a;
+            let omega_k = 1.0 / denom_r32_a;
+            let disc = (r_32 - 3.0 * r_sqrt + 2.0 * a).max(1.0e-5);
+            let inv_ut = (r_sqrt.sqrt() * r_sqrt * disc.sqrt()) / denom_r32_a;
+            let r_bend = 1.95_f64.min(0.85 * r_k);
+            let r_bend_over_r = r_bend / r_k;
+            let cos_alpha_h = (cos_i * (1.0 - r_bend_over_r) + r_bend_over_r).clamp(0.08, 1.0);
+            let bend_b = (1.0 + 1.0 / r_k).powf(0.24);
+            let omega_b_coeff = omega_k * r_k * sin_i * bend_b;
+            let area_boost_coeff = 0.45 * r_bend_over_r;
+            for ip in 0..12 {
+                let phi = (ip as f64 + 0.5) * (2.0 * PI / 12.0);
+                let (sin_phi, cos_phi) = phi.sin_cos();
+                let (g_ref, ca_ref, ab_ref) = kerr_disk_redshift_factor(r, phi, inc_rad, a);
+                let cos_psi = (sin_i * cos_phi).clamp(-0.999, 0.999);
+                let g_h = (inv_ut / (1.0 + omega_b_coeff * sin_phi).max(0.22)).clamp(0.05, 1.65);
+                let ab_h = 1.0 + area_boost_coeff * (1.0 + cos_psi);
+                assert!((g_h - g_ref).abs() < 1.0e-13);
+                assert!((cos_alpha_h - ca_ref).abs() < 1.0e-13);
+                assert!((ab_h - ab_ref).abs() < 1.0e-13);
+            }
+        }
     }
 }

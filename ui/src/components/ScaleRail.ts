@@ -613,20 +613,20 @@ export class ScaleRail {
 
     this.activeCardEl.innerHTML = `
       <div class="rail-active-head">
-        <span class="rail-active-name" title="${safeName}">${isLocal ? `${HEX_LOCAL_SVG} ` : ''}${safeName}</span>
+        <span class="rail-active-name" data-tooltip="${safeName}">${isLocal ? `${HEX_LOCAL_SVG} ` : ''}${safeName}</span>
         <button
           type="button"
           class="rail-fav-btn rail-active-fav${isFav ? ' is-fav' : ''}"
           data-action="toggle-active-fav"
           aria-pressed="${isFav}"
           aria-label="${isFav ? `Remove ${safeName} from saved objects` : `Save ${safeName} to favorites`}"
-          title="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
+          data-tooltip="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
         >${isFav ? STAR_FILLED_SVG : STAR_OUTLINE_SVG}</button>
       </div>
       <div class="rail-active-metrics">
         <div class="rail-metric">
           <span class="rail-metric-label">Suite</span>
-          <span class="rail-metric-val" title="${fullSuite}">${safeSuite}</span>
+          <span class="rail-metric-val" data-tooltip="${fullSuite}">${safeSuite}</span>
         </div>
         <div class="rail-metric">
           <span class="rail-metric-label">Redshift</span>
@@ -882,12 +882,12 @@ export class ScaleRail {
                 tabindex="-1"
                 aria-pressed="${isFav}"
                 aria-label="${isFav ? `Remove ${safeName} from saved objects` : `Save ${safeName} to favorites`}"
-                title="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
+                data-tooltip="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
               >${isFav ? STAR_FILLED_SVG : STAR_OUTLINE_SVG}</button>
             </div>
             <div class="object-meta obj-meta">
               ${scaleTag}
-              <span class="obj-suite" title="${safeSuite}">${safeSuite}</span>
+              <span class="obj-suite" data-tooltip="${safeSuite}">${safeSuite}</span>
               <span class="obj-z cgs-math"><var class="cgs-var">z</var> = ${obj.redshift.toFixed(1)}</span>
               <span class="obj-mass">${formattedMass}</span>
             </div>
