@@ -43,7 +43,8 @@ export type ToolkitGlassIconId =
   | 'gizmo-fire'
   | 'mesa'
   | 'swift'
-  | 'linetools';
+  | 'linetools'
+  | 'rascas';
 
 interface GlassPalette {
   readonly bg0: string;
@@ -950,6 +951,38 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
     <line x1="29.6" y1="9.5" x2="29.6" y2="13.2" stroke="#c084fc" stroke-width="1.35" stroke-linecap="round"/>
     <path d="M9 39.2L14 38.4L19 40.1L24 38.7L29 39.8L34 38.5L39 39.4" stroke="#34d399" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/>`,
   ),
+
+  /** RASCAS / COLT: Resonant-scattering CGM Ly-alpha halo + photon walk + double-peaked emergent profile */
+  rascas: buildGlassIcon(
+    'rascas',
+    {
+      bg0: '#10224a',
+      bg1: '#0a1432',
+      bg2: '#160c30',
+      glow: '#38bdf8',
+      rim0: '#67e8f9',
+      rim1: '#818cf8',
+      bounce: '#c084fc',
+    },
+    `<radialGradient id="hstk-rascas-halo" cx="0.5" cy="0.42" r="0.38">
+      <stop offset="0%" stop-color="#e0f2fe" stop-opacity="0.95"/>
+      <stop offset="35%" stop-color="#38bdf8" stop-opacity="0.55"/>
+      <stop offset="72%" stop-color="#818cf8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="hstk-rascas-lyaspec" x1="9" y1="39" x2="39" y2="39" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#a78bfa"/>
+      <stop offset="100%" stop-color="#fb7185"/>
+    </linearGradient>`,
+    `<circle cx="24" cy="20" r="13.5" fill="url(#hstk-rascas-halo)"/>
+    <circle cx="24" cy="20" r="10.2" stroke="#67e8f9" stroke-opacity="0.32" stroke-width="0.9" stroke-dasharray="2.4 2.2"/>
+    <circle cx="24" cy="20" r="6.2" stroke="#c084fc" stroke-opacity="0.48" stroke-width="0.9"/>
+    <circle cx="24" cy="20" r="2.4" fill="#f8fafc"/>
+    <path d="M24 20L20.5 16.5L26 14.5L29.5 18.8L34.5 14" stroke="#fde047" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="34.5" cy="14" r="1.4" fill="#fde047"/>
+    <path d="M9 39.5C13 39.5 15.2 38.8 17.5 34.4C19 31.6 20.6 33.4 22.4 37.6C24 38.6 25.4 37.8 27 32.2C28.8 26.8 31 28.5 33.2 35.8C34.8 38.8 36.8 39.5 39 39.5" stroke="url(#hstk-rascas-lyaspec)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`,
+  ),
 };
 
 /**
@@ -986,6 +1019,9 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'mesa-toolkit': 'mesa',
   'swift-swiftsimio': 'swift',
   'linetools-toolkit': 'linetools',
+  'rascas-toolkit': 'rascas',
+  'rascas-colt': 'rascas',
+  'colt': 'rascas',
 };
 
 export function resolveToolkitGlassIconId(id: string): ToolkitGlassIconId | null {

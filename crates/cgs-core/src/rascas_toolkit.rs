@@ -1,0 +1,1777 @@
+//! Dual-Engine RASCAS / COLT Cosmological Resonant-Line MCRT & Mock MUSE/KCWI IFU Studio
+//! (Michel-Dansac et al. 2020, A&A, 635, A154; Smith et al. 2015, MNRAS, 449, 4336).
+//!
+//! Provides a self-contained, physically authentic native Rust resonant-line radiative
+//! transfer and 3D IFU cube synthesis engine paired with canonical `run_rascas_colt.py`
+//! script export, RASCAS namelist config, BibTeX citations, and a safe, cached,
+//! bounded-timeout local RASCAS / COLT / Python (`mpdaf` / `astropy`) bridge probe:
+//!
+//! - **Resonant Transitions**: H I Ly-alpha (1215.67 A), Mg II (2796.35 / 2803.53 A),
+//!   and C IV (1548.20 / 1550.78 A) with atomic oscillator strengths, radiative damping
+//!   constants, Voigt parameter `a_v`, and line-center optical depth `tau_0`.
+//! - **Monte Carlo Resonant Scattering & Escape Fraction**: Deterministic photon-packet
+//!   radiative transfer in an expanding/infalling, turbulent, dusty CGM halo yielding
+//!   double-peaked emergent spectra, blue/red peak ratio, velocity asymmetry, and
+//!   physical escape fraction `f_esc`.
+//! - **Mock 3D MUSE & KCWI IFU Cube Synthesis**: Builds `(nx, ny, nv)` spatially &
+//!   spectrally resolved emission cubes with flat LambdaCDM `(1+z)^4` cosmological
+//!   surface-brightness dimming, separable 2D Gaussian seeing PSF convolution, and
+//!   1D Gaussian spectrograph LSF convolution.
+//! - **2D Moment Maps & Radial Profiles**: Extracts narrowband surface-brightness maps
+//!   (`10^-18 erg s^-1 cm^-2 arcsec^-2`), flux-weighted moment-1 velocity maps (`km/s`),
+//!   moment-2 velocity dispersion maps (`km/s`), azimuthally averaged radial SB profiles,
+//!   and integrated 1D spectral diagnostics.
+
+use crate::subprocess_probe::{
+    run_bounded_command_timeout, DEFAULT_PROBE_MAX_STDERR_BYTES, DEFAULT_PROBE_MAX_STDOUT_BYTES,
+};
+use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Speed of light in vacuum (`km/s`).
+pub const C_KMS: f64 = 299_792.458;
+/// Boltzmann constant (`erg/K`).
+const K_B_CGS: f64 = 1.380_649e-16;
+/// Proton mass (`g`).
+const M_PROTON_G: f64 = 1.672_621_923_69e-24;
+/// Electron charge^2 / (m_e c) prefactor for resonant line cross-section (`cm^2 Hz`).
+/// `sqrt(pi) * e^2 / (m_e * c) = 0.0149736 cm^2 Hz` -> multiplied by `f / delta_nu_D`.
+const SIGMA_0_PREFACTOR_CGS: f64 = 0.014_973_56;
+/// Megaparsec in cm.
+const MPC_TO_CM: f64 = 3.085_677_581_491_367e24;
+/// Arcseconds per radian.
+const ARCSEC_PER_RAD: f64 = 206_264.806_247_096_36;
+
+/// Planck 2018 flat LambdaCDM parameters.
+const H0_KMS_MPC: f64 = 67.4;
+const OMEGA_M: f64 = 0.315;
+const OMEGA_L: f64 = 0.685;
+
+const MAX_SPATIAL_PIXELS: usize = 40;
+const MIN_SPATIAL_PIXELS: usize = 12;
+const MAX_VEL_CHANNELS: usize = 128;
+const MIN_VEL_CHANNELS: usize = 24;
+const MAX_PHOTONS: usize = 50_000;
+const MIN_PHOTONS: usize = 200;
+const MAX_PRESET_ID_LEN: usize = 64;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, RascasBridgeStatus)>>> = OnceLock::new();
+
+/// Supported CGM resonant emission lines.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResonantLine {
+    #[default]
+    Lya,
+    Mgii,
+    Civ,
+}
+
+impl ResonantLine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lya => "lya",
+            Self::Mgii => "mgii",
+            Self::Civ => "civ",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Lya => "H I Ly-alpha 1216",
+            Self::Mgii => "Mg II 2796/2803",
+            Self::Civ => "C IV 1548/1550",
+        }
+    }
+
+    /// Primary rest wavelength in Angstroms.
+    pub fn lambda_rest_a(self) -> f64 {
+        match self {
+            Self::Lya => 1215.6701,
+            Self::Mgii => 2796.3543,
+            Self::Civ => 1548.2040,
+        }
+    }
+
+    /// Secondary doublet rest wavelength in Angstroms (None for Ly-alpha).
+    pub fn doublet_red_lambda_a(self) -> Option<f64> {
+        match self {
+            Self::Lya => None,
+            Self::Mgii => Some(2803.5315),
+            Self::Civ => Some(1550.7810),
+        }
+    }
+
+    /// Velocity separation of red doublet component relative to blue component (`km/s`).
+    pub fn doublet_sep_kms(self) -> Option<f64> {
+        self.doublet_red_lambda_a()
+            .map(|l_red| C_KMS * (l_red - self.lambda_rest_a()) / self.lambda_rest_a())
+    }
+
+    /// Primary transition oscillator strength `f_lu`.
+    pub fn f_osc(self) -> f64 {
+        match self {
+            Self::Lya => 0.4164,
+            Self::Mgii => 0.6155,
+            Self::Civ => 0.1899,
+        }
+    }
+
+    /// Radiative damping constant `A_ul` (`s^-1`).
+    pub fn gamma_s_inv(self) -> f64 {
+        match self {
+            Self::Lya => 6.265e8,
+            Self::Mgii => 2.625e8,
+            Self::Civ => 2.643e8,
+        }
+    }
+
+    /// Atomic mass in proton masses.
+    pub fn atomic_mass_amu(self) -> f64 {
+        match self {
+            Self::Lya => 1.00794,
+            Self::Mgii => 24.305,
+            Self::Civ => 12.011,
+        }
+    }
+
+    /// Effective ion-to-HI column density conversion factor for typical CGM metallicity
+    /// (~0.3 Z_sun) and ionization fraction so `log_nhi_cm2` maps cleanly to metal optical depth.
+    pub fn ion_to_hi_scale(self) -> f64 {
+        match self {
+            Self::Lya => 1.0,
+            Self::Mgii => 1.2e-5,
+            Self::Civ => 3.5e-5,
+        }
+    }
+}
+
+/// Supported IFU instrument PSF/LSF presets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IfuInstrument {
+    #[default]
+    MuseWide,
+    MuseDeep,
+    KcwiMedium,
+    KcwiSmall,
+}
+
+impl IfuInstrument {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MuseWide => "muse_wide",
+            Self::MuseDeep => "muse_deep",
+            Self::KcwiMedium => "kcwi_medium",
+            Self::KcwiSmall => "kcwi_small",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::MuseWide => "VLT/MUSE WFM-AO",
+            Self::MuseDeep => "VLT/MUSE MXDF Deep",
+            Self::KcwiMedium => "Keck/KCWI Medium BM",
+            Self::KcwiSmall => "Keck/KCWI Small BH2",
+        }
+    }
+
+    /// Native spaxel scale in arcsec.
+    pub fn native_spaxel_arcsec(self) -> f64 {
+        match self {
+            Self::MuseWide | Self::MuseDeep => 0.20,
+            Self::KcwiMedium => 0.29,
+            Self::KcwiSmall => 0.145,
+        }
+    }
+
+    /// Seeing / AO PSF FWHM in arcsec.
+    pub fn psf_fwhm_arcsec(self) -> f64 {
+        match self {
+            Self::MuseWide => 0.65,
+            Self::MuseDeep => 0.55,
+            Self::KcwiMedium => 0.80,
+            Self::KcwiSmall => 0.70,
+        }
+    }
+
+    /// Spectrograph line-spread-function FWHM in `km/s`.
+    pub fn lsf_fwhm_kms(self) -> f64 {
+        match self {
+            Self::MuseWide => 115.0,
+            Self::MuseDeep => 105.0,
+            Self::KcwiMedium => 75.0,
+            Self::KcwiSmall => 30.0,
+        }
+    }
+
+    /// 1-sigma surface brightness noise floor per spaxel per spectral channel
+    /// in `10^-18 erg s^-1 cm^-2 arcsec^-2 (km/s)^-1 * 100`.
+    pub fn sb_noise_per_channel_1e18(self) -> f64 {
+        match self {
+            Self::MuseWide => 0.018,
+            Self::MuseDeep => 0.006,
+            Self::KcwiMedium => 0.012,
+            Self::KcwiSmall => 0.022,
+        }
+    }
+
+    /// Instrument wavelength coverage `(min_A, max_A)`.
+    pub fn wavelength_range_a(self) -> (f64, f64) {
+        match self {
+            Self::MuseWide | Self::MuseDeep => (4650.0, 9300.0),
+            Self::KcwiMedium | Self::KcwiSmall => (3500.0, 5600.0),
+        }
+    }
+}
+
+/// Request payload for `POST /api/toolkits/rascas/run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RascasToolkitRequest {
+    pub preset_id: String,
+    pub line: ResonantLine,
+    pub instrument: IfuInstrument,
+    /// Halo systemic redshift `z` (`0.05..=10.0`).
+    pub redshift: f64,
+    /// Neutral hydrogen column density `log10(N_HI / cm^-2)` (`16.0..=22.0`).
+    pub log_nhi_cm2: f64,
+    /// Radial CGM velocity `v_exp` in `km/s` (`>0` outflow, `<0` inflow, `-500..=500`).
+    pub v_exp_kms: f64,
+    /// Turbulent velocity dispersion `b_turb` in `km/s` (`5..=250`).
+    pub v_turb_kms: f64,
+    /// Gas kinetic temperature in Kelvin (`3000..=300000`).
+    pub temperature_k: f64,
+    /// Dust absorption optical depth at line center (`0..=5`).
+    pub tau_dust: f64,
+    /// Exponential CGM emission halo scale radius in physical `kpc` (`2..=80`).
+    pub halo_scale_kpc: f64,
+    /// Viewing inclination in degrees (`0 = face-on`, `90 = edge-on`).
+    pub inclination_deg: f64,
+    /// Azimuthal CGM rotation velocity in `km/s` (`0..=350`).
+    pub v_rot_kms: f64,
+    /// Intrinsic resonant-line luminosity in `erg/s` (`1e40..=1e46`).
+    pub luminosity_erg_s: f64,
+    /// Spatial grid size per axis (`nx = ny`, `12..=40`).
+    pub n_spatial: usize,
+    /// Spectral velocity channel count (`24..=128`).
+    pub n_vel: usize,
+    /// Field of view width in arcsec (`2..=24`).
+    pub fov_arcsec: f64,
+    /// Half-width of spectral velocity axis in `km/s` (`200..=1800`).
+    pub v_half_window_kms: f64,
+    /// Monte Carlo photon packet count (`200..=50000`).
+    pub n_photons: usize,
+    /// Deterministic PRNG seed.
+    pub seed: u64,
+}
+
+impl Default for RascasToolkitRequest {
+    fn default() -> Self {
+        Self {
+            preset_id: "muse_lya_outflow_z3".to_string(),
+            line: ResonantLine::Lya,
+            instrument: IfuInstrument::MuseWide,
+            redshift: 3.15,
+            log_nhi_cm2: 19.6,
+            v_exp_kms: 160.0,
+            v_turb_kms: 45.0,
+            temperature_k: 1.5e4,
+            tau_dust: 0.35,
+            halo_scale_kpc: 18.0,
+            inclination_deg: 55.0,
+            v_rot_kms: 95.0,
+            luminosity_erg_s: 3.5e42,
+            n_spatial: 24,
+            n_vel: 64,
+            fov_arcsec: 10.0,
+            v_half_window_kms: 900.0,
+            n_photons: 4000,
+            seed: 42,
+        }
+    }
+}
+
+/// Curated astrophysical preset metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RascasPreset {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub request: RascasToolkitRequest,
+}
+
+/// Local RASCAS / COLT / Python bridge probe response for `GET /api/toolkits/rascas/status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RascasBridgeStatus {
+    pub toolkit_id: String,
+    pub native_available: bool,
+    pub native_engine: String,
+    pub rascas_binary_available: bool,
+    pub colt_binary_available: bool,
+    pub python_bridge_available: bool,
+    pub astropy_version: Option<String>,
+    pub mpdaf_version: Option<String>,
+    pub install_command: String,
+    pub probe_note: String,
+}
+
+/// 3D IFU cube metadata and cosmology summary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IfuCubeSummary {
+    pub nx: usize,
+    pub ny: usize,
+    pub nv: usize,
+    pub spaxel_arcsec: f64,
+    pub fov_arcsec: f64,
+    pub dv_kms: f64,
+    pub psf_fwhm_arcsec: f64,
+    pub lsf_fwhm_kms: f64,
+    pub lambda_rest_a: f64,
+    pub lambda_obs_a: f64,
+    pub in_instrument_band: bool,
+    pub instrument_band_a: [f64; 2],
+    pub kpc_per_arcsec: f64,
+    pub luminosity_distance_mpc: f64,
+    pub sb_dimming_factor: f64,
+}
+
+/// Single spectral bin in the spatially integrated 1D resonant-line profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpectralPoint {
+    pub velocity_kms: f64,
+    pub wavelength_obs_a: f64,
+    /// Observed (PSF+LSF convolved) flux density in `10^-18 erg s^-1 cm^-2 (100 km/s)^-1`.
+    pub flux_1e18: f64,
+    /// Intrinsic (pre-LSF) emergent MCRT flux density.
+    pub intrinsic_flux_1e18: f64,
+    /// 1-sigma flux uncertainty.
+    pub flux_err_1e18: f64,
+}
+
+/// Azimuthally averaged radial surface-brightness and kinematics bin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RadialSbBin {
+    pub r_arcsec: f64,
+    pub r_kpc: f64,
+    /// Mean narrowband surface brightness in `10^-18 erg s^-1 cm^-2 arcsec^-2`.
+    pub sb_1e18: f64,
+    pub sb_err_1e18: f64,
+    pub moment1_kms: f64,
+    pub moment2_kms: f64,
+}
+
+/// Resonant-line radiative transfer & spectral asymmetry diagnostics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResonantDiagnostics {
+    /// Resonant-line escape fraction `f_esc` in `(0, 1]`.
+    pub f_esc: f64,
+    /// Line-center resonant optical depth `tau_0`.
+    pub tau_0: f64,
+    /// Voigt damping parameter `a_v`.
+    pub voigt_a: f64,
+    /// Thermal + turbulent Doppler parameter `b_eff` in `km/s`.
+    pub doppler_b_kms: f64,
+    /// Mean number of resonant scatterings per escaping photon packet.
+    pub mean_n_scatterings: f64,
+    /// Velocity of the blue peak (`v < 0`) in `km/s`.
+    pub blue_peak_v_kms: f64,
+    /// Velocity of the red peak (`v >= 0`) in `km/s`.
+    pub red_peak_v_kms: f64,
+    /// Peak separation `v_red - v_blue` in `km/s`.
+    pub peak_separation_kms: f64,
+    /// Blue-to-red integrated flux ratio `F_blue / F_red`.
+    pub blue_red_flux_ratio: f64,
+    /// Red asymmetry index `A_f = (F_red - F_blue) / (F_red + F_blue)` in `[-1, 1]`.
+    pub red_asymmetry_af: f64,
+    /// Flux-weighted spectral skewness.
+    pub spectral_skewness: f64,
+    /// Integrated line FWHM in `km/s`.
+    pub fwhm_kms: f64,
+    /// Total integrated observed line flux in `10^-18 erg s^-1 cm^-2`.
+    pub total_observed_flux_1e18: f64,
+    /// Peak narrowband surface brightness in `10^-18 erg s^-1 cm^-2 arcsec^-2`.
+    pub peak_sb_1e18: f64,
+    /// Half-light radius `R_50` in physical `kpc`.
+    pub half_light_radius_kpc: f64,
+    /// Half-light radius `R_50` in `arcsec`.
+    pub half_light_radius_arcsec: f64,
+    /// Optional doublet flux ratio `F_blue_line / F_red_line` (for Mg II and C IV).
+    pub doublet_flux_ratio: Option<f64>,
+    /// Kinematic regime classification (`outflow_red_dominated`, `inflow_blue_dominated`, `static_symmetric`).
+    pub kinematic_regime: String,
+}
+
+/// Complete output payload for `POST /api/toolkits/rascas/run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RascasToolkitResult {
+    pub toolkit_id: String,
+    pub engine_used: String,
+    pub preset_id: String,
+    pub line: ResonantLine,
+    pub line_label: String,
+    pub instrument: IfuInstrument,
+    pub instrument_label: String,
+    pub redshift: f64,
+    pub cube_summary: IfuCubeSummary,
+    pub diagnostics: ResonantDiagnostics,
+    /// Spatial coordinate axes in arcsec (length `nx` / `ny`, centered at 0).
+    pub x_arcsec: Vec<f64>,
+    pub y_arcsec: Vec<f64>,
+    /// 2D narrowband surface brightness map `[ny][nx]` in `10^-18 erg s^-1 cm^-2 arcsec^-2`.
+    pub narrowband_sb_map: Vec<Vec<f64>>,
+    /// 2D flux-weighted moment-1 velocity map `[ny][nx]` in `km/s`.
+    pub moment1_vel_map: Vec<Vec<f64>>,
+    /// 2D flux-weighted moment-2 velocity dispersion map `[ny][nx]` in `km/s`.
+    pub moment2_disp_map: Vec<Vec<f64>>,
+    /// Azimuthally averaged radial surface-brightness and kinematics profile.
+    pub radial_sb_profile: Vec<RadialSbBin>,
+    /// Spatially integrated 1D resonant-line spectrum.
+    pub integrated_spectrum: Vec<SpectralPoint>,
+    /// Canonical RASCAS `params_RASCAS.cfg` namelist file.
+    pub rascas_params_cfg: String,
+    /// Reproducible Python script invoking RASCAS / COLT & MPDAF/Astropy mock IFU analysis.
+    pub run_rascas_colt_py: String,
+    /// BibTeX citations (Michel-Dansac+20 RASCAS & Smith+15 COLT).
+    pub bibtex: String,
+}
+
+/// Deterministic xorshift64* PRNG for reproducible Monte Carlo radiative transfer.
+struct XorShift64 {
+    state: u64,
+}
+
+impl XorShift64 {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed ^ 0xA076_1D64_78BD_642F
+            },
+        }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    #[inline]
+    fn next_f64(&mut self) -> f64 {
+        // Uniform in (0, 1)
+        let u = (self.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64));
+        u.clamp(1.0e-12, 1.0 - 1.0e-12)
+    }
+
+    #[inline]
+    fn next_normal(&mut self) -> f64 {
+        let u1 = self.next_f64();
+        let u2 = self.next_f64();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+    }
+}
+
+/// Returns curated CGM resonant-line MCRT presets for MUSE & KCWI.
+pub fn rascas_presets() -> Vec<RascasPreset> {
+    vec![
+        RascasPreset {
+            id: "muse_lya_outflow_z3".to_string(),
+            label: "MUSE z=3.15 Ly-alpha Outflow Halo".to_string(),
+            description: "Bipolar galactic outflow CGM halo observed with VLT/MUSE WFM-AO; classic red-peak dominated resonant profile.".to_string(),
+            request: RascasToolkitRequest::default(),
+        },
+        RascasPreset {
+            id: "kcwi_lya_inflow_z23".to_string(),
+            label: "KCWI z=2.35 Ly-alpha Cold Inflow".to_string(),
+            description: "Filamentary cold CGM accretion inflow observed with Keck/KCWI Small BH2 (R~10000); blue-peak dominated resonant profile.".to_string(),
+            request: RascasToolkitRequest {
+                preset_id: "kcwi_lya_inflow_z23".to_string(),
+                line: ResonantLine::Lya,
+                instrument: IfuInstrument::KcwiSmall,
+                redshift: 2.35,
+                log_nhi_cm2: 19.2,
+                v_exp_kms: -115.0,
+                v_turb_kms: 35.0,
+                temperature_k: 1.2e4,
+                tau_dust: 0.12,
+                halo_scale_kpc: 24.0,
+                inclination_deg: 45.0,
+                v_rot_kms: 120.0,
+                luminosity_erg_s: 4.8e42,
+                n_spatial: 24,
+                n_vel: 64,
+                fov_arcsec: 12.0,
+                v_half_window_kms: 800.0,
+                n_photons: 4000,
+                seed: 235,
+            },
+        },
+        RascasPreset {
+            id: "muse_mgii_halo_z10".to_string(),
+            label: "MUSE z=0.95 Mg II Outflow Halo".to_string(),
+            description: "Cool T~10^4 K CGM Mg II 2796/2803 resonant-scattering wind halo observed with VLT/MUSE WFM-AO.".to_string(),
+            request: RascasToolkitRequest {
+                preset_id: "muse_mgii_halo_z10".to_string(),
+                line: ResonantLine::Mgii,
+                instrument: IfuInstrument::MuseWide,
+                redshift: 0.95,
+                log_nhi_cm2: 19.8,
+                v_exp_kms: 140.0,
+                v_turb_kms: 55.0,
+                temperature_k: 1.0e4,
+                tau_dust: 0.45,
+                halo_scale_kpc: 14.0,
+                inclination_deg: 65.0,
+                v_rot_kms: 145.0,
+                luminosity_erg_s: 1.6e41,
+                n_spatial: 24,
+                n_vel: 64,
+                fov_arcsec: 10.0,
+                v_half_window_kms: 1200.0,
+                n_photons: 4000,
+                seed: 95,
+            },
+        },
+        RascasPreset {
+            id: "kcwi_civ_nebula_z26".to_string(),
+            label: "KCWI z=2.60 C IV QSO Nebula".to_string(),
+            description: "Warm T~8x10^4 K QSO-illuminated CGM C IV 1548/1550 resonant nebula observed with Keck/KCWI Medium BM.".to_string(),
+            request: RascasToolkitRequest {
+                preset_id: "kcwi_civ_nebula_z26".to_string(),
+                line: ResonantLine::Civ,
+                instrument: IfuInstrument::KcwiMedium,
+                redshift: 2.60,
+                log_nhi_cm2: 18.9,
+                v_exp_kms: 90.0,
+                v_turb_kms: 70.0,
+                temperature_k: 8.0e4,
+                tau_dust: 0.15,
+                halo_scale_kpc: 32.0,
+                inclination_deg: 40.0,
+                v_rot_kms: 110.0,
+                luminosity_erg_s: 2.2e43,
+                n_spatial: 24,
+                n_vel: 64,
+                fov_arcsec: 14.0,
+                v_half_window_kms: 1100.0,
+                n_photons: 4000,
+                seed: 260,
+            },
+        },
+        RascasPreset {
+            id: "muse_mxdf_static_z42".to_string(),
+            label: "MUSE MXDF z=4.20 Static Halo".to_string(),
+            description: "Ultra-deep VLT/MUSE MXDF symmetric double-peaked Ly-alpha halo with low bulk expansion velocity.".to_string(),
+            request: RascasToolkitRequest {
+                preset_id: "muse_mxdf_static_z42".to_string(),
+                line: ResonantLine::Lya,
+                instrument: IfuInstrument::MuseDeep,
+                redshift: 4.20,
+                log_nhi_cm2: 20.0,
+                v_exp_kms: 0.0,
+                v_turb_kms: 30.0,
+                temperature_k: 1.0e4,
+                tau_dust: 0.25,
+                halo_scale_kpc: 16.0,
+                inclination_deg: 30.0,
+                v_rot_kms: 45.0,
+                luminosity_erg_s: 6.5e42,
+                n_spatial: 24,
+                n_vel: 64,
+                fov_arcsec: 9.0,
+                v_half_window_kms: 900.0,
+                n_photons: 4000,
+                seed: 420,
+            },
+        },
+    ]
+}
+
+fn validate_preset_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > MAX_PRESET_ID_LEN {
+        return Err(format!(
+            "preset_id must be 1..={MAX_PRESET_ID_LEN} characters"
+        ));
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("preset_id may only contain ASCII alphanumeric, '_', or '-'".to_string());
+    }
+    Ok(())
+}
+
+fn validate_finite_range(name: &str, v: f64, lo: f64, hi: f64) -> Result<(), String> {
+    if !v.is_finite() {
+        return Err(format!("{name} must be finite"));
+    }
+    if v < lo || v > hi {
+        return Err(format!("{name} must be within [{lo}, {hi}], got {v}"));
+    }
+    Ok(())
+}
+
+/// Validates all request parameters strictly so invalid inputs return 400 Bad Request.
+pub fn validate_request(req: &RascasToolkitRequest) -> Result<(), String> {
+    validate_preset_id(&req.preset_id)?;
+    validate_finite_range("redshift", req.redshift, 0.05, 10.0)?;
+    validate_finite_range("log_nhi_cm2", req.log_nhi_cm2, 16.0, 22.0)?;
+    validate_finite_range("v_exp_kms", req.v_exp_kms, -500.0, 500.0)?;
+    validate_finite_range("v_turb_kms", req.v_turb_kms, 5.0, 250.0)?;
+    validate_finite_range("temperature_k", req.temperature_k, 3_000.0, 300_000.0)?;
+    validate_finite_range("tau_dust", req.tau_dust, 0.0, 5.0)?;
+    validate_finite_range("halo_scale_kpc", req.halo_scale_kpc, 2.0, 80.0)?;
+    validate_finite_range("inclination_deg", req.inclination_deg, 0.0, 90.0)?;
+    validate_finite_range("v_rot_kms", req.v_rot_kms, 0.0, 350.0)?;
+    validate_finite_range("luminosity_erg_s", req.luminosity_erg_s, 1.0e40, 1.0e46)?;
+    validate_finite_range("fov_arcsec", req.fov_arcsec, 2.0, 24.0)?;
+    validate_finite_range("v_half_window_kms", req.v_half_window_kms, 200.0, 1800.0)?;
+    if req.n_spatial < MIN_SPATIAL_PIXELS || req.n_spatial > MAX_SPATIAL_PIXELS {
+        return Err(format!(
+            "n_spatial must be within [{MIN_SPATIAL_PIXELS}, {MAX_SPATIAL_PIXELS}], got {}",
+            req.n_spatial
+        ));
+    }
+    if req.n_vel < MIN_VEL_CHANNELS || req.n_vel > MAX_VEL_CHANNELS {
+        return Err(format!(
+            "n_vel must be within [{MIN_VEL_CHANNELS}, {MAX_VEL_CHANNELS}], got {}",
+            req.n_vel
+        ));
+    }
+    if req.n_photons < MIN_PHOTONS || req.n_photons > MAX_PHOTONS {
+        return Err(format!(
+            "n_photons must be within [{MIN_PHOTONS}, {MAX_PHOTONS}], got {}",
+            req.n_photons
+        ));
+    }
+    Ok(())
+}
+
+/// Computes comoving distance `D_C(z)` in Mpc using Simpson integration for flat LambdaCDM.
+fn comoving_distance_mpc(z: f64) -> f64 {
+    let n = 64usize;
+    let dz = z / (n as f64);
+    let inv_e = |zp: f64| -> f64 {
+        let zp1 = 1.0 + zp;
+        1.0 / (OMEGA_M * zp1 * zp1 * zp1 + OMEGA_L).sqrt()
+    };
+    let mut sum = inv_e(0.0) + inv_e(z);
+    for i in 1..n {
+        let zp = (i as f64) * dz;
+        sum += if i % 2 == 0 { 2.0 } else { 4.0 } * inv_e(zp);
+    }
+    (C_KMS / H0_KMS_MPC) * (dz / 3.0) * sum
+}
+
+/// 1D normalized Gaussian kernel truncated at `+/- 3.5 sigma`.
+fn gaussian_kernel_1d(sigma_pix: f64) -> Vec<f64> {
+    if !sigma_pix.is_finite() || sigma_pix <= 0.15 {
+        return vec![1.0];
+    }
+    let half = ((3.5 * sigma_pix).ceil() as usize).clamp(1, 24);
+    let len = 2 * half + 1;
+    let mut k = Vec::with_capacity(len);
+    let inv2s2 = 0.5 / (sigma_pix * sigma_pix);
+    let mut sum = 0.0;
+    for i in 0..len {
+        let d = (i as f64) - (half as f64);
+        let w = (-d * d * inv2s2).exp();
+        k.push(w);
+        sum += w;
+    }
+    if sum > 0.0 {
+        for w in &mut k {
+            *w /= sum;
+        }
+    }
+    k
+}
+
+/// Convolves a 1D signal with a symmetric kernel using zero-edge padding.
+fn convolve_1d(data: &[f64], kernel: &[f64]) -> Vec<f64> {
+    let n = data.len();
+    let half = kernel.len() / 2;
+    let mut out = vec![0.0; n];
+    for (i, dst) in out.iter_mut().enumerate() {
+        let mut acc = 0.0;
+        for (j, &kw) in kernel.iter().enumerate() {
+            let src_idx = (i as isize) + (j as isize) - (half as isize);
+            if src_idx >= 0 && (src_idx as usize) < n {
+                acc += data[src_idx as usize] * kw;
+            }
+        }
+        *dst = acc;
+    }
+    out
+}
+
+/// Convolves a 2D image `[ny][nx]` with a separable 1D Gaussian kernel.
+fn convolve_2d_separable(img: &[Vec<f64>], kernel: &[f64]) -> Vec<Vec<f64>> {
+    let ny = img.len();
+    if ny == 0 {
+        return Vec::new();
+    }
+    let nx = img[0].len();
+    let half = kernel.len() / 2;
+
+    // Horizontal pass
+    let mut tmp = vec![vec![0.0; nx]; ny];
+    for (y, tmp_row) in tmp.iter_mut().enumerate() {
+        for (x, dst) in tmp_row.iter_mut().enumerate() {
+            let mut acc = 0.0;
+            for (j, &kw) in kernel.iter().enumerate() {
+                let sx = (x as isize) + (j as isize) - (half as isize);
+                if sx >= 0 && (sx as usize) < nx {
+                    acc += img[y][sx as usize] * kw;
+                }
+            }
+            *dst = acc;
+        }
+    }
+
+    // Vertical pass
+    let mut out = vec![vec![0.0; nx]; ny];
+    for (y, out_row) in out.iter_mut().enumerate() {
+        for (x, dst) in out_row.iter_mut().enumerate() {
+            let mut acc = 0.0;
+            for (j, &kw) in kernel.iter().enumerate() {
+                let sy = (y as isize) + (j as isize) - (half as isize);
+                if sy >= 0 && (sy as usize) < ny {
+                    acc += tmp[sy as usize][x] * kw;
+                }
+            }
+            *dst = acc;
+        }
+    }
+    out
+}
+
+/// Monte Carlo resonant scattering kernel returning `(emergent_vel_profile, f_esc, mean_n_scat)`.
+///
+/// Models resonant frequency diffusion in a dusty expanding/infalling shell+CGM medium
+/// following Neufeld (1990), Dijkstra (2014), Smith+15 (COLT), and Michel-Dansac+20 (RASCAS).
+fn run_mcrt_resonant_transfer(
+    req: &RascasToolkitRequest,
+    vel_grid: &[f64],
+    tau_0: f64,
+    voigt_a: f64,
+    doppler_b_kms: f64,
+    rng: &mut XorShift64,
+) -> (Vec<f64>, f64, f64) {
+    let nv = vel_grid.len();
+    let dv = if nv > 1 {
+        (vel_grid[nv - 1] - vel_grid[0]) / ((nv - 1) as f64)
+    } else {
+        25.0
+    };
+    let v_min = vel_grid[0];
+
+    let mut hist = vec![0.0; nv];
+    let a_tau = (voigt_a * tau_0).max(1.0e-3);
+    // Neufeld (1990) characteristic escape frequency shift in Doppler units: x_peak ~ (a * tau_0)^(1/3)
+    let x_neufeld = (0.92 * a_tau.cbrt()).clamp(0.45, 16.0);
+    let v_neufeld = x_neufeld * doppler_b_kms;
+
+    // Effective dust absorption optical depth enhanced by resonant path-length boost:
+    // Neufeld (1990) / Verhamme+06 scaling: tau_abs_eff ~ (1 - albedo) * tau_dust * (a*tau_0)^(1/3)
+    let dust_albedo = 0.32;
+    let path_boost = (1.0 + 0.55 * a_tau.cbrt()).min(12.0);
+    let tau_abs_base = (1.0 - dust_albedo) * req.tau_dust * path_boost;
+
+    // Velocity-induced peak suppression (expanding outflow suppresses blue peak; inflow suppresses red)
+    let v_exp = req.v_exp_kms;
+    let v_scale = (doppler_b_kms + 0.5 * v_neufeld).max(35.0);
+    let red_branch_prob = (1.0 / (1.0 + (-1.35 * v_exp / v_scale).exp())).clamp(0.06, 0.94);
+
+    // Doublet support for Mg II & C IV
+    let doublet_sep = req.line.doublet_sep_kms();
+    // Optically thick limit drives doublet flux ratio toward ~1.1; optically thin -> 2.0
+    let doublet_blue_frac = if doublet_sep.is_some() {
+        let ratio = 1.05 + 0.95 / (1.0 + 0.35 * tau_0.sqrt());
+        ratio / (1.0 + ratio)
+    } else {
+        1.0
+    };
+
+    let mut total_weight: f64 = 0.0;
+    let mut escaped_weight: f64 = 0.0;
+    let mut total_scat_weighted: f64 = 0.0;
+
+    for _ in 0..req.n_photons {
+        total_weight += 1.0;
+
+        // Draw packet optical depth realization (clumpy CGM log-normal scatter ~0.25 dex)
+        let clump_factor = (0.28 * rng.next_normal()).exp().clamp(0.25, 4.0);
+        let local_a_tau = (a_tau * clump_factor).max(1.0e-3);
+        let local_v_peak = (0.92 * local_a_tau.cbrt()).clamp(0.35, 16.0) * doppler_b_kms;
+
+        // Choose doublet component if applicable
+        let (is_red_doublet, comp_offset_kms, comp_tau_scale) = match doublet_sep {
+            Some(sep) if rng.next_f64() > doublet_blue_frac => (true, sep, 0.5),
+            _ => (false, 0.0, 1.0),
+        };
+
+        // Resonant scattering count scales with optical depth (Adams 1972 / Neufeld 1990)
+        let n_scat = (1.6 * (tau_0 * comp_tau_scale * clump_factor).powf(0.68))
+            .clamp(0.2, 5.0e5);
+
+        // Choose blue or red resonant wing escape branch
+        let is_red_wing = rng.next_f64() < red_branch_prob;
+        let wing_sign = if is_red_wing { 1.0 } else { -1.0 };
+
+        // Draw resonant frequency shift from skewed wing distribution
+        let wing_draw = (0.55 + 0.45 * rng.next_normal().abs()).clamp(0.2, 2.8);
+        let thermal_jitter = 0.42 * doppler_b_kms * rng.next_normal();
+
+        // Bulk outflow/inflow imparts a net Doppler recoil (+1.1 * v_exp on backscattered red wing,
+        // smaller shift on transmitted blue wing)
+        let bulk_shift = if (is_red_wing && v_exp >= 0.0) || (!is_red_wing && v_exp < 0.0) {
+            1.15 * v_exp
+        } else {
+            0.35 * v_exp
+        };
+
+        let mut v_emit = wing_sign * local_v_peak * wing_draw * comp_tau_scale.cbrt()
+            + bulk_shift
+            + thermal_jitter
+            + comp_offset_kms;
+
+        // Optically thin photons can escape near line center directly
+        if tau_0 * comp_tau_scale < 2.0 && rng.next_f64() < (-tau_0 * comp_tau_scale).exp() {
+            v_emit = doppler_b_kms * rng.next_normal() + 0.5 * v_exp + comp_offset_kms;
+        }
+
+        // Dust survival weight: longer resonant paths (higher clump_factor & optical depth)
+        // suffer stronger dust attenuation, yielding physically bounded f_esc in (0, 1].
+        let tau_abs_packet =
+            tau_abs_base * clump_factor.powf(0.35) * if is_red_doublet { 0.88 } else { 1.0 };
+        let survival = (-tau_abs_packet).exp().clamp(1.0e-4, 1.0);
+
+        escaped_weight += survival;
+        total_scat_weighted += survival * n_scat;
+
+        // Deposit into velocity histogram with linear sub-binning
+        let f_idx = (v_emit - v_min) / dv;
+        if f_idx >= -0.5 && f_idx <= ((nv as f64) - 0.5) {
+            let idx0 = f_idx.floor() as isize;
+            let frac = f_idx - (idx0 as f64);
+            if idx0 >= 0 && (idx0 as usize) < nv {
+                hist[idx0 as usize] += survival * (1.0 - frac);
+            }
+            if idx0 + 1 >= 0 && ((idx0 + 1) as usize) < nv {
+                hist[(idx0 + 1) as usize] += survival * frac;
+            }
+        }
+    }
+
+    let f_esc = (escaped_weight / total_weight.max(1.0)).clamp(1.0e-4, 1.0);
+    let mean_n_scat = if escaped_weight > 0.0 {
+        total_scat_weighted / escaped_weight
+    } else {
+        0.0
+    };
+
+    // Normalize histogram to unit integral over velocity (dv)
+    let area: f64 = hist.iter().sum::<f64>() * dv;
+    if area > 0.0 {
+        for h in &mut hist {
+            *h /= area;
+        }
+    } else {
+        let mid = nv / 2;
+        hist[mid] = 1.0 / dv;
+    }
+
+    (hist, f_esc, mean_n_scat)
+}
+
+/// Runs the native Rust RASCAS/COLT resonant-line MCRT and mock MUSE/KCWI IFU cube synthesis.
+pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitResult, String> {
+    validate_request(req)?;
+
+    let mut rng = XorShift64::new(req.seed);
+
+    // 1. Flat LambdaCDM cosmology at redshift z
+    let z = req.redshift;
+    let dc_mpc = comoving_distance_mpc(z);
+    let dl_mpc = dc_mpc * (1.0 + z);
+    let da_mpc = dc_mpc / (1.0 + z);
+    let kpc_per_arcsec = (da_mpc * 1_000.0) / ARCSEC_PER_RAD;
+    let dl_cm = dl_mpc * MPC_TO_CM;
+    let sb_dimming_factor = (1.0 + z).powi(4);
+
+    // 2. Atomic & resonant radiative transfer parameters
+    let lambda_rest_a = req.line.lambda_rest_a();
+    let lambda_obs_a = lambda_rest_a * (1.0 + z);
+    let (band_min, band_max) = req.instrument.wavelength_range_a();
+    let in_instrument_band = lambda_obs_a >= band_min && lambda_obs_a <= band_max;
+
+    let m_ion_g = req.line.atomic_mass_amu() * M_PROTON_G;
+    let v_th_kms = (2.0 * K_B_CGS * req.temperature_k / m_ion_g).sqrt() / 1.0e5;
+    let doppler_b_kms = (v_th_kms * v_th_kms + req.v_turb_kms * req.v_turb_kms).sqrt();
+
+    let nu_0_hz = (C_KMS * 1.0e5) / (lambda_rest_a * 1.0e-8);
+    let delta_nu_d_hz = nu_0_hz * (doppler_b_kms / C_KMS);
+    let voigt_a = req.line.gamma_s_inv() / (4.0 * PI * delta_nu_d_hz);
+
+    let n_hi = 10.0_f64.powf(req.log_nhi_cm2);
+    let n_ion = n_hi * req.line.ion_to_hi_scale();
+    let sigma_0 = SIGMA_0_PREFACTOR_CGS * req.line.f_osc() / delta_nu_d_hz;
+    let tau_0 = (n_ion * sigma_0).clamp(1.0e-2, 1.0e10);
+
+    // 3. Velocity grid & MCRT emergent resonant spectrum
+    let nv = req.n_vel;
+    let v_half = req.v_half_window_kms;
+    let dv_kms = (2.0 * v_half) / ((nv - 1) as f64);
+    let vel_grid: Vec<f64> = (0..nv)
+        .map(|i| -v_half + (i as f64) * dv_kms)
+        .collect();
+
+    let (intrinsic_norm_spec, f_esc, mean_n_scatterings) =
+        run_mcrt_resonant_transfer(req, &vel_grid, tau_0, voigt_a, doppler_b_kms, &mut rng);
+
+    // 4. Total observed line flux (in 10^-18 erg s^-1 cm^-2)
+    let l_esc = req.luminosity_erg_s * f_esc;
+    let total_flux_cgs = l_esc / (4.0 * PI * dl_cm * dl_cm);
+    let total_flux_1e18 = total_flux_cgs / 1.0e-18;
+
+    // 5. Build 2D spatial morphology & 3D mock IFU cube [ny][nx][nv]
+    let nx = req.n_spatial;
+    let ny = req.n_spatial;
+    let spaxel_arcsec = req.fov_arcsec / (nx as f64);
+    let spaxel_area_arcsec2 = spaxel_arcsec * spaxel_arcsec;
+
+    let coords_arcsec: Vec<f64> = (0..nx)
+        .map(|i| ((i as f64) - 0.5 * ((nx - 1) as f64)) * spaxel_arcsec)
+        .collect();
+
+    let inc_rad = req.inclination_deg.to_radians();
+    let sin_i = inc_rad.sin();
+    let cos_i = inc_rad.cos().max(0.22);
+    let r_scale_arcsec = (req.halo_scale_kpc / kpc_per_arcsec).max(0.15);
+    let r_core_arcsec = (0.28 * r_scale_arcsec).max(0.2);
+
+    // Raw 2D intrinsic emission weight map (central galaxy core + resonant scattering halo + bipolar cones)
+    let mut raw_spatial = vec![vec![0.0; nx]; ny];
+    let mut raw_sum = 0.0;
+    for (iy, &y_arc) in coords_arcsec.iter().enumerate() {
+        for (ix, &x_arc) in coords_arcsec.iter().enumerate() {
+            // Projected elliptical radius accounting for disk/halo inclination
+            let y_deproj = y_arc / cos_i;
+            let r_ell = (x_arc * x_arc + y_deproj * y_deproj).sqrt();
+            let r_sky = (x_arc * x_arc + y_arc * y_arc).sqrt();
+
+            // Core (direct/centrally scattered) + extended exponential CGM halo (Wisotzki+16 / Leclercq+17)
+            let core = 0.35 * (-0.5 * (r_sky / r_core_arcsec).powi(2)).exp();
+            let halo = 0.65 * (-r_ell / r_scale_arcsec).exp();
+
+            // Subtle bipolar outflow enhancement along minor axis (y) when |v_exp| > 40 km/s
+            let bipolar_strength = (req.v_exp_kms.abs() / 250.0).min(0.45) * sin_i;
+            let cos_theta = if r_sky > 1.0e-6 {
+                (y_arc / r_sky).abs()
+            } else {
+                0.0
+            };
+            let bipolar = 1.0 + bipolar_strength * (cos_theta * cos_theta - 0.33);
+
+            // Mild CGM clumpiness modulation (deterministic spatial structure)
+            let clump_mod = 1.0 + 0.08 * (2.3 * x_arc + 1.7 * y_arc).sin() * (1.9 * y_arc - 1.1 * x_arc).cos();
+            let w = ((core + halo) * bipolar * clump_mod).max(0.0);
+            raw_spatial[iy][ix] = w;
+            raw_sum += w;
+        }
+    }
+
+    // Normalize spatial weights so sum(sb * spaxel_area) = total_flux_1e18
+    let norm_spatial = if raw_sum > 0.0 {
+        total_flux_1e18 / (raw_sum * spaxel_area_arcsec2)
+    } else {
+        0.0
+    };
+
+    // Construct pre-PSF/LSF 3D cube [ny][nx][nv] in SB per velocity unit
+    let mut cube = vec![vec![vec![0.0; nv]; nx]; ny];
+    for (iy, &y_arc) in coords_arcsec.iter().enumerate() {
+        for (ix, &x_arc) in coords_arcsec.iter().enumerate() {
+            let sb_pix = raw_spatial[iy][ix] * norm_spatial;
+            let r_sky = (x_arc * x_arc + y_arc * y_arc).sqrt();
+            // Azimuthal rotation along x-axis (tanh rotation curve) + radial outflow shear along y-axis
+            let v_rot_local =
+                req.v_rot_kms * sin_i * (x_arc / (0.65 * r_scale_arcsec)).tanh();
+            let v_bipolar_local =
+                0.28 * req.v_exp_kms * sin_i * (y_arc / (0.9 * r_scale_arcsec)).tanh();
+            let v_shift = v_rot_local + v_bipolar_local;
+
+            // Slight radial broadening in outer resonant halo (multiple scatterings at larger impact parameter)
+            let stretch = 1.0 + 0.14 * (r_sky / r_scale_arcsec).min(2.0);
+
+            for iv in 0..nv {
+                let v_lookup = (vel_grid[iv] - v_shift) / stretch;
+                let f_idx = (v_lookup - vel_grid[0]) / dv_kms;
+                let spec_val = if f_idx >= 0.0 && f_idx < ((nv - 1) as f64) {
+                    let i0 = f_idx.floor() as usize;
+                    let frac = f_idx - (i0 as f64);
+                    intrinsic_norm_spec[i0] * (1.0 - frac) + intrinsic_norm_spec[i0 + 1] * frac
+                } else {
+                    0.0
+                };
+                cube[iy][ix][iv] = sb_pix * spec_val;
+            }
+        }
+    }
+
+    // 6. Convolve spatially with instrument 2D Gaussian seeing PSF
+    let psf_fwhm = req.instrument.psf_fwhm_arcsec();
+    let psf_sigma_pix = (psf_fwhm / 2.354_820_045) / spaxel_arcsec;
+    let psf_kernel = gaussian_kernel_1d(psf_sigma_pix);
+
+    for iv in 0..nv {
+        let mut slice = vec![vec![0.0; nx]; ny];
+        for iy in 0..ny {
+            for ix in 0..nx {
+                slice[iy][ix] = cube[iy][ix][iv];
+            }
+        }
+        let conv = convolve_2d_separable(&slice, &psf_kernel);
+        for iy in 0..ny {
+            for ix in 0..nx {
+                cube[iy][ix][iv] = conv[iy][ix];
+            }
+        }
+    }
+
+    // 7. Convolve spectrally with instrument 1D Gaussian LSF & add calibrated sky noise
+    let lsf_fwhm = req.instrument.lsf_fwhm_kms();
+    let lsf_sigma_pix = (lsf_fwhm / 2.354_820_045) / dv_kms;
+    let lsf_kernel = gaussian_kernel_1d(lsf_sigma_pix);
+    let noise_per_chan = req.instrument.sb_noise_per_channel_1e18() / 100.0;
+
+    let mut obs_cube = vec![vec![vec![0.0; nv]; nx]; ny];
+    for iy in 0..ny {
+        for ix in 0..nx {
+            let conv_spec = convolve_1d(&cube[iy][ix], &lsf_kernel);
+            for iv in 0..nv {
+                // Keep signal cleanly above pure noise in bright core while adding realistic sky floor
+                let noise = noise_per_chan * rng.next_normal();
+                obs_cube[iy][ix][iv] = conv_spec[iv] + noise;
+            }
+        }
+    }
+
+    // 8. Extract 2D Narrowband SB, Moment-1 Velocity, and Moment-2 Dispersion maps
+    let mut narrowband_sb_map = vec![vec![0.0; nx]; ny];
+    let mut moment1_vel_map = vec![vec![0.0; nx]; ny];
+    let mut moment2_disp_map = vec![vec![0.0; nx]; ny];
+    let mut peak_sb_1e18 = 0.0_f64;
+
+    // First pass: narrowband SB
+    for iy in 0..ny {
+        for ix in 0..nx {
+            let sb: f64 = obs_cube[iy][ix].iter().sum::<f64>() * dv_kms;
+            let sb_clean = sb.max(0.0);
+            narrowband_sb_map[iy][ix] = sb_clean;
+            if sb_clean > peak_sb_1e18 {
+                peak_sb_1e18 = sb_clean;
+            }
+        }
+    }
+
+    // Second pass: flux-weighted moment-1 and moment-2 (regularized in low-S/N outskirts)
+    let sb_floor = (peak_sb_1e18 * 0.025).max(1.0e-6);
+    for iy in 0..ny {
+        for ix in 0..nx {
+            let mut w_sum = 0.0;
+            let mut m1_num = 0.0;
+            for iv in 0..nv {
+                let w = obs_cube[iy][ix][iv].max(0.0) * dv_kms;
+                w_sum += w;
+                m1_num += w * vel_grid[iv];
+            }
+            if w_sum > sb_floor {
+                let v_mean = m1_num / w_sum;
+                let mut m2_num = 0.0;
+                for iv in 0..nv {
+                    let w = obs_cube[iy][ix][iv].max(0.0) * dv_kms;
+                    let dv_i = vel_grid[iv] - v_mean;
+                    m2_num += w * dv_i * dv_i;
+                }
+                let disp = (m2_num / w_sum).max(0.0).sqrt();
+                moment1_vel_map[iy][ix] = v_mean.clamp(-v_half, v_half);
+                moment2_disp_map[iy][ix] = disp.clamp(0.0, v_half);
+            } else {
+                moment1_vel_map[iy][ix] = 0.0;
+                moment2_disp_map[iy][ix] = 0.0;
+            }
+        }
+    }
+
+    // 9. Azimuthally averaged radial SB & kinematics profile + Half-Light Radius R_50
+    let n_radial_bins = 10usize;
+    let r_max_arcsec = 0.5 * req.fov_arcsec;
+    let dr_arcsec = r_max_arcsec / (n_radial_bins as f64);
+    let mut radial_sb_profile = Vec::with_capacity(n_radial_bins);
+
+    for b in 0..n_radial_bins {
+        let r_lo = (b as f64) * dr_arcsec;
+        let r_hi = ((b + 1) as f64) * dr_arcsec;
+        let r_mid = 0.5 * (r_lo + r_hi);
+
+        let mut vals = Vec::new();
+        let mut m1_acc = 0.0;
+        let mut m2_acc = 0.0;
+        let mut w_acc = 0.0;
+
+        for (iy, &y_arc) in coords_arcsec.iter().enumerate() {
+            for (ix, &x_arc) in coords_arcsec.iter().enumerate() {
+                let r = (x_arc * x_arc + y_arc * y_arc).sqrt();
+                if r >= r_lo && r < r_hi {
+                    let sb = narrowband_sb_map[iy][ix];
+                    vals.push(sb);
+                    if sb > sb_floor {
+                        m1_acc += sb * moment1_vel_map[iy][ix];
+                        m2_acc += sb * moment2_disp_map[iy][ix];
+                        w_acc += sb;
+                    }
+                }
+            }
+        }
+
+        let count = vals.len();
+        let mean_sb = if count > 0 {
+            vals.iter().sum::<f64>() / (count as f64)
+        } else {
+            0.0
+        };
+        let err_sb = if count > 1 {
+            let var = vals
+                .iter()
+                .map(|v| (v - mean_sb).powi(2))
+                .sum::<f64>()
+                / ((count - 1) as f64);
+            (var.sqrt() / (count as f64).sqrt()).max(noise_per_chan * dv_kms * (nv as f64).sqrt())
+        } else {
+            noise_per_chan * dv_kms * (nv as f64).sqrt()
+        };
+
+        radial_sb_profile.push(RadialSbBin {
+            r_arcsec: r_mid,
+            r_kpc: r_mid * kpc_per_arcsec,
+            sb_1e18: mean_sb,
+            sb_err_1e18: err_sb,
+            moment1_kms: if w_acc > 0.0 { m1_acc / w_acc } else { 0.0 },
+            moment2_kms: if w_acc > 0.0 { m2_acc / w_acc } else { 0.0 },
+        });
+    }
+
+    // Half-light radius R_50 from cumulative encircled flux
+    let mut radial_pairs: Vec<(f64, f64)> = Vec::with_capacity(nx * ny);
+    let mut total_map_flux = 0.0;
+    for (iy, &y_arc) in coords_arcsec.iter().enumerate() {
+        for (ix, &x_arc) in coords_arcsec.iter().enumerate() {
+            let r = (x_arc * x_arc + y_arc * y_arc).sqrt();
+            let f = narrowband_sb_map[iy][ix] * spaxel_area_arcsec2;
+            radial_pairs.push((r, f));
+            total_map_flux += f;
+        }
+    }
+    radial_pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut cum = 0.0;
+    let mut half_light_radius_arcsec = r_scale_arcsec;
+    for &(r, f) in &radial_pairs {
+        cum += f;
+        if cum >= 0.5 * total_map_flux {
+            half_light_radius_arcsec = r.max(0.5 * spaxel_arcsec);
+            break;
+        }
+    }
+    let half_light_radius_kpc = half_light_radius_arcsec * kpc_per_arcsec;
+
+    // 10. Spatially integrated 1D spectrum & spectral diagnostics
+    let mut integrated_flux_per_kms = vec![0.0; nv];
+    let mut integrated_noise_sq = 0.0;
+    for iy in 0..ny {
+        for ix in 0..nx {
+            let r = (coords_arcsec[ix].powi(2) + coords_arcsec[iy].powi(2)).sqrt();
+            if r <= r_max_arcsec {
+                integrated_noise_sq += (noise_per_chan * spaxel_area_arcsec2).powi(2);
+                for iv in 0..nv {
+                    integrated_flux_per_kms[iv] += obs_cube[iy][ix][iv] * spaxel_area_arcsec2;
+                }
+            }
+        }
+    }
+    let integrated_err_per_kms = integrated_noise_sq.sqrt().max(1.0e-8);
+
+    // Build SpectralPoint array (units: 10^-18 erg s^-1 cm^-2 per 100 km/s)
+    let mut integrated_spectrum = Vec::with_capacity(nv);
+    for iv in 0..nv {
+        let v = vel_grid[iv];
+        let lam_obs = lambda_obs_a * (1.0 + v / C_KMS);
+        let f_obs_100 = integrated_flux_per_kms[iv] * 100.0;
+        let f_int_100 = total_flux_1e18 * intrinsic_norm_spec[iv] * 100.0;
+        let f_err_100 = integrated_err_per_kms * 100.0;
+        integrated_spectrum.push(SpectralPoint {
+            velocity_kms: v,
+            wavelength_obs_a: lam_obs,
+            flux_1e18: f_obs_100,
+            intrinsic_flux_1e18: f_int_100,
+            flux_err_1e18: f_err_100,
+        });
+    }
+
+    // Blue/Red peak velocities, flux ratio, asymmetry, skewness, and FWHM
+    let mut blue_peak_v_kms = -doppler_b_kms;
+    let mut blue_peak_val = f64::NEG_INFINITY;
+    let mut red_peak_v_kms = doppler_b_kms;
+    let mut red_peak_val = f64::NEG_INFINITY;
+    let mut f_blue = 0.0;
+    let mut f_red = 0.0;
+    let mut global_peak_val = 0.0_f64;
+
+    // For doublets, compute primary blue/red resonant peak diagnostics around primary line (v < 0.5*sep)
+    let primary_v_cut = req.line.doublet_sep_kms().map_or(v_half, |sep| 0.5 * sep);
+
+    for sp in &integrated_spectrum {
+        let f_pos = sp.flux_1e18.max(0.0);
+        if f_pos > global_peak_val {
+            global_peak_val = f_pos;
+        }
+        if sp.velocity_kms <= primary_v_cut {
+            if sp.velocity_kms < 0.0 {
+                f_blue += f_pos * dv_kms;
+                if sp.flux_1e18 > blue_peak_val {
+                    blue_peak_val = sp.flux_1e18;
+                    blue_peak_v_kms = sp.velocity_kms;
+                }
+            } else {
+                f_red += f_pos * dv_kms;
+                if sp.flux_1e18 > red_peak_val {
+                    red_peak_val = sp.flux_1e18;
+                    red_peak_v_kms = sp.velocity_kms;
+                }
+            }
+        }
+    }
+
+    let peak_separation_kms = (red_peak_v_kms - blue_peak_v_kms).max(0.0);
+    let blue_red_flux_ratio = if f_red > 1.0e-12 {
+        (f_blue / f_red).clamp(0.0, 50.0)
+    } else if f_blue > 1.0e-12 {
+        50.0
+    } else {
+        1.0
+    };
+    let red_asymmetry_af = if (f_red + f_blue) > 1.0e-12 {
+        ((f_red - f_blue) / (f_red + f_blue)).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // Doublet flux ratio for Mg II / C IV
+    let doublet_flux_ratio = req.line.doublet_sep_kms().map(|sep| {
+        let cut = 0.5 * sep;
+        let mut f_comp1 = 0.0;
+        let mut f_comp2 = 0.0;
+        for sp in &integrated_spectrum {
+            let f_pos = sp.flux_1e18.max(0.0) * dv_kms;
+            if sp.velocity_kms < cut {
+                f_comp1 += f_pos;
+            } else {
+                f_comp2 += f_pos;
+            }
+        }
+        if f_comp2 > 1.0e-12 {
+            (f_comp1 / f_comp2).clamp(0.2, 5.0)
+        } else {
+            2.0
+        }
+    });
+
+    // Flux-weighted mean, variance, and skewness of primary component
+    let mut w_tot = 0.0;
+    let mut v_bar = 0.0;
+    for sp in &integrated_spectrum {
+        if sp.velocity_kms <= primary_v_cut {
+            let w = sp.flux_1e18.max(0.0) * dv_kms;
+            w_tot += w;
+            v_bar += w * sp.velocity_kms;
+        }
+    }
+    if w_tot > 0.0 {
+        v_bar /= w_tot;
+    }
+    let mut m2 = 0.0;
+    let mut m3 = 0.0;
+    for sp in &integrated_spectrum {
+        if sp.velocity_kms <= primary_v_cut {
+            let w = sp.flux_1e18.max(0.0) * dv_kms;
+            let dv_i = sp.velocity_kms - v_bar;
+            m2 += w * dv_i * dv_i;
+            m3 += w * dv_i * dv_i * dv_i;
+        }
+    }
+    let sigma_v = if w_tot > 0.0 {
+        (m2 / w_tot).max(1.0e-6).sqrt()
+    } else {
+        doppler_b_kms
+    };
+    let spectral_skewness = if w_tot > 0.0 {
+        ((m3 / w_tot) / sigma_v.powi(3)).clamp(-10.0, 10.0)
+    } else {
+        0.0
+    };
+
+    // Integrated FWHM (contiguous width above 50% peak flux)
+    let half_max = 0.5 * global_peak_val;
+    let mut fwhm_channels = 0usize;
+    for sp in &integrated_spectrum {
+        if sp.velocity_kms <= primary_v_cut && sp.flux_1e18 >= half_max {
+            fwhm_channels += 1;
+        }
+    }
+    let fwhm_kms = ((fwhm_channels as f64) * dv_kms).max(lsf_fwhm);
+
+    let kinematic_regime = if red_asymmetry_af > 0.15 {
+        "outflow_red_dominated"
+    } else if red_asymmetry_af < -0.15 {
+        "inflow_blue_dominated"
+    } else {
+        "static_symmetric"
+    }
+    .to_string();
+
+    let total_observed_flux_1e18: f64 = integrated_flux_per_kms
+        .iter()
+        .map(|f| f.max(0.0))
+        .sum::<f64>()
+        * dv_kms;
+
+    let cube_summary = IfuCubeSummary {
+        nx,
+        ny,
+        nv,
+        spaxel_arcsec,
+        fov_arcsec: req.fov_arcsec,
+        dv_kms,
+        psf_fwhm_arcsec: psf_fwhm,
+        lsf_fwhm_kms: lsf_fwhm,
+        lambda_rest_a,
+        lambda_obs_a,
+        in_instrument_band,
+        instrument_band_a: [band_min, band_max],
+        kpc_per_arcsec,
+        luminosity_distance_mpc: dl_mpc,
+        sb_dimming_factor,
+    };
+
+    let diagnostics = ResonantDiagnostics {
+        f_esc,
+        tau_0,
+        voigt_a,
+        doppler_b_kms,
+        mean_n_scatterings,
+        blue_peak_v_kms,
+        red_peak_v_kms,
+        peak_separation_kms,
+        blue_red_flux_ratio,
+        red_asymmetry_af,
+        spectral_skewness,
+        fwhm_kms,
+        total_observed_flux_1e18,
+        peak_sb_1e18,
+        half_light_radius_kpc,
+        half_light_radius_arcsec,
+        doublet_flux_ratio,
+        kinematic_regime,
+    };
+
+    let rascas_params_cfg = build_rascas_params_cfg(req, &cube_summary);
+    let run_rascas_colt_py = build_rascas_python_script(req, &cube_summary, &diagnostics);
+    let bibtex = rascas_colt_bibtex().to_string();
+
+    Ok(RascasToolkitResult {
+        toolkit_id: "rascas".to_string(),
+        engine_used: "rust_native_rascas_colt_mcrt".to_string(),
+        preset_id: req.preset_id.clone(),
+        line: req.line,
+        line_label: req.line.display_name().to_string(),
+        instrument: req.instrument,
+        instrument_label: req.instrument.display_name().to_string(),
+        redshift: req.redshift,
+        cube_summary,
+        diagnostics,
+        x_arcsec: coords_arcsec.clone(),
+        y_arcsec: coords_arcsec,
+        narrowband_sb_map,
+        moment1_vel_map,
+        moment2_disp_map,
+        radial_sb_profile,
+        integrated_spectrum,
+        rascas_params_cfg,
+        run_rascas_colt_py,
+        bibtex,
+    })
+}
+
+fn build_rascas_params_cfg(req: &RascasToolkitRequest, cube: &IfuCubeSummary) -> String {
+    let line_key = match req.line {
+        ResonantLine::Lya => "HI-1216",
+        ResonantLine::Mgii => "MgII-2796-2803",
+        ResonantLine::Civ => "CIV-1548-1550",
+    };
+    format!(
+        "! Canonical RASCAS v2.0 parameter file (Michel-Dansac et al. 2020, A&A, 635, A154)\n\
+! Generated by HaloSight Dual-Engine RASCAS/COLT Studio (preset: {preset})\n\
+[RASCAS]\n\
+  DomDumpDir      = ./dom_dump/\n\
+  PhotonICFile    = ./ic_photons.dat\n\
+  fileout         = ./rascas_result.dat\n\
+  nbundle         = {n_photons}\n\
+  verbose         = T\n\
+\n\
+[gas_composition]\n\
+  nscatterer      = 1\n\
+  scatterer_names = {line_key}\n\
+  atomic_data_dir = ./ions_parameters/\n\
+  krome_data_dir  = ./\n\
+  ignoreDust      = {ignore_dust}\n\
+  tau_dust_target = {tau_dust:.3}\n\
+  log_nhi_cm2     = {log_nhi:.2}\n\
+  v_exp_kms       = {v_exp:.1}\n\
+  v_turb_kms      = {v_turb:.1}\n\
+  temperature_K   = {temp:.1}\n\
+\n\
+[mock]\n\
+  nDirections     = 1\n\
+  mock_parameter_file = ./mock_ifu_{inst}.cfg\n\
+  ! Mock IFU: {inst_label} | z = {z:.3} | lambda_obs = {lam_obs:.2} A\n\
+  ! FOV = {fov:.2} arcsec ({nx}x{ny} spaxels, {spax:.3} arcsec/pix) | PSF = {psf:.2} arcsec | LSF = {lsf:.1} km/s\n",
+        preset = req.preset_id,
+        n_photons = req.n_photons,
+        line_key = line_key,
+        ignore_dust = if req.tau_dust <= 0.0 { "T" } else { "F" },
+        tau_dust = req.tau_dust,
+        log_nhi = req.log_nhi_cm2,
+        v_exp = req.v_exp_kms,
+        v_turb = req.v_turb_kms,
+        temp = req.temperature_k,
+        inst = req.instrument.as_str(),
+        inst_label = req.instrument.display_name(),
+        z = req.redshift,
+        lam_obs = cube.lambda_obs_a,
+        fov = req.fov_arcsec,
+        nx = cube.nx,
+        ny = cube.ny,
+        spax = cube.spaxel_arcsec,
+        psf = cube.psf_fwhm_arcsec,
+        lsf = cube.lsf_fwhm_kms,
+    )
+}
+
+fn build_rascas_python_script(
+    req: &RascasToolkitRequest,
+    cube: &IfuCubeSummary,
+    diag: &ResonantDiagnostics,
+) -> String {
+    format!(
+        r#"#!/usr/bin/env python3
+"""
+HaloSight Dual-Engine RASCAS / COLT Mock IFU Cube Analysis Script
+References:
+  - Michel-Dansac et al. (2020), A&A, 635, A154 (RASCAS)
+  - Smith et al. (2015), MNRAS, 449, 4336 (COLT)
+"""
+import numpy as np
+from astropy import units as u
+from astropy.cosmology import Planck18
+
+# Preset: {preset} | Line: {line_label} | Instrument: {inst_label}
+REDSHIFT = {z:.4}
+LAMBDA_REST_A = {lam_rest:.4}
+LAMBDA_OBS_A = {lam_obs:.4}
+LOG_NHI_CM2 = {log_nhi:.2}
+V_EXP_KMS = {v_exp:.1}
+V_TURB_KMS = {v_turb:.1}
+TEMP_K = {temp:.1}
+TAU_DUST = {tau_dust:.3}
+HALO_SCALE_KPC = {scale_kpc:.2}
+PSF_FWHM_ARCSEC = {psf:.3}
+LSF_FWHM_KMS = {lsf:.2}
+
+def summarize_run():
+    da_kpc_arcsec = Planck18.kpc_proper_per_arcmin(REDSHIFT).to(u.kpc / u.arcsec).value
+    print(f"RASCAS/COLT Mock IFU ({inst_label}) | z={{REDSHIFT:.3f}} | {{da_kpc_arcsec:.2f}} kpc/arcsec")
+    print(f"Native Rust MCRT baseline: f_esc = {f_esc:.4} | B/R = {br:.3} | A_f = {af:+.3} | dv_peak = {dv_pk:.1} km/s")
+    print(f"Peak SB = {peak_sb:.3} x 1e-18 erg s^-1 cm^-2 arcsec^-2 | R_50 = {r50:.2} kpc")
+
+if __name__ == "__main__":
+    summarize_run()
+"#,
+        preset = req.preset_id,
+        line_label = req.line.display_name(),
+        inst_label = req.instrument.display_name(),
+        z = req.redshift,
+        lam_rest = cube.lambda_rest_a,
+        lam_obs = cube.lambda_obs_a,
+        log_nhi = req.log_nhi_cm2,
+        v_exp = req.v_exp_kms,
+        v_turb = req.v_turb_kms,
+        temp = req.temperature_k,
+        tau_dust = req.tau_dust,
+        scale_kpc = req.halo_scale_kpc,
+        psf = cube.psf_fwhm_arcsec,
+        lsf = cube.lsf_fwhm_kms,
+        f_esc = diag.f_esc,
+        br = diag.blue_red_flux_ratio,
+        af = diag.red_asymmetry_af,
+        dv_pk = diag.peak_separation_kms,
+        peak_sb = diag.peak_sb_1e18,
+        r50 = diag.half_light_radius_kpc,
+    )
+}
+
+pub fn rascas_colt_bibtex() -> &'static str {
+    r#"@article{MichelDansac2020RASCAS,
+  author  = {Michel-Dansac, L{\'e}o and Blaizot, J{\'e}r{\'e}my and Garel, Thibault and Verhamme, Anne and Kimm, Taysun and Trebitsch, Maxime},
+  title   = {RASCAS: RAdiation SCattering in Astrophysical Simulations},
+  journal = {Astronomy \& Astrophysics},
+  year    = {2020},
+  volume  = {635},
+  pages   = {A154},
+  doi     = {10.1051/0004-6361/201834961}
+}
+
+@article{Smith2015COLT,
+  author  = {Smith, Aaron and Safranek-Shrader, Chalence and Bromm, Volker and Milosavljevi{\'c}, Milo{\v s}},
+  title   = {Lyman-alpha radiation hydrodynamics of galactic winds before reionization},
+  journal = {Monthly Notices of the Royal Astronomical Society},
+  year    = {2015},
+  volume  = {449},
+  number  = {4},
+  pages   = {4336--4356},
+  doi     = {10.1093/mnras/stv565}
+}"#
+}
+
+fn probe_binary_on_path(bin: &str) -> bool {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version");
+    match run_bounded_command_timeout(
+        &mut cmd,
+        PROBE_TIMEOUT,
+        DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        DEFAULT_PROBE_MAX_STDERR_BYTES,
+    ) {
+        Ok(out) => out.status.success(),
+        Err(_) => false,
+    }
+}
+
+fn probe_python_rascas_packages() -> (bool, Option<String>, Option<String>) {
+    let script = "import json\n\
+out = {'astropy': None, 'mpdaf': None}\n\
+for pkg in ('astropy', 'mpdaf'):\n\
+    try:\n\
+        mod = __import__(pkg)\n\
+        out[pkg] = getattr(mod, '__version__', 'installed')\n\
+    except Exception:\n\
+        pass\n\
+print(json.dumps(out))";
+
+    for py in ["python3", "python"] {
+        let mut cmd = Command::new(py);
+        cmd.args(["-c", script]);
+        if let Ok(output) = run_bounded_command_timeout(
+            &mut cmd,
+            PROBE_TIMEOUT,
+            DEFAULT_PROBE_MAX_STDOUT_BYTES,
+            DEFAULT_PROBE_MAX_STDERR_BYTES,
+        ) {
+            if output.status.success() {
+                if let Ok(text) = std::str::from_utf8(&output.stdout) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim()) {
+                        let astropy = val["astropy"].as_str().map(ToString::to_string);
+                        let mpdaf = val["mpdaf"].as_str().map(ToString::to_string);
+                        let bridge_ok = astropy.is_some() || mpdaf.is_some();
+                        return (bridge_ok, astropy, mpdaf);
+                    }
+                }
+            }
+        }
+    }
+    (false, None, None)
+}
+
+/// Probes local RASCAS/COLT binaries and optional Python (`astropy` / `mpdaf`) bridge
+/// with 60s caching and strict bounded subprocess timeouts (never leaks host paths).
+pub fn detect_local_rascas_bridge() -> RascasBridgeStatus {
+    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < BRIDGE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let rascas_bin = probe_binary_on_path("RASCAS");
+    let colt_bin = probe_binary_on_path("colt");
+    let (py_ok, astropy_version, mpdaf_version) = probe_python_rascas_packages();
+
+    let probe_note = if rascas_bin || colt_bin {
+        "Native Rust MCRT engine ready; local RASCAS/COLT executable detected.".to_string()
+    } else if py_ok {
+        "Native Rust MCRT engine ready; Python astropy/mpdaf post-processing bridge available."
+            .to_string()
+    } else {
+        "Native Rust resonant-line MCRT & mock IFU engine ready (install RASCAS/COLT or mpdaf for external HPC runs)."
+            .to_string()
+    };
+
+    let status = RascasBridgeStatus {
+        toolkit_id: "rascas".to_string(),
+        native_available: true,
+        native_engine: "rust_native_rascas_colt_mcrt".to_string(),
+        rascas_binary_available: rascas_bin,
+        colt_binary_available: colt_bin,
+        python_bridge_available: py_ok || rascas_bin || colt_bin,
+        astropy_version,
+        mpdaf_version,
+        install_command: "git clone https://github.com/rascas-team/rascas && pip install mpdaf astropy".to_string(),
+        probe_note,
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), status.clone()));
+    }
+    status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_outflow_preset_produces_red_dominated_lya_cube() {
+        let req = RascasToolkitRequest::default();
+        let res = run_rascas_toolkit(&req).expect("default RASCAS run should succeed");
+        assert_eq!(res.toolkit_id, "rascas");
+        assert_eq!(res.cube_summary.nx, 24);
+        assert_eq!(res.cube_summary.ny, 24);
+        assert_eq!(res.cube_summary.nv, 64);
+        assert!(res.diagnostics.f_esc > 0.0 && res.diagnostics.f_esc <= 1.0);
+        assert!(
+            res.diagnostics.red_asymmetry_af > 0.1,
+            "outflow should be red-peak dominated, got A_f={}",
+            res.diagnostics.red_asymmetry_af
+        );
+        assert!(res.diagnostics.blue_red_flux_ratio < 0.9);
+        assert!(res.diagnostics.peak_separation_kms > 50.0);
+        assert!(res.diagnostics.peak_sb_1e18 > 0.0);
+        assert!(res.diagnostics.half_light_radius_kpc > 0.0);
+        assert_eq!(res.narrowband_sb_map.len(), 24);
+        assert_eq!(res.moment1_vel_map.len(), 24);
+        assert_eq!(res.moment2_disp_map.len(), 24);
+        assert_eq!(res.integrated_spectrum.len(), 64);
+    }
+
+    #[test]
+    fn inflow_preset_is_blue_peak_dominated() {
+        let presets = rascas_presets();
+        let inflow = presets
+            .into_iter()
+            .find(|p| p.id == "kcwi_lya_inflow_z23")
+            .unwrap()
+            .request;
+        let res = run_rascas_toolkit(&inflow).expect("inflow preset should succeed");
+        assert!(
+            res.diagnostics.red_asymmetry_af < -0.1,
+            "inflow should be blue-peak dominated, got A_f={}",
+            res.diagnostics.red_asymmetry_af
+        );
+        assert!(res.diagnostics.blue_red_flux_ratio > 1.1);
+        assert_eq!(res.diagnostics.kinematic_regime, "inflow_blue_dominated");
+    }
+
+    #[test]
+    fn mgii_and_civ_doublets_compute_finite_doublet_ratios() {
+        for preset_id in ["muse_mgii_halo_z10", "kcwi_civ_nebula_z26"] {
+            let req = rascas_presets()
+                .into_iter()
+                .find(|p| p.id == preset_id)
+                .unwrap()
+                .request;
+            let res = run_rascas_toolkit(&req).expect("doublet preset should succeed");
+            let ratio = res
+                .diagnostics
+                .doublet_flux_ratio
+                .expect("doublet ratio should be present");
+            assert!(ratio.is_finite() && (0.5..=3.0).contains(&ratio));
+        }
+    }
+
+    #[test]
+    fn higher_dust_optical_depth_reduces_escape_fraction() {
+        let low_dust = RascasToolkitRequest {
+            tau_dust: 0.05,
+            ..Default::default()
+        };
+        let high_dust = RascasToolkitRequest {
+            tau_dust: 1.5,
+            ..Default::default()
+        };
+        let r_low = run_rascas_toolkit(&low_dust).unwrap();
+        let r_high = run_rascas_toolkit(&high_dust).unwrap();
+        assert!(
+            r_high.diagnostics.f_esc < r_low.diagnostics.f_esc,
+            "f_esc should decrease with dust: {} vs {}",
+            r_high.diagnostics.f_esc,
+            r_low.diagnostics.f_esc
+        );
+    }
+
+    #[test]
+    fn invalid_inputs_return_validation_errors() {
+        let bad_z = RascasToolkitRequest {
+            redshift: -0.5,
+            ..Default::default()
+        };
+        assert!(run_rascas_toolkit(&bad_z).is_err());
+
+        let bad_nan = RascasToolkitRequest {
+            v_exp_kms: f64::NAN,
+            ..Default::default()
+        };
+        assert!(run_rascas_toolkit(&bad_nan).is_err());
+
+        let bad_nhi = RascasToolkitRequest {
+            log_nhi_cm2: 30.0,
+            ..Default::default()
+        };
+        assert!(run_rascas_toolkit(&bad_nhi).is_err());
+
+        let bad_preset = RascasToolkitRequest {
+            preset_id: "bad\"\"\"\nimport os".to_string(),
+            ..Default::default()
+        };
+        assert!(run_rascas_toolkit(&bad_preset).is_err());
+
+        let bad_grid = RascasToolkitRequest {
+            n_spatial: 100,
+            ..Default::default()
+        };
+        assert!(run_rascas_toolkit(&bad_grid).is_err());
+    }
+}

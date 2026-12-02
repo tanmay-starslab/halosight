@@ -68,6 +68,7 @@ pub mod security;
 pub mod pyneb_toolkit_api;
 pub mod radio_api;
 pub mod ramses_toolkit_api;
+pub mod rascas_toolkit_api;
 pub mod rebound_toolkit_api;
 pub mod regions_api;
 pub mod reionization_api;
@@ -1587,6 +1588,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/voigtfit/run",
             post(voigtfit_toolkit_api::voigtfit_run_handler),
+        )
+        // Dual-Engine RASCAS / COLT Cosmological Resonant-Line MCRT & Mock MUSE/KCWI IFU Studio
+        .route(
+            "/api/toolkits/rascas/status",
+            get(rascas_toolkit_api::rascas_status_handler),
+        )
+        .route(
+            "/api/toolkits/rascas/run",
+            post(rascas_toolkit_api::rascas_run_handler),
         )
         // Broadband SED Bayesian MCMC Fitter Lab
         .route("/api/sed-fitter/run", post(sed_fitter_api::sed_fitter_run_handler))

@@ -1028,6 +1028,7 @@ function bootstrap(): void {
   let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
   let openLinetoolsToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openRascasToolkit = (_opts?: { popout?: boolean }): void => {};
   let openVoigtLab = (): void => {};
   let openVoigtfitToolkit = (_opts?: { popout?: boolean }): void => {};
   let openVpfitToolkit = (_opts?: { preset?: string | null; popout?: boolean }): void => {};
@@ -1589,6 +1590,16 @@ function bootstrap(): void {
       new m.LinetoolsToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('linetools'),
+      }),
+    lazyModalBase,
+  );
+  const rascasToolkitModal = createLazyModal(
+    'rascasToolkit',
+    () => import('./components/RascasToolkitModal'),
+    (m) =>
+      new m.RascasToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('rascas'),
       }),
     lazyModalBase,
   );
@@ -3172,6 +3183,12 @@ function bootstrap(): void {
       case 'pypeit-linetools':
         openLinetoolsToolkit();
         return true;
+      case 'rascas':
+      case 'rascas-toolkit':
+      case 'rascas-colt':
+      case 'colt':
+        openRascasToolkit();
+        return true;
       case 'eazy-sextractor':
       case 'eazy':
       case 'sextractor':
@@ -4317,6 +4334,10 @@ function bootstrap(): void {
     void linetoolsToolkitModal.open(opts);
   };
 
+  openRascasToolkit = (opts?: { popout?: boolean }) => {
+    void rascasToolkitModal.open(opts);
+  };
+
   openJwstAlma = () => {
     void jwstAlmaModal.open();
   };
@@ -5390,6 +5411,7 @@ function bootstrap(): void {
       onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
       onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
       onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
+      onOpenRascasToolkit: () => openRascasToolkit(),
       onOpenMesaToolkit: () => openMesaToolkit(),
       onOpenPhoebeToolkit: () => openPhoebeToolkit(),
       onOpenPpxfToolkit: () => openPpxfToolkit(),
@@ -5497,6 +5519,7 @@ function bootstrap(): void {
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
     onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
+    onOpenRascasToolkit: () => openRascasToolkit(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenIfuViewer: () => openIfuViewer(),
     onOpenFrbTomography: () => openFrbTomography(),

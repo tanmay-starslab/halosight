@@ -37,6 +37,7 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'mesa',
   'swift',
   'linetools',
+  'rascas',
 ] as const;
 
 export const TOOLKIT_ID_ALIASES: Record<string, string> = {
@@ -133,6 +134,9 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'linetools-toolkit': 'linetools',
   'pypeit-linetools': 'linetools',
   aodm: 'linetools',
+  'rascas-toolkit': 'rascas',
+  'rascas-colt': 'rascas',
+  colt: 'rascas',
 };
 
 const knownToolkitIds = new Set<string>(BUILTIN_TOOLKIT_IDS);

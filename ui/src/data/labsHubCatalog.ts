@@ -42,6 +42,7 @@ export type LabHubActionKey =
   | 'onOpenHalotoolsToolkit'
   | 'onOpenGalpyToolkit'
   | 'onOpenLinetoolsToolkit'
+  | 'onOpenRascasToolkit'
   | 'onOpenScalingExplorer'
   | 'onOpenIfuViewer'
   | 'onOpenFrbTomography'
@@ -339,6 +340,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['linetools', 'pypeit', 'morton', 'cashman', 'aodm', 'equivalent width', 'velocity stack', 'abssystem', 'cgm', 'dla', 'doublet'],
+  },
+  {
+    id: 'rascas',
+    actionKey: 'onOpenRascasToolkit',
+    title: 'RASCAS / COLT Resonant-Line IFU',
+    description: 'Cosmological resonant-line MCRT (Lyα, Mg II, C IV) for CGM emission halos, mock MUSE/KCWI IFU cubes, moment maps, and f_esc.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['rascas', 'colt', 'mcrt', 'lya', 'lyman-alpha', 'mgii', 'civ', 'muse', 'kcwi', 'ifu', 'escape fraction', 'cgm halo'],
   },
   {
     id: 'camels-suite',
