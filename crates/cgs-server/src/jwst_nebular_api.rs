@@ -6,10 +6,14 @@ use cgs_core::jwst_nebular::{
 };
 
 /// `GET /api/jwst-nebular/presets` — curated JWST CEERS / JADES / GLASS & local presets.
-pub async fn presets_handler() -> impl IntoResponse {
-    Json(serde_json::json!({
-        "presets": get_jwst_nebular_presets(),
-    }))
+pub async fn presets_handler(req_headers: axum::http::HeaderMap) -> impl IntoResponse {
+    crate::json_cached_with_etag(
+        &req_headers,
+        &serde_json::json!({
+            "presets": get_jwst_nebular_presets(),
+        }),
+        "public, max-age=3600",
+    )
 }
 
 /// `POST /api/jwst-nebular/analyze` — compute BPT, VO87, WHAN, Balmer dust extinction,

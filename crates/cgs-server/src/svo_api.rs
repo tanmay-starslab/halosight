@@ -275,7 +275,7 @@ pub struct SvoBricksResponse {
     pub elapsed_ms: f64,
 }
 
-fn resolve_svo_snapshot(
+async fn resolve_svo_snapshot(
     state: &AppState,
     object_id: Option<&str>,
     scale: Option<&str>,
@@ -283,16 +283,20 @@ fn resolve_svo_snapshot(
     box_size_kpc: Option<f64>,
 ) -> Arc<crate::LoadedSnapshot> {
     if let Some(oid) = object_id.map(str::trim).filter(|s| !s.is_empty()) {
-        state.get_or_build_object_snapshot(oid, scale, suite, box_size_kpc)
+        state
+            .get_or_build_object_snapshot_async(oid, scale, suite, box_size_kpc)
+            .await
     } else if let Some(existing) = state.loaded.read().ok().and_then(|g| g.clone()) {
         existing
     } else {
-        state.get_or_build_object_snapshot(
-            "native-tng50-472",
-            Some("CGM"),
-            Some("TNG50-1"),
-            Some(320.0),
-        )
+        state
+            .get_or_build_object_snapshot_async(
+                "native-tng50-472",
+                Some("CGM"),
+                Some("TNG50-1"),
+                Some(320.0),
+            )
+            .await
     }
 }
 
@@ -378,7 +382,8 @@ pub async fn svo_manifest_handler(
         req.scale.as_deref(),
         req.suite.as_deref(),
         req.box_size_kpc,
-    );
+    )
+    .await;
 
     let (svo, cache_hit) = match get_or_build_svo(&state, Arc::clone(&loaded), cfg.clone()).await {
         Ok(pair) => pair,
@@ -561,7 +566,8 @@ pub async fn svo_bricks_handler(
         req.scale.as_deref(),
         req.suite.as_deref(),
         req.box_size_kpc,
-    );
+    )
+    .await;
 
     let (svo, _) = match get_or_build_svo(&state, Arc::clone(&loaded), cfg).await {
         Ok(pair) => pair,
@@ -735,7 +741,8 @@ pub async fn svo_benchmark_handler(
         req.scale.as_deref(),
         req.suite.as_deref(),
         req.box_size_kpc,
-    );
+    )
+    .await;
 
     let cfg = SvoBenchmarkConfig {
         field,
