@@ -84,8 +84,8 @@ async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
 /// Spawn a subprocess with `stdin(null)`, `kill_on_drop(true)`, bounded async stdout/stderr
 /// readers, and explicit `child.kill().await` + `child.wait().await` reaping on timeout.
 /// Passing `max_stderr_bytes == 0` redirects stderr to `/dev/null`.
-pub(crate) async fn run_bounded_command<S: AsRef<OsStr>>(
-    program: &str,
+pub(crate) async fn run_bounded_command<P: AsRef<OsStr>, S: AsRef<OsStr>>(
+    program: P,
     args: &[S],
     timeout: Duration,
     max_stdout_bytes: usize,
@@ -342,6 +342,30 @@ pub async fn probe_local_pyneb() -> PynebExternalEngineStatus {
     probe_local_pyneb_cached().await.status
 }
 
+/// Clamp temperature and density diagnostic ratios identically to the native Rust solver
+/// (`cgs_core::pyneb_toolkit::run_pyneb_toolkit_with_primary_override`).
+fn clamped_pyneb_cross_tem_den_ratios(req: &PynebToolkitRequest) -> Result<(f64, f64), String> {
+    let raw_t = match req.primary_temp_diag {
+        TempDiagnostic::Oiii4363_5007 => req.ratio_o3_4363_5007,
+        TempDiagnostic::Nii5755_6584 => req.ratio_n2_5755_6584,
+    };
+    let raw_d = match req.primary_density_diag {
+        DensityDiagnostic::Sii6716_6731 => req.ratio_s2_6716_6731,
+        DensityDiagnostic::Oii3729_3726 => req.ratio_o2_3729_3726,
+        DensityDiagnostic::Ariv4711_4740 => req.ratio_ar4_4711_4740,
+    };
+    if !raw_t.is_finite() || raw_t <= 0.0 || !raw_d.is_finite() || raw_d <= 0.0 {
+        return Err("Non-finite diagnostic ratio passed to local PyNeb bridge.".to_string());
+    }
+    let t_val = raw_t.clamp(1e-5, 1.0);
+    let d_val = match req.primary_density_diag {
+        DensityDiagnostic::Sii6716_6731 => 1.0 / raw_d.clamp(0.1, 2.0),
+        DensityDiagnostic::Oii3729_3726 => 1.0 / raw_d.clamp(0.1, 2.0),
+        DensityDiagnostic::Ariv4711_4740 => 1.0 / raw_d.clamp(0.05, 2.0),
+    };
+    Ok((t_val, d_val))
+}
+
 /// Run a bounded, concurrency-limited local `pyneb.Diagnostics().getCrossTemDen` call using
 /// strictly validated CLI arguments (zero shell interpolation, zero user code execution).
 async fn run_local_pyneb_cross_tem_den(
@@ -350,18 +374,7 @@ async fn run_local_pyneb_cross_tem_den(
 ) -> Result<(f64, f64), String> {
     let t_key = req.primary_temp_diag.pyneb_key();
     let d_key = req.primary_density_diag.pyneb_key();
-    let t_val = match req.primary_temp_diag {
-        TempDiagnostic::Oiii4363_5007 => req.ratio_o3_4363_5007,
-        TempDiagnostic::Nii5755_6584 => req.ratio_n2_5755_6584,
-    };
-    let d_val = match req.primary_density_diag {
-        DensityDiagnostic::Sii6716_6731 => 1.0 / req.ratio_s2_6716_6731.clamp(0.1, 2.0),
-        DensityDiagnostic::Oii3729_3726 => 1.0 / req.ratio_o2_3729_3726.clamp(0.1, 2.0),
-        DensityDiagnostic::Ariv4711_4740 => 1.0 / req.ratio_ar4_4711_4740.clamp(0.05, 2.0),
-    };
-    if !t_val.is_finite() || t_val <= 0.0 || !d_val.is_finite() || d_val <= 0.0 {
-        return Err("Non-finite diagnostic ratio passed to local PyNeb bridge.".to_string());
-    }
+    let (t_val, d_val) = clamped_pyneb_cross_tem_den_ratios(req)?;
 
     let _permit = tokio::time::timeout(SEMAPHORE_WAIT, subprocess_semaphore().acquire())
         .await
@@ -369,13 +382,17 @@ async fn run_local_pyneb_cross_tem_den(
         .map_err(|_| "Local PyNeb worker pool unavailable.".to_string())?;
 
     const PY_BRIDGE_SCRIPT: &str = concat!(
-        "import json, math, sys, pyneb as pn\n",
+        "import json, math, sys\n",
+        "_out = sys.stdout\n",
+        "sys.stdout = sys.stderr\n",
+        "import pyneb as pn\n",
         "diags = pn.Diagnostics()\n",
         "tem, den = diags.getCrossTemDen(sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4]))\n",
         "tem_f, den_f = float(tem), float(den)\n",
         "if not (math.isfinite(tem_f) and math.isfinite(den_f) and tem_f > 0 and den_f > 0):\n",
         "    raise ValueError('Non-finite PyNeb solution')\n",
-        "print(json.dumps({'te_k': tem_f, 'ne_cm3': den_f}))\n"
+        "_out.write(json.dumps({'te_k': tem_f, 'ne_cm3': den_f}, allow_nan=False) + '\\n')\n",
+        "_out.flush()\n"
     );
 
     let t_arg = format!("{t_val:.8}");
@@ -584,5 +601,35 @@ mod tests {
         .await
         .expect_err("hung subprocess must time out and be killed");
         assert!(matches!(err, BoundedCommandError::Timeout));
+    }
+
+    #[test]
+    fn pyneb_cross_tem_den_ratios_clamp_temperature_ratio_to_native_bounds() {
+        let high = PynebToolkitRequest {
+            primary_temp_diag: TempDiagnostic::Oiii4363_5007,
+            ratio_o3_4363_5007: 2.5,
+            ..Default::default()
+        };
+        let (t_high, _) =
+            clamped_pyneb_cross_tem_den_ratios(&high).expect("finite positive ratio should clamp");
+        assert!((t_high - 1.0).abs() < 1e-12);
+
+        let low = PynebToolkitRequest {
+            primary_temp_diag: TempDiagnostic::Nii5755_6584,
+            ratio_n2_5755_6584: 1e-8,
+            ..Default::default()
+        };
+        let (t_low, _) =
+            clamped_pyneb_cross_tem_den_ratios(&low).expect("small positive ratio should clamp");
+        assert!((t_low - 1e-5).abs() < 1e-12);
+
+        let mut bad = PynebToolkitRequest {
+            ratio_o3_4363_5007: f64::NAN,
+            ..Default::default()
+        };
+        assert!(clamped_pyneb_cross_tem_den_ratios(&bad).is_err());
+
+        bad.ratio_o3_4363_5007 = -0.01;
+        assert!(clamped_pyneb_cross_tem_den_ratios(&bad).is_err());
     }
 }

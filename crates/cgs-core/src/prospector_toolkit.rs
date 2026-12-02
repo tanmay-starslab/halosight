@@ -68,45 +68,14 @@ archivePrefix = {arXiv},
 // Cosmology (Planck18 flat LCDM)
 // ---------------------------------------------------------------------------
 
-fn planck18_e(z: f64) -> f64 {
-    let om = 0.315;
-    let ol = 0.685;
-    let zp1 = 1.0 + z.max(0.0);
-    (om * zp1 * zp1 * zp1 + ol).sqrt()
-}
-
 /// Planck18 luminosity distance D_L(z) in Mpc.
 pub fn prospector_luminosity_distance_mpc(z: f64) -> f64 {
-    let z = z.max(1e-4);
-    let c_over_h0 = 299_792.458 / 67.4; // Mpc
-    let n = 64usize;
-    let h = z / n as f64;
-    let mut sum = 0.5 * (1.0 / planck18_e(0.0) + 1.0 / planck18_e(z));
-    for i in 1..n {
-        sum += 1.0 / planck18_e(i as f64 * h);
-    }
-    let dc = c_over_h0 * sum * h;
-    dc * (1.0 + z)
+    crate::cosmology::planck18_luminosity_distance_mpc(z)
 }
 
 /// Planck18 age of the Universe at redshift z in Gyr.
 pub fn prospector_age_of_universe_gyr(z: f64) -> f64 {
-    // 1/H0 in Gyr for H0 = 67.4 km/s/Mpc is 14.507 Gyr.
-    let h0_inv_gyr = 977.792 / 67.4;
-    let z = z.max(0.0);
-    let a_end = 1.0 / (1.0 + z);
-    let n = 96usize;
-    let da = a_end / n as f64;
-    let integrand = |a: f64| -> f64 {
-        let a_safe = a.max(1e-6);
-        let zp1 = 1.0 / a_safe;
-        1.0 / (a_safe * (0.315 * zp1 * zp1 * zp1 + 0.685).sqrt())
-    };
-    let mut sum = 0.5 * (integrand(1e-6) + integrand(a_end));
-    for i in 1..n {
-        sum += integrand(i as f64 * da);
-    }
-    (h0_inv_gyr * sum * da).clamp(0.15, 13.8)
+    crate::cosmology::planck18_cosmic_age_gyr(z).clamp(0.15, 13.8)
 }
 
 // ---------------------------------------------------------------------------
@@ -480,69 +449,91 @@ pub struct ProspectorBridgeStatus {
 
 /// Detect whether local Python `prospect`, `fsps`, and `dynesty` packages are available.
 ///
-/// Uses a fixed, non-user-controlled Python probe command and caches the result for the
-/// lifetime of the process so repeated status checks are instantaneous and SSRF-free.
+/// Uses a fixed, non-user-controlled Python probe command with a 3 s timeout, bounded stdout,
+/// stdout redirection during imports, and a 60 s TTL cache so repeated status checks are
+/// instantaneous, deadlock-free, and SSRF-free.
 pub fn detect_prospector_bridge() -> ProspectorBridgeStatus {
-    static CACHED: OnceLock<ProspectorBridgeStatus> = OnceLock::new();
-    CACHED
-        .get_or_init(|| {
-            let probe_script = "import importlib.util as u, json\n\
-                out = {'prospect': None, 'fsps': u.find_spec('fsps') is not None, 'dynesty': u.find_spec('dynesty') is not None}\n\
-                if u.find_spec('prospect') is not None:\n\
-                    try:\n\
-                        import prospect\n\
-                        out['prospect'] = getattr(prospect, '__version__', 'installed')\n\
-                    except Exception:\n\
-                        out['prospect'] = 'installed'\n\
-                print(json.dumps(out))";
+    const PROBE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+    static CACHE: OnceLock<std::sync::Mutex<Option<(std::time::Instant, ProspectorBridgeStatus)>>> =
+        OnceLock::new();
 
-            let mut python_executable = None;
-            let mut prospect_version = None;
-            let mut fsps_available = false;
-            let mut dynesty_available = false;
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < PROBE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
 
-            if let Ok(output) = Command::new("python3")
-                .args(["-c", probe_script])
-                .output()
-            {
-                if output.status.success() {
-                    python_executable = Some("python3".to_string());
-                    if let Ok(stdout) = std::str::from_utf8(&output.stdout) {
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
-                            prospect_version = v
-                                .get("prospect")
-                                .and_then(|x| x.as_str())
-                                .map(ToString::to_string);
-                            fsps_available =
-                                v.get("fsps").and_then(|x| x.as_bool()).unwrap_or(false);
-                            dynesty_available =
-                                v.get("dynesty").and_then(|x| x.as_bool()).unwrap_or(false);
-                        }
-                    }
+    let probe_script = "import importlib.util as u, json, sys\n\
+_out = sys.stdout\n\
+sys.stdout = sys.stderr\n\
+out = {'prospect': None, 'fsps': u.find_spec('fsps') is not None, 'dynesty': u.find_spec('dynesty') is not None}\n\
+if u.find_spec('prospect') is not None:\n\
+    try:\n\
+        import prospect\n\
+        out['prospect'] = str(getattr(prospect, '__version__', 'installed'))\n\
+    except Exception:\n\
+        out['prospect'] = 'installed'\n\
+_out.write(json.dumps(out) + '\\n')\n\
+_out.flush()\n";
+
+    let mut python_executable = None;
+    let mut prospect_version = None;
+    let mut fsps_available = false;
+    let mut dynesty_available = false;
+
+    let mut cmd = Command::new("python3");
+    cmd.args(["-c", probe_script]);
+    if let Ok(output) = crate::subprocess_probe::run_bounded_command_timeout(
+        &mut cmd,
+        PROBE_TIMEOUT,
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        0,
+    ) {
+        if output.status.success() {
+            python_executable = Some("python3".to_string());
+            if let Ok(stdout) = std::str::from_utf8(&output.stdout) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+                    prospect_version = v
+                        .get("prospect")
+                        .and_then(|x| x.as_str())
+                        .map(ToString::to_string);
+                    fsps_available =
+                        v.get("fsps").and_then(|x| x.as_bool()).unwrap_or(false);
+                    dynesty_available =
+                        v.get("dynesty").and_then(|x| x.as_bool()).unwrap_or(false);
                 }
             }
+        }
+    }
 
-            let external_available =
-                prospect_version.is_some() && fsps_available && dynesty_available;
-            let active_mode = if external_available {
-                "dual_engine_local_bridge_ready".to_string()
-            } else {
-                "native_rust_fsps_engine".to_string()
-            };
+    let external_available =
+        prospect_version.is_some() && fsps_available && dynesty_available;
+    let active_mode = if external_available {
+        "dual_engine_local_bridge_ready".to_string()
+    } else {
+        "native_rust_fsps_engine".to_string()
+    };
 
-            ProspectorBridgeStatus {
-                toolkit_id: "prospector".to_string(),
-                native_engine: "cgs-core::prospector_toolkit".to_string(),
-                external_available,
-                python_executable,
-                prospect_version,
-                fsps_available,
-                dynesty_available,
-                active_mode,
-                install_hint: "pip install astro-prospector python-fsps dynesty sedpy".to_string(),
-            }
-        })
-        .clone()
+    let status = ProspectorBridgeStatus {
+        toolkit_id: "prospector".to_string(),
+        native_engine: "cgs-core::prospector_toolkit".to_string(),
+        external_available,
+        python_executable,
+        prospect_version,
+        fsps_available,
+        dynesty_available,
+        active_mode,
+        install_hint: "pip install astro-prospector python-fsps dynesty sedpy".to_string(),
+    };
+
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((std::time::Instant::now(), status.clone()));
+    }
+    status
 }
 
 /// Complete Prospector Dual-Engine response returned by `POST /api/toolkits/prospector/run`.

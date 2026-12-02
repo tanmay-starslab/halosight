@@ -727,7 +727,17 @@ function ensurePerfProfilerStyles(): void {
       font-size: 12px;
       color: var(--text-secondary);
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .pp-card,
+      .pp-btn,
+      .pp-tab,
+      .pp-progress-fill {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

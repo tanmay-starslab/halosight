@@ -744,7 +744,14 @@ function ensureStyles(): void {
     .frb-hidden {
       display: none !important;
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .frb-tab-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

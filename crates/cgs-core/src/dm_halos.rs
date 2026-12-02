@@ -40,12 +40,12 @@ pub const KMS2_PER_KPC_TO_MS2: f64 = 1.0e6 / KPC_TO_METERS;
 pub const RAR_G_DAGGER_MS2: f64 = 1.20e-10;
 /// Intrinsic SPARC RAR scatter [dex] (McGaugh et al. 2016).
 pub const RAR_INTRINSIC_SCATTER_DEX: f64 = 0.13;
-/// Planck 2018 Hubble constant $H_0$ [$\mathrm{km\,s^{-1}\,Mpc^{-1}}$].
-pub const PLANCK18_H0: f64 = 67.4;
-/// Planck 2018 matter density parameter $\Omega_m$.
-pub const PLANCK18_OMEGA_M: f64 = 0.315;
-/// Planck 2018 dark energy density parameter $\Omega_\Lambda$.
-pub const PLANCK18_OMEGA_L: f64 = 0.685;
+/// Canonical Planck 2018 Hubble constant $H_0$ [$\mathrm{km\,s^{-1}\,Mpc^{-1}}$].
+pub const PLANCK18_H0: f64 = crate::cosmology::PLANCK18_H0_KMS_MPC;
+/// Canonical Planck 2018 matter density parameter $\Omega_m$.
+pub const PLANCK18_OMEGA_M: f64 = crate::cosmology::PLANCK18_OMEGA_M;
+/// Canonical Planck 2018 dark energy density parameter $\Omega_\Lambda$.
+pub const PLANCK18_OMEGA_L: f64 = crate::cosmology::PLANCK18_OMEGA_L;
 /// Default $3.6\,\mu\mathrm{m}$ disk stellar mass-to-light ratio [$M_\odot / L_\odot$] (Lelli+16).
 pub const DEFAULT_UPSILON_DISK: f64 = 0.50;
 /// Default $3.6\,\mu\mathrm{m}$ bulge stellar mass-to-light ratio [$M_\odot / L_\odot$] (Lelli+16).

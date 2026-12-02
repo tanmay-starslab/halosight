@@ -1177,7 +1177,7 @@ export class CmbSpectraModal {
         const isActive = row.preset_id === this.preset;
         const chiCls = row.chi2_red <= 1.35 ? 'cmb-sig-good' : 'cmb-sig-warn';
         return `
-          <tr class="cmb-bench-click ${isActive ? 'cmb-row-highlight' : ''}" data-preset-row="${escapeHtml(row.preset_id)}">
+          <tr class="cmb-bench-click ${isActive ? 'cmb-row-highlight' : ''}" data-preset-row="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${isActive}">
             <td><strong>${escapeHtml(row.name)}</strong></td>
             <td class="mono">${row.h0.toFixed(2)}</td>
             <td class="mono">${row.n_eff.toFixed(2)}</td>
@@ -1196,11 +1196,18 @@ export class CmbSpectraModal {
       .join('');
 
     this.scorecardBodyEl.querySelectorAll<HTMLTableRowElement>('[data-preset-row]').forEach((tr) => {
-      tr.addEventListener('click', () => {
+      const activate = () => {
         const pid = tr.dataset.presetRow as CmbPresetId;
         if (pid) {
           uisfx.play('click');
           this.applyPreset(pid);
+        }
+      };
+      tr.addEventListener('click', activate);
+      tr.addEventListener('keydown', (e: KeyboardEvent) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          activate();
         }
       });
     });

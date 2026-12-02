@@ -1,0 +1,305 @@
+//! Deadlock-free, timeout-enforced, memory-bounded subprocess runner for toolkit probes
+//! and local Python bridge invocations.
+//!
+//! Spawns dedicated reader threads for stdout (and optionally stderr) *before* polling
+//! `Child::try_wait`, ensuring a child process that writes more than the OS pipe buffer
+//! (~64 KiB) can never deadlock, while capping buffered RAM strictly at `max_*_bytes`.
+
+use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Default stdout cap for toolkit status probes (64 KiB).
+pub const DEFAULT_PROBE_MAX_STDOUT_BYTES: usize = 64 * 1024;
+/// Default stderr cap when a probe inspects stderr (16 KiB).
+pub const DEFAULT_PROBE_MAX_STDERR_BYTES: usize = 16 * 1024;
+
+/// Output returned by a completed bounded subprocess invocation.
+#[derive(Debug)]
+pub struct BoundedProbeOutput {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stderr: Vec<u8>,
+    pub stderr_truncated: bool,
+}
+
+/// Errors returned by [`run_bounded_command_until`] / [`run_bounded_command_timeout`].
+#[derive(Debug)]
+pub enum BoundedProbeError {
+    Spawn(io::Error),
+    Io(io::Error),
+    Timeout,
+}
+
+#[cfg(unix)]
+fn terminate_process_group(pgid: u32) {
+    // POSIX `kill(-pgid, SIGKILL)`: signals every process in the child's isolated
+    // process group (created via `CommandExt::process_group(0)`), closing any
+    // stdout/stderr pipe descriptors inherited by descendants.
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    if let Ok(pgid_i32) = i32::try_from(pgid) {
+        if pgid_i32 > 1 {
+            // SAFETY: Calling POSIX `kill` with a negative process-group ID (`-pgid`)
+            // and `SIGKILL` (9) for a process group we spawned via `process_group(0)`
+            // has no memory-safety invariants and cannot affect PID 0 or 1 (`pgid_i32 > 1`).
+            unsafe {
+                let _ = kill(-pgid_i32, SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_process_group(_pgid: u32) {}
+
+type PipeDrainResult = io::Result<(Vec<u8>, bool)>;
+type PipeDrainReceiver = mpsc::Receiver<PipeDrainResult>;
+
+fn drain_pipe_bounded<R: Read + Send + 'static>(
+    mut pipe: R,
+    limit: usize,
+) -> PipeDrainReceiver {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut truncated = false;
+        let res = loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break Ok((buf, truncated)),
+                Ok(n) => {
+                    let remaining = limit.saturating_sub(buf.len());
+                    if remaining > 0 {
+                        let take = n.min(remaining);
+                        buf.extend_from_slice(&chunk[..take]);
+                        if n > remaining {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => break Err(e),
+            }
+        };
+        let _ = tx.send(res);
+    });
+    rx
+}
+
+fn recv_pipe_until(
+    rx: Option<PipeDrainReceiver>,
+    deadline: Instant,
+    stream_name: &str,
+) -> Result<(Vec<u8>, bool), BoundedProbeError> {
+    let Some(rx) = rx else {
+        return Ok((Vec::new(), false));
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(Ok(pair)) => Ok(pair),
+        Ok(Err(e)) => Err(BoundedProbeError::Io(e)),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(BoundedProbeError::Timeout),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(BoundedProbeError::Io(io::Error::other(
+            format!("{stream_name} reader thread terminated unexpectedly"),
+        ))),
+    }
+}
+
+/// Execute `cmd` with a hard wall-clock `deadline`, concurrently draining stdout/stderr
+/// up to `max_stdout_bytes` / `max_stderr_bytes`.
+///
+/// Passing `0` for `max_stdout_bytes` or `max_stderr_bytes` redirects that stream to
+/// `Stdio::null()`. Always closes stdin (`Stdio::null()`). Kills and reaps the child
+/// process (and its process group on Unix) if `deadline` expires, including when a
+/// descendant process keeps stdout/stderr open after the direct child exits.
+pub fn run_bounded_command_until(
+    cmd: &mut Command,
+    deadline: Instant,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<BoundedProbeOutput, BoundedProbeError> {
+    if Instant::now() >= deadline {
+        return Err(BoundedProbeError::Timeout);
+    }
+
+    let capture_stdout = max_stdout_bytes > 0;
+    let capture_stderr = max_stderr_bytes > 0;
+
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .spawn()
+        .map_err(BoundedProbeError::Spawn)?;
+
+    let child_pgid = child.id();
+
+    let stdout_rx = if capture_stdout {
+        child
+            .stdout
+            .take()
+            .map(|p| drain_pipe_bounded(p, max_stdout_bytes))
+    } else {
+        None
+    };
+    let stderr_rx = if capture_stderr {
+        child
+            .stderr
+            .take()
+            .map(|p| drain_pipe_bounded(p, max_stderr_bytes))
+    } else {
+        None
+    };
+
+    const POLL_STEP: Duration = Duration::from_millis(15);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    terminate_process_group(child_pgid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(BoundedProbeError::Timeout);
+                }
+                let sleep_for = deadline.saturating_duration_since(now).min(POLL_STEP);
+                if !sleep_for.is_zero() {
+                    thread::sleep(sleep_for);
+                }
+            }
+            Err(e) => {
+                terminate_process_group(child_pgid);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(BoundedProbeError::Io(e));
+            }
+        }
+    };
+
+    let (stdout, stdout_truncated) = match recv_pipe_until(stdout_rx, deadline, "stdout") {
+        Ok(pair) => pair,
+        Err(err) => {
+            terminate_process_group(child_pgid);
+            return Err(err);
+        }
+    };
+
+    let (stderr, stderr_truncated) = match recv_pipe_until(stderr_rx, deadline, "stderr") {
+        Ok(pair) => pair,
+        Err(err) => {
+            terminate_process_group(child_pgid);
+            return Err(err);
+        }
+    };
+
+    Ok(BoundedProbeOutput {
+        status,
+        stdout,
+        stdout_truncated,
+        stderr,
+        stderr_truncated,
+    })
+}
+
+/// Convenience wrapper around [`run_bounded_command_until`] using a relative `timeout`.
+pub fn run_bounded_command_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<BoundedProbeOutput, BoundedProbeError> {
+    if timeout.is_zero() {
+        return Err(BoundedProbeError::Timeout);
+    }
+    run_bounded_command_until(
+        cmd,
+        Instant::now() + timeout,
+        max_stdout_bytes,
+        max_stderr_bytes,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drains_large_stdout_without_pipe_deadlock_and_enforces_cap() {
+        let mut cmd = Command::new("python3");
+        cmd.args(["-c", "import sys; sys.stdout.write('A' * 262144)"]);
+        let out = run_bounded_command_timeout(&mut cmd, Duration::from_secs(5), 4096, 0)
+            .expect("python3 large stdout should complete without deadlock");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 4096);
+        assert!(out.stdout_truncated);
+        assert!(out.stderr.is_empty());
+        assert!(!out.stderr_truncated);
+    }
+
+    #[test]
+    fn enforces_timeout_and_kills_hung_child() {
+        let mut cmd = Command::new("python3");
+        cmd.args(["-c", "import time; time.sleep(10)"]);
+        let start = Instant::now();
+        let res = run_bounded_command_timeout(&mut cmd, Duration::from_millis(200), 1024, 0);
+        assert!(matches!(res, Err(BoundedProbeError::Timeout)));
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "timed-out child was not reaped promptly"
+        );
+    }
+
+    #[test]
+    fn captures_stdout_and_stderr_concurrently() {
+        let mut cmd = Command::new("python3");
+        cmd.args([
+            "-c",
+            "import sys; sys.stdout.write('O' * 80000); sys.stderr.write('E' * 80000)",
+        ]);
+        let out = run_bounded_command_timeout(&mut cmd, Duration::from_secs(5), 2048, 1024)
+            .expect("concurrent stdout+stderr >64KiB should not deadlock");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 2048);
+        assert!(out.stdout_truncated);
+        assert_eq!(out.stderr.len(), 1024);
+        assert!(out.stderr_truncated);
+    }
+
+    #[test]
+    fn enforces_timeout_when_descendant_holds_stdout_open() {
+        let mut cmd = Command::new("python3");
+        cmd.args([
+            "-c",
+            "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']); sys.stdout.write('parent-done\\n'); sys.stdout.flush()",
+        ]);
+        let start = Instant::now();
+        let res = run_bounded_command_timeout(&mut cmd, Duration::from_millis(250), 1024, 1024);
+        assert!(matches!(res, Err(BoundedProbeError::Timeout)));
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "descendant holding stdout pipe open must not defeat deadline"
+        );
+    }
+}

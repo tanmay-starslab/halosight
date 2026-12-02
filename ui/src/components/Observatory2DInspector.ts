@@ -760,7 +760,14 @@ function ensureInspectorStyles(): void {
         width: 44px;
       }
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .obs2d-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

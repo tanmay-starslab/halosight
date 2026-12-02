@@ -731,14 +731,18 @@ pub fn compute_synchrotron_maps(
     let pix_area_kpc2 = pix_kpc * pix_kpc;
     let inv_pix_area_kpc2 = 1.0 / pix_area_kpc2;
 
+    let z = snapshot.meta.redshift.max(0.0);
+    let one_plus_z = 1.0 + z;
+    let d_a_mpc = distance_mpc / (one_plus_z * one_plus_z);
+
     let beam_fwhm_arcsec = req
         .beam_fwhm_arcsec
         .filter(|b| b.is_finite() && *b > 0.0)
         .unwrap_or_else(|| req.band.default_beam_fwhm_arcsec());
     let beam_fwhm_rad = beam_fwhm_arcsec / ARCSEC_PER_RAD;
     let omega_beam_sr = (PI * beam_fwhm_rad * beam_fwhm_rad) / (4.0 * 2.0_f64.ln());
-    // Physical beam size at distance_mpc [kpc]: 1 Mpc = 1000 kpc.
-    let beam_fwhm_kpc = distance_mpc * 1000.0 * beam_fwhm_rad;
+    // Physical beam size at angular diameter distance D_A(z) = D_L(z)/(1+z)^2 [kpc]: 1 Mpc = 1000 kpc.
+    let beam_fwhm_kpc = d_a_mpc * 1000.0 * beam_fwhm_rad;
     let raw_beam_pix = beam_fwhm_kpc * inv_pix_kpc;
     // Keep visual convolution beam resolved (1.4 .. 5.5 pixels) when enabled.
     let beam_fwhm_pix = if req.convolve_beam {
@@ -752,9 +756,8 @@ pub fn compute_synchrotron_maps(
     let right = camera.right;
     let up = camera.up;
     let los = camera.los;
-    let z = snapshot.meta.redshift.max(0.0);
     let has_bfield = snapshot.has_bfield();
-    let b_cmb_z = B_CMB_Z0_UG * (1.0 + z).powi(2);
+    let b_cmb_z = B_CMB_Z0_UG * one_plus_z * one_plus_z;
 
     let nu_ref_hz = RadioBand::VlaMeerkat1400MHz.freq_hz();
     let nu_band_hz = req.band.freq_hz();
@@ -849,13 +852,21 @@ pub fn compute_synchrotron_maps(
             };
             let c_e = u_cre / (ME_C2_ERG * i_p);
             let b_perp_g = b_perp_ug * 1.0e-6;
+            // Evaluate rest-frame synchrotron emissivity at nu_rest = nu_obs * (1 + z)
+            // and apply cosmological specific-intensity dimming (1 + z)^-3 -> combined (1 + z)^(alpha - 3).
+            let nu_rest_hz = nu_ref_hz * one_plus_z;
             let j_1400 = if b_perp_g > 0.0 && c_e > 0.0 {
-                k_sync * c_e * b_perp_g.powf(0.5 * (p_eff + 1.0)) * nu_ref_hz.powf(-0.5 * (p_eff - 1.0))
+                k_sync
+                    * c_e
+                    * b_perp_g.powf(0.5 * (p_eff + 1.0))
+                    * nu_rest_hz.powf(-0.5 * (p_eff - 1.0))
             } else {
                 0.0
             };
-            let di_1400_cgs = j_1400 * dl_cm;
-            let drm_rad_m2 = RM_PREFACTOR * ne * b_par * (dl_kpc * KPC_TO_PC);
+            let di_1400_cgs = (j_1400 * dl_cm) / one_plus_z.powi(3);
+            // Observed Faraday Rotation Measure scales as RM_obs = RM_rest / (1 + z)^2.
+            let drm_rad_m2 =
+                RM_PREFACTOR * ne * b_par * (dl_kpc * KPC_TO_PC) / (one_plus_z * one_plus_z);
 
             if di_1400_cgs <= 0.0 && drm_rad_m2.abs() <= 1.0e-15 {
                 return None;
@@ -1190,8 +1201,9 @@ pub fn compute_synchrotron_maps(
     let peak_i_jy_beam = peak_i_cgs * cgs_to_jy_beam;
     let peak_p_jy_beam = peak_p_cgs * cgs_to_jy_beam;
     let peak_tb_k = peak_i_cgs * cgs_to_tb_k;
-    // Pixel solid angle at distance_mpc: (pix_kpc / (distance_mpc * 1000))^2 [sr]
-    let pix_rad = pix_kpc / (distance_mpc * 1000.0);
+    // Pixel solid angle at angular diameter distance D_A(z) = D_L(z) / (1 + z)^2:
+    // Omega_pix = (pix_kpc / (D_A_Mpc * 1000))^2 [sr]
+    let pix_rad = pix_kpc / (d_a_mpc * 1000.0);
     let omega_pix_sr = pix_rad * pix_rad;
     let total_flux_jy = (sum_i_band * omega_pix_sr) / JY_CGS;
 
@@ -1352,7 +1364,17 @@ pub fn export_radio_map_fits(res: &SynchrotronMapResult, layer: RadioFitsLayer) 
         map_kind: format!("radio_{}_{}", res.band, layer.id()),
         view: res.view.clone(),
     };
-    write_image_fits_2d(data, res.size, res.size, &meta)
+    // Radio maps are rasterized top-down (row 0 = +half_ext, y_sky decreasing with row index).
+    // Flip rows to canonical FITS bottom-up order (row 0 = -half_ext) so CDELT2 > 0 preserves
+    // North/South sky orientation in DS9, CARTA, and Astropy.
+    let n = res.size;
+    let mut fits_data = vec![0.0_f32; n * n];
+    for y in 0..n {
+        let src = (n - 1 - y) * n;
+        let dst = y * n;
+        fits_data[dst..dst + n].copy_from_slice(&data[src..src + n]);
+    }
+    write_image_fits_2d(&fits_data, n, n, &meta)
 }
 
 /// Measure linearly edge-interpolated full width at fraction `frac` of `peak` scanning from outer edges inward.
@@ -1589,8 +1611,10 @@ pub fn compute_hi21cm_profile(
             },
         );
 
-    // Exact conversion M_HI = 2.356e5 * D_L_Mpc^2 * \int S_nu(v) dv
-    let mass_to_jy_kms = 1.0 / (HI21CM_MASS_COEFF * distance_mpc * distance_mpc);
+    // Exact cosmological conversion (Meyer et al. 2017):
+    // M_HI = (2.356e5 / (1 + z)) * D_L_Mpc^2 * \int S_nu(v) dv
+    let one_plus_z = 1.0 + snapshot.meta.redshift.max(0.0);
+    let mass_to_jy_kms = one_plus_z / (HI21CM_MASS_COEFF * distance_mpc * distance_mpc);
     let mut flux_mjy = Vec::with_capacity(n_bins);
     let mut s_int_jy_kms = 0.0_f64;
     let mut peak_flux_mjy = 0.0_f64;
@@ -1614,7 +1638,8 @@ pub fn compute_hi21cm_profile(
     } else {
         0.0
     };
-    let m_hi_derived_msun = HI21CM_MASS_COEFF * distance_mpc * distance_mpc * s_int_jy_kms;
+    let m_hi_derived_msun =
+        (HI21CM_MASS_COEFF / one_plus_z) * distance_mpc * distance_mpc * s_int_jy_kms;
 
     let (w50_kms, w50_v_left_kms, w50_v_right_kms) =
         measure_outer_edge_width(&vel_kms, &flux_mjy, 0.50 * peak_flux_mjy);
@@ -2673,5 +2698,124 @@ mod tests {
         let json = serde_json::to_string(&res).expect("serialize SynchrotronMapResult");
         let _: SynchrotronMapResult =
             serde_json::from_str(&json).expect("round-trip deserialize SynchrotronMapResult");
+    }
+
+    #[test]
+    fn radio_cosmological_redshift_scaling_and_fits_y_orientation() {
+        let mut snap_z0 = generate_demo_radio_disk(1200);
+        snap_z0.meta.redshift = 0.0;
+        let mut snap_z1 = snap_z0.clone();
+        snap_z1.meta.redshift = 1.0;
+
+        let p_index = 2.4;
+        let alpha = -0.5 * (p_index - 1.0);
+        let req = SynchrotronRequest {
+            band: RadioBand::VlaMeerkat1400MHz,
+            size: 48,
+            half_extent_kpc: Some(25.0),
+            p_index,
+            enable_aging: false,
+            convolve_beam: false,
+            distance_mpc: 100.0,
+            ..Default::default()
+        };
+        let res_z0 = compute_synchrotron_maps(&snap_z0, &req);
+        let res_z1 = compute_synchrotron_maps(&snap_z1, &req);
+
+        // Specific intensity scales as (1+z)^(alpha - 3)
+        let expected_i_ratio = 2.0_f64.powf(alpha - 3.0);
+        let got_i_ratio = res_z1.peak_i_jy_beam / res_z0.peak_i_jy_beam;
+        assert!(
+            (got_i_ratio - expected_i_ratio).abs() / expected_i_ratio < 1e-5,
+            "Synchrotron peak I_nu scaling mismatch at z=1: got {got_i_ratio:.6}, expected {expected_i_ratio:.6}"
+        );
+
+        // Observed Faraday RM scales as (1+z)^-2
+        let got_rm_ratio = res_z1.max_abs_rm_rad_m2 / res_z0.max_abs_rm_rad_m2;
+        assert!(
+            (got_rm_ratio - 0.25).abs() < 1e-5,
+            "Faraday RM should scale as (1+z)^-2 = 0.25 at z=1, got {got_rm_ratio:.6}"
+        );
+
+        // Total flux S = sum(I) * Omega_pix with Omega_pix = (dx / D_A)^2 = (dx * (1+z)^2 / D_L)^2
+        // -> scales as (1+z)^(alpha - 3) * (1+z)^4 = (1+z)^(alpha + 1) at fixed D_L
+        let expected_flux_ratio = 2.0_f64.powf(alpha + 1.0);
+        let got_flux_ratio = res_z1.total_flux_jy / res_z0.total_flux_jy;
+        assert!(
+            (got_flux_ratio - expected_flux_ratio).abs() / expected_flux_ratio < 1e-5,
+            "Total radio flux scaling mismatch at z=1: got {got_flux_ratio:.6}, expected {expected_flux_ratio:.6}"
+        );
+
+        // HI 21 cm: M_HI = (2.356e5 / (1+z)) * D_L^2 * S_int -> S_int scales as (1+z) at fixed M_HI, D_L
+        let hi_req = Hi21cmRequest {
+            distance_mpc: 100.0,
+            ..Default::default()
+        };
+        let hi_z0 = compute_hi21cm_profile(&snap_z0, &hi_req);
+        let hi_z1 = compute_hi21cm_profile(&snap_z1, &hi_req);
+        let s_ratio = hi_z1.s_int_jy_kms / hi_z0.s_int_jy_kms;
+        assert!(
+            (s_ratio - 2.0).abs() < 1e-5,
+            "HI 21cm integrated flux should scale as (1+z)=2 at fixed M_HI and D_L, got {s_ratio:.6}"
+        );
+        assert!(
+            (hi_z1.m_hi_derived_msun - hi_z0.m_hi_derived_msun).abs()
+                / hi_z0.m_hi_derived_msun.max(1.0)
+                < 1e-6,
+            "Derived M_HI must be redshift-invariant roundtrip"
+        );
+
+        // FITS Y-orientation: place a single emitting cell at +y_sky (North = +10 kpc).
+        // With CDELT2 > 0, it must appear in the upper half of the FITS image (row > size/2).
+        let mut north_snap = generate_demo_radio_disk(1);
+        north_snap.meta.name = "north-source".to_string();
+        north_snap.meta.redshift = 0.0;
+        north_snap.meta.center_kpc = [0.0, 0.0, 0.0];
+        north_snap.meta.rvir_kpc = 20.0;
+        north_snap.meta.box_size_kpc = 40.0;
+        north_snap.x_kpc = vec![0.0];
+        north_snap.y_kpc = vec![10.0];
+        north_snap.z_kpc = vec![0.0];
+        north_snap.vx_kms = vec![0.0];
+        north_snap.vy_kms = vec![0.0];
+        north_snap.vz_kms = vec![0.0];
+        north_snap.nh_cm3 = vec![1.0];
+        north_snap.temp_k = vec![1.0e4];
+        north_snap.metallicity_zsun = vec![1.0];
+        north_snap.mass_msun = vec![1.0e8];
+        north_snap.hsml_kpc = vec![1.0];
+        north_snap.bx_ug = vec![10.0];
+        north_snap.by_ug = vec![0.0];
+        north_snap.bz_ug = vec![0.0];
+        north_snap.ne_cm3 = vec![1.0];
+        let north_res = compute_synchrotron_maps(
+            &north_snap,
+            &SynchrotronRequest {
+                view: "xy".to_string(),
+                size: 32,
+                half_extent_kpc: Some(20.0),
+                convolve_beam: false,
+                ..Default::default()
+            },
+        );
+        let fits_bytes = export_radio_map_fits(&north_res, RadioFitsLayer::StokesI);
+        let cube = parse_fits_cube_from_bytes(&fits_bytes).unwrap();
+        assert!(cube.cdelt[1] > 0.0, "FITS CDELT2 should be positive");
+        let mut best_y = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for y in 0..cube.ny {
+            for x in 0..cube.nx {
+                let v = cube.data[y * cube.nx + x];
+                if v > best_val {
+                    best_val = v;
+                    best_y = y;
+                }
+            }
+        }
+        assert!(
+            best_y > cube.ny / 2,
+            "Source at y_sky=+10 kpc must land in upper FITS rows (y > {}) when CDELT2 > 0, got y={best_y}",
+            cube.ny / 2
+        );
     }
 }

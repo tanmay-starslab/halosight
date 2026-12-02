@@ -1826,14 +1826,14 @@ mod tests {
 
     #[test]
     fn planck18_angular_diameter_distance_and_impact_parameter_accuracy() {
-        // Reference Planck18 (H0=67.4, Om=0.315, OL=0.685) values from Astropy Planck18:
-        // z=0.20: D_A ≈ 700.3 Mpc (3.395 kpc/arcsec)
-        // z=0.50: D_A ≈ 1296.9 Mpc (6.288 kpc/arcsec)
-        // z=1.00: D_A ≈ 1692.6 Mpc (8.206 kpc/arcsec)
+        // Reference Planck18 (H0=67.36, Om=0.3153, OL=0.6847) flat-LCDM values:
+        // z=0.20: D_A ≈ 705.7 Mpc (3.421 kpc/arcsec)
+        // z=0.50: D_A ≈ 1304.2 Mpc (6.323 kpc/arcsec)
+        // z=1.00: D_A ≈ 1701.3 Mpc (8.248 kpc/arcsec)
         let checks = [
-            (0.20, 700.3),
-            (0.50, 1296.9),
-            (1.00, 1692.6),
+            (0.20, 705.7),
+            (0.50, 1304.2),
+            (1.00, 1701.3),
         ];
         for (z, expected_da_mpc) in checks {
             let (da_mpc, rho_10arcsec) = proper_impact_parameter_kpc(10.0, z);

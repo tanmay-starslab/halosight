@@ -618,7 +618,7 @@ export class SedFitterModal {
             <button type="button" class="sed-tab-btn" role="tab" aria-selected="false" data-tab="posteriors">Posteriors</button>
             <button type="button" class="sed-tab-btn" role="tab" aria-selected="false" data-tab="photometry">Photometry</button>
           </div>
-          <div class="sed-status" data-el="status">Ready</div>
+          <div class="sed-status" data-el="status" role="status" aria-live="polite">Ready</div>
         </nav>
 
         <div class="sed-body">

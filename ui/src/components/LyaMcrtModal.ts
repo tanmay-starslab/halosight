@@ -597,7 +597,15 @@ function ensureLyaMcrtStyles(): void {
       font-size: 11px;
       color: var(--text-secondary);
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .lya-tab-btn,
+      .lya-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

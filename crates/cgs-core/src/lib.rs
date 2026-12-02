@@ -118,6 +118,11 @@ pub mod sed_fitter;
 pub mod selection;
 pub mod shocks;
 pub mod skirt_toolkit;
+pub(crate) mod subprocess_probe;
+pub use subprocess_probe::{
+    run_bounded_command_timeout, run_bounded_command_until, BoundedProbeError, BoundedProbeOutput,
+    DEFAULT_PROBE_MAX_STDERR_BYTES, DEFAULT_PROBE_MAX_STDOUT_BYTES,
+};
 pub mod snapshot;
 pub mod starforge_gmc;
 pub mod stellar_evo;
