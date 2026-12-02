@@ -127,9 +127,14 @@ fn finalize_card(card_str: &str) -> [u8; FITS_CARD_BYTES] {
     buf
 }
 
+/// Format a FITS header keyword into an exact 8-byte printable ASCII field without UTF-8 slicing.
+fn format_fits_keyword(keyword: &str) -> String {
+    format!("{:<8}", sanitize_fits_ascii(keyword, 8))
+}
+
 /// Build a standard 80-byte FITS logical header card (`T` / `F` at column 30).
 fn card_logical(keyword: &str, val: bool, comment: &str) -> [u8; FITS_CARD_BYTES] {
-    let kw = format!("{:<8}", &keyword[..keyword.len().min(8)]);
+    let kw = format_fits_keyword(keyword);
     let sym = if val { 'T' } else { 'F' };
     let line = format!("{kw}= {sym:>20} / {comment}");
     finalize_card(&line)
@@ -137,7 +142,7 @@ fn card_logical(keyword: &str, val: bool, comment: &str) -> [u8; FITS_CARD_BYTES
 
 /// Build a standard 80-byte FITS integer header card (right-aligned in columns 11..=30).
 fn card_int(keyword: &str, val: i64, comment: &str) -> [u8; FITS_CARD_BYTES] {
-    let kw = format!("{:<8}", &keyword[..keyword.len().min(8)]);
+    let kw = format_fits_keyword(keyword);
     let line = format!("{kw}= {val:>20} / {comment}");
     finalize_card(&line)
 }
@@ -166,7 +171,7 @@ fn format_fits_f64(val: f64) -> String {
 
 /// Build a standard 80-byte FITS floating-point header card (right-aligned in columns 11..=30).
 fn card_float(keyword: &str, val: f64, comment: &str) -> [u8; FITS_CARD_BYTES] {
-    let kw = format!("{:<8}", &keyword[..keyword.len().min(8)]);
+    let kw = format_fits_keyword(keyword);
     let num = format_fits_f64(val);
     let line = format!("{kw}= {num:>20} / {comment}");
     finalize_card(&line)
@@ -174,7 +179,7 @@ fn card_float(keyword: &str, val: f64, comment: &str) -> [u8; FITS_CARD_BYTES] {
 
 /// Build a standard 80-byte FITS string header card (single-quoted, escaped `''`, min 8 chars).
 fn card_string(keyword: &str, val: &str, comment: &str) -> [u8; FITS_CARD_BYTES] {
-    let kw = format!("{:<8}", &keyword[..keyword.len().min(8)]);
+    let kw = format_fits_keyword(keyword);
     let clean = sanitize_fits_ascii(val, 64);
     let mut escaped = String::with_capacity(clean.len());
     for ch in clean.chars() {
@@ -893,5 +898,21 @@ mod tests {
         assert!(!text.contains("NaN"));
         assert!(!text.contains("inf"));
         assert!(!text.lines().any(|l| l.starts_with("INJECTED_ROW")));
+    }
+
+    #[test]
+    fn test_fits_card_builders_multibyte_utf8_keyword_no_panic() {
+        // Multi-byte UTF-8 character straddling byte offset 8 (7 ASCII bytes + 2-byte 'é')
+        let kw = "ABCDEFGéXYZ";
+        for card in [
+            card_logical(kw, true, "logical"),
+            card_int(kw, 42, "int"),
+            card_float(kw, 12.5, "float"),
+            card_string(kw, "val", "string"),
+        ] {
+            let s = std::str::from_utf8(&card).expect("FITS card must be valid ASCII/UTF-8");
+            assert_eq!(s.len(), FITS_CARD_BYTES);
+            assert_eq!(&s[8..10], "= ");
+        }
     }
 }

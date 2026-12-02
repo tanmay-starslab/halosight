@@ -1502,12 +1502,31 @@ pub fn fit_thermal_state_tdelta(delta: &[f64], temp_k: &[f64]) -> ThermalStateFi
 pub fn compute_raw_p1d_modes(
     delta_f_skewers: &[Vec<f64>],
     velocity_length_kms: f64,
-) -> (Vec<f64>, Vec<Vec<f64>>) {
-    let n_pix = delta_f_skewers.first().map_or(0, Vec::len);
-    assert!(
-        n_pix >= 4 && n_pix.is_power_of_two(),
-        "compute_raw_p1d_modes requires power-of-two skewer length >= 4"
-    );
+) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
+    if delta_f_skewers.is_empty() {
+        return Err("compute_raw_p1d_modes requires at least one skewer".to_string());
+    }
+    if !(velocity_length_kms.is_finite() && velocity_length_kms > 0.0) {
+        return Err(format!(
+            "compute_raw_p1d_modes requires finite positive velocity_length_kms, got {velocity_length_kms}"
+        ));
+    }
+    let n_pix = delta_f_skewers[0].len();
+    if n_pix < 4 || !n_pix.is_power_of_two() {
+        return Err(format!(
+            "compute_raw_p1d_modes requires power-of-two skewer length >= 4, got {n_pix}"
+        ));
+    }
+    if let Some((idx, sk)) = delta_f_skewers
+        .iter()
+        .enumerate()
+        .find(|(_, sk)| sk.len() != n_pix)
+    {
+        return Err(format!(
+            "compute_raw_p1d_modes requires uniform skewer length {n_pix}, but skewer {idx} has length {}",
+            sk.len()
+        ));
+    }
     let n_pos = n_pix / 2;
     let norm = velocity_length_kms / ((n_pix as f64) * (n_pix as f64));
     let dk = 2.0 * PI / velocity_length_kms;
@@ -1523,7 +1542,7 @@ pub fn compute_raw_p1d_modes(
         })
         .collect();
 
-    (k_modes, per_skewer_p1d)
+    Ok((k_modes, per_skewer_p1d))
 }
 
 /// Bin raw per-skewer $P_{\rm 1D}(k_m)$ into log-spaced $k_\parallel$ bins with
@@ -2234,7 +2253,8 @@ pub fn compute_lya_forest_analysis(
     }
 
     // 1. 1D Flux Power Spectrum with jackknife error bars
-    let (k_modes, per_skewer_p1d) = compute_raw_p1d_modes(&delta_f_skewers, velocity_length_kms);
+    let (k_modes, per_skewer_p1d) =
+        compute_raw_p1d_modes(&delta_f_skewers, velocity_length_kms).unwrap_or_default();
     let p1d_bins = bin_p1d_with_jackknife(&k_modes, &per_skewer_p1d, z, 16);
 
     // 2. Flux PDF P(F) across 20 uniform bins in [0, 1]
@@ -3498,7 +3518,8 @@ mod tests {
             .map(|j| amp * (2.0 * PI * (m0 as f64) * (j as f64) / (n as f64)).cos())
             .collect();
 
-        let (k_modes, per_sk) = compute_raw_p1d_modes(&[sk], lv);
+        let (k_modes, per_sk) =
+            compute_raw_p1d_modes(&[sk], lv).expect("valid sinusoidal skewer");
         let expected_p1d = amp * amp * lv / 4.0;
         let expected_k = 2.0 * PI * (m0 as f64) / lv;
 
@@ -4112,5 +4133,21 @@ mod tests {
                 && cyl.wedge_slope_fov > 0.0
                 && (0.0..=1.0).contains(&cyl.eor_window_mode_fraction)
         );
+    }
+
+    #[test]
+    fn test_compute_raw_p1d_modes_rejects_empty_non_pow2_and_ragged_skewers() {
+        // Empty input
+        assert!(compute_raw_p1d_modes(&[], 1000.0).is_err());
+        // Too short (< 4)
+        assert!(compute_raw_p1d_modes(&[vec![0.0; 2]], 1000.0).is_err());
+        // Non-power-of-two length
+        assert!(compute_raw_p1d_modes(&[vec![0.0; 12]], 1000.0).is_err());
+        // Non-positive or non-finite velocity length
+        assert!(compute_raw_p1d_modes(&[vec![0.0; 16]], 0.0).is_err());
+        assert!(compute_raw_p1d_modes(&[vec![0.0; 16]], f64::NAN).is_err());
+        // Ragged skewers: first is valid power-of-two (16), second is shorter or non-power-of-two
+        assert!(compute_raw_p1d_modes(&[vec![0.0; 16], vec![0.0; 8]], 1000.0).is_err());
+        assert!(compute_raw_p1d_modes(&[vec![0.0; 16], vec![0.0; 10]], 1000.0).is_err());
     }
 }
