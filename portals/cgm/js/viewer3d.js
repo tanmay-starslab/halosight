@@ -1585,7 +1585,16 @@ vec3 starAt(vec3 p, int l) {`)
         if (!hasL0) say(`computing ${ln.label} emission (CLOUDY c17.03)…`, false, false, "", true);
         ensure().then(() => { if (mode === "emission") { bindAll(); applyTf(); if (rangeState.auto || rangeState.sigmaClip) applyAutoRange({forceSnap: true}); clearProg(); } })
           .catch(x => { if (!x?.cancelled) say(`Could not compute ${ln.label} emission: ${x.message}`, true); });
-      } else { ensure().catch(() => {}); bindAll(); if (rangeState.auto || rangeState.sigmaClip) applyAutoRange({forceSnap: true}); }
+      } else {
+        ensure().catch(() => {}); bindAll();
+        if (rangeState.auto || rangeState.sigmaClip) applyAutoRange({forceSnap: true});
+        if (m === "volume" && studioVolumeBounds && species && !isVel(species)) {
+          const volPatch = {};
+          if (Number.isFinite(studioVolumeBounds.lo)) volPatch.lo = studioVolumeBounds.lo;
+          if (Number.isFinite(studioVolumeBounds.hi)) volPatch.hi = studioVolumeBounds.hi;
+          if (Object.keys(volPatch).length > 0) setTransfer(volPatch);
+        }
+      }
     } else { syncVelUi(); aria(); render(); } tfUrl(); return true; }
   function setEmissionLine(lineId) {
     const ln = cloudyLineMeta(lineId);
@@ -1883,6 +1892,7 @@ vec3 starAt(vec3 p, int l) {`)
   const _vdScratch = new T.Vector3();
   let keepTF2D = 0, keepShade = 0;
   let studioQualitySpv = null;
+  let studioVolumeBounds = null;
   let studioDustStrength = 1.0;
   let studioStarPointSize = 1.0;
   let studioPostFx = {
@@ -3209,11 +3219,19 @@ vec3 starAt(vec3 p, int l) {`)
       const v = state.volume;
       const tfPatch = {};
       if (Number.isFinite(+v.opacity)) tfPatch.opacity = Math.max(0.05, Math.min(1, +v.opacity));
+      const volLo = v.densityFloor !== null && v.densityFloor !== undefined && v.densityFloor !== "" && Number.isFinite(+v.densityFloor) ? +v.densityFloor : undefined;
+      const volHi = v.densityCeiling !== null && v.densityCeiling !== undefined && v.densityCeiling !== "" && Number.isFinite(+v.densityCeiling) ? +v.densityCeiling : undefined;
+      if (volLo !== undefined || volHi !== undefined) {
+        studioVolumeBounds = {
+          lo: volLo !== undefined ? volLo : studioVolumeBounds?.lo,
+          hi: volHi !== undefined ? volHi : studioVolumeBounds?.hi,
+        };
+      }
       /* Only apply volume-mode densityFloor/densityCeiling when in volume mode so integral column-density
          windows (e.g. nH [18.4, 21.5] cm^-2) are never clobbered by volume-density [-4.5, 0.5] cm^-3 bounds. */
       if (mode === "volume") {
-        if (Number.isFinite(+v.densityFloor)) tfPatch.lo = +v.densityFloor;
-        if (Number.isFinite(+v.densityCeiling)) tfPatch.hi = +v.densityCeiling;
+        if (volLo !== undefined) tfPatch.lo = volLo;
+        if (volHi !== undefined) tfPatch.hi = volHi;
       }
       if (typeof v.colormap === "string" && CMAPS.includes(v.colormap)) tfPatch.cmap = v.colormap;
       if (Object.keys(tfPatch).length > 0) setTransfer(tfPatch);

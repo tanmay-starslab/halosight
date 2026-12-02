@@ -192,8 +192,18 @@ test('Render Studio defaults and viewer3d bridge preserve exact CGM Atlas FIRE-2
   // applyRenderStudio must not clobber integral column-density window, close-up spv, crispness, or dust/pointSize
   assert.match(
     viewerSrc,
-    /if \(mode === "volume"\)\s*\{\s*if \(Number\.isFinite\(\+v\.densityFloor\)\) tfPatch\.lo = \+v\.densityFloor;/,
+    /if \(mode === "volume"\)\s*\{\s*if \(volLo !== undefined\) tfPatch\.lo = volLo;/,
     'applyRenderStudio must only apply volume densityFloor/densityCeiling in volume mode',
+  );
+  assert.match(
+    viewerSrc,
+    /studioVolumeBounds = \{\s*lo: volLo !== undefined \? volLo : studioVolumeBounds\?\.lo,\s*hi: volHi !== undefined \? volHi : studioVolumeBounds\?\.hi,\s*\};/,
+    'applyRenderStudio must retain studioVolumeBounds when edited in integral mode',
+  );
+  assert.match(
+    viewerSrc,
+    /if \(m === "volume" && studioVolumeBounds && species && !isVel\(species\)\)/,
+    'setMode("volume") must apply retained studioVolumeBounds when switching from integral to volume mode',
   );
   assert.match(
     viewerSrc,
