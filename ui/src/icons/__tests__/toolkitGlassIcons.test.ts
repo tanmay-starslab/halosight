@@ -11,7 +11,7 @@ import {
 describe('toolkitGlassIcons (Pack I3 — 30 Dual-Engine Toolkits)', () => {
   it('provides 100% bespoke icon coverage for all 30 registered Dual-Engine Toolkits', () => {
     const registry = getToolkitRegistry();
-    assert.ok(registry.length >= 30, `Expected at least 30 registered toolkits, got ${registry.length}`);
+    assert.ok(registry.length >= 31, `Expected at least 31 registered toolkits, got ${registry.length}`);
 
     const missing: string[] = [];
     for (const spec of registry) {
@@ -24,7 +24,7 @@ describe('toolkitGlassIcons (Pack I3 — 30 Dual-Engine Toolkits)', () => {
       assert.ok(svg.includes('height="30"'), `Expected height="30" for toolkit "${spec.id}"`);
     }
     assert.deepEqual(missing, []);
-    assert.equal(Object.keys(TOOLKIT_GLASS_ICONS).length, 34);
+    assert.equal(Object.keys(TOOLKIT_GLASS_ICONS).length, 35);
   });
 
   it('resolves deepLinkLabId and catalog aliases for every registered toolkit', () => {

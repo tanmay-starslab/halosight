@@ -206,6 +206,7 @@ export interface CommandPaletteActions {
   onOpenHalotoolsToolkit?: () => void;
   onOpenLenstronomyToolkit?: () => void;
   onOpenMesaToolkit?: () => void;
+  onOpenMsaexpToolkit?: () => void;
   onOpenPhoebeToolkit?: () => void;
   onOpenPpxfToolkit?: () => void;
   onOpenProspectorToolkit?: () => void;
@@ -1102,6 +1103,15 @@ export class CommandPalette {
       'galpy toolkit dual engine galactic dynamics orbits mwpotential2014 action angle streams',
       31,
       () => this.extraActions.onOpenGalpyToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'msaexp JWST NIRSpec MSA Spectroscopy Toolkit',
+      'Dual-Engine Toolkit — NIRSpec PRISM/G140M/G235M/G395M 1D extraction, z = 0 to 15 fitting & Balmer E(B-V)',
+      'msaexp jwst nirspec msa toolkit dual engine prism g140m g235m g395m redshift z_spec balmer brammer',
+      31,
+      () => this.extraActions.onOpenMsaexpToolkit?.(),
     );
     this.pushItem(
       items,

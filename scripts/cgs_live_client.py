@@ -92,6 +92,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "lenstronomy",
     "linetools",
     "mesa",
+    "msaexp",
     "phoebe",
     "pianistpy",
     "ppxf",

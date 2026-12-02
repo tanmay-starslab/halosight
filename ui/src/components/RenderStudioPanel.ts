@@ -1577,7 +1577,7 @@ export class RenderStudioPanel {
       btn.setAttribute('aria-selected', 'false');
       btn.setAttribute('data-rs-tab', def.id);
       btn.setAttribute('data-tooltip', def.tip);
-      btn.innerHTML = `${renderControlGlassIcon(def.iconName, 16)}<span>${def.label}</span>`;
+      btn.innerHTML = `${renderControlGlassIcon(def.iconName, 20)}<span>${def.label}</span>`;
       btn.addEventListener('click', () => this.setActiveTab(def.id));
       btn.addEventListener('keydown', (ev) => {
         const curIdx = TAB_DEFS.findIndex((t) => t.id === def.id);
@@ -2076,7 +2076,7 @@ export class RenderStudioPanel {
     const resetCamBtn = document.createElement('button');
     resetCamBtn.type = 'button';
     resetCamBtn.className = 'cgs-rs-btn-sm';
-    resetCamBtn.innerHTML = `${renderControlGlassIcon('cam-reset', 13)}<span>Reset Camera</span>`;
+    resetCamBtn.innerHTML = `${renderControlGlassIcon('cam-reset', 20)}<span>Reset Camera</span>`;
     resetCamBtn.setAttribute('data-rs-cam-reset', '');
     resetCamBtn.setAttribute('data-tooltip', 'Restore default calibrated camera view');
     resetCamBtn.addEventListener('click', () => {
@@ -2093,7 +2093,7 @@ export class RenderStudioPanel {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'cgs-rs-chip-btn';
-      btn.innerHTML = `${renderControlGlassIcon(bm.icon, 14)}<span>${bm.label}</span>`;
+      btn.innerHTML = `${renderControlGlassIcon(bm.icon, 20)}<span>${bm.label}</span>`;
       btn.setAttribute('data-rs-cam-bookmark', bm.id);
       btn.setAttribute('data-tooltip', bm.tip);
       btn.setAttribute('aria-pressed', 'false');
