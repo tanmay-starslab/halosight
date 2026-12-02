@@ -927,6 +927,7 @@ function bootstrap(): void {
   let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openTridentYtToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openYtWorkbenchToolkit = (_opts?: { popout?: boolean }): void => {};
   let openSwiftToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
   let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
@@ -1468,6 +1469,16 @@ function bootstrap(): void {
       new m.TridentYtToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('trident'),
+      }),
+    lazyModalBase,
+  );
+  const ytWorkbenchModal = createLazyModal(
+    'ytWorkbench',
+    () => import('./components/YtWorkbenchModal'),
+    (m) =>
+      new m.YtWorkbenchModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('yt-workbench'),
       }),
     lazyModalBase,
   );
@@ -3207,6 +3218,13 @@ function bootstrap(): void {
       case 'trident-yt-toolkit':
         openTridentYtToolkit();
         return true;
+      case 'yt-workbench':
+      case 'yt':
+      case 'yt-studio':
+      case 'yt-gui':
+      case 'yt-workbench-toolkit':
+        openYtWorkbenchToolkit();
+        return true;
       case 'swift':
       case 'swiftsimio':
       case 'swift-simio':
@@ -4435,6 +4453,10 @@ function bootstrap(): void {
     void tridentYtToolkitModal.open(opts);
   };
 
+  openYtWorkbenchToolkit = (opts?: { popout?: boolean }) => {
+    void ytWorkbenchModal.open(opts);
+  };
+
   openSwiftToolkit = (opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }) => {
     void swiftToolkitModal.open(opts);
   };
@@ -5612,6 +5634,7 @@ function bootstrap(): void {
       onOpenSkirtToolkit: () => openSkirtToolkit(),
       onOpenSwiftToolkit: () => openSwiftToolkit(),
       onOpenTridentYtToolkit: () => openTridentYtToolkit(),
+      onOpenYtWorkbenchToolkit: () => openYtWorkbenchToolkit(),
       onOpenVoigtfitToolkit: () => openVoigtfitToolkit(),
       onOpenVpfitToolkit: () => openVpfitToolkit(),
       onOpenXspecToolkit: () => openXspecToolkit(),
@@ -5702,6 +5725,7 @@ function bootstrap(): void {
     onOpenLyaMcrt: () => openLyaMcrt(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenTridentYtToolkit: () => openTridentYtToolkit(),
+    onOpenYtWorkbenchToolkit: () => openYtWorkbenchToolkit(),
     onOpenSwiftToolkit: () => openSwiftToolkit(),
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenHaloxToolkit: () => openHaloxToolkit(),
