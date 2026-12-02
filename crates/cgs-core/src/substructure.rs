@@ -1772,6 +1772,55 @@ pub fn jacobi_eigen_sym3x3(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
     (evals, evecs)
 }
 
+/// Fast closed-form eigenvalues `(lambda_max, lambda_mid, lambda_min)` of a real symmetric 3x3
+/// matrix given its upper-triangular entries `(a00, a11, a22, a01, a02, a12)` (Smith 1961).
+#[inline]
+fn sym3x3_eigenvalues_desc(
+    a00: f64,
+    a11: f64,
+    a22: f64,
+    a01: f64,
+    a02: f64,
+    a12: f64,
+) -> [f64; 3] {
+    let p1 = a01 * a01 + a02 * a02 + a12 * a12;
+    if p1 <= 1e-30 {
+        let mut e = [a00, a11, a22];
+        if e[0] < e[1] {
+            e.swap(0, 1);
+        }
+        if e[1] < e[2] {
+            e.swap(1, 2);
+        }
+        if e[0] < e[1] {
+            e.swap(0, 1);
+        }
+        return e;
+    }
+    let q = (a00 + a11 + a22) / 3.0;
+    let d0 = a00 - q;
+    let d1 = a11 - q;
+    let d2 = a22 - q;
+    let p2 = d0 * d0 + d1 * d1 + d2 * d2 + 2.0 * p1;
+    let p = (p2 / 6.0).sqrt();
+    let inv_p = 1.0 / p;
+    let b00 = d0 * inv_p;
+    let b11 = d1 * inv_p;
+    let b22 = d2 * inv_p;
+    let b01 = a01 * inv_p;
+    let b02 = a02 * inv_p;
+    let b12 = a12 * inv_p;
+    let det_b = b00 * (b11 * b22 - b12 * b12)
+        - b01 * (b01 * b22 - b12 * b02)
+        + b02 * (b01 * b12 - b11 * b02);
+    let r = (0.5 * det_b).clamp(-1.0, 1.0);
+    let phi = r.acos() / 3.0;
+    let eig1 = q + 2.0 * p * phi.cos();
+    let eig3 = q + 2.0 * p * (phi + (2.0 * std::f64::consts::PI / 3.0)).cos();
+    let eig2 = 3.0 * q - eig1 - eig3;
+    [eig1, eig2, eig3]
+}
+
 /// Compute standard 3x3 Tensor-of-Inertia (ToI) axis ratios $(c/a, b/a)$, RMS height $\Delta_{\rm rms}$,
 /// and eigenbasis $(\hat{\mathbf{e}}_a, \hat{\mathbf{e}}_b, \hat{\mathbf{n}})$ about the host center.
 pub fn compute_toi_plane(positions: &[[f64; 3]], reduced: bool) -> (f64, f64, f64, [[f64; 3]; 3]) {
@@ -1969,25 +2018,62 @@ pub fn compute_plane_of_satellites(
 
     // Rayon-parallelized N_MC isotropic realizations (preserving exact radii r_i,
     // and matching the isotropic orbital-pole null sample size to `n_valid_poles`!)
+    // Zero heap allocations per MC trial: inertia tensor accumulated on the fly, closed-form 3x3
+    // Cardano eigenvalues for c/a, and stack-allocated `poles_mc` (bounded by `selected.truncate(28)`).
+    const MAX_PLANE_SATS: usize = 28;
+    let n_radii = radii.len();
+    let inv_n_radii = if n_radii > 0 {
+        1.0 / (n_radii as f64)
+    } else {
+        0.0
+    };
     let mc_stats: Vec<(f64, f64)> = (0..n_mc)
         .into_par_iter()
         .map(|trial| {
             let mut rng = FastRng::for_trial(seed, trial);
-            let mut iso_pos = Vec::with_capacity(radii.len());
+            let mut t00 = 0.0_f64;
+            let mut t11 = 0.0_f64;
+            let mut t22 = 0.0_f64;
+            let mut t01 = 0.0_f64;
+            let mut t02 = 0.0_f64;
+            let mut t12 = 0.0_f64;
             for &r in &radii {
                 let u = rng.unit_sphere();
-                iso_pos.push([u[0] * r, u[1] * r, u[2] * r]);
+                let px = u[0] * r;
+                let py = u[1] * r;
+                let pz = u[2] * r;
+                t00 += px * px;
+                t11 += py * py;
+                t22 += pz * pz;
+                t01 += px * py;
+                t02 += px * pz;
+                t12 += py * pz;
             }
-            let (ca_mc, _, _, _) = compute_toi_plane(&iso_pos, false);
+            let ca_mc = if n_radii < 3 {
+                1.0
+            } else {
+                let evals = sym3x3_eigenvalues_desc(
+                    t00 * inv_n_radii,
+                    t11 * inv_n_radii,
+                    t22 * inv_n_radii,
+                    t01 * inv_n_radii,
+                    t02 * inv_n_radii,
+                    t12 * inv_n_radii,
+                );
+                let a = evals[0].max(1e-15).sqrt();
+                let c = evals[2].max(0.0).sqrt();
+                (c / a).clamp(0.0, 1.0)
+            };
             let disp_mc = if n_valid_poles < 2 {
                 90.0
             } else {
+                let n_p = n_valid_poles.min(MAX_PLANE_SATS);
                 let mut sum_j = [0.0_f64; 3];
-                let mut poles_mc = Vec::with_capacity(n_valid_poles);
-                for _ in 0..n_valid_poles {
+                let mut poles_mc = [[0.0_f64; 3]; MAX_PLANE_SATS];
+                for pole in poles_mc.iter_mut().take(n_p) {
                     // Random isotropic unit orbital pole on S^2
                     let j = rng.unit_sphere();
-                    poles_mc.push(j);
+                    *pole = j;
                     sum_j[0] += j[0];
                     sum_j[1] += j[1];
                     sum_j[2] += j[2];
@@ -1997,14 +2083,14 @@ pub fn compute_plane_of_satellites(
                 } else {
                     [0.0, 0.0, 1.0]
                 };
-                let s2: f64 = poles_mc
+                let s2: f64 = poles_mc[..n_p]
                     .iter()
                     .map(|&j| {
                         let a = dot3(j, mp).clamp(-1.0, 1.0).acos().to_degrees();
                         a * a
                     })
                     .sum();
-                (s2 / (n_valid_poles as f64)).sqrt()
+                (s2 / (n_p as f64)).sqrt()
             };
             (ca_mc, disp_mc)
         })
@@ -2779,6 +2865,35 @@ mod tests {
                         "duplicate MC draw at seed={seed}, trial={trial}, step={step}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_sym3x3_cardano_eigenvalues_match_jacobi_reference() {
+        let cases: [[[f64; 3]; 3]; 5] = [
+            // Diagonal matrix
+            [[4.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 9.0]],
+            // Degenerate isotropic sphere
+            [[2.5, 0.0, 0.0], [0.0, 2.5, 0.0], [0.0, 0.0, 2.5]],
+            // Strongly flattened disk with off-diagonal tilt
+            [[12.3, 1.8, -0.7], [1.8, 9.4, 0.4], [-0.7, 0.4, 0.35]],
+            // Prolate filament
+            [[25.0, -4.2, 3.1], [-4.2, 2.1, -0.9], [3.1, -0.9, 1.8]],
+            // Near-degenerate pair
+            [[5.0, 0.5, 0.5], [0.5, 5.0, 0.5], [0.5, 0.5, 5.0]],
+        ];
+        for (idx, m) in cases.iter().enumerate() {
+            let (j_evals, _) = jacobi_eigen_sym3x3(*m);
+            let c_evals =
+                sym3x3_eigenvalues_desc(m[0][0], m[1][1], m[2][2], m[0][1], m[0][2], m[1][2]);
+            for k in 0..3 {
+                assert!(
+                    (j_evals[k] - c_evals[k]).abs() < 1e-11,
+                    "case {idx} eig[{k}] mismatch: jacobi={}, cardano={}",
+                    j_evals[k],
+                    c_evals[k]
+                );
             }
         }
     }

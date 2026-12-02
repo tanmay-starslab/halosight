@@ -16,7 +16,7 @@ import { listWorkspacePresets } from '../state/workspacePresets';
 import { WORKSPACES, type WorkspaceId } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
-import { iconSvg } from './IconSprite';
+import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 
 interface PaletteItem {
   group: string;
@@ -199,6 +199,8 @@ export interface CommandPaletteActions {
   onOpenEnzoGrackleToolkit?: () => void;
   onOpenGalfitToolkit?: () => void;
   onOpenGalpyToolkit?: () => void;
+  onOpenPyigmToolkit?: () => void;
+  onOpenPianistpyToolkit?: () => void;
   onOpenLinetoolsToolkit?: () => void;
   onOpenThorToolkit?: () => void;
   onOpenGizmoFireToolkit?: () => void;
@@ -290,7 +292,7 @@ export class CommandPalette {
     this.el.innerHTML = `
       <div class="palette-card" role="dialog" aria-modal="true" aria-label="Command Palette">
         <div class="palette-input-wrap">
-          ${iconSvg('search', 15, 'palette-search-icon')}
+          ${renderShellGlassIcon('search-palette', 18, 'palette-search-icon')}
           <input
             type="text"
             class="palette-input"
@@ -1105,6 +1107,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'pyigm IGM & CGM Absorber Statistics Toolkit',
+      'Dual-Engine Toolkit — H I CDDF f(N_HI, X), pLLS/LLS/DLA incidence l(z), Worseck+14 mean free path & CGM covering fraction',
+      'pyigm toolkit dual engine igm cgm cddf lls plls dla mean free path worseck inoue prochaska cos-halos covering fraction',
+      31,
+      () => this.extraActions.onOpenPyigmToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'linetools CGM Absorption Line Studio',
       'Dual-Engine Toolkit — Morton 2003 / Cashman+17 catalog, velocity stacks, AODM N_a(v), W_r & multi-ion AbsSystem',
       'linetools pypeit morton cashman aodm equivalent width velocity stack abssystem cgm igm dla doublet absorption',
@@ -1164,6 +1175,15 @@ export class CommandPalette {
       'phoebe toolkit dual engine eclipsing binary roche light curve radial velocity limb darkening',
       31,
       () => this.extraActions.onOpenPhoebeToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'PIANISTpy Anisotropic Halo IC Toolkit',
+      'Dual-Engine Toolkit — Osipkov-Merritt & Cuddeford equilibrium halos, Eddington DF f(E,L) & seeded N-body ICs',
+      'pianistpy toolkit dual engine anisotropy osipkov merritt cuddeford eddington df nbody ic virial jeans nfw hernquist dehnen plummer',
+      31,
+      () => this.extraActions.onOpenPianistpyToolkit?.(),
     );
     this.pushItem(
       items,

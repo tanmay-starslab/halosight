@@ -8,6 +8,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
+import { UI_SANS } from '../utils/typography';
 export type ProtoDiskTabId = 'continuum' | 'kinematics' | 'snowlines' | 'drift';
 export type ProtoDiskPresetId = 'hl_tau' | 'as_209' | 'hd_163296' | 'tw_hya' | 'elias_24';
 export type AlmaBandId = 'band6' | 'band7';
@@ -178,8 +179,6 @@ export interface ProtoDiskModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 
 interface PlotTheme {
   isLight: boolean;

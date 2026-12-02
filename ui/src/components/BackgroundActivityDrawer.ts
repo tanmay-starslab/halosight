@@ -29,12 +29,14 @@ function ensureDrawerStyles(): void {
       max-height: min(70vh, 580px);
       display: flex;
       flex-direction: column;
-      background: var(--bg-surface-solid);
+      background: var(--bg-glass-strong);
+      backdrop-filter: var(--glass-blur);
+      -webkit-backdrop-filter: var(--glass-blur);
       color: var(--text-primary);
       border: 1px solid var(--border-strong);
-      border-radius: 10px;
-      box-shadow: var(--shadow-float);
-      z-index: 64;
+      border-radius: 14px;
+      box-shadow: var(--shadow-float), var(--glass-specular);
+      z-index: calc(var(--z-drawer) - 1);
       font-family: var(--font-sans);
       font-size: 12px;
       font-variant-numeric: tabular-nums;
