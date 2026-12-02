@@ -1072,13 +1072,13 @@ def test_bridge_tools_policy_enforcement_and_slug_validation() -> None:
         mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", user_tools_registry=bad_reg)
 
 
-def test_mcp_35_toolkit_enum_and_status_subpath_routing() -> None:
-    assert len(mcp.CANONICAL_TOOLKIT_SLUGS) == 38
+def test_mcp_41_toolkit_enum_and_status_subpath_routing() -> None:
+    assert len(mcp.CANONICAL_TOOLKIT_SLUGS) == 41
     assert "grizli" in mcp.CANONICAL_TOOLKIT_SLUGS
+    assert "galapy" in mcp.CANONICAL_TOOLKIT_SLUGS
+    assert "rbcodes" in mcp.CANONICAL_TOOLKIT_SLUGS
+    assert "galax" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "halox" in mcp.CANONICAL_TOOLKIT_SLUGS
-def test_mcp_36_toolkit_enum_and_status_subpath_routing() -> None:
-    assert len(mcp.CANONICAL_TOOLKIT_SLUGS) == 38
-    assert "grizli" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "msaexp" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "pyigm" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "pianistpy" in mcp.CANONICAL_TOOLKIT_SLUGS
@@ -1086,6 +1086,8 @@ def test_mcp_36_toolkit_enum_and_status_subpath_routing() -> None:
     assert "linetools" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "thor" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "voigtfit" in mcp.CANONICAL_TOOLKIT_SLUGS
+    assert "halosight_galapy_run" in mcp.BRIDGE_TOOL_SPECS
+    assert "halosight_galax_run" in mcp.BRIDGE_TOOL_SPECS
     assert "halosight_pyigm_run" in mcp.BRIDGE_TOOL_SPECS
     assert "halosight_pianistpy_run" in mcp.BRIDGE_TOOL_SPECS
     assert "halosight_linetools_run" in mcp.BRIDGE_TOOL_SPECS
@@ -1093,7 +1095,7 @@ def test_mcp_36_toolkit_enum_and_status_subpath_routing() -> None:
     assert "halosight_grizli_run" in mcp.BRIDGE_TOOL_SPECS
     for tool_name in ("halosight_toolkit_status", "halosight_toolkit_run"):
         enum_vals = mcp.BRIDGE_TOOL_SPECS[tool_name]["input_schema"]["properties"]["toolkit_id"]["enum"]
-        assert len(enum_vals) == 38
+        assert len(enum_vals) == 41
         assert set(enum_vals) == set(mcp.CANONICAL_TOOLKIT_SLUGS)
 
     base = "http://127.0.0.1:8790"
