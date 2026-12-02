@@ -414,10 +414,10 @@ export function createDefaultRenderStudioState(): RenderStudioState {
       exposure: 1.0,
       contrast: 1.0,
       saturation: 1.0,
-      toneMapping: 'aces',
-      bloomStrength: 0.2,
+      toneMapping: 'linear',
+      bloomStrength: 0.0,
       bloomThreshold: 0.72,
-      vignette: 0.15,
+      vignette: 0.0,
       backdrop: 'deep-space',
     },
     clip: {
@@ -430,7 +430,7 @@ export function createDefaultRenderStudioState(): RenderStudioState {
     },
     overlays: {
       showVirialSphere: false,
-      showTriad: true,
+      showTriad: false,
       showScaleBar: true,
       showSightlines: true,
       showImpactRings: false,

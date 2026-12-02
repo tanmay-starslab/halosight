@@ -136,7 +136,7 @@ test('HaloSight store defaults and Viewport3D bridge match CGM Atlas stellar par
   );
   assert.match(
     vpSrc,
-    /syncLiveStateAfterReady\(\)[\s\S]{0,500}dustStrength:\s*state\.layers\.dustOpacity/,
+    /syncLiveStateAfterReady\(\)[\s\S]{0,650}dustStrength:\s*state\.layers\.dustOpacity/,
     'syncLiveStateAfterReady() must replay store layer star render settings on iframe ready',
   );
 
@@ -146,4 +146,97 @@ test('HaloSight store defaults and Viewport3D bridge match CGM Atlas stellar par
     /const finiteStarNum\s*=\s*\(v\)\s*=>/,
     'cgs:set-star-render must reject null/empty/boolean coercion when parsing numeric star controls',
   );
+  assert.match(
+    vpSrc,
+    /scheduleReload\(\)[\s\S]{0,900}this\.pendingStudioCamera = null;/,
+    'scheduleReload() must clear pendingStudioCamera so camera bookmarks do not leak across galaxy switches',
+  );
+  assert.match(
+    vpSrc,
+    /syncLiveStateAfterReady\(\)[\s\S]{0,600}on:\s*state\.layers\.stars[\s\S]{0,120}dust:\s*state\.layers\.dust[\s\S]{0,120}dustLaw:\s*state\.layers\.dustLaw/,
+    'syncLiveStateAfterReady() must replay full star/dust layer state on iframe ready',
+  );
+});
+
+test('Render Studio defaults and viewer3d bridge preserve exact CGM Atlas FIRE-2 stellar parity', () => {
+  const viewerSrc = readRepoFile('portals/cgm/js/viewer3d.js');
+  const rsSrc = readRepoFile('ui/src/components/RenderStudioPanel.ts');
+
+  // No RGB coordinate triad obscuring the central FIRE-2 disk on initial load
+  assert.match(
+    viewerSrc,
+    /triadGroup\.visible = false;/,
+    'viewer3d.js must keep triadGroup hidden by default to match standalone CGM Atlas',
+  );
+  assert.match(
+    rsSrc,
+    /showTriad:\s*false/,
+    'RenderStudioPanel default showTriad must be false to match standalone CGM Atlas',
+  );
+
+  // Neutral Post-FX defaults: zero CSS drop-shadow blur, zero vignette, identity tone mapping for Lupton sRGB
+  assert.match(rsSrc, /toneMapping:\s*'linear'/, 'Default toneMapping must be linear (NoToneMapping pass-through)');
+  assert.match(rsSrc, /bloomStrength:\s*0(?:\.0)?,/, 'Default bloomStrength must be 0 to avoid CSS drop-shadow blur');
+  assert.match(rsSrc, /vignette:\s*0(?:\.0)?,/, 'Default vignette must be 0 to match standalone CGM Atlas');
+  assert.match(
+    viewerSrc,
+    /else if \(T\.NoToneMapping !== undefined\)\s*\{\s*renderer\.toneMapping = T\.NoToneMapping;/,
+    'setPostFx must map linear toneMapping to THREE.NoToneMapping so Lupton sRGB stars are not double tone-mapped',
+  );
+  assert.match(
+    viewerSrc,
+    /if \(U\.uStarSat\) U\.uStarSat\.value = layer\.sat \* saturation;/,
+    'setPostFx must preserve STAR_DEFAULT.sat (1.3) multiplier when updating uStarSat',
+  );
+
+  // applyRenderStudio must not clobber integral column-density window, close-up spv, crispness, or dust/pointSize
+  assert.match(
+    viewerSrc,
+    /if \(mode === "volume"\)\s*\{\s*if \(Number\.isFinite\(\+v\.densityFloor\)\) tfPatch\.lo = \+v\.densityFloor;/,
+    'applyRenderStudio must only apply volume densityFloor/densityCeiling in volume mode',
+  );
+  assert.match(
+    viewerSrc,
+    /else if \(v\.quality === "balanced"\) studioQualitySpv = null;/,
+    'Balanced quality must defer to CGM Atlas native zoom-adaptive spv (2.0 in close-up FIRE-2 views)',
+  );
+  const applyStudioIdx = viewerSrc.indexOf('function applyRenderStudio');
+  assert.ok(applyStudioIdx > 0, 'viewer3d.js must define function applyRenderStudio');
+  const applyStudioBody = viewerSrc.slice(applyStudioIdx, applyStudioIdx + 4000);
+  assert.match(
+    applyStudioBody,
+    /crispness:\s*crisp,/,
+    'applyRenderStudio must forward crispness to setStars so uStarCrisp updates live',
+  );
+  assert.doesNotMatch(
+    viewerSrc,
+    /layer\.dustStrength \* studioDustStrength/,
+    'draw() must not double-multiply layer.dustStrength and studioDustStrength',
+  );
+  assert.doesNotMatch(
+    viewerSrc,
+    /effectiveStarLodC\(\) \/ studioStarPointSize/,
+    'draw() must not double-scale effectiveStarLodC() by studioStarPointSize',
+  );
+
+  // Every hosted FIRE-2 galaxy in catalog_901.json routes through CGM scale -> /portals/cgm/js/viewer3d.js
+  const catalog = JSON.parse(readRepoFile('ui/src/data/catalog_901.json')) as Array<{
+    id: string;
+    rawId?: string;
+    scale: string;
+    suite: string;
+    baseUrl?: string | null;
+  }>;
+  const fire2 = catalog.filter(
+    (entry) => entry.suite === 'FIRE-2' || /^(?:m11|m12)/i.test(entry.rawId ?? ''),
+  );
+  assert.ok(fire2.length >= 20, `Expected >= 20 FIRE-2 galaxies in catalog_901.json, found ${fire2.length}`);
+  for (const entry of fire2) {
+    assert.equal(entry.scale, 'CGM', `${entry.id} must use CGM scale so unified3d loads /portals/cgm/js/viewer3d.js`);
+    assert.match(
+      String(entry.baseUrl ?? ''),
+      /^https:\/\/huggingface\.co\/datasets\/tanmay-starslab\/fire2-core-web-\d+\/resolve\/main\//,
+      `${entry.id} must point to hosted FIRE-2 HF dataset matching standalone CGM Atlas`,
+    );
+  }
 });
