@@ -80,6 +80,7 @@ import {
 } from './ObsOverlayPicker';
 import { MapPanel } from './MapPanel';
 import { RadialProfilesPanel } from './RadialProfilesPanel';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 export interface AnalysisIonOption {
   key: AnalysisIonKey;
@@ -139,8 +140,6 @@ function normalizeAnalysisIonKey(ionName: string): AnalysisIonKey | null {
 
 const ION_META_BY_ID = new Map(IONS_16.map((ion) => [ion.id, ion]));
 
-const UI_SANS = '"SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "Helvetica Neue", "Liberation Sans", "Noto Sans", system-ui, sans-serif';
-const UI_MONO = 'ui-monospace, "SF Mono", Menlo, monospace';
 const ANALYSIS_STYLES_ID = 'cgs-analysis-wave10-styles';
 
 function ensureAnalysisStyles(): void {

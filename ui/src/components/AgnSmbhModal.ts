@@ -6,6 +6,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile } from '../lib/exportUtils';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export type AgnTabId = 'sed' | 'reverberation' | 'scaling' | 'feedback';
 export type BlrGeometryId = 'thin_shell' | 'keplerian_disk' | 'biconical_outflow';
 export type AgnPresetId =
@@ -354,10 +355,6 @@ const PRESETS: readonly PresetConfig[] = [
   },
 ];
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO =
-  "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 
 function fmtSci(val: number, digits = 2): string {
   if (!Number.isFinite(val) || val <= 0) return '0';

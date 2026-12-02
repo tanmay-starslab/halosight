@@ -6,6 +6,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { downloadTextFile } from '../lib/exportUtils';
+import { UI_SANS } from '../utils/typography';
 export type CigalePresetId =
   | 'star_forming_spiral'
   | 'ulirg_starburst'
@@ -192,8 +193,6 @@ export const PRESET_DEFAULTS: Record<CigalePresetId, CigaleParams> = {
   },
 };
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 
 interface CigalePlotPalette {
   bg: string;

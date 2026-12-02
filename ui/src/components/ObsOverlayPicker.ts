@@ -11,11 +11,9 @@ import {
 } from '../api/client';
 import { uisfx } from '../utils/uisfx';
 import { formatMathHtml, escapeHtml } from '../utils/mathFormat';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 const OBS_STYLES_ID = 'cgs-obs-overlay-w36a-styles';
-const UI_SANS =
-  '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif';
-const UI_MONO = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace';
 
 function ensureObsOverlayStyles(): void {
   if (typeof document === 'undefined' || document.getElementById(OBS_STYLES_ID)) return;

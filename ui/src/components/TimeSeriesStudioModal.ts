@@ -12,6 +12,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export type TimeSeriesPresetId = 'evolving_cgm_outflow' | 'cluster_merger_shock' | 'local';
 export type TimeSeriesFieldId = 'nh' | 'temp' | 'z' | 'ovi' | 'bmag';
 export type TimeSeriesViewId = 'face' | 'edge';
@@ -117,9 +118,6 @@ export interface TimeSeriesStudioModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
 const CMAP_MAGMA: readonly RgbStop[] = [
   [8, 6, 20],

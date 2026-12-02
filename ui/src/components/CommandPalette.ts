@@ -16,7 +16,7 @@ import { listWorkspacePresets } from '../state/workspacePresets';
 import { WORKSPACES, type WorkspaceId } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
-import { iconSvg } from './IconSprite';
+import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 
 interface PaletteItem {
   group: string;
@@ -290,7 +290,7 @@ export class CommandPalette {
     this.el.innerHTML = `
       <div class="palette-card" role="dialog" aria-modal="true" aria-label="Command Palette">
         <div class="palette-input-wrap">
-          ${iconSvg('search', 15, 'palette-search-icon')}
+          ${renderShellGlassIcon('search-palette', 18, 'palette-search-icon')}
           <input
             type="text"
             class="palette-input"

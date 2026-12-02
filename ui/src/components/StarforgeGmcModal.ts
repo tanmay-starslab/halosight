@@ -6,6 +6,7 @@ import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { UI_SANS } from '../utils/typography';
 export type StarforgeTabId = 'map' | 'imf' | 'npdf' | 'sfe';
 export type StarforgeColormapId = 'inferno' | 'viridis' | 'cividis';
 
@@ -229,8 +230,6 @@ export interface StarforgeGmcModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 
 function sampleColormapRgb(tRaw: number, cmap: StarforgeColormapId): [number, number, number] {
   const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));

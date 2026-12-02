@@ -222,6 +222,79 @@ fn gaussian_blur_2d(img: &[f32], w: usize, h: usize, sigma: f64) -> Vec<f64> {
 
 /// Analyze any 2D optical intensity image (`width x height`, `px_scale_kpc` per pixel) for
 /// Conselice+03 CAS, Lotz+04/08 Gini–$M_{20}$, Petrosian $R_P$, $R_e$, and 1D Sérsic $n$ fit.
+/// Compute Petrosian radius `R_P` where `eta(r) = I(0.8r..1.25r) / I(<r) == 0.2`
+/// using a single O(W * H) dual radial histogram + prefix sum at 0.025 px resolution:
+/// - `hist_le_*` (ceil-binned): prefix[k] = sum/count over pixels with `rc <= k / 40.0`
+/// - `hist_lt_*` (floor-binned): prefix[k] = sum/count over pixels with `rc < (k + 1) / 40.0`
+///
+/// Because `r = 0.5*s`, `r_in = 0.8*r = 0.4*s`, and `r_out = 1.25*r = 0.625*s` all fall on
+/// exact multiples of `0.025`, `hist_le[b_out] - hist_lt[b_in - 1]` preserves the exact
+/// `rc >= r_in && rc <= r_out` annulus cutoff (excluding `(r_in - 0.025, r_in)`).
+fn compute_petrosian_radius(
+    r_circ: &[f64],
+    img: &[f32],
+    width: usize,
+    height: usize,
+    max_rad: f64,
+) -> f64 {
+    let mut r_petro = 0.28 * (width.min(height) as f64);
+    let r_steps = (max_rad * 2.0).floor() as usize;
+    if r_steps >= 4 {
+        const SUB_PER_PX: f64 = 40.0; // 0.025 px bins
+        let max_bin = 25 * r_steps + 2;
+        let mut hist_le_sum = vec![0.0_f64; max_bin + 1];
+        let mut hist_le_cnt = vec![0usize; max_bin + 1];
+        let mut hist_lt_sum = vec![0.0_f64; max_bin + 1];
+        let mut hist_lt_cnt = vec![0usize; max_bin + 1];
+        for idx in 0..(width * height) {
+            let scaled = r_circ[idx] * SUB_PER_PX;
+            let flux = img[idx].max(0.0) as f64;
+            let b_le = scaled.ceil() as usize;
+            if b_le <= max_bin {
+                hist_le_sum[b_le] += flux;
+                hist_le_cnt[b_le] += 1;
+            }
+            let b_lt = scaled.floor() as usize;
+            if b_lt <= max_bin {
+                hist_lt_sum[b_lt] += flux;
+                hist_lt_cnt[b_lt] += 1;
+            }
+        }
+        // In-place inclusive prefix sums
+        for b in 1..=max_bin {
+            hist_le_sum[b] += hist_le_sum[b - 1];
+            hist_le_cnt[b] += hist_le_cnt[b - 1];
+            hist_lt_sum[b] += hist_lt_sum[b - 1];
+            hist_lt_cnt[b] += hist_lt_cnt[b - 1];
+        }
+        let mut prev_r = 2.0;
+        let mut prev_eta = 1.0;
+        for s in 4..=r_steps {
+            let r = 0.5 * (s as f64);
+            let b_r = 20 * s;
+            let b_in = 16 * s;
+            let b_out = 25 * s;
+            let sum_in = hist_le_sum[b_r];
+            let cnt_in = hist_le_cnt[b_r];
+            let sum_ann = hist_le_sum[b_out] - hist_lt_sum[b_in - 1];
+            let cnt_ann = hist_le_cnt[b_out] - hist_lt_cnt[b_in - 1];
+            if cnt_in > 0 && cnt_ann > 0 && sum_in > 0.0 {
+                let mean_in = sum_in / (cnt_in as f64);
+                let mean_ann = sum_ann / (cnt_ann as f64);
+                let eta = mean_ann / mean_in;
+                if eta <= 0.2 && prev_eta > 0.2 {
+                    let frac = (prev_eta - 0.2) / (prev_eta - eta).max(1e-9);
+                    r_petro = prev_r + frac * (r - prev_r);
+                    break;
+                }
+                prev_r = r;
+                prev_eta = eta;
+            }
+        }
+    }
+    r_petro.clamp(5.0, 0.42 * (width.min(height) as f64))
+}
+
 pub fn analyze_image_morphology(
     img: &[f32],
     width: usize,
@@ -327,43 +400,7 @@ pub fn analyze_image_morphology(
     }
 
     // 3. Petrosian radius R_P where eta(r) = I(0.8r..1.25r) / I(<r) == 0.2
-    let mut r_petro = 0.28 * (width.min(height) as f64);
-    let r_steps = (max_rad * 2.0).floor() as usize;
-    let mut prev_r = 2.0;
-    let mut prev_eta = 1.0;
-    for s in 4..=r_steps {
-        let r = 0.5 * (s as f64);
-        let r_in = 0.8 * r;
-        let r_out = 1.25 * r;
-        let mut sum_in = 0.0;
-        let mut cnt_in = 0usize;
-        let mut sum_ann = 0.0;
-        let mut cnt_ann = 0usize;
-        for idx in 0..(width * height) {
-            let rc = r_circ[idx];
-            if rc <= r {
-                sum_in += img[idx].max(0.0) as f64;
-                cnt_in += 1;
-            }
-            if rc >= r_in && rc <= r_out {
-                sum_ann += img[idx].max(0.0) as f64;
-                cnt_ann += 1;
-            }
-        }
-        if cnt_in > 0 && cnt_ann > 0 && sum_in > 0.0 {
-            let mean_in = sum_in / (cnt_in as f64);
-            let mean_ann = sum_ann / (cnt_ann as f64);
-            let eta = mean_ann / mean_in;
-            if eta <= 0.2 && prev_eta > 0.2 {
-                let frac = (prev_eta - 0.2) / (prev_eta - eta).max(1e-9);
-                r_petro = prev_r + frac * (r - prev_r);
-                break;
-            }
-            prev_r = r;
-            prev_eta = eta;
-        }
-    }
-    r_petro = r_petro.clamp(5.0, 0.42 * (width.min(height) as f64));
+    let r_petro = compute_petrosian_radius(&r_circ, img, width, height, max_rad);
     let ap_15 = (1.5 * r_petro).min(max_rad);
 
     // 4. Curve of growth inside 1.5 R_P (3x3 subpixel oversampled inside r < 10 px for exact r20/r50)
@@ -426,17 +463,27 @@ pub fn analyze_image_morphology(
     let concentration_c = (5.0 * (r80_px / r20_px.max(0.25)).log10()).clamp(0.5, 8.0);
 
     // 5. Conselice (2003) 180-degree Rotational Asymmetry A (minimized over small center shifts)
+    let ap_15_sq = ap_15 * ap_15;
     let eval_asym = |cx0: f64, cy0: f64| -> f64 {
+        let y_min = ((cy0 - ap_15).floor() as isize).max(0);
+        let y_max = ((cy0 + ap_15).ceil() as isize).min(height as isize - 1);
+        let x_min = ((cx0 - ap_15).floor() as isize).max(0);
+        let x_max = ((cx0 + ap_15).ceil() as isize).min(width as isize - 1);
+        if y_max < y_min || x_max < x_min {
+            return 0.0;
+        }
         let mut num = 0.0;
         let mut den = 0.0;
-        for y in 0..height {
+        for y in (y_min as usize)..=(y_max as usize) {
             let dy = y as f64 - cy0;
-            for x in 0..width {
+            let dy2 = dy * dy;
+            let row = y * width;
+            for x in (x_min as usize)..=(x_max as usize) {
                 let dx = x as f64 - cx0;
-                if dx * dx + dy * dy > ap_15 * ap_15 {
+                if dx * dx + dy2 > ap_15_sq {
                     continue;
                 }
-                let i_val = img[y * width + x].max(0.0) as f64;
+                let i_val = img[row + x].max(0.0) as f64;
                 let rx = 2.0 * cx0 - x as f64;
                 let ry = 2.0 * cy0 - y as f64;
                 let i_rot = sample_bilinear(img, width, height, rx, ry);
@@ -662,39 +709,56 @@ fn fit_1d_elliptical_sersic(
     r_max_px: f64,
     px_scale_kpc: f64,
 ) -> SersicProfileResult {
-    let n_bins = 22usize;
+    const N_BINS: usize = 22;
     let r_min = 0.85f64;
     let r_max = r_max_px.max(6.0);
     let log_min = r_min.ln();
     let log_max = r_max.ln();
 
-    let mut r_samples = Vec::with_capacity(n_bins);
-    let mut i_samples = Vec::with_capacity(n_bins);
-    let mut w_samples = Vec::with_capacity(n_bins);
+    let mut edges = [0.0f64; N_BINS + 1];
+    for (b, edge) in edges.iter_mut().enumerate() {
+        *edge = (log_min + (log_max - log_min) * (b as f64) / (N_BINS as f64)).exp();
+    }
+    let inv_dlog = (N_BINS as f64) / (log_max - log_min);
+    let mut sum_i = [0.0f64; N_BINS];
+    let mut sum_r = [0.0f64; N_BINS];
+    let mut cnt = [0usize; N_BINS];
+    let e_first = edges[0];
+    let e_last = edges[N_BINS];
 
-    for b in 0..n_bins {
-        let e0 = (log_min + (log_max - log_min) * (b as f64) / (n_bins as f64)).exp();
-        let e1 = (log_min + (log_max - log_min) * ((b + 1) as f64) / (n_bins as f64)).exp();
-        let mut sum_i = 0.0;
-        let mut sum_r = 0.0;
-        let mut cnt = 0usize;
-        for idx in 0..(width * height) {
-            let re = r_ellip[idx];
-            if re >= e0 && re < e1 {
-                let v = img[idx].max(0.0) as f64;
-                if v > 0.0 {
-                    sum_i += v;
-                    sum_r += re;
-                    cnt += 1;
-                }
-            }
+    for idx in 0..(width * height) {
+        let re = r_ellip[idx];
+        if re < e_first || re >= e_last {
+            continue;
         }
-        if cnt >= 2 && sum_i > 0.0 {
-            let mean_i = sum_i / (cnt as f64);
-            let mean_r = sum_r / (cnt as f64);
+        let v = img[idx].max(0.0) as f64;
+        if v <= 0.0 {
+            continue;
+        }
+        let b = ((re.ln() - log_min) * inv_dlog).floor() as isize;
+        let mut bi = b.clamp(0, (N_BINS - 1) as isize) as usize;
+        while bi > 0 && re < edges[bi] {
+            bi -= 1;
+        }
+        while bi + 1 < N_BINS && re >= edges[bi + 1] {
+            bi += 1;
+        }
+        sum_i[bi] += v;
+        sum_r[bi] += re;
+        cnt[bi] += 1;
+    }
+
+    let mut r_samples = Vec::with_capacity(N_BINS);
+    let mut i_samples = Vec::with_capacity(N_BINS);
+    let mut w_samples = Vec::with_capacity(N_BINS);
+
+    for b in 0..N_BINS {
+        if cnt[b] >= 2 && sum_i[b] > 0.0 {
+            let mean_i = sum_i[b] / (cnt[b] as f64);
+            let mean_r = sum_r[b] / (cnt[b] as f64);
             r_samples.push(mean_r);
             i_samples.push(mean_i);
-            w_samples.push((cnt as f64).sqrt().min(8.0));
+            w_samples.push((cnt[b] as f64).sqrt().min(8.0));
         }
     }
 
@@ -730,16 +794,14 @@ fn fit_1d_elliptical_sersic(
     }
 
     let w_total: f64 = w_fit.iter().sum();
+    let m = r_fit.len().min(32);
 
-    // Evaluate weighted SSE in ln(I) space with analytic optimal ln(I_e)
-    let eval_cost = |n: f64, re: f64| -> (f64, f64) {
-        let bn = sersic_bn(n);
-        let inv_n = 1.0 / n;
+    // Evaluate weighted SSE in ln(I) space with analytic optimal ln(I_e) given precomputed r_fit[k]^(1/n)
+    let eval_cost_precomp = |bn: f64, r_pow: &[f64; 32], inv_re_pow: f64| -> (f64, f64) {
         let mut num_ln_ie = 0.0;
         let mut g_vals = [0.0f64; 32];
-        let m = r_fit.len().min(32);
         for k in 0..m {
-            let g = -bn * ((r_fit[k] / re).powf(inv_n) - 1.0);
+            let g = -bn * (r_pow[k] * inv_re_pow - 1.0);
             g_vals[k] = g;
             num_ln_ie += w_fit[k] * (ln_i_fit[k] - g);
         }
@@ -752,9 +814,26 @@ fn fit_1d_elliptical_sersic(
         (sse, ln_ie)
     };
 
+    let eval_cost = |n: f64, re: f64| -> (f64, f64) {
+        let bn = sersic_bn(n);
+        let inv_n = 1.0 / n;
+        let mut r_pow = [0.0f64; 32];
+        for k in 0..m {
+            r_pow[k] = r_fit[k].powf(inv_n);
+        }
+        eval_cost_precomp(bn, &r_pow, re.powf(-inv_n))
+    };
+
     // Coarse 2D grid search over n in [0.4, 6.5] and Re around r50_init_px
     let re_min = (r50_init_px * 0.25).max(1.2);
     let re_max = (r50_init_px * 3.2).min(r_max * 1.4).max(re_min + 2.0);
+    let re_ratio = re_max / re_min;
+    let mut cand_res = [0.0f64; 29];
+    for (ri, slot) in cand_res.iter_mut().enumerate() {
+        let t = (ri as f64) / 28.0;
+        *slot = re_min * re_ratio.powf(t);
+    }
+
     let mut best_n = 1.0;
     let mut best_re = r50_init_px.clamp(re_min, re_max);
     let mut best_ln_ie = 0.0;
@@ -762,10 +841,14 @@ fn fit_1d_elliptical_sersic(
 
     for ni in 0..=61 {
         let cand_n = 0.4 + 0.1 * (ni as f64);
-        for ri in 0..=28 {
-            let t = (ri as f64) / 28.0;
-            let cand_re = re_min * (re_max / re_min).powf(t);
-            let (sse, ln_ie) = eval_cost(cand_n, cand_re);
+        let bn = sersic_bn(cand_n);
+        let inv_n = 1.0 / cand_n;
+        let mut r_pow = [0.0f64; 32];
+        for k in 0..m {
+            r_pow[k] = r_fit[k].powf(inv_n);
+        }
+        for &cand_re in &cand_res {
+            let (sse, ln_ie) = eval_cost_precomp(bn, &r_pow, cand_re.powf(-inv_n));
             if sse < best_sse {
                 best_sse = sse;
                 best_n = cand_n;
@@ -1990,5 +2073,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_petrosian_radius_exact_inner_annulus_cutoff_parity() {
+        // Construct a radial profile with a bright pixel in `(r_in - 0.025, r_in)` and exact
+        // boundary pixels at `r_in`, `r`, and `r_out`, verifying exact parity with brute force.
+        let width = 64usize;
+        let height = 64usize;
+        let max_rad = 28.0_f64;
+        let cx = 31.3_f64;
+        let cy = 31.7_f64;
+        let mut r_circ = vec![0.0_f64; width * height];
+        let mut img = vec![0.0_f32; width * height];
+        for y in 0..height {
+            let dy = y as f64 - cy;
+            for x in 0..width {
+                let dx = x as f64 - cx;
+                let rc = (dx * dx + dy * dy).sqrt();
+                let idx = y * width + x;
+                r_circ[idx] = rc;
+                img[idx] = (-(rc / 5.0)).exp() as f32;
+            }
+        }
+        // Inject a bright spike specifically in `(r_in - 0.025, r_in)` for r = 10.0 (r_in = 8.0)
+        // plus exact-boundary pixels at r_in = 8.0 and r_out = 12.5.
+        r_circ[0] = 7.99;
+        img[0] = 500.0;
+        r_circ[1] = 8.0;
+        img[1] = 10.0;
+        r_circ[2] = 12.5;
+        img[2] = 10.0;
+
+        let fast_rp = compute_petrosian_radius(&r_circ, &img, width, height, max_rad);
+
+        // Brute-force reference matching the original exact predicate
+        let mut ref_rp = 0.28 * (width.min(height) as f64);
+        let r_steps = (max_rad * 2.0).floor() as usize;
+        let mut prev_r = 2.0;
+        let mut prev_eta = 1.0;
+        for s in 4..=r_steps {
+            let r = 0.5 * (s as f64);
+            let r_in = 0.8 * r;
+            let r_out = 1.25 * r;
+            let mut sum_in = 0.0;
+            let mut cnt_in = 0usize;
+            let mut sum_ann = 0.0;
+            let mut cnt_ann = 0usize;
+            for idx in 0..(width * height) {
+                let rc = r_circ[idx];
+                if rc <= r {
+                    sum_in += img[idx].max(0.0) as f64;
+                    cnt_in += 1;
+                }
+                if rc >= r_in && rc <= r_out {
+                    sum_ann += img[idx].max(0.0) as f64;
+                    cnt_ann += 1;
+                }
+            }
+            if cnt_in > 0 && cnt_ann > 0 && sum_in > 0.0 {
+                let eta = (sum_ann / cnt_ann as f64) / (sum_in / cnt_in as f64);
+                if eta <= 0.2 && prev_eta > 0.2 {
+                    let frac = (prev_eta - 0.2) / (prev_eta - eta).max(1e-9);
+                    ref_rp = prev_r + frac * (r - prev_r);
+                    break;
+                }
+                prev_r = r;
+                prev_eta = eta;
+            }
+        }
+        ref_rp = ref_rp.clamp(5.0, 0.42 * (width.min(height) as f64));
+        assert!(
+            (fast_rp - ref_rp).abs() < 1e-12,
+            "Petrosian radius mismatch: fast={fast_rp:.12}, ref={ref_rp:.12}"
+        );
     }
 }
