@@ -787,7 +787,8 @@ export async function renderHighDPI(viewer, opts = {}) {
     const ctx = cv.getContext("2d");
     if (!transparent) { ctx.fillStyle = BG_HEX; ctx.fillRect(0, 0, W, H); }
     if (viewer.canvas) { try { ctx.drawImage(viewer.canvas, 0, 0, W, H); } catch { /* ignore */ } }
-    return {canvas: cv, width: W, height: H, scale};
+    const finalCv = typeof viewer.compositePostFxToCanvas === "function" ? viewer.compositePostFxToCanvas(cv) : cv;
+    return {canvas: finalCv, width: W, height: H, scale};
   }
 
   if (typeof viewer.drawNow === "function") viewer.drawNow();
@@ -923,7 +924,8 @@ export async function renderHighDPI(viewer, opts = {}) {
     dst.set(outPixels.subarray(srcOff, srcOff + rowBytes), dstOff);
   }
   ctx.putImageData(imgData, 0, 0);
-  return {canvas: cv, width: W, height: H, scale};
+  const finalCv = typeof viewer.compositePostFxToCanvas === "function" ? viewer.compositePostFxToCanvas(cv) : cv;
+  return {canvas: finalCv, width: W, height: H, scale};
 }
 
 /* ---- Publication Figure Layout Geometry (72 pt/inch base, scaled to target DPI) ----

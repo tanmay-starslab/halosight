@@ -516,5 +516,47 @@ describe('RenderStudioPanel 6-tab 3D Render Studio', () => {
       assert.ok(viewerSrc.includes(method), `portals/cgm/js/viewer3d.js must implement ${method}`);
     }
     assert.ok(unifiedSrc.includes('virial-r200c'), 'unified3d/index.html must support virial-r200c bookmark');
+    assert.ok(viewerSrc.includes('studioDustStrength'), 'viewer3d.js must persist studioDustStrength across draw()');
+    assert.ok(viewerSrc.includes('studioStarPointSize'), 'viewer3d.js must persist studioStarPointSize across draw()');
+    assert.ok(viewerSrc.includes('vec3 cDir = mix(d, vec3(1e-12)'), 'viewer3d.js clip slab must guard zero ray direction');
+    assert.ok(viewerSrc.includes('compositePostFxToCanvas'), 'viewer3d.js must expose compositePostFxToCanvas');
+    assert.ok(unifiedSrc.includes('compositePostFxToCanvas'), 'unified3d/index.html must bake Post-FX into captures');
+    const exportSrc = readFileSync(resolve(process.cwd(), '../portals/cgm/js/export3d.js'), 'utf8');
+    assert.ok(exportSrc.includes('compositePostFxToCanvas'), 'export3d.js must bake Post-FX into high-DPI exports');
+  });
+
+  it('marks inactive tab panes inert and clears active preset highlight when a control is edited', () => {
+    const dom = installFakeDom();
+    try {
+      const mock = createMockHost();
+      const panel = new RenderStudioPanel(mock.host, { storage: createMemoryStorage(), initialOpen: true });
+
+      const volPane = panel.el.querySelector('[data-rs-pane="volume"]') as unknown as { inert?: boolean; getAttribute(k: string): string | null };
+      const starsPane = panel.el.querySelector('[data-rs-pane="stars"]') as unknown as { inert?: boolean; getAttribute(k: string): string | null };
+      assert.equal(volPane.inert, false);
+      assert.equal(volPane.getAttribute('aria-hidden'), 'false');
+      assert.equal(starsPane.inert, true);
+      assert.equal(starsPane.getAttribute('aria-hidden'), 'true');
+
+      panel.setActiveTab('stars');
+      assert.equal(volPane.inert, true);
+      assert.equal(starsPane.inert, false);
+
+      assert.equal(panel.applyProPreset('crisp-fire2-stars'), true);
+      const presetBtn = panel.el.querySelector('[data-rs-pro-preset="crisp-fire2-stars"]')!;
+      assert.equal(presetBtn.getAttribute('aria-pressed'), 'true');
+
+      const opacityInput = panel.el.querySelector('[data-rs-control="vol-opacity"]') as unknown as {
+        value: string;
+        dispatchEvent(ev: { type: string }): void;
+      };
+      opacityInput.value = '0.55';
+      opacityInput.dispatchEvent({ type: 'input' });
+      assert.equal(presetBtn.getAttribute('aria-pressed'), 'false');
+
+      panel.dispose();
+    } finally {
+      dom.cleanup();
+    }
   });
 });

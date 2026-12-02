@@ -8416,10 +8416,16 @@ function capture3dFrameToParent(requestId) {
       // With preserveDrawingBuffer:true on the WebGL2 renderer, the live canvas already holds
       // the latest rendered frame; avoid re-invoking viewer.drawNow() unless the frame is blank
       // so capture completes in ~15 ms without triggering a redundant raymarch pass.
-      let dataUrl = canvas.toDataURL("image/png");
+      const bakedCanvas = () =>
+        typeof viewer?.compositePostFxToCanvas === "function"
+          ? viewer.compositePostFxToCanvas(canvas)
+          : canvas;
+      let capCanvas = bakedCanvas();
+      let dataUrl = capCanvas.toDataURL("image/png");
       if ((!dataUrl || dataUrl.length < 4096) && viewer?.drawNow) {
         viewer.drawNow();
-        dataUrl = canvas.toDataURL("image/png");
+        capCanvas = bakedCanvas();
+        dataUrl = capCanvas.toDataURL("image/png");
       }
       if (
         currentRenderMode !== "clipmap" &&
@@ -8429,11 +8435,11 @@ function capture3dFrameToParent(requestId) {
         voronoiOverlayCanvas.height > 0
       ) {
         const comp = document.createElement("canvas");
-        comp.width = canvas.width;
-        comp.height = canvas.height;
+        comp.width = capCanvas.width;
+        comp.height = capCanvas.height;
         const cctx = comp.getContext("2d");
         if (cctx) {
-          cctx.drawImage(canvas, 0, 0, comp.width, comp.height);
+          cctx.drawImage(capCanvas, 0, 0, comp.width, comp.height);
           cctx.save();
           cctx.globalAlpha = getActiveVoronoiOpacity();
           cctx.drawImage(voronoiOverlayCanvas, 0, 0, comp.width, comp.height);
@@ -8956,8 +8962,12 @@ window.addEventListener("message", (ev) => {
     if (canvas) {
       try {
         viewer.drawNow?.();
+        const exportSrc =
+          typeof viewer.compositePostFxToCanvas === "function"
+            ? viewer.compositePostFxToCanvas(canvas)
+            : canvas;
         const a = document.createElement("a");
-        a.href = canvas.toDataURL("image/png");
+        a.href = exportSrc.toDataURL("image/png");
         a.download = `halosight-3d-${Date.now()}.png`;
         a.click();
       } catch (e) {

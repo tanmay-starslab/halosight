@@ -1342,7 +1342,9 @@ export class RenderStudioPanel {
       btn.tabIndex = selected ? 0 : -1;
     }
     for (const [id, pane] of this.panes) {
-      pane.setAttribute('aria-hidden', String(id !== tab));
+      const inactive = id !== tab;
+      pane.setAttribute('aria-hidden', String(inactive));
+      (pane as HTMLElement & { inert?: boolean }).inert = inactive;
     }
     this.trackEl.style.transform = `translate3d(-${(idx * 100) / TAB_DEFS.length}%, 0, 0)`;
   }
@@ -1612,7 +1614,10 @@ export class RenderStudioPanel {
     input.addEventListener('input', () => {
       const val = Number(input.value);
       out.textContent = opts.format(val);
-      this.activePresetId = null;
+      if (this.activePresetId !== null) {
+        this.activePresetId = null;
+        this.syncProPresetsDom();
+      }
       opts.onChange(val);
     });
 
@@ -1645,7 +1650,10 @@ export class RenderStudioPanel {
     btn.addEventListener('click', () => {
       const next = btn.getAttribute('aria-checked') !== 'true';
       btn.setAttribute('aria-checked', String(next));
-      this.activePresetId = null;
+      if (this.activePresetId !== null) {
+        this.activePresetId = null;
+        this.syncProPresetsDom();
+      }
       opts.onChange(next);
     });
 
@@ -1671,7 +1679,10 @@ export class RenderStudioPanel {
       btn.setAttribute('data-tooltip', opt.tip);
       btn.setAttribute('aria-pressed', 'false');
       btn.addEventListener('click', () => {
-        this.activePresetId = null;
+        if (this.activePresetId !== null) {
+          this.activePresetId = null;
+          this.syncProPresetsDom();
+        }
         this.markSegmented(opts.id, opt.value);
         opts.onChange(opt.value);
       });
@@ -1763,7 +1774,10 @@ export class RenderStudioPanel {
       btn.setAttribute('aria-pressed', 'false');
       btn.innerHTML = `<span>${cm.label}</span><span class="cgs-rs-cmap-swatch" style="background:${cm.gradient}"></span>`;
       btn.addEventListener('click', () => {
-        this.activePresetId = null;
+        if (this.activePresetId !== null) {
+          this.activePresetId = null;
+          this.syncProPresetsDom();
+        }
         this.state.volume.colormap = cm.id;
         this.syncColormapDom();
         this.emitRenderStudio();

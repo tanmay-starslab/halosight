@@ -871,7 +871,8 @@ vec3 starAt(vec3 p, int l) {`)
     .replace("uniform vec2 uDepthBounds;", "uniform vec2 uDepthBounds; uniform vec3 uClipMin, uClipMax;")
     .replace("vec2 tb = slab(o, d, uHalf.x); float t0 = max(tb.x, 0.0), t1 = tb.y;",
       `vec2 tb = slab(o, d, uHalf.x);
-  vec3 cInv = 1.0 / d, cA = (uClipMin * uHalf.x - o) * cInv, cB = (uClipMax * uHalf.x - o) * cInv;
+  vec3 cDir = mix(d, vec3(1e-12), lessThan(abs(d), vec3(1e-12)));
+  vec3 cInv = 1.0 / cDir, cA = (uClipMin * uHalf.x - o) * cInv, cB = (uClipMax * uHalf.x - o) * cInv;
   vec3 cLo = min(cA, cB), cHi = max(cA, cB);
   float t0 = max(max(tb.x, max(max(cLo.x, cLo.y), cLo.z)), 0.0), t1 = min(tb.y, min(min(cHi.x, cHi.y), cHi.z));`);
   const half = lv => manifest?.levels?.[lv]?.half_kpc ?? {L0: 400, L1: 100, L2: 25, L3: 6.25, L4: 1.5, S0: 400, S1: 100, S2: 25, S3: 6.25, S4: 1.5}[lv];
@@ -1846,6 +1847,13 @@ vec3 starAt(vec3 p, int l) {`)
   const accSize = new T.Vector2();
   const _vdScratch = new T.Vector3();
   let keepTF2D = 0, keepShade = 0;
+  let studioQualitySpv = null;
+  let studioDustStrength = 1.0;
+  let studioStarPointSize = 1.0;
+  let studioPostFx = {
+    exposure: 1.0, contrast: 1.0, saturation: 1.0, toneMapping: "aces",
+    bloomStrength: 0.2, bloomThreshold: 0.72, vignette: 0.15, backdrop: "deep-space",
+  };
   function draw(exact = true, acc = false) {
     const drawT0 = viewer.hooks?.onDraw ? performance.now() : 0;
     if (manifest && species && calcWinIdx() !== curWinIdx) bindAll();
@@ -1854,8 +1862,10 @@ vec3 starAt(vec3 p, int l) {`)
     /* tune3: half-voxel steps for exact frames in close views (L2), so the finest grid shows no step banding; moving frames
        scale resolution, ray steps, and 2D gradient fetches adaptively with the FPS governor and freeze uFrame so dither noise never boils */
     const zw = zoomW();
-    U.uSpv.value = th ? THUMB.spv : isSoftGL ? (cmpCapturing ? 0.12 : 0.22) : exact ? (hVis() < 30 ? 2.0 : 1.0) : movingSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && (exact || useMovingExact) ? 1 : 0;
-    if (U.uDust) U.uDust.value = layer.dust ? 1.0 : 0.0;
+    const exactSpv = studioQualitySpv !== null ? studioQualitySpv : (hVis() < 30 ? 2.0 : 1.0);
+    const moveSpv = studioQualitySpv !== null ? Math.min(movingSpv, studioQualitySpv) : movingSpv;
+    U.uSpv.value = th ? THUMB.spv : isSoftGL ? (cmpCapturing ? 0.12 : 0.22) : exact ? exactSpv : moveSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && (exact || useMovingExact) ? 1 : 0;
+    if (U.uDust) U.uDust.value = layer.dust ? studioDustStrength : 0.0;
     const trimGrad = !exact && !th && !benching && movingShade < 1 && U.uTFOn.value === 1;
     if (trimGrad) { keepTF2D = U.uTF2D.value; keepShade = U.uShade.value; if (movingShade <= 0) U.uTF2D.value = 0; U.uShade.value = keepShade * movingShade; }
     const c = camera.position; U.uCamDisk.value.set(c.dot(Xv), c.dot(Yv), c.dot(Lv)); if (exact) U.uFrame.value = (++frameNo) % 1024;
@@ -1863,12 +1873,12 @@ vec3 starAt(vec3 p, int l) {`)
     if (U.uCamDir) { _vdScratch.subVectors(controls.target, c); if (_vdScratch.lengthSq() < 1e-8) _vdScratch.set(0, 0, -1); else _vdScratch.normalize(); U.uCamDir.value.set(_vdScratch.dot(Xv), _vdScratch.dot(Yv), _vdScratch.dot(Lv)); }
     if (U.uDepthBounds) U.uDepthBounds.value.set(depthBounds[0], depthBounds[1]);
     U.uGasMix.value = (species || mode === "emission") ? layer.gasMix : 0; U.uStarMix.value = layer.stars ? layer.starMix : 0;
-    U.uStarQ.value = layer.Q; U.uStarSat.value = layer.sat; U.uStarS0.value = 10 ** (0.4 * (MU_ZERO - mu0Eff())); U.uStarBal.value.set(...layer.balance);
+    U.uStarQ.value = layer.Q; U.uStarSat.value = layer.sat * (Number.isFinite(+studioPostFx.saturation) ? +studioPostFx.saturation : 1.0); U.uStarS0.value = 10 ** (0.4 * (MU_ZERO - mu0Eff())); U.uStarBal.value.set(...layer.balance);
     if (guides.visible) guideFit();
     selUniforms();
     renderer.getDrawingBufferSize(accSize);
     U.uPxAng.value = projMode === "ortho" ? (2 * hVis()) / Math.max(accSize.y, 1) : 2 * Math.tan(perspCam.fov * Math.PI / 360) / Math.max(accSize.y, 1);
-    U.uLodC.value.set(species ? lodField(species) : LOD_C.gas, LOD_C.stars);
+    U.uLodC.value.set(species ? lodField(species) : LOD_C.gas, Math.max(0.25, LOD_C.stars / studioStarPointSize));
     const dT = camera.position.distanceTo(controls.target), nearD = (projMode === "ortho" || U.uMode.value !== 1) ? 0 : Math.min(dT * 0.12, 12.0);
     U.uNear.value.set(0.35 * nearD, nearD);
     if (exact && !isSoftGL) {
@@ -2979,11 +2989,6 @@ vec3 starAt(vec3 p, int l) {`)
     turbo: [[48, 18, 59], [40, 187, 236], [162, 252, 60], [251, 128, 34], [122, 4, 3]],
     "ice-fire": [[6, 24, 56], [29, 120, 200], [229, 238, 245], [235, 122, 40], [110, 16, 8]],
   };
-  let studioQualitySpv = null;
-  let studioPostFx = {
-    exposure: 1.0, contrast: 1.0, saturation: 1.0, toneMapping: "aces",
-    bloomStrength: 0.2, bloomThreshold: 0.72, vignette: 0.15, backdrop: "deep-space",
-  };
   let turntableSweepOn = false;
   let turntablePhase = 0;
 
@@ -3036,7 +3041,6 @@ vec3 starAt(vec3 p, int l) {`)
     const zMax = Number.isFinite(+clip.zMax) ? Math.max(zMin + 0.04, Math.min(1, +clip.zMax)) : 1;
     if (U.uClipMin) U.uClipMin.value.set(xMin, yMin, zMin);
     if (U.uClipMax) U.uClipMax.value.set(xMax, yMax, zMax);
-    setDepthBounds((zMin + 1) * 0.5, (zMax + 1) * 0.5);
     render();
   }
 
@@ -3074,13 +3078,18 @@ vec3 starAt(vec3 p, int l) {`)
 
     const bloomBoost = bloomStr > 0.01 ? 1 + bloomStr * Math.max(0.05, 1.15 - bloomThr) * 0.22 : 1;
     const effBright = +(exposure * bloomBoost).toFixed(3);
-    const filters = [`brightness(${effBright})`, `contrast(${contrast.toFixed(3)})`, `saturate(${saturation.toFixed(3)})`];
-    if (bloomStr > 0.02) {
-      const blurPx = (2 + bloomStr * 7).toFixed(1);
-      const glowAlpha = Math.min(0.65, bloomStr * 0.35).toFixed(2);
-      filters.push(`drop-shadow(0 0 ${blurPx}px rgba(255, 224, 165, ${glowAlpha}))`);
+    const isNeutralFilter = Math.abs(effBright - 1) < 1e-3 && Math.abs(contrast - 1) < 1e-3 && Math.abs(saturation - 1) < 1e-3 && bloomStr <= 0.02;
+    if (isNeutralFilter) {
+      canvas.style.filter = "";
+    } else {
+      const filters = [`brightness(${effBright})`, `contrast(${contrast.toFixed(3)})`, `saturate(${saturation.toFixed(3)})`];
+      if (bloomStr > 0.02) {
+        const blurPx = (2 + bloomStr * 7).toFixed(1);
+        const glowAlpha = Math.min(0.65, bloomStr * 0.35).toFixed(2);
+        filters.push(`drop-shadow(0 0 ${blurPx}px rgba(255, 224, 165, ${glowAlpha}))`);
+      }
+      canvas.style.filter = filters.join(" ");
     }
-    canvas.style.filter = filters.join(" ");
 
     if (vignette > 0.005) {
       const edgeAlpha = Math.min(0.88, vignette * 0.78).toFixed(3);
@@ -3091,6 +3100,33 @@ vec3 starAt(vec3 p, int l) {`)
     }
     if (U.uStarSat) U.uStarSat.value = saturation;
     render();
+  }
+
+  function compositePostFxToCanvas(sourceCanvas) {
+    if (!sourceCanvas || sourceCanvas.width <= 0 || sourceCanvas.height <= 0) return sourceCanvas;
+    const filterStr = canvas?.style?.filter || "";
+    const vignette = Number.isFinite(+studioPostFx.vignette) ? Math.max(0.0, Math.min(1.0, +studioPostFx.vignette)) : 0;
+    if (!filterStr && vignette <= 0.005) return sourceCanvas;
+    const out = document.createElement("canvas");
+    out.width = sourceCanvas.width;
+    out.height = sourceCanvas.height;
+    const ctx = out.getContext("2d");
+    if (!ctx) return sourceCanvas;
+    if (filterStr) ctx.filter = filterStr;
+    ctx.drawImage(sourceCanvas, 0, 0, out.width, out.height);
+    ctx.filter = "none";
+    if (vignette > 0.005) {
+      const cx = out.width * 0.5, cy = out.height * 0.5;
+      const rOuter = Math.hypot(cx, cy);
+      const rInner = rOuter * 0.44;
+      const edgeAlpha = Math.min(0.88, vignette * 0.78);
+      const grad = ctx.createRadialGradient(cx, cy, rInner, cx, cy, rOuter);
+      grad.addColorStop(0, "rgba(0,0,0,0)");
+      grad.addColorStop(1, `rgba(0,0,0,${edgeAlpha.toFixed(3)})`);
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, out.width, out.height);
+    }
+    return out;
   }
 
   function setStudioOverlays(ov = {}) {
@@ -3144,7 +3180,6 @@ vec3 starAt(vec3 p, int l) {`)
       else if (v.quality === "ultra") studioQualitySpv = 2.2;
       else if (v.quality === "balanced") studioQualitySpv = 1.2;
       if (studioQualitySpv !== null && U.uSpv) U.uSpv.value = studioQualitySpv;
-      if (U.uGamma && Number.isFinite(+v.gamma)) U.uGamma.value = Math.max(0.3, Math.min(3.0, +v.gamma));
       const lutBytes = buildStudioLutBytes(
         typeof v.colormap === "string" ? v.colormap : "inferno",
         v.gamma ?? 1.0,
@@ -3174,12 +3209,13 @@ vec3 starAt(vec3 p, int l) {`)
         mu0,
         Q,
       });
-      if (U.uDust && Number.isFinite(+s.dustStrength)) {
-        U.uDust.value = s.dustVisible === false ? 0.0 : Math.max(0, Math.min(2.0, +s.dustStrength));
+      if (Number.isFinite(+s.dustStrength)) {
+        studioDustStrength = Math.max(0, Math.min(2.0, +s.dustStrength));
+        if (U.uDust) U.uDust.value = s.dustVisible === false ? 0.0 : studioDustStrength;
       }
-      if (U.uLodC && Number.isFinite(+s.pointSize)) {
-        const pt = Math.max(0.5, Math.min(3.0, +s.pointSize));
-        U.uLodC.value.y = Math.max(0.25, LOD_C.stars / pt);
+      if (Number.isFinite(+s.pointSize)) {
+        studioStarPointSize = Math.max(0.5, Math.min(3.0, +s.pointSize));
+        if (U.uLodC) U.uLodC.value.y = Math.max(0.25, LOD_C.stars / studioStarPointSize);
       }
     }
     if (state.overlays && typeof state.overlays === "object") {
@@ -3195,7 +3231,7 @@ vec3 starAt(vec3 p, int l) {`)
   }
 
   Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getDeepLink: writeCamUrl, copyCamLink,
-    applyRenderStudio, setCameraControls, setPostFx, setClipPlanes, setStudioOverlays, setOrbit,
+    applyRenderStudio, setCameraControls, setPostFx, setClipPlanes, setStudioOverlays, setOrbit, compositePostFxToCanvas,
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
     availableCompareFields, captureCompareFrames,
     sampleRayVelocityProfile, setSelectedRaySuppressed,

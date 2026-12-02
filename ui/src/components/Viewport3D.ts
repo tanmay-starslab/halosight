@@ -1171,12 +1171,13 @@ export class Viewport3D {
   }
 
   applyStudioCamera(camera: RenderStudioCameraState & { reset?: boolean }): void {
-    this.pendingStudioCamera = camera;
+    const { reset, ...persistentCamera } = camera;
+    this.pendingStudioCamera = this.iframeReady ? persistentCamera : camera;
     if (store.get().autoOrbit !== camera.autoOrbit) {
       this.ignoreNextOrbitSync = true;
       store.patch({ autoOrbit: camera.autoOrbit });
     }
-    if (camera.reset) {
+    if (reset) {
       this.syncActivePresetUI('reset');
     } else if (camera.bookmark) {
       this.syncActivePresetUI(camera.bookmark);
