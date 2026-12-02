@@ -41,6 +41,7 @@ export type LabHubActionKey =
   | 'onOpenSwiftToolkit'
   | 'onOpenHalotoolsToolkit'
   | 'onOpenGalpyToolkit'
+  | 'onOpenPyigmToolkit'
   | 'onOpenPianistpyToolkit'
   | 'onOpenLinetoolsToolkit'
   | 'onOpenScalingExplorer'
@@ -313,6 +314,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['yt', 'trident', 'salsa', 'turk', 'hummels', 'boyd', 'light ray', 'tng', 'fire', 'eagle', 'simba', 'enzo', 'ramses', 'swift'],
+  },
+  {
+    id: 'pyigm',
+    actionKey: 'onOpenPyigmToolkit',
+    title: 'pyigm IGM & CGM Statistics Studio',
+    description: 'H I CDDF f(N_HI, X), pLLS/LLS/DLA incidence l(z), Worseck+14 mean free path, and CGM covering fraction.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['pyigm', 'igm', 'cgm', 'cddf', 'lls', 'plls', 'dla', 'mean free path', 'worseck', 'inoue', 'prochaska', 'cos-halos', 'covering fraction'],
   },
   {
     id: 'swift',

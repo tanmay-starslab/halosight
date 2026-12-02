@@ -1027,6 +1027,7 @@ function bootstrap(): void {
   let openSwiftToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
   let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openPyigmToolkit = (): void => {};
   let openPianistpyToolkit = (_opts?: { preset?: string }): void => {};
   let openLinetoolsToolkit = (_opts?: { popout?: boolean }): void => {};
   let openVoigtLab = (): void => {};
@@ -1580,6 +1581,15 @@ function bootstrap(): void {
       new m.GalpyToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('galpy-gala'),
+      }),
+    lazyModalBase,
+  );
+  const pyigmToolkitModal = createLazyModal(
+    'pyigmToolkit',
+    () => import('./components/PyigmToolkitModal'),
+    (m) =>
+      new m.PyigmToolkitModal({
+        onPopOut: () => popOutToolkit('pyigm'),
       }),
     lazyModalBase,
   );
@@ -3177,6 +3187,10 @@ function bootstrap(): void {
       case 'galpy-toolkit':
         openGalpyToolkit();
         return true;
+      case 'pyigm':
+      case 'pyigm-toolkit':
+        openPyigmToolkit();
+        return true;
       case 'pianistpy':
       case 'pianistpy-toolkit':
       case 'pianistpy-studio':
@@ -4329,6 +4343,10 @@ function bootstrap(): void {
     void galpyToolkitModal.open(opts);
   };
 
+  openPyigmToolkit = () => {
+    void pyigmToolkitModal.open();
+  };
+
   openPianistpyToolkit = (opts?: { preset?: string }) => {
     void pianistpyToolkitModal.open(opts);
   };
@@ -5406,6 +5424,7 @@ function bootstrap(): void {
       onOpenEnzoGrackleToolkit: () => openEnzoGrackleToolkit(),
       onOpenGalfitToolkit: () => openGalfitToolkit(),
       onOpenGalpyToolkit: () => openGalpyToolkit(),
+      onOpenPyigmToolkit: () => openPyigmToolkit(),
       onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
       onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
       onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
@@ -5517,6 +5536,7 @@ function bootstrap(): void {
     onOpenSwiftToolkit: () => openSwiftToolkit(),
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
+    onOpenPyigmToolkit: () => openPyigmToolkit(),
     onOpenPianistpyToolkit: () => openPianistpyToolkit(),
     onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
     onOpenScalingExplorer: () => openScalingExplorer(),

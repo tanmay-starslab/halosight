@@ -36,6 +36,7 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'gizmo-fire',
   'mesa',
   'swift',
+  'pyigm',
   'pianistpy',
   'linetools',
 ] as const;
@@ -55,6 +56,8 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   swiftsimio: 'swift',
   'swift-simio': 'swift',
   'swift-toolkit': 'swift',
+  'pyigm-toolkit': 'pyigm',
+  pyigm_toolkit: 'pyigm',
   despotic: 'radex',
   'radex-despotic': 'radex',
   'radex-toolkit': 'radex',
