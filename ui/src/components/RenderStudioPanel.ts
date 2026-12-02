@@ -636,8 +636,10 @@ function ensureRenderStudioStyles(): void {
   style.textContent = `
 .cgs-rs-root {
   position: absolute;
-  top: 12px;
+  top: 48px;
   right: 12px;
+  bottom: 122px;
+  max-width: calc(100% - 76px);
   z-index: 18;
   display: flex;
   flex-direction: column;
@@ -651,6 +653,7 @@ function ensureRenderStudioStyles(): void {
 }
 .cgs-rs-toggle {
   pointer-events: auto;
+  flex-shrink: 0;
   appearance: none;
   display: inline-flex;
   align-items: center;
@@ -681,8 +684,10 @@ function ensureRenderStudioStyles(): void {
 }
 .cgs-rs-panel {
   pointer-events: auto;
-  width: 332px;
-  max-height: calc(100vh - 148px);
+  width: min(332px, 100%);
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: calc(100% - 40px);
   display: flex;
   flex-direction: column;
   border-radius: 14px;
@@ -700,6 +705,7 @@ function ensureRenderStudioStyles(): void {
   display: none !important;
 }
 .cgs-rs-head {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -747,6 +753,7 @@ function ensureRenderStudioStyles(): void {
   color: #18181b;
 }
 .cgs-rs-tabs {
+  flex-shrink: 0;
   position: relative;
   display: grid;
   grid-template-columns: repeat(6, 1fr);
@@ -801,6 +808,8 @@ function ensureRenderStudioStyles(): void {
   color: #5c3a04;
 }
 .cgs-rs-viewport {
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
   max-height: 460px;

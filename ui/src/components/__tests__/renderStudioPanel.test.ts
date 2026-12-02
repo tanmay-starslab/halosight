@@ -559,4 +559,110 @@ describe('RenderStudioPanel 6-tab 3D Render Studio', () => {
       dom.cleanup();
     }
   });
+
+  it('positions Render Studio trigger pill and open drawer with zero overlap against 3D stage HUD controls across desktop viewports', () => {
+    const rsSrc = readFileSync(resolve(process.cwd(), 'src/components/RenderStudioPanel.ts'), 'utf8');
+    const unifiedSrc = readFileSync(resolve(process.cwd(), '../portals/unified3d/index.html'), 'utf8');
+
+    const rootRule = rsSrc.match(/\.cgs-rs-root\s*\{([^}]*)\}/)?.[1] ?? '';
+    const toggleRule = rsSrc.match(/\.cgs-rs-toggle\s*\{([^}]*)\}/)?.[1] ?? '';
+    const panelRule = rsSrc.match(/\.cgs-rs-panel\s*\{([^}]*)\}/)?.[1] ?? '';
+    const viewportRule = rsSrc.match(/\.cgs-rs-viewport\s*\{([^}]*)\}/)?.[1] ?? '';
+
+    const parsePx = (rule: string, prop: string): number => {
+      const m = rule.match(new RegExp(`${prop}:\\s*(\\d+(?:\\.\\d+)?)px`));
+      assert.ok(m, `Expected ${prop} in px inside CSS rule`);
+      return Number(m[1]);
+    };
+
+    const rsTop = parsePx(rootRule, 'top');
+    const rsRight = parsePx(rootRule, 'right');
+    const rsBottom = parsePx(rootRule, 'bottom');
+    const toggleHeight = parsePx(toggleRule, 'height');
+    const gapPx = parsePx(rootRule, 'gap');
+
+    // Top-right portal toolbar (.v3d-fsb, .v3d-svb, .v3d-orb) sits at top: 10px, height: 28px (bottom: 38px)
+    assert.ok(rsTop >= 46, `Render Studio top (${rsTop}px) must clear top-right stage controls (bottom 38px)`);
+    assert.equal(rsRight, 12, 'Render Studio should stay cleanly docked 12px from right edge');
+    // Bottom-right colorbar (.v3d-leg) sits at bottom: 14px, height ~96px (top at bottom: 110px)
+    assert.ok(rsBottom >= 120, `Render Studio bottom inset (${rsBottom}px) must clear bottom-right colorbar legend`);
+    assert.ok(rootRule.includes('pointer-events: none;'), 'Root wrapper must not intercept 3D canvas drag events');
+    assert.ok(rootRule.includes('max-width: calc(100% - 76px);'), 'Root wrapper must clear left vertical tool rail');
+    assert.ok(panelRule.includes('width: min(332px, 100%);'), 'Open panel width must clamp cleanly on narrow split panes');
+    assert.ok(panelRule.includes('max-height: calc(100% - 40px);'), 'Open panel height must stay bounded inside viewport container');
+    assert.ok(!panelRule.includes('100vh'), 'Open panel must not use unbounded 100vh that can overlap bottom-right colorbar');
+    assert.ok(viewportRule.includes('min-height: 0;'), 'Panel scroll viewport must shrink cleanly inside flex drawer');
+
+    // Portal secondary top-right overlays (.v3d-pv, .v3d-save-pop) must clear the Render Studio pill (top + height = 80px)
+    const pvMatches = [...unifiedSrc.matchAll(/#v3d-stage\s+\.v3d-pv\s*\{([^}]*)\}/g)];
+    const pvRule = pvMatches.map((m) => m[1]).find((body) => /\btop\s*:/.test(body)) ?? '';
+    const savePopRule = unifiedSrc.match(/#v3d-stage\s+\.v3d-save-pop\s*\{([^}]*)\}/)?.[1] ?? '';
+    const pvTop = parsePx(pvRule, 'top');
+    const savePopTop = parsePx(savePopRule, 'top');
+    assert.ok(pvTop >= rsTop + toggleHeight + 6, `Portal .v3d-pv top (${pvTop}px) must clear Render Studio toggle pill`);
+    assert.ok(savePopTop >= rsTop + toggleHeight + 6, `Portal .v3d-save-pop top (${savePopTop}px) must clear Render Studio toggle pill`);
+
+    // Geometric zero-overlap verification across 1280x720, 1440x900, and 1920x1080
+    // (sidebar expanded 272px & collapsed 44px, split 50% & full-3D 100%)
+    interface Rect { left: number; top: number; right: number; bottom: number; }
+    const overlaps = (a: Rect, b: Rect): boolean =>
+      a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+
+    const viewports = [
+      { w: 1280, h: 720 },
+      { w: 1440, h: 900 },
+      { w: 1920, h: 1080 },
+    ];
+    for (const vp of viewports) {
+      for (const sidebarW of [272, 44]) {
+        for (const splitFrac of [0.5, 1.0]) {
+          const stageW = Math.floor((vp.w - sidebarW) * splitFrac);
+          const stageH = vp.h - 52 - 28; // header + status bar
+
+          const toggleW = 132;
+          const toggleRect: Rect = {
+            left: stageW - rsRight - toggleW,
+            top: rsTop,
+            right: stageW - rsRight,
+            bottom: rsTop + toggleHeight,
+          };
+
+          const panelMaxW = Math.min(332, stageW - 76);
+          const panelMaxH = Math.max(0, stageH - rsTop - rsBottom - (toggleHeight + gapPx));
+          const panelRect: Rect = {
+            left: stageW - rsRight - panelMaxW,
+            top: rsTop + toggleHeight + gapPx,
+            right: stageW - rsRight,
+            bottom: rsTop + toggleHeight + gapPx + panelMaxH,
+          };
+
+          const topRightControls: Rect[] = [
+            { left: stageW - 38, top: 10, right: stageW - 10, bottom: 38 }, // .v3d-fsb
+            { left: stageW - 72, top: 10, right: stageW - 44, bottom: 38 }, // .v3d-svb
+            { left: stageW - 148, top: 10, right: stageW - 78, bottom: 38 }, // .v3d-orb
+          ];
+          const topLeftScale: Rect = { left: 12, top: 12, right: 112, bottom: 38 };
+          const leftCamPill: Rect = { left: 12, top: 374, right: 56, bottom: 494 };
+          const bottomRightColorbar: Rect = { left: stageW - 14 - 296, top: stageH - 14 - 96, right: stageW - 14, bottom: stageH - 14 };
+          const pvRect: Rect = { left: stageW - 12 - 96, top: pvTop, right: stageW - 12, bottom: pvTop + 28 };
+          const savePopRect: Rect = { left: stageW - 12 - 284, top: savePopTop, right: stageW - 12, bottom: savePopTop + 180 };
+
+          for (const ctrl of [...topRightControls, topLeftScale, leftCamPill, bottomRightColorbar, pvRect, savePopRect]) {
+            assert.equal(
+              overlaps(toggleRect, ctrl),
+              false,
+              `Toggle pill must not overlap HUD rect at ${vp.w}x${vp.h} (sidebar=${sidebarW}, split=${splitFrac})`,
+            );
+          }
+          for (const ctrl of [...topRightControls, topLeftScale, leftCamPill, bottomRightColorbar]) {
+            assert.equal(
+              overlaps(panelRect, ctrl),
+              false,
+              `Open drawer must not overlap HUD rect at ${vp.w}x${vp.h} (sidebar=${sidebarW}, split=${splitFrac})`,
+            );
+          }
+        }
+      }
+    }
+  });
 });
