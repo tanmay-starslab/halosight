@@ -244,7 +244,7 @@ export interface TransientsModalOptions {
   onClose?: () => void;
 }
 
-const PRESET_DEFAULTS: Record<
+export const PRESET_DEFAULTS: Record<
   TransientKindId,
   {
     z: number;
@@ -580,7 +580,7 @@ export class TransientsModal {
                 <span>${formatMathHtml('Redshift $z$')}</span>
                 <span class="mono" data-val="z">0.050</span>
               </div>
-              <input type="range" data-slider="z" min="0.005" max="1.20" step="0.005" value="0.05" aria-label="Transient redshift z" />
+              <input type="range" data-slider="z" min="0.001" max="1.20" step="0.0002" value="0.05" aria-label="Transient redshift z" />
             </div>
 
             <div class="trn-slider-row">
@@ -588,7 +588,7 @@ export class TransientsModal {
                 <span>${formatMathHtml('Ejecta Mass $M_{\\rm ej}$ [$M_\\odot$]')}</span>
                 <span class="mono" data-val="mej">1.40</span>
               </div>
-              <input type="range" data-slider="mej" min="0.50" max="20.0" step="0.10" value="1.40" aria-label="Supernova ejecta mass" />
+              <input type="range" data-slider="mej" min="0.005" max="20.0" step="0.005" value="1.40" aria-label="Supernova ejecta mass" />
             </div>
 
             <div class="trn-slider-row">
@@ -596,7 +596,7 @@ export class TransientsModal {
                 <span>${formatMathHtml('Nickel Mass $M_{\\rm Ni}$ [$M_\\odot$]')}</span>
                 <span class="mono" data-val="mni">0.60</span>
               </div>
-              <input type="range" data-slider="mni" min="0.01" max="1.20" step="0.01" value="0.60" aria-label="Nickel-56 mass" />
+              <input type="range" data-slider="mni" min="0.00" max="1.20" step="0.005" value="0.60" aria-label="Nickel-56 mass" />
             </div>
 
             <div class="trn-slider-row">
@@ -604,7 +604,7 @@ export class TransientsModal {
                 <span>${formatMathHtml('Kinetic Energy $E_{51}$ [$10^{51}$ erg]')}</span>
                 <span class="mono" data-val="e51">1.00</span>
               </div>
-              <input type="range" data-slider="e51" min="0.20" max="5.00" step="0.05" value="1.00" aria-label="Explosion energy E51" />
+              <input type="range" data-slider="e51" min="0.001" max="5.00" step="0.001" value="1.00" aria-label="Explosion energy E51" />
             </div>
 
             <div class="trn-section-head">Kilonova (AT2017gfo) Ejecta</div>
@@ -982,9 +982,9 @@ export class TransientsModal {
       if (el) el.value = String(val);
     };
     setSlider('z', this.redshift);
-    setSlider('mej', Math.max(0.5, this.mEj));
-    setSlider('mni', Math.max(0.01, this.mNi));
-    setSlider('e51', Math.max(0.2, this.eKin51));
+    setSlider('mej', this.mEj);
+    setSlider('mni', this.mNi);
+    setSlider('e51', this.eKin51);
     this.syncSliderLabels();
   }
 
@@ -993,10 +993,10 @@ export class TransientsModal {
       const el = this.el.querySelector(`[data-val="${key}"]`);
       if (el) el.textContent = text;
     };
-    setVal('z', this.redshift.toFixed(3));
-    setVal('mej', this.mEj.toFixed(2));
-    setVal('mni', this.mNi.toFixed(2));
-    setVal('e51', this.eKin51.toFixed(2));
+    setVal('z', this.redshift < 0.02 ? this.redshift.toFixed(4) : this.redshift.toFixed(3));
+    setVal('mej', this.mEj < 0.1 ? this.mEj.toFixed(3) : this.mEj.toFixed(2));
+    setVal('mni', this.mNi > 0 && this.mNi < 0.1 ? this.mNi.toFixed(3) : this.mNi.toFixed(2));
+    setVal('e51', this.eKin51 < 0.05 ? this.eKin51.toFixed(3) : this.eKin51.toFixed(2));
     setVal('mblue', this.mBlue.toFixed(3));
     setVal('mred', this.mRed.toFixed(3));
     setVal('kred', this.kappaRed.toFixed(1));
