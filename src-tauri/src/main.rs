@@ -306,12 +306,19 @@ fn start_embedded_server(
                 }
 
                 let router = build_router(state);
+                let (stop_tx, mut stop_rx_server) = tokio::sync::watch::channel(false);
+                let mut stop_rx_deadline = stop_tx.subscribe();
+                tokio::spawn(async move {
+                    let _ = shutdown_rx.await;
+                    let _ = stop_tx.send(true);
+                });
+
                 let server = axum::serve(
                     listener,
                     router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
                 )
                 .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
+                    let _ = stop_rx_server.wait_for(|&stopped| stopped).await;
                 });
 
                 // Signal readiness only after AppState, snapshot/KD-tree, and router are initialized.
@@ -321,11 +328,25 @@ fn start_embedded_server(
                     token: launch_token,
                 }));
 
-                if let Err(err) = server.await {
-                    eprintln!("HaloSight embedded server exited with error: {err}");
+                // Bound graceful shutdown so hung streaming/long-running requests cannot block
+                // Tauri's RunEvent::Exit thread indefinitely during handle.join().
+                tokio::select! {
+                    res = server => {
+                        if let Err(err) = res {
+                            eprintln!("HaloSight embedded server exited with error: {err}");
+                        }
+                    }
+                    _ = async {
+                        let _ = stop_rx_deadline.wait_for(|&stopped| stopped).await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    } => {
+                        eprintln!(
+                            "HaloSight embedded server graceful shutdown timed out after 5s; forcing exit"
+                        );
+                    }
                 }
             });
-            rt.shutdown_timeout(Duration::from_secs(5));
+            rt.shutdown_timeout(Duration::from_secs(1));
         })
         .map_err(|err| format!("failed to spawn embedded server thread: {err}"))?;
 

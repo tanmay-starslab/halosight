@@ -1939,6 +1939,29 @@ async fn auth_token_middleware(
                         .insert(axum::http::header::CACHE_CONTROL, val);
                 }
             }
+            // When a browser/iframe authenticates via `?token=` (e.g., Tauri embedded portal
+            // iframes), mint an HttpOnly SameSite=Lax `cgs_token` cookie so same-origin portal
+            // subresources (CSS/JS/API fetches) inherit authentication seamlessly.
+            if let Some(qtok) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let matches_expected = state
+                    .auth_token
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|expected| {
+                        live_rpc::constant_time_eq(qtok.as_bytes(), expected.as_bytes())
+                    });
+                let safe_cookie_val = !qtok
+                    .bytes()
+                    .any(|b| b <= 0x20 || b == b';' || b == b',' || b >= 0x7f);
+                if matches_expected && safe_cookie_val {
+                    if let Ok(cookie_val) = HeaderValue::from_str(&format!(
+                        "cgs_token={qtok}; Path=/; HttpOnly; SameSite=Lax"
+                    )) {
+                        resp.headers_mut()
+                            .append(axum::http::header::SET_COOKIE, cookie_val);
+                    }
+                }
+            }
         }
         return resp;
     }
