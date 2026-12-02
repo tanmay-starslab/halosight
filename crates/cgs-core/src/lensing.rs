@@ -166,6 +166,9 @@ impl FftPlan1D {
     }
 }
 
+const MAX_FFT_PLAN_CACHE_ENTRIES: usize = 64;
+const MAX_LENSING_KERNEL_CACHE_ENTRIES: usize = 8;
+
 fn get_or_build_fft_plan(n: usize) -> Arc<FftPlan1D> {
     static PLAN_CACHE: OnceLock<Mutex<HashMap<usize, Arc<FftPlan1D>>>> = OnceLock::new();
     let cache = PLAN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -176,6 +179,9 @@ fn get_or_build_fft_plan(n: usize) -> Arc<FftPlan1D> {
     }
     let built = Arc::new(FftPlan1D::new(n));
     if let Ok(mut guard) = cache.lock() {
+        if !guard.contains_key(&n) && guard.len() >= MAX_FFT_PLAN_CACHE_ENTRIES {
+            guard.clear();
+        }
         guard.insert(n, Arc::clone(&built));
     }
     built
@@ -240,12 +246,51 @@ struct LensingKernels2D {
     k_g_hat: Vec<C64>,
 }
 
+struct BoundedKernelCache {
+    map: HashMap<usize, Arc<LensingKernels2D>>,
+    order: std::collections::VecDeque<usize>,
+}
+
+impl BoundedKernelCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn get(&self, grid_n: usize) -> Option<Arc<LensingKernels2D>> {
+        self.map.get(&grid_n).cloned()
+    }
+
+    fn insert(&mut self, grid_n: usize, kernels: Arc<LensingKernels2D>) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.map.entry(grid_n) {
+            e.insert(kernels);
+            return;
+        }
+        while self.map.len() >= MAX_LENSING_KERNEL_CACHE_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                self.map.clear();
+                break;
+            }
+        }
+        self.order.push_back(grid_n);
+        self.map.insert(grid_n, kernels);
+    }
+}
+
+fn lensing_kernel_cache() -> &'static Mutex<BoundedKernelCache> {
+    static KERNEL_CACHE: OnceLock<Mutex<BoundedKernelCache>> = OnceLock::new();
+    KERNEL_CACHE.get_or_init(|| Mutex::new(BoundedKernelCache::new()))
+}
+
 fn get_or_build_kernels(grid_n: usize) -> Arc<LensingKernels2D> {
-    static KERNEL_CACHE: OnceLock<Mutex<HashMap<usize, Arc<LensingKernels2D>>>> = OnceLock::new();
-    let cache = KERNEL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = lensing_kernel_cache();
     if let Ok(guard) = cache.lock() {
-        if let Some(k) = guard.get(&grid_n) {
-            return Arc::clone(k);
+        if let Some(k) = guard.get(grid_n) {
+            return k;
         }
     }
 
@@ -2530,5 +2575,23 @@ mod tests {
         assert_eq!(crate::dm_halos::PLANCK18_H0, h0);
         assert_eq!(crate::frb_tomography::PLANCK18_H0_KMS_MPC, h0);
         assert_eq!(crate::gw_smbh::PLANCK18_H0, h0);
+    }
+
+    #[test]
+    fn lensing_kernel_cache_is_bounded_and_evicts_oldest() {
+        let mut cache = BoundedKernelCache::new();
+        for i in 0..(MAX_LENSING_KERNEL_CACHE_ENTRIES + 5) {
+            let dummy = Arc::new(LensingKernels2D {
+                k_a_hat: Vec::new(),
+                k_g_hat: Vec::new(),
+            });
+            cache.insert(i + 1, dummy);
+            assert!(cache.map.len() <= MAX_LENSING_KERNEL_CACHE_ENTRIES);
+        }
+        assert_eq!(cache.map.len(), MAX_LENSING_KERNEL_CACHE_ENTRIES);
+        // Oldest keys (1..=5) were evicted; newest keys remain.
+        assert!(cache.get(1).is_none());
+        assert!(cache.get(5).is_none());
+        assert!(cache.get(MAX_LENSING_KERNEL_CACHE_ENTRIES + 5).is_some());
     }
 }

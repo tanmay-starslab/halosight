@@ -27,6 +27,7 @@ use flate2::{write::GzEncoder, Compression};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use sysinfo::System;
@@ -998,9 +999,14 @@ fn derived_query_for_level(
     }
 }
 
-/// Spawn a deduplicated background prewarm task for the remaining levels (`L1..L4` or `S1,S2,S0,S3,S4`)
-/// so `L0` streams to the WebGL2 renderer immediately while finer zoom levels + star cubes warm up
-/// in memory and in persistent `derived_cache` disk LRU without duplicating work.
+/// Maximum number of concurrent background level-prewarm tasks allowed across the server.
+/// Keeps speculative prewarming from flooding the Tokio blocking pool or exhausting RAM.
+pub const MAX_CONCURRENT_LOCAL_VIZ_PREWARMS: usize = 2;
+
+/// Spawn a deduplicated, concurrency-bounded background prewarm task for the remaining levels
+/// (`L1..L4` or `S1,S2,S0,S3,S4`) so `L0` streams to the WebGL2 renderer immediately while finer
+/// zoom levels + star cubes warm up in memory and in persistent `derived_cache` disk LRU without
+/// duplicating work or saturating the Tokio blocking pool.
 fn maybe_spawn_prewarm_levels(
     state: &AppState,
     loaded: Arc<crate::LoadedSnapshot>,
@@ -1027,6 +1033,12 @@ fn maybe_spawn_prewarm_levels(
             .all(|&li| cache.contains_fresh(&(ver, cache_field_key.clone(), n, li)))
     });
     if !all_warm {
+        // Prewarming is purely speculative: if all concurrency permits are already busy,
+        // skip spawning another detached task rather than queuing unbounded work.
+        let Ok(prewarm_permit) = Arc::clone(&state.local_viz_prewarm_sem).try_acquire_owned()
+        else {
+            return;
+        };
         let prewarm_key: LocalVizPrewarmKey = (ver, cache_field_key.clone(), n);
         let should_spawn = state
             .local_viz_prewarming
@@ -1034,16 +1046,21 @@ fn maybe_spawn_prewarm_levels(
             .ok()
             .is_some_and(|mut inflight| inflight.insert(prewarm_key.clone()));
         if should_spawn {
+            let prewarm_gen = state.local_viz_prewarm_gen.load(Ordering::Acquire);
             let state_bg = state.clone();
             let loaded_bg = Arc::clone(&loaded);
             let canonical_bg = canonical_key.clone();
             tokio::spawn(async move {
+                let _permit = prewarm_permit;
                 let _guard = PrewarmGuard {
                     state: state_bg.clone(),
                     key: prewarm_key,
                 };
                 let is_local_snapshot = (ver & (1u64 << 63)) == 0;
                 for &li in levels_order {
+                    if state_bg.local_viz_prewarm_gen.load(Ordering::Acquire) != prewarm_gen {
+                        break;
+                    }
                     if is_local_snapshot && state_bg.current_snapshot_version() != ver {
                         break;
                     }
@@ -1108,7 +1125,11 @@ fn maybe_spawn_prewarm_levels(
                     .await;
 
                     if let Ok(Ok(entry)) = computed {
-                        if !is_local_snapshot || state_bg.current_snapshot_version() == ver {
+                        let gen_valid =
+                            state_bg.local_viz_prewarm_gen.load(Ordering::Acquire) == prewarm_gen;
+                        if gen_valid
+                            && (!is_local_snapshot || state_bg.current_snapshot_version() == ver)
+                        {
                             let byte_size = entry.gz.len();
                             let entry_arc = Arc::new(entry);
                             if let Ok(mut cache) = state_bg.local_viz_cache.write() {
@@ -1784,6 +1805,62 @@ mod tests {
         assert_eq!(active_ver, v_new);
         assert_eq!(active_after.version, v_new);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn prewarm_respects_concurrency_cap_and_generation_invalidation() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-prewarm-cap-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let state = AppState::new("ui/dist", &tmp);
+
+        let snap = GasSnapshot::generate_for_object("cgm-cap", Some("CGM"), None, Some(200.0), 64);
+        let idx = cgs_core::SpatialIndex::build(&snap);
+        let loaded = Arc::new(crate::LoadedSnapshot {
+            snapshot: snap,
+            index: idx,
+            source: "cap-test".to_string(),
+            version: 1,
+        });
+
+        // Exhaust all prewarm permits -> speculative prewarm must be skipped cleanly.
+        let mut held_permits = Vec::new();
+        for _ in 0..MAX_CONCURRENT_LOCAL_VIZ_PREWARMS {
+            held_permits.push(
+                Arc::clone(&state.local_viz_prewarm_sem)
+                    .try_acquire_owned()
+                    .expect("permit should be available"),
+            );
+        }
+
+        let catalog_ver = (1u64 << 63) | 42;
+        maybe_spawn_prewarm_levels(
+            &state,
+            Arc::clone(&loaded),
+            catalog_ver,
+            VolumeField::NH,
+            "nH".to_string(),
+            16,
+            StretchMode::Manifest,
+        );
+        assert!(
+            state.local_viz_prewarming.lock().unwrap().is_empty(),
+            "prewarm must not queue or spawn when concurrency semaphore is saturated"
+        );
+
+        // Clearing caches bumps `local_viz_prewarm_gen` so even catalog/object prewarms are invalidated.
+        let gen_before = state.local_viz_prewarm_gen.load(Ordering::Acquire);
+        let _ = state.load_snapshot_blocking(loaded.snapshot.clone(), "invalidate".to_string());
+        let gen_after = state.local_viz_prewarm_gen.load(Ordering::Acquire);
+        assert!(
+            gen_after > gen_before,
+            "snapshot change must bump local_viz_prewarm_gen to invalidate catalog prewarms"
+        );
+
+        drop(held_permits);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

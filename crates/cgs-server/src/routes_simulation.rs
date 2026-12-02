@@ -541,12 +541,18 @@ pub(crate) fn prewarm_bridge_inspect_daemon() {
     let _ = std::thread::Builder::new()
         .name("cgs-inspect-prewarm".to_string())
         .spawn(move || {
-            let Ok(mut guard) = inspect_daemon_slot().lock() else {
+            let needs_spawn = inspect_daemon_slot()
+                .lock()
+                .map(|g| g.is_none())
+                .unwrap_or(false);
+            if !needs_spawn {
                 return;
-            };
-            if guard.is_none() {
-                if let Ok(daemon) = InspectDaemon::spawn(&bridge) {
-                    *guard = Some(daemon);
+            }
+            if let Ok(daemon) = InspectDaemon::spawn(&bridge) {
+                if let Ok(mut guard) = inspect_daemon_slot().lock() {
+                    if guard.is_none() {
+                        *guard = Some(daemon);
+                    }
                 }
             }
         });
@@ -585,30 +591,42 @@ fn run_inspect_via_slot<F>(
 where
     F: FnOnce() -> Result<serde_json::Value, String>,
 {
+    // Check out any idle daemon under a brief lock so `slot` is NEVER held across
+    // `InspectDaemon::spawn` or multi-second IPC (`inspect_with_limits`).
+    let mut daemon_opt = slot.lock().ok().and_then(|mut guard| guard.take());
+    if daemon_opt.is_none() {
+        daemon_opt = InspectDaemon::spawn(bridge).ok();
+    }
+
     let mut result: Option<serde_json::Value> = None;
-    if let Ok(mut guard) = slot.lock() {
-        if guard.is_none() {
-            if let Ok(daemon) = InspectDaemon::spawn(bridge) {
-                *guard = Some(daemon);
+    if let Some(mut daemon) = daemon_opt {
+        match daemon.inspect_with_limits(path, primary_only, timeout, INSPECT_MAX_STDOUT_BYTES) {
+            Ok(val) => {
+                if let Ok(mut guard) = slot.lock() {
+                    if guard.is_none() {
+                        *guard = Some(daemon);
+                    }
+                }
+                result = Some(val);
             }
-        }
-        if let Some(daemon) = guard.as_mut() {
-            match daemon.inspect_with_limits(path, primary_only, timeout, INSPECT_MAX_STDOUT_BYTES) {
-                Ok(val) => result = Some(val),
-                Err(InspectDaemonError::Application(msg)) => {
-                    // Daemon stayed healthy and returned a valid JSON application error;
-                    // keep it alive and do NOT trigger a redundant oneshot subprocess.
-                    return Err(msg);
+            Err(InspectDaemonError::Application(msg)) => {
+                // Daemon stayed healthy and returned a valid JSON application error;
+                // return it to the slot and do NOT trigger a redundant oneshot subprocess.
+                if let Ok(mut guard) = slot.lock() {
+                    if guard.is_none() {
+                        *guard = Some(daemon);
+                    }
                 }
-                Err(InspectDaemonError::Timeout(msg)) => {
-                    // Daemon was killed by watchdog on timeout; clear slot and fail fast
-                    // instead of doubling the timeout with a redundant oneshot retry.
-                    *guard = None;
-                    return Err(msg);
-                }
-                Err(InspectDaemonError::Transport(_)) => {
-                    *guard = None;
-                }
+                return Err(msg);
+            }
+            Err(InspectDaemonError::Timeout(msg)) => {
+                // Daemon was killed by watchdog on timeout; drop it and fail fast
+                // instead of doubling the timeout with a redundant oneshot retry.
+                drop(daemon);
+                return Err(msg);
+            }
+            Err(InspectDaemonError::Transport(_)) => {
+                drop(daemon);
             }
         }
     }
@@ -1937,6 +1955,63 @@ if '--inspect-daemon' in sys.argv:
         assert!(transport_oneshot_called);
         assert_eq!(fallback_val["fallback"], "ok");
         assert!(slot.lock().unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_inspect_via_slot_does_not_hold_slot_lock_during_ipc() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-inspect-slot-nonblock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let mock_bridge = tmp_dir.join("mock_slow_bridge.py");
+        std::fs::write(
+            &mock_bridge,
+            r#"import json, sys, time
+if "--inspect-daemon" in sys.argv:
+    for line in sys.stdin:
+        req = json.loads(line)
+        time.sleep(0.25)
+        print(json.dumps({"ok": True, "manifest": {"path": req["path"]}}), flush=True)
+"#,
+        )
+        .unwrap();
+
+        let slot: Arc<Mutex<Option<InspectDaemon>>> = Arc::new(Mutex::new(None));
+        let slot_bg = Arc::clone(&slot);
+        let bridge_bg = mock_bridge.clone();
+        let worker = std::thread::spawn(move || {
+            run_inspect_via_slot(
+                &slot_bg,
+                &bridge_bg,
+                std::path::Path::new("snap.hdf5"),
+                true,
+                Duration::from_secs(3),
+                || Err("unexpected oneshot".to_string()),
+            )
+        });
+
+        // Give the worker a moment to enter `inspect_with_limits` (250ms sleep), then verify
+        // `slot.try_lock()` succeeds immediately (lock is NOT held during subprocess IPC).
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            slot.try_lock().is_ok(),
+            "inspect daemon slot mutex must NOT be held across subprocess IPC"
+        );
+
+        let res = worker.join().unwrap().expect("slow inspect should succeed");
+        assert_eq!(res["path"], "snap.hdf5");
+        assert!(
+            slot.lock().unwrap().is_some(),
+            "healthy daemon should be returned to slot after IPC"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
