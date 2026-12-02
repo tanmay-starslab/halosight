@@ -7,6 +7,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export type MlAlgorithmId = 'k_means' | 'gmm' | 'dbscan';
 export type MlEmbeddingView = 'pca' | 'manifold' | 'nh_t';
 export type MlScalingMode = 'z_score' | 'robust_iqr';
@@ -183,9 +184,6 @@ export interface MlPhaseSpaceModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
 // Okabe-Ito inspired high-contrast colorblind-safe cluster palette
 const CLUSTER_PALETTE_DARK: readonly string[] = [

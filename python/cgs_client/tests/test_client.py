@@ -431,10 +431,18 @@ def test_new_typed_sdk_wrappers_and_slug_validation() -> None:
             c.cancel_ai_task(bad_task)
 
 
-def test_toolkit_status_routes_all_33_toolkits_including_bridge_and_engines() -> None:
+def test_toolkit_status_routes_all_41_toolkits_including_bridge_and_engines() -> None:
     from cgs_client import CANONICAL_TOOLKIT_SLUGS, TOOLKIT_STATUS_SUBPATH
 
-    assert len(CANONICAL_TOOLKIT_SLUGS) == 33
+    assert len(CANONICAL_TOOLKIT_SLUGS) == 41
+    assert "galapy" in CANONICAL_TOOLKIT_SLUGS
+    assert "rbcodes" in CANONICAL_TOOLKIT_SLUGS
+    assert "galax" in CANONICAL_TOOLKIT_SLUGS
+    assert "halox" in CANONICAL_TOOLKIT_SLUGS
+    assert "msaexp" in CANONICAL_TOOLKIT_SLUGS
+    assert "pyigm" in CANONICAL_TOOLKIT_SLUGS
+    assert "pianistpy" in CANONICAL_TOOLKIT_SLUGS
+    assert "thor" in CANONICAL_TOOLKIT_SLUGS
     assert "linetools" in CANONICAL_TOOLKIT_SLUGS
     assert "smart" in CANONICAL_TOOLKIT_SLUGS
     assert "voigtfit" in CANONICAL_TOOLKIT_SLUGS
@@ -463,9 +471,55 @@ def test_toolkit_status_routes_all_33_toolkits_including_bridge_and_engines() ->
     assert "/api/toolkits/skirt/engines" in seen_paths
     assert "/api/toolkits/eazy-sextractor/engines" in seen_paths
     assert "/api/toolkits/cloudy/status" in seen_paths
+    assert "/api/toolkits/galapy/status" in seen_paths
+    assert "/api/toolkits/rbcodes/status" in seen_paths
+    assert "/api/toolkits/galax/status" in seen_paths
+    assert "/api/toolkits/halox/status" in seen_paths
+    assert "/api/toolkits/msaexp/status" in seen_paths
+    assert "/api/toolkits/pyigm/status" in seen_paths
+    assert "/api/toolkits/pianistpy/status" in seen_paths
     assert "/api/toolkits/linetools/status" in seen_paths
     assert "/api/toolkits/smart/status" in seen_paths
-    assert len(seen_paths) == 33
+    assert "/api/toolkits/thor/status" in seen_paths
+    assert "/api/toolkits/voigtfit/status" in seen_paths
+    assert len(seen_paths) == 41
+
+    # Convenience methods rbcodes_status() and rbcodes_run()
+    rb_calls: list[tuple[str, str, Any]] = []
+
+    def fake_rb_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        rb_calls.append((method, path, body))
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_rb_request):
+        c.rbcodes_status()
+        c.rbcodes_run(preset_id="hires_mgii_outflow", continuum_basis="chebyshev")
+
+    assert rb_calls == [
+        ("GET", "/api/toolkits/rbcodes/status", None),
+        (
+            "POST",
+            "/api/toolkits/rbcodes/run",
+            {"preset_id": "hires_mgii_outflow", "continuum_basis": "chebyshev"},
+        ),
+    ]
+
+    run_calls: list[tuple[str, str, Any]] = []
+
+    def fake_run(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        run_calls.append((method, path, body))
+        return {"z_spec": 7.2}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_run):
+        c.msaexp_status()
+        c.run_msaexp(grating="prism_clear", true_redshift=7.2)
+
+    assert run_calls[0] == ("GET", "/api/toolkits/msaexp/status", None)
+    assert run_calls[1] == (
+        "POST",
+        "/api/toolkits/msaexp/run",
+        {"grating": "prism_clear", "true_redshift": 7.2},
+    )
 
 
 def test_smart_convenience_methods() -> None:
@@ -484,6 +538,118 @@ def test_smart_convenience_methods() -> None:
         ("GET", "/api/toolkits/smart/status", None),
         ("POST", "/api/toolkits/smart/run", {"preset_id": "ceers_obscured_agn", "redshift": 2.4}),
     ]
+
+
+def test_galapy_convenience_methods() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.galapy_status()
+        c.run_galapy(preset_id="highz_dsfg", redshift=2.5, sfh_kind="in_situ")
+
+    assert calls == [
+        ("GET", "/api/toolkits/galapy/status", None),
+        (
+            "POST",
+            "/api/toolkits/galapy/run",
+            {"preset_id": "highz_dsfg", "redshift": 2.5, "sfh_kind": "in_situ"},
+        ),
+    ]
+
+
+def test_galax_client_methods_route_correctly() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"engine": "cgs-core::galax-symplectic-dual"}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.galax_status()
+        c.galax_run(preset_id="gd1_chen25", integrator="yoshida4")
+
+    assert calls == [
+        ("GET", "/api/toolkits/galax/status", None),
+        ("POST", "/api/toolkits/galax/run", {"preset_id": "gd1_chen25", "integrator": "yoshida4"}),
+    ]
+
+
+def test_thor_convenience_methods() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.thor_status()
+        c.run_thor(preset_id="lya_outflow_shell", v_exp_kms=200.0)
+
+    assert calls == [
+        ("GET", "/api/toolkits/thor/status", None),
+        ("POST", "/api/toolkits/thor/run", {"preset_id": "lya_outflow_shell", "v_exp_kms": 200.0}),
+    ]
+
+
+def test_pyigm_client_methods_route_correctly() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.pyigm_status()
+        c.run_pyigm(cddf_model="inoue2014", redshift=3.0)
+
+    assert calls[0] == ("GET", "/api/toolkits/pyigm/status", None)
+    assert calls[1] == ("POST", "/api/toolkits/pyigm/run", {"cddf_model": "inoue2014", "redshift": 3.0})
+
+
+def test_halox_client_status_and_run_helpers() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"engine": "halox-rust-autodiff"}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.halox_status()
+        c.halox_run({"preset_id": "planck18_z0"}, sigma8=0.8111, mdef="200m")
+
+    assert calls == [
+        ("GET", "/api/toolkits/halox/status", None),
+        ("POST", "/api/toolkits/halox/run", {"preset_id": "planck18_z0", "sigma8": 0.8111, "mdef": "200m"}),
+    ]
+
+
+def test_pianistpy_client_methods() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.pianistpy_status()
+        c.pianistpy_run(profile="dehnen", dehnen_gamma=1.5, anisotropy="cuddeford", beta_0=0.25)
+
+    assert calls[0] == ("GET", "/api/toolkits/pianistpy/status", None)
+    assert calls[1] == (
+        "POST",
+        "/api/toolkits/pianistpy/run",
+        {"profile": "dehnen", "dehnen_gamma": 1.5, "anisotropy": "cuddeford", "beta_0": 0.25},
+    )
 
 
 def test_linetools_convenience_methods() -> None:

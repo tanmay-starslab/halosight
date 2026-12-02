@@ -16,6 +16,7 @@ import {
   renderControlGlassIcon,
   type RenderGlassIconName,
 } from '../icons/renderGlassIcons';
+import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 
 export type RenderStudioTabId = 'volume' | 'stars' | 'camera' | 'postfx' | 'slice' | 'presets';
 
@@ -635,77 +636,72 @@ function ensureRenderStudioStyles(): void {
   style.textContent = `
 .cgs-rs-root {
   position: absolute;
-  top: 12px;
+  top: 48px;
   right: 12px;
+  bottom: 168px;
+  width: min(332px, calc(100% - 76px));
+  max-width: calc(100% - 76px);
   z-index: 18;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
   gap: 8px;
   pointer-events: none;
-  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+  font-family: var(--font-sans);
 }
 .cgs-rs-root[hidden] {
   display: none !important;
 }
 .cgs-rs-toggle {
   pointer-events: auto;
+  flex-shrink: 0;
+  max-width: 100%;
   appearance: none;
   display: inline-flex;
   align-items: center;
   gap: 7px;
   height: 32px;
   padding: 0 12px;
-  border-radius: 999px;
-  background: rgba(14, 15, 20, 0.88);
-  backdrop-filter: blur(18px) saturate(160%);
-  -webkit-backdrop-filter: blur(18px) saturate(160%);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  color: #f4f4f5;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.01em;
   cursor: pointer;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 8px 22px rgba(0, 0, 0, 0.44);
+  box-shadow: var(--shadow-float), var(--glass-specular);
   transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 100ms ease;
 }
 .cgs-rs-toggle:hover {
-  background: rgba(24, 26, 34, 0.94);
-  border-color: rgba(217, 164, 65, 0.55);
+  background: var(--bg-surface-2);
+  border-color: var(--accent-border);
 }
 .cgs-rs-toggle[aria-expanded="true"] {
-  background: rgba(34, 28, 16, 0.92);
-  border-color: rgba(217, 164, 65, 0.62);
-  color: #f4d385;
-}
-[data-theme="light"] .cgs-rs-toggle {
-  background: rgba(252, 252, 249, 0.94);
-  border-color: rgba(24, 24, 27, 0.18);
-  color: #18181b;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 8px 20px rgba(24, 24, 27, 0.14);
-}
-[data-theme="light"] .cgs-rs-toggle:hover {
-  background: #ffffff;
-  border-color: rgba(138, 92, 12, 0.52);
-}
-[data-theme="light"] .cgs-rs-toggle[aria-expanded="true"] {
-  background: #f8f1e1;
-  border-color: #8a5c0c;
-  color: #6b4608;
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
 }
 .cgs-rs-panel {
   pointer-events: auto;
-  width: 332px;
-  max-height: calc(100vh - 148px);
+  width: min(332px, 100%);
+  box-sizing: border-box;
+  container-type: inline-size;
+  container-name: cgs-rs-panel;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: calc(100% - 40px);
   display: flex;
   flex-direction: column;
   border-radius: 14px;
-  background: rgba(13, 14, 19, 0.92);
-  backdrop-filter: blur(22px) saturate(165%);
-  -webkit-backdrop-filter: blur(22px) saturate(165%);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 18px 46px rgba(0, 0, 0, 0.56);
-  color: #f4f4f5;
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-float), var(--glass-specular);
+  color: var(--text-primary);
   overflow: hidden;
   transform-origin: top right;
   transition: opacity 160ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -713,21 +709,13 @@ function ensureRenderStudioStyles(): void {
 .cgs-rs-panel[hidden] {
   display: none !important;
 }
-[data-theme="light"] .cgs-rs-panel {
-  background: rgba(252, 252, 249, 0.96);
-  border-color: rgba(24, 24, 27, 0.16);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.98), 0 16px 38px rgba(24, 24, 27, 0.16);
-  color: #18181b;
-}
 .cgs-rs-head {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 9px 12px 7px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.10);
-}
-[data-theme="light"] .cgs-rs-head {
-  border-bottom-color: rgba(24, 24, 27, 0.10);
+  border-bottom: 1px solid var(--border-hairline);
 }
 .cgs-rs-title {
   display: inline-flex;
@@ -736,10 +724,7 @@ function ensureRenderStudioStyles(): void {
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.015em;
-  color: #f4f4f5;
-}
-[data-theme="light"] .cgs-rs-title {
-  color: #18181b;
+  color: var(--text-primary);
 }
 .cgs-rs-head-actions {
   display: inline-flex;
@@ -773,6 +758,7 @@ function ensureRenderStudioStyles(): void {
   color: #18181b;
 }
 .cgs-rs-tabs {
+  flex-shrink: 0;
   position: relative;
   display: grid;
   grid-template-columns: repeat(6, 1fr);
@@ -827,6 +813,8 @@ function ensureRenderStudioStyles(): void {
   color: #5c3a04;
 }
 .cgs-rs-viewport {
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
   max-height: 460px;
@@ -897,22 +885,16 @@ function ensureRenderStudioStyles(): void {
 .cgs-rs-range {
   width: 100%;
   margin: 0;
-  accent-color: #d9a441;
+  accent-color: var(--gold);
   cursor: pointer;
   height: 18px;
 }
-[data-theme="light"] .cgs-rs-range {
-  accent-color: #8a5c0c;
-}
 .cgs-rs-val {
-  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   text-align: right;
-  color: #d4d4dc;
-}
-[data-theme="light"] .cgs-rs-val {
-  color: #3f3f46;
+  color: var(--text-secondary);
 }
 .cgs-rs-toggle-row {
   display: flex;
@@ -1262,6 +1244,63 @@ function ensureRenderStudioStyles(): void {
 [data-theme="light"] .cgs-rs-range:focus-visible {
   outline-color: #8a5c0c;
 }
+@container cgs-rs-panel (max-width: 260px) {
+  .cgs-rs-head {
+    gap: 6px;
+    padding: 8px 9px 6px;
+  }
+  .cgs-rs-title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cgs-rs-tabs {
+    grid-template-columns: repeat(3, 1fr);
+  }
+  .cgs-rs-pane {
+    padding: 8px 8px 10px;
+    gap: 7px;
+  }
+  .cgs-rs-section {
+    padding: 6px 7px;
+    gap: 6px;
+  }
+  .cgs-rs-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 3px;
+    column-gap: 6px;
+  }
+  .cgs-rs-row .cgs-rs-label {
+    grid-column: 1;
+    min-width: 0;
+  }
+  .cgs-rs-row .cgs-rs-val {
+    grid-column: 2;
+    grid-row: 1;
+    min-width: 0;
+  }
+  .cgs-rs-row .cgs-rs-range {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    min-width: 0;
+  }
+  .cgs-rs-seg {
+    grid-auto-flow: row;
+    grid-template-columns: repeat(auto-fit, minmax(56px, 1fr));
+  }
+  .cgs-rs-cmap-grid,
+  .cgs-rs-chip-grid {
+    grid-template-columns: 1fr;
+  }
+  .cgs-rs-preset-card {
+    flex-wrap: wrap;
+    padding: 6px 8px;
+  }
+  .cgs-rs-star-form {
+    flex-wrap: wrap;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   .cgs-rs-toggle,
   .cgs-rs-panel,
@@ -1466,8 +1505,7 @@ export class RenderStudioPanel {
     toggle.setAttribute('data-tooltip', 'Open 3D Render Studio controls');
     toggle.setAttribute('aria-expanded', 'false');
     toggle.setAttribute('aria-controls', 'cgs-render-studio-panel');
-    toggle.innerHTML =
-      '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/><circle cx="5.5" cy="4" r="1.4" fill="currentColor"/><circle cx="10.5" cy="8" r="1.4" fill="currentColor"/><circle cx="6.5" cy="12" r="1.4" fill="currentColor"/></svg><span>Render Studio</span>';
+    toggle.innerHTML = `${renderShellGlassIcon('rail-render3d', 16)}<span>Render Studio</span>`;
     toggle.addEventListener('click', (ev) => {
       ev.stopPropagation();
       this.toggleOpen();
@@ -1495,8 +1533,7 @@ export class RenderStudioPanel {
     quickStar.setAttribute('data-rs-quick-star', '');
     quickStar.setAttribute('aria-label', 'Star current 3D look');
     quickStar.setAttribute('data-tooltip', 'Save current 3D look to starred presets');
-    quickStar.innerHTML =
-      '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 9.7 5.7 13.6 6.2 10.8 8.9 11.5 12.8 8 10.9 4.5 12.8 5.2 8.9 2.4 6.2 6.3 5.7 8 2.2Z"/></svg>';
+    quickStar.innerHTML = renderShellGlassIcon('star-pin', 15);
     quickStar.addEventListener('click', () => {
       this.starCurrentPreset();
       this.setActiveTab('presets');
@@ -1540,7 +1577,7 @@ export class RenderStudioPanel {
       btn.setAttribute('aria-selected', 'false');
       btn.setAttribute('data-rs-tab', def.id);
       btn.setAttribute('data-tooltip', def.tip);
-      btn.innerHTML = `${renderControlGlassIcon(def.iconName, 16)}<span>${def.label}</span>`;
+      btn.innerHTML = `${renderControlGlassIcon(def.iconName, 20)}<span>${def.label}</span>`;
       btn.addEventListener('click', () => this.setActiveTab(def.id));
       btn.addEventListener('keydown', (ev) => {
         const curIdx = TAB_DEFS.findIndex((t) => t.id === def.id);
@@ -2039,7 +2076,7 @@ export class RenderStudioPanel {
     const resetCamBtn = document.createElement('button');
     resetCamBtn.type = 'button';
     resetCamBtn.className = 'cgs-rs-btn-sm';
-    resetCamBtn.innerHTML = `${renderControlGlassIcon('cam-reset', 13)}<span>Reset Camera</span>`;
+    resetCamBtn.innerHTML = `${renderControlGlassIcon('cam-reset', 20)}<span>Reset Camera</span>`;
     resetCamBtn.setAttribute('data-rs-cam-reset', '');
     resetCamBtn.setAttribute('data-tooltip', 'Restore default calibrated camera view');
     resetCamBtn.addEventListener('click', () => {
@@ -2056,7 +2093,7 @@ export class RenderStudioPanel {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'cgs-rs-chip-btn';
-      btn.innerHTML = `${renderControlGlassIcon(bm.icon, 14)}<span>${bm.label}</span>`;
+      btn.innerHTML = `${renderControlGlassIcon(bm.icon, 20)}<span>${bm.label}</span>`;
       btn.setAttribute('data-rs-cam-bookmark', bm.id);
       btn.setAttribute('data-tooltip', bm.tip);
       btn.setAttribute('aria-pressed', 'false');
@@ -2431,8 +2468,7 @@ export class RenderStudioPanel {
     saveBtn.className = 'cgs-rs-chip-btn';
     saveBtn.setAttribute('data-rs-star-save', '');
     saveBtn.setAttribute('data-tooltip', 'Star and save current 3D render and camera state');
-    saveBtn.innerHTML =
-      '<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M8 2.2 9.7 5.7 13.6 6.2 10.8 8.9 11.5 12.8 8 10.9 4.5 12.8 5.2 8.9 2.4 6.2 6.3 5.7 8 2.2Z"/></svg><span>Star</span>';
+    saveBtn.innerHTML = `${renderShellGlassIcon('star-filled', 14)}<span>Star</span>`;
     saveBtn.addEventListener('click', () => this.starCurrentPreset());
     form.append(input, saveBtn);
 
@@ -2465,8 +2501,7 @@ export class RenderStudioPanel {
       restoreBtn.className = 'cgs-rs-chip-btn cgs-rs-star-restore';
       restoreBtn.setAttribute('data-rs-star-restore', rec.id);
       restoreBtn.setAttribute('data-tooltip', `Restore starred look ${rec.name}`);
-      restoreBtn.innerHTML =
-        '<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M8 2.2 9.7 5.7 13.6 6.2 10.8 8.9 11.5 12.8 8 10.9 4.5 12.8 5.2 8.9 2.4 6.2 6.3 5.7 8 2.2Z"/></svg>';
+      restoreBtn.innerHTML = renderShellGlassIcon('star-filled', 14);
       const nameSpan = document.createElement('span');
       nameSpan.textContent = rec.name;
       restoreBtn.appendChild(nameSpan);

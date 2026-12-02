@@ -81,7 +81,7 @@ export interface ToolkitDeckContext {
   fitsPath?: string;
 }
 
-export const PLANNED_TOOLKIT_CAPACITY = 38;
+export const PLANNED_TOOLKIT_CAPACITY = 48;
 
 export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   {
@@ -695,6 +695,43 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     ],
   },
   {
+    id: 'galax',
+    name: 'galax',
+    domain: 'dynamics',
+    domainLabel: 'Differentiable Galactic Dynamics',
+    summary:
+      'Composite Milky Way potentials, symplectic Leapfrog/Yoshida4 orbits, Chen+25/Fardal+15 tidal streams, and forward-mode autodiff gradients.',
+    citation: 'Starkman et al. (2024), GalacticDynamics/galax; Chen et al. (2025), ApJS, 276, 32',
+    bibtex: `@software{Starkman2024galax,
+  author    = {Starkman, Nathaniel and Nibauer, Jacob and Price-Whelan, Adrian M. and Brooks, Lucy},
+  title     = {galax: Galactic Dynamics in JAX},
+  year      = {2024},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.10887574}
+}`,
+    nativeEngineLabel: 'Instant Rust Symplectic Dual-Number Engine',
+    externalCodeName: 'galax + JAX',
+    installCmd: 'pip install galax jax diffrax unxt',
+    canonicalDeckFilename: 'run_galax.py',
+    supportsPopout: true,
+    deepLinkLabId: 'galax',
+    keywords: [
+      'galax',
+      'jax',
+      'autodiff',
+      'jacfwd',
+      'yoshida4',
+      'leapfrog',
+      'symplectic',
+      'chen25',
+      'fardal15',
+      'tidal stream',
+      'milky way',
+      'nfw',
+      'gradient',
+    ],
+  },
+  {
     id: 'colossus',
     name: 'COLOSSUS',
     domain: 'cosmology',
@@ -743,6 +780,30 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     supportsPopout: true,
     deepLinkLabId: 'halotools',
     keywords: ['halotools', 'halomod', 'hod', 'zheng07', 'clustering', 'power spectrum', 'wp', 'bias', 'satellite'],
+  },
+  {
+    id: 'halox',
+    name: 'halox (JAX HMF)',
+    domain: 'cosmology',
+    domainLabel: 'Differentiable Halo Model',
+    summary: 'Differentiable Tinker+08/10 HMF dn/dlnM, linear bias b(M, z), Eisenstein-Hu P(k), Diemer-Joyce / Dutton-Maccio c(M, z), and autodiff cosmological sensitivities.',
+    citation: 'Tinker et al. (2008), ApJ, 688, 709; Tinker et al. (2010), ApJ, 724, 878; Keruzore (halox)',
+    bibtex: `@article{Tinker2008HMF,
+  author  = {Tinker, Jeremy and Kravtsov, Andrey V. and Klypin, Anatoly and Abazajian, Kevork and Warren, Michael and Yepes, Gustavo and Gottlober, Stefan and Holz, Daniel E.},
+  title   = {Toward a Halo Mass Function for Precision Cosmology: The Limits of Universality},
+  journal = {ApJ},
+  year    = {2008},
+  volume  = {688},
+  pages   = {709--728},
+  doi     = {10.1086/591439}
+}`,
+    nativeEngineLabel: 'Instant Rust Forward-Mode Autodiff',
+    externalCodeName: 'halox + JAX',
+    installCmd: 'pip install jax jaxlib halox',
+    canonicalDeckFilename: 'run_halox.py',
+    supportsPopout: true,
+    deepLinkLabId: 'halox',
+    keywords: ['halox', 'jax', 'autodiff', 'hmf', 'tinker08', 'tinker10', 'bias', 'concentration', 'diemer19', 'dutton14', 'sigma8', 'omega_m', 'sensitivity'],
   },
   {
     id: 'rebound',
@@ -922,6 +983,142 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     ],
   },
   {
+    id: 'rbcodes',
+    name: 'rbcodes',
+    domain: 'absorption-lines',
+    domainLabel: 'CGM Absorption Spectroscopy',
+    summary:
+      'Interactive Legendre/Chebyshev continuum fitting with sigma-clipping, velocity-window equivalent width W_r, AODM log10 N, centroid velocity, and v_90 kinematics.',
+    citation: 'Bordoloi et al. (2022), rongmon/rbcodes; Savage & Sembach (1991), ApJ, 379, 245',
+    bibtex: `@misc{Bordoloi2022rbcodes,
+  author       = {Bordoloi, Rongmon and Clark, Andrew and Tejos, Nicolas},
+  title        = {rbcodes: Python tools for absorption line spectroscopy of the CGM and IGM},
+  howpublished = {GitHub Repository, \\url{https://github.com/rongmon/rbcodes}},
+  year         = {2022}
+}`,
+    nativeEngineLabel: 'Instant Rust rbcodes Engine',
+    externalCodeName: 'rongmon/rbcodes',
+    installCmd: 'pip install git+https://github.com/rongmon/rbcodes.git',
+    canonicalDeckFilename: 'run_rbcodes.py',
+    supportsPopout: true,
+    deepLinkLabId: 'rbcodes',
+    keywords: [
+      'rbcodes',
+      'rb_spec',
+      'bordoloi',
+      'continuum',
+      'legendre',
+      'chebyshev',
+      'aodm',
+      'equivalent width',
+      'v90',
+      'cos',
+      'hires',
+      'uves',
+      'muse',
+      'jwst',
+      'cgm',
+    ],
+  },
+  {
+    id: 'msaexp',
+    name: 'msaexp (JWST NIRSpec MSA)',
+    domain: 'synthetic-spectra',
+    domainLabel: 'JWST NIRSpec MSA Spectroscopy',
+    summary:
+      'JWST NIRSpec MSA PRISM/G140M/G235M/G395M optimal 1D extraction, wavelength-dependent LSF R(lambda), spline+line redshift fitting (z = 0 to 15), and Balmer decrement E(B-V).',
+    citation: 'Brammer (2022), Zenodo (gbrammer/msaexp); Jakobsen et al. (2022), A&A, 661, A80',
+    bibtex: `@software{Brammer2022msaexp,
+  author    = {Brammer, Gabriel},
+  title     = {msaexp: NIRSpec analysis tools},
+  year      = {2022},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.7299500},
+  url       = {https://github.com/gbrammer/msaexp}
+}`,
+    nativeEngineLabel: 'Instant Rust JWST NIRSpec MSA Core',
+    externalCodeName: 'msaexp (gbrammer/msaexp)',
+    installCmd: 'pip install msaexp astropy',
+    canonicalDeckFilename: 'run_msaexp.py',
+    supportsPopout: true,
+    deepLinkLabId: 'msaexp',
+    keywords: [
+      'msaexp',
+      'jwst',
+      'nirspec',
+      'msa',
+      'prism',
+      'g140m',
+      'g235m',
+      'g395m',
+      'redshift',
+      'z_spec',
+      'balmer',
+      'brammer',
+      'oiii',
+      'lya',
+      'pa-alpha',
+    ],
+  },
+  {
+    id: 'pyigm',
+    name: 'pyigm',
+    domain: 'absorption-lines',
+    domainLabel: 'IGM & CGM Statistics',
+    summary: 'H I column density distribution f(N_HI, X), cosmic incidence l(z) for pLLS/LLS/DLA, Worseck+14 mean free path, and radial CGM covering fraction.',
+    citation: 'Prochaska et al. (2017), pyigm/pyigm; Prochaska et al. (2014), MNRAS, 438, 476; Inoue et al. (2014), MNRAS, 442, 1805',
+    bibtex: `@misc{Prochaska2017pyigm,
+  author  = {Prochaska, J. Xavier and Tejos, Nicolas and Werk, Jessica K. and Burchett, Joseph N. and Fumagalli, Michele},
+  title   = {pyigm/pyigm: Software for the Analysis of the Intergalactic and Circumgalactic Medium},
+  year    = {2017},
+  doi     = {10.5281/zenodo.1045480}
+}`,
+    nativeEngineLabel: 'Instant Rust IGM/CGM CDDF & Covering Engine',
+    externalCodeName: 'pyigm (IGM / CGM)',
+    installCmd: 'pip install pyigm linetools astropy',
+    canonicalDeckFilename: 'run_pyigm.py',
+    supportsPopout: true,
+    deepLinkLabId: 'pyigm',
+    keywords: ['pyigm', 'igm', 'cgm', 'cddf', 'lls', 'plls', 'dla', 'mean free path', 'worseck', 'inoue', 'prochaska', 'cos-halos', 'covering fraction'],
+  },
+  {
+    id: 'pianistpy',
+    name: 'PIANISTpy',
+    domain: 'dynamics',
+    domainLabel: 'Anisotropic Halo ICs',
+    summary:
+      'Spherical velocity-anisotropic phase-space-truncated equilibrium halos (Osipkov-Merritt & Cuddeford) with Eddington DF f(E,L), LOS dispersion, and seeded N-body ICs.',
+    citation: 'Chiang (2024), PIANISTpy; Binney & Tremaine (2008); Cuddeford (1991), MNRAS, 253, 414',
+    bibtex: `@misc{ChiangPIANISTpy,
+  author       = {Chiang, Barry T.},
+  title        = {{PIANISTpy}: Particle Initial conditions with ANISoTropy},
+  howpublished = {GitHub repository, \\url{https://github.com/barrytchiang/PIANISTpy}},
+  year         = {2024}
+}`,
+    nativeEngineLabel: 'Instant Rust Anisotropic DF & IC Solver',
+    externalCodeName: 'PIANISTpy + JAX',
+    installCmd: 'pip install jax jaxlib scipy git+https://github.com/barrytchiang/PIANISTpy.git',
+    canonicalDeckFilename: 'run_pianistpy.py',
+    supportsPopout: true,
+    deepLinkLabId: 'pianistpy',
+    keywords: [
+      'pianistpy',
+      'anisotropy',
+      'osipkov-merritt',
+      'cuddeford',
+      'eddington',
+      'distribution function',
+      'n-body',
+      'initial conditions',
+      'virial',
+      'jeans',
+      'nfw',
+      'hernquist',
+      'dehnen',
+      'plummer',
+    ],
+  },
+  {
     id: 'linetools',
     name: 'linetools',
     domain: 'absorption-lines',
@@ -993,6 +1190,85 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
       'cirrus',
       'silicate',
       'cygnus',
+    ],
+  },
+  {
+    id: 'galapy',
+    name: 'GalaPy',
+    domain: 'sed-sps',
+    domainLabel: 'Panchromatic UV-to-Radio SED Modeling',
+    summary:
+      'In-situ, delayed-exponential, and log-normal SFHs with two-component Charlot & Fall (2000) birth-cloud + diffuse ISM dust attenuation, energy-balanced MBB + PAH FIR/sub-mm re-emission, and free-free + synchrotron radio continuum.',
+    citation: 'Ronconi et al. (2024), A&A, 688, A118; Charlot & Fall (2000), ApJ, 539, 718; Pantoni et al. (2019), ApJ, 880, 129',
+    bibtex: `@article{Ronconi2024galapy,
+  author  = {{Ronconi}, Tommaso and {Lapi}, Andrea and {Torsello}, Marco and {Bressan}, Alessandro and {Pantoni}, Lara and {Boco}, Lorenzo},
+  title   = {{GalaPy: A highly optimised C++/Python spectral modelling tool for galaxies}},
+  journal = {Astronomy \\& Astrophysics},
+  year    = {2024},
+  volume  = {688},
+  pages   = {A118},
+  doi     = {10.1051/0004-6361/202348241}
+}`,
+    nativeEngineLabel: 'Instant Rust Panchromatic SED & Dust Core',
+    externalCodeName: 'TommasoRonconi/galapy + Astropy',
+    installCmd: 'pip install galapy-fit astropy',
+    canonicalDeckFilename: 'run_galapy.py',
+    supportsPopout: true,
+    deepLinkLabId: 'galapy',
+    keywords: [
+      'galapy',
+      'panchromatic',
+      'sed',
+      'charlot fall',
+      'birth cloud',
+      'diffuse ism',
+      'energy balance',
+      'modified blackbody',
+      'pah',
+      'synchrotron',
+      'free-free',
+      'radio',
+      'dsfg',
+      'sub-mm',
+    ],
+  },
+  {
+    id: 'thor',
+    name: 'THOR',
+    domain: 'radiative-transfer',
+    domainLabel: 'Voronoi Resonant-Line MCRT',
+    summary:
+      'Byrohl & Nelson GPU/MPI Voronoi Monte Carlo radiative transfer for Ly-α, Mg II 2796/2803, and C IV 1548/1551 CGM halos with core-skipping, f_esc, emergent double-peaked spectra, and SB(r).',
+    citation: 'Byrohl & Nelson (2023), MNRAS, 520, 1724; Byrohl et al. (2021), MNRAS, 506, 5129',
+    bibtex: `@ARTICLE{Byrohl2023THOR,
+  author  = {{Byrohl}, Chris and {Nelson}, Dylan},
+  title   = "{The origin and structure of Lyman-alpha haloes in TNG50: THOR Voronoi Monte Carlo radiative transfer}",
+  journal = {\\mnras},
+  year    = 2023,
+  volume  = {520},
+  pages   = {1724-1748},
+  doi     = {10.1093/mnras/stad118}
+}`,
+    nativeEngineLabel: 'Instant Rust Voronoi MCRT Core',
+    externalCodeName: 'THOR (Byrohl & Nelson) GPU/MPI MCRT',
+    installCmd: 'git clone https://github.com/cbyrohl/thor && pip install numpy h5py',
+    canonicalDeckFilename: 'run_thor_mcrt.py',
+    supportsPopout: true,
+    deepLinkLabId: 'thor',
+    keywords: [
+      'thor',
+      'byrohl',
+      'nelson',
+      'voronoi',
+      'mcrt',
+      'lya',
+      'lyman',
+      'mgii',
+      'civ',
+      'resonant',
+      'radiative transfer',
+      'f_esc',
+      'surface brightness',
     ],
   },
 ] as const;
@@ -1372,6 +1648,24 @@ export function generateCanonicalDeckPreview(
         `# Integrate orbit & Staeckel actions via galpy.actionAngle.actionAngleStaeckel`,
       ].join('\n');
 
+    case 'galapy':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `from galapy.Galaxy import GXY`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `gxy = GXY(age=4.5e8, redshift=${z.toFixed(4)}, sfh={"model": "insitu"}, synchrotron=True)`,
+        `wl_obs, fnu_mjy = gxy.wl(obs=True), gxy.get_SED()`,
+      ].join('\n');
+    case 'galax':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import jax, jax.numpy as jnp, unxt as u`,
+        `import galax.potential as gp, galax.dynamics as gd`,
+        `# Target: ${target} | Scale: ${scale}`,
+        `pot = gp.MilkyWayPotential()`,
+        `# Evaluate symplectic orbit & forward-mode jax.jacfwd sensitivities d(orbit)/d(M_vir, R_s)`,
+      ].join('\n');
+
     case 'linetools':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
@@ -1389,9 +1683,20 @@ export function generateCanonicalDeckPreview(
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `# ch-var/SMART Radiative-Transfer Bayesian MCMC SED Fit`,
         `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
-        `import smart`,
-        `# Fit JWST NIRCam/MIRI + HST + ALMA bands with Starburst + AGN Torus + Cirrus templates`,
-        `cfg = {"redshift": ${z.toFixed(4)}, "n_walkers": 16, "n_steps": 320, "seed": 42}`,
+        `from cgs_client import CgsClient`,
+        `client = CgsClient("http://127.0.0.1:8790")`,
+        `res = client.run_smart(preset_id="ceers_obscured_agn", redshift=${z.toFixed(4)}, n_walkers=16, n_steps=320, seed=42)`,
+        `print("logM* =", res["posterior"]["log10_m_star"]["median"], "f_AGN =", res["posterior"]["f_agn"]["median"])`,
+      ].join('\n');
+
+    case 'thor':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `from cgs_client import CgsClient`,
+        `client = CgsClient("http://127.0.0.1:8790")`,
+        `res = client.run_thor(preset_id="lya_outflow_shell", redshift=${z.toFixed(4)}, v_exp_kms=200.0, n_photons=2500)`,
+        `print("f_esc =", res["diagnostics"]["f_esc"], "SB scale (kpc) =", res["diagnostics"]["sb_scale_length_kpc"])`,
       ].join('\n');
 
     case 'pynbody-tangos':
@@ -1449,6 +1754,20 @@ export function generateCanonicalDeckPreview(
         `galaxy = pipes.galaxy(${JSON.stringify(targetStem)}, load_data, filt_list=filt_list)`,
         `fit = pipes.fit(galaxy, fit_instructions, run=${JSON.stringify(`${targetStem}_bagpipes`)})`,
         `fit.fit(verbose=False)`,
+      ].join('\n');
+
+    case 'pyigm':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import numpy as np`,
+        `from pyigm.fN.fnmodel import FNModel`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `fN_model = FNModel.default_model(use_mcmc=False)`,
+        `log_NHI = np.linspace(12.0, 22.0, 80)`,
+        `log_fN = fN_model.evaluate(log_NHI, ${z.toFixed(4)})`,
+        `l_lls = fN_model.calculate_lox(${z.toFixed(4)}, 17.2, 20.3)`,
+        `l_dla = fN_model.calculate_lox(${z.toFixed(4)}, 20.3, 22.5)`,
+        `lambda_mfp_w14 = 37.0 * ((1.0 + ${z.toFixed(4)}) / 5.0) ** (-5.4)`,
       ].join('\n');
 
     case 'pyneb':
@@ -1612,6 +1931,31 @@ export function generateCanonicalDeckPreview(
         `sampler.run_mcmc(p0, 360, progress=False)`,
         `dsampler = dynesty.DynamicNestedSampler(log_likelihood, prior_transform, ndim=3, nlive=60)`,
         `dsampler.run_nested(dlogz_init=0.10, print_progress=False)`,
+      ].join('\n');
+
+    case 'halox':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge: fkeruzore/halox + JAX)`,
+        `import jax`,
+        `import jax.numpy as jnp`,
+        `from halox import hmf as hx_hmf`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `masses = jnp.logspace(10.0, 15.5, 64)`,
+        `jac_s8 = jax.jacfwd(lambda s8: jnp.log(hx_hmf.dn_dlnm(masses, z=${z.toFixed(4)}, sigma8=s8)))(0.8111)`,
+      ].join('\n');
+
+    case 'msaexp':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import msaexp.spectrum`,
+        `# Target: ${target} | Scale: ${scale} | z_init=${z.toFixed(4)}`,
+        `spec, zgrid, chi2 = msaexp.spectrum.fit_redshift(`,
+        `    ${JSON.stringify(`${targetStem}_prism_clear_spec.fits`)},`,
+        `    z0=[0.1, 15.0],`,
+        `    nspline=6,`,
+        `    scale_disp=1.3,`,
+        `    is_prism=True,`,
+        `)`,
       ].join('\n');
 
     default:

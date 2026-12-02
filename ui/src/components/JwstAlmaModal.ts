@@ -7,6 +7,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
+import { UI_SANS } from '../utils/typography';
 export type NebularSourceId = 'demo_nebular_disk' | 'demo_starburst' | 'active';
 export type DustLawId = 'calzetti2000' | 'cardelli1989';
 export type BptDiagramMode = 'nii' | 'sii' | 'oi' | 'whan';
@@ -188,8 +189,6 @@ export interface JwstAlmaModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 
 const CMAP_INFERNO: readonly RgbStop[] = [
   [5, 4, 18],

@@ -7,6 +7,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { downloadTextFile } from '../lib/exportUtils';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export type IgmEorTabId = 'lya_p1d' | 'thermal_tau' | 'eor_power' | 'eor_tomo';
 export type IgmSourceId = 'synthetic_igm' | 'active';
 export type P1dAxisUnit = 'velocity' | 'comoving';
@@ -266,10 +267,6 @@ export interface IgmEorModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO =
-  "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 
 const CMAP_INFERNO: readonly RgbStop[] = [
   [8, 6, 22],

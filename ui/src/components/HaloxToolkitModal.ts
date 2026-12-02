@@ -1,0 +1,1157 @@
+import { downloadTextFile } from '../lib/exportUtils';
+import { API_BASE } from '../api/client';
+import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
+import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
+
+export type HaloxMassDef = '200m' | '200c' | '500c' | 'vir';
+export type HaloxHmfModel = 'tinker08' | 'tinker10';
+export type HaloxConcModel = 'diemer19' | 'dutton14';
+
+export interface HaloxToolkitRequest {
+  preset_id: string;
+  omega_m: number;
+  omega_b: number;
+  h: number;
+  sigma8: number;
+  n_s: number;
+  redshift: number;
+  log10_m_min: number;
+  log10_m_max: number;
+  mdef: HaloxMassDef;
+  hmf_model: HaloxHmfModel;
+  conc_model: HaloxConcModel;
+  include_bao: boolean;
+  n_mass_bins: number;
+}
+
+export interface HaloxPreset {
+  id: string;
+  name: string;
+  regime: string;
+  params: HaloxToolkitRequest;
+}
+
+export interface HaloxPowerSpectrumPoint {
+  k_h_mpc: number;
+  log10_k: number;
+  pk_z: number;
+  log10_pk_z: number;
+  pk_no_wiggle_z: number;
+  delta2_k: number;
+}
+
+export interface HaloxMassPoint {
+  log10_mass: number;
+  r_lagrangian_mpc_h: number;
+  sigma_m: number;
+  nu: number;
+  dlnsigma_inv_dlnm: number;
+  dn_dlnm_tinker08: number;
+  dn_dlnm_tinker10: number;
+  dn_dlnm_primary: number;
+  log10_dn_dlnm_primary: number;
+  n_gt_m_primary: number;
+  bias_tinker10: number;
+  c_diemer19: number;
+  c_dutton14: number;
+  c_primary: number;
+  dln_hmf_dsigma8: number;
+  dln_hmf_domega_m: number;
+  dln_bias_dsigma8: number;
+  dln_bias_domega_m: number;
+}
+
+export interface HaloxSummary {
+  e_z: number;
+  omega_m_z: number;
+  growth_factor_d: number;
+  growth_rate_f: number;
+  rho_m0_h2_msun_mpc3: number;
+  delta_m_effective: number;
+  s8_parameter: number;
+  m_star_log10: number;
+  n_gt_1e14_h3_mpc3: number;
+  bias_at_1e14: number;
+  c_at_1e14: number;
+  dln_hmf_dsigma8_at_1e14: number;
+  dln_hmf_domega_m_at_1e14: number;
+  sound_horizon_mpc_h: number;
+}
+
+export interface HaloxBridgeStatus {
+  native_engine: string;
+  native_available: boolean;
+  python_available: boolean;
+  python_version: string | null;
+  jax_available: boolean;
+  jax_version: string | null;
+  halox_available: boolean;
+  halox_version: string | null;
+  recommended_mode: string;
+  install_command: string;
+  note: string;
+}
+
+export interface HaloxToolkitResult {
+  engine: string;
+  preset_id: string;
+  request: HaloxToolkitRequest;
+  summary: HaloxSummary;
+  power_spectrum: HaloxPowerSpectrumPoint[];
+  mass_points: HaloxMassPoint[];
+  presets: HaloxPreset[];
+  run_halox_py: string;
+  bibtex: string;
+}
+
+export interface HaloxToolkitModalOptions {
+  onPopOut?: () => void;
+}
+
+export const HALOX_DEFAULT_REQUEST: HaloxToolkitRequest = {
+  preset_id: 'planck18_z0',
+  omega_m: 0.3153,
+  omega_b: 0.0493,
+  h: 0.6736,
+  sigma8: 0.8111,
+  n_s: 0.9649,
+  redshift: 0.0,
+  log10_m_min: 10.0,
+  log10_m_max: 15.5,
+  mdef: '200m',
+  hmf_model: 'tinker08',
+  conc_model: 'diemer19',
+  include_bao: true,
+  n_mass_bins: 64,
+};
+
+export const HALOX_PRESET_MAP: Readonly<Record<string, HaloxToolkitRequest>> = {
+  planck18_z0: { ...HALOX_DEFAULT_REQUEST },
+  cluster_survey_z05: {
+    ...HALOX_DEFAULT_REQUEST,
+    preset_id: 'cluster_survey_z05',
+    redshift: 0.5,
+    log10_m_min: 12.5,
+    log10_m_max: 15.5,
+    mdef: '500c',
+    hmf_model: 'tinker10',
+    conc_model: 'diemer19',
+  },
+  highz_jwst_z6: {
+    ...HALOX_DEFAULT_REQUEST,
+    preset_id: 'highz_jwst_z6',
+    redshift: 6.0,
+    log10_m_min: 8.5,
+    log10_m_max: 13.0,
+    mdef: '200c',
+    hmf_model: 'tinker08',
+    conc_model: 'dutton14',
+  },
+  des_y3_low_s8: {
+    ...HALOX_DEFAULT_REQUEST,
+    preset_id: 'des_y3_low_s8',
+    omega_m: 0.339,
+    omega_b: 0.0486,
+    h: 0.681,
+    sigma8: 0.733,
+    n_s: 0.965,
+    redshift: 0.3,
+    log10_m_min: 11.0,
+    log10_m_max: 15.5,
+    mdef: '200m',
+    hmf_model: 'tinker10',
+    conc_model: 'diemer19',
+  },
+};
+
+export function buildHaloxCsv(result: HaloxToolkitResult): string {
+  const header = [
+    'log10_M_hinv_Msun',
+    'R_L_Mpc_hinv',
+    'sigma_M',
+    'nu',
+    'dn_dlnM_tinker08',
+    'dn_dlnM_tinker10',
+    'dn_dlnM_primary',
+    'n_gt_M',
+    'bias_tinker10',
+    'c_diemer19',
+    'c_dutton14',
+    'dln_hmf_dsigma8',
+    'dln_hmf_domega_m',
+    'dln_bias_dsigma8',
+    'dln_bias_domega_m',
+  ].join(',');
+  const rows = result.mass_points.map((pt) =>
+    [
+      pt.log10_mass.toFixed(4),
+      pt.r_lagrangian_mpc_h.toExponential(5),
+      pt.sigma_m.toExponential(5),
+      pt.nu.toFixed(5),
+      pt.dn_dlnm_tinker08.toExponential(6),
+      pt.dn_dlnm_tinker10.toExponential(6),
+      pt.dn_dlnm_primary.toExponential(6),
+      pt.n_gt_m_primary.toExponential(6),
+      pt.bias_tinker10.toFixed(5),
+      pt.c_diemer19.toFixed(4),
+      pt.c_dutton14.toFixed(4),
+      pt.dln_hmf_dsigma8.toFixed(5),
+      pt.dln_hmf_domega_m.toFixed(5),
+      pt.dln_bias_dsigma8.toFixed(5),
+      pt.dln_bias_domega_m.toFixed(5),
+    ].join(','),
+  );
+  return `${header}\n${rows.join('\n')}\n`;
+}
+
+const MODAL_STYLE_ID = 'halox-toolkit-modal-styles';
+
+function ensureHaloxStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(MODAL_STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = MODAL_STYLE_ID;
+  style.textContent = `
+    .halox-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: var(--z-modal);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      background: rgba(5, 9, 20, 0.76);
+      backdrop-filter: blur(8px);
+    }
+    .halox-overlay.open { display: flex; }
+    .halox-dialog {
+      width: min(1240px, 96vw);
+      max-height: 92vh;
+      display: flex;
+      flex-direction: column;
+      border-radius: 14px;
+      overflow: hidden;
+      background: var(--bg-panel, #0d1324);
+      color: var(--text-primary, #eef3ff);
+      border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.24));
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.48);
+    }
+    [data-theme="light"] .halox-dialog {
+      background: #f8fafc;
+      color: #0f172a;
+      border-color: rgba(15, 23, 42, 0.16);
+      box-shadow: 0 24px 56px rgba(15, 23, 42, 0.18);
+    }
+    .halox-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+    }
+    .halox-title-block h2 {
+      margin: 0;
+      font-size: 1.05rem;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+    }
+    .halox-subtitle {
+      margin: 2px 0 0;
+      font-size: 0.78rem;
+      color: var(--text-secondary, #9fb0cc);
+    }
+    [data-theme="light"] .halox-subtitle { color: #334155; }
+    .halox-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .halox-badge {
+      font-size: 0.74rem;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      background: rgba(14, 165, 233, 0.14);
+      color: #bae6fd;
+      font-weight: 600;
+    }
+    [data-theme="light"] .halox-badge {
+      background: #e0f2fe;
+      color: #075985;
+      border-color: #0284c7;
+    }
+    .halox-btn {
+      appearance: none;
+      border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.3));
+      background: rgba(30, 41, 59, 0.72);
+      color: #f1f5f9;
+      border-radius: 8px;
+      padding: 6px 11px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .halox-btn:hover { background: rgba(51, 65, 85, 0.9); }
+    .halox-btn-primary {
+      background: #0284c7;
+      border-color: #38bdf8;
+      color: #ffffff;
+    }
+    .halox-btn-primary:hover { background: #0369a1; }
+    [data-theme="light"] .halox-btn {
+      background: #ffffff;
+      color: #0f172a;
+      border-color: #cbd5e1;
+    }
+    [data-theme="light"] .halox-btn:hover { background: #e2e8f0; }
+    [data-theme="light"] .halox-btn-primary {
+      background: #0369a1;
+      border-color: #0369a1;
+      color: #ffffff;
+    }
+    .halox-body {
+      display: grid;
+      grid-template-columns: 310px 1fr;
+      gap: 14px;
+      padding: 14px 18px 18px;
+      overflow-y: auto;
+      min-height: 0;
+    }
+    @media (max-width: 920px) {
+      .halox-body { grid-template-columns: 1fr; }
+    }
+    .halox-controls {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 12px;
+      border-radius: 10px;
+      background: rgba(15, 23, 42, 0.55);
+      border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+    }
+    [data-theme="light"] .halox-controls {
+      background: #ffffff;
+      border-color: #cbd5e1;
+    }
+    .halox-grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .halox-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .halox-field label {
+      font-size: 0.74rem;
+      font-weight: 600;
+      color: var(--text-secondary, #cbd5e1);
+    }
+    [data-theme="light"] .halox-field label { color: #334155; }
+    .halox-field input, .halox-field select {
+      width: 100%;
+      box-sizing: border-box;
+      border-radius: 7px;
+      border: 1px solid rgba(148, 163, 184, 0.32);
+      background: rgba(15, 23, 42, 0.85);
+      color: #f8fafc;
+      padding: 6px 8px;
+      font-size: 0.8rem;
+    }
+    [data-theme="light"] .halox-field input,
+    [data-theme="light"] .halox-field select {
+      background: #f8fafc;
+      color: #0f172a;
+      border-color: #94a3b8;
+    }
+    .halox-check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.78rem;
+      font-weight: 600;
+    }
+    .halox-main {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+    }
+    .halox-kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+      gap: 8px;
+    }
+    .halox-kpi {
+      padding: 8px 10px;
+      border-radius: 9px;
+      background: rgba(15, 23, 42, 0.62);
+      border: 1px solid rgba(148, 163, 184, 0.2);
+    }
+    [data-theme="light"] .halox-kpi {
+      background: #ffffff;
+      border-color: #cbd5e1;
+    }
+    .halox-kpi-label {
+      font-size: 0.7rem;
+      color: var(--text-secondary, #9fb0cc);
+      margin-bottom: 2px;
+    }
+    [data-theme="light"] .halox-kpi-label { color: #475569; }
+    .halox-kpi-val {
+      font-size: 0.94rem;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+    .halox-plots {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    @media (max-width: 720px) {
+      .halox-plots { grid-template-columns: 1fr; }
+    }
+    .halox-plot-card {
+      display: flex;
+      flex-direction: column;
+      border-radius: 10px;
+      padding: 10px;
+      background: rgba(10, 16, 32, 0.75);
+      border: 1px solid rgba(148, 163, 184, 0.2);
+    }
+    .halox-plot-card.wide { grid-column: 1 / -1; }
+    [data-theme="light"] .halox-plot-card {
+      background: #ffffff;
+      border-color: #cbd5e1;
+    }
+    .halox-plot-title {
+      font-size: 0.78rem;
+      font-weight: 700;
+      margin: 0 0 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .halox-canvas-wrap {
+      width: 100%;
+      height: 220px;
+      position: relative;
+    }
+    .halox-canvas-wrap canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    .halox-status-bar {
+      font-size: 0.76rem;
+      color: var(--text-secondary, #cbd5e1);
+      padding: 6px 10px;
+      border-radius: 8px;
+      background: rgba(15, 23, 42, 0.5);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+    }
+    [data-theme="light"] .halox-status-bar {
+      background: #f1f5f9;
+      color: #1e293b;
+      border-color: #cbd5e1;
+    }
+    .halox-export-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .halox-overlay, .halox-btn { transition: none !important; animation: none !important; }
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+export class HaloxToolkitModal {
+  public readonly el: HTMLDivElement;
+  private readonly root: HTMLDivElement;
+  private readonly onPopOut?: () => void;
+  private req: HaloxToolkitRequest = { ...HALOX_DEFAULT_REQUEST };
+  private result: HaloxToolkitResult | null = null;
+  private bridgeStatus: HaloxBridgeStatus | null = null;
+  private viewMode: 'hmf' | 'pk' = 'hmf';
+  private isOpen = false;
+  private resizeObservers: ResizeObserver[] = [];
+  private activeRequestToken = 0;
+  private previouslyFocusedElement: HTMLElement | null = null;
+  private readonly handleKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === 'Escape' && this.isOpen) {
+      e.preventDefault();
+      this.close();
+    }
+  };
+
+  constructor(options: HaloxToolkitModalOptions = {}) {
+    this.onPopOut = options.onPopOut;
+    ensureHaloxStyles();
+    this.root = document.createElement('div');
+    this.el = this.root;
+    this.root.className = 'halox-overlay';
+    this.root.setAttribute('role', 'dialog');
+    this.root.setAttribute('aria-modal', 'true');
+    this.root.setAttribute('aria-hidden', 'true');
+    this.root.setAttribute('aria-label', 'halox Differentiable Halo Mass Function Toolkit');
+    this.root.innerHTML = this.renderShell();
+    document.body.appendChild(this.root);
+    document.addEventListener('keydown', this.handleKeyDown);
+    this.bindEvents();
+  }
+
+  private q<T extends HTMLElement>(selector: string): T | null {
+    return this.root.querySelector<T>(selector);
+  }
+
+  private renderShell(): string {
+    return `
+      <div class="halox-dialog">
+        <div class="halox-header">
+          <div class="halox-title-block">
+            <h2>halox Differentiable Halo Mass Function &amp; Bias Studio</h2>
+            <p class="halox-subtitle">Tinker+08/10 HMF, linear bias b(M, z), Eisenstein-Hu P(k), Diemer-Joyce / Dutton-Maccio c(M, z), and analytic autodiff sensitivities</p>
+          </div>
+          <div class="halox-header-actions">
+            <span class="halox-badge" id="halox-bridge-badge" data-tooltip="Dual-Engine native Rust autodiff + optional Python/JAX halox bridge">Native Rust Autodiff</span>
+            <button type="button" class="halox-btn" id="halox-popout-btn" data-tooltip="Open halox in dedicated Studio workspace">Pop Out</button>
+            <button type="button" class="halox-btn" id="halox-close-btn" data-tooltip="Close halox toolkit">Close</button>
+          </div>
+        </div>
+        <div class="halox-body">
+          <div class="halox-controls">
+            <div class="halox-field">
+              <label for="halox-preset">Cosmology Preset</label>
+              <select id="halox-preset">
+                <option value="planck18_z0">Planck 2018 (z = 0, Tinker+08)</option>
+                <option value="cluster_survey_z05">SPT / eROSITA Clusters (z = 0.5, 500c)</option>
+                <option value="highz_jwst_z6">High-z JWST Halos (z = 6.0, 200c)</option>
+                <option value="des_y3_low_s8">DES Y3 Low-S8 (z = 0.3, Tinker+10)</option>
+                <option value="custom" disabled hidden>Custom</option>
+              </select>
+            </div>
+            <div class="halox-grid-2">
+              <div class="halox-field">
+                <label for="halox-omega-m">&Omega;<sub>m,0</sub></label>
+                <input id="halox-omega-m" type="number" min="0.10" max="0.60" step="any" value="0.3153" />
+              </div>
+              <div class="halox-field">
+                <label for="halox-omega-b">&Omega;<sub>b,0</sub></label>
+                <input id="halox-omega-b" type="number" min="0.01" max="0.12" step="any" value="0.0493" />
+              </div>
+              <div class="halox-field">
+                <label for="halox-h">Hubble h</label>
+                <input id="halox-h" type="number" min="0.45" max="0.95" step="any" value="0.6736" />
+              </div>
+              <div class="halox-field">
+                <label for="halox-sigma8">&sigma;<sub>8</sub></label>
+                <input id="halox-sigma8" type="number" min="0.40" max="1.30" step="any" value="0.8111" />
+              </div>
+              <div class="halox-field">
+                <label for="halox-ns">n<sub>s</sub></label>
+                <input id="halox-ns" type="number" min="0.80" max="1.15" step="any" value="0.9649" />
+              </div>
+              <div class="halox-field">
+                <label for="halox-z">Redshift z</label>
+                <input id="halox-z" type="number" min="0.0" max="12.0" step="any" value="0.0" />
+              </div>
+            </div>
+            <div class="halox-grid-2">
+              <div class="halox-field">
+                <label for="halox-mdef">Mass Definition</label>
+                <select id="halox-mdef">
+                  <option value="200m">200m (Mean)</option>
+                  <option value="200c">200c (Critical)</option>
+                  <option value="500c">500c (Cluster)</option>
+                  <option value="vir">Virial (BN98)</option>
+                </select>
+              </div>
+              <div class="halox-field">
+                <label for="halox-hmf-model">HMF Formula</label>
+                <select id="halox-hmf-model">
+                  <option value="tinker08">Tinker+08</option>
+                  <option value="tinker10">Tinker+10</option>
+                </select>
+              </div>
+            </div>
+            <div class="halox-field">
+              <label for="halox-conc-model">Concentration c(M, z)</label>
+              <select id="halox-conc-model">
+                <option value="diemer19">Diemer &amp; Joyce (2019)</option>
+                <option value="dutton14">Dutton &amp; Maccio (2014)</option>
+              </select>
+            </div>
+            <div class="halox-grid-2">
+              <div class="halox-field">
+                <label for="halox-mmin">log<sub>10</sub> M<sub>min</sub></label>
+                <input id="halox-mmin" type="number" min="8.0" max="15.0" step="any" value="10.0" />
+              </div>
+              <div class="halox-field">
+                <label for="halox-mmax">log<sub>10</sub> M<sub>max</sub></label>
+                <input id="halox-mmax" type="number" min="9.0" max="16.5" step="any" value="15.5" />
+              </div>
+            </div>
+            <div class="halox-field">
+              <label for="halox-nbins">Mass Bins (16 to 128)</label>
+              <input id="halox-nbins" type="number" min="16" max="128" step="1" value="64" />
+            </div>
+            <label class="halox-check-row">
+              <input id="halox-bao" type="checkbox" checked />
+              Include Eisenstein-Hu BAO Wiggles
+            </label>
+            <button type="button" class="halox-btn halox-btn-primary" id="halox-run-btn" data-tooltip="Compute HMF, bias, concentration, and autodiff sensitivities">Run halox Solver</button>
+            <div class="halox-export-row">
+              <button type="button" class="halox-btn" id="halox-csv-btn" data-tooltip="Download mass table as CSV">CSV</button>
+              <button type="button" class="halox-btn" id="halox-json-btn" data-tooltip="Download full JSON result">JSON</button>
+              <button type="button" class="halox-btn" id="halox-py-btn" data-tooltip="Download reproducible JAX/halox Python script">Python</button>
+              <button type="button" class="halox-btn" id="halox-bib-btn" data-tooltip="Download BibTeX citations">BibTeX</button>
+            </div>
+          </div>
+
+          <div class="halox-main">
+            <div class="halox-kpis" id="halox-kpis">
+              <div class="halox-kpi"><div class="halox-kpi-label">S<sub>8</sub> = &sigma;<sub>8</sub>(&Omega;<sub>m</sub>/0.3)<sup>1/2</sup></div><div class="halox-kpi-val" id="halox-kpi-s8">--</div></div>
+              <div class="halox-kpi"><div class="halox-kpi-label">Growth D(z) / f(z)</div><div class="halox-kpi-val" id="halox-kpi-growth">--</div></div>
+              <div class="halox-kpi"><div class="halox-kpi-label">log<sub>10</sub>(M<sub>*</sub> / h<sup>-1</sup>M<sub>&odot;</sub>)</div><div class="halox-kpi-val" id="halox-kpi-mstar">--</div></div>
+              <div class="halox-kpi"><div class="halox-kpi-label">Bias b(10<sup>14</sup>)</div><div class="halox-kpi-val" id="halox-kpi-bias">--</div></div>
+              <div class="halox-kpi"><div class="halox-kpi-label">&part;ln HMF / &part;&sigma;<sub>8</sub></div><div class="halox-kpi-val" id="halox-kpi-ds8">--</div></div>
+              <div class="halox-kpi"><div class="halox-kpi-label">&part;ln HMF / &part;&Omega;<sub>m</sub></div><div class="halox-kpi-val" id="halox-kpi-dom">--</div></div>
+            </div>
+
+            <div class="halox-plots">
+              <div class="halox-plot-card">
+                <div class="halox-plot-title">
+                  <span id="halox-left-title">Halo Mass Function dn/dlnM</span>
+                  <button type="button" class="halox-btn" id="halox-toggle-pk-btn" data-tooltip="Switch between Halo Mass Function and Linear Matter Power Spectrum P(k)">Show P(k)</button>
+                </div>
+                <div class="halox-canvas-wrap"><canvas id="halox-canvas-hmf"></canvas></div>
+              </div>
+              <div class="halox-plot-card">
+                <div class="halox-plot-title"><span>Linear Halo Bias b(M, z) &amp; Concentration c(M, z)</span></div>
+                <div class="halox-canvas-wrap"><canvas id="halox-canvas-bias"></canvas></div>
+              </div>
+              <div class="halox-plot-card wide">
+                <div class="halox-plot-title"><span>Analytic Autodiff Sensitivities: &part;ln(dn/dlnM) / &part;&sigma;<sub>8</sub> and &part;&Omega;<sub>m</sub></span></div>
+                <div class="halox-canvas-wrap"><canvas id="halox-canvas-sens"></canvas></div>
+              </div>
+            </div>
+
+            <div class="halox-status-bar" id="halox-status">Ready. Native Rust forward-mode autodiff engine mirrors JAX halox sensitivities.</div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  private bindEvents(): void {
+    this.q('#halox-close-btn')?.addEventListener('click', () => this.close());
+    this.root.addEventListener('click', (e) => {
+      if (e.target === this.root) this.close();
+    });
+
+    this.q('#halox-popout-btn')?.addEventListener('click', () => {
+      this.onPopOut?.();
+      this.close();
+    });
+
+    this.q('#halox-preset')?.addEventListener('change', (e) => {
+      const id = (e.target as HTMLSelectElement).value;
+      const preset = HALOX_PRESET_MAP[id];
+      if (preset) {
+        this.req = { ...preset };
+        this.syncInputsFromRequest();
+        void this.runSolver();
+      }
+    });
+
+    const inputIds = [
+      '#halox-omega-m',
+      '#halox-omega-b',
+      '#halox-h',
+      '#halox-sigma8',
+      '#halox-ns',
+      '#halox-z',
+      '#halox-mdef',
+      '#halox-hmf-model',
+      '#halox-conc-model',
+      '#halox-mmin',
+      '#halox-mmax',
+      '#halox-nbins',
+      '#halox-bao',
+    ];
+    for (const sel of inputIds) {
+      this.q(sel)?.addEventListener('change', () => {
+        this.setCustomPreset();
+      });
+    }
+
+    this.q('#halox-run-btn')?.addEventListener('click', () => {
+      this.readInputsIntoRequest();
+      void this.runSolver();
+    });
+
+    this.q('#halox-toggle-pk-btn')?.addEventListener('click', () => {
+      this.viewMode = this.viewMode === 'hmf' ? 'pk' : 'hmf';
+      const btn = this.q<HTMLButtonElement>('#halox-toggle-pk-btn');
+      const title = this.q<HTMLElement>('#halox-left-title');
+      if (btn) btn.textContent = this.viewMode === 'hmf' ? 'Show P(k)' : 'Show HMF';
+      if (title) {
+        title.textContent =
+          this.viewMode === 'hmf'
+            ? 'Halo Mass Function dn/dlnM'
+            : 'Eisenstein-Hu Linear Power Spectrum P(k, z)';
+      }
+      this.renderPlots();
+    });
+
+    this.q('#halox-csv-btn')?.addEventListener('click', () => {
+      if (!this.result) return;
+      downloadTextFile(buildHaloxCsv(this.result), `halox_${this.result.preset_id}.csv`, 'text/csv;charset=utf-8');
+    });
+    this.q('#halox-json-btn')?.addEventListener('click', () => {
+      if (!this.result) return;
+      downloadTextFile(
+        JSON.stringify(this.result, null, 2),
+        `halox_${this.result.preset_id}.json`,
+        'application/json;charset=utf-8',
+      );
+    });
+    this.q('#halox-py-btn')?.addEventListener('click', () => {
+      if (!this.result) return;
+      downloadTextFile(this.result.run_halox_py, 'run_halox.py', 'text/x-python;charset=utf-8');
+    });
+    this.q('#halox-bib-btn')?.addEventListener('click', () => {
+      if (!this.result) return;
+      downloadTextFile(this.result.bibtex, 'halox_citations.bib', 'application/x-bibtex;charset=utf-8');
+    });
+
+    for (const canvasId of ['#halox-canvas-hmf', '#halox-canvas-bias', '#halox-canvas-sens']) {
+      const canvas = this.q<HTMLCanvasElement>(canvasId);
+      if (canvas?.parentElement) {
+        const obs = observeElementResize(canvas.parentElement, () => {
+          if (this.isOpen && this.result) this.renderPlots();
+        });
+        if (obs) this.resizeObservers.push(obs);
+      }
+    }
+  }
+
+  private setCustomPreset(): void {
+    const select = this.q<HTMLSelectElement>('#halox-preset');
+    if (select) select.value = 'custom';
+    this.req.preset_id = 'custom';
+  }
+
+  private readNum(id: string, fallback: number): number {
+    const raw = this.q<HTMLInputElement>(id)?.value.trim();
+    if (!raw) return fallback;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
+  private readInputsIntoRequest(): void {
+    this.req = {
+      preset_id: this.q<HTMLSelectElement>('#halox-preset')?.value || 'custom',
+      omega_m: this.readNum('#halox-omega-m', this.req.omega_m),
+      omega_b: this.readNum('#halox-omega-b', this.req.omega_b),
+      h: this.readNum('#halox-h', this.req.h),
+      sigma8: this.readNum('#halox-sigma8', this.req.sigma8),
+      n_s: this.readNum('#halox-ns', this.req.n_s),
+      redshift: this.readNum('#halox-z', this.req.redshift),
+      log10_m_min: this.readNum('#halox-mmin', this.req.log10_m_min),
+      log10_m_max: this.readNum('#halox-mmax', this.req.log10_m_max),
+      mdef: (this.q<HTMLSelectElement>('#halox-mdef')?.value as HaloxMassDef) || '200m',
+      hmf_model: (this.q<HTMLSelectElement>('#halox-hmf-model')?.value as HaloxHmfModel) || 'tinker08',
+      conc_model: (this.q<HTMLSelectElement>('#halox-conc-model')?.value as HaloxConcModel) || 'diemer19',
+      include_bao: this.q<HTMLInputElement>('#halox-bao')?.checked ?? true,
+      n_mass_bins: Math.round(this.readNum('#halox-nbins', this.req.n_mass_bins)),
+    };
+  }
+
+  private syncInputsFromRequest(): void {
+    const setVal = (id: string, val: string) => {
+      const el = this.q<HTMLInputElement | HTMLSelectElement>(id);
+      if (el) el.value = val;
+    };
+    setVal('#halox-preset', this.req.preset_id);
+    setVal('#halox-omega-m', String(this.req.omega_m));
+    setVal('#halox-omega-b', String(this.req.omega_b));
+    setVal('#halox-h', String(this.req.h));
+    setVal('#halox-sigma8', String(this.req.sigma8));
+    setVal('#halox-ns', String(this.req.n_s));
+    setVal('#halox-z', String(this.req.redshift));
+    setVal('#halox-mdef', this.req.mdef);
+    setVal('#halox-hmf-model', this.req.hmf_model);
+    setVal('#halox-conc-model', this.req.conc_model);
+    setVal('#halox-mmin', String(this.req.log10_m_min));
+    setVal('#halox-mmax', String(this.req.log10_m_max));
+    setVal('#halox-nbins', String(this.req.n_mass_bins));
+    const bao = this.q<HTMLInputElement>('#halox-bao');
+    if (bao) bao.checked = this.req.include_bao;
+  }
+
+  public async open(): Promise<void> {
+    this.previouslyFocusedElement =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    this.isOpen = true;
+    this.root.classList.add('open');
+    this.root.setAttribute('aria-hidden', 'false');
+    this.syncInputsFromRequest();
+    this.q<HTMLButtonElement>('#halox-close-btn')?.focus();
+    void this.fetchBridgeStatus();
+    await this.runSolver();
+  }
+
+  public close(): void {
+    this.isOpen = false;
+    this.root.classList.remove('open');
+    this.root.setAttribute('aria-hidden', 'true');
+    if (this.previouslyFocusedElement && this.previouslyFocusedElement.isConnected) {
+      this.previouslyFocusedElement.focus();
+    }
+    this.previouslyFocusedElement = null;
+  }
+
+  public isModalOpen(): boolean {
+    return this.isOpen;
+  }
+
+  public destroy(): void {
+    document.removeEventListener('keydown', this.handleKeyDown);
+    for (const obs of this.resizeObservers) obs.disconnect();
+    this.resizeObservers = [];
+    this.root.remove();
+  }
+
+  private async fetchBridgeStatus(): Promise<void> {
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/halox/status`);
+      if (!resp.ok) return;
+      this.bridgeStatus = (await resp.json()) as HaloxBridgeStatus;
+      const badge = this.q<HTMLElement>('#halox-bridge-badge');
+      if (badge && this.bridgeStatus) {
+        badge.textContent =
+          this.bridgeStatus.halox_available && this.bridgeStatus.jax_available
+            ? `JAX ${this.bridgeStatus.jax_version ?? ''} + halox Ready`
+            : 'Native Rust Autodiff';
+      }
+    } catch {
+      // Keep native badge fallback
+    }
+  }
+
+  private async runSolver(): Promise<void> {
+    const token = ++this.activeRequestToken;
+    const statusEl = this.q<HTMLElement>('#halox-status');
+    if (statusEl) statusEl.textContent = 'Computing differentiable HMF, bias, concentration, and sensitivities...';
+
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/halox/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(this.req),
+      });
+      const data = await resp.json();
+      if (token !== this.activeRequestToken) return;
+      if (!resp.ok) {
+        if (statusEl) statusEl.textContent = `Validation error: ${escapeHtml(String(data?.error ?? resp.statusText))}`;
+        return;
+      }
+      this.result = data as HaloxToolkitResult;
+      this.updateKpis();
+      this.renderPlots();
+      if (statusEl) {
+        const s = this.result.summary;
+        statusEl.textContent = `Solved ${this.result.mass_points.length} mass bins (${this.result.request.hmf_model}, ${this.result.request.mdef}, z = ${this.result.request.redshift.toFixed(2)}) | r_s = ${s.sound_horizon_mpc_h.toFixed(1)} h\u207b\u00b9 Mpc | n(>10\u00b9\u2074) = ${formatSciUnicode(s.n_gt_1e14_h3_mpc3)} h\u00b3 Mpc\u207b\u00b3`;
+      }
+    } catch (err) {
+      if (token !== this.activeRequestToken) return;
+      if (statusEl) statusEl.textContent = `Network error running halox solver: ${String(err)}`;
+    }
+  }
+
+  private updateKpis(): void {
+    if (!this.result) return;
+    const s = this.result.summary;
+    const set = (id: string, text: string) => {
+      const el = this.q<HTMLElement>(id);
+      if (el) el.textContent = text;
+    };
+    set('#halox-kpi-s8', s.s8_parameter.toFixed(4));
+    set('#halox-kpi-growth', `${s.growth_factor_d.toFixed(3)} / ${s.growth_rate_f.toFixed(3)}`);
+    set('#halox-kpi-mstar', s.m_star_log10.toFixed(2));
+    set('#halox-kpi-bias', s.bias_at_1e14.toFixed(2));
+    set('#halox-kpi-ds8', `${s.dln_hmf_dsigma8_at_1e14 >= 0 ? '+' : ''}${s.dln_hmf_dsigma8_at_1e14.toFixed(2)}`);
+    set('#halox-kpi-dom', `${s.dln_hmf_domega_m_at_1e14 >= 0 ? '+' : ''}${s.dln_hmf_domega_m_at_1e14.toFixed(2)}`);
+  }
+
+  private getThemeColors() {
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    return {
+      bg: isLight ? '#ffffff' : '#090f1f',
+      grid: isLight ? 'rgba(15, 23, 42, 0.12)' : 'rgba(148, 163, 184, 0.16)',
+      axis: isLight ? '#334155' : '#94a3b8',
+      text: isLight ? '#0f172a' : '#e2e8f0',
+      cPrimary: isLight ? '#0369a1' : '#38bdf8',
+      cSecondary: isLight ? '#7c3aed' : '#a78bfa',
+      cAccent: isLight ? '#047857' : '#34d399',
+      cWarn: isLight ? '#b45309' : '#fbbf24',
+    };
+  }
+
+  private renderPlots(): void {
+    if (!this.result) return;
+    this.renderHmfOrPkPlot();
+    this.renderBiasAndConcPlot();
+    this.renderSensitivitiesPlot();
+  }
+
+  private drawSeries(
+    ctx: CanvasRenderingContext2D,
+    xs: number[],
+    ys: number[],
+    xMin: number,
+    xMax: number,
+    yMin: number,
+    yMax: number,
+    padL: number,
+    padT: number,
+    plotW: number,
+    plotH: number,
+    color: string,
+    dashed = false,
+  ): void {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = dashed ? 1.6 : 2.2;
+    if (dashed) ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    let started = false;
+    for (let i = 0; i < xs.length; i++) {
+      const xv = xs[i];
+      const yv = ys[i];
+      if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
+      const px = padL + ((xv - xMin) / Math.max(1e-9, xMax - xMin)) * plotW;
+      const py = padT + (1 - (yv - yMin) / Math.max(1e-9, yMax - yMin)) * plotH;
+      if (!started) {
+        ctx.moveTo(px, py);
+        started = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private renderFrame(
+    canvas: HTMLCanvasElement,
+    xMin: number,
+    xMax: number,
+    yMin: number,
+    yMax: number,
+    xLabel: string,
+    yLabel: string,
+  ): { ctx: CanvasRenderingContext2D; padL: number; padT: number; plotW: number; plotH: number } | null {
+    const prep = prepareHiDpiCanvas(canvas);
+    if (!prep) return null;
+    const { ctx, w, h } = prep;
+    const th = this.getThemeColors();
+    const padL = 54;
+    const padR = 16;
+    const padT = 16;
+    const padB = 34;
+    const plotW = Math.max(40, w - padL - padR);
+    const plotH = Math.max(40, h - padT - padB);
+
+    ctx.fillStyle = th.bg;
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.strokeStyle = th.grid;
+    ctx.lineWidth = 1;
+    ctx.font = '11px ui-sans-serif, system-ui, sans-serif';
+    ctx.fillStyle = th.axis;
+
+    for (let i = 0; i <= 4; i++) {
+      const fx = i / 4;
+      const px = padL + fx * plotW;
+      ctx.beginPath();
+      ctx.moveTo(px, padT);
+      ctx.lineTo(px, padT + plotH);
+      ctx.stroke();
+      const xv = xMin + fx * (xMax - xMin);
+      ctx.textAlign = 'center';
+      ctx.fillText(xv.toFixed(1), px, padT + plotH + 14);
+
+      const fy = i / 4;
+      const py = padT + (1 - fy) * plotH;
+      ctx.beginPath();
+      ctx.moveTo(padL, py);
+      ctx.lineTo(padL + plotW, py);
+      ctx.stroke();
+      const yv = yMin + fy * (yMax - yMin);
+      ctx.textAlign = 'right';
+      ctx.fillText(yv.toFixed(1), padL - 6, py + 4);
+    }
+
+    ctx.strokeStyle = th.axis;
+    ctx.strokeRect(padL, padT, plotW, plotH);
+
+    ctx.fillStyle = th.text;
+    ctx.textAlign = 'center';
+    ctx.fillText(xLabel, padL + plotW / 2, h - 5);
+
+    ctx.save();
+    ctx.translate(13, padT + plotH / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillText(yLabel, 0, 0);
+    ctx.restore();
+
+    return { ctx, padL, padT, plotW, plotH };
+  }
+
+  private renderHmfOrPkPlot(): void {
+    const canvas = this.q<HTMLCanvasElement>('#halox-canvas-hmf');
+    if (!canvas || !this.result) return;
+    const th = this.getThemeColors();
+
+    if (this.viewMode === 'pk') {
+      const pk = this.result.power_spectrum;
+      const xs = pk.map((p) => p.log10_k);
+      const yBao = pk.map((p) => p.log10_pk_z);
+      const yNw = pk.map((p) => Math.log10(Math.max(p.pk_no_wiggle_z, 1e-30)));
+      const xMin = xs[0] ?? -3;
+      const xMax = xs[xs.length - 1] ?? 1;
+      const yMin = Math.min(...yBao, ...yNw) - 0.3;
+      const yMax = Math.max(...yBao, ...yNw) + 0.3;
+      const f = this.renderFrame(
+        canvas,
+        xMin,
+        xMax,
+        yMin,
+        yMax,
+        'log\u2081\u2080(k / h Mpc\u207b\u00b9)',
+        'log\u2081\u2080 P(k, z)',
+      );
+      if (!f) return;
+      this.drawSeries(f.ctx, xs, yNw, xMin, xMax, yMin, yMax, f.padL, f.padT, f.plotW, f.plotH, th.cSecondary, true);
+      this.drawSeries(f.ctx, xs, yBao, xMin, xMax, yMin, yMax, f.padL, f.padT, f.plotW, f.plotH, th.cPrimary, false);
+      f.ctx.fillStyle = th.text;
+      f.ctx.textAlign = 'right';
+      f.ctx.fillText('EH98 BAO (solid) / No-wiggle (dashed)', f.padL + f.plotW - 6, f.padT + 14);
+      return;
+    }
+
+    const pts = this.result.mass_points;
+    const xs = pts.map((p) => p.log10_mass);
+    const y08 = pts.map((p) => Math.log10(Math.max(p.dn_dlnm_tinker08, 1e-18)));
+    const y10 = pts.map((p) => Math.log10(Math.max(p.dn_dlnm_tinker10, 1e-18)));
+    const xMin = xs[0] ?? 10;
+    const xMax = xs[xs.length - 1] ?? 15.5;
+    const finiteY = [...y08, ...y10].filter((v) => v > -17);
+    const yMin = finiteY.length ? Math.max(-12, Math.min(...finiteY) - 0.5) : -12;
+    const yMax = finiteY.length ? Math.max(...finiteY) + 0.5 : 1;
+    const f = this.renderFrame(
+      canvas,
+      xMin,
+      xMax,
+      yMin,
+      yMax,
+      'log\u2081\u2080(M / h\u207b\u00b9 M\u2609)',
+      'log\u2081\u2080(dn/dlnM)',
+    );
+    if (!f) return;
+    this.drawSeries(f.ctx, xs, y08, xMin, xMax, yMin, yMax, f.padL, f.padT, f.plotW, f.plotH, th.cPrimary, false);
+    this.drawSeries(f.ctx, xs, y10, xMin, xMax, yMin, yMax, f.padL, f.padT, f.plotW, f.plotH, th.cSecondary, true);
+    f.ctx.fillStyle = th.text;
+    f.ctx.textAlign = 'right';
+    f.ctx.fillText('Tinker+08 (solid) / Tinker+10 (dashed)', f.padL + f.plotW - 6, f.padT + 14);
+  }
+
+  private renderBiasAndConcPlot(): void {
+    const canvas = this.q<HTMLCanvasElement>('#halox-canvas-bias');
+    if (!canvas || !this.result) return;
+    const th = this.getThemeColors();
+    const pts = this.result.mass_points;
+    const xs = pts.map((p) => p.log10_mass);
+    const yBias = pts.map((p) => p.bias_tinker10);
+    const yConc = pts.map((p) => p.c_primary);
+    const xMin = xs[0] ?? 10;
+    const xMax = xs[xs.length - 1] ?? 15.5;
+    const yMin = 0;
+    const yMax = Math.max(12, Math.max(...yBias, ...yConc) * 1.1);
+
+    const f = this.renderFrame(
+      canvas,
+      xMin,
+      xMax,
+      yMin,
+      yMax,
+      'log\u2081\u2080(M / h\u207b\u00b9 M\u2609)',
+      'b(M, z) and c(M, z)',
+    );
+    if (!f) return;
+    this.drawSeries(f.ctx, xs, yBias, xMin, xMax, yMin, yMax, f.padL, f.padT, f.plotW, f.plotH, th.cAccent, false);
+    this.drawSeries(f.ctx, xs, yConc, xMin, xMax, yMin, yMax, f.padL, f.padT, f.plotW, f.plotH, th.cWarn, true);
+    f.ctx.fillStyle = th.text;
+    f.ctx.textAlign = 'left';
+    f.ctx.fillText('Bias b(M,z) (solid) / Conc c(M,z) (dashed)', f.padL + 8, f.padT + 14);
+  }
+
+  private renderSensitivitiesPlot(): void {
+    const canvas = this.q<HTMLCanvasElement>('#halox-canvas-sens');
+    if (!canvas || !this.result) return;
+    const th = this.getThemeColors();
+    const pts = this.result.mass_points;
+    const xs = pts.map((p) => p.log10_mass);
+    const yS8 = pts.map((p) => p.dln_hmf_dsigma8);
+    const yOm = pts.map((p) => p.dln_hmf_domega_m);
+    const xMin = xs[0] ?? 10;
+    const xMax = xs[xs.length - 1] ?? 15.5;
+    const allY = [...yS8, ...yOm].filter((v) => Number.isFinite(v));
+    const rawMin = allY.length ? Math.min(...allY, 0) : -5;
+    const rawMax = allY.length ? Math.max(...allY, 5) : 15;
+    const pad = Math.max(1, (rawMax - rawMin) * 0.1);
+    const yMin = rawMin - pad;
+    const yMax = rawMax + pad;
+
+    const f = this.renderFrame(
+      canvas,
+      xMin,
+      xMax,
+      yMin,
+      yMax,
+      'log\u2081\u2080(M / h\u207b\u00b9 M\u2609)',
+      '\u2202ln(dn/dlnM) / \u2202\u03b8',
+    );
+    if (!f) return;
+
+    // Zero reference line
+    if (yMin < 0 && yMax > 0) {
+      const py0 = f.padT + (1 - (0 - yMin) / (yMax - yMin)) * f.plotH;
+      f.ctx.save();
+      f.ctx.strokeStyle = th.axis;
+      f.ctx.setLineDash([3, 3]);
+      f.ctx.beginPath();
+      f.ctx.moveTo(f.padL, py0);
+      f.ctx.lineTo(f.padL + f.plotW, py0);
+      f.ctx.stroke();
+      f.ctx.restore();
+    }
+
+    this.drawSeries(f.ctx, xs, yS8, xMin, xMax, yMin, yMax, f.padL, f.padT, f.plotW, f.plotH, th.cPrimary, false);
+    this.drawSeries(f.ctx, xs, yOm, xMin, xMax, yMin, yMax, f.padL, f.padT, f.plotW, f.plotH, th.cSecondary, true);
+    f.ctx.fillStyle = th.text;
+    f.ctx.textAlign = 'left';
+    f.ctx.fillText(
+      '\u2202ln HMF / \u2202\u03c3\u2088 (solid) / \u2202ln HMF / \u2202\u03a9\u2098 (dashed)',
+      f.padL + 8,
+      f.padT + 14,
+    );
+  }
+}

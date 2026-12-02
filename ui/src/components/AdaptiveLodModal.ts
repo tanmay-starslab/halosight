@@ -22,6 +22,7 @@ import { iconSvg } from './IconSprite';
 import type { AdaptiveLodBrick3D, AdaptiveLodViewportState } from './Viewport3D';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export interface AdaptiveLodModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onSyncViewportLod?: (state: AdaptiveLodViewportState) => void;
@@ -165,9 +166,6 @@ interface SvoBricksResponse {
 }
 
 const STYLE_ID = 'cgs-adaptive-lod-modal-styles';
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
 const DEPTH_COLORS_DARK = ['#64748b', '#22d3ee', '#38bdf8', '#fbbf24', '#f43f5e', '#c084fc'];
 const DEPTH_COLORS_LIGHT = ['#475569', '#0e7490', '#1d4ed8', '#b45309', '#be123c', '#7e22ce'];

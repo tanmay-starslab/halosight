@@ -7,6 +7,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
+import { UI_SANS } from '../utils/typography';
 export type CmbTabId = 'tt' | 'pol' | 'bb_lens' | 'scorecard';
 export type CmbPresetId =
   | 'planck18_lcdm'
@@ -183,8 +184,6 @@ export interface CmbSpectraModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 
 interface PlotTheme {
   isLight: boolean;

@@ -1,4 +1,5 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { API_BASE, syncServerCacheQuota } from '../api/client';
 import {
   buildOpenRouterAuthUrl,
@@ -13,6 +14,7 @@ import {
   AI_PROVIDER_ORDER,
   AI_TOOL_CATALOG,
   BRAND_LOGO_OPTIONS,
+  ICON_STYLE_OPTIONS,
   WORKSPACE_LAYOUT_PRESETS,
   clearAiProviderApiKey,
   getAiKeyStorageMode,
@@ -29,6 +31,7 @@ import {
   type AiToolId,
   type AiToolPolicy,
   type BrandLogoId,
+  type IconStyleId,
   type CacheQuotaMb,
   type CameraProjectionMode,
   type ContinuumOrder,
@@ -448,7 +451,7 @@ export class SettingsModal {
       <div class="settings-card" role="dialog" aria-modal="true" aria-labelledby="cgs-settings-title" tabindex="-1">
         <header class="settings-header">
           <div class="settings-header-left">
-            <span class="settings-header-icon" aria-hidden="true">${iconSvg('settings', 16)}</span>
+            <span class="settings-header-icon" aria-hidden="true">${renderShellGlassIcon('settings-gear', 22)}</span>
             <h2 id="cgs-settings-title" class="settings-title">Settings</h2>
             <kbd class="kbd settings-shortcut-badge">⌘,</kbd>
           </div>
@@ -470,7 +473,7 @@ export class SettingsModal {
         <div class="settings-body">
           <aside class="settings-sidebar" aria-label="Settings navigation">
             <div class="settings-search-box">
-              <span class="settings-search-icon" aria-hidden="true">${iconSvg('search', 13)}</span>
+              <span class="settings-search-icon" aria-hidden="true">${renderShellGlassIcon('search-palette', 15)}</span>
               <input
                 type="search"
                 class="settings-search-input"
@@ -491,27 +494,27 @@ export class SettingsModal {
 
             <nav class="settings-nav-list" role="tablist" aria-orientation="vertical" aria-label="Settings categories">
               <button type="button" id="cgs-settings-tab-appearance" class="settings-nav-btn active" role="tab" aria-selected="true" aria-controls="cgs-settings-panel-appearance" tabindex="0" data-settings-nav="appearance">
-                <span class="settings-nav-icon" aria-hidden="true">${iconSvg('sun', 14)}</span>
+                <span class="settings-nav-icon" aria-hidden="true">${renderShellGlassIcon('theme-light', 16)}</span>
                 <span class="settings-nav-label">Appearance &amp; Workspace</span>
               </button>
               <button type="button" id="cgs-settings-tab-rendering" class="settings-nav-btn" role="tab" aria-selected="false" aria-controls="cgs-settings-panel-rendering" tabindex="-1" data-settings-nav="rendering">
-                <span class="settings-nav-icon" aria-hidden="true">${iconSvg('hex', 14)}</span>
+                <span class="settings-nav-icon" aria-hidden="true">${renderShellGlassIcon('rail-render3d', 16)}</span>
                 <span class="settings-nav-label">3D &amp; GPU Rendering</span>
               </button>
               <button type="button" id="cgs-settings-tab-spectra" class="settings-nav-btn" role="tab" aria-selected="false" aria-controls="cgs-settings-panel-spectra" tabindex="-1" data-settings-nav="spectra">
-                <span class="settings-nav-icon" aria-hidden="true">${iconSvg('jwst-prism', 14)}</span>
+                <span class="settings-nav-icon" aria-hidden="true">${renderShellGlassIcon('tab-spectra', 16)}</span>
                 <span class="settings-nav-label">Spectra &amp; Physics</span>
               </button>
               <button type="button" id="cgs-settings-tab-data_hpc" class="settings-nav-btn" role="tab" aria-selected="false" aria-controls="cgs-settings-panel-data_hpc" tabindex="-1" data-settings-nav="data_hpc">
-                <span class="settings-nav-icon" aria-hidden="true">${iconSvg('server-cluster', 14)}</span>
+                <span class="settings-nav-icon" aria-hidden="true">${renderShellGlassIcon('status-gpu', 16)}</span>
                 <span class="settings-nav-label">Data, Cache &amp; HPC</span>
               </button>
               <button type="button" id="cgs-settings-tab-ai_providers" class="settings-nav-btn" role="tab" aria-selected="false" aria-controls="cgs-settings-panel-ai_providers" tabindex="-1" data-settings-nav="ai_providers">
-                <span class="settings-nav-icon" aria-hidden="true">${iconSvg('ask', 14)}</span>
+                <span class="settings-nav-icon" aria-hidden="true">${renderShellGlassIcon('ask-ai', 16)}</span>
                 <span class="settings-nav-label">AI &amp; Agent Providers</span>
               </button>
               <button type="button" id="cgs-settings-tab-shortcuts" class="settings-nav-btn" role="tab" aria-selected="false" aria-controls="cgs-settings-panel-shortcuts" tabindex="-1" data-settings-nav="shortcuts">
-                <span class="settings-nav-icon" aria-hidden="true">${iconSvg('terminal', 14)}</span>
+                <span class="settings-nav-icon" aria-hidden="true">${renderShellGlassIcon('shortcuts-keys', 16)}</span>
                 <span class="settings-nav-label">Keyboard Shortcuts</span>
               </button>
             </nav>
@@ -592,38 +595,6 @@ export class SettingsModal {
                           data-value="${preset.id}"
                           aria-pressed="${preset.id === 'balanced' ? 'true' : 'false'}"
                         >${escapeHtml(preset.label)}</button>
-                      `,
-                    ).join('')}
-                  </div>
-                </div>
-
-                <div class="settings-row settings-row-stacked" data-search-row data-search-keywords="app logo brand icon halosight solar sapphire liquid crystal obsidian gloss chromatic glass favicon">
-                  <div class="settings-row-text">
-                    <div class="settings-row-title">App Logo</div>
-                    <div class="settings-row-sub">Choose your Prismatic Halo mark for the header and browser tab icon.</div>
-                  </div>
-                  <div class="settings-logo-grid" role="group" aria-label="HaloSight app logo">
-                    ${BRAND_LOGO_OPTIONS.map(
-                      (opt) => `
-                        <button
-                          type="button"
-                          class="settings-logo-tile${opt.id === 'solar_sapphire' ? ' active' : ''}"
-                          data-setting-seg="brandLogo"
-                          data-value="${opt.id}"
-                          aria-pressed="${opt.id === 'solar_sapphire' ? 'true' : 'false'}"
-                        >
-                          <img
-                            class="settings-logo-tile-img"
-                            src="${opt.src}"
-                            alt=""
-                            width="44"
-                            height="44"
-                            loading="lazy"
-                            decoding="async"
-                          />
-                          <span class="settings-logo-tile-label">${escapeHtml(opt.label)}</span>
-                          <span class="settings-logo-tile-sub">${escapeHtml(opt.subtitle)}</span>
-                        </button>
                       `,
                     ).join('')}
                   </div>
@@ -931,6 +902,70 @@ export class SettingsModal {
                   ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
                 </div>
               </div>
+
+              <div class="settings-group" data-slot="cosmetic-identity-group">
+                <div class="settings-group-heading">Brand &amp; Icon Style</div>
+
+                <div class="settings-row settings-row-stacked" data-search-row data-search-keywords="app logo style brand icon halosight solar sapphire liquid crystal obsidian gloss chromatic glass favicon">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Logo Style</div>
+                    <div class="settings-row-sub">Choose your Prismatic Halo mark for the header and browser tab icon.</div>
+                  </div>
+                  <div class="settings-logo-grid" role="group" aria-label="HaloSight logo style">
+                    ${BRAND_LOGO_OPTIONS.map(
+                      (opt) => `
+                        <button
+                          type="button"
+                          class="settings-logo-tile${opt.id === 'solar_sapphire' ? ' active' : ''}"
+                          data-setting-seg="brandLogo"
+                          data-value="${opt.id}"
+                          aria-pressed="${opt.id === 'solar_sapphire' ? 'true' : 'false'}"
+                        >
+                          <img
+                            class="settings-logo-tile-img"
+                            src="${opt.src}"
+                            alt=""
+                            width="44"
+                            height="44"
+                            loading="lazy"
+                            decoding="async"
+                          />
+                          <span class="settings-logo-tile-label">${escapeHtml(opt.label)}</span>
+                          <span class="settings-logo-tile-sub">${escapeHtml(opt.subtitle)}</span>
+                        </button>
+                      `,
+                    ).join('')}
+                  </div>
+                </div>
+
+                <div class="settings-row settings-row-stacked" data-search-row data-search-keywords="icon style theme liquid crystal obsidian titanium tactile 3d enamel cloisonne spatial frosted satin vibrant">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Icon Style</div>
+                    <div class="settings-row-sub">Switch material finish for workspace, rail, status bar, and studio icons.</div>
+                  </div>
+                  <div class="settings-icon-style-grid" role="group" aria-label="HaloSight icon style">
+                    ${ICON_STYLE_OPTIONS.map(
+                      (opt) => `
+                        <button
+                          type="button"
+                          class="settings-icon-style-tile${opt.id === 'liquid-crystal' ? ' active' : ''}"
+                          data-setting-seg="iconStyle"
+                          data-value="${opt.id}"
+                          aria-pressed="${opt.id === 'liquid-crystal' ? 'true' : 'false'}"
+                        >
+                          <span class="settings-icon-style-preview" data-icon-style="${opt.id}" aria-hidden="true">
+                            ${renderShellGlassIcon('tab-3d', 22)}
+                            ${renderShellGlassIcon('rail-labs', 22)}
+                            ${renderShellGlassIcon('status-voigt', 22)}
+                          </span>
+                          <span class="settings-logo-tile-label">${escapeHtml(opt.label)}</span>
+                          <span class="settings-logo-tile-sub">${escapeHtml(opt.subtitle)}</span>
+                        </button>
+                      `,
+                    ).join('')}
+                  </div>
+                </div>
+              </div>
             </section>
 
             <!-- 2. 3D & GPU Rendering -->
@@ -1101,7 +1136,7 @@ export class SettingsModal {
                   <p class="settings-pane-desc">IllustrisTNG session key, local cache quota, SLURM defaults, and live cache status.</p>
                 </div>
                 <button type="button" class="mini-pill-btn" data-action="refresh-diag">
-                  ${iconSvg('refresh', 12)}
+                  ${renderShellGlassIcon('status-sync', 13)}
                   <span>Refresh</span>
                 </button>
               </div>
@@ -1221,7 +1256,7 @@ export class SettingsModal {
                   <p class="settings-pane-desc">Multi-provider BYO-LLM profiles, local detection, OpenRouter OAuth PKCE, credential governance, tool allowlist, and MCP bridge.</p>
                 </div>
                 <button type="button" class="mini-pill-btn" data-action="refresh-diag">
-                  ${iconSvg('refresh', 12)}
+                  ${renderShellGlassIcon('status-sync', 13)}
                   <span>Refresh</span>
                 </button>
               </div>
@@ -1237,7 +1272,7 @@ export class SettingsModal {
                   </div>
                   <div class="settings-auth-actions">
                     <button type="button" class="mini-pill-btn" data-action="detect-local-ai" aria-label="Detect local AI providers">
-                      ${iconSvg('search', 12)}
+                      ${renderShellGlassIcon('search-palette', 13)}
                       <span>Detect Local Providers</span>
                     </button>
                     <button type="button" class="mini-pill-btn" data-action="openrouter-oauth-signin" aria-label="Sign in with OpenRouter using OAuth or Google">
@@ -1273,7 +1308,7 @@ export class SettingsModal {
                   <div class="settings-ai-test-wrap">
                     <span class="settings-ai-test-result mono" data-slot="ai-test-result" role="status" aria-live="polite"></span>
                     <button type="button" class="mini-pill-btn settings-ai-test-btn" data-action="test-ai-connection">
-                      ${iconSvg('shield-check', 12)}
+                      ${renderShellGlassIcon('status-gpu', 13)}
                       <span>Test Connection</span>
                     </button>
                   </div>
@@ -1645,6 +1680,9 @@ export class SettingsModal {
             break;
           case 'brandLogo':
             settingsStore.update({ brandLogo: val as BrandLogoId });
+            break;
+          case 'iconStyle':
+            settingsStore.update({ iconStyle: val as IconStyleId });
             break;
           case 'mathTypography':
             settingsStore.update({ mathTypography: val as MathTypographyMode });
@@ -2348,6 +2386,7 @@ export class SettingsModal {
     syncSeg('accentTheme', settings.accentTheme);
     syncSeg('workspaceLayoutPreset', settings.workspaceLayoutPreset);
     syncSeg('brandLogo', settings.brandLogo);
+    syncSeg('iconStyle', settings.iconStyle);
     syncSeg('mathTypography', settings.mathTypography);
     syncSeg('uiDensity', settings.uiDensity);
     syncSeg('fontScale', String(settings.fontScale));

@@ -1027,8 +1027,16 @@ function bootstrap(): void {
   let openSwiftToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
   let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openGalapyToolkit = (_presetId?: string): void => {};
+  let openRbcodesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
+  let openGalaxToolkit = (): void => {};
+  let openHaloxToolkit = (): void => {};
+  let openMsaexpToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openPyigmToolkit = (): void => {};
+  let openPianistpyToolkit = (_opts?: { preset?: string }): void => {};
   let openLinetoolsToolkit = (_opts?: { popout?: boolean }): void => {};
   let openSmartToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openThorToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openVoigtLab = (): void => {};
   let openVoigtfitToolkit = (_opts?: { popout?: boolean }): void => {};
   let openVpfitToolkit = (_opts?: { preset?: string | null; popout?: boolean }): void => {};
@@ -1583,6 +1591,70 @@ function bootstrap(): void {
       }),
     lazyModalBase,
   );
+  const galapyToolkitModal = createLazyModal(
+    'galapyToolkit',
+    () => import('./components/GalapyToolkitModal'),
+    (m) =>
+      new m.GalapyToolkitModal({
+        onPopOut: () => popOutToolkit('galapy'),
+      }),
+    lazyModalBase,
+  );
+  const rbcodesToolkitModal = createLazyModal(
+    'rbcodesToolkit',
+    () => import('./components/RbcodesToolkitModal'),
+    (m) =>
+      new m.RbcodesToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('rbcodes'),
+      }),
+    lazyModalBase,
+  );
+  const galaxToolkitModal = createLazyModal(
+    'galaxToolkit',
+    () => import('./components/GalaxToolkitModal'),
+    (m) =>
+      new m.GalaxToolkitModal({
+        onPopOut: () => popOutToolkit('galax'),
+      }),
+    lazyModalBase,
+  );
+  const haloxToolkitModal = createLazyModal(
+    'haloxToolkit',
+    () => import('./components/HaloxToolkitModal'),
+    (m) =>
+      new m.HaloxToolkitModal({
+        onPopOut: () => popOutToolkit('halox'),
+      }),
+    lazyModalBase,
+  );
+  const msaexpToolkitModal = createLazyModal(
+    'msaexpToolkit',
+    () => import('./components/MsaexpToolkitModal'),
+    (m) =>
+      new m.MsaexpToolkitModal({
+        onPopOut: () => popOutToolkit('msaexp'),
+      }),
+    lazyModalBase,
+  );
+  const pyigmToolkitModal = createLazyModal(
+    'pyigmToolkit',
+    () => import('./components/PyigmToolkitModal'),
+    (m) =>
+      new m.PyigmToolkitModal({
+        onPopOut: () => popOutToolkit('pyigm'),
+      }),
+    lazyModalBase,
+  );
+  const pianistpyToolkitModal = createLazyModal(
+    'pianistpyToolkit',
+    () => import('./components/PianistpyToolkitModal'),
+    (m) =>
+      new m.PianistpyToolkitModal({
+        onPopOut: () => popOutToolkit('pianistpy'),
+      }),
+    lazyModalBase,
+  );
   const linetoolsToolkitModal = createLazyModal(
     'linetoolsToolkit',
     () => import('./components/LinetoolsToolkitModal'),
@@ -1600,6 +1672,16 @@ function bootstrap(): void {
       new m.SmartToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('smart'),
+      }),
+    lazyModalBase,
+  );
+  const thorToolkitModal = createLazyModal(
+    'thorToolkit',
+    () => import('./components/ThorToolkitModal'),
+    (m) =>
+      new m.ThorToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('thor'),
       }),
     lazyModalBase,
   );
@@ -3178,6 +3260,42 @@ function bootstrap(): void {
       case 'galpy-toolkit':
         openGalpyToolkit();
         return true;
+      case 'galapy':
+      case 'galapy-toolkit':
+      case 'galapy-sed':
+        openGalapyToolkit(presetId ?? undefined);
+        return true;
+      case 'rbcodes':
+      case 'rbcodes-toolkit':
+      case 'rb_spec':
+        openRbcodesToolkit(presetId ? { presetId } : undefined);
+        return true;
+      case 'galax':
+      case 'galax-toolkit':
+      case 'galax-jax':
+        openGalaxToolkit();
+        return true;
+      case 'halox':
+      case 'halox-toolkit':
+      case 'halox-jax':
+        openHaloxToolkit();
+        return true;
+      case 'msaexp':
+      case 'msaexp-toolkit':
+      case 'nirspec-msa':
+      case 'nirspec':
+        openMsaexpToolkit();
+        return true;
+      case 'pyigm':
+      case 'pyigm-toolkit':
+        openPyigmToolkit();
+        return true;
+      case 'pianistpy':
+      case 'pianistpy-toolkit':
+      case 'pianistpy-studio':
+      case 'pianist':
+        openPianistpyToolkit(presetId ? { preset: presetId } : undefined);
+        return true;
       case 'linetools':
       case 'linetools-toolkit':
       case 'pypeit-linetools':
@@ -3188,6 +3306,11 @@ function bootstrap(): void {
       case 'smart-sed':
       case 'ch-var-smart':
         openSmartToolkit();
+        return true;
+      case 'thor':
+      case 'thor-toolkit':
+      case 'thor-mcrt':
+        openThorToolkit();
         return true;
       case 'eazy-sextractor':
       case 'eazy':
@@ -4330,12 +4453,44 @@ function bootstrap(): void {
     void galpyToolkitModal.open(opts);
   };
 
+  openGalapyToolkit = (presetId?: string) => {
+    void galapyToolkitModal.open(presetId);
+  };
+
+  openRbcodesToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
+    void rbcodesToolkitModal.open(opts);
+  };
+
+  openGalaxToolkit = () => {
+    void galaxToolkitModal.open();
+  };
+
+  openHaloxToolkit = () => {
+    void haloxToolkitModal.open();
+  };
+
+  openMsaexpToolkit = (opts?: { popout?: boolean }) => {
+    void msaexpToolkitModal.open(opts);
+  };
+
+  openPyigmToolkit = () => {
+    void pyigmToolkitModal.open();
+  };
+
+  openPianistpyToolkit = (opts?: { preset?: string }) => {
+    void pianistpyToolkitModal.open(opts);
+  };
+
   openLinetoolsToolkit = (opts?: { popout?: boolean }) => {
     void linetoolsToolkitModal.open(opts);
   };
 
   openSmartToolkit = (opts?: { popout?: boolean }) => {
     void smartToolkitModal.open(opts);
+  };
+
+  openThorToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
+    void thorToolkitModal.open(opts);
   };
 
   openJwstAlma = () => {
@@ -5406,14 +5561,22 @@ function bootstrap(): void {
       onOpenEmceeDynestyToolkit: () => openEmceeDynestyToolkit(),
       onOpenEnzoGrackleToolkit: () => openEnzoGrackleToolkit(),
       onOpenGalfitToolkit: () => openGalfitToolkit(),
+      onOpenGalapyToolkit: () => openGalapyToolkit(),
       onOpenGalpyToolkit: () => openGalpyToolkit(),
+      onOpenRbcodesToolkit: () => openRbcodesToolkit(),
+      onOpenGalaxToolkit: () => openGalaxToolkit(),
+      onOpenPyigmToolkit: () => openPyigmToolkit(),
       onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
       onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
+      onOpenHaloxToolkit: () => openHaloxToolkit(),
       onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
       onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
       onOpenSmartToolkit: () => openSmartToolkit(),
+      onOpenThorToolkit: () => openThorToolkit(),
       onOpenMesaToolkit: () => openMesaToolkit(),
+      onOpenMsaexpToolkit: () => openMsaexpToolkit(),
       onOpenPhoebeToolkit: () => openPhoebeToolkit(),
+      onOpenPianistpyToolkit: () => openPianistpyToolkit(),
       onOpenPpxfToolkit: () => openPpxfToolkit(),
       onOpenProspectorToolkit: () => openProspectorToolkit(),
       onOpenPynbodyToolkit: () => openPynbodyToolkit(),
@@ -5517,9 +5680,17 @@ function bootstrap(): void {
     onOpenTridentYtToolkit: () => openTridentYtToolkit(),
     onOpenSwiftToolkit: () => openSwiftToolkit(),
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
+    onOpenHaloxToolkit: () => openHaloxToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
+    onOpenGalapyToolkit: () => openGalapyToolkit(),
+    onOpenRbcodesToolkit: () => openRbcodesToolkit(),
+    onOpenGalaxToolkit: () => openGalaxToolkit(),
+    onOpenMsaexpToolkit: () => openMsaexpToolkit(),
+    onOpenPyigmToolkit: () => openPyigmToolkit(),
+    onOpenPianistpyToolkit: () => openPianistpyToolkit(),
     onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
     onOpenSmartToolkit: () => openSmartToolkit(),
+    onOpenThorToolkit: () => openThorToolkit(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenIfuViewer: () => openIfuViewer(),
     onOpenFrbTomography: () => openFrbTomography(),

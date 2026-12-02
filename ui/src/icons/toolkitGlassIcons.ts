@@ -35,16 +35,24 @@ export type ToolkitGlassIconId =
   | 'rockstar'
   | 'pynbody-tangos'
   | 'galpy-gala'
+  | 'galax'
   | 'colossus'
   | 'halotools'
+  | 'halox'
   | 'rebound'
   | 'athena'
   | 'phoebe'
   | 'gizmo-fire'
   | 'mesa'
+  | 'msaexp'
   | 'swift'
+  | 'rbcodes'
+  | 'pyigm'
+  | 'pianistpy'
   | 'linetools'
-  | 'smart';
+  | 'smart'
+  | 'galapy'
+  | 'thor';
 
 interface GlassPalette {
   readonly bg0: string;
@@ -888,6 +896,117 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <circle cx="18.2" cy="33.5" r="2.7" fill="#67e8f9" fill-opacity="0.52" stroke="#e0f2fe" stroke-width="0.85"/>
      <circle cx="24" cy="24.5" r="2.3" fill="#ffffff"/>`,
   ),
+  // 38. rbcodes — Interactive Continuum Fitting, EW/AODM Trough & v_90 Velocity Window
+  rbcodes: buildGlassIcon(
+    'rbcodes',
+    {
+      bg0: '#10324a',
+      bg1: '#0a1c30',
+      bg2: '#050c19',
+      glow: '#22d3ee',
+      rim0: '#67e8f9',
+      rim1: '#38bdf8',
+      bounce: '#34d399',
+    },
+    `<linearGradient id="hstk-rbcodes-ew" x1="24" y1="18" x2="24" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.62"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="hstk-rbcodes-cont" x1="8" y1="18" x2="40" y2="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67e8f9"/>
+      <stop offset="50%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>`,
+    `<rect x="15.5" y="13.5" width="17" height="23.5" rx="2.2" fill="#38bdf8" fill-opacity="0.14"/>
+     <line x1="15.5" y1="13.5" x2="15.5" y2="37" stroke="#67e8f9" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="2 2"/>
+     <line x1="32.5" y1="13.5" x2="32.5" y2="37" stroke="#67e8f9" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="2 2"/>
+     <path d="M15.5 18.2L19 18.8C20.6 19.6 21.8 31.5 23.4 33.4C24.8 35 26 26.8 27.6 29.2C29 31.2 30.6 20 32.5 18.2Z" fill="url(#hstk-rbcodes-ew)"/>
+     <path d="M8.5 19.2C14.5 17.8 21 17.6 27 17.9C32 18.2 36.2 18.8 39.5 19.4" stroke="url(#hstk-rbcodes-cont)" stroke-width="1.35" stroke-linecap="round"/>
+     <path d="M8.5 19.4L13.5 18.5L16.5 18.4C19.5 18.4 21.2 31.8 23.3 33.5C24.9 34.8 26.2 26.4 27.8 29.2C29.4 31.8 30.8 18.8 33.5 18.5L39.5 19.5" stroke="#ffffff" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+     <line x1="24.2" y1="15.2" x2="24.2" y2="35.8" stroke="#fbbf24" stroke-width="1.1" stroke-opacity="0.88"/>
+     <circle cx="11.5" cy="18.7" r="1.4" fill="#67e8f9"/>
+     <circle cx="36.5" cy="18.9" r="1.4" fill="#34d399"/>`,
+  ),
+  // 35. msaexp — JWST NIRSpec MSA Micro-Shutter Array & Dispersed IR Spectrum
+  msaexp: buildGlassIcon(
+    'msaexp',
+    {
+      bg0: '#1f2354',
+      bg1: '#0f1636',
+      bg2: '#070a1c',
+      glow: '#f59e0b',
+      rim0: '#fcd34d',
+      rim1: '#38bdf8',
+      bounce: '#f472b6',
+    },
+    `<linearGradient id="hstk-msaexp-gold" x1="10" y1="8" x2="26" y2="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fef08a"/><stop offset="50%" stop-color="#f59e0b"/><stop offset="100%" stop-color="#b45309"/></linearGradient><linearGradient id="hstk-msaexp-specbar" x1="9" y1="33" x2="39" y2="33" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38bdf8"/><stop offset="38%" stop-color="#34d399"/><stop offset="72%" stop-color="#fbbf24"/><stop offset="100%" stop-color="#fb7185"/></linearGradient>`,
+    `<polygon points="16.5,9.5 21.5,12.4 21.5,18.2 16.5,21.1 11.5,18.2 11.5,12.4" fill="url(#hstk-msaexp-gold)" fill-opacity="0.28" stroke="url(#hstk-msaexp-gold)" stroke-width="1.35"/><polygon points="16.5,12.2 19.2,13.7 19.2,16.9 16.5,18.4 13.8,16.9 13.8,13.7" fill="url(#hstk-msaexp-gold)" fill-opacity="0.65"/><g stroke="#93c5fd" stroke-opacity="0.72" stroke-width="0.9"><rect x="25.5" y="10.5" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.25"/><rect x="30.2" y="10.5" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.85"/><rect x="34.9" y="10.5" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.22"/><rect x="25.5" y="14.2" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.22"/><rect x="30.2" y="14.2" width="3.5" height="2.4" rx="0.6" fill="#fbbf24" fill-opacity="0.9"/><rect x="34.9" y="14.2" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.22"/><rect x="25.5" y="17.9" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.22"/><rect x="30.2" y="17.9" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.25"/><rect x="34.9" y="17.9" width="3.5" height="2.4" rx="0.6" fill="#fb7185" fill-opacity="0.75"/></g><rect x="9.5" y="25.5" width="29" height="4.2" rx="2.1" fill="url(#hstk-msaexp-specbar)" fill-opacity="0.34"/><path d="M9.5 36.5H16.2L18.4 31.2L20.4 36.5H25.2L27.6 26.8L29.8 36.5H33.4L35.1 32.8L36.8 36.5H38.8" stroke="url(#hstk-msaexp-specbar)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`,
+  ),
+  // 31. pyigm — Quasar Sightline Piercing CGM Halo & H I CDDF Broken Power-Law
+  pyigm: buildGlassIcon(
+    'pyigm',
+    {
+      bg0: '#162958',
+      bg1: '#0c1836',
+      bg2: '#060c1f',
+      glow: '#38bdf8',
+      rim0: '#7dd3fc',
+      rim1: '#a78bfa',
+      bounce: '#34d399',
+    },
+    `<radialGradient id="hstk-pyigm-halo" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.58"/>
+      <stop offset="58%" stop-color="#818cf8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="hstk-pyigm-ray" x1="8" y1="24" x2="40" y2="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fef08a"/>
+      <stop offset="45%" stop-color="#7dd3fc"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>`,
+    `<circle cx="24.5" cy="23.5" r="11.5" fill="url(#hstk-pyigm-halo)"/>
+     <circle cx="24.5" cy="23.5" r="9.2" stroke="#7dd3fc" stroke-opacity="0.52" stroke-width="1.05" stroke-dasharray="2.4 2.2"/>
+     <circle cx="24.5" cy="23.5" r="4.6" fill="#0ea5e9" fill-opacity="0.28" stroke="#bae6fd" stroke-width="0.95"/>
+     <path d="M8.5 18.5L39.5 18.5" stroke="url(#hstk-pyigm-ray)" stroke-width="1.35" stroke-linecap="round"/>
+     <circle cx="9.8" cy="18.5" r="2.1" fill="#fef08a"/>
+     <path d="M10.5 36.2L17.5 32.5L23.5 30.8L29.5 29.8L34.2 31.8L38.2 37.2" stroke="#6ee7b7" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+     <circle cx="23.5" cy="18.5" r="1.4" fill="#ffffff"/>
+     <circle cx="29.5" cy="18.5" r="1.25" fill="#c4b5fd"/>`,
+  ),
+  // 31. PIANISTpy — Anisotropic Phase-Space-Truncated Halo & N-Body Velocity Ellipsoid
+  pianistpy: buildGlassIcon(
+    'pianistpy',
+    {
+      bg0: '#1b1d4e',
+      bg1: '#0f1333',
+      bg2: '#07091b',
+      glow: '#818cf8',
+      rim0: '#a5b4fc',
+      rim1: '#38bdf8',
+      bounce: '#f59e0b',
+    },
+    `<radialGradient id="hstk-pianistpy-core" cx="0.5" cy="0.5" r="0.5">
+       <stop offset="0%" stop-color="#ffffff"/>
+       <stop offset="35%" stop-color="#a5b4fc"/>
+       <stop offset="72%" stop-color="#6366f1" stop-opacity="0.55"/>
+       <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+     </radialGradient>
+     <linearGradient id="hstk-pianistpy-orb" x1="10" y1="10" x2="38" y2="38" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8"/>
+       <stop offset="50%" stop-color="#c084fc"/>
+       <stop offset="100%" stop-color="#fbbf24"/>
+     </linearGradient>`,
+    `<circle cx="24" cy="24.5" r="14.5" stroke="#94a3b8" stroke-opacity="0.48" stroke-width="1.15" stroke-dasharray="2.4 2.2"/>
+     <ellipse cx="24" cy="24.5" rx="13.5" ry="4.8" transform="rotate(-28 24 24.5)" stroke="url(#hstk-pianistpy-orb)" stroke-opacity="0.92" stroke-width="1.45"/>
+     <ellipse cx="24" cy="24.5" rx="13.5" ry="4.8" transform="rotate(32 24 24.5)" stroke="url(#hstk-pianistpy-orb)" stroke-opacity="0.78" stroke-width="1.3"/>
+     <ellipse cx="24" cy="24.5" rx="12.2" ry="4.2" transform="rotate(90 24 24.5)" stroke="#38bdf8" stroke-opacity="0.6" stroke-width="1.15"/>
+     <circle cx="24" cy="24.5" r="7.2" fill="url(#hstk-pianistpy-core)"/>
+     <circle cx="14.2" cy="18.2" r="1.5" fill="#38bdf8"/>
+     <circle cx="33.8" cy="30.6" r="1.5" fill="#fbbf24"/>
+     <circle cx="32.4" cy="17.0" r="1.35" fill="#c084fc"/>
+     <circle cx="15.8" cy="31.8" r="1.35" fill="#7dd3fc"/>
+     <circle cx="24" cy="24.5" r="2.2" fill="#ffffff"/>`,
+  ),
   linetools: buildGlassIcon(
     'linetools',
     {
@@ -920,7 +1039,7 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <circle cx="25.6" cy="24.4" r="1.5" fill="#ffffff"/>
      <circle cx="26.5" cy="35.8" r="1.5" fill="#fde68a"/>`,
   ),
-  // 31. VoigtFit — Multi-Component QSO/DLA Absorption Profile & Lorentzian Damping Wings
+  // 33. VoigtFit — Multi-Component QSO/DLA Absorption Profile & Lorentzian Damping Wings
   voigtfit: buildGlassIcon(
     'voigtfit',
     {
@@ -984,6 +1103,140 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <circle cx="24.2" cy="21.8" r="1.7" fill="#fbbf24" stroke="#ffffff" stroke-width="0.6"/>
      <circle cx="31.5" cy="14.6" r="1.7" fill="#f97316" stroke="#ffffff" stroke-width="0.6"/>`,
   ),
+  // 37. GalaPy — Panchromatic UV-to-Radio SED & Two-Component Energy-Balanced Dust Re-Emission
+  galapy: buildGlassIcon(
+    'galapy',
+    {
+      bg0: '#1a1638',
+      bg1: '#0f1229',
+      bg2: '#070917',
+      glow: '#f59e0b',
+      rim0: '#38bdf8',
+      rim1: '#fb923c',
+      bounce: '#c084fc',
+    },
+    `<linearGradient id="hstk-galapy-sed" x1="7" y1="24" x2="41" y2="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="32%" stop-color="#22d3ee"/>
+      <stop offset="62%" stop-color="#fbbf24"/>
+      <stop offset="82%" stop-color="#fb923c"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="hstk-galapy-dust" x1="20" y1="14" x2="36" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#f97316" stop-opacity="0.04"/>
+    </linearGradient>
+    <linearGradient id="hstk-galapy-uv" x1="9" y1="16" x2="22" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.02"/>
+    </linearGradient>`,
+    `<path d="M8.5 34.5C11 23 14.5 16.5 17.8 18.2C20.2 19.4 21.8 27.2 24 27.8V35.5H8.5Z" fill="url(#hstk-galapy-uv)"/>
+    <path d="M22.5 35.5V27.6C25.4 26.8 27.5 15.2 31.2 15.2C34.5 15.2 36.6 25.5 39.5 32.5V35.5Z" fill="url(#hstk-galapy-dust)"/>
+    <path d="M8.5 34.5C10.8 22.8 14.2 15.6 17.6 17.5C20.2 19 21.8 27.4 24 27.6C26.2 27.8 27.8 14.6 31.2 14.8C34.4 15 36.2 26.8 39.5 30.8" stroke="url(#hstk-galapy-sed)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    <path d="M10.5 28.5C12.8 17.5 15.8 12.8 18.5 14.8" stroke="#7dd3fc" stroke-opacity="0.72" stroke-width="1.2" stroke-dasharray="2 1.8" stroke-linecap="round" fill="none"/>
+    <circle cx="17.6" cy="17.5" r="1.65" fill="#7dd3fc"/>
+    <circle cx="31.2" cy="14.8" r="1.85" fill="#fde68a"/>
+    <circle cx="38.2" cy="29.4" r="1.45" fill="#d8b4fe"/>`,
+  ),
+
+  // 39. galax — JAX-Differentiable Galactic Dynamics, Symplectic Orbits & Tidal Streams
+  galax: buildGlassIcon(
+    'galax',
+    {
+      bg0: '#172554',
+      bg1: '#0c1636',
+      bg2: '#050816',
+      glow: '#38bdf8',
+      rim0: '#7dd3fc',
+      rim1: '#a78bfa',
+      bounce: '#fbbf24',
+    },
+    `<linearGradient id="hstk-galax-orb" x1="8" y1="10" x2="40" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="52%" stop-color="#a78bfa"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <radialGradient id="hstk-galax-core" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="55%" stop-color="#7dd3fc"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>`,
+    `<ellipse cx="24" cy="24.5" rx="15" ry="6.2" transform="rotate(-24 24 24.5)" stroke="url(#hstk-galax-orb)" stroke-opacity="0.88" stroke-width="1.45"/>
+     <ellipse cx="24" cy="24.5" rx="14" ry="5.6" transform="rotate(36 24 24.5)" stroke="url(#hstk-galax-orb)" stroke-opacity="0.72" stroke-width="1.25"/>
+     <path d="M11 30.5C15.5 23.2 22.8 18.8 36.5 16.5" stroke="#fbbf24" stroke-width="1.4" stroke-linecap="round" stroke-dasharray="2.4 2.2"/>
+     <circle cx="14.5" cy="26.2" r="1.45" fill="#fbbf24"/>
+     <circle cx="33.8" cy="17.3" r="1.45" fill="#c4b5fd"/>
+     <circle cx="24" cy="24.5" r="5.2" fill="url(#hstk-galax-core)"/>
+     <circle cx="24" cy="24.5" r="2.1" fill="#ffffff"/>
+     <path d="M29.5 29.5L36.5 34.5M36.5 34.5L32.8 34.8M36.5 34.5L35.6 30.9" stroke="#7dd3fc" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>`,
+  ),
+
+  // 38. halox — Differentiable JAX Halo Mass Function, Bias & Cosmological Sensitivities
+  halox: buildGlassIcon(
+    'halox',
+    {
+      bg0: '#16214e',
+      bg1: '#0c1535',
+      bg2: '#060a1e',
+      glow: '#22d3ee',
+      rim0: '#a78bfa',
+      rim1: '#38bdf8',
+      bounce: '#34d399',
+    },
+    `<linearGradient id="hstk-halox-hmf" x1="9" y1="14" x2="38" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c4b5fd"/>
+      <stop offset="52%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <radialGradient id="hstk-halox-halo" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#e0f2fe" stop-opacity="0.9"/>
+      <stop offset="55%" stop-color="#38bdf8" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>`,
+    `<circle cx="17" cy="20" r="8.5" fill="url(#hstk-halox-halo)"/>
+     <circle cx="17" cy="20" r="4.8" stroke="#a78bfa" stroke-opacity="0.72" stroke-width="1.05"/>
+     <circle cx="17" cy="20" r="1.8" fill="#ffffff"/>
+     <path d="M9.5 16.5C15.5 17 21.5 19.2 26.8 23.6C31.2 27.3 34.4 31.8 36.8 37.5" stroke="url(#hstk-halox-hmf)" stroke-width="2.2" stroke-linecap="round"/>
+     <path d="M18.5 18.8L34.5 15.2" stroke="#34d399" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="2.4 2"/>
+     <path d="M31.6 13.4L35.4 15L32.8 18.2" stroke="#6ee7b7" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+     <circle cx="24.5" cy="21.8" r="2.2" fill="#34d399" stroke="#ecfdf5" stroke-width="0.9"/>`,
+  ),
+
+  // 36. THOR — Voronoi CGM Halo & Resonant-Line Monte Carlo Photon Scattering
+  thor: buildGlassIcon(
+    'thor',
+    {
+      bg0: '#10244a',
+      bg1: '#0a1632',
+      bg2: '#040a18',
+      glow: '#38bdf8',
+      rim0: '#7dd3fc',
+      rim1: '#f59e0b',
+      bounce: '#22d3ee',
+    },
+    `<linearGradient id="hstk-thor-ray" x1="10" y1="34" x2="39" y2="12" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8"/>
+       <stop offset="50%" stop-color="#fde047"/>
+       <stop offset="100%" stop-color="#fb923c"/>
+     </linearGradient>
+     <radialGradient id="hstk-thor-halo" cx="24" cy="24" r="15" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.34"/>
+       <stop offset="65%" stop-color="#6366f1" stop-opacity="0.14"/>
+       <stop offset="100%" stop-color="#0f172a" stop-opacity="0"/>
+     </radialGradient>`,
+    `<circle cx="24" cy="24" r="15" fill="url(#hstk-thor-halo)"/>
+     <polygon points="24,10 34,16 32,29 21,36 12,28 14,16" fill="none" stroke="#7dd3fc" stroke-opacity="0.52" stroke-width="1.1"/>
+     <line x1="24" y1="10" x2="22" y2="23" stroke="#93c5fd" stroke-opacity="0.38" stroke-width="0.85"/>
+     <line x1="34" y1="16" x2="22" y2="23" stroke="#93c5fd" stroke-opacity="0.38" stroke-width="0.85"/>
+     <line x1="32" y1="29" x2="22" y2="23" stroke="#93c5fd" stroke-opacity="0.38" stroke-width="0.85"/>
+     <line x1="21" y1="36" x2="22" y2="23" stroke="#93c5fd" stroke-opacity="0.38" stroke-width="0.85"/>
+     <line x1="12" y1="28" x2="22" y2="23" stroke="#93c5fd" stroke-opacity="0.38" stroke-width="0.85"/>
+     <line x1="14" y1="16" x2="22" y2="23" stroke="#93c5fd" stroke-opacity="0.38" stroke-width="0.85"/>
+     <path d="M11 32 L18.5 26.5 L22 23 L27.5 18.5 L31 24 L37.5 13.5" stroke="url(#hstk-thor-ray)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+     <circle cx="22" cy="23" r="2.2" fill="#ffffff"/>
+     <circle cx="27.5" cy="18.5" r="1.5" fill="#fde047"/>
+     <circle cx="37.5" cy="13.5" r="1.7" fill="#fb923c"/>`,
+  ),
 };
 
 /**
@@ -991,6 +1244,8 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
  * canonical Dual-Engine Toolkit icon key.
  */
 const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
+  'msaexp-toolkit': 'msaexp',
+  'nirspec-msa': 'msaexp',
   'prospector-toolkit': 'prospector',
   'cloudy-toolkit': 'cloudy',
   'trident-yt': 'trident',
@@ -1019,10 +1274,22 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'gizmo-fire-toolkit': 'gizmo-fire',
   'mesa-toolkit': 'mesa',
   'swift-swiftsimio': 'swift',
+  'rbcodes-toolkit': 'rbcodes',
+  'galax-toolkit': 'galax',
+  'galax-jax': 'galax',
+  'halox-toolkit': 'halox',
+  'halox-jax': 'halox',
+  'pyigm-toolkit': 'pyigm',
+  'pianistpy-toolkit': 'pianistpy',
+  'pianistpy-studio': 'pianistpy',
   'linetools-toolkit': 'linetools',
   'smart-toolkit': 'smart',
   'smart-sed': 'smart',
   'ch-var-smart': 'smart',
+  'galapy-toolkit': 'galapy',
+  'galapy-sed': 'galapy',
+  'thor-toolkit': 'thor',
+  'thor-mcrt': 'thor',
 };
 
 export function resolveToolkitGlassIconId(id: string): ToolkitGlassIconId | null {

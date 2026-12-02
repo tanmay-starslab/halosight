@@ -14,6 +14,7 @@ import {
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import { UI_SANS } from '../utils/typography';
 
 /** Maximum uploaded 1D spectrum size (16 MB) to prevent main-thread stalls / tab OOM. */
 export const MAX_VOIGT_UPLOAD_BYTES = 16 * 1024 * 1024;
@@ -237,8 +238,6 @@ interface CanvasGeometry {
 }
 
 const STYLE_ID = 'cgs-voigt-lab-styles';
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 
 const COMP_COLORS_DARK = [
   '#38bdf8',

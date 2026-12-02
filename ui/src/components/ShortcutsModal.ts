@@ -225,7 +225,7 @@ function ensureShortcutsModalStyles(): void {
       height: 22px;
       padding: 0 7px;
       border-radius: 5px;
-      font-family: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-family: var(--font-mono);
       font-size: 11.5px;
       font-weight: 500;
       line-height: 1;

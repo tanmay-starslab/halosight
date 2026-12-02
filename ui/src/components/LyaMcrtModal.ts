@@ -20,6 +20,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export type LyaMcrtTabId = 'profile' | 'lyc' | 'halo' | 'diagnostics';
 export type LyaPresetId =
   | 'outflow_starburst'
@@ -181,9 +182,6 @@ const PRESET_CONFIGS: Record<Exclude<LyaPresetId, 'active_snapshot'>, Omit<Shell
 };
 
 const STYLE_ID = 'cgs-lya-mcrt-modal-styles';
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
 function getCanvasPalette(): {
   bg: string;

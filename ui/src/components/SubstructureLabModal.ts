@@ -5,6 +5,7 @@ import { drawMathText, formatMathHtml, escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { UI_SANS } from '../utils/typography';
 export type SubstructurePresetId =
   | 'milky_way_tng50'
   | 'm31_elvis_pair'
@@ -233,8 +234,6 @@ export interface SubstructureLabModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 
 function formatPValue(p: number): string {
   if (!Number.isFinite(p)) return 'N/A';
