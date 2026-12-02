@@ -21,7 +21,8 @@ use cgs_core::tap_archive::{
     format_tap_table_votable, offline_mirror_rows, parse_tap_response_body, sanitize_adql_query,
     split_table_into_galaxies_and_qsos, validate_tap_endpoint_url, GalaxyQsoCrossmatchResult,
     GalaxyQsoPairMatch, GalaxyTargetInput, QsoSightlineInput, TapPresetSpec, TapProviderSpec,
-    TapTableResult, DEFAULT_TAP_MAX_ROWS, MAX_TAP_ROWS,
+    TapTableResult, DEFAULT_TAP_MAX_ROWS, MAX_CROSSMATCH_DV_KMS, MAX_CROSSMATCH_GALAXIES,
+    MAX_CROSSMATCH_QSOS, MAX_CROSSMATCH_RHO_KPC, MAX_CROSSMATCH_ROWS, MAX_TAP_ROWS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -42,6 +43,7 @@ pub(crate) fn build_tap_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION))
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(crate::security::global_ip_dns_resolver())
         .timeout(LIVE_TAP_TIMEOUT)
         .build()
         .expect("failed to build redirect-safe TAP HTTP client")
@@ -649,6 +651,77 @@ fn default_max_dv_kms() -> f64 {
 pub async fn archive_crossmatch_pairs_handler(
     Json(req): Json<ArchiveCrossmatchPairsRequest>,
 ) -> Response {
+    if !req.max_rho_kpc.is_finite()
+        || req.max_rho_kpc <= 0.0
+        || req.max_rho_kpc > MAX_CROSSMATCH_RHO_KPC
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "max_rho_kpc must be finite and in (0, {MAX_CROSSMATCH_RHO_KPC}] kpc"
+                )
+            })),
+        )
+            .into_response();
+    }
+    if !req.max_dv_kms.is_finite()
+        || req.max_dv_kms <= 0.0
+        || req.max_dv_kms > MAX_CROSSMATCH_DV_KMS
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "max_dv_kms must be finite and in (0, {MAX_CROSSMATCH_DV_KMS}] km/s"
+                )
+            })),
+        )
+            .into_response();
+    }
+    if let Some(ref rows) = req.rows {
+        if rows.len() > MAX_CROSSMATCH_ROWS {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "Too many cross-match rows ({}, maximum allowed is {MAX_CROSSMATCH_ROWS})",
+                        rows.len()
+                    )
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(ref g) = req.galaxies {
+        if g.len() > MAX_CROSSMATCH_GALAXIES {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "Too many galaxies ({}, maximum allowed is {MAX_CROSSMATCH_GALAXIES})",
+                        g.len()
+                    )
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(ref q) = req.qsos {
+        if q.len() > MAX_CROSSMATCH_QSOS {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "Too many QSO sightlines ({}, maximum allowed is {MAX_CROSSMATCH_QSOS})",
+                        q.len()
+                    )
+                })),
+            )
+                .into_response();
+        }
+    }
+
     let (galaxies, qsos) = match (req.galaxies, req.qsos) {
         (Some(g), Some(q)) => (g, q),
         _ => {
@@ -661,6 +734,20 @@ pub async fn archive_crossmatch_pairs_handler(
             }
         }
     };
+
+    if galaxies.len() > MAX_CROSSMATCH_GALAXIES || qsos.len() > MAX_CROSSMATCH_QSOS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "Cross-match input exceeds limits (galaxies={}, max={MAX_CROSSMATCH_GALAXIES}; qsos={}, max={MAX_CROSSMATCH_QSOS})",
+                    galaxies.len(),
+                    qsos.len()
+                )
+            })),
+        )
+            .into_response();
+    }
 
     if galaxies.is_empty() || qsos.is_empty() {
         return (

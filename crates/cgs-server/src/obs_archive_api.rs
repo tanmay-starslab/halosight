@@ -451,6 +451,7 @@ fn build_obs_archive_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent("HaloSight-ObsArchiveFetcher/1.0")
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(crate::security::global_ip_dns_resolver())
         .timeout(Duration::from_secs(12))
         .build()
         .map_err(|e| format!("Failed to construct SSRF-safe HTTP client: {e}"))

@@ -33,7 +33,7 @@ use crate::voigt::{apply_photon_noise, convolve_lsf, SQRT_PI_E2_OVER_MEC};
 use crate::voigt_fit::{
     evaluate_voigt_transition_flux, fit_voigt_lm, lookup_line, AtomicLineEntry,
     TransitionFitOutput, TransitionSpectrumInput, VoigtComponentGuess, VoigtLmRequest,
-    LINE_ID_CATALOG,
+    LINE_ID_CATALOG, MAX_VOIGT_FIT_TRANSITIONS,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -1874,6 +1874,12 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
 
     if req.line_ids.is_empty() {
         return Err("Provide at least one transition line_id to deblend".into());
+    }
+    if req.line_ids.len() > MAX_VOIGT_FIT_TRANSITIONS {
+        return Err(format!(
+            "Too many transition line_ids ({}, maximum allowed is {MAX_VOIGT_FIT_TRANSITIONS})",
+            req.line_ids.len()
+        ));
     }
 
     let mut transitions: Vec<TransitionSpectrumInput> = Vec::new();
