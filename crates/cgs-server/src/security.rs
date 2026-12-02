@@ -91,6 +91,20 @@ fn is_global_unicast_v6(v6: Ipv6Addr) -> bool {
         );
         return is_global_unicast_v4(v4);
     }
+    // NAT64 local-use prefix (64:ff9b:1::/48, RFC 8215)
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 {
+        return false;
+    }
+    // 6to4 prefix (2002::/16, RFC 3056) embeds an IPv4 address in s[1..=2]
+    if s[0] == 0x2002 {
+        let v4 = Ipv4Addr::new(
+            (s[1] >> 8) as u8,
+            (s[1] & 0xff) as u8,
+            (s[2] >> 8) as u8,
+            (s[2] & 0xff) as u8,
+        );
+        return is_global_unicast_v4(v4);
+    }
     // Unique local (fc00::/7)
     if (s[0] & 0xfe00) == 0xfc00 {
         return false;
@@ -366,13 +380,21 @@ mod tests {
             "100::1",
             "64:ff9b::127.0.0.1",
             "64:ff9b::169.254.169.254",
+            "64:ff9b:1::1",
+            "2002:7f00:0001::1",
+            "2002:a9fe:a9fe::1",
         ] {
             let parsed: IpAddr = ip.parse().unwrap();
             assert!(!is_global_unicast_ip(parsed), "must block {ip}");
         }
 
         // Allowed public IPv6
-        for ip in ["2606:4700:4700::1111", "2001:4860:4860::8888", "::ffff:1.1.1.1"] {
+        for ip in [
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "::ffff:1.1.1.1",
+            "2002:0101:0101::1",
+        ] {
             let parsed: IpAddr = ip.parse().unwrap();
             assert!(is_global_unicast_ip(parsed), "must allow {ip}");
         }
@@ -466,7 +488,7 @@ mod tests {
         )
         .is_err());
 
-        // 3. Universal import rejects escaping symlink and outside file without leaking host path
+        // 3. Universal import rejects escaping symlink, leading '-', and outside file without leaking host path
         let err = crate::universal_import_api::validate_import_path_with_roots(
             &escaping_json_link.to_string_lossy(),
             &roots,
@@ -475,6 +497,11 @@ mod tests {
         .to_string();
         assert!(err.contains("outside allowed data roots"), "unexpected err: {err}");
         assert!(!err.contains("cgs-sec-fs-outside"), "must not leak symlink target dir: {err}");
+        assert!(
+            crate::universal_import_api::validate_import_path_with_roots("-evil.csv", &roots)
+                .is_err(),
+            "import validator must reject leading '-'"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
@@ -531,11 +558,12 @@ mod tests {
             .unwrap();
         assert_eq!(resp_gals.status(), StatusCode::BAD_REQUEST);
 
-        // Core cap check: pairs.len() <= MAX_CROSSMATCH_PAIRS even with 100x100 = 10,000 matching pairs
+        // Core cap check: retains globally lowest-rho MAX_CROSSMATCH_PAIRS and marks truncated
+        // Place a zero-impact-parameter pair at the very end to verify global selection (not first-N).
         let g100: Vec<cgs_core::tap_archive::GalaxyTargetInput> = (0..100)
             .map(|i| cgs_core::tap_archive::GalaxyTargetInput {
                 id: format!("g{i}"),
-                ra_deg: 10.0,
+                ra_deg: if i == 99 { 10.0 } else { 10.01 },
                 dec_deg: 10.0,
                 redshift: 0.2,
                 log_mstar: Some(10.0),
@@ -547,7 +575,7 @@ mod tests {
         let q100: Vec<cgs_core::tap_archive::QsoSightlineInput> = (0..100)
             .map(|i| cgs_core::tap_archive::QsoSightlineInput {
                 id: format!("q{i}"),
-                ra_deg: 10.0,
+                ra_deg: if i == 99 { 10.0 } else { 10.02 },
                 dec_deg: 10.0,
                 z_qso: 1.0,
                 z_abs: Some(0.2),
@@ -559,9 +587,16 @@ mod tests {
             })
             .collect();
         let xm = cgs_core::tap_archive::crossmatch_galaxy_qso_pairs(&g100, &q100, 1e9, 1e9, false);
-        assert!(
-            xm.pairs.len() <= cgs_core::tap_archive::MAX_CROSSMATCH_PAIRS,
+        assert_eq!(
+            xm.pairs.len(),
+            cgs_core::tap_archive::MAX_CROSSMATCH_PAIRS,
             "pairs must be capped at MAX_CROSSMATCH_PAIRS"
+        );
+        assert!(xm.truncated, "truncated must be true when matches exceed MAX_CROSSMATCH_PAIRS");
+        assert_eq!(xm.total_matched_pairs, 10_000);
+        assert_eq!(
+            xm.pairs[0].pair_id, "g99::q99",
+            "globally smallest rho_kpc pair at end of input must be retained"
         );
         assert!(xm.max_rho_kpc <= cgs_core::tap_archive::MAX_CROSSMATCH_RHO_KPC);
 

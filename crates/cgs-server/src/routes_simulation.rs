@@ -953,7 +953,7 @@ fn inspect_simulation_blocking(
     let path = match crate::tng_api::resolve_logical_tng_cutout_path(cache_root, trimmed) {
         Some(p) => p,
         None => {
-            let roots = crate::security::allowed_data_roots(Some(cache_root), false);
+            let roots = crate::security::allowed_data_roots(Some(cache_root), true);
             crate::security::validate_confined_local_path(trimmed, &roots, true)?
         }
     };
@@ -1197,7 +1197,7 @@ fn open_simulation_blocking(
     let path = match crate::tng_api::resolve_logical_tng_cutout_path(state.cache.root(), &clean) {
         Some(p) => p,
         None => {
-            let roots = crate::security::allowed_data_roots(Some(state.cache.root()), false);
+            let roots = crate::security::allowed_data_roots(Some(state.cache.root()), true);
             crate::security::validate_confined_local_path(&clean, &roots, true)?
         }
     };

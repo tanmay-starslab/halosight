@@ -67,7 +67,7 @@ fn sanitized_file_label(path: &Path) -> String {
 /// enforces the supported dataset extension allowlist and `MAX_IMPORT_FILE_BYTES` ceiling,
 /// and redacts filesystem paths to basename in error messages.
 fn validate_import_path(raw: &str) -> Result<PathBuf, UniversalImportError> {
-    let allowed_roots = crate::security::allowed_data_roots(None, false);
+    let allowed_roots = crate::security::allowed_data_roots(None, true);
     validate_import_path_with_roots(raw, &allowed_roots)
 }
 
@@ -84,6 +84,11 @@ pub(crate) fn validate_import_path_with_roots(
     if trimmed.contains('\0') {
         return Err(UniversalImportError::InvalidFormat(
             "Invalid import path: contains NUL byte".into(),
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(UniversalImportError::InvalidFormat(
+            "Invalid import path: leading '-' is not permitted".into(),
         ));
     }
 
@@ -120,6 +125,16 @@ pub(crate) fn validate_import_path_with_roots(
         return Err(UniversalImportError::InvalidFormat(format!(
             "Import path '{}' is outside allowed data roots",
             sanitized_file_label(&expanded)
+        )));
+    }
+    if canonical
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.starts_with('-'))
+    {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Invalid import path '{}': filename starting with '-' is not permitted",
+            sanitized_file_label(&canonical)
         )));
     }
 
