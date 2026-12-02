@@ -962,6 +962,27 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     ],
   },
   {
+    id: 'pyigm',
+    name: 'pyigm',
+    domain: 'absorption-lines',
+    domainLabel: 'IGM & CGM Statistics',
+    summary: 'H I column density distribution f(N_HI, X), cosmic incidence l(z) for pLLS/LLS/DLA, Worseck+14 mean free path, and radial CGM covering fraction.',
+    citation: 'Prochaska et al. (2017), pyigm/pyigm; Prochaska et al. (2014), MNRAS, 438, 476; Inoue et al. (2014), MNRAS, 442, 1805',
+    bibtex: `@misc{Prochaska2017pyigm,
+  author  = {Prochaska, J. Xavier and Tejos, Nicolas and Werk, Jessica K. and Burchett, Joseph N. and Fumagalli, Michele},
+  title   = {pyigm/pyigm: Software for the Analysis of the Intergalactic and Circumgalactic Medium},
+  year    = {2017},
+  doi     = {10.5281/zenodo.1045480}
+}`,
+    nativeEngineLabel: 'Instant Rust IGM/CGM CDDF & Covering Engine',
+    externalCodeName: 'pyigm (IGM / CGM)',
+    installCmd: 'pip install pyigm linetools astropy',
+    canonicalDeckFilename: 'run_pyigm.py',
+    supportsPopout: true,
+    deepLinkLabId: 'pyigm',
+    keywords: ['pyigm', 'igm', 'cgm', 'cddf', 'lls', 'plls', 'dla', 'mean free path', 'worseck', 'inoue', 'prochaska', 'cos-halos', 'covering fraction'],
+  },
+  {
     id: 'pianistpy',
     name: 'PIANISTpy',
     domain: 'dynamics',
@@ -1477,6 +1498,20 @@ export function generateCanonicalDeckPreview(
         `galaxy = pipes.galaxy(${JSON.stringify(targetStem)}, load_data, filt_list=filt_list)`,
         `fit = pipes.fit(galaxy, fit_instructions, run=${JSON.stringify(`${targetStem}_bagpipes`)})`,
         `fit.fit(verbose=False)`,
+      ].join('\n');
+
+    case 'pyigm':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import numpy as np`,
+        `from pyigm.fN.fnmodel import FNModel`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `fN_model = FNModel.default_model(use_mcmc=False)`,
+        `log_NHI = np.linspace(12.0, 22.0, 80)`,
+        `log_fN = fN_model.evaluate(log_NHI, ${z.toFixed(4)})`,
+        `l_lls = fN_model.calculate_lox(${z.toFixed(4)}, 17.2, 20.3)`,
+        `l_dla = fN_model.calculate_lox(${z.toFixed(4)}, 20.3, 22.5)`,
+        `lambda_mfp_w14 = 37.0 * ((1.0 + ${z.toFixed(4)}) / 5.0) ** (-5.4)`,
       ].join('\n');
 
     case 'pyneb':

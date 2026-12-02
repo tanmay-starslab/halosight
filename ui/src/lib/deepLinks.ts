@@ -217,6 +217,8 @@ const LAB_ALIAS_MAP: Readonly<Record<string, string>> = {
   galpy: 'galpy-gala',
   gala: 'galpy-gala',
   'galpy-toolkit': 'galpy-gala',
+  pyigm: 'pyigm',
+  'pyigm-toolkit': 'pyigm',
   linetools: 'linetools',
   'linetools-toolkit': 'linetools',
   'pypeit-linetools': 'linetools',

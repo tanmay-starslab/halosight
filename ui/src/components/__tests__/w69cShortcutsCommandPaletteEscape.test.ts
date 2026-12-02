@@ -46,6 +46,7 @@ const ALL_32_TOOLKIT_ACTIONS: ReadonlyArray<keyof CommandPaletteActions> = [
   'onOpenPhoebeToolkit',
   'onOpenPpxfToolkit',
   'onOpenProspectorToolkit',
+  'onOpenPyigmToolkit',
   'onOpenPynbodyToolkit',
   'onOpenPynebToolkit',
   'onOpenRadexToolkit',
