@@ -44,6 +44,7 @@ export type ToolkitGlassIconId =
   | 'mesa'
   | 'swift'
   | 'pyigm'
+  | 'pianistpy'
   | 'linetools';
 
 interface GlassPalette {
@@ -919,6 +920,40 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <circle cx="23.5" cy="18.5" r="1.4" fill="#ffffff"/>
      <circle cx="29.5" cy="18.5" r="1.25" fill="#c4b5fd"/>`,
   ),
+  // 31. PIANISTpy — Anisotropic Phase-Space-Truncated Halo & N-Body Velocity Ellipsoid
+  pianistpy: buildGlassIcon(
+    'pianistpy',
+    {
+      bg0: '#1b1d4e',
+      bg1: '#0f1333',
+      bg2: '#07091b',
+      glow: '#818cf8',
+      rim0: '#a5b4fc',
+      rim1: '#38bdf8',
+      bounce: '#f59e0b',
+    },
+    `<radialGradient id="hstk-pianistpy-core" cx="0.5" cy="0.5" r="0.5">
+       <stop offset="0%" stop-color="#ffffff"/>
+       <stop offset="35%" stop-color="#a5b4fc"/>
+       <stop offset="72%" stop-color="#6366f1" stop-opacity="0.55"/>
+       <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+     </radialGradient>
+     <linearGradient id="hstk-pianistpy-orb" x1="10" y1="10" x2="38" y2="38" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8"/>
+       <stop offset="50%" stop-color="#c084fc"/>
+       <stop offset="100%" stop-color="#fbbf24"/>
+     </linearGradient>`,
+    `<circle cx="24" cy="24.5" r="14.5" stroke="#94a3b8" stroke-opacity="0.48" stroke-width="1.15" stroke-dasharray="2.4 2.2"/>
+     <ellipse cx="24" cy="24.5" rx="13.5" ry="4.8" transform="rotate(-28 24 24.5)" stroke="url(#hstk-pianistpy-orb)" stroke-opacity="0.92" stroke-width="1.45"/>
+     <ellipse cx="24" cy="24.5" rx="13.5" ry="4.8" transform="rotate(32 24 24.5)" stroke="url(#hstk-pianistpy-orb)" stroke-opacity="0.78" stroke-width="1.3"/>
+     <ellipse cx="24" cy="24.5" rx="12.2" ry="4.2" transform="rotate(90 24 24.5)" stroke="#38bdf8" stroke-opacity="0.6" stroke-width="1.15"/>
+     <circle cx="24" cy="24.5" r="7.2" fill="url(#hstk-pianistpy-core)"/>
+     <circle cx="14.2" cy="18.2" r="1.5" fill="#38bdf8"/>
+     <circle cx="33.8" cy="30.6" r="1.5" fill="#fbbf24"/>
+     <circle cx="32.4" cy="17.0" r="1.35" fill="#c084fc"/>
+     <circle cx="15.8" cy="31.8" r="1.35" fill="#7dd3fc"/>
+     <circle cx="24" cy="24.5" r="2.2" fill="#ffffff"/>`,
+  ),
   linetools: buildGlassIcon(
     'linetools',
     {
@@ -1018,6 +1053,8 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'mesa-toolkit': 'mesa',
   'swift-swiftsimio': 'swift',
   'pyigm-toolkit': 'pyigm',
+  'pianistpy-toolkit': 'pianistpy',
+  'pianistpy-studio': 'pianistpy',
   'linetools-toolkit': 'linetools',
 };
 

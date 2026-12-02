@@ -246,6 +246,10 @@ const LAB_ALIAS_MAP: Readonly<Record<string, string>> = {
   swiftsimio: 'swift',
   'swift-simio': 'swift',
   'swift-toolkit': 'swift',
+  pianistpy: 'pianistpy',
+  'pianistpy-toolkit': 'pianistpy',
+  'pianistpy-studio': 'pianistpy',
+  pianist: 'pianistpy',
 };
 
 export interface ParsedDeepLinkParams {

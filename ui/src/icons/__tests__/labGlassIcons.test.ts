@@ -41,6 +41,7 @@ const TOOLKIT_CATALOG_IDS = new Set([
   'halotools',
   'rockstar-toolkit',
   'pyigm',
+  'pianistpy',
   'linetools',
 ]);
 
