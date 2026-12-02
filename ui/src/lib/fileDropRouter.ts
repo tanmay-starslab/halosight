@@ -1,5 +1,6 @@
 import type { WorkspaceId } from '../state/workspaceRouter';
 import type { IonSpectrum } from '../types';
+import type { WcsParams, WcsProjection } from './fitsObservatoryMath';
 
 export const MAX_DROPPED_FITS_BYTES = 128 * 1024 * 1024;
 export const MAX_DROPPED_TEXT_BYTES = 16 * 1024 * 1024;
@@ -44,6 +45,13 @@ export interface ParsedSimpleFits2D {
   raDeg?: number;
   decDeg?: number;
   pixScaleArcsec?: number;
+  pixScaleKpc?: number;
+  redshift?: number;
+  ctype1?: string;
+  ctype2?: string;
+  cunit1?: string;
+  cunit2?: string;
+  wcs?: WcsParams;
 }
 
 export interface ParsedSpectrumTable {
@@ -320,15 +328,171 @@ export function parseSimpleFits2D(buffer: ArrayBuffer, fallbackName = 'Dropped F
     return trimmed || fallback;
   };
 
-  const crval1 = Number(headers.get('CRVAL1'));
-  const crval2 = Number(headers.get('CRVAL2'));
-  const cdelt1 = Number(headers.get('CDELT1'));
-  const cd11 = Number(headers.get('CD1_1'));
-  const degPerPix = Number.isFinite(cdelt1) && cdelt1 !== 0
-    ? Math.abs(cdelt1)
-    : Number.isFinite(cd11) && cd11 !== 0
-      ? Math.abs(cd11)
-      : undefined;
+  const parseFinite = (key: string): number | undefined => {
+    const raw = headers.get(key);
+    if (raw === undefined) return undefined;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : undefined;
+  };
+
+  const ctype1 = stripQuotes(headers.get('CTYPE1'), '');
+  const ctype2 = stripQuotes(headers.get('CTYPE2'), '');
+  const cunit1 = stripQuotes(headers.get('CUNIT1'), '');
+  const cunit2 = stripQuotes(headers.get('CUNIT2'), '');
+  const redshiftRaw = parseFinite('REDSHIFT') ?? parseFinite('Z');
+  const redshift = redshiftRaw !== undefined && redshiftRaw >= 0 ? redshiftRaw : undefined;
+
+  const physicalUnitToKpc = (u: string): number | undefined => {
+    const norm = u.trim().toLowerCase();
+    if (norm === 'kpc') return 1;
+    if (norm === 'pc') return 1e-3;
+    if (norm === 'mpc') return 1e3;
+    return undefined;
+  };
+
+  const angularUnitToDeg = (u: string): number | undefined => {
+    const norm = u.trim().toLowerCase();
+    if (norm === '' || norm === 'deg' || norm === 'degree' || norm === 'degrees') return 1;
+    if (norm === 'arcsec' || norm === 'arcsecond' || norm === 'arcseconds' || norm === '"') {
+      return 1 / 3600;
+    }
+    if (norm === 'arcmin' || norm === 'arcminute' || norm === 'arcminutes' || norm === "'") {
+      return 1 / 60;
+    }
+    if (norm === 'rad' || norm === 'radian' || norm === 'radians') {
+      return 180 / Math.PI;
+    }
+    return undefined;
+  };
+
+  const inferProjection = (ct1: string, ct2: string): WcsProjection => {
+    const combined = `${ct1.toUpperCase()} ${ct2.toUpperCase()}`;
+    if (combined.includes('-SIN')) return 'SIN';
+    if (combined.includes('-CAR')) return 'CAR';
+    return 'TAN';
+  };
+
+  const kpcFactor1 = physicalUnitToKpc(cunit1);
+  const kpcFactor2 = physicalUnitToKpc(cunit2);
+  const ctype1Up = ctype1.toUpperCase();
+  const ctype2Up = ctype2.toUpperCase();
+  const isPhysicalCartesian =
+    kpcFactor1 !== undefined ||
+    kpcFactor2 !== undefined ||
+    ctype1Up.startsWith('OFFSET') ||
+    ctype2Up.startsWith('OFFSET') ||
+    ctype1Up.startsWith('LINEAR') ||
+    ctype2Up.startsWith('LINEAR');
+
+  const crpix1 = parseFinite('CRPIX1') ?? (naxis1 + 1) * 0.5;
+  const crpix2 = parseFinite('CRPIX2') ?? (naxis2 + 1) * 0.5;
+  const crval1Raw = parseFinite('CRVAL1');
+  const crval2Raw = parseFinite('CRVAL2');
+  const cd11Raw = parseFinite('CD1_1');
+  const cd12Raw = parseFinite('CD1_2');
+  const cd21Raw = parseFinite('CD2_1');
+  const cd22Raw = parseFinite('CD2_2');
+  const hasCdMatrix =
+    cd11Raw !== undefined ||
+    cd12Raw !== undefined ||
+    cd21Raw !== undefined ||
+    cd22Raw !== undefined;
+  const cdelt1Raw = parseFinite('CDELT1');
+  const cdelt2Raw = parseFinite('CDELT2');
+
+  let raDeg: number | undefined;
+  let decDeg: number | undefined;
+  let pixScaleArcsec: number | undefined;
+  let pixScaleKpc: number | undefined;
+  let wcs: WcsParams | undefined;
+
+  if (isPhysicalCartesian) {
+    const f1 = kpcFactor1 ?? kpcFactor2 ?? 1;
+    const f2 = kpcFactor2 ?? kpcFactor1 ?? 1;
+    if (hasCdMatrix) {
+      const c11 = (cd11Raw ?? 0) * f1;
+      const c12 = (cd12Raw ?? 0) * f1;
+      const c21 = (cd21Raw ?? 0) * f2;
+      const c22 = (cd22Raw ?? 0) * f2;
+      const sx = Math.hypot(c11, c21);
+      const sy = Math.hypot(c12, c22);
+      const scale = sx > 0 && sy > 0 ? Math.sqrt(sx * sy) : sx || sy;
+      if (scale > 0) pixScaleKpc = scale;
+    } else if (cdelt1Raw !== undefined || cdelt2Raw !== undefined) {
+      const sx = Math.abs((cdelt1Raw ?? cdelt2Raw ?? 0) * f1);
+      const sy = Math.abs((cdelt2Raw ?? cdelt1Raw ?? 0) * f2);
+      const scale = sx > 0 && sy > 0 ? Math.sqrt(sx * sy) : sx || sy;
+      if (scale > 0) pixScaleKpc = scale;
+    }
+  } else {
+    const deg1 = angularUnitToDeg(cunit1) ?? 1;
+    const deg2 = angularUnitToDeg(cunit2) ?? 1;
+    raDeg = crval1Raw !== undefined ? crval1Raw * deg1 : undefined;
+    decDeg = crval2Raw !== undefined ? crval2Raw * deg2 : undefined;
+
+    let degPerPix: number | undefined;
+    if (hasCdMatrix) {
+      const cd1_1 = (cd11Raw ?? 0) * deg1;
+      const cd1_2 = (cd12Raw ?? 0) * deg1;
+      const cd2_1 = (cd21Raw ?? 0) * deg2;
+      const cd2_2 = (cd22Raw ?? 0) * deg2;
+      const sx = Math.hypot(cd1_1, cd2_1);
+      const sy = Math.hypot(cd1_2, cd2_2);
+      const scale = sx > 0 && sy > 0 ? Math.sqrt(sx * sy) : sx || sy;
+      if (scale > 0) {
+        degPerPix = scale;
+        if (raDeg !== undefined && decDeg !== undefined) {
+          wcs = {
+            projection: inferProjection(ctype1, ctype2),
+            crpix1,
+            crpix2,
+            crval1: raDeg,
+            crval2: decDeg,
+            cd1_1,
+            cd1_2,
+            cd2_1,
+            cd2_2,
+          };
+        }
+      }
+    } else if (cdelt1Raw !== undefined || cdelt2Raw !== undefined) {
+      const cdelt1 =
+        cdelt1Raw !== undefined
+          ? cdelt1Raw * deg1
+          : cdelt2Raw !== undefined
+            ? -Math.abs(cdelt2Raw * deg2)
+            : 0;
+      const cdelt2 =
+        cdelt2Raw !== undefined
+          ? cdelt2Raw * deg2
+          : cdelt1Raw !== undefined
+            ? Math.abs(cdelt1Raw * deg1)
+            : 0;
+      const sx = Math.abs(cdelt1);
+      const sy = Math.abs(cdelt2);
+      const scale = sx > 0 && sy > 0 ? Math.sqrt(sx * sy) : sx || sy;
+      if (scale > 0) {
+        degPerPix = scale;
+        if (raDeg !== undefined && decDeg !== undefined) {
+          wcs = {
+            projection: inferProjection(ctype1, ctype2),
+            crpix1,
+            crpix2,
+            crval1: raDeg,
+            crval2: decDeg,
+            cdelt1,
+            cdelt2,
+            pc1_1: parseFinite('PC1_1'),
+            pc1_2: parseFinite('PC1_2'),
+            pc2_1: parseFinite('PC2_1'),
+            pc2_2: parseFinite('PC2_2'),
+            crota2: parseFinite('CROTA2'),
+          };
+        }
+      }
+    }
+    pixScaleArcsec = degPerPix ? degPerPix * 3600 : undefined;
+  }
 
   return {
     width: naxis1,
@@ -337,9 +501,16 @@ export function parseSimpleFits2D(buffer: ArrayBuffer, fallbackName = 'Dropped F
     bitpix,
     objectName: stripQuotes(headers.get('OBJECT'), fallbackName),
     bunit: stripQuotes(headers.get('BUNIT'), 'counts'),
-    raDeg: Number.isFinite(crval1) ? crval1 : undefined,
-    decDeg: Number.isFinite(crval2) ? crval2 : undefined,
-    pixScaleArcsec: degPerPix ? degPerPix * 3600 : undefined,
+    raDeg,
+    decDeg,
+    pixScaleArcsec,
+    pixScaleKpc,
+    redshift,
+    ctype1: ctype1 || undefined,
+    ctype2: ctype2 || undefined,
+    cunit1: cunit1 || undefined,
+    cunit2: cunit2 || undefined,
+    wcs,
   };
 }
 

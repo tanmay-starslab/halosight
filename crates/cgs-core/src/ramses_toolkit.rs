@@ -23,10 +23,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
-use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-use std::thread;
 use std::time::{Duration, Instant};
 
 // --- Exact CGS & Astrophysical Constants ---
@@ -462,49 +460,12 @@ fn sanitize_version_token(raw: &str) -> Option<String> {
 
 /// Run a read-only subprocess with a strict deadline, killing and reaping on timeout.
 fn run_command_bounded(program: &str, args: &[&str], deadline: Instant) -> Option<(bool, String)> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return None;
-    }
-
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let poll_step = Duration::from_millis(15);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut buf = String::new();
-                if let Some(stdout) = child.stdout.take() {
-                    let _ = stdout.take(4096).read_to_string(&mut buf);
-                }
-                return Some((status.success(), buf));
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                let sleep_for = deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(poll_step);
-                if !sleep_for.is_zero() {
-                    thread::sleep(sleep_for);
-                }
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let output =
+        crate::subprocess_probe::run_bounded_command_until(&mut cmd, deadline, 4096, 0).ok()?;
+    let buf = String::from_utf8_lossy(&output.stdout).into_owned();
+    Some((output.status.success(), buf))
 }
 
 fn python_probe_candidates_from_env(cgs_python: Option<&str>) -> Vec<String> {

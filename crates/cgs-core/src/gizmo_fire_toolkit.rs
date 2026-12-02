@@ -27,8 +27,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
-use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1151,41 +1150,19 @@ print(json.dumps({
     "h5py": pkg_ver("h5py"),
 }))"#;
 
-    let mut child = Command::new("python3")
-        .args(["-I", "-c", PROBE_SCRIPT])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let mut stdout = child.stdout.take()?;
-                let mut buf = Vec::new();
-                stdout.read_to_end(&mut buf).ok()?;
-                return serde_json::from_slice::<PyBridgeProbeJson>(&buf).ok();
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+    let mut cmd = Command::new("python3");
+    cmd.args(["-I", "-c", PROBE_SCRIPT]);
+    let output = crate::subprocess_probe::run_bounded_command_timeout(
+        &mut cmd,
+        timeout,
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        0,
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
     }
+    serde_json::from_slice::<PyBridgeProbeJson>(&output.stdout).ok()
 }
 
 /// Detect local `gizmo_analysis` / `fire_studio` Python availability with a 60 s TTL cache

@@ -32,6 +32,7 @@ import {
   evalStretchValue,
   type Map2DDescriptor,
   Observatory2DInspector,
+  planck18KpcPerArcsec,
   prepareStretchContext,
 } from './Observatory2DInspector';
 
@@ -778,6 +779,17 @@ export class FitsWorkspace {
       this.syncCtrl.onFitsLoaded(file.name);
       this.syncToolbarUi();
       this.opts.onFitsChange?.(file.name);
+      const fitsRedshift = parsed.redshift ?? store.get().activeObject.redshift;
+      let halfExtentKpc = Math.max(10, Math.max(parsed.width, parsed.height) * 0.25);
+      if (parsed.pixScaleKpc && parsed.pixScaleKpc > 0) {
+        halfExtentKpc = Math.max(0.1, Math.max(parsed.width, parsed.height) * 0.5 * parsed.pixScaleKpc);
+      } else if (parsed.pixScaleArcsec && parsed.pixScaleArcsec > 0) {
+        const kpcPerArcsec = planck18KpcPerArcsec(fitsRedshift, 20);
+        halfExtentKpc = Math.max(
+          0.1,
+          Math.max(parsed.width, parsed.height) * 0.5 * parsed.pixScaleArcsec * kpcPerArcsec,
+        );
+      }
       this.currentMap = {
         width: parsed.width,
         height: parsed.height,
@@ -785,10 +797,11 @@ export class FitsWorkspace {
         yUp: true,
         unit: formatMapUnitUnicode(parsed.bunit),
         label: parsed.objectName,
-        halfExtentKpc: Math.max(10, parsed.width * 0.25),
-        redshift: store.get().activeObject.redshift,
+        halfExtentKpc,
+        redshift: fitsRedshift,
         raDeg: parsed.raDeg,
         decDeg: parsed.decDeg,
+        wcs: parsed.wcs,
       };
       this.updateHeaderMeta();
       this.inspector.onMapDataUpdated();

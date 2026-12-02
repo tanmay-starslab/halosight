@@ -475,4 +475,39 @@ describe('fitsObservatoryMath: Circular & Annular Aperture Photometry', () => {
     assert.ok(Math.abs(cleanPhot.netFlux - 810.0) < 1e-9);
     assert.equal(cleanPhot.skySigma, 0);
   });
+
+  it('CAR projection applies spherical Euler rotation / 1/cos(dec) at high declination', () => {
+    const crval1 = 180.0;
+    const crval2 = 60.0; // cos(60 deg) = 0.5
+    const stepDeg = 0.01;
+    const carWcs: WcsParams = {
+      projection: 'CAR',
+      crpix1: 50.5,
+      crpix2: 50.5,
+      crval1,
+      crval2,
+      cdelt1: -stepDeg,
+      cdelt2: stepDeg,
+    };
+    const tanWcs: WcsParams = { ...carWcs, projection: 'TAN' };
+
+    // 10 pixels East (dx = -10 => xi = +0.10 deg) should shift RA by ~0.10 / cos(60) = +0.20 deg
+    const skyCar = pixelToSky(carWcs, 39.5, 49.5);
+    const skyTan = pixelToSky(tanWcs, 39.5, 49.5);
+    assert.ok(skyCar !== null && skyTan !== null);
+    const dRaCar = skyCar.raDeg - crval1;
+    const dRaTan = skyTan.raDeg - crval1;
+    assert.ok(
+      Math.abs(dRaCar - 0.2) < 1e-3,
+      `CAR dRA at Dec=+60 deg should be ~0.20 deg (xi/cos(60)), got ${dRaCar}`,
+    );
+    assert.ok(
+      Math.abs(dRaCar - dRaTan) < 1e-4,
+      `CAR and TAN small-angle dRA at Dec=+60 deg should agree: CAR=${dRaCar}, TAN=${dRaTan}`,
+    );
+    const back = skyToPixel(carWcs, skyCar.raDeg, skyCar.decDeg);
+    assert.ok(back !== null);
+    assert.ok(Math.abs(back.x - 39.5) < 1e-9);
+    assert.ok(Math.abs(back.y - 49.5) < 1e-9);
+  });
 });
