@@ -1032,6 +1032,7 @@ export class AgentDashboardModal {
     this.el.setAttribute('aria-hidden', 'true');
     if (!this.openState) return;
     this.openState = false;
+    this.orcaPanel?.unmount();
     this.abortActiveRequests();
     this.refreshSeq += 1;
     this.el.hidden = true;
@@ -1048,6 +1049,7 @@ export class AgentDashboardModal {
   destroy(): void {
     this.destroyed = true;
     this.openState = false;
+    this.orcaPanel?.unmount();
     this.abortActiveRequests();
     this.refreshSeq += 1;
     this.unsubSettings?.();
@@ -1242,6 +1244,9 @@ export class AgentDashboardModal {
   }
 
   private renderBody(): void {
+    if (this.activeTab !== 'orchestrator') {
+      this.orcaPanel?.unmount();
+    }
     this.bodyEl.innerHTML = '';
     this.bodyEl.setAttribute('data-active-tab', this.activeTab);
     this.bodyEl.setAttribute('aria-labelledby', agentDashboardTabId(this.activeTab));

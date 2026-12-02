@@ -319,6 +319,10 @@ export class AstroOrcaPanel {
     }
   }
 
+  unmount(): void {
+    this.containerEl = null;
+  }
+
   async refresh(): Promise<void> {
     this.busy = true;
     this.errorMessage = '';

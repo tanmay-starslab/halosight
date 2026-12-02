@@ -268,5 +268,61 @@ describe('AstroOrcaPanel (Phase A5 Multi-Agent Science DAG Orchestrator)', () =>
       modalSrc.includes("label: 'Orchestrator DAG'"),
       'AgentDashboardModal must expose Orchestrator DAG tab',
     );
+    assert.ok(
+      modalSrc.includes('this.orcaPanel?.unmount()'),
+      'AgentDashboardModal must unmount AstroOrcaPanel when switching tabs or closing',
+    );
+  });
+
+  it('prevents stale in-flight refresh from overwriting another tab after unmount()', async () => {
+    let resolveTemplates!: (res: Response) => void;
+    let resolveDags!: (res: Response) => void;
+    const mockFetch: typeof fetch = (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/orchestrator/templates')) {
+        return new Promise<Response>((r) => {
+          resolveTemplates = r;
+        });
+      }
+      return new Promise<Response>((r) => {
+        resolveDags = r;
+      });
+    };
+
+    let html = '';
+    let renderWrites = 0;
+    const fakeContainer = {
+      get innerHTML() {
+        return html;
+      },
+      set innerHTML(val: string) {
+        html = val;
+        renderWrites += 1;
+      },
+      append() {},
+    } as unknown as HTMLElement;
+
+    const panel = new AstroOrcaPanel({
+      apiBase: 'http://127.0.0.1:8790',
+      fetchImpl: mockFetch,
+    });
+
+    // Kick off in-flight refresh, attach container as if mounted, then unmount on tab switch.
+    const refreshPromise = panel.refresh();
+    (panel as unknown as { containerEl: HTMLElement | null }).containerEl = fakeContainer;
+    panel.unmount();
+    fakeContainer.innerHTML = '<div data-tasks-pane>Tasks Tab</div>';
+    const writesAfterTabSwitch = renderWrites;
+
+    resolveTemplates(new Response(JSON.stringify({ templates: [] }), { status: 200 }));
+    resolveDags(new Response(JSON.stringify({ dags: [] }), { status: 200 }));
+    await refreshPromise;
+
+    assert.equal(
+      renderWrites,
+      writesAfterTabSwitch,
+      'stale refresh must not re-render into container after unmount()',
+    );
+    assert.equal(fakeContainer.innerHTML, '<div data-tasks-pane>Tasks Tab</div>');
   });
 });

@@ -907,8 +907,14 @@ pub fn advance_dag(dag: &mut WorkflowDag) {
                 .is_some_and(|g| g.required && g.status == ApprovalDecision::Pending);
 
             if needs_approval {
+                let dag_id_clone = dag.id.clone();
                 let node = &mut dag.nodes[node_idx];
-                node.input_artifacts = upstream_artifacts;
+                node.started_at_ms = Some(ts);
+                node.input_artifacts = upstream_artifacts.clone();
+                let artifact =
+                    synthesize_node_artifact(&dag_id_clone, node, &upstream_artifacts, ts);
+                let summary = artifact.summary.clone();
+                node.output_artifact = Some(artifact);
                 node.status = NodeStatus::PendingApproval;
                 node.worker_state = WorkerState::WaitingApproval;
                 let prompt = node
@@ -920,7 +926,9 @@ pub fn advance_dag(dag: &mut WorkflowDag) {
                     timestamp_ms: ts,
                     node_id: Some(node_id.clone()),
                     event: "pending_approval".to_string(),
-                    message: format!("Paused at approval gate: {prompt}"),
+                    message: format!(
+                        "Produced candidate artifact for review ({summary}). Paused at approval gate: {prompt}"
+                    ),
                 });
                 made_progress = true;
                 continue;
@@ -1075,6 +1083,17 @@ impl AgentOrchestratorState {
             };
 
         let mut nodes = build_nodes_from_specs(node_specs);
+        let edges: Vec<DagEdge> = edges
+            .into_iter()
+            .map(|e| DagEdge {
+                from: e.from.trim().to_string(),
+                to: e.to.trim().to_string(),
+                artifact_key: e
+                    .artifact_key
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty()),
+            })
+            .collect();
         let topological_order = kahn_topological_sort(&nodes, &edges).map_err(|err| {
             let mut body = json!({
                 "error": err.message(),
@@ -1225,6 +1244,7 @@ impl AgentOrchestratorState {
             .to_string();
 
         if req.approved {
+            let dag_id_clone = dag.id.clone();
             let node = &mut dag.nodes[node_idx];
             if let Some(gate) = node.approval_gate.as_mut() {
                 gate.status = ApprovalDecision::Approved;
@@ -1232,17 +1252,48 @@ impl AgentOrchestratorState {
                 gate.decided_at_ms = Some(ts);
                 gate.note = req.note.clone();
             }
-            node.status = NodeStatus::Ready;
-            node.worker_state = WorkerState::Idle;
+            if node.output_artifact.is_none() {
+                let upstream_artifacts = node.input_artifacts.clone();
+                let artifact =
+                    synthesize_node_artifact(&dag_id_clone, node, &upstream_artifacts, ts);
+                node.output_artifact = Some(artifact);
+            }
+            if node.started_at_ms.is_none() {
+                node.started_at_ms = Some(ts);
+            }
+            node.status = NodeStatus::Completed;
+            node.worker_state = WorkerState::Completed;
+            node.completed_at_ms = Some(ts);
+            let node_label = node.label.clone();
             dag.execution_log.push(ExecutionLogEntry {
                 timestamp_ms: ts,
                 node_id: Some(node_id.to_string()),
                 event: "gate_approved".to_string(),
-                message: format!("Approval gate approved by {decided_by}."),
+                message: format!(
+                    "Approval gate for '{node_label}' approved by {decided_by}; artifact released to downstream nodes."
+                ),
             });
             if req.auto_resume {
                 advance_dag(dag);
             } else {
+                let any_pending_approval = dag
+                    .nodes
+                    .iter()
+                    .any(|n| n.status == NodeStatus::PendingApproval);
+                let all_completed = dag
+                    .nodes
+                    .iter()
+                    .all(|n| n.status == NodeStatus::Completed);
+                if all_completed {
+                    dag.status = WorkerState::Completed;
+                    dag.worker_state = WorkerState::Completed;
+                } else if any_pending_approval {
+                    dag.status = WorkerState::WaitingApproval;
+                    dag.worker_state = WorkerState::WaitingApproval;
+                } else {
+                    dag.status = WorkerState::Idle;
+                    dag.worker_state = WorkerState::Idle;
+                }
                 dag.ready_nodes = compute_ready_nodes(dag);
                 dag.updated_at_ms = ts;
             }
@@ -1481,9 +1532,15 @@ mod tests {
         assert_eq!(voigt.worker_state, WorkerState::WaitingApproval);
         assert_eq!(voigt.input_artifacts.len(), 1);
         assert_eq!(voigt.input_artifacts[0].node_id, "trident-cos");
+        // Candidate artifact must be produced before human approval so the astronomer can inspect it.
+        let candidate_voigt_art = voigt
+            .output_artifact
+            .as_ref()
+            .expect("gated node must produce candidate output artifact prior to approval");
+        assert_eq!(candidate_voigt_art.kind, "voigt_components");
         assert_eq!(cloudy.status, NodeStatus::Pending);
 
-        // Approve voigtfit-components -> completes remaining nodes.
+        // Approve voigtfit-components -> releases reviewed artifact and completes remaining nodes.
         let finished = state
             .approve_node(
                 &dag.id,
@@ -1499,9 +1556,50 @@ mod tests {
         assert_eq!(finished.status, WorkerState::Completed);
         assert_eq!(finished.worker_state, WorkerState::Completed);
         assert!(finished.nodes.iter().all(|n| n.status == NodeStatus::Completed));
+        let finished_cloudy = finished
+            .nodes
+            .iter()
+            .find(|n| n.id == "cloudy-ionization")
+            .unwrap();
+        assert_eq!(finished_cloudy.input_artifacts.len(), 1);
+        assert_eq!(finished_cloudy.input_artifacts[0].id, candidate_voigt_art.id);
         let fig = finished.nodes.iter().find(|n| n.id == "publication-figure").unwrap();
         assert_eq!(fig.input_artifacts.len(), 2);
         assert!(fig.output_artifact.is_some());
+    }
+
+    #[test]
+    fn normalizes_whitespace_edge_endpoints_before_scheduling() {
+        let state = AgentOrchestratorState::new();
+        let dag = state
+            .create_dag(CreateDagRequest {
+                template_id: None,
+                name: Some("Whitespace Edge Normalization".to_string()),
+                description: None,
+                nodes: Some(vec![
+                    make_node(" parent ", "yt", false),
+                    make_node(" child ", "trident", false),
+                ]),
+                edges: Some(vec![DagEdge {
+                    from: " parent ".to_string(),
+                    to: " child ".to_string(),
+                    artifact_key: Some(" ray_profile ".to_string()),
+                }]),
+            })
+            .expect("create dag with padded edge endpoints");
+
+        assert_eq!(dag.edges.len(), 1);
+        assert_eq!(dag.edges[0].from, "parent");
+        assert_eq!(dag.edges[0].to, "child");
+        assert_eq!(dag.edges[0].artifact_key.as_deref(), Some("ray_profile"));
+        // Only root 'parent' should be initially ready; 'child' must wait on 'parent'.
+        assert_eq!(dag.ready_nodes, vec!["parent".to_string()]);
+
+        let finished = state.run_dag(&dag.id).expect("run normalized dag");
+        assert_eq!(finished.status, WorkerState::Completed);
+        let child = finished.nodes.iter().find(|n| n.id == "child").unwrap();
+        assert_eq!(child.input_artifacts.len(), 1);
+        assert_eq!(child.input_artifacts[0].node_id, "parent");
     }
 
     #[test]
