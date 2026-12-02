@@ -434,7 +434,8 @@ def test_new_typed_sdk_wrappers_and_slug_validation() -> None:
 def test_toolkit_status_routes_all_33_toolkits_including_bridge_and_engines() -> None:
     from cgs_client import CANONICAL_TOOLKIT_SLUGS, TOOLKIT_STATUS_SUBPATH
 
-    assert len(CANONICAL_TOOLKIT_SLUGS) == 35
+    assert len(CANONICAL_TOOLKIT_SLUGS) == 36
+    assert "msaexp" in CANONICAL_TOOLKIT_SLUGS
     assert "pyigm" in CANONICAL_TOOLKIT_SLUGS
     assert "pianistpy" in CANONICAL_TOOLKIT_SLUGS
     assert "thor" in CANONICAL_TOOLKIT_SLUGS
@@ -466,12 +467,30 @@ def test_toolkit_status_routes_all_33_toolkits_including_bridge_and_engines() ->
     assert "/api/toolkits/skirt/engines" in seen_paths
     assert "/api/toolkits/eazy-sextractor/engines" in seen_paths
     assert "/api/toolkits/cloudy/status" in seen_paths
+    assert "/api/toolkits/msaexp/status" in seen_paths
     assert "/api/toolkits/pyigm/status" in seen_paths
     assert "/api/toolkits/pianistpy/status" in seen_paths
     assert "/api/toolkits/linetools/status" in seen_paths
     assert "/api/toolkits/thor/status" in seen_paths
     assert "/api/toolkits/voigtfit/status" in seen_paths
-    assert len(seen_paths) == 35
+    assert len(seen_paths) == 36
+
+    run_calls: list[tuple[str, str, Any]] = []
+
+    def fake_run(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        run_calls.append((method, path, body))
+        return {"z_spec": 7.2}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_run):
+        c.msaexp_status()
+        c.run_msaexp(grating="prism_clear", true_redshift=7.2)
+
+    assert run_calls[0] == ("GET", "/api/toolkits/msaexp/status", None)
+    assert run_calls[1] == (
+        "POST",
+        "/api/toolkits/msaexp/run",
+        {"grating": "prism_clear", "true_redshift": 7.2},
+    )
 
 
 def test_thor_convenience_methods() -> None:

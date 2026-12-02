@@ -42,6 +42,7 @@ const ALL_32_TOOLKIT_ACTIONS: ReadonlyArray<keyof CommandPaletteActions> = [
   'onOpenHalotoolsToolkit',
   'onOpenLenstronomyToolkit',
   'onOpenMesaToolkit',
+  'onOpenMsaexpToolkit',
   'onOpenPhoebeToolkit',
   'onOpenPpxfToolkit',
   'onOpenProspectorToolkit',
