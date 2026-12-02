@@ -182,11 +182,29 @@ describe('ClusterWorkbenchPanel (Phase A4 HPC / Slurm Orchestrator)', () => {
     await panel.refreshStatus();
     assert.equal(reportedJobs, 0);
     assert.equal(panel.getActiveJobCount(), 0);
+    assert.equal(panel.hasCurrentPreview(), false);
+
+    // Submit without a generated preview must be blocked even if confirmChecked is set
+    const beforeNoPreview = calls.length;
+    (panel as unknown as { confirmChecked: boolean }).confirmChecked = true;
+    await panel.submitBatchJob();
+    assert.equal(calls.length, beforeNoPreview);
 
     await panel.requestPreview();
+    assert.equal(panel.hasCurrentPreview(), true);
     assert.ok(calls.some((c) => c.url.endsWith('/api/cluster/sbatch/preview') && c.method === 'POST'));
 
-    // Unconfirmed submit must be blocked client-side without issuing POST
+    // Mutating the draft after preview invalidates preview and blocks submit until regenerated
+    (panel as unknown as { draft: { memGb: number } }).draft.memGb = 128;
+    assert.equal(panel.hasCurrentPreview(), false);
+    const beforeStale = calls.length;
+    (panel as unknown as { confirmChecked: boolean }).confirmChecked = true;
+    await panel.submitBatchJob();
+    assert.equal(calls.length, beforeStale);
+
+    // Regenerate preview for updated draft, verify unconfirmed submit is still blocked
+    await panel.requestPreview();
+    assert.equal(panel.hasCurrentPreview(), true);
     const beforeBlocked = calls.length;
     await panel.submitBatchJob();
     assert.equal(calls.length, beforeBlocked);

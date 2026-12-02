@@ -362,6 +362,7 @@ export class ClusterWorkbenchPanel {
 
   private draft: SbatchFormDraft = createDefaultSbatchDraft('yt');
   private preview: SbatchPreviewResponse | null = null;
+  private previewPayloadJson: string | null = null;
   private previewError = '';
   private previewLoading = false;
 
@@ -389,6 +390,17 @@ export class ClusterWorkbenchPanel {
 
   getActiveJobCount(): number {
     return this.status?.active_jobs.length ?? 0;
+  }
+
+  hasCurrentPreview(): boolean {
+    if (!this.preview || this.previewPayloadJson === null) return false;
+    return this.previewPayloadJson === JSON.stringify(buildSbatchPreviewPayload(this.draft));
+  }
+
+  private invalidatePreview(): void {
+    this.preview = null;
+    this.previewPayloadJson = null;
+    this.confirmChecked = false;
   }
 
   mount(container: HTMLElement): void {
@@ -457,6 +469,7 @@ export class ClusterWorkbenchPanel {
       this.status = data;
       if (data.partitions.length > 0 && !this.draft.partition.trim()) {
         this.draft.partition = data.partitions[0].name;
+        this.invalidatePreview();
       }
       this.onJobCountChange?.(data.active_jobs.length);
     } catch (err) {
@@ -500,6 +513,7 @@ export class ClusterWorkbenchPanel {
       );
       if (ctrl.signal.aborted) return;
       this.preview = data;
+      this.previewPayloadJson = JSON.stringify(payload);
     } catch (err) {
       if (ctrl.signal.aborted) return;
       this.previewError = err instanceof Error ? err.message : String(err);
@@ -512,6 +526,12 @@ export class ClusterWorkbenchPanel {
   }
 
   async submitBatchJob(): Promise<void> {
+    if (!this.hasCurrentPreview()) {
+      this.confirmChecked = false;
+      this.submitError = 'Generate and review a current sbatch preview before submitting to Slurm.';
+      this.render();
+      return;
+    }
     if (!this.confirmChecked) {
       this.submitError = 'Confirm script review before submitting to Slurm.';
       this.render();
@@ -808,8 +828,9 @@ export class ClusterWorkbenchPanel {
     partCard.querySelectorAll<HTMLTableRowElement>('[data-cluster-pick-part]').forEach((row) => {
       row.addEventListener('click', () => {
         const name = row.getAttribute('data-cluster-pick-part') ?? '';
-        if (name) {
+        if (name && name !== this.draft.partition) {
           this.draft.partition = name;
+          this.invalidatePreview();
           this.render();
         }
       });
@@ -833,8 +854,9 @@ export class ClusterWorkbenchPanel {
       SLURM_TOOLKIT_PRESETS.find((p) => p.id === this.draft.toolkit) ?? SLURM_TOOLKIT_PRESETS[0];
 
     const isCustomPy = this.draft.toolkit === 'custom_python';
+    const previewCurrent = this.hasCurrentPreview();
     const slurmCanSubmit = Boolean(this.status?.binaries.sbatch);
-    const canSubmit = slurmCanSubmit && this.confirmChecked && !this.submitting;
+    const canSubmit = slurmCanSubmit && previewCurrent && this.confirmChecked && !this.submitting;
 
     const previewBlock = this.preview
       ? `
@@ -946,13 +968,15 @@ export class ClusterWorkbenchPanel {
 
       <div class="cluster-wb-confirm-gate">
         <label class="agent-ws-check">
-          <input type="checkbox" data-cluster-confirm-check ${this.confirmChecked ? 'checked' : ''} />
+          <input type="checkbox" data-cluster-confirm-check ${previewCurrent && this.confirmChecked ? 'checked' : ''} ${previewCurrent ? '' : 'disabled'} />
           <span>I have reviewed the generated sbatch script and resource limits and confirm Slurm submission.</span>
         </label>
         <button type="button" class="agent-ws-btn agent-ws-btn-primary" data-cluster-submit-btn data-tooltip="${
-          slurmCanSubmit
-            ? 'Write validated script to workspace and submit via argv-only sbatch'
-            : 'Slurm sbatch is unavailable on this host; download the preview script instead'
+          !previewCurrent
+            ? 'Generate a current sbatch preview for these settings before confirming submission'
+            : slurmCanSubmit
+              ? 'Write validated script to workspace and submit via argv-only sbatch'
+              : 'Slurm sbatch is unavailable on this host; download the preview script instead'
         }" ${canSubmit ? '' : 'disabled'}>
           ${this.submitting ? 'Submitting...' : 'Submit to Slurm'}
         </button>
@@ -970,15 +994,33 @@ export class ClusterWorkbenchPanel {
       this.draft = createDefaultSbatchDraft(next);
       if (prevPartition) this.draft.partition = prevPartition;
       if (prevAccount) this.draft.account = prevAccount;
-      this.preview = null;
-      this.confirmChecked = false;
+      this.invalidatePreview();
       this.render();
     });
+
+    const syncDraftEditedState = () => {
+      this.invalidatePreview();
+      const previewBox = card.querySelector<HTMLElement>('[data-cluster-preview-box]');
+      if (previewBox) previewBox.remove();
+      const confirmEl = card.querySelector<HTMLInputElement>('[data-cluster-confirm-check]');
+      if (confirmEl) {
+        confirmEl.checked = false;
+        confirmEl.disabled = true;
+      }
+      const submitEl = card.querySelector<HTMLButtonElement>('[data-cluster-submit-btn]');
+      if (submitEl) {
+        submitEl.disabled = true;
+        submitEl.setAttribute(
+          'data-tooltip',
+          'Generate a current sbatch preview for these settings before confirming submission',
+        );
+      }
+    };
 
     const bindText = (field: keyof SbatchFormDraft, attr: string) => {
       card.querySelector<HTMLInputElement>(`[data-cluster-field="${attr}"]`)?.addEventListener('input', (ev) => {
         (this.draft as unknown as Record<string, string>)[field] = (ev.target as HTMLInputElement).value;
-        this.confirmChecked = false;
+        syncDraftEditedState();
       });
     };
     const bindNum = (field: keyof SbatchFormDraft, attr: string) => {
@@ -987,7 +1029,7 @@ export class ClusterWorkbenchPanel {
         if (Number.isFinite(parsed)) {
           (this.draft as unknown as Record<string, number>)[field] = parsed;
         }
-        this.confirmChecked = false;
+        syncDraftEditedState();
       });
     };
 

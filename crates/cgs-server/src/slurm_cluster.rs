@@ -21,9 +21,10 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sysinfo::System;
@@ -39,6 +40,8 @@ const DEFAULT_LOG_MAX_BYTES: usize = 64 * 1024;
 const MAX_LOG_MAX_BYTES: usize = 256 * 1024;
 const SLURM_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const SLURM_SUBMIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+static SCRIPT_SUBMIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const SUPPORTED_TOOLKITS: &[&str] = &[
     "yt",
@@ -486,6 +489,12 @@ fn resolve_safe_output_dir(raw: Option<&str>, default_jobs_dir: &Path) -> Result
     if safe_token.starts_with('~') {
         return Err("Invalid output_dir: tilde expansion is not permitted; use a relative subdirectory or explicit workspace path".to_string());
     }
+    if safe_token.contains('%') {
+        return Err(
+            "Invalid output_dir: '%' is not permitted because Slurm expands filename tokens"
+                .to_string(),
+        );
+    }
     let candidate = PathBuf::from(&safe_token);
     if candidate.is_relative() {
         return Ok(default_jobs_dir.join(candidate));
@@ -872,10 +881,9 @@ pub fn parse_squeue_pipe_output(
         if job_id.is_empty() {
             continue;
         }
-        let log_available = known_logs.contains_key(&job_id)
-            || find_job_log_files(&job_id, known_logs, jobs_dir)
-                .map(|(o, e)| o.is_some() || e.is_some())
-                .unwrap_or(false);
+        let log_available = find_job_log_files(&job_id, known_logs, jobs_dir)
+            .map(|(o, e)| o.is_some() || e.is_some())
+            .unwrap_or(false);
         jobs.push(SlurmJobInfo {
             job_id,
             name: cols[1].trim().to_string(),
@@ -1171,6 +1179,36 @@ pub async fn sbatch_preview_handler(
     (StatusCode::OK, Json(resp)).into_response()
 }
 
+fn write_unique_sbatch_script(
+    dir: &Path,
+    job_name: &str,
+    now_ms: u64,
+    pid: u32,
+    bytes: &[u8],
+) -> Result<PathBuf, std::io::Error> {
+    for _ in 0..32 {
+        let seq = SCRIPT_SUBMIT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!("{job_name}_{now_ms}_{pid}_{seq}.sbatch"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                file.flush()?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Exhausted attempts to allocate unique sbatch script filename",
+    ))
+}
+
 /// `POST /api/cluster/sbatch/submit`
 pub async fn sbatch_submit_handler(
     State(state): State<AppState>,
@@ -1183,7 +1221,7 @@ pub async fn sbatch_submit_handler(
         );
     }
 
-    let spec = match validate_sbatch_spec(&req.spec, &state.slurm_cluster.jobs_dir) {
+    let mut spec = match validate_sbatch_spec(&req.spec, &state.slurm_cluster.jobs_dir) {
         Ok(s) => s,
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
@@ -1196,33 +1234,65 @@ pub async fn sbatch_submit_handler(
         );
     }
 
-    if let Err(e) = std::fs::create_dir_all(&spec.output_dir) {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to prepare job output directory: {e}"),
-        );
-    }
     if let Err(e) = std::fs::create_dir_all(&state.slurm_cluster.jobs_dir) {
         return json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to prepare workspace jobs directory: {e}"),
         );
     }
+    if let Err(e) = std::fs::create_dir_all(&spec.output_dir) {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to prepare job output directory: {e}"),
+        );
+    }
+
+    // Re-verify canonicalized output_dir stays inside allowed workspace roots (prevents symlink escapes).
+    let mut allowed = security::allowed_data_roots(Some(&state.slurm_cluster.jobs_dir), true);
+    if let Ok(canon_jobs) = std::fs::canonicalize(&state.slurm_cluster.jobs_dir) {
+        if !allowed.contains(&canon_jobs) {
+            allowed.push(canon_jobs);
+        }
+    }
+    let canon_out_dir = match std::fs::canonicalize(&spec.output_dir) {
+        Ok(p) if security::is_within_allowed_roots(&p, &allowed) => p,
+        Ok(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "Invalid output_dir: resolved path is outside allowed workspace roots",
+            );
+        }
+        Err(e) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to canonicalize job output directory: {e}"),
+            );
+        }
+    };
+
+    spec.output_dir = canon_out_dir;
 
     let (script, _cmd, _warnings) = render_sbatch_script(&spec);
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let script_path = spec
-        .output_dir
-        .join(format!("{}_{now_ms}.sbatch", spec.job_name));
-    if let Err(e) = std::fs::write(&script_path, script.as_bytes()) {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to write sbatch script: {e}"),
-        );
-    }
+    let pid = std::process::id();
+    let script_path = match write_unique_sbatch_script(
+        &spec.output_dir,
+        &spec.job_name,
+        now_ms,
+        pid,
+        script.as_bytes(),
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to write sbatch script: {e}"),
+            );
+        }
+    };
 
     let raw_out = match state.slurm_cluster.backend.submit_sbatch(&script_path).await {
         Ok(s) => s,
@@ -1461,5 +1531,23 @@ mod tests {
         assert!(validate_job_id("../etc/passwd").is_err());
         assert!(validate_job_id("123;ls").is_err());
         assert!(validate_job_id("").is_err());
+    }
+
+    #[test]
+    fn unique_sbatch_script_paths_do_not_collide_within_same_ms() {
+        let dir = std::env::temp_dir().join(format!(
+            "halosight-slurm-uniq-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = write_unique_sbatch_script(&dir, "same_job", 1234567890, 42, b"script-a").unwrap();
+        let p2 = write_unique_sbatch_script(&dir, "same_job", 1234567890, 42, b"script-b").unwrap();
+        assert_ne!(p1, p2);
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "script-a");
+        assert_eq!(std::fs::read_to_string(&p2).unwrap(), "script-b");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
