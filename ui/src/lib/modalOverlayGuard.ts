@@ -5,9 +5,9 @@
  */
 
 const MODAL_BACKDROP_OPEN_SELECTOR =
-  '.modal-backdrop.open, .vo-backdrop.open, .ion-zoom-backdrop.open, .palette-backdrop.open';
+  '.modal-backdrop.open, .vo-backdrop.open, .ion-zoom-backdrop.open, .palette-backdrop.open, .obs2d-ds9-overlay.open';
 const MODAL_BACKDROP_ANY_SELECTOR =
-  '.modal-backdrop, .vo-backdrop, .ion-zoom-backdrop, .palette-backdrop';
+  '.modal-backdrop, .vo-backdrop, .ion-zoom-backdrop, .palette-backdrop, .obs2d-ds9-overlay';
 const MODAL_DIALOG_SELECTOR = '[role="dialog"][aria-modal="true"]';
 
 const INTERACTIVE_SPACE_SELECTOR = [
@@ -32,9 +32,16 @@ function isOverlayVisible(el: HTMLElement): boolean {
   if (el.getAttribute('aria-hidden') === 'true' || el.closest('[aria-hidden="true"]')) {
     return false;
   }
-  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-    const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden') return false;
+  const hasComputedStyle =
+    typeof window !== 'undefined' && typeof window.getComputedStyle === 'function';
+  let cur: HTMLElement | null = el;
+  while (cur) {
+    if (cur.hidden || cur.getAttribute('aria-hidden') === 'true') return false;
+    if (hasComputedStyle) {
+      const style = window.getComputedStyle(cur);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+    }
+    cur = cur.parentElement;
   }
   return true;
 }

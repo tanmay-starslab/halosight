@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   consumeEscapeEvent,
+  hasOpenModalOverlay,
   isEditableKeyTarget,
   isInteractiveSpaceTarget,
 } from '../../lib/modalOverlayGuard';
@@ -140,6 +141,47 @@ describe('w69c: modalOverlayGuard, Escape stack & Space interactive target guard
     assert.equal(immediateStopped, 1);
   });
 
+  it('hasOpenModalOverlay ignores dialogs hidden by ancestor display:none containers', () => {
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    try {
+      const hiddenParent = {
+        isConnected: true,
+        hidden: false,
+        parentElement: null,
+        getAttribute: () => null,
+        closest: () => null,
+        classList: { contains: () => false },
+        _display: 'none',
+      };
+      const innerDialog = {
+        isConnected: true,
+        hidden: false,
+        parentElement: hiddenParent,
+        getAttribute: () => null,
+        closest: () => null,
+        classList: { contains: () => false },
+        _display: 'flex',
+      };
+      (globalThis as Record<string, unknown>).document = {
+        querySelectorAll: (sel: string) => (sel.includes('aria-modal') ? [innerDialog] : []),
+      };
+      (globalThis as Record<string, unknown>).window = {
+        getComputedStyle: (el: { _display?: string }) => ({
+          display: el._display ?? 'block',
+          visibility: 'visible',
+        }),
+      };
+
+      assert.equal(hasOpenModalOverlay(), false);
+      hiddenParent._display = 'flex';
+      assert.equal(hasOpenModalOverlay(), true);
+    } finally {
+      (globalThis as Record<string, unknown>).document = prevDoc;
+      (globalThis as Record<string, unknown>).window = prevWin;
+    }
+  });
+
   it('guards Space shortcut in main.ts and consumes Escape in main.ts & BackgroundActivityDrawer', () => {
     const mainSrc = readRepoFile('ui/src/main.ts');
     assert.ok(
@@ -183,8 +225,9 @@ describe('w69c: Keybinding documentation alignment, modal key guards & 3D iframe
     assert.ok(spectraSrc.includes('if (e.defaultPrevented || hasOpenModalOverlay()) return;'));
 
     const inspectorSrc = readRepoFile('ui/src/components/Observatory2DInspector.ts');
-    assert.ok(inspectorSrc.includes('hasOpenModalOverlay(this.ds9OverlayEl)'));
-    assert.ok(inspectorSrc.includes("Boolean(target?.closest('[role=\"dialog\"]'))"));
+    assert.ok(inspectorSrc.includes('const ownOverlayScope = hostBackdrop ?? hostDialog ?? this.ds9OverlayEl;'));
+    assert.ok(inspectorSrc.includes('hasOpenModalOverlay(ownOverlayScope)'));
+    assert.ok(inspectorSrc.includes('Boolean(targetDialog && targetDialog !== hostDialog)'));
 
     const tsSrc = readRepoFile('ui/src/components/TimeSeriesStudioModal.ts');
     assert.ok(tsSrc.includes('isEditableKeyTarget(document.activeElement)'));

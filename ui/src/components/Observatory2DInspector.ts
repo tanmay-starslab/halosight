@@ -887,8 +887,13 @@ export class Observatory2DInspector {
 
     this.keydownHandler = (e: KeyboardEvent) => {
       if (!this.opts.isHostOpen() || e.defaultPrevented) return;
+      const hostBackdrop = this.ds9OverlayEl.closest<HTMLElement>(
+        '.modal-backdrop, .vo-backdrop, .ion-zoom-backdrop, .palette-backdrop',
+      );
+      const hostDialog = this.ds9OverlayEl.closest<HTMLElement>('[role="dialog"]');
+      const ownOverlayScope = hostBackdrop ?? hostDialog ?? this.ds9OverlayEl;
       if (e.key === 'Escape' && this.ds9OverlayEl.classList.contains('open')) {
-        if (hasOpenModalOverlay(this.ds9OverlayEl)) return;
+        if (hasOpenModalOverlay(ownOverlayScope)) return;
         consumeEscapeEvent(e);
         this.closeDs9Dialog();
         return;
@@ -904,10 +909,11 @@ export class Observatory2DInspector {
       ) {
         return;
       }
+      const targetDialog = target?.closest<HTMLElement>('[role="dialog"]') ?? null;
       if (
         this.ds9OverlayEl.classList.contains('open') ||
-        hasOpenModalOverlay(this.ds9OverlayEl) ||
-        Boolean(target?.closest('[role="dialog"]'))
+        hasOpenModalOverlay(ownOverlayScope) ||
+        Boolean(targetDialog && targetDialog !== hostDialog)
       ) {
         return;
       }
