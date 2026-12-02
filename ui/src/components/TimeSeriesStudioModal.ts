@@ -1536,8 +1536,9 @@ export class TimeSeriesStudioModal {
     frame: TimeSeriesFrameResponse,
     targetW?: number,
     targetH?: number,
+    dprOverride?: number,
   ): void {
-    const dpr = targetW ? 1 : Math.min(2, window.devicePixelRatio || 1);
+    const dpr = dprOverride ?? (targetW ? 1 : Math.min(2, window.devicePixelRatio || 1));
     let cssW: number;
     let cssH: number;
     if (targetW !== undefined && targetH !== undefined) {
@@ -2128,16 +2129,17 @@ export class TimeSeriesStudioModal {
     try {
       const timestamps = this.buildExportTimestamps();
       const frames = await this.fetchAllExportFrames(timestamps);
+      const scale = 2;
       const exportW = 720;
       const exportH = 620;
       const scratch = document.createElement('canvas');
-      scratch.width = exportW;
-      scratch.height = exportH;
+      scratch.width = exportW * scale;
+      scratch.height = exportH * scale;
 
       const zipEntries: Array<{ name: string; data: Uint8Array }> = [];
       for (let i = 0; i < frames.length; i++) {
         this.exportStatusEl.textContent = `Encoding PNG ${i + 1}/${frames.length}...`;
-        this.renderFrameToCanvas(scratch, frames[i], exportW, exportH);
+        this.renderFrameToCanvas(scratch, frames[i], exportW, exportH, scale);
         const pngBlob = await new Promise<Blob | null>((resolve) =>
           scratch.toBlob((b) => resolve(b), 'image/png'),
         );

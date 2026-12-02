@@ -66,7 +66,7 @@ fn bad_request(msg: String) -> Box<Response> {
     )
 }
 
-fn pick_snapshot(
+pub(crate) fn pick_snapshot(
     state: &AppState,
     demo_scale: Option<&str>,
     scale: Option<&str>,

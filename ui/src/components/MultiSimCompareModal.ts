@@ -2116,11 +2116,30 @@ export class MultiSimCompareModal {
   private exportPng(): void {
     if (!this.stageCanvasEl || !this.data) return;
     uisfx.play('click');
-    const url = this.stageCanvasEl.toDataURL('image/png');
+    const src = this.stageCanvasEl;
+    const scale = 2;
+    const baseW = Math.max(820, src.clientWidth || Math.round(src.width) || 820);
+    const baseH = Math.max(500, src.clientHeight || Math.round(src.height) || 500);
+    const off = document.createElement('canvas');
+    off.width = Math.round(baseW * scale);
+    off.height = Math.round(baseH * scale);
+    const octx = off.getContext('2d');
+    if (octx && src.width > 0 && src.height > 0) {
+      octx.setTransform(scale, 0, 0, scale, 0, 0);
+      const isLight = store.get().theme === 'light';
+      octx.fillStyle = isLight ? '#ffffff' : '#090b10';
+      octx.fillRect(0, 0, baseW, baseH);
+      const ratio = Math.min(baseW / src.width, baseH / src.height);
+      const dw = src.width * ratio;
+      const dh = src.height * ratio;
+      octx.imageSmoothingEnabled = true;
+      octx.drawImage(src, (baseW - dw) * 0.5, (baseH - dh) * 0.5, dw, dh);
+    }
+    const url = off.toDataURL('image/png');
     const a = document.createElement('a');
     a.href = url;
-    a.download = `halosight_compare_${this.data.sim_a.id}_vs_${this.data.sim_b.id}_${this.field}.png`;
+    a.download = `halosight_compare_${this.data.sim_a.id}_vs_${this.data.sim_b.id}_${this.field}_2x.png`;
     a.click();
-    this.opts.onNotify?.('Exported Comparison PNG', `${this.data.field_label} synchronized viewports`);
+    this.opts.onNotify?.('Exported 2x HiDPI Comparison PNG', `${this.data.field_label} synchronized viewports`);
   }
 }

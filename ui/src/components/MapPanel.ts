@@ -14,6 +14,7 @@ import {
   type MapViewUi,
   type MapWeightUi,
 } from '../lib/mapRequest';
+import { formatSciUnicode } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 /** Subset of the `FieldMap` JSON returned by `POST /api/maps/render`. */
@@ -345,26 +346,58 @@ export class MapPanel {
 
   private draw(): void {
     if (!this.isVisible) return;
-    const ctx = this.ctx;
     const w = this.canvas.clientWidth;
     const h = this.canvas.clientHeight;
-    const css = getComputedStyle(this.el);
-    const text = css.getPropertyValue('--text-muted').trim() || '#9aa4b2';
+    if (w <= 0 || h <= 0) return;
+    this.drawToContext(this.ctx, w, h, undefined, false);
+  }
+
+  private drawToContext(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    themeOverride?: 'light' | 'dark',
+    fillBackground = false,
+  ): void {
+    const domIsLight =
+      typeof document !== 'undefined' &&
+      document.documentElement.getAttribute('data-theme') === 'light';
+    const isLight =
+      themeOverride !== undefined
+        ? themeOverride === 'light'
+        : this.last?.theme === 'light' || domIsLight;
+    const useCssVars = themeOverride === undefined || isLight === domIsLight;
+    const css = useCssVars ? getComputedStyle(this.el) : null;
+    const bg = isLight ? '#ffffff' : '#090a0e';
+    const text =
+      (css ? css.getPropertyValue('--text-muted').trim() : '') ||
+      (isLight ? '#334155' : '#9aa4b2');
+    const border =
+      (css ? css.getPropertyValue('--border-hairline').trim() : '') ||
+      (isLight ? 'rgba(15, 23, 42, 0.24)' : '#444');
+
+    ctx.save();
     ctx.clearRect(0, 0, w, h);
+    if (fillBackground) {
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, w, h);
+    }
     ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.fillStyle = text;
     if (this.error || !this.data || !this.image) {
       ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
       ctx.fillText(this.error ?? 'Rendering map', w / 2, h / 2);
+      ctx.restore();
       return;
     }
     const pad = 10;
     const side = Math.max(40, Math.floor(Math.min(w - CB_W - 2 * pad, h - 2 * pad - 14)));
     const x0 = Math.max(pad, Math.floor((w - CB_W - side) / 2));
-    const y0 = pad;
+    const y0 = Math.max(pad, Math.floor((h - side - 14) / 2));
     ctx.imageSmoothingEnabled = true;
     ctx.drawImage(this.image, x0, y0, side, side);
-    ctx.strokeStyle = css.getPropertyValue('--border-hairline').trim() || '#444';
+    ctx.strokeStyle = border;
     ctx.strokeRect(x0 + 0.5, y0 + 0.5, side - 1, side - 1);
 
     // physical width label under the image
@@ -387,11 +420,13 @@ export class MapPanel {
       ctx.fillStyle = `rgb(${table[idx]},${table[idx + 1]},${table[idx + 2]})`;
       ctx.fillRect(cbX, y0 + i, cbW, 1);
     }
+    ctx.strokeStyle = border;
+    ctx.strokeRect(cbX + 0.5, y0 + 0.5, cbW - 1, side - 1);
     const [lo, hi] = this.range(this.data);
     const fmt = (v: number): string => {
       if (typeof v !== 'number' || !Number.isFinite(v)) return '—';
       return Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0)
-        ? v.toExponential(1)
+        ? formatSciUnicode(v, 1)
         : v.toFixed(Math.abs(v) >= 100 ? 0 : 1);
     };
     ctx.fillStyle = text;
@@ -407,19 +442,18 @@ export class MapPanel {
     ctx.textBaseline = 'middle';
     ctx.fillText(formatCanvasUnit(this.data.unit), 0, 0);
     ctx.restore();
+    ctx.restore();
   }
 
-  /** Copy the on-screen map into an export canvas (Analysis PNG button). */
-  renderExportToCanvas(ctx: CanvasRenderingContext2D, w: number, h: number): void {
-    const sw = this.canvas.width;
-    const sh = this.canvas.height;
-    if (sw <= 0 || sh <= 0 || w <= 0 || h <= 0) return;
-    const scale = Math.min(w / sw, h / sh);
-    const dw = sw * scale;
-    const dh = sh * scale;
-    const dx = (w - dw) / 2;
-    const dy = (h - dh) / 2;
-    ctx.drawImage(this.canvas, 0, 0, sw, sh, dx, dy, dw, dh);
+  /** Render the 2D map directly into a HiDPI export canvas with an opaque theme background. */
+  renderExportToCanvas(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    themeOverride?: 'light' | 'dark',
+  ): void {
+    if (w <= 0 || h <= 0) return;
+    this.drawToContext(ctx, w, h, themeOverride, true);
   }
 
   destroy(): void {
