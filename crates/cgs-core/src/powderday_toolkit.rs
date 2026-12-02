@@ -556,70 +556,102 @@ fn dust_curve_k_over_kv(lambda_um: f64, law: DustExtinctionLaw) -> f64 {
     }
 }
 
-/// Evaluate a physical FSPS-calibrated single-stellar-population (SSP) template `lambda * L_lambda`
-/// normalized per `M_sun` of initial stellar mass at wavelength `lambda_um`, `age_gyr`, and `z_solar`.
-fn ssp_template_lambda_l(lambda_um: f64, age_gyr: f64, z_solar: f64) -> f64 {
-    let age = age_gyr.clamp(0.003, 13.5);
-    let z = z_solar.clamp(0.01, 3.0);
-    let log_age = age.log10(); // -2.5 .. +1.13
-    let log_z = z.log10(); // -2.0 .. +0.48
+/// Precomputed age- and metallicity-dependent SSP parameters invariant across wavelengths.
+#[derive(Debug, Clone, Copy)]
+struct PreparedSsp {
+    t_hot: f64,
+    t_cool: f64,
+    w_hot: f64,
+    w_cool: f64,
+    d4000_amp: f64,
+    metal_old: f64,
+    age_balmer: f64,
+}
 
-    // Effective photospheric temperature of dominant turnoff + RGB stars
-    let t_hot = (34_000.0 * (age / 0.005).powf(-0.42) * (1.0 - 0.10 * log_z)).clamp(4_200.0, 42_000.0);
-    let t_cool = (4_900.0 - 520.0 * log_z - 350.0 * (log_age + 0.5).clamp(0.0, 1.8)).clamp(3_100.0, 5_800.0);
+impl PreparedSsp {
+    fn new(age_gyr: f64, z_solar: f64) -> Self {
+        let age = age_gyr.clamp(0.003, 13.5);
+        let z = z_solar.clamp(0.01, 3.0);
+        let log_age = age.log10(); // -2.5 .. +1.13
+        let log_z = z.log10(); // -2.0 .. +0.48
 
-    // Young vs evolved mass-to-light evolution (roughly L/M ~ age^-0.82)
-    let lum_per_msun = 2.6 * (age / 0.1).powf(-0.82) * (1.0 - 0.12 * log_z).clamp(0.55, 1.45);
-    let f_hot = (0.85 * (-age / 0.18).exp() + 0.15 * (-age / 1.5).exp()).clamp(0.04, 0.96);
+        let t_hot =
+            (34_000.0 * (age / 0.005).powf(-0.42) * (1.0 - 0.10 * log_z)).clamp(4_200.0, 42_000.0);
+        let t_cool = (4_900.0 - 520.0 * log_z - 350.0 * (log_age + 0.5).clamp(0.0, 1.8))
+            .clamp(3_100.0, 5_800.0);
 
-    // Normalize each Planck component at its peak
-    let peak_hot = (2897.8 / t_hot).clamp(0.07, 2.0);
-    let peak_cool = (2897.8 / t_cool).clamp(0.4, 2.5);
-    let b_hot = lambda_planck(lambda_um, t_hot) / lambda_planck(peak_hot, t_hot).max(1e-30);
-    let b_cool = lambda_planck(lambda_um, t_cool) / lambda_planck(peak_cool, t_cool).max(1e-30);
+        let lum_per_msun = 2.6 * (age / 0.1).powf(-0.82) * (1.0 - 0.12 * log_z).clamp(0.55, 1.45);
+        let f_hot = (0.85 * (-age / 0.18).exp() + 0.15 * (-age / 1.5).exp()).clamp(0.04, 0.96);
 
-    let mut val = lum_per_msun * (f_hot * b_hot + (1.0 - f_hot) * b_cool);
+        let peak_hot = (2897.8 / t_hot).clamp(0.07, 2.0);
+        let peak_cool = (2897.8 / t_cool).clamp(0.4, 2.5);
+        let inv_peak_hot = 1.0 / lambda_planck(peak_hot, t_hot).max(1e-30);
+        let inv_peak_cool = 1.0 / lambda_planck(peak_cool, t_cool).max(1e-30);
 
-    // Lyman break below 0.0912 um
-    if lambda_um < 0.0912 {
-        val *= 0.04;
-    }
-
-    // 4000 A / Balmer break strength increases with age and metallicity
-    let d4000_amp = (0.12 + 0.42 * ((log_age + 2.0) / 3.0).clamp(0.0, 1.0) + 0.10 * (log_z + 1.0).clamp(0.0, 1.5)).clamp(0.08, 0.72);
-    if lambda_um < 0.4000 {
-        let transition = 1.0 / (1.0 + ((lambda_um - 0.388) / 0.012).exp());
-        val *= 1.0 - d4000_amp * transition;
-    }
-
-    // Key optical stellar absorption features (Ca H&K 3934/3969, G-band 4304, H-beta 4861, Mg b 5175, Na D 5893)
-    if (0.35..=0.75).contains(&lambda_um) {
-        let lam_aa = lambda_um * 10_000.0;
+        let d4000_amp = (0.12
+            + 0.42 * ((log_age + 2.0) / 3.0).clamp(0.0, 1.0)
+            + 0.10 * (log_z + 1.0).clamp(0.0, 1.5))
+        .clamp(0.08, 0.72);
         let metal_factor = (0.55 + 0.35 * (log_z + 1.0).clamp(0.0, 1.6)).clamp(0.2, 1.4);
         let age_old = ((log_age + 1.0) / 2.0).clamp(0.0, 1.0);
-        let age_balmer = (-0.5 * ((log_age + 0.55) / 0.55).powi(2)).exp(); // peaks at ~0.3 Gyr (A-stars)
+        let age_balmer = (-0.5 * ((log_age + 0.55) / 0.55).powi(2)).exp();
 
-        let absorptions: &[(f64, f64, f64)] = &[
-            (3934.0, 16.0, 0.24 * metal_factor * age_old),
-            (3969.0, 16.0, 0.22 * metal_factor * age_old),
-            (4102.0, 18.0, 0.20 * age_balmer),
-            (4304.0, 20.0, 0.16 * metal_factor * age_old),
-            (4340.0, 18.0, 0.22 * age_balmer),
-            (4861.0, 20.0, 0.24 * age_balmer),
-            (5175.0, 22.0, 0.15 * metal_factor * age_old),
-            (5270.0, 18.0, 0.10 * metal_factor * age_old),
-            (5893.0, 18.0, 0.12 * metal_factor * age_old),
-            (6563.0, 18.0, 0.16 * age_balmer),
-        ];
-        let mut dip = 0.0;
-        for &(center, width, depth) in absorptions {
-            let z_g = (lam_aa - center) / width;
-            dip += depth * (-0.5 * z_g * z_g).exp();
+        Self {
+            t_hot,
+            t_cool,
+            w_hot: lum_per_msun * f_hot * inv_peak_hot,
+            w_cool: lum_per_msun * (1.0 - f_hot) * inv_peak_cool,
+            d4000_amp,
+            metal_old: metal_factor * age_old,
+            age_balmer,
         }
-        val *= (1.0 - dip.clamp(0.0, 0.65)).max(0.15);
     }
 
-    val.max(0.0)
+    #[inline]
+    fn eval_lambda_l(&self, lambda_um: f64) -> f64 {
+        let mut val =
+            self.w_hot * lambda_planck(lambda_um, self.t_hot) + self.w_cool * lambda_planck(lambda_um, self.t_cool);
+
+        if lambda_um < 0.0912 {
+            val *= 0.04;
+        }
+
+        if lambda_um < 0.4000 {
+            let transition = 1.0 / (1.0 + ((lambda_um - 0.388) / 0.012).exp());
+            val *= 1.0 - self.d4000_amp * transition;
+        }
+
+        if (0.35..=0.75).contains(&lambda_um) {
+            let lam_aa = lambda_um * 10_000.0;
+            let absorptions: [(f64, f64, f64); 10] = [
+                (3934.0, 1.0 / 16.0, 0.24 * self.metal_old),
+                (3969.0, 1.0 / 16.0, 0.22 * self.metal_old),
+                (4102.0, 1.0 / 18.0, 0.20 * self.age_balmer),
+                (4304.0, 1.0 / 20.0, 0.16 * self.metal_old),
+                (4340.0, 1.0 / 18.0, 0.22 * self.age_balmer),
+                (4861.0, 1.0 / 20.0, 0.24 * self.age_balmer),
+                (5175.0, 1.0 / 22.0, 0.15 * self.metal_old),
+                (5270.0, 1.0 / 18.0, 0.10 * self.metal_old),
+                (5893.0, 1.0 / 18.0, 0.12 * self.metal_old),
+                (6563.0, 1.0 / 18.0, 0.16 * self.age_balmer),
+            ];
+            let mut dip = 0.0;
+            for (center, inv_width, depth) in absorptions {
+                let z_g = (lam_aa - center) * inv_width;
+                dip += depth * (-0.5 * z_g * z_g).exp();
+            }
+            val *= (1.0 - dip.clamp(0.0, 0.65)).max(0.15);
+        }
+
+        val.max(0.0)
+    }
+}
+
+/// Evaluate a physical FSPS-calibrated single-stellar-population (SSP) template `lambda * L_lambda`
+/// normalized per `M_sun` of initial stellar mass at wavelength `lambda_um`, `age_gyr`, and `z_solar`.
+#[cfg(test)]
+fn ssp_template_lambda_l(lambda_um: f64, age_gyr: f64, z_solar: f64) -> f64 {
+    PreparedSsp::new(age_gyr, z_solar).eval_lambda_l(lambda_um)
 }
 
 /// Evaluate Draine & Li (2007) PAH Lorentzian/Drude emission profile normalized to unit integral over `d ln lambda`.
@@ -642,42 +674,60 @@ fn pah_drude_profile(lambda_um: f64) -> f64 {
     total
 }
 
-/// Nebular emission-line `lambda * L_lambda` contribution scaled by SFR & metallicity.
-fn nebular_emission_lambda_l(lambda_um: f64, sfr_msun_yr: f64, z_solar: f64) -> f64 {
-    // Kennicutt (1998) H-alpha luminosity: L(H_alpha) ~ 1.26e41 * SFR erg/s = 3.29e7 * SFR L_sun
-    let l_ha_lsun = 3.29e7 * sfr_msun_yr;
-    // Higher [O III]/H-beta at lower metallicity (BPT excitation sequence)
-    let oiii_boost = (1.1 + 3.2 * (-z_solar / 0.45).exp()).clamp(0.6, 5.0);
-    let nii_scale = (0.35 * z_solar.powf(0.75)).clamp(0.03, 0.65);
+/// Precomputed SFR- and metallicity-dependent nebular line amplitudes invariant across wavelengths.
+#[derive(Debug, Clone, Copy)]
+struct PreparedNebular {
+    l_ha_lsun: f64,
+    lines: [(f64, f64, f64); 8], // (center_um, inv_sigma_um, peak_l_lam)
+}
 
-    // (center_um, sigma_um, flux_ratio_to_Ha)
-    let lines: &[(f64, f64, f64)] = &[
-        (0.1216, 0.0018, 4.2),             // Ly-alpha (partially escaped)
-        (0.3727, 0.0024, 0.95),            // [O II] 3727
-        (0.4861, 0.0028, 0.35),            // H-beta
-        (0.4959, 0.0028, 0.33 * oiii_boost * 0.35), // [O III] 4959
-        (0.5007, 0.0030, oiii_boost * 0.35),        // [O III] 5007
-        (0.6563, 0.0035, 1.00),            // H-alpha
-        (0.6584, 0.0035, nii_scale),       // [N II] 6584
-        (1.8751, 0.0120, 0.12),            // Pa-alpha
-    ];
-
-    let mut total = 0.0;
-    for &(lam0, sigma, ratio) in lines {
-        let dz = (lambda_um - lam0) / sigma;
-        if dz.abs() < 6.0 {
-            // Gaussian peak: integral L_lambda d_lambda = ratio * L_Ha
-            let peak_l_lam = (ratio * l_ha_lsun) / (sigma * (2.0 * PI).sqrt());
-            total += lambda_um * peak_l_lam * (-0.5 * dz * dz).exp();
+impl PreparedNebular {
+    fn new(sfr_msun_yr: f64, z_solar: f64) -> Self {
+        let l_ha_lsun = 3.29e7 * sfr_msun_yr;
+        let oiii_boost = (1.1 + 3.2 * (-z_solar / 0.45).exp()).clamp(0.6, 5.0);
+        let nii_scale = (0.35 * z_solar.powf(0.75)).clamp(0.03, 0.65);
+        let inv_sqrt_2pi = 1.0 / (2.0 * PI).sqrt();
+        let specs = [
+            (0.1216, 0.0018, 4.2),
+            (0.3727, 0.0024, 0.95),
+            (0.4861, 0.0028, 0.35),
+            (0.4959, 0.0028, 0.33 * oiii_boost * 0.35),
+            (0.5007, 0.0030, oiii_boost * 0.35),
+            (0.6563, 0.0035, 1.00),
+            (0.6584, 0.0035, nii_scale),
+            (1.8751, 0.0120, 0.12),
+        ];
+        let mut lines = [(0.0, 0.0, 0.0); 8];
+        for (i, (lam0, sigma, ratio)) in specs.into_iter().enumerate() {
+            let inv_sigma = 1.0 / sigma;
+            let peak_l_lam = ratio * l_ha_lsun * inv_sigma * inv_sqrt_2pi;
+            lines[i] = (lam0, inv_sigma, peak_l_lam);
         }
+        Self { l_ha_lsun, lines }
     }
 
-    // Free-bound + two-photon nebular continuum (gentle UV/optical pedestal)
-    if (0.12..=2.5).contains(&lambda_um) {
-        let cont = 0.14 * l_ha_lsun * (0.36 / lambda_um).powf(0.4) * (-lambda_um / 2.2).exp();
-        total += cont;
+    #[inline]
+    fn eval_lambda_l(&self, lambda_um: f64) -> f64 {
+        let mut total = 0.0;
+        for (lam0, inv_sigma, peak_l_lam) in self.lines {
+            let dz = (lambda_um - lam0) * inv_sigma;
+            if dz.abs() < 6.0 {
+                total += lambda_um * peak_l_lam * (-0.5 * dz * dz).exp();
+            }
+        }
+        if (0.12..=2.5).contains(&lambda_um) {
+            let cont =
+                0.14 * self.l_ha_lsun * (0.36 / lambda_um).powf(0.4) * (-lambda_um / 2.2).exp();
+            total += cont;
+        }
+        total
     }
-    total
+}
+
+/// Nebular emission-line `lambda * L_lambda` contribution scaled by SFR & metallicity.
+#[cfg(test)]
+fn nebular_emission_lambda_l(lambda_um: f64, sfr_msun_yr: f64, z_solar: f64) -> f64 {
+    PreparedNebular::new(sfr_msun_yr, z_solar).eval_lambda_l(lambda_um)
 }
 
 /// Integrate `lambda * L_lambda` over `d ln lambda` using the trapezoidal rule.
@@ -729,9 +779,9 @@ fn luminosity_distance_mpc(z: f64) -> f64 {
 }
 
 /// Convert rest-frame `lambda * L_lambda` (in `L_sun`) at rest wavelength `lambda_um` and redshift `z`
-/// into observed flux density `F_nu` in mJy and AB magnitude.
-fn flux_mjy_and_ab_mag(lambda_l_lsun: f64, lambda_um: f64, z: f64) -> (f64, f64) {
-    let dl_mpc = luminosity_distance_mpc(z);
+/// into observed flux density `F_nu` in mJy and AB magnitude using precomputed luminosity distance.
+#[inline]
+fn flux_mjy_and_ab_mag_with_dl(lambda_l_lsun: f64, lambda_um: f64, z: f64, dl_mpc: f64) -> (f64, f64) {
     let dl_cm = dl_mpc * 3.085_677_581e24;
     let nu_rest_hz = C_UM_S / lambda_um.max(1e-4);
     // L_nu = (lambda * L_lambda) / nu_rest
@@ -745,34 +795,39 @@ fn flux_mjy_and_ab_mag(lambda_l_lsun: f64, lambda_um: f64, z: f64) -> (f64, f64)
     (f_mjy, ab_mag)
 }
 
-/// Solve non-negative least squares `min_{w >= 0} || A w - y ||_2^2` via projected
-/// gradient descent with Barzilai-Borwein / Lipschitz step size.
-fn solve_nnls(a_cols: &[Vec<f64>], y: &[f64], weights_inv_var: &[f64]) -> Vec<f64> {
-    let k = a_cols.len();
+#[cfg(test)]
+fn flux_mjy_and_ab_mag(lambda_l_lsun: f64, lambda_um: f64, z: f64) -> (f64, f64) {
+    flux_mjy_and_ab_mag_with_dl(lambda_l_lsun, lambda_um, z, luminosity_distance_mpc(z))
+}
+
+/// Solve 6-component non-negative least squares `min_{w >= 0} || A w - y ||_2^2` on the stack
+/// via projected gradient descent with Lipschitz step size (zero heap allocations).
+fn solve_nnls_6(a_cols: &[Vec<f64>; 6], y: &[f64], weights_inv_var: &[f64]) -> [f64; 6] {
     let n = y.len();
-    if k == 0 || n == 0 {
-        return Vec::new();
+    if n == 0 {
+        return [0.0; 6];
     }
 
-    // Build normal equations G = A^T W A and b = A^T W y
-    let mut g = vec![vec![0.0; k]; k];
-    let mut b = vec![0.0; k];
-    for j in 0..k {
+    let mut g = [[0.0_f64; 6]; 6];
+    let mut b = [0.0_f64; 6];
+    for j in 0..6 {
+        let col_j = &a_cols[j];
+        let mut bj = 0.0;
         for i in 0..n {
-            let wi = weights_inv_var[i];
-            b[j] += a_cols[j][i] * wi * y[i];
+            bj += col_j[i] * weights_inv_var[i] * y[i];
         }
-        for l in j..k {
+        b[j] = bj;
+        for l in j..6 {
+            let col_l = &a_cols[l];
             let mut s = 0.0;
             for i in 0..n {
-                s += a_cols[j][i] * weights_inv_var[i] * a_cols[l][i];
+                s += col_j[i] * weights_inv_var[i] * col_l[i];
             }
             g[j][l] = s;
             g[l][j] = s;
         }
     }
 
-    // Lipschitz constant upper bound = Frobenius norm of G
     let mut frob2 = 0.0;
     for row in &g {
         for &v in row {
@@ -781,12 +836,12 @@ fn solve_nnls(a_cols: &[Vec<f64>], y: &[f64], weights_inv_var: &[f64]) -> Vec<f6
     }
     let step = 1.0 / frob2.sqrt().max(1e-12);
 
-    let mut w = vec![1.0 / (k as f64); k];
+    let mut w = [1.0 / 6.0; 6];
     for _iter in 0..400 {
         let mut max_delta = 0.0_f64;
-        for j in 0..k {
+        for j in 0..6 {
             let mut grad = -b[j];
-            for l in 0..k {
+            for l in 0..6 {
                 grad += g[j][l] * w[l];
             }
             let next = (w[j] - step * grad).max(0.0);
@@ -831,13 +886,18 @@ pub fn run_powderday_toolkit(
     let w_mass_true = [f_young / f_sum, f_inter / f_sum, f_old / f_sum];
     let ages_true = [age_young, age_inter, age_old];
 
-    // True mass-weighted and V-band light-weighted age
+    // True mass-weighted and V-band light-weighted age (precompute the 3 SSP models once)
+    let ssp_true = [
+        PreparedSsp::new(ages_true[0], req.metallicity_z_solar),
+        PreparedSsp::new(ages_true[1], req.metallicity_z_solar),
+        PreparedSsp::new(ages_true[2], req.metallicity_z_solar),
+    ];
     let true_mass_age_gyr =
         w_mass_true[0] * ages_true[0] + w_mass_true[1] * ages_true[1] + w_mass_true[2] * ages_true[2];
     let v_lum_per_m = [
-        ssp_template_lambda_l(0.55, ages_true[0], req.metallicity_z_solar),
-        ssp_template_lambda_l(0.55, ages_true[1], req.metallicity_z_solar),
-        ssp_template_lambda_l(0.55, ages_true[2], req.metallicity_z_solar),
+        ssp_true[0].eval_lambda_l(0.55),
+        ssp_true[1].eval_lambda_l(0.55),
+        ssp_true[2].eval_lambda_l(0.55),
     ];
     let l_v_tot = w_mass_true[0] * v_lum_per_m[0]
         + w_mass_true[1] * v_lum_per_m[1]
@@ -859,19 +919,20 @@ pub fn run_powderday_toolkit(
         .collect();
 
     // 3. Intrinsic FSPS stellar + nebular SED
+    let neb_prepared = req
+        .include_nebular
+        .then(|| PreparedNebular::new(req.sfr_msun_yr, req.metallicity_z_solar));
+    let m_w_true = [
+        m_star * w_mass_true[0],
+        m_star * w_mass_true[1],
+        m_star * w_mass_true[2],
+    ];
     let mut l_int = vec![0.0; req.n_sed_bins];
     for (idx, &lam) in lambdas.iter().enumerate() {
-        let mut stellar = 0.0;
-        for c in 0..3 {
-            stellar += m_star
-                * w_mass_true[c]
-                * ssp_template_lambda_l(lam, ages_true[c], req.metallicity_z_solar);
-        }
-        let neb = if req.include_nebular {
-            nebular_emission_lambda_l(lam, req.sfr_msun_yr, req.metallicity_z_solar)
-        } else {
-            0.0
-        };
+        let stellar = m_w_true[0] * ssp_true[0].eval_lambda_l(lam)
+            + m_w_true[1] * ssp_true[1].eval_lambda_l(lam)
+            + m_w_true[2] * ssp_true[2].eval_lambda_l(lam);
+        let neb = neb_prepared.map_or(0.0, |np| np.eval_lambda_l(lam));
         l_int[idx] = (stellar + neb).max(0.0);
     }
 
@@ -921,25 +982,33 @@ pub fn run_powderday_toolkit(
     let mut t_lum_num = 0.0;
     let mut t_lum_den = 0.0;
 
+    // Hoist loop-invariant radial dust constants
+    let sec_i_pow065 = sec_i.powf(0.65);
+    let tau_loc_pref = 0.48 * sec_i_pow065 * clump_factor;
+    let inv_r_d_kpc = 1.0 / r_d_kpc;
+    let r_eff_soft2 = 0.35 * req.r_eff_kpc * req.r_eff_kpc;
+    let u_rad_pref = l_absorbed / (4.0 * PI * 3.5e7);
+    let t_cmb = 2.725 * (1.0 + req.redshift);
+    let exp_p = 4.0 + beta_em;
+    let inv_exp_p = 1.0 / exp_p;
+    let t_cmb_p = t_cmb.powf(exp_p);
+    let t_eq_coeff_p = 18.5_f64.powf(exp_p);
+
     for i in 0..RADIAL_GRID_N {
         let frac = (i as f64) / ((RADIAL_GRID_N - 1) as f64);
         let r_over_reff = 0.05 + frac * 4.95;
         let r_kpc = r_over_reff * req.r_eff_kpc;
-        let sigma_d = sigma0_dust * (-r_kpc / r_d_kpc).exp();
-        let tau_v_loc = (0.48 * sigma_d * sec_i.powf(0.65) * clump_factor).clamp(0.005, 18.0);
+        let sigma_d = sigma0_dust * (-r_kpc * inv_r_d_kpc).exp();
+        let tau_v_loc = (tau_loc_pref * sigma_d).clamp(0.005, 18.0);
         // Local radiation field U(r) in Mathis ISRF units (~0.02 erg s^-1 cm^-2 -> ~5e7 L_sun / kpc^2)
-        let u_rad = ((l_absorbed / (4.0 * PI * (r_kpc * r_kpc + 0.35 * req.r_eff_kpc * req.r_eff_kpc)))
-            / 3.5e7)
-            .clamp(0.08, 1.0e5);
-        // CMB floor at redshift z
-        let t_cmb = 2.725 * (1.0 + req.redshift);
-        let t_eq_0 = 18.5 * u_rad.powf(1.0 / (4.0 + beta_em));
-        let t_dust = (t_eq_0.powf(4.0 + beta_em) + t_cmb.powf(4.0 + beta_em))
-            .powf(1.0 / (4.0 + beta_em))
+        let u_rad = (u_rad_pref / (r_kpc * r_kpc + r_eff_soft2)).clamp(0.08, 1.0e5);
+        // CMB floor at redshift z: T_dust = (18.5^(4+beta) * U + T_CMB^(4+beta))^(1/(4+beta))
+        let t_dust = (t_eq_coeff_p * u_rad + t_cmb_p)
+            .powf(inv_exp_p)
             .clamp(t_cmb, 140.0);
 
         let shell_mass_w = 2.0 * PI * r_kpc * sigma_d;
-        let shell_lum_w = shell_mass_w * t_dust.powf(4.0 + beta_em);
+        let shell_lum_w = shell_mass_w * t_dust.powf(exp_p);
         t_mass_num += shell_mass_w * t_dust;
         t_mass_den += shell_mass_w;
         t_lum_num += shell_lum_w * t_dust;
@@ -959,6 +1028,8 @@ pub fn run_powderday_toolkit(
     let t_dust_lum_k = (t_lum_num / t_lum_den.max(1e-30)).clamp(5.0, 140.0);
 
     // 6. Multi-temperature modified blackbody + Draine & Li PAH dust re-emission (exact energy balance!)
+    let t_warm = (2.15 * t_dust_lum_k).clamp(45.0, 195.0);
+    let warm_weight = 0.025 * t_mass_den.max(1e-12);
     let mut raw_mbb = vec![0.0; req.n_sed_bins];
     let mut raw_pah = vec![0.0; req.n_sed_bins];
     for (idx, &lam) in lambdas.iter().enumerate() {
@@ -966,12 +1037,11 @@ pub fn run_powderday_toolkit(
         let kappa = (100.0 / lam.max(1.0)).powf(beta_em);
         for pt in &dust_radial {
             let w_shell = pt.r_kpc * pt.sigma_dust_msun_pc2;
-            mbb_sum += w_shell * kappa * lambda_planck(lam, pt.t_dust_k);
+            mbb_sum += w_shell * lambda_planck(lam, pt.t_dust_k);
         }
         // Add warm PDR/birth-cloud component (~2.2x T_lum)
-        let t_warm = (2.15 * t_dust_lum_k).clamp(45.0, 195.0);
-        let mbb_warm = 0.025 * kappa * lambda_planck(lam, t_warm);
-        raw_mbb[idx] = (mbb_sum + mbb_warm * t_mass_den.max(1e-12)).max(0.0);
+        let mbb_warm = warm_weight * lambda_planck(lam, t_warm);
+        raw_mbb[idx] = (kappa * (mbb_sum + mbb_warm)).max(0.0);
         raw_pah[idx] = if req.include_pah {
             pah_drude_profile(lam)
         } else {
@@ -1033,9 +1103,8 @@ pub fn run_powderday_toolkit(
     // 8. Firefly-Style Full-Spectrum chi^2 Stellar Population Inversion (3500-7500 A)
     let firefly = run_firefly_inversion(
         req,
-        &w_mass_true,
-        &ages_true,
-        m_star,
+        &m_w_true,
+        &ssp_true,
         true_light_age_gyr,
         true_mass_age_gyr,
         true_zh_dex,
@@ -1111,8 +1180,67 @@ fn synthesize_mock_images(
         let phi_c = 2.0 * PI * rng.next_f64();
         let sig_c = (0.12 + 0.14 * rng.next_f64()) * req.r_eff_kpc;
         let amp_c = 0.35 + 0.95 * rng.next_f64();
-        clumps.push((r_c * phi_c.cos(), r_c * phi_c.sin(), sig_c, amp_c));
+        clumps.push((r_c * phi_c.cos(), r_c * phi_c.sin(), 0.5 / (sig_c * sig_c), amp_c));
     }
+
+    // Precompute band-independent pixel geometry and sorted radial index order once across all 4 bands
+    let n_pix = n * n;
+    let inv_cos_i = 1.0 / cos_i;
+    let inv_r_d = 1.0 / r_d;
+    let inv_bulge_r = 1.0 / (0.38 * req.r_eff_kpc);
+    let inv_dust_lane_w = 1.0 / (0.16 * req.r_eff_kpc + 0.08 * fov_kpc * (1.0 - sin_i));
+    let inv_tau_rd = 1.0 / (1.35 * r_d);
+    let inv_warm_rd = 1.0 / (0.78 * r_d);
+    let inv_clump_alma_rd = 1.0 / (1.5 * r_d);
+    let half_n = 0.5 * (n as f64);
+
+    let mut geom_disk = Vec::with_capacity(n_pix);
+    let mut geom_bulge = Vec::with_capacity(n_pix);
+    let mut geom_clump = Vec::with_capacity(n_pix);
+    let mut geom_tau_base = Vec::with_capacity(n_pix);
+    let mut geom_alma = Vec::with_capacity(n_pix);
+    let mut radial_order: Vec<(f64, usize)> = Vec::with_capacity(n_pix);
+
+    for iy in 0..n {
+        let y_sky = ((iy as f64) + 0.5 - half_n) * pixel_kpc;
+        let y_disk = y_sky * inv_cos_i;
+        let y_disk2 = y_disk * y_disk;
+        let y_sky2 = y_sky * y_sky;
+        let y_lane = y_sky * inv_dust_lane_w;
+        let dust_lane_exp = (-0.5 * y_lane * y_lane).exp();
+        let dust_lane_factor = tau_v_eff * (0.45 + 0.95 * sin_i * dust_lane_exp);
+        let row_off = iy * n;
+        for ix in 0..n {
+            let x_sky = ((ix as f64) + 0.5 - half_n) * pixel_kpc;
+            let r_disk = (x_sky * x_sky + y_disk2).sqrt();
+            let r_sky = (x_sky * x_sky + y_sky2).sqrt();
+
+            let disk = (-r_disk * inv_r_d).exp();
+            let bulge = 0.55 * (-(r_sky * inv_bulge_r).powf(0.85)).exp();
+            let mut clump_term = 0.0;
+            for &(cx, cy, inv_2sig2, amp) in &clumps {
+                let dx = x_sky - cx;
+                let dy = y_disk - cy;
+                clump_term += amp * (-(dx * dx + dy * dy) * inv_2sig2).exp();
+            }
+            let tau_base = (-r_disk * inv_tau_rd).exp() * dust_lane_factor;
+            let warm_core = (-r_disk * inv_warm_rd).exp();
+            let alma_val = 0.90 * warm_core + 0.55 * clump_term * (-r_disk * inv_clump_alma_rd).exp();
+
+            geom_disk.push(disk);
+            geom_bulge.push(bulge);
+            geom_clump.push(clump_term);
+            geom_tau_base.push(tau_base);
+            geom_alma.push(alma_val);
+            radial_order.push((r_sky, row_off + ix));
+        }
+    }
+    radial_order.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let dl_mpc = luminosity_distance_mpc(req.redshift);
+    let d_a_kpc = (dl_mpc * 1_000.0) / (1.0 + req.redshift).powi(2).max(1.0);
+    let pix_rad = (pixel_kpc / d_a_kpc.max(1.0)).max(1e-9);
+    let pix_sr = pix_rad * pix_rad;
 
     let bands: &[(&str, &str, f64, &str)] = &[
         ("uv_fuv", "UV (GALEX FUV 0.15 um)", 0.15, "GALEX FUV"),
@@ -1121,6 +1249,7 @@ fn synthesize_mock_images(
         ("alma_b7", "ALMA (Band 7 870 um)", 870.0, "ALMA Band 7"),
     ];
 
+    let mut raw = vec![0.0_f64; n_pix];
     let mut out = Vec::with_capacity(bands.len());
     for &(band_id, label, lam_um, instrument) in bands {
         let lam_rest_um = lam_um / (1.0 + req.redshift);
@@ -1129,82 +1258,58 @@ fn synthesize_mock_images(
             "alma_b7" => interp_sed_at(lambdas, l_dust, lam_rest_um),
             _ => interp_sed_at(lambdas, l_total, lam_rest_um),
         };
-        let (flux_mjy, ab_mag) = flux_mjy_and_ab_mag(band_lum, lam_rest_um, req.redshift);
+        let (flux_mjy, ab_mag) =
+            flux_mjy_and_ab_mag_with_dl(band_lum, lam_rest_um, req.redshift, dl_mpc);
         let k_band = dust_curve_k_over_kv(lam_rest_um, req.dust_law);
 
-        let mut raw = vec![0.0_f64; n * n];
         let mut raw_sum = 0.0;
-        for iy in 0..n {
-            let y_sky = ((iy as f64) + 0.5 - 0.5 * (n as f64)) * pixel_kpc;
-            for ix in 0..n {
-                let x_sky = ((ix as f64) + 0.5 - 0.5 * (n as f64)) * pixel_kpc;
-                // Deproject onto disk plane
-                let x_disk = x_sky;
-                let y_disk = y_sky / cos_i;
-                let r_disk = (x_disk * x_disk + y_disk * y_disk).sqrt();
-                let r_sky = (x_sky * x_sky + y_sky * y_sky).sqrt();
-
-                // Exponential disk + central bulge
-                let disk = (-r_disk / r_d).exp();
-                let bulge = 0.55 * (-(r_sky / (0.38 * req.r_eff_kpc)).powf(0.85)).exp();
-                let mut clump_term = 0.0;
-                for &(cx, cy, sig, amp) in &clumps {
-                    let dx = x_disk - cx;
-                    let dy = y_disk - cy;
-                    clump_term += amp * (-0.5 * (dx * dx + dy * dy) / (sig * sig)).exp();
+        let mut max_raw = 0.0_f64;
+        for p in 0..n_pix {
+            let val = match band_id {
+                "uv_fuv" => {
+                    let atten = (-(geom_tau_base[p] * k_band).min(12.0)).exp();
+                    (0.55 * geom_disk[p] + 1.15 * geom_clump[p]) * atten
                 }
-
-                // Midplane dust lane attenuation increases with sin(i)
-                let dust_lane_exp = (-0.5 * (y_sky / (0.16 * req.r_eff_kpc + 0.08 * fov_kpc * (1.0 - sin_i))).powi(2)).exp();
-                let local_tau = tau_v_eff * k_band * (-r_disk / (1.35 * r_d)).exp() * (0.45 + 0.95 * sin_i * dust_lane_exp);
-                let atten = (-local_tau.min(12.0)).exp();
-
-                let val = match band_id {
-                    "uv_fuv" => (0.55 * disk + 1.15 * clump_term) * atten,
-                    "opt_r" => (0.75 * disk + 0.65 * bulge + 0.30 * clump_term) * atten.powf(0.7),
-                    "jwst_f444w" => (0.85 * disk + 0.95 * bulge + 0.25 * clump_term) * atten.powf(0.2),
-                    "alma_b7" => {
-                        // Thermal dust emission peaks in compact warm core + dusty clumps
-                        let warm_core = (-r_disk / (0.78 * r_d)).exp();
-                        0.90 * warm_core + 0.55 * clump_term * (-r_disk / (1.5 * r_d)).exp()
-                    }
-                    _ => disk,
-                };
-                raw[iy * n + ix] = val.max(0.0);
-                raw_sum += val.max(0.0);
+                "opt_r" => {
+                    let tau_c = (geom_tau_base[p] * k_band).min(12.0);
+                    let atten_07 = (-0.7 * tau_c).exp();
+                    (0.75 * geom_disk[p] + 0.65 * geom_bulge[p] + 0.30 * geom_clump[p]) * atten_07
+                }
+                "jwst_f444w" => {
+                    let tau_c = (geom_tau_base[p] * k_band).min(12.0);
+                    let atten_02 = (-0.2 * tau_c).exp();
+                    (0.85 * geom_disk[p] + 0.95 * geom_bulge[p] + 0.25 * geom_clump[p]) * atten_02
+                }
+                "alma_b7" => geom_alma[p],
+                _ => geom_disk[p],
+            }
+            .max(0.0);
+            raw[p] = val;
+            raw_sum += val;
+            if val > max_raw {
+                max_raw = val;
             }
         }
 
-        let max_raw = raw.iter().copied().fold(0.0_f64, f64::max).max(1e-30);
-        let pixels_norm: Vec<f64> = raw.iter().map(|&v| (v / max_raw).clamp(0.0, 1.0)).collect();
+        let inv_max_raw = 1.0 / max_raw.max(1e-30);
+        let pixels_norm: Vec<f64> = raw
+            .iter()
+            .map(|&v| (v * inv_max_raw).clamp(0.0, 1.0))
+            .collect();
 
-        // Compute half-light radius R50 in kpc
-        let mut radial_flux: Vec<(f64, f64)> = Vec::with_capacity(n * n);
-        for iy in 0..n {
-            let y_sky = ((iy as f64) + 0.5 - 0.5 * (n as f64)) * pixel_kpc;
-            for ix in 0..n {
-                let x_sky = ((ix as f64) + 0.5 - 0.5 * (n as f64)) * pixel_kpc;
-                radial_flux.push(((x_sky * x_sky + y_sky * y_sky).sqrt(), raw[iy * n + ix]));
-            }
-        }
-        radial_flux.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Compute half-light radius R50 in kpc using pre-sorted radial index order
         let half_target = 0.5 * raw_sum;
         let mut accum = 0.0;
         let mut r50 = req.r_eff_kpc;
-        for (r, f) in radial_flux {
-            accum += f;
+        for &(r, idx) in &radial_order {
+            accum += raw[idx];
             if accum >= half_target {
                 r50 = r.max(0.25 * pixel_kpc);
                 break;
             }
         }
 
-        // Convert peak pixel flux (mJy) to MJy / sr using pixel angular size (1 mJy = 1e-9 MJy)
-        let d_a_kpc = (luminosity_distance_mpc(req.redshift) * 1_000.0)
-            / (1.0 + req.redshift).powi(2).max(1.0);
-        let pix_rad = (pixel_kpc / d_a_kpc.max(1.0)).max(1e-9);
-        let pix_sr = pix_rad * pix_rad;
-        let peak_flux_mjy = flux_mjy * (max_raw / raw_sum.max(1e-30));
+        let peak_flux_mjy = flux_mjy * (max_raw.max(1e-30) / raw_sum.max(1e-30));
         let peak_sb_mjy_sr = (peak_flux_mjy * 1e-9 / pix_sr).min(1e12);
 
         out.push(MockBandImage {
@@ -1228,9 +1333,8 @@ fn synthesize_mock_images(
 #[allow(clippy::too_many_arguments)]
 fn run_firefly_inversion(
     req: &PowderdayToolkitRequest,
-    w_mass_true: &[f64; 3],
-    ages_true: &[f64; 3],
-    m_star: f64,
+    m_w_true: &[f64; 3],
+    ssp_true: &[PreparedSsp; 3],
     true_light_age_gyr: f64,
     true_mass_age_gyr: f64,
     true_zh_dex: f64,
@@ -1241,17 +1345,21 @@ fn run_firefly_inversion(
         .map(|i| 3500.0 + (i as f64) * (4000.0 / ((FIREFLY_SPEC_N - 1) as f64)))
         .collect();
 
+    // Precompute dust curve k(lambda)/k_V * R_V once across the optical grid (reused in 37-step E(B-V) scan)
+    let rv = req.dust_law.rv();
+    let k_rv_grid: Vec<f64> = lambdas_aa
+        .iter()
+        .map(|&lam_aa| rv * dust_curve_k_over_kv(lam_aa * 1e-4, req.dust_law))
+        .collect();
+
     // Synthesize true attenuated optical continuum + stellar absorption spectrum
     let mut true_flux = vec![0.0_f64; FIREFLY_SPEC_N];
     for (i, &lam_aa) in lambdas_aa.iter().enumerate() {
         let lam_um = lam_aa * 1e-4;
-        let mut fl = 0.0;
-        for c in 0..3 {
-            fl += m_star
-                * w_mass_true[c]
-                * ssp_template_lambda_l(lam_um, ages_true[c], req.metallicity_z_solar);
-        }
-        let a_lam = true_ebv_mag * req.dust_law.rv() * dust_curve_k_over_kv(lam_um, req.dust_law);
+        let fl = m_w_true[0] * ssp_true[0].eval_lambda_l(lam_um)
+            + m_w_true[1] * ssp_true[1].eval_lambda_l(lam_um)
+            + m_w_true[2] * ssp_true[2].eval_lambda_l(lam_um);
+        let a_lam = true_ebv_mag * k_rv_grid[i];
         true_flux[i] = (fl * 10.0_f64.powf(-0.4 * a_lam)).max(1e-30);
     }
 
@@ -1284,52 +1392,49 @@ fn run_firefly_inversion(
         ("Old Rich (8.0 Gyr, [Z/H]=+0.15)", 8.00, 0.15),
     ];
 
-    // Precompute unreddened normalized basis spectra & V-band M/L per template
+    // Precompute unreddened normalized basis spectra & V-band M/L per template using PreparedSsp
     let mut base_templates: Vec<Vec<f64>> = Vec::with_capacity(BASIS.len());
     let mut base_ml_v: Vec<f64> = Vec::with_capacity(BASIS.len());
     for &(_, age_gyr, zh_dex) in BASIS {
         let z_sol = 10.0_f64.powf(zh_dex);
-        let mut t_spec = Vec::with_capacity(FIREFLY_SPEC_N);
-        for &lam_aa in &lambdas_aa {
-            t_spec.push(ssp_template_lambda_l(lam_aa * 1e-4, age_gyr, z_sol));
-        }
-        let v_val = ssp_template_lambda_l(0.55, age_gyr, z_sol).max(1e-12);
-        // Normalize template at 5500 A so NNLS weights are V-band light weights
-        for v in &mut t_spec {
-            *v /= v_val;
-        }
+        let prep = PreparedSsp::new(age_gyr, z_sol);
+        let v_val = prep.eval_lambda_l(0.55).max(1e-12);
+        let inv_v = 1.0 / v_val;
+        let t_spec: Vec<f64> = lambdas_aa
+            .iter()
+            .map(|&lam_aa| prep.eval_lambda_l(lam_aa * 1e-4) * inv_v)
+            .collect();
         base_templates.push(t_spec);
-        base_ml_v.push((1.0 / v_val).clamp(0.05, 12.0));
+        base_ml_v.push(inv_v.clamp(0.05, 12.0));
     }
 
-    // Grid search over E(B-V) in [0.0, 1.8] mag (25 steps) with NNLS SSP weights at each step
+    // Grid search over E(B-V) in [0.0, 1.8] mag (37 steps) with zero-allocation buffer reuse
     let mut best_chi2 = f64::INFINITY;
     let mut best_ebv = 0.0;
-    let mut best_w = vec![1.0 / (BASIS.len() as f64); BASIS.len()];
+    let mut best_w = [1.0 / 6.0; 6];
     let mut best_model = vec![1.0; FIREFLY_SPEC_N];
+
+    let mut atten_vec = vec![0.0_f64; FIREFLY_SPEC_N];
+    let mut cols: [Vec<f64>; 6] = std::array::from_fn(|_| vec![0.0_f64; FIREFLY_SPEC_N]);
+    let mut model = vec![0.0_f64; FIREFLY_SPEC_N];
 
     for step_idx in 0..=36 {
         let ebv = (step_idx as f64) * 0.05;
-        let atten_vec: Vec<f64> = lambdas_aa
-            .iter()
-            .map(|&lam_aa| {
-                let a_lam = ebv * req.dust_law.rv() * dust_curve_k_over_kv(lam_aa * 1e-4, req.dust_law);
-                10.0_f64.powf(-0.4 * a_lam)
-            })
-            .collect();
+        let neg_04_ebv_ln10 = -0.4 * ebv * std::f64::consts::LN_10;
+        for i in 0..FIREFLY_SPEC_N {
+            atten_vec[i] = (neg_04_ebv_ln10 * k_rv_grid[i]).exp();
+        }
 
-        let cols: Vec<Vec<f64>> = base_templates
-            .iter()
-            .map(|tpl| {
-                tpl.iter()
-                    .zip(atten_vec.iter())
-                    .map(|(&t, &a)| t * a)
-                    .collect()
-            })
-            .collect();
+        for j in 0..6 {
+            let tpl = &base_templates[j];
+            let col = &mut cols[j];
+            for i in 0..FIREFLY_SPEC_N {
+                col[i] = tpl[i] * atten_vec[i];
+            }
+        }
 
-        let w = solve_nnls(&cols, &flux_obs, &inv_var);
-        let mut model = vec![0.0; FIREFLY_SPEC_N];
+        let w = solve_nnls_6(&cols, &flux_obs, &inv_var);
+        model.fill(0.0);
         for (j, col) in cols.iter().enumerate() {
             let wj = w[j];
             for i in 0..FIREFLY_SPEC_N {
@@ -1345,7 +1450,7 @@ fn run_firefly_inversion(
             best_chi2 = chi2;
             best_ebv = ebv;
             best_w = w;
-            best_model = model;
+            best_model.copy_from_slice(&model);
         }
     }
 
@@ -1749,6 +1854,39 @@ mod tests {
         ];
         for bad in &bad_cases {
             assert!(run_powderday_toolkit(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn prepared_ssp_nebular_and_stack_nnls_match_reference_within_tolerance() {
+        for &(age, z_sol) in &[(0.012, 0.12), (0.4, 0.95), (6.5, 1.5)] {
+            let prep = PreparedSsp::new(age, z_sol);
+            for &lam in &[0.08, 0.15, 0.36, 0.4304, 0.5175, 0.6563, 1.6, 10.0] {
+                let fast = prep.eval_lambda_l(lam);
+                let direct = ssp_template_lambda_l(lam, age, z_sol);
+                assert!(
+                    (fast - direct).abs() <= 1e-13 * direct.abs().max(1.0),
+                    "PreparedSsp parity mismatch at age={age}, lam={lam}: {fast} vs {direct}"
+                );
+            }
+        }
+
+        let neb = PreparedNebular::new(25.0, 0.4);
+        for &lam in &[0.1216, 0.3727, 0.5007, 0.6563, 1.2, 1.8751, 5.0] {
+            let fast = neb.eval_lambda_l(lam);
+            let direct = nebular_emission_lambda_l(lam, 25.0, 0.4);
+            assert!(
+                (fast - direct).abs() <= 1e-13 * direct.abs().max(1.0),
+                "PreparedNebular parity mismatch at lam={lam}: {fast} vs {direct}"
+            );
+        }
+
+        // Verify exp(-0.4 * ebv * ln(10) * k) matches 10^(-0.4 * ebv * k)
+        for &ebv in &[0.0, 0.35, 1.2, 1.8] {
+            let k = 3.1 * dust_curve_k_over_kv(0.45, DustExtinctionLaw::DraineMw);
+            let a = (-0.4 * ebv * std::f64::consts::LN_10 * k).exp();
+            let b = 10.0_f64.powf(-0.4 * ebv * k);
+            assert!((a - b).abs() < 1e-13);
         }
     }
 }

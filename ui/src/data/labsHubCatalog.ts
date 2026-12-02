@@ -86,6 +86,7 @@ export type LabHubActionKey =
   | 'onOpenGizmoFireToolkit'
   | 'onOpenEmceeDynestyToolkit'
   | 'onOpenSedFitter'
+  | 'onOpenUpstreamSedWorkbench'
   | 'onOpenTimeSeries'
   | 'onOpenScaleLadder'
   | 'onOpenMergerHistory'
@@ -150,6 +151,7 @@ export interface LabsHubToolkitCallbacks {
   onPopOutToolkit?: (toolkitId: string) => void;
   onFloatToolkit?: (toolkitId: string) => void;
   onOpenToolkit?: (toolkitId: string) => void;
+  onOpenBackendSettings?: (toolkitId?: string) => void;
 }
 
 export type LabsHubModalOptions = LabsHubActions & LabsHubToolkitCallbacks;
@@ -745,6 +747,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'jwst-prism',
     keywords: ['sed', 'mcmc', 'prospector', 'bagpipes', 'photometry', 'sfh', 'dust', 'agn', 'igm', 'jwst'],
+  },
+  {
+    id: 'upstream-sed-workbench',
+    actionKey: 'onOpenUpstreamSedWorkbench',
+    title: 'Upstream JWST & SED Workbench',
+    description: 'Real upstream msaexp, grizli, GalaPy, DSPS, Prospector, Bagpipes, pPXF, lenstronomy, emcee, and dynesty workbench with local FITS/CSV loader and posterior corner plots.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['upstream', 'jwst', 'sed', 'msaexp', 'grizli', 'galapy', 'dsps', 'prospector', 'bagpipes', 'ppxf', 'lenstronomy', 'emcee', 'dynesty', 'photometry', 'fits', 'corner'],
   },
   {
     id: 'time-series',

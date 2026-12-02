@@ -41097,11 +41097,278 @@ input[type='range']::-webkit-slider-thumb:hover {
   stroke: var(--border-strong);
   stroke-width: 2;
   stroke-linecap: round;
+  transition: stroke 160ms var(--ease-crisp), stroke-width 160ms var(--ease-crisp);
 }
 
 .astro-orca-edge.is-active {
   stroke: var(--accent);
-  stroke-width: 2.25;
+  stroke-width: 2.35;
+}
+
+.astro-orca-edge.is-flowing {
+  stroke: var(--accent);
+  stroke-width: 2.6;
+  stroke-dasharray: 8 6;
+  animation: astro-orca-edge-flow 1.15s linear infinite;
+}
+
+.astro-orca-edge.is-highlighted {
+  stroke-width: 3;
+}
+
+.astro-orca-arrow-idle {
+  color: var(--text-secondary);
+}
+
+.astro-orca-arrow-active {
+  color: var(--accent);
+}
+
+@keyframes astro-orca-edge-flow {
+  from {
+    stroke-dashoffset: 28;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .astro-orca-edge.is-flowing {
+    animation: none;
+    stroke-dasharray: none;
+  }
+}
+
+.astro-orca-layer-column {
+  position: absolute;
+  border-radius: 10px;
+  border: 1px dashed var(--border-hairline);
+  background: color-mix(in srgb, var(--bg-surface) 42%, transparent);
+  pointer-events: none;
+}
+
+.astro-orca-layer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.astro-orca-layer-title {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.astro-orca-layer-count {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+}
+
+.astro-orca-studio-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.astro-orca-panel.is-floated .astro-orca-studio-workspace.has-drawer {
+  grid-template-columns: minmax(0, 1.35fr) minmax(300px, 0.95fr);
+}
+
+@media (min-width: 1180px) {
+  .astro-orca-studio-workspace.has-drawer {
+    grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.95fr);
+  }
+}
+
+.astro-orca-floating-host {
+  padding: 14px;
+  height: 100%;
+  overflow-y: auto;
+  background: var(--bg-canvas);
+}
+
+.astro-orca-floated-placeholder {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.astro-orca-gate-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1.5px solid #d97706;
+  background: color-mix(in srgb, #f59e0b 11%, var(--bg-surface));
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+}
+
+[data-theme='light'] .astro-orca-gate-banner {
+  border-color: #b45309;
+  background: #fffbeb;
+  box-shadow: 0 2px 10px rgba(180, 83, 9, 0.12);
+}
+
+.astro-orca-gate-banner-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.astro-orca-gate-banner-title {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.astro-orca-gate-banner-title h4 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.astro-orca-gate-banner-prompt {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.astro-orca-gate-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+}
+
+.astro-orca-gate-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-canvas);
+}
+
+.astro-orca-gate-metric-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+}
+
+.astro-orca-gate-metric-value {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.astro-orca-node-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.astro-orca-node-elapsed {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.astro-orca-node.is-running {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 26%, transparent), 0 4px 12px rgba(0, 0, 0, 0.2);
+}
+
+.astro-orca-kbd-hint {
+  margin: 8px 0 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.astro-orca-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.astro-orca-drawer-telemetry {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.astro-orca-stat-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+}
+
+.astro-orca-stat-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+}
+
+.astro-orca-stat-value {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.astro-orca-param-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 5px 12px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  font-size: 11.5px;
+}
+
+.astro-orca-param-grid dt {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.astro-orca-param-grid dd {
+  margin: 0;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  word-break: break-word;
 }
 
 .astro-orca-node {
