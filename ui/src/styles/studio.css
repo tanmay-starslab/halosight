@@ -41154,6 +41154,101 @@ input[type='range']::-webkit-slider-thumb:hover {
   gap: 6px;
 }
 
+.astro-orca-tag-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.astro-orca-target-badge.is-slurm,
+.cluster-wb-pill.is-slurm {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  background: #312e81;
+  border: 1px solid #818cf8;
+  color: #eef2ff;
+}
+
+[data-theme='light'] .astro-orca-target-badge.is-slurm,
+[data-theme='light'] .cluster-wb-pill.is-slurm {
+  background: #e0e7ff;
+  border-color: #4f46e5;
+  color: #312e81;
+}
+
+.astro-orca-slurm-meta {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.astro-orca-slurm-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-canvas);
+}
+
+.astro-orca-slurm-bar-text {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-primary);
+}
+
+.astro-orca-slurm-live {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  font-size: 12px;
+}
+
+.astro-orca-gate-slurm-res {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.cluster-wb-dag-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cluster-wb-dag-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+}
+
+.cluster-wb-dag-preview summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-bottom: 6px;
+}
+
 .astro-orca-tool-tag {
   font-family: var(--font-mono);
   font-size: 11px;
