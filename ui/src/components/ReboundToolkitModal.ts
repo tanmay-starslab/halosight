@@ -553,8 +553,10 @@ export class ReboundToolkitModal {
   private bibPre!: HTMLElement;
 
   private readonly onKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape' && this.openFlag && !this.popoutFlag) {
+    if (!e.defaultPrevented && e.key === 'Escape' && this.openFlag && !this.popoutFlag) {
       e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
       this.close();
     }
   };

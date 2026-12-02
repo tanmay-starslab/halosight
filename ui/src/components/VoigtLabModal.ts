@@ -935,9 +935,10 @@ export class VoigtLabModal {
     }
   };
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape' && this.openState) {
+    if (!e.defaultPrevented && e.key === 'Escape' && this.openState) {
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation();
       this.close();
     }
   };

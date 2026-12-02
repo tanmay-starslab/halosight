@@ -315,8 +315,10 @@ export class CigaleToolkitModal {
   private previouslyFocused: HTMLElement | null = null;
   private engineChecked = false;
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
-    if (this.openFlag && e.key === 'Escape') {
+    if (!e.defaultPrevented && this.openFlag && e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
       this.close();
     }
   };

@@ -104,6 +104,7 @@ import {
 import { NavigationHistory, type NavHistoryEntry } from './state/history';
 import { macroStore, type MacroStep } from './state/macroStore';
 import { ModalManager } from './state/modalManager';
+import { consumeEscapeEvent, isInteractiveSpaceTarget } from './lib/modalOverlayGuard';
 import { settingsStore } from './state/settings';
 import { store } from './state/store';
 import {
@@ -1114,6 +1115,13 @@ function bootstrap(): void {
 
   const labsHubActions: LabsHubActions = {};
 
+  let openSettingsModal: () => void = () => {};
+  let setUiMode: (mode: UiMode, opts?: { silentToast?: boolean }) => void = (mode) => {
+    store.setUiMode(mode);
+  };
+  let statusBarRef: StatusBar | null = null;
+  let fitsWorkspaceRef: import('./components/FitsWorkspace').FitsWorkspace | null = null;
+
   const rail = new ScaleRail({
     onOpenLabsHub: () => openLabsHub(),
     labActions: labsHubActions,
@@ -1122,6 +1130,8 @@ function bootstrap(): void {
     onOpenBlindFinder: () => openBlindFinder(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenRemoteCompute: () => openRemoteCompute(),
+    onOpenSettings: () => openSettingsModal(),
+    onSelectWorkspace: (ws) => activateWorkspace(ws),
   });
   const viewport = new Viewport3D();
   volumeDecodeClient.warmup();
@@ -1130,17 +1140,13 @@ function bootstrap(): void {
   const spectra = new SpectraPane({
     onIonFocusChange: (ionId) => {
       spectra.setAnalysisSelectedIon(ionId);
+      statusBarRef?.setSpectraState({ activeIon: ionId });
     },
     onOpenExplainer: () => openSpectrumExplainer(),
     onClearSalsaSightlines: () => viewport.clearSalsaSightlines(),
     deferInitialCast:
       isPopoutSearch() || (initialWsForSpectra !== 'cgm' && initialWsForSpectra !== 'spectra'),
   });
-
-  let openSettingsModal: () => void = () => {};
-  let setUiMode: (mode: UiMode, opts?: { silentToast?: boolean }) => void = (mode) => {
-    store.setUiMode(mode);
-  };
 
   const header = new TopHeader({
     onRecenter: () => viewport.recenterCamera(),
@@ -1307,9 +1313,44 @@ function bootstrap(): void {
 
   const split = new SplitPane(viewport.el, spectra.el, handleResize);
   activityStore.setApiBase(API_BASE);
-  const statusBar = new StatusBar();
+  const statusBar = new StatusBar({
+    onSaveSnapshot: () => viewport.exportSnapshotPng(),
+    onCycleProjectionAxis: (nextAxis) => {
+      const axisSelect = fitsWorkspaceRef?.el.querySelector<HTMLSelectElement>(
+        'select[data-slot="axis-select"], [data-fits-axis]',
+      );
+      if (axisSelect) {
+        axisSelect.value = nextAxis.toLowerCase();
+        axisSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    },
+    onToggleLive3DSync: () => fitsWorkspaceRef?.toggleLiveSync(),
+    onTogglePvSlit: () => fitsWorkspaceRef?.togglePvSlit(),
+    onExportFits: () => {
+      fitsWorkspaceRef?.el.querySelector<HTMLButtonElement>('[data-action="export-fits"]')?.click();
+    },
+    onExportMapPng: () => {
+      fitsWorkspaceRef?.el.querySelector<HTMLButtonElement>('[data-action="export-png"]')?.click();
+    },
+    onToggleSpectraFrame: (nextFrame) => {
+      settingsStore.update({ velocityFrame: nextFrame === 'obs' ? 'observed' : 'rest' });
+    },
+    onOpenVoigtLab: () => openVoigtLab(),
+    onExportSpectraCsv: () => spectra.exportCsv(),
+    onOpenCommandPalette: () => {
+      store.closeAllModals();
+      store.patch({ paletteOpen: true });
+    },
+    onOpenMacroRecorder: () => openMacroRecorder('ipynb'),
+  });
+  statusBarRef = statusBar;
+  viewport.onTelemetry(({ fps, renderer }) => {
+    statusBar.setTelemetry({ fps, renderer });
+  });
+  viewport.setTelemetrySubscribed(true, 'status-bar');
   let bgActivityDrawerLoaded = false;
   let bgActivityDrawerLoading = false;
+  let bgActivityDrawerEl: HTMLElement | undefined;
   const ensureBgActivityDrawer = () => {
     if (bgActivityDrawerLoaded || bgActivityDrawerLoading) return;
     bgActivityDrawerLoading = true;
@@ -1318,6 +1359,7 @@ function bootstrap(): void {
         const drawer = new BackgroundActivityDrawer(activityStore);
         drawer.attachTrigger(statusBar.getActivityTriggerEl());
         root.appendChild(drawer.el);
+        bgActivityDrawerEl = drawer.el;
         bgActivityDrawerLoaded = true;
       })
       .catch((err: unknown) => {
@@ -4153,6 +4195,19 @@ function bootstrap(): void {
       store.patch({ updateModalOpen: false });
     },
   });
+  modalManager.register({
+    id: 'bgActivity',
+    get el() {
+      return bgActivityDrawerEl;
+    },
+    nonExclusive: true,
+    suppressShortcuts: false,
+    isOpen: () => activityStore.get().isOpen,
+    close: () => {
+      if (!activityStore.get().isOpen) return;
+      activityStore.close();
+    },
+  });
 
   openScalingExplorer = (mode?: 'atlas' | 'supplementary') => {
     void scalingExplorerModal.open(mode);
@@ -5277,6 +5332,38 @@ function bootstrap(): void {
       onOpenScaleLadder: () => openScaleLadder(),
       onOpenProjectBundler: () => openProjectBundler(),
       onOpenLabsHub: () => openLabsHub(),
+      onOpenSedFitter: () => openSedFitter(),
+      onOpenCamelsSuite: () => openCamelsSuite(),
+      onOpenArepoSublinkToolkit: () => openArepoSublinkToolkit(),
+      onOpenAthenaToolkit: () => openAthenaToolkit(),
+      onOpenBagpipesToolkit: () => openBagpipesToolkit(),
+      onOpenCambClassToolkit: () => openCambClassToolkit(),
+      onOpenCigaleToolkit: () => openCigaleToolkit(),
+      onOpenCloudyToolkit: () => openCloudyToolkit(),
+      onOpenColossusToolkit: () => openColossusToolkit(),
+      onOpenEazySextractor: () => openEazySextractor(),
+      onOpenEmceeDynestyToolkit: () => openEmceeDynestyToolkit(),
+      onOpenEnzoGrackleToolkit: () => openEnzoGrackleToolkit(),
+      onOpenGalfitToolkit: () => openGalfitToolkit(),
+      onOpenGalpyToolkit: () => openGalpyToolkit(),
+      onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
+      onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
+      onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
+      onOpenMesaToolkit: () => openMesaToolkit(),
+      onOpenPhoebeToolkit: () => openPhoebeToolkit(),
+      onOpenPpxfToolkit: () => openPpxfToolkit(),
+      onOpenProspectorToolkit: () => openProspectorToolkit(),
+      onOpenPynbodyToolkit: () => openPynbodyToolkit(),
+      onOpenPynebToolkit: () => openPynebToolkit(),
+      onOpenRadexToolkit: () => openRadexToolkit(),
+      onOpenRamsesToolkit: () => openRamsesToolkit(),
+      onOpenReboundToolkit: () => openReboundToolkit(),
+      onOpenRockstarToolkit: () => openRockstarToolkit(),
+      onOpenSkirtToolkit: () => openSkirtToolkit(),
+      onOpenSwiftToolkit: () => openSwiftToolkit(),
+      onOpenTridentYtToolkit: () => openTridentYtToolkit(),
+      onOpenVpfitToolkit: () => openVpfitToolkit(),
+      onOpenXspecToolkit: () => openXspecToolkit(),
       onLaunchWorkflow: (workflowId) => launchWorkflowById(workflowId),
       onSetUiMode: (mode) => setUiMode(mode),
       onSelectWorkspace: (ws) => activateWorkspace(ws),
@@ -5695,7 +5782,7 @@ function bootstrap(): void {
     store.get().telemetry.voxelizeLatencyMs,
   );
   perfHud.onVisibilityChange((visible) => {
-    viewport.setTelemetrySubscribed(visible);
+    viewport.setTelemetrySubscribed(visible, 'perf-hud');
     if (perfToggleBtn) {
       perfToggleBtn.classList.toggle('active', visible);
       perfToggleBtn.setAttribute('aria-pressed', String(visible));
@@ -5742,8 +5829,11 @@ function bootstrap(): void {
             },
             onNotify: (msg, sub) => showToast(msg, sub),
             onFitsChange: (fitsPath) => syncActiveFitsPath(fitsPath),
+            onStatusChange: (mapState) => statusBar.setMap2DState(mapState),
           });
           fitsWorkspaceInstance = fw;
+          fitsWorkspaceRef = fw;
+          statusBar.setMap2DState(fw.getStatusSnapshot());
           if (bodyElRef && !fw.el.isConnected) {
             bodyElRef.appendChild(fw.el);
           }
@@ -6011,6 +6101,7 @@ function bootstrap(): void {
     if (workspaceRouter.isApplyingRemoteSync()) return;
     const payload: {
       objectId?: string;
+      nativeSnapshot?: CosmicObject;
       scale?: typeof state.activeScale;
       theme?: typeof state.theme;
       colorblindSafe?: boolean;
@@ -6018,9 +6109,16 @@ function bootstrap(): void {
       fitsPath?: string;
     } = {};
     let shouldSend = false;
-    if (changed.has('activeObject') || changed.has('activeScale')) {
+    if (
+      changed.has('activeObject') ||
+      changed.has('activeScale') ||
+      changed.has('nativeSnapshots')
+    ) {
       payload.objectId = state.activeObject.id;
       payload.scale = state.activeScale;
+      if (state.nativeSnapshots.some((o) => o.id === state.activeObject.id)) {
+        payload.nativeSnapshot = { ...state.activeObject };
+      }
       shouldSend = true;
     }
     if (changed.has('theme')) {
@@ -6054,10 +6152,22 @@ function bootstrap(): void {
     if (typeof payload.colorblindSafe === 'boolean' && payload.colorblindSafe !== cur.colorblindSafe) {
       store.patch({ colorblindSafe: payload.colorblindSafe });
     }
-    if (payload.objectId && payload.objectId !== cur.activeObject.id) {
+    if (
+      payload.nativeSnapshot &&
+      typeof payload.nativeSnapshot.id === 'string' &&
+      payload.nativeSnapshot.id.length > 0 &&
+      typeof payload.nativeSnapshot.name === 'string'
+    ) {
+      const existing = store
+        .get()
+        .nativeSnapshots.filter((o) => o.id !== payload.nativeSnapshot!.id);
+      store.patch({ nativeSnapshots: [{ ...payload.nativeSnapshot }, ...existing] });
+    }
+    const latest = store.get();
+    if (payload.objectId && payload.objectId !== latest.activeObject.id) {
       const targetId = payload.objectId;
       const candidate =
-        cur.nativeSnapshots.find((o) => o.id === targetId) ??
+        latest.nativeSnapshots.find((o) => o.id === targetId) ??
         CATALOG_OBJECTS.find((o) => o.id === targetId);
       if (candidate) {
         store.selectObject(candidate);
@@ -6088,8 +6198,10 @@ function bootstrap(): void {
 
   workspaceRouter.setStateProvider(() => {
     const st = store.get();
+    const activeIsNative = st.nativeSnapshots.some((o) => o.id === st.activeObject.id);
     return {
       objectId: st.activeObject.id,
+      ...(activeIsNative ? { nativeSnapshot: { ...st.activeObject } } : {}),
       scale: st.activeScale,
       theme: st.theme,
       colorblindSafe: st.colorblindSafe,
@@ -6437,13 +6549,18 @@ function bootstrap(): void {
     shiftKey: boolean;
     target: HTMLElement | null;
     fromIframe: boolean;
+    defaultPrevented?: boolean;
     preventDefault: () => void;
+    stopPropagation?: () => void;
+    stopImmediatePropagation?: () => void;
   }
 
   const handleGlobalShortcut = (e: ShortcutKeyInput): void => {
     if (document.documentElement.dataset.toolkit) {
-      if (shouldAllowKeyInToolkitPopout(e.key)) {
-        modalManager.dismissTopOnEscape();
+      if (shouldAllowKeyInToolkitPopout(e.key) && !e.defaultPrevented) {
+        if (modalManager.dismissTopOnEscape()) {
+          consumeEscapeEvent(e);
+        }
       }
       return;
     }
@@ -6564,7 +6681,9 @@ function bootstrap(): void {
     }
 
     if (e.key === 'Escape') {
+      if (e.defaultPrevented) return;
       if (modalManager.dismissTopOnEscape()) {
+        consumeEscapeEvent(e);
         return;
       }
       if (e.fromIframe) {
@@ -6572,6 +6691,7 @@ function bootstrap(): void {
           '.ion-zoom-backdrop.open [data-action="close"]',
         );
         if (zoomClose) {
+          consumeEscapeEvent(e);
           zoomClose.click();
           return;
         }
@@ -6699,6 +6819,9 @@ function bootstrap(): void {
     }
 
     if (e.code === 'Space' && noModifiers && !e.shiftKey) {
+      if (!e.fromIframe && isInteractiveSpaceTarget(target)) {
+        return;
+      }
       e.preventDefault();
       uisfx.play('ray');
       void spectra.castRay();
@@ -6821,7 +6944,10 @@ function bootstrap(): void {
       shiftKey: e.shiftKey,
       target: e.target as HTMLElement | null,
       fromIframe: false,
+      defaultPrevented: e.defaultPrevented,
       preventDefault: () => e.preventDefault(),
+      stopPropagation: () => e.stopPropagation(),
+      stopImmediatePropagation: () => e.stopImmediatePropagation(),
     });
   });
 

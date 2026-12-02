@@ -917,8 +917,10 @@ export class RockstarToolkitModal {
     this.wireControls(backdrop);
 
     this.keydownHandler = (e: KeyboardEvent) => {
-      if (this.isOpenFlag && e.key === 'Escape') {
+      if (!e.defaultPrevented && this.isOpenFlag && e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         this.close();
       }
     };

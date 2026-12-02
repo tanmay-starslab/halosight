@@ -893,9 +893,10 @@ export class HelpModal {
             <thead><tr><th>Key</th><th>Action</th></tr></thead>
             <tbody>
               <tr><td><kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd></td><td>Open Command Palette (fuzzy search objects, fields, lines)</td></tr>
-              <tr><td><kbd>[</kbd></td><td>Toggle Left Object Rail sidebar</td></tr>
-              <tr><td><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></td><td>Switch Layout: Split 3D + Spectra / 3D Focus / Spectra Focus</td></tr>
-              <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>Step to previous / next hosted sightline in the Spectra scrubber</td></tr>
+              <tr><td><kbd>\</kbd> / <kbd>⌘B</kbd></td><td>Toggle Left Object Rail sidebar</td></tr>
+              <tr><td><kbd>Alt+1</kbd> / <kbd>Alt+2</kbd> / <kbd>Alt+3</kbd></td><td>Switch Layout: Split 3D + Spectra / 3D Focus / Spectra Focus</td></tr>
+              <tr><td><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd> / <kbd>0</kbd></td><td>3D Camera Presets: Face-on / Edge-on / Isometric / Reset</td></tr>
+              <tr><td><kbd>[</kbd> / <kbd>]</kbd> / <kbd>←</kbd> / <kbd>→</kbd></td><td>Step to previous / next hosted sightline in the Spectra scrubber</td></tr>
               <tr><td><kbd>Space</kbd></td><td>Re-cast 16-Ion Sightline Ray</td></tr>
               <tr><td><kbd>L</kbd></td><td>Copy shareable deep-link URL for active scale, object, layout, and theme</td></tr>
               <tr><td><kbd>O</kbd></td><td>Toggle Hands-Free 3D Auto-Orbit</td></tr>

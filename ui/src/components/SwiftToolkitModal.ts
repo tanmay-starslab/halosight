@@ -980,7 +980,10 @@ export class SwiftToolkitModal {
     });
 
     this.keydownHandler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && this.isOpen && !this.popoutMode) {
+      if (!e.defaultPrevented && e.key === 'Escape' && this.isOpen && !this.popoutMode) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         this.close();
       }
     };

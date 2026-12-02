@@ -791,8 +791,10 @@ export class LenstronomyToolkitModal {
 
   private handleKeyDown(e: KeyboardEvent): void {
     if (!this.openFlag) return;
-    if (e.key === 'Escape') {
+    if (!e.defaultPrevented && e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
       this.close();
       return;
     }
