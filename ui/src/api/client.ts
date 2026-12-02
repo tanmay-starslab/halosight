@@ -222,7 +222,7 @@ function installDesktopFetchAuth(): void {
  */
 export function configureEmbeddedServer(baseUrl: string, token = ''): void {
   const cleanBase = baseUrl.trim().replace(/\/+$/, '');
-  configuredApiBase = cleanBase;
+  configuredApiBase = cleanBase ? cleanBase : null;
   API_BASE = cleanBase;
   desktopAuthToken = token.trim();
   if (desktopAuthToken) {
@@ -1208,8 +1208,15 @@ export function toServerAssetUrl(url: string): string {
     resolved = `${API_BASE}${url}`;
   }
   if (desktopAuthToken && API_BASE && resolved.startsWith(`${API_BASE}/`)) {
-    const sep = resolved.includes('?') ? '&' : '?';
-    return `${resolved}${sep}token=${encodeURIComponent(desktopAuthToken)}`;
+    const hashIdx = resolved.indexOf('#');
+    const basePart = hashIdx >= 0 ? resolved.slice(0, hashIdx) : resolved;
+    const hashPart = hashIdx >= 0 ? resolved.slice(hashIdx) : '';
+    const queryIdx = basePart.indexOf('?');
+    const queryStr = queryIdx >= 0 ? basePart.slice(queryIdx + 1) : '';
+    if (!new URLSearchParams(queryStr).has('token')) {
+      const sep = queryIdx >= 0 ? '&' : '?';
+      return `${basePart}${sep}token=${encodeURIComponent(desktopAuthToken)}${hashPart}`;
+    }
   }
   return resolved;
 }

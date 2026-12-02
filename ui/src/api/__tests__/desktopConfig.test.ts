@@ -66,10 +66,18 @@ describe('Tauri desktop dynamic port & token discovery', () => {
     // WebSocket URL uses discovered port and per-launch token
     assert.equal(resolveLiveWsUrl(), 'ws://127.0.0.1:49152/ws/live?token=deadbeefcafebabe');
 
-    // Portal/asset URLs include token for embedded server auth
+    // Portal/asset URLs include token for embedded server auth, preserve hash fragments, and stay idempotent
     assert.equal(
       toServerAssetUrl('/portals/unified3d/index.html'),
       'http://127.0.0.1:49152/portals/unified3d/index.html?token=deadbeefcafebabe',
+    );
+    assert.equal(
+      toServerAssetUrl('/portals/unified3d/index.html#scene=2'),
+      'http://127.0.0.1:49152/portals/unified3d/index.html?token=deadbeefcafebabe#scene=2',
+    );
+    assert.equal(
+      toServerAssetUrl(toServerAssetUrl('/portals/unified3d/index.html?mode=demo#scene=2')),
+      'http://127.0.0.1:49152/portals/unified3d/index.html?mode=demo&token=deadbeefcafebabe#scene=2',
     );
 
     // Fetch interceptor attaches Bearer token ONLY to embedded server requests, never third-party hosts
