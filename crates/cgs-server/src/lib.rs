@@ -631,10 +631,11 @@ impl AppState {
         ver
     }
 
-    /// Install `entry` into `self.loaded` ONLY if `self.loaded` is currently `None`.
-    /// Returns the active `(Arc<LoadedSnapshot>, version)` — either the newly installed
-    /// snapshot or the existing snapshot installed by a concurrent caller — without wiping
-    /// `local_viz_cache` when a snapshot was already present.
+    /// Install `entry` into `self.loaded` ONLY on cold start (`self.loaded` is `None` AND
+    /// `snapshot_version == 1`, its initial value before any snapshot is loaded). Guarding on
+    /// `snapshot_version <= 1` prevents a concurrent cold-start bootstrap (e.g. `demo-cgm`
+    /// from `local_viz`) from clobbering `self.loaded` while `recenter_loaded_snapshot_if_version`
+    /// has temporarily detached the active snapshot for out-of-lock in-place recentering.
     pub fn set_loaded_snapshot_if_empty(
         &self,
         mut entry: Arc<LoadedSnapshot>,
@@ -655,6 +656,11 @@ impl AppState {
                     self.current_snapshot_version()
                 };
                 return (Arc::clone(existing), ver);
+            }
+            if self.snapshot_version.load(Ordering::SeqCst) > 1 {
+                // Another snapshot was already loaded (e.g. detached mid-recenter); do not
+                // install the cold-start fallback or bump `snapshot_version`.
+                return (entry, 0);
             }
             let ver = self.snapshot_version.fetch_add(1, Ordering::SeqCst) + 1;
             if let Some(inner) = Arc::get_mut(&mut entry) {

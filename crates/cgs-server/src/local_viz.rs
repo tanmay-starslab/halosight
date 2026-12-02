@@ -1863,4 +1863,48 @@ mod tests {
         drop(held_permits);
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn set_loaded_snapshot_if_empty_does_not_clobber_mid_recenter_detach() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-recenter-detach-guard-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let state = AppState::new("ui/dist", &tmp);
+
+        let user_snap = GasSnapshot::generate_for_object("user-hdf5", Some("CGM"), None, Some(200.0), 64);
+        let _ = state.load_snapshot_blocking(user_snap, "user-hdf5".to_string());
+        let ver_before = state.current_snapshot_version();
+        assert!(ver_before > 0);
+
+        // Simulate `recenter_loaded_snapshot_if_version` detaching the snapshot out of `state.loaded`.
+        let detached = state.loaded.write().unwrap().take();
+        assert!(detached.is_some());
+        assert!(state.loaded.read().unwrap().is_none());
+
+        // A concurrent cold-start fallback (`demo-cgm`) must NOT install into `state.loaded`
+        // or bump `snapshot_version` while a previously-loaded snapshot is detached.
+        let demo_snap = GasSnapshot::generate_for_object("demo-cgm", Some("CGM"), None, Some(200.0), 32);
+        let demo_idx = cgs_core::SpatialIndex::build(&demo_snap);
+        let demo_candidate = Arc::new(crate::LoadedSnapshot {
+            snapshot: demo_snap,
+            index: demo_idx,
+            source: "demo-cgm".to_string(),
+            version: 0,
+        });
+        let (_returned, ver) = state.set_loaded_snapshot_if_empty(demo_candidate);
+        assert_eq!(ver, 0, "mid-recenter fallback must not claim a snapshot version");
+        assert!(
+            state.loaded.read().unwrap().is_none(),
+            "cold-start fallback must not clobber detached snapshot slot during recenter"
+        );
+        assert_eq!(
+            state.current_snapshot_version(),
+            ver_before,
+            "snapshot_version must remain untouched so recenter CAS succeeds"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
