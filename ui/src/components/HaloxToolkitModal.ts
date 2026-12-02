@@ -294,11 +294,11 @@ function ensureHaloxStyles(): void {
     }
     .halox-btn:hover { background: rgba(51, 65, 85, 0.9); }
     .halox-btn-primary {
-      background: #0284c7;
+      background: #0369a1;
       border-color: #38bdf8;
       color: #ffffff;
     }
-    .halox-btn-primary:hover { background: #0369a1; }
+    .halox-btn-primary:hover { background: #075985; }
     [data-theme="light"] .halox-btn {
       background: #ffffff;
       color: #0f172a;
@@ -310,6 +310,7 @@ function ensureHaloxStyles(): void {
       border-color: #0369a1;
       color: #ffffff;
     }
+    [data-theme="light"] .halox-btn-primary:hover { background: #075985; }
     .halox-body {
       display: grid;
       grid-template-columns: 310px 1fr;

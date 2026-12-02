@@ -34,6 +34,7 @@ pub mod galax_toolkit_api;
 pub mod galpy_toolkit_api;
 pub mod gizmo_fire_toolkit_api;
 pub mod grb_afterglow_api;
+pub mod grizli_toolkit_api;
 pub mod gw_smbh_api;
 pub mod habitability_api;
 pub mod halox_toolkit_api;
@@ -1578,6 +1579,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/dsps/run",
             post(dsps_toolkit_api::dsps_run_handler),
+        )
+        // External Astronomy Toolkits: grizli JWST/HST Slitless Grism Studio (gbrammer/grizli)
+        .route(
+            "/api/toolkits/grizli/status",
+            get(grizli_toolkit_api::grizli_status_handler),
+        )
+        .route(
+            "/api/toolkits/grizli/run",
+            post(grizli_toolkit_api::grizli_run_handler),
         )
         // External Astronomy Toolkits: galpy / gala Galactic Potential & Action-Angle Studio
         .route(

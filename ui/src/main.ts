@@ -1032,6 +1032,7 @@ function bootstrap(): void {
   let openGalaxToolkit = (): void => {};
   let openHaloxToolkit = (): void => {};
   let openDspsToolkit = (_opts?: { preset?: string }): void => {};
+  let openGrizliToolkit = (_opts?: { preset?: string }): void => {};
   let openMsaexpToolkit = (_opts?: { popout?: boolean }): void => {};
   let openPyigmToolkit = (): void => {};
   let openPianistpyToolkit = (_opts?: { preset?: string }): void => {};
@@ -1634,6 +1635,15 @@ function bootstrap(): void {
     (m) =>
       new m.DspsToolkitModal({
         onPopOut: () => popOutToolkit('dsps'),
+      }),
+    lazyModalBase,
+  );
+  const grizliToolkitModal = createLazyModal(
+    'grizliToolkit',
+    () => import('./components/GrizliToolkitModal'),
+    (m) =>
+      new m.GrizliToolkitModal({
+        onPopOut: () => popOutToolkit('grizli'),
       }),
     lazyModalBase,
   );
@@ -3285,6 +3295,11 @@ function bootstrap(): void {
       case 'diffstar':
         openDspsToolkit(presetId ? { preset: presetId } : undefined);
         return true;
+      case 'grizli':
+      case 'grizli-toolkit':
+      case 'grizli-grism':
+        openGrizliToolkit(presetId ? { preset: presetId } : undefined);
+        return true;
       case 'msaexp':
       case 'msaexp-toolkit':
       case 'nirspec-msa':
@@ -4472,6 +4487,10 @@ function bootstrap(): void {
     void dspsToolkitModal.open(opts);
   };
 
+  openGrizliToolkit = (opts?: { preset?: string }) => {
+    void grizliToolkitModal.open(opts);
+  };
+
   openMsaexpToolkit = (opts?: { popout?: boolean }) => {
     void msaexpToolkitModal.open(opts);
   };
@@ -5569,6 +5588,7 @@ function bootstrap(): void {
       onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
       onOpenHaloxToolkit: () => openHaloxToolkit(),
       onOpenDspsToolkit: () => openDspsToolkit(),
+      onOpenGrizliToolkit: () => openGrizliToolkit(),
       onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
       onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
       onOpenThorToolkit: () => openThorToolkit(),
@@ -5681,6 +5701,7 @@ function bootstrap(): void {
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenHaloxToolkit: () => openHaloxToolkit(),
     onOpenDspsToolkit: () => openDspsToolkit(),
+    onOpenGrizliToolkit: () => openGrizliToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
     onOpenGalapyToolkit: () => openGalapyToolkit(),
     onOpenRbcodesToolkit: () => openRbcodesToolkit(),

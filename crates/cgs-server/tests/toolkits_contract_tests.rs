@@ -139,6 +139,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             default_payload: empty_object,
         },
         ToolkitContractSpec {
+            name: "grizli",
+            discovery_route: "/api/toolkits/grizli/status",
+            run_route: "/api/toolkits/grizli/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
             name: "halotools",
             discovery_route: "/api/toolkits/halotools/status",
             run_route: "/api/toolkits/halotools/run",
@@ -444,7 +450,7 @@ fn audit_finite_scientific_json(route: &str, value: &Value, path: &str) -> usize
 async fn toolkits_discovery_endpoints_return_200_json_without_host_path_leaks() {
     let (app, cache_dir) = build_test_app("discovery", None);
     let toolkits = all_toolkits();
-    assert_eq!(toolkits.len(), 41, "expected all 41 merged Dual-Engine toolkits");
+    assert_eq!(toolkits.len(), 42, "expected all 42 merged Dual-Engine toolkits");
 
     for tk in &toolkits {
         let (status, raw) = send_raw_request(
