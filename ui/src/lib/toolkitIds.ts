@@ -28,6 +28,7 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'rockstar',
   'pynbody-tangos',
   'galpy-gala',
+  'galax',
   'colossus',
   'halotools',
   'halox',
@@ -38,10 +39,12 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'mesa',
   'msaexp',
   'swift',
+  'rbcodes',
   'pyigm',
   'pianistpy',
   'powderday',
   'linetools',
+  'galapy',
   'thor',
 ] as const;
 
@@ -87,6 +90,8 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   gala: 'galpy-gala',
   'galpy-toolkit': 'galpy-gala',
   'galpy-gala-toolkit': 'galpy-gala',
+  'galax-toolkit': 'galax',
+  'galax-jax': 'galax',
   pynbody: 'pynbody-tangos',
   tangos: 'pynbody-tangos',
   'pynbody-toolkit': 'pynbody-tangos',
@@ -143,6 +148,8 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   emcee_dynesty: 'emcee-dynesty',
   emcee: 'emcee-dynesty',
   dynesty: 'emcee-dynesty',
+  'rbcodes-toolkit': 'rbcodes',
+  rb_spec: 'rbcodes',
   'pianistpy-toolkit': 'pianistpy',
   'pianistpy-studio': 'pianistpy',
   pianist: 'pianistpy',
@@ -154,6 +161,8 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'thor-mcrt': 'thor',
   'pypeit-linetools': 'linetools',
   aodm: 'linetools',
+  'galapy-toolkit': 'galapy',
+  'galapy-sed': 'galapy',
 };
 
 const knownToolkitIds = new Set<string>(BUILTIN_TOOLKIT_IDS);

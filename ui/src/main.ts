@@ -1027,6 +1027,9 @@ function bootstrap(): void {
   let openSwiftToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
   let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openGalapyToolkit = (_presetId?: string): void => {};
+  let openRbcodesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
+  let openGalaxToolkit = (): void => {};
   let openHaloxToolkit = (): void => {};
   let openPowderdayToolkit = (): void => {};
   let openMsaexpToolkit = (_opts?: { popout?: boolean }): void => {};
@@ -1585,6 +1588,34 @@ function bootstrap(): void {
       new m.GalpyToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('galpy-gala'),
+      }),
+    lazyModalBase,
+  );
+  const galapyToolkitModal = createLazyModal(
+    'galapyToolkit',
+    () => import('./components/GalapyToolkitModal'),
+    (m) =>
+      new m.GalapyToolkitModal({
+        onPopOut: () => popOutToolkit('galapy'),
+      }),
+    lazyModalBase,
+  );
+  const rbcodesToolkitModal = createLazyModal(
+    'rbcodesToolkit',
+    () => import('./components/RbcodesToolkitModal'),
+    (m) =>
+      new m.RbcodesToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('rbcodes'),
+      }),
+    lazyModalBase,
+  );
+  const galaxToolkitModal = createLazyModal(
+    'galaxToolkit',
+    () => import('./components/GalaxToolkitModal'),
+    (m) =>
+      new m.GalaxToolkitModal({
+        onPopOut: () => popOutToolkit('galax'),
       }),
     lazyModalBase,
   );
@@ -3228,6 +3259,21 @@ function bootstrap(): void {
       case 'galpy-toolkit':
         openGalpyToolkit();
         return true;
+      case 'galapy':
+      case 'galapy-toolkit':
+      case 'galapy-sed':
+        openGalapyToolkit(presetId ?? undefined);
+        return true;
+      case 'rbcodes':
+      case 'rbcodes-toolkit':
+      case 'rb_spec':
+        openRbcodesToolkit(presetId ? { presetId } : undefined);
+        return true;
+      case 'galax':
+      case 'galax-toolkit':
+      case 'galax-jax':
+        openGalaxToolkit();
+        return true;
       case 'halox':
       case 'halox-toolkit':
       case 'halox-jax':
@@ -4406,6 +4452,18 @@ function bootstrap(): void {
     void galpyToolkitModal.open(opts);
   };
 
+  openGalapyToolkit = (presetId?: string) => {
+    void galapyToolkitModal.open(presetId);
+  };
+
+  openRbcodesToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
+    void rbcodesToolkitModal.open(opts);
+  };
+
+  openGalaxToolkit = () => {
+    void galaxToolkitModal.open();
+  };
+
   openHaloxToolkit = () => {
     void haloxToolkitModal.open();
   };
@@ -5502,7 +5560,10 @@ function bootstrap(): void {
       onOpenEmceeDynestyToolkit: () => openEmceeDynestyToolkit(),
       onOpenEnzoGrackleToolkit: () => openEnzoGrackleToolkit(),
       onOpenGalfitToolkit: () => openGalfitToolkit(),
+      onOpenGalapyToolkit: () => openGalapyToolkit(),
       onOpenGalpyToolkit: () => openGalpyToolkit(),
+      onOpenRbcodesToolkit: () => openRbcodesToolkit(),
+      onOpenGalaxToolkit: () => openGalaxToolkit(),
       onOpenPyigmToolkit: () => openPyigmToolkit(),
       onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
       onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
@@ -5621,6 +5682,9 @@ function bootstrap(): void {
     onOpenHaloxToolkit: () => openHaloxToolkit(),
     onOpenPowderdayToolkit: () => openPowderdayToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
+    onOpenGalapyToolkit: () => openGalapyToolkit(),
+    onOpenRbcodesToolkit: () => openRbcodesToolkit(),
+    onOpenGalaxToolkit: () => openGalaxToolkit(),
     onOpenMsaexpToolkit: () => openMsaexpToolkit(),
     onOpenPyigmToolkit: () => openPyigmToolkit(),
     onOpenPianistpyToolkit: () => openPianistpyToolkit(),

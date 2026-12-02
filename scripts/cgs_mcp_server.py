@@ -54,7 +54,9 @@ CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
     "eazy-sextractor",
     "emcee-dynesty",
     "enzo-grackle",
+    "galax",
     "galfit",
+    "galapy",
     "galpy-gala",
     "gizmo-fire",
     "halotools",
@@ -73,6 +75,7 @@ CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
     "pyneb",
     "radex",
     "ramses",
+    "rbcodes",
     "rebound",
     "rockstar",
     "skirt",
@@ -189,7 +192,7 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                     "type": "string",
                     "enum": list(CANONICAL_TOOLKIT_SLUGS),
                     "pattern": "^[a-z0-9_-]+$",
-                    "description": "Canonical dual-engine toolkit slug (one of the 30 mounted toolkits).",
+                    "description": "Canonical dual-engine toolkit slug (one of the 31 mounted toolkits).",
                 },
             },
             "required": ["toolkit_id"],
@@ -216,6 +219,68 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 },
             },
             "required": ["toolkit_id"],
+        },
+    },
+    "halosight_galapy_run": {
+        "name": "halosight_galapy_run",
+        "description": (
+            "Run Dual-Engine GalaPy panchromatic UV-to-radio SED modeling with parametric SFHs "
+            "(in-situ, delayed-exponential, log-normal), two-component Charlot & Fall (2000) dust "
+            "attenuation, energy-balanced MBB + PAH dust re-emission, free-free + synchrotron radio "
+            "continuum, and 25-band broadband photometry via POST /api/toolkits/galapy/run."
+        ),
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {"type": "string", "description": "Astrophysical preset ID (e.g. 'highz_dsfg', 'local_starburst')."},
+                "sfh_kind": {"type": "string", "enum": ["in_situ", "delayed_exponential", "log_normal"], "description": "Parametric SFH model."},
+                "age_gyr": {"type": "number", "description": "Galaxy age in Gyr (0.01..13.5)."},
+                "tau_star_gyr": {"type": "number", "description": "Characteristic SFH timescale in Gyr (0.01..10.0)."},
+                "psi_max_msun_yr": {"type": "number", "description": "Peak SFR normalization in M_sun/yr."},
+                "redshift": {"type": "number", "description": "Cosmological redshift z (0..12)."},
+                "tau_v_bc": {"type": "number", "description": "Birth-cloud V-band dust optical depth."},
+                "tau_v_ism": {"type": "number", "description": "Diffuse ISM V-band dust optical depth."},
+                "t_dust_bc_k": {"type": "number", "description": "Birth-cloud dust temperature in K."},
+                "t_dust_ism_k": {"type": "number", "description": "Diffuse ISM dust temperature in K."},
+                "f_pah": {"type": "number", "description": "MIR PAH luminosity fraction of diffuse dust."},
+                "include_radio": {"type": "boolean", "description": "Include free-free + synchrotron radio continuum."},
+                "payload": {"type": "object", "description": "Optional raw request payload override."},
+            },
+        },
+    },
+    "halosight_galax_run": {
+        "name": "halosight_galax_run",
+        "description": (
+            "Run Dual-Engine galax (GalacticDynamics/galax) Milky Way symplectic orbit integration "
+            "(Leapfrog/Yoshida4), mock tidal stellar stream spray (Chen+25/Fardal+15), and forward-mode "
+            "analytic parameter gradients d(orbit)/d(M_vir, R_s) via POST /api/toolkits/galax/run."
+        ),
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {
+                    "type": "string",
+                    "description": "Curated preset ID (gd1_chen25, solar_circle, pal5_fardal15, sgr_triaxial, orphan_chenab).",
+                },
+                "integrator": {
+                    "type": "string",
+                    "enum": ["yoshida4", "leapfrog"],
+                    "description": "Symplectic integrator ('yoshida4' or 'leapfrog').",
+                },
+                "t_total_gyr": {"type": "number", "description": "Total integration duration in Gyr (0.05..10.0)."},
+                "n_steps": {"type": "integer", "description": "Number of integration steps (50..4000)."},
+                "potential": {"type": "object", "description": "Composite Milky Way potential parameters."},
+                "initial": {"type": "object", "description": "Initial 6D Galactocentric phase-space coordinates."},
+                "stream": {"type": "object", "description": "Mock tidal stream particle spray configuration."},
+                "compute_gradients": {"type": "boolean", "description": "Compute forward-mode d(orbit)/d(M_vir, R_s)."},
+                "payload": {"type": "object", "description": "Optional full JSON payload forwarded to /api/toolkits/galax/run."},
+            },
         },
     },
     "halosight_halox_run": {
@@ -1334,6 +1399,8 @@ class CgsMcpServer:
                 payload = dict(arguments)
         elif tool_name in (
             "halosight_camels_export",
+            "halosight_galapy_run",
+            "halosight_galax_run",
             "halosight_jwst_nebular_analyze",
             "halosight_linetools_run",
             "halosight_thor_run",
@@ -1348,6 +1415,8 @@ class CgsMcpServer:
                 "halosight_halox_run": "/api/toolkits/halox/run",
                 "halosight_powderday_run": "/api/toolkits/powderday/run",
                 "halosight_camels_export": "/api/camels/export",
+                "halosight_galapy_run": "/api/toolkits/galapy/run",
+                "halosight_galax_run": "/api/toolkits/galax/run",
                 "halosight_jwst_nebular_analyze": "/api/jwst-nebular/analyze",
                 "halosight_linetools_run": "/api/toolkits/linetools/run",
                 "halosight_thor_run": "/api/toolkits/thor/run",

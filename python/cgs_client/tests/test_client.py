@@ -431,10 +431,13 @@ def test_new_typed_sdk_wrappers_and_slug_validation() -> None:
             c.cancel_ai_task(bad_task)
 
 
-def test_toolkit_status_routes_all_33_toolkits_including_bridge_and_engines() -> None:
+def test_toolkit_status_routes_all_34_toolkits_including_bridge_and_engines() -> None:
     from cgs_client import CANONICAL_TOOLKIT_SLUGS, TOOLKIT_STATUS_SUBPATH
 
-    assert len(CANONICAL_TOOLKIT_SLUGS) == 38
+    assert len(CANONICAL_TOOLKIT_SLUGS) == 41
+    assert "galapy" in CANONICAL_TOOLKIT_SLUGS
+    assert "rbcodes" in CANONICAL_TOOLKIT_SLUGS
+    assert "galax" in CANONICAL_TOOLKIT_SLUGS
     assert "halox" in CANONICAL_TOOLKIT_SLUGS
     assert "powderday" in CANONICAL_TOOLKIT_SLUGS
     assert "msaexp" in CANONICAL_TOOLKIT_SLUGS
@@ -469,6 +472,9 @@ def test_toolkit_status_routes_all_33_toolkits_including_bridge_and_engines() ->
     assert "/api/toolkits/skirt/engines" in seen_paths
     assert "/api/toolkits/eazy-sextractor/engines" in seen_paths
     assert "/api/toolkits/cloudy/status" in seen_paths
+    assert "/api/toolkits/galapy/status" in seen_paths
+    assert "/api/toolkits/rbcodes/status" in seen_paths
+    assert "/api/toolkits/galax/status" in seen_paths
     assert "/api/toolkits/halox/status" in seen_paths
     assert "/api/toolkits/powderday/status" in seen_paths
     assert "/api/toolkits/msaexp/status" in seen_paths
@@ -477,7 +483,27 @@ def test_toolkit_status_routes_all_33_toolkits_including_bridge_and_engines() ->
     assert "/api/toolkits/linetools/status" in seen_paths
     assert "/api/toolkits/thor/status" in seen_paths
     assert "/api/toolkits/voigtfit/status" in seen_paths
-    assert len(seen_paths) == 38
+    assert len(seen_paths) == 41
+
+    # Convenience methods rbcodes_status() and rbcodes_run()
+    rb_calls: list[tuple[str, str, Any]] = []
+
+    def fake_rb_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        rb_calls.append((method, path, body))
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_rb_request):
+        c.rbcodes_status()
+        c.rbcodes_run(preset_id="hires_mgii_outflow", continuum_basis="chebyshev")
+
+    assert rb_calls == [
+        ("GET", "/api/toolkits/rbcodes/status", None),
+        (
+            "POST",
+            "/api/toolkits/rbcodes/run",
+            {"preset_id": "hires_mgii_outflow", "continuum_basis": "chebyshev"},
+        ),
+    ]
 
     run_calls: list[tuple[str, str, Any]] = []
 
@@ -495,6 +521,46 @@ def test_toolkit_status_routes_all_33_toolkits_including_bridge_and_engines() ->
         "/api/toolkits/msaexp/run",
         {"grating": "prism_clear", "true_redshift": 7.2},
     )
+
+
+def test_galapy_convenience_methods() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.galapy_status()
+        c.run_galapy(preset_id="highz_dsfg", redshift=2.5, sfh_kind="in_situ")
+
+    assert calls == [
+        ("GET", "/api/toolkits/galapy/status", None),
+        (
+            "POST",
+            "/api/toolkits/galapy/run",
+            {"preset_id": "highz_dsfg", "redshift": 2.5, "sfh_kind": "in_situ"},
+        ),
+    ]
+
+
+def test_galax_client_methods_route_correctly() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"engine": "cgs-core::galax-symplectic-dual"}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.galax_status()
+        c.galax_run(preset_id="gd1_chen25", integrator="yoshida4")
+
+    assert calls == [
+        ("GET", "/api/toolkits/galax/status", None),
+        ("POST", "/api/toolkits/galax/run", {"preset_id": "gd1_chen25", "integrator": "yoshida4"}),
+    ]
 
 
 def test_thor_convenience_methods() -> None:
