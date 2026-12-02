@@ -5,6 +5,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import { safeExp, safeFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 export type XspecPresetId = 'seyfert_agn' | 'galaxy_cluster' | 'bh_xrb_soft' | 'obscured_agn';
 export type XspecInstrumentId = 'chandra_acis' | 'xmm_epic' | 'xrism_resolve';
@@ -158,8 +159,6 @@ const PRESET_DEFAULTS: Record<XspecPresetId, { label: string; instrument: XspecI
   },
 };
 
-const UI_SANS = 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-const UI_MONO = '"JetBrains Mono", "SFMono-Regular", Consolas, monospace';
 
 function ensureStylesInjected(): void {
   if (typeof document === 'undefined' || document.getElementById('xspec-toolkit-styles')) return;

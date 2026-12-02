@@ -6,6 +6,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { downloadTextFile } from '../lib/exportUtils';
+import { UI_SANS } from '../utils/typography';
 export type EnzoGracklePresetId =
   | 'pop3_minihalo'
   | 'dcbh_lw_halo'
@@ -263,8 +264,6 @@ export function resolveEnzoPresetId(raw: string | null | undefined): EnzoGrackle
   return aliases[key] ?? null;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 
 interface PlotPalette {
   bg: string;

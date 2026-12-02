@@ -281,7 +281,7 @@ function ensureCameraPresetStyles(): void {
   border: 1px solid transparent;
   background: transparent;
   color: #d4d4d8;
-  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+  font-family: var(--font-sans);
   font-size: 11.5px;
   font-weight: 500;
   line-height: 1;
@@ -366,7 +366,7 @@ function ensureCameraPresetStyles(): void {
   -webkit-backdrop-filter: blur(16px) saturate(150%);
   border: 1px solid rgba(255, 255, 255, 0.14);
   color: #e4e4e7;
-  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
+  font-family: var(--font-sans);
   font-size: 11px;
   font-weight: 500;
   pointer-events: none;

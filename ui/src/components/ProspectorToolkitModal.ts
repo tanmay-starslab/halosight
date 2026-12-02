@@ -5,6 +5,7 @@ import { store } from '../state/store';
 import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
 import { safeFixed, safeSciThreshold } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 export type ProspectorSfhModel = 'continuity_leja19' | 'delayed_tau';
 export type ProspectorPresetId =
@@ -130,9 +131,6 @@ export interface ProspectorToolkitModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace";
 
 export const PROSPECTOR_PRESETS: Record<
   ProspectorPresetId,

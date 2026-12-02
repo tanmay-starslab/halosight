@@ -418,7 +418,7 @@ function ensureGalfitStyles(): void {
       background: #0a0e14;
       color: #d7e3f0;
       border-radius: 7px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-family: var(--font-mono);
       font-size: 11px;
       line-height: 1.45;
       overflow: auto;
