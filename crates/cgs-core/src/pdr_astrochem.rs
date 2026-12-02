@@ -883,10 +883,9 @@ fn solve_slab_temperature_k(
     (t, eval_at(log_t))
 }
 
-/// Solve an $N \times N$ linear system $A x = b$ via Gaussian elimination with partial pivoting.
-fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
-    let n = b.len();
-    for col in 0..n {
+/// Solve an $N \times N$ linear system $A x = b$ on the stack via Gaussian elimination with partial pivoting.
+fn solve_linear_system<const N: usize>(mut a: [[f64; N]; N], mut b: [f64; N]) -> [f64; N] {
+    for col in 0..N {
         let mut pivot_row = col;
         let mut max_abs = a[col][col].abs();
         for (r, row) in a.iter().enumerate().skip(col + 1) {
@@ -904,20 +903,20 @@ fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
             b.swap(col, pivot_row);
         }
         let pivot = a[col][col];
-        for r in (col + 1)..n {
+        for r in (col + 1)..N {
             let factor = a[r][col] / pivot;
             a[r][col] = 0.0;
-            for c in (col + 1)..n {
+            for c in (col + 1)..N {
                 a[r][c] -= factor * a[col][c];
             }
             b[r] -= factor * b[col];
         }
     }
 
-    let mut x = vec![0.0_f64; n];
-    for r in (0..n).rev() {
+    let mut x = [0.0_f64; N];
+    for r in (0..N).rev() {
         let mut sum = b[r];
-        for c in (r + 1)..n {
+        for c in (r + 1)..N {
             sum -= a[r][c] * x[c];
         }
         let diag = a[r][r];
@@ -1032,25 +1031,38 @@ pub fn solve_lvg_co_sled(
     let mut taus = [0.0_f64; CO_N_TRANSITIONS];
     let mut betas = [1.0_f64; CO_N_TRANSITIONS];
 
+    // Precompute loop-invariant radiative coefficients and statistical-weight ratios
+    let c3_over_8pi = C_LIGHT_CGS.powi(3) / (8.0 * PI);
+    let mut tau_coeff = [0.0_f64; CO_N_TRANSITIONS];
+    let mut g_ratio = [0.0_f64; CO_N_TRANSITIONS];
+    let mut rad_down_coeff = [0.0_f64; CO_N_TRANSITIONS];
+    let mut rad_up_coeff = [0.0_f64; CO_N_TRANSITIONS];
+    for idx in 0..CO_N_TRANSITIONS {
+        let nu = freqs_hz[idx];
+        let a_ul = einstein_a[idx];
+        let gr = g_stat[idx + 1] / g_stat[idx];
+        tau_coeff[idx] = (c3_over_8pi / nu.powi(3)) * a_ul * nco_over_dv;
+        g_ratio[idx] = gr;
+        rad_down_coeff[idx] = a_ul * (1.0 + bg_occ[idx]);
+        rad_up_coeff[idx] = a_ul * gr * bg_occ[idx];
+    }
+
     // Iterative escape-probability fixed point (damped for guaranteed stability)
     for _iter in 0..40 {
         for idx in 0..CO_N_TRANSITIONS {
             let l = idx;
             let u = idx + 1;
-            let nu = freqs_hz[idx];
-            let a_ul = einstein_a[idx];
             // Exact LVG line-center optical depth:
             // tau_ul = (c^3 / (8 pi nu^3)) * A_ul * (N_CO / dv) * [x_l (g_u/g_l) - x_u]
-            let coeff = (C_LIGHT_CGS.powi(3) / (8.0 * PI * nu.powi(3))) * a_ul * nco_over_dv;
-            let pop_diff = pops[l] * (g_stat[u] / g_stat[l]) - pops[u];
-            let tau_new = (coeff * pop_diff).clamp(-2.0, 200.0);
+            let pop_diff = pops[l] * g_ratio[idx] - pops[u];
+            let tau_new = (tau_coeff[idx] * pop_diff).clamp(-2.0, 200.0);
             taus[idx] = 0.65 * tau_new + 0.35 * taus[idx];
             betas[idx] = lvg_escape_probability(taus[idx]);
         }
 
-        // Build statistical equilibrium matrix: sum_k R_{k->i} x_k - (sum_k R_{i->k}) x_i = 0
-        let mut mat = vec![vec![0.0_f64; CO_N_LEVELS]; CO_N_LEVELS];
-        let mut rhs = vec![0.0_f64; CO_N_LEVELS];
+        // Build statistical equilibrium matrix on the stack: sum_k R_{k->i} x_k - (sum_k R_{i->k}) x_i = 0
+        let mut mat = [[0.0_f64; CO_N_LEVELS]; CO_N_LEVELS];
+        let mut rhs = [0.0_f64; CO_N_LEVELS];
 
         for from in 0..CO_N_LEVELS {
             for to in 0..CO_N_LEVELS {
@@ -1060,15 +1072,10 @@ pub fn solve_lvg_co_sled(
                 let mut rate = coll[from][to];
                 if from == to + 1 {
                     // Downward radiative transition from -> to
-                    let idx = to;
-                    rate += einstein_a[idx] * betas[idx] * (1.0 + bg_occ[idx]);
+                    rate += rad_down_coeff[to] * betas[to];
                 } else if to == from + 1 {
                     // Upward radiative absorption from -> to
-                    let idx = from;
-                    rate += einstein_a[idx]
-                        * betas[idx]
-                        * (g_stat[to] / g_stat[from])
-                        * bg_occ[idx];
+                    rate += rad_up_coeff[from] * betas[from];
                 }
                 mat[to][from] += rate;
                 mat[from][from] -= rate;
@@ -1113,8 +1120,8 @@ pub fn solve_lvg_co_sled(
         let j_u = u as u8;
         let nu = freqs_hz[idx];
         let a_ul = einstein_a[idx];
-        let coeff = (C_LIGHT_CGS.powi(3) / (8.0 * PI * nu.powi(3))) * a_ul * nco_over_dv;
-        let pop_diff = pops[l] * (g_stat[u] / g_stat[l]) - pops[u];
+        let coeff = tau_coeff[idx];
+        let pop_diff = pops[l] * g_ratio[idx] - pops[u];
         let tau = (coeff * pop_diff).clamp(-2.0, 200.0);
         let beta = lvg_escape_probability(tau);
 
@@ -1279,11 +1286,19 @@ fn solve_core_pdr(req: &PdrAstrochemRequest) -> CorePdrOutput {
             1.0, 0.0, 0.0, 1.0, x_e,
         );
 
+        // Hoist slab-invariant FUV dust attenuation factors out of the 4-pass Picard loop
+        let att_h2_uv = 2.57e-11 * g0 * (-3.74 * av).exp();
+        let x_s_att = x_s_tot * (-1.5 * av).exp();
+        let att_c0 = 2.1e-10 * g0 * (-3.02 * av).exp();
+        let att_co_uv = 1.52e-10 * g0 * (-3.53 * av).exp();
+        let att_branch_o = 0.8 * g0 * (-1.8 * av).exp();
+        let uv_dest_oh = 3.5e-10 * g0 * (-2.2 * av).exp();
+
         for _pass in 0..4 {
             // 1. H -> H2 equilibrium with Draine & Bertoldi (1996) self-shielding
             let nh2_mid = cum_nh2 + 0.25 * f_h2 * d_nh;
             let f_sh_h2 = draine_bertoldi_h2_shielding(nh2_mid, b_dopp_kms);
-            let d_h2_uv = 2.57e-11 * g0 * f_sh_h2 * (-3.74 * av).exp();
+            let d_h2_uv = att_h2_uv * f_sh_h2;
             // Grain sticking coefficient (Hollenbach & McKee 1979, bounded below for warm PDRs)
             let stick = (1.0
                 + 0.04 * (t_gas + t_dust).sqrt()
@@ -1298,13 +1313,13 @@ fn solve_core_pdr(req: &PdrAstrochemRequest) -> CorePdrOutput {
             // 2. Electron fraction (C+ + S+ + CR/X-ray molecular ionization)
             let alpha_rec_mol = 3.0e-7 * (t_gas / 300.0).powf(-0.5);
             let xe_crx = (zeta_eff / (n_h * alpha_rec_mol)).sqrt().clamp(1.0e-9, 0.35);
-            x_e = (x_c_tot * f_cplus + x_s_tot * (-1.5 * av).exp() + xe_crx).clamp(1.0e-8, 0.45);
+            x_e = (x_c_tot * f_cplus + x_s_att + xe_crx).clamp(1.0e-8, 0.45);
             let n_e = x_e * n_h;
 
             // 3. Carbon stratification C+ -> C0 -> CO
             // Photoionization of C0 with C0 self-shielding + H2 shielding (van Dishoeck 1988)
             let c_shield = (-1.6e-17 * cum_nc0 - 9.0e-22 * nh2_mid).exp();
-            let gamma_c0 = 2.1e-10 * g0 * (-3.02 * av).exp() * c_shield;
+            let gamma_c0 = att_c0 * c_shield;
             // Radiative + grain-assisted C+ recombination (Weingartner & Draine 2001)
             let alpha_rad_c = 4.67e-12 * (t_gas / 300.0).powf(-0.6);
             let alpha_gr_c = 4.5e-14 * z_sun * (t_gas / 100.0).powf(-0.3);
@@ -1313,13 +1328,13 @@ fn solve_core_pdr(req: &PdrAstrochemRequest) -> CorePdrOutput {
             // CO photodissociation (Visser+09) + He+ CR/X-ray destruction (Bisbas+15)
             let nco_mid = cum_nco + 0.5 * x_c_tot * f_co * d_nh;
             let theta_co = visser09_co_shielding(nco_mid, nh2_mid);
-            let d_co_uv = 1.52e-10 * g0 * theta_co * (-3.53 * av).exp();
+            let d_co_uv = att_co_uv * theta_co;
             let d_co_hep = 0.10 * zeta_eff * (1.0 / (x_c_tot + 5.0e-5)).min(800.0);
             let d_co_tot = d_co_uv + d_co_hep;
 
             // CO formation via CHx / OH intermediary (Nelson & Langer 1997; Glover & Mac Low 2011)
             let n_h2_loc = 0.5 * f_h2 * n_h;
-            let branch_o = (n_h * x_o_tot) / (n_h * x_o_tot + 0.8 * g0 * (-1.8 * av).exp() + 1.0e-6);
+            let branch_o = (n_h * x_o_tot) / (n_h * x_o_tot + att_branch_o + 1.0e-6);
             let r_form_co = 4.5e-16 * n_h2_loc * branch_o * (0.25 + 0.75 * f_h2);
 
             // Exact 3-species steady state between C+, C0, and CO:
@@ -1341,7 +1356,6 @@ fn solve_core_pdr(req: &PdrAstrochemRequest) -> CorePdrOutput {
             let free_o = (1.0 - frac_o_in_co).max(0.0);
             // Warm neutral-neutral O + H2 -> OH -> H2O + deep shielded cold H2O/O2 formation
             let warm_water = (t_gas / 220.0).powi(3) / (1.0 + (t_gas / 220.0).powi(3));
-            let uv_dest_oh = 3.5e-10 * g0 * (-2.2 * av).exp();
             let form_oh = 1.5e-14 * n_h2_loc * (0.12 + 0.88 * warm_water);
             let frac_mol_o = (form_oh / (form_oh + uv_dest_oh + 4.0 * zeta_eff + 1.0e-30))
                 .clamp(0.0, 0.85)
@@ -2543,5 +2557,19 @@ mod tests {
             }
             prev_i = i10;
         }
+    }
+
+    #[test]
+    fn test_stack_linear_solver_exactness() {
+        let a = [
+            [3.0, 2.0, -1.0],
+            [2.0, -2.0, 4.0],
+            [-1.0, 0.5, -1.0],
+        ];
+        let b = [1.0, -2.0, 0.0];
+        let x = solve_linear_system(a, b);
+        assert!((x[0] - 1.0).abs() < 1.0e-12);
+        assert!((x[1] + 2.0).abs() < 1.0e-12);
+        assert!((x[2] + 2.0).abs() < 1.0e-12);
     }
 }
