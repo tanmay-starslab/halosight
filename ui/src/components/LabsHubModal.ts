@@ -26,6 +26,7 @@ import { store } from '../state/store';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import { openFloatingToolkitWindow } from './FloatingWindowManager';
 import { iconSvg } from './IconSprite';
 import { getToolkitGlassIcon, hasToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
@@ -474,6 +475,20 @@ export class LabsHubModal {
         }
         return;
       }
+      const floatBtn = target.closest<HTMLButtonElement>('[data-action="float-toolkit"]');
+      if (floatBtn) {
+        e.stopPropagation();
+        const tkId = floatBtn.dataset.toolkitId;
+        if (!tkId) return;
+        uisfx.play('popover-open');
+        this.close({ silent: true });
+        if (this.actions.onFloatToolkit) {
+          this.actions.onFloatToolkit(tkId);
+        } else {
+          openFloatingToolkitWindow(tkId);
+        }
+        return;
+      }
       const popoutBtn = target.closest<HTMLButtonElement>('[data-action="popout-toolkit"]');
       if (popoutBtn) {
         e.stopPropagation();
@@ -714,6 +729,16 @@ export class LabsHubModal {
                   aria-label="${starred ? `Unstar ${escapeHtml(spec.name)} toolkit` : `Star ${escapeHtml(spec.name)} toolkit`}"
                   data-tooltip="${starred ? 'Remove toolkit from Starred' : 'Pin toolkit to Starred'}"
                 >${renderShellGlassIcon(starred ? 'star-filled' : 'star-pin', 14)}</button>
+                <button
+                  type="button"
+                  class="labs-hub-toolkit-float"
+                  data-action="float-toolkit"
+                  data-toolkit-id="${escapeHtml(spec.id)}"
+                  aria-label="Float ${escapeHtml(spec.name)} toolkit in floating workbench window"
+                  data-tooltip="Float ${escapeHtml(spec.name)} in draggable, tileable window"
+                >
+                  <span>Float Window</span>
+                </button>
                 ${
                   spec.supportsPopout
                     ? `<button
