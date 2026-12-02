@@ -76,6 +76,7 @@ pub mod rockstar_toolkit_api;
 pub mod sed_fitter_api;
 pub mod selection_api;
 pub mod shocks_api;
+pub mod smart_toolkit_api;
 pub mod starforge_api;
 pub mod stellar_evo_api;
 pub mod stellar_wind_api;
@@ -1578,6 +1579,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/linetools/run",
             post(linetools_toolkit_api::linetools_run_handler),
+        )
+        // Dual-Engine SMART Bayesian MCMC Radiative-Transfer SED Fitter (Varnava & Efstathiou 2024)
+        .route(
+            "/api/toolkits/smart/status",
+            get(smart_toolkit_api::smart_status_handler),
+        )
+        .route(
+            "/api/toolkits/smart/run",
+            post(smart_toolkit_api::smart_run_handler),
         )
         // VoigtFit QSO / CGM / DLA Multi-Component Absorber Fitter (Krogager 2018)
         .route(
