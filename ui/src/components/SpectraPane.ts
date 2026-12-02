@@ -55,6 +55,7 @@ import {
   type PinnedComparisonRef,
 } from '../state/comparison';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { syncSwipePillIndicator } from '../lib/swipePill';
 import {
   computeKinematics,
   copyTextToClipboard,
@@ -4083,7 +4084,7 @@ export class SpectraPane {
     this.el.innerHTML = `
       <div class="spectra-toolbar">
         <div class="spectra-row-primary">
-          <div class="segmented spectra-view-tabs" role="tablist" aria-label="Spectra view mode" data-slot="spectra-view-tablist">
+          <div class="segmented spectra-view-tabs cgs-swipe-pills" role="tablist" aria-label="Spectra view mode" data-slot="spectra-view-tablist">
             <button
               type="button"
               class="segmented-btn pane-tab active"
@@ -4091,10 +4092,11 @@ export class SpectraPane {
               aria-selected="true"
               tabindex="0"
               data-view="spectra"
+              data-tooltip="16-ion Voigt absorption profiles convolved with instrument LSF and photon noise"
               data-tip-title="Synthetic Absorption Spectra"
               data-tip="16-ion Voigt absorption profiles convolved with instrument LSF and photon noise."
               data-tip-physics="τ(v) = N σ₀ f λ₀ H(a, u)  |  Click any ion for high-res zoom"
-            >Spectra</button>
+            >${iconSvg('explainer', 12)}<span>Spectra</span></button>
             <button
               type="button"
               class="segmented-btn pane-tab"
@@ -4102,10 +4104,11 @@ export class SpectraPane {
               aria-selected="false"
               tabindex="-1"
               data-view="detectability"
+              data-tooltip="Compare sightline EW significance against HST/COS, HWO, XRISM, Athena X-IFU, and LEM"
               data-tip-title="Facility Detectability &amp; Sensitivity"
               data-tip="Compare sightline EW significance against HST/COS, HWO, XRISM, Athena X-IFU, and LEM."
               data-tip-physics="S/N_min(R) for 3σ &amp; 5σ detections across redshifted z_obs"
-            >Detectability</button>
+            >${iconSvg('scatter', 12)}<span>Detectability</span></button>
             <button
               type="button"
               class="segmented-btn pane-tab"
@@ -4113,10 +4116,11 @@ export class SpectraPane {
               aria-selected="false"
               tabindex="-1"
               data-view="analysis"
+              data-tooltip="Radial N(ion)(b), T–nₕ phase diagram, covering fractions, LOS profiles, and azimuthal bimodality"
               data-tip-title="CGM / ICM Statistical Analysis"
               data-tip="Radial N(ion)(b), T–nₕ phase diagram, covering fractions, LOS profiles, and azimuthal bimodality."
               data-tip-physics="CLOUDY c17.03 / FG20 approx.  |  Wilson 68% CI  |  Obs Crossmatch"
-            >Analysis</button>
+            >${iconSvg('compare', 12)}<span>Analysis</span></button>
           </div>
 
           <div class="spectra-scrubber-group">
@@ -4205,10 +4209,11 @@ export class SpectraPane {
               aria-expanded="true"
               aria-controls="spectra-context-row"
               aria-label="Hide spectra controls"
+              data-tooltip="Collapse or expand the secondary filter and instrument bar to maximize spectrum grid height"
               data-tip-title="Toggle Spectra Controls Bar"
               data-tip="Collapse or expand the secondary filter and instrument bar to maximize spectrum grid height."
               data-tip-shortcut="Shift+C"
-            ><span>Controls</span><span class="spectra-bar-toggle-chevron" data-slot="spectra-bar-toggle-chevron" aria-hidden="true">▴</span></button>
+            >${iconSvg('sliders', 12)}<span>Controls</span><span class="spectra-bar-toggle-chevron" data-slot="spectra-bar-toggle-chevron" aria-hidden="true">▴</span></button>
           </div>
         </div>
 
@@ -6845,10 +6850,17 @@ export class SpectraPane {
       void this.copyCaliperLatexTable();
     });
 
-    bindRovingTablist(
-      this.el.querySelector<HTMLElement>('[data-slot="spectra-view-tablist"]'),
-      '[data-view]',
-    );
+    const viewTablistEl = this.el.querySelector<HTMLElement>('[data-slot="spectra-view-tablist"]');
+    const syncViewSwipePill = () => {
+      const activeViewBtn = viewTablistEl?.querySelector<HTMLButtonElement>(`[data-view="${this.viewMode}"]`);
+      syncSwipePillIndicator(viewTablistEl, activeViewBtn);
+    };
+    bindRovingTablist(viewTablistEl, '[data-view]');
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(syncViewSwipePill);
+    } else {
+      syncViewSwipePill();
+    }
     this.el.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const rawView = btn.dataset.view;
@@ -6868,6 +6880,7 @@ export class SpectraPane {
           Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-view]')),
           (b) => b.dataset.view === this.viewMode,
         );
+        syncViewSwipePill();
         const isAnalysis = this.viewMode === 'analysis';
         const isDetectability = this.viewMode === 'detectability';
         const isSpectra = this.viewMode === 'spectra';

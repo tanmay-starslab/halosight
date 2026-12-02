@@ -1,4 +1,5 @@
 import './styles/studio.css';
+import './styles/tactile-workspaces.css';
 import {
   API_BASE,
   checkBackendHealth,
