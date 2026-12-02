@@ -469,7 +469,15 @@ function ensureRoiPanelStyles(): void {
       font-family: ${UI_MONO};
       font-size: 11px;
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .roi-bundle-panel,
+      .roi-hover-readout {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

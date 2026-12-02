@@ -406,7 +406,7 @@ class TestCgsClientV2(unittest.TestCase):
             (self.client.obs_archive_catalog(), "GET", "/api/obs-archive/catalog"),
             (self.client.obs_archive_fetch(target_id="cos-halos-01"), "POST", "/api/obs-archive/fetch"),
             (self.client.jwst_nebular_presets(), "GET", "/api/jwst-nebular/presets"),
-            (self.client.jwst_nebular_analyze(preset="ceers_z8"), "POST", "/api/jwst-nebular/analyze"),
+            (self.client.jwst_nebular_analyze(preset_id="ceers_z8"), "POST", "/api/jwst-nebular/analyze"),
             (self.client.maps_render(field="nH", n_pix=64), "POST", "/api/maps/render"),
             (self.client.maps_panel_grid(panels=["nH", "T"]), "POST", "/api/maps/panel-grid"),
             (self.client.reionization_analyze(), "POST", "/api/reionization/analyze"),
@@ -461,6 +461,92 @@ class TestCgsClientV2(unittest.TestCase):
         self.assertEqual(json.loads(raw_maps_fits.decode("utf-8"))["path"], "/api/maps/fits")
         self.assertEqual(json.loads(raw_2d.decode("utf-8"))["path"], "/api/export/fits-2d")
         self.assertEqual(json.loads(raw_cube.decode("utf-8"))["path"], "/api/export/fits-cube")
+
+    def test_w63_hardening_branding_ipv6_nan_ws_cleanup_notifications_and_timeout(self) -> None:
+        import collections
+        import ssl
+
+        # 1. HaloSight branding and backward-compatible alias
+        self.assertIs(cgs_live_client.CosmicGasLiveClient, cgs_live_client.HaloSightLiveClient)
+        self.assertTrue(issubclass(CgsClient, cgs_live_client.HaloSightLiveClient))
+
+        # 2. Bounded notifications deque
+        self.assertIsInstance(self.client.notifications, collections.deque)
+        self.assertEqual(self.client.notifications.maxlen, cgs_live_client.MAX_NOTIFICATIONS)
+
+        # 3. IPv6 bracketing and base path preservation
+        c_v6 = CgsClient("http://[::1]:8790")
+        self.assertEqual(c_v6.base_url, "http://[::1]:8790")
+        self.assertEqual(c_v6.url, "ws://[::1]:8790/ws/live")
+
+        c_prefix = CgsClient("https://proxy.example.org:8443/halosight")
+        self.assertEqual(c_prefix.base_url, "https://proxy.example.org:8443/halosight")
+        self.assertEqual(c_prefix.url, "wss://proxy.example.org:8443/halosight/ws/live")
+
+        # 4. Timeout validation
+        for bad_t in (0, -1.0, float("nan"), float("inf"), True):
+            with self.assertRaises(ValueError):
+                CgsClient("http://127.0.0.1:8790", timeout=bad_t)  # type: ignore[arg-type]
+
+        # 5. NaN/Infinity rejected in JSON serialization
+        with self.assertRaises(ValueError):
+            self.client._http_json("POST", "/api/test", {"x": float("nan")})
+        with self.assertRaises(ValueError):
+            self.client._http_bytes("POST", "/api/test", {"x": float("inf")})
+
+        # 6. Legacy preset alias translates to preset_id
+        res = self.client.jwst_nebular_analyze(preset="ceers_z8")
+        self.assertEqual(res["echo"], {"preset_id": "ceers_z8"})
+
+        # 7. _MinimalWebSocket.connect() closes socket on handshake failure
+        fake_sock = mock.MagicMock()
+        fake_sock.recv.return_value = b""  # EOF during handshake
+        ws = _MinimalWebSocket("ws://127.0.0.1:8790/ws/live")
+        with mock.patch("socket.create_connection", return_value=fake_sock):
+            with self.assertRaises(ConnectionError):
+                ws.connect()
+        fake_sock.close.assert_called_once()
+        self.assertIsNone(ws._sock)
+
+        # 8. rpc() closes and resets _ws on transport or JSON decode errors
+        c_rpc = CgsClient("ws://127.0.0.1:8790/ws/live")
+        fake_ws = mock.MagicMock()
+        fake_ws.recv_text.return_value = "not-json"
+        c_rpc._ws = fake_ws
+        with self.assertRaises(json.JSONDecodeError):
+            c_rpc.rpc("get_state")
+        fake_ws.close.assert_called_once()
+        self.assertIsNone(c_rpc._ws)
+
+        # 9. Custom ssl_context accepted and non-idempotent POST is not retried without Idempotency-Key
+        ctx = ssl.create_default_context()
+        c_tls = CgsClient("https://127.0.0.1:8790", ssl_context=ctx, max_retries=1, retry_backoff_s=0.0)
+        self.assertIs(c_tls._ssl_context, ctx)
+
+        c_retry = CgsClient("http://127.0.0.1:8790", max_retries=1, retry_backoff_s=0.0)
+        fake_conn_post = mock.MagicMock()
+        fake_conn_post.request.side_effect = TimeoutError("timed out")
+        with mock.patch("http.client.HTTPConnection", return_value=fake_conn_post):
+            with self.assertRaises(TimeoutError):
+                c_retry._http_json("POST", "/api/ai/execute", {"tool": "demo"})
+        self.assertEqual(fake_conn_post.request.call_count, 1)
+
+        # POST with explicit Idempotency-Key IS retried
+        ok_resp = mock.MagicMock()
+        ok_resp.status = 200
+        ok_resp.read.return_value = b'{"ok": true}'
+        fake_conn_idem = mock.MagicMock()
+        fake_conn_idem.request.side_effect = [TimeoutError("timed out"), None]
+        fake_conn_idem.getresponse.return_value = ok_resp
+        with mock.patch("http.client.HTTPConnection", return_value=fake_conn_idem):
+            res_idem = c_retry._http_json(
+                "POST",
+                "/api/ai/execute",
+                {"tool": "demo"},
+                extra_headers={"Idempotency-Key": "req-123"},
+            )
+        self.assertEqual(res_idem["ok"], True)
+        self.assertEqual(fake_conn_idem.request.call_count, 2)
 
 
 if __name__ == "__main__":

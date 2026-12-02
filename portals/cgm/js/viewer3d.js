@@ -853,7 +853,8 @@ vec3 starAt(vec3 p, int l) {`)
             float cosTh = dot(normalize(p + vec3(0.0, 0.0, 1e-4)), d);
             float hg = uDustScat * 0.22 * (1.0 - 0.30) / pow(max(1.0 + 0.30 - 1.10 * cosTh, 0.15), 1.5);
             vec3 src = sv * (1.0 + min(hg, 0.35) * exp(-0.8 * tau) * vec3(0.75, 0.92, 1.18));
-            sumS += transS * src * hw * (1.0 - att) / max(tau, vec3(1e-5));
+            vec3 dustPhi = mix((1.0 - att) / max(tau, vec3(1e-4)), 1.0 - 0.5 * tau, vec3(lessThan(tau, vec3(1e-4))));
+            sumS += transS * src * hw * dustPhi;
             transS *= att;
           } else { sumS += transS * sv * hw; }
         } else { sumS += sv * hw; } }`)
@@ -1932,7 +1933,20 @@ vec3 starAt(vec3 p, int l) {`)
   function goTo(pos, target, up) {
     const id = ++anim, p0 = camera.position.clone(), t0 = controls.target.clone(), u0 = camera.up.clone(), start = performance.now(), dur = reduced() ? 0 : 550;
     const step = now => { if (id !== anim) return; const f = dur ? Math.min(1, (now - start) / dur) : 1, e = f < 0.5 ? 2 * f * f : 1 - (-2 * f + 2) ** 2 / 2;
-      camera.position.lerpVectors(p0, pos, e); controls.target.lerpVectors(t0, target, e); camera.up.lerpVectors(u0, up, e).normalize();
+      camera.position.lerpVectors(p0, pos, e); controls.target.lerpVectors(t0, target, e);
+      camera.up.lerpVectors(u0, up, e);
+      if (camera.up.lengthSq() < 1e-8) {
+        const ref = Math.abs(u0.x) < 0.9 ? new T.Vector3(1, 0, 0) : new T.Vector3(0, 1, 0);
+        camera.up.crossVectors(u0, ref);
+        if (camera.up.lengthSq() < 1e-8) camera.up.set(0, 1, 0);
+        const viewDir = controls.target.clone().sub(camera.position);
+        if (viewDir.lengthSq() > 1e-8) {
+          viewDir.normalize();
+          camera.up.addScaledVector(viewDir, -camera.up.dot(viewDir));
+          if (camera.up.lengthSq() < 1e-8) camera.up.copy(e < 0.5 ? u0 : up);
+        }
+      }
+      camera.up.normalize();
       camera.lookAt(controls.target); controls.update(); if (f < 1) requestAnimationFrame(step);
       else { clearTimeout(quietT); moving = false; render(); if (selId) select(selId, true); if (manifest && species) ensure().catch(() => {}); syncPivot(true); } };
     requestAnimationFrame(step);
@@ -2027,11 +2041,22 @@ vec3 starAt(vec3 p, int l) {`)
     get depthBounds() { return [...depthBounds]; }, get projectionMode() { return projMode; }, get fov() { return curFov; },
     tune: {SMOOTH, WIN_DEFAULT, FADE_DEX, VOL, SEL_GAL, CMAP_DEFAULT, STAR_COMP, STAR_ZOOM, STAR_CLOSE, LOD_C}};
   function nearestLine(x, y, maxPx = 8) {
-    const r = canvas.getBoundingClientRect(), v = new T.Vector3(); let best = null, bd = maxPx;
-    const toS = p => { v.set(p[0], p[1], p[2]).applyMatrix4(camera.matrixWorldInverse); if (projMode !== "ortho" && v.z > -camera.near) return null;
-      v.applyMatrix4(camera.projectionMatrix); return [(v.x + 1) / 2 * r.width, (1 - v.y) / 2 * r.height]; };
+    const r = canvas.getBoundingClientRect(), v0 = new T.Vector3(), v1 = new T.Vector3(); let best = null, bd = maxPx;
+    const zNear = -Math.max(camera.near || 1e-4, 1e-4);
+    const clipAndProject = (p0, p1) => {
+      v0.set(p0[0], p0[1], p0[2]).applyMatrix4(camera.matrixWorldInverse);
+      v1.set(p1[0], p1[1], p1[2]).applyMatrix4(camera.matrixWorldInverse);
+      if (projMode !== "ortho") {
+        if (v0.z > zNear && v1.z > zNear) return null;
+        if (v0.z > zNear) { const t = (zNear - v0.z) / (v1.z - v0.z); v0.lerp(v1, t); }
+        else if (v1.z > zNear) { const t = (zNear - v1.z) / (v0.z - v1.z); v1.lerp(v0, t); }
+      }
+      v0.applyMatrix4(camera.projectionMatrix); v1.applyMatrix4(camera.projectionMatrix);
+      return [[(v0.x + 1) / 2 * r.width, (1 - v0.y) / 2 * r.height], [(v1.x + 1) / 2 * r.width, (1 - v1.y) / 2 * r.height]];
+    };
     if (!lines.visible) return null;
-    LINE_P.forEach(([p0, p1], i) => { const a = toS(p0), b = toS(p1); if (!a || !b) return;
+    LINE_P.forEach(([p0, p1], i) => { const seg = clipAndProject(p0, p1); if (!seg) return;
+      const [a, b] = seg;
       const dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy, t = L2 ? Math.max(0, Math.min(1, ((x - a[0]) * dx + (y - a[1]) * dy) / L2)) : 0;
       const d = Math.hypot(x - a[0] - t * dx, y - a[1] - t * dy); if (d < bd) { bd = d; best = LINE_IDS[i]; } });
     return best;
@@ -2114,9 +2139,14 @@ vec3 starAt(vec3 p, int l) {`)
       if (k === "Escape" && !viewer.picking) return;
     }
     const tgt = controls.target, off = camera.position.clone().sub(tgt), rot = (axis, deg) => { off.applyAxisAngle(axis, deg * Math.PI / 180); camera.position.copy(tgt).add(off); camera.lookAt(tgt); controls.update(); };
-    const right = new T.Vector3().crossVectors(off, camera.up).normalize();
-    if (k === "ArrowLeft") rot(camera.up, -5); else if (k === "ArrowRight") rot(camera.up, 5);
-    else if (k === "ArrowUp") { rot(right, -5); } else if (k === "ArrowDown") rot(right, 5);
+    const POLAR_EPS = 0.02;
+    const upN = camera.up.clone(); if (upN.lengthSq() < 1e-12) upN.set(0, 1, 0); else upN.normalize();
+    const right = new T.Vector3().crossVectors(off, upN);
+    if (right.lengthSq() < 1e-10) { const ref = Math.abs(upN.x) < 0.9 ? new T.Vector3(1, 0, 0) : new T.Vector3(0, 0, 1); right.crossVectors(upN, ref); }
+    right.normalize();
+    const pitch = deg => { if (off.lengthSq() < 1e-12) return; const phi = off.angleTo(upN), targetPhi = Math.max(POLAR_EPS, Math.min(Math.PI - POLAR_EPS, phi - deg * Math.PI / 180)), delta = phi - targetPhi; if (Math.abs(delta) > 1e-7) rot(right, delta * 180 / Math.PI); };
+    if (k === "ArrowLeft") rot(upN, -5); else if (k === "ArrowRight") rot(upN, 5);
+    else if (k === "ArrowUp") pitch(-5); else if (k === "ArrowDown") pitch(5);
     else if (k === "+" || k === "=") { if (projMode === "ortho") { orthoCam.zoom = Math.min(200, (orthoCam.zoom || 1) * 1.15); orthoCam.updateProjectionMatrix(); } else { camera.position.copy(tgt).add(off.multiplyScalar(0.87)); } controls.update(); }
     else if (k === "-" || k === "_") { if (projMode === "ortho") { orthoCam.zoom = Math.max(0.05, (orthoCam.zoom || 1) * 0.87); orthoCam.updateProjectionMatrix(); } else { camera.position.copy(tgt).add(off.multiplyScalar(1.15)); } controls.update(); }
     else if ((k === "F" || k === "f") && ev.shiftKey) toggleFullscreen();

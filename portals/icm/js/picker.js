@@ -132,12 +132,18 @@ export function attachPicker(viewer, root, app) {
     for (const o of [G.disc, G.ring, G.h0, G.h1, G.line, G.cone]) o.renderOrder = 10;
     /* fix-ui FE-14: handles, cone and dashes keep a constant screen size (kpc per CSS px at each object's distance), so
        they do not fill the stage in the ±25 kpc close views */
-    const kpcPerPx = (cam, p) => { const h = viewer.canvas.clientHeight || 600; return 2 * cam.position.distanceTo(p) * Math.tan(cam.fov * Math.PI / 360) / h; };
+    const kpcPerPx = (cam, p) => {
+      const h = Math.max(1, viewer.canvas.clientHeight || 600);
+      if (cam.isOrthographicCamera || !Number.isFinite(cam.fov)) {
+        return Math.abs((cam.top ?? 1) - (cam.bottom ?? -1)) / (Math.max(1e-6, cam.zoom || 1) * h);
+      }
+      return 2 * cam.position.distanceTo(p) * Math.tan(cam.fov * Math.PI / 360) / h;
+    };
     const fix = (o, px) => { o.onBeforeRender = (r, sc, cam) => { o.scale.setScalar(Math.max(1e-3, px * kpcPerPx(cam, o.position) / 10)); o.updateMatrixWorld(true); }; };
     fix(G.h0, 7); fix(G.h1, 7); for (const o of [G.h0, G.h1, G.cone, G.line]) o.frustumCulled = false;
     G.cone.onBeforeRender = (r, sc, cam) => { if (!P.p0 || !P.p1) return; const k = kpcPerPx(cam, new T.Vector3(...P.p1)), d = new T.Vector3(...sub(P.p1, P.p0)).normalize();
       G.cone.scale.setScalar(Math.max(1e-3, 0.8 * k)); G.cone.position.set(...P.p1).addScaledVector(d, -9 * 0.8 * k); G.cone.updateMatrixWorld(true); };
-    G.line.onBeforeRender = (r, sc, cam) => { const k = kpcPerPx(cam, viewer.controls.target); G.line.material.dashSize = 9 * k; G.line.material.gapSize = 6 * k; };
+    G.line.onBeforeRender = (r, sc, cam) => { const k = Math.max(1e-4, kpcPerPx(cam, viewer.controls.target)); G.line.material.dashSize = 9 * k; G.line.material.gapSize = 6 * k; };
   }
   function draw() { if (!T) return;
     const V = p => new T.Vector3(p[0], p[1], p[2]);
@@ -180,7 +186,8 @@ export function attachPicker(viewer, root, app) {
     viewer.hooks.togglePick = () => (mode ? exit() : enter()); viewer.hooks.exitPick = exit;
   } else { bMode.disabled = true; bMode.dataset.tip = "Needs the 3D view (WebGL2); type the endpoints instead"; }
   bMode.addEventListener("click", () => (mode ? exit() : enter()));
-  addEventListener("keydown", ev => { if (ev.key === "Escape" && mode) exit(); });
+  const onKey = ev => { if (ev.key === "Escape" && mode) exit(); };
+  addEventListener("keydown", onKey);
   bClear.addEventListener("click", () => { if (msg.dataset.kind !== "job") setMsg("", ""); setEndpoints(null, null); live.textContent = mode ? "Cleared; click the start point." : "Endpoints cleared."; });
   bUse.addEventListener("click", () => { const st = app.getState(), e = st.id && app.entry(st.id);
     if (!e) { setMsg("Select a sightline first.", "bad", "use"); return; }
@@ -203,7 +210,13 @@ export function attachPicker(viewer, root, app) {
   addEventListener("tng:done", onDone); addEventListener("tng:error", onErr); addEventListener("tng:catalog", onAny); addEventListener("tng:backend", onAny);
   refresh(false);
   return {enter, exit, setEndpoints: (a, b) => setEndpoints(a, b), getEndpoints: () => ({p0: P.p0 && [...P.p0], p1: P.p1 && [...P.p1], id: lastId}),
-    destroy() { exit(); removeEventListener("tng:done", onDone); removeEventListener("tng:error", onErr); removeEventListener("tng:catalog", onAny);
+    destroy() { exit(); removeEventListener("keydown", onKey); removeEventListener("tng:done", onDone); removeEventListener("tng:error", onErr); removeEventListener("tng:catalog", onAny);
       removeEventListener("tng:backend", onAny); if (T) { viewer.el.removeEventListener("pointerdown", onDown, true); removeEventListener("pointermove", onMove);
-        removeEventListener("pointerup", onUp, true); viewer.scene.remove(G.group); } form.remove(); }};
+        removeEventListener("pointerup", onUp, true);
+        for (const o of [G.disc, G.ring, G.h0, G.h1, G.line, G.cone]) {
+          o?.geometry?.dispose?.();
+          if (Array.isArray(o?.material)) o.material.forEach(m => m?.dispose?.());
+          else o?.material?.dispose?.();
+        }
+        viewer.scene.remove(G.group); } form.remove(); }};
 }

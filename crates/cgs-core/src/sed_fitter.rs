@@ -27,10 +27,10 @@ const MPC_TO_CM: f64 = 3.085_677_581_491_367e24;
 const L_SUN_CGS: f64 = 3.828e33; // erg/s
 const UJY_TO_CGS: f64 = 1.0e-29; // 1 uJy = 1e-29 erg s^-1 cm^-2 Hz^-1
 
-// Planck18 flat LCDM cosmology
-const H0_KMS_MPC: f64 = 67.4;
-const OMEGA_M: f64 = 0.315;
-const OMEGA_L: f64 = 0.685;
+// Canonical Planck 2018 flat LCDM cosmology
+const H0_KMS_MPC: f64 = crate::cosmology::PLANCK18_H0_KMS_MPC;
+const OMEGA_M: f64 = crate::cosmology::PLANCK18_OMEGA_M;
+const OMEGA_L: f64 = crate::cosmology::PLANCK18_OMEGA_L;
 
 // ============================================================================
 // Filter Catalog (GALEX, SDSS, 2MASS, JWST NIRCam & MIRI, Spitzer)

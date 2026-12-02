@@ -385,6 +385,7 @@ export class Viewport3D {
   private mountedKey = '';
   private activeLoadId = 0;
   private iframeReady = false;
+  private readonly readyWaiters = new Set<(ok: boolean) => void>();
   private reloadTimer: number | null = null;
   private ignoreNextRaySync = false;
   private ignoreNextOrbitSync = false;
@@ -1196,6 +1197,10 @@ export class Viewport3D {
       }
     } else if (msg.type === 'cgs-unified3d-ready' || msg.type === 'cgs-local3d-ready') {
       this.iframeReady = true;
+      for (const resolve of this.readyWaiters) {
+        resolve(true);
+      }
+      this.readyWaiters.clear();
       this.voronoiCapable = Boolean(msg.voronoiCapable);
       if (!this.voronoiCapable) {
         this.activeRenderMode = 'clipmap';
@@ -1660,9 +1665,34 @@ export class Viewport3D {
     this.staleFrameEl = null;
     this.loadingChipEl?.remove();
     this.loadingChipEl = null;
+    for (const resolve of this.readyWaiters) {
+      resolve(false);
+    }
+    this.readyWaiters.clear();
     this.unsubscribe();
     this.unsubSettings();
     this.iframe?.remove();
     this.iframe = null;
+  }
+
+  waitForReady(timeoutMs = 8000, signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) return Promise.resolve(false);
+    if (this.iframeReady && this.reloadTimer === null) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        this.readyWaiters.delete(onReady);
+        window.clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        resolve(ok);
+      };
+      const onReady = (ok: boolean) => done(ok);
+      const onAbort = () => done(false);
+      const timer = window.setTimeout(() => done(false), Math.max(100, timeoutMs));
+      this.readyWaiters.add(onReady);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
   }
 }

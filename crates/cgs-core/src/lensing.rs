@@ -24,11 +24,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 /// Planck 2018 flat-$\Lambda$CDM Hubble constant $H_0\,[\mathrm{km\,s^{-1}\,Mpc^{-1}}]$.
-pub const PLANCK18_H0_KMS_MPC: f64 = 67.36;
+pub const PLANCK18_H0_KMS_MPC: f64 = crate::cosmology::PLANCK18_H0_KMS_MPC;
 /// Planck 2018 matter density parameter $\Omega_m$.
-pub const PLANCK18_OMEGA_M: f64 = 0.3153;
+pub const PLANCK18_OMEGA_M: f64 = crate::cosmology::PLANCK18_OMEGA_M;
 /// Planck 2018 dark-energy density parameter $\Omega_\Lambda = 1 - \Omega_m$.
-pub const PLANCK18_OMEGA_L: f64 = 0.6847;
+pub const PLANCK18_OMEGA_L: f64 = crate::cosmology::PLANCK18_OMEGA_L;
 /// Speed of light in vacuum $[\mathrm{km\,s^{-1}}]$.
 pub const C_LIGHT_KMS: f64 = 299_792.458;
 /// Gravitational constant $G\,[\mathrm{kpc\,km^2\,s^{-2}\,M_\odot^{-1}}]$.
@@ -2638,5 +2638,27 @@ mod tests {
                 res.total_magnification
             );
         }
+    }
+
+    #[test]
+    fn lensing_profiles_planck18_r200c_roundtrip_and_h0_unification() {
+        for &(rvir_kpc, z_l) in &[(120.0, 0.0), (240.0, 0.35), (1450.0, 0.55), (320.0, 1.2)] {
+            let m200c = infer_m200c_from_r200c(rvir_kpc, z_l);
+            let c200c = nfw_concentration_c200(m200c, z_l);
+            let (_r_s, _rho_s, r200c_back) = nfw_scale_params(m200c, c200c, z_l);
+            let rel_err = (r200c_back - rvir_kpc).abs() / rvir_kpc;
+            assert!(
+                rel_err < 1.0e-4,
+                "profiles::infer_m200c_from_r200c -> lensing::nfw_scale_params r200c mismatch at z={z_l}: in={rvir_kpc}, out={r200c_back} (rel_err={rel_err:.3e})"
+            );
+        }
+        // Verify unified canonical Planck 2018 H0 across coupled cgs-core modules
+        let h0 = crate::cosmology::PLANCK18_H0_KMS_MPC;
+        assert_eq!(h0, 67.36);
+        assert_eq!(PLANCK18_H0_KMS_MPC, h0);
+        assert_eq!(crate::regions::PLANCK18_H0, h0);
+        assert_eq!(crate::dm_halos::PLANCK18_H0, h0);
+        assert_eq!(crate::frb_tomography::PLANCK18_H0_KMS_MPC, h0);
+        assert_eq!(crate::gw_smbh::PLANCK18_H0, h0);
     }
 }

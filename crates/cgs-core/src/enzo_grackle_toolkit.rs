@@ -21,10 +21,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
-use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-use std::thread;
 use std::time::{Duration, Instant};
 
 /// Boltzmann constant in CGS (erg K^-1).
@@ -1375,45 +1373,14 @@ fn run_bounded_probe_command(
     args: &[&str],
     deadline: Instant,
 ) -> Option<String> {
-    if Instant::now() >= deadline {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let output = crate::subprocess_probe::run_bounded_command_until(&mut cmd, deadline, 4096, 0)
+        .ok()?;
+    if !output.status.success() {
         return None;
     }
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let mut stdout_pipe = child.stdout.take();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let mut buf = String::new();
-                if let Some(ref mut pipe) = stdout_pipe {
-                    let _ = pipe.take(4096).read_to_string(&mut buf);
-                }
-                return Some(buf);
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn python_probe_candidates_from_env(cgs_python: Option<&str>) -> Vec<String> {

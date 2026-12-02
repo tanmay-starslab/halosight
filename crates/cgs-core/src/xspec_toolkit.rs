@@ -22,8 +22,7 @@
 //!   (`Arnaud1996ASPC..101...17A`, `Freeman2001SPIE.4477...76F`, `Cash1979ApJ...228..939C`).
 
 use serde::{Deserialize, Serialize};
-use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -89,50 +88,30 @@ fn has_executable_on_path(binary: &str) -> bool {
 }
 
 fn run_bounded_stdout_probe(cmd: &mut Command, timeout: Duration) -> Option<String> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let mut buf = String::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let _ = stdout.by_ref().take(256).read_to_string(&mut buf);
-                }
-                let trimmed = buf.trim().to_string();
-                return if trimmed.is_empty() { None } else { Some(trimmed) };
-            }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+    let output = crate::subprocess_probe::run_bounded_command_timeout(cmd, timeout, 256, 0).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
     }
 }
 
 fn detect_python_sherpa() -> (bool, Option<String>) {
+    const PROBE_CODE: &str = concat!(
+        "import importlib.metadata, importlib.util\n",
+        "spec = importlib.util.find_spec('sherpa')\n",
+        "if spec:\n",
+        "    try:\n",
+        "        print(importlib.metadata.version('sherpa'))\n",
+        "    except importlib.metadata.PackageNotFoundError:\n",
+        "        print('installed')\n"
+    );
     let mut cmd = Command::new("python3");
-    cmd.args([
-        "-c",
-        "import importlib.metadata, importlib.util; spec = importlib.util.find_spec('sherpa'); print(importlib.metadata.version('sherpa') if spec else '')",
-    ]);
+    cmd.args(["-c", PROBE_CODE]);
     match run_bounded_stdout_probe(&mut cmd, BRIDGE_PROBE_TIMEOUT) {
         Some(ver) => (true, Some(ver)),
         None => (false, None),

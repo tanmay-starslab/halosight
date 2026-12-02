@@ -1868,9 +1868,10 @@ impl AiWorkspaceState {
         let proxy_client = reqwest::Client::builder()
             .user_agent(&user_agent)
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(crate::security::global_ip_dns_resolver())
             .timeout(proxy_timeout)
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("failed to build SSRF-safe AI workspace proxy client");
         let loopback_proxy_client = build_loopback_proxy_client(&user_agent, proxy_timeout);
         let loopback_probe_client =
             build_loopback_probe_client(&user_agent).map_err(|e| e.to_string());
@@ -1925,12 +1926,16 @@ impl AiWorkspaceState {
         openrouter_exchange_url: String,
         env_override: Option<HashMap<String, String>>,
     ) -> Self {
-        let proxy_client = reqwest::Client::builder()
+        let mut proxy_builder = reqwest::Client::builder()
             .user_agent("cosmic-gas-studio-test")
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(timeout)
+            .timeout(timeout);
+        if !allow_loopback_for_all {
+            proxy_builder = proxy_builder.dns_resolver(crate::security::global_ip_dns_resolver());
+        }
+        let proxy_client = proxy_builder
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("failed to build SSRF-safe AI workspace test proxy client");
         let loopback_proxy_client =
             build_loopback_proxy_client("cosmic-gas-studio-test", timeout);
         let loopback_probe_client =

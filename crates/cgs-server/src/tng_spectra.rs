@@ -1704,6 +1704,9 @@ fn validate_local_hdf5_path_blocking(raw_path: &str) -> Result<PathBuf, ApiError
     Ok(canonical)
 }
 
+const SPECTRA_BRIDGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const SPECTRA_BRIDGE_MAX_STDERR_BYTES: usize = 64 * 1024;
+
 fn run_spectra_bridge_blocking(args: &[String]) -> Result<String, ApiError> {
     let bridge = locate_tng_spectra_bridge_script().ok_or_else(|| {
         ApiError::internal(
@@ -1711,17 +1714,28 @@ fn run_spectra_bridge_blocking(args: &[String]) -> Result<String, ApiError> {
         )
     })?;
     let python = resolve_python_executable();
-    let output = std::process::Command::new(&python)
-        .arg(&bridge)
-        .args(args)
-        .output()
-        .map_err(|e| {
-            ApiError::internal(format!(
-                "Failed to spawn Python SALSA HDF5 bridge ({python}): {e}"
-            ))
-        })?;
+    let mut cmd = std::process::Command::new(&python);
+    cmd.arg(&bridge).args(args);
+    let output = cgs_core::run_bounded_command_timeout(
+        &mut cmd,
+        SPECTRA_BRIDGE_TIMEOUT,
+        MAX_SPECTRUM_JSON_BYTES,
+        SPECTRA_BRIDGE_MAX_STDERR_BYTES,
+    )
+    .map_err(|e| match e {
+        cgs_core::BoundedProbeError::Timeout => ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "SALSA HDF5 bridge execution timed out",
+        ),
+        cgs_core::BoundedProbeError::Spawn(_) => {
+            ApiError::internal("Failed to spawn Python SALSA HDF5 bridge")
+        }
+        cgs_core::BoundedProbeError::Io(_) => {
+            ApiError::internal("Failed reading output from Python SALSA HDF5 bridge")
+        }
+    })?;
 
-    if output.stdout.len() > MAX_SPECTRUM_JSON_BYTES {
+    if output.stdout_truncated || output.stdout.len() > MAX_SPECTRUM_JSON_BYTES {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             format!(

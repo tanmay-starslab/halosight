@@ -219,6 +219,10 @@ pub struct GalaxyQsoCrossmatchResult {
     pub galaxy_count: usize,
     pub qso_count: usize,
     pub pair_count: usize,
+    #[serde(default)]
+    pub total_matched_pairs: usize,
+    #[serde(default)]
+    pub truncated: bool,
     pub inner_cgm_count: usize,
     pub median_rho_kpc: Option<f64>,
     pub median_rho_over_r200: Option<f64>,
@@ -1516,7 +1520,20 @@ fn median_f64(vals: &[f64]) -> Option<f64> {
     }
 }
 
+/// Hard upper bounds on Galaxy-QSO cross-matching to prevent O(N*M) CPU/RAM DoS.
+pub const MAX_CROSSMATCH_GALAXIES: usize = 1_000;
+pub const MAX_CROSSMATCH_QSOS: usize = 1_000;
+pub const MAX_CROSSMATCH_ROWS: usize = 2_000;
+pub const MAX_CROSSMATCH_PAIRS: usize = 5_000;
+pub const MAX_CROSSMATCH_RHO_KPC: f64 = 10_000.0;
+pub const MAX_CROSSMATCH_DV_KMS: f64 = 10_000.0;
+
 /// Cross-match foreground galaxies against background QSO sightlines using Planck18 cosmology.
+///
+/// Retains up to [`MAX_CROSSMATCH_PAIRS`] pairs with the globally smallest impact parameters
+/// (`rho_kpc`) using a bounded max-heap so memory stays O(`MAX_CROSSMATCH_PAIRS`) even for dense
+/// catalogs. When inputs or matched pairs exceed hard caps, `truncated` is set to `true` and
+/// `total_matched_pairs` records the full count of matching pairs within the evaluated inputs.
 pub fn crossmatch_galaxy_qso_pairs(
     galaxies: &[GalaxyTargetInput],
     qsos: &[QsoSightlineInput],
@@ -1524,19 +1541,49 @@ pub fn crossmatch_galaxy_qso_pairs(
     max_dv_kms: f64,
     allow_associated: bool,
 ) -> GalaxyQsoCrossmatchResult {
+    struct MaxRhoPair(GalaxyQsoPairMatch);
+    impl PartialEq for MaxRhoPair {
+        fn eq(&self, other: &Self) -> bool {
+            self.0.rho_kpc.total_cmp(&other.0.rho_kpc) == std::cmp::Ordering::Equal
+                && self.0.pair_id == other.0.pair_id
+        }
+    }
+    impl Eq for MaxRhoPair {}
+    impl PartialOrd for MaxRhoPair {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for MaxRhoPair {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.0
+                .rho_kpc
+                .total_cmp(&other.0.rho_kpc)
+                .then_with(|| self.0.pair_id.cmp(&other.0.pair_id))
+        }
+    }
+
     let rho_cap = if max_rho_kpc.is_finite() && max_rho_kpc > 0.0 {
-        max_rho_kpc
+        max_rho_kpc.min(MAX_CROSSMATCH_RHO_KPC)
     } else {
         300.0
     };
     let dv_cap = if max_dv_kms.is_finite() && max_dv_kms > 0.0 {
-        max_dv_kms
+        max_dv_kms.min(MAX_CROSSMATCH_DV_KMS)
     } else {
         500.0
     };
 
-    let mut pairs = Vec::new();
-    for gal in galaxies {
+    let bounded_galaxies = &galaxies[..galaxies.len().min(MAX_CROSSMATCH_GALAXIES)];
+    let bounded_qsos = &qsos[..qsos.len().min(MAX_CROSSMATCH_QSOS)];
+    let inputs_truncated =
+        galaxies.len() > MAX_CROSSMATCH_GALAXIES || qsos.len() > MAX_CROSSMATCH_QSOS;
+
+    let mut top_pairs: std::collections::BinaryHeap<MaxRhoPair> =
+        std::collections::BinaryHeap::new();
+    let mut total_matched_pairs: usize = 0;
+
+    for gal in bounded_galaxies {
         if !gal.ra_deg.is_finite()
             || !gal.dec_deg.is_finite()
             || !gal.redshift.is_finite()
@@ -1549,7 +1596,7 @@ pub fn crossmatch_galaxy_qso_pairs(
             .filter(|r| r.is_finite() && *r > 1.0)
             .unwrap_or_else(|| estimate_r200_kpc(gal.log_mstar, gal.redshift));
 
-        for qso in qsos {
+        for qso in bounded_qsos {
             if !qso.ra_deg.is_finite()
                 || !qso.dec_deg.is_finite()
                 || !qso.z_qso.is_finite()
@@ -1579,6 +1626,15 @@ pub fn crossmatch_galaxy_qso_pairs(
                 }
             }
 
+            total_matched_pairs += 1;
+            if top_pairs.len() >= MAX_CROSSMATCH_PAIRS {
+                if let Some(worst) = top_pairs.peek() {
+                    if rho_kpc.total_cmp(&worst.0.rho_kpc) == std::cmp::Ordering::Greater {
+                        continue;
+                    }
+                }
+            }
+
             let rho_over_r200 = rho_kpc / r200;
             let regime_label = if rho_over_r200 <= 0.25 {
                 "Inner CGM / Disk-Halo".to_string()
@@ -1590,7 +1646,7 @@ pub fn crossmatch_galaxy_qso_pairs(
                 "Circum-Virial / IGM".to_string()
             };
 
-            pairs.push(GalaxyQsoPairMatch {
+            let candidate = MaxRhoPair(GalaxyQsoPairMatch {
                 pair_id: format!("{}::{}", gal.id, qso.id),
                 galaxy_id: gal.id.clone(),
                 qso_id: qso.id.clone(),
@@ -1615,20 +1671,37 @@ pub fn crossmatch_galaxy_qso_pairs(
                 regime_label,
                 instrument: qso.instrument.clone(),
             });
+
+            if top_pairs.len() < MAX_CROSSMATCH_PAIRS {
+                top_pairs.push(candidate);
+            } else if let Some(worst) = top_pairs.peek() {
+                if candidate < *worst {
+                    top_pairs.pop();
+                    top_pairs.push(candidate);
+                }
+            }
         }
     }
 
-    pairs.sort_by(|a, b| a.rho_kpc.total_cmp(&b.rho_kpc));
+    let mut pairs: Vec<GalaxyQsoPairMatch> = top_pairs.into_iter().map(|p| p.0).collect();
+    pairs.sort_by(|a, b| {
+        a.rho_kpc
+            .total_cmp(&b.rho_kpc)
+            .then_with(|| a.pair_id.cmp(&b.pair_id))
+    });
 
     let rhos: Vec<f64> = pairs.iter().map(|p| p.rho_kpc).collect();
     let r_norms: Vec<f64> = pairs.iter().map(|p| p.rho_over_r200).collect();
     let abs_dvs: Vec<f64> = pairs.iter().filter_map(|p| p.dv_kms.map(f64::abs)).collect();
     let inner_cgm_count = pairs.iter().filter(|p| p.rho_over_r200 <= 1.0).count();
+    let truncated = inputs_truncated || total_matched_pairs > MAX_CROSSMATCH_PAIRS;
 
     GalaxyQsoCrossmatchResult {
-        galaxy_count: galaxies.len(),
-        qso_count: qsos.len(),
+        galaxy_count: bounded_galaxies.len(),
+        qso_count: bounded_qsos.len(),
         pair_count: pairs.len(),
+        total_matched_pairs,
+        truncated,
         inner_cgm_count,
         median_rho_kpc: median_f64(&rhos),
         median_rho_over_r200: median_f64(&r_norms),
@@ -1826,14 +1899,14 @@ mod tests {
 
     #[test]
     fn planck18_angular_diameter_distance_and_impact_parameter_accuracy() {
-        // Reference Planck18 (H0=67.4, Om=0.315, OL=0.685) values from Astropy Planck18:
-        // z=0.20: D_A ≈ 700.3 Mpc (3.395 kpc/arcsec)
-        // z=0.50: D_A ≈ 1296.9 Mpc (6.288 kpc/arcsec)
-        // z=1.00: D_A ≈ 1692.6 Mpc (8.206 kpc/arcsec)
+        // Reference Planck18 (H0=67.36, Om=0.3153, OL=0.6847) flat-LCDM values:
+        // z=0.20: D_A ≈ 705.7 Mpc (3.421 kpc/arcsec)
+        // z=0.50: D_A ≈ 1304.2 Mpc (6.323 kpc/arcsec)
+        // z=1.00: D_A ≈ 1701.3 Mpc (8.248 kpc/arcsec)
         let checks = [
-            (0.20, 700.3),
-            (0.50, 1296.9),
-            (1.00, 1692.6),
+            (0.20, 705.7),
+            (0.50, 1304.2),
+            (1.00, 1701.3),
         ];
         for (z, expected_da_mpc) in checks {
             let (da_mpc, rho_10arcsec) = proper_impact_parameter_kpc(10.0, z);

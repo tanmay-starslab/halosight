@@ -644,21 +644,9 @@ fn eval_inclination_metrics(
     }
 }
 
-/// Approximate luminosity distance in Mpc for flat LCDM (`H0 = 67.4`, `Om = 0.315`).
+/// Luminosity distance in Mpc under canonical Planck 2018 flat LCDM (`H0 = 67.36`, `Om = 0.3153`).
 fn luminosity_distance_mpc(z: f64) -> f64 {
-    let z_eff = z.max(1e-4);
-    let c_h0_mpc = 299_792.458 / 67.4;
-    // 32-step Simpson/trapezoidal comoving integral.
-    let steps = 32;
-    let dz = z_eff / steps as f64;
-    let mut sum = 0.0;
-    for i in 0..=steps {
-        let zi = i as f64 * dz;
-        let ez = (0.315 * (1.0 + zi).powi(3) + 0.685).sqrt();
-        let w = if i == 0 || i == steps { 0.5 } else { 1.0 };
-        sum += w / ez;
-    }
-    (1.0 + z_eff) * c_h0_mpc * sum * dz
+    crate::cosmology::planck18_luminosity_distance_mpc(z)
 }
 
 /// Synthesize 2D mock optical, ALMA sub-mm, and V-band optical depth maps by
@@ -675,8 +663,9 @@ fn synthesize_2d_maps(
     k_opt: f64,
     albedo_opt: f64,
     k_alma: f64,
-    l_opt_lsun: f64,
+    opt_flux_mjy: f64,
     alma_flux_mjy: f64,
+    d_a_mpc: f64,
     alma_rest_um: f64,
     t_dust_k: f64,
 ) -> (Vec<f64>, f64, Vec<f64>, f64, Vec<f64>, f64) {
@@ -706,13 +695,27 @@ fn synthesize_2d_maps(
     let inv_1p2_r_d = 1.0 / (1.2 * r_d_kpc);
     let r_d_06 = 0.6 * r_d_kpc;
     let r_d_05 = 0.5 * r_d_kpc;
+    let alma_um_clamped = alma_rest_um.max(0.05);
+    let hnu_k_alma = 14387.7688 / alma_um_clamped;
+    let nu_rel_alma = 1.0 / alma_um_clamped;
     let inv_b_ref = 1.0 / planck_nu_rel(alma_rest_um, t_dust_k).max(1e-30);
+    let planck_scale = nu_rel_alma * nu_rel_alma * nu_rel_alma * inv_b_ref;
+    let (sin_035, cos_035) = 0.35_f64.sin_cos();
     let inv_n = 1.0 / n as f64;
 
     let mut los_sc = [(0.0_f64, 0.0_f64); N_LOS];
     for (step, slot) in los_sc.iter_mut().enumerate() {
         let s = los_half - (step as f64 + 0.5) * ds;
         *slot = (s * sin_i, s * cos_i);
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct RowLosStep {
+        yg: f64,
+        yg2: f64,
+        zg2: f64,
+        sech2: f64,
+        dust_z_factor: f64,
     }
 
     let mut raw_opt = vec![0.0_f64; n * n];
@@ -728,6 +731,23 @@ fn synthesize_2d_maps(
             let y_sky = ((py as f64 + 0.5) * inv_n - 0.5) * fov_kpc;
             let y_cos_i = y_sky * cos_i;
             let y_sin_i = y_sky * sin_i;
+
+            // Hoist row-invariant vertical geometry, sech^2, and dust exp(-|z|/z_d) out of the px loop.
+            let mut row_los = [RowLosStep::default(); N_LOS];
+            for (step, &(s_sin_i, s_cos_i)) in los_sc.iter().enumerate() {
+                let yg = y_cos_i - s_sin_i;
+                let zg = y_sin_i + s_cos_i;
+                let sech_arg = (zg * inv_2z_star).clamp(-20.0, 20.0);
+                let sech_c = sech_arg.cosh();
+                row_los[step] = RowLosStep {
+                    yg,
+                    yg2: yg * yg,
+                    zg2: zg * zg,
+                    sech2: 1.0 / (sech_c * sech_c),
+                    dust_z_factor: kappa_rho_d0_ds * (-zg.abs() * inv_z_d).exp(),
+                };
+            }
+
             let mut row_sum_opt = 0.0_f64;
             let mut row_sum_alma = 0.0_f64;
             let mut row_max_tau = 0.0_f64;
@@ -736,6 +756,7 @@ fn synthesize_2d_maps(
                 let x_sky = ((px as f64 + 0.5) * inv_n - 0.5) * fov_kpc;
                 let xg = x_sky;
                 let xg2 = xg * xg;
+                let two_xg = 2.0 * xg;
 
                 // March from observer (s = +los_half) back into galaxy (s = -los_half)
                 // so foreground dust attenuates background stars accurately!
@@ -744,37 +765,37 @@ fn synthesize_2d_maps(
                 let mut i_opt_acc = 0.0_f64;
                 let mut i_alma_acc = 0.0_f64;
 
-                for &(s_sin_i, s_cos_i) in &los_sc {
-                    // Transform sky (x_sky, y_sky, s) to galaxy frame (xg, yg, zg):
-                    // Inclination tilts galaxy around x-axis.
-                    let yg = y_cos_i - s_sin_i;
-                    let zg = y_sin_i + s_cos_i;
-
-                    let r_cyl2 = xg2 + yg * yg;
+                for step in &row_los {
+                    let r_cyl2 = xg2 + step.yg2;
                     let r_cyl = r_cyl2.sqrt();
-                    let r_sph = (r_cyl2 + zg * zg).sqrt();
-                    let phi = yg.atan2(xg);
+                    let r_sph = (r_cyl2 + step.zg2).sqrt();
 
-                    // Subtle 2-arm logarithmic spiral density wave modulation.
-                    let spiral_phase = 2.0 * phi - 3.6 * (r_cyl * inv_r_d + 0.25).ln();
-                    let spiral_stars =
-                        1.0 + 0.22 * spiral_phase.cos() * (r_cyl / (r_cyl + r_d_06));
-                    let spiral_dust =
-                        1.0 + 0.35 * (spiral_phase + 0.35).cos() * (r_cyl / (r_cyl + r_d_05));
+                    // Subtle 2-arm logarithmic spiral density wave modulation without atan2():
+                    // cos(2*phi) = (xg^2 - yg^2) / r_cyl^2, sin(2*phi) = 2*xg*yg / r_cyl^2.
+                    let (cos_2phi, sin_2phi) = if r_cyl2 > 0.0 {
+                        let inv_r2 = 1.0 / r_cyl2;
+                        ((xg2 - step.yg2) * inv_r2, (two_xg * step.yg) * inv_r2)
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    let beta = 3.6 * (r_cyl * inv_r_d + 0.25).ln();
+                    let (sin_b, cos_b) = beta.sin_cos();
+                    let cos_phase = cos_2phi * cos_b + sin_2phi * sin_b;
+                    let sin_phase = sin_2phi * cos_b - cos_2phi * sin_b;
+                    let cos_phase_dust = cos_phase * cos_035 - sin_phase * sin_035;
+
+                    let spiral_stars = 1.0 + 0.22 * cos_phase * (r_cyl / (r_cyl + r_d_06));
+                    let spiral_dust = 1.0 + 0.35 * cos_phase_dust * (r_cyl / (r_cyl + r_d_05));
 
                     // Stellar volume emissivity (exponential disk + Hernquist bulge).
-                    let sech_arg = (zg * inv_2z_star).clamp(-20.0, 20.0);
-                    let sech_c = sech_arg.cosh();
-                    let sech2 = 1.0 / (sech_c * sech_c);
-                    let j_disk = (-r_cyl * inv_r_d).exp() * sech2 * spiral_stars;
+                    let j_disk = (-r_cyl * inv_r_d).exp() * step.sech2 * spiral_stars;
                     let bulge_den = 1.0 + r_sph * inv_r_bulge;
                     let j_bulge = 1.6 / (bulge_den * bulge_den * bulge_den);
                     let j_star = j_disk + j_bulge;
 
                     // Dust opacity density (thinner, slightly wider exponential disk).
-                    let d_tau_v = kappa_rho_d0_ds
-                        * (-(r_cyl * inv_r_d_dust + zg.abs() * inv_z_d)).exp()
-                        * spiral_dust;
+                    let d_tau_v =
+                        step.dust_z_factor * (-r_cyl * inv_r_d_dust).exp() * spiral_dust;
                     let d_tau_opt = d_tau_v * k_opt_eff;
 
                     // Mid-step attenuation of this voxel's stellar emission.
@@ -785,7 +806,12 @@ fn synthesize_2d_maps(
                     // Mild radial dust temperature gradient (warmer in center), evaluated at the
                     // rest-frame ALMA wavelength so warm-core vs outer-disk contrast tracks band selection.
                     let t_local = t_dust_k * (1.0 + 0.22 * (-r_cyl * inv_1p2_r_d).exp());
-                    let b_rel = planck_nu_rel(alma_rest_um, t_local) * inv_b_ref;
+                    let x_loc = hnu_k_alma / t_local.max(2.73);
+                    let b_rel = if x_loc > 500.0 {
+                        0.0
+                    } else {
+                        planck_scale / x_loc.exp_m1().max(1e-30)
+                    };
                     let d_tau_alma = d_tau_v * k_alma;
                     i_alma_acc += d_tau_alma * b_rel * (-0.5 * d_tau_alma).exp();
 
@@ -819,18 +845,23 @@ fn synthesize_2d_maps(
         }
     }
 
-    // Scale optical & ALMA maps to physical surface brightness units (MJy/sr).
+    // Scale optical & ALMA maps to physical surface brightness units (MJy/sr):
+    // I_nu [MJy/sr] = (F_nu [mJy] * 1e-9 [MJy/mJy]) / Omega_pix [sr],
+    // where Omega_pix = (dx_kpc / D_A_kpc)^2 incorporates both solid-angle conversion
+    // and cosmological (1+z)^-3 specific-intensity / (1+z)^-4 Tolman dimming.
     let pixel_kpc = fov_kpc / n as f64;
-    let pixel_area_kpc2 = (pixel_kpc * pixel_kpc).max(1e-6);
+    let d_a_kpc = (d_a_mpc * 1000.0).max(1e-3);
+    let pix_rad = pixel_kpc / d_a_kpc;
+    let omega_pix_sr = (pix_rad * pix_rad).max(1e-30);
     let opt_scale = if sum_opt > 0.0 {
-        (l_opt_lsun / 1e9).max(0.1) / (sum_opt * pixel_area_kpc2) * 18.0
+        (opt_flux_mjy.max(0.0) * 1e-9) / (sum_opt * omega_pix_sr)
     } else {
-        1.0
+        0.0
     };
     let alma_scale = if sum_alma > 0.0 {
-        (alma_flux_mjy.max(0.05) * 4.5) / sum_alma
+        (alma_flux_mjy.max(0.0) * 1e-9) / (sum_alma * omega_pix_sr)
     } else {
-        1.0
+        0.0
     };
 
     let mut opt_peak = 0.0_f64;
@@ -1363,8 +1394,6 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
     let mut sed = Vec::with_capacity(n_sed);
     let mut l_ir_lsun = 0.0_f64;
     let mut l_dust_total = 0.0_f64;
-    let mut l_opt_lsun = 1e9_f64;
-    let mut best_opt_diff = f64::INFINITY;
 
     for i in 0..n_sed {
         let lam = lambdas[i];
@@ -1377,12 +1406,6 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
         }
         let nu_rest_hz = 2.99792458e14 / lam;
         let f_nu_mjy = flux_prefactor * l_total / nu_rest_hz;
-
-        let opt_diff = (lam - optical_band_um).abs();
-        if opt_diff < best_opt_diff {
-            best_opt_diff = opt_diff;
-            l_opt_lsun = l_att_vec[i];
-        }
 
         sed.push(SkirtSedPoint {
             wavelength_um: lam,
@@ -1397,6 +1420,23 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
             total_flux_mjy: f_nu_mjy,
         });
     }
+
+    // Evaluate observed-frame optical/NIR flux & dust optics at the corresponding rest-frame
+    // wavelength lambda_rest = lambda_obs / (1 + z).
+    let optical_rest_um = (optical_band_um / (1.0 + redshift)).max(0.05);
+    let opt_band_optics = dust_optics(optical_rest_um, dust_mix_id, beta);
+    let l_star_opt = intrinsic_stellar_sed_lsun(optical_rest_um, mstar_msun, sfr);
+    let (d_tr_opt, s_tr_opt) = slab_transmission_and_scatter(
+        tau_v_inclined * opt_band_optics.k_ext,
+        opt_band_optics.albedo,
+        opt_band_optics.g_hg,
+        inclination_deg,
+        zd_over_zstar,
+    );
+    let l_att_opt = l_star_opt * (d_tr_opt + s_tr_opt);
+    let l_dust_opt = eval_dust_shape(optical_rest_um, t_dust_k, t_warm_k, beta) * dust_norm;
+    let nu_rest_opt_hz = 2.99792458e14 / optical_rest_um;
+    let opt_flux_mjy = flux_prefactor * (l_att_opt + l_dust_opt) / nu_rest_opt_hz;
 
     // Evaluate observed-frame ALMA flux directly at the corresponding rest-frame wavelength
     // lambda_rest = lambda_obs / (1 + z), avoiding >1000 um grid truncation and frame mixing.
@@ -1426,7 +1466,7 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
     let v_band_scattered_fraction = sca_v / (dir_v + sca_v).max(1e-12);
 
     let fov_kpc = (8.0 * r_d_kpc).clamp(6.0, 80.0);
-    let opt_band_optics = dust_optics(optical_band_um, dust_mix_id, beta);
+    let d_a_mpc = d_l_mpc / (1.0 + redshift).powi(2);
 
     let (optical_map, optical_map_peak_mjy_sr, alma_map, alma_map_peak_mjy_sr, tau_v_map, tau_v_map_peak) =
         synthesize_2d_maps(
@@ -1440,8 +1480,9 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
             opt_band_optics.k_ext,
             opt_band_optics.albedo,
             alma_band_optics.k_ext,
-            l_opt_lsun,
+            opt_flux_mjy,
             alma_flux_mjy,
+            d_a_mpc,
             alma_rest_um,
             t_dust_k,
         );
@@ -1820,8 +1861,9 @@ mod tests {
         let k_opt = 1.0;
         let albedo_opt = 0.52;
         let k_alma = 0.0025;
-        let l_opt_lsun = 2.0e10;
+        let opt_flux_mjy = 12.5;
         let alma_flux_mjy = 3.2;
+        let d_a_mpc = 200.0;
         let alma_rest_um = 650.0;
         let t_dust_k = 24.0;
 
@@ -1837,8 +1879,9 @@ mod tests {
                 k_opt,
                 albedo_opt,
                 k_alma,
-                l_opt_lsun,
+                opt_flux_mjy,
                 alma_flux_mjy,
+                d_a_mpc,
                 alma_rest_um,
                 t_dust_k,
             );
@@ -1913,9 +1956,10 @@ mod tests {
         }
 
         let pixel_kpc = fov_kpc / n as f64;
-        let pixel_area_kpc2 = (pixel_kpc * pixel_kpc).max(1e-6);
-        let opt_scale = (l_opt_lsun / 1e9).max(0.1) / (sum_opt * pixel_area_kpc2) * 18.0;
-        let alma_scale = (alma_flux_mjy.max(0.05) * 4.5) / sum_alma;
+        let pix_rad = pixel_kpc / (d_a_mpc * 1000.0);
+        let omega_pix_sr = pix_rad * pix_rad;
+        let opt_scale = (opt_flux_mjy * 1e-9) / (sum_opt * omega_pix_sr);
+        let alma_scale = (alma_flux_mjy * 1e-9) / (sum_alma * omega_pix_sr);
         let opt_ref: Vec<f64> = raw_opt.iter().map(|&v| v * opt_scale).collect();
         let alma_ref: Vec<f64> = raw_alma.iter().map(|&v| v * alma_scale).collect();
         let opt_max_ref = opt_ref.iter().copied().fold(0.0_f64, f64::max);
@@ -1932,5 +1976,52 @@ mod tests {
         assert!((opt_max_fast - opt_max_ref).abs() / opt_max_ref.max(1e-30) <= 1e-12);
         assert!((alma_max_fast - alma_max_ref).abs() / alma_max_ref.max(1e-30) <= 1e-12);
         assert!((tau_max_fast - max_tau).abs() / max_tau.max(1e-30) <= 1e-12);
+    }
+
+    #[test]
+    fn test_skirt_2d_maps_physical_mjy_sr_flux_conservation_and_rest_frame_optical() {
+        let z = 1.0_f64;
+        let req = SkirtToolkitRequest {
+            map_size: 24,
+            redshift: z,
+            optical_band_um: 1.1, // observed 1.1 um -> rest 0.55 um at z=1
+            alma_band_um: 870.0,
+            ..Default::default()
+        };
+        let resp = run_skirt_toolkit(&req);
+        let d_l_mpc = luminosity_distance_mpc(z);
+        let d_a_mpc = d_l_mpc / (1.0 + z).powi(2);
+        let pixel_kpc = resp.fov_kpc / resp.map_size as f64;
+        let pix_rad = pixel_kpc / (d_a_mpc * 1000.0);
+        let omega_pix_sr = pix_rad * pix_rad;
+
+        // Integrated ALMA surface brightness * Omega_pix * 1e9 must conserve alma_flux_mjy exactly.
+        let sum_alma_mjy_sr: f64 = resp.alma_map.iter().sum();
+        let recovered_alma_mjy = sum_alma_mjy_sr * omega_pix_sr * 1e9;
+        let rel_err =
+            (recovered_alma_mjy - resp.alma_flux_mjy).abs() / resp.alma_flux_mjy.max(1e-30);
+        assert!(
+            rel_err < 1e-10,
+            "ALMA 2D map MJy/sr flux conservation failed: recovered={recovered_alma_mjy:.6e} vs alma_flux_mjy={:.6e} (rel_err={rel_err:.3e})",
+            resp.alma_flux_mjy
+        );
+
+        // Comparing z=0.05 (lambda_obs = 0.55*(1+0.05)) vs z=1.0 (lambda_obs = 0.55*(1+1.0))
+        // at fixed rest-frame wavelength 0.55 um: specific surface brightness I_nu dims as (1+z)^-3.
+        let req_lowz = SkirtToolkitRequest {
+            map_size: 24,
+            redshift: 0.05,
+            optical_band_um: 0.55 * 1.05,
+            alma_band_um: 870.0,
+            ..Default::default()
+        };
+        let resp_lowz = run_skirt_toolkit(&req_lowz);
+        let ratio = resp_lowz.optical_map_peak_mjy_sr / resp.optical_map_peak_mjy_sr.max(1e-30);
+        let expected_ratio = (2.0_f64 / 1.05_f64).powi(3);
+        let dim_err = (ratio - expected_ratio).abs() / expected_ratio;
+        assert!(
+            dim_err < 1e-6,
+            "Optical MJy/sr peak should dim as (1+z)^-3 at fixed rest wavelength: got ratio={ratio:.6}, expected={expected_ratio:.6}"
+        );
     }
 }

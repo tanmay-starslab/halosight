@@ -799,7 +799,15 @@ function ensureIgmEorStyles(): void {
         grid-template-columns: 1fr;
       }
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .modal-backdrop.open .igm-card,
+      .igm-tab-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

@@ -1219,7 +1219,7 @@ export class ProtoDiskModal {
         const clickable = Boolean(b.preset_id);
         return `
         <tr class="${isCurrent ? 'pdisk-row-highlight' : ''} ${clickable ? 'pdisk-bench-click' : ''}" ${
-          b.preset_id ? `data-load-preset="${escapeHtml(b.preset_id)}"` : ''
+          b.preset_id ? `data-load-preset="${escapeHtml(b.preset_id)}" tabindex="0" role="button" aria-pressed="${isCurrent}"` : ''
         }>
           <td><strong>${escapeHtml(b.disk_name)}</strong></td>
           <td>${escapeHtml(b.survey)}</td>
@@ -1237,11 +1237,18 @@ export class ProtoDiskModal {
       .join('');
 
     this.benchTableBodyEl.querySelectorAll<HTMLTableRowElement>('[data-load-preset]').forEach((row) => {
-      row.addEventListener('click', () => {
+      const activate = () => {
         const pid = row.dataset.loadPreset as ProtoDiskPresetId;
         if (pid) {
           this.applyPreset(pid);
           this.opts.onNotify?.('Loaded ALMA Disk Benchmark', pid.toUpperCase().replace('_', ' '));
+        }
+      };
+      row.addEventListener('click', activate);
+      row.addEventListener('keydown', (e: KeyboardEvent) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          activate();
         }
       });
     });

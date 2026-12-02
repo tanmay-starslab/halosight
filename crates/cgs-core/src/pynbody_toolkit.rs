@@ -22,7 +22,6 @@
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
-use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1422,39 +1421,19 @@ pub fn detect_local_pynbody_bridge() -> PynbodyBridgeStatus {
 }
 
 fn probe_local_python_sync(timeout: Duration) -> Option<PynbodyBridgeStatus> {
-    let mut child = std::process::Command::new("python3")
-        .args(["-I", "-c", PYNBODY_PROBE_CODE])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let output = child.wait_with_output().ok()?;
-                return parse_bridge_probe_output(&output.stdout);
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+    let mut cmd = std::process::Command::new("python3");
+    cmd.args(["-I", "-c", PYNBODY_PROBE_CODE]);
+    let output = crate::subprocess_probe::run_bounded_command_timeout(
+        &mut cmd,
+        timeout,
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        0,
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
     }
+    parse_bridge_probe_output(&output.stdout)
 }
 
 #[cfg(test)]

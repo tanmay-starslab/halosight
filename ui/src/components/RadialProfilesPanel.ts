@@ -451,7 +451,15 @@ function ensureStyles(): void {
         font-size: 10px;
       }
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .rp-tooltip,
+      .rp-loading-bar {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 
