@@ -26,6 +26,7 @@ export const LABS_HUB_CATEGORIES: readonly LabsHubCategoryMeta[] = [
 
 export type LabHubActionKey =
   | 'onOpenVoigtLab'
+  | 'onOpenVoigtfitToolkit'
   | 'onOpenVpfitToolkit'
   | 'onOpenCloudyToolkit'
   | 'onOpenReboundToolkit'
@@ -202,6 +203,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'explainer',
     keywords: ['voigt', 'aod', 'column density', 'line fitting', 'cos', 'absorber'],
+  },
+  {
+    id: 'voigtfit',
+    actionKey: 'onOpenVoigtfitToolkit',
+    title: 'VoigtFit QSO & DLA Fitter',
+    description: 'Multi-component, multi-ion tied-kinematics Voigt synthesis, LM fitting, and thermal/turbulent b decomposition.',
+    category: 'cgm-spectroscopy',
+    icon: 'explainer',
+    keywords: ['voigtfit', 'jkrogager', 'dla', 'sub-dla', 'cgm', 'qso', 'voigt', 'levenberg-marquardt', 'thermal', 'turbulent', 'cos'],
   },
   {
     id: 'vpfit-toolkit',
