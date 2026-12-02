@@ -8,6 +8,7 @@
  */
 
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
+import { UI_SANS } from '../utils/typography';
 
 export type RascasResonantLine = 'lya' | 'mgii' | 'civ';
 export type RascasIfuInstrument = 'muse_wide' | 'muse_deep' | 'kcwi_medium' | 'kcwi_small';
@@ -1151,7 +1152,7 @@ export class RascasToolkitModal {
     ctx.strokeRect(ox, oy, size, size);
 
     ctx.fillStyle = light ? '#1e293b' : '#cbd5e1';
-    ctx.font = '11px system-ui, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     const rangeTxt =
       cmap === 'diverging'
         ? `Range: \u2212${fmtFinite(vAbs, 0)} to +${fmtFinite(vAbs, 0)} ${unitLabel}`
@@ -1235,7 +1236,7 @@ export class RascasToolkitModal {
 
     // Axis labels
     ctx.fillStyle = light ? '#1e293b' : '#cbd5e1';
-    ctx.font = '11px system-ui, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.fillText('Rest-Frame Velocity (km/s)', pad.l + pw / 2 - 70, h - 10);
     ctx.fillText('Flux (10⁻¹⁸)', 6, pad.t + 12);
     ctx.fillText(`${fmtFinite(vMin, 0)}`, pad.l, pad.t + ph + 14);
@@ -1309,7 +1310,7 @@ export class RascasToolkitModal {
     }
 
     ctx.fillStyle = light ? '#1e293b' : '#cbd5e1';
-    ctx.font = '11px system-ui, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.fillText('Projected Radius (kpc)', pad.l + pw / 2 - 55, h - 10);
     ctx.fillText('SB (10⁻¹⁸)', 6, pad.t + 12);
     ctx.fillText(`R₅₀ = ${fmtFinite(r50, 1)} kpc`, pad.l + 8, pad.t + 14);

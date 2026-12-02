@@ -332,6 +332,51 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         status: bool,
     },
+    /// Run the Dual-Engine DSPS / Diffstar differentiable SPS, SFH(t), photometry, and gradient toolkit.
+    Dsps {
+        /// Galaxy preset (`mw_starforming_z0`, `quenched_elliptical_z05`, `dusty_starburst_z2`, `highz_jwst_z6`).
+        #[arg(long, default_value = "mw_starforming_z0")]
+        preset: String,
+        /// Observation redshift z.
+        #[arg(long)]
+        redshift: Option<f64>,
+        /// Log10 halo mass at t_obs in M_sun.
+        #[arg(long)]
+        lgm_halo: Option<f64>,
+        /// Diffstar critical halo mass log10(M_crit / M_sun).
+        #[arg(long)]
+        lgm_crit: Option<f64>,
+        /// Peak main-sequence efficiency log10(eps_ms).
+        #[arg(long)]
+        lg_eps_ms: Option<f64>,
+        /// Quenching onset cosmic time t_quench in Gyr.
+        #[arg(long)]
+        t_quench: Option<f64>,
+        /// Smooth quenching transition width dt_quench in Gyr.
+        #[arg(long)]
+        dt_quench: Option<f64>,
+        /// Post-quenching SFR floor log10(q_drop).
+        #[arg(long)]
+        lg_q_drop: Option<f64>,
+        /// Metallicity log10(Z / Z_sun).
+        #[arg(long)]
+        lg_z_solar: Option<f64>,
+        /// Dust V-band attenuation A_V in mag.
+        #[arg(long)]
+        a_v: Option<f64>,
+        /// Dust attenuation law (`calzetti`, `charlot_fall`).
+        #[arg(long)]
+        dust_law: Option<String>,
+        /// Filter suite (`all`, `jwst`, `hst`, `sdss`, `lsst`).
+        #[arg(long)]
+        filter_suite: Option<String>,
+        /// Emit full machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Print local Python/JAX dsps bridge status instead of running the solver.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+    },
     /// Run the Dual-Engine Powderday/Firefly 3D dust-RT, multi-band mock imaging, and full-spectrum inversion toolkit.
     Powderday {
         /// Preset (`fire2_m12i_z0`, `tng50_starburst_z2`, `simba_smg_z3`, `fire2_dwarf_z6`).
@@ -2044,6 +2089,142 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Commands::Dsps {
+            preset,
+            redshift,
+            lgm_halo,
+            lgm_crit,
+            lg_eps_ms,
+            t_quench,
+            dt_quench,
+            lg_q_drop,
+            lg_z_solar,
+            a_v,
+            dust_law,
+            filter_suite,
+            json,
+            status,
+        } => {
+            use cgs_core::dsps_toolkit::{
+                curated_dsps_presets, detect_local_dsps_bridge, run_dsps_toolkit,
+                DspsToolkitRequest, DustLawKind, FilterSuiteKind,
+            };
+
+            if status {
+                let bridge = detect_local_dsps_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&bridge)?);
+                } else {
+                    println!(
+                        "dsps engine={} native={} dsps={} diffstar={} jax={}",
+                        bridge.native_engine,
+                        bridge.native_available,
+                        bridge.dsps_available,
+                        bridge.diffstar_available,
+                        bridge.jax_available
+                    );
+                }
+                return Ok(());
+            }
+
+            let mut req = curated_dsps_presets()
+                .into_iter()
+                .find(|p| p.id == preset)
+                .map(|p| p.request)
+                .unwrap_or_else(|| DspsToolkitRequest {
+                    preset_id: preset.clone(),
+                    ..DspsToolkitRequest::default()
+                });
+
+            if let Some(v) = redshift {
+                req.redshift = v;
+            }
+            if let Some(v) = lgm_halo {
+                req.lgm_halo = v;
+            }
+            if let Some(v) = lgm_crit {
+                req.lgm_crit = v;
+            }
+            if let Some(v) = lg_eps_ms {
+                req.lg_eps_ms = v;
+            }
+            if let Some(v) = t_quench {
+                req.t_quench_gyr = v;
+            }
+            if let Some(v) = dt_quench {
+                req.dt_quench_gyr = v;
+            }
+            if let Some(v) = lg_q_drop {
+                req.lg_q_drop = v;
+            }
+            if let Some(v) = lg_z_solar {
+                req.lg_z_solar = v;
+            }
+            if let Some(v) = a_v {
+                req.a_v = v;
+            }
+            if let Some(ref s) = dust_law {
+                req.dust_law = match s.as_str() {
+                    "calzetti" => DustLawKind::Calzetti,
+                    "charlot_fall" => DustLawKind::CharlotFall,
+                    other => {
+                        return Err(format!(
+                            "Unsupported --dust-law '{other}' (use calzetti, charlot_fall)"
+                        )
+                        .into())
+                    }
+                };
+            }
+            if let Some(ref s) = filter_suite {
+                req.filter_suite = match s.as_str() {
+                    "all" => FilterSuiteKind::All,
+                    "jwst" => FilterSuiteKind::Jwst,
+                    "hst" => FilterSuiteKind::Hst,
+                    "sdss" => FilterSuiteKind::Sdss,
+                    "lsst" => FilterSuiteKind::Lsst,
+                    other => {
+                        return Err(format!(
+                            "Unsupported --filter-suite '{other}' (use all, jwst, hst, sdss, lsst)"
+                        )
+                        .into())
+                    }
+                };
+            }
+
+            let res =
+                run_dsps_toolkit(&req).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "DSPS/Diffstar preset={} z={:.2} log10(M*)={:.2} SFR={:.2} M_sun/yr Dn4000={:.2} U-V={:.2} V-J={:.2} quenched={}",
+                    res.preset_id,
+                    res.redshift,
+                    res.summary.log10_mstar_surviving,
+                    res.summary.sfr_now_msun_yr,
+                    res.summary.dn4000,
+                    res.summary.u_minus_v_rest,
+                    res.summary.v_minus_j_rest,
+                    res.summary.is_quenched,
+                );
+                println!(
+                    "{:<12} {:>8} {:>9} {:>9} {:>10} {:>10} {:>10}",
+                    "Filter", "lam_eff", "M_AB", "m_AB", "dm/dlgMc", "dm/dtq", "dm/dAv"
+                );
+                for ph in &res.photometry {
+                    println!(
+                        "{:<12} {:>8.0} {:>9.2} {:>9.2} {:>10.3} {:>10.3} {:>10.3}",
+                        ph.filter_id,
+                        ph.wave_eff_a,
+                        ph.rest_ab_mag,
+                        ph.obs_ab_mag,
+                        ph.dm_obs_dlgm_crit,
+                        ph.dm_obs_dt_quench,
+                        ph.dm_obs_da_v
+                    );
+                }
+            }
+        }
         Commands::Powderday {
             preset,
             suite,
@@ -3695,6 +3876,49 @@ mod tests {
                 assert!(json);
             }
             _ => panic!("Expected Halox subcommand"),
+        }
+    }
+
+    #[test]
+    fn test_dsps_cli_subcommand_parses() {
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "dsps",
+            "--preset",
+            "quenched_elliptical_z05",
+            "--lgm-crit",
+            "11.9",
+            "--t-quench",
+            "4.2",
+            "--a-v",
+            "0.2",
+            "--dust-law",
+            "charlot_fall",
+            "--filter-suite",
+            "jwst",
+            "--json",
+        ])
+        .expect("cgs dsps should parse cleanly");
+        match cli.command {
+            Commands::Dsps {
+                preset,
+                lgm_crit,
+                t_quench,
+                a_v,
+                dust_law,
+                filter_suite,
+                json,
+                ..
+            } => {
+                assert_eq!(preset, "quenched_elliptical_z05");
+                assert_eq!(lgm_crit, Some(11.9));
+                assert_eq!(t_quench, Some(4.2));
+                assert_eq!(a_v, Some(0.2));
+                assert_eq!(dust_law.as_deref(), Some("charlot_fall"));
+                assert_eq!(filter_suite.as_deref(), Some("jwst"));
+                assert!(json);
+            }
+            _ => panic!("Expected Dsps subcommand"),
         }
     }
 
