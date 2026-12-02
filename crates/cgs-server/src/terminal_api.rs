@@ -844,6 +844,196 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
     (buf, truncated)
 }
 
+/// Length (in bytes) of the longest suffix of `haystack` that is a prefix of `needle`.
+fn longest_prefix_overlap(haystack: &str, needle: &str) -> usize {
+    let max_len = haystack.len().min(needle.len());
+    for len in (1..=max_len).rev() {
+        let start = haystack.len() - len;
+        if haystack.is_char_boundary(start)
+            && needle.is_char_boundary(len)
+            && haystack[start..] == needle[..len]
+        {
+            return len;
+        }
+    }
+    0
+}
+
+/// Incrementally decode bytes into UTF-8, holding incomplete trailing multi-byte sequences in `tail`.
+fn decode_utf8_incremental(tail: &mut Vec<u8>, incoming: &[u8]) -> String {
+    tail.extend_from_slice(incoming);
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(tail) {
+            Ok(valid) => {
+                out.push_str(valid);
+                tail.clear();
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&tail[..valid_up_to]) {
+                        out.push_str(valid);
+                    }
+                    tail.drain(..valid_up_to);
+                }
+                if let Some(err_len) = err.error_len() {
+                    out.push('\u{FFFD}');
+                    tail.drain(..err_len);
+                } else {
+                    // Incomplete multi-byte sequence at the end; wait for more bytes.
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Read up to `limit` bytes from an async reader while incrementally publishing
+/// decoded chunks to `session`'s bounded ring buffer. When `sentinel` is `Some((prefix, suffix))`,
+/// holds back any trailing suffix that could be part of the CWD sentinel so the marker never
+/// leaks into the ring buffer.
+async fn read_bounded_streaming<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+    session: Arc<TerminalSession>,
+    command_id: u64,
+    stream: &'static str,
+    sentinel: Option<(String, String)>,
+) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    let mut utf8_tail: Vec<u8> = Vec::new();
+    let mut pending = String::new();
+    let mut sentinel_seen = false;
+    let hold_with_nl = sentinel
+        .as_ref()
+        .map(|(prefix, _)| format!("\n{prefix}"));
+
+    let push_to_ring = |text: String| {
+        if !text.is_empty() {
+            if let Ok(mut inner) = session.inner.lock() {
+                inner.ring.push(command_id, stream, text);
+                inner.updated_at_ms = now_epoch_ms();
+            }
+        }
+    };
+
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = limit.saturating_sub(buf.len());
+                let take = n.min(remaining);
+                if take > 0 {
+                    buf.extend_from_slice(&chunk[..take]);
+                    let decoded = decode_utf8_incremental(&mut utf8_tail, &chunk[..take]);
+                    if !decoded.is_empty() {
+                        if let Some((ref marker_prefix, _)) = sentinel {
+                            if !sentinel_seen {
+                                pending.push_str(&decoded);
+                                if let Some(pos) = pending.find(marker_prefix.as_str()) {
+                                    let emit_end = if pos > 0
+                                        && pending.as_bytes()[pos - 1] == b'\n'
+                                    {
+                                        pos - 1
+                                    } else {
+                                        pos
+                                    };
+                                    if emit_end > 0 {
+                                        push_to_ring(pending[..emit_end].to_string());
+                                        pending.drain(..emit_end);
+                                    }
+                                    sentinel_seen = true;
+                                } else {
+                                    let hold = hold_with_nl
+                                        .as_deref()
+                                        .map(|h| longest_prefix_overlap(&pending, h))
+                                        .unwrap_or(0)
+                                        .max(longest_prefix_overlap(&pending, marker_prefix));
+                                    let safe_end = pending.len().saturating_sub(hold);
+                                    if safe_end > 0 {
+                                        push_to_ring(pending[..safe_end].to_string());
+                                        pending.drain(..safe_end);
+                                    }
+                                }
+                            } else {
+                                pending.push_str(&decoded);
+                            }
+                        } else {
+                            push_to_ring(decoded);
+                        }
+                    }
+                    if n > remaining {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    if !utf8_tail.is_empty() {
+        let flushed = String::from_utf8_lossy(&utf8_tail).into_owned();
+        if sentinel.is_some() {
+            pending.push_str(&flushed);
+        } else {
+            push_to_ring(flushed);
+        }
+    }
+
+    if let Some((ref marker_prefix, ref marker_suffix)) = sentinel {
+        if !pending.is_empty() {
+            let (tail_clean, _) =
+                extract_cwd_sentinel(&pending, marker_prefix, marker_suffix);
+            if !tail_clean.is_empty() {
+                push_to_ring(tail_clean);
+            }
+        }
+    }
+
+    (buf, truncated)
+}
+
+/// RAII guard that resets session running state if `session_exec_handler` is dropped
+/// mid-execution (e.g., on HTTP client disconnect).
+struct SessionExecDropGuard {
+    session: Arc<TerminalSession>,
+    active: bool,
+}
+
+impl SessionExecDropGuard {
+    fn new(session: Arc<TerminalSession>) -> Self {
+        Self {
+            session,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for SessionExecDropGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.session.active_pgid.store(0, Ordering::Release);
+            if let Ok(mut inner) = self.session.inner.lock() {
+                inner.running = false;
+                inner.active_command = None;
+                inner.active_cancel = None;
+                inner.updated_at_ms = now_epoch_ms();
+            }
+        }
+    }
+}
+
 /// Send `SIGKILL` to the dedicated Unix process group (`-pgid`).
 #[cfg(unix)]
 fn kill_process_group(pid: u32) {
@@ -1651,6 +1841,8 @@ pub async fn session_exec_handler(
         (base_cwd, env_cfg, cmd_id, token)
     };
 
+    let mut session_drop_guard = SessionExecDropGuard::new(Arc::clone(&session));
+
     let timeout_secs = req
         .timeout_secs
         .unwrap_or(DEFAULT_TIMEOUT_SECS)
@@ -1696,6 +1888,7 @@ pub async fn session_exec_handler(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
+            session_drop_guard.disarm();
             if let Ok(mut guard) = session.inner.lock() {
                 guard.running = false;
                 guard.active_command = None;
@@ -1720,15 +1913,39 @@ pub async fn session_exec_handler(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
+    let stdout_session = Arc::clone(&session);
+    let stdout_marker_prefix = marker_prefix.clone();
+    let stdout_marker_suffix = marker_suffix.to_string();
     let stdout_task = tokio::spawn(async move {
         match stdout_pipe {
-            Some(pipe) => read_bounded(pipe, MAX_OUTPUT_BYTES).await,
+            Some(pipe) => {
+                read_bounded_streaming(
+                    pipe,
+                    MAX_OUTPUT_BYTES,
+                    stdout_session,
+                    command_id,
+                    "stdout",
+                    Some((stdout_marker_prefix, stdout_marker_suffix)),
+                )
+                .await
+            }
             None => (Vec::new(), false),
         }
     });
+    let stderr_session = Arc::clone(&session);
     let stderr_task = tokio::spawn(async move {
         match stderr_pipe {
-            Some(pipe) => read_bounded(pipe, MAX_OUTPUT_BYTES).await,
+            Some(pipe) => {
+                read_bounded_streaming(
+                    pipe,
+                    MAX_OUTPUT_BYTES,
+                    stderr_session,
+                    command_id,
+                    "stderr",
+                    None,
+                )
+                .await
+            }
             None => (Vec::new(), false),
         }
     });
@@ -1829,16 +2046,11 @@ pub async fn session_exec_handler(
                         stderr_str.push('\n');
                     }
                     stderr_str.push_str(&note);
+                    inner.ring.push(command_id, "stderr", note);
                 }
             }
         }
 
-        if !stdout_clean.is_empty() {
-            inner.ring.push(command_id, "stdout", stdout_clean.clone());
-        }
-        if !stderr_str.is_empty() {
-            inner.ring.push(command_id, "stderr", stderr_str.clone());
-        }
         if cancelled {
             inner
                 .ring
@@ -1850,6 +2062,8 @@ pub async fn session_exec_handler(
                 format!("Command timed out after {timeout_secs}s."),
             );
         }
+
+        session_drop_guard.disarm();
 
         (
             inner.cwd.to_string_lossy().to_string(),
@@ -2754,6 +2968,129 @@ mod tests {
         assert!(
             !is_pid_alive(bg_pid),
             "background child pid {bg_pid} survived session cancellation"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_streams_output_incrementally_while_running() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-stream");
+        let _ = std::fs::create_dir_all(&root);
+        let mut state = test_state().with_terminal_enabled(true);
+        state.terminal = state
+            .terminal
+            .with_cwd_override(root.clone())
+            .with_allowed_roots_override(vec![root.clone()]);
+        let app = build_router(state);
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"label":"StreamTest"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let session_id = read_json(create_resp).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let exec_app = app.clone();
+        let exec_sid = session_id.clone();
+        let exec_handle = tokio::spawn(async move {
+            exec_app
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/terminal/sessions/{exec_sid}/exec"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "command": "printf 'progress-step-1\\n'; sleep 0.6; printf 'progress-step-2\\n'",
+                                "timeout_secs": 15
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_incremental_while_running = false;
+        while Instant::now() < deadline {
+            let out_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("/api/terminal/sessions/{session_id}/output"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(out_resp.status(), StatusCode::OK);
+            let out_body = read_json(out_resp).await;
+            let running = out_body["running"].as_bool().unwrap_or(false);
+            let stdout_text: String = out_body["chunks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c["stream"] == "stdout")
+                .filter_map(|c| c["text"].as_str())
+                .collect();
+            if running && stdout_text.contains("progress-step-1") {
+                saw_incremental_while_running = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            saw_incremental_while_running,
+            "expected incremental stdout chunk in ring buffer while running == true"
+        );
+
+        let exec_resp = exec_handle.await.unwrap();
+        assert_eq!(exec_resp.status(), StatusCode::OK);
+        let exec_body = read_json(exec_resp).await;
+        assert_eq!(exec_body["exit_code"], 0);
+        assert!(exec_body["stdout"].as_str().unwrap().contains("progress-step-1"));
+        assert!(exec_body["stdout"].as_str().unwrap().contains("progress-step-2"));
+
+        // Verify final ring output has both steps and no leaked CWD sentinel
+        let final_out = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/terminal/sessions/{session_id}/output"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let final_body = read_json(final_out).await;
+        assert_eq!(final_body["running"], false);
+        let all_stdout: String = final_body["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["stream"] == "stdout")
+            .filter_map(|c| c["text"].as_str())
+            .collect();
+        assert!(all_stdout.contains("progress-step-1"));
+        assert!(all_stdout.contains("progress-step-2"));
+        assert!(
+            !all_stdout.contains("__CGS_CWD_"),
+            "CWD sentinel leaked into streamed ring output: {all_stdout}"
         );
     }
 }

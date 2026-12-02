@@ -108,5 +108,7 @@ describe('TerminalWorkbenchPanel (Phase C1 Interactive Science Terminal Workbenc
     assert.ok(agentCode.includes('TerminalWorkbenchDrawer'));
     assert.ok(agentCode.includes("case 'terminal':"));
     assert.ok(agentCode.includes('toggleFloatingTerminal'));
+    assert.ok(code.includes('syncPolling'), 'must poll running sessions discovered via refresh()');
+    assert.ok(code.includes('pausePolling'), 'must pause polling when drawer closes or panel destroys');
   });
 });

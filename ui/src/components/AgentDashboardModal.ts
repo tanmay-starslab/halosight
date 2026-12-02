@@ -1286,6 +1286,9 @@ export class AgentDashboardModal {
     if (this.activeTab !== 'orchestrator') {
       this.orcaPanel?.unmount();
     }
+    if (this.activeTab !== 'terminal') {
+      this.terminalPanel?.pausePolling();
+    }
     this.bodyEl.innerHTML = '';
     this.bodyEl.setAttribute('data-active-tab', this.activeTab);
     this.bodyEl.setAttribute('aria-labelledby', agentDashboardTabId(this.activeTab));

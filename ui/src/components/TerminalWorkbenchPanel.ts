@@ -373,6 +373,8 @@ export class TerminalWorkbenchPanel {
   private tabOrder: string[] = [];
   private activeTabId: string | null = null;
   private activeAbortCtrls = new Map<string, AbortController>();
+  private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollInFlight = false;
   private destroyed = false;
 
   constructor(opts: TerminalWorkbenchPanelOptions = {}) {
@@ -635,6 +637,65 @@ export class TerminalWorkbenchPanel {
     }
     this.renderSnippets();
     this.renderAll();
+    this.syncPolling();
+  }
+
+  pausePolling(): void {
+    if (this.pollTimer !== null) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  private hasAnyRunningTab(): boolean {
+    for (const tab of this.tabs.values()) {
+      if (tab.running) return true;
+    }
+    return false;
+  }
+
+  private syncPolling(): void {
+    if (this.destroyed || !this.enabled || !this.hasAnyRunningTab()) {
+      this.pausePolling();
+      return;
+    }
+    if (this.pollTimer === null) {
+      this.pollTimer = setTimeout(() => {
+        this.pollTimer = null;
+        void this.pollRunningState();
+      }, 300);
+    }
+  }
+
+  private async pollRunningState(): Promise<void> {
+    if (this.destroyed || !this.enabled || this.pollInFlight) return;
+    this.pollInFlight = true;
+    try {
+      const runningIds: string[] = [];
+      for (const id of this.tabOrder) {
+        if (this.tabs.get(id)?.running) {
+          runningIds.push(id);
+        }
+      }
+      if (runningIds.length === 0) return;
+
+      const activeIsRunning =
+        this.activeTabId !== null && runningIds.includes(this.activeTabId);
+      if (activeIsRunning && this.activeTabId) {
+        await this.fetchSessionOutput(this.activeTabId);
+      }
+      for (const id of runningIds) {
+        if (id !== this.activeTabId) {
+          await this.fetchSessionOutput(id);
+        }
+      }
+      if (!this.destroyed) {
+        this.renderAll();
+      }
+    } finally {
+      this.pollInFlight = false;
+      this.syncPolling();
+    }
   }
 
   async createSession(label?: string): Promise<TerminalSessionSummary | null> {
@@ -700,6 +761,7 @@ export class TerminalWorkbenchPanel {
       await this.fetchSessionOutput(this.activeTabId);
     }
     this.renderAll();
+    this.syncPolling();
   }
 
   async selectTab(sessionId: string): Promise<void> {
@@ -711,6 +773,7 @@ export class TerminalWorkbenchPanel {
     }
     await this.fetchSessionOutput(sessionId);
     this.renderAll();
+    this.syncPolling();
     this.focusInput();
   }
 
@@ -734,7 +797,9 @@ export class TerminalWorkbenchPanel {
       tab.session.running = payload.running;
       tab.session.next_seq = payload.next_seq;
       tab.running = payload.running;
-      tab.chunks = payload.chunks ?? [];
+      if ((payload.chunks && payload.chunks.length > 0) || !payload.running) {
+        tab.chunks = payload.chunks ?? [];
+      }
     } catch {
       // Ignore transient poll errors
     }
@@ -774,6 +839,7 @@ export class TerminalWorkbenchPanel {
       timestamp_ms: Date.now(),
     });
     this.renderAll();
+    this.syncPolling();
 
     const ctrl = new AbortController();
     this.activeAbortCtrls.set(sessionId, ctrl);
@@ -828,6 +894,7 @@ export class TerminalWorkbenchPanel {
       if (!this.destroyed) {
         tab.running = false;
         this.renderAll();
+        this.syncPolling();
         this.focusInput();
       }
     }
@@ -860,6 +927,7 @@ export class TerminalWorkbenchPanel {
       await this.fetchSessionOutput(sessionId);
     }
     this.renderAll();
+    this.syncPolling();
   }
 
   async clearActiveTab(): Promise<void> {
@@ -1116,6 +1184,7 @@ export class TerminalWorkbenchPanel {
 
   destroy(): void {
     this.destroyed = true;
+    this.pausePolling();
     for (const ctrl of this.activeAbortCtrls.values()) {
       ctrl.abort();
     }
@@ -1186,6 +1255,7 @@ export class TerminalWorkbenchDrawer {
   close(): void {
     if (!this.openState) return;
     this.openState = false;
+    this.panel.pausePolling();
     this.el.classList.remove('is-open');
     this.el.hidden = true;
     this.onClose?.();
