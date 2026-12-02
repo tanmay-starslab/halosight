@@ -1723,7 +1723,7 @@ export class IfuViewerModal {
     const ctx = this.specCanvas.getContext('2d');
     if (!ctx) return;
     ctx.save();
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const isLight = store.get().theme === 'light';
     const bg = isLight ? '#ffffff' : '#0b0f17';

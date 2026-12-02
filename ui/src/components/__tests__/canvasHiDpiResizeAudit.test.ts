@@ -242,4 +242,39 @@ describe('Canvas HiDPI, DPR Scaling & Resize Lifecycle Audit Regressions', () =>
     assert.match(obsSrc, /this\.resizeObserver\.observe\(this\.pvCanvas\)/);
     assert.match(obsSrc, /this\.resizeObserver\?\.disconnect\(\)/);
   });
+
+  it('bans compounding ctx.scale(dpr, dpr) across ArchiveCollector, IfuViewer, RadioObservatory, TimeSeriesStudio, RoiBundlePanel, and RascasToolkit', () => {
+    const files = [
+      'ArchiveCollectorModal.ts',
+      'IfuViewerModal.ts',
+      'RadioObservatoryModal.ts',
+      'TimeSeriesStudioModal.ts',
+      'RoiBundlePanel.ts',
+      'RascasToolkitModal.ts',
+    ];
+    for (const file of files) {
+      const src = readComponent(file);
+      assert.doesNotMatch(
+        src,
+        /ctx\.scale\(\s*dpr\s*,\s*dpr\s*\)/,
+        `${file}: must use ctx.setTransform(dpr, 0, 0, dpr, 0, 0) or prepareHiDpiCanvas() instead of ctx.scale(dpr, dpr)`,
+      );
+    }
+  });
+
+  it('wires Escape keydown dismissal and teardown cleanup in GalaxToolkitModal and RadexToolkitModal', () => {
+    for (const file of ['GalaxToolkitModal.ts', 'RadexToolkitModal.ts']) {
+      const src = readComponent(file);
+      assert.match(src, /consumeEscapeEvent\(/, `${file}: must consume Escape via modalOverlayGuard`);
+      assert.match(src, /e\.key === 'Escape'/, `${file}: must check e.key === 'Escape'`);
+      assert.match(src, /document\.addEventListener\('keydown',\s*this\.handleKeyDown\)/, `${file}: must attach keydown listener on open`);
+      assert.match(src, /document\.removeEventListener\('keydown',\s*this\.handleKeyDown\)/, `${file}: must remove keydown listener on close/destroy`);
+    }
+  });
+
+  it('removes dead inverted downloadTextFile from utils/sharedHelpers.ts', () => {
+    const sharedSrc = readFileSync(resolve(UI_SRC, 'utils', 'sharedHelpers.ts'), 'utf8');
+    assert.doesNotMatch(sharedSrc, /export\s+function\s+downloadTextFile\b/);
+    assert.match(sharedSrc, /export\s+function\s+hashSeed\b/);
+  });
 });

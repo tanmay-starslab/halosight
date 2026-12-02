@@ -102,3 +102,148 @@ export function downloadTextFile(
 ): void {
   triggerBlobDownload(new Blob([content], { type: mime }), filename, revokeDelayMs);
 }
+
+export type CsvCellValue = string | number | boolean | null | undefined;
+
+/**
+ * Build an RFC-4180 compliant CSV string from column headers and row arrays.
+ * Ends with a trailing newline for clean POSIX / spreadsheet ingestion.
+ */
+export function buildCsvContent(
+  headers: readonly string[],
+  rows: readonly (readonly CsvCellValue[])[],
+): string {
+  const lines: string[] = [headers.map((h) => escapeCsvCell(h)).join(',')];
+  for (const row of rows) {
+    lines.push(row.map((cell) => escapeCsvCell(cell)).join(','));
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * Serialize a value as formatted JSON and trigger a browser download.
+ */
+export function downloadJsonFile(
+  data: unknown,
+  filename: string,
+  indent = 2,
+  revokeDelayMs = 1000,
+): void {
+  const json = typeof data === 'string' ? data : JSON.stringify(data, null, indent);
+  downloadTextFile(json, filename, 'application/json;charset=utf-8', revokeDelayMs);
+}
+
+/**
+ * Build an RFC-4180 CSV payload from headers and rows and trigger a browser download.
+ */
+export function downloadCsvFile(
+  headers: readonly string[],
+  rows: readonly (readonly CsvCellValue[])[],
+  filename: string,
+  revokeDelayMs = 1000,
+): void {
+  downloadTextFile(buildCsvContent(headers, rows), filename, 'text/csv;charset=utf-8', revokeDelayMs);
+}
+
+/**
+ * Download a Python script (`.py`) with UTF-8 `text/x-python` MIME type.
+ */
+export function downloadPythonFile(
+  script: string,
+  filename: string,
+  revokeDelayMs = 1000,
+): void {
+  downloadTextFile(script, filename, 'text/x-python;charset=utf-8', revokeDelayMs);
+}
+
+/**
+ * Download a BibTeX citation file (`.bib`) with UTF-8 `application/x-bibtex` MIME type.
+ */
+export function downloadBibtexFile(
+  bibtex: string,
+  filename: string,
+  revokeDelayMs = 1000,
+): void {
+  downloadTextFile(bibtex, filename, 'application/x-bibtex;charset=utf-8', revokeDelayMs);
+}
+
+/**
+ * Copy text to the system clipboard with a safe DOM textarea fallback for
+ * non-secure or headless browser contexts where `navigator.clipboard` is unavailable.
+ */
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (
+    typeof navigator !== 'undefined' &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === 'function'
+  ) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', 'true');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export interface CopyFeedbackOptions {
+  /** Optional button whose textContent temporarily switches to `copiedLabel`. */
+  button?: HTMLButtonElement | null;
+  /** Temporary label shown on `button` after a successful copy (default: `'Copied'`). */
+  copiedLabel?: string;
+  /** Duration in ms before restoring `button.textContent` (default: `1500`). */
+  durationMs?: number;
+  /** Optional notification callback invoked on successful copy. */
+  onNotify?: (title: string, sub?: string) => void;
+  /** Notification title when `onNotify` is provided. */
+  notifyTitle?: string;
+  /** Notification subtitle when `onNotify` is provided. */
+  notifySub?: string;
+}
+
+/**
+ * Copy text to the clipboard and optionally show transient button feedback and/or
+ * invoke a toast notification callback.
+ */
+export async function copyTextWithFeedback(
+  text: string,
+  opts: CopyFeedbackOptions = {},
+): Promise<boolean> {
+  const ok = await copyTextToClipboard(text);
+  if (!ok) return false;
+  if (opts.button) {
+    const btn = opts.button;
+    const prev = btn.dataset.origLabel ?? btn.textContent ?? '';
+    btn.dataset.origLabel = prev;
+    btn.textContent = opts.copiedLabel ?? 'Copied';
+    const schedule = typeof window !== 'undefined' ? window.setTimeout : setTimeout;
+    schedule(() => {
+      if (btn.textContent === (opts.copiedLabel ?? 'Copied')) {
+        btn.textContent = prev;
+      }
+      delete btn.dataset.origLabel;
+    }, opts.durationMs ?? 1500);
+  }
+  if (opts.onNotify && opts.notifyTitle) {
+    opts.onNotify(opts.notifyTitle, opts.notifySub);
+  }
+  return true;
+}

@@ -1,8 +1,9 @@
 import { API_BASE } from '../api/client';
-import { copyTextToClipboard } from '../lib/kinematics';
+import { copyTextToClipboard, downloadTextFile } from '../lib/exportUtils';
 import { settingsStore, type IonizationTableId } from '../state/settingsStore';
 import { store } from '../state/store';
 import { buildToolkitUrl } from '../state/workspaceRouter';
+import { prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -519,31 +520,11 @@ function getPlotTheme(): PlotTheme {
 function prepCanvas(
   canvas: HTMLCanvasElement,
 ): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
-  const rect = canvas.getBoundingClientRect();
-  if (rect.width < 12 || rect.height < 12) return null;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const pw = Math.round(rect.width * dpr);
-  const ph = Math.round(rect.height * dpr);
-  if (canvas.width !== pw || canvas.height !== ph) {
-    canvas.width = pw;
-    canvas.height = ph;
-  }
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { ctx, w: rect.width, h: rect.height };
+  return prepareHiDpiCanvas(canvas, { minSize: 12 });
 }
 
 function downloadText(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadTextFile(content, filename, mime);
 }
 
 export class CloudyToolkitModal {
