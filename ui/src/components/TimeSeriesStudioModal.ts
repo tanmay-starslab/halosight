@@ -11,6 +11,7 @@ import { buildZipArchive, downloadBlob, encodeAnimatedGif89a, type GifFrameInput
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { sampleRgb, type RgbStop } from '../utils/colorScale';
 export type TimeSeriesPresetId = 'evolving_cgm_outflow' | 'cluster_merger_shock' | 'local';
 export type TimeSeriesFieldId = 'nh' | 'temp' | 'z' | 'ovi' | 'bmag';
 export type TimeSeriesViewId = 'face' | 'edge';
@@ -120,8 +121,6 @@ const UI_SANS =
   "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
-type RgbStop = readonly [number, number, number];
-
 const CMAP_MAGMA: readonly RgbStop[] = [
   [8, 6, 20],
   [54, 20, 108],
@@ -200,20 +199,6 @@ function getFieldCmap(field: TimeSeriesFieldId, cvdSafe: boolean): readonly RgbS
 
 const TS_CMAP_LUT_CACHE = new WeakMap<readonly RgbStop[], Map<number, Uint8ClampedArray>>();
 const TS_PERCEPTUAL_GAMMA = 0.88;
-
-function sampleRgb(stops: readonly RgbStop[], tRaw: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
-  const scaled = t * (stops.length - 1);
-  const idx = Math.min(stops.length - 2, Math.floor(scaled));
-  const frac = scaled - idx;
-  const a = stops[idx];
-  const b = stops[idx + 1];
-  return [
-    Math.round(a[0] + (b[0] - a[0]) * frac),
-    Math.round(a[1] + (b[1] - a[1]) * frac),
-    Math.round(a[2] + (b[2] - a[2]) * frac),
-  ];
-}
 
 function fmtCompact(val: number, digits = 2): string {
   if (!Number.isFinite(val)) return 'N/A';

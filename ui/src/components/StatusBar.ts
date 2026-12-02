@@ -16,6 +16,8 @@ import { tactileSound } from '../utils/tactileSound';
 import { iconSvg } from './IconSprite';
 import { GITHUB_REPO_URL } from './TopHeader';
 
+import { escapeHtml } from '../utils/mathFormat';
+
 export type ProjectionAxisId = 'XY' | 'XZ' | 'YZ';
 export type SpectraFrameMode = 'rest' | 'obs';
 
@@ -72,14 +74,6 @@ const SVG_REC =
   '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.6"/><circle cx="8" cy="8" r="2.4" fill="currentColor" stroke="none"/></svg>';
 const SVG_ENGINE =
   '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 13.4 5.2v5.6L8 13.8 2.6 10.8V5.2Z"/><path d="M8 8v5.8M2.6 5.2 8 8l5.4-2.8"/></svg>';
-
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
 
 function resolveEffectiveWorkspace(
   ws: WorkspaceId,

@@ -6,6 +6,7 @@ import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathForm
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { sampleRgb, type RgbStop } from '../utils/colorScale';
 export type MhdSourceId = 'demo_turbulent_dynamo' | 'demo_icm_cluster' | 'demo_burn_slab' | 'active';
 export type MhdSliceAxis = 'z' | 'y' | 'x';
 export type MhdOverlayId = 'b_mag' | 'plasma_beta' | 'alfven_mach' | 'current_density';
@@ -159,8 +160,6 @@ const UI_SANS =
   "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
-type RgbStop = readonly [number, number, number];
-
 const CMAP_INFERNO: readonly RgbStop[] = [
   [12, 8, 34],
   [54, 16, 102],
@@ -199,20 +198,6 @@ const CMAP_MAGMA: readonly RgbStop[] = [
   [252, 180, 122],
   [254, 244, 194],
 ];
-
-function sampleRgb(stops: readonly RgbStop[], tRaw: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
-  const scaled = t * (stops.length - 1);
-  const idx = Math.min(stops.length - 2, Math.floor(scaled));
-  const frac = scaled - idx;
-  const a = stops[idx];
-  const b = stops[idx + 1];
-  return [
-    Math.round(a[0] + (b[0] - a[0]) * frac),
-    Math.round(a[1] + (b[1] - a[1]) * frac),
-    Math.round(a[2] + (b[2] - a[2]) * frac),
-  ];
-}
 
 function getThemeColors() {
   const isLight = document.documentElement.getAttribute('data-theme') === 'light';

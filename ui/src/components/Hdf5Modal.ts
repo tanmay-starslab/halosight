@@ -20,6 +20,7 @@ import { TngApiTab, type TngOpenCutoutPayload } from './TngApiTab';
 import type { TngLoadedSalsaEvent } from '../lib/tngSpectraClient';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { escapeHtml } from '../utils/mathFormat';
 interface FsEntry {
   name: string;
   path: string;
@@ -100,15 +101,6 @@ function formatCompactCount(count: number): string {
   if (count >= 1e6) return `${(count / 1e6).toFixed(2)}M`;
   if (count >= 1e4) return `${(count / 1e3).toFixed(1)}k`;
   return Math.round(count).toLocaleString('en-US');
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
 }
 
 function basenameOf(rawPath: string): string {

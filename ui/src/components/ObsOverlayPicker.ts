@@ -10,7 +10,7 @@ import {
   type ObsSurvey,
 } from '../api/client';
 import { uisfx } from '../utils/uisfx';
-import { formatMathHtml } from '../utils/mathFormat';
+import { formatMathHtml, escapeHtml } from '../utils/mathFormat';
 
 const OBS_STYLES_ID = 'cgs-obs-overlay-w36a-styles';
 const UI_SANS =
@@ -401,14 +401,6 @@ function ensureObsOverlayStyles(): void {
     }
 `;
   document.head.appendChild(style);
-}
-
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
 }
 
 export async function copyBibtexSafe(bibtex: string): Promise<boolean> {

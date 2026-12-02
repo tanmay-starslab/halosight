@@ -2495,8 +2495,8 @@ mod tests {
         let a2 = store.get(&id_ok).expect("present");
         assert_eq!(a1.bytes.as_ptr(), a2.bytes.as_ptr());
 
-        // 3. TTL expiry drops stale entry
-        std::thread::sleep(Duration::from_millis(55));
+        // 3. TTL expiry drops stale entry deterministically without wall-clock sleep
+        store.items.front_mut().expect("entry present").created_at -= Duration::from_secs(1);
         assert!(store.get(&id_ok).is_none());
 
         // 4. Total byte budget evicts oldest entries so total_bytes <= MAX_STAGED_TOTAL_BYTES

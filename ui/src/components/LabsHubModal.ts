@@ -1,3 +1,4 @@
+import { getLabGlassIcon } from '../icons/labGlassIcons';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   SCIENCE_EXPLAINER_CARDS,
@@ -783,12 +784,13 @@ export class LabsHubModal {
     this.gridEl.innerHTML = visible
       .map((entry) => {
         const isGlassToolkit = hasToolkitGlassIcon(entry.id);
+        const labGlassIcon = isGlassToolkit ? null : getLabGlassIcon(entry.id, 28, 'hub');
         const iconMarkup = isGlassToolkit
           ? getToolkitGlassIcon(entry.id, 26)
-          : iconSvg(entry.icon, 16);
+          : (labGlassIcon ?? iconSvg(entry.icon, 16));
         const iconClass = isGlassToolkit
           ? 'labs-hub-card-icon is-glass-toolkit'
-          : 'labs-hub-card-icon';
+          : `labs-hub-card-icon${labGlassIcon ? ' is-glass' : ''}`;
         const favKey = favoriteKeyForLab(entry.id);
         const starred = favorites.has(favKey);
         const catLabel = LABS_HUB_SHORT_CATEGORY_LABELS[entry.category] ?? entry.category;

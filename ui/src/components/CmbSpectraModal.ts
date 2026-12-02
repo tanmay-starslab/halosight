@@ -5,6 +5,8 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
+import { downloadTextFile } from '../lib/exportUtils';
 export type CmbTabId = 'tt' | 'pol' | 'bb_lens' | 'scorecard';
 export type CmbPresetId =
   | 'planck18_lcdm'
@@ -252,37 +254,6 @@ function getPlotTheme(): PlotTheme {
     shadeReio: 'rgba(56, 189, 248, 0.12)',
     shadeBand: 'rgba(234, 179, 8, 0.12)',
   };
-}
-
-function setupHiDpiCanvas(canvas: HTMLCanvasElement): {
-  ctx: CanvasRenderingContext2D;
-  w: number;
-  h: number;
-} | null {
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(240, Math.floor(rect.width || canvas.clientWidth || 520));
-  const h = Math.max(200, Math.floor(rect.height || canvas.clientHeight || 360));
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-  }
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { ctx, w, h };
-}
-
-function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 const PRESET_DEFAULTS: Record<CmbPresetId, CmbCosmoParams> = {
@@ -1048,7 +1019,7 @@ export class CmbSpectraModal {
         format === 'csv'
           ? 'text/csv;charset=utf-8'
           : 'text/plain;charset=utf-8';
-      downloadTextFile(payload.filename, payload.content, mime);
+      downloadTextFile(payload.content, payload.filename, mime);
       uisfx.play('click');
       this.opts.onNotify?.(`Exported ${payload.filename}`, 'CMB Power Spectra Lab');
     } catch (err) {

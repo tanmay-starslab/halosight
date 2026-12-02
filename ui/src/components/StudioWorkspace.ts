@@ -1,3 +1,4 @@
+import { getLabGlassIcon } from '../icons/labGlassIcons';
 import { syncSwipePillIndicator } from '../lib/swipePill';
 import {
   favoriteKeyForLab,
@@ -222,6 +223,14 @@ function ensureStudioWorkspaceStyles(): void {
       display: block;
       width: 26px;
       height: 26px;
+    }
+    .cgs-studio-card-head .hs-lab-glass-icon {
+      flex-shrink: 0;
+      display: block;
+      filter: drop-shadow(0 2px 5px rgba(2, 6, 23, 0.34));
+    }
+    [data-theme='light'] .cgs-studio-card-head .hs-lab-glass-icon {
+      filter: drop-shadow(0 1px 4px rgba(15, 23, 42, 0.22));
     }
     .cgs-studio-card-desc {
       font-size: 11.5px;
@@ -462,9 +471,11 @@ export class StudioWorkspace {
         const favKey = favoriteKeyForLab(entry.id);
         const starred = favorites.has(favKey);
         const catLabel = CATEGORY_SHORT_LABELS[entry.category] ?? entry.category;
-        const iconMarkup = hasToolkitGlassIcon(entry.id)
+        const isGlassToolkit = hasToolkitGlassIcon(entry.id);
+        const labGlassIcon = isGlassToolkit ? null : getLabGlassIcon(entry.id, 24, 'studio');
+        const iconMarkup = isGlassToolkit
           ? `<span class="cgs-studio-card-glass-icon" aria-hidden="true">${getToolkitGlassIcon(entry.id, 26)}</span>`
-          : `<span class="cgs-studio-card-icon" aria-hidden="true">${iconSvg(entry.icon, 14)}</span>`;
+          : `<span class="cgs-studio-card-icon${labGlassIcon ? ' is-glass' : ''}" aria-hidden="true">${labGlassIcon ?? iconSvg(entry.icon, 14)}</span>`;
         return `
           <div class="cgs-studio-card-shell${starred ? ' is-starred' : ''}" data-lab-id="${escapeHtml(entry.id)}">
             <button type="button" class="cgs-studio-card" data-lab-action="${entry.actionKey}" data-lab-id="${escapeHtml(entry.id)}">
