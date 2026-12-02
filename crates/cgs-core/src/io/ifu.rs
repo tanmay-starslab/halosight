@@ -149,6 +149,7 @@ impl IfuCube {
 
     /// Wrap an already-parsed [`FitsCube3D`] into an [`IfuCube`].
     pub fn from_fits_cube(cube: FitsCube3D, name: String, source: String) -> Self {
+        let cube = normalize_cube_spectral_axis_last(cube);
         let spectral_axis = derive_spectral_axis(&cube);
         let rms_noise = estimate_cube_rms(&cube);
         let nspec = cube.nz.max(1);
@@ -894,20 +895,138 @@ impl IfuCube {
     }
 }
 
-/// Derive velocity (`km/s`) and optional optical wavelength (`Angstrom`) coordinates from FITS WCS axis 3.
+/// Return true if a FITS `CTYPE` string identifies a spectral axis.
+fn is_spectral_ctype(ctype: &str) -> bool {
+    let u = ctype.trim().to_ascii_uppercase();
+    u.starts_with("FREQ")
+        || u.starts_with("WAVE")
+        || u.starts_with("AWAV")
+        || u.starts_with("VOPT")
+        || u.starts_with("VRAD")
+        || u.starts_with("VELO")
+        || u.starts_with("FELO")
+        || u.starts_with("ENER")
+        || u.starts_with("WAVN")
+}
+
+/// Detect which axis (`0`, `1`, or `2`) is the spectral axis of a 3D FITS cube.
+/// Prefers axis 2 if it is spectral or if no axis has a recognized spectral `CTYPE`.
+fn detect_spectral_axis_index(ctype: &[String; 3]) -> usize {
+    if is_spectral_ctype(&ctype[2]) {
+        return 2;
+    }
+    if is_spectral_ctype(&ctype[0]) {
+        return 0;
+    }
+    if is_spectral_ctype(&ctype[1]) {
+        return 1;
+    }
+    2
+}
+
+/// Reorder a 3D FITS cube so the spectral axis is always axis 2 (`nz`),
+/// preserving the two spatial axes in order as `(nx, ny)`.
+fn normalize_cube_spectral_axis_last(mut cube: FitsCube3D) -> FitsCube3D {
+    let spec_ax = detect_spectral_axis_index(&cube.ctype);
+    if spec_ax == 2 {
+        return cube;
+    }
+    let old_nx = cube.nx;
+    let old_ny = cube.ny;
+    let old_nz = cube.nz;
+    let expected = old_nx.saturating_mul(old_ny).saturating_mul(old_nz);
+    if cube.data.len() != expected {
+        return cube;
+    }
+
+    let (new_nx, new_ny, new_nz, perm) = if spec_ax == 0 {
+        // [SPEC, X, Y] -> [X, Y, SPEC]
+        (old_ny, old_nz, old_nx, [1usize, 2, 0])
+    } else {
+        // [X, SPEC, Y] -> [X, Y, SPEC]
+        (old_nx, old_nz, old_ny, [0usize, 2, 1])
+    };
+
+    let mut transposed = vec![0.0_f32; expected];
+    if spec_ax == 0 {
+        for z_new in 0..new_nz {
+            for y_new in 0..new_ny {
+                for x_new in 0..new_nx {
+                    let old_idx = z_new + old_nx * (x_new + old_ny * y_new);
+                    let new_idx = x_new + new_nx * (y_new + new_ny * z_new);
+                    transposed[new_idx] = cube.data[old_idx];
+                }
+            }
+        }
+    } else {
+        for z_new in 0..new_nz {
+            for y_new in 0..new_ny {
+                for x_new in 0..new_nx {
+                    let old_idx = x_new + old_nx * (z_new + old_ny * y_new);
+                    let new_idx = x_new + new_nx * (y_new + new_ny * z_new);
+                    transposed[new_idx] = cube.data[old_idx];
+                }
+            }
+        }
+    }
+
+    cube.nx = new_nx;
+    cube.ny = new_ny;
+    cube.nz = new_nz;
+    cube.data = transposed;
+    cube.ctype = [
+        cube.ctype[perm[0]].clone(),
+        cube.ctype[perm[1]].clone(),
+        cube.ctype[perm[2]].clone(),
+    ];
+    cube.cunit = [
+        cube.cunit[perm[0]].clone(),
+        cube.cunit[perm[1]].clone(),
+        cube.cunit[perm[2]].clone(),
+    ];
+    cube.crval = [
+        cube.crval[perm[0]],
+        cube.crval[perm[1]],
+        cube.crval[perm[2]],
+    ];
+    cube.cdelt = [
+        cube.cdelt[perm[0]],
+        cube.cdelt[perm[1]],
+        cube.cdelt[perm[2]],
+    ];
+    cube.crpix = [
+        cube.crpix[perm[0]],
+        cube.crpix[perm[1]],
+        cube.crpix[perm[2]],
+    ];
+    cube
+}
+
+/// Derive velocity (`km/s`) and optional optical wavelength (`Angstrom`) coordinates
+/// from the detected spectral FITS WCS axis (defaulting to axis 3).
 fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
-    let nspec = cube.nz.max(1);
-    let ctype3 = cube.ctype[2].trim().to_string();
-    let cunit3 = cube.cunit[2].trim().to_string();
+    let spec_ax = detect_spectral_axis_index(&cube.ctype);
+    let dims = [cube.nx, cube.ny, cube.nz];
+    let nspec = dims[spec_ax].max(1);
+    let ctype3 = cube.ctype[spec_ax].trim().to_string();
+    let cunit3 = cube.cunit[spec_ax].trim().to_string();
     let ctype_u = ctype3.to_ascii_uppercase();
     let cunit_l = cunit3.to_ascii_lowercase();
-    let crval3 = if cube.crval[2].is_finite() { cube.crval[2] } else { 0.0 };
-    let cdelt3 = if cube.cdelt[2].is_finite() && cube.cdelt[2] != 0.0 {
-        cube.cdelt[2]
+    let crval3 = if cube.crval[spec_ax].is_finite() {
+        cube.crval[spec_ax]
+    } else {
+        0.0
+    };
+    let cdelt3 = if cube.cdelt[spec_ax].is_finite() && cube.cdelt[spec_ax] != 0.0 {
+        cube.cdelt[spec_ax]
     } else {
         1.0
     };
-    let crpix3 = if cube.crpix[2].is_finite() { cube.crpix[2] } else { 1.0 };
+    let crpix3 = if cube.crpix[spec_ax].is_finite() {
+        cube.crpix[spec_ax]
+    } else {
+        1.0
+    };
 
     let raw_coord = |ch: usize| -> f64 { crval3 + ((ch as f64) + 1.0 - crpix3) * cdelt3 };
 
@@ -1650,5 +1769,53 @@ mod tests {
             assert!(mm.m2[xy].is_some());
         }
         assert_eq!(mm.valid_spaxels, stride_z);
+    }
+
+    #[test]
+    fn test_ifu_transposed_freq_ra_dec_cube_reorders_spectral_axis() {
+        // Build a [FREQ=4, RA=2, DEC=3] cube where axis 0 is FREQ
+        let (nf, nra, ndec) = (4usize, 2usize, 3usize);
+        let mut data = vec![0.0_f32; nf * nra * ndec];
+        for d in 0..ndec {
+            for r in 0..nra {
+                for f in 0..nf {
+                    // Encode unique value per (f, r, d)
+                    data[f + nf * (r + nra * d)] = (f * 100 + r * 10 + d) as f32;
+                }
+            }
+        }
+        let cube = FitsCube3D {
+            nx: nf,
+            ny: nra,
+            nz: ndec,
+            data,
+            vmin: 0.0,
+            vmax: 312.0,
+            finite_count: nf * nra * ndec,
+            ctype: ["FREQ".into(), "RA---TAN".into(), "DEC--TAN".into()],
+            cunit: ["Hz".into(), "deg".into(), "deg".into()],
+            crval: [1.420405752e9, 180.0, 10.0],
+            cdelt: [1.0e5, -0.001, 0.001],
+            crpix: [1.0, 1.0, 1.0],
+            unit: "Jy/beam".into(),
+            object: "TransposedCube".into(),
+            telescope: "VLA".into(),
+            rest_freq_hz: Some(1.420405752e9),
+            rest_wav_m: None,
+        };
+
+        // Direct derive_spectral_axis on un-transposed cube detects axis 0
+        let direct_spec = derive_spectral_axis(&cube);
+        assert_eq!(direct_spec.velocity_kms.len(), nf);
+        assert_eq!(direct_spec.ctype3, "FREQ");
+
+        // IfuCube::from_fits_cube transposes [FREQ, RA, DEC] -> [RA, DEC, FREQ]
+        let ifu = IfuCube::from_fits_cube(cube, "Transposed".into(), "test".into());
+        assert_eq!((ifu.cube.nx, ifu.cube.ny, ifu.cube.nz), (nra, ndec, nf));
+        assert_eq!(ifu.cube.ctype[2], "FREQ");
+        assert_eq!(ifu.spectral_axis.velocity_kms.len(), nf);
+        // Check spaxel (ra=1, dec=2) across all 4 frequency channels
+        let spec = ifu.extract_spaxel(1, 2, 0, None, None).unwrap();
+        assert_eq!(spec.flux, vec![12.0, 112.0, 212.0, 312.0]);
     }
 }
