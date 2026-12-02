@@ -46,8 +46,9 @@ pub const PC_CM: f64 = 3.085_677_581e18; // cm
 pub const KPC_CM: f64 = 3.085_677_581e21; // cm
 pub const KEV_HZ: f64 = 2.417_989_242e17; // Hz per keV
 pub const EV_ERG: f64 = 1.602_176_634e-12; // erg per eV
-/// Exact Eddington luminosity per solar mass [erg s^-1 Msun^-1].
-pub const L_EDD_PER_MSUN_CGS: f64 = 1.26e38;
+/// Exact pure-hydrogen Eddington luminosity per solar mass [erg s^-1 Msun^-1]:
+/// $4 \pi G M_\odot m_p c / \sigma_T \approx 1.257104 \times 10^{38}\,\mathrm{erg\,s^{-1}\,M_\odot^{-1}}$.
+pub const L_EDD_PER_MSUN_CGS: f64 = crate::cosmology::L_EDD_PER_MSUN_EXACT_CGS;
 
 // ---------------------------------------------------------------------------
 // Exact Relativistic Accretion & Eddington Physics
@@ -2526,11 +2527,9 @@ pub fn compute_agn_scaling_and_feedback(
         .clamp(11.1, 14.8);
         let mhalo = 10.0_f64.powf(lmhalo);
         let chi_k = weinberger17_chi_kin(mbh);
-        let r200_i = (mhalo / ((4.0 / 3.0) * PI * 200.0 * 127.5))
-            .max(1.0)
-            .cbrt();
-        // Virial gas temperature scales as M_200c^(2/3)
-        let t_vir_i = (1.0e6 * (mhalo / 1.0e12).powf(2.0 / 3.0)).clamp(3.0e5, 1.2e8);
+        let r200_i = crate::cosmology::planck18_r200c_kpc(mhalo, halo_redshift).max(1.0);
+        // Canonical Planck18 T_200c(M_200c, z) virial gas temperature
+        let t_vir_i = crate::cosmology::planck18_t200c_k(mhalo, halo_redshift).clamp(3.0e5, 1.2e8);
         let ne_i = (0.015 * (mhalo / 1.0e12).powf(0.32)).clamp(2.0e-3, 0.25);
         let (mdot_b_i, _, _) = bondi_hoyle_accretion(mbh, ne_i, t_vir_i, 40.0);
         let mdot_e_i = eddington_mdot_msun_yr(mbh, spin_a);
@@ -2750,23 +2749,30 @@ mod tests {
 
     #[test]
     fn test_exact_eddington_luminosity() {
+        let expected_per_msun = crate::cosmology::L_EDD_PER_MSUN_EXACT_CGS;
         let l1 = eddington_luminosity_erg_s(1.0);
         assert!(
-            (l1 - 1.26e38).abs() / 1.26e38 < 1.0e-12,
-            "L_Edd(1 Msun) must be 1.26e38 erg/s, got {l1}"
+            (l1 - expected_per_msun).abs() / expected_per_msun < 1.0e-12,
+            "L_Edd(1 Msun) must equal 4 pi G Msun m_p c / sigma_T ({expected_per_msun:.6e}), got {l1:.6e}"
+        );
+        assert!(
+            (l1 - 1.257_104e38).abs() / 1.257_104e38 < 1.0e-5,
+            "L_Edd(1 Msun) expected ~1.257104e38 erg/s, got {l1:.6e}"
         );
         let l8 = eddington_luminosity_erg_s(1.0e8);
+        let expected_l8 = expected_per_msun * 1.0e8;
         assert!(
-            (l8 - 1.26e46).abs() / 1.26e46 < 1.0e-12,
-            "L_Edd(1e8 Msun) must be 1.26e46 erg/s, got {l8}"
+            (l8 - expected_l8).abs() / expected_l8 < 1.0e-12,
+            "L_Edd(1e8 Msun) expected {expected_l8:.6e} erg/s, got {l8:.6e}"
         );
         let sed = compute_agn_sed(&AgnSedRequest {
             log_m_bh: 9.0,
             eddington_ratio: 0.1,
             ..Default::default()
         });
-        assert!((sed.l_edd_erg_s - 1.26e47).abs() / 1.26e47 < 1.0e-10);
-        assert!((sed.l_bol_erg_s - 1.26e46).abs() / 1.26e46 < 1.0e-10);
+        let expected_l9 = expected_per_msun * 1.0e9;
+        assert!((sed.l_edd_erg_s - expected_l9).abs() / expected_l9 < 1.0e-10);
+        assert!((sed.l_bol_erg_s - 0.1 * expected_l9).abs() / (0.1 * expected_l9) < 1.0e-10);
     }
 
     #[test]

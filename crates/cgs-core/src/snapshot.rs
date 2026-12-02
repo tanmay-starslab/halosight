@@ -44,7 +44,7 @@ pub const EEOS_SF_NH_FLOOR_CM3: f32 = 0.085;
 pub const EEOS_TCOLD_K: f32 = 1.0e3;
 /// Canonical solar metal mass fraction $Z_\odot$ used to normalize `GasSnapshot::metallicity_zsun`
 /// (Wiersma et al. 2009 / IllustrisTNG / EAGLE standard: $Z_\odot = 0.0127$).
-pub const Z_SOLAR_MASS_FRAC: f64 = 0.0127;
+pub const Z_SOLAR_MASS_FRAC: f64 = crate::cosmology::Z_SOLAR_WIERSMA09;
 
 #[derive(Debug, Error)]
 pub enum SnapshotError {

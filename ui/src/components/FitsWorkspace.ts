@@ -1,3 +1,4 @@
+import { hashSeed } from '../utils/sharedHelpers';
 import { API_BASE, formatPhysicalLength, getPhysicalRayBounds } from '../api/client';
 import { lut } from '../engine/colormaps';
 import {
@@ -23,11 +24,13 @@ import {
   type Map2DAxisId,
   type Map2DFieldId,
 } from '../lib/fitsWorkspaceSync';
+import { syncSwipePillIndicator } from '../lib/swipePill';
 import { store } from '../state/store';
 import type { CosmicObject } from '../types';
 import { isValidImageDataDimensions } from '../utils/canvasHiDpi';
 import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
 import {
   evalStretchValue,
   type Map2DDescriptor,
@@ -272,14 +275,6 @@ function ensureFitsWorkspaceStyles(): void {
   document.head.appendChild(style);
 }
 
-function hashSeed(str: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
-}
 
 function buildHaloProjectionMap(
   obj: CosmicObject,
@@ -405,7 +400,7 @@ export class FitsWorkspace {
   private metaEl!: HTMLElement;
   private syncBtnEl!: HTMLButtonElement;
   private syncLabelEl!: HTMLElement;
-  private axisSelectEl!: HTMLSelectElement;
+  private axisGroupEl!: HTMLElement;
   private fieldSelectEl!: HTMLSelectElement;
   private fileInputEl!: HTMLInputElement;
   private detachCanvas: (() => void) | null = null;
@@ -490,10 +485,19 @@ export class FitsWorkspace {
 
   private render(): void {
     const snap = this.syncCtrl.getSnapshot();
-    const axisOptionsHtml = MAP_2D_AXES.map(
-      (a) =>
-        `<option value="${a.id}"${a.id === snap.axis ? ' selected' : ''}>${escapeHtml(a.label)}</option>`,
-    ).join('');
+    const axisPillsHtml = MAP_2D_AXES.map((a) => {
+      const shortAxis = a.id.toUpperCase();
+      const checked = a.id === snap.axis;
+      return `<button
+        type="button"
+        class="cgs-fits-axis-btn"
+        role="radio"
+        aria-checked="${checked ? 'true' : 'false'}"
+        tabindex="${checked ? '0' : '-1'}"
+        data-axis="${a.id}"
+        data-tooltip="Project 2D map onto the ${escapeHtml(a.label)} plane"
+      >${shortAxis}</button>`;
+    }).join('');
     const fieldOptionsHtml = MAP_2D_FIELDS.map(
       (f) =>
         `<option value="${f.id}"${f.id === snap.field ? ' selected' : ''}>${escapeHtml(f.label)}</option>`,
@@ -511,24 +515,53 @@ export class FitsWorkspace {
             class="cgs-fits-sync-pill is-synced"
             data-action="toggle-sync-3d"
             aria-pressed="true"
-            data-tip-title="Live 3D Sync"
-            data-tip="Automatically tracks the active 3D object, field, and sightline. Click while viewing a local FITS file to return to live 3D projection."
+            data-tooltip="Live 3D Sync: automatically tracks the active 3D object, field, and sightline. Click while viewing a local FITS file to return to live 3D projection."
           >
             <span class="cgs-fits-sync-dot" aria-hidden="true"></span>
-            <span data-slot="sync-label">Live 3D Sync</span>
+            <span data-slot="sync-label">3D Sync</span>
           </button>
-          <select class="cgs-fits-select" data-slot="axis-select" aria-label="2D projection axis">
-            ${axisOptionsHtml}
-          </select>
-          <select class="cgs-fits-select" data-slot="field-select" aria-label="2D projection field">
+          <div
+            class="cgs-fits-axis-pills cgs-swipe-pills"
+            data-slot="axis-select"
+            role="radiogroup"
+            aria-label="2D projection axis"
+          >
+            ${axisPillsHtml}
+          </div>
+          <select
+            class="cgs-fits-select"
+            data-slot="field-select"
+            aria-label="2D projection field"
+            data-tooltip="Select physical field or ion column density for 2D projection"
+          >
             ${fieldOptionsHtml}
           </select>
           <span class="cgs-fits-action-sep" aria-hidden="true"></span>
-          <button type="button" class="cgs-fits-btn" data-action="open-fits-file">Open FITS / .reg</button>
-          <button type="button" class="cgs-fits-btn" data-action="open-ifu-cube">IFU Cube</button>
+          <button
+            type="button"
+            class="cgs-fits-btn"
+            data-action="open-fits-file"
+            data-tooltip="Open local 2D FITS image (.fits, .fits.gz) or DS9 region file (.reg)"
+          >${iconSvg('folder', 13)}<span>Open</span></button>
+          <button
+            type="button"
+            class="cgs-fits-btn"
+            data-action="open-ifu-cube"
+            data-tooltip="Launch 3D MUSE and KCWI IFU emission cube viewer"
+          >${iconSvg('ifu-cube', 13)}<span>IFU</span></button>
           <span class="cgs-fits-action-sep" aria-hidden="true"></span>
-          <button type="button" class="cgs-fits-btn" data-action="export-fits" data-tip-title="Export FITS" data-tip="Export active 2D map as FITS with WCS headers.">Export FITS</button>
-          <button type="button" class="cgs-fits-btn" data-action="export-png" data-tip-title="Export PNG" data-tip="Save 2D map canvas as a PNG image.">PNG</button>
+          <button
+            type="button"
+            class="cgs-fits-btn"
+            data-action="export-fits"
+            data-tooltip="Export active 2D map as FITS with WCS headers"
+          >${iconSvg('download', 13)}<span>FITS</span></button>
+          <button
+            type="button"
+            class="cgs-fits-btn"
+            data-action="export-png"
+            data-tooltip="Save 2D map canvas as a high-resolution PNG image"
+          >${iconSvg('download', 13)}<span>PNG</span></button>
           <input type="file" data-slot="fits-file-input" accept=".fits,.fit,.fts,.fits.gz,.reg" hidden />
         </div>
       </div>
@@ -543,7 +576,7 @@ export class FitsWorkspace {
     this.metaEl = this.el.querySelector('[data-slot="fits-meta"]')!;
     this.syncBtnEl = this.el.querySelector('[data-action="toggle-sync-3d"]')!;
     this.syncLabelEl = this.el.querySelector('[data-slot="sync-label"]')!;
-    this.axisSelectEl = this.el.querySelector('[data-slot="axis-select"]')!;
+    this.axisGroupEl = this.el.querySelector('[data-slot="axis-select"]')!;
     this.fieldSelectEl = this.el.querySelector('[data-slot="field-select"]')!;
     this.fileInputEl = this.el.querySelector('[data-slot="fits-file-input"]')!;
     this.canvasEl = this.el.querySelector('[data-slot="fits-canvas"]')!;
@@ -563,9 +596,8 @@ export class FitsWorkspace {
       this.toggleLiveSync();
     });
 
-    this.axisSelectEl.addEventListener('change', () => {
-      const nextAxis = this.axisSelectEl.value;
-      if (!isMap2DAxisId(nextAxis)) return;
+    const selectAxis = (nextAxis: string | undefined): void => {
+      if (!nextAxis || !isMap2DAxisId(nextAxis)) return;
       uisfx.play('select');
       const res = this.syncCtrl.setAxis(nextAxis);
       if (res.returnedFromFits) {
@@ -576,6 +608,37 @@ export class FitsWorkspace {
       if (res.shouldFetch) {
         this.refreshFromActiveObject();
       }
+    };
+
+    this.axisGroupEl.addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-axis]');
+      selectAxis(btn?.dataset.axis);
+    });
+
+    this.axisGroupEl.addEventListener('keydown', (e) => {
+      const radios = Array.from(
+        this.axisGroupEl.querySelectorAll<HTMLButtonElement>('[role="radio"][data-axis]'),
+      );
+      if (radios.length === 0) return;
+      const currentIdx = radios.findIndex(
+        (b) => b === document.activeElement || b.getAttribute('aria-checked') === 'true',
+      );
+      const baseIdx = currentIdx >= 0 ? currentIdx : 0;
+      let nextIdx = -1;
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+        nextIdx = (baseIdx + 1) % radios.length;
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+        nextIdx = (baseIdx - 1 + radios.length) % radios.length;
+      } else if (e.key === 'Home') {
+        nextIdx = 0;
+      } else if (e.key === 'End') {
+        nextIdx = radios.length - 1;
+      }
+      if (nextIdx < 0) return;
+      e.preventDefault();
+      const targetBtn = radios[nextIdx];
+      targetBtn.focus();
+      selectAxis(targetBtn.dataset.axis);
     });
 
     this.fieldSelectEl.addEventListener('change', () => {
@@ -665,13 +728,18 @@ export class FitsWorkspace {
     this.syncBtnEl.classList.toggle('is-loading', this.loading);
     this.syncBtnEl.setAttribute('aria-pressed', String(isSynced));
     if (snap.loadedFitsPath) {
-      this.syncLabelEl.textContent = 'Return to 3D Sync';
+      this.syncLabelEl.textContent = '3D Sync';
     } else {
-      this.syncLabelEl.textContent = isSynced ? 'Live 3D Sync' : '3D Sync Paused';
+      this.syncLabelEl.textContent = isSynced ? '3D Sync' : 'Paused';
     }
-    if (this.axisSelectEl.value !== snap.axis) {
-      this.axisSelectEl.value = snap.axis;
-    }
+    let activeAxisBtn: HTMLButtonElement | null = null;
+    this.axisGroupEl.querySelectorAll<HTMLButtonElement>('[data-axis]').forEach((btn) => {
+      const isSelected = btn.dataset.axis === snap.axis;
+      btn.setAttribute('aria-checked', String(isSelected));
+      btn.tabIndex = isSelected ? 0 : -1;
+      if (isSelected) activeAxisBtn = btn;
+    });
+    syncSwipePillIndicator(this.axisGroupEl, activeAxisBtn);
     if (this.fieldSelectEl.value !== snap.field) {
       this.fieldSelectEl.value = snap.field;
     }
@@ -694,6 +762,7 @@ export class FitsWorkspace {
       this.rafId = requestAnimationFrame(() => {
         this.rafId = null;
         if (this.destroyed || !this.active) return;
+        this.syncToolbarUi();
         this.redrawCanvas();
         this.inspector.redrawInspectorCanvases();
       });
