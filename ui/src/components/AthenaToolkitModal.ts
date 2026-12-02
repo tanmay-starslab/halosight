@@ -4,6 +4,7 @@ import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 export type AthenaPresetId =
   | 'sod_shock_tube'
@@ -474,6 +475,18 @@ export class AthenaToolkitModal {
       )
       .join('');
 
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.head && !document.getElementById('cgs-athena-responsive-styles')) {
+      const style = document.createElement('style');
+      style.id = 'cgs-athena-responsive-styles';
+      style.textContent = `
+        @media (max-width: 1024px) {
+          .athena-layout { grid-template-columns: 1fr !important; overflow-y: auto; }
+          .athena-sidebar { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
+          .athena-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+        }
+      `;
+      document.head.appendChild(style);
+    }
     this.el.innerHTML = `
       <div class="modal-card athena-modal-card">
         <header class="modal-header athena-header">
@@ -1034,7 +1047,7 @@ export class AthenaToolkitModal {
       ctx.stroke();
       const val = yHi - ((yHi - yLo) * i) / 4;
       ctx.fillStyle = mutedColor;
-      ctx.font = '11px monospace';
+      ctx.font = `11px ${UI_MONO}`;
       ctx.textAlign = 'right';
       ctx.fillText(val.toFixed(2), padL - 6, yy + 4);
     }
@@ -1057,7 +1070,7 @@ export class AthenaToolkitModal {
 
     // Legend
     let lx = padL;
-    ctx.font = '11px sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'left';
     for (const line of series) {
       ctx.fillStyle = line.color;
@@ -1131,7 +1144,7 @@ export class AthenaToolkitModal {
     ctx.strokeRect(bx, oy, barW, size);
 
     ctx.fillStyle = textColor;
-    ctx.font = '11px monospace';
+    ctx.font = `11px ${UI_MONO}`;
     ctx.textAlign = 'left';
     ctx.fillText(vmax.toFixed(3), bx + barW + 6, oy + 10);
     ctx.fillText(vmin.toFixed(3), bx + barW + 6, oy + size);
@@ -1178,7 +1191,7 @@ export class AthenaToolkitModal {
     const rowH = 34;
     const startY = 28;
 
-    ctx.font = '12px sans-serif';
+    ctx.font = `12px ${UI_SANS}`;
     bars.forEach((bar, idx) => {
       const y = startY + idx * rowH;
       const barW = Math.max(2, ((width - padL - padR) * bar.value) / maxVal);
@@ -1189,9 +1202,9 @@ export class AthenaToolkitModal {
       ctx.fillRect(padL, y + 4, barW, 18);
       ctx.fillStyle = muted;
       ctx.textAlign = 'left';
-      ctx.font = '11px monospace';
+      ctx.font = `11px ${UI_MONO}`;
       ctx.fillText(formatFinite(bar.value, 4), padL + barW + 8, y + 17);
-      ctx.font = '12px sans-serif';
+      ctx.font = `12px ${UI_SANS}`;
     });
   }
 }

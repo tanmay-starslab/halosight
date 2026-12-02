@@ -148,22 +148,20 @@ function buildGlassIcon(
     '<stop offset="42%" stop-color="#ffffff" stop-opacity="0.22"/>',
     `<stop offset="100%" stop-color="${palette.rimAccent}" stop-opacity="0.68"/>`,
     '</linearGradient>',
-    `<clipPath id="${id('clip')}"><rect x="1.5" y="1.5" width="29" height="29" rx="8.2"/></clipPath>`,
+    `<clipPath id="${id('clip')}"><rect x="0" y="0" width="32" height="32" rx="8.3"/></clipPath>`,
     extraDefs,
     '</defs>',
-    // Outer soft dark rim for crisp contrast on Light mode surfaces
-    '<rect x="1.1" y="1.1" width="29.8" height="29.8" rx="8.6" fill="none" stroke="rgba(10,16,32,0.42)" stroke-width="0.8"/>',
     `<g clip-path="url(#${id('clip')})">`,
-    `<rect x="1.5" y="1.5" width="29" height="29" rx="8.2" fill="url(#${id('bg')})"/>`,
-    `<circle cx="16" cy="18.5" r="14.5" fill="url(#${id('glow')})"/>`,
+    `<rect class="hs-glass-base" x="0" y="0" width="32" height="32" rx="8.3" fill="url(#${id('bg')})"/>`,
+    `<circle cx="16" cy="18.5" r="15.5" fill="url(#${id('glow')})"/>`,
     // Storytelling astrophysical / optical glyph
     `<g data-glass-layer="glyph">${glyphBody}</g>`,
     // Sculpted liquid-glass top specular dome + rim sheen
-    `<path data-glass-layer="specular" d="M2.2 9.4C2.2 4.9 5.5 2.2 9.8 2.2H22.2C26.5 2.2 29.8 4.9 29.8 9.4V11.2C25.6 13.7 21 14.8 16 14.8C11 14.8 6.4 13.7 2.2 11.2Z" fill="url(#${id('spec')})"/>`,
-    '<path d="M6.4 3.15H25.6" stroke="#ffffff" stroke-opacity="0.58" stroke-width="0.85" stroke-linecap="round"/>',
+    `<path class="hs-glass-sheen" data-glass-layer="specular" d="M0.8 8.4C0.8 3.6 4.4 0.8 9.0 0.8H23.0C27.6 0.8 31.2 3.6 31.2 8.4V10.6C26.6 13.4 21.6 14.6 16 14.6C10.4 14.6 5.4 13.4 0.8 10.6Z" fill="url(#${id('spec')})"/>`,
+    '<path class="hs-glass-sheen" d="M6.0 1.85H26.0" stroke="#ffffff" stroke-opacity="0.58" stroke-width="0.85" stroke-linecap="round"/>',
     '</g>',
     // Prismatic glass bevel frame
-    `<rect x="1.65" y="1.65" width="28.7" height="28.7" rx="8.05" fill="none" stroke="url(#${id('rim')})" stroke-width="1.05"/>`,
+    `<rect class="hs-glass-rim" x="0.55" y="0.55" width="30.9" height="30.9" rx="7.8" fill="none" stroke="url(#${id('rim')})" stroke-width="1.05"/>`,
     '</svg>',
   ].join('');
 }

@@ -4,6 +4,7 @@ import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 export interface VpfitToolkitModalOptions {
   onNotify?: (message: string, sub?: string) => void;
@@ -543,7 +544,7 @@ export class VpfitToolkitModal {
               <input class="vpfit-input vpfit-input-num" type="number" step="1" min="5" max="200" value="32" data-vpfit-snr aria-label="Signal to noise ratio">
             </label>
             <button type="button" class="vpfit-btn vpfit-btn-primary" data-vpfit-run>Evaluate</button>
-            <button type="button" class="vpfit-btn" data-vpfit-popout title="Open full-window toolkit">Pop-out</button>
+            <button type="button" class="vpfit-btn" data-vpfit-popout data-tooltip="Open full-window toolkit">Pop-out</button>
             <button type="button" class="vpfit-btn" data-vpfit-close aria-label="Close">Close</button>
           </div>
         </header>
@@ -1123,14 +1124,14 @@ export class VpfitToolkitModal {
         <td><select class="vpfit-cell-select" data-c-ion aria-label="Component ion">${ionOptions}</select></td>
         <td><input class="vpfit-cell-input" type="number" step="0.05" min="8" max="22" value="${c.log10_n_cm2.toFixed(2)}" data-c-n aria-label="Column density"></td>
         <td><input class="vpfit-cell-input" type="number" step="1" value="${shownV.toFixed(1)}" ${c.tie_z_group ? 'disabled' : ''} data-c-v aria-label="Velocity"></td>
-        <td><input class="vpfit-cell-input" type="number" step="0.5" min="0.5" value="${shownB.toFixed(2)}" ${c.tie_b_group ? 'disabled' : ''} title="${escapeHtml(bTitle)}" data-c-b aria-label="Doppler b"></td>
+        <td><input class="vpfit-cell-input" type="number" step="0.5" min="0.5" value="${shownB.toFixed(2)}" ${c.tie_b_group ? 'disabled' : ''} data-tooltip="${escapeHtml(bTitle)}" data-c-b aria-label="Doppler b"></td>
         <td><select class="vpfit-cell-select" data-c-tiez aria-label="Tie redshift group">${tieOptions(c.tie_z_group)}</select></td>
         <td><select class="vpfit-cell-select" data-c-tieb aria-label="Tie Doppler b group">${tieOptions(c.tie_b_group)}</select></td>
         <td>
           <span class="vpfit-fix-group">
-            <button type="button" class="vpfit-fix-btn${c.fixed_z ? ' active' : ''}" data-c-fix="fixed_z" aria-pressed="${c.fixed_z}" title="Fix z">z</button>
-            <button type="button" class="vpfit-fix-btn${c.fixed_b ? ' active' : ''}" data-c-fix="fixed_b" aria-pressed="${c.fixed_b}" title="Fix b">b</button>
-            <button type="button" class="vpfit-fix-btn${c.fixed_n ? ' active' : ''}" data-c-fix="fixed_n" aria-pressed="${c.fixed_n}" title="Fix log N">N</button>
+            <button type="button" class="vpfit-fix-btn${c.fixed_z ? ' active' : ''}" data-c-fix="fixed_z" aria-pressed="${c.fixed_z}" data-tooltip="Fix z" aria-label="Fix redshift z">z</button>
+            <button type="button" class="vpfit-fix-btn${c.fixed_b ? ' active' : ''}" data-c-fix="fixed_b" aria-pressed="${c.fixed_b}" data-tooltip="Fix b" aria-label="Fix Doppler b">b</button>
+            <button type="button" class="vpfit-fix-btn${c.fixed_n ? ' active' : ''}" data-c-fix="fixed_n" aria-pressed="${c.fixed_n}" data-tooltip="Fix log N" aria-label="Fix column density log N">N</button>
           </span>
         </td>
         <td><button type="button" class="vpfit-del-btn" data-c-del aria-label="Delete component">&times;</button></td>
@@ -1340,7 +1341,7 @@ export class VpfitToolkitModal {
       ctx.stroke();
 
       // Ion label + stats
-      ctx.font = '600 11px system-ui, sans-serif';
+      ctx.font = `600 11px ${UI_SANS}`;
       ctx.fillStyle = textPrimary;
       ctx.textAlign = 'left';
       ctx.fillText(
@@ -1349,7 +1350,7 @@ export class VpfitToolkitModal {
         yTop + 14,
       );
 
-      ctx.font = '10.5px ui-monospace, monospace';
+      ctx.font = `10.5px ${UI_MONO}`;
       ctx.fillStyle = textMuted;
       ctx.textAlign = 'right';
       ctx.fillText(
@@ -1359,7 +1360,7 @@ export class VpfitToolkitModal {
       );
 
       // Y-axis labels
-      ctx.font = '9.5px ui-monospace, monospace';
+      ctx.font = `9.5px ${UI_MONO}`;
       ctx.fillStyle = textMuted;
       ctx.textAlign = 'right';
       ctx.fillText('1.0', padLeft - 5, yFlux(1.0) + 3);
@@ -1368,7 +1369,7 @@ export class VpfitToolkitModal {
     });
 
     // Shared velocity X-axis ticks
-    ctx.font = '10px ui-monospace, monospace';
+    ctx.font = `10px ${UI_MONO}`;
     ctx.fillStyle = textMuted;
     ctx.textAlign = 'center';
     const axisY = padTop + nIons * panelH + 14;

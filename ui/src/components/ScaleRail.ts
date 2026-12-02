@@ -34,7 +34,9 @@ import type { CatalogSortId, CosmicObject, ScaleId, StudioState } from '../types
 import { formatCatalogMassHtml, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { tactileSound } from '../utils/tactileSound';
+import { getLabGlassIcon } from '../icons/labGlassIcons';
 import { renderShellGlassIcon, type ShellGlassIconName } from '../icons/shellGlassIcons';
+import { getToolkitGlassIcon, hasToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
 
@@ -921,7 +923,11 @@ export class ScaleRail {
       btn.dataset.tipTitle = entry.title;
       btn.dataset.tip = entry.description;
       btn.dataset.tipPlacement = 'right';
-      btn.innerHTML = `${renderShellGlassIcon(mapLabShortcutGlassIcon(entry.icon), 15, 'rail-shortcut-icon')}<span>${escapeHtml(entry.title)}</span>`;
+      const shortcutIcon = hasToolkitGlassIcon(entry.id)
+        ? getToolkitGlassIcon(entry.id, 16)
+        : (getLabGlassIcon(entry.id, 16, 'rail') ??
+            renderShellGlassIcon(mapLabShortcutGlassIcon(entry.icon), 16, 'rail-shortcut-icon'));
+      btn.innerHTML = `${shortcutIcon}<span>${escapeHtml(entry.title)}</span>`;
       btn.addEventListener('click', () => this.launchLabEntry(entry));
       frag.appendChild(btn);
     }

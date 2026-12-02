@@ -905,10 +905,10 @@ export class ColossusToolkitModal {
       const ver = this.bridgeStatus.colossus_version ? ` v${this.bridgeStatus.colossus_version}` : '';
       const pyVer = this.bridgeStatus.python_version ? `Python ${this.bridgeStatus.python_version}` : 'Python 3';
       el.textContent = `Dual-Engine Ready (Rust + colossus${ver})`;
-      el.title = `Dual-engine local bridge ready (${pyVer})`;
+      el.dataset.tooltip = `Dual-engine local bridge ready (${pyVer})`;
     } else {
       el.textContent = 'Native Rust Engine';
-      el.title = `Optional local bridge: ${this.bridgeStatus.install_command}`;
+      el.dataset.tooltip = `Optional local bridge: ${this.bridgeStatus.install_command}`;
     }
   }
 
