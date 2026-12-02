@@ -798,6 +798,14 @@ export class ShocksCavitiesModal {
   }
 
   close(options: { silent?: boolean } = {}): void {
+    if (this.cavDebounceTimer !== null) {
+      window.clearTimeout(this.cavDebounceTimer);
+      this.cavDebounceTimer = null;
+    }
+    if (this.rpsDebounceTimer !== null) {
+      window.clearTimeout(this.rpsDebounceTimer);
+      this.rpsDebounceTimer = null;
+    }
     this.el.setAttribute('aria-hidden', 'true');
     this._focusTrap?.deactivate({ restoreFocus: !options?.silent });
     if (!this.openState) return;
@@ -810,6 +818,14 @@ export class ShocksCavitiesModal {
   }
 
   destroy(): void {
+    if (this.cavDebounceTimer !== null) {
+      window.clearTimeout(this.cavDebounceTimer);
+      this.cavDebounceTimer = null;
+    }
+    if (this.rpsDebounceTimer !== null) {
+      window.clearTimeout(this.rpsDebounceTimer);
+      this.rpsDebounceTimer = null;
+    }
     this._focusTrap?.destroy();
     this._focusTrap = null;
     window.removeEventListener('resize', this.onWindowResize);

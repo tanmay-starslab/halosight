@@ -418,6 +418,10 @@ export class MockSpsModal {
     this.sspAbortCtrl?.abort();
     this.sspAbortCtrl = null;
     this.sspReqSeq++;
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
     if (this.sspTimer !== null) {
       window.clearTimeout(this.sspTimer);
       this.sspTimer = null;

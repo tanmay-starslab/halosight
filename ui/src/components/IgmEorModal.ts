@@ -1534,6 +1534,10 @@ export class IgmEorModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    if (this.debounceTimer !== null) {
+      window.clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -3108,6 +3112,10 @@ export class IgmEorModal {
   }
 
   destroy(): void {
+    if (this.debounceTimer !== null) {
+      window.clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.ro?.disconnect();

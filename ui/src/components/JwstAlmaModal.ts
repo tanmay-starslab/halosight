@@ -742,6 +742,10 @@ export class JwstAlmaModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    if (this.zDebounceTimer !== null) {
+      window.clearTimeout(this.zDebounceTimer);
+      this.zDebounceTimer = null;
+    }
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -754,6 +758,10 @@ export class JwstAlmaModal {
   }
 
   destroy(): void {
+    if (this.zDebounceTimer !== null) {
+      window.clearTimeout(this.zDebounceTimer);
+      this.zDebounceTimer = null;
+    }
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.abortCtrl?.abort();

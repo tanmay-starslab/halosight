@@ -830,6 +830,10 @@ export class FrbTomographyModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    if (this.debounceTimer !== null) {
+      window.clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
     this.el.setAttribute('aria-hidden', 'true');
     this.resizeObserver?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });

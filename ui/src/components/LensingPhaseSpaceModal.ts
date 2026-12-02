@@ -838,6 +838,10 @@ export class LensingPhaseSpaceModal {
   }
 
   close(options: { silent?: boolean } = {}): void {
+    if (this.lensDebounceTimer !== null) {
+      window.clearTimeout(this.lensDebounceTimer);
+      this.lensDebounceTimer = null;
+    }
     this._focusTrap?.deactivate({ restoreFocus: !options?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -850,6 +854,10 @@ export class LensingPhaseSpaceModal {
   }
 
   destroy(): void {
+    if (this.lensDebounceTimer !== null) {
+      window.clearTimeout(this.lensDebounceTimer);
+      this.lensDebounceTimer = null;
+    }
     this._focusTrap?.destroy();
     this._focusTrap = null;
     window.removeEventListener('resize', this.onWindowResize);
