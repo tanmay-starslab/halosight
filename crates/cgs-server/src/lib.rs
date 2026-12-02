@@ -2420,6 +2420,114 @@ pub async fn ppxf_toolkit_run_handler(
     }
 }
 
+/// Canonical alphabetically sorted dual-engine toolkit slugs mounted under `/api/toolkits/{slug}`.
+pub const CANONICAL_TOOLKIT_SLUGS: &[&str] = &[
+    "agama",
+    "arepo-sublink",
+    "athena",
+    "bagpipes",
+    "camb-class",
+    "cigale",
+    "cloudy",
+    "colossus",
+    "eazy-sextractor",
+    "emcee-dynesty",
+    "enzo-grackle",
+    "galapy",
+    "galax",
+    "galfit",
+    "galpy-gala",
+    "gizmo-fire",
+    "grizli",
+    "halotools",
+    "halox",
+    "lenstronomy",
+    "linetools",
+    "mesa",
+    "msaexp",
+    "phoebe",
+    "pianistpy",
+    "powderday",
+    "ppxf",
+    "prospector",
+    "pyigm",
+    "pynbody-tangos",
+    "pyneb",
+    "radex",
+    "ramses",
+    "rbcodes",
+    "rebound",
+    "rockstar",
+    "skirt",
+    "smart",
+    "swift",
+    "thor",
+    "trident-yt",
+    "voigtfit",
+    "vpfit",
+    "xspec",
+];
+
+/// Return the status route subpath (`status`, `bridge`, or `engines`) for a canonical toolkit slug.
+pub fn toolkit_status_subpath(slug: &str) -> &'static str {
+    match slug {
+        "prospector" | "vpfit" => "bridge",
+        "skirt" | "eazy-sextractor" => "engines",
+        _ => "status",
+    }
+}
+
+/// Invoke an API route on the in-process Axum router without binding a TCP port.
+///
+/// Used by `cgs-cli` for generic `cgs toolkit <slug>` and offline workflow commands so CLI
+/// execution shares identical validation, serialization, and route parity with `cgs-server`.
+pub async fn invoke_local_api_json(
+    state: AppState,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> Result<(u16, serde_json::Value), String> {
+    use axum::body::Body;
+    use axum::http::{header, Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let router = build_router(state);
+    let mut req_builder = Request::builder().method(method).uri(uri);
+    let req_body = if let Some(val) = body {
+        req_builder = req_builder.header(header::CONTENT_TYPE, "application/json");
+        let bytes =
+            serde_json::to_vec(&val).map_err(|e| format!("Failed to serialize JSON body: {e}"))?;
+        Body::from(bytes)
+    } else {
+        Body::empty()
+    };
+    let req = req_builder
+        .body(req_body)
+        .map_err(|e| format!("Failed to construct local API request: {e}"))?;
+    let resp = router
+        .oneshot(req)
+        .await
+        .map_err(|e| format!("Local API dispatch error: {e}"))?;
+    let status = resp.status().as_u16();
+    let raw_bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| format!("Failed to read local API response body: {e}"))?
+        .to_bytes();
+    if raw_bytes.is_empty() {
+        return Ok((status, serde_json::json!({})));
+    }
+    match serde_json::from_slice::<serde_json::Value>(&raw_bytes) {
+        Ok(val) => Ok((status, val)),
+        Err(_) => Ok((
+            status,
+            serde_json::json!({ "text": String::from_utf8_lossy(&raw_bytes).to_string() }),
+        )),
+    }
+}
+
 /// Build the complete Axum router with REST API, binary volume streaming, HF cache proxy,
 /// WebSocket telemetry, updater check, loopback/Tauri CORS pinning (plus optional
 /// `CGS_CORS_ORIGINS` env overrides), and static `ui/dist` frontend serving.

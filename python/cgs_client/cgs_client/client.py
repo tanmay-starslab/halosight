@@ -78,6 +78,10 @@ def _resolve_ssl_context(
     return None
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
 def _json_dumps_strict(obj: Any) -> str:
     return json.dumps(obj, allow_nan=False)
 
@@ -93,9 +97,9 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "eazy-sextractor",
     "emcee-dynesty",
     "enzo-grackle",
+    "galapy",
     "galax",
     "galfit",
-    "galapy",
     "galpy-gala",
     "gizmo-fire",
     "grizli",
@@ -554,7 +558,11 @@ class CgsClient:
             try:
                 with self._opener.open(req, timeout=self.timeout) as resp:
                     raw = _read_bounded(resp, MAX_RESPONSE_BYTES)
-                    return json.loads(raw.decode("utf-8")) if raw else {}
+                    return (
+                        json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite_json_constant)
+                        if raw
+                        else {}
+                    )
             except urllib.error.HTTPError as exc:
                 try:
                     raw_bytes = exc.read(MAX_RESPONSE_BYTES) if exc.fp is not None else b""
@@ -571,8 +579,11 @@ class CgsClient:
                     continue
                 raw_err = raw_bytes.decode("utf-8", errors="replace")
                 try:
-                    err_payload = json.loads(raw_err)
-                    msg = str(err_payload.get("error", raw_err))
+                    err_payload = json.loads(raw_err, parse_constant=_reject_non_finite_json_constant)
+                    if isinstance(err_payload, dict):
+                        msg = str(err_payload.get("error", raw_err))
+                    else:
+                        msg = raw_err or str(exc.reason)
                 except Exception:  # noqa: BLE001
                     err_payload = raw_err
                     msg = raw_err or str(exc.reason)
@@ -593,7 +604,7 @@ class CgsClient:
                     attempt += 1
                     continue
                 raise CgsError(0, f"Transport error reaching HaloSight at {url}: {exc}") from exc
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                 raise CgsError(0, f"Invalid JSON response from HaloSight at {url}: {exc}") from exc
 
     def _request_bytes(
@@ -642,8 +653,11 @@ class CgsClient:
                     continue
                 raw_err = raw_bytes.decode("utf-8", errors="replace")
                 try:
-                    err_payload = json.loads(raw_err)
-                    msg = str(err_payload.get("error", raw_err))
+                    err_payload = json.loads(raw_err, parse_constant=_reject_non_finite_json_constant)
+                    if isinstance(err_payload, dict):
+                        msg = str(err_payload.get("error", raw_err))
+                    else:
+                        msg = raw_err or str(exc.reason)
                 except Exception:  # noqa: BLE001
                     err_payload = raw_err
                     msg = raw_err or str(exc.reason)
@@ -666,6 +680,14 @@ class CgsClient:
                 raise CgsError(0, f"Transport error reaching HaloSight at {url}: {exc}") from exc
 
     def _rpc(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        """Send a JSON-RPC 2.0 request over `/ws/live` and return the decoded `result`.
+
+        Raises:
+            LiveRpcError: When the server returns a JSON-RPC error object.
+            PermissionError: When the WebSocket upgrade is rejected (HTTP 401/403).
+            ConnectionError / TimeoutError / OSError: On WebSocket transport failures.
+            ValueError / json.JSONDecodeError: On malformed, non-object, or non-finite JSON frames.
+        """
         if self._ws is None:
             ws = _StdlibWebSocket(
                 self._ws_url(),
@@ -690,7 +712,7 @@ class CgsClient:
                 )
             )
             while True:
-                msg = json.loads(self._ws.recv_text())
+                msg = json.loads(self._ws.recv_text(), parse_constant=_reject_non_finite_json_constant)
                 if not isinstance(msg, dict):
                     raise ValueError("Expected JSON-RPC object frame")
                 if msg.get("id") == req_id:
@@ -714,6 +736,34 @@ class CgsClient:
     def health(self) -> dict[str, Any]:
         """Return server health, engine version, and active status (`GET /api/health`)."""
         return self._request_json("GET", "/api/health")
+
+    def telemetry(self) -> dict[str, Any]:
+        """Return server runtime telemetry and cache/session metrics (`GET /api/telemetry`)."""
+        return self._request_json("GET", "/api/telemetry")
+
+    def ions(self) -> dict[str, Any]:
+        """Return the canonical 16-ion atomic transition catalog (`GET /api/ions`)."""
+        return self._request_json("GET", "/api/ions")
+
+    def voigt_fit(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Fit multi-component Voigt absorption profiles (`POST /api/voigt/fit`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self._request_json("POST", "/api/voigt/fit", body)
+
+    def survey_absorber_catalog(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run a multi-sightline absorber catalog survey (`POST /api/survey/absorber-catalog`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self._request_json("POST", "/api/survey/absorber-catalog", body)
 
     def list_objects(self, scale: str | None = None) -> dict[str, Any]:
         """List available catalog objects from `/api/catalogs` (optionally filtered by scale)."""
@@ -767,6 +817,7 @@ class CgsClient:
         origin_kpc: Sequence[float] = (-200.0, 45.0, 0.0),
         direction: Sequence[float] = (1.0, 0.0, 0.0),
         length_kpc: float = 400.0,
+        step_kpc: float | None = None,
         object_id: str | None = None,
         scale: str | None = None,
         suite: str | None = None,
@@ -775,6 +826,11 @@ class CgsClient:
         resolving_power: float | None = 20_000.0,
         snr: float | None = 30.0,
         b_turb_kms: float = 5.0,
+        v_min_kms: float = -600.0,
+        v_max_kms: float = 600.0,
+        num_pixels: int = 601,
+        noise_seed: int = 2026,
+        run_voigt_fit: bool = False,
         model: str | None = None,
         include_samples: bool = False,
     ) -> dict[str, Any]:
@@ -784,18 +840,20 @@ class CgsClient:
             "direction": [float(v) for v in direction],
             "length_kpc": float(length_kpc),
         }
+        if step_kpc is not None:
+            ray["step_kpc"] = float(step_kpc)
         if redshift is not None:
             ray["redshift"] = float(redshift)
 
         synthesis: dict[str, Any] = {
-            "v_min_kms": -600.0,
-            "v_max_kms": 600.0,
-            "num_pixels": 601,
+            "v_min_kms": float(v_min_kms),
+            "v_max_kms": float(v_max_kms),
+            "num_pixels": int(num_pixels),
             "b_turb_kms": float(b_turb_kms),
             "resolving_power": resolving_power,
             "snr": snr,
-            "noise_seed": 2026,
-            "run_voigt_fit": False,
+            "noise_seed": int(noise_seed),
+            "run_voigt_fit": bool(run_voigt_fit),
         }
         body: dict[str, Any] = {
             "ray": ray,
@@ -894,20 +952,26 @@ class CgsClient:
         model: str | None = None,
         resolving_power: float | None = 20_000.0,
         snr: float | None = 30.0,
+        b_turb_kms: float = 5.0,
+        v_min_kms: float = -600.0,
+        v_max_kms: float = 600.0,
+        num_pixels: int = 601,
+        noise_seed: int = 2026,
+        run_voigt_fit: bool = False,
         include_samples: bool = False,
     ) -> dict[str, Any]:
         """Import a `yt`/`Trident` `.h5` or JSON LightRay into CGS's 16-ion exact Voigt synthesizer."""
         body: dict[str, Any] = {
             "include_samples": bool(include_samples),
             "synthesis": {
-                "v_min_kms": -600.0,
-                "v_max_kms": 600.0,
-                "num_pixels": 601,
-                "b_turb_kms": 5.0,
+                "v_min_kms": float(v_min_kms),
+                "v_max_kms": float(v_max_kms),
+                "num_pixels": int(num_pixels),
+                "b_turb_kms": float(b_turb_kms),
                 "resolving_power": resolving_power,
                 "snr": snr,
-                "noise_seed": 2026,
-                "run_voigt_fit": False,
+                "noise_seed": int(noise_seed),
+                "run_voigt_fit": bool(run_voigt_fit),
             },
         }
         if path is not None:
@@ -1001,9 +1065,89 @@ class CgsClient:
 
     # ── Live `/ws/live` JSON-RPC 2.0 Control Plane ─────────────────────────
 
+    def ping_live(self) -> dict[str, Any]:
+        """Ping the `/ws/live` JSON-RPC 2.0 control plane and return engine status/version."""
+        return self._rpc("ping")
+
     def get_live_state(self) -> dict[str, Any]:
         """Fetch live session state via `/ws/live` JSON-RPC 2.0."""
         return self._rpc("get_state")
+
+    def set_field(
+        self,
+        field: str,
+        *,
+        scale: str | None = None,
+        halo: str | None = None,
+        object_id: str | None = None,
+        projection: str | None = None,
+        start_dist: float | None = None,
+        dist_max: float | None = None,
+    ) -> dict[str, Any]:
+        """Update the active 3D volume field (and optional UI context) via `/ws/live` `set_field`."""
+        params: dict[str, Any] = {"field": field}
+        if scale is not None:
+            params["scale"] = scale
+        if halo is not None:
+            params["halo"] = halo
+        if object_id is not None:
+            params["object_id"] = object_id
+        if projection is not None:
+            params["projection"] = projection
+        if start_dist is not None:
+            params["start_dist"] = float(start_dist)
+        if dist_max is not None:
+            params["dist_max"] = float(dist_max)
+        return self._rpc("set_field", params)
+
+    def sync_ui_state(
+        self,
+        *,
+        scale: str | None = None,
+        halo: str | None = None,
+        object_id: str | None = None,
+        field: str | None = None,
+        projection: str | None = None,
+        start_dist: float | None = None,
+        dist_max: float | None = None,
+    ) -> dict[str, Any]:
+        """Synchronize UI scale/halo/object/field/projection state via `/ws/live` `sync_ui_state`."""
+        params: dict[str, Any] = {}
+        if scale is not None:
+            params["scale"] = scale
+        if halo is not None:
+            params["halo"] = halo
+        if object_id is not None:
+            params["object_id"] = object_id
+        if field is not None:
+            params["field"] = field
+        if projection is not None:
+            params["projection"] = projection
+        if start_dist is not None:
+            params["start_dist"] = float(start_dist)
+        if dist_max is not None:
+            params["dist_max"] = float(dist_max)
+        return self._rpc("sync_ui_state", params)
+
+    def set_sightline(
+        self,
+        *,
+        impact_b_kpc: float | None = None,
+        azimuth_deg: float | None = None,
+        inclination_deg: float | None = None,
+        sightline_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Broadcast a sightline update via `/ws/live` `set_sightline`."""
+        params: dict[str, Any] = {}
+        if impact_b_kpc is not None:
+            params["impact_b_kpc"] = float(impact_b_kpc)
+        if azimuth_deg is not None:
+            params["azimuth_deg"] = float(azimuth_deg)
+        if inclination_deg is not None:
+            params["inclination_deg"] = float(inclination_deg)
+        if sightline_id is not None:
+            params["sightline_id"] = sightline_id
+        return self._rpc("set_sightline", params)
 
     def set_projection_bounds(
         self,
@@ -1184,6 +1328,10 @@ class CgsClient:
         """Run a CAMELS cosmological suite analysis (`POST /api/camels/analyze`)."""
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
+        if "set" in body:
+            alias_set = body.pop("set")
+            if "set_kind" not in body and alias_set is not None:
+                body["set_kind"] = alias_set
         return self._request_json("POST", "/api/camels/analyze", body)
 
     def camels_export(
@@ -1282,7 +1430,7 @@ class CgsClient:
         """Check Dual-Engine GalaPy availability (`GET /api/toolkits/galapy/status`)."""
         return self.toolkit_status("galapy")
 
-    def run_galapy(
+    def galapy_run(
         self,
         payload: dict[str, Any] | None = None,
         **kwargs: Any,
@@ -1291,6 +1439,14 @@ class CgsClient:
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("galapy", body)
+
+    def run_galapy(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Alias for :meth:`galapy_run`."""
+        return self.galapy_run(payload, **kwargs)
 
     def rbcodes_status(self) -> dict[str, Any]:
         """Query Dual-Engine rbcodes CGM spectroscopy bridge status (`GET /api/toolkits/rbcodes/status`)."""
@@ -1366,7 +1522,7 @@ class CgsClient:
         """Query Dual-Engine msaexp JWST NIRSpec MSA bridge readiness (`GET /api/toolkits/msaexp/status`)."""
         return self.toolkit_status("msaexp")
 
-    def run_msaexp(
+    def msaexp_run(
         self,
         payload: dict[str, Any] | None = None,
         **kwargs: Any,
@@ -1376,11 +1532,19 @@ class CgsClient:
         body.update(kwargs)
         return self.toolkit_run("msaexp", body)
 
+    def run_msaexp(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Alias for :meth:`msaexp_run`."""
+        return self.msaexp_run(payload, **kwargs)
+
     def pyigm_status(self) -> dict[str, Any]:
         """Query Dual-Engine pyigm bridge availability (`GET /api/toolkits/pyigm/status`)."""
         return self.toolkit_status("pyigm")
 
-    def run_pyigm(
+    def pyigm_run(
         self,
         payload: dict[str, Any] | None = None,
         **kwargs: Any,
@@ -1389,6 +1553,14 @@ class CgsClient:
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("pyigm", body)
+
+    def run_pyigm(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Alias for :meth:`pyigm_run`."""
+        return self.pyigm_run(payload, **kwargs)
 
     def pianistpy_status(self) -> dict[str, Any]:
         """Query Dual-Engine PIANISTpy native & Python/JAX bridge availability (`GET /api/toolkits/pianistpy/status`)."""
@@ -1422,7 +1594,7 @@ class CgsClient:
         """Check Dual-Engine linetools availability (`GET /api/toolkits/linetools/status`)."""
         return self.toolkit_status("linetools")
 
-    def run_linetools(
+    def linetools_run(
         self,
         payload: dict[str, Any] | None = None,
         **kwargs: Any,
@@ -1432,11 +1604,19 @@ class CgsClient:
         body.update(kwargs)
         return self.toolkit_run("linetools", body)
 
+    def run_linetools(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Alias for :meth:`linetools_run`."""
+        return self.linetools_run(payload, **kwargs)
+
     def smart_status(self) -> dict[str, Any]:
         """Check Dual-Engine SMART availability (`GET /api/toolkits/smart/status`)."""
         return self.toolkit_status("smart")
 
-    def run_smart(
+    def smart_run(
         self,
         payload: dict[str, Any] | None = None,
         **kwargs: Any,
@@ -1445,6 +1625,14 @@ class CgsClient:
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("smart", body)
+
+    def run_smart(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Alias for :meth:`smart_run`."""
+        return self.smart_run(payload, **kwargs)
 
     def voigtfit_status(self) -> dict[str, Any]:
         """Query Dual-Engine VoigtFit native/Python bridge status (`GET /api/toolkits/voigtfit/status`)."""
@@ -1459,9 +1647,11 @@ class CgsClient:
         resolving_power: float | None = None,
         snr: float | None = None,
         run_lm_fit: bool | None = None,
+        **kwargs: Any,
     ) -> dict[str, Any]:
         """Run Dual-Engine VoigtFit QSO/CGM/DLA multi-component fitting (`POST /api/toolkits/voigtfit/run`)."""
         body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
         if preset_id is not None:
             body["preset_id"] = preset_id
         if z_sys is not None:
@@ -1478,7 +1668,7 @@ class CgsClient:
         """Check Dual-Engine THOR Voronoi MCRT availability (`GET /api/toolkits/thor/status`)."""
         return self.toolkit_status("thor")
 
-    def run_thor(
+    def thor_run(
         self,
         payload: dict[str, Any] | None = None,
         **kwargs: Any,
@@ -1487,3 +1677,11 @@ class CgsClient:
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("thor", body)
+
+    def run_thor(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Alias for :meth:`thor_run`."""
+        return self.thor_run(payload, **kwargs)

@@ -293,6 +293,90 @@ impl Default for MsaexpToolkitRequest {
     }
 }
 
+/// Canonical curated msaexp JWST NIRSpec MSA preset IDs.
+pub const MSAEXP_PRESET_IDS: &[&str] = &[
+    "glass_z7_oiii",
+    "jades_gs_z14",
+    "gn_z11",
+    "ceers_z2_balmer",
+    "cosmos_z08_pa_alpha",
+];
+
+/// Resolve a curated msaexp preset ID into a fully populated [`MsaexpToolkitRequest`].
+pub fn msaexp_preset_request(preset_id: &str) -> Result<MsaexpToolkitRequest, String> {
+    match preset_id.trim().to_ascii_lowercase().as_str() {
+        "glass_z7_oiii" => Ok(MsaexpToolkitRequest::default()),
+        "jades_gs_z14" => Ok(MsaexpToolkitRequest {
+            preset_id: "jades_gs_z14".to_string(),
+            grating: NirspecGrating::PrismClear,
+            true_redshift: 14.32,
+            z_min: 6.0,
+            z_max: 15.0,
+            snr_continuum: 14.0,
+            continuum_ujy: 0.25,
+            line_strength: 0.6,
+            dust_ebv: 0.04,
+            velocity_disp_kms: 70.0,
+            lsf_scale: 1.3,
+            n_spline: 5,
+            seed: 14,
+            ..Default::default()
+        }),
+        "gn_z11" => Ok(MsaexpToolkitRequest {
+            preset_id: "gn_z11".to_string(),
+            grating: NirspecGrating::PrismClear,
+            true_redshift: 10.60,
+            z_min: 4.0,
+            z_max: 15.0,
+            snr_continuum: 20.0,
+            continuum_ujy: 0.60,
+            line_strength: 0.9,
+            dust_ebv: 0.05,
+            velocity_disp_kms: 90.0,
+            lsf_scale: 1.3,
+            n_spline: 6,
+            seed: 11,
+            ..Default::default()
+        }),
+        "ceers_z2_balmer" => Ok(MsaexpToolkitRequest {
+            preset_id: "ceers_z2_balmer".to_string(),
+            grating: NirspecGrating::G235mF170lp,
+            true_redshift: 2.55,
+            z_min: 1.5,
+            z_max: 3.5,
+            snr_continuum: 25.0,
+            continuum_ujy: 1.20,
+            line_strength: 2.0,
+            dust_ebv: 0.35,
+            velocity_disp_kms: 95.0,
+            lsf_scale: 1.2,
+            n_spline: 5,
+            seed: 23,
+            ..Default::default()
+        }),
+        "cosmos_z08_pa_alpha" => Ok(MsaexpToolkitRequest {
+            preset_id: "cosmos_z08_pa_alpha".to_string(),
+            grating: NirspecGrating::G395mF290lp,
+            true_redshift: 0.85,
+            z_min: 0.2,
+            z_max: 2.0,
+            snr_continuum: 28.0,
+            continuum_ujy: 2.40,
+            line_strength: 2.2,
+            dust_ebv: 0.65,
+            velocity_disp_kms: 110.0,
+            lsf_scale: 1.15,
+            n_spline: 5,
+            seed: 85,
+            ..Default::default()
+        }),
+        other => Err(format!(
+            "Unknown msaexp preset '{other}'. Valid presets: {}",
+            MSAEXP_PRESET_IDS.join(", ")
+        )),
+    }
+}
+
 /// Single wavelength sample of the 1D optimally extracted spectrum and best-fit model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MsaexpSpectrumPoint {
