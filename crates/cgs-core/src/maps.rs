@@ -352,6 +352,47 @@ pub fn gas_bulk_velocity(snap: &GasSnapshot) -> [f64; 3] {
 }
 
 /// Render one map. Errors describe invalid field/method combinations.
+/// Online weighted Welford update for `(W, M, M2)` variance accumulation.
+#[inline]
+fn weighted_welford_push(w_tot: &mut f64, mean: &mut f64, m2: &mut f64, wk: f64, val: f64) {
+    if wk <= 0.0 {
+        return;
+    }
+    let new_w = *w_tot + wk;
+    let delta = val - *mean;
+    let new_mean = *mean + (wk / new_w) * delta;
+    let delta2 = val - new_mean;
+    *m2 += wk * delta * delta2;
+    *w_tot = new_w;
+    *mean = new_mean;
+}
+
+/// Parallel Chan/Pebay merge of two weighted `(W, M, M2)` variance accumulators.
+#[inline]
+fn weighted_welford_merge(
+    wa: &mut f64,
+    ma: &mut f64,
+    m2a: &mut f64,
+    wb: f64,
+    mb: f64,
+    m2b: f64,
+) {
+    if wb <= 0.0 {
+        return;
+    }
+    if *wa <= 0.0 {
+        *wa = wb;
+        *ma = mb;
+        *m2a = m2b;
+        return;
+    }
+    let new_w = *wa + wb;
+    let delta = mb - *ma;
+    *ma += delta * (wb / new_w);
+    *m2a += m2b + delta * delta * (*wa * wb / new_w);
+    *wa = new_w;
+}
+
 pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap, String> {
     let t0 = Instant::now();
     let field = req.field;
@@ -598,7 +639,6 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
             let inv_w_sum = 1.0 / w_sum;
             let num_s = num * inv_w_sum;
             let den_s = den * inv_w_sum;
-            let sq_s = (w * val * val) * inv_w_sum;
             g.cells += 1;
 
             if column.is_some() {
@@ -607,9 +647,7 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                 }
             } else if sigma {
                 for &(p, k) in &g.stencil {
-                    g.a[p] += num_s * k;
-                    g.b[p] += den_s * k;
-                    g.c[p] += sq_s * k;
+                    weighted_welford_push(&mut g.b[p], &mut g.a[p], &mut g.c[p], den_s * k, val);
                 }
             } else {
                 for &(p, k) in &g.stencil {
@@ -620,16 +658,26 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
             g
         })
         .reduce_with(|mut x, y| {
-            for p in 0..n_pix {
-                x.a[p] = match acc {
-                    Acc::Sum => x.a[p] + y.a[p],
-                    Acc::Max => x.a[p].max(y.a[p]),
-                    Acc::Min => x.a[p].min(y.a[p]),
-                };
-                x.b[p] += y.b[p];
-            }
-            for (cx, cy) in x.c.iter_mut().zip(&y.c) {
-                *cx += cy;
+            if sigma {
+                for p in 0..n_pix {
+                    weighted_welford_merge(
+                        &mut x.b[p],
+                        &mut x.a[p],
+                        &mut x.c[p],
+                        y.b[p],
+                        y.a[p],
+                        y.c[p],
+                    );
+                }
+            } else {
+                for p in 0..n_pix {
+                    x.a[p] = match acc {
+                        Acc::Sum => x.a[p] + y.a[p],
+                        Acc::Max => x.a[p].max(y.a[p]),
+                        Acc::Min => x.a[p].min(y.a[p]),
+                    };
+                    x.b[p] += y.b[p];
+                }
             }
             x.cells += y.cells;
             x
@@ -655,8 +703,7 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
             } else if acc != Acc::Sum {
                 g.a[p]
             } else if sigma {
-                let mean = g.a[p] / g.b[p];
-                (g.c[p] / g.b[p] - mean * mean).max(0.0).sqrt()
+                (g.c[p] / g.b[p]).max(0.0).sqrt()
             } else {
                 g.a[p] / g.b[p]
             };
@@ -1427,13 +1474,14 @@ pub fn render_panel_grid(
         half_depth: f64,
         slot_a: usize,
         slot_b: Option<usize>,
-        slot_c: Option<usize>,
+        sigma_idx: Option<usize>,
         ext_idx: Option<usize>,
     }
 
     let mut field_plans: Vec<FieldPanelPlan> = Vec::with_capacity(req.panels.len());
     let mut panel_to_field: Vec<Option<usize>> = Vec::with_capacity(req.panels.len());
     let mut n_sum_slots = 0usize;
+    let mut n_sigma = 0usize;
     let mut ext_kinds: Vec<Acc> = Vec::new();
     let mut needs_bulk = false;
     let mut has_stars_panel = false;
@@ -1475,7 +1523,11 @@ pub fn render_panel_grid(
                 {
                     needs_bulk = true;
                 }
-                let (slot_a, slot_b, slot_c, ext_idx) = if acc == Acc::Sum {
+                let (slot_a, slot_b, sigma_idx, ext_idx) = if sigma {
+                    let sidx = n_sigma;
+                    n_sigma += 1;
+                    (0, None, Some(sidx), None)
+                } else if acc == Acc::Sum {
                     let sa = n_sum_slots;
                     n_sum_slots += 1;
                     let sb = if column.is_none() {
@@ -1485,14 +1537,7 @@ pub fn render_panel_grid(
                     } else {
                         None
                     };
-                    let sc = if sigma {
-                        let s = n_sum_slots;
-                        n_sum_slots += 1;
-                        Some(s)
-                    } else {
-                        None
-                    };
-                    (sa, sb, sc, None)
+                    (sa, sb, None, None)
                 } else {
                     let eidx = ext_kinds.len();
                     ext_kinds.push(acc);
@@ -1509,7 +1554,7 @@ pub fn render_panel_grid(
                     half_depth,
                     slot_a,
                     slot_b,
-                    slot_c,
+                    sigma_idx,
                     ext_idx,
                 });
                 panel_to_field.push(Some(f_idx));
@@ -1534,6 +1579,9 @@ pub fn render_panel_grid(
     // Pass A: single fused Rayon pass over gas cells for all Field panels + optional dust screen.
     struct FusedGasAcc {
         sum_grids: Vec<f64>,
+        sigma_w: Vec<f64>,
+        sigma_m: Vec<f64>,
+        sigma_m2: Vec<f64>,
         ext_a: Vec<f64>,
         ext_b: Vec<f64>,
         cells_used: [usize; MAX_PANEL_GRID_PANELS],
@@ -1563,6 +1611,9 @@ pub fn render_panel_grid(
             }
             FusedGasAcc {
                 sum_grids: vec![0.0_f64; n_pix * n_sum_slots],
+                sigma_w: vec![0.0_f64; n_sigma * n_pix],
+                sigma_m: vec![0.0_f64; n_sigma * n_pix],
+                sigma_m2: vec![0.0_f64; n_sigma * n_pix],
                 ext_a,
                 ext_b: vec![0.0_f64; n_ext * n_pix],
                 cells_used: [0; MAX_PANEL_GRID_PANELS],
@@ -1608,6 +1659,8 @@ pub fn render_panel_grid(
                 let v_los_raw = vx * los[0] + vy * los[1] + vz * los[2];
 
                 let mut sum_raw = [0.0_f64; MAX_PANEL_SUM_SLOTS];
+                let mut sigma_vals = [(0usize, 0.0_f64, 0.0_f64); MAX_PANEL_GRID_PANELS];
+                let mut n_sigma_active = 0usize;
                 let mut ext_vals = [(0usize, Acc::Max, 0.0_f64); MAX_PANEL_GRID_PANELS];
                 let mut n_ext_active = 0usize;
                 let mut any_sum_active = false;
@@ -1635,7 +1688,10 @@ pub fn render_panel_grid(
                         continue;
                     }
                     active_field_mask |= 1u8 << f_idx;
-                    if fp.acc == Acc::Sum {
+                    if let Some(sidx) = fp.sigma_idx {
+                        sigma_vals[n_sigma_active] = (sidx, w, val);
+                        n_sigma_active += 1;
+                    } else if fp.acc == Acc::Sum {
                         any_sum_active = true;
                         if fp.column.is_some() {
                             sum_raw[fp.slot_a] = val * vol * inv_area;
@@ -1643,9 +1699,6 @@ pub fn render_panel_grid(
                             sum_raw[fp.slot_a] = w * val;
                             if let Some(sb) = fp.slot_b {
                                 sum_raw[sb] = w;
-                            }
-                            if let Some(sc) = fp.slot_c {
-                                sum_raw[sc] = w * val * val;
                             }
                         }
                     } else if let Some(eidx) = fp.ext_idx {
@@ -1665,7 +1718,7 @@ pub fn render_panel_grid(
                     }
                 }
 
-                if !any_sum_active && n_ext_active == 0 {
+                if !any_sum_active && n_sigma_active == 0 && n_ext_active == 0 {
                     return g;
                 }
 
@@ -1679,7 +1732,7 @@ pub fn render_panel_grid(
                 let inv_r2 = inv_r * inv_r;
 
                 g.stencil.clear();
-                let inv_w_sum = if any_sum_active {
+                let inv_w_sum = if any_sum_active || n_sigma_active > 0 {
                     let mut w_sum = 0.0_f64;
                     for oy in -r_pix..=r_pix {
                         let iy = cy + oy;
@@ -1765,6 +1818,17 @@ pub fn render_panel_grid(
                     }
                 }
 
+                for &(sidx, w, val) in &sigma_vals[..n_sigma_active] {
+                    let w_scaled = w * inv_w_sum;
+                    let base = sidx * n_pix;
+                    let sw = &mut g.sigma_w[base..base + n_pix];
+                    let sm = &mut g.sigma_m[base..base + n_pix];
+                    let sm2 = &mut g.sigma_m2[base..base + n_pix];
+                    for &(p, k) in &g.stencil {
+                        weighted_welford_push(&mut sw[p], &mut sm[p], &mut sm2[p], w_scaled * k, val);
+                    }
+                }
+
                 for &(eidx, ek, val) in &ext_vals[..n_ext_active] {
                     let base = eidx * n_pix;
                     let a_slice = &mut g.ext_a[base..base + n_pix];
@@ -1787,6 +1851,20 @@ pub fn render_panel_grid(
             .reduce_with(|mut x, y| {
                 for (a, &b) in x.sum_grids.iter_mut().zip(&y.sum_grids) {
                     *a += b;
+                }
+                for sidx in 0..n_sigma {
+                    let base = sidx * n_pix;
+                    for p in 0..n_pix {
+                        let idx = base + p;
+                        weighted_welford_merge(
+                            &mut x.sigma_w[idx],
+                            &mut x.sigma_m[idx],
+                            &mut x.sigma_m2[idx],
+                            y.sigma_w[idx],
+                            y.sigma_m[idx],
+                            y.sigma_m2[idx],
+                        );
+                    }
                 }
                 for (eidx, &ek) in ext_kinds.iter().enumerate() {
                     let base = eidx * n_pix;
@@ -1816,6 +1894,9 @@ pub fn render_panel_grid(
     } else {
         FusedGasAcc {
             sum_grids: Vec::new(),
+            sigma_w: Vec::new(),
+            sigma_m: Vec::new(),
+            sigma_m2: Vec::new(),
             ext_a: Vec::new(),
             ext_b: Vec::new(),
             cells_used: [0; MAX_PANEL_GRID_PANELS],
@@ -1981,15 +2062,19 @@ pub fn render_panel_grid(
                             } else {
                                 gas_acc.ext_a[base]
                             }
+                        } else if let Some(sidx) = fp.sigma_idx {
+                            let base = sidx * n_pix + p;
+                            let sw = gas_acc.sigma_w[base];
+                            if sw <= 0.0 {
+                                f64::NAN
+                            } else {
+                                (gas_acc.sigma_m2[base] / sw).max(0.0).sqrt()
+                            }
                         } else {
                             let ga = gas_acc.sum_grids[p * n_sum_slots + fp.slot_a];
                             let gb = gas_acc.sum_grids[p * n_sum_slots + fp.slot_b.unwrap()];
                             if gb <= 0.0 {
                                 f64::NAN
-                            } else if fp.sigma {
-                                let gc = gas_acc.sum_grids[p * n_sum_slots + fp.slot_c.unwrap()];
-                                let mean = ga / gb;
-                                (gc / gb - mean * mean).max(0.0).sqrt()
                             } else {
                                 ga / gb
                             }
@@ -3238,5 +3323,38 @@ mod tests {
             let err = (fast_grid[p] - ref_grid[p]).abs();
             assert!(err <= 1.0e-12 * ref_grid[p].abs().max(1.0e-15), "px {p}: err={err:.3e}");
         }
+    }
+
+    #[test]
+    fn weighted_welford_no_cancellation_under_large_offset() {
+        // Mean = 1e7 km/s, true weighted sigma = 5.0 km/s: naive E[v^2] - E[v]^2 loses >12 digits.
+        let offset = 1.0e7_f64;
+        let samples = [
+            (1.0_f64, offset - 5.0),
+            (3.0_f64, offset + 5.0),
+            (2.0_f64, offset - 5.0),
+            (2.0_f64, offset + 5.0),
+        ];
+        // Split into two partitions and merge via Chan/Pebay
+        let (mut wa, mut ma, mut m2a) = (0.0, 0.0, 0.0);
+        for &(w, v) in &samples[..2] {
+            weighted_welford_push(&mut wa, &mut ma, &mut m2a, w, v);
+        }
+        let (mut wb, mut mb, mut m2b) = (0.0, 0.0, 0.0);
+        for &(w, v) in &samples[2..] {
+            weighted_welford_push(&mut wb, &mut mb, &mut m2b, w, v);
+        }
+        weighted_welford_merge(&mut wa, &mut ma, &mut m2a, wb, mb, m2b);
+
+        // Weights: 3 at -5, 5 at +5 => total W = 8, shifted mean = +1.25, var = 25 - 1.5625 = 23.4375
+        let expected_mean = offset + 1.25;
+        let expected_sigma = (23.4375_f64).sqrt();
+        let sigma = (m2a / wa).max(0.0).sqrt();
+        assert!((wa - 8.0).abs() < 1e-12);
+        assert!((ma - expected_mean).abs() < 1e-9, "mean={ma} vs {expected_mean}");
+        assert!(
+            (sigma - expected_sigma).abs() < 1e-10,
+            "sigma={sigma} vs {expected_sigma}"
+        );
     }
 }

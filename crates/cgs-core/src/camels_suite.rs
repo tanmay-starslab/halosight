@@ -534,7 +534,13 @@ fn eval_pk_suppression(cal: SuiteCalibration, p: &CamelsParamsResolved, k_hmpc: 
 
     // Smooth positive suppression amplitude that strictly increases with feedback
     let raw_amp = cal.pk_sup_base + cal.pk_sn_coeff * s_sn + cal.pk_agn_coeff * s_agn;
-    let softplus_amp = 0.02 + 0.12 * (1.0 + (raw_amp / 0.12).exp()).ln();
+    let x_sp = raw_amp / 0.12;
+    let softplus = if x_sp > 0.0 {
+        x_sp + (-x_sp).exp().ln_1p()
+    } else {
+        x_sp.exp().ln_1p()
+    };
+    let softplus_amp = 0.02 + 0.12 * softplus;
     let a_sup = (softplus_amp * cosmo_fb_scale * sigma8_scale * z_scale).min(0.68);
 
     // Stronger feedback shifts suppression to slightly larger scales (lower k_0)

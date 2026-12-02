@@ -886,7 +886,7 @@ fn f_sigma_despali16(sigma: f64, delta_c: f64, delta_m: f64, delta_vir_m: f64) -
 #[inline]
 fn dj19_ln_g_and_deriv(x: f64, exp_p: f64) -> (f64, f64) {
     let xp1 = 1.0 + x;
-    let gx = (xp1.ln() - x / xp1).max(1e-12);
+    let gx = crate::profiles::nfw_mass_fn(x).max(1e-12);
     let ln_g = x.ln() - exp_p * gx.ln();
     let dln_g = 1.0 / x - exp_p * x / (xp1 * xp1 * gx);
     (ln_g, dln_g)
@@ -1037,7 +1037,7 @@ fn c200c_dutton14(mass_h_msun: f64, z: f64) -> f64 {
 /// `delta_c_from` and `delta_c_to` (Hu & Kravtsov 2003).
 /// Returns `(c_to, r_to_over_r_from, m_to_over_m_from)`.
 fn convert_nfw_overdensity(c_from: f64, delta_c_from: f64, delta_c_to: f64) -> (f64, f64, f64) {
-    let g_nfw = |c: f64| (1.0 + c).ln() - c / (1.0 + c);
+    let g_nfw = crate::profiles::nfw_mass_fn;
     let f_nfw = |c: f64| g_nfw(c) / (c * c * c);
     let c_in = c_from.max(0.2);
     if (delta_c_to - delta_c_from).abs() < 1e-12 {
@@ -1513,7 +1513,7 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
 
     // NFW normalization: rho_s in (h^-1 Msun) / (h^-1 kpc)^3
     // Guarantees M_NFW(<R200c) == target_m200c and M_NFW(<R_mdef) == target_mass
-    let g_c = (1.0 + target_c200c).ln() - target_c200c / (1.0 + target_c200c);
+    let g_c = crate::profiles::nfw_mass_fn(target_c200c);
     let rho_s_nfw = target_m200c / (4.0 * PI * rs_kpc_h.powi(3) * g_c.max(1e-8));
 
     // Einasto shape parameter alpha_E(nu) (Gao et al. 2008) & mass normalization
