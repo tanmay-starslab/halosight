@@ -1122,6 +1122,13 @@ function bootstrap(): void {
 
   const labsHubActions: LabsHubActions = {};
 
+  let openSettingsModal: () => void = () => {};
+  let setUiMode: (mode: UiMode, opts?: { silentToast?: boolean }) => void = (mode) => {
+    store.setUiMode(mode);
+  };
+  let statusBarRef: StatusBar | null = null;
+  let fitsWorkspaceRef: FitsWorkspace | null = null;
+
   const rail = new ScaleRail({
     onOpenLabsHub: () => openLabsHub(),
     labActions: labsHubActions,
@@ -1130,6 +1137,8 @@ function bootstrap(): void {
     onOpenBlindFinder: () => openBlindFinder(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenRemoteCompute: () => openRemoteCompute(),
+    onOpenSettings: () => openSettingsModal(),
+    onSelectWorkspace: (ws) => activateWorkspace(ws),
   });
   const viewport = new Viewport3D();
   volumeDecodeClient.warmup();
@@ -1137,15 +1146,11 @@ function bootstrap(): void {
   const spectra = new SpectraPane({
     onIonFocusChange: (ionId) => {
       spectra.getAnalysisView().setSelectedIon(ionId);
+      statusBarRef?.setSpectraState({ activeIon: ionId });
     },
     onOpenExplainer: () => openSpectrumExplainer(),
     onClearSalsaSightlines: () => viewport.clearSalsaSightlines(),
   });
-
-  let openSettingsModal: () => void = () => {};
-  let setUiMode: (mode: UiMode, opts?: { silentToast?: boolean }) => void = (mode) => {
-    store.setUiMode(mode);
-  };
 
   const header = new TopHeader({
     onRecenter: () => viewport.recenterCamera(),
@@ -1312,7 +1317,54 @@ function bootstrap(): void {
 
   const split = new SplitPane(viewport.el, spectra.el, handleResize);
   activityStore.setApiBase(API_BASE);
-  const statusBar = new StatusBar();
+  const statusBar = new StatusBar({
+    onSaveSnapshot: () => viewport.exportSnapshotPng(),
+    onCycleProjectionAxis: (nextAxis) => {
+      const axisSelect = fitsWorkspaceRef?.el.querySelector<HTMLSelectElement>(
+        'select[data-slot="axis-select"], [data-fits-axis]',
+      );
+      if (axisSelect) {
+        axisSelect.value = nextAxis.toLowerCase();
+        axisSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    },
+    onToggleLive3DSync: () => fitsWorkspaceRef?.toggleLiveSync(),
+    onTogglePvSlit: () => {
+      fitsWorkspaceRef?.el
+        .querySelector<HTMLButtonElement>('[data-obs2d-tool="slit"], [data-tool="slit"]')
+        ?.click();
+    },
+    onExportFits: () => {
+      fitsWorkspaceRef?.el.querySelector<HTMLButtonElement>('[data-action="export-fits"]')?.click();
+    },
+    onExportMapPng: () => {
+      fitsWorkspaceRef?.el.querySelector<HTMLButtonElement>('[data-action="export-png"]')?.click();
+    },
+    onToggleSpectraFrame: (nextFrame) => {
+      const frameBtn = spectra.el.querySelector<HTMLButtonElement>(
+        '[data-action="toggle-frame"], [data-spectra-frame]',
+      );
+      if (frameBtn) {
+        frameBtn.click();
+      } else {
+        showToast(
+          'Wavelength Frame',
+          nextFrame === 'obs' ? 'Observed frame display active' : 'Rest frame display active',
+        );
+      }
+    },
+    onOpenVoigtLab: () => openVoigtLab(),
+    onExportSpectraCsv: () => spectra.exportCsv(),
+    onOpenCommandPalette: () => {
+      store.closeAllModals();
+      store.patch({ paletteOpen: true });
+    },
+    onOpenMacroRecorder: () => openMacroRecorder('ipynb'),
+  });
+  statusBarRef = statusBar;
+  viewport.onTelemetry(({ fps, renderer }) => {
+    statusBar.setTelemetry({ fps, renderer });
+  });
   const bgActivityDrawer = new BackgroundActivityDrawer(activityStore);
   bgActivityDrawer.attachTrigger(statusBar.getActivityTriggerEl());
   root.appendChild(bgActivityDrawer.el);
@@ -5661,6 +5713,7 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
     onFitsChange: (fitsPath) => syncActiveFitsPath(fitsPath),
   });
+  fitsWorkspaceRef = fitsWorkspace;
   const studioWorkspace = new StudioWorkspace({
     actions: labsHubModal.getActions(),
   });

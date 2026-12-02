@@ -23,9 +23,11 @@ import {
   shortcutsStore,
 } from '../state/shortcutsStore';
 import { store } from '../state/store';
+import { workspaceRouter, type WorkspaceId } from '../state/workspaceRouter';
 import type { CatalogSortId, CosmicObject, ScaleId, StudioState } from '../types';
 import { formatCatalogMassHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import { tactileSound } from '../utils/tactileSound';
 import { iconSvg } from './IconSprite';
 
 const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
@@ -35,6 +37,20 @@ const STAR_FILLED_SVG = iconSvg('star-filled', 13);
 const CHECK_MARK_SVG =
   '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6.2 5 8.7 9.5 3.5"/></svg>';
 const HEX_LOCAL_SVG = iconSvg('hex', 12, 'obj-local-icon');
+const ACTIVITY_EXPLORE_SVG =
+  '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><polygon points="10.4,5.6 9.1,9.1 5.6,10.4 6.9,6.9"/></svg>';
+const ACTIVITY_LAYERS_SVG =
+  '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 13.8 5.4 8 8.6 2.2 5.4Z"/><path d="M2.2 8.4 8 11.6 13.8 8.4"/><path d="M2.2 11.2 8 14.2 13.8 11.2"/></svg>';
+const ACTIVITY_KEYBOARD_SVG =
+  '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.6" y="3.4" width="12.8" height="9.2" rx="1.8"/><path d="M4.2 6.4h.01M6.7 6.4h.01M9.3 6.4h.01M11.8 6.4h.01M4.2 8.7h.01M6.7 8.7h.01M9.3 8.7h.01M11.8 8.7h.01M5.2 10.6h5.6"/></svg>';
+
+export type ActivityRailSection =
+  | 'explore'
+  | 'render3d'
+  | 'layers'
+  | 'labs'
+  | 'favorites'
+  | 'shortcuts';
 
 const CATEGORY_SHORT_LABELS: Readonly<Record<string, string>> = Object.fromEntries(
   LABS_HUB_CATEGORIES.map((c) => [c.id, c.label]),
@@ -48,6 +64,9 @@ export interface ScaleRailActions {
   onOpenBlindFinder?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenRemoteCompute?: () => void;
+  onOpenSettings?: () => void;
+  onSelectWorkspace?: (ws: WorkspaceId) => void;
+  onFocusLayers?: () => void;
 }
 
 export type ScaleRailOptions = ScaleRailActions;
@@ -133,7 +152,12 @@ export class ScaleRail {
   private shortcutsCountEl!: HTMLElement;
   private resetShortcutsBtn!: HTMLButtonElement;
   private shortcutsPickerListEl!: HTMLElement;
+  private shortcutsSectionEl!: HTMLElement;
+  private activityBtns = new Map<ActivityRailSection, HTMLButtonElement>();
+  private themeToggleBtn!: HTMLButtonElement;
+  private soundToggleBtn!: HTMLButtonElement;
 
+  private activeActivity: ActivityRailSection = 'explore';
   private favorites: Set<string>;
   private favoritesVersion = 0;
   private massBand: MassBandId = 'ALL';
@@ -150,6 +174,8 @@ export class ScaleRail {
   private pendingFocusObjectId: string | null = null;
   private unsubStore: (() => void) | null = null;
   private unsubShortcuts: (() => void) | null = null;
+  private unsubSound: (() => void) | null = null;
+  private unsubWorkspace: (() => void) | null = null;
   private readonly onWindowStorage = (ev: StorageEvent): void => {
     if (ev.key === FAVORITES_STORAGE_KEY) {
       this.favorites = readSavedFavorites();
@@ -164,15 +190,23 @@ export class ScaleRail {
     this.opts = opts;
     this.favorites = readSavedFavorites();
     this.el = document.createElement('aside');
+    this.el.id = 'cgs-scale-rail';
     this.el.className = 'scale-rail';
+    this.el.setAttribute('aria-label', 'Workbench Activity Rail and Catalog');
     this.render();
     this.renderShortcuts();
     this.sync(store.get());
+    this.syncSoundButton(tactileSound.isEnabled());
+    this.syncActivityHighlight(workspaceRouter.getActive(), store.get());
     this.unsubStore = store.subscribe((state) => this.sync(state));
     this.unsubShortcuts = shortcutsStore.subscribe(() => {
       this.renderShortcuts();
       if (this.customizeOpen) this.renderShortcutPicker();
     });
+    this.unsubSound = tactileSound.subscribe((enabled) => this.syncSoundButton(enabled));
+    this.unsubWorkspace = workspaceRouter.subscribe((ws) =>
+      this.syncActivityHighlight(ws, store.get()),
+    );
     window.addEventListener('storage', this.onWindowStorage);
   }
 
@@ -192,179 +226,334 @@ export class ScaleRail {
 
   private render(): void {
     this.el.innerHTML = `
-      <div class="rail-scale-header">
-        <div class="rail-scale-pills" data-slot="scales" role="group" aria-label="Cosmic scales"></div>
-        <button
-          type="button"
-          class="icon-btn-flat rail-collapse-btn"
-          data-action="collapse"
-          data-tip-title="Collapse or Expand Sidebar"
-          data-tip="Toggle the Cosmic Atlas rail between full catalog view and compact 48px scale strip."
-          data-tip-shortcut="⌘B"
-          aria-label="Toggle Object Sidebar"
-        >
-          ${iconSvg('chevron-left', 14)}
-        </button>
-      </div>
-
-      <div class="rail-body rail-hide-collapsed">
-        <section class="rail-selector-panel" aria-label="Object selector">
-          <input
-            type="search"
-            class="studio-input"
-            data-slot="object-search"
-            placeholder="Search halo, suite, cluster…"
-            data-tip-title="Filter Atlas Objects"
-            data-tip="Filter objects by subhalo ID, simulation suite, name, or mass. Press Esc to clear."
+      <nav class="rail-activity-strip" aria-label="Activity Bar">
+        <div class="rail-activity-top" role="group" aria-label="Primary activities">
+          <button
+            type="button"
+            class="rail-activity-btn active"
+            data-activity="explore"
+            aria-label="Explore Catalog"
+            aria-pressed="true"
+            data-tooltip="Explore Catalog"
+            data-tip-title="Explore Catalog"
+            data-tip="Browse multi-scale cosmic halos, clusters, and local snapshots."
             data-tip-placement="right"
-            aria-label="Filter objects"
-          />
-
-          <div class="rail-filter-bar" data-slot="filter-bar">
-            <select
-              class="rail-select"
-              data-suite-filter
-              data-slot="suite-select"
-              data-tip-title="Filter by Simulation Suite"
-              data-tip="Restrict objects to a specific hydrodynamic suite."
-              data-tip-placement="right"
-              aria-label="Filter by simulation suite"
-            >
-              <option value="ALL">All Suites</option>
-            </select>
-            <button
-              type="button"
-              class="rail-saved-btn suite-pill-saved"
-              data-favorites-toggle
-              data-suite="${FAVORITES_DATA_SUITE}"
-              data-slot="favorites-toggle"
-              aria-pressed="false"
-              data-tip-title="Bookmarked Saved Objects"
-              data-tip="Toggle cross-scale view of your starred favorite halos, clusters, and local snapshots."
-              data-tip-shortcut="F"
-              data-tip-placement="right"
-            >${STAR_FILLED_SVG}<span>Saved (0)</span></button>
-          </div>
-
-          <div class="rail-param-bar" data-slot="param-bar">
-            <select
-              class="rail-select"
-              data-slot="mass-select"
-              data-tip-title="Filter by Mass Regime"
-              data-tip="Filter objects by stellar or virial halo mass band."
-              data-tip-placement="right"
-              aria-label="Filter by mass"
-            >
-              <option value="ALL">All Masses</option>
-            </select>
-            <select
-              class="rail-sort-select"
-              data-slot="sort-select"
-              data-tip-title="Sort Atlas Objects"
-              data-tip="Order catalog objects by default curated sequence, mass, redshift, or name."
-              aria-label="Sort objects"
-            >
-              <option value="default">Default</option>
-              <option value="mass-desc">Mass ↓</option>
-              <option value="mass-asc">Mass ↑</option>
-              <option value="redshift-desc">Redshift ↓</option>
-              <option value="name-asc">Name</option>
-            </select>
-          </div>
-
-          <div class="rail-object-picker-row">
-            <select
-              class="rail-object-select"
-              data-slot="object-select"
-              aria-label="Select catalog object"
-            ></select>
-          </div>
-
-          <div class="rail-objects-header">
-            <span class="rail-object-count" data-slot="object-count">507 galaxies</span>
-            <div class="rail-header-actions">
-              <button
-                type="button"
-                class="rail-text-btn"
-                data-action="reset-filters"
-                hidden
-                aria-label="Reset object filters"
-              >Reset</button>
-              <button
-                type="button"
-                class="rail-text-btn"
-                data-action="toggle-browse"
-                aria-expanded="false"
-                aria-controls="rail-browse-listbox"
-              >Browse</button>
-            </div>
-          </div>
-
-          <div
-            id="rail-browse-listbox"
-            class="rail-object-list"
-            data-slot="object-list"
-            role="listbox"
-            aria-label="Catalog objects"
-            hidden
-          ></div>
-
-          <div class="rail-active-card" data-slot="active-card" aria-label="Active object summary"></div>
-        </section>
-
-        <section class="rail-quick-shortcuts" aria-label="Quick Shortcuts">
-          <div class="rail-shortcuts-head-row">
-            <span class="rail-shortcuts-head">Quick Shortcuts</span>
-            <button
-              type="button"
-              class="rail-text-btn rail-customize-btn"
-              data-action="customize-shortcuts"
-              aria-expanded="false"
-              aria-controls="rail-shortcuts-customizer"
-              data-tip-title="Customize Quick Shortcuts"
-              data-tip="Pin or unpin any of the ${LABS_HUB_CATALOG.length} registered labs to your sidebar."
-              data-tip-placement="right"
-            >Customize</button>
-          </div>
-          <div class="rail-shortcuts-grid" data-slot="shortcuts-grid"></div>
-          <div
-            id="rail-shortcuts-customizer"
-            class="rail-shortcuts-customizer"
-            data-slot="shortcuts-customizer"
-            hidden
           >
+            ${ACTIVITY_EXPLORE_SVG}
+          </button>
+          <button
+            type="button"
+            class="rail-activity-btn"
+            data-activity="render3d"
+            aria-label="3D Render Studio"
+            aria-pressed="false"
+            data-tooltip="3D Render Studio"
+            data-tip-title="3D Render Studio"
+            data-tip="Focus interactive 3D volume ray-marching and camera presets."
+            data-tip-placement="right"
+          >
+            ${iconSvg('ifu-cube', 16)}
+          </button>
+          <button
+            type="button"
+            class="rail-activity-btn"
+            data-activity="layers"
+            aria-label="Layers and Sightlines"
+            aria-pressed="false"
+            data-tooltip="Layers and Sightlines"
+            data-tip-title="Layers and Sightlines"
+            data-tip="Toggle 3D sightline ray and inspect active physical layers."
+            data-tip-placement="right"
+          >
+            ${ACTIVITY_LAYERS_SVG}
+          </button>
+          <button
+            type="button"
+            class="rail-activity-btn"
+            data-activity="labs"
+            aria-label="Labs and 30 Toolkits"
+            aria-pressed="false"
+            data-tooltip="Labs and 30 Toolkits (⌘⇧L)"
+            data-tip-title="Labs and 30 Toolkits"
+            data-tip="Open the Labs Hub and 30 astrophysics analysis toolkits."
+            data-tip-shortcut="⌘⇧L"
+            data-tip-placement="right"
+          >
+            ${iconSvg('sliders', 16)}
+          </button>
+          <button
+            type="button"
+            class="rail-activity-btn"
+            data-activity="favorites"
+            aria-label="Starred Favorites"
+            aria-pressed="false"
+            data-tooltip="Starred Favorites (F)"
+            data-tip-title="Starred Favorites"
+            data-tip="Filter the catalog to your bookmarked objects."
+            data-tip-shortcut="F"
+            data-tip-placement="right"
+          >
+            ${iconSvg('star', 16)}
+          </button>
+          <button
+            type="button"
+            class="rail-activity-btn"
+            data-activity="shortcuts"
+            aria-label="Quick Shortcuts"
+            aria-pressed="false"
+            data-tooltip="Quick Shortcuts"
+            data-tip-title="Quick Shortcuts"
+            data-tip="Jump to your pinned labs and customize sidebar shortcuts."
+            data-tip-placement="right"
+          >
+            ${iconSvg('pin', 16)}
+          </button>
+        </div>
+
+        <div class="rail-activity-bottom" role="group" aria-label="Workbench utilities">
+          <button
+            type="button"
+            class="rail-activity-btn rail-utility-btn"
+            data-rail-util="command-palette"
+            aria-label="Command Palette"
+            data-tooltip="Command Palette (⌘K)"
+            data-tip-title="Command Palette"
+            data-tip="Search objects, labs, and workbench commands."
+            data-tip-shortcut="⌘K"
+            data-tip-placement="right"
+          >
+            ${iconSvg('search', 15)}
+          </button>
+          <button
+            type="button"
+            class="rail-activity-btn rail-utility-btn"
+            data-rail-util="keyboard-shortcuts"
+            aria-label="Keyboard Shortcuts"
+            data-tooltip="Keyboard Shortcuts (?)"
+            data-tip-title="Keyboard Shortcuts"
+            data-tip="View all keyboard shortcuts."
+            data-tip-shortcut="?"
+            data-tip-placement="right"
+          >
+            ${ACTIVITY_KEYBOARD_SVG}
+          </button>
+          <button
+            type="button"
+            class="rail-activity-btn rail-utility-btn"
+            data-rail-util="toggle-sound"
+            aria-label="Enable Tactile Sound"
+            aria-pressed="false"
+            data-tooltip="Tactile Sound: Off"
+            data-tip-title="Tactile Sound"
+            data-tip="Toggle subtle WebAudio micro-click feedback."
+            data-tip-placement="right"
+          >
+            ${iconSvg('sound-off', 15)}
+          </button>
+          <button
+            type="button"
+            class="rail-activity-btn rail-utility-btn"
+            data-rail-util="toggle-theme"
+            aria-label="Switch to light theme"
+            data-tooltip="Switch to light theme (T)"
+            data-tip-title="Switch to light theme"
+            data-tip-shortcut="T"
+            data-tip-placement="right"
+          >
+            ${iconSvg('sun', 15)}
+          </button>
+          <button
+            type="button"
+            class="rail-activity-btn rail-utility-btn"
+            data-rail-util="open-help"
+            aria-label="Help and Guide"
+            data-tooltip="Help and Documentation"
+            data-tip-title="Help and Guide"
+            data-tip="Open Quickstart documentation and data credits."
+            data-tip-placement="right"
+          >
+            ${iconSvg('help', 15)}
+          </button>
+          <button
+            type="button"
+            class="rail-activity-btn rail-utility-btn"
+            data-rail-util="open-settings"
+            aria-label="Settings"
+            data-tooltip="Settings (⌘,)"
+            data-tip-title="Settings"
+            data-tip="Configure appearance, accents, audio, and compute preferences."
+            data-tip-shortcut="⌘,"
+            data-tip-placement="right"
+          >
+            ${iconSvg('settings', 15)}
+          </button>
+        </div>
+      </nav>
+
+      <div class="rail-drawer rail-hide-collapsed">
+        <div class="rail-scale-header">
+          <div class="rail-scale-pills" data-slot="scales" role="group" aria-label="Cosmic scales"></div>
+        </div>
+
+        <div class="rail-body">
+          <section class="rail-selector-panel" aria-label="Object selector">
             <input
               type="search"
-              class="studio-input rail-shortcuts-search"
-              data-slot="shortcuts-search"
-              placeholder="Filter ${LABS_HUB_CATALOG.length} labs…"
-              aria-label="Filter labs to pin"
+              class="studio-input"
+              data-slot="object-search"
+              placeholder="Search halo, suite, cluster…"
+              data-tip-title="Filter Atlas Objects"
+              data-tip="Filter objects by subhalo ID, simulation suite, name, or mass. Press Esc to clear."
+              data-tip-placement="right"
+              aria-label="Filter objects"
             />
-            <div class="rail-customizer-meta">
-              <span class="rail-customizer-count" data-slot="shortcuts-pinned-count"></span>
-              <div class="rail-customizer-actions">
+
+            <div class="rail-filter-bar" data-slot="filter-bar">
+              <select
+                class="rail-select"
+                data-suite-filter
+                data-slot="suite-select"
+                data-tip-title="Filter by Simulation Suite"
+                data-tip="Restrict objects to a specific hydrodynamic suite."
+                data-tip-placement="right"
+                aria-label="Filter by simulation suite"
+              >
+                <option value="ALL">All Suites</option>
+              </select>
+              <button
+                type="button"
+                class="rail-saved-btn suite-pill-saved"
+                data-favorites-toggle
+                data-suite="${FAVORITES_DATA_SUITE}"
+                data-slot="favorites-toggle"
+                aria-pressed="false"
+                data-tip-title="Bookmarked Saved Objects"
+                data-tip="Toggle cross-scale view of your starred favorite halos, clusters, and local snapshots."
+                data-tip-shortcut="F"
+                data-tip-placement="right"
+              >${STAR_FILLED_SVG}<span>Saved (0)</span></button>
+            </div>
+
+            <div class="rail-param-bar" data-slot="param-bar">
+              <select
+                class="rail-select"
+                data-slot="mass-select"
+                data-tip-title="Filter by Mass Regime"
+                data-tip="Filter objects by stellar or virial halo mass band."
+                data-tip-placement="right"
+                aria-label="Filter by mass"
+              >
+                <option value="ALL">All Masses</option>
+              </select>
+              <select
+                class="rail-sort-select"
+                data-slot="sort-select"
+                data-tip-title="Sort Atlas Objects"
+                data-tip="Order catalog objects by default curated sequence, mass, redshift, or name."
+                aria-label="Sort objects"
+              >
+                <option value="default">Default</option>
+                <option value="mass-desc">Mass ↓</option>
+                <option value="mass-asc">Mass ↑</option>
+                <option value="redshift-desc">Redshift ↓</option>
+                <option value="name-asc">Name</option>
+              </select>
+            </div>
+
+            <div class="rail-object-picker-row">
+              <select
+                class="rail-object-select"
+                data-slot="object-select"
+                aria-label="Select catalog object"
+              ></select>
+            </div>
+
+            <div class="rail-objects-header">
+              <span class="rail-object-count" data-slot="object-count">507 galaxies</span>
+              <div class="rail-header-actions">
                 <button
                   type="button"
                   class="rail-text-btn"
-                  data-action="reset-shortcuts"
-                  aria-label="Reset quick shortcuts to defaults"
+                  data-action="reset-filters"
+                  hidden
+                  aria-label="Reset object filters"
                 >Reset</button>
                 <button
                   type="button"
                   class="rail-text-btn"
-                  data-action="close-customizer"
-                  aria-label="Close shortcut customizer"
-                >Done</button>
+                  data-action="toggle-browse"
+                  aria-expanded="false"
+                  aria-controls="rail-browse-listbox"
+                >Browse</button>
               </div>
             </div>
+
             <div
-              class="rail-shortcuts-picker-list"
-              data-slot="shortcuts-picker-list"
-              role="group"
-              aria-label="Available labs"
+              id="rail-browse-listbox"
+              class="rail-object-list"
+              data-slot="object-list"
+              role="listbox"
+              aria-label="Catalog objects"
+              hidden
             ></div>
-          </div>
-        </section>
+
+            <div class="rail-active-card" data-slot="active-card" aria-label="Active object summary"></div>
+          </section>
+
+          <section class="rail-quick-shortcuts" data-slot="shortcuts-section" aria-label="Quick Shortcuts">
+            <div class="rail-shortcuts-head-row">
+              <span class="rail-shortcuts-head">Quick Shortcuts</span>
+              <button
+                type="button"
+                class="rail-text-btn rail-customize-btn"
+                data-action="customize-shortcuts"
+                aria-expanded="false"
+                aria-controls="rail-shortcuts-customizer"
+                data-tip-title="Customize Quick Shortcuts"
+                data-tip="Pin or unpin any of the ${LABS_HUB_CATALOG.length} registered labs to your sidebar."
+                data-tip-placement="right"
+              >Customize</button>
+            </div>
+            <div class="rail-shortcuts-grid" data-slot="shortcuts-grid"></div>
+            <div
+              id="rail-shortcuts-customizer"
+              class="rail-shortcuts-customizer"
+              data-slot="shortcuts-customizer"
+              hidden
+            >
+              <input
+                type="search"
+                class="studio-input rail-shortcuts-search"
+                data-slot="shortcuts-search"
+                placeholder="Filter ${LABS_HUB_CATALOG.length} labs…"
+                aria-label="Filter labs to pin"
+              />
+              <div class="rail-customizer-meta">
+                <span class="rail-customizer-count" data-slot="shortcuts-pinned-count"></span>
+                <div class="rail-customizer-actions">
+                  <button
+                    type="button"
+                    class="rail-text-btn"
+                    data-action="reset-shortcuts"
+                    aria-label="Reset quick shortcuts to defaults"
+                  >Reset</button>
+                  <button
+                    type="button"
+                    class="rail-text-btn"
+                    data-action="close-customizer"
+                    aria-label="Close shortcut customizer"
+                  >Done</button>
+                </div>
+              </div>
+              <div
+                class="rail-shortcuts-picker-list"
+                data-slot="shortcuts-picker-list"
+                role="group"
+                aria-label="Available labs"
+              ></div>
+            </div>
+          </section>
+        </div>
       </div>
     `;
 
@@ -380,6 +569,7 @@ export class ScaleRail {
     this.activeCardEl = this.el.querySelector('[data-slot="active-card"]')!;
     this.searchInput = this.el.querySelector('[data-slot="object-search"]')!;
     this.sortSelect = this.el.querySelector('[data-slot="sort-select"]')!;
+    this.shortcutsSectionEl = this.el.querySelector('[data-slot="shortcuts-section"]')!;
     this.shortcutsGridEl = this.el.querySelector('[data-slot="shortcuts-grid"]')!;
     this.customizeBtn = this.el.querySelector('[data-action="customize-shortcuts"]')!;
     this.customizerEl = this.el.querySelector('[data-slot="shortcuts-customizer"]')!;
@@ -387,10 +577,45 @@ export class ScaleRail {
     this.shortcutsCountEl = this.el.querySelector('[data-slot="shortcuts-pinned-count"]')!;
     this.resetShortcutsBtn = this.el.querySelector('[data-action="reset-shortcuts"]')!;
     this.shortcutsPickerListEl = this.el.querySelector('[data-slot="shortcuts-picker-list"]')!;
+    this.themeToggleBtn = this.el.querySelector('[data-rail-util="toggle-theme"]')!;
+    this.soundToggleBtn = this.el.querySelector('[data-rail-util="toggle-sound"]')!;
 
-    this.el.querySelector('[data-action="collapse"]')?.addEventListener('click', () => {
-      uisfx.play('click');
-      store.patch({ railCollapsed: !store.get().railCollapsed });
+    this.el.querySelectorAll<HTMLButtonElement>('[data-activity]').forEach((btn) => {
+      const section = btn.dataset.activity as ActivityRailSection;
+      this.activityBtns.set(section, btn);
+      btn.addEventListener('click', () => this.handleActivityClick(section));
+    });
+
+    this.el.querySelector('[data-rail-util="command-palette"]')?.addEventListener('click', () => {
+      tactileSound.playClick();
+      store.closeAllModals();
+      store.patch({ paletteOpen: true });
+    });
+
+    this.el.querySelector('[data-rail-util="keyboard-shortcuts"]')?.addEventListener('click', () => {
+      tactileSound.playClick();
+      store.openHelp('shortcuts');
+    });
+
+    this.soundToggleBtn.addEventListener('click', () => {
+      const next = tactileSound.toggle();
+      this.syncSoundButton(next);
+    });
+
+    this.themeToggleBtn.addEventListener('click', () => {
+      tactileSound.playClick();
+      const cur = store.get().theme;
+      store.patch({ theme: cur === 'dark' ? 'light' : 'dark' });
+    });
+
+    this.el.querySelector('[data-rail-util="open-help"]')?.addEventListener('click', () => {
+      tactileSound.playClick();
+      store.openHelp('quickstart');
+    });
+
+    this.el.querySelector('[data-rail-util="open-settings"]')?.addEventListener('click', () => {
+      tactileSound.playClick();
+      this.opts.onOpenSettings?.();
     });
 
     this.searchInput.addEventListener('input', () => {
@@ -490,6 +715,104 @@ export class ScaleRail {
         }
       }
     });
+  }
+
+  private handleActivityClick(section: ActivityRailSection): void {
+    const st = store.get();
+    tactileSound.playTab();
+    this.activeActivity = section;
+    this.updateActivityButtons();
+
+    switch (section) {
+      case 'explore':
+        if (st.railCollapsed) {
+          store.patch({ railCollapsed: false });
+        }
+        if (isFavoritesFilter(st.suiteFilter)) {
+          store.patch({ suiteFilter: 'ALL' });
+        }
+        this.searchInput.focus();
+        break;
+      case 'render3d':
+        this.opts.onSelectWorkspace?.('cgm');
+        if (st.layoutMode === 'spectra') {
+          store.patch({ layoutMode: 'split' });
+        }
+        break;
+      case 'layers':
+        this.opts.onSelectWorkspace?.('cgm');
+        if (this.opts.onFocusLayers) {
+          this.opts.onFocusLayers();
+        } else {
+          store.updateLayers({ sightline: !st.layers.sightline });
+        }
+        break;
+      case 'labs':
+        if (this.opts.onSelectWorkspace) {
+          this.opts.onSelectWorkspace('studio');
+        } else {
+          this.opts.onOpenLabsHub?.();
+        }
+        break;
+      case 'favorites': {
+        if (st.railCollapsed) {
+          store.patch({ railCollapsed: false });
+        }
+        const nextFilter = isFavoritesFilter(st.suiteFilter) ? 'ALL' : SAVED_SUITE_FILTER;
+        store.patch({ suiteFilter: nextFilter });
+        break;
+      }
+      case 'shortcuts':
+        if (st.railCollapsed) {
+          store.patch({ railCollapsed: false });
+        }
+        if (typeof this.shortcutsSectionEl?.scrollIntoView === 'function') {
+          this.shortcutsSectionEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+        break;
+    }
+  }
+
+  private updateActivityButtons(): void {
+    for (const [key, btn] of this.activityBtns) {
+      const isActive = key === this.activeActivity;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-pressed', String(isActive));
+    }
+  }
+
+  private syncActivityHighlight(ws: WorkspaceId, state: StudioState): void {
+    if (isFavoritesFilter(state.suiteFilter)) {
+      this.activeActivity = 'favorites';
+    } else if (ws === 'studio') {
+      this.activeActivity = 'labs';
+    } else if (ws === 'cgm' && state.railCollapsed) {
+      this.activeActivity = 'render3d';
+    } else if (this.activeActivity === 'labs' || this.activeActivity === 'favorites') {
+      this.activeActivity = 'explore';
+    }
+    this.updateActivityButtons();
+  }
+
+  private syncSoundButton(enabled: boolean): void {
+    if (!this.soundToggleBtn) return;
+    this.soundToggleBtn.innerHTML = iconSvg(enabled ? 'sound-on' : 'sound-off', 15);
+    this.soundToggleBtn.classList.toggle('is-on', enabled);
+    this.soundToggleBtn.setAttribute('aria-pressed', String(enabled));
+    const label = enabled ? 'Disable Tactile Sound' : 'Enable Tactile Sound';
+    this.soundToggleBtn.setAttribute('aria-label', label);
+    this.soundToggleBtn.dataset.tooltip = enabled ? 'Tactile Sound: On' : 'Tactile Sound: Off';
+    this.soundToggleBtn.dataset.tipTitle = enabled ? 'Tactile Sound: On' : 'Tactile Sound: Off';
+  }
+
+  private syncThemeButton(theme: StudioState['theme']): void {
+    if (!this.themeToggleBtn) return;
+    const isDark = theme === 'dark';
+    const label = isDark ? 'Switch to light theme' : 'Switch to dark theme';
+    this.themeToggleBtn.innerHTML = iconSvg(isDark ? 'sun' : 'moon', 15);
+    this.themeToggleBtn.setAttribute('aria-label', label);
+    this.themeToggleBtn.dataset.tooltip = `${label} (T)`;
+    this.themeToggleBtn.dataset.tipTitle = label;
   }
 
   private setCustomizeOpen(open: boolean): void {
@@ -622,20 +945,20 @@ export class ScaleRail {
 
     this.activeCardEl.innerHTML = `
       <div class="rail-active-head">
-        <span class="rail-active-name" title="${safeName}">${isLocal ? `${HEX_LOCAL_SVG} ` : ''}${safeName}</span>
+        <span class="rail-active-name" data-tooltip="${safeName}">${isLocal ? `${HEX_LOCAL_SVG} ` : ''}${safeName}</span>
         <button
           type="button"
           class="rail-fav-btn rail-active-fav${isFav ? ' is-fav' : ''}"
           data-action="toggle-active-fav"
           aria-pressed="${isFav}"
           aria-label="${isFav ? `Remove ${safeName} from saved objects` : `Save ${safeName} to favorites`}"
-          title="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
+          data-tooltip="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
         >${isFav ? STAR_FILLED_SVG : STAR_OUTLINE_SVG}</button>
       </div>
       <div class="rail-active-metrics">
         <div class="rail-metric">
           <span class="rail-metric-label">Suite</span>
-          <span class="rail-metric-val" title="${fullSuite}">${safeSuite}</span>
+          <span class="rail-metric-val" data-tooltip="${fullSuite}">${safeSuite}</span>
         </div>
         <div class="rail-metric">
           <span class="rail-metric-label">Redshift</span>
@@ -657,6 +980,8 @@ export class ScaleRail {
 
   private sync(state: StudioState): void {
     this.el.classList.toggle('collapsed', state.railCollapsed);
+    this.syncThemeButton(state.theme);
+    this.syncActivityHighlight(workspaceRouter.getActive(), state);
     if (this.searchInput.value !== state.searchQuery) {
       this.searchInput.value = state.searchQuery;
     }
@@ -891,12 +1216,12 @@ export class ScaleRail {
                 tabindex="-1"
                 aria-pressed="${isFav}"
                 aria-label="${isFav ? `Remove ${safeName} from saved objects` : `Save ${safeName} to favorites`}"
-                title="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
+                data-tooltip="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
               >${isFav ? STAR_FILLED_SVG : STAR_OUTLINE_SVG}</button>
             </div>
             <div class="object-meta obj-meta">
               ${scaleTag}
-              <span class="obj-suite" title="${safeSuite}">${safeSuite}</span>
+              <span class="obj-suite" data-tooltip="${safeSuite}">${safeSuite}</span>
               <span class="obj-z cgs-math"><var class="cgs-var">z</var> = ${obj.redshift.toFixed(1)}</span>
               <span class="obj-mass">${formattedMass}</span>
             </div>
@@ -992,6 +1317,10 @@ export class ScaleRail {
     this.unsubStore = null;
     this.unsubShortcuts?.();
     this.unsubShortcuts = null;
+    this.unsubSound?.();
+    this.unsubSound = null;
+    this.unsubWorkspace?.();
+    this.unsubWorkspace = null;
     window.removeEventListener('storage', this.onWindowStorage);
     this.el.remove();
   }

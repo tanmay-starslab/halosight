@@ -5,17 +5,15 @@ import { store } from '../state/store';
 import type { WorkspaceId } from '../state/workspaceRouter';
 import type { LayoutMode, StudioState, UiMode } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { tactileSound } from '../utils/tactileSound';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 import { WorkspaceBar } from './WorkspaceBar';
 
 export const GITHUB_REPO_URL = 'https://github.com/tanmay-starslab/halosight';
 
-const THEME_SUN_SVG = iconSvg('sun', 13);
-const THEME_MOON_SVG = iconSvg('moon', 13);
 const ASK_ICON_SVG = iconSvg('ask', 13);
-const SETTINGS_ICON_SVG = iconSvg('settings', 14);
-const SIDEBAR_ICON_SVG = iconSvg('sidebar', 14);
+const SIDEBAR_ICON_SVG = iconSvg('sidebar', 15);
 
 export interface TopHeaderActions {
   onRecenter: () => void;
@@ -186,8 +184,8 @@ export class TopHeader {
   readonly el: HTMLElement;
   private layoutBtns = new Map<LayoutMode, HTMLButtonElement>();
   private uiModeBtns = new Map<UiMode, HTMLButtonElement>();
+  private railToggleBtn!: HTMLButtonElement;
   private breadcrumbEl!: HTMLButtonElement;
-  private themeBtn!: HTMLButtonElement;
   private askBtn!: HTMLButtonElement;
   private computePillBtn!: HTMLButtonElement;
   private computePillLabelEl!: HTMLElement;
@@ -232,12 +230,16 @@ export class TopHeader {
     this.el.innerHTML = `
       <div class="header-left">
         <button
-          class="icon-btn-flat"
+          type="button"
+          class="icon-btn-flat header-sidebar-toggle"
           data-action="toggle-rail"
-          data-tip-title="Toggle Object Sidebar"
-          data-tip="Show or hide the object list."
+          data-tooltip="Toggle Sidebar (⌘B)"
+          data-tip-title="Toggle Sidebar"
+          data-tip="Show or hide the workbench catalog drawer."
           data-tip-shortcut="⌘B"
-          aria-label="Toggle Object Sidebar"
+          aria-label="Toggle Sidebar"
+          aria-controls="cgs-scale-rail"
+          aria-expanded="${String(!store.get().railCollapsed)}"
         >
           ${SIDEBAR_ICON_SVG}
         </button>
@@ -547,6 +549,7 @@ export class TopHeader {
           type="button"
           class="header-pill-btn header-ask-btn"
           data-action="toggle-ask"
+          data-tooltip="Ask about the current sightline (A)"
           data-tip-title="Ask about the current sightline"
           data-tip-shortcut="A"
           aria-label="Ask HaloSight"
@@ -554,26 +557,6 @@ export class TopHeader {
         >
           ${ASK_ICON_SVG}
           <span class="header-ask-label">Ask</span>
-        </button>
-
-        <button
-          class="icon-btn"
-          data-action="toggle-theme"
-          data-tip-title="Switch to light theme"
-          data-tip-shortcut="T"
-          aria-label="Switch to light theme"
-        >
-          ${THEME_SUN_SVG}
-        </button>
-
-        <button
-          class="icon-btn"
-          data-action="open-settings"
-          data-tip-title="Settings"
-          data-tip-shortcut="⌘,"
-          aria-label="Settings"
-        >
-          ${SETTINGS_ICON_SVG}
         </button>
       </div>
     `;
@@ -587,8 +570,8 @@ export class TopHeader {
       wsSlot.appendChild(this.workspaceBar.el);
     }
 
+    this.railToggleBtn = this.el.querySelector('[data-action="toggle-rail"]')!;
     this.breadcrumbEl = this.el.querySelector('[data-slot="breadcrumb"]')!;
-    this.themeBtn = this.el.querySelector('[data-action="toggle-theme"]')!;
     this.askBtn = this.el.querySelector('[data-action="toggle-ask"]')!;
     this.computePillBtn = this.el.querySelector('[data-slot="compute-pill"]')!;
     this.computePillLabelEl = this.el.querySelector('[data-slot="compute-pill-label"]')!;
@@ -607,7 +590,7 @@ export class TopHeader {
       this.uiModeBtns.set(mode, btn);
       btn.addEventListener('click', () => {
         if (store.get().uiMode !== mode) {
-          uisfx.play('select');
+          tactileSound.playTab();
           if (this.actions.onSetUiMode) {
             this.actions.onSetUiMode(mode);
           } else {
@@ -621,24 +604,15 @@ export class TopHeader {
       const mode = btn.dataset.layout as LayoutMode;
       this.layoutBtns.set(mode, btn);
       btn.addEventListener('click', () => {
-        if (store.get().layoutMode !== mode) uisfx.play('select');
+        if (store.get().layoutMode !== mode) tactileSound.playTab();
         store.patch({ layoutMode: mode });
       });
     });
 
-    this.themeBtn.addEventListener('click', () => {
-      uisfx.play('click');
-      const cur = store.get().theme;
-      store.patch({ theme: cur === 'dark' ? 'light' : 'dark' });
-    });
-
-    this.el.querySelector('[data-action="toggle-rail"]')?.addEventListener('click', () => {
-      uisfx.play('click');
-      store.patch({ railCollapsed: !store.get().railCollapsed });
-    });
-
-    this.el.querySelector('[data-action="open-settings"]')?.addEventListener('click', () => {
-      this.actions.onOpenSettings?.();
+    this.railToggleBtn.addEventListener('click', () => {
+      const nextCollapsed = !store.get().railCollapsed;
+      tactileSound.playToggle(!nextCollapsed);
+      store.patch({ railCollapsed: nextCollapsed });
     });
 
     this.askBtn?.addEventListener('click', () => {
@@ -1227,10 +1201,13 @@ export class TopHeader {
     `;
 
     const nextThemeLabel = state.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
-    if (this.themeBtn) {
-      this.themeBtn.innerHTML = state.theme === 'dark' ? THEME_SUN_SVG : THEME_MOON_SVG;
-      this.themeBtn.dataset.tipTitle = nextThemeLabel;
-      this.themeBtn.setAttribute('aria-label', nextThemeLabel);
+    if (this.railToggleBtn) {
+      const expanded = !state.railCollapsed;
+      this.railToggleBtn.setAttribute('aria-expanded', String(expanded));
+      const label = expanded ? 'Collapse Sidebar' : 'Expand Sidebar';
+      this.railToggleBtn.setAttribute('aria-label', label);
+      this.railToggleBtn.dataset.tooltip = `${label} (⌘B)`;
+      this.railToggleBtn.dataset.tipTitle = label;
     }
 
     const themeMenuLabel = this.el.querySelector('[data-label="theme-mode"]');
