@@ -283,6 +283,9 @@ enum Commands {
         /// Disable mock tidal stream particle spray.
         #[arg(long, default_value_t = false)]
         no_stream: bool,
+        /// Print local Python/JAX galax bridge status instead of running integration.
+        #[arg(long, default_value_t = false)]
+        status: bool,
         /// Emit full machine-readable JSON result.
         #[arg(long, default_value_t = false, conflicts_with = "python")]
         json: bool,
@@ -418,33 +421,36 @@ enum Commands {
     },
     /// Run Dual-Engine msaexp JWST NIRSpec MSA spectroscopy & redshift template fitting.
     Msaexp {
-        /// JWST NIRSpec grating/filter (prism_clear, g140m_f100lp, g235m_f170lp, g395m_f290lp).
-        #[arg(long, default_value = "prism_clear")]
-        grating: String,
+        /// JWST NIRSpec grating/filter override (prism_clear, g140m_f100lp, g235m_f170lp, g395m_f290lp).
+        #[arg(long)]
+        grating: Option<String>,
         /// Preset identifier (glass_z7_oiii, jades_gs_z14, gn_z11, ceers_z2_balmer, cosmos_z08_pa_alpha).
         #[arg(long, default_value = "glass_z7_oiii")]
         preset: String,
-        /// True redshift for synthetic NIRSpec MSA observation (0.05..=15.0).
-        #[arg(long, default_value_t = 7.20)]
-        redshift: f64,
-        /// Lower bound of redshift search grid (0.0..=14.9).
-        #[arg(long, default_value_t = 0.1)]
-        z_min: f64,
-        /// Upper bound of redshift search grid (0.1..=15.0).
-        #[arg(long, default_value_t = 15.0)]
-        z_max: f64,
-        /// Continuum SNR per pixel (2.0..=200.0).
-        #[arg(long, default_value_t = 18.0)]
-        snr: f64,
-        /// Nebular dust reddening E(B-V) in mag (0.0..=2.0).
-        #[arg(long, default_value_t = 0.12)]
-        dust_ebv: f64,
-        /// Emission-line strength scale factor (0.0..=10.0).
-        #[arg(long, default_value_t = 1.6)]
-        line_strength: f64,
-        /// Compact-source MSA shutter LSF scale factor (0.5..=2.5).
-        #[arg(long, default_value_t = 1.3)]
-        lsf_scale: f64,
+        /// True redshift override for synthetic NIRSpec MSA observation (0.05..=15.0).
+        #[arg(long)]
+        redshift: Option<f64>,
+        /// Lower bound override of redshift search grid (0.0..=14.9).
+        #[arg(long)]
+        z_min: Option<f64>,
+        /// Upper bound override of redshift search grid (0.1..=15.0).
+        #[arg(long)]
+        z_max: Option<f64>,
+        /// Continuum SNR per pixel override (2.0..=200.0).
+        #[arg(long)]
+        snr: Option<f64>,
+        /// Nebular dust reddening E(B-V) override in mag (0.0..=2.0).
+        #[arg(long)]
+        dust_ebv: Option<f64>,
+        /// Emission-line strength scale factor override (0.0..=10.0).
+        #[arg(long)]
+        line_strength: Option<f64>,
+        /// Compact-source MSA shutter LSF scale factor override (0.5..=2.5).
+        #[arg(long)]
+        lsf_scale: Option<f64>,
+        /// Print local Python msaexp bridge status instead of running template fitting.
+        #[arg(long, default_value_t = false)]
+        status: bool,
         /// Output full structured JSON result.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -484,42 +490,45 @@ enum Commands {
         /// Optional preset ID (mw_nfw_om, dwarf_hernquist_iso, cuspy_dehnen_cuddeford, cluster_plummer_tangential).
         #[arg(long)]
         preset: Option<String>,
-        /// Halo density profile: nfw, hernquist, dehnen, plummer.
-        #[arg(long, default_value = "nfw")]
-        profile: String,
-        /// Characteristic halo mass M_0 in M_sun.
-        #[arg(long, default_value_t = 1.0e12)]
-        mass_msun: f64,
-        /// Scale radius r_s in kpc.
-        #[arg(long, default_value_t = 16.0)]
-        r_s_kpc: f64,
-        /// Dehnen inner logarithmic slope gamma in [0, 2.5].
-        #[arg(long, default_value_t = 1.0)]
-        dehnen_gamma: f64,
-        /// Velocity anisotropy model: isotropic, osipkov_merritt, cuddeford.
-        #[arg(long, default_value = "osipkov_merritt")]
-        anisotropy: String,
-        /// Anisotropy transition radius r_a in kpc.
-        #[arg(long, default_value_t = 25.0)]
-        r_a_kpc: f64,
-        /// Central anisotropy beta_0 for Cuddeford model in [-0.5, 0.5].
-        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
-        beta_0: f64,
-        /// Phase-space / energy truncation radius r_t in kpc.
-        #[arg(long, default_value_t = 220.0)]
-        r_t_kpc: f64,
+        /// Halo density profile override: nfw, hernquist, dehnen, plummer.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Characteristic halo mass M_0 override in M_sun.
+        #[arg(long)]
+        mass_msun: Option<f64>,
+        /// Scale radius r_s override in kpc.
+        #[arg(long)]
+        r_s_kpc: Option<f64>,
+        /// Dehnen inner logarithmic slope gamma override in [0, 2.5].
+        #[arg(long)]
+        dehnen_gamma: Option<f64>,
+        /// Velocity anisotropy model override: isotropic, osipkov_merritt, cuddeford.
+        #[arg(long)]
+        anisotropy: Option<String>,
+        /// Anisotropy transition radius r_a override in kpc.
+        #[arg(long)]
+        r_a_kpc: Option<f64>,
+        /// Central anisotropy beta_0 override for Cuddeford model in [-0.5, 0.5].
+        #[arg(long, allow_hyphen_values = true)]
+        beta_0: Option<f64>,
+        /// Phase-space / energy truncation radius r_t override in kpc.
+        #[arg(long)]
+        r_t_kpc: Option<f64>,
         /// Disable smooth truncation taper approaching r_t.
         #[arg(long, default_value_t = false)]
         no_smooth_truncation: bool,
-        /// Number of radial profile bins (24..=160).
-        #[arg(long, default_value_t = 64)]
-        n_radial: usize,
-        /// Number of N-body IC particles to sample (64..=4000).
-        #[arg(long, default_value_t = 600)]
-        n_particles: usize,
-        /// Deterministic PRNG seed.
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
+        /// Number of radial profile bins override (24..=160).
+        #[arg(long)]
+        n_radial: Option<usize>,
+        /// Number of N-body IC particles override (64..=4000).
+        #[arg(long)]
+        n_particles: Option<usize>,
+        /// Deterministic PRNG seed override.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Print local Python/JAX PIANISTpy bridge status instead of solving.
+        #[arg(long, default_value_t = false)]
+        status: bool,
         /// Output full structured JSON payload instead of human-readable summary.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -700,6 +709,9 @@ enum Commands {
         /// Disable Levenberg-Marquardt fitting (synthesize model only).
         #[arg(long, default_value_t = false)]
         no_fit: bool,
+        /// Print local Python VoigtFit bridge status instead of running fitting.
+        #[arg(long, default_value_t = false)]
+        status: bool,
         /// Output publication-ready LaTeX component table.
         #[arg(long, default_value_t = false, conflicts_with_all = ["csv", "python", "json"])]
         latex: bool,
@@ -1862,13 +1874,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             r_s,
             stream_method,
             no_stream,
+            status,
             json,
             python,
         } => {
             use cgs_core::galax_toolkit::{
-                run_galax_toolkit, try_preset_request, GalaxIntegratorKind, StreamSprayMethod,
-                GALAX_PRESET_IDS,
+                detect_local_galax_bridge, run_galax_toolkit, try_preset_request,
+                GalaxIntegratorKind, StreamSprayMethod, GALAX_PRESET_IDS,
             };
+
+            if status {
+                let st = detect_local_galax_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!(
+                        "HaloSight Dual-Engine galax Status: {} (native={}, python_galax={})",
+                        st.native_engine, st.native_available, st.galax_installed
+                    );
+                }
+                return Ok(());
+            }
 
             let mut req = try_preset_request(&preset).ok_or_else(|| {
                 format!(
@@ -2357,26 +2383,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             dust_ebv,
             line_strength,
             lsf_scale,
+            status,
             json,
         } => {
-            let parsed_grating = cgs_core::msaexp_toolkit::NirspecGrating::from_str_loose(&grating)
+            if status {
+                let st = cgs_core::msaexp_toolkit::detect_local_msaexp_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!(
+                        "HaloSight Dual-Engine msaexp Status: {} (native={}, bridge={})",
+                        st.native_engine, st.native_available, st.python_bridge_available
+                    );
+                }
+                return Ok(());
+            }
+
+            let mut req = cgs_core::msaexp_toolkit::try_msaexp_preset_request(&preset)
                 .ok_or_else(|| {
+                    let valid: Vec<String> = cgs_core::msaexp_toolkit::msaexp_presets()
+                        .into_iter()
+                        .map(|p| p.id)
+                        .collect();
                     format!(
-                        "Unknown NIRSpec grating '{grating}'. Expected one of: prism_clear, g140m_f100lp, g235m_f170lp, g395m_f290lp"
+                        "Unknown msaexp preset '{preset}'. Expected one of: {}",
+                        valid.join(", ")
                     )
                 })?;
-            let req = cgs_core::msaexp_toolkit::MsaexpToolkitRequest {
-                preset_id: preset,
-                grating: parsed_grating,
-                true_redshift: redshift,
-                z_min,
-                z_max,
-                snr_continuum: snr,
-                dust_ebv,
-                line_strength,
-                lsf_scale,
-                ..Default::default()
-            };
+            if let Some(g) = grating {
+                req.grating = cgs_core::msaexp_toolkit::NirspecGrating::from_str_loose(&g)
+                    .ok_or_else(|| {
+                        format!(
+                            "Unknown NIRSpec grating '{g}'. Expected one of: prism_clear, g140m_f100lp, g235m_f170lp, g395m_f290lp"
+                        )
+                    })?;
+            }
+            if let Some(z) = redshift {
+                req.true_redshift = z;
+            }
+            if let Some(zlo) = z_min {
+                req.z_min = zlo;
+            }
+            if let Some(zhi) = z_max {
+                req.z_max = zhi;
+            }
+            if let Some(s) = snr {
+                req.snr_continuum = s;
+            }
+            if let Some(ebv) = dust_ebv {
+                req.dust_ebv = ebv;
+            }
+            if let Some(ls) = line_strength {
+                req.line_strength = ls;
+            }
+            if let Some(lsf) = lsf_scale {
+                req.lsf_scale = lsf;
+            }
             let result = cgs_core::msaexp_toolkit::run_msaexp_toolkit(&req)
                 .map_err(|e| format!("msaexp error: {e}"))?;
             if json {
@@ -2527,25 +2589,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             n_radial,
             n_particles,
             seed,
+            status,
             json,
         } => {
             use cgs_core::pianistpy_toolkit::{
-                pianistpy_presets, run_pianistpy_toolkit, AnisotropyModel, HaloProfileKind,
-                PianistpyToolkitRequest,
+                detect_local_pianistpy_bridge, pianistpy_presets, run_pianistpy_toolkit,
+                AnisotropyModel, HaloProfileKind, PianistpyToolkitRequest,
             };
 
-            let req = if let Some(preset_id) = preset {
-                let mut found = pianistpy_presets()
+            if status {
+                let st = detect_local_pianistpy_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!(
+                        "HaloSight Dual-Engine PIANISTpy Status: {} (native={}, python_pianistpy={})",
+                        st.native_engine, st.native_available, st.pianistpy_available
+                    );
+                }
+                return Ok(());
+            }
+
+            let mut req = if let Some(preset_id) = preset {
+                pianistpy_presets()
                     .into_iter()
                     .find(|p| p.id == preset_id)
                     .ok_or_else(|| format!("Unknown PIANISTpy preset: {preset_id}"))?
-                    .request;
-                found.n_radial = n_radial;
-                found.n_particles = n_particles;
-                found.seed = seed;
-                found
+                    .request
             } else {
-                let profile_kind = match profile.trim().to_ascii_lowercase().as_str() {
+                PianistpyToolkitRequest {
+                    preset_id: "cli_custom".to_string(),
+                    ..PianistpyToolkitRequest::default()
+                }
+            };
+
+            if let Some(prof_str) = profile {
+                req.profile = match prof_str.trim().to_ascii_lowercase().as_str() {
                     "nfw" => HaloProfileKind::Nfw,
                     "hernquist" => HaloProfileKind::Hernquist,
                     "dehnen" => HaloProfileKind::Dehnen,
@@ -2557,7 +2636,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .into());
                     }
                 };
-                let anisotropy_model = match anisotropy.trim().to_ascii_lowercase().as_str() {
+            }
+            if let Some(m) = mass_msun {
+                req.mass_msun = m;
+            }
+            if let Some(rs) = r_s_kpc {
+                req.r_s_kpc = rs;
+            }
+            if let Some(g) = dehnen_gamma {
+                req.dehnen_gamma = g;
+            }
+            if let Some(aniso_str) = anisotropy {
+                req.anisotropy = match aniso_str.trim().to_ascii_lowercase().as_str() {
                     "isotropic" | "iso" => AnisotropyModel::Isotropic,
                     "osipkov_merritt" | "osipkov-merritt" | "om" => AnisotropyModel::OsipkovMerritt,
                     "cuddeford" => AnisotropyModel::Cuddeford,
@@ -2568,22 +2658,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .into());
                     }
                 };
-                PianistpyToolkitRequest {
-                    preset_id: "cli_custom".to_string(),
-                    profile: profile_kind,
-                    mass_msun,
-                    r_s_kpc,
-                    dehnen_gamma,
-                    anisotropy: anisotropy_model,
-                    r_a_kpc,
-                    beta_0,
-                    r_t_kpc,
-                    smooth_truncation: !no_smooth_truncation,
-                    n_radial,
-                    n_particles,
-                    seed,
-                }
-            };
+            }
+            if let Some(ra) = r_a_kpc {
+                req.r_a_kpc = ra;
+            }
+            if let Some(b0) = beta_0 {
+                req.beta_0 = b0;
+            }
+            if let Some(rt) = r_t_kpc {
+                req.r_t_kpc = rt;
+            }
+            if no_smooth_truncation {
+                req.smooth_truncation = false;
+            }
+            if let Some(nr) = n_radial {
+                req.n_radial = nr;
+            }
+            if let Some(np) = n_particles {
+                req.n_particles = np;
+            }
+            if let Some(sd) = seed {
+                req.seed = sd;
+            }
 
             let result = run_pianistpy_toolkit(&req).map_err(|e| format!("pianistpy: {e}"))?;
             if json {
@@ -3051,11 +3147,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             resolving_power,
             snr,
             no_fit,
+            status,
             latex,
             csv,
             python,
             json,
         } => {
+            if status {
+                let st = cgs_core::voigtfit_toolkit::detect_local_voigtfit_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!(
+                        "HaloSight Dual-Engine VoigtFit Status: {} (native={}, python_voigtfit={})",
+                        st.native_engine, st.native_available, st.python_voigtfit_available
+                    );
+                }
+                return Ok(());
+            }
+
             let mut req = cgs_core::voigtfit_toolkit::preset_request(&preset);
             if let Some(z) = z_sys {
                 req.z_sys = z;
@@ -3986,10 +4096,10 @@ mod tests {
                 json,
                 ..
             } => {
-                assert_eq!(grating, "g235m_f170lp");
-                assert!((redshift - 2.30).abs() < 1e-9);
-                assert!((z_min - 1.5).abs() < 1e-9);
-                assert!((z_max - 3.5).abs() < 1e-9);
+                assert_eq!(grating.as_deref(), Some("g235m_f170lp"));
+                assert!((redshift.unwrap() - 2.30).abs() < 1e-9);
+                assert!((z_min.unwrap() - 1.5).abs() < 1e-9);
+                assert!((z_max.unwrap() - 3.5).abs() < 1e-9);
                 assert!(json);
             }
             _ => panic!("expected Commands::Msaexp"),
@@ -4090,13 +4200,38 @@ mod tests {
                 json,
                 ..
             } => {
-                assert_eq!(profile, "dehnen");
-                assert_eq!(anisotropy, "cuddeford");
-                assert!((beta_0 + 0.25).abs() < 1e-12);
-                assert_eq!(n_particles, 256);
+                assert_eq!(profile.as_deref(), Some("dehnen"));
+                assert_eq!(anisotropy.as_deref(), Some("cuddeford"));
+                assert!((beta_0.unwrap() + 0.25).abs() < 1e-12);
+                assert_eq!(n_particles, Some(256));
                 assert!(json);
             }
             _ => panic!("Expected Pianistpy subcommand"),
+        }
+
+        // Verify --status parity across pianistpy, voigtfit, msaexp, and galax
+        for sub in ["pianistpy", "voigtfit", "msaexp", "galax"] {
+            assert!(
+                Cli::try_parse_from(["cgs", sub, "--status", "--json"]).is_ok(),
+                "{sub} must accept --status --json"
+            );
+        }
+
+        // Verify msaexp --preset leaves override flags as None so preset expansion applies
+        let msa_parsed = Cli::try_parse_from(["cgs", "msaexp", "--preset", "ceers_z2_balmer"])
+            .expect("msaexp --preset should parse");
+        match msa_parsed.command {
+            Commands::Msaexp {
+                preset,
+                grating,
+                redshift,
+                ..
+            } => {
+                assert_eq!(preset, "ceers_z2_balmer");
+                assert!(grating.is_none());
+                assert!(redshift.is_none());
+            }
+            _ => panic!("Expected Msaexp subcommand"),
         }
     }
 
