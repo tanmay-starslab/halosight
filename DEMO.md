@@ -8,7 +8,7 @@ A timed, reproducible 120-second walkthrough designed for AAS talks, group meeti
 
 ```bash
 make dev
-# Opens http://127.0.0.1:8790/ (or launch Cosmic Gas Studio.app on macOS/Windows/Linux)
+# Opens http://127.0.0.1:8790/ (or launch HaloSight.app on macOS/Windows/Linux)
 ```
 
 - Confirm **Dark Obsidian** theme is active (`T` toggles Obsidian Dark / Alabaster Light).
@@ -21,7 +21,7 @@ make dev
 
 ### `0:00 – 0:25` | Multi-Scale 3D Halo & Linked Quasar Sightline
 - **Click:** Drag to orbit the 3D gas halo, click **`Edge`** (`E`) then **`Face`** (`F`) on the camera preset pill, and **`Shift+Click`** directly on a filament in the CGM halo.
-- **Say:** *"Cosmic Gas Studio unifies 901 simulated objects spanning 10 orders of magnitude — from 31 AU ISM filaments to 303 Mpc IGM volumes — inside one pure-Rust and WebGL2 workstation. `Shift+Clicking` anywhere on the halo aims a live quasar sightline and immediately updates all 16 UV, EUV, and X-ray absorption profiles."*
+- **Say:** *"HaloSight unifies 901 simulated objects spanning 10 orders of magnitude — from 31 AU ISM filaments to 303 Mpc IGM volumes — inside one pure-Rust and WebGL2 workstation. `Shift+Clicking` anywhere on the halo aims a live quasar sightline and immediately updates all 16 UV, EUV, and X-ray absorption profiles."*
 
 ### `0:25 – 0:50` | Velocity Stack, `Shift+Drag` Caliper & 3-Way Brushing
 - **Click:** Switch Spectra from `Grid` to **`Stack`** (`V`), hover across an `O VI` / `C IV` absorption trough to show the linked **3D ray-parcel callout marker** illuminating along the beam in WebGL2, then drag a velocity caliper `[v_min, v_max]` across one velocity component.
@@ -36,7 +36,7 @@ make dev
 - **Say:** *"Need ensemble statistics instead of one sightline? Dragging a 3D ROI box extracts native 3D cell histograms and fires a Rayon-parallel $n\times n$ sightline bundle across all 16 ions — and every camera or slab command can also be scripted from Python or Jupyter over `/ws/live`."*
 
 ### `1:40 – 2:00` | 5-Case Explainer, Ask Chat & Local Simulation Portability
-- **Click:** Press **`A`** briefly to show the offline context-aware **Ask Cosmic Gas Studio** drawer, click **`How it's made`** to flash the **5-Case Interactive Spectrum Explainer**, then press **`T`** to show **Alabaster Light** theme and **`⌘K`** to show instant fuzzy navigation.
+- **Click:** Press **`A`** briefly to show the offline context-aware **Ask HaloSight** drawer, click **`How it's made`** to flash the **5-Case Interactive Spectrum Explainer**, then press **`T`** to show **Alabaster Light** theme and **`⌘K`** to show instant fuzzy navigation.
 - **Say:** *"The entire engine runs locally in pure Rust without `libhdf5-dev`, inspects multi-file FIRE-2, TNG50, SIMBA, and FITS 3D cubes in milliseconds, and ships as a single native desktop installer for macOS, Windows, and Linux."*
 
 ---

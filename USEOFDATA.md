@@ -1,6 +1,6 @@
 # Use of Data, Scientific Provenance & Attribution
 
-Every volumetric cube, sightline spectrum, ionization fraction, and line surface brightness map in **Cosmic Gas Studio** traces back to a documented cosmological/hydrodynamical simulation suite, an embedded CLOUDY c17.03 lookup table, or an explicitly labeled synthetic benchmark preset. This document records all upstream data sources, DOIs, physical transformations, and scientific limitations for ApJ, MNRAS, A&A, NASA, and JOSS reproducibility.
+Every volumetric cube, sightline spectrum, ionization fraction, and line surface brightness map in **HaloSight** traces back to a documented cosmological/hydrodynamical simulation suite, an embedded CLOUDY c17.03 lookup table, or an explicitly labeled synthetic benchmark preset. This document records all upstream data sources, DOIs, physical transformations, and scientific limitations for ApJ, MNRAS, A&A, NASA, and JOSS reproducibility.
 
 ---
 
@@ -45,7 +45,7 @@ All hosted volumetric cubes (`5-level 256^3`), sightline catalogs (`catalog.json
 
 ## 3. Data Transformations, Quantization & Derived Products
 
-To keep desktop downloads compact and real-time GPU raymarching smooth without sacrificing quantitative accuracy, Cosmic Gas Studio applies the following documented transformations:
+To keep desktop downloads compact and real-time GPU raymarching smooth without sacrificing quantitative accuracy, HaloSight applies the following documented transformations:
 
 1. **CLOUDY Ionization LUT Quantization (`cloudy_ions_16.bin`):**
    - Grid axes: $z \in \{0.0, 0.5, 1.0, 2.0, 3.0\}$, $\log_{10}(n_{\mathrm{H}}/\mathrm{cm}^{-3}) \in [-7, +4]$ (56 points), $\log_{10}(Z/Z_\odot) \in [-3, +1]$ (6 points), $\log_{10}(T/\mathrm{K}) \in [3, 9]$ (61 points).
@@ -64,7 +64,7 @@ To keep desktop downloads compact and real-time GPU raymarching smooth without s
 
 ## 4. Synthetic Demo Presets vs. Cosmological Simulations
 
-Cosmic Gas Studio ships 4 deterministic analytical presets (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`, default `100,000` cells) generated in `cgs-core::snapshot` for offline unit tests, CI benchmarks, and zero-download quick-start runs. These presets are **never mixed with or labeled as cosmological simulations**; they appear strictly under explicit `demo-*` identifiers and are intended for software verification and interactive pedagogy only.
+HaloSight ships 4 deterministic analytical presets (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`, default `100,000` cells) generated in `cgs-core::snapshot` for offline unit tests, CI benchmarks, and zero-download quick-start runs. These presets are **never mixed with or labeled as cosmological simulations**; they appear strictly under explicit `demo-*` identifiers and are intended for software verification and interactive pedagogy only.
 
 ### STARFORGE Sub-pc GMC Attribution & Public Data Access (CC-BY 4.0)
 
@@ -77,7 +77,7 @@ Cosmic Gas Studio ships 4 deterministic analytical presets (`demo-cgm`, `demo-ic
 
 ## 5. Explicit Physical Limitations
 
-Researchers citing quantitative measurements from Cosmic Gas Studio should note the following physical scope boundaries:
+Researchers citing quantitative measurements from HaloSight should note the following physical scope boundaries:
 
 - **Ionization Equilibrium (CIE + PIE Only):** Embedded CLOUDY c17.03 tables assume steady-state collisional and photoionization equilibrium under a spatially uniform FG11 UVB (with `temet` density self-shielding). Non-equilibrium ionization (NEI) in rapid shocks/cooling flows, local ionizing radiation from young star clusters or AGN proximity zones, and cosmic-ray ionization are not modeled.
 - **Optically Thin Line Emission:** The 12-line CLOUDY surface brightness engine integrates volume emissivity $\epsilon$ in the optically thin limit. Resonance scattering and radiative transfer effects — particularly for **Ly$\alpha$ 1216 Å** (and to a lesser extent Mg II / C IV in dense disks) — are not modeled; Ly$\alpha$ SB maps represent intrinsic unscattered emission only.

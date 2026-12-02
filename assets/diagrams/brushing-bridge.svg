@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 380" width="1040" height="380" role="img" aria-labelledby="brush-title brush-desc">
-  <title id="brush-title">Cosmic Gas Studio 3-Way Linked Brushing Bridge</title>
+  <title id="brush-title">HaloSight 3-Way Linked Brushing Bridge</title>
   <desc id="brush-desc">Bidirectional event and postMessage bridge linking the 3D WebGL2 Viewport, the 16-Ion Spectra and Velocity Stack pane, and the Quantitative Analysis T-nH Phase, Radial, and Covering-Fraction suite through the host Studio store.</desc>
   <defs>
     <marker id="br-gold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">

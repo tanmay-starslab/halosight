@@ -1,6 +1,6 @@
-# Contributing to Cosmic Gas Studio
+# Contributing to HaloSight
 
-Thank you for contributing to **Cosmic Gas Studio**. We welcome bug reports, astrophysics engine improvements, new simulation format adapters, UI accessibility refinements, and documentation fixes.
+Thank you for contributing to **HaloSight**. We welcome bug reports, astrophysics engine improvements, new simulation format adapters, UI accessibility refinements, and documentation fixes.
 
 ---
 
