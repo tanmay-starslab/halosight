@@ -51,7 +51,12 @@ import {
 } from './components/Viewport3D';
 import type { VoInteropTabId } from './components/VoInteropModal';
 import { WorkflowStepper } from './components/WorkflowStepper';
-import { APP_VERSION, CATALOG_OBJECTS, EMISSION_LINE_MAP } from './data/catalog';
+import {
+  APP_VERSION,
+  CATALOG_OBJECTS,
+  EMISSION_LINE_MAP,
+  resolveActiveFieldWindow,
+} from './data/catalog';
 import { completePendingOpenRouterOAuth } from './lib/aiAuth';
 import { normalizeDeepLinkLabId } from './lib/deepLinks';
 import {
@@ -2027,12 +2032,20 @@ function bootstrap(): void {
       azimuthDeg: st.ray.azimuthDeg,
       inclinationDeg: st.ray.inclinationDeg,
       capture3dDataUrl: () => viewport.captureFrameDataUrl(5000),
-      captureRightCanvases: () => {
+      captureRightCanvases: (themeOverride?: 'dark' | 'light') => {
         const curTab = getActiveRightTab(spectra.el);
         if (curTab === 'analysis') {
+          const rendered = spectra.getAnalysisView().renderExportCanvas(themeOverride);
+          if (rendered && rendered.width > 0 && rendered.height > 0) {
+            return [rendered];
+          }
           return Array.from(spectra.el.querySelectorAll<HTMLCanvasElement>('.analysis-canvas')).filter(
             (c) => !c.hidden && c.width > 0 && c.height > 0,
           );
+        }
+        const rendered = spectra.renderExportCanvas(themeOverride);
+        if (rendered && rendered.width > 0 && rendered.height > 0) {
+          return [rendered];
         }
         const specCanvas = spectra.el.querySelector<HTMLCanvasElement>('.spectra-canvas');
         if (specCanvas && !specCanvas.hidden && specCanvas.width > 0 && specCanvas.height > 0) {
@@ -3243,11 +3256,21 @@ function bootstrap(): void {
         label: s.label || s.ionId,
         logN: s.logNTotal,
       }));
+    const activeFieldWin = resolveActiveFieldWindow({
+      renderMode: st.renderMode,
+      activeField: st.activeField,
+      activeEmissionLine: st.activeEmissionLine,
+      transferPreset: st.transfer.preset,
+      liveRange: viewport.getActiveColorbarRange(),
+    });
     return {
       scale: st.activeScale,
       galaxyLabel: obj.name,
       suite: obj.suite,
       fieldLabel: st.renderMode === 'emission' ? `SB_${st.activeEmissionLine}` : st.activeField,
+      colormap: st.colorblindSafe ? 'cividis' : st.transfer.colormap || 'inferno',
+      fieldRange: activeFieldWin.fieldRange,
+      fieldUnit: activeFieldWin.fieldUnit,
       bKpc,
       rVirKpc,
       redshift: obj.redshift,
@@ -3256,11 +3279,15 @@ function bootstrap(): void {
       theme: st.theme,
       topIons,
       capture3dDataUrl: () => viewport.captureFrameDataUrl(5000),
-      captureSpectraCanvas: () => {
+      captureSpectraCanvas: (themeOverride?: 'dark' | 'light') => {
+        const rendered = spectra.renderExportCanvas(themeOverride);
+        if (rendered && rendered.width > 0 && rendered.height > 0) return rendered;
         const c = spectra.el.querySelector<HTMLCanvasElement>('.spectra-canvas');
         return c && c.width > 0 && c.height > 0 ? c : null;
       },
-      captureAnalysisCanvas: () => {
+      captureAnalysisCanvas: (themeOverride?: 'dark' | 'light') => {
+        const rendered = spectra.getAnalysisView().renderExportCanvas(themeOverride);
+        if (rendered && rendered.width > 0 && rendered.height > 0) return rendered;
         const canvases = Array.from(spectra.el.querySelectorAll<HTMLCanvasElement>('.analysis-canvas'));
         return canvases.find((c) => !c.hidden && c.width > 0 && c.height > 0) ?? canvases.find((c) => c.width > 0 && c.height > 0) ?? null;
       },

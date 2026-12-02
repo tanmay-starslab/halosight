@@ -4004,4 +4004,86 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_log_likelihood_hoisted_hi_matches_per_ion_prediction() {
+        let obs = [
+            IonConstraint {
+                ion: "HI".to_string(),
+                log_n: 15.8,
+                sigma: 0.12,
+                flag: ObsCensorFlag::Detection,
+            },
+            IonConstraint {
+                ion: "SiII".to_string(),
+                log_n: 12.6,
+                sigma: 0.15,
+                flag: ObsCensorFlag::UpperLimit,
+            },
+            IonConstraint {
+                ion: "SiIII".to_string(),
+                log_n: 13.3,
+                sigma: 0.12,
+                flag: ObsCensorFlag::Detection,
+            },
+            IonConstraint {
+                ion: "CIV".to_string(),
+                log_n: 14.0,
+                sigma: 0.10,
+                flag: ObsCensorFlag::Detection,
+            },
+            IonConstraint {
+                ion: "OVI".to_string(),
+                log_n: 14.3,
+                sigma: 0.12,
+                flag: ObsCensorFlag::Detection,
+            },
+        ];
+        let parsed: Vec<ParsedObs> = obs
+            .iter()
+            .map(|c| ParsedObs::from_constraint(c).expect("valid obs"))
+            .collect();
+        let priors = PriorBounds::default();
+
+        let cases: &[(AbsorberModelKind, bool, &[f64])] = &[
+            (AbsorberModelKind::SinglePhasePie, false, &[-3.2, -0.6, 4.15, 15.8]),
+            (AbsorberModelKind::SinglePhasePie, true, &[-3.2, -0.6, 4.15, 15.8, -0.15]),
+            (
+                AbsorberModelKind::TwoPhasePieCie,
+                false,
+                &[-3.1, -0.5, 4.1, 15.7, 5.45, 18.4],
+            ),
+            (
+                AbsorberModelKind::TwoPhasePieCie,
+                true,
+                &[-3.1, -0.5, 4.1, 15.7, 5.45, 18.4, 0.12],
+            ),
+            (AbsorberModelKind::PureCie, false, &[-0.4, 5.5, 18.6]),
+            (AbsorberModelKind::PureCie, true, &[-0.4, 5.5, 18.6, -0.1]),
+        ];
+
+        for &(kind, fit_ca, theta) in cases {
+            let model = ForwardModel::new(
+                parsed.clone(),
+                0.25,
+                IonizationModel::Cloudy23Fg20,
+                kind,
+                fit_ca,
+                &priors,
+            );
+            let got = model.log_likelihood(theta);
+            let expected: f64 = model
+                .obs
+                .iter()
+                .map(|o| {
+                    let (pred, _, _) = model.predict_ion_components(theta, o);
+                    censored_ion_log_likelihood(pred, o.log_n, o.sigma, o.flag)
+                })
+                .sum();
+            assert!(
+                (got - expected).abs() <= 1e-12,
+                "hoisted log_likelihood mismatch for {kind:?} (fit_ca={fit_ca}): got={got} vs expected={expected}"
+            );
+        }
+    }
 }

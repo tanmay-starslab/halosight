@@ -1,6 +1,7 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
+import { store } from '../state/store';
 import { buildToolkitUrl } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -1194,6 +1195,62 @@ export class PynbodyToolkitModal {
     }
   }
 
+  private getCanvasPalette(): {
+    isLight: boolean;
+    bg: string;
+    axis: string;
+    grid: string;
+    text: string;
+    muted: string;
+    total: string;
+    blue: string;
+    emerald: string;
+    amber: string;
+    purple: string;
+    pink: string;
+    cyan: string;
+    danger: string;
+  } {
+    const isLight =
+      store.get().theme === 'light' ||
+      (typeof document !== 'undefined' &&
+        document.documentElement.getAttribute('data-theme') === 'light');
+    if (isLight) {
+      return {
+        isLight: true,
+        bg: '#ffffff',
+        axis: 'rgba(15, 23, 42, 0.36)',
+        grid: 'rgba(15, 23, 42, 0.08)',
+        text: '#0f172a',
+        muted: '#475569',
+        total: '#0f172a',
+        blue: '#1d4ed8',
+        emerald: '#047857',
+        amber: '#b45309',
+        purple: '#6d28d9',
+        pink: '#be185d',
+        cyan: '#0369a1',
+        danger: '#dc2626',
+      };
+    }
+    return {
+      isLight: false,
+      bg: '#090c14',
+      axis: 'rgba(148, 163, 184, 0.30)',
+      grid: 'rgba(148, 163, 184, 0.10)',
+      text: '#cbd5e1',
+      muted: '#94a3b8',
+      total: '#f8fafc',
+      blue: '#60a5fa',
+      emerald: '#34d399',
+      amber: '#fbbf24',
+      purple: '#c084fc',
+      pink: '#f472b6',
+      cyan: '#38bdf8',
+      danger: '#f87171',
+    };
+  }
+
   private prepCanvas(name: string): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
     const canvas = this.backdrop?.querySelector<HTMLCanvasElement>(`[data-canvas="${name}"]`);
     if (!canvas) return null;
@@ -1206,7 +1263,8 @@ export class PynbodyToolkitModal {
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = '#090c14';
+    const pal = this.getCanvasPalette();
+    ctx.fillStyle = pal.bg;
     ctx.fillRect(0, 0, w, h);
     return { ctx, w, h };
   }
@@ -1217,22 +1275,75 @@ export class PynbodyToolkitModal {
     h: number,
     xLabel: string,
     yLabel: string,
+    domain?: {
+      xMin: number;
+      xMax: number;
+      yMin: number;
+      yMax: number;
+      xDigits?: number;
+      yDigits?: number;
+    },
   ): { x0: number; y0: number; pw: number; ph: number } {
-    const x0 = 54;
+    const pal = this.getCanvasPalette();
+    const x0 = 56;
     const y0 = 18;
     const pw = w - x0 - 18;
-    const ph = h - y0 - 40;
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+    const ph = h - y0 - 44;
+    ctx.strokeStyle = pal.axis;
     ctx.lineWidth = 1;
     ctx.strokeRect(x0, y0, pw, ph);
 
-    ctx.fillStyle = '#94a3b8';
+    if (domain) {
+      const nTicks = 4;
+      const xd = domain.xDigits ?? 1;
+      const yd = domain.yDigits ?? 1;
+      ctx.font = `10px ${UI_MONO}`;
+      for (let i = 0; i <= nTicks; i++) {
+        const f = i / nTicks;
+        const x = x0 + f * pw;
+        const xv = domain.xMin + f * (domain.xMax - domain.xMin);
+        ctx.strokeStyle = pal.grid;
+        ctx.beginPath();
+        ctx.moveTo(x, y0);
+        ctx.lineTo(x, y0 + ph);
+        ctx.stroke();
+        ctx.strokeStyle = pal.axis;
+        ctx.beginPath();
+        ctx.moveTo(x, y0 + ph);
+        ctx.lineTo(x, y0 + ph + 4);
+        ctx.stroke();
+        ctx.fillStyle = pal.muted;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText(xv.toFixed(xd), x, y0 + ph + 6);
+
+        const y = y0 + ph - f * ph;
+        const yv = domain.yMin + f * (domain.yMax - domain.yMin);
+        ctx.strokeStyle = pal.grid;
+        ctx.beginPath();
+        ctx.moveTo(x0, y);
+        ctx.lineTo(x0 + pw, y);
+        ctx.stroke();
+        ctx.strokeStyle = pal.axis;
+        ctx.beginPath();
+        ctx.moveTo(x0 - 4, y);
+        ctx.lineTo(x0, y);
+        ctx.stroke();
+        ctx.fillStyle = pal.muted;
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(yv.toFixed(yd), x0 - 7, y);
+      }
+    }
+
+    ctx.fillStyle = pal.text;
     ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
-    ctx.fillText(xLabel, x0 + pw / 2, h - 10);
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText(xLabel, x0 + pw / 2, h - 8);
 
     ctx.save();
-    ctx.translate(15, y0 + ph / 2);
+    ctx.translate(14, y0 + ph / 2);
     ctx.rotate(-Math.PI / 2);
     ctx.fillText(yLabel, 0, 0);
     ctx.restore();
@@ -1243,19 +1354,26 @@ export class PynbodyToolkitModal {
     const prep = this.prepCanvas('vcirc');
     if (!prep || pts.length < 2) return;
     const { ctx, w, h } = prep;
-    const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Radius r (kpc)', 'Circular Velocity (km/s)');
-
+    const pal = this.getCanvasPalette();
     const rMax = Math.max(...pts.map((p) => p.r_kpc), 1);
     const vMax = Math.max(...pts.map((p) => p.v_circ_kms), 50) * 1.12;
+    const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Radius r (kpc)', 'Circular Velocity (km/s)', {
+      xMin: 0,
+      xMax: rMax,
+      yMin: 0,
+      yMax: vMax,
+      xDigits: 0,
+      yDigits: 0,
+    });
     const mapX = (r: number) => x0 + (r / rMax) * pw;
     const mapY = (v: number) => y0 + ph - (v / vMax) * ph;
 
     const series: Array<{ label: string; color: string; fn: (p: RadialProfilePoint) => number; width: number }> = [
-      { label: 'Total', color: '#f8fafc', fn: (p) => p.v_circ_kms, width: 2.3 },
-      { label: 'DM Halo', color: '#60a5fa', fn: (p) => p.v_dm_kms, width: 1.6 },
-      { label: 'Disk', color: '#34d399', fn: (p) => p.v_disk_kms, width: 1.6 },
-      { label: 'Bulge', color: '#fbbf24', fn: (p) => p.v_bulge_kms, width: 1.5 },
-      { label: 'Gas', color: '#c084fc', fn: (p) => p.v_gas_kms, width: 1.4 },
+      { label: 'Total', color: pal.total, fn: (p) => p.v_circ_kms, width: 2.3 },
+      { label: 'DM Halo', color: pal.blue, fn: (p) => p.v_dm_kms, width: 1.6 },
+      { label: 'Disk', color: pal.emerald, fn: (p) => p.v_disk_kms, width: 1.6 },
+      { label: 'Bulge', color: pal.amber, fn: (p) => p.v_bulge_kms, width: 1.5 },
+      { label: 'Gas', color: pal.purple, fn: (p) => p.v_gas_kms, width: 1.4 },
     ];
 
     for (const s of series) {
@@ -1284,16 +1402,23 @@ export class PynbodyToolkitModal {
     const prep = this.prepCanvas('toomre');
     if (!prep || pts.length < 2) return;
     const { ctx, w, h } = prep;
-    const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Radius r (kpc)', 'Toomre Q');
-
+    const pal = this.getCanvasPalette();
     const rMax = Math.max(...pts.map((p) => p.r_kpc), 1);
     const qMax = 12.0;
+    const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Radius r (kpc)', 'Toomre Q', {
+      xMin: 0,
+      xMax: rMax,
+      yMin: 0,
+      yMax: qMax,
+      xDigits: 0,
+      yDigits: 0,
+    });
     const mapX = (r: number) => x0 + (r / rMax) * pw;
     const mapY = (q: number) => y0 + ph - (Math.min(q, qMax) / qMax) * ph;
 
     // Q = 1 stability threshold line
     const yOne = mapY(1.0);
-    ctx.strokeStyle = 'rgba(248, 113, 113, 0.55)';
+    ctx.strokeStyle = pal.isLight ? 'rgba(220, 38, 38, 0.55)' : 'rgba(248, 113, 113, 0.55)';
     ctx.setLineDash([4, 4]);
     ctx.beginPath();
     ctx.moveTo(x0, yOne);
@@ -1314,16 +1439,16 @@ export class PynbodyToolkitModal {
       ctx.stroke();
     };
 
-    drawCurve('#38bdf8', (p) => p.toomre_q_eff);
-    drawCurve('#a78bfa', (p) => p.toomre_q_gas);
+    drawCurve(pal.cyan, (p) => p.toomre_q_eff);
+    drawCurve(pal.purple, (p) => p.toomre_q_gas);
 
     ctx.font = `10.5px ${UI_MONO}`;
     ctx.textAlign = 'left';
-    ctx.fillStyle = '#38bdf8';
+    ctx.fillStyle = pal.cyan;
     ctx.fillText('Qeff', x0 + 10, y0 + 14);
-    ctx.fillStyle = '#a78bfa';
+    ctx.fillStyle = pal.purple;
     ctx.fillText('Qgas', x0 + 62, y0 + 14);
-    ctx.fillStyle = '#f87171';
+    ctx.fillStyle = pal.danger;
     ctx.fillText('Q = 1 unstable', x0 + 118, y0 + 14);
   }
 
@@ -1331,17 +1456,24 @@ export class PynbodyToolkitModal {
     const prep = this.prepCanvas('circ');
     if (!prep || circ.bins.length < 2) return;
     const { ctx, w, h } = prep;
-    const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Circularity jz / jcirc', 'Normalized PDF');
-
+    const pal = this.getCanvasPalette();
     const epsMin = -1.2;
     const epsMax = 1.2;
     const yMax = Math.max(...circ.bins.map((b) => b.total_pdf), 0.5) * 1.15;
+    const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Circularity jz / jcirc', 'Normalized PDF', {
+      xMin: epsMin,
+      xMax: epsMax,
+      yMin: 0,
+      yMax,
+      xDigits: 1,
+      yDigits: 1,
+    });
     const mapX = (e: number) => x0 + ((e - epsMin) / (epsMax - epsMin)) * pw;
     const mapY = (p: number) => y0 + ph - (p / yMax) * ph;
 
     // Vertical marker at epsilon = 0.7 (disk cut)
     const xDisk = mapX(0.7);
-    ctx.strokeStyle = 'rgba(52, 211, 153, 0.45)';
+    ctx.strokeStyle = pal.isLight ? 'rgba(4, 120, 87, 0.50)' : 'rgba(52, 211, 153, 0.45)';
     ctx.setLineDash([4, 4]);
     ctx.beginPath();
     ctx.moveTo(xDisk, y0);
@@ -1350,10 +1482,10 @@ export class PynbodyToolkitModal {
     ctx.setLineDash([]);
 
     const curves: Array<{ label: string; color: string; fn: (b: CircularityBin) => number; width: number }> = [
-      { label: 'Total', color: '#f8fafc', fn: (b) => b.total_pdf, width: 2.2 },
-      { label: 'Thin Disk', color: '#34d399', fn: (b) => b.thin_disk_pdf, width: 1.6 },
-      { label: 'Thick Disk', color: '#60a5fa', fn: (b) => b.thick_disk_pdf, width: 1.5 },
-      { label: 'Bulge/Halo', color: '#fbbf24', fn: (b) => b.bulge_halo_pdf, width: 1.6 },
+      { label: 'Total', color: pal.total, fn: (b) => b.total_pdf, width: 2.2 },
+      { label: 'Thin Disk', color: pal.emerald, fn: (b) => b.thin_disk_pdf, width: 1.6 },
+      { label: 'Thick Disk', color: pal.blue, fn: (b) => b.thick_disk_pdf, width: 1.5 },
+      { label: 'Bulge/Halo', color: pal.amber, fn: (b) => b.bulge_halo_pdf, width: 1.6 },
     ];
 
     for (const c of curves) {
@@ -1381,25 +1513,32 @@ export class PynbodyToolkitModal {
     const prep = this.prepCanvas('tangos-mass');
     if (!prep || track.length < 2) return;
     const { ctx, w, h } = prep;
-    const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Cosmic Time (Gyr)', 'log\u2081\u2080(M / M\u2609)');
-
+    const pal = this.getCanvasPalette();
     const tMin = track[0].cosmic_time_gyr;
     const tMax = Math.max(track[track.length - 1].cosmic_time_gyr, tMin + 0.5);
     const yMin = 5.0;
     const yMax = 14.0;
+    const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Cosmic Time (Gyr)', 'log\u2081\u2080(M / M\u2609)', {
+      xMin: tMin,
+      xMax: tMax,
+      yMin,
+      yMax,
+      xDigits: 1,
+      yDigits: 0,
+    });
     const mapX = (t: number) => x0 + ((t - tMin) / (tMax - tMin)) * pw;
     const mapY = (m: number) => y0 + ph - ((m - yMin) / (yMax - yMin)) * ph;
 
     const curves: Array<{ label: string; color: string; fn: (p: TangosTrackPoint) => number }> = [
-      { label: 'M\u2082\u2080\u2080', color: '#60a5fa', fn: (p) => p.log_m200_msun },
-      { label: 'M*', color: '#34d399', fn: (p) => p.log_mstar_msun },
-      { label: 'M(BH)', color: '#f472b6', fn: (p) => p.log_mbh_msun },
+      { label: 'M\u2082\u2080\u2080', color: pal.blue, fn: (p) => p.log_m200_msun },
+      { label: 'M*', color: pal.emerald, fn: (p) => p.log_mstar_msun },
+      { label: 'M(BH)', color: pal.pink, fn: (p) => p.log_mbh_msun },
     ];
 
     for (const pt of track) {
       if (pt.major_merger_event) {
         const xm = mapX(pt.cosmic_time_gyr);
-        ctx.strokeStyle = 'rgba(251, 191, 36, 0.65)';
+        ctx.strokeStyle = pal.isLight ? 'rgba(180, 83, 9, 0.55)' : 'rgba(251, 191, 36, 0.65)';
         ctx.setLineDash([3, 3]);
         ctx.beginPath();
         ctx.moveTo(xm, y0);
@@ -1434,15 +1573,22 @@ export class PynbodyToolkitModal {
     const prep = this.prepCanvas('tangos-dt');
     if (!prep || track.length < 2) return;
     const { ctx, w, h } = prep;
-    const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Cosmic Time (Gyr)', 'Disk Fraction D/T');
-
+    const pal = this.getCanvasPalette();
     const tMin = track[0].cosmic_time_gyr;
     const tMax = Math.max(track[track.length - 1].cosmic_time_gyr, tMin + 0.5);
+    const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Cosmic Time (Gyr)', 'Disk Fraction D/T', {
+      xMin: tMin,
+      xMax: tMax,
+      yMin: 0,
+      yMax: 1,
+      xDigits: 1,
+      yDigits: 2,
+    });
     const mapX = (t: number) => x0 + ((t - tMin) / (tMax - tMin)) * pw;
     const mapY = (dt: number) => y0 + ph - Math.min(Math.max(dt, 0), 1) * ph;
 
     ctx.beginPath();
-    ctx.strokeStyle = '#34d399';
+    ctx.strokeStyle = pal.emerald;
     ctx.lineWidth = 2.2;
     track.forEach((p, idx) => {
       const x = mapX(p.cosmic_time_gyr);
@@ -1454,7 +1600,7 @@ export class PynbodyToolkitModal {
 
     ctx.font = `10.5px ${UI_MONO}`;
     ctx.textAlign = 'left';
-    ctx.fillStyle = '#34d399';
+    ctx.fillStyle = pal.emerald;
     ctx.fillText('Kinematic D/T(t)', x0 + 10, y0 + 14);
   }
 

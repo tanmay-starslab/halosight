@@ -986,10 +986,17 @@ export class RadialProfilesPanel {
   }
 
   /** Render full 2x2 publication composite for AnalysisView 2x Retina PNG export. */
-  renderExportToCanvas(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+  renderExportToCanvas(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    themeOverride?: 'light' | 'dark',
+  ): void {
     const isLight =
-      this.lastUpdate?.theme === 'light' ||
-      (typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light');
+      themeOverride !== undefined
+        ? themeOverride === 'light'
+        : this.lastUpdate?.theme === 'light' ||
+          (typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light');
     const pal = readPalette(isLight);
     ctx.save();
     ctx.fillStyle = isLight ? '#ebebe5' : '#07080b';

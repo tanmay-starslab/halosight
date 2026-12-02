@@ -754,28 +754,75 @@ pub const LINE_ID_CATALOG: &[AtomicLineEntry] = &[
 ];
 
 /// Look up a transition in `LINE_ID_CATALOG` by id, ion name, or partial label (case-insensitive).
+/// Allocation-free: normalizes ASCII case and `' '`/`'-'` separators on the fly.
 pub fn lookup_line(query: &str) -> Option<&'static AtomicLineEntry> {
-    let q = query.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+    let q = query.trim();
     if q.is_empty() {
         return None;
     }
-    if let Some(hit) = LINE_ID_CATALOG
-        .iter()
-        .find(|e| e.id.to_ascii_lowercase() == q)
-    {
+
+    #[inline]
+    fn norm_query_byte(b: u8) -> u8 {
+        match b {
+            b' ' | b'-' => b'_',
+            _ => b.to_ascii_lowercase(),
+        }
+    }
+
+    #[inline]
+    fn eq_id_norm(id: &str, q: &str) -> bool {
+        let ib = id.as_bytes();
+        let qb = q.as_bytes();
+        ib.len() == qb.len()
+            && ib
+                .iter()
+                .zip(qb.iter())
+                .all(|(&a, &b)| a.to_ascii_lowercase() == norm_query_byte(b))
+    }
+
+    #[inline]
+    fn eq_ion_norm(ion: &str, q: &str) -> bool {
+        let ib = ion.as_bytes();
+        let qb = q.as_bytes();
+        ib.len() == qb.len()
+            && ib.iter().zip(qb.iter()).all(|(&a, &b)| {
+                let a_norm = if a == b' ' {
+                    b'_'
+                } else {
+                    a.to_ascii_lowercase()
+                };
+                a_norm == norm_query_byte(b)
+            })
+    }
+
+    #[inline]
+    fn eq_compact(target: &str, skip_byte: u8, q: &str) -> bool {
+        let mut ti = target
+            .bytes()
+            .filter(|&b| b != skip_byte)
+            .map(|b| b.to_ascii_lowercase());
+        let mut qi = q
+            .bytes()
+            .filter(|&b| b != b' ' && b != b'-' && b != b'_')
+            .map(|b| b.to_ascii_lowercase());
+        loop {
+            match (ti.next(), qi.next()) {
+                (Some(a), Some(b)) if a == b => continue,
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
+    }
+
+    if let Some(hit) = LINE_ID_CATALOG.iter().find(|e| eq_id_norm(e.id, q)) {
         return Some(hit);
     }
-    if let Some(hit) = LINE_ID_CATALOG
-        .iter()
-        .find(|e| e.ion.to_ascii_lowercase().replace(' ', "_") == q)
-    {
+    if let Some(hit) = LINE_ID_CATALOG.iter().find(|e| eq_ion_norm(e.ion, q)) {
         return Some(hit);
     }
-    let q_compact = q.replace('_', "");
-    LINE_ID_CATALOG.iter().find(|e| {
-        e.id.to_ascii_lowercase().replace('_', "") == q_compact
-            || e.ion.to_ascii_lowercase().replace(' ', "") == q_compact
-    })
+    LINE_ID_CATALOG
+        .iter()
+        .find(|e| eq_compact(e.id, b'_', q) || eq_compact(e.ion, b' ', q))
 }
 
 /// Candidate line identification match returned by [`identify_lines_at_wavelength`].
@@ -5851,5 +5898,20 @@ mod tests {
         let json = serde_json::to_string(&res).expect("serialize VoigtLmResult");
         let _: VoigtLmResult =
             serde_json::from_str(&json).expect("round-trip deserialize VoigtLmResult");
+    }
+
+    #[test]
+    fn test_lookup_line_allocation_free_parity() {
+        assert_eq!(lookup_line("").map(|e| e.id), None);
+        assert_eq!(lookup_line("   ").map(|e| e.id), None);
+        assert_eq!(lookup_line("unknown_9999").map(|e| e.id), None);
+        assert_eq!(lookup_line("CIV_1548").map(|e| e.id), Some("CIV_1548"));
+        assert_eq!(lookup_line("  civ-1548 ").map(|e| e.id), Some("CIV_1548"));
+        assert_eq!(lookup_line("civ 1548").map(|e| e.id), Some("CIV_1548"));
+        assert_eq!(lookup_line("CIV1548").map(|e| e.id), Some("CIV_1548"));
+        assert_eq!(lookup_line("O VI").map(|e| e.id), Some("OVI_1032"));
+        assert_eq!(lookup_line("o_vi").map(|e| e.id), Some("OVI_1032"));
+        assert_eq!(lookup_line("ovi").map(|e| e.id), Some("OVI_1032"));
+        assert_eq!(lookup_line("MgII-2796").map(|e| e.id), Some("MgII_2796"));
     }
 }

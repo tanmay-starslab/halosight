@@ -1,5 +1,5 @@
 import { cssGradient } from '../engine/colormaps';
-import { PRESET_LABELS } from '../engine/tf';
+import { NELSON16, PRESET_LABELS, THOR } from '../engine/tf';
 import catalog901Raw from './catalog_901.json';
 import type {
   ColormapId,
@@ -171,6 +171,67 @@ export const FIELDS: FieldMeta[] = [
 export const FIELD_MAP: Record<string, FieldMeta> = Object.fromEntries(
   FIELDS.map((f) => [f.id, f]),
 );
+
+/**
+ * Resolves the active 3D field's quantitative value window `[lo, hi]` and physical unit
+ * for publication colorbars. Prefers the live renderer's active shader window when
+ * available, otherwise uses the active transfer-function preset window (e.g., THOR
+ * `[3.9, 6.3]`, Nelson+16 `[4.4, 6.3]`), emission line surface-brightness bounds, or
+ * catalog field bounds.
+ */
+export function resolveActiveFieldWindow(opts: {
+  renderMode: string;
+  activeField: string;
+  activeEmissionLine?: string;
+  transferPreset?: string;
+  liveRange?: [number, number] | null;
+}): { fieldRange: [number, number]; fieldUnit: string } {
+  const validLive =
+    opts.liveRange &&
+    Number.isFinite(opts.liveRange[0]) &&
+    Number.isFinite(opts.liveRange[1]) &&
+    opts.liveRange[1] > opts.liveRange[0]
+      ? ([opts.liveRange[0], opts.liveRange[1]] as [number, number])
+      : null;
+
+  if (opts.renderMode === 'emission') {
+    const line = opts.activeEmissionLine
+      ? EMISSION_LINE_MAP[opts.activeEmissionLine as EmissionLineId]
+      : undefined;
+    const range: [number, number] = validLive
+      ? validLive
+      : line
+        ? [line.sb_min, line.sb_max]
+        : [-22.0, -15.0];
+    return {
+      fieldRange: range,
+      fieldUnit: 'log₁₀ SB (erg s⁻¹ cm⁻² arcsec⁻²)',
+    };
+  }
+
+  const meta = FIELD_MAP[opts.activeField];
+  const fieldUnit = meta
+    ? meta.id === 'Z'
+      ? 'log₁₀ (Z/Z☉)'
+      : meta.id === 'Pth'
+        ? 'log₁₀ (P/k_B) (K cm⁻³)'
+        : `log₁₀ ${meta.id} (${meta.unit})`
+    : 'log₁₀ n_H (cm⁻³)';
+
+  if (validLive) {
+    return { fieldRange: validLive, fieldUnit };
+  }
+  if (opts.transferPreset === 'thor') {
+    return { fieldRange: [THOR.win[0], THOR.win[1]], fieldUnit: 'log₁₀ T (K)' };
+  }
+  if (opts.transferPreset === 'nelson16') {
+    return { fieldRange: [NELSON16.win[0], NELSON16.win[1]], fieldUnit: 'log₁₀ T (K)' };
+  }
+  if (meta) {
+    return { fieldRange: [meta.logMin, meta.logMax], fieldUnit };
+  }
+  return { fieldRange: [-5.0, 0.0], fieldUnit };
+}
 
 export const IONS_16: IonTransition[] = [
   { id: 'HI_1216', ion: 'HI', wavelengthA: 1215.6701, label: 'HI 1216', band: 'UV', logTpeak: 4.1, fOsc: 0.4164, gamma: 6.265e8, defaultEnabled: true },

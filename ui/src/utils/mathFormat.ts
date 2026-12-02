@@ -805,11 +805,99 @@ function isWordBoundaryChar(ch: string | undefined): boolean {
   return !/[A-Za-z0-9]/.test(ch);
 }
 
+const UNICODE_SUP_MAP: Record<string, string> = {
+  '0': '\u2070',
+  '1': '\u00b9',
+  '2': '\u00b2',
+  '3': '\u00b3',
+  '4': '\u2074',
+  '5': '\u2075',
+  '6': '\u2076',
+  '7': '\u2077',
+  '8': '\u2078',
+  '9': '\u2079',
+  '-': '\u207b',
+  '\u2212': '\u207b',
+  '+': '',
+};
+
+/**
+ * Formats a numeric value in publication-quality Unicode scientific notation
+ * (e.g., `1.5×10⁻¹⁴`, `−2.3×10⁻⁴`, `0`) for direct Canvas `fillText()` tick/colorbar labels
+ * without raw JavaScript `e+`/`e-` notation.
+ */
+export function formatSciUnicode(val: number, digits = 1, zeroThreshold = 1e-30): string {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return '—';
+  if (val === 0 || Math.abs(val) < zeroThreshold) return '0';
+  const sign = val < 0 ? '\u2212' : '';
+  const abs = Math.abs(val);
+  const exp = Math.floor(Math.log10(abs));
+  let mant = abs / Math.pow(10, exp);
+  let adjExp = exp;
+  const rounded = Number(mant.toFixed(Math.max(0, digits)));
+  if (rounded >= 10) {
+    mant = rounded / 10;
+    adjExp += 1;
+  } else {
+    mant = rounded;
+  }
+  const expStr = String(adjExp)
+    .split('')
+    .map((ch) => UNICODE_SUP_MAP[ch] ?? ch)
+    .join('');
+  if (digits === 0 && Math.abs(mant - 1) < 1e-9) {
+    return `${sign}10${expStr}`;
+  }
+  const mantStr = mant.toFixed(Math.max(0, digits));
+  return `${sign}${mantStr}\u00d710${expStr}`;
+}
+
+/**
+ * Normalizes any inline LaTeX `$...$` delimiters and common LaTeX math commands
+ * into HaloSight's Unicode/brace canvas math syntax so `drawMathText()` never renders
+ * literal `$` signs or backslash macros.
+ */
+function normalizeInlineLatexForCanvas(raw: string): string {
+  if (!raw.includes('$') && !raw.includes('\\')) return raw;
+  let s = raw.replace(/\$([^$\n]+)\$/g, '$1');
+  s = s
+    .replace(/\\(?:mathrm|text|textrm|mathbf|mathit)\{([^{}]*)\}/g, '$1')
+    .replace(/\{\\rm\s+([^{}]*)\}/g, '{$1}')
+    .replace(/\\rm\s+/g, '')
+    .replace(/\\,|\\;|\\:|\\!/g, ' ')
+    .replace(/\\lambda(?![A-Za-z])/g, 'λ')
+    .replace(/\\delta(?![A-Za-z])/g, 'δ')
+    .replace(/\\Delta(?![A-Za-z])/g, 'Δ')
+    .replace(/\\beta(?![A-Za-z])/g, 'β')
+    .replace(/\\alpha(?![A-Za-z])/g, 'α')
+    .replace(/\\gamma(?![A-Za-z])/g, 'γ')
+    .replace(/\\mu(?![A-Za-z])/g, 'μ')
+    .replace(/\\nu(?![A-Za-z])/g, 'ν')
+    .replace(/\\sigma(?![A-Za-z])/g, 'σ')
+    .replace(/\\Sigma(?![A-Za-z])/g, 'Σ')
+    .replace(/\\theta(?![A-Za-z])/g, 'θ')
+    .replace(/\\phi(?![A-Za-z])/g, 'φ')
+    .replace(/\\rho(?![A-Za-z])/g, 'ρ')
+    .replace(/\\tau(?![A-Za-z])/g, 'τ')
+    .replace(/\\kappa(?![A-Za-z])/g, 'κ')
+    .replace(/\\omega(?![A-Za-z])/g, 'ω')
+    .replace(/\\Omega(?![A-Za-z])/g, 'Ω')
+    .replace(/\\odot(?![A-Za-z])/g, SUN)
+    .replace(/\\star(?![A-Za-z])/g, STAR)
+    .replace(/\\times(?![A-Za-z])/g, '×')
+    .replace(/\\pm(?![A-Za-z])/g, '±')
+    .replace(/\\to(?![A-Za-z])/g, '→')
+    .replace(/\\nabla(?![A-Za-z])/g, '∇')
+    .replace(/\\AA(?![A-Za-z])/g, 'Å')
+    .replace(/\s{2,}/g, ' ');
+  return s;
+}
+
 /**
  * Parses an astrophysics expression into structured Canvas 2D typography runs.
  */
 export function parseMathRuns(expr: string): MathRun[] {
-  let s = String(expr ?? '');
+  let s = normalizeInlineLatexForCanvas(String(expr ?? ''));
   if (!s) return [];
 
   for (const [re, rep] of CANVAS_MATH_PREPROCESS) {

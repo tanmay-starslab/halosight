@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-labelledby="hero-title hero-desc">
-  <title id="hero-title">Cosmic Gas Studio — 3D Galactic Gas Halo, Voronoi Sightline, and 16-Ion Voigt Absorption Spectrum</title>
+  <title id="hero-title">HaloSight — 3D Galactic Gas Halo, Voronoi Sightline, and 16-Ion Voigt Absorption Spectrum</title>
   <desc id="hero-desc">Scientific schematic showing a 3D multiphase galactic gas halo pierced by a background quasar sightline at impact parameter b, linked to synthesized 16-ion FP64 Voigt absorption profiles across HI, CIV, OVI, and OVII.</desc>
   <style>
     .cgs-pulse {
