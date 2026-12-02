@@ -45,6 +45,7 @@ export type ToolkitGlassIconId =
   | 'gizmo-fire'
   | 'mesa'
   | 'msaexp'
+  | 'grizli'
   | 'swift'
   | 'rbcodes'
   | 'pyigm'
@@ -1237,6 +1238,43 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <circle cx="27.5" cy="18.5" r="1.5" fill="#fde047"/>
      <circle cx="37.5" cy="13.5" r="1.7" fill="#fb923c"/>`,
   ),
+  // 38. grizli — Multi-PA Orthogonal Slitless Grism Dispersion Beams & Emission-Line Knots
+  grizli: buildGlassIcon(
+    'grizli',
+    {
+      bg0: '#161b48',
+      bg1: '#0c1130',
+      bg2: '#050819',
+      glow: '#38bdf8',
+      rim0: '#7dd3fc',
+      rim1: '#fb7185',
+      bounce: '#fbbf24',
+    },
+    `<linearGradient id="hstk-grizli-beam-r" x1="8" y1="24" x2="40" y2="24" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.22"/>
+       <stop offset="35%" stop-color="#38bdf8"/>
+       <stop offset="68%" stop-color="#fbbf24"/>
+       <stop offset="100%" stop-color="#fb7185"/>
+     </linearGradient>
+     <linearGradient id="hstk-grizli-beam-c" x1="24" y1="8" x2="24" y2="40" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.2"/>
+       <stop offset="45%" stop-color="#a78bfa"/>
+       <stop offset="100%" stop-color="#fb7185"/>
+     </linearGradient>
+     <radialGradient id="hstk-grizli-gal" cx="24" cy="24" r="9" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#ffffff" stop-opacity="0.95"/>
+       <stop offset="45%" stop-color="#38bdf8" stop-opacity="0.55"/>
+       <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+     </radialGradient>`,
+    `<rect x="8.5" y="21.4" width="31" height="5.2" rx="2.6" fill="url(#hstk-grizli-beam-r)" fill-opacity="0.86"/>
+     <rect x="21.4" y="8.5" width="5.2" height="31" rx="2.6" fill="url(#hstk-grizli-beam-c)" fill-opacity="0.72"/>
+     <circle cx="24" cy="24" r="8.5" fill="url(#hstk-grizli-gal)"/>
+     <circle cx="24" cy="24" r="2.2" fill="#ffffff"/>
+     <circle cx="31.5" cy="24" r="2.1" fill="#fde047" stroke="#ffffff" stroke-width="0.75"/>
+     <circle cx="36.2" cy="24" r="1.8" fill="#fb7185" stroke="#ffe4e6" stroke-width="0.7"/>
+     <circle cx="24" cy="33.2" r="1.7" fill="#fb7185" stroke="#ffe4e6" stroke-width="0.7"/>
+     <line x1="11" y1="15.5" x2="37" y2="12.5" stroke="#94a3b8" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="2 2"/>`,
+  ),
 };
 
 /**
@@ -1246,6 +1284,9 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
 const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'msaexp-toolkit': 'msaexp',
   'nirspec-msa': 'msaexp',
+  'grizli-toolkit': 'grizli',
+  'grizli-grism': 'grizli',
+  'wfss-grizli': 'grizli',
   'prospector-toolkit': 'prospector',
   'cloudy-toolkit': 'cloudy',
   'trident-yt': 'trident',
