@@ -622,34 +622,59 @@ function cross3(a, b) {
   ];
 }
 
-export function computeCameraBasis(camPos, camTarget, camUpHint = [0, 1, 0]) {
+export function computeCameraBasis(camPos, camTarget, camUpHint = [0, 1, 0], out = null) {
   const dx = camTarget[0] - camPos[0];
   const dy = camTarget[1] - camPos[1];
   const dz = camTarget[2] - camPos[2];
   const fwdLen = Math.hypot(dx, dy, dz);
-  const fwd = Number.isFinite(fwdLen) && fwdLen > 1e-8
-    ? [dx / fwdLen, dy / fwdLen, dz / fwdLen]
-    : [0, 0, -1];
+  let fx = 0, fy = 0, fz = -1;
+  if (Number.isFinite(fwdLen) && fwdLen > 1e-8) {
+    fx = dx / fwdLen;
+    fy = dy / fwdLen;
+    fz = dz / fwdLen;
+  }
 
   const uhLen = Math.hypot(camUpHint[0], camUpHint[1], camUpHint[2]);
-  const upHint = Number.isFinite(uhLen) && uhLen > 1e-8
-    ? [camUpHint[0] / uhLen, camUpHint[1] / uhLen, camUpHint[2] / uhLen]
-    : [0, 1, 0];
-
-  let r = cross3(fwd, upHint);
-  let rLen = Math.hypot(r[0], r[1], r[2]);
-  if (!Number.isFinite(rLen) || rLen <= 1e-6) {
-    const fallbackUp = Math.abs(fwd[1]) < 0.9
-      ? [0, 1, 0]
-      : Math.abs(fwd[2]) < 0.9
-        ? [0, 0, 1]
-        : [1, 0, 0];
-    r = cross3(fwd, fallbackUp);
-    rLen = Math.hypot(r[0], r[1], r[2]) || 1;
+  let ux = 0, uy = 1, uz = 0;
+  if (Number.isFinite(uhLen) && uhLen > 1e-8) {
+    ux = camUpHint[0] / uhLen;
+    uy = camUpHint[1] / uhLen;
+    uz = camUpHint[2] / uhLen;
   }
-  const right = [r[0] / rLen, r[1] / rLen, r[2] / rLen];
-  const up = normalize3(cross3(right, fwd));
-  return { fwd, right, up };
+
+  let rx = fy * uz - fz * uy;
+  let ry = fz * ux - fx * uz;
+  let rz = fx * uy - fy * ux;
+  let rLen = Math.hypot(rx, ry, rz);
+  if (!Number.isFinite(rLen) || rLen <= 1e-6) {
+    let fux = 0, fuy = 0, fuz = 0;
+    if (Math.abs(fy) < 0.9) fuy = 1;
+    else if (Math.abs(fz) < 0.9) fuz = 1;
+    else fux = 1;
+    rx = fy * fuz - fz * fuy;
+    ry = fz * fux - fx * fuz;
+    rz = fx * fuy - fy * fux;
+    rLen = Math.hypot(rx, ry, rz) || 1;
+  }
+  rx /= rLen;
+  ry /= rLen;
+  rz /= rLen;
+
+  let upx = ry * fz - rz * fy;
+  let upy = rz * fx - rx * fz;
+  let upz = rx * fy - ry * fx;
+  const upLen = Math.hypot(upx, upy, upz) || 1;
+  upx /= upLen;
+  upy /= upLen;
+  upz /= upLen;
+
+  if (out) {
+    out.fwd[0] = fx; out.fwd[1] = fy; out.fwd[2] = fz;
+    out.right[0] = rx; out.right[1] = ry; out.right[2] = rz;
+    out.up[0] = upx; out.up[1] = upy; out.up[2] = upz;
+    return out;
+  }
+  return { fwd: [fx, fy, fz], right: [rx, ry, rz], up: [upx, upy, upz] };
 }
 
 export class WebGpuRaymarchEngine {
@@ -743,6 +768,14 @@ export class WebGpuRaymarchEngine {
       size: 7 * 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    // Pre-allocated uniform upload views & scratch camera basis to avoid per-frame GC churn
+    this._uniformBuf = new ArrayBuffer(7 * 16);
+    this._uniformF32 = new Float32Array(this._uniformBuf);
+    this._uniformU32 = new Uint32Array(this._uniformBuf);
+    this._basisScratch = { fwd: [0, 0, -1], right: [1, 0, 0], up: [0, 1, 0] };
+    this._defaultCamPos = [0, 0, 2.8];
+    this._defaultCamTarget = [0, 0, 0];
+    this._defaultCamUp = [0, 1, 0];
 
     this.lutBuffer = device.createBuffer({
       size: 256 * 16,
@@ -1148,32 +1181,36 @@ export class WebGpuRaymarchEngine {
   /**
    * Dispatch WGSL compute raymarch into `rgba16float` HDR buffer and tone-map blit to canvas.
    */
-  render(camera = {}) {
+  render(camera = {}, opts = null) {
     if (this.destroyed || !this.rayBindGroup || !this.blitBindGroup) return false;
     const w = Math.max(1, this.canvas.width || this.width);
     const h = Math.max(1, this.canvas.height || this.height);
     this._ensureHdrTexture(w, h);
 
-    const camPos = camera.cameraPos || [0, 0, 2.8];
-    const camTarget = camera.cameraTarget || [0, 0, 0];
-    const camUpHint = camera.cameraUp || [0, 1, 0];
+    const camPos = camera.cameraPos || this._defaultCamPos;
+    const camTarget = camera.cameraTarget || this._defaultCamTarget;
+    const camUpHint = camera.cameraUp || this._defaultCamUp;
     const fovRad = ((camera.fovDeg || 38) * Math.PI) / 180;
     const aspect = w / h;
 
-    const { fwd, right, up } = computeCameraBasis(camPos, camTarget, camUpHint);
+    const basis = computeCameraBasis(camPos, camTarget, camUpHint, this._basisScratch);
+    const fwd = basis.fwd;
+    const right = basis.right;
+    const up = basis.up;
 
-    const uBuf = new ArrayBuffer(7 * 16);
-    const f32 = new Float32Array(uBuf);
-    const u32 = new Uint32Array(uBuf);
+    const uBuf = this._uniformBuf;
+    const f32 = this._uniformF32;
+    const u32 = this._uniformU32;
 
     const accelMode = this.svoActive && this.svoParams.brickCount > 0 ? 2 : (this.macroOn ? 1 : 0);
+    const stepsOverride = opts && Number.isFinite(opts.steps) && opts.steps > 0 ? opts.steps : this.tfParams.steps;
 
     f32[0] = camPos[0]; f32[1] = camPos[1]; f32[2] = camPos[2]; f32[3] = fovRad;
     f32[4] = fwd[0];    f32[5] = fwd[1];    f32[6] = fwd[2];    f32[7] = aspect;
     f32[8] = right[0];  f32[9] = right[1];  f32[10] = right[2]; f32[11] = this.tfParams.densityGain;
     f32[12] = up[0];    f32[13] = up[1];    f32[14] = up[2];    f32[15] = this.tfParams.floor;
     f32[16] = this.tfParams.gamma;
-    f32[17] = this.tfParams.steps;
+    f32[17] = stepsOverride;
     f32[18] = this.tfParams.exposure;
     f32[19] = this.tfParams.bgLuma;
     u32[20] = w;
@@ -1290,31 +1327,41 @@ function finiteNumberOr(value, fallback) {
  * Extract normalized WebGPU camera state from a Three.js viewer without falsy-zero coercion.
  * Preserves valid 0 components such as face-on `camera.up.y === 0` or side-on `camera.position.z === 0`.
  */
-export function extractWebGpuCameraState(viewer, domainHalfSizeKpc = 200) {
+export function extractWebGpuCameraState(viewer, domainHalfSizeKpc = 200, out = null) {
   const rawDomHalf = finiteNumberOr(domainHalfSizeKpc, 200);
   const domHalf = Math.max(1e-3, rawDomHalf > 0 ? rawDomHalf : 200);
   const cam = viewer?.camera;
+  let cx = 0, cy = 0.6, cz = 2.7;
+  let tx = 0, ty = 0, tz = 0;
+  let ux = 0, uy = 1, uz = 0;
+  let fovDeg = 38;
   if (cam && cam.position) {
-    const cx = finiteNumberOr(cam.position.x, 0) / domHalf;
-    const cy = finiteNumberOr(cam.position.y, 0) / domHalf;
-    const cz = finiteNumberOr(cam.position.z, domHalf * 2.7) / domHalf;
+    cx = finiteNumberOr(cam.position.x, 0) / domHalf;
+    cy = finiteNumberOr(cam.position.y, 0) / domHalf;
+    cz = finiteNumberOr(cam.position.z, domHalf * 2.7) / domHalf;
     const tgt = viewer?.controls?.target;
-    const tx = tgt ? finiteNumberOr(tgt.x, 0) / domHalf : 0;
-    const ty = tgt ? finiteNumberOr(tgt.y, 0) / domHalf : 0;
-    const tz = tgt ? finiteNumberOr(tgt.z, 0) / domHalf : 0;
+    if (tgt) {
+      tx = finiteNumberOr(tgt.x, 0) / domHalf;
+      ty = finiteNumberOr(tgt.y, 0) / domHalf;
+      tz = finiteNumberOr(tgt.z, 0) / domHalf;
+    }
     const up = cam.up;
-    const cameraUp = up
-      ? [
-          finiteNumberOr(up.x, 0),
-          finiteNumberOr(up.y, 1),
-          finiteNumberOr(up.z, 0),
-        ]
-      : [0, 1, 0];
+    if (up) {
+      ux = finiteNumberOr(up.x, 0);
+      uy = finiteNumberOr(up.y, 1);
+      uz = finiteNumberOr(up.z, 0);
+    }
     const rawFov = finiteNumberOr(cam.fov, 38);
-    const fovDeg = rawFov > 0 ? rawFov : 38;
-    return { cameraPos: [cx, cy, cz], cameraTarget: [tx, ty, tz], cameraUp, fovDeg };
+    fovDeg = rawFov > 0 ? rawFov : 38;
   }
-  return { cameraPos: [0, 0.6, 2.7], cameraTarget: [0, 0, 0], cameraUp: [0, 1, 0], fovDeg: 38 };
+  if (out) {
+    out.cameraPos[0] = cx; out.cameraPos[1] = cy; out.cameraPos[2] = cz;
+    out.cameraTarget[0] = tx; out.cameraTarget[1] = ty; out.cameraTarget[2] = tz;
+    out.cameraUp[0] = ux; out.cameraUp[1] = uy; out.cameraUp[2] = uz;
+    out.fovDeg = fovDeg;
+    return out;
+  }
+  return { cameraPos: [cx, cy, cz], cameraTarget: [tx, ty, tz], cameraUp: [ux, uy, uz], fovDeg };
 }
 
 /**
@@ -1347,12 +1394,18 @@ export function createWebGpuOverlayController(deps = {}) {
     onUnsupported = null,
     onAfterEnable = null,
     onDeviceLost = null,
+    onRender = null,
+    dragScale = 0.6,
+    dragStepRatio = 0.55,
+    settleDelayMs = 150,
     requestFrame = (cb) =>
       typeof requestAnimationFrame === "function" ? requestAnimationFrame(cb) : setTimeout(cb, 16),
     cancelFrame = (id) => {
       if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(id);
       else clearTimeout(id);
     },
+    setTimer = (cb, ms) => setTimeout(cb, ms),
+    clearTimer = (id) => clearTimeout(id),
     ResizeObserverCtor = typeof ResizeObserver === "function" ? ResizeObserver : null,
   } = deps;
 
@@ -1362,13 +1415,25 @@ export function createWebGpuOverlayController(deps = {}) {
   let enableSeq = 0;
   let disposed = false;
   let renderRaf = 0;
+  let settleTimer = 0;
+  let interactiveDrag = false;
+  let cachedFullWidth = 0;
+  let cachedFullHeight = 0;
   let boundControls = null;
   let resizeObserver = null;
+  const clampedDragScale = Math.max(0.25, Math.min(1, Number(dragScale) || 0.6));
+  const clampedStepRatio = Math.max(0.25, Math.min(1, Number(dragStepRatio) || 0.55));
+  const clampedSettleMs = Math.max(16, Number(settleDelayMs) || 150);
+  const renderOptsScratch = { steps: 112 };
 
   const cancelPendingRender = () => {
     if (renderRaf) {
       cancelFrame(renderRaf);
       renderRaf = 0;
+    }
+    if (settleTimer) {
+      clearTimer(settleTimer);
+      settleTimer = 0;
     }
   };
 
@@ -1386,11 +1451,10 @@ export function createWebGpuOverlayController(deps = {}) {
     }
   };
 
-  const syncCanvasSize = (targetCanvas = canvas, targetEngine = engine) => {
-    const host = getStageHost?.();
-    if (!host || !targetCanvas) return false;
-    const maxDim = Number(targetEngine?.device?.limits?.maxTextureDimension2D) || 8192;
-    const { width, height } = computeWebGpuCanvasDimensions(host, getDevicePixelRatio(), maxDim);
+  const applyRenderDimensions = (targetCanvas = canvas, targetEngine = engine, scale = 1) => {
+    if (!targetCanvas || cachedFullWidth <= 0 || cachedFullHeight <= 0) return false;
+    const width = Math.max(1, Math.round(cachedFullWidth * scale));
+    const height = Math.max(1, Math.round(cachedFullHeight * scale));
     const changed = targetCanvas.width !== width || targetCanvas.height !== height;
     if (changed) {
       targetCanvas.width = width;
@@ -1404,10 +1468,39 @@ export function createWebGpuOverlayController(deps = {}) {
     return changed;
   };
 
-  const renderNow = () => {
+  const syncCanvasSize = (targetCanvas = canvas, targetEngine = engine, scaleOverride = undefined) => {
+    const host = getStageHost?.();
+    if (!host || !targetCanvas) return false;
+    const maxDim = Number(targetEngine?.device?.limits?.maxTextureDimension2D) || 8192;
+    const { width, height } = computeWebGpuCanvasDimensions(host, getDevicePixelRatio(), maxDim);
+    cachedFullWidth = width;
+    cachedFullHeight = height;
+    const scale = scaleOverride !== undefined ? scaleOverride : (interactiveDrag ? clampedDragScale : 1);
+    return applyRenderDimensions(targetCanvas, targetEngine, scale);
+  };
+
+  const renderNow = (opts = null) => {
     if (disposed || mode !== "webgpu" || !engine || engine.destroyed) return false;
-    syncCanvasSize();
-    return Boolean(engine.render(getCameraState()));
+    const isInteractive = opts && opts.interactive !== undefined ? Boolean(opts.interactive) : interactiveDrag;
+    const targetScale = isInteractive ? clampedDragScale : 1;
+    if (cachedFullWidth <= 0 || cachedFullHeight <= 0) {
+      syncCanvasSize(canvas, engine, targetScale);
+    } else {
+      applyRenderDimensions(canvas, engine, targetScale);
+    }
+    let renderOpts = null;
+    if (isInteractive) {
+      const baseSteps = Number(engine.tfParams?.steps) || 112;
+      renderOptsScratch.steps = Math.max(32, Math.round(baseSteps * clampedStepRatio));
+      renderOpts = renderOptsScratch;
+    }
+    const t0 = onRender && typeof performance !== "undefined" ? performance.now() : 0;
+    const ok = Boolean(engine.render(getCameraState(), renderOpts));
+    if (ok && onRender) {
+      const elapsed = typeof performance !== "undefined" ? Math.max(0, performance.now() - t0) : 0;
+      onRender(elapsed, { interactive: isInteractive });
+    }
+    return ok;
   };
 
   const scheduleRender = () => {
@@ -1419,8 +1512,23 @@ export function createWebGpuOverlayController(deps = {}) {
     });
   };
 
+  const scheduleSettle = () => {
+    if (settleTimer) {
+      clearTimer(settleTimer);
+      settleTimer = 0;
+    }
+    settleTimer = setTimer(() => {
+      settleTimer = 0;
+      if (disposed || mode !== "webgpu" || !engine || engine.destroyed) return;
+      interactiveDrag = false;
+      scheduleRender();
+    }, clampedSettleMs);
+  };
+
   function onControlsChange() {
+    interactiveDrag = true;
     scheduleRender();
+    scheduleSettle();
   }
 
   const attachControls = (controlsOverride = undefined) => {
@@ -1435,6 +1543,11 @@ export function createWebGpuOverlayController(deps = {}) {
 
   const handleResize = () => {
     if (disposed || mode !== "webgpu" || !engine || engine.destroyed) return;
+    if (settleTimer) {
+      clearTimer(settleTimer);
+      settleTimer = 0;
+    }
+    interactiveDrag = false;
     syncCanvasSize();
     scheduleRender();
   };
@@ -1455,6 +1568,9 @@ export function createWebGpuOverlayController(deps = {}) {
   const disable = ({ silent = false } = {}) => {
     enableSeq++;
     cancelPendingRender();
+    interactiveDrag = false;
+    cachedFullWidth = 0;
+    cachedFullHeight = 0;
     detachControls();
     disconnectResizeObserver();
     if (engine) {
@@ -1553,8 +1669,9 @@ export function createWebGpuOverlayController(deps = {}) {
 
     engine = createdEngine;
     mode = "webgpu";
+    interactiveDrag = false;
     syncCanvasSize(targetCanvas, createdEngine);
-    createdEngine.render(getCameraState());
+    renderNow({ interactive: false });
     if (bins) onHistogram?.(bins);
     onModeChange?.("webgpu", { engine: createdEngine, canvas: targetCanvas });
     attachControls();
@@ -1590,6 +1707,7 @@ export function createWebGpuOverlayController(deps = {}) {
     getEngine: () => engine,
     getCanvas: () => canvas,
     getGeneration: () => enableSeq,
+    isInteractive: () => interactiveDrag,
     isDisposed: () => disposed,
   };
 }
