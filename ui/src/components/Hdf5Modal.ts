@@ -15,6 +15,7 @@ import { NATIVE_BENCHMARK_CLUSTER, NATIVE_BENCHMARK_GALAXY } from '../data/catal
 import { store } from '../state/store';
 import type { CosmicObject, ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { iconSvg } from './IconSprite';
 import { TngApiTab, type TngOpenCutoutPayload } from './TngApiTab';
 import type { TngLoadedSalsaEvent } from '../lib/tngSpectraClient';
@@ -1147,7 +1148,7 @@ export class Hdf5Modal {
             aria-selected="true"
             data-sim-tab="local"
           >
-            ${iconSvg('folder', 13)}
+            ${renderShellGlassIcon('status-fits', 15)}
             <span>Local Files</span>
           </button>
           <button
@@ -1157,7 +1158,7 @@ export class Hdf5Modal {
             aria-selected="false"
             data-sim-tab="tng"
           >
-            ${iconSvg('download', 13)}
+            ${renderShellGlassIcon('status-sync', 15)}
             <span>Fetch from TNG API</span>
           </button>
           <button
@@ -1167,7 +1168,7 @@ export class Hdf5Modal {
             aria-selected="false"
             data-sim-tab="catalogs"
           >
-            ${iconSvg('scatter', 13)}
+            ${renderShellGlassIcon('rail-layers', 15)}
             <span>Supplementary Catalogs</span>
             <span class="sim-tab-badge mono" data-slot="cat-tab-badge" hidden>0</span>
           </button>
@@ -1713,11 +1714,11 @@ export class Hdf5Modal {
       icon.style.flexShrink = '0';
       icon.style.color = info.isLoadable ? 'var(--gold)' : 'var(--text-secondary)';
       if (info.kind === 'dir') {
-        icon.innerHTML = iconSvg('folder', 13);
+        icon.innerHTML = renderShellGlassIcon('rail-explore', 14);
       } else if (info.kind === 'snapdir') {
-        icon.innerHTML = iconSvg('folder-layers', 13);
+        icon.innerHTML = renderShellGlassIcon('rail-layers', 14);
       } else {
-        icon.innerHTML = iconSvg('file', 13);
+        icon.innerHTML = renderShellGlassIcon('status-fits', 14);
       }
 
       const nameEl = document.createElement('span');

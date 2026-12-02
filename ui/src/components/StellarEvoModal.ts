@@ -8,6 +8,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
+import { UI_SANS } from '../utils/typography';
 export type StellarEvoTabId = 'cmd' | 'tracks' | 'seismo' | 'benchmarks';
 export type GaiaClusterPresetId = 'm67' | 'pleiades' | 'hyades' | '47_tuc' | 'ngc6791';
 export type SeismicTargetId = 'solar' | 'subgiant' | 'rgb' | 'red_clump';
@@ -193,8 +194,6 @@ export interface StellarEvoModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 
 interface PlotTheme {
   isLight: boolean;

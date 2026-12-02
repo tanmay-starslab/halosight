@@ -7,6 +7,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml } from '../utils/mathFormat';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export type PerfTabId = 'telemetry' | 'benchmarks' | 'memory' | 'hdf5';
 
 interface ActiveSnapshotPerf {
@@ -188,9 +189,6 @@ interface ClientGpuCapabilities {
 }
 
 const STYLE_ID = 'cgs-perf-profiler-styles';
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
 const PLANNER_FIELDS = [
   { key: 'coordinates', label: 'Coordinates (3D)', locked: true },

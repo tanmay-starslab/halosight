@@ -3,6 +3,7 @@ import { API_BASE, type HostedSightlineEntry } from '../api/client';
 import { IONS_16 } from '../data/catalog';
 import type { CosmicObject, EngineMode, IonSpectrum, IonTransition } from '../types';
 import { escapeHtml } from '../utils/mathFormat';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 export type RoiTabId = '2d-pixels' | '3d-cells' | 'bundle';
 export type RoiFluxMode = 'flux' | 'tau';
@@ -92,10 +93,6 @@ export interface RoiBundlePanelOptions {
   onTabChange?: (tab: RoiTabId) => void;
 }
 
-const UI_SANS =
-  '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", "Segoe UI", "Helvetica Neue", system-ui, sans-serif';
-const UI_MONO =
-  'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace';
 const ROI_PANEL_STYLES_ID = 'cgs-roi-bundle-panel-styles';
 
 const DEFAULT_ROI_BOX: RoiBoxPayload = {

@@ -649,7 +649,7 @@ function ensureStyles(): void {
   border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.22));
   background: #090e1c;
   color: #e2e8f0;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 0.75rem;
   line-height: 1.45;
   max-height: 200px;

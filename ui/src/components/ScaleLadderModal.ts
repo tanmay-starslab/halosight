@@ -15,6 +15,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export type ScaleLadderLabAction =
   | 'exoplanetSpec'
   | 'protoDisk'
@@ -465,10 +466,6 @@ function findNearestRung(log10Pc: number): CosmicScaleRung {
   return COSMIC_RUNGS[findNearestRungIndex(log10Pc, COSMIC_RUNGS)];
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO =
-  "ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace";
 
 let scaleLadderStylesInjected = false;
 function ensureScaleLadderStyles(): void {

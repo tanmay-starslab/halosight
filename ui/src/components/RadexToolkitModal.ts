@@ -4,6 +4,7 @@ import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 export type RadexMoleculeId = 'co' | 'hcn' | 'hco_plus' | 'cs';
 export type RadexGeometryId = 'lvg' | 'uniform_sphere' | 'plane_parallel_slab';
@@ -100,9 +101,6 @@ export interface RadexToolkitModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace";
 
 export const RADEX_PRESETS: Record<
   RadexPresetId,

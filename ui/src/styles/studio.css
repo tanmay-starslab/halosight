@@ -11037,7 +11037,7 @@ input[type='range'].studio-range:focus-visible {
   height: 18px;
   padding: 0 5px;
   border-radius: 4px;
-  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 10.5px;
   font-weight: 500;
   color: var(--text-muted);
@@ -13211,7 +13211,7 @@ input[type='range'].studio-range:focus-visible {
   margin-top: 2px;
   padding-top: 5px;
   border-top: 1px solid rgba(255, 255, 255, 0.12);
-  font-family: 'STIX Two Math', 'Cambria Math', Georgia, 'Times New Roman', serif;
+  font-family: var(--font-math-serif);
   font-size: 11.5px;
   color: #f2cf80;
   line-height: 1.35;
@@ -13292,12 +13292,8 @@ html[data-font-scale='120'] {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  color: var(--accent-text);
+  width: 24px;
+  height: 24px;
   flex-shrink: 0;
 }
 
@@ -36419,11 +36415,13 @@ html[data-font-scale='120'] {
   height: min(var(--cgs-terminal-height, 360px), 78vh);
   display: flex;
   flex-direction: column;
-  background: var(--bg-surface-solid);
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
   color: var(--text-primary);
   border: 1px solid var(--border-strong);
-  border-radius: 12px;
-  box-shadow: var(--shadow-modal);
+  border-radius: 14px;
+  box-shadow: var(--shadow-float), var(--glass-specular);
   overflow: hidden;
   transform: translateY(16px);
   opacity: 0;
@@ -39542,7 +39540,7 @@ html[data-font-scale='120'] {
   border-radius: 8px;
   border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
   background: rgba(0, 0, 0, 0.28);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
   line-height: 1.45;
   max-height: 220px;
@@ -39940,7 +39938,7 @@ html[data-font-scale='120'] {
 
 .emcee-dynesty-main .kpi-value {
   font-size: 13px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-mono);
 }
 
 .emcee-dynesty-main .tablist-bar {

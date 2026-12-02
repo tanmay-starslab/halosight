@@ -9,6 +9,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export type CompareFieldId = 'nH' | 'T' | 'Z' | 'OVI' | 'HI' | 'MgII' | 'CIV' | 'K' | 'Pth';
 export type CompareScaleModeId = 'virial' | 'physical';
 export type CompareViewId = 'face_on' | 'edge_on' | 'iso';
@@ -357,9 +358,6 @@ const FIELD_OPTIONS: ReadonlyArray<{ id: CompareFieldId; label: string; math: st
   { id: 'Pth', label: 'Pressure P_th', math: 'P_th' },
 ];
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
 const CMAP_INFERNO: readonly RgbStop[] = [
   [5, 4, 18],
