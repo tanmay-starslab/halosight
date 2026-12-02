@@ -355,6 +355,8 @@ function buildHaloProjectionMap(
   }
 
   const meta = MAP_2D_FIELD_BY_ID[field] ?? MAP_2D_FIELD_BY_ID.nH;
+  const halfExtentKpc = Math.max(10, obj.boxSize * 0.5);
+  const demoScale: 'cgm' | 'icm' = obj.scale === 'ICM' ? 'icm' : 'cgm';
   return {
     width: size,
     height: size,
@@ -362,11 +364,20 @@ function buildHaloProjectionMap(
     yUp: true,
     unit: meta.unit,
     label: `${obj.name} | ${meta.label} (${axis.toUpperCase()})`,
-    halfExtentKpc: Math.max(10, obj.boxSize * 0.5),
+    halfExtentKpc,
     redshift: obj.redshift,
     raDeg: 185.0 + (seed % 40) * 0.15,
     decDeg: 12.0 + ((seed >> 8) % 30) * 0.12,
     diverging: meta.signed,
+    projectionAxis: axis,
+    pvSource: 'snapshot',
+    pvSnapshot: {
+      view: axis,
+      field,
+      scale: obj.scale,
+      demoScale,
+      halfExtentKpc,
+    },
   };
 }
 
@@ -418,6 +429,7 @@ export class FitsWorkspace {
       scopeId: 'ws-fits',
       initialStretch: 'zscale',
       enablePvSlit: true,
+      hideExportFitsButton: true,
       isHostOpen: () => this.active,
       getActiveMap: () => this.currentMap,
       onRedraw: () => this.redrawCanvas(),
@@ -437,7 +449,7 @@ export class FitsWorkspace {
             needsFetch = true;
           }
         }
-        if (changed.has('activeObject') || changed.has('activeScale')) {
+        if (changed.has('activeObject') || changed.has('activeScale') || changed.has('engineMode')) {
           needsFetch = true;
         }
         if (needsFetch) {
@@ -578,11 +590,10 @@ export class FitsWorkspace {
       this.opts.onOpenIfuViewer?.();
     });
 
-    this.el.querySelector('[data-action="export-fits"]')?.addEventListener('click', () => {
+    const exportFitsBtn = this.el.querySelector<HTMLButtonElement>('[data-action="export-fits"]');
+    exportFitsBtn?.addEventListener('click', () => {
       uisfx.play('click');
-      const inspectorExportBtn =
-        this.inspector.toolbarEl.querySelector<HTMLButtonElement>('[data-obs2d-export-fits]');
-      inspectorExportBtn?.click();
+      void this.inspector.exportActiveMapFits(exportFitsBtn);
     });
 
     this.el.querySelector('[data-action="export-png"]')?.addEventListener('click', () => {
@@ -621,9 +632,16 @@ export class FitsWorkspace {
     this.syncToolbarUi();
     if (res.shouldFetch) {
       this.refreshFromActiveObject();
-    } else if (this.active) {
-      this.updateHeaderMeta();
-      this.redrawCanvas();
+    } else {
+      // Pausing Live 3D Sync must cancel any in-flight /api/maps/render request so it cannot overwrite the paused map
+      this.fetchAbort?.abort();
+      this.fetchAbort = null;
+      ++this.fetchGen;
+      this.setLoading(false);
+      if (this.active) {
+        this.updateHeaderMeta();
+        this.redrawCanvas();
+      }
     }
   }
 
@@ -779,6 +797,7 @@ export class FitsWorkspace {
         redshift: store.get().activeObject.redshift,
         raDeg: parsed.raDeg,
         decDeg: parsed.decDeg,
+        pvSource: 'none',
       };
       this.updateHeaderMeta();
       this.inspector.onMapDataUpdated();
@@ -846,8 +865,9 @@ export class FitsWorkspace {
     this.fetchAbort = ctrl;
     this.setLoading(true);
 
-    const isLocalSnapshot =
-      st.engineMode === 'rust-local' || Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+    // Only objects backed by a loaded local HDF5 snapshot omit demo_scale; catalog objects
+    // in rust-local mode still request their matching scale demo unless the backend has that object loaded.
+    const isLocalSnapshot = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
     const reqBody = buildLive2DMapRequest(field, axis, obj.scale, 256, 2.0, isLocalSnapshot);
     const meta = MAP_2D_FIELD_BY_ID[field] ?? MAP_2D_FIELD_BY_ID.nH;
 
@@ -897,6 +917,15 @@ export class FitsWorkspace {
           halfExtentKpc: halfExtent,
           redshift: obj.redshift,
           diverging: meta.signed,
+          projectionAxis: axis,
+          pvSource: 'snapshot',
+          pvSnapshot: {
+            view: axis,
+            field,
+            scale: obj.scale,
+            demoScale: reqBody.demo_scale,
+            halfExtentKpc: halfExtent,
+          },
         };
         this.updateHeaderMeta();
         this.inspector.onMapDataUpdated();
@@ -983,14 +1012,31 @@ export class FitsWorkspace {
     const halfH = mapRect.h * 0.5;
     const rx = cx + proj.nx * halfW;
     const ry = cy - proj.ny * halfH;
-    const ringRadius = proj.bNorm * Math.min(halfW, halfH);
+    // Use the 2D projected impact-parameter distance so the dashed ring always agrees with the reticle
+    const ringRadius = Math.hypot(rx - cx, ry - cy);
+    const sx = cx + proj.startNx * halfW;
+    const sy = cy - proj.startNy * halfH;
+    const ex = cx + proj.endNx * halfW;
+    const ey = cy - proj.endNy * halfH;
 
     ctx.save();
     ctx.beginPath();
     ctx.rect(mapRect.x, mapRect.y, mapRect.w, mapRect.h);
     ctx.clip();
 
-    // Dashed impact-parameter ring around halo center
+    // Projected 3D ray trajectory line across the active 2D plane
+    if (Math.hypot(proj.dirX, proj.dirY) > 1e-4) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.72)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(ex, ey);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Dashed projected impact-parameter ring passing through the projected closest-approach reticle
     if (ringRadius > 4) {
       ctx.save();
       ctx.setLineDash([4, 4]);
@@ -1002,16 +1048,18 @@ export class FitsWorkspace {
       ctx.restore();
     }
 
-    // Impact-parameter radial guide from halo center to sightline piercing point
-    ctx.save();
-    ctx.setLineDash([3, 3]);
-    ctx.strokeStyle = 'rgba(251, 191, 36, 0.72)';
-    ctx.lineWidth = 1.1;
-    ctx.beginPath();
-    ctx.moveTo(cx, cy);
-    ctx.lineTo(rx, ry);
-    ctx.stroke();
-    ctx.restore();
+    // Impact-parameter radial guide from halo center to projected closest-approach point
+    if (ringRadius > 2) {
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.72)';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(rx, ry);
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // Halo center tiny cross
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.65)';
@@ -1046,11 +1094,14 @@ export class FitsWorkspace {
       ctx.stroke();
     }
 
-    // Compact physical impact-parameter tag
+    // Compact physical impact-parameter tag (show projected b when foreshortened on this plane)
     const bPhys = st.ray.impactB * bounds.halfBox;
-    const tag = proj.inBounds
-      ? `Sightline b = ${formatPhysicalLength(bPhys, bounds.unit, true)}`
-      : `Sightline b = ${formatPhysicalLength(bPhys, bounds.unit, true)} (off-map)`;
+    const foreshortened = proj.bNorm > 1e-4 && Math.abs(proj.bProjNorm - proj.bNorm) > 0.02;
+    const bProjPhys = foreshortened ? bPhys * (proj.bProjNorm / proj.bNorm) : bPhys;
+    const baseTag = foreshortened
+      ? `Sightline b = ${formatPhysicalLength(bPhys, bounds.unit, true)} (b_proj = ${formatPhysicalLength(bProjPhys, bounds.unit, true)})`
+      : `Sightline b = ${formatPhysicalLength(bPhys, bounds.unit, true)}`;
+    const tag = proj.inBounds ? baseTag : `${baseTag} (off-map)`;
     ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
     const textW = ctx.measureText(tag).width;
     const padX = 6;

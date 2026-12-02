@@ -160,6 +160,26 @@ pub struct PvSliceRequest {
     pub ch_min: Option<usize>,
     #[serde(default)]
     pub ch_max: Option<usize>,
+    /// Optional extraction source mode: `"ifu"` (default) or `"snapshot"` (active 3D GasSnapshot).
+    #[serde(default)]
+    pub source_mode: Option<String>,
+    /// Optional 2D map dimensions matching the slit pixel coordinate frame.
+    #[serde(default)]
+    pub map_width: Option<usize>,
+    #[serde(default)]
+    pub map_height: Option<usize>,
+    /// Projection view (`"xy"`, `"xz"`, `"yz"`) when extracting PV from a 3D GasSnapshot.
+    #[serde(default)]
+    pub view: Option<String>,
+    /// Half-extent [kpc] of the 2D projection map when extracting PV from a 3D GasSnapshot.
+    #[serde(default)]
+    pub half_extent_kpc: Option<f64>,
+    /// Optional catalog scale (`"CGM"`, `"ICM"`, etc.) matching `/api/maps/render`.
+    #[serde(default)]
+    pub scale: Option<String>,
+    /// Optional demo snapshot override (`"cgm"` or `"icm"`) matching `/api/maps/render`.
+    #[serde(default)]
+    pub demo_scale: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -172,11 +192,293 @@ pub struct PvSliceResponse {
     pub elapsed_ms: f64,
 }
 
-/// `POST /api/regions/pv-slice` — Extract Position-Velocity diagram along an oriented slit on the active 3D IFU cube.
+fn extract_snapshot_pv_slice(
+    snap: &cgs_core::snapshot::GasSnapshot,
+    camera: &cgs_core::projections::ProjectionCamera,
+    slit: &PvSlit,
+    map_w: usize,
+    map_h: usize,
+    half_extent_kpc: f64,
+    redshift: f64,
+) -> Result<PvSliceResult, String> {
+    let mw = map_w.max(1) as f64;
+    let mh = map_h.max(1) as f64;
+    let dx_px = slit.x1 - slit.x0;
+    let dy_px = slit.y1 - slit.y0;
+    let length_px = (dx_px * dx_px + dy_px * dy_px).sqrt();
+    if !length_px.is_finite() || length_px < 1e-3 {
+        return Err("PV slit length must be > 0 pixels".to_string());
+    }
+    let width_px = if slit.width_px.is_finite() {
+        slit.width_px.clamp(1.0, 32.0)
+    } else {
+        3.0
+    };
+
+    // Map [0, map_w] x [0, map_h] (y-up) onto [-half_extent_kpc, +half_extent_kpc]^2
+    let px_to_u = |x: f64| ((x / mw) * 2.0 - 1.0) * half_extent_kpc;
+    let py_to_v = |y: f64| ((y / mh) * 2.0 - 1.0) * half_extent_kpc;
+    let u0 = px_to_u(slit.x0);
+    let v0 = py_to_v(slit.y0);
+    let u1 = px_to_u(slit.x1);
+    let v1 = py_to_v(slit.y1);
+    let du = u1 - u0;
+    let dv = v1 - v0;
+    let length_kpc = (du * du + dv * dv).sqrt();
+    if !length_kpc.is_finite() || length_kpc < 1e-6 {
+        return Err("PV slit physical length must be > 0 kpc".to_string());
+    }
+    let tx = du / length_kpc;
+    let ty = dv / length_kpc;
+    let nx_perp = -ty;
+    let ny_perp = tx;
+
+    let pix_kpc = (2.0 * half_extent_kpc) / mw.max(mh);
+    let n_pos = ((length_px.round() as usize) + 1).clamp(16, 128);
+    let n_vel: usize = 64;
+    let ds_kpc = length_kpc / ((n_pos - 1) as f64);
+
+    let center = snap.effective_center_kpc();
+    let r = camera.right;
+    let u_vec = camera.up;
+    let los = camera.los;
+    let n_cells = snap.x_kpc.len();
+
+    // Compute mass-weighted bulk LOS velocity and velocity dispersion to size the PV velocity axis
+    let mut m_tot = 0.0_f64;
+    let mut v_sum = 0.0_f64;
+    for i in 0..n_cells {
+        let m = (snap.mass_msun[i] as f64).max(0.0);
+        if !m.is_finite() || m <= 0.0 {
+            continue;
+        }
+        let v_los = (snap.vx_kms[i] as f64) * los[0]
+            + (snap.vy_kms[i] as f64) * los[1]
+            + (snap.vz_kms[i] as f64) * los[2];
+        if v_los.is_finite() {
+            m_tot += m;
+            v_sum += m * v_los;
+        }
+    }
+    let v_bulk = if m_tot > 0.0 { v_sum / m_tot } else { 0.0 };
+
+    let mut v_var = 0.0_f64;
+    for i in 0..n_cells {
+        let m = (snap.mass_msun[i] as f64).max(0.0);
+        if !m.is_finite() || m <= 0.0 {
+            continue;
+        }
+        let v_los = (snap.vx_kms[i] as f64) * los[0]
+            + (snap.vy_kms[i] as f64) * los[1]
+            + (snap.vz_kms[i] as f64) * los[2]
+            - v_bulk;
+        if v_los.is_finite() {
+            v_var += m * v_los * v_los;
+        }
+    }
+    let v_rms = if m_tot > 0.0 { (v_var / m_tot).sqrt() } else { 150.0 };
+    let v_half = (v_rms * 3.0).clamp(250.0, 1500.0);
+    let dv_kms = (2.0 * v_half) / ((n_vel - 1) as f64);
+    let velocity_kms: Vec<f64> = (0..n_vel)
+        .map(|iv| -v_half + (iv as f64) * dv_kms)
+        .collect();
+
+    let half_slit_kpc = (0.5 * width_px * pix_kpc).max(0.75 * pix_kpc);
+    let mut values = vec![0.0_f64; n_vel * n_pos];
+
+    for i in 0..n_cells {
+        let m = (snap.mass_msun[i] as f64).max(0.0);
+        if !m.is_finite() || m <= 0.0 {
+            continue;
+        }
+        let dx = (snap.x_kpc[i] as f64) - center[0];
+        let dy = (snap.y_kpc[i] as f64) - center[1];
+        let dz = (snap.z_kpc[i] as f64) - center[2];
+        let u = dx * r[0] + dy * r[1] + dz * r[2];
+        let v = dx * u_vec[0] + dy * u_vec[1] + dz * u_vec[2];
+
+        let du_c = u - u0;
+        let dv_c = v - v0;
+        let s_kpc = du_c * tx + dv_c * ty;
+        let d_perp = (du_c * nx_perp + dv_c * ny_perp).abs();
+
+        let h_kpc = (snap.hsml_kpc[i] as f64)
+            .clamp(pix_kpc, 0.12 * half_extent_kpc);
+        let sigma_perp = half_slit_kpc.max(0.5 * h_kpc);
+        if d_perp > 3.0 * sigma_perp {
+            continue;
+        }
+        let sigma_s = ds_kpc.max(0.5 * h_kpc);
+        if s_kpc < -2.5 * sigma_s || s_kpc > length_kpc + 2.5 * sigma_s {
+            continue;
+        }
+
+        let v_los = (snap.vx_kms[i] as f64) * los[0]
+            + (snap.vy_kms[i] as f64) * los[1]
+            + (snap.vz_kms[i] as f64) * los[2]
+            - v_bulk;
+        if !v_los.is_finite() {
+            continue;
+        }
+        let temp_k = (snap.temp_k[i] as f64).clamp(1e2, 1e9);
+        // Thermal H Doppler broadening sigma_th = sqrt(k_B T / m_p) ~ 0.0908 * sqrt(T) km/s
+        let sigma_v = (0.0908 * temp_k.sqrt()).clamp(dv_kms * 0.9, 0.25 * v_half);
+
+        let w_perp = (-0.5 * (d_perp / sigma_perp).powi(2)).exp();
+        let ip_min = (((s_kpc - 2.5 * sigma_s) / ds_kpc).floor() as isize).clamp(0, (n_pos - 1) as isize) as usize;
+        let ip_max = (((s_kpc + 2.5 * sigma_s) / ds_kpc).ceil() as isize).clamp(0, (n_pos - 1) as isize) as usize;
+        let iv_min = (((v_los - 2.5 * sigma_v + v_half) / dv_kms).floor() as isize).clamp(0, (n_vel - 1) as isize) as usize;
+        let iv_max = (((v_los + 2.5 * sigma_v + v_half) / dv_kms).ceil() as isize).clamp(0, (n_vel - 1) as isize) as usize;
+
+        for ip in ip_min..=ip_max {
+            let s_bin = (ip as f64) * ds_kpc;
+            let ws = (-0.5 * ((s_bin - s_kpc) / sigma_s).powi(2)).exp();
+            let base_w = m * w_perp * ws;
+            if base_w <= 0.0 {
+                continue;
+            }
+            for iv in iv_min..=iv_max {
+                let v_bin = velocity_kms[iv];
+                let wv = (-0.5 * ((v_bin - v_los) / sigma_v).powi(2)).exp();
+                values[iv * n_pos + ip] += base_w * wv;
+            }
+        }
+    }
+
+    let mut vmin = f64::INFINITY;
+    let mut vmax = f64::NEG_INFINITY;
+    for &val in &values {
+        if val.is_finite() {
+            if val < vmin {
+                vmin = val;
+            }
+            if val > vmax {
+                vmax = val;
+            }
+        }
+    }
+    if !vmin.is_finite() || !vmax.is_finite() {
+        vmin = 0.0;
+        vmax = 0.0;
+    }
+
+    let mut v_centroid_kms = Vec::with_capacity(n_pos);
+    for ip in 0..n_pos {
+        let mut w_sum = 0.0_f64;
+        let mut vw_sum = 0.0_f64;
+        for iv in 0..n_vel {
+            let w = values[iv * n_pos + ip];
+            if w > 0.0 && w.is_finite() {
+                w_sum += w;
+                vw_sum += w * velocity_kms[iv];
+            }
+        }
+        v_centroid_kms.push(if w_sum > 1e-12 {
+            Some(vw_sum / w_sum)
+        } else {
+            None
+        });
+    }
+
+    let kpc_per_arcsec = cgs_core::regions::wcs_kpc_per_arcsec_or_distance(redshift, 20.0).max(1e-6);
+    let offset_px: Vec<f64> = (0..n_pos)
+        .map(|ip| ((ip as f64) / ((n_pos - 1) as f64) - 0.5) * length_px)
+        .collect();
+    let offset_kpc: Vec<f64> = (0..n_pos)
+        .map(|ip| ((ip as f64) / ((n_pos - 1) as f64) - 0.5) * length_kpc)
+        .collect();
+    let offset_arcsec: Vec<f64> = offset_kpc.iter().map(|&k| k / kpc_per_arcsec).collect();
+    let slit_pa_deg = dx_px.atan2(dy_px).to_degrees().rem_euclid(360.0);
+
+    Ok(PvSliceResult {
+        n_pos,
+        n_vel,
+        offset_px,
+        offset_kpc,
+        offset_arcsec,
+        velocity_kms,
+        values,
+        v_centroid_kms,
+        vmin,
+        vmax,
+        slit_length_px: length_px,
+        slit_length_kpc: length_kpc,
+        slit_pa_deg,
+        width_px,
+    })
+}
+
+/// `POST /api/regions/pv-slice` — Extract Position-Velocity diagram along an oriented slit on the active 3D IFU cube or 3D GasSnapshot projection.
 pub async fn regions_pv_slice_handler(
     State(state): State<AppState>,
     Json(req): Json<PvSliceRequest>,
 ) -> Response {
+    let is_snapshot_mode = req
+        .source_mode
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("snapshot"))
+        || req.view.is_some();
+
+    if is_snapshot_mode {
+        let loaded = crate::maps_api::pick_snapshot(
+            &state,
+            req.demo_scale.as_deref(),
+            req.scale.as_deref(),
+        );
+        let res = tokio::task::spawn_blocking(move || -> Result<PvSliceResponse, String> {
+            let t0 = Instant::now();
+            let camera = crate::xray_maps_api::resolve_camera(
+                &loaded.snapshot,
+                req.view.as_deref(),
+                None,
+                None,
+                None,
+            );
+            let half_kpc = req
+                .half_extent_kpc
+                .filter(|h| h.is_finite() && *h > 0.0)
+                .unwrap_or_else(|| loaded.snapshot.meta.rvir_kpc.max(10.0));
+            let map_w = req.map_width.filter(|&w| w > 0).unwrap_or(256);
+            let map_h = req.map_height.filter(|&h| h > 0).unwrap_or(256);
+            let z = req
+                .redshift
+                .filter(|z| z.is_finite())
+                .unwrap_or(loaded.snapshot.meta.redshift);
+            let pv = extract_snapshot_pv_slice(
+                &loaded.snapshot,
+                &camera,
+                &req.slit,
+                map_w,
+                map_h,
+                half_kpc,
+                z,
+            )?;
+            Ok(PvSliceResponse {
+                status: "ok",
+                cube_name: loaded.snapshot.meta.name.clone(),
+                source: format!("snapshot-{}", camera.view_label),
+                flux_unit: "Msun / (kpc km/s)".to_string(),
+                pv,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            })
+        })
+        .await;
+
+        return match res {
+            Ok(Ok(body)) => (StatusCode::OK, Json(body)).into_response(),
+            Ok(Err(msg)) => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("PV slice worker failed: {e}") })),
+            )
+                .into_response(),
+        };
+    }
+
     let active_ifu = state.active_ifu.read().ok().and_then(|g| g.clone());
     let allow_demo = req.use_demo_if_unloaded.unwrap_or(true);
     let cube = match active_ifu {
@@ -213,6 +515,21 @@ pub async fn regions_pv_slice_handler(
         let v_slice = &cube.spectral_axis.velocity_kms[c0..=c1];
 
         let z = req.redshift.unwrap_or(0.05);
+        // Rescale slit coordinates if the 2D map dimensions differ from the IFU cube spatial grid
+        let slit = match (req.map_width.filter(|&w| w > 0), req.map_height.filter(|&h| h > 0)) {
+            (Some(mw), Some(mh)) if mw != nx || mh != ny => {
+                let sx = (nx as f64) / (mw as f64);
+                let sy = (ny as f64) / (mh as f64);
+                PvSlit {
+                    x0: req.slit.x0 * sx,
+                    y0: req.slit.y0 * sy,
+                    x1: req.slit.x1 * sx,
+                    y1: req.slit.y1 * sy,
+                    width_px: req.slit.width_px * (sx * sy).sqrt(),
+                }
+            }
+            _ => req.slit,
+        };
         // Derive physical pixel scale from FITS CDELT if available, otherwise requested or 0.25 kpc/px
         let pix_kpc = req.pixel_scale_kpc.filter(|v| v.is_finite() && *v > 0.0).unwrap_or_else(|| {
             let deg_per_px = cube.cube.cdelt[0].abs();
@@ -225,7 +542,7 @@ pub async fn regions_pv_slice_handler(
             }
         });
 
-        let pv = extract_pv_slice(data_slice, nx, ny, nz_slice, v_slice, &req.slit, pix_kpc, z)?;
+        let pv = extract_pv_slice(data_slice, nx, ny, nz_slice, v_slice, &slit, pix_kpc, z)?;
         Ok(PvSliceResponse {
             status: "ok",
             cube_name: cube.name.clone(),
@@ -778,5 +1095,82 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_api_pv_slice_snapshot_256x256_center_slit() {
+        let app = test_router();
+        let body = serde_json::json!({
+            "slit": {
+                "x0": 64.0,
+                "y0": 128.0,
+                "x1": 192.0,
+                "y1": 128.0,
+                "width_px": 4.0
+            },
+            "source_mode": "snapshot",
+            "map_width": 256,
+            "map_height": 256,
+            "view": "xz",
+            "half_extent_kpc": 200.0,
+            "demo_scale": "cgm",
+            "redshift": 0.1
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/regions/pv-slice")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(json["status"], "ok");
+        assert!(json["source"].as_str().unwrap().starts_with("snapshot-"));
+        assert!(json["pv"]["vmax"].as_f64().unwrap() > 0.0, "center 256x256 slit on 3D snapshot must return non-zero PV signal");
+        let len_kpc = json["pv"]["slit_length_kpc"].as_f64().unwrap();
+        assert!((len_kpc - 200.0).abs() < 1e-3, "expected 200 kpc slit length, got {len_kpc}");
+    }
+
+    #[tokio::test]
+    async fn test_api_pv_slice_ifu_rescales_map_coords() {
+        let app = test_router();
+        let body = serde_json::json!({
+            "slit": {
+                "x0": 64.0,
+                "y0": 128.0,
+                "x1": 192.0,
+                "y1": 128.0,
+                "width_px": 4.0
+            },
+            "map_width": 256,
+            "map_height": 256,
+            "use_demo_if_unloaded": true,
+            "redshift": 0.05
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/regions/pv-slice")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(json["pv"]["vmax"].as_f64().unwrap() > 0.0, "rescaled 256x256 IFU slit must hit cube center");
     }
 }
