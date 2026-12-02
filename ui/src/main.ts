@@ -1041,6 +1041,7 @@ function bootstrap(): void {
   let openPowderdayToolkit = (_presetId?: string): void => {};
   let openGrizliToolkit = (_opts?: { preset?: string }): void => {};
   let openMsaexpToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openUpstreamSedWorkbench = (): void => {};
   let openPyigmToolkit = (): void => {};
   let openPianistpyToolkit = (_opts?: { preset?: string }): void => {};
   let openAgamaToolkit = (_opts?: { preset?: string; popout?: boolean }): void => {};
@@ -1672,6 +1673,15 @@ function bootstrap(): void {
     (m) =>
       new m.MsaexpToolkitModal({
         onPopOut: () => popOutToolkit('msaexp'),
+      }),
+    lazyModalBase,
+  );
+  const upstreamSedWorkbenchModal = createLazyModal(
+    'upstreamSedWorkbench',
+    () => import('./components/UpstreamSedWorkbenchModal'),
+    (m) =>
+      new m.UpstreamSedWorkbenchModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
       }),
     lazyModalBase,
   );
@@ -4571,6 +4581,10 @@ function bootstrap(): void {
     void msaexpToolkitModal.open(opts);
   };
 
+  openUpstreamSedWorkbench = () => {
+    void upstreamSedWorkbenchModal.open();
+  };
+
   openPyigmToolkit = () => {
     void pyigmToolkitModal.open();
   };
@@ -5655,6 +5669,7 @@ function bootstrap(): void {
       onOpenProjectBundler: () => openProjectBundler(),
       onOpenLabsHub: () => openLabsHub(),
       onOpenSedFitter: () => openSedFitter(),
+    onOpenUpstreamSedWorkbench: () => openUpstreamSedWorkbench(),
       onOpenCamelsSuite: () => openCamelsSuite(),
       onOpenArepoSublinkToolkit: () => openArepoSublinkToolkit(),
       onOpenAthenaToolkit: () => openAthenaToolkit(),
@@ -5836,6 +5851,7 @@ function bootstrap(): void {
     onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
     onOpenEmceeDynestyToolkit: () => openEmceeDynestyToolkit(),
     onOpenSedFitter: () => openSedFitter(),
+    onOpenUpstreamSedWorkbench: () => openUpstreamSedWorkbench(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenScaleLadder: () => openScaleLadder(),
     onOpenMergerHistory: () => openMergerHistory(),

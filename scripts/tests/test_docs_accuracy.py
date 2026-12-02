@@ -146,7 +146,9 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertIn(f"{server_rs_count}-file Tokio/Axum", citation)
         self.assertIn(f"{lazy_modal_count} registered lazy-split modals", citation)
         self.assertIn("46 Dual-Engine Astronomy Toolkits", citation)
-        self.assertIn("114 Labs Hub", citation)
+        labs_ts = (ROOT / "ui" / "src" / "data" / "labsHubCatalog.ts").read_text(encoding="utf-8")
+        total_labs_tools = sum(Counter(re.findall(r"category:\s*['\"]([^'\"]+)['\"]", labs_ts)).values())
+        self.assertIn(f"{total_labs_tools} Labs Hub", citation)
         self.assertIn("6-Tab Pro 3D Render Studio", citation)
         self.assertIn("6-Style live-switchable Icon System", citation)
 

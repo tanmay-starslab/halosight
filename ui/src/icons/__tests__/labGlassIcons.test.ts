@@ -59,7 +59,7 @@ const NON_TOOLKIT_SCIENCE_LABS = LABS_HUB_CATALOG.filter(
 
 describe('HaloSight Glossy Prismatic-Glass Science Lab Icons (Pack I4)', () => {
   it('covers 100% of all non-toolkit Science Labs in LABS_HUB_CATALOG with zero missing or orphan IDs', () => {
-    assert.equal(NON_TOOLKIT_SCIENCE_LABS.length, 68, 'Expected 68 non-toolkit Science Labs');
+    assert.equal(NON_TOOLKIT_SCIENCE_LABS.length, 69, 'Expected 69 non-toolkit Science Labs');
 
     const missing = NON_TOOLKIT_SCIENCE_LABS.filter((entry) => !LAB_GLASS_ICONS[entry.id]).map(
       (entry) => entry.id,
@@ -95,7 +95,7 @@ describe('HaloSight Glossy Prismatic-Glass Science Lab Icons (Pack I4)', () => {
     }
   });
 
-  it('enforces globally unique SVG <defs> IDs prefixed hslab-<id>- across all 68 icons (zero collisions)', () => {
+  it('enforces globally unique SVG <defs> IDs prefixed hslab-<id>- across all 69 icons (zero collisions)', () => {
     const seen = new Map<string, string>();
     const duplicates: string[] = [];
 
