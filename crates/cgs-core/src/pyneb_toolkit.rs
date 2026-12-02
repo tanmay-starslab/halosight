@@ -921,14 +921,13 @@ ab_Np = N2.getIonAbundance(int_ratio={i_n2:.4} * 100.0, tem=te_low, den=den, wav
 ab_Sp = S2.getIonAbundance(int_ratio={i_s2:.4} * 100.0, tem=te_low, den=den, to_eval="L(6716)+L(6731)")
 
 # 5. Total elemental abundances with Ionization Correction Factors (ICFs)
-# Delgado-Inglada et al. (2014) / Peimbert & Costero (1969) / Stasinska (1978)
+# Delgado-Inglada et al. (2014) / Peimbert & Costero (1969); S+-only scaling when [S III] is absent
 flux_he2_4686_hb = {i_he2:.4}
 icf_o = (1.0 + 0.08 * flux_he2_4686_hb) ** (2.0 / 3.0)
 o_h = (ab_Op + ab_O2p) * icf_o
 icf_n = float(np.clip(o_h / ab_Op, 1.0, 50.0)) if ab_Op > 0 else 1.0
 n_h = ab_Np * icf_n
-o_frac_low = float(np.clip(ab_Op / o_h, 0.01, 0.99)) if o_h > 0 else 0.5
-icf_s = float(np.clip((1.0 - (1.0 - o_frac_low) ** 3) ** (-1.0 / 3.0), 1.0, 20.0))
+icf_s = float(np.clip((o_h / ab_Op) ** 0.85, 1.0, 50.0)) if ab_Op > 0 else 1.0
 s_h = ab_Sp * icf_s
 print(f"O+/H+  = {{ab_Op:.3e}} | 12+log10(O+/H+)  = {{12.0 + np.log10(ab_Op):.3f}}")
 print(f"O2+/H+ = {{ab_O2p:.3e}} | 12+log10(O2+/H+) = {{12.0 + np.log10(ab_O2p):.3f}}")
@@ -1209,9 +1208,9 @@ pub fn run_pyneb_toolkit_with_primary_override(
     let log12_n_h = 12.0 + n_over_h.log10();
     let log_n_over_o = (n_over_h / o_over_h).log10();
 
-    // Stasinska (1978) / Delgado-Inglada et al. (2014) ICF(S) from O+/O
-    let o_frac_low = (o_plus / o_over_h).clamp(0.01, 0.99);
-    let icf_s = (1.0 - (1.0 - o_frac_low).powi(3)).powf(-1.0 / 3.0).clamp(1.0, 20.0);
+    // S+-only ICF(S) scaling with (O/O+)^0.85 when [S III] (S2+) is not observed
+    // (Stasinska 1978's [1 - (1 - O+/O)^3]^(-1/3) applies only to S+ + S2+, not S+ alone).
+    let icf_s = (o_over_h / o_plus).powf(0.85).clamp(1.0, 50.0);
     let s_over_h = s_plus * icf_s;
     let log12_s_h = 12.0 + s_over_h.log10();
 
@@ -1419,5 +1418,41 @@ mod tests {
         );
         assert!(overridden.run_pyneb_py.contains("11250.0 K"));
         assert!(overridden.run_pyneb_py.contains("2400.0 cm^-3"));
+    }
+
+    #[test]
+    fn s_plus_only_icf_scales_with_o_over_o_plus_and_matches_exported_script() {
+        // High-excitation PN (NGC 7027) and low-metallicity H II region (I Zw 18) have O+/O << 1,
+        // where S2+ dominates sulfur and Stasinska (1978)'s (S+ + S2+) ICF would underestimate S/H.
+        for preset in ["orion", "ngc7027", "izw18"] {
+            let res = run_pyneb_toolkit(&PynebToolkitRequest::preset(preset));
+            let ta = &res.total_abundances;
+            let expected_icf_s = (ta.o_over_h / ta.o_plus_over_h).powf(0.85).clamp(1.0, 50.0);
+            assert!(
+                (ta.icf_s - expected_icf_s).abs() < 1e-12,
+                "{preset}: icf_s={} vs expected {expected_icf_s}",
+                ta.icf_s
+            );
+            assert!(
+                (ta.s_over_h - ta.s_plus_over_h * ta.icf_s).abs() / ta.s_over_h < 1e-12,
+                "{preset}: s_over_h inconsistent with s_plus * icf_s"
+            );
+            assert!(
+                res.run_pyneb_py.contains("(o_h / ab_Op) ** 0.85"),
+                "{preset}: exported run_pyneb.py must use S+-only ICF scaling"
+            );
+        }
+        // In high-excitation I Zw 18 (O+/O << 1), S+-only ICF(S) must exceed the old
+        // Stasinska (1978) (S+ + S2+) factor by >2x.
+        let izw18 = run_pyneb_toolkit(&PynebToolkitRequest::preset("izw18"));
+        let o_frac = (izw18.total_abundances.o_plus_over_h / izw18.total_abundances.o_over_h)
+            .clamp(0.01, 0.99);
+        let old_stasinska_s12 = (1.0 - (1.0 - o_frac).powi(3)).powf(-1.0 / 3.0);
+        assert!(
+            izw18.total_abundances.icf_s > 2.0 * old_stasinska_s12,
+            "I Zw 18 S+-only ICF(S) ({:.3}) should exceed (S+ + S2+) ICF ({:.3}) by >2x",
+            izw18.total_abundances.icf_s,
+            old_stasinska_s12
+        );
     }
 }

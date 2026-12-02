@@ -18,6 +18,7 @@ import importlib
 import inspect
 import json
 import math
+import numbers
 import re
 import threading
 import types
@@ -28,6 +29,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterable,
     List,
     Literal,
     Mapping,
@@ -39,6 +41,7 @@ from typing import (
     get_args,
     get_origin,
     get_type_hints,
+    overload,
 )
 
 DEFAULT_TOOL_TIMEOUT_S = 10.0
@@ -488,8 +491,14 @@ def _coerce_value_for_annotation(value: Any, annotation: Any) -> Any:
                 return _coerce_value_for_annotation(value, branch)
         return value
 
-    if origin in (list, Sequence, set, frozenset) and args and isinstance(value, (list, tuple)):
+    if origin in (list, Sequence) and args and isinstance(value, (list, tuple)):
         return [_coerce_value_for_annotation(item, args[0]) for item in value]
+
+    if origin is set and args and isinstance(value, (list, tuple, set, frozenset)):
+        return {_coerce_value_for_annotation(item, args[0]) for item in value}
+
+    if origin is frozenset and args and isinstance(value, (list, tuple, set, frozenset)):
+        return frozenset(_coerce_value_for_annotation(item, args[0]) for item in value)
 
     if origin is tuple and args and isinstance(value, (list, tuple)):
         if args == ((),):
@@ -785,6 +794,36 @@ class ToolRegistry:
 DEFAULT_REGISTRY = ToolRegistry()
 
 
+@overload
+def halosight_tool(
+    func: F,
+    *,
+    name: Optional[str] = None,
+    description: Optional[str] = None,
+    read_only: bool = True,
+    requires_confirmation: bool = False,
+    timeout_s: float = DEFAULT_TOOL_TIMEOUT_S,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    registry: Optional[ToolRegistry] = None,
+    replace: bool = False,
+) -> F: ...
+
+
+@overload
+def halosight_tool(
+    func: None = None,
+    *,
+    name: Optional[str] = None,
+    description: Optional[str] = None,
+    read_only: bool = True,
+    requires_confirmation: bool = False,
+    timeout_s: float = DEFAULT_TOOL_TIMEOUT_S,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    registry: Optional[ToolRegistry] = None,
+    replace: bool = False,
+) -> Callable[[F], F]: ...
+
+
 def halosight_tool(
     func: Optional[F] = None,
     *,
@@ -864,7 +903,7 @@ def halosight_tool(
 def load_user_tools_module(
     module_spec: str,
     *,
-    reserved_names: Optional[Sequence[str]] = None,
+    reserved_names: Optional[Iterable[str]] = None,
 ) -> ToolRegistry:
     """Safely import one or more opt-in Python modules and collect their ``@halosight_tool`` specs.
 
@@ -921,6 +960,19 @@ def load_user_tools_module(
 # ---------------------------------------------------------------------------
 
 
+_MIN_LOG10_MHALO_MSUN = -5.0
+_MAX_LOG10_MHALO_MSUN = 25.0
+
+
+def _require_finite(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, numbers.Real):
+        raise ValueError(f"{name} must be a finite number, got {val!r}")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite, got {val!r}")
+    return fval
+
+
 @halosight_tool(
     name="compute_rest_wavelength",
     description="Convert an observed-frame wavelength (Angstroms) to rest-frame wavelength at redshift z.",
@@ -936,6 +988,10 @@ def compute_rest_wavelength(
         observed_wavelength_angstrom: Observed wavelength in Angstroms (must be > 0).
         redshift: Cosmological or absorber redshift z (must be > -1).
     """
+    observed_wavelength_angstrom = _require_finite(
+        observed_wavelength_angstrom, "observed_wavelength_angstrom"
+    )
+    redshift = _require_finite(redshift, "redshift")
     if observed_wavelength_angstrom <= 0.0:
         raise ValueError("observed_wavelength_angstrom must be > 0")
     if redshift <= -1.0:
@@ -973,6 +1029,17 @@ def virial_radius_kpc(
         omega_m: Present-day matter density parameter Omega_m (default 0.3089).
         omega_lambda: Dark energy density parameter Omega_Lambda (default 0.6911).
     """
+    log10_mhalo_msun = _require_finite(log10_mhalo_msun, "log10_mhalo_msun")
+    redshift = _require_finite(redshift, "redshift")
+    overdensity = _require_finite(overdensity, "overdensity")
+    h0_kms_mpc = _require_finite(h0_kms_mpc, "h0_kms_mpc")
+    omega_m = _require_finite(omega_m, "omega_m")
+    omega_lambda = _require_finite(omega_lambda, "omega_lambda")
+
+    if log10_mhalo_msun < _MIN_LOG10_MHALO_MSUN or log10_mhalo_msun > _MAX_LOG10_MHALO_MSUN:
+        raise ValueError(
+            f"log10_mhalo_msun must be in [{_MIN_LOG10_MHALO_MSUN}, {_MAX_LOG10_MHALO_MSUN}]"
+        )
     if redshift < 0.0:
         raise ValueError("redshift must be >= 0")
     if overdensity <= 0.0 or h0_kms_mpc <= 0.0:
@@ -1020,6 +1087,11 @@ def equiv_width_to_linear_log_n(
         rest_wavelength_angstrom: Rest-frame transition wavelength in Angstroms (must be > 0).
         oscillator_strength: Atomic oscillator strength f_lu (dimensionless, must be > 0).
     """
+    rest_ew_angstrom = _require_finite(rest_ew_angstrom, "rest_ew_angstrom")
+    rest_wavelength_angstrom = _require_finite(
+        rest_wavelength_angstrom, "rest_wavelength_angstrom"
+    )
+    oscillator_strength = _require_finite(oscillator_strength, "oscillator_strength")
     if rest_ew_angstrom <= 0.0:
         raise ValueError("rest_ew_angstrom must be > 0")
     if rest_wavelength_angstrom <= 0.0:

@@ -818,9 +818,9 @@ export class CosmicRaysModal {
             data-tip="CR diffusivity κ∥ along magnetic field lines (FIRE-2 fiducial ~ 3 × 10²⁹ cm² s⁻¹)."
             data-tip-physics="log₁₀(κ∥ / cm² s⁻¹) ∈ [28.0, 30.0]"
           >
-            <span class="cr-ctrl-label">${formatMathHtml('$\\log_{10}\\kappa$')}<sub>\u2225</sub></span>
+            <label class="cr-ctrl-label" for="cr-kappa-slider">${formatMathHtml('$\\log_{10}\\kappa$')}<sub>\u2225</sub></label>
             <div class="cr-slider-wrap">
-              <input type="range" class="cr-slider" data-slot="kappa" min="28.0" max="30.0" step="0.05" value="29.48" />
+              <input id="cr-kappa-slider" type="range" class="cr-slider" data-slot="kappa" min="28.0" max="30.0" step="0.05" value="29.48" aria-label="Parallel diffusion coefficient log10 kappa" />
               <span class="cr-val-chip" data-slot="kappa-val">29.48</span>
             </div>
           </div>
@@ -830,9 +830,9 @@ export class CosmicRaysModal {
             data-tip="Fraction of core-collapse supernova kinetic energy (10⁵¹ erg) accelerated into relativistic cosmic rays."
             data-tip-physics="E_dot_CR = epsilon_CR * E_SN * R_SN (fiducial 0.10)"
           >
-            <span class="cr-ctrl-label">${formatMathHtml('$\\epsilon_{\\rm CR}$')}</span>
+            <label class="cr-ctrl-label" for="cr-eps-slider">${formatMathHtml('$\\epsilon_{\\rm CR}$')}</label>
             <div class="cr-slider-wrap">
-              <input type="range" class="cr-slider" data-slot="eps" min="0.00" max="0.30" step="0.01" value="0.10" />
+              <input id="cr-eps-slider" type="range" class="cr-slider" data-slot="eps" min="0.00" max="0.30" step="0.01" value="0.10" aria-label="Supernova cosmic ray injection efficiency epsilon_CR" />
               <span class="cr-val-chip" data-slot="eps-val">0.10</span>
             </div>
           </div>
@@ -842,9 +842,9 @@ export class CosmicRaysModal {
             data-tip="Drives supernova CR luminosity E_dot_CR and positions the galaxy along the Fermi-LAT L_gamma - SFR relation."
             data-tip-physics="SFR ∈ [0.05, 300] M☉ yr⁻¹ (log slider)"
           >
-            <span class="cr-ctrl-label">SFR</span>
+            <label class="cr-ctrl-label" for="cr-sfr-slider">SFR</label>
             <div class="cr-slider-wrap">
-              <input type="range" class="cr-slider" data-slot="sfr" min="-1.30" max="2.48" step="0.02" value="0.40" />
+              <input id="cr-sfr-slider" type="range" class="cr-slider" data-slot="sfr" min="-1.30" max="2.48" step="0.02" value="0.40" aria-label="Star formation rate log10 SFR" />
               <span class="cr-val-chip" data-slot="sfr-val">2.50</span>
             </div>
           </div>

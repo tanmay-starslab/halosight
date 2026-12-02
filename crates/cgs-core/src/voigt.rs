@@ -1316,8 +1316,11 @@ impl LsfPlan {
                 if lsf.uses_fft(n, dv, lambda_a) {
                     return Self::CosFft { lsf, dv, lambda_a };
                 }
-                let kernel = lsf.kernel(lambda_a, dv, n);
+                let mut kernel = lsf.kernel(lambda_a, dv, n);
                 let radius = kernel.len() / 2;
+                // Reverse asymmetric COS LSF kernel so `convolve_lsf_with_kernel_into`
+                // computes true convolution `sum_k flux[i - k] * L(k * dv)` matching `CosLsf`.
+                kernel.reverse();
                 return Self::Direct { kernel, radius };
             }
         }
@@ -3366,6 +3369,33 @@ mod tests {
             assert!(
                 (got[i] - expected[i]).abs() <= 1e-13,
                 "Coarse LsfPlan mismatch at i={i}: got={} vs expected={}",
+                got[i],
+                expected[i]
+            );
+        }
+    }
+
+    #[test]
+    fn test_lsf_plan_cos_direct_matches_cos_lsf_true_convolution_orientation() {
+        let lsf = crate::cos_lsf::CosLsf::CosG130mLp4;
+        let lam = 1260.4;
+        let n = 256usize;
+        let dv = 10.0; // Direct COS LSF path
+        assert!(!lsf.uses_fft(n, dv, lam));
+
+        let mut impulse = vec![1.0_f64; n];
+        impulse[128] = 0.1; // Sharp asymmetric-wing-sensitive absorption spike
+        let expected = lsf.convolve(&impulse, dv, lam);
+
+        let plan = LsfPlan::build(n, dv, lam, None, Some(lsf));
+        assert!(matches!(plan, LsfPlan::Direct { .. }));
+        let mut got = vec![0.0_f64; n];
+        plan.convolve_into(&impulse, &mut got);
+
+        for i in 0..n {
+            assert!(
+                (got[i] - expected[i]).abs() < 1e-12,
+                "LsfPlan::Direct COS mismatch at i={i}: got={} vs expected={}",
                 got[i],
                 expected[i]
             );

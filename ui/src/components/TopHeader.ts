@@ -1,4 +1,5 @@
 import { APP_VERSION } from '../data/catalog';
+import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { macroStore, type MacroStoreState } from '../state/macroStore';
 import { getBrandLogoOption, settingsStore } from '../state/settings';
 import { store } from '../state/store';
@@ -205,8 +206,8 @@ export class TopHeader {
     if (this.openMenu) this.setMenu(null);
   };
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape' && this.openMenu) {
-      e.preventDefault();
+    if (e.key === 'Escape' && !e.defaultPrevented && this.openMenu && !hasOpenModalOverlay()) {
+      consumeEscapeEvent(e);
       this.closeMenuAndRestoreFocus();
     }
   };

@@ -587,7 +587,7 @@ fn dust_reemission_nu(lambda_rest_um: f64, t_dust_k: f64) -> f64 {
     if lambda_rest_um < 2.5 {
         return 0.0;
     }
-    // Warm + cold dust modified blackbody mixture
+    // Warm + cold dust modified blackbody mixture (unit frequency integral)
     let cold = 0.82 * normalized_planck_nu(lambda_rest_um, t_dust_k);
     let warm = 0.18 * normalized_planck_nu(lambda_rest_um, (t_dust_k * 2.8).min(180.0));
     // PAH emission features in MIR (6.2, 7.7, 8.6, 11.3 um)
@@ -597,9 +597,11 @@ fn dust_reemission_nu(lambda_rest_um: f64, t_dust_k: f64) -> f64 {
         let g = (-0.5 * ((lambda_rest_um - lam0) / sig).powi(2)).exp();
         pah += amp * g;
     }
-    // Scale PAH contribution so it integrates to ~12% of warm dust
-    let pah_nu = pah * 2.5e-14;
-    cold + warm + pah_nu
+    // Exact frequency integral of the raw PAH sum over lambda >= 2.5 um [Hz], so the convex
+    // combination `(1 - f_pah)*(cold + warm) + f_pah*(pah / PAH_RAW_INT_HZ)` integrates to 1.0.
+    const PAH_RAW_INT_HZ: f64 = 4.264_625_12e12;
+    const F_PAH: f64 = 0.096;
+    (1.0 - F_PAH) * (cold + warm) + F_PAH * (pah / PAH_RAW_INT_HZ)
 }
 
 /// Clumpy mid-IR AGN torus template (Nenkova et al. 2008 / Fritz et al. 2006 style),
@@ -609,9 +611,11 @@ fn agn_torus_nu(lambda_rest_um: f64) -> f64 {
     let hot = 0.28 * normalized_planck_nu(lambda_rest_um, 1_100.0);
     let mid = 0.48 * normalized_planck_nu(lambda_rest_um, 520.0);
     let cool = 0.24 * normalized_planck_nu(lambda_rest_um, 230.0);
-    // Mild 9.7 um silicate absorption trough
+    // Mild 9.7 um silicate absorption trough; renormalize by exact frequency integral (0.9635737)
+    // so `int agn_torus_nu dnu = 1.0`.
+    const AGN_TORUS_NORM: f64 = 0.963_573_7;
     let sil_abs = 1.0 - 0.28 * (-0.5 * ((lambda_rest_um - 9.7) / 1.1).powi(2)).exp();
-    (hot + mid + cool) * sil_abs
+    (hot + mid + cool) * sil_abs / AGN_TORUS_NORM
 }
 
 /// Precomputed age- and metallicity-dependent properties for a single SSP quadrature bin,
@@ -2861,5 +2865,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dust_reemission_and_agn_torus_integrate_to_unity_in_frequency() {
+        let c_um_s = 2.997_924_58e14_f64;
+        let integrate_nu = |f: &dyn Fn(f64) -> f64, lam_min: f64, lam_max: f64, n: usize| -> f64 {
+            let l0 = lam_min.ln();
+            let l1 = lam_max.ln();
+            let dl = (l1 - l0) / (n as f64);
+            let mut sum = 0.0;
+            for i in 0..=n {
+                let lam = (l0 + (i as f64) * dl).exp();
+                let w = if i == 0 || i == n { 0.5 } else { 1.0 };
+                // dnu = (c / lam^2) dlam = (c / lam) d(ln lam)
+                sum += w * f(lam) * (c_um_s / lam) * dl;
+            }
+            sum
+        };
+
+        for &t_dust in &[25.0_f64, 45.0_f64] {
+            let int_dust = integrate_nu(&|lam| dust_reemission_nu(lam, t_dust), 2.5, 5_000.0, 40_000);
+            assert!(
+                (int_dust - 1.0).abs() < 1.0e-3,
+                "dust_reemission_nu(T={t_dust}K) frequency integral={int_dust:.6}, expected 1.0"
+            );
+        }
+        let int_agn = integrate_nu(&agn_torus_nu, 0.2, 2_000.0, 40_000);
+        assert!(
+            (int_agn - 1.0).abs() < 1.0e-3,
+            "agn_torus_nu frequency integral={int_agn:.6}, expected 1.0"
+        );
     }
 }

@@ -866,8 +866,8 @@ export class BlindFinderModal {
 
         <div class="bf-body">
           <aside class="bf-controls" aria-label="Blind Finder Controls">
-            <div class="bf-ctrl-head">Input Spectrum</div>
-            <select class="bf-select" data-slot="preset"
+            <label class="bf-ctrl-head" for="bf-preset-select">Input Spectrum</label>
+            <select id="bf-preset-select" class="bf-select" data-slot="preset" aria-label="Input spectrum preset"
               data-tip-title="Benchmark Spectrum or Sightline"
               data-tip="Choose a calibrated QSO absorption benchmark (HST/COS, Keck/HIRES, VLT/UVES) or stitch the Active CGS 3D Sightline."
             >
@@ -882,7 +882,7 @@ export class BlindFinderModal {
                 data-tip-title="Upload ASCII / CSV Spectrum"
                 data-tip="Import a 2-column (wave_A, flux) or 3-column (wave_A, flux, err) 1D QSO spectrum."
               >${iconSvg('folder', 12)} <span>Upload ASCII / CSV</span></button>
-              <input type="file" accept=".txt,.dat,.csv,.tsv,.ascii" style="display:none;" data-slot="file-input" />
+              <input type="file" accept=".txt,.dat,.csv,.tsv,.ascii" style="display:none;" data-slot="file-input" aria-label="Upload ASCII or CSV spectrum file" />
             </div>
 
             <div class="bf-ctrl-head" style="margin-top:4px;">Detection &amp; Continuum</div>
@@ -893,10 +893,10 @@ export class BlindFinderModal {
               data-tip-physics="Filter bank b = 10, 25, 50, 100 km/s"
             >
               <div class="bf-slider-top">
-                <span>${formatMathHtml('Detection Threshold $\\sigma_{\\rm thresh}$')}</span>
+                <label for="bf-sigma-range">${formatMathHtml('Detection Threshold $\\sigma_{\\rm thresh}$')}</label>
                 <span class="bf-slider-val" data-val="sigma">4.0&sigma;</span>
               </div>
-              <input type="range" class="bf-range" data-input="sigma" min="2.5" max="8.0" step="0.5" value="4.0" />
+              <input id="bf-sigma-range" type="range" class="bf-range" data-input="sigma" min="2.5" max="8.0" step="0.5" value="4.0" aria-label="Detection threshold sigma" />
               <div class="bf-slider-hint">Default 4.0&sigma; (use 5.0&sigma; for strict false-positive rejection)</div>
             </div>
 
@@ -905,10 +905,10 @@ export class BlindFinderModal {
               data-tip="Polynomial degree for iterative asymmetric sigma-clipped continuum fitting (-2 sigma dips, +3.5 sigma cosmic rays)."
             >
               <div class="bf-slider-top">
-                <span>${formatMathHtml('Continuum Order $p$')}</span>
+                <label for="bf-poly-range">${formatMathHtml('Continuum Order $p$')}</label>
                 <span class="bf-slider-val" data-val="poly">5</span>
               </div>
-              <input type="range" class="bf-range" data-input="poly" min="1" max="9" step="1" value="5" />
+              <input id="bf-poly-range" type="range" class="bf-range" data-input="poly" min="1" max="9" step="1" value="5" aria-label="Continuum polynomial order" />
               <div class="bf-slider-hint">Chebyshev basis with 2-px wing dilation</div>
             </div>
 
@@ -919,10 +919,10 @@ export class BlindFinderModal {
               data-tip="Upper bound on sequential Voigt components evaluated by damped Levenberg-Marquardt."
             >
               <div class="bf-slider-top">
-                <span>${formatMathHtml('Max Components $N_{\\max}$')}</span>
+                <label for="bf-maxcomp-range">${formatMathHtml('Max Components $N_{\\max}$')}</label>
                 <span class="bf-slider-val" data-val="maxcomp">6</span>
               </div>
-              <input type="range" class="bf-range" data-input="maxcomp" min="1" max="6" step="1" value="6" />
+              <input id="bf-maxcomp-range" type="range" class="bf-range" data-input="maxcomp" min="1" max="6" step="1" value="6" aria-label="Maximum Voigt components" />
               <div class="bf-slider-hint">Tests k = 1 to N_max with VPFIT-style residual seeding</div>
             </div>
 
@@ -932,10 +932,10 @@ export class BlindFinderModal {
               data-tip-physics="BIC(k) = chi^2 + 3k ln(N_pix); stop when Delta BIC > -thresh"
             >
               <div class="bf-slider-top">
-                <span>${formatMathHtml('Stop $|\\Delta\\mathrm{BIC}|$')}</span>
+                <label for="bf-dbic-range">${formatMathHtml('Stop $|\\Delta\\mathrm{BIC}|$')}</label>
                 <span class="bf-slider-val" data-val="dbic">6.0</span>
               </div>
-              <input type="range" class="bf-range" data-input="dbic" min="4.0" max="16.0" step="1.0" value="6.0" />
+              <input id="bf-dbic-range" type="range" class="bf-range" data-input="dbic" min="4.0" max="16.0" step="1.0" value="6.0" aria-label="BIC stopping threshold delta BIC" />
               <div class="bf-slider-hint">Stops cleanly when &Delta;BIC &gt; &minus;6</div>
             </div>
 

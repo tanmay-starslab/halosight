@@ -26,7 +26,7 @@
 //! - Lehle et al. (2024, A&A, 687, A129); Hudson et al. (2010, A&A, 513, A37) — Cluster CC vs NCC
 //! - Wang et al. (2004, IEEE TIP, 13, 600) — Structural Similarity Index (SSIM)
 
-use crate::ionization::{ion_number_density, IonId};
+use crate::ionization::IonId;
 use crate::kinematics::wilson_ci68;
 use crate::obs_benchmarks::two_sample_ks;
 use crate::profiles::{
@@ -1390,6 +1390,12 @@ fn project_snapshot_matched(
         col_ovi: Vec<f64>,
     }
 
+    let cloudy_lut = crate::ionization::FixedRedshiftCloudyLut::new(
+        redshift,
+        crate::ionization::IonizationModel::Cloudy17Fg11,
+        &[IonId::HI, IonId::MgII, IonId::CIV, IonId::OVI],
+    );
+
     let partials: Vec<Accum> = chunk_starts
         .into_par_iter()
         .map(|start| {
@@ -1448,10 +1454,12 @@ fn project_snapshot_matched(
                 let vol_cm3 = (0.76 * 1.988_47e33 * mass) / (nh * 1.672_621_9e-24);
 
                 // Exact CLOUDY ion densities -> total ion particle count in cell / pixel area -> N_ion [cm^-2]
-                let n_hi = ion_number_density(IonId::HI, nh, temp, met, redshift);
-                let n_mgii = ion_number_density(IonId::MgII, nh, temp, met, redshift);
-                let n_civ = ion_number_density(IonId::CIV, nh, temp, met, redshift);
-                let n_ovi = ion_number_density(IonId::OVI, nh, temp, met, redshift);
+                let [n_hi, n_mgii, n_civ, n_ovi] = cloudy_lut.ion_number_densities(
+                    [IonId::HI, IonId::MgII, IonId::CIV, IonId::OVI],
+                    nh,
+                    temp,
+                    met,
+                );
 
                 let dcol_hi = (n_hi * vol_cm3) / pix_area_cm2;
                 let dcol_mgii = (n_mgii * vol_cm3) / pix_area_cm2;

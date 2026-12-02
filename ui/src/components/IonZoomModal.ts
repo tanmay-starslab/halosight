@@ -1,3 +1,4 @@
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import {
   API_BASE,
   exportSpectrumFile,
@@ -3707,9 +3708,8 @@ export class IonZoomModal {
 
   private handleKeyDown(e: KeyboardEvent): void {
     if (!this.openState) return;
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopImmediatePropagation();
+    if (e.key === 'Escape' && !e.defaultPrevented) {
+      consumeEscapeEvent(e);
       this.close();
       return;
     }

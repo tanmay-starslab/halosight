@@ -277,6 +277,15 @@ pub(crate) async fn cloudy_ion_fractions_handler(Query(q): Query<CloudyIonFracti
         Ok(v) => v,
         Err(resp) => return *resp,
     };
+    if z < 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Query parameter 'z' must be a finite non-negative number (>= 0), got {z}")
+            })),
+        )
+            .into_response();
+    }
 
     let res = evaluate_all_ion_fractions(log_nh, log_t, z);
     (StatusCode::OK, Json::<CloudyIonFractionsResponse>(res)).into_response()
@@ -1423,6 +1432,95 @@ pub(crate) async fn resolve_snapshot_for_request(
     }
 }
 
+fn validate_ray_spec(ray: &RaySpec) -> Result<(), String> {
+    if !ray.origin_kpc.iter().all(|v| v.is_finite()) {
+        return Err("ray.origin_kpc must contain finite coordinates".to_string());
+    }
+    if !ray.direction.iter().all(|v| v.is_finite()) {
+        return Err("ray.direction must contain finite components".to_string());
+    }
+    let dir_norm =
+        (ray.direction[0].powi(2) + ray.direction[1].powi(2) + ray.direction[2].powi(2)).sqrt();
+    if dir_norm <= 1e-12 {
+        return Err("ray.direction must be non-zero".to_string());
+    }
+    if !ray.length_kpc.is_finite() || ray.length_kpc <= 0.0 {
+        return Err(format!(
+            "ray.length_kpc must be a finite positive number, got {}",
+            ray.length_kpc
+        ));
+    }
+    if let Some(step) = ray.step_kpc {
+        if !step.is_finite() || step <= 0.0 {
+            return Err(format!(
+                "ray.step_kpc must be a finite positive number, got {step}"
+            ));
+        }
+    }
+    if let Some(n) = ray.num_samples {
+        if n == 0 {
+            return Err("ray.num_samples must be >= 1".to_string());
+        }
+    }
+    if let Some(z) = ray.redshift {
+        if !z.is_finite() || z < 0.0 {
+            return Err(format!(
+                "ray.redshift must be a finite non-negative number, got {z}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_synthesis_config(synth: &SynthesisConfig) -> Result<(), String> {
+    if synth.num_pixels == 0 {
+        return Err("synthesis.num_pixels must be >= 1".to_string());
+    }
+    if !synth.v_min_kms.is_finite() || !synth.v_max_kms.is_finite() {
+        return Err("synthesis.v_min_kms and synthesis.v_max_kms must be finite".to_string());
+    }
+    if synth.v_min_kms >= synth.v_max_kms {
+        return Err(format!(
+            "synthesis.v_min_kms ({}) must be strictly less than synthesis.v_max_kms ({})",
+            synth.v_min_kms, synth.v_max_kms
+        ));
+    }
+    if !synth.b_turb_kms.is_finite() || synth.b_turb_kms < 0.0 {
+        return Err(format!(
+            "synthesis.b_turb_kms must be a finite non-negative number, got {}",
+            synth.b_turb_kms
+        ));
+    }
+    if let Some(r) = synth.resolving_power {
+        if !r.is_finite() || r <= 0.0 {
+            return Err(format!(
+                "synthesis.resolving_power must be a finite positive number, got {r}"
+            ));
+        }
+    }
+    if let Some(snr) = synth.snr {
+        if !snr.is_finite() || snr < 0.0 {
+            return Err(format!(
+                "synthesis.snr must be a finite non-negative number, got {snr}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_attribution_request(attr: &AttributionRequest) -> Result<(), String> {
+    if !attr.v_lo_kms.is_finite() || !attr.v_hi_kms.is_finite() {
+        return Err("attribution.v_lo_kms and attribution.v_hi_kms must be finite".to_string());
+    }
+    if (attr.v_lo_kms - attr.v_hi_kms).abs() <= f64::EPSILON {
+        return Err(format!(
+            "attribution.v_lo_kms ({}) and attribution.v_hi_kms ({}) must define a non-empty window",
+            attr.v_lo_kms, attr.v_hi_kms
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn ray_cast_handler(
     State(state): State<AppState>,
     Query(q): Query<RayCastQuery>,
@@ -1436,46 +1534,11 @@ pub(crate) async fn ray_cast_handler(
             .into_response()
     };
 
-    if !req.ray.origin_kpc.iter().all(|v| v.is_finite()) {
-        return bad("ray.origin_kpc must contain finite coordinates".to_string());
+    if let Err(msg) = validate_ray_spec(&req.ray) {
+        return bad(msg);
     }
-    if !req.ray.direction.iter().all(|v| v.is_finite()) {
-        return bad("ray.direction must contain finite components".to_string());
-    }
-    let dir_norm = (req.ray.direction[0].powi(2)
-        + req.ray.direction[1].powi(2)
-        + req.ray.direction[2].powi(2))
-    .sqrt();
-    if dir_norm <= 1e-12 {
-        return bad("ray.direction must be non-zero".to_string());
-    }
-    if !req.ray.length_kpc.is_finite() || req.ray.length_kpc <= 0.0 {
-        return bad(format!(
-            "ray.length_kpc must be a finite positive number, got {}",
-            req.ray.length_kpc
-        ));
-    }
-    if let Some(step) = req.ray.step_kpc {
-        if !step.is_finite() || step <= 0.0 {
-            return bad(format!(
-                "ray.step_kpc must be a finite positive number, got {step}"
-            ));
-        }
-    }
-    if let Some(n) = req.ray.num_samples {
-        if n == 0 {
-            return bad("ray.num_samples must be >= 1".to_string());
-        }
-    }
-    if let Some(z) = req.ray.redshift {
-        if !z.is_finite() || z < 0.0 {
-            return bad(format!(
-                "ray.redshift must be a finite non-negative number, got {z}"
-            ));
-        }
-    }
-    if req.synthesis.num_pixels == 0 {
-        return bad("synthesis.num_pixels must be >= 1".to_string());
+    if let Err(msg) = validate_synthesis_config(&req.synthesis) {
+        return bad(msg);
     }
 
     // Same upper bound as GET; attribution synthesizes once per cell, so cost scales with n_pix.
@@ -1567,11 +1630,9 @@ pub(crate) async fn ray_cast_handler(
         let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
-        if let Ok(mut c) = counters.write() {
-            c.last_raycast_ms = Some(rc.elapsed_ms);
-            c.last_voigt_ms = Some(voigt_ms);
-            c.total_raycasts += 1;
-        }
+        counters.set_last_raycast_ms(rc.elapsed_ms);
+        counters.set_last_voigt_ms(voigt_ms);
+        counters.add_raycasts(1);
 
         let absorbers = spice.map(|cfg| spice_extract_ions(&rc.samples, &ALL_IONS, &cfg));
         Some(RayCastApiResponse {
@@ -1808,10 +1869,8 @@ pub(crate) async fn compound_ray_cast_handler(
         };
 
         let elapsed_ms = t_total.elapsed().as_secs_f64() * 1000.0;
-        if let Ok(mut c) = counters.write() {
-            c.last_raycast_ms = Some(compound.elapsed_ms);
-            c.total_raycasts = c.total_raycasts.saturating_add(1);
-        }
+        counters.set_last_raycast_ms(compound.elapsed_ms);
+        counters.add_raycasts(1);
 
         let num_cells_intersected = compound.ray.samples.len();
         let (mut samples, mut sample_redshifts) = if req.include_samples {
@@ -2084,9 +2143,7 @@ pub(crate) async fn ray_bundle_handler(
             log_n_thresh,
             &cfg,
         );
-        if let Ok(mut c) = counters.write() {
-            c.total_raycasts += (grid_n * grid_n) as u64;
-        }
+        counters.add_raycasts((grid_n * grid_n) as u64);
         bundle
     })
     .await;
@@ -2286,6 +2343,52 @@ fn build_ray_from_angles(
 }
 
 async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> Response {
+    let bad = |msg: String| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response()
+    };
+
+    if let Some(ref ray) = req.ray {
+        if let Err(msg) = validate_ray_spec(ray) {
+            return bad(msg);
+        }
+    } else {
+        if !req.impact_b.is_finite() || req.impact_b < 0.0 {
+            return bad(format!(
+                "impact_b must be a finite non-negative number, got {}",
+                req.impact_b
+            ));
+        }
+        if !req.azimuth_deg.is_finite() {
+            return bad(format!(
+                "azimuth_deg must be a finite number, got {}",
+                req.azimuth_deg
+            ));
+        }
+        if !req.inclination_deg.is_finite() {
+            return bad(format!(
+                "inclination_deg must be a finite number, got {}",
+                req.inclination_deg
+            ));
+        }
+        if req.num_samples == 0 {
+            return bad("num_samples must be >= 1".to_string());
+        }
+    }
+    if let Some(ref synth) = req.synthesis {
+        if let Err(msg) = validate_synthesis_config(synth) {
+            return bad(msg);
+        }
+    }
+    if let Some(ref attr) = req.attribution {
+        if let Err(msg) = validate_attribution_request(attr) {
+            return bad(msg);
+        }
+    }
+
     let model = match resolve_ionization_model(req.model.as_deref()) {
         Ok(m) => m,
         Err(resp) => return *resp,
@@ -2398,11 +2501,9 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
         let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
-        if let Ok(mut c) = counters.write() {
-            c.last_raycast_ms = Some(rc.elapsed_ms);
-            c.last_voigt_ms = Some(voigt_ms);
-            c.total_raycasts += 1;
-        }
+        counters.set_last_raycast_ms(rc.elapsed_ms);
+        counters.set_last_voigt_ms(voigt_ms);
+        counters.add_raycasts(1);
 
         let absorbers = spice.map(|cfg| spice_extract_ions(&rc.samples, &ALL_IONS, &cfg));
         Some(SpectrumApiResponse {
@@ -2452,6 +2553,36 @@ pub(crate) async fn spectrum_get_handler(
     State(state): State<AppState>,
     Query(q): Query<SpectrumQueryRequest>,
 ) -> Response {
+    let bad = |msg: String| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response()
+    };
+
+    if !q.impact_b.is_finite() || q.impact_b < 0.0 {
+        return bad(format!(
+            "Query parameter 'impact_b' must be a finite non-negative number, got {}",
+            q.impact_b
+        ));
+    }
+    if !q.azimuth_deg.is_finite() {
+        return bad(format!(
+            "Query parameter 'azimuth_deg' must be finite, got {}",
+            q.azimuth_deg
+        ));
+    }
+    if !q.inclination_deg.is_finite() {
+        return bad(format!(
+            "Query parameter 'inclination_deg' must be finite, got {}",
+            q.inclination_deg
+        ));
+    }
+    if q.num_samples == 0 {
+        return bad("Query parameter 'num_samples' must be >= 1".to_string());
+    }
+
     let mut synth = SynthesisConfig::default();
     if let Some(v) = q.v_min_kms {
         synth.v_min_kms = v;
@@ -2460,6 +2591,9 @@ pub(crate) async fn spectrum_get_handler(
         synth.v_max_kms = v;
     }
     if let Some(n) = q.num_pixels {
+        if n == 0 {
+            return bad("Query parameter 'num_pixels' must be >= 1".to_string());
+        }
         synth.num_pixels = n.clamp(64, MAX_NUM_PIXELS);
     }
     if let Some(b) = q.b_turb_kms {
@@ -2474,6 +2608,9 @@ pub(crate) async fn spectrum_get_handler(
     }
     if let Some(fit) = q.run_voigt_fit {
         synth.run_voigt_fit = fit;
+    }
+    if let Err(msg) = validate_synthesis_config(&synth) {
+        return bad(msg);
     }
 
     let req = SpectrumPostRequest {
@@ -2506,4 +2643,83 @@ pub(crate) async fn spectrum_post_handler(
         req.model = q.model;
     }
     execute_spectrum_request(state, req).await
+}
+
+#[cfg(test)]
+mod wave72e_contract_tests {
+    use crate::{build_router, AppState};
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use tower::ServiceExt;
+
+    fn test_app() -> axum::Router {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-w72e-spectra-contracts"),
+        );
+        build_router(state)
+    }
+
+    #[tokio::test]
+    async fn spectrum_get_and_post_reject_nan_inf_and_invalid_ray_or_synthesis() {
+        let app = test_app();
+
+        // GET /api/spectrum with NaN / Inf / negative impact_b / invalid synthesis
+        for uri in [
+            "/api/spectrum?impact_b=NaN",
+            "/api/spectrum?azimuth_deg=inf",
+            "/api/spectrum?inclination_deg=-inf",
+            "/api/spectrum?impact_b=-0.2",
+            "/api/spectrum?num_samples=0",
+            "/api/spectrum?num_pixels=0",
+            "/api/spectrum?snr=-5",
+            "/api/spectrum?snr=NaN",
+            "/api/spectrum?resolving_power=-100",
+            "/api/spectrum?b_turb_kms=-1",
+            "/api/spectrum?v_min_kms=100&v_max_kms=-100",
+            "/api/cloudy/ion-fractions?log_nh=-2.0&log_t=5.0&z=-0.5",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().method("GET").uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 BAD_REQUEST for GET {uri}"
+            );
+        }
+
+        // POST /api/spectrum with invalid ray, synthesis, or attribution
+        for body in [
+            r#"{"ray":{"origin_kpc":[0,0,0],"direction":[0,0,0],"length_kpc":100.0}}"#,
+            r#"{"ray":{"origin_kpc":[0,0,0],"direction":[1,0,0],"length_kpc":-10.0}}"#,
+            r#"{"ray":{"origin_kpc":[0,0,0],"direction":[1,0,0],"length_kpc":100.0,"redshift":-0.2}}"#,
+            r#"{"ray":{"origin_kpc":[0,0,0],"direction":[1,0,0],"length_kpc":100.0,"num_samples":0}}"#,
+            r#"{"synthesis":{"v_min_kms":500.0,"v_max_kms":-500.0,"num_pixels":100,"b_turb_kms":5.0,"noise_seed":1,"run_voigt_fit":false}}"#,
+            r#"{"synthesis":{"v_min_kms":-500.0,"v_max_kms":500.0,"num_pixels":0,"b_turb_kms":5.0,"noise_seed":1,"run_voigt_fit":false}}"#,
+            r#"{"synthesis":{"v_min_kms":-500.0,"v_max_kms":500.0,"num_pixels":100,"b_turb_kms":5.0,"snr":-1.0,"noise_seed":1,"run_voigt_fit":false}}"#,
+            r#"{"synthesis":{"v_min_kms":-500.0,"v_max_kms":500.0,"num_pixels":100,"b_turb_kms":5.0,"resolving_power":-10.0,"noise_seed":1,"run_voigt_fit":false}}"#,
+            r#"{"attribution":{"ion":"OVI","v_lo_kms":50.0,"v_hi_kms":50.0}}"#,
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/spectrum")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 BAD_REQUEST for POST /api/spectrum body={body}"
+            );
+        }
+    }
 }

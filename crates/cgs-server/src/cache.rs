@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// Default consecutive upstream failure count before tripping a host circuit breaker.
@@ -10,18 +11,31 @@ pub const DEFAULT_CB_FAILURE_THRESHOLD: u32 = 3;
 /// Default open-circuit cooldown before allowing a half-open probe request.
 pub const DEFAULT_CB_COOLDOWN: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Clone)]
+/// Result of a read-lock (`&self`) lookup on [`LruTtlCache`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum FreshLookup<V> {
+    /// Entry was present and fresh; its LRU recency atomics were updated lock-free.
+    Hit(V),
+    /// Entry was not present in the cache.
+    Miss,
+    /// Entry was present but expired; caller should upgrade to a write lock to evict it.
+    Expired,
+}
+
+#[derive(Debug)]
 struct CacheEntry<V> {
     value: V,
     created_at: Instant,
-    last_access: Instant,
-    access_seq: u64,
+    /// Nanoseconds since `LruTtlCache::epoch`, updated atomically on read-lock hits.
+    last_access_ns: AtomicU64,
+    /// Monotonic access sequence, updated atomically on read-lock hits.
+    access_seq: AtomicU64,
     byte_size: usize,
 }
 
 /// Bounded LRU + TTL in-memory cache enforcing both a maximum entry count and a maximum byte
-/// budget. Active entries refresh `last_access` on every lookup so the currently viewed galaxy
-/// or cube is never evicted ahead of colder entries.
+/// budget. Active entries refresh `last_access_ns` and `access_seq` atomically so hot reads can
+/// run under an `RwLock::read()` guard without serializing concurrent readers.
 #[derive(Debug)]
 pub struct LruTtlCache<K, V> {
     entries: HashMap<K, CacheEntry<V>>,
@@ -29,7 +43,8 @@ pub struct LruTtlCache<K, V> {
     max_bytes: usize,
     total_bytes: usize,
     ttl: Duration,
-    seq: u64,
+    epoch: Instant,
+    seq: AtomicU64,
 }
 
 impl<K, V> LruTtlCache<K, V>
@@ -43,19 +58,55 @@ where
             max_bytes,
             total_bytes: 0,
             ttl,
-            seq: 0,
+            epoch: Instant::now(),
+            seq: AtomicU64::new(0),
         }
     }
 
     #[inline]
-    fn next_seq(&mut self) -> u64 {
-        self.seq = self.seq.wrapping_add(1);
-        self.seq
+    fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+
+    #[inline]
+    fn now_ns(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.epoch)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64
     }
 
     #[inline]
     fn is_expired(&self, entry: &CacheEntry<V>, now: Instant) -> bool {
         now.saturating_duration_since(entry.created_at) >= self.ttl
+    }
+
+    /// Read-lock-friendly lookup (`&self`): refreshes LRU recency atomically on a fresh hit
+    /// without requiring `&mut self`, returning [`FreshLookup::Expired`] only when a write-lock
+    /// upgrade is needed to lazily evict the expired entry.
+    pub fn get_if_fresh(&self, key: &K) -> FreshLookup<V>
+    where
+        V: Clone,
+    {
+        self.get_if_fresh_at(key, Instant::now())
+    }
+
+    /// Clock-injectable read-lock-friendly lookup for deterministic testing.
+    pub fn get_if_fresh_at(&self, key: &K, now: Instant) -> FreshLookup<V>
+    where
+        V: Clone,
+    {
+        let Some(entry) = self.entries.get(key) else {
+            return FreshLookup::Miss;
+        };
+        if self.is_expired(entry, now) {
+            return FreshLookup::Expired;
+        }
+        let seq = self.next_seq();
+        entry
+            .last_access_ns
+            .store(self.now_ns(now), Ordering::Relaxed);
+        entry.access_seq.store(seq, Ordering::Relaxed);
+        FreshLookup::Hit(entry.value.clone())
     }
 
     /// Look up `key`, refreshing `last_access` on hit. Expired entries are removed on access.
@@ -76,9 +127,10 @@ where
             return None;
         }
         let seq = self.next_seq();
-        let entry = self.entries.get_mut(key)?;
-        entry.last_access = now;
-        entry.access_seq = seq;
+        let now_ns = self.now_ns(now);
+        let entry = self.entries.get(key)?;
+        entry.last_access_ns.store(now_ns, Ordering::Relaxed);
+        entry.access_seq.store(seq, Ordering::Relaxed);
         Some(&entry.value)
     }
 
@@ -106,9 +158,10 @@ where
             return (None, 1);
         }
         let seq = self.next_seq();
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.last_access = now;
-            entry.access_seq = seq;
+        let now_ns = self.now_ns(now);
+        if let Some(entry) = self.entries.get(key) {
+            entry.last_access_ns.store(now_ns, Ordering::Relaxed);
+            entry.access_seq.store(seq, Ordering::Relaxed);
             (Some(entry.value.clone()), 0)
         } else {
             (None, 0)
@@ -139,7 +192,12 @@ where
             let Some(victim_key) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, e)| (e.last_access, e.access_seq))
+                .min_by_key(|(_, e)| {
+                    (
+                        e.last_access_ns.load(Ordering::Relaxed),
+                        e.access_seq.load(Ordering::Relaxed),
+                    )
+                })
                 .map(|(k, _)| k.clone())
             else {
                 break;
@@ -151,14 +209,15 @@ where
         }
 
         let seq = self.next_seq();
+        let now_ns = self.now_ns(now);
         self.total_bytes = self.total_bytes.saturating_add(byte_size);
         self.entries.insert(
             key,
             CacheEntry {
                 value,
                 created_at: now,
-                last_access: now,
-                access_seq: seq,
+                last_access_ns: AtomicU64::new(now_ns),
+                access_seq: AtomicU64::new(seq),
                 byte_size,
             },
         );
@@ -232,6 +291,29 @@ where
     #[inline]
     pub fn ttl(&self) -> Duration {
         self.ttl
+    }
+}
+
+/// Read-lock-first lookup helper for an `RwLock<LruTtlCache<K, V>>`.
+///
+/// Serves both fresh hits and misses under `.read()` lock (refreshing LRU atomics lock-free on
+/// hit), upgrading to `.write()` ONLY when an entry is expired and needs lazy eviction.
+pub fn lookup_rwlock_cache<K, V>(lock: &RwLock<LruTtlCache<K, V>>, key: &K) -> (Option<V>, usize)
+where
+    K: Eq + Hash + Clone,
+    V: Clone,
+{
+    let fresh = match lock.read() {
+        Ok(guard) => guard.get_if_fresh(key),
+        Err(_) => return (None, 0),
+    };
+    match fresh {
+        FreshLookup::Hit(v) => (Some(v), 0),
+        FreshLookup::Miss => (None, 0),
+        FreshLookup::Expired => match lock.write() {
+            Ok(mut guard) => guard.get_tracked(key),
+            Err(_) => (None, 0),
+        },
     }
 }
 
@@ -689,5 +771,48 @@ mod tests {
             cb.state_at("host-9.example.com", t0 + Duration::from_secs(11)),
             CircuitState::Closed
         );
+    }
+
+    #[test]
+    fn test_lru_ttl_cache_read_lock_fresh_lookup_and_expiry_upgrade() {
+        let lock = RwLock::new(LruTtlCache::new(2, 1024, Duration::from_secs(60)));
+        let t0 = Instant::now();
+        {
+            let mut w = lock.write().unwrap();
+            w.insert_at("a".to_string(), 1u32, 10, t0);
+            w.insert_at("b".to_string(), 2u32, 10, t0 + Duration::from_secs(1));
+        }
+
+        // Read-lock hit on "a" refreshes its atomic LRU recency without taking a write lock
+        {
+            let r = lock.read().unwrap();
+            assert_eq!(
+                r.get_if_fresh_at(&"a".to_string(), t0 + Duration::from_secs(2)),
+                FreshLookup::Hit(1u32)
+            );
+            assert_eq!(
+                r.get_if_fresh_at(&"missing".to_string(), t0 + Duration::from_secs(2)),
+                FreshLookup::Miss
+            );
+            assert_eq!(
+                r.get_if_fresh_at(&"a".to_string(), t0 + Duration::from_secs(61)),
+                FreshLookup::Expired
+            );
+        }
+
+        // Inserting "c" must evict "b" (not "a", which was touched under read lock)
+        {
+            let mut w = lock.write().unwrap();
+            let evicted = w.insert_at("c".to_string(), 3u32, 10, t0 + Duration::from_secs(3));
+            assert_eq!(evicted, 1);
+            assert!(w.contains_fresh_at(&"a".to_string(), t0 + Duration::from_secs(3)));
+            assert!(!w.contains_fresh_at(&"b".to_string(), t0 + Duration::from_secs(3)));
+            assert!(w.contains_fresh_at(&"c".to_string(), t0 + Duration::from_secs(3)));
+        }
+
+        // lookup_rwlock_cache serves fresh hit under read lock
+        let (hit, ev) = lookup_rwlock_cache(&lock, &"a".to_string());
+        assert_eq!(hit, Some(1u32));
+        assert_eq!(ev, 0);
     }
 }

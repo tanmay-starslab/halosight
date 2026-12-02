@@ -746,8 +746,13 @@ pub fn sgwb_hc(freq_hz: f64, a_yr: f64) -> f64 {
     a_yr * (freq_hz / F_YR_HZ).powf(-2.0 / 3.0)
 }
 
-/// LIGO/Virgo/KAGRA (LVK O4 / A+ design) noise PSD $S_n^{\rm LVK}(f)$ in $\mathrm{Hz}^{-1}$
-/// over $8\text{--}2500\ \mathrm{Hz}$ (Ajith 2011; Abbott et al. 2020 O4).
+/// LIGO/Virgo/KAGRA (LVK O4 / A+ design) raw one-sided detector strain noise PSD
+/// $S_h^{\rm LVK}(f)$ in $\mathrm{Hz}^{-1}$ over $8\text{--}2500\ \mathrm{Hz}$
+/// (Ajith 2011 Eq. 4.7; Abbott et al. 2020 O4).
+///
+/// Note: For sky- and inclination-averaged matched-filter SNR with an L-shaped
+/// interferometer ($\langle F_+^2 \rangle = \langle F_\times^2 \rangle = 1/5$),
+/// use the sky-averaged effective PSD $S_n^{\rm eff}(f) = 5\,S_h^{\rm LVK}(f)$.
 pub fn lvk_sn_hz_inv(freq_hz: f64) -> f64 {
     let f = freq_hz;
     if !(8.0..=2500.0).contains(&f) {
@@ -763,7 +768,11 @@ pub fn lvk_sn_hz_inv(freq_hz: f64) -> f64 {
     s0 * (base.max(1.0) + seismic)
 }
 
-/// LVK characteristic noise strain $h_n^{\rm LVK}(f) = \sqrt{f S_n^{\rm LVK}(f)}$.
+/// LVK raw one-sided detector characteristic noise strain
+/// $h_n^{\rm LVK,raw}(f) = \sqrt{f S_h^{\rm LVK}(f)}$.
+///
+/// For sky- and inclination-averaged sensitivity with an L-shaped interferometer,
+/// multiply by $\sqrt{5}$: $h_n^{\rm LVK,eff}(f) = \sqrt{5\,f S_h^{\rm LVK}(f)}$.
 pub fn lvk_hn(freq_hz: f64) -> f64 {
     let sn = lvk_sn_hz_inv(freq_hz);
     if sn.is_finite() {
@@ -1362,8 +1371,14 @@ pub fn analyze_gw_smbh_binary(req: &GwSmbhAnalysisRequest) -> GwSmbhAnalysisResu
             if v.is_finite() { Some(v) } else { None }
         };
         let hn_lvk = {
+            // Sky- and inclination-averaged LVK characteristic noise strain
+            // sqrt(5 * f * S_h^LVK(f)), consistent with sky-averaged `lisa_hn(f)` and `snr_lvk`.
             let v = lvk_hn(f);
-            if v.is_finite() { Some(v) } else { None }
+            if v.is_finite() {
+                Some(5.0_f64.sqrt() * v)
+            } else {
+                None
+            }
         };
         let hc_sgwb = if (1.5e-9..=4.0e-7).contains(&f) {
             Some(sgwb_hc(f, sgwb_a_yr))
@@ -1395,6 +1410,8 @@ pub fn analyze_gw_smbh_binary(req: &GwSmbhAnalysisRequest) -> GwSmbhAnalysisResu
         a_eff,
         lisa_sn_hz_inv,
     );
+    // Sky- and inclination-averaged single-detector LVK SNR:
+    // L-shaped interferometer antenna-pattern average <F_+^2> = <F_x^2> = 1/5 => S_n^eff = 5 * S_h.
     let snr_lvk = matched_filter_snr(
         8.0,
         2500.0,
@@ -1405,7 +1422,7 @@ pub fn analyze_gw_smbh_binary(req: &GwSmbhAnalysisRequest) -> GwSmbhAnalysisResu
         d_l_mpc,
         eccentricity,
         a_eff,
-        lvk_sn_hz_inv,
+        |f| 5.0 * lvk_sn_hz_inv(f),
     );
 
     // PTA continuous-wave strain ratio (best strain ratio in [2 nHz, 200 nHz])
@@ -2264,6 +2281,57 @@ mod tests {
             rel_err < 0.02,
             "High-eccentricity (e0=0.9, e_a0={e_a0:.4}) GW track diverged from Peters (1964): \
              dt_int={dt_int_s:.4e} s, t_peters={t_peters_exact_s:.4e} s, rel_err={rel_err:.4e}"
+        );
+    }
+
+    #[test]
+    fn lvk_matched_filter_snr_includes_sky_averaging_factor_of_5() {
+        let req = GwSmbhAnalysisRequest {
+            preset: GwSmbhPreset::Gw150914,
+            ..Default::default()
+        };
+        let res = analyze_gw_smbh_binary(&req);
+        let m_tot_z = res.m_tot_msun * (1.0 + res.redshift);
+        let theta = res.spin_tilt_deg.to_radians();
+        let a_eff = (res.spin_a1 * theta.cos() + res.mass_ratio_q * res.spin_a2 * (0.85 * theta).cos())
+            / (1.0 + res.mass_ratio_q);
+        let raw_snr = matched_filter_snr(
+            8.0,
+            2500.0,
+            360,
+            res.chirp_mass_z_msun,
+            m_tot_z,
+            res.eta,
+            res.luminosity_distance_mpc,
+            res.eccentricity,
+            a_eff,
+            lvk_sn_hz_inv,
+        );
+        let expected_sky_avg_snr = raw_snr / 5.0_f64.sqrt();
+        let rel = (res.snr_lvk - expected_sky_avg_snr).abs() / expected_sky_avg_snr.max(1e-12);
+        assert!(
+            res.snr_lvk > 0.0 && rel < 1e-6,
+            "GW150914 LVK SNR ({:.4}) must match sky-averaged raw_snr/sqrt(5) ({:.4}), rel={rel:.3e}",
+            res.snr_lvk,
+            expected_sky_avg_snr
+        );
+
+        let mut checked_lvk_pts = 0usize;
+        for pt in &res.strain_curve {
+            if let Some(hn) = pt.h_n_lvk {
+                let expected_hn = 5.0_f64.sqrt() * lvk_hn(pt.freq_hz);
+                let rel_hn = (hn - expected_hn).abs() / expected_hn.max(1e-30);
+                assert!(
+                    rel_hn < 1e-12,
+                    "strain_curve.h_n_lvk at f={:.3} Hz ({hn:.4e}) must equal sky-averaged sqrt(5)*lvk_hn ({expected_hn:.4e})",
+                    pt.freq_hz
+                );
+                checked_lvk_pts += 1;
+            }
+        }
+        assert!(
+            checked_lvk_pts > 10,
+            "Expected >10 finite LVK strain_curve points, got {checked_lvk_pts}"
         );
     }
 }

@@ -499,6 +499,15 @@ impl SpatialIndex {
             self.trace_voronoi_bisector(snapshot, spec.origin_kpc, dir, spec.length_kpc)
         };
 
+        // Pre-slice the 4D CLOUDY LUT along redshift once for long sightlines (>= 512 segments)
+        let cloudy_lut = (coalesced.len() >= 512).then(|| {
+            crate::ionization::FixedRedshiftCloudyLut::new(
+                z_red,
+                crate::ionization::IonizationModel::Cloudy17Fg11,
+                &crate::ionization::ALL_IONS,
+            )
+        });
+
         // Compute cell physical properties & all 16 ion densities in parallel
         let mut samples: Vec<RayCellSample> = coalesced
             .into_par_iter()
@@ -510,7 +519,11 @@ impl SpatialIndex {
                 let vy = snapshot.vy_kms[cell_idx] as f64;
                 let vz = snapshot.vz_kms[cell_idx] as f64;
                 let v_los = vx * dir[0] + vy * dir[1] + vz * dir[2];
-                let ion_densities = all_16_ion_densities(nh, temp, z_met, z_red);
+                let ion_densities = if let Some(ref lut) = cloudy_lut {
+                    lut.all_16_ion_densities(nh, temp, z_met)
+                } else {
+                    all_16_ion_densities(nh, temp, z_met, z_red)
+                };
 
                 RayCellSample {
                     s_kpc: s_mid,

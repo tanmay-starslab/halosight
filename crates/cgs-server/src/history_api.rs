@@ -17,7 +17,7 @@ use cgs_core::merger_tree::{
     build_demo_assembly_history, parse_sublink_json, AssemblyHistory,
 };
 use serde::Deserialize;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
@@ -69,39 +69,14 @@ pub struct HistoryLoadRequest {
     pub demo_preset: Option<String>,
 }
 
-/// Strictly validate a user-supplied merger tree file path (blocks NUL bytes and `..`
-/// traversal components, expands `~`, canonicalizes, and verifies `.hdf5`/`.h5`/`.json`).
-pub fn validate_tree_path(raw: &str) -> Result<PathBuf, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Merger tree path cannot be empty".to_string());
-    }
-    if trimmed.contains('\0') {
-        return Err("Invalid merger tree path: contains NUL byte".to_string());
-    }
-
-    let expanded = if trimmed == "~" {
-        let home = std::env::var("HOME").map_err(|_| "HOME environment variable is not set")?;
-        PathBuf::from(home)
-    } else if let Some(rest) = trimmed.strip_prefix("~/") {
-        let home = std::env::var("HOME").map_err(|_| "HOME environment variable is not set")?;
-        PathBuf::from(home).join(rest)
-    } else {
-        PathBuf::from(trimmed)
-    };
-
-    for comp in expanded.components() {
-        if matches!(comp, Component::ParentDir) {
-            return Err("Path traversal ('..') is not permitted in merger tree paths".to_string());
-        }
-    }
-
-    let canonical = std::fs::canonicalize(&expanded).map_err(|e| {
-        format!(
-            "Merger tree file '{}' not found: {e}",
-            sanitized_file_label(&expanded)
-        )
-    })?;
+/// Strictly validate a user-supplied merger tree file path against `allowed_roots`
+/// (blocks NUL bytes, leading `-`, `..` traversal, and symlink escapes outside `allowed_roots`,
+/// expands `~`, canonicalizes, and verifies `.hdf5`/`.h5`/`.json`).
+pub fn validate_tree_path_with_roots(
+    raw: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let canonical = crate::security::validate_confined_local_path(raw, allowed_roots, true)?;
 
     if !canonical.is_file() {
         return Err(format!(
@@ -122,6 +97,13 @@ pub fn validate_tree_path(raw: &str) -> Result<PathBuf, String> {
     }
 
     Ok(canonical)
+}
+
+/// Strictly validate a user-supplied merger tree file path using the default
+/// `security::allowed_data_roots(None, false)`.
+pub fn validate_tree_path(raw: &str) -> Result<PathBuf, String> {
+    let allowed_roots = crate::security::allowed_data_roots(None, false);
+    validate_tree_path_with_roots(raw, &allowed_roots)
 }
 
 async fn load_tree_from_hdf5(
@@ -203,8 +185,11 @@ async fn load_tree_from_hdf5(
         .map_err(|e| format!("Merger tree JSON parse worker failed: {e}"))?
 }
 
-async fn validate_tree_path_async(raw: String) -> Result<PathBuf, String> {
-    tokio::task::spawn_blocking(move || validate_tree_path(&raw))
+async fn validate_tree_path_async(
+    raw: String,
+    allowed_roots: Vec<PathBuf>,
+) -> Result<PathBuf, String> {
+    tokio::task::spawn_blocking(move || validate_tree_path_with_roots(&raw, &allowed_roots))
         .await
         .map_err(|e| format!("Path validation worker failed: {e}"))?
 }
@@ -225,13 +210,15 @@ async fn load_history(
             .map_err(|e| format!("Demo assembly history worker failed: {e}"))?;
     }
 
+    let allowed_roots = crate::security::allowed_data_roots(Some(cache_root), false);
+
     let bh_mergers = match req
         .bh_mergers_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(p) => Some(validate_tree_path_async(p.to_string()).await?),
+        Some(p) => Some(validate_tree_path_async(p.to_string(), allowed_roots.clone()).await?),
         None => None,
     };
 
@@ -241,7 +228,7 @@ async fn load_history(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(p) => Some(validate_tree_path_async(p.to_string()).await?),
+        Some(p) => Some(validate_tree_path_async(p.to_string(), allowed_roots.clone()).await?),
         None => None,
     };
 
@@ -272,7 +259,7 @@ async fn load_history(
     }
 
     if let Some(raw_path) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let canonical = validate_tree_path_async(raw_path.to_string()).await?;
+        let canonical = validate_tree_path_async(raw_path.to_string(), allowed_roots).await?;
         return load_tree_from_hdf5(
             &canonical,
             bh_mergers.as_deref(),
@@ -626,5 +613,41 @@ with h5py.File({tree:?}, "w") as f:
         assert_eq!(j2["dag_nodes"].as_array().unwrap().len(), 5);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validate_tree_path_with_roots_blocks_outside_root_dash_and_symlink_escape() {
+        let base = crate::test_temp::unique_test_dir("cgs-w72e-history-confinement");
+        let allowed_dir = base.join("allowed");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let inside_json = allowed_dir.join("tree.json");
+        let outside_json = outside_dir.join("secret.json");
+        let dash_json = allowed_dir.join("-tree.json");
+        std::fs::write(&inside_json, "{}").unwrap();
+        std::fs::write(&outside_json, "{}").unwrap();
+        std::fs::write(&dash_json, "{}").unwrap();
+
+        let allowed_roots = vec![std::fs::canonicalize(&allowed_dir).unwrap()];
+        assert!(validate_tree_path_with_roots(inside_json.to_str().unwrap(), &allowed_roots).is_ok());
+        assert!(validate_tree_path_with_roots(outside_json.to_str().unwrap(), &allowed_roots)
+            .unwrap_err()
+            .contains("outside allowed data roots"));
+        assert!(validate_tree_path_with_roots(dash_json.to_str().unwrap(), &allowed_roots)
+            .unwrap_err()
+            .contains("'-'"));
+
+        #[cfg(unix)]
+        {
+            let link = allowed_dir.join("escape.json");
+            std::os::unix::fs::symlink(&outside_json, &link).unwrap();
+            assert!(validate_tree_path_with_roots(link.to_str().unwrap(), &allowed_roots)
+                .unwrap_err()
+                .contains("outside allowed data roots"));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

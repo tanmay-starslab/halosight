@@ -11,6 +11,7 @@ export type ThemePreference = 'dark' | 'light' | 'system';
 export type FontScalePct = 90 | 100 | 110 | 120;
 export type AccentThemeId = 'sapphire' | 'crimson' | 'solar' | 'emerald' | 'amethyst' | 'graphite';
 export type WorkspaceLayoutPreset = 'balanced' | 'spectra_focus' | 'canvas_focus' | 'compact';
+export type BackendExecutionMode = 'auto' | 'upstream' | 'preview';
 
 export interface AccentThemeTokens {
   accent: string;
@@ -575,6 +576,9 @@ export interface StudioSettings {
   cacheQuotaMb: CacheQuotaMb;
   slurmPartition: string;
   slurmCores: number;
+
+  // Scientific Backends & Upstream Dependencies (Phase A1)
+  backendModeByToolkit: Record<string, BackendExecutionMode>;
 
   // AI & Agent Providers (BYO-AI; API keys are NEVER stored here)
   aiProvider: AiProviderId;
@@ -1373,6 +1377,8 @@ export function getDefaultSettings(): StudioSettings {
     slurmPartition: 'general',
     slurmCores: 8,
 
+    backendModeByToolkit: {},
+
     aiProvider: 'anthropic',
     aiBaseUrl: AI_PROVIDER_DEFAULTS.anthropic.baseUrl,
     aiModelId: AI_PROVIDER_DEFAULTS.anthropic.modelId,
@@ -1383,6 +1389,32 @@ export function getDefaultSettings(): StudioSettings {
     aiMaxToolSteps: 12,
     aiTokenBudget: 32000,
   };
+}
+
+const BACKEND_TOOLKIT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+export function isValidBackendExecutionMode(v: unknown): v is BackendExecutionMode {
+  return v === 'auto' || v === 'upstream' || v === 'preview';
+}
+
+export function sanitizeBackendModeByToolkit(
+  raw: unknown,
+): Record<string, BackendExecutionMode> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const out: Record<string, BackendExecutionMode> = {};
+  const entries = Object.entries(raw as Record<string, unknown>);
+  for (let i = 0; i < entries.length && i < 128; i += 1) {
+    const [rawKey, rawVal] = entries[i];
+    const key = rawKey.trim().toLowerCase();
+    if (!BACKEND_TOOLKIT_ID_RE.test(key)) continue;
+    if (!isValidBackendExecutionMode(rawVal)) continue;
+    if (rawVal !== 'auto') {
+      out[key] = rawVal;
+    }
+  }
+  return out;
 }
 
 /** Validate and sanitize an arbitrary object into a safe Partial<StudioSettings>. */
@@ -1461,6 +1493,13 @@ export function sanitizeSettingsPatch(
   if (raw.cacheQuotaMb !== undefined) out.cacheQuotaMb = normalizeCacheQuota(raw.cacheQuotaMb);
   if (raw.slurmPartition !== undefined) out.slurmPartition = sanitizePartition(raw.slurmPartition);
   if (raw.slurmCores !== undefined) out.slurmCores = clampSlurmCores(raw.slurmCores);
+  if (
+    raw.backendModeByToolkit &&
+    typeof raw.backendModeByToolkit === 'object' &&
+    !Array.isArray(raw.backendModeByToolkit)
+  ) {
+    out.backendModeByToolkit = sanitizeBackendModeByToolkit(raw.backendModeByToolkit);
+  }
 
   const effectiveProvider = isValidAiProvider(raw.aiProvider)
     ? raw.aiProvider
@@ -1764,6 +1803,25 @@ export class SettingsStore {
       [toolId]: Boolean(allowed),
     };
     this.applyInternalPatch({ aiToolAllowlist: nextAllowlist });
+  }
+
+  getBackendMode(toolkitId: string): BackendExecutionMode {
+    const key = toolkitId.trim().toLowerCase();
+    return this.state.backendModeByToolkit[key] ?? 'auto';
+  }
+
+  setBackendMode(toolkitId: string, mode: BackendExecutionMode): void {
+    const key = toolkitId.trim().toLowerCase();
+    if (!BACKEND_TOOLKIT_ID_RE.test(key) || !isValidBackendExecutionMode(mode)) return;
+    const nextMap: Record<string, BackendExecutionMode> = {
+      ...this.state.backendModeByToolkit,
+    };
+    if (mode === 'auto') {
+      delete nextMap[key];
+    } else {
+      nextMap[key] = mode;
+    }
+    this.applyInternalPatch({ backendModeByToolkit: nextMap });
   }
 
   reset(): void {

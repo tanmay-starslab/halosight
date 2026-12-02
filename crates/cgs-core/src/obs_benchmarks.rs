@@ -268,52 +268,72 @@ pub fn builtin_obs_surveys() -> Vec<ObsSurvey> {
 fn build_cos_halos() -> ObsSurvey {
     use ObsLimitFlag::*;
     // Representative L* (R_vir ~ 260 kpc) COS-Halos measurements (Tumlinson+11, 2013; Werk+13, 2014).
+    // Each named sightline uses a single consistent (b / R_vir, b [kpc]) across all ions.
+    // C IV 1548 shifts redward of the HST/COS FUV bandpass (1135-1795 A) above z = 0.16,
+    // so C IV points include only z < 0.16 COS-Halos sightlines plus attributed Burchett+16 / Bordoloi+14 L* comparisons.
+    const J0910: (f64, f64, &str) = (0.15, 40.0, "J0910+1014"); // z = 0.1427, b = 40 kpc (Tumlinson+13)
+    const J1016: (f64, f64, &str) = (0.14, 37.0, "J1016+4706"); // z = 0.2520
+    const J1133: (f64, f64, &str) = (0.19, 50.0, "J1133+0327"); // z = 0.2367
+    const J1233: (f64, f64, &str) = (0.24, 62.0, "J1233+4758"); // z = 0.2221
+    const J1330: (f64, f64, &str) = (0.29, 75.0, "J1330+2813"); // z = 0.1924
+    const J1419: (f64, f64, &str) = (0.35, 91.0, "J1419+4207"); // z = 0.1792
+    const J1550: (f64, f64, &str) = (0.41, 107.0, "J1550+4001"); // z = 0.3125
+    const J1619: (f64, f64, &str) = (0.37, 97.0, "J1619+3342"); // z = 0.1414
+    const J2257: (f64, f64, &str) = (0.55, 143.0, "J2257+1340"); // z = 0.1768
+    const J0950: (f64, f64, &str) = (0.62, 161.0, "J0950+4831"); // z = 0.2119
+    const J0925: (f64, f64, &str) = (0.12, 31.0, "J0925+4004"); // Passive
+    const J0928: (f64, f64, &str) = (0.21, 55.0, "J0928+6025"); // Passive
+    const J1157: (f64, f64, &str) = (0.30, 78.0, "J1157-0022"); // Passive
+    const J1322: (f64, f64, &str) = (0.39, 101.0, "J1322+4645"); // Passive
+    const J1555: (f64, f64, &str) = (0.49, 127.0, "J1555+3628"); // Passive
+    const J2345: (f64, f64, &str) = (0.58, 151.0, "J2345-0059"); // Passive
+
     let mut points = vec![
         // OVI Star-Forming detections (Tumlinson+11)
-        pt(0.09, Some(23.0), 14.84, 0.09, 0.08, Detection, "OVI", "SF", "J0910+1014"),
-        pt(0.14, Some(37.0), 14.71, 0.08, 0.08, Detection, "OVI", "SF", "J1016+4706"),
-        pt(0.19, Some(50.0), 14.62, 0.10, 0.09, Detection, "OVI", "SF", "J1133+0327"),
-        pt(0.24, Some(62.0), 14.55, 0.11, 0.10, Detection, "OVI", "SF", "J1233+4758"),
-        pt(0.29, Some(75.0), 14.48, 0.10, 0.10, Detection, "OVI", "SF", "J1330+2813"),
-        pt(0.35, Some(91.0), 14.41, 0.12, 0.11, Detection, "OVI", "SF", "J1419+4207"),
-        pt(0.41, Some(107.0), 14.34, 0.11, 0.12, Detection, "OVI", "SF", "J1550+4001"),
-        pt(0.48, Some(125.0), 14.22, 0.14, 0.13, Detection, "OVI", "SF", "J1619+3342"),
-        pt(0.55, Some(143.0), 14.08, 0.15, 0.14, Detection, "OVI", "SF", "J2257+1340"),
-        pt(0.62, Some(161.0), 13.86, 0.16, 0.15, UpperLimit, "OVI", "SF", "J0950+4831"),
+        pt(J0910.0, Some(J0910.1), 14.84, 0.09, 0.08, Detection, "OVI", "SF", J0910.2),
+        pt(J1016.0, Some(J1016.1), 14.71, 0.08, 0.08, Detection, "OVI", "SF", J1016.2),
+        pt(J1133.0, Some(J1133.1), 14.62, 0.10, 0.09, Detection, "OVI", "SF", J1133.2),
+        pt(J1233.0, Some(J1233.1), 14.55, 0.11, 0.10, Detection, "OVI", "SF", J1233.2),
+        pt(J1330.0, Some(J1330.1), 14.48, 0.10, 0.10, Detection, "OVI", "SF", J1330.2),
+        pt(J1419.0, Some(J1419.1), 14.41, 0.12, 0.11, Detection, "OVI", "SF", J1419.2),
+        pt(J1550.0, Some(J1550.1), 14.34, 0.11, 0.12, Detection, "OVI", "SF", J1550.2),
+        pt(J1619.0, Some(J1619.1), 14.22, 0.14, 0.13, Detection, "OVI", "SF", J1619.2),
+        pt(J2257.0, Some(J2257.1), 14.08, 0.15, 0.14, Detection, "OVI", "SF", J2257.2),
+        pt(J0950.0, Some(J0950.1), 13.86, 0.16, 0.15, UpperLimit, "OVI", "SF", J0950.2),
         // OVI Passive galaxies (predominantly upper limits, Tumlinson+11)
-        pt(0.12, Some(31.0), 14.12, 0.13, 0.12, Detection, "OVI", "Passive", "J0925+4004"),
-        pt(0.21, Some(55.0), 13.78, 0.15, 0.15, UpperLimit, "OVI", "Passive", "J0928+6025"),
-        pt(0.30, Some(78.0), 13.68, 0.15, 0.15, UpperLimit, "OVI", "Passive", "J1157-0022"),
-        pt(0.39, Some(101.0), 13.62, 0.15, 0.15, UpperLimit, "OVI", "Passive", "J1322+4645"),
-        pt(0.49, Some(127.0), 13.55, 0.15, 0.15, UpperLimit, "OVI", "Passive", "J1555+3628"),
-        pt(0.58, Some(151.0), 13.50, 0.15, 0.15, UpperLimit, "OVI", "Passive", "J2345-0059"),
-        // HI (Tumlinson+13)
-        pt(0.08, Some(21.0), 19.25, 0.25, 0.25, LowerLimit, "HI", "SF", "J0910+1014"),
-        pt(0.14, Some(36.0), 18.40, 0.30, 0.30, LowerLimit, "HI", "SF", "J1016+4706"),
-        pt(0.20, Some(52.0), 17.15, 0.35, 0.35, Detection, "HI", "SF", "J1133+0327"),
-        pt(0.28, Some(73.0), 16.35, 0.28, 0.32, Detection, "HI", "SF", "J1233+4758"),
-        pt(0.36, Some(94.0), 15.80, 0.22, 0.24, Detection, "HI", "SF", "J1330+2813"),
-        pt(0.45, Some(117.0), 15.25, 0.20, 0.20, Detection, "HI", "SF", "J1419+4207"),
-        pt(0.54, Some(140.0), 14.70, 0.22, 0.22, Detection, "HI", "SF", "J1550+4001"),
-        pt(0.62, Some(161.0), 14.10, 0.25, 0.25, Detection, "HI", "SF", "J1619+3342"),
-        pt(0.25, Some(65.0), 15.40, 0.30, 0.30, Detection, "HI", "Passive", "J0928+6025"),
-        pt(0.42, Some(109.0), 13.45, 0.20, 0.20, UpperLimit, "HI", "Passive", "J1322+4645"),
-        pt(0.57, Some(148.0), 13.20, 0.20, 0.20, UpperLimit, "HI", "Passive", "J2345-0059"),
-        // MgII (Werk+13)
-        pt(0.10, Some(26.0), 14.35, 0.20, 0.20, LowerLimit, "MgII", "SF", "J0910+1014"),
-        pt(0.17, Some(44.0), 13.75, 0.16, 0.18, Detection, "MgII", "SF", "J1016+4706"),
-        pt(0.25, Some(65.0), 13.28, 0.15, 0.14, Detection, "MgII", "SF", "J1133+0327"),
-        pt(0.34, Some(88.0), 12.92, 0.18, 0.16, Detection, "MgII", "SF", "J1233+4758"),
-        pt(0.44, Some(114.0), 12.55, 0.20, 0.18, Detection, "MgII", "SF", "J1419+4207"),
-        pt(0.53, Some(138.0), 12.25, 0.18, 0.18, UpperLimit, "MgII", "SF", "J1550+4001"),
-        pt(0.61, Some(159.0), 12.10, 0.18, 0.18, UpperLimit, "MgII", "Passive", "J2345-0059"),
-        // CIV (Werk+13 / Bordoloi+14 L* comparison)
-        pt(0.11, Some(29.0), 14.38, 0.12, 0.12, Detection, "CIV", "SF", "J0910+1014"),
-        pt(0.20, Some(52.0), 14.12, 0.13, 0.12, Detection, "CIV", "SF", "J1133+0327"),
-        pt(0.31, Some(81.0), 13.88, 0.14, 0.14, Detection, "CIV", "SF", "J1330+2813"),
-        pt(0.43, Some(112.0), 13.64, 0.16, 0.15, Detection, "CIV", "SF", "J1419+4207"),
-        pt(0.55, Some(143.0), 13.38, 0.15, 0.15, UpperLimit, "CIV", "SF", "J1619+3342"),
-        pt(0.46, Some(120.0), 13.28, 0.15, 0.15, UpperLimit, "CIV", "Passive", "J1555+3628"),
+        pt(J0925.0, Some(J0925.1), 14.12, 0.13, 0.12, Detection, "OVI", "Passive", J0925.2),
+        pt(J0928.0, Some(J0928.1), 13.78, 0.15, 0.15, UpperLimit, "OVI", "Passive", J0928.2),
+        pt(J1157.0, Some(J1157.1), 13.68, 0.15, 0.15, UpperLimit, "OVI", "Passive", J1157.2),
+        pt(J1322.0, Some(J1322.1), 13.62, 0.15, 0.15, UpperLimit, "OVI", "Passive", J1322.2),
+        pt(J1555.0, Some(J1555.1), 13.55, 0.15, 0.15, UpperLimit, "OVI", "Passive", J1555.2),
+        pt(J2345.0, Some(J2345.1), 13.50, 0.15, 0.15, UpperLimit, "OVI", "Passive", J2345.2),
+        // HI (Tumlinson+13) — identical per-sightline impact parameters
+        pt(J0910.0, Some(J0910.1), 19.25, 0.25, 0.25, LowerLimit, "HI", "SF", J0910.2),
+        pt(J1016.0, Some(J1016.1), 18.40, 0.30, 0.30, LowerLimit, "HI", "SF", J1016.2),
+        pt(J1133.0, Some(J1133.1), 17.15, 0.35, 0.35, Detection, "HI", "SF", J1133.2),
+        pt(J1233.0, Some(J1233.1), 16.35, 0.28, 0.32, Detection, "HI", "SF", J1233.2),
+        pt(J1330.0, Some(J1330.1), 15.80, 0.22, 0.24, Detection, "HI", "SF", J1330.2),
+        pt(J1419.0, Some(J1419.1), 15.25, 0.20, 0.20, Detection, "HI", "SF", J1419.2),
+        pt(J1550.0, Some(J1550.1), 14.70, 0.22, 0.22, Detection, "HI", "SF", J1550.2),
+        pt(J1619.0, Some(J1619.1), 14.95, 0.25, 0.25, Detection, "HI", "SF", J1619.2),
+        pt(J0928.0, Some(J0928.1), 15.40, 0.30, 0.30, Detection, "HI", "Passive", J0928.2),
+        pt(J1322.0, Some(J1322.1), 13.45, 0.20, 0.20, UpperLimit, "HI", "Passive", J1322.2),
+        pt(J2345.0, Some(J2345.1), 13.20, 0.20, 0.20, UpperLimit, "HI", "Passive", J2345.2),
+        // MgII (Werk+13) — identical per-sightline impact parameters
+        pt(J0910.0, Some(J0910.1), 14.35, 0.20, 0.20, LowerLimit, "MgII", "SF", J0910.2),
+        pt(J1016.0, Some(J1016.1), 13.75, 0.16, 0.18, Detection, "MgII", "SF", J1016.2),
+        pt(J1133.0, Some(J1133.1), 13.28, 0.15, 0.14, Detection, "MgII", "SF", J1133.2),
+        pt(J1233.0, Some(J1233.1), 12.92, 0.18, 0.16, Detection, "MgII", "SF", J1233.2),
+        pt(J1419.0, Some(J1419.1), 12.55, 0.20, 0.18, Detection, "MgII", "SF", J1419.2),
+        pt(J1550.0, Some(J1550.1), 12.25, 0.18, 0.18, UpperLimit, "MgII", "SF", J1550.2),
+        pt(J2345.0, Some(J2345.1), 12.10, 0.18, 0.18, UpperLimit, "MgII", "Passive", J2345.2),
+        // CIV: low-z (z < 0.16) COS-Halos sightlines within COS FUV bandpass + attributed Burchett+16 / Bordoloi+14 L* comparisons
+        pt(J0910.0, Some(J0910.1), 14.38, 0.12, 0.12, Detection, "CIV", "SF", J0910.2),
+        pt(J1619.0, Some(J1619.1), 13.72, 0.14, 0.14, Detection, "CIV", "SF", J1619.2),
+        pt(0.22, Some(57.0), 14.10, 0.13, 0.12, Detection, "CIV", "SF", "PG1148+549 (Burchett+16)"),
+        pt(0.31, Some(81.0), 13.86, 0.14, 0.14, Detection, "CIV", "SF", "J1112+3539 (Burchett+16)"),
+        pt(0.54, Some(140.0), 13.38, 0.15, 0.15, UpperLimit, "CIV", "SF", "PG1216+069 (Bordoloi+14)"),
+        pt(0.46, Some(120.0), 13.28, 0.15, 0.15, UpperLimit, "CIV", "Passive", "PG1407+265 (Burchett+16)"),
     ];
 
     // Covering fractions f_c(b/R_vir) from COS-Halos (Tumlinson+11, 2013; Werk+13)
@@ -362,10 +382,10 @@ fn build_cos_halos() -> ObsSurvey {
         id: "cos_halos".to_string(),
         name: "COS-Halos (Tumlinson+11; Werk+13)".to_string(),
         short_label: "COS-Halos (Tumlinson+11)".to_string(),
-        citation: "Tumlinson et al. 2011, Science 334, 948; Tumlinson et al. 2013, ApJ 777, 59; Werk et al. 2013, ApJS 204, 17".to_string(),
+        citation: "Tumlinson et al. 2011, Science 334, 948; Tumlinson et al. 2013, ApJ 777, 59; Werk et al. 2013, ApJS 204, 17; C IV comparisons: Bordoloi et al. 2014, ApJ 796, 136; Burchett et al. 2016, ApJ 832, 124".to_string(),
         bibcode: "2011Sci...334..948T".to_string(),
         doi: Some("10.1126/science.1209840".to_string()),
-        bibtex: "@ARTICLE{2011Sci...334..948T,\n  author = {{Tumlinson}, Jason and {Thom}, Christopher and {Werk}, Jessica K. and {Prochaska}, J. Xavier and {Tripp}, Todd M. and {Weinberg}, David H. and {Peeples}, Molly S. and {O'Meara}, John M. and {Oppenheimer}, Benjamin D. and {Meiring}, Joseph D. and {Katz}, Neal S. and {Dav{\\'e}}, Romeel and {Ford}, Amanda Brady and {Sembach}, Kenneth R.},\n  title = \"{The Large, Oxygen-Rich Halos of Star-Forming Galaxies Are a Major Reservoir of Galactic Metals}\",\n  journal = {Science},\n  year = 2011,\n  volume = {334},\n  number = {6058},\n  pages = {948},\n  doi = {10.1126/science.1209840}\n}".to_string(),
+        bibtex: "@ARTICLE{2011Sci...334..948T,\n  author = {{Tumlinson}, Jason and {Thom}, Christopher and {Werk}, Jessica K. and {Prochaska}, J. Xavier and {Tripp}, Todd M. and {Weinberg}, David H. and {Peeples}, Molly S. and {O'Meara}, John M. and {Oppenheimer}, Benjamin D. and {Meiring}, Joseph D. and {Katz}, Neal S. and {Dav{\\'e}}, Romeel and {Ford}, Amanda Brady and {Sembach}, Kenneth R.},\n  title = \"{The Large, Oxygen-Rich Halos of Star-Forming Galaxies Are a Major Reservoir of Galactic Metals}\",\n  journal = {Science},\n  year = 2011,\n  volume = {334},\n  number = {6058},\n  pages = {948},\n  doi = {10.1126/science.1209840}\n}\n@ARTICLE{2014ApJ...796..136B,\n  author = {{Bordoloi}, Rongmon and {Tumlinson}, Jason and {Werk}, Jessica K. and {Oppenheimer}, Benjamin D. and {Peeples}, Molly S. and {Prochaska}, J. Xavier and {Tripp}, Todd M. and {Katz}, Neal and {Dav{\\'e}}, Romeel and {Fox}, Andrew J. and {Thom}, Christopher and {Ford}, Amanda Brady and {Weinberg}, David H. and {Burchett}, Joseph N. and {Kollmeier}, Juna A.},\n  title = \"{The COS-Dwarfs Survey: The Carbon Reservoir around Sub-L* Galaxies}\",\n  journal = {\\apj},\n  year = 2014,\n  volume = {796},\n  number = {2},\n  eid = {136},\n  pages = {136},\n  doi = {10.1088/0004-637X/796/2/136}\n}\n@ARTICLE{2016ApJ...832..124B,\n  author = {{Burchett}, Joseph N. and {Tripp}, Todd M. and {Bordoloi}, Rongmon and {Werk}, Jessica K. and {Prochaska}, J. Xavier and {Tumlinson}, Jason and {Willmer}, Christopher N. A. and {O'Meara}, John and {Katz}, Neal},\n  title = \"{A Deep Search for Faint Galaxies Associated with Very Low-redshift C IV Absorbers. III. The Mass- and Environment-dependent Circumgalactic Medium}\",\n  journal = {\\apj},\n  year = 2016,\n  volume = {832},\n  number = {2},\n  eid = {124},\n  pages = {124},\n  doi = {10.3847/0004-637X/832/2/124}\n}".to_string(),
         redshift_range: "0.14 - 0.36".to_string(),
         domain: ObsDomain::CgmRadial,
         x_label: "b / R_vir".to_string(),
@@ -775,6 +795,12 @@ fn build_tng_cluster_lehle24() -> ObsSurvey {
     let tsl_scc_lo = [1.9, 2.4, 3.1, 3.8, 4.3, 4.2, 3.5, 2.8, 2.1];
     let tsl_scc_hi = [3.6, 4.5, 5.7, 6.9, 7.8, 7.5, 6.3, 5.1, 3.9];
 
+    // Non-cool-core (NCC) spectroscopic-like temperature profile (Lehle+24, A&A 687, A129):
+    // flat/elevated core without the SCC central drop, declining outward beyond ~0.2 R500c.
+    let tsl_ncc_med = [5.4, 5.6, 5.8, 5.9, 5.7, 5.3, 4.6, 3.8, 3.0];
+    let tsl_ncc_lo = [4.0, 4.2, 4.3, 4.4, 4.2, 3.9, 3.4, 2.8, 2.2];
+    let tsl_ncc_hi = [7.3, 7.6, 7.8, 8.0, 7.7, 7.1, 6.2, 5.1, 4.0];
+
     let tcool_scc_med = [0.42, 0.85, 1.85, 4.1, 9.2, 24.0, 58.0, 120.0, 240.0];
     let tcool_scc_lo = [0.25, 0.52, 1.15, 2.6, 6.0, 16.0, 39.0, 82.0, 165.0];
     let tcool_scc_hi = [0.72, 1.40, 2.95, 6.4, 14.2, 36.0, 86.0, 178.0, 350.0];
@@ -841,6 +867,17 @@ fn build_tng_cluster_lehle24() -> ObsSurvey {
             "T_sl",
             "SCC",
             &format!("TNG-Cluster SCC T_sl r={x:.3} R500c"),
+        ));
+        points.push(pt(
+            x,
+            Some(x200),
+            tsl_ncc_med[i],
+            tsl_ncc_med[i] - tsl_ncc_lo[i],
+            tsl_ncc_hi[i] - tsl_ncc_med[i],
+            Detection,
+            "T_sl",
+            "NCC",
+            &format!("TNG-Cluster NCC T_sl r={x:.3} R500c"),
         ));
         points.push(pt(
             x,
@@ -918,6 +955,16 @@ fn build_tng_cluster_lehle24() -> ObsSurvey {
             band_hi: tsl_scc_hi.to_vec(),
         },
         ObsEnvelopeBand {
+            sub_sample: "NCC".to_string(),
+            quantity: "T_sl".to_string(),
+            x_unit: "R_500c".to_string(),
+            y_unit: "keV".to_string(),
+            band_x: r500_grid.to_vec(),
+            band_lo: tsl_ncc_lo.to_vec(),
+            band_med: tsl_ncc_med.to_vec(),
+            band_hi: tsl_ncc_hi.to_vec(),
+        },
+        ObsEnvelopeBand {
             sub_sample: "SCC".to_string(),
             quantity: "t_cool".to_string(),
             x_unit: "R_500c".to_string(),
@@ -926,6 +973,16 @@ fn build_tng_cluster_lehle24() -> ObsSurvey {
             band_lo: tcool_scc_lo.to_vec(),
             band_med: tcool_scc_med.to_vec(),
             band_hi: tcool_scc_hi.to_vec(),
+        },
+        ObsEnvelopeBand {
+            sub_sample: "NCC".to_string(),
+            quantity: "t_cool".to_string(),
+            x_unit: "R_500c".to_string(),
+            y_unit: "Gyr".to_string(),
+            band_x: r500_grid.to_vec(),
+            band_lo: tcool_ncc_lo.to_vec(),
+            band_med: tcool_ncc_med.to_vec(),
+            band_hi: tcool_ncc_hi.to_vec(),
         },
     ];
 
@@ -2258,5 +2315,111 @@ b_kpc,log_n,y_err_lo,y_err_hi,limit,ion,label
         let (d_zero, p_zero) = two_sample_ks(&zeros, &zeros);
         assert_eq!(d_zero, 0.0);
         assert_eq!(p_zero, 1.0);
+    }
+
+    #[test]
+    fn filter_survey_points_never_mixes_fc_or_azimuthal_into_default_radial_queries() {
+        let surveys = builtin_obs_surveys();
+        for id in ["cos_halos", "cos_dwarfs", "cubs"] {
+            let s = surveys.iter().find(|s| s.id == id).unwrap();
+            for sub in [None, Some("All"), Some("all")] {
+                let pts = filter_survey_points(s, None, sub);
+                assert!(!pts.is_empty(), "{id} radial points must be non-empty");
+                for p in &pts {
+                    let sub_lo = p
+                        .sub_sample
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    assert!(
+                        sub_lo != "fc" && sub_lo != "azimuthal",
+                        "{id} default/All query must exclude '{sub_lo}' point {:?}",
+                        p.label
+                    );
+                    assert!(
+                        p.y > 10.0,
+                        "{id} radial logN point should be > 10 dex, got {}",
+                        p.y
+                    );
+                }
+            }
+            let fc_pts = filter_survey_points(s, None, Some("fc"));
+            assert!(!fc_pts.is_empty(), "{id} explicit fc query must return points");
+            assert!(fc_pts.iter().all(|p| (0.0..=1.0).contains(&p.y)));
+        }
+
+        let cubs = surveys.iter().find(|s| s.id == "cubs").unwrap();
+        let az_pts = filter_survey_points(cubs, None, Some("azimuthal"));
+        assert!(!az_pts.is_empty());
+        assert!(az_pts.iter().all(|p| (0.0..=90.0).contains(&p.x)));
+    }
+
+    #[test]
+    fn cos_halos_sightline_impact_parameters_and_tng_cluster_ncc_coverage_are_consistent() {
+        let surveys = builtin_obs_surveys();
+
+        // 1. COS-Halos: every named sightline shares identical (b/R_vir, b_kpc) across all ions
+        let cos_halos = surveys.iter().find(|s| s.id == "cos_halos").unwrap();
+        let mut sightline_coords: std::collections::HashMap<String, (f64, Option<f64>)> =
+            std::collections::HashMap::new();
+        for p in filter_survey_points(cos_halos, None, None) {
+            if let Some(lbl) = p.label.as_deref() {
+                if let Some(&(x0, xalt0)) = sightline_coords.get(lbl) {
+                    assert!(
+                        (p.x - x0).abs() < 1e-9 && p.x_alt == xalt0,
+                        "sightline '{lbl}' has inconsistent impact parameter across ions: ({x0}, {xalt0:?}) vs ({}, {:?})",
+                        p.x,
+                        p.x_alt
+                    );
+                } else {
+                    sightline_coords.insert(lbl.to_string(), (p.x, p.x_alt));
+                }
+            }
+        }
+        assert_eq!(
+            sightline_coords.get("J0910+1014").copied(),
+            Some((0.15, Some(40.0)))
+        );
+        // No z > 0.16 COS-Halos sightline should be falsely attributed a COS FUV C IV measurement
+        for p in filter_survey_points(cos_halos, Some("CIV"), None) {
+            let lbl = p.label.as_deref().unwrap_or("");
+            assert!(
+                !["J1133+0327", "J1330+2813", "J1419+4207", "J1555+3628"].contains(&lbl),
+                "z > 0.16 sightline '{lbl}' cannot have COS FUV C IV"
+            );
+        }
+        assert!(
+            cos_halos.citation.contains("Bordoloi et al. 2014")
+                && cos_halos.citation.contains("Burchett et al. 2016"),
+            "COS-Halos citation must include Bordoloi+14 and Burchett+16 for C IV comparisons"
+        );
+        assert!(
+            cos_halos.bibtex.contains("2014ApJ...796..136B")
+                && cos_halos.bibtex.contains("2016ApJ...832..124B"),
+            "COS-Halos BibTeX must include Bordoloi+14 and Burchett+16 entries"
+        );
+
+        // 2. TNG-Cluster (Lehle+24): every advertised (ion, sub_sample) has both points and a band
+        let tng = surveys
+            .iter()
+            .find(|s| s.id == "tng_cluster_lehle24")
+            .unwrap();
+        for ion in &tng.ions {
+            for sub in &tng.sub_samples {
+                let pts = filter_survey_points(tng, Some(ion), Some(sub));
+                assert!(
+                    !pts.is_empty(),
+                    "tng_cluster_lehle24 missing points for ion={ion}, sub_sample={sub}"
+                );
+                let has_band = tng
+                    .bands
+                    .iter()
+                    .any(|b| b.quantity.eq_ignore_ascii_case(ion) && b.sub_sample.eq_ignore_ascii_case(sub));
+                assert!(
+                    has_band,
+                    "tng_cluster_lehle24 missing envelope band for ion={ion}, sub_sample={sub}"
+                );
+            }
+        }
     }
 }

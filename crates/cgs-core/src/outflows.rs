@@ -1957,6 +1957,30 @@ pub fn synthesize_down_the_barrel(
         is_back_or_side: bool,
     }
 
+    let cloudy_lut = match ion {
+        DtbIonId::MgII => Some(crate::ionization::FixedRedshiftCloudyLut::new(
+            redshift,
+            crate::ionization::IonizationModel::Cloudy17Fg11,
+            &[IonId::MgII],
+        )),
+        DtbIonId::SiII => Some(crate::ionization::FixedRedshiftCloudyLut::new(
+            redshift,
+            crate::ionization::IonizationModel::Cloudy17Fg11,
+            &[IonId::SiII],
+        )),
+        DtbIonId::CIV => Some(crate::ionization::FixedRedshiftCloudyLut::new(
+            redshift,
+            crate::ionization::IonizationModel::Cloudy17Fg11,
+            &[IonId::CIV],
+        )),
+        DtbIonId::OVI => Some(crate::ionization::FixedRedshiftCloudyLut::new(
+            redshift,
+            crate::ionization::IonizationModel::Cloudy17Fg11,
+            &[IonId::OVI],
+        )),
+        DtbIonId::NaID => None,
+    };
+
     let parcels: Vec<IonParcel> = (0..n_cells)
         .into_par_iter()
         .filter_map(|i| {
@@ -1967,22 +1991,9 @@ pub fn synthesize_down_the_barrel(
             if r < 0.3 || r > r_max {
                 return None;
             }
-            let nh = (snap.nh_cm3[i] as f64).max(0.0);
-            let temp = (snap.temp_k[i] as f64).max(10.0);
-            let z_zsun = (snap.metallicity_zsun[i] as f64).clamp(1.0e-3, 10.0);
-            let x_hi = if matches!(ion, DtbIonId::NaID) {
-                snap.neutral_fraction(i)
-            } else {
-                0.0
-            };
-            let n_ion = dtb_ion_number_density(ion, nh, temp, z_zsun, x_hi, redshift);
-            if n_ion < 1.0e-12 {
-                return None;
-            }
             let rel = [dx, dy, dz];
             let u = dot3(rel, e1);
             let v = dot3(rel, e2);
-            let s = dot3(rel, n_obs);
 
             // Physical cell volume $V_i = m_i / \rho_i$ [kpc^3] (matching `projections.rs` & `fits_export.rs`).
             let vol_kpc3 = cell_volume_kpc3(snap, i);
@@ -1994,11 +2005,34 @@ pub fn synthesize_down_the_barrel(
                 .max(MIN_KERNEL_SUPPORT_RCELL * r_cell_kpc)
                 .max(1.0e-3);
 
-            // Only keep cells that can intersect the continuum aperture or P-Cygni scattering halo
+            // Cull cells outside the continuum aperture and P-Cygni scattering halo BEFORE
+            // paying the CLOUDY LUT / neutral_fraction evaluation cost.
             let r_perp = (u * u + v * v).sqrt();
             if r_perp > r_ap_kpc * 4.5 + h_eff {
                 return None;
             }
+
+            let nh = (snap.nh_cm3[i] as f64).max(0.0);
+            let temp = (snap.temp_k[i] as f64).max(10.0);
+            let z_zsun = (snap.metallicity_zsun[i] as f64).clamp(1.0e-3, 10.0);
+            let n_ion = match (ion, cloudy_lut.as_ref()) {
+                (DtbIonId::MgII, Some(lut)) => lut.ion_number_density(IonId::MgII, nh, temp, z_zsun),
+                (DtbIonId::SiII, Some(lut)) => lut.ion_number_density(IonId::SiII, nh, temp, z_zsun),
+                (DtbIonId::CIV, Some(lut)) => lut.ion_number_density(IonId::CIV, nh, temp, z_zsun),
+                (DtbIonId::OVI, Some(lut)) => lut.ion_number_density(IonId::OVI, nh, temp, z_zsun),
+                _ => {
+                    let x_hi = if matches!(ion, DtbIonId::NaID) {
+                        snap.neutral_fraction(i)
+                    } else {
+                        0.0
+                    };
+                    dtb_ion_number_density(ion, nh, temp, z_zsun, x_hi, redshift)
+                }
+            };
+            if n_ion < 1.0e-12 {
+                return None;
+            }
+            let s = dot3(rel, n_obs);
 
             let inv_h_eff2 = 1.0 / (h_eff * h_eff);
             let ion_number_kpc3 = n_ion * vol_kpc3;

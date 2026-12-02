@@ -28,7 +28,7 @@ use cgs_core::{
     voigt::{synthesize_all_16_ions, SynthesisConfig},
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
@@ -61,39 +61,13 @@ async fn read_bounded_json_file(path: &Path, max_bytes: usize) -> Result<String,
         .map_err(|e| format!("LightRay JSON '{label}' is not valid UTF-8: {e}"))
 }
 
-fn validate_local_file_path(raw: &str, allowed_exts: &[&str], label: &str) -> Result<PathBuf, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(format!("{label} path cannot be empty"));
-    }
-    if trimmed.contains('\0') {
-        return Err(format!("Invalid {label} path: contains NUL byte"));
-    }
-
-    let expanded = if trimmed == "~" {
-        let home = std::env::var("HOME").map_err(|_| "HOME environment variable is not set")?;
-        PathBuf::from(home)
-    } else if let Some(rest) = trimmed.strip_prefix("~/") {
-        let home = std::env::var("HOME").map_err(|_| "HOME environment variable is not set")?;
-        PathBuf::from(home).join(rest)
-    } else {
-        PathBuf::from(trimmed)
-    };
-
-    for comp in expanded.components() {
-        if matches!(comp, Component::ParentDir) {
-            return Err(format!(
-                "Path traversal ('..') is not permitted in {label} paths"
-            ));
-        }
-    }
-
-    let canonical = std::fs::canonicalize(&expanded).map_err(|e| {
-        format!(
-            "{label} file '{}' not found: {e}",
-            sanitized_file_label(&expanded)
-        )
-    })?;
+fn validate_local_file_path(
+    raw: &str,
+    allowed_exts: &[&str],
+    label: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let canonical = crate::security::validate_confined_local_path(raw, allowed_roots, true)?;
     if !canonical.is_file() {
         return Err(format!(
             "{label} path '{}' must be a readable file",
@@ -211,6 +185,7 @@ pub struct TridentLoadResponse {
 
 /// `POST /api/trident/load-lightray`
 pub async fn trident_load_lightray_handler(
+    State(state): State<AppState>,
     Json(mut req): Json<TridentLoadRequest>,
 ) -> Response {
     req.synthesis.num_pixels = req.synthesis.num_pixels.min(MAX_NUM_PIXELS);
@@ -250,8 +225,14 @@ pub async fn trident_load_lightray_handler(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
     {
+        let allowed_roots = crate::security::allowed_data_roots(Some(state.cache.root()), false);
         let canonical = match tokio::task::spawn_blocking(move || {
-            validate_local_file_path(&raw_path, ALLOWED_LIGHTRAY_EXTS, "LightRay")
+            validate_local_file_path(
+                &raw_path,
+                ALLOWED_LIGHTRAY_EXTS,
+                "LightRay",
+                &allowed_roots,
+            )
         })
         .await
         {
@@ -375,9 +356,15 @@ pub async fn ifu_load_handler(
         .active_ifu_gen
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         + 1;
+    let allowed_roots = crate::security::allowed_data_roots(Some(state.cache.root()), false);
     let res = tokio::task::spawn_blocking(move || -> Result<IfuLoadResponse, String> {
         let cube = if let Some(raw_path) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let canonical = validate_local_file_path(raw_path, ALLOWED_FITS_EXTS, "FITS IFU cube")?;
+            let canonical = validate_local_file_path(
+                raw_path,
+                ALLOWED_FITS_EXTS,
+                "FITS IFU cube",
+                &allowed_roots,
+            )?;
             IfuCube::from_fits_path(&canonical).map_err(|e| {
                 format!(
                     "Failed to load FITS IFU cube '{}': {e}",
@@ -1130,5 +1117,62 @@ mod tests {
         assert!(body.contains("corrupt_cube.fits"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn validate_local_file_path_blocks_outside_root_dash_and_symlink_escape() {
+        let base = crate::test_temp::unique_test_dir("cgs-w72e-interop-confinement");
+        let allowed_dir = base.join("allowed");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let inside = allowed_dir.join("ray.json");
+        let outside = outside_dir.join("secret.json");
+        let dash = allowed_dir.join("-ray.json");
+        std::fs::write(&inside, "{}").unwrap();
+        std::fs::write(&outside, "{}").unwrap();
+        std::fs::write(&dash, "{}").unwrap();
+
+        let allowed_roots = vec![std::fs::canonicalize(&allowed_dir).unwrap()];
+        assert!(validate_local_file_path(
+            inside.to_str().unwrap(),
+            ALLOWED_LIGHTRAY_EXTS,
+            "LightRay",
+            &allowed_roots
+        )
+        .is_ok());
+        assert!(validate_local_file_path(
+            outside.to_str().unwrap(),
+            ALLOWED_LIGHTRAY_EXTS,
+            "LightRay",
+            &allowed_roots
+        )
+        .unwrap_err()
+        .contains("outside allowed data roots"));
+        assert!(validate_local_file_path(
+            dash.to_str().unwrap(),
+            ALLOWED_LIGHTRAY_EXTS,
+            "LightRay",
+            &allowed_roots
+        )
+        .unwrap_err()
+        .contains("'-'"));
+
+        #[cfg(unix)]
+        {
+            let link = allowed_dir.join("escape.json");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(validate_local_file_path(
+                link.to_str().unwrap(),
+                ALLOWED_LIGHTRAY_EXTS,
+                "LightRay",
+                &allowed_roots
+            )
+            .unwrap_err()
+            .contains("outside allowed data roots"));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

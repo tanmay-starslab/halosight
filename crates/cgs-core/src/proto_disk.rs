@@ -1503,7 +1503,13 @@ pub fn synthesize_proto_disk(req: &ProtoDiskRequest) -> ProtoDiskResult {
         let b_nu = planck_b_nu_cgs(freq_ghz, t_k);
         let i_nu_cgs = b_nu * (1.0 - (-tau_nu).exp());
         let i_mjy_beam = (i_nu_cgs * omega_beam_sr / JY_CGS) * 1.0e3;
-        let tb_k = t_k * (1.0 - (-tau_nu).exp());
+        let nu_hz = freq_ghz * 1.0e9;
+        let tb_k = if i_nu_cgs > 1.0e-30 {
+            let pre = 2.0 * H_PLANCK_CGS * nu_hz.powi(3) / (C_LIGHT_CGS * C_LIGHT_CGS);
+            (H_PLANCK_CGS * nu_hz) / (K_B_CGS * (pre / i_nu_cgs).ln_1p())
+        } else {
+            0.0
+        };
 
         radial_profile.push(DiskRadialPoint {
             r_au: r,
@@ -2284,5 +2290,47 @@ mod tests {
         for (a, b) in direct.iter().zip(shared.iter()) {
             assert!((a - b).abs() < 1e-15);
         }
+    }
+
+    #[test]
+    fn test_brightness_temperature_uses_exact_planck_inversion_at_alma_band7() {
+        let req = ProtoDiskRequest {
+            preset: ProtoDiskPreset::TwHya,
+            band: AlmaBand::Band7, // ALMA Band 7 (~345.8 GHz): h*nu/k_B = 16.6 K
+            grid_size: 48,
+            n_radial: 64,
+            ..Default::default()
+        };
+        let res = synthesize_proto_disk(&req);
+        let freq_ghz = req.band.freq_ghz();
+        let nu_hz = freq_ghz * 1.0e9;
+        let pre = 2.0 * H_PLANCK_CGS * nu_hz.powi(3) / (C_LIGHT_CGS * C_LIGHT_CGS);
+        let mut saw_cold_outer = false;
+        for p in &res.radial_profile {
+            let b_nu = planck_b_nu_cgs(freq_ghz, p.t_mid_k);
+            let i_nu = b_nu * (1.0 - (-p.tau_nu).exp());
+            if i_nu > 1.0e-30 {
+                // Exact unclamped Planck evaluation at tb_k (planck_b_nu_cgs clamps T >= 2.73 K)
+                let x_tb = (H_PLANCK_CGS * nu_hz) / (K_B_CGS * p.tb_k);
+                let b_nu_tb = pre / x_tb.exp_m1();
+                let rel = (b_nu_tb - i_nu).abs() / i_nu;
+                assert!(
+                    rel < 1.0e-10,
+                    "Planck brightness temperature inversion mismatch at r={} AU: rel={rel:.3e}",
+                    p.r_au
+                );
+                if p.t_mid_k < 20.0 && p.tau_nu > 1.0e-4 && p.tau_nu < 2.0 {
+                    saw_cold_outer = true;
+                    let rj_approx = p.t_mid_k * (1.0 - (-p.tau_nu).exp());
+                    assert!(
+                        p.tb_k > rj_approx * 1.1,
+                        "Cold outer disk Band 7 T_b ({:.3} K) must exceed naive RJ approx ({:.3} K)",
+                        p.tb_k,
+                        rj_approx
+                    );
+                }
+            }
+        }
+        assert!(saw_cold_outer, "Expected at least one cold outer optically-thin Band 7 bin");
     }
 }

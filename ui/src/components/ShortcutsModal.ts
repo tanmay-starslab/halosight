@@ -1,3 +1,4 @@
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -451,9 +452,8 @@ export class ShortcutsModal {
   private handleKeyDown(e: KeyboardEvent): void {
     if (!this.openState) return;
 
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
+    if (e.key === 'Escape' && !e.defaultPrevented) {
+      consumeEscapeEvent(e);
       this.close();
       return;
     }

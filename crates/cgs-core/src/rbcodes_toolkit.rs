@@ -1312,7 +1312,9 @@ fn measure_ew_aodm_kinematics(
             sat_count += 1;
         }
         let f_eff = norm_flux[i].clamp(floor, 1.5);
-        let tau = (-f_eff.ln()).max(0.0);
+        // Allow signed apparent optical depth tau_a = -ln(f_eff) during integration so
+        // continuum noise fluctuations cancel unbiasedly rather than rectifying into a positive bias.
+        let tau = -f_eff.ln();
         if tau > max_tau_a {
             max_tau_a = tau;
         }
@@ -1759,23 +1761,12 @@ fn try_run_python_rbcodes_bridge(
     });
     let payload_bytes = serde_json::to_vec(&payload).ok()?;
 
-    let tmp_path = std::env::temp_dir().join(format!(
-        "cgs-rbcodes-bridge-{}-{}.json",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    std::fs::write(&tmp_path, payload_bytes).ok()?;
-
     let bridge_script = r#"
 import json, math, sys
 import numpy as np
 from rbcodes.GUIs.rb_spec import rb_spec
 
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    cfg = json.load(fh)
+cfg = json.load(sys.stdin)
 
 spec = rb_spec.from_data(
     np.asarray(cfg["wave"], dtype=float),
@@ -1821,15 +1812,15 @@ print(json.dumps(out))
 "#;
 
     let mut cmd = Command::new("python3");
-    cmd.args(["-c", bridge_script]).arg(&tmp_path);
+    cmd.args(["-c", bridge_script]);
 
-    let probed = crate::subprocess_probe::run_bounded_command_timeout(
+    let probed = crate::subprocess_probe::run_bounded_command_with_stdin_timeout(
         &mut cmd,
+        payload_bytes,
         Duration::from_secs(15),
         crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
         crate::subprocess_probe::DEFAULT_PROBE_MAX_STDERR_BYTES,
     );
-    let _ = std::fs::remove_file(&tmp_path);
 
     let output = probed.ok()?;
     if !output.status.success() {
@@ -2195,6 +2186,40 @@ mod tests {
         };
         let res = run_rbcodes_toolkit(&req).expect("run with prefer_python_bridge should succeed");
         assert_ne!(res.engine_used, "native_rust_rbcodes_verified_bridge_available");
+    }
+
+    #[test]
+    fn aodm_signed_tau_does_not_rectify_zero_mean_continuum_noise() {
+        // Construct a symmetric pure-continuum spectrum with alternating +/-10% noise
+        // around flux = 1.0 (zero net absorption). With signed tau_a = -ln(f_eff),
+        // positive and negative optical depths cancel so col_n stays at/below the 3-sigma limit
+        // instead of rectifying noise into a biased positive detection.
+        let n = 160usize;
+        let rest_a = 1548.195;
+        let vel: Vec<f64> = (0..n).map(|i| -400.0 + (i as f64) * (800.0 / ((n - 1) as f64))).collect();
+        let norm_flux: Vec<f64> = (0..n)
+            .map(|i| if i % 2 == 0 { 1.05 } else { 1.0 / 1.05 })
+            .collect();
+        let norm_err = vec![0.05; n];
+        let cont_mask: Vec<bool> = vel.iter().map(|&v| v < -100.0 || v > 100.0).collect();
+        let (m, _, _) = measure_ew_aodm_kinematics(
+            &vel,
+            &norm_flux,
+            &norm_err,
+            &cont_mask,
+            rest_a,
+            0.1908,
+            -100.0,
+            100.0,
+        );
+        // Net integrated column should be ~0, so log_n_aodm falls back to the 3-sigma upper limit
+        // (and log_n_aodm_err == 0.0 for upper limit).
+        assert!(
+            (m.log_n_aodm - m.log_n_3sigma).abs() < 1.0e-6,
+            "symmetric continuum noise must not rectify into a positive AODM detection: logN={}, 3sig={}",
+            m.log_n_aodm,
+            m.log_n_3sigma
+        );
     }
 
     #[test]

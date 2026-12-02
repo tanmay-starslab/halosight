@@ -11,7 +11,7 @@
 
 use crate::absorbers::{default_log_n_min, spice_extract, Absorber, SpiceConfig};
 use crate::ionization::{
-    all_16_ion_densities_with_model, IonId, IonizationModel, ALL_IONS, NUM_IONS,
+    IonId, IonizationModel, ALL_IONS, NUM_IONS,
 };
 use crate::kinematics::wilson_ci68;
 use crate::raycast::{
@@ -1115,6 +1115,7 @@ pub fn cast_sightline_survey(
 
     let z_red = snapshot.meta.redshift;
     let model = cfg.ionization_model;
+    let cloudy_lut = crate::ionization::FixedRedshiftCloudyLut::new(z_red, model, &ALL_IONS);
     let dir = plan.disk_frame[1];
     let length_kpc = plan.length_kpc;
 
@@ -1148,7 +1149,7 @@ pub fn cast_sightline_survey(
                 }
                 let dl_cm = dl_kpc * KPC_TO_CM;
                 total_nh_cm2 += nh * dl_cm;
-                let dens = all_16_ion_densities_with_model(nh, temp, z_met, z_red, model);
+                let dens = cloudy_lut.all_16_ion_densities(nh, temp, z_met);
                 for k in 0..NUM_IONS {
                     col_cm2[k] += dens[k] * dl_cm;
                 }
@@ -1263,6 +1264,7 @@ pub fn cast_survey_absorber_catalog(
     }
 
     let z_red = snapshot.meta.redshift;
+    let cloudy_lut = crate::ionization::FixedRedshiftCloudyLut::new(z_red, model, &ALL_IONS);
     let dir = plan.disk_frame[1];
     let length_kpc = plan.length_kpc;
 
@@ -1304,8 +1306,7 @@ pub fn cast_survey_absorber_catalog(
                 let dl_cm = dl_kpc * KPC_TO_CM;
                 covered_path_kpc += dl_kpc;
                 total_nh_cm2 += nh * dl_cm;
-                let ion_densities =
-                    all_16_ion_densities_with_model(nh, temp, z_met, z_red, model);
+                let ion_densities = cloudy_lut.all_16_ion_densities(nh, temp, z_met);
                 for k in 0..NUM_IONS {
                     col_cm2[k] += ion_densities[k] * dl_cm;
                 }
