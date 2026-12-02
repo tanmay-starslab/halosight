@@ -24,7 +24,7 @@ describe('toolkitGlassIcons (Pack I3 — 30 Dual-Engine Toolkits)', () => {
       assert.ok(svg.includes('height="30"'), `Expected height="30" for toolkit "${spec.id}"`);
     }
     assert.deepEqual(missing, []);
-    assert.equal(Object.keys(TOOLKIT_GLASS_ICONS).length, 43);
+    assert.equal(Object.keys(TOOLKIT_GLASS_ICONS).length, 45);
   });
 
   it('resolves deepLinkLabId and catalog aliases for every registered toolkit', () => {

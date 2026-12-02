@@ -120,9 +120,9 @@ describe('ExternalToolkitSpec registry', () => {
     assert.equal(normalizeToolkitId('bagpipes-toolkit'), 'bagpipes');
   });
 
-  it('has zero duplicate IDs across all 43 toolkits and round-trips every deepLinkLabId and *-toolkit alias', () => {
+  it('has zero duplicate IDs across all 45 toolkits and round-trips every deepLinkLabId and *-toolkit alias', () => {
     const combined = [...FLAGSHIP_TOOLKIT_SPECS, ...EXTENDED_TOOLKIT_SPECS];
-    assert.equal(combined.length, 43, 'Expected all 43 Dual-Engine toolkits across flagship + extended');
+    assert.equal(combined.length, 45, 'Expected all 45 Dual-Engine toolkits across flagship + extended');
 
     const seenIds = new Set<string>();
     for (const spec of combined) {
@@ -140,7 +140,7 @@ describe('ExternalToolkitSpec registry', () => {
         `Alias "${spec.id}-toolkit" must normalize to "${spec.id}"`,
       );
     }
-    assert.equal(getToolkitRegistry().length, 43);
+    assert.equal(getToolkitRegistry().length, 45);
 
     const explicitAliases: ReadonlyArray<readonly [string, string]> = [
       ['cloudy-toolkit', 'cloudy'],
@@ -217,11 +217,12 @@ describe('ExternalToolkitSpec registry', () => {
     }
 
     assert.equal(getToolkitRegistry().length, PLANNED_TOOLKIT_CAPACITY);
-    assert.equal(normalizeToolkitId(`PLANNED-TOOLKIT-${PLANNED_TOOLKIT_CAPACITY}`), `planned-toolkit-${PLANNED_TOOLKIT_CAPACITY}`);
-    assert.equal(getToolkitById(`planned-toolkit-${PLANNED_TOOLKIT_CAPACITY}`)?.externalCodeName, `ExternalCode ${PLANNED_TOOLKIT_CAPACITY}`);
+    const lastSlotId = `planned-toolkit-${PLANNED_TOOLKIT_CAPACITY}`;
+    assert.equal(normalizeToolkitId(lastSlotId.toUpperCase()), lastSlotId);
+    assert.equal(getToolkitById(lastSlotId)?.externalCodeName, `ExternalCode ${PLANNED_TOOLKIT_CAPACITY}`);
 
-    assert.equal(unregisterToolkitSpec(`planned-toolkit-${PLANNED_TOOLKIT_CAPACITY}`), true);
-    assert.equal(getToolkitById(`planned-toolkit-${PLANNED_TOOLKIT_CAPACITY}`), null);
+    assert.equal(unregisterToolkitSpec(lastSlotId), true);
+    assert.equal(getToolkitById(lastSlotId), null);
 
     assert.throws(() => {
       registerToolkitSpec({
@@ -235,7 +236,7 @@ describe('ExternalToolkitSpec registry', () => {
     assert.equal(filterToolkitSpecs('').length, getToolkitRegistry().length);
     assert.equal(filterToolkitSpecs('voigt absorber').map((s) => s.id).join(','), 'vpfit');
     assert.equal(filterToolkitSpecs('sersic').map((s) => s.id).join(','), 'galfit');
-    assert.equal(filterToolkitSpecs('fsps sed').map((s) => s.id).join(','), 'prospector');
+    assert.equal(filterToolkitSpecs('fsps sed').map((s) => s.id).join(','), 'prospector,powderday');
     assert.equal(filterToolkitSpecs('kippenhahn mesa').map((s) => s.id).join(','), 'mesa');
     assert.equal(filterToolkitSpecs('kron photo-z').map((s) => s.id).join(','), 'eazy-sextractor');
     assert.equal(normalizeToolkitId('eazy'), 'eazy-sextractor');

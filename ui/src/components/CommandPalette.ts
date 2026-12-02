@@ -206,11 +206,13 @@ export interface CommandPaletteActions {
   onOpenPianistpyToolkit?: () => void;
   onOpenAgamaToolkit?: () => void;
   onOpenLinetoolsToolkit?: () => void;
+  onOpenRascasToolkit?: () => void;
   onOpenSmartToolkit?: () => void;
   onOpenThorToolkit?: () => void;
   onOpenGizmoFireToolkit?: () => void;
   onOpenHalotoolsToolkit?: () => void;
   onOpenHaloxToolkit?: () => void;
+  onOpenPowderdayToolkit?: () => void;
   onOpenGrizliToolkit?: () => void;
   onOpenLenstronomyToolkit?: () => void;
   onOpenMesaToolkit?: () => void;
@@ -1169,6 +1171,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'RASCAS / COLT Resonant-Line MCRT & Mock IFU',
+      'Dual-Engine Toolkit — Michel-Dansac+20 / Smith+15 Lyα, Mg II, C IV CGM halos, MUSE/KCWI cubes, moment maps & f_esc',
+      'rascas colt mcrt lya lyman alpha mgii civ muse kcwi ifu cube moment map escape fraction cgm halo',
+      31,
+      () => this.extraActions.onOpenRascasToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'SMART JWST RT-SED MCMC Fitter',
       'Dual-Engine Toolkit — Radiative-transfer starburst, AGN torus, and cirrus-host Bayesian MCMC SED fitting across z = 0..15',
       'smart jwst nircam miri alma hst radiative transfer sed mcmc agn torus starburst cirrus silicate cygnus',
@@ -1210,6 +1221,15 @@ export class CommandPalette {
       'halox jax autodiff toolkit dual engine hmf tinker08 tinker10 bias concentration diemer19 dutton14 sigma8 omega_m sensitivity',
       31,
       () => this.extraActions.onOpenHaloxToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Powderday / Firefly Dust-RT & Spectral Inversion Toolkit',
+      'Dual-Engine Toolkit — FIRE-2/TNG/GIZMO FSPS SEDs, 3D dust-RT T_dust(r), UV/Optical/JWST/ALMA mock images & Firefly chi-squared inversion',
+      'powderday firefly dust radiative transfer fsps fire2 tng gizmo jwst alma pah sed inversion age metallicity',
+      31,
+      () => this.extraActions.onOpenPowderdayToolkit?.(),
     );
     this.pushItem(
       items,

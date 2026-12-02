@@ -38,6 +38,7 @@ pub mod grizli_toolkit_api;
 pub mod gw_smbh_api;
 pub mod habitability_api;
 pub mod halox_toolkit_api;
+pub mod powderday_toolkit_api;
 pub mod history_api;
 pub mod igm_eor_api;
 pub mod interop_api;
@@ -78,6 +79,7 @@ pub mod security;
 pub mod pyneb_toolkit_api;
 pub mod radio_api;
 pub mod ramses_toolkit_api;
+pub mod rascas_toolkit_api;
 pub mod rebound_toolkit_api;
 pub mod regions_api;
 pub mod reionization_api;
@@ -1572,6 +1574,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/halox/run",
             post(halox_toolkit_api::halox_run_handler),
         )
+        // External Astronomy Toolkits: Powderday / Firefly 3D Dust-RT & Full-Spectrum Inversion Studio
+        .route(
+            "/api/toolkits/powderday/status",
+            get(powderday_toolkit_api::powderday_status_handler),
+        )
+        .route(
+            "/api/toolkits/powderday/run",
+            post(powderday_toolkit_api::powderday_run_handler),
+        )
         // External Astronomy Toolkits: grizli JWST/HST Slitless Grism Studio (gbrammer/grizli)
         .route(
             "/api/toolkits/grizli/status",
@@ -1679,6 +1690,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/voigtfit/run",
             post(voigtfit_toolkit_api::voigtfit_run_handler),
+        )
+        // Dual-Engine RASCAS / COLT Cosmological Resonant-Line MCRT & Mock MUSE/KCWI IFU Studio
+        .route(
+            "/api/toolkits/rascas/status",
+            get(rascas_toolkit_api::rascas_status_handler),
+        )
+        .route(
+            "/api/toolkits/rascas/run",
+            post(rascas_toolkit_api::rascas_run_handler),
         )
         // Dual-Engine THOR Voronoi Monte Carlo Radiative Transfer Studio (Byrohl & Nelson 2023)
         .route(

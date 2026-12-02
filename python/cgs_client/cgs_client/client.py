@@ -107,6 +107,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "msaexp",
     "phoebe",
     "pianistpy",
+    "powderday",
     "ppxf",
     "prospector",
     "pyigm",
@@ -114,6 +115,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "pyneb",
     "radex",
     "ramses",
+    "rascas",
     "rbcodes",
     "rebound",
     "rockstar",
@@ -1333,6 +1335,20 @@ class CgsClient:
         body.update(kwargs)
         return self.toolkit_run("halox", body)
 
+    def powderday_status(self) -> dict[str, Any]:
+        """Query Dual-Engine Powderday/Firefly native dust-RT and optional Python bridge status."""
+        return self.toolkit_status("powderday")
+
+    def powderday_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine Powderday/Firefly 3D dust-RT, mock imaging, and Firefly full-spectrum inversion."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("powderday", body)
+
     def grizli_status(self) -> dict[str, Any]:
         """Query Dual-Engine grizli JWST/HST slitless grism bridge readiness (`GET /api/toolkits/grizli/status`)."""
         return self.toolkit_status("grizli")
@@ -1416,6 +1432,20 @@ class CgsClient:
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("linetools", body)
+
+    def rascas_status(self) -> dict[str, Any]:
+        """Check Dual-Engine RASCAS/COLT availability (`GET /api/toolkits/rascas/status`)."""
+        return self.toolkit_status("rascas")
+
+    def run_rascas(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine RASCAS/COLT resonant-line MCRT & mock MUSE/KCWI IFU cube synthesis (`POST /api/toolkits/rascas/run`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("rascas", body)
 
     def smart_status(self) -> dict[str, Any]:
         """Check Dual-Engine SMART availability (`GET /api/toolkits/smart/status`)."""

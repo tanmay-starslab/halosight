@@ -41,6 +41,7 @@ export type LabHubActionKey =
   | 'onOpenSwiftToolkit'
   | 'onOpenHalotoolsToolkit'
   | 'onOpenHaloxToolkit'
+  | 'onOpenPowderdayToolkit'
   | 'onOpenGalpyToolkit'
   | 'onOpenGalapyToolkit'
   | 'onOpenRbcodesToolkit'
@@ -51,6 +52,7 @@ export type LabHubActionKey =
   | 'onOpenPianistpyToolkit'
   | 'onOpenAgamaToolkit'
   | 'onOpenLinetoolsToolkit'
+  | 'onOpenRascasToolkit'
   | 'onOpenSmartToolkit'
   | 'onOpenThorToolkit'
   | 'onOpenScalingExplorer'
@@ -388,6 +390,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['halox', 'jax', 'autodiff', 'hmf', 'tinker08', 'tinker10', 'bias', 'concentration', 'diemer19', 'dutton14', 'sigma8', 'omega_m', 'sensitivity'],
   },
   {
+    id: 'powderday',
+    actionKey: 'onOpenPowderdayToolkit',
+    title: 'Powderday / Firefly Dust-RT Studio',
+    description: 'Hydro-snapshot FSPS SEDs, 3D dust radiative equilibrium T_dust(r), UV/Optical/JWST/ALMA mock images, and Firefly full-spectrum inversion.',
+    category: 'galaxy-ism',
+    icon: 'compare',
+    keywords: ['powderday', 'firefly', 'dust', 'radiative transfer', 'fsps', 'fire2', 'tng', 'gizmo', 'jwst', 'alma', 'pah', 'sed', 'inversion', 'age', 'metallicity'],
+  },
+  {
     id: 'msaexp',
     actionKey: 'onOpenMsaexpToolkit',
     title: 'msaexp JWST NIRSpec MSA Studio',
@@ -431,6 +442,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['linetools', 'pypeit', 'morton', 'cashman', 'aodm', 'equivalent width', 'velocity stack', 'abssystem', 'cgm', 'dla', 'doublet'],
+  },
+  {
+    id: 'rascas',
+    actionKey: 'onOpenRascasToolkit',
+    title: 'RASCAS / COLT Resonant-Line IFU',
+    description: 'Cosmological resonant-line MCRT (Lyα, Mg II, C IV) for CGM emission halos, mock MUSE/KCWI IFU cubes, moment maps, and f_esc.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['rascas', 'colt', 'mcrt', 'lya', 'lyman-alpha', 'mgii', 'civ', 'muse', 'kcwi', 'ifu', 'escape fraction', 'cgm halo'],
   },
   {
     id: 'smart',
