@@ -12,12 +12,14 @@ import base64
 import collections
 import hashlib
 import json
+import math
 import os
 import re
 import socket
 import ssl
 import struct
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -35,6 +37,49 @@ MAX_WS_FRAME_BYTES = 32 * 1024 * 1024  # 32 MiB cap on WebSocket frame / message
 MAX_NOTIFICATIONS = 1000
 _TOOLKIT_SLUG_RE = re.compile(r"^[a-z0-9_-]+$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+_IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
+
+
+def _is_retryable_request(method: str, headers: dict[str, str] | None = None) -> bool:
+    if method.upper() in _IDEMPOTENT_HTTP_METHODS:
+        return True
+    if headers:
+        for k, v in headers.items():
+            if k.lower() == "idempotency-key" and str(v).strip():
+                return True
+    return False
+
+
+def _validate_timeout(value: float, name: str = "timeout") -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    return val
+
+
+def _validate_no_crlf(value: str, name: str) -> str:
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"Invalid {name}: CR/LF characters are not allowed")
+    return value
+
+
+def _resolve_ssl_context(
+    ssl_context: ssl.SSLContext | None,
+    ca_bundle: str | os.PathLike[str] | None,
+) -> ssl.SSLContext | None:
+    if ssl_context is not None:
+        return ssl_context
+    bundle = ca_bundle if ca_bundle is not None else os.environ.get("CGS_CA_BUNDLE")
+    if bundle:
+        return ssl.create_default_context(cafile=os.fspath(bundle))
+    return None
+
+
+def _json_dumps_strict(obj: Any) -> str:
+    return json.dumps(obj, allow_nan=False)
 
 CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "arepo-sublink",
@@ -168,7 +213,14 @@ class LiveRpcError(RuntimeError):
 class _StdlibWebSocket:
     """Minimal zero-dependency RFC 6455 client WebSocket over stdlib `socket`/`ssl`."""
 
-    def __init__(self, ws_url: str, token: str | None = None, timeout: float = 15.0) -> None:
+    def __init__(
+        self,
+        ws_url: str,
+        token: str | None = None,
+        timeout: float = 15.0,
+        *,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
         parsed = urllib.parse.urlparse(ws_url)
         if parsed.scheme not in ("ws", "wss"):
             raise ValueError(f"Expected ws:// or wss:// URL, got {ws_url!r}")
@@ -180,7 +232,8 @@ class _StdlibWebSocket:
             path = f"{path}?{parsed.query}"
         self.path = path
         self.token = token
-        self.timeout = timeout
+        self.timeout = _validate_timeout(timeout, "timeout")
+        self.ssl_context = ssl_context
         self._sock: socket.socket | None = None
         self._buf = bytearray()
 
@@ -205,7 +258,8 @@ class _StdlibWebSocket:
         self._sock = sock
         try:
             if self.scheme == "wss":
-                sock = ssl.create_default_context().wrap_socket(sock, server_hostname=self.host)
+                ctx = self.ssl_context if self.ssl_context is not None else ssl.create_default_context()
+                sock = ctx.wrap_socket(sock, server_hostname=self.host)
                 self._sock = sock
             sock.settimeout(self.timeout)
 
@@ -214,9 +268,10 @@ class _StdlibWebSocket:
                 hashlib.sha1((sec_key + _WS_MAGIC).encode("ascii")).digest()
             ).decode("ascii")
 
+            host_hdr = f"[{self.host}]" if ":" in self.host else self.host
             headers = [
                 f"GET {self.path} HTTP/1.1",
-                f"Host: {self.host}:{self.port}",
+                f"Host: {host_hdr}:{self.port}",
                 "Upgrade: websocket",
                 "Connection: Upgrade",
                 f"Sec-WebSocket-Key: {sec_key}",
@@ -406,20 +461,35 @@ class CgsClient:
         *,
         token: str | None = None,
         timeout: float = 30.0,
+        ssl_context: ssl.SSLContext | None = None,
+        ca_bundle: str | os.PathLike[str] | None = None,
+        max_retries: int = 0,
+        retry_backoff_s: float = 0.25,
     ) -> None:
         raw_url = base_url if base_url is not None else os.environ.get("CGS_URL", "http://127.0.0.1:8790")
         self.base_url = validate_base_url(raw_url)
         if token is not None:
-            self.token: str | None = token or None
+            resolved_token: str | None = token or None
         else:
-            self.token = os.environ.get("CGS_AUTH_TOKEN") or os.environ.get("CGS_LIVE_TOKEN") or None
-        self.timeout = timeout
+            resolved_token = os.environ.get("CGS_AUTH_TOKEN") or os.environ.get("CGS_LIVE_TOKEN") or None
+        self.token: str | None = _validate_no_crlf(resolved_token, "token") if resolved_token is not None else None
+        self.timeout = _validate_timeout(timeout, "timeout")
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+            raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
+        self.max_retries = max_retries
+        if isinstance(retry_backoff_s, bool) or not math.isfinite(float(retry_backoff_s)) or float(retry_backoff_s) < 0.0:
+            raise ValueError(f"retry_backoff_s must be a non-negative finite number, got {retry_backoff_s!r}")
+        self.retry_backoff_s = float(retry_backoff_s)
+        self._ssl_context = _resolve_ssl_context(ssl_context, ca_bundle)
         self._ws: _StdlibWebSocket | None = None
         self._rpc_id = 1
         self.notifications: collections.deque[dict[str, Any]] = collections.deque(
             maxlen=MAX_NOTIFICATIONS
         )
-        self._opener = urllib.request.build_opener(_SameOriginRedirectHandler)
+        handlers: list[Any] = [_SameOriginRedirectHandler]
+        if self._ssl_context is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=self._ssl_context))
+        self._opener = urllib.request.build_opener(*handlers)
 
     def close(self) -> None:
         if self._ws is not None:
@@ -436,8 +506,10 @@ class CgsClient:
         parsed = urllib.parse.urlparse(self.base_url)
         scheme = "wss" if parsed.scheme == "https" else "ws"
         host = parsed.hostname or "127.0.0.1"
+        host_fmt = f"[{host}]" if ":" in host else host
         port = f":{parsed.port}" if parsed.port else ""
-        return f"{scheme}://{host}{port}/ws/live"
+        base_path = parsed.path.rstrip("/")
+        return f"{scheme}://{host_fmt}{port}{base_path}/ws/live"
 
     def _request_json(
         self,
@@ -456,31 +528,59 @@ class CgsClient:
         data: bytes | None = None
         if body is not None:
             headers["Content-Type"] = "application/json"
-            data = json.dumps(body, allow_nan=False).encode("utf-8")
+            data = _json_dumps_strict(body).encode("utf-8")
         if self.token:
+            _validate_no_crlf(self.token, "token")
             headers["Authorization"] = f"Bearer {self.token}"
 
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with self._opener.open(req, timeout=self.timeout) as resp:
-                raw = _read_bounded(resp, MAX_RESPONSE_BYTES)
-                return json.loads(raw.decode("utf-8")) if raw else {}
-        except urllib.error.HTTPError as exc:
-            raw_bytes = exc.read(MAX_RESPONSE_BYTES) if exc.fp is not None else b""
-            raw_err = raw_bytes.decode("utf-8", errors="replace")
+        can_retry = _is_retryable_request(method, headers)
+        attempt = 0
+        while True:
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
             try:
-                err_payload = json.loads(raw_err)
-                msg = str(err_payload.get("error", raw_err))
-            except Exception:  # noqa: BLE001
-                err_payload = raw_err
-                msg = raw_err or str(exc.reason)
-            raise CgsError(exc.code, msg, err_payload) from exc
-        except urllib.error.URLError as exc:
-            raise CgsError(0, f"Unable to reach HaloSight at {url}: {exc.reason}") from exc
-        except (TimeoutError, OSError) as exc:
-            raise CgsError(0, f"Transport error reaching HaloSight at {url}: {exc}") from exc
-        except json.JSONDecodeError as exc:
-            raise CgsError(0, f"Invalid JSON response from HaloSight at {url}: {exc}") from exc
+                with self._opener.open(req, timeout=self.timeout) as resp:
+                    raw = _read_bounded(resp, MAX_RESPONSE_BYTES)
+                    return json.loads(raw.decode("utf-8")) if raw else {}
+            except urllib.error.HTTPError as exc:
+                try:
+                    raw_bytes = exc.read(MAX_RESPONSE_BYTES) if exc.fp is not None else b""
+                finally:
+                    try:
+                        exc.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                if can_retry and exc.code in _TRANSIENT_HTTP_STATUSES and attempt < self.max_retries:
+                    delay = self.retry_backoff_s * (2**attempt)
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    attempt += 1
+                    continue
+                raw_err = raw_bytes.decode("utf-8", errors="replace")
+                try:
+                    err_payload = json.loads(raw_err)
+                    msg = str(err_payload.get("error", raw_err))
+                except Exception:  # noqa: BLE001
+                    err_payload = raw_err
+                    msg = raw_err or str(exc.reason)
+                raise CgsError(exc.code, msg, err_payload) from exc
+            except urllib.error.URLError as exc:
+                if can_retry and attempt < self.max_retries:
+                    delay = self.retry_backoff_s * (2**attempt)
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    attempt += 1
+                    continue
+                raise CgsError(0, f"Unable to reach HaloSight at {url}: {exc.reason}") from exc
+            except (TimeoutError, OSError) as exc:
+                if can_retry and attempt < self.max_retries:
+                    delay = self.retry_backoff_s * (2**attempt)
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    attempt += 1
+                    continue
+                raise CgsError(0, f"Transport error reaching HaloSight at {url}: {exc}") from exc
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise CgsError(0, f"Invalid JSON response from HaloSight at {url}: {exc}") from exc
 
     def _request_bytes(
         self,
@@ -500,32 +600,65 @@ class CgsClient:
         data: bytes | None = None
         if body is not None:
             headers["Content-Type"] = "application/json"
-            data = json.dumps(body, allow_nan=False).encode("utf-8")
+            data = _json_dumps_strict(body).encode("utf-8")
         if self.token:
+            _validate_no_crlf(self.token, "token")
             headers["Authorization"] = f"Bearer {self.token}"
 
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with self._opener.open(req, timeout=self.timeout) as resp:
-                return _read_bounded(resp, MAX_RESPONSE_BYTES)
-        except urllib.error.HTTPError as exc:
-            raw_bytes = exc.read(MAX_RESPONSE_BYTES) if exc.fp is not None else b""
-            raw_err = raw_bytes.decode("utf-8", errors="replace")
+        can_retry = _is_retryable_request(method, headers)
+        attempt = 0
+        while True:
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
             try:
-                err_payload = json.loads(raw_err)
-                msg = str(err_payload.get("error", raw_err))
-            except Exception:  # noqa: BLE001
-                err_payload = raw_err
-                msg = raw_err or str(exc.reason)
-            raise CgsError(exc.code, msg, err_payload) from exc
-        except urllib.error.URLError as exc:
-            raise CgsError(0, f"Unable to reach HaloSight at {url}: {exc.reason}") from exc
-        except (TimeoutError, OSError) as exc:
-            raise CgsError(0, f"Transport error reaching HaloSight at {url}: {exc}") from exc
+                with self._opener.open(req, timeout=self.timeout) as resp:
+                    return _read_bounded(resp, MAX_RESPONSE_BYTES)
+            except urllib.error.HTTPError as exc:
+                try:
+                    raw_bytes = exc.read(MAX_RESPONSE_BYTES) if exc.fp is not None else b""
+                finally:
+                    try:
+                        exc.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                if can_retry and exc.code in _TRANSIENT_HTTP_STATUSES and attempt < self.max_retries:
+                    delay = self.retry_backoff_s * (2**attempt)
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    attempt += 1
+                    continue
+                raw_err = raw_bytes.decode("utf-8", errors="replace")
+                try:
+                    err_payload = json.loads(raw_err)
+                    msg = str(err_payload.get("error", raw_err))
+                except Exception:  # noqa: BLE001
+                    err_payload = raw_err
+                    msg = raw_err or str(exc.reason)
+                raise CgsError(exc.code, msg, err_payload) from exc
+            except urllib.error.URLError as exc:
+                if can_retry and attempt < self.max_retries:
+                    delay = self.retry_backoff_s * (2**attempt)
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    attempt += 1
+                    continue
+                raise CgsError(0, f"Unable to reach HaloSight at {url}: {exc.reason}") from exc
+            except (TimeoutError, OSError) as exc:
+                if can_retry and attempt < self.max_retries:
+                    delay = self.retry_backoff_s * (2**attempt)
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    attempt += 1
+                    continue
+                raise CgsError(0, f"Transport error reaching HaloSight at {url}: {exc}") from exc
 
     def _rpc(self, method: str, params: dict[str, Any] | None = None) -> Any:
         if self._ws is None:
-            ws = _StdlibWebSocket(self._ws_url(), token=self.token, timeout=self.timeout)
+            ws = _StdlibWebSocket(
+                self._ws_url(),
+                token=self.token,
+                timeout=self.timeout,
+                ssl_context=self._ssl_context,
+            )
             ws.connect()
             self._ws = ws
 
@@ -533,7 +666,7 @@ class CgsClient:
         self._rpc_id += 1
         try:
             self._ws.send_text(
-                json.dumps(
+                _json_dumps_strict(
                     {
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -1081,6 +1214,10 @@ class CgsClient:
         """Run JWST nebular line diagnostic analysis (`POST /api/jwst-nebular/analyze`)."""
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
+        if "preset" in body:
+            alias_preset = body.pop("preset")
+            if "preset_id" not in body and alias_preset is not None:
+                body["preset_id"] = alias_preset
         return self._request_json("POST", "/api/jwst-nebular/analyze", body)
 
     def maps_render(

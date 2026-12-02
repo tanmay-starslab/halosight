@@ -656,7 +656,14 @@ function ensureArchiveCollectorStyles(): void {
       color: var(--text-muted);
       flex-shrink: 0;
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .arch-preset-card {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

@@ -2472,7 +2472,7 @@ export class GrbAfterglowModal {
           const active = row.preset_id === this.preset;
           const isShort = row.grb_class.includes('Short');
           return `
-            <tr class="grb-row-click ${active ? 'grb-row-highlight' : ''}" data-load-preset="${escapeHtml(row.preset_id)}">
+            <tr class="grb-row-click ${active ? 'grb-row-highlight' : ''}" data-load-preset="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${active}">
               <td><strong>${escapeHtml(row.name)}</strong></td>
               <td><span class="grb-class-pill ${isShort ? 'grb-pill-short' : 'grb-pill-long'}">${escapeHtml(row.grb_class)}</span></td>
               <td class="mono">${escapeHtml(row.medium)}</td>
@@ -2492,13 +2492,20 @@ export class GrbAfterglowModal {
         .join('');
 
       this.benchBodyEl.querySelectorAll<HTMLTableRowElement>('[data-load-preset]').forEach((tr) => {
-        tr.addEventListener('click', () => {
+        const activate = () => {
           const id = tr.dataset.loadPreset as GrbPresetId;
           if (!id) return;
           this.preset = id;
           uisfx.play('select');
           this.applyPresetDefaults(id);
           void this.fetchAnalysis();
+        };
+        tr.addEventListener('click', activate);
+        tr.addEventListener('keydown', (e: KeyboardEvent) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            activate();
+          }
         });
       });
 

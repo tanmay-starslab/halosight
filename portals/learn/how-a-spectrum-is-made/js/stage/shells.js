@@ -16,12 +16,14 @@ export const ION_COL = {HI: [0.57, 0.62, 1.0], OVI: [1.0, 0.55, 0.26]};
 const VS = `out vec3 vN; out vec3 vV; out vec3 vW;
 void main() { vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; vec4 cv = viewMatrix * w; vV = -cv.xyz; vN = normalMatrix * normal; gl_Position = projectionMatrix * cv; }`;
 const FS = `in vec3 vN; in vec3 vV; in vec3 vW; uniform vec3 uCol, uRayO, uRayN; uniform float uA, uFill, uRim, uOpenR, uFogEnd, uFocDim; uniform vec2 uNearF; uniform vec4 uFoc; out vec4 o;
-void main() { vec3 n = normalize(vN), v = normalize(vV); float f = 1.0 - abs(dot(n, v)); float rim = smoothstep(0.62, 0.98, f);   /* review M1 (beauty): a softer fresnel ramp hides the mesh facets */
-  float a = uA * smoothstep(uNearF.x, uNearF.y, length(vV));   /* surfaces close to the camera fade (no rim wall in the face) */
+void main() { float nLen = length(vN), vLen = length(vV);
+  if (nLen < 1e-6 || vLen < 1e-6) { o = vec4(0.0); return; }
+  vec3 n = vN / nLen, v = vV / vLen; float f = 1.0 - abs(dot(n, v)); float rim = smoothstep(0.62, 0.98, f);   /* review M1 (beauty): a softer fresnel ramp hides the mesh facets */
+  float a = uA * smoothstep(uNearF.x, uNearF.y, vLen);   /* surfaces close to the camera fade (no rim wall in the face) */
   if (uOpenR > 0.0) { vec3 q = vW - uRayO; float rho = length(q - dot(q, uRayN) * uRayN); a *= 1.0 - smoothstep(0.5 * uOpenR, uOpenR, rho); }
   if (uFoc.w > 0.0) a *= mix(uFocDim, 1.0, 1.0 - smoothstep(uFoc.w, 2.0 * uFoc.w, length(vW - uFoc.xyz)));   /* the stage's focus sphere */
-  if (uFogEnd > 0.0) a *= 1.0 - 0.7 * smoothstep(0.5 * uFogEnd, uFogEnd, length(vV));
-  float far = smoothstep(40.0, 160.0, length(vV));       /* far shells (look-back) read as soft tinted silhouettes, not sub-pixel rims */
+  if (uFogEnd > 0.0) a *= 1.0 - 0.7 * smoothstep(0.5 * uFogEnd, uFogEnd, vLen);
+  float far = smoothstep(40.0, 160.0, vLen);       /* far shells (look-back) read as soft tinted silhouettes, not sub-pixel rims */
   o = vec4(uCol * (uFill + 0.10 * far + uRim * rim * (1.0 - 0.4 * far)) * a, 0.0); }`;
 
 /* pure: decode one clouds3d/3 mesh blob (ArrayBuffer of the gunzipped file) -> {verts Float32Array (disk kpc), faces} | null */

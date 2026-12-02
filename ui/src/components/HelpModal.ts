@@ -332,7 +332,14 @@ function ensureHelpModalCacheStyles(): void {
       background: rgba(220, 38, 38, 0.1);
       color: #b91c1c;
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .help-cache-clear-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 
@@ -990,7 +997,7 @@ export class HelpModal {
       : 'Open Releases Page';
 
     this.updateBodyEl.innerHTML = `
-      <div class="update-status-box">
+      <div class="update-status-box" role="status" aria-live="polite">
         <div class="update-status-head">
           <span class="${badgeClass}" aria-hidden="true"></span>
           <span style="font-size:12.5px;font-weight:500;color:var(--text-primary);">${escapeHtml(statusLine)}</span>

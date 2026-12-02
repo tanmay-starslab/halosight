@@ -5,6 +5,12 @@ import { snrPerPixel } from '../lib/kinematics';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { store } from '../state/store';
 import type { IonSpectrum, StudioState } from '../types';
+import {
+  createRafScheduler,
+  ensureStaticLayer,
+  type OffscreenStaticLayer,
+  type RafScheduler,
+} from '../utils/canvasPerf';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -736,7 +742,15 @@ function ensureVoigtLabStyles(): void {
         width: 58px;
       }
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .vl-card,
+      .vl-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 
@@ -876,6 +890,15 @@ export class VoigtLabModal {
   private canvasGeom: CanvasGeometry | null = null;
   private draggingCompIdx: number | null = null;
   private hoverVel: number | null = null;
+  private lineIdTimer: number | null = null;
+  private pendingPointerEv: PointerEvent | null = null;
+  private readonly pointerMoveScheduler: RafScheduler;
+  private wrapCssW = 0;
+  private wrapCssH = 0;
+  private staticLayer: OffscreenStaticLayer | null = null;
+  private staticSceneVersion = 0;
+  private staticCrosshairY0 = 0;
+  private staticCrosshairY1 = 0;
 
   private statusEl!: HTMLElement;
   private sourceSelEl!: HTMLSelectElement;
@@ -905,6 +928,7 @@ export class VoigtLabModal {
   private focusTrap!: ModalFocusTrap;
   private readonly onWindowPointerUp = (): void => {
     if (this.draggingCompIdx !== null) {
+      this.pointerMoveScheduler.flush();
       this.draggingCompIdx = null;
       this.canvasEl.classList.remove('is-dragging');
       this.renderComponentTable();
@@ -922,6 +946,7 @@ export class VoigtLabModal {
   constructor(opts: VoigtLabModalOptions = {}) {
     ensureVoigtLabStyles();
     this.opts = opts;
+    this.pointerMoveScheduler = createRafScheduler(() => this.flushPointerMove());
     this.el = document.createElement('div');
     this.el.id = 'voigt-lab-modal';
     this.el.className = 'modal-backdrop vl-backdrop';
@@ -1281,8 +1306,8 @@ export class VoigtLabModal {
       void this.applyContinuumSpline(true);
     });
 
-    // Line-ID inputs & presets
-    const queryLineId = () => void this.runLineIdQuery();
+    // Line-ID inputs & presets (debounced + AbortController guarded)
+    const queryLineId = () => this.scheduleLineIdQuery();
     this.lineWaveInputEl.addEventListener('input', queryLineId);
     this.lineZInputEl.addEventListener('input', queryLineId);
     this.lineTolInputEl.addEventListener('input', queryLineId);
@@ -1293,6 +1318,10 @@ export class VoigtLabModal {
         const z = Number(this.lineZInputEl.value) || 0;
         if (Number.isFinite(rest) && rest > 0) {
           this.lineWaveInputEl.value = (rest * (1 + z)).toFixed(2);
+          if (this.lineIdTimer !== null) {
+            window.clearTimeout(this.lineIdTimer);
+            this.lineIdTimer = null;
+          }
           void this.runLineIdQuery();
         }
       });
@@ -1300,22 +1329,40 @@ export class VoigtLabModal {
 
     // Canvas pointer interactions (drag component tick, click-to-place, hover readout)
     this.canvasEl.addEventListener('pointerdown', (ev) => this.onCanvasPointerDown(ev));
-    this.canvasEl.addEventListener('pointermove', (ev) => this.onCanvasPointerMove(ev));
+    this.canvasEl.addEventListener('pointermove', (ev) => {
+      this.pendingPointerEv = ev;
+      this.pointerMoveScheduler.schedule();
+    });
     window.addEventListener('pointerup', this.onWindowPointerUp);
     this.canvasEl.addEventListener('pointerleave', () => {
+      this.pointerMoveScheduler.cancel();
+      this.pendingPointerEv = null;
       this.hoverVel = null;
       this.hoverReadoutEl.textContent =
         'Drag component ticks horizontally or enable Click to Place';
-      this.drawCanvas();
+      this.drawCanvas(true);
     });
 
     window.addEventListener('keydown', this.onWindowKeyDown);
 
-    this.ro = new ResizeObserver(() => {
+    const canvasWrap = this.canvasEl.parentElement;
+    this.ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (canvasWrap && entry.target !== canvasWrap) continue;
+        const cr = entry.contentRect;
+        if (cr.width > 0 && cr.height > 0) {
+          this.wrapCssW = Math.max(320, Math.floor(cr.width));
+          this.wrapCssH = Math.max(280, Math.floor(cr.height));
+        }
+      }
       if (this.openState) this.drawCanvas();
     });
     const dialog = this.el.querySelector<HTMLElement>('[data-voigt-lab-dialog]');
-    if (dialog) this.ro.observe(dialog);
+    if (canvasWrap) {
+      this.ro.observe(canvasWrap);
+    } else if (dialog) {
+      this.ro.observe(dialog);
+    }
     this.focusTrap = new ModalFocusTrap(dialog ?? this.el);
   }
 
@@ -1367,6 +1414,10 @@ export class VoigtLabModal {
     this.aodAbortCtrl?.abort();
     this.aodAbortCtrl = null;
     this.aodReqSeq++;
+    if (this.lineIdTimer !== null) {
+      window.clearTimeout(this.lineIdTimer);
+      this.lineIdTimer = null;
+    }
     this.lineIdAbortCtrl?.abort();
     this.lineIdAbortCtrl = null;
     this.lineIdReqSeq++;
@@ -1714,21 +1765,35 @@ export class VoigtLabModal {
     }
   }
 
+  private scheduleLineIdQuery(): void {
+    if (this.lineIdTimer !== null) {
+      window.clearTimeout(this.lineIdTimer);
+    }
+    this.lineIdAbortCtrl?.abort();
+    this.lineIdAbortCtrl = null;
+    this.lineIdReqSeq++;
+    this.lineIdTimer = window.setTimeout(() => {
+      this.lineIdTimer = null;
+      void this.runLineIdQuery();
+    }, 180);
+  }
+
   private async runLineIdQuery(): Promise<void> {
     const obsW = Number(this.lineWaveInputEl.value);
     const z = Number(this.lineZInputEl.value) || 0;
     const tol = Math.max(0.2, Number(this.lineTolInputEl.value) || 8.0);
     this.lineIdAbortCtrl?.abort();
-    const ctrl = new AbortController();
-    this.lineIdAbortCtrl = ctrl;
+    this.lineIdAbortCtrl = null;
     const seq = ++this.lineIdReqSeq;
-    const isCurrent = () => seq === this.lineIdReqSeq && !ctrl.signal.aborted;
 
     if (!Number.isFinite(obsW) || obsW <= 0) {
       this.lineResultsBodyEl.innerHTML =
         '<tr><td colspan="5" style="color:var(--text-muted)">Enter observed wavelength</td></tr>';
       return;
     }
+    const ctrl = new AbortController();
+    this.lineIdAbortCtrl = ctrl;
+    const isCurrent = () => seq === this.lineIdReqSeq && !ctrl.signal.aborted;
     try {
       const url = `${API_BASE}/api/voigt/line-catalog?obs_wave_a=${encodeURIComponent(obsW)}&z=${encodeURIComponent(z)}&tol_a=${encodeURIComponent(tol)}`;
       const resp = await fetch(url, { signal: ctrl.signal });
@@ -2133,6 +2198,12 @@ export class VoigtLabModal {
     }
   }
 
+  private flushPointerMove(): void {
+    const ev = this.pendingPointerEv;
+    this.pendingPointerEv = null;
+    if (ev) this.onCanvasPointerMove(ev);
+  }
+
   private onCanvasPointerMove(ev: PointerEvent): void {
     if (!this.canvasGeom || !this.spectrum) return;
     const rect = this.canvasEl.getBoundingClientRect();
@@ -2145,7 +2216,7 @@ export class VoigtLabModal {
       this.fitResult = null;
       this.hoverVel = v;
       this.hoverReadoutEl.textContent = `Moving C${this.draggingCompIdx + 1}: v_c = ${v.toFixed(1)} km/s`;
-      this.drawCanvas();
+      this.drawCanvas(false);
       return;
     }
 
@@ -2161,7 +2232,7 @@ export class VoigtLabModal {
       if (resSig !== undefined) parts.push(`Res = ${resSig >= 0 ? '+' : ''}${resSig.toFixed(2)}σ`);
       if (naVal !== undefined && naVal > 0) parts.push(`N_a = ${naVal.toExponential(2)}`);
       this.hoverReadoutEl.textContent = parts.join('  |  ');
-      this.drawCanvas();
+      this.drawCanvas(true);
     }
   }
 
@@ -2176,21 +2247,29 @@ export class VoigtLabModal {
     return lo;
   }
 
-  private drawCanvas(): void {
+  private drawCanvas(hoverOnly = false): void {
     const canvas = this.canvasEl;
     const wrap = canvas.parentElement;
     if (!wrap) return;
-    const w = Math.max(320, Math.floor(wrap.clientWidth));
-    const h = Math.max(280, Math.floor(wrap.clientHeight));
+    if (this.wrapCssW <= 0 || this.wrapCssH <= 0) {
+      const mw = wrap.clientWidth;
+      const mh = wrap.clientHeight;
+      if (mw > 0 && mh > 0) {
+        this.wrapCssW = Math.max(320, Math.floor(mw));
+        this.wrapCssH = Math.max(280, Math.floor(mh));
+      }
+    }
+    const w = this.wrapCssW > 0 ? this.wrapCssW : Math.max(320, Math.floor(wrap.clientWidth));
+    const h = this.wrapCssH > 0 ? this.wrapCssH : Math.max(280, Math.floor(wrap.clientHeight));
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);
     }
 
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const displayCtx = canvas.getContext('2d');
+    if (!displayCtx) return;
+    displayCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const isLight = store.get().theme === 'light';
     const isCvd = store.get().colorblindSafe;
@@ -2212,6 +2291,45 @@ export class VoigtLabModal {
       crosshair: isLight ? 'rgba(154, 101, 8, 0.45)' : 'rgba(220, 168, 67, 0.45)',
     };
 
+    const drawCrosshairOverlay = (geom: CanvasGeometry, y0: number, y1: number) => {
+      if (this.hoverVel !== null && this.hoverVel >= geom.vMin && this.hoverVel <= geom.vMax) {
+        const hx = Math.round(this.velToX(this.hoverVel, geom)) + 0.5;
+        displayCtx.save();
+        displayCtx.strokeStyle = pal.crosshair;
+        displayCtx.lineWidth = 1;
+        displayCtx.setLineDash([3, 3]);
+        displayCtx.beginPath();
+        displayCtx.moveTo(hx, y0);
+        displayCtx.lineTo(hx, y1);
+        displayCtx.stroke();
+        displayCtx.restore();
+      }
+    };
+
+    if (!hoverOnly) {
+      this.staticSceneVersion++;
+    }
+    const staticKey = `${this.staticSceneVersion}|${w}x${h}@${dpr}|${isLight ? 1 : 0}|${isCvd ? 1 : 0}`;
+    if (
+      hoverOnly &&
+      this.spectrum &&
+      this.canvasGeom &&
+      this.staticLayer &&
+      this.staticLayer.key === staticKey
+    ) {
+      displayCtx.clearRect(0, 0, w, h);
+      displayCtx.drawImage(this.staticLayer.canvas, 0, 0, w, h);
+      drawCrosshairOverlay(this.canvasGeom, this.staticCrosshairY0, this.staticCrosshairY1);
+      return;
+    }
+
+    const layer = ensureStaticLayer(this.staticLayer, w, h, dpr);
+    this.staticLayer = layer;
+    const ctx = layer ? layer.ctx : displayCtx;
+    if (layer) {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
     ctx.fillStyle = pal.bg;
     ctx.fillRect(0, 0, w, h);
 
@@ -2223,6 +2341,11 @@ export class VoigtLabModal {
         size: 13,
         family: UI_SANS,
       });
+      if (layer) {
+        layer.key = '';
+        displayCtx.clearRect(0, 0, w, h);
+        displayCtx.drawImage(layer.canvas, 0, 0, w, h);
+      }
       return;
     }
 
@@ -2783,22 +2906,28 @@ export class VoigtLabModal {
       family: UI_SANS,
     });
 
-    // Synchronized vertical hover crosshair spanning all 3 stacked panels
-    if (this.hoverVel !== null && this.hoverVel >= vMin && this.hoverVel <= vMax) {
-      const hx = Math.round(this.velToX(this.hoverVel, geom)) + 0.5;
-      ctx.save();
-      ctx.strokeStyle = pal.crosshair;
-      ctx.lineWidth = 1;
-      ctx.setLineDash([3, 3]);
-      ctx.beginPath();
-      ctx.moveTo(hx, fluxTopY);
-      ctx.lineTo(hx, aodY + aodH);
-      ctx.stroke();
-      ctx.restore();
+    if (layer) {
+      layer.key = staticKey;
+      this.staticCrosshairY0 = fluxTopY;
+      this.staticCrosshairY1 = aodY + aodH;
+      displayCtx.clearRect(0, 0, w, h);
+      displayCtx.drawImage(layer.canvas, 0, 0, w, h);
     }
+
+    // Synchronized vertical hover crosshair spanning all 3 stacked panels
+    drawCrosshairOverlay(geom, fluxTopY, aodY + aodH);
   }
 
   destroy(): void {
+    this.pointerMoveScheduler.cancel();
+    this.pendingPointerEv = null;
+    if (this.lineIdTimer !== null) {
+      window.clearTimeout(this.lineIdTimer);
+      this.lineIdTimer = null;
+    }
+    this.lineIdAbortCtrl?.abort();
+    this.lineIdAbortCtrl = null;
+    this.lineIdReqSeq++;
     window.removeEventListener('pointerup', this.onWindowPointerUp);
     window.removeEventListener('keydown', this.onWindowKeyDown);
     this.focusTrap.destroy();
