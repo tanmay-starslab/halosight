@@ -7004,7 +7004,12 @@ function setDrawerOpen(open, { silent = false } = {}) {
     // Ensure TF editor canvas repaints cleanly once visible inside the slide-over drawer
     requestAnimationFrame(() => viewer?.tfEditor?.redraw?.());
     window.setTimeout(() => {
-      if (!cancelled && drawerOpen) viewer?.tfEditor?.redraw?.();
+      if (!cancelled && drawerOpen) {
+        viewer?.tfEditor?.redraw?.();
+        invalidateOverlayLayoutCache();
+        if (parcelState.active) updateParcelOverlayDOM();
+        if (partTypeState.dm || partTypeState.smbh) renderPartTypeOverlay2D(true);
+      }
     }, 240);
   }
   invalidateOverlayLayoutCache();

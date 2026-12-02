@@ -123,11 +123,11 @@ function decodeOffThread(blobs, n, kind) {
       const w = new Worker(new URL("./decode_worker.js", import.meta.url), {type: "module"});
       w.onmessage = ev => { const p = dP.get(ev.data.id); dP.delete(ev.data.id); if (!p) return;
         if (ev.data.error) p.reject(Object.assign(new Error(ev.data.error), {decode: true})); else p.resolve({raw: new Uint8Array(ev.data.raw), sha: ev.data.sha}); };
-      w.onerror = ev => { ev.preventDefault?.(); dBroken = true; dPool.length = 0; const ps = [...dP.values()]; dP.clear();
+      w.onerror = ev => { ev.preventDefault?.(); dBroken = true; for (const worker of dPool) worker.terminate(); dPool.length = 0; const ps = [...dP.values()]; dP.clear();
         for (const p of ps) decodeAtlas(p.blobs, p.n, p.kind).then(p.resolve, p.reject); };
       dPool.push(w);
     }
-    const id = ++dN, dW = dPool[id % dPool.length];
+    const id = ++dN, dW = dPool[(id - 1) % dPool.length];
     return new Promise((resolve, reject) => { dP.set(id, {resolve, reject, blobs, n, kind}); dW.postMessage({id, blobs, n, kind}); });
   } catch { dBroken = true; return decodeAtlas(blobs, n, kind); }
 }

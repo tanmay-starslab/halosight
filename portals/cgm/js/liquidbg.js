@@ -192,7 +192,7 @@ export function initLiquidBg(opts = {}) {
   const on = (tgt, ev, f, o) => { tgt.addEventListener(ev, f, o); offs.push(() => tgt.removeEventListener(ev, f, o)); };
   const mo = (tgt, f, o) => { const m = new MutationObserver(f); m.observe(tgt, o); offs.push(() => m.disconnect()); };
   function listen() {
-    on(document, "visibilitychange", () => { if (!document.hidden) markActive(); else kick(); });
+    on(document, "visibilitychange", () => { if (!document.hidden) { lastActivity = performance.now(); S.paused.delete("idle"); } kick(); });
     on(cv, "webglcontextlost", e => { e.preventDefault(); S.lost = true; fallback(); });
     on(window, "scroll", () => { rect = null; markActive(); }, {passive: true});
     on(window, "pointerdown", markActive, {passive: true});

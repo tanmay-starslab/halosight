@@ -261,6 +261,7 @@ test('3D portal source invariants: no idle telemetry rAF, no hot-loop allocation
     assert.doesNotMatch(src, /function\s+selUniforms\(\)\s*\{\s*const\s+v\s*=\s*new\s+T\.Vector2\(\)/, `${portal}/viewer3d.js selUniforms() must reuse scratch Vector2`);
     assert.match(src, /_spinOff\.subVectors\(camera\.position,\s*controls\.target\)/, `${portal}/viewer3d.js spinTick() must reuse scratch Vector3`);
     assert.doesNotMatch(src, /smoothAsync\(q0\.slice\(\)/, `${portal}/viewer3d.js must not slice() full volume before smoothAsync`);
+    assert.match(src, /err\?\.q\?\.byteLength.*q0\.byteLength.*throw err/, `${portal}/viewer3d.js must not upload detached q0 buffer on smooth worker crash`);
     assert.match(src, /viewer\.hooks\?\.onDraw/, `${portal}/viewer3d.js draw() must invoke viewer.hooks.onDraw`);
   }
 
@@ -275,6 +276,7 @@ test('3D portal source invariants: no idle telemetry rAF, no hot-loop allocation
     assert.doesNotMatch(bg, /\[\.\.\.iv\]\.sort\(/, `${dir}/liquidbg.js must not clone+sort on every rAF tick`);
     assert.match(bg, /new\s+Float64Array\(40\)/, `${dir}/liquidbg.js must use fixed Float64Array(40) ring buffer`);
     assert.match(bg, /IDLE_MS/, `${dir}/liquidbg.js must pause animated loop after idle timeout`);
+    assert.match(bg, /"visibilitychange",[^\n]*S\.paused\.delete\("idle"\);\s*\}\s*kick\(\)/, `${dir}/liquidbg.js must always call kick() on visibilitychange return`);
   }
 
   // 5. app.js across all 4 portals uses Transferables for FIT.worker.postMessage
@@ -287,5 +289,6 @@ test('3D portal source invariants: no idle telemetry rAF, no hot-loop allocation
   // 6. icm/js/vizload.js uses pooled decode workers
   const icmVizload = readFileSync(resolve(repoRoot, 'portals/icm/js/vizload.js'), 'utf8');
   assert.match(icmVizload, /const\s+dPool\s*=\s*\[\]/, 'icm/js/vizload.js must use 2-worker dPool');
+  assert.match(icmVizload, /dPool\[\(id\s*-\s*1\)\s*%\s*dPool\.length\]/, 'icm/js/vizload.js must dispatch 2nd job to 2nd worker immediately');
   assert.doesNotMatch(icmVizload, /w\.terminate\(\)/, 'icm/js/vizload.js must not terminate decode worker after every cube');
 });

@@ -1126,7 +1126,7 @@ vec3 starAt(vec3 p, int l) {`)
           r.data = await smoothAsync(q0, r.n, rg.vmin, rg.vmax, np, kind === "stars" ? 4 : 1);
           if (starAlpha) { for (let i = 0, j = 3; j < r.data.length; i++, j += 4) if (starAlpha[i] > 0 && starAlpha[i] < 255) r.data[j] = starAlpha[i]; }
           r.smoothed = np;
-        } catch (err) { r.data = err?.q || q0; } }
+        } catch (err) { if (err?.q?.byteLength) r.data = err.q; else if (q0.byteLength) r.data = q0; else throw err; } }
       const tex = makeTex(r);
       uploadTex3D(tex, r.data, r.n, kind === "stars");       // upload in z-slabs, then drop the byte array
       const it = {tex, bytes: r.data.length, used: performance.now(), format: r.format, ms: r.ms, fetchMs: r.fetchMs, decodeMs: r.decodeMs, base: r.base};

@@ -1468,23 +1468,25 @@ export function createWebGpuOverlayController(deps = {}) {
     return changed;
   };
 
-  const syncCanvasSize = (targetCanvas = canvas, targetEngine = engine) => {
+  const syncCanvasSize = (targetCanvas = canvas, targetEngine = engine, scaleOverride = undefined) => {
     const host = getStageHost?.();
     if (!host || !targetCanvas) return false;
     const maxDim = Number(targetEngine?.device?.limits?.maxTextureDimension2D) || 8192;
     const { width, height } = computeWebGpuCanvasDimensions(host, getDevicePixelRatio(), maxDim);
     cachedFullWidth = width;
     cachedFullHeight = height;
-    return applyRenderDimensions(targetCanvas, targetEngine, interactiveDrag ? clampedDragScale : 1);
+    const scale = scaleOverride !== undefined ? scaleOverride : (interactiveDrag ? clampedDragScale : 1);
+    return applyRenderDimensions(targetCanvas, targetEngine, scale);
   };
 
   const renderNow = (opts = null) => {
     if (disposed || mode !== "webgpu" || !engine || engine.destroyed) return false;
     const isInteractive = opts && opts.interactive !== undefined ? Boolean(opts.interactive) : interactiveDrag;
+    const targetScale = isInteractive ? clampedDragScale : 1;
     if (cachedFullWidth <= 0 || cachedFullHeight <= 0) {
-      syncCanvasSize();
+      syncCanvasSize(canvas, engine, targetScale);
     } else {
-      applyRenderDimensions(canvas, engine, isInteractive ? clampedDragScale : 1);
+      applyRenderDimensions(canvas, engine, targetScale);
     }
     let renderOpts = null;
     if (isInteractive) {
