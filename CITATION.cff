@@ -1,12 +1,12 @@
 cff-version: 1.2.0
-title: "Cosmic Gas Studio: An Interactive Multi-Scale 3D Observatory and Synthetic Spectroscopy Workbench for Cosmological Hydrodynamic Simulations"
-message: "If you use Cosmic Gas Studio in your research, please cite this software and the accompanying JOSS/ApJS publication alongside the underlying simulation suites and CLOUDY photoionization tables documented in USEOFDATA.md."
+title: "HaloSight: An Interactive Multi-Scale 3D Observatory and Synthetic Spectroscopy Workbench for Cosmological Hydrodynamic Simulations"
+message: "If you use HaloSight in your research, please cite this software and the accompanying JOSS/ApJS publication alongside the underlying simulation suites and CLOUDY photoionization tables documented in USEOFDATA.md."
 type: software
 version: "0.6.0"
 date-released: "2026-04-01"
 license: MIT
-repository-code: "https://github.com/tanmay-starslab/cosmic-gas-studio"
-url: "https://github.com/tanmay-starslab/cosmic-gas-studio"
+repository-code: "https://github.com/tanmay-starslab/halosight"
+url: "https://github.com/tanmay-starslab/halosight"
 authors:
   - family-names: "Singh"
     given-names: "Tanmay"
@@ -45,7 +45,7 @@ keywords:
   - webgl2
   - rust
 abstract: >-
-  Cosmic Gas Studio is a pure-Rust astrophysical compute engine (cgs-core,
+  HaloSight is a pure-Rust astrophysical compute engine (cgs-core,
   76 public modules), modular 8-file Tokio/Axum HTTP and WebSocket workstation
   server (cgs-server), headless CLI (cgs-cli), and zero-framework
   TypeScript/WebGL2/WebGPU plus Tauri 2.0 desktop observatory (61 registered
