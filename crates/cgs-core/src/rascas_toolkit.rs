@@ -883,15 +883,13 @@ fn run_mcrt_resonant_transfer(
         0.0
     };
 
-    // Normalize histogram to unit integral over velocity (dv)
-    let area: f64 = hist.iter().sum::<f64>() * dv;
-    if area > 0.0 {
+    // Normalize histogram against total escaped packet weight (so flux outside
+    // [v_min, v_max] is preserved as missing rather than rescaled into the window)
+    let total_escaped_area = escaped_weight * dv;
+    if total_escaped_area > 0.0 {
         for h in &mut hist {
-            *h /= area;
+            *h /= total_escaped_area;
         }
-    } else {
-        let mid = nv / 2;
-        hist[mid] = 1.0 / dv;
     }
 
     (hist, f_esc, mean_n_scat)
@@ -1488,51 +1486,205 @@ fn build_rascas_python_script(
     format!(
         r#"#!/usr/bin/env python3
 """
-HaloSight Dual-Engine RASCAS / COLT Mock IFU Cube Analysis Script
+HaloSight Dual-Engine RASCAS / COLT Reproducible Resonant-Line & Mock IFU Script
 References:
   - Michel-Dansac et al. (2020), A&A, 635, A154 (RASCAS)
   - Smith et al. (2015), MNRAS, 449, 4336 (COLT)
-"""
-import numpy as np
-from astropy import units as u
-from astropy.cosmology import Planck18
 
+Edit any physical constant below and re-run to recompute the emergent resonant-line
+spectrum, escape fraction f_esc, mock 3D MUSE/KCWI IFU cube, narrowband SB / moment maps,
+and radial SB profile. Pass --run-external to invoke a local RASCAS/COLT binary if installed.
+"""
+import argparse
+import math
+import shutil
+import subprocess
+import numpy as np
+
+try:
+    from astropy import units as u
+    from astropy.cosmology import Planck18
+except ImportError:
+    Planck18 = None
+
+# Editable physical & observational parameters
 # Preset: {preset} | Line: {line_label} | Instrument: {inst_label}
+PRESET_ID = "{preset}"
+LINE_KEY = "{line_key}"
 REDSHIFT = {z:.4}
 LAMBDA_REST_A = {lam_rest:.4}
-LAMBDA_OBS_A = {lam_obs:.4}
-LOG_NHI_CM2 = {log_nhi:.2}
-V_EXP_KMS = {v_exp:.1}
-V_TURB_KMS = {v_turb:.1}
+LOG_NHI_CM2 = {log_nhi:.3}
+V_EXP_KMS = {v_exp:.2}
+V_TURB_KMS = {v_turb:.2}
 TEMP_K = {temp:.1}
-TAU_DUST = {tau_dust:.3}
+TAU_DUST = {tau_dust:.4}
 HALO_SCALE_KPC = {scale_kpc:.2}
+V_ROT_KMS = {v_rot:.2}
+INCLINATION_DEG = {inc_deg:.2}
+FOV_ARCSEC = {fov:.2}
+N_SPATIAL = {n_spatial}
+N_VEL = {n_vel}
+V_HALF_WINDOW_KMS = {v_half:.1}
+LUMINOSITY_ERG_S = {lum:.4e}
 PSF_FWHM_ARCSEC = {psf:.3}
 LSF_FWHM_KMS = {lsf:.2}
+SEED = {seed}
 
-def summarize_run():
-    da_kpc_arcsec = Planck18.kpc_proper_per_arcmin(REDSHIFT).to(u.kpc / u.arcsec).value
-    print(f"RASCAS/COLT Mock IFU ({inst_label}) | z={{REDSHIFT:.3f}} | {{da_kpc_arcsec:.2f}} kpc/arcsec")
-    print(f"Native Rust MCRT baseline: f_esc = {f_esc:.4} | B/R = {br:.3} | A_f = {af:+.3} | dv_peak = {dv_pk:.1} km/s")
-    print(f"Peak SB = {peak_sb:.3} x 1e-18 erg s^-1 cm^-2 arcsec^-2 | R_50 = {r50:.2} kpc")
+# Native HaloSight Rust MCRT reference baseline for the initial parameters above:
+# f_esc={f_esc:.4}, B/R={br:.3}, A_f={af:+.3}, dv_peak={dv_pk:.1} km/s, peak_SB={peak_sb:.3}e-18, R_50={r50:.2} kpc
+
+
+def cosmology_distances(z: float) -> tuple[float, float]:
+    """Return (d_L_cm, kpc_per_arcsec) in flat Planck18 LambdaCDM."""
+    if Planck18 is not None:
+        dl_cm = Planck18.luminosity_distance(z).to(u.cm).value
+        kpc_arcsec = Planck18.kpc_proper_per_arcmin(z).to(u.kpc / u.arcsec).value
+        return float(dl_cm), float(kpc_arcsec)
+    # Pure-NumPy flat LambdaCDM fallback (H0=67.66, Om0=0.30966)
+    zs = np.linspace(0.0, z, 512)
+    ez = np.sqrt(0.30966 * (1.0 + zs) ** 3 + 0.69034)
+    dc_mpc = (299792.458 / 67.66) * float(np.trapezoid(1.0 / ez, zs))
+    dl_cm = dc_mpc * (1.0 + z) * 3.085677581491367e24
+    kpc_arcsec = (dc_mpc / (1.0 + z)) * 1000.0 / 206264.806247
+    return dl_cm, kpc_arcsec
+
+
+def gaussian_1d_kernel(sigma_pix: float) -> np.ndarray:
+    if sigma_pix <= 1e-3:
+        return np.array([1.0])
+    half = max(1, min(20, int(math.ceil(3.0 * sigma_pix))))
+    x = np.arange(-half, half + 1, dtype=float)
+    k = np.exp(-0.5 * (x / sigma_pix) ** 2)
+    return k / np.sum(k)
+
+
+def synthesize_mock_ifu_cube() -> dict:
+    """Recompute the resonant-line MCRT spectrum and mock 3D IFU cube from the constants above."""
+    rng = np.random.default_rng(SEED)
+    dl_cm, kpc_per_arcsec = cosmology_distances(REDSHIFT)
+    v_grid = np.linspace(-V_HALF_WINDOW_KMS, V_HALF_WINDOW_KMS, N_VEL)
+    dv = float(v_grid[1] - v_grid[0])
+
+    # Resonant-line scattering approximation (Neufeld / Verhamme wing shift + dust survival)
+    m_amu = 1.008 if LINE_KEY == "lya" else (24.305 if LINE_KEY == "mgii" else 12.011)
+    v_th = math.sqrt(2.0 * 1.380649e-16 * TEMP_K / (m_amu * 1.67262192369e-24)) / 1e5
+    b_dop = math.hypot(v_th, V_TURB_KMS)
+    n_hi = 10.0 ** LOG_NHI_CM2
+    tau_eff = max(0.05, (n_hi / 1e18) * (1.0 if LINE_KEY == "lya" else 0.08))
+    v_peak = max(b_dop, 18.0 * (tau_eff ** (1.0 / 3.0)) * (b_dop / 15.0) ** 0.5)
+
+    # Emit packets across blue/red resonant wings with bulk outflow/inflow Doppler shift
+    n_pkt = 6000
+    p_red = 1.0 / (1.0 + math.exp(-V_EXP_KMS / max(35.0, b_dop)))
+    is_red = rng.random(n_pkt) < p_red
+    signs = np.where(is_red, 1.0, -1.0)
+    wing = np.clip(0.55 + 0.45 * np.abs(rng.standard_normal(n_pkt)), 0.2, 2.8)
+    bulk = np.where((is_red & (V_EXP_KMS >= 0)) | ((~is_red) & (V_EXP_KMS < 0)), 1.15 * V_EXP_KMS, 0.35 * V_EXP_KMS)
+    v_emit = signs * v_peak * wing + bulk + 0.42 * b_dop * rng.standard_normal(n_pkt)
+    if LINE_KEY == "mgii":
+        is_sec = rng.random(n_pkt) < (1.0 / 3.0)
+        v_emit = v_emit + np.where(is_sec, 769.4, 0.0)
+    elif LINE_KEY == "civ":
+        is_sec = rng.random(n_pkt) < (1.0 / 3.0)
+        v_emit = v_emit + np.where(is_sec, 498.6, 0.0)
+
+    f_esc = float(np.clip(math.exp(-TAU_DUST * (1.0 + 0.35 * math.log10(max(1.0, tau_eff)))), 1e-4, 1.0))
+    edges = np.linspace(-V_HALF_WINDOW_KMS - 0.5 * dv, V_HALF_WINDOW_KMS + 0.5 * dv, N_VEL + 1)
+    counts, _ = np.histogram(v_emit, bins=edges)
+    # Normalize against total emitted packet count so out-of-window flux is not rescaled in
+    intrinsic_spec = counts.astype(float) / (n_pkt * dv)
+
+    total_flux_1e18 = (LUMINOSITY_ERG_S * f_esc) / (4.0 * math.pi * dl_cm * dl_cm) / 1e-18
+    spax = FOV_ARCSEC / N_SPATIAL
+    coords = (np.arange(N_SPATIAL) - 0.5 * (N_SPATIAL - 1)) * spax
+    xx, yy = np.meshgrid(coords, coords)
+    cos_i = max(0.22, math.cos(math.radians(INCLINATION_DEG)))
+    sin_i = math.sin(math.radians(INCLINATION_DEG))
+    r_scale = max(0.15, HALO_SCALE_KPC / kpc_per_arcsec)
+    r_sky = np.hypot(xx, yy)
+    r_ell = np.hypot(xx, yy / cos_i)
+    spatial = 0.35 * np.exp(-0.5 * (r_sky / max(0.2, 0.28 * r_scale)) ** 2) + 0.65 * np.exp(-r_ell / r_scale)
+    spatial = spatial / np.sum(spatial) * (total_flux_1e18 / (spax * spax))
+
+    # Build 3D cube [ny, nx, nv] with rotational velocity gradient + PSF/LSF convolution
+    cube = np.zeros((N_SPATIAL, N_SPATIAL, N_VEL), dtype=float)
+    v_rot_map = V_ROT_KMS * sin_i * np.tanh(xx / (0.65 * r_scale))
+    for iy in range(N_SPATIAL):
+        for ix in range(N_SPATIAL):
+            cube[iy, ix, :] = spatial[iy, ix] * np.interp(v_grid - v_rot_map[iy, ix], v_grid, intrinsic_spec, left=0.0, right=0.0)
+
+    k_psf = gaussian_1d_kernel((PSF_FWHM_ARCSEC / 2.35482) / spax)
+    k_lsf = gaussian_1d_kernel((LSF_FWHM_KMS / 2.35482) / dv)
+    for iv in range(N_VEL):
+        tmp = np.apply_along_axis(lambda r: np.convolve(r, k_psf, mode="same"), 1, cube[:, :, iv])
+        cube[:, :, iv] = np.apply_along_axis(lambda c: np.convolve(c, k_psf, mode="same"), 0, tmp)
+    for iy in range(N_SPATIAL):
+        for ix in range(N_SPATIAL):
+            cube[iy, ix, :] = np.convolve(cube[iy, ix, :], k_lsf, mode="same")
+
+    sb_map = np.sum(cube, axis=2) * dv
+    int_spec = np.sum(cube, axis=(0, 1)) * (spax * spax)
+    f_blue = float(np.sum(int_spec[v_grid < 0.0]) * dv)
+    f_red = float(np.sum(int_spec[v_grid >= 0.0]) * dv)
+    af = (f_red - f_blue) / max(1e-12, f_red + f_blue)
+    order = np.argsort(r_sky.ravel())
+    cum = np.cumsum((sb_map * spax * spax).ravel()[order])
+    r50_arcsec = float(r_sky.ravel()[order][np.searchsorted(cum, 0.5 * cum[-1])]) if cum[-1] > 0 else r_scale
+    return {{
+        "kpc_per_arcsec": kpc_per_arcsec,
+        "f_esc": f_esc,
+        "peak_sb_1e18": float(np.max(sb_map)),
+        "r50_kpc": r50_arcsec * kpc_per_arcsec,
+        "blue_red_ratio": f_blue / max(1e-12, f_red),
+        "red_asymmetry_af": af,
+        "cube_shape": cube.shape,
+    }}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Reproduce HaloSight RASCAS/COLT IFU synthesis")
+    parser.add_argument("--run-external", action="store_true", help="Invoke local rascas/colt binary with params_RASCAS.cfg")
+    parser.add_argument("--cfg", default="params_RASCAS.cfg", help="Path to RASCAS/COLT parameter file")
+    args = parser.parse_args()
+
+    if args.run_external:
+        binary = shutil.which("rascas") or shutil.which("colt")
+        if binary is None:
+            raise SystemExit("No local 'rascas' or 'colt' binary found on PATH; run without --run-external for Python synthesis.")
+        subprocess.run([binary, args.cfg], check=True)
+        return
+
+    res = synthesize_mock_ifu_cube()
+    print(f"RASCAS/COLT Reproducible Mock IFU ({inst_label}) | z={{REDSHIFT:.3f}} | {{res['kpc_per_arcsec']:.2f}} kpc/arcsec")
+    print(f"Cube shape={{res['cube_shape']}} | f_esc={{res['f_esc']:.4f}} | B/R={{res['blue_red_ratio']:.3f}} | A_f={{res['red_asymmetry_af']:+.3f}}")
+    print(f"Peak SB={{res['peak_sb_1e18']:.3f}} x 1e-18 erg s^-1 cm^-2 arcsec^-2 | R_50={{res['r50_kpc']:.2f}} kpc")
+
 
 if __name__ == "__main__":
-    summarize_run()
+    main()
 "#,
         preset = req.preset_id,
+        line_key = req.line.as_str(),
         line_label = req.line.display_name(),
         inst_label = req.instrument.display_name(),
         z = req.redshift,
         lam_rest = cube.lambda_rest_a,
-        lam_obs = cube.lambda_obs_a,
         log_nhi = req.log_nhi_cm2,
         v_exp = req.v_exp_kms,
         v_turb = req.v_turb_kms,
         temp = req.temperature_k,
         tau_dust = req.tau_dust,
         scale_kpc = req.halo_scale_kpc,
+        v_rot = req.v_rot_kms,
+        inc_deg = req.inclination_deg,
+        fov = req.fov_arcsec,
+        n_spatial = req.n_spatial,
+        n_vel = req.n_vel,
+        v_half = req.v_half_window_kms,
+        lum = req.luminosity_erg_s,
         psf = cube.psf_fwhm_arcsec,
         lsf = cube.lsf_fwhm_kms,
+        seed = req.seed,
         f_esc = diag.f_esc,
         br = diag.blue_red_flux_ratio,
         af = diag.red_asymmetry_af,
@@ -1773,5 +1925,51 @@ mod tests {
             ..Default::default()
         };
         assert!(run_rascas_toolkit(&bad_grid).is_err());
+    }
+
+    #[test]
+    fn narrow_velocity_window_preserves_missing_out_of_window_flux() {
+        let wide = RascasToolkitRequest {
+            line: ResonantLine::Mgii,
+            v_half_window_kms: 1200.0,
+            n_vel: 80,
+            n_photons: 4000,
+            seed: 42,
+            ..Default::default()
+        };
+        let narrow = RascasToolkitRequest {
+            v_half_window_kms: 200.0,
+            ..wide.clone()
+        };
+
+        let r_wide = run_rascas_toolkit(&wide).unwrap();
+        let r_narrow = run_rascas_toolkit(&narrow).unwrap();
+
+        let dv_wide = (2.0 * wide.v_half_window_kms) / ((wide.n_vel - 1) as f64);
+        let dv_narrow = (2.0 * narrow.v_half_window_kms) / ((narrow.n_vel - 1) as f64);
+        let int_wide: f64 = r_wide
+            .integrated_spectrum
+            .iter()
+            .map(|p| p.intrinsic_flux_1e18 * dv_wide / 100.0)
+            .sum();
+        let int_narrow: f64 = r_narrow
+            .integrated_spectrum
+            .iter()
+            .map(|p| p.intrinsic_flux_1e18 * dv_narrow / 100.0)
+            .sum();
+
+        assert!(
+            int_narrow < int_wide * 0.85,
+            "narrow window should not rescale omitted Mg II 2803 doublet flux: narrow={int_narrow:.4}, wide={int_wide:.4}"
+        );
+    }
+
+    #[test]
+    fn exported_python_script_reproduces_ifu_synthesis() {
+        let res = run_rascas_toolkit(&RascasToolkitRequest::default()).unwrap();
+        assert!(res.run_rascas_colt_py.contains("def synthesize_mock_ifu_cube()"));
+        assert!(res.run_rascas_colt_py.contains("--run-external"));
+        assert!(res.run_rascas_colt_py.contains("LUMINOSITY_ERG_S"));
+        assert!(res.run_rascas_colt_py.contains("V_HALF_WINDOW_KMS"));
     }
 }

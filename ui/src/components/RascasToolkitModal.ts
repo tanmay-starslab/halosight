@@ -574,7 +574,7 @@ function ensureStyles(): void {
   border: 1px solid rgba(148, 163, 184, 0.25);
   border-radius: 8px;
   padding: 10px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-mono);
   font-size: 0.74rem;
   max-height: 220px;
   overflow: auto;
@@ -681,7 +681,7 @@ export class RascasToolkitModal {
     return this.openState;
   }
 
-  public async open(opts?: { popout?: boolean }): Promise<void> {
+  public async open(opts?: { popout?: boolean; presetId?: string | null }): Promise<void> {
     if (opts?.popout && this.options.onPopOut) {
       this.options.onPopOut();
       return;
@@ -690,6 +690,14 @@ export class RascasToolkitModal {
     this.previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (!this.backdrop) {
       this.buildDom();
+    }
+    if (opts?.presetId) {
+      const normalized = opts.presetId.trim().toLowerCase();
+      const matched = PRESETS.find((p) => p.id.toLowerCase() === normalized);
+      if (matched) {
+        this.req = { ...matched.request };
+        this.syncControlsFromRequest();
+      }
     }
     if (this.backdrop) {
       this.backdrop.hidden = false;
@@ -1324,14 +1332,25 @@ export class RascasToolkitModal {
       content = this.result.rascas_params_cfg;
       filename = 'params_RASCAS.cfg';
     } else if (kind === 'csv') {
-      const rows = ['velocity_kms,wavelength_obs_a,flux_1e18,intrinsic_flux_1e18,flux_err_1e18'];
+      const rows = [
+        '# Integrated Resonant-Line Spectrum',
+        'velocity_kms,wavelength_obs_a,flux_1e18,intrinsic_flux_1e18,flux_err_1e18',
+      ];
       for (const p of this.result.integrated_spectrum) {
         rows.push(
           `${p.velocity_kms.toFixed(3)},${p.wavelength_obs_a.toFixed(4)},${p.flux_1e18.toFixed(6)},${p.intrinsic_flux_1e18.toFixed(6)},${p.flux_err_1e18.toFixed(6)}`,
         );
       }
+      rows.push('');
+      rows.push('# Radial Surface-Brightness & Kinematics Profile');
+      rows.push('r_arcsec,r_kpc,sb_1e18,sb_err_1e18,moment1_kms,moment2_kms');
+      for (const bin of this.result.radial_sb_profile) {
+        rows.push(
+          `${bin.r_arcsec.toFixed(4)},${bin.r_kpc.toFixed(4)},${bin.sb_1e18.toFixed(6)},${bin.sb_err_1e18.toFixed(6)},${bin.moment1_kms.toFixed(3)},${bin.moment2_kms.toFixed(3)}`,
+        );
+      }
       content = rows.join('\n') + '\n';
-      filename = `rascas_${this.result.preset_id}_spectrum.csv`;
+      filename = `rascas_${this.result.preset_id}_spectrum_and_radial.csv`;
       mime = 'text/csv;charset=utf-8';
     }
 
