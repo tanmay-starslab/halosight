@@ -1027,6 +1027,7 @@ function bootstrap(): void {
   let openSwiftToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
   let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openRbcodesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openVoigtLab = (): void => {};
   let openVpfitToolkit = (_opts?: { preset?: string | null; popout?: boolean }): void => {};
   let openBlindFinder = (): void => {};
@@ -1577,6 +1578,16 @@ function bootstrap(): void {
       new m.GalpyToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('galpy-gala'),
+      }),
+    lazyModalBase,
+  );
+  const rbcodesToolkitModal = createLazyModal(
+    'rbcodesToolkit',
+    () => import('./components/RbcodesToolkitModal'),
+    (m) =>
+      new m.RbcodesToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('rbcodes'),
       }),
     lazyModalBase,
   );
@@ -3141,6 +3152,11 @@ function bootstrap(): void {
       case 'galpy-toolkit':
         openGalpyToolkit();
         return true;
+      case 'rbcodes':
+      case 'rbcodes-toolkit':
+      case 'rb_spec':
+        openRbcodesToolkit(presetId ? { presetId } : undefined);
+        return true;
       case 'eazy-sextractor':
       case 'eazy':
       case 'sextractor':
@@ -4282,6 +4298,10 @@ function bootstrap(): void {
     void galpyToolkitModal.open(opts);
   };
 
+  openRbcodesToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
+    void rbcodesToolkitModal.open(opts);
+  };
+
   openJwstAlma = () => {
     void jwstAlmaModal.open();
   };
@@ -5347,6 +5367,7 @@ function bootstrap(): void {
       onOpenEnzoGrackleToolkit: () => openEnzoGrackleToolkit(),
       onOpenGalfitToolkit: () => openGalfitToolkit(),
       onOpenGalpyToolkit: () => openGalpyToolkit(),
+      onOpenRbcodesToolkit: () => openRbcodesToolkit(),
       onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
       onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
       onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
@@ -5454,6 +5475,7 @@ function bootstrap(): void {
     onOpenSwiftToolkit: () => openSwiftToolkit(),
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
+    onOpenRbcodesToolkit: () => openRbcodesToolkit(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenIfuViewer: () => openIfuViewer(),
     onOpenFrbTomography: () => openFrbTomography(),

@@ -35,6 +35,7 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'gizmo-fire',
   'mesa',
   'swift',
+  'rbcodes',
 ] as const;
 
 export const TOOLKIT_ID_ALIASES: Record<string, string> = {
@@ -126,6 +127,8 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   emcee_dynesty: 'emcee-dynesty',
   emcee: 'emcee-dynesty',
   dynesty: 'emcee-dynesty',
+  'rbcodes-toolkit': 'rbcodes',
+  rb_spec: 'rbcodes',
 };
 
 const knownToolkitIds = new Set<string>(BUILTIN_TOOLKIT_IDS);

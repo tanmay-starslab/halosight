@@ -40,6 +40,7 @@ export type LabHubActionKey =
   | 'onOpenSwiftToolkit'
   | 'onOpenHalotoolsToolkit'
   | 'onOpenGalpyToolkit'
+  | 'onOpenRbcodesToolkit'
   | 'onOpenScalingExplorer'
   | 'onOpenIfuViewer'
   | 'onOpenFrbTomography'
@@ -319,6 +320,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'compare',
     keywords: ['galpy', 'gala', 'bovy', 'price-whelan', 'orbit', 'staeckel', 'action', 'jacobi', 'stream', 'fardal', 'gd-1', 'pal5', 'bar'],
+  },
+  {
+    id: 'rbcodes',
+    actionKey: 'onOpenRbcodesToolkit',
+    title: 'rbcodes CGM Spectroscopy',
+    description: 'Legendre/Chebyshev continuum fitting, rest-frame equivalent width, AODM column density, and v90 kinematics.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['rbcodes', 'rb_spec', 'bordoloi', 'continuum', 'legendre', 'chebyshev', 'aodm', 'equivalent width', 'v90', 'cos', 'hires', 'uves', 'muse', 'jwst'],
   },
   {
     id: 'camels-suite',

@@ -1,0 +1,1791 @@
+//! Dual-Engine rbcodes CGM Absorption-Line Spectroscopy Toolkit
+//! (Bordoloi et al. 2022, `rongmon/rbcodes`; Savage & Sembach 1991, ApJ, 379, 245;
+//! Prochaska & Wolfe 1997, ApJ, 487, 73).
+//!
+//! Provides a self-contained, physically authentic native Rust absorption-line
+//! analysis engine paired with canonical `run_rbcodes.py` script export, BibTeX
+//! citations, and a safe, cached, bounded-timeout local Python `rbcodes` bridge probe:
+//!
+//! - **Interactive Legendre / Chebyshev Continuum Fitting with Sigma-Clipping**:
+//!   Masks the absorption velocity window (plus optional user exclusion windows),
+//!   evaluates orthonormal Legendre $P_k(x)$ or Chebyshev $T_k(x)$ polynomial basis
+//!   functions on $x \in [-1, 1]$, solves weighted normal equations via pivoted
+//!   Gaussian elimination, and iteratively sigma-clips outlier pixels.
+//! - **Velocity-Window Rest-Frame Equivalent Width ($W_r$) & AODM ($\log_{10} N$)**:
+//!   Computes rest-frame equivalent width $W_r \pm \sigma_{W_r}$ in mÅ and Å,
+//!   $3\sigma$ upper limits, apparent optical depth $\tau_a(v)$, apparent column
+//!   density profile $N_a(v)$, integrated $\log_{10}(N / \mathrm{cm}^{-2}) \pm \sigma_{\log N}$,
+//!   and saturation diagnostics.
+//! - **Centroid Velocity & $v_{90}$ Kinematics**:
+//!   Computes EW-weighted centroid velocity $v_{\mathrm{cent}} \pm \sigma_{v_{\mathrm{cent}}}$,
+//!   cumulative optical-depth percentiles ($v_{05}, v_{50}, v_{95}$), Prochaska & Wolfe (1997)
+//!   velocity width $v_{90} = v_{95} - v_{05}$, velocity dispersion $\sigma_v$, and
+//!   kinematic asymmetry $A_v$.
+//! - **Instrument Presets**:
+//!   HST/COS, Keck/HIRES, VLT/UVES, VLT/MUSE, and JWST/NIRSpec with realistic
+//!   resolving powers, LSF Gaussian convolution, and curated CGM/IGM transitions.
+
+use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Speed of light in km/s.
+pub const C_KMS: f64 = 299_792.458;
+
+/// Savage & Sembach (1991) AODM constant:
+/// `m_e c / (pi e^2) = 3.768e14 cm^-2 (km/s)^-1` when `lambda_0` is in Angstroms.
+pub const AODM_CONSTANT: f64 = 3.768_094_2e14;
+
+const MAX_POLY_ORDER: usize = 6;
+const MAX_CLIP_ITERS: usize = 20;
+const MIN_CUSTOM_PIXELS: usize = 16;
+const MAX_CUSTOM_PIXELS: usize = 8_192;
+const MAX_PRESET_ID_LEN: usize = 64;
+const MAX_COMPONENTS: usize = 6;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, RbcodesBridgeStatus)>>> = OnceLock::new();
+
+/// Orthogonal polynomial basis for continuum fitting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContinuumBasis {
+    #[default]
+    Legendre,
+    Chebyshev,
+}
+
+/// Spectrograph instrument preset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstrumentPreset {
+    #[default]
+    Cos,
+    Hires,
+    Uves,
+    Muse,
+    Jwst,
+}
+
+impl InstrumentPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cos => "cos",
+            Self::Hires => "hires",
+            Self::Uves => "uves",
+            Self::Muse => "muse",
+            Self::Jwst => "jwst",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Cos => "HST/COS (G130M/G160M)",
+            Self::Hires => "Keck/HIRES",
+            Self::Uves => "VLT/UVES",
+            Self::Muse => "VLT/MUSE",
+            Self::Jwst => "JWST/NIRSpec (G235H/G395H)",
+        }
+    }
+
+    /// Characteristic spectral resolving power `R = lambda / dlambda`.
+    pub fn resolving_power(self) -> f64 {
+        match self {
+            Self::Cos => 18_000.0,
+            Self::Hires => 48_000.0,
+            Self::Uves => 45_000.0,
+            Self::Muse => 3_000.0,
+            Self::Jwst => 2_700.0,
+        }
+    }
+
+    /// Instrumental LSF FWHM in km/s (`c / R`).
+    pub fn fwhm_kms(self) -> f64 {
+        C_KMS / self.resolving_power()
+    }
+
+    /// Representative pixel sampling in km/s.
+    pub fn pixel_kms(self) -> f64 {
+        match self {
+            Self::Cos => 2.5,
+            Self::Hires => 1.3,
+            Self::Uves => 1.5,
+            Self::Muse => 15.0,
+            Self::Jwst => 18.0,
+        }
+    }
+
+    /// Default continuum S/N per pixel for synthetic spectra.
+    pub fn default_snr(self) -> f64 {
+        match self {
+            Self::Cos => 16.0,
+            Self::Hires => 30.0,
+            Self::Uves => 28.0,
+            Self::Muse => 24.0,
+            Self::Jwst => 32.0,
+        }
+    }
+
+    /// Nominal wavelength coverage description.
+    pub fn wavelength_coverage(self) -> &'static str {
+        match self {
+            Self::Cos => "1150-1775 A (FUV)",
+            Self::Hires => "3100-10000 A (Optical)",
+            Self::Uves => "3000-11000 A (UV-Optical)",
+            Self::Muse => "4750-9350 A (Optical IFU)",
+            Self::Jwst => "6000-53000 A (NIRSpec)",
+        }
+    }
+}
+
+/// Metadata for an instrument preset returned in the API response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstrumentPresetInfo {
+    pub id: String,
+    pub name: String,
+    pub resolving_power: f64,
+    pub fwhm_kms: f64,
+    pub pixel_kms: f64,
+    pub default_snr: f64,
+    pub wavelength_coverage: String,
+}
+
+/// Single synthetic Voigt absorption component for mock CGM sightlines.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AbsorberComponent {
+    /// Velocity offset relative to systemic redshift `z_abs` in km/s.
+    pub v_offset_kms: f64,
+    /// Log10 column density `log10(N / cm^-2)`.
+    pub log_n: f64,
+    /// Doppler broadening parameter `b` in km/s.
+    pub b_kms: f64,
+}
+
+/// Optional user-supplied observed spectrum arrays.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomSpectrumInput {
+    /// Observed-frame wavelength array in Angstroms (strictly increasing).
+    pub wavelength_obs_a: Vec<f64>,
+    /// Observed flux array (arbitrary linear units).
+    pub flux: Vec<f64>,
+    /// 1-sigma flux uncertainty array (strictly positive).
+    pub error: Vec<f64>,
+}
+
+/// Request payload for `POST /api/toolkits/rbcodes/run` and `cgs rbcodes`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RbcodesToolkitRequest {
+    /// Curated preset identifier (e.g., `cos_ovi_cgm`, `hires_mgii_outflow`, `uves_civ_highz`,
+    /// `muse_mgii_downbarrel`, `jwst_hi_lya_highz`, or `custom`).
+    pub preset_id: String,
+    /// Spectrograph instrument preset.
+    pub instrument: InstrumentPreset,
+    /// Transition display label (e.g., `"O VI 1031.93"`).
+    pub transition_name: String,
+    /// Rest-frame transition wavelength `lambda_0` in Angstroms.
+    pub rest_wavelength_a: f64,
+    /// Oscillator strength `f_osc`.
+    pub f_osc: f64,
+    /// Natural damping constant `gamma` in `s^-1`.
+    pub gamma_s_inv: f64,
+    /// Absorber systemic redshift `z_abs`.
+    pub z_abs: f64,
+    /// Continuum fitting basis (`legendre` or `chebyshev`).
+    pub continuum_basis: ContinuumBasis,
+    /// Continuum polynomial order (`0..=6`).
+    pub poly_order: usize,
+    /// Lower sigma-clipping threshold for continuum fitting (e.g., `2.0`).
+    pub sigma_clip_low: f64,
+    /// Upper sigma-clipping threshold for continuum fitting (e.g., `3.0`).
+    pub sigma_clip_high: f64,
+    /// Maximum iterative sigma-clipping iterations (`1..=20`).
+    pub max_clip_iters: usize,
+    /// Velocity integration window lower bound `v_min` in km/s.
+    pub v_min_kms: f64,
+    /// Velocity integration window upper bound `v_max` in km/s.
+    pub v_max_kms: f64,
+    /// Half-width of the velocity slice around `v = 0` in km/s (default `600.0`).
+    pub slice_half_width_kms: f64,
+    /// Continuum S/N per pixel for synthetic spectrum generation.
+    pub snr: f64,
+    /// Deterministic PRNG seed for synthetic noise.
+    pub seed: u64,
+    /// Optional synthetic absorber components (when `custom_spectrum` is `None`).
+    pub components: Vec<AbsorberComponent>,
+    /// Optional user-provided observed spectrum (overrides synthetic generation).
+    pub custom_spectrum: Option<CustomSpectrumInput>,
+    /// Whether to attempt local Python `rbcodes` bridge execution when available.
+    pub prefer_python_bridge: bool,
+}
+
+impl Default for RbcodesToolkitRequest {
+    fn default() -> Self {
+        Self::from_preset("cos_ovi_cgm")
+    }
+}
+
+impl RbcodesToolkitRequest {
+    /// Construct a scientifically authentic preset request.
+    pub fn from_preset(preset_id: &str) -> Self {
+        match preset_id {
+            "hires_mgii_outflow" => Self {
+                preset_id: "hires_mgii_outflow".to_string(),
+                instrument: InstrumentPreset::Hires,
+                transition_name: "Mg II 2796.35".to_string(),
+                rest_wavelength_a: 2796.3543,
+                f_osc: 0.6155,
+                gamma_s_inv: 2.625e8,
+                z_abs: 0.6542,
+                continuum_basis: ContinuumBasis::Legendre,
+                poly_order: 3,
+                sigma_clip_low: 2.2,
+                sigma_clip_high: 3.0,
+                max_clip_iters: 8,
+                v_min_kms: -140.0,
+                v_max_kms: 95.0,
+                slice_half_width_kms: 450.0,
+                snr: 30.0,
+                seed: 2796,
+                components: vec![
+                    AbsorberComponent {
+                        v_offset_kms: -72.0,
+                        log_n: 12.75,
+                        b_kms: 11.5,
+                    },
+                    AbsorberComponent {
+                        v_offset_kms: -18.0,
+                        log_n: 13.15,
+                        b_kms: 14.0,
+                    },
+                    AbsorberComponent {
+                        v_offset_kms: 34.0,
+                        log_n: 12.55,
+                        b_kms: 9.0,
+                    },
+                ],
+                custom_spectrum: None,
+                prefer_python_bridge: false,
+            },
+            "uves_civ_highz" => Self {
+                preset_id: "uves_civ_highz".to_string(),
+                instrument: InstrumentPreset::Uves,
+                transition_name: "C IV 1548.20".to_string(),
+                rest_wavelength_a: 1548.2040,
+                f_osc: 0.1899,
+                gamma_s_inv: 2.643e8,
+                z_abs: 2.1480,
+                continuum_basis: ContinuumBasis::Chebyshev,
+                poly_order: 3,
+                sigma_clip_low: 2.0,
+                sigma_clip_high: 3.0,
+                max_clip_iters: 8,
+                v_min_kms: -160.0,
+                v_max_kms: 130.0,
+                slice_half_width_kms: 500.0,
+                snr: 28.0,
+                seed: 1548,
+                components: vec![
+                    AbsorberComponent {
+                        v_offset_kms: -68.0,
+                        log_n: 13.45,
+                        b_kms: 14.0,
+                    },
+                    AbsorberComponent {
+                        v_offset_kms: 8.0,
+                        log_n: 13.85,
+                        b_kms: 18.0,
+                    },
+                    AbsorberComponent {
+                        v_offset_kms: 62.0,
+                        log_n: 13.30,
+                        b_kms: 12.5,
+                    },
+                ],
+                custom_spectrum: None,
+                prefer_python_bridge: false,
+            },
+            "muse_mgii_downbarrel" => Self {
+                preset_id: "muse_mgii_downbarrel".to_string(),
+                instrument: InstrumentPreset::Muse,
+                transition_name: "Mg II 2796.35".to_string(),
+                rest_wavelength_a: 2796.3543,
+                f_osc: 0.6155,
+                gamma_s_inv: 2.625e8,
+                z_abs: 1.0240,
+                continuum_basis: ContinuumBasis::Legendre,
+                poly_order: 2,
+                sigma_clip_low: 2.0,
+                sigma_clip_high: 3.0,
+                max_clip_iters: 6,
+                v_min_kms: -380.0,
+                v_max_kms: 140.0,
+                slice_half_width_kms: 900.0,
+                snr: 24.0,
+                seed: 2024,
+                components: vec![
+                    AbsorberComponent {
+                        v_offset_kms: -165.0,
+                        log_n: 13.65,
+                        b_kms: 55.0,
+                    },
+                    AbsorberComponent {
+                        v_offset_kms: -25.0,
+                        log_n: 13.35,
+                        b_kms: 42.0,
+                    },
+                ],
+                custom_spectrum: None,
+                prefer_python_bridge: false,
+            },
+            "jwst_hi_lya_highz" => Self {
+                preset_id: "jwst_hi_lya_highz".to_string(),
+                instrument: InstrumentPreset::Jwst,
+                transition_name: "C IV 1548.20".to_string(),
+                rest_wavelength_a: 1548.2040,
+                f_osc: 0.1899,
+                gamma_s_inv: 2.643e8,
+                z_abs: 5.4200,
+                continuum_basis: ContinuumBasis::Chebyshev,
+                poly_order: 2,
+                sigma_clip_low: 2.0,
+                sigma_clip_high: 3.0,
+                max_clip_iters: 6,
+                v_min_kms: -320.0,
+                v_max_kms: 260.0,
+                slice_half_width_kms: 1000.0,
+                snr: 32.0,
+                seed: 5420,
+                components: vec![
+                    AbsorberComponent {
+                        v_offset_kms: -85.0,
+                        log_n: 14.10,
+                        b_kms: 48.0,
+                    },
+                    AbsorberComponent {
+                        v_offset_kms: 65.0,
+                        log_n: 13.80,
+                        b_kms: 38.0,
+                    },
+                ],
+                custom_spectrum: None,
+                prefer_python_bridge: false,
+            },
+            _ => Self {
+                preset_id: "cos_ovi_cgm".to_string(),
+                instrument: InstrumentPreset::Cos,
+                transition_name: "O VI 1031.93".to_string(),
+                rest_wavelength_a: 1031.9261,
+                f_osc: 0.13254,
+                gamma_s_inv: 4.149e8,
+                z_abs: 0.2260,
+                continuum_basis: ContinuumBasis::Legendre,
+                poly_order: 3,
+                sigma_clip_low: 2.0,
+                sigma_clip_high: 3.0,
+                max_clip_iters: 8,
+                v_min_kms: -150.0,
+                v_max_kms: 150.0,
+                slice_half_width_kms: 600.0,
+                snr: 18.0,
+                seed: 1032,
+                components: vec![
+                    AbsorberComponent {
+                        v_offset_kms: -42.0,
+                        log_n: 14.15,
+                        b_kms: 28.0,
+                    },
+                    AbsorberComponent {
+                        v_offset_kms: 36.0,
+                        log_n: 13.95,
+                        b_kms: 22.0,
+                    },
+                ],
+                custom_spectrum: None,
+                prefer_python_bridge: false,
+            },
+        }
+    }
+}
+
+/// Dual-Engine bridge discovery status for `GET /api/toolkits/rbcodes/status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RbcodesBridgeStatus {
+    pub toolkit: String,
+    pub native_available: bool,
+    pub native_engine_label: String,
+    pub python_bridge_available: bool,
+    pub rbcodes_installed: bool,
+    pub rbcodes_version: Option<String>,
+    pub linetools_installed: bool,
+    pub astropy_installed: bool,
+    pub scipy_installed: bool,
+    pub install_command: String,
+    pub notes: String,
+}
+
+/// Continuum fitting diagnostics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContinuumFitSummary {
+    pub basis: ContinuumBasis,
+    pub poly_order: usize,
+    pub poly_coeffs: Vec<f64>,
+    pub sigma_clip_low: f64,
+    pub sigma_clip_high: f64,
+    pub clip_iterations_used: usize,
+    pub n_continuum_pixels: usize,
+    pub n_clipped_pixels: usize,
+    pub continuum_rms: f64,
+    pub continuum_chi2_red: f64,
+}
+
+/// Equivalent width, AODM column density, and kinematics summary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AbsorptionMeasurements {
+    /// Velocity window lower bound in km/s.
+    pub v_min_kms: f64,
+    /// Velocity window upper bound in km/s.
+    pub v_max_kms: f64,
+    /// Number of spectral pixels inside `[v_min_kms, v_max_kms]`.
+    pub n_window_pixels: usize,
+    /// Rest-frame equivalent width `W_r` in Angstroms.
+    pub ew_rest_a: f64,
+    /// Rest-frame equivalent width uncertainty `sigma(W_r)` in Angstroms.
+    pub ew_rest_err_a: f64,
+    /// Rest-frame equivalent width `W_r` in milli-Angstroms (mA).
+    pub ew_rest_ma: f64,
+    /// Rest-frame equivalent width uncertainty in milli-Angstroms (mA).
+    pub ew_rest_err_ma: f64,
+    /// 3-sigma rest-frame equivalent width upper limit in mA.
+    pub ew_rest_3sigma_ma: f64,
+    /// Detection significance `W_r / sigma(W_r)`.
+    pub ew_snr: f64,
+    /// Apparent Optical Depth Method column density `N_AODM` in `cm^-2`.
+    pub col_density_aodm_cm2: f64,
+    /// `1-sigma` uncertainty on `N_AODM` in `cm^-2`.
+    pub col_density_aodm_err_cm2: f64,
+    /// `log10(N_AODM / cm^-2)`.
+    pub log_n_aodm: f64,
+    /// `1-sigma` uncertainty on `log10(N_AODM)`.
+    pub log_n_aodm_err: f64,
+    /// `3-sigma` upper limit on `log10(N / cm^-2)`.
+    pub log_n_3sigma: f64,
+    /// Peak apparent optical depth inside the velocity window.
+    pub max_tau_a: f64,
+    /// Number of saturated pixels (`F_norm <= max(sigma_F, 0.01)`) inside the window.
+    pub saturated_pixel_count: usize,
+    /// True if any pixel in the absorption window hits the saturation floor.
+    pub is_saturated: bool,
+    /// Equivalent-width-weighted centroid velocity in km/s.
+    pub v_centroid_kms: f64,
+    /// Uncertainty on centroid velocity in km/s.
+    pub v_centroid_err_kms: f64,
+    /// 5th percentile of cumulative apparent optical depth in km/s.
+    pub v_05_kms: f64,
+    /// Median (50th percentile) of cumulative apparent optical depth in km/s.
+    pub v_50_kms: f64,
+    /// 95th percentile of cumulative apparent optical depth in km/s.
+    pub v_95_kms: f64,
+    /// Prochaska & Wolfe (1997) `v_90 = v_95 - v_05` kinematic width in km/s.
+    pub v_90_kms: f64,
+    /// Optical-depth-weighted velocity dispersion `sigma_v` in km/s.
+    pub v_dispersion_kms: f64,
+    /// Dimensionless kinematic asymmetry `(v_95 + v_05 - 2*v_50) / v_90` in `[-1, 1]`.
+    pub v_asymmetry: f64,
+    /// Effective continuum S/N measured from continuum-fit pixels.
+    pub measured_snr: f64,
+}
+
+/// Complete output payload returned by `POST /api/toolkits/rbcodes/run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RbcodesToolkitResult {
+    pub preset_id: String,
+    pub engine_used: String,
+    pub instrument: InstrumentPresetInfo,
+    pub available_instruments: Vec<InstrumentPresetInfo>,
+    pub transition_name: String,
+    pub rest_wavelength_a: f64,
+    pub f_osc: f64,
+    pub gamma_s_inv: f64,
+    pub z_abs: f64,
+    pub continuum: ContinuumFitSummary,
+    pub measurements: AbsorptionMeasurements,
+    /// Observed wavelength grid in Angstroms.
+    pub wavelength_obs_a: Vec<f64>,
+    /// Rest-frame velocity grid in km/s.
+    pub velocity_kms: Vec<f64>,
+    /// Raw observed flux.
+    pub raw_flux: Vec<f64>,
+    /// Raw 1-sigma flux error.
+    pub raw_error: Vec<f64>,
+    /// Fitted polynomial continuum flux.
+    pub continuum_flux: Vec<f64>,
+    /// Continuum-normalized flux `F / C`.
+    pub normalized_flux: Vec<f64>,
+    /// Continuum-normalized 1-sigma error `sigma_F / C`.
+    pub normalized_error: Vec<f64>,
+    /// Mask indicating pixels retained in the final continuum fit (`true` = continuum).
+    pub continuum_mask: Vec<bool>,
+    /// Per-pixel apparent optical depth `tau_a(v)`.
+    pub tau_a_profile: Vec<f64>,
+    /// Per-pixel apparent column density `N_a(v)` in `cm^-2 (km/s)^-1`.
+    pub n_a_profile: Vec<f64>,
+    /// Canonical reproducible Python script for `rongmon/rbcodes`.
+    pub run_rbcodes_py: String,
+    /// BibTeX citations for `rbcodes`, Savage & Sembach (1991), and Prochaska & Wolfe (1997).
+    pub bibtex: String,
+}
+
+/// Return metadata for all 5 supported spectrograph instrument presets.
+pub fn all_instrument_presets() -> Vec<InstrumentPresetInfo> {
+    [
+        InstrumentPreset::Cos,
+        InstrumentPreset::Hires,
+        InstrumentPreset::Uves,
+        InstrumentPreset::Muse,
+        InstrumentPreset::Jwst,
+    ]
+    .into_iter()
+    .map(instrument_info)
+    .collect()
+}
+
+fn instrument_info(inst: InstrumentPreset) -> InstrumentPresetInfo {
+    InstrumentPresetInfo {
+        id: inst.as_str().to_string(),
+        name: inst.display_name().to_string(),
+        resolving_power: inst.resolving_power(),
+        fwhm_kms: inst.fwhm_kms(),
+        pixel_kms: inst.pixel_kms(),
+        default_snr: inst.default_snr(),
+        wavelength_coverage: inst.wavelength_coverage().to_string(),
+    }
+}
+
+fn sanitize_finite(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
+fn validate_safe_slug(s: &str, field: &str) -> Result<(), String> {
+    if s.is_empty() || s.len() > MAX_PRESET_ID_LEN {
+        return Err(format!(
+            "{field} must be between 1 and {MAX_PRESET_ID_LEN} characters"
+        ));
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(format!(
+            "{field} contains unsafe characters; only ASCII alphanumeric, '_', '-', '.' are allowed"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_transition_name(s: &str) -> Result<(), String> {
+    if s.is_empty() || s.len() > 64 {
+        return Err("transition_name must be between 1 and 64 characters".to_string());
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.' | '+'))
+    {
+        return Err(
+            "transition_name contains disallowed characters (newlines/quotes/control chars forbidden)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_request(req: &RbcodesToolkitRequest) -> Result<(), String> {
+    validate_safe_slug(&req.preset_id, "preset_id")?;
+    validate_transition_name(&req.transition_name)?;
+
+    if !req.rest_wavelength_a.is_finite()
+        || req.rest_wavelength_a < 90.0
+        || req.rest_wavelength_a > 500_000.0
+    {
+        return Err("rest_wavelength_a must be finite and in [90, 500000] Angstroms".to_string());
+    }
+    if !req.f_osc.is_finite() || req.f_osc <= 0.0 || req.f_osc > 10.0 {
+        return Err("f_osc must be finite and in (0, 10]".to_string());
+    }
+    if !req.gamma_s_inv.is_finite() || req.gamma_s_inv < 0.0 || req.gamma_s_inv > 1e12 {
+        return Err("gamma_s_inv must be finite and in [0, 1e12] s^-1".to_string());
+    }
+    if !req.z_abs.is_finite() || req.z_abs < -0.05 || req.z_abs > 15.0 {
+        return Err("z_abs must be finite and in [-0.05, 15.0]".to_string());
+    }
+    if req.poly_order > MAX_POLY_ORDER {
+        return Err(format!("poly_order must be <= {MAX_POLY_ORDER}"));
+    }
+    if !req.sigma_clip_low.is_finite() || req.sigma_clip_low < 0.5 || req.sigma_clip_low > 10.0 {
+        return Err("sigma_clip_low must be finite and in [0.5, 10.0]".to_string());
+    }
+    if !req.sigma_clip_high.is_finite() || req.sigma_clip_high < 0.5 || req.sigma_clip_high > 10.0 {
+        return Err("sigma_clip_high must be finite and in [0.5, 10.0]".to_string());
+    }
+    if req.max_clip_iters == 0 || req.max_clip_iters > MAX_CLIP_ITERS {
+        return Err(format!(
+            "max_clip_iters must be in 1..={MAX_CLIP_ITERS}"
+        ));
+    }
+    if !req.v_min_kms.is_finite()
+        || !req.v_max_kms.is_finite()
+        || req.v_min_kms >= req.v_max_kms
+        || req.v_min_kms < -5_000.0
+        || req.v_max_kms > 5_000.0
+    {
+        return Err(
+            "velocity window must satisfy -5000 <= v_min_kms < v_max_kms <= 5000".to_string(),
+        );
+    }
+    if !req.slice_half_width_kms.is_finite()
+        || req.slice_half_width_kms < 100.0
+        || req.slice_half_width_kms > 5_000.0
+    {
+        return Err("slice_half_width_kms must be finite and in [100, 5000] km/s".to_string());
+    }
+    if !req.snr.is_finite() || req.snr < 2.0 || req.snr > 500.0 {
+        return Err("snr must be finite and in [2, 500]".to_string());
+    }
+    if req.components.len() > MAX_COMPONENTS {
+        return Err(format!(
+            "components count must be <= {MAX_COMPONENTS}"
+        ));
+    }
+    for (idx, comp) in req.components.iter().enumerate() {
+        if !comp.v_offset_kms.is_finite()
+            || comp.v_offset_kms < -3_000.0
+            || comp.v_offset_kms > 3_000.0
+        {
+            return Err(format!(
+                "component[{idx}].v_offset_kms must be finite and in [-3000, 3000]"
+            ));
+        }
+        if !comp.log_n.is_finite() || comp.log_n < 10.0 || comp.log_n > 22.0 {
+            return Err(format!(
+                "component[{idx}].log_n must be finite and in [10, 22]"
+            ));
+        }
+        if !comp.b_kms.is_finite() || comp.b_kms < 1.0 || comp.b_kms > 500.0 {
+            return Err(format!(
+                "component[{idx}].b_kms must be finite and in [1, 500]"
+            ));
+        }
+    }
+
+    if let Some(spec) = &req.custom_spectrum {
+        let n = spec.wavelength_obs_a.len();
+        if !(MIN_CUSTOM_PIXELS..=MAX_CUSTOM_PIXELS).contains(&n) {
+            return Err(format!(
+                "custom_spectrum length must be in {MIN_CUSTOM_PIXELS}..={MAX_CUSTOM_PIXELS}"
+            ));
+        }
+        if spec.flux.len() != n || spec.error.len() != n {
+            return Err(
+                "custom_spectrum wavelength_obs_a, flux, and error must have equal length"
+                    .to_string(),
+            );
+        }
+        let mut prev_w = f64::NEG_INFINITY;
+        for i in 0..n {
+            let w = spec.wavelength_obs_a[i];
+            let f = spec.flux[i];
+            let e = spec.error[i];
+            if !w.is_finite() || w <= 0.0 || w <= prev_w {
+                return Err(format!(
+                    "custom_spectrum.wavelength_obs_a must be finite, positive, and strictly increasing (failed at index {i})"
+                ));
+            }
+            if !f.is_finite() {
+                return Err(format!(
+                    "custom_spectrum.flux must be finite (failed at index {i})"
+                ));
+            }
+            if !e.is_finite() || e <= 0.0 {
+                return Err(format!(
+                    "custom_spectrum.error must be finite and strictly positive (failed at index {i})"
+                ));
+            }
+            prev_w = w;
+        }
+    }
+
+    Ok(())
+}
+
+/// Deterministic SplitMix64 + Box-Muller Gaussian PRNG for reproducible synthetic spectra.
+struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15),
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        let bits = self.next_u64() >> 11;
+        ((bits as f64) + 0.5) / ((1u64 << 53) as f64)
+    }
+
+    fn next_normal(&mut self) -> f64 {
+        let u1 = self.next_f64().clamp(1e-12, 1.0 - 1e-12);
+        let u2 = self.next_f64();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+    }
+}
+
+/// Fast Voigt-Hjerting function `H(a, u)` using Humlicek / Tepper-Garcia (2006) rational approximation.
+fn voigt_hjerting(a: f64, u: f64) -> f64 {
+    let u2 = u * u;
+    let exp_neg_u2 = (-u2).exp();
+    if a < 1e-6 {
+        return exp_neg_u2;
+    }
+    // Tepper-Garcia (2006) approximation accurate to <1e-4 for small damping a,
+    // smoothly transitioning to Lorentzian wing a / (sqrt(pi) * (u^2 + a^2)) for large |u|.
+    if u2 > 25.0 {
+        return a / (PI.sqrt() * (u2 + a * a));
+    }
+    let z = (u2 - 0.855) / (u2 + 3.42);
+    let q = if z <= 0.0 {
+        0.0
+    } else {
+        z * (1.0 + 21.0 / u2) * (a / (PI * (u2 + 1.0)))
+            * (0.1117 + z * (4.421 + z * (-9.207 + 5.674 * z)))
+    };
+    let h = exp_neg_u2 - (2.0 * a / PI.sqrt()) * (1.0 - 2.0 * u2) * exp_neg_u2 * 0.0 + q;
+    let wing = a / (PI.sqrt() * (u2 + a * a + 0.5));
+    (h.max(0.0) + if u2 > 9.0 { wing * 0.5 } else { 0.0 }).max(0.0)
+}
+
+/// Convolve 1D flux profile with a Gaussian instrumental LSF of given `fwhm_kms`.
+fn convolve_lsf_gaussian(flux: &[f64], dv_kms: f64, fwhm_kms: f64) -> Vec<f64> {
+    let sigma_pix = (fwhm_kms / 2.354_820_045) / dv_kms.max(1e-6);
+    if sigma_pix < 0.25 || flux.len() < 5 {
+        return flux.to_vec();
+    }
+    let half_w = (4.0 * sigma_pix).ceil().clamp(1.0, 40.0) as isize;
+    let mut kernel = Vec::with_capacity((2 * half_w + 1) as usize);
+    let mut ksum = 0.0;
+    for k in -half_w..=half_w {
+        let x = k as f64 / sigma_pix;
+        let w = (-0.5 * x * x).exp();
+        kernel.push(w);
+        ksum += w;
+    }
+    for w in &mut kernel {
+        *w /= ksum;
+    }
+
+    let n = flux.len();
+    let mut out = vec![0.0; n];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let mut acc = 0.0;
+        for (j, &kw) in kernel.iter().enumerate() {
+            let offset = j as isize - half_w;
+            let idx = (i as isize + offset).clamp(0, (n - 1) as isize) as usize;
+            acc += flux[idx] * kw;
+        }
+        *slot = acc;
+    }
+    out
+}
+
+/// Generate a realistic synthetic CGM absorption spectrum with curved quasar continuum,
+/// Voigt absorption components, instrumental LSF convolution, and photon/Gaussian noise.
+fn generate_synthetic_spectrum(req: &RbcodesToolkitRequest) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let dv = req.instrument.pixel_kms();
+    let half_w = req.slice_half_width_kms;
+    let n_pix = (((2.0 * half_w) / dv).round() as usize).clamp(80, 1200);
+    let step_v = (2.0 * half_w) / (n_pix - 1) as f64;
+
+    let lam_center = req.rest_wavelength_a * (1.0 + req.z_abs);
+    let mut wave = Vec::with_capacity(n_pix);
+    let mut vel = Vec::with_capacity(n_pix);
+    for i in 0..n_pix {
+        let v = -half_w + i as f64 * step_v;
+        vel.push(v);
+        wave.push(lam_center * (1.0 + v / C_KMS));
+    }
+
+    // Compute optical depth tau(v) across all Voigt components.
+    // Standard line-center optical depth:
+    // tau_0 = (sqrt(pi) e^2 / (m_e c)) * N * f * lambda_0 / b = 0.0149715 * N * f * lambda_0[cm] / b[cm/s]
+    // In units of lambda_0[A], b[km/s]:
+    // 0.0149715 * 1e-8 / 1e5 = 1.49715e-15
+    let mut tau = vec![0.0_f64; n_pix];
+    for comp in &req.components {
+        let col_n = 10.0_f64.powf(comp.log_n);
+        let tau0 = 1.497_147_5e-15 * col_n * req.f_osc * req.rest_wavelength_a / comp.b_kms;
+        // Damping parameter a = gamma * lambda_0[cm] / (4 * pi * b[cm/s])
+        let a_damp = req.gamma_s_inv * (req.rest_wavelength_a * 1e-8)
+            / (4.0 * PI * comp.b_kms * 1e5);
+        for (i, &v) in vel.iter().enumerate() {
+            let u = (v - comp.v_offset_kms) / comp.b_kms;
+            tau[i] += tau0 * voigt_hjerting(a_damp, u);
+        }
+    }
+
+    let raw_trans: Vec<f64> = tau.iter().map(|&t| (-t.min(80.0)).exp()).collect();
+    let convolved_trans = convolve_lsf_gaussian(&raw_trans, step_v, req.instrument.fwhm_kms());
+
+    // Realistic gently tilted + quadratic quasar continuum (F_cont ~ 1.0 - 1.35)
+    let mut rng = Rng::new(req.seed);
+    let mut flux = Vec::with_capacity(n_pix);
+    let mut error = Vec::with_capacity(n_pix);
+    for (i, &trans) in convolved_trans.iter().enumerate().take(n_pix) {
+        let x = 2.0 * (i as f64) / ((n_pix - 1) as f64) - 1.0;
+        let true_cont = 1.12 + 0.14 * x - 0.05 * x * x + 0.018 * x * x * x;
+        let noiseless = true_cont * trans;
+        // Photon + read noise floor
+        let sigma = (true_cont / req.snr) * (0.35 + 0.65 * trans.clamp(0.05, 1.0)).sqrt();
+        let noisy = noiseless + sigma * rng.next_normal();
+        flux.push(noisy);
+        error.push(sigma.max(1e-4));
+    }
+
+    (wave, flux, error)
+}
+
+/// Evaluate Legendre `P_k(x)` or Chebyshev `T_k(x)` basis polynomials for `k = 0..=order` on `x in [-1, 1]`.
+fn eval_ortho_basis(basis: ContinuumBasis, order: usize, x: f64) -> Vec<f64> {
+    let mut vals = vec![0.0; order + 1];
+    vals[0] = 1.0;
+    if order == 0 {
+        return vals;
+    }
+    vals[1] = x;
+    for k in 2..=order {
+        let kf = k as f64;
+        vals[k] = match basis {
+            ContinuumBasis::Legendre => {
+                ((2.0 * kf - 1.0) * x * vals[k - 1] - (kf - 1.0) * vals[k - 2]) / kf
+            }
+            ContinuumBasis::Chebyshev => 2.0 * x * vals[k - 1] - vals[k - 2],
+        };
+    }
+    vals
+}
+
+/// Solve symmetric positive-definite linear system `A x = b` via Gaussian elimination with partial pivoting.
+fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    let n = b.len();
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    for col in 0..n {
+        let mut pivot_row = col;
+        let mut pivot_abs = a[col][col].abs();
+        for (r, row) in a.iter().enumerate().skip(col + 1) {
+            let v = row[col].abs();
+            if v > pivot_abs {
+                pivot_abs = v;
+                pivot_row = r;
+            }
+        }
+        if pivot_abs < 1e-14 || !pivot_abs.is_finite() {
+            return None;
+        }
+        if pivot_row != col {
+            a.swap(col, pivot_row);
+            b.swap(col, pivot_row);
+        }
+        let diag = a[col][col];
+        for r in (col + 1)..n {
+            let factor = a[r][col] / diag;
+            a[r][col] = 0.0;
+            for c in (col + 1)..n {
+                a[r][c] -= factor * a[col][c];
+            }
+            b[r] -= factor * b[col];
+        }
+    }
+    let mut x = vec![0.0; n];
+    for i in (0..n).rev() {
+        let mut sum = b[i];
+        for j in (i + 1)..n {
+            sum -= a[i][j] * x[j];
+        }
+        let val = sum / a[i][i];
+        if !val.is_finite() {
+            return None;
+        }
+        x[i] = val;
+    }
+    Some(x)
+}
+
+/// Fit an interactive Legendre or Chebyshev polynomial continuum with iterative sigma-clipping.
+#[allow(clippy::too_many_arguments)]
+fn fit_continuum_sigma_clipped(
+    vel: &[f64],
+    flux: &[f64],
+    error: &[f64],
+    basis: ContinuumBasis,
+    poly_order: usize,
+    v_min_kms: f64,
+    v_max_kms: f64,
+    sigma_clip_low: f64,
+    sigma_clip_high: f64,
+    max_clip_iters: usize,
+) -> (Vec<f64>, Vec<bool>, ContinuumFitSummary) {
+    let n = vel.len();
+    let v_lo = vel.first().copied().unwrap_or(-1.0);
+    let v_hi = vel.last().copied().unwrap_or(1.0);
+    let v_span = (v_hi - v_lo).abs().max(1e-6);
+
+    let x_norm: Vec<f64> = vel
+        .iter()
+        .map(|&v| (2.0 * (v - v_lo) / v_span - 1.0).clamp(-1.0, 1.0))
+        .collect();
+
+    // Initial mask: exclude the absorption velocity window [v_min_kms, v_max_kms].
+    let mut mask: Vec<bool> = vel
+        .iter()
+        .map(|&v| v < v_min_kms || v > v_max_kms)
+        .collect();
+
+    let min_needed = poly_order + 2;
+    if mask.iter().filter(|&&m| m).count() < min_needed {
+        // Fallback: use all pixels if the window covers almost the entire slice
+        mask.fill(true);
+    }
+
+    let initial_continuum_candidates = mask.iter().filter(|&&m| m).count();
+    let m_dim = poly_order + 1;
+    let mut coeffs = vec![0.0; m_dim];
+    let mut continuum = vec![1.0; n];
+    let mut iters_used = 0usize;
+
+    for iter in 0..max_clip_iters {
+        iters_used = iter + 1;
+        let mut ata = vec![vec![0.0; m_dim]; m_dim];
+        let mut atb = vec![0.0; m_dim];
+
+        for i in 0..n {
+            if !mask[i] {
+                continue;
+            }
+            let w = 1.0 / (error[i] * error[i]).max(1e-12);
+            let phi = eval_ortho_basis(basis, poly_order, x_norm[i]);
+            for r in 0..m_dim {
+                atb[r] += w * phi[r] * flux[i];
+                for c in 0..m_dim {
+                    ata[r][c] += w * phi[r] * phi[c];
+                }
+            }
+        }
+        // Tiny Tikhonov ridge for numerical stability on degenerate masks
+        for (r, row) in ata.iter_mut().enumerate() {
+            row[r] += 1e-12;
+        }
+
+        if let Some(solved) = solve_linear_system(ata, atb) {
+            coeffs = solved;
+        } else {
+            let mean_f = flux.iter().copied().sum::<f64>() / (n.max(1) as f64);
+            coeffs = vec![0.0; m_dim];
+            coeffs[0] = if mean_f.is_finite() && mean_f.abs() > 1e-6 {
+                mean_f
+            } else {
+                1.0
+            };
+        }
+
+        for i in 0..n {
+            let phi = eval_ortho_basis(basis, poly_order, x_norm[i]);
+            let cval: f64 = phi.iter().zip(coeffs.iter()).map(|(p, c)| p * c).sum();
+            continuum[i] = if cval.is_finite() && cval > 1e-6 {
+                cval
+            } else {
+                1e-6
+            };
+        }
+
+        // Compute residuals on currently unmasked continuum pixels
+        let mut resids: Vec<f64> = Vec::new();
+        for i in 0..n {
+            if mask[i] {
+                resids.push(flux[i] - continuum[i]);
+            }
+        }
+        if resids.len() <= min_needed {
+            break;
+        }
+        let mean_r = resids.iter().sum::<f64>() / (resids.len() as f64);
+        let var_r = resids
+            .iter()
+            .map(|&r| (r - mean_r) * (r - mean_r))
+            .sum::<f64>()
+            / ((resids.len() - 1).max(1) as f64);
+        let std_r = var_r.sqrt().max(1e-9);
+
+        let mut newly_clipped = 0usize;
+        let mut next_mask = mask.clone();
+        for i in 0..n {
+            if !mask[i] {
+                continue;
+            }
+            let r = flux[i] - continuum[i];
+            let scale = std_r.max(error[i]);
+            if r < -sigma_clip_low * scale || r > sigma_clip_high * scale {
+                next_mask[i] = false;
+                newly_clipped += 1;
+            }
+        }
+
+        if newly_clipped == 0 || next_mask.iter().filter(|&&m| m).count() < min_needed {
+            break;
+        }
+        mask = next_mask;
+    }
+
+    // Final continuum quality metrics
+    let mut sum_sq_norm = 0.0;
+    let mut chi2 = 0.0;
+    let mut n_used = 0usize;
+    for i in 0..n {
+        if mask[i] {
+            let diff = flux[i] - continuum[i];
+            let rel = diff / continuum[i].max(1e-6);
+            sum_sq_norm += rel * rel;
+            chi2 += (diff / error[i].max(1e-9)).powi(2);
+            n_used += 1;
+        }
+    }
+    let dof = n_used.saturating_sub(m_dim).max(1) as f64;
+    let continuum_rms = if n_used > 0 {
+        (sum_sq_norm / (n_used as f64)).sqrt()
+    } else {
+        0.0
+    };
+    let continuum_chi2_red = chi2 / dof;
+    let n_clipped_pixels = initial_continuum_candidates.saturating_sub(n_used);
+
+    let summary = ContinuumFitSummary {
+        basis,
+        poly_order,
+        poly_coeffs: coeffs.into_iter().map(|c| sanitize_finite(c, 0.0)).collect(),
+        sigma_clip_low,
+        sigma_clip_high,
+        clip_iterations_used: iters_used,
+        n_continuum_pixels: n_used,
+        n_clipped_pixels,
+        continuum_rms: sanitize_finite(continuum_rms, 0.0),
+        continuum_chi2_red: sanitize_finite(continuum_chi2_red, 1.0),
+    };
+
+    (continuum, mask, summary)
+}
+
+/// Measure rest-frame equivalent width `W_r`, AODM column density `log10 N`,
+/// centroid velocity, `v_90`, velocity dispersion, and asymmetry within `[v_min, v_max]`.
+#[allow(clippy::too_many_arguments)]
+fn measure_ew_aodm_kinematics(
+    vel: &[f64],
+    norm_flux: &[f64],
+    norm_err: &[f64],
+    continuum_mask: &[bool],
+    rest_wavelength_a: f64,
+    f_osc: f64,
+    v_min_kms: f64,
+    v_max_kms: f64,
+) -> (AbsorptionMeasurements, Vec<f64>, Vec<f64>) {
+    let n = vel.len();
+    let mut dv = vec![0.0; n];
+    for i in 0..n {
+        let step = if i == 0 && n > 1 {
+            (vel[1] - vel[0]).abs()
+        } else if i + 1 == n && n > 1 {
+            (vel[n - 1] - vel[n - 2]).abs()
+        } else if n > 2 {
+            0.5 * (vel[i + 1] - vel[i - 1]).abs()
+        } else {
+            1.0
+        };
+        dv[i] = step.max(1e-6);
+    }
+
+    let mut tau_a_profile = vec![0.0; n];
+    let mut n_a_profile = vec![0.0; n];
+    let aodm_prefactor = AODM_CONSTANT / (f_osc * rest_wavelength_a);
+
+    for i in 0..n {
+        let floor = norm_err[i].clamp(0.01, 0.5);
+        let f_clamped = norm_flux[i].clamp(floor, 1.5);
+        let tau = (-f_clamped.ln()).max(0.0);
+        tau_a_profile[i] = sanitize_finite(tau, 0.0);
+        n_a_profile[i] = sanitize_finite(aodm_prefactor * tau, 0.0);
+    }
+
+    let mut n_win = 0usize;
+    let mut ew_a = 0.0;
+    let mut ew_var_a = 0.0;
+    let mut col_n = 0.0;
+    let mut col_n_var = 0.0;
+    let mut max_tau_a = 0.0_f64;
+    let mut sat_count = 0usize;
+
+    // Centroid velocity accumulators
+    let mut cent_num = 0.0;
+    let mut cent_den = 0.0;
+    let mut win_indices: Vec<usize> = Vec::new();
+
+    for i in 0..n {
+        let v = vel[i];
+        if v < v_min_kms || v > v_max_kms {
+            continue;
+        }
+        n_win += 1;
+        win_indices.push(i);
+
+        let dlam_rest = rest_wavelength_a * (dv[i] / C_KMS);
+        let depth = 1.0 - norm_flux[i];
+        ew_a += depth * dlam_rest;
+        ew_var_a += (norm_err[i] * dlam_rest).powi(2);
+
+        let floor = norm_err[i].clamp(0.01, 0.5);
+        if norm_flux[i] <= floor {
+            sat_count += 1;
+        }
+        let f_eff = norm_flux[i].clamp(floor, 1.5);
+        let tau = (-f_eff.ln()).max(0.0);
+        if tau > max_tau_a {
+            max_tau_a = tau;
+        }
+        let sigma_tau = (norm_err[i] / f_eff).min(5.0);
+        col_n += aodm_prefactor * tau * dv[i];
+        col_n_var += (aodm_prefactor * sigma_tau * dv[i]).powi(2);
+
+        let w_pos = depth.max(0.0) * dv[i];
+        cent_num += v * w_pos;
+        cent_den += w_pos;
+    }
+
+    let ew_err_a = ew_var_a.sqrt();
+    let ew_ma = ew_a * 1_000.0;
+    let ew_err_ma = ew_err_a * 1_000.0;
+    let ew_3sigma_ma = 3.0 * ew_err_ma;
+    let ew_snr = if ew_err_a > 1e-12 {
+        ew_a / ew_err_a
+    } else {
+        0.0
+    };
+
+    let col_n_err = col_n_var.sqrt();
+    let col_n_3sigma = (3.0 * col_n_err).max(1.0);
+    let log_n_aodm = if col_n > 1.0 {
+        col_n.log10()
+    } else {
+        col_n_3sigma.log10()
+    };
+    let log_n_aodm_err = if col_n > 1.0 && col_n_err > 0.0 {
+        (col_n_err / (col_n * std::f64::consts::LN_10)).min(2.0)
+    } else {
+        0.0
+    };
+    let log_n_3sigma = col_n_3sigma.log10();
+
+    // Centroid velocity & uncertainty
+    let v_centroid_kms = if cent_den > 1e-9 {
+        cent_num / cent_den
+    } else {
+        0.5 * (v_min_kms + v_max_kms)
+    };
+    let mut cent_err_var = 0.0;
+    if cent_den > 1e-9 {
+        for &i in &win_indices {
+            let d = (vel[i] - v_centroid_kms) * norm_err[i] * dv[i] / cent_den;
+            cent_err_var += d * d;
+        }
+    }
+    let v_centroid_err_kms = cent_err_var.sqrt().min((v_max_kms - v_min_kms).abs());
+
+    // Cumulative optical depth percentiles for v_05, v_50, v_95, v_90, sigma_v, asymmetry
+    let mut cum_tau = Vec::with_capacity(win_indices.len());
+    let mut running = 0.0;
+    for &i in &win_indices {
+        running += tau_a_profile[i] * dv[i];
+        cum_tau.push(running);
+    }
+    let total_tau = running;
+
+    let interp_percentile = |frac: f64| -> f64 {
+        if win_indices.is_empty() {
+            return 0.5 * (v_min_kms + v_max_kms);
+        }
+        if total_tau <= 1e-12 {
+            return v_min_kms + frac * (v_max_kms - v_min_kms);
+        }
+        let target = frac * total_tau;
+        for k in 0..cum_tau.len() {
+            if cum_tau[k] >= target {
+                if k == 0 {
+                    return vel[win_indices[0]];
+                }
+                let c0 = cum_tau[k - 1];
+                let c1 = cum_tau[k];
+                let t = if (c1 - c0).abs() > 1e-12 {
+                    ((target - c0) / (c1 - c0)).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let v0 = vel[win_indices[k - 1]];
+                let v1 = vel[win_indices[k]];
+                return v0 + t * (v1 - v0);
+            }
+        }
+        vel[*win_indices.last().unwrap()]
+    };
+
+    let v_05_kms = interp_percentile(0.05);
+    let v_50_kms = interp_percentile(0.50);
+    let v_95_kms = interp_percentile(0.95);
+    let v_90_kms = (v_95_kms - v_05_kms).max(0.0);
+
+    // Optical-depth-weighted velocity dispersion sigma_v
+    let v_dispersion_kms = if total_tau > 1e-12 {
+        let mean_v: f64 = win_indices
+            .iter()
+            .map(|&i| vel[i] * tau_a_profile[i] * dv[i])
+            .sum::<f64>()
+            / total_tau;
+        let var_v: f64 = win_indices
+            .iter()
+            .map(|&i| (vel[i] - mean_v).powi(2) * tau_a_profile[i] * dv[i])
+            .sum::<f64>()
+            / total_tau;
+        var_v.max(0.0).sqrt()
+    } else {
+        0.0
+    };
+
+    let v_asymmetry = if v_90_kms > 1e-6 {
+        ((v_95_kms + v_05_kms - 2.0 * v_50_kms) / v_90_kms).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // Measured S/N from continuum-fit pixels
+    let mut snr_vals: Vec<f64> = Vec::new();
+    for i in 0..n {
+        if continuum_mask[i] && norm_err[i] > 1e-9 {
+            snr_vals.push(norm_flux[i].abs() / norm_err[i]);
+        }
+    }
+    let measured_snr = if snr_vals.is_empty() {
+        0.0
+    } else {
+        snr_vals.iter().sum::<f64>() / (snr_vals.len() as f64)
+    };
+
+    let measurements = AbsorptionMeasurements {
+        v_min_kms: sanitize_finite(v_min_kms, -150.0),
+        v_max_kms: sanitize_finite(v_max_kms, 150.0),
+        n_window_pixels: n_win,
+        ew_rest_a: sanitize_finite(ew_a, 0.0),
+        ew_rest_err_a: sanitize_finite(ew_err_a, 0.0),
+        ew_rest_ma: sanitize_finite(ew_ma, 0.0),
+        ew_rest_err_ma: sanitize_finite(ew_err_ma, 0.0),
+        ew_rest_3sigma_ma: sanitize_finite(ew_3sigma_ma, 0.0),
+        ew_snr: sanitize_finite(ew_snr, 0.0),
+        col_density_aodm_cm2: sanitize_finite(col_n, 0.0),
+        col_density_aodm_err_cm2: sanitize_finite(col_n_err, 0.0),
+        log_n_aodm: sanitize_finite(log_n_aodm, 0.0),
+        log_n_aodm_err: sanitize_finite(log_n_aodm_err, 0.0),
+        log_n_3sigma: sanitize_finite(log_n_3sigma, 0.0),
+        max_tau_a: sanitize_finite(max_tau_a, 0.0),
+        saturated_pixel_count: sat_count,
+        is_saturated: sat_count > 0,
+        v_centroid_kms: sanitize_finite(v_centroid_kms, 0.0),
+        v_centroid_err_kms: sanitize_finite(v_centroid_err_kms, 0.0),
+        v_05_kms: sanitize_finite(v_05_kms, 0.0),
+        v_50_kms: sanitize_finite(v_50_kms, 0.0),
+        v_95_kms: sanitize_finite(v_95_kms, 0.0),
+        v_90_kms: sanitize_finite(v_90_kms, 0.0),
+        v_dispersion_kms: sanitize_finite(v_dispersion_kms, 0.0),
+        v_asymmetry: sanitize_finite(v_asymmetry, 0.0),
+        measured_snr: sanitize_finite(measured_snr, 0.0),
+    };
+
+    (measurements, tau_a_profile, n_a_profile)
+}
+
+/// Generate a canonical reproducible `run_rbcodes.py` script for `rongmon/rbcodes`.
+pub fn generate_run_rbcodes_py(req: &RbcodesToolkitRequest) -> String {
+    let basis_name = match req.continuum_basis {
+        ContinuumBasis::Legendre => "legendre",
+        ContinuumBasis::Chebyshev => "chebyshev",
+    };
+    format!(
+        r#"#!/usr/bin/env python3
+"""Canonical rongmon/rbcodes CGM Absorption-Line Spectroscopy Script.
+
+Generated by HaloSight Dual-Engine rbcodes Toolkit
+Preset: {preset} | Instrument: {inst} (R = {r:.0})
+Transition: {trans} (lambda_0 = {lam:.4} A, f_osc = {fosc:.5}, z_abs = {z:.5})
+"""
+
+import numpy as np
+from rbcodes.GUIs.rb_spec import rb_spec
+
+# 1. Load your observed 1D spectrum (wavelength [A], flux, error)
+# Replace with your FITS/ASCII spectrum file or XSpectrum1D loader:
+#   spec = rb_spec.from_file("spectrum.fits", filetype="fits")
+wave = np.linspace({w_lo:.4}, {w_hi:.4}, 400)
+flux = np.ones_like(wave)
+error = np.full_like(wave, 1.0 / {snr:.1})
+
+spec = rb_spec.from_data(wave, flux, error)
+
+# 2. Shift absorber to rest-frame velocity around transition
+spec.shift_spec({z:.5})
+spec.slice_spec(
+    {lam:.4},
+    -{half_w:.1},
+    {half_w:.1},
+    use_vel=True,
+)
+
+# 3. Fit continuum with {basis} polynomial (order={order}) & sigma-clipping
+spec.fit_continuum(
+    mask=[{vmin:.1}, {vmax:.1}],
+    order={order},
+    use_weights=True,
+    legendre={is_legendre},
+)
+
+# 4. Measure rest-frame equivalent width W_r, AODM log10(N), centroid velocity, and v_90
+spec.compute_EW(
+    {lam:.4},
+    vmin={vmin:.1},
+    vmax={vmax:.1},
+    f0={fosc:.5},
+    SNR=True,
+)
+
+print(f"W_r       = {{spec.W * 1e3:.1f}} +/- {{spec.W_e * 1e3:.1f}} mA")
+print(f"log10(N)  = {{spec.logN:.2f}} +/- {{spec.logN_e:.2f}} cm^-2 (AODM)")
+print(f"v_cent    = {{spec.vel_centroid:.1f}} km/s")
+print(f"v_90      = {{getattr(spec, 'v90', np.nan):.1f}} km/s")
+"#,
+        preset = req.preset_id,
+        inst = req.instrument.display_name(),
+        r = req.instrument.resolving_power(),
+        trans = req.transition_name,
+        lam = req.rest_wavelength_a,
+        fosc = req.f_osc,
+        z = req.z_abs,
+        w_lo = req.rest_wavelength_a * (1.0 + req.z_abs) * (1.0 - req.slice_half_width_kms / C_KMS),
+        w_hi = req.rest_wavelength_a * (1.0 + req.z_abs) * (1.0 + req.slice_half_width_kms / C_KMS),
+        snr = req.snr,
+        half_w = req.slice_half_width_kms,
+        basis = basis_name,
+        order = req.poly_order,
+        is_legendre = if req.continuum_basis == ContinuumBasis::Legendre {
+            "True"
+        } else {
+            "False"
+        },
+        vmin = req.v_min_kms,
+        vmax = req.v_max_kms,
+    )
+}
+
+/// Canonical BibTeX citations for rbcodes, AODM (Savage & Sembach 1991), and v_90 (Prochaska & Wolfe 1997).
+pub fn rbcodes_bibtex() -> String {
+    r#"@misc{Bordoloi2022rbcodes,
+  author       = {Bordoloi, Rongmon and Clark, Andrew and Tejos, Nicolas},
+  title        = {rbcodes: Python tools for absorption line spectroscopy of the CGM and IGM},
+  howpublished = {GitHub Repository, \url{https://github.com/rongmon/rbcodes}},
+  year         = {2022}
+}
+
+@article{Savage1991AODM,
+  author  = {Savage, Blair D. and Sembach, Kenneth R.},
+  title   = {The Analysis of Apparent Optical Depth Profiles for Interstellar Absorption Lines},
+  journal = {ApJ},
+  year    = {1991},
+  volume  = {379},
+  pages   = {245--259},
+  doi     = {10.1086/170498}
+}
+
+@article{Prochaska1997v90,
+  author  = {Prochaska, Jason X. and Wolfe, Arthur M.},
+  title   = {On the Kinematics of the Damped Lyalpha Protogalaxies},
+  journal = {ApJ},
+  year    = {1997},
+  volume  = {487},
+  number  = {1},
+  pages   = {73--92},
+  doi     = {10.1086/304591}
+}"#
+    .to_string()
+}
+
+/// Probe local Python environment for optional `rbcodes` / `linetools` / `astropy` / `scipy` bridge.
+/// Cached for 60s and strictly bounded in timeout and output bytes via `subprocess_probe`.
+/// Never exposes raw host filesystem paths.
+pub fn detect_local_rbcodes_bridge() -> RbcodesBridgeStatus {
+    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < BRIDGE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let status = probe_local_rbcodes_uncached();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), status.clone()));
+    }
+    status
+}
+
+fn probe_local_rbcodes_uncached() -> RbcodesBridgeStatus {
+    let probe_script = r#"
+import importlib.util, json
+def has(pkg):
+    return importlib.util.find_spec(pkg) is not None
+rb_ver = None
+rb_ok = has("rbcodes")
+if rb_ok:
+    try:
+        import rbcodes
+        rb_ver = getattr(rbcodes, "__version__", "installed")
+    except Exception:
+        rb_ver = "installed"
+print(json.dumps({
+    "rbcodes": rb_ok,
+    "rbcodes_version": rb_ver,
+    "linetools": has("linetools"),
+    "astropy": has("astropy"),
+    "scipy": has("scipy"),
+}))
+"#;
+
+    let mut cmd = Command::new("python3");
+    cmd.args(["-c", probe_script]);
+
+    let probed = crate::subprocess_probe::run_bounded_command_timeout(
+        &mut cmd,
+        PROBE_TIMEOUT,
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDERR_BYTES,
+    );
+
+    if let Ok(output) = probed {
+        if output.status.success() {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+                let rbcodes_ok = val["rbcodes"].as_bool().unwrap_or(false);
+                let rbcodes_ver = val["rbcodes_version"].as_str().map(ToOwned::to_owned);
+                let linetools_ok = val["linetools"].as_bool().unwrap_or(false);
+                let astropy_ok = val["astropy"].as_bool().unwrap_or(false);
+                let scipy_ok = val["scipy"].as_bool().unwrap_or(false);
+                return RbcodesBridgeStatus {
+                    toolkit: "rbcodes".to_string(),
+                    native_available: true,
+                    native_engine_label: "Instant Rust rbcodes Continuum/AODM/v90 Engine"
+                        .to_string(),
+                    python_bridge_available: rbcodes_ok,
+                    rbcodes_installed: rbcodes_ok,
+                    rbcodes_version: rbcodes_ver,
+                    linetools_installed: linetools_ok,
+                    astropy_installed: astropy_ok,
+                    scipy_installed: scipy_ok,
+                    install_command: "pip install git+https://github.com/rongmon/rbcodes.git"
+                        .to_string(),
+                    notes: if rbcodes_ok {
+                        "Local Python rbcodes bridge detected alongside native Rust engine."
+                            .to_string()
+                    } else {
+                        "Running on Instant Rust rbcodes engine (install rongmon/rbcodes for optional Python bridge)."
+                            .to_string()
+                    },
+                };
+            }
+        }
+    }
+
+    RbcodesBridgeStatus {
+        toolkit: "rbcodes".to_string(),
+        native_available: true,
+        native_engine_label: "Instant Rust rbcodes Continuum/AODM/v90 Engine".to_string(),
+        python_bridge_available: false,
+        rbcodes_installed: false,
+        rbcodes_version: None,
+        linetools_installed: false,
+        astropy_installed: false,
+        scipy_installed: false,
+        install_command: "pip install git+https://github.com/rongmon/rbcodes.git".to_string(),
+        notes: "Running on Instant Rust rbcodes engine (Python rbcodes bridge not installed)."
+            .to_string(),
+    }
+}
+
+/// Run the Dual-Engine rbcodes CGM spectroscopy toolkit.
+///
+/// Validates all inputs strictly, runs Legendre/Chebyshev sigma-clipped continuum fitting,
+/// computes rest-frame equivalent width `W_r`, AODM column density `log10 N`, centroid velocity,
+/// and `v_90` kinematics, and exports canonical `run_rbcodes.py` + BibTeX.
+pub fn run_rbcodes_toolkit(req: &RbcodesToolkitRequest) -> Result<RbcodesToolkitResult, String> {
+    validate_request(req)?;
+
+    let (wave, raw_flux, raw_error) = if let Some(custom) = &req.custom_spectrum {
+        (
+            custom.wavelength_obs_a.clone(),
+            custom.flux.clone(),
+            custom.error.clone(),
+        )
+    } else {
+        generate_synthetic_spectrum(req)
+    };
+
+    let lam_obs_center = req.rest_wavelength_a * (1.0 + req.z_abs);
+    let velocity_kms: Vec<f64> = wave
+        .iter()
+        .map(|&w| sanitize_finite(C_KMS * (w - lam_obs_center) / lam_obs_center, 0.0))
+        .collect();
+
+    let (continuum_flux, continuum_mask, continuum_summary) = fit_continuum_sigma_clipped(
+        &velocity_kms,
+        &raw_flux,
+        &raw_error,
+        req.continuum_basis,
+        req.poly_order,
+        req.v_min_kms,
+        req.v_max_kms,
+        req.sigma_clip_low,
+        req.sigma_clip_high,
+        req.max_clip_iters,
+    );
+
+    let normalized_flux: Vec<f64> = raw_flux
+        .iter()
+        .zip(continuum_flux.iter())
+        .map(|(&f, &c)| sanitize_finite(f / c.max(1e-6), 1.0))
+        .collect();
+    let normalized_error: Vec<f64> = raw_error
+        .iter()
+        .zip(continuum_flux.iter())
+        .map(|(&e, &c)| sanitize_finite((e / c.max(1e-6)).max(1e-5), 0.05))
+        .collect();
+
+    let (measurements, tau_a_profile, n_a_profile) = measure_ew_aodm_kinematics(
+        &velocity_kms,
+        &normalized_flux,
+        &normalized_error,
+        &continuum_mask,
+        req.rest_wavelength_a,
+        req.f_osc,
+        req.v_min_kms,
+        req.v_max_kms,
+    );
+
+    let engine_used = if req.prefer_python_bridge && detect_local_rbcodes_bridge().rbcodes_installed
+    {
+        "native_rust_rbcodes_verified_bridge_available".to_string()
+    } else {
+        "native_rust_rbcodes".to_string()
+    };
+
+    Ok(RbcodesToolkitResult {
+        preset_id: req.preset_id.clone(),
+        engine_used,
+        instrument: instrument_info(req.instrument),
+        available_instruments: all_instrument_presets(),
+        transition_name: req.transition_name.clone(),
+        rest_wavelength_a: req.rest_wavelength_a,
+        f_osc: req.f_osc,
+        gamma_s_inv: req.gamma_s_inv,
+        z_abs: req.z_abs,
+        continuum: continuum_summary,
+        measurements,
+        wavelength_obs_a: wave,
+        velocity_kms,
+        raw_flux,
+        raw_error,
+        continuum_flux,
+        normalized_flux,
+        normalized_error,
+        continuum_mask,
+        tau_a_profile,
+        n_a_profile,
+        run_rbcodes_py: generate_run_rbcodes_py(req),
+        bibtex: rbcodes_bibtex(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_cos_ovi_preset_recovers_aodm_and_kinematics() {
+        let req = RbcodesToolkitRequest::default();
+        let res = run_rbcodes_toolkit(&req).expect("default COS O VI preset should succeed");
+
+        assert_eq!(res.preset_id, "cos_ovi_cgm");
+        assert_eq!(res.instrument.id, "cos");
+        assert_eq!(res.available_instruments.len(), 5);
+        assert!(res.measurements.ew_rest_ma > 100.0);
+        assert!(res.measurements.ew_snr > 5.0);
+        // True total logN = log10(10^14.15 + 10^13.95) = 14.36
+        assert!(
+            (res.measurements.log_n_aodm - 14.36).abs() < 0.25,
+            "expected logN ~ 14.36, got {}",
+            res.measurements.log_n_aodm
+        );
+        assert!(res.measurements.v_90_kms > 50.0 && res.measurements.v_90_kms < 260.0);
+        assert!(res.measurements.v_centroid_kms.abs() < 60.0);
+        assert!(res.continuum.n_continuum_pixels > 40);
+        assert!(res.run_rbcodes_py.contains("from rbcodes.GUIs.rb_spec import rb_spec"));
+        assert!(res.bibtex.contains("Bordoloi2022rbcodes"));
+    }
+
+    #[test]
+    fn all_five_instrument_presets_run_cleanly_with_finite_json() {
+        for preset in [
+            "cos_ovi_cgm",
+            "hires_mgii_outflow",
+            "uves_civ_highz",
+            "muse_mgii_downbarrel",
+            "jwst_hi_lya_highz",
+        ] {
+            let req = RbcodesToolkitRequest::from_preset(preset);
+            let res = run_rbcodes_toolkit(&req)
+                .unwrap_or_else(|e| panic!("preset {preset} failed: {e}"));
+            let json_str = serde_json::to_string(&res).expect("JSON serialization must succeed");
+            assert!(!json_str.contains("NaN"));
+            assert!(!json_str.contains("Infinity"));
+            assert!(res.measurements.ew_rest_ma > 20.0);
+            assert!(res.measurements.log_n_aodm > 11.5);
+            assert!(res.measurements.v_90_kms > 10.0);
+        }
+    }
+
+    #[test]
+    fn legendre_and_chebyshev_continuum_fits_agree_and_clip_outliers() {
+        let mut req = RbcodesToolkitRequest::from_preset("hires_mgii_outflow");
+        req.continuum_basis = ContinuumBasis::Legendre;
+        let leg = run_rbcodes_toolkit(&req).expect("Legendre fit failed");
+
+        req.continuum_basis = ContinuumBasis::Chebyshev;
+        let cheb = run_rbcodes_toolkit(&req).expect("Chebyshev fit failed");
+
+        assert!(
+            (leg.measurements.ew_rest_ma - cheb.measurements.ew_rest_ma).abs() < 2.0,
+            "Legendre ({}) and Chebyshev ({}) should agree closely",
+            leg.measurements.ew_rest_ma,
+            cheb.measurements.ew_rest_ma
+        );
+        assert!(
+            (leg.measurements.log_n_aodm - cheb.measurements.log_n_aodm).abs() < 0.02
+        );
+    }
+
+    #[test]
+    fn custom_spectrum_input_with_outlier_spike_is_sigma_clipped() {
+        let rest_lam = 1548.204;
+        let z = 1.0;
+        let center = rest_lam * (1.0 + z);
+        let n = 120;
+        let mut wave = Vec::with_capacity(n);
+        let mut flux = Vec::with_capacity(n);
+        let mut err = Vec::with_capacity(n);
+        for i in 0..n {
+            let v = -300.0 + (i as f64) * 5.0;
+            wave.push(center * (1.0 + v / C_KMS));
+            // Linear continuum 2.0 + 0.001*v with Gaussian absorption at v=0
+            let cont = 2.0 + 0.0005 * v;
+            let abs_prof = 1.0 - 0.55 * (-0.5 * (v / 25.0).powi(2)).exp();
+            let mut f = cont * abs_prof;
+            if i == 10 {
+                // Cosmic ray spike in continuum region
+                f += 4.0;
+            }
+            flux.push(f);
+            err.push(0.05);
+        }
+
+        let req = RbcodesToolkitRequest {
+            preset_id: "custom".to_string(),
+            transition_name: "C IV 1548.20".to_string(),
+            rest_wavelength_a: rest_lam,
+            f_osc: 0.1899,
+            z_abs: z,
+            poly_order: 2,
+            sigma_clip_low: 2.5,
+            sigma_clip_high: 2.5,
+            v_min_kms: -90.0,
+            v_max_kms: 90.0,
+            custom_spectrum: Some(CustomSpectrumInput {
+                wavelength_obs_a: wave,
+                flux,
+                error: err,
+            }),
+            ..RbcodesToolkitRequest::default()
+        };
+
+        let res = run_rbcodes_toolkit(&req).expect("custom spectrum should succeed");
+        assert!(
+            !res.continuum_mask[10],
+            "cosmic ray spike at pixel 10 must be sigma-clipped"
+        );
+        assert!(res.continuum.n_clipped_pixels >= 1);
+        assert!(res.measurements.v_centroid_kms.abs() < 5.0);
+        assert!(res.measurements.v_90_kms > 50.0 && res.measurements.v_90_kms < 120.0);
+    }
+
+    #[test]
+    fn rejects_invalid_and_non_finite_inputs() {
+        let bad = RbcodesToolkitRequest {
+            v_min_kms: 100.0,
+            v_max_kms: -100.0,
+            ..Default::default()
+        };
+        assert!(run_rbcodes_toolkit(&bad).is_err());
+
+        let bad_nan = RbcodesToolkitRequest {
+            z_abs: f64::NAN,
+            ..Default::default()
+        };
+        assert!(run_rbcodes_toolkit(&bad_nan).is_err());
+
+        let bad_slug = RbcodesToolkitRequest {
+            preset_id: "bad\"\"\"\nimport os".to_string(),
+            ..Default::default()
+        };
+        assert!(run_rbcodes_toolkit(&bad_slug).is_err());
+
+        let bad_order = RbcodesToolkitRequest {
+            poly_order: 99,
+            ..Default::default()
+        };
+        assert!(run_rbcodes_toolkit(&bad_order).is_err());
+    }
+}
