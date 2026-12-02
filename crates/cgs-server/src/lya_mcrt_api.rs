@@ -70,16 +70,20 @@ pub async fn lya_mcrt_run_snapshot_handler(
 ) -> Response {
     let loaded = if let Some(oid) = req.object_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
     {
-        state.get_or_build_object_snapshot(oid, req.scale.as_deref(), req.suite.as_deref(), None)
+        state
+            .get_or_build_object_snapshot_async(oid, req.scale.as_deref(), req.suite.as_deref(), None)
+            .await
     } else if let Some(existing) = state.loaded.read().ok().and_then(|g| g.clone()) {
         existing
     } else {
-        state.get_or_build_object_snapshot(
-            "native-tng50-472",
-            Some("CGM"),
-            Some("TNG50-1"),
-            Some(320.0),
-        )
+        state
+            .get_or_build_object_snapshot_async(
+                "native-tng50-472",
+                Some("CGM"),
+                Some("TNG50-1"),
+                Some(320.0),
+            )
+            .await
     };
 
     let res = tokio::task::spawn_blocking(move || run_lya_snapshot_mcrt(&loaded.snapshot, &req)).await;

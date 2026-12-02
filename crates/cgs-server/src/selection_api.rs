@@ -149,14 +149,31 @@ impl ResolvedSnapshot {
     }
 }
 
-fn resolve_target_snapshot(
+async fn pre_resolve_selection_object(
     state: &AppState,
-    loaded_active: Option<Arc<LoadedSnapshot>>,
+    loaded_active: &Option<Arc<LoadedSnapshot>>,
     preset: Option<&str>,
     object_id: Option<&str>,
     scale: Option<&str>,
     suite: Option<&str>,
     box_size_kpc: Option<f64>,
+) -> Option<Arc<LoadedSnapshot>> {
+    if preset.map(str::trim).is_some_and(|s| !s.is_empty()) || loaded_active.is_some() {
+        return None;
+    }
+    let oid = object_id.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(
+        state
+            .get_or_build_object_snapshot_async(oid, scale, suite, box_size_kpc)
+            .await,
+    )
+}
+
+fn resolve_target_snapshot(
+    loaded_active: Option<Arc<LoadedSnapshot>>,
+    object_snap: Option<Arc<LoadedSnapshot>>,
+    preset: Option<&str>,
+    object_id: Option<&str>,
 ) -> (ResolvedSnapshot, String, bool) {
     if let Some(p) = preset.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(snap) = GasSnapshot::load_preset(p, Some(24_000)) {
@@ -171,8 +188,8 @@ fn resolve_target_snapshot(
         let label = format!("Active Snapshot ({})", active.source);
         return (ResolvedSnapshot::Loaded(active), label, false);
     }
-    if let Some(oid) = object_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let cached = state.get_or_build_object_snapshot(oid, scale, suite, box_size_kpc);
+    if let Some(cached) = object_snap {
+        let oid = object_id.map(str::trim).unwrap_or("object");
         let label = format!("Hosted Object Model ({oid})");
         return (ResolvedSnapshot::Loaded(cached), label, true);
     }
@@ -240,18 +257,24 @@ pub async fn selection_evaluate_handler(
             .into_response();
     }
     let loaded = state.loaded.read().ok().and_then(|g| g.clone());
-    let state_clone = state.clone();
+    let object_snap = pre_resolve_selection_object(
+        &state,
+        &loaded,
+        req.preset.as_deref(),
+        req.object_id.as_deref(),
+        req.scale.as_deref(),
+        req.suite.as_deref(),
+        req.box_size_kpc,
+    )
+    .await;
 
     let res = tokio::task::spawn_blocking(move || -> SelectionEvaluateResponse {
         let t0 = Instant::now();
         let (resolved, source_label, is_synthetic_fallback) = resolve_target_snapshot(
-            &state_clone,
             loaded,
+            object_snap,
             req.preset.as_deref(),
             req.object_id.as_deref(),
-            req.scale.as_deref(),
-            req.suite.as_deref(),
-            req.box_size_kpc,
         );
         let snap = resolved.snapshot();
         let vel_window = req.vel_window_kms.unwrap_or(500.0);
@@ -328,17 +351,23 @@ pub async fn selection_mask_volume_handler(
             .into_response();
     }
     let loaded = state.loaded.read().ok().and_then(|g| g.clone());
-    let state_clone = state.clone();
+    let object_snap = pre_resolve_selection_object(
+        &state,
+        &loaded,
+        req.preset.as_deref(),
+        req.object_id.as_deref(),
+        req.scale.as_deref(),
+        req.suite.as_deref(),
+        req.box_size_kpc,
+    )
+    .await;
 
     let res = tokio::task::spawn_blocking(move || {
         let (resolved, source_label, _) = resolve_target_snapshot(
-            &state_clone,
             loaded,
+            object_snap,
             req.preset.as_deref(),
             req.object_id.as_deref(),
-            req.scale.as_deref(),
-            req.suite.as_deref(),
-            req.box_size_kpc,
         );
         let snap = resolved.snapshot();
         let eval = evaluate_subsets(snap, &req.subsets, None);
@@ -395,19 +424,25 @@ pub async fn selection_export_handler(
             .into_response();
     }
     let loaded = state.loaded.read().ok().and_then(|g| g.clone());
-    let state_clone = state.clone();
+    let object_snap = pre_resolve_selection_object(
+        &state,
+        &loaded,
+        req.preset.as_deref(),
+        req.object_id.as_deref(),
+        req.scale.as_deref(),
+        req.suite.as_deref(),
+        req.box_size_kpc,
+    )
+    .await;
     let fmt = req.format.trim().to_ascii_lowercase();
     let is_json = fmt == "json";
 
     let res = tokio::task::spawn_blocking(move || {
         let (resolved, source_label, _) = resolve_target_snapshot(
-            &state_clone,
             loaded,
+            object_snap,
             req.preset.as_deref(),
             req.object_id.as_deref(),
-            req.scale.as_deref(),
-            req.suite.as_deref(),
-            req.box_size_kpc,
         );
         let snap = resolved.snapshot();
         let eval = evaluate_subsets(snap, &req.subsets, req.los_parcels.as_deref());

@@ -208,8 +208,8 @@ pub struct LocalVoronoiIndex {
     local_positions: Vec<[f32; 3]>,
     /// Smoothing length / Voronoi radius proxy [kpc] for each local cell.
     local_hsml: Vec<f32>,
-    /// Original cell index into the parent [`GasSnapshot`].
-    cell_ids: Vec<u32>,
+    /// Original cell index into the parent [`GasSnapshot`], or `None` for identity (`0..num_cells`).
+    cell_ids: Option<Vec<u32>>,
     /// World-space `f64` origin [kpc] subtracted from all coordinates (typically `cam.target_kpc`).
     pub origin_kpc: [f64; 3],
     /// Minimum corner of the active ray-clipping domain in local coordinates [kpc].
@@ -286,34 +286,98 @@ impl LocalVoronoiIndex {
             let ghost = (region_max_hsml * 2.5).max(h * 0.35);
             let select_bound = h + ghost;
 
-            // Pass 2: Select all cells inside target_kpc ± select_bound in deterministic ascending cell order.
+            // Pass 2: Select all cells inside target_kpc ± select_bound in deterministic ascending cell order
+            // without a 2x-RAM intermediate `selected` buffer.
             if n >= 16_384 {
-                let selected: Vec<([f32; 3], f32, u32)> = (0..n)
+                const CHUNK: usize = 16_384;
+                let n_chunks = n.div_ceil(CHUNK);
+                let chunk_counts: Vec<usize> = (0..n_chunks)
                     .into_par_iter()
-                    .filter_map(|i| {
-                        let lx = snapshot.x_kpc[i] as f64 - target_kpc[0];
-                        let ly = snapshot.y_kpc[i] as f64 - target_kpc[1];
-                        let lz = snapshot.z_kpc[i] as f64 - target_kpc[2];
-                        if lx.abs() <= select_bound
-                            && ly.abs() <= select_bound
-                            && lz.abs() <= select_bound
-                        {
-                            Some(([lx as f32, ly as f32, lz as f32], snapshot.hsml_kpc[i], i as u32))
-                        } else {
-                            None
+                    .map(|c_idx| {
+                        let start = c_idx * CHUNK;
+                        let end = (start + CHUNK).min(n);
+                        let mut cnt = 0usize;
+                        for i in start..end {
+                            let lx = snapshot.x_kpc[i] as f64 - target_kpc[0];
+                            let ly = snapshot.y_kpc[i] as f64 - target_kpc[1];
+                            let lz = snapshot.z_kpc[i] as f64 - target_kpc[2];
+                            if lx.abs() <= select_bound
+                                && ly.abs() <= select_bound
+                                && lz.abs() <= select_bound
+                            {
+                                cnt += 1;
+                            }
                         }
+                        cnt
                     })
                     .collect();
-                local_positions.reserve(selected.len());
-                local_hsml.reserve(selected.len());
-                cell_ids.reserve(selected.len());
-                for (pos, hs, cid) in selected {
-                    if hs > max_hsml {
-                        max_hsml = hs;
-                    }
-                    local_positions.push(pos);
-                    local_hsml.push(hs);
-                    cell_ids.push(cid);
+                let mut offsets = Vec::with_capacity(n_chunks + 1);
+                let mut total_sel = 0usize;
+                offsets.push(0usize);
+                for &cnt in &chunk_counts {
+                    total_sel += cnt;
+                    offsets.push(total_sel);
+                }
+                if total_sel > 0 {
+                    local_positions = vec![[0.0_f32; 3]; total_sel];
+                    local_hsml = vec![0.0_f32; total_sel];
+                    cell_ids = vec![0u32; total_sel];
+                    let pos_ptr = local_positions.as_mut_ptr() as usize;
+                    let hsml_ptr = local_hsml.as_mut_ptr() as usize;
+                    let ids_ptr = cell_ids.as_mut_ptr() as usize;
+                    max_hsml = (0..n_chunks)
+                        .into_par_iter()
+                        .map(|c_idx| {
+                            let out_start = offsets[c_idx];
+                            let out_len = chunk_counts[c_idx];
+                            if out_len == 0 {
+                                return 0.0_f32;
+                            }
+                            let start = c_idx * CHUNK;
+                            let end = (start + CHUNK).min(n);
+                            // SAFETY: Each chunk writes exclusively to its disjoint slice
+                            // `[out_start..out_start + out_len]` precomputed via prefix sum.
+                            let pos_slice = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (pos_ptr as *mut [f32; 3]).add(out_start),
+                                    out_len,
+                                )
+                            };
+                            let hsml_slice = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (hsml_ptr as *mut f32).add(out_start),
+                                    out_len,
+                                )
+                            };
+                            let id_slice = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (ids_ptr as *mut u32).add(out_start),
+                                    out_len,
+                                )
+                            };
+                            let mut cur = 0usize;
+                            let mut chunk_mh = 0.0_f32;
+                            for i in start..end {
+                                let lx = snapshot.x_kpc[i] as f64 - target_kpc[0];
+                                let ly = snapshot.y_kpc[i] as f64 - target_kpc[1];
+                                let lz = snapshot.z_kpc[i] as f64 - target_kpc[2];
+                                if lx.abs() <= select_bound
+                                    && ly.abs() <= select_bound
+                                    && lz.abs() <= select_bound
+                                {
+                                    let hs = snapshot.hsml_kpc[i];
+                                    if hs > chunk_mh {
+                                        chunk_mh = hs;
+                                    }
+                                    pos_slice[cur] = [lx as f32, ly as f32, lz as f32];
+                                    hsml_slice[cur] = hs;
+                                    id_slice[cur] = i as u32;
+                                    cur += 1;
+                                }
+                            }
+                            chunk_mh
+                        })
+                        .reduce(|| 0.0_f32, f32::max);
                 }
             } else {
                 for i in 0..n {
@@ -398,7 +462,7 @@ impl LocalVoronoiIndex {
                 tree,
                 local_positions,
                 local_hsml,
-                cell_ids,
+                cell_ids: Some(cell_ids),
                 origin_kpc: target_kpc,
                 aabb_min_local: [-h, -h, -h],
                 aabb_max_local: [h, h, h],
@@ -408,37 +472,25 @@ impl LocalVoronoiIndex {
             };
         }
 
-        local_positions = if n >= 16_384 {
-            (0..n)
-                .into_par_iter()
-                .map(|i| {
-                    [
-                        (snapshot.x_kpc[i] as f64 - target_kpc[0]) as f32,
-                        (snapshot.y_kpc[i] as f64 - target_kpc[1]) as f32,
-                        (snapshot.z_kpc[i] as f64 - target_kpc[2]) as f32,
-                    ]
-                })
-                .collect()
-        } else {
-            let mut v = Vec::with_capacity(n);
-            for i in 0..n {
-                v.push([
-                    (snapshot.x_kpc[i] as f64 - target_kpc[0]) as f32,
-                    (snapshot.y_kpc[i] as f64 - target_kpc[1]) as f32,
-                    (snapshot.z_kpc[i] as f64 - target_kpc[2]) as f32,
-                ]);
-            }
-            v
-        };
+        // Full-snapshot path: single fused pass for local_positions + AABB + max_hsml,
+        // and `cell_ids: None` (identity mapping, saving 40 MB for 10M cells).
+        local_positions = vec![[0.0_f32; 3]; n];
         let (dmin, dmax, mh) = if n >= 16_384 {
-            (0..n)
-                .into_par_iter()
-                .fold(
-                    || ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0.0_f32),
-                    |(mut dmin, mut dmax, mut mh), i| {
+            const CHUNK: usize = 16_384;
+            local_positions
+                .par_chunks_mut(CHUNK)
+                .enumerate()
+                .map(|(chunk_idx, out_chunk)| {
+                    let base = chunk_idx * CHUNK;
+                    let mut dmin = [f64::INFINITY; 3];
+                    let mut dmax = [f64::NEG_INFINITY; 3];
+                    let mut mh = 0.0_f32;
+                    for (j, dst) in out_chunk.iter_mut().enumerate() {
+                        let i = base + j;
                         let lx = snapshot.x_kpc[i] as f64 - target_kpc[0];
                         let ly = snapshot.y_kpc[i] as f64 - target_kpc[1];
                         let lz = snapshot.z_kpc[i] as f64 - target_kpc[2];
+                        *dst = [lx as f32, ly as f32, lz as f32];
                         if lx < dmin[0] {
                             dmin[0] = lx;
                         }
@@ -461,9 +513,9 @@ impl LocalVoronoiIndex {
                         if hs > mh {
                             mh = hs;
                         }
-                        (dmin, dmax, mh)
-                    },
-                )
+                    }
+                    (dmin, dmax, mh)
+                })
                 .reduce(
                     || ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0.0_f32),
                     |a, b| {
@@ -475,10 +527,11 @@ impl LocalVoronoiIndex {
                     },
                 )
         } else {
-            for i in 0..n {
+            for (i, dst) in local_positions.iter_mut().enumerate() {
                 let lx = snapshot.x_kpc[i] as f64 - target_kpc[0];
                 let ly = snapshot.y_kpc[i] as f64 - target_kpc[1];
                 let lz = snapshot.z_kpc[i] as f64 - target_kpc[2];
+                *dst = [lx as f32, ly as f32, lz as f32];
                 if lx < data_min[0] {
                     data_min[0] = lx;
                 }
@@ -508,7 +561,6 @@ impl LocalVoronoiIndex {
         data_max = dmax;
         max_hsml = mh;
         local_hsml = snapshot.hsml_kpc.clone();
-        cell_ids = (0..n as u32).collect();
 
         let (aabb_min_local, aabb_max_local) =
             compute_full_snapshot_aabb(snapshot, target_kpc, data_min, data_max);
@@ -520,7 +572,7 @@ impl LocalVoronoiIndex {
             tree,
             local_positions,
             local_hsml,
-            cell_ids,
+            cell_ids: None,
             origin_kpc: target_kpc,
             aabb_min_local,
             aabb_max_local,
@@ -548,80 +600,273 @@ impl LocalVoronoiIndex {
             return Self::empty(target_kpc, t0);
         }
 
-        let mut local_positions = Vec::new();
-        let mut local_hsml = Vec::new();
-        let mut cell_ids = Vec::new();
-        let mut max_hsml = 0.0_f32;
-        let mut data_min = [f64::INFINITY; 3];
-        let mut data_max = [f64::NEG_INFINITY; 3];
-
-        let select_bound = half_extent_kpc.map(|half_ext| {
+        if let Some(half_ext) = half_extent_kpc {
             let h = half_ext.max(1e-9);
-            let mut region_max_hsml = 0.0_f64;
-            for i in 0..n {
+            let region_max_hsml = if n >= 16_384 {
+                (0..n)
+                    .into_par_iter()
+                    .fold(
+                        || 0.0_f64,
+                        |mut acc, i| {
+                            let lx = coords_kpc[i][0] - target_kpc[0];
+                            let ly = coords_kpc[i][1] - target_kpc[1];
+                            let lz = coords_kpc[i][2] - target_kpc[2];
+                            if lx.abs() <= h && ly.abs() <= h && lz.abs() <= h {
+                                let hi = hsml_kpc[i] as f64;
+                                if hi.is_finite() && hi > acc {
+                                    acc = hi;
+                                }
+                            }
+                            acc
+                        },
+                    )
+                    .reduce(|| 0.0_f64, f64::max)
+            } else {
+                let mut acc = 0.0_f64;
+                for i in 0..n {
+                    let lx = coords_kpc[i][0] - target_kpc[0];
+                    let ly = coords_kpc[i][1] - target_kpc[1];
+                    let lz = coords_kpc[i][2] - target_kpc[2];
+                    if lx.abs() <= h && ly.abs() <= h && lz.abs() <= h {
+                        let hi = hsml_kpc[i] as f64;
+                        if hi.is_finite() && hi > acc {
+                            acc = hi;
+                        }
+                    }
+                }
+                acc
+            };
+            let select_bound = h + (region_max_hsml * 2.5).max(h * 0.35);
+
+            let (local_positions, local_hsml, cell_ids, max_hsml) = if n >= 16_384 {
+                const CHUNK: usize = 16_384;
+                let n_chunks = n.div_ceil(CHUNK);
+                let chunk_counts: Vec<usize> = (0..n_chunks)
+                    .into_par_iter()
+                    .map(|c_idx| {
+                        let start = c_idx * CHUNK;
+                        let end = (start + CHUNK).min(n);
+                        let mut cnt = 0usize;
+                        for c in &coords_kpc[start..end] {
+                            let lx = c[0] - target_kpc[0];
+                            let ly = c[1] - target_kpc[1];
+                            let lz = c[2] - target_kpc[2];
+                            if lx.abs() <= select_bound
+                                && ly.abs() <= select_bound
+                                && lz.abs() <= select_bound
+                            {
+                                cnt += 1;
+                            }
+                        }
+                        cnt
+                    })
+                    .collect();
+                let mut offsets = Vec::with_capacity(n_chunks + 1);
+                let mut total_sel = 0usize;
+                offsets.push(0usize);
+                for &cnt in &chunk_counts {
+                    total_sel += cnt;
+                    offsets.push(total_sel);
+                }
+                if total_sel == 0 {
+                    return Self::empty(target_kpc, t0);
+                }
+                let mut lp = vec![[0.0_f32; 3]; total_sel];
+                let mut lh = vec![0.0_f32; total_sel];
+                let mut ids = vec![0u32; total_sel];
+                let pos_ptr = lp.as_mut_ptr() as usize;
+                let hsml_ptr = lh.as_mut_ptr() as usize;
+                let ids_ptr = ids.as_mut_ptr() as usize;
+                let mh = (0..n_chunks)
+                    .into_par_iter()
+                    .map(|c_idx| {
+                        let out_start = offsets[c_idx];
+                        let out_len = chunk_counts[c_idx];
+                        if out_len == 0 {
+                            return 0.0_f32;
+                        }
+                        let start = c_idx * CHUNK;
+                        let end = (start + CHUNK).min(n);
+                        // SAFETY: Disjoint prefix-summed output slices per chunk.
+                        let pos_slice = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (pos_ptr as *mut [f32; 3]).add(out_start),
+                                out_len,
+                            )
+                        };
+                        let hsml_slice = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (hsml_ptr as *mut f32).add(out_start),
+                                out_len,
+                            )
+                        };
+                        let id_slice = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (ids_ptr as *mut u32).add(out_start),
+                                out_len,
+                            )
+                        };
+                        let mut cur = 0usize;
+                        let mut chunk_mh = 0.0_f32;
+                        for i in start..end {
+                            let lx = coords_kpc[i][0] - target_kpc[0];
+                            let ly = coords_kpc[i][1] - target_kpc[1];
+                            let lz = coords_kpc[i][2] - target_kpc[2];
+                            if lx.abs() <= select_bound
+                                && ly.abs() <= select_bound
+                                && lz.abs() <= select_bound
+                            {
+                                let hs = hsml_kpc[i];
+                                if hs > chunk_mh {
+                                    chunk_mh = hs;
+                                }
+                                pos_slice[cur] = [lx as f32, ly as f32, lz as f32];
+                                hsml_slice[cur] = hs;
+                                id_slice[cur] = i as u32;
+                                cur += 1;
+                            }
+                        }
+                        chunk_mh
+                    })
+                    .reduce(|| 0.0_f32, f32::max);
+                (lp, lh, ids, mh)
+            } else {
+                let mut lp = Vec::with_capacity(n.min(4096));
+                let mut lh = Vec::with_capacity(n.min(4096));
+                let mut ids = Vec::with_capacity(n.min(4096));
+                let mut mh = 0.0_f32;
+                for i in 0..n {
+                    let lx = coords_kpc[i][0] - target_kpc[0];
+                    let ly = coords_kpc[i][1] - target_kpc[1];
+                    let lz = coords_kpc[i][2] - target_kpc[2];
+                    if lx.abs() <= select_bound
+                        && ly.abs() <= select_bound
+                        && lz.abs() <= select_bound
+                    {
+                        let hs = hsml_kpc[i];
+                        if hs > mh {
+                            mh = hs;
+                        }
+                        lp.push([lx as f32, ly as f32, lz as f32]);
+                        lh.push(hs);
+                        ids.push(i as u32);
+                    }
+                }
+                if lp.is_empty() {
+                    return Self::empty(target_kpc, t0);
+                }
+                (lp, lh, ids, mh)
+            };
+
+            let tree = Some(ImmutableKdTree::new_from_slice(&local_positions));
+            let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let num_cells = local_positions.len();
+            return Self {
+                tree,
+                local_positions,
+                local_hsml,
+                cell_ids: Some(cell_ids),
+                origin_kpc: target_kpc,
+                aabb_min_local: [-h, -h, -h],
+                aabb_max_local: [h, h, h],
+                max_hsml_kpc: max_hsml,
+                num_cells,
+                build_ms,
+            };
+        }
+
+        // Full-snapshot `f64` path: single fused parallel/sequential pass with pre-allocated Vecs
+        // and identity `cell_ids: None`.
+        let mut local_positions = vec![[0.0_f32; 3]; n];
+        let (data_min, data_max, max_hsml) = if n >= 16_384 {
+            const CHUNK: usize = 16_384;
+            local_positions
+                .par_chunks_mut(CHUNK)
+                .enumerate()
+                .map(|(chunk_idx, out_chunk)| {
+                    let base = chunk_idx * CHUNK;
+                    let mut dmin = [f64::INFINITY; 3];
+                    let mut dmax = [f64::NEG_INFINITY; 3];
+                    let mut mh = 0.0_f32;
+                    for (j, dst) in out_chunk.iter_mut().enumerate() {
+                        let i = base + j;
+                        let lx = coords_kpc[i][0] - target_kpc[0];
+                        let ly = coords_kpc[i][1] - target_kpc[1];
+                        let lz = coords_kpc[i][2] - target_kpc[2];
+                        *dst = [lx as f32, ly as f32, lz as f32];
+                        if lx < dmin[0] {
+                            dmin[0] = lx;
+                        }
+                        if ly < dmin[1] {
+                            dmin[1] = ly;
+                        }
+                        if lz < dmin[2] {
+                            dmin[2] = lz;
+                        }
+                        if lx > dmax[0] {
+                            dmax[0] = lx;
+                        }
+                        if ly > dmax[1] {
+                            dmax[1] = ly;
+                        }
+                        if lz > dmax[2] {
+                            dmax[2] = lz;
+                        }
+                        let hs = hsml_kpc[i];
+                        if hs > mh {
+                            mh = hs;
+                        }
+                    }
+                    (dmin, dmax, mh)
+                })
+                .reduce(
+                    || ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0.0_f32),
+                    |a, b| {
+                        (
+                            [a.0[0].min(b.0[0]), a.0[1].min(b.0[1]), a.0[2].min(b.0[2])],
+                            [a.1[0].max(b.1[0]), a.1[1].max(b.1[1]), a.1[2].max(b.1[2])],
+                            a.2.max(b.2),
+                        )
+                    },
+                )
+        } else {
+            let mut dmin = [f64::INFINITY; 3];
+            let mut dmax = [f64::NEG_INFINITY; 3];
+            let mut mh = 0.0_f32;
+            for (i, dst) in local_positions.iter_mut().enumerate() {
                 let lx = coords_kpc[i][0] - target_kpc[0];
                 let ly = coords_kpc[i][1] - target_kpc[1];
                 let lz = coords_kpc[i][2] - target_kpc[2];
-                if lx.abs() <= h && ly.abs() <= h && lz.abs() <= h {
-                    let hi = hsml_kpc[i] as f64;
-                    if hi.is_finite() && hi > region_max_hsml {
-                        region_max_hsml = hi;
-                    }
+                *dst = [lx as f32, ly as f32, lz as f32];
+                if lx < dmin[0] {
+                    dmin[0] = lx;
+                }
+                if ly < dmin[1] {
+                    dmin[1] = ly;
+                }
+                if lz < dmin[2] {
+                    dmin[2] = lz;
+                }
+                if lx > dmax[0] {
+                    dmax[0] = lx;
+                }
+                if ly > dmax[1] {
+                    dmax[1] = ly;
+                }
+                if lz > dmax[2] {
+                    dmax[2] = lz;
+                }
+                let hs = hsml_kpc[i];
+                if hs > mh {
+                    mh = hs;
                 }
             }
-            h + (region_max_hsml * 2.5).max(h * 0.35)
-        });
-
-        for i in 0..n {
-            let lx = coords_kpc[i][0] - target_kpc[0];
-            let ly = coords_kpc[i][1] - target_kpc[1];
-            let lz = coords_kpc[i][2] - target_kpc[2];
-            if let Some(bound) = select_bound {
-                if lx.abs() > bound || ly.abs() > bound || lz.abs() > bound {
-                    continue;
-                }
-            }
-            if lx < data_min[0] {
-                data_min[0] = lx;
-            }
-            if ly < data_min[1] {
-                data_min[1] = ly;
-            }
-            if lz < data_min[2] {
-                data_min[2] = lz;
-            }
-            if lx > data_max[0] {
-                data_max[0] = lx;
-            }
-            if ly > data_max[1] {
-                data_max[1] = ly;
-            }
-            if lz > data_max[2] {
-                data_max[2] = lz;
-            }
-            let hs = hsml_kpc[i];
-            if hs > max_hsml {
-                max_hsml = hs;
-            }
-            local_positions.push([lx as f32, ly as f32, lz as f32]);
-            local_hsml.push(hs);
-            cell_ids.push(i as u32);
-        }
-
-        if local_positions.is_empty() {
-            return Self::empty(target_kpc, t0);
-        }
-
-        let (aabb_min_local, aabb_max_local) = if let Some(half_ext) = half_extent_kpc {
-            let h = half_ext.max(1e-9);
-            ([-h, -h, -h], [h, h, h])
-        } else {
-            let pad = (max_hsml as f64 * 0.5).max(1e-6);
-            (
-                [data_min[0] - pad, data_min[1] - pad, data_min[2] - pad],
-                [data_max[0] + pad, data_max[1] + pad, data_max[2] + pad],
-            )
+            (dmin, dmax, mh)
         };
+        let local_hsml = hsml_kpc[..n].to_vec();
+        let pad = (max_hsml as f64 * 0.5).max(1e-6);
+        let aabb_min_local = [data_min[0] - pad, data_min[1] - pad, data_min[2] - pad];
+        let aabb_max_local = [data_max[0] + pad, data_max[1] + pad, data_max[2] + pad];
 
         let tree = Some(ImmutableKdTree::new_from_slice(&local_positions));
         let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -630,7 +875,7 @@ impl LocalVoronoiIndex {
             tree,
             local_positions,
             local_hsml,
-            cell_ids,
+            cell_ids: None,
             origin_kpc: target_kpc,
             aabb_min_local,
             aabb_max_local,
@@ -660,13 +905,22 @@ impl LocalVoronoiIndex {
             tree: None,
             local_positions: Vec::new(),
             local_hsml: Vec::new(),
-            cell_ids: Vec::new(),
+            cell_ids: None,
             origin_kpc,
             aabb_min_local: [0.0; 3],
             aabb_max_local: [0.0; 3],
             max_hsml_kpc: 0.0,
             num_cells: 0,
             build_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        }
+    }
+
+    /// Resolve a local index into the original snapshot cell index (identity when `cell_ids` is `None`).
+    #[inline]
+    fn cell_id(&self, local_idx: usize) -> usize {
+        match &self.cell_ids {
+            Some(ids) => ids[local_idx] as usize,
+            None => local_idx,
         }
     }
 
@@ -700,7 +954,7 @@ impl LocalVoronoiIndex {
         ];
         let nn = tree.nearest_one::<SquaredEuclidean>(&p_local);
         let local_idx = nn.item as usize;
-        Some((self.cell_ids[local_idx] as usize, nn.distance.sqrt()))
+        Some((self.cell_id(local_idx), nn.distance.sqrt()))
     }
 }
 
@@ -957,7 +1211,7 @@ where
                         && p[2] <= bmax[2]
                     {
                         let local_idx = index.nearest_local([p[0] as f32, p[1] as f32, p[2] as f32]);
-                        let cid = index.cell_ids[local_idx] as usize;
+                        let cid = index.cell_id(local_idx);
                         *pixel_out = match field {
                             VoronoiField::SliceDensity => {
                                 (snapshot.nh_cm3[cid] as f64).max(1e-30).log10() as f32
@@ -1108,7 +1362,7 @@ fn trace_voronoi_bisector_accum(
             if dl > min_seg_len {
                 accumulate_segment(
                     snapshot,
-                    index.cell_ids[local_i] as usize,
+                    index.cell_id(local_i),
                     dl,
                     dir,
                     field,
@@ -1205,7 +1459,7 @@ fn trace_voronoi_bisector_accum(
         if dl > min_seg_len {
             accumulate_segment(
                 snapshot,
-                index.cell_ids[local_i] as usize,
+                index.cell_id(local_i),
                 dl,
                 dir,
                 field,
@@ -1231,7 +1485,7 @@ fn trace_voronoi_bisector_accum(
                 if dl_adv > min_seg_len {
                     accumulate_segment(
                         snapshot,
-                        index.cell_ids[local_i] as usize,
+                        index.cell_id(local_i),
                         dl_adv,
                         dir,
                         field,
@@ -1523,75 +1777,147 @@ fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-/// Compute `(vmin, vmax, sigma_clip_vmin, sigma_clip_vmax)` over finite scalar pixels
-/// via fast $O(N)$ iterative $3\sigma$ clipping.
-fn compute_frame_stats(values: &[f32]) -> (f32, f32, f32, f32) {
-    let mut vmin = f32::INFINITY;
-    let mut vmax = f32::NEG_INFINITY;
-    let mut sum = 0.0_f64;
-    let mut count = 0u64;
-
-    for &v in values {
-        if v.is_finite() {
-            if v < vmin {
-                vmin = v;
-            }
-            if v > vmax {
-                vmax = v;
-            }
-            sum += v as f64;
-            count += 1;
-        }
+#[inline]
+fn combine_welford(a: (u64, f64, f64), b: (u64, f64, f64)) -> (u64, f64, f64) {
+    let (na, ma, m2a) = a;
+    let (nb, mb, m2b) = b;
+    if na == 0 {
+        return b;
     }
+    if nb == 0 {
+        return a;
+    }
+    let n = na + nb;
+    let delta = mb - ma;
+    let nf = n as f64;
+    let mean = ma + delta * (nb as f64 / nf);
+    let m2 = m2a + m2b + delta * delta * ((na as f64) * (nb as f64) / nf);
+    (n, mean, m2)
+}
+
+/// Compute `(vmin, vmax, sigma_clip_vmin, sigma_clip_vmax)` over finite scalar pixels
+/// via fast $O(N)$ iterative $3\sigma$ clipping fused into 3 parallel Welford/Chan passes.
+fn compute_frame_stats(values: &[f32]) -> (f32, f32, f32, f32) {
+    const PAR_THRESHOLD: usize = 32_768;
+    const CHUNK: usize = 16_384;
+
+    let (vmin, vmax, count, mut mean, m2) = if values.len() >= PAR_THRESHOLD {
+        values
+            .par_chunks(CHUNK)
+            .map(|chunk| {
+                let mut mn = f32::INFINITY;
+                let mut mx = f32::NEG_INFINITY;
+                let mut n = 0u64;
+                let mut mu = 0.0_f64;
+                let mut m2 = 0.0_f64;
+                for &v in chunk {
+                    if v.is_finite() {
+                        if v < mn {
+                            mn = v;
+                        }
+                        if v > mx {
+                            mx = v;
+                        }
+                        let x = v as f64;
+                        n += 1;
+                        let delta = x - mu;
+                        mu += delta / (n as f64);
+                        let delta2 = x - mu;
+                        m2 += delta * delta2;
+                    }
+                }
+                (mn, mx, n, mu, m2)
+            })
+            .reduce(
+                || (f32::INFINITY, f32::NEG_INFINITY, 0u64, 0.0_f64, 0.0_f64),
+                |a, b| {
+                    let (n, mu, m2) = combine_welford((a.2, a.3, a.4), (b.2, b.3, b.4));
+                    (a.0.min(b.0), a.1.max(b.1), n, mu, m2)
+                },
+            )
+    } else {
+        let mut mn = f32::INFINITY;
+        let mut mx = f32::NEG_INFINITY;
+        let mut n = 0u64;
+        let mut mu = 0.0_f64;
+        let mut m2 = 0.0_f64;
+        for &v in values {
+            if v.is_finite() {
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+                let x = v as f64;
+                n += 1;
+                let delta = x - mu;
+                mu += delta / (n as f64);
+                let delta2 = x - mu;
+                m2 += delta * delta2;
+            }
+        }
+        (mn, mx, n, mu, m2)
+    };
 
     if count == 0 || !vmin.is_finite() || !vmax.is_finite() {
         return (0.0, 1.0, 0.0, 1.0);
     }
 
-    let mut mean = sum / (count as f64);
-    let mut var_sum = 0.0_f64;
-    for &v in values {
-        if v.is_finite() {
-            let d = v as f64 - mean;
-            var_sum += d * d;
-        }
-    }
-    let mut sigma = (var_sum / (count as f64)).sqrt();
+    let mut sigma = (m2 / (count as f64)).max(0.0).sqrt();
 
-    // Two iterations of 3-sigma clipping for robust display stretch
+    // Two iterations of 3-sigma clipping for robust display stretch (1 fused pass each)
     for _ in 0..2 {
         if sigma <= 1e-7 {
             break;
         }
         let lo = mean - 3.0 * sigma;
         let hi = mean + 3.0 * sigma;
-        let mut c_sum = 0.0_f64;
-        let mut c_cnt = 0u64;
-        for &v in values {
-            if v.is_finite() {
-                let vf = v as f64;
-                if vf >= lo && vf <= hi {
-                    c_sum += vf;
-                    c_cnt += 1;
+        let (c_cnt, new_mean, c_m2) = if values.len() >= PAR_THRESHOLD {
+            values
+                .par_chunks(CHUNK)
+                .map(|chunk| {
+                    let mut n = 0u64;
+                    let mut mu = 0.0_f64;
+                    let mut m2 = 0.0_f64;
+                    for &v in chunk {
+                        if v.is_finite() {
+                            let x = v as f64;
+                            if x >= lo && x <= hi {
+                                n += 1;
+                                let delta = x - mu;
+                                mu += delta / (n as f64);
+                                let delta2 = x - mu;
+                                m2 += delta * delta2;
+                            }
+                        }
+                    }
+                    (n, mu, m2)
+                })
+                .reduce(|| (0u64, 0.0_f64, 0.0_f64), combine_welford)
+        } else {
+            let mut n = 0u64;
+            let mut mu = 0.0_f64;
+            let mut m2 = 0.0_f64;
+            for &v in values {
+                if v.is_finite() {
+                    let x = v as f64;
+                    if x >= lo && x <= hi {
+                        n += 1;
+                        let delta = x - mu;
+                        mu += delta / (n as f64);
+                        let delta2 = x - mu;
+                        m2 += delta * delta2;
+                    }
                 }
             }
-        }
+            (n, mu, m2)
+        };
         if c_cnt == 0 {
             break;
         }
-        let new_mean = c_sum / (c_cnt as f64);
-        let mut c_var = 0.0_f64;
-        for &v in values {
-            if v.is_finite() {
-                let vf = v as f64;
-                if vf >= lo && vf <= hi {
-                    let d = vf - new_mean;
-                    c_var += d * d;
-                }
-            }
-        }
         mean = new_mean;
-        sigma = (c_var / (c_cnt as f64)).sqrt();
+        sigma = (c_m2 / (c_cnt as f64)).max(0.0).sqrt();
     }
 
     if sigma <= 1e-6 {
@@ -1716,7 +2042,7 @@ mod tests {
         }
 
         assert_eq!(idx.num_cells, ref_ids.len());
-        assert_eq!(idx.cell_ids, ref_ids);
+        assert_eq!(idx.cell_ids.as_deref(), Some(ref_ids.as_slice()));
         assert_eq!(idx.local_hsml, ref_hsml);
         assert_eq!(idx.local_positions, ref_pos);
         assert!((idx.max_hsml_kpc as f64 - ref_max_hsml as f64).abs() < 1e-11);
@@ -1737,7 +2063,7 @@ mod tests {
             }
         }
         assert_eq!(far_idx.num_cells, 1);
-        assert_eq!(far_idx.cell_ids[0], best_i as u32);
+        assert_eq!(far_idx.cell_id(0), best_i);
     }
 
     #[test]
@@ -1809,5 +2135,104 @@ mod tests {
         assert_eq!(huge_frame.width, 16);
         assert_eq!(huge_frame.height, 16);
         assert_eq!(huge_frame.values.len(), 256);
+    }
+
+    #[test]
+    fn test_build_from_f64_coords_parallel_and_identity_cell_ids_parity() {
+        let n = 20_000usize;
+        let target = [25_000.0, -12_000.0, 8_000.0];
+        let mut coords = Vec::with_capacity(n);
+        let mut hsml = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f64;
+            coords.push([
+                target[0] + (t * 0.13).sin() * 60.0,
+                target[1] + (t * 0.29).cos() * 60.0,
+                target[2] + (t * 0.07).sin() * 60.0,
+            ]);
+            hsml.push(0.5 + (i % 17) as f32 * 0.25);
+        }
+
+        // Full snapshot: identity `cell_ids: None`
+        let full = LocalVoronoiIndex::build_from_f64_coords(&coords, &hsml, target, None);
+        assert_eq!(full.num_cells, n);
+        assert!(full.cell_ids.is_none());
+        assert_eq!(full.cell_id(12_345), 12_345);
+        let (nearest_id, dist) = full.nearest_snapshot_cell(coords[777]).unwrap();
+        assert_eq!(nearest_id, 777);
+        assert!(dist < 1e-4);
+
+        // Zoom box: parallel count + prefix sum + fill preserves ascending cell IDs
+        let zoom = LocalVoronoiIndex::build_from_f64_coords(&coords, &hsml, target, Some(20.0));
+        assert!(zoom.num_cells > 0 && zoom.num_cells < n);
+        let ids = zoom.cell_ids.as_ref().expect("zoom box stores cell_ids");
+        assert!(ids.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn test_compute_frame_stats_parallel_welford_parity() {
+        let n = 65_536usize;
+        let mut values = Vec::with_capacity(n);
+        for i in 0..n {
+            if i % 997 == 0 {
+                values.push(f32::NAN);
+            } else if i % 4093 == 0 {
+                values.push(150.0); // outlier to exercise 3-sigma clipping
+            } else {
+                values.push(10.0 + ((i as f32) * 0.017).sin() * 2.5 + ((i % 29) as f32) * 0.05);
+            }
+        }
+        let (vmin, vmax, sc_min, sc_max) = compute_frame_stats(&values);
+
+        // Reference 6-pass sequential computation
+        let mut r_min = f32::INFINITY;
+        let mut r_max = f32::NEG_INFINITY;
+        let mut sum = 0.0_f64;
+        let mut cnt = 0u64;
+        for &v in &values {
+            if v.is_finite() {
+                r_min = r_min.min(v);
+                r_max = r_max.max(v);
+                sum += v as f64;
+                cnt += 1;
+            }
+        }
+        let mut mean = sum / cnt as f64;
+        let mut var = 0.0_f64;
+        for &v in &values {
+            if v.is_finite() {
+                let d = v as f64 - mean;
+                var += d * d;
+            }
+        }
+        let mut sigma = (var / cnt as f64).sqrt();
+        for _ in 0..2 {
+            let lo = mean - 3.0 * sigma;
+            let hi = mean + 3.0 * sigma;
+            let (mut cs, mut cc) = (0.0_f64, 0u64);
+            for &v in &values {
+                if v.is_finite() && (v as f64) >= lo && (v as f64) <= hi {
+                    cs += v as f64;
+                    cc += 1;
+                }
+            }
+            let nm = cs / cc as f64;
+            let mut cv = 0.0_f64;
+            for &v in &values {
+                if v.is_finite() && (v as f64) >= lo && (v as f64) <= hi {
+                    let d = v as f64 - nm;
+                    cv += d * d;
+                }
+            }
+            mean = nm;
+            sigma = (cv / cc as f64).sqrt();
+        }
+        let r_sc_min = ((mean - 2.5 * sigma) as f32).clamp(r_min, r_max);
+        let r_sc_max = ((mean + 3.0 * sigma) as f32).clamp(r_sc_min, r_max);
+
+        assert_eq!(vmin.to_bits(), r_min.to_bits());
+        assert_eq!(vmax.to_bits(), r_max.to_bits());
+        assert!((sc_min - r_sc_min).abs() <= 1e-5);
+        assert!((sc_max - r_sc_max).abs() <= 1e-5);
     }
 }

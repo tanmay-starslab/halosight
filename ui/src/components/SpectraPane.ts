@@ -20,6 +20,7 @@ import {
 } from '../api/client';
 import { decimateMinMaxEnvelope } from '../lib/spectralDecimation';
 import { escapeLatex } from '../lib/exportUtils';
+import { safeExp, safeFixed, safePrecision } from '../utils/safeFormat';
 import {
   SPECTRA_INTUITION_CARD_IDS,
   getScienceExplainer,
@@ -3301,8 +3302,12 @@ export class SpectraPane {
         : payload.source_mode === 'disk_cache'
           ? 'Disk Cache'
           : 'Curated Archive';
+    const resLabel =
+      typeof payload.resolution_r === 'number' && Number.isFinite(payload.resolution_r)
+        ? String(Math.round(payload.resolution_r))
+        : '\u2014';
     this.lastProvenance = sanitizeDots(
-      `${payload.name} | ${payload.instrument} R=${Math.round(payload.resolution_r)} | z=${payload.z_abs.toFixed(4)} | ${modeTag}`,
+      `${payload.name} | ${payload.instrument} R=${resLabel} | z=${safeFixed(payload.z_abs, 4)} | ${modeTag}`,
     );
     this.viewMode = 'spectra';
     const st = store.get();
@@ -6025,21 +6030,24 @@ export class SpectraPane {
   }
 
   private applyXcorrReadout(res: VelocityXcorrResult): void {
-    const dvRounded = Math.round(res.dv_peak_kms);
-    const dvStr = dvRounded === 0 ? '0' : dvRounded > 0 ? `+${dvRounded}` : `${dvRounded}`;
+    const dvFinite = typeof res.dv_peak_kms === 'number' && Number.isFinite(res.dv_peak_kms);
+    const dvRounded = dvFinite ? Math.round(res.dv_peak_kms) : null;
+    const dvStr =
+      dvRounded === null ? '\u2014' : dvRounded === 0 ? '0' : dvRounded > 0 ? `+${dvRounded}` : `${dvRounded}`;
     this.xcorrDvEl.textContent = `Δv ${dvStr} km/s`;
     this.xcorrDvEl.classList.toggle('is-aligned', res.aligned);
-    this.xcorrREl.textContent = `r ${res.r_max.toFixed(2)}`;
+    this.xcorrREl.textContent = `r ${safeFixed(res.r_max, 2)}`;
+    const dvTip = dvFinite ? `${res.dv_peak_kms >= 0 ? '+' : ''}${res.dv_peak_kms.toFixed(1)}` : '\u2014';
     this.xcorrTriggerBtn.setAttribute('data-tip-title', `Velocity Cross-Correlation (${this.xcorrPairLabel})`);
     this.xcorrTriggerBtn.setAttribute(
       'data-tip',
-      `Δv = ${res.dv_peak_kms >= 0 ? '+' : ''}${res.dv_peak_kms.toFixed(1)} km/s, r_max = ${res.r_max.toFixed(3)}, FWHM = ${res.fwhm_kms.toFixed(1)} km/s`,
+      `Δv = ${dvTip} km/s, r_max = ${safeFixed(res.r_max, 3)}, FWHM = ${safeFixed(res.fwhm_kms, 1)} km/s`,
     );
 
     this.xcorrPopoverStatusEl.textContent = res.aligned ? 'Aligned' : 'Offset';
     this.xcorrPopoverStatusEl.classList.toggle('is-aligned', res.aligned);
-    const dvPrec = `${res.dv_peak_kms >= 0 ? '+' : ''}${res.dv_peak_kms.toFixed(1)} km/s`;
-    this.xcorrPopoverMetaEl.innerHTML = `<span>Δv ${dvPrec}</span><span>r ${res.r_max.toFixed(2)}</span><span>FWHM ${res.fwhm_kms.toFixed(0)} km/s</span>`;
+    const dvPrec = `${dvTip} km/s`;
+    this.xcorrPopoverMetaEl.innerHTML = `<span>Δv ${dvPrec}</span><span>r ${safeFixed(res.r_max, 2)}</span><span>FWHM ${safeFixed(res.fwhm_kms, 0)} km/s</span>`;
   }
 
   private syncXcorrPopoverVisibility(): void {
@@ -7998,20 +8006,27 @@ export class SpectraPane {
       this.multiMessengerStripEl.hidden = true;
       return;
     }
-    const dmTxt =
-      mm.dm_pc_cm3 >= 100
+    const dmOk = typeof mm.dm_pc_cm3 === 'number' && Number.isFinite(mm.dm_pc_cm3);
+    const dmTxt = !dmOk
+      ? '\u2014'
+      : mm.dm_pc_cm3 >= 100
         ? `${mm.dm_pc_cm3.toFixed(1)} pc cm⁻³`
         : mm.dm_pc_cm3 >= 1
           ? `${mm.dm_pc_cm3.toFixed(2)} pc cm⁻³`
           : `${this.formatSciCompact(mm.dm_pc_cm3)} pc cm⁻³`;
-    const rmSign = mm.rm_rad_m2 >= 0 ? '+' : '';
-    const rmTxt = mm.has_bfield
-      ? `${rmSign}${Math.abs(mm.rm_rad_m2) >= 100 ? mm.rm_rad_m2.toFixed(1) : mm.rm_rad_m2.toFixed(2)} rad m⁻²`
-      : '— (no B)';
+    const rmOk = typeof mm.rm_rad_m2 === 'number' && Number.isFinite(mm.rm_rad_m2);
+    const rmSign = rmOk && mm.rm_rad_m2 >= 0 ? '+' : '';
+    const rmTxt = !mm.has_bfield
+      ? '— (no B)'
+      : !rmOk
+        ? '\u2014'
+        : `${rmSign}${Math.abs(mm.rm_rad_m2) >= 100 ? mm.rm_rad_m2.toFixed(1) : mm.rm_rad_m2.toFixed(2)} rad m⁻²`;
     const yTxt = this.formatSciCompact(mm.compton_y);
-    const kszSign = mm.ksz_dt_uk >= 0 ? '+' : '';
-    const kszTxt =
-      Math.abs(mm.ksz_dt_uk) >= 1e-2 || mm.ksz_dt_uk === 0
+    const kszOk = typeof mm.ksz_dt_uk === 'number' && Number.isFinite(mm.ksz_dt_uk);
+    const kszSign = kszOk && mm.ksz_dt_uk >= 0 ? '+' : '';
+    const kszTxt = !kszOk
+      ? '\u2014'
+      : Math.abs(mm.ksz_dt_uk) >= 1e-2 || mm.ksz_dt_uk === 0
         ? `${kszSign}${mm.ksz_dt_uk.toFixed(2)} μK`
         : `${kszSign}${this.formatSciCompact(mm.ksz_dt_uk)} μK`;
 
@@ -8028,14 +8043,14 @@ export class SpectraPane {
       `</div>`;
     this.multiMessengerStripEl.setAttribute(
       'data-tip-title',
-      `Exact SALSA Voronoi Integrals (L = ${mm.path_length_kpc.toFixed(1)} kpc)`,
+      `Exact SALSA Voronoi Integrals (L = ${safeFixed(mm.path_length_kpc, 1)} kpc)`,
     );
     this.multiMessengerStripEl.setAttribute(
       'data-tip',
-      `FRB DM = ∫ nₑ / (1+z) dl = ${mm.dm_pc_cm3.toPrecision(5)} pc cm⁻³\n` +
-        `Faraday RM = 0.8119 ∫ nₑ (B∥ / (1+z)²) dl = ${mm.has_bfield ? `${mm.rm_rad_m2.toPrecision(5)} rad m⁻²` : 'unavailable (no B-field in snapshot)'}\n` +
-        `tSZ Compton-y = (σT / mₑ c²) ∫ nₑ kB T dl = ${mm.compton_y.toExponential(3)}\n` +
-        `kSZ ΔT = −(σT / c) T(CMB) ∫ nₑ vₗₒₛ dl = ${mm.ksz_dt_uk.toPrecision(4)} μK (b(kSZ) = ${mm.ksz_b.toExponential(3)})`,
+      `FRB DM = ∫ nₑ / (1+z) dl = ${safePrecision(mm.dm_pc_cm3, 5)} pc cm⁻³\n` +
+        `Faraday RM = 0.8119 ∫ nₑ (B∥ / (1+z)²) dl = ${mm.has_bfield ? `${safePrecision(mm.rm_rad_m2, 5)} rad m⁻²` : 'unavailable (no B-field in snapshot)'}\n` +
+        `tSZ Compton-y = (σT / mₑ c²) ∫ nₑ kB T dl = ${safeExp(mm.compton_y, 3)}\n` +
+        `kSZ ΔT = −(σT / c) T(CMB) ∫ nₑ vₗₒₛ dl = ${safePrecision(mm.ksz_dt_uk, 4)} μK (b(kSZ) = ${safeExp(mm.ksz_b, 3)})`,
     );
     this.multiMessengerStripEl.hidden = false;
   }

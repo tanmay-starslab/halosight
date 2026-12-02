@@ -539,7 +539,7 @@ export class PhoebeToolkitModal {
             </div>
             <div class="phoebe-slider-row">
               <label for="phoebe-fillout">Contact Fillout Factor f <span id="phoebe-fillout-val">0.25</span></label>
-              <input id="phoebe-fillout" type="range" min="0.05" max="0.90" step="0.05" value="0.25" />
+              <input id="phoebe-fillout" type="range" min="0" max="0.90" step="0.05" value="0.25" />
             </div>
             <div class="phoebe-slider-row">
               <label for="phoebe-t1">Primary T<sub>eff,1</sub> (K) <span id="phoebe-t1-val">6500</span></label>

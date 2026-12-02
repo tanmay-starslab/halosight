@@ -619,38 +619,38 @@ export class PynebToolkitModal {
       <div class="pyneb-section-title">Diagnostic Ratios</div>
       <div class="pyneb-field-grid">
         <label class="pyneb-field">[O III] 4363/5007
-          <input type="number" step="0.0005" min="0.0001" data-pyneb-num="ratio_o3_4363_5007" value="${this.req.ratio_o3_4363_5007}" />
+          <input type="number" step="any" min="0.0001" data-pyneb-num="ratio_o3_4363_5007" value="${this.req.ratio_o3_4363_5007}" />
         </label>
         <label class="pyneb-field">[N II] 5755/6584
-          <input type="number" step="0.001" min="0.0001" data-pyneb-num="ratio_n2_5755_6584" value="${this.req.ratio_n2_5755_6584}" />
+          <input type="number" step="any" min="0.0001" data-pyneb-num="ratio_n2_5755_6584" value="${this.req.ratio_n2_5755_6584}" />
         </label>
         <label class="pyneb-field">[S II] 6716/6731
-          <input type="number" step="0.02" min="0.35" max="1.6" data-pyneb-num="ratio_s2_6716_6731" value="${this.req.ratio_s2_6716_6731}" />
+          <input type="number" step="any" min="0.35" max="1.6" data-pyneb-num="ratio_s2_6716_6731" value="${this.req.ratio_s2_6716_6731}" />
         </label>
         <label class="pyneb-field">[O II] 3729/3726
-          <input type="number" step="0.02" min="0.3" max="1.6" data-pyneb-num="ratio_o2_3729_3726" value="${this.req.ratio_o2_3729_3726}" />
+          <input type="number" step="any" min="0.3" max="1.6" data-pyneb-num="ratio_o2_3729_3726" value="${this.req.ratio_o2_3729_3726}" />
         </label>
         <label class="pyneb-field">[Ar IV] 4711/4740
-          <input type="number" step="0.02" min="0.1" max="1.6" data-pyneb-num="ratio_ar4_4711_4740" value="${this.req.ratio_ar4_4711_4740}" />
+          <input type="number" step="any" min="0.1" max="1.6" data-pyneb-num="ratio_ar4_4711_4740" value="${this.req.ratio_ar4_4711_4740}" />
         </label>
       </div>
 
       <div class="pyneb-section-title">Line Fluxes (I / Hβ)</div>
       <div class="pyneb-field-grid">
         <label class="pyneb-field">[O III] 5007
-          <input type="number" step="0.1" min="0.001" data-pyneb-num="flux_o3_5007_hb" value="${this.req.flux_o3_5007_hb}" />
+          <input type="number" step="any" min="0.001" data-pyneb-num="flux_o3_5007_hb" value="${this.req.flux_o3_5007_hb}" />
         </label>
         <label class="pyneb-field">[O II] 3726+3729
-          <input type="number" step="0.05" min="0.001" data-pyneb-num="flux_o2_3727_hb" value="${this.req.flux_o2_3727_hb}" />
+          <input type="number" step="any" min="0.001" data-pyneb-num="flux_o2_3727_hb" value="${this.req.flux_o2_3727_hb}" />
         </label>
         <label class="pyneb-field">[N II] 6584
-          <input type="number" step="0.02" min="0.001" data-pyneb-num="flux_n2_6584_hb" value="${this.req.flux_n2_6584_hb}" />
+          <input type="number" step="any" min="0.001" data-pyneb-num="flux_n2_6584_hb" value="${this.req.flux_n2_6584_hb}" />
         </label>
         <label class="pyneb-field">[S II] 6716+6731
-          <input type="number" step="0.01" min="0.001" data-pyneb-num="flux_s2_6724_hb" value="${this.req.flux_s2_6724_hb}" />
+          <input type="number" step="any" min="0.001" data-pyneb-num="flux_s2_6724_hb" value="${this.req.flux_s2_6724_hb}" />
         </label>
         <label class="pyneb-field">He II 4686
-          <input type="number" step="0.02" min="0" data-pyneb-num="flux_he2_4686_hb" value="${this.req.flux_he2_4686_hb}" />
+          <input type="number" step="any" min="0" data-pyneb-num="flux_he2_4686_hb" value="${this.req.flux_he2_4686_hb}" />
         </label>
       </div>
 
