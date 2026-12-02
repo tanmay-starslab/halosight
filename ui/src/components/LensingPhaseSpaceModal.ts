@@ -785,6 +785,7 @@ export class LensingPhaseSpaceModal {
   private showCriticalCurves = true;
   private lensingData: LensingMapsResult | null = null;
   private lensDebounceTimer: number | null = null;
+  private pendingLensRefresh = false;
   private lastMapRect: MapViewportRect | null = null;
   private draggingSource = false;
   private raytraceInFlight = false;
@@ -841,6 +842,7 @@ export class LensingPhaseSpaceModal {
     if (this.lensDebounceTimer !== null) {
       window.clearTimeout(this.lensDebounceTimer);
       this.lensDebounceTimer = null;
+      this.pendingLensRefresh = true;
     }
     this._focusTrap?.deactivate({ restoreFocus: !options?.silent });
     if (!this.openState) return;
@@ -1131,9 +1133,10 @@ export class LensingPhaseSpaceModal {
 
   private async ensureActiveTabData(): Promise<void> {
     if (this.activeTab === 'lensing') {
-      if (this.lensingData) {
+      if (this.lensingData && !this.pendingLensRefresh) {
         this.renderLensingBody();
       } else {
+        this.pendingLensRefresh = false;
         await this.fetchLensingAnalysis();
       }
     } else if (this.phaseData) {
@@ -1144,6 +1147,7 @@ export class LensingPhaseSpaceModal {
   }
 
   private async fetchLensingAnalysis(): Promise<void> {
+    this.pendingLensRefresh = false;
     const seq = ++this.reqSeq;
     this.errorMsg = null;
     if (!this.lensingData) {

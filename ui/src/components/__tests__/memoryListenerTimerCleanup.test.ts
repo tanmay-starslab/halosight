@@ -136,4 +136,53 @@ describe('Wave 66D — Frontend Memory, Listener, Timer & Subscription Cleanup',
     assert.match(rail, /window\.addEventListener\('storage',\s*this\.onWindowStorage\)/);
     assert.match(rail, /destroy\(\):\s*void\s*\{[\s\S]*?this\.unsubStore\?\.\(\)[\s\S]*?this\.unsubShortcuts\?\.\(\)[\s\S]*?window\.removeEventListener\('storage',\s*this\.onWindowStorage\)[\s\S]*?this\.el\.remove\(\)/);
   });
+
+  it('Codex P2 regression: cached science modals mark canceled debounces dirty and re-fetch on reopen', () => {
+    const dirtyChecks: Array<{ file: string; patterns: RegExp[] }> = [
+      {
+        file: 'DustPolarizationModal.ts',
+        patterns: [/this\.pendingRefresh\s*=\s*true/, /if\s*\(this\.pendingRefresh\s*\|\|\s*!this\.synthData/],
+      },
+      {
+        file: 'FrbTomographyModal.ts',
+        patterns: [/this\.dirtyMacquart\s*=\s*true/, /this\.dirtyHalo\s*=\s*true/, /!this\.macquartData\s*\|\|\s*this\.dirtyMacquart/, /!this\.haloData\s*\|\|\s*this\.dirtyHalo/],
+      },
+      {
+        file: 'GalacticDynamicsModal.ts',
+        patterns: [/this\.pendingRefresh\s*=\s*true/, /if\s*\(this\.pendingRefresh\s*\|\|\s*!this\.data/],
+      },
+      {
+        file: 'IgmEorModal.ts',
+        patterns: [/this\.dirtyLya\s*=\s*true/, /this\.dirtyEor\s*=\s*true/, /!this\.lyaData\s*\|\|\s*this\.dirtyLya/, /!this\.eorData\s*\|\|\s*this\.dirtyEor/],
+      },
+      {
+        file: 'JwstAlmaModal.ts',
+        patterns: [/this\.pendingSedRefresh\s*=\s*true/, /else if\s*\(this\.pendingSedRefresh\)/],
+      },
+      {
+        file: 'LensingPhaseSpaceModal.ts',
+        patterns: [/this\.pendingLensRefresh\s*=\s*true/, /this\.lensingData\s*&&\s*!this\.pendingLensRefresh/],
+      },
+      {
+        file: 'MockSpsModal.ts',
+        patterns: [/this\.pendingMockRefresh\s*=\s*true/, /this\.pendingSspRefresh\s*=\s*true/, /if\s*\(this\.pendingMockRefresh\)/, /if\s*\(this\.pendingSspRefresh\)/],
+      },
+      {
+        file: 'ShocksCavitiesModal.ts',
+        patterns: [
+          /this\.pendingCavRefresh\s*=\s*true/,
+          /this\.pendingRpsRefresh\s*=\s*true/,
+          /this\.rpsData\s*&&\s*!this\.pendingRpsRefresh/,
+          /this\.cavitiesData\s*&&\s*!this\.pendingCavRefresh/,
+        ],
+      },
+    ];
+
+    for (const c of dirtyChecks) {
+      const src = readComponent(c.file);
+      for (const re of c.patterns) {
+        assert.match(src, re, `${c.file}: expected ${re} to handle canceled debounce on reopen`);
+      }
+    }
+  });
 });
