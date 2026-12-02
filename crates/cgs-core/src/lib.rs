@@ -128,6 +128,7 @@ pub mod sed_fitter;
 pub mod selection;
 pub mod shocks;
 pub mod skirt_toolkit;
+pub mod smart_toolkit;
 pub(crate) mod subprocess_probe;
 pub use subprocess_probe::{
     run_bounded_command_timeout, run_bounded_command_until, BoundedProbeError, BoundedProbeOutput,

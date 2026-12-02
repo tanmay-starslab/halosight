@@ -111,6 +111,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "rebound",
     "rockstar",
     "skirt",
+    "smart",
     "swift",
     "thor",
     "trident-yt",

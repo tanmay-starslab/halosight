@@ -51,6 +51,7 @@ export type ToolkitGlassIconId =
   | 'pyigm'
   | 'pianistpy'
   | 'linetools'
+  | 'smart'
   | 'galapy'
   | 'thor'
   | 'dsps';
@@ -1071,6 +1072,39 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
     <line x1="29.6" y1="9.5" x2="29.6" y2="13.2" stroke="#c084fc" stroke-width="1.35" stroke-linecap="round"/>
     <path d="M9 39.2L14 38.4L19 40.1L24 38.7L29 39.8L34 38.5L39 39.4" stroke="#34d399" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/>`,
   ),
+  // 32. SMART — JWST Radiative-Transfer SED Decomposition & Bayesian MCMC Torus Prism
+  smart: buildGlassIcon(
+    'smart',
+    {
+      bg0: '#2e1038',
+      bg1: '#1a0b2e',
+      bg2: '#090717',
+      glow: '#f59e0b',
+      rim0: '#fcd34d',
+      rim1: '#e879f9',
+      bounce: '#38bdf8',
+    },
+    `<linearGradient id="hstk-smart-sed" x1="8" y1="30" x2="40" y2="16" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8"/>
+       <stop offset="50%" stop-color="#fbbf24"/>
+       <stop offset="100%" stop-color="#f97316"/>
+     </linearGradient>
+     <linearGradient id="hstk-smart-torus" x1="14" y1="22" x2="36" y2="34" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#e879f9" stop-opacity="0.88"/>
+       <stop offset="100%" stop-color="#f59e0b" stop-opacity="0.28"/>
+     </linearGradient>
+     <linearGradient id="hstk-smart-post" x1="24" y1="10" x2="24" y2="39" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.30"/>
+       <stop offset="100%" stop-color="#a855f7" stop-opacity="0.04"/>
+     </linearGradient>`,
+    `<ellipse cx="24" cy="24" rx="13.5" ry="6.2" transform="rotate(-14 24 24)" fill="url(#hstk-smart-torus)" stroke="#f5d0fe" stroke-opacity="0.55" stroke-width="0.9"/>
+     <path d="M8.5 34.5 C12.5 32 14.5 22 18.5 20.5 C22 19.2 23.5 25.5 26.8 17.5 C30 10.5 34 15.5 39.5 27.5 L39.5 37 L8.5 37 Z" fill="url(#hstk-smart-post)"/>
+     <path d="M8.5 34.5 C12.5 32 14.5 22 18.5 20.5 C22 19.2 23.5 25.5 26.8 17.5 C30 10.5 34 15.5 39.5 27.5" stroke="url(#hstk-smart-sed)" stroke-width="2.15" stroke-linecap="round" fill="none"/>
+     <path d="M10 35.5 C15 33 21 26 27 24.5 C32 23.5 35.5 28 39 33" stroke="#34d399" stroke-opacity="0.75" stroke-width="1.2" stroke-dasharray="2.2 1.8" fill="none"/>
+     <circle cx="15.2" cy="24.5" r="1.6" fill="#38bdf8" stroke="#ffffff" stroke-width="0.6"/>
+     <circle cx="24.2" cy="21.8" r="1.7" fill="#fbbf24" stroke="#ffffff" stroke-width="0.6"/>
+     <circle cx="31.5" cy="14.6" r="1.7" fill="#f97316" stroke="#ffffff" stroke-width="0.6"/>`,
+  ),
   // 37. GalaPy — Panchromatic UV-to-Radio SED & Two-Component Energy-Balanced Dust Re-Emission
   galapy: buildGlassIcon(
     'galapy',
@@ -1324,6 +1358,9 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'pianistpy-toolkit': 'pianistpy',
   'pianistpy-studio': 'pianistpy',
   'linetools-toolkit': 'linetools',
+  'smart-toolkit': 'smart',
+  'smart-sed': 'smart',
+  'ch-var-smart': 'smart',
   'galapy-toolkit': 'galapy',
   'galapy-sed': 'galapy',
   'thor-toolkit': 'thor',
