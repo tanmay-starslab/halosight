@@ -799,11 +799,15 @@ impl VoronoiHaloMesh {
 
         let range_start = self.shell_offsets[s_lo];
         let range_end = self.shell_offsets[s_hi + 1];
+        let s_start = self.shell_offsets[s];
+        let s_end = self.shell_offsets[s + 1];
 
         let mut best_idx = range_start;
         let mut best_d2 = f64::INFINITY;
 
-        // O(1) fast path: check previous cell first via triangle-inequality Voronoi containment
+        // O(1) fast path: check previous cell first via triangle-inequality Voronoi containment.
+        // Only short-circuit when `hint` lies in shell `s` so `half_min_nbr_dist_sq` covers the exact
+        // `s_lo..=s_hi` search range; adjacent-shell hints still seed a tight `best_d2` upper bound.
         if let Some(hint) = hint_cell {
             if hint >= range_start && hint < range_end {
                 let c = &self.cells[hint];
@@ -811,7 +815,7 @@ impl VoronoiHaloMesh {
                 let dy = pos[1] - c.pos[1];
                 let dz = pos[2] - c.pos[2];
                 let d2 = dx * dx + dy * dy + dz * dz;
-                if d2 < c.half_min_nbr_dist_sq {
+                if hint >= s_start && hint < s_end && d2 < c.half_min_nbr_dist_sq {
                     return hint;
                 }
                 best_idx = hint;
@@ -822,8 +826,7 @@ impl VoronoiHaloMesh {
         // Seed tight upper bound from the nearest z_u slot in shell `s`
         let inv_r = 1.0 / r_kpc.max(1.0e-9);
         let z_u_est = (pos[2] * inv_r).clamp(-1.0, 1.0);
-        let s_start = self.shell_offsets[s];
-        let s_count = self.shell_offsets[s + 1] - s_start;
+        let s_count = s_end - s_start;
         if s_count > 0 {
             let j_est = (((1.0 - z_u_est) * 0.5 * (s_count as f64) - 0.5).round() as isize)
                 .clamp(0, (s_count as isize) - 1) as usize;
