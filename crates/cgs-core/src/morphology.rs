@@ -327,40 +327,50 @@ pub fn analyze_image_morphology(
     }
 
     // 3. Petrosian radius R_P where eta(r) = I(0.8r..1.25r) / I(<r) == 0.2
+    // Single O(W * H) radial histogram + prefix sum at 0.025 px resolution so r = 0.5*s,
+    // 0.8*r = 0.4*s, and 1.25*r = 0.625*s all fall on exact integer bin boundaries.
     let mut r_petro = 0.28 * (width.min(height) as f64);
     let r_steps = (max_rad * 2.0).floor() as usize;
-    let mut prev_r = 2.0;
-    let mut prev_eta = 1.0;
-    for s in 4..=r_steps {
-        let r = 0.5 * (s as f64);
-        let r_in = 0.8 * r;
-        let r_out = 1.25 * r;
-        let mut sum_in = 0.0;
-        let mut cnt_in = 0usize;
-        let mut sum_ann = 0.0;
-        let mut cnt_ann = 0usize;
+    if r_steps >= 4 {
+        const SUB_PER_PX: f64 = 40.0; // 0.025 px bins
+        let max_bin = 25 * r_steps + 2;
+        let mut hist_sum = vec![0.0_f64; max_bin + 1];
+        let mut hist_cnt = vec![0usize; max_bin + 1];
         for idx in 0..(width * height) {
-            let rc = r_circ[idx];
-            if rc <= r {
-                sum_in += img[idx].max(0.0) as f64;
-                cnt_in += 1;
-            }
-            if rc >= r_in && rc <= r_out {
-                sum_ann += img[idx].max(0.0) as f64;
-                cnt_ann += 1;
+            let b = (r_circ[idx] * SUB_PER_PX).ceil() as usize;
+            if b <= max_bin {
+                hist_sum[b] += img[idx].max(0.0) as f64;
+                hist_cnt[b] += 1;
             }
         }
-        if cnt_in > 0 && cnt_ann > 0 && sum_in > 0.0 {
-            let mean_in = sum_in / (cnt_in as f64);
-            let mean_ann = sum_ann / (cnt_ann as f64);
-            let eta = mean_ann / mean_in;
-            if eta <= 0.2 && prev_eta > 0.2 {
-                let frac = (prev_eta - 0.2) / (prev_eta - eta).max(1e-9);
-                r_petro = prev_r + frac * (r - prev_r);
-                break;
+        // In-place inclusive prefix sums: hist_sum[k] = sum over pixels with rc <= k / 40.0
+        for b in 1..=max_bin {
+            hist_sum[b] += hist_sum[b - 1];
+            hist_cnt[b] += hist_cnt[b - 1];
+        }
+        let mut prev_r = 2.0;
+        let mut prev_eta = 1.0;
+        for s in 4..=r_steps {
+            let r = 0.5 * (s as f64);
+            let b_r = 20 * s;
+            let b_in = 16 * s;
+            let b_out = 25 * s;
+            let sum_in = hist_sum[b_r];
+            let cnt_in = hist_cnt[b_r];
+            let sum_ann = hist_sum[b_out] - hist_sum[b_in - 1];
+            let cnt_ann = hist_cnt[b_out] - hist_cnt[b_in - 1];
+            if cnt_in > 0 && cnt_ann > 0 && sum_in > 0.0 {
+                let mean_in = sum_in / (cnt_in as f64);
+                let mean_ann = sum_ann / (cnt_ann as f64);
+                let eta = mean_ann / mean_in;
+                if eta <= 0.2 && prev_eta > 0.2 {
+                    let frac = (prev_eta - 0.2) / (prev_eta - eta).max(1e-9);
+                    r_petro = prev_r + frac * (r - prev_r);
+                    break;
+                }
+                prev_r = r;
+                prev_eta = eta;
             }
-            prev_r = r;
-            prev_eta = eta;
         }
     }
     r_petro = r_petro.clamp(5.0, 0.42 * (width.min(height) as f64));
@@ -426,17 +436,27 @@ pub fn analyze_image_morphology(
     let concentration_c = (5.0 * (r80_px / r20_px.max(0.25)).log10()).clamp(0.5, 8.0);
 
     // 5. Conselice (2003) 180-degree Rotational Asymmetry A (minimized over small center shifts)
+    let ap_15_sq = ap_15 * ap_15;
     let eval_asym = |cx0: f64, cy0: f64| -> f64 {
+        let y_min = ((cy0 - ap_15).floor() as isize).max(0);
+        let y_max = ((cy0 + ap_15).ceil() as isize).min(height as isize - 1);
+        let x_min = ((cx0 - ap_15).floor() as isize).max(0);
+        let x_max = ((cx0 + ap_15).ceil() as isize).min(width as isize - 1);
+        if y_max < y_min || x_max < x_min {
+            return 0.0;
+        }
         let mut num = 0.0;
         let mut den = 0.0;
-        for y in 0..height {
+        for y in (y_min as usize)..=(y_max as usize) {
             let dy = y as f64 - cy0;
-            for x in 0..width {
+            let dy2 = dy * dy;
+            let row = y * width;
+            for x in (x_min as usize)..=(x_max as usize) {
                 let dx = x as f64 - cx0;
-                if dx * dx + dy * dy > ap_15 * ap_15 {
+                if dx * dx + dy2 > ap_15_sq {
                     continue;
                 }
-                let i_val = img[y * width + x].max(0.0) as f64;
+                let i_val = img[row + x].max(0.0) as f64;
                 let rx = 2.0 * cx0 - x as f64;
                 let ry = 2.0 * cy0 - y as f64;
                 let i_rot = sample_bilinear(img, width, height, rx, ry);
@@ -662,39 +682,56 @@ fn fit_1d_elliptical_sersic(
     r_max_px: f64,
     px_scale_kpc: f64,
 ) -> SersicProfileResult {
-    let n_bins = 22usize;
+    const N_BINS: usize = 22;
     let r_min = 0.85f64;
     let r_max = r_max_px.max(6.0);
     let log_min = r_min.ln();
     let log_max = r_max.ln();
 
-    let mut r_samples = Vec::with_capacity(n_bins);
-    let mut i_samples = Vec::with_capacity(n_bins);
-    let mut w_samples = Vec::with_capacity(n_bins);
+    let mut edges = [0.0f64; N_BINS + 1];
+    for (b, edge) in edges.iter_mut().enumerate() {
+        *edge = (log_min + (log_max - log_min) * (b as f64) / (N_BINS as f64)).exp();
+    }
+    let inv_dlog = (N_BINS as f64) / (log_max - log_min);
+    let mut sum_i = [0.0f64; N_BINS];
+    let mut sum_r = [0.0f64; N_BINS];
+    let mut cnt = [0usize; N_BINS];
+    let e_first = edges[0];
+    let e_last = edges[N_BINS];
 
-    for b in 0..n_bins {
-        let e0 = (log_min + (log_max - log_min) * (b as f64) / (n_bins as f64)).exp();
-        let e1 = (log_min + (log_max - log_min) * ((b + 1) as f64) / (n_bins as f64)).exp();
-        let mut sum_i = 0.0;
-        let mut sum_r = 0.0;
-        let mut cnt = 0usize;
-        for idx in 0..(width * height) {
-            let re = r_ellip[idx];
-            if re >= e0 && re < e1 {
-                let v = img[idx].max(0.0) as f64;
-                if v > 0.0 {
-                    sum_i += v;
-                    sum_r += re;
-                    cnt += 1;
-                }
-            }
+    for idx in 0..(width * height) {
+        let re = r_ellip[idx];
+        if re < e_first || re >= e_last {
+            continue;
         }
-        if cnt >= 2 && sum_i > 0.0 {
-            let mean_i = sum_i / (cnt as f64);
-            let mean_r = sum_r / (cnt as f64);
+        let v = img[idx].max(0.0) as f64;
+        if v <= 0.0 {
+            continue;
+        }
+        let b = ((re.ln() - log_min) * inv_dlog).floor() as isize;
+        let mut bi = b.clamp(0, (N_BINS - 1) as isize) as usize;
+        while bi > 0 && re < edges[bi] {
+            bi -= 1;
+        }
+        while bi + 1 < N_BINS && re >= edges[bi + 1] {
+            bi += 1;
+        }
+        sum_i[bi] += v;
+        sum_r[bi] += re;
+        cnt[bi] += 1;
+    }
+
+    let mut r_samples = Vec::with_capacity(N_BINS);
+    let mut i_samples = Vec::with_capacity(N_BINS);
+    let mut w_samples = Vec::with_capacity(N_BINS);
+
+    for b in 0..N_BINS {
+        if cnt[b] >= 2 && sum_i[b] > 0.0 {
+            let mean_i = sum_i[b] / (cnt[b] as f64);
+            let mean_r = sum_r[b] / (cnt[b] as f64);
             r_samples.push(mean_r);
             i_samples.push(mean_i);
-            w_samples.push((cnt as f64).sqrt().min(8.0));
+            w_samples.push((cnt[b] as f64).sqrt().min(8.0));
         }
     }
 
@@ -730,16 +767,14 @@ fn fit_1d_elliptical_sersic(
     }
 
     let w_total: f64 = w_fit.iter().sum();
+    let m = r_fit.len().min(32);
 
-    // Evaluate weighted SSE in ln(I) space with analytic optimal ln(I_e)
-    let eval_cost = |n: f64, re: f64| -> (f64, f64) {
-        let bn = sersic_bn(n);
-        let inv_n = 1.0 / n;
+    // Evaluate weighted SSE in ln(I) space with analytic optimal ln(I_e) given precomputed r_fit[k]^(1/n)
+    let eval_cost_precomp = |bn: f64, r_pow: &[f64; 32], inv_re_pow: f64| -> (f64, f64) {
         let mut num_ln_ie = 0.0;
         let mut g_vals = [0.0f64; 32];
-        let m = r_fit.len().min(32);
         for k in 0..m {
-            let g = -bn * ((r_fit[k] / re).powf(inv_n) - 1.0);
+            let g = -bn * (r_pow[k] * inv_re_pow - 1.0);
             g_vals[k] = g;
             num_ln_ie += w_fit[k] * (ln_i_fit[k] - g);
         }
@@ -752,9 +787,26 @@ fn fit_1d_elliptical_sersic(
         (sse, ln_ie)
     };
 
+    let eval_cost = |n: f64, re: f64| -> (f64, f64) {
+        let bn = sersic_bn(n);
+        let inv_n = 1.0 / n;
+        let mut r_pow = [0.0f64; 32];
+        for k in 0..m {
+            r_pow[k] = r_fit[k].powf(inv_n);
+        }
+        eval_cost_precomp(bn, &r_pow, re.powf(-inv_n))
+    };
+
     // Coarse 2D grid search over n in [0.4, 6.5] and Re around r50_init_px
     let re_min = (r50_init_px * 0.25).max(1.2);
     let re_max = (r50_init_px * 3.2).min(r_max * 1.4).max(re_min + 2.0);
+    let re_ratio = re_max / re_min;
+    let mut cand_res = [0.0f64; 29];
+    for (ri, slot) in cand_res.iter_mut().enumerate() {
+        let t = (ri as f64) / 28.0;
+        *slot = re_min * re_ratio.powf(t);
+    }
+
     let mut best_n = 1.0;
     let mut best_re = r50_init_px.clamp(re_min, re_max);
     let mut best_ln_ie = 0.0;
@@ -762,10 +814,14 @@ fn fit_1d_elliptical_sersic(
 
     for ni in 0..=61 {
         let cand_n = 0.4 + 0.1 * (ni as f64);
-        for ri in 0..=28 {
-            let t = (ri as f64) / 28.0;
-            let cand_re = re_min * (re_max / re_min).powf(t);
-            let (sse, ln_ie) = eval_cost(cand_n, cand_re);
+        let bn = sersic_bn(cand_n);
+        let inv_n = 1.0 / cand_n;
+        let mut r_pow = [0.0f64; 32];
+        for k in 0..m {
+            r_pow[k] = r_fit[k].powf(inv_n);
+        }
+        for &cand_re in &cand_res {
+            let (sse, ln_ie) = eval_cost_precomp(bn, &r_pow, cand_re.powf(-inv_n));
             if sse < best_sse {
                 best_sse = sse;
                 best_n = cand_n;

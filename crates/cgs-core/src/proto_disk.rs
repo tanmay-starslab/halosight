@@ -1088,10 +1088,10 @@ pub fn get_proto_disk_benchmarks() -> ProtoDiskBenchmarksBundle {
 // Separable 2D Gaussian ALMA Synthesized Beam Convolution
 // ============================================================================
 
-/// Flux-conserving separable 2D Gaussian convolution (`sigma_px` in pixels).
-pub fn convolve_gaussian_2d(grid: &[f64], n: usize, sigma_px: f64) -> Vec<f64> {
-    if n == 0 || grid.len() != n * n || !sigma_px.is_finite() || sigma_px <= 0.15 {
-        return grid.to_vec();
+/// Build a normalized 1D Gaussian convolution kernel for a square `n x n` grid.
+fn build_gaussian_kernel_1d(n: usize, sigma_px: f64) -> Option<(usize, Vec<f64>)> {
+    if n == 0 || !sigma_px.is_finite() || sigma_px <= 0.15 {
+        return None;
     }
     let radius = ((3.0 * sigma_px).ceil() as usize).clamp(1, n.saturating_sub(1).max(1));
     let mut kernel = Vec::with_capacity(2 * radius + 1);
@@ -1102,19 +1102,32 @@ pub fn convolve_gaussian_2d(grid: &[f64], n: usize, sigma_px: f64) -> Vec<f64> {
         kernel.push(w);
         ksum += w;
     }
+    let inv_ksum = 1.0 / ksum;
     for w in &mut kernel {
-        *w /= ksum;
+        *w *= inv_ksum;
     }
+    Some((radius, kernel))
+}
+
+/// Apply a prebuilt 1D separable Gaussian kernel using a caller-owned `tmp` scratch buffer.
+fn convolve_gaussian_2d_with_kernel(
+    grid: &[f64],
+    n: usize,
+    radius: usize,
+    kernel: &[f64],
+    tmp: &mut [f64],
+) -> Vec<f64> {
+    let max_idx = (n - 1) as isize;
+    let rad_i = radius as isize;
 
     // Horizontal pass
-    let mut tmp = vec![0.0; n * n];
     for y in 0..n {
         let row = y * n;
         for x in 0..n {
             let mut acc = 0.0;
+            let base = x as isize - rad_i;
             for (ki, &w) in kernel.iter().enumerate() {
-                let dx = ki as isize - radius as isize;
-                let sx = (x as isize + dx).clamp(0, (n - 1) as isize) as usize;
+                let sx = (base + ki as isize).clamp(0, max_idx) as usize;
                 acc += grid[row + sx] * w;
             }
             tmp[row + x] = acc;
@@ -1124,17 +1137,30 @@ pub fn convolve_gaussian_2d(grid: &[f64], n: usize, sigma_px: f64) -> Vec<f64> {
     // Vertical pass
     let mut out = vec![0.0; n * n];
     for y in 0..n {
+        let row = y * n;
         for x in 0..n {
             let mut acc = 0.0;
+            let base = y as isize - rad_i;
             for (ki, &w) in kernel.iter().enumerate() {
-                let dy = ki as isize - radius as isize;
-                let sy = (y as isize + dy).clamp(0, (n - 1) as isize) as usize;
+                let sy = (base + ki as isize).clamp(0, max_idx) as usize;
                 acc += tmp[sy * n + x] * w;
             }
-            out[y * n + x] = acc;
+            out[row + x] = acc;
         }
     }
     out
+}
+
+/// Flux-conserving separable 2D Gaussian convolution (`sigma_px` in pixels).
+pub fn convolve_gaussian_2d(grid: &[f64], n: usize, sigma_px: f64) -> Vec<f64> {
+    if n == 0 || grid.len() != n * n {
+        return grid.to_vec();
+    }
+    let Some((radius, kernel)) = build_gaussian_kernel_1d(n, sigma_px) else {
+        return grid.to_vec();
+    };
+    let mut tmp = vec![0.0; n * n];
+    convolve_gaussian_2d_with_kernel(grid, n, radius, &kernel, &mut tmp)
 }
 
 /// Linear interpolation on a log-spaced radial profile.
@@ -1562,97 +1588,185 @@ pub fn synthesize_proto_disk(req: &ProtoDiskRequest) -> ProtoDiskResult {
     let mut co_mask = vec![0.0; n * n];
 
     let r_co_outer = (r_c * 2.35).min(295.0);
+    let inv_r_co_outer = 1.0 / r_co_outer;
     let dv_chan_width = 0.22_f64; // ALMA spectral channel width ~0.22 km/s
+    let line_width = (dv_chan_width * dv_chan_width + 0.08 * 0.08).sqrt();
+    let inv_line_width = 1.0 / line_width;
+
+    // O(1) log-spaced radial grid bracket lookup (reused across sigma_dust, t_mid, h_au)
+    let r_grid_last = r_grid.len() - 1;
+    let inv_dln_r = (r_grid_last as f64) / (ln_r_max - ln_r_min);
+    let bracket_radial = |r_val: f64| -> (usize, usize, f64) {
+        if r_val <= r_grid[0] {
+            return (0, 0, 0.0);
+        }
+        if r_val >= r_grid[r_grid_last] {
+            return (r_grid_last, r_grid_last, 0.0);
+        }
+        let mut lo = (((r_val.ln() - ln_r_min) * inv_dln_r).floor() as isize)
+            .clamp(0, (r_grid_last - 1) as isize) as usize;
+        while lo > 0 && r_grid[lo] > r_val {
+            lo -= 1;
+        }
+        while lo + 1 < r_grid_last && r_grid[lo + 1] <= r_val {
+            lo += 1;
+        }
+        let hi = lo + 1;
+        let span = (r_grid[hi] - r_grid[lo]).max(1e-12);
+        let t = ((r_val - r_grid[lo]) / span).clamp(0.0, 1.0);
+        (lo, hi, t)
+    };
+
+    // Precompute pixel-invariant planet kink constants
+    struct PreparedKink {
+        r_p: f64,
+        az_rad: f64,
+        pinte_dv: f64,
+        spiral_coeff: f64,
+        inv_radial_scale: f64,
+        inv_dipole_scale: f64,
+    }
+    const INV_AZ_SCALE: f64 = 1.0 / 0.42;
+    let prepared_kinks: Vec<PreparedKink> = gap_kernels
+        .iter()
+        .map(|gk| {
+            let radial_scale = (1.8 * gk.h_over_r * gk.r_p).max(0.08 * fov_radius_au);
+            PreparedKink {
+                r_p: gk.r_p,
+                az_rad: gk.az_rad,
+                pinte_dv: gk.pinte_dv,
+                spiral_coeff: 0.35 * gk.r_p * gk.h_over_r,
+                inv_radial_scale: 1.0 / radial_scale,
+                inv_dipole_scale: 1.0 / (0.65 * radial_scale),
+            }
+        })
+        .collect();
+    let has_kinks = !prepared_kinks.is_empty();
+    let inv_cos_i = 1.0 / cos_i;
+    let mjy_scale = (omega_beam_sr / JY_CGS) * 1.0e3;
 
     for iy in 0..n {
         let y_sky = ((iy as f64 + 0.5) / n as f64 - 0.5) * 2.0 * fov_radius_au;
         // Invert Y so +North is up (row 0 = top)
         let y_north = -y_sky;
+        let row = iy * n;
         for ix in 0..n {
             let x_east = ((ix as f64 + 0.5) / n as f64 - 0.5) * 2.0 * fov_radius_au;
 
             // Rotate into disk major (u) & minor (v) axes (astronomical PA: East of North)
             let u_disk = x_east * sin_pa + y_north * cos_pa;
             let v_sky = -x_east * cos_pa + y_north * sin_pa;
-            let v_disk = v_sky / cos_i;
+            let v_disk = v_sky * inv_cos_i;
             let r_au = (u_disk * u_disk + v_disk * v_disk).sqrt();
-            let idx = iy * n + ix;
+            let idx = row + ix;
 
             if r_au < 0.25 || r_au > r_max_au {
                 continue;
             }
 
-            // 1. Millimeter Continuum Emission
-            let sd = interp_radial(&r_grid, &sigma_dust_arr, r_au);
-            let t_k = interp_radial(&r_grid, &t_mid_arr, r_au);
-            let tau_nu = (kappa_nu * sd / cos_i).min(50.0);
+            // 1. Millimeter Continuum Emission (single O(1) radial bracket lookup)
+            let (lo, hi, t_rad) = bracket_radial(r_au);
+            let one_m_t = 1.0 - t_rad;
+            let sd = sigma_dust_arr[lo] * one_m_t + sigma_dust_arr[hi] * t_rad;
+            let t_k = t_mid_arr[lo] * one_m_t + t_mid_arr[hi] * t_rad;
+            let tau_nu = (kappa_nu * sd * inv_cos_i).min(50.0);
             let b_nu = planck_b_nu_cgs(freq_ghz, t_k);
             let i_nu_cgs = b_nu * (1.0 - (-tau_nu).exp());
-            let i_mjy_beam = (i_nu_cgs * omega_beam_sr / JY_CGS) * 1.0e3;
-            raw_cont[idx] = i_mjy_beam;
+            raw_cont[idx] = i_nu_cgs * mjy_scale;
 
             // 2. 12CO Flared Keplerian Kinematics + Pinte+18 Velocity Kink
             if r_au <= r_co_outer {
                 // Flared CO emitting surface height z_CO(r) ~ 2.2 H(r) shifts apparent minor axis
-                let h_au = interp_radial(&r_grid, &h_au_arr, r_au);
+                let h_au = h_au_arr[lo] * one_m_t + h_au_arr[hi] * t_rad;
                 let z_co = 2.2 * h_au;
-                let v_disk_flared = (v_sky - z_co * sin_i) / cos_i;
-                let r_co = (u_disk * u_disk + v_disk_flared * v_disk_flared).sqrt().max(0.5);
-                let phi_co = v_disk_flared.atan2(u_disk);
+                let v_disk_flared = (v_sky - z_co * sin_i) * inv_cos_i;
+                let r_co_raw = (u_disk * u_disk + v_disk_flared * v_disk_flared).sqrt();
+                let r_co = r_co_raw.max(0.5);
+                let cos_phi_co = if r_co_raw > 0.0 {
+                    u_disk / r_co_raw
+                } else {
+                    1.0
+                };
 
                 let v_k = keplerian_velocity_kms(r_co, m_star);
-                let eta = interp_radial(&r_grid, &eta_press_arr, r_co).clamp(-0.15, 0.25);
+                let (lo_co, hi_co, t_co) = bracket_radial(r_co);
+                let eta = (eta_press_arr[lo_co] * (1.0 - t_co) + eta_press_arr[hi_co] * t_co)
+                    .clamp(-0.15, 0.25);
                 let v_sub = v_k * (1.0 - 2.0 * eta).max(0.25).sqrt();
-                let v_kep_los = v_sub * phi_co.cos() * sin_i;
+                let v_kep_los = v_sub * cos_phi_co * sin_i;
 
                 // Pinte+18 spiral wake + localized dipolar kink around each planet
                 let mut dv_kink = 0.0;
-                for gk in &gap_kernels {
-                    let dr = r_co - gk.r_p;
-                    // Trailing Keplerian spiral phase shift: dphi_spiral
-                    let mut dphi = phi_co - gk.az_rad;
-                    while dphi > PI {
-                        dphi -= 2.0 * PI;
+                if has_kinks {
+                    let phi_co = v_disk_flared.atan2(u_disk);
+                    for pk in &prepared_kinks {
+                        let mut dphi = phi_co - pk.az_rad;
+                        while dphi > PI {
+                            dphi -= 2.0 * PI;
+                        }
+                        while dphi < -PI {
+                            dphi += 2.0 * PI;
+                        }
+                        let az_scaled = dphi * INV_AZ_SCALE;
+                        let az_arg = -0.5 * az_scaled * az_scaled;
+                        if az_arg < -25.0 {
+                            continue;
+                        }
+                        let dr = r_co - pk.r_p;
+                        let spiral_dr =
+                            dr + pk.spiral_coeff * dphi.signum() * dphi.abs().powf(0.8);
+                        let sr = spiral_dr * pk.inv_radial_scale;
+                        let env_arg = -0.5 * sr * sr + az_arg;
+                        if env_arg < -25.0 {
+                            continue;
+                        }
+                        let env = env_arg.exp();
+                        let dr_scaled = dr * pk.inv_radial_scale;
+                        let dipole = (dr * pk.inv_dipole_scale).tanh()
+                            * (0.75 + 0.25 * (-dphi * dphi).exp())
+                            + 0.45 * (-0.5 * dr_scaled * dr_scaled).exp();
+                        dv_kink += pk.pinte_dv * env * dipole;
                     }
-                    while dphi < -PI {
-                        dphi += 2.0 * PI;
-                    }
-                    let radial_scale = (1.8 * gk.h_over_r * gk.r_p).max(0.08 * fov_radius_au);
-                    let az_scale = 0.42_f64;
-                    // Localized kink core + weak trailing wake
-                    let spiral_dr = dr + 0.35 * gk.r_p * gk.h_over_r * dphi.signum() * dphi.abs().powf(0.8);
-                    let env = (-0.5 * (spiral_dr / radial_scale).powi(2)
-                        - 0.5 * (dphi / az_scale).powi(2))
-                    .exp();
-                    // Dipolar azimuthal/radial jump matching Pinte+18 channel wiggle
-                    let dipole = (dr / (0.65 * radial_scale)).tanh() * (0.75 + 0.25 * (-dphi * dphi).exp())
-                        + 0.45 * (-0.5 * (dr / radial_scale).powi(2)).exp();
-                    dv_kink += gk.pinte_dv * env * dipole;
                 }
 
                 let v_tot = v_kep_los + dv_kink;
-                // Smooth outer CO emission taper
-                let co_taper = (1.0 - ((r_co / r_co_outer).powf(6.0))).clamp(0.0, 1.0);
+                // Smooth outer CO emission taper (x^6 via squaring+cubing)
+                let x_co = r_co * inv_r_co_outer;
+                let x2 = x_co * x_co;
+                let co_taper = (1.0 - x2 * x2 * x2).clamp(0.0, 1.0);
                 let t_co_weight = (t_k / 40.0).clamp(0.15, 3.0) * co_taper;
                 co_mask[idx] = t_co_weight;
                 raw_mom1[idx] = v_tot * t_co_weight;
                 raw_kink[idx] = dv_kink * t_co_weight;
 
                 // Iso-velocity channel emission at `channel_vel_kms`
-                let line_width = (dv_chan_width * dv_chan_width + 0.08 * 0.08).sqrt();
-                let dv_ch = v_tot - channel_vel_kms;
-                let chan_i = t_co_weight * (-0.5 * (dv_ch / line_width).powi(2)).exp();
+                let dv_ch = (v_tot - channel_vel_kms) * inv_line_width;
+                let chan_i = t_co_weight * (-0.5 * dv_ch * dv_ch).exp();
                 raw_chan[idx] = chan_i;
             }
         }
     }
 
-    // Beam-convolve continuum, weighted CO Moment-1, kink residual, and channel map
-    let continuum_map_mjy_beam = convolve_gaussian_2d(&raw_cont, n, sigma_beam_px);
-    let conv_mask = convolve_gaussian_2d(&co_mask, n, sigma_beam_px * 1.15);
-    let conv_mom1_num = convolve_gaussian_2d(&raw_mom1, n, sigma_beam_px * 1.15);
-    let conv_kink_num = convolve_gaussian_2d(&raw_kink, n, sigma_beam_px * 1.15);
-    let mut co_channel_map = convolve_gaussian_2d(&raw_chan, n, sigma_beam_px * 1.10);
+    // Beam-convolve continuum, weighted CO Moment-1, kink residual, and channel map,
+    // reusing a single scratch buffer and sharing the 1.15*sigma_beam kernel across 3 maps.
+    let mut blur_tmp = vec![0.0_f64; n * n];
+    let continuum_map_mjy_beam = match build_gaussian_kernel_1d(n, sigma_beam_px) {
+        Some((rad, k)) => convolve_gaussian_2d_with_kernel(&raw_cont, n, rad, &k, &mut blur_tmp),
+        None => raw_cont.clone(),
+    };
+    let (conv_mask, conv_mom1_num, conv_kink_num) =
+        match build_gaussian_kernel_1d(n, sigma_beam_px * 1.15) {
+            Some((rad, k)) => (
+                convolve_gaussian_2d_with_kernel(&co_mask, n, rad, &k, &mut blur_tmp),
+                convolve_gaussian_2d_with_kernel(&raw_mom1, n, rad, &k, &mut blur_tmp),
+                convolve_gaussian_2d_with_kernel(&raw_kink, n, rad, &k, &mut blur_tmp),
+            ),
+            None => (co_mask.clone(), raw_mom1.clone(), raw_kink.clone()),
+        };
+    let mut co_channel_map = match build_gaussian_kernel_1d(n, sigma_beam_px * 1.10) {
+        Some((rad, k)) => convolve_gaussian_2d_with_kernel(&raw_chan, n, rad, &k, &mut blur_tmp),
+        None => raw_chan.clone(),
+    };
 
     let mut co_moment1_kms = vec![0.0; n * n];
     let mut co_kink_residual_kms = vec![0.0; n * n];
@@ -2151,5 +2265,24 @@ mod tests {
         };
         let res = synthesize_proto_disk(&req);
         assert!(res.radial_profile.iter().all(|p| p.t_mid_k.is_finite()));
+    }
+
+    #[test]
+    fn test_convolve_gaussian_shared_kernel_and_scratch_parity() {
+        let n = 24usize;
+        let mut grid = vec![0.0_f64; n * n];
+        for y in 0..n {
+            for x in 0..n {
+                grid[y * n + x] = ((x as f64) * 0.3).sin() + ((y as f64) * 0.2).cos();
+            }
+        }
+        let sigma = 1.75;
+        let direct = convolve_gaussian_2d(&grid, n, sigma);
+        let (rad, kernel) = build_gaussian_kernel_1d(n, sigma).expect("valid kernel");
+        let mut tmp = vec![0.0_f64; n * n];
+        let shared = convolve_gaussian_2d_with_kernel(&grid, n, rad, &kernel, &mut tmp);
+        for (a, b) in direct.iter().zip(shared.iter()) {
+            assert!((a - b).abs() < 1e-15);
+        }
     }
 }

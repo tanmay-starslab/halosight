@@ -17,6 +17,7 @@ use crate::raycast::SpatialIndex;
 use crate::snapshot::{GasSnapshot, SimFormat, SnapshotMeta};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 // ---------------------------------------------------------------------------
@@ -243,23 +244,38 @@ pub fn solve_macquart_pdf(sigma_dm: f64) -> MacquartPdfParams {
     }
 }
 
-/// Evaluate $P(\Delta_{\rm DM})$ at a given $\Delta > 0$.
+/// Fast inner evaluator for $P(\Delta_{\rm DM})$ given precomputed `inv_2as2 = 0.5 / (alpha * sigma_dm)^2`.
 #[inline]
-pub fn macquart_pdf_eval(delta: f64, params: &MacquartPdfParams) -> f64 {
+fn macquart_pdf_eval_fast(delta: f64, c0: f64, norm_a: f64, inv_2as2: f64) -> f64 {
     if delta <= 1.0e-6 || !delta.is_finite() {
         return 0.0;
     }
-    let a_sig = MACQUART_ALPHA * params.sigma_dm;
     let inv_d = 1.0 / delta;
     let d_neg3 = inv_d * inv_d * inv_d;
-    let diff = d_neg3 - params.c0;
-    let log_val =
-        params.norm_a.ln() + 3.0 * inv_d.ln() - 0.5 * (diff * diff) / (a_sig * a_sig);
-    if log_val < -700.0 || !log_val.is_finite() {
-        0.0
-    } else {
-        log_val.exp()
+    let diff = d_neg3 - c0;
+    let expo = -(diff * diff) * inv_2as2;
+    if !expo.is_finite() {
+        return 0.0;
     }
+    if expo < -700.0 {
+        if norm_a > 1.0e100 {
+            let log_val = norm_a.ln() + 3.0 * inv_d.ln() + expo;
+            if log_val < -700.0 || !log_val.is_finite() {
+                return 0.0;
+            }
+            return log_val.exp();
+        }
+        return 0.0;
+    }
+    let val = norm_a * d_neg3 * expo.exp();
+    if val.is_finite() { val } else { 0.0 }
+}
+
+/// Evaluate $P(\Delta_{\rm DM})$ at a given $\Delta > 0$.
+#[inline]
+pub fn macquart_pdf_eval(delta: f64, params: &MacquartPdfParams) -> f64 {
+    let a_sig = MACQUART_ALPHA * params.sigma_dm;
+    macquart_pdf_eval_fast(delta, params.c0, params.norm_a, 0.5 / (a_sig * a_sig))
 }
 
 /// Compute exact quantiles (`2.5%, 16%, 50%, 84%, 97.5%`) of the Macquart distribution
@@ -1210,13 +1226,14 @@ pub fn raytrace_single_chord(
     let mut dm_sum = 0.0_f64;
     let mut rm_sum = 0.0_f64;
     let mut em_sum = 0.0_f64;
+    let mut neighbors: Vec<(usize, f32)> = Vec::with_capacity(8);
 
     for step in 0..n_steps {
         let s = (step as f64 + 0.5) * ds_kpc;
         let px = (origin_kpc[0] + s * dir_unit[0]) as f32;
         let py = (origin_kpc[1] + s * dir_unit[1]) as f32;
         let pz = (origin_kpc[2] + s * dir_unit[2]) as f32;
-        let neighbors = index.nearest_k([px, py, pz], 8);
+        index.nearest_k_into([px, py, pz], 8, &mut neighbors);
         if neighbors.is_empty() {
             continue;
         }
@@ -1749,90 +1766,150 @@ fn compute_baryon_posterior(
         })
         .collect();
 
-    // Precompute Macquart PDF parameter table across sigma_dm for fast O(1) lookup in grid
-    let sig_grid_n = 80usize;
-    let sig_min = 0.08_f64;
-    let sig_max = 3.20_f64;
-    let pdf_table: Vec<MacquartPdfParams> = (0..sig_grid_n)
-        .into_par_iter()
-        .map(|k| {
-            let t = (k as f64) / ((sig_grid_n - 1) as f64);
-            let sig = sig_min * (sig_max / sig_min).powf(t);
-            solve_macquart_pdf(sig)
-        })
-        .collect();
+    // Cached 80-point Macquart PDF parameter table across sigma_dm in [0.08, 3.20]
+    const SIG_GRID_N: usize = 80;
+    const SIG_MIN: f64 = 0.08;
+    const SIG_MAX: f64 = 3.20;
+    static PDF_TABLE: OnceLock<[(MacquartPdfParams, f64); SIG_GRID_N]> = OnceLock::new();
+    let pdf_table = PDF_TABLE.get_or_init(|| {
+        let vec: Vec<(MacquartPdfParams, f64)> = (0..SIG_GRID_N)
+            .into_par_iter()
+            .map(|k| {
+                let t = (k as f64) / ((SIG_GRID_N - 1) as f64);
+                let sig = SIG_MIN * (SIG_MAX / SIG_MIN).powf(t);
+                let p = solve_macquart_pdf(sig);
+                let a_sig = MACQUART_ALPHA * p.sigma_dm;
+                (p, 0.5 / (a_sig * a_sig))
+            })
+            .collect();
+        vec.try_into().expect("PDF_TABLE length matches SIG_GRID_N")
+    });
 
-    let lookup_pdf = |sig: f64| -> MacquartPdfParams {
-        let s_clamped = sig.clamp(sig_min, sig_max);
-        let t = (s_clamped / sig_min).ln() / (sig_max / sig_min).ln();
-        let idx = ((t * ((sig_grid_n - 1) as f64)).round() as usize).min(sig_grid_n - 1);
+    let inv_ln_sig_ratio = 1.0 / (SIG_MAX / SIG_MIN).ln();
+    let lookup_pdf = |sig: f64| -> (MacquartPdfParams, f64) {
+        let s_clamped = sig.clamp(SIG_MIN, SIG_MAX);
+        let t = (s_clamped / SIG_MIN).ln() * inv_ln_sig_ratio;
+        let idx = ((t * ((SIG_GRID_N - 1) as f64)).round() as usize).min(SIG_GRID_N - 1);
         pdf_table[idx]
     };
 
-    // Evaluate log-posterior on (f_IGM, f_CGM) grid in parallel
-    let log_post: Vec<f64> = (0..(n_cgm * n_igm))
+    const N_Q: usize = 14;
+    struct FrbRowPrecomp {
+        has_fg: bool,
+        dm_cosmic_unit: f64,
+        c0: f64,
+        norm_a: f64,
+        inv_2as2: f64,
+        valid: bool,
+        n_nodes: usize,
+        dm_c: [f64; N_Q],
+        w_host_dh: [f64; N_Q],
+    }
+
+    // Evaluate log-posterior row-by-row over f_CGM in parallel so f_CGM-only PDF lookups and
+    // 14-point host DM quadrature weights are hoisted out of the 36-element f_IGM loop.
+    let log_post: Vec<f64> = (0..n_cgm)
         .into_par_iter()
-        .map(|cell| {
-            let j = cell / n_igm;
-            let i = cell % n_igm;
-            let f_igm = f_igm_axis[i];
+        .flat_map_iter(|j| {
             let f_cgm = f_cgm_axis[j];
-            let f_d = f_igm + f_cgm;
-
-            // Physical cosmic baryon budget prior: f_stars + f_ISM ~ 0.095 +/- 0.035, and f_d <= 0.96
-            if f_d > 0.985 {
-                return -1.0e9;
-            }
-            let mut lp = -0.5 * ((f_d - 0.86) / 0.14).powi(2);
-            if f_d > 0.92 {
-                lp -= 0.5 * ((f_d - 0.92) / 0.025).powi(2);
-            }
-
             // Effective cosmic variance increases with CGM retention fraction (more gas bound in halos)
             let f_eff = (f_feedback * (0.55 + 1.85 * f_cgm)).clamp(0.08, 0.62);
 
-            for frb in &precomp {
-                let sig = f_eff / frb.z.sqrt();
-                let pdf_p = lookup_pdf(sig);
+            let frb_rows: Vec<FrbRowPrecomp> = precomp
+                .iter()
+                .map(|frb| {
+                    let sig = f_eff / frb.z.sqrt();
+                    let (pdf_p, inv_2as2) = lookup_pdf(sig);
+                    let dm_fg = if frb.has_fg {
+                        frb.dm_fg_ref * (f_cgm / 0.25)
+                    } else {
+                        0.0
+                    };
+                    let dm_avail = frb.dm_ext - dm_fg;
+                    if dm_avail <= 5.0 {
+                        return FrbRowPrecomp {
+                            has_fg: frb.has_fg,
+                            dm_cosmic_unit: frb.dm_cosmic_unit,
+                            c0: pdf_p.c0,
+                            norm_a: pdf_p.norm_a,
+                            inv_2as2,
+                            valid: false,
+                            n_nodes: 0,
+                            dm_c: [0.0; N_Q],
+                            w_host_dh: [0.0; N_Q],
+                        };
+                    }
+                    let h_max = (dm_avail - 2.0).min(450.0 / (1.0 + frb.z) + 120.0);
+                    let dh = h_max / (N_Q as f64);
+                    let mut dm_c_arr = [0.0_f64; N_Q];
+                    let mut w_arr = [0.0_f64; N_Q];
+                    let mut n_nodes = 0usize;
+                    for q in 0..N_Q {
+                        let dm_h = (q as f64 + 0.5) * dh;
+                        let dm_c = dm_avail - dm_h;
+                        if dm_c <= 1.0 {
+                            continue;
+                        }
+                        dm_c_arr[n_nodes] = dm_c;
+                        w_arr[n_nodes] = host_dm_pdf(dm_h, dm_host_rest, frb.z) * dh;
+                        n_nodes += 1;
+                    }
+                    FrbRowPrecomp {
+                        has_fg: frb.has_fg,
+                        dm_cosmic_unit: frb.dm_cosmic_unit,
+                        c0: pdf_p.c0,
+                        norm_a: pdf_p.norm_a,
+                        inv_2as2,
+                        valid: true,
+                        n_nodes,
+                        dm_c: dm_c_arr,
+                        w_host_dh: w_arr,
+                    }
+                })
+                .collect();
 
-                // Foreground halo excess (for FLIMFLAM/mapped sightlines) scales linearly with f_CGM
-                let dm_fg = if frb.has_fg {
-                    frb.dm_fg_ref * (f_cgm / 0.25)
-                } else {
-                    0.0
-                };
-                // Mean diffuse cosmic DM (subtract double-counted foreground halo portion slightly)
-                let f_cosmic_bg = if frb.has_fg {
-                    (f_igm + 0.65 * f_cgm).max(0.15)
-                } else {
-                    f_d.max(0.15)
-                };
-                let dm_cosmic_mean = (frb.dm_cosmic_unit * f_cosmic_bg).max(5.0);
-
-                // Convolve P_Macquart(DM_ext - DM_fg - DM_h) * P_host(DM_h) over 14 quadrature nodes
-                let dm_avail = frb.dm_ext - dm_fg;
-                if dm_avail <= 5.0 {
-                    lp += -18.0;
+            let mut row = Vec::with_capacity(n_igm);
+            for &f_igm in &f_igm_axis {
+                let f_d = f_igm + f_cgm;
+                // Physical cosmic baryon budget prior: f_stars + f_ISM ~ 0.095 +/- 0.035, and f_d <= 0.96
+                if f_d > 0.985 {
+                    row.push(-1.0e9);
                     continue;
                 }
-                let h_max = (dm_avail - 2.0).min(450.0 / (1.0 + frb.z) + 120.0);
-                let n_q = 14usize;
-                let dh = h_max / (n_q as f64);
-                let mut like = 0.0_f64;
-                for q in 0..n_q {
-                    let dm_h = (q as f64 + 0.5) * dh;
-                    let dm_c = dm_avail - dm_h;
-                    if dm_c <= 1.0 {
+                let mut lp = -0.5 * ((f_d - 0.86) / 0.14).powi(2);
+                if f_d > 0.92 {
+                    lp -= 0.5 * ((f_d - 0.92) / 0.025).powi(2);
+                }
+
+                let f_cosmic_fg = (f_igm + 0.65 * f_cgm).max(0.15);
+                let f_cosmic_plain = f_d.max(0.15);
+
+                for frb in &frb_rows {
+                    if !frb.valid {
+                        lp += -18.0;
                         continue;
                     }
-                    let delta = dm_c / dm_cosmic_mean;
-                    let p_c = macquart_pdf_eval(delta, &pdf_p) / dm_cosmic_mean;
-                    let p_h = host_dm_pdf(dm_h, dm_host_rest, frb.z);
-                    like += p_c * p_h * dh;
+                    let f_cosmic_bg = if frb.has_fg {
+                        f_cosmic_fg
+                    } else {
+                        f_cosmic_plain
+                    };
+                    let dm_cosmic_mean = (frb.dm_cosmic_unit * f_cosmic_bg).max(5.0);
+                    let inv_dm_mean = 1.0 / dm_cosmic_mean;
+
+                    let mut like = 0.0_f64;
+                    for q in 0..frb.n_nodes {
+                        let delta = frb.dm_c[q] * inv_dm_mean;
+                        let p_c =
+                            macquart_pdf_eval_fast(delta, frb.c0, frb.norm_a, frb.inv_2as2);
+                        like += p_c * frb.w_host_dh[q];
+                    }
+                    like *= inv_dm_mean;
+                    lp += (like.max(1.0e-18)).ln();
                 }
-                lp += (like.max(1.0e-18)).ln();
+                row.push(lp);
             }
-            lp
+            row
         })
         .collect();
 
@@ -2627,6 +2704,38 @@ mod tests {
                 (ratio - 0.25).abs() < 1e-10,
                 "Expected RM(z=1)/RM(z=0) = 1/(1+1)^2 = 0.25, got {ratio}"
             );
+        }
+    }
+
+    #[test]
+    fn macquart_pdf_eval_matches_log_space_reference_and_posterior_is_deterministic() {
+        for &sig in &[0.12, 0.45, 1.2, 2.8] {
+            let p = solve_macquart_pdf(sig);
+            let a_sig = MACQUART_ALPHA * p.sigma_dm;
+            for &delta in &[0.05, 0.3, 0.8, 1.0, 1.6, 3.5] {
+                let fast = macquart_pdf_eval(delta, &p);
+                let inv_d = 1.0 / delta;
+                let diff = inv_d * inv_d * inv_d - p.c0;
+                let log_val = p.norm_a.ln() + 3.0 * inv_d.ln() - 0.5 * (diff * diff) / (a_sig * a_sig);
+                let ref_val = if log_val < -700.0 || !log_val.is_finite() {
+                    0.0
+                } else {
+                    log_val.exp()
+                };
+                let tol = 1e-12 * ref_val.max(1.0);
+                assert!(
+                    (fast - ref_val).abs() <= tol,
+                    "macquart_pdf_eval mismatch at sig={sig}, delta={delta}: fast={fast:.6e}, ref={ref_val:.6e}"
+                );
+            }
+        }
+
+        let catalog = builtin_frb_catalog();
+        let p1 = compute_baryon_posterior(&catalog, 100.0, 0.32);
+        let p2 = compute_baryon_posterior(&catalog, 100.0, 0.32);
+        assert_eq!(p1.grid.len(), p2.grid.len());
+        for (a, b) in p1.grid.iter().zip(p2.grid.iter()) {
+            assert!((a - b).abs() < 1e-15);
         }
     }
 }
