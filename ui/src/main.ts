@@ -1114,6 +1114,13 @@ function bootstrap(): void {
 
   const labsHubActions: LabsHubActions = {};
 
+  let openSettingsModal: () => void = () => {};
+  let setUiMode: (mode: UiMode, opts?: { silentToast?: boolean }) => void = (mode) => {
+    store.setUiMode(mode);
+  };
+  let statusBarRef: StatusBar | null = null;
+  let fitsWorkspaceRef: import('./components/FitsWorkspace').FitsWorkspace | null = null;
+
   const rail = new ScaleRail({
     onOpenLabsHub: () => openLabsHub(),
     labActions: labsHubActions,
@@ -1122,6 +1129,8 @@ function bootstrap(): void {
     onOpenBlindFinder: () => openBlindFinder(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenRemoteCompute: () => openRemoteCompute(),
+    onOpenSettings: () => openSettingsModal(),
+    onSelectWorkspace: (ws) => activateWorkspace(ws),
   });
   const viewport = new Viewport3D();
   volumeDecodeClient.warmup();
@@ -1130,17 +1139,13 @@ function bootstrap(): void {
   const spectra = new SpectraPane({
     onIonFocusChange: (ionId) => {
       spectra.setAnalysisSelectedIon(ionId);
+      statusBarRef?.setSpectraState({ activeIon: ionId });
     },
     onOpenExplainer: () => openSpectrumExplainer(),
     onClearSalsaSightlines: () => viewport.clearSalsaSightlines(),
     deferInitialCast:
       isPopoutSearch() || (initialWsForSpectra !== 'cgm' && initialWsForSpectra !== 'spectra'),
   });
-
-  let openSettingsModal: () => void = () => {};
-  let setUiMode: (mode: UiMode, opts?: { silentToast?: boolean }) => void = (mode) => {
-    store.setUiMode(mode);
-  };
 
   const header = new TopHeader({
     onRecenter: () => viewport.recenterCamera(),
@@ -1307,7 +1312,41 @@ function bootstrap(): void {
 
   const split = new SplitPane(viewport.el, spectra.el, handleResize);
   activityStore.setApiBase(API_BASE);
-  const statusBar = new StatusBar();
+  const statusBar = new StatusBar({
+    onSaveSnapshot: () => viewport.exportSnapshotPng(),
+    onCycleProjectionAxis: (nextAxis) => {
+      const axisSelect = fitsWorkspaceRef?.el.querySelector<HTMLSelectElement>(
+        'select[data-slot="axis-select"], [data-fits-axis]',
+      );
+      if (axisSelect) {
+        axisSelect.value = nextAxis.toLowerCase();
+        axisSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    },
+    onToggleLive3DSync: () => fitsWorkspaceRef?.toggleLiveSync(),
+    onTogglePvSlit: () => fitsWorkspaceRef?.togglePvSlit(),
+    onExportFits: () => {
+      fitsWorkspaceRef?.el.querySelector<HTMLButtonElement>('[data-action="export-fits"]')?.click();
+    },
+    onExportMapPng: () => {
+      fitsWorkspaceRef?.el.querySelector<HTMLButtonElement>('[data-action="export-png"]')?.click();
+    },
+    onToggleSpectraFrame: (nextFrame) => {
+      settingsStore.update({ velocityFrame: nextFrame === 'obs' ? 'observed' : 'rest' });
+    },
+    onOpenVoigtLab: () => openVoigtLab(),
+    onExportSpectraCsv: () => spectra.exportCsv(),
+    onOpenCommandPalette: () => {
+      store.closeAllModals();
+      store.patch({ paletteOpen: true });
+    },
+    onOpenMacroRecorder: () => openMacroRecorder('ipynb'),
+  });
+  statusBarRef = statusBar;
+  viewport.onTelemetry(({ fps, renderer }) => {
+    statusBar.setTelemetry({ fps, renderer });
+  });
+  viewport.setTelemetrySubscribed(true, 'status-bar');
   let bgActivityDrawerLoaded = false;
   let bgActivityDrawerLoading = false;
   const ensureBgActivityDrawer = () => {
@@ -5695,7 +5734,7 @@ function bootstrap(): void {
     store.get().telemetry.voxelizeLatencyMs,
   );
   perfHud.onVisibilityChange((visible) => {
-    viewport.setTelemetrySubscribed(visible);
+    viewport.setTelemetrySubscribed(visible, 'perf-hud');
     if (perfToggleBtn) {
       perfToggleBtn.classList.toggle('active', visible);
       perfToggleBtn.setAttribute('aria-pressed', String(visible));
@@ -5742,8 +5781,11 @@ function bootstrap(): void {
             },
             onNotify: (msg, sub) => showToast(msg, sub),
             onFitsChange: (fitsPath) => syncActiveFitsPath(fitsPath),
+            onStatusChange: (mapState) => statusBar.setMap2DState(mapState),
           });
           fitsWorkspaceInstance = fw;
+          fitsWorkspaceRef = fw;
+          statusBar.setMap2DState(fw.getStatusSnapshot());
           if (bodyElRef && !fw.el.isConnected) {
             bodyElRef.appendChild(fw.el);
           }

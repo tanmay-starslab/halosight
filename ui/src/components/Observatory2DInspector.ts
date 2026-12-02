@@ -183,6 +183,8 @@ export interface Observatory2DInspectorOptions {
   getActiveMap: () => Map2DDescriptor | null;
   /** Called whenever stretch, contrast, bias, WCS grid, regions, or cursor overlay changes. */
   onRedraw: () => void;
+  /** Called when the active toolbar tool changes (e.g. cursor, circle, slit). */
+  onToolChange?: (tool: InspectorToolMode) => void;
   /** Called when a PV diagram is extracted or cleared (primarily used by IfuViewerModal). */
   onPvChange?: (pv: PvSlicePayload | null, cubeName?: string, fluxUnit?: string) => void;
   /** Optional toast/notification callback. */
@@ -994,6 +996,7 @@ export class Observatory2DInspector {
     this.draftRegion = null;
     this.polyDraftVerts = [];
     this.syncToolbarButtons();
+    this.opts.onToolChange?.(next);
     this.opts.onRedraw();
   }
 
