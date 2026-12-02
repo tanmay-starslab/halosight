@@ -53,6 +53,7 @@ import {
   labsHubTabId,
   resolveFocusTrapTarget,
   type LabHubActionKey,
+  type LabHubScienceCategory,
   type LabsHubActions,
   type LabsHubCategoryId,
   type LabsHubModalOptions,
