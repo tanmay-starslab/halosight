@@ -813,9 +813,15 @@ export const RENDER_GLASS_ICON_NAMES: readonly RenderGlassIconName[] = Object.fr
   Object.keys(RENDER_GLASS_ICONS) as RenderGlassIconName[],
 );
 
+let glassIconInstanceCounter = 0;
+
 /**
  * Render a glossy prismatic-glass SVG icon for 3D Render Studio, Camera Bookmarks,
  * 2D Maps, or Spectra Controls.
+ *
+ * Each invocation scopes its `<defs>` IDs with a monotonic instance token so
+ * mounting the same icon in multiple views (including hidden `display: none`
+ * workspaces) can never collide on `url(#...)` references.
  *
  * @param name Icon identifier from `RENDER_GLASS_ICONS`.
  * @param size Square pixel size (default `16`, clamped to `>= 10`).
@@ -828,13 +834,19 @@ export function renderControlGlassIcon(
 ): string {
   const baseSvg = RENDER_GLASS_ICONS[name];
   const px = Number.isFinite(size) ? Math.max(10, Math.round(size)) : 16;
-  let out = baseSvg.replace(
-    'width="24" height="24"',
-    `width="${px}" height="${px}"`,
-  );
+  const instanceId = ++glassIconInstanceCounter;
+  const idPrefix = `hsr-${name}-`;
+  const scopedPrefix = `hsr-${name}-i${instanceId}-`;
+  let out = baseSvg
+    .replace('width="24" height="24"', `width="${px}" height="${px}"`)
+    .replaceAll(`id="${idPrefix}`, `id="${scopedPrefix}`)
+    .replaceAll(`url(#${idPrefix}`, `url(#${scopedPrefix}`);
   const trimmed = className.trim();
   if (trimmed.length > 0) {
-    const safeClass = trimmed.replace(/[^A-Za-z0-9_\-\s]/g, '');
+    const safeClass = trimmed
+      .replace(/[^A-Za-z0-9_\-\s]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
     if (safeClass.length > 0) {
       out = out.replace(
         'class="hs-glass-icon hs-render-glass-icon"',

@@ -185,13 +185,39 @@ describe('HaloSight Glossy Prismatic-Glass Icon System - Pack I2', () => {
     assert.ok(withClass.includes('class="hs-glass-icon hs-render-glass-icon tab-icon bad"'));
   });
 
-  it('is wired cleanly into FitsWorkspace.ts and SpectraPane.ts', () => {
+  it('scopes <defs> IDs per renderControlGlassIcon invocation to prevent duplicate DOM ID collisions', () => {
+    const first = renderControlGlassIcon('ctrl-volume', 16);
+    const second = renderControlGlassIcon('ctrl-volume', 16);
+    const firstIds = extractIds(first);
+    const secondIds = extractIds(second);
+    const firstRefs = extractUrlRefs(first);
+    const secondRefs = extractUrlRefs(second);
+
+    assert.ok(firstIds.length >= 5);
+    assert.equal(firstIds.length, secondIds.length);
+    for (const id of firstIds) {
+      assert.ok(id.startsWith('hsr-ctrl-volume-'));
+      assert.ok(!secondIds.includes(id), `Expected distinct instance ID, got duplicate "${id}"`);
+    }
+    for (const ref of firstRefs) {
+      assert.ok(firstIds.includes(ref), `First render url(#${ref}) must match its own defs`);
+    }
+    for (const ref of secondRefs) {
+      assert.ok(secondIds.includes(ref), `Second render url(#${ref}) must match its own defs`);
+    }
+  });
+
+  it('is wired cleanly into FitsWorkspace.ts, SpectraPane.ts, and RenderStudioPanel.ts', () => {
     const fitsSrc = readFileSync(
       resolve(process.cwd(), 'src', 'components', 'FitsWorkspace.ts'),
       'utf8',
     );
     const spectraSrc = readFileSync(
       resolve(process.cwd(), 'src', 'components', 'SpectraPane.ts'),
+      'utf8',
+    );
+    const renderStudioSrc = readFileSync(
+      resolve(process.cwd(), 'src', 'components', 'RenderStudioPanel.ts'),
       'utf8',
     );
 
@@ -216,6 +242,21 @@ describe('HaloSight Glossy Prismatic-Glass Icon System - Pack I2', () => {
         spectraSrc.includes("renderControlGlassIcon('spec-frame-rest'") &&
         spectraSrc.includes("renderControlGlassIcon('map-sightline'"),
       'SpectraPane.ts should wire LSF, Voigt, rest-frame, and sightline glossy icons',
+    );
+
+    assert.ok(
+      renderStudioSrc.includes("from '../icons/renderGlassIcons'"),
+      'RenderStudioPanel.ts should import renderGlassIcons',
+    );
+    assert.ok(
+      renderStudioSrc.includes("'ctrl-volume'") &&
+        renderStudioSrc.includes("'ctrl-stars-dust'") &&
+        renderStudioSrc.includes("'ctrl-camera'") &&
+        renderStudioSrc.includes("'ctrl-postfx'") &&
+        renderStudioSrc.includes("'ctrl-slice-overlays'") &&
+        renderStudioSrc.includes("'ctrl-presets'") &&
+        renderStudioSrc.includes("'cam-reset'"),
+      'RenderStudioPanel.ts should wire all 6 studio tab icons and camera bookmark/reset icons',
     );
   });
 });
