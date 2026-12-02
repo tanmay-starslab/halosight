@@ -23,8 +23,8 @@ const WORKSPACE_TAB_ICON: Readonly<Record<WorkspaceId, ShellGlassIconName>> = {
   studio: 'tab-studio',
 };
 
-const POPOUT_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.5h4v4"/><path d="M13.5 2.5L7.5 8.5"/><path d="M12.5 9.5v3a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3"/></svg>`;
-const RETURN_MAIN_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 4L2.5 8l4 4"/><path d="M3 8h7.5a3 3 0 0 1 3 3v1.5"/></svg>`;
+const POPOUT_ICON_SVG = renderShellGlassIcon('action-popout', 16);
+const RETURN_MAIN_ICON_SVG = renderShellGlassIcon('action-return', 16);
 const THEME_SUN_SVG = renderShellGlassIcon('theme-light', 20);
 const THEME_MOON_SVG = renderShellGlassIcon('theme-dark', 20);
 const SYNC_ICON_SVG = renderShellGlassIcon('status-sync', 18);

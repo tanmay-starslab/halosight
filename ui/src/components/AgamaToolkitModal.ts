@@ -4,6 +4,7 @@ import { triggerBlobDownload } from '../lib/exportUtils';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { formatSciUnicode } from '../utils/mathFormat';
+import { UI_MONO, UI_SANS } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
 
 export type AgamaDfKind = 'quasi_isothermal' | 'double_power_law';
@@ -1158,11 +1159,11 @@ export class AgamaToolkitModal {
       ctx.globalAlpha = 1;
 
       ctx.fillStyle = p.text;
-      ctx.font = '600 12px var(--font-sans)';
+      ctx.font = `600 12px ${UI_SANS}`;
       ctx.fillText(title, ox + 10, pad - 12);
 
       ctx.fillStyle = p.muted;
-      ctx.font = '11px var(--font-mono)';
+      ctx.font = `11px ${UI_MONO}`;
       ctx.fillText(`Jφ [${xMin.toFixed(0)}, ${xMax.toFixed(0)}] kpc km/s`, ox + 10, pad + panelH + 22);
       ctx.fillText(yLabel, ox + 10, pad + 16);
     };
@@ -1190,7 +1191,7 @@ export class AgamaToolkitModal {
       ['Halo', p.halo],
     ];
     let lx = w - 210;
-    ctx.font = '600 11px var(--font-sans)';
+    ctx.font = `600 11px ${UI_SANS}`;
     for (const [label, col] of legItems) {
       ctx.fillStyle = col;
       ctx.beginPath();
@@ -1227,7 +1228,7 @@ export class AgamaToolkitModal {
     // Grid & ticks
     ctx.strokeStyle = p.grid;
     ctx.fillStyle = p.muted;
-    ctx.font = '11px var(--font-mono)';
+    ctx.font = `11px ${UI_MONO}`;
     for (let i = 0; i <= 4; i++) {
       const y = padT + ph - (ph * i) / 4;
       const vVal = (vMax * i) / 4;
@@ -1278,10 +1279,10 @@ export class AgamaToolkitModal {
     plotCurve((pt) => pt.v_circ_total_kms, p.total, 2.8, false);
 
     ctx.fillStyle = p.text;
-    ctx.font = '600 12px var(--font-sans)';
+    ctx.font = `600 12px ${UI_SANS}`;
     ctx.fillText('Circular Velocity Decomposition v_c(R) [km/s]', padL, 22);
     ctx.fillStyle = p.muted;
-    ctx.font = '11px var(--font-mono)';
+    ctx.font = `11px ${UI_MONO}`;
     ctx.fillText(`Galactocentric Radius R [0 .. ${rMax.toFixed(1)} kpc]`, padL + pw / 2 - 110, h - 14);
 
     // Legend
@@ -1328,7 +1329,7 @@ export class AgamaToolkitModal {
 
     ctx.strokeStyle = p.grid;
     ctx.fillStyle = p.muted;
-    ctx.font = '11px var(--font-mono)';
+    ctx.font = `11px ${UI_MONO}`;
     for (let i = 0; i <= 4; i++) {
       const y = padT + ph - (ph * i) / 4;
       ctx.beginPath();
@@ -1356,10 +1357,10 @@ export class AgamaToolkitModal {
     plotCurve((pt) => pt.sigma_z_kms, p.bulge, 2.2);
 
     ctx.fillStyle = p.text;
-    ctx.font = '600 12px var(--font-sans)';
+    ctx.font = `600 12px ${UI_SANS}`;
     ctx.fillText('Velocity Dispersion Ellipsoid Profiles σ_R, σ_φ, σ_z [km/s]', padL, 22);
     ctx.fillStyle = p.muted;
-    ctx.font = '11px var(--font-mono)';
+    ctx.font = `11px ${UI_MONO}`;
     ctx.fillText(`Galactocentric Radius R [0 .. ${rMax.toFixed(1)} kpc]`, padL + pw / 2 - 110, h - 14);
 
     const items: Array<[string, string]> = [
@@ -1415,10 +1416,10 @@ export class AgamaToolkitModal {
     ctx.stroke();
 
     ctx.fillStyle = p.text;
-    ctx.font = '600 12px var(--font-sans)';
+    ctx.font = `600 12px ${UI_SANS}`;
     ctx.fillText('Self-Consistent Convergence log₁₀ |ΔΦ/Φ|', ox1 + 8, pad - 12);
     ctx.fillStyle = p.muted;
-    ctx.font = '11px var(--font-mono)';
+    ctx.font = `11px ${UI_MONO}`;
     ctx.fillText(`Iterations 1 .. ${iters.length}`, ox1 + 8, pad + panelH + 22);
 
     // Right: Meridional (R, z) cross-section of mock stars
@@ -1443,10 +1444,10 @@ export class AgamaToolkitModal {
     ctx.globalAlpha = 1;
 
     ctx.fillStyle = p.text;
-    ctx.font = '600 12px var(--font-sans)';
+    ctx.font = `600 12px ${UI_SANS}`;
     ctx.fillText('Meridional Mock Sample (R, z)', ox2 + 8, pad - 12);
     ctx.fillStyle = p.muted;
-    ctx.font = '11px var(--font-mono)';
+    ctx.font = `11px ${UI_MONO}`;
     ctx.fillText(`R [0 .. ${rMax.toFixed(1)} kpc] | z [±${zMax.toFixed(1)} kpc]`, ox2 + 8, pad + panelH + 22);
   }
 }

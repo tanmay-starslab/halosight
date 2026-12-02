@@ -52,6 +52,7 @@ CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
     "cigale",
     "cloudy",
     "colossus",
+    "dsps",
     "eazy-sextractor",
     "emcee-dynesty",
     "enzo-grackle",
@@ -77,6 +78,7 @@ CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
     "pyneb",
     "radex",
     "ramses",
+    "rascas",
     "rbcodes",
     "rebound",
     "rockstar",
@@ -222,6 +224,35 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 },
             },
             "required": ["toolkit_id"],
+        },
+    },
+    "halosight_dsps_run": {
+        "name": "halosight_dsps_run",
+        "description": (
+            "Run the Dual-Engine DSPS/Diffstar differentiable stellar population synthesis solver "
+            "(Diffstar main-sequence + quenching SFH(t), SSP convolution across Z(t), Calzetti/Charlot-Fall "
+            "dust attenuation, JWST/HST/SDSS/LSST AB photometry, and analytic parameter gradients) via "
+            "POST /api/toolkits/dsps/run."
+        ),
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {"type": "string", "description": "Preset ID (mw_starforming_z0, quenched_elliptical_z05, dusty_starburst_z2, highz_jwst_z6)."},
+                "redshift": {"type": "number", "description": "Observation redshift z in [0.0, 12.0]."},
+                "lgm_halo": {"type": "number", "description": "Log10 halo mass at t_obs in M_sun."},
+                "lgm_crit": {"type": "number", "description": "Diffstar critical halo mass log10(M_crit / M_sun)."},
+                "t_quench_gyr": {"type": "number", "description": "Quenching onset cosmic time in Gyr."},
+                "dt_quench_gyr": {"type": "number", "description": "Quenching transition width in Gyr."},
+                "lg_q_drop": {"type": "number", "description": "Post-quenching SFR floor log10(q_drop)."},
+                "lg_z_solar": {"type": "number", "description": "Present-day metallicity log10(Z / Z_sun)."},
+                "a_v": {"type": "number", "description": "Dust V-band attenuation A_V in mag."},
+                "dust_law": {"type": "string", "enum": ["calzetti", "charlot_fall"]},
+                "filter_suite": {"type": "string", "enum": ["all", "jwst", "hst", "sdss", "lsst"]},
+                "payload": {"type": "object", "description": "Optional full DSPS/Diffstar request payload."},
+            },
         },
     },
     "halosight_galapy_run": {
@@ -423,6 +454,37 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 "resolving_power": {"type": "number", "description": "Spectrograph resolving power R."},
                 "snr": {"type": "number", "description": "Continuum signal-to-noise ratio per pixel."},
                 "catalog_query": {"type": "string", "description": "Optional Morton03/Cashman17 catalog filter."},
+                "payload": {"type": "object", "description": "Optional raw request payload override."},
+            },
+        },
+    },
+    "halosight_rascas_run": {
+        "name": "halosight_rascas_run",
+        "description": (
+            "Run Dual-Engine RASCAS/COLT cosmological resonant-line MCRT (Ly-alpha, Mg II, C IV) "
+            "and mock MUSE/KCWI 3D IFU cube synthesis, narrowband SB & moment-1/2 maps, "
+            "blue/red peak asymmetry diagnostics, and escape fraction f_esc via POST /api/toolkits/rascas/run."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {"type": "string", "description": "Curated preset ID (e.g. 'muse_lya_outflow_z3')."},
+                "line": {"type": "string", "enum": ["lya", "mgii", "civ"], "description": "Resonant emission line."},
+                "instrument": {
+                    "type": "string",
+                    "enum": ["muse_wide", "muse_deep", "kcwi_medium", "kcwi_small"],
+                    "description": "IFU instrument PSF/LSF preset.",
+                },
+                "redshift": {"type": "number", "description": "Halo systemic redshift z (0.05..10)."},
+                "log_nhi_cm2": {"type": "number", "description": "log10(N_HI / cm^-2) (16..22)."},
+                "v_exp_kms": {"type": "number", "description": "Radial outflow (>0) or inflow (<0) velocity in km/s."},
+                "v_turb_kms": {"type": "number", "description": "Turbulent velocity dispersion in km/s."},
+                "temperature_k": {"type": "number", "description": "Gas kinetic temperature in K."},
+                "tau_dust": {"type": "number", "description": "Dust absorption optical depth (0..5)."},
+                "halo_scale_kpc": {"type": "number", "description": "Exponential CGM halo scale length in kpc."},
                 "payload": {"type": "object", "description": "Optional raw request payload override."},
             },
         },
@@ -1513,17 +1575,20 @@ class CgsMcpServer:
             "halosight_galax_run",
             "halosight_jwst_nebular_analyze",
             "halosight_linetools_run",
+            "halosight_rascas_run",
             "halosight_smart_run",
             "halosight_thor_run",
             "halosight_maps_render",
             "halosight_maps_fits",
             "halosight_maps_panel_grid",
+            "halosight_dsps_run",
             "halosight_halox_run",
             "halosight_powderday_run",
             "halosight_grizli_run",
             "halosight_pyigm_run",
         ):
             endpoint_map = {
+                "halosight_dsps_run": "/api/toolkits/dsps/run",
                 "halosight_halox_run": "/api/toolkits/halox/run",
                 "halosight_powderday_run": "/api/toolkits/powderday/run",
                 "halosight_grizli_run": "/api/toolkits/grizli/run",
@@ -1532,6 +1597,7 @@ class CgsMcpServer:
                 "halosight_galax_run": "/api/toolkits/galax/run",
                 "halosight_jwst_nebular_analyze": "/api/jwst-nebular/analyze",
                 "halosight_linetools_run": "/api/toolkits/linetools/run",
+                "halosight_rascas_run": "/api/toolkits/rascas/run",
                 "halosight_smart_run": "/api/toolkits/smart/run",
                 "halosight_thor_run": "/api/toolkits/thor/run",
                 "halosight_maps_render": "/api/maps/render",

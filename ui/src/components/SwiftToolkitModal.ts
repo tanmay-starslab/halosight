@@ -4,6 +4,7 @@ import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 export type SwiftPresetId =
   | 'eagle_xl'
@@ -1358,7 +1359,7 @@ export class SwiftToolkitModal {
     ctx.stroke();
     ctx.restore();
     ctx.fillStyle = pal.muted;
-    ctx.font = '11px monospace';
+    ctx.font = `11px ${UI_MONO}`;
     ctx.fillText('Ωb/Ωm', pad.l + 6, yCos - 5);
 
     const pts = this.lastResult.baryon_fraction_curve;
@@ -1447,7 +1448,7 @@ export class SwiftToolkitModal {
     ctx.stroke();
     ctx.restore();
     ctx.fillStyle = pal.muted;
-    ctx.font = '11px monospace';
+    ctx.font = `11px ${UI_MONO}`;
     ctx.fillText('R₅₀₀c', x1 + 4, pad.t + 14);
   }
 
@@ -1600,7 +1601,7 @@ export class SwiftToolkitModal {
     ctx.stroke();
     ctx.restore();
     ctx.fillStyle = pal.amber;
-    ctx.font = '11px monospace';
+    ctx.font = `11px ${UI_MONO}`;
     ctx.fillText(`log₁₀(ΔT AGN / K) = ${fmtFinite(this.req.agn_delta_t_log10, 2)}`, pad.l + 8, yAgn - 5);
   }
 
@@ -1622,7 +1623,7 @@ export class SwiftToolkitModal {
     ctx.strokeRect(pad.l, pad.t, pw, ph);
 
     if (ticks?.xTicks) {
-      ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.font = `10px ${UI_MONO}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'top';
       for (const tk of ticks.xTicks) {
@@ -1644,7 +1645,7 @@ export class SwiftToolkitModal {
     }
 
     if (ticks?.yTicks) {
-      ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.font = `10px ${UI_MONO}`;
       ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
       for (const tk of ticks.yTicks) {
@@ -1666,7 +1667,7 @@ export class SwiftToolkitModal {
     }
 
     ctx.fillStyle = pal.text;
-    ctx.font = '11px sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'alphabetic';
     ctx.fillText(xLabel, pad.l + pw / 2, pad.t + ph + 34);
@@ -1687,7 +1688,7 @@ export class SwiftToolkitModal {
     items: Array<{ label: string; color: string }>,
   ): void {
     const pal = this.getCanvasPalette();
-    ctx.font = '11px sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     const maxW = items.reduce((m, it) => Math.max(m, ctx.measureText(it.label).width), 0);
     const boxW = maxW + 24;
     const boxH = items.length * 14 + 8;

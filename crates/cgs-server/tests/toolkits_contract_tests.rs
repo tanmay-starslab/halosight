@@ -85,6 +85,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             default_payload: empty_object,
         },
         ToolkitContractSpec {
+            name: "dsps",
+            discovery_route: "/api/toolkits/dsps/status",
+            run_route: "/api/toolkits/dsps/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
             name: "eazy-sextractor",
             discovery_route: "/api/toolkits/eazy-sextractor/engines",
             run_route: "/api/toolkits/eazy-sextractor/run",
@@ -220,6 +226,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             name: "ramses",
             discovery_route: "/api/toolkits/ramses/status",
             run_route: "/api/toolkits/ramses/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "rascas",
+            discovery_route: "/api/toolkits/rascas/status",
+            run_route: "/api/toolkits/rascas/run",
             default_payload: empty_object,
         },
         ToolkitContractSpec {
@@ -462,7 +474,7 @@ fn audit_finite_scientific_json(route: &str, value: &Value, path: &str) -> usize
 async fn toolkits_discovery_endpoints_return_200_json_without_host_path_leaks() {
     let (app, cache_dir) = build_test_app("discovery", None);
     let toolkits = all_toolkits();
-    assert_eq!(toolkits.len(), 44, "expected all 44 merged Dual-Engine toolkits");
+    assert_eq!(toolkits.len(), 46, "expected all 46 merged Dual-Engine toolkits");
 
     for tk in &toolkits {
         let (status, raw) = send_raw_request(

@@ -651,167 +651,200 @@ fn nfw_g_c(c_vir: f64) -> f64 {
     (1.0 + c_vir).ln() - c_vir / (1.0 + c_vir)
 }
 
+/// Precomputed potential constants to avoid repeating `nfw_g_c` (`ln`), divisions,
+/// and mass conversions inside orbit and stream integration loops.
+#[derive(Debug, Clone, Copy)]
+struct GalaxPotentialCache {
+    has_bulge: bool,
+    gm_b: f64,
+    bulge_a_kpc: f64,
+    has_disk: bool,
+    gm_d: f64,
+    disk_a_kpc: f64,
+    disk_b2: f64,
+    has_halo: bool,
+    halo_mvir_1e12: f64,
+    halo_rs_kpc: f64,
+    inv_rs: f64,
+    inv_rs3: f64,
+    gm_s: f64,
+    halo_scale: f64,
+    inv_qy2: f64,
+    inv_qz2: f64,
+    soft2: f64,
+}
+
+impl GalaxPotentialCache {
+    fn from_config(p: &GalaxPotentialConfig) -> Self {
+        let has_halo = p.halo_mvir_1e12 > 0.0;
+        let halo_scale = if has_halo {
+            G_GALACTIC * 1.0e12 / nfw_g_c(p.halo_c_vir)
+        } else {
+            0.0
+        };
+        let inv_rs = 1.0 / p.halo_rs_kpc;
+        Self {
+            has_bulge: p.bulge_mass_1e10 > 0.0,
+            gm_b: G_GALACTIC * p.bulge_mass_1e10 * 1.0e10,
+            bulge_a_kpc: p.bulge_a_kpc,
+            has_disk: p.disk_mass_1e10 > 0.0,
+            gm_d: G_GALACTIC * p.disk_mass_1e10 * 1.0e10,
+            disk_a_kpc: p.disk_a_kpc,
+            disk_b2: p.disk_b_kpc * p.disk_b_kpc,
+            has_halo,
+            halo_mvir_1e12: p.halo_mvir_1e12,
+            halo_rs_kpc: p.halo_rs_kpc,
+            inv_rs,
+            inv_rs3: inv_rs * inv_rs * inv_rs,
+            gm_s: p.halo_mvir_1e12 * halo_scale,
+            halo_scale,
+            inv_qy2: 1.0 / (p.halo_qy * p.halo_qy),
+            inv_qz2: 1.0 / (p.halo_qz * p.halo_qz),
+            soft2: R_SOFT_KPC * R_SOFT_KPC,
+        }
+    }
+
+    #[inline]
+    fn eval_potential_kms2(&self, x: f64, y: f64, z: f64) -> f64 {
+        let mut phi = 0.0;
+
+        if self.has_bulge {
+            let r = (x * x + y * y + z * z + self.soft2).sqrt();
+            phi += -self.gm_b / (r + self.bulge_a_kpc);
+        }
+
+        if self.has_disk {
+            let r2 = x * x + y * y;
+            let zb = (z * z + self.disk_b2).sqrt();
+            let azb = self.disk_a_kpc + zb;
+            let denom = (r2 + azb * azb + self.soft2).sqrt();
+            phi += -self.gm_d / denom;
+        }
+
+        if self.has_halo {
+            let rt = (x * x + y * y * self.inv_qy2 + z * z * self.inv_qz2 + self.soft2).sqrt();
+            let u = rt * self.inv_rs;
+            let phi_h = if u < 1.0e-5 {
+                -(self.gm_s * self.inv_rs) * (1.0 - 0.5 * u + u * u / 3.0)
+            } else {
+                -self.gm_s * (1.0 + u).ln() / rt
+            };
+            phi += phi_h;
+        }
+
+        phi
+    }
+
+    #[inline]
+    fn eval_acceleration(&self, x: f64, y: f64, z: f64) -> [f64; 3] {
+        let mut ax = 0.0;
+        let mut ay = 0.0;
+        let mut az = 0.0;
+
+        if self.has_bulge {
+            let r = (x * x + y * y + z * z + self.soft2).sqrt();
+            let denom = r + self.bulge_a_kpc;
+            let fac = -self.gm_b / (r * denom * denom);
+            ax += fac * x;
+            ay += fac * y;
+            az += fac * z;
+        }
+
+        if self.has_disk {
+            let r2 = x * x + y * y;
+            let zb = (z * z + self.disk_b2).sqrt();
+            let azb = self.disk_a_kpc + zb;
+            let d2 = r2 + azb * azb + self.soft2;
+            let d3 = d2 * d2.sqrt();
+            let fac = -self.gm_d / d3;
+            ax += fac * x;
+            ay += fac * y;
+            az += fac * z * (azb / zb);
+        }
+
+        if self.has_halo {
+            let rt2 = x * x + y * y * self.inv_qy2 + z * z * self.inv_qz2 + self.soft2;
+            let rt = rt2.sqrt();
+            let u = rt * self.inv_rs;
+            let radial_over_rt = if u < 1.0e-4 {
+                self.gm_s * self.inv_rs3 * (0.5 - (2.0 / 3.0) * u + 0.75 * u * u)
+                    / (u.max(1.0e-12))
+            } else {
+                self.gm_s * ((1.0 + u).ln() - u / (1.0 + u)) / (rt2 * rt)
+            };
+            ax += -radial_over_rt * x;
+            ay += -radial_over_rt * y * self.inv_qy2;
+            az += -radial_over_rt * z * self.inv_qz2;
+        }
+
+        [ax, ay, az]
+    }
+
+    #[inline]
+    fn eval_acceleration_dual(&self, x: Dual2, y: Dual2, z: Dual2) -> [Dual2; 3] {
+        let mut ax = Dual2::c(0.0);
+        let mut ay = Dual2::c(0.0);
+        let mut az = Dual2::c(0.0);
+        let soft2 = Dual2::c(self.soft2);
+
+        if self.has_bulge {
+            let gm_b = Dual2::c(self.gm_b);
+            let r = (x * x + y * y + z * z + soft2).sqrt();
+            let denom = r + Dual2::c(self.bulge_a_kpc);
+            let fac = -gm_b / (r * denom * denom);
+            ax = ax + fac * x;
+            ay = ay + fac * y;
+            az = az + fac * z;
+        }
+
+        if self.has_disk {
+            let gm_d = Dual2::c(self.gm_d);
+            let r2 = x * x + y * y;
+            let zb = (z * z + Dual2::c(self.disk_b2)).sqrt();
+            let azb = Dual2::c(self.disk_a_kpc) + zb;
+            let d2 = r2 + azb * azb + soft2;
+            let d3 = d2 * d2.sqrt();
+            let fac = -gm_d / d3;
+            ax = ax + fac * x;
+            ay = ay + fac * y;
+            az = az + fac * z * (azb / zb);
+        }
+
+        if self.has_halo {
+            let mvir_dual = Dual2 {
+                v: self.halo_mvir_1e12,
+                dm: 1.0,
+                drs: 0.0,
+            };
+            let rs_dual = Dual2 {
+                v: self.halo_rs_kpc,
+                dm: 0.0,
+                drs: 1.0,
+            };
+            let gm_s = mvir_dual * self.halo_scale;
+            let rt2 = x * x + y * y * self.inv_qy2 + z * z * self.inv_qz2 + soft2;
+            let rt = rt2.sqrt();
+            let u = rt / rs_dual;
+            let one = Dual2::c(1.0);
+            let bracket = (one + u).ln() - u / (one + u);
+            let radial_over_rt = gm_s * bracket / (rt2 * rt);
+            ax = ax - radial_over_rt * x;
+            ay = ay - radial_over_rt * y * self.inv_qy2;
+            az = az - radial_over_rt * z * self.inv_qz2;
+        }
+
+        [ax, ay, az]
+    }
+}
+
 /// Evaluate total composite Milky Way potential `Phi(x, y, z)` in `(km/s)^2`.
 pub fn eval_potential_kms2(p: &GalaxPotentialConfig, x: f64, y: f64, z: f64) -> f64 {
-    let mut phi = 0.0;
-
-    // 1. Hernquist bulge: Phi_b = -G M_b / (r + a_b)
-    if p.bulge_mass_1e10 > 0.0 {
-        let gm_b = G_GALACTIC * p.bulge_mass_1e10 * 1.0e10;
-        let r = (x * x + y * y + z * z + R_SOFT_KPC * R_SOFT_KPC).sqrt();
-        phi += -gm_b / (r + p.bulge_a_kpc);
-    }
-
-    // 2. Miyamoto-Nagai disk: Phi_d = -G M_d / sqrt(R^2 + (a + sqrt(z^2 + b^2))^2)
-    if p.disk_mass_1e10 > 0.0 {
-        let gm_d = G_GALACTIC * p.disk_mass_1e10 * 1.0e10;
-        let r2 = x * x + y * y;
-        let zb = (z * z + p.disk_b_kpc * p.disk_b_kpc).sqrt();
-        let azb = p.disk_a_kpc + zb;
-        let denom = (r2 + azb * azb + R_SOFT_KPC * R_SOFT_KPC).sqrt();
-        phi += -gm_d / denom;
-    }
-
-    // 3. Spherical/Triaxial NFW halo: Phi_h = -G M_s / r_tilde * ln(1 + r_tilde / R_s)
-    if p.halo_mvir_1e12 > 0.0 {
-        let m_s = (p.halo_mvir_1e12 * 1.0e12) / nfw_g_c(p.halo_c_vir);
-        let gm_s = G_GALACTIC * m_s;
-        let inv_qy2 = 1.0 / (p.halo_qy * p.halo_qy);
-        let inv_qz2 = 1.0 / (p.halo_qz * p.halo_qz);
-        let rt = (x * x + y * y * inv_qy2 + z * z * inv_qz2 + R_SOFT_KPC * R_SOFT_KPC).sqrt();
-        let u = rt / p.halo_rs_kpc;
-        let phi_h = if u < 1.0e-5 {
-            -(gm_s / p.halo_rs_kpc) * (1.0 - 0.5 * u + u * u / 3.0)
-        } else {
-            -gm_s * (1.0 + u).ln() / rt
-        };
-        phi += phi_h;
-    }
-
-    phi
+    GalaxPotentialCache::from_config(p).eval_potential_kms2(x, y, z)
 }
 
 /// Evaluate total 3D gravitational acceleration `a = -grad Phi` in `(km/s)^2 / kpc`.
 pub fn eval_acceleration(p: &GalaxPotentialConfig, x: f64, y: f64, z: f64) -> [f64; 3] {
-    let mut ax = 0.0;
-    let mut ay = 0.0;
-    let mut az = 0.0;
-
-    // 1. Hernquist bulge
-    if p.bulge_mass_1e10 > 0.0 {
-        let gm_b = G_GALACTIC * p.bulge_mass_1e10 * 1.0e10;
-        let r = (x * x + y * y + z * z + R_SOFT_KPC * R_SOFT_KPC).sqrt();
-        let denom = r + p.bulge_a_kpc;
-        let fac = -gm_b / (r * denom * denom);
-        ax += fac * x;
-        ay += fac * y;
-        az += fac * z;
-    }
-
-    // 2. Miyamoto-Nagai disk
-    if p.disk_mass_1e10 > 0.0 {
-        let gm_d = G_GALACTIC * p.disk_mass_1e10 * 1.0e10;
-        let r2 = x * x + y * y;
-        let zb = (z * z + p.disk_b_kpc * p.disk_b_kpc).sqrt();
-        let azb = p.disk_a_kpc + zb;
-        let d2 = r2 + azb * azb + R_SOFT_KPC * R_SOFT_KPC;
-        let d3 = d2 * d2.sqrt();
-        let fac = -gm_d / d3;
-        ax += fac * x;
-        ay += fac * y;
-        az += fac * z * (azb / zb);
-    }
-
-    // 3. Spherical/Triaxial NFW halo
-    if p.halo_mvir_1e12 > 0.0 {
-        let m_s = (p.halo_mvir_1e12 * 1.0e12) / nfw_g_c(p.halo_c_vir);
-        let gm_s = G_GALACTIC * m_s;
-        let inv_qy2 = 1.0 / (p.halo_qy * p.halo_qy);
-        let inv_qz2 = 1.0 / (p.halo_qz * p.halo_qz);
-        let rt2 = x * x + y * y * inv_qy2 + z * z * inv_qz2 + R_SOFT_KPC * R_SOFT_KPC;
-        let rt = rt2.sqrt();
-        let u = rt / p.halo_rs_kpc;
-        // dPhi/drt * (1/rt) = G M_s / rt^3 * [ln(1+u) - u/(1+u)]
-        let radial_over_rt = if u < 1.0e-4 {
-            let rs3 = p.halo_rs_kpc * p.halo_rs_kpc * p.halo_rs_kpc;
-            gm_s / rs3 * (0.5 - (2.0 / 3.0) * u + 0.75 * u * u) / (u.max(1.0e-12))
-        } else {
-            gm_s * ((1.0 + u).ln() - u / (1.0 + u)) / (rt2 * rt)
-        };
-        ax += -radial_over_rt * x;
-        ay += -radial_over_rt * y * inv_qy2;
-        az += -radial_over_rt * z * inv_qz2;
-    }
-
-    [ax, ay, az]
-}
-
-/// Exact forward-mode dual-number evaluation of gravitational acceleration
-/// propagating `(val, d/dM_vir_1e12, d/dR_s_kpc)`.
-fn eval_acceleration_dual(
-    p: &GalaxPotentialConfig,
-    x: Dual2,
-    y: Dual2,
-    z: Dual2,
-) -> [Dual2; 3] {
-    let mut ax = Dual2::c(0.0);
-    let mut ay = Dual2::c(0.0);
-    let mut az = Dual2::c(0.0);
-    let soft2 = Dual2::c(R_SOFT_KPC * R_SOFT_KPC);
-
-    // 1. Hernquist bulge (independent of M_vir, R_s explicitly, but depends on x(theta))
-    if p.bulge_mass_1e10 > 0.0 {
-        let gm_b = Dual2::c(G_GALACTIC * p.bulge_mass_1e10 * 1.0e10);
-        let r = (x * x + y * y + z * z + soft2).sqrt();
-        let denom = r + Dual2::c(p.bulge_a_kpc);
-        let fac = -gm_b / (r * denom * denom);
-        ax = ax + fac * x;
-        ay = ay + fac * y;
-        az = az + fac * z;
-    }
-
-    // 2. Miyamoto-Nagai disk
-    if p.disk_mass_1e10 > 0.0 {
-        let gm_d = Dual2::c(G_GALACTIC * p.disk_mass_1e10 * 1.0e10);
-        let r2 = x * x + y * y;
-        let zb = (z * z + Dual2::c(p.disk_b_kpc * p.disk_b_kpc)).sqrt();
-        let azb = Dual2::c(p.disk_a_kpc) + zb;
-        let d2 = r2 + azb * azb + soft2;
-        let d3 = d2 * d2.sqrt();
-        let fac = -gm_d / d3;
-        ax = ax + fac * x;
-        ay = ay + fac * y;
-        az = az + fac * z * (azb / zb);
-    }
-
-    // 3. Spherical/Triaxial NFW halo (explicitly parameterized by M_vir_1e12 and R_s_kpc)
-    if p.halo_mvir_1e12 > 0.0 {
-        let mvir_dual = Dual2 {
-            v: p.halo_mvir_1e12,
-            dm: 1.0,
-            drs: 0.0,
-        };
-        let rs_dual = Dual2 {
-            v: p.halo_rs_kpc,
-            dm: 0.0,
-            drs: 1.0,
-        };
-        let scale = G_GALACTIC * 1.0e12 / nfw_g_c(p.halo_c_vir);
-        let gm_s = mvir_dual * scale;
-        let inv_qy2 = 1.0 / (p.halo_qy * p.halo_qy);
-        let inv_qz2 = 1.0 / (p.halo_qz * p.halo_qz);
-        let rt2 = x * x + y * y * inv_qy2 + z * z * inv_qz2 + soft2;
-        let rt = rt2.sqrt();
-        let u = rt / rs_dual;
-        let one = Dual2::c(1.0);
-        let bracket = (one + u).ln() - u / (one + u);
-        let radial_over_rt = gm_s * bracket / (rt2 * rt);
-        ax = ax - radial_over_rt * x;
-        ay = ay - radial_over_rt * y * inv_qy2;
-        az = az - radial_over_rt * z * inv_qz2;
-    }
-
-    [ax, ay, az]
+    GalaxPotentialCache::from_config(p).eval_acceleration(x, y, z)
 }
 
 // ============================================================================
@@ -831,32 +864,33 @@ const YOSHIDA_C: [f64; 4] = [
 const YOSHIDA_D: [f64; 3] = [YOSHIDA_W1, YOSHIDA_W0, YOSHIDA_W1];
 
 #[inline]
-fn step_leapfrog_f64(
-    p: &GalaxPotentialConfig,
+fn step_leapfrog_fsal_f64(
+    cache: &GalaxPotentialCache,
     pos: &mut [f64; 3],
     vel: &mut [f64; 3],
-    dt_gyr: f64,
+    acc: &mut [f64; 3],
+    dt_kpc_per_kms: f64,
 ) {
-    let dt_kpc_per_kms = dt_gyr * KMS_GYR_TO_KPC;
-    let a0 = eval_acceleration(p, pos[0], pos[1], pos[2]);
-    // Half kick
+    let half_dt = 0.5 * dt_kpc_per_kms;
+    // Half kick using cached acceleration
     for i in 0..3 {
-        vel[i] += 0.5 * dt_kpc_per_kms * a0[i];
+        vel[i] += half_dt * acc[i];
     }
     // Full drift
     for i in 0..3 {
         pos[i] += dt_kpc_per_kms * vel[i];
     }
+    // Evaluate new acceleration once (reused as next step's a0)
+    *acc = cache.eval_acceleration(pos[0], pos[1], pos[2]);
     // Half kick
-    let a1 = eval_acceleration(p, pos[0], pos[1], pos[2]);
     for i in 0..3 {
-        vel[i] += 0.5 * dt_kpc_per_kms * a1[i];
+        vel[i] += half_dt * acc[i];
     }
 }
 
 #[inline]
 fn step_yoshida4_f64(
-    p: &GalaxPotentialConfig,
+    cache: &GalaxPotentialCache,
     pos: &mut [f64; 3],
     vel: &mut [f64; 3],
     dt_gyr: f64,
@@ -867,7 +901,7 @@ fn step_yoshida4_f64(
         for i in 0..3 {
             pos[i] += c * vel[i];
         }
-        let a = eval_acceleration(p, pos[0], pos[1], pos[2]);
+        let a = cache.eval_acceleration(pos[0], pos[1], pos[2]);
         let d = YOSHIDA_D[stage] * h;
         for i in 0..3 {
             vel[i] += d * a[i];
@@ -880,40 +914,27 @@ fn step_yoshida4_f64(
 }
 
 #[inline]
-fn step_f64(
-    integrator: GalaxIntegratorKind,
-    p: &GalaxPotentialConfig,
-    pos: &mut [f64; 3],
-    vel: &mut [f64; 3],
-    dt_gyr: f64,
-) {
-    match integrator {
-        GalaxIntegratorKind::Leapfrog => step_leapfrog_f64(p, pos, vel, dt_gyr),
-        GalaxIntegratorKind::Yoshida4 => step_yoshida4_f64(p, pos, vel, dt_gyr),
-    }
-}
-
-#[inline]
 fn step_dual(
     integrator: GalaxIntegratorKind,
-    p: &GalaxPotentialConfig,
+    cache: &GalaxPotentialCache,
     pos: &mut [Dual2; 3],
     vel: &mut [Dual2; 3],
+    acc_d: &mut [Dual2; 3],
     dt_gyr: f64,
 ) {
     let h = dt_gyr * KMS_GYR_TO_KPC;
     match integrator {
         GalaxIntegratorKind::Leapfrog => {
-            let a0 = eval_acceleration_dual(p, pos[0], pos[1], pos[2]);
+            let half_h = 0.5 * h;
             for i in 0..3 {
-                vel[i] = vel[i] + a0[i] * (0.5 * h);
+                vel[i] = vel[i] + acc_d[i] * half_h;
             }
             for i in 0..3 {
                 pos[i] = pos[i] + vel[i] * h;
             }
-            let a1 = eval_acceleration_dual(p, pos[0], pos[1], pos[2]);
+            *acc_d = cache.eval_acceleration_dual(pos[0], pos[1], pos[2]);
             for i in 0..3 {
-                vel[i] = vel[i] + a1[i] * (0.5 * h);
+                vel[i] = vel[i] + acc_d[i] * half_h;
             }
         }
         GalaxIntegratorKind::Yoshida4 => {
@@ -922,7 +943,7 @@ fn step_dual(
                 for i in 0..3 {
                     pos[i] = pos[i] + vel[i] * c;
                 }
-                let a = eval_acceleration_dual(p, pos[0], pos[1], pos[2]);
+                let a = cache.eval_acceleration_dual(pos[0], pos[1], pos[2]);
                 let d = YOSHIDA_D[stage] * h;
                 for i in 0..3 {
                     vel[i] = vel[i] + a[i] * d;
@@ -973,6 +994,7 @@ impl SplitMix64 {
 
 fn generate_mock_stream(
     req: &GalaxToolkitRequest,
+    cache: &GalaxPotentialCache,
     progenitor_states: &[(f64, [f64; 3], [f64; 3])],
 ) -> Vec<GalaxStreamParticle> {
     if !req.stream.enabled || progenitor_states.len() < 2 {
@@ -982,6 +1004,7 @@ fn generate_mock_stream(
     let n_pairs = req.stream.n_particles / 2;
     let total_steps = req.n_steps;
     let dt_gyr = req.t_total_gyr / (total_steps as f64);
+    let dt_kpc_per_kms = dt_gyr * KMS_GYR_TO_KPC;
     let mut rng = SplitMix64::new(req.stream.seed);
     let mut particles = Vec::with_capacity(req.stream.n_particles);
 
@@ -1021,14 +1044,12 @@ fn generate_mock_stream(
         let omega = l_mag / r2.max(0.01);
         // Numerical radial second derivative d^2Phi/dr^2 along r_hat
         let eps = (0.01 * r).max(1.0e-3);
-        let a_plus = eval_acceleration(
-            &req.potential,
+        let a_plus = cache.eval_acceleration(
             p_pos[0] + eps * r_hat[0],
             p_pos[1] + eps * r_hat[1],
             p_pos[2] + eps * r_hat[2],
         );
-        let a_minus = eval_acceleration(
-            &req.potential,
+        let a_minus = cache.eval_acceleration(
             p_pos[0] - eps * r_hat[0],
             p_pos[1] - eps * r_hat[1],
             p_pos[2] - eps * r_hat[2],
@@ -1064,9 +1085,12 @@ fn generate_mock_stream(
                 p_vel[2] + sign * dv_t * t_hat[2] + dv_r * r_hat[2] + dv_z * l_hat[2],
             ];
 
-            // Integrate stream tracer to t_final using Leapfrog (fast & symplectic)
-            for _ in 0..remaining_steps {
-                step_leapfrog_f64(&req.potential, &mut pos, &mut vel, dt_gyr);
+            // Integrate stream tracer to t_final using FSAL Leapfrog (1 accel eval per step)
+            if remaining_steps > 0 {
+                let mut acc = cache.eval_acceleration(pos[0], pos[1], pos[2]);
+                for _ in 0..remaining_steps {
+                    step_leapfrog_fsal_f64(cache, &mut pos, &mut vel, &mut acc, dt_kpc_per_kms);
+                }
             }
 
             particles.push(GalaxStreamParticle {
@@ -1090,48 +1114,50 @@ fn generate_mock_stream(
 // Rotation Curve Computation
 // ============================================================================
 
-fn compute_rotation_curve(p: &GalaxPotentialConfig) -> Vec<GalaxRotationCurvePoint> {
+fn compute_rotation_curve(cache: &GalaxPotentialCache) -> Vec<GalaxRotationCurvePoint> {
     let n = 60;
     let r_min = 0.25_f64;
     let r_max = 35.0_f64;
     let mut curve = Vec::with_capacity(n);
 
+    let disk_azb = cache.disk_a_kpc + cache.disk_b2.sqrt();
+    let disk_azb2_soft2 = disk_azb * disk_azb + cache.soft2;
+
     for i in 0..n {
         let frac = (i as f64) / ((n - 1) as f64);
         let r = r_min + frac * (r_max - r_min);
+        let r2 = r * r;
 
-        let v_bulge = if p.bulge_mass_1e10 > 0.0 {
-            let p_b = GalaxPotentialConfig {
-                disk_mass_1e10: 0.0,
-                halo_mvir_1e12: 0.0,
-                ..p.clone()
-            };
-            let a = eval_acceleration(&p_b, r, 0.0, 0.0);
-            (-r * a[0]).max(0.0).sqrt()
+        let v_bulge = if cache.has_bulge {
+            let r_s = (r2 + cache.soft2).sqrt();
+            let denom = r_s + cache.bulge_a_kpc;
+            let a_x = -cache.gm_b * r / (r_s * denom * denom);
+            (-r * a_x).max(0.0).sqrt()
         } else {
             0.0
         };
 
-        let v_disk = if p.disk_mass_1e10 > 0.0 {
-            let p_d = GalaxPotentialConfig {
-                bulge_mass_1e10: 0.0,
-                halo_mvir_1e12: 0.0,
-                ..p.clone()
-            };
-            let a = eval_acceleration(&p_d, r, 0.0, 0.0);
-            (-r * a[0]).max(0.0).sqrt()
+        let v_disk = if cache.has_disk {
+            let d2 = r2 + disk_azb2_soft2;
+            let d3 = d2 * d2.sqrt();
+            let a_x = -cache.gm_d * r / d3;
+            (-r * a_x).max(0.0).sqrt()
         } else {
             0.0
         };
 
-        let v_halo = if p.halo_mvir_1e12 > 0.0 {
-            let p_h = GalaxPotentialConfig {
-                bulge_mass_1e10: 0.0,
-                disk_mass_1e10: 0.0,
-                ..p.clone()
+        let v_halo = if cache.has_halo {
+            let rt2 = r2 + cache.soft2;
+            let rt = rt2.sqrt();
+            let u = rt * cache.inv_rs;
+            let radial_over_rt = if u < 1.0e-4 {
+                cache.gm_s * cache.inv_rs3 * (0.5 - (2.0 / 3.0) * u + 0.75 * u * u)
+                    / (u.max(1.0e-12))
+            } else {
+                cache.gm_s * ((1.0 + u).ln() - u / (1.0 + u)) / (rt2 * rt)
             };
-            let a = eval_acceleration(&p_h, r, 0.0, 0.0);
-            (-r * a[0]).max(0.0).sqrt()
+            let a_x = -radial_over_rt * r;
+            (-r * a_x).max(0.0).sqrt()
         } else {
             0.0
         };
@@ -1159,7 +1185,9 @@ pub fn run_galax_toolkit(req: &GalaxToolkitRequest) -> Result<GalaxToolkitResult
     validate_request(req)?;
     let t0 = Instant::now();
 
+    let cache = GalaxPotentialCache::from_config(&req.potential);
     let dt_gyr = req.t_total_gyr / (req.n_steps as f64);
+    let dt_kpc_per_kms = dt_gyr * KMS_GYR_TO_KPC;
     let sample_stride = (req.n_steps / 320).max(1);
 
     let mut pos = [req.initial.x_kpc, req.initial.y_kpc, req.initial.z_kpc];
@@ -1175,9 +1203,19 @@ pub fn run_galax_toolkit(req: &GalaxToolkitRequest) -> Result<GalaxToolkitResult
         Dual2::c(req.initial.vy_kms),
         Dual2::c(req.initial.vz_kms),
     ];
+    let mut acc_f64 = if !req.compute_gradients && req.integrator == GalaxIntegratorKind::Leapfrog {
+        cache.eval_acceleration(pos[0], pos[1], pos[2])
+    } else {
+        [0.0; 3]
+    };
+    let mut acc_d = if req.compute_gradients && req.integrator == GalaxIntegratorKind::Leapfrog {
+        cache.eval_acceleration_dual(pos_d[0], pos_d[1], pos_d[2])
+    } else {
+        [Dual2::c(0.0); 3]
+    };
 
     let e0 = 0.5 * (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2])
-        + eval_potential_kms2(&req.potential, pos[0], pos[1], pos[2]);
+        + cache.eval_potential_kms2(pos[0], pos[1], pos[2]);
     let lz0 = pos[0] * vel[1] - pos[1] * vel[0];
     let e_scale = e0.abs().max(1.0);
     let lz_scale = lz0.abs().max(1.0);
@@ -1205,7 +1243,7 @@ pub fn run_galax_toolkit(req: &GalaxToolkitRequest) -> Result<GalaxToolkitResult
         z_max = z_max.max(pos[2].abs());
 
         let v2 = vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2];
-        let e = 0.5 * v2 + eval_potential_kms2(&req.potential, pos[0], pos[1], pos[2]);
+        let e = 0.5 * v2 + cache.eval_potential_kms2(pos[0], pos[1], pos[2]);
         let lz = pos[0] * vel[1] - pos[1] * vel[0];
         let rel_e = ((e - e0) / e_scale).abs();
         let rel_lz = ((lz - lz0) / lz_scale).abs();
@@ -1261,29 +1299,38 @@ pub fn run_galax_toolkit(req: &GalaxToolkitRequest) -> Result<GalaxToolkitResult
 
         if step < req.n_steps {
             if req.compute_gradients {
-                step_dual(req.integrator, &req.potential, &mut pos_d, &mut vel_d, dt_gyr);
+                step_dual(req.integrator, &cache, &mut pos_d, &mut vel_d, &mut acc_d, dt_gyr);
                 pos = [pos_d[0].v, pos_d[1].v, pos_d[2].v];
                 vel = [vel_d[0].v, vel_d[1].v, vel_d[2].v];
             } else {
-                step_f64(req.integrator, &req.potential, &mut pos, &mut vel, dt_gyr);
+                match req.integrator {
+                    GalaxIntegratorKind::Leapfrog => {
+                        step_leapfrog_fsal_f64(&cache, &mut pos, &mut vel, &mut acc_f64, dt_kpc_per_kms);
+                    }
+                    GalaxIntegratorKind::Yoshida4 => {
+                        step_yoshida4_f64(&cache, &mut pos, &mut vel, dt_gyr);
+                    }
+                }
             }
         }
     }
 
-    let stream_particles = generate_mock_stream(req, &full_states);
+    let stream_particles = generate_mock_stream(req, &cache, &full_states);
     let stream_length_kpc = if stream_particles.len() >= 2 {
-        let mut max_sep = 0.0_f64;
+        let mut max_sep2 = 0.0_f64;
         for i in 0..stream_particles.len() {
             let a = &stream_particles[i];
             for b in stream_particles.iter().skip(i + 1) {
-                let d = ((a.x_kpc - b.x_kpc).powi(2)
-                    + (a.y_kpc - b.y_kpc).powi(2)
-                    + (a.z_kpc - b.z_kpc).powi(2))
-                .sqrt();
-                max_sep = max_sep.max(d);
+                let dx = a.x_kpc - b.x_kpc;
+                let dy = a.y_kpc - b.y_kpc;
+                let dz = a.z_kpc - b.z_kpc;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 > max_sep2 {
+                    max_sep2 = d2;
+                }
             }
         }
-        max_sep
+        max_sep2.sqrt()
     } else {
         0.0
     };
@@ -1328,7 +1375,7 @@ pub fn run_galax_toolkit(req: &GalaxToolkitRequest) -> Result<GalaxToolkitResult
         stream_length_kpc,
     };
 
-    let rotation_curve = compute_rotation_curve(&req.potential);
+    let rotation_curve = compute_rotation_curve(&cache);
     let run_galax_py = generate_galax_python_script(req);
     let bibtex = generate_galax_bibtex();
     let runtime_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1790,5 +1837,48 @@ mod tests {
             assert_eq!(req.preset_id, id);
         }
         assert!(try_preset_request("unknown_preset_xyz").is_none());
+    }
+
+    #[test]
+    fn perf_b19_fsal_leapfrog_and_potential_cache_parity() {
+        let req = preset_request("gd1_chen25");
+        let cache = GalaxPotentialCache::from_config(&req.potential);
+        let dt_gyr = 0.002;
+        let dt_kpc_per_kms = dt_gyr * KMS_GYR_TO_KPC;
+
+        let mut pos_fsal = [req.initial.x_kpc, req.initial.y_kpc, req.initial.z_kpc];
+        let mut vel_fsal = [req.initial.vx_kms, req.initial.vy_kms, req.initial.vz_kms];
+        let mut acc_fsal = cache.eval_acceleration(pos_fsal[0], pos_fsal[1], pos_fsal[2]);
+
+        let mut pos_ref = pos_fsal;
+        let mut vel_ref = vel_fsal;
+
+        for _ in 0..400 {
+            step_leapfrog_fsal_f64(&cache, &mut pos_fsal, &mut vel_fsal, &mut acc_fsal, dt_kpc_per_kms);
+
+            // Reference non-FSAL KDK Leapfrog
+            let a0 = eval_acceleration(&req.potential, pos_ref[0], pos_ref[1], pos_ref[2]);
+            for i in 0..3 {
+                vel_ref[i] += 0.5 * dt_kpc_per_kms * a0[i];
+            }
+            for i in 0..3 {
+                pos_ref[i] += dt_kpc_per_kms * vel_ref[i];
+            }
+            let a1 = eval_acceleration(&req.potential, pos_ref[0], pos_ref[1], pos_ref[2]);
+            for i in 0..3 {
+                vel_ref[i] += 0.5 * dt_kpc_per_kms * a1[i];
+            }
+        }
+        for i in 0..3 {
+            assert!((pos_fsal[i] - pos_ref[i]).abs() < 1.0e-12);
+            assert!((vel_fsal[i] - vel_ref[i]).abs() < 1.0e-12);
+        }
+
+        // Verify rotation curve matches component-wise acceleration without cloning config
+        let rc = compute_rotation_curve(&cache);
+        let mid = &rc[rc.len() / 2];
+        let a_tot = eval_acceleration(&req.potential, mid.r_kpc, 0.0, 0.0);
+        let v_expected = (-mid.r_kpc * a_tot[0]).max(0.0).sqrt();
+        assert!((mid.v_total_kms - v_expected).abs() < 1.0e-12);
     }
 }

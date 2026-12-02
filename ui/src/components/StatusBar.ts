@@ -13,6 +13,7 @@ import { LABS_HUB_CATALOG } from '../data/labsHubCatalog';
 import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { tactileSound } from '../utils/tactileSound';
+import { renderControlGlassIcon } from '../icons/renderGlassIcons';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { GITHUB_REPO_URL } from './TopHeader';
 
@@ -421,7 +422,7 @@ export class StatusBar {
           data-tip="View simulation data provenance and BibTeX citations."
         >
           ${SB_CREDITS_ICON}
-          <span>Data Credits</span>
+          <span class="sb-btn-label">Data Credits</span>
         </button>
       </div>
     `;
@@ -683,7 +684,7 @@ export class StatusBar {
           aria-label="Toggle Position-Velocity Slit"
           data-tip-title="Toggle PV Slit Inspector"
         >
-          ${renderSbVirialIcon()}
+          ${renderControlGlassIcon('map-pv-slit', 18, 'sb-icon')}
           <span class="sb-btn-label">PV Slit</span>
         </button>
         <button
@@ -717,7 +718,7 @@ export class StatusBar {
       const isObs = this.spectraState.frameMode === 'obs';
       this.leftCtxEl.innerHTML = `
         <span class="sb-pill" data-slot="spectra-ion" data-tooltip="Active Ion and Redshift">
-          ${renderSbVoigtIcon()}
+          ${renderShellGlassIcon('status-ion-wave', 18, 'sb-icon')}
           <span>${escapeHtml(this.spectraState.activeIon)}</span>
           <span class="sb-sep" aria-hidden="true"></span>
           <span>z = ${obj.redshift.toFixed(2)}</span>
@@ -737,7 +738,7 @@ export class StatusBar {
           aria-label="Toggle Rest or Observed Wavelength Frame"
           data-tip-title="Switch Rest / Observed Frame"
         >
-          ${renderSbSyncIcon()}
+          ${renderControlGlassIcon('spec-frame-rest', 18, 'sb-icon')}
           <span class="sb-btn-label">${isObs ? 'Obs Frame' : 'Rest Frame'}</span>
         </button>
         <button
@@ -757,7 +758,7 @@ export class StatusBar {
           aria-label="Export Spectrum CSV"
           data-tip-title="Export Spectrum (CSV)"
         >
-          ${renderSbFitsIcon()}
+          ${renderShellGlassIcon('status-csv', 18, 'sb-icon')}
           <span class="sb-btn-label">Export</span>
         </button>
       `;
