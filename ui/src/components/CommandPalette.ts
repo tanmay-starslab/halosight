@@ -201,6 +201,7 @@ export interface CommandPaletteActions {
   onOpenGalpyToolkit?: () => void;
   onOpenPyigmToolkit?: () => void;
   onOpenPianistpyToolkit?: () => void;
+  onOpenAgamaToolkit?: () => void;
   onOpenLinetoolsToolkit?: () => void;
   onOpenThorToolkit?: () => void;
   onOpenGizmoFireToolkit?: () => void;
@@ -1204,6 +1205,15 @@ export class CommandPalette {
       'pianistpy toolkit dual engine anisotropy osipkov merritt cuddeford eddington df nbody ic virial jeans nfw hernquist dehnen plummer',
       31,
       () => this.extraActions.onOpenPianistpyToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Agama Action-Angle Galaxy Toolkit',
+      'Dual-Engine Toolkit — Staeckel-fudge actions (J_r, J_z, J_phi), DoublePowerLaw & QuasiIsothermal f(J) & self-consistent models',
+      'agama toolkit dual engine vasiliev action angle staeckel fudge doublepowerlaw quasiisothermal distribution function rotation curve velocity ellipsoid',
+      31,
+      () => this.extraActions.onOpenAgamaToolkit?.(),
     );
     this.pushItem(
       items,

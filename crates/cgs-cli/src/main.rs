@@ -317,6 +317,63 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Run Dual-Engine Agama Staeckel-fudge action-angle & self-consistent galactic dynamics solver.
+    Agama {
+        /// Optional preset ID (mw_mcmillan_qiso, mw_stellar_halo_dpl, thick_disk_warm, compact_elliptical_dpl).
+        #[arg(long)]
+        preset: Option<String>,
+        /// Distribution function family: quasi_isothermal or double_power_law.
+        #[arg(long, default_value = "quasi_isothermal")]
+        df_kind: String,
+        /// Hernquist bulge mass in M_sun.
+        #[arg(long, default_value_t = 9.0e9)]
+        bulge_mass_msun: f64,
+        /// Hernquist bulge scale radius in kpc.
+        #[arg(long, default_value_t = 0.7)]
+        bulge_scale_kpc: f64,
+        /// Miyamoto-Nagai disk mass in M_sun.
+        #[arg(long, default_value_t = 5.5e10)]
+        disk_mass_msun: f64,
+        /// Disk radial scale length in kpc.
+        #[arg(long, default_value_t = 3.0)]
+        disk_scale_r_kpc: f64,
+        /// Disk vertical scale height in kpc.
+        #[arg(long, default_value_t = 0.35)]
+        disk_scale_z_kpc: f64,
+        /// NFW dark halo characteristic mass in M_sun.
+        #[arg(long, default_value_t = 1.1e12)]
+        halo_mass_msun: f64,
+        /// NFW dark halo scale radius in kpc.
+        #[arg(long, default_value_t = 18.0)]
+        halo_scale_kpc: f64,
+        /// Central radial dispersion sigma_r0 in km/s (QuasiIsothermal).
+        #[arg(long, default_value_t = 95.0)]
+        sigma_r0_kms: f64,
+        /// Central vertical dispersion sigma_z0 in km/s (QuasiIsothermal).
+        #[arg(long, default_value_t = 55.0)]
+        sigma_z0_kms: f64,
+        /// Number of self-consistent iterations (1..=15).
+        #[arg(long, default_value_t = 6)]
+        n_iterations: usize,
+        /// Number of radial profile bins (16..=160).
+        #[arg(long, default_value_t = 56)]
+        n_radial: usize,
+        /// Number of mock phase-space stars to sample (64..=4000).
+        #[arg(long, default_value_t = 480)]
+        n_particles: usize,
+        /// Deterministic PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Probe local Python `agama` bridge availability instead of running a model.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+        /// Emit canonical reproducible `run_agama.py` Python script.
+        #[arg(long, default_value_t = false, conflicts_with = "json")]
+        python: bool,
+        /// Output full structured JSON payload instead of human-readable summary.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Run Dual-Engine linetools UV/optical atomic line lookup, velocity slicing, AODM, W_r & CGM AbsSystem builder.
     Linetools {
         /// Curated preset (cos_halos_lstar, dla_metal_rich, high_ion_warm_hot, mgii_outflow_doublet, weak_igm_lyman_forest).
@@ -1641,6 +1698,128 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
+        Commands::Agama {
+            preset,
+            df_kind,
+            bulge_mass_msun,
+            bulge_scale_kpc,
+            disk_mass_msun,
+            disk_scale_r_kpc,
+            disk_scale_z_kpc,
+            halo_mass_msun,
+            halo_scale_kpc,
+            sigma_r0_kms,
+            sigma_z0_kms,
+            n_iterations,
+            n_radial,
+            n_particles,
+            seed,
+            status,
+            python,
+            json,
+        } => {
+            use cgs_core::agama_toolkit::{
+                agama_presets, detect_local_agama_bridge, run_agama_toolkit, AgamaDfKind,
+                AgamaToolkitRequest,
+            };
+
+            if status {
+                let bridge = detect_local_agama_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&bridge)?);
+                } else {
+                    println!(
+                        "Agama Bridge | Native Rust: ready | Python agama: {}",
+                        bridge
+                            .agama_version
+                            .as_deref()
+                            .unwrap_or("not installed (Rust fallback active)")
+                    );
+                }
+            } else {
+                let req = if let Some(preset_id) = preset {
+                    let mut found = agama_presets()
+                        .into_iter()
+                        .find(|p| p.id == preset_id)
+                        .ok_or_else(|| format!("Unknown Agama preset: {preset_id}"))?
+                        .request;
+                    found.n_iterations = n_iterations;
+                    found.n_radial = n_radial;
+                    found.n_particles = n_particles;
+                    found.seed = seed;
+                    found
+                } else {
+                    let df = match df_kind.trim().to_ascii_lowercase().as_str() {
+                        "quasi_isothermal" | "qiso" | "quasiisothermal" => {
+                            AgamaDfKind::QuasiIsothermal
+                        }
+                        "double_power_law" | "dpl" | "doublepowerlaw" => {
+                            AgamaDfKind::DoublePowerLaw
+                        }
+                        other => {
+                            return Err(format!(
+                                "Invalid --df-kind '{other}': expected quasi_isothermal or double_power_law"
+                            )
+                            .into())
+                        }
+                    };
+                    AgamaToolkitRequest {
+                        preset_id: "custom".to_string(),
+                        df_kind: df,
+                        bulge_mass_msun,
+                        bulge_scale_kpc,
+                        disk_mass_msun,
+                        disk_scale_r_kpc,
+                        disk_scale_z_kpc,
+                        halo_mass_msun,
+                        halo_scale_kpc,
+                        sigma_r0_kms,
+                        sigma_z0_kms,
+                        n_iterations,
+                        n_radial,
+                        n_particles,
+                        seed,
+                        ..Default::default()
+                    }
+                };
+
+                let result = run_agama_toolkit(&req).map_err(|e| format!("agama: {e}"))?;
+                if python {
+                    println!("{}", result.run_agama_py);
+                } else if json {
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                } else {
+                    println!(
+                        "Agama Self-Consistent Galaxy | DF: {} | Iterations: {} | N = {} (seed {})",
+                        result.df_kind.display_name(),
+                        result.n_iterations,
+                        result.n_particles,
+                        result.seed
+                    );
+                    println!(
+                        "  v_circ(8.2 kpc) = {:.2} km/s | V_max = {:.2} km/s @ {:.2} kpc | Delta(R0) = {:.2} kpc",
+                        result.summary.v_circ_solar_kms,
+                        result.summary.v_max_kms,
+                        result.summary.r_vmax_kpc,
+                        result.summary.staeckel_delta_solar_kpc
+                    );
+                    println!(
+                        "  sigma(R, phi, z) @ R0 = ({:.1}, {:.1}, {:.1}) km/s | 2T/|W| = {:.3}",
+                        result.summary.sigma_r_solar_kms,
+                        result.summary.sigma_phi_solar_kms,
+                        result.summary.sigma_z_solar_kms,
+                        result.summary.virial_ratio_2t_over_w
+                    );
+                    println!(
+                        "  Median Actions (J_r, J_z, J_phi) = ({:.1}, {:.1}, {:.1}) kpc km/s | <e> = {:.3}",
+                        result.summary.median_j_r_kpc_kms,
+                        result.summary.median_j_z_kpc_kms,
+                        result.summary.median_j_phi_kpc_kms,
+                        result.summary.mean_eccentricity
+                    );
+                }
+            }
+        }
         Commands::Linetools {
             preset,
             z_abs,
@@ -2545,5 +2724,43 @@ mod tests {
             }
             _ => panic!("Expected Pianistpy subcommand"),
         }
+    }
+
+    #[test]
+    fn test_cli_parse_agama_subcommand() {
+        let parsed = Cli::try_parse_from([
+            "cgs",
+            "agama",
+            "--df-kind",
+            "double_power_law",
+            "--halo-mass-msun",
+            "1.5e12",
+            "--n-iterations",
+            "8",
+            "--n-particles",
+            "256",
+            "--json",
+        ])
+        .expect("agama CLI flags should parse");
+
+        match parsed.command {
+            Commands::Agama {
+                df_kind,
+                halo_mass_msun,
+                n_iterations,
+                n_particles,
+                json,
+                ..
+            } => {
+                assert_eq!(df_kind, "double_power_law");
+                assert!((halo_mass_msun - 1.5e12).abs() < 1.0);
+                assert_eq!(n_iterations, 8);
+                assert_eq!(n_particles, 256);
+                assert!(json);
+            }
+            _ => panic!("Expected Agama subcommand"),
+        }
+        assert!(Cli::try_parse_from(["cgs", "agama", "--json", "--python"]).is_err());
+        assert!(Cli::try_parse_from(["cgs", "agama", "--status", "--json"]).is_ok());
     }
 }

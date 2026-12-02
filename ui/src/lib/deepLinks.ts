@@ -260,6 +260,9 @@ const LAB_ALIAS_MAP: Readonly<Record<string, string>> = {
   'pianistpy-toolkit': 'pianistpy',
   'pianistpy-studio': 'pianistpy',
   pianist: 'pianistpy',
+  agama: 'agama',
+  'agama-toolkit': 'agama',
+  'agama-studio': 'agama',
 };
 
 export interface ParsedDeepLinkParams {

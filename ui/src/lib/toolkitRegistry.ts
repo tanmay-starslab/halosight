@@ -81,7 +81,7 @@ export interface ToolkitDeckContext {
   fitsPath?: string;
 }
 
-export const PLANNED_TOOLKIT_CAPACITY = 38;
+export const PLANNED_TOOLKIT_CAPACITY = 50;
 
 export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   {
@@ -1044,6 +1044,48 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     ],
   },
   {
+    id: 'agama',
+    name: 'Agama',
+    domain: 'dynamics',
+    domainLabel: 'Action-Angle Galactic Dynamics',
+    summary:
+      'Staeckel-fudge action-angle computation (J_r, J_z, J_phi), DoublePowerLaw & QuasiIsothermal f(J), iterative self-consistent bulge+disk+halo models, and seeded mock stars.',
+    citation: 'Vasiliev (2019), MNRAS, 482, 1525; Binney (2012), MNRAS, 426, 1324; Posti et al. (2015), MNRAS, 447, 3060',
+    bibtex: `@article{Vasiliev2019Agama,
+  author  = {Vasiliev, Eugene},
+  title   = {AGAMA: Action-based galaxy modelling architecture},
+  journal = {MNRAS},
+  year    = {2019},
+  volume  = {482},
+  number  = {2},
+  pages   = {1525--1544},
+  doi     = {10.1093/mnras/sty2672}
+}`,
+    nativeEngineLabel: 'Instant Rust Staeckel-Fudge & f(J) Solver',
+    externalCodeName: 'Agama (Oxford Galactic Dynamics)',
+    installCmd: 'pip install agama numpy scipy',
+    canonicalDeckFilename: 'run_agama.py',
+    supportsPopout: true,
+    deepLinkLabId: 'agama',
+    keywords: [
+      'agama',
+      'vasiliev',
+      'action',
+      'angle',
+      'staeckel',
+      'fudge',
+      'doublepowerlaw',
+      'quasiisothermal',
+      'distribution function',
+      'self-consistent',
+      'rotation curve',
+      'velocity ellipsoid',
+      'bulge',
+      'disk',
+      'halo',
+    ],
+  },
+  {
     id: 'linetools',
     name: 'linetools',
     domain: 'absorption-lines',
@@ -1773,6 +1815,22 @@ export function generateCanonicalDeckPreview(
         `    scale_disp=1.3,`,
         `    is_prism=True,`,
         `)`,
+      ].join('\n');
+
+    case 'agama':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge: GalacticDynamics-Oxford/Agama)`,
+        `import agama`,
+        `agama.setUnits(mass=1.0, length=1.0, velocity=1.0)`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `pot = agama.Potential(`,
+        `    dict(type="Hernquist", mass=9.0e9, scaleRadius=0.7),`,
+        `    dict(type="MiyamotoNagai", mass=5.5e10, scaleRadius=3.0, scaleHeight=0.35),`,
+        `    dict(type="NFW", mass=1.1e12, scaleRadius=18.0),`,
+        `)`,
+        `af = agama.ActionFinder(pot)`,
+        `df = agama.DistributionFunction(type="QuasiIsothermal", potential=pot, Rdisk=3.0, sigmar0=95.0, sigmaz0=55.0)`,
+        `posvel, masses = agama.GalaxyModel(pot, df, af).sample(480)`,
       ].join('\n');
 
     default:

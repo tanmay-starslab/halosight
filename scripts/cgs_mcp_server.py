@@ -44,6 +44,7 @@ _TOOLKIT_SLUG_RE = re.compile(r"^[a-z0-9_-]+$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
+    "agama",
     "arepo-sublink",
     "athena",
     "bagpipes",
@@ -542,6 +543,46 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 "payload": {
                     "type": "object",
                     "description": "Optional full JSON payload forwarded to /api/toolkits/pianistpy/run.",
+                },
+            },
+        },
+    },
+    "halosight_agama_run": {
+        "name": "halosight_agama_run",
+        "description": (
+            "Run the Dual-Engine Agama action-angle galactic dynamics solver "
+            "(Staeckel-fudge J_r/J_z/J_phi, DoublePowerLaw & QuasiIsothermal f(J), "
+            "iterative self-consistent bulge+disk+halo potential-density model, "
+            "rotation curve & velocity ellipsoid profiles, and seeded mock stars) via "
+            "POST /api/toolkits/agama/run."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {"type": "string", "description": "Optional preset ID (e.g., mw_mcmillan_qiso)."},
+                "df_kind": {
+                    "type": "string",
+                    "enum": ["quasi_isothermal", "double_power_law"],
+                    "description": "Action-based distribution function family.",
+                },
+                "bulge_mass_msun": {"type": "number", "description": "Hernquist bulge mass in M_sun."},
+                "disk_mass_msun": {"type": "number", "description": "Miyamoto-Nagai disk mass in M_sun."},
+                "halo_mass_msun": {"type": "number", "description": "NFW dark halo characteristic mass in M_sun."},
+                "disk_scale_r_kpc": {"type": "number", "description": "Disk radial scale length in kpc."},
+                "disk_scale_z_kpc": {"type": "number", "description": "Disk vertical scale height in kpc."},
+                "halo_scale_kpc": {"type": "number", "description": "NFW dark halo scale radius in kpc."},
+                "sigma_r0_kms": {"type": "number", "description": "Central radial dispersion sigma_r0 in km/s."},
+                "sigma_z0_kms": {"type": "number", "description": "Central vertical dispersion sigma_z0 in km/s."},
+                "n_iterations": {"type": "integer", "description": "Self-consistent iterations (1..15)."},
+                "n_radial": {"type": "integer", "description": "Radial profile grid points (16..160)."},
+                "n_particles": {"type": "integer", "description": "Mock phase-space stars to sample (64..4000)."},
+                "seed": {"type": "integer", "description": "Deterministic PRNG seed."},
+                "payload": {
+                    "type": "object",
+                    "description": "Optional full JSON payload forwarded to /api/toolkits/agama/run.",
                 },
             },
         },
@@ -1302,6 +1343,19 @@ class CgsMcpServer:
             if raw_payload is not None:
                 if not isinstance(raw_payload, dict):
                     return self._err(req_id, JSONRPC_INVALID_PARAMS, "halosight_pianistpy_run 'payload' must be an object")
+                payload = dict(raw_payload)
+                for k, v in arguments.items():
+                    if k != "payload" and k not in payload:
+                        payload[k] = v
+            else:
+                payload = dict(arguments)
+        elif tool_name == "halosight_agama_run":
+            http_method = "POST"
+            path = "/api/toolkits/agama/run"
+            raw_payload = arguments.get("payload")
+            if raw_payload is not None:
+                if not isinstance(raw_payload, dict):
+                    return self._err(req_id, JSONRPC_INVALID_PARAMS, "halosight_agama_run 'payload' must be an object")
                 payload = dict(raw_payload)
                 for k, v in arguments.items():
                     if k != "payload" and k not in payload:

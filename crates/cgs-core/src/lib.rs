@@ -24,6 +24,7 @@
 
 pub mod absorbers;
 pub mod adaptive_svo;
+pub mod agama_toolkit;
 pub mod agn_smbh;
 pub mod arepo_sublink_toolkit;
 pub mod athena_toolkit;
