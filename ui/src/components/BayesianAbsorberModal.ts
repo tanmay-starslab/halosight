@@ -2947,10 +2947,28 @@ export class BayesianAbsorberModal {
           : this.activeTab === 'evidence'
             ? this.evCanvas
             : this.chainsCanvas;
-    const url = canvas.toDataURL('image/png');
+    const scale = 2;
+    const baseW = Math.max(720, canvas.clientWidth || Math.round(canvas.width) || 720);
+    const baseH = Math.max(480, canvas.clientHeight || Math.round(canvas.height) || 480);
+    const off = document.createElement('canvas');
+    off.width = Math.round(baseW * scale);
+    off.height = Math.round(baseH * scale);
+    const octx = off.getContext('2d');
+    if (octx && canvas.width > 0 && canvas.height > 0) {
+      octx.setTransform(scale, 0, 0, scale, 0, 0);
+      const isLight = store.get().theme === 'light';
+      octx.fillStyle = isLight ? '#ffffff' : '#090b10';
+      octx.fillRect(0, 0, baseW, baseH);
+      const ratio = Math.min(baseW / canvas.width, baseH / canvas.height);
+      const dw = canvas.width * ratio;
+      const dh = canvas.height * ratio;
+      octx.imageSmoothingEnabled = true;
+      octx.drawImage(canvas, (baseW - dw) * 0.5, (baseH - dh) * 0.5, dw, dh);
+    }
+    const url = off.toDataURL('image/png');
     const a = document.createElement('a');
     a.href = url;
-    a.download = `halosight_bayesian_${this.activeTab}.png`;
+    a.download = `halosight_bayesian_${this.activeTab}_2x.png`;
     document.body.appendChild(a);
     a.click();
     a.remove();

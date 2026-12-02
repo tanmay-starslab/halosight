@@ -1,5 +1,6 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 
 export type GizmoFirePresetId =
@@ -1157,6 +1158,41 @@ export class GizmoFireToolkitModal {
     if (b) b.textContent = this.result.bibtex;
   }
 
+  private getCanvasPalette(): {
+    isLight: boolean;
+    bg: string;
+    axis: string;
+    title: string;
+    muted: string;
+    ref: string;
+    markerStroke: string;
+  } {
+    const isLight =
+      store.get().theme === 'light' ||
+      (typeof document !== 'undefined' &&
+        document.documentElement.getAttribute('data-theme') === 'light');
+    if (isLight) {
+      return {
+        isLight: true,
+        bg: '#ffffff',
+        axis: 'rgba(15, 23, 42, 0.34)',
+        title: '#0f172a',
+        muted: '#475569',
+        ref: '#475569',
+        markerStroke: '#0f172a',
+      };
+    }
+    return {
+      isLight: false,
+      bg: '#090e18',
+      axis: 'rgba(148, 163, 184, 0.25)',
+      title: '#e2e8f0',
+      muted: '#94a3b8',
+      ref: '#cbd5e1',
+      markerStroke: '#ffffff',
+    };
+  }
+
   private renderCanvas(): void {
     const canvas = this.overlay?.querySelector<HTMLCanvasElement>('#gf-canvas');
     const wrap = this.overlay?.querySelector<HTMLElement>('#gf-canvas-wrap');
@@ -1170,8 +1206,9 @@ export class GizmoFireToolkitModal {
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+    const pal = this.getCanvasPalette();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = '#090e18';
+    ctx.fillStyle = pal.bg;
     ctx.fillRect(0, 0, width, height);
 
     if (this.activeTab === 'sfh') {
@@ -1193,16 +1230,17 @@ export class GizmoFireToolkitModal {
     xLabel: string,
     yLabel: string,
   ): void {
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+    const pal = this.getCanvasPalette();
+    ctx.strokeStyle = pal.axis;
     ctx.lineWidth = 1;
     ctx.strokeRect(x, y, w, h);
 
-    ctx.fillStyle = '#e2e8f0';
+    ctx.fillStyle = pal.title;
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.textAlign = 'left';
     ctx.fillText(title, x + 6, y - 8);
 
-    ctx.fillStyle = '#94a3b8';
+    ctx.fillStyle = pal.muted;
     ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText(xLabel, x + w * 0.5, y + h + 26);
@@ -1346,7 +1384,7 @@ export class GizmoFireToolkitModal {
     this.drawPolyline(ctx, prof.map((p) => mapV(p.r_over_rvir, p.v_out_hot_kms)), '#fb7185', 2.0);
     this.drawPolyline(ctx, prof.map((p) => mapV(p.r_over_rvir, p.v_out_warm_kms)), '#f59e0b', 2.0);
     this.drawPolyline(ctx, prof.map((p) => mapV(p.r_over_rvir, p.v_out_cool_kms)), '#38bdf8', 2.0);
-    this.drawPolyline(ctx, prof.map((p) => mapV(p.r_over_rvir, p.v_esc_kms)), '#cbd5e1', 1.6, true);
+    this.drawPolyline(ctx, prof.map((p) => mapV(p.r_over_rvir, p.v_esc_kms)), this.getCanvasPalette().ref, 1.6, true);
 
     const y2 = y1 + panelH + gap;
     this.drawPlotFrame(
@@ -1425,7 +1463,7 @@ export class GizmoFireToolkitModal {
       ctx.beginPath();
       ctx.arc(ox, oy, 6, 0, Math.PI * 2);
       ctx.fill();
-      ctx.strokeStyle = '#ffffff';
+      ctx.strokeStyle = this.getCanvasPalette().markerStroke;
       ctx.lineWidth = 1.5;
       ctx.stroke();
     }

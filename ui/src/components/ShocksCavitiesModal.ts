@@ -1,7 +1,7 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
-import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathFormat';
+import { drawMathText, formatMathHtml, formatSciUnicode, measureMathText } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
@@ -2062,9 +2062,9 @@ export class ShocksCavitiesModal {
     ctx.font = `9.5px ${UI_MONO}`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    ctx.fillText(vmax.toExponential(1), cx + cbarW + 4, oy);
+    ctx.fillText(formatSciUnicode(vmax, 1), cx + cbarW + 4, oy);
     ctx.textBaseline = 'bottom';
-    ctx.fillText(vmin.toExponential(1), cx + cbarW + 4, oy + side);
+    ctx.fillText(formatSciUnicode(vmin, 1), cx + cbarW + 4, oy + side);
   }
 
   private drawCavityResidualMap(canvas: HTMLCanvasElement, data: XrayCavityResult): void {

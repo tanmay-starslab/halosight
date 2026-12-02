@@ -1,4 +1,6 @@
 import { API_BASE } from '../api/client';
+import { lut } from '../engine/colormaps';
+import { formatMapUnitAscii } from '../lib/fitsWorkspaceSync';
 import { copyTextToClipboard } from '../lib/kinematics';
 import {
   buildTangentWcs,
@@ -141,6 +143,18 @@ export interface Map2DDescriptor {
   diverging?: boolean;
   chMin?: number;
   chMax?: number;
+  /** Optional 2D projection axis ('xy' | 'xz' | 'yz') for snapshot-derived 2D maps. */
+  projectionAxis?: 'xy' | 'xz' | 'yz';
+  /** Optional PV extraction source: 'ifu' (default), 'snapshot' (3D GasSnapshot), or 'none' (2D FITS without velocity axis). */
+  pvSource?: 'ifu' | 'snapshot' | 'none';
+  /** Optional backend query metadata for snapshot-derived PV extraction parity with /api/maps/render. */
+  pvSnapshot?: {
+    view: 'xy' | 'xz' | 'yz';
+    field: string;
+    scale?: string;
+    demoScale?: string;
+    halfExtentKpc: number;
+  };
 }
 
 export interface StretchContext {
@@ -159,8 +173,10 @@ export interface Observatory2DInspectorOptions {
   scopeId: string;
   /** Initial stretch mode (default "asinh"). */
   initialStretch?: InspectorStretchMode;
-  /** Enable Position-Velocity (PV) slit extraction against 3D IFU cube. */
+  /** Enable Position-Velocity (PV) slit extraction against 3D IFU cube or 3D snapshot. */
   enablePvSlit?: boolean;
+  /** Hide the toolbar Export FITS button when the host header already renders one. */
+  hideExportFitsButton?: boolean;
   /** Returns true when the host modal is open (used for keyboard `F` freeze). */
   isHostOpen: () => boolean;
   /** Returns the currently active 2D map payload for X/Y profiling, region stats, and WCS. */
@@ -363,41 +379,6 @@ export function evalStretchValue(ctx: StretchContext, val: number): number {
   // DS9 Contrast & Bias transfer function
   const t = (base - ctx.bias) * ctx.contrast + 0.5;
   return Math.max(0, Math.min(1, t));
-}
-
-const PV_CMAP_MAGMA: ReadonlyArray<readonly [number, number, number]> = [
-  [8, 6, 22],
-  [54, 16, 104],
-  [132, 34, 129],
-  [208, 64, 111],
-  [250, 134, 96],
-  [253, 212, 148],
-  [252, 253, 191],
-];
-
-const PV_CMAP_CIVIDIS: ReadonlyArray<readonly [number, number, number]> = [
-  [0, 34, 78],
-  [56, 78, 110],
-  [122, 122, 120],
-  [189, 173, 102],
-  [253, 231, 55],
-];
-
-function sampleCmap(
-  stops: ReadonlyArray<readonly [number, number, number]>,
-  tRaw: number,
-): [number, number, number] {
-  const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
-  const scaled = t * (stops.length - 1);
-  const idx = Math.min(stops.length - 2, Math.floor(scaled));
-  const f = scaled - idx;
-  const a = stops[idx];
-  const b = stops[idx + 1];
-  return [
-    Math.round(a[0] + (b[0] - a[0]) * f),
-    Math.round(a[1] + (b[1] - a[1]) * f),
-    Math.round(a[2] + (b[2] - a[2]) * f),
-  ];
 }
 
 const INSPECTOR_STYLE_ID = 'cgs-obs2d-inspector-styles';
@@ -854,15 +835,16 @@ export class Observatory2DInspector {
   private yProfBuf: number[] = [];
   private pvRasterBuf: ReusableRasterBuffer | null = null;
   private pvRasterValuesRef: readonly number[] | Float32Array | null = null;
-  private pvRasterStopsRef: readonly (readonly [number, number, number])[] | null = null;
-  private readonly pvCmapLutCache = new WeakMap<
-    readonly (readonly [number, number, number])[],
-    Map<number, Uint8ClampedArray>
-  >();
+  private pvRasterCmapRef: string | null = null;
+  private readonly pvCmapLutCache = new WeakMap<object, Map<number, Uint8ClampedArray>>();
+  private readonly pvCmapKeyMap = new Map<string, object>();
 
   constructor(opts: Observatory2DInspectorOptions) {
     this.opts = opts;
-    this.redrawScheduler = createRafScheduler(() => this.opts.onRedraw());
+    this.redrawScheduler = createRafScheduler(() => {
+      this.opts.onRedraw();
+      if (this.lastPv) this.drawPvDiagram();
+    });
     this.stretch = opts.initialStretch ?? 'asinh';
     const initialWcs = opts.getActiveMap()?.wcs;
     if (initialWcs) {
@@ -934,7 +916,7 @@ export class Observatory2DInspector {
 
     this.unsubStore = store.subscribe((_st, changed) => {
       if (!this.opts.isHostOpen()) return;
-      if (changed.has('theme') || changed.has('colorblindSafe')) {
+      if (changed.has('theme') || changed.has('colorblindSafe') || changed.has('transfer')) {
         this.redrawInspectorCanvases();
       }
     });
@@ -1232,7 +1214,10 @@ export class Observatory2DInspector {
     let dragging = false;
     let startPix: [number, number] | null = null;
 
-    const toNormAndPix = (ev: MouseEvent): { nx: number; ny: number; px: number; py: number } | null => {
+    const toNormAndPix = (
+      ev: MouseEvent,
+      clampToBounds = false,
+    ): { nx: number; ny: number; px: number; py: number } | null => {
       const map = this.opts.getActiveMap();
       if (!map) return null;
       const rect = canvas.getBoundingClientRect();
@@ -1240,7 +1225,7 @@ export class Observatory2DInspector {
       const mx = ev.clientX - rect.left;
       const my = ev.clientY - rect.top;
       const m = getMapRect(rect.width, rect.height);
-      if (mx < m.x || mx > m.x + m.w || my < m.y || my > m.y + m.h) return null;
+      if (!clampToBounds && (mx < m.x || mx > m.x + m.w || my < m.y || my > m.y + m.h)) return null;
       const nx = Math.max(0, Math.min(1, (mx - m.x) / m.w));
       const ny = Math.max(0, Math.min(1, (my - m.y) / m.h));
       const px = nx * map.width;
@@ -1251,7 +1236,7 @@ export class Observatory2DInspector {
     const onPointerDown = (ev: PointerEvent) => {
       if (ev.button !== 0) return;
       onCanvasFocus?.();
-      const pt = toNormAndPix(ev);
+      const pt = toNormAndPix(ev, false);
       if (!pt) return;
 
       if (this.tool === 'cursor') {
@@ -1287,7 +1272,7 @@ export class Observatory2DInspector {
       const ev = pendingMoveEv;
       pendingMoveEv = null;
       if (!ev) return;
-      const pt = toNormAndPix(ev);
+      const pt = toNormAndPix(ev, dragging);
       if (pt) {
         this.setHoverNorm({ nx: pt.nx, ny: pt.ny });
       }
@@ -1310,7 +1295,7 @@ export class Observatory2DInspector {
       pendingMoveEv = null;
       if (!dragging || !startPix) return;
       dragging = false;
-      const pt = toNormAndPix(ev);
+      const pt = toNormAndPix(ev, true);
       const endPix: [number, number] = pt ? [pt.px, pt.py] : startPix;
       const dist = Math.hypot(endPix[0] - startPix[0], endPix[1] - startPix[1]);
       const finalReg =
@@ -1916,8 +1901,17 @@ export class Observatory2DInspector {
     if (this.tool === 'annulus') return { kind: 'annulus', cx, cy, r_inner: r * 0.55, r_outer: r };
     if (this.tool === 'box') return { kind: 'box', cx, cy, width: r * 1.8, height: r * 1.4, angle_deg: 0 };
     if (this.tool === 'slit') {
-      const half = Math.max(12, Math.round((map?.width ?? 64) * 0.34));
-      return { kind: 'slit', x0: cx - half, y0: cy, x1: cx + half, y1: cy, width_px: 3.0 };
+      const mapW = Math.max(1, map?.width ?? 64);
+      const mapH = Math.max(1, map?.height ?? 64);
+      const half = Math.max(12, Math.round(mapW * 0.34));
+      let x0 = Math.max(0, Math.min(mapW, cx - half));
+      let x1 = Math.max(0, Math.min(mapW, cx + half));
+      const y = Math.max(0, Math.min(mapH, cy));
+      if (Math.abs(x1 - x0) < 2) {
+        x0 = Math.max(0, Math.min(mapW - 4, x0));
+        x1 = Math.min(mapW, x0 + 4);
+      }
+      return { kind: 'slit', x0, y0: y, x1, y1: y, width_px: 3.0 };
     }
     return null;
   }
@@ -1962,7 +1956,7 @@ export class Observatory2DInspector {
         </select>
         <button type="button" class="obs2d-chip-btn" data-obs2d-freeze aria-pressed="false" data-tip-title="Freeze Cursor Profile" data-tip="Freeze X/Y cursor profile as gold reference." data-tip-shortcut="F">Freeze (F)</button>
         <button type="button" class="obs2d-chip-btn" data-obs2d-ds9 data-tip-title="DS9 Regions" data-tip="Import or Export SAOImage DS9 v4.1 .reg region files.">DS9 .reg</button>
-        <button type="button" class="obs2d-chip-btn" data-obs2d-export-fits data-tip-title="Export FITS (WCS)" data-tip="Download active 2D map as standards-compliant FITS 4.0 with physical kpc WCS headers (DS9 / CARTA / Astropy).">Export FITS (WCS)</button>
+        ${this.opts.hideExportFitsButton ? '' : '<button type="button" class="obs2d-chip-btn" data-obs2d-export-fits data-tip-title="Export FITS (WCS)" data-tip="Download active 2D map as standards-compliant FITS 4.0 with physical kpc WCS headers (DS9 / CARTA / Astropy).">Export FITS (WCS)</button>'}
         <button type="button" class="obs2d-chip-btn" data-obs2d-clear data-tip-title="Clear Regions" data-tip="Clear all drawn 2D regions.">Clear</button>
       </div>
 
@@ -2215,6 +2209,7 @@ export class Observatory2DInspector {
       this.stretch = this.stretchSelectEl.value as InspectorStretchMode;
       uisfx.play('select');
       this.opts.onRedraw();
+      if (this.lastPv) this.drawPvDiagram();
     });
 
     this.contrastInputEl.addEventListener('input', () => {
@@ -2227,6 +2222,7 @@ export class Observatory2DInspector {
       this.contrastInputEl.value = '1.0';
       this.contrastValEl.textContent = '1.00';
       this.opts.onRedraw();
+      if (this.lastPv) this.drawPvDiagram();
     });
 
     this.biasInputEl.addEventListener('input', () => {
@@ -2239,6 +2235,7 @@ export class Observatory2DInspector {
       this.biasInputEl.value = '0.50';
       this.biasValEl.textContent = '0.50';
       this.opts.onRedraw();
+      if (this.lastPv) this.drawPvDiagram();
     });
 
     const drawerToggle = this.toolbarEl.querySelector<HTMLButtonElement>('[data-obs2d-toggle-drawer]');
@@ -2608,15 +2605,23 @@ export class Observatory2DInspector {
     const controller = new AbortController();
     this.pvAbort = controller;
 
+    if (map?.pvSource === 'none') {
+      this.lastPv = null;
+      this.lastPvCubeName = '';
+      this.lastPvUnit = '';
+      this.pvPanelEl.classList.add('visible');
+      this.pvMetaEl.textContent =
+        'PV diagram unavailable: 2D FITS image has no velocity axis (switch to 3D Sync or IFU Cube)';
+      this.opts.onPvChange?.(null);
+      return;
+    }
+
     this.pvPanelEl.classList.add('visible');
     this.pvMetaEl.textContent = 'Extracting Position-Velocity slit...';
 
-    try {
-      const res = await fetch(`${API_BASE}/api/regions/pv-slice`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
+    const isSnapshot = map?.pvSource === 'snapshot' && Boolean(map.pvSnapshot);
+    const payload = isSnapshot && map?.pvSnapshot
+      ? {
           slit: {
             x0: slit.x0,
             y0: slit.y0,
@@ -2624,11 +2629,38 @@ export class Observatory2DInspector {
             y1: slit.y1,
             width_px: slit.width_px,
           },
+          source_mode: 'snapshot',
+          map_width: map.width,
+          map_height: map.height,
+          view: map.pvSnapshot.view,
+          half_extent_kpc: map.pvSnapshot.halfExtentKpc,
+          scale: map.pvSnapshot.scale,
+          demo_scale: map.pvSnapshot.demoScale,
+          use_demo_if_unloaded: false,
+          redshift: map.redshift ?? 0.05,
+        }
+      : {
+          slit: {
+            x0: slit.x0,
+            y0: slit.y0,
+            x1: slit.x1,
+            y1: slit.y1,
+            width_px: slit.width_px,
+          },
+          map_width: map?.width,
+          map_height: map?.height,
           use_demo_if_unloaded: true,
           redshift: map?.redshift ?? 0.05,
           ch_min: map?.chMin,
           ch_max: map?.chMax,
-        }),
+        };
+
+    try {
+      const res = await fetch(`${API_BASE}/api/regions/pv-slice`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify(payload),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = (await res.json()) as {
@@ -2672,7 +2704,7 @@ export class Observatory2DInspector {
     const st = store.get();
     const isLight = st.theme === 'light';
     const isCvd = st.colorblindSafe;
-    const stops = isCvd ? PV_CMAP_CIVIDIS : PV_CMAP_MAGMA;
+    const cmapName = isCvd ? 'cividis' : st.transfer.colormap || 'magma';
 
     ctx.fillStyle = isLight ? '#ffffff' : '#0a0d14';
     ctx.fillRect(0, 0, W, H);
@@ -2686,11 +2718,11 @@ export class Observatory2DInspector {
 
     // Rasterize PV 2D array to reusable cached offscreen canvas + ImageData with 256-entry RGB LUT
     if (!isValidImageDataDimensions(pv.n_pos, pv.n_vel)) return;
-    const pvCacheKey = `${pv.n_pos}x${pv.n_vel}|${pv.vmin}|${pv.vmax}|${this.stretch}|${this.contrast}|${this.bias}|${isCvd ? 1 : 0}`;
+    const pvCacheKey = `${pv.n_pos}x${pv.n_vel}|${pv.vmin}|${pv.vmax}|${this.stretch}|${this.contrast}|${this.bias}|${cmapName}`;
     const pvCacheHit =
       this.pvRasterBuf !== null &&
       this.pvRasterValuesRef === pv.values &&
-      this.pvRasterStopsRef === stops &&
+      this.pvRasterCmapRef === cmapName &&
       this.pvRasterBuf.cacheKey === pvCacheKey;
 
     if (!pvCacheHit) {
@@ -2708,7 +2740,16 @@ export class Observatory2DInspector {
           this.contrast,
           this.bias,
         );
-        const lut = getCachedRgbLut256(this.pvCmapLutCache, stops, (t) => sampleCmap(stops, t), 1);
+        let cmapKeyObj = this.pvCmapKeyMap.get(cmapName);
+        if (!cmapKeyObj) {
+          cmapKeyObj = { cmapName };
+          this.pvCmapKeyMap.set(cmapName, cmapKeyObj);
+        }
+        const rgbaTable = lut(cmapName);
+        const rgbLut = getCachedRgbLut256(this.pvCmapLutCache, cmapKeyObj, (t) => {
+          const idx = Math.max(0, Math.min(255, Math.round(t * 255))) * 4;
+          return [rgbaTable[idx], rgbaTable[idx + 1], rgbaTable[idx + 2]];
+        }, 1);
         const nPos = pv.n_pos;
         const nVel = pv.n_vel;
         for (let iv = 0; iv < nVel; iv++) {
@@ -2721,16 +2762,16 @@ export class Observatory2DInspector {
             const lutIdx = t <= 0 ? 0 : t >= 1 ? 255 : (t * 255 + 0.5) | 0;
             const l = lutIdx * 3;
             const p = (drawRowOff + ip) * 4;
-            data[p] = lut[l];
-            data[p + 1] = lut[l + 1];
-            data[p + 2] = lut[l + 2];
+            data[p] = rgbLut[l];
+            data[p + 1] = rgbLut[l + 1];
+            data[p + 2] = rgbLut[l + 2];
             data[p + 3] = 255;
           }
         }
         this.pvRasterBuf.ctx.putImageData(img, 0, 0);
         this.pvRasterBuf.cacheKey = pvCacheKey;
         this.pvRasterValuesRef = pv.values;
-        this.pvRasterStopsRef = stops;
+        this.pvRasterCmapRef = cmapName;
       }
     }
 
@@ -2837,16 +2878,18 @@ export class Observatory2DInspector {
     void this.lastPvCubeName;
   }
 
-  private async exportActiveMapFits(btn: HTMLButtonElement): Promise<void> {
+  async exportActiveMapFits(btn?: HTMLButtonElement | null): Promise<void> {
     const map = this.opts.getActiveMap();
     if (!map || map.width <= 0 || map.height <= 0) {
       this.opts.onNotify?.('No 2D map loaded', 'Render a map before exporting FITS');
       return;
     }
 
-    const prevLabel = btn.textContent || 'Export FITS (WCS)';
-    btn.disabled = true;
-    btn.textContent = 'Exporting FITS...';
+    const prevLabel = btn?.textContent || 'Export FITS (WCS)';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Exporting FITS...';
+    }
 
     try {
       const payloadVals = new Array<number | null>(map.width * map.height);
@@ -2855,13 +2898,18 @@ export class Observatory2DInspector {
         payloadVals[i] = v !== null && v !== undefined && Number.isFinite(v) ? v : null;
       }
 
+      const exportCelestial =
+        !map.projectionAxis && Number.isFinite(map.raDeg) && Number.isFinite(map.decDeg);
       const res = await fetch(`${API_BASE}/api/export/fits-2d`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           field: map.label || this.opts.scopeId,
           object_label: map.label || `CGS-${this.opts.scopeId}`,
-          bunit: map.unit || 'dimensionless',
+          bunit: formatMapUnitAscii(map.unit || 'dimensionless'),
+          axis: map.projectionAxis,
+          ra_deg: exportCelestial ? map.raDeg : undefined,
+          dec_deg: exportCelestial ? map.decDeg : undefined,
           nx: map.width,
           ny: map.height,
           half_extent_kpc: map.halfExtentKpc,
@@ -2893,8 +2941,10 @@ export class Observatory2DInspector {
       const msg = err instanceof Error ? err.message : String(err);
       this.opts.onNotify?.('FITS export failed', msg);
     } finally {
-      btn.disabled = false;
-      btn.textContent = prevLabel;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prevLabel;
+      }
     }
   }
 

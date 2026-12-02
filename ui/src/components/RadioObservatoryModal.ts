@@ -2,7 +2,7 @@ import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
-import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathFormat';
+import { drawMathText, formatMathHtml, formatSciUnicode, measureMathText } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import {
@@ -1331,7 +1331,7 @@ export class RadioObservatoryModal {
       const fVal = yMax * (1 - k * 0.5);
       const gy = padT + k * 0.5 * ph;
       const lbl =
-        fVal < 1e-9 ? '0' : fVal >= 10 ? fVal.toFixed(0) : fVal >= 0.1 ? fVal.toFixed(1) : fVal.toExponential(0);
+        fVal < 1e-9 ? '0' : fVal >= 10 ? fVal.toFixed(0) : fVal >= 0.1 ? fVal.toFixed(1) : formatSciUnicode(fVal, 0);
       ctx.fillText(lbl, padL - 5, gy);
     }
 

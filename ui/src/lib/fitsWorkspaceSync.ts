@@ -91,6 +91,87 @@ export function formatMapUnitUnicode(unit: string): string {
     );
 }
 
+const ASCII_UNIT_MAP: Readonly<Record<string, string>> = {
+  '₀': '0',
+  '₁': '1',
+  '₂': '2',
+  '₃': '3',
+  '₄': '4',
+  '₅': '5',
+  '₆': '6',
+  '₇': '7',
+  '₈': '8',
+  '₉': '9',
+  '⁰': '^0',
+  '¹': '^1',
+  '²': '^2',
+  '³': '^3',
+  '⁴': '^4',
+  '⁵': '^5',
+  '⁶': '^6',
+  '⁷': '^7',
+  '⁸': '^8',
+  '⁹': '^9',
+  '⁻': '^-',
+  '⁺': '^+',
+  '☉': 'sun',
+  'σ': 'sigma',
+  '°': 'deg',
+  '×': 'x',
+  '−': '-',
+  '–': '-',
+  '—': '-',
+};
+
+/** Convert a display unit string (e.g. `log₁₀(cm⁻²)`) into strict 7-bit ASCII for FITS 4.0 `BUNIT`. */
+export function formatMapUnitAscii(unit: string): string {
+  let out = '';
+  for (const ch of unit) {
+    if (Object.prototype.hasOwnProperty.call(ASCII_UNIT_MAP, ch)) {
+      out += ASCII_UNIT_MAP[ch];
+    } else {
+      const code = ch.charCodeAt(0);
+      if (code >= 0x20 && code <= 0x7e) {
+        out += ch;
+      }
+    }
+  }
+  const collapsed = out.replace(/\^\-\^/g, '^-').replace(/\^\+\^/g, '^+').trim();
+  return collapsed.length > 0 ? collapsed : 'dimensionless';
+}
+
+const ION_SPECIES_TO_STORE_FIELD: Readonly<Record<string, FieldId>> = {
+  hi: 'HI',
+  mgii: 'MgII',
+  civ: 'CIV',
+  ovi: 'OVI',
+  neviii: 'NeVIII',
+  ovii: 'OVII',
+  oviii: 'OVIII',
+};
+
+/**
+ * Map a Spectra ion identifier or label (e.g. `OVI_1032`, `O VI`, `HI_1216`, `MgII`)
+ * to the corresponding 3D View / 2D Maps `FieldId`, or `null` if no 3D field matches.
+ */
+export function mapIonToStoreField(ionCandidate: string): FieldId | null {
+  const raw = ionCandidate.trim();
+  if (!raw) return null;
+  const primary = raw.split('_')[0].replace(/\s+/g, '').toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(ION_SPECIES_TO_STORE_FIELD, primary)) {
+    return ION_SPECIES_TO_STORE_FIELD[primary];
+  }
+  // Handle labels like "O VI 1032" -> "ovi"
+  const tokens = raw.split(/\s+/);
+  if (tokens.length >= 2) {
+    const pair = `${tokens[0]}${tokens[1]}`.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(ION_SPECIES_TO_STORE_FIELD, pair)) {
+      return ION_SPECIES_TO_STORE_FIELD[pair];
+    }
+  }
+  return null;
+}
+
 /** Map a 3D View `FieldId` to the closest supported backend 2D projection field. */
 export function mapStoreFieldTo2DField(field: FieldId): Map2DFieldId {
   switch (field) {
@@ -169,16 +250,18 @@ export function resolveBackendMapIdentity(
   const snapName = typeof respSnapshotName === 'string' && respSnapshotName.trim().length > 0
     ? respSnapshotName.trim()
     : null;
-  if (isLocalSnapshot) {
+  const normSnap = snapName?.toLowerCase() ?? '';
+  const isDemoSnapshot = normSnap.startsWith('demo-');
+  if (isLocalSnapshot && !isDemoSnapshot) {
     return {
       displayObjectName: snapName ?? obj.name,
       dataSource: 'live-backend',
       snapshotName: snapName,
     };
   }
-  const normSnap = snapName?.toLowerCase() ?? '';
   const matchesObj =
     normSnap.length > 0 &&
+    !isDemoSnapshot &&
     (normSnap === obj.name.trim().toLowerCase() || normSnap === obj.id.trim().toLowerCase());
   if (matchesObj) {
     return {
@@ -199,16 +282,28 @@ export interface ProjectedRay2D {
   nx: number;
   /** Normalized vertical coordinate relative to map half-extent (may exceed [-1, 1] if off-map). */
   ny: number;
-  /** Normalized impact-parameter ring radius (`bKpc / mapHalfExtentKpc`). */
+  /** Normalized 3D impact-parameter radius (`bKpc / mapHalfExtentKpc`). */
   bNorm: number;
+  /** Normalized 2D projected impact-parameter radius (`hypot(nx, ny)`). */
+  bProjNorm: number;
+  /** Projected 2D ray direction `(dirX, dirY)` on the active plane. */
+  dirX: number;
+  dirY: number;
+  /** Projected 2D ray entry point at `-extentRatio` along the 3D ray. */
+  startNx: number;
+  startNy: number;
+  /** Projected 2D ray exit point at `+extentRatio` along the 3D ray. */
+  endNx: number;
+  endNy: number;
   /** True when `(nx, ny)` falls within `[-1, 1] x [-1, 1]` of the rendered map. */
   inBounds: boolean;
 }
 
 /**
- * Project the active 3D sightline's orthogonal impact point onto the active 2D projection plane.
- * Uses the exact same ray direction and orthogonal impact vector `(px, py, pz)` as `api/client.ts`,
- * scaled by physical `bKpc = impactB * objectHalfBoxKpc` and normalized by `mapHalfExtentKpc`.
+ * Project the active 3D sightline's orthogonal impact point and 3D ray trajectory onto the active
+ * 2D projection plane. Uses the exact same ray direction and orthogonal impact vector `(px, py, pz)`
+ * as `api/client.ts`, scaled by physical `bKpc = impactB * objectHalfBoxKpc` and normalized by
+ * `mapHalfExtentKpc`.
  */
 export function projectRayTo2DMap(
   ray: RayGeometry,
@@ -253,9 +348,28 @@ export function projectRayTo2DMap(
 
   const nx = axis === 'yz' ? by : bx;
   const ny = axis === 'xy' ? by : bz;
+  const bProjNorm = Math.hypot(nx, ny);
+  const dirX = axis === 'yz' ? dy : dx;
+  const dirY = axis === 'xy' ? dy : dz;
+  const startNx = nx - dirX * extentRatio;
+  const startNy = ny - dirY * extentRatio;
+  const endNx = nx + dirX * extentRatio;
+  const endNy = ny + dirY * extentRatio;
   const inBounds = Math.abs(nx) <= 1 && Math.abs(ny) <= 1;
 
-  return { nx, ny, bNorm, inBounds };
+  return {
+    nx,
+    ny,
+    bNorm,
+    bProjNorm,
+    dirX,
+    dirY,
+    startNx,
+    startNy,
+    endNx,
+    endNy,
+    inBounds,
+  };
 }
 
 export type Map2DDataSource = 'live-backend' | 'backend-demo' | 'procedural-fallback' | 'local-fits';

@@ -628,15 +628,18 @@ pub fn compute_acoustic_geometry(params: &CmbCosmoParams) -> CmbAcousticGeometry
     let r_baryon_star = r_coeff * a_star;
     let r_rad_star = omega_r_h2 * (1.0 + z_star) / omega_cb_h2;
 
-    // Silk diffusion damping multipole ell_D (Hu & Sugiyama 1995; Hou+13 N_eff scaling)
-    let rad_ratio =
-        (1.0 + NEFF_RAD_FACTOR * 3.046) / (1.0 + NEFF_RAD_FACTOR * p.n_eff).max(1.0);
-    let ell_d_silk = 1352.0
+    // Silk diffusion damping scale k_D = 1 / r_D (Hu & Sugiyama 1995; Hou+13):
+    // r_D^2 ~ int c da / [6 a^3 H(a) n_e sigma_T] => k_D ~ (Omega_b h^2)^0.42 * H(a_*)^(1/2),
+    // where H(a_*)^2 ~ Omega_cb h^2 * (1 + r_rad_star).
+    // At fixed (Omega_b h^2, Omega_cb h^2, H_0), larger N_eff increases H(a_*) and strictly
+    // increases k_D; at fixed theta_*, D_M shrinks ~ H(a_*)^(-1), so ell_D = k_D * D_M ~ H(a_*)^(-1/2).
+    const R_RAD_STAR_FID: f64 = 0.3201;
+    let h_star_ratio_sq =
+        (omega_cb_h2 / 0.14237) * ((1.0 + r_rad_star) / (1.0 + R_RAD_STAR_FID));
+    let k_d_silk_mpc_inv = (1352.0 / 13_872.0)
         * (p.omega_b_h2 / 0.02237).powf(0.42)
-        * (omega_cb_h2 / 0.14237).powf(0.22)
-        * (d_m_star_mpc / 13_872.0)
-        * rad_ratio.powf(0.26);
-    let k_d_silk_mpc_inv = ell_d_silk / d_m_star_mpc.max(1.0);
+        * h_star_ratio_sq.max(0.1).powf(0.25);
+    let ell_d_silk = k_d_silk_mpc_inv * d_m_star_mpc;
 
     // Primordial amplitude A_s & calibrated sigma_8 with massive neutrino growth suppression
     let a_s = p.ln10_as.exp() * 1e-10;
@@ -2240,5 +2243,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_silk_damping_k_d_increases_with_n_eff_and_no_dm_double_count() {
+        let base = CmbCosmoParams::from_preset(CmbPreset::Planck18Lcdm);
+        let mut p_low = base;
+        p_low.n_eff = 2.0;
+        let mut p_high = base;
+        p_high.n_eff = 4.5;
+
+        let g_low = compute_acoustic_geometry(&p_low);
+        let g_high = compute_acoustic_geometry(&p_high);
+
+        // At fixed (Omega_b h^2, Omega_cb h^2, H_0), larger N_eff increases H(a_*) and strictly
+        // shrinks r_D ~ H(a_*)^(-1/2), so k_D = 1/r_D must strictly INCREASE.
+        assert!(
+            g_high.k_d_silk_mpc_inv > g_low.k_d_silk_mpc_inv,
+            "k_D must increase with N_eff at fixed (Omega_b h^2, Omega_cb h^2, H_0): k_D(2.0)={:.5}, k_D(4.5)={:.5}",
+            g_low.k_d_silk_mpc_inv,
+            g_high.k_d_silk_mpc_inv
+        );
+        // Exact geometric relation ell_D = k_D * D_M(z_*)
+        assert!(
+            (g_high.ell_d_silk - g_high.k_d_silk_mpc_inv * g_high.d_m_star_mpc).abs() < 1e-9,
+            "ell_D must equal k_D * D_M(z_*)"
+        );
+
+        // At fixed theta_* (raising H_0 with N_eff), D_M shrinks ~ H(a_*)^(-1) while k_D grows ~ H(a_*)^(+1/2),
+        // so ell_D = k_D * D_M still decreases with N_eff (Hou+13) without double-counting D_M.
+        let mut p_fixed_theta = p_high;
+        // Adjust H_0 via bisection so hundred_theta_star matches g_low.hundred_theta_star
+        let mut lo = 60.0_f64;
+        let mut hi = 85.0_f64;
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            p_fixed_theta.h0 = mid;
+            let gm = compute_acoustic_geometry(&p_fixed_theta);
+            if gm.hundred_theta_star < g_low.hundred_theta_star {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let g_fixed_theta = compute_acoustic_geometry(&p_fixed_theta);
+        assert!(
+            g_fixed_theta.ell_d_silk < g_low.ell_d_silk,
+            "At fixed theta_*, increasing N_eff must still reduce ell_D (Hou+13): low={:.1}, high={:.1}",
+            g_low.ell_d_silk,
+            g_fixed_theta.ell_d_silk
+        );
     }
 }

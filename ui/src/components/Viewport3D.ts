@@ -423,6 +423,7 @@ export class Viewport3D {
     (data: { fps: number; frameMs: number; renderer: string }) => void
   >();
   private captureSeq = 0;
+  private lastColorbarRange: [number, number] | null = null;
   private pendingCaptures = new Map<
     string,
     { resolve: (dataUrl: string | null) => void; timer: number }
@@ -584,6 +585,16 @@ export class Viewport3D {
       if (changed.has('uiMode')) {
         this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
         this.updatePresetPillVisibility();
+      }
+
+      if (
+        changed.has('activeField') ||
+        changed.has('activeEmissionLine') ||
+        changed.has('renderMode') ||
+        changed.has('transfer') ||
+        changed.has('activeObject')
+      ) {
+        this.lastColorbarRange = null;
       }
 
       if (changed.has('activeField') && state.uiMode !== 'explorer') {
@@ -1237,6 +1248,15 @@ export class Viewport3D {
         store.patch({ autoOrbit: active });
       }
     } else if (msg.type === 'cgs:capture-frame-result') {
+      if (
+        Array.isArray(msg.fieldRange) &&
+        msg.fieldRange.length === 2 &&
+        Number.isFinite(Number(msg.fieldRange[0])) &&
+        Number.isFinite(Number(msg.fieldRange[1])) &&
+        Number(msg.fieldRange[1]) > Number(msg.fieldRange[0])
+      ) {
+        this.lastColorbarRange = [Number(msg.fieldRange[0]), Number(msg.fieldRange[1])];
+      }
       const reqId = typeof msg.requestId === 'string' || typeof msg.requestId === 'number'
         ? String(msg.requestId)
         : '';
@@ -1339,11 +1359,17 @@ export class Viewport3D {
         this.dopplerRayEnabled = msg.enabled;
       }
       window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
+    } else if (msg.type === 'cgs:colorbar-autorange-changed') {
+      const lo = Number(msg.lo);
+      const hi = Number(msg.hi);
+      if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
+        this.lastColorbarRange = [lo, hi];
+      }
+      window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
     } else if (
       msg.type === 'cgs:roi-mode-state' ||
       msg.type === 'cgs:depth-bounds-changed' ||
       msg.type === 'cgs:projection-changed' ||
-      msg.type === 'cgs:colorbar-autorange-changed' ||
       msg.type === 'cgs:parttype-layer-changed'
     ) {
       window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
@@ -1549,6 +1575,10 @@ export class Viewport3D {
 
   isDopplerRayEnabled(): boolean {
     return this.dopplerRayEnabled;
+  }
+
+  getActiveColorbarRange(): [number, number] | null {
+    return this.lastColorbarRange ? [this.lastColorbarRange[0], this.lastColorbarRange[1]] : null;
   }
 
   captureFrameDataUrl(timeoutMs = 5000): Promise<string | null> {

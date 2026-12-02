@@ -1449,6 +1449,7 @@ export class DiskIsmModal {
     if (!this.kinematics || !this.hih2) return;
     uisfx.play('select');
     const c = this.getThemeColors();
+    const scale = 2;
     const outW = 1600;
     const outH = 1040;
     const headH = 56;
@@ -1457,10 +1458,11 @@ export class DiskIsmModal {
     const cellH = Math.floor((outH - headH - gap * 3) / 2);
 
     const out = document.createElement('canvas');
-    out.width = outW;
-    out.height = outH;
+    out.width = outW * scale;
+    out.height = outH * scale;
     const ctx = out.getContext('2d');
     if (!ctx) return;
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
 
     ctx.fillStyle = c.bg;
     ctx.fillRect(0, 0, outW, outH);
@@ -1488,7 +1490,12 @@ export class DiskIsmModal {
       [this.ksCanvas, gap * 2 + cellW, headH + gap * 2 + cellH],
     ];
     for (const [src, x, y] of panels) {
-      ctx.drawImage(src, x, y, cellW, cellH);
+      if (src.width > 0 && src.height > 0) {
+        const ratio = Math.min(cellW / src.width, cellH / src.height);
+        const dw = src.width * ratio;
+        const dh = src.height * ratio;
+        ctx.drawImage(src, x + (cellW - dw) * 0.5, y + (cellH - dh) * 0.5, dw, dh);
+      }
       ctx.strokeStyle = c.axis;
       ctx.strokeRect(x, y, cellW, cellH);
     }
