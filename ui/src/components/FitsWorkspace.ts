@@ -29,12 +29,22 @@ import { isValidImageDataDimensions } from '../utils/canvasHiDpi';
 import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import {
+  renderControlGlassIcon,
+  type RenderGlassIconName,
+} from '../icons/renderGlassIcons';
+import {
   evalStretchValue,
   type Map2DDescriptor,
   Observatory2DInspector,
   planck18KpcPerArcsec,
   prepareStretchContext,
 } from './Observatory2DInspector';
+
+function axisGlassIcon(axis: Map2DAxisId): RenderGlassIconName {
+  if (axis === 'xz') return 'map-axis-xz';
+  if (axis === 'yz') return 'map-axis-yz';
+  return 'map-axis-xy';
+}
 
 export interface FitsWorkspaceOptions {
   onOpenIfuViewer?: (initialPath?: string) => void;
@@ -182,6 +192,23 @@ function ensureFitsWorkspaceStyles(): void {
       height: 15px;
       background: var(--border-hairline);
       flex-shrink: 0;
+    }
+    .cgs-fits-axis-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .cgs-fits-glass-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      line-height: 0;
+    }
+    .cgs-fits-btn .hs-render-glass-icon,
+    .cgs-fits-sync-pill .hs-render-glass-icon {
+      flex-shrink: 0;
+      display: block;
     }
     .cgs-fits-body {
       flex: 1 1 auto;
@@ -405,6 +432,7 @@ export class FitsWorkspace {
   private metaEl!: HTMLElement;
   private syncBtnEl!: HTMLButtonElement;
   private syncLabelEl!: HTMLElement;
+  private axisIconEl!: HTMLElement;
   private axisSelectEl!: HTMLSelectElement;
   private fieldSelectEl!: HTMLSelectElement;
   private fileInputEl!: HTMLInputElement;
@@ -515,20 +543,24 @@ export class FitsWorkspace {
             data-tip="Automatically tracks the active 3D object, field, and sightline. Click while viewing a local FITS file to return to live 3D projection."
           >
             <span class="cgs-fits-sync-dot" aria-hidden="true"></span>
+            ${renderControlGlassIcon('map-live-sync', 14)}
             <span data-slot="sync-label">Live 3D Sync</span>
           </button>
-          <select class="cgs-fits-select" data-slot="axis-select" aria-label="2D projection axis">
-            ${axisOptionsHtml}
-          </select>
+          <span class="cgs-fits-axis-group">
+            <span class="cgs-fits-glass-icon" data-slot="axis-icon">${renderControlGlassIcon(axisGlassIcon(snap.axis), 15)}</span>
+            <select class="cgs-fits-select" data-slot="axis-select" aria-label="2D projection axis">
+              ${axisOptionsHtml}
+            </select>
+          </span>
           <select class="cgs-fits-select" data-slot="field-select" aria-label="2D projection field">
             ${fieldOptionsHtml}
           </select>
           <span class="cgs-fits-action-sep" aria-hidden="true"></span>
           <button type="button" class="cgs-fits-btn" data-action="open-fits-file">Open FITS / .reg</button>
-          <button type="button" class="cgs-fits-btn" data-action="open-ifu-cube">IFU Cube</button>
+          <button type="button" class="cgs-fits-btn" data-action="open-ifu-cube">${renderControlGlassIcon('ctrl-volume', 14)}<span>IFU Cube</span></button>
           <span class="cgs-fits-action-sep" aria-hidden="true"></span>
-          <button type="button" class="cgs-fits-btn" data-action="export-fits" data-tip-title="Export FITS" data-tip="Export active 2D map as FITS with WCS headers.">Export FITS</button>
-          <button type="button" class="cgs-fits-btn" data-action="export-png" data-tip-title="Export PNG" data-tip="Save 2D map canvas as a PNG image.">PNG</button>
+          <button type="button" class="cgs-fits-btn" data-action="export-fits" data-tip-title="Export FITS" data-tip="Export active 2D map as FITS with WCS headers.">${renderControlGlassIcon('export-fits', 14)}<span>Export FITS</span></button>
+          <button type="button" class="cgs-fits-btn" data-action="export-png" data-tip-title="Export PNG" data-tip="Save 2D map canvas as a PNG image.">${renderControlGlassIcon('export-png', 14)}<span>PNG</span></button>
           <input type="file" data-slot="fits-file-input" accept=".fits,.fit,.fts,.fits.gz,.reg" hidden />
         </div>
       </div>
@@ -543,6 +575,7 @@ export class FitsWorkspace {
     this.metaEl = this.el.querySelector('[data-slot="fits-meta"]')!;
     this.syncBtnEl = this.el.querySelector('[data-action="toggle-sync-3d"]')!;
     this.syncLabelEl = this.el.querySelector('[data-slot="sync-label"]')!;
+    this.axisIconEl = this.el.querySelector('[data-slot="axis-icon"]')!;
     this.axisSelectEl = this.el.querySelector('[data-slot="axis-select"]')!;
     this.fieldSelectEl = this.el.querySelector('[data-slot="field-select"]')!;
     this.fileInputEl = this.el.querySelector('[data-slot="fits-file-input"]')!;
@@ -671,6 +704,13 @@ export class FitsWorkspace {
     }
     if (this.axisSelectEl.value !== snap.axis) {
       this.axisSelectEl.value = snap.axis;
+    }
+    if (this.axisIconEl) {
+      const iconName = axisGlassIcon(snap.axis);
+      if (this.axisIconEl.dataset.axisIcon !== iconName) {
+        this.axisIconEl.dataset.axisIcon = iconName;
+        this.axisIconEl.innerHTML = renderControlGlassIcon(iconName, 15);
+      }
     }
     if (this.fieldSelectEl.value !== snap.field) {
       this.fieldSelectEl.value = snap.field;
