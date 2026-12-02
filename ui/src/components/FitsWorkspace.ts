@@ -257,7 +257,17 @@ function ensureFitsWorkspaceStyles(): void {
         margin: 0 8px 8px;
       }
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .cgs-fits-select,
+      .cgs-fits-btn,
+      .cgs-fits-sync-pill,
+      .cgs-fits-workspace.is-loading .cgs-fits-canvas {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

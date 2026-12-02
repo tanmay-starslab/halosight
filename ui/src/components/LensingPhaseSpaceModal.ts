@@ -746,7 +746,14 @@ function ensureStyles(): void {
         max-width: 155px;
       }
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .lp-seg-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 
@@ -876,7 +883,7 @@ export class LensingPhaseSpaceModal {
         </div>
         <div class="lp-subbar" data-slot="subbar"></div>
         <div class="lp-body" data-slot="body">
-          <div class="lp-status-banner">Computing gravitational lensing maps...</div>
+          <div class="lp-status-banner" role="status" aria-live="polite">Computing gravitational lensing maps...</div>
         </div>
       </div>
     `;
@@ -1132,7 +1139,7 @@ export class LensingPhaseSpaceModal {
     const seq = ++this.reqSeq;
     this.errorMsg = null;
     if (!this.lensingData) {
-      this.bodyEl.innerHTML = `<div class="lp-status-banner">Solving 2D FFT gravitational lensing potential and ray-tracing arcs...</div>`;
+      this.bodyEl.innerHTML = `<div class="lp-status-banner" role="status" aria-live="polite">Solving 2D FFT gravitational lensing potential and ray-tracing arcs...</div>`;
     }
     try {
       const resp = await fetch(`${API_BASE}/api/lensing/analyze`, {
@@ -1156,7 +1163,7 @@ export class LensingPhaseSpaceModal {
     } catch (e) {
       if (seq !== this.reqSeq) return;
       this.errorMsg = e instanceof Error ? e.message : String(e);
-      this.bodyEl.innerHTML = `<div class="lp-status-banner">Lensing computation failed: ${escapeHtml(this.errorMsg)}</div>`;
+      this.bodyEl.innerHTML = `<div class="lp-status-banner" role="alert" aria-live="polite">Lensing computation failed: ${escapeHtml(this.errorMsg)}</div>`;
     }
   }
 
@@ -1193,7 +1200,7 @@ export class LensingPhaseSpaceModal {
     const seq = ++this.reqSeq;
     this.errorMsg = null;
     if (!this.phaseData) {
-      this.bodyEl.innerHTML = `<div class="lp-status-banner">Projecting cluster satellites into Rhee+17 phase space...</div>`;
+      this.bodyEl.innerHTML = `<div class="lp-status-banner" role="status" aria-live="polite">Projecting cluster satellites into Rhee+17 phase space...</div>`;
     }
     try {
       const resp = await fetch(`${API_BASE}/api/phase-space/analyze`, {
@@ -1215,7 +1222,7 @@ export class LensingPhaseSpaceModal {
     } catch (e) {
       if (seq !== this.reqSeq) return;
       this.errorMsg = e instanceof Error ? e.message : String(e);
-      this.bodyEl.innerHTML = `<div class="lp-status-banner">Phase-space analysis failed: ${escapeHtml(this.errorMsg)}</div>`;
+      this.bodyEl.innerHTML = `<div class="lp-status-banner" role="alert" aria-live="polite">Phase-space analysis failed: ${escapeHtml(this.errorMsg)}</div>`;
     }
   }
 

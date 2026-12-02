@@ -868,12 +868,23 @@ export class StellarEvoModal {
       this.showRadiusLines = c;
     });
 
-    this.clusterTableBodyEl.addEventListener('click', (e) => {
-      const tr = (e.target as HTMLElement).closest<HTMLTableRowElement>('tr[data-preset]');
+    const activateClusterRow = (target: EventTarget | null) => {
+      const tr = (target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-preset]');
       if (!tr) return;
       const pid = tr.dataset.preset as GaiaClusterPresetId | undefined;
       if (pid && CLUSTER_DEFAULTS[pid]) {
         this.applyClusterPreset(pid);
+      }
+    };
+    this.clusterTableBodyEl.addEventListener('click', (e) => {
+      activateClusterRow(e.target);
+    });
+    this.clusterTableBodyEl.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        const tr = (e.target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-preset]');
+        if (!tr) return;
+        e.preventDefault();
+        activateClusterRow(tr);
       }
     });
 
@@ -1098,7 +1109,7 @@ export class StellarEvoModal {
       .map((row) => {
         const active = row.preset_id === d.preset_id ? 'stevo-row-highlight' : '';
         return `
-          <tr class="stevo-bench-click ${active}" data-preset="${escapeHtml(row.preset_id)}">
+          <tr class="stevo-bench-click ${active}" data-preset="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${Boolean(active)}">
             <td><strong>${escapeHtml(row.name)}</strong></td>
             <td>${escapeHtml(row.cluster_type)}</td>
             <td class="mono">${formatAgeLabel(row.age_gyr)}</td>

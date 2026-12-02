@@ -419,7 +419,7 @@ export class RemoteComputeModal {
           </aside>
 
           <main class="rcm-main">
-            <div class="rcm-error-banner" data-slot="error-banner" hidden></div>
+            <div class="rcm-error-banner" data-slot="error-banner" role="alert" aria-live="polite" hidden></div>
 
             <section class="rcm-panel">
               <div class="rcm-panel-head">
@@ -1142,7 +1142,7 @@ export class RemoteComputeModal {
     this.probeStripEl.innerHTML = `
       <div class="rcm-probe-ok">
         <div class="rcm-probe-head">
-          <span class="rcm-probe-status">Reachable (${p.probe_ms} ms)</span>
+          <span class="rcm-probe-status" role="status" aria-live="polite">Reachable (${p.probe_ms} ms)</span>
           <span class="rcm-probe-host">${escHtml(p.hostname)} (${escHtml(p.os)})</span>
           <span class="rcm-sched-tag">Detected: ${escHtml(SCHEDULER_LABELS[p.scheduler])}</span>
         </div>

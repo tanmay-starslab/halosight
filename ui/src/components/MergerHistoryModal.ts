@@ -508,7 +508,15 @@ function ensureMergerHistoryStyles(): void {
         grid-template-columns: minmax(0, 1.35fr) minmax(260px, 1fr);
       }
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .mh-preset-btn,
+      .mh-action-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

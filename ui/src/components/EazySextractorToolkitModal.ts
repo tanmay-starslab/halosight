@@ -816,7 +816,7 @@ export class EazySextractorToolkitModal {
         </label>
         <button type="button" class="ezs-btn" id="ezs-run-btn">${this.loading ? 'Solving...' : 'Run EAZY'}</button>
       </div>
-      ${this.errorMsg ? `<div class="ezs-status error">${escapeHtml(this.errorMsg)}</div>` : ''}
+      ${this.errorMsg ? `<div class="ezs-status error" role="alert" aria-live="polite">${escapeHtml(this.errorMsg)}</div>` : ''}
       <div class="ezs-kpi-grid">
         <div class="ezs-kpi">
           <div class="ezs-kpi-label">z<sub>peak</sub></div>
@@ -955,7 +955,7 @@ export class EazySextractorToolkitModal {
         </div>
         <button type="button" class="ezs-btn" id="ezs-sep-run">${this.loading ? 'Extracting...' : 'Extract Sources'}</button>
       </div>
-      ${this.errorMsg ? `<div class="ezs-status error">${escapeHtml(this.errorMsg)}</div>` : ''}
+      ${this.errorMsg ? `<div class="ezs-status error" role="alert" aria-live="polite">${escapeHtml(this.errorMsg)}</div>` : ''}
       <div class="ezs-kpi-grid">
         <div class="ezs-kpi">
           <div class="ezs-kpi-label">Detected Sources</div>

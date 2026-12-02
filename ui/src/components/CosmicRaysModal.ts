@@ -614,7 +614,14 @@ function ensureCosmicRaysStyles(): void {
       color: var(--emerald);
       font-variant-numeric: tabular-nums;
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .cr-card {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 
