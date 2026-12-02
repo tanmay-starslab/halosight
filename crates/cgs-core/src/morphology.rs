@@ -133,29 +133,7 @@ pub struct MorphologyAnalysisResponse {
     pub population: Vec<PopulationGalaxyPoint>,
 }
 
-/// Deterministic SplitMix64 PRNG for reproducible synthetic optical cutouts & population clouds.
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    fn next_f64(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
-    }
-    fn next_gauss(&mut self) -> f64 {
-        let u1 = self.next_f64().max(1e-12);
-        let u2 = self.next_f64();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
+use crate::math_util::SplitMix64;
 
 /// Bilinear sample of a 2D `f32` image (`0.0` outside bounds).
 #[inline]
@@ -1567,12 +1545,12 @@ fn build_population_cloud(
                     let gini = gini_c
                         .and_then(|c| c.get(i).copied())
                         .filter(|v| v.is_finite())
-                        .unwrap_or_else(|| 0.50 + 0.07 * rng.next_gauss())
+                        .unwrap_or_else(|| 0.50 + 0.07 * rng.next_normal())
                         .clamp(0.32, 0.72);
                     let m20 = m20_c
                         .and_then(|c| c.get(i).copied())
                         .filter(|v| v.is_finite())
-                        .unwrap_or_else(|| -1.75 + 0.35 * rng.next_gauss())
+                        .unwrap_or_else(|| -1.75 + 0.35 * rng.next_normal())
                         .clamp(-2.65, -0.45);
                     let gr = gr_c
                         .and_then(|c| c.get(i).copied())
@@ -1581,15 +1559,15 @@ fn build_population_cloud(
                     let uv = uv_c
                         .and_then(|c| c.get(i).copied())
                         .filter(|v| v.is_finite())
-                        .unwrap_or_else(|| (0.42 + 1.85 * gr + 0.12 * rng.next_gauss()).clamp(0.35, 2.35));
+                        .unwrap_or_else(|| (0.42 + 1.85 * gr + 0.12 * rng.next_normal()).clamp(0.35, 2.35));
                     let vj = vj_c
                         .and_then(|c| c.get(i).copied())
                         .filter(|v| v.is_finite())
-                        .unwrap_or_else(|| (0.35 + 1.05 * gr + 0.18 * rng.next_gauss()).clamp(0.10, 2.10));
+                        .unwrap_or_else(|| (0.35 + 1.05 * gr + 0.18 * rng.next_normal()).clamp(0.10, 2.10));
                     let mr = mr_c
                         .and_then(|c| c.get(i).copied())
                         .filter(|v| v.is_finite())
-                        .unwrap_or_else(|| (-20.4 - 2.2 * gr + 0.6 * rng.next_gauss()).clamp(-23.5, -17.5));
+                        .unwrap_or_else(|| (-20.4 - 2.2 * gr + 0.6 * rng.next_normal()).clamp(-23.5, -17.5));
                     let sn = sn_c
                         .and_then(|c| c.get(i).copied())
                         .filter(|v| v.is_finite())
@@ -1625,38 +1603,38 @@ fn build_population_cloud(
             // Star-forming disk locus (blue cloud + dusty SF tail)
             let dusty = rng.next_f64() < 0.22;
             let vj = if dusty {
-                1.25 + 0.34 * rng.next_gauss()
+                1.25 + 0.34 * rng.next_normal()
             } else {
-                0.72 + 0.28 * rng.next_gauss()
+                0.72 + 0.28 * rng.next_normal()
             }
             .clamp(0.15, 2.05);
-            let uv = (0.48 + 0.72 * vj + 0.14 * rng.next_gauss()).clamp(0.32, 1.85);
-            let gini = (0.47 + 0.042 * rng.next_gauss()).clamp(0.36, 0.57);
-            let m20 = (-1.78 + 0.21 * rng.next_gauss()).clamp(-2.35, -1.20);
-            let mr = (-20.4 - 1.15 * vj + 0.65 * rng.next_gauss()).clamp(-22.6, -18.0);
-            let gr = (0.34 + 0.22 * vj + 0.055 * rng.next_gauss()).clamp(0.24, 0.72);
-            let sn = (1.15 + 0.38 * rng.next_gauss()).clamp(0.6, 2.2);
+            let uv = (0.48 + 0.72 * vj + 0.14 * rng.next_normal()).clamp(0.32, 1.85);
+            let gini = (0.47 + 0.042 * rng.next_normal()).clamp(0.36, 0.57);
+            let m20 = (-1.78 + 0.21 * rng.next_normal()).clamp(-2.35, -1.20);
+            let mr = (-20.4 - 1.15 * vj + 0.65 * rng.next_normal()).clamp(-22.6, -18.0);
+            let gr = (0.34 + 0.22 * vj + 0.055 * rng.next_normal()).clamp(0.24, 0.72);
+            let sn = (1.15 + 0.38 * rng.next_normal()).clamp(0.6, 2.2);
             (gini, m20, uv, vj, mr, gr, sn)
         } else if u < 0.88 {
             // Quiescent early-type E/S0 red sequence (inside Williams+09 UVJ wedge)
-            let vj = (1.12 + 0.18 * rng.next_gauss()).clamp(0.68, 1.54);
-            let uv = (1.88 + 0.16 * rng.next_gauss()).clamp(1.45, 2.28);
-            let gini = (0.59 + 0.036 * rng.next_gauss()).clamp(0.51, 0.69);
-            let m20 = (-2.12 + 0.18 * rng.next_gauss()).clamp(-2.62, -1.65);
-            let mr = (-21.65 + 0.68 * rng.next_gauss()).clamp(-23.4, -19.8);
-            let gr = (0.78 + 0.045 * rng.next_gauss()).clamp(0.66, 0.92);
-            let sn = (3.85 + 0.75 * rng.next_gauss()).clamp(2.2, 5.8);
+            let vj = (1.12 + 0.18 * rng.next_normal()).clamp(0.68, 1.54);
+            let uv = (1.88 + 0.16 * rng.next_normal()).clamp(1.45, 2.28);
+            let gini = (0.59 + 0.036 * rng.next_normal()).clamp(0.51, 0.69);
+            let m20 = (-2.12 + 0.18 * rng.next_normal()).clamp(-2.62, -1.65);
+            let mr = (-21.65 + 0.68 * rng.next_normal()).clamp(-23.4, -19.8);
+            let gr = (0.78 + 0.045 * rng.next_normal()).clamp(0.66, 0.92);
+            let sn = (3.85 + 0.75 * rng.next_normal()).clamp(2.2, 5.8);
             (gini, m20, uv, vj, mr, gr, sn)
         } else {
             // Interacting / Major Merger population (Lotz+08 Merger region)
-            let m20 = (-0.98 + 0.24 * rng.next_gauss()).clamp(-1.42, -0.45);
+            let m20 = (-0.98 + 0.24 * rng.next_normal()).clamp(-1.42, -0.45);
             let min_g = -0.14 * m20 + 0.35;
-            let gini = (min_g + 0.055 + 0.035 * rng.next_gauss().abs()).clamp(min_g, 0.70);
-            let vj = (1.15 + 0.32 * rng.next_gauss()).clamp(0.45, 1.95);
-            let uv = (1.18 + 0.32 * rng.next_gauss()).clamp(0.65, 1.95);
-            let mr = (-21.4 + 0.75 * rng.next_gauss()).clamp(-23.1, -19.4);
-            let gr = (0.56 + 0.12 * rng.next_gauss()).clamp(0.32, 0.84);
-            let sn = (2.1 + 0.85 * rng.next_gauss()).clamp(0.8, 4.4);
+            let gini = (min_g + 0.055 + 0.035 * rng.next_normal().abs()).clamp(min_g, 0.70);
+            let vj = (1.15 + 0.32 * rng.next_normal()).clamp(0.45, 1.95);
+            let uv = (1.18 + 0.32 * rng.next_normal()).clamp(0.65, 1.95);
+            let mr = (-21.4 + 0.75 * rng.next_normal()).clamp(-23.1, -19.4);
+            let gr = (0.56 + 0.12 * rng.next_normal()).clamp(0.32, 0.84);
+            let sn = (2.1 + 0.85 * rng.next_normal()).clamp(0.8, 4.4);
             (gini, m20, uv, vj, mr, gr, sn)
         };
 
@@ -1955,6 +1933,7 @@ mod tests {
             },
             stars: Some(stars.clone()),
             black_holes: None,
+            element_abundances: None,
         };
 
         let expected_tau_v_tot = 5.85 * sigma_dust_msun_pc2; // 0.585

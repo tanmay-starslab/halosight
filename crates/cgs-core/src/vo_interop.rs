@@ -155,25 +155,7 @@ pub fn escape_xml(input: &str) -> String {
 
 /// Escape text safely for LaTeX / AASTeX (`\`, `{`, `}`, `$`, `&`, `#`, `_`, `%`, `~`, `^`).
 pub fn escape_latex(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 16);
-    for ch in input.chars() {
-        match ch {
-            '\\' => out.push_str("\\textbackslash{}"),
-            '{' => out.push_str("\\{"),
-            '}' => out.push_str("\\}"),
-            '$' => out.push_str("\\$"),
-            '&' => out.push_str("\\&"),
-            '#' => out.push_str("\\#"),
-            '_' => out.push_str("\\_"),
-            '%' => out.push_str("\\%"),
-            '~' => out.push_str("\\textasciitilde{}"),
-            '^' => out.push_str("\\textasciicircum{}"),
-            '\n' | '\r' | '\t' => out.push(' '),
-            c if c.is_control() => {}
-            other => out.push(other),
-        }
-    }
-    out
+    crate::text_util::escape_latex(input)
 }
 
 /// Unescape standard XML entities and numeric character references in O(N) time.

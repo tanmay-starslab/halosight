@@ -3,6 +3,10 @@
  * variable-width LZW compression) and Store-mode ZIP builder for crisp PNG frame bundles.
  */
 
+import { crc32, downloadBlob } from './binaryExport';
+
+export { downloadBlob };
+
 const GIF89A_HEADER = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61]; // "GIF89a"
 
 /**
@@ -234,26 +238,6 @@ export function encodeAnimatedGif89a(
 // Zero-Dependency Store-Mode ZIP Archive Builder (for crisp numbered PNG frame bundles)
 // ================================================================================================
 
-const CRC32_TABLE: Uint32Array = (() => {
-  const tbl = new Uint32Array(256);
-  for (let i = 0; i < 256; i++) {
-    let c = i;
-    for (let k = 0; k < 8; k++) {
-      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    tbl[i] = c >>> 0;
-  }
-  return tbl;
-})();
-
-function crc32(data: Uint8Array): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < data.length; i++) {
-    crc = CRC32_TABLE[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}
-
 export interface ZipEntryInput {
   name: string;
   data: Uint8Array;
@@ -342,15 +326,4 @@ export function buildZipArchive(entries: ZipEntryInput[]): Uint8Array {
   }
   out.set(new Uint8Array(eocd), pos);
   return out;
-}
-
-export function downloadBlob(filename: string, blob: Blob): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1500);
 }

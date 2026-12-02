@@ -39,7 +39,7 @@ export interface PersistedWorkspaceState {
   colorblindSafe?: boolean;
 }
 
-function isValidScale(v: unknown): v is ScaleId {
+export function isValidScale(v: unknown): v is ScaleId {
   return v === 'ISM' || v === 'CGM' || v === 'ICM' || v === 'IGM';
 }
 
@@ -47,7 +47,7 @@ function isValidLayout(v: unknown): v is LayoutMode {
   return v === 'split' || v === '3d' || v === 'spectra';
 }
 
-function isValidTheme(v: unknown): v is ThemeMode {
+export function isValidTheme(v: unknown): v is ThemeMode {
   return v === 'dark' || v === 'light';
 }
 

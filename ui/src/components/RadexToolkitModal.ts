@@ -1,7 +1,8 @@
-import { triggerBlobDownload } from '../lib/exportUtils';
+import { copyTextToClipboard, triggerBlobDownload } from '../lib/exportUtils';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { API_BASE } from '../api/client';
-import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
+import { prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { UI_SANS, UI_MONO } from '../utils/typography';
@@ -275,6 +276,14 @@ export class RadexToolkitModal {
     document.body.appendChild(this.el);
   }
 
+  private readonly handleKeyDown = (e: KeyboardEvent): void => {
+    if (!e.defaultPrevented && this.openState && !this.popoutMode && e.key === 'Escape') {
+      consumeEscapeEvent(e);
+      uisfx.play('popover-close');
+      this.close();
+    }
+  };
+
   public isOpen(): boolean {
     return this.openState;
   }
@@ -293,6 +302,9 @@ export class RadexToolkitModal {
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.toggle('toolkit-popout-overlay', this.popoutMode);
     this.openState = true;
+    if (typeof document !== 'undefined') {
+      document.addEventListener('keydown', this.handleKeyDown);
+    }
     this.syncControlsFromConfig();
     const dialog = this.el.querySelector<HTMLElement>('.radex-modal-card, .modal-card') ?? this.el;
     if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
@@ -310,6 +322,9 @@ export class RadexToolkitModal {
   public close(): void {
     if (!this.openState) return;
     this.openState = false;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('keydown', this.handleKeyDown);
+    }
     this.el.hidden = true;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
@@ -322,6 +337,9 @@ export class RadexToolkitModal {
   }
 
   public destroy(): void {
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('keydown', this.handleKeyDown);
+    }
     this.clearPendingWork();
     this.unsubTheme?.();
     this.unsubTheme = null;
@@ -871,18 +889,14 @@ export class RadexToolkitModal {
   }
 
   private drawSledCanvas(res: RadexRunResponse): void {
-    const canvas = this.sledCanvas;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const cssW = Math.max(320, Math.round(rect.width || 640));
-    const cssH = Math.max(220, Math.round(rect.height || 260));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(cssW * dpr);
-    canvas.height = Math.round(cssH * dpr);
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const setup = prepareHiDpiCanvas(this.sledCanvas, {
+      minW: 320,
+      minH: 220,
+      fallbackW: 640,
+      fallbackH: 260,
+    });
+    if (!setup) return;
+    const { ctx, w: cssW, h: cssH } = setup;
 
     const isLight = store.get().theme === 'light';
     const bg = isLight ? '#f8fafc' : '#0f172a';
@@ -1030,18 +1044,14 @@ export class RadexToolkitModal {
   }
 
   private drawDiagnosticsCanvas(res: RadexRunResponse): void {
-    const canvas = this.diagCanvas;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const cssW = Math.max(320, Math.round(rect.width || 640));
-    const cssH = Math.max(320, Math.round(rect.height || 360));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(cssW * dpr);
-    canvas.height = Math.round(cssH * dpr);
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const setup = prepareHiDpiCanvas(this.diagCanvas, {
+      minW: 320,
+      minH: 320,
+      fallbackW: 640,
+      fallbackH: 360,
+    });
+    if (!setup) return;
+    const { ctx, w: cssW, h: cssH } = setup;
 
     const isLight = store.get().theme === 'light';
     const bg = isLight ? '#f8fafc' : '#0f172a';

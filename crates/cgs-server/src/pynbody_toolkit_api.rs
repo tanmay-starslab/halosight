@@ -5,7 +5,7 @@
 //!   kinematic circularity j_z/j_circ decomposition, radial density/rotation-curve/Toomre-Q/SFR
 //!   profiles, Tangos merger-tree tracks, and canonical `run_pynbody_tangos.py` + BibTeX export.
 
-use crate::pyneb_toolkit_api::{run_bounded_command, TOOLKIT_PROBE_MAX_STDOUT_BYTES};
+use crate::api_helpers::probe_python_stdout;
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -24,25 +24,12 @@ const STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
 static STATUS_CACHE: OnceLock<tokio::sync::Mutex<Option<(Instant, PynbodyBridgeStatus)>>> =
     OnceLock::new();
 
-async fn probe_python_with_timeout(
-    program: &str,
-    args: &[&str],
-    timeout: Duration,
-) -> Option<PynbodyBridgeStatus> {
-    let output = run_bounded_command(program, args, timeout, TOOLKIT_PROBE_MAX_STDOUT_BYTES, 0)
-        .await
-        .ok()?;
-    if output.stdout_truncated || !output.status.success() {
-        return None;
-    }
-    parse_bridge_probe_output(&output.stdout)
-}
-
 /// Safely probe local Python environment for optional `pynbody` and `tangos` packages
 /// with a strict subprocess timeout so hung interpreters cannot stall Tokio workers.
 pub async fn detect_local_pynbody_status_async() -> PynbodyBridgeStatus {
-    probe_python_with_timeout("python3", &["-I", "-c", PYNBODY_PROBE_CODE], PROBE_TIMEOUT)
+    probe_python_stdout("python3", &["-I", "-c", PYNBODY_PROBE_CODE], PROBE_TIMEOUT)
         .await
+        .and_then(|stdout| parse_bridge_probe_output(&stdout))
         .unwrap_or_else(fallback_native_bridge_status)
 }
 
@@ -187,7 +174,7 @@ mod tests {
     #[tokio::test]
     async fn status_probe_enforces_subprocess_timeout() {
         let start = std::time::Instant::now();
-        let res = super::probe_python_with_timeout(
+        let res = super::probe_python_stdout(
             "python3",
             &["-I", "-c", "import time; time.sleep(10)"],
             std::time::Duration::from_millis(120),

@@ -8,6 +8,8 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { formatFinite } from '../utils/safeFormat';
+export { formatFinite };
 export type SimulationFormat = 'tipsy' | 'gadget' | 'ramses' | 'arepo';
 export type AlignmentMode = 'face_on' | 'edge_on' | 'principal_axes';
 
@@ -244,11 +246,6 @@ export function resolvePynbodyPresetParams(
   if (fromServer) return { ...fromServer.params };
   const fromBuiltIn = PYNBODY_PRESET_PARAMS[presetId];
   return fromBuiltIn ? { ...fromBuiltIn } : null;
-}
-
-export function formatFinite(n: number | null | undefined, digits = 2, fallback = 'N/A'): string {
-  if (typeof n !== 'number' || !Number.isFinite(n)) return fallback;
-  return n < 0 ? `\u2212${Math.abs(n).toFixed(digits)}` : n.toFixed(digits);
 }
 
 export interface PynbodyToolkitModalOptions {

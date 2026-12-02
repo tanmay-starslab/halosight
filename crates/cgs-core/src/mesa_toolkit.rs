@@ -64,14 +64,7 @@ pub const MESA_BIBTEX: &str = r#"@ARTICLE{Paxton2011ApJS..192....3P,
           doi = {10.3847/1538-4365/ab2241}
 }"#;
 
-#[inline]
-fn finite_clamp(val: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
-    if val.is_finite() {
-        val.clamp(lo, hi)
-    } else {
-        fallback.clamp(lo, hi)
-    }
-}
+use crate::math_util::finite_clamp;
 
 /// Sanitize any user-supplied identifier strictly to `[A-Za-z0-9_-]` (max 48 chars)
 /// so exported `inlist_project` and `run_mesa.sh` files are immune to injection.

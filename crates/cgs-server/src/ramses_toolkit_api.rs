@@ -6,6 +6,7 @@
 //! - `GET  /api/toolkits/ramses/status`: returns cached (`60s` TTL), bounded-timeout (`<= 2.5s`),
 //!   path-free local bridge status for `ramses`, `pymses`, and `yt`.
 
+use crate::api_helpers::{bad_request, internal_error};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -36,22 +37,6 @@ struct RamsesPatchFields {
     eps_star_base: Option<f64>,
     rt_enabled: Option<bool>,
     mhd_enabled: Option<bool>,
-}
-
-fn bad_request(msg: impl Into<String>) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(serde_json::json!({ "error": msg.into() })),
-    )
-        .into_response()
-}
-
-fn internal_error(msg: impl Into<String>) -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({ "error": msg.into() })),
-    )
-        .into_response()
 }
 
 /// Handler for `GET /api/toolkits/ramses/status`.

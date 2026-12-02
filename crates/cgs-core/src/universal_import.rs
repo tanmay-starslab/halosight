@@ -1092,32 +1092,7 @@ pub fn import_formats_catalog() -> ImportFormatsCatalog {
     }
 }
 
-/// Deterministic SplitMix64 PRNG for built-in multi-code synthetic fixtures.
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn next_f64(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
-    }
-
-    fn normal(&mut self) -> f64 {
-        let u1 = self.next_f64().max(1e-12);
-        let u2 = self.next_f64();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
+use crate::math_util::SplitMix64;
 
 /// Returns `true` if `text` contains a standalone `Grid<digits>` token (e.g. `Grid00000001`,
 /// `Grid00010000`), bounded on both sides by non-alphanumeric / non-underscore characters.
@@ -3931,6 +3906,7 @@ pub fn convert_to_gas_snapshot(
         dust_msun: Vec::new(),
         stars,
         black_holes: None,
+        element_abundances: None,
     };
 
     let diagnostics = ImportDiagnostics {
@@ -4331,13 +4307,13 @@ fn build_swift_eagle_fixture_json(n: usize, seed: u64) -> String {
 
         let v_rot = 195.0 * (r_phys_kpc / (r_phys_kpc + 12.0));
         vels.push([
-            -v_rot * phi.sin() + 35.0 * rng.normal(),
-            v_rot * phi.cos() + 35.0 * rng.normal(),
-            45.0 * rng.normal(),
+            -v_rot * phi.sin() + 35.0 * rng.next_normal(),
+            v_rot * phi.cos() + 35.0 * rng.next_normal(),
+            45.0 * rng.next_normal(),
         ]);
 
         let nh_phys = if is_cool_cloud {
-            10.0_f64.powf(-2.1 + 0.65 * rng.normal()).clamp(1e-4, 0.5)
+            10.0_f64.powf(-2.1 + 0.65 * rng.next_normal()).clamp(1e-4, 0.5)
         } else {
             (0.04 * (r_phys_kpc / 25.0 + 0.35).powf(-1.9) * (0.7 + 0.6 * rng.next_f64()))
                 .clamp(2e-6, 0.08)
@@ -4347,9 +4323,9 @@ fn build_swift_eagle_fixture_json(n: usize, seed: u64) -> String {
         dens.push(rho_phys_cgs * a.powi(3) / u_rho);
 
         let t_phys = if is_cool_cloud {
-            10.0_f64.powf(4.25 + 0.25 * rng.normal()).clamp(6e3, 8e4)
+            10.0_f64.powf(4.25 + 0.25 * rng.next_normal()).clamp(6e3, 8e4)
         } else {
-            10.0_f64.powf(6.15 - 0.22 * (r_phys_kpc / 120.0) + 0.20 * rng.normal())
+            10.0_f64.powf(6.15 - 0.22 * (r_phys_kpc / 120.0) + 0.20 * rng.next_normal())
                 .clamp(1.2e5, 8e6)
         };
         let u_cgs = temp_k_to_internal_energy_cgs(t_phys, DEFAULT_GAMMA, DEFAULT_MU_IONIZED);
@@ -4421,7 +4397,7 @@ fn build_gadget4_arepo_fixture_json(n: usize, seed: u64) -> String {
         };
         let phi = rng.next_f64() * std::f64::consts::TAU;
         let cos_t = if is_disk {
-            0.12 * rng.normal().clamp(-1.0, 1.0)
+            0.12 * rng.next_normal().clamp(-1.0, 1.0)
         } else {
             2.0 * rng.next_f64() - 1.0
         };
@@ -4435,13 +4411,13 @@ fn build_gadget4_arepo_fixture_json(n: usize, seed: u64) -> String {
         coords.push([x_phys * h / a, y_phys * h / a, z_phys * h / a]);
 
         let v_rot = 225.0 * (r_phys / (r_phys + 6.0));
-        let vx_phys = -v_rot * phi.sin() + 40.0 * rng.normal();
-        let vy_phys = v_rot * phi.cos() + 40.0 * rng.normal();
+        let vx_phys = -v_rot * phi.sin() + 40.0 * rng.next_normal();
+        let vy_phys = v_rot * phi.cos() + 40.0 * rng.next_normal();
         let vz_phys = (if !is_disk && z_phys.abs() > 25.0 {
             115.0 * z_phys.signum()
         } else {
             0.0
-        }) + 35.0 * rng.normal();
+        }) + 35.0 * rng.next_normal();
         // Gadget-4 peculiar velocity scaling: v_phys = v_code * sqrt(a) => v_code = v_phys / sqrt(a)
         vels.push([vx_phys / a.sqrt(), vy_phys / a.sqrt(), vz_phys / a.sqrt()]);
 
@@ -4455,9 +4431,9 @@ fn build_gadget4_arepo_fixture_json(n: usize, seed: u64) -> String {
         dens.push(rho_phys_cgs * a.powi(3) / (u_rho * h * h));
 
         let t_phys = if is_disk {
-            10.0_f64.powf(3.85 + 0.25 * rng.normal()).clamp(1.2e3, 4e4)
+            10.0_f64.powf(3.85 + 0.25 * rng.next_normal()).clamp(1.2e3, 4e4)
         } else {
-            10.0_f64.powf(6.05 + 0.35 * rng.normal()).clamp(5e4, 1.2e7)
+            10.0_f64.powf(6.05 + 0.35 * rng.next_normal()).clamp(5e4, 1.2e7)
         };
         let u_cgs = temp_k_to_internal_energy_cgs(t_phys, DEFAULT_GAMMA, DEFAULT_MU_IONIZED);
         u_ints.push(u_cgs / (u_v * u_v));
@@ -4473,7 +4449,7 @@ fn build_gadget4_arepo_fixture_json(n: usize, seed: u64) -> String {
         hsmls.push((1.2 + 0.03 * r_phys) * h / a);
 
         let b_mag = (6.5 * (nh_phys / 0.1).powf(0.5)).clamp(0.05, 18.0);
-        bfield.push([-b_mag * phi.sin(), b_mag * phi.cos(), 0.25 * b_mag * rng.normal()]);
+        bfield.push([-b_mag * phi.sin(), b_mag * phi.cos(), 0.25 * b_mag * rng.next_normal()]);
     }
 
     serde_json::json!({
@@ -4533,8 +4509,8 @@ x,y,z,vx,vy,vz,rho,P,Z,dx\n"
     for i in 0..n {
         let arm = (i % 2) as f64 * std::f64::consts::PI;
         let r_kpc = 0.6 + 13.5 * rng.next_f64().powf(0.8);
-        let theta = arm + 0.42 * r_kpc + 0.45 * rng.normal();
-        let z_kpc = (0.35 + 0.06 * r_kpc) * rng.normal();
+        let theta = arm + 0.42 * r_kpc + 0.45 * rng.next_normal();
+        let z_kpc = (0.35 + 0.06 * r_kpc) * rng.next_normal();
         let x_kpc = r_kpc * theta.cos();
         let y_kpc = r_kpc * theta.sin();
 
@@ -4544,21 +4520,21 @@ x,y,z,vx,vy,vz,rho,P,Z,dx\n"
         let z_code = (0.5 + z_kpc / 32.0).clamp(0.01, 0.99);
 
         let v_rot = 210.0 * (r_kpc / (r_kpc + 2.2));
-        let vx_code = (-v_rot * theta.sin() + 14.0 * rng.normal()) / 100.0;
-        let vy_code = (v_rot * theta.cos() + 14.0 * rng.normal()) / 100.0;
-        let vz_code = (12.0 * rng.normal()) / 100.0;
+        let vx_code = (-v_rot * theta.sin() + 14.0 * rng.next_normal()) / 100.0;
+        let vy_code = (v_rot * theta.cos() + 14.0 * rng.next_normal()) / 100.0;
+        let vz_code = (12.0 * rng.next_normal()) / 100.0;
 
         let is_hot_bubble = i % 7 == 0;
         let nh = if is_hot_bubble {
-            10.0_f64.powf(-2.2 + 0.35 * rng.normal()).clamp(1e-3, 0.05)
+            10.0_f64.powf(-2.2 + 0.35 * rng.next_normal()).clamp(1e-3, 0.05)
         } else {
             (4.5 * (-r_kpc / 4.2).exp() * (-z_kpc.abs() / 0.5).exp() + 0.02).clamp(0.01, 25.0)
         };
         let rho_code = nh; // because unit_d = m_p / X_H
         let temp_k = if is_hot_bubble {
-            10.0_f64.powf(5.8 + 0.3 * rng.normal()).clamp(8e4, 4e6)
+            10.0_f64.powf(5.8 + 0.3 * rng.next_normal()).clamp(8e4, 4e6)
         } else {
-            10.0_f64.powf(3.35 + 0.35 * rng.normal()).clamp(150.0, 2.5e4)
+            10.0_f64.powf(3.35 + 0.35 * rng.next_normal()).clamp(150.0, 2.5e4)
         };
         // P_code = rho_code * (T_K * k_B / (mu * m_p)) / unit_v^2
         let p_code =
@@ -4618,20 +4594,20 @@ level,x,y,z,dx,x-velocity,y-velocity,z-velocity,Density,Temperature,Metallicity\
             )
         };
         let dx = 1.0 / (32.0 * 2.0_f64.powi(level));
-        let vx = -1.2 * (x_c - 0.5) + 0.45 * rng.normal();
-        let vy = -1.6 * (y_c - 0.5) + 0.45 * rng.normal();
-        let vz = -1.6 * (z_c - 0.5) + 0.45 * rng.normal();
+        let vx = -1.2 * (x_c - 0.5) + 0.45 * rng.next_normal();
+        let vy = -1.6 * (y_c - 0.5) + 0.45 * rng.next_normal();
+        let vz = -1.6 * (z_c - 0.5) + 0.45 * rng.next_normal();
 
         let nh = if is_node {
-            10.0_f64.powf(-3.3 + 0.4 * rng.normal()).clamp(5e-5, 5e-2)
+            10.0_f64.powf(-3.3 + 0.4 * rng.next_normal()).clamp(5e-5, 5e-2)
         } else {
-            10.0_f64.powf(-4.7 + 0.55 * rng.normal()).clamp(2e-6, 3e-3)
+            10.0_f64.powf(-4.7 + 0.55 * rng.next_normal()).clamp(2e-6, 3e-3)
         };
         let rho_code = (nh * M_PROTON_G / DEFAULT_XH) / density_units;
         let temp_k = if is_node {
-            10.0_f64.powf(5.7 + 0.35 * rng.normal()).clamp(5e4, 8e6)
+            10.0_f64.powf(5.7 + 0.35 * rng.next_normal()).clamp(5e4, 8e6)
         } else {
-            10.0_f64.powf(4.35 + 0.35 * rng.normal()).clamp(6e3, 4e5)
+            10.0_f64.powf(4.35 + 0.35 * rng.next_normal()).clamp(6e3, 4e5)
         };
         let z_frac = (if is_node { 0.12 } else { 0.015 } * (0.5 + rng.next_f64())) * DEFAULT_SOLAR_Z;
 
@@ -4666,9 +4642,9 @@ fn build_tipsy_changa_fixture_binary(
         let z = (r * cos_t * if is_core { 0.45 } else { 0.9 }) as f32;
 
         let v_circ = 72.0 * (r / (r + 3.5));
-        let vx = (-v_circ * phi.sin() + 18.0 * rng.normal()) as f32;
-        let vy = (v_circ * phi.cos() + 18.0 * rng.normal()) as f32;
-        let vz = (22.0 * rng.normal()) as f32;
+        let vx = (-v_circ * phi.sin() + 18.0 * rng.next_normal()) as f32;
+        let vy = (v_circ * phi.cos() + 18.0 * rng.next_normal()) as f32;
+        let vz = (22.0 * rng.next_normal()) as f32;
 
         let nh = if is_core {
             (0.18 * (-r / 6.0).exp() + 0.004).clamp(1e-3, 0.8)
@@ -4677,9 +4653,9 @@ fn build_tipsy_changa_fixture_binary(
         };
         let rho_cgs = (nh * M_PROTON_G / DEFAULT_XH) as f32;
         let temp = if is_core {
-            10.0_f64.powf(3.9 + 0.22 * rng.normal()).clamp(1.2e3, 3e4) as f32
+            10.0_f64.powf(3.9 + 0.22 * rng.next_normal()).clamp(1.2e3, 3e4) as f32
         } else {
-            10.0_f64.powf(5.35 + 0.28 * rng.normal()).clamp(3e4, 1.5e6) as f32
+            10.0_f64.powf(5.35 + 0.28 * rng.next_normal()).clamp(3e4, 1.5e6) as f32
         };
         gas.push(TipsyGasParticle {
             mass: 2.4e4,
@@ -4707,9 +4683,9 @@ fn build_tipsy_changa_fixture_binary(
                 (r * cos_t) as f32,
             ],
             vel: [
-                (45.0 * rng.normal()) as f32,
-                (45.0 * rng.normal()) as f32,
-                (45.0 * rng.normal()) as f32,
+                (45.0 * rng.next_normal()) as f32,
+                (45.0 * rng.next_normal()) as f32,
+                (45.0 * rng.next_normal()) as f32,
             ],
             eps: 0.25,
             phi: -1500.0,
@@ -4720,14 +4696,14 @@ fn build_tipsy_changa_fixture_binary(
     for _ in 0..nstar {
         let r = 0.2 + 9.5 * rng.next_f64().powf(0.8);
         let phi = rng.next_f64() * std::f64::consts::TAU;
-        let z = (0.45 * rng.normal()) as f32;
+        let z = (0.45 * rng.next_normal()) as f32;
         stars.push(TipsyStarParticle {
             mass: 1.2e4,
             pos: [(r * phi.cos()) as f32, (r * phi.sin()) as f32, z],
             vel: [
                 (-65.0 * phi.sin()) as f32,
                 (65.0 * phi.cos()) as f32,
-                (12.0 * rng.normal()) as f32,
+                (12.0 * rng.next_normal()) as f32,
             ],
             metals: (0.28 * DEFAULT_SOLAR_Z) as f32,
             tform: (4.0 + 8.5 * rng.next_f64()) as f32,
@@ -4789,19 +4765,19 @@ x,y,z,vx,vy,vz,n_H,T_K,mass,Z_sun,hsml,bx_ug,by_ug,bz_ug\n",
         let y = r * sin_t * phi.sin();
         let z = r * cos_t;
 
-        let vx = -140.0 * phi.sin() + 45.0 * rng.normal();
-        let vy = 140.0 * phi.cos() + 45.0 * rng.normal();
-        let vz = 55.0 * rng.normal();
+        let vx = -140.0 * phi.sin() + 45.0 * rng.next_normal();
+        let vy = 140.0 * phi.cos() + 45.0 * rng.next_normal();
+        let vz = 55.0 * rng.next_normal();
 
         let nh = if is_clump {
-            10.0_f64.powf(-1.9 + 0.45 * rng.normal()).clamp(5e-4, 0.4)
+            10.0_f64.powf(-1.9 + 0.45 * rng.next_normal()).clamp(5e-4, 0.4)
         } else {
-            10.0_f64.powf(-3.6 + 0.4 * rng.normal()).clamp(5e-6, 0.01)
+            10.0_f64.powf(-3.6 + 0.4 * rng.next_normal()).clamp(5e-6, 0.01)
         };
         let temp = if is_clump {
-            10.0_f64.powf(4.15 + 0.22 * rng.normal()).clamp(5e3, 6e4)
+            10.0_f64.powf(4.15 + 0.22 * rng.next_normal()).clamp(5e3, 6e4)
         } else {
-            10.0_f64.powf(5.95 + 0.25 * rng.normal()).clamp(1e5, 5e6)
+            10.0_f64.powf(5.95 + 0.25 * rng.next_normal()).clamp(1e5, 5e6)
         };
         let mass = if is_clump { 2.5e5 } else { 1.4e6 };
         let zsun = (0.75 * (-r / 90.0).exp() + 0.1).clamp(0.05, 2.0);
@@ -4809,7 +4785,7 @@ x,y,z,vx,vy,vz,n_H,T_K,mass,Z_sun,hsml,bx_ug,by_ug,bz_ug\n",
         let bmag = (3.5 * (nh / 1e-2).powf(0.45)).clamp(0.05, 10.0);
         let bx = -bmag * phi.sin();
         let by = bmag * phi.cos();
-        let bz = 0.2 * bmag * rng.normal();
+        let bz = 0.2 * bmag * rng.next_normal();
 
         out.push_str(&format!(
             "{x:.4},{y:.4},{z:.4},{vx:.3},{vy:.3},{vz:.3},{nh:.6e},{temp:.2},{mass:.4e},{zsun:.4},{hsml:.3},{bx:.4},{by:.4},{bz:.4}\n"

@@ -47,15 +47,6 @@ impl SimCodeKind {
         }
     }
 
-    /// Returns `true` if this format represents a uniform or AMR grid rather than
-    /// unstructured Voronoi/SPH particles.
-    pub fn is_grid(self) -> bool {
-        matches!(
-            self,
-            Self::AthenaGrid | Self::EnzoGrid | Self::RamsesAmr | Self::FitsCube
-        )
-    }
-
     /// Infer simulation code from discovered HDF5 gas dataset names, top-level group names,
     /// and header attribute names.
     pub fn detect_from_hdf5_schema(
@@ -101,7 +92,6 @@ impl SimCodeKind {
             || has_field("GFM_Metals")
             || has_field("GFM_CoolingRate")
             || has_field("GFM_AGNRadiation")
-            || has_attr("Git_commit")
         {
             return Self::ArepoTng;
         }
@@ -120,6 +110,7 @@ impl SimCodeKind {
         }
 
         // GIZMO / FIRE-2: SmoothingLength + Metallicity (or FIRE-specific header attrs)
+        // Checked before generic `Git_commit` fallback since modern GIZMO/Gadget-4 also write Git_commit.
         if has_field("SmoothingLength")
             && (has_field("Metallicity")
                 || has_field("Potential")
@@ -127,6 +118,11 @@ impl SimCodeKind {
                 || has_attr("Flag_Metals"))
         {
             return Self::GizmoFire;
+        }
+
+        // AREPO fallback when Git_commit is present without SPH SmoothingLength
+        if has_attr("Git_commit") && !has_field("SmoothingLength") {
+            return Self::ArepoTng;
         }
 
         // Athena++ uniform / MeshBlock grid HDF5
