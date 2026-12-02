@@ -835,7 +835,7 @@ pub async fn archive_ingest_handler(
     State(state): State<AppState>,
     Json(req): Json<ArchiveIngestRequest>,
 ) -> Response {
-    let clean_name = req.name.trim();
+    let clean_name = req.name.trim().to_string();
     if clean_name.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -843,57 +843,43 @@ pub async fn archive_ingest_handler(
         )
             .into_response();
     }
+    if req.pairs.is_none() && req.table.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Provide either `pairs` or `table` to ingest into Cosmic Gas Studio"
+            })),
+        )
+            .into_response();
+    }
 
-    let provider = req
-        .provider_id
-        .as_deref()
-        .and_then(find_tap_provider)
-        .unwrap_or_else(|| find_tap_provider("vizier").unwrap());
+    let computed = tokio::task::spawn_blocking(move || {
+        let provider = req
+            .provider_id
+            .as_deref()
+            .and_then(find_tap_provider)
+            .unwrap_or_else(|| find_tap_provider("vizier").unwrap());
 
-    let ion_tag = req
-        .ion
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("OVI")
-        .to_string();
+        let ion_tag = req
+            .ion
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("OVI")
+            .to_string();
 
-    let mut points: Vec<ObsPoint> = Vec::new();
-    let mut export_rows: Vec<Map<String, Value>> = Vec::new();
+        let mut points: Vec<ObsPoint> = Vec::new();
+        let mut export_rows: Vec<Map<String, Value>> = Vec::new();
 
-    if let Some(ref pairs) = req.pairs {
-        for p in pairs {
-            let y_val = match ion_tag.to_ascii_uppercase().as_str() {
-                "HI" => p.log_n_hi,
-                "MGII" => p.log_n_mgii,
-                "CIV" => p.log_n_civ,
-                _ => p.log_n_ovi.or(p.log_n_hi),
-            };
-            if let Some(y) = y_val.filter(|v| v.is_finite()) {
-                points.push(ObsPoint {
-                    x: p.rho_over_r200,
-                    x_alt: Some(p.rho_kpc),
-                    y,
-                    y_err_lo: 0.12,
-                    y_err_hi: 0.12,
-                    limit_flag: ObsLimitFlag::Detection,
-                    ion: Some(ion_tag.clone()),
-                    sub_sample: Some(p.regime_label.clone()),
-                    label: Some(p.pair_id.clone()),
-                });
-            }
-            if let Ok(Value::Object(m)) = serde_json::to_value(p) {
-                export_rows.push(m);
-            }
-        }
-    } else if let Some(ref tbl) = req.table {
-        export_rows = tbl.rows.clone();
-        // Auto-crossmatch if table contains both galaxies & QSOs, else ingest numeric columns
-        let (gals, qsos) = split_table_into_galaxies_and_qsos(&tbl.rows);
-        if !gals.is_empty() && !qsos.is_empty() {
-            let xm = crossmatch_galaxy_qso_pairs(&gals, &qsos, 300.0, 500.0, false);
-            for p in &xm.pairs {
-                if let Some(y) = p.log_n_ovi.or(p.log_n_hi) {
+        if let Some(ref pairs) = req.pairs {
+            for p in pairs {
+                let y_val = match ion_tag.to_ascii_uppercase().as_str() {
+                    "HI" => p.log_n_hi,
+                    "MGII" => p.log_n_mgii,
+                    "CIV" => p.log_n_civ,
+                    _ => p.log_n_ovi.or(p.log_n_hi),
+                };
+                if let Some(y) = y_val.filter(|v| v.is_finite()) {
                     points.push(ObsPoint {
                         x: p.rho_over_r200,
                         x_alt: Some(p.rho_kpc),
@@ -906,92 +892,179 @@ pub async fn archive_ingest_handler(
                         label: Some(p.pair_id.clone()),
                     });
                 }
+                if let Ok(Value::Object(m)) = serde_json::to_value(p) {
+                    export_rows.push(m);
+                }
             }
-        }
-        // Fallback: ingest generic rows (e.g., Gaia / JWST) as (ra_deg or z, phot/log_mstar)
-        if points.is_empty() {
-            for (idx, row) in tbl.rows.iter().enumerate() {
-                let x = row
-                    .get("rho_kpc")
-                    .or_else(|| row.get("redshift"))
-                    .or_else(|| row.get("ra_deg"))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(idx as f64);
-                let y = row
-                    .get("log_n_ovi")
-                    .or_else(|| row.get("log_n_hi"))
-                    .or_else(|| row.get("log_mstar"))
-                    .or_else(|| row.get("phot_g_mean_mag"))
-                    .or_else(|| row.get("dec_deg"))
-                    .and_then(Value::as_f64);
-                if let Some(yv) = y.filter(|v| v.is_finite()) {
-                    points.push(ObsPoint {
-                        x,
-                        x_alt: None,
-                        y: yv,
-                        y_err_lo: 0.1,
-                        y_err_hi: 0.1,
-                        limit_flag: ObsLimitFlag::Detection,
-                        ion: Some(ion_tag.clone()),
-                        sub_sample: Some(provider.short_name.clone()),
-                        label: row.get("id").and_then(Value::as_str).map(str::to_string),
-                    });
+        } else if let Some(ref tbl) = req.table {
+            export_rows = tbl.rows.clone();
+            // Auto-crossmatch if table contains both galaxies & QSOs, else ingest numeric columns
+            let (gals, qsos) = split_table_into_galaxies_and_qsos(&tbl.rows);
+            if !gals.is_empty() && !qsos.is_empty() {
+                let xm = crossmatch_galaxy_qso_pairs(&gals, &qsos, 300.0, 500.0, false);
+                for p in &xm.pairs {
+                    if let Some(y) = p.log_n_ovi.or(p.log_n_hi) {
+                        points.push(ObsPoint {
+                            x: p.rho_over_r200,
+                            x_alt: Some(p.rho_kpc),
+                            y,
+                            y_err_lo: 0.12,
+                            y_err_hi: 0.12,
+                            limit_flag: ObsLimitFlag::Detection,
+                            ion: Some(ion_tag.clone()),
+                            sub_sample: Some(p.regime_label.clone()),
+                            label: Some(p.pair_id.clone()),
+                        });
+                    }
+                }
+            }
+            // Fallback: ingest generic rows (e.g., Gaia / JWST) as (ra_deg or z, phot/log_mstar)
+            if points.is_empty() {
+                for (idx, row) in tbl.rows.iter().enumerate() {
+                    let x = row
+                        .get("rho_kpc")
+                        .or_else(|| row.get("redshift"))
+                        .or_else(|| row.get("ra_deg"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(idx as f64);
+                    let y = row
+                        .get("log_n_ovi")
+                        .or_else(|| row.get("log_n_hi"))
+                        .or_else(|| row.get("log_mstar"))
+                        .or_else(|| row.get("phot_g_mean_mag"))
+                        .or_else(|| row.get("dec_deg"))
+                        .and_then(Value::as_f64);
+                    if let Some(yv) = y.filter(|v| v.is_finite()) {
+                        points.push(ObsPoint {
+                            x,
+                            x_alt: None,
+                            y: yv,
+                            y_err_lo: 0.1,
+                            y_err_hi: 0.1,
+                            limit_flag: ObsLimitFlag::Detection,
+                            ion: Some(ion_tag.clone()),
+                            sub_sample: Some(provider.short_name.clone()),
+                            label: row.get("id").and_then(Value::as_str).map(str::to_string),
+                        });
+                    }
                 }
             }
         }
-    } else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": "Provide either `pairs` or `table` to ingest into Cosmic Gas Studio"
-            })),
+
+        let citation = req
+            .citation
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| req.table.as_ref().map(|t| t.citation.clone()))
+            .unwrap_or_else(|| provider.citation.clone());
+        let bibcode = req
+            .bibcode
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| req.table.as_ref().map(|t| t.bibcode.clone()))
+            .unwrap_or_else(|| provider.bibcode.clone());
+        let bibtex = req
+            .bibtex
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| req.table.as_ref().map(|t| t.bibtex.clone()))
+            .unwrap_or_else(|| provider.bibtex.clone());
+
+        let survey_id = format!("tap_{}", sanitize_slug(&clean_name));
+        let points_ingested = points.len();
+        let survey = ObsSurvey {
+            id: survey_id.clone(),
+            name: clean_name.clone(),
+            short_label: clean_name.chars().take(24).collect(),
+            citation: citation.clone(),
+            bibcode: bibcode.clone(),
+            doi: None,
+            bibtex: bibtex.clone(),
+            redshift_range: "TAP Archive Query".to_string(),
+            domain: ObsDomain::CgmRadial,
+            x_label: "rho / R200".to_string(),
+            y_label: format!("log10 N({ion_tag})"),
+            x_unit: "R200".to_string(),
+            x_alt_unit: Some("kpc".to_string()),
+            y_unit: "cm^-2".to_string(),
+            ions: vec![ion_tag],
+            sub_samples: vec![provider.short_name.clone()],
+            is_custom: true,
+            points,
+            bands: Vec::new(),
+        };
+
+        // Build CSV + VOTable XML exports
+        let export_table = if let Some(tbl) = req.table {
+            tbl
+        } else {
+            let cols: Vec<cgs_core::tap_archive::TapColumnMeta> = export_rows
+                .first()
+                .map(|r| {
+                    r.keys()
+                        .map(|k| cgs_core::tap_archive::TapColumnMeta {
+                            name: k.clone(),
+                            dtype: if r[k].is_number() {
+                                "double".to_string()
+                            } else {
+                                "char".to_string()
+                            },
+                            unit: None,
+                            ucd: None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            TapTableResult {
+                query_id: survey_id.clone(),
+                provider_id: provider.id,
+                provider_name: provider.name,
+                preset_id: None,
+                title: clean_name.clone(),
+                adql: String::new(),
+                source_mode: "ingested".to_string(),
+                cache_hit: false,
+                cache_key: String::new(),
+                columns: cols,
+                row_count: export_rows.len(),
+                rows: export_rows,
+                citation,
+                bibcode,
+                bibtex: bibtex.clone(),
+                notice: None,
+                elapsed_ms: 0.0,
+            }
+        };
+
+        let csv = format_tap_table_csv(&export_table);
+        let votable_xml = format_tap_table_votable(&export_table);
+        (
+            survey,
+            survey_id,
+            clean_name,
+            points_ingested,
+            csv,
+            votable_xml,
+            bibtex,
         )
-            .into_response();
-    }
+    })
+    .await;
 
-    let citation = req
-        .citation
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .or_else(|| req.table.as_ref().map(|t| t.citation.clone()))
-        .unwrap_or_else(|| provider.citation.clone());
-    let bibcode = req
-        .bibcode
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .or_else(|| req.table.as_ref().map(|t| t.bibcode.clone()))
-        .unwrap_or_else(|| provider.bibcode.clone());
-    let bibtex = req
-        .bibtex
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .or_else(|| req.table.as_ref().map(|t| t.bibtex.clone()))
-        .unwrap_or_else(|| provider.bibtex.clone());
-
-    let survey_id = format!("tap_{}", sanitize_slug(clean_name));
-    let survey = ObsSurvey {
-        id: survey_id.clone(),
-        name: clean_name.to_string(),
-        short_label: clean_name.chars().take(24).collect(),
-        citation: citation.clone(),
-        bibcode: bibcode.clone(),
-        doi: None,
-        bibtex: bibtex.clone(),
-        redshift_range: "TAP Archive Query".to_string(),
-        domain: ObsDomain::CgmRadial,
-        x_label: "rho / R200".to_string(),
-        y_label: format!("log10 N({ion_tag})"),
-        x_unit: "R200".to_string(),
-        x_alt_unit: Some("kpc".to_string()),
-        y_unit: "cm^-2".to_string(),
-        ions: vec![ion_tag],
-        sub_samples: vec![provider.short_name.clone()],
-        is_custom: true,
-        points: points.clone(),
-        bands: Vec::new(),
+    let (survey, survey_id, survey_name, points_ingested, csv, votable_xml, bibtex) = match computed
+    {
+        Ok(res) => res,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": format!("Archive ingestion worker failed: {err}")
+                })),
+            )
+                .into_response();
+        }
     };
 
     let total_custom_surveys = if let Ok(mut guard) = state.custom_obs_surveys.write() {
@@ -1008,58 +1081,13 @@ pub async fn archive_ingest_handler(
         0
     };
 
-    // Build CSV + VOTable XML exports
-    let export_table = if let Some(ref tbl) = req.table {
-        tbl.clone()
-    } else {
-        let cols: Vec<cgs_core::tap_archive::TapColumnMeta> = export_rows
-            .first()
-            .map(|r| {
-                r.keys()
-                    .map(|k| cgs_core::tap_archive::TapColumnMeta {
-                        name: k.clone(),
-                        dtype: if r[k].is_number() {
-                            "double".to_string()
-                        } else {
-                            "char".to_string()
-                        },
-                        unit: None,
-                        ucd: None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        TapTableResult {
-            query_id: survey_id.clone(),
-            provider_id: provider.id,
-            provider_name: provider.name,
-            preset_id: None,
-            title: clean_name.to_string(),
-            adql: String::new(),
-            source_mode: "ingested".to_string(),
-            cache_hit: false,
-            cache_key: String::new(),
-            columns: cols,
-            row_count: export_rows.len(),
-            rows: export_rows,
-            citation,
-            bibcode,
-            bibtex: bibtex.clone(),
-            notice: None,
-            elapsed_ms: 0.0,
-        }
-    };
-
-    let csv = format_tap_table_csv(&export_table);
-    let votable_xml = format_tap_table_votable(&export_table);
-
     (
         StatusCode::OK,
         Json(ArchiveIngestResponse {
             status: "ok".to_string(),
             survey_id,
-            survey_name: clean_name.to_string(),
-            points_ingested: points.len(),
+            survey_name,
+            points_ingested,
             total_custom_surveys,
             csv,
             votable_xml,

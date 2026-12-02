@@ -19,8 +19,8 @@ pub async fn presets_handler(req_headers: axum::http::HeaderMap) -> impl IntoRes
 /// `POST /api/jwst-nebular/analyze` — compute BPT, VO87, WHAN, Balmer dust extinction,
 /// doublet electron density `n_e`, direct `T_e`, strong-line metallicities, and CSV/LaTeX exports.
 pub async fn analyze_handler(Json(req): Json<JwstNebularRequest>) -> impl IntoResponse {
-    match analyze_jwst_nebular(&req) {
-        Ok(res) => match serde_json::to_value(res) {
+    match tokio::task::spawn_blocking(move || analyze_jwst_nebular(&req)).await {
+        Ok(Ok(res)) => match serde_json::to_value(res) {
             Ok(val) => (StatusCode::OK, Json(val)).into_response(),
             Err(err) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -30,9 +30,16 @@ pub async fn analyze_handler(Json(req): Json<JwstNebularRequest>) -> impl IntoRe
             )
                 .into_response(),
         },
-        Err(err) => (
+        Ok(Err(err)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("JWST nebular analysis worker failed: {err}")
+            })),
         )
             .into_response(),
     }
