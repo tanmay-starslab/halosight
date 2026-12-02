@@ -4914,7 +4914,8 @@ enum PausedAgentContinuation {
 }
 
 /// Keep agent LLM message history within strict turn-count and character bounds across
-/// multi-step loops and pause/resume cycles while preserving the initial goal prompt.
+/// multi-step loops and pause/resume cycles while preserving the initial goal prompt
+/// and user/assistant role alternation.
 fn bound_agent_messages(messages: &mut Vec<ProxyMessage>) {
     for msg in messages.iter_mut() {
         if msg.content.chars().count() > MAX_PROXY_MESSAGE_CHARS {
@@ -4926,14 +4927,50 @@ fn bound_agent_messages(messages: &mut Vec<ProxyMessage>) {
             msg.content = format!("{truncated}\n...[truncated]");
         }
     }
+    let trim_oldest_turn = |msgs: &mut Vec<ProxyMessage>| {
+        if msgs.len() > 3 && msgs[1].role == "assistant" && msgs[2].role == "user" {
+            msgs.drain(1..3);
+        } else {
+            msgs.remove(1);
+        }
+    };
     while messages.len() > MAX_AGENT_MESSAGES_COUNT && messages.len() > 2 {
-        messages.remove(1);
+        trim_oldest_turn(messages);
     }
     let total_chars = |msgs: &[ProxyMessage]| -> usize {
         msgs.iter().map(|m| m.content.chars().count()).sum()
     };
     while total_chars(messages) > MAX_AGENT_MESSAGES_CHARS && messages.len() > 2 {
-        messages.remove(1);
+        trim_oldest_turn(messages);
+    }
+}
+
+/// Ensures an in-flight `Running` agent task is marked `Cancelled` if the HTTP handler
+/// future is dropped early due to client disconnect / abort.
+struct AgentTaskDisconnectGuard {
+    state: AppState,
+    task_id: String,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+impl Drop for AgentTaskDisconnectGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.ai_workspace.inner.tasks.write() {
+            if let Some(task) = guard.iter_mut().find(|t| t.id == self.task_id) {
+                if task.status == AiTaskStatus::Running {
+                    self.cancel_flag.store(true, Ordering::SeqCst);
+                    let ts = now_ms();
+                    task.status = AiTaskStatus::Cancelled;
+                    task.updated_at_ms = ts;
+                    task.tool_trace.push(ToolCallTrace {
+                        tool: "workspace".into(),
+                        status: "cancelled".into(),
+                        summary: "Client disconnected before completion".into(),
+                        timestamp_ms: ts,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -5874,6 +5911,12 @@ pub async fn agent_plan_and_run_handler(
             .inner
             .insert_task(initial_task, flag.clone());
         (new_id, flag)
+    };
+
+    let _disconnect_guard = AgentTaskDisconnectGuard {
+        state: state.clone(),
+        task_id: task_id.clone(),
+        cancel_flag: cancel_flag.clone(),
     };
 
     let is_cancelled = || -> bool {
@@ -11166,5 +11209,12 @@ mod tests {
         assert!(msgs.len() <= MAX_AGENT_MESSAGES_COUNT);
         let total: usize = msgs.iter().map(|m| m.content.chars().count()).sum();
         assert!(total <= MAX_AGENT_MESSAGES_CHARS);
+        // Verify role alternation (no consecutive identical roles) is preserved
+        for pair in msgs.windows(2) {
+            assert_ne!(
+                pair[0].role, pair[1].role,
+                "bound_agent_messages must preserve user/assistant role alternation"
+            );
+        }
     }
 }

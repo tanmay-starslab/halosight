@@ -233,4 +233,104 @@ describe('w65 AI Chat, Agentic Loop & Streaming Safety/UX fixes', () => {
       (globalThis as { window?: unknown }).window = prevWindow;
     }
   });
+
+  it('AgentDashboardModal pre-creates a server task for Goal Runner and calls /api/ai/tasks/{id}/cancel on cancel/abort', async () => {
+    const modal = Object.create(AgentDashboardModal.prototype) as Record<string, unknown>;
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    let planRunSignal: AbortSignal | undefined;
+
+    modal.destroyed = false;
+    modal.openState = true;
+    modal.apiBase = '';
+    modal.agentGoal = 'Inspect O VI absorption';
+    modal.agentPolicy = 'full_auto';
+    modal.agentMaxSteps = 3;
+    modal.toolAllowlist = [];
+    modal.provider = 'ollama';
+    modal.model = 'llama3';
+    modal.endpointUrl = '';
+    modal.sessionApiKey = '';
+    modal.useServerEnv = false;
+    modal.agentBusy = false;
+    modal.agentError = '';
+    modal.agentAbortCtrl = null;
+    modal.activeAgentTaskId = null;
+    modal.refreshAbortCtrl = null;
+    modal.automationAbortCtrl = null;
+    modal.proxyAbortCtrl = null;
+    modal.execAbortCtrl = null;
+    modal.refreshSeq = 0;
+    modal.unsubSettings = null;
+    modal.el = { remove() {} };
+    modal.renderBody = () => {};
+    modal.refreshAll = async () => {};
+    modal.fetchImpl = (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const body = typeof init?.body === 'string' ? init.body : undefined;
+      calls.push({ url, method, body });
+      if (url.endsWith('/api/ai/tasks') && method === 'POST') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ task: { id: 'task-cancel-42', status: 'running' } }), {
+            status: 201,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+      }
+      if (url.endsWith('/api/ai/agent/plan-and-run')) {
+        planRunSignal = init?.signal ?? undefined;
+        return new Promise((_resolve, reject) => {
+          planRunSignal?.addEventListener('abort', () => reject(new Error('Aborted')));
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    };
+
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      removeEventListener: () => {},
+    };
+    try {
+      const pending = (
+        modal as unknown as { runAutonomousGoal(confirmed: boolean): Promise<void> }
+      ).runAutonomousGoal(false);
+
+      // Yield microtasks so POST /api/ai/tasks resolves and plan-and-run starts.
+      await new Promise((r) => setTimeout(r, 10));
+
+      assert.ok(planRunSignal, 'plan-and-run must be invoked with an AbortSignal');
+      const planCall = calls.find((c) => c.url.endsWith('/api/ai/agent/plan-and-run'));
+      assert.ok(planCall?.body?.includes('task-cancel-42'), 'plan-and-run must pass pre-created task_id');
+
+      (modal as unknown as { cancelActiveAgentTask(): void }).cancelActiveAgentTask();
+      (modal.agentAbortCtrl as AbortController | null)?.abort();
+      await pending;
+
+      assert.ok(
+        calls.some((c) => c.url.endsWith('/api/ai/tasks/task-cancel-42/cancel') && c.method === 'POST'),
+        'cancelling an active agent run must invoke POST /api/ai/tasks/{id}/cancel',
+      );
+      assert.equal(modal.agentBusy, false);
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  });
+
+  it('AskChatDrawer only clears busy state in finally when activeTurnController matches current turn', () => {
+    const src = readSrc('components/AskChatDrawer.ts');
+    assert.ok(
+      src.includes('if (this.activeTurnController === turnController) {\n        this.activeTurnController = null;\n        this.setBusy(false);\n      }'),
+      'AskChatDrawer finally block must guard setBusy(false) with activeTurnController === turnController',
+    );
+  });
+
+  it('splitMarkdownBlocks does not treat inline triple backticks as an unclosed code fence', () => {
+    const md = 'Use ```inline``` here.\n\nNext paragraph.';
+    const blocks = splitMarkdownBlocks(md);
+    assert.equal(blocks.length, 2);
+    assert.equal(blocks[0], 'Use ```inline``` here.');
+    assert.equal(blocks[1], 'Next paragraph.');
+  });
 });

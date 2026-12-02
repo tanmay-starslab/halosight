@@ -760,6 +760,7 @@ export class AgentDashboardModal {
   private unsubSettings: (() => void) | null = null;
   private refreshAbortCtrl: AbortController | null = null;
   private agentAbortCtrl: AbortController | null = null;
+  private activeAgentTaskId: string | null = null;
   private automationAbortCtrl: AbortController | null = null;
   private proxyAbortCtrl: AbortController | null = null;
   private execAbortCtrl: AbortController | null = null;
@@ -981,7 +982,19 @@ export class AgentDashboardModal {
     activeBtn?.focus();
   }
 
+  private cancelActiveAgentTask(): void {
+    const taskId = this.activeAgentTaskId;
+    this.activeAgentTaskId = null;
+    if (!taskId) return;
+    void this.fetchImpl(this.apiUrl(`/api/ai/tasks/${encodeURIComponent(taskId)}/cancel`), {
+      method: 'POST',
+    }).catch(() => {
+      // Best-effort server-side cancellation.
+    });
+  }
+
   private abortActiveRequests(): void {
+    this.cancelActiveAgentTask();
     this.refreshAbortCtrl?.abort();
     this.refreshAbortCtrl = null;
     this.agentAbortCtrl?.abort();
@@ -1377,6 +1390,7 @@ export class AgentDashboardModal {
     });
 
     card.querySelector<HTMLButtonElement>('[data-agent-cancel-btn]')?.addEventListener('click', () => {
+      this.cancelActiveAgentTask();
       this.agentAbortCtrl?.abort();
     });
 
@@ -1411,12 +1425,14 @@ export class AgentDashboardModal {
     resume?: { taskId?: string; confirmedTool?: string },
   ): Promise<void> {
     if (this.destroyed || this.agentBusy || !this.agentGoal.trim()) return;
+    this.cancelActiveAgentTask();
     this.agentAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.agentAbortCtrl = ctrl;
     let timedOut = false;
     const timer = window.setTimeout(() => {
       timedOut = true;
+      this.cancelActiveAgentTask();
       ctrl.abort();
     }, AGENT_RUN_TIMEOUT_MS);
 
@@ -1425,12 +1441,49 @@ export class AgentDashboardModal {
     this.renderBody();
 
     try {
+      let resolvedTaskId = resume?.taskId;
+      if (!resolvedTaskId) {
+        try {
+          const taskRes = await this.fetchImpl(this.apiUrl('/api/ai/tasks'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              title: `Agent: ${this.agentGoal.trim().slice(0, 72)}`,
+              status: 'running',
+              summary: `Planning autonomous science workflow (${this.agentMaxSteps} max steps)`,
+            }),
+            signal: ctrl.signal,
+          });
+          if (taskRes.ok) {
+            const taskData = (await taskRes.json().catch(() => null)) as {
+              task?: { id?: string };
+            } | null;
+            if (typeof taskData?.task?.id === 'string' && taskData.task.id.trim()) {
+              resolvedTaskId = taskData.task.id.trim();
+            }
+          }
+        } catch {
+          if (ctrl.signal.aborted) {
+            throw new Error('Aborted');
+          }
+          // Fall back to server-allocated task_id if pre-registration is unavailable.
+        }
+      }
+      if (this.destroyed || ctrl.signal.aborted) {
+        if (resolvedTaskId && !resume?.taskId) {
+          this.activeAgentTaskId = resolvedTaskId;
+          this.cancelActiveAgentTask();
+        }
+        return;
+      }
+      this.activeAgentTaskId = resolvedTaskId ?? null;
+
       const settings = settingsStore.get();
       const payload = buildAgentPlanAndRunPayload({
         goal: this.agentGoal,
         policy: this.agentPolicy,
         confirmed,
-        taskId: resume?.taskId,
+        taskId: resolvedTaskId,
         confirmedTool: resume?.confirmedTool,
         maxSteps: this.agentMaxSteps,
         allowlist: this.toolAllowlist,
@@ -1488,11 +1541,11 @@ export class AgentDashboardModal {
           (data as { error?: string })?.error ?? `Goal runner failed (HTTP ${res.status})`;
       }
 
-      if (!this.destroyed && this.openState) {
+      if (!this.destroyed && this.openState && this.agentAbortCtrl === ctrl) {
         await this.refreshAll();
       }
     } catch {
-      if (!this.destroyed) {
+      if (!this.destroyed && this.agentAbortCtrl === ctrl) {
         if (timedOut) {
           this.agentError = 'Goal runner request timed out';
         } else if (ctrl.signal.aborted) {
@@ -1505,10 +1558,11 @@ export class AgentDashboardModal {
       window.clearTimeout(timer);
       if (this.agentAbortCtrl === ctrl) {
         this.agentAbortCtrl = null;
-      }
-      this.agentBusy = false;
-      if (!this.destroyed && this.openState) {
-        this.renderBody();
+        this.activeAgentTaskId = null;
+        this.agentBusy = false;
+        if (!this.destroyed && this.openState) {
+          this.renderBody();
+        }
       }
     }
   }
@@ -2523,7 +2577,7 @@ export class AgentDashboardModal {
       }
       return true;
     } catch {
-      if (!this.destroyed) {
+      if (!this.destroyed && this.automationAbortCtrl === ctrl) {
         if (timedOut) {
           this.errorBanner = 'Automation run timed out';
         } else if (ctrl.signal.aborted) {
@@ -2537,17 +2591,17 @@ export class AgentDashboardModal {
       window.clearTimeout(timer);
       if (this.automationAbortCtrl === ctrl) {
         this.automationAbortCtrl = null;
-      }
-      this.runningAutomationId = null;
-      if (!this.destroyed && this.openState) {
-        this.updateStatusBanner();
-        this.renderBody();
-        if (restoreFocusToAutoId) {
-          const buttons = this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-run-auto]');
-          for (const btn of buttons) {
-            if (btn.dataset.runAuto === restoreFocusToAutoId && !btn.disabled) {
-              btn.focus();
-              break;
+        this.runningAutomationId = null;
+        if (!this.destroyed && this.openState) {
+          this.updateStatusBanner();
+          this.renderBody();
+          if (restoreFocusToAutoId) {
+            const buttons = this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-run-auto]');
+            for (const btn of buttons) {
+              if (btn.dataset.runAuto === restoreFocusToAutoId && !btn.disabled) {
+                btn.focus();
+                break;
+              }
             }
           }
         }
@@ -2604,7 +2658,7 @@ export class AgentDashboardModal {
         this.proxyLatencyMs = typeof data.latency_ms === 'number' ? data.latency_ms : null;
       }
     } catch {
-      if (!this.destroyed) {
+      if (!this.destroyed && this.proxyAbortCtrl === ctrl) {
         if (timedOut) {
           this.errorBanner = 'BYO-AI proxy request timed out';
         } else if (ctrl.signal.aborted) {
@@ -2617,11 +2671,11 @@ export class AgentDashboardModal {
       window.clearTimeout(timer);
       if (this.proxyAbortCtrl === ctrl) {
         this.proxyAbortCtrl = null;
-      }
-      this.proxyBusy = false;
-      if (!this.destroyed && this.openState) {
-        this.updateStatusBanner();
-        this.renderBody();
+        this.proxyBusy = false;
+        if (!this.destroyed && this.openState) {
+          this.updateStatusBanner();
+          this.renderBody();
+        }
       }
     }
   }
@@ -2730,7 +2784,7 @@ export class AgentDashboardModal {
         this.execLog = this.execLog.slice(0, 10);
       }
     } catch {
-      if (!this.destroyed) {
+      if (!this.destroyed && this.execAbortCtrl === ctrl) {
         if (timedOut) {
           this.errorBanner = 'Live tool execution timed out';
         } else if (ctrl.signal.aborted) {
@@ -2743,11 +2797,11 @@ export class AgentDashboardModal {
       window.clearTimeout(timer);
       if (this.execAbortCtrl === ctrl) {
         this.execAbortCtrl = null;
-      }
-      this.execBusy = false;
-      if (!this.destroyed && this.openState) {
-        this.updateStatusBanner();
-        this.renderBody();
+        this.execBusy = false;
+        if (!this.destroyed && this.openState) {
+          this.updateStatusBanner();
+          this.renderBody();
+        }
       }
     }
   }

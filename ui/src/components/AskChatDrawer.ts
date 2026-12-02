@@ -618,8 +618,13 @@ export function splitMarkdownBlocks(text: string): string[] {
 
   for (const line of lines) {
     const trimmed = line.trim();
-    if (/^```/.test(trimmed)) {
-      inFence = !inFence;
+    if (!inFence && /^```[^`]*$/.test(trimmed)) {
+      inFence = true;
+      buf.push(line);
+      continue;
+    }
+    if (inFence && /^```\s*$/.test(trimmed)) {
+      inFence = false;
       buf.push(line);
       continue;
     }
@@ -684,17 +689,19 @@ export function appendMarkdownParagraph(container: HTMLElement, block: string): 
 
   for (const rawLine of rawLines) {
     const trimmed = rawLine.trim();
-    const fenceMatch = trimmed.match(/^```([a-zA-Z0-9_+-]*)\s*$/);
-    if (fenceMatch) {
-      if (!inFence) {
+    if (!inFence) {
+      const openFenceMatch = trimmed.match(/^```([^`]*)$/);
+      if (openFenceMatch) {
         flushPara();
         flushList();
         inFence = true;
-        fenceLang = fenceMatch[1] ?? '';
+        const rawLang = (openFenceMatch[1] ?? '').trim().split(/\s+/)[0] ?? '';
+        fenceLang = rawLang.replace(/[^a-zA-Z0-9_+-]/g, '');
         fenceLines = [];
-      } else {
-        flushFence();
+        continue;
       }
+    } else if (/^```\s*$/.test(trimmed)) {
+      flushFence();
       continue;
     }
 
@@ -3599,8 +3606,8 @@ export class AskChatDrawer {
     } finally {
       if (this.activeTurnController === turnController) {
         this.activeTurnController = null;
+        this.setBusy(false);
       }
-      this.setBusy(false);
     }
 
     if (aborted || turnController.signal.aborted || !reply) {
