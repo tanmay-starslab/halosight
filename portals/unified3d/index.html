@@ -2706,12 +2706,19 @@ document.addEventListener("pointerover", (e) => {
 document.addEventListener("pointerout", (e) => {
   if (!v3dTipAnchor) return;
   if (e.relatedTarget instanceof Node) {
-    if (v3dTipAnchor.contains(e.relatedTarget) || v3dTipEl.contains(e.relatedTarget)) {
+    if (
+      v3dTipAnchor.contains(e.relatedTarget) ||
+      findV3dTooltipAnchor(e.relatedTarget) === v3dTipAnchor ||
+      v3dTipEl.contains(e.relatedTarget)
+    ) {
       clearV3dHideTimer();
       return;
     }
   }
-  const fromAnchor = !(e.target instanceof Node) || v3dTipAnchor.contains(e.target);
+  const fromAnchor =
+    !(e.target instanceof Node) ||
+    v3dTipAnchor.contains(e.target) ||
+    findV3dTooltipAnchor(e.target) === v3dTipAnchor;
   const fromTooltip = e.target instanceof Node && v3dTipEl.contains(e.target);
   if (!fromAnchor && !fromTooltip) return;
   if (!e.relatedTarget) {

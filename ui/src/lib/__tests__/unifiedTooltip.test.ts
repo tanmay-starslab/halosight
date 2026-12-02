@@ -986,6 +986,11 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
       /target\.closest\(["']label["']\)/,
       'findV3dTooltipAnchor must resolve <label> hover targets to their associated control',
     );
+    assert.match(
+      html,
+      /findV3dTooltipAnchor\(e\.target\)\s*===\s*v3dTipAnchor/,
+      'pointerout must hide tooltip when leaving a <label> that resolved to v3dTipAnchor',
+    );
 
     const payload = settingsStore.getIframeSyncPayload();
     assert.equal(
