@@ -118,6 +118,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "rebound",
     "rockstar",
     "skirt",
+    "smart",
     "swift",
     "thor",
     "trident-yt",
@@ -1415,6 +1416,20 @@ class CgsClient:
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("linetools", body)
+
+    def smart_status(self) -> dict[str, Any]:
+        """Check Dual-Engine SMART availability (`GET /api/toolkits/smart/status`)."""
+        return self.toolkit_status("smart")
+
+    def run_smart(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine SMART Bayesian MCMC radiative-transfer SED fit (`POST /api/toolkits/smart/run`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("smart", body)
 
     def voigtfit_status(self) -> dict[str, Any]:
         """Query Dual-Engine VoigtFit native/Python bridge status (`GET /api/toolkits/voigtfit/status`)."""

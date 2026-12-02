@@ -51,6 +51,7 @@ export type LabHubActionKey =
   | 'onOpenPyigmToolkit'
   | 'onOpenPianistpyToolkit'
   | 'onOpenLinetoolsToolkit'
+  | 'onOpenSmartToolkit'
   | 'onOpenThorToolkit'
   | 'onOpenScalingExplorer'
   | 'onOpenIfuViewer'
@@ -430,6 +431,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['linetools', 'pypeit', 'morton', 'cashman', 'aodm', 'equivalent width', 'velocity stack', 'abssystem', 'cgm', 'dla', 'doublet'],
+  },
+  {
+    id: 'smart',
+    actionKey: 'onOpenSmartToolkit',
+    title: 'SMART JWST RT-SED MCMC Fitter',
+    description: 'Bayesian MCMC radiative-transfer SED fitter (starburst, AGN torus, cirrus host) for JWST NIRCam/MIRI, HST, and ALMA galaxies across z = 0..15.',
+    category: 'galaxy-ism',
+    icon: 'compare',
+    keywords: ['smart', 'jwst', 'nircam', 'miri', 'alma', 'radiative transfer', 'sed', 'mcmc', 'agn torus', 'starburst', 'cirrus', 'silicate'],
   },
   {
     id: 'thor',
