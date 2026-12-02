@@ -41,6 +41,7 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'pyigm',
   'pianistpy',
   'linetools',
+  'thor',
 ] as const;
 
 export const TOOLKIT_ID_ALIASES: Record<string, string> = {
@@ -145,6 +146,8 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'pianistpy-studio': 'pianistpy',
   pianist: 'pianistpy',
   'linetools-toolkit': 'linetools',
+  'thor-toolkit': 'thor',
+  'thor-mcrt': 'thor',
   'pypeit-linetools': 'linetools',
   aodm: 'linetools',
 };
