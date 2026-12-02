@@ -973,8 +973,11 @@ fn component_tau_profile(
 }
 
 /// Build discrete normalized LSF kernel on a uniform velocity grid of spacing `dv_kms`.
+///
+/// `lambda_obs_a` is the observed-frame wavelength `lambda_rest_a * (1 + z_sys)` in Angstroms,
+/// used to check HST/COS FUV coverage and interpolate the tabulated COS LP4 LSF pixel scale.
 fn build_lsf_kernel(
-    line: &VoigtfitLineSpec,
+    lambda_obs_a: f64,
     dv_kms: f64,
     resolving_power: f64,
     lsf_mode: VoigtfitLsfMode,
@@ -982,12 +985,12 @@ fn build_lsf_kernel(
 ) -> (Vec<f64>, bool) {
     let dv = dv_kms.abs().max(1.0e-3);
     match lsf_mode {
-        VoigtfitLsfMode::CosG130mLp4 if CosLsf::covers(line.lambda_rest_a) => {
-            let k = CosLsf::CosG130mLp4.kernel(line.lambda_rest_a, dv, max_radius);
+        VoigtfitLsfMode::CosG130mLp4 if CosLsf::covers(lambda_obs_a) => {
+            let k = CosLsf::CosG130mLp4.kernel(lambda_obs_a, dv, max_radius);
             return (k, true);
         }
-        VoigtfitLsfMode::CosG160mLp4 if CosLsf::covers(line.lambda_rest_a) => {
-            let k = CosLsf::CosG160mLp4.kernel(line.lambda_rest_a, dv, max_radius);
+        VoigtfitLsfMode::CosG160mLp4 if CosLsf::covers(lambda_obs_a) => {
+            let k = CosLsf::CosG160mLp4.kernel(lambda_obs_a, dv, max_radius);
             return (k, true);
         }
         _ => {}
@@ -1984,8 +1987,9 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
             } else {
                 2.0
             };
+            let lambda_obs_a = spec.lambda_rest_a * (1.0 + req.z_sys);
             let (kernel, used_cos_lsf) =
-                build_lsf_kernel(spec, dv, req.resolving_power, req.lsf_mode, 48);
+                build_lsf_kernel(lambda_obs_a, dv, req.resolving_power, req.lsf_mode, 48);
             work_lines.push(LineWorkData {
                 spec: spec.clone(),
                 vel_kms: obs.vel_kms.clone(),
@@ -2008,8 +2012,9 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
             let n = req.n_pixels;
             let dv = (2.0 * half_v) / ((n - 1) as f64);
             let vel_kms: Vec<f64> = (0..n).map(|i| -half_v + (i as f64) * dv).collect();
+            let lambda_obs_a = spec.lambda_rest_a * (1.0 + req.z_sys);
             let (kernel, used_cos_lsf) =
-                build_lsf_kernel(spec, dv, req.resolving_power, req.lsf_mode, 48);
+                build_lsf_kernel(lambda_obs_a, dv, req.resolving_power, req.lsf_mode, 48);
 
             let truth_flux = evaluate_line_model(&vel_kms, spec, &req.components, &kernel);
             let sigma = 1.0 / req.snr;
@@ -2434,6 +2439,38 @@ mod tests {
             run_voigtfit_toolkit(&zero_iter_req).expect("max_iter=0 run must succeed");
         assert_eq!(zero_iter_res.summary.iterations, 0);
         assert!(!zero_iter_res.summary.converged);
+    }
+
+    #[test]
+    fn cos_lsf_uses_observed_frame_wavelength_and_rejects_optical_high_z_lines() {
+        let hi_1215 = 1215.6701_f64;
+        // At z = 0.0, lambda_obs = 1215.67 A -> covered by COS FUV G130M
+        let (k_z0, used_z0) =
+            build_lsf_kernel(hi_1215 * 1.0, 2.0, 18_000.0, VoigtfitLsfMode::CosG130mLp4, 48);
+        assert!(used_z0, "HI 1215 at z=0 must use COS G130M LSF");
+
+        // At z = 0.3, lambda_obs = 1580.37 A -> covered by COS FUV G160M, narrower pix_kms than z=0
+        let (k_z0_160, used_z0_160) =
+            build_lsf_kernel(hi_1215 * 1.0, 2.0, 18_000.0, VoigtfitLsfMode::CosG160mLp4, 48);
+        let (k_z03_160, used_z03_160) =
+            build_lsf_kernel(hi_1215 * 1.3, 2.0, 18_000.0, VoigtfitLsfMode::CosG160mLp4, 48);
+        assert!(used_z0_160 && used_z03_160);
+        // Peak weight increases as velocity pixel scale narrows with (1 + z)
+        let peak_z0 = k_z0_160.iter().copied().fold(0.0_f64, f64::max);
+        let peak_z03 = k_z03_160.iter().copied().fold(0.0_f64, f64::max);
+        assert!(
+            (peak_z03 - peak_z0).abs() > 1.0e-3,
+            "COS LSF kernel must depend on observed wavelength (peak_z0={peak_z0}, peak_z03={peak_z03})"
+        );
+        assert!(!k_z0.is_empty());
+
+        // At z = 2.5, HI 1215 is at 4254.8 A (optical) -> must NOT use COS FUV LSF
+        let (_k_z25, used_z25) =
+            build_lsf_kernel(hi_1215 * 3.5, 2.0, 45_000.0, VoigtfitLsfMode::CosG130mLp4, 48);
+        assert!(
+            !used_z25,
+            "HI 1215 at z=2.5 (4255 A) must fall back to Gaussian LSF, not COS FUV"
+        );
     }
 
     #[test]

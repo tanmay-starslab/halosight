@@ -478,3 +478,22 @@ def test_executor_cleanup_on_exception_and_timeout_bounds(monkeypatch: pytest.Mo
         @halosight_tool(timeout_s=float("nan"), registry=reg)
         def bad_nan_timeout() -> dict:
             return {}
+
+
+def test_wave72c_set_frozenset_coercion_and_py_typed_marker() -> None:
+    from pathlib import Path
+    import cgs_client
+
+    assert (Path(cgs_client.__file__).resolve().parent / "py.typed").is_file()
+
+    reg = ToolRegistry()
+
+    @halosight_tool(registry=reg)
+    def collect_sets(nums: set[int], tags: frozenset[str]) -> dict:
+        """Accept set and frozenset parameters and verify their runtime types."""
+        assert isinstance(nums, set)
+        assert isinstance(tags, frozenset)
+        return {"nums": sorted(nums), "tags": sorted(tags)}
+
+    res = reg.call("collect_sets", {"nums": [3, 1, 2, 1], "tags": ["b", "a", "b"]})
+    assert res == {"nums": [1, 2, 3], "tags": ["a", "b"]}

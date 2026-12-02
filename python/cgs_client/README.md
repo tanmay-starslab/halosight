@@ -27,3 +27,13 @@ with CgsClient("http://127.0.0.1:8790") as cgs:
     ovi = next(s for s in ray["spectra"] if s["name"] == "OVI")
     print(f"O VI log10(N) = {ovi['log10_n_cm2']:.2f}, EW = {ovi['ew_angstrom']:.3f} A")
 ```
+
+## Error Handling
+
+- **REST methods** raise `CgsError(status_code, message, payload)` for HTTP 4xx/5xx responses, network/transport errors (`status_code == 0`), or invalid/non-finite JSON responses.
+- **`/ws/live` JSON-RPC methods** (`ping_live`, `get_live_state`, `set_field`, `sync_ui_state`, `set_sightline`, `set_camera`, `set_projection_bounds`, `get_frame`) raise:
+  - `LiveRpcError(code, message, data)` for JSON-RPC error replies from the server,
+  - `PermissionError` when WebSocket authentication fails (HTTP 401/403),
+  - `ConnectionError` / `TimeoutError` / `OSError` for WebSocket transport errors,
+  - `ValueError` / `json.JSONDecodeError` for malformed or non-finite JSON frames.
+- **Input validation** (invalid `base_url`, CR/LF in tokens, unknown `toolkit_id` / `task_id`, non-finite `NaN`/`Infinity` values) raises `ValueError`.

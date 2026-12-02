@@ -471,6 +471,13 @@ pub fn validate_galapy_request(req: &GalapyToolkitRequest) -> Result<(), String>
     validate_finite_range("sigma_lognormal", req.sigma_lognormal, 0.1, 2.5)?;
     validate_finite_range("metallicity_z", req.metallicity_z, 0.0001, 0.05)?;
     validate_finite_range("redshift", req.redshift, 0.0, 12.0)?;
+    let t_univ_gyr = cosmic_age_gyr(req.redshift);
+    if req.age_gyr > t_univ_gyr {
+        return Err(format!(
+            "age_gyr ({:.3} Gyr) exceeds cosmic age of the Universe ({:.3} Gyr) at redshift {:.3}",
+            req.age_gyr, t_univ_gyr, req.redshift
+        ));
+    }
     validate_finite_range("t_esc_myr", req.t_esc_myr, 0.5, 100.0)?;
     validate_finite_range("tau_v_bc", req.tau_v_bc, 0.0, 15.0)?;
     validate_finite_range("tau_v_ism", req.tau_v_ism, 0.0, 10.0)?;
@@ -543,16 +550,40 @@ fn surviving_fraction(ssp_age_gyr: f64) -> f64 {
     }
 }
 
+/// Flat LCDM age of the Universe in Gyr at redshift `z` via 64-point Simpson integration:
+/// `t(z) = (1 / H0) * integral_0^{1/(1+z)} sqrt(a) / sqrt(Omega_m + Omega_L * a^3) da`.
+pub fn cosmic_age_gyr(z: f64) -> f64 {
+    let a_max = 1.0 / (1.0 + z.max(0.0));
+    let t_h_gyr = 977.792 / H0_KMS_MPC; // 1 / H0 in Gyr
+    let n = 64usize;
+    let da = a_max / (n as f64);
+    let mut sum = 0.0;
+    for i in 0..=n {
+        let a = (i as f64) * da;
+        let integrand = a.sqrt() / (OMEGA_M + OMEGA_L * a.powi(3)).sqrt();
+        let w = if i == 0 || i == n {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        sum += w * integrand;
+    }
+    t_h_gyr * sum * da / 3.0
+}
+
 /// Flat LCDM luminosity distance in Mpc via 64-point Simpson integration.
-/// For `z == 0.0`, returns a nominal local distance of `10.0 Mpc` so observed fluxes stay finite.
+/// Uses a continuous `10.0 Mpc` local floor so observed fluxes stay finite and continuous at low `z`.
 pub fn luminosity_distance_mpc(z: f64) -> f64 {
-    if z <= 1.0e-6 {
+    let z_pos = z.max(0.0);
+    if z_pos == 0.0 {
         return 10.0;
     }
     let c_kms = 299_792.458;
     let dh_mpc = c_kms / H0_KMS_MPC;
     let n = 64usize;
-    let dz = z / (n as f64);
+    let dz = z_pos / (n as f64);
     let mut sum = 0.0;
     for i in 0..=n {
         let zi = (i as f64) * dz;
@@ -567,7 +598,7 @@ pub fn luminosity_distance_mpc(z: f64) -> f64 {
         sum += w / ez;
     }
     let dc_mpc = dh_mpc * sum * dz / 3.0;
-    (1.0 + z) * dc_mpc
+    ((1.0 + z_pos) * dc_mpc).max(10.0)
 }
 
 /// Normalized Planck function `B_nu(T)` in `erg / s / cm^2 / Hz / sr`.
@@ -1870,6 +1901,29 @@ mod tests {
         req_a.sigma_lognormal = 1.25;
         let script_b = generate_galapy_python_script(&req_a);
         assert_ne!(script_a, script_b);
+    }
+
+    #[test]
+    fn luminosity_distance_is_continuous_at_low_z_and_age_cannot_exceed_universe() {
+        let d_below = luminosity_distance_mpc(0.99e-6);
+        let d_above = luminosity_distance_mpc(1.01e-6);
+        assert!(
+            (d_below - d_above).abs() < 1.0e-9 && (d_above - 10.0).abs() < 1.0e-9,
+            "luminosity_distance_mpc must be continuous across z=1e-6: {d_below} vs {d_above}"
+        );
+        // Age of Universe at z=12 is ~0.36 Gyr; age_gyr=13.5 must be rejected
+        let t_z12 = cosmic_age_gyr(12.0);
+        assert!(t_z12 > 0.30 && t_z12 < 0.45, "unexpected cosmic_age_gyr(12)={t_z12}");
+        let unphysical = GalapyToolkitRequest {
+            redshift: 12.0,
+            age_gyr: 13.5,
+            ..Default::default()
+        };
+        let err = run_galapy_toolkit(&unphysical).unwrap_err();
+        assert!(
+            err.contains("cosmic age"),
+            "expected cosmic age validation error, got: {err}"
+        );
     }
 
     #[test]
