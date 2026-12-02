@@ -261,8 +261,10 @@ export class PpxfToolkitModal {
   private fitRequestGen = 0;
   private previouslyFocused: HTMLElement | null = null;
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
-    if (this.openState && e.key === 'Escape' && !this.fullWindowMode) {
+    if (!e.defaultPrevented && this.openState && e.key === 'Escape' && !this.fullWindowMode) {
       e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
       this.close();
     }
   };

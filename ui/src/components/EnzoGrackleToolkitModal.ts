@@ -494,8 +494,10 @@ export class EnzoGrackleToolkitModal {
 
   private handleKeydown(e: KeyboardEvent): void {
     if (!this.openFlag) return;
-    if (e.key === 'Escape') {
+    if (!e.defaultPrevented && e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
       this.close();
       return;
     }

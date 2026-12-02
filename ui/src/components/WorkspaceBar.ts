@@ -4,6 +4,7 @@ import { store } from '../state/store';
 import { WORKSPACES, type WorkspaceId, workspaceRouter } from '../state/workspaceRouter';
 import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { tactileSound } from '../utils/tactileSound';
 import { iconSvg } from './IconSprite';
 
 export interface WorkspaceBarActions {
@@ -40,15 +41,39 @@ function ensureWorkspaceBarStyles(): void {
       display: none !important;
     }
     .cgs-ws-tabs {
+      position: relative;
       display: inline-flex;
       align-items: center;
       gap: 2px;
       padding: 2px;
-      border-radius: 7px;
+      border-radius: var(--radius-control, 9px);
       background: var(--bg-canvas);
       border: 1px solid var(--border-hairline);
+      box-shadow: var(--specular-top, inset 0 1px 0 rgba(255, 255, 255, 0.09));
+    }
+    .cgs-ws-tab-indicator {
+      position: absolute;
+      top: 2px;
+      bottom: 2px;
+      left: 0;
+      border-radius: 7px;
+      background: var(--bg-surface-2);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28), var(--specular-top, inset 0 1px 0 rgba(255, 255, 255, 0.09));
+      pointer-events: none;
+      z-index: 0;
+      opacity: 0;
+      transition:
+        transform 220ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+        width 220ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+        opacity 140ms ease;
+    }
+    [data-theme='light'] .cgs-ws-tab-indicator {
+      background: var(--accent-primary, #0f4c81);
+      box-shadow: 0 1px 4px rgba(15, 76, 129, 0.26);
     }
     .cgs-ws-tab {
+      position: relative;
+      z-index: 1;
       appearance: none;
       border: 0;
       background: transparent;
@@ -59,14 +84,14 @@ function ensureWorkspaceBarStyles(): void {
       line-height: 1;
       height: 24px;
       min-width: 24px;
-      padding: 0 9px;
-      border-radius: 5px;
+      padding: 0 10px;
+      border-radius: 7px;
       cursor: pointer;
       white-space: nowrap;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+      transition: background-color 160ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)), color 160ms ease, box-shadow 160ms ease;
     }
     .cgs-ws-tab:hover {
       color: var(--text-primary);
@@ -78,10 +103,19 @@ function ensureWorkspaceBarStyles(): void {
       font-weight: 600;
       box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24), var(--glass-specular);
     }
+    .cgs-ws-tabs.has-indicator .cgs-ws-tab[aria-selected='true'] {
+      background: transparent;
+      box-shadow: none;
+    }
     [data-theme='light'] .cgs-ws-tab[aria-selected='true'] {
       background: #0f4c81;
       color: #ffffff;
       box-shadow: 0 1px 2px rgba(15, 76, 129, 0.22);
+    }
+    [data-theme='light'] .cgs-ws-tabs.has-indicator .cgs-ws-tab[aria-selected='true'] {
+      background: transparent;
+      color: #ffffff;
+      box-shadow: none;
     }
     .cgs-ws-tab:focus-visible,
     .cgs-ws-popout-btn:focus-visible,
@@ -344,6 +378,7 @@ function ensureWorkspaceBarStyles(): void {
   
     @media (prefers-reduced-motion: reduce) {
       .cgs-ws-tab,
+      .cgs-ws-tab-indicator,
       .cgs-ws-popout-btn,
       .cgs-popout-icon-btn,
       .cgs-popout-return-btn {
@@ -367,6 +402,7 @@ export function resolveEffectiveWorkspaceTab(
 export class WorkspaceBar {
   readonly el: HTMLElement;
   private tablistEl!: HTMLElement;
+  private indicatorEl!: HTMLElement;
   private tabEls = new Map<WorkspaceId, HTMLButtonElement>();
   private syncBadgeEl!: HTMLElement;
   private syncCountEl!: HTMLElement;
@@ -413,6 +449,7 @@ export class WorkspaceBar {
 
     this.el.innerHTML = `
       <div class="cgs-ws-tabs" role="tablist" aria-label="Workspaces">
+        <span class="cgs-ws-tab-indicator" data-slot="tab-indicator" aria-hidden="true"></span>
         ${tabsHtml}
       </div>
       <span class="cgs-ws-sync-badge" data-slot="sync-badge" hidden>
@@ -433,6 +470,7 @@ export class WorkspaceBar {
     `;
 
     this.tablistEl = this.el.querySelector('.cgs-ws-tabs')!;
+    this.indicatorEl = this.el.querySelector('[data-slot="tab-indicator"]')!;
     this.syncBadgeEl = this.el.querySelector('[data-slot="sync-badge"]')!;
     this.syncCountEl = this.el.querySelector('[data-slot="sync-count"]')!;
     this.popoutBtn = this.el.querySelector('[data-action="popout-workspace"]')!;
@@ -442,7 +480,7 @@ export class WorkspaceBar {
       this.tabEls.set(id, btn);
       btn.addEventListener('click', () => {
         if (workspaceRouter.getActive() !== id) {
-          uisfx.play('select');
+          tactileSound.playTab();
         }
         this.actions.onSelectWorkspace(id);
       });
@@ -463,6 +501,23 @@ export class WorkspaceBar {
     const effective = resolveEffectiveWorkspaceTab(active, layoutMode);
     const activeBtn = this.tabEls.get(effective) ?? null;
     syncRovingTablistState(Array.from(this.tabEls.values()), (tab) => tab === activeBtn);
+    this.positionIndicator(activeBtn);
+  }
+
+  private positionIndicator(activeBtn: HTMLButtonElement | null): void {
+    if (!this.indicatorEl || !activeBtn) return;
+    const apply = () => {
+      const width = activeBtn.offsetWidth;
+      if (width <= 0) return;
+      this.tablistEl.classList.add('has-indicator');
+      this.indicatorEl.style.width = `${width}px`;
+      this.indicatorEl.style.transform = `translateX(${activeBtn.offsetLeft}px)`;
+      this.indicatorEl.style.opacity = '1';
+    };
+    apply();
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(apply);
+    }
   }
 
   private syncPeers(count: number): void {

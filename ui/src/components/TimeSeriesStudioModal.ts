@@ -1,4 +1,9 @@
 import { API_BASE } from '../api/client';
+import {
+  consumeEscapeEvent,
+  isEditableKeyTarget,
+  isInteractiveSpaceTarget,
+} from '../lib/modalOverlayGuard';
 import { store } from '../state/store';
 import { getCachedRgbLut256 } from '../utils/canvasPerf';
 import { formatMathHtml } from '../utils/mathFormat';
@@ -785,15 +790,27 @@ export class TimeSeriesStudioModal {
   private playTimer: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
-    if (!this.openState) return;
+    if (!this.openState || e.defaultPrevented) return;
     if (e.key === 'Escape') {
-      e.preventDefault();
+      consumeEscapeEvent(e);
       this.close();
       return;
     }
     const tag = (document.activeElement?.tagName ?? '').toLowerCase();
-    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (
+      tag === 'input' ||
+      tag === 'textarea' ||
+      tag === 'select' ||
+      isEditableKeyTarget(document.activeElement) ||
+      isEditableKeyTarget(e.target)
+    ) {
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
     if (e.code === 'Space') {
+      if (isInteractiveSpaceTarget(document.activeElement) || isInteractiveSpaceTarget(e.target)) {
+        return;
+      }
       e.preventDefault();
       this.togglePlayback();
     } else if (e.key === 'ArrowLeft') {
