@@ -1036,8 +1036,9 @@ impl ChatState {
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(config.timeout_s))
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(crate::security::global_ip_dns_resolver())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("failed to build SSRF-safe chat HTTP client");
 
         let limiter = RateLimiter::new(config.rl_per_hour, config.rl_burst, config.rl_max_clients);
         Self {

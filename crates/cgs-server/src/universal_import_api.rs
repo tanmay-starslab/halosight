@@ -62,10 +62,19 @@ fn sanitized_file_label(path: &Path) -> String {
 }
 
 /// Strictly validate a user-supplied local dataset path before reading:
-/// rejects NUL bytes and `..` traversal components, canonicalizes, verifies a regular file,
+/// rejects NUL bytes and `..` traversal components, canonicalizes, confines the canonical
+/// target (including resolved symlinks) to allowed data roots, verifies a regular file,
 /// enforces the supported dataset extension allowlist and `MAX_IMPORT_FILE_BYTES` ceiling,
 /// and redacts filesystem paths to basename in error messages.
 fn validate_import_path(raw: &str) -> Result<PathBuf, UniversalImportError> {
+    let allowed_roots = crate::security::allowed_data_roots(None, false);
+    validate_import_path_with_roots(raw, &allowed_roots)
+}
+
+pub(crate) fn validate_import_path_with_roots(
+    raw: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, UniversalImportError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(UniversalImportError::InvalidFormat(
@@ -106,6 +115,13 @@ fn validate_import_path(raw: &str) -> Result<PathBuf, UniversalImportError> {
             sanitized_file_label(&expanded)
         ))
     })?;
+
+    if !crate::security::is_within_allowed_roots(&canonical, allowed_roots) {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Import path '{}' is outside allowed data roots",
+            sanitized_file_label(&expanded)
+        )));
+    }
 
     let meta = std::fs::metadata(&canonical).map_err(|e| {
         UniversalImportError::InvalidFormat(format!(

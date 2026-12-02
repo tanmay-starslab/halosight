@@ -1516,6 +1516,14 @@ fn median_f64(vals: &[f64]) -> Option<f64> {
     }
 }
 
+/// Hard upper bounds on Galaxy-QSO cross-matching to prevent O(N*M) CPU/RAM DoS.
+pub const MAX_CROSSMATCH_GALAXIES: usize = 1_000;
+pub const MAX_CROSSMATCH_QSOS: usize = 1_000;
+pub const MAX_CROSSMATCH_ROWS: usize = 2_000;
+pub const MAX_CROSSMATCH_PAIRS: usize = 5_000;
+pub const MAX_CROSSMATCH_RHO_KPC: f64 = 10_000.0;
+pub const MAX_CROSSMATCH_DV_KMS: f64 = 10_000.0;
+
 /// Cross-match foreground galaxies against background QSO sightlines using Planck18 cosmology.
 pub fn crossmatch_galaxy_qso_pairs(
     galaxies: &[GalaxyTargetInput],
@@ -1525,18 +1533,21 @@ pub fn crossmatch_galaxy_qso_pairs(
     allow_associated: bool,
 ) -> GalaxyQsoCrossmatchResult {
     let rho_cap = if max_rho_kpc.is_finite() && max_rho_kpc > 0.0 {
-        max_rho_kpc
+        max_rho_kpc.min(MAX_CROSSMATCH_RHO_KPC)
     } else {
         300.0
     };
     let dv_cap = if max_dv_kms.is_finite() && max_dv_kms > 0.0 {
-        max_dv_kms
+        max_dv_kms.min(MAX_CROSSMATCH_DV_KMS)
     } else {
         500.0
     };
 
+    let bounded_galaxies = &galaxies[..galaxies.len().min(MAX_CROSSMATCH_GALAXIES)];
+    let bounded_qsos = &qsos[..qsos.len().min(MAX_CROSSMATCH_QSOS)];
+
     let mut pairs = Vec::new();
-    for gal in galaxies {
+    'outer: for gal in bounded_galaxies {
         if !gal.ra_deg.is_finite()
             || !gal.dec_deg.is_finite()
             || !gal.redshift.is_finite()
@@ -1549,7 +1560,10 @@ pub fn crossmatch_galaxy_qso_pairs(
             .filter(|r| r.is_finite() && *r > 1.0)
             .unwrap_or_else(|| estimate_r200_kpc(gal.log_mstar, gal.redshift));
 
-        for qso in qsos {
+        for qso in bounded_qsos {
+            if pairs.len() >= MAX_CROSSMATCH_PAIRS {
+                break 'outer;
+            }
             if !qso.ra_deg.is_finite()
                 || !qso.dec_deg.is_finite()
                 || !qso.z_qso.is_finite()
