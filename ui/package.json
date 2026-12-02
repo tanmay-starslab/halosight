@@ -10,12 +10,10 @@
     "typecheck": "tsc --noEmit",
     "test": "node scripts/run-tests.mjs"
   },
-  "dependencies": {
-    "three": "^0.172.0"
-  },
   "devDependencies": {
     "@types/three": "^0.172.0",
     "esbuild": "^0.25.12",
+    "three": "^0.172.0",
     "typescript": "^5.7.3",
     "vite": "^6.1.0"
   }

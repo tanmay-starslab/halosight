@@ -14,7 +14,7 @@ import {
   type ObsSurvey,
   type SubhaloDossier,
 } from '../api/client';
-import { CATALOG_OBJECTS } from '../data/catalog';
+import { CATALOG_OBJECTS, ensureFullCatalogLoaded, isFullCatalogLoaded } from '../data/catalog';
 import {
   clearPinnedRef,
   formatShortCompareLabel,
@@ -1278,6 +1278,14 @@ export class ScalingExplorerModal {
       document.body.appendChild(this.el);
     }
     this.openState = true;
+    if (!isFullCatalogLoaded()) {
+      void ensureFullCatalogLoaded().then(() => {
+        if (this.openState) {
+          this.rebuildAll();
+          this.drawPlot();
+        }
+      });
+    }
     this.pinnedRef = getPinnedRef();
     this.hoveredPoint = null;
     this.suppHoveredPoint = null;

@@ -1,3 +1,4 @@
+import { hashSeed } from '../utils/sharedHelpers';
 import { parseSpiceAbsorbers, type SpiceAbsorber } from '../lib/spiceAbsorbers';
 import { APP_VERSION, EMISSION_LINE_MAP, EMISSION_LINES_12, FIELD_MAP, IONS_16 } from '../data/catalog';
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
@@ -325,14 +326,6 @@ export interface SnapshotOpenResponse {
   streamingStats?: StreamingLoadStats;
 }
 
-function hashSeed(str: string): number {
-  let h = 2166136261 >>> 0;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
-}
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;

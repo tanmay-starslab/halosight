@@ -53,10 +53,12 @@ describe('LabsHubModal catalog completeness and invariants', () => {
     );
   });
 
-  it('wires every catalog actionKey inside main.ts new LabsHubModal(...) and registers modalManager', () => {
+  it('wires every catalog actionKey inside main.ts LabsHubModal options and registers modalManager', () => {
     const mainSrc = src('main.ts');
-    const hubMatch = mainSrc.match(/const labsHubModal = new LabsHubModal\(\{([\s\S]*?)\}\);/);
-    assert.ok(hubMatch, 'new LabsHubModal({...}) instantiation not found in main.ts');
+    const hubMatch = mainSrc.match(
+      /const labsHubModalOptions:\s*LabsHubModalOptions\s*=\s*\{([\s\S]*?)\n  \};/,
+    );
+    assert.ok(hubMatch, 'labsHubModalOptions not found in main.ts');
 
     const wiredKeys = new Set(
       Array.from(hubMatch[1].matchAll(/^\s*([A-Za-z0-9_]+)\s*:/gm), (m) => m[1]),
@@ -69,7 +71,7 @@ describe('LabsHubModal catalog completeness and invariants', () => {
       );
     }
 
-    assert.match(mainSrc, /modalManager\.register\(\{\s*id:\s*'labsHub'/);
+    assert.match(mainSrc, /createLazyModal\(\s*'labsHub'/);
   });
 
   it('has unique IDs, unique actionKeys, and non-empty categories', () => {

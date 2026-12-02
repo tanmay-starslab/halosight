@@ -30,7 +30,7 @@ pub const LOG_T_EFF_SUN: f64 = 3.761_326_3;
 /// Solar surface gravity log10(g_sun / [cm s^-2]).
 pub const LOG_G_SUN_CGS: f64 = 4.438_068;
 /// Asplund et al. (2009) protosolar bulk metallicity Z_sun.
-pub const Z_SUN_ASPLUND09: f64 = 0.0142;
+pub const Z_SUN_ASPLUND09: f64 = crate::cosmology::Z_SOLAR_ASPLUND09_PROTOSOLAR;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);

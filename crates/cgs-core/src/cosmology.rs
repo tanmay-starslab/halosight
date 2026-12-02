@@ -19,6 +19,41 @@ pub const PLANCK18_OMEGA_M: f64 = 0.3153;
 /// Canonical Planck 2018 dark energy density parameter $\Omega_\Lambda = 1 - \Omega_m$.
 pub const PLANCK18_OMEGA_L: f64 = 0.6847;
 
+/// Gravitational constant $G$ in $\mathrm{kpc\,(km\,s^{-1})^2\,M_\odot^{-1}}$.
+pub const G_KPC_KMS2_MSUN: f64 = 4.300_917_270_036_28e-6;
+/// Mean molecular weight $\mu \approx 0.59$ for fully ionized primordial gas ($X = 0.76, Y = 0.24$).
+pub const MU_IONIZED_PRIMORDIAL: f64 = 0.59;
+/// Conversion factor $m_p / (2 k_B)$ in $\mathrm{K / (km\,s^{-1})^2}$
+/// ($1.67262192369 \times 10^{-24} \times 10^{10} / (2 \times 1.380649 \times 10^{-16})$).
+pub const MP_OVER_2KB_K_PER_KMS2: f64 =
+    (1.672_621_923_69e-24 * 1.0e10) / (2.0 * 1.380_649e-16);
+/// Critical density scaling $\rho_{\mathrm{crit},0} / h^2 = 3 (100\,\mathrm{km\,s^{-1}\,Mpc^{-1}})^2 / (8\pi G)$
+/// in $M_\odot\,\mathrm{kpc}^{-3}$.
+pub const RHO_CRIT_0_H2_MSUN_KPC3: f64 = 277.536_627;
+/// Canonical Planck 2018 present-day critical density $\rho_{\mathrm{crit}}(z=0)$ in $M_\odot\,\mathrm{kpc}^{-3}$
+/// ($H_0 = 67.36\,\mathrm{km\,s^{-1}\,Mpc^{-1}} \Rightarrow 125.92886\,M_\odot\,\mathrm{kpc}^{-3}$).
+pub const PLANCK18_RHO_CRIT_0_MSUN_KPC3: f64 = RHO_CRIT_0_H2_MSUN_KPC3
+    * (PLANCK18_H0_KMS_MPC / 100.0)
+    * (PLANCK18_H0_KMS_MPC / 100.0);
+
+/// Exact pure-hydrogen Eddington luminosity per solar mass [$\mathrm{erg\,s^{-1}\,M_\odot^{-1}}$]:
+/// $L_{\mathrm{Edd}} / M_\odot = 4 \pi G M_\odot m_p c / \sigma_T \approx 1.257104 \times 10^{38}\,\mathrm{erg\,s^{-1}\,M_\odot^{-1}}$.
+pub const L_EDD_PER_MSUN_EXACT_CGS: f64 = (4.0
+    * std::f64::consts::PI
+    * 6.674_30e-8
+    * 1.988_47e33
+    * 1.672_621_923_69e-24
+    * 2.997_924_58e10)
+    / 6.652_458_732_1e-25;
+
+/// Canonical solar metallicity mass fraction conventions across `cgs-core`:
+/// - `Z_SOLAR_WIERSMA09` ($0.0127$): Wiersma et al. (2009) / IllustrisTNG / EAGLE (`GasSnapshot::metallicity_zsun`).
+/// - `Z_SOLAR_ASPLUND09_PHOTOSPHERIC` ($0.0134$): Asplund et al. (2009) photospheric (FIRE-2 / GIZMO).
+/// - `Z_SOLAR_ASPLUND09_PROTOSOLAR` ($0.0142$): Asplund et al. (2009) protosolar (MIST / MESA / one-zone GCE).
+pub const Z_SOLAR_WIERSMA09: f64 = 0.0127;
+pub const Z_SOLAR_ASPLUND09_PHOTOSPHERIC: f64 = 0.0134;
+pub const Z_SOLAR_ASPLUND09_PROTOSOLAR: f64 = 0.0142;
+
 /// Flat $\Lambda$CDM cosmological parameter set.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FlatLcdmCosmology {
@@ -153,12 +188,100 @@ impl FlatLcdmCosmology {
         }
         (1.0 / a - 1.0).clamp(0.0, 40.0)
     }
+
+    /// Critical density $\rho_{\mathrm{crit}}(z) = 3 H(z)^2 / (8\pi G)$ in $M_\odot\,\mathrm{kpc}^{-3}$.
+    #[inline]
+    pub fn rho_crit_msun_kpc3(self, z: f64) -> f64 {
+        let h = self.h0_kms_mpc / 100.0;
+        let ez = self.e_z(z);
+        RHO_CRIT_0_H2_MSUN_KPC3 * h * h * ez * ez
+    }
+
+    /// Critical overdensity virial radius $R_{200c}(M_{200c}, z)$ in kpc.
+    #[inline]
+    pub fn r200c_kpc(self, m200c_msun: f64, z: f64) -> f64 {
+        let m = m200c_msun.max(1.0);
+        let rho_c = self.rho_crit_msun_kpc3(z);
+        ((3.0 * m) / (4.0 * std::f64::consts::PI * 200.0 * rho_c)).cbrt()
+    }
+
+    /// Bryan & Norman (1998, ApJ 495, 80, Eq. 6) spherical-collapse virial overdensity
+    /// $\Delta_{\mathrm{vir}}(z) = 18\pi^2 + 82 x - 39 x^2$ with $x = \Omega_m(z) - 1$.
+    #[inline]
+    pub fn bryan_norman_delta_vir(self, z: f64) -> f64 {
+        let zp1 = 1.0 + z.max(0.0);
+        let om_z_num = self.omega_m * zp1 * zp1 * zp1;
+        let ez2 = om_z_num + self.omega_l;
+        let x = (om_z_num / ez2) - 1.0;
+        18.0 * std::f64::consts::PI * std::f64::consts::PI + 82.0 * x - 39.0 * x * x
+    }
+
+    /// Bryan & Norman (1998) virial radius $R_{\mathrm{vir}}(M_{\mathrm{vir}}, z)$ in kpc.
+    #[inline]
+    pub fn r_vir_bryan_norman_kpc(self, m_vir_msun: f64, z: f64) -> f64 {
+        let m = m_vir_msun.max(1.0);
+        let delta = self.bryan_norman_delta_vir(z);
+        let rho_c = self.rho_crit_msun_kpc3(z);
+        ((3.0 * m) / (4.0 * std::f64::consts::PI * delta * rho_c)).cbrt()
+    }
+
+    /// Virial temperature $T_{200c} = \frac{\mu m_p G M_{200c}}{2 k_B R_{200c}}$ in K
+    /// ($\Delta = 200\,\rho_{\mathrm{crit}}(z)$, $\mu = 0.59$).
+    #[inline]
+    pub fn t200c_k(self, m200c_msun: f64, z: f64) -> f64 {
+        let m = m200c_msun.max(1.0);
+        let r200 = self.r200c_kpc(m, z).max(1.0e-6);
+        let v200_sq = (G_KPC_KMS2_MSUN * m) / r200;
+        MU_IONIZED_PRIMORDIAL * MP_OVER_2KB_K_PER_KMS2 * v200_sq
+    }
+
+    /// Bryan & Norman (1998) virial temperature
+    /// $T_{\mathrm{vir}} = \frac{\mu m_p G M_{\mathrm{vir}}}{2 k_B R_{\mathrm{vir}}}$ in K
+    /// ($\Delta = \Delta_{\mathrm{vir}}(z)\,\rho_{\mathrm{crit}}(z)$, $\mu = 0.59$).
+    #[inline]
+    pub fn t_vir_bryan_norman_k(self, m_vir_msun: f64, z: f64) -> f64 {
+        let m = m_vir_msun.max(1.0);
+        let rvir = self.r_vir_bryan_norman_kpc(m, z).max(1.0e-6);
+        let vvir_sq = (G_KPC_KMS2_MSUN * m) / rvir;
+        MU_IONIZED_PRIMORDIAL * MP_OVER_2KB_K_PER_KMS2 * vvir_sq
+    }
 }
 
 impl Default for FlatLcdmCosmology {
     fn default() -> Self {
         Self::PLANCK18
     }
+}
+
+/// Canonical virial temperature $T_{\mathrm{vir}} = \mu m_p V^2 / (2 k_B)$ in K from circular
+/// velocity `v_kms` [km/s], using fully ionized primordial $\mu = 0.59$.
+#[inline]
+pub fn virial_temperature_from_v_kms(v_kms: f64) -> f64 {
+    MU_IONIZED_PRIMORDIAL * MP_OVER_2KB_K_PER_KMS2 * v_kms * v_kms
+}
+
+/// Canonical Planck 2018 critical density $\rho_{\mathrm{crit}}(z)$ in $M_\odot\,\mathrm{kpc}^{-3}$.
+#[inline]
+pub fn planck18_rho_crit_msun_kpc3(z: f64) -> f64 {
+    FlatLcdmCosmology::PLANCK18.rho_crit_msun_kpc3(z)
+}
+
+/// Canonical Planck 2018 critical-overdensity radius $R_{200c}(M_{200c}, z)$ in kpc.
+#[inline]
+pub fn planck18_r200c_kpc(m200c_msun: f64, z: f64) -> f64 {
+    FlatLcdmCosmology::PLANCK18.r200c_kpc(m200c_msun, z)
+}
+
+/// Canonical Planck 2018 $T_{200c}(M_{200c}, z)$ virial temperature in K ($\Delta = 200\rho_{\mathrm{crit}}$).
+#[inline]
+pub fn planck18_t200c_k(m200c_msun: f64, z: f64) -> f64 {
+    FlatLcdmCosmology::PLANCK18.t200c_k(m200c_msun, z)
+}
+
+/// Canonical Planck 2018 Bryan & Norman (1998) virial temperature $T_{\mathrm{vir}}(M_{\mathrm{vir}}, z)$ in K.
+#[inline]
+pub fn planck18_tvir_bryan_norman_k(m_vir_msun: f64, z: f64) -> f64 {
+    FlatLcdmCosmology::PLANCK18.t_vir_bryan_norman_k(m_vir_msun, z)
 }
 
 /// Canonical Planck 2018 luminosity distance $d_L(z)$ in Mpc.
@@ -211,19 +334,92 @@ mod tests {
             let dl_bagpipes = crate::bagpipes_toolkit::luminosity_distance_mpc(z);
             let dl_cigale = crate::cigale_toolkit::luminosity_distance_mpc(z);
             let dl_prospector = crate::prospector_toolkit::prospector_luminosity_distance_mpc(z);
+            let dl_sed_fitter = crate::sed_fitter::luminosity_distance_mpc(z);
+            let dl_mock_sps = crate::mock_sps::sps_luminosity_distance_mpc(z);
+            let dl_nebular = crate::nebular_sed::luminosity_distance_mpc(z);
+            let dl_gw_smbh = crate::gw_smbh::planck18_luminosity_distance_mpc(z);
+            let dl_blazar = crate::blazar_neutrino::blazar_luminosity_distance_mpc(z);
+            let dl_transients = crate::transients::transient_luminosity_distance_mpc(z);
+            let dl_grb = crate::grb_afterglow::grb_luminosity_distance_mpc(z);
+
+            for (name, val, tol) in [
+                ("bagpipes", dl_bagpipes, 1e-6),
+                ("cigale", dl_cigale, 1e-6),
+                ("prospector", dl_prospector, 5e-4),
+                ("sed_fitter", dl_sed_fitter, 1e-12),
+                ("mock_sps", dl_mock_sps, 1e-12),
+                ("nebular_sed", dl_nebular, 1e-12),
+                ("gw_smbh", dl_gw_smbh, 1e-12),
+                ("blazar_neutrino", dl_blazar, 1e-12),
+                ("transients", dl_transients, 1e-12),
+                ("grb_afterglow", dl_grb, 1e-12),
+            ] {
+                assert!(
+                    (val - dl_ref).abs() / dl_ref < tol,
+                    "{name} d_L({z})={val} != Planck18 {dl_ref}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cross_module_t_vir_c200c_rho_crit_and_l_edd_parity() {
+        // 1. T_200c vs Bryan-Norman T_vir for 1e12 Msun halo at z=0 and z=2
+        let t200_z0 = planck18_t200c_k(1.0e12, 0.0);
+        let t200_z2 = planck18_t200c_k(1.0e12, 2.0);
+        let tvir_bn_z0 = planck18_tvir_bryan_norman_k(1.0e12, 0.0);
+        let tvir_bn_z2 = planck18_tvir_bryan_norman_k(1.0e12, 2.0);
+        assert!(
+            (t200_z0 - 7.263e5).abs() / 7.263e5 < 2e-3,
+            "T_200c(1e12, z=0) expected ~7.263e5 K, got {t200_z0}"
+        );
+        assert!(
+            (t200_z2 - 1.522e6).abs() / 1.522e6 < 2e-3,
+            "T_200c(1e12, z=2) expected ~1.522e6 K, got {t200_z2}"
+        );
+        assert!(
+            (tvir_bn_z0 - 5.826e5).abs() / 5.826e5 < 2e-3,
+            "T_vir_BN(1e12, z=0) expected ~5.826e5 K, got {tvir_bn_z0}"
+        );
+        assert!(
+            (tvir_bn_z2 - 1.446e6).abs() / 1.446e6 < 2e-3,
+            "T_vir_BN(1e12, z=2) expected ~1.446e6 K, got {tvir_bn_z2}"
+        );
+        // E(z)^(2/3) scaling for T_200c
+        let ez2 = FlatLcdmCosmology::PLANCK18.e_z(2.0);
+        assert!(((t200_z2 / t200_z0) - ez2.powf(2.0 / 3.0)).abs() < 1e-10);
+
+        // 2. Dutton & Maccio (2014) c200c parity across dm_halos & profiles
+        for (m, z) in [(1.0e12, 0.0), (1.0e12, 2.0), (1.0e12, 3.0), (1.0e14, 2.0)] {
+            let c_dm = crate::dm_halos::dutton_maccio14_c200c(m, z);
+            let c_prof = crate::profiles::nfw_concentration_c200(m, z);
             assert!(
-                (dl_bagpipes - dl_ref).abs() / dl_ref < 1e-6,
-                "bagpipes d_L({z})={dl_bagpipes} != Planck18 {dl_ref}"
-            );
-            assert!(
-                (dl_cigale - dl_ref).abs() / dl_ref < 1e-6,
-                "cigale d_L({z})={dl_cigale} != Planck18 {dl_ref}"
-            );
-            assert!(
-                (dl_prospector - dl_ref).abs() / dl_ref < 5e-4,
-                "prospector d_L({z})={dl_prospector} != Planck18 {dl_ref}"
+                (c_dm - c_prof).abs() < 1e-12,
+                "c200c mismatch at M={m:.1e}, z={z}: dm_halos={c_dm} vs profiles={c_prof}"
             );
         }
+
+        // 3. Planck18 rho_crit(0) parity across cosmology, dm_halos, profiles, galactic_dynamics
+        let rc0 = planck18_rho_crit_msun_kpc3(0.0);
+        assert!((rc0 - 125.929).abs() < 0.02, "rho_crit(0) = {rc0}");
+        assert!((crate::dm_halos::rho_crit_dm_msun_kpc3(0.0) - rc0).abs() / rc0 < 1e-5);
+        assert!((crate::profiles::rho_crit_msun_kpc3(0.0) - rc0).abs() / rc0 < 1e-5);
+        assert!((crate::galactic_dynamics::RHO_CRIT_Z0_MSUN_KPC3 - rc0).abs() / rc0 < 1e-6);
+
+        // 4. Exact pure-H Eddington luminosity parity across agn_smbh, xray_binary, transients
+        assert!(
+            (L_EDD_PER_MSUN_EXACT_CGS - 1.257_104e38).abs() / 1.257_104e38 < 1e-5,
+            "L_Edd exact = {L_EDD_PER_MSUN_EXACT_CGS:.6e}"
+        );
+        assert_eq!(crate::agn_smbh::L_EDD_PER_MSUN_CGS, L_EDD_PER_MSUN_EXACT_CGS);
+        assert_eq!(
+            crate::xray_binary::BHXRB_L_EDD_PER_MSUN,
+            L_EDD_PER_MSUN_EXACT_CGS
+        );
+        assert_eq!(
+            crate::transients::TRANSIENT_L_EDD_PER_MSUN_CGS,
+            L_EDD_PER_MSUN_EXACT_CGS
+        );
     }
 
     #[test]

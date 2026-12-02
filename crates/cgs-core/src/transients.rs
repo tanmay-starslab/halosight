@@ -53,7 +53,7 @@ const KMS_TO_CMS: f64 = 1.0e5; // cm s^-1 per km s^-1
 const ERG_PER_E51: f64 = 1.0e51;
 
 /// Exact Eddington luminosity per solar mass (pure ionized hydrogen Thomson cross-section).
-pub const TRANSIENT_L_EDD_PER_MSUN_CGS: f64 = 1.257e38;
+pub const TRANSIENT_L_EDD_PER_MSUN_CGS: f64 = crate::cosmology::L_EDD_PER_MSUN_EXACT_CGS;
 
 /// Radioactive decay lifetimes & specific heating rates (Nadyozhin 1994; Arnett 1982).
 pub const TAU_NI56_DAYS: f64 = 8.77;
@@ -68,11 +68,6 @@ pub const SEDOV_XI0: f64 = 1.15167;
 
 /// Kim & Ostriker (2015) fiducial terminal momentum [Msun km/s] at E51=1, nH=1, Z=1.
 pub const KO15_P_TERM_FIDUCIAL_MSUN_KMS: f64 = 2.8e5;
-
-/// Planck 2018 flat Lambda-CDM parameters.
-const PLANCK18_H0: f64 = 67.4;
-const PLANCK18_OM: f64 = 0.315;
-const PLANCK18_OL: f64 = 0.685;
 
 /// Effective wavelengths [Angstrom] and Rubin LSST 5-sigma single-visit depths (Ivezic+19).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,29 +153,9 @@ pub fn rubin_lsst_filter_bands() -> Vec<TransientFilterBand> {
 // Cosmology & Blackbody Photometry Helpers
 // ============================================================================
 
-/// Planck18 luminosity distance $D_L(z)$ in Mpc via 200-step Simpson quadrature.
+/// Canonical Planck18 luminosity distance $D_L(z)$ in Mpc (delegated to `cosmology::PLANCK18`).
 pub fn transient_luminosity_distance_mpc(z: f64) -> f64 {
-    let z = z.max(0.0);
-    if z < 1e-6 {
-        return (z * (C_CGS / KMS_TO_CMS) / PLANCK18_H0).max(0.01);
-    }
-    let n = 200usize;
-    let dz = z / (n as f64);
-    let mut sum = 0.0;
-    for i in 0..=n {
-        let zi = (i as f64) * dz;
-        let ez = (PLANCK18_OM * (1.0 + zi).powi(3) + PLANCK18_OL).sqrt();
-        let w = if i == 0 || i == n {
-            1.0
-        } else if i % 2 == 1 {
-            4.0
-        } else {
-            2.0
-        };
-        sum += w / ez;
-    }
-    let dc_mpc = ((C_CGS / KMS_TO_CMS) / PLANCK18_H0) * (dz / 3.0) * sum;
-    dc_mpc * (1.0 + z)
+    crate::cosmology::planck18_luminosity_distance_mpc(z)
 }
 
 /// Planck spectral radiance $B_\nu(\nu, T)$ in $\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}\,sr^{-1}}$.
@@ -2641,5 +2616,19 @@ mod tests {
             assert!((lc_lo.distance_mpc - 0.01).abs() < 1e-12);
             assert!(lc_lo.distance_modulus.is_finite());
         }
+    }
+
+    #[test]
+    fn schwarzschild_radius_matches_published_value() {
+        // IAU 2015 / CODATA 2018: R_s(1 Msun) = 2 G Msun / c^2 = 2.95325 km = 2.95325e5 cm
+        let rs_sun_cm = schwarzschild_radius_cm(1.0);
+        let rs_sun_km = rs_sun_cm / 1.0e5;
+        assert!(
+            (rs_sun_km - 2.9533).abs() < 2.0e-4,
+            "R_s(1 Msun) expected 2.9533 km (2.9533e5 cm), got {rs_sun_km:.6} km"
+        );
+        // Linear scaling with BH mass: M87* (~6.5e9 Msun -> ~1.92e15 cm)
+        let rs_1e6_cm = schwarzschild_radius_cm(1.0e6);
+        assert!(((rs_1e6_cm / rs_sun_cm) - 1.0e6).abs() < 1.0e-6);
     }
 }

@@ -41,7 +41,7 @@ describe('PpxfToolkitModal presets, accessibility, and Dual-Engine invariants', 
 
   it('wires Dual-Engine API endpoints, pop-out registry parity, and AbortController stale-response guard', () => {
     const modalSrc = uiSrc('components/PpxfToolkitModal.ts');
-    const hubSrc = uiSrc('components/LabsHubModal.ts');
+    const hubSrc = uiSrc('data/labsHubCatalog.ts');
     const mainSrc = uiSrc('main.ts');
     const registrySrc = uiSrc('lib/toolkitRegistry.ts');
 

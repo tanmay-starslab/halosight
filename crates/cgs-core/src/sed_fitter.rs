@@ -401,25 +401,9 @@ pub fn cosmo_e_z(z: f64) -> f64 {
     (OMEGA_M * zp1 * zp1 * zp1 + OMEGA_L).sqrt()
 }
 
-/// Luminosity distance $d_L(z)$ in Mpc (Planck18 flat $\Lambda$CDM).
+/// Luminosity distance $d_L(z)$ in Mpc (Planck18 flat $\Lambda$CDM, delegated to `cosmology::PLANCK18`).
 pub fn luminosity_distance_mpc(z: f64) -> f64 {
-    let z = z.max(1.0e-5);
-    let n = 64usize;
-    let dz = z / (n as f64);
-    let mut sum = 0.0;
-    for i in 0..=n {
-        let zi = (i as f64) * dz;
-        let w = if i == 0 || i == n {
-            1.0
-        } else if i % 2 == 1 {
-            4.0
-        } else {
-            2.0
-        };
-        sum += w / cosmo_e_z(zi);
-    }
-    let dc_mpc = (299_792.458 / H0_KMS_MPC) * (dz / 3.0) * sum;
-    dc_mpc * (1.0 + z)
+    crate::cosmology::planck18_luminosity_distance_mpc(z)
 }
 
 /// Age of the Universe $t_{\mathrm{univ}}(z)$ in Gyr (Planck18 flat $\Lambda$CDM).
@@ -2355,9 +2339,15 @@ mod tests {
         let t_red = madau1995_igm_transmission(1.0, 5.0); // rest = 1667 A
         assert!((t_red - 1.0).abs() < 1.0e-12);
 
-        // In Lyman-alpha forest at z = 5 (obs = 0.65 um -> rest = 1083 A)
+        // In Lyman-alpha forest at z = 5 (obs = 0.65 um -> rest = 1083 A):
+        // Madau (1995) Table 1 Ly-alpha optical depth tau = 0.0036 * (6500 / 1215.67)^3.46 = 1.1920 -> T = exp(-1.1920) = 0.3036
         let t_forest = madau1995_igm_transmission(0.65, 5.0);
-        assert!(t_forest < 0.4 && t_forest > 0.0, "t_forest={t_forest}");
+        let tau_ly_a_expected = 0.0036 * (6500.0_f64 / 1215.67).powf(3.46);
+        let t_forest_expected = (-tau_ly_a_expected).exp();
+        assert!(
+            (t_forest - t_forest_expected).abs() < 1.0e-6,
+            "Madau (1995) Ly-alpha forest T(0.65um, z=5) expected {t_forest_expected:.6}, got {t_forest:.6}"
+        );
 
         // Below Lyman limit at z = 5 (obs = 0.50 um -> rest = 833 A)
         let t_lyc = madau1995_igm_transmission(0.50, 5.0);
@@ -2373,6 +2363,23 @@ mod tests {
             assert!(k_uv > k_v && k_v > k_ir, "law={law:?}: {k_uv}, {k_v}, {k_ir}");
             assert!((k_v - 1.0).abs() < 0.05, "law={law:?} A_V norm={k_v}");
         }
+        // Quantitative Calzetti et al. (2000, ApJ 533, 682, Eq. 4) anchors with R_V = 4.05:
+        // k(0.55 um) / R_V = 0.9995, k(0.15 um) / R_V = 2.5515, k(1.25 um) / R_V = 0.3279
+        let cal_v = dust_attenuation_ratio(0.55, DustLaw::Calzetti2000, false);
+        assert!(
+            (cal_v - 0.9995).abs() < 1.0e-3,
+            "Calzetti (2000) k(0.55um)/R_V expected 0.9995, got {cal_v:.6}"
+        );
+        let cal_fuv = dust_attenuation_ratio(0.15, DustLaw::Calzetti2000, false);
+        assert!(
+            (cal_fuv - 2.5515).abs() < 2.0e-3,
+            "Calzetti (2000) k(0.15um)/R_V expected 2.5515, got {cal_fuv:.6}"
+        );
+        let cal_j = dust_attenuation_ratio(1.25, DustLaw::Calzetti2000, false);
+        assert!(
+            (cal_j - 0.3279).abs() < 2.0e-3,
+            "Calzetti (2000) k(1.25um)/R_V expected 0.3279, got {cal_j:.6}"
+        );
         // Charlot & Fall birth clouds have 2.5x optical depth of diffuse ISM
         let cf_ism = dust_attenuation_ratio(0.55, DustLaw::CharlotFall2000, false);
         let cf_bc = dust_attenuation_ratio(0.55, DustLaw::CharlotFall2000, true);

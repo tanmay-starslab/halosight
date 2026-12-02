@@ -43,10 +43,6 @@ pub const PLANCK18_H0: f64 = 67.4;
 pub const PLANCK18_OMEGA_M: f64 = 0.315;
 /// Planck18 dark energy density parameter Omega_L0.
 pub const PLANCK18_OMEGA_L: f64 = 0.685;
-/// Proton mass in grams.
-const M_PROTON_G: f64 = 1.67262192369e-24;
-/// Boltzmann constant in erg / K.
-const K_BOLTZMANN_CGS: f64 = 1.380649e-16;
 /// Seconds per year.
 const SEC_PER_YR: f64 = 3.15576e7;
 /// Core-collapse supernova energy in erg.
@@ -55,8 +51,8 @@ pub const E_SN_ERG: f64 = 1.0e51;
 pub const M_STAR_PER_SN_MSUN: f64 = 100.0;
 /// FIRE-2 IMF-averaged net metal yield y_Z (Hopkins et al. 2018).
 pub const FIRE2_METAL_YIELD: f64 = 0.032;
-/// Solar metallicity mass fraction Z_sun (Asplund et al. 2009).
-pub const Z_SUN_MASS_FRAC: f64 = 0.0134;
+/// Solar metallicity mass fraction Z_sun (Asplund et al. 2009 photospheric).
+pub const Z_SUN_MASS_FRAC: f64 = crate::cosmology::Z_SOLAR_ASPLUND09_PHOTOSPHERIC;
 /// Fiducial stellar feedback momentum per unit stellar mass P*/m* in km/s (Orr et al. 2018).
 pub const FIDUCIAL_PSTAR_OVER_MSTAR_KMS: f64 = 3000.0;
 
@@ -437,20 +433,18 @@ pub fn compute_virial_properties(log_mvir_msun: f64, redshift: f64) -> (f64, f64
     let v_vir_kms = (G_KPC_KMS2_MSUN * m_vir / r_vir_kpc).sqrt().max(5.0);
     let v_circ_kms = 1.15 * v_vir_kms;
     // T_vir = mu m_p v_vir^2 / (2 k_B), mu = 0.59 for fully ionized primordial+metal gas
-    let v_vir_cms = v_vir_kms * 1.0e5;
-    let t_vir_k = (0.59 * M_PROTON_G * v_vir_cms * v_vir_cms) / (2.0 * K_BOLTZMANN_CGS);
+    let t_vir_k = crate::cosmology::virial_temperature_from_v_kms(v_vir_kms);
     (r_vir_kpc, v_vir_kms, v_circ_kms, t_vir_k)
 }
 
-/// NFW escape velocity at radius r / R_vir (km/s) using Dutton & Maccio (2014) concentration.
+/// NFW escape velocity at radius r / R_vir (km/s) using canonical Dutton & Maccio (2014) concentration.
 pub fn nfw_escape_velocity_kms(
     r_over_rvir: f64,
     v_vir_kms: f64,
     log_mvir_msun: f64,
     redshift: f64,
 ) -> f64 {
-    let log_c = 0.905 - 0.101 * (log_mvir_msun - 12.0) - 0.35 * (1.0 + redshift).log10();
-    let c = 10.0_f64.powf(log_c).clamp(3.0, 20.0);
+    let c = crate::dm_halos::dutton_maccio14_c200c(10.0_f64.powf(log_mvir_msun), redshift);
     let x = (r_over_rvir.clamp(0.02, 2.0)) * c;
     let g_c = (1.0 + c).ln() - c / (1.0 + c);
     // |Phi(r)| / v_vir^2 = (c / g(c)) * ln(1 + x) / x

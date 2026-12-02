@@ -73,7 +73,7 @@ describe('RadexToolkitModal (Dual-Engine RADEX / DESPOTIC Non-LTE Studio)', () =
   });
 
   it('is registered in toolkitRegistry, LabsHubModal, and main.ts without duplicate ?toolkit= handler', () => {
-    const hub = readSrc('components/LabsHubModal.ts');
+    const hub = readSrc('data/labsHubCatalog.ts');
     const main = readSrc('main.ts');
     const registry = readSrc('lib/toolkitRegistry.ts');
 
