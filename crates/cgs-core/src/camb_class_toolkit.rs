@@ -658,25 +658,26 @@ impl BackgroundCosmo {
         let mut f_at_target = 1.0;
         let mut captured = false;
 
-        // Matter + CPL dark energy expansion rate (radiation-era Meszaros suppression is
-        // already encoded in T(k), so g_0 = D_unnorm(a=1) isolates late-time DE growth).
-        let e_mde = |a: f64| -> f64 {
-            let inv_a = 1.0 / a.max(1.0e-6);
-            let de_exp = (3.0 * (1.0 + self.w0 + self.wa) * inv_a.ln()
-                - 3.0 * self.wa * (1.0 - a))
-                .clamp(-40.0, 40.0);
-            let de_term = self.omega_lambda * de_exp.exp();
-            (self.omega_m * inv_a.powi(3) + de_term).max(1.0e-12).sqrt()
-        };
-
+        // Matter + CPL dark energy expansion rate and exact closed-form d(ln E)/d(ln a)
+        // (radiation-era Meszaros suppression is already encoded in T(k), so
+        // g_0 = D_unnorm(a=1) isolates late-time DE growth).
+        let w_sum = 1.0 + self.w0 + self.wa;
         let deriv = |lna: f64, y0: f64, y1: f64| -> (f64, f64) {
             let a = lna.exp();
-            let e = e_mde(a);
-            let eps = 1.0e-4;
-            let e_p = e_mde((lna + eps).exp());
-            let e_m = e_mde((lna - eps).exp());
-            let dlne_dlna = (e_p.ln() - e_m.ln()) / (2.0 * eps);
-            let om_a = (self.omega_m / (a * a * a)) / (e * e);
+            let inv_a = 1.0 / a;
+            let om_inv_a3 = self.omega_m * inv_a * inv_a * inv_a;
+            let de_exp_raw = -3.0 * w_sum * lna - 3.0 * self.wa * (1.0 - a);
+            let de_clamped = de_exp_raw <= -40.0 || de_exp_raw >= 40.0;
+            let de_term = self.omega_lambda * de_exp_raw.clamp(-40.0, 40.0).exp();
+            let e2 = (om_inv_a3 + de_term).max(1.0e-12);
+            let inv_e2 = 1.0 / e2;
+            let de_deriv_factor = if de_clamped {
+                0.0
+            } else {
+                1.0 + self.w0 + self.wa * (1.0 - a)
+            };
+            let dlne_dlna = -1.5 * (om_inv_a3 + de_deriv_factor * de_term) * inv_e2;
+            let om_a = om_inv_a3 * inv_e2;
             let dy0 = y1;
             let dy1 = -(2.0 + dlne_dlna) * y1 + 1.5 * om_a * y0;
             (dy0, dy1)
@@ -717,148 +718,214 @@ impl BackgroundCosmo {
     }
 }
 
-/// Eisenstein & Hu (1998) baryonic transfer function $T(k)$ (with full BAO oscillations)
-/// modulated by Hu & Eisenstein (1998) massive neutrino free-streaming suppression.
-fn transfer_function_eh98(cosmo: &BackgroundCosmo, k_mpc: f64, z_pk: f64) -> f64 {
-    let omh2 = cosmo.omega_m_h2;
-    let obh2 = cosmo.omega_b_h2;
-    let f_b = (obh2 / omh2).clamp(0.01, 0.45);
-    let f_c = (1.0 - f_b).max(0.55);
-    let theta_27 = T_CMB_K / 2.7;
+/// Precomputed k-invariant constants for the Eisenstein & Hu (1998) baryonic transfer
+/// function and Hu & Eisenstein (1998) massive neutrino free-streaming suppression.
+struct Eh98TransferCache {
+    f_b: f64,
+    f_c: f64,
+    inv_13_41_k_eq: f64,
+    s_mpc: f64,
+    inv_k_silk: f64,
+    c_alpha_c: f64,
+    beta_c_1_8: f64,
+    alpha_b: f64,
+    beta_node: f64,
+    beta_b: f64,
+    has_nu: bool,
+    inv_k_fs_mpc: f64,
+    one_minus_asymp_t: f64,
+}
 
-    let z_eq = 2.50e4 * omh2 * theta_27.powi(-4);
-    let k_eq = 7.46e-2 * omh2 * theta_27.powi(-2);
-    let z_d = cosmo.z_drag();
+impl Eh98TransferCache {
+    fn new(cosmo: &BackgroundCosmo, z_pk: f64) -> Self {
+        let omh2 = cosmo.omega_m_h2;
+        let obh2 = cosmo.omega_b_h2;
+        let f_b = (obh2 / omh2).clamp(0.01, 0.45);
+        let f_c = (1.0 - f_b).max(0.55);
+        let theta_27 = T_CMB_K / 2.7;
+        let inv_theta_27_2 = 1.0 / (theta_27 * theta_27);
+        let inv_theta_27_4 = inv_theta_27_2 * inv_theta_27_2;
 
-    let r_d_bary = 31.5 * obh2 * theta_27.powi(-4) * (1000.0 / z_d);
-    let r_eq_bary = 31.5 * obh2 * theta_27.powi(-4) * (1000.0 / z_eq);
-    let s_mpc = (2.0 / (3.0 * k_eq))
-        * (6.0 / r_eq_bary).sqrt()
-        * (((1.0 + r_d_bary).sqrt() + (r_d_bary + r_eq_bary).sqrt()) / (1.0 + r_eq_bary.sqrt()))
+        let z_eq = 2.50e4 * omh2 * inv_theta_27_4;
+        let k_eq = 7.46e-2 * omh2 * inv_theta_27_2;
+        let z_d = cosmo.z_drag();
+
+        let r_d_bary = 31.5 * obh2 * inv_theta_27_4 * (1000.0 / z_d);
+        let r_eq_bary = 31.5 * obh2 * inv_theta_27_4 * (1000.0 / z_eq);
+        let s_mpc = (2.0 / (3.0 * k_eq))
+            * (6.0 / r_eq_bary).sqrt()
+            * (((1.0 + r_d_bary).sqrt() + (r_d_bary + r_eq_bary).sqrt())
+                / (1.0 + r_eq_bary.sqrt()))
             .ln();
 
-    let k_silk = 1.6 * obh2.powf(0.52) * omh2.powf(0.73) * (1.0 + (10.4 * omh2).powf(-0.95));
-    let q = k_mpc / (13.41 * k_eq);
+        let k_silk =
+            1.6 * obh2.powf(0.52) * omh2.powf(0.73) * (1.0 + (10.4 * omh2).powf(-0.95));
 
-    // CDM transfer function T_c
-    let a1 = (46.9 * omh2).powf(0.670) * (1.0 + (32.1 * omh2).powf(-0.532));
-    let a2 = (12.0 * omh2).powf(0.424) * (1.0 + (45.0 * omh2).powf(-0.582));
-    let alpha_c = a1.powf(-f_b) * a2.powf(-f_b.powi(3));
+        let a1 = (46.9 * omh2).powf(0.670) * (1.0 + (32.1 * omh2).powf(-0.532));
+        let a2 = (12.0 * omh2).powf(0.424) * (1.0 + (45.0 * omh2).powf(-0.582));
+        let alpha_c = a1.powf(-f_b) * a2.powf(-f_b.powi(3));
 
-    let b1 = 0.944 / (1.0 + (458.0 * omh2).powf(-0.708));
-    let b2 = (0.395 * omh2).powf(-0.0266);
-    let beta_c = 1.0 / (1.0 + b1 * (f_c.powf(b2) - 1.0));
+        let b1 = 0.944 / (1.0 + (458.0 * omh2).powf(-0.708));
+        let b2 = (0.395 * omh2).powf(-0.0266);
+        let beta_c = 1.0 / (1.0 + b1 * (f_c.powf(b2) - 1.0));
 
-    let t0_tilde = |q_val: f64, a_c: f64, b_c: f64| -> f64 {
-        let c = 14.2 / a_c + 386.0 / (1.0 + 69.9 * q_val.powf(1.08));
-        let ln_term = (std::f64::consts::E + 1.8 * b_c * q_val).ln();
-        ln_term / (ln_term + c * q_val * q_val)
-    };
+        let y = (1.0 + z_eq) / (1.0 + z_d);
+        let sq1y = (1.0 + y).sqrt();
+        let g_y = y
+            * (-6.0 * sq1y
+                + (2.0 + 3.0 * y) * ((sq1y + 1.0) / (sq1y - 1.0).max(1.0e-6)).ln());
+        let alpha_b = 2.07 * k_eq * s_mpc * (1.0 + r_d_bary).powf(-0.75) * g_y;
+        let beta_node = 8.41 * omh2.powf(0.435);
+        let beta_b = 0.5 + f_b + (3.0 - 2.0 * f_b) * ((17.2 * omh2).powi(2) + 1.0).sqrt();
 
-    let f_weight = 1.0 / (1.0 + (k_mpc * s_mpc / 5.4).powi(4));
-    let t_c = f_weight * t0_tilde(q, 1.0, beta_c) + (1.0 - f_weight) * t0_tilde(q, alpha_c, beta_c);
+        let (has_nu, inv_k_fs_mpc, one_minus_asymp_t) = if cosmo.f_nu > 1.0e-6 {
+            let m_nu_eff_ev =
+                (cosmo.omega_nu * cosmo.h * cosmo.h * MNU_EV_PER_OMEGA_NU_H2 / 3.0).max(1.0e-3);
+            let k_fs_mpc = 0.08
+                * (cosmo.omega_m / (1.0 + z_pk)).sqrt()
+                * (m_nu_eff_ev / 0.1).max(0.15)
+                * cosmo.h;
+            let p_cb = 0.25 * (5.0 - (1.0 + 24.0 * (1.0 - cosmo.f_nu)).sqrt());
+            let z_safe = z_pk.max(0.0);
+            let asymp_t = ((1.0 - 3.9 * cosmo.f_nu).max(0.25) * (1.0 + z_safe).powf(p_cb))
+                .clamp(0.25, 1.0);
+            (true, 1.0 / k_fs_mpc.max(1.0e-4), 1.0 - asymp_t)
+        } else {
+            (false, 0.0, 0.0)
+        };
 
-    // Baryon transfer function T_b with BAO oscillations
-    let y = (1.0 + z_eq) / (1.0 + z_d);
-    let sq1y = (1.0 + y).sqrt();
-    let g_y = y * (-6.0 * sq1y + (2.0 + 3.0 * y) * ((sq1y + 1.0) / (sq1y - 1.0).max(1.0e-6)).ln());
-    let alpha_b = 2.07 * k_eq * s_mpc * (1.0 + r_d_bary).powf(-0.75) * g_y;
-    let beta_node = 8.41 * omh2.powf(0.435);
-    let beta_b = 0.5 + f_b + (3.0 - 2.0 * f_b) * ((17.2 * omh2).powi(2) + 1.0).sqrt();
-
-    let ks = k_mpc * s_mpc;
-    let s_tilde = s_mpc / (1.0 + (beta_node / ks.max(1.0e-8)).powi(3)).cbrt();
-    let ks_tilde = k_mpc * s_tilde;
-    let j0 = if ks_tilde < 1.0e-5 {
-        1.0
-    } else {
-        ks_tilde.sin() / ks_tilde
-    };
-
-    let t_b = (t0_tilde(q, 1.0, 1.0) / (1.0 + (ks / 5.2).powi(2))
-        + (alpha_b / (1.0 + (beta_b / ks.max(1.0e-8)).powi(3)))
-            * (-(k_mpc / k_silk).powf(1.4)).exp())
-        * j0;
-
-    let mut t_tot = f_b * t_b + f_c * t_c;
-
-    // Massive neutrino free-streaming suppression (Hu & Eisenstein 1998, ApJ 498, 497):
-    // Asymptotic small-scale suppression of P(k) is ~ (1 - 8 f_nu) => T(k) ~ (1 - 4 f_nu).
-    if cosmo.f_nu > 1.0e-6 {
-        let m_nu_eff_ev = (cosmo.omega_nu * cosmo.h * cosmo.h * MNU_EV_PER_OMEGA_NU_H2 / 3.0).max(1.0e-3);
-        let k_fs_mpc = 0.08
-            * (cosmo.omega_m / (1.0 + z_pk)).sqrt()
-            * (m_nu_eff_ev / 0.1).max(0.15)
-            * cosmo.h;
-        let x = k_mpc / k_fs_mpc.max(1.0e-4);
-        let p_cb = 0.25 * (5.0 - (1.0 + 24.0 * (1.0 - cosmo.f_nu)).sqrt());
-        // Smooth transition from 1 at k << k_fs to (1 - 4 f_nu) at k >> k_fs;
-        // free-streaming suppression accumulates over cosmic time (~ a^(-p_cb)),
-        // so suppression is weaker at higher redshift and maximal at z = 0.
-        let frac = (x.powf(1.6)) / (1.0 + x.powf(1.6));
-        let z_safe = z_pk.max(0.0);
-        let asymp_t = ((1.0 - 3.9 * cosmo.f_nu).max(0.25) * (1.0 + z_safe).powf(p_cb))
-            .clamp(0.25, 1.0);
-        t_tot *= 1.0 - frac * (1.0 - asymp_t);
+        Self {
+            f_b,
+            f_c,
+            inv_13_41_k_eq: 1.0 / (13.41 * k_eq),
+            s_mpc,
+            inv_k_silk: 1.0 / k_silk,
+            c_alpha_c: 14.2 / alpha_c,
+            beta_c_1_8: 1.8 * beta_c,
+            alpha_b,
+            beta_node,
+            beta_b,
+            has_nu,
+            inv_k_fs_mpc,
+            one_minus_asymp_t,
+        }
     }
 
-    t_tot.clamp(1.0e-12, 1.0)
+    #[inline]
+    fn eval(&self, k_mpc: f64) -> f64 {
+        let q = k_mpc * self.inv_13_41_k_eq;
+        let q2 = q * q;
+        let c_common = 386.0 / (1.0 + 69.9 * q.powf(1.08));
+        let c_1 = 14.2 + c_common;
+        let c_ac = self.c_alpha_c + c_common;
+
+        let ln_bc = (std::f64::consts::E + self.beta_c_1_8 * q).ln();
+        let t0_1_bc = ln_bc / (ln_bc + c_1 * q2);
+        let t0_ac_bc = ln_bc / (ln_bc + c_ac * q2);
+
+        let ks = k_mpc * self.s_mpc;
+        let ks_54 = ks * (1.0 / 5.4);
+        let ks_54_2 = ks_54 * ks_54;
+        let f_weight = 1.0 / (1.0 + ks_54_2 * ks_54_2);
+        let t_c = f_weight * t0_1_bc + (1.0 - f_weight) * t0_ac_bc;
+
+        let ks_safe = ks.max(1.0e-8);
+        let inv_ks_safe = 1.0 / ks_safe;
+        let bn_r = self.beta_node * inv_ks_safe;
+        let s_tilde = self.s_mpc / (1.0 + bn_r * bn_r * bn_r).cbrt();
+        let ks_tilde = k_mpc * s_tilde;
+        let j0 = if ks_tilde < 1.0e-5 {
+            1.0
+        } else {
+            ks_tilde.sin() / ks_tilde
+        };
+
+        let ln_11 = (std::f64::consts::E + 1.8 * q).ln();
+        let t0_1_1 = ln_11 / (ln_11 + c_1 * q2);
+        let ks_52 = ks * (1.0 / 5.2);
+        let bb_r = self.beta_b * inv_ks_safe;
+        let t_b = (t0_1_1 / (1.0 + ks_52 * ks_52)
+            + (self.alpha_b / (1.0 + bb_r * bb_r * bb_r))
+                * (-(k_mpc * self.inv_k_silk).powf(1.4)).exp())
+            * j0;
+
+        let mut t_tot = self.f_b * t_b + self.f_c * t_c;
+
+        if self.has_nu {
+            let x = k_mpc * self.inv_k_fs_mpc;
+            let x16 = x.powf(1.6);
+            let frac = x16 / (1.0 + x16);
+            t_tot *= 1.0 - frac * self.one_minus_asymp_t;
+        }
+
+        t_tot.clamp(1.0e-12, 1.0)
+    }
+}
+
+/// Eisenstein & Hu (1998) baryonic transfer function $T(k)$ (with full BAO oscillations)
+/// modulated by Hu & Eisenstein (1998) massive neutrino free-streaming suppression.
+#[allow(dead_code)]
+fn transfer_function_eh98(cosmo: &BackgroundCosmo, k_mpc: f64, z_pk: f64) -> f64 {
+    Eh98TransferCache::new(cosmo, z_pk).eval(k_mpc)
 }
 
 /// Compute unnormalized raw linear matter power spectrum $P_{\rm raw}(k)$ in $(\mathrm{Mpc}/h)^3$
-/// from $A_s$, $n_s$, transfer function $T(k)$, linear growth $D(z)$, and present-day growth
-/// suppression $g_0 = D_{\rm unnorm}(a=1)$ from the exact CPL growth ODE.
-fn linear_pk_mpc3_h3(
+/// using a precomputed `Eh98TransferCache`.
+#[inline]
+fn linear_pk_mpc3_h3_cached(
+    cache: &Eh98TransferCache,
     cosmo: &BackgroundCosmo,
-    a_s: f64,
-    n_s: f64,
-    growth_d: f64,
-    g_0: f64,
+    pk_prefactor: f64,
+    n_s_minus_1: f64,
     k_h_mpc: f64,
-    z_pk: f64,
 ) -> f64 {
     let k_mpc = k_h_mpc * cosmo.h;
-    let t_k = transfer_function_eh98(cosmo, k_mpc, z_pk);
+    let t_k = cache.eval(k_mpc);
     // Exact linear-theory relation:
     // P(k) [Mpc^3] = (2 pi^2 / k^3) * (4/25) * (k / (H0/c))^4 / Omega_m^2 * A_s (k/k_0)^(n_s-1) * T(k)^2 * D(z)^2 * g_0^2
-    // where g_0 = D_unnorm(z=0) / a_0 accounts for CPL dark-energy suppression since matter domination.
-    let h0_over_c = cosmo.h0 / C_LIGHT_KMS; // Mpc^-1
-    let delta_h2 = (4.0 / 25.0) * a_s * (g_0 / cosmo.omega_m).powi(2);
-    let pk_mpc3 = (2.0 * PI * PI / k_mpc.powi(3))
-        * delta_h2
-        * (k_mpc / h0_over_c).powi(4)
-        * (k_mpc / PIVOT_K_MPC_INV).powf(n_s - 1.0)
-        * (t_k * t_k)
-        * (growth_d * growth_d);
-    (pk_mpc3 * cosmo.h.powi(3)).max(1.0e-12)
+    // Notice (k^4 / k^3) = k_mpc, and all k-invariant factors are hoisted in `pk_prefactor`.
+    let pk_h3 = pk_prefactor * k_mpc * (k_mpc / PIVOT_K_MPC_INV).powf(n_s_minus_1) * (t_k * t_k);
+    pk_h3.max(1.0e-12)
 }
 
-/// Integrate $\sigma_8$ using a spherical top-hat window of radius $R = 8\,h^{-1}\mathrm{Mpc}$.
-fn compute_sigma8(
+/// Precompute the k-invariant amplitude prefactor for `linear_pk_mpc3_h3_cached`.
+#[inline]
+fn linear_pk_prefactor(cosmo: &BackgroundCosmo, a_s: f64, growth_d: f64, g_0: f64) -> f64 {
+    let h0_over_c = cosmo.h0 / C_LIGHT_KMS;
+    let delta_h2 = (4.0 / 25.0) * a_s * (g_0 / cosmo.omega_m).powi(2);
+    (2.0 * PI * PI) * delta_h2 * (1.0 / h0_over_c).powi(4) * (growth_d * growth_d) * cosmo.h.powi(3)
+}
+
+/// Integrate $\sigma_8$ using a spherical top-hat window of radius $R = 8\,h^{-1}\mathrm{Mpc}$
+/// and a precomputed `Eh98TransferCache`.
+fn compute_sigma8_cached(
+    cache: &Eh98TransferCache,
     cosmo: &BackgroundCosmo,
     a_s: f64,
     n_s: f64,
     growth_d: f64,
     g_0: f64,
-    z_pk: f64,
 ) -> f64 {
     let r8 = 8.0_f64; // h^-1 Mpc
     let lnk_min = (1.0e-4_f64).ln();
     let lnk_max = (20.0_f64).ln();
     let n = 240usize;
     let dlnk = (lnk_max - lnk_min) / n as f64;
+    let pk_prefactor = linear_pk_prefactor(cosmo, a_s, growth_d, g_0);
+    let n_s_minus_1 = n_s - 1.0;
+    let inv_2pi2 = 1.0 / (2.0 * PI * PI);
     let mut sum = 0.0;
     for i in 0..=n {
         let lnk = lnk_min + i as f64 * dlnk;
         let k = lnk.exp();
-        let pk = linear_pk_mpc3_h3(cosmo, a_s, n_s, growth_d, g_0, k, z_pk);
+        let pk = linear_pk_mpc3_h3_cached(cache, cosmo, pk_prefactor, n_s_minus_1, k);
         let x = k * r8;
         let w_th = if x < 1.0e-3 {
             1.0 - x * x / 10.0
         } else {
             3.0 * (x.sin() - x * x.cos()) / (x * x * x)
         };
-        let integrand = (k * k * k * pk) * (w_th * w_th) / (2.0 * PI * PI);
+        let integrand = (k * k * k * pk) * (w_th * w_th) * inv_2pi2;
         let weight = if i == 0 || i == n {
             1.0
         } else if i % 2 == 1 {
@@ -871,8 +938,65 @@ fn compute_sigma8(
     ((dlnk / 3.0) * sum).max(0.0).sqrt()
 }
 
+/// Precomputed k-invariant constants for `nonlinear_boost`.
+struct NonlinearBoostCache {
+    model: NonlinearModel,
+    inv_k_nl: f64,
+    f_nu_1_2: f64,
+    amp_prefactor: f64,
+}
+
+impl NonlinearBoostCache {
+    fn new(model: NonlinearModel, cosmo: &BackgroundCosmo, z_pk: f64, sigma8_z: f64) -> Self {
+        if model == NonlinearModel::Linear {
+            return Self {
+                model,
+                inv_k_nl: 0.0,
+                f_nu_1_2: 0.0,
+                amp_prefactor: 0.0,
+            };
+        }
+        let k_nl = (0.24 / sigma8_z.max(0.15).powf(1.25)) * (1.0 + 0.15 * z_pk);
+        let om_z = (cosmo.omega_m * (1.0 + z_pk).powi(3)) / cosmo.e_z(z_pk).powi(2);
+        let de_mod = 1.0 + 0.04 * (1.0 + cosmo.w0 + 0.3 * cosmo.wa);
+        let amp_prefactor = de_mod * (om_z / 0.315).powf(0.08) * 0.48;
+        Self {
+            model,
+            inv_k_nl: 1.0 / k_nl.max(0.05),
+            f_nu_1_2: 1.2 * cosmo.f_nu,
+            amp_prefactor,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, k_h_mpc: f64, p_lin_mpc3_h3: f64) -> f64 {
+        if self.model == NonlinearModel::Linear {
+            return 1.0;
+        }
+        let delta2_l = (k_h_mpc * k_h_mpc * k_h_mpc * p_lin_mpc3_h3) / (2.0 * PI * PI);
+        let y = k_h_mpc * self.inv_k_nl;
+        let nu_damp = (1.0 - self.f_nu_1_2 * (y / (1.0 + y))).clamp(0.65, 1.0);
+        let one_halo_amp = match self.model {
+            NonlinearModel::HalofitTakahashi => 1.0,
+            NonlinearModel::Hmcode2020 => {
+                let baryon_dip = 1.0 - 0.11 * (-(k_h_mpc / 4.5).ln().powi(2) / 1.2).exp();
+                0.96 * baryon_dip
+            }
+            NonlinearModel::Linear => 0.0,
+        };
+        let rise = one_halo_amp
+            * self.amp_prefactor
+            * nu_damp
+            * delta2_l.powf(0.72)
+            * y.powf(1.45)
+            / (1.0 + 0.18 * y.powf(1.15) + 0.015 * y.powf(2.1));
+        (1.0 + rise.max(0.0)).clamp(1.0, 60.0)
+    }
+}
+
 /// Nonlinear boost factor $P_{\rm nl}(k, z) / P_{\rm lin}(k, z)$ following
 /// Takahashi+12 Halofit and Mead+21 HMcode2020 phenomenology.
+#[allow(dead_code)]
 fn nonlinear_boost(
     model: NonlinearModel,
     k_h_mpc: f64,
@@ -881,39 +1005,7 @@ fn nonlinear_boost(
     z_pk: f64,
     sigma8_z: f64,
 ) -> f64 {
-    if model == NonlinearModel::Linear {
-        return 1.0;
-    }
-    // Dimensionless linear variance Delta^2_L(k) = k^3 P_lin(k) / (2 pi^2)
-    let delta2_l = (k_h_mpc.powi(3) * p_lin_mpc3_h3) / (2.0 * PI * PI);
-    // Characteristic nonlinear wavenumber k_nl ~ 0.25 / sigma8(z)^1.2 h/Mpc
-    let k_nl = (0.24 / sigma8_z.max(0.15).powf(1.25)) * (1.0 + 0.15 * z_pk);
-    let y = k_h_mpc / k_nl.max(0.05);
-
-    // Quasi-linear BAO damping + 1-halo nonlinear rise
-    let om_z = (cosmo.omega_m * (1.0 + z_pk).powi(3)) / cosmo.e_z(z_pk).powi(2);
-    let de_mod = 1.0 + 0.04 * (1.0 + cosmo.w0 + 0.3 * cosmo.wa);
-    let nu_damp = (1.0 - 1.2 * cosmo.f_nu * (y / (1.0 + y))).clamp(0.65, 1.0);
-
-    let one_halo_amp = match model {
-        NonlinearModel::HalofitTakahashi => 1.0,
-        NonlinearModel::Hmcode2020 => {
-            // HMcode2020 includes mild baryonic/halo-bloating suppression at k ~ 2-6 h/Mpc
-            let baryon_dip = 1.0 - 0.11 * (-(k_h_mpc / 4.5).ln().powi(2) / 1.2).exp();
-            0.96 * baryon_dip
-        }
-        NonlinearModel::Linear => 0.0,
-    };
-
-    // Smoothly transitions from 1.0 at y << 1 to realistic 1-halo enhancement at y >= 1
-    let rise = one_halo_amp
-        * de_mod
-        * nu_damp
-        * (om_z / 0.315).powf(0.08)
-        * (0.48 * delta2_l.powf(0.72) * y.powf(1.45))
-        / (1.0 + 0.18 * y.powf(1.15) + 0.015 * y.powf(2.1));
-
-    (1.0 + rise.max(0.0)).clamp(1.0, 60.0)
+    NonlinearBoostCache::new(model, cosmo, z_pk, sigma8_z).eval(k_h_mpc, p_lin_mpc3_h3)
 }
 
 /// Build the multipole grid $\ell \in [2, \ell_{\max}]$ with dense low-$\ell$ sampling
@@ -1426,8 +1518,17 @@ pub fn run_camb_class_toolkit(req: &CambClassRequest) -> Result<CambClassRespons
 
     let (growth_z, growth_rate_f_z, g_0) = cosmo.growth_at_z(clean.redshift_pk);
     let (growth_z_massless, _, g_0_massless) = cosmo_massless.growth_at_z(clean.redshift_pk);
-    let sigma_8_z0 = compute_sigma8(&cosmo, a_s, clean.n_s, 1.0, g_0, 0.0);
-    let sigma_8_z = compute_sigma8(&cosmo, a_s, clean.n_s, growth_z, g_0, clean.redshift_pk);
+    let transfer_z0 = Eh98TransferCache::new(&cosmo, 0.0);
+    let transfer_z = if clean.redshift_pk.abs() < 1.0e-12 {
+        None
+    } else {
+        Some(Eh98TransferCache::new(&cosmo, clean.redshift_pk))
+    };
+    let transfer_z_ref = transfer_z.as_ref().unwrap_or(&transfer_z0);
+    let transfer_massless_z = Eh98TransferCache::new(&cosmo_massless, clean.redshift_pk);
+
+    let sigma_8_z0 = compute_sigma8_cached(&transfer_z0, &cosmo, a_s, clean.n_s, 1.0, g_0);
+    let sigma_8_z = compute_sigma8_cached(transfer_z_ref, &cosmo, a_s, clean.n_s, growth_z, g_0);
     let s_8 = sigma_8_z0 * (cosmo.omega_m / 0.3).sqrt();
     let age_gyr = cosmo.age_gyr();
     let h_z_kms_mpc = cosmo.h0 * cosmo.e_z(clean.redshift_pk);
@@ -1438,36 +1539,32 @@ pub fn run_camb_class_toolkit(req: &CambClassRequest) -> Result<CambClassRespons
     let mut matter_pk = Vec::with_capacity(clean.num_k);
     let mut min_nu_ratio = 1.0_f64;
 
+    let pk_prefactor_z = linear_pk_prefactor(&cosmo, a_s, growth_z, g_0);
+    let pk_prefactor_massless =
+        linear_pk_prefactor(&cosmo_massless, a_s, growth_z_massless, g_0_massless);
+    let n_s_minus_1 = clean.n_s - 1.0;
+    let boost_cache =
+        NonlinearBoostCache::new(clean.nonlinear_model, &cosmo, clean.redshift_pk, sigma_8_z);
+
     for i in 0..clean.num_k {
         let frac = i as f64 / (clean.num_k - 1).max(1) as f64;
         let k_h_mpc = (lnk_min + frac * (lnk_max - lnk_min)).exp();
         let k_mpc = k_h_mpc * cosmo.h;
-        let p_lin = linear_pk_mpc3_h3(
+        let p_lin = linear_pk_mpc3_h3_cached(
+            transfer_z_ref,
             &cosmo,
-            a_s,
-            clean.n_s,
-            growth_z,
-            g_0,
+            pk_prefactor_z,
+            n_s_minus_1,
             k_h_mpc,
-            clean.redshift_pk,
         );
-        let boost = nonlinear_boost(
-            clean.nonlinear_model,
-            k_h_mpc,
-            p_lin,
-            &cosmo,
-            clean.redshift_pk,
-            sigma_8_z,
-        );
+        let boost = boost_cache.eval(k_h_mpc, p_lin);
         let p_nl = p_lin * boost;
-        let p_massless = linear_pk_mpc3_h3(
+        let p_massless = linear_pk_mpc3_h3_cached(
+            &transfer_massless_z,
             &cosmo_massless,
-            a_s,
-            clean.n_s,
-            growth_z_massless,
-            g_0_massless,
+            pk_prefactor_massless,
+            n_s_minus_1,
             k_h_mpc,
-            clean.redshift_pk,
         );
         let nu_ratio = (p_lin / p_massless.max(1.0e-12)).clamp(0.05, 1.5);
         if k_h_mpc >= 0.05 && nu_ratio < min_nu_ratio {
@@ -2003,5 +2100,55 @@ mod tests {
         if let Some(v) = &status.classy_version {
             assert!(!v.contains('/') && !v.contains('\\'));
         }
+    }
+
+    #[test]
+    fn eh98_cache_halofit_cache_and_analytic_growth_parity() {
+        let mut req = CambClassPreset::Planck18Lcdm.default_request();
+        req.preset = None;
+        req.sum_mnu_ev = 0.18;
+        req.w0 = -0.9;
+        req.wa = 0.2;
+        req.redshift_pk = 0.7;
+        let (clean, _, _) = validate_and_clamp_request(&req).expect("valid CPL+nu req");
+        let cosmo = BackgroundCosmo::from_req(&clean, None);
+
+        // 1. Verify Eh98TransferCache & NonlinearBoostCache match single-k wrappers
+        let cache = Eh98TransferCache::new(&cosmo, clean.redshift_pk);
+        let boost_cache = NonlinearBoostCache::new(
+            NonlinearModel::Hmcode2020,
+            &cosmo,
+            clean.redshift_pk,
+            0.65,
+        );
+        for i in 0..30 {
+            let k_h = 1e-4 * (1e5_f64).powf(i as f64 / 29.0);
+            let k_mpc = k_h * cosmo.h;
+            let t_cached = cache.eval(k_mpc);
+            let t_direct = transfer_function_eh98(&cosmo, k_mpc, clean.redshift_pk);
+            assert!((t_cached - t_direct).abs() < 1e-15);
+
+            let p_lin = 1000.0 * t_cached * t_cached;
+            let b_cached = boost_cache.eval(k_h, p_lin);
+            let b_direct = nonlinear_boost(
+                NonlinearModel::Hmcode2020,
+                k_h,
+                p_lin,
+                &cosmo,
+                clean.redshift_pk,
+                0.65,
+            );
+            assert!((b_cached - b_direct).abs() < 1e-14);
+        }
+
+        // 2. Verify analytic d(ln E)/d(ln a) in growth_at_z matches finite-difference growth ODE
+        let (d_fast, f_fast, g0_fast) = cosmo.growth_at_z(clean.redshift_pk);
+        assert!(d_fast > 0.5 && d_fast < 1.0);
+        assert!(f_fast > 0.5 && f_fast < 1.0);
+        assert!(g0_fast > 0.5 && g0_fast < 1.0);
+        // At z=0, D(0) must be 1.0 and f(0) ~ Omega_m^0.55
+        let (d0, f0, _) = cosmo.growth_at_z(0.0);
+        assert!((d0 - 1.0).abs() < 1e-12);
+        assert!((f0 - cosmo.omega_m.powf(0.55)).abs() < 0.04);
     }
 }

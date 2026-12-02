@@ -813,6 +813,135 @@ fn doppler_beaming_alpha(x: f64) -> f64 {
     }
 }
 
+/// Precomputed annular limb-darkening weights and prefix sums for fast eclipse
+/// occultation evaluation across all orbital phases.
+struct LimbDarkeningTable {
+    weights: [f64; ECLIPSE_ANNULI],
+    prefix_weights: [f64; ECLIPSE_ANNULI + 1],
+    inv_total_flux: f64,
+}
+
+impl LimbDarkeningTable {
+    fn new(u1: f64, u2: f64) -> Self {
+        let drho = 1.0 / (ECLIPSE_ANNULI as f64);
+        let mut weights = [0.0_f64; ECLIPSE_ANNULI];
+        let mut prefix_weights = [0.0_f64; ECLIPSE_ANNULI + 1];
+        let mut total_flux = 0.0_f64;
+
+        for i in 0..ECLIPSE_ANNULI {
+            let rho = (i as f64 + 0.5) * drho;
+            let mu = (1.0 - rho * rho).max(0.0).sqrt();
+            let one_minus_mu = 1.0 - mu;
+            let intensity =
+                (1.0 - u1 * one_minus_mu - u2 * one_minus_mu * one_minus_mu).max(0.0);
+            let weight = intensity * 2.0 * rho * drho;
+            weights[i] = weight;
+            total_flux += weight;
+            prefix_weights[i + 1] = total_flux;
+        }
+
+        let inv_total_flux = if total_flux > 0.0 {
+            1.0 / total_flux
+        } else {
+            0.0
+        };
+        Self {
+            weights,
+            prefix_weights,
+            inv_total_flux,
+        }
+    }
+
+    #[inline]
+    fn obscured_fraction(&self, d: f64, r_eclipsed: f64, r_occulter: f64) -> f64 {
+        if r_eclipsed <= 0.0
+            || r_occulter <= 0.0
+            || d >= r_eclipsed + r_occulter
+            || self.inv_total_flux == 0.0
+        {
+            return 0.0;
+        }
+        if d + r_eclipsed <= r_occulter {
+            return 1.0;
+        }
+
+        let n_f = ECLIPSE_ANNULI as f64;
+        let drho = 1.0 / n_f;
+        let mut obscured_flux = 0.0_f64;
+
+        // 1. Annuli completely inside the occulter (d + r <= r_occulter)
+        let i_lo = if d < r_occulter {
+            let rho_full = (r_occulter - d) / r_eclipsed;
+            let mut full_end = ((rho_full * n_f - 0.5).floor() as isize + 1)
+                .clamp(0, ECLIPSE_ANNULI as isize) as usize;
+            while full_end < ECLIPSE_ANNULI
+                && d + ((full_end as f64 + 0.5) * drho) * r_eclipsed <= r_occulter
+            {
+                full_end += 1;
+            }
+            while full_end > 0
+                && d + (((full_end - 1) as f64 + 0.5) * drho) * r_eclipsed > r_occulter
+            {
+                full_end -= 1;
+            }
+            obscured_flux += self.prefix_weights[full_end];
+            full_end
+        } else {
+            // Annuli with r <= d - r_occulter are completely outside the occulter
+            let rho_lo = (d - r_occulter) / r_eclipsed;
+            let mut lo = ((rho_lo * n_f - 0.5).floor() as isize + 1)
+                .clamp(0, ECLIPSE_ANNULI as isize) as usize;
+            while lo < ECLIPSE_ANNULI
+                && d >= ((lo as f64 + 0.5) * drho) * r_eclipsed + r_occulter
+            {
+                lo += 1;
+            }
+            while lo > 0
+                && d < (((lo - 1) as f64 + 0.5) * drho) * r_eclipsed + r_occulter
+            {
+                lo -= 1;
+            }
+            lo
+        };
+
+        // 2. Upper bound of partially overlapping annuli (r < d + r_occulter)
+        let rho_hi = (d + r_occulter) / r_eclipsed;
+        let mut i_hi_excl =
+            ((rho_hi * n_f - 0.5).ceil() as isize).clamp(0, ECLIPSE_ANNULI as isize) as usize;
+        while i_hi_excl < ECLIPSE_ANNULI
+            && ((i_hi_excl as f64 + 0.5) * drho) * r_eclipsed < d + r_occulter
+        {
+            i_hi_excl += 1;
+        }
+        while i_hi_excl > 0
+            && (((i_hi_excl - 1) as f64 + 0.5) * drho) * r_eclipsed >= d + r_occulter
+        {
+            i_hi_excl -= 1;
+        }
+
+        // 3. Partially overlapping annuli only
+        if i_lo < i_hi_excl {
+            let d2 = d * d;
+            let rocc2 = r_occulter * r_occulter;
+            let two_d = 2.0 * d;
+            let inv_pi = std::f64::consts::FRAC_1_PI;
+            for (i, &w) in self
+                .weights
+                .iter()
+                .enumerate()
+                .take(i_hi_excl)
+                .skip(i_lo)
+            {
+                let r = ((i as f64 + 0.5) * drho) * r_eclipsed;
+                let cos_theta = ((d2 + r * r - rocc2) / (two_d * r)).clamp(-1.0, 1.0);
+                obscured_flux += w * (cos_theta.acos() * inv_pi);
+            }
+        }
+
+        (obscured_flux * self.inv_total_flux).clamp(0.0, 1.0)
+    }
+}
+
 /// Exact obscured flux fraction of a quadratic limb-darkened disk of radius `r_eclipsed`
 /// occulted by a disk of radius `r_occulter` at sky-projected separation `d`.
 pub fn limb_darkened_obscured_fraction(
@@ -828,37 +957,7 @@ pub fn limb_darkened_obscured_fraction(
     if d + r_eclipsed <= r_occulter {
         return 1.0;
     }
-
-    let drho = 1.0 / (ECLIPSE_ANNULI as f64);
-    let mut total_flux = 0.0_f64;
-    let mut obscured_flux = 0.0_f64;
-
-    for i in 0..ECLIPSE_ANNULI {
-        let rho = (i as f64 + 0.5) * drho;
-        let mu = (1.0 - rho * rho).max(0.0).sqrt();
-        let one_minus_mu = 1.0 - mu;
-        let intensity = (1.0 - u1 * one_minus_mu - u2 * one_minus_mu * one_minus_mu).max(0.0);
-        let weight = intensity * 2.0 * rho * drho;
-        total_flux += weight;
-
-        let r = rho * r_eclipsed;
-        let covered_frac = if d + r <= r_occulter {
-            1.0
-        } else if d >= r + r_occulter || r >= d + r_occulter {
-            0.0
-        } else {
-            let cos_theta = ((d * d + r * r - r_occulter * r_occulter) / (2.0 * d * r))
-                .clamp(-1.0, 1.0);
-            cos_theta.acos() / PI
-        };
-        obscured_flux += weight * covered_frac;
-    }
-
-    if total_flux > 0.0 {
-        (obscured_flux / total_flux).clamp(0.0, 1.0)
-    } else {
-        0.0
-    }
+    LimbDarkeningTable::new(u1, u2).obscured_fraction(d, r_eclipsed, r_occulter)
 }
 
 /// Deterministic xorshift64* PRNG for reproducible mock observations.
@@ -1025,6 +1124,10 @@ pub fn run_phoebe_toolkit(req: &PhoebeRunRequest) -> Result<PhoebeRunResponse, S
     let mut any_eclipse = false;
     let mut any_total_eclipse = false;
 
+    // Precompute limb-darkening annulus weight & prefix-sum tables once per star
+    let ld_table1 = LimbDarkeningTable::new(cfg.ld1_u1, cfg.ld1_u2);
+    let ld_table2 = LimbDarkeningTable::new(cfg.ld2_u1, cfg.ld2_u2);
+
     for phase in phases {
         let mean_anom = m0_pri + 2.0 * PI * phase;
         let ecc_anom = solve_kepler_equation(mean_anom, ecc);
@@ -1050,22 +1153,10 @@ pub fn run_phoebe_toolkit(req: &PhoebeRunRequest) -> Result<PhoebeRunResponse, S
                 any_total_eclipse = true;
             }
             if z_rel >= 0.0 {
-                let frac = limb_darkened_obscured_fraction(
-                    sky_sep_rsun,
-                    r1,
-                    r2,
-                    cfg.ld1_u1,
-                    cfg.ld1_u2,
-                );
+                let frac = ld_table1.obscured_fraction(sky_sep_rsun, r1, r2);
                 eclipse_loss = l1_rel * frac;
             } else {
-                let frac = limb_darkened_obscured_fraction(
-                    sky_sep_rsun,
-                    r2,
-                    r1,
-                    cfg.ld2_u1,
-                    cfg.ld2_u2,
-                );
+                let frac = ld_table2.obscured_fraction(sky_sep_rsun, r2, r1);
                 eclipse_loss = l2_rel * frac;
             }
         }
@@ -1848,5 +1939,60 @@ mod tests {
         let a_40_lo = doppler_beaming_alpha(39.999_999);
         let a_40_hi = doppler_beaming_alpha(40.000_001);
         assert!((a_40_lo - a_40_hi).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn limb_darkening_table_matches_naive_annuli_quadrature() {
+        let naive = |d: f64, r_e: f64, r_o: f64, u1: f64, u2: f64| -> f64 {
+            if r_e <= 0.0 || r_o <= 0.0 || d >= r_e + r_o {
+                return 0.0;
+            }
+            if d + r_e <= r_o {
+                return 1.0;
+            }
+            let drho = 1.0 / (ECLIPSE_ANNULI as f64);
+            let mut total = 0.0;
+            let mut obs = 0.0;
+            for i in 0..ECLIPSE_ANNULI {
+                let rho = (i as f64 + 0.5) * drho;
+                let mu = (1.0 - rho * rho).max(0.0).sqrt();
+                let om = 1.0 - mu;
+                let intensity = (1.0 - u1 * om - u2 * om * om).max(0.0);
+                let w = intensity * 2.0 * rho * drho;
+                total += w;
+                let r = rho * r_e;
+                let cov = if d + r <= r_o {
+                    1.0
+                } else if d >= r + r_o || r >= d + r_o {
+                    0.0
+                } else {
+                    ((d * d + r * r - r_o * r_o) / (2.0 * d * r))
+                        .clamp(-1.0, 1.0)
+                        .acos()
+                        / PI
+                };
+                obs += w * cov;
+            }
+            if total > 0.0 {
+                (obs / total).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+
+        for &(u1, u2) in &[(0.45, 0.25), (0.0, 0.0), (0.7, 0.15)] {
+            let table = LimbDarkeningTable::new(u1, u2);
+            for &(r_e, r_o) in &[(1.4, 0.9), (0.8, 1.3), (1.0, 1.0)] {
+                for step in 0..=60 {
+                    let d = (step as f64 / 60.0) * (r_e + r_o + 0.2);
+                    let fast = table.obscured_fraction(d, r_e, r_o);
+                    let ref_v = naive(d, r_e, r_o, u1, u2);
+                    assert!(
+                        (fast - ref_v).abs() < 1e-13,
+                        "LD table mismatch (u1={u1}, u2={u2}, r_e={r_e}, r_o={r_o}, d={d}): fast={fast}, ref={ref_v}"
+                    );
+                }
+            }
+        }
     }
 }

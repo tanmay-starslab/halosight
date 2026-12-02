@@ -336,6 +336,7 @@ fn wrap_pa_deg(pa_deg: f64) -> f64 {
 }
 
 /// Elliptical radius $r_{\mathrm{ell}}$ in GALFIT convention (PA = 0° along +y, +90° along -x).
+#[cfg(test)]
 #[inline]
 fn elliptical_radius(dx: f64, dy: f64, q: f64, sin_pa: f64, cos_pa: f64) -> f64 {
     let x_maj = -dx * sin_pa + dy * cos_pa;
@@ -357,37 +358,75 @@ pub fn add_sersic_component(
     let n = comp.n.clamp(0.2, 10.0);
     let r_e = comp.r_e.max(0.25);
     let q = comp.q.clamp(0.08, 1.0);
+    let inv_q = 1.0 / q;
+    let inv_q2 = inv_q * inv_q;
     let bn = sersic_bn_exact(n);
     let inv_n = 1.0 / n;
     let f_tot = mag_to_flux(comp.m_tot, mag_zeropoint);
     let ie = sersic_ie_from_flux(f_tot, r_e, n, q);
+    let ie_ebn = ie * bn.exp();
+    let inv_re = 1.0 / r_e;
+    let inv_re2 = inv_re * inv_re;
     let pa_rad = comp.pa_deg.to_radians();
     let (sin_pa, cos_pa) = pa_rad.sin_cos();
 
     const SUB: usize = 5;
     const INV_SUB2: f64 = 1.0 / ((SUB * SUB) as f64);
+    const SUB_OFFSETS: [f64; SUB] = [-0.4, -0.2, 0.0, 0.2, 0.4];
+    const R_CUSP2: f64 = 3.5 * 3.5;
+    const R_MIN2: f64 = 1e-8; // (1e-4)^2
+
+    // Precompute specialized exponent evaluation mode outside the pixel loop
+    enum SersicMode {
+        Gaussian(f64),     // n == 0.5: exp(-k * r2)
+        Exponential(f64),  // n == 1.0: exp(-k * sqrt(r2))
+        General(f64, f64), // (half_inv_n, bn * inv_re^inv_n)
+    }
+    let mode = if (n - 0.5).abs() < 1e-12 {
+        SersicMode::Gaussian(bn * inv_re2)
+    } else if (n - 1.0).abs() < 1e-12 {
+        SersicMode::Exponential(bn * inv_re)
+    } else {
+        SersicMode::General(0.5 * inv_n, bn * inv_re.powf(inv_n))
+    };
+
+    #[inline(always)]
+    fn eval_sersic_r2(r2: f64, ie_ebn: f64, mode: &SersicMode) -> f64 {
+        let neg_arg = match *mode {
+            SersicMode::Gaussian(k) => -k * r2,
+            SersicMode::Exponential(k) => -k * r2.sqrt(),
+            SersicMode::General(half_inv_n, bn_scale) => -bn_scale * r2.powf(half_inv_n),
+        };
+        ie_ebn * neg_arg.max(-700.0).exp()
+    }
 
     for y in 0..height {
         let dy0 = y as f64 - comp.y0;
+        let dy_cos = dy0 * cos_pa;
+        let dy_sin = dy0 * sin_pa;
         let row_off = y * width;
         for x in 0..width {
             let dx0 = x as f64 - comp.x0;
-            let r0 = elliptical_radius(dx0, dy0, q, sin_pa, cos_pa);
-            let val = if r0 < 3.5 {
+            let x_maj = -dx0 * sin_pa + dy_cos;
+            let y_min = dx0 * cos_pa + dy_sin;
+            let r2 = x_maj * x_maj + y_min * y_min * inv_q2;
+            let val = if r2 < R_CUSP2 {
                 let mut acc = 0.0;
-                for sy in 0..SUB {
-                    let oy = (sy as f64 + 0.5) / (SUB as f64) - 0.5;
-                    for sx in 0..SUB {
-                        let ox = (sx as f64 + 0.5) / (SUB as f64) - 0.5;
-                        let r = elliptical_radius(dx0 + ox, dy0 + oy, q, sin_pa, cos_pa).max(1e-4);
-                        let arg = -bn * ((r / r_e).powf(inv_n) - 1.0);
-                        acc += ie * arg.clamp(-700.0, 700.0).exp();
+                for &oy in &SUB_OFFSETS {
+                    let dy_s = dy0 + oy;
+                    let dy_s_cos = dy_s * cos_pa;
+                    let dy_s_sin = dy_s * sin_pa;
+                    for &ox in &SUB_OFFSETS {
+                        let dx_s = dx0 + ox;
+                        let xm = -dx_s * sin_pa + dy_s_cos;
+                        let ym = dx_s * cos_pa + dy_s_sin;
+                        let rs2 = (xm * xm + ym * ym * inv_q2).max(R_MIN2);
+                        acc += eval_sersic_r2(rs2, ie_ebn, &mode);
                     }
                 }
                 acc * INV_SUB2
             } else {
-                let arg = -bn * ((r0 / r_e).powf(inv_n) - 1.0);
-                ie * arg.clamp(-700.0, 700.0).exp()
+                eval_sersic_r2(r2, ie_ebn, &mode)
             };
             out[row_off + x] += val;
         }
@@ -403,7 +442,10 @@ pub fn add_exp_disk_component(
     mag_zeropoint: f64,
 ) {
     let r_s = comp.r_s.max(0.25);
+    let inv_rs = 1.0 / r_s;
     let q = comp.q.clamp(0.08, 1.0);
+    let inv_q = 1.0 / q;
+    let inv_q2 = inv_q * inv_q;
     let f_tot = mag_to_flux(comp.m_tot, mag_zeropoint);
     let i0 = f_tot / (2.0 * PI * q * r_s * r_s);
     let pa_rad = comp.pa_deg.to_radians();
@@ -411,26 +453,36 @@ pub fn add_exp_disk_component(
 
     const SUB: usize = 3;
     const INV_SUB2: f64 = 1.0 / ((SUB * SUB) as f64);
+    const SUB_OFFSETS: [f64; SUB] = [-1.0 / 3.0, 0.0, 1.0 / 3.0];
+    const R_CUSP2: f64 = 2.5 * 2.5;
 
     for y in 0..height {
         let dy0 = y as f64 - comp.y0;
+        let dy_cos = dy0 * cos_pa;
+        let dy_sin = dy0 * sin_pa;
         let row_off = y * width;
         for x in 0..width {
             let dx0 = x as f64 - comp.x0;
-            let r0 = elliptical_radius(dx0, dy0, q, sin_pa, cos_pa);
-            let val = if r0 < 2.5 {
+            let x_maj = -dx0 * sin_pa + dy_cos;
+            let y_min = dx0 * cos_pa + dy_sin;
+            let r2 = x_maj * x_maj + y_min * y_min * inv_q2;
+            let val = if r2 < R_CUSP2 {
                 let mut acc = 0.0;
-                for sy in 0..SUB {
-                    let oy = (sy as f64 + 0.5) / (SUB as f64) - 0.5;
-                    for sx in 0..SUB {
-                        let ox = (sx as f64 + 0.5) / (SUB as f64) - 0.5;
-                        let r = elliptical_radius(dx0 + ox, dy0 + oy, q, sin_pa, cos_pa);
-                        acc += i0 * (-r / r_s).clamp(-700.0, 0.0).exp();
+                for &oy in &SUB_OFFSETS {
+                    let dy_s = dy0 + oy;
+                    let dy_s_cos = dy_s * cos_pa;
+                    let dy_s_sin = dy_s * sin_pa;
+                    for &ox in &SUB_OFFSETS {
+                        let dx_s = dx0 + ox;
+                        let xm = -dx_s * sin_pa + dy_s_cos;
+                        let ym = dx_s * cos_pa + dy_s_sin;
+                        let r = (xm * xm + ym * ym * inv_q2).sqrt();
+                        acc += i0 * (-r * inv_rs).max(-700.0).exp();
                     }
                 }
                 acc * INV_SUB2
             } else {
-                i0 * (-r0 / r_s).clamp(-700.0, 0.0).exp()
+                i0 * (-r2.sqrt() * inv_rs).max(-700.0).exp()
             };
             out[row_off + x] += val;
         }
@@ -473,33 +525,66 @@ fn convolve_gaussian_psf_into(
         out[..npix].copy_from_slice(&image[..npix]);
         return;
     }
-    let half = (kernel.len() / 2) as isize;
+    let half_u = kernel.len() / 2;
+    let half = half_u as isize;
     let w_max = width as isize - 1;
     let h_max = height as isize - 1;
+    let left_end = half_u.min(width);
+    let right_start = width.saturating_sub(half_u).max(left_end);
 
-    // Horizontal pass
+    // Horizontal pass: split border vs interior [half..width-half] to remove inner-loop clamp
     for y in 0..height {
         let row = y * width;
-        for x in 0..width {
+        let src_row = &image[row..row + width];
+        let dst_row = &mut tmp[row..row + width];
+
+        for (x, dst_px) in dst_row.iter_mut().enumerate().take(left_end) {
             let mut acc = 0.0;
             for (ki, &kv) in kernel.iter().enumerate() {
                 let sx = (x as isize + ki as isize - half).clamp(0, w_max) as usize;
-                acc += image[row + sx] * kv;
+                acc += src_row[sx] * kv;
             }
-            tmp[row + x] = acc;
+            *dst_px = acc;
+        }
+        for (x, dst_px) in dst_row
+            .iter_mut()
+            .enumerate()
+            .take(right_start)
+            .skip(left_end)
+        {
+            let base = x - half_u;
+            let win = &src_row[base..base + kernel.len()];
+            let mut acc = 0.0;
+            for (&px, &kv) in win.iter().zip(kernel.iter()) {
+                acc += px * kv;
+            }
+            *dst_px = acc;
+        }
+        for (x, dst_px) in dst_row.iter_mut().enumerate().skip(right_start) {
+            let mut acc = 0.0;
+            for (ki, &kv) in kernel.iter().enumerate() {
+                let sx = (x as isize + ki as isize - half).clamp(0, w_max) as usize;
+                acc += src_row[sx] * kv;
+            }
+            *dst_px = acc;
         }
     }
 
-    // Vertical pass
+    // Vertical pass: inverted (y, ki, x) loop order for contiguous row-major FMA vectorization
     for y in 0..height {
-        let out_row = y * width;
-        for x in 0..width {
-            let mut acc = 0.0;
-            for (ki, &kv) in kernel.iter().enumerate() {
-                let sy = (y as isize + ki as isize - half).clamp(0, h_max) as usize;
-                acc += tmp[sy * width + x] * kv;
+        let dst = &mut out[y * width..(y + 1) * width];
+        let k0 = kernel[0];
+        let sy0 = (y as isize - half).clamp(0, h_max) as usize;
+        let src0 = &tmp[sy0 * width..(sy0 + 1) * width];
+        for (d, &s) in dst.iter_mut().zip(src0.iter()) {
+            *d = s * k0;
+        }
+        for (ki, &kv) in kernel.iter().enumerate().skip(1) {
+            let sy = (y as isize + ki as isize - half).clamp(0, h_max) as usize;
+            let src = &tmp[sy * width..(sy + 1) * width];
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d += s * kv;
             }
-            out[out_row + x] = acc;
         }
     }
 }
@@ -827,13 +912,19 @@ pub fn estimate_initial_sersic(
     )
 }
 
-/// Solve an $M \times M$ linear system $A x = b$ via Gaussian elimination with partial pivoting.
-fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
-    let n = b.len();
+const MAX_LM_PAR: usize = 14;
+
+/// Solve an `n x n` (`n <= MAX_LM_PAR`) linear system `A x = b` via Gaussian elimination
+/// with partial pivoting using stack-allocated fixed-size arrays (zero heap allocations).
+fn solve_linear_system_fixed(
+    mut a: [[f64; MAX_LM_PAR]; MAX_LM_PAR],
+    mut b: [f64; MAX_LM_PAR],
+    n: usize,
+) -> Option<[f64; MAX_LM_PAR]> {
     for col in 0..n {
         let mut pivot_row = col;
         let mut max_val = a[col][col].abs();
-        for (row, rvec) in a.iter().enumerate().skip(col + 1) {
+        for (row, rvec) in a.iter().enumerate().take(n).skip(col + 1) {
             let v = rvec[col].abs();
             if v > max_val {
                 max_val = v;
@@ -857,7 +948,7 @@ fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>
             b[row] -= factor * b[col];
         }
     }
-    let mut x = vec![0.0; n];
+    let mut x = [0.0; MAX_LM_PAR];
     for row in (0..n).rev() {
         let mut sum = b[row];
         for k in (row + 1)..n {
@@ -871,14 +962,16 @@ fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>
     Some(x)
 }
 
-/// Invert a small symmetric positive-definite matrix using column-wise linear solves.
-fn invert_small_matrix(mat: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
-    let n = mat.len();
-    let mut inv = vec![vec![0.0; n]; n];
+/// Invert a small symmetric positive-definite matrix (`n <= MAX_LM_PAR`) on the stack.
+fn invert_small_matrix_fixed(
+    mat: &[[f64; MAX_LM_PAR]; MAX_LM_PAR],
+    n: usize,
+) -> Option<[[f64; MAX_LM_PAR]; MAX_LM_PAR]> {
+    let mut inv = [[0.0; MAX_LM_PAR]; MAX_LM_PAR];
     for j in 0..n {
-        let mut rhs = vec![0.0; n];
+        let mut rhs = [0.0; MAX_LM_PAR];
         rhs[j] = 1.0;
-        let col = solve_linear_system(mat.to_vec(), rhs)?;
+        let col = solve_linear_system_fixed(*mat, rhs, n)?;
         for i in 0..n {
             inv[i][j] = col[i];
         }
@@ -988,28 +1081,28 @@ pub fn fit_galfit_2d_lm(
         })
         .collect();
 
-    let mut params = vec![
-        initial.sersic.x0,
-        initial.sersic.y0,
-        initial.sersic.m_tot,
-        initial.sersic.r_e,
-        initial.sersic.n,
-        initial.sersic.q,
-        initial.sersic.pa_deg,
-        initial.sky_level,
-    ];
+    let mut params = [0.0_f64; MAX_LM_PAR];
+    params[0] = initial.sersic.x0;
+    params[1] = initial.sersic.y0;
+    params[2] = initial.sersic.m_tot;
+    params[3] = initial.sersic.r_e;
+    params[4] = initial.sersic.n;
+    params[5] = initial.sersic.q;
+    params[6] = initial.sersic.pa_deg;
+    params[7] = initial.sky_level;
     if let Some(ref d) = initial.exp_disk {
-        params.extend_from_slice(&[d.x0, d.y0, d.m_tot, d.r_s, d.q, d.pa_deg]);
+        params[8] = d.x0;
+        params[9] = d.y0;
+        params[10] = d.m_tot;
+        params[11] = d.r_s;
+        params[12] = d.q;
+        params[13] = d.pa_deg;
     }
-    clamp_params(&mut params, width, height, two_comp);
+    clamp_params(&mut params[..npar], width, height, two_comp);
 
-    let step_sizes: Vec<f64> = if two_comp {
-        vec![
-            1e-3, 1e-3, 2e-3, 5e-3, 5e-3, 2e-3, 5e-2, 1e-3, 1e-3, 1e-3, 2e-3, 5e-3, 2e-3, 5e-2,
-        ]
-    } else {
-        vec![1e-3, 1e-3, 2e-3, 5e-3, 5e-3, 2e-3, 5e-2, 1e-3]
-    };
+    const STEP_SIZES: [f64; MAX_LM_PAR] = [
+        1e-3, 1e-3, 2e-3, 5e-3, 5e-3, 2e-3, 5e-2, 1e-3, 1e-3, 1e-3, 2e-3, 5e-3, 2e-3, 5e-2,
+    ];
 
     let eval_chi2 = |model: &[f64]| -> f64 {
         let mut c2 = 0.0;
@@ -1045,6 +1138,14 @@ pub fn fit_galfit_2d_lm(
     let mut w_res = vec![0.0_f64; npix];
     let mut w_col = vec![0.0_f64; npix];
 
+    // Hoist per-band Rayon Jacobian scratch buffers outside the LM iteration loop
+    let n_workers = rayon::current_num_threads().clamp(1, npar);
+    let col_band = npar.div_ceil(n_workers).max(1);
+    let n_bands = npar.div_ceil(col_band);
+    let mut jac_scratches: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = (0..n_bands)
+        .map(|_| (vec![0.0_f64; npix], vec![0.0_f64; npix], vec![0.0_f64; npix]))
+        .collect();
+
     let render_components = |spec: &GalfitModelSpec,
                              raw: &mut [f64],
                              tmp: &mut [f64],
@@ -1070,7 +1171,7 @@ pub fn fit_galfit_2d_lm(
         }
     };
 
-    let mut cur_spec = params_to_spec(&params, zp, initial.psf_fwhm_px, two_comp);
+    let mut cur_spec = params_to_spec(&params[..npar], zp, initial.psf_fwhm_px, two_comp);
     render_components(
         &cur_spec,
         &mut raw_buf,
@@ -1084,26 +1185,27 @@ pub fn fit_galfit_2d_lm(
     let mut lambda = 1e-2_f64;
     let mut converged = false;
     let mut iters = 0usize;
-    let mut last_jtj = vec![vec![0.0; npar]; npar];
+    let mut last_jtj = [[0.0_f64; MAX_LM_PAR]; MAX_LM_PAR];
 
     for iter in 0..max_iter.clamp(1, 100) {
         iters = iter + 1;
 
-        // Build Jacobian columns in parallel:
+        // Build Jacobian columns in parallel using hoisted per-band scratch buffers:
         // - Exact analytic derivatives for sky_level (j=7) and m_tot (j=2, j=10)
         // - Component-isolated FD (re-renders only the perturbed bulge OR disk, reusing cached partner)
         let cur_sersic_ref = &cur_sersic_psf;
         let cur_disk_ref = &cur_disk_psf;
-        let params_ref = &params;
-        let steps_ref = &step_sizes;
+        let params_snap = params;
         let kernel_ref = &psf_kernel;
         let psf_fwhm = initial.psf_fwhm_px;
 
-        jac.par_chunks_mut(npix)
+        jac.par_chunks_mut(col_band * npix)
+            .zip(jac_scratches.par_iter_mut())
             .enumerate()
-            .for_each_init(
-                || (vec![0.0_f64; npix], vec![0.0_f64; npix], vec![0.0_f64; npix]),
-                |(local_raw, local_tmp, local_conv), (j, col)| {
+            .for_each(|(band_idx, (band_jac, (local_raw, local_tmp, local_conv)))| {
+                let j_base = band_idx * col_band;
+                for (local_j, col) in band_jac.chunks_mut(npix).enumerate() {
+                    let j = j_base + local_j;
                     if j == 7 {
                         // Exact d(model)/d(sky_level) = 1.0
                         col.fill(1.0);
@@ -1119,10 +1221,10 @@ pub fn fit_galfit_2d_lm(
                         }
                     } else if j < 7 {
                         // Perturb only the Sérsic component
-                        let h = steps_ref[j];
-                        let mut p_pert = params_ref.clone();
+                        let h = STEP_SIZES[j];
+                        let mut p_pert = params_snap;
                         p_pert[j] += h;
-                        let spec_p = params_to_spec(&p_pert, zp, psf_fwhm, two_comp);
+                        let spec_p = params_to_spec(&p_pert[..npar], zp, psf_fwhm, two_comp);
                         local_raw.fill(0.0);
                         add_sersic_component(local_raw, width, height, &spec_p.sersic, zp);
                         convolve_gaussian_psf_into(
@@ -1134,10 +1236,10 @@ pub fn fit_galfit_2d_lm(
                         }
                     } else {
                         // Perturb only the exponential disk component (j in 8..14, j != 10)
-                        let h = steps_ref[j];
-                        let mut p_pert = params_ref.clone();
+                        let h = STEP_SIZES[j];
+                        let mut p_pert = params_snap;
                         p_pert[j] += h;
-                        let spec_p = params_to_spec(&p_pert, zp, psf_fwhm, two_comp);
+                        let spec_p = params_to_spec(&p_pert[..npar], zp, psf_fwhm, two_comp);
                         if let Some(ref disk_p) = spec_p.exp_disk {
                             local_raw.fill(0.0);
                             add_exp_disk_component(local_raw, width, height, disk_p, zp);
@@ -1152,15 +1254,15 @@ pub fn fit_galfit_2d_lm(
                             col.fill(0.0);
                         }
                     }
-                },
-            );
+                }
+            });
 
         // Accumulate normal equations J^T W J and J^T W r via contiguous column dot products
         for i in 0..npix {
             w_res[i] = inv_var[i] * (data[i] - cur_model[i]);
         }
-        let mut jtj = vec![vec![0.0; npar]; npar];
-        let mut jtr = vec![0.0; npar];
+        let mut jtj = [[0.0_f64; MAX_LM_PAR]; MAX_LM_PAR];
+        let mut jtr = [0.0_f64; MAX_LM_PAR];
         for j in 0..npar {
             let col_j = &jac[j * npix..(j + 1) * npix];
             let mut rhs = 0.0;
@@ -1179,23 +1281,23 @@ pub fn fit_galfit_2d_lm(
                 jtj[k][j] = dot;
             }
         }
-        last_jtj = jtj.clone();
+        last_jtj = jtj;
 
-        // Try damped step
+        // Try damped step (stack-only normal-equation solves, zero heap churn)
         let mut accepted = false;
         for _ in 0..6 {
-            let mut a = jtj.clone();
+            let mut a = jtj;
             for (j, row) in a.iter_mut().enumerate().take(npar) {
                 let d = row[j].max(1e-8);
                 row[j] += lambda * d;
             }
-            if let Some(delta) = solve_linear_system(a, jtr.clone()) {
-                let mut cand = params.clone();
+            if let Some(delta) = solve_linear_system_fixed(a, jtr, npar) {
+                let mut cand = params;
                 for j in 0..npar {
                     cand[j] += delta[j];
                 }
-                clamp_params(&mut cand, width, height, two_comp);
-                let cand_spec = params_to_spec(&cand, zp, initial.psf_fwhm_px, two_comp);
+                clamp_params(&mut cand[..npar], width, height, two_comp);
+                let cand_spec = params_to_spec(&cand[..npar], zp, initial.psf_fwhm_px, two_comp);
                 render_components(
                     &cand_spec,
                     &mut raw_buf,
@@ -1238,15 +1340,17 @@ pub fn fit_galfit_2d_lm(
     let reduced_chi2 = cur_chi2 / (dof as f64);
     let scale_var = reduced_chi2.max(1.0);
     let mut diag_reg = last_jtj;
-    for (j, row) in diag_reg.iter_mut().enumerate() {
+    for (j, row) in diag_reg.iter_mut().enumerate().take(npar) {
         row[j] += 1e-9;
     }
-    let errs: Vec<f64> = if let Some(cov) = invert_small_matrix(&diag_reg) {
-        (0..8)
-            .map(|j| (cov[j][j].abs() * scale_var).sqrt())
-            .collect()
+    let errs: [f64; 8] = if let Some(cov) = invert_small_matrix_fixed(&diag_reg, npar) {
+        let mut out = [0.0; 8];
+        for (j, slot) in out.iter_mut().enumerate() {
+            *slot = (cov[j][j].abs() * scale_var).sqrt();
+        }
+        out
     } else {
-        vec![0.05, 0.05, 0.05, 0.1, 0.1, 0.02, 1.0, sigma_sky]
+        [0.05, 0.05, 0.05, 0.1, 0.1, 0.02, 1.0, sigma_sky]
     };
 
     let uncertainties = SersicUncertainties {
@@ -1374,42 +1478,47 @@ pub fn compute_statmorph_diagnostics(
     };
 
     // 2. Circular Petrosian radius r_P where eta(r) = I_annulus(0.8r..1.25r) / I_mean(<r) = 0.2
+    // Sort all pixels once by squared radius r^2 and build prefix sums for O(N^2 log N) exact
+    // Petrosian, concentration, and r_P surface-brightness queries with zero per-radius scans.
+    let npix = width * height;
+    let mut pix_r2_f: Vec<(f64, f64)> = Vec::with_capacity(npix);
+    for y in 0..height {
+        let dy = y as f64 - cy;
+        let dy2 = dy * dy;
+        let row = y * width;
+        for x in 0..width {
+            let dx = x as f64 - cx;
+            pix_r2_f.push((dx * dx + dy2, sub[row + x]));
+        }
+    }
+    pix_r2_f.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut prefix_f = Vec::with_capacity(npix + 1);
+    prefix_f.push(0.0_f64);
+    let mut running_f = 0.0_f64;
+    for &(_, f) in &pix_r2_f {
+        running_f += f;
+        prefix_f.push(running_f);
+    }
+
     let max_r = (width.min(height) as f64) * 0.48;
     let mut r_petrosian = (max_r * 0.45).max(3.0);
     let mut prev_r = 1.5;
     let mut prev_eta = 1.0;
     let mut found_rp = false;
 
-    let mut r_samples = Vec::new();
-    let mut r = 1.5_f64;
-    while r <= max_r {
-        r_samples.push(r);
-        r += 0.5;
-    }
+    let mut rc = 1.5_f64;
+    while rc <= max_r {
+        let rc2 = rc * rc;
+        let r_lo2 = (0.8 * rc) * (0.8 * rc);
+        let r_hi2 = (1.25 * rc) * (1.25 * rc);
+        let inc_cnt = pix_r2_f.partition_point(|&(r2, _)| r2 <= rc2);
+        let inc_sum = prefix_f[inc_cnt];
+        let ann_lo = pix_r2_f.partition_point(|&(r2, _)| r2 < r_lo2);
+        let ann_hi = pix_r2_f.partition_point(|&(r2, _)| r2 <= r_hi2);
+        let ann_cnt = ann_hi.saturating_sub(ann_lo);
+        let ann_sum = prefix_f[ann_hi] - prefix_f[ann_lo];
 
-    for &rc in &r_samples {
-        let mut ann_sum = 0.0;
-        let mut ann_cnt = 0usize;
-        let mut inc_sum = 0.0;
-        let mut inc_cnt = 0usize;
-        let r_lo = 0.8 * rc;
-        let r_hi = 1.25 * rc;
-        for y in 0..height {
-            let dy = y as f64 - cy;
-            for x in 0..width {
-                let dx = x as f64 - cx;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let f = sub[y * width + x];
-                if dist <= rc {
-                    inc_sum += f;
-                    inc_cnt += 1;
-                }
-                if dist >= r_lo && dist <= r_hi {
-                    ann_sum += f;
-                    ann_cnt += 1;
-                }
-            }
-        }
         if inc_cnt > 0 && ann_cnt > 0 && inc_sum > 1e-12 {
             let mean_inc = inc_sum / (inc_cnt as f64);
             let mean_ann = ann_sum / (ann_cnt as f64);
@@ -1423,41 +1532,35 @@ pub fn compute_statmorph_diagnostics(
             prev_r = rc;
             prev_eta = eta;
         }
+        rc += 0.5;
     }
     if !found_rp {
         r_petrosian = (max_r * 0.55).max(3.0);
     }
     let r_ap = (1.5 * r_petrosian).min(max_r);
+    let r_ap2 = r_ap * r_ap;
 
     // 3. Exact circular Concentration C = 5 * log10(r80 / r20) and half-light radius r50
-    let mut pix_r_f: Vec<(f64, f64)> = Vec::with_capacity(width * height);
-    let mut total_ap_flux = 0.0;
-    for y in 0..height {
-        let dy = y as f64 - cy;
-        for x in 0..width {
-            let dx = x as f64 - cx;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist <= r_ap {
-                let f = sub[y * width + x].max(0.0);
-                pix_r_f.push((dist, f));
-                total_ap_flux += f;
-            }
-        }
-    }
-    pix_r_f.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Reuse already r^2-sorted `pix_r2_f` within `r_ap` without a second image scan or sort.
+    let ap_end = pix_r2_f.partition_point(|&(r2, _)| r2 <= r_ap2);
+    let ap_slice = &pix_r2_f[..ap_end];
+    let total_ap_flux: f64 = ap_slice.iter().map(|&(_, f)| f.max(0.0)).sum();
 
     let radius_at_fraction = |frac: f64| -> f64 {
         let target = frac * total_ap_flux;
         let mut cum = 0.0;
-        let mut prev_dist = 0.0;
+        let mut prev_r2 = 0.0_f64;
         let mut prev_cum = 0.0;
-        for &(dist, f) in &pix_r_f {
+        for &(r2, f_raw) in ap_slice {
+            let f = f_raw.max(0.0);
             cum += f;
             if cum >= target {
+                let prev_dist = prev_r2.sqrt();
+                let dist = r2.sqrt();
                 let t = (target - prev_cum) / (cum - prev_cum).max(1e-12);
                 return (prev_dist + t * (dist - prev_dist)).max(0.25);
             }
-            prev_dist = dist;
+            prev_r2 = r2;
             prev_cum = cum;
         }
         r_ap.max(0.25)
@@ -1469,17 +1572,30 @@ pub fn compute_statmorph_diagnostics(
     let concentration_c = 5.0 * (r80_px / r20_px).log10();
 
     // 4. Asymmetry A = min_{x_a, y_a} sum |I - I_180| / sum |I| within 1.5 r_P
+    // Bound loops tightly to [ax - r_ap .. ax + r_ap] x [ay - r_ap .. ay + r_ap].
     let eval_asym = |ax: f64, ay: f64| -> f64 {
+        if width == 0 || height == 0 {
+            return 0.0;
+        }
         let mut num = 0.0;
         let mut den = 0.0;
-        for y in 0..height {
+        let y_lo = (ay - r_ap).floor().clamp(0.0, (height - 1) as f64) as usize;
+        let y_hi = (ay + r_ap).ceil().clamp(0.0, (height - 1) as f64) as usize;
+        let x_lo = (ax - r_ap).floor().clamp(0.0, (width - 1) as f64) as usize;
+        let x_hi = (ax + r_ap).ceil().clamp(0.0, (width - 1) as f64) as usize;
+        for y in y_lo..=y_hi {
             let dy = y as f64 - ay;
-            for x in 0..width {
+            let dy2 = dy * dy;
+            if dy2 > r_ap2 {
+                continue;
+            }
+            let ry = 2.0 * ay - y as f64;
+            let row = y * width;
+            for x in x_lo..=x_hi {
                 let dx = x as f64 - ax;
-                if dx * dx + dy * dy <= r_ap * r_ap {
-                    let f = sub[y * width + x];
+                if dx * dx + dy2 <= r_ap2 {
+                    let f = sub[row + x];
                     let rx = 2.0 * ax - x as f64;
-                    let ry = 2.0 * ay - y as f64;
                     if let Some(f180) = sample_bilinear(&sub, width, height, rx, ry) {
                         num += (f - f180).abs();
                         den += f.abs();
@@ -1524,31 +1640,61 @@ pub fn compute_statmorph_diagnostics(
     }
     let asymmetry_a = if best_a < 1e-10 { 0.0 } else { best_a };
 
-    // 5. Smoothness / Clumpiness S = sum |I - I_smooth| / sum |I| in annulus [0.25 r_P, 1.5 r_P]
-    let box_half = ((0.25 * r_petrosian) * 0.5).round().clamp(1.0, 8.0) as isize;
+    // 5. Smoothness / Clumpiness S = sum max(I - I_smooth, 0) / sum |I| in annulus [0.25 r_P, 1.5 r_P]
+    // Use an O(W*H) edge-clamped 2D summed-area table instead of O(W*H*B^2) nested boxcar loops.
+    let box_half = ((0.25 * r_petrosian) * 0.5).round().clamp(1.0, 8.0) as usize;
     let mut smooth_num = 0.0;
     let mut smooth_den = 0.0;
-    let r_inner_s = 0.25 * r_petrosian;
-    for y in 0..height {
-        let dy = y as f64 - cy;
-        for x in 0..width {
-            let dx = x as f64 - cx;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist >= r_inner_s && dist <= r_ap {
-                let mut acc = 0.0;
-                let mut cnt = 0usize;
-                for ky in -box_half..=box_half {
-                    let sy = (y as isize + ky).clamp(0, height as isize - 1) as usize;
-                    for kx in -box_half..=box_half {
-                        let sx = (x as isize + kx).clamp(0, width as isize - 1) as usize;
-                        acc += sub[sy * width + sx];
-                        cnt += 1;
-                    }
+    if width > 0 && height > 0 {
+        let pw = width + 2 * box_half;
+        let ph = height + 2 * box_half;
+        let sat_w = pw + 1;
+        let mut sat = vec![0.0_f64; (ph + 1) * sat_w];
+        let w_max = (width - 1) as isize;
+        let h_max = (height - 1) as isize;
+        let bh_i = box_half as isize;
+        for py in 0..ph {
+            let sy = (py as isize - bh_i).clamp(0, h_max) as usize;
+            let src_row = &sub[sy * width..(sy + 1) * width];
+            let prev_sat = py * sat_w;
+            let cur_sat = (py + 1) * sat_w;
+            let mut row_acc = 0.0_f64;
+            for px in 0..pw {
+                let sx = (px as isize - bh_i).clamp(0, w_max) as usize;
+                row_acc += src_row[sx];
+                sat[cur_sat + px + 1] = sat[prev_sat + px + 1] + row_acc;
+            }
+        }
+
+        let side = 2 * box_half + 1;
+        let inv_cnt = 1.0 / ((side * side) as f64);
+        let r_inner_s = 0.25 * r_petrosian;
+        let r_inner_s2 = r_inner_s * r_inner_s;
+        let y_lo = (cy - r_ap).floor().clamp(0.0, (height - 1) as f64) as usize;
+        let y_hi = (cy + r_ap).ceil().clamp(0.0, (height - 1) as f64) as usize;
+        let x_lo = (cx - r_ap).floor().clamp(0.0, (width - 1) as f64) as usize;
+        let x_hi = (cx + r_ap).ceil().clamp(0.0, (width - 1) as f64) as usize;
+        for y in y_lo..=y_hi {
+            let dy = y as f64 - cy;
+            let dy2 = dy * dy;
+            if dy2 > r_ap2 {
+                continue;
+            }
+            let y0 = y * sat_w;
+            let y1 = (y + side) * sat_w;
+            let row = y * width;
+            for x in x_lo..=x_hi {
+                let dx = x as f64 - cx;
+                let dist2 = dx * dx + dy2;
+                if dist2 >= r_inner_s2 && dist2 <= r_ap2 {
+                    let x0 = x;
+                    let x1 = x + side;
+                    let acc = sat[y1 + x1] - sat[y0 + x1] - sat[y1 + x0] + sat[y0 + x0];
+                    let smoothed = acc * inv_cnt;
+                    let f = sub[row + x];
+                    smooth_num += (f - smoothed).max(0.0);
+                    smooth_den += f.abs();
                 }
-                let smoothed = acc / (cnt as f64);
-                let f = sub[y * width + x];
-                smooth_num += (f - smoothed).max(0.0);
-                smooth_den += f.abs();
             }
         }
     }
@@ -1559,19 +1705,11 @@ pub fn compute_statmorph_diagnostics(
     };
 
     // 6. Gini segmentation map (pixels within 1.5 r_P above surface brightness at r_P)
-    let mut ann_rp_sum = 0.0;
-    let mut ann_rp_cnt = 0usize;
-    for y in 0..height {
-        let dy = y as f64 - cy;
-        for x in 0..width {
-            let dx = x as f64 - cx;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist >= 0.85 * r_petrosian && dist <= 1.15 * r_petrosian {
-                ann_rp_sum += sub[y * width + x];
-                ann_rp_cnt += 1;
-            }
-        }
-    }
+    // Query [0.85 r_P, 1.15 r_P] directly from the r^2-sorted prefix sums (zero image scan).
+    let rp_lo_idx = pix_r2_f.partition_point(|&(r2, _)| r2 < (0.85 * r_petrosian).powi(2));
+    let rp_hi_idx = pix_r2_f.partition_point(|&(r2, _)| r2 <= (1.15 * r_petrosian).powi(2));
+    let ann_rp_cnt = rp_hi_idx.saturating_sub(rp_lo_idx);
+    let ann_rp_sum = prefix_f[rp_hi_idx] - prefix_f[rp_lo_idx];
     let mu_rp = if ann_rp_cnt > 0 {
         (ann_rp_sum / (ann_rp_cnt as f64)).max(0.0)
     } else {
@@ -1579,27 +1717,41 @@ pub fn compute_statmorph_diagnostics(
     };
 
     let mut seg_pixels: Vec<(f64, f64, f64)> = Vec::new(); // (flux, x, y)
-    for y in 0..height {
-        let dy = y as f64 - cy;
-        for x in 0..width {
-            let dx = x as f64 - cx;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let f = sub[y * width + x];
-            if dist <= r_ap && f >= mu_rp && f > 0.0 {
-                seg_pixels.push((f, x as f64, y as f64));
+    if width > 0 && height > 0 {
+        let y_lo = (cy - r_ap).floor().clamp(0.0, (height - 1) as f64) as usize;
+        let y_hi = (cy + r_ap).ceil().clamp(0.0, (height - 1) as f64) as usize;
+        let x_lo = (cx - r_ap).floor().clamp(0.0, (width - 1) as f64) as usize;
+        let x_hi = (cx + r_ap).ceil().clamp(0.0, (width - 1) as f64) as usize;
+        for y in y_lo..=y_hi {
+            let dy = y as f64 - cy;
+            let dy2 = dy * dy;
+            if dy2 > r_ap2 {
+                continue;
+            }
+            let row = y * width;
+            for x in x_lo..=x_hi {
+                let dx = x as f64 - cx;
+                let f = sub[row + x];
+                if dx * dx + dy2 <= r_ap2 && f >= mu_rp && f > 0.0 {
+                    seg_pixels.push((f, x as f64, y as f64));
+                }
             }
         }
-    }
-    if seg_pixels.len() < 4 {
-        seg_pixels.clear();
-        for y in 0..height {
-            let dy = y as f64 - cy;
-            for x in 0..width {
-                let dx = x as f64 - cx;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let f = sub[y * width + x];
-                if dist <= r_ap && f > 0.0 {
-                    seg_pixels.push((f, x as f64, y as f64));
+        if seg_pixels.len() < 4 {
+            seg_pixels.clear();
+            for y in y_lo..=y_hi {
+                let dy = y as f64 - cy;
+                let dy2 = dy * dy;
+                if dy2 > r_ap2 {
+                    continue;
+                }
+                let row = y * width;
+                for x in x_lo..=x_hi {
+                    let dx = x as f64 - cx;
+                    let f = sub[row + x];
+                    if dx * dx + dy2 <= r_ap2 && f > 0.0 {
+                        seg_pixels.push((f, x as f64, y as f64));
+                    }
                 }
             }
         }
@@ -2757,5 +2909,160 @@ mod tests {
                 "disk m_tot derivative mismatch at {i}: analytic={analytic}, fd={fd}"
             );
         }
+    }
+
+    #[test]
+    fn sersic_fast_paths_psf_convolution_and_statmorph_sat_parity() {
+        // 1. Sersic fast paths (n=0.5 Gaussian, n=1.0 exponential, n=2.5 general) vs naive formula
+        let w = 32;
+        let h = 32;
+        for &n in &[0.5_f64, 1.0, 2.5, 4.0] {
+            let comp = SersicComponent {
+                x0: 15.3,
+                y0: 16.1,
+                m_tot: 15.5,
+                r_e: 4.5,
+                n,
+                q: 0.72,
+                pa_deg: 27.0,
+            };
+            let mut fast = vec![0.0_f64; w * h];
+            add_sersic_component(&mut fast, w, h, &comp, DEFAULT_MAG_ZEROPOINT);
+
+            let bn = sersic_bn_exact(n);
+            let inv_n = 1.0 / n;
+            let f_tot = mag_to_flux(comp.m_tot, DEFAULT_MAG_ZEROPOINT);
+            let ie = sersic_ie_from_flux(f_tot, comp.r_e, n, comp.q);
+            let (sin_pa, cos_pa) = comp.pa_deg.to_radians().sin_cos();
+            for y in 0..h {
+                for x in 0..w {
+                    let dx0 = x as f64 - comp.x0;
+                    let dy0 = y as f64 - comp.y0;
+                    let r0 = elliptical_radius(dx0, dy0, comp.q, sin_pa, cos_pa);
+                    let ref_val = if r0 < 3.5 {
+                        let mut acc = 0.0;
+                        for sy in 0..5 {
+                            let oy = (sy as f64 + 0.5) / 5.0 - 0.5;
+                            for sx in 0..5 {
+                                let ox = (sx as f64 + 0.5) / 5.0 - 0.5;
+                                let r =
+                                    elliptical_radius(dx0 + ox, dy0 + oy, comp.q, sin_pa, cos_pa)
+                                        .max(1e-4);
+                                let arg = -bn * ((r / comp.r_e).powf(inv_n) - 1.0);
+                                acc += ie * arg.clamp(-700.0, 700.0).exp();
+                            }
+                        }
+                        acc / 25.0
+                    } else {
+                        let arg = -bn * ((r0 / comp.r_e).powf(inv_n) - 1.0);
+                        ie * arg.clamp(-700.0, 700.0).exp()
+                    };
+                    let got = fast[y * w + x];
+                    assert!(
+                        (got - ref_val).abs() <= 1e-11 * ref_val.abs().max(1e-12),
+                        "sersic n={n} mismatch at ({x},{y}): got={got}, ref={ref_val}"
+                    );
+                }
+            }
+        }
+
+        // 2. PSF convolution interior/border split + inverted vertical loop vs naive edge-clamped
+        let kernel = build_gaussian_psf_1d(2.4);
+        let mut src = vec![0.0; w * h];
+        for (i, v) in src.iter_mut().enumerate() {
+            *v = ((i as f64 * 0.37).sin() + 1.5) * 10.0;
+        }
+        let mut tmp_fast = vec![0.0; w * h];
+        let mut out_fast = vec![0.0; w * h];
+        convolve_gaussian_psf_into(&src, w, h, &kernel, &mut tmp_fast, &mut out_fast);
+
+        let half = (kernel.len() / 2) as isize;
+        let mut tmp_ref = vec![0.0; w * h];
+        let mut out_ref = vec![0.0; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = 0.0;
+                for (ki, &kv) in kernel.iter().enumerate() {
+                    let sx = (x as isize + ki as isize - half).clamp(0, w as isize - 1) as usize;
+                    acc += src[y * w + sx] * kv;
+                }
+                tmp_ref[y * w + x] = acc;
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = 0.0;
+                for (ki, &kv) in kernel.iter().enumerate() {
+                    let sy = (y as isize + ki as isize - half).clamp(0, h as isize - 1) as usize;
+                    acc += tmp_ref[sy * w + x] * kv;
+                }
+                out_ref[y * w + x] = acc;
+            }
+        }
+        for i in 0..(w * h) {
+            assert!(
+                (out_fast[i] - out_ref[i]).abs() <= 1e-12 * out_ref[i].abs().max(1.0),
+                "PSF convolution mismatch at {i}: fast={}, ref={}",
+                out_fast[i],
+                out_ref[i]
+            );
+        }
+
+        // 3. Statmorph SAT smoothness matches naive 2D boxcar filter
+        let spec = GalfitModelSpec {
+            sersic: SersicComponent {
+                x0: 23.5,
+                y0: 24.0,
+                m_tot: 15.0,
+                r_e: 5.0,
+                n: 2.0,
+                q: 0.75,
+                pa_deg: 20.0,
+            },
+            exp_disk: None,
+            sky_level: 1.5,
+            mag_zeropoint: DEFAULT_MAG_ZEROPOINT,
+            psf_fwhm_px: 1.8,
+        };
+        let mut img = render_galfit_model(&spec, 48, 48);
+        // Add a clump so smoothness_s > 0
+        img[20 * 48 + 28] += 40.0;
+        let diag = compute_statmorph_diagnostics(&img, 48, 48, Some(1.5));
+        let sub: Vec<f64> = img.iter().map(|&v| v - 1.5).collect();
+        let r_p = diag.r_petrosian_px;
+        let r_ap = (1.5 * r_p).min(48.0 * 0.48);
+        let r_in = 0.25 * r_p;
+        let bh = ((0.25 * r_p) * 0.5).round().clamp(1.0, 8.0) as isize;
+        let mut s_num = 0.0;
+        let mut s_den = 0.0;
+        for y in 0..48 {
+            let dy = y as f64 - diag.centroid_y;
+            for x in 0..48 {
+                let dx = x as f64 - diag.centroid_x;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist >= r_in && dist <= r_ap {
+                    let mut acc = 0.0;
+                    let mut cnt = 0usize;
+                    for ky in -bh..=bh {
+                        let sy = (y as isize + ky).clamp(0, 47) as usize;
+                        for kx in -bh..=bh {
+                            let sx = (x as isize + kx).clamp(0, 47) as usize;
+                            acc += sub[sy * 48 + sx];
+                            cnt += 1;
+                        }
+                    }
+                    let f = sub[y * 48 + x];
+                    s_num += (f - acc / cnt as f64).max(0.0);
+                    s_den += f.abs();
+                }
+            }
+        }
+        let s_ref = (s_num / s_den).clamp(0.0, 2.0);
+        assert!(
+            (diag.smoothness_s - s_ref).abs() < 1e-11,
+            "SAT smoothness mismatch: got={}, ref={}",
+            diag.smoothness_s,
+            s_ref
+        );
     }
 }
