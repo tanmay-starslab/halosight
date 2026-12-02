@@ -784,53 +784,141 @@ fn interp_grid(xs: &[f64], ys: &[f64], x_target: f64) -> f64 {
     }
 }
 
-/// Canonical 25-band UV-to-radio broadband filter definitions.
+/// Canonical 25-band UV-to-radio broadband filter definitions with physical
+/// passband bounds `[lambda_min_um, lambda_max_um]` for response-weighted
+/// photon-counting integration.
 struct FilterDef {
     band: &'static str,
     facility: &'static str,
     regime: &'static str,
     lambda_eff_um: f64,
+    lambda_min_um: f64,
+    lambda_max_um: f64,
 }
 
 const PHOTOMETRY_FILTERS: &[FilterDef] = &[
-    FilterDef { band: "FUV", facility: "GALEX", regime: "UV", lambda_eff_um: 0.153 },
-    FilterDef { band: "NUV", facility: "GALEX", regime: "UV", lambda_eff_um: 0.231 },
-    FilterDef { band: "u", facility: "SDSS", regime: "Optical", lambda_eff_um: 0.355 },
-    FilterDef { band: "g", facility: "SDSS", regime: "Optical", lambda_eff_um: 0.477 },
-    FilterDef { band: "r", facility: "SDSS", regime: "Optical", lambda_eff_um: 0.623 },
-    FilterDef { band: "i", facility: "SDSS", regime: "Optical", lambda_eff_um: 0.762 },
-    FilterDef { band: "z", facility: "SDSS", regime: "Optical", lambda_eff_um: 0.913 },
-    FilterDef { band: "J", facility: "2MASS", regime: "NIR", lambda_eff_um: 1.250 },
-    FilterDef { band: "H", facility: "2MASS", regime: "NIR", lambda_eff_um: 1.650 },
-    FilterDef { band: "Ks", facility: "2MASS", regime: "NIR", lambda_eff_um: 2.160 },
-    FilterDef { band: "W1", facility: "WISE", regime: "MIR", lambda_eff_um: 3.368 },
-    FilterDef { band: "W2", facility: "WISE", regime: "MIR", lambda_eff_um: 4.618 },
-    FilterDef { band: "W3", facility: "WISE", regime: "MIR", lambda_eff_um: 12.082 },
-    FilterDef { band: "W4", facility: "WISE", regime: "MIR", lambda_eff_um: 22.194 },
-    FilterDef { band: "PACS 70", facility: "Herschel", regime: "FIR", lambda_eff_um: 70.0 },
-    FilterDef { band: "PACS 100", facility: "Herschel", regime: "FIR", lambda_eff_um: 100.0 },
-    FilterDef { band: "PACS 160", facility: "Herschel", regime: "FIR", lambda_eff_um: 160.0 },
-    FilterDef { band: "SPIRE 250", facility: "Herschel", regime: "Sub-mm", lambda_eff_um: 250.0 },
-    FilterDef { band: "SPIRE 350", facility: "Herschel", regime: "Sub-mm", lambda_eff_um: 350.0 },
-    FilterDef { band: "SPIRE 500", facility: "Herschel", regime: "Sub-mm", lambda_eff_um: 500.0 },
-    FilterDef { band: "ALMA B7", facility: "ALMA", regime: "Sub-mm", lambda_eff_um: 870.0 },
-    FilterDef { band: "ALMA B6", facility: "ALMA", regime: "Sub-mm", lambda_eff_um: 1250.0 },
-    FilterDef { band: "VLA 10 GHz", facility: "VLA", regime: "Radio", lambda_eff_um: 29_979.2 },
-    FilterDef { band: "VLA 3 GHz", facility: "VLA", regime: "Radio", lambda_eff_um: 99_930.8 },
-    FilterDef { band: "VLA 1.4 GHz", facility: "VLA", regime: "Radio", lambda_eff_um: 214_137.5 },
+    FilterDef { band: "FUV", facility: "GALEX", regime: "UV", lambda_eff_um: 0.153, lambda_min_um: 0.134, lambda_max_um: 0.179 },
+    FilterDef { band: "NUV", facility: "GALEX", regime: "UV", lambda_eff_um: 0.231, lambda_min_um: 0.177, lambda_max_um: 0.283 },
+    FilterDef { band: "u", facility: "SDSS", regime: "Optical", lambda_eff_um: 0.355, lambda_min_um: 0.305, lambda_max_um: 0.398 },
+    FilterDef { band: "g", facility: "SDSS", regime: "Optical", lambda_eff_um: 0.477, lambda_min_um: 0.401, lambda_max_um: 0.550 },
+    FilterDef { band: "r", facility: "SDSS", regime: "Optical", lambda_eff_um: 0.623, lambda_min_um: 0.555, lambda_max_um: 0.695 },
+    FilterDef { band: "i", facility: "SDSS", regime: "Optical", lambda_eff_um: 0.762, lambda_min_um: 0.690, lambda_max_um: 0.844 },
+    FilterDef { band: "z", facility: "SDSS", regime: "Optical", lambda_eff_um: 0.913, lambda_min_um: 0.828, lambda_max_um: 1.020 },
+    FilterDef { band: "J", facility: "2MASS", regime: "NIR", lambda_eff_um: 1.250, lambda_min_um: 1.110, lambda_max_um: 1.390 },
+    FilterDef { band: "H", facility: "2MASS", regime: "NIR", lambda_eff_um: 1.650, lambda_min_um: 1.480, lambda_max_um: 1.820 },
+    FilterDef { band: "Ks", facility: "2MASS", regime: "NIR", lambda_eff_um: 2.160, lambda_min_um: 1.970, lambda_max_um: 2.350 },
+    FilterDef { band: "W1", facility: "WISE", regime: "MIR", lambda_eff_um: 3.368, lambda_min_um: 2.800, lambda_max_um: 3.900 },
+    FilterDef { band: "W2", facility: "WISE", regime: "MIR", lambda_eff_um: 4.618, lambda_min_um: 4.000, lambda_max_um: 5.300 },
+    FilterDef { band: "W3", facility: "WISE", regime: "MIR", lambda_eff_um: 12.082, lambda_min_um: 7.400, lambda_max_um: 16.600 },
+    FilterDef { band: "W4", facility: "WISE", regime: "MIR", lambda_eff_um: 22.194, lambda_min_um: 19.500, lambda_max_um: 26.000 },
+    FilterDef { band: "PACS 70", facility: "Herschel", regime: "FIR", lambda_eff_um: 70.0, lambda_min_um: 60.0, lambda_max_um: 85.0 },
+    FilterDef { band: "PACS 100", facility: "Herschel", regime: "FIR", lambda_eff_um: 100.0, lambda_min_um: 85.0, lambda_max_um: 125.0 },
+    FilterDef { band: "PACS 160", facility: "Herschel", regime: "FIR", lambda_eff_um: 160.0, lambda_min_um: 125.0, lambda_max_um: 210.0 },
+    FilterDef { band: "SPIRE 250", facility: "Herschel", regime: "Sub-mm", lambda_eff_um: 250.0, lambda_min_um: 205.0, lambda_max_um: 295.0 },
+    FilterDef { band: "SPIRE 350", facility: "Herschel", regime: "Sub-mm", lambda_eff_um: 350.0, lambda_min_um: 290.0, lambda_max_um: 415.0 },
+    FilterDef { band: "SPIRE 500", facility: "Herschel", regime: "Sub-mm", lambda_eff_um: 500.0, lambda_min_um: 410.0, lambda_max_um: 610.0 },
+    FilterDef { band: "ALMA B7", facility: "ALMA", regime: "Sub-mm", lambda_eff_um: 870.0, lambda_min_um: 810.0, lambda_max_um: 930.0 },
+    FilterDef { band: "ALMA B6", facility: "ALMA", regime: "Sub-mm", lambda_eff_um: 1250.0, lambda_min_um: 1130.0, lambda_max_um: 1370.0 },
+    FilterDef { band: "VLA 10 GHz", facility: "VLA", regime: "Radio", lambda_eff_um: 29_979.2, lambda_min_um: 24_983.0, lambda_max_um: 37_474.0 },
+    FilterDef { band: "VLA 3 GHz", facility: "VLA", regime: "Radio", lambda_eff_um: 99_930.8, lambda_min_um: 74_948.0, lambda_max_um: 149_896.0 },
+    FilterDef { band: "VLA 1.4 GHz", facility: "VLA", regime: "Radio", lambda_eff_um: 214_137.5, lambda_min_um: 166_551.0, lambda_max_um: 299_792.0 },
 ];
+
+/// Smooth flat-topped super-Gaussian filter transmission curve `T(lambda)` over
+/// `[f.lambda_min_um, f.lambda_max_um]`, vanishing outside the passband.
+fn filter_transmission(lam: f64, f: &FilterDef) -> f64 {
+    if lam <= f.lambda_min_um || lam >= f.lambda_max_um {
+        return 0.0;
+    }
+    let half_w = 0.5 * (f.lambda_max_um - f.lambda_min_um);
+    if half_w <= 0.0 {
+        return 0.0;
+    }
+    let mid = 0.5 * (f.lambda_min_um + f.lambda_max_um);
+    let u = (lam - mid) / (0.78 * half_w);
+    (-0.5 * u.powi(4)).exp()
+}
+
+/// Photon-counting response-weighted broadband flux density:
+/// `<F_nu> = int F_nu(lambda) T(lambda) (dlambda / lambda) / int T(lambda) (dlambda / lambda)`.
+fn integrate_bandpass_fnu(lam_obs: &[f64], fnu: &[f64], f: &FilterDef) -> f64 {
+    const N_QUAD: usize = 64;
+    let ln_min = f.lambda_min_um.ln();
+    let ln_max = f.lambda_max_um.ln();
+    let d_ln = (ln_max - ln_min) / (N_QUAD as f64);
+
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for i in 0..=N_QUAD {
+        let w_trap = if i == 0 || i == N_QUAD { 0.5 } else { 1.0 };
+        let lam = (ln_min + (i as f64) * d_ln).exp();
+        let t_val = filter_transmission(lam, f);
+        if t_val > 0.0 {
+            let f_val = interp_grid(lam_obs, fnu, lam);
+            // dlambda / lambda = d(ln lambda)
+            let weight = w_trap * t_val * d_ln;
+            num += f_val * weight;
+            den += weight;
+        }
+    }
+    if den > 0.0 {
+        (num / den).max(0.0)
+    } else {
+        interp_grid(lam_obs, fnu, f.lambda_eff_um).max(0.0)
+    }
+}
+
+/// Build a piecewise SFH time-edge grid in `[0, age_gyr]` that explicitly resolves
+/// both the birth-cloud escape window `[age_gyr - t_esc_gyr, age_gyr]` and the
+/// 100 Myr SFR averaging window `[age_gyr - 0.1, age_gyr]`.
+fn build_sfh_time_edges(age_gyr: f64, t_esc_gyr: f64) -> Vec<f64> {
+    let t_bc_start = (age_gyr - t_esc_gyr).max(0.0);
+    let t_100_start = (age_gyr - 0.1).max(0.0);
+
+    let mut breakpoints = vec![0.0, age_gyr];
+    if t_bc_start > 1.0e-7 && t_bc_start < age_gyr - 1.0e-7 {
+        breakpoints.push(t_bc_start);
+    }
+    if t_100_start > 1.0e-7 && t_100_start < age_gyr - 1.0e-7 {
+        breakpoints.push(t_100_start);
+    }
+    breakpoints.sort_by(|a, b| a.total_cmp(b));
+    breakpoints.dedup_by(|a, b| (*a - *b).abs() < 1.0e-7);
+
+    let mut edges = vec![0.0];
+    for pair in breakpoints.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let span = b - a;
+        if span <= 0.0 {
+            continue;
+        }
+        let n_seg = if (b - age_gyr).abs() < 1.0e-7 && t_esc_gyr > 0.0 {
+            24usize
+        } else if span <= 0.15 {
+            16usize
+        } else {
+            80usize
+        };
+        for j in 1..=n_seg {
+            edges.push(a + span * (j as f64) / (n_seg as f64));
+        }
+    }
+    edges
+}
 
 /// Run the native Rust Dual-Engine GalaPy panchromatic SED model.
 pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitResult, String> {
     validate_galapy_request(req)?;
 
-    // 1. Sample and integrate the Star Formation History
-    let n_sfh = 96usize;
-    let dt_gyr = req.age_gyr / (n_sfh as f64);
-    let dt_yr = dt_gyr * 1.0e9;
+    // 1. Sample and integrate the Star Formation History on a boundary-aligned grid
+    //    that resolves both the birth-cloud escape window (t_esc) and the 100 Myr SFR window.
     let t_esc_gyr = req.t_esc_myr * 1.0e-3;
+    let t_bc_start = (req.age_gyr - t_esc_gyr).max(0.0);
+    let t_edges = build_sfh_time_edges(req.age_gyr, t_esc_gyr);
+    let n_bins = t_edges.len().saturating_sub(1);
 
-    let mut sfh_curve = Vec::with_capacity(n_sfh + 1);
+    let mut sfh_curve = Vec::with_capacity(n_bins + 1);
     let mut formed_mass_msun = 0.0;
     let mut surviving_mass_msun = 0.0;
     let mut age_weighted_sum = 0.0;
@@ -838,7 +926,7 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
     let mut dt_last_100myr_yr = 0.0;
 
     // Bin weights for CSP synthesis: (ssp_age_gyr, dm_formed_msun, is_young_bc)
-    let mut age_bins: Vec<(f64, f64, bool)> = Vec::with_capacity(n_sfh);
+    let mut age_bins: Vec<(f64, f64, bool)> = Vec::with_capacity(n_bins);
 
     sfh_curve.push(GalapySfhPoint {
         age_gyr: 0.0,
@@ -852,9 +940,12 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
         cumulative_mass_msun: 0.0,
     });
 
-    for i in 0..n_sfh {
-        let t_mid = (i as f64 + 0.5) * dt_gyr;
-        let t_end = (i as f64 + 1.0) * dt_gyr;
+    for pair in t_edges.windows(2) {
+        let t_start = pair[0];
+        let t_end = pair[1];
+        let dt_gyr = t_end - t_start;
+        let dt_yr = dt_gyr * 1.0e9;
+        let t_mid = 0.5 * (t_start + t_end);
         let sfr_mid = evaluate_sfh(
             req.sfh_kind,
             t_mid,
@@ -870,17 +961,18 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
             req.sigma_lognormal,
         );
         let dm = sfr_mid * dt_yr;
-        let ssp_age = (req.age_gyr - t_mid).max(0.001);
+        let ssp_age = (req.age_gyr - t_mid).max(1.0e-4);
         let surv = dm * surviving_fraction(ssp_age);
 
         formed_mass_msun += dm;
         surviving_mass_msun += surv;
         age_weighted_sum += surv * ssp_age;
-        if ssp_age <= 0.1 {
+        if ssp_age <= 0.1 + 1.0e-9 {
             mass_last_100myr += dm;
             dt_last_100myr_yr += dt_yr;
         }
-        age_bins.push((ssp_age, dm, ssp_age < t_esc_gyr));
+        let is_young_bc = t_esc_gyr > 0.0 && t_mid >= t_bc_start;
+        age_bins.push((ssp_age, dm, is_young_bc));
 
         sfh_curve.push(GalapySfhPoint {
             age_gyr: t_end,
@@ -1166,13 +1258,14 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
     }
 
     // 6. Compute 25-band UV-to-radio broadband photometry in observed frame
+    //    via photon-counting filter response integration over each passband.
     let mut photometry = Vec::with_capacity(PHOTOMETRY_FILTERS.len());
     for f in PHOTOMETRY_FILTERS {
-        let f_tot = interp_grid(&lam_obs_vec, &fnu_total_vec, f.lambda_eff_um);
-        let f_st = interp_grid(&lam_obs_vec, &fnu_star_vec, f.lambda_eff_um);
-        let f_du = interp_grid(&lam_obs_vec, &fnu_dust_vec, f.lambda_eff_um);
-        let f_pa = interp_grid(&lam_obs_vec, &fnu_pah_vec, f.lambda_eff_um);
-        let f_ra = interp_grid(&lam_obs_vec, &fnu_radio_vec, f.lambda_eff_um);
+        let f_tot = integrate_bandpass_fnu(&lam_obs_vec, &fnu_total_vec, f);
+        let f_st = integrate_bandpass_fnu(&lam_obs_vec, &fnu_star_vec, f);
+        let f_du = integrate_bandpass_fnu(&lam_obs_vec, &fnu_dust_vec, f);
+        let f_pa = integrate_bandpass_fnu(&lam_obs_vec, &fnu_pah_vec, f);
+        let f_ra = integrate_bandpass_fnu(&lam_obs_vec, &fnu_radio_vec, f);
 
         let dominant = if f_ra >= f_du && f_ra >= f_st && f_ra >= f_pa && f_ra > 0.0 {
             "Radio"
@@ -1264,11 +1357,18 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
 }
 
 /// Generate a canonical, reproducible `run_galapy.py` script using `TommasoRonconi/galapy`.
+/// Preserves all HaloSight native model parameters (SFH, metallicity, Charlot & Fall dust,
+/// UV 2175 A bump, MBB + PAH, radio synchrotron index / q_IR offset, and IGM transmission).
 pub fn generate_galapy_python_script(req: &GalapyToolkitRequest) -> String {
     let sfh_model = match req.sfh_kind {
         GalapySfhKind::InSitu => "insitu",
         GalapySfhKind::DelayedExponential => "delayedexp",
         GalapySfhKind::LogNormal => "lognormal",
+    };
+    let sfh_sigma_line = if matches!(req.sfh_kind, GalapySfhKind::LogNormal) {
+        format!("    \"sfh.sigma\": {:.4},\n", req.sigma_lognormal)
+    } else {
+        String::new()
     };
     format!(
         r#"#!/usr/bin/env python3
@@ -1281,6 +1381,33 @@ Docs: https://galapy.readthedocs.io/
 import numpy as np
 from galapy.Galaxy import GXY
 
+# Full HaloSight request parameters preserved for exact reproducibility
+HALOSIGHT_PARAMS = {{
+    "preset_id": "{preset_id}",
+    "sfh_kind": "{sfh_kind}",
+    "age_gyr": {age_gyr:.6},
+    "tau_star_gyr": {tau_star_gyr:.6},
+    "psi_max_msun_yr": {psi_max:.4},
+    "sigma_lognormal": {sigma_lognormal:.4},
+    "metallicity_z": {metallicity_z:.5},
+    "redshift": {redshift:.4},
+    "t_esc_myr": {t_esc_myr:.3},
+    "tau_v_bc": {tau_v_bc:.4},
+    "tau_v_ism": {tau_v_ism:.4},
+    "slope_bc": {slope_bc:.3},
+    "slope_ism": {slope_ism:.3},
+    "uv_bump_amp": {uv_bump_amp:.4},
+    "t_dust_bc_k": {t_bc:.2},
+    "t_dust_ism_k": {t_ism:.2},
+    "beta_bc": {beta_bc:.3},
+    "beta_ism": {beta_ism:.3},
+    "f_pah": {f_pah:.4},
+    "include_radio": {include_radio_py},
+    "alpha_sync": {alpha_sync:.4},
+    "q_ir_offset": {q_ir_offset:.4},
+    "include_igm": {include_igm_py},
+}}
+
 # Initialize GalaPy galaxy model (Ronconi et al. 2024, A&A, 688, A118)
 gxy = GXY(
     age={age_yr:.4e},           # Galaxy age [yr]
@@ -1288,14 +1415,16 @@ gxy = GXY(
     sfh={{"model": "{sfh_model}"}},
     ism={{"f_MC": 0.5, "tau_esc": {t_esc_yr:.4e}}},
     synchrotron={include_radio_py},
+    igm={include_igm_py},
 )
 
-# Configure SFH, Charlot & Fall (2000) dust attenuation, and modified-blackbody dust
+# Configure SFH, metallicity, Charlot & Fall (2000) dust attenuation, MBB/PAH dust, and radio
 params = {{
     "galaxy.age": {age_yr:.4e},
     "galaxy.redshift": {redshift:.4},
     "sfh.psi_max": {psi_max:.4},
     "sfh.tau_star": {tau_star_yr:.4e},
+{sfh_sigma_line}    "sfh.Z_star": {metallicity_z:.5},
     "ism.f_PAH": {f_pah:.4},
     "mc.tau_V": {tau_v_bc:.4},
     "mc.delta": {slope_bc:.3},
@@ -1303,10 +1432,15 @@ params = {{
     "mc.beta": {beta_bc:.3},
     "dd.tau_V": {tau_v_ism:.4},
     "dd.delta": {slope_ism:.3},
+    "dd.uv_bump_amp": {uv_bump_amp:.4},
     "dd.T_dust": {t_ism:.2},
     "dd.beta": {beta_ism:.3},
+    "syn.alpha_syn": {alpha_sync:.4},
+    "syn.q_ir_offset": {q_ir_offset:.4},
 }}
-gxy.set_parameters(**params)
+# Forward all parameters recognized by the installed galapy-fit version
+supported = set(getattr(gxy, "par_keys", params.keys()))
+gxy.set_parameters(**{{k: v for k, v in params.items() if k in supported}})
 
 # Evaluate panchromatic UV-to-radio SED (wavelength in Angstrom, flux in mJy)
 wl_angstrom = gxy.wl(obs=True)
@@ -1314,13 +1448,21 @@ flux_mjy = gxy.get_SED()
 print(f"Computed GalaPy SED: {{len(wl_angstrom)}} wavelength points, peak flux = {{np.nanmax(flux_mjy):.4g}} mJy")
 "#,
         preset_id = req.preset_id,
+        sfh_kind = req.sfh_kind.as_str(),
+        age_gyr = req.age_gyr,
+        tau_star_gyr = req.tau_star_gyr,
         age_yr = req.age_gyr * 1.0e9,
         redshift = req.redshift,
         sfh_model = sfh_model,
+        t_esc_myr = req.t_esc_myr,
         t_esc_yr = req.t_esc_myr * 1.0e6,
         include_radio_py = if req.include_radio { "True" } else { "False" },
+        include_igm_py = if req.include_igm { "True" } else { "False" },
         psi_max = req.psi_max_msun_yr,
         tau_star_yr = req.tau_star_gyr * 1.0e9,
+        sfh_sigma_line = sfh_sigma_line,
+        sigma_lognormal = req.sigma_lognormal,
+        metallicity_z = req.metallicity_z,
         f_pah = req.f_pah,
         tau_v_bc = req.tau_v_bc,
         slope_bc = req.slope_bc,
@@ -1328,8 +1470,11 @@ print(f"Computed GalaPy SED: {{len(wl_angstrom)}} wavelength points, peak flux =
         beta_bc = req.beta_bc,
         tau_v_ism = req.tau_v_ism,
         slope_ism = req.slope_ism,
+        uv_bump_amp = req.uv_bump_amp,
         t_ism = req.t_dust_ism_k,
         beta_ism = req.beta_ism,
+        alpha_sync = req.alpha_sync,
+        q_ir_offset = req.q_ir_offset,
     )
 }
 
@@ -1547,5 +1692,48 @@ mod tests {
         assert!(!serialized.contains("/home/"));
         assert!(!serialized.contains("/Users/"));
         assert!(!serialized.contains("/usr/bin/"));
+    }
+
+    #[test]
+    fn old_spiral_resolves_birth_cloud_escape_timescale() {
+        let mw = galapy_presets()
+            .into_iter()
+            .find(|p| p.id == "mw_spiral")
+            .expect("mw_spiral preset must exist");
+        let res = run_galapy_toolkit(&mw.request).expect("mw_spiral run should succeed");
+        assert!(
+            res.summary.l_abs_bc_lsun > 0.0,
+            "mw_spiral (age=9 Gyr, t_esc=10 Myr) must resolve young birth-cloud absorption"
+        );
+        assert!(
+            res.summary.l_dust_bc_lsun > 0.0,
+            "mw_spiral must emit warm birth-cloud dust luminosity"
+        );
+        assert!(res.summary.energy_balance_rel_err < 1.0e-5);
+    }
+
+    #[test]
+    fn python_script_preserves_all_model_parameters() {
+        let mut req_a = GalapyToolkitRequest {
+            sfh_kind: GalapySfhKind::LogNormal,
+            sigma_lognormal: 0.35,
+            metallicity_z: 0.005,
+            uv_bump_amp: 0.2,
+            alpha_sync: 0.65,
+            q_ir_offset: -0.25,
+            include_igm: false,
+            ..Default::default()
+        };
+        let script_a = generate_galapy_python_script(&req_a);
+        assert!(script_a.contains("0.3500"));
+        assert!(script_a.contains("0.00500"));
+        assert!(script_a.contains("0.2000"));
+        assert!(script_a.contains("0.6500"));
+        assert!(script_a.contains("-0.2500"));
+        assert!(script_a.contains("igm=False"));
+
+        req_a.sigma_lognormal = 1.25;
+        let script_b = generate_galapy_python_script(&req_a);
+        assert_ne!(script_a, script_b);
     }
 }

@@ -173,6 +173,122 @@ export function defaultGalapyRequest(): GalapyToolkitRequest {
   };
 }
 
+const GALAPY_BUILTIN_PRESET_REQUESTS: Record<string, GalapyToolkitRequest> = {
+  highz_dsfg: defaultGalapyRequest(),
+  local_starburst: {
+    preset_id: 'local_starburst',
+    sfh_kind: 'in_situ',
+    age_gyr: 0.35,
+    tau_star_gyr: 0.25,
+    psi_max_msun_yr: 18.0,
+    sigma_lognormal: 0.5,
+    metallicity_z: 0.025,
+    redshift: 0.01,
+    t_esc_myr: 15.0,
+    tau_v_bc: 2.0,
+    tau_v_ism: 0.65,
+    slope_bc: 1.3,
+    slope_ism: 0.7,
+    uv_bump_amp: 0.6,
+    t_dust_bc_k: 52.0,
+    t_dust_ism_k: 26.0,
+    beta_bc: 1.6,
+    beta_ism: 1.8,
+    f_pah: 0.11,
+    include_radio: true,
+    alpha_sync: 0.72,
+    q_ir_offset: 0.0,
+    include_igm: true,
+  },
+  mw_spiral: {
+    preset_id: 'mw_spiral',
+    sfh_kind: 'delayed_exponential',
+    age_gyr: 9.0,
+    tau_star_gyr: 3.5,
+    psi_max_msun_yr: 6.5,
+    sigma_lognormal: 0.6,
+    metallicity_z: 0.02,
+    redshift: 0.05,
+    t_esc_myr: 10.0,
+    tau_v_bc: 0.9,
+    tau_v_ism: 0.35,
+    slope_bc: 1.3,
+    slope_ism: 0.7,
+    uv_bump_amp: 1.2,
+    t_dust_bc_k: 42.0,
+    t_dust_ism_k: 21.0,
+    beta_bc: 1.6,
+    beta_ism: 1.9,
+    f_pah: 0.14,
+    include_radio: true,
+    alpha_sync: 0.78,
+    q_ir_offset: 0.05,
+    include_igm: true,
+  },
+  quiescent_etg: {
+    preset_id: 'quiescent_etg',
+    sfh_kind: 'log_normal',
+    age_gyr: 6.5,
+    tau_star_gyr: 1.1,
+    psi_max_msun_yr: 95.0,
+    sigma_lognormal: 0.42,
+    metallicity_z: 0.03,
+    redshift: 0.4,
+    t_esc_myr: 6.0,
+    tau_v_bc: 0.25,
+    tau_v_ism: 0.08,
+    slope_bc: 1.3,
+    slope_ism: 0.7,
+    uv_bump_amp: 0.2,
+    t_dust_bc_k: 36.0,
+    t_dust_ism_k: 18.0,
+    beta_bc: 1.6,
+    beta_ism: 2.0,
+    f_pah: 0.05,
+    include_radio: true,
+    alpha_sync: 0.85,
+    q_ir_offset: 0.0,
+    include_igm: true,
+  },
+  ulirg_merger: {
+    preset_id: 'ulirg_merger',
+    sfh_kind: 'in_situ',
+    age_gyr: 0.25,
+    tau_star_gyr: 0.18,
+    psi_max_msun_yr: 320.0,
+    sigma_lognormal: 0.45,
+    metallicity_z: 0.025,
+    redshift: 0.15,
+    t_esc_myr: 22.0,
+    tau_v_bc: 4.2,
+    tau_v_ism: 1.4,
+    slope_bc: 1.3,
+    slope_ism: 0.75,
+    uv_bump_amp: 0.2,
+    t_dust_bc_k: 64.0,
+    t_dust_ism_k: 32.0,
+    beta_bc: 1.5,
+    beta_ism: 1.75,
+    f_pah: 0.04,
+    include_radio: true,
+    alpha_sync: 0.74,
+    q_ir_offset: -0.1,
+    include_igm: true,
+  },
+};
+
+export function resolveGalapyPresetRequest(
+  presetId: string,
+  serverPresets?: readonly GalapyPreset[],
+): GalapyToolkitRequest | null {
+  const fromServer = serverPresets?.find((p) => p.id === presetId);
+  if (fromServer) {
+    return { ...fromServer.request };
+  }
+  const builtin = GALAPY_BUILTIN_PRESET_REQUESTS[presetId];
+  return builtin ? { ...builtin } : null;
+}
+
 export function fmtGalapyFinite(val: number, digits = 2): string {
   if (!Number.isFinite(val)) return '--';
   const s = Math.abs(val).toFixed(digits);
@@ -499,7 +615,7 @@ function ensureStyles(): void {
       border: 1px solid rgba(148, 163, 184, 0.18);
       background: #070d18;
       color: #e2e8f0;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-family: var(--font-mono);
       font-size: 12px;
       line-height: 1.5;
       overflow: auto;
@@ -893,9 +1009,9 @@ export class GalapyToolkitModal {
 
     const presetSelect = this.backdrop.querySelector<HTMLSelectElement>('[data-input="preset_id"]');
     presetSelect?.addEventListener('change', () => {
-      const chosen = this.result?.presets.find((p) => p.id === presetSelect.value);
-      if (chosen) {
-        this.req = { ...chosen.request };
+      const resolved = resolveGalapyPresetRequest(presetSelect.value, this.result?.presets);
+      if (resolved) {
+        this.req = resolved;
         this.syncControlsFromRequest();
       } else {
         this.req.preset_id = presetSelect.value;
@@ -998,8 +1114,11 @@ export class GalapyToolkitModal {
   }
 
   public open(presetId?: string): void {
-    if (presetId && (GALAPY_PRESET_IDS as readonly string[]).includes(presetId)) {
-      this.req.preset_id = presetId;
+    if (presetId) {
+      const resolved = resolveGalapyPresetRequest(presetId, this.result?.presets);
+      if (resolved) {
+        this.req = resolved;
+      }
     }
     this.previouslyFocusedEl =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;

@@ -7,6 +7,7 @@ import {
   defaultGalapyRequest,
   fmtGalapyFinite,
   fmtGalapySci,
+  resolveGalapyPresetRequest,
 } from '../GalapyToolkitModal';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
 import {
@@ -35,6 +36,18 @@ describe('GalapyToolkitModal configuration, registration, and UI invariants', ()
     assert.ok(req.tau_v_bc >= 0 && req.tau_v_ism >= 0);
     assert.ok(req.t_dust_bc_k > req.t_dust_ism_k);
     assert.equal(req.include_radio, true);
+
+    const starburst = resolveGalapyPresetRequest('local_starburst');
+    assert.ok(starburst);
+    assert.equal(starburst.preset_id, 'local_starburst');
+    assert.equal(starburst.redshift, 0.01);
+    assert.equal(starburst.psi_max_msun_yr, 18.0);
+
+    const spiral = resolveGalapyPresetRequest('mw_spiral');
+    assert.ok(spiral);
+    assert.equal(spiral.sfh_kind, 'delayed_exponential');
+    assert.equal(spiral.age_gyr, 9.0);
+    assert.equal(resolveGalapyPresetRequest('unknown_preset'), null);
   });
 
   it('formats finite and non-finite KPI values safely', () => {
