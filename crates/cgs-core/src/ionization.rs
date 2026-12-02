@@ -942,6 +942,198 @@ pub fn log10_ion_fraction(
         .unwrap_or(f64::NEG_INFINITY)
 }
 
+/// Fixed-redshift 3D slice of the 4D CLOUDY ionization LUT for a subset of ions.
+///
+/// Pre-interpolates along the redshift axis once at construction so repeated MCMC / nested-sampling
+/// lookups at fixed absorber redshift perform 8-corner trilinear interpolation instead of
+/// 16-corner 4D quadrilinear interpolation and skip per-call redshift grid search.
+#[derive(Debug, Clone)]
+pub struct FixedRedshiftCloudyLut {
+    model: IonizationModel,
+    delta_log_u_base: f64,
+    heii_ramp: f64,
+    /// Offset into `data` for each `IonId::index()` (`usize::MAX` if not sliced).
+    ion_offsets: [usize; 16],
+    /// Contiguous 3D slices `[ion_slot][i_nh][i_z][i_t]` of pre-decoded, z-interpolated `log10(f_ion)`.
+    data: Vec<f32>,
+}
+
+impl FixedRedshiftCloudyLut {
+    const SLICE_LEN: usize = NH_LEN * Z_LEN * T_LEN;
+    const NH_STRIDE: usize = Z_LEN * T_LEN;
+    const Z_STRIDE: usize = T_LEN;
+
+    /// Build a fixed-redshift 3D LUT slice for the requested `ions` (plus `IonId::HI` automatically).
+    pub fn new(redshift: f64, model: IonizationModel, ions: &[IonId]) -> Self {
+        let z_safe = if redshift.is_finite() {
+            redshift
+        } else {
+            REDSHIFT_GRID[0]
+        };
+        let z_clamped = z_safe.clamp(REDSHIFT_GRID[0], REDSHIFT_GRID[Z_RED_LEN - 1]);
+        let mut iz_r0 = 0usize;
+        for (k, &zg) in REDSHIFT_GRID.iter().enumerate().take(Z_RED_LEN - 1) {
+            if z_clamped >= zg {
+                iz_r0 = k;
+            }
+        }
+        let z0 = REDSHIFT_GRID[iz_r0];
+        let z1 = REDSHIFT_GRID[iz_r0 + 1];
+        let fz_r = ((z_clamped - z0) / (z1 - z0)).clamp(0.0, 1.0);
+
+        // Precompute FG20 redshift-only offsets once
+        const Z_NODES: [f64; 5] = [0.0, 0.5, 1.0, 2.0, 3.0];
+        const DU_BASE: [f64; 5] = [-0.18, -0.14, -0.10, -0.05, -0.04];
+        let mut delta_log_u_base = DU_BASE[4];
+        for k in 0..4 {
+            if z_clamped <= Z_NODES[k + 1] {
+                let t = ((z_clamped - Z_NODES[k]) / (Z_NODES[k + 1] - Z_NODES[k])).clamp(0.0, 1.0);
+                delta_log_u_base = DU_BASE[k] + (DU_BASE[k + 1] - DU_BASE[k]) * t;
+                break;
+            }
+        }
+        let heii_t = ((z_clamped - 1.2) / 1.3).clamp(0.0, 1.0);
+        let heii_ramp = heii_t * heii_t * (3.0 - 2.0 * heii_t);
+
+        let mut needed = [false; 16];
+        needed[IonId::HI.index()] = true;
+        for &ion in ions {
+            needed[ion.index()] = true;
+        }
+        let n_slices = needed.iter().filter(|&&b| b).count();
+        let mut ion_offsets = [usize::MAX; 16];
+        let mut data = Vec::with_capacity(n_slices * Self::SLICE_LEN);
+
+        for (ion_idx, &need) in needed.iter().enumerate() {
+            if !need {
+                continue;
+            }
+            ion_offsets[ion_idx] = data.len();
+            for i_nh in 0..NH_LEN {
+                for i_z in 0..Z_LEN {
+                    for i_t in 0..T_LEN {
+                        let q0 = lut_raw(ion_idx, iz_r0, i_nh, i_z, i_t);
+                        let q1 = lut_raw(ion_idx, iz_r0 + 1, i_nh, i_z, i_t);
+                        let v0 = decode_u8_logf(q0);
+                        let v1 = decode_u8_logf(q1);
+                        data.push((v0 + (v1 - v0) * fz_r) as f32);
+                    }
+                }
+            }
+        }
+
+        Self {
+            model,
+            delta_log_u_base,
+            heii_ramp,
+            ion_offsets,
+            data,
+        }
+    }
+
+    /// Evaluate `log10(f_ion)` clamped to `[LOGF_MIN, LOGF_MAX]` using 8-corner trilinear interpolation.
+    #[inline]
+    pub fn log10_ion_fraction_clamped(
+        &self,
+        ion: IonId,
+        log_nh: f64,
+        log_z_sun: f64,
+        log_t: f64,
+    ) -> f64 {
+        let offset = self.ion_offsets[ion.index()];
+        debug_assert!(offset != usize::MAX, "ion {:?} was not included in FixedRedshiftCloudyLut", ion);
+
+        let (log_nh_eff, delta_log_f_dr) = match self.model {
+            IonizationModel::Cloudy17Fg11 => (log_nh, 0.0),
+            IonizationModel::Cloudy23Fg20 => {
+                let s_nh = 1.0 / (1.0 + ((log_nh - (-1.75)) / 0.45).exp());
+                let s_t = 1.0 / (1.0 + ((log_t - 5.65) / 0.25).exp());
+                let w_pie = s_nh * s_t;
+                if w_pie < 1e-6 {
+                    (log_nh, 0.0)
+                } else {
+                    let heii_ion_boost = match ion {
+                        IonId::CIII => 0.03,
+                        IonId::SiIV => 0.04,
+                        IonId::CIV => 0.10,
+                        IonId::NV => 0.15,
+                        IonId::OVI => 0.22,
+                        IonId::NeVIII => 0.24,
+                        IonId::OVII => 0.18,
+                        IonId::OVIII => 0.16,
+                        IonId::FeXVII => 0.12,
+                        _ => 0.0,
+                    };
+                    let delta_log_u = (self.delta_log_u_base + self.heii_ramp * heii_ion_boost) * w_pie;
+                    let nh_eff = (log_nh - delta_log_u).clamp(NH_MIN, NH_MAX);
+                    let warm_dr_scale = 0.25 + 0.75 / (1.0 + (-(log_t - 4.45) / 0.25).exp());
+                    let dr_dex = match ion {
+                        IonId::CII => -0.0008,
+                        IonId::CIII => -0.0120 * warm_dr_scale,
+                        IonId::CIV => -0.0010 - 0.0150 * warm_dr_scale,
+                        IonId::SiII => -0.0040 * warm_dr_scale,
+                        IonId::SiIII => -0.0015 - 0.0120 * warm_dr_scale,
+                        IonId::SiIV => -0.0180 * warm_dr_scale,
+                        IonId::OVI => -0.0017 - 0.0140 * warm_dr_scale,
+                        IonId::OVII => 0.0060 * warm_dr_scale,
+                        IonId::OVIII => -0.0050 * warm_dr_scale,
+                        IonId::MgII => 0.0003,
+                        _ => 0.0,
+                    };
+                    (nh_eff, dr_dex * w_pie)
+                }
+            }
+        };
+
+        let log_nh_safe = if log_nh_eff.is_finite() { log_nh_eff } else { NH_MIN };
+        let log_z_safe = if log_z_sun.is_finite() { log_z_sun } else { Z_MIN };
+        let log_t_safe = if log_t.is_finite() { log_t } else { T_MIN };
+
+        let x_nh =
+            ((log_nh_safe.clamp(NH_MIN, NH_MAX) - NH_MIN) / (NH_MAX - NH_MIN)) * (NH_LEN - 1) as f64;
+        let x_z =
+            ((log_z_safe.clamp(Z_MIN, Z_MAX) - Z_MIN) / (Z_MAX - Z_MIN)) * (Z_LEN - 1) as f64;
+        let x_t =
+            ((log_t_safe.clamp(T_MIN, T_MAX) - T_MIN) / (T_MAX - T_MIN)) * (T_LEN - 1) as f64;
+
+        let i_nh0 = (x_nh.floor() as usize).min(NH_LEN - 2);
+        let i_z0 = (x_z.floor() as usize).min(Z_LEN - 2);
+        let i_t0 = (x_t.floor() as usize).min(T_LEN - 2);
+        let f_nh = (x_nh - i_nh0 as f64).clamp(0.0, 1.0);
+        let f_z = (x_z - i_z0 as f64).clamp(0.0, 1.0);
+        let f_t = (x_t - i_t0 as f64).clamp(0.0, 1.0);
+
+        let base = offset + i_nh0 * Self::NH_STRIDE + i_z0 * Self::Z_STRIDE + i_t0;
+        let s = &self.data;
+
+        let c000 = s[base] as f64;
+        let c001 = s[base + 1] as f64;
+        let c010 = s[base + Self::Z_STRIDE] as f64;
+        let c011 = s[base + Self::Z_STRIDE + 1] as f64;
+
+        let base1 = base + Self::NH_STRIDE;
+        let c100 = s[base1] as f64;
+        let c101 = s[base1 + 1] as f64;
+        let c110 = s[base1 + Self::Z_STRIDE] as f64;
+        let c111 = s[base1 + Self::Z_STRIDE + 1] as f64;
+
+        let c00 = c000 + (c001 - c000) * f_t;
+        let c01 = c010 + (c011 - c010) * f_t;
+        let c10 = c100 + (c101 - c100) * f_t;
+        let c11 = c110 + (c111 - c110) * f_t;
+
+        let c0 = c00 + (c01 - c00) * f_z;
+        let c1 = c10 + (c11 - c10) * f_z;
+
+        let val = (c0 + (c1 - c0) * f_nh).clamp(LOGF_MIN, LOGF_MAX);
+        if val <= LOGF_MIN + 1e-6 {
+            LOGF_MIN
+        } else {
+            (val + delta_log_f_dr).clamp(LOGF_MIN, LOGF_MAX)
+        }
+    }
+}
+
 /// `log10(f_ion)` given `(log10 nH, log10 Z/Zsun, log10 T, z)` under the specified [`IonizationModel`].
 #[inline]
 pub fn log10_ion_fraction_with_model(

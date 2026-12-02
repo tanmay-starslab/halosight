@@ -19,6 +19,7 @@
 //!   with the exact GUI parameters) and BibTeX citation exporter.
 //! - Safe, cached, bounded-timeout (`<= 3s`) read-only local `colossus` Python bridge detector.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::io::Read;
@@ -36,6 +37,11 @@ const T_CMB_K: f64 = 2.7255;
 const K_INT_MIN: f64 = 1.0e-5;
 const K_INT_MAX: f64 = 1.0e3;
 const K_INT_STEPS: usize = 320;
+
+/// Precomputed log-R lookup table for ln(sigma(R, z=0)) and d ln sigma / d ln R.
+const SIGMA_LUT_STEPS: usize = 128;
+const SIGMA_LUT_R_MIN: f64 = 0.01;
+const SIGMA_LUT_R_MAX: f64 = 200.0;
 
 /// Probe cache TTL and timeout.
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -398,6 +404,12 @@ struct Cosmo {
     k_grid: [f64; K_INT_STEPS + 1],
     /// Precomputed normalized quadrature weights `weight * k^3 * P(k, z=0) * dlnk`.
     k3_pk_w: [f64; K_INT_STEPS + 1],
+    /// Precomputed ln(sigma(R, z=0)) on a uniform ln(R) grid in [SIGMA_LUT_R_MIN, SIGMA_LUT_R_MAX].
+    ln_sigma_lut: [f64; SIGMA_LUT_STEPS + 1],
+    /// Precomputed d ln(sigma) / d(grid index) slopes for C1 cubic Hermite interpolation.
+    dln_sigma_lut: [f64; SIGMA_LUT_STEPS + 1],
+    ln_r_min: f64,
+    inv_dlnr_lut: f64,
 }
 
 fn finite_clamp(val: f64, min: f64, max: f64, fallback: f64) -> f64 {
@@ -468,6 +480,9 @@ fn validate_and_sanitize(req: &ColossusToolkitRequest) -> Result<ColossusToolkit
 impl Cosmo {
     fn new(req: &ColossusToolkitRequest) -> Self {
         let eh98 = Eh98Params::new(req.omega_m, req.omega_b, req.h);
+        let ln_r_min = SIGMA_LUT_R_MIN.ln();
+        let ln_r_max = SIGMA_LUT_R_MAX.ln();
+        let dlnr_lut = (ln_r_max - ln_r_min) / (SIGMA_LUT_STEPS as f64);
         let mut c = Self {
             omega_m: req.omega_m,
             omega_lambda: (1.0 - req.omega_m).max(0.0),
@@ -479,6 +494,10 @@ impl Cosmo {
             eh98,
             k_grid: [0.0; K_INT_STEPS + 1],
             k3_pk_w: [0.0; K_INT_STEPS + 1],
+            ln_sigma_lut: [0.0; SIGMA_LUT_STEPS + 1],
+            dln_sigma_lut: [0.0; SIGMA_LUT_STEPS + 1],
+            ln_r_min,
+            inv_dlnr_lut: 1.0 / dlnr_lut,
         };
 
         let ln_k_min = K_INT_MIN.ln();
@@ -494,13 +513,34 @@ impl Cosmo {
             c.k3_pk_w[i] = weight * (k * k * k * pk_raw) * dlnk;
         }
 
-        let raw_s8 = c.sigma_r_z0(8.0);
+        let raw_s8 = c.sigma_r_z0_exact(8.0);
         if raw_s8 > 0.0 && raw_s8.is_finite() {
             c.pk_norm = (c.sigma8 / raw_s8).powi(2);
             for slot in &mut c.k3_pk_w {
                 *slot *= c.pk_norm;
             }
         }
+
+        // Precompute 129-point ln(sigma(R, z=0)) LUT in parallel
+        let lut_vals: Vec<f64> = (0..=SIGMA_LUT_STEPS)
+            .into_par_iter()
+            .map(|i| {
+                let r = (ln_r_min + (i as f64) * dlnr_lut).exp();
+                c.sigma_r_z0_exact(r).ln()
+            })
+            .collect();
+        c.ln_sigma_lut.copy_from_slice(&lut_vals);
+
+        // Compute Hermite slopes (derivatives w.r.t. grid index u = (ln R - ln_r_min) / dlnr_lut)
+        c.dln_sigma_lut[0] =
+            -1.5 * c.ln_sigma_lut[0] + 2.0 * c.ln_sigma_lut[1] - 0.5 * c.ln_sigma_lut[2];
+        for i in 1..SIGMA_LUT_STEPS {
+            c.dln_sigma_lut[i] = 0.5 * (c.ln_sigma_lut[i + 1] - c.ln_sigma_lut[i - 1]);
+        }
+        c.dln_sigma_lut[SIGMA_LUT_STEPS] = 1.5 * c.ln_sigma_lut[SIGMA_LUT_STEPS]
+            - 2.0 * c.ln_sigma_lut[SIGMA_LUT_STEPS - 1]
+            + 0.5 * c.ln_sigma_lut[SIGMA_LUT_STEPS - 2];
+
         c
     }
 
@@ -627,23 +667,75 @@ impl Cosmo {
     }
 
     /// Spherical top-hat Fourier window W(x) = 3(sin x - x cos x) / x^3.
+    #[inline]
     fn tophat_window(x: f64) -> f64 {
         if x < 1.0e-3 {
             let x2 = x * x;
             1.0 - x2 / 10.0 + x2 * x2 / 280.0
         } else {
-            3.0 * (x.sin() - x * x.cos()) / (x * x * x)
+            let (s, c) = x.sin_cos();
+            3.0 * (s - x * c) / (x * x * x)
         }
     }
 
-    /// RMS matter variance sigma(R, z=0) for Lagrangian radius R in h^-1 Mpc.
-    fn sigma_r_z0(&self, r_mpc_h: f64) -> f64 {
+    /// Direct 321-point quadrature for sigma(R, z=0) used to populate the log-R LUT
+    /// and for out-of-range fallback queries.
+    fn sigma_r_z0_exact(&self, r_mpc_h: f64) -> f64 {
         let mut integral = 0.0;
         for i in 0..=K_INT_STEPS {
             let w = Self::tophat_window(self.k_grid[i] * r_mpc_h);
             integral += self.k3_pk_w[i] * w * w;
         }
         (integral / (2.0 * PI * PI)).max(1e-30).sqrt()
+    }
+
+    /// Evaluate `(ln sigma(R, 0), d ln sigma / d ln R)` via O(1) cubic Hermite interpolation
+    /// on the precomputed 128-interval log-R LUT, falling back to exact quadrature outside bounds.
+    #[inline]
+    fn ln_sigma_and_slope(&self, r_mpc_h: f64) -> Option<(f64, f64)> {
+        if !(SIGMA_LUT_R_MIN..=SIGMA_LUT_R_MAX).contains(&r_mpc_h) {
+            return None;
+        }
+        let u = (r_mpc_h.ln() - self.ln_r_min) * self.inv_dlnr_lut;
+        let idx = (u.floor() as usize).min(SIGMA_LUT_STEPS - 1);
+        let t = (u - idx as f64).clamp(0.0, 1.0);
+        let t2 = t * t;
+        let t3 = t2 * t;
+
+        let y0 = self.ln_sigma_lut[idx];
+        let y1 = self.ln_sigma_lut[idx + 1];
+        let m0 = self.dln_sigma_lut[idx];
+        let m1 = self.dln_sigma_lut[idx + 1];
+
+        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+        let h10 = t3 - 2.0 * t2 + t;
+        let h01 = -2.0 * t3 + 3.0 * t2;
+        let h11 = t3 - t2;
+        let val = h00 * y0 + h10 * m0 + h01 * y1 + h11 * m1;
+
+        let dh00 = 6.0 * t2 - 6.0 * t;
+        let dh10 = 3.0 * t2 - 4.0 * t + 1.0;
+        let dh01 = -6.0 * t2 + 6.0 * t;
+        let dh11 = 3.0 * t2 - 2.0 * t;
+        let dval_du = dh00 * y0 + dh10 * m0 + dh01 * y1 + dh11 * m1;
+
+        Some((val, dval_du * self.inv_dlnr_lut))
+    }
+
+    /// RMS matter variance sigma(R, z=0) via exact 321-point quadrature.
+    #[cfg(test)]
+    fn sigma_r_z0(&self, r_mpc_h: f64) -> f64 {
+        self.sigma_r_z0_exact(r_mpc_h)
+    }
+
+    /// Fast O(1) RMS matter variance sigma(R, z=0) via cubic Hermite interpolation on the log-R LUT.
+    #[inline]
+    fn sigma_r_z0_lut(&self, r_mpc_h: f64) -> f64 {
+        if let Some((ln_s, _)) = self.ln_sigma_and_slope(r_mpc_h) {
+            ln_s.exp()
+        } else {
+            self.sigma_r_z0_exact(r_mpc_h)
+        }
     }
 
     /// Lagrangian radius R_L(M) in h^-1 Mpc for M in h^-1 Msun.
@@ -654,10 +746,14 @@ impl Cosmo {
 
     /// Log derivative d ln sigma / d ln R at z = 0 (negative quantity).
     fn dlnsigma_dlnr(&self, r_mpc_h: f64) -> f64 {
-        let eps = 0.02;
-        let s_hi = self.sigma_r_z0(r_mpc_h * (1.0 + eps));
-        let s_lo = self.sigma_r_z0(r_mpc_h * (1.0 - eps));
-        (s_hi / s_lo).ln() / ((1.0 + eps) / (1.0 - eps)).ln()
+        if let Some((_, slope)) = self.ln_sigma_and_slope(r_mpc_h) {
+            slope
+        } else {
+            let eps = 0.02;
+            let s_hi = self.sigma_r_z0_exact(r_mpc_h * (1.0 + eps));
+            let s_lo = self.sigma_r_z0_exact(r_mpc_h * (1.0 - eps));
+            (s_hi / s_lo).ln() / ((1.0 + eps) / (1.0 - eps)).ln()
+        }
     }
 
     /// Effective spectral slope n_eff(R) = -2 d ln sigma / d ln R - 3 (Diemer & Joyce 2019).
@@ -710,70 +806,185 @@ fn tinker08_params(delta_m: f64) -> (f64, f64, f64, f64) {
     (a, al, b, c)
 }
 
+/// Precomputed redshift- and overdensity-dependent Tinker (2008) constants.
+struct Tinker08Precomp {
+    a_z: f64,
+    al_z: f64,
+    inv_b_z: f64,
+    neg_c: f64,
+}
+
+impl Tinker08Precomp {
+    fn new(z: f64, delta_m: f64) -> Self {
+        let (a0, al0, b0, c) = tinker08_params(delta_m);
+        let zp1 = 1.0 + z;
+        let dm_clamped = delta_m.max(200.0);
+        let log_alpha = -(0.75 / (dm_clamped / 75.0).log10()).powf(1.2);
+        let alpha_z = 10.0_f64.powf(log_alpha);
+        let a_z = a0 * zp1.powf(-0.14);
+        let al_z = al0 * zp1.powf(-0.06);
+        let b_z = b0 * zp1.powf(-alpha_z);
+        Self {
+            a_z,
+            al_z,
+            inv_b_z: 1.0 / b_z,
+            neg_c: -c,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, sigma: f64) -> f64 {
+        let s = sigma.max(1e-6);
+        self.a_z * ((s * self.inv_b_z).powf(-self.al_z) + 1.0) * (self.neg_c / (s * s)).exp()
+    }
+}
+
 /// Tinker et al. (2008) multiplicity function f(sigma, z).
+#[cfg(test)]
 fn f_sigma_tinker08(sigma: f64, z: f64, delta_m: f64) -> f64 {
-    let (a0, al0, b0, c) = tinker08_params(delta_m);
-    let zp1 = 1.0 + z;
-    let dm_clamped = delta_m.max(200.0);
-    let log_alpha = -(0.75 / (dm_clamped / 75.0).log10()).powf(1.2);
-    let alpha_z = 10.0_f64.powf(log_alpha);
+    Tinker08Precomp::new(z, delta_m).eval(sigma)
+}
 
-    let a_z = a0 * zp1.powf(-0.14);
-    let al_z = al0 * zp1.powf(-0.06);
-    let b_z = b0 * zp1.powf(-alpha_z);
+/// Precomputed overdensity-dependent Despali (2016) constants.
+struct Despali16Precomp {
+    two_big_a_inv_sqrt_2pi: f64,
+    a: f64,
+    neg_p: f64,
+}
 
-    let s = sigma.max(1e-6);
-    a_z * ((s / b_z).powf(-al_z) + 1.0) * (-c / (s * s)).exp()
+impl Despali16Precomp {
+    fn new(delta_m: f64, delta_vir_m: f64) -> Self {
+        let x = (delta_m / delta_vir_m.max(1.0)).log10();
+        let big_a = (-0.1362 * x + 0.3292).clamp(0.10, 0.55);
+        let a = (0.4332 * x * x + 0.2263 * x + 0.7665).clamp(0.40, 1.40);
+        let p = (-0.1151 * x * x + 0.2554 * x + 0.2488).clamp(0.05, 0.45);
+        Self {
+            two_big_a_inv_sqrt_2pi: 2.0 * big_a / (2.0 * PI).sqrt(),
+            a,
+            neg_p: -p,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, sigma: f64, delta_c: f64) -> f64 {
+        let nu_p = (delta_c / sigma.max(1e-6)).max(1e-4);
+        let a_nu2 = self.a * nu_p * nu_p;
+        self.two_big_a_inv_sqrt_2pi
+            * a_nu2.sqrt()
+            * (1.0 + a_nu2.powf(self.neg_p))
+            * (-0.5 * a_nu2).exp()
+    }
 }
 
 /// Despali et al. (2016) universal ellipsoidal-collapse multiplicity function f(sigma, z).
+#[cfg(test)]
 fn f_sigma_despali16(sigma: f64, delta_c: f64, delta_m: f64, delta_vir_m: f64) -> f64 {
-    let x = (delta_m / delta_vir_m.max(1.0)).log10();
-    let big_a = (-0.1362 * x + 0.3292).clamp(0.10, 0.55);
-    let a = (0.4332 * x * x + 0.2263 * x + 0.7665).clamp(0.40, 1.40);
-    let p = (-0.1151 * x * x + 0.2554 * x + 0.2488).clamp(0.05, 0.45);
-
-    let nu_p = (delta_c / sigma.max(1e-6)).max(1e-4);
-    let a_nu2 = a * nu_p * nu_p;
-    2.0 * big_a * (a_nu2 / (2.0 * PI)).sqrt() * (1.0 + a_nu2.powf(-p)) * (-0.5 * a_nu2).exp()
+    Despali16Precomp::new(delta_m, delta_vir_m).eval(sigma, delta_c)
 }
 
-/// Diemer & Joyce (2019) G(x) function for concentration-mass inversion.
-fn dj19_g_func(x: f64, n_eff: f64) -> f64 {
-    let gx = (1.0 + x).ln() - x / (1.0 + x);
-    let exp_p = (5.0 + n_eff) / 6.0;
-    x / gx.max(1e-12).powf(exp_p)
+/// Evaluate `F(x) = ln G(x) = ln(x) - p * ln(ln(1+x) - x/(1+x))` and its derivative `F'(x)`
+/// without any `powf` calls.
+#[inline]
+fn dj19_ln_g_and_deriv(x: f64, exp_p: f64) -> (f64, f64) {
+    let xp1 = 1.0 + x;
+    let gx = (xp1.ln() - x / xp1).max(1e-12);
+    let ln_g = x.ln() - exp_p * gx.ln();
+    let dln_g = 1.0 / x - exp_p * x / (xp1 * xp1 * gx);
+    (ln_g, dln_g)
 }
 
-/// Invert G(x) = target on the increasing branch x > x_min using bisection.
+/// Invert G(x) = target on the increasing branch x > x_min using safeguarded Newton-Raphson
+/// on `ln G(x)` (zero `powf` calls).
 fn invert_dj19_g(target: f64, n_eff: f64) -> f64 {
-    // Find approximate minimum x_min of G(x) on [0.2, 8.0]
-    let mut best_x = 1.5;
-    let mut best_g = f64::INFINITY;
-    for i in 0..80 {
-        let x = 0.2 * (40.0_f64).powf(i as f64 / 79.0);
-        let g = dj19_g_func(x, n_eff);
-        if g < best_g {
-            best_g = g;
-            best_x = x;
+    let exp_p = (5.0 + n_eff) / 6.0;
+
+    // 1. Find minimum x_min of G(x) on [0.2, 8.0] where F'(x) = 0,
+    //    equivalently h(x) = (1 + x)^2 * g(x) - exp_p * x^2 = 0.
+    //    For exp_p <= 0.5 (n_eff <= -2.0), F'(x) > 0 everywhere so x_min = 0.2.
+    let x_min = if exp_p <= 0.5 {
+        0.2
+    } else {
+        let mut lo_m = 0.2_f64;
+        let mut hi_m = 8.0_f64;
+        let h_eval = |x: f64| -> (f64, f64) {
+            let xp1 = 1.0 + x;
+            let gx = (xp1.ln() - x / xp1).max(1e-12);
+            let h = xp1 * xp1 * gx - exp_p * x * x;
+            let hp = 2.0 * xp1 * gx + (1.0 - 2.0 * exp_p) * x;
+            (h, hp)
+        };
+        let (h_lo, _) = h_eval(lo_m);
+        let (h_hi, _) = h_eval(hi_m);
+        if h_lo >= 0.0 {
+            lo_m
+        } else if h_hi <= 0.0 {
+            hi_m
+        } else {
+            let mut xm = 1.5_f64;
+            for _ in 0..10 {
+                let (hv, hp) = h_eval(xm);
+                if hv < 0.0 {
+                    lo_m = xm;
+                } else {
+                    hi_m = xm;
+                }
+                if hv.abs() < 1e-12 || (hi_m - lo_m) < 1e-10 {
+                    break;
+                }
+                let cand = if hp.abs() > 1e-14 {
+                    xm - hv / hp
+                } else {
+                    0.5 * (lo_m + hi_m)
+                };
+                xm = if cand > lo_m && cand < hi_m && cand.is_finite() {
+                    cand
+                } else {
+                    0.5 * (lo_m + hi_m)
+                };
+            }
+            xm
         }
+    };
+
+    let (ln_g_min, _) = dj19_ln_g_and_deriv(x_min, exp_p);
+    if target <= 0.0 || !target.is_finite() {
+        return x_min;
     }
-    if target <= best_g {
-        return best_x;
+    let ln_target = target.ln();
+    if ln_target <= ln_g_min {
+        return x_min;
     }
 
-    let mut lo = best_x;
-    let mut hi = 250.0;
-    while dj19_g_func(hi, n_eff) < target && hi < 5000.0 {
+    // 2. Bracket root on the strictly increasing branch [x_min, hi]
+    let mut lo = x_min;
+    let mut hi = 250.0_f64;
+    while dj19_ln_g_and_deriv(hi, exp_p).0 < ln_target && hi < 5000.0 {
         hi *= 2.0;
     }
-    for _ in 0..48 {
-        let mid = 0.5 * (lo + hi);
-        if dj19_g_func(mid, n_eff) < target {
-            lo = mid;
+
+    // 3. Safeguarded Newton-Raphson on F(x) - ln_target = 0 (converges in ~6-8 steps)
+    let mut x = (lo + 1.0).max(target * 0.5).clamp(lo + 1e-6, hi - 1e-6);
+    for _ in 0..20 {
+        let (ln_g, dln_g) = dj19_ln_g_and_deriv(x, exp_p);
+        let f = ln_g - ln_target;
+        if f < 0.0 {
+            lo = x;
         } else {
-            hi = mid;
+            hi = x;
         }
+        if f.abs() < 1e-12 || (hi - lo) <= 1e-11 * (1.0 + x) {
+            return x;
+        }
+        let cand = if dln_g > 1e-14 {
+            x - f / dln_g
+        } else {
+            0.5 * (lo + hi)
+        };
+        x = if cand > lo && cand < hi && cand.is_finite() {
+            cand
+        } else {
+            0.5 * (lo + hi)
+        };
     }
     0.5 * (lo + hi)
 }
@@ -1154,61 +1365,76 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
     }
 
     // 2. Halo Mass Function dn/dlnM & Concentration-Mass c(M, z) over log10(M) in [10.0, 15.5]
-    let mut hmf_curve = Vec::with_capacity(n_pts);
-    let mut concentration_curve = Vec::with_capacity(n_pts);
     let logm_min = 10.0;
     let logm_max = 15.5;
-    let dlnm = ((logm_max - logm_min) / (n_pts.saturating_sub(1).max(1) as f64)) * 10.0_f64.ln();
+    let inv_n_minus_1 = 1.0 / (n_pts.saturating_sub(1).max(1) as f64);
+    let dlnm = ((logm_max - logm_min) * inv_n_minus_1) * 10.0_f64.ln();
 
-    for i in 0..n_pts {
-        let frac = i as f64 / (n_pts.saturating_sub(1).max(1) as f64);
-        let log10_m = logm_min + (logm_max - logm_min) * frac;
-        let mass = 10.0_f64.powf(log10_m);
-        let r_l = cosmo.lagrangian_radius(mass);
-        let sigma_0 = cosmo.sigma_r_z0(r_l);
-        let sigma_m = (sigma_0 * d_z).max(1e-6);
-        let nu = (delta_c / sigma_m).clamp(0.1, 20.0);
+    // Hoist redshift- and overdensity-only HMF/concentration constants outside the mass-bin loop
+    let tinker_precomp = Tinker08Precomp::new(z, delta_m);
+    let despali_precomp = Despali16Precomp::new(delta_m, delta_vir_m);
+    let z_dut = if z.is_finite() { z.clamp(0.0, 5.0) } else { 0.0 };
+    let dut_a_z = 0.520 + (0.905 - 0.520) * (-0.617 * z_dut.powf(1.21)).exp();
+    let dut_b_z = (-0.101 + 0.026 * z_dut).min(0.0);
+    let hmf_model = cfg.hmf_model;
 
-        // |d ln sigma^-1 / d ln M| = (1/3) * |d ln sigma / d ln R|
-        let dlns_dlnr = cosmo.dlnsigma_dlnr(r_l);
-        let abs_dlnsinv_dlnm = (dlns_dlnr.abs() / 3.0).max(1e-6);
+    let (mut hmf_curve, concentration_curve): (Vec<HmfPoint>, Vec<ConcentrationPoint>) = (0..n_pts)
+        .into_par_iter()
+        .map(|i| {
+            let frac = i as f64 * inv_n_minus_1;
+            let log10_m = logm_min + (logm_max - logm_min) * frac;
+            let mass = 10.0_f64.powf(log10_m);
+            let r_l = cosmo.lagrangian_radius(mass);
+            let (sigma_0, dlns_dlnr) = if let Some((ln_s, slope)) = cosmo.ln_sigma_and_slope(r_l) {
+                (ln_s.exp(), slope)
+            } else {
+                (cosmo.sigma_r_z0_exact(r_l), cosmo.dlnsigma_dlnr(r_l))
+            };
+            let sigma_m = (sigma_0 * d_z).max(1e-6);
+            let nu = (delta_c / sigma_m).clamp(0.1, 20.0);
 
-        let f_tinker = f_sigma_tinker08(sigma_m, z, delta_m);
-        let f_despali = f_sigma_despali16(sigma_m, delta_c, delta_m, delta_vir_m);
-        let prefactor = (rho_m0 / mass) * abs_dlnsinv_dlnm;
-        let dn_tinker = (f_tinker * prefactor).max(1e-30);
-        let dn_despali = (f_despali * prefactor).max(1e-30);
-        let primary = match cfg.hmf_model {
-            HmfModel::Tinker08 => dn_tinker,
-            HmfModel::Despali16 => dn_despali,
-        };
+            // |d ln sigma^-1 / d ln M| = (1/3) * |d ln sigma / d ln R|
+            let abs_dlnsinv_dlnm = (dlns_dlnr.abs() / 3.0).max(1e-6);
 
-        hmf_curve.push(HmfPoint {
-            log10_mass: log10_m,
-            r_lagrangian_mpc_h: r_l,
-            sigma_m,
-            nu,
-            dn_dlnm_tinker08: dn_tinker,
-            dn_dlnm_despali16: dn_despali,
-            log10_dn_dlnm_primary: primary.log10(),
-            n_gt_m_primary: 0.0,
-        });
+            let f_tinker = tinker_precomp.eval(sigma_m);
+            let f_despali = despali_precomp.eval(sigma_m, delta_c);
+            let prefactor = (rho_m0 / mass) * abs_dlnsinv_dlnm;
+            let dn_tinker = (f_tinker * prefactor).max(1e-30);
+            let dn_despali = (f_despali * prefactor).max(1e-30);
+            let primary = match hmf_model {
+                HmfModel::Tinker08 => dn_tinker,
+                HmfModel::Despali16 => dn_despali,
+            };
 
-        // DJ19 evaluates n_eff at R_kappa = kappa * R_L (kappa = 0.41)
-        let n_eff = cosmo.n_eff_at_r(0.41 * r_l);
-        let c_dj19 = c200c_diemer19(nu, n_eff, f_z);
-        let c_dut14 = c200c_dutton14(mass, z);
-        let c_ish21 = c200c_ishiyama21(nu, cosmo.n_eff_at_r(1.10 * r_l), f_z);
+            let hmf_pt = HmfPoint {
+                log10_mass: log10_m,
+                r_lagrangian_mpc_h: r_l,
+                sigma_m,
+                nu,
+                dn_dlnm_tinker08: dn_tinker,
+                dn_dlnm_despali16: dn_despali,
+                log10_dn_dlnm_primary: primary.log10(),
+                n_gt_m_primary: 0.0,
+            };
 
-        concentration_curve.push(ConcentrationPoint {
-            log10_mass: log10_m,
-            nu,
-            n_eff,
-            c_diemer19: c_dj19,
-            c_dutton14: c_dut14,
-            c_ishiyama21: c_ish21,
-        });
-    }
+            // DJ19 evaluates n_eff at R_kappa = kappa * R_L (kappa = 0.41)
+            let n_eff = cosmo.n_eff_at_r(0.41 * r_l);
+            let c_dj19 = c200c_diemer19(nu, n_eff, f_z);
+            let c_dut14 = 10.0_f64.powf(dut_a_z + dut_b_z * (log10_m - 12.0)).clamp(1.2, 60.0);
+            let c_ish21 = c200c_ishiyama21(nu, cosmo.n_eff_at_r(1.10 * r_l), f_z);
+
+            let conc_pt = ConcentrationPoint {
+                log10_mass: log10_m,
+                nu,
+                n_eff,
+                c_diemer19: c_dj19,
+                c_dutton14: c_dut14,
+                c_ishiyama21: c_ish21,
+            };
+
+            (hmf_pt, conc_pt)
+        })
+        .unzip();
 
     // Cumulative halo abundance n(>M) integrated downward via trapezoidal rule
     let mut cum = 0.0;
@@ -1232,14 +1458,14 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
     // and convert consistently to (M200c, c200c, R200c, R200m) via Hu & Kravtsov (2003).
     let target_mass = 10.0_f64.powf(cfg.log10_halo_mass);
     let target_rl = cosmo.lagrangian_radius(target_mass);
-    let target_sigma = (cosmo.sigma_r_z0(target_rl) * d_z).max(1e-6);
+    let target_sigma = (cosmo.sigma_r_z0_lut(target_rl) * d_z).max(1e-6);
     let target_nu = (delta_c / target_sigma).clamp(0.1, 20.0);
 
     let eval_c200c = |m200c: f64| -> f64 {
         match cfg.conc_model {
             ConcentrationModel::Diemer19 => {
                 let rl = cosmo.lagrangian_radius(m200c);
-                let sig = (cosmo.sigma_r_z0(rl) * d_z).max(1e-6);
+                let sig = (cosmo.sigma_r_z0_lut(rl) * d_z).max(1e-6);
                 let nu_m = (delta_c / sig).clamp(0.1, 20.0);
                 let neff = cosmo.n_eff_at_r(0.41 * rl);
                 c200c_diemer19(nu_m, neff, f_z)
@@ -1247,7 +1473,7 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
             ConcentrationModel::Dutton14 => c200c_dutton14(m200c, z),
             ConcentrationModel::Ishiyama21 => {
                 let rl = cosmo.lagrangian_radius(m200c);
-                let sig = (cosmo.sigma_r_z0(rl) * d_z).max(1e-6);
+                let sig = (cosmo.sigma_r_z0_lut(rl) * d_z).max(1e-6);
                 let nu_m = (delta_c / sig).clamp(0.1, 20.0);
                 c200c_ishiyama21(nu_m, cosmo.n_eff_at_r(1.10 * rl), f_z)
             }
@@ -1850,6 +2076,60 @@ mod tests {
                     "sigma_r_z0 parity mismatch (bao={include_bao}, r={r}): fast={fast}, direct={direct}, rel_err={rel_err}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_sigma_lut_newton_dj19_and_hoisted_hmf_parity() {
+        let req = ColossusToolkitRequest::default();
+        let cosmo = Cosmo::new(&req);
+
+        for &r in &[0.05, 0.25, 1.0, 4.0, 8.0, 25.0, 80.0] {
+            let exact = cosmo.sigma_r_z0(r);
+            let lut = cosmo.sigma_r_z0_lut(r);
+            let rel = (lut - exact).abs() / exact.max(1e-30);
+            assert!(rel < 1e-4, "LUT sigma mismatch at r={r}: lut={lut}, exact={exact}, rel={rel}");
+
+            let eps = 0.02;
+            let slope_exact =
+                (cosmo.sigma_r_z0(r * (1.0 + eps)) / cosmo.sigma_r_z0(r * (1.0 - eps))).ln()
+                    / ((1.0 + eps) / (1.0 - eps)).ln();
+            let slope_lut = cosmo.dlnsigma_dlnr(r);
+            assert!(
+                (slope_lut - slope_exact).abs() < 2e-3,
+                "LUT slope mismatch at r={r}: lut={slope_lut}, exact={slope_exact}"
+            );
+        }
+
+        // Verify safeguarded Newton invert_dj19_g solves G(x) = target across n_eff range
+        for &n_eff in &[-2.8, -2.2, -1.8, -1.0, 0.2] {
+            let exp_p = (5.0 + n_eff) / 6.0;
+            for &target in &[2.5, 5.0, 12.0, 30.0] {
+                let x = invert_dj19_g(target, n_eff);
+                let (ln_g, dln_g) = dj19_ln_g_and_deriv(x, exp_p);
+                let g_val = ln_g.exp();
+                let rel = (g_val - target).abs() / target;
+                if g_val > target && ((x - 0.2).abs() < 1e-12 || dln_g.abs() < 1e-8) {
+                    // Target lies below the global minimum G(x_min) on [0.2, inf); returning x_min is exact.
+                    assert!(target <= g_val);
+                } else {
+                    assert!(
+                        rel < 1e-8,
+                        "invert_dj19_g mismatch for n_eff={n_eff}, target={target}: x={x}, G(x)={g_val}"
+                    );
+                }
+            }
+        }
+
+        // Verify hoisted Tinker08Precomp and Despali16Precomp match direct functions
+        let tinker_p = Tinker08Precomp::new(0.5, 250.0);
+        let despali_p = Despali16Precomp::new(250.0, 340.0);
+        for &sig in &[0.3, 0.8, 1.5, 3.0] {
+            assert!((tinker_p.eval(sig) - f_sigma_tinker08(sig, 0.5, 250.0)).abs() < 1e-14);
+            assert!(
+                (despali_p.eval(sig, 1.686) - f_sigma_despali16(sig, 1.686, 250.0, 340.0)).abs()
+                    < 1e-14
+            );
         }
     }
 }

@@ -707,19 +707,168 @@ fn generate_synthetic_data(
     out
 }
 
+/// Precomputed per-dataset constants and x-only model invariants so `log_likelihood`
+/// avoids redundant `ln()`, divisions, `powf()`, and per-point model dispatch.
+struct PreparedData {
+    model: EmceeDynestyPreset,
+    x: Vec<f64>,
+    y_obs: Vec<f64>,
+    inv_var: Vec<f64>,
+    /// Precomputed sum of `-0.5 * ln(2 * PI * y_err^2)` over all data points.
+    log_norm_sum: f64,
+    // GalaxyRotation x-only precomputations
+    r_kpc: Vec<f64>,
+    inv_r_kpc: Vec<f64>,
+    disk_shape_sq: Vec<f64>,
+    // PowerlawSed x-only precomputations
+    ln_lam_um: Vec<f64>,
+    inv_lam_um: Vec<f64>,
+    bb_pref: Vec<f64>,
+}
+
+impl PreparedData {
+    fn new(model: EmceeDynestyPreset, data: &[DataPoint]) -> Self {
+        let n = data.len();
+        let mut x = Vec::with_capacity(n);
+        let mut y_obs = Vec::with_capacity(n);
+        let mut inv_var = Vec::with_capacity(n);
+        let mut log_norm_sum = 0.0;
+        for pt in data {
+            x.push(pt.x);
+            y_obs.push(pt.y_obs);
+            let var = pt.y_err * pt.y_err;
+            inv_var.push(1.0 / var);
+            log_norm_sum += -0.5 * (2.0 * PI * var).ln();
+        }
+
+        let (r_kpc, inv_r_kpc, disk_shape_sq) = if model == EmceeDynestyPreset::GalaxyRotation {
+            let mut rv = Vec::with_capacity(n);
+            let mut irv = Vec::with_capacity(n);
+            let mut dsq = Vec::with_capacity(n);
+            for pt in data {
+                let r = pt.x.max(0.2);
+                let y = r / 3.2;
+                let ds = (y / (1.0 + 0.55 * y * y).powf(0.75)) * 1.48;
+                rv.push(r);
+                irv.push(1.0 / r);
+                dsq.push(ds * ds);
+            }
+            (rv, irv, dsq)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+
+        let (ln_lam_um, inv_lam_um, bb_pref) = if model == EmceeDynestyPreset::PowerlawSed {
+            let mut lnl = Vec::with_capacity(n);
+            let mut invl = Vec::with_capacity(n);
+            let mut bbp = Vec::with_capacity(n);
+            for pt in data {
+                let lam = 10.0_f64.powf(pt.x);
+                lnl.push(pt.x * LN_10);
+                invl.push(1.0 / lam);
+                bbp.push(0.85 * (100.0 / lam).powf(4.8));
+            }
+            (lnl, invl, bbp)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+
+        Self {
+            model,
+            x,
+            y_obs,
+            inv_var,
+            log_norm_sum,
+            r_kpc,
+            inv_r_kpc,
+            disk_shape_sq,
+            ln_lam_um,
+            inv_lam_um,
+            bb_pref,
+        }
+    }
+
+    #[inline]
+    fn log_likelihood(&self, theta: &[f64; 3]) -> f64 {
+        let mut chi2 = 0.0;
+        let n = self.x.len();
+        match self.model {
+            EmceeDynestyPreset::ExoplanetRv => {
+                let k_amp = theta[0];
+                let omega = 2.0 * PI / theta[1].max(0.2);
+                let phase = theta[2];
+                for i in 0..n {
+                    let pred = k_amp * (omega * self.x[i] + phase).sin();
+                    if !pred.is_finite() {
+                        return f64::NEG_INFINITY;
+                    }
+                    let resid = self.y_obs[i] - pred;
+                    chi2 += resid * resid * self.inv_var[i];
+                }
+            }
+            EmceeDynestyPreset::GalaxyRotation => {
+                let m200 = 10.0_f64.powf(theta[0]);
+                let c200 = theta[1].max(1.0);
+                let v_disk_sq_base = theta[2].max(0.0).powi(2);
+                let r200 = (3.0 * m200 / (4.0 * PI * 200.0 * RHO_CRIT_MSUN_KPC3)).cbrt();
+                let inv_r200 = 1.0 / r200.max(1.0);
+                let f_c = ((1.0 + c200).ln() - c200 / (1.0 + c200)).max(1e-9);
+                let nfw_pref = G_KPC_KMS2_MSUN * m200 / f_c;
+                for i in 0..n {
+                    let u = (self.r_kpc[i] * inv_r200).max(1e-4);
+                    let cu = c200 * u;
+                    let f_cu = (1.0 + cu).ln() - cu / (1.0 + cu);
+                    let v_nfw_sq = (nfw_pref * self.inv_r_kpc[i]) * f_cu;
+                    let pred = (v_nfw_sq.max(0.0) + v_disk_sq_base * self.disk_shape_sq[i]).sqrt();
+                    if !pred.is_finite() {
+                        return f64::NEG_INFINITY;
+                    }
+                    let resid = self.y_obs[i] - pred;
+                    chi2 += resid * resid * self.inv_var[i];
+                }
+            }
+            EmceeDynestyPreset::SchechterLf => {
+                let log_phi_star = theta[0];
+                let m_star = theta[1];
+                let alpha_p1 = theta[2] + 1.0;
+                let base_const = (0.4 * LN_10).log10() + log_phi_star;
+                let inv_ln10 = 1.0 / LN_10;
+                for i in 0..n {
+                    let dm = 0.4 * (m_star - self.x[i]);
+                    let l_ratio = (dm.clamp(-6.0, 2.5) * LN_10).exp();
+                    let pred = base_const + dm * alpha_p1 - l_ratio * inv_ln10;
+                    if !pred.is_finite() {
+                        return f64::NEG_INFINITY;
+                    }
+                    let resid = self.y_obs[i] - pred;
+                    chi2 += resid * resid * self.inv_var[i];
+                }
+            }
+            EmceeDynestyPreset::PowerlawSed => {
+                let alpha_pl = theta[0];
+                let inv_t_dust = HC_OVER_K_UM_K / theta[1].max(5.0);
+                let a_dust = 10.0_f64.powf(theta[2]);
+                for i in 0..n {
+                    let pl = 1.2 * (alpha_pl * self.ln_lam_um[i]).exp();
+                    let exponent = (inv_t_dust * self.inv_lam_um[i]).clamp(1e-3, 180.0);
+                    let dust_norm = a_dust * self.bb_pref[i] / (exponent.exp() - 1.0).max(1e-30);
+                    let pred = (pl + dust_norm).max(1e-12).log10();
+                    if !pred.is_finite() {
+                        return f64::NEG_INFINITY;
+                    }
+                    let resid = self.y_obs[i] - pred;
+                    chi2 += resid * resid * self.inv_var[i];
+                }
+            }
+        }
+        self.log_norm_sum - 0.5 * chi2
+    }
+}
+
+#[cfg(test)]
 #[inline]
 fn log_likelihood(model: EmceeDynestyPreset, data: &[DataPoint], theta: &[f64; 3]) -> f64 {
-    let mut sum = 0.0;
-    for pt in data {
-        let pred = evaluate_forward_model(model, pt.x, theta);
-        if !pred.is_finite() {
-            return f64::NEG_INFINITY;
-        }
-        let inv_var = 1.0 / (pt.y_err * pt.y_err);
-        let resid = pt.y_obs - pred;
-        sum += -0.5 * (resid * resid * inv_var + (2.0 * PI * pt.y_err * pt.y_err).ln());
-    }
-    sum
+    PreparedData::new(model, data).log_likelihood(theta)
 }
 
 #[inline]
@@ -770,10 +919,9 @@ struct McmcOutput {
 
 fn run_emcee_sampler(
     req: &EmceeDynestyRequest,
-    data: &[DataPoint],
+    data: &PreparedData,
     specs: &[ParamSpec; 3],
 ) -> McmcOutput {
-    let model = req.model;
     let n_walkers = req.n_walkers;
     let n_steps = req.n_steps;
     let burn_in_frac = req.burn_in_frac;
@@ -795,7 +943,7 @@ fn run_emcee_sampler(
             p[d] = (center + 0.12 * span * rng.normal())
                 .clamp(specs[d].prior_min + 1e-6 * span, specs[d].prior_max - 1e-6 * span);
         }
-        let ll = log_likelihood(model, data, &p);
+        let ll = data.log_likelihood(&p);
         pos[w] = p;
         logp[w] = ll + lp_const;
     }
@@ -825,9 +973,11 @@ fn run_emcee_sampler(
         })
         .collect();
 
+    // Only pay Rayon barrier overhead when the half-ensemble is large enough to amortize it
+    let use_parallel = half >= 24;
+
     for step in 0..n_steps {
-        // Two-group red-black Goodman-Weare stretch update (parallel across independent walkers
-        // in each half-ensemble using deterministic per-walker RNGs).
+        // Two-group red-black Goodman-Weare stretch update
         for group in 0..2 {
             let (pos_lo, pos_hi) = pos.split_at_mut(half);
             let (lp_lo, lp_hi) = logp.split_at_mut(half);
@@ -841,32 +991,43 @@ fn run_emcee_sampler(
             let comp_len = comp_pos.len();
             proposed += active_pos.len();
 
-            let group_accepted: usize = active_pos
-                .par_iter_mut()
-                .zip(active_lp.par_iter_mut())
-                .zip(active_rngs.par_iter_mut())
-                .map(|((w_pos, w_lp), w_rng)| {
-                    let partner = w_rng.usize_below(comp_len);
-                    let u = w_rng.uniform();
-                    let z = ((stretch_a - 1.0) * u + 1.0).powi(2) / stretch_a;
+            let update_walker = |((w_pos, w_lp), w_rng): ((&mut [f64; 3], &mut f64), &mut Rng)| -> usize {
+                let partner = w_rng.usize_below(comp_len);
+                let u = w_rng.uniform();
+                let z = ((stretch_a - 1.0) * u + 1.0).powi(2) / stretch_a;
 
-                    let mut proposal = [0.0; 3];
-                    for d in 0..3 {
-                        proposal[d] = comp_pos[partner][d] + z * (w_pos[d] - comp_pos[partner][d]);
-                    }
+                let mut proposal = [0.0; 3];
+                for d in 0..3 {
+                    proposal[d] = comp_pos[partner][d] + z * (w_pos[d] - comp_pos[partner][d]);
+                }
 
-                    if in_prior_bounds(&proposal, specs) {
-                        let new_lp = log_likelihood(model, data, &proposal) + lp_const;
-                        let log_alpha = 2.0 * z.ln() + (new_lp - *w_lp); // (ndim - 1) = 2
-                        if log_alpha >= 0.0 || w_rng.uniform().ln() < log_alpha {
-                            *w_pos = proposal;
-                            *w_lp = new_lp;
-                            return 1usize;
-                        }
+                if in_prior_bounds(&proposal, specs) {
+                    let new_lp = data.log_likelihood(&proposal) + lp_const;
+                    let log_alpha = 2.0 * z.ln() + (new_lp - *w_lp); // (ndim - 1) = 2
+                    if log_alpha >= 0.0 || w_rng.uniform().ln() < log_alpha {
+                        *w_pos = proposal;
+                        *w_lp = new_lp;
+                        return 1usize;
                     }
-                    0usize
-                })
-                .sum();
+                }
+                0usize
+            };
+
+            let group_accepted: usize = if use_parallel {
+                active_pos
+                    .par_iter_mut()
+                    .zip(active_lp.par_iter_mut())
+                    .zip(active_rngs.par_iter_mut())
+                    .map(update_walker)
+                    .sum()
+            } else {
+                active_pos
+                    .iter_mut()
+                    .zip(active_lp.iter_mut())
+                    .zip(active_rngs.iter_mut())
+                    .map(update_walker)
+                    .sum()
+            };
             accepted += group_accepted;
 
             for (w_pos, &w_lp) in active_pos.iter().zip(active_lp.iter()) {
@@ -1082,8 +1243,7 @@ fn live_std_dev(live_pos: &[[f64; 3]], specs: &[ParamSpec; 3]) -> [f64; 3] {
 
 #[allow(clippy::too_many_arguments)]
 fn constrained_random_walk(
-    model: EmceeDynestyPreset,
-    data: &[DataPoint],
+    data: &PreparedData,
     specs: &[ParamSpec; 3],
     start_pos: [f64; 3],
     start_ll: f64,
@@ -1103,7 +1263,7 @@ fn constrained_random_walk(
             cand[d] = cur_p[d] + scale * std_dev[d] * rng.normal();
         }
         if in_prior_bounds(&cand, specs) {
-            let cand_ll = log_likelihood(model, data, &cand);
+            let cand_ll = data.log_likelihood(&cand);
             if cand_ll > ll_threshold {
                 cur_p = cand;
                 cur_ll = cand_ll;
@@ -1125,8 +1285,7 @@ fn constrained_random_walk(
 /// no discarded point is ever double-counted in the final live set.
 #[allow(clippy::too_many_arguments)]
 fn run_nested_pass(
-    model: EmceeDynestyPreset,
-    data: &[DataPoint],
+    data: &PreparedData,
     specs: &[ParamSpec; 3],
     mut live_pos: Vec<[f64; 3]>,
     mut live_ll: Vec<f64>,
@@ -1222,7 +1381,6 @@ fn run_nested_pass(
             clone_idx = (worst_idx + 1) % n_live;
         }
         let (new_p, new_ll) = constrained_random_walk(
-            model,
             data,
             specs,
             live_pos[clone_idx],
@@ -1411,8 +1569,7 @@ fn integrate_nested_points(
 }
 
 fn run_dynesty_sampler(
-    model: EmceeDynestyPreset,
-    data: &[DataPoint],
+    data: &PreparedData,
     specs: &[ParamSpec; 3],
     n_live: usize,
     dlogz_tol: f64,
@@ -1428,14 +1585,13 @@ fn run_dynesty_sampler(
         for d in 0..3 {
             p[d] = specs[d].prior_min + rng.uniform() * (specs[d].prior_max - specs[d].prior_min);
         }
-        let ll = log_likelihood(model, data, &p);
+        let ll = data.log_likelihood(&p);
         live_pos.push(p);
         live_ll.push(ll);
     }
 
     let max_iter = (n_live * 18).min(1600);
     let (base_points, base_iters, snapshots) = run_nested_pass(
-        model,
         data,
         specs,
         live_pos,
@@ -1502,7 +1658,6 @@ fn run_dynesty_sampler(
     for _ in 0..n_batch {
         let src_idx = valid_indices[rng.usize_below(valid_indices.len())];
         let (p, ll) = constrained_random_walk(
-            model,
             data,
             specs,
             snap.live_pos[src_idx],
@@ -1518,7 +1673,6 @@ fn run_dynesty_sampler(
 
     let max_batch_iter = (n_batch * 14).min(700);
     let (batch_points, batch_iters, _) = run_nested_pass(
-        model,
         data,
         specs,
         batch_live_pos,
@@ -1675,14 +1829,27 @@ fn integrate_schechter_2d_null(
         (alpha_min, alpha_max)
     };
 
+    #[inline]
+    fn erfc_nonneg(x: f64) -> f64 {
+        let t = 1.0 / (1.0 + 0.327_591_1 * x);
+        let poly = t
+            * (0.254_829_592
+                + t * (-0.284_496_736
+                    + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+        poly * (-x * x).exp()
+    }
+
     const N_ALPHA: usize = 256;
-    const N_P0: usize = 128;
     let d_alpha = (hi_a - lo_a) / (N_ALPHA as f64);
-    let sigma_p0 = if a00 > 1e-15 {
-        (1.0 / a00).sqrt()
+    let log_alpha_prior = d_alpha.ln() + log_prior;
+    let has_a00 = a00 > 1e-15;
+    let inv_s = if has_a00 { (0.5 * a00).sqrt() } else { 0.0 };
+    let log_gauss_norm = if has_a00 {
+        (0.5 * (2.0 * PI / a00).sqrt()).ln()
     } else {
-        span0
+        0.0
     };
+    let log_span0 = span0.ln();
 
     let mut log_z = f64::NEG_INFINITY;
     let mut best_chi2 = f64::INFINITY;
@@ -1695,11 +1862,12 @@ fn integrate_schechter_2d_null(
         let b_cond = b0 - p1 * a01;
         let c_cond = c_sum - 2.0 * p1 * b1 + p1 * p1 * a11;
 
-        let p0_hat = if a00 > 1e-15 {
-            (b_cond / a00).clamp(p0_min, p0_max)
+        let p0_unc = if has_a00 {
+            b_cond / a00
         } else {
             0.5 * (p0_min + p0_max)
         };
+        let p0_hat = p0_unc.clamp(p0_min, p0_max);
         let chi2_opt = (a00 * p0_hat * p0_hat - 2.0 * b_cond * p0_hat + c_cond).max(0.0);
         if chi2_opt < best_chi2 {
             best_chi2 = chi2_opt;
@@ -1707,22 +1875,27 @@ fn integrate_schechter_2d_null(
             best_alpha = alpha;
         }
 
-        let lo_0 = p0_min.max(p0_hat - 12.0 * sigma_p0);
-        let hi_0 = p0_max.min(p0_hat + 12.0 * sigma_p0);
-        let (lo_0, hi_0) = if hi_0 - lo_0 > 1e-12 {
-            (lo_0, hi_0)
+        // Exact closed-form 1D truncated Gaussian integral over p0 in [p0_min, p0_max]
+        let log_inner = if has_a00 {
+            let chi2_unc = (c_cond - b_cond * p0_unc).max(0.0);
+            let z_lo = (p0_min - p0_unc) * inv_s;
+            let z_hi = (p0_max - p0_unc) * inv_s;
+            let erf_diff = if z_lo >= 0.0 {
+                erfc_nonneg(z_lo) - erfc_nonneg(z_hi)
+            } else if z_hi <= 0.0 {
+                erfc_nonneg(-z_hi) - erfc_nonneg(-z_lo)
+            } else {
+                2.0 - erfc_nonneg(z_hi) - erfc_nonneg(-z_lo)
+            };
+            if erf_diff > 1e-300 {
+                k_norm - 0.5 * chi2_unc + log_gauss_norm + erf_diff.ln()
+            } else {
+                k_norm - 0.5 * chi2_opt + log_span0
+            }
         } else {
-            (p0_min, p0_max)
+            k_norm - 0.5 * c_cond.max(0.0) + log_span0
         };
-        let d_p0 = (hi_0 - lo_0) / (N_P0 as f64);
-        let log_cell_prior = d_alpha.ln() + d_p0.ln() + log_prior;
-
-        for ip in 0..N_P0 {
-            let p0 = lo_0 + ((ip as f64) + 0.5) * d_p0;
-            let chi2 = (a00 * p0 * p0 - 2.0 * b_cond * p0 + c_cond).max(0.0);
-            let ll = k_norm - 0.5 * chi2;
-            log_z = log_sum_exp(log_z, ll + log_cell_prior);
-        }
+        log_z = log_sum_exp(log_z, log_inner + log_alpha_prior);
     }
 
     NullModelEvidence {
@@ -2318,17 +2491,20 @@ pub fn run_emcee_dynesty_toolkit(
 
     let specs = model_param_specs(req.model);
     let data = generate_synthetic_data(req.model, req.n_data, req.noise_scale, req.seed);
+    let prepared = PreparedData::new(req.model, &data);
 
-    let mcmc = run_emcee_sampler(&req, &data, &specs);
-
-    let nested = run_dynesty_sampler(
-        req.model,
-        &data,
-        &specs,
-        req.n_live,
-        req.dlogz_tol,
-        req.dynamic_nested,
-        req.seed,
+    let (mcmc, nested) = rayon::join(
+        || run_emcee_sampler(&req, &prepared, &specs),
+        || {
+            run_dynesty_sampler(
+                &prepared,
+                &specs,
+                req.n_live,
+                req.dlogz_tol,
+                req.dynamic_nested,
+                req.seed,
+            )
+        },
     );
 
     let null_ev = compute_null_log_evidence(req.model, &data);
@@ -2810,11 +2986,11 @@ mod tests {
     fn dynamic_and_static_nested_preserve_prior_volume_and_weight_consistency() {
         let specs = model_param_specs(EmceeDynestyPreset::ExoplanetRv);
         let data = generate_synthetic_data(EmceeDynestyPreset::ExoplanetRv, 20, 1.0, 42);
+        let prepared = PreparedData::new(EmceeDynestyPreset::ExoplanetRv, &data);
 
         for dynamic_nested in [false, true] {
             let out = run_dynesty_sampler(
-                EmceeDynestyPreset::ExoplanetRv,
-                &data,
+                &prepared,
                 &specs,
                 48,
                 0.20,
@@ -2860,9 +3036,9 @@ mod tests {
         }
 
         // Use a generous dlogz_tol so the early stopping break definitely triggers
+        let prepared = PreparedData::new(EmceeDynestyPreset::SchechterLf, &data);
         let (points, iters, _) = run_nested_pass(
-            EmceeDynestyPreset::SchechterLf,
-            &data,
+            &prepared,
             &specs,
             live_pos,
             live_ll,
@@ -3065,10 +3241,44 @@ mod tests {
             ..EmceeDynestyPreset::ExoplanetRv.default_request()
         };
         let data = generate_synthetic_data(req.model, req.n_data, req.noise_scale, req.seed);
-        let run1 = run_emcee_sampler(&req, &data, &specs);
-        let run2 = run_emcee_sampler(&req, &data, &specs);
+        let prepared = PreparedData::new(req.model, &data);
+        let run1 = run_emcee_sampler(&req, &prepared, &specs);
+        let run2 = run_emcee_sampler(&req, &prepared, &specs);
         assert_eq!(run1.map_theta, run2.map_theta);
         assert_eq!(run1.acceptance_fraction, run2.acceptance_fraction);
         assert_eq!(run1.samples, run2.samples);
+    }
+
+    #[test]
+    fn test_prepared_data_log_likelihood_parity_all_presets() {
+        for preset in [
+            EmceeDynestyPreset::ExoplanetRv,
+            EmceeDynestyPreset::GalaxyRotation,
+            EmceeDynestyPreset::SchechterLf,
+            EmceeDynestyPreset::PowerlawSed,
+        ] {
+            let specs = model_param_specs(preset);
+            let data = generate_synthetic_data(preset, 28, 1.0, 99);
+            let prepared = PreparedData::new(preset, &data);
+            let theta = [
+                specs[0].truth * 0.98 + 0.01,
+                specs[1].truth * 1.02,
+                specs[2].truth * 0.95,
+            ];
+            let fast_ll = prepared.log_likelihood(&theta);
+            let ref_ll: f64 = data
+                .iter()
+                .map(|pt| {
+                    let pred = evaluate_forward_model(preset, pt.x, &theta);
+                    let var = pt.y_err * pt.y_err;
+                    let resid = pt.y_obs - pred;
+                    -0.5 * (resid * resid / var + (2.0 * PI * var).ln())
+                })
+                .sum();
+            assert!(
+                (fast_ll - ref_ll).abs() < 1e-10,
+                "PreparedData log_likelihood mismatch for {preset:?}: fast={fast_ll}, ref={ref_ll}"
+            );
+        }
     }
 }
