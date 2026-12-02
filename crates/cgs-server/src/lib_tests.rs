@@ -247,7 +247,7 @@ use std::io::Read;
         assert!(upd["release_url"]
             .as_str()
             .unwrap()
-            .contains("cosmic-gas-studio/releases"));
+            .contains("halosight/releases"));
         assert!(upd["assets"].is_array());
         assert_eq!(upd["platform"], std::env::consts::OS);
         assert_eq!(upd["arch"], std::env::consts::ARCH);
@@ -8264,6 +8264,75 @@ use std::io::Read;
                 "token-protected {uri} must never emit public Cache-Control"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_auth_token_query_sets_cookie_for_portal_iframe_subresources() {
+        let cache_dir = test_temp::unique_test_dir("w61-auth-cookie-cache");
+        let portals_dir = test_temp::unique_test_dir("w61-auth-cookie-portals");
+        std::fs::create_dir_all(portals_dir.join("unified3d")).unwrap();
+        std::fs::write(
+            portals_dir.join("unified3d").join("index.html"),
+            "<!doctype html><script src=\"/portals/unified3d/app.js\"></script>",
+        )
+        .unwrap();
+        std::fs::write(
+            portals_dir.join("unified3d").join("app.js"),
+            "console.log('ok');",
+        )
+        .unwrap();
+
+        let state = AppState::new("ui/dist", &cache_dir)
+            .with_portals_dir(portals_dir)
+            .with_auth_token("deadbeefcafebabe");
+        let app = build_router(state);
+
+        // 1. Unauthenticated subresource is rejected with 401
+        let unauthed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/unified3d/app.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthed.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Portal iframe document loaded with `?token=` succeeds and sets cgs_token cookie
+        let doc = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/unified3d/index.html?load_id=1&token=deadbeefcafebabe")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(doc.status(), StatusCode::OK);
+        let set_cookie = doc
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("Set-Cookie header should be minted for ?token= auth");
+        assert!(set_cookie.contains("cgs_token=deadbeefcafebabe"));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Lax"));
+
+        // 3. Subsequent subresource request with that cookie succeeds without ?token=
+        let sub = app
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/unified3d/app.js")
+                    .header(header::COOKIE, "cgs_token=deadbeefcafebabe")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sub.status(), StatusCode::OK);
     }
 
 

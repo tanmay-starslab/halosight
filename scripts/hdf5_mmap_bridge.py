@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Cosmic Gas Studio — Zero-Copy Multi-File / Multi-Format Simulation Bridge (CGS1 v2).
+HaloSight — Zero-Copy Multi-File / Multi-Format Simulation Bridge (CGS1 v2).
 
 Supports native astrophysical snapshots & archives from:
   - AREPO / IllustrisTNG / TNG-Cluster
@@ -2354,7 +2354,7 @@ def _describe_error(exc: Exception, target: str) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Cosmic Gas Studio zero-copy multi-file HDF5/NPZ simulation bridge"
+        description="HaloSight zero-copy multi-file HDF5/NPZ simulation bridge"
     )
     parser.add_argument(
         "snapshot",

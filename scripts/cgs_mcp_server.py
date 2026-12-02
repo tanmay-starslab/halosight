@@ -35,7 +35,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "halosight-mcp"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.6.0"
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024  # 8 MiB cap on HTTP response reads
 _TOOLKIT_SLUG_RE = re.compile(r"^[a-z0-9_-]+$")
