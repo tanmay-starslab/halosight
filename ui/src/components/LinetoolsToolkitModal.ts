@@ -73,6 +73,7 @@ export interface IonicRatioDiagnostic {
   denominator_ion: string;
   log_ratio: number;
   sigma_log_ratio: number;
+  limit_flag?: 'detected' | 'lower_limit' | 'upper_limit' | string;
   physical_interpretation: string;
 }
 
@@ -1010,11 +1011,17 @@ export class LinetoolsToolkitModal {
                     ion.doublet_ratio !== null
                       ? `${fmtFinite(ion.doublet_ratio, 2)}${ion.hidden_saturation_warning ? ' (hidden sat.)' : ''}`
                       : '--';
+                  const adoptedStr =
+                    ion.measurement_flag === 'upper_limit'
+                      ? `&lt; ${fmtFinite(ion.adopted_log_n, 2)}`
+                      : ion.measurement_flag === 'lower_limit'
+                        ? `&gt; ${fmtFinite(ion.adopted_log_n, 2)}`
+                        : `${fmtFinite(ion.adopted_log_n, 2)} &plusmn; ${fmtFinite(ion.sigma_log_n, 2)}`;
                   return `<tr>
                     <td><strong>${escapeHtml(ion.ion)}</strong></td>
                     <td>${escapeHtml(ion.phase)}</td>
                     <td>${fmtFinite(ion.ip_ev, 1)}</td>
-                    <td>${fmtFinite(ion.adopted_log_n, 2)} &plusmn; ${fmtFinite(ion.sigma_log_n, 2)}</td>
+                    <td>${adoptedStr}</td>
                     <td>${dr}</td>
                     <td><span class="lt-tk-flag ${escapeHtml(ion.measurement_flag === 'lower_limit' ? 'saturated' : ion.measurement_flag)}">${escapeHtml(ion.measurement_flag)}</span></td>
                   </tr>`;
@@ -1031,13 +1038,19 @@ export class LinetoolsToolkitModal {
                   <thead><tr><th>Ratio</th><th>log<sub>10</sub> Ratio</th><th>Physical Diagnostic</th></tr></thead>
                   <tbody>
                     ${res.abs_system.ionic_ratios
-                      .map(
-                        (r) => `<tr>
+                      .map((r) => {
+                        const ratioStr =
+                          r.limit_flag === 'upper_limit'
+                            ? `&lt; ${fmtFinite(r.log_ratio, 2)}`
+                            : r.limit_flag === 'lower_limit'
+                              ? `&gt; ${fmtFinite(r.log_ratio, 2)}`
+                              : `${fmtFinite(r.log_ratio, 2)} &plusmn; ${fmtFinite(r.sigma_log_ratio, 2)}`;
+                        return `<tr>
                           <td><strong>${escapeHtml(r.label)}</strong></td>
-                          <td>${fmtFinite(r.log_ratio, 2)} &plusmn; ${fmtFinite(r.sigma_log_ratio, 2)}</td>
+                          <td>${ratioStr}</td>
                           <td>${escapeHtml(r.physical_interpretation)}</td>
-                        </tr>`,
-                      )
+                        </tr>`;
+                      })
                       .join('')}
                   </tbody>
                 </table>

@@ -848,6 +848,8 @@ pub struct IonicRatioDiagnostic {
     pub denominator_ion: String,
     pub log_ratio: f64,
     pub sigma_log_ratio: f64,
+    /// Bound direction: `"detected"`, `"lower_limit"`, or `"upper_limit"`.
+    pub limit_flag: String,
     pub physical_interpretation: String,
 }
 
@@ -1351,36 +1353,110 @@ pub fn wavelength_from_velocity_a(v_kms: f64, lambda_rest_a: f64, z_abs: f64) ->
     lambda_rest_a * (1.0 + z_abs) * ((1.0 + beta) / (1.0 - beta)).sqrt()
 }
 
-/// Fast Humlicek/Thompson-style Voigt function approximation `H(a, u)` (normalized so `H(0, 0) = 1`).
+/// Complex helper for Humlicek (1982) W4 Faddeeva/Voigt evaluation.
+#[derive(Clone, Copy)]
+struct C64 {
+    re: f64,
+    im: f64,
+}
+
+impl C64 {
+    const fn new(re: f64, im: f64) -> Self {
+        Self { re, im }
+    }
+    fn add_re(self, x: f64) -> Self {
+        Self::new(self.re + x, self.im)
+    }
+    fn sub(self, rhs: Self) -> Self {
+        Self::new(self.re - rhs.re, self.im - rhs.im)
+    }
+    fn mul(self, rhs: Self) -> Self {
+        Self::new(
+            self.re * rhs.re - self.im * rhs.im,
+            self.re * rhs.im + self.im * rhs.re,
+        )
+    }
+    fn scale(self, s: f64) -> Self {
+        Self::new(self.re * s, self.im * s)
+    }
+    fn div(self, rhs: Self) -> Self {
+        let denom = (rhs.re * rhs.re + rhs.im * rhs.im).max(1e-300);
+        Self::new(
+            (self.re * rhs.re + self.im * rhs.im) / denom,
+            (self.im * rhs.re - self.re * rhs.im) / denom,
+        )
+    }
+    fn exp(self) -> Self {
+        let r = self.re.clamp(-700.0, 700.0).exp();
+        Self::new(r * self.im.cos(), r * self.im.sin())
+    }
+}
+
+/// Humlicek (1982, JQSRT 27, 437) W4 rational approximation to the Voigt function
+/// `H(a, u) = Re[w(u + i a)]` (normalized so `H(0, 0) = 1`, `int H(a, u) du = sqrt(pi)`).
+/// Preserves the exact Gaussian core `exp(-u^2)` as `a -> 0` and Lorentzian wings for all `a >= 0`.
 fn voigt_h(a: f64, u: f64) -> f64 {
-    let u2 = u * u;
-    let gauss = (-u2).exp();
-    if a <= 1e-8 {
-        return gauss;
+    let x = u.abs();
+    let y = a.max(0.0);
+    if y <= 1e-12 {
+        return (-x * x).exp();
     }
-    // Accurate Lorentzian wing + core blend (Tepper-Garcia 2006 analytic approximation for small a,
-    // smoothly blended with pseudo-Voigt for larger damping parameter a).
-    if a < 0.25 {
-        let z = (u2 - 0.855) / (u2 + 3.42);
-        let q = if z <= 0.0 {
-            0.0
-        } else {
-            z * (1.0 + 21.0 / (u2 + 1e-12)) * (a / (PI * (u2 + 1.0)))
-                * (0.1117 + z * (4.421 + z * (-9.207 + 5.674 * z)))
-        };
-        let val = gauss - (a / PI.sqrt()) * (1.0 / (u2 + 1.0)) * (gauss * (4.0 * u2 * u2 + 7.0 * u2 + 4.0 + 1.5 / (u2 + 1e-6)) - 1.5 / (u2 + 1e-6)) * 0.0
-            + gauss
-            + (a / (PI.sqrt() * (u2 + a * a + 0.5)));
-        // Use clean Tepper-Garcia + Lorentz wing:
-        let _ = (q, val);
-        let lorentz = a / (PI.sqrt() * (u2 + a * a));
-        let core_weight = (-u2 * 0.5).exp();
-        return (core_weight * gauss + (1.0 - core_weight) * lorentz).max(0.0);
+    let t = C64::new(y, -x);
+    let s = x + y;
+    let w = if s >= 15.0 {
+        // Region I
+        let t2 = t.mul(t);
+        t.scale(0.5641896).div(t2.add_re(0.5))
+    } else if s >= 5.5 {
+        // Region II
+        let u_c = t.mul(t);
+        let num = t.mul(u_c.scale(0.5641896).add_re(1.410474));
+        let den = u_c.mul(u_c.add_re(3.0)).add_re(0.75);
+        num.div(den)
+    } else if y >= 0.195 * x - 0.176 {
+        // Region III
+        let num = t
+            .mul(
+                t.mul(t.mul(t.scale(0.5642236).add_re(3.778987)).add_re(11.96482))
+                    .add_re(20.20933),
+            )
+            .add_re(16.4955);
+        let den = t
+            .mul(
+                t.mul(
+                    t.mul(t.mul(t.add_re(6.699398)).add_re(21.69274))
+                        .add_re(39.27121),
+                )
+                .add_re(38.82363),
+            )
+            .add_re(16.4955);
+        num.div(den)
+    } else {
+        // Region IV: exact Gaussian core + rational wing correction
+        let u_c = t.mul(t);
+        let p = C64::new(0.56419, 0.0);
+        let p = C64::new(1.320522, 0.0).sub(u_c.mul(p));
+        let p = C64::new(35.76683, 0.0).sub(u_c.mul(p));
+        let p = C64::new(219.0313, 0.0).sub(u_c.mul(p));
+        let p = C64::new(1540.787, 0.0).sub(u_c.mul(p));
+        let p = C64::new(3321.9905, 0.0).sub(u_c.mul(p));
+        let num = t.mul(C64::new(36183.31, 0.0).sub(u_c.mul(p)));
+
+        let q = C64::new(1.841439, 0.0).sub(u_c);
+        let q = C64::new(61.57037, 0.0).sub(u_c.mul(q));
+        let q = C64::new(364.2191, 0.0).sub(u_c.mul(q));
+        let q = C64::new(2186.181, 0.0).sub(u_c.mul(q));
+        let q = C64::new(9022.228, 0.0).sub(u_c.mul(q));
+        let q = C64::new(24322.84, 0.0).sub(u_c.mul(q));
+        let den = C64::new(32066.6, 0.0).sub(u_c.mul(q));
+
+        u_c.exp().sub(num.div(den))
+    };
+    if w.re.is_finite() {
+        w.re.max(0.0)
+    } else {
+        (-x * x).exp()
     }
-    // Exact Gauss-Hermite-like discrete convolution fallback for strongly damped lines
-    let lorentz = a / (PI.sqrt() * (u2 + a * a));
-    let w = 1.0 / (1.0 + a);
-    (w * gauss + (1.0 - w) * lorentz).max(0.0)
 }
 
 /// Deterministic xorshift64* PRNG for reproducible synthetic noise.
@@ -1512,21 +1588,28 @@ fn synthesize_velocity_slice(
 }
 
 /// Slice a user-supplied observed spectrum into rest-frame velocity space around a transition.
+/// Returns an error if the uploaded spectrum does not adequately cover the transition.
 fn slice_observed_spectrum(
     spec: &ObservedSpectrum1D,
     t: &AtomicTransition,
     z_abs: f64,
     v_window_kms: f64,
-) -> Option<VelocitySliceBuffers> {
+    v_int_min_kms: f64,
+    v_int_max_kms: f64,
+) -> Result<VelocitySliceBuffers, String> {
     let mut v_grid = Vec::new();
     let mut lam_grid = Vec::new();
     let mut flux = Vec::new();
     let mut err = Vec::new();
+    let mut n_in_int = 0usize;
 
     for i in 0..spec.wavelength_obs_a.len() {
         let w = spec.wavelength_obs_a[i];
         let v = relativistic_velocity_kms(w, t.lambda_rest_a, z_abs);
         if v >= -v_window_kms && v <= v_window_kms {
+            if v >= v_int_min_kms && v <= v_int_max_kms {
+                n_in_int += 1;
+            }
             v_grid.push(v);
             lam_grid.push(w);
             flux.push(spec.flux[i]);
@@ -1534,9 +1617,22 @@ fn slice_observed_spectrum(
         }
     }
     if v_grid.len() < 5 {
-        return None;
+        return Err(format!(
+            "uploaded spectrum does not cover transition '{}' (lambda_obs = {:.2} A at z_abs = {:.5}) within +/-{:.1} km/s (found {} pixels, need >= 5)",
+            t.id,
+            t.lambda_rest_a * (1.0 + z_abs),
+            z_abs,
+            v_window_kms,
+            v_grid.len()
+        ));
     }
-    Some(VelocitySliceBuffers {
+    if n_in_int < 2 {
+        return Err(format!(
+            "uploaded spectrum has insufficient coverage for transition '{}' inside integration window [{:.1}, {:.1}] km/s (found {} pixels, need >= 2)",
+            t.id, v_int_min_kms, v_int_max_kms, n_in_int
+        ));
+    }
+    Ok(VelocitySliceBuffers {
         v_grid,
         lam_grid,
         flux,
@@ -1896,17 +1992,36 @@ fn build_cgm_abs_system(
 
     let mut ionic_ratios = Vec::new();
     for &(label, num, den, interp) in ratio_specs {
-        if let (Some((n1, s1, _)), Some((n2, s2, _))) =
+        if let (Some((n1, s1, f1)), Some((n2, s2, f2))) =
             (ion_log_n_map.get(num), ion_log_n_map.get(den))
         {
-            ionic_ratios.push(IonicRatioDiagnostic {
-                label: label.to_string(),
-                numerator_ion: num.to_string(),
-                denominator_ion: den.to_string(),
-                log_ratio: n1 - n2,
-                sigma_log_ratio: (s1 * s1 + s2 * s2).sqrt(),
-                physical_interpretation: interp.to_string(),
-            });
+            let ratio_flag = match (f1.as_str(), f2.as_str()) {
+                ("detected", "detected") => Some("detected"),
+                ("lower_limit", "detected")
+                | ("detected", "upper_limit")
+                | ("lower_limit", "upper_limit") => Some("lower_limit"),
+                ("upper_limit", "detected")
+                | ("detected", "lower_limit")
+                | ("upper_limit", "lower_limit") => Some("upper_limit"),
+                // lower_limit / lower_limit and upper_limit / upper_limit are unconstrained
+                _ => None,
+            };
+            if let Some(limit_flag) = ratio_flag {
+                let sigma_log_ratio = if limit_flag == "detected" {
+                    (s1 * s1 + s2 * s2).sqrt()
+                } else {
+                    0.0
+                };
+                ionic_ratios.push(IonicRatioDiagnostic {
+                    label: label.to_string(),
+                    numerator_ion: num.to_string(),
+                    denominator_ion: den.to_string(),
+                    log_ratio: n1 - n2,
+                    sigma_log_ratio,
+                    limit_flag: limit_flag.to_string(),
+                    physical_interpretation: interp.to_string(),
+                });
+            }
         }
     }
 
@@ -1943,8 +2058,29 @@ fn build_cgm_abs_system(
     }
 }
 
-/// Generate a reproducible canonical Python `linetools` script matching the run parameters.
-pub fn generate_linetools_python_script(req: &LinetoolsToolkitRequest) -> String {
+fn format_py_float_array(vals: &[f64], decimals: usize) -> String {
+    let mut out = String::from("[\n");
+    for chunk in vals.chunks(8) {
+        out.push_str("    ");
+        for (idx, v) in chunk.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&format!("{:.*}", decimals, v));
+        }
+        out.push_str(",\n");
+    }
+    out.push(']');
+    out
+}
+
+/// Generate a reproducible canonical Python `linetools` script embedding the exact analyzed
+/// continuum-normalized 1D spectrum (`wave`, `flux`, `sig`) so running the script reproduces
+/// the displayed rest-frame equivalent widths `W_r` and AODM column densities `N_a`.
+pub fn generate_linetools_python_script(
+    req: &LinetoolsToolkitRequest,
+    analyses: &[TransitionAnalysis],
+) -> String {
     let lines_list = req
         .transitions
         .iter()
@@ -1952,10 +2088,45 @@ pub fn generate_linetools_python_script(req: &LinetoolsToolkitRequest) -> String
         .collect::<Vec<_>>()
         .join("\n");
 
+    // Stitch all analyzed transition velocity slices into a strictly increasing 1D spectrum.
+    let mut pixels: Vec<(f64, f64, f64)> = analyses
+        .iter()
+        .flat_map(|a| {
+            a.slice
+                .iter()
+                .map(|p| (p.lambda_obs_a, p.flux, p.error))
+        })
+        .filter(|(w, f, e)| w.is_finite() && f.is_finite() && e.is_finite() && *w > 0.0 && *e > 0.0)
+        .collect();
+    pixels.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut wave_vals = Vec::with_capacity(pixels.len());
+    let mut flux_vals = Vec::with_capacity(pixels.len());
+    let mut sig_vals = Vec::with_capacity(pixels.len());
+    let mut last_w = f64::NEG_INFINITY;
+    for (w, f, e) in pixels {
+        if w > last_w + 1e-6 {
+            wave_vals.push(w);
+            flux_vals.push(f);
+            sig_vals.push(e);
+            last_w = w;
+        }
+    }
+
+    let spectrum_source_note = if req.spectrum.is_some() {
+        "user-uploaded continuum-normalized 1D spectrum slices"
+    } else {
+        "HaloSight synthetic Voigt-convolved spectrum (reproduces displayed EW & AODM)"
+    };
+    let wave_py = format_py_float_array(&wave_vals, 4);
+    let flux_py = format_py_float_array(&flux_vals, 5);
+    let sig_py = format_py_float_array(&sig_vals, 5);
+
     format!(
         r#"#!/usr/bin/env python3
 """Canonical linetools CGM absorption system analysis script exported by HaloSight.
 Preset: {preset} | z_abs = {z_abs:.5} | R = {r:.0} | S/N = {snr:.1}
+Spectrum source: {spectrum_source_note} ({n_pix} pixels)
 """
 
 import numpy as np
@@ -1976,11 +2147,12 @@ line_names = [
 {lines_list}
 ]
 
-# 2. Load your continuum-normalized 1D spectrum (replace with your FITS/ASCII spectrum)
+# 2. Exact analyzed continuum-normalized 1D spectrum ({spectrum_source_note})
+# To analyze your own FITS/ASCII spectrum instead, replace with:
 # spec = XSpectrum1D.from_file("sightline_spectrum.fits")
-wave = np.linspace(900.0, 6200.0, 40000) * u.AA
-flux = np.ones_like(wave.value)
-sig = np.full_like(wave.value, 1.0 / {snr:.2})
+wave = np.array({wave_py}, dtype=float) * u.AA
+flux = np.array({flux_py}, dtype=float)
+sig = np.array({sig_py}, dtype=float)
 spec = XSpectrum1D.from_tuple((wave, flux, sig))
 
 # 3. Build AbsLine objects, measure W_r and Apparent Optical Depth N_a(v)
@@ -2008,9 +2180,14 @@ print(abssys)
         z_abs = req.z_abs,
         r = req.resolving_power,
         snr = req.snr,
+        spectrum_source_note = spectrum_source_note,
+        n_pix = wave_vals.len(),
         vmin = req.v_int_min_kms,
         vmax = req.v_int_max_kms,
         lines_list = lines_list,
+        wave_py = wave_py,
+        flux_py = flux_py,
+        sig_py = sig_py,
     )
 }
 
@@ -2141,24 +2318,18 @@ pub fn run_linetools_toolkit(req: &LinetoolsToolkitRequest) -> Result<LinetoolsT
         .unwrap_or_else(|| preset_components(&req.preset_id));
 
     let mut analyses = Vec::with_capacity(transitions.len());
-    let mut used_custom_spectrum = false;
+    let used_custom_spectrum = req.spectrum.is_some();
 
     for t in &transitions {
         let buf = if let Some(ref spec) = req.spectrum {
-            if let Some(sliced) = slice_observed_spectrum(spec, t, req.z_abs, req.v_window_kms) {
-                used_custom_spectrum = true;
-                sliced
-            } else {
-                synthesize_velocity_slice(
-                    t,
-                    req.z_abs,
-                    req.v_window_kms,
-                    req.resolving_power,
-                    req.snr,
-                    req.seed,
-                    &components,
-                )
-            }
+            slice_observed_spectrum(
+                spec,
+                t,
+                req.z_abs,
+                req.v_window_kms,
+                req.v_int_min_kms,
+                req.v_int_max_kms,
+            )?
         } else {
             synthesize_velocity_slice(
                 t,
@@ -2194,6 +2365,8 @@ pub fn run_linetools_toolkit(req: &LinetoolsToolkitRequest) -> Result<LinetoolsT
         req.catalog_lambda_max_a,
     );
 
+    let run_linetools_py = generate_linetools_python_script(req, &analyses);
+
     Ok(LinetoolsToolkitResult {
         preset_id: req.preset_id.clone(),
         z_abs: req.z_abs,
@@ -2208,7 +2381,7 @@ pub fn run_linetools_toolkit(req: &LinetoolsToolkitRequest) -> Result<LinetoolsT
         abs_system,
         catalog_matches,
         presets: linetools_presets(),
-        run_linetools_py: generate_linetools_python_script(req),
+        run_linetools_py,
         bibtex: linetools_bibtex(),
     })
 }
@@ -2353,5 +2526,138 @@ mod tests {
             assert!(!json.contains("NaN"));
             assert!(!json.contains("Infinity"));
         }
+    }
+
+    #[test]
+    fn voigt_h_preserves_gaussian_core_and_normalization() {
+        // Small damping parameter a -> must match exp(-u^2) throughout the core
+        for u in [0.0, 0.5, 1.0, 1.5, 2.0, 3.0] {
+            let h = voigt_h(1e-5, u);
+            let g = (-u * u).exp();
+            assert!(
+                (h - g).abs() < 2e-4,
+                "u={u}: expected Gaussian {g}, got {h}"
+            );
+        }
+        // Integral over u in [-40, 40] must equal sqrt(pi) for small and damped a
+        let sqrt_pi = PI.sqrt();
+        for a in [1e-5, 1e-3, 0.05, 0.5] {
+            let du = 0.02;
+            let n = 4000;
+            let mut sum = 0.0;
+            for i in -n..=n {
+                let u = (i as f64) * du;
+                sum += voigt_h(a, u) * du;
+            }
+            assert!(
+                ((sum - sqrt_pi) / sqrt_pi).abs() < 0.02,
+                "a={a}: integral={sum}, expected sqrt(pi)={sqrt_pi}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_spectrum_rejects_uncovered_transitions() {
+        let z = 0.5;
+        let l0 = 2796.3543;
+        let mut wave = Vec::new();
+        let mut flux = Vec::new();
+        let mut err = Vec::new();
+        for i in 0..120 {
+            let v = -220.0 + (i as f64) * 3.7;
+            wave.push(wavelength_from_velocity_a(v, l0, z));
+            flux.push(1.0 - 0.35 * (-(v / 20.0).powi(2)).exp());
+            err.push(0.02);
+        }
+        let req = LinetoolsToolkitRequest {
+            preset_id: "partial_cov".to_string(),
+            z_abs: z,
+            // MgII 2796 is covered, OVI 1031 is NOT covered by the uploaded spectrum
+            transitions: vec!["MgII 2796".to_string(), "OVI 1031".to_string()],
+            v_window_kms: 200.0,
+            v_int_min_kms: -80.0,
+            v_int_max_kms: 80.0,
+            resolving_power: 30_000.0,
+            snr: 50.0,
+            seed: 9,
+            catalog_query: None,
+            catalog_lambda_min_a: None,
+            catalog_lambda_max_a: None,
+            spectrum: Some(ObservedSpectrum1D {
+                wavelength_obs_a: wave,
+                flux,
+                error: err,
+            }),
+            synthetic_components: None,
+        };
+        let err_msg = run_linetools_toolkit(&req)
+            .expect_err("uncovered transition in uploaded spectrum must be rejected");
+        assert!(
+            err_msg.contains("OVI 1031") && err_msg.contains("does not cover"),
+            "unexpected error message: {err_msg}"
+        );
+    }
+
+    #[test]
+    fn ionic_ratios_propagate_measurement_limits_and_omit_unconstrained() {
+        // Case 1: O VI undetected (upper_limit) and C IV detected -> O VI / C IV must be upper_limit
+        let mut comp = BTreeMap::new();
+        comp.insert("CIV".to_string(), 13.75);
+        // OVI omitted -> non-detection (upper_limit)
+        let req = LinetoolsToolkitRequest {
+            preset_id: "ratio_limits".to_string(),
+            z_abs: 0.3,
+            transitions: vec!["OVI 1031".to_string(), "CIV 1548".to_string()],
+            v_window_kms: 250.0,
+            v_int_min_kms: -100.0,
+            v_int_max_kms: 100.0,
+            resolving_power: 35_000.0,
+            snr: 60.0,
+            seed: 101,
+            catalog_query: None,
+            catalog_lambda_min_a: None,
+            catalog_lambda_max_a: None,
+            spectrum: None,
+            synthetic_components: Some(vec![SyntheticAbsComponent {
+                v_offset_kms: 0.0,
+                b_kms: 22.0,
+                log_n_by_ion: comp,
+            }]),
+        };
+        let res = run_linetools_toolkit(&req).expect("ratio limits run");
+        let ratio = res
+            .abs_system
+            .ionic_ratios
+            .iter()
+            .find(|r| r.label == "O VI / C IV")
+            .expect("O VI / C IV ratio present");
+        assert_eq!(ratio.limit_flag, "upper_limit");
+        assert_eq!(ratio.sigma_log_ratio, 0.0);
+
+        // Case 2: Both O VI and C IV undetected -> unconstrained, must be omitted
+        let req_both_ul = LinetoolsToolkitRequest {
+            synthetic_components: Some(vec![SyntheticAbsComponent {
+                v_offset_kms: 0.0,
+                b_kms: 22.0,
+                log_n_by_ion: BTreeMap::new(),
+            }]),
+            ..req
+        };
+        let res_both_ul = run_linetools_toolkit(&req_both_ul).expect("both upper limit run");
+        assert!(
+            res_both_ul.abs_system.ionic_ratios.is_empty(),
+            "upper_limit / upper_limit ratio must be omitted as unconstrained"
+        );
+    }
+
+    #[test]
+    fn exported_python_script_embeds_analyzed_spectrum() {
+        let req = preset_request("high_ion_warm_hot");
+        let res = run_linetools_toolkit(&req).expect("high_ion_warm_hot run");
+        assert!(!res.run_linetools_py.contains("np.ones_like"));
+        assert!(res.run_linetools_py.contains("wave = np.array(["));
+        assert!(res.run_linetools_py.contains("flux = np.array(["));
+        assert!(res.run_linetools_py.contains("sig = np.array(["));
+        assert!(res.run_linetools_py.contains("XSpectrum1D.from_tuple((wave, flux, sig))"));
     }
 }
