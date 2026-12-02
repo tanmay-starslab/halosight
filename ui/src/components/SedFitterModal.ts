@@ -8,6 +8,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
+import { UI_SANS } from '../utils/typography';
 export type SedFitterTabId = 'sed' | 'posteriors' | 'photometry';
 export type SedDustLawId = 'calzetti2000' | 'smc' | 'charlot_fall2000';
 
@@ -124,8 +125,6 @@ interface PlotTheme {
   amber: string;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 
 function getPlotTheme(): PlotTheme {
   const isLight = store.get().theme === 'light';

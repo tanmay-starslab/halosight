@@ -326,7 +326,7 @@ function ensureStyles(): void {
   font-size: 12px;
   color: var(--text-secondary, #9aa8be);
 }
-.camb-field-val { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text-primary, #e7edf7); font-size: 12px; }
+.camb-field-val { font-family: var(--font-mono); color: var(--text-primary, #e7edf7); font-size: 12px; }
 .camb-select {
   width: 100%;
   padding: 6px 8px;
@@ -357,7 +357,7 @@ function ensureStyles(): void {
   background: rgba(255, 255, 255, 0.02);
 }
 .camb-kpi-label { font-size: 11px; color: var(--text-secondary, #9aa8be); }
-.camb-kpi-value { font-size: 17px; font-weight: 650; margin-top: 2px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.camb-kpi-value { font-size: 17px; font-weight: 650; margin-top: 2px; font-family: var(--font-mono); }
 .camb-tabs {
   display: flex;
   gap: 6px;
@@ -415,7 +415,7 @@ function ensureStyles(): void {
   border-bottom: 1px solid var(--border, rgba(148, 163, 184, 0.16));
   text-align: left;
 }
-.camb-table td:last-child { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.camb-table td:last-child { font-family: var(--font-mono); }
 .camb-export-toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .camb-code-pre {
   margin: 0;
@@ -423,7 +423,7 @@ function ensureStyles(): void {
   border-radius: 8px;
   border: 1px solid var(--border, rgba(148, 163, 184, 0.2));
   background: rgba(5, 8, 15, 0.72);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-mono);
   font-size: 11.5px;
   line-height: 1.45;
   max-height: 340px;

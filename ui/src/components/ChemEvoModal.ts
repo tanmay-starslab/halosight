@@ -6,6 +6,7 @@ import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { UI_SANS } from '../utils/typography';
 export type ChemPresetId =
   | 'milky_way_disk'
   | 'jwst_highz_starburst'
@@ -207,8 +208,6 @@ export interface ChemEvoModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 
 const PRESET_SLIDER_DEFAULTS: Record<
   ChemPresetId,
