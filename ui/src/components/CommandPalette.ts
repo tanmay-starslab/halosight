@@ -199,6 +199,7 @@ export interface CommandPaletteActions {
   onOpenEnzoGrackleToolkit?: () => void;
   onOpenGalfitToolkit?: () => void;
   onOpenGalpyToolkit?: () => void;
+  onOpenGalaxToolkit?: () => void;
   onOpenGizmoFireToolkit?: () => void;
   onOpenHalotoolsToolkit?: () => void;
   onOpenLenstronomyToolkit?: () => void;
@@ -1098,6 +1099,15 @@ export class CommandPalette {
       'galpy toolkit dual engine galactic dynamics orbits mwpotential2014 action angle streams',
       31,
       () => this.extraActions.onOpenGalpyToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'galax Differentiable Galactic Dynamics Toolkit',
+      'Dual-Engine Toolkit — Symplectic Yoshida4/Leapfrog orbits, Chen+25/Fardal+15 streams & forward-mode JAX gradients',
+      'galax toolkit dual engine jax autodiff jacfwd yoshida4 leapfrog symplectic tidal stream chen25 fardal15',
+      31,
+      () => this.extraActions.onOpenGalaxToolkit?.(),
     );
     this.pushItem(
       items,

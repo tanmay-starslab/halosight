@@ -28,6 +28,7 @@ pub mod fits_export_api;
 pub mod frb_api;
 pub mod galactic_dynamics_api;
 pub mod galaxy_props_api;
+pub mod galax_toolkit_api;
 pub mod galpy_toolkit_api;
 pub mod gizmo_fire_toolkit_api;
 pub mod grb_afterglow_api;
@@ -1558,6 +1559,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/galpy-gala/run",
             post(galpy_toolkit_api::galpy_run_handler),
+        )
+        // External Astronomy Toolkits: galax (GalacticDynamics/galax) Differentiable Galactic Dynamics
+        .route(
+            "/api/toolkits/galax/status",
+            get(galax_toolkit_api::galax_status_handler),
+        )
+        .route(
+            "/api/toolkits/galax/run",
+            post(galax_toolkit_api::galax_run_handler),
         )
         // GIZMO / FIRE-2 Feedback & Outflow Analysis Studio (Hopkins 2015, Wetzel+23)
         .route(

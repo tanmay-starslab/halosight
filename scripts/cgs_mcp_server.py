@@ -54,6 +54,7 @@ CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
     "eazy-sextractor",
     "emcee-dynesty",
     "enzo-grackle",
+    "galax",
     "galfit",
     "galpy-gala",
     "gizmo-fire",
@@ -208,6 +209,38 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 },
             },
             "required": ["toolkit_id"],
+        },
+    },
+    "halosight_galax_run": {
+        "name": "halosight_galax_run",
+        "description": (
+            "Run Dual-Engine galax (GalacticDynamics/galax) Milky Way symplectic orbit integration "
+            "(Leapfrog/Yoshida4), mock tidal stellar stream spray (Chen+25/Fardal+15), and forward-mode "
+            "analytic parameter gradients d(orbit)/d(M_vir, R_s) via POST /api/toolkits/galax/run."
+        ),
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {
+                    "type": "string",
+                    "description": "Curated preset ID (gd1_chen25, solar_circle, pal5_fardal15, sgr_triaxial, orphan_chenab).",
+                },
+                "integrator": {
+                    "type": "string",
+                    "enum": ["yoshida4", "leapfrog"],
+                    "description": "Symplectic integrator ('yoshida4' or 'leapfrog').",
+                },
+                "t_total_gyr": {"type": "number", "description": "Total integration duration in Gyr (0.05..10.0)."},
+                "n_steps": {"type": "integer", "description": "Number of integration steps (50..4000)."},
+                "potential": {"type": "object", "description": "Composite Milky Way potential parameters."},
+                "initial": {"type": "object", "description": "Initial 6D Galactocentric phase-space coordinates."},
+                "stream": {"type": "object", "description": "Mock tidal stream particle spray configuration."},
+                "compute_gradients": {"type": "boolean", "description": "Compute forward-mode d(orbit)/d(M_vir, R_s)."},
+                "payload": {"type": "object", "description": "Optional full JSON payload forwarded to /api/toolkits/galax/run."},
+            },
         },
     },
     "halosight_camels_export": {
@@ -1133,6 +1166,7 @@ class CgsMcpServer:
             path = f"/api/toolkits/{slug}/run"
         elif tool_name in (
             "halosight_camels_export",
+            "halosight_galax_run",
             "halosight_jwst_nebular_analyze",
             "halosight_maps_render",
             "halosight_maps_fits",
@@ -1140,6 +1174,7 @@ class CgsMcpServer:
         ):
             endpoint_map = {
                 "halosight_camels_export": "/api/camels/export",
+                "halosight_galax_run": "/api/toolkits/galax/run",
                 "halosight_jwst_nebular_analyze": "/api/jwst-nebular/analyze",
                 "halosight_maps_render": "/api/maps/render",
                 "halosight_maps_fits": "/api/maps/fits",

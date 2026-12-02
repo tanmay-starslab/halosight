@@ -18,6 +18,7 @@ const TOOLKIT_CATALOG_IDS = new Set([
   'trident-yt',
   'swift',
   'galpy-gala',
+  'galax',
   'bagpipes-toolkit',
   'ppxf-toolkit',
   'prospector-toolkit',
