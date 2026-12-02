@@ -1,4 +1,5 @@
 import { hashSeed } from '../utils/sharedHelpers';
+import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import {
   API_BASE,
   computeAzimuthalProfileLocal,
@@ -2229,14 +2230,13 @@ export class AnalysisView {
     this.el.className = 'analysis-root';
 
     this.onBrushKeyDownBound = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      if (document.querySelector('.modal-backdrop.open, .ion-zoom-backdrop.open, .palette-backdrop.open')) {
-        return;
-      }
+      if (e.key !== 'Escape' || e.defaultPrevented || hasOpenModalOverlay()) return;
       const st = selectionStore.get();
       if (st.subsets.length > 0) {
+        consumeEscapeEvent(e);
         selectionStore.clearAll();
       } else if (st.activeTool !== 'pointer') {
+        consumeEscapeEvent(e);
         selectionStore.setTool('pointer');
       }
     };

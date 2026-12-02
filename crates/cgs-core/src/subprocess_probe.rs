@@ -128,18 +128,37 @@ pub fn run_bounded_command_until(
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
 ) -> Result<BoundedProbeOutput, BoundedProbeError> {
+    run_bounded_command_until_with_stdin(cmd, None, deadline, max_stdout_bytes, max_stderr_bytes)
+}
+
+/// Spawn `cmd` with optional `stdin_bytes` piped asynchronously, draining stdout/stderr
+/// up to bounded limits and enforcing `deadline`.
+pub fn run_bounded_command_until_with_stdin(
+    cmd: &mut Command,
+    stdin_bytes: Option<Vec<u8>>,
+    deadline: Instant,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<BoundedProbeOutput, BoundedProbeError> {
+    use std::io::Write;
+
     if Instant::now() >= deadline {
         return Err(BoundedProbeError::Timeout);
     }
 
     let capture_stdout = max_stdout_bytes > 0;
     let capture_stderr = max_stderr_bytes > 0;
+    let has_stdin = stdin_bytes.is_some();
 
     #[cfg(unix)]
     cmd.process_group(0);
 
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(if has_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(if capture_stdout {
             Stdio::piped()
         } else {
@@ -152,6 +171,14 @@ pub fn run_bounded_command_until(
         })
         .spawn()
         .map_err(BoundedProbeError::Spawn)?;
+
+    if let (Some(bytes), Some(mut stdin_pipe)) = (stdin_bytes, child.stdin.take()) {
+        thread::spawn(move || {
+            let _ = stdin_pipe.write_all(&bytes);
+            let _ = stdin_pipe.flush();
+            // Dropping `stdin_pipe` closes EOF cleanly for the child process.
+        });
+    }
 
     let child_pgid = child.id();
 
@@ -241,6 +268,26 @@ pub fn run_bounded_command_timeout(
     )
 }
 
+/// Convenience wrapper around [`run_bounded_command_until_with_stdin`] using a relative `timeout`.
+pub fn run_bounded_command_with_stdin_timeout(
+    cmd: &mut Command,
+    stdin_bytes: Vec<u8>,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<BoundedProbeOutput, BoundedProbeError> {
+    if timeout.is_zero() {
+        return Err(BoundedProbeError::Timeout);
+    }
+    run_bounded_command_until_with_stdin(
+        cmd,
+        Some(stdin_bytes),
+        Instant::now() + timeout,
+        max_stdout_bytes,
+        max_stderr_bytes,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,5 +348,26 @@ mod tests {
             start.elapsed() < Duration::from_secs(3),
             "descendant holding stdout pipe open must not defeat deadline"
         );
+    }
+
+    #[test]
+    fn pipes_stdin_payload_cleanly_without_temp_files() {
+        let mut cmd = Command::new("python3");
+        cmd.args([
+            "-c",
+            "import json, sys; d = json.load(sys.stdin); print(json.dumps({'sum': sum(d['vals'])}))",
+        ]);
+        let payload = br#"{"vals":[10,20,12]}"#.to_vec();
+        let out = run_bounded_command_with_stdin_timeout(
+            &mut cmd,
+            payload,
+            Duration::from_secs(5),
+            1024,
+            1024,
+        )
+        .expect("stdin pipe should succeed");
+        assert!(out.status.success());
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["sum"], 42);
     }
 }

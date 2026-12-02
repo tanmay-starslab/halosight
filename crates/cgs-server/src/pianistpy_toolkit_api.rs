@@ -12,9 +12,51 @@ use axum::{
     Json,
 };
 use cgs_core::pianistpy_toolkit::{
-    detect_local_pianistpy_bridge, run_pianistpy_toolkit, PianistpyToolkitRequest,
-    PianistpyToolkitResult,
+    detect_local_pianistpy_bridge, pianistpy_presets, run_pianistpy_toolkit,
+    PianistpyToolkitRequest, PianistpyToolkitResult,
 };
+
+fn merge_json_objects(base: &mut serde_json::Value, overlay: serde_json::Value) {
+    match (base, overlay) {
+        (serde_json::Value::Object(base_map), serde_json::Value::Object(overlay_map)) => {
+            for (k, v) in overlay_map {
+                if let Some(existing) = base_map.get_mut(&k) {
+                    if existing.is_object() && v.is_object() {
+                        merge_json_objects(existing, v);
+                    } else {
+                        *existing = v;
+                    }
+                } else {
+                    base_map.insert(k, v);
+                }
+            }
+        }
+        (base_slot, other) => {
+            *base_slot = other;
+        }
+    }
+}
+
+fn resolve_pianistpy_request(raw: serde_json::Value) -> Result<PianistpyToolkitRequest, String> {
+    if !raw.is_object() {
+        return Err("pianistpy request body must be a JSON object".to_string());
+    }
+    let base_req = raw
+        .get("preset_id")
+        .and_then(|v| v.as_str())
+        .and_then(|id| {
+            pianistpy_presets()
+                .into_iter()
+                .find(|p| p.id == id)
+                .map(|p| p.request)
+        })
+        .unwrap_or_default();
+    let mut merged = serde_json::to_value(base_req)
+        .map_err(|e| format!("failed to serialize pianistpy preset base: {e}"))?;
+    merge_json_objects(&mut merged, raw);
+    serde_json::from_value::<PianistpyToolkitRequest>(merged)
+        .map_err(|e| format!("invalid pianistpy request payload: {e}"))
+}
 
 /// `GET /api/toolkits/pianistpy/status`
 pub async fn pianistpy_status_handler() -> Response {
@@ -30,7 +72,17 @@ pub async fn pianistpy_status_handler() -> Response {
 }
 
 /// `POST /api/toolkits/pianistpy/run`
-pub async fn pianistpy_run_handler(Json(req): Json<PianistpyToolkitRequest>) -> Response {
+pub async fn pianistpy_run_handler(Json(raw): Json<serde_json::Value>) -> Response {
+    let req = match resolve_pianistpy_request(raw) {
+        Ok(req) => req,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
     let res = tokio::task::spawn_blocking(move || -> Result<PianistpyToolkitResult, String> {
         run_pianistpy_toolkit(&req)
     })
@@ -113,6 +165,23 @@ mod tests {
         assert!(virial > 0.75 && virial < 1.30);
         assert!(val["run_pianistpy_py"].as_str().unwrap().contains("PIANISTpy"));
         assert!(val["bibtex"].as_str().unwrap().contains("ChiangPIANISTpy"));
+
+        // 1b. Preset-only JSON payload expands preset physics parameters (not defaults)
+        let preset_only_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/pianistpy/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "preset_id": "cuspy_dehnen_cuddeford" }).to_string(),
+            ))
+            .unwrap();
+        let preset_only_resp = app.clone().oneshot(preset_only_req).await.unwrap();
+        assert_eq!(preset_only_resp.status(), StatusCode::OK);
+        let po_bytes = preset_only_resp.into_body().collect().await.unwrap().to_bytes();
+        let po_val: serde_json::Value = serde_json::from_slice(&po_bytes).unwrap();
+        assert_eq!(po_val["preset_id"], "cuspy_dehnen_cuddeford");
+        assert_eq!(po_val["profile"], "dehnen");
+        assert_eq!(po_val["anisotropy"], "cuddeford");
 
         // 2. Invalid requests return 400 BAD_REQUEST
         for invalid_body in [

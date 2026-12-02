@@ -1,6 +1,6 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
-import { escapeHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -1260,7 +1260,10 @@ export class GrbAfterglowModal {
       ctx.restore();
       ctx.fillStyle = th.amber;
       ctx.font = `600 10px ${UI_MONO}`;
-      ctx.fillText(`t_j = ${fmtDays(d.t_jet_days)}`.replace('t_j', 'tj'), Math.min(padL + pw - 78, xj + 4), padT + 14);
+      drawMathText(ctx, `t_{j} = ${fmtDays(d.t_jet_days)}`, Math.min(padL + pw - 78, xj + 4), padT + 14, {
+        color: th.amber,
+        align: 'left',
+      });
     }
 
     // Vertical SED epoch marker
