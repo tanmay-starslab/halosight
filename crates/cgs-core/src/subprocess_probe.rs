@@ -6,8 +6,11 @@
 //! (~64 KiB) can never deadlock, while capping buffered RAM strictly at `max_*_bytes`.
 
 use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus, Stdio};
-use std::thread::{self, JoinHandle};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// Default stdout cap for toolkit status probes (64 KiB).
@@ -33,17 +36,42 @@ pub enum BoundedProbeError {
     Timeout,
 }
 
+#[cfg(unix)]
+fn terminate_process_group(pgid: u32) {
+    // POSIX `kill(-pgid, SIGKILL)`: signals every process in the child's isolated
+    // process group (created via `CommandExt::process_group(0)`), closing any
+    // stdout/stderr pipe descriptors inherited by descendants.
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    if let Ok(pgid_i32) = i32::try_from(pgid) {
+        if pgid_i32 > 1 {
+            // SAFETY: Calling POSIX `kill` with a negative process-group ID (`-pgid`)
+            // and `SIGKILL` (9) for a process group we spawned via `process_group(0)`
+            // has no memory-safety invariants and cannot affect PID 0 or 1 (`pgid_i32 > 1`).
+            unsafe {
+                let _ = kill(-pgid_i32, SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_process_group(_pgid: u32) {}
+
 fn drain_pipe_bounded<R: Read + Send + 'static>(
     mut pipe: R,
     limit: usize,
-) -> JoinHandle<io::Result<(Vec<u8>, bool)>> {
+) -> mpsc::Receiver<io::Result<(Vec<u8>, bool)>> {
+    let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 8192];
         let mut truncated = false;
-        loop {
+        let res = loop {
             match pipe.read(&mut chunk) {
-                Ok(0) => break,
+                Ok(0) => break Ok((buf, truncated)),
                 Ok(n) => {
                     let remaining = limit.saturating_sub(buf.len());
                     if remaining > 0 {
@@ -57,11 +85,31 @@ fn drain_pipe_bounded<R: Read + Send + 'static>(
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+                Err(e) => break Err(e),
             }
-        }
-        Ok((buf, truncated))
-    })
+        };
+        let _ = tx.send(res);
+    });
+    rx
+}
+
+fn recv_pipe_until(
+    rx: Option<mpsc::Receiver<io::Result<(Vec<u8>, bool)>>>,
+    deadline: Instant,
+    stream_name: &str,
+) -> Result<(Vec<u8>, bool), BoundedProbeError> {
+    let Some(rx) = rx else {
+        return Ok((Vec::new(), false));
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(Ok(pair)) => Ok(pair),
+        Ok(Err(e)) => Err(BoundedProbeError::Io(e)),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(BoundedProbeError::Timeout),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(BoundedProbeError::Io(io::Error::other(
+            format!("{stream_name} reader thread terminated unexpectedly"),
+        ))),
+    }
 }
 
 /// Execute `cmd` with a hard wall-clock `deadline`, concurrently draining stdout/stderr
@@ -69,7 +117,8 @@ fn drain_pipe_bounded<R: Read + Send + 'static>(
 ///
 /// Passing `0` for `max_stdout_bytes` or `max_stderr_bytes` redirects that stream to
 /// `Stdio::null()`. Always closes stdin (`Stdio::null()`). Kills and reaps the child
-/// process if `deadline` expires.
+/// process (and its process group on Unix) if `deadline` expires, including when a
+/// descendant process keeps stdout/stderr open after the direct child exits.
 pub fn run_bounded_command_until(
     cmd: &mut Command,
     deadline: Instant,
@@ -82,6 +131,9 @@ pub fn run_bounded_command_until(
 
     let capture_stdout = max_stdout_bytes > 0;
     let capture_stderr = max_stderr_bytes > 0;
+
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = cmd
         .stdin(Stdio::null())
@@ -98,7 +150,9 @@ pub fn run_bounded_command_until(
         .spawn()
         .map_err(BoundedProbeError::Spawn)?;
 
-    let stdout_handle = if capture_stdout {
+    let child_pgid = child.id();
+
+    let stdout_rx = if capture_stdout {
         child
             .stdout
             .take()
@@ -106,7 +160,7 @@ pub fn run_bounded_command_until(
     } else {
         None
     };
-    let stderr_handle = if capture_stderr {
+    let stderr_rx = if capture_stderr {
         child
             .stderr
             .take()
@@ -122,6 +176,7 @@ pub fn run_bounded_command_until(
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
+                    terminate_process_group(child_pgid);
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(BoundedProbeError::Timeout);
@@ -132,6 +187,7 @@ pub fn run_bounded_command_until(
                 }
             }
             Err(e) => {
+                terminate_process_group(child_pgid);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(BoundedProbeError::Io(e));
@@ -139,30 +195,20 @@ pub fn run_bounded_command_until(
         }
     };
 
-    let (stdout, stdout_truncated) = match stdout_handle {
-        Some(h) => match h.join() {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(e)) => return Err(BoundedProbeError::Io(e)),
-            Err(_) => {
-                return Err(BoundedProbeError::Io(io::Error::other(
-                    "stdout reader thread panicked",
-                )))
-            }
-        },
-        None => (Vec::new(), false),
+    let (stdout, stdout_truncated) = match recv_pipe_until(stdout_rx, deadline, "stdout") {
+        Ok(pair) => pair,
+        Err(err) => {
+            terminate_process_group(child_pgid);
+            return Err(err);
+        }
     };
 
-    let (stderr, stderr_truncated) = match stderr_handle {
-        Some(h) => match h.join() {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(e)) => return Err(BoundedProbeError::Io(e)),
-            Err(_) => {
-                return Err(BoundedProbeError::Io(io::Error::other(
-                    "stderr reader thread panicked",
-                )))
-            }
-        },
-        None => (Vec::new(), false),
+    let (stderr, stderr_truncated) = match recv_pipe_until(stderr_rx, deadline, "stderr") {
+        Ok(pair) => pair,
+        Err(err) => {
+            terminate_process_group(child_pgid);
+            return Err(err);
+        }
     };
 
     Ok(BoundedProbeOutput {
@@ -236,5 +282,21 @@ mod tests {
         assert!(out.stdout_truncated);
         assert_eq!(out.stderr.len(), 1024);
         assert!(out.stderr_truncated);
+    }
+
+    #[test]
+    fn enforces_timeout_when_descendant_holds_stdout_open() {
+        let mut cmd = Command::new("python3");
+        cmd.args([
+            "-c",
+            "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']); sys.stdout.write('parent-done\\n'); sys.stdout.flush()",
+        ]);
+        let start = Instant::now();
+        let res = run_bounded_command_timeout(&mut cmd, Duration::from_millis(250), 1024, 1024);
+        assert!(matches!(res, Err(BoundedProbeError::Timeout)));
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "descendant holding stdout pipe open must not defeat deadline"
+        );
     }
 }
