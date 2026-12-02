@@ -26,6 +26,7 @@ export const LABS_HUB_CATEGORIES: readonly LabsHubCategoryMeta[] = [
 
 export type LabHubActionKey =
   | 'onOpenVoigtLab'
+  | 'onOpenUpstreamSpecPipeline'
   | 'onOpenVoigtfitToolkit'
   | 'onOpenVpfitToolkit'
   | 'onOpenCloudyToolkit'
@@ -218,6 +219,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'explainer',
     keywords: ['voigt', 'aod', 'column density', 'line fitting', 'cos', 'absorber'],
+  },
+  {
+    id: 'upstream-spec-pipeline',
+    actionKey: 'onOpenUpstreamSpecPipeline',
+    title: 'Upstream Spectroscopy Pipeline',
+    description: '5-step pipeline on real FITS/HDF5/ASCII spectra using Trident, linetools, VoigtFit, rbcodes, pyigm, and PIANISTpy.',
+    category: 'cgm-spectroscopy',
+    icon: 'explainer',
+    keywords: ['upstream', 'fits', 'x1d', 'spec1d', 'trident', 'linetools', 'voigtfit', 'rbcodes', 'pyigm', 'pianistpy', 'continuum', 'optical-depth', 'spectroscopy'],
   },
   {
     id: 'voigtfit',

@@ -1,0 +1,636 @@
+//! Axum HTTP handlers for Phase B2: Real Upstream Absorption Spectroscopy Pipeline Wrapper.
+//!
+//! Endpoints:
+//! - `GET  /api/upstream-spec/status`        — Probes real installed versions of `trident`,
+//!   `linetools`, `VoigtFit`, `rbcodes`, `pyigm`, `pianistpy`, and `astropy`.
+//! - `POST /api/upstream-spec/load-spectrum` — Path-confined loader for real local FITS
+//!   (`x1d`/`spec1d`/1D WCS/table), HDF5, or ASCII/CSV/TSV spectra returning
+//!   `{wave_a, flux, err, continuum, snr_median, metadata}`.
+//! - `POST /api/upstream-spec/run-step`      — Executes step-by-step spectroscopy operations
+//!   (`continuum_fit`, `line_id`, `aodm`, `voigt_fit`, `trident_ray`, `pianist_ew`) using
+//!   the real installed upstream Python package when available, with explicit
+//!   `engine_mode: "upstream" | "builtin_preview"` provenance and reproducible Python script.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use axum::{
+    extract::{Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
+
+use crate::AppState;
+
+const WORKER_TIMEOUT: Duration = Duration::from_secs(60);
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_SPECTRUM_FILE_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB
+const MAX_SPECTRUM_PIXELS: usize = 32_768;
+
+const ALLOWED_STEPS: &[&str] = &[
+    "continuum_fit",
+    "line_id",
+    "aodm",
+    "voigt_fit",
+    "trident_ray",
+    "pianist_ew",
+];
+
+#[derive(Debug, Deserialize, Default)]
+pub struct StatusQuery {
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct LoadSpectrumRequest {
+    pub path: String,
+    #[serde(default)]
+    pub hdu: Option<serde_json::Value>,
+    #[serde(default)]
+    pub max_points: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RunStepRequest {
+    pub step: String,
+    pub wave_a: Vec<f64>,
+    pub flux: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub err: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuum: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    // Continuum fit params
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poly_order: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigma_low: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigma_high: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_iter: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<String>,
+    // Line ID / AODM / Voigt / Trident / PIANIST params
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_abs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snr_threshold: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub velocity_tol_kms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ion_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_wave_a: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f_osc: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gamma_s_inv: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v_min_kms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v_max_kms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_components: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fwhm_kms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_n: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b_kms: Option<f64>,
+}
+
+fn status_cache() -> &'static Mutex<Option<(Instant, serde_json::Value)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, serde_json::Value)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn locate_worker_script() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("CGS_UPSTREAM_SPEC_WORKER") {
+        let p = PathBuf::from(env_path.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let mut candidates = vec![
+        PathBuf::from("scripts/upstream_spec_worker.py"),
+        PathBuf::from("../scripts/upstream_spec_worker.py"),
+        PathBuf::from("../../scripts/upstream_spec_worker.py"),
+    ];
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    candidates.push(manifest_dir.join("../../scripts/upstream_spec_worker.py"));
+    candidates.into_iter().find(|c| c.is_file())
+}
+
+fn is_allowed_spectrum_extension(path: &Path) -> bool {
+    let lower_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if lower_name.ends_with(".fits.gz") {
+        return true;
+    }
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("fits" | "fit" | "fts" | "csv" | "tsv" | "txt" | "dat" | "asc" | "ascii" | "h5" | "hdf5")
+    )
+}
+
+async fn invoke_worker(
+    flag: &str,
+    stdin_payload: Option<Vec<u8>>,
+) -> Result<serde_json::Value, (StatusCode, String)> {
+    let script = locate_worker_script().ok_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Unable to locate scripts/upstream_spec_worker.py".to_string(),
+        )
+    })?;
+
+    let python_bin = std::env::var("CGS_PYTHON_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "python3".to_string());
+
+    let mut cmd = tokio::process::Command::new(&python_bin);
+    cmd.arg(&script)
+        .arg(flag)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to launch upstream spectroscopy worker: {e}"),
+        )
+    })?;
+
+    if let Some(bytes) = stdin_payload {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&bytes).await.map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to write request payload to worker: {e}"),
+                )
+            })?;
+            drop(stdin);
+        }
+    } else {
+        drop(child.stdin.take());
+    }
+
+    let output = tokio::time::timeout(WORKER_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                "Upstream spectroscopy worker timed out".to_string(),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Upstream spectroscopy worker failed: {e}"),
+            )
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("Upstream spectroscopy worker exited with error")
+            .trim()
+            .to_string();
+        let code = if msg.starts_with("ValueError:") || msg.starts_with("FileNotFoundError:") {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        return Err((code, msg));
+    }
+
+    serde_json::from_slice(&output.stdout).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Invalid JSON returned by upstream spectroscopy worker: {e}"),
+        )
+    })
+}
+
+fn validate_run_step_request(req: &RunStepRequest) -> Result<(), String> {
+    let step = req.step.trim().to_ascii_lowercase();
+    if !ALLOWED_STEPS.contains(&step.as_str()) {
+        return Err(format!(
+            "Unsupported step '{}'. Expected one of: {}",
+            req.step,
+            ALLOWED_STEPS.join(", ")
+        ));
+    }
+    if req.wave_a.len() < 4 {
+        return Err("`wave_a` must contain at least 4 pixels".to_string());
+    }
+    if req.wave_a.len() > MAX_SPECTRUM_PIXELS {
+        return Err(format!(
+            "`wave_a` exceeds maximum allowed length of {MAX_SPECTRUM_PIXELS} pixels"
+        ));
+    }
+    if req.wave_a.len() != req.flux.len() {
+        return Err("`wave_a` and `flux` must have identical lengths".to_string());
+    }
+    if let Some(ref err) = req.err {
+        if err.len() != req.wave_a.len() {
+            return Err("`err` must match `wave_a` length".to_string());
+        }
+    }
+    if let Some(ref cont) = req.continuum {
+        if cont.len() != req.wave_a.len() {
+            return Err("`continuum` must match `wave_a` length".to_string());
+        }
+    }
+    if !req.wave_a.iter().all(|v| v.is_finite() && *v > 0.0) {
+        return Err("`wave_a` values must be finite and positive".to_string());
+    }
+    if !req.flux.iter().all(|v| v.is_finite()) {
+        return Err("`flux` values must be finite".to_string());
+    }
+    if let Some(order) = req.poly_order {
+        if order > 9 {
+            return Err("`poly_order` must be in 0..=9".to_string());
+        }
+    }
+    if let Some(n_comp) = req.n_components {
+        if !(1..=3).contains(&n_comp) {
+            return Err("`n_components` must be in 1..=3".to_string());
+        }
+    }
+    if let (Some(vmin), Some(vmax)) = (req.v_min_kms, req.v_max_kms) {
+        if !vmin.is_finite() || !vmax.is_finite() || vmin >= vmax {
+            return Err("`v_min_kms` must be strictly less than `v_max_kms`".to_string());
+        }
+    }
+    if let Some(rw) = req.rest_wave_a {
+        if !rw.is_finite() || rw <= 0.0 {
+            return Err("`rest_wave_a` must be positive and finite".to_string());
+        }
+    }
+    if let Some(f) = req.f_osc {
+        if !f.is_finite() || f <= 0.0 {
+            return Err("`f_osc` must be positive and finite".to_string());
+        }
+    }
+    if let Some(z) = req.z_abs {
+        if !z.is_finite() || z < -0.5 || z > 20.0 {
+            return Err("`z_abs` must be finite and within [-0.5, 20.0]".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// `GET /api/upstream-spec/status`
+pub async fn upstream_spec_status_handler(Query(query): Query<StatusQuery>) -> Response {
+    if !query.refresh {
+        if let Ok(guard) = status_cache().lock() {
+            if let Some((ts, ref cached)) = *guard {
+                if ts.elapsed() < STATUS_CACHE_TTL {
+                    return (StatusCode::OK, Json(cached.clone())).into_response();
+                }
+            }
+        }
+    }
+
+    match invoke_worker("--status", None).await {
+        Ok(val) => {
+            if let Ok(mut guard) = status_cache().lock() {
+                *guard = Some((Instant::now(), val.clone()));
+            }
+            (StatusCode::OK, Json(val)).into_response()
+        }
+        Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
+    }
+}
+
+/// `POST /api/upstream-spec/load-spectrum`
+pub async fn upstream_spec_load_spectrum_handler(
+    State(state): State<AppState>,
+    Json(req): Json<LoadSpectrumRequest>,
+) -> Response {
+    let raw_path = req.path.trim().to_string();
+    if raw_path.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "`path` must not be empty" })),
+        )
+            .into_response();
+    }
+
+    let cache_root = state.cache.root().to_path_buf();
+    let canonical = match tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let roots = crate::security::allowed_data_roots(Some(&cache_root), true);
+        let canon = crate::security::validate_confined_local_path(&raw_path, &roots, true)?;
+        if !is_allowed_spectrum_extension(&canon) {
+            let label = crate::security::sanitized_path_label(&canon);
+            return Err(format!(
+                "Unsupported spectrum file extension for '{label}'. Allowed: FITS, HDF5, CSV, TSV, TXT, DAT, ASCII"
+            ));
+        }
+        let meta = std::fs::metadata(&canon).map_err(|_| {
+            let label = crate::security::sanitized_path_label(&canon);
+            format!("Spectrum file '{label}' is not accessible")
+        })?;
+        if !meta.is_file() {
+            return Err("Spectrum path must point to a regular file".to_string());
+        }
+        if meta.len() > MAX_SPECTRUM_FILE_BYTES {
+            return Err(format!(
+                "Spectrum file exceeds maximum size of {} MiB",
+                MAX_SPECTRUM_FILE_BYTES / (1024 * 1024)
+            ));
+        }
+        Ok(canon)
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Path validation failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let worker_req = serde_json::json!({
+        "path": canonical.to_string_lossy(),
+        "hdu": req.hdu,
+        "max_points": req.max_points.unwrap_or(4096).clamp(128, 16_384),
+    });
+    let payload_bytes = match serde_json::to_vec(&worker_req) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Failed to serialize worker request: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    match invoke_worker("--load-spectrum", Some(payload_bytes)).await {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
+    }
+}
+
+/// `POST /api/upstream-spec/run-step`
+pub async fn upstream_spec_run_step_handler(Json(req): Json<RunStepRequest>) -> Response {
+    if let Err(msg) = validate_run_step_request(&req) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
+
+    let payload_bytes = match serde_json::to_vec(&req) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Failed to serialize step request: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    match invoke_worker("--run-step", Some(payload_bytes)).await {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{build_router, AppState};
+    use axum::{
+        body::Body,
+        http::{header, Request, StatusCode},
+    };
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn make_test_app() -> (axum::Router, std::path::PathBuf) {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-upstream-spec-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        (build_router(state), tmp)
+    }
+
+    fn write_sample_csv(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("sample_qso_ovi.csv");
+        let mut out = String::from("wave_a,flux,err\n");
+        let obs_center = 1031.9261 * 1.226;
+        for i in 0..120 {
+            let w = obs_center - 4.0 + (i as f64) * (8.0 / 119.0);
+            let dv = 299792.458 * (w - obs_center) / obs_center;
+            let cont = 1.0 + 0.03 * ((w - obs_center) / 4.0);
+            let tau = 1.15 * (-(dv / 32.0).powi(2)).exp();
+            let flux = cont * (-tau).exp();
+            let err = 0.035;
+            out.push_str(&format!("{w:.5},{flux:.6},{err:.4}\n"));
+        }
+        std::fs::write(&path, out).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn api_upstream_spec_status_load_and_pipeline_steps() {
+        let (app, tmp) = make_test_app();
+
+        // 1. GET /api/upstream-spec/status probes all 7 packages
+        let status_req = Request::builder()
+            .method("GET")
+            .uri("/api/upstream-spec/status")
+            .body(Body::empty())
+            .unwrap();
+        let status_resp = app.clone().oneshot(status_req).await.unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
+        let status_val: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
+        for pkg in [
+            "trident",
+            "linetools",
+            "VoigtFit",
+            "rbcodes",
+            "pyigm",
+            "pianistpy",
+            "astropy",
+        ] {
+            assert!(
+                status_val["packages"].get(pkg).is_some(),
+                "Missing package probe entry for {pkg}"
+            );
+        }
+        assert_eq!(status_val["total_packages_count"], 7);
+
+        // 2. POST /api/upstream-spec/load-spectrum with real CSV file inside allowed roots
+        let csv_path = write_sample_csv(&tmp);
+        let load_req = Request::builder()
+            .method("POST")
+            .uri("/api/upstream-spec/load-spectrum")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "path": csv_path.to_string_lossy() }).to_string(),
+            ))
+            .unwrap();
+        let load_resp = app.clone().oneshot(load_req).await.unwrap();
+        assert_eq!(load_resp.status(), StatusCode::OK);
+        let load_bytes = load_resp.into_body().collect().await.unwrap().to_bytes();
+        let spec: serde_json::Value = serde_json::from_slice(&load_bytes).unwrap();
+        assert_eq!(spec["wave_a"].as_array().unwrap().len(), 120);
+        assert_eq!(spec["flux"].as_array().unwrap().len(), 120);
+        assert_eq!(spec["err"].as_array().unwrap().len(), 120);
+        assert_eq!(spec["continuum"].as_array().unwrap().len(), 120);
+        assert!(spec["snr_median"].as_f64().unwrap() > 10.0);
+        assert_eq!(spec["metadata"]["filename"], "sample_qso_ovi.csv");
+
+        // 3. Path confinement & validation rejections -> 400 BAD_REQUEST
+        for bad_path in [
+            "",
+            "../etc/passwd",
+            "/etc/passwd",
+            "-flag.csv",
+            "bad\0name.csv",
+        ] {
+            let bad_req = Request::builder()
+                .method("POST")
+                .uri("/api/upstream-spec/load-spectrum")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::json!({ "path": bad_path }).to_string()))
+                .unwrap();
+            let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+            assert_eq!(
+                bad_resp.status(),
+                StatusCode::BAD_REQUEST,
+                "Expected 400 for path '{bad_path}'"
+            );
+        }
+
+        // Disallowed extension inside allowed root -> 400
+        let bad_ext_file = tmp.join("not_a_spectrum.sh");
+        std::fs::write(&bad_ext_file, "#!/bin/sh\necho hi\n").unwrap();
+        let bad_ext_req = Request::builder()
+            .method("POST")
+            .uri("/api/upstream-spec/load-spectrum")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "path": bad_ext_file.to_string_lossy() }).to_string(),
+            ))
+            .unwrap();
+        let bad_ext_resp = app.clone().oneshot(bad_ext_req).await.unwrap();
+        assert_eq!(bad_ext_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 4. POST /api/upstream-spec/run-step across all 6 pipeline steps
+        for step in [
+            "continuum_fit",
+            "line_id",
+            "aodm",
+            "voigt_fit",
+            "trident_ray",
+            "pianist_ew",
+        ] {
+            let step_body = serde_json::json!({
+                "step": step,
+                "wave_a": spec["wave_a"],
+                "flux": spec["flux"],
+                "err": spec["err"],
+                "continuum": spec["continuum"],
+                "filename": "sample_qso_ovi.csv",
+                "z_abs": 0.226,
+                "ion_name": "O VI 1031.93",
+                "rest_wave_a": 1031.9261,
+                "f_osc": 0.13254,
+                "gamma_s_inv": 4.149e8,
+                "v_min_kms": -150.0,
+                "v_max_kms": 150.0,
+                "n_components": 1,
+                "fwhm_kms": 17.0
+            });
+            let step_req = Request::builder()
+                .method("POST")
+                .uri("/api/upstream-spec/run-step")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(step_body.to_string()))
+                .unwrap();
+            let step_resp = app.clone().oneshot(step_req).await.unwrap();
+            assert_eq!(
+                step_resp.status(),
+                StatusCode::OK,
+                "Step '{step}' did not return 200 OK"
+            );
+            let step_bytes = step_resp.into_body().collect().await.unwrap().to_bytes();
+            let out: serde_json::Value = serde_json::from_slice(&step_bytes).unwrap();
+            assert_eq!(out["step"], step);
+            let mode = out["engine_mode"].as_str().unwrap();
+            assert!(
+                mode == "upstream" || mode == "builtin_preview",
+                "Unexpected engine_mode '{mode}' for {step}"
+            );
+            assert!(
+                !out["python_script"].as_str().unwrap_or("").is_empty(),
+                "python_script missing for {step}"
+            );
+            assert_eq!(
+                out["plot"]["x_values"].as_array().unwrap().len(),
+                out["plot"]["residual"].as_array().unwrap().len()
+            );
+        }
+
+        // 5. Invalid run-step payloads -> 400 BAD_REQUEST
+        for bad_step in [
+            serde_json::json!({ "step": "unknown_step", "wave_a": [1,2,3,4], "flux": [1,1,1,1] }),
+            serde_json::json!({ "step": "aodm", "wave_a": [1,2], "flux": [1,1] }),
+            serde_json::json!({ "step": "aodm", "wave_a": [1,2,3,4], "flux": [1,1,1] }),
+            serde_json::json!({ "step": "aodm", "wave_a": [1,2,3,4], "flux": [1,1,1,1], "v_min_kms": 100.0, "v_max_kms": -100.0 }),
+        ] {
+            let bad_req = Request::builder()
+                .method("POST")
+                .uri("/api/upstream-spec/run-step")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(bad_step.to_string()))
+                .unwrap();
+            let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+            assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

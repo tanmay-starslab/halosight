@@ -53,6 +53,7 @@ export interface TopHeaderActions {
   onOpenFrbTomography?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenUpstreamSpecPipeline?: () => void;
   onOpenBlindFinder?: () => void;
   onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
@@ -1001,6 +1002,9 @@ export class TopHeader {
         break;
       case 'open-voigt-lab':
         this.actions.onOpenVoigtLab?.();
+        break;
+      case 'open-upstream-spec-pipeline':
+        this.actions.onOpenUpstreamSpecPipeline?.();
         break;
       case 'open-blind-finder':
         this.actions.onOpenBlindFinder?.();

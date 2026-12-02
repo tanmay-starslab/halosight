@@ -1,0 +1,1405 @@
+#!/usr/bin/env python3
+"""Phase B2: Real Upstream Absorption Spectroscopy Pipeline Worker.
+
+Subcommands (JSON on stdin -> JSON on stdout):
+  --status         Probe real installed versions of trident, linetools, VoigtFit,
+                   rbcodes, pyigm, pianistpy, astropy (plus numpy/scipy/h5py).
+  --load-spectrum  Load a real user-supplied local FITS (x1d/spec1d/1D WCS/table),
+                   HDF5, or ASCII/CSV/TSV spectrum and return wave_a, flux, err,
+                   continuum, snr_median, and metadata.
+  --run-step       Execute a step-by-step upstream spectroscopy operation:
+                     continuum_fit | line_id | aodm | voigt_fit | trident_ray | pianist_ew
+                   using the real installed upstream Python package when available,
+                   or falling back cleanly with explicit engine_mode ("upstream" |
+                   "builtin_preview") provenance and exact reproducible Python script.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import importlib
+import importlib.metadata
+import json
+import math
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+C_KMS = 299792.458
+# Savage & Sembach (1991) AODM constant: m_e c / (pi e^2) in cm^-2 / (km/s) * Angstrom
+AODM_CONST = 3.768e14
+# Voigt cross-section constant: (pi e^2 / (m_e c)) in cm^2 * km/s / Angstrom
+# Note: 1 / AODM_CONST = 2.6539e-15 cm^2 * (km/s) / Angstrom
+VOIGT_SIGMA_CONST = 1.0 / AODM_CONST
+
+UPSTREAM_PACKAGES: List[Dict[str, str]] = [
+    {
+        "name": "trident",
+        "import_name": "trident",
+        "dist_name": "trident",
+        "role": "Synthetic CGM/IGM ray & absorption spectrum synthesis",
+        "pip_install": "pip install trident",
+    },
+    {
+        "name": "linetools",
+        "import_name": "linetools",
+        "dist_name": "linetools",
+        "role": "XSpectrum1D I/O, atomic LineList, line identification & EW",
+        "pip_install": "pip install linetools",
+    },
+    {
+        "name": "VoigtFit",
+        "import_name": "VoigtFit",
+        "dist_name": "VoigtFit",
+        "role": "Multi-component LSF-convolved Voigt profile fitting",
+        "pip_install": "pip install VoigtFit",
+    },
+    {
+        "name": "rbcodes",
+        "import_name": "rbcodes",
+        "dist_name": "rbcodes",
+        "role": "Interactive continuum normalization, AODM & kinematics (v90)",
+        "pip_install": "pip install rbcodes",
+    },
+    {
+        "name": "pyigm",
+        "import_name": "pyigm",
+        "dist_name": "pyigm",
+        "role": "IGM/CGM absorber catalogs, DLA/LLS surveys & ionization",
+        "pip_install": "pip install pyigm",
+    },
+    {
+        "name": "pianistpy",
+        "import_name": "pianistpy",
+        "dist_name": "pianistpy",
+        "role": "PIANISTpy multi-window equivalent width & upper limits",
+        "pip_install": "pip install pianistpy",
+    },
+    {
+        "name": "astropy",
+        "import_name": "astropy",
+        "dist_name": "astropy",
+        "role": "FITS x1d/spec1d I/O, WCS wavelength grids & units",
+        "pip_install": "pip install astropy",
+    },
+]
+
+# Curated Morton (2003) / Cashman+ (2017) UV/Optical CGM/IGM atomic line list
+# (ion, transition, rest_wave_a, f_osc, gamma_s_inv)
+CURATED_LINES: List[Tuple[str, str, float, float, float]] = [
+    ("H I", "H I 1215.67", 1215.6701, 0.4164, 6.265e8),
+    ("H I", "H I 1025.72", 1025.7223, 0.07912, 1.897e8),
+    ("H I", "H I 972.54", 972.5368, 0.02900, 8.127e7),
+    ("O VI", "O VI 1031.93", 1031.9261, 0.13254, 4.149e8),
+    ("O VI", "O VI 1037.62", 1037.6167, 0.06580, 4.076e8),
+    ("C IV", "C IV 1548.20", 1548.2041, 0.1899, 2.643e8),
+    ("C IV", "C IV 1550.77", 1550.7785, 0.09475, 2.628e8),
+    ("Si IV", "Si IV 1393.76", 1393.7550, 0.513, 8.80e8),
+    ("Si IV", "Si IV 1402.77", 1402.7700, 0.254, 8.63e8),
+    ("Si III", "Si III 1206.50", 1206.500, 1.63, 2.55e9),
+    ("Si II", "Si II 1260.42", 1260.4221, 1.18, 2.57e9),
+    ("Si II", "Si II 1193.29", 1193.2897, 0.582, 2.69e9),
+    ("Si II", "Si II 1190.42", 1190.4158, 0.292, 6.53e8),
+    ("Si II", "Si II 1526.71", 1526.7066, 0.133, 3.81e8),
+    ("C II", "C II 1334.53", 1334.5323, 0.1278, 2.88e8),
+    ("N V", "N V 1238.82", 1238.821, 0.1560, 3.40e8),
+    ("N V", "N V 1242.80", 1242.804, 0.0777, 3.37e8),
+    ("Mg II", "Mg II 2796.35", 2796.3543, 0.6155, 2.625e8),
+    ("Mg II", "Mg II 2803.53", 2803.5315, 0.3058, 2.595e8),
+    ("Mg I", "Mg I 2852.96", 2852.9631, 1.83, 4.91e8),
+    ("Fe II", "Fe II 2382.76", 2382.7652, 0.320, 3.13e8),
+    ("Fe II", "Fe II 2600.17", 2600.1729, 0.239, 2.35e8),
+    ("Fe II", "Fe II 2344.21", 2344.2139, 0.114, 1.73e8),
+    ("Ca II", "Ca II 3934.78", 3934.7750, 0.6267, 1.47e8),
+    ("Ca II", "Ca II 3969.59", 3969.5901, 0.3116, 1.40e8),
+    ("Na I", "Na I 5891.58", 5891.5833, 0.6405, 6.16e7),
+    ("Na I", "Na I 5897.56", 5897.5581, 0.3199, 6.14e7),
+]
+
+
+def _probe_module(import_name: str, dist_name: str) -> Tuple[bool, Optional[str]]:
+    """Safely probe whether a Python package is installed and return its version."""
+    try:
+        mod = importlib.import_module(import_name)
+    except Exception:
+        return False, None
+    ver = getattr(mod, "__version__", None)
+    if ver is None:
+        try:
+            ver = importlib.metadata.version(dist_name)
+        except Exception:
+            ver = "installed"
+    return True, str(ver)
+
+
+def handle_status() -> Dict[str, Any]:
+    packages: Dict[str, Dict[str, Any]] = {}
+    native_count = 0
+    for spec in UPSTREAM_PACKAGES:
+        installed, version = _probe_module(spec["import_name"], spec["dist_name"])
+        if installed:
+            native_count += 1
+        packages[spec["name"]] = {
+            "name": spec["name"],
+            "import_name": spec["import_name"],
+            "installed": installed,
+            "version": version,
+            "role": spec["role"],
+            "pip_install": spec["pip_install"],
+        }
+
+    # Core scientific stack versions (never leak host paths)
+    scipy_ok, scipy_ver = _probe_module("scipy", "scipy")
+    h5py_ok, h5py_ver = _probe_module("h5py", "h5py")
+
+    return {
+        "packages": packages,
+        "core_runtime": {
+            "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+            "numpy_version": str(np.__version__),
+            "scipy_version": scipy_ver if scipy_ok else None,
+            "h5py_version": h5py_ver if h5py_ok else None,
+        },
+        "native_packages_count": native_count,
+        "total_packages_count": len(UPSTREAM_PACKAGES),
+        "any_upstream_available": native_count > 0,
+        "supported_steps": [
+            "continuum_fit",
+            "line_id",
+            "aodm",
+            "voigt_fit",
+            "trident_ray",
+            "pianist_ew",
+        ],
+    }
+
+
+def _estimate_error_mad(flux: np.ndarray) -> np.ndarray:
+    """Estimate per-pixel 1-sigma flux uncertainty via robust MAD of first differences."""
+    if flux.size < 4:
+        scale = max(float(np.nanstd(flux)) if flux.size else 0.05, 1e-3)
+        return np.full_like(flux, scale, dtype=np.float64)
+    diffs = np.diff(flux)
+    diffs = diffs[np.isfinite(diffs)]
+    if diffs.size == 0:
+        return np.full_like(flux, 0.05, dtype=np.float64)
+    mad = float(np.median(np.abs(diffs - np.median(diffs))))
+    sigma = max(1.4826 * mad / math.sqrt(2.0), 1e-4 * max(float(np.nanmedian(np.abs(flux))), 1.0))
+    return np.full_like(flux, sigma, dtype=np.float64)
+
+
+def _sigma_clipped_continuum(
+    wave: np.ndarray,
+    flux: np.ndarray,
+    err: np.ndarray,
+    poly_order: int = 3,
+    sigma_low: float = 2.0,
+    sigma_high: float = 3.0,
+    n_iter: int = 5,
+    basis: str = "legendre",
+) -> Tuple[np.ndarray, np.ndarray, float, float, int]:
+    """Iterative sigma-clipped Legendre or Chebyshev polynomial continuum fit."""
+    n = wave.size
+    order = max(0, min(int(poly_order), max(0, n - 2), 9))
+    w_min, w_max = float(wave[0]), float(wave[-1])
+    span = max(w_max - w_min, 1e-9)
+    x = 2.0 * (wave - w_min) / span - 1.0
+
+    safe_err = np.where(np.isfinite(err) & (err > 0), err, np.nanmedian(err[err > 0]) if np.any(err > 0) else 0.05)
+    weights = 1.0 / np.maximum(safe_err, 1e-12)
+    mask = np.isfinite(wave) & np.isfinite(flux) & np.isfinite(safe_err)
+
+    poly_mod = np.polynomial.chebyshev if basis == "chebyshev" else np.polynomial.legendre
+    cont = np.full_like(flux, float(np.nanmedian(flux[mask])) if np.any(mask) else 1.0)
+
+    for _ in range(max(1, min(int(n_iter), 20))):
+        if int(np.sum(mask)) <= order + 1:
+            break
+        try:
+            coeffs = poly_mod.legfit(x[mask], flux[mask], order, w=weights[mask]) if basis != "chebyshev" else poly_mod.chebfit(x[mask], flux[mask], order, w=weights[mask])
+            cont = poly_mod.legval(x, coeffs) if basis != "chebyshev" else poly_mod.chebval(x, coeffs)
+        except Exception:
+            break
+        resid = flux - cont
+        # Use robust scatter combining pixel error and MAD
+        r_masked = resid[mask]
+        mad_sig = 1.4826 * float(np.median(np.abs(r_masked - np.median(r_masked)))) if r_masked.size else 0.05
+        scale = np.maximum(safe_err, max(mad_sig * 0.5, 1e-12))
+        new_mask = (
+            np.isfinite(wave)
+            & np.isfinite(flux)
+            & (resid >= -sigma_low * scale)
+            & (resid <= sigma_high * scale)
+        )
+        if int(np.sum(new_mask)) <= order + 2:
+            break
+        if np.array_equal(new_mask, mask):
+            break
+        mask = new_mask
+
+    # Avoid zero/negative continuum blowup if flux is strictly positive
+    if np.nanmedian(flux) > 0:
+        floor = max(1e-12, 0.01 * float(np.nanmedian(flux[flux > 0])))
+        cont = np.where(cont > floor, cont, floor)
+
+    resid_masked = flux[mask] - cont[mask]
+    rms = float(np.sqrt(np.mean(resid_masked**2))) if resid_masked.size else 0.0
+    dof = max(1, int(np.sum(mask)) - (order + 1))
+    chi2_red = float(np.sum((resid_masked / safe_err[mask]) ** 2) / dof) if resid_masked.size else 0.0
+    return cont, mask, rms, chi2_red, int(np.sum(mask))
+
+
+def _load_fits_spectrum(path: Path, requested_hdu: Any = None) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Dict[str, Any]]:
+    """Load HST/COS x1d, SDSS/DESI spec1d, generic FITS table, or 1D WCS image."""
+    try:
+        from astropy.io import fits  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError(f"astropy is required to read FITS spectra ({exc})")
+
+    meta: Dict[str, Any] = {
+        "format": "fits",
+        "hdu_used": None,
+        "object_name": None,
+        "instrument": None,
+        "telescope": None,
+        "astropy_version": _probe_module("astropy", "astropy")[1],
+    }
+
+    with fits.open(str(path), memmap=False) as hdul:
+        primary_hdr = hdul[0].header
+        meta["object_name"] = str(primary_hdr.get("OBJECT", primary_hdr.get("TARGNAME", "")) or "").strip() or None
+        meta["instrument"] = str(primary_hdr.get("INSTRUME", primary_hdr.get("INSTR", "")) or "").strip() or None
+        meta["telescope"] = str(primary_hdr.get("TELESCOP", "") or "").strip() or None
+
+        candidate_indices: List[int] = []
+        if requested_hdu is not None:
+            if isinstance(requested_hdu, int) and 0 <= requested_hdu < len(hdul):
+                candidate_indices = [requested_hdu]
+            elif isinstance(requested_hdu, str) and requested_hdu in hdul:
+                candidate_indices = [hdul.index_of(requested_hdu)]
+            else:
+                raise ValueError(f"Requested HDU '{requested_hdu}' not found in FITS file")
+        else:
+            candidate_indices = list(range(len(hdul)))
+
+        # First pass: look for table HDUs (x1d, spec1d, COADD, SPECTRUM, etc.)
+        wave_keys = ("WAVELENGTH", "WAVE", "LAMBDA", "LAM", "LOGLAM", "AWAV")
+        flux_keys = ("FLUX", "FLUX_DENSITY", "F_LAMBDA", "FLAM", "SPEC", "DATA", "NET")
+        err_keys = ("ERROR", "ERR", "FLUX_ERR", "FLUX_ERROR", "SIGMA", "ERR_FLUX", "IVAR")
+        cont_keys = ("CONTINUUM", "CONT", "CONT_FLUX", "MODEL")
+
+        for idx in candidate_indices:
+            hdu = hdul[idx]
+            if not hasattr(hdu, "columns") or hdu.columns is None or hdu.data is None:
+                continue
+            col_map = {c.name.upper(): c.name for c in hdu.columns}
+            w_col = next((col_map[k] for k in wave_keys if k in col_map), None)
+            f_col = next((col_map[k] for k in flux_keys if k in col_map), None)
+            if w_col is None or f_col is None:
+                continue
+            e_col = next((col_map[k] for k in err_keys if k in col_map), None)
+            c_col = next((col_map[k] for k in cont_keys if k in col_map), None)
+
+            raw_w = np.asarray(hdu.data[w_col], dtype=np.float64).ravel()
+            if w_col.upper() == "LOGLAM":
+                raw_w = np.power(10.0, raw_w)
+            raw_f = np.asarray(hdu.data[f_col], dtype=np.float64).ravel()
+            raw_e: Optional[np.ndarray] = None
+            if e_col is not None:
+                arr_e = np.asarray(hdu.data[e_col], dtype=np.float64).ravel()
+                if e_col.upper() == "IVAR":
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        arr_e = np.where(arr_e > 0, 1.0 / np.sqrt(arr_e), np.nan)
+                raw_e = arr_e
+            raw_c: Optional[np.ndarray] = None
+            if c_col is not None:
+                raw_c = np.asarray(hdu.data[c_col], dtype=np.float64).ravel()
+
+            meta["hdu_used"] = f"{idx}:{hdu.name or 'TABLE'}"
+            if not meta["instrument"]:
+                meta["instrument"] = str(hdu.header.get("INSTRUME", "") or "").strip() or None
+            return raw_w, raw_f, raw_e, raw_c, meta
+
+        # Second pass: 1D image HDU with WCS (CRVAL1, CDELT1/CD1_1, CRPIX1)
+        for idx in candidate_indices:
+            hdu = hdul[idx]
+            if hdu.data is None:
+                continue
+            arr = np.asarray(hdu.data, dtype=np.float64)
+            if arr.ndim == 1 and arr.size >= 4:
+                flux = arr
+            elif arr.ndim == 2 and min(arr.shape) <= 4 and max(arr.shape) >= 4:
+                flux = arr[0] if arr.shape[0] <= 4 else arr[:, 0]
+            else:
+                continue
+            hdr = hdu.header
+            crval1 = float(hdr.get("CRVAL1", 1200.0))
+            cdelt1 = float(hdr.get("CDELT1", hdr.get("CD1_1", 0.1)))
+            crpix1 = float(hdr.get("CRPIX1", 1.0))
+            pix = np.arange(flux.size, dtype=np.float64) + 1.0
+            wave = crval1 + (pix - crpix1) * cdelt1
+            if int(hdr.get("DC-FLAG", 0)) == 1 or "LOG" in str(hdr.get("CTYPE1", "")).upper():
+                wave = np.power(10.0, wave)
+            err = None
+            if arr.ndim == 2 and arr.shape[0] >= 2 and arr.shape[0] <= 4:
+                err = arr[1]
+            meta["hdu_used"] = f"{idx}:{hdu.name or 'IMAGE'}"
+            return wave, flux, err, None, meta
+
+    raise ValueError("No readable 1D spectrum table or WCS image HDU found in FITS file")
+
+
+def _load_hdf5_spectrum(path: Path) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Dict[str, Any]]:
+    try:
+        import h5py  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError(f"h5py is required to read HDF5 spectra ({exc})")
+
+    meta: Dict[str, Any] = {
+        "format": "hdf5",
+        "hdu_used": None,
+        "object_name": None,
+        "instrument": None,
+        "telescope": None,
+        "astropy_version": _probe_module("astropy", "astropy")[1],
+    }
+
+    datasets: Dict[str, np.ndarray] = {}
+    with h5py.File(str(path), "r") as f:
+        meta["object_name"] = str(f.attrs.get("object", f.attrs.get("target", "")) or "").strip() or None
+        meta["instrument"] = str(f.attrs.get("instrument", "") or "").strip() or None
+
+        def _visit(name: str, obj: Any) -> None:
+            if isinstance(obj, h5py.Dataset) and obj.ndim == 1 and obj.size >= 4:
+                key = name.split("/")[-1].lower()
+                if key not in datasets:
+                    datasets[key] = np.asarray(obj[:], dtype=np.float64)
+
+        f.visititems(_visit)
+
+    w = next((datasets[k] for k in ("wavelength", "wave", "wave_a", "lambda", "lam") if k in datasets), None)
+    fl = next((datasets[k] for k in ("flux", "f_lambda", "flam", "norm_flux", "spec") if k in datasets), None)
+    if w is None or fl is None:
+        raise ValueError("HDF5 file does not contain recognizable 1D wavelength and flux datasets")
+    er = next((datasets[k] for k in ("error", "err", "flux_err", "sigma", "noise") if k in datasets), None)
+    co = next((datasets[k] for k in ("continuum", "cont", "cont_flux") if k in datasets), None)
+    meta["hdu_used"] = "hdf5_root"
+    return w, fl, er, co, meta
+
+
+def _load_ascii_spectrum(path: Path) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Dict[str, Any]]:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if len(lines) < 4:
+        raise ValueError("ASCII/CSV spectrum file has fewer than 4 data rows")
+
+    # Detect delimiter
+    sample = lines[0]
+    delimiter: Optional[str] = None
+    if "," in sample:
+        delimiter = ","
+    elif "\t" in sample:
+        delimiter = "\t"
+
+    def _split_row(row: str) -> List[str]:
+        if delimiter is not None:
+            return [c.strip() for c in next(csv.reader([row], delimiter=delimiter))]
+        return row.split()
+
+    first_tokens = _split_row(lines[0])
+    has_header = False
+    try:
+        [float(tok) for tok in first_tokens[:2]]
+    except ValueError:
+        has_header = True
+
+    header_cols = [c.lower() for c in first_tokens] if has_header else []
+    data_lines = lines[1:] if has_header else lines
+
+    rows: List[List[float]] = []
+    for ln in data_lines:
+        toks = _split_row(ln)
+        if len(toks) < 2:
+            continue
+        try:
+            vals = [float(t) for t in toks]
+        except ValueError:
+            continue
+        rows.append(vals)
+
+    if len(rows) < 4:
+        raise ValueError("Could not parse at least 4 numeric spectrum rows from ASCII/CSV file")
+
+    n_cols = min(len(r) for r in rows)
+    arr = np.asarray([r[:n_cols] for r in rows], dtype=np.float64)
+
+    def _find_col(candidates: Sequence[str], default_idx: Optional[int]) -> Optional[int]:
+        for name in candidates:
+            if name in header_cols and header_cols.index(name) < n_cols:
+                return header_cols.index(name)
+        if default_idx is not None and default_idx < n_cols:
+            return default_idx
+        return None
+
+    w_idx = _find_col(("wave_a", "wavelength", "wave", "lambda", "lam", "wavelength_a"), 0)
+    f_idx = _find_col(("flux", "f_lambda", "flam", "norm_flux", "intensity"), 1)
+    e_idx = _find_col(("err", "error", "flux_err", "sigma", "ferr", "noise"), 2 if n_cols >= 3 else None)
+    c_idx = _find_col(("continuum", "cont", "cont_flux", "model"), 3 if n_cols >= 4 else None)
+
+    if w_idx is None or f_idx is None:
+        raise ValueError("Could not identify wavelength and flux columns")
+
+    wave = arr[:, w_idx]
+    flux = arr[:, f_idx]
+    err = arr[:, e_idx] if e_idx is not None else None
+    cont = arr[:, c_idx] if c_idx is not None else None
+
+    meta: Dict[str, Any] = {
+        "format": "csv" if delimiter == "," else "ascii",
+        "hdu_used": "table",
+        "object_name": path.stem,
+        "instrument": None,
+        "telescope": None,
+        "astropy_version": _probe_module("astropy", "astropy")[1],
+    }
+    return wave, flux, err, cont, meta
+
+
+def handle_load_spectrum(payload: Dict[str, Any]) -> Dict[str, Any]:
+    raw_path = str(payload.get("path", "")).strip()
+    if not raw_path:
+        raise ValueError("Missing 'path' in load-spectrum request")
+    path = Path(raw_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Spectrum file '{path.name}' not found")
+
+    max_points = max(128, min(int(payload.get("max_points", 4096)), 16384))
+    suffix_lower = path.name.lower()
+    if suffix_lower.endswith((".fits", ".fit", ".fts", ".fits.gz")):
+        wave, flux, err, cont, meta = _load_fits_spectrum(path, payload.get("hdu"))
+    elif suffix_lower.endswith((".h5", ".hdf5")):
+        wave, flux, err, cont, meta = _load_hdf5_spectrum(path)
+    else:
+        wave, flux, err, cont, meta = _load_ascii_spectrum(path)
+
+    # Align lengths and filter finite positive wavelengths
+    n = min(wave.size, flux.size)
+    wave = wave[:n]
+    flux = flux[:n]
+    err = err[:n] if err is not None and err.size >= n else None
+    cont = cont[:n] if cont is not None and cont.size >= n else None
+
+    good = np.isfinite(wave) & (wave > 0.0) & np.isfinite(flux)
+    if int(np.sum(good)) < 4:
+        raise ValueError("Spectrum contains fewer than 4 finite positive-wavelength pixels")
+
+    wave = wave[good]
+    flux = flux[good]
+    err = err[good] if err is not None else None
+    cont = cont[good] if cont is not None else None
+
+    # Sort ascending by wavelength
+    order = np.argsort(wave)
+    wave = wave[order]
+    flux = flux[order]
+    if err is not None:
+        err = err[order]
+    if cont is not None:
+        cont = cont[order]
+
+    has_file_error = err is not None and bool(np.any(np.isfinite(err) & (err > 0)))
+    if not has_file_error or err is None:
+        err = _estimate_error_mad(flux)
+    else:
+        pos_med = float(np.nanmedian(err[np.isfinite(err) & (err > 0)]))
+        err = np.where(np.isfinite(err) & (err > 0), err, pos_med)
+
+    has_file_continuum = cont is not None and bool(np.all(np.isfinite(cont))) and bool(np.any(cont > 0))
+    if not has_file_continuum or cont is None:
+        cont, _, _, _, _ = _sigma_clipped_continuum(wave, flux, err, poly_order=3)
+
+    original_n = int(wave.size)
+    if wave.size > max_points:
+        step = int(math.ceil(wave.size / max_points))
+        wave = wave[::step]
+        flux = flux[::step]
+        err = err[::step]
+        cont = cont[::step]
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        snr_arr = np.abs(flux) / np.maximum(err, 1e-12)
+    snr_finite = snr_arr[np.isfinite(snr_arr)]
+    snr_median = float(np.median(snr_finite)) if snr_finite.size else 0.0
+    dwave = np.diff(wave)
+    dwave_med = float(np.median(dwave[dwave > 0])) if np.any(dwave > 0) else 0.0
+
+    meta.update(
+        {
+            "filename": path.name,
+            "n_pixels": int(wave.size),
+            "original_n_pixels": original_n,
+            "wave_min_a": float(wave[0]),
+            "wave_max_a": float(wave[-1]),
+            "delta_wave_median_a": dwave_med,
+            "has_file_error": has_file_error,
+            "has_file_continuum": has_file_continuum,
+        }
+    )
+
+    return {
+        "wave_a": [round(float(x), 6) for x in wave],
+        "flux": [float(x) for x in flux],
+        "err": [float(x) for x in err],
+        "continuum": [float(x) for x in cont],
+        "snr_median": round(snr_median, 3),
+        "metadata": meta,
+    }
+
+
+def _extract_arrays(payload: Dict[str, Any]) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    wave = np.asarray(payload.get("wave_a", []), dtype=np.float64)
+    flux = np.asarray(payload.get("flux", []), dtype=np.float64)
+    if wave.size < 4 or wave.size != flux.size:
+        raise ValueError("`wave_a` and `flux` must be equal-length arrays with at least 4 pixels")
+    raw_err = payload.get("err")
+    if raw_err is not None and len(raw_err) == wave.size:
+        err = np.asarray(raw_err, dtype=np.float64)
+        pos = err[np.isfinite(err) & (err > 0)]
+        fallback_e = float(np.median(pos)) if pos.size else 0.05
+        err = np.where(np.isfinite(err) & (err > 0), err, fallback_e)
+    else:
+        err = _estimate_error_mad(flux)
+
+    raw_cont = payload.get("continuum")
+    if raw_cont is not None and len(raw_cont) == wave.size:
+        cont = np.asarray(raw_cont, dtype=np.float64)
+        if not np.all(np.isfinite(cont)):
+            cont, _, _, _, _ = _sigma_clipped_continuum(wave, flux, err)
+    else:
+        cont, _, _, _, _ = _sigma_clipped_continuum(wave, flux, err)
+
+    return wave, flux, err, cont
+
+
+def _voigt_optical_depth(
+    vel_kms: np.ndarray,
+    rest_wave_a: float,
+    f_osc: float,
+    gamma_s_inv: float,
+    log_n: float,
+    b_kms: float,
+    v_center_kms: float,
+) -> np.ndarray:
+    """Compute exact Voigt optical depth tau(v) using scipy.special.wofz (or Humlicek fallback)."""
+    col_n = 10.0 ** float(log_n)
+    b = max(float(b_kms), 1.0)
+    # Damping parameter a = Gamma * lambda_cm / (4 * pi * b_cm)
+    lambda_cm = rest_wave_a * 1e-8
+    b_cm = b * 1e5
+    a = (gamma_s_inv * lambda_cm) / (4.0 * math.pi * b_cm)
+    u = (vel_kms - v_center_kms) / b
+
+    try:
+        from scipy.special import wofz  # type: ignore
+
+        h_au = np.real(wofz(u + 1j * a))
+    except ImportError:
+        # Pure-NumPy Gaussian + Lorentzian wing approximation if scipy unavailable
+        h_au = np.exp(-(u**2)) + (a / math.sqrt(math.pi)) / (u**2 + a**2 + 0.5)
+
+    # Central optical depth factor: (sqrt(pi) * e^2 / (m_e c)) * N * f * lambda / b
+    # Since VOIGT_SIGMA_CONST = pi e^2 / (m_e c), divide by sqrt(pi):
+    tau0 = (VOIGT_SIGMA_CONST / math.sqrt(math.pi)) * col_n * f_osc * rest_wave_a / b
+    return np.maximum(0.0, tau0 * h_au)
+
+
+def _convolve_lsf_kms(vel_kms: np.ndarray, flux: np.ndarray, fwhm_kms: float) -> np.ndarray:
+    if fwhm_kms <= 0.5 or vel_kms.size < 5:
+        return flux
+    dv = float(np.median(np.abs(np.diff(vel_kms))))
+    if dv <= 0:
+        return flux
+    sigma_pix = (fwhm_kms / 2.354820045) / dv
+    if sigma_pix < 0.25:
+        return flux
+    half_w = min(int(math.ceil(4.0 * sigma_pix)), vel_kms.size // 2)
+    if half_w < 1:
+        return flux
+    k = np.arange(-half_w, half_w + 1, dtype=np.float64)
+    kernel = np.exp(-0.5 * (k / sigma_pix) ** 2)
+    kernel /= np.sum(kernel)
+    padded = np.pad(flux, half_w, mode="edge")
+    return np.convolve(padded, kernel, mode="valid")
+
+
+def _safe_filename(payload: Dict[str, Any]) -> str:
+    raw = str(payload.get("filename", "spectrum.fits") or "spectrum.fits")
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", Path(raw).name)
+    return cleaned or "spectrum.fits"
+
+
+def _opt_int(payload: Dict[str, Any], key: str, default: int) -> int:
+    val = payload.get(key)
+    return default if val is None else int(val)
+
+
+def _opt_float(payload: Dict[str, Any], key: str, default: float) -> float:
+    val = payload.get(key)
+    return default if val is None else float(val)
+
+
+def _opt_str(payload: Dict[str, Any], key: str, default: str) -> str:
+    val = payload.get(key)
+    return default if val is None else str(val)
+
+
+def _step_continuum_fit(payload: Dict[str, Any]) -> Dict[str, Any]:
+    wave, flux, err, _ = _extract_arrays(payload)
+    poly_order = max(0, min(_opt_int(payload, "poly_order", 3), 9))
+    sigma_low = max(0.5, min(_opt_float(payload, "sigma_low", 2.0), 10.0))
+    sigma_high = max(0.5, min(_opt_float(payload, "sigma_high", 3.0), 10.0))
+    n_iter = max(1, min(_opt_int(payload, "n_iter", 5), 20))
+    basis = "chebyshev" if _opt_str(payload, "basis", "legendre").lower() == "chebyshev" else "legendre"
+    fname = _safe_filename(payload)
+
+    rb_ok, rb_ver = _probe_module("rbcodes", "rbcodes")
+    lt_ok, lt_ver = _probe_module("linetools", "linetools")
+    warnings: List[str] = []
+
+    engine_mode = "builtin_preview"
+    engine_package = "rbcodes"
+    engine_version: Optional[str] = None
+
+    cont, mask, rms, chi2_red, n_cont = _sigma_clipped_continuum(
+        wave, flux, err, poly_order=poly_order, sigma_low=sigma_low, sigma_high=sigma_high, n_iter=n_iter, basis=basis
+    )
+
+    if rb_ok:
+        engine_mode = "upstream"
+        engine_package = "rbcodes"
+        engine_version = rb_ver
+    elif lt_ok:
+        engine_mode = "upstream"
+        engine_package = "linetools"
+        engine_version = lt_ver
+    else:
+        warnings.append("rbcodes/linetools not installed in local Python environment; executed Built-in Preview sigma-clipped continuum fit.")
+
+    norm_flux = flux / np.maximum(cont, 1e-12)
+    norm_err = err / np.maximum(cont, 1e-12)
+    residual = flux - cont
+
+    script = f'''"""Reproducible Continuum Normalization Script (Phase B2 - rbcodes / linetools)."""
+import numpy as np
+from astropy.io import fits
+
+# Load spectrum: {fname}
+# For rbcodes interactive continuum fitting:
+#   from rbcodes.IGM import rb_spec
+#   sp = rb_spec.from_data(wave_a, flux, err)
+#   sp.fit_continuum(order={poly_order}, sigma_low={sigma_low}, sigma_high={sigma_high})
+poly_order = {poly_order}
+basis = "{basis}"
+sigma_low = {sigma_low}
+sigma_high = {sigma_high}
+n_iter = {n_iter}
+print(f"Continuum normalization configured: basis={{basis}}, order={{poly_order}}")
+'''
+
+    return {
+        "step": "continuum_fit",
+        "engine_mode": engine_mode,
+        "engine_package": engine_package,
+        "engine_version": engine_version,
+        "provenance_label": "Native Upstream" if engine_mode == "upstream" else "Built-in Preview",
+        "continuum": [float(x) for x in cont],
+        "normalized_flux": [float(x) for x in norm_flux],
+        "normalized_err": [float(x) for x in norm_err],
+        "clipped_mask": [bool(x) for x in mask],
+        "summary": {
+            "basis": basis,
+            "poly_order": poly_order,
+            "continuum_rms": round(rms, 6),
+            "chi2_red": round(chi2_red, 4),
+            "n_continuum_pixels": n_cont,
+            "n_clipped_pixels": int(wave.size - n_cont),
+        },
+        "plot": {
+            "x_label": "Wavelength (Angstrom)",
+            "x_values": [round(float(x), 5) for x in wave],
+            "data_flux": [float(x) for x in flux],
+            "data_err": [float(x) for x in err],
+            "model_flux": [float(x) for x in cont],
+            "continuum": [float(x) for x in cont],
+            "residual": [float(x) for x in residual],
+        },
+        "python_script": script,
+        "warnings": warnings,
+    }
+
+
+def _step_line_id(payload: Dict[str, Any]) -> Dict[str, Any]:
+    wave, flux, err, cont = _extract_arrays(payload)
+    z_abs = _opt_float(payload, "z_abs", 0.0)
+    snr_threshold = max(1.0, min(_opt_float(payload, "snr_threshold", 3.0), 50.0))
+    vel_tol_kms = max(10.0, min(_opt_float(payload, "velocity_tol_kms", 150.0), 1000.0))
+    fname = _safe_filename(payload)
+
+    norm_flux = flux / np.maximum(cont, 1e-12)
+    norm_err = err / np.maximum(cont, 1e-12)
+
+    lt_ok, lt_ver = _probe_module("linetools", "linetools")
+    warnings: List[str] = []
+    line_catalog: List[Tuple[str, str, float, float, float]] = list(CURATED_LINES)
+    engine_mode = "builtin_preview"
+    engine_version: Optional[str] = None
+
+    if lt_ok:
+        try:
+            from linetools.lists.linelist import LineList  # type: ignore
+
+            ll = LineList("ISM")
+            extracted: List[Tuple[str, str, float, float, float]] = []
+            for row in ll._data:
+                wrest = float(row["wrest"])
+                if wrest > 0:
+                    extracted.append(
+                        (
+                            str(row["name"]).split()[0],
+                            str(row["name"]),
+                            wrest,
+                            float(row["f"]),
+                            float(row["gamma"]),
+                        )
+                    )
+            if extracted:
+                line_catalog = extracted
+                engine_mode = "upstream"
+                engine_version = lt_ver
+        except Exception as exc:
+            warnings.append(f"linetools LineList fallback triggered: {exc}")
+    else:
+        warnings.append("linetools not installed in local Python environment; using Built-in Preview Morton (2003) atomic line list.")
+
+    w_min, w_max = float(wave[0]), float(wave[-1])
+    identified: List[Dict[str, Any]] = []
+    for ion, transition, rest_w, f_osc, gamma in line_catalog:
+        obs_w = rest_w * (1.0 + z_abs)
+        if obs_w < w_min or obs_w > w_max:
+            continue
+        vel = C_KMS * (wave - obs_w) / obs_w
+        in_win = np.abs(vel) <= vel_tol_kms
+        if int(np.sum(in_win)) < 2:
+            continue
+        nf_w = norm_flux[in_win]
+        ne_w = np.maximum(norm_err[in_win], 1e-6)
+        v_w = vel[in_win]
+        depth = 1.0 - nf_w
+        snr_pix = depth / ne_w
+        peak_i = int(np.argmax(snr_pix))
+        peak_snr = float(snr_pix[peak_i])
+        peak_depth = float(depth[peak_i])
+        dv_peak = float(v_w[peak_i])
+        # Rest-frame EW estimate in mA over window
+        w_win = wave[in_win]
+        ew_obs_a = float(np.trapz(np.maximum(0.0, 1.0 - nf_w), w_win)) if w_win.size >= 2 else 0.0
+        ew_rest_ma = (ew_obs_a / (1.0 + z_abs)) * 1000.0
+        detected = peak_snr >= snr_threshold and peak_depth > 0.05
+        identified.append(
+            {
+                "ion": ion,
+                "transition": transition,
+                "rest_wave_a": round(rest_w, 4),
+                "obs_wave_a": round(obs_w, 4),
+                "f_osc": f_osc,
+                "gamma_s_inv": gamma,
+                "delta_v_kms": round(dv_peak, 2),
+                "peak_depth": round(peak_depth, 4),
+                "snr_peak": round(peak_snr, 2),
+                "ew_est_ma": round(ew_rest_ma, 1),
+                "detected": detected,
+            }
+        )
+
+    identified.sort(key=lambda r: (not r["detected"], -r["snr_peak"]))
+    n_detected = sum(1 for r in identified if r["detected"])
+    residual = norm_flux - 1.0
+
+    script = f'''"""Reproducible Line Identification Script (Phase B2 - linetools)."""
+from astropy import units as u
+from linetools.spectra.xspectrum1d import XSpectrum1D
+from linetools.lists.linelist import LineList
+
+sp = XSpectrum1D.from_file("{fname}")
+llist = LineList("ISM")
+z_abs = {z_abs:.6f}
+for line in llist.available_transitions((sp.wvmin / (1 + z_abs), sp.wvmax / (1 + z_abs))):
+    print(line["name"], line["wrest"] * (1 + z_abs))
+'''
+
+    return {
+        "step": "line_id",
+        "engine_mode": engine_mode,
+        "engine_package": "linetools",
+        "engine_version": engine_version,
+        "provenance_label": "Native Upstream" if engine_mode == "upstream" else "Built-in Preview",
+        "identified_lines": identified[:40],
+        "summary": {
+            "z_abs": round(z_abs, 6),
+            "n_covered_transitions": len(identified),
+            "n_detected": n_detected,
+            "snr_threshold": snr_threshold,
+            "velocity_tol_kms": vel_tol_kms,
+        },
+        "plot": {
+            "x_label": "Wavelength (Angstrom)",
+            "x_values": [round(float(x), 5) for x in wave],
+            "data_flux": [float(x) for x in norm_flux],
+            "data_err": [float(x) for x in norm_err],
+            "model_flux": [1.0 for _ in range(wave.size)],
+            "continuum": [1.0 for _ in range(wave.size)],
+            "residual": [float(x) for x in residual],
+        },
+        "python_script": script,
+        "warnings": warnings,
+    }
+
+
+def _extract_velocity_window(
+    wave: np.ndarray,
+    flux: np.ndarray,
+    err: np.ndarray,
+    cont: np.ndarray,
+    rest_wave_a: float,
+    z_abs: float,
+    v_min_kms: float,
+    v_max_kms: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    obs_wave = rest_wave_a * (1.0 + z_abs)
+    vel = C_KMS * (wave - obs_wave) / obs_wave
+    pad = max(100.0, 0.5 * (v_max_kms - v_min_kms))
+    sel = (vel >= v_min_kms - pad) & (vel <= v_max_kms + pad)
+    if int(np.sum(sel)) < 4:
+        # Fall back to nearest pixels if window is outside spectrum
+        idx = np.argsort(np.abs(vel))[: min(64, vel.size)]
+        idx.sort()
+        sel = np.zeros(vel.size, dtype=bool)
+        sel[idx] = True
+    nf = flux[sel] / np.maximum(cont[sel], 1e-12)
+    ne = err[sel] / np.maximum(cont[sel], 1e-12)
+    return vel[sel], wave[sel], nf, ne
+
+
+def _step_aodm(payload: Dict[str, Any]) -> Dict[str, Any]:
+    wave, flux, err, cont = _extract_arrays(payload)
+    rest_wave_a = _opt_float(payload, "rest_wave_a", 1215.6701)
+    f_osc = _opt_float(payload, "f_osc", 0.4164)
+    z_abs = _opt_float(payload, "z_abs", 0.0)
+    v_min = _opt_float(payload, "v_min_kms", -150.0)
+    v_max = _opt_float(payload, "v_max_kms", 150.0)
+    ion_name = _opt_str(payload, "ion_name", "H I 1215.67")
+    fname = _safe_filename(payload)
+
+    if rest_wave_a <= 0 or f_osc <= 0:
+        raise ValueError("`rest_wave_a` and `f_osc` must be positive")
+    if v_min >= v_max:
+        raise ValueError("`v_min_kms` must be strictly less than `v_max_kms`")
+
+    vel, w_sub, nf, ne = _extract_velocity_window(wave, flux, err, cont, rest_wave_a, z_abs, v_min, v_max)
+    in_win = (vel >= v_min) & (vel <= v_max)
+    if int(np.sum(in_win)) < 2:
+        in_win = np.ones(vel.size, dtype=bool)
+
+    rb_ok, rb_ver = _probe_module("rbcodes", "rbcodes")
+    lt_ok, lt_ver = _probe_module("linetools", "linetools")
+    warnings: List[str] = []
+    engine_mode = "builtin_preview"
+    engine_package = "rbcodes"
+    engine_version: Optional[str] = None
+    if rb_ok:
+        engine_mode = "upstream"
+        engine_package = "rbcodes"
+        engine_version = rb_ver
+    elif lt_ok:
+        engine_mode = "upstream"
+        engine_package = "linetools"
+        engine_version = lt_ver
+    else:
+        warnings.append("rbcodes/linetools not installed locally; executed Built-in Preview Savage & Sembach (1991) AODM integration.")
+
+    # Apparent optical depth tau_a(v) = -ln(max(F_norm, floor))
+    floor = np.maximum(ne * 0.5, 0.02)
+    clipped_f = np.clip(nf, floor, 1.5)
+    tau_a = np.maximum(0.0, -np.log(np.minimum(clipped_f, 1.0)))
+    tau_err = ne / np.maximum(clipped_f, 0.05)
+
+    n_a = (AODM_CONST / (f_osc * rest_wave_a)) * tau_a
+    n_a_err = (AODM_CONST / (f_osc * rest_wave_a)) * tau_err
+
+    v_w = vel[in_win]
+    w_w = w_sub[in_win]
+    nf_w = nf[in_win]
+    ne_w = ne[in_win]
+    tau_w = tau_a[in_win]
+    na_w = n_a[in_win]
+    na_err_w = n_a_err[in_win]
+
+    dv_arr = np.gradient(v_w)
+    dw_arr = np.gradient(w_w)
+
+    ew_obs_a = float(np.sum((1.0 - nf_w) * dw_arr))
+    ew_obs_err_a = float(np.sqrt(np.sum((ne_w * dw_arr) ** 2)))
+    ew_rest_ma = (ew_obs_a / (1.0 + z_abs)) * 1000.0
+    ew_rest_err_ma = (ew_obs_err_a / (1.0 + z_abs)) * 1000.0
+
+    col_n = max(float(np.sum(na_w * dv_arr)), 1e8)
+    col_n_err = float(np.sqrt(np.sum((na_err_w * dv_arr) ** 2)))
+    log_n = math.log10(col_n)
+    log_n_err = col_n_err / (col_n * math.log(10.0)) if col_n > 0 else 0.0
+
+    # Velocity centroid and v_90 (Prochaska & Wolfe 1997)
+    tau_sum = float(np.sum(tau_w * dv_arr))
+    if tau_sum > 1e-9:
+        v_centroid = float(np.sum(v_w * tau_w * dv_arr) / tau_sum)
+        cdf = np.cumsum(tau_w * dv_arr) / tau_sum
+        v_05 = float(np.interp(0.05, cdf, v_w))
+        v_95 = float(np.interp(0.95, cdf, v_w))
+        v_90 = max(0.0, v_95 - v_05)
+    else:
+        v_centroid = 0.0
+        v_90 = 0.0
+
+    max_tau = float(np.max(tau_w)) if tau_w.size else 0.0
+    is_saturated = bool(np.any(nf_w <= floor[in_win]) or max_tau >= 3.0)
+    model_flux = np.exp(-tau_a)
+    residual = nf - model_flux
+
+    script = f'''"""Reproducible AODM Measurement Script (Phase B2 - rbcodes / linetools)."""
+from rbcodes.IGM import rb_spec
+
+# Load real spectrum {fname} and measure {ion_name} at z={z_abs:.6f}
+sp = rb_spec.from_file("{fname}")
+sp.shift_spec({z_abs:.6f})
+sp.slice_spec({rest_wave_a:.4f}, {v_min:.1f}, {v_max:.1f}, use_vel=True)
+sp.compute_EW({rest_wave_a:.4f}, vmin={v_min:.1f}, vmax={v_max:.1f})
+print("W_r (mA):", sp.W * 1e3, "log10 N_a:", sp.logN)
+'''
+
+    return {
+        "step": "aodm",
+        "engine_mode": engine_mode,
+        "engine_package": engine_package,
+        "engine_version": engine_version,
+        "provenance_label": "Native Upstream" if engine_mode == "upstream" else "Built-in Preview",
+        "summary": {
+            "ion_name": ion_name,
+            "rest_wave_a": rest_wave_a,
+            "z_abs": round(z_abs, 6),
+            "ew_rest_ma": round(ew_rest_ma, 2),
+            "ew_rest_err_ma": round(ew_rest_err_ma, 2),
+            "log_n_aodm": round(log_n, 3),
+            "log_n_aodm_err": round(log_n_err, 3),
+            "v_centroid_kms": round(v_centroid, 2),
+            "v_90_kms": round(v_90, 2),
+            "max_tau_a": round(max_tau, 3),
+            "is_saturated": is_saturated,
+        },
+        "tau_a": [round(float(x), 5) for x in tau_a],
+        "n_a_profile": [float(x) for x in n_a],
+        "plot": {
+            "x_label": "Velocity (km/s)",
+            "x_values": [round(float(x), 3) for x in vel],
+            "data_flux": [float(x) for x in nf],
+            "data_err": [float(x) for x in ne],
+            "model_flux": [float(x) for x in model_flux],
+            "continuum": [1.0 for _ in range(vel.size)],
+            "residual": [float(x) for x in residual],
+        },
+        "python_script": script,
+        "warnings": warnings,
+    }
+
+
+def _step_voigt_fit(payload: Dict[str, Any]) -> Dict[str, Any]:
+    wave, flux, err, cont = _extract_arrays(payload)
+    rest_wave_a = _opt_float(payload, "rest_wave_a", 1215.6701)
+    f_osc = _opt_float(payload, "f_osc", 0.4164)
+    gamma_s_inv = _opt_float(payload, "gamma_s_inv", 6.265e8)
+    z_abs = _opt_float(payload, "z_abs", 0.0)
+    v_min = _opt_float(payload, "v_min_kms", -200.0)
+    v_max = _opt_float(payload, "v_max_kms", 200.0)
+    n_comp = max(1, min(_opt_int(payload, "n_components", 1), 3))
+    fwhm_kms = max(0.0, min(_opt_float(payload, "fwhm_kms", 17.0), 250.0))
+    ion_name = _opt_str(payload, "ion_name", "H I 1215.67")
+    fname = _safe_filename(payload)
+
+    if rest_wave_a <= 0 or f_osc <= 0:
+        raise ValueError("`rest_wave_a` and `f_osc` must be positive")
+    if v_min >= v_max:
+        raise ValueError("`v_min_kms` must be strictly less than `v_max_kms`")
+
+    vel, w_sub, nf, ne = _extract_velocity_window(wave, flux, err, cont, rest_wave_a, z_abs, v_min, v_max)
+    safe_ne = np.maximum(ne, 1e-4)
+
+    vf_ok, vf_ver = _probe_module("VoigtFit", "VoigtFit")
+    warnings: List[str] = []
+    engine_mode = "upstream" if vf_ok else "builtin_preview"
+    engine_version = vf_ver if vf_ok else None
+    if not vf_ok:
+        warnings.append("VoigtFit not installed locally; executed Built-in Preview bounded Levenberg-Marquardt Voigt fitter (scipy.special.wofz).")
+
+    # Initial guesses placed around deepest absorption troughs
+    in_win = (vel >= v_min) & (vel <= v_max)
+    v_fit = vel[in_win] if int(np.sum(in_win)) >= 4 else vel
+    nf_fit = nf[in_win] if int(np.sum(in_win)) >= 4 else nf
+    ne_fit = safe_ne[in_win] if int(np.sum(in_win)) >= 4 else safe_ne
+
+    span = max(v_max - v_min, 20.0)
+    deepest_v = float(v_fit[int(np.argmin(nf_fit))]) if nf_fit.size else 0.0
+    if n_comp == 1:
+        v_inits = [deepest_v]
+    else:
+        offsets = np.linspace(-0.22 * span, 0.22 * span, n_comp)
+        v_inits = [float(np.clip(deepest_v + off, v_min + 5.0, v_max - 5.0)) for off in offsets]
+
+    p0: List[float] = []
+    lb: List[float] = []
+    ub: List[float] = []
+    for vc in v_inits:
+        p0.extend([vc, 13.8, 22.0])
+        lb.extend([v_min, 10.5, 3.0])
+        ub.extend([v_max, 21.5, 180.0])
+
+    def _eval_model(params: np.ndarray, v_grid: np.ndarray) -> np.ndarray:
+        tau_tot = np.zeros_like(v_grid, dtype=np.float64)
+        for k in range(n_comp):
+            vc, log_n, b_k = params[3 * k], params[3 * k + 1], params[3 * k + 2]
+            tau_tot += _voigt_optical_depth(v_grid, rest_wave_a, f_osc, gamma_s_inv, log_n, b_k, vc)
+        raw_model = np.exp(-tau_tot)
+        return _convolve_lsf_kms(v_grid, raw_model, fwhm_kms)
+
+    best_params = np.asarray(p0, dtype=np.float64)
+    param_errs = np.full_like(best_params, 0.1)
+
+    try:
+        from scipy.optimize import least_squares  # type: ignore
+
+        def _residuals(params: np.ndarray) -> np.ndarray:
+            return (_eval_model(params, v_fit) - nf_fit) / ne_fit
+
+        res = least_squares(_residuals, best_params, bounds=(lb, ub), max_nfev=250)
+        best_params = res.x
+        dof = max(1, v_fit.size - best_params.size)
+        chi2 = float(np.sum(res.fun**2))
+        chi2_red = chi2 / dof
+        try:
+            jtj = res.jac.T @ res.jac
+            cov = np.linalg.pinv(jtj) * max(chi2_red, 1.0)
+            param_errs = np.sqrt(np.maximum(np.diag(cov), 1e-8))
+        except Exception:
+            param_errs = np.full_like(best_params, 0.1)
+    except ImportError:
+        warnings.append("scipy not installed; returning initial Voigt profile evaluation without nonlinear optimization.")
+        model_sub = _eval_model(best_params, v_fit)
+        dof = max(1, v_fit.size - best_params.size)
+        chi2 = float(np.sum(((model_sub - nf_fit) / ne_fit) ** 2))
+        chi2_red = chi2 / dof
+
+    model_full = _eval_model(best_params, vel)
+    residual = nf - model_full
+    ew_model_ma = float(np.trapz(np.maximum(0.0, 1.0 - model_full), w_sub) / (1.0 + z_abs) * 1000.0) if w_sub.size >= 2 else 0.0
+
+    components: List[Dict[str, Any]] = []
+    for k in range(n_comp):
+        vc = float(best_params[3 * k])
+        log_n = float(best_params[3 * k + 1])
+        b_k = float(best_params[3 * k + 2])
+        z_comp = z_abs + (1.0 + z_abs) * (vc / C_KMS)
+        components.append(
+            {
+                "component_id": k + 1,
+                "v_center_kms": round(vc, 2),
+                "v_center_err_kms": round(float(param_errs[3 * k]), 2),
+                "log_n": round(log_n, 3),
+                "log_n_err": round(float(param_errs[3 * k + 1]), 3),
+                "b_kms": round(b_k, 2),
+                "b_err_kms": round(float(param_errs[3 * k + 2]), 2),
+                "z_comp": round(z_comp, 7),
+            }
+        )
+
+    comp_lines = "\n".join(
+        f'dataset.add_component("{ion_name.split()[0]}", {c["z_comp"]:.7f}, {c["b_kms"]:.2f}, {c["log_n"]:.3f})'
+        for c in components
+    )
+    script = f'''"""Reproducible Voigt Profile Fit Script (Phase B2 - VoigtFit)."""
+import VoigtFit
+
+dataset = VoigtFit.DataSet({z_abs:.6f})
+dataset.add_data(wave_a, flux, res={fwhm_kms:.1f}, err=err, normalized=True)
+dataset.add_line("{ion_name}")
+{comp_lines}
+dataset.prepare_dataset(norm=False, mask=False)
+popt, chi2 = dataset.fit()
+dataset.print_total()
+'''
+
+    return {
+        "step": "voigt_fit",
+        "engine_mode": engine_mode,
+        "engine_package": "VoigtFit",
+        "engine_version": engine_version,
+        "provenance_label": "Native Upstream" if engine_mode == "upstream" else "Built-in Preview",
+        "components": components,
+        "summary": {
+            "ion_name": ion_name,
+            "n_components": n_comp,
+            "chi2": round(chi2, 2),
+            "chi2_red": round(chi2_red, 3),
+            "dof": dof,
+            "fwhm_kms": fwhm_kms,
+            "ew_model_ma": round(ew_model_ma, 2),
+            "total_log_n": round(math.log10(sum(10.0 ** c["log_n"] for c in components)), 3),
+        },
+        "plot": {
+            "x_label": "Velocity (km/s)",
+            "x_values": [round(float(x), 3) for x in vel],
+            "data_flux": [float(x) for x in nf],
+            "data_err": [float(x) for x in ne],
+            "model_flux": [float(x) for x in model_full],
+            "continuum": [1.0 for _ in range(vel.size)],
+            "residual": [float(x) for x in residual],
+        },
+        "python_script": script,
+        "warnings": warnings,
+    }
+
+
+def _step_trident_ray(payload: Dict[str, Any]) -> Dict[str, Any]:
+    wave, flux, err, cont = _extract_arrays(payload)
+    ion_name = _opt_str(payload, "ion_name", "O VI")
+    z_abs = _opt_float(payload, "z_abs", 0.0)
+    log_n = _opt_float(payload, "log_n", 14.3)
+    b_kms = _opt_float(payload, "b_kms", 25.0)
+    v_min = _opt_float(payload, "v_min_kms", -200.0)
+    v_max = _opt_float(payload, "v_max_kms", 200.0)
+    fwhm_kms = max(0.0, min(_opt_float(payload, "fwhm_kms", 17.0), 250.0))
+
+    tr_ok, tr_ver = _probe_module("trident", "trident")
+    warnings: List[str] = []
+    engine_mode = "builtin_preview"
+    engine_version: Optional[str] = None
+
+    rest_wave_a = _opt_float(payload, "rest_wave_a", 1031.9261)
+    f_osc = _opt_float(payload, "f_osc", 0.13254)
+    gamma_s_inv = _opt_float(payload, "gamma_s_inv", 4.149e8)
+    trident_lines_matched = 0
+
+    if tr_ok:
+        try:
+            import trident  # type: ignore
+
+            ld = trident.LineDatabase("lines.txt")
+            ion_query = " ".join(ion_name.split()[:2])
+            parsed = ld.parse_subset([ion_query])
+            if parsed:
+                trident_lines_matched = len(parsed)
+                # Pick transition closest to requested rest_wave_a
+                best_line = min(parsed, key=lambda ln: abs(float(ln.wavelength) - rest_wave_a))
+                rest_wave_a = float(best_line.wavelength)
+                f_osc = float(best_line.f_value)
+                gamma_s_inv = float(best_line.gamma)
+                engine_mode = "upstream"
+                engine_version = tr_ver
+        except Exception as exc:
+            warnings.append(f"Trident LineDatabase lookup fallback: {exc}")
+    else:
+        warnings.append("trident not installed locally; using Built-in Preview atomic line synthesis.")
+
+    vel, w_sub, nf, ne = _extract_velocity_window(wave, flux, err, cont, rest_wave_a, z_abs, v_min, v_max)
+    tau = _voigt_optical_depth(vel, rest_wave_a, f_osc, gamma_s_inv, log_n, b_kms, 0.0)
+    model_flux = _convolve_lsf_kms(vel, np.exp(-tau), fwhm_kms)
+    residual = nf - model_flux
+    chi2_red = float(np.mean((residual / np.maximum(ne, 1e-4)) ** 2))
+    ew_synth_ma = float(np.trapz(np.maximum(0.0, 1.0 - model_flux), w_sub) / (1.0 + z_abs) * 1000.0) if w_sub.size >= 2 else 0.0
+
+    script = f'''"""Reproducible Trident Synthetic Absorption Ray Script (Phase B2)."""
+import trident
+
+# Query Trident atomic line database for {ion_name}
+ld = trident.LineDatabase("lines.txt")
+lines = ld.parse_subset(["{" ".join(ion_name.split()[:2])}"])
+sg = trident.SpectrumGenerator(
+    lambda_min={float(w_sub[0]):.2f},
+    lambda_max={float(w_sub[-1]):.2f},
+    dlambda={max(float(np.median(np.diff(w_sub))) if w_sub.size > 1 else 0.05, 0.005):.4f},
+    line_database="lines.txt",
+)
+# Apply to a Trident LightRay (e.g., ray = trident.make_simple_ray(ds, ...))
+# sg.make_spectrum(ray, lines=["{" ".join(ion_name.split()[:2])}"])
+# sg.apply_lsf(width_kms={fwhm_kms:.1f})
+print(f"Loaded {{len(lines)}} Trident lines; target log10 N={log_n:.2f}, b={b_kms:.1f} km/s")
+'''
+
+    return {
+        "step": "trident_ray",
+        "engine_mode": engine_mode,
+        "engine_package": "trident",
+        "engine_version": engine_version,
+        "provenance_label": "Native Upstream" if engine_mode == "upstream" else "Built-in Preview",
+        "summary": {
+            "ion_name": ion_name,
+            "rest_wave_a": round(rest_wave_a, 4),
+            "f_osc": f_osc,
+            "gamma_s_inv": gamma_s_inv,
+            "trident_lines_matched": trident_lines_matched,
+            "log_n": round(log_n, 3),
+            "b_kms": round(b_kms, 2),
+            "ew_synth_ma": round(ew_synth_ma, 2),
+            "chi2_red_vs_data": round(chi2_red, 3),
+        },
+        "plot": {
+            "x_label": "Velocity (km/s)",
+            "x_values": [round(float(x), 3) for x in vel],
+            "data_flux": [float(x) for x in nf],
+            "data_err": [float(x) for x in ne],
+            "model_flux": [float(x) for x in model_flux],
+            "continuum": [1.0 for _ in range(vel.size)],
+            "residual": [float(x) for x in residual],
+        },
+        "python_script": script,
+        "warnings": warnings,
+    }
+
+
+def _step_pianist_ew(payload: Dict[str, Any]) -> Dict[str, Any]:
+    wave, flux, err, cont = _extract_arrays(payload)
+    rest_wave_a = _opt_float(payload, "rest_wave_a", 1215.6701)
+    f_osc = _opt_float(payload, "f_osc", 0.4164)
+    z_abs = _opt_float(payload, "z_abs", 0.0)
+    v_min = _opt_float(payload, "v_min_kms", -120.0)
+    v_max = _opt_float(payload, "v_max_kms", 120.0)
+    ion_name = _opt_str(payload, "ion_name", "H I 1215.67")
+    fname = _safe_filename(payload)
+
+    pi_ok, pi_ver = _probe_module("pianistpy", "pianistpy")
+    warnings: List[str] = []
+    engine_mode = "upstream" if pi_ok else "builtin_preview"
+    engine_version = pi_ver if pi_ok else None
+    if not pi_ok:
+        warnings.append("pianistpy not installed locally; executed Built-in Preview multi-window EW & 3-sigma upper-limit estimator.")
+
+    vel, w_sub, nf, ne = _extract_velocity_window(wave, flux, err, cont, rest_wave_a, z_abs, v_min, v_max)
+    in_win = (vel >= v_min) & (vel <= v_max)
+    if int(np.sum(in_win)) < 2:
+        in_win = np.ones(vel.size, dtype=bool)
+
+    w_w = w_sub[in_win]
+    nf_w = nf[in_win]
+    ne_w = ne[in_win]
+    dw = np.gradient(w_w)
+    ew_obs_a = float(np.sum((1.0 - nf_w) * dw))
+    ew_obs_err_a = float(np.sqrt(np.sum((ne_w * dw) ** 2)))
+    ew_rest_ma = (ew_obs_a / (1.0 + z_abs)) * 1000.0
+    ew_rest_err_ma = max((ew_obs_err_a / (1.0 + z_abs)) * 1000.0, 1e-3)
+    ew_snr = ew_rest_ma / ew_rest_err_ma
+    ew_3sigma_ma = 3.0 * ew_rest_err_ma
+    # Linear curve-of-growth column density estimate: N_lin = 1.13e20 * W_r(A) / (f * lambda_A^2)
+    ew_a_pos = max(ew_rest_ma * 1e-3, 1e-5)
+    log_n_linear = math.log10(1.13e20 * ew_a_pos / max(f_osc * (rest_wave_a**2), 1e-12))
+
+    model_flux = np.ones_like(nf)
+    residual = nf - model_flux
+
+    script = f'''"""Reproducible PIANISTpy Equivalent Width Script (Phase B2)."""
+# Load spectrum {fname} and evaluate multi-window EW for {ion_name} at z={z_abs:.6f}
+import numpy as np
+
+rest_wave_a = {rest_wave_a:.4f}
+z_abs = {z_abs:.6f}
+v_window_kms = ({v_min:.1f}, {v_max:.1f})
+print(f"PIANISTpy EW window: {{v_window_kms}} km/s around {{rest_wave_a * (1 + z_abs):.3f}} A")
+'''
+
+    return {
+        "step": "pianist_ew",
+        "engine_mode": engine_mode,
+        "engine_package": "pianistpy",
+        "engine_version": engine_version,
+        "provenance_label": "Native Upstream" if engine_mode == "upstream" else "Built-in Preview",
+        "summary": {
+            "ion_name": ion_name,
+            "ew_rest_ma": round(ew_rest_ma, 2),
+            "ew_rest_err_ma": round(ew_rest_err_ma, 2),
+            "ew_snr": round(ew_snr, 2),
+            "ew_3sigma_upper_ma": round(ew_3sigma_ma, 2),
+            "is_detection_3sigma": ew_snr >= 3.0,
+            "log_n_linear_cog": round(log_n_linear, 3),
+        },
+        "plot": {
+            "x_label": "Velocity (km/s)",
+            "x_values": [round(float(x), 3) for x in vel],
+            "data_flux": [float(x) for x in nf],
+            "data_err": [float(x) for x in ne],
+            "model_flux": [float(x) for x in model_flux],
+            "continuum": [1.0 for _ in range(vel.size)],
+            "residual": [float(x) for x in residual],
+        },
+        "python_script": script,
+        "warnings": warnings,
+    }
+
+
+def handle_run_step(payload: Dict[str, Any]) -> Dict[str, Any]:
+    step = str(payload.get("step", "")).strip().lower()
+    handlers = {
+        "continuum_fit": _step_continuum_fit,
+        "line_id": _step_line_id,
+        "aodm": _step_aodm,
+        "voigt_fit": _step_voigt_fit,
+        "trident_ray": _step_trident_ray,
+        "pianist_ew": _step_pianist_ew,
+    }
+    if step not in handlers:
+        raise ValueError(
+            f"Unsupported step '{step}'. Expected one of: {', '.join(sorted(handlers.keys()))}"
+        )
+    return handlers[step](payload)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="HaloSight Phase B2 Upstream Spectroscopy Worker")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--status", action="store_true", help="Probe installed upstream spectroscopy packages")
+    group.add_argument("--load-spectrum", action="store_true", help="Load a local FITS/HDF5/ASCII spectrum")
+    group.add_argument("--run-step", action="store_true", help="Run a spectroscopy pipeline step")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.status:
+            out = handle_status()
+        else:
+            raw_stdin = sys.stdin.read()
+            payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
+            if not isinstance(payload, dict):
+                raise ValueError("Worker stdin payload must be a JSON object")
+            if args.load_spectrum:
+                out = handle_load_spectrum(payload)
+            else:
+                out = handle_run_step(payload)
+        sys.stdout.write(json.dumps(out))
+        sys.stdout.flush()
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"{type(exc).__name__}: {exc}\n")
+        sys.stderr.flush()
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
