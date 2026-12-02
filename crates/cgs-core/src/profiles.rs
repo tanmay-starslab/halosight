@@ -446,7 +446,7 @@ fn fast_quantile(vals: &mut [f64], q: f64) -> f64 {
 }
 
 /// Linear-time $O(N)$ quantile extraction on a mutable slice of finite `f32` values.
-#[allow(dead_code)]
+#[cfg(test)]
 fn fast_quantile_f32(vals: &mut [f32], q: f64) -> f64 {
     let n = vals.len();
     if n == 0 {
@@ -1850,6 +1850,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         }
     }
 

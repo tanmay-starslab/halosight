@@ -2290,6 +2290,7 @@ mod tests {
                     cum_egy_kin: vec![0.0],
                     eddington_ratio: vec![0.0],
                 }),
+                element_abundances: None,
             }
         };
 

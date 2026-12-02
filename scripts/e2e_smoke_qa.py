@@ -57,16 +57,16 @@ EXPECTED_WORKFLOW_CATEGORIES = 5
 MAX_HEALTH_RESPONSE_BYTES = 1024 * 1024  # 1 MiB
 DEFAULT_SERVER_URL = "http://127.0.0.1:8790"
 
-
-def validate_base_url(url: str) -> str:
-    """Validate that url uses http:// or https:// and specifies a hostname."""
-    cleaned = url.strip().rstrip("/")
-    parsed = urllib.parse.urlparse(cleaned)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
-        raise ValueError(
-            f"Invalid server URL {url!r}: expected http:// or https:// with a hostname"
-        )
-    return cleaned
+try:
+    from _cgs_http_common import validate_base_url
+except ImportError:
+    try:
+        from scripts._cgs_http_common import validate_base_url
+    except ImportError:
+        _script_dir = str(Path(__file__).resolve().parent)
+        if _script_dir not in sys.path:
+            sys.path.insert(0, _script_dir)
+        from _cgs_http_common import validate_base_url
 
 
 def _origin_tuple(url: str) -> Optional[Tuple[str, str, int]]:

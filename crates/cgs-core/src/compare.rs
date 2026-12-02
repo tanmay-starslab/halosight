@@ -1019,7 +1019,7 @@ fn get_or_build_dft_plan(n: usize) -> Arc<DftPlan1D> {
 
 /// Exact O(N log N) 1D DFT (radix-2 Cooley-Tukey for power-of-two lengths,
 /// cached Bluestein chirp-Z FFT for arbitrary non-power-of-two lengths).
-#[allow(dead_code)]
+#[cfg(test)]
 fn dft_1d(buf: &mut [Complex], inverse: bool) {
     let n = buf.len();
     if n <= 1 {

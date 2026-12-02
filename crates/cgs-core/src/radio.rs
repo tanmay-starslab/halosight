@@ -2142,6 +2142,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         }
     }
 
@@ -2422,6 +2423,7 @@ mod tests {
                 metallicity_zsun: vec![1.0],
             }),
             black_holes: None,
+            element_abundances: None,
         };
 
         let inc_deg = 60.0_f64;

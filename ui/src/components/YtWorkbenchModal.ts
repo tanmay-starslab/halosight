@@ -1,0 +1,1571 @@
+/**
+ * HaloSight Phase B1: Full Native yt Workbench GUI (`YtWorkbenchModal`).
+ *
+ * Step-by-step visual workbench backed by `/api/yt-workbench/*` and the
+ * persistent `scripts/yt_workbench_worker.py` daemon:
+ *   1. Local Dataset Browser (`yt.load()`) & Metadata Inspector
+ *   2. Visual Data Container & `cut_region` / Boolean Builder
+ *   3. AST-Whitelisted `unyt`-Validated Derived Field Editor
+ *   4. Interactive 6-Mode Plot & Hover Readout Canvas (FRB / 1D Profile / Stats)
+ *   5. 1-Click PEP 8 `import yt` Script & Jupyter Notebook Export
+ */
+
+import { API_BASE } from '../api/client';
+import { triggerBlobDownload } from '../lib/exportUtils';
+import { workspaceRouter } from '../state/workspaceRouter';
+import { escapeHtml } from '../utils/mathFormat';
+import { safeFixed } from '../utils/safeFormat';
+
+export const YT_PLOT_MODES = [
+  'slice',
+  'projection',
+  'profile_1d',
+  'phase_2d',
+  'particle',
+  'volume_stats',
+] as const;
+
+export type YtPlotMode = (typeof YT_PLOT_MODES)[number];
+
+export const YT_CONTAINER_KINDS = [
+  'all_data',
+  'sphere',
+  'disk',
+  'box',
+  'ray',
+  'ortho_ray',
+  'cut_region',
+  'boolean',
+] as const;
+
+export type YtContainerKind = (typeof YT_CONTAINER_KINDS)[number];
+
+export const YT_COMPARISON_OPS = ['<', '<=', '>', '>=', '==', '!='] as const;
+export type YtComparisonOp = (typeof YT_COMPARISON_OPS)[number];
+
+export const YT_BOOLEAN_OPS = ['AND', 'OR', 'NOT'] as const;
+export type YtBooleanOp = (typeof YT_BOOLEAN_OPS)[number];
+
+export const YT_COLORMAPS = [
+  'viridis',
+  'inferno',
+  'magma',
+  'plasma',
+  'cividis',
+  'coolwarm',
+  'RdBu_r',
+  'cubehelix',
+] as const;
+
+export interface YtDerivedFieldPreset {
+  id: string;
+  label: string;
+  ftype: string;
+  name: string;
+  formula: string;
+  units: string;
+  aliases: Record<string, [string, string]>;
+}
+
+export const YT_DERIVED_FIELD_PRESETS: readonly YtDerivedFieldPreset[] = [
+  {
+    id: 'thermal_pressure_over_kb',
+    label: 'Thermal Pressure (P / kB)',
+    ftype: 'gas',
+    name: 'thermal_pressure_over_kb',
+    formula: '(rho / (0.6 * m_p)) * T',
+    units: 'K/cm**3',
+    aliases: {
+      rho: ['gas', 'density'],
+      T: ['gas', 'temperature'],
+    },
+  },
+  {
+    id: 'gas_entropy_kev_cm2',
+    label: 'Gas Entropy K (keV cm2)',
+    ftype: 'gas',
+    name: 'gas_entropy_kev_cm2',
+    formula: '(k_B * T) / ((rho / (1.16 * m_p)) ** (2 / 3))',
+    units: 'keV*cm**2',
+    aliases: {
+      rho: ['gas', 'density'],
+      T: ['gas', 'temperature'],
+    },
+  },
+  {
+    id: 'sound_speed_kms',
+    label: 'Adiabatic Sound Speed (km/s)',
+    ftype: 'gas',
+    name: 'sound_speed_kms',
+    formula: 'sqrt((5 / 3) * k_B * T / (0.6 * m_p))',
+    units: 'km/s',
+    aliases: {
+      T: ['gas', 'temperature'],
+    },
+  },
+  {
+    id: 'density_contrast',
+    label: 'Log Density Contrast',
+    ftype: 'gas',
+    name: 'density_contrast',
+    formula: 'log10(maximum(rho / (1e-28 * (m_p / m_p)), 1e-12))',
+    units: 'dimensionless',
+    aliases: {
+      rho: ['gas', 'density'],
+    },
+  },
+];
+
+export interface YtCutCondition {
+  field: [string, string];
+  op: YtComparisonOp;
+  value: number;
+  units: string;
+}
+
+export interface YtContainerAst {
+  kind: YtContainerKind;
+  center?: 'c' | 'max' | 'min' | [number, number, number];
+  center_units?: string;
+  radius?: number;
+  radius_units?: string;
+  normal?: [number, number, number];
+  height?: number;
+  height_units?: string;
+  left_edge?: [number, number, number];
+  right_edge?: [number, number, number];
+  start_point?: [number, number, number];
+  end_point?: [number, number, number];
+  axis?: 'x' | 'y' | 'z';
+  coords?: [number, number];
+  units?: string;
+  source?: YtContainerAst;
+  combinator?: 'and' | 'or';
+  conditions?: YtCutCondition[];
+  op?: YtBooleanOp;
+  children?: YtContainerAst[];
+}
+
+export interface YtDerivedFieldSpec {
+  ftype: string;
+  name: string;
+  formula: string;
+  units: string;
+  aliases: Record<string, [string, string]>;
+  sampling_type: 'local' | 'cell' | 'particle';
+}
+
+export interface YtPlotSpec {
+  mode: YtPlotMode;
+  field: [string, string];
+  axis: 'x' | 'y' | 'z';
+  weight_field?: [string, string] | null;
+  method: 'integrate' | 'mip' | 'sum';
+  colormap: string;
+  log_scale: boolean;
+  resolution: number;
+  x_field?: [string, string];
+  y_field?: [string, string];
+  z_field?: [string, string];
+  n_bins: number;
+  x_log: boolean;
+  y_log: boolean;
+  ptype?: string;
+}
+
+export interface YtExecuteRequest {
+  dataset_id?: string;
+  path?: string;
+  container: YtContainerAst;
+  derived_fields: YtDerivedFieldSpec[];
+  plot: YtPlotSpec;
+}
+
+export interface YtStatusResponse {
+  yt_available: boolean;
+  unyt_available: boolean;
+  yt_version: string | null;
+  unyt_version: string | null;
+  python_executable: string | null;
+  worker_script_available: boolean;
+  supported_frontends: Array<{ code: string; frontend: string; pattern: string }>;
+  install_command: string;
+}
+
+export interface YtBrowseEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size_bytes: number;
+  yt_dataset_hint?: {
+    detected: boolean;
+    code: string;
+    entrypoint_path: string;
+    badge: string;
+  };
+}
+
+export interface YtBrowseResponse {
+  current_path: string;
+  parent_path: string | null;
+  roots: string[];
+  entries: YtBrowseEntry[];
+}
+
+export interface YtDatasetMetadata {
+  dataset_id: string;
+  basename: string;
+  frontend: string;
+  sim_code_label: string;
+  dimensionality: number;
+  geometry: string;
+  cosmological_simulation: boolean;
+  current_redshift: number | null;
+  current_time: { value: number; units: string };
+  domain_left_edge: { values: [number, number, number]; units: string };
+  domain_right_edge: { values: [number, number, number]; units: string };
+  domain_width_kpc: [number, number, number];
+  domain_center_kpc: [number, number, number];
+  field_list: Array<[string, string]>;
+  derived_field_list: Array<[string, string]>;
+  field_catalog: Array<{
+    ftype: string;
+    name: string;
+    units: string;
+    sampling_type: string;
+    is_derived: boolean;
+  }>;
+  particle_types: string[];
+  particle_counts: Record<string, number>;
+  amr_stats: { max_level: number | null; num_grids: number | null };
+}
+
+export interface YtFrbAxesBounds {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+export interface YtFrbPayload {
+  width: number;
+  height: number;
+  values: Array<Array<number | null>>;
+  xmin: number;
+  xmax: number;
+  ymin: number;
+  ymax: number;
+  x_label: string;
+  y_label: string;
+  x_units: string;
+  y_units: string;
+  z_units: string;
+  vmin: number;
+  vmax: number;
+  log_scale: boolean;
+  axes_bounds?: YtFrbAxesBounds;
+}
+
+export interface YtVolumeStatsPayload {
+  cell_count: number;
+  total_mass_msun: number | null;
+  volume_kpc3: number | null;
+  field_min: number;
+  field_max: number;
+  field_mean: number;
+  field_median: number;
+  field_std: number;
+  field_units: string;
+  histogram_edges: number[];
+  histogram_counts: number[];
+}
+
+export interface YtExecuteResponse {
+  dataset_id: string;
+  mode: YtPlotMode;
+  field: [string, string];
+  registered_derived_fields: Array<{
+    field: [string, string];
+    formula: string;
+    units: string;
+    inferred_units: string;
+  }>;
+  png_base64: string | null;
+  frb: YtFrbPayload | null;
+  profile_1d: {
+    x_centers: Array<number | null>;
+    y_values: Array<number | null>;
+    x_label: string;
+    x_units: string;
+    y_label: string;
+    y_units: string;
+  } | null;
+  volume_stats: YtVolumeStatsPayload | null;
+  python_script: string;
+  notebook_json: Record<string, unknown>;
+}
+
+export interface FrbHoverReadout {
+  x: number;
+  y: number;
+  value: number | null;
+  xLabel: string;
+  yLabel: string;
+  xUnits: string;
+  yUnits: string;
+  zUnits: string;
+}
+
+export function defaultYtExecuteRequest(): YtExecuteRequest {
+  return {
+    container: { kind: 'all_data' },
+    derived_fields: [],
+    plot: {
+      mode: 'slice',
+      field: ['gas', 'density'],
+      axis: 'z',
+      weight_field: null,
+      method: 'integrate',
+      colormap: 'viridis',
+      log_scale: true,
+      resolution: 256,
+      x_field: ['gas', 'density'],
+      y_field: ['gas', 'temperature'],
+      z_field: ['gas', 'mass'],
+      n_bins: 64,
+      x_log: true,
+      y_log: true,
+      ptype: 'all',
+    },
+  };
+}
+
+export interface YtPlotControlValues {
+  mode: YtPlotMode;
+  ftype: string;
+  fname: string;
+  axis: 'x' | 'y' | 'z';
+  method: 'integrate' | 'mip' | 'sum';
+  colormap: string;
+  resolution: number;
+}
+
+/** Merge plot control inputs into the active plot spec, syncing `z_field` in `phase_2d` mode. */
+export function applyPlotControlsToSpec(
+  prev: YtPlotSpec,
+  controls: YtPlotControlValues,
+): YtPlotSpec {
+  const selectedField: [string, string] = [controls.ftype, controls.fname];
+  return {
+    ...prev,
+    mode: controls.mode,
+    field: selectedField,
+    ...(controls.mode === 'phase_2d' ? { z_field: selectedField } : {}),
+    axis: controls.axis,
+    method: controls.method,
+    colormap: controls.colormap,
+    resolution: controls.resolution,
+  };
+}
+
+/** Sample a 2D FRB array at normalized canvas coordinates (nx, ny in [0, 1]). */
+export function sampleFrbAtNormalized(
+  frb: YtFrbPayload,
+  nx: number,
+  ny: number,
+): FrbHoverReadout | null {
+  if (!frb || frb.width <= 0 || frb.height <= 0 || frb.values.length === 0) {
+    return null;
+  }
+  let cx: number;
+  let cy: number;
+  const ab = frb.axes_bounds;
+  if (
+    ab &&
+    Number.isFinite(ab.left) &&
+    Number.isFinite(ab.right) &&
+    Number.isFinite(ab.top) &&
+    Number.isFinite(ab.bottom) &&
+    ab.right > ab.left &&
+    ab.bottom > ab.top
+  ) {
+    if (nx < ab.left || nx > ab.right || ny < ab.top || ny > ab.bottom) {
+      return null;
+    }
+    cx = (nx - ab.left) / (ab.right - ab.left);
+    cy = (ny - ab.top) / (ab.bottom - ab.top);
+  } else {
+    cx = Math.max(0, Math.min(1, nx));
+    cy = Math.max(0, Math.min(1, ny));
+  }
+  const col = Math.min(frb.width - 1, Math.floor(cx * frb.width));
+  // Canvas y=0 is top, FRB origin is lower (y=0 bottom)
+  const row = Math.min(frb.height - 1, Math.floor((1 - cy) * frb.height));
+  const rowArr = frb.values[row];
+  const val = rowArr && col < rowArr.length ? rowArr[col] : null;
+  const physX = frb.xmin + cx * (frb.xmax - frb.xmin);
+  const physY = frb.ymin + (1 - cy) * (frb.ymax - frb.ymin);
+  return {
+    x: physX,
+    y: physY,
+    value: val,
+    xLabel: frb.x_label,
+    yLabel: frb.y_label,
+    xUnits: frb.x_units,
+    yUnits: frb.y_units,
+    zUnits: frb.z_units,
+  };
+}
+
+export const YT_WORKBENCH_BIBTEX = `@article{Turk2011yt,
+  author  = {Turk, Matthew J. and Smith, Britton D. and Oishi, Jeffrey S. and Skory, Stephen and Skillman, Samuel W. and Abel, Tom and Norman, Michael L.},
+  title   = {yt: A Multi-code Analysis Toolkit for Astrophysical Simulation Data},
+  journal = {ApJS},
+  year    = {2011},
+  volume  = {192},
+  number  = {1},
+  pages   = {9},
+  doi     = {10.1088/0067-0049/192/1/9}
+}`;
+
+export interface YtWorkbenchModalOptions {
+  onNotify?: (title: string, subtitle?: string) => void;
+  onPopOut?: () => void;
+  onOpenSettings?: () => void;
+}
+
+type StepTabId = 'dataset' | 'container' | 'derived' | 'plot' | 'export';
+
+let ytWorkbenchStylesInjected = false;
+
+function ensureYtWorkbenchStyles(): void {
+  if (ytWorkbenchStylesInjected || typeof document === 'undefined') return;
+  ytWorkbenchStylesInjected = true;
+  if (document.getElementById('yt-workbench-modal-styles')) return;
+  const style = document.createElement('style');
+  style.id = 'yt-workbench-modal-styles';
+  style.textContent = `
+    .ytwb-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: var(--z-modal);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      background: rgba(6, 10, 18, 0.76);
+      backdrop-filter: blur(8px);
+      padding: 18px;
+    }
+    .ytwb-backdrop.open { display: flex; }
+    .ytwb-dialog {
+      width: min(1240px, 96vw);
+      height: min(860px, 92vh);
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-surface, #111827);
+      color: var(--text-primary, #f1f5f9);
+      border: 1px solid var(--border-strong, rgba(148, 163, 184, 0.25));
+      border-radius: 14px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+      overflow: hidden;
+    }
+    .ytwb-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 20px;
+      background: var(--bg-surface-2, #161f30);
+      border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.16));
+    }
+    .ytwb-title-block { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .ytwb-title { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+    .ytwb-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 11.5px; font-weight: 600; padding: 3px 10px; border-radius: 999px;
+      border: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.22));
+      background: var(--bg-canvas, #0b1120); color: var(--text-secondary, #cbd5e1);
+    }
+    .ytwb-pill.ok { border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; }
+    .ytwb-pill.warn { border-color: rgba(245, 158, 11, 0.5); color: #fcd34d; }
+    .ytwb-header-actions { display: flex; align-items: center; gap: 8px; }
+    .ytwb-btn {
+      appearance: none; cursor: pointer;
+      padding: 6px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600;
+      border: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.24));
+      background: var(--bg-surface, #1e293b); color: var(--text-primary, #f1f5f9);
+      transition: background 120ms ease, border-color 120ms ease, transform 90ms ease;
+    }
+    .ytwb-btn:hover { background: var(--bg-hover, #273549); }
+    .ytwb-btn:focus-visible { outline: 2px solid var(--accent-primary, #38bdf8); outline-offset: 2px; }
+    .ytwb-btn-primary {
+      background: var(--accent-primary, #0284c7); border-color: transparent; color: #ffffff;
+    }
+    .ytwb-btn-primary:hover { background: #0369a1; }
+    .ytwb-btn-sm { padding: 4px 9px; font-size: 11.5px; }
+    .ytwb-tabs {
+      display: flex; gap: 6px; padding: 10px 20px;
+      background: var(--bg-surface, #111827);
+      border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.16));
+      overflow-x: auto;
+    }
+    .ytwb-tab {
+      appearance: none; cursor: pointer;
+      padding: 7px 14px; border-radius: 8px; font-size: 12.5px; font-weight: 600;
+      border: 1px solid transparent; background: transparent;
+      color: var(--text-secondary, #cbd5e1); white-space: nowrap;
+    }
+    .ytwb-tab[aria-selected="true"] {
+      background: var(--bg-surface-2, #1e293b);
+      border-color: var(--accent-primary, #38bdf8);
+      color: var(--text-primary, #ffffff);
+    }
+    .ytwb-tab:focus-visible { outline: 2px solid var(--accent-primary, #38bdf8); outline-offset: 2px; }
+    .ytwb-banner {
+      display: none; padding: 10px 20px;
+      background: rgba(245, 158, 11, 0.12);
+      border-bottom: 1px solid rgba(245, 158, 11, 0.35);
+      color: #fde68a; font-size: 12.5px;
+      align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .ytwb-banner.visible { display: flex; }
+    .ytwb-body {
+      flex: 1; min-height: 0; overflow-y: auto; padding: 18px 20px;
+      display: flex; flex-direction: column; gap: 16px;
+    }
+    .ytwb-pane { display: none; flex-direction: column; gap: 14px; }
+    .ytwb-pane.active { display: flex; }
+    .ytwb-grid-2 {
+      display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 16px;
+    }
+    @media (max-width: 860px) {
+      .ytwb-grid-2 { grid-template-columns: 1fr; }
+    }
+    .ytwb-card {
+      background: var(--bg-surface-2, #161f30);
+      border: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.18));
+      border-radius: 10px; padding: 14px 16px;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .ytwb-card h3 { margin: 0; font-size: 13.5px; font-weight: 700; color: var(--text-primary, #f8fafc); }
+    .ytwb-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .ytwb-field-label {
+      display: flex; flex-direction: column; gap: 4px;
+      font-size: 11.5px; font-weight: 600; color: var(--text-secondary, #cbd5e1);
+      flex: 1; min-width: 120px;
+    }
+    .ytwb-input, .ytwb-select, .ytwb-textarea {
+      width: 100%; box-sizing: border-box;
+      padding: 6px 10px; border-radius: 7px; font-size: 12.5px;
+      background: var(--bg-canvas, #0b1120); color: var(--text-primary, #f8fafc);
+      border: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.25));
+      font-family: inherit;
+    }
+    .ytwb-input:focus-visible, .ytwb-select:focus-visible, .ytwb-textarea:focus-visible {
+      outline: 2px solid var(--accent-primary, #38bdf8); outline-offset: 1px;
+    }
+    .ytwb-mono { font-family: var(--font-mono); font-size: 12px; }
+    .ytwb-browser-list {
+      max-height: 290px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px;
+      border: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.15));
+      border-radius: 8px; padding: 6px; background: var(--bg-canvas, #0b1120);
+    }
+    .ytwb-browser-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 6px 8px; border-radius: 6px; cursor: pointer;
+      border: 1px solid transparent; background: transparent;
+      color: var(--text-primary, #f1f5f9); text-align: left; font-size: 12.5px;
+    }
+    .ytwb-browser-item:hover { background: var(--bg-hover, #1e293b); }
+    .ytwb-browser-item:focus-visible { outline: 2px solid var(--accent-primary, #38bdf8); }
+    .ytwb-badge {
+      font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+      background: rgba(56, 189, 248, 0.16); color: #7dd3fc;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .ytwb-meta-grid {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+    }
+    .ytwb-kv {
+      background: var(--bg-canvas, #0b1120); border-radius: 7px; padding: 8px 10px;
+      border: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.14));
+    }
+    .ytwb-kv-k { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted, #94a3b8); }
+    .ytwb-kv-v { font-size: 12.5px; font-weight: 600; color: var(--text-primary, #f8fafc); margin-top: 2px; word-break: break-word; }
+    .ytwb-canvas-wrap {
+      position: relative; background: #0b0f16; border-radius: 10px;
+      border: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.22));
+      min-height: 360px; display: flex; align-items: center; justify-content: center;
+      overflow: hidden;
+    }
+    .ytwb-canvas {
+      display: block; max-width: 100%; max-height: 460px; cursor: crosshair;
+    }
+    .ytwb-hud {
+      position: absolute; left: 12px; bottom: 12px;
+      padding: 6px 10px; border-radius: 7px;
+      background: rgba(11, 17, 32, 0.88);
+      border: 1px solid rgba(148, 163, 184, 0.3);
+      color: #e2e8f0; font-size: 11.5px;
+      pointer-events: none;
+    }
+    .ytwb-code-pre {
+      margin: 0; padding: 12px 14px; border-radius: 8px;
+      background: var(--bg-canvas, #0b1120);
+      border: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.18));
+      color: #e2e8f0; font-size: 12px; line-height: 1.5;
+      overflow: auto; max-height: 380px; white-space: pre;
+    }
+    .ytwb-error {
+      display: none; padding: 9px 12px; border-radius: 8px;
+      background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.4);
+      color: #fecaca; font-size: 12.5px;
+    }
+    .ytwb-error.visible { display: block; }
+    @media (prefers-reduced-motion: reduce) {
+      .ytwb-btn { transition: none; }
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+export class YtWorkbenchModal {
+  public readonly el: HTMLElement;
+  private readonly opts: YtWorkbenchModalOptions;
+  private backdropEl: HTMLDivElement | null = null;
+  private isOpenFlag = false;
+
+  private status: YtStatusResponse | null = null;
+  private browseData: YtBrowseResponse | null = null;
+  private loadedDataset: YtDatasetMetadata | null = null;
+  private requestState: YtExecuteRequest = defaultYtExecuteRequest();
+  private lastResult: YtExecuteResponse | null = null;
+
+  private statusAbort: AbortController | null = null;
+  private loadAbort: AbortController | null = null;
+  private execAbort: AbortController | null = null;
+  private statusRequestGen = 0;
+  private loadRequestGen = 0;
+  private execRequestGen = 0;
+
+  private readonly onKeyDown = (ev: KeyboardEvent): void => {
+    if (!this.isOpenFlag) return;
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      this.close();
+      return;
+    }
+    if (ev.key === 'Tab' && this.backdropEl) {
+      const focusables = Array.from(
+        this.backdropEl.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((el) => el.offsetParent !== null);
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (ev.shiftKey && document.activeElement === first) {
+        ev.preventDefault();
+        last.focus();
+      } else if (!ev.shiftKey && document.activeElement === last) {
+        ev.preventDefault();
+        first.focus();
+      }
+    }
+  };
+
+  constructor(opts: YtWorkbenchModalOptions = {}) {
+    this.opts = opts;
+    if (typeof document !== 'undefined') {
+      ensureYtWorkbenchStyles();
+      const backdrop = document.createElement('div');
+      backdrop.className = 'ytwb-backdrop';
+      backdrop.setAttribute('data-modal', 'yt-workbench');
+      backdrop.setAttribute('aria-hidden', 'true');
+      backdrop.addEventListener('click', (ev) => {
+        if (ev.target === backdrop) this.close();
+      });
+      this.backdropEl = backdrop;
+      this.el = backdrop;
+    } else {
+      this.el = {} as HTMLElement;
+    }
+  }
+
+  public isOpen(): boolean {
+    return this.isOpenFlag;
+  }
+
+  public abortPendingRequests(): void {
+    this.statusAbort?.abort();
+    this.statusAbort = null;
+    this.loadAbort?.abort();
+    this.loadAbort = null;
+    this.execAbort?.abort();
+    this.execAbort = null;
+  }
+
+  public open(opts?: { popout?: boolean }): void {
+    if (opts?.popout) {
+      workspaceRouter.popOutToolkit('yt-workbench');
+      return;
+    }
+    ensureYtWorkbenchStyles();
+    if (this.backdropEl && !this.backdropEl.hasChildNodes()) {
+      this.buildDom();
+    }
+    if (!this.backdropEl) return;
+    if (!this.backdropEl.isConnected && typeof document !== 'undefined') {
+      document.body.appendChild(this.backdropEl);
+    }
+    this.isOpenFlag = true;
+    this.backdropEl.classList.add('open');
+    this.backdropEl.setAttribute('aria-hidden', 'false');
+    document.addEventListener('keydown', this.onKeyDown);
+    void this.refreshStatus();
+    void this.browseDirectory();
+  }
+
+  public close(): void {
+    this.isOpenFlag = false;
+    this.abortPendingRequests();
+    this.backdropEl?.classList.remove('open');
+    this.backdropEl?.setAttribute('aria-hidden', 'true');
+    document.removeEventListener('keydown', this.onKeyDown);
+  }
+
+  private buildDom(): void {
+    if (typeof document === 'undefined' || !this.backdropEl) return;
+    const backdrop = this.backdropEl;
+
+    backdrop.innerHTML = `
+      <div class="ytwb-dialog" role="dialog" aria-modal="true" aria-labelledby="ytwb-title">
+        <div class="ytwb-header">
+          <div class="ytwb-title-block">
+            <h2 class="ytwb-title" id="ytwb-title">Native yt Workbench</h2>
+            <span class="ytwb-pill" data-slot="status-pill">Checking yt environment...</span>
+            <span class="ytwb-pill" data-slot="dataset-pill">No dataset loaded</span>
+          </div>
+          <div class="ytwb-header-actions">
+            <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="refresh-status" data-tooltip="Re-probe local Python yt and unyt packages">Refresh Status</button>
+            <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="popout" data-tooltip="Open Native yt Workbench in a dedicated pop-out view">Pop Out</button>
+            <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="close" aria-label="Close Native yt Workbench" data-tooltip="Close dialog (Esc)">Close</button>
+          </div>
+        </div>
+
+        <div class="ytwb-banner" data-slot="missing-yt-banner" role="status">
+          <span data-slot="missing-yt-msg">yt and unyt were not detected in the active Python environment. Install with: <code class="ytwb-mono">pip install yt unyt</code></span>
+          <div class="ytwb-row">
+            <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="copy-install" data-tooltip="Copy pip install command">Copy Install Command</button>
+          </div>
+        </div>
+
+        <div class="ytwb-tabs" role="tablist" aria-label="yt Workbench workflow steps">
+          <button type="button" class="ytwb-tab" role="tab" data-tab="dataset" aria-selected="true" data-tooltip="Browse local simulation outputs and open with yt.load()">1. Dataset Browser</button>
+          <button type="button" class="ytwb-tab" role="tab" data-tab="container" aria-selected="false" data-tooltip="Build declarative yt data containers, cut_region filters, and boolean regions">2. Container Builder</button>
+          <button type="button" class="ytwb-tab" role="tab" data-tab="derived" aria-selected="false" data-tooltip="Define AST-whitelisted unyt-validated derived fields">3. Derived Fields</button>
+          <button type="button" class="ytwb-tab" role="tab" data-tab="plot" aria-selected="false" data-tooltip="Render Slice, Projection, 1D Profile, 2D Phase, Particle, or Volume Stats with live hover readout">4. Plot Canvas</button>
+          <button type="button" class="ytwb-tab" role="tab" data-tab="export" aria-selected="false" data-tooltip="Inspect and export reproducible PEP 8 import yt scripts and Jupyter notebooks">5. Script Export</button>
+        </div>
+
+        <div class="ytwb-body">
+          <div class="ytwb-error" data-slot="error-box" role="alert"></div>
+
+          <!-- Step 1: Local Dataset Browser -->
+          <section class="ytwb-pane active" data-pane="dataset" role="tabpanel">
+            <div class="ytwb-grid-2">
+              <div class="ytwb-card">
+                <h3>Local Simulation Dataset Browser</h3>
+                <div class="ytwb-row">
+                  <input type="text" class="ytwb-input ytwb-mono" data-input="dataset-path" placeholder="/path/to/DD0010/DD0010 or snap_099.0.hdf5" aria-label="Local dataset path" />
+                  <button type="button" class="ytwb-btn ytwb-btn-primary" data-action="load-dataset" data-tooltip="Call yt.load() on the confined local path">Load Dataset</button>
+                </div>
+                <div class="ytwb-row">
+                  <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="browse-up" data-tooltip="Navigate to parent directory">Up Directory</button>
+                  <span class="ytwb-mono" data-slot="browse-cwd" style="font-size:11.5px;color:var(--text-muted,#94a3b8);"></span>
+                </div>
+                <div class="ytwb-browser-list" data-slot="browse-list" aria-label="Directory entries"></div>
+              </div>
+
+              <div class="ytwb-card">
+                <h3>Dataset Metadata Inspector</h3>
+                <div class="ytwb-meta-grid" data-slot="dataset-meta">
+                  <div class="ytwb-kv"><div class="ytwb-kv-k">Frontend</div><div class="ytwb-kv-v">Not loaded</div></div>
+                  <div class="ytwb-kv"><div class="ytwb-kv-k">Redshift / Time</div><div class="ytwb-kv-v">Not loaded</div></div>
+                  <div class="ytwb-kv"><div class="ytwb-kv-k">Domain Edges</div><div class="ytwb-kv-v">Not loaded</div></div>
+                  <div class="ytwb-kv"><div class="ytwb-kv-k">Fields / Particles</div><div class="ytwb-kv-v">Not loaded</div></div>
+                </div>
+                <div class="ytwb-card" style="padding:10px 12px;">
+                  <h3>Supported Simulation Frontends</h3>
+                  <div class="ytwb-row" data-slot="frontends-list"></div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Step 2: Visual Data Container & cut_region Builder -->
+          <section class="ytwb-pane" data-pane="container" role="tabpanel">
+            <div class="ytwb-grid-2">
+              <div class="ytwb-card">
+                <h3>Declarative Data Container Builder</h3>
+                <div class="ytwb-row">
+                  <label class="ytwb-field-label">Container Kind
+                    <select class="ytwb-select" data-input="container-kind">
+                      ${YT_CONTAINER_KINDS.map((k) => `<option value="${k}">${k}</option>`).join('')}
+                    </select>
+                  </label>
+                  <label class="ytwb-field-label" data-slot="radius-wrap">Radius
+                    <input type="number" step="any" class="ytwb-input" data-input="container-radius" value="0.25" />
+                  </label>
+                  <label class="ytwb-field-label" data-slot="radius-units-wrap">Units
+                    <input type="text" class="ytwb-input" data-input="container-units" value="code_length" />
+                  </label>
+                </div>
+                <div class="ytwb-row" data-slot="boolean-wrap" style="display:none;">
+                  <label class="ytwb-field-label">Boolean Operation
+                    <select class="ytwb-select" data-input="boolean-op">
+                      <option value="AND">AND (Intersection)</option>
+                      <option value="OR">OR (Union)</option>
+                      <option value="NOT">NOT (Complement / Difference)</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="ytwb-card" data-slot="cut-region-wrap" style="display:none;">
+                  <div class="ytwb-row" style="justify-content:space-between;">
+                    <h3>cut_region Predicates</h3>
+                    <div class="ytwb-row">
+                      <select class="ytwb-select" data-input="cut-combinator" style="width:auto;">
+                        <option value="and">Match ALL (AND)</option>
+                        <option value="or">Match ANY (OR)</option>
+                      </select>
+                      <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="add-condition" data-tooltip="Add a validated cut_region comparison condition">Add Condition</button>
+                    </div>
+                  </div>
+                  <div data-slot="cut-conditions-list" style="display:flex;flex-direction:column;gap:6px;"></div>
+                </div>
+              </div>
+
+              <div class="ytwb-card">
+                <h3>Compiled Container JSON AST</h3>
+                <pre class="ytwb-code-pre ytwb-mono" data-slot="container-ast-preview"></pre>
+              </div>
+            </div>
+          </section>
+
+          <!-- Step 3: Derived Field Editor -->
+          <section class="ytwb-pane" data-pane="derived" role="tabpanel">
+            <div class="ytwb-grid-2">
+              <div class="ytwb-card">
+                <h3>AST-Whitelisted Derived Field Editor</h3>
+                <div class="ytwb-row">
+                  <label class="ytwb-field-label">Astrophysics Preset
+                    <select class="ytwb-select" data-input="df-preset">
+                      <option value="">Custom formula</option>
+                      ${YT_DERIVED_FIELD_PRESETS.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)}</option>`).join('')}
+                    </select>
+                  </label>
+                </div>
+                <div class="ytwb-row">
+                  <label class="ytwb-field-label">Field Name
+                    <input type="text" class="ytwb-input ytwb-mono" data-input="df-name" placeholder="thermal_pressure_over_kb" />
+                  </label>
+                  <label class="ytwb-field-label">Target unyt Units
+                    <input type="text" class="ytwb-input ytwb-mono" data-input="df-units" placeholder="K/cm**3" />
+                  </label>
+                </div>
+                <label class="ytwb-field-label">Formula (zero eval, strict math AST + unyt constants: k_B, m_p, m_e, G, c, Z_sun, pi)
+                  <input type="text" class="ytwb-input ytwb-mono" data-input="df-formula" placeholder="(rho / (0.6 * m_p)) * T" />
+                </label>
+                <label class="ytwb-field-label">Variable Aliases (JSON map of alias to [ftype, fname])
+                  <input type="text" class="ytwb-input ytwb-mono" data-input="df-aliases" value='{"rho":["gas","density"],"T":["gas","temperature"]}' />
+                </label>
+                <div class="ytwb-row">
+                  <button type="button" class="ytwb-btn ytwb-btn-primary" data-action="add-derived-field" data-tooltip="Queue this derived field for unyt validation and yt execution">Add Derived Field</button>
+                </div>
+              </div>
+
+              <div class="ytwb-card">
+                <h3>Queued Derived Fields</h3>
+                <div data-slot="derived-fields-list" style="display:flex;flex-direction:column;gap:8px;">
+                  <span style="font-size:12.5px;color:var(--text-muted,#94a3b8);">No custom derived fields added yet.</span>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Step 4: Interactive Plot & Hover Readout Canvas -->
+          <section class="ytwb-pane" data-pane="plot" role="tabpanel">
+            <div class="ytwb-card">
+              <div class="ytwb-row">
+                <label class="ytwb-field-label">Plot Mode
+                  <select class="ytwb-select" data-input="plot-mode">
+                    <option value="slice">Slice Plot</option>
+                    <option value="projection">Projection Plot</option>
+                    <option value="profile_1d">1D Profile</option>
+                    <option value="phase_2d">2D Phase Diagram</option>
+                    <option value="particle">Particle Map</option>
+                    <option value="volume_stats">Volume Statistics</option>
+                  </select>
+                </label>
+                <label class="ytwb-field-label">Field Type
+                  <input type="text" class="ytwb-input ytwb-mono" data-input="plot-ftype" value="gas" />
+                </label>
+                <label class="ytwb-field-label">Field Name
+                  <input type="text" class="ytwb-input ytwb-mono" data-input="plot-fname" value="density" />
+                </label>
+                <label class="ytwb-field-label">Axis
+                  <select class="ytwb-select" data-input="plot-axis">
+                    <option value="z">z</option>
+                    <option value="x">x</option>
+                    <option value="y">y</option>
+                  </select>
+                </label>
+                <label class="ytwb-field-label">Projection Method
+                  <select class="ytwb-select" data-input="plot-method">
+                    <option value="integrate">integrate</option>
+                    <option value="mip">mip (Maximum Intensity)</option>
+                    <option value="sum">sum</option>
+                  </select>
+                </label>
+                <label class="ytwb-field-label">Colormap
+                  <select class="ytwb-select" data-input="plot-cmap">
+                    ${YT_COLORMAPS.map((c) => `<option value="${c}">${c}</option>`).join('')}
+                  </select>
+                </label>
+                <label class="ytwb-field-label">Resolution
+                  <input type="number" min="64" max="1024" step="64" class="ytwb-input" data-input="plot-res" value="256" />
+                </label>
+                <div style="align-self:flex-end;">
+                  <button type="button" class="ytwb-btn ytwb-btn-primary" data-action="execute-yt" data-tooltip="Execute declarative container, derived fields, and plot in persistent yt worker">Execute in yt</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="ytwb-canvas-wrap" data-slot="canvas-wrap">
+              <canvas class="ytwb-canvas" data-slot="plot-canvas" width="560" height="460" aria-label="Interactive yt plot canvas"></canvas>
+              <div class="ytwb-hud ytwb-mono" data-slot="hover-hud">Load a dataset and click Execute in yt to render</div>
+            </div>
+
+            <div class="ytwb-meta-grid" data-slot="volume-stats-grid" style="display:none;"></div>
+          </section>
+
+          <!-- Step 5: 1-Click Script & Notebook Export -->
+          <section class="ytwb-pane" data-pane="export" role="tabpanel">
+            <div class="ytwb-card">
+              <div class="ytwb-row" style="justify-content:space-between;">
+                <h3>Reproducible PEP 8 import yt Script</h3>
+                <div class="ytwb-row">
+                  <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="copy-script" data-tooltip="Copy Python script to clipboard">Copy Script</button>
+                  <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="download-py" data-tooltip="Download standalone .py script">Download .py</button>
+                  <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="download-ipynb" data-tooltip="Download Jupyter Notebook (.ipynb)">Download .ipynb</button>
+                  <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="copy-bibtex" data-tooltip="Copy Turk et al. (2011) BibTeX citation">Copy BibTeX</button>
+                </div>
+              </div>
+              <pre class="ytwb-code-pre ytwb-mono" data-slot="script-preview"># Execute a yt workbench query to generate the exact reproducible script.</pre>
+            </div>
+          </section>
+        </div>
+      </div>
+    `;
+
+    this.wireEvents();
+    this.updateContainerAstPreview();
+  }
+
+  private q<T extends HTMLElement>(sel: string): T | null {
+    return this.backdropEl?.querySelector<T>(sel) ?? null;
+  }
+
+  private setError(msg: string | null): void {
+    const box = this.q<HTMLDivElement>('[data-slot="error-box"]');
+    if (!box) return;
+    if (msg) {
+      box.textContent = msg;
+      box.classList.add('visible');
+    } else {
+      box.textContent = '';
+      box.classList.remove('visible');
+    }
+  }
+
+  private switchTab(tab: StepTabId): void {
+    this.backdropEl?.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+      btn.setAttribute('aria-selected', btn.dataset.tab === tab ? 'true' : 'false');
+    });
+    this.backdropEl?.querySelectorAll<HTMLElement>('[data-pane]').forEach((pane) => {
+      pane.classList.toggle('active', pane.dataset.pane === tab);
+    });
+  }
+
+  private wireEvents(): void {
+    if (!this.backdropEl) return;
+
+    this.backdropEl.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const t = btn.dataset.tab as StepTabId | undefined;
+        if (t) this.switchTab(t);
+      });
+    });
+
+    this.q('[data-action="close"]')?.addEventListener('click', () => this.close());
+    this.q('[data-action="popout"]')?.addEventListener('click', () => {
+      if (this.opts.onPopOut) {
+        this.opts.onPopOut();
+      } else {
+        workspaceRouter.popOutToolkit('yt-workbench');
+      }
+    });
+    this.q('[data-action="refresh-status"]')?.addEventListener('click', () => {
+      void this.refreshStatus(true);
+    });
+    this.q('[data-action="copy-install"]')?.addEventListener('click', () => {
+      void this.copyText('pip install yt unyt', 'Install command');
+    });
+    this.q('[data-action="load-dataset"]')?.addEventListener('click', () => {
+      const path = this.q<HTMLInputElement>('[data-input="dataset-path"]')?.value.trim() ?? '';
+      if (path) void this.loadDataset(path);
+    });
+    this.q('[data-action="browse-up"]')?.addEventListener('click', () => {
+      if (this.browseData?.parent_path) {
+        void this.browseDirectory(this.browseData.parent_path);
+      }
+    });
+
+    // Container controls
+    this.q('[data-input="container-kind"]')?.addEventListener('change', () => this.syncContainerFromInputs());
+    this.q('[data-input="container-radius"]')?.addEventListener('input', () => this.syncContainerFromInputs());
+    this.q('[data-input="container-units"]')?.addEventListener('input', () => this.syncContainerFromInputs());
+    this.q('[data-input="boolean-op"]')?.addEventListener('change', () => this.syncContainerFromInputs());
+    this.q('[data-input="cut-combinator"]')?.addEventListener('change', () => this.syncContainerFromInputs());
+    this.q('[data-action="add-condition"]')?.addEventListener('click', () => {
+      if (this.requestState.container.kind !== 'cut_region') return;
+      const conds = this.requestState.container.conditions ?? [];
+      conds.push({
+        field: ['gas', 'temperature'],
+        op: '>',
+        value: 1e4,
+        units: 'K',
+      });
+      this.requestState.container.conditions = conds;
+      this.renderCutConditions();
+      this.updateContainerAstPreview();
+    });
+
+    // Derived field preset & add
+    this.q<HTMLSelectElement>('[data-input="df-preset"]')?.addEventListener('change', (ev) => {
+      const id = (ev.target as HTMLSelectElement).value;
+      const preset = YT_DERIVED_FIELD_PRESETS.find((p) => p.id === id);
+      if (!preset) return;
+      const nameEl = this.q<HTMLInputElement>('[data-input="df-name"]');
+      const unitsEl = this.q<HTMLInputElement>('[data-input="df-units"]');
+      const formulaEl = this.q<HTMLInputElement>('[data-input="df-formula"]');
+      const aliasesEl = this.q<HTMLInputElement>('[data-input="df-aliases"]');
+      if (nameEl) nameEl.value = preset.name;
+      if (unitsEl) unitsEl.value = preset.units;
+      if (formulaEl) formulaEl.value = preset.formula;
+      if (aliasesEl) aliasesEl.value = JSON.stringify(preset.aliases);
+    });
+
+    this.q('[data-action="add-derived-field"]')?.addEventListener('click', () => {
+      const name = this.q<HTMLInputElement>('[data-input="df-name"]')?.value.trim() ?? '';
+      const units = this.q<HTMLInputElement>('[data-input="df-units"]')?.value.trim() || 'dimensionless';
+      const formula = this.q<HTMLInputElement>('[data-input="df-formula"]')?.value.trim() ?? '';
+      const aliasesRaw = this.q<HTMLInputElement>('[data-input="df-aliases"]')?.value.trim() || '{}';
+      if (!name || !formula) {
+        this.setError('Derived field name and formula are required.');
+        return;
+      }
+      let aliases: Record<string, [string, string]> = {};
+      try {
+        aliases = JSON.parse(aliasesRaw) as Record<string, [string, string]>;
+      } catch {
+        this.setError('Variable aliases must be valid JSON mapping alias names to [ftype, fname].');
+        return;
+      }
+      this.setError(null);
+      this.requestState.derived_fields.push({
+        ftype: 'gas',
+        name,
+        formula,
+        units,
+        aliases,
+        sampling_type: 'local',
+      });
+      this.renderDerivedFieldsList();
+    });
+
+    // Execute plot
+    this.q('[data-action="execute-yt"]')?.addEventListener('click', () => {
+      void this.executeWorkbench();
+    });
+
+    // Interactive hover readout on plot canvas
+    const canvas = this.q<HTMLCanvasElement>('[data-slot="plot-canvas"]');
+    canvas?.addEventListener('mousemove', (ev) => {
+      const frb = this.lastResult?.frb;
+      const hud = this.q<HTMLDivElement>('[data-slot="hover-hud"]');
+      if (!frb || !hud || !canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const nx = (ev.clientX - rect.left) / rect.width;
+      const ny = (ev.clientY - rect.top) / rect.height;
+      const sample = sampleFrbAtNormalized(frb, nx, ny);
+      if (!sample) {
+        hud.textContent = `Hover over plot data region for live (${frb.x_label}, ${frb.y_label}) -> value [${frb.z_units}] readout`;
+        return;
+      }
+      const valStr = sample.value !== null ? sample.value.toExponential(3) : 'NaN';
+      hud.textContent = `${sample.xLabel}=${safeFixed(sample.x, 3)} ${sample.xUnits} | ${sample.yLabel}=${safeFixed(sample.y, 3)} ${sample.yUnits} | value=${valStr} ${sample.zUnits}`;
+    });
+
+    // Export actions
+    this.q('[data-action="copy-script"]')?.addEventListener('click', () => {
+      if (this.lastResult?.python_script) {
+        void this.copyText(this.lastResult.python_script, 'yt Python script');
+      }
+    });
+    this.q('[data-action="download-py"]')?.addEventListener('click', () => {
+      if (this.lastResult?.python_script) {
+        const blob = new Blob([this.lastResult.python_script], { type: 'text/x-python' });
+        triggerBlobDownload(blob, 'halosight_yt_workbench.py');
+      }
+    });
+    this.q('[data-action="download-ipynb"]')?.addEventListener('click', () => {
+      if (this.lastResult?.notebook_json) {
+        const blob = new Blob([JSON.stringify(this.lastResult.notebook_json, null, 2)], {
+          type: 'application/x-ipynb+json',
+        });
+        triggerBlobDownload(blob, 'halosight_yt_workbench.ipynb');
+      }
+    });
+    this.q('[data-action="copy-bibtex"]')?.addEventListener('click', () => {
+      void this.copyText(YT_WORKBENCH_BIBTEX, 'Turk et al. (2011) BibTeX');
+    });
+  }
+
+  private async copyText(text: string, label: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+      this.opts.onNotify?.(`Copied ${label}`, 'Ready to paste');
+    } catch {
+      this.opts.onNotify?.(`Copy failed for ${label}`, 'Clipboard permission unavailable');
+    }
+  }
+
+  private syncContainerFromInputs(): void {
+    const kind = (this.q<HTMLSelectElement>('[data-input="container-kind"]')?.value ?? 'all_data') as YtContainerKind;
+    const radius = Number(this.q<HTMLInputElement>('[data-input="container-radius"]')?.value ?? 0.25) || 0.25;
+    const units = this.q<HTMLInputElement>('[data-input="container-units"]')?.value.trim() || 'code_length';
+    const boolOp = (this.q<HTMLSelectElement>('[data-input="boolean-op"]')?.value ?? 'AND') as YtBooleanOp;
+    const combinator = (this.q<HTMLSelectElement>('[data-input="cut-combinator"]')?.value ?? 'and') as 'and' | 'or';
+
+    const cutWrap = this.q<HTMLElement>('[data-slot="cut-region-wrap"]');
+    const boolWrap = this.q<HTMLElement>('[data-slot="boolean-wrap"]');
+    if (cutWrap) cutWrap.style.display = kind === 'cut_region' ? 'flex' : 'none';
+    if (boolWrap) boolWrap.style.display = kind === 'boolean' ? 'flex' : 'none';
+
+    if (kind === 'all_data') {
+      this.requestState.container = { kind: 'all_data' };
+    } else if (kind === 'sphere') {
+      this.requestState.container = { kind: 'sphere', center: 'c', radius, radius_units: units };
+    } else if (kind === 'disk') {
+      this.requestState.container = {
+        kind: 'disk',
+        center: 'c',
+        normal: [0, 0, 1],
+        radius,
+        radius_units: units,
+        height: radius * 0.4,
+        height_units: units,
+      };
+    } else if (kind === 'box') {
+      this.requestState.container = {
+        kind: 'box',
+        left_edge: [0.25, 0.25, 0.25],
+        right_edge: [0.75, 0.75, 0.75],
+        units,
+      };
+    } else if (kind === 'ray') {
+      this.requestState.container = {
+        kind: 'ray',
+        start_point: [0.1, 0.5, 0.5],
+        end_point: [0.9, 0.5, 0.5],
+        units,
+      };
+    } else if (kind === 'ortho_ray') {
+      this.requestState.container = {
+        kind: 'ortho_ray',
+        axis: 'x',
+        coords: [0.5, 0.5],
+        units,
+      };
+    } else if (kind === 'cut_region') {
+      const existing =
+        this.requestState.container.kind === 'cut_region' && this.requestState.container.conditions
+          ? this.requestState.container.conditions
+          : [{ field: ['gas', 'temperature'] as [string, string], op: '>' as YtComparisonOp, value: 1e4, units: 'K' }];
+      this.requestState.container = {
+        kind: 'cut_region',
+        source: { kind: 'all_data' },
+        combinator,
+        conditions: existing,
+      };
+      this.renderCutConditions();
+    } else if (kind === 'boolean') {
+      this.requestState.container = {
+        kind: 'boolean',
+        op: boolOp,
+        children: [
+          { kind: 'sphere', center: 'c', radius, radius_units: units },
+          { kind: 'box', left_edge: [0.2, 0.2, 0.2], right_edge: [0.8, 0.8, 0.8], units },
+        ],
+      };
+    }
+    this.updateContainerAstPreview();
+  }
+
+  private renderCutConditions(): void {
+    const list = this.q<HTMLDivElement>('[data-slot="cut-conditions-list"]');
+    if (!list || this.requestState.container.kind !== 'cut_region') return;
+    const conds = this.requestState.container.conditions ?? [];
+    list.innerHTML = '';
+    conds.forEach((cond, idx) => {
+      const row = document.createElement('div');
+      row.className = 'ytwb-row';
+      row.innerHTML = `
+        <input type="text" class="ytwb-input ytwb-mono" style="width:130px" value="${escapeHtml(cond.field[1])}" aria-label="Condition field" />
+        <select class="ytwb-select" style="width:72px" aria-label="Comparison operator">
+          ${YT_COMPARISON_OPS.map((o) => `<option value="${o}" ${o === cond.op ? 'selected' : ''}>${escapeHtml(o)}</option>`).join('')}
+        </select>
+        <input type="number" step="any" class="ytwb-input" style="width:105px" value="${cond.value}" aria-label="Threshold value" />
+        <input type="text" class="ytwb-input ytwb-mono" style="width:85px" value="${escapeHtml(cond.units)}" aria-label="Units" />
+        <button type="button" class="ytwb-btn ytwb-btn-sm" data-tooltip="Remove condition">Remove</button>
+      `;
+      const [fieldIn, opSel, valIn, unitIn, remBtn] = Array.from(row.children) as [
+        HTMLInputElement,
+        HTMLSelectElement,
+        HTMLInputElement,
+        HTMLInputElement,
+        HTMLButtonElement,
+      ];
+      fieldIn.addEventListener('input', () => {
+        cond.field = ['gas', fieldIn.value.trim() || 'density'];
+        this.updateContainerAstPreview();
+      });
+      opSel.addEventListener('change', () => {
+        cond.op = opSel.value as YtComparisonOp;
+        this.updateContainerAstPreview();
+      });
+      valIn.addEventListener('input', () => {
+        const v = Number(valIn.value);
+        if (Number.isFinite(v)) cond.value = v;
+        this.updateContainerAstPreview();
+      });
+      unitIn.addEventListener('input', () => {
+        cond.units = unitIn.value.trim();
+        this.updateContainerAstPreview();
+      });
+      remBtn.addEventListener('click', () => {
+        conds.splice(idx, 1);
+        this.renderCutConditions();
+        this.updateContainerAstPreview();
+      });
+      list.appendChild(row);
+    });
+  }
+
+  private renderDerivedFieldsList(): void {
+    const list = this.q<HTMLDivElement>('[data-slot="derived-fields-list"]');
+    if (!list) return;
+    if (this.requestState.derived_fields.length === 0) {
+      list.innerHTML = '<span style="font-size:12.5px;color:var(--text-muted,#94a3b8);">No custom derived fields added yet.</span>';
+      return;
+    }
+    list.innerHTML = '';
+    this.requestState.derived_fields.forEach((df, idx) => {
+      const card = document.createElement('div');
+      card.className = 'ytwb-kv';
+      card.innerHTML = `
+        <div class="ytwb-row" style="justify-content:space-between;">
+          <strong class="ytwb-mono">(${escapeHtml(df.ftype)}, ${escapeHtml(df.name)}) [${escapeHtml(df.units)}]</strong>
+          <button type="button" class="ytwb-btn ytwb-btn-sm" data-tooltip="Remove derived field">Remove</button>
+        </div>
+        <div class="ytwb-mono" style="margin-top:4px;color:var(--text-secondary,#cbd5e1);">${escapeHtml(df.formula)}</div>
+      `;
+      card.querySelector('button')?.addEventListener('click', () => {
+        this.requestState.derived_fields.splice(idx, 1);
+        this.renderDerivedFieldsList();
+      });
+      list.appendChild(card);
+    });
+  }
+
+  private updateContainerAstPreview(): void {
+    const pre = this.q<HTMLPreElement>('[data-slot="container-ast-preview"]');
+    if (pre) {
+      pre.textContent = JSON.stringify(this.requestState.container, null, 2);
+    }
+  }
+
+  private async refreshStatus(force = false): Promise<void> {
+    this.statusAbort?.abort();
+    const ac = new AbortController();
+    this.statusAbort = ac;
+    const gen = ++this.statusRequestGen;
+
+    try {
+      const url = `${API_BASE}/api/yt-workbench/status${force ? '?refresh=1' : ''}`;
+      const resp = await fetch(url, { signal: ac.signal });
+      if (gen !== this.statusRequestGen) return;
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = (await resp.json()) as YtStatusResponse;
+      if (gen !== this.statusRequestGen) return;
+      this.status = data;
+      this.renderStatus();
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') return;
+      const pill = this.q<HTMLSpanElement>('[data-slot="status-pill"]');
+      if (pill) {
+        pill.textContent = 'yt status probe failed';
+        pill.className = 'ytwb-pill warn';
+      }
+    }
+  }
+
+  private renderStatus(): void {
+    const pill = this.q<HTMLSpanElement>('[data-slot="status-pill"]');
+    const banner = this.q<HTMLDivElement>('[data-slot="missing-yt-banner"]');
+    const frontendsEl = this.q<HTMLDivElement>('[data-slot="frontends-list"]');
+    if (!this.status) return;
+
+    if (pill) {
+      if (this.status.yt_available && this.status.unyt_available) {
+        pill.textContent = `yt ${this.status.yt_version ?? 'installed'} | unyt ${this.status.unyt_version ?? 'installed'}`;
+        pill.className = 'ytwb-pill ok';
+      } else {
+        pill.textContent = 'yt not installed';
+        pill.className = 'ytwb-pill warn';
+      }
+    }
+    if (banner) {
+      banner.classList.toggle('visible', !(this.status.yt_available && this.status.unyt_available));
+    }
+    if (frontendsEl) {
+      frontendsEl.innerHTML = this.status.supported_frontends
+        .map(
+          (f) =>
+            `<span class="ytwb-badge" data-tooltip="${escapeHtml(f.frontend)}: ${escapeHtml(f.pattern)}">${escapeHtml(f.code)}</span>`,
+        )
+        .join('');
+    }
+  }
+
+  private async browseDirectory(path?: string): Promise<void> {
+    try {
+      const qs = path ? `?path=${encodeURIComponent(path)}` : '';
+      const resp = await fetch(`${API_BASE}/api/yt-workbench/browse${qs}`);
+      if (!resp.ok) return;
+      const data = (await resp.json()) as YtBrowseResponse;
+      this.browseData = data;
+      this.renderBrowser();
+    } catch {
+      // Non-fatal; user can still type confined path manually
+    }
+  }
+
+  private renderBrowser(): void {
+    const cwdEl = this.q<HTMLSpanElement>('[data-slot="browse-cwd"]');
+    const listEl = this.q<HTMLDivElement>('[data-slot="browse-list"]');
+    if (!this.browseData || !listEl) return;
+    if (cwdEl) cwdEl.textContent = this.browseData.current_path;
+    listEl.innerHTML = '';
+
+    if (this.browseData.entries.length === 0) {
+      listEl.innerHTML = '<div style="padding:8px;font-size:12px;color:var(--text-muted,#94a3b8);">Empty directory</div>';
+      return;
+    }
+
+    for (const entry of this.browseData.entries) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ytwb-browser-item';
+      const badgeHtml = entry.yt_dataset_hint
+        ? `<span class="ytwb-badge">${escapeHtml(entry.yt_dataset_hint.badge)}</span>`
+        : entry.is_dir
+          ? '<span style="font-size:11px;color:var(--text-muted,#94a3b8);">DIR</span>'
+          : '';
+      btn.innerHTML = `<span class="ytwb-mono">${escapeHtml(entry.name)}</span>${badgeHtml}`;
+      btn.addEventListener('click', () => {
+        if (entry.yt_dataset_hint) {
+          const input = this.q<HTMLInputElement>('[data-input="dataset-path"]');
+          if (input) input.value = entry.yt_dataset_hint.entrypoint_path;
+          void this.loadDataset(entry.yt_dataset_hint.entrypoint_path);
+        } else if (entry.is_dir) {
+          void this.browseDirectory(entry.path);
+        } else {
+          const input = this.q<HTMLInputElement>('[data-input="dataset-path"]');
+          if (input) input.value = entry.path;
+        }
+      });
+      listEl.appendChild(btn);
+    }
+  }
+
+  private async loadDataset(path: string): Promise<void> {
+    this.loadAbort?.abort();
+    const ac = new AbortController();
+    this.loadAbort = ac;
+    const gen = ++this.loadRequestGen;
+    this.setError(null);
+
+    try {
+      const resp = await fetch(`${API_BASE}/api/yt-workbench/load`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path }),
+        signal: ac.signal,
+      });
+      if (gen !== this.loadRequestGen) return;
+      const body = (await resp.json()) as YtDatasetMetadata & { error?: string };
+      if (!resp.ok) {
+        this.setError(body.error ?? `Failed to load dataset (HTTP ${resp.status})`);
+        return;
+      }
+      this.loadedDataset = body;
+      this.requestState.dataset_id = body.dataset_id;
+      this.requestState.path = path;
+      this.renderDatasetMeta();
+      this.opts.onNotify?.('yt Dataset Loaded', `${body.basename} (${body.sim_code_label})`);
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') return;
+      this.setError(`Dataset load failed: ${(err as Error).message}`);
+    }
+  }
+
+  private renderDatasetMeta(): void {
+    const metaEl = this.q<HTMLDivElement>('[data-slot="dataset-meta"]');
+    const dsPill = this.q<HTMLSpanElement>('[data-slot="dataset-pill"]');
+    if (!this.loadedDataset || !metaEl) return;
+    const ds = this.loadedDataset;
+    if (dsPill) {
+      dsPill.textContent = `${ds.basename} (${ds.sim_code_label})`;
+      dsPill.className = 'ytwb-pill ok';
+    }
+    const zText =
+      ds.cosmological_simulation && ds.current_redshift !== null
+        ? `z = ${safeFixed(ds.current_redshift, 4)}`
+        : `t = ${safeFixed(ds.current_time.value, 3)} ${ds.current_time.units}`;
+    metaEl.innerHTML = `
+      <div class="ytwb-kv"><div class="ytwb-kv-k">Frontend</div><div class="ytwb-kv-v">${escapeHtml(ds.frontend)} (${escapeHtml(ds.sim_code_label)})</div></div>
+      <div class="ytwb-kv"><div class="ytwb-kv-k">Epoch</div><div class="ytwb-kv-v">${escapeHtml(zText)}</div></div>
+      <div class="ytwb-kv"><div class="ytwb-kv-k">Domain Width (kpc)</div><div class="ytwb-kv-v">${ds.domain_width_kpc.map((v) => safeFixed(v, 2)).join(' x ')}</div></div>
+      <div class="ytwb-kv"><div class="ytwb-kv-k">Fields and Particles</div><div class="ytwb-kv-v">${ds.field_list.length} native, ${ds.derived_field_list.length} derived, ${ds.particle_types.length} particle types</div></div>
+    `;
+  }
+
+  private async executeWorkbench(): Promise<void> {
+    this.execAbort?.abort();
+    const ac = new AbortController();
+    this.execAbort = ac;
+    const gen = ++this.execRequestGen;
+    this.setError(null);
+
+    const mode = (this.q<HTMLSelectElement>('[data-input="plot-mode"]')?.value ?? 'slice') as YtPlotMode;
+    const ftype = this.q<HTMLInputElement>('[data-input="plot-ftype"]')?.value.trim() || 'gas';
+    const fname = this.q<HTMLInputElement>('[data-input="plot-fname"]')?.value.trim() || 'density';
+    const axis = (this.q<HTMLSelectElement>('[data-input="plot-axis"]')?.value ?? 'z') as 'x' | 'y' | 'z';
+    const method = (this.q<HTMLSelectElement>('[data-input="plot-method"]')?.value ?? 'integrate') as
+      | 'integrate'
+      | 'mip'
+      | 'sum';
+    const colormap = this.q<HTMLSelectElement>('[data-input="plot-cmap"]')?.value ?? 'viridis';
+    const resolution = Math.max(
+      64,
+      Math.min(1024, Number(this.q<HTMLInputElement>('[data-input="plot-res"]')?.value ?? 256) || 256),
+    );
+
+    this.requestState.plot = applyPlotControlsToSpec(this.requestState.plot, {
+      mode,
+      ftype,
+      fname,
+      axis,
+      method,
+      colormap,
+      resolution,
+    });
+
+    const hud = this.q<HTMLDivElement>('[data-slot="hover-hud"]');
+    if (hud) hud.textContent = 'Executing in yt worker...';
+
+    try {
+      const resp = await fetch(`${API_BASE}/api/yt-workbench/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(this.requestState),
+        signal: ac.signal,
+      });
+      if (gen !== this.execRequestGen) return;
+      const body = (await resp.json()) as YtExecuteResponse & { error?: string };
+      if (!resp.ok) {
+        this.setError(body.error ?? `yt execution failed (HTTP ${resp.status})`);
+        if (hud) hud.textContent = 'Execution failed';
+        return;
+      }
+      this.lastResult = body;
+      this.renderExecuteResult(body);
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') return;
+      this.setError(`yt execution error: ${(err as Error).message}`);
+    }
+  }
+
+  private renderExecuteResult(res: YtExecuteResponse): void {
+    const canvas = this.q<HTMLCanvasElement>('[data-slot="plot-canvas"]');
+    const hud = this.q<HTMLDivElement>('[data-slot="hover-hud"]');
+    const scriptPre = this.q<HTMLPreElement>('[data-slot="script-preview"]');
+    const statsGrid = this.q<HTMLDivElement>('[data-slot="volume-stats-grid"]');
+
+    if (scriptPre) {
+      scriptPre.textContent = res.python_script;
+    }
+
+    if (canvas && res.png_base64) {
+      const img = new Image();
+      img.onload = () => {
+        const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+        canvas.width = Math.round(img.width * dpr);
+        canvas.height = Math.round(img.height * dpr);
+        canvas.style.width = `${img.width}px`;
+        canvas.style.height = `${img.height}px`;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.clearRect(0, 0, img.width, img.height);
+          ctx.drawImage(img, 0, 0);
+        }
+      };
+      img.src = `data:image/png;base64,${res.png_base64}`;
+    }
+
+    if (hud) {
+      hud.textContent = res.frb
+        ? `Hover over plot for live (${res.frb.x_label}, ${res.frb.y_label}) -> value [${res.frb.z_units}] readout`
+        : `Rendered ${res.mode} for (${res.field[0]}, ${res.field[1]})`;
+    }
+
+    if (statsGrid) {
+      if (res.volume_stats) {
+        const st = res.volume_stats;
+        statsGrid.style.display = 'grid';
+        statsGrid.innerHTML = `
+          <div class="ytwb-kv"><div class="ytwb-kv-k">Cell Count</div><div class="ytwb-kv-v">${st.cell_count.toLocaleString()}</div></div>
+          <div class="ytwb-kv"><div class="ytwb-kv-k">Mean / Median</div><div class="ytwb-kv-v">${st.field_mean.toExponential(3)} / ${st.field_median.toExponential(3)} ${escapeHtml(st.field_units)}</div></div>
+          <div class="ytwb-kv"><div class="ytwb-kv-k">Min / Max</div><div class="ytwb-kv-v">${st.field_min.toExponential(3)} / ${st.field_max.toExponential(3)} ${escapeHtml(st.field_units)}</div></div>
+          <div class="ytwb-kv"><div class="ytwb-kv-k">Std Dev</div><div class="ytwb-kv-v">${st.field_std.toExponential(3)} ${escapeHtml(st.field_units)}</div></div>
+        `;
+      } else {
+        statsGrid.style.display = 'none';
+      }
+    }
+  }
+}

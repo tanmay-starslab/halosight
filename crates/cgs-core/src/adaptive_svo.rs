@@ -578,10 +578,6 @@ impl BrickPool {
         self.resident_bytes
     }
 
-    pub fn resident_count(&self) -> usize {
-        self.entries.len()
-    }
-
     pub fn evictions(&self) -> usize {
         self.evictions
     }
@@ -2720,29 +2716,7 @@ fn sph_cubic_spline(q: f64) -> f64 {
     }
 }
 
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-fn normalize3(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len.is_finite() && len > 1e-12 {
-        [v[0] / len, v[1] / len, v[2] / len]
-    } else {
-        fallback
-    }
-}
+use crate::math_util::{cross3, dot3, normalize3_or as normalize3};
 
 #[cfg(test)]
 mod tests {
@@ -2853,6 +2827,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         }
     }
 
@@ -3085,6 +3060,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
 
         let svo = AdaptiveSvo::build(

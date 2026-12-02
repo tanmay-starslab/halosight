@@ -19,6 +19,10 @@ import { resolveFocusTrapTarget } from '../data/labsHubCatalog';
 import { AstroOrcaPanel } from './AstroOrcaPanel';
 import { ClusterWorkbenchPanel } from './ClusterWorkbenchPanel';
 import { WorkerSupervisorPanel } from './WorkerSupervisorPanel';
+import {
+  TerminalWorkbenchDrawer,
+  TerminalWorkbenchPanel,
+} from './TerminalWorkbenchPanel';
 
 export type AgentDashboardTab =
   | 'tasks'
@@ -28,7 +32,8 @@ export type AgentDashboardTab =
   | 'skills'
   | 'automations'
   | 'tools'
-  | 'cluster';
+  | 'cluster'
+  | 'terminal';
 
 export const AGENT_DASHBOARD_TABPANEL_ID = 'agent-ws-tabpanel';
 
@@ -331,6 +336,7 @@ export interface AgentDashboardModalOptions {
   fetchImpl?: typeof fetch;
   onNotify?: (title: string, subtitle?: string) => void;
   onClose?: () => void;
+  onToggleFloatingTerminal?: () => void;
   getToolAllowlist?: () => Record<AiToolId, boolean>;
 }
 
@@ -475,6 +481,7 @@ export const AGENT_DASHBOARD_TABS: ReadonlyArray<{ id: AgentDashboardTab; label:
   { id: 'automations', label: 'Automations' },
   { id: 'tools', label: 'Tools & BYO-AI' },
   { id: 'cluster', label: 'Cluster / Slurm' },
+  { id: 'terminal', label: 'Terminal' },
 ];
 
 export const TRIGGER_LABELS: Record<AiAutomation['trigger'], string> = {
@@ -716,7 +723,10 @@ export class AgentDashboardModal {
   private readonly fetchImpl: typeof fetch;
   private readonly onNotify?: (title: string, subtitle?: string) => void;
   private readonly onClose?: () => void;
+  private readonly onToggleFloatingTerminal?: () => void;
   private readonly getToolAllowlist: () => Record<AiToolId, boolean>;
+  private terminalPanel: TerminalWorkbenchPanel | null = null;
+  private floatingTerminalDrawer: TerminalWorkbenchDrawer | null = null;
 
   private toolAllowlist: Record<AiToolId, boolean>;
   private openState = false;
@@ -791,6 +801,7 @@ export class AgentDashboardModal {
     this.fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
     this.onNotify = options.onNotify;
     this.onClose = options.onClose;
+    this.onToggleFloatingTerminal = options.onToggleFloatingTerminal;
     this.orcaPanel = new AstroOrcaPanel({
       apiBase: this.apiBase,
       fetchImpl: this.fetchImpl,
@@ -1092,6 +1103,10 @@ export class AgentDashboardModal {
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('cgs:ai-config-changed', this.onAiConfigChanged);
     }
+    this.terminalPanel?.destroy();
+    this.terminalPanel = null;
+    this.floatingTerminalDrawer?.destroy();
+    this.floatingTerminalDrawer = null;
     this.el.remove();
   }
 
@@ -1215,6 +1230,8 @@ export class AgentDashboardModal {
           : 0;
       case 'cluster':
         return this.clusterJobCount;
+      case 'terminal':
+        return this.terminalPanel ? this.terminalPanel.getActiveSessionCount() : 0;
     }
   }
 
@@ -1292,6 +1309,9 @@ export class AgentDashboardModal {
     if (this.activeTab !== 'workers') {
       this.workerPanel?.unmount();
     }
+    if (this.activeTab !== 'terminal') {
+      this.terminalPanel?.pausePolling();
+    }
     this.bodyEl.innerHTML = '';
     this.bodyEl.setAttribute('data-active-tab', this.activeTab);
     this.bodyEl.setAttribute('aria-labelledby', agentDashboardTabId(this.activeTab));
@@ -1321,7 +1341,46 @@ export class AgentDashboardModal {
       case 'cluster':
         this.clusterPanel?.mount(this.bodyEl);
         break;
+      case 'terminal':
+        this.renderTerminalPane();
+        break;
     }
+  }
+
+  toggleFloatingTerminal(): void {
+    if (this.onToggleFloatingTerminal) {
+      this.onToggleFloatingTerminal();
+      return;
+    }
+    if (!this.floatingTerminalDrawer) {
+      this.floatingTerminalDrawer = new TerminalWorkbenchDrawer({
+        apiBase: this.apiBase,
+        fetchImpl: this.fetchImpl,
+        onNotify: this.onNotify,
+      });
+      if (typeof document !== 'undefined' && document.body) {
+        document.body.append(this.floatingTerminalDrawer.el);
+      }
+    }
+    this.floatingTerminalDrawer.toggle();
+  }
+
+  private renderTerminalPane(): void {
+    if (!this.terminalPanel) {
+      this.terminalPanel = new TerminalWorkbenchPanel({
+        apiBase: this.apiBase,
+        fetchImpl: this.fetchImpl,
+        mode: 'embedded',
+        onNotify: this.onNotify,
+        onToggleFloatingDrawer: () => this.toggleFloatingTerminal(),
+      });
+    }
+    this.bodyEl.append(this.terminalPanel.el);
+    void this.terminalPanel.refresh().then(() => {
+      if (!this.destroyed && this.openState) {
+        this.renderNav();
+      }
+    });
   }
 
   private renderGoalRunnerCard(): void {

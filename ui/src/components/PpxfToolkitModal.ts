@@ -11,6 +11,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { getPlotTheme } from '../utils/plotTheme';
 export type PpxfTabId = 'spectrum' | 'losvd-gas' | 'export';
 export type PpxfPresetId =
   | 'early_type_elliptical'
@@ -159,70 +160,7 @@ export const PPXF_PRESETS: readonly PresetDefaults[] = [
     h3: 0.01,
     h4: 0.02,
   },
-];
-
-interface PlotTheme {
-  isLight: boolean;
-  bg: string;
-  panelBg: string;
-  border: string;
-  grid: string;
-  text: string;
-  textSec: string;
-  textMuted: string;
-  data: string;
-  bestFit: string;
-  gas: string;
-  residual: string;
-  band: string;
-  feature: string;
-  losvd: string;
-  gaussRef: string;
-}
-
-function getPlotTheme(): PlotTheme {
-  const isLight = store.get().theme === 'light';
-  if (isLight) {
-    return {
-      isLight: true,
-      bg: '#f7f7f4',
-      panelBg: '#ffffff',
-      border: 'rgba(17, 19, 24, 0.22)',
-      grid: 'rgba(17, 19, 24, 0.09)',
-      text: '#111318',
-      textSec: '#2c313c',
-      textMuted: '#4b515e',
-      data: '#334155',
-      bestFit: '#b45309',
-      gas: '#0f766e',
-      residual: '#1d4ed8',
-      band: 'rgba(29, 78, 216, 0.12)',
-      feature: 'rgba(109, 40, 217, 0.55)',
-      losvd: '#b45309',
-      gaussRef: '#64748b',
-    };
-  }
-  return {
-    isLight: false,
-    bg: '#090b10',
-    panelBg: '#0e1118',
-    border: 'rgba(255, 255, 255, 0.16)',
-    grid: 'rgba(255, 255, 255, 0.08)',
-    text: '#f4f5f7',
-    textSec: '#c4cbd8',
-    textMuted: '#9299a8',
-    data: '#cbd5e1',
-    bestFit: '#f59e0b',
-    gas: '#2dd4bf',
-    residual: '#38bdf8',
-    band: 'rgba(56, 189, 248, 0.16)',
-    feature: 'rgba(167, 139, 250, 0.65)',
-    losvd: '#fbbf24',
-    gaussRef: '#94a3b8',
-  };
-}
-
-export interface PpxfToolkitModalOptions {
+];export interface PpxfToolkitModalOptions {
   onNotify?: (msg: string, sub?: string) => void;
 }
 

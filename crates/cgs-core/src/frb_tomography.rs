@@ -1294,18 +1294,7 @@ pub fn raytrace_single_chord(
     }
 }
 
-fn sorted_percentile(vals: &[f64], p: f64) -> f64 {
-    if vals.is_empty() {
-        return 0.0;
-    }
-    let mut s = vals.to_vec();
-    s.sort_by(|a, b| a.total_cmp(b));
-    let pos = p.clamp(0.0, 1.0) * ((s.len() - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(s.len() - 1);
-    let frac = pos - (lo as f64);
-    s[lo] + frac * (s[hi] - s[lo])
-}
+use crate::math_util::percentile_unsorted as sorted_percentile;
 
 /// Multi-sightline `rayon`-parallelized free-electron halo ray tracer through a loaded 3D `GasSnapshot`.
 pub fn raytrace_snapshot_halo_profile(
@@ -1549,6 +1538,7 @@ pub fn synthesize_demo_frb_cgm_snapshot(m200c_msun: f64, n_cells: usize) -> GasS
         dust_msun: Vec::new(),
         stars: None,
         black_holes: None,
+        element_abundances: None,
     }
 }
 
@@ -2491,6 +2481,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         }
     }
 

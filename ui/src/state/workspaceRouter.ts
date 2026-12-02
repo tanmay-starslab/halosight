@@ -1,5 +1,6 @@
 import { normalizeToolkitId } from '../lib/toolkitIds';
 import type { CosmicObject, RayGeometry, ScaleId, ThemeMode } from '../types';
+import { isValidScale, isValidTheme } from './store';
 
 export type WorkspaceId = 'cgm' | 'fits' | 'spectra' | 'studio';
 
@@ -260,14 +261,6 @@ export function syncToolkitToUrl(toolkitId: string | null): void {
   } catch {
     // Ignore history API errors in restricted sandboxes
   }
-}
-
-function isValidScale(v: unknown): v is ScaleId {
-  return v === 'ISM' || v === 'CGM' || v === 'ICM' || v === 'IGM';
-}
-
-function isValidTheme(v: unknown): v is ThemeMode {
-  return v === 'dark' || v === 'light';
 }
 
 function sanitizeRay(raw: unknown): RayGeometry | undefined {

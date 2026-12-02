@@ -15,3 +15,4 @@ serde_json.workspace = true
 thiserror.workspace = true
 byteorder.workspace = true
 zip.workspace = true
+flate2.workspace = true

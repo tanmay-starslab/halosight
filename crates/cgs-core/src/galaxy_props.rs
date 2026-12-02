@@ -1369,19 +1369,7 @@ fn empty_kinematics_result(
     }
 }
 
-#[inline]
-fn norm3(v: [f64; 3]) -> f64 {
-    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
+use crate::math_util::{cross3, norm3};
 
 #[cfg(test)]
 mod tests {
@@ -1424,6 +1412,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: Some(stars),
             black_holes: None,
+            element_abundances: None,
         }
     }
 

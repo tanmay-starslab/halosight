@@ -159,6 +159,31 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     keywords: ['cgm', 'sightline', 'ray', 'yt', 'salsa', 'absorption', 'cos', 'synthetic'],
   },
   {
+    id: 'yt-workbench',
+    name: 'Native yt Workbench',
+    domain: 'cosmology',
+    domainLabel: 'Multi-Code Simulation Analysis',
+    summary: 'Persistent local yt.load() workbench with visual container and cut_region builder, AST-whitelisted unyt derived fields, 6-mode plotting, and PEP 8 script export.',
+    citation: 'Turk et al. (2011), ApJS, 192, 9',
+    bibtex: `@article{Turk2011yt,
+  author  = {Turk, Matthew J. and Smith, Britton D. and Oishi, Jeffrey S. and Skory, Stephen and Skillman, Samuel W. and Abel, Tom and Norman, Michael L.},
+  title   = {yt: A Multi-code Analysis Toolkit for Astrophysical Simulation Data},
+  journal = {ApJS},
+  year    = {2011},
+  volume  = {192},
+  number  = {1},
+  pages   = {9},
+  doi     = {10.1088/0067-0049/192/1/9}
+}`,
+    nativeEngineLabel: 'Persistent yt + unyt Worker',
+    externalCodeName: 'yt + unyt',
+    installCmd: 'pip install yt unyt',
+    canonicalDeckFilename: 'halosight_yt_workbench.py',
+    supportsPopout: true,
+    deepLinkLabId: 'yt-workbench',
+    keywords: ['yt', 'unyt', 'enzo', 'arepo', 'gizmo', 'ramses', 'flash', 'athena', 'gadget', 'nyx', 'slice', 'projection', 'cut_region'],
+  },
+  {
     id: 'galfit',
     name: 'GALFIT',
     domain: 'morphology',
@@ -2208,6 +2233,17 @@ export function generateCanonicalDeckPreview(
         `af = agama.ActionFinder(pot)`,
         `df = agama.DistributionFunction(type="QuasiIsothermal", potential=pot, Rdisk=3.0, sigmar0=95.0, sigmaz0=55.0)`,
         `posvel, masses = agama.GalaxyModel(pot, df, af).sample(480)`,
+      ].join('\n');
+
+    case 'yt-workbench':
+      return [
+        `# ${deckHeaderName} (HaloSight Native yt Workbench)`,
+        `import yt`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `ds = yt.load("DD0010/DD0010")`,
+        `sp = ds.sphere("c", (150.0, "kpc"))`,
+        `p = yt.ProjectionPlot(ds, "z", ("gas", "density"), data_source=sp)`,
+        `p.save("halosight_yt_workbench.png")`,
       ].join('\n');
 
     default:

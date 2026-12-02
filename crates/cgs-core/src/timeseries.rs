@@ -1075,6 +1075,7 @@ fn build_cgm_outflow_epoch(idx: usize) -> (GasSnapshot, EpochMetrics) {
         dust_msun: Vec::new(),
         stars: None,
         black_holes: None,
+        element_abundances: None,
     };
 
     // Physically calibrated synchronized evolution metrics for this epoch
@@ -1355,6 +1356,7 @@ fn build_cluster_merger_epoch(idx: usize) -> (GasSnapshot, EpochMetrics) {
         dust_msun: Vec::new(),
         stars: None,
         black_holes: None,
+        element_abundances: None,
     };
 
     let log_mstar = 11.45 + 0.42 * u.powf(0.8);

@@ -1398,6 +1398,97 @@ pub fn all_16_ion_densities(
     out
 }
 
+/// Per-cell elemental mass fractions `[C, N, O, Ne, Mg, Si, Fe]` extracted from TNG50
+/// `GFM_Metals`, FIRE-2 `Metallicity[:, 2..11]`, or EAGLE `ElementAbundance/*`.
+/// When provided, each metal ion uses the cell's true `(n_X / n_H) = (X_elem / X_H) * (m_H / m_X)`
+/// instead of scaling solar abundances uniformly by `Z / Z_sun` (eliminating 2x-3x alpha-enhancement bias).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ElementMassFractions {
+    pub c: f64,
+    pub n: f64,
+    pub o: f64,
+    pub ne: f64,
+    pub mg: f64,
+    pub si: f64,
+    pub fe: f64,
+}
+
+impl ElementMassFractions {
+    /// Return the mass fraction of the parent element for `ion`, if tracked.
+    #[inline]
+    pub fn mass_fraction_for_ion(self, ion: IonId) -> Option<f64> {
+        match ion {
+            IonId::HI => None,
+            IonId::CII | IonId::CIII | IonId::CIV => Some(self.c),
+            IonId::NV => Some(self.n),
+            IonId::OI | IonId::OVI | IonId::OVII | IonId::OVIII => Some(self.o),
+            IonId::NeVIII => Some(self.ne),
+            IonId::MgII => Some(self.mg),
+            IonId::SiII | IonId::SiIII | IonId::SiIV => Some(self.si),
+            IonId::FeII | IonId::FeXVII => Some(self.fe),
+        }
+    }
+}
+
+/// Compute all 16 ion number densities [cm^-3] under the specified [`IonizationModel`],
+/// optionally overriding solar-scaled metal abundances with per-cell [`ElementMassFractions`].
+#[inline]
+pub fn all_16_ion_densities_with_elements(
+    n_h_cm3: f64,
+    temp_k: f64,
+    metallicity_zsun: f64,
+    redshift: f64,
+    model: IonizationModel,
+    x_h_mass_frac: f64,
+    elements: Option<ElementMassFractions>,
+) -> [f64; NUM_IONS] {
+    let mut out = all_16_ion_densities_with_model(
+        n_h_cm3,
+        temp_k,
+        metallicity_zsun,
+        redshift,
+        model,
+    );
+    let Some(el) = elements else {
+        return out;
+    };
+    let nh_pos = n_h_cm3.max(0.0);
+    if nh_pos == 0.0 {
+        return out;
+    }
+    let x_h = if x_h_mass_frac.is_finite() && x_h_mass_frac > 0.1 && x_h_mass_frac <= 1.0 {
+        x_h_mass_frac
+    } else {
+        0.76
+    };
+    const M_H_AMU: f64 = 1.00794;
+    let z_pos = metallicity_zsun.max(0.0);
+    for (idx, spec) in ION_SPECS.iter().enumerate() {
+        if !spec.scales_with_z {
+            continue;
+        }
+        if let Some(x_elem) = el.mass_fraction_for_ion(spec.id) {
+            if x_elem.is_finite() && x_elem > 0.0 {
+                let n_x_over_n_h = (x_elem / x_h) * (M_H_AMU / spec.mass_amu);
+                if z_pos > 0.0 && spec.solar_abundance > 0.0 {
+                    out[idx] *= n_x_over_n_h / (spec.solar_abundance * z_pos);
+                } else {
+                    let f_ion = ion_fraction_cloudy_with_model(
+                        spec.id,
+                        nh_pos,
+                        temp_k,
+                        metallicity_zsun,
+                        redshift,
+                        model,
+                    );
+                    out[idx] = nh_pos * n_x_over_n_h * f_ion;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Compute all 16 ion number densities [cm^-3] under the specified [`IonizationModel`].
 #[inline]
 pub fn all_16_ion_densities_with_model(
@@ -1627,19 +1718,7 @@ pub struct CloudyIonRatio {
     pub pie_peak_log_nh: f64,
 }
 
-fn sorted_percentile(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    if sorted.len() == 1 {
-        return sorted[0];
-    }
-    let idx = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
-    let lo = idx.floor() as usize;
-    let hi = (lo + 1).min(sorted.len() - 1);
-    let frac = idx - lo as f64;
-    sorted[lo] + (sorted[hi] - sorted[lo]) * frac
-}
+use crate::math_util::sorted_percentile;
 
 /// Compute exact CLOUDY c17.03 CIE & PIE ion-to-ion ratio bands `log10(N_num / N_den)`
 /// from the embedded `cloudy_ions_16.bin` LUT and Asplund et al. (2009) solar abundances
