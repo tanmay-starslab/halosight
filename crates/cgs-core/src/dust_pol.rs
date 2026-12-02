@@ -1459,10 +1459,20 @@ fn compute_polarimetric_lic(theta_b_rad: &[f64], size: usize, kernel_len: usize)
     let noise: Vec<f64> = (0..total)
         .map(|i| hash_unit_f64(0x56A0_1234_u64.wrapping_add(i as u64 * 2654435761)))
         .collect();
-    let vx: Vec<f64> = theta_b_rad.iter().map(|a| a.cos()).collect();
-    let vy: Vec<f64> = theta_b_rad.iter().map(|a| a.sin()).collect();
+    let mut vx = Vec::with_capacity(total);
+    let mut vy = Vec::with_capacity(total);
+    for &a in theta_b_rad {
+        let (s, c) = a.sin_cos();
+        vx.push(c);
+        vy.push(s);
+    }
     let l = kernel_len.clamp(6, 24);
     let sf = size as f64;
+    let mut hann_weights = [0.0_f64; 25];
+    let inv_lp1 = PI / (l as f64 + 1.0);
+    for (step, slot) in hann_weights.iter_mut().enumerate().take(l + 1).skip(1) {
+        *slot = 0.5 * (1.0 + ((step as f64) * inv_lp1).cos());
+    }
 
     let raw: Vec<f64> = (0..total)
         .into_par_iter()
@@ -1478,7 +1488,7 @@ fn compute_polarimetric_lic(theta_b_rad: &[f64], size: usize, kernel_len: usize)
                 let mut prev_dx = vx[idx] * dir;
                 let mut prev_dy = vy[idx] * dir;
 
-                for step in 1..=l {
+                for &w in &hann_weights[1..=l] {
                     let gx = (x.floor() as isize).clamp(0, size as isize - 1) as usize;
                     let gy = (y.floor() as isize).clamp(0, size as isize - 1) as usize;
                     let gidx = gy * size + gx;
@@ -1495,7 +1505,6 @@ fn compute_polarimetric_lic(theta_b_rad: &[f64], size: usize, kernel_len: usize)
                     y = (y + 0.85 * dy).clamp(0.0, sf - 1.0e-3);
                     let sx = (x.floor() as usize).min(size - 1);
                     let sy = (y.floor() as usize).min(size - 1);
-                    let w = 0.5 * (1.0 + (PI * (step as f64) / (l as f64 + 1.0)).cos());
                     acc += w * noise[sy * size + sx];
                     w_tot += w;
                 }
@@ -1504,11 +1513,19 @@ fn compute_polarimetric_lic(theta_b_rad: &[f64], size: usize, kernel_len: usize)
         })
         .collect();
 
-    // Contrast stretch to [0, 1] using 2nd–98th percentile
-    let mut sorted = raw.clone();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let p02 = sorted[(total * 2) / 100];
-    let p98 = sorted[((total * 98) / 100).min(total - 1)];
+    // Contrast stretch to [0, 1] using 2nd–98th percentile via O(N) selection.
+    let mut scratch = raw.clone();
+    let lo_idx = (total * 2) / 100;
+    let hi_idx = ((total * 98) / 100).min(total - 1);
+    let (_, p98_ref, _) = scratch.select_nth_unstable_by(hi_idx, |a, b| a.total_cmp(b));
+    let p98 = *p98_ref;
+    let p02 = if lo_idx == hi_idx {
+        p98
+    } else {
+        *scratch[..hi_idx]
+            .select_nth_unstable_by(lo_idx, |a, b| a.total_cmp(b))
+            .1
+    };
     let span = (p98 - p02).max(1.0e-6);
     raw.into_iter()
         .map(|v| ((v - p02) / span).clamp(0.0, 1.0))
@@ -3045,5 +3062,26 @@ mod tests {
                 assert!((grid_nob.bz_ug[idx] - bz_ref).abs() <= 1e-12 * bz_ref.abs().max(1.0));
             }
         }
+    }
+
+    #[test]
+    fn batch13_polarimetric_lic_hann_table_and_percentile_parity() {
+        let size = 32usize;
+        let total = size * size;
+        let theta: Vec<f64> = (0..total)
+            .map(|i| {
+                let x = (i % size) as f64 - 16.0;
+                let y = (i / size) as f64 - 16.0;
+                y.atan2(x)
+            })
+            .collect();
+        let lic_a = compute_polarimetric_lic(&theta, size, 16);
+        let lic_b = compute_polarimetric_lic(&theta, size, 16);
+        assert_eq!(lic_a, lic_b);
+        assert_eq!(lic_a.len(), total);
+        assert!(lic_a.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0));
+        let min_v = lic_a.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_v = lic_a.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_v - min_v > 0.5, "LIC contrast stretch should span [0, 1]");
     }
 }

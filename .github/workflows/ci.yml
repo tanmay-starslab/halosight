@@ -96,3 +96,38 @@ jobs:
       - name: Audit UI and README invariants
         working-directory: .
         run: python3 scripts/audit_ui_invariants.py
+
+  tauri:
+    name: Tauri Desktop Check & Tests
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install Linux Tauri dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev xdg-utils
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            src-tauri -> src-tauri/target
+
+      - name: Ensure frontendDist directory exists for tauri::generate_context
+        run: |
+          mkdir -p ui/dist
+          test -f ui/dist/index.html || printf '<!doctype html><html><body></body></html>\n' > ui/dist/index.html
+
+      - name: Run cargo clippy on src-tauri
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run cargo test on src-tauri
+        run: cargo test --manifest-path src-tauri/Cargo.toml

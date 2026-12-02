@@ -4,6 +4,8 @@ import {
   checkBackendHealth,
   formatPhysicalLength,
   getPhysicalRayBounds,
+  initDesktopBackend,
+  isTauriRuntime,
   openNativeSnapshot,
 } from './api/client';
 import { initLiveRpcSync, liveRpcClient } from './api/liveRpc';
@@ -6782,4 +6784,10 @@ function bootstrap(): void {
   });
 }
 
-bootstrap();
+if (isTauriRuntime()) {
+  void initDesktopBackend().finally(() => {
+    bootstrap();
+  });
+} else {
+  bootstrap();
+}

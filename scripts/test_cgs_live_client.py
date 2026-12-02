@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for Cosmic Gas Studio Python SDK v2 (`scripts/cgs_live_client.py`).
+"""Unit tests for HaloSight Python SDK (`scripts/cgs_live_client.py`).
 
 Compatible with both `python3 -m unittest scripts/test_cgs_live_client.py` and `pytest`.
 """
@@ -102,7 +102,7 @@ class TestCgsClientV2(unittest.TestCase):
         self.client = CgsClient(self.base_url)
 
     def test_url_normalization_and_alias(self) -> None:
-        self.assertEqual(SDK_VERSION, "2.0.0")
+        self.assertEqual(SDK_VERSION, "0.6.0")
         self.assertTrue(issubclass(CgsClient, CosmicGasLiveClient))
         c_http = CgsClient("http://127.0.0.1:19061")
         self.assertEqual(c_http.base_url, "http://127.0.0.1:19061")

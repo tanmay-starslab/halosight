@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Automated Playwright Visual & Functional Regression Suite + SSD Cache Benchmark
-for Cosmic Gas Studio.
+for HaloSight.
 
 Boots `cgs-server` on a caller-specified `--port` with guaranteed process-group cleanup
 (`try/finally` + signal handlers, zero leaked processes), benchmarks `/api/hf-cache`
@@ -1377,7 +1377,7 @@ def write_gallery_html(out_dir: Path, report: dict[str, Any]) -> None:
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Cosmic Gas Studio — QA Visual Regression Gallery</title>
+<title>HaloSight — QA Visual Regression Gallery</title>
 <style>
   body {{ margin:0; padding:24px; background:#0b0c10; color:#f2f2f3; font:14px/1.45 system-ui,-apple-system,sans-serif; }}
   header {{ display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-bottom:20px; border-bottom:1px solid #26272e; padding-bottom:14px; }}
@@ -1398,7 +1398,7 @@ def write_gallery_html(out_dir: Path, report: dict[str, Any]) -> None:
 <body>
   <header>
     <div>
-      <h1 style="margin:0;font-size:19px;">Cosmic Gas Studio — Automated Visual Regression Gallery</h1>
+      <h1 style="margin:0;font-size:19px;">HaloSight — Automated Visual Regression Gallery</h1>
       <div style="color:#a1a1aa;font-size:12px;margin-top:4px;">{ssd_line}</div>
     </div>
     <span class="badge">{badge_text}</span>
@@ -1429,7 +1429,7 @@ def parse_viewport(spec: str) -> dict[str, int]:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Automated Playwright visual & functional regression suite + SSD cache benchmark for Cosmic Gas Studio."
+        description="Automated Playwright visual & functional regression suite + SSD cache benchmark for HaloSight."
     )
     p.add_argument("--port", type=int, default=8799, help="Local port for cgs-server (default: 8799)")
     p.add_argument(
@@ -1602,7 +1602,7 @@ def run_suite(args: argparse.Namespace) -> int:
             )
             print(f"  [FAIL] {name}: {exc}", file=sys.stderr)
 
-    print(f"Cosmic Gas Studio QA Visual Suite -> http://127.0.0.1:{args.port}/")
+    print(f"HaloSight QA Visual Suite -> http://127.0.0.1:{args.port}/")
     print(f"  Server binary : {server_bin}")
     print(f"  Output dir    : {out_dir}")
     print(f"  Local HDF5    : {hdf5_path if hdf5_path else 'not found (will skip)'}")
