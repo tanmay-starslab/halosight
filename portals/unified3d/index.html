@@ -8715,23 +8715,43 @@ window.addEventListener("message", (ev) => {
       }
     };
     if (layerId === "density") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.85, mix: 0.82 });
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.85, mix: 0.90 });
       void applyFirstAvailable(["nH", "HI", "OVI"]);
     } else if (layerId === "temperature") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.72 });
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.88 });
       void applyFirstAvailable(["T", "OVI", "nH"]);
     } else if (layerId === "starlight") {
       viewer?.setStars?.({ on: true, dust: true, gasMix: 0.14, mix: 0.98 });
       void applyFirstAvailable(["nH", "HI"]);
     } else if (layerId === "metals") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.75 });
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.88 });
       void applyFirstAvailable(["Z", "OVI", "CIV", "nH"]);
     } else if (layerId === "velocity") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.84, mix: 0.72 });
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.84, mix: 0.88 });
       void applyFirstAvailable(["vmag", "vlos", "OVI", "nH"]);
     } else if (layerId === "magnetic") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.74 });
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.88 });
       void applyFirstAvailable(["Bmag", "Pth", "OVI", "T", "nH"]);
+    }
+  } else if (msg.type === "cgs:set-star-render") {
+    const patch = {};
+    if (typeof msg.on === "boolean") patch.on = msg.on;
+    if (typeof msg.dust === "boolean") patch.dust = msg.dust;
+    if (typeof msg.dustLaw === "string") patch.dustLaw = msg.dustLaw;
+    if (Number.isFinite(Number(msg.dustStrength ?? msg.dustOpacity))) patch.dustStrength = Number(msg.dustStrength ?? msg.dustOpacity);
+    if (Number.isFinite(Number(msg.mix ?? msg.starMix))) patch.mix = Number(msg.mix ?? msg.starMix);
+    if (Number.isFinite(Number(msg.gasMix))) patch.gasMix = Number(msg.gasMix);
+    if (Number.isFinite(Number(msg.mu0 ?? msg.starMu0))) patch.mu0 = Number(msg.mu0 ?? msg.starMu0);
+    if (Number.isFinite(Number(msg.Q))) patch.Q = Number(msg.Q);
+    if (Number.isFinite(Number(msg.sat))) patch.sat = Number(msg.sat);
+    if (Number.isFinite(Number(msg.crispness ?? msg.starCrispness))) patch.crispness = Number(msg.crispness ?? msg.starCrispness);
+    if (Number.isFinite(Number(msg.pointSize ?? msg.starPointSize))) patch.pointSize = Number(msg.pointSize ?? msg.starPointSize);
+    if (Number.isFinite(Number(msg.bloomStrength ?? msg.starBloom))) patch.bloomStrength = Number(msg.bloomStrength ?? msg.starBloom);
+    if (Object.keys(patch).length > 0) {
+      viewer?.setStars?.(patch);
+      if (cmp3dMode !== "off") {
+        scheduleCompareCapture(CMP_SETTLE_MS);
+      }
     }
   } else if (msg.type === "cgs-settings-sync") {
     applySyncedStudioSettings(msg);
@@ -8798,6 +8818,18 @@ window.addEventListener("message", (ev) => {
       viewer?.setStars?.({ dust: msg.value });
     } else if (msg.layer === "dustLaw" && typeof msg.value === "string") {
       viewer?.setStars?.({ dustLaw: msg.value });
+    } else if ((msg.layer === "dustOpacity" || msg.layer === "dustStrength") && Number.isFinite(Number(msg.value))) {
+      viewer?.setStars?.({ dustStrength: Number(msg.value) });
+    } else if (msg.layer === "starMix" && Number.isFinite(Number(msg.value))) {
+      viewer?.setStars?.({ mix: Number(msg.value) });
+    } else if (msg.layer === "starMu0" && Number.isFinite(Number(msg.value))) {
+      viewer?.setStars?.({ mu0: Number(msg.value) });
+    } else if (msg.layer === "starCrispness" && Number.isFinite(Number(msg.value))) {
+      viewer?.setStars?.({ crispness: Number(msg.value) });
+    } else if (msg.layer === "starPointSize" && Number.isFinite(Number(msg.value))) {
+      viewer?.setStars?.({ pointSize: Number(msg.value) });
+    } else if (msg.layer === "starBloom" && Number.isFinite(Number(msg.value))) {
+      viewer?.setStars?.({ bloomStrength: Number(msg.value) });
     } else if (msg.layer === "virialShell" && typeof msg.value === "boolean") {
       if (viewer?.setGuides) {
         viewer.setGuides({ ring: msg.value });
