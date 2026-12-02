@@ -7,6 +7,7 @@ import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { getPlotTheme } from '../utils/plotTheme';
 export type EazySepTabId = 'eazy' | 'sextractor' | 'exports';
 export type EazyPresetId =
   | 'jwst_highz_dropout'
@@ -135,65 +136,13 @@ export interface EazySextractorToolkitModalOptions {
   onNotify?: (msg: string, sub?: string) => void;
 }
 
-
 const EAZY_PRESETS: readonly { id: EazyPresetId; label: string }[] = [
   { id: 'jwst_highz_dropout', label: 'JWST Dropout (z = 8.5)' },
   { id: 'cosmos_lbg_z3', label: 'COSMOS LBG (z = 3.2)' },
   { id: 'quiescent_balmer_z1_8', label: 'Quiescent Balmer (z = 1.8)' },
   { id: 'dusty_starburst_z2_4', label: 'Dusty Starburst (z = 2.4)' },
   { id: 'local_starforming_z0_4', label: 'Local Disk (z = 0.4)' },
-];
-
-interface PlotTheme {
-  isLight: boolean;
-  bg: string;
-  panelBg: string;
-  border: string;
-  grid: string;
-  text: string;
-  textSec: string;
-  accent: string;
-  cyan: string;
-  emerald: string;
-  rose: string;
-  amber: string;
-}
-
-function getPlotTheme(): PlotTheme {
-  const isLight = store.get().theme === 'light';
-  if (isLight) {
-    return {
-      isLight: true,
-      bg: '#f8f8f5',
-      panelBg: '#ffffff',
-      border: 'rgba(17, 19, 24, 0.22)',
-      grid: 'rgba(17, 19, 24, 0.10)',
-      text: '#111318',
-      textSec: '#374151',
-      accent: '#9a6508',
-      cyan: '#0369a1',
-      emerald: '#047857',
-      rose: '#be123c',
-      amber: '#b45309',
-    };
-  }
-  return {
-    isLight: false,
-    bg: '#101216',
-    panelBg: '#161920',
-    border: 'rgba(255, 255, 255, 0.18)',
-    grid: 'rgba(255, 255, 255, 0.08)',
-    text: '#eef1f6',
-    textSec: '#b7bfcc',
-    accent: '#e2b56b',
-    cyan: '#38bdf8',
-    emerald: '#4ade80',
-    rose: '#fb7185',
-    amber: '#f59e0b',
-  };
-}
-
-function fmtNum(v: number, digits = 2): string {
+];function fmtNum(v: number, digits = 2): string {
   return Number.isFinite(v) ? v.toFixed(digits) : '--';
 }
 

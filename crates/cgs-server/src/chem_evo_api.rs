@@ -268,9 +268,10 @@ pub async fn chem_export_handler(
     }
 }
 
-/// Helper used by tests or callers that want to verify active snapshot budget extraction.
-#[allow(dead_code)]
-fn _assert_arc_send(_: Arc<crate::LoadedSnapshot>) {}
+const _: () = {
+    fn assert_send<T: Send>() {}
+    let _ = assert_send::<Arc<crate::LoadedSnapshot>>;
+};
 
 #[cfg(test)]
 mod tests {

@@ -24,6 +24,7 @@ import {
 } from '../api/client';
 import { IONS_16 } from '../data/catalog';
 import { coveringCurveKpc } from '../lib/columnStats';
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { lut } from '../engine/colormaps';
 import {
@@ -11066,15 +11067,7 @@ export class AnalysisView {
 
     off.toBlob((blob) => {
       if (!blob) return;
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      triggerBlobDownload(blob, filename);
     }, 'image/png');
   }
 

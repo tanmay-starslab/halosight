@@ -1350,4 +1350,17 @@ mod tests {
         // Verify Fe XXV thermal broadening uses AMU_KEV rather than M_P_KEV
         assert!((XrayLineComplex::FeXXV.ion_mass_amu() * AMU_KEV - crate::xrism_sz::XRISM_FE_MASS_KEV).abs() < 1e-3);
     }
+
+    #[test]
+    fn test_bremsstrahlung_emissivity_cgs_monotonic_and_guards() {
+        assert_eq!(bremsstrahlung_emissivity_cgs(1e-3, 1e-3, 1.0e4, 1.0), 0.0);
+        assert_eq!(bremsstrahlung_emissivity_cgs(0.0, 1e-3, 1.0e7, 1.0), 0.0);
+        assert_eq!(bremsstrahlung_emissivity_cgs(1e-3, 1e-3, 1.0e7, -1.0), 0.0);
+
+        let e_low = bremsstrahlung_emissivity_cgs(1e-3, 1e-3, 1.0e7, 1.0);
+        let e_high = bremsstrahlung_emissivity_cgs(1e-3, 1e-3, 1.0e7, 5.0);
+        assert!(e_low.is_finite() && e_low > 0.0);
+        assert!(e_high.is_finite() && e_high > 0.0);
+        assert!(e_low > e_high, "bremsstrahlung emissivity must decay with photon energy");
+    }
 }

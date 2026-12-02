@@ -2,6 +2,13 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  buildCsvContent,
+  copyTextToClipboard,
+  copyTextWithFeedback,
+  downloadBibtexFile,
+  downloadCsvFile,
+  downloadJsonFile,
+  downloadPythonFile,
   escapeCsvCell,
   escapeLatex,
   escapePythonString,
@@ -9,7 +16,10 @@ import {
   sanitizePythonDocstring,
   triggerBlobDownload,
 } from '../exportUtils';
-import { escapeLatex as kinematicsEscapeLatex } from '../kinematics';
+import {
+  copyTextToClipboard as kinematicsCopyTextToClipboard,
+  escapeLatex as kinematicsEscapeLatex,
+} from '../kinematics';
 import { buildReproducibleScriptsForContext } from '../../components/ExportModal';
 import { tableToCsv } from '../../components/ArchiveCollectorModal';
 
@@ -209,6 +219,146 @@ describe('exportUtils — deferred Blob download lifecycle', () => {
       (globalThis as Record<string, unknown>).window = origWindow;
       URL.createObjectURL = origCreateObjectURL;
       URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it('builds RFC-4180 CSV content and dispatches typed JSON/CSV/Python/BibTeX downloads', async () => {
+    assert.equal(
+      buildCsvContent(
+        ['id', 'label,with,comma', 'note'],
+        [
+          [1, 'halo "A"', null],
+          [2, 'line1\nline2', Number.NaN],
+        ],
+      ),
+      'id,"label,with,comma",note\n1,"halo ""A""",\n2,"line1\nline2",\n',
+    );
+
+    const captured: Array<{ filename: string; mime: string; text: string }> = [];
+    const origDocument = (globalThis as Record<string, unknown>).document;
+    const origWindow = (globalThis as Record<string, unknown>).window;
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+
+    try {
+      let lastBlob: Blob | null = null;
+      const fakeAnchor = {
+        href: '',
+        download: '',
+        style: { display: '' },
+        click() {
+          if (lastBlob) {
+            captured.push({ filename: this.download, mime: lastBlob.type, text: '' });
+          }
+        },
+        remove() {},
+      };
+      (globalThis as Record<string, unknown>).document = {
+        createElement: () => fakeAnchor,
+        body: { appendChild: () => {} },
+      };
+      (globalThis as Record<string, unknown>).window = {
+        setTimeout: () => 1,
+      };
+      URL.createObjectURL = (blob: Blob | MediaSource) => {
+        lastBlob = blob as Blob;
+        return 'blob:typed';
+      };
+      URL.revokeObjectURL = () => {};
+
+      downloadJsonFile({ ok: true, n: 3 }, 'out.json');
+      captured[captured.length - 1].text = await (lastBlob as unknown as Blob).text();
+
+      downloadCsvFile(['a', 'b'], [[1, 'x,y']], 'out.csv');
+      captured[captured.length - 1].text = await (lastBlob as unknown as Blob).text();
+
+      downloadPythonFile('print("hi")\n', 'run.py');
+      captured[captured.length - 1].text = await (lastBlob as unknown as Blob).text();
+
+      downloadBibtexFile('@article{k, title={T}}', 'cite.bib');
+      captured[captured.length - 1].text = await (lastBlob as unknown as Blob).text();
+
+      assert.equal(captured.length, 4);
+      assert.equal(captured[0].filename, 'out.json');
+      assert.ok(captured[0].mime.startsWith('application/json'));
+      assert.equal(JSON.parse(captured[0].text).n, 3);
+
+      assert.equal(captured[1].filename, 'out.csv');
+      assert.ok(captured[1].mime.startsWith('text/csv'));
+      assert.equal(captured[1].text, 'a,b\n1,"x,y"\n');
+
+      assert.equal(captured[2].filename, 'run.py');
+      assert.ok(captured[2].mime.startsWith('text/x-python'));
+      assert.equal(captured[2].text, 'print("hi")\n');
+
+      assert.equal(captured[3].filename, 'cite.bib');
+      assert.ok(captured[3].mime.startsWith('application/x-bibtex'));
+      assert.equal(captured[3].text, '@article{k, title={T}}');
+    } finally {
+      (globalThis as Record<string, unknown>).document = origDocument;
+      (globalThis as Record<string, unknown>).window = origWindow;
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it('re-exports copyTextToClipboard from kinematics and updates button/toast in copyTextWithFeedback', async () => {
+    assert.equal(kinematicsCopyTextToClipboard, copyTextToClipboard);
+
+    const g = globalThis as Record<string, unknown>;
+    const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const origWindow = g.window;
+    let written = '';
+    const scheduled: Array<{ fn: () => void; ms: number }> = [];
+    const notifications: Array<[string, string | undefined]> = [];
+
+    try {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          clipboard: {
+            writeText: async (text: string) => {
+              written = text;
+            },
+          },
+        },
+      });
+      g.window = {
+        setTimeout: (fn: () => void, ms: number) => {
+          scheduled.push({ fn, ms });
+          return 1;
+        },
+      };
+
+      const fakeBtn = {
+        textContent: 'Copy BibTeX',
+        dataset: {} as Record<string, string>,
+      } as unknown as HTMLButtonElement;
+
+      const ok = await copyTextWithFeedback('@article{foo}', {
+        button: fakeBtn,
+        copiedLabel: 'Copied!',
+        durationMs: 1200,
+        onNotify: (t, s) => notifications.push([t, s]),
+        notifyTitle: 'Copied BibTeX',
+        notifySub: '1 entry',
+      });
+
+      assert.equal(ok, true);
+      assert.equal(written, '@article{foo}');
+      assert.equal(fakeBtn.textContent, 'Copied!');
+      assert.deepEqual(notifications, [['Copied BibTeX', '1 entry']]);
+      assert.equal(scheduled.length, 1);
+      assert.equal(scheduled[0].ms, 1200);
+      scheduled[0].fn();
+      assert.equal(fakeBtn.textContent, 'Copy BibTeX');
+    } finally {
+      if (origNavigatorDesc) {
+        Object.defineProperty(globalThis, 'navigator', origNavigatorDesc);
+      } else {
+        delete g.navigator;
+      }
+      g.window = origWindow;
     }
   });
 });

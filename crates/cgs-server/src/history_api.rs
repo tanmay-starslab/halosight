@@ -4,6 +4,7 @@
 //! - `POST /api/history/load`
 //! - `GET  /api/history/active`
 
+use crate::api_helpers::{locate_catalog_bridge_script, sanitized_file_label};
 use crate::pyneb_toolkit_api::{run_bounded_command, BoundedCommandError};
 use crate::{resolve_python_executable, tng_api, AppState};
 use axum::{
@@ -24,14 +25,6 @@ const ALLOWED_TREE_EXTS: &[&str] = &["hdf5", "h5", "json"];
 const HISTORY_BRIDGE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HISTORY_JSON_BYTES: usize = 32 * 1024 * 1024;
 const MAX_HISTORY_STDERR_BYTES: usize = 64 * 1024;
-
-fn sanitized_file_label(path: &Path) -> String {
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("file")
-        .to_string()
-}
 
 async fn read_bounded_json_file(path: &Path, max_bytes: usize) -> Result<String, String> {
     let label = sanitized_file_label(path);
@@ -74,22 +67,6 @@ pub struct HistoryLoadRequest {
     pub cached_tng: Option<CachedTngTreeRef>,
     #[serde(default)]
     pub demo_preset: Option<String>,
-}
-
-fn locate_catalog_bridge_script() -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("CGS_CATALOG_BRIDGE") {
-        let p = PathBuf::from(env_path);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let candidates = [
-        PathBuf::from("scripts/tng_catalog_bridge.py"),
-        PathBuf::from("../scripts/tng_catalog_bridge.py"),
-        PathBuf::from("../../scripts/tng_catalog_bridge.py"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/tng_catalog_bridge.py"),
-    ];
-    candidates.into_iter().find(|c| c.is_file())
 }
 
 /// Strictly validate a user-supplied merger tree file path against `allowed_roots`

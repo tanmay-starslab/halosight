@@ -6,6 +6,7 @@
 //!   explicit `preset: null`, runs the native Rust solver on `spawn_blocking`, and returns
 //!   `400 Bad Request` on invalid input or `500 Internal Server Error` on task join failure.
 
+use crate::api_helpers::{bad_request, internal_error};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -14,7 +15,7 @@ use cgs_core::arepo_sublink_toolkit::{
     ArepoSublinkRequest,
 };
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
@@ -36,22 +37,6 @@ struct ArepoSublinkApiOverrides {
     minor_merger_count: Option<usize>,
     num_snapshots: Option<usize>,
     num_density_bins: Option<usize>,
-}
-
-fn bad_request(msg: impl Into<String>) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({ "error": msg.into() })),
-    )
-        .into_response()
-}
-
-fn internal_error(msg: impl Into<String>) -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({ "error": msg.into() })),
-    )
-        .into_response()
 }
 
 /// Handler for `GET /api/toolkits/arepo-sublink/status`.

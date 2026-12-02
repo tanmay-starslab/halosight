@@ -7,6 +7,8 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
+import { getPlotTheme } from '../utils/plotTheme';
+import { fmtSci } from '../utils/safeFormat';
 export type TransientsTabId = 'lightcurves' | 'kilonova' | 'tde' | 'snr';
 export type TransientKindId = 'sn_ia' | 'sn_iip' | 'sn_ibc' | 'kilonova' | 'tde';
 
@@ -262,79 +264,6 @@ export const PRESET_DEFAULTS: Record<
   kilonova: { z: 0.0098, mEj: 0.065, mNi: 0.0, e51: 0.002, r0: 0.01 },
   tde: { z: 0.0206, mEj: 1.0, mNi: 0.0, e51: 1.0, r0: 1.0 },
 };
-
-interface PlotTheme {
-  isLight: boolean;
-  bg: string;
-  panelBg: string;
-  border: string;
-  grid: string;
-  text: string;
-  textSec: string;
-  textMuted: string;
-  accent: string;
-  indigo: string;
-  cyan: string;
-  emerald: string;
-  amber: string;
-  orange: string;
-  rose: string;
-  red: string;
-  violet: string;
-}
-
-function getPlotTheme(): PlotTheme {
-  const isLight = store.get().theme === 'light';
-  if (isLight) {
-    return {
-      isLight: true,
-      bg: '#f8f8f5',
-      panelBg: '#ffffff',
-      border: 'rgba(17, 19, 24, 0.22)',
-      grid: 'rgba(17, 19, 24, 0.10)',
-      text: '#111318',
-      textSec: '#2c313c',
-      textMuted: '#4b515e',
-      accent: '#9a6508',
-      indigo: '#4338ca',
-      cyan: '#0369a1',
-      emerald: '#15803d',
-      amber: '#b45309',
-      orange: '#c2410c',
-      rose: '#be123c',
-      red: '#b91c1c',
-      violet: '#6d28d9',
-    };
-  }
-  return {
-    isLight: false,
-    bg: '#090b10',
-    panelBg: '#0d1017',
-    border: 'rgba(255, 255, 255, 0.16)',
-    grid: 'rgba(255, 255, 255, 0.08)',
-    text: '#f4f5f7',
-    textSec: '#c4cbd8',
-    textMuted: '#8d96a8',
-    accent: '#eab308',
-    indigo: '#818cf8',
-    cyan: '#38bdf8',
-    emerald: '#4ade80',
-    amber: '#facc15',
-    orange: '#fb923c',
-    rose: '#f472b6',
-    red: '#f87171',
-    violet: '#a78bfa',
-  };
-}
-
-function fmtSci(v: number, digits = 2): string {
-  if (!Number.isFinite(v) || v === 0) return '0';
-  const av = Math.abs(v);
-  if (av >= 0.01 && av < 1e4) return v.toFixed(digits);
-  const exp = Math.floor(Math.log10(av));
-  const mant = v / Math.pow(10, exp);
-  return `${mant.toFixed(digits)}e${exp}`;
-}
 
 export class TransientsModal {
   private _focusTrap: ModalFocusTrap | null = null;

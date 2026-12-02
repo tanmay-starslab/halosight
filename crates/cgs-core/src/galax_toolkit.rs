@@ -27,7 +27,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Gravitational constant in `kpc (km/s)^2 / M_sun`.
-pub const G_GALACTIC: f64 = 4.300_917_270_6e-6;
+pub const G_GALACTIC: f64 = crate::cosmology::G_KPC_KMS2_MSUN;
 
 /// Conversion factor: `1 (km/s) * Gyr = 1.0227121650537077 kpc`.
 pub const KMS_GYR_TO_KPC: f64 = 1.022_712_165_053_707_7;

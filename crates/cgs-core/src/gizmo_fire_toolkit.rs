@@ -355,20 +355,7 @@ pub fn sanitize_identifier(raw: &str, fallback: &str) -> String {
     }
 }
 
-/// Sanitize a version string reported by local Python metadata to `[A-Za-z0-9._+-]`.
-fn sanitize_version_string(raw: Option<String>) -> Option<String> {
-    let s = raw?;
-    let cleaned: String = s
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
-        .take(32)
-        .collect();
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned)
-    }
-}
+use crate::text_util::sanitize_version_opt as sanitize_version_string;
 
 fn require_finite(opt: Option<f64>, name: &str) -> Result<Option<f64>, String> {
     if let Some(v) = opt {

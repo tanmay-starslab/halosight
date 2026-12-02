@@ -9,6 +9,7 @@ import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { getPlotTheme } from '../utils/plotTheme';
 export type DustPolTabId = 'stokes' | 'hro_rat' | 'dcf_st21' | 'zeeman';
 export type DustPolPresetId =
   | 'orion_a_alma'
@@ -202,7 +203,6 @@ export interface DustPolarizationModalOptions {
   onClose?: () => void;
 }
 
-
 const CMAP_INFERNO: readonly RgbStop[] = [
   [10, 8, 28],
   [54, 16, 102],
@@ -296,78 +296,6 @@ const PRESET_DEFAULTS: Record<
     inclination: 74,
   },
 };
-
-interface PlotTheme {
-  isLight: boolean;
-  bg: string;
-  panelBg: string;
-  border: string;
-  grid: string;
-  text: string;
-  textSec: string;
-  textMuted: string;
-  gold: string;
-  goldSoft: string;
-  cyan: string;
-  cyanSoft: string;
-  emerald: string;
-  emeraldSoft: string;
-  rose: string;
-  roseSoft: string;
-  violet: string;
-  orange: string;
-  slate: string;
-}
-
-function getPlotTheme(): PlotTheme {
-  const isLight =
-    store.get().theme === 'light' ||
-    document.documentElement.getAttribute('data-theme') === 'light';
-  if (isLight) {
-    return {
-      isLight: true,
-      bg: '#f7f7f3',
-      panelBg: '#ffffff',
-      border: 'rgba(17, 19, 24, 0.24)',
-      grid: 'rgba(17, 19, 24, 0.10)',
-      text: '#0f141e',
-      textSec: '#262d3a',
-      textMuted: '#475061',
-      gold: '#9a5b04',
-      goldSoft: 'rgba(154, 91, 4, 0.14)',
-      cyan: '#0369a1',
-      cyanSoft: 'rgba(3, 105, 161, 0.14)',
-      emerald: '#047857',
-      emeraldSoft: 'rgba(4, 120, 87, 0.13)',
-      rose: '#be123c',
-      roseSoft: 'rgba(190, 18, 60, 0.13)',
-      violet: '#6d28d9',
-      orange: '#c2410c',
-      slate: '#475569',
-    };
-  }
-  return {
-    isLight: false,
-    bg: '#090b10',
-    panelBg: '#0d111a',
-    border: 'rgba(255, 255, 255, 0.18)',
-    grid: 'rgba(255, 255, 255, 0.08)',
-    text: '#f4f6fa',
-    textSec: '#cbd5e1',
-    textMuted: '#94a3b8',
-    gold: '#f5b942',
-    goldSoft: 'rgba(245, 185, 66, 0.17)',
-    cyan: '#38bdf8',
-    cyanSoft: 'rgba(56, 189, 248, 0.16)',
-    emerald: '#34d399',
-    emeraldSoft: 'rgba(52, 211, 153, 0.14)',
-    rose: '#fb7185',
-    roseSoft: 'rgba(251, 113, 133, 0.14)',
-    violet: '#a78bfa',
-    orange: '#fb923c',
-    slate: '#94a3b8',
-  };
-}
 
 function fmtCompact(val: number, digits = 2): string {
   if (!Number.isFinite(val)) return '--';

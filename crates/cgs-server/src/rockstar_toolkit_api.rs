@@ -5,7 +5,7 @@
 //! - `POST /api/toolkits/rockstar/run`: Runs the 6D phase-space ROCKSTAR halo/subhalo finder,
 //!   spherical overdensities, Bullock/Peebles spin, SHMF, Consistent-Trees MAH, and exporters.
 
-use crate::pyneb_toolkit_api::{run_bounded_command, TOOLKIT_PROBE_MAX_STDOUT_BYTES};
+use crate::api_helpers::probe_python_with_timeout;
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -49,20 +49,6 @@ struct PyProbeOutput {
     pynbody: Option<String>,
 }
 
-async fn probe_python_with_timeout(
-    program: &str,
-    args: &[&str],
-    timeout: Duration,
-) -> Option<PyProbeOutput> {
-    let output = run_bounded_command(program, args, timeout, TOOLKIT_PROBE_MAX_STDOUT_BYTES, 0)
-        .await
-        .ok()?;
-    if output.stdout_truncated || !output.status.success() {
-        return None;
-    }
-    serde_json::from_slice::<PyProbeOutput>(&output.stdout).ok()
-}
-
 /// Safely probe local ROCKSTAR / Consistent-Trees binaries and Python analysis packages
 /// with a strict subprocess timeout (zero user-controlled shell interpolation).
 pub async fn detect_local_engine_status_async() -> RockstarEngineStatus {
@@ -85,7 +71,8 @@ print(json.dumps({"ytree": pkg_ver("ytree"), "halotools": pkg_ver("halotools"), 
             install_hint: "Install ROCKSTAR / Consistent-Trees or run native Rust 6D FOF"
                 .to_string(),
         });
-    let py = probe_python_with_timeout("python3", &["-I", "-c", PROBE_CODE], PROBE_TIMEOUT).await;
+    let py: Option<PyProbeOutput> =
+        probe_python_with_timeout("python3", &["-I", "-c", PROBE_CODE], PROBE_TIMEOUT).await;
 
     let (ytree_version, halotools_version, pynbody_version) = match py {
         Some(p) => (p.ytree, p.halotools, p.pynbody),
@@ -350,7 +337,7 @@ mod tests {
     #[tokio::test]
     async fn rockstar_status_probe_enforces_subprocess_timeout() {
         let start = std::time::Instant::now();
-        let res = super::probe_python_with_timeout(
+        let res = super::probe_python_with_timeout::<super::PyProbeOutput>(
             "python3",
             &["-I", "-c", "import time; time.sleep(10)"],
             std::time::Duration::from_millis(120),

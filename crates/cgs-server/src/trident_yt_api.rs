@@ -5,7 +5,7 @@
 //!   instrument-convolved absorption spectrum, SALSA absorber extraction, 2D preview map,
 //!   and canonical `run_yt_trident.py` + `run_salsa_catalog.py` Python script generators.
 
-use crate::pyneb_toolkit_api::{run_bounded_command, TOOLKIT_PROBE_MAX_STDOUT_BYTES};
+use crate::api_helpers::probe_python_with_timeout;
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -62,20 +62,6 @@ fn fallback_native_only_status() -> TridentYtEngineStatus {
     }
 }
 
-async fn probe_python_with_timeout(
-    program: &str,
-    args: &[&str],
-    timeout: Duration,
-) -> Option<PyProbeOutput> {
-    let output = run_bounded_command(program, args, timeout, TOOLKIT_PROBE_MAX_STDOUT_BYTES, 0)
-        .await
-        .ok()?;
-    if output.stdout_truncated || !output.status.success() {
-        return None;
-    }
-    serde_json::from_slice::<PyProbeOutput>(&output.stdout).ok()
-}
-
 /// Strip both POSIX (`/`) and Windows (`\`) directory components so no raw host filesystem path
 /// is leaked in API responses regardless of host OS.
 fn sanitize_executable_label(raw: &str) -> String {
@@ -110,7 +96,8 @@ def pkg_ver(name):
         return "installed"
 print(json.dumps({"python": sys.executable, "yt": pkg_ver("yt"), "trident": pkg_ver("trident"), "salsa": pkg_ver("salsa")}))"#;
 
-    let probe = probe_python_with_timeout("python3", &["-I", "-c", PROBE_CODE], PROBE_TIMEOUT).await;
+    let probe: Option<PyProbeOutput> =
+        probe_python_with_timeout("python3", &["-I", "-c", PROBE_CODE], PROBE_TIMEOUT).await;
 
     match probe {
         Some(p) => {
@@ -298,7 +285,7 @@ mod tests {
     #[tokio::test]
     async fn status_probe_enforces_subprocess_timeout_without_hanging() {
         let start = std::time::Instant::now();
-        let res = super::probe_python_with_timeout(
+        let res = super::probe_python_with_timeout::<super::PyProbeOutput>(
             "python3",
             &["-I", "-c", "import time; time.sleep(10)"],
             std::time::Duration::from_millis(120),

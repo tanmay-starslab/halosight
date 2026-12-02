@@ -1866,6 +1866,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         }
     }
 
@@ -2072,6 +2073,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
 
         let index = SpatialIndex::build(&snap);
@@ -2250,6 +2252,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
 
         let index = SpatialIndex::build(&snap);
@@ -2356,6 +2359,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
 
         let index = SpatialIndex::build(&snap);
@@ -2476,6 +2480,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
         let index = SpatialIndex::build(&snap);
         let off = RaySpec {
@@ -2602,6 +2607,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
 
         let index = SpatialIndex::build(&snap);
@@ -3011,6 +3017,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
 
         let index = SpatialIndex::build(&snap);
@@ -3151,6 +3158,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
 
         let index = SpatialIndex::build(&snap);
@@ -3572,5 +3580,38 @@ mod tests {
             "z_end ({}) must match redshift at actual traced length ({expected_z_end})",
             res.z_end
         );
+    }
+
+    #[test]
+    fn test_cast_rays_batch_matches_single_ray_casts() {
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(64)).unwrap();
+        let index = SpatialIndex::build(&snap);
+        let specs = vec![
+            RaySpec {
+                origin_kpc: [-50.0, 10.0, 0.0],
+                direction: [1.0, 0.0, 0.0],
+                length_kpc: 100.0,
+                step_kpc: None,
+                num_samples: Some(32),
+                redshift: Some(0.0),
+                hubble_flow: false,
+            },
+            RaySpec {
+                origin_kpc: [0.0, -50.0, 15.0],
+                direction: [0.0, 1.0, 0.0],
+                length_kpc: 100.0,
+                step_kpc: None,
+                num_samples: Some(32),
+                redshift: Some(0.0),
+                hubble_flow: false,
+            },
+        ];
+        let batch = index.cast_rays_batch(&snap, &specs);
+        assert_eq!(batch.len(), specs.len());
+        for (res, spec) in batch.iter().zip(specs.iter()) {
+            let single = index.cast_ray(&snap, spec);
+            assert_eq!(res.samples.len(), single.samples.len());
+            assert!((res.total_nh_cm2 - single.total_nh_cm2).abs() <= 1e-12 * single.total_nh_cm2.max(1.0));
+        }
     }
 }
