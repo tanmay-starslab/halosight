@@ -125,7 +125,7 @@ describe('w70b post-revamp glass icons, typography, and surface cohesion', () =>
     assert.ok(bgRule.includes('backdrop-filter: var(--glass-blur);'));
     assert.ok(bgRule.includes('border-radius: 14px;'));
     assert.ok(bgRule.includes('box-shadow: var(--shadow-float), var(--glass-specular);'));
-    assert.ok(bgRule.includes('z-index: var(--z-drawer);'));
+    assert.ok(bgRule.includes('z-index: calc(var(--z-drawer) - 1);'));
 
     const termRule = css.match(/\.terminal-drawer\s*\{[^}]*\}/)?.[0] ?? '';
     assert.ok(termRule.includes('background: var(--bg-glass-strong);'));

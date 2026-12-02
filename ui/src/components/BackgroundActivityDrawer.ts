@@ -36,7 +36,7 @@ function ensureDrawerStyles(): void {
       border: 1px solid var(--border-strong);
       border-radius: 14px;
       box-shadow: var(--shadow-float), var(--glass-specular);
-      z-index: var(--z-drawer);
+      z-index: calc(var(--z-drawer) - 1);
       font-family: var(--font-sans);
       font-size: 12px;
       font-variant-numeric: tabular-nums;
