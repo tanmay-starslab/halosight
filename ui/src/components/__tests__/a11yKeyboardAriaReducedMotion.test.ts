@@ -27,6 +27,16 @@ describe('Accessibility: keyboard operability, Escape/focus traps, aria-live & p
     assert.match(src, /window\.addEventListener\('keydown',\s*onKeyDown,\s*true\)/);
     assert.match(src, /window\.removeEventListener\('keydown',\s*onKeyDown,\s*true\)/);
     assert.match(src, /previousFocus/, 'openUploadModal must restore focus on close');
+    assert.match(
+      src,
+      /!this\.popoverEl\.contains\(el\)/,
+      'openUploadModal must fall back to visible picker trigger when previousFocus is inside hidden popover',
+    );
+    assert.match(
+      src,
+      /!el\.closest\('\[hidden\], \[inert\]'\)/,
+      'openUploadModal must not attempt to focus an element inside a hidden or inert ancestor',
+    );
   });
 
   it('Hdf5Modal filesystem list avoids nested interactive controls and marks feedback banners live', () => {
@@ -63,9 +73,20 @@ describe('Accessibility: keyboard operability, Escape/focus traps, aria-live & p
     );
   });
 
-  it('Clickable <tr> rows across all 12 Science Modals are keyboard-operable with Enter and Space', () => {
+  it('Clickable <tr> rows across Science Modals are keyboard-operable without nested button roles', () => {
+    const blindFinderSrc = readComponent('BlindFinderModal.ts');
+    assert.doesNotMatch(
+      blindFinderSrc,
+      /<tr[^>]*data-select-sys[^>]*role="button"/,
+      'BlindFinderModal.ts: row containing Deblend button must not use role="button" on <tr>',
+    );
+    assert.match(
+      blindFinderSrc,
+      /<button type="button" class="bf-row-select-btn" data-select-sys-btn="\$\{idx\}" aria-pressed=/,
+      'BlindFinderModal.ts: system rows must expose a native keyboard-reachable selection button',
+    );
+
     const modals = [
-      'BlindFinderModal.ts',
       'BlazarNeutrinoModal.ts',
       'CmbSpectraModal.ts',
       'CosmoEvolutionModal.ts',

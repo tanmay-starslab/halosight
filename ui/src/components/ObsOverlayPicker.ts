@@ -803,12 +803,21 @@ export class ObsOverlayPicker {
       }
     };
 
+    const isFocusableTarget = (el: HTMLElement | null): el is HTMLElement =>
+      Boolean(
+        el &&
+          el.isConnected &&
+          !this.popoverEl.contains(el) &&
+          !el.closest('[hidden], [inert]') &&
+          !el.hasAttribute('disabled'),
+      );
+
     const closeModal = () => {
       if (closed) return;
       closed = true;
       window.removeEventListener('keydown', onKeyDown, true);
       backdrop.remove();
-      const target = previousFocus && previousFocus.isConnected ? previousFocus : this.btnEl;
+      const target = isFocusableTarget(previousFocus) ? previousFocus : this.btnEl;
       if (target && target.isConnected) {
         target.focus({ preventScroll: true });
       }
