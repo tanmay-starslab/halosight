@@ -709,6 +709,14 @@ fn resolve_suite_citation(sim_code: &str, active_lab: Option<&ProjectActiveLabSp
     }
 }
 
+/// Return up to `max_chars` Unicode scalar values from `s` without slicing mid-codepoint.
+fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
 /// Generate a JOSS / ApJ Methods reproducibility card (plain-text Methods paragraph,
 /// ADS-formatted BibTeX, and complete Markdown reproducibility report).
 pub fn build_reproducibility_card(
@@ -758,7 +766,7 @@ pub fn build_reproducibility_card(
         normalized.title,
         normalized.app_version,
         normalized.schema_version,
-        &fingerprint[..fingerprint.len().min(16)],
+        truncate_chars(fingerprint, 16),
         short_fnv1a,
         normalized.dataset.id,
         normalized.dataset.simulation_code,
@@ -788,7 +796,7 @@ pub fn build_reproducibility_card(
 }}"#,
         ver_key = normalized.app_version.replace('.', "_"),
         ver = normalized.app_version,
-        fp = &fingerprint[..fingerprint.len().min(16)],
+        fp = truncate_chars(fingerprint, 16),
     );
 
     let cloudy_bibtex = if normalized.sightline.enabled {
@@ -1151,8 +1159,8 @@ pub fn validate_and_normalize_bundle(bundle: CgsProjectBundle) -> ProjectValidat
     } else {
         errors.push(format!(
             "Integrity fingerprint mismatch: bundle contents do not match recorded digest (expected {}, got {}).",
-            &computed_fingerprint[..16],
-            &supplied_fp[..supplied_fp.len().min(16)]
+            truncate_chars(&computed_fingerprint, 16),
+            truncate_chars(&supplied_fp, 16)
         ));
         (false, "mismatch".to_string(), true)
     };
@@ -1626,5 +1634,28 @@ mod tests {
         assert!(!rep.valid);
         assert!(!rep.schema_compatible);
         assert!(rep.errors.iter().any(|e| e.contains("schema_version")));
+    }
+
+    #[test]
+    fn test_multibyte_utf8_fingerprint_no_panic() {
+        // Multi-byte UTF-8 character straddling byte offset 16 (15 ASCII bytes + 2-byte 'é')
+        let multibyte_fp = "0123456789abcdeé_extra_bytes".to_string();
+        let b = CgsProjectBundle {
+            fingerprint: multibyte_fp.clone(),
+            ..Default::default()
+        };
+        let rep = validate_and_normalize_bundle(b);
+        assert!(!rep.valid);
+        assert!(rep.tamper_detected);
+        assert_eq!(rep.fingerprint_status, "mismatch");
+        assert!(rep
+            .errors
+            .iter()
+            .any(|e| e.contains("0123456789abcdeé")));
+
+        // Also verify build_reproducibility_card handles non-ASCII fingerprints safely
+        let card = build_reproducibility_card(&rep.normalized, &multibyte_fp, "deadbeef", "?q=1");
+        assert!(card.methods_text.contains("0123456789abcdeé"));
+        assert!(card.bibtex.contains("0123456789abcdeé"));
     }
 }
