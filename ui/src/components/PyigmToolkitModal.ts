@@ -759,9 +759,17 @@ export class PyigmToolkitModal {
     else if (key === 'dpl_log_n_star') this.req.dpl_log_n_star = val;
     else if (key === 'dpl_beta_1') {
       this.req.dpl_beta_1 = val;
-      if (this.req.dpl_beta_2 <= val + 0.1) this.req.dpl_beta_2 = Math.min(4.0, val + 0.2);
+      if (this.req.dpl_beta_2 <= val + 0.1) {
+        this.req.dpl_beta_2 = Math.min(4.0, val + 0.2);
+        const b2 = this.overlay.querySelector<HTMLInputElement>('[data-input="dpl_beta_2"]');
+        if (b2) b2.value = String(this.req.dpl_beta_2);
+      }
     } else if (key === 'dpl_beta_2') {
       this.req.dpl_beta_2 = Math.max(val, this.req.dpl_beta_1 + 0.1);
+      if (this.req.dpl_beta_2 !== val) {
+        const b2 = this.overlay.querySelector<HTMLInputElement>('[data-input="dpl_beta_2"]');
+        if (b2) b2.value = String(this.req.dpl_beta_2);
+      }
     } else if (key === 'log_nhi_threshold') this.req.log_nhi_threshold = val;
     else if (key === 'r_vir_kpc') this.req.r_vir_kpc = val;
     else if (key === 'log_mstar') this.req.log_mstar = val;

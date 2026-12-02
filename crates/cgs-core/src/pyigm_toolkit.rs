@@ -637,6 +637,36 @@ pub fn pyigm_presets() -> Vec<PyigmPresetInfo> {
     ]
 }
 
+/// Hydrate a full `PyigmToolkitRequest` from a curated preset ID.
+/// Unknown preset IDs fall back to `PyigmToolkitRequest::default()` with `preset_id` preserved
+/// so downstream validation can still validate/accept custom preset IDs.
+pub fn pyigm_preset_request(preset_id: &str) -> PyigmToolkitRequest {
+    if let Some(p) = pyigm_presets().into_iter().find(|p| p.id == preset_id) {
+        let gamma_z = match p.id.as_str() {
+            "inoue14_igm_z3" => 1.8,
+            "worseck14_z45" => 2.2,
+            "quiescent_dla_z1" => 1.2,
+            _ => 1.5,
+        };
+        PyigmToolkitRequest {
+            preset_id: p.id,
+            cddf_model: p.cddf_model,
+            redshift: p.redshift,
+            gamma_z,
+            r_vir_kpc: p.r_vir_kpc,
+            log_mstar: p.log_mstar,
+            log_nhi_threshold: p.log_nhi_threshold,
+            galaxy_population: p.galaxy_population,
+            ..PyigmToolkitRequest::default()
+        }
+    } else {
+        PyigmToolkitRequest {
+            preset_id: preset_id.to_string(),
+            ..PyigmToolkitRequest::default()
+        }
+    }
+}
+
 /// Validate request inputs strictly (finite values, physical ranges, safe preset_id).
 pub fn validate_pyigm_request(req: &PyigmToolkitRequest) -> Result<(), String> {
     if req.preset_id.is_empty()
@@ -693,7 +723,8 @@ pub fn validate_pyigm_request(req: &PyigmToolkitRequest) -> Result<(), String> {
     Ok(())
 }
 
-/// Generate a canonical, standalone Python script using `pyigm` + `astropy`.
+/// Generate a canonical, standalone Python script using `pyigm` + `astropy`
+/// that faithfully honors the selected CDDF model (`P14`, `I14`, or `DPL`) and parameters.
 pub fn generate_run_pyigm_py(req: &PyigmToolkitRequest) -> String {
     let model_name = match req.cddf_model {
         CddfModel::Prochaska2014 => "P14",
@@ -720,11 +751,24 @@ except ImportError:
 PRESET_ID = "{preset_id}"
 CDDF_MODEL = "{model_name}"
 REDSHIFT = {z:.3}
+GAMMA_Z = {gamma_z:.3}
+DPL_LOG_N_STAR = {dpl_log_n_star:.3}
+DPL_BETA_1 = {dpl_beta_1:.3}
+DPL_BETA_2 = {dpl_beta_2:.3}
 LOG_NHI_GRID = np.linspace({n_min:.2}, {n_max:.2}, {n_bins})
 R_VIR_KPC = {r_vir:.1}
 LOG_MSTAR = {log_mstar:.2}
 LOG_NHI_THRESHOLD = {log_nth:.2}
 GALAXY_POP = "{pop_label}"
+
+OMEGA_M = 0.315
+OMEGA_L = 0.685
+
+
+def absorption_dx_dz(z):
+    """Bahcall & Peebles (1969) absorption path derivative dX/dz."""
+    zp1 = 1.0 + z
+    return (zp1 ** 2) / np.sqrt(OMEGA_M * zp1 ** 3 + OMEGA_L)
 
 
 def worseck14_lambda_mfp_pmpc(z):
@@ -732,21 +776,78 @@ def worseck14_lambda_mfp_pmpc(z):
     return 37.0 * ((1.0 + z) / 5.0) ** (-5.4)
 
 
+def eval_log_f_nx_inoue14(log_nhi, z):
+    """Inoue et al. (2014, MNRAS, 442, 1805) two-component LAF + DLA log10 f(N_HI, X)."""
+    nhi = 10.0 ** np.asarray(log_nhi, dtype=float)
+    n_l, n_c, n_u = 1.0e12, 1.6e17, 1.0e23
+    if z < 1.2:
+        f_laf_z = 500.0 * ((1.0 + z) / 2.2) ** 0.2
+    elif z < 4.7:
+        f_laf_z = 500.0 * ((1.0 + z) / 2.2) ** 2.7
+    else:
+        f_laf_z = 500.0 * (5.7 / 2.2) ** 2.7 * ((1.0 + z) / 5.7) ** 4.5
+    beta_laf = 1.7
+    norm_laf = (beta_laf - 1.0) / (n_l ** (1.0 - beta_laf) - n_u ** (1.0 - beta_laf))
+    d2n_laf = f_laf_z * norm_laf * nhi ** (-beta_laf) * np.exp(-((nhi / 1.0e21) ** 1.2))
+    f_dla_z = 1.1 * ((1.0 + z) / 3.0) ** (1.0 if z < 2.0 else 2.0)
+    g_dla = ((nhi / n_c) ** (-0.9)) * np.exp(-nhi / 3.5e21) * (1.0 - np.exp(-nhi / n_c)) / 2.4e19
+    d2n_dndz = np.maximum(d2n_laf + f_dla_z * np.maximum(g_dla, 0.0), 1.0e-40)
+    return np.log10(np.maximum(d2n_dndz / absorption_dx_dz(z), 1.0e-40))
+
+
+def eval_log_f_nx_dpl(log_nhi, z, gamma_z=GAMMA_Z, log_n_star=DPL_LOG_N_STAR, beta_1=DPL_BETA_1, beta_2=DPL_BETA_2):
+    """Smooth double power-law log10 f(N_HI, X) matching HaloSight DPL parameters."""
+    log_nhi = np.asarray(log_nhi, dtype=float)
+    log_f_star = -23.05 - 1.48 * (log_n_star - 20.5)
+    x = log_nhi - log_n_star
+    delta_beta = max(beta_2 - beta_1, 0.05)
+    u = delta_beta * x
+    log10_denom = np.where(u > 20.0, u, np.where(u < -20.0, 0.0, np.log10(1.0 + 10.0 ** np.clip(u, -20.0, 20.0))))
+    z_shift = (gamma_z - 0.5) * 0.7 * np.log10((1.0 + z) / 3.4)
+    return log_f_star - beta_1 * x - log10_denom + z_shift
+
+
+def integrate_lox(eval_fn, log_lo, log_hi, n_steps=64):
+    """Integrate l(X) = integral f(N_HI, X) dN_HI over [log_lo, log_hi]."""
+    grid = np.linspace(log_lo, log_hi, n_steps + 1)
+    integrand = np.log(10.0) * (10.0 ** (eval_fn(grid) + grid))
+    trapz = getattr(np, "trapezoid", np.trapz)
+    return float(trapz(integrand, grid))
+
+
 if __name__ == "__main__":
     print(f"Preset: {{PRESET_ID}} | Model: {{CDDF_MODEL}} | z = {{REDSHIFT:.2f}}")
     print(f"Worseck+14 lambda_mfp(z={{REDSHIFT:.2f}}) = {{worseck14_lambda_mfp_pmpc(REDSHIFT):.2f}} pMpc")
-    if HAS_PYIGM:
-        fN_model = FNModel.default_model(use_mcmc=False)
-        log_fN = fN_model.evaluate(LOG_NHI_GRID, REDSHIFT)
-        l_lls = fN_model.calculate_lox(REDSHIFT, 17.2, 20.3)
-        l_dla = fN_model.calculate_lox(REDSHIFT, 20.3, 22.5)
-        print(f"pyigm l(X) [LLS 17.2-20.3] = {{l_lls:.4f}} | [DLA >=20.3] = {{l_dla:.4f}}")
-    else:
-        print("Install pyigm (`pip install pyigm linetools astropy`) to run native FNModel.")
+    if CDDF_MODEL == "P14":
+        if HAS_PYIGM:
+            fN_model = FNModel.default_model(use_mcmc=False)
+            log_fN = fN_model.evaluate(LOG_NHI_GRID, REDSHIFT)
+            l_lls = fN_model.calculate_lox(REDSHIFT, 17.2, 20.3)
+            l_dla = fN_model.calculate_lox(REDSHIFT, 20.3, 22.5)
+            print(f"pyigm P14 l(X) [LLS 17.2-20.3] = {{l_lls:.4f}} | [DLA >=20.3] = {{l_dla:.4f}}")
+        else:
+            print("Install pyigm (`pip install pyigm linetools astropy`) to run native Prochaska+14 FNModel.")
+    elif CDDF_MODEL == "I14":
+        log_fN = eval_log_f_nx_inoue14(LOG_NHI_GRID, REDSHIFT)
+        l_lls = integrate_lox(lambda g: eval_log_f_nx_inoue14(g, REDSHIFT), 17.2, 20.3)
+        l_dla = integrate_lox(lambda g: eval_log_f_nx_inoue14(g, REDSHIFT), 20.3, 22.5)
+        print(f"Inoue+14 l(X) [LLS 17.2-20.3] = {{l_lls:.4f}} | [DLA >=20.3] = {{l_dla:.4f}}")
+    elif CDDF_MODEL == "DPL":
+        log_fN = eval_log_f_nx_dpl(LOG_NHI_GRID, REDSHIFT)
+        l_lls = integrate_lox(lambda g: eval_log_f_nx_dpl(g, REDSHIFT), 17.2, 20.3)
+        l_dla = integrate_lox(lambda g: eval_log_f_nx_dpl(g, REDSHIFT), 20.3, 22.5)
+        print(
+            f"DPL (logN*={{DPL_LOG_N_STAR:.2f}}, b1={{DPL_BETA_1:.2f}}, b2={{DPL_BETA_2:.2f}}) "
+            f"l(X) [LLS 17.2-20.3] = {{l_lls:.4f}} | [DLA >=20.3] = {{l_dla:.4f}}"
+        )
 "#,
         preset_id = req.preset_id,
         model_name = model_name,
         z = req.redshift,
+        gamma_z = req.gamma_z,
+        dpl_log_n_star = req.dpl_log_n_star,
+        dpl_beta_1 = req.dpl_beta_1,
+        dpl_beta_2 = req.dpl_beta_2,
         n_min = req.log_nhi_min,
         n_max = req.log_nhi_max,
         n_bins = req.n_cddf_bins,
@@ -1145,6 +1246,34 @@ mod tests {
             ..Default::default()
         };
         assert!(run_pyigm_toolkit(&bad_beta).is_err());
+    }
+
+    #[test]
+    fn preset_hydration_and_python_script_honor_cddf_model_and_dpl_params() {
+        let inoue_req = pyigm_preset_request("inoue14_igm_z3");
+        assert_eq!(inoue_req.cddf_model, CddfModel::Inoue2014);
+        assert!((inoue_req.redshift - 3.0).abs() < 1e-9);
+        assert!((inoue_req.r_vir_kpc - 120.0).abs() < 1e-9);
+        assert!((inoue_req.log_nhi_threshold - 17.2).abs() < 1e-9);
+        assert_eq!(inoue_req.galaxy_population, GalaxyPopulation::All);
+
+        let inoue_py = generate_run_pyigm_py(&inoue_req);
+        assert!(inoue_py.contains("CDDF_MODEL = \"I14\""));
+        assert!(inoue_py.contains("eval_log_f_nx_inoue14"));
+
+        let mut dpl_req = pyigm_preset_request("quiescent_dla_z1");
+        assert_eq!(dpl_req.cddf_model, CddfModel::DoublePowerLaw);
+        assert!((dpl_req.redshift - 1.0).abs() < 1e-9);
+        assert_eq!(dpl_req.galaxy_population, GalaxyPopulation::Quiescent);
+        dpl_req.dpl_log_n_star = 19.75;
+        dpl_req.dpl_beta_1 = 1.35;
+        dpl_req.dpl_beta_2 = 2.85;
+        let dpl_py = generate_run_pyigm_py(&dpl_req);
+        assert!(dpl_py.contains("CDDF_MODEL = \"DPL\""));
+        assert!(dpl_py.contains("DPL_LOG_N_STAR = 19.750"));
+        assert!(dpl_py.contains("DPL_BETA_1 = 1.350"));
+        assert!(dpl_py.contains("DPL_BETA_2 = 2.850"));
+        assert!(dpl_py.contains("eval_log_f_nx_dpl"));
     }
 
     #[test]
