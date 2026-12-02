@@ -111,6 +111,49 @@ fn default_format() -> String {
 }
 
 async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Response {
+    if !req.center_kpc.iter().all(|v| v.is_finite()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "center_kpc (cx, cy, cz) must contain finite coordinates"
+            })),
+        )
+            .into_response();
+    }
+    if let Some(z) = req.redshift {
+        if !z.is_finite() || z < 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("redshift must be a finite non-negative number, got {z}")
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(hw) = req.half_width_kpc {
+        if !hw.is_finite() || hw <= 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("half_width_kpc must be a finite positive number, got {hw}")
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(bs) = req.box_size {
+        if !bs.is_finite() || bs <= 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("box_size must be a finite positive number, got {bs}")
+                })),
+            )
+                .into_response();
+        }
+    }
+
     let Some(field) = VolumeField::from_name(&req.field) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -712,6 +755,49 @@ async fn execute_multilevel_volume_request(
     state: AppState,
     req: MultilevelVolumeApiRequest,
 ) -> Response {
+    if !req.center_kpc.iter().all(|v| v.is_finite()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "center_kpc (cx, cy, cz) must contain finite coordinates"
+            })),
+        )
+            .into_response();
+    }
+    if let Some(z) = req.redshift {
+        if !z.is_finite() || z < 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("redshift must be a finite non-negative number, got {z}")
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(hw) = req.half_width_kpc {
+        if !hw.is_finite() || hw <= 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("half_width_kpc must be a finite positive number, got {hw}")
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(bs) = req.box_size {
+        if !bs.is_finite() || bs <= 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("box_size must be a finite positive number, got {bs}")
+                })),
+            )
+                .into_response();
+        }
+    }
+
     let Some(field) = VolumeField::from_name(&req.field) else {
         return (
             StatusCode::BAD_REQUEST,

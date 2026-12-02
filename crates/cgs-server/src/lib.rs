@@ -1677,12 +1677,147 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .expose_headers(Any);
 
     router
+        .layer(axum::middleware::from_fn(
+            normalize_api_error_response_middleware,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             guard_state,
             host_origin_guard,
         ))
         .layer(CompressionLayer::new().compress_when(CgsCompressionPredicate::default()))
         .layer(cors)
+}
+
+/// Sanitize plain-text Axum extractor rejections (e.g. `JsonRejection`, `QueryRejection`,
+/// `PathRejection`) so `/api/*` responses never expose internal Rust/serde type names.
+fn sanitize_plain_text_api_error(status: axum::http::StatusCode, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return status
+            .canonical_reason()
+            .unwrap_or("Request failed")
+            .to_string();
+    }
+    if trimmed.starts_with("Failed to parse the request body as JSON") {
+        return "Malformed JSON request body".to_string();
+    }
+    if trimmed.starts_with("Failed to deserialize the JSON body into the target type") {
+        return "Invalid JSON request body: missing or invalid field value".to_string();
+    }
+    if trimmed.starts_with("Expected request with `Content-Type: application/json`") {
+        return "Expected request with Content-Type: application/json".to_string();
+    }
+    if trimmed.starts_with("Failed to deserialize query string") {
+        return "Invalid query parameters".to_string();
+    }
+    if trimmed.starts_with("Failed to parse path") || trimmed.starts_with("Invalid URL") {
+        return "Invalid path parameter".to_string();
+    }
+    if trimmed.starts_with("Failed to buffer the request body") {
+        return "Failed to read request body".to_string();
+    }
+    if trimmed.contains("cgs_core::")
+        || trimmed.contains("cgs_server::")
+        || trimmed.contains("expected struct ")
+        || trimmed.contains("expected enum ")
+        || trimmed.contains("unknown variant `")
+        || trimmed.contains("missing field `")
+    {
+        return status
+            .canonical_reason()
+            .unwrap_or("Invalid request")
+            .to_string();
+    }
+    if trimmed.len() > 256 {
+        trimmed.chars().take(256).collect()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Normalize all `/api/*` 4xx/5xx responses into a consistent `application/json`
+/// `{"error": "..."}` envelope (including Axum `Json`/`Query`/`Path` rejections and 404/405).
+async fn normalize_api_error_response_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let path = req.uri().path().to_string();
+    let is_api = path == "/api" || path.starts_with("/api/");
+    let resp = next.run(req).await;
+    if !is_api {
+        return resp;
+    }
+    let status = resp.status();
+    if !status.is_client_error() && !status.is_server_error() {
+        return resp;
+    }
+
+    let is_json = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        });
+
+    let (mut parts, body) = resp.into_parts();
+    if is_json {
+        let Ok(bytes) = axum::body::to_bytes(body, 4 * 1024 * 1024).await else {
+            return (
+                status,
+                axum::Json(serde_json::json!({
+                    "error": status.canonical_reason().unwrap_or("Request failed")
+                })),
+            )
+                .into_response();
+        };
+        if let Ok(serde_json::Value::Object(mut map)) =
+            serde_json::from_slice::<serde_json::Value>(&bytes)
+        {
+            if map.get("error").and_then(|v| v.as_str()).is_some() {
+                return axum::response::Response::from_parts(parts, axum::body::Body::from(bytes));
+            }
+            map.insert(
+                "error".to_string(),
+                serde_json::Value::String(
+                    status
+                        .canonical_reason()
+                        .unwrap_or("Request failed")
+                        .to_string(),
+                ),
+            );
+            parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+            let encoded = serde_json::to_vec(&serde_json::Value::Object(map)).unwrap_or_else(|_| {
+                format!(
+                    "{{\"error\":\"{}\"}}",
+                    status.canonical_reason().unwrap_or("Request failed")
+                )
+                .into_bytes()
+            });
+            return axum::response::Response::from_parts(parts, axum::body::Body::from(encoded));
+        }
+        return axum::response::Response::from_parts(parts, axum::body::Body::from(bytes));
+    }
+
+    let raw = match axum::body::to_bytes(body, 16 * 1024).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => String::new(),
+    };
+    let msg = sanitize_plain_text_api_error(status, &raw);
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    parts.headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let encoded = serde_json::to_vec(&serde_json::json!({ "error": msg })).unwrap_or_else(|_| {
+        b"{\"error\":\"Request failed\"}".to_vec()
+    });
+    axum::response::Response::from_parts(parts, axum::body::Body::from(encoded))
 }
 
 /// Custom HTTP compression predicate that skips already-compressed or incompressible binary
@@ -2171,19 +2306,101 @@ async fn eazy_sextractor_engines_handler(
     Ok(axum::Json(probe))
 }
 
+fn validate_bagpipes_request(req: &cgs_core::BagpipesRunRequest) -> Result<(), String> {
+    let preset = req.preset_id.trim();
+    if !preset.is_empty()
+        && !matches!(
+            preset,
+            "quiescent_z1" | "star_forming_z2" | "post_starburst_z07" | "jwst_highz_z6" | "custom"
+        )
+    {
+        return Err(format!("Unknown Bagpipes preset_id '{preset}'"));
+    }
+    let floats: [(&str, f64); 15] = [
+        ("redshift", req.redshift),
+        ("log10_mass_formed", req.log10_mass_formed),
+        ("metallicity_zsun", req.metallicity_zsun),
+        ("tau_gyr", req.tau_gyr),
+        ("alpha", req.alpha),
+        ("beta", req.beta),
+        ("age_gyr", req.age_gyr),
+        ("log_u", req.log_u),
+        ("av_mag", req.av_mag),
+        ("salim_delta", req.salim_delta),
+        ("salim_bump", req.salim_bump),
+        ("dust_eta", req.dust_eta),
+        ("velocity_dispersion_kms", req.velocity_dispersion_kms),
+        ("spec_snr", req.spec_snr),
+        ("phot_snr", req.phot_snr),
+    ];
+    for (name, val) in floats {
+        if !val.is_finite() {
+            return Err(format!("{name} must be finite, got {val}"));
+        }
+    }
+    if req.redshift < 0.0 {
+        return Err(format!("redshift must be >= 0, got {}", req.redshift));
+    }
+    if req.metallicity_zsun <= 0.0 {
+        return Err(format!(
+            "metallicity_zsun must be > 0, got {}",
+            req.metallicity_zsun
+        ));
+    }
+    if req.tau_gyr <= 0.0 {
+        return Err(format!("tau_gyr must be > 0, got {}", req.tau_gyr));
+    }
+    if req.age_gyr <= 0.0 {
+        return Err(format!("age_gyr must be > 0, got {}", req.age_gyr));
+    }
+    if req.av_mag < 0.0 {
+        return Err(format!("av_mag must be >= 0, got {}", req.av_mag));
+    }
+    if req.dust_eta <= 0.0 {
+        return Err(format!("dust_eta must be > 0, got {}", req.dust_eta));
+    }
+    if req.velocity_dispersion_kms <= 0.0 {
+        return Err(format!(
+            "velocity_dispersion_kms must be > 0, got {}",
+            req.velocity_dispersion_kms
+        ));
+    }
+    if req.spec_snr <= 0.0 {
+        return Err(format!("spec_snr must be > 0, got {}", req.spec_snr));
+    }
+    if req.phot_snr <= 0.0 {
+        return Err(format!("phot_snr must be > 0, got {}", req.phot_snr));
+    }
+    Ok(())
+}
+
 /// POST `/api/toolkits/bagpipes/run` — Bagpipes Dual-Engine Spectro-Photometric Galaxy Studio.
 async fn bagpipes_run_handler(
     axum::Json(req): axum::Json<cgs_core::BagpipesRunRequest>,
-) -> axum::Json<cgs_core::BagpipesRunResult> {
+) -> Result<
+    axum::Json<cgs_core::BagpipesRunResult>,
+    (axum::http::StatusCode, axum::Json<serde_json::Value>),
+> {
+    if let Err(msg) = validate_bagpipes_request(&req) {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": msg })),
+        ));
+    }
     let result = tokio::task::spawn_blocking(move || cgs_core::run_bagpipes_studio(&req))
         .await
-        .unwrap_or_else(|_| cgs_core::run_bagpipes_studio(&cgs_core::BagpipesRunRequest::default()));
-    axum::Json(result)
+        .map_err(|e| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": format!("Bagpipes worker failed: {e}") })),
+            )
+        })?;
+    Ok(axum::Json(result))
 }
 
 /// GET `/api/toolkits/bagpipes/status` — Detect optional local Python `bagpipes` engine bridge.
 async fn bagpipes_status_handler() -> axum::Json<cgs_core::BagpipesEngineStatus> {
-    let status = tokio::task::spawn_blocking(cgs_core::detect_local_bagpipes_engine)
+    let mut status = tokio::task::spawn_blocking(cgs_core::detect_local_bagpipes_engine)
         .await
         .unwrap_or_else(|_| cgs_core::BagpipesEngineStatus {
             active_engine: "native_rust".to_string(),
@@ -2192,6 +2409,7 @@ async fn bagpipes_status_handler() -> axum::Json<cgs_core::BagpipesEngineStatus>
             python_executable: None,
             note: "Native Rust engine active.".to_string(),
         });
+    status.python_executable = None;
     axum::Json(status)
 }
 

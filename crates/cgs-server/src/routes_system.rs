@@ -1315,8 +1315,13 @@ fn list_local_fs_dir(requested_dir: Option<String>) -> Result<FsListResponse, St
             } else {
                 PathBuf::from(raw)
             };
-            std::fs::canonicalize(&expanded)
-                .map_err(|e| format!("Cannot resolve directory '{}': {e}", expanded.display()))?
+            std::fs::canonicalize(&expanded).map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => "Requested directory does not exist".to_string(),
+                std::io::ErrorKind::PermissionDenied => {
+                    "Permission denied accessing requested directory".to_string()
+                }
+                _ => "Cannot resolve requested directory".to_string(),
+            })?
         }
         None => std::env::current_dir()
             .ok()
@@ -1327,11 +1332,16 @@ fn list_local_fs_dir(requested_dir: Option<String>) -> Result<FsListResponse, St
     };
 
     if !canonical.is_dir() {
-        return Err(format!("Path is not a directory: {}", canonical.display()));
+        return Err("Requested path is not a directory".to_string());
     }
 
-    let read_dir = std::fs::read_dir(&canonical)
-        .map_err(|e| format!("Cannot read directory '{}': {e}", canonical.display()))?;
+    let read_dir = std::fs::read_dir(&canonical).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "Requested directory does not exist".to_string(),
+        std::io::ErrorKind::PermissionDenied => {
+            "Permission denied reading requested directory".to_string()
+        }
+        _ => "Cannot read requested directory".to_string(),
+    })?;
 
     let mut entries = Vec::new();
     // Collect dot-indexed HDF5 shard candidates in this directory to collapse >=2 siblings
