@@ -5,6 +5,9 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { sampleRgb, type RgbStop } from '../utils/colorScale';
+import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
+import { downloadTextFile } from '../lib/exportUtils';
 export type SkirtTabId = 'maps' | 'sed' | 'export';
 export type SkirtExportSubTab = 'ski' | 'radmc3d_inp' | 'run_py' | 'bibtex';
 
@@ -107,8 +110,6 @@ export interface SkirtToolkitModalOptions {
   onNotify?: (title: string, subtitle?: string) => void;
 }
 
-type RgbStop = readonly [number, number, number];
-
 const OPTICAL_STOPS: readonly RgbStop[] = [
   [8, 10, 18],
   [28, 42, 74],
@@ -134,32 +135,6 @@ const TAU_STOPS: readonly RgbStop[] = [
   [108, 194, 128],
   [236, 226, 114],
 ];
-
-function sampleRgb(stops: readonly RgbStop[], tRaw: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
-  const scaled = t * (stops.length - 1);
-  const idx = Math.min(stops.length - 2, Math.floor(scaled));
-  const frac = scaled - idx;
-  const a = stops[idx];
-  const b = stops[idx + 1];
-  return [
-    Math.round(a[0] + (b[0] - a[0]) * frac),
-    Math.round(a[1] + (b[1] - a[1]) * frac),
-    Math.round(a[2] + (b[2] - a[2]) * frac),
-  ];
-}
-
-function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 function fmtNum(val: number, digits = 2): string {
   if (!Number.isFinite(val)) return '--';
@@ -221,25 +196,6 @@ function getPlotTheme(): PlotTheme {
     violet: '#a78bfa',
     orange: '#fb923c',
   };
-}
-
-function setupHiDpiCanvas(canvas: HTMLCanvasElement): {
-  ctx: CanvasRenderingContext2D;
-  w: number;
-  h: number;
-} | null {
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(200, Math.floor(rect.width || canvas.clientWidth || 420));
-  const h = Math.max(160, Math.floor(rect.height || canvas.clientHeight || 280));
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-  }
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { ctx, w, h };
 }
 
 let skirtStylesInjected = false;
@@ -512,8 +468,10 @@ export class SkirtToolkitModal {
     this.el.className = 'modal-backdrop skirt-backdrop';
     this.el.setAttribute('aria-hidden', 'true');
     this.onKeyDownBound = (ev: KeyboardEvent) => {
-      if (this.openFlag && ev.key === 'Escape') {
+      if (!ev.defaultPrevented && this.openFlag && ev.key === 'Escape') {
         ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation();
         this.close();
       }
     };
@@ -793,10 +751,10 @@ export class SkirtToolkitModal {
       if (action === 'close') {
         this.close();
       } else if (action === 'download-ski' && this.data) {
-        downloadTextFile('halosight.ski', this.data.skirt_ski_xml, 'application/xml;charset=utf-8');
+        downloadTextFile(this.data.skirt_ski_xml, 'halosight.ski', 'application/xml;charset=utf-8');
         this.opts.onNotify?.('Exported halosight.ski', 'SKIRT 9 XML parameter file');
       } else if (action === 'download-radmc3d' && this.data) {
-        downloadTextFile('radmc3d.inp', this.data.radmc3d_inp);
+        downloadTextFile(this.data.radmc3d_inp, 'radmc3d.inp');
         this.opts.onNotify?.('Exported radmc3d.inp', 'RADMC-3D parameter file');
       } else if (action === 'copy-code' && this.data) {
         const text = this.activeExportText();
@@ -808,7 +766,7 @@ export class SkirtToolkitModal {
           );
         });
       } else if (action === 'download-code' && this.data) {
-        downloadTextFile(this.activeExportFilename(), this.activeExportText());
+        downloadTextFile(this.activeExportText(), this.activeExportFilename());
         this.opts.onNotify?.(`Downloaded ${this.activeExportFilename()}`);
       }
 

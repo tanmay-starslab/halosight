@@ -5,6 +5,8 @@ import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { sampleRgb, type RgbStop } from '../utils/colorScale';
+import { downloadTextFile } from '../lib/exportUtils';
 export type FrbTabId = 'macquart' | 'halo' | 'partition' | 'catalog';
 
 interface MacquartCurvePoint {
@@ -159,8 +161,6 @@ const UI_SANS =
   "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
-type RgbStop = readonly [number, number, number];
-
 const CMAP_POSTERIOR_DARK: readonly RgbStop[] = [
   [12, 16, 28],
   [27, 42, 82],
@@ -178,32 +178,6 @@ const CMAP_POSTERIOR_LIGHT: readonly RgbStop[] = [
   [33, 102, 172],
   [15, 52, 118],
 ];
-
-function sampleRgb(stops: readonly RgbStop[], tRaw: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
-  const scaled = t * (stops.length - 1);
-  const idx = Math.min(stops.length - 2, Math.floor(scaled));
-  const frac = scaled - idx;
-  const a = stops[idx];
-  const b = stops[idx + 1];
-  return [
-    Math.round(a[0] + (b[0] - a[0]) * frac),
-    Math.round(a[1] + (b[1] - a[1]) * frac),
-    Math.round(a[2] + (b[2] - a[2]) * frac),
-  ];
-}
-
-function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 function isLightTheme(): boolean {
   return store.get().theme === 'light' || document.documentElement.getAttribute('data-theme') === 'light';
@@ -1386,17 +1360,17 @@ export class FrbTomographyModal {
       const data = (await resp.json()) as FrbExportResponse;
       this.bibtexCache = data.bibtex;
       if (kind === 'csv') {
-        downloadTextFile('halosight_frb_tomography_catalog.csv', data.csv, 'text/csv;charset=utf-8');
+        downloadTextFile(data.csv, 'halosight_frb_tomography_catalog.csv', 'text/csv;charset=utf-8');
         this.opts.onNotify?.('Exported FRB catalog CSV', `${data.count} localized FRB sightlines`);
       } else if (kind === 'latex') {
-        downloadTextFile('halosight_frb_tomography_apj.tex', data.latex, 'application/x-tex;charset=utf-8');
+        downloadTextFile(data.latex, 'halosight_frb_tomography_apj.tex', 'application/x-tex;charset=utf-8');
         this.opts.onNotify?.('Exported ApJ LaTeX table', `${data.count} rows (deluxetable*)`);
       } else {
         if (navigator.clipboard?.writeText) {
           await navigator.clipboard.writeText(this.bibtexCache);
           this.opts.onNotify?.('Copied FRB BibTeX citations', 'Macquart+20, FLIMFLAM DR1, Connor+25');
         } else {
-          downloadTextFile('halosight_frb_tomography.bib', this.bibtexCache);
+          downloadTextFile(this.bibtexCache, 'halosight_frb_tomography.bib');
           this.opts.onNotify?.('Downloaded FRB BibTeX file', 'halosight_frb_tomography.bib');
         }
       }

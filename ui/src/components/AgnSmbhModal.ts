@@ -5,6 +5,7 @@ import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { downloadTextFile } from '../lib/exportUtils';
 export type AgnTabId = 'sed' | 'reverberation' | 'scaling' | 'feedback';
 export type BlrGeometryId = 'thin_shell' | 'keplerian_disk' | 'biconical_outflow';
 export type AgnPresetId =
@@ -373,18 +374,6 @@ function fmtLog10(val: number, digits = 2): string {
 function fmtSigned(val: number, digits = 2): string {
   if (!Number.isFinite(val)) return '0.00';
   return `${val >= 0 ? '+' : '\u2212'}${Math.abs(val).toFixed(digits)}`;
-}
-
-function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 interface PlotTheme {
@@ -1218,11 +1207,7 @@ export class AgnSmbhModal {
       });
       if (!resp.ok) throw new Error(`Export HTTP ${resp.status}`);
       const payload = (await resp.json()) as { filename: string; content: string };
-      downloadTextFile(
-        payload.filename,
-        payload.content,
-        format === 'csv' ? 'text/csv;charset=utf-8' : 'application/x-tex;charset=utf-8',
-      );
+      downloadTextFile(payload.content, payload.filename, format === 'csv' ? 'text/csv;charset=utf-8' : 'application/x-tex;charset=utf-8');
       uisfx.play('select');
       this.opts.onNotify?.(
         format === 'csv' ? 'Exported AGN / SMBH CSV' : 'Exported ApJ deluxetable* LaTeX',

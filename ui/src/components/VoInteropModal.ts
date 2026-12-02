@@ -2,11 +2,12 @@ import { API_BASE, unitToKpcFactor } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import type { IonSpectrum } from '../types';
-import { formatMathHtml } from '../utils/mathFormat';
+import { formatMathHtml, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { triggerBlobDownload as triggerDownload } from '../lib/exportUtils';
 export type VoInteropTabId = 'votable' | 'samp' | 'session' | 'bibtex';
 export type VoTableKind = 'components' | 'absorber_summary' | 'radial_profiles' | 'catalog';
 
@@ -108,26 +109,6 @@ interface CitationsPayload {
 }
 
 const STYLE_ID = 'cgs-vo-interop-modal-styles';
-
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function triggerDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-}
 
 function sanitizeSlug(raw: string): string {
   const s = raw

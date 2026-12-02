@@ -19,6 +19,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
 export type BlindFinderTabId = 'continuum' | 'ranker' | 'deblend' | 'export';
 export type BlindFinderPresetId =
   | 'cos_ovi_civ'
@@ -203,18 +204,6 @@ const STYLE_ID = 'cgs-blind-finder-modal-styles';
 const UI_SANS =
   "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
-
-function triggerDownload(content: string, filename: string, mime: string): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-}
 
 interface CanvasPalette {
   bg: string;

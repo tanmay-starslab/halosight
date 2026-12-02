@@ -16,6 +16,12 @@ function mockJsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 6; i += 1) {
+    await Promise.resolve();
+  }
+}
+
 describe('activityStore helpers', () => {
   it('computes cache hit rates safely including zero-total edge cases', () => {
     assert.equal(computeHitRatePct(0, 0), null);
@@ -179,7 +185,7 @@ describe('activityStore lifecycle and polling', () => {
 
     store.open();
     // Flush microtasks for immediate initial poll
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await flushMicrotasks();
 
     const snap = store.get();
     assert.equal(snap.isOpen, true);
@@ -295,7 +301,7 @@ describe('activityStore lifecycle and polling', () => {
     for (const req of poll1) {
       req.reject(new DOMException('Aborted', 'AbortError'));
     }
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await flushMicrotasks();
 
     assert.equal(store.get().isPolling, true);
     assert.equal(store.get().online, false);
@@ -315,7 +321,7 @@ describe('activityStore lifecycle and polling', () => {
         req.resolve(mockJsonResponse({ tasks: [] }));
       }
     }
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await flushMicrotasks();
 
     assert.equal(store.get().isPolling, false);
     assert.equal(store.get().online, true);

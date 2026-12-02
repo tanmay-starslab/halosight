@@ -8191,8 +8191,54 @@ window.addEventListener("keydown", (e) => {
   const lower = key.toLowerCase();
   const code = typeof e.code === "string" ? e.code : "";
   const isCmdOrCtrl = (e.metaKey || e.ctrlKey) && !e.altKey;
+  const isInteractiveSpaceControl =
+    tag === "BUTTON" ||
+    tag === "A" ||
+    tag === "SUMMARY" ||
+    Boolean(
+      target &&
+        typeof target.closest === "function" &&
+        target.closest(
+          'button, a[href], summary, [role="button"], [role="link"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="menuitem"], [role="option"], [role="combobox"], [role="slider"]'
+        )
+    );
 
-  if (!typing && isCmdOrCtrl && !e.shiftKey && (lower === "k" || lower === "b" || lower === "j" || key === "," || code === "Comma")) {
+  // Ctrl+` (Local Terminal)
+  if (!typing && e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && (key === "`" || code === "Backquote")) {
+    e.preventDefault();
+    e.stopPropagation();
+    forwardKeyToParent(e);
+    return;
+  }
+
+  // Cmd/Ctrl + unshifted global shortcuts
+  if (
+    !typing &&
+    isCmdOrCtrl &&
+    !e.shiftKey &&
+    (lower === "k" ||
+      lower === "b" ||
+      lower === "j" ||
+      lower === "s" ||
+      lower === "o" ||
+      lower === "z" ||
+      lower === "y" ||
+      key === "," ||
+      code === "Comma")
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    forwardKeyToParent(e);
+    return;
+  }
+
+  // Cmd/Ctrl + Shift global shortcuts (Labs Hub, Notebook Console, Export Figure, Redo)
+  if (
+    !typing &&
+    isCmdOrCtrl &&
+    e.shiftKey &&
+    (lower === "l" || lower === "j" || lower === "e" || lower === "z")
+  ) {
     e.preventDefault();
     e.stopPropagation();
     forwardKeyToParent(e);
@@ -8206,13 +8252,19 @@ window.addEventListener("keydown", (e) => {
     !e.metaKey &&
     !e.ctrlKey &&
     !e.altKey &&
-    cmp3dMode === "blink" &&
-    tag !== "BUTTON"
+    !e.shiftKey
   ) {
+    if (isInteractiveSpaceControl) return;
+    if (cmp3dMode === "blink") {
+      e.preventDefault();
+      e.stopPropagation();
+      cmp3dBlinkSide = cmp3dBlinkSide === "A" ? "B" : "A";
+      render3dCompareOverlay();
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
-    cmp3dBlinkSide = cmp3dBlinkSide === "A" ? "B" : "A";
-    render3dCompareOverlay();
+    forwardKeyToParent(e);
     return;
   }
 
@@ -8223,14 +8275,32 @@ window.addEventListener("keydown", (e) => {
     return;
   }
 
+  // Alt+Shift+1..4 workspace switching
+  if (e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey) {
+    if (code === "Digit1" || code === "Digit2" || code === "Digit3" || code === "Digit4") {
+      e.preventDefault();
+      e.stopPropagation();
+      forwardKeyToParent(e);
+      return;
+    }
+    return;
+  }
+
+  // Alt + unshifted layout, swap, reset split, status bar, history
   if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
     if (
+      code === "Digit0" ||
       code === "Digit1" ||
       code === "Digit2" ||
       code === "Digit3" ||
+      code === "KeyS" ||
+      code === "KeyB" ||
+      key === "0" ||
       key === "1" ||
       key === "2" ||
       key === "3" ||
+      lower === "s" ||
+      lower === "b" ||
       key === "ArrowLeft" ||
       key === "ArrowRight"
     ) {
@@ -8245,6 +8315,18 @@ window.addEventListener("keydown", (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
 
   const isQuestion = key === "?" || (e.shiftKey && code === "Slash");
+  const isShiftedGlobal =
+    e.shiftKey &&
+    (lower === "e" ||
+      lower === "b" ||
+      code === "Digit1" ||
+      code === "Digit2" ||
+      code === "Digit3" ||
+      code === "Digit4" ||
+      key === "!" ||
+      key === "@" ||
+      key === "#" ||
+      key === "$");
   const isUnshiftedGlobal =
     !e.shiftKey &&
     (key === "\\" ||
@@ -8255,6 +8337,7 @@ window.addEventListener("keydown", (e) => {
       key === "2" ||
       key === "3" ||
       key === "0" ||
+      lower === "a" ||
       lower === "t" ||
       lower === "e" ||
       lower === "p" ||
@@ -8264,7 +8347,7 @@ window.addEventListener("keydown", (e) => {
       lower === "o" ||
       lower === "l");
 
-  if (isQuestion || isUnshiftedGlobal) {
+  if (isQuestion || isShiftedGlobal || isUnshiftedGlobal) {
     e.preventDefault();
     e.stopPropagation();
     forwardKeyToParent(e);

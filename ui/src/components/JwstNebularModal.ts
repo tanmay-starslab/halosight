@@ -5,6 +5,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { downloadTextFile } from '../lib/exportUtils';
 export type JwstDiagramTab = 'bpt_nii' | 'vo87_sii' | 'vo87_oi' | 'whan';
 export type DustLawId = 'cardelli89' | 'calzetti00';
 export type JwstPresetId =
@@ -261,18 +262,6 @@ function fmtNum(v: number | null | undefined, digits = 2, signed = false): strin
   if (v === null || v === undefined || !Number.isFinite(v)) return 'N/A';
   const sign = signed && v >= 0 ? '+' : '';
   return `${sign}${v.toFixed(digits)}`;
-}
-
-function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 const STYLE_ID = 'cgs-jwst-nebular-modal-styles';
@@ -712,12 +701,12 @@ export class JwstNebularModal {
     });
     this.el.querySelector('[data-action="csv"]')?.addEventListener('click', () => {
       if (!this.result) return;
-      downloadTextFile('jwst_nebular_diagnostics.csv', this.result.csv, 'text/csv;charset=utf-8');
+      downloadTextFile(this.result.csv, 'jwst_nebular_diagnostics.csv', 'text/csv;charset=utf-8');
       this.onNotify?.('Exported CSV', 'jwst_nebular_diagnostics.csv');
     });
     this.el.querySelector('[data-action="latex"]')?.addEventListener('click', () => {
       if (!this.result) return;
-      downloadTextFile('jwst_nebular_table.tex', this.result.apj_latex, 'application/x-tex;charset=utf-8');
+      downloadTextFile(this.result.apj_latex, 'jwst_nebular_table.tex', 'application/x-tex;charset=utf-8');
       this.onNotify?.('Exported ApJ LaTeX', 'jwst_nebular_table.tex');
     });
 

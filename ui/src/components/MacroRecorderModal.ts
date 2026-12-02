@@ -27,6 +27,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
 export type MacroPreviewTabId = 'ipynb' | 'python' | 'batch' | 'json';
 
 export interface MacroReplayStepResult {
@@ -98,18 +99,6 @@ interface BatchPlanResponse {
 }
 
 const STYLE_ID = 'cgs-macro-recorder-modal-styles';
-
-function triggerDownload(content: string, filename: string, mime: string): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-}
 
 /** Lightweight safe HTML syntax highlighter for Python code previews (operates strictly on escaped text). */
 function highlightPythonHtml(code: string): string {

@@ -1,6 +1,6 @@
 import { lut } from '../engine/colormaps';
 import { copyTextToClipboard } from '../lib/kinematics';
-import { escapeLatex } from '../lib/exportUtils';
+import { escapeLatex, triggerBlobDownload as triggerDownload } from '../lib/exportUtils';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -292,17 +292,6 @@ function loadImage(dataUrl: string | null): Promise<HTMLImageElement | null> {
     img.onerror = () => resolve(null);
     img.src = dataUrl;
   });
-}
-
-function triggerDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
 function ensureComposerStyles(): void {
