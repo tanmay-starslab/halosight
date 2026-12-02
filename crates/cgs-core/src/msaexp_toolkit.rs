@@ -933,57 +933,204 @@ fn spline_basis(t: f64, k: usize, n_basis: usize) -> f64 {
     }
 }
 
-/// Solve symmetric positive-definite linear system `A x = b` via Cholesky decomposition
-/// with diagonal Tikhonov ridge fallback.
-fn solve_spd(a_in: &[f64], b_in: &[f64], n: usize) -> Vec<f64> {
-    if n == 0 {
-        return Vec::new();
-    }
-    let mut l = vec![0.0_f64; n * n];
+/// Compute lower-triangular Cholesky factor `L` (`A = L L^T`) with diagonal ridge floor into `l_out`.
+fn cholesky_factor_into(a_in: &[f64], n: usize, l_out: &mut [f64]) {
+    l_out[..n * n].fill(0.0);
     for i in 0..n {
+        let i_off = i * n;
         for j in 0..=i {
-            let mut sum = a_in[i * n + j];
+            let j_off = j * n;
+            let mut sum = a_in[i_off + j];
             for k in 0..j {
-                sum -= l[i * n + k] * l[j * n + k];
+                sum -= l_out[i_off + k] * l_out[j_off + k];
             }
             if i == j {
-                l[i * n + j] = sum.max(1e-12).sqrt();
+                l_out[i_off + j] = sum.max(1e-12).sqrt();
             } else {
-                l[i * n + j] = sum / l[j * n + j].max(1e-12);
+                l_out[i_off + j] = sum / l_out[j_off + j].max(1e-12);
             }
         }
     }
-    // Forward substitution L y = b
-    let mut y = vec![0.0_f64; n];
-    for i in 0..n {
-        let mut sum = b_in[i];
-        for k in 0..i {
-            sum -= l[i * n + k] * y[k];
-        }
-        y[i] = sum / l[i * n + i].max(1e-12);
-    }
-    // Back substitution L^T x = y
-    let mut x = vec![0.0_f64; n];
-    for i in (0..n).rev() {
-        let mut sum = y[i];
-        for k in (i + 1)..n {
-            sum -= l[k * n + i] * x[k];
-        }
-        x[i] = sum / l[i * n + i].max(1e-12);
-    }
-    x
 }
 
-/// Invert a small symmetric positive-definite matrix to obtain parameter variances.
+/// Solve `L L^T x = b` given precomputed Cholesky factor `l`, using scratch `y_buf` and writing `x_out`.
+fn cholesky_solve_into(l: &[f64], b_in: &[f64], n: usize, y_buf: &mut [f64], x_out: &mut [f64]) {
+    for i in 0..n {
+        let i_off = i * n;
+        let mut sum = b_in[i];
+        for k in 0..i {
+            sum -= l[i_off + k] * y_buf[k];
+        }
+        y_buf[i] = sum / l[i_off + i].max(1e-12);
+    }
+    for i in (0..n).rev() {
+        let mut sum = y_buf[i];
+        for k in (i + 1)..n {
+            sum -= l[k * n + i] * x_out[k];
+        }
+        x_out[i] = sum / l[i * n + i].max(1e-12);
+    }
+}
+
+/// Solve symmetric positive-definite linear system `A x = b` via Cholesky decomposition
+/// with diagonal Tikhonov ridge fallback, reusing workspace buffers.
+fn solve_spd_into(
+    a_in: &[f64],
+    b_in: &[f64],
+    n: usize,
+    l_buf: &mut [f64],
+    y_buf: &mut [f64],
+    x_out: &mut [f64],
+) {
+    if n == 0 {
+        return;
+    }
+    cholesky_factor_into(a_in, n, l_buf);
+    cholesky_solve_into(l_buf, b_in, n, y_buf, x_out);
+}
+
+/// Invert a small symmetric positive-definite matrix to obtain parameter variances via a single Cholesky factorization.
 fn spd_diag_inverse(a_in: &[f64], n: usize) -> Vec<f64> {
     let mut diag = vec![0.0_f64; n];
+    if n == 0 {
+        return diag;
+    }
+    let mut l = vec![0.0_f64; n * n];
+    cholesky_factor_into(a_in, n, &mut l);
+    let mut y = vec![0.0_f64; n];
+    let mut x = vec![0.0_f64; n];
+    let mut e = vec![0.0_f64; n];
     for i in 0..n {
-        let mut e = vec![0.0_f64; n];
         e[i] = 1.0;
-        let col = solve_spd(a_in, &e, n);
-        diag[i] = col[i].max(0.0);
+        cholesky_solve_into(&l, &e, n, &mut y, &mut x);
+        diag[i] = x[i].max(0.0);
+        e[i] = 0.0;
     }
     diag
+}
+
+/// Precomputed redshift-invariant spectrum & B-spline data for fast multi-z fitting.
+struct MsaexpFitContext {
+    n_w: usize,
+    n_spline: usize,
+    wmin: f64,
+    wmax: f64,
+    /// Flat row-major `[n_spline][n_w]` unattenuated B-spline basis values.
+    raw_spline: Vec<f64>,
+    /// Per-pixel `1.0 / (err[i]^2).max(1e-18)`.
+    inv_var: Vec<f64>,
+    /// Per-pixel `1.0 / err[i].max(1e-9)`.
+    inv_err: Vec<f64>,
+    /// Per-pixel `flux[i] * inv_var[i]`.
+    yw: Vec<f64>,
+    /// Unattenuated continuum normal matrix `S^T W S` (`n_spline x n_spline`).
+    base_spline_ata: Vec<f64>,
+    /// Unattenuated continuum RHS `S^T W y` (`n_spline`).
+    base_spline_aty: Vec<f64>,
+}
+
+impl MsaexpFitContext {
+    fn new(wave: &[f64], flux: &[f64], err: &[f64], n_spline: usize) -> Self {
+        let n_w = wave.len();
+        let wmin = wave[0];
+        let wmax = wave[n_w - 1];
+        let wspan = (wmax - wmin).max(1e-6);
+
+        let mut raw_spline = vec![0.0_f64; n_spline * n_w];
+        let mut inv_var = Vec::with_capacity(n_w);
+        let mut inv_err = Vec::with_capacity(n_w);
+        let mut yw = Vec::with_capacity(n_w);
+
+        for i in 0..n_w {
+            let iv = 1.0 / (err[i] * err[i]).max(1e-18);
+            inv_var.push(iv);
+            inv_err.push(1.0 / err[i].max(1e-9));
+            yw.push(flux[i] * iv);
+            let t = (wave[i] - wmin) / wspan;
+            for k in 0..n_spline {
+                raw_spline[k * n_w + i] = spline_basis(t, k, n_spline);
+            }
+        }
+
+        let mut base_spline_ata = vec![0.0_f64; n_spline * n_spline];
+        let mut base_spline_aty = vec![0.0_f64; n_spline];
+        for i in 0..n_w {
+            let iv = inv_var[i];
+            let ywi = yw[i];
+            for a in 0..n_spline {
+                let ba = raw_spline[a * n_w + i];
+                if ba == 0.0 {
+                    continue;
+                }
+                base_spline_aty[a] += ba * ywi;
+                let ba_iv = ba * iv;
+                for b in a..n_spline {
+                    let bb = raw_spline[b * n_w + i];
+                    if bb != 0.0 {
+                        base_spline_ata[a * n_spline + b] += ba_iv * bb;
+                    }
+                }
+            }
+        }
+        for a in 0..n_spline {
+            for b in 0..a {
+                base_spline_ata[a * n_spline + b] = base_spline_ata[b * n_spline + a];
+            }
+        }
+
+        Self {
+            n_w,
+            n_spline,
+            wmin,
+            wmax,
+            raw_spline,
+            inv_var,
+            inv_err,
+            yw,
+            base_spline_ata,
+            base_spline_aty,
+        }
+    }
+}
+
+/// Reusable scratch buffers across all trial redshifts in `run_msaexp_toolkit`.
+struct MsaexpFitWorkspace {
+    ata: Vec<f64>,
+    aty: Vec<f64>,
+    chol_l: Vec<f64>,
+    chol_y: Vec<f64>,
+    coeffs: Vec<f64>,
+    sub_a: Vec<f64>,
+    sub_b: Vec<f64>,
+    sub_x: Vec<f64>,
+    active_mask: Vec<bool>,
+    keep: Vec<usize>,
+    /// Sparse Gaussian values for up to 9 active emission lines, concatenated in `line_vals`.
+    line_vals: Vec<f64>,
+    /// Per active line: `(line_idx, i_lo, i_hi, val_offset)`.
+    line_meta: Vec<(usize, usize, usize, usize)>,
+    model_buf: Vec<f64>,
+}
+
+impl MsaexpFitWorkspace {
+    fn new(n_w: usize, n_spline: usize) -> Self {
+        let max_basis = n_spline + EMISSION_LINES.len();
+        Self {
+            ata: vec![0.0_f64; max_basis * max_basis],
+            aty: vec![0.0_f64; max_basis],
+            chol_l: vec![0.0_f64; max_basis * max_basis],
+            chol_y: vec![0.0_f64; max_basis],
+            coeffs: vec![0.0_f64; max_basis],
+            sub_a: vec![0.0_f64; max_basis * max_basis],
+            sub_b: vec![0.0_f64; max_basis],
+            sub_x: vec![0.0_f64; max_basis],
+            active_mask: vec![true; max_basis],
+            keep: Vec::with_capacity(max_basis),
+            line_vals: Vec::with_capacity(n_w),
+            line_meta: Vec::with_capacity(EMISSION_LINES.len()),
+            model_buf: vec![0.0_f64; n_w],
+        }
+    }
 }
 
 struct FitEval {
@@ -998,166 +1145,287 @@ struct FitEval {
 }
 
 /// Fit the joint B-spline continuum (with IGM break) + LSF-convolved Gaussian emission lines
-/// at a trial redshift `z`.
+/// at a trial redshift `z`, reusing precomputed `ctx` and scratch `ws`.
 #[allow(clippy::too_many_arguments)]
 fn fit_at_redshift(
     z: f64,
     wave: &[f64],
     flux: &[f64],
-    err: &[f64],
     grating: NirspecGrating,
     lsf_scale: f64,
     velocity_disp_kms: f64,
-    n_spline: usize,
+    ctx: &MsaexpFitContext,
+    ws: &mut MsaexpFitWorkspace,
     compute_full_outputs: bool,
 ) -> FitEval {
-    let n_w = wave.len();
-    let wmin = wave[0];
-    let wmax = wave[n_w - 1];
-    let wspan = (wmax - wmin).max(1e-6);
+    let n_w = ctx.n_w;
+    let n_spline = ctx.n_spline;
+    let wmin = ctx.wmin;
+    let wmax = ctx.wmax;
 
     // Identify which of the 9 emission lines fall inside the observed wavelength window
-    let mut active_lines: Vec<usize> = Vec::with_capacity(9);
+    ws.line_meta.clear();
+    ws.line_vals.clear();
     let mut line_in_cov = [false; 9];
     for (idx, line) in EMISSION_LINES.iter().enumerate() {
         let obs_w = line.rest_wave_um * (1.0 + z);
         if obs_w >= wmin + 0.002 && obs_w <= wmax - 0.002 {
-            active_lines.push(idx);
             line_in_cov[idx] = true;
-        }
-    }
-
-    let n_basis = n_spline + active_lines.len();
-    // Build design matrix columns: [n_basis][n_w]
-    let mut basis = vec![vec![0.0_f64; n_w]; n_basis];
-
-    // Continuum B-spline columns modulated by IGM Lyman-alpha break at redshift z
-    for i in 0..n_w {
-        let t = (wave[i] - wmin) / wspan;
-        let igm = igm_lyman_transmission(wave[i], z);
-        for (k, col) in basis.iter_mut().enumerate().take(n_spline) {
-            col[i] = spline_basis(t, k, n_spline) * igm;
-        }
-    }
-
-    // Emission-line unit-area Gaussian basis columns (amplitude = integrated area in uJy * um)
-    for (col_offset, &line_idx) in active_lines.iter().enumerate() {
-        let obs_w = EMISSION_LINES[line_idx].rest_wave_um * (1.0 + z);
-        let r_eff = nirspec_lsf_r(grating, obs_w, lsf_scale);
-        let sig_lsf = obs_w / (FWHM_TO_SIGMA * r_eff);
-        let sig_vel = obs_w * (velocity_disp_kms / C_KMS);
-        let sig_tot = (sig_lsf * sig_lsf + sig_vel * sig_vel).sqrt().max(1e-5);
-        let norm = 1.0 / ((2.0 * PI).sqrt() * sig_tot);
-        let col = &mut basis[n_spline + col_offset];
-        for i in 0..n_w {
-            let dx = (wave[i] - obs_w) / sig_tot;
-            if dx.abs() < 6.0 {
-                col[i] = norm * (-0.5 * dx * dx).exp();
+            let r_eff = nirspec_lsf_r(grating, obs_w, lsf_scale);
+            let sig_lsf = obs_w / (FWHM_TO_SIGMA * r_eff);
+            let sig_vel = obs_w * (velocity_disp_kms / C_KMS);
+            let sig_tot = (sig_lsf * sig_lsf + sig_vel * sig_vel).sqrt().max(1e-5);
+            let inv_sig = 1.0 / sig_tot;
+            let norm = 1.0 / ((2.0 * PI).sqrt() * sig_tot);
+            let half_win = 6.0 * sig_tot;
+            let i_lo = wave.partition_point(|&w| w < obs_w - half_win);
+            let i_hi = wave.partition_point(|&w| w <= obs_w + half_win);
+            let val_off = ws.line_vals.len();
+            for &w in &wave[i_lo..i_hi] {
+                let dx = (w - obs_w) * inv_sig;
+                if dx.abs() < 6.0 {
+                    ws.line_vals.push(norm * (-0.5 * dx * dx).exp());
+                } else {
+                    ws.line_vals.push(0.0);
+                }
             }
+            ws.line_meta.push((idx, i_lo, i_hi, val_off));
         }
     }
+
+    let n_lines = ws.line_meta.len();
+    let n_basis = n_spline + n_lines;
+
+    // IGM piecewise-constant transmission parameters for this trial z
+    let (lya_idx, lyc_idx, t_forest) = if z >= 1.5 {
+        let lya_obs = 0.121_567 * (1.0 + z);
+        if lya_obs > wmin {
+            let lyc_obs = 0.091_175 * (1.0 + z);
+            let lya_i = wave.partition_point(|&w| w < lya_obs);
+            let lyc_i = wave.partition_point(|&w| w <= lyc_obs);
+            let tau = (0.0036 * (1.0 + z).powf(3.46)).min(12.0);
+            (lya_i, lyc_i, (-tau).exp().max(0.01))
+        } else {
+            (0, 0, 1.0)
+        }
+    } else {
+        (0, 0, 1.0)
+    };
+    let igm_at = |i: usize| -> f64 {
+        if i >= lya_idx {
+            1.0
+        } else if i < lyc_idx {
+            0.005
+        } else {
+            t_forest
+        }
+    };
 
     // Assemble normal equations: ATA = B^T W B + ridge * I, ATy = B^T W y
-    let mut ata = vec![0.0_f64; n_basis * n_basis];
-    let mut aty = vec![0.0_f64; n_basis];
-    for i in 0..n_w {
-        let iv = 1.0 / (err[i] * err[i]).max(1e-18);
-        let yw = flux[i] * iv;
-        for a in 0..n_basis {
-            let ba = basis[a][i];
-            if ba == 0.0 {
-                continue;
-            }
-            aty[a] += ba * yw;
-            let ba_iv = ba * iv;
-            for b in a..n_basis {
-                let bb = basis[b][i];
-                if bb != 0.0 {
-                    ata[a * n_basis + b] += ba_iv * bb;
+    ws.ata[..n_basis * n_basis].fill(0.0);
+    ws.aty[..n_basis].fill(0.0);
+
+    // 1. Continuum-continuum block: copy precomputed unattenuated block, then adjust only pixels < lya_idx
+    for a in 0..n_spline {
+        ws.aty[a] = ctx.base_spline_aty[a];
+        for b in a..n_spline {
+            ws.ata[a * n_basis + b] = ctx.base_spline_ata[a * n_spline + b];
+        }
+    }
+    if lya_idx > 0 {
+        for i in 0..lya_idx {
+            let igm = igm_at(i);
+            let d_igm = igm - 1.0;
+            let d_igm2 = igm * igm - 1.0;
+            let iv_d = ctx.inv_var[i] * d_igm2;
+            let yw_d = ctx.yw[i] * d_igm;
+            for a in 0..n_spline {
+                let ba = ctx.raw_spline[a * n_w + i];
+                if ba == 0.0 {
+                    continue;
+                }
+                ws.aty[a] += ba * yw_d;
+                let ba_iv = ba * iv_d;
+                for b in a..n_spline {
+                    let bb = ctx.raw_spline[b * n_w + i];
+                    if bb != 0.0 {
+                        ws.ata[a * n_basis + b] += ba_iv * bb;
+                    }
                 }
             }
         }
     }
-    for a in 0..n_basis {
-        for b in 0..a {
-            ata[a * n_basis + b] = ata[b * n_basis + a];
+
+    // 2. Emission-line RHS, continuum-line cross block, and line-line block (only over [i_lo, i_hi) support!)
+    for c_a in 0..n_lines {
+        let (_, lo_a, hi_a, off_a) = ws.line_meta[c_a];
+        let col_a = n_spline + c_a;
+        let vals_a = &ws.line_vals[off_a..off_a + (hi_a - lo_a)];
+
+        let mut aty_a = 0.0_f64;
+        let mut diag_a = 0.0_f64;
+        for (k_i, &ga) in vals_a.iter().enumerate() {
+            if ga == 0.0 {
+                continue;
+            }
+            let i = lo_a + k_i;
+            aty_a += ga * ctx.yw[i];
+            let ga_iv = ga * ctx.inv_var[i];
+            diag_a += ga_iv * ga;
+            let igm = igm_at(i);
+            let ga_iv_igm = ga_iv * igm;
+            for s in 0..n_spline {
+                let bs = ctx.raw_spline[s * n_w + i];
+                if bs != 0.0 {
+                    ws.ata[s * n_basis + col_a] += bs * ga_iv_igm;
+                }
+            }
         }
-        // Small Tikhonov regularization for numerical stability when knots fall blueward of Ly-alpha break
-        ata[a * n_basis + a] += 1e-6;
+        ws.aty[col_a] = aty_a;
+        ws.ata[col_a * n_basis + col_a] = diag_a;
+
+        // Off-diagonal line-line overlaps (only where windows intersect)
+        for c_b in (c_a + 1)..n_lines {
+            let (_, lo_b, hi_b, off_b) = ws.line_meta[c_b];
+            let ov_lo = lo_a.max(lo_b);
+            let ov_hi = hi_a.min(hi_b);
+            if ov_lo >= ov_hi {
+                continue;
+            }
+            let col_b = n_spline + c_b;
+            let mut sum = 0.0_f64;
+            for i in ov_lo..ov_hi {
+                let ga = ws.line_vals[off_a + (i - lo_a)];
+                let gb = ws.line_vals[off_b + (i - lo_b)];
+                if ga != 0.0 && gb != 0.0 {
+                    sum += ga * gb * ctx.inv_var[i];
+                }
+            }
+            ws.ata[col_a * n_basis + col_b] = sum;
+        }
     }
 
-    let mut coeffs = solve_spd(&ata, &aty, n_basis);
+    for a in 0..n_basis {
+        for b in 0..a {
+            ws.ata[a * n_basis + b] = ws.ata[b * n_basis + a];
+        }
+        // Small Tikhonov regularization for numerical stability when knots fall blueward of Ly-alpha break
+        ws.ata[a * n_basis + a] += 1e-6;
+    }
+
+    solve_spd_into(
+        &ws.ata,
+        &ws.aty,
+        n_basis,
+        &mut ws.chol_l,
+        &mut ws.chol_y,
+        &mut ws.coeffs,
+    );
 
     // Enforce physical non-negativity on emission-line amplitudes and re-solve active set once
     let mut clamped_any = false;
-    let mut active_mask = vec![true; n_basis];
+    for mask in ws.active_mask.iter_mut().take(n_basis) {
+        *mask = true;
+    }
     for c_idx in n_spline..n_basis {
-        if coeffs[c_idx] < 0.0 {
-            active_mask[c_idx] = false;
-            coeffs[c_idx] = 0.0;
+        if ws.coeffs[c_idx] < 0.0 {
+            ws.active_mask[c_idx] = false;
+            ws.coeffs[c_idx] = 0.0;
             clamped_any = true;
         }
     }
     if clamped_any {
-        let keep: Vec<usize> = (0..n_basis).filter(|&k| active_mask[k]).collect();
-        let m = keep.len();
-        let mut sub_a = vec![0.0_f64; m * m];
-        let mut sub_b = vec![0.0_f64; m];
-        for (ri, &a) in keep.iter().enumerate() {
-            sub_b[ri] = aty[a];
-            for (ci, &b) in keep.iter().enumerate() {
-                sub_a[ri * m + ci] = ata[a * n_basis + b];
+        ws.keep.clear();
+        for k in 0..n_basis {
+            if ws.active_mask[k] {
+                ws.keep.push(k);
             }
         }
-        let sub_x = solve_spd(&sub_a, &sub_b, m);
-        coeffs.fill(0.0);
-        for (ri, &a) in keep.iter().enumerate() {
-            coeffs[a] = if a >= n_spline {
-                sub_x[ri].max(0.0)
+        let m = ws.keep.len();
+        for ri in 0..m {
+            let a = ws.keep[ri];
+            ws.sub_b[ri] = ws.aty[a];
+            for ci in 0..m {
+                let b = ws.keep[ci];
+                ws.sub_a[ri * m + ci] = ws.ata[a * n_basis + b];
+            }
+        }
+        solve_spd_into(
+            &ws.sub_a,
+            &ws.sub_b,
+            m,
+            &mut ws.chol_l,
+            &mut ws.chol_y,
+            &mut ws.sub_x,
+        );
+        ws.coeffs[..n_basis].fill(0.0);
+        for ri in 0..m {
+            let a = ws.keep[ri];
+            ws.coeffs[a] = if a >= n_spline {
+                ws.sub_x[ri].max(0.0)
             } else {
-                sub_x[ri]
+                ws.sub_x[ri]
             };
+        }
+    }
+
+    // Evaluate continuum into model_buf
+    ws.model_buf[..n_w].fill(0.0);
+    for k in 0..n_spline {
+        let ck = ws.coeffs[k];
+        if ck == 0.0 {
+            continue;
+        }
+        let s_col = &ctx.raw_spline[k * n_w..(k + 1) * n_w];
+        for i in 0..n_w {
+            ws.model_buf[i] += ck * s_col[i];
+        }
+    }
+    if lya_idx > 0 {
+        for (i, slot) in ws.model_buf.iter_mut().enumerate().take(lya_idx) {
+            *slot *= igm_at(i);
+        }
+    }
+
+    let continuum = if compute_full_outputs {
+        ws.model_buf[..n_w].to_vec()
+    } else {
+        Vec::new()
+    };
+
+    // Add emission lines only over their sparse [i_lo, i_hi) support windows
+    for c_a in 0..n_lines {
+        let amp = ws.coeffs[n_spline + c_a];
+        if amp == 0.0 {
+            continue;
+        }
+        let (_, lo_a, hi_a, off_a) = ws.line_meta[c_a];
+        let vals_a = &ws.line_vals[off_a..off_a + (hi_a - lo_a)];
+        for (k_i, &ga) in vals_a.iter().enumerate() {
+            ws.model_buf[lo_a + k_i] += amp * ga;
         }
     }
 
     // Evaluate chi^2
     let mut chi2 = 0.0_f64;
-    let mut model = if compute_full_outputs {
-        vec![0.0_f64; n_w]
-    } else {
-        Vec::new()
-    };
-    let mut continuum = if compute_full_outputs {
-        vec![0.0_f64; n_w]
-    } else {
-        Vec::new()
-    };
-
     for i in 0..n_w {
-        let mut c_val = 0.0_f64;
-        for k in 0..n_spline {
-            c_val += coeffs[k] * basis[k][i];
-        }
-        let mut l_val = 0.0_f64;
-        for k in n_spline..n_basis {
-            l_val += coeffs[k] * basis[k][i];
-        }
-        let m_val = c_val + l_val;
-        let resid = (flux[i] - m_val) / err[i].max(1e-9);
+        let resid = (flux[i] - ws.model_buf[i]) * ctx.inv_err[i];
         chi2 += resid * resid;
-        if compute_full_outputs {
-            continuum[i] = c_val;
-            model[i] = m_val;
-        }
     }
+
+    let model = if compute_full_outputs {
+        ws.model_buf[..n_w].to_vec()
+    } else {
+        Vec::new()
+    };
 
     let mut line_areas = [0.0_f64; 9];
     let mut line_area_errs = [0.0_f64; 9];
     if compute_full_outputs {
-        let cov_diag = spd_diag_inverse(&ata, n_basis);
-        for (col_offset, &line_idx) in active_lines.iter().enumerate() {
+        let cov_diag = spd_diag_inverse(&ws.ata, n_basis);
+        for (col_offset, &(line_idx, _, _, _)) in ws.line_meta.iter().enumerate() {
             let k = n_spline + col_offset;
-            line_areas[line_idx] = coeffs[k].max(0.0);
+            line_areas[line_idx] = ws.coeffs[k].max(0.0);
             line_area_errs[line_idx] = cov_diag[k].sqrt().max(1e-9);
         }
     }
@@ -1308,6 +1576,9 @@ pub fn run_msaexp_toolkit(req: &MsaexpToolkitRequest) -> Result<MsaexpToolkitRes
         (w, f, e, trace, Some(req.true_redshift))
     };
 
+    let fit_ctx = MsaexpFitContext::new(&wave, &flux, &err, req.n_spline);
+    let mut fit_ws = MsaexpFitWorkspace::new(wave.len(), req.n_spline);
+
     // 1. Coarse redshift scan in ln(1+z) across [z_min, z_max]
     let n_coarse: usize = match req.grating {
         NirspecGrating::PrismClear => 220,
@@ -1325,11 +1596,11 @@ pub fn run_msaexp_toolkit(req: &MsaexpToolkitRequest) -> Result<MsaexpToolkitRes
             z,
             &wave,
             &flux,
-            &err,
             req.grating,
             req.lsf_scale,
             req.velocity_disp_kms,
-            req.n_spline,
+            &fit_ctx,
+            &mut fit_ws,
             false,
         );
         coarse_z.push(z);
@@ -1374,11 +1645,11 @@ pub fn run_msaexp_toolkit(req: &MsaexpToolkitRequest) -> Result<MsaexpToolkitRes
             z,
             &wave,
             &flux,
-            &err,
             req.grating,
             req.lsf_scale,
             req.velocity_disp_kms,
-            req.n_spline,
+            &fit_ctx,
+            &mut fit_ws,
             false,
         );
         if eval.chi2 < chi2_min {
@@ -1399,11 +1670,11 @@ pub fn run_msaexp_toolkit(req: &MsaexpToolkitRequest) -> Result<MsaexpToolkitRes
             z,
             &wave,
             &flux,
-            &err,
             req.grating,
             req.lsf_scale,
             req.velocity_disp_kms,
-            req.n_spline,
+            &fit_ctx,
+            &mut fit_ws,
             false,
         );
         if eval.chi2 < chi2_min {
@@ -1417,11 +1688,11 @@ pub fn run_msaexp_toolkit(req: &MsaexpToolkitRequest) -> Result<MsaexpToolkitRes
         z_best,
         &wave,
         &flux,
-        &err,
         req.grating,
         req.lsf_scale,
         req.velocity_disp_kms,
-        req.n_spline,
+        &fit_ctx,
+        &mut fit_ws,
         true,
     );
     chi2_min = best_fit.chi2;
@@ -1821,5 +2092,29 @@ mod tests {
         assert_eq!(ceers.grating, NirspecGrating::G235mF170lp);
         assert!((ceers.true_redshift - 2.55).abs() < 1.0e-9);
         assert!(try_msaexp_preset_request("nonexistent_preset").is_none());
+    }
+
+    #[test]
+    fn perf_b19_spd_diag_inverse_and_workspace_parity() {
+        // 3x3 SPD matrix [[4, 1, 0], [1, 3, 1], [0, 1, 2]] => det = 18, inv diag = [5/18, 8/18, 11/18]
+        let a = [4.0, 1.0, 0.0, 1.0, 3.0, 1.0, 0.0, 1.0, 2.0];
+        let diag = spd_diag_inverse(&a, 3);
+        assert!((diag[0] - 5.0 / 18.0).abs() < 1.0e-12);
+        assert!((diag[1] - 8.0 / 18.0).abs() < 1.0e-12);
+        assert!((diag[2] - 11.0 / 18.0).abs() < 1.0e-12);
+
+        // High-z spectrum exercises piecewise IGM Lyman-alpha break adjustment path
+        let req = MsaexpToolkitRequest {
+            true_redshift: 7.5,
+            z_min: 5.0,
+            z_max: 10.0,
+            ..Default::default()
+        };
+        let res = run_msaexp_toolkit(&req).expect("high-z msaexp run should succeed");
+        assert!(
+            (res.z_spec - 7.5).abs() < 0.05,
+            "expected z_spec near 7.5, got {}",
+            res.z_spec
+        );
     }
 }

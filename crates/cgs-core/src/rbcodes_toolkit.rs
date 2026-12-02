@@ -1018,9 +1018,13 @@ fn generate_synthetic_spectrum(req: &RbcodesToolkitRequest) -> (Vec<f64>, Vec<f6
     (wave, flux, error)
 }
 
-/// Evaluate Legendre `P_k(x)` or Chebyshev `T_k(x)` basis polynomials for `k = 0..=order` on `x in [-1, 1]`.
-fn eval_ortho_basis(basis: ContinuumBasis, order: usize, x: f64) -> Vec<f64> {
-    let mut vals = vec![0.0; order + 1];
+const MAX_CONTINUUM_DIM: usize = MAX_POLY_ORDER + 1;
+
+/// Evaluate Legendre `P_k(x)` or Chebyshev `T_k(x)` basis polynomials for `k = 0..=order` on `x in [-1, 1]`
+/// into a stack-allocated `[f64; MAX_CONTINUUM_DIM]` array (zero heap allocation).
+#[inline]
+fn eval_ortho_basis_array(basis: ContinuumBasis, order: usize, x: f64) -> [f64; MAX_CONTINUUM_DIM] {
+    let mut vals = [0.0; MAX_CONTINUUM_DIM];
     vals[0] = 1.0;
     if order == 0 {
         return vals;
@@ -1038,16 +1042,21 @@ fn eval_ortho_basis(basis: ContinuumBasis, order: usize, x: f64) -> Vec<f64> {
     vals
 }
 
-/// Solve symmetric positive-definite linear system `A x = b` via Gaussian elimination with partial pivoting.
-fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
-    let n = b.len();
+/// Solve small `n x n` (`n <= MAX_CONTINUUM_DIM`) linear system `A x = b` via Gaussian elimination
+/// with partial pivoting directly on stack-allocated buffers (zero heap allocations).
+fn solve_linear_system_small(
+    mut a: [[f64; MAX_CONTINUUM_DIM]; MAX_CONTINUUM_DIM],
+    mut b: [f64; MAX_CONTINUUM_DIM],
+    n: usize,
+) -> Option<[f64; MAX_CONTINUUM_DIM]> {
+    let mut x = [0.0; MAX_CONTINUUM_DIM];
     if n == 0 {
-        return Some(Vec::new());
+        return Some(x);
     }
     for col in 0..n {
         let mut pivot_row = col;
         let mut pivot_abs = a[col][col].abs();
-        for (r, row) in a.iter().enumerate().skip(col + 1) {
+        for (r, row) in a.iter().enumerate().take(n).skip(col + 1) {
             let v = row[col].abs();
             if v > pivot_abs {
                 pivot_abs = v;
@@ -1071,7 +1080,6 @@ fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>
             b[r] -= factor * b[col];
         }
     }
-    let mut x = vec![0.0; n];
     for i in (0..n).rev() {
         let mut sum = b[i];
         for j in (i + 1)..n {
@@ -1105,9 +1113,17 @@ fn fit_continuum_sigma_clipped(
     let v_hi = vel.last().copied().unwrap_or(1.0);
     let v_span = (v_hi - v_lo).abs().max(1e-6);
 
-    let x_norm: Vec<f64> = vel
+    // Precompute polynomial basis rows and inverse variances once across all clipping iterations
+    let basis_rows: Vec<[f64; MAX_CONTINUUM_DIM]> = vel
         .iter()
-        .map(|&v| (2.0 * (v - v_lo) / v_span - 1.0).clamp(-1.0, 1.0))
+        .map(|&v| {
+            let xn = (2.0 * (v - v_lo) / v_span - 1.0).clamp(-1.0, 1.0);
+            eval_ortho_basis_array(basis, poly_order, xn)
+        })
+        .collect();
+    let inv_var: Vec<f64> = error
+        .iter()
+        .map(|&e| 1.0 / (e * e).max(1e-12))
         .collect();
 
     // Initial mask: exclude the absorption velocity window [v_min_kms, v_max_kms].
@@ -1117,45 +1133,53 @@ fn fit_continuum_sigma_clipped(
         .collect();
 
     let min_needed = poly_order + 2;
-    if mask.iter().filter(|&&m| m).count() < min_needed {
+    let mut n_unmasked = mask.iter().filter(|&&m| m).count();
+    if n_unmasked < min_needed {
         // Fallback: use all pixels if the window covers almost the entire slice
         mask.fill(true);
+        n_unmasked = n;
     }
 
-    let initial_continuum_candidates = mask.iter().filter(|&&m| m).count();
+    let initial_continuum_candidates = n_unmasked;
     let m_dim = poly_order + 1;
-    let mut coeffs = vec![0.0; m_dim];
+    let mut coeffs = [0.0; MAX_CONTINUUM_DIM];
     let mut continuum = vec![1.0; n];
     let mut iters_used = 0usize;
 
     for iter in 0..max_clip_iters {
         iters_used = iter + 1;
-        let mut ata = vec![vec![0.0; m_dim]; m_dim];
-        let mut atb = vec![0.0; m_dim];
+        let mut ata = [[0.0; MAX_CONTINUUM_DIM]; MAX_CONTINUUM_DIM];
+        let mut atb = [0.0; MAX_CONTINUUM_DIM];
 
         for i in 0..n {
             if !mask[i] {
                 continue;
             }
-            let w = 1.0 / (error[i] * error[i]).max(1e-12);
-            let phi = eval_ortho_basis(basis, poly_order, x_norm[i]);
+            let w = inv_var[i];
+            let wf = w * flux[i];
+            let phi = &basis_rows[i];
             for r in 0..m_dim {
-                atb[r] += w * phi[r] * flux[i];
-                for c in 0..m_dim {
-                    ata[r][c] += w * phi[r] * phi[c];
+                let pr = phi[r];
+                atb[r] += wf * pr;
+                let w_pr = w * pr;
+                for c in r..m_dim {
+                    ata[r][c] += w_pr * phi[c];
                 }
             }
         }
-        // Tiny Tikhonov ridge for numerical stability on degenerate masks
-        for (r, row) in ata.iter_mut().enumerate() {
-            row[r] += 1e-12;
+        // Mirror upper triangle and add tiny Tikhonov ridge for numerical stability
+        for r in 0..m_dim {
+            for c in 0..r {
+                ata[r][c] = ata[c][r];
+            }
+            ata[r][r] += 1e-12;
         }
 
-        if let Some(solved) = solve_linear_system(ata, atb) {
+        if let Some(solved) = solve_linear_system_small(ata, atb, m_dim) {
             coeffs = solved;
         } else {
             let mean_f = flux.iter().copied().sum::<f64>() / (n.max(1) as f64);
-            coeffs = vec![0.0; m_dim];
+            coeffs = [0.0; MAX_CONTINUUM_DIM];
             coeffs[0] = if mean_f.is_finite() && mean_f.abs() > 1e-6 {
                 mean_f
             } else {
@@ -1164,8 +1188,11 @@ fn fit_continuum_sigma_clipped(
         }
 
         for i in 0..n {
-            let phi = eval_ortho_basis(basis, poly_order, x_norm[i]);
-            let cval: f64 = phi.iter().zip(coeffs.iter()).map(|(p, c)| p * c).sum();
+            let phi = &basis_rows[i];
+            let mut cval = 0.0;
+            for k in 0..m_dim {
+                cval += phi[k] * coeffs[k];
+            }
             continuum[i] = if cval.is_finite() && cval > 1e-6 {
                 cval
             } else {
@@ -1173,26 +1200,29 @@ fn fit_continuum_sigma_clipped(
             };
         }
 
-        // Compute residuals on currently unmasked continuum pixels
-        let mut resids: Vec<f64> = Vec::new();
-        for i in 0..n {
-            if mask[i] {
-                resids.push(flux[i] - continuum[i]);
-            }
-        }
-        if resids.len() <= min_needed {
+        // Compute residual mean & variance in-place on currently unmasked pixels (zero allocation)
+        if n_unmasked <= min_needed {
             break;
         }
-        let mean_r = resids.iter().sum::<f64>() / (resids.len() as f64);
-        let var_r = resids
-            .iter()
-            .map(|&r| (r - mean_r) * (r - mean_r))
-            .sum::<f64>()
-            / ((resids.len() - 1).max(1) as f64);
+        let mut sum_r = 0.0;
+        for i in 0..n {
+            if mask[i] {
+                sum_r += flux[i] - continuum[i];
+            }
+        }
+        let mean_r = sum_r / (n_unmasked as f64);
+        let mut sum_sq = 0.0;
+        for i in 0..n {
+            if mask[i] {
+                let d = (flux[i] - continuum[i]) - mean_r;
+                sum_sq += d * d;
+            }
+        }
+        let var_r = sum_sq / ((n_unmasked - 1).max(1) as f64);
         let std_r = var_r.sqrt().max(1e-9);
 
+        // Count newly clipped pixels first so we can break cleanly without cloning `mask`
         let mut newly_clipped = 0usize;
-        let mut next_mask = mask.clone();
         for i in 0..n {
             if !mask[i] {
                 continue;
@@ -1200,15 +1230,24 @@ fn fit_continuum_sigma_clipped(
             let r = flux[i] - continuum[i];
             let scale = std_r.max(error[i]);
             if r < -sigma_clip_low * scale || r > sigma_clip_high * scale {
-                next_mask[i] = false;
                 newly_clipped += 1;
             }
         }
 
-        if newly_clipped == 0 || next_mask.iter().filter(|&&m| m).count() < min_needed {
+        if newly_clipped == 0 || n_unmasked.saturating_sub(newly_clipped) < min_needed {
             break;
         }
-        mask = next_mask;
+        for i in 0..n {
+            if !mask[i] {
+                continue;
+            }
+            let r = flux[i] - continuum[i];
+            let scale = std_r.max(error[i]);
+            if r < -sigma_clip_low * scale || r > sigma_clip_high * scale {
+                mask[i] = false;
+            }
+        }
+        n_unmasked -= newly_clipped;
     }
 
     // Final continuum quality metrics
@@ -1236,7 +1275,10 @@ fn fit_continuum_sigma_clipped(
     let summary = ContinuumFitSummary {
         basis,
         poly_order,
-        poly_coeffs: coeffs.into_iter().map(|c| sanitize_finite(c, 0.0)).collect(),
+        poly_coeffs: coeffs[..m_dim]
+            .iter()
+            .map(|&c| sanitize_finite(c, 0.0))
+            .collect(),
         sigma_clip_low,
         sigma_clip_high,
         clip_iterations_used: iters_used,
@@ -2228,5 +2270,42 @@ mod tests {
             m.log_n_aodm,
             m.log_n_3sigma
         );
+    }
+
+    #[test]
+    fn perf_b19_continuum_stack_solver_and_basis_parity() {
+        let n = 128usize;
+        let vel: Vec<f64> = (0..n).map(|i| -400.0 + (i as f64) * (800.0 / ((n - 1) as f64))).collect();
+        let error = vec![0.02_f64; n];
+        // Synthetic quadratic continuum with two outlier spikes outside the absorption window
+        let mut flux: Vec<f64> = vel
+            .iter()
+            .map(|&v| {
+                let x = v / 400.0;
+                2.5 + 0.4 * x - 0.15 * x * x
+            })
+            .collect();
+        flux[10] += 5.0; // cosmic ray spike
+        flux[115] -= 4.0; // bad pixel
+
+        let (cont, mask, summary) = fit_continuum_sigma_clipped(
+            &vel,
+            &flux,
+            &error,
+            ContinuumBasis::Legendre,
+            2,
+            -80.0,
+            80.0,
+            2.5,
+            2.5,
+            10,
+        );
+        assert_eq!(summary.poly_coeffs.len(), 3);
+        assert!(!mask[10], "positive outlier should be clipped");
+        assert!(!mask[115], "negative outlier should be clipped");
+        // Clean continuum pixel should match exact quadratic within 1e-6
+        let x_mid = vel[n / 2] / 400.0;
+        let expected_mid = 2.5 + 0.4 * x_mid - 0.15 * x_mid * x_mid;
+        assert!((cont[n / 2] - expected_mid).abs() < 1.0e-6);
     }
 }

@@ -928,18 +928,21 @@ pub fn validate_voigtfit_request(req: &VoigtfitToolkitRequest) -> Result<Vec<Voi
     Ok(specs)
 }
 
-/// Compute optical depth array `tau(v)` for a single component and single transition.
-fn component_tau_profile(
+/// Compute optical depth array `tau(v)` for a single component and single transition into `out`.
+fn component_tau_profile_into(
     vel_kms: &[f64],
     line: &VoigtfitLineSpec,
     v_comp_kms: f64,
     b_kms: f64,
     log_n: f64,
-) -> Vec<f64> {
+    out: &mut [f64],
+) {
     if log_n <= 8.0 {
-        return vec![0.0; vel_kms.len()];
+        out.fill(0.0);
+        return;
     }
     let b_safe = b_kms.max(0.2);
+    let inv_b_safe = 1.0 / b_safe;
     let b_cms = b_safe * CM_PER_KM;
     let lambda_cm = line.lambda_rest_a * ANGSTROM_TO_CM;
     let col_dens = 10.0_f64.powf(log_n.clamp(8.0, 23.5));
@@ -949,14 +952,24 @@ fn component_tau_profile(
     // Line-center optical depth scale tau_0 = (sqrt(pi) e^2 / (m_e c)) * N * f * lambda / b
     let tau_scale = SQRT_PI_E2_OVER_MEC * col_dens * line.f_osc * lambda_cm / b_cms;
 
-    vel_kms
-        .iter()
-        .map(|&v| {
-            let u = (v - v_comp_kms) / b_safe;
-            let h = faddeeva_voigt_h(a, u);
-            (tau_scale * h).clamp(0.0, 1.0e6)
-        })
-        .collect()
+    for (&v, slot) in vel_kms.iter().zip(out.iter_mut()) {
+        let u = (v - v_comp_kms) * inv_b_safe;
+        let h = faddeeva_voigt_h(a, u);
+        *slot = (tau_scale * h).clamp(0.0, 1.0e6);
+    }
+}
+
+/// Compute optical depth array `tau(v)` for a single component and single transition.
+fn component_tau_profile(
+    vel_kms: &[f64],
+    line: &VoigtfitLineSpec,
+    v_comp_kms: f64,
+    b_kms: f64,
+    log_n: f64,
+) -> Vec<f64> {
+    let mut out = vec![0.0_f64; vel_kms.len()];
+    component_tau_profile_into(vel_kms, line, v_comp_kms, b_kms, log_n, &mut out);
+    out
 }
 
 /// Build discrete normalized LSF kernel on a uniform velocity grid of spacing `dv_kms`.
@@ -1006,28 +1019,46 @@ fn build_lsf_kernel(
     (kernel, false)
 }
 
-/// Convolve transmission spectrum `flux` with symmetric normalized kernel (edge-clamped to continuum 1.0).
-fn convolve_flux(flux: &[f64], kernel: &[f64]) -> Vec<f64> {
+/// Convolve transmission spectrum `flux` with symmetric normalized kernel (edge-clamped to continuum 1.0) into `out`.
+fn convolve_flux_into(flux: &[f64], kernel: &[f64], out: &mut [f64]) {
     let n = flux.len();
-    if n == 0 || kernel.len() <= 1 {
-        return flux.to_vec();
+    if n == 0 {
+        return;
+    }
+    if kernel.len() <= 1 {
+        out[..n].copy_from_slice(flux);
+        return;
     }
     let radius = (kernel.len() - 1) / 2;
-    let mut out = vec![0.0; n];
-    for (i, slot) in out.iter_mut().enumerate() {
+    let r_isize = radius as isize;
+    let n_isize = n as isize;
+    for (i, slot) in out[..n].iter_mut().enumerate() {
+        let i_isize = i as isize;
         let mut acc = 0.0;
-        for (k, &w) in kernel.iter().enumerate() {
-            let offset = k as isize - radius as isize;
-            let idx = i as isize + offset;
-            let val = if idx < 0 || idx >= n as isize {
-                1.0
-            } else {
-                flux[idx as usize]
-            };
-            acc += val * w;
+        if i >= radius && i + radius < n {
+            let base = i - radius;
+            for (k, &w) in kernel.iter().enumerate() {
+                acc += flux[base + k] * w;
+            }
+        } else {
+            for (k, &w) in kernel.iter().enumerate() {
+                let idx = i_isize + (k as isize - r_isize);
+                let val = if idx < 0 || idx >= n_isize {
+                    1.0
+                } else {
+                    flux[idx as usize]
+                };
+                acc += val * w;
+            }
         }
         *slot = acc.clamp(0.0, 1.5);
     }
+}
+
+/// Convolve transmission spectrum `flux` with symmetric normalized kernel (edge-clamped to continuum 1.0).
+fn convolve_flux(flux: &[f64], kernel: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0; flux.len()];
+    convolve_flux_into(flux, kernel, &mut out);
     out
 }
 
@@ -1040,89 +1071,119 @@ fn evaluate_line_model(
 ) -> Vec<f64> {
     let n = vel_kms.len();
     let mut tau_total = vec![0.0_f64; n];
+    let mut tau_c = vec![0.0_f64; n];
     for comp in components {
         if let Some(&log_n) = comp.log_n_by_ion.get(&line.ion) {
             let b_tot = total_b_kms(comp.log_t_k, comp.b_turb_kms, line.atomic_mass_amu);
-            let tau_c = component_tau_profile(vel_kms, line, comp.v_kms, b_tot, log_n);
-            for (t, tc) in tau_total.iter_mut().zip(tau_c.iter()) {
+            component_tau_profile_into(vel_kms, line, comp.v_kms, b_tot, log_n, &mut tau_c);
+            for (t, &tc) in tau_total.iter_mut().zip(tau_c.iter()) {
                 *t += tc;
             }
         }
     }
-    let raw_flux: Vec<f64> = tau_total.iter().map(|&t| (-t).exp()).collect();
-    convolve_flux(&raw_flux, kernel)
+    // Reuse `tau_c` as raw_flux buffer
+    for (dst, &t) in tau_c.iter_mut().zip(tau_total.iter()) {
+        *dst = (-t).exp();
+    }
+    let mut out = vec![0.0_f64; n];
+    convolve_flux_into(&tau_c, kernel, &mut out);
+    out
 }
 
-/// Solve linear system `A x = b` via Gaussian elimination with partial pivoting.
-fn solve_linear_system(a_in: &[Vec<f64>], b_in: &[f64]) -> Option<Vec<f64>> {
-    let n = b_in.len();
-    if n == 0 || a_in.len() != n {
-        return None;
+/// In-place LU factorization with partial pivoting on a row-major flat `n x n` matrix.
+/// Stores `L` (unit diagonal, implicit) in lower triangle and `U` in upper triangle,
+/// writing row permutation into `piv`. Returns `false` if singular.
+fn lu_factor_flat_in_place(a: &mut [f64], n: usize, piv: &mut [usize]) -> bool {
+    for (i, p) in piv.iter_mut().enumerate().take(n) {
+        *p = i;
     }
-    let mut a = a_in.to_vec();
-    let mut b = b_in.to_vec();
-
     for col in 0..n {
         let mut pivot_row = col;
-        let mut pivot_val = a[col][col].abs();
-        for (row, a_row) in a.iter().enumerate().skip(col + 1) {
-            let v = a_row[col].abs();
+        let mut pivot_val = a[col * n + col].abs();
+        for row in (col + 1)..n {
+            let v = a[row * n + col].abs();
             if v > pivot_val {
                 pivot_val = v;
                 pivot_row = row;
             }
         }
         if !pivot_val.is_finite() || pivot_val < 1.0e-18 {
-            return None;
+            return false;
         }
         if pivot_row != col {
-            a.swap(col, pivot_row);
-            b.swap(col, pivot_row);
+            piv.swap(col, pivot_row);
+            let row_a = col * n;
+            let row_b = pivot_row * n;
+            for k in 0..n {
+                a.swap(row_a + k, row_b + k);
+            }
         }
-        let diag = a[col][col];
+        let diag = a[col * n + col];
+        let inv_diag = 1.0 / diag;
         for row in (col + 1)..n {
-            let factor = a[row][col] / diag;
+            let factor = a[row * n + col] * inv_diag;
+            a[row * n + col] = factor;
             if factor == 0.0 {
                 continue;
             }
-            for k in col..n {
-                a[row][k] -= factor * a[col][k];
+            let r_off = row * n;
+            let c_off = col * n;
+            for k in (col + 1)..n {
+                a[r_off + k] -= factor * a[c_off + k];
             }
-            b[row] -= factor * b[col];
         }
     }
+    true
+}
 
-    let mut x = vec![0.0_f64; n];
-    for i in (0..n).rev() {
-        let mut sum = b[i];
-        for k in (i + 1)..n {
-            sum -= a[i][k] * x[k];
+/// Solve `A x = b` using an LU factorization produced by `lu_factor_flat_in_place`.
+fn lu_solve_flat(lu: &[f64], piv: &[usize], b: &[f64], x: &mut [f64], n: usize) -> bool {
+    for i in 0..n {
+        let mut sum = b[piv[i]];
+        let r_off = i * n;
+        for k in 0..i {
+            sum -= lu[r_off + k] * x[k];
         }
-        let val = sum / a[i][i];
+        x[i] = sum;
+    }
+    for i in (0..n).rev() {
+        let mut sum = x[i];
+        let r_off = i * n;
+        for k in (i + 1)..n {
+            sum -= lu[r_off + k] * x[k];
+        }
+        let val = sum / lu[r_off + i];
         if !val.is_finite() {
-            return None;
+            return false;
         }
         x[i] = val;
     }
-    Some(x)
+    true
 }
 
-/// Compute diagonal of inverse of symmetric matrix `H` by solving `H x = e_i`.
-fn approx_covariance_diag(h: &[Vec<f64>]) -> Vec<f64> {
-    let n = h.len();
+/// Compute diagonal of inverse of symmetric matrix `H` (row-major flat `n x n`) via a single LU factorization.
+fn approx_covariance_diag_flat(h: &[f64], n: usize) -> Vec<f64> {
     let mut diag = vec![0.0_f64; n];
+    if n == 0 {
+        return diag;
+    }
+    let mut h_reg = h.to_vec();
+    for k in 0..n {
+        let idx = k * n + k;
+        h_reg[idx] += 1.0e-10 * h_reg[idx].abs().max(1.0);
+    }
+    let mut piv = vec![0usize; n];
+    if !lu_factor_flat_in_place(&mut h_reg, n, &mut piv) {
+        return diag;
+    }
+    let mut rhs = vec![0.0_f64; n];
+    let mut col = vec![0.0_f64; n];
     for i in 0..n {
-        let mut rhs = vec![0.0_f64; n];
         rhs[i] = 1.0;
-        let mut h_reg = h.to_vec();
-        for (k, row) in h_reg.iter_mut().enumerate() {
-            row[k] += 1.0e-10 * row[k].abs().max(1.0);
+        if lu_solve_flat(&h_reg, &piv, &rhs, &mut col, n) && col[i].is_finite() && col[i] > 0.0 {
+            diag[i] = col[i];
         }
-        if let Some(col) = solve_linear_system(&h_reg, &rhs) {
-            if col[i].is_finite() && col[i] > 0.0 {
-                diag[i] = col[i];
-            }
-        }
+        rhs[i] = 0.0;
     }
     diag
 }
@@ -1209,22 +1270,89 @@ struct LineWorkData {
     used_cos_lsf: bool,
 }
 
-fn compute_residuals_all(
-    work_lines: &[LineWorkData],
-    components: &[VoigtfitComponentInput],
-) -> (Vec<f64>, f64) {
-    let total_pix: usize = work_lines.iter().map(|l| l.vel_kms.len()).sum();
-    let mut res = Vec::with_capacity(total_pix);
-    let mut chi2 = 0.0;
-    for line in work_lines {
-        let model = evaluate_line_model(&line.vel_kms, &line.spec, components, &line.kernel);
-        for i in 0..line.vel_kms.len() {
-            let r = (line.obs_flux[i] - model[i]) / line.err_flux[i];
-            chi2 += r * r;
-            res.push(r);
+#[derive(Debug, Clone)]
+struct FlatCompState {
+    v_kms: f64,
+    b_turb_kms: f64,
+    log_t_k: f64,
+    log_n: Vec<Option<f64>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FlatParamKind {
+    Velocity { comp: usize },
+    BTurb { comp: usize },
+    LogT { comp: usize },
+    LogN { comp: usize, ion_idx: usize },
+}
+
+fn apply_theta_to_flat_state(
+    state: &mut [FlatCompState],
+    theta: &[f64],
+    flat_kinds: &[FlatParamKind],
+) {
+    for (&val, &kind) in theta.iter().zip(flat_kinds.iter()) {
+        match kind {
+            FlatParamKind::Velocity { comp } => state[comp].v_kms = val,
+            FlatParamKind::BTurb { comp } => state[comp].b_turb_kms = val,
+            FlatParamKind::LogT { comp } => state[comp].log_t_k = val,
+            FlatParamKind::LogN { comp, ion_idx } => state[comp].log_n[ion_idx] = Some(val),
         }
     }
-    (res, chi2)
+}
+
+/// Evaluate all lines for `state`, populating per-(line, comp) `tau_comp`, `tau_total`, `res_out`, and returning `chi2`.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_state_into(
+    work_lines: &[LineWorkData],
+    line_ion_idx: &[Option<usize>],
+    line_offsets: &[usize],
+    state: &[FlatCompState],
+    tau_comp: &mut [Vec<f64>],
+    tau_total: &mut [Vec<f64>],
+    scratch_raw: &mut [f64],
+    scratch_conv: &mut [f64],
+    res_out: &mut [f64],
+) -> f64 {
+    let n_comps = state.len();
+    let mut chi2 = 0.0;
+    for (l_idx, line) in work_lines.iter().enumerate() {
+        let n = line.vel_kms.len();
+        let t_tot = &mut tau_total[l_idx];
+        t_tot.fill(0.0);
+        if let Some(ion_idx) = line_ion_idx[l_idx] {
+            for (c_idx, comp) in state.iter().enumerate() {
+                if let Some(log_n) = comp.log_n[ion_idx] {
+                    let b_tot = total_b_kms(comp.log_t_k, comp.b_turb_kms, line.spec.atomic_mass_amu);
+                    let tc = &mut tau_comp[l_idx * n_comps + c_idx];
+                    component_tau_profile_into(
+                        &line.vel_kms,
+                        &line.spec,
+                        comp.v_kms,
+                        b_tot,
+                        log_n,
+                        tc,
+                    );
+                    for (t, &v) in t_tot.iter_mut().zip(tc.iter()) {
+                        *t += v;
+                    }
+                }
+            }
+        }
+        let raw = &mut scratch_raw[..n];
+        for (dst, &t) in raw.iter_mut().zip(t_tot.iter()) {
+            *dst = (-t).exp();
+        }
+        let conv = &mut scratch_conv[..n];
+        convolve_flux_into(raw, &line.kernel, conv);
+        let off = line_offsets[l_idx];
+        for i in 0..n {
+            let r = (line.obs_flux[i] - conv[i]) / line.err_flux[i];
+            chi2 += r * r;
+            res_out[off + i] = r;
+        }
+    }
+    chi2
 }
 
 /// Damped Levenberg-Marquardt nonlinear least-squares multi-ion Voigt fitter.
@@ -1248,94 +1376,291 @@ fn run_lm_optimizer(
         );
     }
 
-    let mut current_comps = unpack_params(initial_components, &theta, &kinds);
-    let (mut cur_res, mut cur_chi2) = compute_residuals_all(work_lines, &current_comps);
+    let n_lines = work_lines.len();
+    let n_comps = initial_components.len();
+    let n_ions = active_ions.len();
+
+    // Map each line and parameter to flat ion indices
+    let line_ion_idx: Vec<Option<usize>> = work_lines
+        .iter()
+        .map(|l| active_ions.iter().position(|ion| ion == &l.spec.ion))
+        .collect();
+
+    let flat_kinds: Vec<FlatParamKind> = kinds
+        .iter()
+        .map(|k| match k {
+            FitParamKind::Velocity { comp } => FlatParamKind::Velocity { comp: *comp },
+            FitParamKind::BTurb { comp } => FlatParamKind::BTurb { comp: *comp },
+            FitParamKind::LogT { comp } => FlatParamKind::LogT { comp: *comp },
+            FitParamKind::LogN { comp, ion } => {
+                let ion_idx = active_ions
+                    .iter()
+                    .position(|a| a == ion)
+                    .unwrap_or(0);
+                FlatParamKind::LogN {
+                    comp: *comp,
+                    ion_idx,
+                }
+            }
+        })
+        .collect();
+
+    let mut cur_state: Vec<FlatCompState> = initial_components
+        .iter()
+        .map(|c| {
+            let log_n = active_ions
+                .iter()
+                .map(|ion| c.log_n_by_ion.get(ion).copied())
+                .collect();
+            FlatCompState {
+                v_kms: c.v_kms,
+                b_turb_kms: c.b_turb_kms,
+                log_t_k: c.log_t_k,
+                log_n,
+            }
+        })
+        .collect();
+    apply_theta_to_flat_state(&mut cur_state, &theta, &flat_kinds);
+
+    // Precompute affected line indices per ion and per component
+    let mut ion_lines: Vec<Vec<usize>> = vec![Vec::new(); n_ions];
+    for (l_idx, &opt_ion) in line_ion_idx.iter().enumerate() {
+        if let Some(ion_idx) = opt_ion {
+            ion_lines[ion_idx].push(l_idx);
+        }
+    }
+    let mut comp_lines: Vec<Vec<usize>> = vec![Vec::new(); n_comps];
+    for c_idx in 0..n_comps {
+        for (l_idx, &opt_ion) in line_ion_idx.iter().enumerate() {
+            if let Some(ion_idx) = opt_ion {
+                if cur_state[c_idx].log_n[ion_idx].is_some() {
+                    comp_lines[c_idx].push(l_idx);
+                }
+            }
+        }
+    }
+
+    let mut line_offsets = Vec::with_capacity(n_lines);
+    let mut total_pix = 0usize;
+    let mut max_line_pix = 0usize;
+    for line in work_lines {
+        line_offsets.push(total_pix);
+        let n = line.vel_kms.len();
+        total_pix += n;
+        if n > max_line_pix {
+            max_line_pix = n;
+        }
+    }
+    let m = total_pix;
+
+    // Pre-allocate cached per-(line, component) tau profiles and totals (current + candidate)
+    let alloc_tau_comp = || -> Vec<Vec<f64>> {
+        let mut v = Vec::with_capacity(n_lines * n_comps);
+        for (l_idx, line) in work_lines.iter().enumerate() {
+            let opt_ion = line_ion_idx[l_idx];
+            for comp in &cur_state {
+                let has_ion = opt_ion.is_some_and(|i| comp.log_n[i].is_some());
+                if has_ion {
+                    v.push(vec![0.0_f64; line.vel_kms.len()]);
+                } else {
+                    v.push(Vec::new());
+                }
+            }
+        }
+        v
+    };
+    let alloc_tau_total = || -> Vec<Vec<f64>> {
+        work_lines
+            .iter()
+            .map(|l| vec![0.0_f64; l.vel_kms.len()])
+            .collect()
+    };
+
+    let mut cur_tau_comp = alloc_tau_comp();
+    let mut cur_tau_total = alloc_tau_total();
+    let mut cur_res = vec![0.0_f64; m];
+
+    let mut cand_tau_comp = alloc_tau_comp();
+    let mut cand_tau_total = alloc_tau_total();
+    let mut cand_res = vec![0.0_f64; m];
+    let mut cand_state = cur_state.clone();
+    let mut cand_theta = vec![0.0_f64; n_params];
+
+    // Reusable per-line scratch buffers
+    let mut scratch_tau_c = vec![0.0_f64; max_line_pix];
+    let mut scratch_raw = vec![0.0_f64; max_line_pix];
+    let mut scratch_conv = vec![0.0_f64; max_line_pix];
+
+    let mut cur_chi2 = evaluate_state_into(
+        work_lines,
+        &line_ion_idx,
+        &line_offsets,
+        &cur_state,
+        &mut cur_tau_comp,
+        &mut cur_tau_total,
+        &mut scratch_raw,
+        &mut scratch_conv,
+        &mut cur_res,
+    );
+
+    // Reusable flat linear-algebra buffers
+    let mut jac = vec![0.0_f64; n_params * m];
+    let mut jtj = vec![0.0_f64; n_params * n_params];
+    let mut last_jtj = vec![0.0_f64; n_params * n_params];
+    let mut jtr = vec![0.0_f64; n_params];
+    let mut a_buf = vec![0.0_f64; n_params * n_params];
+    let mut piv = vec![0usize; n_params];
+    let mut delta = vec![0.0_f64; n_params];
+
     let mut lambda = 1.0e-2_f64;
     let mut converged = false;
     let mut iters = 0usize;
 
-    let mut last_jtj = vec![vec![0.0_f64; n_params]; n_params];
-
     for iter in 0..max_iter {
         iters = iter + 1;
-        let m = cur_res.len();
         // Numerical Jacobian of model residuals: J_{i,p} = d(model_i / err_i) / d(theta_p) = -d(r_i) / d(theta_p)
-        let mut jac = vec![vec![0.0_f64; m]; n_params];
+        // Perturbing parameter p affects only 1 component and only its associated lines.
+        jac.fill(0.0);
         for p in 0..n_params {
             let h = steps[p];
-            let mut theta_plus = theta.clone();
-            theta_plus[p] = (theta[p] + h).clamp(bounds[p].0, bounds[p].1);
-            let dh = theta_plus[p] - theta[p];
-            let (actual_h, res_pert) = if dh.abs() > 1.0e-9 {
-                let c_pert = unpack_params(initial_components, &theta_plus, &kinds);
-                let (r_p, _) = compute_residuals_all(work_lines, &c_pert);
-                (dh, r_p)
+            let orig_val = theta[p];
+            let plus_val = (orig_val + h).clamp(bounds[p].0, bounds[p].1);
+            let dh = plus_val - orig_val;
+            let (pert_val, actual_h) = if dh.abs() > 1.0e-9 {
+                (plus_val, dh)
             } else {
-                let mut theta_minus = theta.clone();
-                theta_minus[p] = (theta[p] - h).clamp(bounds[p].0, bounds[p].1);
-                let dm = theta_minus[p] - theta[p];
-                let c_pert = unpack_params(initial_components, &theta_minus, &kinds);
-                let (r_m, _) = compute_residuals_all(work_lines, &c_pert);
-                (dm, r_m)
+                let minus_val = (orig_val - h).clamp(bounds[p].0, bounds[p].1);
+                (minus_val, minus_val - orig_val)
             };
-            if actual_h.abs() > 1.0e-12 {
-                for i in 0..m {
-                    // Since r = (obs - model)/err, d(model/err)/dp = -(r_pert - r_cur)/actual_h
-                    jac[p][i] = -(res_pert[i] - cur_res[i]) / actual_h;
+            if actual_h.abs() <= 1.0e-12 {
+                continue;
+            }
+            let inv_actual_h = -1.0 / actual_h;
+            let jac_col = &mut jac[p * m..(p + 1) * m];
+
+            let (c_idx, affected_lines): (usize, &[usize]) = match flat_kinds[p] {
+                FlatParamKind::Velocity { comp }
+                | FlatParamKind::BTurb { comp }
+                | FlatParamKind::LogT { comp } => (comp, &comp_lines[comp]),
+                FlatParamKind::LogN { comp, ion_idx } => (comp, &ion_lines[ion_idx]),
+            };
+
+            let base_comp = &cur_state[c_idx];
+            let v_kms = match flat_kinds[p] {
+                FlatParamKind::Velocity { .. } => pert_val,
+                _ => base_comp.v_kms,
+            };
+            let b_turb_kms = match flat_kinds[p] {
+                FlatParamKind::BTurb { .. } => pert_val,
+                _ => base_comp.b_turb_kms,
+            };
+            let log_t_k = match flat_kinds[p] {
+                FlatParamKind::LogT { .. } => pert_val,
+                _ => base_comp.log_t_k,
+            };
+
+            for &l_idx in affected_lines {
+                let Some(ion_idx) = line_ion_idx[l_idx] else {
+                    continue;
+                };
+                let log_n = match flat_kinds[p] {
+                    FlatParamKind::LogN { .. } => pert_val,
+                    _ => match base_comp.log_n[ion_idx] {
+                        Some(v) => v,
+                        None => continue,
+                    },
+                };
+                let line = &work_lines[l_idx];
+                let n = line.vel_kms.len();
+                let b_tot = total_b_kms(log_t_k, b_turb_kms, line.spec.atomic_mass_amu);
+                let new_tc = &mut scratch_tau_c[..n];
+                component_tau_profile_into(
+                    &line.vel_kms,
+                    &line.spec,
+                    v_kms,
+                    b_tot,
+                    log_n,
+                    new_tc,
+                );
+                let old_tc = &cur_tau_comp[l_idx * n_comps + c_idx];
+                let base_tot = &cur_tau_total[l_idx];
+                let raw = &mut scratch_raw[..n];
+                for i in 0..n {
+                    let t_pert = base_tot[i] - old_tc[i] + new_tc[i];
+                    raw[i] = (-t_pert).exp();
+                }
+                let conv = &mut scratch_conv[..n];
+                convolve_flux_into(raw, &line.kernel, conv);
+                let off = line_offsets[l_idx];
+                for i in 0..n {
+                    let r_pert = (line.obs_flux[i] - conv[i]) / line.err_flux[i];
+                    jac_col[off + i] = (r_pert - cur_res[off + i]) * inv_actual_h;
                 }
             }
         }
 
         // Build J^T J and J^T r
-        let mut jtj = vec![vec![0.0_f64; n_params]; n_params];
-        let mut jtr = vec![0.0_f64; n_params];
         for p in 0..n_params {
-            let jp = &jac[p];
+            let jp = &jac[p * m..(p + 1) * m];
             let mut g = 0.0;
             for i in 0..m {
                 g += jp[i] * cur_res[i];
             }
             jtr[p] = g;
             for q in p..n_params {
-                let jq = &jac[q];
+                let jq = &jac[q * m..(q + 1) * m];
                 let mut s = 0.0;
                 for i in 0..m {
                     s += jp[i] * jq[i];
                 }
-                jtj[p][q] = s;
-                jtj[q][p] = s;
+                jtj[p * n_params + q] = s;
+                jtj[q * n_params + p] = s;
             }
         }
-        last_jtj = jtj.clone();
+        last_jtj.copy_from_slice(&jtj);
 
         // Try damped LM step
         let mut accepted = false;
         for _ in 0..8 {
-            let mut a = jtj.clone();
-            for (p, row) in a.iter_mut().enumerate() {
-                let damp = lambda * row[p].abs().max(1.0e-3);
-                row[p] += damp;
+            a_buf.copy_from_slice(&jtj);
+            for p in 0..n_params {
+                let idx = p * n_params + p;
+                let damp = lambda * a_buf[idx].abs().max(1.0e-3);
+                a_buf[idx] += damp;
             }
-            if let Some(delta) = solve_linear_system(&a, &jtr) {
-                let mut cand_theta = theta.clone();
+            if lu_factor_flat_in_place(&mut a_buf, n_params, &mut piv)
+                && lu_solve_flat(&a_buf, &piv, &jtr, &mut delta, n_params)
+            {
                 for p in 0..n_params {
                     // Bound single-step jump to keep iterations stable
-                    let max_step = match kinds[p] {
-                        FitParamKind::Velocity { .. } => 25.0,
-                        FitParamKind::BTurb { .. } => 12.0,
-                        FitParamKind::LogT { .. } => 0.45,
-                        FitParamKind::LogN { .. } => 0.65,
+                    let max_step = match flat_kinds[p] {
+                        FlatParamKind::Velocity { .. } => 25.0,
+                        FlatParamKind::BTurb { .. } => 12.0,
+                        FlatParamKind::LogT { .. } => 0.45,
+                        FlatParamKind::LogN { .. } => 0.65,
                     };
                     let d = delta[p].clamp(-max_step, max_step);
                     cand_theta[p] = (theta[p] + d).clamp(bounds[p].0, bounds[p].1);
                 }
-                let cand_comps = unpack_params(initial_components, &cand_theta, &kinds);
-                let (cand_res, cand_chi2) = compute_residuals_all(work_lines, &cand_comps);
+                apply_theta_to_flat_state(&mut cand_state, &cand_theta, &flat_kinds);
+                let cand_chi2 = evaluate_state_into(
+                    work_lines,
+                    &line_ion_idx,
+                    &line_offsets,
+                    &cand_state,
+                    &mut cand_tau_comp,
+                    &mut cand_tau_total,
+                    &mut scratch_raw,
+                    &mut scratch_conv,
+                    &mut cand_res,
+                );
                 if cand_chi2.is_finite() && cand_chi2 < cur_chi2 {
                     let rel_improv = (cur_chi2 - cand_chi2) / cur_chi2.max(1.0);
-                    theta = cand_theta;
-                    current_comps = cand_comps;
-                    cur_res = cand_res;
+                    theta.copy_from_slice(&cand_theta);
+                    std::mem::swap(&mut cur_state, &mut cand_state);
+                    std::mem::swap(&mut cur_tau_comp, &mut cand_tau_comp);
+                    std::mem::swap(&mut cur_tau_total, &mut cand_tau_total);
+                    std::mem::swap(&mut cur_res, &mut cand_res);
                     cur_chi2 = cand_chi2;
                     lambda = (lambda * 0.35).max(1.0e-6);
                     accepted = true;
@@ -1356,10 +1681,10 @@ fn run_lm_optimizer(
         }
     }
 
-    let total_pix: usize = work_lines.iter().map(|l| l.vel_kms.len()).sum();
+    let current_comps = unpack_params(initial_components, &theta, &kinds);
     let dof = total_pix.saturating_sub(n_params).max(1);
     let red_chi2 = (cur_chi2 / (dof as f64)).max(1.0);
-    let cov_diag = approx_covariance_diag(&last_jtj);
+    let cov_diag = approx_covariance_diag_flat(&last_jtj, n_params);
     let errs: Vec<f64> = cov_diag
         .into_iter()
         .map(|v| {
@@ -2146,5 +2471,22 @@ mod tests {
             !used_z25,
             "HI 1215 at z=2.5 (4255 A) must fall back to Gaussian LSF, not COS FUV"
         );
+    }
+
+    #[test]
+    fn perf_b19_lu_covariance_diag_and_cached_lm_parity() {
+        // Verify single-LU approx_covariance_diag_flat matches exact inverse diagonal of a 3x3 SPD matrix
+        // H = [[4, 1, 0], [1, 3, 1], [0, 1, 2]] => det = 18, inv_diag = [5/18, 8/18, 11/18]
+        let h = vec![4.0, 1.0, 0.0, 1.0, 3.0, 1.0, 0.0, 1.0, 2.0];
+        let diag = approx_covariance_diag_flat(&h, 3);
+        assert!((diag[0] - 5.0 / 18.0).abs() < 1.0e-8);
+        assert!((diag[1] - 8.0 / 18.0).abs() < 1.0e-8);
+        assert!((diag[2] - 11.0 / 18.0).abs() < 1.0e-8);
+
+        // Verify multi-component multi-ion LM fit converges cleanly with cached per-component tau_c
+        let req = VoigtfitToolkitRequest::default();
+        let res = run_voigtfit_toolkit(&req).expect("default voigtfit run should succeed");
+        assert!(res.summary.reduced_chi2.is_finite() && res.summary.reduced_chi2 < 5.0);
+        assert!(!res.components.is_empty());
     }
 }

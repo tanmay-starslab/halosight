@@ -622,66 +622,93 @@ fn planck_b_nu(nu_hz: f64, temp_k: f64) -> f64 {
     }
 }
 
-/// Analytic SSP luminosity per unit solar mass formed, `L_nu / M_formed` in `L_sun / Hz`,
-/// for a stellar population of age `ssp_age_gyr` and metallicity `z_met`.
-///
-/// Combines hot OB/B-star UV blackbody, A/F/G optical continuum with realistic 4000 A
-/// Balmer break and Lyman-limit cutoff at 0.0912 um, and K/M red giant / TP-AGB NIR bump,
-/// calibrated to BC03/PARSEC Chabrier IMF bolometric mass-to-light evolution.
-fn ssp_lnu_per_msun(lambda_um: f64, ssp_age_gyr: f64, z_met: f64) -> f64 {
-    if lambda_um < 0.0912 || lambda_um > 30.0 {
-        return 0.0;
-    }
-    let age = ssp_age_gyr.clamp(0.001, 13.8);
-    let nu_hz = C_UM_S / lambda_um;
-    let z_rel = (z_met / 0.02).clamp(0.005, 2.5);
-    let z_shift = 1.0 + 0.08 * z_rel.ln();
+/// Precomputed age- and metallicity-dependent SSP blackbody mixture parameters for one SFH bin.
+struct SspAgeCache {
+    w_hot: f64,
+    t_hot: f64,
+    w_mid: f64,
+    t_mid: f64,
+    w_cool: f64,
+    t_cool: f64,
+    break_drop: f64,
+    is_young: bool,
+}
 
-    // Bolometric luminosity per unit solar mass formed (L_sun / M_sun) for Chabrier IMF:
-    // ~1100 at 3 Myr, ~80 at 30 Myr, ~15 at 100 Myr, ~2.2 at 1 Gyr, ~0.45 at 10 Gyr.
-    let l_bol_per_msun = if age < 0.005 {
-        1150.0
-    } else {
-        1150.0 * (age / 0.005).powf(-1.02)
-    };
+impl SspAgeCache {
+    fn new(ssp_age_gyr: f64, dm: f64, z_met: f64, is_young: bool) -> Self {
+        const SIGMA_SB: f64 = 5.670_374_419e-5; // erg s^-1 cm^-2 K^-4
+        let age = ssp_age_gyr.clamp(0.001, 13.8);
+        let z_rel = (z_met / 0.02).clamp(0.005, 2.5);
+        let z_shift = 1.0 + 0.08 * z_rel.ln();
 
-    // Three-component effective stellar temperature mixture evolving with SSP age:
-    // 1. Hot massive stars (UV)
-    let f_hot = (-age / 0.018).exp();
-    let t_hot = (32_000.0 * (age / 0.003).powf(-0.18) / z_shift).clamp(11_000.0, 42_000.0);
+        let l_bol_per_msun = if age < 0.005 {
+            1150.0
+        } else {
+            1150.0 * (age / 0.005).powf(-1.02)
+        };
 
-    // 2. Intermediate main-sequence (optical)
-    let f_mid = (1.0 - f_hot) * (0.65 * (-age / 1.8).exp() + 0.18);
-    let t_mid = (9_200.0 * (age / 0.05).powf(-0.14) / z_shift).clamp(4_600.0, 12_000.0);
+        let f_hot = (-age / 0.018).exp();
+        let t_hot = (32_000.0 * (age / 0.003).powf(-0.18) / z_shift).clamp(11_000.0, 42_000.0);
 
-    // 3. Cool RGB / AGB / low-mass stars (NIR 1.6 um H-bump)
-    let f_cool = (1.0 - f_hot - f_mid).max(0.05);
-    let t_cool = (3_900.0 / z_shift.powf(0.5)).clamp(2_900.0, 4_500.0);
+        let f_mid = (1.0 - f_hot) * (0.65 * (-age / 1.8).exp() + 0.18);
+        let t_mid = (9_200.0 * (age / 0.05).powf(-0.14) / z_shift).clamp(4_600.0, 12_000.0);
 
-    // Normalize each blackbody by sigma * T^4 / pi so integral over nu of (pi * B_nu / (sigma * T^4)) = 1
-    let norm_bb = |t: f64| -> f64 {
-        let sigma_sb = 5.670_374_419e-5; // erg s^-1 cm^-2 K^-4
-        let b = planck_b_nu(nu_hz, t);
-        PI * b / (sigma_sb * t.powi(4))
-    };
+        let f_cool = (1.0 - f_hot - f_mid).max(0.05);
+        let t_cool = (3_900.0 / z_shift.powf(0.5)).clamp(2_900.0, 4_500.0);
 
-    let mut shape = f_hot * norm_bb(t_hot) + f_mid * norm_bb(t_mid) + f_cool * norm_bb(t_cool);
+        let scale = dm * l_bol_per_msun * PI / SIGMA_SB;
+        let w_hot = scale * f_hot / t_hot.powi(4);
+        let w_mid = scale * f_mid / t_mid.powi(4);
+        let w_cool = scale * f_cool / t_cool.powi(4);
 
-    // Apply realistic 4000 A (0.40 um) Balmer/D4000 break that deepens with age & metallicity
-    if lambda_um < 0.40 {
         let break_strength = (1.0 - 0.62 * (age / (age + 0.35)) * z_shift.clamp(0.7, 1.3))
             .clamp(0.22, 1.0);
-        let smooth = 1.0 / (1.0 + ((lambda_um - 0.385) / 0.015).exp());
-        shape *= 1.0 - (1.0 - break_strength) * smooth;
+
+        Self {
+            w_hot,
+            t_hot,
+            w_mid,
+            t_mid,
+            w_cool,
+            t_cool,
+            break_drop: 1.0 - break_strength,
+            is_young,
+        }
     }
 
-    // Apply Lyman-limit drop shortward of 0.0912 um (already 0) and soft edge at 0.095 um
-    if lambda_um < 0.10 {
-        let edge = ((lambda_um - 0.0912) / 0.0088).clamp(0.0, 1.0);
-        shape *= edge;
+    #[inline]
+    fn eval_lnu(&self, nu_hz: f64, has_break: bool, break_smooth: f64, lyman_edge: f64) -> f64 {
+        let mut val = self.w_hot * planck_b_nu(nu_hz, self.t_hot)
+            + self.w_mid * planck_b_nu(nu_hz, self.t_mid)
+            + self.w_cool * planck_b_nu(nu_hz, self.t_cool);
+        if has_break {
+            val *= 1.0 - self.break_drop * break_smooth;
+        }
+        (val * lyman_edge).max(0.0)
     }
+}
 
-    (l_bol_per_msun * shape).max(0.0)
+/// Analytic SSP luminosity per unit solar mass formed, `L_nu / M_formed` in `L_sun / Hz`,
+/// for a stellar population of age `ssp_age_gyr` and metallicity `z_met`.
+#[cfg(test)]
+fn ssp_lnu_per_msun(lambda_um: f64, ssp_age_gyr: f64, z_met: f64) -> f64 {
+    if !(0.0912..=30.0).contains(&lambda_um) {
+        return 0.0;
+    }
+    let cache = SspAgeCache::new(ssp_age_gyr, 1.0, z_met, false);
+    let nu_hz = C_UM_S / lambda_um;
+    let has_break = lambda_um < 0.40;
+    let break_smooth = if has_break {
+        1.0 / (1.0 + ((lambda_um - 0.385) / 0.015).exp())
+    } else {
+        0.0
+    };
+    let lyman_edge = if lambda_um < 0.10 {
+        ((lambda_um - 0.0912) / 0.0088).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    cache.eval_lnu(nu_hz, has_break, break_smooth, lyman_edge)
 }
 
 /// Two-component Charlot & Fall (2000) dust optical depths `(tau_bc, tau_ism)` at rest wavelength `lambda_um`.
@@ -870,8 +897,93 @@ fn filter_transmission(lam: f64, f: &FilterDef) -> f64 {
     (-0.5 * u.powi(4)).exp()
 }
 
+/// Evaluate log-log/linear interpolation at precomputed `(idx, t)` bracket from `lam_obs`.
+#[inline]
+fn eval_interp_at(ys: &[f64], idx: usize, t: f64, clamped_lo: bool, clamped_hi: bool) -> f64 {
+    if ys.is_empty() {
+        return 0.0;
+    }
+    if clamped_lo {
+        return ys[0];
+    }
+    if clamped_hi {
+        return ys[ys.len() - 1];
+    }
+    let y0 = ys[idx - 1];
+    let y1 = ys[idx];
+    if y0 > 0.0 && y1 > 0.0 {
+        (y0.ln() + t * (y1.ln() - y0.ln())).exp()
+    } else {
+        y0 + t * (y1 - y0)
+    }
+}
+
+/// Photon-counting response-weighted broadband flux density fused across 5 SED components:
+/// computes quadrature wavelengths, filter transmission, and `lam_obs` interpolation brackets once per filter.
+fn integrate_bandpass_5(
+    lam_obs: &[f64],
+    seds: [&[f64]; 5],
+    f: &FilterDef,
+) -> [f64; 5] {
+    const N_QUAD: usize = 64;
+    let ln_min = f.lambda_min_um.ln();
+    let ln_max = f.lambda_max_um.ln();
+    let d_ln = (ln_max - ln_min) / (N_QUAD as f64);
+    let last = lam_obs.len().saturating_sub(1);
+
+    let mut nums = [0.0_f64; 5];
+    let mut den = 0.0_f64;
+    for i in 0..=N_QUAD {
+        let w_trap = if i == 0 || i == N_QUAD { 0.5 } else { 1.0 };
+        let lam = (ln_min + (i as f64) * d_ln).exp();
+        let t_val = filter_transmission(lam, f);
+        if t_val > 0.0 {
+            let clamped_lo = lam <= lam_obs[0];
+            let clamped_hi = lam >= lam_obs[last];
+            let (idx, t) = if clamped_lo || clamped_hi {
+                (1, 0.0)
+            } else {
+                let idx = lam_obs.partition_point(|&x| x < lam).clamp(1, last);
+                let x0 = lam_obs[idx - 1];
+                let x1 = lam_obs[idx];
+                let t = if (x1 - x0).abs() > 0.0 {
+                    ((lam.ln() - x0.ln()) / (x1.ln() - x0.ln())).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (idx, t)
+            };
+            let weight = w_trap * t_val * d_ln;
+            for k in 0..5 {
+                let f_val = eval_interp_at(seds[k], idx, t, clamped_lo, clamped_hi);
+                nums[k] += f_val * weight;
+            }
+            den += weight;
+        }
+    }
+    if den > 0.0 {
+        let inv_den = 1.0 / den;
+        [
+            (nums[0] * inv_den).max(0.0),
+            (nums[1] * inv_den).max(0.0),
+            (nums[2] * inv_den).max(0.0),
+            (nums[3] * inv_den).max(0.0),
+            (nums[4] * inv_den).max(0.0),
+        ]
+    } else {
+        [
+            interp_grid(lam_obs, seds[0], f.lambda_eff_um).max(0.0),
+            interp_grid(lam_obs, seds[1], f.lambda_eff_um).max(0.0),
+            interp_grid(lam_obs, seds[2], f.lambda_eff_um).max(0.0),
+            interp_grid(lam_obs, seds[3], f.lambda_eff_um).max(0.0),
+            interp_grid(lam_obs, seds[4], f.lambda_eff_um).max(0.0),
+        ]
+    }
+}
+
 /// Photon-counting response-weighted broadband flux density:
 /// `<F_nu> = int F_nu(lambda) T(lambda) (dlambda / lambda) / int T(lambda) (dlambda / lambda)`.
+#[cfg(test)]
 fn integrate_bandpass_fnu(lam_obs: &[f64], fnu: &[f64], f: &FilterDef) -> f64 {
     const N_QUAD: usize = 64;
     let ln_min = f.lambda_min_um.ln();
@@ -1047,16 +1159,36 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
     let mut lnu_abs_bc_vec = vec![0.0; n_lam];
     let mut lnu_abs_ism_vec = vec![0.0; n_lam];
 
+    // Precompute age/metallicity-dependent SSP blackbody mixture parameters once per SFH age bin
+    let ssp_cache: Vec<SspAgeCache> = age_bins
+        .iter()
+        .map(|&(ssp_age, dm, is_young)| SspAgeCache::new(ssp_age, dm, req.metallicity_z, is_young))
+        .collect();
+
     for (k, &lam) in lam_rest.iter().enumerate() {
         if lam <= 30.0 {
             let mut ly = 0.0;
             let mut lo = 0.0;
-            for &(ssp_age, dm, is_young) in &age_bins {
-                let contrib = dm * ssp_lnu_per_msun(lam, ssp_age, req.metallicity_z);
-                if is_young {
-                    ly += contrib;
+            if lam >= 0.0912 {
+                let nu_hz = nu_rest[k];
+                let has_break = lam < 0.40;
+                let break_smooth = if has_break {
+                    1.0 / (1.0 + ((lam - 0.385) / 0.015).exp())
                 } else {
-                    lo += contrib;
+                    0.0
+                };
+                let lyman_edge = if lam < 0.10 {
+                    ((lam - 0.0912) / 0.0088).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                for bin in &ssp_cache {
+                    let contrib = bin.eval_lnu(nu_hz, has_break, break_smooth, lyman_edge);
+                    if bin.is_young {
+                        ly += contrib;
+                    } else {
+                        lo += contrib;
+                    }
                 }
             }
             let (tau_bc, tau_ism) = charlot_fall_optical_depths(lam, req);
@@ -1289,14 +1421,17 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
     }
 
     // 6. Compute 25-band UV-to-radio broadband photometry in observed frame
-    //    via photon-counting filter response integration over each passband.
+    //    via fused photon-counting filter response integration over each passband.
     let mut photometry = Vec::with_capacity(PHOTOMETRY_FILTERS.len());
+    let sed_slices: [&[f64]; 5] = [
+        &fnu_total_vec,
+        &fnu_star_vec,
+        &fnu_dust_vec,
+        &fnu_pah_vec,
+        &fnu_radio_vec,
+    ];
     for f in PHOTOMETRY_FILTERS {
-        let f_tot = integrate_bandpass_fnu(&lam_obs_vec, &fnu_total_vec, f);
-        let f_st = integrate_bandpass_fnu(&lam_obs_vec, &fnu_star_vec, f);
-        let f_du = integrate_bandpass_fnu(&lam_obs_vec, &fnu_dust_vec, f);
-        let f_pa = integrate_bandpass_fnu(&lam_obs_vec, &fnu_pah_vec, f);
-        let f_ra = integrate_bandpass_fnu(&lam_obs_vec, &fnu_radio_vec, f);
+        let [f_tot, f_st, f_du, f_pa, f_ra] = integrate_bandpass_5(&lam_obs_vec, sed_slices, f);
 
         let dominant = if f_ra >= f_du && f_ra >= f_st && f_ra >= f_pa && f_ra > 0.0 {
             "Radio"
@@ -1789,5 +1924,68 @@ mod tests {
             err.contains("cosmic age"),
             "expected cosmic age validation error, got: {err}"
         );
+    }
+
+    #[test]
+    fn perf_b19_ssp_cache_and_fused_bandpass_parity() {
+        let req = GalapyToolkitRequest::default();
+        let res = run_galapy_toolkit(&req).expect("default galapy run should succeed");
+        let lam_obs: Vec<f64> = res.sed.iter().map(|p| p.lambda_obs_um).collect();
+        let f_tot: Vec<f64> = res.sed.iter().map(|p| p.fnu_total_mjy).collect();
+        let f_st: Vec<f64> = res.sed.iter().map(|p| p.fnu_stellar_att_mjy).collect();
+        let f_du: Vec<f64> = res
+            .sed
+            .iter()
+            .map(|p| p.fnu_dust_bc_mjy + p.fnu_dust_ism_mjy)
+            .collect();
+        let f_pa: Vec<f64> = res.sed.iter().map(|p| p.fnu_pah_mjy).collect();
+        let f_ra: Vec<f64> = res
+            .sed
+            .iter()
+            .map(|p| p.fnu_radio_ff_mjy + p.fnu_radio_sync_mjy)
+            .collect();
+
+        for f in PHOTOMETRY_FILTERS {
+            let fused = integrate_bandpass_5(&lam_obs, [&f_tot, &f_st, &f_du, &f_pa, &f_ra], f);
+            let ref_vals = [
+                integrate_bandpass_fnu(&lam_obs, &f_tot, f),
+                integrate_bandpass_fnu(&lam_obs, &f_st, f),
+                integrate_bandpass_fnu(&lam_obs, &f_du, f),
+                integrate_bandpass_fnu(&lam_obs, &f_pa, f),
+                integrate_bandpass_fnu(&lam_obs, &f_ra, f),
+            ];
+            for k in 0..5 {
+                assert!(
+                    (fused[k] - ref_vals[k]).abs() <= 1.0e-12 * ref_vals[k].abs().max(1.0e-15),
+                    "band {} comp {} mismatch: {} vs {}",
+                    f.band,
+                    k,
+                    fused[k],
+                    ref_vals[k]
+                );
+            }
+        }
+
+        // Verify SspAgeCache matches ssp_lnu_per_msun across UV/optical/NIR wavelengths
+        for &age in &[0.002, 0.05, 1.5, 8.0] {
+            let cache = SspAgeCache::new(age, 1.0, 0.015, age < 0.01);
+            for &lam in &[0.095, 0.25, 0.39, 0.55, 2.2] {
+                let nu_hz = C_UM_S / lam;
+                let has_break = lam < 0.40;
+                let smooth = if has_break {
+                    1.0 / (1.0 + ((lam - 0.385) / 0.015).exp())
+                } else {
+                    0.0
+                };
+                let edge = if lam < 0.10 {
+                    ((lam - 0.0912) / 0.0088).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let fast = cache.eval_lnu(nu_hz, has_break, smooth, edge);
+                let ref_v = ssp_lnu_per_msun(lam, age, 0.015);
+                assert!((fast - ref_v).abs() <= 1.0e-14 * ref_v.abs().max(1.0e-30));
+            }
+        }
     }
 }
