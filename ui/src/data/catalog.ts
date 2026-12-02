@@ -1,6 +1,5 @@
 import { cssGradient } from '../engine/colormaps';
 import { NELSON16, PRESET_LABELS, THOR } from '../engine/tf';
-import catalog901Raw from './catalog_901.json';
 import type {
   ColormapId,
   CosmicObject,
@@ -449,7 +448,226 @@ function normalizeEntry(raw: RawCatalogEntry): CosmicObject {
   };
 }
 
-export const CATALOG_OBJECTS: CosmicObject[] = (catalog901Raw as RawCatalogEntry[]).map(normalizeEntry);
+/**
+ * Compact inline seed covering the default benchmark galaxy/cluster, one default object
+ * per physical scale (ISM/CGM/ICM/IGM), and Explorer tour stops. The full 901-object
+ * catalog (`catalog_901.json`, ~422 KB) is dynamically code-split and hydrated on demand
+ * via `ensureFullCatalogLoaded()` so initial boot avoids both the payload and synchronous
+ * normalization of all 901 entries.
+ */
+const SEED_CATALOG_RAW: RawCatalogEntry[] = [
+  {
+    id: 'ism-RTML_50pc',
+    rawId: 'RTML_50pc',
+    name: '50 pc RTML',
+    scale: 'ISM',
+    suite: 'RTML-Athena++',
+    redshift: 0,
+    massLabel: 'L = 0.0 pc',
+    m200c: 10000000,
+    mstar: 100000,
+    r200c: 0.025,
+    sfr: 0.15,
+    central: true,
+    boxSize: 0.025,
+    unit: 'pc',
+    nRays: 120,
+    baseUrl: 'data/gal/',
+    vizUrl: 'https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/{id}/viz/',
+  },
+  {
+    id: 'ism-Superbubble_500pc',
+    rawId: 'Superbubble_500pc',
+    name: '500 pc Superbubble',
+    scale: 'ISM',
+    suite: 'TIGRESS / PRFM Clustered-SN Superbubble',
+    redshift: 0,
+    massLabel: 'L = 0.2 pc',
+    m200c: 320000000,
+    mstar: 18000000,
+    r200c: 0.25,
+    sfr: 1.25,
+    central: true,
+    boxSize: 0.25,
+    unit: 'pc',
+    nRays: 120,
+    baseUrl: 'data/gal/',
+    vizUrl: 'https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/{id}/viz/',
+  },
+  {
+    id: 'cgm-488530',
+    rawId: '488530',
+    name: 'Subhalo 488530',
+    scale: 'CGM',
+    suite: 'TNG50-1',
+    redshift: 0,
+    massLabel: 'M* = 10^111400000000.00 M☉',
+    m200c: 1595000000000,
+    mstar: 111400000000,
+    r200c: 246.4,
+    sfr: 7.08,
+    central: true,
+    boxSize: 492.8,
+    unit: 'kpc',
+    nRays: 672,
+    baseUrl: 'data/gal/',
+    vizUrl: null,
+  },
+  {
+    id: 'cgm-m12f',
+    rawId: 'm12f',
+    name: 'Halo m12f',
+    scale: 'CGM',
+    suite: 'FIRE-2',
+    redshift: 0,
+    massLabel: 'M* = 10^93138547065.20 M☉',
+    m200c: 1076096794624,
+    mstar: 93138547065.2,
+    r200c: 211,
+    sfr: 15.7724,
+    central: true,
+    boxSize: 422,
+    unit: 'kpc',
+    nRays: 120,
+    baseUrl: 'https://huggingface.co/datasets/tanmay-starslab/fire2-core-web-3/resolve/main/m12f/',
+    vizUrl: null,
+  },
+  {
+    id: 'cgm-AuD9',
+    rawId: 'AuD9',
+    name: 'Auriga AuD9 (L4 Dwarf 1e11 Msun, z=0)',
+    scale: 'CGM',
+    suite: 'Auriga',
+    redshift: 0,
+    massLabel: 'M* = 10^366052814.20 M☉',
+    m200c: 47869877212.3,
+    mstar: 366052814.2,
+    r200c: 103.6,
+    sfr: 0.3125,
+    central: true,
+    boxSize: 207.2,
+    unit: 'kpc',
+    nRays: 120,
+    baseUrl: 'https://huggingface.co/datasets/tanmay-starslab/auriga-z0-web-0/resolve/main/AuD9/',
+    vizUrl: null,
+  },
+  {
+    id: 'icm-tngc_h14258311',
+    rawId: 'tngc_h14258311',
+    name: 'TNG-Cluster tngc_h14258311 (FoF 14258311, log M200c = 14.85)',
+    scale: 'ICM',
+    suite: 'TNG-Cluster',
+    redshift: 0,
+    massLabel: 'M200c = 10^705475958167257.12 M☉',
+    m200c: 705475958167257.1,
+    mstar: 2998331857100.7,
+    r200c: 1877.1,
+    sfr: 0,
+    central: true,
+    boxSize: 8,
+    unit: 'Mpc',
+    nRays: 120,
+    baseUrl: 'https://huggingface.co/datasets/tanmay-starslab/icm-atlas-web-0/resolve/main/tngc_h14258311/',
+    vizUrl: 'https://huggingface.co/datasets/tanmay-starslab/icm-atlas-3d-0/resolve/main/tngc_h14258311/viz/',
+  },
+  {
+    id: 'igm-simba100_cosmic_web',
+    rawId: 'simba100_cosmic_web',
+    name: 'SIMBA-100 (147.1 Mpc box, z=0)',
+    scale: 'IGM',
+    suite: 'SIMBA-100',
+    redshift: 0,
+    massLabel: 'L = 18.4 Mpc',
+    m200c: 1444000000000000,
+    mstar: 35000000000000,
+    r200c: 18382.35,
+    sfr: 180,
+    central: true,
+    boxSize: 18.38235,
+    unit: 'Mpc',
+    nRays: 160,
+    baseUrl: 'data/gal/',
+    vizUrl: 'https://huggingface.co/datasets/tanmay-starslab/igm-atlas-data/resolve/main/{id}/viz/',
+  },
+  {
+    id: 'igm-tng100_cosmic_web',
+    rawId: 'tng100_cosmic_web',
+    name: 'TNG100-1 (110.7 Mpc box, z=0)',
+    scale: 'IGM',
+    suite: 'TNG100-1',
+    redshift: 0,
+    massLabel: 'L = 13.8 Mpc',
+    m200c: 770200000000000,
+    mstar: 19200000000000,
+    r200c: 13839.68,
+    sfr: 95,
+    central: true,
+    boxSize: 13.83968,
+    unit: 'Mpc',
+    nRays: 160,
+    baseUrl: 'data/gal/',
+    vizUrl: 'https://huggingface.co/datasets/tanmay-starslab/igm-atlas-data/resolve/main/{id}/viz/',
+  },
+];
+
+export const CATALOG_TOTAL_COUNT = 901;
+
+export const CATALOG_OBJECTS: CosmicObject[] = SEED_CATALOG_RAW.map(normalizeEntry);
+
+let fullCatalogLoaded = false;
+let fullCatalogPromise: Promise<CosmicObject[]> | null = null;
+const catalogListeners = new Set<(objects: CosmicObject[]) => void>();
+
+export function isFullCatalogLoaded(): boolean {
+  return fullCatalogLoaded;
+}
+
+export function subscribeCatalogLoaded(fn: (objects: CosmicObject[]) => void): () => void {
+  if (fullCatalogLoaded) {
+    fn(CATALOG_OBJECTS);
+    return () => {};
+  }
+  catalogListeners.add(fn);
+  return () => {
+    catalogListeners.delete(fn);
+  };
+}
+
+export function ensureFullCatalogLoaded(): Promise<CosmicObject[]> {
+  if (fullCatalogLoaded) return Promise.resolve(CATALOG_OBJECTS);
+  if (!fullCatalogPromise) {
+    fullCatalogPromise = import('./catalog_901.json')
+      .then((mod) => {
+        const rawEntries = ((mod as { default?: RawCatalogEntry[] }).default ?? mod) as RawCatalogEntry[];
+        const normalized = rawEntries.map(normalizeEntry);
+        CATALOG_OBJECTS.splice(0, CATALOG_OBJECTS.length, ...normalized);
+        fullCatalogLoaded = true;
+        for (const listener of catalogListeners) {
+          try {
+            listener(CATALOG_OBJECTS);
+          } catch {
+            // Isolate subscriber errors during catalog hydration
+          }
+        }
+        catalogListeners.clear();
+        return CATALOG_OBJECTS;
+      })
+      .catch((err) => {
+        fullCatalogPromise = null;
+        throw err;
+      });
+  }
+  return fullCatalogPromise;
+}
+
+export async function findCatalogObjectAsync(
+  predicate: (o: CosmicObject) => boolean,
+): Promise<CosmicObject | undefined> {
+  const hit = CATALOG_OBJECTS.find(predicate);
+  if (hit || fullCatalogLoaded) return hit;
+  await ensureFullCatalogLoaded();
+  return CATALOG_OBJECTS.find(predicate);
+}
 
 export const NATIVE_BENCHMARK_GALAXY: CosmicObject =
   CATALOG_OBJECTS.find((o) => o.id === 'cgm-488530') ??

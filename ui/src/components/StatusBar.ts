@@ -1,9 +1,12 @@
 import { store } from '../state/store';
-import { activityStore, type ActivitySnapshot } from '../state/activityStore';
+import {
+  activityStore,
+  BACKGROUND_ACTIVITY_DRAWER_ID,
+  type ActivitySnapshot,
+} from '../state/activityStore';
 import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
-import { BACKGROUND_ACTIVITY_DRAWER_ID } from './BackgroundActivityDrawer';
 import { GITHUB_REPO_URL } from './TopHeader';
 
 const SB_ORBIT_ICON = renderShellGlassIcon('status-orbit', 14, 'sb-icon');

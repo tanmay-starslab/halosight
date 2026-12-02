@@ -13,7 +13,7 @@ const uiSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 
 describe('SKIRT / RADMC-3D Toolkit Modal invariants', () => {
   it('registers skirtToolkit in main.ts, LabsHubModal.ts, and toolkitRegistry.ts with pop-out parity', () => {
     const mainTs = uiSrc('main.ts');
-    const labsHub = uiSrc('components/LabsHubModal.ts');
+    const labsHub = uiSrc('data/labsHubCatalog.ts');
 
     assert.match(mainTs, /createLazyModal\(\s*'skirtToolkit'/);
     assert.match(mainTs, /import\('\.\/components\/SkirtToolkitModal'\)/);

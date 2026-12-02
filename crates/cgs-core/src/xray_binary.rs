@@ -42,8 +42,8 @@ pub const KEV_ERG: f64 = 1.602_176_634e-9;
 pub const KEV_HZ: f64 = 2.417_989_242e17;
 pub const KEV_K: f64 = 1.160_451_812e7;
 
-/// Eddington luminosity per solar mass [erg s^-1 Msun^-1].
-pub const BHXRB_L_EDD_PER_MSUN: f64 = 1.26e38;
+/// Exact pure-hydrogen Eddington luminosity per solar mass [erg s^-1 Msun^-1].
+pub const BHXRB_L_EDD_PER_MSUN: f64 = crate::cosmology::L_EDD_PER_MSUN_EXACT_CGS;
 /// Rest-frame neutral Fe K-alpha fluorescent line energy [keV].
 pub const FE_KA_REST_KEV: f64 = 6.40;
 /// Fiducial Shimura & Takahara (1995) disk color-correction factor f_col.

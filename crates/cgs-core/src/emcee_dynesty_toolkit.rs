@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 
 /// Gravitational constant in kpc * (km/s)^2 / M_sun.
 const G_KPC_KMS2_MSUN: f64 = 4.300_917_270_036_28e-6;
-/// Critical density of the Universe at z = 0 (H0 = 70 km/s/Mpc) in M_sun / kpc^3.
-const RHO_CRIT_MSUN_KPC3: f64 = 136.0;
+/// Critical density of the Universe at z = 0 (Planck 2018, H0 = 67.36 km/s/Mpc) in M_sun / kpc^3.
+const RHO_CRIT_MSUN_KPC3: f64 = crate::cosmology::PLANCK18_RHO_CRIT_0_MSUN_KPC3;
 /// Planck constant times speed of light / Boltzmann constant in um * K.
 const HC_OVER_K_UM_K: f64 = 14_387.768_77;
 
@@ -2273,7 +2273,7 @@ fn python_forward_model_source(model: EmceeDynestyPreset) -> &'static str {
     c200 = max(float(theta[1]), 1.0)
     v_disk = max(float(theta[2]), 0.0)
     g_const = 4.30091727003628e-6
-    rho_crit = 136.0
+    rho_crit = 125.92886  # Planck 2018 (H0 = 67.36 km/s/Mpc)
     r200 = np.cbrt(3.0 * m200 / (4.0 * np.pi * 200.0 * rho_crit))
     u = np.maximum(r_kpc / max(float(r200), 1.0), 1e-4)
     cu = c200 * u

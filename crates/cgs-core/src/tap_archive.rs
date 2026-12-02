@@ -1499,9 +1499,7 @@ pub fn estimate_r200_kpc(log_mstar: Option<f64>, redshift: f64) -> f64 {
     } else {
         0.0
     };
-    let ez2 = 0.315 * (1.0 + z_safe).powi(3) + 0.685;
-    // rho_crit(0) = 1.262e2 Msun / kpc^3 for H0 = 67.4 km/s/Mpc
-    let rho_crit_z = 126.2 * ez2;
+    let rho_crit_z = crate::cosmology::planck18_rho_crit_msun_kpc3(z_safe);
     let r200_3 = (3.0 * m200) / (4.0 * std::f64::consts::PI * 200.0 * rho_crit_z);
     r200_3.cbrt().clamp(25.0, 2500.0)
 }

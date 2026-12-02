@@ -1,4 +1,10 @@
-import { CATALOG_OBJECTS, SCALE_ORDER, SCALES } from '../data/catalog';
+import {
+  CATALOG_OBJECTS,
+  SCALE_ORDER,
+  SCALES,
+  ensureFullCatalogLoaded,
+  subscribeCatalogLoaded,
+} from '../data/catalog';
 import {
   FAVORITES_DATA_SUITE,
   SAVED_SUITE_FILTER,
@@ -17,7 +23,7 @@ import {
   type LabHubActionKey,
   type LabHubEntry,
   type LabsHubActions,
-} from './LabsHubModal';
+} from '../data/labsHubCatalog';
 import {
   SHORTCUTS_STORAGE_KEY,
   shortcutsStore,
@@ -177,6 +183,7 @@ export class ScaleRail {
   private pendingFocusObjectId: string | null = null;
   private unsubStore: (() => void) | null = null;
   private unsubShortcuts: (() => void) | null = null;
+  private unsubCatalog: (() => void) | null = null;
   private readonly onWindowStorage = (ev: StorageEvent): void => {
     if (ev.key === FAVORITES_STORAGE_KEY) {
       this.favorites = readSavedFavorites();
@@ -199,6 +206,11 @@ export class ScaleRail {
     this.unsubShortcuts = shortcutsStore.subscribe(() => {
       this.renderShortcuts();
       if (this.customizeOpen) this.renderShortcutPicker();
+    });
+    this.unsubCatalog = subscribeCatalogLoaded(() => {
+      this.lastListKey = '';
+      this.lastSuitesKey = '';
+      this.sync(store.get());
     });
     window.addEventListener('storage', this.onWindowStorage);
   }
@@ -420,7 +432,21 @@ export class ScaleRail {
       store.patch({ railCollapsed: !store.get().railCollapsed });
     });
 
+    const hydrateCatalog = () => {
+      void ensureFullCatalogLoaded();
+    };
+    this.searchInput.addEventListener('focus', hydrateCatalog, { once: true });
+    this.suiteSelect.addEventListener('pointerdown', hydrateCatalog, { once: true });
+    this.suiteSelect.addEventListener('focus', hydrateCatalog, { once: true });
+    this.massSelect.addEventListener('pointerdown', hydrateCatalog, { once: true });
+    this.massSelect.addEventListener('focus', hydrateCatalog, { once: true });
+    this.sortSelect.addEventListener('pointerdown', hydrateCatalog, { once: true });
+    this.sortSelect.addEventListener('focus', hydrateCatalog, { once: true });
+    this.objectSelect.addEventListener('pointerdown', hydrateCatalog, { once: true });
+    this.objectSelect.addEventListener('focus', hydrateCatalog, { once: true });
+
     this.searchInput.addEventListener('input', () => {
+      hydrateCatalog();
       store.patch({ searchQuery: this.searchInput.value });
     });
 
@@ -480,6 +506,9 @@ export class ScaleRail {
     this.browseToggleBtn.addEventListener('click', () => {
       uisfx.play('click');
       this.browseExpanded = !this.browseExpanded;
+      if (this.browseExpanded) {
+        void ensureFullCatalogLoaded();
+      }
       this.sync(store.get());
     });
 
@@ -1019,6 +1048,8 @@ export class ScaleRail {
     this.unsubStore = null;
     this.unsubShortcuts?.();
     this.unsubShortcuts = null;
+    this.unsubCatalog?.();
+    this.unsubCatalog = null;
     window.removeEventListener('storage', this.onWindowStorage);
     this.el.remove();
   }

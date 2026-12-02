@@ -71,7 +71,7 @@ describe('ProspectorToolkitModal (Dual-Engine SED Studio)', () => {
   });
 
   it('is registered in LabsHubModal, toolkitRegistry, and main.ts with unified pop-out parity', () => {
-    const hub = readSrc('components/LabsHubModal.ts');
+    const hub = readSrc('data/labsHubCatalog.ts');
     const main = readSrc('main.ts');
     const registry = readSrc('lib/toolkitRegistry.ts');
     assert.ok(hub.includes("'onOpenProspectorToolkit'"));

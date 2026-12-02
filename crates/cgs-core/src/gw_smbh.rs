@@ -445,10 +445,9 @@ pub fn planck18_comoving_distance_mpc(z: f64) -> f64 {
     (c_kms / PLANCK18_H0) * integral
 }
 
-/// Luminosity distance $D_L(z) = (1+z) D_C(z)$ in Mpc.
+/// Luminosity distance $D_L(z) = (1+z) D_C(z)$ in Mpc (delegated to `cosmology::PLANCK18`).
 pub fn planck18_luminosity_distance_mpc(z: f64) -> f64 {
-    let z_clamped = z.max(1e-6);
-    (1.0 + z_clamped) * planck18_comoving_distance_mpc(z_clamped)
+    crate::cosmology::planck18_luminosity_distance_mpc(z)
 }
 
 /// Lookback time $t_L(z)$ in Gyr under Planck18.
@@ -1194,7 +1193,7 @@ pub fn compute_recoil_and_counterpart(
     .clamp(0.0, 0.998);
 
     // EM Counterpart energetics (Milosavljevic & Phinney 2005; Schnittman & Krolik 2008)
-    let l_edd = 1.26e38 * mtot; // erg/s
+    let l_edd = crate::cosmology::L_EDD_PER_MSUN_EXACT_CGS * mtot; // erg/s
     let gas_boost = (host_f_gas.clamp(1e-4, 0.8) / 0.15).powf(0.65).clamp(0.05, 2.5);
     let flare_peak_xray = (0.12 * l_edd * gas_boost * (1.0 + 0.35 * (v_kick / 500.0).min(3.0)))
         .clamp(1e36, 5.0 * l_edd);
@@ -1807,11 +1806,29 @@ mod tests {
         let t_e0 = peters_coalescence_time_s(m1, m2, a0_m, 0.0);
         assert!(((t_e0 - t_exact) / t_exact).abs() < 1e-6);
 
-        // Eccentric binary at e = 0.7 coalesces significantly faster than circular
+        // Eccentric binary at e = 0.7: exact Peters (1964) Eq. 5.14 ratio t_GW(0.7) / t_circ = 0.09449
         let t_e07 = peters_coalescence_time_s(m1, m2, a0_m, 0.7);
+        let ratio_e07 = t_e07 / t_exact;
         assert!(
-            t_e07 > 0.0 && t_e07 < 0.2 * t_exact,
-            "Expected strong eccentric speedup at e=0.7: t_e07={t_e07}, t_circ={t_exact}"
+            (ratio_e07 - 0.094_49).abs() < 5.0e-4,
+            "Peters (1964) exact t_GW(e=0.7)/t_circ expected 0.09449, got {ratio_e07:.6}"
+        );
+
+        // Published anchor 1: Hulse-Taylor binary pulsar PSR B1913+16
+        // (Weisberg & Huang 2016: m1=1.4398, m2=1.3886 Msun, a0=1.9501e9 m, e0=0.6171334 -> t_GW = 301.2 Myr)
+        let t_ht_s = peters_coalescence_time_s(1.4398, 1.3886, 1.9501e9, 0.6171334);
+        let t_ht_myr = t_ht_s / (1.0e6 * 365.25 * 86_400.0);
+        assert!(
+            (t_ht_myr - 301.2).abs() < 2.0,
+            "Hulse-Taylor PSR B1913+16 t_GW expected 301.2 Myr, got {t_ht_myr:.3} Myr"
+        );
+
+        // Published anchor 2: GW150914 source-frame chirp mass (Abbott+16 PRL 116, 061102:
+        // m1 = 36 Msun, m2 = 29 Msun -> M_c = 28.10 Msun)
+        let mc_gw150914 = chirp_mass_msun(36.0, 29.0);
+        assert!(
+            (mc_gw150914 - 28.10).abs() < 0.01,
+            "GW150914 source-frame chirp mass expected 28.10 Msun, got {mc_gw150914:.4}"
         );
 
         // Peters scaling t_GW proportional to a0^4
