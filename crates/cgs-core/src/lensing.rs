@@ -464,9 +464,11 @@ fn nfw_proj_g(x_raw: f64) -> f64 {
         return 1.0 + 0.5_f64.ln() + (x - 1.0) / 3.0;
     }
     if x < 1.0 {
-        let s = (1.0 - x * x).sqrt();
-        let arg = ((1.0 - x) / (1.0 + x)).sqrt();
-        (0.5 * x).ln() + (2.0 / s) * arg.atanh()
+        let x2 = x * x;
+        let s = (1.0 - x2).sqrt();
+        // Cancellation-free form of ln(x/2) + (2/s)*atanh(sqrt((1-x)/(1+x))) = ln(x/2) + ln((1+s)/x)/s:
+        // factors out the cancelling +-ln(2/x) divergence as x -> 0.
+        (0.5 * x).ln() * (-x2 / (s * (1.0 + s))) + (-x2 / (2.0 * (1.0 + s))).ln_1p() / s
     } else {
         let s = (x * x - 1.0).sqrt();
         let arg = ((x - 1.0) / (x + 1.0)).sqrt();
@@ -2726,5 +2728,26 @@ mod tests {
         assert!(cache.get(1).is_none());
         assert!(cache.get(5).is_none());
         assert!(cache.get(MAX_LENSING_KERNEL_CACHE_ENTRIES + 5).is_some());
+    }
+
+    #[test]
+    fn nfw_proj_g_is_cancellation_free_at_small_x() {
+        // Exact small-x asymptote of Wright & Brainerd (2000) Eqs. 11 & 13:
+        // lim_{x -> 0} [2 * g(x) / x^2 - f(x)] = 0.5 exactly.
+        // Previously catastrophic cancellation at x = 1e-5 gave 0.489034 (2.19% error).
+        for &x in &[1.0e-5_f64, 1.0e-4_f64, 1.0e-3_f64] {
+            let val = 2.0 * nfw_proj_g(x) / (x * x) - nfw_proj_f(x);
+            let err = (val - 0.5).abs();
+            assert!(
+                err < 2.0e-5,
+                "nfw small-x DeltaSigma factor at x={x:e}: got {val:.8}, expected ~0.5 (err={err:.3e})"
+            );
+        }
+        // At x = 1e-5 specifically, accuracy must be < 1e-8
+        let val_1e5 = 2.0 * nfw_proj_g(1.0e-5) / 1.0e-10 - nfw_proj_f(1.0e-5);
+        assert!(
+            (val_1e5 - 0.5).abs() < 1.0e-8,
+            "catastrophic cancellation at x=1e-5: got {val_1e5:.10}"
+        );
     }
 }
