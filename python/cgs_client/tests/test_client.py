@@ -434,7 +434,9 @@ def test_new_typed_sdk_wrappers_and_slug_validation() -> None:
 def test_toolkit_status_routes_all_42_toolkits_including_bridge_and_engines() -> None:
     from cgs_client import CANONICAL_TOOLKIT_SLUGS, TOOLKIT_STATUS_SUBPATH
 
-    assert len(CANONICAL_TOOLKIT_SLUGS) == 42
+    assert len(CANONICAL_TOOLKIT_SLUGS) == 43
+    assert "agama" in CANONICAL_TOOLKIT_SLUGS
+    assert "smart" in CANONICAL_TOOLKIT_SLUGS
     assert "grizli" in CANONICAL_TOOLKIT_SLUGS
     assert "galapy" in CANONICAL_TOOLKIT_SLUGS
     assert "rbcodes" in CANONICAL_TOOLKIT_SLUGS
@@ -484,7 +486,10 @@ def test_toolkit_status_routes_all_42_toolkits_including_bridge_and_engines() ->
     assert "/api/toolkits/smart/status" in seen_paths
     assert "/api/toolkits/thor/status" in seen_paths
     assert "/api/toolkits/voigtfit/status" in seen_paths
-    assert len(seen_paths) == 42
+    assert "/api/toolkits/agama/status" in seen_paths
+    assert "/api/toolkits/grizli/status" in seen_paths
+    assert "/api/toolkits/smart/status" in seen_paths
+    assert len(seen_paths) == 43
 
     # Convenience methods rbcodes_status() and rbcodes_run()
     rb_calls: list[tuple[str, str, Any]] = []
@@ -659,6 +664,26 @@ def test_pianistpy_client_methods() -> None:
         "POST",
         "/api/toolkits/pianistpy/run",
         {"profile": "dehnen", "dehnen_gamma": 1.5, "anisotropy": "cuddeford", "beta_0": 0.25},
+    )
+
+
+def test_agama_client_methods() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.agama_status()
+        c.agama_run(df_kind="double_power_law", halo_mass_msun=1.2e12, n_iterations=6, n_particles=256)
+
+    assert calls[0] == ("GET", "/api/toolkits/agama/status", None)
+    assert calls[1] == (
+        "POST",
+        "/api/toolkits/agama/run",
+        {"df_kind": "double_power_law", "halo_mass_msun": 1.2e12, "n_iterations": 6, "n_particles": 256},
     )
 
 
