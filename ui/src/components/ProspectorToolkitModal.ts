@@ -2,7 +2,7 @@ import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
-import { escapeHtml } from '../utils/mathFormat';
+import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
 import { safeFixed, safeSciThreshold } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 
@@ -1254,7 +1254,7 @@ export class ProspectorToolkitModal {
       ctx.moveTo(padL, py);
       ctx.lineTo(padL + plotW, py);
       ctx.stroke();
-      ctx.fillText(val < 0.1 ? val.toExponential(1) : val.toFixed(1), padL - 6, py + 4);
+      ctx.fillText(val < 0.1 ? formatSciUnicode(val, 1) : val.toFixed(1), padL - 6, py + 4);
     }
 
     // Step SFH bars
