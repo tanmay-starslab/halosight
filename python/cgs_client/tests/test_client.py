@@ -431,10 +431,10 @@ def test_new_typed_sdk_wrappers_and_slug_validation() -> None:
             c.cancel_ai_task(bad_task)
 
 
-def test_toolkit_status_routes_all_44_toolkits_including_bridge_and_engines() -> None:
+def test_toolkit_status_routes_all_45_toolkits_including_bridge_and_engines() -> None:
     from cgs_client import CANONICAL_TOOLKIT_SLUGS, TOOLKIT_STATUS_SUBPATH
 
-    assert len(CANONICAL_TOOLKIT_SLUGS) == 44
+    assert len(CANONICAL_TOOLKIT_SLUGS) == 45
     assert "agama" in CANONICAL_TOOLKIT_SLUGS
     assert "smart" in CANONICAL_TOOLKIT_SLUGS
     assert "grizli" in CANONICAL_TOOLKIT_SLUGS
@@ -443,6 +443,7 @@ def test_toolkit_status_routes_all_44_toolkits_including_bridge_and_engines() ->
     assert "rbcodes" in CANONICAL_TOOLKIT_SLUGS
     assert "galax" in CANONICAL_TOOLKIT_SLUGS
     assert "halox" in CANONICAL_TOOLKIT_SLUGS
+    assert "powderday" in CANONICAL_TOOLKIT_SLUGS
     assert "msaexp" in CANONICAL_TOOLKIT_SLUGS
     assert "pyigm" in CANONICAL_TOOLKIT_SLUGS
     assert "pianistpy" in CANONICAL_TOOLKIT_SLUGS
@@ -480,6 +481,7 @@ def test_toolkit_status_routes_all_44_toolkits_including_bridge_and_engines() ->
     assert "/api/toolkits/rbcodes/status" in seen_paths
     assert "/api/toolkits/galax/status" in seen_paths
     assert "/api/toolkits/halox/status" in seen_paths
+    assert "/api/toolkits/powderday/status" in seen_paths
     assert "/api/toolkits/grizli/status" in seen_paths
     assert "/api/toolkits/msaexp/status" in seen_paths
     assert "/api/toolkits/pyigm/status" in seen_paths
@@ -492,7 +494,7 @@ def test_toolkit_status_routes_all_44_toolkits_including_bridge_and_engines() ->
     assert "/api/toolkits/agama/status" in seen_paths
     assert "/api/toolkits/grizli/status" in seen_paths
     assert "/api/toolkits/smart/status" in seen_paths
-    assert len(seen_paths) == 44
+    assert len(seen_paths) == 45
 
     # Convenience methods rbcodes_status() and rbcodes_run()
     rb_calls: list[tuple[str, str, Any]] = []
@@ -665,6 +667,24 @@ def test_halox_client_status_and_run_helpers() -> None:
     assert calls == [
         ("GET", "/api/toolkits/halox/status", None),
         ("POST", "/api/toolkits/halox/run", {"preset_id": "planck18_z0", "sigma8": 0.8111, "mdef": "200m"}),
+    ]
+
+
+def test_powderday_client_status_and_run_helpers() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"engine": "powderday-firefly-rust-v1"}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.powderday_status()
+        c.powderday_run({"preset_id": "fire2_m12i_z0"}, sfr_msun_yr=12.5, dust_law="calzetti")
+
+    assert calls == [
+        ("GET", "/api/toolkits/powderday/status", None),
+        ("POST", "/api/toolkits/powderday/run", {"preset_id": "fire2_m12i_z0", "sfr_msun_yr": 12.5, "dust_law": "calzetti"}),
     ]
 
 

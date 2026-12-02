@@ -332,6 +332,45 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         status: bool,
     },
+    /// Run the Dual-Engine Powderday/Firefly 3D dust-RT, multi-band mock imaging, and full-spectrum inversion toolkit.
+    Powderday {
+        /// Preset (`fire2_m12i_z0`, `tng50_starburst_z2`, `simba_smg_z3`, `fire2_dwarf_z6`).
+        #[arg(long, default_value = "fire2_m12i_z0")]
+        preset: String,
+        /// Hydro-snapshot suite (`fire2`, `illustris_tng`, `gizmo_simba`, `custom`).
+        #[arg(long)]
+        suite: Option<String>,
+        /// Total stellar mass log10(M_star / M_sun) (7.0..=12.5).
+        #[arg(long)]
+        log10_mstar: Option<f64>,
+        /// Star formation rate in M_sun/yr (0.01..=2000.0).
+        #[arg(long)]
+        sfr: Option<f64>,
+        /// Stellar/gas metallicity Z / Z_sun (0.01..=3.0).
+        #[arg(long)]
+        metallicity: Option<f64>,
+        /// Dust-to-metals ratio DTM (0.05..=0.70).
+        #[arg(long)]
+        dtm: Option<f64>,
+        /// Viewing inclination in degrees (0.0..=90.0).
+        #[arg(long)]
+        inclination: Option<f64>,
+        /// Redshift z (0.0..=10.0).
+        #[arg(long)]
+        redshift: Option<f64>,
+        /// Dust law (`draine_mw`, `calzetti`, `smc`).
+        #[arg(long)]
+        dust_law: Option<String>,
+        /// Firefly optical spectrum S/N per pixel (5.0..=200.0).
+        #[arg(long)]
+        firefly_snr: Option<f64>,
+        /// Emit full machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Print local Python powderday/firefly bridge status instead of running the solver.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+    },
     /// Run Dual-Engine msaexp JWST NIRSpec MSA spectroscopy & redshift template fitting.
     Msaexp {
         /// JWST NIRSpec grating/filter (prism_clear, g140m_f100lp, g235m_f170lp, g395m_f290lp).
@@ -2005,6 +2044,128 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Commands::Powderday {
+            preset,
+            suite,
+            log10_mstar,
+            sfr,
+            metallicity,
+            dtm,
+            inclination,
+            redshift,
+            dust_law,
+            firefly_snr,
+            json,
+            status,
+        } => {
+            use cgs_core::powderday_toolkit::{
+                detect_local_powderday_bridge, powderday_presets, run_powderday_toolkit,
+                DustExtinctionLaw, PowderdayToolkitRequest, SnapshotSuite,
+            };
+
+            if status {
+                let bridge = detect_local_powderday_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&bridge)?);
+                } else {
+                    println!(
+                        "powderday engine={} native={} powderday={} firefly={} fsps={} mode={}",
+                        bridge.engine,
+                        bridge.native_available,
+                        bridge.powderday_available,
+                        bridge.firefly_available,
+                        bridge.fsps_available,
+                        bridge.bridge_mode
+                    );
+                }
+                return Ok(());
+            }
+
+            let mut req = powderday_presets()
+                .into_iter()
+                .find(|p| p.id == preset)
+                .map(|p| p.request)
+                .unwrap_or_else(|| PowderdayToolkitRequest {
+                    preset_id: preset.clone(),
+                    ..PowderdayToolkitRequest::default()
+                });
+
+            if let Some(ref s) = suite {
+                req.snapshot_suite = match s.as_str() {
+                    "fire2" => SnapshotSuite::Fire2,
+                    "illustris_tng" => SnapshotSuite::IllustrisTng,
+                    "gizmo_simba" => SnapshotSuite::GizmoSimba,
+                    "custom" => SnapshotSuite::Custom,
+                    other => {
+                        return Err(format!(
+                            "Unsupported --suite '{other}' (use fire2, illustris_tng, gizmo_simba, custom)"
+                        )
+                        .into())
+                    }
+                };
+            }
+            if let Some(v) = log10_mstar {
+                req.log10_mstar_msun = v;
+            }
+            if let Some(v) = sfr {
+                req.sfr_msun_yr = v;
+            }
+            if let Some(v) = metallicity {
+                req.metallicity_z_solar = v;
+            }
+            if let Some(v) = dtm {
+                req.dust_to_metals_ratio = v;
+            }
+            if let Some(v) = inclination {
+                req.inclination_deg = v;
+            }
+            if let Some(v) = redshift {
+                req.redshift = v;
+            }
+            if let Some(ref s) = dust_law {
+                req.dust_law = match s.as_str() {
+                    "draine_mw" => DustExtinctionLaw::DraineMw,
+                    "calzetti" => DustExtinctionLaw::Calzetti,
+                    "smc" => DustExtinctionLaw::Smc,
+                    other => {
+                        return Err(format!(
+                            "Unsupported --dust-law '{other}' (use draine_mw, calzetti, smc)"
+                        )
+                        .into())
+                    }
+                };
+            }
+            if let Some(v) = firefly_snr {
+                req.firefly_snr = v;
+            }
+
+            let res = run_powderday_toolkit(&req)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "powderday/firefly preset={} suite={} z={:.2} i={:.1}deg A_V={:.2} T_dust(mass/lum)={:.1}/{:.1}K",
+                    res.preset_id,
+                    res.snapshot_suite,
+                    res.redshift,
+                    res.inclination_deg,
+                    res.summary.a_v_mag,
+                    res.summary.t_dust_mass_weighted_k,
+                    res.summary.t_dust_lum_weighted_k,
+                );
+                println!(
+                    "  log10(L_IR/L_sun)={:.2} IRX={:.2} Firefly Age(LW/MW)={:.2}/{:.2} Gyr [Z/H]={:+.2} E(B-V)={:.2} chi2_nu={:.2}",
+                    res.summary.log10_l_ir_lsun,
+                    res.summary.irx_log10_lir_lfuv,
+                    res.firefly.light_weighted_age_gyr,
+                    res.firefly.mass_weighted_age_gyr,
+                    res.firefly.light_weighted_zh_dex,
+                    res.firefly.ebv_mag,
+                    res.firefly.reduced_chi2,
+                );
+            }
+        }
         Commands::Msaexp {
             grating,
             preset,
@@ -3534,6 +3695,45 @@ mod tests {
                 assert!(json);
             }
             _ => panic!("Expected Halox subcommand"),
+        }
+    }
+
+    #[test]
+    fn test_powderday_cli_subcommand_parses() {
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "powderday",
+            "--preset",
+            "tng50_starburst_z2",
+            "--suite",
+            "illustris_tng",
+            "--sfr",
+            "120.0",
+            "--dust-law",
+            "calzetti",
+            "--firefly-snr",
+            "30.0",
+            "--json",
+        ])
+        .expect("cgs powderday should parse cleanly");
+        match cli.command {
+            Commands::Powderday {
+                preset,
+                suite,
+                sfr,
+                dust_law,
+                firefly_snr,
+                json,
+                ..
+            } => {
+                assert_eq!(preset, "tng50_starburst_z2");
+                assert_eq!(suite.as_deref(), Some("illustris_tng"));
+                assert_eq!(sfr, Some(120.0));
+                assert_eq!(dust_law.as_deref(), Some("calzetti"));
+                assert_eq!(firefly_snr, Some(30.0));
+                assert!(json);
+            }
+            _ => panic!("Expected Powderday subcommand"),
         }
     }
 

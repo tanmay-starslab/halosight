@@ -782,6 +782,54 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     keywords: ['halotools', 'halomod', 'hod', 'zheng07', 'clustering', 'power spectrum', 'wp', 'bias', 'satellite'],
   },
   {
+    id: 'powderday',
+    name: 'Powderday / Firefly',
+    domain: 'radiative-transfer',
+    domainLabel: '3D Dust-RT & Spectral Inversion',
+    summary:
+      'Hydro-snapshot (FIRE-2/TNG/GIZMO) FSPS stellar+nebular SED assignment, 3D dust radiative equilibrium T_dust(r), UV/Optical/JWST/ALMA mock imaging, and Firefly full-spectrum chi^2 stellar population inversion.',
+    citation: 'Narayanan et al. (2021), ApJS, 252, 12; Wilkinson et al. (2017), MNRAS, 472, 4297',
+    bibtex: `@article{Narayanan2021Powderday,
+  author  = {{Narayanan}, Desika and {Turk}, Matthew J. and {Robitaille}, Thomas and others},
+  title   = {{POWDERDAY: Dust Radiative Transfer for Galaxy Simulations}},
+  journal = {ApJS},
+  year    = {2021},
+  volume  = {252},
+  pages   = {12},
+  doi     = {10.3847/1538-4365/abc487}
+}
+@article{Wilkinson2017Firefly,
+  author  = {{Wilkinson}, David M. and {Maraston}, Claudia and {Goddard}, Daniel and {Thomas}, Daniel and {Parikh}, Taniya},
+  title   = {{FIREFLY (Fitting IteRativEly For Likelihood analYsis): a full spectral fitting code}},
+  journal = {MNRAS},
+  year    = {2017},
+  volume  = {472},
+  pages   = {4297--4326},
+  doi     = {10.1093/mnras/stx2215}
+}`,
+    nativeEngineLabel: 'Rust 3D Dust-RT + Firefly NNLS',
+    externalCodeName: 'Powderday / Firefly',
+    installCmd: 'pip install powderday firefly-stellar-pops fsps',
+    canonicalDeckFilename: 'run_powderday_firefly.py',
+    supportsPopout: true,
+    deepLinkLabId: 'powderday',
+    keywords: [
+      'powderday',
+      'firefly',
+      'dust',
+      'radiative transfer',
+      'fsps',
+      'fire2',
+      'tng',
+      'gizmo',
+      'jwst',
+      'alma',
+      'pah',
+      'sed',
+      'inversion',
+    ],
+  },
+  {
     id: 'halox',
     name: 'halox (JAX HMF)',
     domain: 'cosmology',
@@ -2075,6 +2123,15 @@ export function generateCanonicalDeckPreview(
         `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
         `masses = jnp.logspace(10.0, 15.5, 64)`,
         `jac_s8 = jax.jacfwd(lambda s8: jnp.log(hx_hmf.dn_dlnm(masses, z=${z.toFixed(4)}, sigma8=s8)))(0.8111)`,
+      ].join('\n');
+
+    case 'powderday':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge: narayanan/powderday + moustakas/firefly)`,
+        `import powderday.front_ends.front_end_controller as pd_fec`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Assign FSPS stellar+nebular SEDs, solve 3D dust-RT T_dust(r), and run Firefly chi^2 inversion`,
+        `print("Powderday/Firefly bridge ready for ${targetStem} at z=${z.toFixed(4)}")`,
       ].join('\n');
 
     case 'grizli':

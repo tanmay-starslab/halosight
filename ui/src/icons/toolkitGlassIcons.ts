@@ -50,6 +50,7 @@ export type ToolkitGlassIconId =
   | 'rbcodes'
   | 'pyigm'
   | 'pianistpy'
+  | 'powderday'
   | 'linetools'
   | 'rascas'
   | 'smart'
@@ -1271,7 +1272,40 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <circle cx="27.5" cy="18.5" r="1.5" fill="#fde047"/>
      <circle cx="37.5" cy="13.5" r="1.7" fill="#fb923c"/>`,
   ),
-  // 41. Agama — Action-Angle Orbital Torus & Self-Consistent Galactic Potential
+
+  // 41. Powderday / Firefly — 3D dust radiative transfer warm glowing shell + panchromatic UV-to-FIR prism + firefly optical sparks
+  powderday: buildGlassIcon(
+    'powderday',
+    {
+      bg0: '#4a1d11',
+      bg1: '#1c1028',
+      bg2: '#090916',
+      glow: '#fb923c',
+      rim0: '#fed7aa',
+      rim1: '#f97316',
+      bounce: '#38bdf8',
+    },
+    `<linearGradient id="hstk-powderday-sed" x1="0" y1="0" x2="1" y2="0">
+       <stop offset="0%" stop-color="#38bdf8"/>
+       <stop offset="42%" stop-color="#fde047"/>
+       <stop offset="76%" stop-color="#fb923c"/>
+       <stop offset="100%" stop-color="#ef4444"/>
+     </linearGradient>
+     <radialGradient id="hstk-powderday-dust" cx="50%" cy="50%" r="50%">
+       <stop offset="0%" stop-color="#fff7ed" stop-opacity="0.95"/>
+       <stop offset="45%" stop-color="#fb923c" stop-opacity="0.72"/>
+       <stop offset="100%" stop-color="#7c2d12" stop-opacity="0"/>
+     </radialGradient>`,
+    `<ellipse cx="24" cy="23" rx="14.5" ry="9.5" fill="url(#hstk-powderday-dust)" transform="rotate(-16 24 23)"/>
+     <ellipse cx="24" cy="23" rx="12" ry="4.8" fill="none" stroke="#fed7aa" stroke-opacity="0.55" stroke-width="1.2" transform="rotate(-16 24 23)"/>
+     <path d="M 8 34 C 12 24, 15 16, 19 21 C 23 26, 26 27, 29 19 C 32 13, 36 16, 40 31" fill="none" stroke="url(#hstk-powderday-sed)" stroke-width="2.2" stroke-linecap="round"/>
+     <circle cx="24" cy="23" r="3.1" fill="#ffffff"/>
+     <circle cx="15" cy="18" r="1.5" fill="#7dd3fc"/>
+     <circle cx="33.5" cy="16.5" r="1.7" fill="#fde047"/>
+     <circle cx="36" cy="28" r="1.4" fill="#fb923c"/>`,
+  ),
+
+  // 44. Agama — Action-Angle Orbital Torus & Self-Consistent Galactic Potential
   agama: buildGlassIcon(
     'agama',
     {
@@ -1392,6 +1426,9 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'pyigm-toolkit': 'pyigm',
   'pianistpy-toolkit': 'pianistpy',
   'pianistpy-studio': 'pianistpy',
+  'powderday-toolkit': 'powderday',
+  'powderday-firefly': 'powderday',
+  firefly: 'powderday',
   'linetools-toolkit': 'linetools',
   'rascas-toolkit': 'rascas',
   'rascas-colt': 'rascas',
