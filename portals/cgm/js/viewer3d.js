@@ -750,14 +750,15 @@ async function create(app, opts = {}) {
   const gl0 = renderer.getContext?.(), dbg0 = gl0?.getExtension?.("WEBGL_debug_renderer_info");
   const isSoftGL = /SwiftShader|llvmpipe|softpipe|Software|Basic Render Driver/i.test(String((dbg0 ? gl0.getParameter(dbg0.UNMASKED_RENDERER_WEBGL) : gl0?.getParameter?.(gl0.RENDERER)) || ""));
   /* the page's CSS zoom on <html> (112 % on large screens) stretches the canvas: render that many more pixels so the 3D view
-     stays sharp; the per-device cap (1.0 phones, 1.5 desktop) still bounds the cost */
+     stays sharp; desktop allows native HiDPI up to 2.0 (phones 1.0) so embedded zoom:1 viewports match full Retina crispness */
   const cssZoom = () => parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
   let prCap = Infinity;
-  const calcPR = () => Math.min(prCap, Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : mobile ? 1.0 : 1.5) * (isSoftGL ? 1 : cssZoom()));
+  const calcPR = () => Math.min(prCap, Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : mobile ? 1.0 : 2.0) * (isSoftGL ? 1 : cssZoom()));
   let PR = calcPR(), exactPR = PR, accMax = isSoftGL ? 1 : 8;
   const movGov = createMovingGovernor({start: lowTier ? 0 : mobile ? 2 : 3, max: lowTier ? 1 : MOVING_LADDER.length - 1});
   let movingPR = Math.min(PR * movGov.rung.scale, exactPR), movingSpv = movGov.rung.spv, movingShade = movGov.rung.shade;
-  const EXACT_MS = 100;
+  const EXACT_MS = 140;
+  const CAL_EXACT_PX = 3.2e6;
   renderer.setPixelRatio(PR);
   const scene = new T.Scene(), volScene = new T.Scene();
   const perspCam = new T.PerspectiveCamera(FOV, 1, manifest?.levels?.L3 ? 0.05 : 0.5, 20000);
@@ -784,10 +785,12 @@ async function create(app, opts = {}) {
   RM.uniforms.uDust = {value: 1.0};
   RM.uniforms.uDustVec = {value: new T.Vector3(...DUST_LAWS.skirt.vec)};
   RM.uniforms.uDustScat = {value: DUST_LAWS.skirt.scat};
+  RM.uniforms.uStarCrisp = {value: 1.0};
+  RM.uniforms.uStarBloom = {value: 0.0};
   /* the dust patch must land, or macrocells in the analytic dust disk would be skipped silently */
   const mustHave = t => { if (!RM.material.fragmentShader.includes(t)) throw new Error(`raymarch.js patch target missing: ${t}`); return t; };
   RM.material.fragmentShader = applyEmissionMode(RM.material.fragmentShader)
-    .replace("in vec3 vPos;", "uniform float uDust, uDustScat; uniform vec3 uDustVec; in vec3 vPos;")
+    .replace("in vec3 vPos;", "uniform float uDust, uDustScat, uStarCrisp, uStarBloom; uniform vec3 uDustVec; in vec3 vPos;")
     /* empty-space skipping: the no-dust sentinel (a = 255) switches dustDiskKv to its analytic disk, so macrocells that reach
        that slab (r < 22 kpc, |z| < 0.6 kpc) are never skipped while dust is on */
     .replace(mustHave("bool starEmpty = !starsOn || m.g < 0.5;"),
@@ -860,7 +863,19 @@ vec3 starAt(vec3 p, int l) {`)
         } else { sumS += sv * hw; } }`)
     .replace("vec3 star = starOn ? uStarMix * lupton(sumS) : vec3(0.0);",
       `vec3 star0 = starOn ? uStarMix * lupton(sumS0) : vec3(0.0);
-  vec3 star = starOn ? uStarMix * lupton(sumS) : vec3(0.0);`)
+  vec3 star = starOn ? uStarMix * lupton(sumS) : vec3(0.0);
+  if (starOn && uStarCrisp != 1.0) {
+    float sMax = max(star.r, max(star.g, star.b));
+    float crispGain = clamp(uStarCrisp, 0.5, 2.0);
+    if (sMax > 1e-4) {
+      float lift = pow(clamp(sMax, 0.0, 1.0), mix(1.0, 0.82, clamp(crispGain - 1.0, -0.5, 1.0)));
+      star = clamp(star * (lift / sMax), 0.0, 1.0);
+    }
+  }
+  if (starOn && uStarBloom > 0.0) {
+    vec3 hi = max(star - vec3(0.52), vec3(0.0));
+    star = min(vec3(1.0), star + pow(hi, vec3(1.5)) * (0.45 * uStarBloom));
+  }`)
     .replace("float sm = max(star.r, max(star.g, star.b)), occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, sm);",
       "float sm = max(star.r, max(star.g, star.b)), sm0raw = max(star0.r, max(star0.g, star0.b)), sm0 = uStarFloor > 0.0 ? sm0raw * smoothstep(uStarFloor, 3.0 * uStarFloor, sm0raw) : sm0raw, occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, max(sm, sm0)), s0Tot = sumS0.r + sumS0.g + sumS0.b, rawDustT = (starOn && uDust > 0.0 && s0Tot > 1e-30) ? clamp((sumS.r + sumS.g + sumS.b) / s0Tot, 0.0, 1.0) : 1.0, dustT = mix(1.0, rawDustT, smoothstep(0.03, 0.14, sm0));")
     .replace("vec3 g = mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ));",
@@ -977,8 +992,10 @@ vec3 starAt(vec3 p, int l) {`)
 
   /* ---- state ---- */
   let species = null, wanted = null, mode = "integral", emisLine = CLOUDY_DEFAULT_LINE, loadTok = 0;
-  const layer = {stars: !mobile && !!manifest?.stars, dust: true, dustLaw: "skirt", gasMix: 0.85, starMix: 0.9, Q: manifest?.stars?.display?.Q ?? 8, mu0: STAR_DEFAULT.mu0, sat: STAR_DEFAULT.sat,
+  const layer = {stars: !mobile && !!manifest?.stars, dust: true, dustLaw: "skirt", dustStrength: 1.0, gasMix: 0.85, starMix: 0.9, Q: manifest?.stars?.display?.Q ?? 8, mu0: STAR_DEFAULT.mu0, sat: STAR_DEFAULT.sat,
+    starCrispness: 1.0, starPointSize: 1.0, starBloom: 0.0,
     balance: manifest?.stars?.display?.balance ?? [1, 1, 1]};
+  const effectiveStarLodC = () => LOD_C.stars / Math.max(0.5, Math.min(2.0, layer.starCrispness / Math.max(0.5, layer.starPointSize)));
   const tf = {integral: {}, emission: {}, volume: {}};   // per mode, per species (or per CLOUDY line in emission mode): {lo, hi, opacity, cmap}
   /* tf3d: transfer-function (TF) volume mode, THOR (Byrohl & Nelson 2025) sec. 3.5.3: per field a tf.js state; a field
      with no state, or one equal to the "ramp" preset, draws the fixed ramp exactly as before (uTFOn = 0) */
@@ -1029,7 +1046,7 @@ vec3 starAt(vec3 p, int l) {`)
   /* ---- textures, LOD, GPU budget ---- */
   const loader = manifest ? makeLoader({manifest, base: viz.base, fallbackBase: viz.fallback_base, cache: viz.cache !== false}) : null;
   const TEX = new Map(), PEND = new Map(), FADE = new Map(), PROG = new Map();   // PROG: key -> {got, total} bytes (tune2)   // key "gas|nH|L1" / "stars||S1" -> {tex, bytes, used}
-  let BUDGET = (lowTier ? 128 : mobile ? 192 : 448) * 1e6;
+  let BUDGET = (lowTier ? 128 : mobile ? 192 : deviceMemory >= 8 ? 768 : 512) * 1e6;
   let hostErr = null, useMovingExact = true, calibrated = "";
   const keyOf = (kind, k, L) => `${kind}|${k || ""}|${L}`;
   const hVis = () => projMode === "ortho"
@@ -1040,8 +1057,8 @@ vec3 starAt(vec3 p, int l) {`)
   function ratios(k) {
     const bufH = Math.max(1, (stage.clientHeight || 400) * exactPR), pxAng = 2 * Math.tan(perspCam.fov * Math.PI / 360) / bufH;
     const fpOrtho = (2 * hVis()) / bufH;
-    const c = camera.position, cd = [c.dot(Xv), c.dot(Yv), c.dot(Lv)], cg = lodField(k), out = {};
-    for (const [L, C] of [["L1", cg], ["L2", cg], ["L3", cg], ["L4", cg], ["S1", LOD_C.stars], ["S2", LOD_C.stars], ["S3", LOD_C.stars], ["S4", LOD_C.stars]]) {
+    const c = camera.position, cd = [c.dot(Xv), c.dot(Yv), c.dot(Lv)], cg = lodField(k), cs = effectiveStarLodC(), out = {};
+    for (const [L, C] of [["L1", cg], ["L2", cg], ["L3", cg], ["L4", cg], ["S1", cs], ["S2", cs], ["S3", cs], ["S4", cs]]) {
       const hh = half(L), n = manifest?.levels?.[L]?.n || 256, d = Math.max(0.1, Math.hypot(...cd.map(x => x - Math.max(-hh, Math.min(hh, x)))));
       out[L] = (2 * hh / n) / (C * (projMode === "ortho" ? fpOrtho : pxAng * d)); }
     return out; }
@@ -1519,16 +1536,28 @@ vec3 starAt(vec3 p, int l) {`)
     if (o.on !== undefined) layer.stars = !!o.on && !!manifest?.stars;
     if (o.dust !== undefined) layer.dust = !!o.dust;
     if (o.dustLaw && DUST_LAWS[o.dustLaw]) layer.dustLaw = o.dustLaw;
-    if (Number.isFinite(+o.mix) && o.mix !== null && o.mix !== undefined) layer.starMix = Math.min(1, Math.max(0, +o.mix));
+    const dustStr = o.dustStrength ?? o.dustOpacity;
+    if (Number.isFinite(+dustStr) && dustStr !== null && dustStr !== undefined) layer.dustStrength = Math.min(1.5, Math.max(0, +dustStr));
+    const mixVal = o.mix ?? o.starMix;
+    if (Number.isFinite(+mixVal) && mixVal !== null && mixVal !== undefined) layer.starMix = Math.min(1, Math.max(0, +mixVal));
     if (Number.isFinite(+o.Q) && o.Q) layer.Q = Math.min(40, Math.max(0.5, +o.Q));
     if (Number.isFinite(+o.sat) && o.sat !== null && o.sat !== undefined) layer.sat = Math.min(3, Math.max(0, +o.sat));
-    if (Number.isFinite(+o.mu0) && o.mu0) layer.mu0 = Math.min(28, Math.max(14, +o.mu0));
+    const mu0Val = o.mu0 ?? o.starMu0;
+    if (Number.isFinite(+mu0Val) && mu0Val) layer.mu0 = Math.min(28, Math.max(14, +mu0Val));
     if (Number.isFinite(+o.gasMix) && o.gasMix !== null && o.gasMix !== undefined) layer.gasMix = Math.min(1, Math.max(0, +o.gasMix));
+    const crispVal = o.crispness ?? o.starCrispness;
+    if (Number.isFinite(+crispVal) && crispVal !== null && crispVal !== undefined) layer.starCrispness = Math.min(2.0, Math.max(0.5, +crispVal));
+    const ptVal = o.pointSize ?? o.starPointSize;
+    if (Number.isFinite(+ptVal) && ptVal !== null && ptVal !== undefined) layer.starPointSize = Math.min(2.0, Math.max(0.5, +ptVal));
+    const bloomVal = o.bloomStrength ?? o.starBloom;
+    if (Number.isFinite(+bloomVal) && bloomVal !== null && bloomVal !== undefined) layer.starBloom = Math.min(1.0, Math.max(0, +bloomVal));
     q("#v3-stars").checked = layer.stars; if (q("#v3-dust")) q("#v3-dust").checked = layer.dust;
     if (q("#v3-dust-law")) q("#v3-dust-law").value = layer.dustLaw;
     q("#v3-starmix").value = layer.starMix; q("#v3-starmix-o").textContent = layer.starMix.toFixed(2);
     q("#v3-mu0").value = layer.mu0; q("#v3-mu0-o").textContent = layer.mu0.toFixed(1); q("#v3-gasmix").value = layer.gasMix; q("#v3-gasmix-o").textContent = layer.gasMix.toFixed(2); fillRanges();
-    if (U.uDust) U.uDust.value = layer.dust ? 1.0 : 0.0;
+    if (U.uDust) U.uDust.value = layer.dust ? layer.dustStrength : 0.0;
+    if (U.uStarCrisp) U.uStarCrisp.value = layer.starCrispness;
+    if (U.uStarBloom) U.uStarBloom.value = layer.starBloom;
     const dl = DUST_LAWS[layer.dustLaw] || DUST_LAWS.skirt;
     if (U.uDustVec) U.uDustVec.value.set(...dl.vec);
     if (U.uDustScat) U.uDustScat.value = dl.scat;
@@ -1786,7 +1815,9 @@ vec3 starAt(vec3 p, int l) {`)
        scale resolution, ray steps, and 2D gradient fetches adaptively with the FPS governor and freeze uFrame so dither noise never boils */
     const zw = zoomW();
     U.uSpv.value = th ? THUMB.spv : isSoftGL ? (cmpCapturing ? 0.12 : 0.22) : exact ? (hVis() < 30 ? 2.0 : 1.0) : movingSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && (exact || useMovingExact) ? 1 : 0;
-    if (U.uDust) U.uDust.value = layer.dust ? 1.0 : 0.0;
+    if (U.uDust) U.uDust.value = layer.dust ? layer.dustStrength : 0.0;
+    if (U.uStarCrisp) U.uStarCrisp.value = layer.starCrispness;
+    if (U.uStarBloom) U.uStarBloom.value = layer.starBloom;
     const trimGrad = !exact && !th && !benching && movingShade < 1 && U.uTFOn.value === 1;
     if (trimGrad) { keepTF2D = U.uTF2D.value; keepShade = U.uShade.value; if (movingShade <= 0) U.uTF2D.value = 0; U.uShade.value = keepShade * movingShade; }
     const c = camera.position; U.uCamDisk.value.set(c.dot(Xv), c.dot(Yv), c.dot(Lv)); if (exact) U.uFrame.value = (++frameNo) % 1024;
@@ -1799,7 +1830,7 @@ vec3 starAt(vec3 p, int l) {`)
     selUniforms();
     renderer.getDrawingBufferSize(accSize);
     U.uPxAng.value = projMode === "ortho" ? (2 * hVis()) / Math.max(accSize.y, 1) : 2 * Math.tan(perspCam.fov * Math.PI / 360) / Math.max(accSize.y, 1);
-    U.uLodC.value.set(species ? lodField(species) : LOD_C.gas, LOD_C.stars);
+    U.uLodC.value.set(species ? lodField(species) : LOD_C.gas, effectiveStarLodC());
     const dT = camera.position.distanceTo(controls.target), nearD = (projMode === "ortho" || U.uMode.value !== 1) ? 0 : Math.min(dT * 0.12, 12.0);
     U.uNear.value.set(0.35 * nearD, nearD);
     if (exact && !isSoftGL) {
@@ -1864,9 +1895,9 @@ vec3 starAt(vec3 p, int l) {`)
     useMovingExact = keep; return ts;
   }
   function applyCalibration(t, te, pr0, bufPx) {
-    if (bufPx > 1.3e6 && Number.isFinite(te)) {
-      if (te > EXACT_MS) exactPR = Math.max(Math.min(PR, 0.75), Math.min(PR, pr0 * Math.sqrt(EXACT_MS / te)));
-      accMax = te * (exactPR / pr0) ** 2 > 1.5 * EXACT_MS ? 3 : ACC_N;
+    if (bufPx > CAL_EXACT_PX && Number.isFinite(te)) {
+      if (te > EXACT_MS) exactPR = Math.max(Math.min(PR, 1.25), Math.min(PR, pr0 * Math.sqrt(EXACT_MS / te)));
+      accMax = te * (exactPR / pr0) ** 2 > 1.8 * EXACT_MS ? 4 : ACC_N;
       Object.assign(stats.calibration = {moving_exact_ms: t, moving_path: t <= 1000 / 30 ? "exact" : "fast"}, {exact_ms: te, exact_pr: exactPR, refine_frames: accMax});
     } else {
       exactPR = PR; accMax = ACC_N; stats.calibration = {moving_exact_ms: t, moving_path: t <= 1000 / 30 ? "exact" : "fast"};
@@ -1892,7 +1923,7 @@ vec3 starAt(vec3 p, int l) {`)
         gl.beginQuery(tq.TIME_ELAPSED_EXT, qy); draw(false); gl.endQuery(tq.TIME_ELAPSED_EXT);
         mQueries.push(qy); mCpu.push(performance.now() - t0);
       }
-      if (bufPx > 1.3e6) {
+      if (bufPx > CAL_EXACT_PX) {
         for (let i = 0; i < 2; i++) {
           const off = camera.position.clone().sub(controls.target).applyAxisAngle(camera.up, 2 * Math.PI / 12);
           camera.position.copy(controls.target).add(off); camera.lookAt(controls.target);
@@ -1903,7 +1934,7 @@ vec3 starAt(vec3 p, int l) {`)
       }
       useMovingExact = keep; benching = false;
       camera.position.copy(p0); camera.lookAt(controls.target); controls.update();
-      applyCalibration(median(mCpu), bufPx > 1.3e6 ? median(eCpu) : NaN, pr0, bufPx);
+      applyCalibration(median(mCpu), bufPx > CAL_EXACT_PX ? median(eCpu) : NaN, pr0, bufPx);
       draw(true);
       const allQ = [...mQueries, ...eQueries], tStart = performance.now();
       const poll = () => {
@@ -1923,10 +1954,10 @@ vec3 starAt(vec3 p, int l) {`)
     }
     benching = true; movingPR = PR * 0.5; movingSpv = 0.5; movingShade = 1;
     const t = median(timeFrames(5, false, true)); camera.position.copy(p0); camera.lookAt(controls.target); controls.update();
-    /* fix-ui FE-09: on drawing buffers larger than the benchmarked 1366×702 (fullscreen, high DPR) time two exact frames and
+    /* fix-ui FE-09: on drawing buffers larger than CAL_EXACT_PX (fullscreen, high DPR) time two exact frames and
        scale the exact-frame pixel ratio so one costs about EXACT_MS; slow exact frames also get fewer refine frames */
     let te = NaN;
-    if (bufPx > 1.3e6) { te = median(timeFrames(2, true, true)); camera.position.copy(p0); camera.lookAt(controls.target); controls.update(); }
+    if (bufPx > CAL_EXACT_PX) { te = median(timeFrames(2, true, true)); camera.position.copy(p0); camera.lookAt(controls.target); controls.update(); }
     benching = false;
     applyCalibration(t, te, pr0, bufPx);
     draw(true);
