@@ -15,6 +15,7 @@ import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg, type IconName } from './IconSprite';
+import { getToolkitGlassIcon, hasToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 export type LabsHubCategoryId =
   | 'all'
@@ -1661,8 +1662,11 @@ export class LabsHubModal {
                 data-action="open-toolkit"
                 data-toolkit-id="${escapeHtml(spec.id)}"
               >
-                <span class="labs-hub-toolkit-name">${escapeHtml(spec.name)}</span>
-                <span class="labs-hub-toolkit-domain">${escapeHtml(spec.domainLabel)}</span>
+                <span class="labs-hub-toolkit-icon" aria-hidden="true">${getToolkitGlassIcon(spec.id, 30)}</span>
+                <span class="labs-hub-toolkit-heading">
+                  <span class="labs-hub-toolkit-name">${escapeHtml(spec.name)}</span>
+                  <span class="labs-hub-toolkit-domain">${escapeHtml(spec.domainLabel)}</span>
+                </span>
               </button>
               ${
                 spec.supportsPopout
@@ -1732,22 +1736,29 @@ export class LabsHubModal {
 
     this.emptyEl.hidden = true;
     this.gridEl.innerHTML = visible
-      .map(
-        (entry) => `
+      .map((entry) => {
+        const isGlassToolkit = hasToolkitGlassIcon(entry.id);
+        const iconMarkup = isGlassToolkit
+          ? getToolkitGlassIcon(entry.id, 26)
+          : iconSvg(entry.icon, 16);
+        const iconClass = isGlassToolkit
+          ? 'labs-hub-card-icon is-glass-toolkit'
+          : 'labs-hub-card-icon';
+        return `
           <button
             type="button"
             class="labs-hub-card"
             data-lab-id="${escapeHtml(entry.id)}"
             data-action-key="${escapeHtml(entry.actionKey)}"
           >
-            <span class="labs-hub-card-icon" aria-hidden="true">${iconSvg(entry.icon, 16)}</span>
+            <span class="${iconClass}" aria-hidden="true">${iconMarkup}</span>
             <span class="labs-hub-card-text">
               <span class="labs-hub-card-title">${escapeHtml(entry.title)}</span>
               <span class="labs-hub-card-desc">${escapeHtml(entry.description)}</span>
             </span>
           </button>
-        `,
-      )
+        `;
+      })
       .join('');
   }
 

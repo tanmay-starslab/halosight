@@ -35568,11 +35568,76 @@ html[data-font-scale='120'] {
   text-align: left;
   cursor: pointer;
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
   min-width: 0;
   color: inherit;
   font-family: inherit;
+}
+
+.labs-hub-toolkit-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.02));
+  box-shadow:
+    0 3px 10px rgba(0, 0, 0, 0.38),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  transition: transform 140ms var(--ease-crisp), filter 140ms var(--ease-crisp);
+}
+
+[data-theme='light'] .labs-hub-toolkit-icon {
+  background: linear-gradient(155deg, #f8fafc, #e2e8f0);
+  box-shadow:
+    0 2px 8px rgba(15, 23, 42, 0.16),
+    0 0 0 1px rgba(15, 23, 42, 0.08);
+}
+
+.labs-hub-toolkit-card:hover .labs-hub-toolkit-icon {
+  transform: translateY(-1px) scale(1.04);
+  filter: brightness(1.06);
+}
+
+.labs-hub-toolkit-icon .hs-tk-glass-svg {
+  display: block;
+  width: 30px;
+  height: 30px;
+}
+
+.labs-hub-toolkit-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.labs-hub-card-icon.is-glass-toolkit {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  box-shadow: 0 2px 7px rgba(0, 0, 0, 0.34);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+[data-theme='light'] .labs-hub-card-icon.is-glass-toolkit {
+  background: transparent;
+  box-shadow:
+    0 2px 6px rgba(15, 23, 42, 0.18),
+    0 0 0 1px rgba(15, 23, 42, 0.08);
+}
+
+.labs-hub-card-icon.is-glass-toolkit .hs-tk-glass-svg {
+  display: block;
+  width: 28px;
+  height: 28px;
 }
 
 .labs-hub-toolkit-open:focus-visible,

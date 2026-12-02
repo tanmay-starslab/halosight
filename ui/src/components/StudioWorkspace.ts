@@ -1,6 +1,7 @@
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import { getToolkitGlassIcon, hasToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import {
   filterLabsHubEntries,
   LABS_HUB_CATALOG,
@@ -174,6 +175,29 @@ function ensureStudioWorkspaceStyles(): void {
       font-weight: 600;
       color: var(--text-primary);
     }
+    .cgs-studio-card-glass-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+      transition: transform 140ms ease, filter 140ms ease;
+    }
+    [data-theme='light'] .cgs-studio-card-glass-icon {
+      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.08);
+    }
+    .cgs-studio-card:hover .cgs-studio-card-glass-icon {
+      transform: translateY(-1px) scale(1.04);
+      filter: brightness(1.06);
+    }
+    .cgs-studio-card-glass-icon .hs-tk-glass-svg {
+      display: block;
+      width: 26px;
+      height: 26px;
+    }
     .cgs-studio-card-desc {
       font-size: 11.5px;
       line-height: 1.38;
@@ -290,17 +314,20 @@ export class StudioWorkspace {
     }
 
     this.gridEl.innerHTML = entries
-      .map(
-        (entry) => `
-          <button type="button" class="cgs-studio-card" data-lab-action="${entry.actionKey}">
+      .map((entry) => {
+        const iconMarkup = hasToolkitGlassIcon(entry.id)
+          ? `<span class="cgs-studio-card-glass-icon" aria-hidden="true">${getToolkitGlassIcon(entry.id, 26)}</span>`
+          : iconSvg(entry.icon, 14);
+        return `
+          <button type="button" class="cgs-studio-card" data-lab-action="${entry.actionKey}" data-lab-id="${escapeHtml(entry.id)}">
             <span class="cgs-studio-card-head">
-              ${iconSvg(entry.icon, 14)}
+              ${iconMarkup}
               <span>${escapeHtml(entry.title)}</span>
             </span>
             <span class="cgs-studio-card-desc">${escapeHtml(entry.description)}</span>
           </button>
-        `,
-      )
+        `;
+      })
       .join('');
 
     this.gridEl.querySelectorAll<HTMLButtonElement>('[data-lab-action]').forEach((btn) => {
