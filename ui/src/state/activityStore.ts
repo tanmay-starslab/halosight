@@ -83,6 +83,8 @@ export interface ApiTimingEntry {
   timestampMs: number;
 }
 
+export const BACKGROUND_ACTIVITY_DRAWER_ID = 'cgs-bg-activity-drawer';
+
 export interface ActivitySnapshot {
   isOpen: boolean;
   isPolling: boolean;

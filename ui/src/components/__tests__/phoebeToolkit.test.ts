@@ -78,7 +78,7 @@ describe('PhoebeToolkitModal (Dual-Engine Eclipsing Binary Studio)', () => {
     assert.ok(deck.includes('import phoebe'));
     assert.ok(deck.includes('81.4'));
 
-    const hub = readSrc('components/LabsHubModal.ts');
+    const hub = readSrc('data/labsHubCatalog.ts');
     const main = readSrc('main.ts');
     assert.ok(hub.includes("'onOpenPhoebeToolkit'"));
     assert.ok(hub.includes("id: 'phoebe-toolkit'"));

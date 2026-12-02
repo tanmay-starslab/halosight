@@ -1,3 +1,4 @@
+import { hashSeed } from '../utils/sharedHelpers';
 import { API_BASE, type HostedSightlineEntry } from '../api/client';
 import { IONS_16 } from '../data/catalog';
 import type { CosmicObject, EngineMode, IonSpectrum, IonTransition } from '../types';
@@ -623,14 +624,6 @@ function seededUnit(seed: number): () => number {
   };
 }
 
-function hashSeed(input: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < input.length; i += 1) {
-    h ^= input.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
-}
 
 function resolveIonTransition(ionNameOrId: string): IonTransition {
   const key = String(ionNameOrId ?? '').trim().toLowerCase();

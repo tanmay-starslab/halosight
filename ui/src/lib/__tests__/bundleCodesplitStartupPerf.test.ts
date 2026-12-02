@@ -1,0 +1,176 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import {
+  CATALOG_OBJECTS,
+  CATALOG_TOTAL_COUNT,
+  NATIVE_BENCHMARK_CLUSTER,
+  NATIVE_BENCHMARK_GALAXY,
+  ensureFullCatalogLoaded,
+  findCatalogObjectAsync,
+  isFullCatalogLoaded,
+  subscribeCatalogLoaded,
+} from '../../data/catalog';
+import { BUILTIN_TOOLKIT_IDS, normalizeToolkitId } from '../toolkitIds';
+import { hashSeed } from '../../utils/sharedHelpers';
+
+const UI_ROOT = process.cwd();
+
+function readUi(relPath: string): string {
+  return readFileSync(resolve(UI_ROOT, relPath), 'utf8');
+}
+
+describe('w69a UI bundle code-splitting & startup performance', () => {
+  it('seeds catalog.ts with benchmark objects at boot and lazily hydrates all 901 objects on demand', async () => {
+    const catalogSrc = readUi('src/data/catalog.ts');
+    assert.ok(
+      !/^\s*import\s+[^;]*catalog_901\.json/m.test(catalogSrc),
+      'catalog.ts must not statically import catalog_901.json',
+    );
+    assert.match(
+      catalogSrc,
+      /import\(\s*['"]\.\/catalog_901\.json['"]\s*\)/,
+      'catalog.ts must dynamically import catalog_901.json',
+    );
+
+    assert.equal(NATIVE_BENCHMARK_GALAXY.id, 'cgm-488530');
+    assert.equal(NATIVE_BENCHMARK_CLUSTER.id, 'icm-tngc_h14258311');
+
+    if (!isFullCatalogLoaded()) {
+      assert.ok(
+        CATALOG_OBJECTS.length < 32,
+        `expected compact initial seed (<32 objects), got ${CATALOG_OBJECTS.length}`,
+      );
+      const scales = new Set(CATALOG_OBJECTS.map((o) => o.scale));
+      assert.deepEqual(
+        [...scales].sort(),
+        ['CGM', 'ICM', 'IGM', 'ISM'],
+        'seed catalog must cover all 4 physical scales',
+      );
+    }
+
+    let notifiedCount = 0;
+    const unsub = subscribeCatalogLoaded((objs) => {
+      notifiedCount = objs.length;
+    });
+
+    const full = await ensureFullCatalogLoaded();
+    unsub();
+
+    assert.equal(isFullCatalogLoaded(), true);
+    assert.equal(full, CATALOG_OBJECTS, 'hydration must preserve CATALOG_OBJECTS array reference');
+    assert.equal(CATALOG_OBJECTS.length, CATALOG_TOTAL_COUNT);
+    assert.equal(notifiedCount, CATALOG_TOTAL_COUNT);
+
+    const found = await findCatalogObjectAsync((o) => o.id === 'cgm-488530');
+    assert.ok(found && found.id === 'cgm-488530');
+  });
+
+  it('lazy-loads AnalysisView and tngSpectraClient in SpectraPane and gates initial castRay()', () => {
+    const spectraSrc = readUi('src/components/SpectraPane.ts');
+    assert.ok(
+      !/^\s*import\s+\{[^}]*\bAnalysisView\b[^}]*\}\s+from\s+['"]\.\/AnalysisView['"]/m.test(
+        spectraSrc,
+      ),
+      'SpectraPane.ts must not statically value-import AnalysisView',
+    );
+    assert.match(
+      spectraSrc,
+      /import\(\s*['"]\.\/AnalysisView['"]\s*\)/,
+      'SpectraPane.ts must dynamically import AnalysisView on demand',
+    );
+    assert.ok(
+      !/^\s*import\s+\{[^}]*salsaPayloadToIonSpectra[^}]*\}\s+from\s+['"]\.\.\/lib\/tngSpectraClient['"]/m.test(
+        spectraSrc,
+      ),
+      'SpectraPane.ts must not statically value-import tngSpectraClient',
+    );
+    assert.match(
+      spectraSrc,
+      /import\(\s*['"]\.\.\/lib\/tngSpectraClient['"]\s*\)/,
+      'SpectraPane.ts must dynamically import tngSpectraClient',
+    );
+    assert.match(
+      spectraSrc,
+      /deferInitialCast\?:\s*boolean/,
+      'SpectraPaneOptions must support deferInitialCast',
+    );
+    assert.match(
+      spectraSrc,
+      /setPaneVisible\(visible:\s*boolean\):\s*void/,
+      'SpectraPane must expose setPaneVisible() to trigger deferred cast when shown',
+    );
+  });
+
+  it('keeps hidden workspaces, overlays, and registries dynamically code-split out of main.ts', () => {
+    const mainSrc = readUi('src/main.ts');
+    const forbiddenStaticValueImports = [
+      './components/FitsWorkspace',
+      './components/StudioWorkspace',
+      './components/LabsHubModal',
+      './components/ToolkitPopoutView',
+      './lib/toolkitRegistry',
+      './components/CommandPalette',
+      './components/RoiBundlePanel',
+      './components/ShortcutsModal',
+      './components/BackgroundActivityDrawer',
+      './data/literatureRegistry',
+      './components/WorkflowStepper',
+      './state/workflowEngine',
+    ];
+    for (const modPath of forbiddenStaticValueImports) {
+      const escaped = modPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const staticValueRe = new RegExp(`^\\s*import\\s+(?!type\\b)[^;]*['"]${escaped}['"]`, 'm');
+      assert.ok(
+        !staticValueRe.test(mainSrc),
+        `main.ts must not statically value-import ${modPath}`,
+      );
+      const dynamicRe = new RegExp(`import\\(\\s*['"]${escaped}['"]\\s*\\)`);
+      assert.ok(
+        dynamicRe.test(mainSrc),
+        `main.ts must dynamically import ${modPath}`,
+      );
+    }
+  });
+
+  it('normalizes all built-in toolkit IDs and aliases via lightweight toolkitIds.ts', () => {
+    assert.equal(BUILTIN_TOOLKIT_IDS.length, 30);
+    for (const id of BUILTIN_TOOLKIT_IDS) {
+      assert.equal(normalizeToolkitId(id), id);
+    }
+    assert.equal(normalizeToolkitId('cloudy-studio'), 'cloudy');
+    assert.equal(normalizeToolkitId('trident-yt'), 'trident');
+    assert.equal(normalizeToolkitId('radmc3d'), 'skirt');
+    assert.equal(normalizeToolkitId('nonexistent-toolkit-xyz'), null);
+
+    const routerSrc = readUi('src/state/workspaceRouter.ts');
+    assert.ok(
+      !routerSrc.includes("from '../lib/toolkitRegistry'"),
+      'workspaceRouter.ts must import normalizeToolkitId from toolkitIds, not toolkitRegistry',
+    );
+  });
+
+  it('provides deterministic FNV-1a hashSeed and removes dead three manualChunk / runtime dep', () => {
+    assert.equal(hashSeed('cgm-488530'), hashSeed('cgm-488530'));
+    assert.notEqual(hashSeed('cgm-488530'), hashSeed('cgm-488531'));
+    assert.equal(hashSeed('') >>> 0, 2166136261);
+
+    const viteCfg = readUi('vite.config.ts');
+    assert.ok(
+      !viteCfg.includes("three: ['three']"),
+      'vite.config.ts must not keep dead three manualChunk',
+    );
+    assert.match(viteCfg, /catalog_901\.json/);
+
+    const pkg = JSON.parse(readUi('package.json')) as {
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+    assert.equal(
+      pkg.dependencies?.three,
+      undefined,
+      'three must not be listed in runtime dependencies',
+    );
+  });
+});
