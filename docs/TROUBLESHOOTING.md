@@ -65,7 +65,7 @@ CGS_UI_DIR=ui/dist ./target/release/cgs-server
 
 ## Local SSD Hugging Face cache is stale or using too much disk space
 
-**Cause:** Cached 5-level $256^3$ cubes and TNGS binaries accumulate under `~/.cache/cosmic-gas-studio/hf/`.
+**Cause:** Cached 5-level $256^3$ cubes and TNGS binaries accumulate under `~/.cache/cosmic-gas-studio/hf/` (default cache directory retained for backward compatibility; override with `CGS_CACHE_DIR`).
 
 **Fix:**
 - In-app: Open **Help → Data Credits**, inspect live cache usage, and click **Clear Cache**.
