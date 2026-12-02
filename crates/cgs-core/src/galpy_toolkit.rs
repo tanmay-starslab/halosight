@@ -623,7 +623,7 @@ pub fn compute_rotation_curve(cfg: &PotentialConfig) -> Vec<RotationCurvePoint> 
         let m_h = cfg.halo_mass_1e10 * 1.0e10;
         let v2_h = if m_h > 0.0 {
             let u = r / cfg.halo_rs_kpc;
-            G_GALACTIC * m_h * ((1.0 + u).ln() - u / (1.0 + u)) / r
+            G_GALACTIC * m_h * crate::profiles::nfw_mass_fn(u) / r
         } else {
             0.0
         };

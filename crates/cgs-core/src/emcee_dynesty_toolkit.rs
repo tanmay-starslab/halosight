@@ -615,8 +615,8 @@ fn evaluate_forward_model(model: EmceeDynestyPreset, x: f64, theta: &[f64; 3]) -
             let r200 = (3.0 * m200 / (4.0 * PI * 200.0 * RHO_CRIT_MSUN_KPC3)).cbrt();
             let u = (r_kpc / r200.max(1.0)).max(1e-4);
             let cu = c200 * u;
-            let f_c = (1.0 + c200).ln() - c200 / (1.0 + c200);
-            let f_cu = (1.0 + cu).ln() - cu / (1.0 + cu);
+            let f_c = crate::profiles::nfw_mass_fn(c200);
+            let f_cu = crate::profiles::nfw_mass_fn(cu);
             let v_nfw_sq = (G_KPC_KMS2_MSUN * m200 / r_kpc) * (f_cu / f_c.max(1e-9));
             let r_d = 3.2;
             let y = r_kpc / r_d;
@@ -639,7 +639,7 @@ fn evaluate_forward_model(model: EmceeDynestyPreset, x: f64, theta: &[f64; 3]) -
             let lam_um = 10.0_f64.powf(x);
             let pl = 1.2 * (lam_um / 1.0).powf(alpha_pl);
             let exponent = (HC_OVER_K_UM_K / (lam_um * t_dust)).clamp(1e-3, 180.0);
-            let bb = (100.0 / lam_um).powf(4.8) / (exponent.exp() - 1.0).max(1e-30);
+            let bb = (100.0 / lam_um).powf(4.8) / exponent.exp_m1().max(1e-30);
             let dust_norm = 10.0_f64.powf(log_a_dust) * 0.85 * bb;
             (pl + dust_norm).max(1e-12).log10()
         }
@@ -1195,7 +1195,7 @@ fn run_nested_pass(
         }
 
         let log_x_next = pass_log_x + log_shrink;
-        let log_vol = pass_log_x + (1.0 - log_shrink.exp()).ln();
+        let log_vol = pass_log_x + (-log_shrink.exp_m1()).ln();
         let log_wt = worst_ll + log_vol;
         pass_log_z = log_sum_exp(pass_log_z, log_wt);
         pass_log_x = log_x_next;
@@ -1315,7 +1315,7 @@ fn integrate_nested_points(
         let active_f = (n_active.max(1)) as f64;
         let log_vol = if !pt.is_final {
             let log_shrink = -1.0 / active_f;
-            let lv = log_x + (1.0 - log_shrink.exp()).ln();
+            let lv = log_x + (-log_shrink.exp_m1()).ln();
             log_x += log_shrink;
             lv
         } else {

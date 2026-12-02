@@ -739,7 +739,7 @@ fn f_sigma_despali16(sigma: f64, delta_c: f64, delta_m: f64, delta_vir_m: f64) -
 
 /// Diemer & Joyce (2019) G(x) function for concentration-mass inversion.
 fn dj19_g_func(x: f64, n_eff: f64) -> f64 {
-    let gx = (1.0 + x).ln() - x / (1.0 + x);
+    let gx = crate::profiles::nfw_mass_fn(x);
     let exp_p = (5.0 + n_eff) / 6.0;
     x / gx.max(1e-12).powf(exp_p)
 }
@@ -826,7 +826,7 @@ fn c200c_dutton14(mass_h_msun: f64, z: f64) -> f64 {
 /// `delta_c_from` and `delta_c_to` (Hu & Kravtsov 2003).
 /// Returns `(c_to, r_to_over_r_from, m_to_over_m_from)`.
 fn convert_nfw_overdensity(c_from: f64, delta_c_from: f64, delta_c_to: f64) -> (f64, f64, f64) {
-    let g_nfw = |c: f64| (1.0 + c).ln() - c / (1.0 + c);
+    let g_nfw = crate::profiles::nfw_mass_fn;
     let f_nfw = |c: f64| g_nfw(c) / (c * c * c);
     let c_in = c_from.max(0.2);
     if (delta_c_to - delta_c_from).abs() < 1e-12 {
@@ -1287,7 +1287,7 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
 
     // NFW normalization: rho_s in (h^-1 Msun) / (h^-1 kpc)^3
     // Guarantees M_NFW(<R200c) == target_m200c and M_NFW(<R_mdef) == target_mass
-    let g_c = (1.0 + target_c200c).ln() - target_c200c / (1.0 + target_c200c);
+    let g_c = crate::profiles::nfw_mass_fn(target_c200c);
     let rho_s_nfw = target_m200c / (4.0 * PI * rs_kpc_h.powi(3) * g_c.max(1e-8));
 
     // Einasto shape parameter alpha_E(nu) (Gao et al. 2008) & mass normalization

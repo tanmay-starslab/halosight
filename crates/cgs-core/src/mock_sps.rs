@@ -481,7 +481,7 @@ fn planck_flambda_rel(lam_a: f64, temp_k: f64) -> f64 {
     let denom = if x > 200.0 {
         f64::INFINITY
     } else {
-        x.exp() - 1.0
+        x.exp_m1()
     };
     if !denom.is_finite() || denom <= 0.0 {
         return 0.0;
@@ -490,7 +490,7 @@ fn planck_flambda_rel(lam_a: f64, temp_k: f64) -> f64 {
     let raw = 1.0 / (lam_cm.powi(5) * denom);
     let lam_ref = 5500e-8_f64;
     let x_ref = (H_PLANCK_CGS * C_CGS) / (lam_ref * K_BOLTZ_CGS * temp_k.max(1500.0));
-    let ref_val = 1.0 / (lam_ref.powi(5) * (x_ref.exp() - 1.0).max(1e-30));
+    let ref_val = 1.0 / (lam_ref.powi(5) * x_ref.exp_m1().max(1e-30));
     (raw / ref_val).max(1e-30)
 }
 

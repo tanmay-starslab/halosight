@@ -793,7 +793,7 @@ fn planck_relative(lambda_m: f64, teff_k: f64) -> f64 {
     if x > 700.0 {
         return 0.0;
     }
-    1.0 / (x.exp() - 1.0).max(1e-300)
+    1.0 / x.exp_m1().max(1e-300)
 }
 
 /// Overflow- and cancellation-free relativistic Doppler beaming factor

@@ -594,10 +594,19 @@ pub fn grb_luminosity_distance_mpc(z: f64) -> f64 {
     planck18_luminosity_distance_mpc(zc).max(0.4)
 }
 
+/// Cancellation-free evaluation of $1 - \beta \cos\alpha$ for ultrarelativistic flows:
+/// $1 - \beta \cos\alpha = \frac{1}{\Gamma^2 (1 + \beta)} + 2 \beta \sin^2(\alpha / 2)$.
+#[inline]
+fn one_minus_beta_cos(gamma: f64, beta: f64, alpha_rad: f64) -> f64 {
+    let sin_half = (0.5 * alpha_rad).sin();
+    1.0 / (gamma * gamma * (1.0 + beta)) + 2.0 * beta * sin_half * sin_half
+}
+
 /// Beaming correction factor $f_b = 1 - \cos\theta_j$ for a double-sided jet (or Gaussian effective solid angle).
 pub fn beaming_factor_fb(theta_j_deg: f64, structure: JetStructureKind) -> f64 {
     let th = theta_j_deg.to_radians().clamp(1.0e-3, std::f64::consts::FRAC_PI_2);
-    let base = 1.0 - th.cos();
+    let sin_half = (0.5 * th).sin();
+    let base = 2.0 * sin_half * sin_half;
     match structure {
         // Gaussian jet E(theta) = E0 exp(-theta^2 / 2 theta_c^2) integrates to 2 * (1 - cos theta_c) = 2 * th^2 / 2 = th^2
         JetStructureKind::Gaussian => (2.0 * base).clamp(1.0e-6, 1.0),
@@ -1082,7 +1091,6 @@ pub fn integrate_structured_jet_fluxes(
     };
 
     let sin_v = th_v.sin();
-    let cos_v = th_v.cos();
 
     let mut syn_total = vec![0.0_f64; freqs_hz.len()];
     let mut ssc_total = vec![0.0_f64; freqs_hz.len()];
@@ -1118,12 +1126,14 @@ pub fn integrate_structured_jet_fluxes(
         );
 
         let sin_t = th_mid.sin();
-        let cos_t = th_mid.cos();
 
         for j in 0..n_phi {
             let phi = ((j as f64) + 0.5) * d_phi;
-            let cos_alpha = (cos_t * cos_v + sin_t * sin_v * phi.cos()).clamp(-1.0, 1.0);
-            let one_minus_cos = (1.0 - cos_alpha).max(0.0);
+            let sin_half_dth = (0.5 * (th_mid - th_v)).sin();
+            let sin_half_phi = (0.5 * phi).sin();
+            let one_minus_cos =
+                (2.0 * (sin_half_dth * sin_half_dth + sin_t * sin_v * sin_half_phi * sin_half_phi))
+                    .clamp(0.0, 2.0);
 
             // EATS: find on-axis equivalent time t_on for this patch
             let u_eats = 2.0 * g_on_ref * g_on_ref * one_minus_cos;
@@ -1146,8 +1156,8 @@ pub fn integrate_structured_jet_fluxes(
             let g = st.gamma;
             let beta = (1.0 - 1.0 / (g * g)).max(0.0).sqrt();
             // Exact Doppler ratio a_dop = delta / delta_0 = (1 - beta) / (1 - beta cos alpha)
-            let one_minus_beta = (1.0 - beta).max(1.0 / (2.0 * g * g));
-            let denom = (one_minus_beta + beta * one_minus_cos).max(1.0e-12);
+            let one_minus_beta = 1.0 / (g * g * (1.0 + beta));
+            let denom = (one_minus_beta + beta * one_minus_cos).max(1.0e-30);
             let a_dop = (one_minus_beta / denom).clamp(1.0e-6, 1.0);
 
             // Exact solid-angle normalization so an infinite uniform shell (theta_max -> pi) integrates to 1.0:
@@ -1800,7 +1810,7 @@ pub fn analyze_grb_afterglow(raw_req: &GrbAfterglowRequest) -> GrbAfterglowResul
             req.sed_epoch_days,
         );
         let b_sed = (1.0 - 1.0 / (g_sed * g_sed)).max(0.0).sqrt();
-        let dop_sed = 1.0 / (g_sed * (1.0 - b_sed * alpha_los.cos()).max(1.0e-12));
+        let dop_sed = 1.0 / (g_sed * one_minus_beta_cos(g_sed, b_sed, alpha_los));
 
         let g_pk = blastwave_gamma_at_time(
             e_th,
@@ -1811,7 +1821,7 @@ pub fn analyze_grb_afterglow(raw_req: &GrbAfterglowRequest) -> GrbAfterglowResul
             t_peak_radio_days,
         );
         let b_pk = (1.0 - 1.0 / (g_pk * g_pk)).max(0.0).sqrt();
-        let dop_pk = 1.0 / (g_pk * (1.0 - b_pk * alpha_los.cos()).max(1.0e-12));
+        let dop_pk = 1.0 / (g_pk * one_minus_beta_cos(g_pk, b_pk, alpha_los));
 
         jet_profile.push(JetAngularPoint {
             theta_deg: th_deg,
@@ -2389,7 +2399,6 @@ mod tests {
                 1.0
             };
             let sin_v = th_v.sin();
-            let cos_v = th_v.cos();
 
             let mut intr_sum = vec![0.0_f64; freqs.len()];
             let mut patch_atten_sum = vec![0.0_f64; freqs.len()];
@@ -2407,11 +2416,13 @@ mod tests {
                 }
                 let g_on_ref = blastwave_gamma_at_time(e_th, n_val, req.medium_kind, g0_th, req.redshift, t_obs);
                 let sin_t = th_mid.sin();
-                let cos_t = th_mid.cos();
                 for j in 0..n_phi {
                     let phi = ((j as f64) + 0.5) * d_phi;
-                    let cos_alpha = (cos_t * cos_v + sin_t * sin_v * phi.cos()).clamp(-1.0, 1.0);
-                    let one_minus_cos = (1.0 - cos_alpha).max(0.0);
+                    let sin_half_dth = (0.5 * (th_mid - th_v)).sin();
+                    let sin_half_phi = (0.5 * phi).sin();
+                    let one_minus_cos = (2.0
+                        * (sin_half_dth * sin_half_dth + sin_t * sin_v * sin_half_phi * sin_half_phi))
+                        .clamp(0.0, 2.0);
                     let u_eats = 2.0 * g_on_ref * g_on_ref * one_minus_cos;
                     let x_eats = solve_eats_ratio(u_eats, req.medium_kind);
                     let t_on = (t_obs * x_eats).max(1.0e-6);
@@ -2420,8 +2431,8 @@ mod tests {
                     );
                     let g = st.gamma;
                     let beta = (1.0 - 1.0 / (g * g)).max(0.0).sqrt();
-                    let one_minus_beta = (1.0 - beta).max(1.0 / (2.0 * g * g));
-                    let denom = (one_minus_beta + beta * one_minus_cos).max(1.0e-12);
+                    let one_minus_beta = 1.0 / (g * g * (1.0 + beta));
+                    let denom = (one_minus_beta + beta * one_minus_cos).max(1.0e-30);
                     let a_dop = (one_minus_beta / denom).clamp(1.0e-6, 1.0);
                     let d_omega = 2.0 * d_cos_th * d_phi;
                     let omega_beam = if beta > 1.0e-3 {
@@ -2515,5 +2526,30 @@ mod tests {
         );
         assert!(st.nu_c_hz.is_finite() && st.nu_c_hz > 0.0);
         assert!(st.compton_y.is_finite() && st.compton_y >= 0.0);
+    }
+
+    #[test]
+    fn ultrarelativistic_doppler_and_beaming_no_cancellation() {
+        // At Gamma = 1000 and alpha = 0, exact 1 - beta = 1 / (Gamma^2 * (1 + beta))
+        // so Doppler factor delta = 1 / (Gamma * (1 - beta)) = Gamma * (1 + beta) ~ 2000.
+        let g = 1000.0_f64;
+        let beta = (1.0 - 1.0 / (g * g)).sqrt();
+        let ombc = one_minus_beta_cos(g, beta, 0.0);
+        let delta = 1.0 / (g * ombc);
+        let expected_delta = g * (1.0 + beta);
+        assert!(
+            (delta - expected_delta).abs() / expected_delta < 1.0e-14,
+            "delta={delta} vs expected={expected_delta}"
+        );
+
+        // Small jet opening angle beaming factor f_b = 1 - cos(th) ~ th^2 / 2
+        let th_deg = 0.1_f64; // ~1.745e-3 rad
+        let th = th_deg.to_radians();
+        let fb = beaming_factor_fb(th_deg, JetStructureKind::TopHat);
+        let expected_fb = 0.5 * th * th * (1.0 - th * th / 12.0);
+        assert!(
+            (fb - expected_fb).abs() / expected_fb < 1.0e-10,
+            "fb={fb:e} vs expected={expected_fb:e}"
+        );
     }
 }
