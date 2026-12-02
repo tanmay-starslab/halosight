@@ -382,7 +382,20 @@ export function parseSimpleFits2D(buffer: ArrayBuffer, fallbackName = 'Dropped F
     ctype1Up.startsWith('OFFSET') ||
     ctype2Up.startsWith('OFFSET') ||
     ctype1Up.startsWith('LINEAR') ||
-    ctype2Up.startsWith('LINEAR');
+    ctype2Up.startsWith('LINEAR') ||
+    ctype1Up.endsWith('-KPC') ||
+    ctype2Up.endsWith('-KPC') ||
+    ctype1Up.endsWith('-PC') ||
+    ctype2Up.endsWith('-PC') ||
+    ctype1Up.endsWith('-MPC') ||
+    ctype2Up.endsWith('-MPC') ||
+    ctype1Up === 'PIXEL' ||
+    ctype2Up === 'PIXEL';
+  const hasExplicitCtype = ctype1Up.length > 0 || ctype2Up.length > 0;
+  const isCelestialCtype =
+    /^(RA|DEC|GLON|GLAT|ELON|ELAT|HLON|HLAT|SLON|SLAT|LON|LAT)/.test(ctype1Up) ||
+    /^(RA|DEC|GLON|GLAT|ELON|ELAT|HLON|HLAT|SLON|SLAT|LON|LAT)/.test(ctype2Up);
+  const allowCelestial = !hasExplicitCtype || isCelestialCtype;
 
   const crpix1 = parseFinite('CRPIX1') ?? (naxis1 + 1) * 0.5;
   const crpix2 = parseFinite('CRPIX2') ?? (naxis2 + 1) * 0.5;
@@ -424,7 +437,7 @@ export function parseSimpleFits2D(buffer: ArrayBuffer, fallbackName = 'Dropped F
       const scale = sx > 0 && sy > 0 ? Math.sqrt(sx * sy) : sx || sy;
       if (scale > 0) pixScaleKpc = scale;
     }
-  } else {
+  } else if (allowCelestial) {
     const deg1 = angularUnitToDeg(cunit1) ?? 1;
     const deg2 = angularUnitToDeg(cunit2) ?? 1;
     raDeg = crval1Raw !== undefined ? crval1Raw * deg1 : undefined;

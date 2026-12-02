@@ -413,11 +413,11 @@ pub async fn regions_pv_slice_handler(
     State(state): State<AppState>,
     Json(req): Json<PvSliceRequest>,
 ) -> Response {
-    let is_snapshot_mode = req
-        .source_mode
-        .as_deref()
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("snapshot"))
-        || req.view.is_some();
+    let is_snapshot_mode = match req.source_mode.as_deref().map(str::trim) {
+        Some(m) if m.eq_ignore_ascii_case("snapshot") => true,
+        Some(m) if m.eq_ignore_ascii_case("ifu") => false,
+        _ => req.view.is_some(),
+    };
 
     if is_snapshot_mode {
         let loaded = crate::maps_api::pick_snapshot(

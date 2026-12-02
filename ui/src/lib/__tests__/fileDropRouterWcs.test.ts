@@ -100,6 +100,27 @@ describe('parseSimpleFits2D WCS fidelity', () => {
     assert.ok(parsed.pixScaleKpc !== undefined && Math.abs(parsed.pixScaleKpc - 0.75) < 1e-9);
     assert.equal(parsed.redshift, 0.25);
   });
+
+  it('does not fabricate RA/Dec for X-KPC/Z-KPC Cartesian FITS even without CUNIT keywords', () => {
+    const buf = makeTestFits2D([
+      "OBJECT  = 'Halo-0-XZ'",
+      "BUNIT   = 'log10(cm^-2)'",
+      "CTYPE1  = 'X-KPC   '",
+      "CTYPE2  = 'Z-KPC   '",
+      'CRPIX1  =                  4.5',
+      'CRPIX2  =                  4.5',
+      'CRVAL1  =                  0.0',
+      'CRVAL2  =                  0.0',
+      'CDELT1  =                  2.5',
+      'CDELT2  =                  2.5',
+    ]);
+    const parsed = parseSimpleFits2D(buf, 'halo-xz.fits');
+    assert.ok(parsed !== null);
+    assert.equal(parsed.raDeg, undefined);
+    assert.equal(parsed.decDeg, undefined);
+    assert.equal(parsed.wcs, undefined);
+    assert.ok(parsed.pixScaleKpc !== undefined && Math.abs(parsed.pixScaleKpc - 2.5) < 1e-9);
+  });
 });
 
 describe('IfuViewerModal spatial WCS and redshifted line markers', () => {

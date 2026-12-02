@@ -916,7 +916,7 @@ export class Observatory2DInspector {
 
     this.unsubStore = store.subscribe((_st, changed) => {
       if (!this.opts.isHostOpen()) return;
-      if (changed.has('theme') || changed.has('colorblindSafe')) {
+      if (changed.has('theme') || changed.has('colorblindSafe') || changed.has('transfer')) {
         this.redrawInspectorCanvases();
       }
     });
@@ -2898,6 +2898,8 @@ export class Observatory2DInspector {
         payloadVals[i] = v !== null && v !== undefined && Number.isFinite(v) ? v : null;
       }
 
+      const exportCelestial =
+        !map.projectionAxis && Number.isFinite(map.raDeg) && Number.isFinite(map.decDeg);
       const res = await fetch(`${API_BASE}/api/export/fits-2d`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2906,8 +2908,8 @@ export class Observatory2DInspector {
           object_label: map.label || `CGS-${this.opts.scopeId}`,
           bunit: formatMapUnitAscii(map.unit || 'dimensionless'),
           axis: map.projectionAxis,
-          ra_deg: Number.isFinite(map.raDeg) ? map.raDeg : undefined,
-          dec_deg: Number.isFinite(map.decDeg) ? map.decDeg : undefined,
+          ra_deg: exportCelestial ? map.raDeg : undefined,
+          dec_deg: exportCelestial ? map.decDeg : undefined,
           nx: map.width,
           ny: map.height,
           half_extent_kpc: map.halfExtentKpc,
