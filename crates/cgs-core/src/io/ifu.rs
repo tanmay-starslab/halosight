@@ -1126,22 +1126,58 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
         };
     }
 
-    if ctype_u.starts_with("FREQ") {
-        let to_hz = match cunit_l.as_str() {
-            "ghz" => 1e9,
-            "mhz" => 1e6,
-            "khz" => 1e3,
-            _ => 1.0,
+    if ctype_u.starts_with("FREQ") || ctype_u.starts_with("ENER") || ctype_u.starts_with("WAVN") {
+        const H_PLANCK_J_S: f64 = 6.626_070_15e-34;
+        const C_MS: f64 = 299_792_458.0;
+
+        let freqs_hz: Vec<f64> = if ctype_u.starts_with("FREQ") {
+            let to_hz = match cunit_l.as_str() {
+                "ghz" => 1e9,
+                "mhz" => 1e6,
+                "khz" => 1e3,
+                _ => 1.0,
+            };
+            (0..nspec).map(|k| raw_coord(k) * to_hz).collect()
+        } else if ctype_u.starts_with("ENER") {
+            let to_joules = match cunit_l.as_str() {
+                "j" | "joule" | "joules" | "" => 1.0,
+                "erg" | "ergs" => 1e-7,
+                "ev" => 1.602_176_634e-19,
+                "kev" => 1.602_176_634e-16,
+                "mev" => 1.602_176_634e-13,
+                "gev" => 1.602_176_634e-10,
+                _ => 1.0,
+            };
+            (0..nspec)
+                .map(|k| raw_coord(k) * to_joules / H_PLANCK_J_S)
+                .collect()
+        } else {
+            // WAVN: wavenumber (1/lambda) -> frequency nu = c * wavenumber
+            let to_inv_m = match cunit_l.as_str() {
+                "m-1" | "1/m" | "m^-1" | "" => 1.0,
+                "cm-1" | "1/cm" | "cm^-1" => 1e2,
+                "mm-1" | "1/mm" | "mm^-1" => 1e3,
+                "um-1" | "1/um" | "um^-1" | "micron-1" => 1e6,
+                "nm-1" | "1/nm" | "nm^-1" => 1e9,
+                _ => 1.0,
+            };
+            (0..nspec).map(|k| raw_coord(k) * to_inv_m * C_MS).collect()
         };
-        let freqs_hz: Vec<f64> = (0..nspec).map(|k| raw_coord(k) * to_hz).collect();
-        let f_rest = safe_rest_freq_hz.unwrap_or_else(|| {
-            let mid = freqs_hz[nspec / 2];
-            if mid.is_finite() && mid > 0.0 {
-                mid
-            } else {
-                1.420_405_752e9
-            }
-        });
+
+        let f_rest = safe_rest_freq_hz
+            .or_else(|| {
+                rest_wav_a
+                    .filter(|&lam| lam.is_finite() && lam > 0.0)
+                    .map(|lam_a| (C_MS * 1e10) / lam_a)
+            })
+            .unwrap_or_else(|| {
+                let mid = freqs_hz[nspec / 2];
+                if mid.is_finite() && mid > 0.0 {
+                    mid
+                } else {
+                    1.420_405_752e9
+                }
+            });
         // Radio velocity definition: v = c * (f_rest - f) / f_rest
         let velocity_kms: Vec<f64> = freqs_hz
             .iter()
@@ -1817,5 +1853,70 @@ mod tests {
         // Check spaxel (ra=1, dec=2) across all 4 frequency channels
         let spec = ifu.extract_spaxel(1, 2, 0, None, None).unwrap();
         assert_eq!(spec.flux, vec![12.0, 112.0, 212.0, 312.0]);
+    }
+
+    #[test]
+    fn test_ifu_ener_and_wavn_axes_convert_to_physical_velocity() {
+        // 1. ENER axis in eV around 1000 eV with 1 eV step -> dv = c * (1 / 1000) ~= 299.79 km/s
+        let e0_ev = 1000.0_f64;
+        let f_rest_hz = (e0_ev * 1.602_176_634e-19) / 6.626_070_15e-34;
+        let ener_cube = FitsCube3D {
+            nx: 3,
+            ny: 1,
+            nz: 1,
+            data: vec![1.0, 2.0, 3.0],
+            vmin: 1.0,
+            vmax: 3.0,
+            finite_count: 3,
+            ctype: ["ENER".into(), "RA---TAN".into(), "DEC--TAN".into()],
+            cunit: ["eV".into(), "deg".into(), "deg".into()],
+            crval: [e0_ev, 0.0, 0.0],
+            cdelt: [1.0, 0.001, 0.001],
+            crpix: [2.0, 1.0, 1.0],
+            unit: "counts".into(),
+            object: "XrayCube".into(),
+            telescope: "Chandra".into(),
+            rest_freq_hz: Some(f_rest_hz),
+            rest_wav_m: None,
+        };
+        let ener_ifu = IfuCube::from_fits_cube(ener_cube, "Xray".into(), "test".into());
+        assert_eq!(ener_ifu.cube.nz, 3);
+        assert_eq!(ener_ifu.spectral_axis.ctype3, "ENER");
+        assert!(ener_ifu.spectral_axis.velocity_kms[1].abs() < 1e-6);
+        assert!(
+            (ener_ifu.spectral_axis.dv_kms - (C_KMS / 1000.0)).abs() < 1e-3,
+            "expected dv ~= 299.79 km/s for 1 eV / 1000 eV, got {}",
+            ener_ifu.spectral_axis.dv_kms
+        );
+
+        // 2. WAVN axis in cm-1 around 10000 cm-1 (lambda = 1 um) with 10 cm-1 step -> dv = c * (10 / 10000) ~= 299.79 km/s
+        let wavn_cube = FitsCube3D {
+            nx: 1,
+            ny: 3,
+            nz: 1,
+            data: vec![1.0, 2.0, 3.0],
+            vmin: 1.0,
+            vmax: 3.0,
+            finite_count: 3,
+            ctype: ["RA---TAN".into(), "WAVN".into(), "DEC--TAN".into()],
+            cunit: ["deg".into(), "cm-1".into(), "deg".into()],
+            crval: [0.0, 10_000.0, 0.0],
+            cdelt: [0.001, 10.0, 0.001],
+            crpix: [1.0, 2.0, 1.0],
+            unit: "Jy".into(),
+            object: "IrCube".into(),
+            telescope: "JWST".into(),
+            rest_freq_hz: None,
+            rest_wav_m: Some(1.0e-6), // 1 micron = 10000 cm-1
+        };
+        let wavn_ifu = IfuCube::from_fits_cube(wavn_cube, "IR".into(), "test".into());
+        assert_eq!(wavn_ifu.cube.nz, 3);
+        assert_eq!(wavn_ifu.spectral_axis.ctype3, "WAVN");
+        assert!(wavn_ifu.spectral_axis.velocity_kms[1].abs() < 1e-6);
+        assert!(
+            (wavn_ifu.spectral_axis.dv_kms - (C_KMS * 10.0 / 10_000.0)).abs() < 1e-3,
+            "expected dv ~= 299.79 km/s for 10 cm-1 / 10000 cm-1, got {}",
+            wavn_ifu.spectral_axis.dv_kms
+        );
     }
 }
