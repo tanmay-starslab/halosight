@@ -346,14 +346,10 @@ pub(crate) fn build_hosted_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION))
         .redirect(policy)
+        .dns_resolver(crate::security::global_ip_dns_resolver())
         .timeout(Duration::from_secs(120))
         .build()
-        .unwrap_or_else(|_| {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("fallback hosted reqwest client")
-        })
+        .expect("failed to build SSRF-safe hosted reqwest client")
 }
 
 /// Return `url` only if it lies under `base/` and is already in the URL parser's canonical form,
