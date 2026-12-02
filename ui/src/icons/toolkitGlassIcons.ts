@@ -56,6 +56,7 @@ export type ToolkitGlassIconId =
   | 'smart'
   | 'galapy'
   | 'thor'
+  | 'dsps'
   | 'agama';
 
 interface GlassPalette {
@@ -1272,8 +1273,40 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <circle cx="27.5" cy="18.5" r="1.5" fill="#fde047"/>
      <circle cx="37.5" cy="13.5" r="1.7" fill="#fb923c"/>`,
   ),
-
-  // 41. Powderday / Firefly — 3D dust radiative transfer warm glowing shell + panchromatic UV-to-FIR prism + firefly optical sparks
+  // 41. DSPS / Diffstar — Differentiable Stellar Population Synthesis & SFH(t) Autodiff
+  dsps: buildGlassIcon(
+    'dsps',
+    {
+      bg0: '#26144d',
+      bg1: '#150c33',
+      bg2: '#09061a',
+      glow: '#ec4899',
+      rim0: '#f9a8d4',
+      rim1: '#38bdf8',
+      bounce: '#fbbf24',
+    },
+    `<linearGradient id="hstk-dsps-sfh" x1="8" y1="34" x2="40" y2="14" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8"/>
+       <stop offset="52%" stop-color="#f472b6"/>
+       <stop offset="100%" stop-color="#fbbf24"/>
+     </linearGradient>
+     <linearGradient id="hstk-dsps-fill" x1="24" y1="14" x2="24" y2="38" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#f472b6" stop-opacity="0.34"/>
+       <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.03"/>
+     </linearGradient>
+     <linearGradient id="hstk-dsps-grad" x1="18" y1="26" x2="36" y2="12" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#34d399"/>
+       <stop offset="100%" stop-color="#a7f3d0"/>
+     </linearGradient>`,
+    `<path d="M8.5 35.5C12.5 29 15.8 16.5 21.5 16.5C26.5 16.5 29.5 22.8 33.8 29.2C35.8 32 37.8 33.8 39.5 34.8V37.5H8.5V35.5Z" fill="url(#hstk-dsps-fill)"/>
+     <path d="M8.5 35.5C12.5 29 15.8 16.5 21.5 16.5C26.5 16.5 29.5 22.8 33.8 29.2C35.8 32 37.8 33.8 39.5 34.8" stroke="url(#hstk-dsps-sfh)" stroke-width="2.25" stroke-linecap="round"/>
+     <path d="M21.5 16.5L35.2 12.6" stroke="url(#hstk-dsps-grad)" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="2.2 1.8"/>
+     <path d="M32.2 10.9L36 12.3L33.5 15.5" stroke="#6ee7b7" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+     <polygon points="15.2,21.5 17.3,23.6 15.2,25.7 13.1,23.6" fill="#38bdf8" stroke="#ffffff" stroke-width="0.65"/>
+     <polygon points="21.5,14.2 23.8,16.5 21.5,18.8 19.2,16.5" fill="#f472b6" stroke="#ffffff" stroke-width="0.75"/>
+     <polygon points="31.2,24.8 33.3,26.9 31.2,29 29.1,26.9" fill="#fbbf24" stroke="#ffffff" stroke-width="0.65"/>`,
+  ),
+  // 45. Powderday / Firefly — 3D dust radiative transfer warm glowing shell + panchromatic UV-to-FIR prism + firefly optical sparks
   powderday: buildGlassIcon(
     'powderday',
     {
@@ -1304,7 +1337,6 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <circle cx="33.5" cy="16.5" r="1.7" fill="#fde047"/>
      <circle cx="36" cy="28" r="1.4" fill="#fb923c"/>`,
   ),
-
   // 44. Agama — Action-Angle Orbital Torus & Self-Consistent Galactic Potential
   agama: buildGlassIcon(
     'agama',
@@ -1340,7 +1372,6 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <circle cx="36.2" cy="21.0" r="2.0" fill="#fde047" stroke="#ffffff" stroke-width="0.7"/>
      <circle cx="13.5" cy="29.4" r="1.7" fill="#67e8f9" stroke="#ffffff" stroke-width="0.65"/>`,
   ),
-
   // 42. grizli — Multi-PA Orthogonal Slitless Grism Dispersion Beams & Emission-Line Knots
   grizli: buildGlassIcon(
     'grizli',
@@ -1440,6 +1471,9 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'galapy-sed': 'galapy',
   'thor-toolkit': 'thor',
   'thor-mcrt': 'thor',
+  'dsps-toolkit': 'dsps',
+  'dsps-diffstar': 'dsps',
+  diffstar: 'dsps',
   'agama-toolkit': 'agama',
   'agama-studio': 'agama',
 };

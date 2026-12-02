@@ -52,6 +52,7 @@ pub mod cosmic_rays;
 pub mod derived_cache;
 pub mod diagnostics;
 pub mod dm_halos;
+pub mod dsps_toolkit;
 pub mod dust_pol;
 pub mod eazy_sextractor_toolkit;
 pub mod emcee_dynesty_toolkit;

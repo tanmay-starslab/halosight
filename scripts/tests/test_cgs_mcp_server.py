@@ -1072,8 +1072,10 @@ def test_bridge_tools_policy_enforcement_and_slug_validation() -> None:
         mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", user_tools_registry=bad_reg)
 
 
-def test_mcp_45_toolkit_enum_and_status_subpath_routing() -> None:
-    assert len(mcp.CANONICAL_TOOLKIT_SLUGS) == 45
+def test_mcp_46_toolkit_enum_and_status_subpath_routing() -> None:
+    assert len(mcp.CANONICAL_TOOLKIT_SLUGS) == 46
+    assert "dsps" in mcp.CANONICAL_TOOLKIT_SLUGS
+    assert "smart" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "agama" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "grizli" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "galapy" in mcp.CANONICAL_TOOLKIT_SLUGS
@@ -1081,6 +1083,7 @@ def test_mcp_45_toolkit_enum_and_status_subpath_routing() -> None:
     assert "rbcodes" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "galax" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "halox" in mcp.CANONICAL_TOOLKIT_SLUGS
+    assert "halosight_dsps_run" in mcp.BRIDGE_TOOL_SPECS
     assert "powderday" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "halosight_powderday_run" in mcp.BRIDGE_TOOL_SPECS
     assert "msaexp" in mcp.CANONICAL_TOOLKIT_SLUGS
@@ -1113,7 +1116,7 @@ def test_mcp_45_toolkit_enum_and_status_subpath_routing() -> None:
     assert "halosight_grizli_run" in mcp.BRIDGE_TOOL_SPECS
     for tool_name in ("halosight_toolkit_status", "halosight_toolkit_run"):
         enum_vals = mcp.BRIDGE_TOOL_SPECS[tool_name]["input_schema"]["properties"]["toolkit_id"]["enum"]
-        assert len(enum_vals) == 45
+        assert len(enum_vals) == 46
         assert set(enum_vals) == set(mcp.CANONICAL_TOOLKIT_SLUGS)
 
     base = "http://127.0.0.1:8790"
