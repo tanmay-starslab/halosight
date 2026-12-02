@@ -8,16 +8,8 @@ import {
 } from '../state/activityStore';
 import { uisfx } from '../utils/uisfx';
 
+import { escapeHtml } from '../utils/mathFormat';
 export const BACKGROUND_ACTIVITY_DRAWER_ID = 'cgs-bg-activity-drawer';
-
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
 
 let drawerStylesInjected = false;
 function ensureDrawerStyles(): void {

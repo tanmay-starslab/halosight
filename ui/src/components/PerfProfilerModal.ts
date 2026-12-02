@@ -6,6 +6,7 @@ import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { escapeHtml } from '../utils/mathFormat';
 export type PerfTabId = 'telemetry' | 'benchmarks' | 'memory' | 'hdf5';
 
 interface ActiveSnapshotPerf {
@@ -202,14 +203,6 @@ const PLANNER_FIELDS = [
   { key: 'sfr', label: 'SFR + Dust', locked: false },
   { key: 'stars', label: 'PartType4 Stars', locked: false },
 ] as const;
-
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
 
 function isLightTheme(): boolean {
   return (

@@ -7,6 +7,7 @@ import { safeFixed, safeLog10Fixed } from '../utils/safeFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { sampleRgb, type RgbStop } from '../utils/colorScale';
 export type OutflowSourceId =
   | 'demo_starburst_wind'
   | 'demo_milkyway_fountain'
@@ -217,8 +218,6 @@ export interface OutflowsLabModalOptions {
 const UI_SANS =
   "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 
-type RgbStop = readonly [number, number, number];
-
 // Perceptually uniform diverging colormap for radial velocity (Blue inflow -> Neutral -> Red/Gold outflow)
 const CMAP_RDBU_DARK: readonly RgbStop[] = [
   [37, 99, 235],
@@ -262,20 +261,6 @@ const CMAP_INFERNO: readonly RgbStop[] = [
   [247, 132, 32],
   [252, 235, 132],
 ];
-
-function sampleRgb(stops: readonly RgbStop[], tRaw: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
-  const scaled = t * (stops.length - 1);
-  const idx = Math.min(stops.length - 2, Math.floor(scaled));
-  const frac = scaled - idx;
-  const a = stops[idx];
-  const b = stops[idx + 1];
-  return [
-    Math.round(a[0] + (b[0] - a[0]) * frac),
-    Math.round(a[1] + (b[1] - a[1]) * frac),
-    Math.round(a[2] + (b[2] - a[2]) * frac),
-  ];
-}
 
 function fmtSigned(v: number, digits = 0): string {
   if (!Number.isFinite(v)) return '0';

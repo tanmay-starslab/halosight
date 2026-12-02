@@ -5,6 +5,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import { safeFixed } from '../utils/safeFormat';
 import { iconSvg } from './IconSprite';
 
+import { downloadTextFile } from '../lib/exportUtils';
 type TempDiagId = 'oiii4363_5007' | 'nii5755_6584';
 type DensityDiagId = 'sii6716_6731' | 'oii3729_3726' | 'ariv4711_4740';
 type PynebPresetId = 'orion' | 'izw18' | 'ngc7027' | 'm101_ngc5471';
@@ -206,18 +207,6 @@ function formatSciHtml(val: number): string {
   const mant = val / Math.pow(10, exp);
   const expStr = exp < 0 ? `−${Math.abs(exp)}` : `${exp}`;
   return `${mant.toFixed(2)} × 10<sup>${expStr}</sup>`;
-}
-
-function downloadTextFile(filename: string, content: string): void {
-  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function injectPynebStyles(): void {
@@ -855,7 +844,7 @@ export class PynebToolkitModal {
 
     host.querySelector('[data-pyneb-dl-py]')?.addEventListener('click', () => {
       if (!this.data) return;
-      downloadTextFile('run_pyneb.py', this.data.run_pyneb_py);
+      downloadTextFile(this.data.run_pyneb_py, 'run_pyneb.py');
       this.onNotify?.('Downloaded run_pyneb.py');
     });
 

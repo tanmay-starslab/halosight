@@ -39,7 +39,7 @@ import {
 import { BrushOverlay, ensureBrushStyles } from './BrushOverlay';
 import type { CosmicObject, ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
-import { drawMathText } from '../utils/mathFormat';
+import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import {
@@ -467,14 +467,6 @@ const PRESET_MAP: Record<ScalingPresetId, AxisPresetSpec> = Object.fromEntries(
 ) as Record<ScalingPresetId, AxisPresetSpec>;
 
 const SCALE_FILTERS: readonly ScalingScaleFilter[] = ['ALL', 'ISM', 'CGM', 'ICM', 'IGM'];
-
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
 
 function computeMedian(values: number[]): number | null {
   if (values.length === 0) return null;

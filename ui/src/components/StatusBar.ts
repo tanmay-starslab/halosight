@@ -5,14 +5,7 @@ import { uisfx } from '../utils/uisfx';
 import { BACKGROUND_ACTIVITY_DRAWER_ID } from './BackgroundActivityDrawer';
 import { GITHUB_REPO_URL } from './TopHeader';
 
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
+import { escapeHtml } from '../utils/mathFormat';
 function renderSegments(parts: readonly string[]): string {
   return parts
     .map((part, idx) => {

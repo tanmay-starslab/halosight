@@ -1,5 +1,5 @@
 import { API_BASE } from '../api/client';
-import { escapeCsvCell } from '../lib/exportUtils';
+import { escapeCsvCell, triggerBlobDownload as triggerDownload } from '../lib/exportUtils';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
@@ -178,17 +178,6 @@ interface ArchiveIngestResponse {
 }
 
 const STYLE_ID = 'cgs-archive-collector-modal-styles';
-
-function triggerDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-}
 
 function fmtCell(val: unknown): string {
   if (val === null || val === undefined) return '—';

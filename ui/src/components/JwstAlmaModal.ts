@@ -2,10 +2,11 @@ import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
-import { drawMathText, formatMathHtml } from '../utils/mathFormat';
+import { drawMathText, formatMathHtml, escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { sampleRgb, type RgbStop } from '../utils/colorScale';
 export type NebularSourceId = 'demo_nebular_disk' | 'demo_starburst' | 'active';
 export type DustLawId = 'calzetti2000' | 'cardelli1989';
 export type BptDiagramMode = 'nii' | 'sii' | 'oi' | 'whan';
@@ -190,8 +191,6 @@ export interface JwstAlmaModalOptions {
 const UI_SANS =
   "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 
-type RgbStop = readonly [number, number, number];
-
 const CMAP_INFERNO: readonly RgbStop[] = [
   [5, 4, 18],
   [44, 13, 92],
@@ -229,20 +228,6 @@ const CMAP_CIVIDIS: readonly RgbStop[] = [
   [189, 173, 102],
   [253, 231, 55],
 ];
-
-function sampleRgb(stops: readonly RgbStop[], tRaw: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
-  const scaled = t * (stops.length - 1);
-  const idx = Math.min(stops.length - 2, Math.floor(scaled));
-  const frac = scaled - idx;
-  const a = stops[idx];
-  const b = stops[idx + 1];
-  return [
-    Math.round(a[0] + (b[0] - a[0]) * frac),
-    Math.round(a[1] + (b[1] - a[1]) * frac),
-    Math.round(a[2] + (b[2] - a[2]) * frac),
-  ];
-}
 
 function bptClassColor(cls: number, isLight: boolean): string {
   switch (cls) {
@@ -302,14 +287,6 @@ function formatFluxMjy(val: number): string {
   if (val >= 1e-3) return `${(val * 1e3).toFixed(1)} μJy`;
   if (val >= 1e-6) return `${(val * 1e6).toFixed(1)} nJy`;
   return `${val.toExponential(1)} mJy`;
-}
-
-function escapeHtml(raw: string): string {
-  return String(raw ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
 }
 
 export class JwstAlmaModal {

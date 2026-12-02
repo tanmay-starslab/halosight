@@ -1,6 +1,7 @@
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { escapeHtml } from '../utils/mathFormat';
 export interface ShortcutItem {
   keys: readonly string[];
   description: string;
@@ -94,14 +95,6 @@ const FOCUSABLE_SELECTOR = [
   'textarea:not([disabled])',
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
-
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
 
 function renderKeyCaps(keys: readonly string[]): string {
   return keys

@@ -12,6 +12,7 @@ import {
   type Map2DDescriptor,
 } from './Observatory2DInspector';
 
+import { sampleRgb, type RgbStop } from '../utils/colorScale';
 export type RadioSourceId = 'demo_cgm_disk' | 'demo_icm_halo' | 'active';
 export type RadioBandId = 'lofar_150mhz' | 'vla_meerkat_1400mhz' | 'ska_10ghz';
 export type RadioLayerId = 'stokes_i' | 'polarized_p' | 'f_pol' | 'spectral_alpha';
@@ -138,8 +139,6 @@ const UI_SANS =
   "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
-type RgbStop = readonly [number, number, number];
-
 const CMAP_INFERNO: readonly RgbStop[] = [
   [3, 3, 14],
   [40, 12, 84],
@@ -176,20 +175,6 @@ const CMAP_ALPHA_DIV: readonly RgbStop[] = [
   [216, 98, 48],
   [144, 30, 18],
 ];
-
-function sampleRgb(stops: readonly RgbStop[], tRaw: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
-  const scaled = t * (stops.length - 1);
-  const idx = Math.min(stops.length - 2, Math.floor(scaled));
-  const frac = scaled - idx;
-  const a = stops[idx];
-  const b = stops[idx + 1];
-  return [
-    Math.round(a[0] + (b[0] - a[0]) * frac),
-    Math.round(a[1] + (b[1] - a[1]) * frac),
-    Math.round(a[2] + (b[2] - a[2]) * frac),
-  ];
-}
 
 function formatFluxJy(val: number): string {
   if (!Number.isFinite(val)) return 'N/A';

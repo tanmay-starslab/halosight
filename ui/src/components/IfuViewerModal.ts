@@ -18,6 +18,7 @@ import {
   type Map2DDescriptor,
 } from './Observatory2DInspector';
 
+import { triggerBlobDownload as triggerDownload } from '../lib/exportUtils';
 export interface IfuViewerModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -341,17 +342,6 @@ function robustPercentileRange(
   const loIdx = Math.max(0, Math.min(vals.length - 1, Math.floor((vals.length - 1) * loQ)));
   const hiIdx = Math.max(loIdx, Math.min(vals.length - 1, Math.ceil((vals.length - 1) * hiQ)));
   return [vals[loIdx], vals[hiIdx]];
-}
-
-function triggerDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
 const STYLE_ID = 'cgs-ifu-viewer-styles';

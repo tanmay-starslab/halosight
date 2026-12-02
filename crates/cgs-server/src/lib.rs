@@ -298,7 +298,6 @@ pub struct AppState {
     pub local_viz_prewarm_sem: Arc<tokio::sync::Semaphore>,
     pub local_viz_prewarm_gen: Arc<AtomicU64>,
     pub local_viz_inflight: local_viz::LocalVizInflightLevels,
-    pub hosted_inflight: routes_hosted::HostedInflightMap,
     pub object_cache: Arc<RwLock<cache::LruTtlCache<String, Arc<LoadedSnapshot>>>>,
     pub object_inflight: ObjectSnapshotInflightMap,
     pub counters: Arc<RwLock<PerfCounters>>,
@@ -382,7 +381,6 @@ impl AppState {
             )),
             local_viz_prewarm_gen: Arc::new(AtomicU64::new(0)),
             local_viz_inflight: local_viz::new_local_viz_inflight(),
-            hosted_inflight: routes_hosted::new_hosted_inflight(),
             object_cache: Arc::new(RwLock::new(cache::LruTtlCache::new(
                 OBJECT_CACHE_LIMIT,
                 OBJECT_CACHE_MAX_BYTES,

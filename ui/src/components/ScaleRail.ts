@@ -24,7 +24,7 @@ import {
 } from '../state/shortcutsStore';
 import { store } from '../state/store';
 import type { CatalogSortId, CosmicObject, ScaleId, StudioState } from '../types';
-import { formatCatalogMassHtml } from '../utils/mathFormat';
+import { formatCatalogMassHtml, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -81,15 +81,6 @@ const SCALE_TOOLTIPS: Record<
     shortcut: 'Shift+4',
   },
 };
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
 
 function readSavedFavorites(): Set<string> {
   try {

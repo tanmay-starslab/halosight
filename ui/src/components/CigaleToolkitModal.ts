@@ -5,6 +5,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { downloadTextFile } from '../lib/exportUtils';
 export type CigalePresetId =
   | 'star_forming_spiral'
   | 'ulirg_starburst'
@@ -273,18 +274,6 @@ export function fmtFluxMjy(val: number): string {
   if (val >= 1) return `${val.toFixed(2)} mJy`;
   if (val >= 1e-3) return `${(val * 1e3).toFixed(1)} μJy`;
   return `${val.toExponential(1)} mJy`;
-}
-
-function downloadTextFile(filename: string, content: string): void {
-  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export class CigaleToolkitModal {
@@ -620,7 +609,7 @@ export class CigaleToolkitModal {
       if (action === 'close') {
         this.close();
       } else if (action === 'download-ini' && this.data) {
-        downloadTextFile('pcigale.ini', this.data.pcigale_ini);
+        downloadTextFile(this.data.pcigale_ini, 'pcigale.ini');
         this.opts.onNotify?.('Exported pcigale.ini', this.data.preset_label);
       } else if (action === 'copy-ini' && this.data) {
         void copyTextToClipboard(this.data.pcigale_ini).then((ok) => {

@@ -1,4 +1,4 @@
-import { triggerBlobDownload } from '../lib/exportUtils';
+import { downloadTextFile } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
@@ -591,11 +591,6 @@ export function defaultTridentYtRequest(): TridentYtRequestPayload {
       seed: 42,
     },
   };
-}
-
-function downloadTextFile(filename: string, content: string): void {
-  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-  triggerBlobDownload(blob, filename);
 }
 
 function viridisRgb(t: number): [number, number, number] {
@@ -1224,7 +1219,7 @@ export class TridentYtToolkitModal {
       });
     });
     panel.querySelector('[data-act="dl-code"]')?.addEventListener('click', () => {
-      downloadTextFile(filename, content);
+      downloadTextFile(content, filename);
       this.opts.onNotify?.(`Downloaded ${filename}`);
     });
   }
