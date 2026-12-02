@@ -623,15 +623,21 @@ struct VoronoiCell {
     n_ion_cm3: f64,
     v_rad_kms: f64,
     kappa_dust_per_kpc: f64,
+    /// `(0.5 * min_dist_to_any_other_cell_in_adj_shells)^2` for O(1) Voronoi containment fast-path.
+    half_min_nbr_dist_sq: f64,
 }
 
 /// Stratified 3D Voronoi halo mesh with fast radial-shell neighbor indexing.
 struct VoronoiHaloMesh {
     cells: Vec<VoronoiCell>,
     shell_offsets: Vec<usize>,
+    shell_r_min: Vec<f64>,
+    shell_r_max: Vec<f64>,
     n_shells: usize,
     r_inner_kpc: f64,
+    #[cfg(test)]
     r_outer_kpc: f64,
+    inv_dr: f64,
     mean_cell_radius_kpc: f64,
 }
 
@@ -703,39 +709,185 @@ impl VoronoiHaloMesh {
                     n_ion_cm3,
                     v_rad_kms,
                     kappa_dust_per_kpc,
+                    half_min_nbr_dist_sq: 0.0,
                 });
             }
         }
         shell_offsets.push(cells.len());
+
+        // Precompute per-shell radial bounds for exact z_u-band pruning
+        let mut shell_r_min = Vec::with_capacity(n_shells);
+        let mut shell_r_max = Vec::with_capacity(n_shells);
+        for s in 0..n_shells {
+            let mut rmin = f64::INFINITY;
+            let mut rmax = 0.0_f64;
+            for c in &cells[shell_offsets[s]..shell_offsets[s + 1]] {
+                if c.r_kpc < rmin {
+                    rmin = c.r_kpc;
+                }
+                if c.r_kpc > rmax {
+                    rmax = c.r_kpc;
+                }
+            }
+            shell_r_min.push(rmin.max(1.0e-6));
+            shell_r_max.push(rmax.max(1.0e-6));
+        }
+
+        // Precompute half minimum neighbor squared distance across adjacent shells for O(1) fast path
+        for s in 0..n_shells {
+            let s_lo = s.saturating_sub(1);
+            let s_hi = (s + 1).min(n_shells - 1);
+            let nbr_start = shell_offsets[s_lo];
+            let nbr_end = shell_offsets[s_hi + 1];
+            let c_start = shell_offsets[s];
+            let c_end = shell_offsets[s + 1];
+            for idx in c_start..c_end {
+                let p = cells[idx].pos;
+                let mut min_d2 = f64::INFINITY;
+                for (k, other) in cells[nbr_start..nbr_end].iter().enumerate() {
+                    let other_idx = nbr_start + k;
+                    if other_idx == idx {
+                        continue;
+                    }
+                    let dx = p[0] - other.pos[0];
+                    let dy = p[1] - other.pos[1];
+                    let dz = p[2] - other.pos[2];
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 < min_d2 {
+                        min_d2 = d2;
+                    }
+                }
+                // (0.5 * d_min)^2 = 0.25 * d_min^2; use 0.249999 margin for float safety
+                cells[idx].half_min_nbr_dist_sq = if min_d2.is_finite() {
+                    0.249_999 * min_d2
+                } else {
+                    0.0
+                };
+            }
+        }
 
         let mean_cell_radius_kpc = if cells.is_empty() {
             1.0
         } else {
             cells.iter().map(|c| c.cell_radius_kpc).sum::<f64>() / (cells.len() as f64)
         };
+        let inv_dr = (n_shells as f64) / (r_out - r_in).max(1.0e-9);
 
         Self {
             cells,
             shell_offsets,
+            shell_r_min,
+            shell_r_max,
             n_shells,
             r_inner_kpc: r_in,
+            #[cfg(test)]
             r_outer_kpc: r_out,
+            inv_dr,
             mean_cell_radius_kpc,
         }
     }
 
-    /// Find the nearest unstructured Voronoi cell to `pos` by searching the local and adjacent radial shells.
+    /// Find the nearest unstructured Voronoi cell to `pos` by searching the local and adjacent radial shells,
+    /// using an optional `hint_cell` (previous photon cell) for O(1) containment fast-path and exact
+    /// monotonic `z_u = cos(theta)` band pruning within each Fibonacci-sphere shell.
     #[inline]
-    fn locate_cell(&self, pos: [f64; 3], r_kpc: f64) -> usize {
+    fn locate_cell_hint(&self, pos: [f64; 3], r_kpc: f64, hint_cell: Option<usize>) -> usize {
+        let s_raw = ((r_kpc - self.r_inner_kpc) * self.inv_dr).floor() as isize;
+        let s = s_raw.clamp(0, (self.n_shells as isize) - 1) as usize;
+        let s_lo = s.saturating_sub(1);
+        let s_hi = (s + 1).min(self.n_shells - 1);
+
+        let range_start = self.shell_offsets[s_lo];
+        let range_end = self.shell_offsets[s_hi + 1];
+
+        let mut best_idx = range_start;
+        let mut best_d2 = f64::INFINITY;
+
+        // O(1) fast path: check previous cell first via triangle-inequality Voronoi containment
+        if let Some(hint) = hint_cell {
+            if hint >= range_start && hint < range_end {
+                let c = &self.cells[hint];
+                let dx = pos[0] - c.pos[0];
+                let dy = pos[1] - c.pos[1];
+                let dz = pos[2] - c.pos[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 < c.half_min_nbr_dist_sq {
+                    return hint;
+                }
+                best_idx = hint;
+                best_d2 = d2;
+            }
+        }
+
+        // Seed tight upper bound from the nearest z_u slot in shell `s`
+        let inv_r = 1.0 / r_kpc.max(1.0e-9);
+        let z_u_est = (pos[2] * inv_r).clamp(-1.0, 1.0);
+        let s_start = self.shell_offsets[s];
+        let s_count = self.shell_offsets[s + 1] - s_start;
+        if s_count > 0 {
+            let j_est = (((1.0 - z_u_est) * 0.5 * (s_count as f64) - 0.5).round() as isize)
+                .clamp(0, (s_count as isize) - 1) as usize;
+            let idx = s_start + j_est;
+            let c = &self.cells[idx];
+            let dx = pos[0] - c.pos[0];
+            let dy = pos[1] - c.pos[1];
+            let dz = pos[2] - c.pos[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_idx = idx;
+            }
+        }
+
+        // Exact z_u-band search over shells s_lo..=s_hi using monotonic Fibonacci-sphere ordering
+        for sh in s_lo..=s_hi {
+            let sh_start = self.shell_offsets[sh];
+            let sh_end = self.shell_offsets[sh + 1];
+            let count = sh_end - sh_start;
+            if count == 0 {
+                continue;
+            }
+            let best_d = best_d2.sqrt();
+            let z_hi = pos[2] + best_d;
+            let z_lo = pos[2] - best_d;
+            let r_min = self.shell_r_min[sh];
+            let r_max = self.shell_r_max[sh];
+            let z_u_hi = (if z_hi >= 0.0 { z_hi / r_min } else { z_hi / r_max }).clamp(-1.0, 1.0);
+            let z_u_lo = (if z_lo >= 0.0 { z_lo / r_max } else { z_lo / r_min }).clamp(-1.0, 1.0);
+            let cf = count as f64;
+            let j_min = (((1.0 - z_u_hi) * 0.5 * cf - 0.5).floor() as isize - 1)
+                .clamp(0, (count as isize) - 1) as usize;
+            let j_max = (((1.0 - z_u_lo) * 0.5 * cf - 0.5).ceil() as isize + 1)
+                .clamp(0, (count as isize) - 1) as usize;
+
+            let slice = &self.cells[sh_start + j_min..=sh_start + j_max];
+            for (off, cell) in slice.iter().enumerate() {
+                let dz = pos[2] - cell.pos[2];
+                let dz2 = dz * dz;
+                if dz2 >= best_d2 {
+                    continue;
+                }
+                let dx = pos[0] - cell.pos[0];
+                let dy = pos[1] - cell.pos[1];
+                let d2 = dx * dx + dy * dy + dz2;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_idx = sh_start + j_min + off;
+                }
+            }
+        }
+        best_idx
+    }
+
+    #[cfg(test)]
+    fn locate_cell_bruteforce(&self, pos: [f64; 3], r_kpc: f64) -> usize {
         let dr = (self.r_outer_kpc - self.r_inner_kpc) / (self.n_shells as f64);
         let s_raw = ((r_kpc - self.r_inner_kpc) / dr).floor() as isize;
         let s = s_raw.clamp(0, (self.n_shells as isize) - 1) as usize;
         let s_lo = s.saturating_sub(1);
         let s_hi = (s + 1).min(self.n_shells - 1);
-
         let start = self.shell_offsets[s_lo];
         let end = self.shell_offsets[s_hi + 1];
-
         let mut best_idx = start;
         let mut best_d2 = f64::INFINITY;
         for (i, cell) in self.cells[start..end].iter().enumerate() {
@@ -902,6 +1054,7 @@ fn trace_photon_packet(
 
     let mut tau_target = -rng.next_f64_open().ln();
     let mut tau_accum = 0.0;
+    let mut last_cell: Option<usize> = None;
 
     for _step in 0..MAX_CELL_STEPS_PER_PHOTON {
         let r = (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt();
@@ -936,10 +1089,12 @@ fn trace_photon_packet(
             pos[0] += ds_in * dir[0];
             pos[1] += ds_in * dir[1];
             pos[2] += ds_in * dir[2];
+            last_cell = None;
             continue;
         }
 
-        let cell_idx = mesh.locate_cell(pos, r);
+        let cell_idx = mesh.locate_cell_hint(pos, r, last_cell);
+        last_cell = Some(cell_idx);
         let cell = &mesh.cells[cell_idx];
         cells_traversed += 1;
 
@@ -1870,5 +2025,38 @@ mod tests {
         let py = build_thor_python_script(&req);
         assert!(py.contains("\"line\": \"civ\""));
         assert!(!py.contains("\"resonant_line\""));
+    }
+
+    #[test]
+    fn perf_b19_locate_cell_hint_matches_bruteforce_exactly() {
+        let req = ThorToolkitRequest {
+            n_voronoi_cells: 1024,
+            ..Default::default()
+        };
+        let mesh = VoronoiHaloMesh::build(&req);
+        let mut rng = SplitMix64::new(0xCAFE_BABE_1234_5678);
+        let mut prev_cell: Option<usize> = None;
+        for step in 0..1000 {
+            let dir = rng.next_unit_vec();
+            let r = req.r_inner_kpc + rng.next_f64_open() * (req.r_outer_kpc - req.r_inner_kpc);
+            let pos = [r * dir[0], r * dir[1], r * dir[2]];
+            let exact = mesh.locate_cell_bruteforce(pos, r);
+            let fast_no_hint = mesh.locate_cell_hint(pos, r, None);
+            let fast_with_hint = mesh.locate_cell_hint(pos, r, prev_cell);
+            assert_eq!(fast_no_hint, exact, "no-hint mismatch at step {step}");
+            assert_eq!(fast_with_hint, exact, "with-hint mismatch at step {step}");
+            // Also test small perturbation inside the same cell to exercise O(1) fast path
+            let eps = 0.01 * mesh.cells[exact].cell_radius_kpc;
+            let pos_near = [pos[0] + eps, pos[1] - eps, pos[2] + 0.5 * eps];
+            let r_near = (pos_near[0] * pos_near[0]
+                + pos_near[1] * pos_near[1]
+                + pos_near[2] * pos_near[2])
+            .sqrt();
+            assert_eq!(
+                mesh.locate_cell_hint(pos_near, r_near, Some(exact)),
+                mesh.locate_cell_bruteforce(pos_near, r_near)
+            );
+            prev_cell = Some(exact);
+        }
     }
 }
