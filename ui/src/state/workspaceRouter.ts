@@ -103,7 +103,7 @@ export function parseWorkspaceFromSearch(
   if (!search) return 'cgm';
   try {
     const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
-    const raw = params.get('workspace') ?? params.get('ws');
+    const raw = params.get('workspace') ?? params.get('ws') ?? params.get('tab');
     return normalizeWorkspaceId(raw) ?? 'cgm';
   } catch {
     return 'cgm';
@@ -119,8 +119,7 @@ export function isPopoutSearch(
     const popoutRaw = (params.get('popout') ?? '').trim().toLowerCase();
     if (popoutRaw === '0' || popoutRaw === 'false' || popoutRaw === 'no') return false;
     if (popoutRaw === '1' || popoutRaw === 'true' || popoutRaw === 'yes') return true;
-    const wsRaw = params.get('workspace') ?? params.get('ws');
-    return normalizeWorkspaceId(wsRaw) !== null;
+    return false;
   } catch {
     return false;
   }
@@ -163,6 +162,7 @@ export function buildMainWindowUrl(
     const url = new URL(baseHref);
     url.searchParams.delete('workspace');
     url.searchParams.delete('ws');
+    url.searchParams.delete('tab');
     url.searchParams.delete('popout');
     url.searchParams.delete('toolkit');
     url.searchParams.delete('tk');
@@ -173,6 +173,7 @@ export function buildMainWindowUrl(
     const params = new URLSearchParams(queryPart ?? '');
     params.delete('workspace');
     params.delete('ws');
+    params.delete('tab');
     params.delete('popout');
     params.delete('toolkit');
     params.delete('tk');
@@ -216,6 +217,7 @@ export function buildToolkitUrl(
     const url = new URL(baseHref);
     url.searchParams.delete('workspace');
     url.searchParams.delete('ws');
+    url.searchParams.delete('tab');
     url.searchParams.delete('popout');
     url.searchParams.delete('tk');
     url.searchParams.set('toolkit', cleanId);
@@ -226,6 +228,7 @@ export function buildToolkitUrl(
     const params = new URLSearchParams(queryPart ?? '');
     params.delete('workspace');
     params.delete('ws');
+    params.delete('tab');
     params.delete('popout');
     params.delete('tk');
     params.set('toolkit', cleanId);

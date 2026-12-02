@@ -5334,6 +5334,10 @@ function attachPartType3DLayer(v) {
   const smbhPoint = new T.Points(smbhGeo, smbhMat);
   smbhPoint.renderOrder = 7;
   smbhPoint.frustumCulled = false;
+  smbhPoint.onBeforeRender = (r) => {
+    const prNow = r && typeof r.getPixelRatio === "function" ? r.getPixelRatio() : 1;
+    smbhMat.uniforms.uSize.value = 26 * prNow;
+  };
   smbhMarkerGroup.add(smbhPoint);
 
   const { Xv, Yv } = computeDiskBasis(v);
@@ -5554,9 +5558,14 @@ function rebuildSubset3DVisuals() {
       }`,
     glslVersion: T.GLSL3,
   });
+  const baseSubsetSize = isIsolate ? 13.5 : 10.5;
   subsetPointsObj = new T.Points(geo, mat);
   subsetPointsObj.renderOrder = 6;
   subsetPointsObj.frustumCulled = false;
+  subsetPointsObj.onBeforeRender = (r) => {
+    const prNow = r && typeof r.getPixelRatio === "function" ? r.getPixelRatio() : 1;
+    mat.uniforms.uSize.value = baseSubsetSize * prNow;
+  };
   grp.add(subsetPointsObj);
 
   if (Array.isArray(subsetState.bboxKpc) && subsetState.bboxKpc.length === 6) {
