@@ -116,10 +116,6 @@ impl AthenaProblemPreset {
             Self::SedovTaylorBlast | Self::KelvinHelmholtz => 2,
         }
     }
-
-    pub fn is_mhd_default(self) -> bool {
-        matches!(self, Self::BrioWuMhd)
-    }
 }
 
 /// Approximate Riemann solver selection.

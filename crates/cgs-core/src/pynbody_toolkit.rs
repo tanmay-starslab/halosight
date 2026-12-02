@@ -62,14 +62,7 @@ pub const PYNBODY_TANGOS_BIBTEX: &str = r#"@MISC{Pontzen2013ascl.soft05002P,
 }"#;
 
 /// Clamp `val` into `[min, max]`, substituting `fallback` if `val` is NaN or infinite.
-#[inline]
-fn finite_clamp(val: f64, min: f64, max: f64, fallback: f64) -> f64 {
-    if val.is_finite() {
-        val.clamp(min, max)
-    } else {
-        fallback.clamp(min, max)
-    }
-}
+use crate::math_util::finite_clamp;
 
 /// Supported simulation snapshot formats handled by `pynbody.load`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

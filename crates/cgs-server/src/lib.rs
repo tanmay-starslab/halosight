@@ -4,6 +4,7 @@ pub mod agama_toolkit_api;
 pub mod agent_orchestrator;
 pub mod agn_smbh_api;
 pub mod ai_workspace;
+pub mod api_helpers;
 pub mod arepo_sublink_toolkit_api;
 pub mod athena_toolkit_api;
 pub mod backends_api;
@@ -110,12 +111,14 @@ pub mod halotools_toolkit_api;
 pub mod universal_import_api;
 pub mod upstream_dynamics_api;
 pub mod upstream_runner;
+pub mod upstream_spec_api;
 pub mod vo_api;
 pub mod voigt_api;
 pub mod voigtfit_toolkit_api;
 pub mod xray_binary_api;
 pub mod xray_maps_api;
 pub mod xrism_sz_api;
+pub mod yt_workbench_api;
 pub mod routes_hosted;
 pub mod routes_labs;
 pub mod routes_simulation;
@@ -1575,7 +1578,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/notebook/snippets",
             get(jupyter_bridge::notebook_snippets_handler),
         )
-        // Opt-In Local Terminal & CLI Workbench
+        // Opt-In Local Terminal & Interactive Science Terminal Workbench (Phase B / Phase C1)
         .route(
             "/api/terminal/status",
             get(terminal_api::terminal_status_handler),
@@ -1583,6 +1586,30 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/terminal/exec",
             post(terminal_api::terminal_exec_handler),
+        )
+        .route(
+            "/api/terminal/sessions",
+            get(terminal_api::list_sessions_handler).post(terminal_api::create_session_handler),
+        )
+        .route(
+            "/api/terminal/sessions/{id}",
+            delete(terminal_api::delete_session_handler),
+        )
+        .route(
+            "/api/terminal/sessions/{id}/exec",
+            post(terminal_api::session_exec_handler),
+        )
+        .route(
+            "/api/terminal/sessions/{id}/output",
+            get(terminal_api::session_output_handler),
+        )
+        .route(
+            "/api/terminal/sessions/{id}/cancel",
+            post(terminal_api::session_cancel_handler),
+        )
+        .route(
+            "/api/terminal/sessions/{id}/clear",
+            post(terminal_api::session_clear_handler),
         )
         // Toolkits: Bagpipes Dual-Engine Spectro-Photometric Galaxy Studio
         .route("/api/toolkits/bagpipes/run", post(bagpipes_run_handler))
@@ -1671,6 +1698,23 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/trident-yt/run",
             post(trident_yt_api::trident_yt_run_handler),
         )
+        // Phase B1: Full Native yt Workbench GUI
+        .route(
+            "/api/yt-workbench/status",
+            get(yt_workbench_api::yt_workbench_status_handler),
+        )
+        .route(
+            "/api/yt-workbench/browse",
+            get(yt_workbench_api::yt_workbench_browse_handler),
+        )
+        .route(
+            "/api/yt-workbench/load",
+            post(yt_workbench_api::yt_workbench_load_handler),
+        )
+        .route(
+            "/api/yt-workbench/execute",
+            post(yt_workbench_api::yt_workbench_execute_handler),
+        )
         // External Astronomy Toolkits: SWIFT / swiftsimio Cosmological SPH Studio
         .route(
             "/api/toolkits/swift/status",
@@ -1751,6 +1795,19 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/rbcodes/run",
             post(rbcodes_toolkit_api::rbcodes_run_handler),
+        )
+        // Phase B2: Real Upstream Absorption Spectroscopy Pipeline Wrapper
+        .route(
+            "/api/upstream-spec/status",
+            get(upstream_spec_api::upstream_spec_status_handler),
+        )
+        .route(
+            "/api/upstream-spec/load-spectrum",
+            post(upstream_spec_api::upstream_spec_load_spectrum_handler),
+        )
+        .route(
+            "/api/upstream-spec/run-step",
+            post(upstream_spec_api::upstream_spec_run_step_handler),
         )
         // External Astronomy Toolkits: galax (GalacticDynamics/galax) Differentiable Galactic Dynamics
         .route(

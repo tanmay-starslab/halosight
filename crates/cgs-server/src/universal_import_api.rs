@@ -6,6 +6,7 @@
 //! - `POST /api/import/load`: Apply user-confirmed `SchemaMapping` + `UnitConversionSpec`,
 //!   build validated `GasSnapshot`, and install it live into the active 3D Studio session.
 
+use crate::api_helpers::sanitized_file_label;
 use crate::AppState;
 use axum::{
     body::Bytes,
@@ -51,14 +52,6 @@ fn is_extensionless_enzo_param_name(path: &Path) -> bool {
         return false;
     };
     !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn sanitized_file_label(path: &Path) -> String {
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("file")
-        .to_string()
 }
 
 /// Strictly validate a user-supplied local dataset path before reading:

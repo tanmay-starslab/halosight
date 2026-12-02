@@ -1,4 +1,5 @@
 import type { FieldId, LayoutMode, ScaleId, SpectraViewMode, ThemeMode } from '../types';
+import { isValidTheme } from './store';
 
 export type WorkspaceCameraPreset = 'face-on' | 'edge-on' | 'iso' | 'reset';
 
@@ -85,10 +86,6 @@ function isValidLayoutMode(v: unknown): v is LayoutMode {
 
 function isValidRightTab(v: unknown): v is SpectraViewMode {
   return v === 'spectra' || v === 'analysis' || v === 'detectability';
-}
-
-function isValidTheme(v: unknown): v is ThemeMode {
-  return v === 'dark' || v === 'light';
 }
 
 function isValidCameraPreset(v: unknown): v is WorkspaceCameraPreset {

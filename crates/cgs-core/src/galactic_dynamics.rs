@@ -24,7 +24,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 /// Gravitational constant in Galactocentric units: kpc (km/s)^2 M_sun^-1.
-pub const G_GALDYN: f64 = 4.300_91e-6;
+pub const G_GALDYN: f64 = crate::cosmology::G_KPC_KMS2_MSUN;
 
 /// Velocity-to-length/time conversion: 1 km/s = 1.0227121650537077 kpc / Gyr.
 /// Rescaling time to `tau = t_gyr * KMS_TO_KPC_PER_GYR` produces an exact
@@ -1618,9 +1618,7 @@ pub fn format_galactic_dynamics_csv(result: &GalacticDynamicsResult) -> String {
     out
 }
 
-fn escape_latex_cell(s: &str) -> String {
-    crate::vo_interop::escape_latex(s)
-}
+use crate::text_util::escape_latex as escape_latex_cell;
 
 /// Format a publication-ready AASTeX `deluxetable*` summarizing orbital elements and Gaia DR3 benchmarks.
 pub fn format_galactic_dynamics_apj_latex(result: &GalacticDynamicsResult) -> String {

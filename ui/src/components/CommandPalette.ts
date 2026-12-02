@@ -141,6 +141,7 @@ export interface CommandPaletteActions {
   onOpenFrbTomography?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenUpstreamSpecPipeline?: () => void;
   onOpenBlindFinder?: () => void;
   onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
@@ -231,6 +232,7 @@ export interface CommandPaletteActions {
   onOpenSkirtToolkit?: () => void;
   onOpenSwiftToolkit?: () => void;
   onOpenTridentYtToolkit?: () => void;
+  onOpenYtWorkbenchToolkit?: () => void;
   onOpenVoigtfitToolkit?: () => void;
   onOpenVpfitToolkit?: () => void;
   onOpenXspecToolkit?: () => void;
@@ -1146,6 +1148,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Upstream Absorption Spectroscopy Pipeline (FITS / ASCII)',
+      '5-step real spectrum pipeline: Load FITS/ASCII, Continuum, linetools Line ID, VoigtFit/rbcodes/Trident/PIANISTpy, Export',
+      'upstream spectroscopy pipeline fits x1d spec1d ascii hdf5 trident linetools voigtfit rbcodes pyigm pianistpy continuum aodm voigt',
+      32,
+      () => this.extraActions.onOpenUpstreamSpecPipeline?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'galax Differentiable Galactic Dynamics Toolkit',
       'Dual-Engine Toolkit — Symplectic Yoshida4/Leapfrog orbits, Chen+25/Fardal+15 streams & forward-mode JAX gradients',
       'galax toolkit dual engine jax autodiff jacfwd yoshida4 leapfrog symplectic tidal stream chen25 fardal15',
@@ -1403,6 +1414,15 @@ export class CommandPalette {
       'trident yt toolkit dual engine synthetic spectra absorption ray cgm salsa cos hires',
       32,
       () => this.extraActions.onOpenTridentYtToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Native yt Workbench GUI',
+      'Persistent yt.load() Dataset Browser, Container and cut_region Builder, unyt Derived Fields & 6-Mode Plotter',
+      'yt unyt workbench native enzo arepo gizmo ramses flash athena gadget nyx slice projection phase profile cut_region',
+      32,
+      () => this.extraActions.onOpenYtWorkbenchToolkit?.(),
     );
     this.pushItem(
       items,

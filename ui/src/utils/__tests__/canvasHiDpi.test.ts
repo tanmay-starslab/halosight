@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import {
+  bindHiDpiCanvasResize,
   getCappedDpr,
   isValidImageDataDimensions,
   observeElementResize,
@@ -251,6 +252,70 @@ describe('canvasHiDpi utilities', () => {
       assert.equal(ro, null);
     } finally {
       if (origRO !== undefined) g.ResizeObserver = origRO;
+    }
+  });
+
+  it('bindHiDpiCanvasResize observes, supports debouncing, and disconnects idempotently', () => {
+    const g = globalThis as Record<string, unknown>;
+    const origRO = g.ResizeObserver;
+    const origWindow = g.window;
+
+    let observedTarget: Element | null = null;
+    let disconnectCount = 0;
+    let triggerResize: (() => void) | null = null;
+    let scheduledFn: (() => void) | null = null;
+    let clearedCount = 0;
+
+    class FakeResizeObserver {
+      private cb: () => void;
+      constructor(cb: () => void) {
+        this.cb = cb;
+      }
+      observe(el: Element): void {
+        observedTarget = el;
+        triggerResize = () => this.cb();
+      }
+      disconnect(): void {
+        disconnectCount += 1;
+      }
+    }
+
+    g.ResizeObserver = FakeResizeObserver;
+    g.window = {
+      setTimeout: (fn: () => void) => {
+        scheduledFn = fn;
+        return 7;
+      },
+      clearTimeout: () => {
+        clearedCount += 1;
+      },
+    };
+
+    try {
+      const fakeCanvas = {} as HTMLCanvasElement;
+      let redraws = 0;
+      const dispose = bindHiDpiCanvasResize(fakeCanvas, () => {
+        redraws += 1;
+      }, { debounceMs: 50 });
+
+      assert.equal(observedTarget, fakeCanvas);
+      assert.ok(triggerResize);
+      (triggerResize as () => void)();
+      (triggerResize as () => void)();
+      assert.equal(clearedCount, 1);
+      assert.equal(redraws, 0);
+      assert.ok(scheduledFn);
+      (scheduledFn as () => void)();
+      assert.equal(redraws, 1);
+
+      dispose();
+      dispose(); // idempotent
+      assert.equal(disconnectCount, 1);
+    } finally {
+      if (origRO === undefined) delete g.ResizeObserver;
+      else g.ResizeObserver = origRO;
+      if (origWindow === undefined) delete g.window;
+      else g.window = origWindow;
     }
   });
 });

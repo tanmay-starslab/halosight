@@ -1441,20 +1441,7 @@ pub fn run_lenstronomy_toolkit(
     })
 }
 
-/// Sanitize a detected version string so only safe ASCII version characters are emitted.
-fn sanitize_version_string(raw: &str) -> Option<String> {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'))
-        .take(32)
-        .collect();
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned)
-    }
-}
+use crate::text_util::sanitize_version_string;
 
 /// Probe a single Python candidate within the shared deadline, killing and reaping on timeout.
 fn probe_candidate_bounded(candidate: &str, deadline: Instant) -> Option<(bool, Option<String>)> {

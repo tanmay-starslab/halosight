@@ -13,6 +13,7 @@ import {
 } from './Observatory2DInspector';
 
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
+import { prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 export type RadioSourceId = 'demo_cgm_disk' | 'demo_icm_halo' | 'active';
 export type RadioBandId = 'lofar_150mhz' | 'vla_meerkat_1400mhz' | 'ska_10ghz';
@@ -904,19 +905,9 @@ export class RadioObservatoryModal {
   }
 
   private drawRadioMap(): void {
-    const canvas = this.mapCanvasEl;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width < 10 || rect.height < 10) return;
-
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(rect.width * dpr);
-    canvas.height = Math.round(rect.height * dpr);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.scale(dpr, dpr);
-
-    const W = rect.width;
-    const H = rect.height;
+    const setup = prepareHiDpiCanvas(this.mapCanvasEl, { minSize: 10 });
+    if (!setup) return;
+    const { ctx, w: W, h: H } = setup;
     const isLight = store.get().theme === 'light';
     const cvd = store.get().colorblindSafe;
 
@@ -1160,19 +1151,9 @@ export class RadioObservatoryModal {
   }
 
   private drawHiSpectrum(): void {
-    const canvas = this.hiCanvasEl;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width < 10 || rect.height < 10) return;
-
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(rect.width * dpr);
-    canvas.height = Math.round(rect.height * dpr);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.scale(dpr, dpr);
-
-    const W = rect.width;
-    const H = rect.height;
+    const setup = prepareHiDpiCanvas(this.hiCanvasEl, { minSize: 10 });
+    if (!setup) return;
+    const { ctx, w: W, h: H } = setup;
     const isLight = store.get().theme === 'light';
     const cvd = store.get().colorblindSafe;
 
@@ -1354,19 +1335,9 @@ export class RadioObservatoryModal {
   }
 
   private drawBtfrPlot(): void {
-    const canvas = this.btfrCanvasEl;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width < 10 || rect.height < 10) return;
-
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(rect.width * dpr);
-    canvas.height = Math.round(rect.height * dpr);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.scale(dpr, dpr);
-
-    const W = rect.width;
-    const H = rect.height;
+    const setup = prepareHiDpiCanvas(this.btfrCanvasEl, { minSize: 10 });
+    if (!setup) return;
+    const { ctx, w: W, h: H } = setup;
     const isLight = store.get().theme === 'light';
     const cvd = store.get().colorblindSafe;
 

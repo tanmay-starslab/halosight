@@ -7,6 +7,8 @@ import { iconSvg } from './IconSprite';
 
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
+import { fmtSciHtml as fmtSci } from '../utils/safeFormat';
+export { fmtSci };
 export type CigalePresetId =
   | 'star_forming_spiral'
   | 'ulirg_starburst'
@@ -193,7 +195,6 @@ export const PRESET_DEFAULTS: Record<CigalePresetId, CigaleParams> = {
   },
 };
 
-
 interface CigalePlotPalette {
   bg: string;
   grid: string;
@@ -258,13 +259,6 @@ function toSuperscript(n: number): string {
     .split('')
     .map((ch) => map[ch] ?? ch)
     .join('');
-}
-
-export function fmtSci(val: number, digits = 2): string {
-  if (!Number.isFinite(val) || val <= 0) return '0';
-  const exp = Math.floor(Math.log10(val));
-  const mant = val / Math.pow(10, exp);
-  return `${mant.toFixed(digits)} × 10<sup>${exp}</sup>`;
 }
 
 export function fmtFluxMjy(val: number): string {

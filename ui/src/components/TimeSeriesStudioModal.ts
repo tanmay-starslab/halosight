@@ -1568,7 +1568,7 @@ export class TimeSeriesStudioModal {
     if (!ctx) return;
 
     ctx.save();
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = '#070910';
     ctx.fillRect(0, 0, cssW, cssH);
 
@@ -1816,7 +1816,7 @@ export class TimeSeriesStudioModal {
       if (!ctx) continue;
 
       ctx.save();
-      ctx.scale(dpr, dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
 
       const padL = 42;

@@ -7,6 +7,8 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { UI_SANS } from '../utils/typography';
 
+import { fmtSciHtml } from '../utils/safeFormat';
+export { fmtSciHtml };
 export type ArepoSublinkPresetId =
   | 'tng50_mw_analog'
   | 'tng100_quenched_elliptical'
@@ -239,12 +241,6 @@ export function isValidArepoPreset(raw: string | null | undefined): raw is Arepo
 }
 
 /** Finite-safe scientific notation formatter for HTML KPIs. */
-export function fmtSciHtml(val: number, digits = 2): string {
-  if (!Number.isFinite(val) || val <= 0) return '0';
-  const exp = Math.floor(Math.log10(val));
-  const mant = val / 10 ** exp;
-  return `${mant.toFixed(digits)} × 10<sup>${exp}</sup>`;
-}
 
 /** Finite-safe fixed-precision formatter returning "--" on NaN/Inf. */
 export function fmtFixed(val: number, digits = 2, suffix = ''): string {
