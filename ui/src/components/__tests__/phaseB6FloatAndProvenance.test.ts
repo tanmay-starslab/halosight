@@ -461,6 +461,134 @@ describe('Phase B6: Multi-Toolkit Floating Windows & Live Provenance Pill', () =
     });
     assert.deepEqual(openedSettingsFor, ['cloudy']);
   });
+
+  it('resolves multi-package toolkits per package before aggregating and publishes cache resets cleanly', () => {
+    const multiPayload = makeMockPayload({
+      modes: { trident: 'preview' },
+      packages: [
+        {
+          id: 'trident',
+          name: 'Trident',
+          toolkit_id: 'trident-yt',
+          category: 'CGM & Spectroscopy',
+          kind: 'python',
+          import_name: 'trident',
+          pip_package: 'trident',
+          installed: true,
+          version: '1.2.0',
+          install_cmd: 'pip install trident',
+          mode: 'preview',
+          effective_mode: 'preview',
+        },
+        {
+          id: 'yt',
+          name: 'yt',
+          toolkit_id: 'trident-yt',
+          category: 'CGM & Spectroscopy',
+          kind: 'python',
+          import_name: 'yt',
+          pip_package: 'yt',
+          installed: true,
+          version: '4.3.1',
+          install_cmd: 'pip install yt',
+          mode: 'auto',
+          effective_mode: 'upstream',
+        },
+      ],
+    });
+
+    // Forcing trident to preview while yt stays auto still reports Native Upstream using yt
+    const withYtNative = resolveToolkitBackendProvenance('trident-yt', multiPayload, {
+      trident: 'preview',
+    });
+    assert.equal(withYtNative.kind, 'native');
+    assert.equal(withYtNative.label, 'Native Upstream');
+    assert.equal(withYtNative.version, '4.3.1');
+
+    // Uninstalled trident forced to upstream + installed yt forced to preview must NOT report Native Upstream
+    const mixedPayload = makeMockPayload({
+      packages: [
+        {
+          id: 'trident',
+          name: 'Trident',
+          toolkit_id: 'trident-yt',
+          category: 'CGM & Spectroscopy',
+          kind: 'python',
+          import_name: 'trident',
+          pip_package: 'trident',
+          installed: false,
+          version: null,
+          install_cmd: 'pip install trident',
+          mode: 'upstream',
+          effective_mode: 'preview',
+        },
+        {
+          id: 'yt',
+          name: 'yt',
+          toolkit_id: 'trident-yt',
+          category: 'CGM & Spectroscopy',
+          kind: 'python',
+          import_name: 'yt',
+          pip_package: 'yt',
+          installed: true,
+          version: '4.3.1',
+          install_cmd: 'pip install yt',
+          mode: 'preview',
+          effective_mode: 'preview',
+        },
+      ],
+    });
+    const mixedProv = resolveToolkitBackendProvenance('trident-yt', mixedPayload, {
+      trident: 'upstream',
+      yt: 'preview',
+    });
+    assert.equal(mixedProv.kind, 'preview');
+    assert.equal(mixedProv.label, 'Built-in Preview');
+    assert.equal(mixedProv.mode, 'preview');
+
+    // Toolkit-level preview override applies to all packages in the toolkit
+    const toolkitOverride = resolveToolkitBackendProvenance('trident-yt', multiPayload, {
+      'trident-yt': 'preview',
+    });
+    assert.equal(toolkitOverride.kind, 'preview');
+    assert.equal(toolkitOverride.mode, 'preview');
+
+    // Mutating the original payload object after setCachedBackendsStatus must not corrupt the cache
+    const mutablePayload = makeMockPayload({
+      modes: { cloudy: 'preview' },
+      packages: [
+        {
+          id: 'cloudy',
+          name: 'CLOUDY',
+          toolkit_id: 'cloudy',
+          category: 'Photoionization',
+          kind: 'cli',
+          import_name: 'cloudy',
+          pip_package: 'cloudy',
+          installed: true,
+          version: '23.01',
+          install_cmd: 'conda install cloudy',
+          mode: 'preview',
+          effective_mode: 'preview',
+        },
+      ],
+    });
+    setCachedBackendsStatus(mutablePayload);
+    const cloudyWin = openFloatingToolkitWindow('cloudy', mgr);
+    assert.ok(cloudyWin);
+    const cloudyCard = (cloudyWin.bodyEl as unknown as MiniElement).childNodes[0] as MiniElement;
+    assert.ok(cloudyCard.innerHTML.includes('data-provenance="preview"'));
+
+    // Mutating caller's object does not mutate cached copy
+    mutablePayload.modes = {};
+    mutablePayload.packages[0].mode = 'auto';
+    assert.equal(getCachedBackendsStatus()?.packages[0].mode, 'preview');
+
+    // Publishing the reset payload via setCachedBackendsStatus updates the floating window live
+    setCachedBackendsStatus(mutablePayload);
+    assert.ok(cloudyCard.innerHTML.includes('data-provenance="native"'));
+    assert.ok(cloudyCard.innerHTML.includes('Native Upstream'));
+  });
 });
 
 describe('Phase B6: LabsHubModal, main.ts, and UI Invariant Wiring', () => {
