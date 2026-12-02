@@ -103,6 +103,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "msaexp",
     "phoebe",
     "pianistpy",
+    "powderday",
     "ppxf",
     "prospector",
     "pyigm",
@@ -1284,6 +1285,20 @@ class CgsClient:
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("halox", body)
+
+    def powderday_status(self) -> dict[str, Any]:
+        """Query Dual-Engine Powderday/Firefly native dust-RT and optional Python bridge status."""
+        return self.toolkit_status("powderday")
+
+    def powderday_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine Powderday/Firefly 3D dust-RT, mock imaging, and Firefly full-spectrum inversion."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("powderday", body)
 
     def msaexp_status(self) -> dict[str, Any]:
         """Query Dual-Engine msaexp JWST NIRSpec MSA bridge readiness (`GET /api/toolkits/msaexp/status`)."""

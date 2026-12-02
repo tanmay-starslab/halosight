@@ -40,6 +40,7 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'swift',
   'pyigm',
   'pianistpy',
+  'powderday',
   'linetools',
   'thor',
 ] as const;
@@ -145,6 +146,9 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'pianistpy-toolkit': 'pianistpy',
   'pianistpy-studio': 'pianistpy',
   pianist: 'pianistpy',
+  'powderday-toolkit': 'powderday',
+  'powderday-firefly': 'powderday',
+  firefly: 'powderday',
   'linetools-toolkit': 'linetools',
   'thor-toolkit': 'thor',
   'thor-mcrt': 'thor',

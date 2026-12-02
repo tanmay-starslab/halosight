@@ -1028,6 +1028,7 @@ function bootstrap(): void {
   let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
   let openHaloxToolkit = (): void => {};
+  let openPowderdayToolkit = (): void => {};
   let openMsaexpToolkit = (_opts?: { popout?: boolean }): void => {};
   let openPyigmToolkit = (): void => {};
   let openPianistpyToolkit = (_opts?: { preset?: string }): void => {};
@@ -1593,6 +1594,15 @@ function bootstrap(): void {
     (m) =>
       new m.HaloxToolkitModal({
         onPopOut: () => popOutToolkit('halox'),
+      }),
+    lazyModalBase,
+  );
+  const powderdayToolkitModal = createLazyModal(
+    'powderdayToolkit',
+    () => import('./components/PowderdayToolkitModal'),
+    (m) =>
+      new m.PowderdayToolkitModal({
+        onPopOut: () => popOutToolkit('powderday'),
       }),
     lazyModalBase,
   );
@@ -3223,6 +3233,12 @@ function bootstrap(): void {
       case 'halox-jax':
         openHaloxToolkit();
         return true;
+      case 'powderday':
+      case 'powderday-toolkit':
+      case 'powderday-firefly':
+      case 'firefly':
+        openPowderdayToolkit();
+        return true;
       case 'msaexp':
       case 'msaexp-toolkit':
       case 'nirspec-msa':
@@ -4394,6 +4410,10 @@ function bootstrap(): void {
     void haloxToolkitModal.open();
   };
 
+  openPowderdayToolkit = () => {
+    void powderdayToolkitModal.open();
+  };
+
   openMsaexpToolkit = (opts?: { popout?: boolean }) => {
     void msaexpToolkitModal.open(opts);
   };
@@ -5487,6 +5507,7 @@ function bootstrap(): void {
       onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
       onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
       onOpenHaloxToolkit: () => openHaloxToolkit(),
+      onOpenPowderdayToolkit: () => openPowderdayToolkit(),
       onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
       onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
       onOpenThorToolkit: () => openThorToolkit(),
@@ -5598,6 +5619,7 @@ function bootstrap(): void {
     onOpenSwiftToolkit: () => openSwiftToolkit(),
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenHaloxToolkit: () => openHaloxToolkit(),
+    onOpenPowderdayToolkit: () => openPowderdayToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
     onOpenMsaexpToolkit: () => openMsaexpToolkit(),
     onOpenPyigmToolkit: () => openPyigmToolkit(),
