@@ -330,6 +330,7 @@ export class UniversalImporterModal {
   private unitPresets = new Map<UnitPresetId, UnitConversionSpec>();
   private activeSource: ActiveSourcePayload = { kind: 'demo', demo_id: 'swift_eagle' };
   private report: ImportInspectionReport | null = null;
+  private reportSource: ActiveSourcePayload | null = null;
   private currentMapping: SchemaMapping = {};
   private currentUnits: UnitConversionSpec | null = null;
   private busy = false;
@@ -402,7 +403,7 @@ export class UniversalImporterModal {
     this.busy = false;
     this.loadingSnapshot = false;
     if (this.loadBtnEl) {
-      this.loadBtnEl.disabled = !this.report;
+      this.loadBtnEl.disabled = !this.hasValidReportForActiveSource();
       this.loadBtnEl.textContent = 'Load into 3D Studio';
     }
     this.el.setAttribute('aria-hidden', 'true');
@@ -790,35 +791,55 @@ export class UniversalImporterModal {
     }
   }
 
-  private buildSourceBody(): Record<string, unknown> {
-    switch (this.activeSource.kind) {
+  private isSameSource(a: ActiveSourcePayload | null, b: ActiveSourcePayload): boolean {
+    if (!a || a.kind !== b.kind) return false;
+    switch (a.kind) {
       case 'demo':
-        return { demo_id: this.activeSource.demo_id };
+        return b.kind === 'demo' && a.demo_id === b.demo_id;
       case 'path':
-        return { path: this.activeSource.path };
+        return b.kind === 'path' && a.path === b.path;
       case 'text':
-        return { filename: this.activeSource.filename, content_text: this.activeSource.content_text };
+        return b.kind === 'text' && a.filename === b.filename && a.content_text === b.content_text;
+      case 'binary':
+        return b.kind === 'binary' && a.filename === b.filename && a.content_base64 === b.content_base64;
+    }
+  }
+
+  private hasValidReportForActiveSource(): boolean {
+    return this.report !== null && this.isSameSource(this.reportSource, this.activeSource);
+  }
+
+  private buildSourceBody(source: ActiveSourcePayload = this.activeSource): Record<string, unknown> {
+    switch (source.kind) {
+      case 'demo':
+        return { demo_id: source.demo_id };
+      case 'path':
+        return { path: source.path };
+      case 'text':
+        return { filename: source.filename, content_text: source.content_text };
       case 'binary':
         return {
-          filename: this.activeSource.filename,
-          content_base64: this.activeSource.content_base64,
+          filename: source.filename,
+          content_base64: source.content_base64,
         };
     }
   }
 
   private async runInspect(useOverrides: boolean): Promise<void> {
+    const targetSource = this.activeSource;
     this.inspectAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.inspectAbortCtrl = ctrl;
     const seq = ++this.inspectReqSeq;
-    const isCurrent = () => seq === this.inspectReqSeq && !ctrl.signal.aborted;
+    const isCurrent = () =>
+      seq === this.inspectReqSeq && !ctrl.signal.aborted && this.isSameSource(targetSource, this.activeSource);
 
     this.busy = true;
     this.loadBtnEl.disabled = true;
     this.setStatus('Fingerprinting format & computing pre-load diagnostics...', false);
 
     try {
-      const payload: Record<string, unknown> = this.buildSourceBody();
+      const payload: Record<string, unknown> = this.buildSourceBody(targetSource);
       if (useOverrides && this.currentUnits) {
         payload.mapping_override = this.currentMapping;
         payload.units_override = this.currentUnits;
@@ -840,6 +861,7 @@ export class UniversalImporterModal {
       const report = (await resp.json()) as ImportInspectionReport;
       if (!isCurrent()) return;
       this.report = report;
+      this.reportSource = targetSource;
       this.currentMapping = { ...report.suggested_mapping };
       this.currentUnits = { ...report.suggested_units };
 
@@ -855,7 +877,7 @@ export class UniversalImporterModal {
       if (seq === this.inspectReqSeq) {
         if (this.inspectAbortCtrl === ctrl) this.inspectAbortCtrl = null;
         this.busy = false;
-        this.loadBtnEl.disabled = !this.report || this.loadingSnapshot;
+        this.loadBtnEl.disabled = !this.hasValidReportForActiveSource() || this.loadingSnapshot;
       }
     }
   }
@@ -1162,8 +1184,9 @@ export class UniversalImporterModal {
   }
 
   private async loadIntoStudio(): Promise<void> {
-    if (this.loadingSnapshot || !this.report) return;
+    if (this.loadingSnapshot || !this.hasValidReportForActiveSource() || !this.report) return;
     const activeReport = this.report;
+    const targetSource = this.activeSource;
     this.loadAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.loadAbortCtrl = ctrl;
@@ -1177,7 +1200,7 @@ export class UniversalImporterModal {
 
     try {
       const payload: Record<string, unknown> = {
-        ...this.buildSourceBody(),
+        ...this.buildSourceBody(targetSource),
         mapping: this.currentMapping,
         units: this.currentUnits,
         dataset_name: activeReport.dataset_name,
@@ -1237,7 +1260,7 @@ export class UniversalImporterModal {
       if (seq === this.loadReqSeq) {
         if (this.loadAbortCtrl === ctrl) this.loadAbortCtrl = null;
         this.loadingSnapshot = false;
-        this.loadBtnEl.disabled = !this.report || this.busy;
+        this.loadBtnEl.disabled = !this.hasValidReportForActiveSource() || this.busy;
         this.loadBtnEl.textContent = 'Load into 3D Studio';
       }
     }

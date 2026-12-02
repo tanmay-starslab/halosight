@@ -996,31 +996,30 @@ export class AgentDashboardModal {
       ]);
       if (!isCurrent()) return;
 
-      const endpointResponses: Array<{ label: string; res: Response }> = [
-        { label: 'tasks', res: tasksRes },
-        { label: 'artifacts', res: artRes },
-        { label: 'skills', res: skillsRes },
-        { label: 'automations', res: autoRes },
-        { label: 'tools', res: toolsRes },
-      ];
-      const failedEndpoints = endpointResponses
-        .filter((e) => !e.res.ok)
-        .map((e) => `${e.label} (HTTP ${e.res.status})`);
+      const failedEndpoints: string[] = [];
+      const parseEndpointJson = async <T>(label: string, res: Response): Promise<T | null> => {
+        if (!res.ok) {
+          failedEndpoints.push(`${label} (HTTP ${res.status})`);
+          return null;
+        }
+        try {
+          return (await res.json()) as T;
+        } catch {
+          failedEndpoints.push(`${label} (invalid JSON)`);
+          return null;
+        }
+      };
 
       const [tasksData, artData, skillsData, autoData, manifestData] = await Promise.all([
-        tasksRes.ok ? (tasksRes.json().catch(() => null) as Promise<{ tasks?: AiTask[] } | null>) : Promise.resolve(null),
-        artRes.ok ? (artRes.json().catch(() => null) as Promise<{ artifacts?: AiArtifact[] } | null>) : Promise.resolve(null),
-        skillsRes.ok
-          ? (skillsRes.json().catch(() => null) as Promise<{ skills?: AiSkill[]; skills_dir?: string } | null>)
-          : Promise.resolve(null),
-        autoRes.ok
-          ? (autoRes.json().catch(() => null) as Promise<{ automations?: AiAutomation[] } | null>)
-          : Promise.resolve(null),
-        toolsRes.ok ? (toolsRes.json().catch(() => null) as Promise<AiToolsManifest | null>) : Promise.resolve(null),
+        parseEndpointJson<{ tasks?: AiTask[] }>('tasks', tasksRes),
+        parseEndpointJson<{ artifacts?: AiArtifact[] }>('artifacts', artRes),
+        parseEndpointJson<{ skills?: AiSkill[]; skills_dir?: string }>('skills', skillsRes),
+        parseEndpointJson<{ automations?: AiAutomation[] }>('automations', autoRes),
+        parseEndpointJson<AiToolsManifest>('tools', toolsRes),
       ]);
       if (!isCurrent()) return;
 
-      if (failedEndpoints.length === endpointResponses.length) {
+      if (failedEndpoints.length === 5) {
         this.errorBanner = `Workspace API request failed (${failedEndpoints.join(', ')}). Showing cached state.`;
       } else if (failedEndpoints.length > 0) {
         this.errorBanner = `Some workspace endpoints failed (${failedEndpoints.join(', ')}). Showing partial/cached state.`;

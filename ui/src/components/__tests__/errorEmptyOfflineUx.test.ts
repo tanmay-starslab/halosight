@@ -225,6 +225,7 @@ describe('w61a error, empty-state, offline UX, and async-race hardening', () => 
       suggested_units: {},
       diagnostics: { num_gas_cells: 1000, elapsed_ms: 5 },
     };
+    modal.reportSource = modal.activeSource;
     modal.currentMapping = {};
     modal.currentUnits = { preset: 'swift' };
     modal.busy = false;
@@ -261,6 +262,25 @@ describe('w61a error, empty-state, offline UX, and async-race hardening', () => 
         statusLog.some((s) => s.isError && s.msg.includes('Load failed: HTTP 503')),
         'loadIntoStudio must report HTTP 503 cleanly on non-JSON error body',
       );
+
+      // Switching to a different source whose inspect fails must keep loadBtnEl disabled
+      // and prevent loadIntoStudio from mixing source B with source A's report.
+      modal.activeSource = { kind: 'demo', demo_id: 'fire2_m12i' };
+      globalThis.fetch = (async () => makeNonJsonErrorResponse(502)) as typeof fetch;
+      await (modal as unknown as { runInspect: (useOverrides: boolean) => Promise<void> }).runInspect(false);
+      assert.equal(modal.busy, false);
+      assert.equal(
+        (modal.loadBtnEl as { disabled: boolean }).disabled,
+        true,
+        'loadBtnEl must remain disabled when inspecting a different source fails',
+      );
+      let loadCalled = false;
+      globalThis.fetch = (async () => {
+        loadCalled = true;
+        return makeNonJsonErrorResponse(500);
+      }) as typeof fetch;
+      await (modal as unknown as { loadIntoStudio: () => Promise<void> }).loadIntoStudio();
+      assert.equal(loadCalled, false, 'loadIntoStudio must refuse to load when report belongs to a different source');
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -368,6 +388,29 @@ describe('w61a error, empty-state, offline UX, and async-race hardening', () => 
       'partial non-2xx failure must populate errorBanner while preserving loaded tasks',
     );
     assert.equal((modal.tasks as unknown[]).length, 1);
+
+    // Case 3: HTTP 200 with malformed / non-JSON body must still surface in errorBanner
+    modal.fetchImpl = async (url: string) => {
+      if (url.endsWith('/api/ai/artifacts')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => {
+            throw new SyntaxError('Unexpected end of JSON input');
+          },
+          text: async () => '{truncated',
+        } as unknown as Response;
+      }
+      return makeJsonResponse({ tasks: [{ id: 't2' }], skills: [], automations: [], tools: [] }, true, 200);
+    };
+
+    await (modal as unknown as { refreshAll: () => Promise<void> }).refreshAll();
+    assert.match(
+      modal.errorBanner as string,
+      /Some workspace endpoints failed.*artifacts \(invalid JSON\)/,
+      'HTTP 200 with malformed JSON must populate errorBanner while preserving valid endpoints',
+    );
+    assert.equal((modal.tasks as Array<{ id: string }>)[0]?.id, 't2');
   });
 
   it('ScalingExplorerModal.openSubhaloDossier aborts stale dossier fetches and ignores late responses', async () => {
