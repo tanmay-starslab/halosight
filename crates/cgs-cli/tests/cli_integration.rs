@@ -1,0 +1,236 @@
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn cgs_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_cgs")
+}
+
+#[test]
+fn test_cli_bench_tabular_and_json() {
+    let tabular = Command::new(cgs_bin())
+        .args(["bench", "--cells", "256", "--resolution", "16"])
+        .output()
+        .expect("run cgs bench tabular");
+    assert!(
+        tabular.status.success(),
+        "cgs bench failed: {}",
+        String::from_utf8_lossy(&tabular.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&tabular.stdout);
+    assert!(stdout.contains("HaloSight"), "stdout: {stdout}");
+    assert!(stdout.contains("Derived Cache:"), "stdout: {stdout}");
+
+    let json_out = Command::new(cgs_bin())
+        .args(["bench", "--cells", "256", "--resolution", "16", "--json"])
+        .output()
+        .expect("run cgs bench --json");
+    assert!(
+        json_out.status.success(),
+        "cgs bench --json failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("valid JSON benchmark report");
+    assert_eq!(parsed["cells"], 256);
+    assert_eq!(parsed["voxelization"]["resolution"], 16);
+    assert_eq!(parsed["voigt"]["ions"], 16);
+}
+
+#[test]
+fn test_cli_raycast_negative_origin_and_direction_modes() {
+    // Regression test: negative leading coordinates must not be rejected by clap.
+    let tabular = Command::new(cgs_bin())
+        .args([
+            "raycast",
+            "--snapshot",
+            "demo-cgm",
+            "--demo-cells",
+            "512",
+            "--origin",
+            "-25,0,-200",
+            "--direction",
+            "-1,0,0",
+            "--length",
+            "200",
+        ])
+        .output()
+        .expect("run cgs raycast tabular with negative coords");
+    assert!(
+        tabular.status.success(),
+        "cgs raycast negative coords failed: {}",
+        String::from_utf8_lossy(&tabular.stderr)
+    );
+    let tab_stdout = String::from_utf8_lossy(&tabular.stdout);
+    assert!(tab_stdout.contains("OVI"), "stdout: {tab_stdout}");
+
+    let json_fit = Command::new(cgs_bin())
+        .args([
+            "raycast",
+            "--snapshot",
+            "demo-cgm",
+            "--demo-cells",
+            "512",
+            "--origin",
+            "-15,5,-150",
+            "--direction",
+            "0,0,1",
+            "--length",
+            "300",
+            "--fit",
+            "--json",
+        ])
+        .output()
+        .expect("run cgs raycast --fit --json");
+    assert!(
+        json_fit.status.success(),
+        "cgs raycast --fit --json failed: {}",
+        String::from_utf8_lossy(&json_fit.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_fit.stdout).expect("valid raycast JSON");
+    assert!(
+        parsed["spectra"].is_array() || parsed["ions"].is_array(),
+        "unexpected raycast JSON schema: {parsed}"
+    );
+}
+
+#[test]
+fn test_cli_raycast_and_demo_cells_validation_errors() {
+    // --demo-cells 0 rejected in raycast, radial-stats, and serve
+    for args in [
+        vec!["raycast", "--demo-cells", "0"],
+        vec!["raycast", "--demo-cells", "50000001"],
+        vec!["radial-stats", "--demo-cells", "0"],
+        vec!["serve", "--demo-cells", "0"],
+        vec!["raycast", "--demo-cells", "256", "--direction", "0,0,0"],
+    ] {
+        let out = Command::new(cgs_bin())
+            .args(&args)
+            .output()
+            .expect("run invalid cli invocation");
+        assert!(
+            !out.status.success(),
+            "expected failure for args {:?}, but succeeded with stdout: {}",
+            args,
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+#[test]
+fn test_cli_radial_stats_formats_and_invalid_ion() {
+    for (flag, needle) in [
+        (None, "OVI"),
+        (Some("--csv"), "b_min_kpc"),
+        (Some("--latex"), "\\begin{deluxetable}"),
+    ] {
+        let mut cmd = Command::new(cgs_bin());
+        cmd.args([
+            "radial-stats",
+            "--snapshot",
+            "demo-cgm",
+            "--demo-cells",
+            "512",
+            "--ion",
+            "OVI",
+            "--bins",
+            "0,75,150",
+            "--rays-per-bin",
+            "4",
+        ]);
+        if let Some(f) = flag {
+            cmd.arg(f);
+        }
+        let out = cmd.output().expect("run cgs radial-stats");
+        assert!(
+            out.status.success(),
+            "cgs radial-stats {:?} failed: {}",
+            flag,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(needle),
+            "expected '{needle}' in radial-stats {:?} output, got:\n{stdout}",
+            flag
+        );
+    }
+
+    let bad_ion = Command::new(cgs_bin())
+        .args([
+            "radial-stats",
+            "--snapshot",
+            "demo-cgm",
+            "--demo-cells",
+            "256",
+            "--ion",
+            "NotAnIon99",
+            "--rays-per-bin",
+            "2",
+        ])
+        .output()
+        .expect("run cgs radial-stats invalid ion");
+    assert!(!bad_ion.status.success(), "invalid ion must exit non-zero");
+}
+
+#[test]
+fn test_cli_serve_starts_with_portals_dir_and_responds_health() {
+    // Pick an available loopback port
+    let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral probe port");
+    let port = probe.local_addr().expect("probe local addr").port();
+    drop(probe);
+
+    let tmp_cache = std::env::temp_dir().join(format!(
+        "cgs-cli-serve-test-cache-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_cache);
+
+    let mut child = Command::new(cgs_bin())
+        .args([
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--snapshot",
+            "demo-cgm",
+            "--demo-cells",
+            "256",
+            "--cache-dir",
+            tmp_cache.to_str().unwrap(),
+            "--portals-dir",
+            "portals",
+        ])
+        .env("RUST_LOG", "debug")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn cgs serve");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut healthy = false;
+    while Instant::now() < deadline {
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = write!(
+                stream,
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            let mut resp = String::new();
+            if stream.read_to_string(&mut resp).is_ok() && resp.starts_with("HTTP/1.1 200") {
+                healthy = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp_cache);
+
+    assert!(healthy, "cgs serve did not respond 200 on /api/health");
+}

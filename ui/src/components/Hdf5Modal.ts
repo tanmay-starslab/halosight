@@ -991,6 +991,8 @@ export class Hdf5Modal {
   private budgetMode: 'auto' | '250k' | '1m' | '4m' | 'unlimited' = 'auto';
   private browseReqId = 0;
   private inspectReqId = 0;
+  private openReqId = 0;
+  private openAbortCtrl: AbortController | null = null;
   private openerEl: HTMLElement | null = null;
 
   constructor(opts: Hdf5ModalOptions = {}) {
@@ -1027,6 +1029,9 @@ export class Hdf5Modal {
           }
         });
       } else {
+        this.openAbortCtrl?.abort();
+        this.openAbortCtrl = null;
+        this.openReqId++;
         this.tngTab.stopArchivePolling();
         const opener = this.openerEl;
         this.openerEl = null;
@@ -2171,6 +2176,7 @@ export class Hdf5Modal {
     endpoint: string,
     path: string,
     filter: SubvolumeFilterOptions,
+    signal?: AbortSignal,
   ): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; status: number; error: string }> {
     const filterFields: Record<string, unknown> = {};
     if (filter.center_kpc) filterFields.center_kpc = filter.center_kpc;
@@ -2184,6 +2190,7 @@ export class Hdf5Modal {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal,
     });
     if (res.ok) {
       const data = (await res.json()) as Record<string, unknown>;
@@ -2224,6 +2231,12 @@ export class Hdf5Modal {
   }
 
   private async openPath(path: string, objectOverride?: Partial<CosmicObject>): Promise<void> {
+    this.openAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.openAbortCtrl = ctrl;
+    const reqId = ++this.openReqId;
+    const isCurrent = () => reqId === this.openReqId && !ctrl.signal.aborted;
+
     const filter = this.getSubvolumeFilter();
     const cropNote = filter.radius_kpc ? ` (r <= ${filter.radius_kpc} kpc)` : '';
     this.feedbackEl.classList.remove('is-error');
@@ -2232,7 +2245,8 @@ export class Hdf5Modal {
 
     try {
       // Primary: generalized POST /api/simulation/open
-      const primary = await this.postOpenEndpoint('/api/simulation/open', path, filter);
+      const primary = await this.postOpenEndpoint('/api/simulation/open', path, filter, ctrl.signal);
+      if (!isCurrent()) return;
       if (primary.ok) {
         const elapsed = performance.now() - t0;
         const { object, latencyMs } = this.buildCosmicObjectFromOpenResponse(
@@ -2248,7 +2262,8 @@ export class Hdf5Modal {
 
       // Graceful fallback when running against servers exposing /api/hdf5/open or /api/snapshot/open
       if (primary.status === 404 || primary.status === 405) {
-        const hdf5Fallback = await this.postOpenEndpoint('/api/hdf5/open', path, filter);
+        const hdf5Fallback = await this.postOpenEndpoint('/api/hdf5/open', path, filter, ctrl.signal);
+        if (!isCurrent()) return;
         if (hdf5Fallback.ok) {
           const elapsed = performance.now() - t0;
           const { object, latencyMs } = this.buildCosmicObjectFromOpenResponse(
@@ -2263,6 +2278,7 @@ export class Hdf5Modal {
         }
         if (hdf5Fallback.status === 404 || hdf5Fallback.status === 405) {
           const res = await openNativeSnapshot(path, undefined, filter);
+          if (!isCurrent()) return;
           const merged = objectOverride ? { ...res.object, ...objectOverride } : res.object;
           this.commitLoadedSnapshot(merged, res.latencyMs, res.streamingStats, filter);
           return;
@@ -2272,11 +2288,14 @@ export class Hdf5Modal {
 
       throw new Error(primary.error);
     } catch (err) {
+      if (!isCurrent()) return;
       this.feedbackEl.classList.add('is-error');
       this.feedbackEl.textContent = `Failed to open simulation: ${err instanceof Error ? err.message : String(err)}`;
       if (objectOverride) {
         throw err;
       }
+    } finally {
+      if (this.openAbortCtrl === ctrl) this.openAbortCtrl = null;
     }
   }
 

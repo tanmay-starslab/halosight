@@ -1,4 +1,4 @@
-import { API_BASE, type HostedSightlineEntry } from '../api/client';
+import { toServerAssetUrl, type HostedSightlineEntry } from '../api/client';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import type { CosmicObject, StudioState } from '../types';
@@ -716,7 +716,7 @@ export class Viewport3D {
       }
     }
 
-    return `${API_BASE}/portals/unified3d/index.html?${params.toString()}`;
+    return toServerAssetUrl(`/portals/unified3d/index.html?${params.toString()}`);
   }
 
   private ensureMounted(state: StudioState): void {

@@ -1077,7 +1077,7 @@ export class EmceeDynestyToolkitModal {
     const pw = w - padL - padR;
     const ph = h - padT - padB;
 
-    const xs = resp.predictive.map((p) => p.x);
+    const xs = resp.predictive.map((p) => p.x).filter(Number.isFinite);
     const ys = [
       ...resp.predictive.map((p) => p.y_lo95),
       ...resp.predictive.map((p) => p.y_hi95),
@@ -1085,6 +1085,15 @@ export class EmceeDynestyToolkitModal {
       ...resp.data.map((d) => d.y_obs - d.y_err),
       ...resp.data.map((d) => d.y_obs + d.y_err),
     ].filter(Number.isFinite);
+
+    if (xs.length === 0 || ys.length === 0) {
+      ctx.fillStyle = '#9ca3af';
+      ctx.font = '12px ui-sans-serif, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('No finite model-fit points available for this run', w / 2, h / 2);
+      return;
+    }
 
     const xMin = Math.min(...xs);
     const xMax = Math.max(...xs);
