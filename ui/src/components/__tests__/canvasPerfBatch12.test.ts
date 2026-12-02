@@ -70,10 +70,11 @@ describe('Core Perf Batch 12 Canvas2D & UI interaction regressions', () => {
   it('VoigtLabModal debounces + aborts line-catalog fetches and uses rAF + offscreen static layer for hover', () => {
     const src = readComponent('VoigtLabModal.ts');
     assert.match(src, /scheduleLineIdQuery\(/);
-    assert.match(src, /lineIdAbort/);
-    assert.match(src, /lineIdSeq/);
-    assert.match(src, /signal:\s*controller\.signal/);
+    assert.match(src, /lineIdAbortCtrl/);
+    assert.match(src, /lineIdReqSeq/);
+    assert.match(src, /signal:\s*ctrl\.signal/);
     assert.match(src, /pointerMoveScheduler\s*=\s*createRafScheduler/);
+    assert.match(src, /this\.pointerMoveScheduler\.flush\(\)/);
     assert.match(src, /ensureStaticLayer\(this\.staticLayer/);
   });
 

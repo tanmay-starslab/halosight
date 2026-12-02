@@ -3542,6 +3542,18 @@ export class IonZoomModal {
     });
 
     const finishDrag = (e?: PointerEvent) => {
+      if (e) {
+        this.pointerMoveScheduler?.flush();
+        if (this.dragStartX !== null && this.lastLayout) {
+          const rect = this.canvas.getBoundingClientRect();
+          const x = e.clientX - rect.left;
+          const l = this.lastLayout;
+          this.dragCurX = Math.max(l.plotX, Math.min(l.plotX + l.plotW, x));
+        }
+      } else {
+        this.pointerMoveScheduler?.cancel();
+        this.pendingPointerEv = null;
+      }
       if (this.dragStartX === null || this.dragCurX === null || !this.lastLayout) {
         this.dragStartX = null;
         this.dragCurX = null;

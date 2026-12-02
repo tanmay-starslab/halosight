@@ -920,6 +920,7 @@ export class VoigtLabModal {
   private focusTrap!: ModalFocusTrap;
   private readonly onWindowPointerUp = (): void => {
     if (this.draggingCompIdx !== null) {
+      this.pointerMoveScheduler.flush();
       this.draggingCompIdx = null;
       this.canvasEl.classList.remove('is-dragging');
       this.renderComponentTable();
@@ -1336,8 +1337,10 @@ export class VoigtLabModal {
 
     window.addEventListener('keydown', this.onWindowKeyDown);
 
+    const canvasWrap = this.canvasEl.parentElement;
     this.ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
+        if (canvasWrap && entry.target !== canvasWrap) continue;
         const cr = entry.contentRect;
         if (cr.width > 0 && cr.height > 0) {
           this.wrapCssW = Math.max(320, Math.floor(cr.width));
@@ -1347,7 +1350,11 @@ export class VoigtLabModal {
       if (this.openState) this.drawCanvas();
     });
     const dialog = this.el.querySelector<HTMLElement>('[data-voigt-lab-dialog]');
-    if (dialog) this.ro.observe(dialog);
+    if (canvasWrap) {
+      this.ro.observe(canvasWrap);
+    } else if (dialog) {
+      this.ro.observe(dialog);
+    }
     this.focusTrap = new ModalFocusTrap(dialog ?? this.el);
   }
 

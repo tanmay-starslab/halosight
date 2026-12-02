@@ -7027,6 +7027,12 @@ export class SpectraPane {
     };
 
     const finishCaliperDrag = (e: PointerEvent, cancelled: boolean) => {
+      if (cancelled) {
+        this.pointerMoveScheduler?.cancel();
+        this.pendingPointerEv = null;
+      } else {
+        this.pointerMoveScheduler?.flush();
+      }
       if (finishVelocityBrushDrag(e, cancelled)) return;
       const drag = this.caliperDrag;
       if (!drag) return;
