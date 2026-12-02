@@ -56,6 +56,7 @@ import {
   type PinnedComparisonRef,
 } from '../state/comparison';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { syncSwipePillIndicator } from '../lib/swipePill';
 import {
   computeKinematics,
   copyTextToClipboard,
@@ -122,23 +123,16 @@ import {
   strongestInOrder,
   type SpiceAbsorber,
 } from '../lib/spiceAbsorbers';
-import { AnalysisView } from './AnalysisView';
+import type { AnalysisView, CloudyModelId } from './AnalysisView';
 import { iconSvg } from './IconSprite';
 import type { IonVoigtRefitPayload, IonZoomModal } from './IonZoomModal';
 import {
   spectrumTableToIonSpectrum,
   type ParsedSpectrumTable,
 } from '../lib/fileDropRouter';
-import {
-  buildSalsaProvenanceLabel,
-  buildSalsaSpectraOnlyProvenance,
-  findMatchingCgsSpectrum,
-  formatSalsaLineSummary,
-  salsaPayloadToIonSpectra,
-  salsaPayloadToPinnedRef,
-  salsaSightlinesToHostedEntries,
-  type TngSightlineEntry,
-  type TngSpectrumPayload,
+import type {
+  TngSightlineEntry,
+  TngSpectrumPayload,
 } from '../lib/tngSpectraClient';
 
 const C_KMS = 299792.458;
@@ -624,6 +618,8 @@ export interface SpectraPaneOptions {
   onIonFocusChange?: (ionId: string) => void;
   onOpenExplainer?: () => void;
   onClearSalsaSightlines?: () => void;
+  /** Defer initial `/api/ray` / hosted-catalog fetch until the Spectra pane becomes visible. */
+  deferInitialCast?: boolean;
 }
 
 interface GridLayout {
@@ -2465,7 +2461,19 @@ export class SpectraPane {
   private spectra: IonSpectrum[] = [];
   private viewMode: SpectraViewMode = 'spectra';
   private spectraLayoutMode: SpectraLayoutMode = 'grid';
-  private analysisView!: AnalysisView;
+  private analysisView: AnalysisView | null = null;
+  private analysisViewPromise: Promise<AnalysisView> | null = null;
+  private selectedCloudyModel: CloudyModelId = 'c17-fg11';
+  private pendingAnalysisIonId: string | null = null;
+  private pendingAnalysisLocalSurvey: {
+    objectId: string;
+    catalog: HostedCatalog;
+    meta: { nRays: number; elapsedMs: number; model: string };
+  } | null = null;
+  private pendingAnalysisHydrateRef: { ref: PinnedComparisonRef; obj: CosmicObject } | null = null;
+  private tngClientMod: typeof import('../lib/tngSpectraClient') | null = null;
+  private paneVisible = true;
+  private pendingInitialCast = false;
   private bandFilterGroupEl!: HTMLElement;
   private spectraLayoutGroupEl!: HTMLElement;
   private spectraToolbarEl!: HTMLElement;
@@ -2686,12 +2694,6 @@ export class SpectraPane {
     this.onClearSalsaSightlines = opts?.onClearSalsaSightlines;
     this.el = document.createElement('div');
     this.el.className = 'spectra-root';
-    this.analysisView = new AnalysisView({
-      onSelectSightline: (pt) => this.handleAnalysisSightlineSelect(pt),
-      onCloudyModelChange: () => {
-        if (modelChangeRecasts(this.lastSource)) this.scheduleCast();
-      },
-    });
     this.onWindowMessageBound = (ev: MessageEvent) => this.handleWindowMessage(ev);
     this.onSelectSightlineBound = (ev: Event) => this.handleSelectSightlineEvent(ev);
     this.onStepSightlineBound = (ev: Event) => this.handleStepSightlineEvent(ev);
@@ -2764,9 +2766,9 @@ export class SpectraPane {
     });
     const initIonTable = settingsStore.get().ionizationTable;
     if (initIonTable === 'fg20') {
-      this.analysisView.setSelectedCloudyModel('c23-fg20');
+      this.setSelectedCloudyModel('c23-fg20');
     } else if (initIonTable === 'hm12') {
-      this.analysisView.setSelectedCloudyModel('c17-fg11');
+      this.setSelectedCloudyModel('c17-fg11');
     }
     this.unsubSettings = settingsStore.subscribe((settings, changed) => {
       if (changed.has('lsfMode')) {
@@ -2795,7 +2797,7 @@ export class SpectraPane {
             : settings.ionizationTable === 'hm12'
               ? 'c17-fg11'
               : null;
-        if (mapped && this.analysisView.setSelectedCloudyModel(mapped)) {
+        if (mapped && this.setSelectedCloudyModel(mapped)) {
           void this.castRay();
         }
         this.syncProvenance(store.get());
@@ -2807,12 +2809,27 @@ export class SpectraPane {
     window.addEventListener('cgs:select-sightline', this.onSelectSightlineBound);
     window.addEventListener('cgs:step-sightline', this.onStepSightlineBound);
     window.addEventListener('cgs:zoom-step-ion', this.onZoomStepIonBound);
-    void this.castRay();
+    const initState = store.get();
+    const workspaceVisible = !opts?.deferInitialCast;
+    const layoutVisible = initState.layoutMode !== '3d' && initState.uiMode !== 'explorer';
+    this.paneVisible = workspaceVisible;
+    if (!workspaceVisible || !layoutVisible) {
+      this.pendingInitialCast = true;
+    } else {
+      void this.castRay();
+    }
 
     this.unsubStore = store.subscribe((state, changed) => {
       this.syncControls(state);
       if (changed.has('uiMode')) {
         this.syncPhysicalIntuition(state.uiMode);
+      }
+      if (changed.has('layoutMode') || changed.has('uiMode')) {
+        const layoutVisible = state.layoutMode !== '3d' && state.uiMode !== 'explorer';
+        if (layoutVisible && this.paneVisible && this.pendingInitialCast) {
+          this.pendingInitialCast = false;
+          void this.castRay();
+        }
       }
       const nextKey = this.buildCastKey(state);
       const nextLsfKey = this.buildLsfKey(state);
@@ -2836,7 +2853,7 @@ export class SpectraPane {
           state.activeObject.id.startsWith('native-');
         this.lastLosProfile = null;
         if (!isLocal || changed.has('activeObject')) {
-          this.analysisView.setLosProfile(null);
+          this.analysisView?.setLosProfile(null);
         }
       }
 
@@ -2927,8 +2944,121 @@ export class SpectraPane {
     });
   }
 
-  getAnalysisView(): AnalysisView {
+  setPaneVisible(visible: boolean): void {
+    this.paneVisible = visible;
+    const st = store.get();
+    if (visible && this.pendingInitialCast && st.layoutMode !== '3d' && st.uiMode !== 'explorer') {
+      this.pendingInitialCast = false;
+      void this.castRay();
+    }
+  }
+
+  getSelectedCloudyModel(): CloudyModelId {
+    return this.analysisView ? this.analysisView.getSelectedCloudyModel() : this.selectedCloudyModel;
+  }
+
+  setSelectedCloudyModel(model: CloudyModelId): boolean {
+    const changed = this.selectedCloudyModel !== model;
+    this.selectedCloudyModel = model;
+    if (this.analysisView) {
+      return this.analysisView.setSelectedCloudyModel(model);
+    }
+    return changed;
+  }
+
+  async ensureAnalysisViewLoaded(): Promise<AnalysisView> {
+    if (this.analysisView) return this.analysisView;
+    if (!this.analysisViewPromise) {
+      this.analysisViewPromise = import('./AnalysisView')
+        .then(({ AnalysisView }) => {
+          const av = new AnalysisView({
+            onSelectSightline: (pt) => this.handleAnalysisSightlineSelect(pt),
+            onCloudyModelChange: (model) => {
+              this.selectedCloudyModel = model;
+              if (modelChangeRecasts(this.lastSource)) this.scheduleCast();
+            },
+          });
+          av.setSelectedCloudyModel(this.selectedCloudyModel);
+          av.el.style.position = 'absolute';
+          av.el.style.inset = '0';
+          av.setVisible(this.viewMode === 'analysis');
+          this.canvasWrap.appendChild(av.el);
+          if (this.pendingAnalysisIonId) {
+            av.setSelectedIon(this.pendingAnalysisIonId);
+            this.pendingAnalysisIonId = null;
+          }
+          if (this.pendingAnalysisLocalSurvey) {
+            av.setLocalSurveyCatalog(
+              this.pendingAnalysisLocalSurvey.objectId,
+              this.pendingAnalysisLocalSurvey.catalog,
+              this.pendingAnalysisLocalSurvey.meta,
+            );
+            this.pendingAnalysisLocalSurvey = null;
+          }
+          if (this.pendingAnalysisHydrateRef) {
+            av.hydrateCatalogForRef(
+              this.pendingAnalysisHydrateRef.ref,
+              this.pendingAnalysisHydrateRef.obj,
+            );
+            this.pendingAnalysisHydrateRef = null;
+          }
+          if (this.lastLosProfile) {
+            av.setLosProfile(this.lastLosProfile);
+          }
+          this.analysisView = av;
+          this.syncAnalysisView(store.get());
+          return av;
+        })
+        .catch((err) => {
+          this.analysisViewPromise = null;
+          throw err;
+        });
+    }
+    return this.analysisViewPromise;
+  }
+
+  getAnalysisView(): AnalysisView | null {
     return this.analysisView;
+  }
+
+  setAnalysisSelectedIon(ionId: string): void {
+    if (this.analysisView) {
+      this.analysisView.setSelectedIon(ionId);
+    } else {
+      this.pendingAnalysisIonId = ionId;
+    }
+  }
+
+  getActiveAnalysisCatalogEntries(): HostedSightlineEntry[] {
+    if (this.analysisView) {
+      return this.analysisView.getActiveCatalogEntries();
+    }
+    return this.finderCatalogEntries;
+  }
+
+  renderAnalysisExportCanvas(themeOverride?: 'dark' | 'light'): HTMLCanvasElement | null {
+    return this.analysisView ? this.analysisView.renderExportCanvas(themeOverride) : null;
+  }
+
+  getAnalysisCatalogExportRows(): Array<Record<string, string | number>> {
+    return this.analysisView ? this.analysisView.getCatalogExportRows() : [];
+  }
+
+  hydrateAnalysisCatalogForRef(ref: PinnedComparisonRef, obj: CosmicObject): void {
+    if (this.analysisView) {
+      this.analysisView.hydrateCatalogForRef(ref, obj);
+    } else {
+      this.pendingAnalysisHydrateRef = { ref, obj };
+    }
+  }
+
+  pinAnalysisReference(): PinnedComparisonRef | null {
+    return this.analysisView ? this.analysisView.pinCurrentAsReference() : null;
+  }
+
+  setAnalysisLosProfile(profile: LosProfileSample[] | null): void {
+    this.lastLosProfile = profile;
+    this.analysisView?.setLosProfile(profile);
   }
 
   getActiveSpectra(): IonSpectrum[] {
@@ -3203,7 +3333,7 @@ export class SpectraPane {
       scale: obj.scale,
       bKpc,
       rayLabel,
-      catalog: this.analysisView.getActiveCatalogEntries(),
+      catalog: this.getActiveAnalysisCatalogEntries(),
       spectrum: this.spectra.length > 0 ? cloneIonSpectra(this.spectra) : null,
       pinnedAt: Date.now(),
       unit: bounds.unit,
@@ -3214,7 +3344,7 @@ export class SpectraPane {
   pinCurrentAsReference(): PinnedComparisonRef {
     const snapshot = this.getCurrentSpectrumSnapshot();
     setPinnedRef(snapshot);
-    this.analysisView.hydrateCatalogForRef(snapshot, store.get().activeObject);
+    this.hydrateAnalysisCatalogForRef(snapshot, store.get().activeObject);
     return snapshot;
   }
 
@@ -3233,16 +3363,17 @@ export class SpectraPane {
    * - `cutout_and_spectra`: pins the SALSA spectrum as comparison reference against CGS Voigt synthesis
    *   and registers any matched sightlines for 3D + spectral inspection.
    */
-  loadExternalSalsaSpectrum(
+  async loadExternalSalsaSpectrum(
     payload: TngSpectrumPayload,
     opts?: {
       mode?: 'spectra_only' | 'cutout_and_spectra';
       sightlines?: TngSightlineEntry[];
     },
-  ): void {
+  ): Promise<void> {
+    const tng = this.tngClientMod ?? (this.tngClientMod = await import('../lib/tngSpectraClient'));
     const mode = opts?.mode ?? 'spectra_only';
     const sightlines = opts?.sightlines ?? [];
-    const converted = salsaPayloadToIonSpectra(payload);
+    const converted = tng.salsaPayloadToIonSpectra(payload);
     this.externalSalsaPayload = payload;
     this.externalSalsaMode = mode;
 
@@ -3253,7 +3384,7 @@ export class SpectraPane {
         this.setSelectedIonId(converted[0].ionId);
       }
       this.lastSource = 'rust-local';
-      this.lastProvenance = sanitizeDots(buildSalsaProvenanceLabel(payload));
+      this.lastProvenance = sanitizeDots(tng.buildSalsaProvenanceLabel(payload));
       this.viewMode = 'spectra';
       const st = store.get();
       this.syncProvenance(st);
@@ -3265,11 +3396,11 @@ export class SpectraPane {
     }
 
     // cutout_and_spectra: pin SALSA spectrum as comparison reference against live CGS Voigt synthesis
-    const pinned = salsaPayloadToPinnedRef(payload, sightlines);
+    const pinned = tng.salsaPayloadToPinnedRef(payload, sightlines);
     setPinnedRef(pinned);
     setCompareMode('overlay');
     if (sightlines.length > 0) {
-      const entries = salsaSightlinesToHostedEntries(sightlines, {
+      const entries = tng.salsaSightlinesToHostedEntries(sightlines, {
         sim: payload.sim,
         config: payload.config,
         instrument: payload.instrument,
@@ -3404,9 +3535,14 @@ export class SpectraPane {
       this.salsaBannerMetricsEl.textContent = '';
       return;
     }
-    const summary = formatSalsaLineSummary(firstLine);
+    const tng = this.tngClientMod;
+    if (!tng) {
+      this.salsaBannerMetricsEl.textContent = '';
+      return;
+    }
+    const summary = tng.formatSalsaLineSummary(firstLine);
     if (this.externalSalsaMode === 'cutout_and_spectra') {
-      const cgsMatch = findMatchingCgsSpectrum(this.spectra, firstLine);
+      const cgsMatch = tng.findMatchingCgsSpectrum(this.spectra, firstLine);
       if (cgsMatch && Number.isFinite(cgsMatch.logNTotal) && Number.isFinite(firstLine.log10_n_cm2)) {
         const delta = cgsMatch.logNTotal - firstLine.log10_n_cm2;
         const sign = delta >= 0 ? '+' : '';
@@ -4092,7 +4228,7 @@ export class SpectraPane {
     this.el.innerHTML = `
       <div class="spectra-toolbar">
         <div class="spectra-row-primary">
-          <div class="segmented spectra-view-tabs" role="tablist" aria-label="Spectra view mode" data-slot="spectra-view-tablist">
+          <div class="segmented spectra-view-tabs cgs-swipe-pills" role="tablist" aria-label="Spectra view mode" data-slot="spectra-view-tablist">
             <button
               type="button"
               class="segmented-btn pane-tab active"
@@ -4100,10 +4236,11 @@ export class SpectraPane {
               aria-selected="true"
               tabindex="0"
               data-view="spectra"
+              data-tooltip="16-ion Voigt absorption profiles convolved with instrument LSF and photon noise"
               data-tip-title="Synthetic Absorption Spectra"
               data-tip="16-ion Voigt absorption profiles convolved with instrument LSF and photon noise."
               data-tip-physics="τ(v) = N σ₀ f λ₀ H(a, u)  |  Click any ion for high-res zoom"
-            >Spectra</button>
+            >${iconSvg('explainer', 12)}<span>Spectra</span></button>
             <button
               type="button"
               class="segmented-btn pane-tab"
@@ -4111,10 +4248,11 @@ export class SpectraPane {
               aria-selected="false"
               tabindex="-1"
               data-view="detectability"
+              data-tooltip="Compare sightline EW significance against HST/COS, HWO, XRISM, Athena X-IFU, and LEM"
               data-tip-title="Facility Detectability &amp; Sensitivity"
               data-tip="Compare sightline EW significance against HST/COS, HWO, XRISM, Athena X-IFU, and LEM."
               data-tip-physics="S/N_min(R) for 3σ &amp; 5σ detections across redshifted z_obs"
-            >Detectability</button>
+            >${iconSvg('scatter', 12)}<span>Detectability</span></button>
             <button
               type="button"
               class="segmented-btn pane-tab"
@@ -4122,10 +4260,11 @@ export class SpectraPane {
               aria-selected="false"
               tabindex="-1"
               data-view="analysis"
+              data-tooltip="Radial N(ion)(b), T–nₕ phase diagram, covering fractions, LOS profiles, and azimuthal bimodality"
               data-tip-title="CGM / ICM Statistical Analysis"
               data-tip="Radial N(ion)(b), T–nₕ phase diagram, covering fractions, LOS profiles, and azimuthal bimodality."
               data-tip-physics="CLOUDY c17.03 / FG20 approx.  |  Wilson 68% CI  |  Obs Crossmatch"
-            >Analysis</button>
+            >${iconSvg('compare', 12)}<span>Analysis</span></button>
           </div>
 
           <div class="spectra-scrubber-group">
@@ -4214,10 +4353,11 @@ export class SpectraPane {
               aria-expanded="true"
               aria-controls="spectra-context-row"
               aria-label="Hide spectra controls"
+              data-tooltip="Collapse or expand the secondary filter and instrument bar to maximize spectrum grid height"
               data-tip-title="Toggle Spectra Controls Bar"
               data-tip="Collapse or expand the secondary filter and instrument bar to maximize spectrum grid height."
               data-tip-shortcut="Shift+C"
-            ><span>Controls</span><span class="spectra-bar-toggle-chevron" data-slot="spectra-bar-toggle-chevron" aria-hidden="true">▴</span></button>
+            >${iconSvg('sliders', 12)}<span>Controls</span><span class="spectra-bar-toggle-chevron" data-slot="spectra-bar-toggle-chevron" aria-hidden="true">▴</span></button>
           </div>
         </div>
 
@@ -5099,10 +5239,6 @@ export class SpectraPane {
     });
     this.syncControlsBarVisibility();
     this.telemetryPillEl = this.el.querySelector('[data-slot="telemetry-pill"]')!;
-    this.analysisView.el.style.position = 'absolute';
-    this.analysisView.el.style.inset = '0';
-    this.analysisView.setVisible(false);
-    this.canvasWrap.appendChild(this.analysisView.el);
     this.impactLabelEl = this.el.querySelector('[data-slot="impact-label"]')!;
     this.controlsBtn = this.el.querySelector('[data-action="toggle-controls"]')!;
     this.controlsPopover = this.el.querySelector('[data-slot="controls-popover"]')!;
@@ -6854,10 +6990,17 @@ export class SpectraPane {
       void this.copyCaliperLatexTable();
     });
 
-    bindRovingTablist(
-      this.el.querySelector<HTMLElement>('[data-slot="spectra-view-tablist"]'),
-      '[data-view]',
-    );
+    const viewTablistEl = this.el.querySelector<HTMLElement>('[data-slot="spectra-view-tablist"]');
+    const syncViewSwipePill = () => {
+      const activeViewBtn = viewTablistEl?.querySelector<HTMLButtonElement>(`[data-view="${this.viewMode}"]`);
+      syncSwipePillIndicator(viewTablistEl, activeViewBtn);
+    };
+    bindRovingTablist(viewTablistEl, '[data-view]');
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(syncViewSwipePill);
+    } else {
+      syncViewSwipePill();
+    }
     this.el.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const rawView = btn.dataset.view;
@@ -6877,6 +7020,7 @@ export class SpectraPane {
           Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-view]')),
           (b) => b.dataset.view === this.viewMode,
         );
+        syncViewSwipePill();
         const isAnalysis = this.viewMode === 'analysis';
         const isDetectability = this.viewMode === 'detectability';
         const isSpectra = this.viewMode === 'spectra';
@@ -6896,7 +7040,7 @@ export class SpectraPane {
         this.provenanceFooterEl.hidden = isAnalysis;
         this.canvas.hidden = isAnalysis;
         this.hoverReadout.hidden = isAnalysis;
-        this.analysisView.setVisible(isAnalysis);
+        this.analysisView?.setVisible(isAnalysis);
         this.caliperDrag = null;
         this.cancelPendingStackClick();
         this.syncCaliperBadge();
@@ -6908,8 +7052,18 @@ export class SpectraPane {
           this.syncDetectabilityIonRail();
         }
         if (isAnalysis) {
-          this.syncAnalysisView(store.get());
-          requestAnimationFrame(() => this.analysisView.resize());
+          if (this.analysisView) {
+            this.syncAnalysisView(store.get());
+            requestAnimationFrame(() => this.analysisView?.resize());
+          } else {
+            void this.ensureAnalysisViewLoaded().then((av) => {
+              if (this.viewMode === 'analysis') {
+                av.setVisible(true);
+                this.syncAnalysisView(store.get());
+                requestAnimationFrame(() => av.resize());
+              }
+            });
+          }
         } else {
           requestAnimationFrame(() => this.resize());
         }
@@ -7567,7 +7721,7 @@ export class SpectraPane {
     this.syncLocalSurveyUi(st);
 
     try {
-      const model = this.analysisView.getSelectedCloudyModel();
+      const model = this.getSelectedCloudyModel();
       const res = await castLocalSimulationSurvey({
         n_rays: targetRays,
         model,
@@ -7589,11 +7743,20 @@ export class SpectraPane {
         galaxy: res.galaxy,
         entries: res.entries,
       };
-      this.analysisView.setLocalSurveyCatalog(obj.id, localCatalog, {
+      const localSurveyMeta = {
         nRays: res.n_rays,
         elapsedMs: res.elapsed_ms,
         model: res.model,
-      });
+      };
+      if (this.analysisView) {
+        this.analysisView.setLocalSurveyCatalog(obj.id, localCatalog, localSurveyMeta);
+      } else {
+        this.pendingAnalysisLocalSurvey = {
+          objectId: obj.id,
+          catalog: localCatalog,
+          meta: localSurveyMeta,
+        };
+      }
 
       this.finderCatalogObjectId = obj.id;
       this.finderCatalogEntries = res.entries;
@@ -7661,8 +7824,8 @@ export class SpectraPane {
 
     const cleanProvenance = sanitizeDots(this.lastProvenance || '');
     const salsaProv =
-      isExternalSalsaOnly && this.externalSalsaPayload
-        ? buildSalsaSpectraOnlyProvenance(this.externalSalsaPayload)
+      isExternalSalsaOnly && this.externalSalsaPayload && this.tngClientMod
+        ? this.tngClientMod.buildSalsaSpectraOnlyProvenance(this.externalSalsaPayload)
         : null;
     const badgeText = salsaProv
       ? salsaProv.badgeText
@@ -7743,7 +7906,7 @@ export class SpectraPane {
       const physSettings = settingsStore.get();
       const cosmo = getCosmologyPresetSpec(physSettings.cosmologyPreset);
       const activeModel =
-        this.lastProvenanceCapsule?.cloudy_table ?? this.analysisView.getSelectedCloudyModel();
+        this.lastProvenanceCapsule?.cloudy_table ?? this.getSelectedCloudyModel();
       const frameTag = physSettings.velocityFrame === 'observed' ? 'obs' : 'rest';
       const zCosmo = getObservatoryState().zObs || state.activeObject.redshift || 0;
       const dAMpc = computeAngularDiameterDistanceMpc(zCosmo, physSettings.cosmologyPreset);
@@ -8159,6 +8322,7 @@ export class SpectraPane {
   }
 
   async castRay(): Promise<void> {
+    this.pendingInitialCast = false;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
@@ -8201,7 +8365,7 @@ export class SpectraPane {
         customRay: store.isCustomRayActive(),
         matchRayGeometry: store.shouldMatchNearestSightline(),
         rayEndpoints,
-        model: this.analysisView.getSelectedCloudyModel(),
+        model: this.getSelectedCloudyModel(),
         bypassLsf: settingsStore.get().lsfMode === 'none',
         signal: ctrl.signal,
       });
@@ -8257,7 +8421,7 @@ export class SpectraPane {
         res.source === 'rust-local' && Array.isArray(res.losProfile) && res.losProfile.length > 0
           ? res.losProfile
           : null;
-      this.analysisView.setLosProfile(this.lastLosProfile);
+      this.analysisView?.setLosProfile(this.lastLosProfile);
       store.updateTelemetry({ rayLatencyMs: res.latencyMs });
       const latestState = store.get();
       this.syncControls(latestState);
@@ -8462,7 +8626,7 @@ export class SpectraPane {
 
   resize(): void {
     if (this.viewMode === 'analysis') {
-      this.analysisView.resize();
+      this.analysisView?.resize();
       return;
     }
     const w = this.canvasWrap.clientWidth;
@@ -10272,6 +10436,6 @@ export class SpectraPane {
     window.removeEventListener('cgs:zoom-step-ion', this.onZoomStepIonBound);
     window.removeEventListener('click', this.onWindowClickBound);
     window.removeEventListener('keydown', this.onWindowKeyDownBound);
-    this.analysisView.destroy();
+    this.analysisView?.destroy();
   }
 }

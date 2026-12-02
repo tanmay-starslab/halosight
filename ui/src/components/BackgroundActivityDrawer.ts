@@ -1,5 +1,6 @@
 import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import {
+  BACKGROUND_ACTIVITY_DRAWER_ID,
   activityStore,
   formatBytes,
   formatDurationMs,
@@ -7,18 +8,10 @@ import {
   type ActivitySnapshot,
   type ActivityStore,
 } from '../state/activityStore';
+import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 
-export const BACKGROUND_ACTIVITY_DRAWER_ID = 'cgs-bg-activity-drawer';
-
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
+export { BACKGROUND_ACTIVITY_DRAWER_ID };
 
 let drawerStylesInjected = false;
 function ensureDrawerStyles(): void {

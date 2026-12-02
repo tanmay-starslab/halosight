@@ -94,7 +94,7 @@ describe('MesaToolkitModal (MESA 1D Stellar Evolution & Kippenhahn Studio)', () 
     assert.ok(preview.includes('&controls'));
     assert.ok(preview.includes('initial_mass'));
 
-    const hub = readSrc('components/LabsHubModal.ts');
+    const hub = readSrc('data/labsHubCatalog.ts');
     const main = readSrc('main.ts');
     assert.ok(hub.includes("'onOpenMesaToolkit'"));
     assert.ok(hub.includes("id: 'mesa-toolkit'"));

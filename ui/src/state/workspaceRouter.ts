@@ -1,4 +1,4 @@
-import { normalizeToolkitId } from '../lib/toolkitRegistry';
+import { normalizeToolkitId } from '../lib/toolkitIds';
 import type { CosmicObject, RayGeometry, ScaleId, ThemeMode } from '../types';
 
 export type WorkspaceId = 'cgm' | 'fits' | 'spectra' | 'studio';

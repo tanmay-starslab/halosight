@@ -9,7 +9,7 @@ export type MathTypographyMode = 'latex' | 'plain';
 export type UiDensityMode = 'compact' | 'standard';
 export type ThemePreference = 'dark' | 'light' | 'system';
 export type FontScalePct = 90 | 100 | 110 | 120;
-export type AccentThemeId = 'sapphire' | 'solar' | 'emerald' | 'amethyst' | 'graphite';
+export type AccentThemeId = 'sapphire' | 'crimson' | 'solar' | 'emerald' | 'amethyst' | 'graphite';
 export type WorkspaceLayoutPreset = 'balanced' | 'spectra_focus' | 'canvas_focus' | 'compact';
 
 export interface AccentThemeTokens {
@@ -51,6 +51,28 @@ export const ACCENT_THEME_OPTIONS: readonly AccentThemeOption[] = [
       accentText: '#1e40af',
       focusRing: 'rgba(29, 78, 216, 0.80)',
       focusRingSoft: 'rgba(29, 78, 216, 0.18)',
+    },
+  },
+  {
+    id: 'crimson',
+    label: 'Crimson Coral',
+    swatchDark: '#fb7185',
+    swatchLight: '#be123c',
+    dark: {
+      accent: '#fb7185',
+      accentSoft: 'rgba(244, 63, 94, 0.16)',
+      accentBorder: 'rgba(251, 113, 133, 0.50)',
+      accentText: '#fda4af',
+      focusRing: 'rgba(251, 113, 133, 0.84)',
+      focusRingSoft: 'rgba(244, 63, 94, 0.22)',
+    },
+    light: {
+      accent: '#be123c',
+      accentSoft: 'rgba(190, 18, 60, 0.12)',
+      accentBorder: 'rgba(190, 18, 60, 0.48)',
+      accentText: '#9f1239',
+      focusRing: 'rgba(190, 18, 60, 0.82)',
+      focusRingSoft: 'rgba(190, 18, 60, 0.18)',
     },
   },
   {
@@ -913,6 +935,7 @@ function isValidBrandLogo(v: unknown): v is BrandLogoId {
 function isValidAccentTheme(v: unknown): v is AccentThemeId {
   return (
     v === 'sapphire' ||
+    v === 'crimson' ||
     v === 'solar' ||
     v === 'emerald' ||
     v === 'amethyst' ||

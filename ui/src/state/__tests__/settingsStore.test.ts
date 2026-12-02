@@ -802,7 +802,7 @@ describe('settingsStore', () => {
 
     assert.deepEqual(
       ACCENT_THEME_OPTIONS.map((o) => o.id),
-      ['sapphire', 'solar', 'emerald', 'amethyst', 'graphite'],
+      ['sapphire', 'crimson', 'solar', 'emerald', 'amethyst', 'graphite'],
     );
     assert.deepEqual(
       WORKSPACE_LAYOUT_PRESETS.map((p) => p.id),
@@ -972,7 +972,7 @@ describe('settingsStore', () => {
     assert.ok(spectraSrc.includes('data-beginner-callout='));
     assert.ok(labsSrc.includes('data-beginner-callout='));
 
-    for (const themeId of ['sapphire', 'solar', 'emerald', 'amethyst', 'graphite']) {
+    for (const themeId of ['sapphire', 'crimson', 'solar', 'emerald', 'amethyst', 'graphite']) {
       assert.ok(cssSrc.includes(`[data-theme='dark'][data-accent-theme='${themeId}']:not([data-cvd='true'])`));
       assert.ok(cssSrc.includes(`[data-theme='light'][data-accent-theme='${themeId}']:not([data-cvd='true'])`));
     }

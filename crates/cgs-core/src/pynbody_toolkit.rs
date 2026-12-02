@@ -28,13 +28,13 @@ use std::time::{Duration, Instant};
 /// Gravitational constant in (kpc (km/s)^2 M_sun^-1).
 const G_KPC_KMS2_MSUN: f64 = 4.300_917_270_036_28e-6;
 /// Planck 2018 Hubble constant [km s^-1 Mpc^-1].
-const H0_KMS_MPC: f64 = 67.4;
+const H0_KMS_MPC: f64 = crate::cosmology::PLANCK18_H0_KMS_MPC;
 /// Planck 2018 total matter density parameter.
-const OMEGA_M: f64 = 0.315;
+const OMEGA_M: f64 = crate::cosmology::PLANCK18_OMEGA_M;
 /// Planck 2018 dark energy density parameter.
-const OMEGA_L: f64 = 0.685;
-/// Critical density at z = 0 for H0 = 67.4 km/s/Mpc [M_sun kpc^-3].
-const RHO_CRIT_0_MSUN_KPC3: f64 = 126.1;
+const OMEGA_L: f64 = crate::cosmology::PLANCK18_OMEGA_L;
+/// Critical density at z = 0 for Planck 2018 (H0 = 67.36 km/s/Mpc) [M_sun kpc^-3].
+const RHO_CRIT_0_MSUN_KPC3: f64 = crate::cosmology::PLANCK18_RHO_CRIT_0_MSUN_KPC3;
 /// Conversion from km/s / kpc to Gyr^-1 (1 km/s/kpc = 1.022712 Gyr^-1).
 const KMS_PER_KPC_TO_INV_GYR: f64 = 1.022_712_165;
 

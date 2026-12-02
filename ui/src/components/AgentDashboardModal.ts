@@ -15,7 +15,7 @@ import {
   type AiToolId,
   type StudioSettings,
 } from '../state/settingsStore';
-import { resolveFocusTrapTarget } from './LabsHubModal';
+import { resolveFocusTrapTarget } from '../data/labsHubCatalog';
 
 export type AgentDashboardTab = 'tasks' | 'artifacts' | 'skills' | 'automations' | 'tools';
 

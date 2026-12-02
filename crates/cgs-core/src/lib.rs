@@ -860,12 +860,13 @@ pub use xrism_sz::{
     compute_xrism_sz_hydrostatic, format_xrism_sz_apj_latex, format_xrism_sz_csv,
     get_xrism_sz_benchmarks, icm_sound_speed_kms, integrate_compton_y_los, ln_gamma,
     non_thermal_pressure_fraction, polytropic_hydrostatic_profile, synthesize_xrism_fe_k_spectrum,
+    tsz_delta_t_k, tsz_dimensionless_frequency, tsz_null_frequency_ghz, tsz_spectral_distortion_gx,
     ClusterScalingPoint, HydrostaticBiasBenchmark, ScalingRelationBandPoint,
     XrismBenchmarksBundle, XrismBibtexRef, XrismClusterPreset, XrismClusterPresetSpec,
     XrismFeLineInfo, XrismRadialProfileBin, XrismSpectrumRequest, XrismSpectrumResult,
     XrismSzHydrostaticRequest, XrismSzHydrostaticResult, XrismTurbulenceBenchmark,
-    FE25_W_KEV, FE25_X_KEV, FE25_Y_KEV, FE25_Z_KEV, FE26_LYA1_KEV, FE26_LYA2_KEV,
-    XRISM_RESOLVE_FWHM_EV,
+    FE25_W_KEV, FE25_X_KEV, FE25_Y_KEV, FE25_Z_KEV, FE26_LYA1_KEV, FE26_LYA2_KEV, TSZ_NULL_X0,
+    XRISM_RESOLVE_FWHM_EV, XRISM_T_CMB_K,
 };
 pub use snapshot::{
     BlackHoleParticles, GasSnapshot, SimFormat, SnapshotError, SnapshotMeta, StarParticles,

@@ -75,7 +75,7 @@ class TestDocsAccuracy(unittest.TestCase):
 
     def test_guide_labs_hub_counts_and_30_toolkits(self) -> None:
         guide = (ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
-        labs_ts = (ROOT / "ui" / "src" / "components" / "LabsHubModal.ts").read_text(encoding="utf-8")
+        labs_ts = (ROOT / "ui" / "src" / "data" / "labsHubCatalog.ts").read_text(encoding="utf-8")
         cats = Counter(re.findall(r"category:\s*['\"]([^'\"]+)['\"]", labs_ts))
         total_tools = sum(cats.values())
 

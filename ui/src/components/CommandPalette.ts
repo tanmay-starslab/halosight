@@ -6,6 +6,8 @@ import {
   NATIVE_BENCHMARK_GALAXY,
   SCALE_ORDER,
   SCALES,
+  ensureFullCatalogLoaded,
+  isFullCatalogLoaded,
 } from '../data/catalog';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
@@ -238,23 +240,39 @@ export class CommandPalette {
     this.render();
     this.rebuildCatalogItems();
 
+    const applyPaletteOpen = (isOpen: boolean): void => {
+      this.el.classList.toggle('open', isOpen);
+      this.el.setAttribute('aria-hidden', isOpen ? 'false' : 'true');
+      if (isOpen) {
+        this.input.setAttribute('aria-expanded', 'true');
+        this.input.value = '';
+        this.selectedIndex = 0;
+        this.filterAndRender('');
+        requestAnimationFrame(() => this.input.focus());
+        if (!isFullCatalogLoaded()) {
+          void ensureFullCatalogLoaded().then(() => {
+            this.rebuildCatalogItems();
+            if (store.get().paletteOpen) {
+              this.filterAndRender(this.input.value);
+            }
+          });
+        }
+      } else {
+        this.input.setAttribute('aria-expanded', 'false');
+        this.input.removeAttribute('aria-activedescendant');
+      }
+    };
+
+    if (store.get().paletteOpen) {
+      applyPaletteOpen(true);
+    }
+
     this.unsubStore = store.subscribe((state, changed) => {
       if (changed.has('nativeSnapshots') || changed.has('engineMode')) {
         this.rebuildCatalogItems();
       }
       if (changed.has('paletteOpen')) {
-        this.el.classList.toggle('open', state.paletteOpen);
-        this.el.setAttribute('aria-hidden', state.paletteOpen ? 'false' : 'true');
-        if (state.paletteOpen) {
-          this.input.setAttribute('aria-expanded', 'true');
-          this.input.value = '';
-          this.selectedIndex = 0;
-          this.filterAndRender('');
-          requestAnimationFrame(() => this.input.focus());
-        } else {
-          this.input.setAttribute('aria-expanded', 'false');
-          this.input.removeAttribute('aria-activedescendant');
-        }
+        applyPaletteOpen(state.paletteOpen);
       }
     });
   }
