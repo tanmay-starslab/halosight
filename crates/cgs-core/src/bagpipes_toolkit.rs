@@ -356,58 +356,38 @@ pub fn detect_local_bagpipes_engine() -> BagpipesEngineStatus {
 }
 
 fn probe_local_bagpipes_engine() -> BagpipesEngineStatus {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::process::Command;
+    use std::time::Duration;
 
     const PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
-    const POLL_INTERVAL: Duration = Duration::from_millis(25);
-    const PROBE_CODE: &str = "import importlib.util, importlib.metadata; \
-        spec = importlib.util.find_spec('bagpipes'); \
-        print(importlib.metadata.version('bagpipes') if spec else '')";
+    const PROBE_CODE: &str = concat!(
+        "import importlib.util, importlib.metadata\n",
+        "spec = importlib.util.find_spec('bagpipes')\n",
+        "if spec:\n",
+        "    try:\n",
+        "        print(importlib.metadata.version('bagpipes'))\n",
+        "    except importlib.metadata.PackageNotFoundError:\n",
+        "        print('installed')\n"
+    );
 
     for exe in ["python3", "python"] {
-        let Ok(mut child) = Command::new(exe)
-            .args(["-I", "-c", PROBE_CODE])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
+        let mut cmd = Command::new(exe);
+        cmd.args(["-I", "-c", PROBE_CODE]);
+        let Ok(output) = crate::subprocess_probe::run_bounded_command_timeout(
+            &mut cmd,
+            PROBE_TIMEOUT,
+            256,
+            0,
+        ) else {
             continue;
         };
 
-        let deadline = Instant::now() + PROBE_TIMEOUT;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(exit_status)) => break Some(exit_status),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                    std::thread::sleep(POLL_INTERVAL);
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-            }
-        };
-
-        if let Some(exit_status) = status {
-            if exit_status.success() {
-                let mut raw_stdout = String::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let mut limited = stdout.by_ref().take(256);
-                    let _ = limited.read_to_string(&mut raw_stdout);
-                }
-                let ver: String = raw_stdout
-                    .trim()
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+        if output.status.success() {
+            let raw_stdout = String::from_utf8_lossy(&output.stdout);
+            let ver: String = raw_stdout
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
                     .take(32)
                     .collect();
                 if !ver.is_empty() {
@@ -421,14 +401,13 @@ fn probe_local_bagpipes_engine() -> BagpipesEngineStatus {
                         ),
                     };
                 }
-                return BagpipesEngineStatus {
-                    active_engine: "native_rust".to_string(),
-                    external_available: false,
-                    external_version: None,
-                    python_executable: Some(exe.to_string()),
-                    note: "Native Rust engine active; install bagpipes in Python to run exported run_bagpipes.py scripts locally.".to_string(),
-                };
-            }
+            return BagpipesEngineStatus {
+                active_engine: "native_rust".to_string(),
+                external_available: false,
+                external_version: None,
+                python_executable: Some(exe.to_string()),
+                note: "Native Rust engine active; install bagpipes in Python to run exported run_bagpipes.py scripts locally.".to_string(),
+            };
         }
     }
 

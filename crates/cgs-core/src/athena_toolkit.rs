@@ -9,8 +9,7 @@
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1905,54 +1904,19 @@ pub fn run_athena_studio(req: &AthenaRunRequest) -> Result<AthenaRunResponse, St
 /// Run a read-only external binary probe with a strict timeout, killing and
 /// reaping the child process if it exceeds `timeout`.
 fn probe_binary_version(program: &str, args: &[&str], timeout: Duration) -> (bool, Option<String>) {
-    if timeout.is_zero() {
-        return (false, None);
-    }
-    let mut child = match Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => return (false, None),
-    };
-
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return (false, None);
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return (false, None);
-            }
-        }
-    };
-
-    let Some(st) = status else {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let Ok(output) =
+        crate::subprocess_probe::run_bounded_command_timeout(&mut cmd, timeout, 4096, 4096)
+    else {
         return (false, None);
     };
-    let mut out = String::new();
-    if let Some(stdout) = child.stdout.take() {
-        let _ = stdout.take(4096).read_to_string(&mut out);
-    }
+    let mut out = String::from_utf8_lossy(&output.stdout).into_owned();
     if out.trim().is_empty() {
-        if let Some(stderr) = child.stderr.take() {
-            let _ = stderr.take(4096).read_to_string(&mut out);
-        }
+        out = String::from_utf8_lossy(&output.stderr).into_owned();
     }
     let version = sanitize_version_token(&out);
-    (st.success() || version.is_some(), version)
+    (output.status.success() || version.is_some(), version)
 }
 
 static BRIDGE_STATUS_CACHE: OnceLock<Mutex<Option<(Instant, AthenaPlutoBridgeStatus)>>> =

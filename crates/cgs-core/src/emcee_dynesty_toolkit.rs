@@ -17,7 +17,7 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{LN_10, PI};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -2514,52 +2514,35 @@ fn probe_candidate_with_deadline(bin: &str, deadline: Instant) -> Option<(Option
         return None;
     }
     let code = concat!(
-        "import importlib.util\n",
+        "import importlib.util, sys\n",
+        "_out = sys.stdout\n",
+        "sys.stdout = sys.stderr\n",
         "def v(name):\n",
         "    if importlib.util.find_spec(name) is None: return ''\n",
         "    m = __import__(name)\n",
         "    return str(getattr(m, '__version__', 'installed'))\n",
-        "print(v('emcee') + '|' + v('dynesty'))\n"
+        "_out.write(v('emcee') + '|' + v('dynesty') + '\\n')\n",
+        "_out.flush()\n"
     );
 
-    let mut child = Command::new(bin)
-        .args(["-c", code])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    // Poll until exit or shared deadline; kill + reap on timeout
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let out = child.wait_with_output().ok()?;
-                let text = String::from_utf8_lossy(&out.stdout);
-                let line = text.lines().next().unwrap_or("").trim();
-                let mut parts = line.splitn(2, '|');
-                let emcee_ver = parts.next().and_then(sanitize_version_string);
-                let dynesty_ver = parts.next().and_then(sanitize_version_string);
-                return Some((emcee_ver, dynesty_ver));
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+    let mut cmd = Command::new(bin);
+    cmd.args(["-c", code]);
+    let out = crate::subprocess_probe::run_bounded_command_until(
+        &mut cmd,
+        deadline,
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        0,
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
     }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next().unwrap_or("").trim();
+    let mut parts = line.splitn(2, '|');
+    let emcee_ver = parts.next().and_then(sanitize_version_string);
+    let dynesty_ver = parts.next().and_then(sanitize_version_string);
+    Some((emcee_ver, dynesty_ver))
 }
 
 fn probe_emcee_dynesty_uncached() -> EmceeDynestyBridgeStatus {

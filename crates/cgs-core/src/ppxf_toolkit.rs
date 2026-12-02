@@ -42,20 +42,46 @@ pub struct PpxfBridgeStatus {
 
 /// Detect whether the optional local Python `ppxf` package is installed.
 ///
-/// Uses fixed, non-interpolated arguments with no shell invocation (SSRF-safe and bounded).
+/// Uses fixed, non-interpolated arguments with no shell invocation (SSRF-safe, bounded timeout
+/// and stdout cap, and 60 s TTL cache).
 pub fn detect_external_ppxf() -> PpxfBridgeStatus {
+    const PROBE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::time::Instant, PpxfBridgeStatus)>>,
+    > = std::sync::OnceLock::new();
+
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < PROBE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    const PROBE_SCRIPT: &str = concat!(
+        "import sys\n",
+        "_out = sys.stdout\n",
+        "sys.stdout = sys.stderr\n",
+        "import ppxf\n",
+        "_out.write(str(getattr(ppxf, '__version__', 'installed')) + '\\n')\n",
+        "_out.flush()\n"
+    );
+
     let mut external_available = false;
     let mut external_version = None;
     let mut python_bin = None;
 
     for bin in ["python3", "python"] {
-        let output = std::process::Command::new(bin)
-            .args([
-                "-c",
-                "import ppxf; print(getattr(ppxf, '__version__', 'installed'))",
-            ])
-            .output();
-        if let Ok(out) = output {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(["-c", PROBE_SCRIPT]);
+        if let Ok(out) = crate::subprocess_probe::run_bounded_command_timeout(
+            &mut cmd,
+            PROBE_TIMEOUT,
+            crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+            0,
+        ) {
             if out.status.success() {
                 let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 let ver_clean = ver.chars().take(64).collect::<String>();
@@ -71,7 +97,7 @@ pub fn detect_external_ppxf() -> PpxfBridgeStatus {
         }
     }
 
-    PpxfBridgeStatus {
+    let status = PpxfBridgeStatus {
         native_engine: "HaloSight Native Rust VarPro-LM pPXF".to_string(),
         external_code: "ppxf".to_string(),
         external_available,
@@ -79,7 +105,12 @@ pub fn detect_external_ppxf() -> PpxfBridgeStatus {
         python_bin,
         install_cmd: "pip install ppxf".to_string(),
         citation: "Cappellari (2017, MNRAS, 466, 798; 2023, MNRAS, 526, 3273)".to_string(),
+    };
+
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((std::time::Instant::now(), status.clone()));
     }
+    status
 }
 
 /// Rest-frame stellar absorption features included in the synthetic SSP templates.

@@ -19,10 +19,10 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{PI, SQRT_2};
 
-/// Default cosmology: Planck 2018 flat Lambda-CDM.
-pub const DEFAULT_OMEGA_M: f64 = 0.3111;
-pub const DEFAULT_OMEGA_B: f64 = 0.0490;
-pub const DEFAULT_H_LITTLE: f64 = 0.6766;
+/// Default cosmology: Canonical Planck 2018 flat Lambda-CDM.
+pub const DEFAULT_OMEGA_M: f64 = crate::cosmology::PLANCK18_OMEGA_M;
+pub const DEFAULT_OMEGA_B: f64 = 0.0493;
+pub const DEFAULT_H_LITTLE: f64 = crate::cosmology::PLANCK18_H0_KMS_MPC / 100.0;
 pub const DEFAULT_SIGMA_8: f64 = 0.8102;
 pub const DEFAULT_N_S: f64 = 0.9665;
 const DELTA_C: f64 = 1.686;

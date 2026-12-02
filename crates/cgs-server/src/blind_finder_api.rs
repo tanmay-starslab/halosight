@@ -107,6 +107,19 @@ pub async fn blind_find_handler(
 /// and select optimal component count via $\mathrm{BIC}(k) = \chi^2 + 3k \ln N_{\rm pix}$ inside
 /// `tokio::task::spawn_blocking`.
 pub async fn auto_deblend_handler(Json(req): Json<AutoDeblendRequest>) -> Response {
+    if req.line_ids.len() > cgs_core::voigt_fit::MAX_VOIGT_FIT_TRANSITIONS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "Too many transition line_ids ({}, maximum allowed is {})",
+                    req.line_ids.len(),
+                    cgs_core::voigt_fit::MAX_VOIGT_FIT_TRANSITIONS
+                )
+            })),
+        )
+            .into_response();
+    }
     let res = tokio::task::spawn_blocking(move || auto_deblend_voigt(&req)).await;
     match res {
         Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),

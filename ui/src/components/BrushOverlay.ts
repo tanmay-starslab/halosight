@@ -8,7 +8,19 @@ import {
   type SelectionState,
   type SelectionSubset,
 } from '../state/selection';
+import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+
+const DEFAULT_SUBSET_SWATCH_COLOR = '#38bdf8';
+const SAFE_CSS_COLOR_RE =
+  /^(?:#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})|(?:rgb|hsl)a?\(\s*\d{1,3}%?(?:\s*,\s*\d{1,3}%?){2}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/;
+
+/** Strict CSS color allowlist for subset swatch inline style interpolation. */
+export function sanitizeCssColor(raw: unknown): string {
+  if (typeof raw !== 'string') return DEFAULT_SUBSET_SWATCH_COLOR;
+  const trimmed = raw.trim();
+  return SAFE_CSS_COLOR_RE.test(trimmed) ? trimmed : DEFAULT_SUBSET_SWATCH_COLOR;
+}
 
 const BRUSH_STYLE_ID = 'cgs-linked-brush-styles';
 
@@ -778,13 +790,16 @@ export class SubsetPillTray {
           : st.evaluating
             ? 'evaluating…'
             : 'active';
+        const safeId = escapeHtml(sub.id);
+        const safeName = escapeHtml(sub.name);
+        const safeColor = sanitizeCssColor(sub.color);
         return `
-          <span class="cgs-subset-chip${sub.enabled ? '' : ' is-disabled'}" data-subset-chip="${sub.id}">
-            <span class="cgs-subset-chip-swatch" style="background:${sub.color};"></span>
-            ${opSym ? `<button type="button" class="cgs-subset-chip-op" data-chip-op="${sub.id}" title="Click to cycle boolean operator (∪ / ∩ / − / ¬)">${opSym}</button>` : ''}
-            <button type="button" class="cgs-subset-chip-name" data-chip-toggle="${sub.id}" title="Click to toggle subset visibility">${sub.name}</button>
-            <span class="cgs-subset-chip-kpi mono">${kpi}</span>
-            <button type="button" class="cgs-subset-chip-del" data-chip-del="${sub.id}" aria-label="Remove ${sub.name}" title="Remove subset">×</button>
+          <span class="cgs-subset-chip${sub.enabled ? '' : ' is-disabled'}" data-subset-chip="${safeId}">
+            <span class="cgs-subset-chip-swatch" style="background:${safeColor};"></span>
+            ${opSym ? `<button type="button" class="cgs-subset-chip-op" data-chip-op="${safeId}" title="Click to cycle boolean operator (∪ / ∩ / − / ¬)">${escapeHtml(opSym)}</button>` : ''}
+            <button type="button" class="cgs-subset-chip-name" data-chip-toggle="${safeId}" title="Click to toggle subset visibility">${safeName}</button>
+            <span class="cgs-subset-chip-kpi mono">${escapeHtml(kpi)}</span>
+            <button type="button" class="cgs-subset-chip-del" data-chip-del="${safeId}" aria-label="Remove ${safeName}" title="Remove subset">×</button>
           </span>
         `;
       })

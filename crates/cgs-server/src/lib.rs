@@ -63,6 +63,7 @@ pub mod phoebe_toolkit_api;
 pub mod project_api;
 pub mod proto_disk_api;
 pub mod pynbody_toolkit_api;
+pub mod security;
 pub mod pyneb_toolkit_api;
 pub mod radio_api;
 pub mod ramses_toolkit_api;
@@ -352,9 +353,11 @@ impl AppState {
         let test_temp_guards = test_temp::guards_for_paths(&[&ui_dir_buf, &cache_dir_buf]);
         let http_client = reqwest::Client::builder()
             .user_agent(format!("halosight/{ENGINE_VERSION}"))
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(security::global_ip_dns_resolver())
             .timeout(Duration::from_secs(120))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("failed to build hardened AppState HTTP client");
         let hosted_http_client = routes_hosted::build_hosted_http_client();
         let samp_http_client = vo_api::build_samp_loopback_client();
 
@@ -2718,20 +2721,16 @@ async fn detect_local_pcigale() -> CigaleEngineStatus {
             if checked > 16 {
                 break;
             }
-            let mut cmd = tokio::process::Command::new(&candidate);
-            cmd.arg("--version")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true);
-
-            let probed = tokio::time::timeout(
+            let probed = crate::pyneb_toolkit_api::run_bounded_command(
+                &candidate,
+                &["--version"],
                 std::time::Duration::from_secs(2),
-                cmd.output(),
+                crate::pyneb_toolkit_api::TOOLKIT_PROBE_MAX_STDOUT_BYTES,
+                8 * 1024,
             )
             .await;
 
-            if let Ok(Ok(output)) = probed {
+            if let Ok(output) = probed {
                 if output.status.success() {
                     external_available = true;
                     let combined = if !output.stdout.is_empty() {
