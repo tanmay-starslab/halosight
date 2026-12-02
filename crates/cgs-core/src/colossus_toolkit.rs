@@ -158,9 +158,9 @@ impl Default for ColossusToolkitRequest {
     fn default() -> Self {
         Self {
             cosmology_name: "planck18".to_string(),
-            omega_m: 0.3111,
-            omega_b: 0.04897,
-            h: 0.6766,
+            omega_m: crate::cosmology::PLANCK18_OMEGA_M,
+            omega_b: 0.0493,
+            h: crate::cosmology::PLANCK18_H0_KMS_MPC / 100.0,
             sigma8: 0.8102,
             n_s: 0.9665,
             redshift: 0.0,
@@ -424,10 +424,10 @@ fn validate_and_sanitize(req: &ColossusToolkitRequest) -> Result<ColossusToolkit
         }
     }
 
-    let omega_m = finite_clamp(req.omega_m, 0.08, 0.95, 0.3111);
+    let omega_m = finite_clamp(req.omega_m, 0.08, 0.95, crate::cosmology::PLANCK18_OMEGA_M);
     let max_ob = (omega_m * 0.45).max(0.01);
-    let omega_b = finite_clamp(req.omega_b, 0.005, max_ob, 0.04897_f64.min(max_ob));
-    let h = finite_clamp(req.h, 0.45, 0.95, 0.6766);
+    let omega_b = finite_clamp(req.omega_b, 0.005, max_ob, 0.0493_f64.min(max_ob));
+    let h = finite_clamp(req.h, 0.45, 0.95, crate::cosmology::PLANCK18_H0_KMS_MPC / 100.0);
     let sigma8 = finite_clamp(req.sigma8, 0.40, 1.30, 0.8102);
     let n_s = finite_clamp(req.n_s, 0.80, 1.15, 0.9665);
     let redshift = finite_clamp(req.redshift, 0.0, 10.0, 0.0);

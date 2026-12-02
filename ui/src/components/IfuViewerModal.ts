@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import type { WcsParams, WcsProjection } from '../lib/fitsObservatoryMath';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { decimateMinMaxPairs } from '../lib/spectralDecimation';
 import { store } from '../state/store';
@@ -7,6 +8,7 @@ import { iconSvg } from './IconSprite';
 import {
   evalStretchValue,
   Observatory2DInspector,
+  planck18KpcPerArcsec,
   prepareStretchContext,
   type Map2DDescriptor,
 } from './Observatory2DInspector';
@@ -39,7 +41,152 @@ interface IfuMetadata {
   rms_noise: number;
   default_ch_min: number;
   default_ch_max: number;
+  ctype?: [string, string, string];
+  cunit?: [string, string, string];
+  crval?: [number, number, number];
+  cdelt?: [number, number, number];
+  crpix?: [number, number, number];
   spectral_axis: SpectralAxis;
+}
+
+export interface IfuSpatialWcsInfo {
+  wcs?: WcsParams;
+  raDeg?: number;
+  decDeg?: number;
+  halfExtentKpc: number;
+}
+
+/**
+ * Resolve the cube redshift from its spectral axis (`wavelength_a` vs `rest_wav_a`),
+ * falling back to the active object redshift when the cube lacks a distinct rest wavelength.
+ */
+export function resolveIfuCubeRedshift(
+  meta: Pick<IfuMetadata, 'spectral_axis'>,
+  fallbackRedshift = 0,
+): number {
+  const wav = meta.spectral_axis?.wavelength_a;
+  const restA = meta.spectral_axis?.rest_wav_a;
+  if (wav && wav.length > 0 && restA !== null && restA !== undefined && Number.isFinite(restA) && restA > 0) {
+    const midA = wav[Math.floor(wav.length / 2)];
+    if (Number.isFinite(midA) && midA > 0) {
+      const zSpec = midA / restA - 1;
+      if (zSpec > 1e-4 && Number.isFinite(zSpec)) {
+        return zSpec;
+      }
+    }
+  }
+  return Number.isFinite(fallbackRedshift) && fallbackRedshift >= 0 ? fallbackRedshift : 0;
+}
+
+/**
+ * Convert a rest-frame emission-line wavelength [Angstrom] to observed frame at redshift `z`.
+ */
+export function observedLineWavelengthA(restWavelengthA: number, redshift: number): number {
+  const z = Number.isFinite(redshift) && redshift > 0 ? redshift : 0;
+  return restWavelengthA * (1 + z);
+}
+
+/**
+ * Derive spatial WCS and physical half-extent [kpc] directly from IFU FITS cube metadata
+ * (`crval`, `cdelt`, `crpix`, `ctype`, `cunit`) instead of falling back to hardcoded defaults.
+ */
+export function buildIfuSpatialWcs(
+  meta: Pick<IfuMetadata, 'nx' | 'ny' | 'ctype' | 'cunit' | 'crval' | 'cdelt' | 'crpix'>,
+  redshift: number,
+): IfuSpatialWcsInfo {
+  const nx = Math.max(1, meta.nx);
+  const ny = Math.max(1, meta.ny);
+  const ctype1 = (meta.ctype?.[0] ?? '').trim().toUpperCase();
+  const ctype2 = (meta.ctype?.[1] ?? '').trim().toUpperCase();
+  const cunit1 = (meta.cunit?.[0] ?? '').trim().toLowerCase();
+  const cunit2 = (meta.cunit?.[1] ?? '').trim().toLowerCase();
+  const crval1 = meta.crval?.[0];
+  const crval2 = meta.crval?.[1];
+  const cdelt1 = meta.cdelt?.[0];
+  const cdelt2 = meta.cdelt?.[1];
+  const crpix1 = meta.crpix?.[0];
+  const crpix2 = meta.crpix?.[1];
+
+  const physicalKpcFactor = (u: string): number | undefined => {
+    if (u === 'kpc') return 1;
+    if (u === 'pc') return 1e-3;
+    if (u === 'mpc') return 1e3;
+    return undefined;
+  };
+  const angularDegFactor = (u: string): number => {
+    if (u === 'arcsec' || u === 'arcsecond' || u === 'arcseconds' || u === '"') return 1 / 3600;
+    if (u === 'arcmin' || u === 'arcminute' || u === 'arcminutes' || u === "'") return 1 / 60;
+    if (u === 'rad' || u === 'radian' || u === 'radians') return 180 / Math.PI;
+    return 1;
+  };
+
+  const kpc1 = physicalKpcFactor(cunit1);
+  const kpc2 = physicalKpcFactor(cunit2);
+  const isPhysical =
+    kpc1 !== undefined ||
+    kpc2 !== undefined ||
+    ctype1.startsWith('OFFSET') ||
+    ctype2.startsWith('OFFSET') ||
+    ctype1.startsWith('LINEAR') ||
+    ctype2.startsWith('LINEAR');
+
+  if (isPhysical) {
+    const f1 = kpc1 ?? kpc2 ?? 1;
+    const f2 = kpc2 ?? kpc1 ?? 1;
+    const dx = cdelt1 !== undefined && Number.isFinite(cdelt1) ? Math.abs(cdelt1 * f1) : 0;
+    const dy = cdelt2 !== undefined && Number.isFinite(cdelt2) ? Math.abs(cdelt2 * f2) : 0;
+    const pixKpc = dx > 0 && dy > 0 ? Math.sqrt(dx * dy) : dx || dy;
+    const halfExtentKpc = pixKpc > 0 ? Math.max(0.1, Math.max(nx, ny) * 0.5 * pixKpc) : Math.max(1.0, nx * 0.5 * 0.202);
+    return { halfExtentKpc };
+  }
+
+  const hasCelestialScale =
+    cdelt1 !== undefined &&
+    cdelt2 !== undefined &&
+    Number.isFinite(cdelt1) &&
+    Number.isFinite(cdelt2) &&
+    cdelt1 !== 0 &&
+    cdelt2 !== 0;
+
+  if (hasCelestialScale) {
+    const deg1 = angularDegFactor(cunit1);
+    const deg2 = angularDegFactor(cunit2);
+    const cd1Deg = cdelt1 * deg1;
+    const cd2Deg = cdelt2 * deg2;
+    const pixScaleArcsec = Math.sqrt(Math.abs(cd1Deg) * Math.abs(cd2Deg)) * 3600;
+    const kpcPerArcsec = planck18KpcPerArcsec(redshift, 20);
+    const halfExtentKpc = Math.max(0.1, Math.max(nx, ny) * 0.5 * pixScaleArcsec * kpcPerArcsec);
+
+    if (
+      crval1 !== undefined &&
+      crval2 !== undefined &&
+      Number.isFinite(crval1) &&
+      Number.isFinite(crval2)
+    ) {
+      const combined = `${ctype1} ${ctype2}`;
+      const projection: WcsProjection = combined.includes('-SIN')
+        ? 'SIN'
+        : combined.includes('-CAR')
+          ? 'CAR'
+          : 'TAN';
+      const raDeg = crval1 * deg1;
+      const decDeg = crval2 * deg2;
+      const wcs: WcsParams = {
+        projection,
+        crpix1: crpix1 !== undefined && Number.isFinite(crpix1) ? crpix1 : (nx + 1) * 0.5,
+        crpix2: crpix2 !== undefined && Number.isFinite(crpix2) ? crpix2 : (ny + 1) * 0.5,
+        crval1: raDeg,
+        crval2: decDeg,
+        cdelt1: cd1Deg,
+        cdelt2: cd2Deg,
+      };
+      return { wcs, raDeg, decDeg, halfExtentKpc };
+    }
+
+    return { halfExtentKpc };
+  }
+
+  return { halfExtentKpc: Math.max(1.0, nx * 0.5 * 0.202) };
 }
 
 interface MomentMaps {
@@ -679,8 +826,8 @@ export class IfuViewerModal {
       key === 'm0' ? this.moments.m0 : key === 'm1' ? this.moments.m1 : this.moments.m2;
     const unit =
       key === 'm0' ? `${this.meta.flux_unit} km/s` : 'km/s';
-    // Derive half extent in kpc from FITS spatial pixel scale at fiducial z=0.05 (~0.2"/px * 1.01 kpc/")
-    const halfExtentKpc = Math.max(1.0, this.moments.nx * 0.5 * 0.202);
+    const z = resolveIfuCubeRedshift(this.meta, store.get().activeObject.redshift);
+    const spatial = buildIfuSpatialWcs(this.meta, z);
     return {
       width: this.moments.nx,
       height: this.moments.ny,
@@ -688,8 +835,11 @@ export class IfuViewerModal {
       yUp: true,
       unit,
       label: key === 'm0' ? 'Moment 0' : key === 'm1' ? 'Moment 1' : 'Moment 2',
-      halfExtentKpc,
-      redshift: 0.05,
+      halfExtentKpc: spatial.halfExtentKpc,
+      redshift: z,
+      raDeg: spatial.raDeg,
+      decDeg: spatial.decDeg,
+      wcs: spatial.wcs,
       diverging: key === 'm1',
       chMin: this.chMin,
       chMax: this.chMax,
@@ -1627,16 +1777,20 @@ export class IfuViewerModal {
       ctx.setLineDash([]);
     }
 
-    // Rest emission-line markers (when cube has optical wavelength axis)
+    // Rest emission-line markers redshifted to observed wavelength lambda_obs = lambda_rest * (1 + z)
     if (sp.wavelength_a && sp.wavelength_a.length === vArr.length) {
       const lamMin = Math.min(...sp.wavelength_a);
       const lamMax = Math.max(...sp.wavelength_a);
       const lamSpan = Math.max(lamMax - lamMin, 1e-6);
+      const z = this.meta
+        ? resolveIfuCubeRedshift(this.meta, store.get().activeObject.redshift)
+        : Math.max(0, store.get().activeObject.redshift || 0);
       for (const m of REST_LINE_MARKERS) {
         if (!this.activeMarkers.has(m.id)) continue;
-        if (m.wavelengthA < lamMin || m.wavelengthA > lamMax) continue;
-        // Interpolate x position from wavelength
-        const frac = (m.wavelengthA - lamMin) / lamSpan;
+        const obsLamA = observedLineWavelengthA(m.wavelengthA, z);
+        if (obsLamA < lamMin || obsLamA > lamMax) continue;
+        // Interpolate x position from observed-frame wavelength
+        const frac = (obsLamA - lamMin) / lamSpan;
         const mx = padL + frac * plotW;
         ctx.save();
         ctx.strokeStyle = m.color;
