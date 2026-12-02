@@ -14,6 +14,7 @@ import {
   AI_PROVIDER_ORDER,
   AI_TOOL_CATALOG,
   BRAND_LOGO_OPTIONS,
+  ICON_STYLE_OPTIONS,
   WORKSPACE_LAYOUT_PRESETS,
   clearAiProviderApiKey,
   getAiKeyStorageMode,
@@ -30,6 +31,7 @@ import {
   type AiToolId,
   type AiToolPolicy,
   type BrandLogoId,
+  type IconStyleId,
   type CacheQuotaMb,
   type CameraProjectionMode,
   type ContinuumOrder,
@@ -598,38 +600,6 @@ export class SettingsModal {
                   </div>
                 </div>
 
-                <div class="settings-row settings-row-stacked" data-search-row data-search-keywords="app logo brand icon halosight solar sapphire liquid crystal obsidian gloss chromatic glass favicon">
-                  <div class="settings-row-text">
-                    <div class="settings-row-title">App Logo</div>
-                    <div class="settings-row-sub">Choose your Prismatic Halo mark for the header and browser tab icon.</div>
-                  </div>
-                  <div class="settings-logo-grid" role="group" aria-label="HaloSight app logo">
-                    ${BRAND_LOGO_OPTIONS.map(
-                      (opt) => `
-                        <button
-                          type="button"
-                          class="settings-logo-tile${opt.id === 'solar_sapphire' ? ' active' : ''}"
-                          data-setting-seg="brandLogo"
-                          data-value="${opt.id}"
-                          aria-pressed="${opt.id === 'solar_sapphire' ? 'true' : 'false'}"
-                        >
-                          <img
-                            class="settings-logo-tile-img"
-                            src="${opt.src}"
-                            alt=""
-                            width="44"
-                            height="44"
-                            loading="lazy"
-                            decoding="async"
-                          />
-                          <span class="settings-logo-tile-label">${escapeHtml(opt.label)}</span>
-                          <span class="settings-logo-tile-sub">${escapeHtml(opt.subtitle)}</span>
-                        </button>
-                      `,
-                    ).join('')}
-                  </div>
-                </div>
-
                 <div class="settings-row" data-search-row data-search-keywords="density compact standard spacing laptop">
                   <div class="settings-row-text">
                     <div class="settings-row-title">UI Density</div>
@@ -930,6 +900,70 @@ export class SettingsModal {
                     data-setting="terminalAutoSaveArtifacts"
                     aria-label="Auto-Save Terminal Artifacts"
                   ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
+                </div>
+              </div>
+
+              <div class="settings-group" data-slot="cosmetic-identity-group">
+                <div class="settings-group-heading">Brand &amp; Icon Style</div>
+
+                <div class="settings-row settings-row-stacked" data-search-row data-search-keywords="app logo style brand icon halosight solar sapphire liquid crystal obsidian gloss chromatic glass favicon">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Logo Style</div>
+                    <div class="settings-row-sub">Choose your Prismatic Halo mark for the header and browser tab icon.</div>
+                  </div>
+                  <div class="settings-logo-grid" role="group" aria-label="HaloSight logo style">
+                    ${BRAND_LOGO_OPTIONS.map(
+                      (opt) => `
+                        <button
+                          type="button"
+                          class="settings-logo-tile${opt.id === 'solar_sapphire' ? ' active' : ''}"
+                          data-setting-seg="brandLogo"
+                          data-value="${opt.id}"
+                          aria-pressed="${opt.id === 'solar_sapphire' ? 'true' : 'false'}"
+                        >
+                          <img
+                            class="settings-logo-tile-img"
+                            src="${opt.src}"
+                            alt=""
+                            width="44"
+                            height="44"
+                            loading="lazy"
+                            decoding="async"
+                          />
+                          <span class="settings-logo-tile-label">${escapeHtml(opt.label)}</span>
+                          <span class="settings-logo-tile-sub">${escapeHtml(opt.subtitle)}</span>
+                        </button>
+                      `,
+                    ).join('')}
+                  </div>
+                </div>
+
+                <div class="settings-row settings-row-stacked" data-search-row data-search-keywords="icon style theme liquid crystal obsidian titanium tactile 3d enamel cloisonne spatial frosted satin vibrant">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Icon Style</div>
+                    <div class="settings-row-sub">Switch material finish for workspace, rail, status bar, and studio icons.</div>
+                  </div>
+                  <div class="settings-icon-style-grid" role="group" aria-label="HaloSight icon style">
+                    ${ICON_STYLE_OPTIONS.map(
+                      (opt) => `
+                        <button
+                          type="button"
+                          class="settings-icon-style-tile${opt.id === 'liquid-crystal' ? ' active' : ''}"
+                          data-setting-seg="iconStyle"
+                          data-value="${opt.id}"
+                          aria-pressed="${opt.id === 'liquid-crystal' ? 'true' : 'false'}"
+                        >
+                          <span class="settings-icon-style-preview" data-icon-style="${opt.id}" aria-hidden="true">
+                            ${renderShellGlassIcon('tab-3d', 22)}
+                            ${renderShellGlassIcon('rail-labs', 22)}
+                            ${renderShellGlassIcon('status-voigt', 22)}
+                          </span>
+                          <span class="settings-logo-tile-label">${escapeHtml(opt.label)}</span>
+                          <span class="settings-logo-tile-sub">${escapeHtml(opt.subtitle)}</span>
+                        </button>
+                      `,
+                    ).join('')}
+                  </div>
                 </div>
               </div>
             </section>
@@ -1647,6 +1681,9 @@ export class SettingsModal {
           case 'brandLogo':
             settingsStore.update({ brandLogo: val as BrandLogoId });
             break;
+          case 'iconStyle':
+            settingsStore.update({ iconStyle: val as IconStyleId });
+            break;
           case 'mathTypography':
             settingsStore.update({ mathTypography: val as MathTypographyMode });
             break;
@@ -2349,6 +2386,7 @@ export class SettingsModal {
     syncSeg('accentTheme', settings.accentTheme);
     syncSeg('workspaceLayoutPreset', settings.workspaceLayoutPreset);
     syncSeg('brandLogo', settings.brandLogo);
+    syncSeg('iconStyle', settings.iconStyle);
     syncSeg('mathTypography', settings.mathTypography);
     syncSeg('uiDensity', settings.uiDensity);
     syncSeg('fontScale', String(settings.fontScale));
