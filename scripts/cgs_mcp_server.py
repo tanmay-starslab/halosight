@@ -58,6 +58,7 @@ CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
     "galpy-gala",
     "gizmo-fire",
     "halotools",
+    "grizli",
     "lenstronomy",
     "linetools",
     "mesa",
@@ -274,6 +275,34 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                     "type": "object",
                     "description": "Optional full JSON payload forwarded to /api/toolkits/pyigm/run.",
                 },
+            },
+        },
+    },
+    "halosight_grizli_run": {
+        "name": "halosight_grizli_run",
+        "description": (
+            "Run Dual-Engine grizli JWST NIRISS/NIRCam WFSS & HST WFC3 slitless 2D dispersed grism "
+            "forward-modeling, contamination subtraction, joint 2D p(z) fitting, and 2D emission-line "
+            "maps (H-alpha, [OIII], [OII]) via POST /api/toolkits/grizli/run."
+        ),
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {"type": "string", "description": "Preset ID (niriss_glass_z185, nircam_fresco_z52, nircam_eiger_z61, hst_wfc3_g141_z135)."},
+                "grism": {"type": "string", "enum": ["niriss_gr150r", "niriss_gr150c", "nircam_wfss_f356w", "nircam_wfss_f444w", "hst_wfc3_g102", "hst_wfc3_g141"]},
+                "z_true": {"type": "number", "description": "Target galaxy redshift z_true."},
+                "z_min": {"type": "number", "description": "Minimum redshift for p(z) scan."},
+                "z_max": {"type": "number", "description": "Maximum redshift for p(z) scan."},
+                "position_angles_deg": {"type": "array", "items": {"type": "number"}, "description": "Observing position angles in degrees (1-4 entries)."},
+                "contam_strength": {"type": "number", "description": "Relative contamination flux strength."},
+                "r_eff_arcsec": {"type": "number", "description": "Continuum morphological half-light radius in arcsec."},
+                "line_flux_ha_1e17": {"type": "number", "description": "H-alpha flux in 1e-17 erg s^-1 cm^-2."},
+                "line_flux_oiii_1e17": {"type": "number", "description": "[OIII] 5007 flux in 1e-17 erg s^-1 cm^-2."},
+                "line_flux_oii_1e17": {"type": "number", "description": "[OII] 3727 flux in 1e-17 erg s^-1 cm^-2."},
+                "payload": {"type": "object", "description": "Optional full grizli request payload."},
             },
         },
     },
@@ -1317,10 +1346,12 @@ class CgsMcpServer:
             "halosight_maps_fits",
             "halosight_maps_panel_grid",
             "halosight_halox_run",
+            "halosight_grizli_run",
             "halosight_pyigm_run",
         ):
             endpoint_map = {
                 "halosight_halox_run": "/api/toolkits/halox/run",
+                "halosight_grizli_run": "/api/toolkits/grizli/run",
                 "halosight_camels_export": "/api/camels/export",
                 "halosight_jwst_nebular_analyze": "/api/jwst-nebular/analyze",
                 "halosight_linetools_run": "/api/toolkits/linetools/run",

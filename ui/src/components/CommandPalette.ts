@@ -206,6 +206,7 @@ export interface CommandPaletteActions {
   onOpenGizmoFireToolkit?: () => void;
   onOpenHalotoolsToolkit?: () => void;
   onOpenHaloxToolkit?: () => void;
+  onOpenGrizliToolkit?: () => void;
   onOpenLenstronomyToolkit?: () => void;
   onOpenMesaToolkit?: () => void;
   onOpenMsaexpToolkit?: () => void;
@@ -1168,6 +1169,15 @@ export class CommandPalette {
       'halox jax autodiff toolkit dual engine hmf tinker08 tinker10 bias concentration diemer19 dutton14 sigma8 omega_m sensitivity',
       31,
       () => this.extraActions.onOpenHaloxToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'grizli JWST & HST Slitless Grism Toolkit',
+      'Dual-Engine Toolkit — NIRISS GR150R/C, NIRCam WFSS, HST WFC3 G102/G141 multi-PA 2D beams, p(z) & 2D line maps',
+      'grizli jwst hst niriss gr150r gr150c nircam wfss wfc3 g102 g141 grism slitless contamination redshift pz line map brammer',
+      31,
+      () => this.extraActions.onOpenGrizliToolkit?.(),
     );
     this.pushItem(
       items,

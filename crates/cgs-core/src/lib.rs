@@ -67,6 +67,7 @@ pub mod galfit_toolkit;
 pub mod galpy_toolkit;
 pub mod gizmo_fire_toolkit;
 pub mod grb_afterglow;
+pub mod grizli_toolkit;
 pub mod gw_smbh;
 pub mod habitability_ebm;
 pub mod halotools_toolkit;
