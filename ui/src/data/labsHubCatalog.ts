@@ -46,6 +46,7 @@ export type LabHubActionKey =
   | 'onOpenRbcodesToolkit'
   | 'onOpenGalaxToolkit'
   | 'onOpenMsaexpToolkit'
+  | 'onOpenGrizliToolkit'
   | 'onOpenPyigmToolkit'
   | 'onOpenPianistpyToolkit'
   | 'onOpenLinetoolsToolkit'
@@ -392,6 +393,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['msaexp', 'jwst', 'nirspec', 'msa', 'prism', 'g140m', 'g235m', 'g395m', 'z_spec', 'redshift', 'balmer', 'brammer', 'oiii', 'lya'],
+  },
+  {
+    id: 'grizli',
+    actionKey: 'onOpenGrizliToolkit',
+    title: 'grizli JWST & HST Slitless Grism Studio',
+    description: 'NIRISS GR150R/C, NIRCam WFSS, and HST WFC3 G102/G141 multi-PA 2D dispersed beams, contamination subtraction, joint p(z), and 2D emission-line maps.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['grizli', 'jwst', 'hst', 'niriss', 'gr150r', 'gr150c', 'nircam', 'wfss', 'wfc3', 'g102', 'g141', 'grism', 'slitless', 'contamination', 'line map', 'brammer'],
   },
   {
     id: 'pianistpy',

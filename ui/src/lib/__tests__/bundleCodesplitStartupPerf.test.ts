@@ -135,7 +135,7 @@ describe('w69a UI bundle code-splitting & startup performance', () => {
   });
 
   it('normalizes all built-in toolkit IDs and aliases via lightweight toolkitIds.ts', () => {
-    assert.equal(BUILTIN_TOOLKIT_IDS.length, 40);
+    assert.equal(BUILTIN_TOOLKIT_IDS.length, 41);
     for (const id of BUILTIN_TOOLKIT_IDS) {
       assert.equal(normalizeToolkitId(id), id);
     }

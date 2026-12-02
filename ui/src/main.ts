@@ -1031,6 +1031,7 @@ function bootstrap(): void {
   let openRbcodesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openGalaxToolkit = (): void => {};
   let openHaloxToolkit = (): void => {};
+  let openGrizliToolkit = (_opts?: { preset?: string }): void => {};
   let openMsaexpToolkit = (_opts?: { popout?: boolean }): void => {};
   let openPyigmToolkit = (): void => {};
   let openPianistpyToolkit = (_opts?: { preset?: string }): void => {};
@@ -1624,6 +1625,15 @@ function bootstrap(): void {
     (m) =>
       new m.HaloxToolkitModal({
         onPopOut: () => popOutToolkit('halox'),
+      }),
+    lazyModalBase,
+  );
+  const grizliToolkitModal = createLazyModal(
+    'grizliToolkit',
+    () => import('./components/GrizliToolkitModal'),
+    (m) =>
+      new m.GrizliToolkitModal({
+        onPopOut: () => popOutToolkit('grizli'),
       }),
     lazyModalBase,
   );
@@ -3269,6 +3279,11 @@ function bootstrap(): void {
       case 'halox-jax':
         openHaloxToolkit();
         return true;
+      case 'grizli':
+      case 'grizli-toolkit':
+      case 'grizli-grism':
+        openGrizliToolkit();
+        return true;
       case 'msaexp':
       case 'msaexp-toolkit':
       case 'nirspec-msa':
@@ -4452,6 +4467,10 @@ function bootstrap(): void {
     void haloxToolkitModal.open();
   };
 
+  openGrizliToolkit = (opts?: { preset?: string }) => {
+    void grizliToolkitModal.open(opts);
+  };
+
   openMsaexpToolkit = (opts?: { popout?: boolean }) => {
     void msaexpToolkitModal.open(opts);
   };
@@ -5548,6 +5567,7 @@ function bootstrap(): void {
       onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
       onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
       onOpenHaloxToolkit: () => openHaloxToolkit(),
+      onOpenGrizliToolkit: () => openGrizliToolkit(),
       onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
       onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
       onOpenThorToolkit: () => openThorToolkit(),
@@ -5659,6 +5679,7 @@ function bootstrap(): void {
     onOpenSwiftToolkit: () => openSwiftToolkit(),
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenHaloxToolkit: () => openHaloxToolkit(),
+    onOpenGrizliToolkit: () => openGrizliToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
     onOpenGalapyToolkit: () => openGalapyToolkit(),
     onOpenRbcodesToolkit: () => openRbcodesToolkit(),

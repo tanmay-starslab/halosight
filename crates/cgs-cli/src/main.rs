@@ -167,6 +167,48 @@ enum Commands {
         #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "csv"])]
         json: bool,
     },
+    /// Run the Dual-Engine grizli JWST/HST slitless grism forward-modeling, p(z) fitting & 2D line-map toolkit.
+    Grizli {
+        /// Preset (`niriss_glass_z185`, `nircam_fresco_z52`, `nircam_eiger_z61`, `hst_wfc3_g141_z135`).
+        #[arg(long, default_value = "niriss_glass_z185")]
+        preset: String,
+        /// Grism disperser (`niriss_gr150r`, `niriss_gr150c`, `nircam_wfss_f356w`, `nircam_wfss_f444w`, `hst_wfc3_g102`, `hst_wfc3_g141`).
+        #[arg(long)]
+        grism: Option<String>,
+        /// Target redshift z_true.
+        #[arg(long)]
+        z_true: Option<f64>,
+        /// Minimum redshift for joint 2D p(z) scan.
+        #[arg(long)]
+        z_min: Option<f64>,
+        /// Maximum redshift for joint 2D p(z) scan.
+        #[arg(long)]
+        z_max: Option<f64>,
+        /// Comma-separated observing position angles in degrees (e.g. `0,90`).
+        #[arg(long)]
+        pa: Option<String>,
+        /// Relative contamination flux strength (`0.0..=3.0`).
+        #[arg(long)]
+        contam_strength: Option<f64>,
+        /// Direct-image continuum half-light radius R_e in arcsec.
+        #[arg(long)]
+        r_eff: Option<f64>,
+        /// H-alpha line flux in 1e-17 erg s^-1 cm^-2.
+        #[arg(long)]
+        flux_ha: Option<f64>,
+        /// [OIII] 5007 line flux in 1e-17 erg s^-1 cm^-2.
+        #[arg(long)]
+        flux_oiii: Option<f64>,
+        /// [OII] 3727 line flux in 1e-17 erg s^-1 cm^-2.
+        #[arg(long)]
+        flux_oii: Option<f64>,
+        /// Emit full machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Print local Python grizli bridge status instead of running the solver.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+    },
     /// Run Dual-Engine GalaPy panchromatic UV-to-radio SED modeling & dust attenuation.
     Galapy {
         /// Astrophysical preset (highz_dsfg, local_starburst, mw_spiral, quiescent_etg, ulirg_merger).
@@ -1344,6 +1386,137 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             range, bin.n_rays, med, iqr, fc
                         );
                     }
+                }
+            }
+        }
+        Commands::Grizli {
+            preset,
+            grism,
+            z_true,
+            z_min,
+            z_max,
+            pa,
+            contam_strength,
+            r_eff,
+            flux_ha,
+            flux_oiii,
+            flux_oii,
+            json,
+            status,
+        } => {
+            use cgs_core::grizli_toolkit::{
+                detect_local_grizli_bridge, grizli_presets, run_grizli_toolkit, GrizliGrism,
+                GrizliToolkitRequest,
+            };
+
+            if status {
+                let bridge = detect_local_grizli_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&bridge)?);
+                } else {
+                    println!(
+                        "grizli engine={} native={} python_bridge={} grizli={}",
+                        bridge.native_engine,
+                        bridge.native_available,
+                        bridge.python_bridge_available,
+                        bridge.grizli_version.as_deref().unwrap_or("none")
+                    );
+                }
+                return Ok(());
+            }
+
+            let mut req = grizli_presets()
+                .into_iter()
+                .find(|p| p.id == preset)
+                .map(|p| p.request)
+                .unwrap_or_else(|| GrizliToolkitRequest {
+                    preset_id: preset.clone(),
+                    ..GrizliToolkitRequest::default()
+                });
+
+            if let Some(ref s) = grism {
+                req.grism = match s.as_str() {
+                    "niriss_gr150r" => GrizliGrism::NirissGr150r,
+                    "niriss_gr150c" => GrizliGrism::NirissGr150c,
+                    "nircam_wfss_f356w" => GrizliGrism::NircamWfssF356w,
+                    "nircam_wfss_f444w" => GrizliGrism::NircamWfssF444w,
+                    "hst_wfc3_g102" => GrizliGrism::HstWfc3G102,
+                    "hst_wfc3_g141" => GrizliGrism::HstWfc3G141,
+                    other => {
+                        return Err(format!(
+                            "Unsupported --grism '{other}' (use niriss_gr150r, niriss_gr150c, nircam_wfss_f356w, nircam_wfss_f444w, hst_wfc3_g102, hst_wfc3_g141)"
+                        )
+                        .into())
+                    }
+                };
+            }
+            if let Some(v) = z_true {
+                req.z_true = v;
+            }
+            if let Some(v) = z_min {
+                req.z_min = v;
+            }
+            if let Some(v) = z_max {
+                req.z_max = v;
+            }
+            if let Some(ref s) = pa {
+                let mut parsed = Vec::new();
+                for tok in s.split(',') {
+                    let trimmed = tok.trim();
+                    if !trimmed.is_empty() {
+                        parsed.push(trimmed.parse::<f64>()?);
+                    }
+                }
+                if !parsed.is_empty() {
+                    req.position_angles_deg = parsed;
+                }
+            }
+            if let Some(v) = contam_strength {
+                req.contam_strength = v;
+            }
+            if let Some(v) = r_eff {
+                req.r_eff_arcsec = v;
+            }
+            if let Some(v) = flux_ha {
+                req.line_flux_ha_1e17 = v;
+            }
+            if let Some(v) = flux_oiii {
+                req.line_flux_oiii_1e17 = v;
+            }
+            if let Some(v) = flux_oii {
+                req.line_flux_oii_1e17 = v;
+            }
+
+            let res = run_grizli_toolkit(&req)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "grizli {} preset={} z_true={:.4} z_MAP={:.4} (+{:.4}/-{:.4}) dchi2={:.1} contam={:.1}%",
+                    res.grism_label,
+                    res.preset_id,
+                    res.redshift_fit.z_true,
+                    res.redshift_fit.z_map,
+                    res.redshift_fit.z_err_plus,
+                    res.redshift_fit.z_err_minus,
+                    res.redshift_fit.delta_chi2,
+                    res.mean_contam_fraction * 100.0
+                );
+                println!(
+                    "{:<12} {:>8} {:>10} {:>8} {:>9} {:>10}",
+                    "Line", "obs_um", "F_1e-17", "S/N", "Re_line", "Re_ratio"
+                );
+                for lm in &res.line_maps {
+                    println!(
+                        "{:<12} {:>8.3} {:>10.2} {:>8.1} {:>9.3} {:>10.2}",
+                        lm.line_id,
+                        lm.obs_wave_um,
+                        lm.flux_recovered_1e17,
+                        lm.snr,
+                        lm.r_eff_line_arcsec,
+                        lm.r_eff_ratio
+                    );
                 }
             }
         }
@@ -2849,6 +3022,41 @@ mod tests {
             "--json"
         ])
         .is_ok());
+    }
+
+    #[test]
+    fn test_grizli_cli_subcommand_parses() {
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "grizli",
+            "--preset",
+            "nircam_fresco_z52",
+            "--grism",
+            "nircam_wfss_f444w",
+            "--z-true",
+            "5.2",
+            "--pa",
+            "15,105",
+            "--json",
+        ])
+        .expect("cgs grizli should parse cleanly");
+        match cli.command {
+            Commands::Grizli {
+                preset,
+                grism,
+                z_true,
+                pa,
+                json,
+                ..
+            } => {
+                assert_eq!(preset, "nircam_fresco_z52");
+                assert_eq!(grism.as_deref(), Some("nircam_wfss_f444w"));
+                assert_eq!(z_true, Some(5.2));
+                assert_eq!(pa.as_deref(), Some("15,105"));
+                assert!(json);
+            }
+            _ => panic!("Expected Grizli subcommand"),
+        }
     }
 
     #[test]
