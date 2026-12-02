@@ -1969,14 +1969,36 @@ pub fn estimate_dbscan_eps(mat: &StandardizedMatrix, min_pts: usize) -> (f64, Ve
         .into_par_iter()
         .map(|i| {
             let ri = mat.row(i);
-            let mut dists = Vec::with_capacity(n);
-            for j in 0..n {
-                if i != j {
-                    dists.push(sq_dist(ri, mat.row(j)).sqrt());
+            if k <= 32 {
+                // Zero-allocation fixed stack buffer maintaining the k smallest squared distances,
+                // avoiding O(N) heap allocs, O(N) sqrt() calls, and O(N log N) full sort per point.
+                let mut top = [f64::INFINITY; 32];
+                for j in 0..n {
+                    if i == j {
+                        continue;
+                    }
+                    let d2 = sq_dist(ri, mat.row(j));
+                    if d2 < top[k - 1] {
+                        let mut pos = k - 1;
+                        while pos > 0 && d2 < top[pos - 1] {
+                            top[pos] = top[pos - 1];
+                            pos -= 1;
+                        }
+                        top[pos] = d2;
+                    }
                 }
+                top[k - 1].sqrt()
+            } else {
+                let mut d2s = Vec::with_capacity(n - 1);
+                for j in 0..n {
+                    if i != j {
+                        d2s.push(sq_dist(ri, mat.row(j)));
+                    }
+                }
+                let target = (k - 1).min(d2s.len() - 1);
+                let (_, kth, _) = d2s.select_nth_unstable_by(target, |a, b| a.total_cmp(b));
+                (*kth).sqrt()
             }
-            dists.sort_by(|a, b| a.total_cmp(b));
-            dists[(k - 1).min(dists.len() - 1)]
         })
         .collect();
     k_dists.sort_by(|a, b| a.total_cmp(b));
@@ -2041,6 +2063,8 @@ pub fn fit_dbscan(
     const UNVISITED: i32 = -2;
     const NOISE: i32 = -1;
     let mut labels = vec![UNVISITED; n];
+    let mut queued = vec![false; n];
+    let mut queue: Vec<usize> = Vec::new();
     let mut cluster_id = 0i32;
 
     for i in 0..n {
@@ -2052,7 +2076,14 @@ pub fn fit_dbscan(
             continue;
         }
         labels[i] = cluster_id;
-        let mut queue = neighbors[i].clone();
+        queued[i] = true;
+        queue.clear();
+        for &nb in &neighbors[i] {
+            if !queued[nb] && (labels[nb] == UNVISITED || labels[nb] == NOISE) {
+                queued[nb] = true;
+                queue.push(nb);
+            }
+        }
         let mut head = 0;
         while head < queue.len() {
             let q = queue[head];
@@ -2066,7 +2097,8 @@ pub fn fit_dbscan(
             labels[q] = cluster_id;
             if neighbors[q].len() >= min_pts {
                 for &nb in &neighbors[q] {
-                    if labels[nb] == UNVISITED || labels[nb] == NOISE {
+                    if !queued[nb] && (labels[nb] == UNVISITED || labels[nb] == NOISE) {
+                        queued[nb] = true;
                         queue.push(nb);
                     }
                 }
@@ -4006,5 +4038,60 @@ mod tests {
                 "Adjusted Rand Index must be bit-for-bit identical across 1 vs 4 threads"
             );
         }
+    }
+
+    #[test]
+    fn test_dbscan_k_distance_and_bfs_match_naive_reference() {
+        let mut rng = SplitMix64::new(0x72D0_DB5C);
+        let n = 120usize;
+        let d = 4usize;
+        let mut data = Vec::with_capacity(n * d);
+        for i in 0..n {
+            let cluster = i % 3;
+            for j in 0..d {
+                let center = (cluster as f64) * 3.5 + (j as f64) * 0.25;
+                data.push(center + rng.next_gaussian() * 0.35);
+            }
+        }
+        let mat = StandardizedMatrix {
+            n_samples: n,
+            n_features: d,
+            features: MlFeatureId::ALL[..d].to_vec(),
+            centers: vec![0.0; d],
+            scales: vec![1.0; d],
+            data,
+        };
+
+        // Test both stack fast-path (k <= 32) and fallback quickselect path (k > 32)
+        for min_pts in [6usize, 40usize] {
+            let (eps, k_dists, elbow) = estimate_dbscan_eps(&mat, min_pts);
+            let k = min_pts.clamp(2, n - 1);
+            let mut ref_k_dists: Vec<f64> = (0..n)
+                .map(|i| {
+                    let ri = mat.row(i);
+                    let mut dists: Vec<f64> = (0..n)
+                        .filter(|&j| j != i)
+                        .map(|j| sq_dist(ri, mat.row(j)).sqrt())
+                        .collect();
+                    dists.sort_by(|a, b| a.total_cmp(b));
+                    dists[k - 1]
+                })
+                .collect();
+            ref_k_dists.sort_by(|a, b| a.total_cmp(b));
+
+            assert_eq!(k_dists.len(), ref_k_dists.len());
+            for (got, expected) in k_dists.iter().zip(ref_k_dists.iter()) {
+                assert!(
+                    (got - expected).abs() < 1e-12,
+                    "k-distance mismatch for min_pts={min_pts}: got={got} expected={expected}"
+                );
+            }
+            assert!(eps.is_finite() && eps > 0.0 && elbow < n);
+        }
+
+        // Verify dense clusters find all 3 clusters cleanly with zero duplicate BFS drift
+        let fit = fit_dbscan(&mat, Some(1.6), Some(6));
+        assert_eq!(fit.n_clusters, 3);
+        assert!(fit.n_noise < 10);
     }
 }
