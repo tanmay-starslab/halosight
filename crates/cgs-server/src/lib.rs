@@ -1,6 +1,7 @@
 //! HaloSight — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
 
 pub mod agama_toolkit_api;
+pub mod agent_orchestrator;
 pub mod agn_smbh_api;
 pub mod ai_workspace;
 pub mod arepo_sublink_toolkit_api;
@@ -343,6 +344,7 @@ pub struct AppState {
     pub live_rpc: live_rpc::LiveRpcHub,
     pub chat: chat::ChatState,
     pub ai_workspace: ai_workspace::AiWorkspaceState,
+    pub agent_orchestrator: agent_orchestrator::AgentOrchestratorState,
     pub tng_api: tng_api::TngApiConfig,
     pub tng_archive_downloads: tng_spectra::TngArchiveDownloadStore,
     pub remote_ssh: remote_ssh::RemoteSshManager,
@@ -426,6 +428,7 @@ impl AppState {
             live_rpc: live_rpc::LiveRpcHub::new(),
             chat: chat::ChatState::from_env(),
             ai_workspace: ai_workspace::AiWorkspaceState::default(),
+            agent_orchestrator: agent_orchestrator::AgentOrchestratorState::new(),
             tng_api: tng_api::TngApiConfig::from_env(),
             tng_archive_downloads: tng_spectra::TngArchiveDownloadStore::new(),
             remote_ssh,
@@ -1238,6 +1241,27 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/ai/agent/plan-and-run",
             post(ai_workspace::agent_plan_and_run_handler),
+        )
+        // Phase A5: Astro-Orca Multi-Agent Science DAG Orchestrator
+        .route(
+            "/api/orchestrator/templates",
+            get(agent_orchestrator::templates_get_handler),
+        )
+        .route(
+            "/api/orchestrator/dags",
+            get(agent_orchestrator::dags_get_handler).post(agent_orchestrator::dags_post_handler),
+        )
+        .route(
+            "/api/orchestrator/dags/{id}/run",
+            post(agent_orchestrator::dag_run_handler),
+        )
+        .route(
+            "/api/orchestrator/dags/{id}/nodes/{node_id}/approve",
+            post(agent_orchestrator::dag_node_approve_handler),
+        )
+        .route(
+            "/api/orchestrator/dags/{id}/cancel",
+            post(agent_orchestrator::dag_cancel_handler),
         )
         .route("/api/check-update", get(routes_system::check_update_handler))
         .route("/api/telemetry", get(routes_system::telemetry_handler))
