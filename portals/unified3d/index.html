@@ -2014,7 +2014,7 @@
     position: fixed;
     top: -9999px;
     left: -9999px;
-    z-index: 9800;
+    z-index: var(--z-tooltip, 9500);
     max-width: 280px;
     min-width: 100px;
     padding: 8px 10px;
@@ -2028,7 +2028,7 @@
     pointer-events: none;
     opacity: 0;
     transform: translateY(3px) scale(0.985);
-    transition: opacity 110ms ease, transform 110ms ease;
+    transition: opacity 140ms cubic-bezier(0.22, 1, 0.36, 1), transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
     font-family: var(--sans);
     font-size: 12px;
     line-height: 1.4;
@@ -2039,6 +2039,7 @@
   .cgs-v3d-tooltip.visible {
     opacity: 1;
     transform: translateY(0) scale(1);
+    pointer-events: auto;
   }
   .cgs-v3d-tooltip.is-measuring {
     visibility: hidden;
@@ -2260,8 +2261,8 @@
         <span class="v3d-superres-hint" id="v3d-gpu-status-pill" data-gpu-backend="webgl2">WebGL2</span>
       </div>
       <div class="v3d-render-seg" id="v3d-gpu-toggle-row" role="group" aria-label="Select WebGL2 or WebGPU Compute renderer" hidden style="display:none;">
-        <button type="button" class="v3d-render-btn active" data-v3d-gpu-mode="webgl2" aria-pressed="true" title="WebGL2 multi-level clipmap raymarcher">WebGL2</button>
-        <button type="button" class="v3d-render-btn" data-v3d-gpu-mode="webgpu" aria-pressed="false" title="WebGPU WGSL 3D compute raymarcher with rgba16float HDR &amp; live histogram">WebGPU Compute</button>
+        <button type="button" class="v3d-render-btn active" data-v3d-gpu-mode="webgl2" aria-pressed="true" data-tooltip="WebGL2 multi-level clipmap raymarcher">WebGL2</button>
+        <button type="button" class="v3d-render-btn" data-v3d-gpu-mode="webgpu" aria-pressed="false" data-tooltip="WebGPU WGSL 3D compute raymarcher with rgba16float HDR &amp; live histogram">WebGPU Compute</button>
       </div>
       <canvas id="v3d-webgpu-hist" width="240" height="36" hidden aria-label="WebGPU 64-bin transfer-function histogram" style="display:none;width:100%;height:36px;border-radius:6px;margin-top:6px;background:rgba(0,0,0,0.28);"></canvas>
     </section>
@@ -2435,6 +2436,7 @@ let v3dTipAnchor = null;
 let v3dDescribedAnchor = null;
 let v3dTipPrevDescribedBy = null;
 let v3dTipTimer = null;
+let v3dTipHideTimer = null;
 let v3dTipVisible = false;
 let v3dLastPointerDownAt = 0;
 
@@ -2446,9 +2448,19 @@ function stashV3dTitle(el) {
   el.removeAttribute("title");
   const trimmed = raw ? raw.trim() : "";
   const isAutoAria = el.getAttribute(V3D_AUTO_ARIA_LABEL_ATTR) === "1";
+  const isAutoTip = el.getAttribute("data-cgs-auto-tooltip") === "1";
   const hasVisibleText = (el.textContent || "").trim().length > 0;
   if (trimmed) {
     el.setAttribute("data-cgs-title", trimmed);
+    if (
+      isAutoTip ||
+      (!el.hasAttribute("data-tooltip") &&
+        !el.hasAttribute("data-tip") &&
+        !el.hasAttribute("data-tip-title"))
+    ) {
+      el.setAttribute("data-tooltip", trimmed);
+      el.setAttribute("data-cgs-auto-tooltip", "1");
+    }
     if (hasVisibleText) {
       if (isAutoAria) {
         el.removeAttribute("aria-label");
@@ -2464,6 +2476,10 @@ function stashV3dTitle(el) {
   } else {
     el.removeAttribute("data-cgs-title");
     el.removeAttribute("data-native-title");
+    if (isAutoTip) {
+      el.removeAttribute("data-tooltip");
+      el.removeAttribute("data-cgs-auto-tooltip");
+    }
     if (isAutoAria) {
       el.removeAttribute("aria-label");
       el.removeAttribute(V3D_AUTO_ARIA_LABEL_ATTR);
@@ -2483,7 +2499,8 @@ function stashV3dSubtree(node) {
     node.querySelectorAll("[title]").forEach(stashV3dTitle);
   }
 }
-stashV3dSubtree(document.body);
+const v3dObserveRoot = document.documentElement || document.body;
+stashV3dSubtree(v3dObserveRoot);
 
 const v3dTitleObserver = new MutationObserver((recs) => {
   for (const r of recs) {
@@ -2502,7 +2519,7 @@ const v3dTitleObserver = new MutationObserver((recs) => {
     }
   }
 });
-v3dTitleObserver.observe(document.body, {
+v3dTitleObserver.observe(v3dObserveRoot, {
   subtree: true,
   childList: true,
   attributes: true,
@@ -2531,11 +2548,31 @@ function unlinkV3dDescribedBy() {
   v3dTipPrevDescribedBy = null;
 }
 
+function clearV3dHideTimer() {
+  if (v3dTipHideTimer !== null) {
+    clearTimeout(v3dTipHideTimer);
+    v3dTipHideTimer = null;
+  }
+}
+
+function scheduleV3dHide(delayMs = 150) {
+  clearV3dHideTimer();
+  if (!v3dTipVisible) {
+    hideV3dTooltip();
+    return;
+  }
+  v3dTipHideTimer = setTimeout(() => {
+    v3dTipHideTimer = null;
+    hideV3dTooltip();
+  }, delayMs);
+}
+
 function hideV3dTooltip() {
   if (v3dTipTimer !== null) {
     clearTimeout(v3dTipTimer);
     v3dTipTimer = null;
   }
+  clearV3dHideTimer();
   unlinkV3dDescribedBy();
   v3dTipAnchor = null;
   if (v3dTipVisible) {
@@ -2618,6 +2655,7 @@ function findV3dTooltipAnchor(target) {
 }
 
 function scheduleV3dTooltip(anchor, delayMs) {
+  clearV3dHideTimer();
   if (v3dTipTimer !== null) clearTimeout(v3dTipTimer);
   unlinkV3dDescribedBy();
   v3dTipAnchor = anchor;
@@ -2631,8 +2669,15 @@ function scheduleV3dTooltip(anchor, delayMs) {
   }
 }
 
+document.addEventListener("pointerenter", (e) => {
+  if (e.target instanceof Element) stashV3dAncestors(e.target);
+}, true);
 document.addEventListener("pointerover", (e) => {
   if (e.pointerType === "touch") return;
+  if (e.target instanceof Node && v3dTipEl.contains(e.target)) {
+    clearV3dHideTimer();
+    return;
+  }
   if (e.target instanceof Element) stashV3dAncestors(e.target);
   const anchor = findV3dTooltipAnchor(e.target);
   if (!anchor) return;
@@ -2641,14 +2686,29 @@ document.addEventListener("pointerover", (e) => {
     hideV3dTooltip();
     return;
   }
-  if (anchor === v3dTipAnchor && (v3dTipVisible || v3dTipTimer !== null)) return;
+  if (anchor === v3dTipAnchor && (v3dTipVisible || v3dTipTimer !== null)) {
+    clearV3dHideTimer();
+    return;
+  }
+  clearV3dHideTimer();
   scheduleV3dTooltip(anchor, v3dSettings.tooltipDelayMs);
 }, true);
 document.addEventListener("pointerout", (e) => {
   if (!v3dTipAnchor) return;
-  if (e.relatedTarget instanceof Node && v3dTipAnchor.contains(e.relatedTarget)) return;
-  hideV3dTooltip();
+  if (e.relatedTarget instanceof Node) {
+    if (v3dTipAnchor.contains(e.relatedTarget) || v3dTipEl.contains(e.relatedTarget)) {
+      clearV3dHideTimer();
+      return;
+    }
+  }
+  const fromAnchor = !(e.target instanceof Node) || v3dTipAnchor.contains(e.target);
+  const fromTooltip = e.target instanceof Node && v3dTipEl.contains(e.target);
+  if (!fromAnchor && !fromTooltip) return;
+  scheduleV3dHide();
 }, true);
+if (document.documentElement) {
+  document.documentElement.addEventListener("pointerleave", hideV3dTooltip);
+}
 document.addEventListener("pointerdown", () => {
   v3dLastPointerDownAt = Date.now();
   hideV3dTooltip();
@@ -4923,6 +4983,50 @@ function syncParcelPillText() {
       parcelEwEl.textContent = `EW ${ewStr} mÅ`;
     }
   }
+  _parcelPillDimsDirty = true;
+}
+
+// Reusable scratch objects & cached layout metrics for 2D/3D overlays (avoids per-frame GC and layout thrash)
+let _parcelProjVec = null;
+let _parcelAccentCol = null;
+let _parcelResVec = null;
+let _parcelLastBeaconX = NaN;
+let _parcelLastBeaconY = NaN;
+let _parcelLastBeaconZ = NaN;
+let _parcelLastStemH = "";
+let _parcelPillW = 220;
+let _parcelPillH = 28;
+let _parcelPillDimsDirty = true;
+let _overlayStageW = 0;
+let _overlayStageH = 0;
+let _overlayLeftSafe = 72;
+let _overlayLayoutDirty = true;
+let _lastPartTypeCamSig = "";
+
+function invalidateOverlayLayoutCache() {
+  _overlayLayoutDirty = true;
+  _parcelPillDimsDirty = true;
+  _lastPartTypeCamSig = "";
+}
+
+function getCachedOverlayLayout() {
+  if (_overlayLayoutDirty && stageEl) {
+    const stageRect = stageEl.getBoundingClientRect();
+    _overlayStageW = stageEl.clientWidth || Math.round(stageRect.width) || 0;
+    _overlayStageH = stageEl.clientHeight || Math.round(stageRect.height) || 0;
+    let leftSafe = 72;
+    if (drawerOpen && drawer) {
+      const dr = drawer.getBoundingClientRect();
+      if (dr.width > 10) {
+        leftSafe = Math.max(leftSafe, Math.ceil(dr.right - stageRect.left) + 12);
+      } else {
+        leftSafe = 396;
+      }
+    }
+    _overlayLeftSafe = leftSafe;
+    _overlayLayoutDirty = false;
+  }
+  return { stageW: _overlayStageW, stageH: _overlayStageH, leftSafe: _overlayLeftSafe };
 }
 
 function updateParcelOverlayDOM() {
@@ -4934,12 +5038,21 @@ function updateParcelOverlayDOM() {
     return;
   }
 
-  const stageW = stageEl.clientWidth || 600;
-  const stageH = stageEl.clientHeight || 400;
+  const layout = getCachedOverlayLayout();
+  const stageW = layout.stageW || 600;
+  const stageH = layout.stageH || 400;
   const leftSafe = drawerOpen ? Math.min(396, stageW * 0.62) : 68;
   const rightSafe = 14;
   const topSafe = 50;
   const bottomSafe = 18;
+
+  if (_parcelPillDimsDirty) {
+    _parcelPillW = parcelPillEl.offsetWidth || 220;
+    _parcelPillH = parcelPillEl.offsetHeight || 28;
+    _parcelPillDimsDirty = false;
+  }
+  const pillW = _parcelPillW;
+  const pillH = _parcelPillH;
 
   let sx = stageW * 0.5;
   let sy = stageH * 0.5;
@@ -4947,17 +5060,15 @@ function updateParcelOverlayDOM() {
 
   const wp = parcelWorldPoint(parcelState.currentT);
   if (wp && viewer?.camera && viewer?.THREE) {
-    const vec = new viewer.THREE.Vector3(wp[0], wp[1], wp[2]);
-    vec.project(viewer.camera);
-    if (vec.z >= -1 && vec.z <= 1) {
-      sx = (vec.x * 0.5 + 0.5) * stageW;
-      sy = (-vec.y * 0.5 + 0.5) * stageH;
+    if (!_parcelProjVec) _parcelProjVec = new viewer.THREE.Vector3();
+    _parcelProjVec.set(wp[0], wp[1], wp[2]).project(viewer.camera);
+    if (_parcelProjVec.z >= -1 && _parcelProjVec.z <= 1) {
+      sx = (_parcelProjVec.x * 0.5 + 0.5) * stageW;
+      sy = (-_parcelProjVec.y * 0.5 + 0.5) * stageH;
       onScreen = sx >= 10 && sx <= stageW - 10 && sy >= 10 && sy <= stageH - 10;
     }
   }
 
-  const pillW = parcelPillEl.offsetWidth || 220;
-  const pillH = parcelPillEl.offsetHeight || 28;
   const maxPillLeft = Math.max(leftSafe, stageW - rightSafe - pillW);
 
   if (onScreen) {
@@ -4978,7 +5089,11 @@ function updateParcelOverlayDOM() {
     const dist = Math.hypot(dx, dy);
     const angleDeg = (Math.atan2(dy, dx) * 180) / Math.PI - 90;
     if (dist > 8) {
-      parcelStemEl.style.height = `${Math.max(8, dist - 6).toFixed(1)}px`;
+      const nextH = `${Math.max(8, dist - 6).toFixed(1)}px`;
+      if (nextH !== _parcelLastStemH) {
+        parcelStemEl.style.height = nextH;
+        _parcelLastStemH = nextH;
+      }
       parcelStemEl.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0) rotate(${angleDeg.toFixed(1)}deg)`;
       parcelStemEl.classList.add("visible");
     } else {
@@ -5002,10 +5117,11 @@ function syncParcelWebGL(triggerRender) {
   if (!viewer || !viewer.THREE || !parcelSceneGroup) return;
   const T = viewer.THREE;
   const eVal = parcelState.emphasis;
-  const accent = new T.Color(parcelAccentHex(parcelState.band));
+  if (!_parcelAccentCol) _parcelAccentCol = new T.Color();
+  _parcelAccentCol.set(parcelAccentHex(parcelState.band));
 
   if (selUniformsRef && selBaseCol) {
-    selUniformsRef.uCol.value.copy(selBaseCol).lerp(accent, eVal * 0.85);
+    selUniformsRef.uCol.value.copy(selBaseCol).lerp(_parcelAccentCol, eVal * 0.85);
     selUniformsRef.uA.value = selBaseAlpha + (0.96 - selBaseAlpha) * eVal;
   }
 
@@ -5013,22 +5129,27 @@ function syncParcelWebGL(triggerRender) {
   parcelSceneGroup.visible = visible;
   if (visible) {
     syncParcelRayGeometry();
-    const res = new T.Vector2();
-    viewer.renderer.getDrawingBufferSize(res);
+    if (!_parcelResVec) _parcelResVec = new T.Vector2();
+    viewer.renderer.getDrawingBufferSize(_parcelResVec);
     const pr = viewer.renderer.getPixelRatio();
     if (parcelGlowUniforms) {
-      parcelGlowUniforms.uRes.value.set(Math.max(1, res.x / 2), Math.max(1, res.y / 2));
+      parcelGlowUniforms.uRes.value.set(Math.max(1, _parcelResVec.x / 2), Math.max(1, _parcelResVec.y / 2));
       parcelGlowUniforms.uPx.value = (2.6 + 2.4 * eVal) * pr;
-      parcelGlowUniforms.uCol.value.copy(accent);
+      parcelGlowUniforms.uCol.value.copy(_parcelAccentCol);
       parcelGlowUniforms.uA.value = 0.44 * eVal;
     }
     const wp = parcelWorldPoint(parcelState.currentT);
     if (wp && parcelBeaconPoints && parcelBeaconUniforms) {
-      const posAttr = parcelBeaconPoints.geometry.getAttribute("position");
-      posAttr.setXYZ(0, wp[0], wp[1], wp[2]);
-      posAttr.needsUpdate = true;
+      if (wp[0] !== _parcelLastBeaconX || wp[1] !== _parcelLastBeaconY || wp[2] !== _parcelLastBeaconZ) {
+        const posAttr = parcelBeaconPoints.geometry.getAttribute("position");
+        posAttr.setXYZ(0, wp[0], wp[1], wp[2]);
+        posAttr.needsUpdate = true;
+        _parcelLastBeaconX = wp[0];
+        _parcelLastBeaconY = wp[1];
+        _parcelLastBeaconZ = wp[2];
+      }
       parcelBeaconUniforms.uDot.value = (18 + 10 * eVal) * pr;
-      parcelBeaconUniforms.uCol.value.copy(accent);
+      parcelBeaconUniforms.uCol.value.copy(_parcelAccentCol);
       parcelBeaconUniforms.uA.value = eVal;
       parcelBeaconPoints.visible = true;
     } else if (parcelBeaconPoints) {
@@ -5837,11 +5958,39 @@ function attachPartTypeControls() {
   smbhRow.insertAdjacentElement("afterend", dopplerRow);
 }
 
-function renderPartTypeOverlay2D() {
+let _ptProjOrigin = null;
+let _ptCamRight = null;
+let _ptCamUp = null;
+let _ptTmpR = null;
+let _ptTmpU = null;
+
+function buildPartTypeCamSig(stageW, stageH, leftSafe, isLight, r200) {
+  const cam = viewer?.camera;
+  let camPart = "nocam";
+  if (cam) {
+    cam.updateMatrixWorld?.();
+    const m = cam.matrixWorldInverse?.elements;
+    const p = cam.projectionMatrix?.elements;
+    if (m && p) {
+      camPart = `${m[0].toFixed(4)},${m[1].toFixed(4)},${m[2].toFixed(4)},${m[4].toFixed(4)},${m[5].toFixed(4)},${m[6].toFixed(4)},${m[8].toFixed(4)},${m[9].toFixed(4)},${m[10].toFixed(4)},${m[12].toFixed(3)},${m[13].toFixed(3)},${m[14].toFixed(3)}|${p[0].toFixed(4)},${p[5].toFixed(4)},${p[10].toFixed(4)}`;
+    }
+  }
+  return `${stageW}x${stageH}|${leftSafe}|${partTypeState.dm ? 1 : 0}${partTypeState.smbh ? 1 : 0}|${isLight ? 1 : 0}|${r200}|${camPart}`;
+}
+
+function renderPartTypeOverlay2D(force = false) {
   if (!partTypeCanvasEl || !stageEl) return;
-  const stageW = stageEl.clientWidth || 0;
-  const stageH = stageEl.clientHeight || 0;
+  const layout = getCachedOverlayLayout();
+  const stageW = layout.stageW;
+  const stageH = layout.stageH;
   if (stageW < 10 || stageH < 10) return;
+
+  const isLight = document.documentElement.dataset.theme === "light";
+  const r200 = getActiveR200cKpc();
+  const leftSafe = layout.leftSafe;
+  const camSig = buildPartTypeCamSig(stageW, stageH, leftSafe, isLight, r200);
+  if (!force && camSig === _lastPartTypeCamSig) return;
+  _lastPartTypeCamSig = camSig;
 
   const dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, 2));
   const targetW = Math.round(stageW * dpr);
@@ -5867,48 +6016,39 @@ function renderPartTypeOverlay2D() {
 
   let cx = stageW * 0.5;
   let cy = stageH * 0.5;
-  let projectRadiusPx = (worldR) => (worldR / Math.max(1e-3, getActiveR200cKpc())) * Math.min(stageW, stageH) * 0.34;
+  let projectRadiusPx = (worldR) => (worldR / Math.max(1e-3, r200)) * Math.min(stageW, stageH) * 0.34;
 
   if (viewer?.camera && viewer?.THREE) {
     const T = viewer.THREE;
     const cam = viewer.camera;
-    cam.updateMatrixWorld?.();
+    if (!_ptProjOrigin) {
+      _ptProjOrigin = new T.Vector3();
+      _ptCamRight = new T.Vector3();
+      _ptCamUp = new T.Vector3();
+      _ptTmpR = new T.Vector3();
+      _ptTmpU = new T.Vector3();
+    }
 
-    const origin = new T.Vector3(0, 0, 0);
-    const projOrigin = origin.clone().project(cam);
-    if (!Number.isFinite(projOrigin.x) || !Number.isFinite(projOrigin.y) || projOrigin.z < -1.2 || projOrigin.z > 1.2) {
+    _ptProjOrigin.set(0, 0, 0).project(cam);
+    if (!Number.isFinite(_ptProjOrigin.x) || !Number.isFinite(_ptProjOrigin.y) || _ptProjOrigin.z < -1.2 || _ptProjOrigin.z > 1.2) {
       return;
     }
-    cx = (projOrigin.x * 0.5 + 0.5) * stageW;
-    cy = (-projOrigin.y * 0.5 + 0.5) * stageH;
+    cx = (_ptProjOrigin.x * 0.5 + 0.5) * stageW;
+    cy = (-_ptProjOrigin.y * 0.5 + 0.5) * stageH;
 
     // Compute exact projected pixel radius for any world radius r (works for both persp & ortho)
-    const camRight = new T.Vector3(1, 0, 0).applyQuaternion(cam.quaternion).normalize();
-    const camUp = new T.Vector3(0, 1, 0).applyQuaternion(cam.quaternion).normalize();
+    _ptCamRight.set(1, 0, 0).applyQuaternion(cam.quaternion).normalize();
+    _ptCamUp.set(0, 1, 0).applyQuaternion(cam.quaternion).normalize();
     projectRadiusPx = (worldR) => {
-      const pR = camRight.clone().multiplyScalar(worldR).project(cam);
-      const pU = camUp.clone().multiplyScalar(worldR).project(cam);
-      const rx = Math.hypot((pR.x * 0.5 + 0.5) * stageW - cx, (-pR.y * 0.5 + 0.5) * stageH - cy);
-      const ry = Math.hypot((pU.x * 0.5 + 0.5) * stageW - cx, (-pU.y * 0.5 + 0.5) * stageH - cy);
+      _ptTmpR.copy(_ptCamRight).multiplyScalar(worldR).project(cam);
+      _ptTmpU.copy(_ptCamUp).multiplyScalar(worldR).project(cam);
+      const rx = Math.hypot((_ptTmpR.x * 0.5 + 0.5) * stageW - cx, (-_ptTmpR.y * 0.5 + 0.5) * stageH - cy);
+      const ry = Math.hypot((_ptTmpU.x * 0.5 + 0.5) * stageW - cx, (-_ptTmpU.y * 0.5 + 0.5) * stageH - cy);
       return 0.5 * (rx + ry);
     };
   }
 
-  const isLight = document.documentElement.dataset.theme === "light";
   const fontSans = "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-  const r200 = getActiveR200cKpc();
-
-  // Compute exact safe UI bounds avoiding open left drawer, left rail, top scale/buttons, and bottom-right legend
-  const stageRect = stageEl.getBoundingClientRect();
-  let leftSafe = 72;
-  if (drawerOpen && drawer) {
-    const dr = drawer.getBoundingClientRect();
-    if (dr.width > 10) {
-      leftSafe = Math.max(leftSafe, Math.ceil(dr.right - stageRect.left) + 12);
-    } else {
-      leftSafe = 396;
-    }
-  }
   const rightSafe = stageW - 12;
   const topSafe = 54;
   const bottomSafe = stageH - 132;
@@ -6359,6 +6499,7 @@ function syncDopplerBeadFocus() {
   const active = parcelState.active;
   const targetS = parcelState.currentT;
   const targetV = parcelState.v_kms;
+  let dirty = false;
   for (let i = 0; i < dopplerRayState.beads.length; i++) {
     const b = dopplerRayState.beads[i];
     let f = 0;
@@ -6369,9 +6510,12 @@ function syncDopplerBeadFocus() {
         f = 1.0;
       }
     }
-    focusAttr.setX(i, f);
+    if (focusAttr.getX(i) !== f) {
+      focusAttr.setX(i, f);
+      dirty = true;
+    }
   }
-  focusAttr.needsUpdate = true;
+  if (dirty) focusAttr.needsUpdate = true;
 }
 
 function rebuildDopplerRayGeometry({ triggerRender = true } = {}) {
@@ -6920,14 +7064,20 @@ function setDrawerOpen(open, { silent = false } = {}) {
     // Ensure TF editor canvas repaints cleanly once visible inside the slide-over drawer
     requestAnimationFrame(() => viewer?.tfEditor?.redraw?.());
     window.setTimeout(() => {
-      if (!cancelled && drawerOpen) viewer?.tfEditor?.redraw?.();
+      if (!cancelled && drawerOpen) {
+        viewer?.tfEditor?.redraw?.();
+        invalidateOverlayLayoutCache();
+        if (parcelState.active) updateParcelOverlayDOM();
+        if (partTypeState.dm || partTypeState.smbh) renderPartTypeOverlay2D(true);
+      }
     }, 240);
   }
+  invalidateOverlayLayoutCache();
   if (parcelState.active) {
     updateParcelOverlayDOM();
   }
   if (partTypeState.dm || partTypeState.smbh) {
-    renderPartTypeOverlay2D();
+    renderPartTypeOverlay2D(true);
   }
   if (dopplerRayState.enabled) {
     syncDopplerRibbonUniforms();
@@ -8260,10 +8410,10 @@ if (controls && typeof MutationObserver !== "undefined") {
 
 /* ===== Wave 6: 3D Frame Capture & On-Demand GPU/FPS Telemetry Bridge ===== */
 let telemetryEnabled = false;
-let telemetryRaf = 0;
 let telemetryLastFrameTs = 0;
 let telemetryLastEmitTs = 0;
 let telemetryDeltas = [];
+let telemetryRenderDurations = [];
 let telemetryCachedRenderer = "";
 let telemetryInitialEmitted = false;
 
@@ -8297,16 +8447,24 @@ function queryGpuRenderer() {
 }
 
 function emitTelemetrySample() {
-  if (cancelled || !telemetryEnabled) return;
+  if (cancelled || !telemetryEnabled || document.hidden) return;
   const canvas = viewer?.canvas || stageEl?.querySelector("canvas") || null;
   let frameMs = 0;
   let fps = 0;
+  if (telemetryRenderDurations.length > 0) {
+    let sumMs = 0;
+    for (let i = 0; i < telemetryRenderDurations.length; i++) sumMs += telemetryRenderDurations[i];
+    const avgMs = sumMs / telemetryRenderDurations.length;
+    frameMs = Math.round(avgMs * 10) / 10;
+  }
   if (telemetryDeltas.length > 0) {
-    let sum = 0;
-    for (let i = 0; i < telemetryDeltas.length; i++) sum += telemetryDeltas[i];
-    const avg = sum / telemetryDeltas.length;
-    frameMs = Math.round(avg * 10) / 10;
-    fps = avg > 0 ? Math.min(240, Math.round(1000 / avg)) : 0;
+    let sumDt = 0;
+    for (let i = 0; i < telemetryDeltas.length; i++) sumDt += telemetryDeltas[i];
+    const avgDt = sumDt / telemetryDeltas.length;
+    if (frameMs === 0) frameMs = Math.round(avgDt * 10) / 10;
+    fps = avgDt > 0 ? Math.min(240, Math.round(1000 / avgDt)) : 0;
+  } else if (frameMs > 0) {
+    fps = Math.min(240, Math.round(1000 / Math.max(frameMs, 16.67)));
   }
   postToParent({
     type: "cgs:telemetry",
@@ -8318,10 +8476,13 @@ function emitTelemetrySample() {
   });
 }
 
-function stepTelemetryLoop(now) {
-  telemetryRaf = 0;
-  if (cancelled || !telemetryEnabled) return;
-
+function recordTelemetryFrame(renderMs = 0) {
+  if (cancelled || !telemetryEnabled || document.hidden) return;
+  const now = performance.now();
+  if (Number.isFinite(renderMs) && renderMs >= 0 && renderMs < 5000) {
+    telemetryRenderDurations.push(renderMs);
+    if (telemetryRenderDurations.length > 30) telemetryRenderDurations.shift();
+  }
   if (telemetryLastFrameTs > 0) {
     const dt = now - telemetryLastFrameTs;
     if (dt > 0.25 && dt < 500) {
@@ -8331,7 +8492,7 @@ function stepTelemetryLoop(now) {
   }
   telemetryLastFrameTs = now;
 
-  if (!telemetryInitialEmitted && telemetryDeltas.length >= 2) {
+  if (!telemetryInitialEmitted) {
     telemetryInitialEmitted = true;
     telemetryLastEmitTs = now;
     emitTelemetrySample();
@@ -8339,36 +8500,28 @@ function stepTelemetryLoop(now) {
     telemetryLastEmitTs = now;
     emitTelemetrySample();
   }
-
-  telemetryRaf = requestAnimationFrame(stepTelemetryLoop);
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    telemetryLastFrameTs = 0;
+  }
+});
 
 function setTelemetrySubscribed(enabled) {
   const next = Boolean(enabled);
-  if (next === telemetryEnabled) {
-    if (next && !telemetryRaf && !cancelled) {
-      telemetryLastFrameTs = 0;
-      telemetryRaf = requestAnimationFrame(stepTelemetryLoop);
-    }
-    return;
-  }
+  if (next === telemetryEnabled) return;
   telemetryEnabled = next;
-  if (telemetryEnabled) {
-    telemetryDeltas = [];
-    telemetryLastFrameTs = 0;
-    telemetryLastEmitTs = performance.now();
-    telemetryInitialEmitted = false;
-    if (!telemetryRaf && !cancelled) {
-      telemetryRaf = requestAnimationFrame(stepTelemetryLoop);
-    }
-  } else {
-    if (telemetryRaf) {
-      cancelAnimationFrame(telemetryRaf);
-      telemetryRaf = 0;
-    }
-    telemetryDeltas = [];
-    telemetryLastFrameTs = 0;
-    telemetryInitialEmitted = false;
+  telemetryDeltas = [];
+  telemetryRenderDurations = [];
+  telemetryLastFrameTs = 0;
+  telemetryLastEmitTs = performance.now();
+  telemetryInitialEmitted = false;
+  if (telemetryEnabled && !cancelled && !document.hidden) {
+    // Emit one initial snapshot (renderer + viewport size) without starting an idle 60Hz rAF loop;
+    // subsequent samples emit only when viewer.draw() or webgpuCtrl.renderNow() actually renders a frame.
+    telemetryInitialEmitted = true;
+    emitTelemetrySample();
   }
 }
 
@@ -8646,6 +8799,9 @@ app.loadHostedCatalog().finally(() => {
     }
     attachCanvasRoiSelector(v);
     if (v.hooks) {
+      v.hooks.onDraw = (renderMs) => {
+        recordTelemetryFrame(renderMs);
+      };
       v.hooks.onDepthBoundsChanged = (bounds) => {
         if (voronoiInspectorAvailable && currentRenderMode !== "clipmap") {
           scheduleSuperresRender(SUPERRES_SETTLE_MS);
@@ -8798,23 +8954,53 @@ window.addEventListener("message", (ev) => {
       }
     };
     if (layerId === "density") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.85, mix: 0.82 });
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.85, mix: 0.90 });
       void applyFirstAvailable(["nH", "HI", "OVI"]);
     } else if (layerId === "temperature") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.72 });
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.88 });
       void applyFirstAvailable(["T", "OVI", "nH"]);
     } else if (layerId === "starlight") {
       viewer?.setStars?.({ on: true, dust: true, gasMix: 0.14, mix: 0.98 });
       void applyFirstAvailable(["nH", "HI"]);
     } else if (layerId === "metals") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.75 });
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.88 });
       void applyFirstAvailable(["Z", "OVI", "CIV", "nH"]);
     } else if (layerId === "velocity") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.84, mix: 0.72 });
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.84, mix: 0.88 });
       void applyFirstAvailable(["vmag", "vlos", "OVI", "nH"]);
     } else if (layerId === "magnetic") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.74 });
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.88 });
       void applyFirstAvailable(["Bmag", "Pth", "OVI", "T", "nH"]);
+    }
+  } else if (msg.type === "cgs:set-star-render") {
+    const finiteStarNum = (v) => (v !== null && v !== undefined && v !== "" && typeof v !== "boolean" && Number.isFinite(Number(v))) ? Number(v) : null;
+    const patch = {};
+    if (typeof msg.on === "boolean") patch.on = msg.on;
+    if (typeof msg.dust === "boolean") patch.dust = msg.dust;
+    if (typeof msg.dustLaw === "string") patch.dustLaw = msg.dustLaw;
+    const dustStrength = finiteStarNum(msg.dustStrength ?? msg.dustOpacity);
+    if (dustStrength !== null) patch.dustStrength = dustStrength;
+    const mix = finiteStarNum(msg.mix ?? msg.starMix);
+    if (mix !== null) patch.mix = mix;
+    const gasMix = finiteStarNum(msg.gasMix);
+    if (gasMix !== null) patch.gasMix = gasMix;
+    const mu0 = finiteStarNum(msg.mu0 ?? msg.starMu0);
+    if (mu0 !== null) patch.mu0 = mu0;
+    const qVal = finiteStarNum(msg.Q);
+    if (qVal !== null) patch.Q = qVal;
+    const satVal = finiteStarNum(msg.sat);
+    if (satVal !== null) patch.sat = satVal;
+    const crispness = finiteStarNum(msg.crispness ?? msg.starCrispness);
+    if (crispness !== null) patch.crispness = crispness;
+    const pointSize = finiteStarNum(msg.pointSize ?? msg.starPointSize);
+    if (pointSize !== null) patch.pointSize = pointSize;
+    const bloomStrength = finiteStarNum(msg.bloomStrength ?? msg.starBloom);
+    if (bloomStrength !== null) patch.bloomStrength = bloomStrength;
+    if (Object.keys(patch).length > 0) {
+      viewer?.setStars?.(patch);
+      if (cmp3dMode !== "off") {
+        scheduleCompareCapture(CMP_SETTLE_MS);
+      }
     }
   } else if (msg.type === "cgs-settings-sync") {
     applySyncedStudioSettings(msg);
@@ -8881,6 +9067,18 @@ window.addEventListener("message", (ev) => {
       viewer?.setStars?.({ dust: msg.value });
     } else if (msg.layer === "dustLaw" && typeof msg.value === "string") {
       viewer?.setStars?.({ dustLaw: msg.value });
+    } else if ((msg.layer === "dustOpacity" || msg.layer === "dustStrength") && msg.value !== null && msg.value !== "" && typeof msg.value !== "boolean" && Number.isFinite(Number(msg.value))) {
+      viewer?.setStars?.({ dustStrength: Number(msg.value) });
+    } else if (msg.layer === "starMix" && msg.value !== null && msg.value !== "" && typeof msg.value !== "boolean" && Number.isFinite(Number(msg.value))) {
+      viewer?.setStars?.({ mix: Number(msg.value) });
+    } else if (msg.layer === "starMu0" && msg.value !== null && msg.value !== "" && typeof msg.value !== "boolean" && Number.isFinite(Number(msg.value))) {
+      viewer?.setStars?.({ mu0: Number(msg.value) });
+    } else if (msg.layer === "starCrispness" && msg.value !== null && msg.value !== "" && typeof msg.value !== "boolean" && Number.isFinite(Number(msg.value))) {
+      viewer?.setStars?.({ crispness: Number(msg.value) });
+    } else if (msg.layer === "starPointSize" && msg.value !== null && msg.value !== "" && typeof msg.value !== "boolean" && Number.isFinite(Number(msg.value))) {
+      viewer?.setStars?.({ pointSize: Number(msg.value) });
+    } else if (msg.layer === "starBloom" && msg.value !== null && msg.value !== "" && typeof msg.value !== "boolean" && Number.isFinite(Number(msg.value))) {
+      viewer?.setStars?.({ bloomStrength: Number(msg.value) });
     } else if (msg.layer === "virialShell" && typeof msg.value === "boolean") {
       if (viewer?.setGuides) {
         viewer.setGuides({ ring: msg.value });
@@ -9072,10 +9270,16 @@ window.addEventListener("message", (ev) => {
 
   let activeGpuMode = "webgl2";
   let svoSyncSeq = 0;
+  const webgpuCamScratch = {
+    cameraPos: [0, 0.6, 2.7],
+    cameraTarget: [0, 0, 0],
+    cameraUp: [0, 1, 0],
+    fovDeg: 38,
+  };
 
   const getWebGpuCameraState = () => {
     const domHalf = Math.max(1e-3, Number(adaptiveLodState.domainHalfSizeKpc) || Number(app.halfKpc) || 200);
-    return extractWebGpuCameraState(viewer, domHalf);
+    return extractWebGpuCameraState(viewer, domHalf, webgpuCamScratch);
   };
 
   const drawHistogram = (bins) => {
@@ -9260,6 +9464,9 @@ window.addEventListener("message", (ev) => {
     onDeviceLost: () => {
       pill.dataset.tip = "WebGPU device lost; fell back to WebGL2";
     },
+    onRender: (renderMs) => {
+      recordTelemetryFrame(renderMs);
+    },
     onAfterEnable: () => syncSvoBricksToWebGpu(),
   });
 
@@ -9304,6 +9511,7 @@ window.addEventListener("message", (ev) => {
 })();
 
 window.addEventListener("resize", () => {
+  invalidateOverlayLayoutCache();
   viewer?.resize?.();
   resizeWebGpuOverlayHook?.();
   if (currentRenderMode !== "clipmap") {
@@ -9314,7 +9522,7 @@ window.addEventListener("resize", () => {
     updateParcelOverlayDOM();
   }
   if (partTypeState.dm || partTypeState.smbh) {
-    renderPartTypeOverlay2D();
+    renderPartTypeOverlay2D(true);
   }
   if (dopplerRayState.enabled) {
     syncDopplerRibbonUniforms();

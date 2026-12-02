@@ -425,6 +425,34 @@ function injectPynebStyles(): void {
       outline: 2px solid var(--accent-primary, #38bdf8);
       outline-offset: 2px;
     }
+    .pyneb-engine-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: #bae6fd;
+      white-space: nowrap;
+    }
+    [data-theme='light'] .pyneb-engine-badge {
+      background: #e0f2fe;
+      border-color: #0369a1;
+      color: #0c4a6e;
+    }
+    .pyneb-engine-badge.is-fallback {
+      background: rgba(245, 158, 11, 0.16);
+      border-color: rgba(245, 158, 11, 0.45);
+      color: #fde68a;
+    }
+    [data-theme='light'] .pyneb-engine-badge.is-fallback {
+      background: #fef3c7;
+      border-color: #b45309;
+      color: #78350f;
+    }
     .pyneb-engine-note {
       padding: 8px 10px;
       border-radius: 6px;
@@ -433,8 +461,24 @@ function injectPynebStyles(): void {
       border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.25));
       color: var(--text-secondary, #cbd5e1);
     }
+    [data-theme='light'] .pyneb-engine-note {
+      background: #fef3c7;
+      border-color: rgba(180, 83, 9, 0.35);
+      color: #78350f;
+    }
   `;
   document.head.appendChild(style);
+}
+
+export function formatPynebEngineLabel(engineUsed: string): string {
+  switch (engineUsed) {
+    case 'native_rust':
+      return 'Native Rust (5-Level)';
+    case 'external_pyneb':
+      return 'Local PyNeb';
+    default:
+      return engineUsed || 'Native Rust (5-Level)';
+  }
 }
 
 export interface PynebToolkitModalOptions {
@@ -554,10 +598,11 @@ export class PynebToolkitModal {
     this.el.innerHTML = `
       <div class="pyneb-modal-dialog">
         <div class="modal-header">
-          <div style="display:flex;align-items:center;gap:8px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             ${iconSvg('jwst-prism', 18)}
             <h2 style="margin:0;font-size:15px;font-weight:700;">PyNeb Nebular Diagnostics Studio</h2>
             <span style="font-size:11px;color:var(--text-secondary,#94a3b8);">Luridiana et al. 2015</span>
+            <span class="pyneb-engine-badge" data-pyneb-engine-badge aria-live="polite">Engine: Pending</span>
           </div>
           <button type="button" class="modal-close" data-pyneb-close aria-label="Close">&times;</button>
         </div>
@@ -703,11 +748,46 @@ export class PynebToolkitModal {
     });
   }
 
+  private syncEngineBadge(): boolean {
+    const badge = this.el.querySelector<HTMLElement>('[data-pyneb-engine-badge]');
+    const d = this.data;
+    const fellBack = Boolean(
+      d && this.req.engine_mode === 'external_pyneb' && d.engine_used !== 'external_pyneb',
+    );
+    if (!badge) return fellBack;
+
+    if (d) {
+      const label = formatPynebEngineLabel(d.engine_used);
+      badge.textContent = fellBack ? `Engine: ${label} (fallback)` : `Engine: ${label}`;
+      badge.dataset.engineUsed = d.engine_used;
+      badge.classList.toggle('is-fallback', fellBack);
+      if (d.external_engine_note) {
+        badge.title = d.external_engine_note;
+      } else if (fellBack) {
+        badge.title = `Requested Local PyNeb; executed with ${label}.`;
+      } else {
+        badge.removeAttribute('title');
+      }
+    } else if (this.loading) {
+      badge.textContent = 'Engine: Running...';
+      delete badge.dataset.engineUsed;
+      badge.classList.remove('is-fallback');
+      badge.removeAttribute('title');
+    } else {
+      badge.textContent = 'Engine: Pending';
+      delete badge.dataset.engineUsed;
+      badge.classList.remove('is-fallback');
+      badge.removeAttribute('title');
+    }
+    return fellBack;
+  }
+
   private renderMain(): void {
     const host = this.el.querySelector('[data-pyneb-main]');
     if (!host) return;
 
     const d = this.data;
+    const fellBack = this.syncEngineBadge();
     const teVal =
       d && Number.isFinite(d.te_primary_k)
         ? `${Math.round(d.te_primary_k).toLocaleString()} K`
@@ -715,8 +795,13 @@ export class PynebToolkitModal {
     const neVal = d ? `${safeFixed(d.ne_primary_cm3, 0, '--')} cm<sup>−3</sup>` : '--';
     const ohVal = d ? safeFixed(d.total_abundances.log12_o_h, 2, '--') : '--';
     const noVal = d ? safeFixed(d.total_abundances.log_n_over_o, 2, '--') : '--';
-    const engineNoteHtml = d?.external_engine_note
-      ? `<div class="pyneb-engine-note">${escapeHtml(d.external_engine_note)}</div>`
+    const fallbackBannerText =
+      d?.external_engine_note ||
+      (fellBack && d
+        ? `Local PyNeb unavailable; executed with ${formatPynebEngineLabel(d.engine_used)}.`
+        : null);
+    const engineNoteHtml = fallbackBannerText
+      ? `<div class="pyneb-engine-note" role="status" data-pyneb-engine-note>${escapeHtml(fallbackBannerText)}</div>`
       : '';
 
     let tabBody = '';

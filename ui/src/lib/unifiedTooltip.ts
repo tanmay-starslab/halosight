@@ -9,6 +9,7 @@ const VIEWPORT_MARGIN = 10;
 const ANCHOR_GAP = 8;
 const TOOLTIP_ELEMENT_ID = 'cgs-unified-tooltip';
 const AUTO_ARIA_LABEL_ATTR = 'data-cgs-auto-aria-label';
+const AUTO_TOOLTIP_ATTR = 'data-cgs-auto-tooltip';
 
 export interface ParsedTooltipPayload {
   title: string;
@@ -68,10 +69,20 @@ export function promoteNativeTitle(el: Element): string | null {
   if (raw === null) return null;
   const trimmed = raw.trim();
   const isAutoAria = el.getAttribute(AUTO_ARIA_LABEL_ATTR) === '1';
+  const isAutoTooltip = el.getAttribute(AUTO_TOOLTIP_ATTR) === '1';
   const hasVisibleText = (el.textContent ?? '').trim().length > 0;
 
   if (trimmed.length > 0) {
     el.setAttribute('data-cgs-title', trimmed);
+    if (
+      isAutoTooltip ||
+      (!el.hasAttribute('data-tooltip') &&
+        !el.hasAttribute('data-tip') &&
+        !el.hasAttribute('data-tip-title'))
+    ) {
+      el.setAttribute('data-tooltip', trimmed);
+      el.setAttribute(AUTO_TOOLTIP_ATTR, '1');
+    }
     if (hasVisibleText) {
       if (isAutoAria) {
         el.removeAttribute('aria-label');
@@ -89,6 +100,10 @@ export function promoteNativeTitle(el: Element): string | null {
 
   el.removeAttribute('data-cgs-title');
   el.removeAttribute('data-native-title');
+  if (isAutoTooltip) {
+    el.removeAttribute('data-tooltip');
+    el.removeAttribute(AUTO_TOOLTIP_ATTR);
+  }
   if (isAutoAria) {
     el.removeAttribute('aria-label');
     el.removeAttribute(AUTO_ARIA_LABEL_ATTR);
@@ -280,8 +295,10 @@ export class UnifiedTooltipController {
   private observer: MutationObserver | null = null;
   private unsubSettings: (() => void) | null = null;
 
+  private onPointerEnterBound: (e: Event) => void;
   private onPointerOverBound: (e: Event) => void;
   private onPointerOutBound: (e: Event) => void;
+  private onDocPointerLeaveBound: () => void;
   private onPointerDownBound: () => void;
   private onClickBound: () => void;
   private onFocusInBound: (e: Event) => void;
@@ -291,8 +308,14 @@ export class UnifiedTooltipController {
   private onBlurBound: () => void;
 
   constructor() {
+    this.onPointerEnterBound = (e) => {
+      if (isElementLike(e.target)) {
+        promoteAncestorTitles(e.target);
+      }
+    };
     this.onPointerOverBound = (e) => this.handlePointerOver(e as PointerEvent);
     this.onPointerOutBound = (e) => this.handlePointerOut(e as PointerEvent);
+    this.onDocPointerLeaveBound = () => this.hide();
     this.onPointerDownBound = () => {
       this.lastPointerDownAt = Date.now();
       this.hide();
@@ -376,7 +399,8 @@ export class UnifiedTooltipController {
     this.physicsEl = physics;
 
     // Immediately promote all existing native title attributes so OS tooltips never double-fire
-    promoteSubtreeTitles(document.body);
+    const observeRoot = document.documentElement ?? document.body;
+    promoteSubtreeTitles(observeRoot);
 
     // Watch for dynamically created elements or programmatic `.title = ...` mutations
     if (typeof MutationObserver !== 'undefined') {
@@ -403,7 +427,7 @@ export class UnifiedTooltipController {
           }
         }
       });
-      this.observer.observe(document.body, {
+      this.observer.observe(observeRoot, {
         subtree: true,
         childList: true,
         attributes: true,
@@ -411,6 +435,7 @@ export class UnifiedTooltipController {
       });
     }
 
+    document.addEventListener('pointerenter', this.onPointerEnterBound, true);
     document.addEventListener('pointerover', this.onPointerOverBound, true);
     document.addEventListener('pointerout', this.onPointerOutBound, true);
     document.addEventListener('pointerdown', this.onPointerDownBound, true);
@@ -418,6 +443,9 @@ export class UnifiedTooltipController {
     document.addEventListener('focusin', this.onFocusInBound, true);
     document.addEventListener('focusout', this.onFocusOutBound, true);
     document.addEventListener('keydown', this.onKeyDownBound, true);
+    if (document.documentElement && typeof document.documentElement.addEventListener === 'function') {
+      document.documentElement.addEventListener('pointerleave', this.onDocPointerLeaveBound);
+    }
     if (typeof window !== 'undefined') {
       window.addEventListener('scroll', this.onScrollBound, true);
       window.addEventListener('resize', this.onScrollBound);
@@ -770,6 +798,7 @@ export class UnifiedTooltipController {
     this.unsubSettings?.();
     this.unsubSettings = null;
     if (typeof document !== 'undefined') {
+      document.removeEventListener('pointerenter', this.onPointerEnterBound, true);
       document.removeEventListener('pointerover', this.onPointerOverBound, true);
       document.removeEventListener('pointerout', this.onPointerOutBound, true);
       document.removeEventListener('pointerdown', this.onPointerDownBound, true);
@@ -777,6 +806,12 @@ export class UnifiedTooltipController {
       document.removeEventListener('focusin', this.onFocusInBound, true);
       document.removeEventListener('focusout', this.onFocusOutBound, true);
       document.removeEventListener('keydown', this.onKeyDownBound, true);
+      if (
+        document.documentElement &&
+        typeof document.documentElement.removeEventListener === 'function'
+      ) {
+        document.documentElement.removeEventListener('pointerleave', this.onDocPointerLeaveBound);
+      }
     }
     if (typeof window !== 'undefined') {
       window.removeEventListener('scroll', this.onScrollBound, true);

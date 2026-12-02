@@ -199,6 +199,23 @@ function fmtNum(v: number, digits = 2): string {
   return Number.isFinite(v) ? v.toFixed(digits) : '--';
 }
 
+export function formatEazyEngineLabel(activeEngine: string): string {
+  switch (activeEngine) {
+    case 'native_rust':
+      return 'Native Rust Core';
+    case 'eazy_cli':
+      return 'EAZY CLI';
+    case 'eazy_py':
+      return 'eazy-py';
+    case 'sextractor_cli':
+      return 'SExtractor CLI';
+    case 'sep_python':
+      return 'SEP (Python)';
+    default:
+      return activeEngine || 'Native Rust Core';
+  }
+}
+
 export function parseFiniteInput(raw: string, fallback: number): number {
   const trimmed = raw.trim();
   if (trimmed.length === 0) return fallback;
@@ -271,7 +288,50 @@ function ensureStyles(): void {
 .ezs-title { font-size: 15px; font-weight: 600; margin: 0; }
 .ezs-subtitle { font-size: 12px; color: var(--text-secondary, #9ca3af); margin: 0; }
 [data-theme='light'] .ezs-subtitle { color: #4b5563; }
-.ezs-header-right { display: flex; align-items: center; gap: 8px; }
+.ezs-header-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ezs-engine-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: ${UI_MONO};
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #bae6fd;
+  white-space: nowrap;
+}
+[data-theme='light'] .ezs-engine-badge {
+  background: #e0f2fe;
+  border-color: #0369a1;
+  color: #0c4a6e;
+}
+.ezs-engine-badge.is-fallback {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+}
+[data-theme='light'] .ezs-engine-badge.is-fallback {
+  background: #fef3c7;
+  border-color: #b45309;
+  color: #78350f;
+}
+.ezs-engine-notice {
+  margin: 0;
+  padding: 8px 18px;
+  font-size: 12px;
+  line-height: 1.4;
+  background: rgba(245, 158, 11, 0.14);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fde68a;
+}
+[data-theme='light'] .ezs-engine-notice {
+  background: #fef3c7;
+  border-bottom-color: rgba(180, 83, 9, 0.35);
+  color: #78350f;
+}
+.ezs-engine-notice[hidden] { display: none; }
 .ezs-tabs {
   display: flex;
   gap: 4px;
@@ -581,6 +641,7 @@ export class EazySextractorToolkitModal {
           <p class="ezs-subtitle">Brammer+08 NNLS p(z) posterior | Bertin &amp; Arnouts 1996 + Barbary 2016 2D extraction</p>
         </div>
         <div class="ezs-header-right">
+          <span class="ezs-engine-badge" data-ezs-engine-badge aria-live="polite">Engine: Pending</span>
           <div class="ezs-tabs" role="tablist" aria-label="Toolkit views">
             <button type="button" class="ezs-tab active" data-tab="eazy" role="tab" aria-selected="true">EAZY Photo-z</button>
             <button type="button" class="ezs-tab" data-tab="sextractor" role="tab" aria-selected="false">SExtractor / SEP</button>
@@ -589,6 +650,7 @@ export class EazySextractorToolkitModal {
           <button type="button" class="ezs-close" aria-label="Close EAZY and SExtractor studio">${iconSvg('close', 14)}</button>
         </div>
       </div>
+      <div class="ezs-engine-notice" data-ezs-fallback-banner role="status" hidden></div>
       <div class="ezs-body"></div>
     `;
     this.el.appendChild(dialog);
@@ -774,10 +836,54 @@ export class EazySextractorToolkitModal {
     }
   }
 
+  private syncEngineProvenance(): void {
+    const badge = this.el.querySelector<HTMLElement>('[data-ezs-engine-badge]');
+    const banner = this.el.querySelector<HTMLElement>('[data-ezs-fallback-banner]');
+    const engine = this.data?.engine;
+
+    if (badge) {
+      if (engine) {
+        const label = formatEazyEngineLabel(engine.active_engine);
+        const reason = engine.fallback_reason?.trim() ?? '';
+        const hasFallback = reason.length > 0;
+        badge.textContent = hasFallback ? `Engine: ${label} (fallback)` : `Engine: ${label}`;
+        badge.dataset.engineActive = engine.active_engine;
+        badge.classList.toggle('is-fallback', hasFallback);
+        if (hasFallback) {
+          badge.title = reason;
+        } else {
+          badge.removeAttribute('title');
+        }
+      } else if (this.loading) {
+        badge.textContent = 'Engine: Running...';
+        delete badge.dataset.engineActive;
+        badge.classList.remove('is-fallback');
+        badge.removeAttribute('title');
+      } else {
+        badge.textContent = 'Engine: Pending';
+        delete badge.dataset.engineActive;
+        badge.classList.remove('is-fallback');
+        badge.removeAttribute('title');
+      }
+    }
+
+    if (banner) {
+      const reason = engine?.fallback_reason?.trim();
+      if (reason) {
+        banner.textContent = `Engine fallback notice: ${reason}`;
+        banner.hidden = false;
+      } else {
+        banner.textContent = '';
+        banner.hidden = true;
+      }
+    }
+  }
+
   private render(): void {
     this.pzCanvas = null;
     this.sedCanvas = null;
     this.fieldCanvas = null;
+    this.syncEngineProvenance();
 
     if (this.activeTab === 'eazy') {
       this.renderEazyTab();
@@ -1095,28 +1201,43 @@ export class EazySextractorToolkitModal {
       )
       .join('');
 
-    const probe = this.data?.engine?.probe;
-    const engineCards = probe
-      ? [
-          { label: 'Native Rust Core', status: probe.native_rust_ready ? 'Active' : 'Unavailable' },
-          { label: 'EAZY CLI', status: probe.eazy_cli.available ? 'Detected' : 'Not installed' },
-          { label: 'eazy-py', status: probe.eazy_py.available ? 'Detected' : 'Not installed' },
-          { label: 'SExtractor', status: probe.sextractor_cli.available ? 'Detected' : 'Not installed' },
-          { label: 'SEP (Python)', status: probe.sep_python.available ? 'Detected' : 'Not installed' },
-        ]
-          .map(
-            (e) =>
-              `<div class="ezs-kpi"><div class="ezs-kpi-label">${escapeHtml(e.label)}</div><div class="ezs-kpi-val">${escapeHtml(e.status)}</div></div>`,
-          )
-          .join('')
+    const engine = this.data?.engine;
+    const probe = engine?.probe;
+    const engineItems: { label: string; status: string }[] = [];
+    if (engine) {
+      engineItems.push({
+        label: 'Active Engine',
+        status: formatEazyEngineLabel(engine.active_engine),
+      });
+    }
+    if (probe) {
+      engineItems.push(
+        { label: 'Native Rust Core', status: probe.native_rust_ready ? 'Ready' : 'Unavailable' },
+        { label: 'EAZY CLI', status: probe.eazy_cli.available ? 'Detected' : 'Not installed' },
+        { label: 'eazy-py', status: probe.eazy_py.available ? 'Detected' : 'Not installed' },
+        { label: 'SExtractor', status: probe.sextractor_cli.available ? 'Detected' : 'Not installed' },
+        { label: 'SEP (Python)', status: probe.sep_python.available ? 'Detected' : 'Not installed' },
+      );
+    }
+    const engineCards = engineItems
+      .map(
+        (e) =>
+          `<div class="ezs-kpi"><div class="ezs-kpi-label">${escapeHtml(e.label)}</div><div class="ezs-kpi-val">${escapeHtml(e.status)}</div></div>`,
+      )
+      .join('');
+    const fallbackReason = engine?.fallback_reason?.trim() ?? '';
+    const fallbackNoticeHtml = fallbackReason
+      ? `<div class="ezs-engine-notice" data-ezs-exports-fallback role="status">Engine fallback (${escapeHtml(formatEazyEngineLabel(engine!.active_engine))}): ${escapeHtml(fallbackReason)}</div>`
       : '';
+    const disabledAttr = exp ? '' : 'disabled';
 
     this.bodyEl.innerHTML = `
       ${engineCards ? `<div class="ezs-kpi-grid" aria-label="Dual-Engine status">${engineCards}</div>` : ''}
+      ${fallbackNoticeHtml}
       <div class="ezs-controls">
         ${btns}
-        <button type="button" class="ezs-btn ezs-btn-sec" id="ezs-copy-btn">Copy</button>
-        <button type="button" class="ezs-btn ezs-btn-sec" id="ezs-dl-btn">Download ${escapeHtml(activeMeta.filename)}</button>
+        <button type="button" class="ezs-btn ezs-btn-sec" id="ezs-copy-btn" ${disabledAttr}>Copy</button>
+        <button type="button" class="ezs-btn ezs-btn-sec" id="ezs-dl-btn" ${disabledAttr}>Download ${escapeHtml(activeMeta.filename)}</button>
       </div>
       <div class="ezs-card">
         <div class="ezs-card-head">
@@ -1136,14 +1257,18 @@ export class EazySextractorToolkitModal {
 
     const copyBtn = this.bodyEl.querySelector('#ezs-copy-btn') as HTMLButtonElement;
     copyBtn.addEventListener('click', () => {
-      void copyTextToClipboard(content).then((ok) => {
+      if (!this.data?.exports) return;
+      void copyTextToClipboard(this.data.exports[this.activeExportDoc]).then((ok) => {
         this.onNotify?.(ok ? `Copied ${activeMeta.filename}` : 'Copy unavailable');
       });
     });
 
     const dlBtn = this.bodyEl.querySelector('#ezs-dl-btn') as HTMLButtonElement;
     dlBtn.addEventListener('click', () => {
-      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+      if (!this.data?.exports) return;
+      const blob = new Blob([this.data.exports[this.activeExportDoc]], {
+        type: 'text/plain;charset=utf-8',
+      });
       triggerBlobDownload(blob, activeMeta.filename);
       this.onNotify?.(`Downloaded ${activeMeta.filename}`);
     });
