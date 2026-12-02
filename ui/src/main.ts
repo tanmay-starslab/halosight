@@ -1,5 +1,6 @@
 import './styles/studio.css';
 import './styles/tactile-workspaces.css';
+import './styles/glass-icons.css';
 import {
   API_BASE,
   checkBackendHealth,

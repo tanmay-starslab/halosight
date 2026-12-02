@@ -34,21 +34,52 @@ import type { CatalogSortId, CosmicObject, ScaleId, StudioState } from '../types
 import { formatCatalogMassHtml, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { tactileSound } from '../utils/tactileSound';
-import { iconSvg } from './IconSprite';
+import { renderShellGlassIcon, type ShellGlassIconName } from '../icons/shellGlassIcons';
 
 const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
 
-const STAR_OUTLINE_SVG = iconSvg('star', 13);
-const STAR_FILLED_SVG = iconSvg('star-filled', 13);
+const renderStarOutlineSvg = () => renderShellGlassIcon('star-pin', 15);
+const renderStarFilledSvg = () => renderShellGlassIcon('star-filled', 15);
+const renderRailFavoritesSvg = () => renderShellGlassIcon('rail-favorites', 15);
+const RAIL_LABS_SVG = renderShellGlassIcon('rail-labs', 15, 'rail-shortcut-icon');
 const CHECK_MARK_SVG =
   '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6.2 5 8.7 9.5 3.5"/></svg>';
-const HEX_LOCAL_SVG = iconSvg('hex', 12, 'obj-local-icon');
-const ACTIVITY_EXPLORE_SVG =
-  '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><polygon points="10.4,5.6 9.1,9.1 5.6,10.4 6.9,6.9"/></svg>';
-const ACTIVITY_LAYERS_SVG =
-  '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 13.8 5.4 8 8.6 2.2 5.4Z"/><path d="M2.2 8.4 8 11.6 13.8 8.4"/><path d="M2.2 11.2 8 14.2 13.8 11.2"/></svg>';
-const ACTIVITY_KEYBOARD_SVG =
-  '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.6" y="3.4" width="12.8" height="9.2" rx="1.8"/><path d="M4.2 6.4h.01M6.7 6.4h.01M9.3 6.4h.01M11.8 6.4h.01M4.2 8.7h.01M6.7 8.7h.01M9.3 8.7h.01M11.8 8.7h.01M5.2 10.6h5.6"/></svg>';
+const renderHexLocalSvg = () => renderShellGlassIcon('status-fits', 14, 'obj-local-icon');
+
+function mapLabShortcutGlassIcon(icon: string): ShellGlassIconName {
+  switch (icon) {
+    case 'ifu-cube':
+    case 'compare':
+      return 'rail-render3d';
+    case 'folder-layers':
+    case 'sliders':
+      return 'rail-layers';
+    case 'scatter':
+    case 'jwst-prism':
+      return 'status-voigt';
+    case 'server-cluster':
+      return 'status-gpu';
+    case 'morph-web':
+    case 'history-tree':
+      return 'rail-explore';
+    case 'timeseries':
+    case 'shockwave':
+      return 'rail-activity';
+    default:
+      return 'rail-labs';
+  }
+}
+
+const ACTIVITY_EXPLORE_SVG = renderShellGlassIcon('rail-explore', 17);
+const ACTIVITY_RENDER3D_SVG = renderShellGlassIcon('rail-render3d', 17);
+const ACTIVITY_LAYERS_SVG = renderShellGlassIcon('rail-layers', 17);
+const ACTIVITY_LABS_SVG = renderShellGlassIcon('rail-labs', 17);
+const ACTIVITY_FAVORITES_SVG = renderShellGlassIcon('rail-favorites', 17);
+const ACTIVITY_SHORTCUTS_SVG = renderShellGlassIcon('star-pin', 17);
+const ACTIVITY_SEARCH_SVG = renderShellGlassIcon('search-palette', 16);
+const ACTIVITY_KEYBOARD_SVG = renderShellGlassIcon('shortcuts-keys', 16);
+const ACTIVITY_HELP_SVG = renderShellGlassIcon('help-compass', 16);
+const ACTIVITY_SETTINGS_SVG = renderShellGlassIcon('settings-gear', 16);
 
 export type ActivityRailSection =
   | 'explore'
@@ -255,7 +286,7 @@ export class ScaleRail {
             data-tip="Focus interactive 3D volume ray-marching and camera presets."
             data-tip-placement="right"
           >
-            ${iconSvg('ifu-cube', 16)}
+            ${ACTIVITY_RENDER3D_SVG}
           </button>
           <button
             type="button"
@@ -282,7 +313,7 @@ export class ScaleRail {
             data-tip-shortcut="⌘⇧L"
             data-tip-placement="right"
           >
-            ${iconSvg('sliders', 16)}
+            ${ACTIVITY_LABS_SVG}
           </button>
           <button
             type="button"
@@ -296,7 +327,7 @@ export class ScaleRail {
             data-tip-shortcut="F"
             data-tip-placement="right"
           >
-            ${iconSvg('star', 16)}
+            ${ACTIVITY_FAVORITES_SVG}
           </button>
           <button
             type="button"
@@ -309,7 +340,7 @@ export class ScaleRail {
             data-tip="Jump to your pinned labs and customize sidebar shortcuts."
             data-tip-placement="right"
           >
-            ${iconSvg('pin', 16)}
+            ${ACTIVITY_SHORTCUTS_SVG}
           </button>
         </div>
 
@@ -325,7 +356,7 @@ export class ScaleRail {
             data-tip-shortcut="⌘K"
             data-tip-placement="right"
           >
-            ${iconSvg('search', 15)}
+            ${ACTIVITY_SEARCH_SVG}
           </button>
           <button
             type="button"
@@ -351,7 +382,7 @@ export class ScaleRail {
             data-tip="Toggle subtle WebAudio micro-click feedback."
             data-tip-placement="right"
           >
-            ${iconSvg('sound-off', 15)}
+            ${renderShellGlassIcon('sound-off', 16)}
           </button>
           <button
             type="button"
@@ -363,7 +394,7 @@ export class ScaleRail {
             data-tip-shortcut="T"
             data-tip-placement="right"
           >
-            ${iconSvg('sun', 15)}
+            ${renderShellGlassIcon('theme-light', 16)}
           </button>
           <button
             type="button"
@@ -375,7 +406,7 @@ export class ScaleRail {
             data-tip="Open Quickstart documentation and data credits."
             data-tip-placement="right"
           >
-            ${iconSvg('help', 15)}
+            ${ACTIVITY_HELP_SVG}
           </button>
           <button
             type="button"
@@ -388,7 +419,7 @@ export class ScaleRail {
             data-tip-shortcut="⌘,"
             data-tip-placement="right"
           >
-            ${iconSvg('settings', 15)}
+            ${ACTIVITY_SETTINGS_SVG}
           </button>
         </div>
       </nav>
@@ -434,7 +465,7 @@ export class ScaleRail {
                 data-tip="Toggle cross-scale view of your starred favorite halos, clusters, and local snapshots."
                 data-tip-shortcut="F"
                 data-tip-placement="right"
-              >${STAR_FILLED_SVG}<span>Saved (0)</span></button>
+              >${renderRailFavoritesSvg()}<span>Saved (0)</span></button>
             </div>
 
             <div class="rail-param-bar" data-slot="param-bar">
@@ -816,7 +847,7 @@ export class ScaleRail {
 
   private syncSoundButton(enabled: boolean): void {
     if (!this.soundToggleBtn) return;
-    this.soundToggleBtn.innerHTML = iconSvg(enabled ? 'sound-on' : 'sound-off', 15);
+    this.soundToggleBtn.innerHTML = renderShellGlassIcon(enabled ? 'sound-on' : 'sound-off', 16);
     this.soundToggleBtn.classList.toggle('is-on', enabled);
     this.soundToggleBtn.setAttribute('aria-pressed', String(enabled));
     const label = enabled ? 'Disable Tactile Sound' : 'Enable Tactile Sound';
@@ -829,7 +860,7 @@ export class ScaleRail {
     if (!this.themeToggleBtn) return;
     const isDark = theme === 'dark';
     const label = isDark ? 'Switch to light theme' : 'Switch to dark theme';
-    this.themeToggleBtn.innerHTML = iconSvg(isDark ? 'sun' : 'moon', 15);
+    this.themeToggleBtn.innerHTML = renderShellGlassIcon(isDark ? 'theme-light' : 'theme-dark', 16);
     this.themeToggleBtn.setAttribute('aria-label', label);
     this.themeToggleBtn.dataset.tooltip = `${label} (T)`;
     this.themeToggleBtn.dataset.tipTitle = label;
@@ -889,7 +920,7 @@ export class ScaleRail {
     allLabsBtn.dataset.tip = `Open the full Labs Hub window (${LABS_HUB_CATALOG.length} tools).`;
     allLabsBtn.dataset.tipShortcut = '⌘⇧L';
     allLabsBtn.dataset.tipPlacement = 'right';
-    allLabsBtn.innerHTML = `${iconSvg('ifu-cube', 13, 'rail-shortcut-icon')}<span>All Labs</span>`;
+    allLabsBtn.innerHTML = `${RAIL_LABS_SVG}<span>All Labs</span>`;
     allLabsBtn.addEventListener('click', () => {
       uisfx.play('popover-open');
       this.opts.onOpenLabsHub?.();
@@ -904,7 +935,7 @@ export class ScaleRail {
       btn.dataset.tipTitle = entry.title;
       btn.dataset.tip = entry.description;
       btn.dataset.tipPlacement = 'right';
-      btn.innerHTML = `${iconSvg(entry.icon, 13, 'rail-shortcut-icon')}<span>${escapeHtml(entry.title)}</span>`;
+      btn.innerHTML = `${renderShellGlassIcon(mapLabShortcutGlassIcon(entry.icon), 15, 'rail-shortcut-icon')}<span>${escapeHtml(entry.title)}</span>`;
       btn.addEventListener('click', () => this.launchLabEntry(entry));
       frag.appendChild(btn);
     }
@@ -965,7 +996,7 @@ export class ScaleRail {
 
     this.activeCardEl.innerHTML = `
       <div class="rail-active-head">
-        <span class="rail-active-name" data-tooltip="${safeName}">${isLocal ? `${HEX_LOCAL_SVG} ` : ''}${safeName}</span>
+        <span class="rail-active-name" data-tooltip="${safeName}">${isLocal ? `${renderHexLocalSvg()} ` : ''}${safeName}</span>
         <button
           type="button"
           class="rail-fav-btn rail-active-fav${isFav ? ' is-fav' : ''}"
@@ -973,7 +1004,7 @@ export class ScaleRail {
           aria-pressed="${isFav}"
           aria-label="${isFav ? `Remove ${safeName} from saved objects` : `Save ${safeName} to favorites`}"
           data-tooltip="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
-        >${isFav ? STAR_FILLED_SVG : STAR_OUTLINE_SVG}</button>
+        >${isFav ? renderStarFilledSvg() : renderStarOutlineSvg()}</button>
       </div>
       <div class="rail-active-metrics">
         <div class="rail-metric">
@@ -1114,7 +1145,7 @@ export class ScaleRail {
     this.suiteSelect.classList.toggle('is-saved-mode', isSavedMode);
 
     // Sync Saved toggle button
-    this.savedToggleBtn.innerHTML = `${STAR_FILLED_SVG}<span>Saved (${savedCount})</span>`;
+    this.savedToggleBtn.innerHTML = `${renderRailFavoritesSvg()}<span>Saved (${savedCount})</span>`;
     this.savedToggleBtn.classList.toggle('active', isSavedMode);
     this.savedToggleBtn.classList.toggle('has-saved', savedCount > 0);
     this.savedToggleBtn.setAttribute('aria-pressed', String(isSavedMode));
@@ -1228,7 +1259,7 @@ export class ScaleRail {
 
           item.innerHTML = `
             <div class="object-item-head">
-              <span class="object-name obj-name">${isLocal ? `${HEX_LOCAL_SVG} ` : ''}${safeName}</span>
+              <span class="object-name obj-name">${isLocal ? `${renderHexLocalSvg()} ` : ''}${safeName}</span>
               <button
                 type="button"
                 class="rail-fav-btn${isFav ? ' is-fav' : ''}"
@@ -1237,7 +1268,7 @@ export class ScaleRail {
                 aria-pressed="${isFav}"
                 aria-label="${isFav ? `Remove ${safeName} from saved objects` : `Save ${safeName} to favorites`}"
                 data-tooltip="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
-              >${isFav ? STAR_FILLED_SVG : STAR_OUTLINE_SVG}</button>
+              >${isFav ? renderStarFilledSvg() : renderStarOutlineSvg()}</button>
             </div>
             <div class="object-meta obj-meta">
               ${scaleTag}
