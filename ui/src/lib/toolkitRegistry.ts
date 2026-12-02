@@ -922,6 +922,46 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     ],
   },
   {
+    id: 'msaexp',
+    name: 'msaexp (JWST NIRSpec MSA)',
+    domain: 'synthetic-spectra',
+    domainLabel: 'JWST NIRSpec MSA Spectroscopy',
+    summary:
+      'JWST NIRSpec MSA PRISM/G140M/G235M/G395M optimal 1D extraction, wavelength-dependent LSF R(lambda), spline+line redshift fitting (z = 0 to 15), and Balmer decrement E(B-V).',
+    citation: 'Brammer (2022), Zenodo (gbrammer/msaexp); Jakobsen et al. (2022), A&A, 661, A80',
+    bibtex: `@software{Brammer2022msaexp,
+  author    = {Brammer, Gabriel},
+  title     = {msaexp: NIRSpec analysis tools},
+  year      = {2022},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.7299500},
+  url       = {https://github.com/gbrammer/msaexp}
+}`,
+    nativeEngineLabel: 'Instant Rust JWST NIRSpec MSA Core',
+    externalCodeName: 'msaexp (gbrammer/msaexp)',
+    installCmd: 'pip install msaexp astropy',
+    canonicalDeckFilename: 'run_msaexp.py',
+    supportsPopout: true,
+    deepLinkLabId: 'msaexp',
+    keywords: [
+      'msaexp',
+      'jwst',
+      'nirspec',
+      'msa',
+      'prism',
+      'g140m',
+      'g235m',
+      'g395m',
+      'redshift',
+      'z_spec',
+      'balmer',
+      'brammer',
+      'oiii',
+      'lya',
+      'pa-alpha',
+    ],
+  },
+  {
     id: 'pyigm',
     name: 'pyigm',
     domain: 'absorption-lines',
@@ -1052,6 +1092,45 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
       'radio',
       'dsfg',
       'sub-mm',
+    ],
+  },
+  {
+    id: 'thor',
+    name: 'THOR',
+    domain: 'radiative-transfer',
+    domainLabel: 'Voronoi Resonant-Line MCRT',
+    summary:
+      'Byrohl & Nelson GPU/MPI Voronoi Monte Carlo radiative transfer for Ly-α, Mg II 2796/2803, and C IV 1548/1551 CGM halos with core-skipping, f_esc, emergent double-peaked spectra, and SB(r).',
+    citation: 'Byrohl & Nelson (2023), MNRAS, 520, 1724; Byrohl et al. (2021), MNRAS, 506, 5129',
+    bibtex: `@ARTICLE{Byrohl2023THOR,
+  author  = {{Byrohl}, Chris and {Nelson}, Dylan},
+  title   = "{The origin and structure of Lyman-alpha haloes in TNG50: THOR Voronoi Monte Carlo radiative transfer}",
+  journal = {\\mnras},
+  year    = 2023,
+  volume  = {520},
+  pages   = {1724-1748},
+  doi     = {10.1093/mnras/stad118}
+}`,
+    nativeEngineLabel: 'Instant Rust Voronoi MCRT Core',
+    externalCodeName: 'THOR (Byrohl & Nelson) GPU/MPI MCRT',
+    installCmd: 'git clone https://github.com/cbyrohl/thor && pip install numpy h5py',
+    canonicalDeckFilename: 'run_thor_mcrt.py',
+    supportsPopout: true,
+    deepLinkLabId: 'thor',
+    keywords: [
+      'thor',
+      'byrohl',
+      'nelson',
+      'voronoi',
+      'mcrt',
+      'lya',
+      'lyman',
+      'mgii',
+      'civ',
+      'resonant',
+      'radiative transfer',
+      'f_esc',
+      'surface brightness',
     ],
   },
 ] as const;
@@ -1452,6 +1531,16 @@ export function generateCanonicalDeckPreview(
         `aline.limits.set([-150.0, 150.0] * u.km / u.s)`,
       ].join('\n');
 
+    case 'thor':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `from cgs_client import CgsClient`,
+        `client = CgsClient("http://127.0.0.1:8790")`,
+        `res = client.run_thor(preset_id="lya_outflow_shell", redshift=${z.toFixed(4)}, v_exp_kms=200.0, n_photons=2500)`,
+        `print("f_esc =", res["diagnostics"]["f_esc"], "SB scale (kpc) =", res["diagnostics"]["sb_scale_length_kpc"])`,
+      ].join('\n');
+
     case 'pynbody-tangos':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
@@ -1684,6 +1773,20 @@ export function generateCanonicalDeckPreview(
         `sampler.run_mcmc(p0, 360, progress=False)`,
         `dsampler = dynesty.DynamicNestedSampler(log_likelihood, prior_transform, ndim=3, nlive=60)`,
         `dsampler.run_nested(dlogz_init=0.10, print_progress=False)`,
+      ].join('\n');
+
+    case 'msaexp':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import msaexp.spectrum`,
+        `# Target: ${target} | Scale: ${scale} | z_init=${z.toFixed(4)}`,
+        `spec, zgrid, chi2 = msaexp.spectrum.fit_redshift(`,
+        `    ${JSON.stringify(`${targetStem}_prism_clear_spec.fits`)},`,
+        `    z0=[0.1, 15.0],`,
+        `    nspline=6,`,
+        `    scale_disp=1.3,`,
+        `    is_prism=True,`,
+        `)`,
       ].join('\n');
 
     default:

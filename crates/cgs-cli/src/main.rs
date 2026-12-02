@@ -215,6 +215,39 @@ enum Commands {
         #[arg(long, default_value_t = false, conflicts_with = "python")]
         json: bool,
     },
+    /// Run Dual-Engine msaexp JWST NIRSpec MSA spectroscopy & redshift template fitting.
+    Msaexp {
+        /// JWST NIRSpec grating/filter (prism_clear, g140m_f100lp, g235m_f170lp, g395m_f290lp).
+        #[arg(long, default_value = "prism_clear")]
+        grating: String,
+        /// Preset identifier (glass_z7_oiii, jades_gs_z14, gn_z11, ceers_z2_balmer, cosmos_z08_pa_alpha).
+        #[arg(long, default_value = "glass_z7_oiii")]
+        preset: String,
+        /// True redshift for synthetic NIRSpec MSA observation (0.05..=15.0).
+        #[arg(long, default_value_t = 7.20)]
+        redshift: f64,
+        /// Lower bound of redshift search grid (0.0..=14.9).
+        #[arg(long, default_value_t = 0.1)]
+        z_min: f64,
+        /// Upper bound of redshift search grid (0.1..=15.0).
+        #[arg(long, default_value_t = 15.0)]
+        z_max: f64,
+        /// Continuum SNR per pixel (2.0..=200.0).
+        #[arg(long, default_value_t = 18.0)]
+        snr: f64,
+        /// Nebular dust reddening E(B-V) in mag (0.0..=2.0).
+        #[arg(long, default_value_t = 0.12)]
+        dust_ebv: f64,
+        /// Emission-line strength scale factor (0.0..=10.0).
+        #[arg(long, default_value_t = 1.6)]
+        line_strength: f64,
+        /// Compact-source MSA shutter LSF scale factor (0.5..=2.5).
+        #[arg(long, default_value_t = 1.3)]
+        lsf_scale: f64,
+        /// Output full structured JSON result.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Run Dual-Engine pyigm IGM/CGM H I CDDF f(N_HI, X), cosmic incidence l(z), lambda_mfp(z), and CGM covering fraction.
     Pyigm {
         /// Preset ID (cos_halos_z02, kbss_z24, inoue14_igm_z3, worseck14_z45, quiescent_dla_z1).
@@ -357,6 +390,45 @@ enum Commands {
         python: bool,
         /// Output full structured JSON result.
         #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "csv", "python"])]
+        json: bool,
+    },
+    /// Run Dual-Engine THOR Voronoi Monte Carlo radiative transfer (Ly-alpha, Mg II, C IV).
+    Thor {
+        /// Curated preset (lya_outflow_shell, lya_infalling_halo, lya_static_neufeld, mgii_galactic_wind, civ_highz_cgm).
+        #[arg(long, default_value = "lya_outflow_shell")]
+        preset: String,
+        /// Optional resonant line override (lya, mgii, civ).
+        #[arg(long)]
+        line: Option<String>,
+        /// Optional log10(N_ion / cm^-2) column density override.
+        #[arg(long)]
+        log_n: Option<f64>,
+        /// Optional radial expansion (>0) or infall (<0) velocity in km/s.
+        #[arg(long, allow_hyphen_values = true)]
+        v_exp: Option<f64>,
+        /// Optional dust optical depth tau_dust override.
+        #[arg(long)]
+        tau_dust: Option<f64>,
+        /// Optional number of Voronoi halo cells (32..=2048).
+        #[arg(long)]
+        cells: Option<usize>,
+        /// Optional number of Monte Carlo photon packets (100..=20000).
+        #[arg(long)]
+        photons: Option<usize>,
+        /// Disable core-skipping acceleration.
+        #[arg(long, default_value_t = false)]
+        no_core_skipping: bool,
+        /// Optional deterministic PRNG seed override.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Print local THOR / Python bridge status instead of running MCRT.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+        /// Emit reproducible Python THOR configuration script.
+        #[arg(long, default_value_t = false, conflicts_with = "json")]
+        python: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false, conflicts_with = "python")]
         json: bool,
     },
 }
@@ -1293,6 +1365,75 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Commands::Msaexp {
+            grating,
+            preset,
+            redshift,
+            z_min,
+            z_max,
+            snr,
+            dust_ebv,
+            line_strength,
+            lsf_scale,
+            json,
+        } => {
+            let parsed_grating = cgs_core::msaexp_toolkit::NirspecGrating::from_str_loose(&grating)
+                .ok_or_else(|| {
+                    format!(
+                        "Unknown NIRSpec grating '{grating}'. Expected one of: prism_clear, g140m_f100lp, g235m_f170lp, g395m_f290lp"
+                    )
+                })?;
+            let req = cgs_core::msaexp_toolkit::MsaexpToolkitRequest {
+                preset_id: preset,
+                grating: parsed_grating,
+                true_redshift: redshift,
+                z_min,
+                z_max,
+                snr_continuum: snr,
+                dust_ebv,
+                line_strength,
+                lsf_scale,
+                ..Default::default()
+            };
+            let result = cgs_core::msaexp_toolkit::run_msaexp_toolkit(&req)
+                .map_err(|e| format!("msaexp error: {e}"))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!(
+                    "=== HaloSight msaexp JWST NIRSpec MSA ({}) ===",
+                    result.grating_label
+                );
+                println!(
+                    "z_spec = {:.4} +/- {:.4}  |  chi2_red = {:.2} (dof = {})  |  median R = {:.0}",
+                    result.z_spec, result.z_err, result.reduced_chi2, result.dof, result.median_lsf_r
+                );
+                if let (Some(ratio), Some(ebv)) = (result.balmer.ha_hb_ratio, result.balmer.ebv_mag) {
+                    println!(
+                        "Balmer decrement: H-alpha/H-beta = {:.2}  |  E(B-V) = {:.3} mag",
+                        ratio, ebv
+                    );
+                }
+                println!(
+                    "{:<12} {:>9} {:>9} {:>12} {:>7} {:>9}",
+                    "Line", "Rest(um)", "Obs(um)", "Flux(1e-18)", "SNR", "EW_r(A)"
+                );
+                for line in &result.lines {
+                    if !line.in_coverage {
+                        continue;
+                    }
+                    println!(
+                        "{:<12} {:>9.4} {:>9.4} {:>12.2} {:>7.1} {:>9.1}",
+                        line.label,
+                        line.rest_wave_um,
+                        line.obs_wave_um,
+                        line.flux_1e18_cgs,
+                        line.snr,
+                        line.ew_rest_angstrom
+                    );
+                }
+            }
+        }
         Commands::Pyigm {
             preset,
             model,
@@ -1665,6 +1806,113 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             ion.log_n_err,
                         );
                     }
+                }
+            }
+        }
+        Commands::Thor {
+            preset,
+            line,
+            log_n,
+            v_exp,
+            tau_dust,
+            cells,
+            photons,
+            no_core_skipping,
+            seed,
+            status,
+            python,
+            json,
+        } => {
+            if status {
+                let st = cgs_core::thor_toolkit::detect_local_thor_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!(
+                        "Toolkit: {} | Native: {} ({}) | THOR binary: {} | Python bridge: {}",
+                        st.toolkit_id,
+                        st.native_available,
+                        st.native_engine,
+                        st.thor_binary_available,
+                        st.python_bridge_available
+                    );
+                    println!("Note: {}", st.probe_note);
+                }
+            } else {
+                let mut req = cgs_core::thor_toolkit::thor_presets()
+                    .into_iter()
+                    .find(|p| p.id == preset)
+                    .map(|p| p.request)
+                    .unwrap_or_else(|| cgs_core::thor_toolkit::ThorToolkitRequest {
+                        preset_id: preset.clone(),
+                        ..Default::default()
+                    });
+                if let Some(l) = line {
+                    req.line = match l.to_ascii_lowercase().as_str() {
+                        "lya" | "ly-a" | "lyalpha" => cgs_core::thor_toolkit::ThorResonantLine::Lya,
+                        "mgii" | "mg2" => cgs_core::thor_toolkit::ThorResonantLine::Mgii,
+                        "civ" | "c4" => cgs_core::thor_toolkit::ThorResonantLine::Civ,
+                        other => {
+                            return Err(format!(
+                                "Unsupported THOR resonant line '{other}' (expected lya, mgii, or civ)"
+                            )
+                            .into())
+                        }
+                    };
+                }
+                if let Some(v) = log_n {
+                    req.log10_column_density_cm2 = v;
+                }
+                if let Some(v) = v_exp {
+                    req.v_exp_kms = v;
+                }
+                if let Some(v) = tau_dust {
+                    req.tau_dust = v;
+                }
+                if let Some(c) = cells {
+                    req.n_voronoi_cells = c;
+                }
+                if let Some(p) = photons {
+                    req.n_photons = p;
+                }
+                if no_core_skipping {
+                    req.core_skipping = false;
+                }
+                if let Some(s) = seed {
+                    req.seed = s;
+                }
+
+                let res = cgs_core::thor_toolkit::run_thor_toolkit(&req)
+                    .map_err(|e| format!("THOR MCRT error: {e}"))?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else if python {
+                    println!("{}", res.run_thor_py);
+                } else {
+                    let d = &res.diagnostics;
+                    println!(
+                        "THOR Voronoi MCRT | Preset: {} | Line: {} | Photons: {} | Voronoi cells: {}",
+                        res.preset_id,
+                        res.line_display_name,
+                        d.photons_launched,
+                        res.request.n_voronoi_cells
+                    );
+                    println!(
+                        "f_esc = {:.3} | f_dust = {:.3} | <N_scat> = {:.2} | Core-skipping speedup = {:.1}x (x_crit = {:.2})",
+                        d.f_esc,
+                        d.f_dust_absorbed,
+                        d.mean_scatterings,
+                        d.core_skipping_speedup,
+                        d.x_crit_used
+                    );
+                    println!(
+                        "Blue peak = {:+.1} km/s | Red peak = {:+.1} km/s | Sep = {:.1} km/s | Asymmetry = {:+.3} | SB scale = {:.1} kpc",
+                        d.blue_peak_v_kms,
+                        d.red_peak_v_kms,
+                        d.peak_separation_kms,
+                        d.asymmetry_index,
+                        d.sb_scale_length_kpc
+                    );
                 }
             }
         }
@@ -2116,6 +2364,41 @@ mod tests {
         assert!(Cli::try_parse_from(["cgs", "radial-stats", "--csv", "--json"]).is_err());
         assert!(Cli::try_parse_from(["cgs", "radial-stats", "--latex", "--csv", "--json"]).is_err());
         assert!(Cli::try_parse_from(["cgs", "radial-stats", "--json"]).is_ok());
+    }
+
+    #[test]
+    fn test_msaexp_subcommand_parses_and_runs() {
+        let parsed = Cli::try_parse_from([
+            "cgs",
+            "msaexp",
+            "--grating",
+            "g235m_f170lp",
+            "--redshift",
+            "2.30",
+            "--z-min",
+            "1.5",
+            "--z-max",
+            "3.5",
+            "--json",
+        ])
+        .expect("cgs msaexp should parse");
+        match parsed.command {
+            Commands::Msaexp {
+                grating,
+                redshift,
+                z_min,
+                z_max,
+                json,
+                ..
+            } => {
+                assert_eq!(grating, "g235m_f170lp");
+                assert!((redshift - 2.30).abs() < 1e-9);
+                assert!((z_min - 1.5).abs() < 1e-9);
+                assert!((z_max - 3.5).abs() < 1e-9);
+                assert!(json);
+            }
+            _ => panic!("expected Commands::Msaexp"),
+        }
     }
 
     #[test]

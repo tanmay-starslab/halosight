@@ -42,9 +42,11 @@ export type LabHubActionKey =
   | 'onOpenHalotoolsToolkit'
   | 'onOpenGalpyToolkit'
   | 'onOpenGalapyToolkit'
+  | 'onOpenMsaexpToolkit'
   | 'onOpenPyigmToolkit'
   | 'onOpenPianistpyToolkit'
   | 'onOpenLinetoolsToolkit'
+  | 'onOpenThorToolkit'
   | 'onOpenScalingExplorer'
   | 'onOpenIfuViewer'
   | 'onOpenFrbTomography'
@@ -353,6 +355,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['galapy', 'panchromatic', 'sed', 'charlot', 'fall', 'dust', 'mbb', 'pah', 'synchrotron', 'free-free', 'radio', 'dsfg', 'photometry'],
   },
   {
+    id: 'msaexp',
+    actionKey: 'onOpenMsaexpToolkit',
+    title: 'msaexp JWST NIRSpec MSA Studio',
+    description: 'PRISM/G140M/G235M/G395M 1D optimal extraction, wavelength-dependent LSF, z = 0 to 15 template fitting, and Balmer E(B-V).',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['msaexp', 'jwst', 'nirspec', 'msa', 'prism', 'g140m', 'g235m', 'g395m', 'z_spec', 'redshift', 'balmer', 'brammer', 'oiii', 'lya'],
+  },
+  {
     id: 'pianistpy',
     actionKey: 'onOpenPianistpyToolkit',
     title: 'PIANISTpy Anisotropic Halo IC Studio',
@@ -369,6 +380,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['linetools', 'pypeit', 'morton', 'cashman', 'aodm', 'equivalent width', 'velocity stack', 'abssystem', 'cgm', 'dla', 'doublet'],
+  },
+  {
+    id: 'thor',
+    actionKey: 'onOpenThorToolkit',
+    title: 'THOR Voronoi MCRT Studio',
+    description: 'Byrohl & Nelson (2023) Voronoi Monte Carlo radiative transfer for Ly-α, Mg II, and C IV halos with core-skipping and SB(r) profiles.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['thor', 'byrohl', 'nelson', 'voronoi', 'mcrt', 'lya', 'lyman', 'mgii', 'civ', 'resonant', 'radiative transfer', 'f_esc', 'surface brightness'],
   },
   {
     id: 'camels-suite',
