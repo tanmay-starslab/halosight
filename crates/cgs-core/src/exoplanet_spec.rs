@@ -872,13 +872,98 @@ const O3_BANDS: &[MolBand] = &[
     MolBand { center_um: 9.60, sigma_peak: 2.8e-20, hwhm_cm1: 44.0, wing_weight: 0.06, double_lobe: true },
 ];
 
-/// Evaluate calibrated multi-band ro-vibrational cross-section $\sigma_i(\lambda, P, T)$ in $\mathrm{cm^2\,molecule^{-1}}$.
-pub fn molecular_cross_section_cm2(species: GasSpecies, lambda_um: f64, p_bar: f64, t_k: f64) -> f64 {
-    let nu = 1.0e4 / lambda_um.max(0.1);
-    let t_scale = (t_k / 1000.0).clamp(0.18, 3.5);
-    let rot_width_scale = t_scale.sqrt();
-    let p_broad = (p_bar / 0.1).clamp(1.0e-4, 25.0).powf(0.45);
+/// Precomputed layer-dependent parameters for molecular & alkali cross-sections.
+#[derive(Clone, Copy)]
+struct LayerCrossSectionParams {
+    p_broad: f64,
+    rot_width_scale: f64,
+    t_amp: f64,
+}
 
+impl LayerCrossSectionParams {
+    #[inline]
+    fn new(p_bar: f64, t_k: f64) -> Self {
+        let t_scale = (t_k / 1000.0).clamp(0.18, 3.5);
+        Self {
+            p_broad: (p_bar / 0.1).clamp(1.0e-4, 25.0).powf(0.45),
+            rot_width_scale: t_scale.sqrt(),
+            t_amp: t_scale.powf(-0.22),
+        }
+    }
+}
+
+/// Precomputed layer- and band-specific molecular opacity parameters (wavelength-invariant).
+#[derive(Clone, Copy)]
+struct PrecompMolBand {
+    nu0: f64,
+    inv_w: f64,
+    shift: f64,
+    inv_lw: f64,
+    inv_035w: f64,
+    inv_85w: f64,
+    gamma_l2: f64,
+    amp: f64,
+    wing_coeff: f64,
+    double_lobe: bool,
+}
+
+impl PrecompMolBand {
+    #[inline]
+    fn new(b: &MolBand, lp: &LayerCrossSectionParams) -> Self {
+        let w = (b.hwhm_cm1 * lp.rot_width_scale).max(15.0);
+        let gamma_l = w * (0.35 + 0.25 * lp.p_broad);
+        Self {
+            nu0: 1.0e4 / b.center_um,
+            inv_w: 1.0 / w,
+            shift: 0.52 * w,
+            inv_lw: 1.0 / (0.62 * w),
+            inv_035w: 1.0 / (0.35 * w),
+            inv_85w: 1.0 / (8.5 * w),
+            gamma_l2: gamma_l * gamma_l,
+            amp: b.sigma_peak * lp.t_amp,
+            wing_coeff: b.wing_weight * lp.p_broad,
+            double_lobe: b.double_lobe,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, nu: f64) -> f64 {
+        let dnu = nu - self.nu0;
+        let core = if self.double_lobe {
+            let a = (dnu - self.shift) * self.inv_lw;
+            let b = (dnu + self.shift) * self.inv_lw;
+            let c = dnu * self.inv_035w;
+            0.58 * (-0.5 * a * a).exp()
+                + 0.58 * (-0.5 * b * b).exp()
+                + 0.35 * (-0.5 * c * c).exp()
+        } else {
+            let x = dnu * self.inv_w;
+            (-0.5 * x * x).exp()
+        };
+        let dnu2 = dnu * dnu;
+        let lorentz = self.gamma_l2 / (dnu2 + self.gamma_l2);
+        let far_x = dnu.abs() * self.inv_85w;
+        let far_cut = (-(far_x * far_x)).exp();
+        self.amp * (core + self.wing_coeff * lorentz * far_cut)
+    }
+}
+
+#[inline]
+fn species_bands(species: GasSpecies) -> &'static [MolBand] {
+    match species {
+        GasSpecies::H2O => H2O_BANDS,
+        GasSpecies::CO2 => CO2_BANDS,
+        GasSpecies::CH4 => CH4_BANDS,
+        GasSpecies::CO => CO_BANDS,
+        GasSpecies::SO2 => SO2_BANDS,
+        GasSpecies::NH3 => NH3_BANDS,
+        GasSpecies::O3 => O3_BANDS,
+        GasSpecies::Na | GasSpecies::K => &[],
+    }
+}
+
+#[inline]
+fn alkali_cross_section_cm2(species: GasSpecies, nu: f64, p_broad: f64) -> f64 {
     match species {
         GasSpecies::Na => {
             // Na I D doublet at 0.5893 um with Burrows/Allard pressure-broadened optical wings
@@ -886,7 +971,8 @@ pub fn molecular_cross_section_cm2(species: GasSpecies, lambda_um: f64, p_bar: f
             let dnu = (nu - nu0).abs();
             let core_w = 24.0 * (1.0 + 0.5 * p_broad);
             let wing_w = 180.0 * (0.4 + 0.8 * p_broad);
-            let core = 3.5e-18 * (-0.5 * (dnu / core_w).powi(2)).exp();
+            let core_x = dnu / core_w;
+            let core = 3.5e-18 * (-0.5 * core_x * core_x).exp();
             let wing = 4.5e-21 * p_broad * (wing_w * wing_w) / (dnu * dnu + wing_w * wing_w)
                 * (-dnu / 2600.0).exp();
             core + wing
@@ -897,64 +983,54 @@ pub fn molecular_cross_section_cm2(species: GasSpecies, lambda_um: f64, p_bar: f
             let dnu = (nu - nu0).abs();
             let core_w = 22.0 * (1.0 + 0.5 * p_broad);
             let wing_w = 150.0 * (0.4 + 0.8 * p_broad);
-            let core = 1.8e-18 * (-0.5 * (dnu / core_w).powi(2)).exp();
+            let core_x = dnu / core_w;
+            let core = 1.8e-18 * (-0.5 * core_x * core_x).exp();
             let wing = 2.8e-21 * p_broad * (wing_w * wing_w) / (dnu * dnu + wing_w * wing_w)
                 * (-dnu / 2200.0).exp();
             core + wing
         }
+        _ => 0.0,
+    }
+}
+
+/// Evaluate calibrated multi-band ro-vibrational cross-section $\sigma_i(\lambda, P, T)$ in $\mathrm{cm^2\,molecule^{-1}}$.
+pub fn molecular_cross_section_cm2(species: GasSpecies, lambda_um: f64, p_bar: f64, t_k: f64) -> f64 {
+    let nu = 1.0e4 / lambda_um.max(0.1);
+    let lp = LayerCrossSectionParams::new(p_bar, t_k);
+
+    match species {
+        GasSpecies::Na | GasSpecies::K => alkali_cross_section_cm2(species, nu, lp.p_broad),
         _ => {
-            let bands = match species {
-                GasSpecies::H2O => H2O_BANDS,
-                GasSpecies::CO2 => CO2_BANDS,
-                GasSpecies::CH4 => CH4_BANDS,
-                GasSpecies::CO => CO_BANDS,
-                GasSpecies::SO2 => SO2_BANDS,
-                GasSpecies::NH3 => NH3_BANDS,
-                GasSpecies::O3 => O3_BANDS,
-                GasSpecies::Na | GasSpecies::K => unreachable!(),
-            };
+            let bands = species_bands(species);
             let mut total = 0.0_f64;
             for b in bands {
-                let nu0 = 1.0e4 / b.center_um;
-                let dnu = nu - nu0;
-                let w = (b.hwhm_cm1 * rot_width_scale).max(15.0);
-                // Core rotational band envelope (optional P/R double lobe)
-                let core = if b.double_lobe {
-                    let shift = 0.52 * w;
-                    let lw = 0.62 * w;
-                    0.58 * (-0.5 * ((dnu - shift) / lw).powi(2)).exp()
-                        + 0.58 * (-0.5 * ((dnu + shift) / lw).powi(2)).exp()
-                        + 0.35 * (-0.5 * (dnu / (0.35 * w)).powi(2)).exp()
-                } else {
-                    (-0.5 * (dnu / w).powi(2)).exp()
-                };
-                // Pressure-broadened Lorentzian wing with exponential far-wing sub-Lorentzian cutoff
-                let gamma_l = w * (0.35 + 0.25 * p_broad);
-                let lorentz = (gamma_l * gamma_l) / (dnu * dnu + gamma_l * gamma_l);
-                let far_cut = (-(dnu.abs() / (8.5 * w)).powi(2)).exp();
-                // Hot-band temperature scaling keeps peaks realistic at both 250 K and 1500 K
-                let t_amp = t_scale.powf(-0.22);
-                total += b.sigma_peak * t_amp * (core + b.wing_weight * p_broad * lorentz * far_cut);
+                total += PrecompMolBand::new(b, &lp).eval(nu);
             }
             total
         }
     }
 }
 
+/// Wavelength-only binary $\mathrm{H_2-H_2}$ / $\mathrm{H_2-He}$ CIA shape factor $k_{\rm CIA,0}(\lambda)$
+/// (cm$^5$ molecule$^{-2}$ at $T = 1000\,\mathrm{K}$).
+#[inline]
+fn cia_wave_factor(lambda_um: f64) -> f64 {
+    // 1.2 um overtone + 2.4 um fundamental + rotational-translational rise > 6 um
+    let b_overtone = 3.0e-47 * (-0.5 * ((lambda_um - 1.18) / 0.22).powi(2)).exp();
+    let b_fund = 2.8e-45 * (-0.5 * ((lambda_um - 2.38) / 0.42).powi(2)).exp();
+    let b_rot = 9.0e-46 * (lambda_um / 8.0).powf(2.6);
+    b_overtone + b_fund + b_rot
+}
+
 /// $\mathrm{H_2-H_2}$ / $\mathrm{H_2-He}$ collision-induced absorption (CIA) volume extinction
 /// $\kappa_{\rm CIA}(\lambda, P, T)$ in $\mathrm{cm^{-1}}$ (only non-zero for H2-rich atmospheres).
+#[allow(dead_code)]
 fn cia_kappa_cm_inv(lambda_um: f64, n_h2_cm3: f64, t_k: f64) -> f64 {
     if n_h2_cm3 <= 0.0 {
         return 0.0;
     }
     let t_fac = (t_k / 1000.0).clamp(0.2, 3.0).powf(0.35);
-    // Smooth binary CIA coefficient k_CIA (cm^5 molecule^-2):
-    // 1.2 um overtone + 2.4 um fundamental + rotational-translational rise > 6 um
-    let b_overtone = 3.0e-47 * (-0.5 * ((lambda_um - 1.18) / 0.22).powi(2)).exp();
-    let b_fund = 2.8e-45 * (-0.5 * ((lambda_um - 2.38) / 0.42).powi(2)).exp();
-    let b_rot = 9.0e-46 * (lambda_um / 8.0).powf(2.6);
-    let k_cia = (b_overtone + b_fund + b_rot) * t_fac;
-    n_h2_cm3 * n_h2_cm3 * k_cia
+    n_h2_cm3 * n_h2_cm3 * cia_wave_factor(lambda_um) * t_fac
 }
 
 // ─── Deterministic PRNG for Mock JWST Data ───────────────────────────────────
@@ -1225,25 +1301,32 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
         kappa_cloud[k] = 1.0e-4 * sigmoid;
     }
 
-    // Helper: integrate slant-path transit depth (ppm) from layer extinction profile kappa[0..N_P]
+    // Helper: compute slant-path optical depth tau[0..N_P] from layer extinction profile kappa[0..N_P].
+    // Because tau is strictly linear in kappa, we compute tau_cont and per-species tau_sp once per
+    // wavelength and form tau_full, tau_iso, and tau_loo in O(N_P) additions.
     let r_bot_2 = r_cm[N_PRESSURE_LAYERS - 1] * r_cm[N_PRESSURE_LAYERS - 1];
     let inv_r_star_2_ppm = 1.0e6 / (r_star_cm * r_star_cm);
 
-    let compute_transit_depth_ppm = |kappa: &[f64; N_PRESSURE_LAYERS]| -> (f64, f64) {
+    let compute_chord_tau = |kappa: &[f64; N_PRESSURE_LAYERS]| -> [f64; N_PRESSURE_LAYERS] {
+        let mut tau = [0.0_f64; N_PRESSURE_LAYERS];
+        for (m, tau_slot) in tau.iter_mut().enumerate().skip(1) {
+            let row = m * N_PRESSURE_LAYERS;
+            let mut sum = 0.0_f64;
+            for j in 0..m {
+                // Note: factor of 2 for both sides of limb cancels with 0.5 for trapezoidal average -> 1.0!
+                sum += (kappa[j] + kappa[j + 1]) * chord_ds[row + j];
+            }
+            *tau_slot = sum;
+        }
+        tau
+    };
+
+    let transit_depth_from_tau = |tau: &[f64; N_PRESSURE_LAYERS]| -> (f64, f64) {
         let mut atten = [0.0_f64; N_PRESSURE_LAYERS];
         atten[0] = 0.0;
-        for (m, att_slot) in atten.iter_mut().enumerate().take(N_PRESSURE_LAYERS).skip(1) {
-            let row = m * N_PRESSURE_LAYERS;
-            let mut tau = 0.0_f64;
-            for j in 0..m {
-                tau += (kappa[j] + kappa[j + 1]) * chord_ds[row + j];
-            }
-            // Note: factor of 2 for both sides of limb cancels with 0.5 for trapezoidal average -> 1.0!
-            *att_slot = if tau > 40.0 {
-                1.0
-            } else {
-                1.0 - (-tau).exp()
-            };
+        for m in 1..N_PRESSURE_LAYERS {
+            let t = tau[m];
+            atten[m] = if t > 40.0 { 1.0 } else { 1.0 - (-t).exp() };
         }
         let mut r_eff_2 = r_bot_2;
         for m in 0..(N_PRESSURE_LAYERS - 1) {
@@ -1282,8 +1365,48 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
         opacity_vmrs[GasSpecies::CO2 as usize] += bg_vmr;
     }
 
+    // Precompute wavelength-invariant per-layer opacity & CIA factors once (60 layers instead of 260x60x9).
+    let mut layer_params = [LayerCrossSectionParams {
+        p_broad: 1.0,
+        rot_width_scale: 1.0,
+        t_amp: 1.0,
+    }; N_PRESSURE_LAYERS];
+    let mut cia_layer_coeff = [0.0_f64; N_PRESSURE_LAYERS];
+    for k in 0..N_PRESSURE_LAYERS {
+        layer_params[k] = LayerCrossSectionParams::new(p_bar[k], t_k[k]);
+        if n_h2[k] > 0.0 {
+            let t_fac = (t_k[k] / 1000.0).clamp(0.2, 3.0).powf(0.35);
+            cia_layer_coeff[k] = n_h2[k] * n_h2[k] * t_fac;
+        }
+    }
+
+    // Precompute band parameters for each active molecular species across all 60 layers.
+    let mut precomp_bands: Vec<Vec<Vec<PrecompMolBand>>> = Vec::with_capacity(N_SPECIES);
+    for (s_idx, &sp) in GasSpecies::ALL.iter().enumerate() {
+        let bands = species_bands(sp);
+        if opacity_vmrs[s_idx] > 1.0e-13 && !bands.is_empty() {
+            let mut per_layer = Vec::with_capacity(N_PRESSURE_LAYERS);
+            for lp in &layer_params {
+                let mut lb = Vec::with_capacity(bands.len());
+                for b in bands {
+                    lb.push(PrecompMolBand::new(b, lp));
+                }
+                per_layer.push(lb);
+            }
+            precomp_bands.push(per_layer);
+        } else {
+            precomp_bands.push(Vec::new());
+        }
+    }
+
     for &lam in &wavelengths {
         let sigma_ray = haze_factor * sigma_ray_ref * (0.35 / lam).powi(4);
+        let cia_wave = if h2_frac > 0.0 {
+            cia_wave_factor(lam)
+        } else {
+            0.0
+        };
+        let nu = 1.0e4 / lam.max(0.1);
 
         let mut kappa_cont = [0.0_f64; N_PRESSURE_LAYERS];
         let mut kappa_sp = [[0.0_f64; N_PRESSURE_LAYERS]; N_SPECIES];
@@ -1291,15 +1414,25 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
 
         for k in 0..N_PRESSURE_LAYERS {
             let k_cont = n_tot[k] * sigma_ray
-                + cia_kappa_cm_inv(lam, n_h2[k], t_k[k])
+                + cia_layer_coeff[k] * cia_wave
                 + kappa_cloud[k];
             kappa_cont[k] = k_cont;
             let mut k_sum = k_cont;
-            for (s_idx, sp) in GasSpecies::ALL.iter().enumerate() {
-                if opacity_vmrs[s_idx] > 1.0e-13 {
-                    let ks = n_tot[k]
-                        * opacity_vmrs[s_idx]
-                        * molecular_cross_section_cm2(*sp, lam, p_bar[k], t_k[k]);
+            let p_broad = layer_params[k].p_broad;
+            for (s_idx, &sp) in GasSpecies::ALL.iter().enumerate() {
+                let vmr = opacity_vmrs[s_idx];
+                if vmr > 1.0e-13 {
+                    let sigma = match sp {
+                        GasSpecies::Na | GasSpecies::K => alkali_cross_section_cm2(sp, nu, p_broad),
+                        _ => {
+                            let mut total = 0.0_f64;
+                            for pb in &precomp_bands[s_idx][k] {
+                                total += pb.eval(nu);
+                            }
+                            total
+                        }
+                    };
+                    let ks = n_tot[k] * vmr * sigma;
                     kappa_sp[s_idx][k] = ks;
                     k_sum += ks;
                 }
@@ -1307,24 +1440,37 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
             kappa_full[k] = k_sum;
         }
 
-        let (depth_full, r_eff_rjup) = compute_transit_depth_ppm(&kappa_full);
-        let (depth_cont, _) = compute_transit_depth_ppm(&kappa_cont);
+        let tau_cont = compute_chord_tau(&kappa_cont);
+        let mut tau_sp = [[0.0_f64; N_PRESSURE_LAYERS]; N_SPECIES];
+        let mut tau_full = tau_cont;
+        for s_idx in 0..N_SPECIES {
+            if opacity_vmrs[s_idx] > 1.0e-13 {
+                let ts = compute_chord_tau(&kappa_sp[s_idx]);
+                for m in 1..N_PRESSURE_LAYERS {
+                    tau_full[m] += ts[m];
+                }
+                tau_sp[s_idx] = ts;
+            }
+        }
 
-        // Per-species isolated & leave-one-out transit depths
+        let (depth_full, r_eff_rjup) = transit_depth_from_tau(&tau_full);
+        let (depth_cont, _) = transit_depth_from_tau(&tau_cont);
+
+        // Per-species isolated & leave-one-out transit depths via linear tau composition
         for s_idx in 0..N_SPECIES {
             if opacity_vmrs[s_idx] <= 1.0e-12 {
                 isolated_depths[s_idx].push(depth_cont);
                 leave_out_depths[s_idx].push(depth_full);
                 continue;
             }
-            let mut k_iso = [0.0_f64; N_PRESSURE_LAYERS];
-            let mut k_loo = [0.0_f64; N_PRESSURE_LAYERS];
-            for k in 0..N_PRESSURE_LAYERS {
-                k_iso[k] = kappa_cont[k] + kappa_sp[s_idx][k];
-                k_loo[k] = (kappa_full[k] - kappa_sp[s_idx][k]).max(0.0);
+            let mut tau_iso = [0.0_f64; N_PRESSURE_LAYERS];
+            let mut tau_loo = [0.0_f64; N_PRESSURE_LAYERS];
+            for m in 1..N_PRESSURE_LAYERS {
+                tau_iso[m] = tau_cont[m] + tau_sp[s_idx][m];
+                tau_loo[m] = (tau_full[m] - tau_sp[s_idx][m]).max(0.0);
             }
-            let (d_iso, _) = compute_transit_depth_ppm(&k_iso);
-            let (d_loo, _) = compute_transit_depth_ppm(&k_loo);
+            let (d_iso, _) = transit_depth_from_tau(&tau_iso);
+            let (d_loo, _) = transit_depth_from_tau(&tau_loo);
             isolated_depths[s_idx].push(d_iso);
             leave_out_depths[s_idx].push(d_loo);
         }
@@ -2181,6 +2327,31 @@ mod tests {
             assert!(p.transit_depth_ppm.is_finite() && p.transit_depth_ppm > 0.0);
             assert!(p.eclipse_depth_ppm.is_finite() && p.eclipse_depth_ppm >= 0.0);
             assert!(p.brightness_temp_k.is_finite() && p.brightness_temp_k > 0.0);
+        }
+    }
+
+    #[test]
+    fn test_precomp_band_and_cia_factor_parity() {
+        let lp = LayerCrossSectionParams::new(0.25, 1350.0);
+        for &lam in &[0.5893, 1.40, 2.75, 4.30, 9.60] {
+            let nu = 1.0e4 / lam;
+            for &sp in &GasSpecies::ALL {
+                let direct = molecular_cross_section_cm2(sp, lam, 0.25, 1350.0);
+                let fast = match sp {
+                    GasSpecies::Na | GasSpecies::K => alkali_cross_section_cm2(sp, nu, lp.p_broad),
+                    _ => species_bands(sp)
+                        .iter()
+                        .map(|b| PrecompMolBand::new(b, &lp).eval(nu))
+                        .sum(),
+                };
+                let rel = (fast - direct).abs() / direct.abs().max(1.0e-30);
+                assert!(rel < 1.0e-12, "Cross-section parity mismatch for {sp:?} at {lam} um: {rel:.3e}");
+            }
+            let n_h2 = 2.5e17_f64;
+            let cia_direct = cia_kappa_cm_inv(lam, n_h2, 1350.0);
+            let cia_fast = n_h2 * n_h2 * (1350.0_f64 / 1000.0).clamp(0.2, 3.0).powf(0.35) * cia_wave_factor(lam);
+            let rel_cia = (cia_fast - cia_direct).abs() / cia_direct.abs().max(1.0e-30);
+            assert!(rel_cia < 1.0e-12, "CIA parity mismatch at {lam} um: {rel_cia:.3e}");
         }
     }
 }
