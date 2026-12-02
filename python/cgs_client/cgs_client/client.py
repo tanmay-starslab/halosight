@@ -96,6 +96,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "galpy-gala",
     "gizmo-fire",
     "halotools",
+    "halox",
     "lenstronomy",
     "mesa",
     "phoebe",
@@ -1263,3 +1264,17 @@ class CgsClient:
         """Run a HaloSight dual-engine toolkit (`POST /api/toolkits/{toolkit_id}/run`)."""
         slug = validate_toolkit_id(toolkit_id)
         return self._request_json("POST", f"/api/toolkits/{slug}/run", dict(payload) if payload is not None else {})
+
+    def halox_status(self) -> dict[str, Any]:
+        """Query Dual-Engine halox native autodiff and optional Python/JAX bridge status."""
+        return self.toolkit_status("halox")
+
+    def halox_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine halox differentiable HMF, bias, c(M,z), and sensitivity solver."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("halox", body)

@@ -58,6 +58,7 @@ CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
     "galpy-gala",
     "gizmo-fire",
     "halotools",
+    "halox",
     "lenstronomy",
     "mesa",
     "phoebe",
@@ -208,6 +209,29 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 },
             },
             "required": ["toolkit_id"],
+        },
+    },
+    "halosight_halox_run": {
+        "name": "halosight_halox_run",
+        "description": "Run the Dual-Engine halox differentiable HMF, linear bias, concentration-mass, and cosmological sensitivity solver via POST /api/toolkits/halox/run.",
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {"type": "string", "description": "Preset ID (planck18_z0, cluster_survey_z05, highz_jwst_z6, des_y3_low_s8)."},
+                "omega_m": {"type": "number", "description": "Present-day matter density Omega_m,0."},
+                "omega_b": {"type": "number", "description": "Present-day baryon density Omega_b,0."},
+                "h": {"type": "number", "description": "Dimensionless Hubble parameter h."},
+                "sigma8": {"type": "number", "description": "Linear fluctuation amplitude sigma_8."},
+                "n_s": {"type": "number", "description": "Primordial scalar spectral index n_s."},
+                "redshift": {"type": "number", "description": "Evaluation redshift z."},
+                "mdef": {"type": "string", "enum": ["200m", "200c", "500c", "vir"]},
+                "hmf_model": {"type": "string", "enum": ["tinker08", "tinker10"]},
+                "conc_model": {"type": "string", "enum": ["diemer19", "dutton14"]},
+                "payload": {"type": "object", "description": "Optional full halox request payload."},
+            },
         },
     },
     "halosight_camels_export": {
@@ -1132,6 +1156,7 @@ class CgsMcpServer:
             http_method = "POST"
             path = f"/api/toolkits/{slug}/run"
         elif tool_name in (
+            "halosight_halox_run",
             "halosight_camels_export",
             "halosight_jwst_nebular_analyze",
             "halosight_maps_render",
@@ -1139,6 +1164,7 @@ class CgsMcpServer:
             "halosight_maps_panel_grid",
         ):
             endpoint_map = {
+                "halosight_halox_run": "/api/toolkits/halox/run",
                 "halosight_camels_export": "/api/camels/export",
                 "halosight_jwst_nebular_analyze": "/api/jwst-nebular/analyze",
                 "halosight_maps_render": "/api/maps/render",

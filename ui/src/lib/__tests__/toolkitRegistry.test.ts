@@ -122,7 +122,7 @@ describe('ExternalToolkitSpec registry', () => {
 
   it('has zero duplicate IDs across all 30 toolkits and round-trips every deepLinkLabId and *-toolkit alias', () => {
     const combined = [...FLAGSHIP_TOOLKIT_SPECS, ...EXTENDED_TOOLKIT_SPECS];
-    assert.equal(combined.length, 30, 'Expected all 30 Dual-Engine toolkits across flagship + extended');
+    assert.equal(combined.length, 31, 'Expected all 31 Dual-Engine toolkits across flagship + extended');
 
     const seenIds = new Set<string>();
     for (const spec of combined) {
@@ -140,7 +140,7 @@ describe('ExternalToolkitSpec registry', () => {
         `Alias "${spec.id}-toolkit" must normalize to "${spec.id}"`,
       );
     }
-    assert.equal(getToolkitRegistry().length, 30);
+    assert.equal(getToolkitRegistry().length, 31);
 
     const explicitAliases: ReadonlyArray<readonly [string, string]> = [
       ['cloudy-toolkit', 'cloudy'],

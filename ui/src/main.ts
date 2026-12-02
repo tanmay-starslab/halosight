@@ -1027,6 +1027,7 @@ function bootstrap(): void {
   let openSwiftToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
   let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openHaloxToolkit = (): void => {};
   let openVoigtLab = (): void => {};
   let openVpfitToolkit = (_opts?: { preset?: string | null; popout?: boolean }): void => {};
   let openBlindFinder = (): void => {};
@@ -1577,6 +1578,15 @@ function bootstrap(): void {
       new m.GalpyToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('galpy-gala'),
+      }),
+    lazyModalBase,
+  );
+  const haloxToolkitModal = createLazyModal(
+    'haloxToolkit',
+    () => import('./components/HaloxToolkitModal'),
+    (m) =>
+      new m.HaloxToolkitModal({
+        onPopOut: () => popOutToolkit('halox'),
       }),
     lazyModalBase,
   );
@@ -3141,6 +3151,11 @@ function bootstrap(): void {
       case 'galpy-toolkit':
         openGalpyToolkit();
         return true;
+      case 'halox':
+      case 'halox-toolkit':
+      case 'halox-jax':
+        openHaloxToolkit();
+        return true;
       case 'eazy-sextractor':
       case 'eazy':
       case 'sextractor':
@@ -4282,6 +4297,10 @@ function bootstrap(): void {
     void galpyToolkitModal.open(opts);
   };
 
+  openHaloxToolkit = () => {
+    void haloxToolkitModal.open();
+  };
+
   openJwstAlma = () => {
     void jwstAlmaModal.open();
   };
@@ -5349,6 +5368,7 @@ function bootstrap(): void {
       onOpenGalpyToolkit: () => openGalpyToolkit(),
       onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
       onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
+      onOpenHaloxToolkit: () => openHaloxToolkit(),
       onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
       onOpenMesaToolkit: () => openMesaToolkit(),
       onOpenPhoebeToolkit: () => openPhoebeToolkit(),
@@ -5453,6 +5473,7 @@ function bootstrap(): void {
     onOpenTridentYtToolkit: () => openTridentYtToolkit(),
     onOpenSwiftToolkit: () => openSwiftToolkit(),
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
+    onOpenHaloxToolkit: () => openHaloxToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenIfuViewer: () => openIfuViewer(),

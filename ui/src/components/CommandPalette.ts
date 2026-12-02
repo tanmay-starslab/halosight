@@ -201,6 +201,7 @@ export interface CommandPaletteActions {
   onOpenGalpyToolkit?: () => void;
   onOpenGizmoFireToolkit?: () => void;
   onOpenHalotoolsToolkit?: () => void;
+  onOpenHaloxToolkit?: () => void;
   onOpenLenstronomyToolkit?: () => void;
   onOpenMesaToolkit?: () => void;
   onOpenPhoebeToolkit?: () => void;
@@ -1116,6 +1117,15 @@ export class CommandPalette {
       'halotools toolkit dual engine hod clustering correlation wp xi galaxy lensing zheng',
       31,
       () => this.extraActions.onOpenHalotoolsToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'halox Differentiable HMF & Bias Toolkit',
+      'Dual-Engine Toolkit — Tinker+08/10 HMF, linear bias b(M, z), Eisenstein-Hu P(k), c(M, z) & autodiff sensitivities',
+      'halox jax autodiff toolkit dual engine hmf tinker08 tinker10 bias concentration diemer19 dutton14 sigma8 omega_m sensitivity',
+      31,
+      () => this.extraActions.onOpenHaloxToolkit?.(),
     );
     this.pushItem(
       items,

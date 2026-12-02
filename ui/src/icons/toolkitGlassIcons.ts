@@ -36,6 +36,7 @@ export type ToolkitGlassIconId =
   | 'galpy-gala'
   | 'colossus'
   | 'halotools'
+  | 'halox'
   | 'rebound'
   | 'athena'
   | 'phoebe'
@@ -885,6 +886,37 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <circle cx="18.2" cy="33.5" r="2.7" fill="#67e8f9" fill-opacity="0.52" stroke="#e0f2fe" stroke-width="0.85"/>
      <circle cx="24" cy="24.5" r="2.3" fill="#ffffff"/>`,
   ),
+
+  // 31. halox — Differentiable JAX Halo Mass Function, Bias & Cosmological Sensitivities
+  halox: buildGlassIcon(
+    'halox',
+    {
+      bg0: '#16214e',
+      bg1: '#0c1535',
+      bg2: '#060a1e',
+      glow: '#22d3ee',
+      rim0: '#a78bfa',
+      rim1: '#38bdf8',
+      bounce: '#34d399',
+    },
+    `<linearGradient id="hstk-halox-hmf" x1="9" y1="14" x2="38" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c4b5fd"/>
+      <stop offset="52%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <radialGradient id="hstk-halox-halo" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#e0f2fe" stop-opacity="0.9"/>
+      <stop offset="55%" stop-color="#38bdf8" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>`,
+    `<circle cx="17" cy="20" r="8.5" fill="url(#hstk-halox-halo)"/>
+     <circle cx="17" cy="20" r="4.8" stroke="#a78bfa" stroke-opacity="0.72" stroke-width="1.05"/>
+     <circle cx="17" cy="20" r="1.8" fill="#ffffff"/>
+     <path d="M9.5 16.5C15.5 17 21.5 19.2 26.8 23.6C31.2 27.3 34.4 31.8 36.8 37.5" stroke="url(#hstk-halox-hmf)" stroke-width="2.2" stroke-linecap="round"/>
+     <path d="M18.5 18.8L34.5 15.2" stroke="#34d399" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="2.4 2"/>
+     <path d="M31.6 13.4L35.4 15L32.8 18.2" stroke="#6ee7b7" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+     <circle cx="24.5" cy="21.8" r="2.2" fill="#34d399" stroke="#ecfdf5" stroke-width="0.9"/>`,
+  ),
 };
 
 /**
@@ -918,6 +950,8 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'gizmo-fire-toolkit': 'gizmo-fire',
   'mesa-toolkit': 'mesa',
   'swift-swiftsimio': 'swift',
+  'halox-toolkit': 'halox',
+  'halox-jax': 'halox',
 };
 
 export function resolveToolkitGlassIconId(id: string): ToolkitGlassIconId | null {
