@@ -164,12 +164,203 @@ fn resolve_portals_dir(app: &tauri::App) -> PathBuf {
     resolved
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct EmbeddedServerConfig {
+    port: u16,
+    base_url: String,
+    token: String,
+}
+
+struct EmbeddedServerState {
+    config: Arc<Mutex<Option<EmbeddedServerConfig>>>,
+}
+
+#[tauri::command]
+fn get_embedded_server_config(
+    state: tauri::State<'_, EmbeddedServerState>,
+) -> Result<EmbeddedServerConfig, String> {
+    let guard = state
+        .config
+        .lock()
+        .map_err(|_| "embedded server state lock poisoned".to_string())?;
+    guard
+        .clone()
+        .ok_or_else(|| "embedded server is not ready".to_string())
+}
+
+fn generate_launch_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut urandom = std::fs::File::open("/dev/urandom")
+            .map_err(|e| format!("failed opening /dev/urandom for desktop token: {e}"))?;
+        urandom
+            .read_exact(&mut bytes)
+            .map_err(|e| format!("failed reading desktop token from /dev/urandom: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for (chunk_idx, chunk) in bytes.chunks_mut(8).enumerate() {
+            let mut hasher = RandomState::new().build_hasher();
+            hasher.write_u32(pid);
+            hasher.write_u128(nanos);
+            hasher.write_usize(chunk_idx);
+            chunk.copy_from_slice(&hasher.finish().to_le_bytes());
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+struct EmbeddedServerHandle {
+    config: EmbeddedServerConfig,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EmbeddedServerHandle {
+    fn shutdown(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for EmbeddedServerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn start_embedded_server(
+    portals_dir: PathBuf,
+    demo_cells: Option<usize>,
+) -> Result<EmbeddedServerHandle, String> {
+    let launch_token = generate_launch_token()?;
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<EmbeddedServerConfig, String>>(1);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+    // Launch embedded Rust cgs-server on an ephemeral loopback port (127.0.0.1:0)
+    // in a dedicated Tokio runtime, protected by a per-launch bearer token.
+    // Uses persistent writable user cache with OS temp fallback so Hugging Face 256^3
+    // cubes cache cleanly inside read-only macOS .app bundles.
+    let thread = std::thread::Builder::new()
+        .name("halosight-embedded-server".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Runtime::new() {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(format!("failed to create tokio runtime: {err}")));
+                    return;
+                }
+            };
+            rt.block_on(async {
+                let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+                    Ok(listener) => listener,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(format!(
+                            "failed to bind embedded server on 127.0.0.1:0: {err}"
+                        )));
+                        return;
+                    }
+                };
+                let port = match listener.local_addr() {
+                    Ok(addr) => addr.port(),
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(format!(
+                            "failed to inspect embedded server local address: {err}"
+                        )));
+                        return;
+                    }
+                };
+                let bind_addr = format!("127.0.0.1:{port}");
+                let base_url = format!("http://{bind_addr}");
+
+                let cache_dir = default_cache_dir();
+                let _ = std::fs::create_dir_all(&cache_dir);
+                let ui_dir = std::env::temp_dir().join("halosight-ui-unused");
+                let state = AppState::new(ui_dir, cache_dir)
+                    .with_portals_dir(portals_dir)
+                    .with_auth_token(&launch_token)
+                    .with_live_token(&launch_token);
+                state.notebook.set_bind_addr(&bind_addr);
+                if let Some(cells) = demo_cells {
+                    if let Some(demo) = GasSnapshot::load_preset("demo-cgm", Some(cells)) {
+                        state.load_snapshot_blocking(demo, "demo-cgm".into());
+                    }
+                }
+
+                let router = build_router(state);
+                let server = axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                });
+
+                // Signal readiness only after AppState, snapshot/KD-tree, and router are initialized.
+                let _ = ready_tx.send(Ok(EmbeddedServerConfig {
+                    port,
+                    base_url,
+                    token: launch_token,
+                }));
+
+                if let Err(err) = server.await {
+                    eprintln!("HaloSight embedded server exited with error: {err}");
+                }
+            });
+            rt.shutdown_timeout(Duration::from_secs(5));
+        })
+        .map_err(|err| format!("failed to spawn embedded server thread: {err}"))?;
+
+    match ready_rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(Ok(config)) => Ok(EmbeddedServerHandle {
+            config,
+            shutdown_tx: Some(shutdown_tx),
+            thread: Some(thread),
+        }),
+        Ok(Err(err)) => {
+            let _ = shutdown_tx.send(());
+            let _ = thread.join();
+            Err(err)
+        }
+        Err(err) => {
+            let _ = shutdown_tx.send(());
+            let _ = thread.join();
+            Err(format!(
+                "HaloSight embedded server startup readiness wait timed out: {err}"
+            ))
+        }
+    }
+}
+
 fn main() {
-    let shutdown_tx_slot: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>> =
-        Arc::new(Mutex::new(None));
-    let shutdown_tx_for_setup = Arc::clone(&shutdown_tx_slot);
+    let server_handle_slot: Arc<Mutex<Option<EmbeddedServerHandle>>> = Arc::new(Mutex::new(None));
+    let server_handle_for_setup = Arc::clone(&server_handle_slot);
+    let server_config_slot: Arc<Mutex<Option<EmbeddedServerConfig>>> = Arc::new(Mutex::new(None));
+    let server_config_for_setup = Arc::clone(&server_config_slot);
 
     let app = tauri::Builder::default()
+        .manage(EmbeddedServerState {
+            config: server_config_slot,
+        })
+        .invoke_handler(tauri::generate_handler![get_embedded_server_config])
         .setup(move |app| {
             let menu = build_native_menu(app)?;
             app.set_menu(menu)?;
@@ -184,72 +375,15 @@ fn main() {
             });
 
             let portals_dir = resolve_portals_dir(app);
-            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-            if let Ok(mut guard) = shutdown_tx_for_setup.lock() {
-                *guard = Some(shutdown_tx);
+            let handle = start_embedded_server(portals_dir, Some(100_000)).map_err(|err| {
+                std::io::Error::other(format!("HaloSight embedded server startup failed: {err}"))
+            })?;
+            let config = handle.config.clone();
+            if let Ok(mut guard) = server_config_for_setup.lock() {
+                *guard = Some(config);
             }
-
-            // Launch embedded Rust cgs-server on 127.0.0.1:8790 in a background Tokio runtime.
-            // Uses persistent writable user cache (~/.cache/cosmic-gas-studio) with OS temp fallback
-            // so Hugging Face 256^3 cubes cache cleanly inside read-only macOS .app bundles.
-            std::thread::spawn(move || {
-                let rt = match tokio::runtime::Runtime::new() {
-                    Ok(rt) => rt,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(format!("failed to create tokio runtime: {err}")));
-                        return;
-                    }
-                };
-                rt.block_on(async {
-                    let bind_addr = "127.0.0.1:8790";
-                    let listener = match tokio::net::TcpListener::bind(bind_addr).await {
-                        Ok(listener) => {
-                            let _ = ready_tx.send(Ok(()));
-                            listener
-                        }
-                        Err(err) => {
-                            let _ = ready_tx.send(Err(err.to_string()));
-                            return;
-                        }
-                    };
-
-                    let cache_dir = default_cache_dir();
-                    let _ = std::fs::create_dir_all(&cache_dir);
-                    let ui_dir = std::env::temp_dir().join("halosight-ui-unused");
-                    let state = AppState::new(ui_dir, cache_dir).with_portals_dir(portals_dir);
-                    state.notebook.set_bind_addr(bind_addr);
-                    if let Some(demo) = GasSnapshot::load_preset("demo-cgm", Some(100_000)) {
-                        state.load_snapshot_blocking(demo, "demo-cgm".into());
-                    }
-
-                    let router = build_router(state);
-                    if let Err(err) = axum::serve(
-                        listener,
-                        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-                    )
-                    .with_graceful_shutdown(async move {
-                        let _ = shutdown_rx.await;
-                    })
-                    .await
-                    {
-                        eprintln!("HaloSight embedded server exited with error: {err}");
-                    }
-                });
-            });
-
-            match ready_rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    eprintln!(
-                        "HaloSight embedded server could not bind 127.0.0.1:8790: {err} (continuing if an existing server is already running)"
-                    );
-                }
-                Err(err) => {
-                    eprintln!(
-                        "HaloSight embedded server startup readiness wait timed out: {err}"
-                    );
-                }
+            if let Ok(mut guard) = server_handle_for_setup.lock() {
+                *guard = Some(handle);
             }
             Ok(())
         })
@@ -258,9 +392,9 @@ fn main() {
 
     app.run(move |_app_handle, event| {
         if let RunEvent::Exit = event {
-            if let Ok(mut guard) = shutdown_tx_slot.lock() {
-                if let Some(tx) = guard.take() {
-                    let _ = tx.send(());
+            if let Ok(mut guard) = server_handle_slot.lock() {
+                if let Some(mut handle) = guard.take() {
+                    handle.shutdown();
                 }
             }
         }
@@ -299,5 +433,72 @@ mod tests {
         assert!(has_complete_portals_bundle(&picked));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_generate_launch_token_is_unique_64_hex_chars() {
+        let t1 = generate_launch_token().expect("token 1");
+        let t2 = generate_launch_token().expect("token 2");
+        assert_eq!(t1.len(), 64);
+        assert_eq!(t2.len(), 64);
+        assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
+    }
+
+    #[test]
+    fn test_embedded_server_binds_ephemeral_port_requires_token_and_shuts_down_cleanly() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let mut h1 = start_embedded_server(PathBuf::from("portals"), Some(128))
+            .expect("first embedded server should start");
+        let mut h2 = start_embedded_server(PathBuf::from("portals"), Some(128))
+            .expect("second concurrent embedded server should bind distinct port");
+
+        assert_ne!(h1.config.port, 0);
+        assert_ne!(h2.config.port, 0);
+        assert_ne!(h1.config.port, h2.config.port);
+        assert_eq!(h1.config.base_url, format!("http://127.0.0.1:{}", h1.config.port));
+
+        // Unauthenticated request must be rejected with 401
+        let mut stream = TcpStream::connect(("127.0.0.1", h1.config.port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            stream,
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            h1.config.port
+        )
+        .unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 401"),
+            "expected 401 without token, got: {resp}"
+        );
+
+        // Request with per-launch Bearer token must succeed with 200
+        let mut auth_stream = TcpStream::connect(("127.0.0.1", h1.config.port)).expect("connect");
+        auth_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            auth_stream,
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            h1.config.port, h1.config.token
+        )
+        .unwrap();
+        let mut auth_resp = String::new();
+        auth_stream.read_to_string(&mut auth_resp).unwrap();
+        assert!(
+            auth_resp.starts_with("HTTP/1.1 200"),
+            "expected 200 with bearer token, got: {auth_resp}"
+        );
+
+        h1.shutdown();
+        h2.shutdown();
+        assert!(h1.thread.is_none());
+        assert!(h2.thread.is_none());
     }
 }

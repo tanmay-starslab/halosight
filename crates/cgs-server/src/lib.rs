@@ -1,4 +1,4 @@
-//! Cosmic Gas Studio — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
+//! HaloSight — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
 
 pub mod agn_smbh_api;
 pub mod ai_workspace;
@@ -156,9 +156,9 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 const GITHUB_RELEASES_API_URL: &str =
-    "https://api.github.com/repos/tanmay-starslab/cosmic-gas-studio/releases/latest";
+    "https://api.github.com/repos/tanmay-starslab/halosight/releases/latest";
 const GITHUB_RELEASES_PAGE_URL: &str =
-    "https://github.com/tanmay-starslab/cosmic-gas-studio/releases";
+    "https://github.com/tanmay-starslab/halosight/releases";
 const HF_ALLOWED_PREFIX: &str = "https://huggingface.co/datasets/tanmay-starslab/";
 const OBJECT_CACHE_LIMIT: usize = 16;
 const OBJECT_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
@@ -348,7 +348,7 @@ impl AppState {
         #[cfg(test)]
         let test_temp_guards = test_temp::guards_for_paths(&[&ui_dir_buf, &cache_dir_buf]);
         let http_client = reqwest::Client::builder()
-            .user_agent(format!("cosmic-gas-studio/{ENGINE_VERSION}"))
+            .user_agent(format!("halosight/{ENGINE_VERSION}"))
             .timeout(Duration::from_secs(120))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -1562,7 +1562,7 @@ pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Erro
     routes_simulation::prewarm_bridge_inspect_daemon();
     let router = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-    tracing::info!("Cosmic Gas Studio server listening on http://{bind_addr}");
+    tracing::info!("HaloSight server listening on http://{bind_addr}");
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),

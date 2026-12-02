@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-C-dependency HDF5 Catalog Bridge for Cosmic Gas Studio (`cgs-server`).
+"""Zero-C-dependency HDF5 Catalog Bridge for HaloSight (`cgs-server`).
 
 Inspects and extracts IllustrisTNG supplementary catalogs (`stellar_circs`, `hih2_galaxy`,
 `stellar_assembly`, `sfr_catalog`, `morphs_kinematic`, `morphs_deeplearn`, `sdss_photometry`,
@@ -1297,7 +1297,7 @@ def extract_trident_lightray(path_str: str) -> dict[str, Any]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Cosmic Gas Studio HDF5 Catalog Bridge")
+    parser = argparse.ArgumentParser(description="HaloSight HDF5 Catalog Bridge")
     parser.add_argument("--inspect", metavar="PATH", help="Inspect an HDF5 catalog file or directory")
     parser.add_argument("--extract", metavar="PATH", help="Extract numeric columns from an HDF5 catalog")
     parser.add_argument(

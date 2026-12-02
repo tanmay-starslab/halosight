@@ -150,22 +150,115 @@ export function formatPhysicalLength(
 }
 
 /**
- * Resolve API base URL for both browser-served (cgs-server) and Tauri desktop webview
- * (`tauri://localhost` or `http://tauri.localhost` where `window.__TAURI_INTERNALS__` is present).
+ * Detect whether the frontend is running inside the Tauri desktop WebView.
  */
-export function getApiBase(): string {
-  if (typeof window === 'undefined') return '';
+export function isTauriRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
   const win = window as unknown as Record<string, unknown>;
-  const isTauri =
+  return (
     '__TAURI_INTERNALS__' in win ||
     '__TAURI__' in win ||
     window.location.protocol === 'tauri:' ||
     window.location.hostname === 'tauri.localhost' ||
-    (window.location.protocol !== 'http:' && window.location.protocol !== 'https:');
-  return isTauri ? 'http://127.0.0.1:8790' : '';
+    (window.location.protocol !== 'http:' && window.location.protocol !== 'https:')
+  );
 }
 
-export const API_BASE = getApiBase();
+let configuredApiBase: string | null = null;
+let desktopAuthToken = '';
+const wrappedFetchWindows = new WeakSet<object>();
+
+/**
+ * Resolve API base URL for both browser-served (cgs-server) and Tauri desktop webview
+ * (`tauri://localhost` or `http://tauri.localhost` where `window.__TAURI_INTERNALS__` is present).
+ */
+export function getApiBase(): string {
+  if (configuredApiBase !== null) return configuredApiBase;
+  if (typeof window === 'undefined') return '';
+  return isTauriRuntime() ? 'http://127.0.0.1:8790' : '';
+}
+
+export let API_BASE = getApiBase();
+
+export function getDesktopAuthToken(): string {
+  return desktopAuthToken;
+}
+
+function installDesktopFetchAuth(): void {
+  if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
+    return;
+  }
+  if (wrappedFetchWindows.has(window)) {
+    return;
+  }
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const token = desktopAuthToken;
+    const base = API_BASE;
+    if (token && base) {
+      const urlStr =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (urlStr === base || urlStr.startsWith(`${base}/`) || urlStr.startsWith(`${base}?`)) {
+        const headers = new Headers(
+          init?.headers ?? (input instanceof Request ? input.headers : undefined),
+        );
+        if (!headers.has('Authorization')) {
+          headers.set('Authorization', `Bearer ${token}`);
+        }
+        return nativeFetch(input, { ...init, headers });
+      }
+    }
+    return nativeFetch(input, init);
+  };
+  wrappedFetchWindows.add(window);
+}
+
+/**
+ * Configure the dynamically discovered embedded Tauri server base URL and per-launch token.
+ */
+export function configureEmbeddedServer(baseUrl: string, token = ''): void {
+  const cleanBase = baseUrl.trim().replace(/\/+$/, '');
+  configuredApiBase = cleanBase;
+  API_BASE = cleanBase;
+  desktopAuthToken = token.trim();
+  if (desktopAuthToken) {
+    installDesktopFetchAuth();
+  }
+}
+
+export interface EmbeddedServerConfig {
+  port: number;
+  base_url: string;
+  token: string;
+}
+
+/**
+ * Discover the dynamic loopback port and per-launch auth token from the Tauri host
+ * via `get_embedded_server_config`. No-op in browser mode.
+ */
+export async function initDesktopBackend(): Promise<EmbeddedServerConfig | null> {
+  if (!isTauriRuntime() || typeof window === 'undefined') return null;
+  const win = window as unknown as {
+    __TAURI__?: { core?: { invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> } };
+    __TAURI_INTERNALS__?: { invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> };
+  };
+  const invoke = win.__TAURI__?.core?.invoke ?? win.__TAURI_INTERNALS__?.invoke;
+  if (typeof invoke !== 'function') return null;
+  try {
+    const cfg = await invoke<EmbeddedServerConfig>('get_embedded_server_config');
+    if (cfg && typeof cfg.base_url === 'string' && cfg.base_url.trim()) {
+      configureEmbeddedServer(cfg.base_url, typeof cfg.token === 'string' ? cfg.token : '');
+      return cfg;
+    }
+  } catch {
+    // Keep default fallback if Tauri host command is unavailable in tests or older shells.
+  }
+  return null;
+}
 
 /**
  * Fetch the 12 CLOUDY c17.03 emission line specs from cgs-server (GET /api/emission-lines),
@@ -1108,13 +1201,17 @@ export function resolveHostedBaseUrl(object: CosmicObject): string | null {
  * and bundled portal paths through `${API_BASE}/portals/...`.
  */
 export function toServerAssetUrl(url: string): string {
+  let resolved = url;
   if (url.startsWith(HF_ALLOWED_PREFIX)) {
-    return `${API_BASE}/api/hf-cache?url=${encodeURIComponent(url)}`;
+    resolved = `${API_BASE}/api/hf-cache?url=${encodeURIComponent(url)}`;
+  } else if (url.startsWith('/')) {
+    resolved = `${API_BASE}${url}`;
   }
-  if (url.startsWith('/')) {
-    return `${API_BASE}${url}`;
+  if (desktopAuthToken && API_BASE && resolved.startsWith(`${API_BASE}/`)) {
+    const sep = resolved.includes('?') ? '&' : '?';
+    return `${resolved}${sep}token=${encodeURIComponent(desktopAuthToken)}`;
   }
-  return url;
+  return resolved;
 }
 
 async function maybeGunzipArrayBuffer(buf: ArrayBuffer): Promise<ArrayBuffer> {

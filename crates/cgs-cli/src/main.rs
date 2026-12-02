@@ -11,7 +11,7 @@ use cgs_core::{
     EnsembleSightlineSample, GasSnapshot, IonId, RadialEnsembleStats, RaySpec, SpatialIndex,
     SpectrumKinematics, SynthesisConfig, VolumeField, VolumeRequest, ENGINE_VERSION,
 };
-use cgs_server::{serve, AppState};
+use cgs_server::{default_cache_dir, serve, AppState};
 use clap::{Parser, Subcommand};
 use std::f64::consts::TAU;
 use std::net::{IpAddr, SocketAddr};
@@ -49,13 +49,21 @@ enum Commands {
         /// Optional snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
         #[arg(short, long)]
         snapshot: Option<String>,
-        /// Cell count when loading a synthetic demo preset.
-        #[arg(long, default_value_t = 100_000)]
+        /// Cell count when loading a synthetic demo preset (1..=50_000_000).
+        #[arg(
+            long,
+            default_value_t = 100_000,
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=MAX_BENCH_CELLS)
+        )]
         demo_cells: usize,
         #[arg(long, default_value = "ui/dist")]
         ui_dir: String,
-        #[arg(long, default_value = ".cgs-cache")]
-        cache_dir: String,
+        /// Directory containing offline 3D and story portals (defaults to CGS_PORTALS_DIR or "portals").
+        #[arg(long)]
+        portals_dir: Option<PathBuf>,
+        /// Persistent local cache directory (defaults to CGS_CACHE_DIR or cgs_server::default_cache_dir()).
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
     },
     /// Run performance benchmarks for KD-tree build, native raycast + 16-ion Voigt, N^3 M4 voxelization, and derived cache.
     Bench {
@@ -83,13 +91,18 @@ enum Commands {
     Raycast {
         #[arg(short, long, default_value = "demo-cgm")]
         snapshot: String,
-        #[arg(long, default_value_t = 100_000)]
+        /// Cell count when loading a synthetic demo preset (1..=50_000_000).
+        #[arg(
+            long,
+            default_value_t = 100_000,
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=MAX_BENCH_CELLS)
+        )]
         demo_cells: usize,
         /// Ray origin x,y,z in kpc.
-        #[arg(long, default_value = "25,0,-200")]
+        #[arg(long, default_value = "25,0,-200", allow_hyphen_values = true)]
         origin: String,
         /// Ray direction dx,dy,dz.
-        #[arg(long, default_value = "0,0,1")]
+        #[arg(long, default_value = "0,0,1", allow_hyphen_values = true)]
         direction: String,
         /// Ray path length in kpc.
         #[arg(long, default_value_t = 400.0)]
@@ -118,8 +131,12 @@ enum Commands {
         /// Snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
         #[arg(short, long, default_value = "demo-cgm")]
         snapshot: String,
-        /// Cell count when loading a synthetic demo preset.
-        #[arg(long, default_value_t = 50_000)]
+        /// Cell count when loading a synthetic demo preset (1..=50_000_000).
+        #[arg(
+            long,
+            default_value_t = 50_000,
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=MAX_BENCH_CELLS)
+        )]
         demo_cells: usize,
         /// Canonical ion name (e.g., HI, MgII, CIV, OVI, NeVIII, OVII, OVIII, FeXVII).
         #[arg(long, default_value = "OVI")]
@@ -572,13 +589,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             snapshot,
             demo_cells,
             ui_dir,
+            portals_dir,
             cache_dir,
         } => {
-            tracing_subscriber::fmt()
-                .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
-                .init();
+            let env_filter =
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+            tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
-            let state = AppState::new(ui_dir, cache_dir);
+            let resolved_cache_dir = cache_dir
+                .or_else(|| {
+                    std::env::var("CGS_CACHE_DIR")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                        .map(PathBuf::from)
+                })
+                .unwrap_or_else(default_cache_dir);
+            let resolved_portals_dir = portals_dir
+                .or_else(|| {
+                    std::env::var("CGS_PORTALS_DIR")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                        .map(PathBuf::from)
+                })
+                .unwrap_or_else(|| PathBuf::from("portals"));
+
+            let state =
+                AppState::new(ui_dir, resolved_cache_dir).with_portals_dir(resolved_portals_dir);
             if let Some(snap_target) = snapshot {
                 let snap = load_snap(&snap_target, demo_cells)?;
                 let resp = state.load_snapshot_blocking(snap, snap_target);

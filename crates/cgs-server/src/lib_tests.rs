@@ -247,7 +247,7 @@ use std::io::Read;
         assert!(upd["release_url"]
             .as_str()
             .unwrap()
-            .contains("cosmic-gas-studio/releases"));
+            .contains("halosight/releases"));
         assert!(upd["assets"].is_array());
         assert_eq!(upd["platform"], std::env::consts::OS);
         assert_eq!(upd["arch"], std::env::consts::ARCH);
