@@ -1,0 +1,912 @@
+//! Phase A1: Scientific Backends & Upstream Dependency Manager API.
+//!
+//! - `GET  /api/backends/status`: probes the active Python environment (respecting
+//!   `CGS_PYTHON` / `VIRTUAL_ENV` / `CONDA_PREFIX` / `python3`) with bounded timeout
+//!   via `scripts/cgs_backends_probe.py` and returns environment metadata plus status
+//!   for all upstream astrophysics packages and CLI binaries, overlaid with persisted
+//!   per-toolkit execution preferences.
+//! - `POST /api/backends/mode`: validates and persists per-toolkit execution mode
+//!   preferences (`"auto"` | `"upstream"` | `"preview"`) in server config state.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use axum::{
+    extract::{Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, Semaphore};
+
+use crate::pyneb_toolkit_api::{run_bounded_command, BoundedCommandError};
+use crate::AppState;
+
+/// Bounded timeout for running `scripts/cgs_backends_probe.py`.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+/// TTL for caching probe results in memory.
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Maximum stdout bytes buffered from the probe script (256 KiB).
+const PROBE_MAX_STDOUT_BYTES: usize = 256 * 1024;
+/// Maximum stderr bytes buffered from the probe script (8 KiB).
+const PROBE_MAX_STDERR_BYTES: usize = 8 * 1024;
+/// Maximum concurrent probe subprocesses.
+const MAX_CONCURRENT_PROBES: usize = 2;
+/// Maximum wait for acquiring a probe slot.
+const SEMAPHORE_WAIT: Duration = Duration::from_secs(2);
+
+/// All valid package IDs and canonical 46 toolkit slugs accepted by `POST /api/backends/mode`.
+pub const KNOWN_BACKEND_IDS: &[&str] = &[
+    // 51 package IDs from cgs_backends_probe.py
+    "yt",
+    "trident",
+    "linetools",
+    "voigtfit",
+    "pyigm",
+    "rbcodes",
+    "cloudy",
+    "vpfit",
+    "msaexp",
+    "grizli",
+    "rascas",
+    "pyneb",
+    "ppxf",
+    "prospector",
+    "bagpipes",
+    "cigale",
+    "dsps",
+    "galapy",
+    "powderday",
+    "skirt",
+    "radex",
+    "galfit",
+    "eazy-sextractor",
+    "mesa",
+    "phoebe",
+    "agama",
+    "galax",
+    "gala",
+    "galpy",
+    "xspec",
+    "lenstronomy",
+    "halox",
+    "pianistpy",
+    "colossus",
+    "camb-class",
+    "halotools",
+    "rebound",
+    "smart",
+    "thor",
+    "arepo-sublink",
+    "athena",
+    "enzo-grackle",
+    "gizmo-fire",
+    "pynbody-tangos",
+    "ramses",
+    "rockstar",
+    "swift",
+    "emcee",
+    "dynesty",
+    "astropy",
+    "scipy",
+    // Combined canonical toolkit slugs that map to split package entries
+    "trident-yt",
+    "galpy-gala",
+    "emcee-dynesty",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BackendExecutionMode {
+    #[default]
+    Auto,
+    Upstream,
+    Preview,
+}
+
+impl BackendExecutionMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "upstream" => Some(Self::Upstream),
+            "preview" => Some(Self::Preview),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Upstream => "upstream",
+            Self::Preview => "preview",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackendPackageStatus {
+    pub id: String,
+    pub toolkit_id: String,
+    pub name: String,
+    pub category: String,
+    pub kind: String,
+    pub import_name: String,
+    pub pip_package: String,
+    #[serde(default)]
+    pub binary_name: Option<String>,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    pub installed: bool,
+    pub version: Option<String>,
+    pub mode: BackendExecutionMode,
+    pub effective_mode: String,
+    pub install_cmd: String,
+    pub upgrade_cmd: String,
+    pub mamba_cmd: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackendsStatusResponse {
+    pub ok: bool,
+    pub python_version: String,
+    pub python_executable: String,
+    pub env_type: String,
+    pub env_name: Option<String>,
+    pub probe_duration_ms: u64,
+    #[serde(default)]
+    pub probe_cached: bool,
+    #[serde(default)]
+    pub probe_error: Option<String>,
+    pub total_packages: usize,
+    pub installed_packages: usize,
+    pub toolkit_count: usize,
+    #[serde(default)]
+    pub modes: BTreeMap<String, BackendExecutionMode>,
+    pub packages: Vec<BackendPackageStatus>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProbeScriptPayload {
+    python_version: String,
+    python_executable: String,
+    env_type: String,
+    env_name: Option<String>,
+    probe_duration_ms: u64,
+    total_packages: usize,
+    installed_packages: usize,
+    toolkit_count: usize,
+    packages: Vec<BackendPackageStatus>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct BackendsStatusQuery {
+    #[serde(default)]
+    pub refresh: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BackendsModeRequest {
+    #[serde(default)]
+    pub toolkit: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub modes: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub reset: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BackendsModeResponse {
+    pub ok: bool,
+    pub modes: BTreeMap<String, BackendExecutionMode>,
+    pub updated: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct PersistedBackendsConfig {
+    modes: BTreeMap<String, BackendExecutionMode>,
+}
+
+#[derive(Clone)]
+pub struct BackendsState {
+    config_path: PathBuf,
+    modes: Arc<RwLock<BTreeMap<String, BackendExecutionMode>>>,
+    probe_cache: Arc<Mutex<Option<(Instant, BackendsStatusResponse)>>>,
+    semaphore: Arc<Semaphore>,
+}
+
+impl BackendsState {
+    pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
+        let config_path = cache_dir.into().join("backends_modes.json");
+        let loaded_modes = load_persisted_modes(&config_path);
+        Self {
+            config_path,
+            modes: Arc::new(RwLock::new(loaded_modes)),
+            probe_cache: Arc::new(Mutex::new(None)),
+            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES)),
+        }
+    }
+
+    pub fn snapshot_modes(&self) -> BTreeMap<String, BackendExecutionMode> {
+        self.modes
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    fn persist_modes(&self, snapshot: &BTreeMap<String, BackendExecutionMode>) {
+        let cfg = PersistedBackendsConfig {
+            modes: snapshot.clone(),
+        };
+        let Ok(payload) = serde_json::to_vec_pretty(&cfg) else {
+            return;
+        };
+        if let Some(parent) = self.config_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp_path = self.config_path.with_extension("json.tmp");
+        if std::fs::write(&tmp_path, payload).is_ok() {
+            let _ = std::fs::rename(&tmp_path, &self.config_path);
+        }
+    }
+}
+
+fn load_persisted_modes(path: &Path) -> BTreeMap<String, BackendExecutionMode> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return BTreeMap::new();
+    };
+    let Ok(cfg) = serde_json::from_slice::<PersistedBackendsConfig>(&bytes) else {
+        return BTreeMap::new();
+    };
+    cfg.modes
+        .into_iter()
+        .filter(|(k, v)| is_known_backend_id(k) && *v != BackendExecutionMode::Auto)
+        .collect()
+}
+
+pub fn is_known_backend_id(id: &str) -> bool {
+    let normalized = id.trim().to_ascii_lowercase();
+    KNOWN_BACKEND_IDS.contains(&normalized.as_str())
+}
+
+/// Pure helper for resolving the active Python executable from environment variables.
+pub fn resolve_python_from_env(
+    cgs_python: Option<&str>,
+    virtual_env: Option<&str>,
+    conda_prefix: Option<&str>,
+) -> String {
+    if let Some(py) = cgs_python.map(str::trim).filter(|s| !s.is_empty()) {
+        return py.to_string();
+    }
+    for env_root in [virtual_env, conda_prefix].into_iter().flatten() {
+        let trimmed = env_root.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let base = Path::new(trimmed);
+        for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
+            let candidate = base.join(rel);
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    "python3".to_string()
+}
+
+pub fn resolve_python_executable() -> String {
+    let cgs_py = std::env::var("CGS_PYTHON").ok();
+    let venv = std::env::var("VIRTUAL_ENV").ok();
+    let conda = std::env::var("CONDA_PREFIX").ok();
+    resolve_python_from_env(cgs_py.as_deref(), venv.as_deref(), conda.as_deref())
+}
+
+fn locate_probe_script() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("CGS_BACKENDS_PROBE") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let candidates = [
+        PathBuf::from("scripts/cgs_backends_probe.py"),
+        PathBuf::from("../scripts/cgs_backends_probe.py"),
+        PathBuf::from("../../scripts/cgs_backends_probe.py"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/cgs_backends_probe.py"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn compute_effective_mode(mode: BackendExecutionMode, installed: bool) -> &'static str {
+    match mode {
+        BackendExecutionMode::Preview => "preview",
+        BackendExecutionMode::Upstream | BackendExecutionMode::Auto => {
+            if installed {
+                "upstream"
+            } else {
+                "preview"
+            }
+        }
+    }
+}
+
+fn apply_modes_overlay(
+    mut response: BackendsStatusResponse,
+    modes: &BTreeMap<String, BackendExecutionMode>,
+) -> BackendsStatusResponse {
+    for pkg in &mut response.packages {
+        let resolved_mode = modes
+            .get(&pkg.id)
+            .or_else(|| modes.get(&pkg.toolkit_id))
+            .copied()
+            .unwrap_or(BackendExecutionMode::Auto);
+        pkg.mode = resolved_mode;
+        pkg.effective_mode = compute_effective_mode(resolved_mode, pkg.installed).to_string();
+    }
+    response.modes = modes.clone();
+    response
+}
+
+fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
+    let packages: Vec<BackendPackageStatus> = KNOWN_BACKEND_IDS
+        .iter()
+        .filter(|id| !matches!(**id, "trident-yt" | "galpy-gala" | "emcee-dynesty"))
+        .map(|id| BackendPackageStatus {
+            id: (*id).to_string(),
+            toolkit_id: match *id {
+                "yt" | "trident" => "trident-yt".to_string(),
+                "gala" | "galpy" => "galpy-gala".to_string(),
+                "emcee" | "dynesty" => "emcee-dynesty".to_string(),
+                "astropy" | "scipy" => "core".to_string(),
+                other => other.to_string(),
+            },
+            name: (*id).to_string(),
+            category: "Astrophysics".to_string(),
+            kind: if matches!(
+                *id,
+                "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar"
+            ) {
+                "binary".to_string()
+            } else {
+                "python".to_string()
+            },
+            import_name: (*id).to_string(),
+            pip_package: (*id).to_string(),
+            binary_name: None,
+            binary_path: None,
+            installed: false,
+            version: None,
+            mode: BackendExecutionMode::Auto,
+            effective_mode: "preview".to_string(),
+            install_cmd: format!("pip install {id}"),
+            upgrade_cmd: format!("pip install --upgrade {id}"),
+            mamba_cmd: format!("mamba install -c conda-forge {id}"),
+        })
+        .collect();
+    let total = packages.len();
+    BackendsStatusResponse {
+        ok: true,
+        python_version: "unknown".to_string(),
+        python_executable: py_bin.to_string(),
+        env_type: "system".to_string(),
+        env_name: None,
+        probe_duration_ms: 0,
+        probe_cached: false,
+        probe_error: Some(err_msg),
+        total_packages: total,
+        installed_packages: 0,
+        toolkit_count: 46,
+        modes: BTreeMap::new(),
+        packages,
+    }
+}
+
+async fn run_probe_uncached(backends: &BackendsState) -> (BackendsStatusResponse, bool) {
+    let py_bin = resolve_python_executable();
+    let Some(script_path) = locate_probe_script() else {
+        return (
+            fallback_status(
+                &py_bin,
+                "Could not locate scripts/cgs_backends_probe.py".to_string(),
+            ),
+            false,
+        );
+    };
+
+    let _permit = match tokio::time::timeout(SEMAPHORE_WAIT, backends.semaphore.acquire()).await {
+        Ok(Ok(permit)) => permit,
+        _ => {
+            return (
+                fallback_status(
+                    &py_bin,
+                    "Backend probe worker pool is busy; try refreshing again.".to_string(),
+                ),
+                false,
+            );
+        }
+    };
+
+    let script_arg = script_path.to_string_lossy().into_owned();
+    let args = [script_arg.as_str()];
+    match run_bounded_command(
+        &py_bin,
+        &args,
+        PROBE_TIMEOUT,
+        PROBE_MAX_STDOUT_BYTES,
+        PROBE_MAX_STDERR_BYTES,
+    )
+    .await
+    {
+        Ok(out) if out.status.success() && !out.stdout_truncated => {
+            match serde_json::from_slice::<ProbeScriptPayload>(&out.stdout) {
+                Ok(parsed) => (
+                    BackendsStatusResponse {
+                        ok: true,
+                        python_version: parsed.python_version,
+                        python_executable: parsed.python_executable,
+                        env_type: parsed.env_type,
+                        env_name: parsed.env_name,
+                        probe_duration_ms: parsed.probe_duration_ms,
+                        probe_cached: false,
+                        probe_error: None,
+                        total_packages: parsed.total_packages,
+                        installed_packages: parsed.installed_packages,
+                        toolkit_count: parsed.toolkit_count,
+                        modes: BTreeMap::new(),
+                        packages: parsed.packages,
+                    },
+                    true,
+                ),
+                Err(err) => (
+                    fallback_status(&py_bin, format!("Failed to parse backend probe JSON: {err}")),
+                    false,
+                ),
+            }
+        }
+        Ok(out) if out.stdout_truncated => (
+            fallback_status(
+                &py_bin,
+                "Backend probe output exceeded maximum buffer size.".to_string(),
+            ),
+            false,
+        ),
+        Ok(out) => {
+            let stderr_preview = String::from_utf8_lossy(&out.stderr)
+                .trim()
+                .chars()
+                .take(200)
+                .collect::<String>();
+            let msg = if stderr_preview.is_empty() {
+                format!("Backend probe exited with status {}", out.status)
+            } else {
+                format!("Backend probe failed: {stderr_preview}")
+            };
+            (fallback_status(&py_bin, msg), false)
+        }
+        Err(BoundedCommandError::Timeout) => (
+            fallback_status(
+                &py_bin,
+                format!("Backend probe timed out after {}s.", PROBE_TIMEOUT.as_secs()),
+            ),
+            false,
+        ),
+        Err(BoundedCommandError::Spawn(err)) => (
+            fallback_status(
+                &py_bin,
+                format!("Failed to launch Python interpreter ({py_bin}): {err}"),
+            ),
+            false,
+        ),
+        Err(BoundedCommandError::Io(err)) => (
+            fallback_status(&py_bin, format!("Backend probe I/O error: {err}")),
+            false,
+        ),
+    }
+}
+
+/// `GET /api/backends/status`
+pub async fn backends_status_handler(
+    State(state): State<AppState>,
+    Query(query): Query<BackendsStatusQuery>,
+) -> Json<BackendsStatusResponse> {
+    let force_refresh = matches!(
+        query.refresh.as_deref().map(str::trim),
+        Some("1" | "true" | "yes")
+    );
+    let modes = state.backends.snapshot_modes();
+
+    if !force_refresh {
+        let guard = state.backends.probe_cache.lock().await;
+        if let Some((captured_at, cached)) = guard.as_ref() {
+            if captured_at.elapsed() < PROBE_CACHE_TTL {
+                let mut resp = cached.clone();
+                resp.probe_cached = true;
+                return Json(apply_modes_overlay(resp, &modes));
+            }
+        }
+    }
+
+    let (fresh, cacheable) = run_probe_uncached(&state.backends).await;
+    if cacheable {
+        let mut guard = state.backends.probe_cache.lock().await;
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    Json(apply_modes_overlay(fresh, &modes))
+}
+
+/// `POST /api/backends/mode`
+pub async fn backends_mode_handler(
+    State(state): State<AppState>,
+    Json(req): Json<BackendsModeRequest>,
+) -> Response {
+    if req.reset.unwrap_or(false) {
+        let snapshot = {
+            let Ok(mut guard) = state.backends.modes.write() else {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "ok": false, "error": "Backend state lock poisoned" })),
+                )
+                    .into_response();
+            };
+            guard.clear();
+            guard.clone()
+        };
+        state.backends.persist_modes(&snapshot);
+        return (
+            StatusCode::OK,
+            Json(BackendsModeResponse {
+                ok: true,
+                modes: snapshot,
+                updated: Vec::new(),
+            }),
+        )
+            .into_response();
+    }
+
+    let mut pending: Vec<(String, BackendExecutionMode)> = Vec::new();
+
+    if let Some(bulk) = req.modes {
+        if bulk.len() > 128 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "Too many backend mode entries (max 128)" })),
+            )
+                .into_response();
+        }
+        for (raw_id, raw_mode) in bulk {
+            let id = raw_id.trim().to_ascii_lowercase();
+            if !is_known_backend_id(&id) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("Unknown backend/toolkit id: '{raw_id}'")
+                    })),
+                )
+                    .into_response();
+            }
+            let Some(mode) = BackendExecutionMode::parse(&raw_mode) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("Invalid mode '{raw_mode}'; expected 'auto', 'upstream', or 'preview'")
+                    })),
+                )
+                    .into_response();
+            };
+            pending.push((id, mode));
+        }
+    }
+
+    if let Some(raw_id) = req.toolkit.or(req.id) {
+        let id = raw_id.trim().to_ascii_lowercase();
+        if !is_known_backend_id(&id) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("Unknown backend/toolkit id: '{raw_id}'")
+                })),
+            )
+                .into_response();
+        }
+        let Some(raw_mode) = req.mode.as_deref() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "Missing 'mode' field; expected 'auto', 'upstream', or 'preview'"
+                })),
+            )
+                .into_response();
+        };
+        let Some(mode) = BackendExecutionMode::parse(raw_mode) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("Invalid mode '{raw_mode}'; expected 'auto', 'upstream', or 'preview'")
+                })),
+            )
+                .into_response();
+        };
+        pending.push((id, mode));
+    }
+
+    if pending.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Provide 'toolkit' + 'mode', 'modes', or 'reset': true"
+            })),
+        )
+            .into_response();
+    }
+
+    let mut updated = Vec::with_capacity(pending.len());
+    let snapshot = {
+        let Ok(mut guard) = state.backends.modes.write() else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": "Backend state lock poisoned" })),
+            )
+                .into_response();
+        };
+        for (id, mode) in pending {
+            if mode == BackendExecutionMode::Auto {
+                guard.remove(&id);
+            } else {
+                guard.insert(id.clone(), mode);
+            }
+            updated.push(id);
+        }
+        guard.clone()
+    };
+
+    state.backends.persist_modes(&snapshot);
+    (
+        StatusCode::OK,
+        Json(BackendsModeResponse {
+            ok: true,
+            modes: snapshot,
+            updated,
+        }),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[test]
+    fn mode_parsing_and_effective_mode_rules() {
+        assert_eq!(
+            BackendExecutionMode::parse("auto"),
+            Some(BackendExecutionMode::Auto)
+        );
+        assert_eq!(
+            BackendExecutionMode::parse("UPSTREAM"),
+            Some(BackendExecutionMode::Upstream)
+        );
+        assert_eq!(
+            BackendExecutionMode::parse(" preview "),
+            Some(BackendExecutionMode::Preview)
+        );
+        assert_eq!(BackendExecutionMode::parse("invalid"), None);
+
+        assert_eq!(
+            compute_effective_mode(BackendExecutionMode::Auto, true),
+            "upstream"
+        );
+        assert_eq!(
+            compute_effective_mode(BackendExecutionMode::Auto, false),
+            "preview"
+        );
+        assert_eq!(
+            compute_effective_mode(BackendExecutionMode::Preview, true),
+            "preview"
+        );
+        assert_eq!(
+            compute_effective_mode(BackendExecutionMode::Upstream, true),
+            "upstream"
+        );
+        assert_eq!(
+            compute_effective_mode(BackendExecutionMode::Upstream, false),
+            "preview"
+        );
+    }
+
+    #[test]
+    fn resolve_python_respects_priority_order() {
+        assert_eq!(
+            resolve_python_from_env(Some("/custom/python3.12"), Some("/venv"), Some("/conda")),
+            "/custom/python3.12"
+        );
+
+        let dir = crate::test_temp::unique_test_dir("cgs_backends_py_resolve");
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_py = bin_dir.join("python3");
+        std::fs::write(&fake_py, "#!/bin/sh\n").unwrap();
+
+        let dir_str = dir.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_python_from_env(None, Some(&dir_str), None),
+            fake_py.to_string_lossy()
+        );
+        assert_eq!(
+            resolve_python_from_env(None, None, Some(&dir_str)),
+            fake_py.to_string_lossy()
+        );
+        assert_eq!(resolve_python_from_env(None, None, None), "python3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_backend_ids_cover_core_and_46_toolkits() {
+        for required in [
+            "yt",
+            "trident",
+            "linetools",
+            "voigtfit",
+            "pianistpy",
+            "msaexp",
+            "pyigm",
+            "rbcodes",
+            "galax",
+            "halox",
+            "thor",
+            "galapy",
+            "rascas",
+            "smart",
+            "agama",
+            "powderday",
+            "grizli",
+            "dsps",
+            "prospector",
+            "bagpipes",
+            "colossus",
+            "gala",
+            "galpy",
+            "pyneb",
+            "ppxf",
+            "lenstronomy",
+            "emcee",
+            "dynesty",
+            "astropy",
+            "scipy",
+            "cloudy",
+        ] {
+            assert!(
+                is_known_backend_id(required),
+                "missing required backend id: {required}"
+            );
+        }
+        assert!(!is_known_backend_id("../etc/passwd"));
+        assert!(!is_known_backend_id("not_a_real_toolkit"));
+    }
+
+    #[tokio::test]
+    async fn api_status_and_mode_persistence_roundtrip() {
+        let ui_dir = crate::test_temp::unique_test_dir("cgs_backends_ui");
+        let cache_dir = crate::test_temp::unique_test_dir("cgs_backends_cache");
+        let state = crate::AppState::new(ui_dir.clone(), cache_dir.clone());
+        let app = crate::build_router(state.clone());
+
+        // 1. GET /api/backends/status returns valid schema and >= 46 packages
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/backends/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let status: BackendsStatusResponse = serde_json::from_slice(&body).unwrap();
+        assert!(status.ok);
+        assert!(status.packages.len() >= 46);
+        assert_eq!(status.toolkit_count, 46);
+        assert!(!status.python_executable.is_empty());
+        assert!(matches!(
+            status.env_type.as_str(),
+            "conda" | "mamba" | "venv" | "system"
+        ));
+
+        // 2. POST /api/backends/mode updates and persists preference
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backends/mode")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"toolkit":"pyneb","mode":"preview"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let mode_resp: BackendsModeResponse = serde_json::from_slice(&body).unwrap();
+        assert!(mode_resp.ok);
+        assert_eq!(
+            mode_resp.modes.get("pyneb"),
+            Some(&BackendExecutionMode::Preview)
+        );
+
+        // 3. Re-reading GET /api/backends/status reflects persisted mode overlay
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/backends/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let status2: BackendsStatusResponse = serde_json::from_slice(&body).unwrap();
+        let pyneb = status2.packages.iter().find(|p| p.id == "pyneb").unwrap();
+        assert_eq!(pyneb.mode, BackendExecutionMode::Preview);
+        assert_eq!(pyneb.effective_mode, "preview");
+
+        // 4. Reloading BackendsState from same cache_dir restores persisted modes
+        let reloaded = BackendsState::new(cache_dir.clone());
+        assert_eq!(
+            reloaded.snapshot_modes().get("pyneb"),
+            Some(&BackendExecutionMode::Preview)
+        );
+
+        // 5. Invalid mode & unknown toolkit return 400 Bad Request
+        let bad_mode = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backends/mode")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"toolkit":"pyneb","mode":"turbo"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_mode.status(), StatusCode::BAD_REQUEST);
+
+        let bad_id = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backends/mode")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"toolkit":"unknown_pkg","mode":"upstream"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_id.status(), StatusCode::BAD_REQUEST);
+    }
+}

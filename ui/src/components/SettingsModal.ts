@@ -30,6 +30,7 @@ import {
   type AiReasoningEffort,
   type AiToolId,
   type AiToolPolicy,
+  type BackendExecutionMode,
   type BrandLogoId,
   type IconStyleId,
   type CacheQuotaMb,
@@ -70,6 +71,7 @@ export type SettingsCategoryId =
   | 'rendering'
   | 'spectra'
   | 'data_hpc'
+  | 'scientific_backends'
   | 'ai_providers'
   | 'shortcuts';
 
@@ -122,9 +124,48 @@ const CATEGORY_ORDER: readonly SettingsCategoryId[] = [
   'rendering',
   'spectra',
   'data_hpc',
+  'scientific_backends',
   'ai_providers',
   'shortcuts',
 ];
+
+export interface BackendPackageStatusItem {
+  id: string;
+  toolkit_id: string;
+  name: string;
+  category: string;
+  kind: 'python' | 'binary' | string;
+  import_name: string;
+  pip_package: string;
+  binary_name?: string | null;
+  binary_path?: string | null;
+  installed: boolean;
+  version: string | null;
+  mode: BackendExecutionMode;
+  effective_mode?: string;
+  install_cmd: string;
+  upgrade_cmd?: string;
+  mamba_cmd?: string;
+}
+
+export interface BackendsStatusPayload {
+  ok: boolean;
+  python_version: string;
+  python_executable: string;
+  env_type: 'conda' | 'mamba' | 'venv' | 'system' | string;
+  env_name?: string | null;
+  probe_duration_ms?: number;
+  probe_cached?: boolean;
+  probe_error?: string | null;
+  total_packages: number;
+  installed_packages: number;
+  toolkit_count?: number;
+  modes?: Record<string, BackendExecutionMode>;
+  packages: BackendPackageStatusItem[];
+}
+
+type BackendFilterStatus = 'all' | 'installed' | 'preview';
+type BackendCmdFlavor = 'pip' | 'mamba' | 'upgrade';
 
 function normalizeTabId(tab: SettingsTabId): SettingsCategoryId {
   if (tab === 'tooltips' || tab === 'audio') return 'appearance';
@@ -260,6 +301,13 @@ export class SettingsModal {
   private searchQuery = '';
   private readonly opts: SettingsModalOptions;
   private diagAbort: AbortController | null = null;
+  private backendsAbort: AbortController | null = null;
+  private backendsPayload: BackendsStatusPayload | null = null;
+  private backendsSearch = '';
+  private backendsFilterStatus: BackendFilterStatus = 'all';
+  private backendsCmdFlavor: BackendCmdFlavor = 'pip';
+  private backendsLoading = false;
+  private backendsError: string | null = null;
   private aiTestAbort: AbortController | null = null;
   private aiKeyVisible = false;
   private detectAbort: AbortController | null = null;
@@ -310,6 +358,9 @@ export class SettingsModal {
     if (this.activeTab === 'data_hpc' || this.activeTab === 'ai_providers') {
       void this.refreshDiagnostics();
     }
+    if (this.activeTab === 'scientific_backends') {
+      void this.refreshBackendsStatus(false);
+    }
   }
 
   close(opts: { silent?: boolean } = {}): void {
@@ -320,6 +371,8 @@ export class SettingsModal {
     this.el.setAttribute('aria-hidden', 'true');
     this.diagAbort?.abort();
     this.diagAbort = null;
+    this.backendsAbort?.abort();
+    this.backendsAbort = null;
     this.abortAiTestProbe();
     this.resetAiKeyInputState();
     this.detectAbort?.abort();
@@ -351,6 +404,9 @@ export class SettingsModal {
     this.applyVisibility();
     if ((normalized === 'data_hpc' || normalized === 'ai_providers') && this.openState) {
       void this.refreshDiagnostics();
+    }
+    if (normalized === 'scientific_backends' && this.openState) {
+      void this.refreshBackendsStatus(false);
     }
   }
 
@@ -508,6 +564,10 @@ export class SettingsModal {
               <button type="button" id="cgs-settings-tab-data_hpc" class="settings-nav-btn" role="tab" aria-selected="false" aria-controls="cgs-settings-panel-data_hpc" tabindex="-1" data-settings-nav="data_hpc">
                 <span class="settings-nav-icon" aria-hidden="true">${renderShellGlassIcon('status-gpu', 16)}</span>
                 <span class="settings-nav-label">Data, Cache &amp; HPC</span>
+              </button>
+              <button type="button" id="cgs-settings-tab-scientific_backends" class="settings-nav-btn" role="tab" aria-selected="false" aria-controls="cgs-settings-panel-scientific_backends" tabindex="-1" data-settings-nav="scientific_backends">
+                <span class="settings-nav-icon" aria-hidden="true">${renderShellGlassIcon('rail-labs', 16)}</span>
+                <span class="settings-nav-label">Scientific Backends</span>
               </button>
               <button type="button" id="cgs-settings-tab-ai_providers" class="settings-nav-btn" role="tab" aria-selected="false" aria-controls="cgs-settings-panel-ai_providers" tabindex="-1" data-settings-nav="ai_providers">
                 <span class="settings-nav-icon" aria-hidden="true">${renderShellGlassIcon('ask-ai', 16)}</span>
@@ -1248,7 +1308,94 @@ export class SettingsModal {
               </div>
             </section>
 
-            <!-- 5. AI & Agent Providers -->
+            <!-- 5. Scientific Backends & Upstream Dependencies -->
+            <section id="cgs-settings-panel-scientific_backends" class="settings-pane settings-backends-pane" data-settings-pane="scientific_backends" role="tabpanel" aria-labelledby="cgs-settings-tab-scientific_backends" hidden>
+              <div class="settings-pane-head settings-pane-head-row">
+                <div>
+                  <h3 class="settings-pane-title">Scientific Backends</h3>
+                  <p class="settings-pane-desc">Live upstream astrophysics package detection and per-toolkit execution mode routing.</p>
+                </div>
+                <button
+                  type="button"
+                  class="mini-pill-btn"
+                  data-action="refresh-backends"
+                  data-tooltip="Re-scan active Python environment for installed upstream packages"
+                >
+                  ${renderShellGlassIcon('status-sync', 13)}
+                  <span>Re-scan</span>
+                </button>
+              </div>
+
+              <div class="settings-diag-card settings-backends-env-card" data-search-row data-search-keywords="scientific backends python conda mamba venv upstream packages dependencies">
+                <div class="settings-backends-env-head">
+                  <div class="settings-backends-env-title">
+                    <span class="settings-row-title">Active Python Runtime</span>
+                    <span class="settings-backends-env-pill" data-slot="backends-env-type">Probing</span>
+                  </div>
+                  <div class="settings-backends-summary-pill" data-slot="backends-installed-summary" role="status" aria-live="polite">
+                    Checking environment...
+                  </div>
+                </div>
+                <div class="settings-backends-env-grid">
+                  <div class="settings-diag-stat">
+                    <span class="settings-diag-stat-lbl">Python Version</span>
+                    <span class="settings-diag-stat-val mono" data-slot="backends-python-version">—</span>
+                  </div>
+                  <div class="settings-diag-stat">
+                    <span class="settings-diag-stat-lbl">Environment</span>
+                    <span class="settings-diag-stat-val mono" data-slot="backends-env-name">—</span>
+                  </div>
+                  <div class="settings-diag-stat settings-backends-exe-stat">
+                    <span class="settings-diag-stat-lbl">Executable Path</span>
+                    <span class="settings-diag-stat-val mono settings-backends-exe-val" data-slot="backends-python-exe" data-tooltip="Resolved Python interpreter path">—</span>
+                  </div>
+                </div>
+                <div class="settings-backends-error" data-slot="backends-error" role="alert" hidden></div>
+              </div>
+
+              <div class="settings-group settings-backends-toolbar" data-search-row data-search-keywords="filter search pip mamba upgrade install command upstream preview">
+                <div class="settings-backends-controls-row">
+                  <input
+                    type="search"
+                    class="settings-search-input settings-backends-search"
+                    data-slot="backends-search"
+                    placeholder="Filter packages by name, import, or category..."
+                    aria-label="Filter scientific backend packages"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                  <div class="segmented settings-seg" role="group" aria-label="Filter packages by status">
+                    <button type="button" class="segmented-btn active" data-backends-filter="all">All</button>
+                    <button type="button" class="segmented-btn" data-backends-filter="installed">Installed</button>
+                    <button type="button" class="segmented-btn" data-backends-filter="preview">Preview Only</button>
+                  </div>
+                </div>
+                <div class="settings-backends-controls-row settings-backends-controls-secondary">
+                  <div class="settings-backends-flavor-wrap">
+                    <span class="settings-diag-stat-lbl">Command Style</span>
+                    <div class="segmented settings-seg" role="group" aria-label="Install command format">
+                      <button type="button" class="segmented-btn active" data-backends-cmd-flavor="pip" data-tooltip="Use pip install commands">pip</button>
+                      <button type="button" class="segmented-btn" data-backends-cmd-flavor="mamba" data-tooltip="Use mamba conda-forge install commands">mamba</button>
+                      <button type="button" class="segmented-btn" data-backends-cmd-flavor="upgrade" data-tooltip="Use upgrade commands for installed packages">upgrade</button>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="mini-pill-btn"
+                    data-action="copy-missing-backends"
+                    data-tooltip="Copy one-click install command for all missing Python packages"
+                  >
+                    Copy Missing Install Cmd
+                  </button>
+                </div>
+              </div>
+
+              <div class="settings-backends-list" data-slot="backends-list" role="list" aria-label="Upstream astrophysics packages">
+                <div class="settings-backends-empty">Loading scientific backends...</div>
+              </div>
+            </section>
+
+            <!-- 6. AI & Agent Providers -->
             <section id="cgs-settings-panel-ai_providers" class="settings-pane settings-ai-pane" data-settings-pane="ai_providers" role="tabpanel" aria-labelledby="cgs-settings-tab-ai_providers" hidden>
               <div class="settings-pane-head settings-pane-head-row">
                 <div>
@@ -1656,6 +1803,8 @@ export class SettingsModal {
         }
       });
     });
+
+    this.bindBackendsEvents();
 
     // Segmented controls
     this.el.querySelectorAll<HTMLButtonElement>('[data-setting-seg]').forEach((btn) => {
@@ -2342,6 +2491,352 @@ export class SettingsModal {
     if (snippetEl) snippetEl.textContent = buildMcpBridgeSnippet(toolsUrl, settings);
   }
 
+  private bindBackendsEvents(): void {
+    this.el.querySelector('[data-action="refresh-backends"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      void this.refreshBackendsStatus(true);
+    });
+
+    const searchInput = this.el.querySelector<HTMLInputElement>('[data-slot="backends-search"]');
+    searchInput?.addEventListener('input', () => {
+      this.backendsSearch = searchInput.value;
+      this.renderBackendsList();
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-backends-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.backendsFilter as BackendFilterStatus | undefined;
+        if (!next) return;
+        this.backendsFilterStatus = next;
+        this.el.querySelectorAll<HTMLButtonElement>('[data-backends-filter]').forEach((b) => {
+          b.classList.toggle('active', b === btn);
+        });
+        uisfx.play('select');
+        this.renderBackendsList();
+      });
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-backends-cmd-flavor]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.backendsCmdFlavor as BackendCmdFlavor | undefined;
+        if (!next) return;
+        this.backendsCmdFlavor = next;
+        this.el.querySelectorAll<HTMLButtonElement>('[data-backends-cmd-flavor]').forEach((b) => {
+          b.classList.toggle('active', b === btn);
+        });
+        uisfx.play('select');
+        this.renderBackendsList();
+      });
+    });
+
+    this.el.querySelector('[data-action="copy-missing-backends"]')?.addEventListener('click', () => {
+      if (!this.backendsPayload) return;
+      const missingPy = this.backendsPayload.packages.filter(
+        (p) => !p.installed && p.kind !== 'binary' && p.pip_package,
+      );
+      if (missingPy.length === 0) {
+        this.opts.onNotify?.('All Python backends installed', 'No missing Python packages detected');
+        return;
+      }
+      const pkgs = Array.from(new Set(missingPy.map((p) => p.pip_package)));
+      const cmd =
+        this.backendsCmdFlavor === 'mamba'
+          ? `mamba install -c conda-forge ${pkgs.join(' ')}`
+          : `pip install ${pkgs.join(' ')}`;
+      void this.copyBackendCommand(cmd, 'Bulk install command copied');
+    });
+
+    const listEl = this.el.querySelector<HTMLElement>('[data-slot="backends-list"]');
+    listEl?.addEventListener('click', (ev) => {
+      const target = ev.target instanceof HTMLElement ? ev.target : null;
+      if (!target) return;
+
+      const modeBtn = target.closest<HTMLButtonElement>('[data-backend-mode-btn]');
+      if (modeBtn) {
+        const pkgId = modeBtn.dataset.backendId;
+        const mode = modeBtn.dataset.backendMode as BackendExecutionMode | undefined;
+        if (pkgId && mode) {
+          uisfx.play('select');
+          void this.handleBackendModeSelect(pkgId, mode);
+        }
+        return;
+      }
+
+      const copyBtn = target.closest<HTMLButtonElement>('[data-action="copy-backend-cmd"]');
+      if (copyBtn) {
+        const cmd = copyBtn.dataset.cmd ?? '';
+        if (cmd) {
+          uisfx.play('select');
+          void this.copyBackendCommand(cmd, 'Install command copied', copyBtn);
+        }
+      }
+    });
+  }
+
+  private async copyBackendCommand(
+    cmd: string,
+    toastTitle: string,
+    btn?: HTMLButtonElement,
+  ): Promise<void> {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(cmd);
+      }
+      if (btn) {
+        const orig = btn.textContent ?? 'Copy Cmd';
+        btn.textContent = 'Copied';
+        btn.classList.add('is-copied');
+        window.setTimeout(() => {
+          btn.textContent = orig;
+          btn.classList.remove('is-copied');
+        }, 1400);
+      }
+      this.opts.onNotify?.(toastTitle, cmd);
+    } catch {
+      this.opts.onNotify?.('Copy failed', cmd);
+    }
+  }
+
+  private resolveCommandForPackage(pkg: BackendPackageStatusItem): string {
+    if (this.backendsCmdFlavor === 'upgrade') {
+      return pkg.upgrade_cmd || `pip install --upgrade ${pkg.pip_package}`;
+    }
+    if (this.backendsCmdFlavor === 'mamba') {
+      return pkg.mamba_cmd || pkg.install_cmd;
+    }
+    return pkg.install_cmd;
+  }
+
+  private async handleBackendModeSelect(
+    pkgId: string,
+    mode: BackendExecutionMode,
+  ): Promise<void> {
+    settingsStore.setBackendMode(pkgId, mode);
+    if (this.backendsPayload) {
+      const target = this.backendsPayload.packages.find((p) => p.id === pkgId);
+      if (target) {
+        target.mode = mode;
+        target.effective_mode =
+          mode === 'preview' ? 'preview' : target.installed ? 'upstream' : 'preview';
+      }
+    }
+    this.renderBackendsList();
+
+    try {
+      const resp = await fetch(`${API_BASE}/api/backends/mode`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ toolkit: pkgId, mode }),
+      });
+      if (!resp.ok) {
+        this.opts.onNotify?.('Saved locally', 'Server backend mode sync returned an error');
+      }
+    } catch {
+      // Local settingsStore still preserves preference offline
+    }
+  }
+
+  async refreshBackendsStatus(forceRefresh = false): Promise<void> {
+    this.backendsAbort?.abort();
+    const controller = new AbortController();
+    this.backendsAbort = controller;
+    this.backendsLoading = true;
+    this.backendsError = null;
+
+    const refreshBtn = this.el.querySelector<HTMLButtonElement>('[data-action="refresh-backends"]');
+    if (refreshBtn) refreshBtn.disabled = true;
+    const summaryEl = this.el.querySelector<HTMLElement>('[data-slot="backends-installed-summary"]');
+    if (summaryEl && !this.backendsPayload) {
+      summaryEl.textContent = 'Scanning Python environment...';
+    }
+
+    try {
+      const url = forceRefresh
+        ? `${API_BASE}/api/backends/status?refresh=1`
+        : `${API_BASE}/api/backends/status`;
+      const resp = await fetch(url, { signal: controller.signal });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const data = (await resp.json()) as BackendsStatusPayload;
+      if (controller.signal.aborted) return;
+      this.backendsPayload = data;
+      this.backendsError = data.probe_error ?? null;
+
+      // Merge any server-persisted modes into local settings store without clobbering
+      if (data.modes && typeof data.modes === 'object') {
+        const localModes = settingsStore.get().backendModeByToolkit;
+        const merged: Record<string, BackendExecutionMode> = { ...localModes };
+        let changed = false;
+        for (const [k, v] of Object.entries(data.modes)) {
+          if (merged[k] !== v) {
+            merged[k] = v;
+            changed = true;
+          }
+        }
+        if (changed) {
+          settingsStore.update({ backendModeByToolkit: merged });
+        }
+      }
+
+      this.renderBackendsEnvSummary();
+      this.renderBackendsList();
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      this.backendsError =
+        err instanceof Error
+          ? `Backend status probe unavailable (${err.message}).`
+          : 'Backend status probe unavailable.';
+      this.renderBackendsEnvSummary();
+      this.renderBackendsList();
+    } finally {
+      if (this.backendsAbort === controller) {
+        this.backendsAbort = null;
+        this.backendsLoading = false;
+        if (refreshBtn) refreshBtn.disabled = false;
+      }
+    }
+  }
+
+  private renderBackendsEnvSummary(): void {
+    const payload = this.backendsPayload;
+    const envTypeEl = this.el.querySelector<HTMLElement>('[data-slot="backends-env-type"]');
+    const pyVerEl = this.el.querySelector<HTMLElement>('[data-slot="backends-python-version"]');
+    const envNameEl = this.el.querySelector<HTMLElement>('[data-slot="backends-env-name"]');
+    const exeEl = this.el.querySelector<HTMLElement>('[data-slot="backends-python-exe"]');
+    const summaryEl = this.el.querySelector<HTMLElement>('[data-slot="backends-installed-summary"]');
+    const errEl = this.el.querySelector<HTMLElement>('[data-slot="backends-error"]');
+
+    if (errEl) {
+      errEl.hidden = !this.backendsError;
+      errEl.textContent = this.backendsError ?? '';
+    }
+
+    if (!payload) {
+      if (envTypeEl) envTypeEl.textContent = this.backendsLoading ? 'Probing' : 'Offline';
+      if (summaryEl) {
+        summaryEl.textContent = this.backendsLoading
+          ? 'Scanning Python environment...'
+          : 'Probe unavailable';
+      }
+      return;
+    }
+
+    if (envTypeEl) envTypeEl.textContent = String(payload.env_type || 'system').toUpperCase();
+    if (pyVerEl) pyVerEl.textContent = payload.python_version || 'unknown';
+    if (envNameEl) envNameEl.textContent = payload.env_name || payload.env_type || 'system';
+    if (exeEl) {
+      exeEl.textContent = payload.python_executable || 'python3';
+      exeEl.setAttribute('data-tooltip', payload.python_executable || 'python3');
+    }
+    if (summaryEl) {
+      summaryEl.textContent = `${payload.installed_packages} / ${payload.total_packages} Native Upstream`;
+    }
+  }
+
+  private renderBackendsList(): void {
+    const listEl = this.el.querySelector<HTMLElement>('[data-slot="backends-list"]');
+    if (!listEl) return;
+
+    if (!this.backendsPayload) {
+      listEl.innerHTML = `<div class="settings-backends-empty">${
+        this.backendsLoading
+          ? 'Scanning Python environment...'
+          : 'Unable to load backend package catalog.'
+      }</div>`;
+      return;
+    }
+
+    const q = this.backendsSearch.trim().toLowerCase();
+    const localModes = settingsStore.get().backendModeByToolkit;
+    const filtered = this.backendsPayload.packages.filter((pkg) => {
+      if (this.backendsFilterStatus === 'installed' && !pkg.installed) return false;
+      if (this.backendsFilterStatus === 'preview' && pkg.installed) return false;
+      if (!q) return true;
+      const hay = `${pkg.id} ${pkg.toolkit_id} ${pkg.name} ${pkg.category} ${pkg.import_name} ${pkg.pip_package}`.toLowerCase();
+      return hay.includes(q);
+    });
+
+    if (filtered.length === 0) {
+      listEl.innerHTML =
+        '<div class="settings-backends-empty">No upstream packages match the active filter.</div>';
+      return;
+    }
+
+    listEl.innerHTML = filtered
+      .map((pkg) => {
+        const activeMode: BackendExecutionMode =
+          localModes[pkg.id] ?? pkg.mode ?? 'auto';
+        const statusText = pkg.installed
+          ? `Native Upstream ${pkg.version && pkg.version !== 'installed' ? `v${pkg.version}` : 'Installed'}`
+          : 'Built-in Preview';
+        const statusClass = pkg.installed ? 'is-native' : 'is-preview';
+        const cmd = this.resolveCommandForPackage(pkg);
+        const cmdBtnLabel =
+          this.backendsCmdFlavor === 'upgrade'
+            ? 'Copy Upgrade'
+            : this.backendsCmdFlavor === 'mamba'
+              ? 'Copy mamba'
+              : 'Copy pip';
+
+        return `
+          <div class="settings-backend-item" role="listitem" data-backend-row="${escapeHtml(pkg.id)}">
+            <div class="settings-backend-main">
+              <div class="settings-backend-head">
+                <span class="settings-backend-name">${escapeHtml(pkg.name)}</span>
+                <span class="settings-backend-cat">${escapeHtml(pkg.category)}</span>
+                <span class="settings-backend-badge ${statusClass}" data-backend-status="${escapeHtml(pkg.id)}">${escapeHtml(statusText)}</span>
+              </div>
+              <div class="settings-backend-meta mono">
+                <span>${pkg.kind === 'binary' ? 'CLI' : 'import'} ${escapeHtml(pkg.import_name)}</span>
+                <span class="settings-backend-sep" aria-hidden="true">/</span>
+                <span>${escapeHtml(pkg.pip_package)}</span>
+              </div>
+            </div>
+            <div class="settings-backend-actions">
+              <div class="segmented settings-seg settings-backend-mode-seg" role="group" aria-label="Execution mode for ${escapeHtml(pkg.name)}">
+                <button
+                  type="button"
+                  class="segmented-btn${activeMode === 'auto' ? ' active' : ''}"
+                  data-backend-mode-btn
+                  data-backend-id="${escapeHtml(pkg.id)}"
+                  data-backend-mode="auto"
+                  aria-pressed="${activeMode === 'auto' ? 'true' : 'false'}"
+                  data-tooltip="Use native upstream when installed, otherwise built-in preview"
+                >Auto</button>
+                <button
+                  type="button"
+                  class="segmented-btn${activeMode === 'upstream' ? ' active' : ''}"
+                  data-backend-mode-btn
+                  data-backend-id="${escapeHtml(pkg.id)}"
+                  data-backend-mode="upstream"
+                  aria-pressed="${activeMode === 'upstream' ? 'true' : 'false'}"
+                  data-tooltip="Prefer real upstream Python or CLI backend"
+                >Real Upstream</button>
+                <button
+                  type="button"
+                  class="segmented-btn${activeMode === 'preview' ? ' active' : ''}"
+                  data-backend-mode-btn
+                  data-backend-id="${escapeHtml(pkg.id)}"
+                  data-backend-mode="preview"
+                  aria-pressed="${activeMode === 'preview' ? 'true' : 'false'}"
+                  data-tooltip="Force fast built-in Rust preview solver"
+                >Fast Preview</button>
+              </div>
+              <button
+                type="button"
+                class="mini-pill-btn settings-backend-copy-btn"
+                data-action="copy-backend-cmd"
+                data-cmd="${escapeHtml(cmd)}"
+                data-tooltip="${escapeHtml(cmd)}"
+              >${cmdBtnLabel}</button>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
   private syncUI(settings: StudioSettings): void {
     const boolKeys: Array<keyof StudioSettings> = [
       'tooltipsEnabled',
@@ -2448,6 +2943,9 @@ export class SettingsModal {
 
     this.syncAiProvidersUI(settings);
     this.syncKeyBadges();
+    if (this.backendsPayload) {
+      this.renderBackendsList();
+    }
   }
 
   private syncWorkspaceSwitches(swapPanes: boolean): void {
