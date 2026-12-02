@@ -507,8 +507,8 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       resolve(process.cwd(), 'src/components/ObsOverlayPicker.ts'),
       'utf8',
     );
-    assert.match(obsSrc, /\.obs-popover\s*\{[^}]*z-index:\s*var\(--z-menu,\s*90\);/);
-    assert.match(obsSrc, /\.obs-upload-backdrop\s*\{[^}]*z-index:\s*var\(--z-modal,\s*200\);/);
+    assert.match(obsSrc, /\.obs-popover\s*\{[^}]*z-index:\s*var\(--z-modal-top,\s*220\);/);
+    assert.match(obsSrc, /\.obs-upload-backdrop\s*\{[^}]*z-index:\s*var\(--z-modal-top,\s*220\);/);
 
     const ionZoomSrc = readFileSync(
       resolve(process.cwd(), 'src/components/IonZoomModal.ts'),
