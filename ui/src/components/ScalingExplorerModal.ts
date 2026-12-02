@@ -23,6 +23,12 @@ import {
   type PinnedComparisonRef,
 } from '../state/comparison';
 import { store } from '../state/store';
+import {
+  createRafScheduler,
+  ensureStaticLayer,
+  type OffscreenStaticLayer,
+  type RafScheduler,
+} from '../utils/canvasPerf';
 import { escapeCsvCell, escapeLatex } from '../lib/exportUtils';
 import {
   pointInPolygon2D,
@@ -648,9 +654,19 @@ export class ScalingExplorerModal {
   private unsubStore: (() => void) | null = null;
   private unsubPinned: (() => void) | null = null;
   private unsubCatalog: (() => void) | null = null;
+  private pendingMoveEv: MouseEvent | null = null;
+  private readonly moveScheduler: RafScheduler;
+  private plotWrapCssW = 0;
+  private plotWrapCssH = 0;
+  private staticLayer: OffscreenStaticLayer | null = null;
+  private staticSceneVersion = 0;
+  private lastHoverCardKey = '';
+  private lastSuppGeom: { left: number; right: number; top: number; bottom: number; radius: number } | null = null;
+  private lastAtlasBaseRadius = 4.5;
 
   constructor(opts: ScalingExplorerOptions = {}) {
     this.opts = opts;
+    this.moveScheduler = createRafScheduler(() => this.flushCanvasMove());
     this.el = document.createElement('div');
     this.el.id = 'scaling-explorer-modal';
     this.el.className = 'modal-backdrop scaling-explorer-backdrop';
@@ -1149,14 +1165,19 @@ export class ScalingExplorerModal {
       this.rebuildAll();
     });
 
-    this.canvasEl.addEventListener('mousemove', (e) => this.handleCanvasMove(e));
+    this.canvasEl.addEventListener('mousemove', (e) => {
+      this.pendingMoveEv = e;
+      this.moveScheduler.schedule();
+    });
     this.canvasEl.addEventListener('mouseleave', () => {
+      this.moveScheduler.cancel();
+      this.pendingMoveEv = null;
       if (this.mode === 'supplementary') {
         if (this.suppHoveredPoint) {
           this.suppHoveredPoint = null;
           this.hideHoverCard();
           this.canvasEl.style.cursor = 'crosshair';
-          this.drawPlot();
+          this.drawPlot(true);
         }
         return;
       }
@@ -1164,7 +1185,7 @@ export class ScalingExplorerModal {
         this.hoveredPoint = null;
         this.hideHoverCard();
         this.canvasEl.style.cursor = 'crosshair';
-        this.drawPlot();
+        this.drawPlot(true);
       }
     });
     this.canvasEl.addEventListener('click', (e) => this.handleCanvasClick(e));
@@ -1220,7 +1241,14 @@ export class ScalingExplorerModal {
     });
 
     if (typeof ResizeObserver !== 'undefined') {
-      this.ro = new ResizeObserver(() => {
+      this.ro = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const cr = entry.contentRect;
+          if (cr.width > 0 && cr.height > 0) {
+            this.plotWrapCssW = Math.max(320, Math.floor(cr.width));
+            this.plotWrapCssH = Math.max(240, Math.floor(cr.height));
+          }
+        }
         if (this.openState) {
           this.drawPlot();
         }
@@ -1275,6 +1303,8 @@ export class ScalingExplorerModal {
   close(opts: { silent?: boolean } = {}): void {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
+    this.moveScheduler.cancel();
+    this.pendingMoveEv = null;
     this.openState = false;
     this.hoveredPoint = null;
     this.suppHoveredPoint = null;
@@ -1288,6 +1318,8 @@ export class ScalingExplorerModal {
   }
 
   dispose(): void {
+    this.moveScheduler.cancel();
+    this.pendingMoveEv = null;
     this.ro?.disconnect();
     this.obsCrossmatchAbort?.abort();
     this.obsPicker.dispose();
@@ -2228,25 +2260,8 @@ export class ScalingExplorerModal {
       ctx.restore();
     }
 
-    // Highlight Hovered Point
-    if (!isExport && this.hoveredPoint) {
-      const hp = this.hoveredPoint;
-      const hpx = toPx(hp.xVal);
-      const hpy = toPy(hp.yVal);
-      const color = this.getSuiteColor(hp.suiteGroup);
-
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(hpx, hpy, baseRadius + 4.5, 0, Math.PI * 2);
-      ctx.strokeStyle = inkColor;
-      ctx.lineWidth = 1.8;
-      ctx.stroke();
-
-      ctx.fillStyle = color;
-      drawMarkerPath(ctx, this.getSuiteShape(hp.suiteGroup), hpx, hpy, baseRadius + 1.5);
-      ctx.fill();
-      ctx.restore();
-    }
+    this.lastAtlasBaseRadius = baseRadius;
+    // Hover highlight is drawn in the dynamic overlay pass (drawHoverOverlay) so static scatter plots stay cached.
 
     // Subtle in-plot legend key for Active / Pinned rings (top-left inside plot)
     {
@@ -2321,10 +2336,73 @@ export class ScalingExplorerModal {
     }
   }
 
-  private drawPlot(): void {
-    const rect = this.plotWrapEl.getBoundingClientRect();
-    const cssW = Math.max(320, Math.floor(rect.width));
-    const cssH = Math.max(240, Math.floor(rect.height));
+  private drawHoverOverlay(ctx: CanvasRenderingContext2D): void {
+    const isLight = store.get().theme === 'light';
+    const inkColor = isLight ? '#111318' : '#f4f5f7';
+
+    if (this.mode === 'supplementary') {
+      const hp = this.suppHoveredPoint;
+      const g = this.lastSuppGeom;
+      if (!hp || !g) return;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(g.left, g.top, g.right - g.left, g.bottom - g.top);
+      ctx.clip();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = isLight ? 'rgba(17, 19, 24, 0.25)' : 'rgba(244, 245, 247, 0.25)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(hp.px, g.top);
+      ctx.lineTo(hp.px, g.bottom);
+      ctx.moveTo(g.left, hp.py);
+      ctx.lineTo(g.right, hp.py);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.arc(hp.px, hp.py, g.radius + 4.5, 0, Math.PI * 2);
+      ctx.strokeStyle = inkColor;
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
+
+    const hp = this.hoveredPoint;
+    if (!hp) return;
+    const baseRadius = this.lastAtlasBaseRadius;
+    const color = this.getSuiteColor(hp.suiteGroup);
+    ctx.save();
+    if (this.lastPlotBounds) {
+      ctx.beginPath();
+      ctx.rect(
+        this.lastPlotBounds.left,
+        this.lastPlotBounds.top,
+        this.lastPlotBounds.width,
+        this.lastPlotBounds.height,
+      );
+      ctx.clip();
+    }
+    ctx.beginPath();
+    ctx.arc(hp.px, hp.py, baseRadius + 4.5, 0, Math.PI * 2);
+    ctx.strokeStyle = inkColor;
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+    ctx.fillStyle = color;
+    drawMarkerPath(ctx, this.getSuiteShape(hp.suiteGroup), hp.px, hp.py, baseRadius + 1.5);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  private drawPlot(hoverOnly = false): void {
+    if (this.plotWrapCssW <= 0 || this.plotWrapCssH <= 0) {
+      const rect = this.plotWrapEl.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        this.plotWrapCssW = Math.max(320, Math.floor(rect.width));
+        this.plotWrapCssH = Math.max(240, Math.floor(rect.height));
+      }
+    }
+    const cssW = this.plotWrapCssW > 0 ? this.plotWrapCssW : 320;
+    const cssH = this.plotWrapCssH > 0 ? this.plotWrapCssH : 240;
     const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
 
     const targetW = Math.round(cssW * dpr);
@@ -2338,13 +2416,45 @@ export class ScalingExplorerModal {
 
     const ctx = this.canvasEl.getContext('2d');
     if (!ctx) return;
+
+    if (!hoverOnly) {
+      this.staticSceneVersion++;
+    }
+    const st = store.get();
+    const staticKey = `${this.staticSceneVersion}|${this.mode}|${cssW}x${cssH}@${dpr}|${st.theme}|${st.colorblindSafe ? 1 : 0}`;
+
     ctx.save();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    if (this.mode === 'supplementary') {
+
+    if (hoverOnly && this.staticLayer && this.staticLayer.key === staticKey) {
+      ctx.clearRect(0, 0, cssW, cssH);
+      ctx.drawImage(this.staticLayer.canvas, 0, 0, cssW, cssH);
+      this.drawHoverOverlay(ctx);
+      ctx.restore();
+      return;
+    }
+
+    const layer = ensureStaticLayer(this.staticLayer, cssW, cssH, dpr);
+    this.staticLayer = layer;
+    if (layer) {
+      layer.ctx.save();
+      layer.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (this.mode === 'supplementary') {
+        this.renderSuppScene(layer.ctx, cssW, cssH, false);
+      } else {
+        this.renderScene(layer.ctx, cssW, cssH, false);
+      }
+      layer.ctx.restore();
+      layer.key = staticKey;
+      ctx.clearRect(0, 0, cssW, cssH);
+      ctx.drawImage(layer.canvas, 0, 0, cssW, cssH);
+    } else if (this.mode === 'supplementary') {
       this.renderSuppScene(ctx, cssW, cssH, false);
     } else {
       this.renderScene(ctx, cssW, cssH, false);
     }
+
+    this.drawHoverOverlay(ctx);
     ctx.restore();
   }
 
@@ -2612,29 +2722,8 @@ export class ScalingExplorerModal {
       ctx.stroke();
     }
 
-    // Highlight hovered subhalo
-    if (!isExport && this.suppHoveredPoint) {
-      const hp = this.suppHoveredPoint;
-      const hpx = toPx(hp.raw.x);
-      const hpy = toPy(hp.raw.y);
-      ctx.save();
-      ctx.setLineDash([3, 3]);
-      ctx.strokeStyle = isLight ? 'rgba(17, 19, 24, 0.25)' : 'rgba(244, 245, 247, 0.25)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(hpx, top);
-      ctx.lineTo(hpx, bottom);
-      ctx.moveTo(left, hpy);
-      ctx.lineTo(right, hpy);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.beginPath();
-      ctx.arc(hpx, hpy, radius + 4.5, 0, Math.PI * 2);
-      ctx.strokeStyle = inkColor;
-      ctx.lineWidth = 1.8;
-      ctx.stroke();
-      ctx.restore();
-    }
+    this.lastSuppGeom = { left, right, top, bottom, radius };
+    // Hover crosshair/ring is drawn in the dynamic overlay pass (drawHoverOverlay).
 
     // Top-left correlation summary pill inside plot
     if (q.pearson_r !== null || q.spearman_rho !== null) {
@@ -2749,6 +2838,12 @@ export class ScalingExplorerModal {
     return best;
   }
 
+  private flushCanvasMove(): void {
+    const e = this.pendingMoveEv;
+    this.pendingMoveEv = null;
+    if (e) this.handleCanvasMove(e);
+  }
+
   private handleCanvasMove(e: MouseEvent): void {
     const rect = this.canvasEl.getBoundingClientRect();
     const mx = e.clientX - rect.left;
@@ -2756,12 +2851,13 @@ export class ScalingExplorerModal {
 
     if (this.mode === 'supplementary') {
       const hit = this.findNearestSuppPoint(mx, my);
-      if (hit !== this.suppHoveredPoint) {
-        this.suppHoveredPoint = hit;
-        this.canvasEl.style.cursor = hit ? 'pointer' : 'crosshair';
-        this.syncSuppActionBar();
-        this.drawPlot();
+      if (hit === this.suppHoveredPoint) {
+        return;
       }
+      this.suppHoveredPoint = hit;
+      this.canvasEl.style.cursor = hit ? 'pointer' : 'crosshair';
+      this.syncSuppActionBar();
+      this.drawPlot(true);
       if (hit) {
         this.showSuppHoverCard(hit, rect.width, rect.height);
       } else {
@@ -2771,13 +2867,14 @@ export class ScalingExplorerModal {
     }
 
     const hit = this.findNearestPoint(mx, my);
-
-    if (hit !== this.hoveredPoint) {
-      this.hoveredPoint = hit;
-      this.canvasEl.style.cursor = hit ? 'pointer' : 'crosshair';
-      this.syncQuickActionBar();
-      this.drawPlot();
+    if (hit === this.hoveredPoint) {
+      return;
     }
+
+    this.hoveredPoint = hit;
+    this.canvasEl.style.cursor = hit ? 'pointer' : 'crosshair';
+    this.syncQuickActionBar();
+    this.drawPlot(true);
 
     if (hit) {
       this.showHoverCard(hit, rect.width, rect.height);
@@ -2821,6 +2918,9 @@ export class ScalingExplorerModal {
   private showSuppHoverCard(pt: SuppPlottedPoint, wrapW: number, wrapH: number): void {
     const q = this.suppQuery;
     if (!q) return;
+    const cardKey = `supp:${pt.raw.id}:${q.x_meta.key}:${q.y_meta.key}:${q.color_meta?.key ?? ''}`;
+    if (this.lastHoverCardKey === cardKey && !this.hoverCardEl.hidden) return;
+    this.lastHoverCardKey = cardKey;
     const atlasMatch = this.findAtlasObjectForSubhalo(pt.raw.id);
     const badgeHtml = atlasMatch
       ? `<span class="se-hc-badge is-active">3D Atlas (${escapeHtml(atlasMatch.suite)})</span>`
@@ -2875,6 +2975,9 @@ export class ScalingExplorerModal {
     const obj = pt.obj;
     const isActive = obj.id === store.get().activeObject.id;
     const isPinned = this.pinnedRef?.id === obj.id;
+    const cardKey = `atlas:${obj.id}:${isActive ? 1 : 0}:${isPinned ? 1 : 0}`;
+    if (this.lastHoverCardKey === cardKey && !this.hoverCardEl.hidden) return;
+    this.lastHoverCardKey = cardKey;
     const logMstar = toLogMass(obj.mstar);
     const logM200 = toLogMass(obj.m200c);
     const color = this.getSuiteColor(pt.suiteGroup);
@@ -2927,6 +3030,7 @@ export class ScalingExplorerModal {
   }
 
   private hideHoverCard(): void {
+    this.lastHoverCardKey = '';
     this.hoverCardEl.hidden = true;
   }
 

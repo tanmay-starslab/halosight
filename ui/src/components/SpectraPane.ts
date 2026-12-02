@@ -20,6 +20,12 @@ import {
 } from '../api/client';
 import { decimateMinMaxEnvelope } from '../lib/spectralDecimation';
 import { escapeLatex } from '../lib/exportUtils';
+import {
+  createRafScheduler,
+  ensureStaticLayer,
+  type OffscreenStaticLayer,
+  type RafScheduler,
+} from '../utils/canvasPerf';
 import { safeExp, safeFixed, safePrecision } from '../utils/safeFormat';
 import {
   SPECTRA_INTUITION_CARD_IDS,
@@ -2618,6 +2624,12 @@ export class SpectraPane {
   private hoverVel: number | null = null;
   private hoverIonIdx: number | null = null;
   private hoverDetectPt: { x: number; y: number } | null = null;
+  private pendingPointerEv: PointerEvent | null = null;
+  private pointerMoveScheduler!: RafScheduler;
+  private canvasWrapCssW = 0;
+  private canvasWrapCssH = 0;
+  private staticLayer: OffscreenStaticLayer | null = null;
+  private staticSceneVersion = 0;
   private selectedIonId: string | null = null;
   private lastHighlightSig = '';
   private hoverHighlightTimer: number | null = null;
@@ -7156,8 +7168,8 @@ export class SpectraPane {
       this.openIonZoom(visible[hit.idx]);
     });
 
-    // Crosshair hover interaction
-    this.canvas.addEventListener('pointermove', (e) => {
+    // Crosshair hover interaction (rAF-coalesced to avoid per-event reflow & redraw)
+    const processPointerMove = (e: PointerEvent) => {
       const rect = this.canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
@@ -7189,7 +7201,7 @@ export class SpectraPane {
           const vf = this.getVelocityFrameInfo();
           this.hoverReadout.textContent = `Brush ${vf.vTag} [${formatSignedVelocity(vLo * vf.scale)}, ${formatSignedVelocity(vHi * vf.scale)}] km/s`;
           this.hoverReadout.classList.add('visible');
-          this.draw();
+          this.draw(false);
           return;
         }
       }
@@ -7208,7 +7220,7 @@ export class SpectraPane {
             this.hoverReadout.classList.remove('visible');
           }
           this.hoverDetectPt = null;
-          this.draw();
+          this.draw(true);
           return;
         }
         const inPlot =
@@ -7226,11 +7238,12 @@ export class SpectraPane {
           const detectedCount = visible.filter((s) => snVal >= computeIonMetrics(s, st).snrMin5(rVal)).length;
           this.hoverReadout.innerHTML = `<span>R = ${formatCompactR(Math.round(rVal))}</span><span class="v-sep" aria-hidden="true"></span><span>S/N = ${snVal >= 10 ? snVal.toFixed(0) : snVal.toFixed(1)}</span><span class="v-sep" aria-hidden="true"></span><span>${detectedCount}/${visible.length} ions ≥ 5σ</span>`;
           this.hoverReadout.classList.add('visible');
-          this.draw();
+          this.draw(true);
         } else {
+          const hadPt = this.hoverDetectPt !== null;
           this.hoverDetectPt = null;
           this.hoverReadout.classList.remove('visible');
-          this.draw();
+          if (hadPt) this.draw(true);
         }
         return;
       }
@@ -7263,7 +7276,7 @@ export class SpectraPane {
             this.syncCaliperBadge();
             this.hoverReadout.classList.remove('visible');
             this.scheduleHoverHighlight(activeSpec, (vLo + vHi) * 0.5);
-            this.draw();
+            this.draw(false);
             return;
           }
         }
@@ -7310,7 +7323,7 @@ export class SpectraPane {
             this.hoverReadout.classList.add('visible');
             this.dispatchVelocityHighlight(spec, { vKms: m.vCen, pinned: false });
           }
-          this.draw();
+          this.draw(true);
         } else {
           const hadHover = this.hoverVel !== null || this.hoverIonIdx !== null;
           this.hoverVel = null;
@@ -7318,7 +7331,7 @@ export class SpectraPane {
           this.canvas.style.cursor = 'default';
           this.hoverReadout.classList.remove('visible');
           this.syncSelectedHighlight();
-          if (hadHover) this.draw();
+          if (hadHover) this.draw(true);
         }
         return;
       }
@@ -7351,14 +7364,27 @@ export class SpectraPane {
         this.hoverReadout.textContent = `${spec.label}  ${vf.vTag}=${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(0)} km/s  F=${flux.toFixed(3)}  logN=${spec.logNTotal.toFixed(2)}${deltaTxt}  EW=${spec.ewMilliA.toFixed(0)} mÅ`;
         this.hoverReadout.classList.add('visible');
         this.scheduleHoverHighlight(spec, this.hoverVel);
-        this.draw();
+        this.draw(true);
       } else {
         this.canvas.style.cursor = 'default';
         this.syncSelectedHighlight();
       }
+    };
+
+    this.pointerMoveScheduler = createRafScheduler(() => {
+      const ev = this.pendingPointerEv;
+      this.pendingPointerEv = null;
+      if (ev) processPointerMove(ev);
+    });
+
+    this.canvas.addEventListener('pointermove', (e) => {
+      this.pendingPointerEv = e;
+      this.pointerMoveScheduler.schedule();
     });
 
     this.canvas.addEventListener('pointerleave', () => {
+      this.pointerMoveScheduler?.cancel();
+      this.pendingPointerEv = null;
       if (this.caliperDrag?.dragging) return;
       this.hoverVel = null;
       this.hoverIonIdx = null;
@@ -7366,7 +7392,7 @@ export class SpectraPane {
       this.canvas.style.cursor = 'default';
       this.hoverReadout.classList.remove('visible');
       this.syncSelectedHighlight();
-      this.draw();
+      this.draw(true);
     });
   }
 
@@ -8379,6 +8405,8 @@ export class SpectraPane {
     const w = this.canvasWrap.clientWidth;
     const h = this.canvasWrap.clientHeight;
     if (w <= 0 || h <= 0) return;
+    this.canvasWrapCssW = w;
+    this.canvasWrapCssH = h;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     this.canvas.width = Math.round(w * dpr);
     this.canvas.height = Math.round(h * dpr);
@@ -8386,37 +8414,193 @@ export class SpectraPane {
     this.draw();
   }
 
-  draw(): void {
+  private drawSpectraHoverOverlay(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    visible: IonSpectrum[],
+    pal: ThemePalette,
+    st: StudioState,
+  ): void {
+    if (this.viewMode === 'detectability') {
+      const dl = this.lastDetectLayout;
+      if (!dl || !this.hoverDetectPt) return;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(dl.plotX, dl.plotY, dl.plotW, dl.plotH);
+      ctx.clip();
+      ctx.strokeStyle = pal.borderStrong;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 2]);
+      ctx.beginPath();
+      ctx.moveTo(this.hoverDetectPt.x, dl.plotY);
+      ctx.lineTo(this.hoverDetectPt.x, dl.plotY + dl.plotH);
+      ctx.moveTo(dl.plotX, this.hoverDetectPt.y);
+      ctx.lineTo(dl.plotX + dl.plotW, this.hoverDetectPt.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+      return;
+    }
+
+    if (this.spectraLayoutMode === 'stack') {
+      const sl = this.lastStackLayout;
+      if (!sl || this.hoverVel === null) return;
+      const { plotX, plotY, plotW, axisY, vWin } = sl;
+      const mapX = (v: number) => plotX + ((v + vWin) / (2 * vWin)) * plotW;
+      const hx = Math.max(plotX + 1, Math.min(plotX + plotW - 1, mapX(this.hoverVel)));
+      const vf = this.getVelocityFrameInfo();
+      ctx.save();
+      ctx.strokeStyle = pal.gold;
+      ctx.globalAlpha = 0.92;
+      ctx.lineWidth = 1.35;
+      ctx.beginPath();
+      ctx.moveTo(hx, plotY);
+      ctx.lineTo(hx, axisY);
+      ctx.stroke();
+
+      const vPillTxt = `${vf.vTag} = ${formatSignedVelocity(this.hoverVel * vf.scale)} km/s`;
+      ctx.font = `600 10.5px ${UI_MONO}`;
+      const pillW = Math.ceil(ctx.measureText(vPillTxt).width) + 10;
+      const pillH = 17;
+      const pillX = Math.max(plotX + 2, Math.min(plotX + plotW - pillW - 2, hx - pillW / 2));
+      const pillY = axisY + 3;
+
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = pal.isLight ? '#fffdf7' : '#18150f';
+      ctx.strokeStyle = pal.gold;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(pillX, pillY, pillW, pillH, 4);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = pal.accentText;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(vPillTxt, pillX + pillW / 2, pillY + pillH / 2 + 0.5);
+      ctx.restore();
+      return;
+    }
+
+    // Grid mode: hovered card border + synchronized velocity crosshair across all panels
+    if (this.hoverVel === null && this.hoverIonIdx === null) return;
+    const { cols, pad, cellW, cellH } = this.computeGridLayout(w, h, visible.length);
+    const vWin = st.spectraControls.velWindow;
+
+    ctx.save();
+    for (let idx = 0; idx < visible.length; idx++) {
+      const spec = visible[idx];
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+      const x0 = pad.left + col * cellW + 4;
+      const y0 = pad.top + row * cellH + 4;
+      const pw = cellW - 8;
+      const ph = cellH - 8;
+      if (pw < 20 || ph < 20) continue;
+
+      if (this.hoverIonIdx === idx && this.selectedIonId !== spec.ionId) {
+        ctx.strokeStyle = pal.accentBorder;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(x0, y0, pw, ph, 6);
+        ctx.stroke();
+      }
+
+      if (this.hoverVel !== null) {
+        const plotX = x0 + 7;
+        const plotY = y0 + 24;
+        const plotW = pw - 14;
+        const plotH = ph - 30;
+        if (plotW <= 4 || plotH <= 4) continue;
+        const hx = plotX + ((this.hoverVel + vWin) / (2 * vWin)) * plotW;
+        ctx.strokeStyle = pal.accentBorder;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([2, 2]);
+        ctx.beginPath();
+        ctx.moveTo(hx, plotY);
+        ctx.lineTo(hx, plotY + plotH);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+    ctx.restore();
+  }
+
+  draw(hoverOnly = false): void {
     if (this.viewMode === 'analysis') return;
-    const w = this.canvasWrap.clientWidth;
-    const h = this.canvasWrap.clientHeight;
+    if (this.canvasWrapCssW <= 0 || this.canvasWrapCssH <= 0) {
+      const mw = this.canvasWrap.clientWidth;
+      const mh = this.canvasWrap.clientHeight;
+      if (mw > 0 && mh > 0) {
+        this.canvasWrapCssW = mw;
+        this.canvasWrapCssH = mh;
+      }
+    }
+    const w = this.canvasWrapCssW;
+    const h = this.canvasWrapCssH;
     if (w <= 0 || h <= 0) return;
 
-    const ctx = this.ctx;
+    const displayCtx = this.ctx;
     const st = store.get();
     const pal = readThemePalette(st.theme === 'light');
     const c = st.spectraControls;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
+    const visible = this.getVisibleSpectra();
+    if (visible.length === 0) {
+      displayCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      displayCtx.clearRect(0, 0, w, h);
+      displayCtx.fillStyle = pal.canvasBg;
+      displayCtx.fillRect(0, 0, w, h);
+      return;
+    }
+
+    if (!hoverOnly) {
+      this.staticSceneVersion++;
+    }
+    const staticKey = `${this.staticSceneVersion}|${this.viewMode}|${this.spectraLayoutMode}|${w}x${h}@${dpr}|${st.theme}|${st.colorblindSafe ? 1 : 0}`;
+    if (hoverOnly && this.staticLayer && this.staticLayer.key === staticKey) {
+      displayCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      displayCtx.clearRect(0, 0, w, h);
+      displayCtx.drawImage(this.staticLayer.canvas, 0, 0, w, h);
+      this.drawSpectraHoverOverlay(displayCtx, w, h, visible, pal, st);
+      return;
+    }
+
+    const layer = ensureStaticLayer(this.staticLayer, w, h, dpr);
+    this.staticLayer = layer;
+    const ctx = layer ? layer.ctx : displayCtx;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = pal.canvasBg;
     ctx.fillRect(0, 0, w, h);
     ctx.textBaseline = 'alphabetic';
     ctx.textAlign = 'left';
 
-    const visible = this.getVisibleSpectra();
-    if (visible.length === 0) return;
+    const finishLayer = () => {
+      if (layer) {
+        layer.key = staticKey;
+        displayCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        displayCtx.clearRect(0, 0, w, h);
+        displayCtx.drawImage(layer.canvas, 0, 0, w, h);
+      }
+      this.drawSpectraHoverOverlay(displayCtx, w, h, visible, pal, st);
+    };
 
     if (this.viewMode === 'detectability') {
       ctx.save();
-      this.drawDetectability(ctx, w, h, visible, pal, st);
+      this.drawDetectability(ctx, w, h, visible, pal, st, true);
       ctx.restore();
+      finishLayer();
       return;
     }
 
     if (this.spectraLayoutMode === 'stack') {
       ctx.save();
-      this.drawVelocityStack(ctx, w, h, pal, st);
+      this.drawVelocityStack(ctx, w, h, pal, st, true);
       ctx.restore();
+      finishLayer();
       return;
     }
 
@@ -8438,15 +8622,10 @@ export class SpectraPane {
       if (pw < 20 || ph < 20) continue;
 
       const isSelected = this.selectedIonId === spec.ionId;
-      const isHovered = this.hoverIonIdx === idx;
 
-      // Panel card background
+      // Panel card background (hovered border is drawn in drawSpectraHoverOverlay)
       ctx.fillStyle = isSelected ? pal.cardBgSelected : pal.cardBg;
-      ctx.strokeStyle = isSelected
-        ? pal.gold
-        : isHovered
-          ? pal.accentBorder
-          : pal.borderHairline;
+      ctx.strokeStyle = isSelected ? pal.gold : pal.borderHairline;
       ctx.lineWidth = isSelected ? 1.6 : 1;
       ctx.beginPath();
       ctx.roundRect(x0, y0, pw, ph, 6);
@@ -8773,18 +8952,7 @@ export class SpectraPane {
         ctx.restore();
       }
 
-      // Synchronized velocity crosshair across all panels
-      if (this.hoverVel !== null) {
-        const hx = mapX(this.hoverVel);
-        ctx.strokeStyle = pal.accentBorder;
-        ctx.lineWidth = 1;
-        ctx.setLineDash([2, 2]);
-        ctx.beginPath();
-        ctx.moveTo(hx, plotY);
-        ctx.lineTo(hx, plotY + plotH);
-        ctx.stroke();
-        ctx.setLineDash([]);
-      }
+      // Synchronized velocity crosshair is drawn in drawSpectraHoverOverlay so static panels stay cached.
 
       // Ion label + band dot (hollow circle in Colorblind-Safe mode when saturated or out-of-band)
       const obsState = getObservatoryState();
@@ -8892,6 +9060,7 @@ export class SpectraPane {
         ctx.fillText(`+${vWinDisp}`, plotX + plotW, tickY);
       }
     }
+    finishLayer();
   }
 
   private drawVelocityStack(
@@ -8900,6 +9069,7 @@ export class SpectraPane {
     h: number,
     pal: ThemePalette,
     st: StudioState,
+    omitHover = false,
   ): void {
     const ordered = this.getOrderedStackSpectra();
     if (ordered.length === 0) {
@@ -9363,7 +9533,7 @@ export class SpectraPane {
     ctx.stroke();
 
     // Synchronized vertical gold velocity crosshair across ALL stacked ions simultaneously
-    if (this.hoverVel !== null) {
+    if (!omitHover && this.hoverVel !== null) {
       const hx = Math.max(plotX + 1, Math.min(plotX + plotW - 1, mapX(this.hoverVel)));
       ctx.save();
       ctx.strokeStyle = pal.gold;
@@ -9448,6 +9618,7 @@ export class SpectraPane {
     visible: IonSpectrum[],
     pal: ThemePalette,
     st: StudioState,
+    omitHover = false,
   ): void {
     const c = st.spectraControls;
     const obsState = getObservatoryState();
@@ -9866,7 +10037,7 @@ export class SpectraPane {
     ctx.restore();
 
     // Hover crosshair inside S/N vs. R plot
-    if (this.hoverDetectPt) {
+    if (!omitHover && this.hoverDetectPt) {
       ctx.save();
       ctx.strokeStyle = pal.borderStrong;
       ctx.lineWidth = 1;
@@ -9956,6 +10127,8 @@ export class SpectraPane {
   }
 
   destroy(): void {
+    this.pointerMoveScheduler?.cancel();
+    this.pendingPointerEv = null;
     this.unsubStore?.();
     this.unsubStore = null;
     this.unsubComparison();
