@@ -184,7 +184,7 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 
 ## 6. Headless CLI (`cgs`) — 20 Subcommands
 
-`crates/cgs-cli` (`cgs`) provides **4 core workstation/spectroscopy commands** and **16 Dual-Engine toolkit subcommands** with uniform `--preset`, `--status`, `--script`, and `--json` support:
+`crates/cgs-cli` (`cgs`) provides **4 core workstation/spectroscopy commands** and **16 Dual-Engine toolkit subcommands** with `--preset` and `--json` across all 16 subcommands (plus `--status` and `--python` / `--python-script` where supported):
 
 ### Core Commands (4)
 
@@ -212,7 +212,7 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 
 | Subcommand | Domain &amp; Capabilities |
 | :--- | :--- |
-| `cgs agama` | Action-based galaxy modeling, Staeckel Fudge actions, DF sampling, and Jeans equilibria (`--status`, `--script`, `--json`) |
+| `cgs agama` | Action-based galaxy modeling, Staeckel Fudge actions, DF sampling, and Jeans equilibria (`--status`, `--python`, `--json`) |
 | `cgs dsps` | Differentiable stellar population synthesis (DSPS / Diffstar) SFHs, SEDs, and JWST/HST photometry |
 | `cgs galapy` | GalaPy panchromatic UV-to-radio SED synthesis, two-component dust attenuation, PAH &amp; radio continuum |
 | `cgs galax` | Differentiable 3D galactic orbit integration (Leapfrog / Yoshida4) and Chen+25 tidal streams |
@@ -227,7 +227,7 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 | `cgs rbcodes` | CGM absorption-line spectroscopy with Legendre/Chebyshev continuum fitting, `W_r`, AODM `log N`, and `Δv_90` |
 | `cgs smart` | Bayesian MCMC radiative-transfer SED fitting for JWST-era galaxies and obscured AGN |
 | `cgs thor` | Voronoi Monte Carlo resonant-line radiative transfer (Lyα, Mg II, C IV) with core-skipping acceleration |
-| `cgs voigtfit` | Multi-component, multi-ion tied QSO/CGM/DLA Voigt fitting with `--latex`, `--csv`, `--script`, and `--json` |
+| `cgs voigtfit` | Multi-component, multi-ion tied QSO/CGM/DLA Voigt fitting with `--latex`, `--csv`, `--python`, and `--json` |
 
 ```bash
 # Example toolkit invocations (pure-Rust native solver or local Python bridge)

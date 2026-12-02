@@ -31,9 +31,9 @@ with CgsClient("http://127.0.0.1:8790") as cgs:
     # Query or run any of the 46 Dual-Engine Toolkits
     assert len(CANONICAL_TOOLKIT_SLUGS) == 46
     status = cgs.toolkit_status("galapy")
-    sed = cgs.run_galapy(preset="highz_dsfg", z=2.5)
-    rb = cgs.rbcodes_run(preset="cos_ovi_cgm")
-    dsps = cgs.dsps_run(preset="mw_main_sequence")
+    sed = cgs.run_galapy(preset_id="highz_dsfg", redshift=2.5)
+    rb = cgs.rbcodes_run(preset_id="cos_ovi_cgm")
+    dsps = cgs.dsps_run(preset_id="mw_starforming_z0")
 ```
 
 ## Dual-Engine Toolkit Helpers

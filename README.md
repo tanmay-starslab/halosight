@@ -122,7 +122,7 @@ make check
 # Run Dual-Engine Astronomy Toolkits directly from the CLI (16 toolkit subcommands)
 ./target/release/cgs galapy --preset highz_dsfg --json
 ./target/release/cgs rbcodes --preset cos_ovi_cgm --json
-./target/release/cgs dsps --preset mw_main_sequence --json
+./target/release/cgs dsps --preset mw_starforming_z0 --json
 ```
 
 See [docs/API.md](docs/API.md) for all 20 `cgs` subcommands, 96 `/api/toolkits/*` Dual-Engine HTTP endpoints, 64-method Python SDK, and 27-tool MCP server, and [Makefile](Makefile) for `make test`, `make qa`, `make bench`, and `make desktop`.
