@@ -89,6 +89,7 @@ pub mod rockstar_toolkit_api;
 pub mod sed_fitter_api;
 pub mod selection_api;
 pub mod shocks_api;
+pub mod slurm_cluster;
 pub mod smart_toolkit_api;
 pub mod starforge_api;
 pub mod stellar_evo_api;
@@ -346,6 +347,7 @@ pub struct AppState {
     pub tng_api: tng_api::TngApiConfig,
     pub tng_archive_downloads: tng_spectra::TngArchiveDownloadStore,
     pub remote_ssh: remote_ssh::RemoteSshManager,
+    pub slurm_cluster: slurm_cluster::SlurmClusterState,
     pub notebook: jupyter_bridge::NotebookBridgeState,
     pub terminal: terminal_api::TerminalState,
     /// When set (`CGS_AUTH_TOKEN`, used by remote workers), every API/WS/portal route requires it.
@@ -379,6 +381,7 @@ impl AppState {
         let samp_http_client = vo_api::build_samp_loopback_client();
 
         let remote_ssh = remote_ssh::RemoteSshManager::new(cache_dir_buf.clone(), http_client.clone());
+        let slurm_cluster = slurm_cluster::SlurmClusterState::new(cache_dir_buf.join("slurm_jobs"));
         let auth_token = std::env::var("CGS_AUTH_TOKEN")
             .ok()
             .map(|t| t.trim().to_string())
@@ -429,6 +432,7 @@ impl AppState {
             tng_api: tng_api::TngApiConfig::from_env(),
             tng_archive_downloads: tng_spectra::TngArchiveDownloadStore::new(),
             remote_ssh,
+            slurm_cluster,
             notebook: jupyter_bridge::NotebookBridgeState::new()
                 .with_token_protected(auth_token.is_some()),
             terminal: terminal_api::TerminalState::new(),
@@ -1238,6 +1242,23 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/ai/agent/plan-and-run",
             post(ai_workspace::agent_plan_and_run_handler),
+        )
+        // Phase A4: HPC / Slurm Cluster Orchestrator
+        .route(
+            "/api/cluster/status",
+            get(slurm_cluster::cluster_status_handler),
+        )
+        .route(
+            "/api/cluster/sbatch/preview",
+            post(slurm_cluster::sbatch_preview_handler),
+        )
+        .route(
+            "/api/cluster/sbatch/submit",
+            post(slurm_cluster::sbatch_submit_handler),
+        )
+        .route(
+            "/api/cluster/jobs/{id}/logs",
+            get(slurm_cluster::job_logs_handler),
         )
         .route("/api/check-update", get(routes_system::check_update_handler))
         .route("/api/telemetry", get(routes_system::telemetry_handler))
