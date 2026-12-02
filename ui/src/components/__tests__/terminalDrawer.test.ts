@@ -97,7 +97,7 @@ describe('TerminalDrawer (Phase B Opt-In Local Terminal)', () => {
   it('is reachable via Ctrl+`, CommandPalette, and LabsHubModal', () => {
     const main = readSrc('main.ts');
     const palette = readSrc('components/CommandPalette.ts');
-    const hub = readSrc('components/LabsHubModal.ts');
+    const hub = readSrc('data/labsHubCatalog.ts');
 
     assert.ok(main.includes("e.code === 'Backquote'"), 'main.ts must wire Ctrl+` shortcut');
     assert.ok(main.includes('toggleTerminalDrawer'), 'main.ts must define toggleTerminalDrawer');

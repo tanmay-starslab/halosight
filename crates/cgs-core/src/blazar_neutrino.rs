@@ -28,7 +28,6 @@ use std::time::Instant;
 // ---------------------------------------------------------------------------
 
 const C_LIGHT_CGS: f64 = 2.997_924_58e10;
-const C_LIGHT_KMS: f64 = 299_792.458;
 const H_PLANCK_CGS: f64 = 6.626_070_15e-27;
 const EV_TO_ERG: f64 = 1.602_176_634e-12;
 const GEV_TO_ERG: f64 = 1.602_176_634e-3;
@@ -37,12 +36,7 @@ const SIGMA_T_CGS: f64 = 6.652_458_732_1e-25;
 const NU_LARMOR_PER_G: f64 = 2.799_249_247e6; // e / (2 pi m_e c) in Hz / G
 const MPC_TO_CM: f64 = 3.085_677_581_491_367e24;
 const SEC_PER_YEAR: f64 = 3.155_76e7;
-const L_EDD_PER_MSUN: f64 = 1.257e38; // erg s^-1 Msun^-1
-
-// Planck 2018 flat LCDM
-const H0_PLANCK18: f64 = 67.4;
-const OMEGA_M_PLANCK18: f64 = 0.315;
-const OMEGA_L_PLANCK18: f64 = 0.685;
+const L_EDD_PER_MSUN: f64 = crate::cosmology::L_EDD_PER_MSUN_EXACT_CGS; // erg s^-1 Msun^-1
 
 pub const N_SED_BINS: usize = 180;
 pub const N_NU_BINS: usize = 120;
@@ -567,26 +561,10 @@ fn smooth_bpl(x: f64, a1: f64, a2: f64, s: f64) -> f64 {
 // Cosmology & Relativistic Kinematics
 // ---------------------------------------------------------------------------
 
-/// Exact Planck18 flat-LCDM luminosity distance $d_L(z)$ in Mpc via 128-panel Simpson quadrature.
+/// Exact Planck18 flat-LCDM luminosity distance $d_L(z)$ in Mpc (delegated to `cosmology::PLANCK18`).
 pub fn blazar_luminosity_distance_mpc(z: f64) -> f64 {
     let zc = clamp_finite(z, 1e-5, 15.0, 0.3365);
-    let n = 128usize;
-    let h = zc / n as f64;
-    let mut sum = 0.0;
-    for i in 0..=n {
-        let zi = i as f64 * h;
-        let ez = (OMEGA_M_PLANCK18 * (1.0 + zi).powi(3) + OMEGA_L_PLANCK18).sqrt();
-        let w = if i == 0 || i == n {
-            1.0
-        } else if i % 2 == 1 {
-            4.0
-        } else {
-            2.0
-        };
-        sum += w / ez;
-    }
-    let dc_mpc = (C_LIGHT_KMS / H0_PLANCK18) * (h / 3.0) * sum;
-    dc_mpc * (1.0 + zc)
+    crate::cosmology::planck18_luminosity_distance_mpc(zc)
 }
 
 /// Exact relativistic bulk speed $\beta = \sqrt{1 - \Gamma^{-2}}$ and Doppler factor

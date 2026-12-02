@@ -362,34 +362,14 @@ pub fn metallicity_r23(log_r23: f64, log_nii_ha: f64) -> f64 {
     }
 }
 
-/// Planck18 flat $\Lambda$CDM luminosity distance $D_L(z)$ [Mpc].
+/// Planck18 flat $\Lambda$CDM luminosity distance $D_L(z)$ [Mpc] (delegated to `cosmology::PLANCK18`).
 /// For $z < 10^{-4}$ (local benchmark snapshots at $z = 0$), defaults to $D_L = 20\,\mathrm{Mpc}$
 /// so observed fluxes and AB magnitudes are physically realistic.
 pub fn luminosity_distance_mpc(z: f64) -> f64 {
     if !z.is_finite() || z < 1.0e-4 {
         return 20.0;
     }
-    let h0 = 67.4_f64; // km/s/Mpc
-    let om = 0.315_f64;
-    let ol = 1.0 - om;
-    let c_kms = 299_792.458_f64;
-    let steps = 256;
-    let dz = z / steps as f64;
-    let mut sum = 0.0;
-    for i in 0..=steps {
-        let zi = i as f64 * dz;
-        let ez = (om * (1.0 + zi).powi(3) + ol).sqrt();
-        let w = if i == 0 || i == steps {
-            1.0
-        } else if i % 2 == 1 {
-            4.0
-        } else {
-            2.0
-        };
-        sum += w / ez;
-    }
-    let dc = (c_kms / h0) * (dz / 3.0) * sum;
-    dc * (1.0 + z)
+    crate::cosmology::planck18_luminosity_distance_mpc(z)
 }
 
 /// Layer selector for 2D FITS/WCS export.
@@ -868,8 +848,8 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
         ([0.0, 0.0, 0.0], agn_override.unwrap_or(0.025), 2.5e7)
     };
 
-    // AGN bolometric luminosity: L_Edd = 1.26e38 * (M_BH / Msun) erg/s
-    let l_agn_bol = agn_edd * 1.26e38 * bh_mass_msun;
+    // AGN bolometric luminosity: L_Edd = 4 pi G M_BH m_p c / sigma_T [erg/s]
+    let l_agn_bol = agn_edd * crate::cosmology::L_EDD_PER_MSUN_EXACT_CGS * bh_mass_msun;
 
     let has_sfr = snap.sfr_msun_yr.len() == snap.len();
     let has_dust = snap.dust_msun.len() == snap.len();

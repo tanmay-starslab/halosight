@@ -56,11 +56,6 @@ pub const T_WARM_MAX_K: f64 = 316_227.766_016_837_9;
 /// Conversion factor from $(M_\odot \cdot \mathrm{km\,s^{-1}} / \mathrm{kpc})$ to $M_\odot\,\mathrm{yr}^{-1}$.
 pub const MDOT_KMS_OVER_KPC_TO_PER_YR: f64 = (1.0e5 * YR_S) / KPC_CM;
 
-/// Canonical Planck 2018 cosmology constants shared across `cgs-core`.
-const H0_KMS_MPC: f64 = crate::cosmology::PLANCK18_H0_KMS_MPC;
-const OMEGA_M: f64 = crate::cosmology::PLANCK18_OMEGA_M;
-const OMEGA_L: f64 = crate::cosmology::PLANCK18_OMEGA_L;
-
 /// Minimum allowed radial bin count.
 pub const MIN_PROFILE_BINS: usize = 8;
 /// Default radial bin count.
@@ -273,14 +268,11 @@ pub struct HaloReferenceMeta {
     pub redshift: Option<f64>,
 }
 
-/// Critical density of the Universe $\rho_{\rm crit}(z)$ in $M_\odot\,\mathrm{kpc}^{-3}$.
+/// Critical density of the Universe $\rho_{\rm crit}(z)$ in $M_\odot\,\mathrm{kpc}^{-3}$
+/// (canonical Planck 2018, delegated to `cosmology::planck18_rho_crit_msun_kpc3`).
 #[inline]
 pub fn rho_crit_msun_kpc3(redshift: f64) -> f64 {
-    let zp1 = 1.0 + redshift.max(0.0);
-    let ez2 = OMEGA_M * zp1 * zp1 * zp1 + OMEGA_L;
-    let h_s = (H0_KMS_MPC * 1.0e5 / MPC_CM) * ez2.sqrt();
-    let rho_cgs = 3.0 * h_s * h_s / (8.0 * std::f64::consts::PI * G_CGS);
-    rho_cgs * (KPC_CM * KPC_CM * KPC_CM) / MSUN_G
+    crate::cosmology::planck18_rho_crit_msun_kpc3(redshift)
 }
 
 /// Infer virial mass $M_{200c}$ [$M_\odot$] from $R_{200c}$ [kpc] and redshift $z$.
@@ -298,14 +290,11 @@ pub fn infer_r200c_from_m200c(m200c_msun: f64, redshift: f64) -> f64 {
     (m / denom).cbrt()
 }
 
-/// Dutton & Macciò (2014) NFW halo concentration $c_{200}(M_{200c}, z)$.
+/// Dutton & Macciò (2014) NFW halo concentration $c_{200c}(M_{200c}, z)$,
+/// delegated to the canonical evolving relation in `dm_halos::dutton_maccio14_c200c`.
 #[inline]
 pub fn nfw_concentration_c200(m200c_msun: f64, redshift: f64) -> f64 {
-    let h = H0_KMS_MPC / 100.0;
-    let m12 = (m200c_msun.max(1e8) * h) / 1.0e12;
-    let log_c0 = 0.905 - 0.101 * m12.log10();
-    let c = 10.0_f64.powf(log_c0) * (1.0 + redshift.max(0.0)).powf(-0.71);
-    c.clamp(3.0, 15.0)
+    crate::dm_halos::dutton_maccio14_c200c(m200c_msun, redshift)
 }
 
 /// Cancellation-free NFW enclosed mass function $f(u) = \ln(1 + u) - u / (1 + u)$.
@@ -1453,10 +1442,10 @@ pub fn compute_virial_reference_profile(
     let f_b = 0.157;
     let is_cluster = m200c_msun >= 5.0e13 || scale_upper == "ICM";
 
-    // Virial temperature T_200 = mu m_p G M_200 / (2 k_B R_200)
-    let mu_ion = 1.0 / (NTOT_OVER_NE_IONIZED * NE_OVER_NH_IONIZED * HYDROGEN_MASS_FRAC);
-    let t_vir_k = (mu_ion * M_P_G * G_CGS * (m200c_msun * MSUN_G))
-        / (2.0 * K_B_ERG * (r200c_kpc * KPC_CM));
+    // Canonical T_200c = mu m_p G M_200c / (2 k_B R_200c), preserving the resolved (M_200c, R_200c) pair
+    let v200_kms =
+        (crate::cosmology::G_KPC_KMS2_MSUN * m200c_msun / r200c_kpc.max(1.0e-6)).sqrt();
+    let t_vir_k = crate::cosmology::virial_temperature_from_v_kms(v200_kms);
 
     // Sector modulation (disk has denser cool gas & inflow; outflow has hotter enriched wind)
     let (ne_sec, t_sec, z_sec, out_boost, in_boost) = match req.sector {
@@ -2425,5 +2414,39 @@ mod tests {
             let expected = u.ln_1p() - u / (1.0 + u);
             assert!((nfw_mass_fn(u) - expected).abs() < 1.0e-14);
         }
+    }
+
+    #[test]
+    fn virial_reference_profile_preserves_supplied_r200c_in_t_vir() {
+        let meta = HaloReferenceMeta {
+            name: Some("cluster-test".to_string()),
+            scale: Some("ICM".to_string()),
+            m200c: None,
+            r200c: None,
+            mstar: Some(5.0e11),
+            redshift: Some(0.0),
+        };
+        let req_wide = RadialProfileRequest {
+            n_bins: 16,
+            r_min_kpc: None,
+            r_max_kpc: None,
+            r200c_kpc: Some(1500.0),
+            r500c_kpc: None,
+            m200c_msun: Some(1.0e14),
+            mstar_msun: Some(5.0e11),
+            sector: RadialProfileSector::AllSky,
+        };
+        let req_compact = RadialProfileRequest {
+            r200c_kpc: Some(750.0),
+            ..req_wide.clone()
+        };
+        let prof_wide = compute_virial_reference_profile(&meta, &req_wide);
+        let prof_compact = compute_virial_reference_profile(&meta, &req_compact);
+        let mid = prof_wide.bins.len() / 2;
+        let ratio = prof_compact.bins[mid].t_mw_k / prof_wide.bins[mid].t_mw_k;
+        assert!(
+            (ratio - 2.0).abs() < 1.0e-6,
+            "Halving supplied r200c_kpc at fixed m200c_msun must double T_vir(x200), got ratio={ratio:.6}"
+        );
     }
 }

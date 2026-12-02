@@ -1,4 +1,5 @@
 import {
+  BACKGROUND_ACTIVITY_DRAWER_ID,
   activityStore,
   formatBytes,
   formatDurationMs,
@@ -6,10 +7,10 @@ import {
   type ActivitySnapshot,
   type ActivityStore,
 } from '../state/activityStore';
+import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 
-import { escapeHtml } from '../utils/mathFormat';
-export const BACKGROUND_ACTIVITY_DRAWER_ID = 'cgs-bg-activity-drawer';
+export { BACKGROUND_ACTIVITY_DRAWER_ID };
 
 let drawerStylesInjected = false;
 function ensureDrawerStyles(): void {

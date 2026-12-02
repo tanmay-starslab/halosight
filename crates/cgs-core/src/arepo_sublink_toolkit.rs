@@ -863,9 +863,8 @@ pub fn run_arepo_sublink_toolkit(
         raw_mass_weights.push(m_w);
         raw_vol_weights.push(v_w);
 
-        // Gas sound speed: hot halo T ~ T_vir, warm CGM ~ 1e5 K, dense ISM eEOS ~ 1e4 K
-        let t_vir_k = (MU_IONIZED * M_PROTON_G * (v200_km_s * 1.0e5).powi(2))
-            / (2.0 * K_BOLTZ_CGS);
+        // Gas sound speed: hot halo T ~ T_200c, warm CGM ~ 1e5 K, dense ISM eEOS ~ 1e4 K
+        let t_vir_k = crate::cosmology::virial_temperature_from_v_kms(v200_km_s);
         let temp_k = if log_nh < -2.5 {
             t_vir_k.clamp(1.0e5, 8.0e7)
         } else if log_nh < -1.0 {

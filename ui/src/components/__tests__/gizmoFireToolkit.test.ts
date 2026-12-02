@@ -80,7 +80,7 @@ describe('GizmoFireToolkitModal (GIZMO / FIRE-2 Feedback & Outflow Studio)', () 
     const preview = generateCanonicalDeckPreview(spec, { objectName: 'm12i', redshift: 0.0 });
     assert.ok(preview.includes('gizmo_analysis'));
 
-    const hub = readSrc('components/LabsHubModal.ts');
+    const hub = readSrc('data/labsHubCatalog.ts');
     const main = readSrc('main.ts');
     assert.ok(hub.includes("'onOpenGizmoFireToolkit'"));
     assert.ok(hub.includes("id: 'gizmo-fire-toolkit'"));

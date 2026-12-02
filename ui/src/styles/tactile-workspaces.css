@@ -1,0 +1,774 @@
+/* ============================================================================
+ * Tactile Elevated Workspaces — Cohesive Cards, Swipe-Pill Tabs, Compact
+ * Icon-Forward Toolbars, and Star/Favorite Quick-Pins
+ *
+ * Scoped cleanly to StudioWorkspace, LabsHubModal, FitsWorkspace (2D Maps),
+ * and SpectraPane so workbench shell styles stay conflict-free.
+ * WCAG 2.2 AA (>= 4.5:1) verified in both Dark and Light themes.
+ * ============================================================================ */
+
+:root,
+[data-theme='dark'] {
+  --tactile-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --tactile-card-bg: #151822;
+  --tactile-card-bg-hover: #1b202e;
+  --tactile-card-border: rgba(255, 255, 255, 0.10);
+  --tactile-card-border-hover: rgba(125, 211, 252, 0.45);
+  --tactile-card-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.34),
+    0 8px 20px rgba(0, 0, 0, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  --tactile-card-shadow-hover:
+    0 8px 24px rgba(0, 0, 0, 0.48),
+    0 2px 6px rgba(0, 0, 0, 0.32),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  --tactile-pill-track: rgba(255, 255, 255, 0.05);
+  --tactile-pill-track-border: rgba(255, 255, 255, 0.10);
+  --tactile-pill-indicator-bg: #232a3b;
+  --tactile-pill-indicator-border: rgba(255, 255, 255, 0.16);
+  --tactile-pill-indicator-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  --tactile-toolbar-pill-bg: #161a24;
+  --tactile-toolbar-pill-hover: #1e2433;
+  --tactile-toolbar-pill-border: rgba(255, 255, 255, 0.11);
+  --tactile-star-idle: #9aa3b5;
+  --tactile-star-active: #fcd34d;
+  --tactile-star-active-bg: #33270d;
+  --tactile-star-active-border: rgba(252, 211, 77, 0.50);
+  --tactile-cat-cgm-bg: #122334;
+  --tactile-cat-cgm-fg: #7dd3fc;
+  --tactile-cat-galaxy-bg: #201a35;
+  --tactile-cat-galaxy-fg: #c4b5fd;
+  --tactile-cat-highenergy-bg: #321720;
+  --tactile-cat-highenergy-fg: #fda4af;
+  --tactile-cat-cosmo-bg: #112922;
+  --tactile-cat-cosmo-fg: #6ee7b7;
+  --tactile-cat-compute-bg: #2e2411;
+  --tactile-cat-compute-fg: #fcd34d;
+  --tactile-slider-track: rgba(255, 255, 255, 0.14);
+  --tactile-slider-thumb: #f4f5f7;
+  --tactile-slider-thumb-border: #38bdf8;
+}
+
+[data-theme='light'] {
+  --tactile-card-bg: #ffffff;
+  --tactile-card-bg-hover: #fdfdfb;
+  --tactile-card-border: rgba(17, 19, 24, 0.12);
+  --tactile-card-border-hover: rgba(15, 76, 129, 0.45);
+  --tactile-card-shadow:
+    0 1px 3px rgba(15, 18, 26, 0.08),
+    0 6px 16px rgba(15, 18, 26, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  --tactile-card-shadow-hover:
+    0 10px 24px rgba(15, 18, 26, 0.13),
+    0 2px 6px rgba(15, 18, 26, 0.07),
+    inset 0 1px 0 rgba(255, 255, 255, 0.98);
+  --tactile-pill-track: rgba(17, 19, 24, 0.055);
+  --tactile-pill-track-border: rgba(17, 19, 24, 0.11);
+  --tactile-pill-indicator-bg: #ffffff;
+  --tactile-pill-indicator-border: rgba(17, 19, 24, 0.14);
+  --tactile-pill-indicator-shadow:
+    0 2px 6px rgba(15, 18, 26, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.98);
+  --tactile-toolbar-pill-bg: #ffffff;
+  --tactile-toolbar-pill-hover: #f3f4f6;
+  --tactile-toolbar-pill-border: rgba(17, 19, 24, 0.14);
+  --tactile-star-idle: #4b5563;
+  --tactile-star-active: #ffffff;
+  --tactile-star-active-bg: #78350f;
+  --tactile-star-active-border: #78350f;
+  --tactile-cat-cgm-bg: #e0f2fe;
+  --tactile-cat-cgm-fg: #0c4a6e;
+  --tactile-cat-galaxy-bg: #ede9fe;
+  --tactile-cat-galaxy-fg: #4c1d95;
+  --tactile-cat-highenergy-bg: #ffe4e6;
+  --tactile-cat-highenergy-fg: #881337;
+  --tactile-cat-cosmo-bg: #d1fae5;
+  --tactile-cat-cosmo-fg: #065f46;
+  --tactile-cat-compute-bg: #fef3c7;
+  --tactile-cat-compute-fg: #78350f;
+  --tactile-slider-track: rgba(17, 19, 24, 0.15);
+  --tactile-slider-thumb: #0f4c81;
+  --tactile-slider-thumb-border: #ffffff;
+}
+
+/* ----------------------------------------------------------------------------
+ * Smooth Swipe-Pill Segmented Track & Sliding Indicator
+ * ---------------------------------------------------------------------------- */
+
+.cgs-swipe-pills {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--tactile-pill-track);
+  border: 1px solid var(--tactile-pill-track-border);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+
+.cgs-swipe-pill-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: 7px;
+  background: var(--tactile-pill-indicator-bg);
+  border: 1px solid var(--tactile-pill-indicator-border);
+  box-shadow: var(--tactile-pill-indicator-shadow);
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0;
+  will-change: transform, width;
+  transition:
+    transform 200ms var(--tactile-ease),
+    width 200ms var(--tactile-ease),
+    height 200ms var(--tactile-ease),
+    opacity 140ms ease;
+}
+
+.cgs-swipe-pills > button {
+  position: relative;
+  z-index: 1;
+}
+
+/* ----------------------------------------------------------------------------
+ * Category Semantic Pills (WCAG AA >= 4.5:1 Dark & Light)
+ * ---------------------------------------------------------------------------- */
+
+.cgs-cat-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cgs-cat-pill[data-cat-tone='cgm-spectroscopy'] {
+  background: var(--tactile-cat-cgm-bg);
+  color: var(--tactile-cat-cgm-fg);
+}
+
+.cgs-cat-pill[data-cat-tone='galaxy-ism'] {
+  background: var(--tactile-cat-galaxy-bg);
+  color: var(--tactile-cat-galaxy-fg);
+}
+
+.cgs-cat-pill[data-cat-tone='high-energy'] {
+  background: var(--tactile-cat-highenergy-bg);
+  color: var(--tactile-cat-highenergy-fg);
+}
+
+.cgs-cat-pill[data-cat-tone='cosmology-exoplanets'] {
+  background: var(--tactile-cat-cosmo-bg);
+  color: var(--tactile-cat-cosmo-fg);
+}
+
+.cgs-cat-pill[data-cat-tone='data-compute'] {
+  background: var(--tactile-cat-compute-bg);
+  color: var(--tactile-cat-compute-fg);
+}
+
+/* ----------------------------------------------------------------------------
+ * Tactile Star / Favorite Quick-Pin Button & Filter Pill
+ * ---------------------------------------------------------------------------- */
+
+.cgs-star-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--tactile-star-idle);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    transform 180ms var(--tactile-ease),
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease;
+}
+
+.cgs-star-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--tactile-card-border);
+  color: var(--text-primary);
+  transform: scale(1.08);
+}
+
+.cgs-star-btn:active {
+  transform: scale(0.92);
+}
+
+.cgs-star-btn[aria-pressed='true'] {
+  background: var(--tactile-star-active-bg);
+  border-color: var(--tactile-star-active-border);
+  color: var(--tactile-star-active);
+}
+
+.cgs-star-btn:focus-visible {
+  outline: 2px solid var(--focus-ring, #38bdf8);
+  outline-offset: 2px;
+}
+
+.cgs-starred-filter-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--tactile-toolbar-pill-border);
+  background: var(--tactile-toolbar-pill-bg);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  transition:
+    transform 180ms var(--tactile-ease),
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease,
+    box-shadow 160ms ease;
+}
+
+.cgs-starred-filter-pill:hover {
+  background: var(--tactile-toolbar-pill-hover);
+  border-color: var(--tactile-card-border-hover);
+  transform: translateY(-1px);
+}
+
+.cgs-starred-filter-pill[aria-pressed='true'] {
+  background: var(--tactile-star-active-bg);
+  border-color: var(--tactile-star-active-border);
+  color: var(--tactile-star-active);
+}
+
+.cgs-starred-filter-pill:focus-visible {
+  outline: 2px solid var(--focus-ring, #38bdf8);
+  outline-offset: 2px;
+}
+
+.cgs-starred-count {
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  opacity: 0.92;
+}
+
+/* ----------------------------------------------------------------------------
+ * StudioWorkspace — Tactile Elevated Cards, Header & Filter Strip
+ * ---------------------------------------------------------------------------- */
+
+.cgs-studio-workspace .cgs-studio-header {
+  padding: 12px 18px;
+  background: var(--bg-glass-strong, var(--bg-surface));
+  backdrop-filter: var(--glass-blur, blur(18px));
+  box-shadow: inset 0 -1px 0 var(--border-hairline);
+}
+
+.cgs-studio-workspace .cgs-studio-quick-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 9px;
+  border: 1px solid var(--tactile-toolbar-pill-border);
+  background: var(--tactile-toolbar-pill-bg);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  transition:
+    transform 180ms var(--tactile-ease),
+    background-color 160ms ease,
+    border-color 160ms ease,
+    box-shadow 160ms ease;
+}
+
+.cgs-studio-workspace .cgs-studio-quick-btn:hover {
+  background: var(--tactile-toolbar-pill-hover);
+  border-color: var(--tactile-card-border-hover);
+  transform: translateY(-1px);
+}
+
+.cgs-studio-workspace .cgs-studio-quick-btn:active {
+  transform: scale(0.97);
+}
+
+.cgs-studio-workspace .cgs-studio-quick-btn.is-primary {
+  background: #0f4c81;
+  border-color: #0f4c81;
+  color: #ffffff;
+  box-shadow:
+    0 2px 8px rgba(15, 76, 129, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.cgs-studio-workspace .cgs-studio-quick-btn.is-primary:hover {
+  background: #135d9e;
+  border-color: #135d9e;
+}
+
+.cgs-studio-workspace .cgs-studio-controls {
+  padding: 10px 18px;
+  gap: 10px;
+  background: var(--bg-surface);
+}
+
+.cgs-studio-workspace .cgs-studio-cats-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cgs-studio-workspace .cgs-studio-cat-btn {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  transition: color 160ms ease, background-color 160ms ease;
+}
+
+.cgs-studio-workspace .cgs-studio-cat-btn:hover {
+  color: var(--text-primary);
+  background: transparent;
+}
+
+.cgs-studio-workspace .cgs-studio-cat-btn[aria-pressed='true'] {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+[data-theme='light'] .cgs-studio-workspace .cgs-studio-cat-btn[aria-pressed='true'] {
+  background: transparent;
+  border-color: transparent;
+  color: #111318;
+}
+
+.cgs-studio-workspace .cgs-studio-search {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--tactile-toolbar-pill-border);
+  background: var(--tactile-card-bg);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.10);
+}
+
+.cgs-studio-workspace .cgs-studio-grid {
+  padding: 16px 18px 24px;
+  grid-template-columns: repeat(auto-fill, minmax(256px, 1fr));
+  gap: 12px;
+}
+
+.cgs-studio-card-shell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  border-radius: 13px;
+  border: 1px solid var(--tactile-card-border);
+  background: var(--tactile-card-bg);
+  box-shadow: var(--tactile-card-shadow);
+  transition:
+    transform 180ms var(--tactile-ease),
+    border-color 180ms ease,
+    background-color 180ms ease,
+    box-shadow 180ms var(--tactile-ease);
+}
+
+.cgs-studio-card-shell:hover {
+  transform: translateY(-2px);
+  border-color: var(--tactile-card-border-hover);
+  background: var(--tactile-card-bg-hover);
+  box-shadow: var(--tactile-card-shadow-hover);
+}
+
+.cgs-studio-card-shell.is-starred {
+  border-color: var(--tactile-star-active-border);
+}
+
+.cgs-studio-workspace .cgs-studio-card {
+  width: 100%;
+  height: 100%;
+  border: none;
+  border-radius: 13px;
+  background: transparent;
+  padding: 13px 44px 13px 14px;
+  gap: 7px;
+  box-shadow: none;
+}
+
+.cgs-studio-workspace .cgs-studio-card:hover {
+  border-color: transparent;
+  background: transparent;
+}
+
+.cgs-studio-card-shell .cgs-star-btn {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  z-index: 2;
+}
+
+.cgs-studio-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: var(--bg-hover);
+  border: 1px solid var(--tactile-card-border);
+  color: var(--text-primary);
+  flex-shrink: 0;
+}
+
+.cgs-studio-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+/* ----------------------------------------------------------------------------
+ * LabsHubModal — Tactile Elevated Cards, Starred Pill & Sliding Tabs
+ * ---------------------------------------------------------------------------- */
+
+.labs-hub-tabs.cgs-swipe-pills {
+  margin: 10px 18px 0;
+  padding: 4px;
+  border-radius: 11px;
+  border-bottom: 1px solid var(--tactile-pill-track-border);
+  overflow-x: auto;
+  flex-wrap: nowrap;
+}
+
+.labs-hub-tabs.cgs-swipe-pills .labs-hub-tab {
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  transition: color 160ms ease;
+}
+
+.labs-hub-tabs.cgs-swipe-pills .labs-hub-tab.active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.labs-hub-card-shell {
+  position: relative;
+  display: flex;
+  border-radius: 13px;
+  border: 1px solid var(--tactile-card-border);
+  background: var(--tactile-card-bg);
+  box-shadow: var(--tactile-card-shadow);
+  transition:
+    transform 180ms var(--tactile-ease),
+    border-color 180ms ease,
+    background-color 180ms ease,
+    box-shadow 180ms var(--tactile-ease);
+}
+
+.labs-hub-card-shell:hover {
+  transform: translateY(-2px);
+  border-color: var(--tactile-card-border-hover);
+  background: var(--tactile-card-bg-hover);
+  box-shadow: var(--tactile-card-shadow-hover);
+}
+
+.labs-hub-card-shell.is-starred {
+  border-color: var(--tactile-star-active-border);
+}
+
+.labs-hub-card-shell .labs-hub-card {
+  width: 100%;
+  border: none;
+  border-radius: 13px;
+  background: transparent;
+  padding: 12px 42px 12px 13px;
+  box-shadow: none;
+  transform: none;
+}
+
+.labs-hub-card-shell .labs-hub-card:hover {
+  background: transparent;
+  border-color: transparent;
+  transform: none;
+  box-shadow: none;
+}
+
+.labs-hub-card-shell .cgs-star-btn {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  z-index: 2;
+}
+
+.labs-hub-card-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 5px;
+}
+
+.labs-hub-toolkit-card {
+  border-radius: 13px !important;
+  border: 1px solid var(--tactile-card-border) !important;
+  background: var(--tactile-card-bg) !important;
+  box-shadow: var(--tactile-card-shadow) !important;
+  transition:
+    transform 180ms var(--tactile-ease),
+    border-color 180ms ease,
+    background-color 180ms ease,
+    box-shadow 180ms var(--tactile-ease) !important;
+}
+
+.labs-hub-toolkit-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--tactile-card-border-hover) !important;
+  background: var(--tactile-card-bg-hover) !important;
+  box-shadow: var(--tactile-card-shadow-hover) !important;
+}
+
+.labs-hub-toolkit-card.is-starred {
+  border-color: var(--tactile-star-active-border) !important;
+}
+
+.labs-hub-toolkit-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.labs-hub-mission-card {
+  border-radius: 13px !important;
+  border: 1px solid var(--tactile-card-border) !important;
+  background: var(--tactile-card-bg) !important;
+  box-shadow: var(--tactile-card-shadow) !important;
+  transition:
+    transform 180ms var(--tactile-ease),
+    border-color 180ms ease,
+    box-shadow 180ms var(--tactile-ease) !important;
+}
+
+.labs-hub-mission-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--tactile-card-border-hover) !important;
+  box-shadow: var(--tactile-card-shadow-hover) !important;
+}
+
+/* ----------------------------------------------------------------------------
+ * FitsWorkspace (2D Maps) — Tactile Axis Swipe-Pills & Compact Icon Toolbar
+ * ---------------------------------------------------------------------------- */
+
+.cgs-fits-workspace .cgs-fits-header {
+  padding: 7px 14px;
+  background: var(--bg-glass-strong, var(--bg-surface));
+  backdrop-filter: var(--glass-blur, blur(18px));
+}
+
+.cgs-fits-axis-pills {
+  height: 28px;
+  padding: 2px;
+  border-radius: 9px;
+}
+
+.cgs-fits-axis-btn {
+  appearance: none;
+  height: 22px;
+  min-width: 34px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition: color 160ms ease;
+}
+
+.cgs-fits-axis-btn:hover {
+  color: var(--text-primary);
+}
+
+.cgs-fits-axis-btn[aria-checked='true'] {
+  color: var(--text-primary);
+}
+
+.cgs-fits-axis-btn:focus-visible {
+  outline: 2px solid var(--focus-ring, #38bdf8);
+  outline-offset: 1px;
+}
+
+.cgs-fits-workspace .cgs-fits-btn,
+.cgs-fits-workspace .cgs-fits-select,
+.cgs-fits-workspace .cgs-fits-sync-pill {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--tactile-toolbar-pill-border);
+  background: var(--tactile-toolbar-pill-bg);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  transition:
+    transform 180ms var(--tactile-ease),
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease;
+}
+
+.cgs-fits-workspace .cgs-fits-btn:hover,
+.cgs-fits-workspace .cgs-fits-select:hover,
+.cgs-fits-workspace .cgs-fits-sync-pill:hover {
+  background: var(--tactile-toolbar-pill-hover);
+  border-color: var(--tactile-card-border-hover);
+  transform: translateY(-1px);
+}
+
+.cgs-fits-workspace .cgs-fits-btn:active,
+.cgs-fits-workspace .cgs-fits-sync-pill:active {
+  transform: scale(0.97);
+}
+
+.cgs-fits-workspace .cgs-fits-canvas {
+  border-radius: 12px;
+  box-shadow: var(--tactile-card-shadow);
+}
+
+/* ----------------------------------------------------------------------------
+ * SpectraPane — Smooth Swipe-Pill Sub-Tabs & Compact Tactile Controls
+ * ---------------------------------------------------------------------------- */
+
+.spectra-toolbar .spectra-view-tabs.cgs-swipe-pills {
+  padding: 3px;
+  border-radius: 10px;
+}
+
+.spectra-toolbar .spectra-view-tabs.cgs-swipe-pills .segmented-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 7px;
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  transition: color 160ms ease;
+}
+
+.spectra-toolbar .spectra-view-tabs.cgs-swipe-pills .segmented-btn.active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--text-primary);
+}
+
+.spectra-toolbar .mini-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 8px;
+  transition:
+    transform 180ms var(--tactile-ease),
+    background-color 160ms ease,
+    border-color 160ms ease;
+}
+
+.spectra-toolbar .mini-pill-btn:hover {
+  transform: translateY(-1px);
+}
+
+.spectra-toolbar .mini-pill-btn:active {
+  transform: scale(0.97);
+}
+
+/* ----------------------------------------------------------------------------
+ * Tactile Range Sliders across 2D Maps, Spectra, Studio & LabsHub
+ * ---------------------------------------------------------------------------- */
+
+.cgs-fits-workspace input[type='range'],
+.spectra-root input[type='range'],
+.cgs-studio-workspace input[type='range'],
+.labs-hub-window input[type='range'] {
+  accent-color: var(--accent-primary, #0277bd);
+}
+
+.cgs-fits-workspace input[type='range']::-webkit-slider-runnable-track,
+.spectra-root input[type='range']::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--tactile-slider-track);
+}
+
+.cgs-fits-workspace input[type='range']::-webkit-slider-thumb,
+.spectra-root input[type='range']::-webkit-slider-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--tactile-slider-thumb);
+  border: 2px solid var(--tactile-slider-thumb-border);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  transition: transform 160ms var(--tactile-ease);
+}
+
+.cgs-fits-workspace input[type='range']::-webkit-slider-thumb:hover,
+.spectra-root input[type='range']::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+}
+
+/* ----------------------------------------------------------------------------
+ * Prefers-Reduced-Motion Compliance (Instant Transitions)
+ * ---------------------------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .cgs-swipe-pill-indicator {
+    animation: none !important;
+    transition: none !important;
+  }
+
+  .cgs-star-btn,
+  .cgs-starred-filter-pill,
+  .cgs-studio-card-shell,
+  .cgs-studio-workspace .cgs-studio-quick-btn,
+  .labs-hub-card-shell,
+  .labs-hub-toolkit-card,
+  .labs-hub-mission-card,
+  .cgs-fits-workspace .cgs-fits-btn,
+  .cgs-fits-workspace .cgs-fits-select,
+  .cgs-fits-workspace .cgs-fits-sync-pill,
+  .spectra-toolbar .mini-pill-btn,
+  .cgs-fits-workspace input[type='range']::-webkit-slider-thumb,
+  .spectra-root input[type='range']::-webkit-slider-thumb {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+}

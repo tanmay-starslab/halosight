@@ -1,6 +1,6 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
-import { CATALOG_OBJECTS } from '../data/catalog';
+import { CATALOG_OBJECTS, ensureFullCatalogLoaded, isFullCatalogLoaded } from '../data/catalog';
 import { store } from '../state/store';
 import type { CosmicObject } from '../types';
 import { drawMathText, escapeMathHtml, formatMathHtml } from '../utils/mathFormat';
@@ -1104,6 +1104,14 @@ export class MultiSimCompareModal {
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
+    if (!isFullCatalogLoaded()) {
+      void ensureFullCatalogLoaded().then(() => {
+        if (this.openState) {
+          this.syncControlSelections();
+          this.drawAllCanvases();
+        }
+      });
+    }
     this.syncControlSelections();
     this.syncBlinkTimer();
 

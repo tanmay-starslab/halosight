@@ -1,4 +1,4 @@
-import { LABS_HUB_CATALOG, type LabHubEntry } from '../components/LabsHubModal';
+import { LABS_HUB_CATALOG, type LabHubEntry } from '../data/labsHubCatalog';
 
 export const SHORTCUTS_STORAGE_KEY = 'cgs_sidebar_shortcuts_v1';
 

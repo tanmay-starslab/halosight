@@ -31,8 +31,8 @@ pub const T_EFF_SUN_K: f64 = 5772.0;
 pub const M_BOL_SUN: f64 = 4.74;
 /// Solar surface gravity log10(g / cm s^-2).
 pub const LOG_G_SUN: f64 = 4.438;
-/// Solar metallicity mass fraction (Asplund+09 / MIST Choi+16).
-pub const Z_SUN: f64 = 0.0142;
+/// Solar metallicity mass fraction (Asplund+09 protosolar / MIST Choi+16).
+pub const Z_SUN: f64 = crate::cosmology::Z_SOLAR_ASPLUND09_PROTOSOLAR;
 /// Solar large frequency separation (uHz), Kjeldsen & Bedding (1995) / Huber+11.
 pub const DELTA_NU_SUN_UHZ: f64 = 135.1;
 /// Solar frequency of maximum oscillation power (uHz).
