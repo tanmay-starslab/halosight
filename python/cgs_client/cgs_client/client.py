@@ -97,6 +97,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "gizmo-fire",
     "halotools",
     "lenstronomy",
+    "linetools",
     "mesa",
     "phoebe",
     "pianistpy",
@@ -111,6 +112,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "skirt",
     "swift",
     "trident-yt",
+    "voigtfit",
     "vpfit",
     "xspec",
 )
@@ -1267,7 +1269,7 @@ class CgsClient:
 
     def pianistpy_status(self) -> dict[str, Any]:
         """Query Dual-Engine PIANISTpy native & Python/JAX bridge availability (`GET /api/toolkits/pianistpy/status`)."""
-        return self._request_json("GET", "/api/toolkits/pianistpy/status")
+        return self.toolkit_status("pianistpy")
 
     def pianistpy_run(
         self,
@@ -1277,4 +1279,46 @@ class CgsClient:
         """Solve a velocity-anisotropic phase-space-truncated equilibrium halo and sample N-body ICs (`POST /api/toolkits/pianistpy/run`)."""
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
-        return self._request_json("POST", "/api/toolkits/pianistpy/run", body)
+        return self.toolkit_run("pianistpy", body)
+
+    def linetools_status(self) -> dict[str, Any]:
+        """Check Dual-Engine linetools availability (`GET /api/toolkits/linetools/status`)."""
+        return self.toolkit_status("linetools")
+
+    def run_linetools(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine linetools UV/optical absorption line analysis (`POST /api/toolkits/linetools/run`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("linetools", body)
+
+    def voigtfit_status(self) -> dict[str, Any]:
+        """Query Dual-Engine VoigtFit native/Python bridge status (`GET /api/toolkits/voigtfit/status`)."""
+        return self.toolkit_status("voigtfit")
+
+    def voigtfit_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        *,
+        preset_id: str | None = None,
+        z_sys: float | None = None,
+        resolving_power: float | None = None,
+        snr: float | None = None,
+        run_lm_fit: bool | None = None,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine VoigtFit QSO/CGM/DLA multi-component fitting (`POST /api/toolkits/voigtfit/run`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        if preset_id is not None:
+            body["preset_id"] = preset_id
+        if z_sys is not None:
+            body["z_sys"] = z_sys
+        if resolving_power is not None:
+            body["resolving_power"] = resolving_power
+        if snr is not None:
+            body["snr"] = snr
+        if run_lm_fit is not None:
+            body["run_lm_fit"] = run_lm_fit
+        return self.toolkit_run("voigtfit", body)
