@@ -1851,9 +1851,19 @@ pub fn inspect_columnar_bytes(
 
         match msg_type {
             MSG_TYPE_SCHEMA => {
+                if schema.is_some() {
+                    return Err(ColumnarIpcError::CorruptFraming(
+                        "duplicate Schema message in columnar IPC stream".into(),
+                    ));
+                }
                 schema = Some(decode_schema_payload(payload)?);
             }
             MSG_TYPE_RECORD_BATCH => {
+                if batch_count >= MAX_BATCHES_PER_STREAM {
+                    return Err(ColumnarIpcError::CorruptFraming(format!(
+                        "record batch count exceeds maximum {MAX_BATCHES_PER_STREAM}"
+                    )));
+                }
                 let s = schema.as_ref().ok_or_else(|| {
                     ColumnarIpcError::CorruptFraming(
                         "encountered RecordBatch before Schema message".into(),
@@ -1862,7 +1872,14 @@ pub fn inspect_columnar_bytes(
                 let rows_needed = limit.saturating_sub(sample_rows.len());
                 let (b_rows, b_csv) =
                     inspect_batch_payload(payload, s, rows_needed, &mut sample_rows)?;
-                row_count += b_rows;
+                row_count = row_count.checked_add(b_rows).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming("cumulative row count overflow".into())
+                })?;
+                if row_count > MAX_TOTAL_ROWS {
+                    return Err(ColumnarIpcError::CorruptFraming(format!(
+                        "cumulative row count {row_count} exceeds maximum {MAX_TOTAL_ROWS}"
+                    )));
+                }
                 batch_count += 1;
                 data_csv_bytes += b_csv;
             }
@@ -2285,6 +2302,12 @@ mod tests {
                 && err.to_string().contains("duplicate Schema"),
             "expected CorruptFraming for duplicate Schema message, got {err:?}"
         );
+        let inspect_err = inspect_columnar_bytes(&crafted, 5).unwrap_err();
+        assert!(
+            matches!(inspect_err, ColumnarIpcError::CorruptFraming(_))
+                && inspect_err.to_string().contains("duplicate Schema"),
+            "expected inspect CorruptFraming for duplicate Schema message, got {inspect_err:?}"
+        );
 
         // 2. Cumulative row cap across multiple 0-column batches exceeding MAX_TOTAL_ROWS
         let mut row_bomb = Vec::new();
@@ -2308,6 +2331,12 @@ mod tests {
             matches!(err, ColumnarIpcError::CorruptFraming(_))
                 && err.to_string().contains("cumulative row count"),
             "expected CorruptFraming for cumulative row cap, got {err:?}"
+        );
+        let inspect_err = inspect_columnar_bytes(&row_bomb, 5).unwrap_err();
+        assert!(
+            matches!(inspect_err, ColumnarIpcError::CorruptFraming(_))
+                && inspect_err.to_string().contains("cumulative row count"),
+            "expected inspect CorruptFraming for cumulative row cap, got {inspect_err:?}"
         );
     }
 }

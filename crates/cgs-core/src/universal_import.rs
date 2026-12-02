@@ -3888,9 +3888,9 @@ pub fn convert_to_gas_snapshot(
         }
         if center_shift[0].abs() + center_shift[1].abs() + center_shift[2].abs() > 0.0 {
             for i in 0..sp.len() {
-                sp.x_kpc[i] -= center_shift[0] as f32;
-                sp.y_kpc[i] -= center_shift[1] as f32;
-                sp.z_kpc[i] -= center_shift[2] as f32;
+                sp.x_kpc[i] = finite_f32_or(sp.x_kpc[i] as f64 - center_shift[0], 0.0);
+                sp.y_kpc[i] = finite_f32_or(sp.y_kpc[i] as f64 - center_shift[1], 0.0);
+                sp.z_kpc[i] = finite_f32_or(sp.z_kpc[i] as f64 - center_shift[2], 0.0);
             }
         }
         sp
