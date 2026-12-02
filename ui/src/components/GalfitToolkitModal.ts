@@ -528,8 +528,10 @@ export class GalfitToolkitModal {
   private bridgeChecked = false;
   private resizeObserver: ResizeObserver | null = null;
   private readonly handleKeyDown = (ev: KeyboardEvent): void => {
-    if (ev.key === 'Escape' && this.isOpenFlag && !this.fullWindowMode) {
+    if (!ev.defaultPrevented && ev.key === 'Escape' && this.isOpenFlag && !this.fullWindowMode) {
       ev.preventDefault();
+      ev.stopPropagation();
+      ev.stopImmediatePropagation();
       this.close();
     }
   };

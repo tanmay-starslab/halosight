@@ -354,8 +354,10 @@ export class ArepoSublinkToolkitModal {
 
   private handleKeydown(ev: KeyboardEvent): void {
     if (!this.openFlag) return;
-    if (ev.key === 'Escape') {
+    if (!ev.defaultPrevented && ev.key === 'Escape') {
       ev.preventDefault();
+      ev.stopPropagation();
+      ev.stopImmediatePropagation();
       this.close();
       return;
     }

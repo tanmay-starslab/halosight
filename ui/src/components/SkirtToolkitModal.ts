@@ -512,8 +512,10 @@ export class SkirtToolkitModal {
     this.el.className = 'modal-backdrop skirt-backdrop';
     this.el.setAttribute('aria-hidden', 'true');
     this.onKeyDownBound = (ev: KeyboardEvent) => {
-      if (this.openFlag && ev.key === 'Escape') {
+      if (!ev.defaultPrevented && this.openFlag && ev.key === 'Escape') {
         ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation();
         this.close();
       }
     };

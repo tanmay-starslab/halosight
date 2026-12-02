@@ -302,10 +302,11 @@ export class RadioObservatoryModal {
 
   private ro: ResizeObserver | null = null;
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape' && this.openState) {
+    if (!e.defaultPrevented && e.key === 'Escape' && this.openState) {
       if (this.inspector.ds9OverlayEl.classList.contains('open')) return;
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation();
       this.close();
     }
   };

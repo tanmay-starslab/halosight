@@ -1,3 +1,4 @@
+import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import {
   API_BASE,
   castLocalSimulationSurvey,
@@ -3142,9 +3143,10 @@ export class SpectraPane {
 
   private handleWindowKeyDown(e: KeyboardEvent): void {
     if (this.zoomModal?.isOpen()) return;
+    if (e.key === 'Escape' && e.defaultPrevented) return;
     if (e.key === 'Escape' && this.salsaInfoPopoverEl && !this.salsaInfoPopoverEl.hidden) {
-      e.preventDefault();
-      e.stopPropagation();
+      if (hasOpenModalOverlay(this.salsaInfoPopoverEl)) return;
+      consumeEscapeEvent(e);
       this.salsaInfoPopoverEl.hidden = true;
       this.salsaInfoBtn?.setAttribute('aria-expanded', 'false');
       this.salsaInfoBtn?.focus();
@@ -3152,8 +3154,8 @@ export class SpectraPane {
     }
     if (this.sightlineFinderOpen) {
       if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
+        if (hasOpenModalOverlay(this.sightlineFinderPopover)) return;
+        consumeEscapeEvent(e);
         this.closeSightlineFinder();
         return;
       }
@@ -3197,21 +3199,28 @@ export class SpectraPane {
       return;
     }
     if (e.key === 'Escape') {
+      if (e.defaultPrevented || hasOpenModalOverlay()) return;
       if (this.controlsOpen) {
+        consumeEscapeEvent(e);
         this.setControlsOpen(false);
       } else if (this.xcorrPinned) {
+        consumeEscapeEvent(e);
         this.xcorrPinned = false;
         this.syncXcorrPopoverVisibility();
       } else if (this.velocityBrushDrag) {
+        consumeEscapeEvent(e);
         this.velocityBrushDrag = null;
         this.draw();
       } else if (this.viewMode === 'spectra' && this.spectraLayoutMode === 'stack' && this.caliperRange) {
+        consumeEscapeEvent(e);
         this.clearCaliper();
       } else if (selectionStore.hasActiveSubsets() || velocityBrushStore.get().active) {
+        consumeEscapeEvent(e);
         velocityBrushStore.clear();
         this.syncSelectedHighlight();
         this.draw();
       } else if (this.selectedIonId) {
+        consumeEscapeEvent(e);
         this.setSelectedIonId(null);
         this.syncInspector();
         this.syncDetectabilityIonSelection();

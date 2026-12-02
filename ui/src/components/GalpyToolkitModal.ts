@@ -559,8 +559,10 @@ export class GalpyToolkitModal {
   private statusRequestGen = 0;
 
   private readonly onKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape' && this.isOpen && !this.isPopout) {
+    if (!e.defaultPrevented && e.key === 'Escape' && this.isOpen && !this.isPopout) {
       e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
       this.close();
     }
   };

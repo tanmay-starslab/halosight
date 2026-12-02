@@ -1,5 +1,5 @@
 import { normalizeToolkitId } from '../lib/toolkitIds';
-import type { RayGeometry, ScaleId, ThemeMode } from '../types';
+import type { CosmicObject, RayGeometry, ScaleId, ThemeMode } from '../types';
 
 export type WorkspaceId = 'cgm' | 'fits' | 'spectra' | 'studio';
 
@@ -41,6 +41,7 @@ export const WORKSPACE_SYNC_CHANNEL = 'cgs-workspace-sync';
 
 export interface WorkspaceSyncPayload {
   objectId?: string;
+  nativeSnapshot?: CosmicObject;
   scale?: ScaleId;
   theme?: ThemeMode;
   colorblindSafe?: boolean;
@@ -295,6 +296,51 @@ function sanitizeSyncText(raw: string, maxLen: number): string {
     .slice(0, maxLen);
 }
 
+const VALID_OBJECT_UNITS = new Set<CosmicObject['unit']>(['AU', 'pc', 'kpc', 'Mpc']);
+
+function sanitizeNativeSnapshot(raw: unknown): CosmicObject | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.id !== 'string' || typeof r.name !== 'string') return undefined;
+  const id = sanitizeSyncText(r.id, MAX_SYNC_OBJECT_ID_LEN);
+  const name = sanitizeSyncText(r.name, 160);
+  if (!id || !name) return undefined;
+  if (!isValidScale(r.scale)) return undefined;
+  const unit = typeof r.unit === 'string' && VALID_OBJECT_UNITS.has(r.unit as CosmicObject['unit'])
+    ? (r.unit as CosmicObject['unit'])
+    : 'kpc';
+  const redshift = Number(r.redshift);
+  const boxSize = Number(r.boxSize);
+  const cells = Number(r.cells);
+  if (!Number.isFinite(redshift) || !Number.isFinite(boxSize) || !Number.isFinite(cells)) {
+    return undefined;
+  }
+  const obj: CosmicObject = {
+    id,
+    name,
+    scale: r.scale,
+    suite: typeof r.suite === 'string' ? sanitizeSyncText(r.suite, 80) : 'Local HDF5',
+    redshift,
+    massLabel: typeof r.massLabel === 'string' ? sanitizeSyncText(r.massLabel, 80) : '',
+    boxSize,
+    unit,
+    cells,
+  };
+  if (typeof r.rawId === 'string') obj.rawId = sanitizeSyncText(r.rawId, MAX_SYNC_OBJECT_ID_LEN);
+  if (typeof r.hdf5Path === 'string') {
+    const cleanedPath = sanitizeSyncText(r.hdf5Path, MAX_SYNC_FITS_PATH_LEN);
+    if (cleanedPath) obj.hdf5Path = cleanedPath;
+  }
+  if (typeof r.isNativeBenchmark === 'boolean') obj.isNativeBenchmark = r.isNativeBenchmark;
+  if (typeof r.m200c === 'number' && Number.isFinite(r.m200c)) obj.m200c = r.m200c;
+  if (typeof r.mstar === 'number' && Number.isFinite(r.mstar)) obj.mstar = r.mstar;
+  if (typeof r.r200c === 'number' && Number.isFinite(r.r200c)) obj.r200c = r.r200c;
+  if (typeof r.sfr === 'number' && Number.isFinite(r.sfr)) obj.sfr = r.sfr;
+  if (typeof r.central === 'boolean') obj.central = r.central;
+  if (typeof r.nRays === 'number' && Number.isFinite(r.nRays)) obj.nRays = r.nRays;
+  return obj;
+}
+
 export function sanitizeSyncPayload(raw: unknown): WorkspaceSyncPayload | null {
   if (!raw || typeof raw !== 'object') return null;
   const src = raw as Record<string, unknown>;
@@ -307,6 +353,11 @@ export function sanitizeSyncPayload(raw: unknown): WorkspaceSyncPayload | null {
       out.objectId = cleanedObjectId;
       hasAny = true;
     }
+  }
+  const nativeSnapshot = sanitizeNativeSnapshot(src.nativeSnapshot);
+  if (nativeSnapshot) {
+    out.nativeSnapshot = nativeSnapshot;
+    hasAny = true;
   }
   if (isValidScale(src.scale)) {
     out.scale = src.scale;
