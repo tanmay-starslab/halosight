@@ -7,6 +7,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export type NeutronStarTabId = 'tov' | 'interior' | 'pulsar' | 'radio';
 export type EosPresetId = 'sly4' | 'ap4' | 'mpa1' | 'h4' | 'dd2';
 
@@ -201,9 +202,6 @@ export interface NeutronStarModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace";
 
 interface PlotTheme {
   isLight: boolean;

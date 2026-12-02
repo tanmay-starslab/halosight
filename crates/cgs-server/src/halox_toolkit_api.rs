@@ -1,0 +1,151 @@
+//! Axum HTTP handlers for the Dual-Engine halox Differentiable Halo Mass Function,
+//! Bias & Cosmological Sensitivity Studio (`fkeruzore/halox`):
+//! - `GET /api/toolkits/halox/status`: Dual-Engine local bridge probe reporting native
+//!   Rust forward-mode autodiff engine readiness and optional local Python `jax` / `halox` availability.
+//! - `POST /api/toolkits/halox/run`: Computes Tinker+08/10 HMF `dn/dlnM`, Tinker+10 linear halo
+//!   bias `b(M, z)`, Eisenstein-Hu `P(k)` & `sigma(M, z)`, Diemer-Joyce / Dutton-Maccio `c(M, z)`,
+//!   and analytic forward-mode sensitivities `d(ln dn/dlnM)/d(sigma8, Omega_m)` mirroring JAX autodiff.
+
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use cgs_core::halox_toolkit::{
+    detect_local_halox_bridge, run_halox_toolkit, HaloxToolkitRequest, HaloxToolkitResult,
+};
+
+/// `GET /api/toolkits/halox/status`
+pub async fn halox_status_handler() -> Response {
+    let res = tokio::task::spawn_blocking(detect_local_halox_bridge).await;
+    match res {
+        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("halox bridge probe failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/toolkits/halox/run`
+pub async fn halox_run_handler(Json(req): Json<HaloxToolkitRequest>) -> Response {
+    let res = tokio::task::spawn_blocking(move || -> Result<HaloxToolkitResult, String> {
+        run_halox_toolkit(&req)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("halox worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{build_router, AppState};
+    use axum::{
+        body::Body,
+        http::{header, Request, StatusCode},
+    };
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn api_toolkits_halox_run_and_status_succeed() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-halox-api-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = build_router(state);
+
+        // 1. POST /api/toolkits/halox/run with cluster survey preset parameters
+        let body_json = serde_json::json!({
+            "preset_id": "cluster_survey_z05",
+            "omega_m": 0.3153,
+            "omega_b": 0.0493,
+            "h": 0.6736,
+            "sigma8": 0.8111,
+            "n_s": 0.9649,
+            "redshift": 0.5,
+            "log10_m_min": 12.5,
+            "log10_m_max": 15.5,
+            "mdef": "500c",
+            "hmf_model": "tinker10",
+            "conc_model": "diemer19",
+            "include_bao": true,
+            "n_mass_bins": 48
+        });
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/halox/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body_json.to_string()))
+            .unwrap();
+
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["preset_id"], "cluster_survey_z05");
+        assert_eq!(val["mass_points"].as_array().unwrap().len(), 48);
+        assert!(val["power_spectrum"].as_array().unwrap().len() >= 32);
+        assert!(val["summary"]["dln_hmf_dsigma8_at_1e14"]
+            .as_f64()
+            .unwrap()
+            .is_finite());
+        assert!(val["run_halox_py"].as_str().unwrap().contains("jax.jacfwd"));
+        assert!(val["bibtex"].as_str().unwrap().contains("Tinker2008HMF"));
+
+        // 2. Invalid out-of-bounds and unsafe preset_id return 400 BAD_REQUEST
+        for invalid_body in [
+            serde_json::json!({ "sigma8": 9.9 }),
+            serde_json::json!({ "omega_m": 0.04, "omega_b": 0.05 }),
+            serde_json::json!({ "preset_id": "bad\"\"\"\nimport os" }),
+            serde_json::json!({ "log10_m_min": 14.0, "log10_m_max": 14.1 }),
+        ] {
+            let bad_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkits/halox/run")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(invalid_body.to_string()))
+                .unwrap();
+            let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+            assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // 3. GET /api/toolkits/halox/status returns native + optional bridge status without raw host paths
+        let status_req = Request::builder()
+            .method("GET")
+            .uri("/api/toolkits/halox/status")
+            .body(Body::empty())
+            .unwrap();
+        let status_resp = app.oneshot(status_req).await.unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
+        let status_val: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
+        assert_eq!(status_val["native_available"], true);
+        assert!(status_val.get("python_executable").is_none());
+        assert!(status_val["install_command"]
+            .as_str()
+            .unwrap()
+            .contains("halox"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

@@ -7,6 +7,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { downloadTextFile } from '../lib/exportUtils';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export type ShocksModalTab = 'shocks' | 'rps' | 'cavities';
 export type ShocksPresetId = 'active' | 'demo_icm_merger' | 'demo_cgm_outflow';
 export type RpsPresetId = 'active' | 'demo_jellyfish';
@@ -145,9 +146,6 @@ export interface ShocksCavitiesModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
 const CMAP_MAGMA: readonly RgbStop[] = [
   [8, 6, 20],

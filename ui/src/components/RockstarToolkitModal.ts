@@ -5,6 +5,7 @@ import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import { UI_SANS } from '../utils/typography';
 
 export type RockstarMassDef = 'vir' | 'm200c' | 'm500c' | 'm200b';
 
@@ -186,8 +187,6 @@ export interface RockstarToolkitModalOptions {
 type RockstarTab = 'phase' | 'shmf' | 'mah' | 'catalog';
 type ExportKind = 'cfg' | 'sh' | 'py' | 'bib';
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 const HALO_PALETTE = [
   '#38bdf8',
   '#f97316',
@@ -443,7 +442,7 @@ function injectRockstarToolkitStyles(): void {
       border: 1px solid rgba(148, 163, 184, 0.18);
       border-radius: 8px;
       color: #cbd5e1;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-family: var(--font-mono);
       font-size: 11.5px;
       line-height: 1.45;
       max-height: 210px;

@@ -79,9 +79,8 @@ import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 const C_KMS = 299792.458;
-const UI_SANS = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif';
-const UI_MONO = 'ui-monospace, "SF Mono", Menlo, monospace';
 const FWHM_TO_SIGMA = 1 / 2.35482;
 const SIGMA0 = 0.02654008;
 const SQPI = Math.sqrt(Math.PI);

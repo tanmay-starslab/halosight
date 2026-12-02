@@ -40,9 +40,15 @@ export type LabHubActionKey =
   | 'onOpenTridentYtToolkit'
   | 'onOpenSwiftToolkit'
   | 'onOpenHalotoolsToolkit'
+  | 'onOpenHaloxToolkit'
   | 'onOpenGalpyToolkit'
+  | 'onOpenGalaxToolkit'
+  | 'onOpenMsaexpToolkit'
+  | 'onOpenPyigmToolkit'
+  | 'onOpenPianistpyToolkit'
   | 'onOpenLinetoolsToolkit'
   | 'onOpenRascasToolkit'
+  | 'onOpenThorToolkit'
   | 'onOpenScalingExplorer'
   | 'onOpenIfuViewer'
   | 'onOpenFrbTomography'
@@ -315,6 +321,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['yt', 'trident', 'salsa', 'turk', 'hummels', 'boyd', 'light ray', 'tng', 'fire', 'eagle', 'simba', 'enzo', 'ramses', 'swift'],
   },
   {
+    id: 'pyigm',
+    actionKey: 'onOpenPyigmToolkit',
+    title: 'pyigm IGM & CGM Statistics Studio',
+    description: 'H I CDDF f(N_HI, X), pLLS/LLS/DLA incidence l(z), Worseck+14 mean free path, and CGM covering fraction.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['pyigm', 'igm', 'cgm', 'cddf', 'lls', 'plls', 'dla', 'mean free path', 'worseck', 'inoue', 'prochaska', 'cos-halos', 'covering fraction'],
+  },
+  {
     id: 'swift',
     actionKey: 'onOpenSwiftToolkit',
     title: 'SWIFT / swiftsimio SPH Studio',
@@ -333,6 +348,42 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['galpy', 'gala', 'bovy', 'price-whelan', 'orbit', 'staeckel', 'action', 'jacobi', 'stream', 'fardal', 'gd-1', 'pal5', 'bar'],
   },
   {
+    id: 'galax',
+    actionKey: 'onOpenGalaxToolkit',
+    title: 'galax Differentiable Dynamics Studio',
+    description: 'Symplectic Yoshida4/Leapfrog Milky Way orbits, Chen+25/Fardal+15 streams, and forward-mode gradients.',
+    category: 'galaxy-ism',
+    icon: 'compare',
+    keywords: ['galax', 'jax', 'autodiff', 'jacfwd', 'yoshida4', 'leapfrog', 'symplectic', 'chen25', 'fardal15', 'tidal stream', 'nfw', 'gradient'],
+  },
+  {
+    id: 'halox',
+    actionKey: 'onOpenHaloxToolkit',
+    title: 'halox Differentiable HMF Studio',
+    description: 'Differentiable Tinker+08/10 HMF, linear bias b(M, z), c(M, z), and autodiff sigma8/Omega_m sensitivities.',
+    category: 'cosmology-exoplanets',
+    icon: 'compare',
+    keywords: ['halox', 'jax', 'autodiff', 'hmf', 'tinker08', 'tinker10', 'bias', 'concentration', 'diemer19', 'dutton14', 'sigma8', 'omega_m', 'sensitivity'],
+  },
+  {
+    id: 'msaexp',
+    actionKey: 'onOpenMsaexpToolkit',
+    title: 'msaexp JWST NIRSpec MSA Studio',
+    description: 'PRISM/G140M/G235M/G395M 1D optimal extraction, wavelength-dependent LSF, z = 0 to 15 template fitting, and Balmer E(B-V).',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['msaexp', 'jwst', 'nirspec', 'msa', 'prism', 'g140m', 'g235m', 'g395m', 'z_spec', 'redshift', 'balmer', 'brammer', 'oiii', 'lya'],
+  },
+  {
+    id: 'pianistpy',
+    actionKey: 'onOpenPianistpyToolkit',
+    title: 'PIANISTpy Anisotropic Halo IC Studio',
+    description: 'Osipkov-Merritt & Cuddeford equilibrium halos, Eddington DF f(E,L), LOS dispersion, and seeded N-body ICs.',
+    category: 'galaxy-ism',
+    icon: 'compare',
+    keywords: ['pianistpy', 'anisotropy', 'osipkov-merritt', 'cuddeford', 'eddington', 'n-body', 'ic', 'virial', 'jeans', 'nfw', 'hernquist', 'dehnen', 'plummer'],
+  },
+  {
     id: 'linetools',
     actionKey: 'onOpenLinetoolsToolkit',
     title: 'linetools CGM Absorption Studio',
@@ -349,6 +400,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['rascas', 'colt', 'mcrt', 'lya', 'lyman-alpha', 'mgii', 'civ', 'muse', 'kcwi', 'ifu', 'escape fraction', 'cgm halo'],
+  },
+  {
+    id: 'thor',
+    actionKey: 'onOpenThorToolkit',
+    title: 'THOR Voronoi MCRT Studio',
+    description: 'Byrohl & Nelson (2023) Voronoi Monte Carlo radiative transfer for Ly-α, Mg II, and C IV halos with core-skipping and SB(r) profiles.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['thor', 'byrohl', 'nelson', 'voronoi', 'mcrt', 'lya', 'lyman', 'mgii', 'civ', 'resonant', 'radiative transfer', 'f_esc', 'surface brightness'],
   },
   {
     id: 'camels-suite',

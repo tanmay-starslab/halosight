@@ -28,11 +28,13 @@ pub mod fits_export_api;
 pub mod frb_api;
 pub mod galactic_dynamics_api;
 pub mod galaxy_props_api;
+pub mod galax_toolkit_api;
 pub mod galpy_toolkit_api;
 pub mod gizmo_fire_toolkit_api;
 pub mod grb_afterglow_api;
 pub mod gw_smbh_api;
 pub mod habitability_api;
+pub mod halox_toolkit_api;
 pub mod history_api;
 pub mod igm_eor_api;
 pub mod interop_api;
@@ -41,6 +43,7 @@ pub mod jwst_nebular_api;
 pub mod lensing_api;
 pub mod lenstronomy_toolkit_api;
 pub mod linetools_toolkit_api;
+pub mod thor_toolkit_api;
 pub mod live_rpc;
 pub mod local_viz;
 pub mod lss_bao_api;
@@ -53,16 +56,19 @@ pub mod mhd_api;
 pub mod ml_phase_space_api;
 pub mod mock_sps_api;
 pub mod morph_env_api;
+pub mod msaexp_toolkit_api;
 pub mod nebular_sed_api;
 pub mod neutron_star_api;
 pub mod obs_api;
 pub mod obs_archive_api;
 pub mod outflows_api;
 pub mod pdr_astrochem_api;
+pub mod pianistpy_toolkit_api;
 pub mod perf_api;
 pub mod phoebe_toolkit_api;
 pub mod project_api;
 pub mod proto_disk_api;
+pub mod pyigm_toolkit_api;
 pub mod pynbody_toolkit_api;
 pub mod security;
 pub mod pyneb_toolkit_api;
@@ -1553,6 +1559,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/halotools/run",
             post(halotools_toolkit_api::halotools_run_handler),
         )
+        // External Astronomy Toolkits: halox Differentiable HMF, Bias & Sensitivity Studio (fkeruzore/halox)
+        .route(
+            "/api/toolkits/halox/status",
+            get(halox_toolkit_api::halox_status_handler),
+        )
+        .route(
+            "/api/toolkits/halox/run",
+            post(halox_toolkit_api::halox_run_handler),
+        )
         // External Astronomy Toolkits: galpy / gala Galactic Potential & Action-Angle Studio
         .route(
             "/api/toolkits/galpy-gala/status",
@@ -1562,6 +1577,24 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/galpy-gala/run",
             post(galpy_toolkit_api::galpy_run_handler),
         )
+        // External Astronomy Toolkits: galax (GalacticDynamics/galax) Differentiable Galactic Dynamics
+        .route(
+            "/api/toolkits/galax/status",
+            get(galax_toolkit_api::galax_status_handler),
+        )
+        .route(
+            "/api/toolkits/galax/run",
+            post(galax_toolkit_api::galax_run_handler),
+        )
+        // External Astronomy Toolkits: PIANISTpy Anisotropic Phase-Space Halo & N-Body IC Studio
+        .route(
+            "/api/toolkits/pianistpy/status",
+            get(pianistpy_toolkit_api::pianistpy_status_handler),
+        )
+        .route(
+            "/api/toolkits/pianistpy/run",
+            post(pianistpy_toolkit_api::pianistpy_run_handler),
+        )
         // GIZMO / FIRE-2 Feedback & Outflow Analysis Studio (Hopkins 2015, Wetzel+23)
         .route(
             "/api/toolkits/gizmo-fire/status",
@@ -1570,6 +1603,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/gizmo-fire/run",
             post(gizmo_fire_toolkit_api::gizmo_fire_run_handler),
+        )
+        // Dual-Engine msaexp JWST NIRSpec MSA Spectroscopy & Redshift Studio (Brammer 2022)
+        .route(
+            "/api/toolkits/msaexp/status",
+            get(msaexp_toolkit_api::msaexp_status_handler),
+        )
+        .route(
+            "/api/toolkits/msaexp/run",
+            post(msaexp_toolkit_api::msaexp_run_handler),
         )
         // Dual-Engine linetools UV/Optical CGM Absorption Line Studio (Prochaska+17, Morton 03, Cashman+17)
         .route(
@@ -1597,6 +1639,24 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/rascas/run",
             post(rascas_toolkit_api::rascas_run_handler),
+        )
+        // Dual-Engine THOR Voronoi Monte Carlo Radiative Transfer Studio (Byrohl & Nelson 2023)
+        .route(
+            "/api/toolkits/thor/status",
+            get(thor_toolkit_api::thor_status_handler),
+        )
+        .route(
+            "/api/toolkits/thor/run",
+            post(thor_toolkit_api::thor_run_handler),
+        )
+        // pyigm IGM/CGM H I CDDF, Incidence, Covering Fraction & Mean Free Path Studio
+        .route(
+            "/api/toolkits/pyigm/status",
+            get(pyigm_toolkit_api::pyigm_status_handler),
+        )
+        .route(
+            "/api/toolkits/pyigm/run",
+            post(pyigm_toolkit_api::pyigm_run_handler),
         )
         // Broadband SED Bayesian MCMC Fitter Lab
         .route("/api/sed-fitter/run", post(sed_fitter_api::sed_fitter_run_handler))

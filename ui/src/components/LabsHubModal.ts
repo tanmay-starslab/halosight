@@ -678,7 +678,7 @@ export class LabsHubModal {
                 data-action="open-toolkit"
                 data-toolkit-id="${escapeHtml(spec.id)}"
               >
-                <span class="labs-hub-toolkit-icon" aria-hidden="true">${getToolkitGlassIcon(spec.id, 30)}</span>
+                <span class="labs-hub-toolkit-icon" aria-hidden="true">${getToolkitGlassIcon(spec.id, 42)}</span>
                 <span class="labs-hub-toolkit-heading">
                   <span class="labs-hub-toolkit-name">${escapeHtml(spec.name)}</span>
                   <span class="labs-hub-toolkit-domain">${escapeHtml(spec.domainLabel)}</span>
@@ -784,10 +784,10 @@ export class LabsHubModal {
     this.gridEl.innerHTML = visible
       .map((entry) => {
         const isGlassToolkit = hasToolkitGlassIcon(entry.id);
-        const labGlassIcon = isGlassToolkit ? null : getLabGlassIcon(entry.id, 28, 'hub');
+        const labGlassIcon = isGlassToolkit ? null : getLabGlassIcon(entry.id, 40, 'hub');
         const iconMarkup = isGlassToolkit
-          ? getToolkitGlassIcon(entry.id, 26)
-          : (labGlassIcon ?? iconSvg(entry.icon, 16));
+          ? getToolkitGlassIcon(entry.id, 40)
+          : (labGlassIcon ?? iconSvg(entry.icon, 20));
         const iconClass = isGlassToolkit
           ? 'labs-hub-card-icon is-glass-toolkit'
           : `labs-hub-card-icon${labGlassIcon ? ' is-glass' : ''}`;

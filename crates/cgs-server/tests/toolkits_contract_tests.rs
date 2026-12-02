@@ -103,6 +103,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             default_payload: empty_object,
         },
         ToolkitContractSpec {
+            name: "galax",
+            discovery_route: "/api/toolkits/galax/status",
+            run_route: "/api/toolkits/galax/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
             name: "galfit",
             discovery_route: "/api/toolkits/galfit/status",
             run_route: "/api/toolkits/galfit/run",
@@ -127,6 +133,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             default_payload: empty_object,
         },
         ToolkitContractSpec {
+            name: "halox",
+            discovery_route: "/api/toolkits/halox/status",
+            run_route: "/api/toolkits/halox/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
             name: "lenstronomy",
             discovery_route: "/api/toolkits/lenstronomy/status",
             run_route: "/api/toolkits/lenstronomy/run",
@@ -145,6 +157,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             default_payload: empty_object,
         },
         ToolkitContractSpec {
+            name: "msaexp",
+            discovery_route: "/api/toolkits/msaexp/status",
+            run_route: "/api/toolkits/msaexp/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
             name: "phoebe",
             discovery_route: "/api/toolkits/phoebe/status",
             run_route: "/api/toolkits/phoebe/run",
@@ -160,6 +178,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             name: "prospector",
             discovery_route: "/api/toolkits/prospector/bridge",
             run_route: "/api/toolkits/prospector/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "pyigm",
+            discovery_route: "/api/toolkits/pyigm/status",
+            run_route: "/api/toolkits/pyigm/run",
             default_payload: empty_object,
         },
         ToolkitContractSpec {
@@ -217,6 +241,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             default_payload: empty_object,
         },
         ToolkitContractSpec {
+            name: "thor",
+            discovery_route: "/api/toolkits/thor/status",
+            run_route: "/api/toolkits/thor/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
             name: "trident-yt",
             discovery_route: "/api/toolkits/trident-yt/status",
             run_route: "/api/toolkits/trident-yt/run",
@@ -238,6 +268,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             name: "xspec",
             discovery_route: "/api/toolkits/xspec/status",
             run_route: "/api/toolkits/xspec/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "pianistpy",
+            discovery_route: "/api/toolkits/pianistpy/status",
+            run_route: "/api/toolkits/pianistpy/run",
             default_payload: empty_object,
         },
     ]
@@ -396,7 +432,7 @@ fn audit_finite_scientific_json(route: &str, value: &Value, path: &str) -> usize
 async fn toolkits_discovery_endpoints_return_200_json_without_host_path_leaks() {
     let (app, cache_dir) = build_test_app("discovery", None);
     let toolkits = all_toolkits();
-    assert_eq!(toolkits.len(), 33, "expected all 33 merged Dual-Engine toolkits");
+    assert_eq!(toolkits.len(), 39, "expected all 39 merged Dual-Engine toolkits");
 
     for tk in &toolkits {
         let (status, raw) = send_raw_request(

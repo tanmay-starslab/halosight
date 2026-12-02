@@ -1,0 +1,1672 @@
+//! Dual-Engine msaexp JWST NIRSpec MSA Spectroscopy & Redshift Fitting Studio
+//! (Brammer 2022, Zenodo, gbrammer/msaexp; Jakobsen et al. 2022, A&A, 661, A80;
+//! Ferruit et al. 2022, A&A, 661, A81).
+//!
+//! Provides a self-contained, physically authentic native Rust JWST NIRSpec MSA
+//! spectroscopy engine paired with canonical `run_msaexp.py` script export,
+//! BibTeX citations, and a safe, cached, bounded-timeout local Python `msaexp`
+//! bridge probe via `subprocess_probe`:
+//!
+//! - **JWST NIRSpec MSA Grating Dispersion & Wavelength-Dependent LSF `R(lambda)`**:
+//!   PRISM/CLEAR (`0.60-5.30 um`), G140M/F100LP (`0.97-1.88 um`),
+//!   G235M/F170LP (`1.66-3.17 um`), and G395M/F290LP (`2.87-5.27 um`) with
+//!   compact-source shutter LSF scaling (`lsf_scale`).
+//! - **2D MSA Trace Simulation & Horne (1986) 1D Optimal Extraction**:
+//!   Synthesizes a 2D rectified cross-dispersion trace and performs inverse-variance
+//!   optimal 1D spectral extraction (or ingests user-supplied 1D spectra).
+//! - **Continuum + Emission-Line Spline/Gaussian Joint Template Fitting (`z = 0..15`)**:
+//!   Jointly fits a smooth B-spline continuum (with IGM Gunn-Peterson Ly-alpha
+//!   break attenuation) and LSF-convolved nebular emission lines (Ly-alpha, [OII],
+//!   H-beta, [OIII]4959/5007, H-alpha, [NII], [SII], Pa-alpha) across `z_min..z_max`,
+//!   yielding `z_spec`, normalized `p(z)` posterior, Balmer decrement `E(B-V)`, and
+//!   a full emission-line flux / EW / SNR table.
+
+use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Speed of light in `km/s`.
+const C_KMS: f64 = 299_792.458;
+/// Speed of light in `Angstrom/s` (used for f_nu [uJy] <-> f_lambda [erg/s/cm^2/A]).
+const C_ANGSTROM_S: f64 = 2.997_924_58e18;
+/// FWHM = 2 * sqrt(2 * ln 2) * sigma.
+const FWHM_TO_SIGMA: f64 = 2.354_820_045_030_949_3;
+/// Intrinsic Case B Balmer ratio H-alpha / H-beta (T_e = 10^4 K, n_e = 100 cm^-3).
+const BALMER_INTRINSIC_HA_HB: f64 = 2.86;
+/// CCM89 (R_V = 3.1) differential attenuation k(H-beta) - k(H-alpha) = 3.609 - 2.535.
+const CCM89_K_HB_MINUS_K_HA: f64 = 1.074;
+
+const MAX_PRESET_ID_LEN: usize = 64;
+const MAX_CUSTOM_POINTS: usize = 4_096;
+const MIN_CUSTOM_POINTS: usize = 16;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, MsaexpBridgeStatus)>>> = OnceLock::new();
+
+/// JWST NIRSpec MSA disperser / filter combination.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NirspecGrating {
+    #[default]
+    PrismClear,
+    G140mF100lp,
+    G235mF170lp,
+    G395mF290lp,
+}
+
+impl NirspecGrating {
+    /// Canonical STScI disperser/filter label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PrismClear => "PRISM/CLEAR",
+            Self::G140mF100lp => "G140M/F100LP",
+            Self::G235mF170lp => "G235M/F170LP",
+            Self::G395mF290lp => "G395M/F290LP",
+        }
+    }
+
+    /// Canonical snake_case slug.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::PrismClear => "prism_clear",
+            Self::G140mF100lp => "g140m_f100lp",
+            Self::G235mF170lp => "g235m_f170lp",
+            Self::G395mF290lp => "g395m_f290lp",
+        }
+    }
+
+    /// Wavelength coverage `[lambda_min_um, lambda_max_um]` in microns.
+    pub fn wave_bounds_um(self) -> (f64, f64) {
+        match self {
+            Self::PrismClear => (0.60, 5.30),
+            Self::G140mF100lp => (0.97, 1.88),
+            Self::G235mF170lp => (1.66, 3.17),
+            Self::G395mF290lp => (2.87, 5.27),
+        }
+    }
+
+    /// Nominal pixel count across the NIRSpec MSA detector for this disperser.
+    pub fn n_pixels(self) -> usize {
+        match self {
+            Self::PrismClear => 380,
+            Self::G140mF100lp => 520,
+            Self::G235mF170lp => 520,
+            Self::G395mF290lp => 520,
+        }
+    }
+
+    /// Parse a grating identifier case-insensitively (e.g. `prism`, `PRISM/CLEAR`, `g235m`).
+    pub fn from_str_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "prism" | "prism_clear" | "prism/clear" | "prism-clear" => Some(Self::PrismClear),
+            "g140m" | "g140m_f100lp" | "g140m/f100lp" | "g140m-f100lp" => Some(Self::G140mF100lp),
+            "g235m" | "g235m_f170lp" | "g235m/f170lp" | "g235m-f170lp" => Some(Self::G235mF170lp),
+            "g395m" | "g395m_f290lp" | "g395m/f290lp" | "g395m-f290lp" => Some(Self::G395mF290lp),
+            _ => None,
+        }
+    }
+}
+
+/// Evaluate the wavelength-dependent JWST NIRSpec MSA spectral resolving power
+/// `R(lambda) = lambda / FWHM_LSF(lambda)` for a given grating and compact-source
+/// shutter scaling factor `lsf_scale` (`1.0` = uniform illumination JDox curve;
+/// `1.3-1.8` = compact point-source under-filling the 0.20" MSA shutter).
+pub fn nirspec_lsf_r(grating: NirspecGrating, wave_um: f64, lsf_scale: f64) -> f64 {
+    let w = wave_um.clamp(0.55, 5.5);
+    let r_base = match grating {
+        // Piecewise smooth approximation to JDox NIRSpec PRISM/CLEAR R(lambda):
+        // ~100 at 0.6 um, minimum ~31 near 1.15 um, rising smoothly to ~300 at 5.0 um.
+        NirspecGrating::PrismClear => {
+            if w < 1.15 {
+                31.0 + 69.0 * ((1.15 - w) / 0.55).powf(1.65)
+            } else {
+                31.0 + 275.0 * ((w - 1.15) / 3.95).powf(1.42)
+            }
+        }
+        // Medium-resolution gratings: R ~ 1000 * (lambda / lambda_ref)
+        NirspecGrating::G140mF100lp => 1000.0 * (w / 1.40),
+        NirspecGrating::G235mF170lp => 1000.0 * (w / 2.35),
+        NirspecGrating::G395mF290lp => 1000.0 * (w / 3.95),
+    };
+    (r_base * lsf_scale).max(15.0)
+}
+
+/// Generate the native JWST NIRSpec MSA wavelength grid in microns for `grating`.
+pub fn nirspec_wave_grid_um(grating: NirspecGrating) -> Vec<f64> {
+    let (wmin, wmax) = grating.wave_bounds_um();
+    let n = grating.n_pixels();
+    match grating {
+        NirspecGrating::PrismClear => {
+            // Non-linear PRISM dispersion: integrate dlambda ~ lambda / (2.2 * R(lambda))
+            let mut raw = Vec::with_capacity(n);
+            let mut w = wmin;
+            raw.push(w);
+            for _ in 1..n {
+                let r = nirspec_lsf_r(grating, w, 1.0);
+                let dw = (w / (2.2 * r)).max(0.0025);
+                w += dw;
+                raw.push(w);
+            }
+            let last = *raw.last().unwrap_or(&wmax);
+            let span = (last - wmin).max(1e-6);
+            raw.into_iter()
+                .map(|val| wmin + (val - wmin) * (wmax - wmin) / span)
+                .collect()
+        }
+        _ => {
+            // Medium-resolution gratings have nearly linear dispersion in wavelength
+            (0..n)
+                .map(|i| wmin + (wmax - wmin) * (i as f64) / ((n - 1) as f64))
+                .collect()
+        }
+    }
+}
+
+/// Canonical rest-frame nebular emission line definition.
+#[derive(Debug, Clone, Copy)]
+struct EmissionLineSpec {
+    name: &'static str,
+    label: &'static str,
+    rest_wave_um: f64,
+    /// Fiducial relative line luminosity (normalized to H-alpha = 1.0) for mock synthesis.
+    fiducial_rel_flux: f64,
+}
+
+const EMISSION_LINES: [EmissionLineSpec; 9] = [
+    EmissionLineSpec {
+        name: "lya",
+        label: "Ly-alpha",
+        rest_wave_um: 0.121_567,
+        fiducial_rel_flux: 0.45,
+    },
+    EmissionLineSpec {
+        name: "oii_3727",
+        label: "[OII]3727",
+        rest_wave_um: 0.372_848,
+        fiducial_rel_flux: 0.42,
+    },
+    EmissionLineSpec {
+        name: "hbeta",
+        label: "H-beta",
+        rest_wave_um: 0.486_268,
+        fiducial_rel_flux: 0.35,
+    },
+    EmissionLineSpec {
+        name: "oiii_4959",
+        label: "[OIII]4959",
+        rest_wave_um: 0.496_030,
+        fiducial_rel_flux: 0.58,
+    },
+    EmissionLineSpec {
+        name: "oiii_5007",
+        label: "[OIII]5007",
+        rest_wave_um: 0.500_824,
+        fiducial_rel_flux: 1.72,
+    },
+    EmissionLineSpec {
+        name: "halpha",
+        label: "H-alpha",
+        rest_wave_um: 0.656_461,
+        fiducial_rel_flux: 1.00,
+    },
+    EmissionLineSpec {
+        name: "nii_6583",
+        label: "[NII]6583",
+        rest_wave_um: 0.658_527,
+        fiducial_rel_flux: 0.18,
+    },
+    EmissionLineSpec {
+        name: "sii_6716",
+        label: "[SII]6716",
+        rest_wave_um: 0.672_548,
+        fiducial_rel_flux: 0.14,
+    },
+    EmissionLineSpec {
+        name: "pa_alpha",
+        label: "Pa-alpha",
+        rest_wave_um: 1.875_610,
+        fiducial_rel_flux: 0.16,
+    },
+];
+
+/// Input request for `POST /api/toolkits/msaexp/run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MsaexpToolkitRequest {
+    /// Preset identifier (`jades_gs_z14`, `gn_z11`, `glass_z7_oiii`, `ceers_z2_balmer`, `cosmos_z08_pa_alpha`, or `custom`).
+    pub preset_id: String,
+    /// JWST NIRSpec MSA grating / filter combination.
+    pub grating: NirspecGrating,
+    /// True redshift used when synthesizing a mock JWST NIRSpec MSA observation (`0.05..=15.0`).
+    pub true_redshift: f64,
+    /// Redshift grid lower bound for template fitting (`0.0..=14.9`).
+    pub z_min: f64,
+    /// Redshift grid upper bound for template fitting (`0.1..=15.0`).
+    pub z_max: f64,
+    /// Continuum signal-to-noise ratio per pixel in synthetic mode (`2.0..=200.0`).
+    pub snr_continuum: f64,
+    /// Continuum flux normalization in microJanskys (`0.05..=500.0`).
+    pub continuum_ujy: f64,
+    /// Emission-line equivalent width scale factor (`0.0..=10.0`; `1.0` = typical star-forming galaxy).
+    pub line_strength: f64,
+    /// Nebular dust reddening `E(B-V)` in magnitudes (`0.0..=2.0`) applied via CCM89 attenuation.
+    pub dust_ebv: f64,
+    /// Intrinsic nebular velocity dispersion `sigma_v` in `km/s` (`10.0..=600.0`).
+    pub velocity_disp_kms: f64,
+    /// Compact-source NIRSpec MSA LSF resolution scale (`0.5..=2.5`, default `1.3`).
+    pub lsf_scale: f64,
+    /// Number of continuum B-spline knots (`3..=12`, default `6`).
+    pub n_spline: usize,
+    /// Deterministic PRNG seed for reproducible mock observations.
+    pub seed: u64,
+    /// Optional custom 1D observed wavelength array in microns (overrides mock synthesis when provided).
+    pub custom_wave_um: Option<Vec<f64>>,
+    /// Optional custom 1D flux density array in microJanskys.
+    pub custom_flux_ujy: Option<Vec<f64>>,
+    /// Optional custom 1D 1-sigma flux uncertainty array in microJanskys.
+    pub custom_err_ujy: Option<Vec<f64>>,
+}
+
+impl Default for MsaexpToolkitRequest {
+    fn default() -> Self {
+        Self {
+            preset_id: "glass_z7_oiii".to_string(),
+            grating: NirspecGrating::PrismClear,
+            true_redshift: 7.20,
+            z_min: 0.1,
+            z_max: 15.0,
+            snr_continuum: 18.0,
+            continuum_ujy: 0.45,
+            line_strength: 1.6,
+            dust_ebv: 0.12,
+            velocity_disp_kms: 85.0,
+            lsf_scale: 1.3,
+            n_spline: 6,
+            seed: 42,
+            custom_wave_um: None,
+            custom_flux_ujy: None,
+            custom_err_ujy: None,
+        }
+    }
+}
+
+/// Single wavelength sample of the 1D optimally extracted spectrum and best-fit model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MsaexpSpectrumPoint {
+    pub wave_um: f64,
+    pub flux_ujy: f64,
+    pub err_ujy: f64,
+    pub model_ujy: f64,
+    pub continuum_ujy: f64,
+    pub lsf_r: f64,
+    pub lsf_fwhm_um: f64,
+}
+
+/// Single point on the spectroscopic redshift posterior curve `p(z)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MsaexpRedshiftPoint {
+    pub z: f64,
+    pub chi2: f64,
+    pub pdf: f64,
+}
+
+/// Fitted emission-line measurement row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MsaexpLineMeasurement {
+    pub name: String,
+    pub label: String,
+    pub rest_wave_um: f64,
+    pub obs_wave_um: f64,
+    pub in_coverage: bool,
+    /// Integrated line flux in `10^-18 erg s^-1 cm^-2`.
+    pub flux_1e18_cgs: f64,
+    /// 1-sigma flux uncertainty in `10^-18 erg s^-1 cm^-2`.
+    pub flux_err_1e18_cgs: f64,
+    pub snr: f64,
+    /// Rest-frame equivalent width in Angstroms.
+    pub ew_rest_angstrom: f64,
+    /// Total observed FWHM (intrinsic + LSF) in `km/s`.
+    pub fwhm_kms: f64,
+    /// Local continuum flux density in microJanskys.
+    pub continuum_ujy: f64,
+}
+
+/// Downsampled 2D rectified NIRSpec MSA cutout for trace visualization.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MsaexpTrace2D {
+    pub n_spatial: usize,
+    pub n_wave: usize,
+    pub spatial_arcsec: Vec<f64>,
+    pub wave_um: Vec<f64>,
+    /// Row-major `n_spatial x n_wave` 2D flux density normalized to peak SNR.
+    pub image_snr: Vec<f64>,
+    /// Optimal extraction spatial profile weights `P(y)` (length `n_spatial`).
+    pub extraction_profile: Vec<f64>,
+}
+
+/// Balmer decrement & dust attenuation summary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MsaexpBalmerSummary {
+    pub available: bool,
+    pub ha_hb_ratio: Option<f64>,
+    pub ebv_mag: Option<f64>,
+    pub av_mag: Option<f64>,
+    pub note: String,
+}
+
+/// Summary of the Dual-Engine local Python `msaexp` bridge probe.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MsaexpBridgeStatus {
+    pub native_available: bool,
+    pub native_engine: String,
+    pub python_bridge_available: bool,
+    pub msaexp_version: Option<String>,
+    pub astropy_version: Option<String>,
+    pub install_command: String,
+    pub note: String,
+}
+
+/// Full structured output returned by `POST /api/toolkits/msaexp/run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MsaexpToolkitResult {
+    pub preset_id: String,
+    pub grating: NirspecGrating,
+    pub grating_label: String,
+    pub engine_used: String,
+    pub z_spec: f64,
+    pub z_err: f64,
+    pub z_true_input: Option<f64>,
+    pub chi2_min: f64,
+    pub reduced_chi2: f64,
+    pub dof: usize,
+    pub n_lines_detected: usize,
+    pub wave_min_um: f64,
+    pub wave_max_um: f64,
+    pub median_lsf_r: f64,
+    pub balmer: MsaexpBalmerSummary,
+    pub spectrum: Vec<MsaexpSpectrumPoint>,
+    pub pz_curve: Vec<MsaexpRedshiftPoint>,
+    pub lines: Vec<MsaexpLineMeasurement>,
+    pub trace_2d: MsaexpTrace2D,
+    pub run_msaexp_py: String,
+    pub bibtex: String,
+}
+
+/// Simple deterministic xorshift64* PRNG for reproducible synthetic NIRSpec noise.
+struct DetRng(u64);
+
+impl DetRng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15).max(1))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    fn next_normal(&mut self) -> f64 {
+        let u1 = self.next_f64().clamp(1e-12, 1.0 - 1e-12);
+        let u2 = self.next_f64();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+    }
+}
+
+/// CCM89 (R_V = 3.1) attenuation curve `k(lambda)` for rest-frame wavelength `wave_um`.
+fn ccm89_k_lambda(wave_um: f64) -> f64 {
+    let w = wave_um.clamp(0.10, 5.0);
+    let x = 1.0 / w; // inverse microns
+    if x < 1.1 {
+        // Near-IR power law
+        let a = 0.574 * x.powf(1.61);
+        let b = -0.527 * x.powf(1.61);
+        (3.1 * a + b).max(0.05)
+    } else if x < 3.3 {
+        // Optical / NIR polynomial
+        let y = x - 1.82;
+        let a = 1.0
+            + 0.17699 * y
+            - 0.50447 * y.powi(2)
+            - 0.02427 * y.powi(3)
+            + 0.72085 * y.powi(4)
+            + 0.01979 * y.powi(5)
+            - 0.77530 * y.powi(6)
+            + 0.32999 * y.powi(7);
+        let b = 1.41338 * y
+            + 2.28305 * y.powi(2)
+            + 1.07233 * y.powi(3)
+            - 5.38434 * y.powi(4)
+            - 0.62251 * y.powi(5)
+            + 5.30260 * y.powi(6)
+            - 2.09002 * y.powi(7);
+        (3.1 * a + b).max(0.1)
+    } else {
+        // UV approximation
+        (3.1 + 1.85 * (x - 3.3).min(6.0)).max(3.1)
+    }
+}
+
+/// Convert integrated line flux `F_line` in `10^-18 erg s^-1 cm^-2` to Gaussian
+/// peak flux density in microJanskys given observed wavelength `wave_um` and
+/// Gaussian width `sigma_um`.
+///
+/// Using `f_nu [erg/s/cm^2/Hz] = (lambda^2 / c) * f_lambda` and `1 uJy = 1e-29 erg/s/cm^2/Hz`:
+/// `integral f_nu(lambda) dlambda [uJy * um]` relates to `F_line [1e-18 erg/s/cm^2]` via:
+/// `F_line [1e-18 cgs] = (c / lambda_obs^2) * integral(f_nu dlambda) * 1e-11`
+/// where `c / lambda_obs^2` with `lambda_obs` in Angstroms and `dlambda` in Angstroms.
+fn line_flux_1e18_to_area_ujy_um(flux_1e18: f64, obs_wave_um: f64) -> f64 {
+    // f_lambda [erg/s/cm^2/A] = 1e-29 * f_nu[uJy] * C_ANGSTROM_S / lambda_A^2
+    // F_line [1e-18 cgs] = (C_ANGSTROM_S * 1e-15 / wave_um^2) * area_ujy_um
+    let conv = (C_ANGSTROM_S * 1.0e-15) / (obs_wave_um * obs_wave_um).max(1e-6);
+    flux_1e18 / conv
+}
+
+fn area_ujy_um_to_line_flux_1e18(area_ujy_um: f64, obs_wave_um: f64) -> f64 {
+    let conv = (C_ANGSTROM_S * 1.0e-15) / (obs_wave_um * obs_wave_um).max(1e-6);
+    area_ujy_um * conv
+}
+
+/// Validate preset identifier against shell/script injection.
+fn validate_preset_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > MAX_PRESET_ID_LEN {
+        return Err(format!(
+            "preset_id must be 1..={MAX_PRESET_ID_LEN} characters"
+        ));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("preset_id may only contain ASCII alphanumeric, '_', or '-'".to_string());
+    }
+    Ok(())
+}
+
+/// Validate all request parameters strictly (rejecting NaN, Inf, and out-of-bounds values).
+pub fn validate_request(req: &MsaexpToolkitRequest) -> Result<(), String> {
+    validate_preset_id(&req.preset_id)?;
+
+    let check = |name: &str, v: f64, lo: f64, hi: f64| -> Result<(), String> {
+        if !v.is_finite() || v < lo || v > hi {
+            return Err(format!("{name} must be finite and within [{lo}, {hi}]"));
+        }
+        Ok(())
+    };
+
+    check("true_redshift", req.true_redshift, 0.05, 15.0)?;
+    check("z_min", req.z_min, 0.0, 14.9)?;
+    check("z_max", req.z_max, 0.1, 15.0)?;
+    if req.z_max <= req.z_min + 0.05 {
+        return Err("z_max must be at least 0.05 greater than z_min".to_string());
+    }
+    check("snr_continuum", req.snr_continuum, 2.0, 200.0)?;
+    check("continuum_ujy", req.continuum_ujy, 0.05, 500.0)?;
+    check("line_strength", req.line_strength, 0.0, 10.0)?;
+    check("dust_ebv", req.dust_ebv, 0.0, 2.0)?;
+    check("velocity_disp_kms", req.velocity_disp_kms, 10.0, 600.0)?;
+    check("lsf_scale", req.lsf_scale, 0.5, 2.5)?;
+    if req.n_spline < 3 || req.n_spline > 12 {
+        return Err("n_spline must be within [3, 12]".to_string());
+    }
+
+    if req.custom_wave_um.is_some()
+        || req.custom_flux_ujy.is_some()
+        || req.custom_err_ujy.is_some()
+    {
+        let (Some(w), Some(f), Some(e)) = (
+            req.custom_wave_um.as_ref(),
+            req.custom_flux_ujy.as_ref(),
+            req.custom_err_ujy.as_ref(),
+        ) else {
+            return Err(
+                "custom_wave_um, custom_flux_ujy, and custom_err_ujy must all be provided together"
+                    .to_string(),
+            );
+        };
+        if w.len() < MIN_CUSTOM_POINTS || w.len() > MAX_CUSTOM_POINTS {
+            return Err(format!(
+                "custom spectrum length must be within [{MIN_CUSTOM_POINTS}, {MAX_CUSTOM_POINTS}]"
+            ));
+        }
+        if f.len() != w.len() || e.len() != w.len() {
+            return Err(
+                "custom_wave_um, custom_flux_ujy, and custom_err_ujy must have equal lengths"
+                    .to_string(),
+            );
+        }
+        let (g_min, g_max) = req.grating.wave_bounds_um();
+        const WAVE_BOUND_EPS: f64 = 1e-6;
+        for i in 0..w.len() {
+            if !w[i].is_finite() || w[i] < g_min - WAVE_BOUND_EPS || w[i] > g_max + WAVE_BOUND_EPS {
+                return Err(format!(
+                    "custom_wave_um[{i}] must be finite and within {} coverage [{g_min:.2}, {g_max:.2}] um",
+                    req.grating.label()
+                ));
+            }
+            if !f[i].is_finite() {
+                return Err(format!("custom_flux_ujy[{i}] must be finite"));
+            }
+            if !e[i].is_finite() || e[i] <= 0.0 {
+                return Err(format!("custom_err_ujy[{i}] must be finite and > 0"));
+            }
+            if i > 0 && w[i] <= w[i - 1] {
+                return Err("custom_wave_um must be strictly increasing".to_string());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Evaluate IGM Gunn-Peterson Lyman-alpha break transmission at observed `wave_um`
+/// for redshift `z`.
+fn igm_lyman_transmission(wave_um: f64, z: f64) -> f64 {
+    if z < 1.5 {
+        return 1.0;
+    }
+    let lya_obs = 0.121_567 * (1.0 + z);
+    let lyc_obs = 0.091_175 * (1.0 + z);
+    if wave_um >= lya_obs {
+        1.0
+    } else if wave_um <= lyc_obs {
+        0.005
+    } else {
+        // Effective Ly-alpha forest optical depth tau_eff ~ 0.0036 * (1+z)^3.46
+        let tau = (0.0036 * (1.0 + z).powf(3.46)).min(12.0);
+        (-tau).exp().max(0.01)
+    }
+}
+
+/// Synthesize a 2D rectified NIRSpec MSA cutout and perform Horne (1986) optimal
+/// 1D spectral extraction.
+fn synthesize_and_extract_1d(
+    req: &MsaexpToolkitRequest,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, MsaexpTrace2D) {
+    let wave = nirspec_wave_grid_um(req.grating);
+    let n_w = wave.len();
+    let z = req.true_redshift;
+
+    // 1. True noiseless 1D spectrum (continuum + Balmer/Lyman breaks + emission lines)
+    let mut f_true = vec![0.0_f64; n_w];
+    let mut sigma_1d_target = vec![0.0_f64; n_w];
+
+    let pivot_um = 0.5 * (wave[0] + wave[n_w - 1]);
+    // Power-law UV/optical continuum slope beta ~ -1.8 for high-z, redder for dusty low-z
+    let beta_nu = (0.25 + 0.55 * req.dust_ebv - 0.03 * z).clamp(-0.35, 1.4);
+
+    for i in 0..n_w {
+        let w = wave[i];
+        let w_rest = w / (1.0 + z);
+        let k_lam = ccm89_k_lambda(w_rest);
+        let dust_atten = 10.0_f64.powf(-0.4 * k_lam * req.dust_ebv);
+        let igm = igm_lyman_transmission(w, z);
+        // Gentle Balmer break around rest 0.3646 um
+        let balmer_break = if w_rest < 0.3646 { 0.82 } else { 1.0 };
+        let cont = req.continuum_ujy * (w / pivot_um).powf(beta_nu) * dust_atten * igm * balmer_break;
+        f_true[i] = cont.max(0.0);
+
+        // Wavelength-dependent noise floor (slight sensitivity roll-off at detector edges)
+        let frac = (i as f64) / ((n_w - 1) as f64);
+        let edge_penalty = 1.0 + 0.55 * (2.0 * frac - 1.0).powi(4);
+        let base_err = (req.continuum_ujy / req.snr_continuum).max(1e-4);
+        sigma_1d_target[i] = base_err * edge_penalty;
+    }
+
+    // Add LSF-convolved nebular emission lines
+    // Fiducial H-alpha flux scaled from continuum_ujy and line_strength
+    let fiducial_ha_flux_1e18 = req.continuum_ujy * req.line_strength * 4.5;
+    for line in EMISSION_LINES {
+        let obs_w = line.rest_wave_um * (1.0 + z);
+        if obs_w < wave[0] || obs_w > wave[n_w - 1] {
+            continue;
+        }
+        // Dust attenuation at line rest wavelength
+        let k_line = ccm89_k_lambda(line.rest_wave_um);
+        let atten = 10.0_f64.powf(-0.4 * k_line * req.dust_ebv);
+        // Suppress Ly-alpha strongly at z > 8 due to neutral IGM damping wing
+        let lya_esc = if line.name == "lya" && z > 7.5 {
+            0.08
+        } else {
+            1.0
+        };
+        let line_flux = fiducial_ha_flux_1e18 * line.fiducial_rel_flux * atten * lya_esc;
+        if line_flux <= 0.0 {
+            continue;
+        }
+
+        let r_eff = nirspec_lsf_r(req.grating, obs_w, req.lsf_scale);
+        let sig_lsf = obs_w / (FWHM_TO_SIGMA * r_eff);
+        let sig_vel = obs_w * (req.velocity_disp_kms / C_KMS);
+        let sig_tot = (sig_lsf * sig_lsf + sig_vel * sig_vel).sqrt().max(1e-5);
+
+        let area_ujy_um = line_flux_1e18_to_area_ujy_um(line_flux, obs_w);
+        let amp_ujy = area_ujy_um / ((2.0 * PI).sqrt() * sig_tot);
+
+        for i in 0..n_w {
+            let dx = (wave[i] - obs_w) / sig_tot;
+            if dx.abs() < 6.0 {
+                f_true[i] += amp_ujy * (-0.5 * dx * dx).exp();
+            }
+        }
+    }
+
+    // 2. Build 2D rectified MSA cutout (15 spatial rows, 0.1"/pix) & Horne (1986) optimal extraction
+    let n_spatial: usize = 15;
+    let center_row = (n_spatial - 1) as f64 * 0.5;
+    let spatial_arcsec: Vec<f64> = (0..n_spatial)
+        .map(|row| (row as f64 - center_row) * 0.10)
+        .collect();
+
+    // Spatial Gaussian profile P(y) normalized so sum_y P(y) = 1
+    let psf_sigma_pix = 1.35_f64;
+    let mut profile: Vec<f64> = (0..n_spatial)
+        .map(|row| {
+            let dy = (row as f64 - center_row) / psf_sigma_pix;
+            (-0.5 * dy * dy).exp()
+        })
+        .collect();
+    let prof_sum: f64 = profile.iter().sum();
+    for p in &mut profile {
+        *p /= prof_sum;
+    }
+    let prof_sq_sum: f64 = profile.iter().map(|p| p * p).sum();
+
+    let mut rng = DetRng::new(req.seed);
+    let mut flux_1d = vec![0.0_f64; n_w];
+    let mut err_1d = vec![0.0_f64; n_w];
+
+    // Downsample 2D trace to <= 120 columns for compact JSON & smooth canvas rendering
+    let n_2d_cols = n_w.min(120);
+    let mut trace_wave = Vec::with_capacity(n_2d_cols);
+    let mut image_snr = vec![0.0_f64; n_spatial * n_2d_cols];
+
+    let mut col_map = Vec::with_capacity(n_2d_cols);
+    for c in 0..n_2d_cols {
+        let idx = (c * (n_w - 1)) / (n_2d_cols - 1).max(1);
+        col_map.push(idx);
+        trace_wave.push(wave[idx]);
+    }
+    let mut full_2d_snr = vec![0.0_f64; n_spatial * n_w];
+
+    for i in 0..n_w {
+        // Per-pixel 2D variance chosen so Horne optimal extraction yields err_1d == sigma_1d_target
+        let var_2d = (sigma_1d_target[i] * sigma_1d_target[i]) * prof_sq_sum;
+        let sig_2d = var_2d.sqrt().max(1e-6);
+
+        let mut num = 0.0_f64;
+        let mut den = 0.0_f64;
+        for row in 0..n_spatial {
+            let p = profile[row];
+            // Include slight shot noise from bright emission lines
+            let signal = p * f_true[i];
+            let pix_sig = (var_2d + 0.04 * signal.abs() * sig_2d).sqrt();
+            let d_pix = signal + pix_sig * rng.next_normal();
+            let inv_v = 1.0 / (pix_sig * pix_sig);
+            num += p * d_pix * inv_v;
+            den += p * p * inv_v;
+            full_2d_snr[row * n_w + i] = (d_pix / sig_2d).clamp(-6.0, 25.0);
+        }
+        flux_1d[i] = num / den.max(1e-18);
+        err_1d[i] = (1.0 / den.max(1e-18)).sqrt();
+    }
+
+    for row in 0..n_spatial {
+        for (c, &idx) in col_map.iter().enumerate() {
+            image_snr[row * n_2d_cols + c] = full_2d_snr[row * n_w + idx];
+        }
+    }
+
+    let trace_2d = MsaexpTrace2D {
+        n_spatial,
+        n_wave: n_2d_cols,
+        spatial_arcsec,
+        wave_um: trace_wave,
+        image_snr,
+        extraction_profile: profile,
+    };
+
+    (wave, flux_1d, err_1d, trace_2d)
+}
+
+/// Build a synthetic 2D trace preview from a custom 1D spectrum for visualization.
+fn build_trace_2d_from_1d(wave: &[f64], flux: &[f64], err: &[f64]) -> MsaexpTrace2D {
+    let n_w = wave.len();
+    let n_spatial = 15usize;
+    let center_row = (n_spatial - 1) as f64 * 0.5;
+    let spatial_arcsec: Vec<f64> = (0..n_spatial)
+        .map(|row| (row as f64 - center_row) * 0.10)
+        .collect();
+    let mut profile: Vec<f64> = (0..n_spatial)
+        .map(|row| {
+            let dy = (row as f64 - center_row) / 1.35;
+            (-0.5 * dy * dy).exp()
+        })
+        .collect();
+    let prof_sum: f64 = profile.iter().sum();
+    for p in &mut profile {
+        *p /= prof_sum;
+    }
+
+    let n_2d_cols = n_w.min(120);
+    let mut trace_wave = Vec::with_capacity(n_2d_cols);
+    let mut image_snr = vec![0.0_f64; n_spatial * n_2d_cols];
+    for c in 0..n_2d_cols {
+        let idx = (c * (n_w - 1)) / (n_2d_cols - 1).max(1);
+        trace_wave.push(wave[idx]);
+        let snr_1d = (flux[idx] / err[idx].max(1e-9)).clamp(-6.0, 25.0);
+        for row in 0..n_spatial {
+            image_snr[row * n_2d_cols + c] = (snr_1d * profile[row] * 3.5).clamp(-6.0, 25.0);
+        }
+    }
+
+    MsaexpTrace2D {
+        n_spatial,
+        n_wave: n_2d_cols,
+        spatial_arcsec,
+        wave_um: trace_wave,
+        image_snr,
+        extraction_profile: profile,
+    }
+}
+
+/// Evaluate `k`-th cubic B-spline-like smooth radial basis function across `[0, 1]`.
+fn spline_basis(t: f64, k: usize, n_basis: usize) -> f64 {
+    if n_basis <= 1 {
+        return 1.0;
+    }
+    let center = (k as f64) / ((n_basis - 1) as f64);
+    let h = 1.0 / ((n_basis - 1) as f64);
+    let u = (t - center).abs() / h;
+    if u < 1.0 {
+        1.0 - 1.5 * u * u + 0.75 * u * u * u
+    } else if u < 2.0 {
+        let v = 2.0 - u;
+        0.25 * v * v * v
+    } else {
+        0.0
+    }
+}
+
+/// Solve symmetric positive-definite linear system `A x = b` via Cholesky decomposition
+/// with diagonal Tikhonov ridge fallback.
+fn solve_spd(a_in: &[f64], b_in: &[f64], n: usize) -> Vec<f64> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut l = vec![0.0_f64; n * n];
+    for i in 0..n {
+        for j in 0..=i {
+            let mut sum = a_in[i * n + j];
+            for k in 0..j {
+                sum -= l[i * n + k] * l[j * n + k];
+            }
+            if i == j {
+                l[i * n + j] = sum.max(1e-12).sqrt();
+            } else {
+                l[i * n + j] = sum / l[j * n + j].max(1e-12);
+            }
+        }
+    }
+    // Forward substitution L y = b
+    let mut y = vec![0.0_f64; n];
+    for i in 0..n {
+        let mut sum = b_in[i];
+        for k in 0..i {
+            sum -= l[i * n + k] * y[k];
+        }
+        y[i] = sum / l[i * n + i].max(1e-12);
+    }
+    // Back substitution L^T x = y
+    let mut x = vec![0.0_f64; n];
+    for i in (0..n).rev() {
+        let mut sum = y[i];
+        for k in (i + 1)..n {
+            sum -= l[k * n + i] * x[k];
+        }
+        x[i] = sum / l[i * n + i].max(1e-12);
+    }
+    x
+}
+
+/// Invert a small symmetric positive-definite matrix to obtain parameter variances.
+fn spd_diag_inverse(a_in: &[f64], n: usize) -> Vec<f64> {
+    let mut diag = vec![0.0_f64; n];
+    for i in 0..n {
+        let mut e = vec![0.0_f64; n];
+        e[i] = 1.0;
+        let col = solve_spd(a_in, &e, n);
+        diag[i] = col[i].max(0.0);
+    }
+    diag
+}
+
+struct FitEval {
+    chi2: f64,
+    n_params: usize,
+    model: Vec<f64>,
+    continuum: Vec<f64>,
+    /// Fitted line areas `[uJy * um]` and 1-sigma errors for each of the 9 canonical lines.
+    line_areas: [f64; 9],
+    line_area_errs: [f64; 9],
+    line_in_cov: [bool; 9],
+}
+
+/// Fit the joint B-spline continuum (with IGM break) + LSF-convolved Gaussian emission lines
+/// at a trial redshift `z`.
+#[allow(clippy::too_many_arguments)]
+fn fit_at_redshift(
+    z: f64,
+    wave: &[f64],
+    flux: &[f64],
+    err: &[f64],
+    grating: NirspecGrating,
+    lsf_scale: f64,
+    velocity_disp_kms: f64,
+    n_spline: usize,
+    compute_full_outputs: bool,
+) -> FitEval {
+    let n_w = wave.len();
+    let wmin = wave[0];
+    let wmax = wave[n_w - 1];
+    let wspan = (wmax - wmin).max(1e-6);
+
+    // Identify which of the 9 emission lines fall inside the observed wavelength window
+    let mut active_lines: Vec<usize> = Vec::with_capacity(9);
+    let mut line_in_cov = [false; 9];
+    for (idx, line) in EMISSION_LINES.iter().enumerate() {
+        let obs_w = line.rest_wave_um * (1.0 + z);
+        if obs_w >= wmin + 0.002 && obs_w <= wmax - 0.002 {
+            active_lines.push(idx);
+            line_in_cov[idx] = true;
+        }
+    }
+
+    let n_basis = n_spline + active_lines.len();
+    // Build design matrix columns: [n_basis][n_w]
+    let mut basis = vec![vec![0.0_f64; n_w]; n_basis];
+
+    // Continuum B-spline columns modulated by IGM Lyman-alpha break at redshift z
+    for i in 0..n_w {
+        let t = (wave[i] - wmin) / wspan;
+        let igm = igm_lyman_transmission(wave[i], z);
+        for (k, col) in basis.iter_mut().enumerate().take(n_spline) {
+            col[i] = spline_basis(t, k, n_spline) * igm;
+        }
+    }
+
+    // Emission-line unit-area Gaussian basis columns (amplitude = integrated area in uJy * um)
+    for (col_offset, &line_idx) in active_lines.iter().enumerate() {
+        let obs_w = EMISSION_LINES[line_idx].rest_wave_um * (1.0 + z);
+        let r_eff = nirspec_lsf_r(grating, obs_w, lsf_scale);
+        let sig_lsf = obs_w / (FWHM_TO_SIGMA * r_eff);
+        let sig_vel = obs_w * (velocity_disp_kms / C_KMS);
+        let sig_tot = (sig_lsf * sig_lsf + sig_vel * sig_vel).sqrt().max(1e-5);
+        let norm = 1.0 / ((2.0 * PI).sqrt() * sig_tot);
+        let col = &mut basis[n_spline + col_offset];
+        for i in 0..n_w {
+            let dx = (wave[i] - obs_w) / sig_tot;
+            if dx.abs() < 6.0 {
+                col[i] = norm * (-0.5 * dx * dx).exp();
+            }
+        }
+    }
+
+    // Assemble normal equations: ATA = B^T W B + ridge * I, ATy = B^T W y
+    let mut ata = vec![0.0_f64; n_basis * n_basis];
+    let mut aty = vec![0.0_f64; n_basis];
+    for i in 0..n_w {
+        let iv = 1.0 / (err[i] * err[i]).max(1e-18);
+        let yw = flux[i] * iv;
+        for a in 0..n_basis {
+            let ba = basis[a][i];
+            if ba == 0.0 {
+                continue;
+            }
+            aty[a] += ba * yw;
+            let ba_iv = ba * iv;
+            for b in a..n_basis {
+                let bb = basis[b][i];
+                if bb != 0.0 {
+                    ata[a * n_basis + b] += ba_iv * bb;
+                }
+            }
+        }
+    }
+    for a in 0..n_basis {
+        for b in 0..a {
+            ata[a * n_basis + b] = ata[b * n_basis + a];
+        }
+        // Small Tikhonov regularization for numerical stability when knots fall blueward of Ly-alpha break
+        ata[a * n_basis + a] += 1e-6;
+    }
+
+    let mut coeffs = solve_spd(&ata, &aty, n_basis);
+
+    // Enforce physical non-negativity on emission-line amplitudes and re-solve active set once
+    let mut clamped_any = false;
+    let mut active_mask = vec![true; n_basis];
+    for c_idx in n_spline..n_basis {
+        if coeffs[c_idx] < 0.0 {
+            active_mask[c_idx] = false;
+            coeffs[c_idx] = 0.0;
+            clamped_any = true;
+        }
+    }
+    if clamped_any {
+        let keep: Vec<usize> = (0..n_basis).filter(|&k| active_mask[k]).collect();
+        let m = keep.len();
+        let mut sub_a = vec![0.0_f64; m * m];
+        let mut sub_b = vec![0.0_f64; m];
+        for (ri, &a) in keep.iter().enumerate() {
+            sub_b[ri] = aty[a];
+            for (ci, &b) in keep.iter().enumerate() {
+                sub_a[ri * m + ci] = ata[a * n_basis + b];
+            }
+        }
+        let sub_x = solve_spd(&sub_a, &sub_b, m);
+        coeffs.fill(0.0);
+        for (ri, &a) in keep.iter().enumerate() {
+            coeffs[a] = if a >= n_spline {
+                sub_x[ri].max(0.0)
+            } else {
+                sub_x[ri]
+            };
+        }
+    }
+
+    // Evaluate chi^2
+    let mut chi2 = 0.0_f64;
+    let mut model = if compute_full_outputs {
+        vec![0.0_f64; n_w]
+    } else {
+        Vec::new()
+    };
+    let mut continuum = if compute_full_outputs {
+        vec![0.0_f64; n_w]
+    } else {
+        Vec::new()
+    };
+
+    for i in 0..n_w {
+        let mut c_val = 0.0_f64;
+        for k in 0..n_spline {
+            c_val += coeffs[k] * basis[k][i];
+        }
+        let mut l_val = 0.0_f64;
+        for k in n_spline..n_basis {
+            l_val += coeffs[k] * basis[k][i];
+        }
+        let m_val = c_val + l_val;
+        let resid = (flux[i] - m_val) / err[i].max(1e-9);
+        chi2 += resid * resid;
+        if compute_full_outputs {
+            continuum[i] = c_val;
+            model[i] = m_val;
+        }
+    }
+
+    let mut line_areas = [0.0_f64; 9];
+    let mut line_area_errs = [0.0_f64; 9];
+    if compute_full_outputs {
+        let cov_diag = spd_diag_inverse(&ata, n_basis);
+        for (col_offset, &line_idx) in active_lines.iter().enumerate() {
+            let k = n_spline + col_offset;
+            line_areas[line_idx] = coeffs[k].max(0.0);
+            line_area_errs[line_idx] = cov_diag[k].sqrt().max(1e-9);
+        }
+    }
+
+    FitEval {
+        chi2,
+        n_params: n_basis,
+        model,
+        continuum,
+        line_areas,
+        line_area_errs,
+        line_in_cov,
+    }
+}
+
+/// Compute Balmer decrement `E(B-V)` and `A_V` from fitted H-alpha and H-beta fluxes.
+fn compute_balmer_summary(lines: &[MsaexpLineMeasurement]) -> MsaexpBalmerSummary {
+    let ha = lines.iter().find(|l| l.name == "halpha");
+    let hb = lines.iter().find(|l| l.name == "hbeta");
+    match (ha, hb) {
+        (Some(ha), Some(hb))
+            if ha.in_coverage && hb.in_coverage && ha.flux_1e18_cgs > 0.0 && hb.flux_1e18_cgs > 0.0
+                && ha.snr >= 2.0
+                && hb.snr >= 2.0 =>
+        {
+            let ratio = ha.flux_1e18_cgs / hb.flux_1e18_cgs;
+            let ebv_raw = (2.5 / CCM89_K_HB_MINUS_K_HA) * (ratio / BALMER_INTRINSIC_HA_HB).log10();
+            let ebv = ebv_raw.clamp(0.0, 3.0);
+            let av = 3.1 * ebv;
+            MsaexpBalmerSummary {
+                available: true,
+                ha_hb_ratio: Some(ratio),
+                ebv_mag: Some(ebv),
+                av_mag: Some(av),
+                note: format!(
+                    "Case B (H-alpha/H-beta)_0 = 2.86, CCM89 R_V = 3.1; observed ratio = {:.2}",
+                    ratio
+                ),
+            }
+        }
+        _ => MsaexpBalmerSummary {
+            available: false,
+            ha_hb_ratio: None,
+            ebv_mag: None,
+            av_mag: None,
+            note: "H-alpha and H-beta are not both detected at SNR >= 2 within this grating window."
+                .to_string(),
+        },
+    }
+}
+
+/// Generate a canonical reproducible `run_msaexp.py` script using `gbrammer/msaexp`.
+pub fn generate_run_msaexp_py(req: &MsaexpToolkitRequest, z_spec: f64) -> String {
+    format!(
+        r#"#!/usr/bin/env python3
+"""Canonical JWST NIRSpec MSA extraction & redshift fitting script (gbrammer/msaexp).
+
+Generated by HaloSight Dual-Engine msaexp Toolkit
+Preset: {preset_id} | Grating: {grating_label} | Best-fit z_spec = {z_spec:.4}
+"""
+
+import numpy as np
+import msaexp.spectrum
+
+# 1. Load 1D/2D NIRSpec MSA spectrum (replace with your local JWST x1d/spec FITS file)
+SPECTRUM_FILE = "{preset_id}_{grating_slug}_spec.fits"
+GRATING = "{grating_label}"
+
+# 2. Configure redshift grid & joint spline + emission-line template fit
+Z_MIN = {z_min:.3}
+Z_MAX = {z_max:.3}
+N_SPLINE = {n_spline}
+SCALE_DISP = {lsf_scale:.2}  # compact-source MSA shutter LSF scaling
+VEL_WIDTH_KMS = {vel:.1}
+
+if __name__ == "__main__":
+    print(f"Fitting {{SPECTRUM_FILE}} ({{GRATING}}) across z = {{Z_MIN:.2f}}..{{Z_MAX:.2f}}")
+    spec, zgrid, chi2 = msaexp.spectrum.fit_redshift(
+        SPECTRUM_FILE,
+        z0=[Z_MIN, Z_MAX],
+        nspline=N_SPLINE,
+        scale_disp=SCALE_DISP,
+        vel_width=VEL_WIDTH_KMS,
+        is_prism=(GRATING == "PRISM/CLEAR"),
+    )
+    z_best = float(zgrid[np.argmin(chi2)])
+    print(f"Best-fit spectroscopic redshift z_spec = {{z_best:.5f}}")
+"#,
+        preset_id = req.preset_id,
+        grating_label = req.grating.label(),
+        grating_slug = req.grating.slug(),
+        z_spec = z_spec,
+        z_min = req.z_min,
+        z_max = req.z_max,
+        n_spline = req.n_spline,
+        lsf_scale = req.lsf_scale,
+        vel = req.velocity_disp_kms,
+    )
+}
+
+/// Canonical BibTeX references for `msaexp` and JWST NIRSpec MSA.
+pub fn msaexp_bibtex() -> String {
+    r#"@software{Brammer2022msaexp,
+  author       = {{Brammer}, Gabriel},
+  title        = {{msaexp: NIRSpec analyis tools}},
+  month        = dec,
+  year         = 2022,
+  publisher    = {Zenodo},
+  doi          = {10.5281/zenodo.7299500},
+  url          = {https://github.com/gbrammer/msaexp}
+}
+
+@article{Jakobsen2022NIRSpec,
+  author       = {{Jakobsen}, P. and {Ferruit}, P. and {Alves de Oliveira}, C. and others},
+  title        = {{The Near-Infrared Spectrograph (NIRSpec) on the James Webb Space Telescope. I. Overview of the instrument and its capabilities}},
+  journal      = {\aap},
+  year         = 2022,
+  volume       = 661,
+  pages        = {A80},
+  doi          = {10.1051/0004-6361/202142663}
+}
+
+@article{Ferruit2022NIRSpecMSA,
+  author       = {{Ferruit}, P. and {Jakobsen}, P. and {Giardino}, G. and others},
+  title        = {{The Near-Infrared Spectrograph (NIRSpec) on the James Webb Space Telescope. IV. Capabilities and predicted performance for exoplanet characterization and MSA spectroscopy}},
+  journal      = {\aap},
+  year         = 2022,
+  volume       = 661,
+  pages        = {A81},
+  doi          = {10.1051/0004-6361/202142673}
+}"#
+    .to_string()
+}
+
+/// Execute the native Rust `msaexp` JWST NIRSpec MSA spectroscopy & redshift-fitting engine.
+pub fn run_msaexp_toolkit(req: &MsaexpToolkitRequest) -> Result<MsaexpToolkitResult, String> {
+    validate_request(req)?;
+
+    let (wave, flux, err, trace_2d, z_true_input) = if let (Some(w), Some(f), Some(e)) = (
+        req.custom_wave_um.as_ref(),
+        req.custom_flux_ujy.as_ref(),
+        req.custom_err_ujy.as_ref(),
+    ) {
+        let trace = build_trace_2d_from_1d(w, f, e);
+        (w.clone(), f.clone(), e.clone(), trace, None)
+    } else {
+        let (w, f, e, trace) = synthesize_and_extract_1d(req);
+        (w, f, e, trace, Some(req.true_redshift))
+    };
+
+    // 1. Coarse redshift scan in ln(1+z) across [z_min, z_max]
+    let n_coarse: usize = match req.grating {
+        NirspecGrating::PrismClear => 220,
+        _ => 320,
+    };
+    let ln_min = (1.0 + req.z_min).ln();
+    let ln_max = (1.0 + req.z_max).ln();
+    let mut coarse_z = Vec::with_capacity(n_coarse);
+    let mut coarse_chi2 = Vec::with_capacity(n_coarse);
+
+    for k in 0..n_coarse {
+        let frac = (k as f64) / ((n_coarse - 1) as f64);
+        let z = (ln_min + frac * (ln_max - ln_min)).exp() - 1.0;
+        let eval = fit_at_redshift(
+            z,
+            &wave,
+            &flux,
+            &err,
+            req.grating,
+            req.lsf_scale,
+            req.velocity_disp_kms,
+            req.n_spline,
+            false,
+        );
+        coarse_z.push(z);
+        coarse_chi2.push(eval.chi2);
+    }
+
+    // Find top-3 local minima on coarse grid and refine around each to avoid missing narrow lines
+    let mut best_indices: Vec<usize> = (0..n_coarse).collect();
+    best_indices.sort_by(|&a, &b| {
+        coarse_chi2[a]
+            .partial_cmp(&coarse_chi2[b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut fine_candidates: Vec<f64> = Vec::new();
+    let mut picked_centers: Vec<f64> = Vec::new();
+    for &idx in &best_indices {
+        let zc = coarse_z[idx];
+        if picked_centers.iter().all(|&p| (p - zc).abs() > 0.15) {
+            picked_centers.push(zc);
+            let dz_win = match req.grating {
+                NirspecGrating::PrismClear => 0.12 * (1.0 + zc) / 5.0,
+                _ => 0.04 * (1.0 + zc) / 5.0,
+            }
+            .clamp(0.015, 0.25);
+            let steps = 25usize;
+            for s in 0..=steps {
+                let z = (zc - dz_win + 2.0 * dz_win * (s as f64) / (steps as f64))
+                    .clamp(req.z_min, req.z_max);
+                fine_candidates.push(z);
+            }
+            if picked_centers.len() >= 3 {
+                break;
+            }
+        }
+    }
+
+    let mut z_best = coarse_z[best_indices[0]];
+    let mut chi2_min = coarse_chi2[best_indices[0]];
+    for z in fine_candidates {
+        let eval = fit_at_redshift(
+            z,
+            &wave,
+            &flux,
+            &err,
+            req.grating,
+            req.lsf_scale,
+            req.velocity_disp_kms,
+            req.n_spline,
+            false,
+        );
+        if eval.chi2 < chi2_min {
+            chi2_min = eval.chi2;
+            z_best = z;
+        }
+    }
+
+    // One more micro-refinement around z_best
+    let micro_win = match req.grating {
+        NirspecGrating::PrismClear => 0.012,
+        _ => 0.004,
+    };
+    for s in 0..=20 {
+        let z = (z_best - micro_win + 2.0 * micro_win * (s as f64) / 20.0)
+            .clamp(req.z_min, req.z_max);
+        let eval = fit_at_redshift(
+            z,
+            &wave,
+            &flux,
+            &err,
+            req.grating,
+            req.lsf_scale,
+            req.velocity_disp_kms,
+            req.n_spline,
+            false,
+        );
+        if eval.chi2 < chi2_min {
+            chi2_min = eval.chi2;
+            z_best = z;
+        }
+    }
+
+    // 2. Full evaluation at z_best
+    let best_fit = fit_at_redshift(
+        z_best,
+        &wave,
+        &flux,
+        &err,
+        req.grating,
+        req.lsf_scale,
+        req.velocity_disp_kms,
+        req.n_spline,
+        true,
+    );
+    chi2_min = best_fit.chi2;
+
+    // 3. Build normalized p(z) posterior curve (merge coarse grid + z_best)
+    let mut pz_raw: Vec<(f64, f64)> = coarse_z
+        .into_iter()
+        .zip(coarse_chi2)
+        .collect();
+    pz_raw.push((z_best, chi2_min));
+    pz_raw.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut unnorm_pdf: Vec<f64> = pz_raw
+        .iter()
+        .map(|&(_, c2)| (-0.5 * (c2 - chi2_min).max(0.0)).exp())
+        .collect();
+
+    // Trapezoidal integral of p(z)
+    let mut area = 0.0_f64;
+    for i in 1..pz_raw.len() {
+        let dz = (pz_raw[i].0 - pz_raw[i - 1].0).max(0.0);
+        area += 0.5 * (unnorm_pdf[i] + unnorm_pdf[i - 1]) * dz;
+    }
+    let norm = if area > 1e-30 { area } else { 1.0 };
+    for p in &mut unnorm_pdf {
+        *p /= norm;
+    }
+
+    // Compute 1-sigma z_err from cumulative p(z) (16th to 84th percentile)
+    let mut cum = 0.0_f64;
+    let mut z16 = z_best;
+    let mut z84 = z_best;
+    let mut got16 = false;
+    let mut got84 = false;
+    for i in 1..pz_raw.len() {
+        let dz = (pz_raw[i].0 - pz_raw[i - 1].0).max(0.0);
+        let seg = 0.5 * (unnorm_pdf[i] + unnorm_pdf[i - 1]) * dz;
+        cum += seg;
+        if !got16 && cum >= 0.158_65 {
+            z16 = pz_raw[i].0;
+            got16 = true;
+        }
+        if !got84 && cum >= 0.841_35 {
+            z84 = pz_raw[i].0;
+            got84 = true;
+        }
+    }
+    let min_z_err = (1.0 + z_best) / (10.0 * nirspec_lsf_r(req.grating, 2.0, req.lsf_scale));
+    let z_err = (0.5 * (z84 - z16)).max(min_z_err);
+
+    let pz_curve: Vec<MsaexpRedshiftPoint> = pz_raw
+        .into_iter()
+        .zip(unnorm_pdf)
+        .map(|((z, chi2), pdf)| MsaexpRedshiftPoint { z, chi2, pdf })
+        .collect();
+
+    // 4. Build 1D spectrum output
+    let mut lsf_r_vals = Vec::with_capacity(wave.len());
+    let mut spectrum = Vec::with_capacity(wave.len());
+    for i in 0..wave.len() {
+        let r = nirspec_lsf_r(req.grating, wave[i], req.lsf_scale);
+        lsf_r_vals.push(r);
+        spectrum.push(MsaexpSpectrumPoint {
+            wave_um: wave[i],
+            flux_ujy: flux[i],
+            err_ujy: err[i],
+            model_ujy: best_fit.model[i],
+            continuum_ujy: best_fit.continuum[i],
+            lsf_r: r,
+            lsf_fwhm_um: wave[i] / r,
+        });
+    }
+    lsf_r_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_lsf_r = lsf_r_vals[lsf_r_vals.len() / 2];
+
+    // 5. Build emission-line table
+    let mut lines = Vec::with_capacity(EMISSION_LINES.len());
+    let mut n_lines_detected = 0usize;
+    for (idx, spec) in EMISSION_LINES.iter().enumerate() {
+        let obs_w = spec.rest_wave_um * (1.0 + z_best);
+        let in_cov = best_fit.line_in_cov[idx];
+        let r_eff = nirspec_lsf_r(req.grating, obs_w, req.lsf_scale);
+        let fwhm_lsf_kms = C_KMS / r_eff;
+        let fwhm_vel_kms = FWHM_TO_SIGMA * req.velocity_disp_kms;
+        let fwhm_kms = (fwhm_lsf_kms * fwhm_lsf_kms + fwhm_vel_kms * fwhm_vel_kms).sqrt();
+
+        let (flux_1e18, flux_err_1e18, snr, ew_rest, cont_local) = if in_cov {
+            let f18 = area_ujy_um_to_line_flux_1e18(best_fit.line_areas[idx], obs_w);
+            let e18 = area_ujy_um_to_line_flux_1e18(best_fit.line_area_errs[idx], obs_w).max(1e-6);
+            let snr_val = (f18 / e18).max(0.0);
+            if snr_val >= 3.0 {
+                n_lines_detected += 1;
+            }
+            // Local continuum at nearest wavelength pixel
+            let nearest = wave
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    ((*a) - obs_w)
+                        .abs()
+                        .partial_cmp(&((*b) - obs_w).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let c_ujy = best_fit.continuum[nearest].max(1e-4);
+            // EW_obs [um] = area_ujy_um / c_ujy => EW_rest [A] = (area / c_ujy) * 1e4 / (1 + z)
+            let ew_r = ((best_fit.line_areas[idx] / c_ujy) * 1.0e4 / (1.0 + z_best))
+                .clamp(0.0, 50_000.0);
+            (f18, e18, snr_val, ew_r, c_ujy)
+        } else {
+            (0.0, 0.0, 0.0, 0.0, 0.0)
+        };
+
+        lines.push(MsaexpLineMeasurement {
+            name: spec.name.to_string(),
+            label: spec.label.to_string(),
+            rest_wave_um: spec.rest_wave_um,
+            obs_wave_um: obs_w,
+            in_coverage: in_cov,
+            flux_1e18_cgs: flux_1e18,
+            flux_err_1e18_cgs: flux_err_1e18,
+            snr,
+            ew_rest_angstrom: ew_rest,
+            fwhm_kms,
+            continuum_ujy: cont_local,
+        });
+    }
+
+    let balmer = compute_balmer_summary(&lines);
+    let dof = wave.len().saturating_sub(best_fit.n_params).max(1);
+    let reduced_chi2 = chi2_min / (dof as f64);
+
+    let run_msaexp_py = generate_run_msaexp_py(req, z_best);
+    let bibtex = msaexp_bibtex();
+
+    Ok(MsaexpToolkitResult {
+        preset_id: req.preset_id.clone(),
+        grating: req.grating,
+        grating_label: req.grating.label().to_string(),
+        engine_used: "rust-msaexp-native".to_string(),
+        z_spec: z_best,
+        z_err,
+        z_true_input,
+        chi2_min,
+        reduced_chi2,
+        dof,
+        n_lines_detected,
+        wave_min_um: wave[0],
+        wave_max_um: wave[wave.len() - 1],
+        median_lsf_r,
+        balmer,
+        spectrum,
+        pz_curve,
+        lines,
+        trace_2d,
+        run_msaexp_py,
+        bibtex,
+    })
+}
+
+/// Probe whether local Python has `msaexp` (and `astropy`) installed using a
+/// bounded-timeout subprocess (`subprocess_probe`), cached for 60 seconds.
+/// Never leaks raw host filesystem paths in the returned payload.
+pub fn detect_local_msaexp_bridge() -> MsaexpBridgeStatus {
+    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < BRIDGE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let status = probe_local_msaexp_uncached();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), status.clone()));
+    }
+    status
+}
+
+fn probe_local_msaexp_uncached() -> MsaexpBridgeStatus {
+    let mut msaexp_version: Option<String> = None;
+    let mut astropy_version: Option<String> = None;
+
+    for python_bin in ["python3", "python"] {
+        let mut cmd = Command::new(python_bin);
+        cmd.args([
+            "-c",
+            "import json\n\
+             out = {}\n\
+             for mod in ('msaexp', 'astropy'):\n\
+                 try:\n\
+                     m = __import__(mod)\n\
+                     out[mod] = str(getattr(m, '__version__', 'installed'))\n\
+                 except Exception:\n\
+                     out[mod] = None\n\
+             print(json.dumps(out))",
+        ]);
+        if let Ok(output) = crate::subprocess_probe::run_bounded_command_timeout(
+            &mut cmd,
+            PROBE_TIMEOUT,
+            crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+            crate::subprocess_probe::DEFAULT_PROBE_MAX_STDERR_BYTES,
+        ) {
+            if output.status.success() {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+                    msaexp_version = val
+                        .get("msaexp")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    astropy_version = val
+                        .get("astropy")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    break;
+                }
+            }
+        }
+    }
+
+    let python_bridge_available = msaexp_version.is_some();
+    let note = if python_bridge_available {
+        "Native Rust JWST NIRSpec MSA engine active; local Python msaexp bridge detected."
+            .to_string()
+    } else {
+        "Native Rust JWST NIRSpec MSA engine active (built-in fallback); install Python msaexp for direct FITS bridge."
+            .to_string()
+    };
+
+    MsaexpBridgeStatus {
+        native_available: true,
+        native_engine: "rust-msaexp-native".to_string(),
+        python_bridge_available,
+        msaexp_version,
+        astropy_version,
+        install_command: "pip install msaexp astropy".to_string(),
+        note,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nirspec_lsf_curves_are_physical_and_monotonic_where_expected() {
+        let r_prism_115 = nirspec_lsf_r(NirspecGrating::PrismClear, 1.15, 1.0);
+        let r_prism_500 = nirspec_lsf_r(NirspecGrating::PrismClear, 5.00, 1.0);
+        assert!(r_prism_115 > 25.0 && r_prism_115 < 45.0);
+        assert!(r_prism_500 > 240.0 && r_prism_500 < 360.0);
+
+        let r_g235_lo = nirspec_lsf_r(NirspecGrating::G235mF170lp, 1.70, 1.0);
+        let r_g235_hi = nirspec_lsf_r(NirspecGrating::G235mF170lp, 3.10, 1.0);
+        assert!(r_g235_hi > r_g235_lo);
+        assert!(r_g235_lo > 650.0 && r_g235_hi < 1400.0);
+    }
+
+    #[test]
+    fn msaexp_recovers_high_z_prism_redshift_and_oiii_lines() {
+        let req = MsaexpToolkitRequest {
+            preset_id: "glass_z7_oiii".to_string(),
+            grating: NirspecGrating::PrismClear,
+            true_redshift: 7.20,
+            z_min: 0.2,
+            z_max: 14.5,
+            snr_continuum: 20.0,
+            continuum_ujy: 0.50,
+            line_strength: 1.8,
+            dust_ebv: 0.10,
+            velocity_disp_kms: 80.0,
+            lsf_scale: 1.3,
+            n_spline: 6,
+            seed: 42,
+            custom_wave_um: None,
+            custom_flux_ujy: None,
+            custom_err_ujy: None,
+        };
+        let res = run_msaexp_toolkit(&req).expect("msaexp run should succeed");
+        assert!(
+            (res.z_spec - 7.20).abs() < 0.08,
+            "expected z_spec ~ 7.20, got {}",
+            res.z_spec
+        );
+        assert!(res.z_err.is_finite() && res.z_err > 0.0);
+        assert!(res.reduced_chi2.is_finite() && res.reduced_chi2 < 3.0);
+        assert!(res.n_lines_detected >= 2);
+        let oiii5007 = res.lines.iter().find(|l| l.name == "oiii_5007").unwrap();
+        assert!(oiii5007.in_coverage);
+        assert!(oiii5007.snr > 5.0, "expected strong [OIII]5007 detection");
+        assert_eq!(res.trace_2d.n_spatial, 15);
+        assert!(!res.pz_curve.is_empty());
+    }
+
+    #[test]
+    fn msaexp_recovers_g235m_redshift_and_balmer_decrement_ebv() {
+        let req = MsaexpToolkitRequest {
+            preset_id: "ceers_z2_balmer".to_string(),
+            grating: NirspecGrating::G235mF170lp,
+            true_redshift: 2.55,
+            z_min: 1.5,
+            z_max: 3.5,
+            snr_continuum: 25.0,
+            continuum_ujy: 1.2,
+            line_strength: 2.0,
+            dust_ebv: 0.35,
+            velocity_disp_kms: 95.0,
+            lsf_scale: 1.2,
+            n_spline: 5,
+            seed: 7,
+            custom_wave_um: None,
+            custom_flux_ujy: None,
+            custom_err_ujy: None,
+        };
+        let res = run_msaexp_toolkit(&req).expect("g235m balmer run should succeed");
+        assert!(
+            (res.z_spec - 2.55).abs() < 0.02,
+            "expected z_spec ~ 2.55, got {}",
+            res.z_spec
+        );
+        assert!(res.balmer.available, "H-alpha & H-beta should both be in G235M at z=2.55");
+        let ebv = res.balmer.ebv_mag.unwrap();
+        assert!(
+            (ebv - 0.35).abs() < 0.25,
+            "expected E(B-V) near 0.35, got {ebv}"
+        );
+    }
+
+    #[test]
+    fn msaexp_rejects_invalid_and_non_finite_inputs() {
+        let bad = MsaexpToolkitRequest {
+            true_redshift: f64::NAN,
+            ..Default::default()
+        };
+        assert!(run_msaexp_toolkit(&bad).is_err());
+
+        let bad2 = MsaexpToolkitRequest {
+            z_min: 5.0,
+            z_max: 4.0,
+            ..Default::default()
+        };
+        assert!(run_msaexp_toolkit(&bad2).is_err());
+
+        let bad3 = MsaexpToolkitRequest {
+            preset_id: "bad\"\nimport os".to_string(),
+            ..Default::default()
+        };
+        assert!(run_msaexp_toolkit(&bad3).is_err());
+
+        // Custom wavelengths outside the selected grating coverage must be rejected
+        let oob_wave: Vec<f64> = (0..24).map(|i| 10.0 + (i as f64) * 0.4).collect();
+        let oob_flux = vec![1.0; oob_wave.len()];
+        let oob_err = vec![0.1; oob_wave.len()];
+        let bad_oob = MsaexpToolkitRequest {
+            grating: NirspecGrating::PrismClear,
+            custom_wave_um: Some(oob_wave),
+            custom_flux_ujy: Some(oob_flux),
+            custom_err_ujy: Some(oob_err),
+            ..Default::default()
+        };
+        let err = run_msaexp_toolkit(&bad_oob).unwrap_err();
+        assert!(
+            err.contains("PRISM/CLEAR"),
+            "expected grating coverage error, got: {err}"
+        );
+
+        // An in-band custom wavelength subset for G235M/F170LP (1.66..3.17 um) must succeed
+        let sub_wave: Vec<f64> = (0..32).map(|i| 1.80 + (i as f64) * 0.03).collect();
+        let sub_flux = vec![0.8; sub_wave.len()];
+        let sub_err = vec![0.05; sub_wave.len()];
+        let ok_sub = MsaexpToolkitRequest {
+            grating: NirspecGrating::G235mF170lp,
+            z_min: 1.5,
+            z_max: 3.5,
+            custom_wave_um: Some(sub_wave),
+            custom_flux_ujy: Some(sub_flux),
+            custom_err_ujy: Some(sub_err),
+            ..Default::default()
+        };
+        let sub_res = run_msaexp_toolkit(&ok_sub).expect("in-band custom subset should succeed");
+        assert_eq!(sub_res.spectrum.len(), 32);
+    }
+}

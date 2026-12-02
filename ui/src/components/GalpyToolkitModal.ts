@@ -4,6 +4,7 @@ import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 export type GalpyIntegratorKind = 'leapfrog' | 'rk4';
 
@@ -216,9 +217,6 @@ export interface GalpyToolkitModalOptions {
 
 type GalpyTabId = 'orbit' | 'rotcurve' | 'conservation' | 'export';
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace";
 const STYLE_ID = 'galpy-toolkit-modal-styles';
 
 function ensureStyles(): void {

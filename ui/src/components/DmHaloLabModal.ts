@@ -6,6 +6,7 @@ import { drawMathText, formatMathHtml, escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { UI_SANS } from '../utils/typography';
 export type DmSourcePresetId =
   | 'tng50_mw_nfw'
   | 'fire2_cored_dwarf'
@@ -157,8 +158,6 @@ export interface DmHaloLabModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 
 function modelColor(id: string, isLight: boolean): string {
   switch (id) {

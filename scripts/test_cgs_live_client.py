@@ -379,10 +379,18 @@ class TestCgsClientV2(unittest.TestCase):
         self.assertNotIn("exposure_ks", echo_xr)
 
     def test_parity_wrappers_toolkits_ai_maps_camels_obs_jwst_and_waves_59b_65b(self) -> None:
-        self.assertEqual(len(cgs_live_client.CANONICAL_TOOLKIT_SLUGS), 33)
+        self.assertEqual(len(cgs_live_client.CANONICAL_TOOLKIT_SLUGS), 39)
+        self.assertIn("galax", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)
+        self.assertIn("halox", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)
+        self.assertIn("pyigm", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)
+        self.assertIn("pianistpy", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)
         self.assertIn("linetools", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)
+        self.assertIn("thor", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)
         self.assertIn("rascas", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)
         self.assertIn("voigtfit", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)
+        self.assertIn("msaexp", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)
+        self.assertEqual(self.client.toolkit_status("msaexp")["path"], "/api/toolkits/msaexp/status")
+        self.assertEqual(self.client.toolkit_run("msaexp", {"grating": "prism_clear"})["path"], "/api/toolkits/msaexp/run")
 
         # Toolkit status routing for /bridge, /engines, and /status
         self.assertEqual(self.client.toolkit_status("prospector")["path"], "/api/toolkits/prospector/bridge")
@@ -390,6 +398,8 @@ class TestCgsClientV2(unittest.TestCase):
         self.assertEqual(self.client.toolkit_status("skirt")["path"], "/api/toolkits/skirt/engines")
         self.assertEqual(self.client.toolkit_status("eazy-sextractor")["path"], "/api/toolkits/eazy-sextractor/engines")
         self.assertEqual(self.client.toolkit_status("cloudy")["path"], "/api/toolkits/cloudy/status")
+        self.assertEqual(self.client.toolkit_status("galax")["path"], "/api/toolkits/galax/status")
+        self.assertEqual(self.client.toolkit_run("galax", {"preset_id": "gd1_chen25"})["path"], "/api/toolkits/galax/run")
         self.assertEqual(self.client.toolkit_run("cloudy", {"log_nh": -3.0})["path"], "/api/toolkits/cloudy/run")
 
         with self.assertRaises(ValueError):

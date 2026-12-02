@@ -12,10 +12,10 @@ import { WorkspaceBar } from './WorkspaceBar';
 
 export const GITHUB_REPO_URL = 'https://github.com/tanmay-starslab/halosight';
 
-const ASK_ICON_SVG = renderShellGlassIcon('ask-ai', 15);
-const SIDEBAR_ICON_SVG = renderShellGlassIcon('sidebar-toggle', 17);
-const OBJECT_GALAXY_ICON_SVG = renderShellGlassIcon('object-galaxy', 15, 'crumb-icon');
-const SEARCH_PALETTE_ICON_SVG = renderShellGlassIcon('search-palette', 14, 'crumb-search-icon');
+const ASK_ICON_SVG = renderShellGlassIcon('ask-ai', 18);
+const SIDEBAR_ICON_SVG = renderShellGlassIcon('sidebar-toggle', 20);
+const OBJECT_GALAXY_ICON_SVG = renderShellGlassIcon('object-galaxy', 18, 'crumb-icon');
+const SEARCH_PALETTE_ICON_SVG = renderShellGlassIcon('search-palette', 18, 'crumb-search-icon');
 
 export interface TopHeaderActions {
   onRecenter: () => void;
@@ -235,7 +235,6 @@ export class TopHeader {
           type="button"
           class="icon-btn-flat header-sidebar-toggle"
           data-action="toggle-rail"
-          data-tooltip="Toggle Sidebar (⌘B)"
           data-tip-title="Toggle Sidebar"
           data-tip="Show or hide the workbench catalog drawer."
           data-tip-shortcut="⌘B"
@@ -551,7 +550,6 @@ export class TopHeader {
           type="button"
           class="header-pill-btn header-ask-btn"
           data-action="toggle-ask"
-          data-tooltip="Ask about the current sightline (A)"
           data-tip-title="Ask about the current sightline"
           data-tip-shortcut="A"
           aria-label="Ask HaloSight"
@@ -1210,7 +1208,6 @@ export class TopHeader {
       this.railToggleBtn.setAttribute('aria-expanded', String(expanded));
       const label = expanded ? 'Collapse Sidebar' : 'Expand Sidebar';
       this.railToggleBtn.setAttribute('aria-label', label);
-      this.railToggleBtn.dataset.tooltip = `${label} (⌘B)`;
       this.railToggleBtn.dataset.tipTitle = label;
     }
 

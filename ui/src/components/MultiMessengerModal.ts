@@ -13,6 +13,7 @@ import {
 } from './Observatory2DInspector';
 
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export type ProjectionMapId =
   | 'xray_soft'
   | 'xray_hard'
@@ -150,9 +151,6 @@ const LINE_COMPLEXES: ReadonlyArray<{ id: XrayLineComplexId; label: string }> = 
   { id: 'FeXXVI', label: 'Fe XXVI 7.0' },
 ];
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
 const CMAP_MAGMA: readonly RgbStop[] = [
   [5, 4, 15],

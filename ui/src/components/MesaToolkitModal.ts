@@ -5,6 +5,7 @@ import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { uisfx } from '../utils/uisfx';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 export type MesaWindScheme = 'reimers' | 'blocker' | 'dutch' | 'none';
 export type MesaPresetId =
@@ -116,9 +117,6 @@ export interface MesaToolkitModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace";
 
 export const MESA_PRESETS: Record<MesaPresetId, Omit<MesaRunConfig, 'preset'> & { label: string }> = {
   solar_1msun: {

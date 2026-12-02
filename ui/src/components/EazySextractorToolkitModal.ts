@@ -5,6 +5,7 @@ import { store } from '../state/store';
 import { isValidImageDataDimensions } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 export type EazySepTabId = 'eazy' | 'sextractor' | 'exports';
 export type EazyPresetId =
@@ -134,9 +135,6 @@ export interface EazySextractorToolkitModalOptions {
   onNotify?: (msg: string, sub?: string) => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace";
 
 const EAZY_PRESETS: readonly { id: EazyPresetId; label: string }[] = [
   { id: 'jwst_highz_dropout', label: 'JWST Dropout (z = 8.5)' },

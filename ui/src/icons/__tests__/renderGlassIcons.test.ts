@@ -35,6 +35,8 @@ const EXPECTED_ICONS: readonly RenderGlassIconName[] = [
   'map-sightline',
   'map-colormap',
   'map-live-sync',
+  'map-ifu-cube',
+  'map-open-fits',
   'spec-lsf',
   'spec-voigt',
   'spec-frame-rest',

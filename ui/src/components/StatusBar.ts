@@ -14,7 +14,6 @@ import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { tactileSound } from '../utils/tactileSound';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
-import { iconSvg } from './IconSprite';
 import { GITHUB_REPO_URL } from './TopHeader';
 
 import { escapeHtml } from '../utils/mathFormat';
@@ -55,20 +54,21 @@ export interface StatusBarSpectraState {
 
 const PROJECTION_AXES: readonly ProjectionAxisId[] = ['XY', 'XZ', 'YZ'];
 
-const SB_ACTIVITY_ICON = renderShellGlassIcon('rail-activity', 14, 'sb-icon');
-const SB_CREDITS_ICON = renderShellGlassIcon('help-compass', 14, 'sb-icon');
-const renderSbGpuIcon = () => renderShellGlassIcon('status-gpu', 14, 'sb-icon');
-const renderSbOrbitIcon = () => renderShellGlassIcon('status-orbit', 14, 'sb-icon');
-const renderSbVirialIcon = () => renderShellGlassIcon('status-grid', 14, 'sb-icon');
-const renderSbCameraIcon = () => renderShellGlassIcon('status-camera-snap', 14, 'sb-icon');
-const renderSbSyncIcon = () => renderShellGlassIcon('status-sync', 14, 'sb-icon');
-const renderSbFitsIcon = () => renderShellGlassIcon('status-fits', 14, 'sb-icon');
-const renderSbPngIcon = () => renderShellGlassIcon('status-png', 14, 'sb-icon');
-const renderSbVoigtIcon = () => renderShellGlassIcon('status-voigt', 14, 'sb-icon');
-const renderSbMacroIcon = () => renderShellGlassIcon('status-macro', 14, 'sb-icon');
-const renderSbSearchIcon = () => renderShellGlassIcon('search-palette', 14, 'sb-icon');
+const SB_ACTIVITY_ICON = renderShellGlassIcon('rail-activity', 18, 'sb-icon');
+const SB_CREDITS_ICON = renderShellGlassIcon('status-credits', 18, 'sb-icon');
+const SB_GITHUB_ICON = renderShellGlassIcon('status-github', 18, 'sb-icon');
+const renderSbGpuIcon = () => renderShellGlassIcon('status-gpu', 18, 'sb-icon');
+const renderSbOrbitIcon = () => renderShellGlassIcon('status-orbit', 18, 'sb-icon');
+const renderSbVirialIcon = () => renderShellGlassIcon('status-grid', 18, 'sb-icon');
+const renderSbCameraIcon = () => renderShellGlassIcon('status-camera-snap', 18, 'sb-icon');
+const renderSbSyncIcon = () => renderShellGlassIcon('status-sync', 18, 'sb-icon');
+const renderSbFitsIcon = () => renderShellGlassIcon('status-fits', 18, 'sb-icon');
+const renderSbPngIcon = () => renderShellGlassIcon('status-png', 18, 'sb-icon');
+const renderSbVoigtIcon = () => renderShellGlassIcon('status-voigt', 18, 'sb-icon');
+const renderSbMacroIcon = () => renderShellGlassIcon('status-macro', 18, 'sb-icon');
+const renderSbSearchIcon = () => renderShellGlassIcon('search-palette', 18, 'sb-icon');
 const renderSbSoundIcon = (enabled: boolean) =>
-  renderShellGlassIcon(enabled ? 'sound-on' : 'sound-off', 14, 'sb-icon');
+  renderShellGlassIcon(enabled ? 'sound-on' : 'sound-off', 18, 'sb-icon');
 
 function resolveEffectiveWorkspace(
   ws: WorkspaceId,
@@ -377,7 +377,6 @@ export class StatusBar {
           aria-expanded="false"
           aria-controls="${BACKGROUND_ACTIVITY_DRAWER_ID}"
           aria-label="Background Activity"
-          data-tooltip="Background Activity"
           data-tip-title="Background Activity"
           data-tip="Inspect live background activity, LOD streaming, downloads, and tasks."
         >
@@ -392,8 +391,7 @@ export class StatusBar {
           data-action="toggle-tactile-sound"
           aria-pressed="false"
           aria-label="Enable Tactile Sound"
-          data-tooltip="Tactile Sound: Off"
-          data-tip-title="Tactile Sound"
+          data-tip-title="Tactile Sound: Off"
           data-tip="Toggle subtle WebAudio micro-click feedback."
         >
           ${renderSbSoundIcon(false)}
@@ -405,13 +403,12 @@ export class StatusBar {
           target="_blank"
           rel="noopener noreferrer"
           aria-label="HaloSight on GitHub"
-          data-tooltip="HaloSight on GitHub"
           data-tip-title="HaloSight on GitHub"
           data-tip="Open the GitHub repository for issues, discussions, and releases."
           style="text-decoration:none;"
           data-action="open-github"
         >
-          ${iconSvg('github', 12)}
+          ${SB_GITHUB_ICON}
           <span class="sb-btn-label">GitHub</span>
         </a>
         <span class="status-sep sb-sep" data-sep="credits" aria-hidden="true"></span>
@@ -420,7 +417,6 @@ export class StatusBar {
           class="status-link-btn"
           data-action="open-credits"
           aria-label="Simulation Data Credits"
-          data-tooltip="Simulation Data Credits"
           data-tip-title="Simulation Data Credits"
           data-tip="View simulation data provenance and BibTeX citations."
         >
@@ -581,7 +577,6 @@ export class StatusBar {
     this.soundBtnEl.setAttribute('aria-pressed', String(enabled));
     const label = enabled ? 'Disable Tactile Sound' : 'Enable Tactile Sound';
     this.soundBtnEl.setAttribute('aria-label', label);
-    this.soundBtnEl.dataset.tooltip = enabled ? 'Tactile Sound: On' : 'Tactile Sound: Off';
     this.soundBtnEl.dataset.tipTitle = enabled ? 'Tactile Sound: On' : 'Tactile Sound: Off';
   }
 
@@ -621,8 +616,7 @@ export class StatusBar {
           data-sb-cmd="toggle-orbit"
           aria-pressed="${String(state.autoOrbit)}"
           aria-label="Toggle Auto-Orbit"
-          data-tooltip="Toggle Auto-Orbit (O)"
-          data-tip-title="Auto-Orbit"
+          data-tip-title="Toggle Auto-Orbit"
           data-tip-shortcut="O"
         >
           ${renderSbOrbitIcon()}
@@ -634,8 +628,7 @@ export class StatusBar {
           data-sb-cmd="toggle-virial"
           aria-pressed="${String(state.layers.virialShell)}"
           aria-label="Toggle Virial Ring and Grid"
-          data-tooltip="Toggle Virial Ring and Grid"
-          data-tip-title="Virial Ring and Grid"
+          data-tip-title="Toggle Virial Ring and Grid"
         >
           ${renderSbVirialIcon()}
           <span class="sb-btn-label">Virial Ring</span>
@@ -645,8 +638,7 @@ export class StatusBar {
           class="sb-icon-btn"
           data-sb-cmd="save-snapshot"
           aria-label="Save 3D Snapshot PNG"
-          data-tooltip="Save 3D Snapshot (PNG)"
-          data-tip-title="Save 3D Snapshot"
+          data-tip-title="Save 3D Snapshot (PNG)"
         >
           ${renderSbCameraIcon()}
           <span class="sb-btn-label">Snapshot</span>
@@ -663,8 +655,7 @@ export class StatusBar {
           class="sb-pill sb-pill-btn"
           data-sb-cmd="cycle-axis"
           aria-label="Cycle 2D Projection Axis"
-          data-tooltip="Cycle Projection Axis (XY / XZ / YZ)"
-          data-tip-title="Projection Axis"
+          data-tip-title="Cycle Projection Axis (XY / XZ / YZ)"
         >
           <span>Axis ${escapeHtml(this.map2DState.axis)}</span>
         </button>
@@ -679,7 +670,6 @@ export class StatusBar {
           data-sb-cmd="toggle-live-sync"
           aria-pressed="${String(this.map2DState.liveSync)}"
           aria-label="Toggle Live 3D Sync"
-          data-tooltip="Live 3D Sync"
           data-tip-title="Live 3D Sync"
         >
           ${renderSbSyncIcon()}
@@ -691,8 +681,7 @@ export class StatusBar {
           data-sb-cmd="toggle-pv-slit"
           aria-pressed="${String(this.map2DState.pvSlitActive)}"
           aria-label="Toggle Position-Velocity Slit"
-          data-tooltip="Toggle PV Slit Inspector"
-          data-tip-title="PV Slit"
+          data-tip-title="Toggle PV Slit Inspector"
         >
           ${renderSbVirialIcon()}
           <span class="sb-btn-label">PV Slit</span>
@@ -702,7 +691,6 @@ export class StatusBar {
           class="sb-icon-btn"
           data-sb-cmd="export-fits"
           aria-label="Export 2D Map as FITS"
-          data-tooltip="Export FITS"
           data-tip-title="Export FITS"
         >
           ${renderSbFitsIcon()}
@@ -713,7 +701,6 @@ export class StatusBar {
           class="sb-icon-btn"
           data-sb-cmd="export-map-png"
           aria-label="Export 2D Map as PNG"
-          data-tooltip="Export PNG"
           data-tip-title="Export PNG"
         >
           ${renderSbPngIcon()}
@@ -748,8 +735,7 @@ export class StatusBar {
           data-sb-cmd="toggle-spectra-frame"
           aria-pressed="${String(isObs)}"
           aria-label="Toggle Rest or Observed Wavelength Frame"
-          data-tooltip="Switch Rest / Observed Frame"
-          data-tip-title="Wavelength Frame"
+          data-tip-title="Switch Rest / Observed Frame"
         >
           ${renderSbSyncIcon()}
           <span class="sb-btn-label">${isObs ? 'Obs Frame' : 'Rest Frame'}</span>
@@ -759,8 +745,7 @@ export class StatusBar {
           class="sb-icon-btn"
           data-sb-cmd="open-voigt-lab"
           aria-label="Open Voigt Fitting Lab"
-          data-tooltip="Open Voigt Fitting Lab"
-          data-tip-title="Voigt Lab"
+          data-tip-title="Open Voigt Fitting Lab"
         >
           ${renderSbVoigtIcon()}
           <span class="sb-btn-label">Voigt Lab</span>
@@ -770,8 +755,7 @@ export class StatusBar {
           class="sb-icon-btn"
           data-sb-cmd="export-spectra-csv"
           aria-label="Export Spectrum CSV"
-          data-tooltip="Export Spectrum (CSV)"
-          data-tip-title="Export Spectrum"
+          data-tip-title="Export Spectrum (CSV)"
         >
           ${renderSbFitsIcon()}
           <span class="sb-btn-label">Export</span>
@@ -799,7 +783,6 @@ export class StatusBar {
         class="sb-icon-btn"
         data-sb-cmd="open-palette"
         aria-label="Quick Search Command Palette"
-        data-tooltip="Quick Search (⌘K)"
         data-tip-title="Quick Search"
         data-tip-shortcut="⌘K"
       >
@@ -812,8 +795,7 @@ export class StatusBar {
         data-sb-cmd="open-macro-recorder"
         aria-pressed="${String(isRec)}"
         aria-label="Open Macro Recorder"
-        data-tooltip="Macro Recorder Studio"
-        data-tip-title="Macro Recorder"
+        data-tip-title="Macro Recorder Studio"
       >
         ${renderSbMacroIcon()}
         <span class="sb-btn-label">${isRec ? 'Recording' : 'Macro Recorder'}</span>
