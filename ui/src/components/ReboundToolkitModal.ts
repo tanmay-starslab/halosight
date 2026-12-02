@@ -8,6 +8,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { getPlotTheme } from '../utils/plotTheme';
 export type ReboundIntegrator = 'whfast' | 'velocity_verlet';
 export type ReboundPresetId =
   | 'exoplanet_resonant'
@@ -148,7 +149,6 @@ export interface ReboundToolkitModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
 }
-
 
 const STYLE_ID = 'rebound-toolkit-modal-styles';
 
@@ -452,46 +452,6 @@ function ensureStyles(): void {
 }
 `;
   document.head.appendChild(style);
-}
-
-interface PlotTheme {
-  panelBg: string;
-  border: string;
-  grid: string;
-  text: string;
-  textMuted: string;
-  energy: string;
-  angmom: string;
-  megno: string;
-  megnoRef: string;
-}
-
-function getPlotTheme(): PlotTheme {
-  const isLight = store.get().theme === 'light';
-  if (isLight) {
-    return {
-      panelBg: '#ffffff',
-      border: 'rgba(17, 19, 24, 0.20)',
-      grid: 'rgba(17, 19, 24, 0.09)',
-      text: '#111318',
-      textMuted: '#4b515e',
-      energy: '#0369a1',
-      angmom: '#047857',
-      megno: '#be123c',
-      megnoRef: '#b45309',
-    };
-  }
-  return {
-    panelBg: '#12151e',
-    border: 'rgba(255, 255, 255, 0.16)',
-    grid: 'rgba(255, 255, 255, 0.08)',
-    text: '#eef1f6',
-    textMuted: '#8892a4',
-    energy: '#38bdf8',
-    angmom: '#34d399',
-    megno: '#fb7185',
-    megnoRef: '#f59e0b',
-  };
 }
 
 function prepCanvas(

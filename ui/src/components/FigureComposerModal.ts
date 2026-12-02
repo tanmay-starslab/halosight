@@ -1,6 +1,7 @@
 import { lut } from '../engine/colormaps';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { escapeLatex, triggerBlobDownload as triggerDownload } from '../lib/exportUtils';
+import { crc32 } from '../utils/binaryExport';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -161,26 +162,6 @@ const LAYOUT_SPECS: Record<ComposerLayoutId, { label: string; slotCount: number 
 };
 
 const STYLE_ID = 'cgs-figure-composer-styles';
-
-const CRC_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) {
-      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-
-function crc32(buf: Uint8Array, start: number, end: number): number {
-  let c = 0xffffffff;
-  for (let i = start; i < end; i++) {
-    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
 
 function injectPngDpi(pngBytes: Uint8Array, dpi: number): Uint8Array {
   if (

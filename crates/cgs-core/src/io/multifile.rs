@@ -55,13 +55,6 @@ impl SubvolumeFilter {
             max_cells,
         }
     }
-
-    /// Returns `true` when either a spatial radius crop or a cell budget is active.
-    #[inline]
-    pub fn is_active(&self) -> bool {
-        let s = self.sanitized();
-        s.radius_kpc.is_some() || s.max_cells.is_some()
-    }
 }
 
 /// Extraction telemetry emitted by bounded-RAM subvolume loaders.

@@ -1,6 +1,6 @@
 import { hashSeed } from '../utils/sharedHelpers';
 import { parseSpiceAbsorbers, type SpiceAbsorber } from '../lib/spiceAbsorbers';
-import { APP_VERSION, EMISSION_LINE_MAP, EMISSION_LINES_12, FIELD_MAP, IONS_16 } from '../data/catalog';
+import { APP_VERSION, EMISSION_LINE_MAP, FIELD_MAP, IONS_16 } from '../data/catalog';
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import {
   cleanTngApiKey,
@@ -29,12 +29,10 @@ export {
 import type {
   CosmicObject,
   EmissionLineId,
-  EmissionLineSpec,
   EngineMode,
   FieldId,
   IonSpectrum,
   LosProfileSample,
-  MultiLevelVolume,
   MultiMessengerIntegrals,
   RayGeometry,
   RenderMode,
@@ -261,38 +259,6 @@ export async function initDesktopBackend(): Promise<EmbeddedServerConfig | null>
   return null;
 }
 
-/**
- * Fetch the 12 CLOUDY c17.03 emission line specs from cgs-server (GET /api/emission-lines),
- * falling back cleanly to the embedded client catalog if offline.
- */
-export async function fetchEmissionLines(): Promise<EmissionLineSpec[]> {
-  try {
-    const res = await fetch(`${API_BASE}/api/emission-lines`);
-    if (res.ok) {
-      const json = await res.json();
-      if (Array.isArray(json.lines) && json.lines.length > 0) {
-        return json.lines.map((l: Record<string, unknown>) => {
-          const id = String(l.id) as EmissionLineId;
-          const fallback = EMISSION_LINE_MAP[id];
-          return {
-            id,
-            label: String(l.label ?? fallback?.label ?? id),
-            short: String(l.short ?? fallback?.short ?? id),
-            wave_a: Number(l.wave_a ?? fallback?.wave_a ?? 0),
-            band: String(l.band ?? fallback?.band ?? 'Optical') as EmissionLineSpec['band'],
-            sb_min: Number(l.sb_min ?? fallback?.sb_min ?? -23),
-            sb_max: Number(l.sb_max ?? fallback?.sb_max ?? -16),
-            colormap: fallback?.colormap ?? 'inferno',
-          };
-        });
-      }
-    }
-  } catch {
-    // fallback below
-  }
-  return EMISSION_LINES_12;
-}
-
 export interface HealthResponse {
   status: string;
   cores?: number;
@@ -424,29 +390,6 @@ export interface SimulationInspectResult {
   recommended_mode?: string;
   inspect_ms?: number;
   [key: string]: unknown;
-}
-
-/**
- * Header-only fast inspection of local HDF5 snapshots, multi-file snapdirs,
- * FITS 3D/4D spectral cubes, and NPZ/NPY volumes via POST /api/simulation/inspect.
- */
-export async function inspectSimulation(path: string): Promise<SimulationInspectResult> {
-  const res = await fetch(`${API_BASE}/api/simulation/inspect`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path }),
-  });
-  if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
-    try {
-      const errJson = (await res.json()) as { error?: string };
-      if (errJson.error) detail = errJson.error;
-    } catch {
-      // ignore parse failure
-    }
-    throw new Error(detail);
-  }
-  return (await res.json()) as SimulationInspectResult;
 }
 
 /**
@@ -685,142 +628,6 @@ export async function fetchVolumeCube(params: {
     isPhysicalEmission: false,
     sbMin: isEmission ? lineSpec.sb_min : undefined,
     sbMax: isEmission ? lineSpec.sb_max : undefined,
-  };
-}
-
-/**
- * Fetch 3 nested concentric volume levels (L0: 1.0x, L1: 0.25x, L2: 0.0625x halfExtent)
- * from /api/volume/multilevel with graceful fallback to /api/volume/voxelize (or /api/volume)
- * and high-resolution multi-scale synthesis when offline.
- */
-export async function fetchMultiLevelVolume(params: {
-  engineMode: EngineMode;
-  object: CosmicObject;
-  field: FieldId;
-  renderMode?: RenderMode;
-  emissionLine?: EmissionLineId;
-  center: [number, number, number];
-  halfExtent: number;
-  lodLevel: number;
-  signal?: AbortSignal;
-}): Promise<MultiLevelVolume> {
-  const { engineMode, object, field, renderMode, emissionLine, center, halfExtent, lodLevel, signal } = params;
-  const t0 = performance.now();
-  const isEmission = renderMode === 'emission';
-  const lineId: EmissionLineId = emissionLine ?? 'Ha_6563';
-  const lineSpec = EMISSION_LINE_MAP[lineId];
-  const ION_FIELDS = new Set(['HI', 'MgII', 'CIV', 'OVI', 'NeVIII', 'OVII', 'OVIII']);
-  const rustField = isEmission ? `SB_${lineId}` : ION_FIELDS.has(field) ? `SB_${field}` : field;
-  const dim = lodLevel >= 4 ? 72 : 64;
-
-  // 1. Try dedicated /api/volume/multilevel endpoint if exposed by cgs-server
-  if (engineMode === 'rust-local') {
-    const kpcScale = unitToKpcFactor(getCanonicalUnit(object));
-    try {
-      const res = await fetch(`${API_BASE}/api/volume/multilevel`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          center_kpc: [center[0] * kpcScale, center[1] * kpcScale, center[2] * kpcScale],
-          half_widths_kpc: [
-            halfExtent * kpcScale,
-            halfExtent * 0.25 * kpcScale,
-            halfExtent * 0.0625 * kpcScale,
-          ],
-          resolution: dim,
-          field: rustField,
-          redshift: object.redshift,
-          encoding: 'f32',
-        }),
-        signal,
-      });
-      if (res.ok && (res.headers.get('content-type') || '').includes('application/octet-stream')) {
-        const buf = await res.arrayBuffer();
-        const decoded = await volumeDecodeClient.decodeVolumeBuffer(buf, {
-          levelCount: 3,
-          isEmission,
-          encoding: 'f32',
-        });
-        const cubeDim = decoded.dim;
-        if (cubeDim >= 16 && decoded.levels.length === 3) {
-          const latencyMs = Number(res.headers.get('x-cgs-elapsed-ms') ?? performance.now() - t0);
-          const meta = FIELD_MAP[field];
-          const sbMin = Number(res.headers.get('x-cgs-sb-min') ?? lineSpec.sb_min);
-          const sbMax = Number(res.headers.get('x-cgs-sb-max') ?? lineSpec.sb_max);
-          const buildCube = (levelIdx: number, scale: number): VolumeCube => {
-            const lv = decoded.levels[levelIdx];
-            return {
-              dim: cubeDim,
-              data: lv.data,
-              field: isEmission ? rustField : field,
-              center,
-              halfExtent: halfExtent * scale,
-              unit: object.unit,
-              lodLevel: levelIdx,
-              minVal: isEmission ? sbMin : (meta?.logMin ?? -6),
-              maxVal: isEmission ? sbMax : (meta?.logMax ?? 0),
-              latencyMs,
-              source: 'rust-local',
-              isPhysicalEmission: isEmission,
-              sbMin: isEmission ? sbMin : undefined,
-              sbMax: isEmission ? sbMax : undefined,
-            };
-          };
-          return {
-            l0: buildCube(0, 1.0),
-            l1: buildCube(1, 0.25),
-            l2: buildCube(2, 0.0625),
-            totalLatencyMs: latencyMs,
-          };
-        }
-      }
-    } catch (err) {
-      if (signal?.aborted) throw err;
-    }
-  }
-
-  // 2. Fetch L0 (coarse full box) via /api/volume/voxelize or fallback
-  const l0 = await fetchVolumeCube(params);
-  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-
-  // 3. Populate nested L1 (±0.25) and L2 (±0.0625) in parallel (or locally if synthetic)
-  let l1: VolumeCube | null = null;
-  let l2: VolumeCube | null = null;
-  if (l0.source !== 'synthetic') {
-    const [r1, r2] = await Promise.all([
-      fetchVolumeCube({ ...params, halfExtent: halfExtent * 0.25, lodLevel: Math.min(4, lodLevel) }),
-      fetchVolumeCube({ ...params, halfExtent: halfExtent * 0.0625, lodLevel: Math.min(4, lodLevel) }),
-    ]);
-    l1 = r1;
-    l2 = r2;
-  } else {
-    const fallbackField: FieldId = isEmission
-      ? lineSpec.band === 'X-ray'
-        ? 'OVII'
-        : lineSpec.band === 'Optical' || lineSpec.band === 'NUV'
-          ? 'HI'
-          : 'OVI'
-      : field;
-    const fineDim = 64;
-    l1 = {
-      ...l0,
-      dim: fineDim,
-      halfExtent: halfExtent * 0.25,
-      data: synthesizePhysicalVolume(object, fallbackField, center, halfExtent * 0.25, fineDim),
-    };
-    l2 = {
-      ...l0,
-      dim: fineDim,
-      halfExtent: halfExtent * 0.0625,
-      data: synthesizePhysicalVolume(object, fallbackField, center, halfExtent * 0.0625, fineDim),
-    };
-  }
-
-  return {
-    l0,
-    l1,
-    l2,
-    totalLatencyMs: Math.max(l0.latencyMs, performance.now() - t0),
   };
 }
 
@@ -1608,6 +1415,7 @@ function enforceByteBudget(maxBytes: number): void {
   }
 }
 
+/** @internal */
 export function getClientCacheLimits(): ClientCacheLimits {
   return { ...activeClientCacheLimits };
 }
@@ -3896,18 +3704,6 @@ export async function fetchTngSimulations(): Promise<TngSimulationsResponse> {
     throw new Error(await parseTngError(res));
   }
   return (await res.json()) as TngSimulationsResponse;
-}
-
-/**
- * Fetch the full allowlisted IllustrisTNG multi-category subhalo search field catalog
- * via `GET /api/tng/search-fields`.
- */
-export async function fetchTngSearchFields(): Promise<TngSearchFieldsResponse> {
-  const res = await fetch(`${API_BASE}/api/tng/search-fields`);
-  if (!res.ok) {
-    throw new Error(await parseTngError(res));
-  }
-  return (await res.json()) as TngSearchFieldsResponse;
 }
 
 /**

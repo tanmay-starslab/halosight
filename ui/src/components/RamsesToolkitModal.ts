@@ -6,6 +6,8 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { fmtSciHtml } from '../utils/safeFormat';
+export { fmtSciHtml };
 export type RamsesPresetId =
   | 'cosmo_zoom_cgm'
   | 'isolated_disk_ism'
@@ -270,13 +272,6 @@ export function fmtResolutionPc(dxPc: number): string {
   if (dxPc >= 1000) return `${(dxPc / 1000).toFixed(2)} kpc`;
   if (dxPc >= 1) return `${dxPc.toFixed(2)} pc`;
   return `${(dxPc * 1000).toFixed(1)} mpc`;
-}
-
-export function fmtSciHtml(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) return '0';
-  const exp = Math.floor(Math.log10(value));
-  const mant = value / 10 ** exp;
-  return `${mant.toFixed(2)} × 10<sup>${exp}</sup>`;
 }
 
 export function fmtMemoryGb(gb: number): string {

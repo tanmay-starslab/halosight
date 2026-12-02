@@ -1662,24 +1662,7 @@ pub fn compute_tbtf(
 // 4. 3D Planes of Satellites: Exact Jacobi 3x3 ToI + Orbital Poles + MC p-Value
 // ============================================================================
 
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-fn norm3(v: [f64; 3]) -> f64 {
-    dot3(v, v).sqrt()
-}
+use crate::math_util::{cross3, dot3, norm3};
 
 #[inline]
 fn normalize3(v: [f64; 3]) -> [f64; 3] {

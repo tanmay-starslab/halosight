@@ -7,6 +7,7 @@ import {
   type HiH2RadialBin,
 } from '../api/client';
 import { store } from '../state/store';
+import { downloadBlob } from '../utils/binaryExport';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
@@ -414,17 +415,6 @@ function formatMassLog(msun: number): string {
 function formatNum(v: number | null | undefined, digits = 2): string {
   if (typeof v !== 'number' || !Number.isFinite(v)) return 'N/A';
   return v.toFixed(digits);
-}
-
-function downloadBlob(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export class DiskIsmModal {
@@ -1483,7 +1473,7 @@ export class DiskIsmModal {
     if (!item) return;
     uisfx.play('select');
     const blob = new Blob([item.content], { type: 'text/csv;charset=utf-8' });
-    downloadBlob(blob, item.filename);
+    downloadBlob(item.filename, blob);
     const label =
       kind === 'kinematics' ? 'Exported Disk Kinematics CSV' : 'Exported HI/H2 Profiles CSV';
     this.opts.onNotify?.(label, item.filename);
@@ -1550,7 +1540,7 @@ export class DiskIsmModal {
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '_')
         .replace(/^_|_$/g, '');
-      downloadBlob(blob, `${slug || 'galaxy'}_disk_ism_${this.model}.png`);
+      downloadBlob(`${slug || 'galaxy'}_disk_ism_${this.model}.png`, blob);
       this.opts.onNotify?.('Exported 4-Panel PNG', `${this.model.toUpperCase()} publication figure`);
     }, 'image/png');
   }

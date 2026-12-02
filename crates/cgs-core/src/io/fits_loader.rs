@@ -106,12 +106,6 @@ impl FitsCube3D {
             None
         }
     }
-
-    /// Total number of voxels (`nx * ny * nz`).
-    #[inline]
-    pub fn voxel_count(&self) -> usize {
-        self.nx * self.ny * self.nz
-    }
 }
 
 fn bitpix_bytes(bitpix: i32) -> Result<usize, IoError> {

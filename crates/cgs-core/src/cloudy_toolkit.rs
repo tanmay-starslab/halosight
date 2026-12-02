@@ -24,14 +24,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 /// Clamp `val` into `[min, max]`, substituting `fallback` if `val` is `NaN` or infinite.
-#[inline]
-fn finite_clamp(val: f64, min: f64, max: f64, fallback: f64) -> f64 {
-    if val.is_finite() {
-        val.clamp(min, max)
-    } else {
-        fallback.clamp(min, max)
-    }
-}
+use crate::math_util::finite_clamp;
 
 /// Boltzmann constant [erg K^-1].
 const K_B_CGS: f64 = 1.380_649e-16;

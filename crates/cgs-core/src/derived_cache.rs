@@ -599,4 +599,14 @@ mod tests {
         assert!(stats.evictions >= 6);
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn test_derived_cache_with_max_mb() {
+        let root = unique_temp_dir("max-mb");
+        let cache = DerivedDiskCache::new(&root).with_max_mb(4);
+        assert_eq!(cache.max_bytes(), 4 * 1024 * 1024);
+        let cache_min = DerivedDiskCache::new(&root).with_max_mb(0);
+        assert_eq!(cache_min.max_bytes(), 1024 * 1024);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

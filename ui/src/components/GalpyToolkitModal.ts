@@ -6,6 +6,8 @@ import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { fmtSciExp as fmtSci } from '../utils/safeFormat';
+export { fmtSci };
 export type GalpyIntegratorKind = 'leapfrog' | 'rk4';
 
 export interface GalpyPotentialConfig {
@@ -201,12 +203,6 @@ export function defaultGalpyRequest(): GalpyToolkitRequest {
 export function fmtFinite(n: number | null | undefined, digits = 2, fallback = '--'): string {
   if (typeof n !== 'number' || !Number.isFinite(n)) return fallback;
   return n < 0 ? `\u2212${Math.abs(n).toFixed(digits)}` : n.toFixed(digits);
-}
-
-export function fmtSci(n: number | null | undefined, digits = 2, fallback = '--'): string {
-  if (typeof n !== 'number' || !Number.isFinite(n)) return fallback;
-  if (n === 0) return '0';
-  return n.toExponential(digits);
 }
 
 export interface GalpyToolkitModalOptions {

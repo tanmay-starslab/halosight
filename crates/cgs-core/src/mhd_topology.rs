@@ -1890,7 +1890,7 @@ fn get_or_build_fft_plan(n: usize) -> Arc<FftPlan1D> {
 }
 
 /// In-place iterative radix-2 Cooley–Tukey 1D FFT (`n` must be power of 2).
-#[allow(dead_code)]
+#[cfg(test)]
 fn fft_1d(buf: &mut [C64], inverse: bool) {
     let n = buf.len();
     if n <= 1 || !n.is_power_of_two() {
