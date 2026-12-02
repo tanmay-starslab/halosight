@@ -769,6 +769,8 @@ export class BlindFinderModal {
   private deltaBicThreshold = 6.0;
   private loading = false;
   private errorMsg: string | null = null;
+  private requestSeq = 0;
+  private requestAbortCtrl: AbortController | null = null;
 
   private result: BlindFindResult | null = null;
   private selectedSystemIdx = 0;
@@ -817,6 +819,10 @@ export class BlindFinderModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.requestAbortCtrl?.abort();
+    this.requestAbortCtrl = null;
+    this.requestSeq++;
+    this.loading = false;
     this.el.setAttribute('aria-hidden', 'true');
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
@@ -1048,6 +1054,12 @@ export class BlindFinderModal {
   }
 
   private async runBlindFind(): Promise<void> {
+    this.requestAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.requestAbortCtrl = ctrl;
+    const seq = ++this.requestSeq;
+    const isCurrent = () => seq === this.requestSeq && !ctrl.signal.aborted;
+
     this.loading = true;
     this.errorMsg = null;
     this.setStatus('Running iterative continuum fit, matched-filter bank &amp; doublet ranker…');
@@ -1072,12 +1084,15 @@ export class BlindFinderModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+        signal: ctrl.signal,
       });
-      const json = await resp.json();
-      if (!resp.ok) {
+      if (!isCurrent()) return;
+      const json = (await resp.json().catch(() => null)) as (BlindFindResult & { error?: string }) | null;
+      if (!isCurrent()) return;
+      if (!resp.ok || !json) {
         throw new Error(json?.error ?? `HTTP ${resp.status}`);
       }
-      this.result = json as BlindFindResult;
+      this.result = json;
       this.selectedSystemIdx = 0;
       this.deblend = this.result.top_deblend ?? null;
       this.exportBundle = null;
@@ -1093,11 +1108,15 @@ export class BlindFinderModal {
       );
       void this.refreshExportBundle();
     } catch (err) {
+      if (!isCurrent()) return;
       this.errorMsg = err instanceof Error ? err.message : String(err);
       this.setStatus(`<span style="color:var(--red,#ef4444);">Error: ${escapeHtml(this.errorMsg)}</span>`);
     } finally {
-      this.loading = false;
-      this.renderMain();
+      if (seq === this.requestSeq) {
+        if (this.requestAbortCtrl === ctrl) this.requestAbortCtrl = null;
+        this.loading = false;
+        this.renderMain();
+      }
     }
   }
 
@@ -1105,10 +1124,18 @@ export class BlindFinderModal {
     if (!this.result) return;
     const sys = this.result.systems[sysIdx];
     if (!sys) return;
+
+    this.requestAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.requestAbortCtrl = ctrl;
+    const seq = ++this.requestSeq;
+    const isCurrent = () => seq === this.requestSeq && !ctrl.signal.aborted;
+
     this.selectedSystemIdx = sysIdx;
     const lineIds = overrideLineIds && overrideLineIds.length > 0 ? overrideLineIds : sys.primary_line_ids;
 
     this.loading = true;
+    this.errorMsg = null;
     this.setStatus(`Running BIC multi-component Voigt deblender on ${escapeHtml(lineIds.join(' + '))} at z = ${sys.z_abs.toFixed(4)}…`);
     this.setActiveTab('deblend');
 
@@ -1128,12 +1155,15 @@ export class BlindFinderModal {
           delta_bic_threshold: this.deltaBicThreshold,
           object_name: this.result.object_name,
         }),
+        signal: ctrl.signal,
       });
-      const json = await resp.json();
-      if (!resp.ok) {
+      if (!isCurrent()) return;
+      const json = (await resp.json().catch(() => null)) as (AutoDeblendResult & { error?: string }) | null;
+      if (!isCurrent()) return;
+      if (!resp.ok || !json) {
         throw new Error(json?.error ?? `HTTP ${resp.status}`);
       }
-      this.deblend = json as AutoDeblendResult;
+      this.deblend = json;
       this.exportBundle = null;
       this.setStatus(
         `<strong>BIC Deblend Complete</strong><br/>` +
@@ -1143,11 +1173,15 @@ export class BlindFinderModal {
       );
       void this.refreshExportBundle();
     } catch (err) {
+      if (!isCurrent()) return;
       this.errorMsg = err instanceof Error ? err.message : String(err);
       this.setStatus(`<span style="color:var(--red,#ef4444);">Deblend error: ${escapeHtml(this.errorMsg)}</span>`);
     } finally {
-      this.loading = false;
-      this.renderMain();
+      if (seq === this.requestSeq) {
+        if (this.requestAbortCtrl === ctrl) this.requestAbortCtrl = null;
+        this.loading = false;
+        this.renderMain();
+      }
     }
   }
 
