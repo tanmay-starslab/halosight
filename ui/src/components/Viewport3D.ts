@@ -2,6 +2,13 @@ import { toServerAssetUrl, type HostedSightlineEntry } from '../api/client';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import type { CosmicObject, StudioState } from '../types';
+import {
+  RenderStudioPanel,
+  type RenderStudioCameraState,
+  type RenderStudioClipState,
+  type RenderStudioPostFxState,
+  type RenderStudioState,
+} from './RenderStudioPanel';
 
 function isLocalHdf5Object(obj: CosmicObject): boolean {
   return Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
@@ -10,7 +17,14 @@ function isLocalHdf5Object(obj: CosmicObject): boolean {
 const RAPID_SWITCH_DEBOUNCE_MS = 55;
 const CAM_PRESET_STYLE_ID = 'cgs-viewport-cam-preset-styles';
 
-export type CameraPreset = 'face-on' | 'edge-on' | 'iso' | 'reset' | 'zoom-core' | 'wide-halo';
+export type CameraPreset =
+  | 'face-on'
+  | 'edge-on'
+  | 'iso'
+  | 'reset'
+  | 'zoom-core'
+  | 'virial-r200c'
+  | 'wide-halo';
 export type CameraStepCommand =
   | { kind: 'orbit'; dAzimuthDeg: number; dElevationDeg: number }
   | { kind: 'pan'; dx: number; dy: number }
@@ -421,6 +435,11 @@ export class Viewport3D {
   private pendingLocalSurvey: { entries: HostedSightlineEntry[]; activeId: string | null } | null = null;
   private pendingSubsetMask: Record<string, unknown> | null = null;
   private pendingAdaptiveLod: AdaptiveLodViewportState | null = null;
+  private pendingRenderStudio: RenderStudioState | null = null;
+  private pendingStudioCamera: (RenderStudioCameraState & { reset?: boolean }) | null = null;
+  private pendingStudioPostFx: RenderStudioPostFxState | null = null;
+  private pendingStudioClip: RenderStudioClipState | null = null;
+  private renderStudioPanel: RenderStudioPanel | null = null;
   private activeCameraPreset: CameraPreset | null = null;
   private pendingRenderMode: RenderMode | null = null;
   private activeRenderMode: RenderMode = 'clipmap';
@@ -581,6 +600,9 @@ export class Viewport3D {
 
     this.ensureMounted(store.get());
     this.mountCameraPresetPill();
+    this.renderStudioPanel = new RenderStudioPanel(this);
+    this.renderStudioPanel.setHidden(store.get().uiMode === 'explorer');
+    this.el.appendChild(this.renderStudioPanel.el);
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => this.updatePresetPillVisibility());
       this.resizeObserver.observe(this.el);
@@ -600,6 +622,7 @@ export class Viewport3D {
 
       if (changed.has('uiMode')) {
         this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
+        this.renderStudioPanel?.setHidden(state.uiMode === 'explorer');
         this.updatePresetPillVisibility();
       }
 
@@ -1081,6 +1104,18 @@ export class Viewport3D {
         ...this.pendingAdaptiveLod,
       });
     }
+    if (this.pendingRenderStudio) {
+      this.post({ type: 'cgs:renderStudio', state: this.pendingRenderStudio });
+    }
+    if (this.pendingStudioCamera) {
+      this.post({ type: 'cgs:camera', ...this.pendingStudioCamera });
+    }
+    if (this.pendingStudioPostFx) {
+      this.post({ type: 'cgs:postfx', ...this.pendingStudioPostFx });
+    }
+    if (this.pendingStudioClip) {
+      this.post({ type: 'cgs:clip', ...this.pendingStudioClip });
+    }
     if (this.telemetrySubscribed) {
       this.post({ type: 'cgs:telemetry-subscribe', enabled: true });
     }
@@ -1156,6 +1191,40 @@ export class Viewport3D {
 
   getAdaptiveLodState(): AdaptiveLodViewportState | null {
     return this.pendingAdaptiveLod;
+  }
+
+  getRenderStudioPanel(): RenderStudioPanel | null {
+    return this.renderStudioPanel;
+  }
+
+  applyRenderStudio(state: RenderStudioState): void {
+    this.pendingRenderStudio = state;
+    this.post({ type: 'cgs:renderStudio', state });
+  }
+
+  applyStudioCamera(camera: RenderStudioCameraState & { reset?: boolean }): void {
+    const { reset, ...persistentCamera } = camera;
+    this.pendingStudioCamera = this.iframeReady ? persistentCamera : camera;
+    if (store.get().autoOrbit !== camera.autoOrbit) {
+      this.ignoreNextOrbitSync = true;
+      store.patch({ autoOrbit: camera.autoOrbit });
+    }
+    if (reset) {
+      this.syncActivePresetUI('reset');
+    } else if (camera.bookmark) {
+      this.syncActivePresetUI(camera.bookmark);
+    }
+    this.post({ type: 'cgs:camera', ...camera });
+  }
+
+  applyStudioPostFx(postfx: RenderStudioPostFxState): void {
+    this.pendingStudioPostFx = postfx;
+    this.post({ type: 'cgs:postfx', ...postfx });
+  }
+
+  applyStudioClip(clip: RenderStudioClipState): void {
+    this.pendingStudioClip = clip;
+    this.post({ type: 'cgs:clip', ...clip });
   }
 
   private handleVelocityHighlightEvent(ev: Event): void {
@@ -1337,6 +1406,7 @@ export class Viewport3D {
         p === 'iso' ||
         p === 'reset' ||
         p === 'zoom-core' ||
+        p === 'virial-r200c' ||
         p === 'wide-halo'
       ) {
         this.syncActivePresetUI(p);
@@ -1764,6 +1834,12 @@ export class Viewport3D {
     this.presetButtons.clear();
     this.presetPillEl?.remove();
     this.presetPillEl = null;
+    this.renderStudioPanel?.dispose();
+    this.renderStudioPanel = null;
+    this.pendingRenderStudio = null;
+    this.pendingStudioCamera = null;
+    this.pendingStudioPostFx = null;
+    this.pendingStudioClip = null;
     this.staleFrameEl?.remove();
     this.staleFrameEl = null;
     this.loadingChipEl?.remove();
