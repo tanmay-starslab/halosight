@@ -558,7 +558,7 @@ fn run_bridge_inspect_oneshot(
 ) -> Result<serde_json::Value, String> {
     let python = resolve_python_executable();
     let mut cmd = std::process::Command::new(&python);
-    cmd.arg(bridge).arg("--inspect").arg(path);
+    cmd.arg(bridge).arg("--inspect").arg("--").arg(path);
     let output = run_command_bounded_with_timeout(
         cmd,
         BRIDGE_ONESHOT_TIMEOUT,
@@ -684,7 +684,7 @@ fn load_hdf5_via_bridge_generalized(
     })?;
     let clean = subvolume.sanitized();
     let mut cmd = std::process::Command::new(resolve_python_executable());
-    cmd.arg(&bridge).arg(path).arg("--emit-stats");
+    cmd.arg(&bridge).arg("--emit-stats");
     if let Some(cap) = clean.max_cells {
         cmd.arg("--max-cells").arg(cap.to_string());
     }
@@ -698,6 +698,7 @@ fn load_hdf5_via_bridge_generalized(
         cmd.arg("--bbox")
             .arg(format!("{x0},{y0},{z0},{x1},{y1},{z1}"));
     }
+    cmd.arg("--").arg(path);
     let output = run_command_bounded_with_timeout(
         cmd,
         BRIDGE_LOAD_TIMEOUT,
@@ -949,8 +950,13 @@ fn inspect_simulation_blocking(
     if trimmed.is_empty() {
         return Err("Missing 'path' parameter".to_string());
     }
-    let path = crate::tng_api::resolve_logical_tng_cutout_path(cache_root, trimmed)
-        .unwrap_or_else(|| PathBuf::from(trimmed));
+    let path = match crate::tng_api::resolve_logical_tng_cutout_path(cache_root, trimmed) {
+        Some(p) => p,
+        None => {
+            let roots = crate::security::allowed_data_roots(Some(cache_root), true);
+            crate::security::validate_confined_local_path(trimmed, &roots, true)?
+        }
+    };
     let mut manifest = inspect_path_fast(&path).map_err(|e| e.to_string())?;
 
     let mut hubble: Option<f64> = None;
@@ -1186,9 +1192,15 @@ fn open_simulation_blocking(
     }
 
     // 2. Generalized disk path resolution via pure-Rust multi-file shard discovery
-    //    (resolving logical TNG cache identifiers against the server cache root first)
-    let path = crate::tng_api::resolve_logical_tng_cutout_path(state.cache.root(), &clean)
-        .unwrap_or_else(|| PathBuf::from(&clean));
+    //    (resolving logical TNG cache identifiers against the server cache root first,
+    //     otherwise confining local paths to allowed data roots and rejecting traversal/leading '-')
+    let path = match crate::tng_api::resolve_logical_tng_cutout_path(state.cache.root(), &clean) {
+        Some(p) => p,
+        None => {
+            let roots = crate::security::allowed_data_roots(Some(state.cache.root()), true);
+            crate::security::validate_confined_local_path(&clean, &roots, true)?
+        }
+    };
     let shard_set = resolve_snapshot_shards(&path).map_err(|e| e.to_string())?;
     // Checked here, not only in load_hdf5_subvolume, because the bbox path goes to the bridge.
     if let Some(reason) = shard_set.incomplete_reason() {

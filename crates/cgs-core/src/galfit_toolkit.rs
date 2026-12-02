@@ -2138,45 +2138,69 @@ pub struct ExternalMorphologyBridgeStatus {
     pub install_hint: String,
 }
 
-fn find_executable_in_path(name: &str) -> Option<String> {
-    let path_var = std::env::var_os("PATH")?;
+fn has_executable_in_path(name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
     for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(name);
-        if cand.is_file() {
-            return Some(cand.to_string_lossy().into_owned());
+        if dir.join(name).is_file() {
+            return true;
         }
     }
-    None
+    false
 }
 
 /// Detect whether local `galfit` or Python `statmorph` binaries are installed on `PATH`
-/// (read-only, zero user-controlled arguments, SSRF-safe).
+/// (read-only, zero user-controlled arguments, bounded timeout, 60 s TTL cache, path-free).
 pub fn detect_external_galfit_bridge() -> ExternalMorphologyBridgeStatus {
-    let galfit_path = find_executable_in_path("galfit");
-    let python_path = find_executable_in_path("python3").or_else(|| find_executable_in_path("python"));
+    const PROBE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::time::Instant, ExternalMorphologyBridgeStatus)>>,
+    > = std::sync::OnceLock::new();
 
-    let statmorph_available = python_path
-        .as_deref()
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < PROBE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    // Never leak raw host filesystem paths (e.g. /usr/bin/python3 or /home/<user>/...);
+    // return only bare executable names matching the path-free discovery contract.
+    let galfit_available = has_executable_in_path("galfit");
+    let galfit_path = galfit_available.then(|| "galfit".to_string());
+    let python_name = if has_executable_in_path("python3") {
+        Some("python3")
+    } else if has_executable_in_path("python") {
+        Some("python")
+    } else {
+        None
+    };
+    let python_path = python_name.map(str::to_string);
+
+    let statmorph_available = python_name
         .map(|py| {
-            std::process::Command::new(py)
-                .args(["-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('statmorph') else 1)"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map(|s| s.success())
+            let mut cmd = std::process::Command::new(py);
+            cmd.args([
+                "-c",
+                "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('statmorph') else 1)",
+            ]);
+            crate::subprocess_probe::run_bounded_command_timeout(&mut cmd, PROBE_TIMEOUT, 0, 0)
+                .map(|o| o.status.success())
                 .unwrap_or(false)
         })
         .unwrap_or(false);
 
-    let galfit_available = galfit_path.is_some();
     let engine_mode = if galfit_available || statmorph_available {
         "dual_engine".to_string()
     } else {
         "native_rust".to_string()
     };
 
-    ExternalMorphologyBridgeStatus {
+    let status = ExternalMorphologyBridgeStatus {
         engine_mode,
         native_engine: "HaloSight Rust 2D Sersic LM + CAS/Gini-M20".to_string(),
         galfit_available,
@@ -2184,7 +2208,12 @@ pub fn detect_external_galfit_bridge() -> ExternalMorphologyBridgeStatus {
         statmorph_available,
         python_path,
         install_hint: "pip install statmorph photutils astropy  |  galfit: https://users.obs.carnegiescience.edu/peng/work/galfit/galfit.html".to_string(),
+    };
+
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((std::time::Instant::now(), status.clone()));
     }
+    status
 }
 
 fn validate_sersic_guess(c: &SersicComponent) -> Result<(), String> {
@@ -2636,6 +2665,15 @@ mod tests {
         assert!(bridge.engine_mode == "dual_engine" || bridge.engine_mode == "native_rust");
         assert!(!bridge.native_engine.is_empty());
         assert!(bridge.install_hint.contains("statmorph"));
+        for field in [bridge.galfit_path.as_deref(), bridge.python_path.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            assert!(
+                !field.contains('/') && !field.contains('\\'),
+                "GALFIT status must not leak raw host filesystem paths, got: {field}"
+            );
+        }
     }
 
     #[test]

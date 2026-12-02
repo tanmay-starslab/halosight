@@ -16,8 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
-use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1553,42 +1552,20 @@ print(json.dumps({
     "emcee": iu.find_spec("emcee") is not None,
 }))"#;
 
-    let mut child = Command::new("python3")
-        .args(["-I", "-c", PROBE_CODE])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let mut stdout_buf = String::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = out.read_to_string(&mut stdout_buf);
-                }
-                return serde_json::from_str::<RawPyProbe>(stdout_buf.trim()).ok();
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+    let mut cmd = Command::new("python3");
+    cmd.args(["-I", "-c", PROBE_CODE]);
+    let output = crate::subprocess_probe::run_bounded_command_timeout(
+        &mut cmd,
+        timeout,
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        0,
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
     }
+    let stdout_buf = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str::<RawPyProbe>(stdout_buf.trim()).ok()
 }
 
 /// Detect optional local Python `phoebe` installation with a 60s TTL cache and `<= 3s` timeout.

@@ -104,3 +104,27 @@ def test_bridge_fire_without_helium_falls_back_to_default_xh(tmp_path: Path) -> 
     np.testing.assert_allclose(arrays["nh_cm3"], exp["nh"], rtol=1e-5)
     np.testing.assert_allclose(arrays["temp_k"], exp["temp"], rtol=1e-5)
     np.testing.assert_allclose(arrays["ne_cm3"], exp["nh"] * fx.fixture_fields()["ElectronAbundance"], rtol=1e-5)
+
+
+def test_hdf5_bridge_strict_json_sanitizes_nan_and_inf() -> None:
+    import json
+
+    bridge = _load_bridge()
+    payload = {
+        "nan_val": float("nan"),
+        "pos_inf": float("inf"),
+        "neg_inf": float("-inf"),
+        "np_nan": np.float64("nan"),
+        "np_arr": np.array([1.5, np.nan, np.inf, -2.0]),
+        "nested": {"ok": 42, "bad": [float("nan"), "keep"]},
+    }
+    raw = bridge._dumps_strict_json(payload)
+    assert "NaN" not in raw
+    assert "Infinity" not in raw
+    parsed = json.loads(raw)
+    assert parsed["nan_val"] is None
+    assert parsed["pos_inf"] is None
+    assert parsed["neg_inf"] is None
+    assert parsed["np_nan"] is None
+    assert parsed["np_arr"] == [1.5, None, None, -2.0]
+    assert parsed["nested"] == {"ok": 42, "bad": [None, "keep"]}

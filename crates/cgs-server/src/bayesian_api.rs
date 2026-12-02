@@ -21,12 +21,24 @@ use axum::{
 use cgs_core::bayesian_absorber::{
     builtin_absorber_presets, compare_absorber_models, format_bayesian_apj_latex,
     format_bayesian_csv, infer_absorber, AbsorberPreset, BayesianInferRequest,
-    BayesianInferResult, ModelCompareRequest,
+    BayesianInferResult, ModelCompareRequest, MAX_BAYESIAN_OBSERVATIONS,
 };
 use serde::{Deserialize, Serialize};
 
 /// `POST /api/bayesian/infer` & `POST /api/bayes/infer-absorber`
 pub async fn bayesian_infer_handler(Json(req): Json<BayesianInferRequest>) -> Response {
+    if req.observations.len() > MAX_BAYESIAN_OBSERVATIONS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "Too many ion column-density constraints ({}, maximum allowed is {MAX_BAYESIAN_OBSERVATIONS})",
+                    req.observations.len()
+                )
+            })),
+        )
+            .into_response();
+    }
     let res = tokio::task::spawn_blocking(move || infer_absorber(&req)).await;
     match res {
         Ok(Ok(out)) => Json(out).into_response(),
@@ -45,6 +57,18 @@ pub async fn bayesian_infer_handler(Json(req): Json<BayesianInferRequest>) -> Re
 
 /// `POST /api/bayesian/model-compare` & `POST /api/bayes/model-compare`
 pub async fn bayesian_model_compare_handler(Json(req): Json<ModelCompareRequest>) -> Response {
+    if req.observations.len() > MAX_BAYESIAN_OBSERVATIONS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "Too many ion column-density constraints ({}, maximum allowed is {MAX_BAYESIAN_OBSERVATIONS})",
+                    req.observations.len()
+                )
+            })),
+        )
+            .into_response();
+    }
     let res = tokio::task::spawn_blocking(move || compare_absorber_models(&req)).await;
     match res {
         Ok(Ok(out)) => Json(out).into_response(),
