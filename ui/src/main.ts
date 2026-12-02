@@ -19,7 +19,7 @@ import { FitsWorkspace } from './components/FitsWorkspace';
 import type { HodSurveyPresetId } from './components/HalotoolsToolkitModal';
 import { mountIconSprite } from './components/IconSprite';
 import { LabsHubModal, type LabsHubActions } from './components/LabsHubModal';
-import type { MacroPreviewTabId } from './components/MacroRecorderModal';
+import type { MacroPreviewTabId, MacroReplayStepResult } from './components/MacroRecorderModal';
 import { PerfHud } from './components/PerfHud';
 import type { CgsProjectBundle, ProjectBundleTabId } from './components/ProjectBundleModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
@@ -51,6 +51,7 @@ import type { VoInteropTabId } from './components/VoInteropModal';
 import { WorkflowStepper } from './components/WorkflowStepper';
 import { APP_VERSION, CATALOG_OBJECTS, EMISSION_LINE_MAP } from './data/catalog';
 import { completePendingOpenRouterOAuth } from './lib/aiAuth';
+import { normalizeDeepLinkLabId } from './lib/deepLinks';
 import {
   classifyDroppedFile,
   MAX_DROPPED_TEXT_BYTES,
@@ -2225,22 +2226,80 @@ function bootstrap(): void {
     lazyModalBase,
   );
 
-  const replayMacroStep = async (step: MacroStep): Promise<void> => {
+  const findReplayObject = (
+    objectId?: string | null,
+    scale?: string | null,
+    path?: string | null,
+  ) => {
+    const st = store.get();
+    const allObjs = [...st.nativeSnapshots, ...CATALOG_OBJECTS];
+    if (objectId && objectId.trim()) {
+      const needle = objectId.trim().toLowerCase();
+      return (
+        allObjs.find((o) => o.id === objectId) ??
+        allObjs.find((o) => o.id.toLowerCase() === needle) ??
+        allObjs.find((o) => o.rawId?.toLowerCase() === needle)
+      );
+    }
+    if (path && path.trim()) {
+      const p = path.trim();
+      return allObjs.find((o) => o.hdf5Path === p);
+    }
+    if (scale && scale.trim()) {
+      const sc = scale.trim().toUpperCase();
+      return allObjs.find((o) => o.scale.toUpperCase() === sc);
+    }
+    return undefined;
+  };
+
+  const selectAndAwaitObject = async (
+    target: ReturnType<typeof findReplayObject>,
+    signal?: AbortSignal,
+  ): Promise<boolean> => {
+    if (!target || signal?.aborted) return false;
+    const changed = target.id !== store.get().activeObject.id;
+    store.selectObject(target);
+    if (changed) {
+      await viewport.waitForReady(8000, signal);
+    }
+    return !signal?.aborted;
+  };
+
+  const replayMacroStep = async (
+    step: MacroStep,
+    signal?: AbortSignal,
+  ): Promise<MacroReplayStepResult> => {
+    if (signal?.aborted) return { applied: false, detail: 'Cancelled' };
     const k = step.kind;
     const st = store.get();
     switch (k.type) {
       case 'load_snapshot': {
-        const allObjs = [...st.nativeSnapshots, ...CATALOG_OBJECTS];
-        const found = k.object_id
-          ? (allObjs.find((o) => o.id === k.object_id) ??
-            allObjs.find((o) => o.id.toLowerCase() === k.object_id!.toLowerCase()))
-          : k.scale
-            ? allObjs.find((o) => o.scale === k.scale)
-            : undefined;
-        if (found) {
-          store.selectObject(found);
+        const found = findReplayObject(k.object_id, k.scale, k.path);
+        if (!found) {
+          return { applied: false, detail: `Object "${k.object_id ?? k.path ?? k.scale ?? 'unknown'}" not found` };
         }
-        break;
+        const ok = await selectAndAwaitObject(found, signal);
+        return { applied: ok, detail: found.name };
+      }
+      case 'fetch_tng_subhalo': {
+        const simSlug = k.sim.toLowerCase().replace(/[^a-z0-9]+/g, '');
+        const subIdStr = String(k.subhalo_id);
+        const allObjs = [...st.nativeSnapshots, ...CATALOG_OBJECTS];
+        const found =
+          findReplayObject(`native-${simSlug}-${subIdStr}`) ??
+          findReplayObject(`native-tng50-${subIdStr}`) ??
+          allObjs.find(
+            (o) =>
+              o.id.toLowerCase().includes(subIdStr) ||
+              o.name.includes(`#${subIdStr}`) ||
+              o.rawId === subIdStr,
+          );
+        if (found) {
+          const ok = await selectAndAwaitObject(found, signal);
+          return { applied: ok, detail: found.name };
+        }
+        openArchiveCollector();
+        return { applied: true, detail: `${k.sim} #${k.subhalo_id}` };
       }
       case 'set_camera': {
         if (
@@ -2251,7 +2310,17 @@ function bootstrap(): void {
         ) {
           viewport.setCameraPreset(k.preset as CameraPreset);
         }
-        break;
+        if (typeof k.azimuth_deg === 'number' || typeof k.elevation_deg === 'number') {
+          store.updateRay({
+            ...(typeof k.azimuth_deg === 'number' && Number.isFinite(k.azimuth_deg)
+              ? { azimuthDeg: k.azimuth_deg }
+              : {}),
+            ...(typeof k.elevation_deg === 'number' && Number.isFinite(k.elevation_deg)
+              ? { inclinationDeg: 90 - k.elevation_deg }
+              : {}),
+          });
+        }
+        return { applied: true };
       }
       case 'set_rendering': {
         const renderMode =
@@ -2271,16 +2340,29 @@ function bootstrap(): void {
         if (k.colormap || typeof k.density_gain === 'number' || typeof k.gamma === 'number') {
           store.updateTransfer({
             ...(k.colormap ? { colormap: k.colormap as import('./types').ColormapId } : {}),
-            ...(typeof k.density_gain === 'number' ? { densityGain: k.density_gain } : {}),
-            ...(typeof k.gamma === 'number' ? { gamma: k.gamma } : {}),
+            ...(typeof k.density_gain === 'number' && Number.isFinite(k.density_gain)
+              ? { densityGain: k.density_gain }
+              : {}),
+            ...(typeof k.gamma === 'number' && Number.isFinite(k.gamma)
+              ? { gamma: k.gamma }
+              : {}),
           });
         }
-        break;
+        return { applied: true };
       }
       case 'cast_sightline': {
+        if (k.object_id) {
+          const targetObj = findReplayObject(k.object_id);
+          if (targetObj && targetObj.id !== store.get().activeObject.id) {
+            await selectAndAwaitObject(targetObj, signal);
+            if (signal?.aborted) return { applied: false, detail: 'Cancelled' };
+          }
+        }
         const obj = store.get().activeObject;
         const halfBoxKpc = Math.max(1e-3, obj.boxSize * 0.5 * unitToKpcFactor(obj.unit));
-        const impactB = Math.max(0, Math.min(0.95, k.impact_kpc / halfBoxKpc));
+        const impactB = Number.isFinite(k.impact_kpc)
+          ? Math.max(0, Math.min(0.95, k.impact_kpc / halfBoxKpc))
+          : store.get().ray.impactB;
         store.updateRay({
           impactB,
           azimuthDeg: k.azimuth_deg,
@@ -2291,10 +2373,83 @@ function bootstrap(): void {
           uvLsf: k.lsf ?? undefined,
           snr: k.snr,
         });
-        break;
+        await spectra.castRay();
+        return { applied: !signal?.aborted };
       }
-      default:
-        break;
+      case 'fit_voigt_multiplet': {
+        const velWin = Math.max(Math.abs(k.v_min_kms), Math.abs(k.v_max_kms));
+        store.updateSpectraControls({
+          rUV: k.resolving_power,
+          snr: k.snr,
+          ...(Number.isFinite(velWin) && velWin > 0 ? { velWindow: velWin } : {}),
+        });
+        openVoigtLab();
+        return { applied: true, detail: k.ion };
+      }
+      case 'compute_radial_profiles': {
+        if (k.object_id) {
+          await selectAndAwaitObject(findReplayObject(k.object_id), signal);
+          if (signal?.aborted) return { applied: false, detail: 'Cancelled' };
+        }
+        setActiveRightTab(spectra.el, 'analysis');
+        return { applied: true, detail: `${k.n_bins} shells` };
+      }
+      case 'compute_galaxy_props': {
+        if (k.object_id) {
+          await selectAndAwaitObject(findReplayObject(k.object_id), signal);
+          if (signal?.aborted) return { applied: false, detail: 'Cancelled' };
+        }
+        openDiskIsmLab();
+        return { applied: true };
+      }
+      case 'run_bayesian_absorber': {
+        openBayesianLab();
+        return { applied: true, detail: k.ion };
+      }
+      case 'run_outflow_analysis': {
+        if (k.object_id) {
+          await selectAndAwaitObject(findReplayObject(k.object_id), signal);
+          if (signal?.aborted) return { applied: false, detail: 'Cancelled' };
+        }
+        openOutflowsLab();
+        return { applied: true };
+      }
+      case 'run_dm_halo_fit': {
+        if (k.object_id) {
+          await selectAndAwaitObject(findReplayObject(k.object_id), signal);
+          if (signal?.aborted) return { applied: false, detail: 'Cancelled' };
+        }
+        openDmHaloLab();
+        return { applied: true, detail: k.profile_model };
+      }
+      case 'run_igm_p1d': {
+        openIgmEor();
+        return { applied: true };
+      }
+      case 'run_mhd_topology': {
+        if (k.object_id) {
+          await selectAndAwaitObject(findReplayObject(k.object_id), signal);
+          if (signal?.aborted) return { applied: false, detail: 'Cancelled' };
+        }
+        openMhdTopology();
+        return { applied: true };
+      }
+      case 'export_fits': {
+        activateWorkspace('fits');
+        return { applied: true, detail: k.output_path };
+      }
+      case 'export_votable': {
+        openVoInterop(k.broadcast_samp ? 'samp' : 'votable');
+        return { applied: true, detail: k.output_path };
+      }
+      case 'generate_bibtex': {
+        openProjectBundler('reproducibility');
+        return { applied: true, detail: k.suite };
+      }
+      default: {
+        const _exhaustive: never = k;
+        return { applied: false, detail: `Unsupported step ${String(_exhaustive)}` };
+      }
     }
   };
 
@@ -2586,7 +2741,7 @@ function bootstrap(): void {
   };
 
   const openLabByDeepLinkId = (rawLabId: string, presetId?: string | null): boolean => {
-    const key = rawLabId.trim().toLowerCase();
+    const key = normalizeDeepLinkLabId(rawLabId) ?? rawLabId.trim().toLowerCase();
     if (!key) return false;
     switch (key) {
       case 'scale-ladder':
@@ -6548,7 +6703,13 @@ function bootstrap(): void {
         store.patch({ theme: dlTheme as ThemeMode });
       }
     }
-    const dlDataset = (deepParams.get('dataset') ?? deepParams.get('obj') ?? '').trim();
+    const dlDataset = (
+      deepParams.get('dataset') ??
+      deepParams.get('obj') ??
+      deepParams.get('object') ??
+      deepParams.get('objectId') ??
+      ''
+    ).trim();
     if (dlDataset) {
       const matched =
         CATALOG_OBJECTS.find((o) => o.id === dlDataset) ??
@@ -6566,7 +6727,7 @@ function bootstrap(): void {
     if (dlPalette) {
       applyPaletteFromParam(dlPalette);
     }
-    const dlLab = (deepParams.get('lab') ?? '').trim();
+    const dlLab = normalizeDeepLinkLabId(deepParams.get('lab')) ?? '';
     const dlPreset = deepParams.get('preset')?.trim() ?? null;
     if (dlLab && !deepLinkedWorkflow && !initialToolkit) {
       requestAnimationFrame(() => {

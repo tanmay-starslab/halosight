@@ -29,8 +29,16 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type MacroPreviewTabId = 'ipynb' | 'python' | 'batch' | 'json';
 
+export interface MacroReplayStepResult {
+  applied: boolean;
+  detail?: string;
+}
+
 export interface MacroRecorderModalOptions {
-  onReplayStep: (step: MacroStep) => Promise<void> | void;
+  onReplayStep: (
+    step: MacroStep,
+    signal?: AbortSignal,
+  ) => Promise<MacroReplayStepResult | void> | MacroReplayStepResult | void;
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
 }
@@ -879,6 +887,8 @@ export class MacroRecorderModal {
   private compiling = false;
   private replaying = false;
   private compileSeq = 0;
+  private compileAbortCtrl: AbortController | null = null;
+  private replayAbortCtrl: AbortController | null = null;
   private openerEl: HTMLElement | null = null;
   private unsubMacroStore: (() => void) | null = null;
 
@@ -945,7 +955,30 @@ export class MacroRecorderModal {
     uisfx.play('popover-open');
   }
 
+  cancelReplay(reason = 'Replay cancelled'): void {
+    if (this.replayAbortCtrl && !this.replayAbortCtrl.signal.aborted) {
+      this.replayAbortCtrl.abort();
+    }
+    this.replayAbortCtrl = null;
+    if (this.replaying) {
+      this.replaying = false;
+      macroStore.setReplayingStepId(null);
+      if (this.replayBtn) {
+        this.replayBtn.disabled = false;
+        this.replayBtn.textContent = 'Replay Pipeline';
+        this.replayBtn.classList.remove('mrm-btn-rec');
+        this.replayBtn.classList.add('mrm-btn-primary');
+      }
+      if (this.statusEl) {
+        this.statusEl.textContent = reason;
+      }
+    }
+  }
+
   close(opts?: { silent?: boolean }): void {
+    this.cancelReplay('Replay cancelled (modal closed)');
+    this.compileAbortCtrl?.abort();
+    this.compileAbortCtrl = null;
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -961,6 +994,9 @@ export class MacroRecorderModal {
   }
 
   destroy(): void {
+    this.cancelReplay('Replay cancelled');
+    this.compileAbortCtrl?.abort();
+    this.compileAbortCtrl = null;
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;
@@ -1215,6 +1251,11 @@ export class MacroRecorderModal {
     });
 
     this.replayBtn.addEventListener('click', () => {
+      if (this.replaying) {
+        this.cancelReplay('Pipeline replay stopped by user');
+        this.opts.onNotify?.('Pipeline replay stopped', 'Cancelled remaining macro steps');
+        return;
+      }
       void this.replayPipeline();
     });
   }
@@ -1370,6 +1411,9 @@ export class MacroRecorderModal {
 
   private async refreshCompilation(): Promise<void> {
     const seq = ++this.compileSeq;
+    this.compileAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.compileAbortCtrl = ctrl;
     const payload = macroStore.buildPipelinePayload();
     this.compiling = true;
     this.compileError = null;
@@ -1383,21 +1427,25 @@ export class MacroRecorderModal {
         fetch(`${API_BASE}/api/macro/validate`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
           body: JSON.stringify({ pipeline: payload }),
         }),
         fetch(`${API_BASE}/api/macro/compile-python`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
           body: JSON.stringify({ pipeline: payload }),
         }),
         fetch(`${API_BASE}/api/macro/compile-ipynb`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
           body: JSON.stringify({ pipeline: payload }),
         }),
         fetch(`${API_BASE}/api/macro/batch-plan`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
           body: JSON.stringify({
             pipeline: payload,
             sweep_param: this.batchSweepParam,
@@ -1407,7 +1455,7 @@ export class MacroRecorderModal {
         }),
       ]);
 
-      if (seq !== this.compileSeq) return;
+      if (ctrl.signal.aborted || seq !== this.compileSeq || !this.openState) return;
 
       if (!valRes.ok || !pyRes.ok || !nbRes.ok) {
         const errBody = await pyRes.text();
@@ -1418,6 +1466,7 @@ export class MacroRecorderModal {
       this.compiledPython = (await pyRes.json()) as CompiledPythonResponse;
       this.compiledNotebook = (await nbRes.json()) as CompiledNotebookResponse;
       this.batchPlan = batchRes.ok ? ((await batchRes.json()) as BatchPlanResponse) : null;
+      if (ctrl.signal.aborted || seq !== this.compileSeq || !this.openState) return;
 
       const sha = this.validationReport.computed_sha256;
       macroStore.setLastSha256(sha);
@@ -1426,11 +1475,14 @@ export class MacroRecorderModal {
       this.statusEl.textContent = `Compiled ${this.compiledNotebook.cell_count} cells | ${this.compiledPython.line_count} py lines`;
       this.renderLiftedParams();
     } catch (err) {
-      if (seq !== this.compileSeq) return;
+      if (ctrl.signal.aborted || seq !== this.compileSeq || !this.openState) return;
       this.compileError = err instanceof Error ? err.message : String(err);
       this.statusEl.textContent = 'Compiler offline or validation error';
     } finally {
-      if (seq === this.compileSeq) {
+      if (this.compileAbortCtrl === ctrl) {
+        this.compileAbortCtrl = null;
+      }
+      if (seq === this.compileSeq && !ctrl.signal.aborted && this.openState) {
         this.compiling = false;
         this.renderRightColumn();
       }
@@ -1660,39 +1712,89 @@ export class MacroRecorderModal {
     this.opts.onNotify?.(ok ? 'Copied to clipboard' : 'Copy unavailable', label);
   }
 
+  private sleepWithSignal(ms: number, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(true);
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        resolve(false);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  private setReplayButtonActive(active: boolean): void {
+    this.replayBtn.disabled = false;
+    this.replayBtn.textContent = active ? 'Stop Replay' : 'Replay Pipeline';
+    this.replayBtn.classList.toggle('mrm-btn-rec', active);
+    this.replayBtn.classList.toggle('mrm-btn-primary', !active);
+  }
+
+  private async executeReplaySteps(
+    enabledSteps: MacroStep[],
+    signal: AbortSignal,
+  ): Promise<{ applied: number; skipped: number }> {
+    let applied = 0;
+    let skipped = 0;
+    for (let i = 0; i < enabledSteps.length; i += 1) {
+      if (signal.aborted || !this.openState) break;
+      const step = enabledSteps[i];
+      macroStore.setReplayingStepId(step.id);
+      this.statusEl.textContent = `Replaying ${i + 1}/${enabledSteps.length}: ${step.label}`;
+      const stepResult = await this.opts.onReplayStep(step, signal);
+      if (signal.aborted || !this.openState) break;
+      if (stepResult && stepResult.applied === false) skipped += 1;
+      else applied += 1;
+      const waited = await this.sleepWithSignal(360, signal);
+      if (!waited || signal.aborted || !this.openState) break;
+    }
+    return { applied, skipped };
+  }
+
   private async replayPipeline(): Promise<void> {
-    if (this.replaying) return;
+    if (this.replaying || !this.openState) return;
     const enabledSteps = macroStore.get().steps.filter((s) => s.enabled);
     if (enabledSteps.length === 0) {
       this.opts.onNotify?.('Nothing to replay', 'Enable at least one recorded step');
       return;
     }
+    const ctrl = new AbortController();
+    this.replayAbortCtrl = ctrl;
     this.replaying = true;
-    this.replayBtn.disabled = true;
-    this.replayBtn.textContent = 'Replaying...';
+    this.setReplayButtonActive(true);
     const wasRecording = macroStore.get().isRecording;
     if (wasRecording) macroStore.stop();
 
     try {
-      for (let i = 0; i < enabledSteps.length; i += 1) {
-        const step = enabledSteps[i];
-        macroStore.setReplayingStepId(step.id);
-        this.statusEl.textContent = `Replaying ${i + 1}/${enabledSteps.length}: ${step.label}`;
-        await this.opts.onReplayStep(step);
-        await new Promise((resolve) => window.setTimeout(resolve, 360));
+      const { applied, skipped } = await this.executeReplaySteps(enabledSteps, ctrl.signal);
+      if (!ctrl.signal.aborted && this.openState) {
+        this.statusEl.textContent =
+          skipped > 0
+            ? `Replayed ${applied}/${enabledSteps.length} steps (${skipped} skipped)`
+            : `Replayed ${applied} steps cleanly`;
+        this.opts.onNotify?.(
+          'Pipeline replay complete',
+          skipped > 0 ? `${applied} applied, ${skipped} skipped` : `${applied} steps applied`,
+        );
       }
-      this.statusEl.textContent = `Replayed ${enabledSteps.length} steps cleanly`;
-      this.opts.onNotify?.('Pipeline replay complete', `${enabledSteps.length} steps applied`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.statusEl.textContent = `Pipeline replay failed: ${msg}`;
-      this.opts.onNotify?.('Pipeline replay failed', msg);
+      if (!ctrl.signal.aborted && this.openState) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.statusEl.textContent = `Pipeline replay failed: ${msg}`;
+        this.opts.onNotify?.('Pipeline replay failed', msg);
+      }
     } finally {
+      const wasAborted = ctrl.signal.aborted;
+      if (this.replayAbortCtrl === ctrl) this.replayAbortCtrl = null;
       macroStore.setReplayingStepId(null);
-      if (wasRecording) macroStore.start();
+      if (wasRecording && !wasAborted && this.openState) macroStore.start();
       this.replaying = false;
-      this.replayBtn.disabled = false;
-      this.replayBtn.textContent = 'Replay Pipeline';
+      this.setReplayButtonActive(false);
     }
   }
 }

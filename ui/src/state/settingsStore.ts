@@ -1461,13 +1461,41 @@ function normalizeAiSettingsPatch(
   return normalized;
 }
 
+export const SETTINGS_SCHEMA_VERSION = 2;
+export const SETTINGS_SCHEMA_ID = 'cgs.settings.v2';
+const SUPPORTED_SETTINGS_SCHEMAS: ReadonlySet<string> = new Set([
+  'cgs.settings.v1',
+  'cgs.settings.v2',
+]);
+
+export function migratePersistedSettings(raw: Record<string, unknown>): Record<string, unknown> {
+  const version =
+    typeof raw.schemaVersion === 'number' && Number.isFinite(raw.schemaVersion)
+      ? raw.schemaVersion
+      : raw.schema === 'cgs.settings.v2'
+        ? 2
+        : 1;
+  const migrated: Record<string, unknown> = { ...raw };
+  if (version < 2) {
+    // v1 -> v2: promote legacy `theme` to `themePreference` when absent
+    if (migrated.themePreference === undefined && (migrated.theme === 'dark' || migrated.theme === 'light')) {
+      migrated.themePreference = migrated.theme;
+    }
+  }
+  return migrated;
+}
+
 function readPersistedSettings(): Partial<StudioSettings> {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Record<string, unknown> | null;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    return sanitizeSettingsPatch(parsed);
+    const payload =
+      parsed.settings && typeof parsed.settings === 'object' && !Array.isArray(parsed.settings)
+        ? (parsed.settings as Record<string, unknown>)
+        : parsed;
+    return sanitizeSettingsPatch(migratePersistedSettings(payload));
   } catch {
     return {};
   }
@@ -1480,6 +1508,10 @@ export class SettingsStore {
   private syncingSound = false;
   private unsubStore: (() => void) | null = null;
   private unsubSound: (() => void) | null = null;
+  private storageHandler: ((ev: StorageEvent) => void) | null = null;
+  private mediaQueryList: MediaQueryList | null = null;
+  private mediaQueryHandler: (() => void) | null = null;
+  private lastPersistError: string | null = null;
 
   constructor() {
     const defaults = getDefaultSettings();
@@ -1549,6 +1581,8 @@ export class SettingsStore {
           }
         };
         if (typeof mq.addEventListener === 'function') {
+          this.mediaQueryList = mq;
+          this.mediaQueryHandler = onSchemeChange;
           mq.addEventListener('change', onSchemeChange);
         }
       } catch {
@@ -1556,16 +1590,35 @@ export class SettingsStore {
       }
     }
 
-    // Cross-tab localStorage sync
-    if (typeof window !== 'undefined') {
-      window.addEventListener('storage', (ev) => {
+    // Cross-tab localStorage sync (does not re-persist back to localStorage)
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      this.storageHandler = (ev: StorageEvent) => {
         if (ev.key !== SETTINGS_STORAGE_KEY || !ev.newValue) return;
         const fresh = readPersistedSettings();
         if (Object.keys(fresh).length > 0) {
-          this.update(fresh);
+          this.applyStorageUpdate(fresh);
         }
-      });
+      };
+      window.addEventListener('storage', this.storageHandler);
     }
+  }
+
+  getLastPersistError(): string | null {
+    return this.lastPersistError;
+  }
+
+  private applyStorageUpdate(partial: Partial<StudioSettings>): void {
+    const sanitized = sanitizeSettingsPatch(
+      partial as Record<string, unknown>,
+      this.state.aiProvider,
+      this.state.aiProfiles,
+      this.state.aiToolAllowlist,
+    );
+    if (Object.keys(sanitized).length === 0) return;
+    this.expandWorkspaceLayoutPreset(sanitized);
+    this.applyInternalPatch(normalizeAiSettingsPatch(sanitized, this.state), {
+      skipPersist: true,
+    });
   }
 
   get(): StudioSettings {
@@ -1639,6 +1692,23 @@ export class SettingsStore {
     this.unsubStore = null;
     this.unsubSound?.();
     this.unsubSound = null;
+    if (
+      this.storageHandler &&
+      typeof window !== 'undefined' &&
+      typeof window.removeEventListener === 'function'
+    ) {
+      window.removeEventListener('storage', this.storageHandler);
+      this.storageHandler = null;
+    }
+    if (
+      this.mediaQueryList &&
+      this.mediaQueryHandler &&
+      typeof this.mediaQueryList.removeEventListener === 'function'
+    ) {
+      this.mediaQueryList.removeEventListener('change', this.mediaQueryHandler);
+      this.mediaQueryList = null;
+      this.mediaQueryHandler = null;
+    }
     this.listeners.clear();
   }
 
@@ -1646,7 +1716,8 @@ export class SettingsStore {
   exportJson(): string {
     return JSON.stringify(
       {
-        schema: 'cgs.settings.v2',
+        schema: SETTINGS_SCHEMA_ID,
+        schemaVersion: SETTINGS_SCHEMA_VERSION,
         exportedAt: new Date().toISOString(),
         settings: this.state,
       },
@@ -1663,12 +1734,35 @@ export class SettingsStore {
         return { ok: false, appliedKeys: [], error: 'JSON root must be an object' };
       }
       const root = parsed as Record<string, unknown>;
+      if (root.schema !== undefined) {
+        if (typeof root.schema !== 'string' || !SUPPORTED_SETTINGS_SCHEMAS.has(root.schema)) {
+          return {
+            ok: false,
+            appliedKeys: [],
+            error: `Unsupported settings schema "${String(root.schema)}" (supported: cgs.settings.v1, cgs.settings.v2)`,
+          };
+        }
+      }
+      if (root.schemaVersion !== undefined) {
+        if (root.schemaVersion !== 1 && root.schemaVersion !== 2) {
+          return {
+            ok: false,
+            appliedKeys: [],
+            error: `Unsupported settings schemaVersion "${String(root.schemaVersion)}" (supported: 1, 2)`,
+          };
+        }
+      }
       const candidate =
         root.settings && typeof root.settings === 'object' && !Array.isArray(root.settings)
           ? (root.settings as Record<string, unknown>)
           : root;
+      const migrated = migratePersistedSettings({
+        ...candidate,
+        ...(root.schema !== undefined ? { schema: root.schema } : {}),
+        ...(root.schemaVersion !== undefined ? { schemaVersion: root.schemaVersion } : {}),
+      });
       const sanitized = sanitizeSettingsPatch(
-        candidate,
+        migrated,
         this.state.aiProvider,
         this.state.aiProfiles,
         this.state.aiToolAllowlist,
@@ -1712,7 +1806,7 @@ export class SettingsStore {
 
   private applyInternalPatch(
     partial: Partial<StudioSettings>,
-    opts: { skipStoreSync?: boolean; skipSoundSync?: boolean } = {},
+    opts: { skipStoreSync?: boolean; skipSoundSync?: boolean; skipPersist?: boolean } = {},
   ): void {
     const changed = new Set<keyof StudioSettings>();
     for (const key of Object.keys(partial) as (keyof StudioSettings)[]) {
@@ -1731,7 +1825,9 @@ export class SettingsStore {
 
     this.state = { ...this.state, ...partial };
     this.applyDomAttributes();
-    this.persist();
+    if (!opts.skipPersist) {
+      this.persist();
+    }
     this.syncExternalStores(changed, opts);
 
     for (const fn of this.listeners) {
@@ -1908,11 +2004,25 @@ export class SettingsStore {
     }
   }
 
-  private persist(): void {
+  private persist(): boolean {
+    if (typeof localStorage === 'undefined') return true;
     try {
-      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(this.state));
-    } catch {
-      // ignore quota / privacy errors
+      localStorage.setItem(
+        SETTINGS_STORAGE_KEY,
+        JSON.stringify({
+          schemaVersion: SETTINGS_SCHEMA_VERSION,
+          schema: SETTINGS_SCHEMA_ID,
+          ...this.state,
+        }),
+      );
+      this.lastPersistError = null;
+      return true;
+    } catch (err) {
+      this.lastPersistError = err instanceof Error ? err.message : String(err);
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('[SettingsStore] Failed to persist settings to localStorage:', err);
+      }
+      return false;
     }
   }
 

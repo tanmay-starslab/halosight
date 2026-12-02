@@ -468,12 +468,16 @@ export class StudioStore {
       colorblindSafe: this.state.colorblindSafe,
     };
 
-    try {
-      localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(payload));
-      localStorage.setItem(UI_MODE_STORAGE_KEY, this.state.uiMode);
-      localStorage.setItem(LEGACY_THEME_KEY, this.state.theme);
-    } catch {
-      // ignore storage quota / privacy mode errors
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(payload));
+        localStorage.setItem(UI_MODE_STORAGE_KEY, this.state.uiMode);
+        localStorage.setItem(LEGACY_THEME_KEY, this.state.theme);
+      } catch (err) {
+        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+          console.warn('[StudioStore] Failed to persist workspace state to localStorage:', err);
+        }
+      }
     }
 
     if (
@@ -677,8 +681,23 @@ export class StudioStore {
   }
 
   updateTransfer(partial: Partial<TransferState>): void {
+    const cur = this.state.transfer;
+    const merged = { ...cur, ...partial };
+    const clampFinite = (val: unknown, fallback: number, min: number, max: number): number => {
+      const n = typeof val === 'number' ? val : Number.NaN;
+      const safe = Number.isFinite(n) ? n : fallback;
+      return Math.max(min, Math.min(max, safe));
+    };
     this.patch({
-      transfer: { ...this.state.transfer, ...partial },
+      transfer: {
+        ...merged,
+        densityGain: clampFinite(merged.densityGain, Number.isFinite(cur.densityGain) ? cur.densityGain : 1.0, 0.2, 4.0),
+        floor: clampFinite(merged.floor, Number.isFinite(cur.floor) ? cur.floor : 0.05, 0.0, 0.6),
+        gamma: clampFinite(merged.gamma, Number.isFinite(cur.gamma) ? cur.gamma : 1.0, 0.4, 2.5),
+        shade: clampFinite(merged.shade, Number.isFinite(cur.shade) ? cur.shade : 0.35, 0.0, 1.0),
+        gmax: clampFinite(merged.gmax, Number.isFinite(cur.gmax) ? cur.gmax : 0.6, 0.1, 2.0),
+        slicePos: clampFinite(merged.slicePos, Number.isFinite(cur.slicePos) ? cur.slicePos : 0.0, -0.5, 0.5),
+      },
     });
   }
 
@@ -834,16 +853,32 @@ export class StudioStore {
   }
 
   updateSpectraControls(partial: Partial<StudioState['spectraControls']>): void {
-    const merged = { ...this.state.spectraControls, ...partial };
+    const cur = this.state.spectraControls;
+    const merged = { ...cur, ...partial };
     const scaleCfg = SCALE_PHYSICS[this.state.activeScale];
+    const clampFinite = (val: unknown, fallback: number, min: number, max: number): number => {
+      const n = typeof val === 'number' ? val : Number.NaN;
+      const safe = Number.isFinite(n) ? n : fallback;
+      return Math.max(min, Math.min(max, safe));
+    };
+    const rUV = clampFinite(merged.rUV, Number.isFinite(cur.rUV) ? cur.rUV : 18000, 300, 150000);
+    const rEUV = clampFinite(merged.rEUV, Number.isFinite(cur.rEUV) ? cur.rEUV : 5000, 300, 150000);
+    const rXray = clampFinite(merged.rXray, Number.isFinite(cur.rXray) ? cur.rXray : 4000, 300, 150000);
+    const snr = Math.round(clampFinite(merged.snr, Number.isFinite(cur.snr) ? cur.snr : 25, 2, 100));
+    const velWindow = clampFinite(
+      merged.velWindow,
+      Number.isFinite(cur.velWindow) ? cur.velWindow : scaleCfg.defaultVelWindow,
+      scaleCfg.minVelWindow,
+      scaleCfg.maxVelWindow,
+    );
     this.patch({
       spectraControls: {
         ...merged,
-        rUV: Math.max(300, Math.min(150000, merged.rUV)),
-        rEUV: Math.max(300, Math.min(150000, merged.rEUV)),
-        rXray: Math.max(300, Math.min(150000, merged.rXray)),
-        snr: Math.max(2, Math.min(100, Math.round(merged.snr))),
-        velWindow: Math.max(scaleCfg.minVelWindow, Math.min(scaleCfg.maxVelWindow, merged.velWindow)),
+        rUV,
+        rEUV,
+        rXray,
+        snr,
+        velWindow,
       },
     });
   }
