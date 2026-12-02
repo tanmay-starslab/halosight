@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub const CGS1_MAGIC: &[u8; 4] = b"CGS1";
-pub const CGS1_VERSION_LATEST: u32 = 3;
+pub const CGS1_VERSION_LATEST: u32 = 4;
 /// Upper bounds on CGS1 particle/cell counts to prevent OOM from corrupt or hostile headers.
 pub const MAX_CGS1_CELLS: usize = 100_000_000;
 pub const MAX_CGS1_STARS: usize = 50_000_000;
@@ -36,6 +36,8 @@ pub const CGS1_FLAG_DUST: u32 = 1 << 3;
 pub const CGS1_FLAG_STAR_KINEMATICS: u32 = 1 << 4;
 /// CGS1 v3 optional block bitmask: `PartType5` supermassive black hole particles.
 pub const CGS1_FLAG_BLACK_HOLES: u32 = 1 << 5;
+/// CGS1 v4 optional block bitmask: per-cell elemental mass fractions `[C, N, O, Ne, Mg, Si, Fe]`.
+pub const CGS1_FLAG_ELEMENT_ABUNDANCES: u32 = 1 << 6;
 pub const EEOS_NH_THRESHOLD_CM3: f32 = 0.10;
 /// n_H floor for cells that carry SFR > 0. TNG applies its 0.1 cm^-3 threshold to total density
 /// with X_H = 0.76, but `nh_cm3` uses each cell's own X_H (down to ~0.66 in metal-rich gas), so
@@ -277,6 +279,66 @@ pub fn neutral_hydrogen_fraction(x_hi: f64, nh_cm3: f64, temp_k: f64, z_zsun: f6
     .clamp(0.0, 1.0)
 }
 
+/// Optional SoA per-cell elemental mass fractions `[C, N, O, Ne, Mg, Si, Fe]` (CGS1 v4).
+#[derive(Debug, Clone, Default)]
+pub struct ElementAbundances {
+    pub c_frac: Vec<f32>,
+    pub n_frac: Vec<f32>,
+    pub o_frac: Vec<f32>,
+    pub ne_frac: Vec<f32>,
+    pub mg_frac: Vec<f32>,
+    pub si_frac: Vec<f32>,
+    pub fe_frac: Vec<f32>,
+}
+
+impl ElementAbundances {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.c_frac.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.c_frac.is_empty()
+    }
+
+    #[inline]
+    pub fn is_valid_for(&self, num_cells: usize) -> bool {
+        num_cells > 0
+            && self.c_frac.len() == num_cells
+            && self.n_frac.len() == num_cells
+            && self.o_frac.len() == num_cells
+            && self.ne_frac.len() == num_cells
+            && self.mg_frac.len() == num_cells
+            && self.si_frac.len() == num_cells
+            && self.fe_frac.len() == num_cells
+    }
+
+    #[inline]
+    pub fn cell(&self, idx: usize) -> Option<crate::ionization::ElementMassFractions> {
+        if idx < self.c_frac.len()
+            && idx < self.n_frac.len()
+            && idx < self.o_frac.len()
+            && idx < self.ne_frac.len()
+            && idx < self.mg_frac.len()
+            && idx < self.si_frac.len()
+            && idx < self.fe_frac.len()
+        {
+            Some(crate::ionization::ElementMassFractions {
+                c: self.c_frac[idx] as f64,
+                n: self.n_frac[idx] as f64,
+                o: self.o_frac[idx] as f64,
+                ne: self.ne_frac[idx] as f64,
+                mg: self.mg_frac[idx] as f64,
+                si: self.si_frac[idx] as f64,
+                fe: self.fe_frac[idx] as f64,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 /// Structure-of-Arrays (SoA) gas cell container optimized for cache locality and rayon parallelism.
 #[derive(Debug, Clone)]
 pub struct GasSnapshot {
@@ -307,6 +369,8 @@ pub struct GasSnapshot {
     pub stars: Option<StarParticles>,
     /// Optional real `PartType5` supermassive black hole particles loaded from HDF5 / CGS1 v3.
     pub black_holes: Option<BlackHoleParticles>,
+    /// Optional CGS1 v4 per-cell elemental mass fractions `[C, N, O, Ne, Mg, Si, Fe]`.
+    pub element_abundances: Option<ElementAbundances>,
 }
 
 impl GasSnapshot {
@@ -753,6 +817,13 @@ impl GasSnapshot {
         if self.black_holes.as_ref().is_some_and(|b| !b.is_empty()) {
             flags |= CGS1_FLAG_BLACK_HOLES;
         }
+        if self
+            .element_abundances
+            .as_ref()
+            .is_some_and(|e| e.is_valid_for(self.len()))
+        {
+            flags |= CGS1_FLAG_ELEMENT_ABUNDANCES;
+        }
         flags
     }
 
@@ -824,6 +895,23 @@ impl GasSnapshot {
         if flags & CGS1_FLAG_DUST != 0 {
             for &val in &self.dust_msun {
                 w.write_f32::<LittleEndian>(val)?;
+            }
+        }
+        if flags & CGS1_FLAG_ELEMENT_ABUNDANCES != 0 {
+            if let Some(el) = &self.element_abundances {
+                for arr in [
+                    &el.c_frac,
+                    &el.n_frac,
+                    &el.o_frac,
+                    &el.ne_frac,
+                    &el.mg_frac,
+                    &el.si_frac,
+                    &el.fe_frac,
+                ] {
+                    for &val in arr {
+                        w.write_f32::<LittleEndian>(val)?;
+                    }
+                }
             }
         }
 
@@ -903,7 +991,7 @@ impl GasSnapshot {
             )));
         }
         let version = r.read_u32::<LittleEndian>()?;
-        if version != 1 && version != 2 && version != 3 {
+        if !(1..=4).contains(&version) {
             return Err(SnapshotError::InvalidFormat(format!(
                 "unsupported CGS1 version {version}"
             )));
@@ -996,6 +1084,20 @@ impl GasSnapshot {
         } else {
             Vec::new()
         };
+        let element_abundances =
+            if version >= 4 && (flags & CGS1_FLAG_ELEMENT_ABUNDANCES != 0) {
+                Some(ElementAbundances {
+                    c_frac: read_vec(&mut r, num_cells)?,
+                    n_frac: read_vec(&mut r, num_cells)?,
+                    o_frac: read_vec(&mut r, num_cells)?,
+                    ne_frac: read_vec(&mut r, num_cells)?,
+                    mg_frac: read_vec(&mut r, num_cells)?,
+                    si_frac: read_vec(&mut r, num_cells)?,
+                    fe_frac: read_vec(&mut r, num_cells)?,
+                })
+            } else {
+                None
+            };
 
         let (xhat, yhat, lhat, stars) = if version >= 2 {
             let xh = [
@@ -1143,6 +1245,7 @@ impl GasSnapshot {
             dust_msun,
             stars,
             black_holes,
+            element_abundances,
         };
         snap.sanitize_particles();
         Ok(snap)
@@ -1411,6 +1514,7 @@ impl GasSnapshot {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
         snap.sanitize_particles();
 
@@ -1676,6 +1780,7 @@ impl GasSnapshot {
             dust_msun,
             stars,
             black_holes,
+            element_abundances: None,
         }
     }
 
@@ -1792,6 +1897,7 @@ impl GasSnapshot {
             dust_msun: Vec::new(),
             stars: None,
             black_holes,
+            element_abundances: None,
         }
     }
 
@@ -1906,6 +2012,7 @@ impl GasSnapshot {
             dust_msun,
             stars,
             black_holes: None,
+            element_abundances: None,
         }
     }
 
@@ -2018,6 +2125,7 @@ impl GasSnapshot {
             dust_msun: Vec::new(),
             stars: None,
             black_holes,
+            element_abundances: None,
         }
     }
 }

@@ -1538,6 +1538,7 @@ pub fn synthesize_demo_frb_cgm_snapshot(m200c_msun: f64, n_cells: usize) -> GasS
         dust_msun: Vec::new(),
         stars: None,
         black_holes: None,
+        element_abundances: None,
     }
 }
 
@@ -2480,6 +2481,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         }
     }
 

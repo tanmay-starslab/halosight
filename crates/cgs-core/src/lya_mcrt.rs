@@ -2119,6 +2119,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
 
         let dust_scale = 1.0;
@@ -2245,6 +2246,7 @@ mod tests {
                 dust_msun: Vec::new(),
                 stars: None,
                 black_holes: None,
+                element_abundances: None,
             }
         };
 

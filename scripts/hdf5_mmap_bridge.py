@@ -49,14 +49,26 @@ MSUN_G = 1.98847e33
 YR_TO_S = 3.15576e7
 AREPO_B_TO_UG = 2.60          # Arepo/Gadget B code unit -> physical uG via (h / a^2) * 2.60
 
-# CGS1 v3 optional block bitmask (matches crates/cgs-core/src/snapshot.rs)
-CGS1_VERSION = 3
+# CGS1 v4 optional block bitmask (matches crates/cgs-core/src/snapshot.rs)
+CGS1_VERSION = 4
 CGS1_FLAG_BFIELD = 1 << 0
 CGS1_FLAG_NE = 1 << 1
 CGS1_FLAG_SFR = 1 << 2
 CGS1_FLAG_DUST = 1 << 3
 CGS1_FLAG_STAR_KINEMATICS = 1 << 4
 CGS1_FLAG_BLACK_HOLES = 1 << 5
+CGS1_FLAG_ELEMENT_ABUNDANCES = 1 << 6
+
+EAGLE_ELEMENT_NAMES = ("Carbon", "Nitrogen", "Oxygen", "Neon", "Magnesium", "Silicon", "Iron")
+CGS1_ELEMENT_KEYS = (
+    "elem_c_frac",
+    "elem_n_frac",
+    "elem_o_frac",
+    "elem_ne_frac",
+    "elem_mg_frac",
+    "elem_si_frac",
+    "elem_fe_frac",
+)
 
 SLAB_ROWS = 524_288
 SHARD_RE = re.compile(r"^(?P<prefix>.+)\.(?P<idx>\d+)\.(?P<ext>hdf5|h5)$", re.IGNORECASE)
@@ -460,17 +472,45 @@ def inspect_npz_or_npy(path: str, t0: float) -> dict[str, Any]:
     }
 
 
+def _dataset_cgs_factor(dset, a: float, h: float) -> Optional[float]:
+    """Honor EAGLE/SWIFT per-dataset `CGSConversionFactor`, `aexp-scale-exponent`,
+    and `h-scale-exponent` attributes when present on an HDF5 dataset."""
+    if dset is None or not hasattr(dset, "attrs"):
+        return None
+    attrs = dset.attrs
+    if "CGSConversionFactor" not in attrs:
+        return None
+    cgs = _attr_float(attrs.get("CGSConversionFactor", 0.0), 0.0)
+    if cgs <= 0.0:
+        return None
+    aexp = _attr_float(attrs.get("aexp-scale-exponent", attrs.get("a_scale_exponent", 0.0)), 0.0)
+    hexp = _attr_float(attrs.get("h-scale-exponent", attrs.get("h_scale_exponent", 0.0)), 0.0)
+    return cgs * (a ** aexp) * (h ** hexp)
+
+
+def _find_eagle_element_group(pt0):
+    """Return EAGLE's nested `SmoothedElementAbundance` or `ElementAbundance` HDF5 group if present."""
+    for grp_name in ("SmoothedElementAbundance", "ElementAbundance"):
+        if grp_name in pt0:
+            obj = pt0[grp_name]
+            if hasattr(obj, "keys"):
+                return obj
+    return None
+
+
 def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
     """Code units, h, z, a and the comoving flag, looked up in Header, then the GADGET-4
-    `Parameters` group, then GIZMO aliases (SWIFT: the `Units` group, U_V = U_L / U_t).
+    `Parameters` group, then the EAGLE/SWIFT `Units` group, then GIZMO aliases
+    (SWIFT: `Unit length in cgs (U_L)`, U_V = U_L / U_t).
     Every fallback to a default is recorded in `warnings`."""
     header = f["Header"].attrs if "Header" in f else {}
     params = f["Parameters"].attrs if "Parameters" in f else {}
+    units_grp = f["Units"].attrs if "Units" in f else {}
     cosmo = f["Cosmology"].attrs if "Cosmology" in f else {}
     warnings: list[str] = []
 
     def lookup(*keys):
-        for grp in (header, params):
+        for grp in (header, params, units_grp):
             for k in keys:
                 if k in grp:
                     return grp[k]
@@ -1473,8 +1513,12 @@ def load_parttype0_multifile(
             mass_scale_msun = (unit_mass_g / MSUN_G) / h
             rho_to_cgs = (unit_mass_g / (unit_len_cm ** 3)) * (h ** 2) / (a ** 3)
             vel_scale = np.sqrt(a) * vel_unit_kms
-            # Arepo/Gadget/GIZMO MagneticField -> physical uG via (h / a^2) * sqrt(U_M / U_L^3) * U_V * 1e6
-            b_scale_ug = (h / max(a * a, 1e-12)) * b_unit_ug
+            # GIZMO/FIRE-2 MHD stores PartType0/MagneticField directly in physical Gauss (1 G = 1e6 uG).
+            # AREPO/Gadget stores comoving code units -> physical uG via (h / a^2) * sqrt(U_M / U_L^3) * U_V * 1e6.
+            if sim_code == "GIZMO/FIRE-2":
+                b_scale_ug = 1.0e6
+            else:
+                b_scale_ug = (h / max(a * a, 1e-12)) * b_unit_ug
             unit_time_yr = (unit_len_cm / max(unit_vel_cms, 1.0)) / YR_TO_S
             mdot_scale_msun_yr = (unit_mass_g / MSUN_G) / max(unit_time_yr, 1e-30)
             # Units of 10^53 erg so f32 never overflows
@@ -1499,6 +1543,7 @@ def load_parttype0_multifile(
     has_ne = False
     has_sfr = False
     has_dust = False
+    has_elem_abund = False
     for idx in active_shard_indices:
         with _open_h5(shards[idx]) as sf:
             if "PartType0" in sf and "Coordinates" in sf["PartType0"]:
@@ -1514,6 +1559,14 @@ def load_parttype0_multifile(
                         has_sfr = True
                     if _first_present(pt0_meta, ("Dust_Masses", "DustMasses", "DustMass")) is not None:
                         has_dust = True
+                    if "GFM_Metals" in pt0_meta and getattr(pt0_meta["GFM_Metals"], "ndim", 0) == 2 and pt0_meta["GFM_Metals"].shape[1] >= 9:
+                        has_elem_abund = True
+                    elif "Metallicity" in pt0_meta and getattr(pt0_meta["Metallicity"], "ndim", 0) == 2 and pt0_meta["Metallicity"].shape[1] >= 11:
+                        has_elem_abund = True
+                    elif _find_eagle_element_group(pt0_meta) is not None:
+                        eg = _find_eagle_element_group(pt0_meta)
+                        if any(el in eg for el in EAGLE_ELEMENT_NAMES):
+                            has_elem_abund = True
 
     n_total = sum(shard_counts[idx] for idx in active_shard_indices)
     if n_total == 0:
@@ -1558,6 +1611,7 @@ def load_parttype0_multifile(
     ne_parts = []
     sfr_parts = []
     dust_parts = []
+    elem_abund_parts = []
 
     shards_read = 0
     raw_cells_scanned = 0
@@ -1604,6 +1658,29 @@ def load_parttype0_multifile(
             bfield_key = _first_present(pt0, ("MagneticField", "MagneticFields", "BField"))
             sfr_key = _first_present(pt0, ("StarFormationRate", "StarFormationRates", "SFR"))
             dust_key = _first_present(pt0, ("Dust_Masses", "DustMasses", "DustMass"))
+            eagle_elem_grp = _find_eagle_element_group(pt0)
+
+            # Honor per-dataset EAGLE/SWIFT CGSConversionFactor + aexp/h exponents when present
+            c_cgs_f = _dataset_cgs_factor(pt0["Coordinates"], a, h)
+            local_coord_scale = (c_cgs_f / UNIT_LENGTH_CM) if c_cgs_f is not None else coord_scale
+            v_cgs_f = _dataset_cgs_factor(pt0[vel_key], a, h) if vel_key is not None else None
+            local_vel_scale = (v_cgs_f / UNIT_VEL_CMS) if v_cgs_f is not None else vel_scale
+            rho_cgs_f = _dataset_cgs_factor(pt0[rho_key], a, h) if rho_key is not None else None
+            local_rho_to_cgs = rho_cgs_f if rho_cgs_f is not None else rho_to_cgs
+            m_cgs_f = _dataset_cgs_factor(pt0[mass_key], a, h) if mass_key is not None else None
+            local_mass_scale_msun = (m_cgs_f / MSUN_G) if m_cgs_f is not None else mass_scale_msun
+            u_cgs_f = _dataset_cgs_factor(pt0[u_key], a, h) if u_key is not None else None
+            local_u_scale = u_cgs_f if u_cgs_f is not None else u_scale
+            b_cgs_f = _dataset_cgs_factor(pt0[bfield_key], a, h) if bfield_key is not None else None
+            local_b_scale_ug = (b_cgs_f * 1.0e6) if b_cgs_f is not None else b_scale_ug
+            sfr_cgs_f = _dataset_cgs_factor(pt0[sfr_key], a, h) if sfr_key is not None else None
+            if sfr_cgs_f is not None:
+                local_sfr_scale = sfr_cgs_f * (YR_TO_S / MSUN_G)
+            elif sim_code == "EAGLE":
+                # Real EAGLE PartType0/StarFormationRate is stored in g/s -> convert to Msun/yr
+                local_sfr_scale = YR_TO_S / MSUN_G
+            else:
+                local_sfr_scale = 1.0
 
             for s0, s1, local_stride in plan:
                 c_raw = np.asarray(pt0["Coordinates"][s0:s1], dtype=np.float64)
@@ -1612,7 +1689,7 @@ def load_parttype0_multifile(
                 if c_raw.shape[0] == 0:
                     continue
                 raw_cells_scanned += int(c_raw.shape[0])
-                c_raw = c_raw * coord_scale
+                c_raw = c_raw * local_coord_scale
 
                 mask = None
                 if bbox is not None:
@@ -1672,10 +1749,10 @@ def load_parttype0_multifile(
                 if ns == 0:
                     continue
 
-                def read_field(key: Optional[str]):
-                    if key is None:
+                def read_dset(dset):
+                    if dset is None:
                         return None
-                    arr = np.asarray(pt0[key][field_s0:field_s1], dtype=np.float64)
+                    arr = np.asarray(dset[field_s0:field_s1], dtype=np.float64)
                     if local_stride > 1:
                         arr = arr[::local_stride]
                     if sub_mask is not None:
@@ -1684,26 +1761,37 @@ def load_parttype0_multifile(
                         return arr[::dynamic_stride]
                     return arr
 
+                def read_field(key: Optional[str]):
+                    if key is None:
+                        return None
+                    return read_dset(pt0[key])
+
                 v_sel = read_field(vel_key)
                 if v_sel is not None:
-                    v_sel = v_sel * vel_scale
+                    v_sel = v_sel * local_vel_scale
                 else:
                     v_sel = np.zeros((ns, 3), dtype=np.float64)
 
                 rho_raw = read_field(rho_key)
                 if rho_raw is not None:
-                    rho_cgs = rho_raw * rho_to_cgs
+                    rho_cgs = rho_raw * local_rho_to_cgs
                 else:
                     rho_cgs = np.full(ns, 1e-27, dtype=np.float64)
                 xh_sel = None
+                gfm_metals_sel = None
+                fire_metals_sel = None
                 if xh_key is not None:
                     xh_raw = read_field(xh_key)
                     if xh_raw is not None and xh_raw.ndim == 2:
                         xh_sel = xh_raw[:, 0]
+                        if xh_key == "GFM_Metals" and xh_raw.shape[1] >= 9:
+                            gfm_metals_sel = xh_raw
+                elif eagle_elem_grp is not None and "Hydrogen" in eagle_elem_grp:
+                    xh_sel = read_dset(eagle_elem_grp["Hydrogen"])
                 elif z_key is not None and pt0[z_key].ndim == 2 and pt0[z_key].shape[1] >= 11:
                     # FIRE: Metallicity[:,0] = Z, [:,1] = He, so X_H = 1 - Z - Y
-                    # shortcut: reads the full 11-wide array again below, slice columns if FIRE loads get slow
-                    zy = read_field(z_key)[:, :2]
+                    fire_metals_sel = read_field(z_key)
+                    zy = fire_metals_sel[:, :2]
                     # Y = 0 means the He species was not stored (gas is never He-free): fall back to XH_DEFAULT
                     xh_sel = np.where(zy[:, 1] > 0, 1.0 - zy[:, 0] - zy[:, 1], np.nan)
                 if xh_sel is not None:
@@ -1714,9 +1802,9 @@ def load_parttype0_multifile(
 
                 m_raw = read_field(mass_key)
                 if m_raw is not None:
-                    m_sel = m_raw * mass_scale_msun
+                    m_sel = m_raw * local_mass_scale_msun
                 else:
-                    m_sel = np.full(ns, m0_default * mass_scale_msun, dtype=np.float64)
+                    m_sel = np.full(ns, m0_default * local_mass_scale_msun, dtype=np.float64)
 
                 xe_raw = read_field(xe_key)
                 t_raw = read_field(temp_key)
@@ -1725,7 +1813,7 @@ def load_parttype0_multifile(
                 else:
                     u_raw = read_field(u_key)
                     if u_raw is not None:
-                        u_int = u_raw * u_scale
+                        u_int = u_raw * local_u_scale
                         xe = xe_raw if xe_raw is not None else np.full(ns, 1.16, dtype=np.float64)
                         mu = 4.0 / (1.0 + 3.0 * xh_sel + 4.0 * xh_sel * xe)
                         t_sel = GAMMA_MINUS_1 * u_int * mu * PROTON_MASS_G / BOLTZMANN_K_ERG
@@ -1733,9 +1821,11 @@ def load_parttype0_multifile(
                         t_sel = np.full(ns, 1e5, dtype=np.float64)
                 t_sel = np.clip(t_sel, 10.0, 1e10)
 
-                z_raw = read_field(z_key)
+                z_raw = fire_metals_sel if fire_metals_sel is not None else read_field(z_key)
                 if z_raw is not None:
                     if z_raw.ndim == 2:
+                        if fire_metals_sel is None and z_key == "Metallicity" and z_raw.shape[1] >= 11:
+                            fire_metals_sel = z_raw
                         z_raw = z_raw[:, 0]
                     z_sel = z_raw / Z_SOLAR
                 else:
@@ -1744,7 +1834,7 @@ def load_parttype0_multifile(
 
                 h_raw = read_field(hsml_key)
                 if h_raw is not None:
-                    h_sel = np.maximum(h_raw * coord_scale, 1e-3)
+                    h_sel = np.maximum(h_raw * local_coord_scale, 1e-3)
                 else:
                     vol_cm3 = (m_sel * MSUN_G) / np.maximum(rho_cgs, 1e-40)
                     r_cm = (3.0 * vol_cm3 / (4.0 * np.pi)) ** (1.0 / 3.0)
@@ -1756,7 +1846,7 @@ def load_parttype0_multifile(
                 if has_bfield:
                     b_raw = read_field(bfield_key)
                     if b_raw is not None and b_raw.ndim == 2 and b_raw.shape[1] >= 3:
-                        b_sel = b_raw[:, :3] * b_scale_ug
+                        b_sel = b_raw[:, :3] * local_b_scale_ug
                     else:
                         b_sel = np.zeros((ns, 3), dtype=np.float64)
                     b_parts.append(b_sel)
@@ -1771,18 +1861,34 @@ def load_parttype0_multifile(
                     if sfr_raw is not None:
                         # SWIFT encodes non-SF gas that previously formed stars as -a_last_sf (< 0);
                         # treat all negative and non-finite entries cleanly as 0.0 Msun/yr.
-                        sfr_sel = np.where(np.isfinite(sfr_raw) & (sfr_raw > 0.0), sfr_raw, 0.0)
+                        sfr_sel = np.where(np.isfinite(sfr_raw) & (sfr_raw > 0.0), sfr_raw * local_sfr_scale, 0.0)
                     else:
                         sfr_sel = np.zeros(ns, dtype=np.float64)
                     sfr_parts.append(sfr_sel)
                 if has_dust:
                     dust_raw = read_field(dust_key)
                     dust_sel = (
-                        np.maximum(dust_raw * mass_scale_msun, 0.0)
+                        np.maximum(dust_raw * local_mass_scale_msun, 0.0)
                         if dust_raw is not None
                         else np.zeros(ns, dtype=np.float64)
                     )
                     dust_parts.append(dust_sel)
+                if has_elem_abund:
+                    # Extract [C, N, O, Ne, Mg, Si, Fe] mass fractions per cell
+                    elem_sel = np.zeros((ns, 7), dtype=np.float64)
+                    if gfm_metals_sel is not None:
+                        # TNG50 GFM_Metals: [H, He, C, N, O, Ne, Mg, Si, Fe, Total]
+                        elem_sel = np.clip(gfm_metals_sel[:, 2:9], 0.0, 1.0)
+                    elif fire_metals_sel is not None:
+                        # FIRE-2 Metallicity: [Z_tot, He, C, N, O, Ne, Mg, Si, S, Ca, Fe]
+                        elem_sel = np.clip(fire_metals_sel[:, [2, 3, 4, 5, 6, 7, 10]], 0.0, 1.0)
+                    elif eagle_elem_grp is not None:
+                        for j_el, el_name in enumerate(EAGLE_ELEMENT_NAMES):
+                            if el_name in eagle_elem_grp:
+                                arr_el = read_dset(eagle_elem_grp[el_name])
+                                if arr_el is not None:
+                                    elem_sel[:, j_el] = np.clip(arr_el, 0.0, 1.0)
+                    elem_abund_parts.append(elem_sel)
 
                 coords_parts.append(c_sel)
                 vels_parts.append(v_sel)
@@ -1820,6 +1926,8 @@ def load_parttype0_multifile(
                         sfr_parts = [np.concatenate(sfr_parts, axis=0)[::2]]
                     if dust_parts:
                         dust_parts = [np.concatenate(dust_parts, axis=0)[::2]]
+                    if elem_abund_parts:
+                        elem_abund_parts = [np.concatenate(elem_abund_parts, axis=0)[::2]]
                     retained_count = int(coords_c.shape[0])
                     dynamic_stride *= 2
                     strided_by_budget = True
@@ -1841,6 +1949,7 @@ def load_parttype0_multifile(
     ne_cm3 = np.concatenate(ne_parts, axis=0) if ne_parts else None
     sfr_msun_yr = np.concatenate(sfr_parts, axis=0) if sfr_parts else None
     dust_msun = np.concatenate(dust_parts, axis=0) if dust_parts else None
+    elem_abund = np.concatenate(elem_abund_parts, axis=0) if elem_abund_parts else None
 
     if max_cells is not None and coords.shape[0] > max_cells:
         sub = max(1, (coords.shape[0] + max_cells - 1) // max_cells)
@@ -1860,6 +1969,8 @@ def load_parttype0_multifile(
             sfr_msun_yr = sfr_msun_yr[::sub]
         if dust_msun is not None:
             dust_msun = dust_msun[::sub]
+        if elem_abund is not None:
+            elem_abund = elem_abund[::sub]
         if coords.shape[0] > max_cells:
             coords = coords[:max_cells]
             vels = vels[:max_cells]
@@ -1877,6 +1988,8 @@ def load_parttype0_multifile(
                 sfr_msun_yr = sfr_msun_yr[:max_cells]
             if dust_msun is not None:
                 dust_msun = dust_msun[:max_cells]
+            if elem_abund is not None:
+                elem_abund = elem_abund[:max_cells]
         strided_by_budget = True
 
     n = coords.shape[0]
@@ -2037,6 +2150,9 @@ def load_parttype0_multifile(
         arrays["sfr_msun_yr"] = np.ascontiguousarray(sfr_msun_yr, dtype="<f4")
     if dust_msun is not None:
         arrays["dust_msun"] = np.ascontiguousarray(dust_msun, dtype="<f4")
+    if elem_abund is not None:
+        for j_el, key_el in enumerate(CGS1_ELEMENT_KEYS):
+            arrays[key_el] = np.ascontiguousarray(elem_abund[:, j_el], dtype="<f4")
     if black_holes is not None:
         arrays["_black_holes"] = black_holes
 
@@ -2295,6 +2411,8 @@ def write_cgs1(
         flags |= CGS1_FLAG_SFR
     if "dust_msun" in arrays:
         flags |= CGS1_FLAG_DUST
+    if all(k in arrays for k in CGS1_ELEMENT_KEYS):
+        flags |= CGS1_FLAG_ELEMENT_ABUNDANCES
     num_stars = int(stars["x_kpc"].shape[0]) if stars is not None else 0
     has_star_kin = bool(stars is not None and num_stars > 0 and stars.get("has_kinematics"))
     if has_star_kin:
@@ -2354,6 +2472,9 @@ def write_cgs1(
         stream.write(_checked_bytes("sfr_msun_yr", arrays["sfr_msun_yr"], num_cells))
     if flags & CGS1_FLAG_DUST:
         stream.write(_checked_bytes("dust_msun", arrays["dust_msun"], num_cells))
+    if flags & CGS1_FLAG_ELEMENT_ABUNDANCES:
+        for key in CGS1_ELEMENT_KEYS:
+            stream.write(_checked_bytes(key, arrays[key], num_cells))
 
     # Disk frame (xhat, yhat, lhat) + optional PartType4 star particles
     xh = meta["xhat"]

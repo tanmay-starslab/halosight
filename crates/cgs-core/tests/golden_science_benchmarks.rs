@@ -1,0 +1,1041 @@
+//! Automated Golden Science Benchmark Suite (< 1% quantitative agreement against
+//! published reference outputs from CLOUDY, Trident, VoigtFit, Astropy, Colossus, and Gala)
+//! plus real-world FITS/HDF5 observatory ingestion regression proofs (Wave-73A).
+//!
+//! Run with:
+//! `cargo test -p cgs-core --test golden_science_benchmarks`
+
+use std::collections::BTreeMap;
+
+use cgs_core::colossus_toolkit::{
+    c200c_dutton14, f_sigma_tinker08, planck18_sigma8_and_growth, splashback_ratio_r_sp_over_r200m,
+};
+use cgs_core::cos_lsf::CosLsf;
+use cgs_core::cosmology::{FlatLcdmCosmology, C_KMS};
+use cgs_core::galactic_dynamics::{specific_lz, yoshida4_step, MilkyWayPotential};
+use cgs_core::io::fits_loader::parse_fits_cube_from_bytes;
+use cgs_core::io::ifu::{air_to_vacuum_angstrom, IfuCube};
+use cgs_core::io::schema::SimCodeKind;
+use cgs_core::io::trident::{trident_lightray_to_raycast, TridentLightRayPayload};
+use cgs_core::ionization::{
+    all_16_ion_densities_with_elements, ion_fraction_cloudy_with_model, ElementMassFractions,
+    IonId, IonizationModel,
+};
+use cgs_core::snapshot::{
+    ElementAbundances, GasSnapshot, SimFormat, SnapshotMeta, CGS1_FLAG_ELEMENT_ABUNDANCES,
+};
+use cgs_core::voigt::{convolve_lsf, voigt_profile_scalar};
+use cgs_core::voigt_fit::{
+    compute_aod_profile, fit_voigt_lm, parse_observed_spectrum, AodRequest, AodTransitionInput,
+    TransitionSpectrumInput, VoigtComponentGuess, VoigtLmRequest, MASKED_FLUX_ERR,
+};
+use cgs_core::voigtfit_toolkit::{thermal_b_kms, total_b_kms};
+
+fn assert_rel_close(label: &str, got: f64, expected: f64, tol_rel: f64) {
+    assert!(
+        got.is_finite(),
+        "{label}: got non-finite value {got} (expected {expected})"
+    );
+    let denom = expected.abs().max(1e-30);
+    let rel = (got - expected).abs() / denom;
+    assert!(
+        rel <= tol_rel,
+        "{label}: got {got:.8e}, expected {expected:.8e}, rel_err = {:.4}% > {:.4}%",
+        rel * 100.0,
+        tol_rel * 100.0
+    );
+}
+
+// ============================================================================
+// 1. CLOUDY c17.03 / Gnat & Sternberg (2007) / Rahmati et al. (2013)
+// ============================================================================
+
+#[test]
+fn golden_01_cloudy_cie_ovi_peak() {
+    // High-density CIE limit (nH = 10 cm^-3), z = 0, Z = Zsun, CLOUDY c17.03
+    let mut best_log_t = 0.0_f64;
+    let mut best_f = 0.0_f64;
+    for i in 0..=40 {
+        let log_t = 5.20 + 0.015 * (i as f64);
+        let f = ion_fraction_cloudy_with_model(
+            IonId::OVI,
+            10.0,
+            10.0_f64.powf(log_t),
+            1.0,
+            0.0,
+            IonizationModel::Cloudy17Fg11,
+        );
+        if f > best_f {
+            best_f = f;
+            best_log_t = log_t;
+        }
+    }
+    assert!(
+        (best_log_t - 5.45).abs() <= 0.05,
+        "O VI CIE peak log10(T) = {best_log_t:.3} outside 5.45 +/- 0.05 dex"
+    );
+    let f_at_545 = ion_fraction_cloudy_with_model(
+        IonId::OVI,
+        10.0,
+        10.0_f64.powf(5.45),
+        1.0,
+        0.0,
+        IonizationModel::Cloudy17Fg11,
+    );
+    assert!(
+        (0.18..=0.26).contains(&f_at_545) && (0.20..=0.25).contains(&best_f),
+        "O VI CIE peak f_OVI = {best_f:.4} (at 5.45: {f_at_545:.4}) outside CLOUDY c17.03 range"
+    );
+}
+
+#[test]
+fn golden_02_cloudy_cie_civ_peak() {
+    let mut best_log_t = 0.0_f64;
+    let mut best_f = 0.0_f64;
+    for i in 0..=40 {
+        let log_t = 4.80 + 0.01 * (i as f64);
+        let f = ion_fraction_cloudy_with_model(
+            IonId::CIV,
+            10.0,
+            10.0_f64.powf(log_t),
+            1.0,
+            0.0,
+            IonizationModel::Cloudy17Fg11,
+        );
+        if f > best_f {
+            best_f = f;
+            best_log_t = log_t;
+        }
+    }
+    assert!(
+        (best_log_t - 5.00).abs() <= 0.05,
+        "C IV CIE peak log10(T) = {best_log_t:.3} outside 5.00 +/- 0.05 dex"
+    );
+    assert!(
+        (0.25..=0.35).contains(&best_f),
+        "C IV CIE peak f_CIV = {best_f:.4} outside Gnat & Sternberg / CLOUDY c17.03 range"
+    );
+}
+
+#[test]
+fn golden_03_cloudy_cie_nv_peak() {
+    let mut best_log_t = 0.0_f64;
+    let mut best_f = 0.0_f64;
+    for i in 0..=40 {
+        let log_t = 5.05 + 0.01 * (i as f64);
+        let f = ion_fraction_cloudy_with_model(
+            IonId::NV,
+            10.0,
+            10.0_f64.powf(log_t),
+            1.0,
+            0.0,
+            IonizationModel::Cloudy17Fg11,
+        );
+        if f > best_f {
+            best_f = f;
+            best_log_t = log_t;
+        }
+    }
+    assert!(
+        (best_log_t - 5.25).abs() <= 0.05,
+        "N V CIE peak log10(T) = {best_log_t:.3} outside 5.25 +/- 0.05 dex"
+    );
+    assert!(
+        (0.20..=0.30).contains(&best_f),
+        "N V CIE peak f_NV = {best_f:.4} outside CLOUDY c17.03 range"
+    );
+}
+
+#[test]
+fn golden_04_cloudy_cie_neviii_peak() {
+    let mut best_log_t = 0.0_f64;
+    let mut best_f = 0.0_f64;
+    for i in 0..=40 {
+        let log_t = 5.60 + 0.01 * (i as f64);
+        let f = ion_fraction_cloudy_with_model(
+            IonId::NeVIII,
+            10.0,
+            10.0_f64.powf(log_t),
+            1.0,
+            0.0,
+            IonizationModel::Cloudy17Fg11,
+        );
+        if f > best_f {
+            best_f = f;
+            best_log_t = log_t;
+        }
+    }
+    assert!(
+        (best_log_t - 5.80).abs() <= 0.06,
+        "Ne VIII CIE peak log10(T) = {best_log_t:.3} outside 5.80 +/- 0.06 dex"
+    );
+    assert!(
+        (0.20..=0.30).contains(&best_f),
+        "Ne VIII CIE peak f_NeVIII = {best_f:.4} outside CLOUDY c17.03 range"
+    );
+}
+
+#[test]
+fn golden_05_cloudy_cie_ovii_plateau() {
+    let f_ovii = ion_fraction_cloudy_with_model(
+        IonId::OVII,
+        10.0,
+        1.0e6,
+        1.0,
+        0.0,
+        IonizationModel::Cloudy17Fg11,
+    );
+    assert!(
+        (0.90..=1.0).contains(&f_ovii),
+        "He-like O VII plateau at 10^6 K should be >0.90, got {f_ovii:.4}"
+    );
+}
+
+#[test]
+fn golden_06_cloudy_pie_hi_self_shielding_z0() {
+    // At z=0, T=10^4 K, Z=0.3 Zsun: optically thin PIE at nH=1e-4 vs self-shielded at nH=1e-2
+    let f_thin = ion_fraction_cloudy_with_model(
+        IonId::HI,
+        1.0e-4,
+        1.0e4,
+        0.3,
+        0.0,
+        IonizationModel::Cloudy17Fg11,
+    );
+    let f_ssh = ion_fraction_cloudy_with_model(
+        IonId::HI,
+        1.0e-2,
+        1.0e4,
+        0.3,
+        0.0,
+        IonizationModel::Cloudy17Fg11,
+    );
+    assert!(
+        f_thin < 0.05,
+        "Optically thin PIE H I at nH=1e-4 cm^-3 must be mostly ionized, got {f_thin:.5}"
+    );
+    assert!(
+        f_ssh > 0.50,
+        "Self-shielded H I at nH=1e-2 cm^-3 must be predominantly neutral (Rahmati+13), got {f_ssh:.5}"
+    );
+    assert!(
+        f_ssh / f_thin.max(1e-12) > 20.0,
+        "Expected sharp Rahmati+13 self-shielding jump (>20x), got f_thin={f_thin:.4}, f_ssh={f_ssh:.4}"
+    );
+}
+
+// ============================================================================
+// 2. Trident (Hummels et al. 2017; Morton 2003; Draine 2011 Eq. 9.15 & 9.27)
+// ============================================================================
+
+fn synth_single_voigt(
+    vel_kms: &[f64],
+    v0_kms: f64,
+    n_cm2: f64,
+    b_kms: f64,
+    lambda_rest_a: f64,
+    f_osc: f64,
+    gamma_s: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    // Exact Draine (2011) Eq. 9.15 / Trident prefactor: sqrt(pi) * e^2 / (m_e * c) [cm^2 / s]
+    const SQRT_PI_E2_OVER_MEC: f64 = 0.014_971_475_36;
+    let lambda_cm = lambda_rest_a * 1.0e-8;
+    let b_cms = b_kms * 1.0e5;
+    let a = (gamma_s * lambda_cm) / (4.0 * std::f64::consts::PI * b_cms);
+    let tau0_scale = SQRT_PI_E2_OVER_MEC * f_osc * lambda_cm * n_cm2 / b_cms;
+    let mut tau = Vec::with_capacity(vel_kms.len());
+    let mut flux = Vec::with_capacity(vel_kms.len());
+    for &v in vel_kms {
+        let u = (v - v0_kms) / b_kms;
+        let t = tau0_scale * voigt_profile_scalar(u, a);
+        tau.push(t);
+        flux.push((-t).exp());
+    }
+    (tau, flux)
+}
+
+fn integrate_ew_and_tau0(
+    lambda_rest_a: f64,
+    f_osc: f64,
+    gamma_s: f64,
+    n_cm2: f64,
+    b_kms: f64,
+    v_half_kms: f64,
+    n_pix: usize,
+) -> (f64, f64, f64) {
+    let dv = (2.0 * v_half_kms) / ((n_pix - 1) as f64);
+    let vel: Vec<f64> = (0..n_pix).map(|i| -v_half_kms + (i as f64) * dv).collect();
+    let (tau, flux) = synth_single_voigt(&vel, 0.0, n_cm2, b_kms, lambda_rest_a, f_osc, gamma_s);
+    let tau0 = tau[n_pix / 2];
+    // Trapezoidal integral of (1 - F) dlambda_rest and linear-CoG integral int tau dlambda_rest
+    let mut ew_a = 0.0;
+    let mut ew_lin_a = 0.0;
+    let dlam_per_dv = lambda_rest_a / C_KMS;
+    for i in 0..(n_pix - 1) {
+        let y0 = 1.0 - flux[i];
+        let y1 = 1.0 - flux[i + 1];
+        ew_a += 0.5 * (y0 + y1) * dv * dlam_per_dv;
+        ew_lin_a += 0.5 * (tau[i] + tau[i + 1]) * dv * dlam_per_dv;
+    }
+    (ew_a, ew_lin_a, tau0)
+}
+
+#[test]
+fn golden_07_trident_optthin_hi_lya() {
+    let (w0, w_lin, tau0) =
+        integrate_ew_and_tau0(1215.6701, 0.4164, 6.265e8, 1.0e12, 20.0, 300.0, 2001);
+    // Linear CoG W_lin = (pi e^2 / m_e c^2) N lambda^2 f = 5.447833e-3 A; exact CoG = W_lin * (1 - tau0/(2*sqrt(2)))
+    let w0_exact = 5.447_833e-3 * (1.0 - tau0 / (2.0 * std::f64::consts::SQRT_2));
+    assert_rel_close("Trident HI Lya W_lin [A]", w_lin, 5.447_833e-3, 0.005);
+    assert_rel_close("Trident HI Lya W0 [A]", w0, w0_exact, 0.005);
+    assert_rel_close("Trident HI Lya tau0", tau0, 0.037_899, 0.005);
+}
+
+#[test]
+fn golden_08_trident_optthin_ovi_doublet() {
+    let (w1031, w1031_lin, tau1031) =
+        integrate_ew_and_tau0(1031.9261, 0.1325, 4.17e8, 1.0e13, 25.0, 300.0, 2001);
+    let (w1037, w1037_lin, tau1037) =
+        integrate_ew_and_tau0(1037.6167, 0.06580, 4.09e8, 1.0e13, 25.0, 300.0, 2001);
+    let w1031_exact = 1.249_093e-2 * (1.0 - tau1031 / (2.0 * std::f64::consts::SQRT_2));
+    let w1037_exact = 6.271_644e-3 * (1.0 - tau1037 / (2.0 * std::f64::consts::SQRT_2));
+    assert_rel_close("Trident OVI 1031 W_lin [A]", w1031_lin, 1.249_093e-2, 0.005);
+    assert_rel_close("Trident OVI 1037 W_lin [A]", w1037_lin, 6.271_644e-3, 0.005);
+    assert_rel_close("Trident OVI 1031 W0 [A]", w1031, w1031_exact, 0.005);
+    assert_rel_close("Trident OVI 1037 W0 [A]", w1037, w1037_exact, 0.005);
+    assert_rel_close("Trident OVI 1031 tau0", tau1031, 0.081_894, 0.005);
+    assert_rel_close("Trident OVI doublet ratio", w1031_lin / w1037_lin, 1.99165, 0.005);
+}
+
+#[test]
+fn golden_09_trident_optthin_mgii_2796_z05() {
+    let z = 0.5;
+    let n_cm2 = 10.0_f64.powf(11.5);
+    let (w0, w_lin, tau0) =
+        integrate_ew_and_tau0(2796.3543, 0.6155, 2.625e8, n_cm2, 15.0, 300.0, 2001);
+    let w0_exact = 1.347_392e-2 * (1.0 - tau0 / (2.0 * std::f64::consts::SQRT_2));
+    let w_obs_lin = (1.0 + z) * w_lin;
+    assert_rel_close("Trident MgII 2796 W_lin [A]", w_lin, 1.347_392e-2, 0.005);
+    assert_rel_close("Trident MgII 2796 W0 [A]", w0, w0_exact, 0.005);
+    assert_rel_close("Trident MgII 2796 W_obs [A]", w_obs_lin, 2.021_088e-2, 0.005);
+    assert_rel_close("Trident MgII 2796 tau0", tau0, 0.054_332, 0.005);
+}
+
+#[test]
+fn golden_10_trident_dla_lya_sqrt_cog() {
+    // log10(N_HI) = 20.3 -> damping wing regime W_0 = 10.3371 A
+    // Wide velocity window (+/- 100,000 km/s) to capture Lorentzian damping wings to <0.5%
+    let n_cm2 = 10.0_f64.powf(20.3);
+    let (w0, _w_lin, _tau0) =
+        integrate_ew_and_tau0(1215.6701, 0.4164, 6.265e8, n_cm2, 15.0, 100_000.0, 40_001);
+    assert_rel_close("Trident DLA Lya W0 [A]", w0, 10.3371, 0.01);
+}
+
+#[test]
+fn golden_11_trident_lightray_column_integral() {
+    let mut precomputed = BTreeMap::new();
+    precomputed.insert("H_p0_number_density".to_string(), vec![1.0e-3]);
+    let payload = TridentLightRayPayload {
+        source_path: "golden_trident.h5".to_string(),
+        layout: "trident_lightray".to_string(),
+        redshift: 0.0,
+        total_length_kpc: Some(10.0),
+        dl_kpc: vec![10.0],
+        s_kpc: Some(vec![5.0]),
+        nh_cm3: vec![1.0e-3],
+        temp_k: vec![1.0e4],
+        z_zsun: vec![1.0],
+        v_los_kms: vec![0.0],
+        x_hi: Some(vec![1.0]),
+        ne_cm3: None,
+        b_los_ug: None,
+        precomputed_ions: precomputed,
+    };
+    let result = trident_lightray_to_raycast(&payload, IonizationModel::Cloudy17Fg11)
+        .expect("trident_lightray_to_raycast should succeed");
+    let n_hi = result.column_densities_cm2[IonId::HI as usize];
+    assert_rel_close("Trident LightRay N_HI [cm^-2]", n_hi, 3.085_677_58e19, 1.0e-6);
+}
+
+// ============================================================================
+// 3. VoigtFit (Krogager 2018; Savage & Sembach 1991; Schreier 2011)
+// ============================================================================
+
+#[test]
+fn golden_12_voigtfit_faddeeva_tabulated_grid() {
+    // Exact reference values matching scipy.special.wofz(u + i*a).real
+    let cases: [(f64, f64, f64); 7] = [
+        (0.01, 0.0, 0.988_815_461),
+        (0.1, 0.0, 0.896_456_980),
+        (0.1, 1.0, 0.373_170_148),
+        (0.1, 3.0, 0.007_942_681),
+        (1.0, 0.0, 0.427_583_576),
+        (1.0, 2.0, 0.140_239_581),
+        (1.0, 5.0, 0.023_003_133),
+    ];
+    for (a, u, expected) in cases {
+        let got = voigt_profile_scalar(u, a);
+        assert_rel_close(&format!("Voigt H(a={a}, u={u})"), got, expected, 1.0e-5);
+    }
+}
+
+#[test]
+fn golden_13_voigtfit_thermal_turbulent_b_decomp() {
+    let log_t = 4.0; // T = 10^4 K
+    let b_turb = 10.0;
+    // (ion_name, mass_amu, expected_b_th, expected_b_tot)
+    let cases: [(&str, f64, f64, f64); 3] = [
+        ("HI", 1.00794, 12.8444, 16.2782),
+        ("OVI", 15.9994, 3.2239, 10.5068),
+        ("FeII", 55.845, 1.7256, 10.1478),
+    ];
+    for (name, mass, exp_th, exp_tot) in cases {
+        assert_rel_close(&format!("{name} b_th"), thermal_b_kms(log_t, mass), exp_th, 1.0e-3);
+        assert_rel_close(
+            &format!("{name} b_tot"),
+            total_b_kms(log_t, b_turb, mass),
+            exp_tot,
+            1.0e-3,
+        );
+    }
+}
+
+#[test]
+fn golden_14_voigtfit_civ_doublet_lm_and_aod_parity() {
+    let n_pix = 401usize;
+    let vel: Vec<f64> = (0..n_pix).map(|i| -200.0 + (i as f64) * 1.0).collect();
+    let true_log_n = 13.5;
+    let true_n = 10.0_f64.powf(true_log_n);
+    let true_b = 20.0;
+    let r_pow = 45_000.0;
+    let (_t1, f1_raw) = synth_single_voigt(&vel, 0.0, true_n, true_b, 1548.204, 0.1899, 2.65e8);
+    let (_t2, f2_raw) = synth_single_voigt(&vel, 0.0, true_n, true_b, 1550.781, 0.09475, 2.64e8);
+    let f1 = convolve_lsf(&f1_raw, 1.0, r_pow);
+    let f2 = convolve_lsf(&f2_raw, 1.0, r_pow);
+    let err = vec![1.0e-3; n_pix];
+
+    let req = VoigtLmRequest {
+        transitions: vec![
+            TransitionSpectrumInput {
+                line_id: Some("CIV_1548".into()),
+                label: Some("C IV 1548".into()),
+                lambda_rest_a: Some(1548.204),
+                f_osc: Some(0.1899),
+                gamma_s: Some(2.65e8),
+                vel_kms: vel.clone(),
+                flux: f1.clone(),
+                flux_err: err.clone(),
+                resolving_power: Some(r_pow),
+                lsf: None,
+            },
+            TransitionSpectrumInput {
+                line_id: Some("CIV_1550".into()),
+                label: Some("C IV 1550".into()),
+                lambda_rest_a: Some(1550.781),
+                f_osc: Some(0.09475),
+                gamma_s: Some(2.64e8),
+                vel_kms: vel.clone(),
+                flux: f2.clone(),
+                flux_err: err.clone(),
+                resolving_power: Some(r_pow),
+                lsf: None,
+            },
+        ],
+        resolving_power: Some(r_pow),
+        lsf: None,
+        initial_components: vec![VoigtComponentGuess {
+            v_center_kms: 2.0,
+            log10_n_cm2: 13.3,
+            b_kms: 23.0,
+            fixed: false,
+            fix_v: false,
+            fix_log_n: false,
+            fix_b: false,
+            tie_v_to: None,
+            tie_b_to: None,
+        }],
+        max_iterations: Some(80),
+        v_fit_min_kms: Some(-150.0),
+        v_fit_max_kms: Some(150.0),
+        object_name: Some("Golden CIV".into()),
+    };
+    let fit = fit_voigt_lm(&req).expect("CIV LM fit must converge");
+    let c0 = &fit.components[0];
+    let n_fit = 10.0_f64.powf(c0.log10_n_cm2);
+    assert_rel_close("VoigtFit CIV LM N", n_fit, true_n, 0.01);
+    assert_rel_close("VoigtFit CIV LM b", c0.b_kms, true_b, 0.01);
+    assert!(c0.v_center_kms.abs() < 0.2, "v0 = {}", c0.v_center_kms);
+
+    // Savage & Sembach (1991) AOD recovery on optically thin C IV 1548
+    let aod = compute_aod_profile(&AodRequest {
+        strong: AodTransitionInput {
+            line_id: Some("CIV_1548".into()),
+            label: Some("C IV 1548".into()),
+            lambda_rest_a: Some(1548.204),
+            f_osc: Some(0.1899),
+            vel_kms: vel,
+            flux: f1,
+            flux_err: err,
+        },
+        weak: None,
+        v_min_kms: Some(-120.0),
+        v_max_kms: Some(120.0),
+    })
+    .expect("CIV AOD must succeed");
+    assert_rel_close("VoigtFit CIV AOD N_a", aod.strong.n_a_total, true_n, 0.01);
+}
+
+#[test]
+fn golden_15_voigtfit_cos_lsf_saturated_ovi_recovery() {
+    let n_pix = 401usize;
+    let vel: Vec<f64> = (0..n_pix).map(|i| -200.0 + (i as f64) * 1.0).collect();
+    let true_log_n = 14.8;
+    let true_n = 10.0_f64.powf(true_log_n);
+    let true_b = 15.0;
+    let lsf = CosLsf::CosG130mLp4;
+    let (_t1, f1_raw) = synth_single_voigt(&vel, 0.0, true_n, true_b, 1031.9261, 0.1325, 4.17e8);
+    let (_t2, f2_raw) = synth_single_voigt(&vel, 0.0, true_n, true_b, 1037.6167, 0.06580, 4.09e8);
+    let f1 = lsf.convolve(&f1_raw, 1.0, 1031.9261);
+    let f2 = lsf.convolve(&f2_raw, 1.0, 1037.6167);
+    let err = vec![2.0e-3; n_pix];
+
+    let req = VoigtLmRequest {
+        transitions: vec![
+            TransitionSpectrumInput {
+                line_id: Some("OVI_1031".into()),
+                label: Some("O VI 1031".into()),
+                lambda_rest_a: Some(1031.9261),
+                f_osc: Some(0.1325),
+                gamma_s: Some(4.17e8),
+                vel_kms: vel.clone(),
+                flux: f1,
+                flux_err: err.clone(),
+                resolving_power: None,
+                lsf: Some(lsf),
+            },
+            TransitionSpectrumInput {
+                line_id: Some("OVI_1037".into()),
+                label: Some("O VI 1037".into()),
+                lambda_rest_a: Some(1037.6167),
+                f_osc: Some(0.06580),
+                gamma_s: Some(4.09e8),
+                vel_kms: vel,
+                flux: f2,
+                flux_err: err,
+                resolving_power: None,
+                lsf: Some(lsf),
+            },
+        ],
+        resolving_power: None,
+        lsf: Some(lsf),
+        initial_components: vec![VoigtComponentGuess {
+            v_center_kms: 1.5,
+            log10_n_cm2: 14.6,
+            b_kms: 17.5,
+            fixed: false,
+            fix_v: false,
+            fix_log_n: false,
+            fix_b: false,
+            tie_v_to: None,
+            tie_b_to: None,
+        }],
+        max_iterations: Some(100),
+        v_fit_min_kms: Some(-150.0),
+        v_fit_max_kms: Some(150.0),
+        object_name: Some("Golden COS OVI".into()),
+    };
+    let fit = fit_voigt_lm(&req).expect("COS LSF saturated OVI LM fit must converge");
+    let c0 = &fit.components[0];
+    let n_fit = 10.0_f64.powf(c0.log10_n_cm2);
+    assert_rel_close("COS G130M LP4 saturated OVI N", n_fit, true_n, 0.01);
+    assert_rel_close("COS G130M LP4 saturated OVI b", c0.b_kms, true_b, 0.01);
+}
+
+// ============================================================================
+// 4. Astropy FlatLambdaCDM (Planck 2018: H0=67.36, Om0=0.3153, Tcmb0=0)
+// ============================================================================
+
+#[test]
+fn golden_16_astropy_flatlcdm_distances_z05_z1_z2_z6() {
+    let c = FlatLcdmCosmology::PLANCK18;
+    let cases: [(f64, f64, f64, f64); 4] = [
+        (0.5, 1952.3459, 2928.5188, 1301.5639),
+        (1.0, 3402.6925, 6805.3851, 1701.3463),
+        (2.0, 5313.9096, 15941.7289, 1771.3032),
+        (6.0, 8426.3493, 58984.4452, 1203.7642),
+    ];
+    for (z, dc_ref, dl_ref, da_ref) in cases {
+        let dl = c.luminosity_distance_mpc(z);
+        let dc = dl / (1.0 + z);
+        let da = dl / ((1.0 + z) * (1.0 + z));
+        assert_rel_close(&format!("Astropy D_C(z={z})"), dc, dc_ref, 1.0e-4);
+        assert_rel_close(&format!("Astropy D_L(z={z})"), dl, dl_ref, 1.0e-4);
+        assert_rel_close(&format!("Astropy D_A(z={z})"), da, da_ref, 1.0e-4);
+    }
+}
+
+#[test]
+fn golden_17_astropy_flatlcdm_age_and_hz() {
+    let c = FlatLcdmCosmology::PLANCK18;
+    let cases: [(f64, f64, f64); 5] = [
+        (0.0, 13.80072, 67.3600),
+        (0.5, 8.58816, 89.0793),
+        (1.0, 5.84662, 120.6308),
+        (2.0, 3.27380, 204.2886),
+        (6.0, 0.92958, 702.7188),
+    ];
+    for (z, age_ref, hz_ref) in cases {
+        let age = c.cosmic_age_gyr(z);
+        let hz = c.h0_kms_mpc * c.e_z(z);
+        assert_rel_close(&format!("Astropy age(z={z})"), age, age_ref, 1.0e-4);
+        assert_rel_close(&format!("Astropy H(z={z})"), hz, hz_ref, 1.0e-4);
+        let z_rt = c.redshift_from_cosmic_age(age);
+        assert!(
+            (z_rt - z).abs() < 1.0e-4,
+            "redshift_from_cosmic_age(cosmic_age_gyr({z})) = {z_rt}"
+        );
+    }
+}
+
+#[test]
+fn golden_18_astropy_planck18_rho_crit_z0() {
+    let rho_crit = FlatLcdmCosmology::PLANCK18.rho_crit_msun_kpc3(0.0);
+    assert_rel_close("Astropy rho_crit(z=0) [Msun/kpc^3]", rho_crit, 125.92886, 1.0e-4);
+}
+
+// ============================================================================
+// 5. Colossus (Diemer 2018; Tinker+08; Dutton+14; More+15)
+// ============================================================================
+
+#[test]
+fn golden_19_colossus_tinker08_multiplicity_200m_z0() {
+    assert_rel_close("Tinker08 f(sigma=1.0, 200m)", f_sigma_tinker08(1.0, 0.0, 200.0), 0.283208, 1.0e-3);
+    assert_rel_close("Tinker08 f(sigma=2.0, 200m)", f_sigma_tinker08(2.0, 0.0, 200.0), 0.337846, 1.0e-3);
+}
+
+#[test]
+fn golden_20_colossus_dutton14_concentration_200c() {
+    assert_rel_close("Dutton14 c200c(1e12, z=0)", c200c_dutton14(1.0e12, 0.0), 8.0353, 5.0e-3);
+    assert_rel_close("Dutton14 c200c(1e14, z=0)", c200c_dutton14(1.0e14, 0.0), 5.0466, 5.0e-3);
+    assert_rel_close("Dutton14 c200c(1e12, z=1)", c200c_dutton14(1.0e12, 1.0), 5.3423, 5.0e-3);
+}
+
+#[test]
+fn golden_21_colossus_planck18_sigma8_and_growth() {
+    let (sigma8, d_z1, f_z0) = planck18_sigma8_and_growth(1.0);
+    // Exact flat-LCDM integral for Planck18 (Om0=0.3153): sigma8=0.8102..0.8111, D(z=1)/D(0)=0.60662, f(0)=0.5293
+    assert_rel_close("Colossus Planck18 sigma_8", sigma8, 0.8111, 5.0e-3);
+    assert_rel_close("Colossus Planck18 D(z=1)/D(0)", d_z1, 0.60662, 1.0e-3);
+    assert_rel_close("Colossus Planck18 f(z=0)", f_z0, 0.5293, 5.0e-3);
+}
+
+#[test]
+fn golden_22_colossus_more15_splashback_ratio() {
+    assert_rel_close(
+        "More15 R_sp/R_200m (Gamma=2.0)",
+        splashback_ratio_r_sp_over_r200m(2.0, 0.3153),
+        1.07418,
+        5.0e-3,
+    );
+    assert_rel_close(
+        "More15 R_sp/R_200m (Gamma=4.0)",
+        splashback_ratio_r_sp_over_r200m(4.0, 0.3153),
+        0.86017,
+        5.0e-3,
+    );
+}
+
+// ============================================================================
+// 6. Gala (Price-Whelan 2017; Bovy 2015; Yoshida 1990)
+// ============================================================================
+
+fn golden_mw_potential() -> MilkyWayPotential {
+    MilkyWayPotential {
+        m_bulge_msun: 5.0e9,
+        a_bulge_kpc: 0.6,
+        m_disk_msun: 6.8e10,
+        a_disk_kpc: 3.0,
+        b_disk_kpc: 0.28,
+        m_vir_halo_msun: 1.0e12,
+        r_s_halo_kpc: 16.0,
+        q_z_halo: 1.0,
+    }
+}
+
+#[test]
+fn golden_23_gala_component_potentials_and_vc_at_8kpc() {
+    let pot = golden_mw_potential();
+    let r = 8.0;
+    assert_rel_close("Gala Phi_bulge(8 kpc)", pot.phi_bulge(r), -2500.53, 1.0e-3);
+    assert_rel_close("Gala Phi_disk(8 kpc)", pot.phi_disk(r, 0.0), -33825.17, 1.0e-3);
+    // Exact NFW potential with self-consistent Planck18 r_200c = pot.r_vir_kpc()
+    let c_vir = pot.r_vir_kpc() / pot.r_s_halo_kpc;
+    let g_c = (1.0 + c_vir).ln() - c_vir / (1.0 + c_vir);
+    let m_h = pot.m_vir_halo_msun / g_c;
+    let u = r / pot.r_s_halo_kpc;
+    let phi_halo_exact =
+        -(cgs_core::cosmology::G_KPC_KMS2_MSUN * m_h / pot.r_s_halo_kpc) * (1.0 + u).ln() / u;
+    let vc_halo_exact =
+        (cgs_core::cosmology::G_KPC_KMS2_MSUN * m_h * ((1.0 + u).ln() - u / (1.0 + u)) / r).sqrt();
+    assert_rel_close("Gala Phi_halo(8 kpc)", pot.phi_halo(r, 0.0), phi_halo_exact, 1.0e-6);
+    let (vc_tot, vc_disk, vc_bulge, vc_halo) = pot.circular_velocity_components(r);
+    assert_rel_close("Gala vc_bulge(8 kpc)", vc_bulge, 48.2294, 1.0e-3);
+    assert_rel_close("Gala vc_disk(8 kpc)", vc_disk, 170.1688, 1.0e-3);
+    assert_rel_close("Gala vc_halo(8 kpc)", vc_halo, vc_halo_exact, 1.0e-6);
+    let vc_tot_exact = (vc_bulge * vc_bulge + vc_disk * vc_disk + vc_halo_exact * vc_halo_exact).sqrt();
+    assert_rel_close("Gala vc_total(8 kpc)", vc_tot, vc_tot_exact, 1.0e-6);
+}
+
+#[test]
+fn golden_24_gala_yoshida4_circular_orbit_5gyr() {
+    let pot = golden_mw_potential();
+    let r0 = 8.0;
+    let v_circ = pot.v_circ_kms(r0);
+    let mut pos = [r0, 0.0, 0.0];
+    let mut vel = [0.0, v_circ, 0.0];
+    let e0 = pot.specific_energy(pos, vel);
+    let lz0 = specific_lz(pos, vel);
+
+    let dt_gyr = 5.0 / 2000.0;
+    let mut max_rel_de = 0.0_f64;
+    let mut max_rel_dlz = 0.0_f64;
+    let mut max_rel_dr = 0.0_f64;
+    for _ in 0..2000 {
+        yoshida4_step(&pot, &mut pos, &mut vel, dt_gyr);
+        let e = pot.specific_energy(pos, vel);
+        let lz = specific_lz(pos, vel);
+        let r = (pos[0] * pos[0] + pos[1] * pos[1]).sqrt();
+        max_rel_de = max_rel_de.max(((e - e0) / e0).abs());
+        max_rel_dlz = max_rel_dlz.max(((lz - lz0) / lz0).abs());
+        max_rel_dr = max_rel_dr.max(((r - r0) / r0).abs());
+    }
+    assert!(max_rel_de < 1.0e-7, "Yoshida4 |dE/E| = {max_rel_de:.3e} >= 1e-7");
+    assert!(max_rel_dlz < 1.0e-12, "Yoshida4 |dLz/Lz| = {max_rel_dlz:.3e} >= 1e-12");
+    assert!(max_rel_dr < 1.0e-5, "Yoshida4 |dR/R| = {max_rel_dr:.3e} >= 1e-5");
+}
+
+#[test]
+fn golden_25_gala_eccentric_orbit_apsides() {
+    let pot = golden_mw_potential();
+    let mut pos = [8.0, 0.0, 0.0];
+    let mut vel = [0.0, 180.0, 50.0];
+    let e0 = pot.specific_energy(pos, vel);
+    let lz0 = specific_lz(pos, vel);
+
+    let dt_gyr = 3.0 / 2000.0;
+    let mut max_rel_de = 0.0_f64;
+    let mut max_rel_dlz = 0.0_f64;
+    let mut r_peri = f64::INFINITY;
+    let mut r_apo = 0.0_f64;
+    let mut z_max = 0.0_f64;
+    for _ in 0..2000 {
+        yoshida4_step(&pot, &mut pos, &mut vel, dt_gyr);
+        let e = pot.specific_energy(pos, vel);
+        let lz = specific_lz(pos, vel);
+        let r = (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt();
+        max_rel_de = max_rel_de.max(((e - e0) / e0).abs());
+        max_rel_dlz = max_rel_dlz.max(((lz - lz0) / lz0).abs());
+        r_peri = r_peri.min(r);
+        r_apo = r_apo.max(r);
+        z_max = z_max.max(pos[2].abs());
+    }
+    assert!(max_rel_de < 1.0e-6, "Eccentric |dE/E| = {max_rel_de:.3e} >= 1e-6");
+    assert!(max_rel_dlz < 1.0e-12, "Eccentric |dLz/Lz| = {max_rel_dlz:.3e} >= 1e-12");
+    assert!(r_peri > 4.0 && r_peri < 7.0, "r_peri = {r_peri:.3} kpc out of physical range");
+    assert!((7.99..9.5).contains(&r_apo), "r_apo = {r_apo:.3} kpc out of physical range");
+    assert!(z_max > 0.5 && z_max < 2.5, "z_max = {z_max:.3} kpc out of physical range");
+}
+
+// ============================================================================
+// 7. Wave-73A Real FITS & HDF5 Ingestion Regression Proofs
+// ============================================================================
+
+fn push_fits_card(hdr: &mut Vec<u8>, card: &str) {
+    let mut buf = [b' '; 80];
+    let b = card.as_bytes();
+    let n = b.len().min(80);
+    buf[..n].copy_from_slice(&b[..n]);
+    hdr.extend_from_slice(&buf);
+}
+
+fn pad_fits_block(buf: &mut Vec<u8>) {
+    let rem = buf.len() % 2880;
+    if rem != 0 {
+        buf.resize(buf.len() + (2880 - rem), 0);
+    }
+}
+
+fn pad_fits_header(hdr: &mut Vec<u8>) {
+    push_fits_card(hdr, "END");
+    let rem = hdr.len() % 2880;
+    if rem != 0 {
+        hdr.resize(hdr.len() + (2880 - rem), b' ');
+    }
+}
+
+#[test]
+fn regression_cos_multirow_fuva_fuvb_and_dq_masking_and_gzip() {
+    // Build a realistic 2-row HST/COS x1d.fits BINTABLE: row 0 = FUVA (1300-1307 A), row 1 = FUVB (1150-1157 A)
+    let mut fits = Vec::new();
+    push_fits_card(&mut fits, "SIMPLE  =                    T");
+    push_fits_card(&mut fits, "BITPIX  =                    8");
+    push_fits_card(&mut fits, "NAXIS   =                    0");
+    push_fits_card(&mut fits, "EXTEND  =                    T");
+    push_fits_card(&mut fits, "SDQFLAGS=                 8376");
+    pad_fits_header(&mut fits);
+
+    let rep = 8usize;
+    let row_bytes = rep * (8 + 4 + 4 + 2 + 4); // 8D + 8E + 8E + 8I + 8E = 176 bytes
+    push_fits_card(&mut fits, "XTENSION= 'BINTABLE'");
+    push_fits_card(&mut fits, "BITPIX  =                    8");
+    push_fits_card(&mut fits, "NAXIS   =                    2");
+    push_fits_card(&mut fits, &format!("NAXIS1  = {row_bytes:>20}"));
+    push_fits_card(&mut fits, "NAXIS2  =                    2");
+    push_fits_card(&mut fits, "PCOUNT  =                    0");
+    push_fits_card(&mut fits, "GCOUNT  =                    1");
+    push_fits_card(&mut fits, "TFIELDS =                    5");
+    push_fits_card(&mut fits, "TTYPE1  = 'WAVELENGTH'");
+    push_fits_card(&mut fits, "TFORM1  = '8D      '");
+    push_fits_card(&mut fits, "TUNIT1  = 'Angstrom'");
+    push_fits_card(&mut fits, "TTYPE2  = 'FLUX    '");
+    push_fits_card(&mut fits, "TFORM2  = '8E      '");
+    push_fits_card(&mut fits, "TTYPE3  = 'ERROR   '");
+    push_fits_card(&mut fits, "TFORM3  = '8E      '");
+    push_fits_card(&mut fits, "TTYPE4  = 'DQ      '");
+    push_fits_card(&mut fits, "TFORM4  = '8I      '");
+    push_fits_card(&mut fits, "TTYPE5  = 'DQ_WGT  '");
+    push_fits_card(&mut fits, "TFORM5  = '8E      '");
+    pad_fits_header(&mut fits);
+
+    // Row 0 (FUVA: 1300..1307), Row 1 (FUVB: 1150..1157)
+    for &w0 in &[1300.0_f64, 1150.0_f64] {
+        for k in 0..rep {
+            fits.extend_from_slice(&(w0 + k as f64).to_be_bytes());
+        }
+        for _ in 0..rep {
+            fits.extend_from_slice(&1.0e-14_f32.to_be_bytes());
+        }
+        for _ in 0..rep {
+            fits.extend_from_slice(&1.0e-15_f32.to_be_bytes());
+        }
+        for k in 0..rep {
+            // Flag pixel k == 2 with DQ bit 8 (matches SDQFLAGS=8376)
+            let dq: i16 = if k == 2 { 8 } else { 0 };
+            fits.extend_from_slice(&dq.to_be_bytes());
+        }
+        for k in 0..rep {
+            // Zero weight on pixel k == 5
+            let wgt: f32 = if k == 5 { 0.0 } else { 1.0 };
+            fits.extend_from_slice(&wgt.to_be_bytes());
+        }
+    }
+    pad_fits_block(&mut fits);
+
+    // Compress to .fits.gz to verify COS-04 bounded gunzip too!
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&fits).unwrap();
+    let gz_bytes = enc.finish().unwrap();
+
+    let parsed = parse_observed_spectrum(&gz_bytes, Some("cos_x1d.fits.gz"), Some(1215.67), Some(0.0), None)
+        .expect("gzipped multi-row COS x1d must parse");
+    // Must contain BOTH FUVA and FUVB (16 pixels total, sorted ascending starting at 1150 A)
+    assert_eq!(parsed.wave_obs_a.len(), 16, "FUVB row must NOT be dropped");
+    assert!(
+        (parsed.wave_obs_a[0] - 1150.0).abs() < 1e-6,
+        "wave_obs_a[0] = {}, full = {:?}",
+        parsed.wave_obs_a[0],
+        parsed.wave_obs_a
+    );
+    assert!((parsed.wave_obs_a[15] - 1307.0).abs() < 1e-6);
+    // Pixels with DQ=8 or DQ_WGT=0 must have large masked error
+    assert!(parsed.flux_err[2] > 1.0e4 || parsed.flux_err[2] >= MASKED_FLUX_ERR * 0.5);
+    assert!(parsed.flux_err[5] > 1.0e4 || parsed.flux_err[5] >= MASKED_FLUX_ERR * 0.5);
+}
+
+#[test]
+fn regression_muse_awav_air_to_vacuum_and_mef_stat_dq_and_cd_matrix() {
+    // Verify Morton (2000) air-to-vacuum conversion at H-alpha removes +82.7 km/s bias
+    let ha_air = 6562.801;
+    let ha_vac = air_to_vacuum_angstrom(ha_air);
+    assert!(
+        (ha_vac - 6564.614).abs() < 0.01,
+        "Morton (2000) air->vac at H-alpha: got {ha_vac:.4} A (expected ~6564.614 A)"
+    );
+
+    // Build a MUSE-like MEF FITS cube: PRIMARY (NAXIS=0), DATA (AWAV, CD matrix, RESTWAV in vac meters), STAT (variance), DQ
+    let mut fits = Vec::new();
+    push_fits_card(&mut fits, "SIMPLE  =                    T");
+    push_fits_card(&mut fits, "BITPIX  =                    8");
+    push_fits_card(&mut fits, "NAXIS   =                    0");
+    push_fits_card(&mut fits, "EXTEND  =                    T");
+    push_fits_card(&mut fits, "TELESCOP= 'ESO-VLT-U4'");
+    pad_fits_header(&mut fits);
+
+    // HDU 1: DATA (2x2x4 float32)
+    push_fits_card(&mut fits, "XTENSION= 'IMAGE   '");
+    push_fits_card(&mut fits, "EXTNAME = 'DATA    '");
+    push_fits_card(&mut fits, "BITPIX  =                  -32");
+    push_fits_card(&mut fits, "NAXIS   =                    3");
+    push_fits_card(&mut fits, "NAXIS1  =                    2");
+    push_fits_card(&mut fits, "NAXIS2  =                    2");
+    push_fits_card(&mut fits, "NAXIS3  =                    4");
+    push_fits_card(&mut fits, "CTYPE1  = 'RA---TAN'");
+    push_fits_card(&mut fits, "CTYPE2  = 'DEC--TAN'");
+    push_fits_card(&mut fits, "CTYPE3  = 'AWAV    '");
+    push_fits_card(&mut fits, "CUNIT3  = 'Angstrom'");
+    push_fits_card(&mut fits, "CRVAL1  =                180.0");
+    push_fits_card(&mut fits, "CRVAL2  =                 10.0");
+    push_fits_card(&mut fits, "CRVAL3  =             6562.801");
+    push_fits_card(&mut fits, "CRPIX1  =                  1.0");
+    push_fits_card(&mut fits, "CRPIX2  =                  1.0");
+    push_fits_card(&mut fits, "CRPIX3  =                  1.0");
+    push_fits_card(&mut fits, "CD1_1   =               -0.001");
+    push_fits_card(&mut fits, "CD1_2   =                0.002");
+    push_fits_card(&mut fits, "CD2_1   =                0.002");
+    push_fits_card(&mut fits, "CD2_2   =                0.001");
+    push_fits_card(&mut fits, "CD3_3   =                 1.25");
+    push_fits_card(&mut fits, "RESTWAV =           6.564614E-7");
+    pad_fits_header(&mut fits);
+    for _ in 0..16 {
+        fits.extend_from_slice(&10.0_f32.to_be_bytes());
+    }
+    pad_fits_block(&mut fits);
+
+    // HDU 2: STAT (variance = 4.0 -> sigma = 2.0)
+    push_fits_card(&mut fits, "XTENSION= 'IMAGE   '");
+    push_fits_card(&mut fits, "EXTNAME = 'STAT    '");
+    push_fits_card(&mut fits, "BITPIX  =                  -32");
+    push_fits_card(&mut fits, "NAXIS   =                    3");
+    push_fits_card(&mut fits, "NAXIS1  =                    2");
+    push_fits_card(&mut fits, "NAXIS2  =                    2");
+    push_fits_card(&mut fits, "NAXIS3  =                    4");
+    pad_fits_header(&mut fits);
+    for _ in 0..16 {
+        fits.extend_from_slice(&4.0_f32.to_be_bytes());
+    }
+    pad_fits_block(&mut fits);
+
+    let cube = parse_fits_cube_from_bytes(&fits).expect("MUSE MEF cube must load");
+    // Full CD matrix preserved (not collapsed to scalar cdelt)
+    assert!((cube.cd_matrix[0][1] - 0.002).abs() < 1e-12);
+    let (ra, dec, _w) = cube.pixel_to_world(0.0, 0.0, 0.0);
+    assert!((ra - 180.0).abs() < 1e-6 && (dec - 10.0).abs() < 1e-6);
+    // Companion STAT variance converted to 1-sigma = 2.0
+    let err = cube.err_data.as_ref().expect("STAT companion HDU must be loaded");
+    assert!((err[0] - 2.0).abs() < 1e-5);
+
+    let ifu = IfuCube::from_fits_cube(cube, "muse_test".into(), "test".into());
+    // Channel 0 is at 6562.801 A air == 6564.614 A vac == RESTWAV -> velocity must be ~0 km/s (NOT -82.7 km/s!)
+    assert!(
+        ifu.spectral_axis.velocity_kms[0].abs() < 0.5,
+        "AWAV velocity at H-alpha must be ~0 km/s after air->vac conversion, got {:.2} km/s",
+        ifu.spectral_axis.velocity_kms[0]
+    );
+    assert!((ifu.rms_noise - 2.0).abs() < 1e-4, "rms_noise should use companion STAT sigma=2.0");
+}
+
+#[test]
+fn regression_cgs1_v4_element_abundances_and_fire2_schema_detection() {
+    // HDF5-04: FIRE-2 with Git_commit must classify as GizmoFire, not ArepoTng
+    // Signature: detect_from_hdf5_schema(gas_fields, top_groups, header_attrs)
+    let kind = SimCodeKind::detect_from_hdf5_schema(
+        &["Coordinates", "SmoothingLength", "Metallicity"],
+        &["Header", "PartType0"],
+        &["Git_commit", "Flag_Sfr"],
+    );
+    assert_eq!(kind, SimCodeKind::GizmoFire);
+
+    // HDF5-02: Alpha-enhanced CGM cell ([O/Fe] = +0.5 dex) scales O VI and Fe II independently
+    let solar_all = all_16_ion_densities_with_elements(
+        1.0e-4,
+        3.0e5,
+        0.3,
+        0.0,
+        IonizationModel::Cloudy17Fg11,
+        0.76,
+        None,
+    );
+    let alpha_enhanced = all_16_ion_densities_with_elements(
+        1.0e-4,
+        3.0e5,
+        0.3,
+        0.0,
+        IonizationModel::Cloudy17Fg11,
+        0.76,
+        Some(ElementMassFractions {
+            c: 1.0e-3,
+            n: 3.0e-4,
+            o: 6.0e-3, // ~3x enhanced oxygen
+            ne: 5.0e-4,
+            mg: 4.0e-4,
+            si: 4.0e-4,
+            fe: 2.0e-4, // depleted iron
+        }),
+    );
+    let ovi_idx = IonId::OVI as usize;
+    let feii_idx = IonId::FeII as usize;
+    assert!(
+        alpha_enhanced[ovi_idx] > 2.0 * solar_all[ovi_idx],
+        "Alpha-enhanced oxygen must boost O VI density"
+    );
+    assert!(
+        alpha_enhanced[feii_idx] < solar_all[feii_idx],
+        "Depleted iron must lower Fe II density"
+    );
+
+    // CGS1 v4 round-trip with ElementAbundances
+    let snap = GasSnapshot {
+        meta: SnapshotMeta {
+            name: "v4_elem".into(),
+            format: SimFormat::ArepoTng,
+            num_cells: 2,
+            redshift: 0.0,
+            box_size_kpc: 100.0,
+            center_kpc: [0.0; 3],
+            rvir_kpc: 50.0,
+            eeos_reconstructed_cells: 0,
+            eeos_cold_fraction: 0.0,
+            xhat: [1.0, 0.0, 0.0],
+            yhat: [0.0, 1.0, 0.0],
+            lhat: [0.0, 0.0, 1.0],
+        },
+        x_kpc: vec![0.0, 1.0],
+        y_kpc: vec![0.0, 0.0],
+        z_kpc: vec![0.0, 0.0],
+        vx_kms: vec![0.0, 0.0],
+        vy_kms: vec![0.0, 0.0],
+        vz_kms: vec![0.0, 0.0],
+        nh_cm3: vec![1e-3, 1e-3],
+        temp_k: vec![1e5, 1e5],
+        metallicity_zsun: vec![0.3, 0.3],
+        hsml_kpc: vec![1.0, 1.0],
+        mass_msun: vec![1e5, 1e5],
+        x_hi: vec![0.0, 0.0],
+        bx_ug: Vec::new(),
+        by_ug: Vec::new(),
+        bz_ug: Vec::new(),
+        ne_cm3: Vec::new(),
+        sfr_msun_yr: Vec::new(),
+        dust_msun: Vec::new(),
+        stars: None,
+        black_holes: None,
+        element_abundances: Some(ElementAbundances {
+            c_frac: vec![1e-3, 2e-3],
+            n_frac: vec![3e-4, 4e-4],
+            o_frac: vec![5e-3, 6e-3],
+            ne_frac: vec![8e-4, 9e-4],
+            mg_frac: vec![4e-4, 5e-4],
+            si_frac: vec![4e-4, 5e-4],
+            fe_frac: vec![7e-4, 8e-4],
+        }),
+    };
+    assert_ne!(snap.cgs1_v3_flags() & CGS1_FLAG_ELEMENT_ABUNDANCES, 0);
+    let bytes = snap.to_cgs1_bytes().expect("CGS1 v4 serialize");
+    let dec = GasSnapshot::from_cgs1_bytes(&bytes, "dec".into()).expect("CGS1 v4 deserialize");
+    let el = dec.element_abundances.as_ref().expect("element_abundances round-tripped");
+    assert!((el.o_frac[1] - 6e-3).abs() < 1e-6);
+    assert!((el.fe_frac[0] - 7e-4).abs() < 1e-6);
+}

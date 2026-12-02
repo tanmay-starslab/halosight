@@ -834,8 +834,7 @@ impl Tinker08Precomp {
 }
 
 /// Tinker et al. (2008) multiplicity function f(sigma, z).
-#[cfg(test)]
-fn f_sigma_tinker08(sigma: f64, z: f64, delta_m: f64) -> f64 {
+pub fn f_sigma_tinker08(sigma: f64, z: f64, delta_m: f64) -> f64 {
     Tinker08Precomp::new(z, delta_m).eval(sigma)
 }
 
@@ -1020,12 +1019,23 @@ fn c200c_ishiyama21(nu: f64, n_eff: f64, alpha_eff: f64) -> f64 {
 }
 
 /// Dutton & Maccio (2014) c_200c(M, z) power-law relation (calibrated for z in [0, 5]).
-fn c200c_dutton14(mass_h_msun: f64, z: f64) -> f64 {
+pub fn c200c_dutton14(mass_h_msun: f64, z: f64) -> f64 {
     let z_eff = if z.is_finite() { z.clamp(0.0, 5.0) } else { 0.0 };
     let a_z = 0.520 + (0.905 - 0.520) * (-0.617 * z_eff.powf(1.21)).exp();
     let b_z = (-0.101 + 0.026 * z_eff).min(0.0);
     let log10_c = a_z + b_z * (mass_h_msun.max(1.0) / 1.0e12).log10();
     10.0_f64.powf(log10_c).clamp(1.2, 60.0)
+}
+
+/// Evaluate Planck18 `sigma(R = 8 h^-1 Mpc, z=0)`, linear growth factor `D(z) / D(0)`,
+/// and logarithmic growth rate `f(z=0) = d ln D / d ln a`.
+pub fn planck18_sigma8_and_growth(z: f64) -> (f64, f64, f64) {
+    let req = ColossusToolkitRequest::default();
+    let cosmo = Cosmo::new(&req);
+    let sigma8 = cosmo.sigma_r_z0_lut(8.0);
+    let d_z = cosmo.growth_factor(z);
+    let f_0 = cosmo.growth_rate_f(0.0);
+    (sigma8, d_z, f_0)
 }
 
 /// Convert an NFW halo concentration between two critical-density overdensity thresholds

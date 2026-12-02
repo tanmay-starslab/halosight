@@ -24,7 +24,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 /// Gravitational constant in Galactocentric units: kpc (km/s)^2 M_sun^-1.
-pub const G_GALDYN: f64 = 4.300_91e-6;
+pub const G_GALDYN: f64 = crate::cosmology::G_KPC_KMS2_MSUN;
 
 /// Velocity-to-length/time conversion: 1 km/s = 1.0227121650537077 kpc / Gyr.
 /// Rescaling time to `tau = t_gyr * KMS_TO_KPC_PER_GYR` produces an exact

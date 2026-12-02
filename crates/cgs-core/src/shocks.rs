@@ -1002,6 +1002,7 @@ pub fn build_demo_icm_merger_snapshot() -> GasSnapshot {
         dust_msun: Vec::new(),
         stars: None,
         black_holes: None,
+        element_abundances: None,
     }
 }
 
@@ -1126,6 +1127,7 @@ pub fn build_demo_cgm_outflow_snapshot() -> GasSnapshot {
         dust_msun: Vec::new(),
         stars: None,
         black_holes: None,
+        element_abundances: None,
     }
 }
 
@@ -1883,6 +1885,7 @@ pub fn build_demo_jellyfish_snapshot() -> GasSnapshot {
         dust_msun: Vec::new(),
         stars: Some(stars),
         black_holes: None,
+        element_abundances: None,
     }
 }
 
@@ -2823,6 +2826,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         }
     }
 
@@ -2921,6 +2925,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
 
         let res = analyze_shocks(&snap, None, &ShockAnalysisRequest::default(), "shear");
@@ -3031,6 +3036,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: Some(stars),
             black_holes: None,
+            element_abundances: None,
         };
 
         // Pick P_ram corresponding to analytic R_strip = 8.5 kpc
@@ -3289,6 +3295,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: Some(stars),
             black_holes: None,
+            element_abundances: None,
         };
 
         // Pick P_ram intermediate between inner ring P_rest and outer ring P_rest
@@ -3398,6 +3405,7 @@ mod tests {
                 dust_msun: Vec::new(),
                 stars: None,
                 black_holes: None,
+                element_abundances: None,
             }
         };
 

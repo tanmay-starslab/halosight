@@ -1144,6 +1144,7 @@ impl SubvolumeChunkAccumulator {
             dust_msun: self.dust_msun,
             stars: filtered_stars,
             black_holes: filtered_bhs,
+            element_abundances: None,
         };
         apply_eeos_unless_grid_code(&mut snap);
 
@@ -1260,6 +1261,7 @@ fn empty_snapshot_for_skipped_subvolume(
         dust_msun: Vec::new(),
         stars: None,
         black_holes: None,
+        element_abundances: None,
     }
 }
 

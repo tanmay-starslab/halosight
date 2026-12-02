@@ -1412,6 +1412,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: Some(stars),
             black_holes: None,
+            element_abundances: None,
         }
     }
 

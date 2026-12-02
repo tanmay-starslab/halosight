@@ -92,7 +92,6 @@ impl SimCodeKind {
             || has_field("GFM_Metals")
             || has_field("GFM_CoolingRate")
             || has_field("GFM_AGNRadiation")
-            || has_attr("Git_commit")
         {
             return Self::ArepoTng;
         }
@@ -111,6 +110,7 @@ impl SimCodeKind {
         }
 
         // GIZMO / FIRE-2: SmoothingLength + Metallicity (or FIRE-specific header attrs)
+        // Checked before generic `Git_commit` fallback since modern GIZMO/Gadget-4 also write Git_commit.
         if has_field("SmoothingLength")
             && (has_field("Metallicity")
                 || has_field("Potential")
@@ -118,6 +118,11 @@ impl SimCodeKind {
                 || has_attr("Flag_Metals"))
         {
             return Self::GizmoFire;
+        }
+
+        // AREPO fallback when Git_commit is present without SPH SmoothingLength
+        if has_attr("Git_commit") && !has_field("SmoothingLength") {
+            return Self::ArepoTng;
         }
 
         // Athena++ uniform / MeshBlock grid HDF5
