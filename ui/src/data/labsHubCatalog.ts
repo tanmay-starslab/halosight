@@ -42,6 +42,7 @@ export type LabHubActionKey =
   | 'onOpenHalotoolsToolkit'
   | 'onOpenHaloxToolkit'
   | 'onOpenGalpyToolkit'
+  | 'onOpenPianistpyToolkit'
   | 'onOpenLinetoolsToolkit'
   | 'onOpenScalingExplorer'
   | 'onOpenIfuViewer'
@@ -340,6 +341,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cosmology-exoplanets',
     icon: 'compare',
     keywords: ['halox', 'jax', 'autodiff', 'hmf', 'tinker08', 'tinker10', 'bias', 'concentration', 'diemer19', 'dutton14', 'sigma8', 'omega_m', 'sensitivity'],
+  },
+  {
+    id: 'pianistpy',
+    actionKey: 'onOpenPianistpyToolkit',
+    title: 'PIANISTpy Anisotropic Halo IC Studio',
+    description: 'Osipkov-Merritt & Cuddeford equilibrium halos, Eddington DF f(E,L), LOS dispersion, and seeded N-body ICs.',
+    category: 'galaxy-ism',
+    icon: 'compare',
+    keywords: ['pianistpy', 'anisotropy', 'osipkov-merritt', 'cuddeford', 'eddington', 'n-body', 'ic', 'virial', 'jeans', 'nfw', 'hernquist', 'dehnen', 'plummer'],
   },
   {
     id: 'linetools',
