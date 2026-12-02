@@ -541,7 +541,7 @@ fn radiation_temp_k(nu_hz: f64, temp_k: f64) -> f64 {
     let t_nu = H_PLANCK_CGS * nu_hz / K_BOLTZ_CGS;
     let t = temp_k.max(0.5);
     let x = (t_nu / t).clamp(1.0e-6, 500.0);
-    t_nu / (x.exp() - 1.0)
+    t_nu / x.exp_m1()
 }
 
 /// Bakes & Tielens (1994, ApJ 427, 822) grain photoelectric heating efficiency $\varepsilon_{\rm PE}$.
@@ -1001,7 +1001,7 @@ pub fn solve_lvg_co_sled(
         freqs_hz[idx] = nu;
         einstein_a[idx] = co_einstein_a_s_inv(j_u);
         let x_bg = (H_PLANCK_CGS * nu / (K_BOLTZ_CGS * t_cmb)).clamp(1.0e-5, 500.0);
-        bg_occ[idx] = 1.0 / (x_bg.exp() - 1.0);
+        bg_occ[idx] = 1.0 / x_bg.exp_m1();
     }
 
     // Precompute collisional transition rate matrix C[from][to] (s^-1)

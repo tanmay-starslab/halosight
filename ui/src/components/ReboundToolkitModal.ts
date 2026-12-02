@@ -161,7 +161,7 @@ function ensureStyles(): void {
 .rebound-tk-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 100;
+  z-index: var(--z-modal, 200);
   display: none;
   align-items: center;
   justify-content: center;
@@ -539,6 +539,7 @@ export class ReboundToolkitModal {
   private reqSeq = 0;
   private abortCtrl: AbortController | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private unsubStore: (() => void) | null = null;
 
   private orbitCanvas!: HTMLCanvasElement;
   private elemCanvas!: HTMLCanvasElement;
@@ -566,7 +567,7 @@ export class ReboundToolkitModal {
     this.render();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && changed.has('theme')) {
         this.drawAllPlots();
       }
@@ -1349,5 +1350,23 @@ export class ReboundToolkitModal {
     ctx.fillText('Regular limit <Y> = 2', padL, h - 10);
     ctx.fillStyle = theme.textMuted;
     ctx.fillText(`Time (${resp.time_unit})`, w - padR - 72, h - 10);
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('keydown', this.onKeyDown);
+    }
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.el.remove();
   }
 }

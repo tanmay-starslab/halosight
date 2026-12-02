@@ -285,7 +285,7 @@ function ensureStyles(): void {
     .jwst-neb-overlay {
       position: fixed;
       inset: 0;
-      z-index: 1200;
+      z-index: var(--z-modal, 200);
       display: none;
       align-items: center;
       justify-content: center;

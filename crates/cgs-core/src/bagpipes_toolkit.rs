@@ -581,7 +581,7 @@ fn ssp_l_lambda_per_msun(lambda_a: f64, age_gyr: f64, z_zsun: f64) -> f64 {
             return 0.0;
         }
         let lam_um = lam_a * 1e-4;
-        (1.0 / (lam_um.powi(5) * (x.exp() - 1.0).max(1e-30))) / temp_k.powi(4)
+        (1.0 / (lam_um.powi(5) * x.exp_m1().max(1e-30))) / temp_k.powi(4)
     };
 
     // Total bolometric M/L evolution: young populations are ~1000x brighter per M_sun than old ones

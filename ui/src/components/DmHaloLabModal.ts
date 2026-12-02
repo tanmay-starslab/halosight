@@ -675,6 +675,10 @@ export class DmHaloLabModal {
   }
 
   public close(opts?: { silent?: boolean }): void {
+    if (this.mlDebounceTimer !== null) {
+      window.clearTimeout(this.mlDebounceTimer);
+      this.mlDebounceTimer = null;
+    }
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -691,6 +695,10 @@ export class DmHaloLabModal {
   }
 
   public destroy(): void {
+    if (this.mlDebounceTimer !== null) {
+      window.clearTimeout(this.mlDebounceTimer);
+      this.mlDebounceTimer = null;
+    }
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.unsubStore?.();

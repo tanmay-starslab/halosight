@@ -77,7 +77,7 @@ function ensureMorphEnvStyles(): void {
     .me-backdrop {
       align-items: center;
       padding: 14px;
-      z-index: 1085;
+      z-index: var(--z-modal, 200);
     }
     .me-card {
       width: min(1340px, calc(100vw - 28px));

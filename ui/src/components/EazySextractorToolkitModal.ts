@@ -232,7 +232,7 @@ function ensureStyles(): void {
 .ezs-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 1200;
+  z-index: var(--z-modal, 200);
   background: rgba(8, 10, 14, 0.72);
   backdrop-filter: blur(8px);
   display: none;

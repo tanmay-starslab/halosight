@@ -270,7 +270,7 @@ function ensureStyles(): void {
 .pynbody-tk-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 96;
+  z-index: var(--z-modal, 200);
   display: none;
   align-items: center;
   justify-content: center;
@@ -374,7 +374,7 @@ function ensureStyles(): void {
 }
 .pynbody-tk-body {
   display: grid;
-  grid-template-columns: 310px 1fr;
+  grid-template-columns: 310px minmax(0, 1fr);
   flex: 1;
   min-height: 0;
   overflow: hidden;
@@ -580,6 +580,79 @@ function ensureStyles(): void {
 .pynbody-tk-status-line {
   font-size: 11.5px;
   color: var(--text-secondary, #9ca3af);
+}
+[data-theme='light'] .pynbody-tk-header {
+  background: var(--bg-surface-2, rgba(233, 233, 226, 0.94));
+  border-bottom-color: var(--border-hairline, rgba(17, 19, 24, 0.13));
+}
+[data-theme='light'] .pynbody-tk-engine-badge {
+  border-color: rgba(21, 128, 61, 0.38);
+  background: rgba(22, 163, 74, 0.12);
+  color: #166534;
+}
+[data-theme='light'] .pynbody-tk-engine-badge.bridge-ready {
+  border-color: rgba(29, 78, 216, 0.38);
+  background: rgba(37, 99, 235, 0.12);
+  color: #1e40af;
+}
+[data-theme='light'] .pynbody-tk-btn {
+  background: var(--bg-input, #ffffff);
+  border-color: var(--border-strong, rgba(17, 19, 24, 0.25));
+  color: var(--text-primary, #111318);
+}
+[data-theme='light'] .pynbody-tk-btn:hover {
+  background: var(--bg-hover, rgba(17, 19, 24, 0.055));
+}
+[data-theme='light'] .pynbody-tk-preset {
+  background: var(--bg-surface, rgba(250, 250, 247, 0.96));
+  border-color: var(--border-hairline, rgba(17, 19, 24, 0.13));
+  color: var(--text-primary, #111318);
+}
+[data-theme='light'] .pynbody-tk-preset.active {
+  border-color: #1d4ed8;
+  background: rgba(37, 99, 235, 0.12);
+  color: #1e3a8a;
+}
+[data-theme='light'] .pynbody-tk-select,
+[data-theme='light'] .pynbody-tk-input {
+  background: var(--bg-input, #ffffff);
+  border-color: var(--border-strong, rgba(17, 19, 24, 0.25));
+  color: var(--text-primary, #111318);
+}
+[data-theme='light'] .pynbody-tk-kpi {
+  background: var(--bg-surface-2, rgba(233, 233, 226, 0.94));
+  border-color: var(--border-hairline, rgba(17, 19, 24, 0.13));
+}
+[data-theme='light'] .pynbody-tk-tablist {
+  border-bottom-color: var(--border-hairline, rgba(17, 19, 24, 0.13));
+}
+[data-theme='light'] .pynbody-tk-tab[aria-selected="true"] {
+  border-color: rgba(29, 78, 216, 0.45);
+  background: rgba(37, 99, 235, 0.12);
+  color: #1e3a8a;
+}
+[data-theme='light'] .pynbody-tk-canvas-box {
+  background: var(--bg-canvas, #ebebe5);
+  border-color: var(--border-hairline, rgba(17, 19, 24, 0.13));
+}
+[data-theme='light'] .pynbody-tk-canvas-title {
+  color: var(--text-primary, #111318);
+}
+[data-theme='light'] .pynbody-tk-table th,
+[data-theme='light'] .pynbody-tk-table td {
+  border-bottom-color: var(--border-hairline, rgba(17, 19, 24, 0.13));
+}
+[data-theme='light'] .pynbody-tk-code {
+  background: var(--bg-canvas, #f3f3ef);
+  border-color: var(--border-hairline, rgba(17, 19, 24, 0.13));
+  color: var(--text-primary, #111318);
+}
+[data-theme='light'] .pynbody-tk-btn:focus-visible,
+[data-theme='light'] .pynbody-tk-tab:focus-visible,
+[data-theme='light'] .pynbody-tk-preset:focus-visible,
+[data-theme='light'] .pynbody-tk-input:focus-visible,
+[data-theme='light'] .pynbody-tk-select:focus-visible {
+  outline-color: var(--focus-ring);
 }
 `;
   document.head.appendChild(style);

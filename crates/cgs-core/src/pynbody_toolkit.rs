@@ -1096,7 +1096,7 @@ pub fn run_pynbody_toolkit(req: &PynbodyToolkitRequest) -> Result<PynbodyToolkit
 
     // NFW parameters
     let r_s = (r200_kpc / concentration).max(0.1);
-    let f_c = (1.0 + concentration).ln() - concentration / (1.0 + concentration);
+    let f_c = crate::profiles::nfw_mass_fn(concentration);
     let rho_0_dm = m200_msun / (4.0 * PI * r_s.powi(3) * f_c.max(1e-9));
 
     // Surface density normalizations
@@ -1126,7 +1126,7 @@ pub fn run_pynbody_toolkit(req: &PynbodyToolkitRequest) -> Result<PynbodyToolkit
         // NFW DM
         let x = r / r_s;
         let rho_dm = rho_0_dm / (x * (1.0 + x).powi(2));
-        let m_dm_enc = m200_msun * (((1.0 + x).ln() - x / (1.0 + x)) / f_c.max(1e-9));
+        let m_dm_enc = m200_msun * (crate::profiles::nfw_mass_fn(x) / f_c.max(1e-9));
         let v2_dm = (G_KPC_KMS2_MSUN * m_dm_enc / r).max(0.0);
 
         // Freeman exponential stellar + gas disks
