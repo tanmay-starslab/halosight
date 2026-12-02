@@ -2165,20 +2165,16 @@ async fn detect_local_pcigale() -> CigaleEngineStatus {
             if checked > 16 {
                 break;
             }
-            let mut cmd = tokio::process::Command::new(&candidate);
-            cmd.arg("--version")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true);
-
-            let probed = tokio::time::timeout(
+            let probed = crate::pyneb_toolkit_api::run_bounded_command(
+                &candidate,
+                &["--version"],
                 std::time::Duration::from_secs(2),
-                cmd.output(),
+                crate::pyneb_toolkit_api::TOOLKIT_PROBE_MAX_STDOUT_BYTES,
+                8 * 1024,
             )
             .await;
 
-            if let Ok(Ok(output)) = probed {
+            if let Ok(output) = probed {
                 if output.status.success() {
                     external_available = true;
                     let combined = if !output.stdout.is_empty() {

@@ -456,7 +456,7 @@ class CgsClient:
         data: bytes | None = None
         if body is not None:
             headers["Content-Type"] = "application/json"
-            data = json.dumps(body).encode("utf-8")
+            data = json.dumps(body, allow_nan=False).encode("utf-8")
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
 
@@ -500,7 +500,7 @@ class CgsClient:
         data: bytes | None = None
         if body is not None:
             headers["Content-Type"] = "application/json"
-            data = json.dumps(body).encode("utf-8")
+            data = json.dumps(body, allow_nan=False).encode("utf-8")
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
 
@@ -539,7 +539,8 @@ class CgsClient:
                         "id": req_id,
                         "method": method,
                         "params": params or {},
-                    }
+                    },
+                    allow_nan=False,
                 )
             )
             while True:

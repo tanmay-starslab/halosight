@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import math
 import os
 import re
 import socket
@@ -2352,6 +2353,27 @@ def _describe_error(exc: Exception, target: str) -> str:
     return msg
 
 
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively sanitize floats and NumPy values so strict JSON (`allow_nan=False`) always succeeds."""
+    if obj is None or isinstance(obj, (bool, int, str)):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(item) for item in obj]
+    if hasattr(obj, "tolist") and not isinstance(obj, (bytes, bytearray)):
+        return _sanitize_json(obj.tolist())
+    if hasattr(obj, "item") and callable(obj.item):
+        return _sanitize_json(obj.item())
+    return obj
+
+
+def _dumps_strict_json(obj: Any) -> str:
+    return json.dumps(_sanitize_json(obj), allow_nan=False)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Cosmic Gas Studio zero-copy multi-file HDF5/NPZ simulation bridge"
@@ -2454,7 +2476,7 @@ def main() -> int:
                     resp = {"ok": True, "manifest": manifest}
             except Exception as exc:
                 resp = {"ok": False, "error": _describe_error(exc, req_path)}
-            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.write(_dumps_strict_json(resp) + "\n")
             sys.stdout.flush()
         return 0
 
@@ -2479,7 +2501,7 @@ def main() -> int:
         except Exception as exc:
             sys.stderr.write(f"ERROR: inspect failed for {target}: {_describe_error(exc, target)}\n")
             return 1
-        sys.stdout.write(json.dumps(manifest))
+        sys.stdout.write(_dumps_strict_json(manifest))
         sys.stdout.write("\n")
         sys.stdout.flush()
         return 0
@@ -2514,7 +2536,7 @@ def main() -> int:
         return 1
 
     if args.emit_stats:
-        sys.stderr.write(f"CGS_STREAM_STATS:{json.dumps(stats)}\n")
+        sys.stderr.write(f"CGS_STREAM_STATS:{_dumps_strict_json(stats)}\n")
         sys.stderr.flush()
 
     if args.unix_socket:
