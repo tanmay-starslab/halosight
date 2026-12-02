@@ -1142,9 +1142,54 @@ fn concentration_dutton14(log10_mass_h: f64, z: f64) -> f64 {
     10.0_f64.powf(log10_c).clamp(1.5, 35.0)
 }
 
+/// NFW enclosed-mass shape function `f(x) = ln(1 + x) - x / (1 + x)`.
+fn nfw_f(x: f64) -> f64 {
+    x.ln_1p() - x / (1.0 + x)
+}
+
+/// Convert NFW concentration `c_in` at critical overdensity `delta_c_in` to `c_out`
+/// at `delta_c_out` via Hu & Kravtsov (2003, ApJ 584, 702, Appendix C):
+/// `f(c_out) / c_out^3 = (delta_c_out / delta_c_in) * f(c_in) / c_in^3`.
+fn convert_nfw_c_delta(c_in: f64, delta_c_in: f64, delta_c_out: f64) -> f64 {
+    if (delta_c_out - delta_c_in).abs() <= 1.0e-9 * delta_c_in {
+        return c_in;
+    }
+    let c_safe = c_in.max(0.1);
+    let target_h = (delta_c_out / delta_c_in) * (nfw_f(c_safe) / (c_safe * c_safe * c_safe));
+    let target_ln_h = target_h.max(1.0e-30).ln();
+    let mut u = (c_safe * (delta_c_in / delta_c_out).powf(1.0 / 2.3))
+        .clamp(0.05, 100.0)
+        .ln();
+    for _ in 0..24 {
+        let c = u.exp();
+        let fc = nfw_f(c);
+        let err = fc.ln() - 3.0 * u - target_ln_h;
+        if err.abs() < 1.0e-11 {
+            break;
+        }
+        let dln_h_du = (c * c / ((1.0 + c) * (1.0 + c) * fc)) - 3.0;
+        if dln_h_du.abs() < 1.0e-12 {
+            break;
+        }
+        u = (u - err / dln_h_du).clamp(0.05_f64.ln(), 120.0_f64.ln());
+    }
+    u.exp()
+}
+
 // ---------------------------------------------------------------------------
 // Core Differentiable Evaluation Engine
 // ---------------------------------------------------------------------------
+
+struct DualMassEval {
+    r_lag: Dual,
+    sigma_m: Dual,
+    nu: Dual,
+    dlnsiginv_dlnm: Dual,
+    dn_dlnm_t08: Dual,
+    dn_dlnm_t10: Dual,
+    dn_dlnm_primary: Dual,
+    bias_t10: Dual,
+}
 
 struct DualEvalPass {
     e_z: Dual,
@@ -1152,7 +1197,7 @@ struct DualEvalPass {
     growth_d: Dual,
     delta_m: Dual,
     rho_m0: Dual,
-    sound_horizon_mpc_h: Dual,
+    pk_grid: DualPowerGrid,
     sigma_m: Vec<Dual>,
     nu: Vec<Dual>,
     dlnsiginv_dlnm: Vec<Dual>,
@@ -1161,6 +1206,130 @@ struct DualEvalPass {
     dn_dlnm_primary: Vec<Dual>,
     bias_t10: Vec<Dual>,
     r_lag: Vec<Dual>,
+}
+
+impl DualEvalPass {
+    fn eval_at_log10_mass(&self, req: &HaloxToolkitRequest, log10_m: f64) -> DualMassEval {
+        let mass = Dual::constant(10.0_f64.powf(log10_m));
+        let r_l = ((Dual::constant(3.0) * mass) / (Dual::constant(4.0 * PI) * self.rho_m0))
+            .powf(1.0 / 3.0);
+        let (sig0, dlnsig) = self.pk_grid.sigma0_and_dlnsiginv_dlnm(r_l);
+        let sig_z = sig0 * self.growth_d;
+        let nu_z = Dual::constant(DELTA_C) / sig_z;
+
+        let f08 = tinker08_f_sigma(sig_z, self.delta_m, req.redshift);
+        let hmf08 = f08 * (self.rho_m0 / mass) * dlnsig;
+
+        let g10 = tinker10_nu_f_nu(nu_z, self.delta_m, req.redshift);
+        let hmf10 = g10 * (self.rho_m0 / mass) * dlnsig;
+
+        let hmf_pri = match req.hmf_model {
+            HaloxHmfModel::Tinker08 => hmf08,
+            HaloxHmfModel::Tinker10 => hmf10,
+        };
+        let b10 = tinker10_bias(nu_z, self.delta_m);
+
+        DualMassEval {
+            r_lag: r_l,
+            sigma_m: sig_z,
+            nu: nu_z,
+            dlnsiginv_dlnm: dlnsig,
+            dn_dlnm_t08: hmf08,
+            dn_dlnm_t10: hmf10,
+            dn_dlnm_primary: hmf_pri,
+            bias_t10: b10,
+        }
+    }
+
+    /// Integrate `dn/dlnM` from `log10_m_start` deep into the high-mass tail
+    /// so cumulative abundances `n(>M)` include halos above the display grid upper limit.
+    fn integrate_tail_abundance(&self, req: &HaloxToolkitRequest, log10_m_start: f64) -> f64 {
+        let log10_m_end = (log10_m_start + 3.5).max(17.5);
+        let n_steps = 64usize;
+        let dlogm = (log10_m_end - log10_m_start) / (n_steps as f64);
+        let dlnm = dlogm * std::f64::consts::LN_10;
+        let mut prev_y = self
+            .eval_at_log10_mass(req, log10_m_start)
+            .dn_dlnm_primary
+            .val
+            .max(0.0);
+        let mut total = 0.0_f64;
+        for step in 1..=n_steps {
+            let log10_m = log10_m_start + (step as f64) * dlogm;
+            let cur_y = self
+                .eval_at_log10_mass(req, log10_m)
+                .dn_dlnm_primary
+                .val
+                .max(0.0);
+            total += 0.5 * (prev_y + cur_y) * dlnm;
+            prev_y = cur_y;
+            if cur_y < 1.0e-35 && total > 0.0 {
+                break;
+            }
+        }
+        total
+    }
+
+    /// Compute `(c_diemer19, c_dutton14, c_primary)` converted to the requested mass definition
+    /// `req.mdef` using Hu & Kravtsov (2003) self-consistent NFW overdensity conversion.
+    fn concentrations_for_mdef(
+        &self,
+        req: &HaloxToolkitRequest,
+        log10_m_target: f64,
+        nu_target: f64,
+        dlnsiginv_target: f64,
+    ) -> (f64, f64, f64) {
+        let delta_c_target = (self.delta_m.val * self.omega_m_z.val).max(20.0);
+        let is_200c = matches!(req.mdef, HaloxMassDef::M200c);
+
+        let c_d19 = if is_200c {
+            let n_eff = (6.0 * dlnsiginv_target - 3.0).clamp(-2.8, -0.5);
+            concentration_diemer19(nu_target, n_eff)
+        } else {
+            let mut log10_m_200c = log10_m_target;
+            let mut c_out = 4.0;
+            for iter in 0..6 {
+                let (nu_val, dlnsig_val) = if iter == 0 {
+                    (nu_target, dlnsiginv_target)
+                } else {
+                    let ev = self.eval_at_log10_mass(req, log10_m_200c);
+                    (ev.nu.val, ev.dlnsiginv_dlnm.val)
+                };
+                let n_eff = (6.0 * dlnsig_val - 3.0).clamp(-2.8, -0.5);
+                let c200c = concentration_diemer19(nu_val, n_eff);
+                c_out = convert_nfw_c_delta(c200c, 200.0, delta_c_target);
+                let next_log10_m = log10_m_target + (nfw_f(c200c) / nfw_f(c_out)).log10();
+                if (next_log10_m - log10_m_200c).abs() < 1.0e-5 {
+                    break;
+                }
+                log10_m_200c = next_log10_m;
+            }
+            c_out
+        };
+
+        let c_d14 = if is_200c {
+            concentration_dutton14(log10_m_target, req.redshift)
+        } else {
+            let mut log10_m_200c = log10_m_target;
+            let mut c_out = 4.0;
+            for _ in 0..6 {
+                let c200c = concentration_dutton14(log10_m_200c, req.redshift);
+                c_out = convert_nfw_c_delta(c200c, 200.0, delta_c_target);
+                let next_log10_m = log10_m_target + (nfw_f(c200c) / nfw_f(c_out)).log10();
+                if (next_log10_m - log10_m_200c).abs() < 1.0e-5 {
+                    break;
+                }
+                log10_m_200c = next_log10_m;
+            }
+            c_out
+        };
+
+        let c_primary = match req.conc_model {
+            HaloxConcModel::Diemer19 => c_d19,
+            HaloxConcModel::Dutton14 => c_d14,
+        };
+        (c_d19, c_d14, c_primary)
+    }
 }
 
 fn evaluate_dual_pass(
@@ -1178,60 +1347,36 @@ fn evaluate_dual_pass(
     let pk_grid = DualPowerGrid::build(&cosmo, req.include_bao);
 
     let n = log10_masses.len();
-    let mut sigma_m = Vec::with_capacity(n);
-    let mut nu = Vec::with_capacity(n);
-    let mut dlnsiginv_dlnm = Vec::with_capacity(n);
-    let mut dn_dlnm_t08 = Vec::with_capacity(n);
-    let mut dn_dlnm_t10 = Vec::with_capacity(n);
-    let mut dn_dlnm_primary = Vec::with_capacity(n);
-    let mut bias_t10 = Vec::with_capacity(n);
-    let mut r_lag = Vec::with_capacity(n);
-
-    for &log10_m in log10_masses {
-        let mass = Dual::constant(10.0_f64.powf(log10_m));
-        let r_l = ((Dual::constant(3.0) * mass) / (Dual::constant(4.0 * PI) * rho_m0)).powf(1.0 / 3.0);
-        let (sig0, dlnsig) = pk_grid.sigma0_and_dlnsiginv_dlnm(r_l);
-        let sig_z = sig0 * growth_d;
-        let nu_z = Dual::constant(DELTA_C) / sig_z;
-
-        let f08 = tinker08_f_sigma(sig_z, delta_m, req.redshift);
-        let hmf08 = f08 * (rho_m0 / mass) * dlnsig;
-
-        let g10 = tinker10_nu_f_nu(nu_z, delta_m, req.redshift);
-        let hmf10 = g10 * (rho_m0 / mass) * dlnsig;
-
-        let hmf_pri = match req.hmf_model {
-            HaloxHmfModel::Tinker08 => hmf08,
-            HaloxHmfModel::Tinker10 => hmf10,
-        };
-        let b10 = tinker10_bias(nu_z, delta_m);
-
-        r_lag.push(r_l);
-        sigma_m.push(sig_z);
-        nu.push(nu_z);
-        dlnsiginv_dlnm.push(dlnsig);
-        dn_dlnm_t08.push(hmf08);
-        dn_dlnm_t10.push(hmf10);
-        dn_dlnm_primary.push(hmf_pri);
-        bias_t10.push(b10);
-    }
-
-    DualEvalPass {
+    let mut pass = DualEvalPass {
         e_z,
         omega_m_z,
         growth_d,
         delta_m,
         rho_m0,
-        sound_horizon_mpc_h: pk_grid.sound_horizon_mpc_h,
-        sigma_m,
-        nu,
-        dlnsiginv_dlnm,
-        dn_dlnm_t08,
-        dn_dlnm_t10,
-        dn_dlnm_primary,
-        bias_t10,
-        r_lag,
+        pk_grid,
+        sigma_m: Vec::with_capacity(n),
+        nu: Vec::with_capacity(n),
+        dlnsiginv_dlnm: Vec::with_capacity(n),
+        dn_dlnm_t08: Vec::with_capacity(n),
+        dn_dlnm_t10: Vec::with_capacity(n),
+        dn_dlnm_primary: Vec::with_capacity(n),
+        bias_t10: Vec::with_capacity(n),
+        r_lag: Vec::with_capacity(n),
+    };
+
+    for &log10_m in log10_masses {
+        let ev = pass.eval_at_log10_mass(req, log10_m);
+        pass.r_lag.push(ev.r_lag);
+        pass.sigma_m.push(ev.sigma_m);
+        pass.nu.push(ev.nu);
+        pass.dlnsiginv_dlnm.push(ev.dlnsiginv_dlnm);
+        pass.dn_dlnm_t08.push(ev.dn_dlnm_t08);
+        pass.dn_dlnm_t10.push(ev.dn_dlnm_t10);
+        pass.dn_dlnm_primary.push(ev.dn_dlnm_primary);
+        pass.bias_t10.push(ev.bias_t10);
     }
+
+    pass
 }
 
 fn sanitize_finite(v: f64, fallback: f64) -> f64 {
@@ -1267,16 +1412,18 @@ pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult
         pass_s8.omega_m_z.val.powf(0.55)
     };
 
-    // Cumulative halo abundance n(>M) via trapezoid integration from high M downward
+    // Cumulative halo abundance n(>M) via trapezoid integration from high M downward,
+    // seeded with the converged high-mass tail integral above log10_m_max.
     let dlnm = dlogm * std::f64::consts::LN_10;
     let mut n_gt_m = vec![0.0_f64; n_mass];
+    n_gt_m[n_mass - 1] = pass_s8.integrate_tail_abundance(req, req.log10_m_max);
     for i in (0..(n_mass - 1)).rev() {
         let y0 = pass_s8.dn_dlnm_primary[i].val.max(0.0);
         let y1 = pass_s8.dn_dlnm_primary[i + 1].val.max(0.0);
         n_gt_m[i] = n_gt_m[i + 1] + 0.5 * (y0 + y1) * dlnm;
     }
 
-    // Build mass_points with concentrations & exact analytic sensitivities
+    // Build mass_points with mass-definition-consistent concentrations & exact analytic sensitivities
     let mut mass_points = Vec::with_capacity(n_mass);
     for i in 0..n_mass {
         let hmf_s8 = pass_s8.dn_dlnm_primary[i];
@@ -1285,12 +1432,12 @@ pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult
         let bias_om = pass_om.bias_t10[i];
 
         let hmf_val = hmf_s8.val.max(1.0e-30);
-        let dln_hmf_dsigma8 = if hmf_s8.val > 1.0e-28 {
+        let dln_hmf_dsigma8 = if hmf_s8.val > 1.0e-290 {
             sanitize_finite(hmf_s8.d / hmf_s8.val, 0.0)
         } else {
             0.0
         };
-        let dln_hmf_domega_m = if hmf_om.val > 1.0e-28 {
+        let dln_hmf_domega_m = if hmf_om.val > 1.0e-290 {
             sanitize_finite(hmf_om.d / hmf_om.val, 0.0)
         } else {
             0.0
@@ -1306,14 +1453,12 @@ pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult
             0.0
         };
 
-        // Effective spectral slope n_eff = 6 * (d ln sigma^-1 / d ln M) - 3
-        let n_eff = (6.0 * pass_s8.dlnsiginv_dlnm[i].val - 3.0).clamp(-2.8, -0.5);
-        let c_d19 = concentration_diemer19(pass_s8.nu[i].val, n_eff);
-        let c_d14 = concentration_dutton14(log10_masses[i], req.redshift);
-        let c_primary = match req.conc_model {
-            HaloxConcModel::Diemer19 => c_d19,
-            HaloxConcModel::Dutton14 => c_d14,
-        };
+        let (c_d19, c_d14, c_primary) = pass_s8.concentrations_for_mdef(
+            req,
+            log10_masses[i],
+            pass_s8.nu[i].val,
+            pass_s8.dlnsiginv_dlnm[i].val,
+        );
 
         mass_points.push(HaloxMassPoint {
             log10_mass: log10_masses[i],
@@ -1381,16 +1526,33 @@ pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult
         }
     }
 
-    // Anchor diagnostics at log10(M) closest to 14.0 (or midpoint if 14.0 outside range)
-    let anchor_target = 14.0_f64.clamp(req.log10_m_min, req.log10_m_max);
-    let anchor = mass_points
-        .iter()
-        .min_by(|a, b| {
-            (a.log10_mass - anchor_target)
-                .abs()
-                .total_cmp(&(b.log10_mass - anchor_target).abs())
-        })
-        .unwrap_or(&mass_points[0]);
+    // Evaluate fixed 10^14 Msun/h diagnostics directly at log10(M) = 14.0,
+    // independent of the user's display mass grid [log10_m_min, log10_m_max].
+    let eval_1e14_s8 = pass_s8.eval_at_log10_mass(req, 14.0);
+    let eval_1e14_om = pass_om.eval_at_log10_mass(req, 14.0);
+    let n_gt_1e14 = pass_s8.integrate_tail_abundance(req, 14.0);
+    let (_, _, c_at_1e14) = pass_s8.concentrations_for_mdef(
+        req,
+        14.0,
+        eval_1e14_s8.nu.val,
+        eval_1e14_s8.dlnsiginv_dlnm.val,
+    );
+    let dln_hmf_dsigma8_at_1e14 = if eval_1e14_s8.dn_dlnm_primary.val > 1.0e-290 {
+        sanitize_finite(
+            eval_1e14_s8.dn_dlnm_primary.d / eval_1e14_s8.dn_dlnm_primary.val,
+            0.0,
+        )
+    } else {
+        0.0
+    };
+    let dln_hmf_domega_m_at_1e14 = if eval_1e14_om.dn_dlnm_primary.val > 1.0e-290 {
+        sanitize_finite(
+            eval_1e14_om.dn_dlnm_primary.d / eval_1e14_om.dn_dlnm_primary.val,
+            0.0,
+        )
+    } else {
+        0.0
+    };
 
     let summary = HaloxSummary {
         e_z: sanitize_finite(pass_s8.e_z.val, 1.0),
@@ -1401,12 +1563,12 @@ pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult
         delta_m_effective: sanitize_finite(pass_s8.delta_m.val, 200.0),
         s8_parameter: sanitize_finite(req.sigma8 * (req.omega_m / 0.3).sqrt(), 0.8),
         m_star_log10: sanitize_finite(m_star_log10, 12.5),
-        n_gt_1e14_h3_mpc3: sanitize_finite(anchor.n_gt_m_primary, 0.0),
-        bias_at_1e14: sanitize_finite(anchor.bias_tinker10, 1.0),
-        c_at_1e14: sanitize_finite(anchor.c_primary, 4.0),
-        dln_hmf_dsigma8_at_1e14: sanitize_finite(anchor.dln_hmf_dsigma8, 0.0),
-        dln_hmf_domega_m_at_1e14: sanitize_finite(anchor.dln_hmf_domega_m, 0.0),
-        sound_horizon_mpc_h: sanitize_finite(pass_s8.sound_horizon_mpc_h.val, 100.0),
+        n_gt_1e14_h3_mpc3: sanitize_finite(n_gt_1e14.max(0.0), 0.0),
+        bias_at_1e14: sanitize_finite(eval_1e14_s8.bias_t10.val, 1.0),
+        c_at_1e14: sanitize_finite(c_at_1e14, 4.0),
+        dln_hmf_dsigma8_at_1e14,
+        dln_hmf_domega_m_at_1e14,
+        sound_horizon_mpc_h: sanitize_finite(pass_s8.pk_grid.sound_horizon_mpc_h.val, 100.0),
     };
 
     let run_halox_py = generate_run_halox_py(req);
@@ -1792,5 +1954,105 @@ mod tests {
             ..Default::default()
         };
         assert!(run_halox_toolkit(&bad_preset).is_err());
+    }
+
+    #[test]
+    fn cumulative_abundance_includes_high_mass_tail_above_grid_max() {
+        let narrow = HaloxToolkitRequest {
+            log10_m_min: 10.0,
+            log10_m_max: 13.0,
+            n_mass_bins: 31,
+            ..HaloxToolkitRequest::default()
+        };
+        let wide = HaloxToolkitRequest {
+            log10_m_min: 10.0,
+            log10_m_max: 16.0,
+            n_mass_bins: 61,
+            ..HaloxToolkitRequest::default()
+        };
+        let res_narrow = run_halox_toolkit(&narrow).unwrap();
+        let res_wide = run_halox_toolkit(&wide).unwrap();
+
+        let n_end_narrow = res_narrow.mass_points.last().unwrap().n_gt_m_primary;
+        let n_13_wide = res_wide
+            .mass_points
+            .iter()
+            .find(|p| (p.log10_mass - 13.0).abs() < 1.0e-6)
+            .unwrap()
+            .n_gt_m_primary;
+        assert!(
+            n_end_narrow > 0.0,
+            "n(>M_max) must include high-mass tail above log10_m_max"
+        );
+        let rel_err = (n_end_narrow - n_13_wide).abs() / n_13_wide;
+        assert!(
+            rel_err < 1.0e-2,
+            "narrow tail n(>1e13)={n_end_narrow} vs wide grid n(>1e13)={n_13_wide} (rel_err={rel_err})"
+        );
+    }
+
+    #[test]
+    fn concentrations_convert_consistently_across_mass_definitions() {
+        // Verify Hu & Kravtsov (2003) identity directly
+        let c_in = 5.2;
+        for (d_in, d_out) in [(200.0, 63.06), (200.0, 500.0), (200.0, 103.0)] {
+            let c_out = convert_nfw_c_delta(c_in, d_in, d_out);
+            let lhs = nfw_f(c_out) / (c_out * c_out * c_out);
+            let rhs = (d_out / d_in) * (nfw_f(c_in) / (c_in * c_in * c_in));
+            assert!(
+                (lhs - rhs).abs() / rhs < 1.0e-9,
+                "HK03 identity mismatch for {d_in}->{d_out}: lhs={lhs}, rhs={rhs}"
+            );
+        }
+
+        // At z=0, Delta_c(200m) < Delta_c(vir) < 200c < 500c => c_200m > c_vir > c_200c > c_500c
+        for conc_model in [HaloxConcModel::Diemer19, HaloxConcModel::Dutton14] {
+            let eval_c = |mdef| {
+                let req = HaloxToolkitRequest {
+                    mdef,
+                    conc_model,
+                    n_mass_bins: 16,
+                    ..HaloxToolkitRequest::default()
+                };
+                run_halox_toolkit(&req).unwrap().summary.c_at_1e14
+            };
+            let c_200m = eval_c(HaloxMassDef::M200m);
+            let c_vir = eval_c(HaloxMassDef::Vir);
+            let c_200c = eval_c(HaloxMassDef::M200c);
+            let c_500c = eval_c(HaloxMassDef::M500c);
+            assert!(
+                c_200m > c_vir && c_vir > c_200c && c_200c > c_500c,
+                "{conc_model:?}: expected c_200m ({c_200m}) > c_vir ({c_vir}) > c_200c ({c_200c}) > c_500c ({c_500c})"
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_1e14_diagnostics_are_independent_of_display_mass_grid() {
+        let highz = halox_presets()
+            .into_iter()
+            .find(|p| p.id == "highz_jwst_z6")
+            .unwrap()
+            .params;
+        assert!(highz.log10_m_max < 14.0);
+
+        let mut wide_highz = highz.clone();
+        wide_highz.log10_m_min = 11.0;
+        wide_highz.log10_m_max = 15.5;
+
+        let r1 = run_halox_toolkit(&highz).unwrap();
+        let r2 = run_halox_toolkit(&wide_highz).unwrap();
+
+        assert!((r1.summary.bias_at_1e14 - r2.summary.bias_at_1e14).abs() < 1.0e-12);
+        assert!((r1.summary.c_at_1e14 - r2.summary.c_at_1e14).abs() < 1.0e-12);
+        assert!((r1.summary.n_gt_1e14_h3_mpc3 - r2.summary.n_gt_1e14_h3_mpc3).abs() < 1.0e-15);
+        assert!(
+            (r1.summary.dln_hmf_dsigma8_at_1e14 - r2.summary.dln_hmf_dsigma8_at_1e14).abs()
+                < 1.0e-10
+        );
+        assert!(
+            (r1.summary.dln_hmf_domega_m_at_1e14 - r2.summary.dln_hmf_domega_m_at_1e14).abs()
+                < 1.0e-10
+        );
     }
 }
