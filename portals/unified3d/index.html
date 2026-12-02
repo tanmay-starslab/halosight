@@ -2036,6 +2036,12 @@
   [data-tip-title]::after {
     content: none !important;
   }
+  #tip.tip,
+  .tip[role="tooltip"] {
+    display: none !important;
+    visibility: hidden !important;
+    pointer-events: none !important;
+  }
   [data-theme="light"] .cgs-v3d-tooltip {
     background: rgba(254, 254, 251, 0.98);
     color: #111318;
@@ -2348,11 +2354,15 @@ const uiModeParam = qs.get("ui_mode");
 document.documentElement.dataset.uiMode = uiModeParam === "explorer" ? "explorer" : "research";
 
 /* ===== Wave 38C: Synced 3D Iframe Rich Tooltip Controller & Settings Bridge ===== */
+document.documentElement.setAttribute("data-cgs-unified-tooltip", "1");
+document.querySelectorAll("#tip, .tip[role='tooltip']").forEach((node) => node.remove());
+
 const v3dSettings = {
   tooltipsEnabled: qs.get("tooltips") !== "0",
   tooltipDelayMs: 350,
   tooltipShowShortcuts: true,
   tooltipShowPhysics: true,
+  tooltipShowDetails: false,
   reducedMotion: false,
   mathTypography: "latex",
 };
@@ -2365,6 +2375,7 @@ try {
       if (typeof saved.tooltipDelayMs === "number") v3dSettings.tooltipDelayMs = saved.tooltipDelayMs;
       if (typeof saved.tooltipShowShortcuts === "boolean") v3dSettings.tooltipShowShortcuts = saved.tooltipShowShortcuts;
       if (typeof saved.tooltipShowPhysics === "boolean") v3dSettings.tooltipShowPhysics = saved.tooltipShowPhysics;
+      if (typeof saved.tooltipShowDetails === "boolean") v3dSettings.tooltipShowDetails = saved.tooltipShowDetails;
       if (typeof saved.reducedMotion === "boolean") v3dSettings.reducedMotion = saved.reducedMotion;
       if (saved.mathTypography === "plain" || saved.mathTypography === "latex") {
         v3dSettings.mathTypography = saved.mathTypography;
@@ -2582,22 +2593,24 @@ function showV3dTooltipFor(anchor) {
   const fallbackText = dataTooltip || nativeT;
   const hasRichTip = Boolean(title || body);
 
-  const finalTitle = hasRichTip ? title : (fallbackText.length <= 52 ? fallbackText : "");
-  const finalBody = hasRichTip ? body : (fallbackText.length > 52 ? fallbackText : "");
+  const rawTitle = hasRichTip ? title : (fallbackText.length <= 52 ? fallbackText : "");
+  const rawBody = hasRichTip ? body : (fallbackText.length > 52 ? fallbackText : "");
+  const showTitle = rawTitle.length > 0;
+  const showBody = rawBody.length > 0 && (v3dSettings.tooltipShowDetails || !showTitle);
   const showKbd = v3dSettings.tooltipShowShortcuts && kbd.length > 0;
   const showPhys = v3dSettings.tooltipShowPhysics && phys.length > 0;
-  if (!finalTitle && !finalBody && !showPhys) {
+  if (!showTitle && !showBody && !showPhys) {
     hideV3dTooltip();
     return;
   }
 
-  v3dTipTitle.textContent = finalTitle;
-  v3dTipTitle.hidden = !finalTitle;
+  v3dTipTitle.textContent = showTitle ? rawTitle : "";
+  v3dTipTitle.hidden = !showTitle;
   v3dTipKbd.textContent = kbd;
   v3dTipKbd.hidden = !showKbd;
-  v3dTipHead.hidden = !finalTitle && !showKbd;
-  v3dTipBody.textContent = finalBody;
-  v3dTipBody.hidden = !finalBody;
+  v3dTipHead.hidden = !showTitle && !showKbd;
+  v3dTipBody.textContent = showBody ? rawBody : "";
+  v3dTipBody.hidden = !showBody;
   v3dTipPhys.textContent = phys;
   v3dTipPhys.hidden = !showPhys;
 
@@ -2636,9 +2649,19 @@ function showV3dTooltipFor(anchor) {
 function findV3dTooltipAnchor(target) {
   if (!(target instanceof Element)) return null;
   const anchor = target.closest(V3D_TOOLTIP_SELECTOR);
-  if (!anchor || anchor.hasAttribute("data-tip-ignore")) return null;
-  if (V3D_SKIP_TITLE_TAGS.has(anchor.tagName.toUpperCase())) return null;
-  return anchor;
+  if (anchor) {
+    if (anchor.hasAttribute("data-tip-ignore")) return null;
+    if (V3D_SKIP_TITLE_TAGS.has(anchor.tagName.toUpperCase())) return null;
+    return anchor;
+  }
+  const label = target.closest("label");
+  const control = label && "control" in label ? label.control : null;
+  if (control instanceof Element && control.matches(V3D_TOOLTIP_SELECTOR)) {
+    if (control.hasAttribute("data-tip-ignore")) return null;
+    if (V3D_SKIP_TITLE_TAGS.has(control.tagName.toUpperCase())) return null;
+    return control;
+  }
+  return null;
 }
 
 function scheduleV3dTooltip(anchor, delayMs) {
@@ -2742,6 +2765,7 @@ function applySyncedStudioSettings(msg) {
   if (typeof msg.tooltipDelayMs === "number") v3dSettings.tooltipDelayMs = msg.tooltipDelayMs;
   if (typeof msg.tooltipShowShortcuts === "boolean") v3dSettings.tooltipShowShortcuts = msg.tooltipShowShortcuts;
   if (typeof msg.tooltipShowPhysics === "boolean") v3dSettings.tooltipShowPhysics = msg.tooltipShowPhysics;
+  if (typeof msg.tooltipShowDetails === "boolean") v3dSettings.tooltipShowDetails = msg.tooltipShowDetails;
   if (typeof msg.reducedMotion === "boolean") v3dSettings.reducedMotion = msg.reducedMotion;
   if (msg.mathTypography === "plain" || msg.mathTypography === "latex") {
     v3dSettings.mathTypography = msg.mathTypography;
