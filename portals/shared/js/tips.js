@@ -106,11 +106,21 @@ export function initTips(doc = document) {
   function hide() { clearTimeout(showT); clearTimeout(hideT); cur = null; how = ""; tip.classList.remove("on"); tip.hidden = true; }
 
   const SKIP_TITLE = new Set(["IFRAME", "SCRIPT", "STYLE", "LINK", "HTML", "HEAD", "BODY"]);
+  const AUTO_TIP = "data-cgs-auto-tip";
   const migrateTitle = el => {
     if (!el || el.nodeType !== 1 || SKIP_TITLE.has(el.tagName.toUpperCase()) || !el.hasAttribute("title")) return;
     const raw = (el.getAttribute("title") || "").trim();
+    const isAuto = el.getAttribute(AUTO_TIP) === "1";
     el.removeAttribute("title");
-    if (raw && !el.hasAttribute("data-tip")) el.setAttribute("data-tip", raw);
+    if (raw) {
+      if (isAuto || !el.hasAttribute("data-tip")) {
+        el.setAttribute("data-tip", raw);
+        el.setAttribute(AUTO_TIP, "1");
+      }
+    } else if (isAuto) {
+      el.removeAttribute("data-tip");
+      el.removeAttribute(AUTO_TIP);
+    }
   };
   const migrateAncestors = el => { for (let c = el; c && c.nodeType === 1; c = c.parentElement) migrateTitle(c); };
 
@@ -126,6 +136,7 @@ export function initTips(doc = document) {
     const to = ev.relatedTarget, hit = tipFor(ev.target); if (!hit) return;
     if (to && (hit.anchor.contains(to) || hit.el.contains(to))) return;
     clearTimeout(showT); if (how === "mouse" && cur && cur.el === hit.el) hide(); });
+  if (doc.documentElement) doc.documentElement.addEventListener("pointerleave", () => { if (how === "mouse") hide(); });
   doc.addEventListener("pointerdown", ev => { ptrAt = Date.now(); swallowUntil = 0; if (ev.pointerType !== "touch") hide(); }, true);   // a new press: the long press's click is gone
 
   /* keyboard */

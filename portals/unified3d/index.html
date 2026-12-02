@@ -2655,6 +2655,7 @@ function findV3dTooltipAnchor(target) {
 }
 
 function scheduleV3dTooltip(anchor, delayMs) {
+  clearV3dHideTimer();
   if (v3dTipTimer !== null) clearTimeout(v3dTipTimer);
   unlinkV3dDescribedBy();
   v3dTipAnchor = anchor;
@@ -2700,6 +2701,9 @@ document.addEventListener("pointerout", (e) => {
       return;
     }
   }
+  const fromAnchor = !(e.target instanceof Node) || v3dTipAnchor.contains(e.target);
+  const fromTooltip = e.target instanceof Node && v3dTipEl.contains(e.target);
+  if (!fromAnchor && !fromTooltip) return;
   scheduleV3dHide();
 }, true);
 if (document.documentElement) {
