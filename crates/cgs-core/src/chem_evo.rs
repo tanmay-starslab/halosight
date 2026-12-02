@@ -821,6 +821,18 @@ pub fn resolve_chem_params(req: &ChemEvoRequest) -> ResolvedChemParams {
     }
 }
 
+/// Precomputed SN Ia DTD normalization prefactor `SNIA_EVENTS_PER_MSUN / norm`.
+#[inline]
+fn snia_dtd_prefactor(tau_ia_gyr: f64) -> f64 {
+    if tau_ia_gyr <= 0.0 {
+        return 0.0;
+    }
+    // Integral of t^{-1.1} from tau to 13.8 Gyr is (tau^{-0.1} - 13.8^{-0.1}) / 0.1
+    let t_hub = 13.8_f64.max(tau_ia_gyr + 0.1);
+    let norm = (tau_ia_gyr.powf(-0.1) - t_hub.powf(-0.1)) / 0.1;
+    SNIA_EVENTS_PER_MSUN / norm
+}
+
 /// Maoz & Mannucci (2012) power-law SN Ia DTD $\propto (\Delta t)^{-1.1}$ for $\Delta t \ge \tau_{\rm Ia}$,
 /// normalized so $\int_{\tau_{\rm Ia}}^{13.8\,\mathrm{Gyr}} \mathrm{DTD}(\Delta t)\,d(\Delta t) = N_{\rm Ia}/M_\odot$.
 #[inline]
@@ -828,10 +840,7 @@ pub fn maoz_mannucci_dtd(dt_gyr: f64, tau_ia_gyr: f64) -> f64 {
     if dt_gyr < tau_ia_gyr || tau_ia_gyr <= 0.0 {
         return 0.0;
     }
-    // Integral of t^{-1.1} from tau to 13.8 Gyr is (tau^{-0.1} - 13.8^{-0.1}) / 0.1
-    let t_hub = 13.8_f64.max(tau_ia_gyr + 0.1);
-    let norm = (tau_ia_gyr.powf(-0.1) - t_hub.powf(-0.1)) / 0.1;
-    (SNIA_EVENTS_PER_MSUN / norm) * dt_gyr.powf(-1.1)
+    snia_dtd_prefactor(tau_ia_gyr) * dt_gyr.powf(-1.1)
 }
 
 /// Smooth AGB stellar-wind delay kernel (turns on at $\tau_{\rm AGB} = 0.045\,\mathrm{Gyr}$,
@@ -928,14 +937,117 @@ fn compute_abundances(
     )
 }
 
+/// Run-invariant constants hoisted out of the RK4 RHS and DTD convolution loops.
+#[derive(Clone, Copy)]
+struct PreparedChemConstants {
+    tau_ia_gyr: f64,
+    snia_dtd_prefactor: f64,
+    inflow_amp: f64,
+    inv_inflow_tau: f64,
+    has_vms: bool,
+}
+
+impl PreparedChemConstants {
+    fn new(params: &ResolvedChemParams) -> Self {
+        let tau_ia_gyr = params.tau_ia_myr * 1.0e-3;
+        let snia_dtd_prefactor = snia_dtd_prefactor(tau_ia_gyr);
+        let (inflow_amp, inv_inflow_tau) =
+            if params.closed_box_analytical || params.inflow_mass_msun <= 0.0 {
+                (0.0, 0.0)
+            } else {
+                let tin = params.inflow_timescale_gyr;
+                let norm = 1.0 - (-params.t_max_gyr / tin).exp();
+                (params.inflow_mass_msun / (tin * norm.max(1.0e-6)), 1.0 / tin)
+            };
+        Self {
+            tau_ia_gyr,
+            snia_dtd_prefactor,
+            inflow_amp,
+            inv_inflow_tau,
+            has_vms: params.vms_nitrogen_boost > 0.0,
+        }
+    }
+}
+
+/// Delayed SN Ia, AGB, and VMS enrichment convolution integrals at a single cosmic time `t_gyr`.
+#[derive(Clone, Copy, Default)]
+struct DelayedEnrichment {
+    snia_rate_events_gyr: f64,
+    agb_sfr_conv: f64,
+    agb_sfr_z_conv: f64,
+    vms_sfr_conv: f64,
+}
+
+#[inline]
+fn accumulate_delayed_node(
+    acc: &mut DelayedEnrichment,
+    node: SfrHistoryNode,
+    t_gyr: f64,
+    prep: &PreparedChemConstants,
+) {
+    let dt = t_gyr - node.t_gyr;
+    if dt <= 0.0 {
+        return;
+    }
+    let dm_formed = node.sfr_msun_gyr * node.dt_gyr;
+    if dt >= prep.tau_ia_gyr && prep.snia_dtd_prefactor > 0.0 {
+        acc.snia_rate_events_gyr += dm_formed * (prep.snia_dtd_prefactor * dt.powf(-1.1));
+    }
+    let w_agb = agb_dtd(dt);
+    if w_agb > 0.0 {
+        acc.agb_sfr_conv += dm_formed * w_agb;
+        acc.agb_sfr_z_conv += dm_formed * w_agb * node.z_solar.clamp(0.0, 4.0);
+    }
+    if prep.has_vms {
+        let w_vms = vms_dtd(dt);
+        if w_vms > 0.0 {
+            acc.vms_sfr_conv += dm_formed * w_vms;
+        }
+    }
+}
+
+fn compute_delayed_enrichment(
+    t_gyr: f64,
+    history: &[SfrHistoryNode],
+    pending: Option<SfrHistoryNode>,
+    params: &ResolvedChemParams,
+    prep: &PreparedChemConstants,
+) -> DelayedEnrichment {
+    let mut acc = DelayedEnrichment::default();
+    if params.closed_box_analytical {
+        return acc;
+    }
+    for &node in history {
+        accumulate_delayed_node(&mut acc, node, t_gyr, prep);
+    }
+    if let Some(node) = pending {
+        accumulate_delayed_node(&mut acc, node, t_gyr, prep);
+    }
+    acc
+}
+
 /// Evaluate exact ODE right-hand side at cosmic time `t_gyr` given state `st`, committed SFR
 /// history, and any pending in-flight substep accumulator within the current macro-step.
+#[cfg(test)]
 fn evaluate_rhs(
     t_gyr: f64,
     st: &EvoState,
     params: &ResolvedChemParams,
     history: &[SfrHistoryNode],
     pending: Option<SfrHistoryNode>,
+) -> (EvoState, ChannelRates) {
+    let prep = PreparedChemConstants::new(params);
+    let delayed = compute_delayed_enrichment(t_gyr, history, pending, params, &prep);
+    evaluate_rhs_with_delayed(t_gyr, st, params, &prep, delayed)
+}
+
+/// Inner RHS evaluator accepting precomputed run-invariant constants and delayed convolutions.
+fn evaluate_rhs_with_delayed(
+    t_gyr: f64,
+    st: &EvoState,
+    params: &ResolvedChemParams,
+    prep: &PreparedChemConstants,
+    delayed: DelayedEnrichment,
 ) -> (EvoState, ChannelRates) {
     let mut d = EvoState::zeros();
     let mut rates = ChannelRates::default();
@@ -952,13 +1064,10 @@ fn evaluate_rhs(
     let sfr = (params.sfe_gyr_inv * m_gas_pos * quench_fac).max(0.0);
 
     // Pristine cosmological inflow rate [Msun / Gyr]
-    let mdot_inflow = if params.closed_box_analytical || params.inflow_mass_msun <= 0.0 {
+    let mdot_inflow = if prep.inflow_amp <= 0.0 {
         0.0
     } else {
-        let tin = params.inflow_timescale_gyr;
-        let norm = 1.0 - (-params.t_max_gyr / tin).exp();
-        let amp = params.inflow_mass_msun / (tin * norm.max(1.0e-6));
-        amp * (-t_gyr / tin).exp()
+        prep.inflow_amp * (-t_gyr * prep.inv_inflow_tau).exp()
     };
 
     // Outflow rate [Msun / Gyr] & CGM recycling rate [Msun / Gyr]
@@ -982,36 +1091,10 @@ fn evaluate_rhs(
     d.m_cgm = mdot_to_cgm - mdot_rec;
     d.m_igm = mdot_to_igm;
 
-    // Evaluate delayed SN Ia, AGB, and VMS convolutions over past SFR history
-    let tau_ia_gyr = params.tau_ia_myr * 1.0e-3;
-    let mut snia_rate_events_gyr = 0.0;
-    let mut agb_sfr_conv = 0.0;
-    let mut agb_sfr_z_conv = 0.0;
-    let mut vms_sfr_conv = 0.0;
-
-    if !params.closed_box_analytical {
-        for node in history.iter().copied().chain(pending) {
-            let dt = t_gyr - node.t_gyr;
-            if dt <= 0.0 {
-                continue;
-            }
-            let dm_formed = node.sfr_msun_gyr * node.dt_gyr;
-            if dt >= tau_ia_gyr {
-                snia_rate_events_gyr += dm_formed * maoz_mannucci_dtd(dt, tau_ia_gyr);
-            }
-            let w_agb = agb_dtd(dt);
-            if w_agb > 0.0 {
-                agb_sfr_conv += dm_formed * w_agb;
-                agb_sfr_z_conv += dm_formed * w_agb * node.z_solar.clamp(0.0, 4.0);
-            }
-            if params.vms_nitrogen_boost > 0.0 {
-                let w_vms = vms_dtd(dt);
-                if w_vms > 0.0 {
-                    vms_sfr_conv += dm_formed * w_vms;
-                }
-            }
-        }
-    }
+    let snia_rate_events_gyr = delayed.snia_rate_events_gyr;
+    let agb_sfr_conv = delayed.agb_sfr_conv;
+    let agb_sfr_z_conv = delayed.agb_sfr_z_conv;
+    let vms_sfr_conv = delayed.vms_sfr_conv;
 
     // Current ISM gas-phase & dust metal fractions
     let m_cgm_safe = st.m_cgm.max(1.0);
@@ -1357,7 +1440,9 @@ fn evolve_chemical_model_with_params(params: ResolvedChemParams) -> ChemEvoResul
     };
 
     let max_hist_dt = max_history_dt_gyr(&params);
-    let (_, init_rates) = evaluate_rhs(times[0], &st, &params, &history, None);
+    let prep = PreparedChemConstants::new(&params);
+    let init_delayed = compute_delayed_enrichment(times[0], &history, None, &params, &prep);
+    let (_, init_rates) = evaluate_rhs_with_delayed(times[0], &st, &params, &prep, init_delayed);
     push_step(
         times[0],
         &st,
@@ -1366,6 +1451,12 @@ fn evolve_chemical_model_with_params(params: ResolvedChemParams) -> ChemEvoResul
         &mut max_cons_err,
         &mut closed_box_max_err,
     );
+
+    // Cache committed-history delayed enrichment from k4 at t_sub_end so the next substep's k1
+    // reuses it in O(1) instead of rescanning the full SFR history.
+    let mut cached_end_t = times[0];
+    let mut cached_end_hist_len = history.len();
+    let mut cached_end_committed = init_delayed;
 
     for idx in 0..n_steps {
         let t = times[idx];
@@ -1402,13 +1493,47 @@ fn evolve_chemical_model_with_params(params: ResolvedChemParams) -> ChemEvoResul
                 hist_dm_z_acc,
             );
 
-            let (k1, _) = evaluate_rhs(t_sub, &st, &params, &history, pending);
+            // k1: reuse committed-history convolution from previous substep's k4 when t matches
+            let delayed_start = if !params.closed_box_analytical
+                && cached_end_t == t_sub
+                && cached_end_hist_len <= history.len()
+            {
+                let mut acc = cached_end_committed;
+                for &node in &history[cached_end_hist_len..] {
+                    accumulate_delayed_node(&mut acc, node, t_sub, &prep);
+                }
+                if let Some(node) = pending {
+                    accumulate_delayed_node(&mut acc, node, t_sub, &prep);
+                }
+                acc
+            } else {
+                compute_delayed_enrichment(t_sub, &history, pending, &params, &prep)
+            };
+            let (k1, _) = evaluate_rhs_with_delayed(t_sub, &st, &params, &prep, delayed_start);
+
+            // k2 & k3 share the exact same (t_sub_mid, history, pending) delayed convolution
+            let delayed_mid =
+                compute_delayed_enrichment(t_sub_mid, &history, pending, &params, &prep);
             let s2 = st.add_scaled(&k1, 0.5 * h);
-            let (k2, _) = evaluate_rhs(t_sub_mid, &s2, &params, &history, pending);
+            let (k2, _) = evaluate_rhs_with_delayed(t_sub_mid, &s2, &params, &prep, delayed_mid);
             let s3 = st.add_scaled(&k2, 0.5 * h);
-            let (k3, _) = evaluate_rhs(t_sub_mid, &s3, &params, &history, pending);
+            let (k3, _) = evaluate_rhs_with_delayed(t_sub_mid, &s3, &params, &prep, delayed_mid);
+
+            // k4: evaluate committed history at t_sub_end and cache it for next substep's k1
+            let committed_end =
+                compute_delayed_enrichment(t_sub_end, &history, None, &params, &prep);
+            cached_end_t = t_sub_end;
+            cached_end_hist_len = history.len();
+            cached_end_committed = committed_end;
+            let mut delayed_end = committed_end;
+            if !params.closed_box_analytical {
+                if let Some(node) = pending {
+                    accumulate_delayed_node(&mut delayed_end, node, t_sub_end, &prep);
+                }
+            }
             let s4 = st.add_scaled(&k3, h);
-            let (k4, r_end) = evaluate_rhs(t_sub_end, &s4, &params, &history, pending);
+            let (k4, r_end) =
+                evaluate_rhs_with_delayed(t_sub_end, &s4, &params, &prep, delayed_end);
             rates_end = r_end;
 
             // Accumulate midpoint SFR & metallicity in history buffer for accurate DTD convolutions
@@ -2584,5 +2709,21 @@ mod tests {
             "Uniform 1 Z_sun CGM must report z_cgm_zsun=1.0, got {}",
             budget.z_cgm_zsun
         );
+    }
+
+    #[test]
+    fn prepared_snia_dtd_prefactor_matches_maoz_mannucci_dtd() {
+        for &tau in &[0.02, 0.04, 0.1, 0.5] {
+            let pref = snia_dtd_prefactor(tau);
+            for &dt in &[0.04, 0.1, 0.5, 2.0, 10.0] {
+                if dt < tau {
+                    assert_eq!(maoz_mannucci_dtd(dt, tau), 0.0);
+                } else {
+                    let expected = maoz_mannucci_dtd(dt, tau);
+                    let fast = pref * dt.powf(-1.1);
+                    assert!((fast - expected).abs() < 1e-15);
+                }
+            }
+        }
     }
 }
