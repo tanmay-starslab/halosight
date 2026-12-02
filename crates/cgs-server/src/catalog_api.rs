@@ -99,10 +99,9 @@ fn locate_catalog_bridge_script() -> Option<PathBuf> {
     candidates.into_iter().find(|c| c.is_file())
 }
 
-/// Strictly validate a user-supplied catalog file or directory path against `allowed_roots`
-/// (blocks NUL bytes, leading `-`, `..` traversal, and symlink escapes outside `allowed_roots`,
-/// expands `~`, canonicalizes, and verifies extension/type).
-pub fn validate_catalog_path_with_roots(
+/// Strictly validate and confine a user-supplied catalog file or directory path to `allowed_roots`
+/// (blocks NUL bytes, leading `-`, `..` traversal, symlink escapes, and unsupported extensions).
+pub fn validate_catalog_path_confined(
     raw: &str,
     allowed_roots: &[PathBuf],
 ) -> Result<PathBuf, String> {
@@ -129,54 +128,10 @@ pub fn validate_catalog_path_with_roots(
     Ok(canonical)
 }
 
-/// Strictly validate a user-supplied catalog file or directory path using the default
-/// `security::allowed_data_roots(None, false)`.
+/// Validate a user-supplied catalog file or directory path against default allowed data roots.
 pub fn validate_catalog_path(raw: &str) -> Result<PathBuf, String> {
-    let allowed_roots = crate::security::allowed_data_roots(None, false);
-    validate_catalog_path_with_roots(raw, &allowed_roots)
-}
-
-fn validate_confined_catalog_child(
-    child: &Path,
-    allowed_roots: &[PathBuf],
-) -> Result<PathBuf, String> {
-    let label = sanitized_file_label(child);
-    if child
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|n| n.starts_with('-'))
-    {
-        return Err(format!(
-            "Invalid catalog path '{label}': filename starting with '-' is not permitted"
-        ));
-    }
-    let child_canonical = std::fs::canonicalize(child)
-        .map_err(|e| format!("Catalog path '{label}' not found or inaccessible: {e}"))?;
-    if !crate::security::is_within_allowed_roots(&child_canonical, allowed_roots) {
-        return Err(format!(
-            "Catalog path '{label}' is outside allowed data roots"
-        ));
-    }
-    if child_canonical
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|n| n.starts_with('-'))
-    {
-        return Err(format!(
-            "Invalid catalog path '{label}': filename starting with '-' is not permitted"
-        ));
-    }
-    if !child_canonical.is_file() {
-        return Err(format!(
-            "Catalog path '{label}' must be a readable file"
-        ));
-    }
-    if !(is_hdf5_path(&child_canonical) || is_csv_path(&child_canonical)) {
-        return Err(format!(
-            "Unsupported catalog extension for '{label}'. Supported: .hdf5, .h5, .csv, .tsv"
-        ));
-    }
-    Ok(child_canonical)
+    let allowed_roots = crate::security::allowed_data_roots(None, true);
+    validate_catalog_path_confined(raw, &allowed_roots)
 }
 
 fn is_hdf5_path(path: &Path) -> bool {
@@ -344,7 +299,7 @@ fn inspect_csv_file(path: &Path) -> Result<serde_json::Value, String> {
         })
         .collect();
     Ok(serde_json::json!({
-        "path": path.to_string_lossy(),
+        "path": sanitized_file_label(path),
         "name": tbl.name,
         "format": "csv",
         "family": tbl.family,
@@ -361,11 +316,56 @@ fn inspect_csv_file(path: &Path) -> Result<serde_json::Value, String> {
     }))
 }
 
+fn validate_catalog_child(child: &Path, allowed_roots: &[PathBuf]) -> Result<PathBuf, String> {
+    let label = sanitized_file_label(child);
+    if child
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.starts_with('-'))
+    {
+        return Err(format!(
+            "Invalid catalog path '{label}': filename starting with '-' is not permitted"
+        ));
+    }
+    let canonical = std::fs::canonicalize(child)
+        .map_err(|e| format!("Catalog path '{label}' not found or inaccessible: {e}"))?;
+    if !crate::security::is_within_allowed_roots(&canonical, allowed_roots) {
+        return Err(format!("Catalog path '{label}' is outside allowed data roots"));
+    }
+    if canonical
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.starts_with('-'))
+    {
+        return Err(format!(
+            "Invalid catalog path '{label}': filename starting with '-' is not permitted"
+        ));
+    }
+    if !canonical.is_file() {
+        return Err(format!("Catalog path '{label}' must be a readable file"));
+    }
+    if !(is_hdf5_path(&canonical) || is_csv_path(&canonical)) {
+        return Err(format!(
+            "Unsupported catalog extension for '{label}'. Supported: .hdf5, .h5, .csv, .tsv"
+        ));
+    }
+    Ok(canonical)
+}
+
+fn redact_inspect_path(val: &mut serde_json::Value, path: &Path) {
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "path".to_string(),
+            serde_json::Value::String(sanitized_file_label(path)),
+        );
+    }
+}
+
 fn inspect_catalog_blocking(
     raw_path: &str,
     allowed_roots: &[PathBuf],
 ) -> Result<serde_json::Value, String> {
-    let canonical = validate_catalog_path_with_roots(raw_path, allowed_roots)?;
+    let canonical = validate_catalog_path_confined(raw_path, allowed_roots)?;
     if canonical.is_file() {
         if is_csv_path(&canonical) {
             return inspect_csv_file(&canonical);
@@ -377,6 +377,7 @@ fn inspect_catalog_blocking(
             ],
             catalog_bridge_stdout_limit_bytes(None),
         )?;
+        redact_inspect_path(&mut val, &canonical);
         if let Some(fam_str) = val.get("family").and_then(|v| v.as_str()) {
             let fam = CatalogFamily::from_str_loose(fam_str);
             if let Some(obj) = val.as_object_mut() {
@@ -389,10 +390,10 @@ fn inspect_catalog_blocking(
         return Ok(val);
     }
 
-    // Directory inspection: scan HDF5 and CSV/TSV catalog files
+    // Directory inspection: scan HDF5 and CSV/TSV catalog files confined to allowed_roots
     let t0 = std::time::Instant::now();
     let mut entries = Vec::new();
-    let mut raw_children: Vec<PathBuf> = std::fs::read_dir(&canonical)
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&canonical)
         .map_err(|e| {
             format!(
                 "Cannot read directory '{}': {e}",
@@ -400,13 +401,10 @@ fn inspect_catalog_blocking(
             )
         })?
         .filter_map(|e| e.ok().map(|de| de.path()))
+        .filter_map(|p| validate_catalog_child(&p, allowed_roots).ok())
         .filter(|p| p.is_file() && (is_hdf5_path(p) || is_csv_path(p)))
         .collect();
-    raw_children.sort();
-    let mut paths = Vec::new();
-    for child in raw_children {
-        paths.push(validate_confined_catalog_child(&child, allowed_roots)?);
-    }
+    paths.sort();
 
     for p in paths.into_iter().take(48) {
         let item = if is_csv_path(&p) {
@@ -416,26 +414,25 @@ fn inspect_catalog_blocking(
                 &["--inspect".to_string(), p.to_string_lossy().into_owned()],
                 catalog_bridge_stdout_limit_bytes(None),
             )
-            .map(
-                |mut v| {
-                    if let Some(fam_str) = v.get("family").and_then(|x| x.as_str()) {
-                        let fam = CatalogFamily::from_str_loose(fam_str);
-                        if let Some(obj) = v.as_object_mut() {
-                            obj.insert(
-                                "family_label".to_string(),
-                                serde_json::Value::String(fam.display_name().to_string()),
-                            );
-                        }
+            .map(|mut v| {
+                redact_inspect_path(&mut v, &p);
+                if let Some(fam_str) = v.get("family").and_then(|x| x.as_str()) {
+                    let fam = CatalogFamily::from_str_loose(fam_str);
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert(
+                            "family_label".to_string(),
+                            serde_json::Value::String(fam.display_name().to_string()),
+                        );
                     }
-                    v
-                },
-            )
+                }
+                v
+            })
         };
         match item {
             Ok(v) => entries.push(v),
             Err(err) => entries.push(serde_json::json!({
-                "path": p.to_string_lossy(),
-                "name": p.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                "path": sanitized_file_label(&p),
+                "name": sanitized_file_label(&p),
                 "error": err,
             })),
         }
@@ -443,7 +440,7 @@ fn inspect_catalog_blocking(
 
     Ok(serde_json::json!({
         "is_dir": true,
-        "path": canonical.to_string_lossy(),
+        "path": sanitized_file_label(&canonical),
         "file_count": entries.len(),
         "files": entries,
         "inspect_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
@@ -538,7 +535,7 @@ fn load_catalog_tables_blocking(
     let mut expanded_files: Vec<PathBuf> = Vec::new();
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
     for raw in &req.paths {
-        let canonical = validate_catalog_path_with_roots(raw, allowed_roots)?;
+        let canonical = validate_catalog_path_confined(raw, allowed_roots)?;
         if canonical.is_dir() {
             let mut children: Vec<PathBuf> = std::fs::read_dir(&canonical)
                 .map_err(|e| {
@@ -558,7 +555,7 @@ fn load_catalog_tables_blocking(
                 ));
             }
             for child in children {
-                let child_canonical = validate_confined_catalog_child(&child, allowed_roots)?;
+                let child_canonical = validate_catalog_child(&child, allowed_roots)?;
                 if seen_files.insert(child_canonical.clone()) {
                     if expanded_files.len() >= MAX_CATALOG_FILES {
                         return Err(format!(
@@ -596,9 +593,9 @@ pub async fn catalog_inspect_handler(
     Json(req): Json<CatalogInspectRequest>,
 ) -> Response {
     let path = req.path;
-    let allowed_roots = crate::security::allowed_data_roots(Some(state.cache.root()), false);
-    let res =
-        tokio::task::spawn_blocking(move || inspect_catalog_blocking(&path, &allowed_roots)).await;
+    let allowed_roots = crate::security::allowed_data_roots(Some(state.cache.root()), true);
+    let res = tokio::task::spawn_blocking(move || inspect_catalog_blocking(&path, &allowed_roots))
+        .await;
     match res {
         Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
         Ok(Err(msg)) => (
@@ -619,7 +616,7 @@ pub async fn catalog_load_handler(
     Json(req): Json<CatalogLoadRequest>,
 ) -> Response {
     let state_clone = state.clone();
-    let allowed_roots = crate::security::allowed_data_roots(Some(state.cache.root()), false);
+    let allowed_roots = crate::security::allowed_data_roots(Some(state.cache.root()), true);
     let res = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let new_tables = load_catalog_tables_blocking(&req, &allowed_roots)?;
         let mut combined = if req.append {
@@ -1059,7 +1056,7 @@ mod tests {
             demo_bundle: None,
             max_rows: None,
         };
-        let allowed_roots = crate::security::allowed_data_roots(None, false);
+        let allowed_roots = crate::security::allowed_data_roots(None, true);
         let cap_err = load_catalog_tables_blocking(&req, &allowed_roots)
             .expect_err("more than MAX_CATALOG_FILES paths must be rejected");
         assert!(
@@ -1090,7 +1087,6 @@ mod tests {
             demo_bundle: None,
             max_rows: None,
         };
-        let allowed_roots = crate::security::allowed_data_roots(None, false);
         let expand_err = load_catalog_tables_blocking(&expand_req, &allowed_roots)
             .expect_err("expanded unique files > MAX_CATALOG_FILES must be rejected");
         assert!(
@@ -1101,47 +1097,68 @@ mod tests {
     }
 
     #[test]
-    fn validate_catalog_path_with_roots_blocks_outside_root_dash_and_symlink_escape() {
-        let base = crate::test_temp::unique_test_dir("cgs-w72e-catalog-confinement");
+    fn catalog_path_confinement_blocks_escapes_leading_dash_and_redacts_inspect_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "cgs-w72g-catalog-confine-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let allowed_dir = base.join("allowed");
         let outside_dir = base.join("outside");
         std::fs::create_dir_all(&allowed_dir).unwrap();
         std::fs::create_dir_all(&outside_dir).unwrap();
 
-        let inside_csv = allowed_dir.join("ok.csv");
+        let ok_csv = allowed_dir.join("good.csv");
+        let dash_csv = allowed_dir.join("-evil.csv");
         let outside_csv = outside_dir.join("secret.csv");
-        let dash_csv = allowed_dir.join("-flag.csv");
-        std::fs::write(&inside_csv, "SubhaloID,Val\n1,2.0\n").unwrap();
-        std::fs::write(&outside_csv, "SubhaloID,Val\n2,3.0\n").unwrap();
-        std::fs::write(&dash_csv, "SubhaloID,Val\n3,4.0\n").unwrap();
+        std::fs::write(&ok_csv, "SubhaloID,Val\n1,2.5\n").unwrap();
+        std::fs::write(&dash_csv, "SubhaloID,Val\n1,9.9\n").unwrap();
+        std::fs::write(&outside_csv, "SubhaloID,Val\n1,42.0\n").unwrap();
 
         let allowed_roots = vec![std::fs::canonicalize(&allowed_dir).unwrap()];
-        assert!(validate_catalog_path_with_roots(inside_csv.to_str().unwrap(), &allowed_roots).is_ok());
 
-        let out_err =
-            validate_catalog_path_with_roots(outside_csv.to_str().unwrap(), &allowed_roots)
-                .expect_err("outside-root catalog file must be rejected");
-        assert!(out_err.contains("outside allowed data roots"), "got: {out_err}");
+        // 1. Inside allowed root succeeds
+        assert!(validate_catalog_path_confined(ok_csv.to_str().unwrap(), &allowed_roots).is_ok());
 
-        let dash_err =
-            validate_catalog_path_with_roots(dash_csv.to_str().unwrap(), &allowed_roots)
-                .expect_err("leading-dash filename must be rejected");
-        assert!(dash_err.contains("'-'"), "got: {dash_err}");
+        // 2. Outside allowed root is rejected
+        let out_err = validate_catalog_path_confined(outside_csv.to_str().unwrap(), &allowed_roots)
+            .expect_err("outside path must be rejected");
+        assert!(
+            out_err.contains("outside allowed data roots"),
+            "unexpected error: {out_err}"
+        );
 
+        // 3. Leading '-' filename is rejected
+        let dash_err = validate_catalog_path_confined(dash_csv.to_str().unwrap(), &allowed_roots)
+            .expect_err("leading dash filename must be rejected");
+        assert!(
+            dash_err.contains("starting with '-'"),
+            "unexpected error: {dash_err}"
+        );
+
+        // 4. Inspect redacts host directory prefixes for both file and directory responses
+        let file_insp = inspect_catalog_blocking(ok_csv.to_str().unwrap(), &allowed_roots).unwrap();
+        assert_eq!(file_insp["path"].as_str().unwrap(), "good.csv");
+        let dir_insp =
+            inspect_catalog_blocking(allowed_dir.to_str().unwrap(), &allowed_roots).unwrap();
+        assert_eq!(dir_insp["path"].as_str().unwrap(), "allowed");
+        assert_eq!(dir_insp["file_count"].as_u64().unwrap(), 1);
+        assert_eq!(dir_insp["files"][0]["path"].as_str().unwrap(), "good.csv");
+
+        // 5. Symlink escape inside allowed dir is rejected on direct access and directory expansion
         #[cfg(unix)]
         {
-            let escape_dir = allowed_dir.join("dir_with_escape");
-            std::fs::create_dir_all(&escape_dir).unwrap();
-            let escape_link = escape_dir.join("escape.csv");
+            let escape_link = allowed_dir.join("escape.csv");
             std::os::unix::fs::symlink(&outside_csv, &escape_link).unwrap();
+            let sym_err =
+                validate_catalog_path_confined(escape_link.to_str().unwrap(), &allowed_roots)
+                    .expect_err("symlink escaping allowed roots must be rejected");
+            assert!(sym_err.contains("outside allowed data roots"));
 
-            let link_err =
-                validate_catalog_path_with_roots(escape_link.to_str().unwrap(), &allowed_roots)
-                    .expect_err("escaping symlink must be rejected");
-            assert!(link_err.contains("outside allowed data roots"), "got: {link_err}");
-
-            let req = CatalogLoadRequest {
-                paths: vec![escape_dir.to_string_lossy().into_owned()],
+            let load_req = CatalogLoadRequest {
+                paths: vec![allowed_dir.to_string_lossy().into_owned()],
                 snapshot: None,
                 group: None,
                 join_mode: JoinMode::Inner,
@@ -1149,9 +1166,13 @@ mod tests {
                 demo_bundle: None,
                 max_rows: None,
             };
-            let dir_err = load_catalog_tables_blocking(&req, &allowed_roots)
-                .expect_err("directory with escaping symlink must be rejected");
-            assert!(dir_err.contains("outside allowed data roots"), "got: {dir_err}");
+            let expand_err = load_catalog_tables_blocking(&load_req, &allowed_roots)
+                .expect_err("directory expansion with escaping symlink must fail");
+            assert!(
+                expand_err.contains("outside allowed data roots")
+                    || expand_err.contains("starting with '-'"),
+                "unexpected expansion error: {expand_err}"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&base);

@@ -229,11 +229,7 @@ pub async fn perf_telemetry_handler(State(state): State<AppState>) -> Json<PerfT
         },
     };
 
-    let counters = state
-        .counters
-        .read()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let counters = &state.counters;
 
     let (obj_entries, obj_bytes, obj_max_bytes) = state
         .object_cache
@@ -340,11 +336,11 @@ pub async fn perf_telemetry_handler(State(state): State<AppState>) -> Json<PerfT
         caches,
         memory_breakdown,
         total_tracked_requests,
-        total_raycasts: counters.total_raycasts,
-        total_voxelizations: counters.total_voxelizations,
-        last_raycast_ms: counters.last_raycast_ms,
-        last_voigt_ms: counters.last_voigt_ms,
-        last_voxelize_ms: counters.last_voxelize_ms,
+        total_raycasts: counters.total_raycasts.load(Ordering::Relaxed),
+        total_voxelizations: counters.total_voxelizations.load(Ordering::Relaxed),
+        last_raycast_ms: counters.last_raycast_ms(),
+        last_voigt_ms: counters.last_voigt_ms(),
+        last_voxelize_ms: counters.last_voxelize_ms(),
         endpoint_latencies,
     })
 }

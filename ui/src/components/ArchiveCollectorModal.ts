@@ -156,6 +156,8 @@ interface GalaxyQsoCrossmatchResult {
   galaxy_count: number;
   qso_count: number;
   pair_count: number;
+  total_matched_pairs?: number;
+  truncated?: boolean;
   inner_cgm_count: number;
   median_rho_kpc: number | null;
   median_rho_over_r200: number | null;
@@ -164,6 +166,55 @@ interface GalaxyQsoCrossmatchResult {
   max_dv_kms: number;
   cosmology: string;
   pairs: GalaxyQsoPairMatch[];
+}
+
+/**
+ * Safely parse a fetch Response as JSON, preserving HTTP status codes and plain-text/HTML
+ * error bodies instead of throwing a raw SyntaxError from `resp.json()`.
+ */
+export async function readJsonResponse<T>(resp: Response): Promise<T> {
+  const text = await resp.text();
+  let parsed: unknown = null;
+  if (text.trim().length > 0) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!resp.ok) {
+    const apiErr =
+      parsed &&
+      typeof parsed === 'object' &&
+      'error' in parsed &&
+      typeof (parsed as { error?: unknown }).error === 'string'
+        ? (parsed as { error: string }).error.trim()
+        : '';
+    throw new Error(apiErr || text.trim().slice(0, 240) || `HTTP ${resp.status}`);
+  }
+  if (parsed === null || typeof parsed !== 'object') {
+    throw new Error(`Expected JSON response from archive API (HTTP ${resp.status})`);
+  }
+  return parsed as T;
+}
+
+/** Circular mean right ascension in [0, 360) deg, safe across the RA = 0/360 wraparound. */
+export function computeCircularMeanRaDeg(rasDeg: number[]): number {
+  if (rasDeg.length === 0) return 0;
+  let sumSin = 0;
+  let sumCos = 0;
+  for (const ra of rasDeg) {
+    const rad = (ra * Math.PI) / 180;
+    sumSin += Math.sin(rad);
+    sumCos += Math.cos(rad);
+  }
+  const meanDeg = (Math.atan2(sumSin, sumCos) * 180) / Math.PI;
+  return ((meanDeg % 360) + 360) % 360;
+}
+
+/** Signed RA offset (ra - ra0) wrapped into [-180, +180) deg. */
+export function wrapRaDeltaDeg(raDeg: number, ra0Deg: number): number {
+  return ((((raDeg - ra0Deg + 540) % 360) + 360) % 360) - 180;
 }
 
 interface ArchiveIngestResponse {
@@ -1000,8 +1051,7 @@ export class ArchiveCollectorModal {
         signal: controller.signal,
       });
       if (!this.isOpCurrent('obsCatalog', gen, controller)) return;
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = (await resp.json()) as ObsArchiveCatalogResponse;
+      const data = await readJsonResponse<ObsArchiveCatalogResponse>(resp);
       if (!this.isOpCurrent('obsCatalog', gen, controller)) return;
       this.obsTargets = data.targets ?? [];
       this.obsAllowlistedHosts = data.allowlisted_hosts ?? [];
@@ -1037,11 +1087,8 @@ export class ArchiveCollectorModal {
         signal: controller.signal,
         body: JSON.stringify(body),
       });
-      const data = (await resp.json()) as ObsArchiveSpectrumPayload & { error?: string };
+      const data = await readJsonResponse<ObsArchiveSpectrumPayload>(resp);
       if (!this.isOpCurrent('obsSpectrum', gen, controller)) return;
-      if (!resp.ok) {
-        throw new Error(data.error || `HTTP ${resp.status}`);
-      }
       this.obsFetchedSpectrum = data;
       this.statusEl.textContent = `Loaded ${data.name} (${data.spectrum.n_pixels} px, ${data.source_mode}, ${data.elapsed_ms.toFixed(1)} ms)`;
       this.opts.onLoadObservedSpectrum?.(data);
@@ -1064,8 +1111,7 @@ export class ArchiveCollectorModal {
         signal: controller.signal,
       });
       if (!this.isOpCurrent('providers', gen, controller)) return;
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = (await resp.json()) as ArchiveProvidersResponse;
+      const data = await readJsonResponse<ArchiveProvidersResponse>(resp);
       if (!this.isOpCurrent('providers', gen, controller)) return;
       this.providers = data.providers ?? [];
       this.presets = data.presets ?? [];
@@ -1094,6 +1140,7 @@ export class ArchiveCollectorModal {
     this.maxRows = preset.max_rows;
     this.adqlText = preset.adql;
     this.ingestName = preset.name;
+    this.lastIngest = null;
     this.errorMsg = null;
     this.renderBody();
     void this.runConeSearch();
@@ -1122,15 +1169,13 @@ export class ArchiveCollectorModal {
           prefer_offline: this.preferOffline || Boolean(opts?.forceOfflineOnInitial),
         }),
       });
-      const data = (await resp.json()) as TapTableResult & { error?: string };
+      const data = await readJsonResponse<TapTableResult>(resp);
       if (!this.isOpCurrent('coneSearch', gen, controller)) return;
-      if (!resp.ok) {
-        throw new Error(data.error || `HTTP ${resp.status}`);
-      }
       this.activeTable = data;
       this.adqlText = data.adql;
       this.ingestName = data.title;
       this.crossmatchResult = null;
+      this.lastIngest = null;
       this.statusEl.textContent = `Loaded ${data.row_count} rows from ${data.provider_name} (${data.source_mode}, ${data.elapsed_ms.toFixed(1)} ms)`;
       await this.refreshProviders();
     } catch (err) {
@@ -1165,13 +1210,11 @@ export class ArchiveCollectorModal {
           prefer_offline: this.preferOffline,
         }),
       });
-      const data = (await resp.json()) as TapTableResult & { error?: string };
+      const data = await readJsonResponse<TapTableResult>(resp);
       if (!this.isOpCurrent('adql', gen, controller)) return;
-      if (!resp.ok) {
-        throw new Error(data.error || `HTTP ${resp.status}`);
-      }
       this.activeTable = data;
       this.crossmatchResult = null;
+      this.lastIngest = null;
       this.statusEl.textContent = `ADQL returned ${data.row_count} rows (${data.source_mode}, ${data.elapsed_ms.toFixed(1)} ms)`;
       await this.refreshProviders();
     } catch (err) {
@@ -1207,13 +1250,14 @@ export class ArchiveCollectorModal {
         signal: controller.signal,
         body: JSON.stringify(body),
       });
-      const data = (await resp.json()) as GalaxyQsoCrossmatchResult & { error?: string };
+      const data = await readJsonResponse<GalaxyQsoCrossmatchResult>(resp);
       if (!this.isOpCurrent('crossmatch', gen, controller)) return;
-      if (!resp.ok) {
-        throw new Error(data.error || `HTTP ${resp.status}`);
-      }
       this.crossmatchResult = data;
-      this.statusEl.textContent = `Matched ${data.pair_count} Galaxy–QSO pairs (${data.inner_cgm_count} within R₂₀₀)`;
+      this.lastIngest = null;
+      const truncSuffix = data.truncated
+        ? ` (showing ${data.pair_count} of ${data.total_matched_pairs ?? data.pair_count} matched)`
+        : '';
+      this.statusEl.textContent = `Matched ${data.pair_count} Galaxy–QSO pairs (${data.inner_cgm_count} within R₂₀₀)${truncSuffix}`;
     } catch (err) {
       if (this.isAbortErr(err, controller) || !this.isOpCurrent('crossmatch', gen, controller)) return;
       this.errorMsg = err instanceof Error ? err.message : 'Cross-match failed';
@@ -1254,11 +1298,8 @@ export class ArchiveCollectorModal {
         signal: controller.signal,
         body: JSON.stringify(payload),
       });
-      const data = (await resp.json()) as ArchiveIngestResponse & { error?: string };
+      const data = await readJsonResponse<ArchiveIngestResponse>(resp);
       if (!this.isOpCurrent('ingest', gen, controller)) return null;
-      if (!resp.ok) {
-        throw new Error(data.error || `HTTP ${resp.status}`);
-      }
       this.lastIngest = data;
       this.ingestedCount = data.total_custom_surveys;
       this.statusEl.textContent = `Ingested "${data.survey_name}" (${data.points_ingested} points) into CGS Observational Surveys`;
@@ -1500,6 +1541,11 @@ export class ArchiveCollectorModal {
       const pairsHtml =
         xm && xm.pairs.length > 0
           ? `
+          ${
+            xm.truncated
+              ? `<div class="arch-notice">Cross-match output truncated: showing ${xm.pair_count.toLocaleString()} of ${(xm.total_matched_pairs ?? xm.pair_count).toLocaleString()} matched Galaxy–QSO pairs. Tighten Max &rho; or Max |&Delta;v| to inspect all pairs.</div>`
+              : ''
+          }
           <div class="arch-kpi-grid">
             <div class="arch-kpi">
               <span class="arch-kpi-label">Matched Galaxy–QSO Pairs</span>
@@ -1684,7 +1730,7 @@ export class ArchiveCollectorModal {
       const hostList =
         this.obsAllowlistedHosts.length > 0
           ? this.obsAllowlistedHosts.join(' | ')
-          : 'skyserver.sdss.org | dr17.sdss.org | mast.stsci.edu | archive.eso.org | dataportal.eso.org | koa.ipac.caltech.edu';
+          : 'skyserver.sdss.org | dr17.sdss.org | data.sdss.org | mast.stsci.edu | archive.stsci.edu | archive.eso.org | dataportal.eso.org | koa.ipac.caltech.edu';
 
       this.bodyEl.innerHTML = `
         ${errHtml}
@@ -1993,6 +2039,7 @@ export class ArchiveCollectorModal {
         this.selectedProviderId = item.provider_id;
         this.selectedPresetId = item.preset_id;
         this.adqlText = item.adql;
+        this.lastIngest = null;
         this.activeTab = 'adql';
         this.syncTabs();
         void this.runAdqlQuery();
@@ -2169,21 +2216,22 @@ export class ArchiveCollectorModal {
 
         const ras = xm.pairs.flatMap((p) => [p.gal_ra_deg, p.qso_ra_deg]);
         const decs = xm.pairs.flatMap((p) => [p.gal_dec_deg, p.qso_dec_deg]);
-        const ra0 = ras.reduce((a, b) => a + b, 0) / ras.length;
+        const ra0 = computeCircularMeanRaDeg(ras);
         const dec0 = decs.reduce((a, b) => a + b, 0) / decs.length;
         const cosDec = Math.max(0.1, Math.cos((dec0 * Math.PI) / 180));
 
         const pts = xm.pairs.map((p) => ({
-          gx: (p.gal_ra_deg - ra0) * cosDec * 60,
+          gx: wrapRaDeltaDeg(p.gal_ra_deg, ra0) * cosDec * 60,
           gy: (p.gal_dec_deg - dec0) * 60,
-          qx: (p.qso_ra_deg - ra0) * cosDec * 60,
+          qx: wrapRaDeltaDeg(p.qso_ra_deg, ra0) * cosDec * 60,
           qy: (p.qso_dec_deg - dec0) * 60,
           rho: p.rho_kpc,
         }));
-        const span = Math.max(
-          1.5,
-          ...pts.flatMap((p) => [Math.abs(p.gx), Math.abs(p.gy), Math.abs(p.qx), Math.abs(p.qy)]),
-        ) * 1.25;
+        let maxAbs = 1.5;
+        for (const p of pts) {
+          maxAbs = Math.max(maxAbs, Math.abs(p.gx), Math.abs(p.gy), Math.abs(p.qx), Math.abs(p.qy));
+        }
+        const span = maxAbs * 1.25;
 
         const cx = w * 0.5;
         const cy = h * 0.5;

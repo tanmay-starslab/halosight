@@ -1295,15 +1295,25 @@ pub fn identify_doublet_systems(
         primary_ids: [&'static str; 2],
     }
 
+    // Sort references by observed wavelength so inner pair loop can break early
+    // once obs_ratio exceeds the maximum catalog doublet ratio.
+    let mut sorted_dets: Vec<&DetectedLine> = detections.iter().collect();
+    sorted_dets.sort_by(|a, b| a.lambda_obs_a.total_cmp(&b.lambda_obs_a));
+    let max_lab_ratio = doublet_specs
+        .iter()
+        .map(|r| r.lab_ratio)
+        .fold(1.0_f64, f64::max);
+    let ratio_cutoff = max_lab_ratio * 1.01;
+
     let mut seeds: Vec<SeedZ> = Vec::new();
-    for i in 0..detections.len() {
-        for j in (i + 1)..detections.len() {
-            let (d_short, d_long) = if detections[i].lambda_obs_a <= detections[j].lambda_obs_a {
-                (&detections[i], &detections[j])
-            } else {
-                (&detections[j], &detections[i])
-            };
-            let obs_ratio = d_long.lambda_obs_a / d_short.lambda_obs_a.max(1e-6);
+    for i in 0..sorted_dets.len() {
+        let d_short = sorted_dets[i];
+        let inv_short = 1.0 / d_short.lambda_obs_a.max(1e-6);
+        for &d_long in &sorted_dets[(i + 1)..] {
+            let obs_ratio = d_long.lambda_obs_a * inv_short;
+            if obs_ratio > ratio_cutoff {
+                break;
+            }
             let pair_tol = vel_tol
                 .max(0.35 * (d_short.fwhm_kms + d_long.fwhm_kms))
                 .min(130.0);
@@ -1372,17 +1382,12 @@ pub fn identify_doublet_systems(
 
     let mut clusters: Vec<Vec<SeedZ>> = Vec::new();
     for seed in seeds {
-        let mut placed = false;
-        for cl in &mut clusters {
+        if let Some(cl) = clusters.iter_mut().find(|cl| {
             let z_ref = cl[0].z;
-            let dv = C_KMS * (seed.z - z_ref).abs() / (1.0 + z_ref).max(0.1);
-            if dv <= 140.0 {
-                cl.push(seed.clone());
-                placed = true;
-                break;
-            }
-        }
-        if !placed {
+            C_KMS * (seed.z - z_ref).abs() / (1.0 + z_ref).max(0.1) <= 140.0
+        }) {
+            cl.push(seed);
+        } else {
             clusters.push(vec![seed]);
         }
     }
@@ -1401,14 +1406,14 @@ pub fn identify_doublet_systems(
         let z_init = z_num / z_den.max(1e-9);
 
         // One-to-one matching of detected features to catalog transitions at z_init
-        let mut pairs: Vec<(usize, &'static AtomicLineEntry, f64)> = Vec::new();
+        let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
         for (det_pos, det) in detections.iter().enumerate() {
-            for &line in &catalog {
+            let tol = vel_tol.max(0.5 * det.fwhm_kms).min(120.0);
+            for (cat_idx, &line) in catalog.iter().enumerate() {
                 let lam_exp = line.lambda_rest_a * (1.0 + z_init);
                 let dv = C_KMS * (det.lambda_obs_a - lam_exp) / lam_exp.max(1e-6);
-                let tol = vel_tol.max(0.5 * det.fwhm_kms).min(120.0);
                 if dv.abs() <= tol {
-                    pairs.push((det_pos, line, dv));
+                    pairs.push((det_pos, cat_idx, dv));
                 }
             }
         }
@@ -1419,16 +1424,16 @@ pub fn identify_doublet_systems(
         });
 
         let mut used_det = vec![false; detections.len()];
-        let mut used_line: Vec<&'static str> = Vec::new();
+        let mut used_line = vec![false; catalog.len()];
         let mut matched_raw: Vec<(usize, &'static AtomicLineEntry)> = Vec::new();
 
-        for (det_pos, line, _dv) in pairs {
-            if used_det[det_pos] || used_line.contains(&line.id) {
+        for (det_pos, cat_idx, _dv) in pairs {
+            if used_det[det_pos] || used_line[cat_idx] {
                 continue;
             }
             used_det[det_pos] = true;
-            used_line.push(line.id);
-            matched_raw.push((det_pos, line));
+            used_line[cat_idx] = true;
+            matched_raw.push((det_pos, catalog[cat_idx]));
         }
 
         if matched_raw.len() < 2 {

@@ -1439,19 +1439,27 @@ fn sanitize_reqwest_error(err: reqwest::Error, api_key: Option<&str>) -> String 
     sanitize_error_text(&without_url, api_key)
 }
 
-fn build_no_redirect_client(timeout: Duration) -> Result<reqwest::Client, ApiError> {
-    reqwest::Client::builder()
+static TNG_SPECTRA_HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+fn shared_no_redirect_client() -> Result<&'static reqwest::Client, ApiError> {
+    if let Some(client) = TNG_SPECTRA_HTTP.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
         .user_agent(format!("cosmic-gas-studio/{ENGINE_VERSION}"))
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(crate::security::global_ip_dns_resolver())
-        .timeout(timeout)
         .build()
         .map_err(|e| {
             ApiError::internal(format!(
                 "Failed to build HTTP client: {}",
                 e.without_url()
             ))
-        })
+        })?;
+    let _ = TNG_SPECTRA_HTTP.set(client);
+    Ok(TNG_SPECTRA_HTTP
+        .get()
+        .expect("TNG_SPECTRA_HTTP initialized"))
 }
 
 fn build_loopback_no_redirect_client(timeout: Duration) -> Result<reqwest::Client, ApiError> {
@@ -1499,7 +1507,7 @@ async fn send_tng_get_following_allowlisted_redirects(
     let mut current = reqwest::Url::parse(&initial_url)
         .map_err(|_| ApiError::bad_request("Failed to construct TNG spectra API URL"))?;
 
-    let client = build_no_redirect_client(timeout)?;
+    let client = shared_no_redirect_client()?;
     let loopback_base = crate::security::is_loopback_url(&allowed_base);
     let loopback_client = if loopback_base {
         Some(build_loopback_no_redirect_client(timeout)?)
@@ -1517,14 +1525,14 @@ async fn send_tng_get_following_allowlisted_redirects(
             && (same_origin || (current.scheme() == "https" && is_tng_project_host(&host)));
         let send_key_first = may_send_key && (hop == 0 || !url_has_signed_token(&current));
 
-        let hop_client = if loopback_base && crate::security::is_loopback_url(&current) {
-            loopback_client.as_ref().unwrap_or(&client)
+        let hop_client: &reqwest::Client = if loopback_base && crate::security::is_loopback_url(&current) {
+            loopback_client.as_ref().unwrap_or(client)
         } else {
-            &client
+            client
         };
 
         let send_once = |with_key: bool| {
-            let mut req = hop_client.get(current.clone());
+            let mut req = hop_client.get(current.clone()).timeout(timeout);
             if with_key {
                 if let Some(k) = api_key {
                     req = req.header("api-key", k);
@@ -6292,11 +6300,12 @@ with h5py.File({:?}, "w") as f:
 
     #[tokio::test]
     async fn tng_spectra_default_client_pins_global_dns_and_blocks_loopback() {
-        let client = build_no_redirect_client(Duration::from_secs(2))
+        let client = shared_no_redirect_client()
             .ok()
-            .expect("build_no_redirect_client");
+            .expect("shared_no_redirect_client");
         let err = client
             .get("http://localhost:1/")
+            .timeout(Duration::from_secs(2))
             .send()
             .await
             .expect_err("default no-redirect client must block localhost via GlobalIpDnsResolver");

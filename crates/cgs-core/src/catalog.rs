@@ -2077,7 +2077,9 @@ pub fn build_demo_tng50_bundle() -> Vec<CatalogTable> {
 
         // Mergers & in-situ/ex-situ masses
         let nm_tot = ((2.0 + 18.0 * f_ex + 3.0 * rng.next_f64()).round()).clamp(0.0, 35.0);
-        let nm_maj = ((0.2 + 4.8 * f_ex + 0.9 * rng.next_gauss()).round()).clamp(0.0, 9.0);
+        let nm_maj = ((0.2 + 4.8 * f_ex + 0.9 * rng.next_gauss()).round())
+            .clamp(0.0, 9.0)
+            .min(nm_tot);
 
         // Cosmic web distances (DisPerSE): massive / quenched galaxies live closer to nodes & filaments
         let log_d_skel = (0.15 - 0.52 * f_ex - 0.18 * (log_ms - 10.3) + 0.32 * rng.next_gauss())
@@ -2427,5 +2429,32 @@ mod tests {
             err.contains("exceed maximum allowed cell count"),
             "unexpected error for quadratic CSV: {err}"
         );
+    }
+
+    #[test]
+    fn demo_tng50_bundle_enforces_major_mergers_le_total_mergers() {
+        let tables = build_demo_tng50_bundle();
+        let merger_tbl = tables
+            .iter()
+            .find(|t| t.columns.iter().any(|c| c.meta.key == "NumMajorMergersTotal"))
+            .expect("demo bundle must contain merger table");
+        let tot = merger_tbl
+            .columns
+            .iter()
+            .find(|c| c.meta.key == "NumMergersTotal")
+            .unwrap();
+        let maj = merger_tbl
+            .columns
+            .iter()
+            .find(|c| c.meta.key == "NumMajorMergersTotal")
+            .unwrap();
+        for i in 0..tot.values.len() {
+            assert!(
+                maj.values[i] <= tot.values[i],
+                "row {i}: NumMajorMergersTotal ({}) > NumMergersTotal ({})",
+                maj.values[i],
+                tot.values[i]
+            );
+        }
     }
 }
