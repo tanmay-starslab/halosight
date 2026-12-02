@@ -3283,7 +3283,7 @@ function bootstrap(): void {
       case 'dsps-toolkit':
       case 'dsps-diffstar':
       case 'diffstar':
-        openDspsToolkit();
+        openDspsToolkit(presetId ? { preset: presetId } : undefined);
         return true;
       case 'msaexp':
       case 'msaexp-toolkit':

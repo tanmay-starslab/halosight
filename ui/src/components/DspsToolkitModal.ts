@@ -58,6 +58,7 @@ export interface DspsPhotometryPoint {
   rest_ab_mag: number;
   obs_ab_mag: number;
   obs_flux_ujy: number;
+  obs_covered?: boolean;
   dm_obs_dlgm_crit: number;
   dm_obs_dt_quench: number;
   dm_obs_da_v: number;
@@ -308,12 +309,12 @@ function ensureStyles(): void {
       border-color: #38bdf8;
     }
     .dsps-btn-primary {
-      background: #0284c7;
+      background: #0369a1;
       border-color: #38bdf8;
       color: #ffffff;
     }
     .dsps-btn-primary:hover {
-      background: #0369a1;
+      background: #075985;
     }
     .dsps-body {
       display: grid;
@@ -1009,11 +1010,11 @@ export class DspsToolkitModal {
           <td>${ph.band_label}</td>
           <td>${Math.round(ph.wave_eff_a)}</td>
           <td>${ph.rest_ab_mag.toFixed(2)}</td>
-          <td>${ph.obs_ab_mag.toFixed(2)}</td>
-          <td>${ph.obs_flux_ujy < 0.01 ? ph.obs_flux_ujy.toExponential(2) : ph.obs_flux_ujy.toFixed(2)}</td>
-          <td>${ph.dm_obs_dlgm_crit.toFixed(3)}</td>
-          <td>${ph.dm_obs_dt_quench.toFixed(3)}</td>
-          <td>${ph.dm_obs_da_v.toFixed(3)}</td>
+          <td${ph.obs_covered === false ? ' data-tooltip="Outside redshifted SED coverage"' : ''}>${ph.obs_covered === false ? '—' : ph.obs_ab_mag.toFixed(2)}</td>
+          <td>${ph.obs_covered === false ? '0.00' : (ph.obs_flux_ujy < 0.01 ? ph.obs_flux_ujy.toExponential(2) : ph.obs_flux_ujy.toFixed(2))}</td>
+          <td>${ph.obs_covered === false ? '—' : ph.dm_obs_dlgm_crit.toFixed(3)}</td>
+          <td>${ph.obs_covered === false ? '—' : ph.dm_obs_dt_quench.toFixed(3)}</td>
+          <td>${ph.obs_covered === false ? '—' : ph.dm_obs_da_v.toFixed(3)}</td>
         </tr>`,
       )
       .join('');

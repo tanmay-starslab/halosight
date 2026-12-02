@@ -200,6 +200,8 @@ pub struct DspsPhotometryPoint {
     pub rest_ab_mag: f64,
     pub obs_ab_mag: f64,
     pub obs_flux_ujy: f64,
+    /// True when the observed-frame filter overlaps the redshifted SED wavelength grid.
+    pub obs_covered: bool,
     pub dm_obs_dlgm_crit: f64,
     pub dm_obs_dt_quench: f64,
     pub dm_obs_da_v: f64,
@@ -708,6 +710,7 @@ fn filter_transmission(wave_a: f64, wave_eff_a: f64, fwhm_a: f64) -> f64 {
 
 /// Integrate band-averaged `L_nu` (rest-frame) or `f_nu` (observed-frame) and its gradients
 /// using photon-counting AB bandpass weighting `int f_nu T(lam) dlam/lam / int T(lam) dlam/lam`.
+/// Returns `None` when the filter transmission has zero overlap with `wave_grid_a`.
 fn integrate_band_fnu_and_grads(
     wave_grid_a: &[f64],
     fnu: &[f64],
@@ -716,7 +719,7 @@ fn integrate_band_fnu_and_grads(
     dfnu_dav: &[f64],
     wave_eff_a: f64,
     fwhm_a: f64,
-) -> (f64, f64, f64, f64) {
+) -> Option<(f64, f64, f64, f64)> {
     let mut num = 0.0;
     let mut num_m = 0.0;
     let mut num_t = 0.0;
@@ -743,31 +746,15 @@ fn integrate_band_fnu_and_grads(
     }
 
     if den <= 1e-30 {
-        // Fallback: interpolate nearest wavelength point
-        let idx = wave_grid_a
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                (*a - wave_eff_a)
-                    .abs()
-                    .total_cmp(&(*b - wave_eff_a).abs())
-            })
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-        return (
-            fnu[idx].max(1e-40),
-            dfnu_dlgm[idx],
-            dfnu_dtq[idx],
-            dfnu_dav[idx],
-        );
+        return None;
     }
 
-    (
+    Some((
         (num / den).max(1e-40),
         num_m / den,
         num_t / den,
         num_a / den,
-    )
+    ))
 }
 
 /// Evaluate rest-frame average `f_nu` in a top-hat box `[lam_min, lam_max]` for `D_n 4000` / UVJ.
@@ -1000,7 +987,7 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
         if req.filter_suite != FilterSuiteKind::All && fdef.suite != req.filter_suite {
             continue;
         }
-        let (rest_f, _, _, _) = integrate_band_fnu_and_grads(
+        let rest_ab = match integrate_band_fnu_and_grads(
             &wave_rest_a,
             &fnu_rest,
             &zero_vec,
@@ -1008,8 +995,11 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
             &zero_vec,
             fdef.wave_eff_a,
             fdef.fwhm_a,
-        );
-        let (obs_f, dobs_m, dobs_t, dobs_a) = integrate_band_fnu_and_grads(
+        ) {
+            Some((rest_f, _, _, _)) => (-2.5 * (rest_f / AB_ZERO_FNU).log10()).clamp(-35.0, 45.0),
+            None => 45.0,
+        };
+        let (obs_covered, obs_ab, obs_ujy, dm_m, dm_t, dm_a) = match integrate_band_fnu_and_grads(
             &wave_obs_a,
             &fnu_obs,
             &dfnu_obs_dlgm,
@@ -1017,14 +1007,22 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
             &dfnu_obs_dav,
             fdef.wave_eff_a,
             fdef.fwhm_a,
-        );
+        ) {
+            Some((obs_f, dobs_m, dobs_t, dobs_a)) => {
+                // d(m_AB)/dp = -(2.5 / ln(10)) * (1 / f_nu) * df_nu/dp
+                let m_factor = -2.5 / (LN10 * obs_f.max(1e-40));
+                (
+                    true,
+                    (-2.5 * (obs_f / AB_ZERO_FNU).log10()).clamp(-35.0, 45.0),
+                    (obs_f * 1e29).clamp(0.0, 1e18),
+                    (m_factor * dobs_m).clamp(-50.0, 50.0),
+                    (m_factor * dobs_t).clamp(-50.0, 50.0),
+                    (m_factor * dobs_a).clamp(-50.0, 50.0),
+                )
+            }
+            None => (false, 45.0, 0.0, 0.0, 0.0, 0.0),
+        };
 
-        let rest_ab = (-2.5 * (rest_f / AB_ZERO_FNU).log10()).clamp(-35.0, 45.0);
-        let obs_ab = (-2.5 * (obs_f / AB_ZERO_FNU).log10()).clamp(-35.0, 45.0);
-        let obs_ujy = (obs_f * 1e29).clamp(0.0, 1e18);
-
-        // d(m_AB)/dp = -(2.5 / ln(10)) * (1 / f_nu) * df_nu/dp
-        let m_factor = -2.5 / (LN10 * obs_f.max(1e-40));
         photometry.push(DspsPhotometryPoint {
             filter_id: fdef.id.to_string(),
             survey: fdef.survey.to_string(),
@@ -1034,19 +1032,44 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
             rest_ab_mag: rest_ab,
             obs_ab_mag: obs_ab,
             obs_flux_ujy: obs_ujy,
-            dm_obs_dlgm_crit: (m_factor * dobs_m).clamp(-50.0, 50.0),
-            dm_obs_dt_quench: (m_factor * dobs_t).clamp(-50.0, 50.0),
-            dm_obs_da_v: (m_factor * dobs_a).clamp(-50.0, 50.0),
+            obs_covered,
+            dm_obs_dlgm_crit: dm_m,
+            dm_obs_dt_quench: dm_t,
+            dm_obs_da_v: dm_a,
         });
     }
 
     // 5. Spectral diagnostics: rest-frame U-V, V-J, and D_n 4000
-    let (f_u, _, _, _) =
-        integrate_band_fnu_and_grads(&wave_rest_a, &fnu_rest, &zero_vec, &zero_vec, &zero_vec, 3650.0, 660.0);
-    let (f_v, _, _, _) =
-        integrate_band_fnu_and_grads(&wave_rest_a, &fnu_rest, &zero_vec, &zero_vec, &zero_vec, 5500.0, 880.0);
-    let (f_j, _, _, _) =
-        integrate_band_fnu_and_grads(&wave_rest_a, &fnu_rest, &zero_vec, &zero_vec, &zero_vec, 12500.0, 2100.0);
+    let (f_u, _, _, _) = integrate_band_fnu_and_grads(
+        &wave_rest_a,
+        &fnu_rest,
+        &zero_vec,
+        &zero_vec,
+        &zero_vec,
+        3650.0,
+        660.0,
+    )
+    .unwrap_or((1e-40, 0.0, 0.0, 0.0));
+    let (f_v, _, _, _) = integrate_band_fnu_and_grads(
+        &wave_rest_a,
+        &fnu_rest,
+        &zero_vec,
+        &zero_vec,
+        &zero_vec,
+        5500.0,
+        880.0,
+    )
+    .unwrap_or((1e-40, 0.0, 0.0, 0.0));
+    let (f_j, _, _, _) = integrate_band_fnu_and_grads(
+        &wave_rest_a,
+        &fnu_rest,
+        &zero_vec,
+        &zero_vec,
+        &zero_vec,
+        12500.0,
+        2100.0,
+    )
+    .unwrap_or((1e-40, 0.0, 0.0, 0.0));
     let u_minus_v = (-2.5 * (f_u / f_v).log10()).clamp(-5.0, 6.0);
     let v_minus_j = (-2.5 * (f_v / f_j).log10()).clamp(-5.0, 6.0);
 
@@ -1127,7 +1150,7 @@ Preset: {preset} | Dust: {dust_comment}
 """
 import jax
 import jax.numpy as jnp
-from dsps import calc_rest_sed_sfh_table_log_normal_mdf, calc_obs_mag
+from dsps import calc_rest_sed_sfh_table_lognormal_mdf, calc_obs_mag
 from dsps.dust.att_curves import sbl18_k_lambda
 from diffstar import sfh_singlegal, DEFAULT_DIFFSTAR_PARAMS
 
@@ -1159,7 +1182,7 @@ def forward_sed_and_gradients(ssp_data, t_table_gyr, t_obs_gyr):
     def sed_log10_lnu(params):
         lgm_crit, t_quench, a_v = params
         sfh = build_diffstar_sfh(t_table_gyr, lgm_crit=lgm_crit, t_quench=t_quench)
-        sed_info = calc_rest_sed_sfh_table_log_normal_mdf(
+        sed_info = calc_rest_sed_sfh_table_lognormal_mdf(
             t_table_gyr,
             sfh,
             LG_Z_SOLAR,
@@ -1218,8 +1241,8 @@ pub fn dsps_bibtex() -> &'static str {
   year    = 2023,
   volume  = {518},
   number  = {1},
-  pages   = {562-581},
-  doi     = {10.1093/mnras/stac3059}
+  pages   = {562-584},
+  doi     = {10.1093/mnras/stac3118}
 }"#
 }
 
@@ -1280,7 +1303,9 @@ print(json.dumps(out))
                         status.jax_available = true;
                         status.jax_version = Some(v.to_string());
                     }
-                    status.external_bridge_ready = status.dsps_available && status.jax_available;
+                    status.external_bridge_ready = status.dsps_available
+                        && status.diffstar_available
+                        && status.jax_available;
                     break;
                 }
             }
@@ -1440,6 +1465,66 @@ mod tests {
         assert!(!sf.summary.is_quenched);
         assert!(qe.summary.dn4000 > sf.summary.dn4000);
         assert!(qe.summary.u_minus_v_rest > sf.summary.u_minus_v_rest);
+    }
+
+    #[test]
+    fn out_of_coverage_filters_report_zero_flux_and_gradients() {
+        // z = 6: Lyman limit 912 A shifts to 6384 A -> SDSS u (3551 A) and g (4686 A) are uncovered.
+        let presets = curated_dsps_presets();
+        let highz = presets
+            .iter()
+            .find(|p| p.id == "highz_jwst_z6")
+            .expect("highz_jwst_z6 preset");
+        let res = run_dsps_toolkit(&highz.request).unwrap();
+        for fid in ["sdss_u", "sdss_g"] {
+            let ph = res
+                .photometry
+                .iter()
+                .find(|p| p.filter_id == fid)
+                .expect(fid);
+            assert!(!ph.obs_covered, "{fid} at z=6 should be uncovered");
+            assert_eq!(ph.obs_flux_ujy, 0.0);
+            assert_eq!(ph.dm_obs_dlgm_crit, 0.0);
+            assert_eq!(ph.dm_obs_dt_quench, 0.0);
+            assert_eq!(ph.dm_obs_da_v, 0.0);
+        }
+        // JWST F200W (19900 A) at z=6 corresponds to rest 2843 A -> covered
+        let f200w = res
+            .photometry
+            .iter()
+            .find(|p| p.filter_id == "jwst_f200w")
+            .expect("jwst_f200w");
+        assert!(f200w.obs_covered);
+        assert!(f200w.obs_flux_ujy > 0.0);
+
+        // z = 12: Lyman limit 912 A shifts to 11856 A -> JWST F090W (9020 A) is uncovered.
+        let z12_req = DspsToolkitRequest {
+            redshift: 12.0,
+            filter_suite: FilterSuiteKind::Jwst,
+            ..highz.request.clone()
+        };
+        let z12_res = run_dsps_toolkit(&z12_req).unwrap();
+        let f090w = z12_res
+            .photometry
+            .iter()
+            .find(|p| p.filter_id == "jwst_f090w")
+            .expect("jwst_f090w");
+        assert!(!f090w.obs_covered, "F090W at z=12 should be uncovered");
+        assert_eq!(f090w.obs_flux_ujy, 0.0);
+        assert_eq!(f090w.dm_obs_da_v, 0.0);
+    }
+
+    #[test]
+    fn generated_script_and_bibtex_match_official_dsps_diffstar_metadata() {
+        let req = DspsToolkitRequest::default();
+        let script = generate_run_dsps_py(&req);
+        assert!(script.contains("from dsps import calc_rest_sed_sfh_table_lognormal_mdf"));
+        assert!(script.contains("sed_info = calc_rest_sed_sfh_table_lognormal_mdf("));
+        assert!(!script.contains("log_normal_mdf"));
+
+        let bib = dsps_bibtex();
+        assert!(bib.contains("pages   = {562-584}"));
+        assert!(bib.contains("doi     = {10.1093/mnras/stac3118}"));
     }
 
     #[test]
