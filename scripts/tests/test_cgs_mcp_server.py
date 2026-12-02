@@ -1190,9 +1190,10 @@ def test_mcp_bridge_schemas_and_validation_hardening() -> None:
     assert camels_schema["properties"]["format"]["enum"] == ["csv", "latex", "apj_latex", "tex"]
     assert "params" in camels_schema["properties"]
 
-    # 3. Panel grid schema requires panels and declares items
+    # 3. Panel grid schema accepts either top-level panels or payload and declares items
     panel_schema = mcp.BRIDGE_TOOL_SPECS["halosight_maps_panel_grid"]["input_schema"]
-    assert panel_schema["required"] == ["panels"]
+    assert "required" not in panel_schema
+    assert panel_schema["anyOf"] == [{"required": ["panels"]}, {"required": ["payload"]}]
     assert "items" in panel_schema["properties"]["panels"]
 
     base = "http://127.0.0.1:8790"
@@ -1241,6 +1242,21 @@ def test_mcp_bridge_schemas_and_validation_hardening() -> None:
         )
         assert r3 is not None and r3["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
     assert len(mock_http.calls) == calls_before
+
+    # Panel list supplied inside payload is accepted and forwarded
+    r4 = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 304,
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_maps_panel_grid",
+                "arguments": {"payload": {"panels": ["nH", "T"], "dpi": 150}},
+            },
+        }
+    )
+    assert r4 is not None and r4["result"]["isError"] is False
+    assert mock_http.calls[-1][2] == {"panels": ["nH", "T"], "dpi": 150}
 
 
 def test_mcp_nan_json_rejection_and_http_hardening() -> None:
@@ -1317,3 +1333,35 @@ def test_mcp_nan_json_rejection_and_http_hardening() -> None:
     assert status == 200 and body == {"ok": True}
     assert fp503.closed is True
     assert any(isinstance(h, mcp.urllib.request.HTTPSHandler) for h in build_mock.call_args.args)
+
+    # Non-idempotent POST is NOT retried on timeout even when max_retries > 0
+    fake_opener_post = mock.MagicMock()
+    fake_opener_post.open.side_effect = [TimeoutError("timed out"), ok_resp]
+    with mock.patch("urllib.request.build_opener", return_value=fake_opener_post):
+        with pytest.raises(RuntimeError, match="Unable to reach HaloSight"):
+            mcp.default_http_request(
+                "POST",
+                "http://127.0.0.1:8790/api/ai/execute",
+                {"tool": "demo"},
+                {},
+                5.0,
+                max_retries=2,
+                retry_backoff_s=0.0,
+            )
+    assert fake_opener_post.open.call_count == 1
+
+    # POST with Idempotency-Key IS retried on transient failure
+    fake_opener_idem = mock.MagicMock()
+    fake_opener_idem.open.side_effect = [TimeoutError("timed out"), ok_resp]
+    with mock.patch("urllib.request.build_opener", return_value=fake_opener_idem):
+        status_idem, body_idem = mcp.default_http_request(
+            "POST",
+            "http://127.0.0.1:8790/api/ai/execute",
+            {"tool": "demo"},
+            {"Idempotency-Key": "mcp-req-1"},
+            5.0,
+            max_retries=1,
+            retry_backoff_s=0.0,
+        )
+    assert status_idem == 200 and body_idem == {"ok": True}
+    assert fake_opener_idem.open.call_count == 2

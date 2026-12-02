@@ -62,6 +62,17 @@ MAX_NOTIFICATIONS = 1000
 _TOOLKIT_SLUG_RE = re.compile(r"^[a-z0-9_-]+$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+_IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
+
+
+def _is_retryable_request(method: str, headers: dict[str, str] | None = None) -> bool:
+    if method.upper() in _IDEMPOTENT_HTTP_METHODS:
+        return True
+    if headers:
+        for k, v in headers.items():
+            if k.lower() == "idempotency-key" and str(v).strip():
+                return True
+    return False
 
 CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "arepo-sublink",
@@ -561,9 +572,9 @@ class HaloSightLiveClient:
         )
         self.token = _validate_no_crlf(resolved_token, "token") if resolved_token is not None else None
         self.timeout = _validate_timeout(timeout, "timeout")
-        if isinstance(max_retries, bool) or max_retries < 0:
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
             raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
-        self.max_retries = int(max_retries)
+        self.max_retries = max_retries
         if isinstance(retry_backoff_s, bool) or not math.isfinite(float(retry_backoff_s)) or float(retry_backoff_s) < 0.0:
             raise ValueError(f"retry_backoff_s must be a non-negative finite number, got {retry_backoff_s!r}")
         self.retry_backoff_s = float(retry_backoff_s)
@@ -795,6 +806,7 @@ class HaloSightLiveClient:
             headers["Content-Type"] = "application/json"
             body = _json_dumps_strict(payload).encode("utf-8")
 
+        can_retry = _is_retryable_request(method, headers)
         attempt = 0
         while True:
             conn: http.client.HTTPConnection
@@ -815,7 +827,7 @@ class HaloSightLiveClient:
                     raise ValueError(
                         f"{method} {full_path} response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes limit"
                     )
-                if resp.status in _TRANSIENT_HTTP_STATUSES and attempt < self.max_retries:
+                if can_retry and resp.status in _TRANSIENT_HTTP_STATUSES and attempt < self.max_retries:
                     delay = self.retry_backoff_s * (2**attempt)
                     if delay > 0.0:
                         time.sleep(delay)
@@ -836,7 +848,7 @@ class HaloSightLiveClient:
                     return CgsResult(parsed, title=title or f"{method} {path}", endpoint=path)
                 return CgsResult({"data": parsed}, title=title or f"{method} {path}", endpoint=path)
             except (http.client.HTTPException, TimeoutError, OSError):
-                if attempt < self.max_retries:
+                if can_retry and attempt < self.max_retries:
                     delay = self.retry_backoff_s * (2**attempt)
                     if delay > 0.0:
                         time.sleep(delay)
@@ -869,6 +881,7 @@ class HaloSightLiveClient:
             headers["Content-Type"] = "application/json"
             body = _json_dumps_strict(payload).encode("utf-8")
 
+        can_retry = _is_retryable_request(method, headers)
         attempt = 0
         while True:
             conn: http.client.HTTPConnection
@@ -889,7 +902,7 @@ class HaloSightLiveClient:
                     raise ValueError(
                         f"{method} {full_path} response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes limit"
                     )
-                if resp.status in _TRANSIENT_HTTP_STATUSES and attempt < self.max_retries:
+                if can_retry and resp.status in _TRANSIENT_HTTP_STATUSES and attempt < self.max_retries:
                     delay = self.retry_backoff_s * (2**attempt)
                     if delay > 0.0:
                         time.sleep(delay)
@@ -901,7 +914,7 @@ class HaloSightLiveClient:
                     )
                 return raw
             except (http.client.HTTPException, TimeoutError, OSError):
-                if attempt < self.max_retries:
+                if can_retry and attempt < self.max_retries:
                     delay = self.retry_backoff_s * (2**attempt)
                     if delay > 0.0:
                         time.sleep(delay)

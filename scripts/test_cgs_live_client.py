@@ -518,10 +518,35 @@ class TestCgsClientV2(unittest.TestCase):
         fake_ws.close.assert_called_once()
         self.assertIsNone(c_rpc._ws)
 
-        # 9. Custom ssl_context accepted
+        # 9. Custom ssl_context accepted and non-idempotent POST is not retried without Idempotency-Key
         ctx = ssl.create_default_context()
         c_tls = CgsClient("https://127.0.0.1:8790", ssl_context=ctx, max_retries=1, retry_backoff_s=0.0)
         self.assertIs(c_tls._ssl_context, ctx)
+
+        c_retry = CgsClient("http://127.0.0.1:8790", max_retries=1, retry_backoff_s=0.0)
+        fake_conn_post = mock.MagicMock()
+        fake_conn_post.request.side_effect = TimeoutError("timed out")
+        with mock.patch("http.client.HTTPConnection", return_value=fake_conn_post):
+            with self.assertRaises(TimeoutError):
+                c_retry._http_json("POST", "/api/ai/execute", {"tool": "demo"})
+        self.assertEqual(fake_conn_post.request.call_count, 1)
+
+        # POST with explicit Idempotency-Key IS retried
+        ok_resp = mock.MagicMock()
+        ok_resp.status = 200
+        ok_resp.read.return_value = b'{"ok": true}'
+        fake_conn_idem = mock.MagicMock()
+        fake_conn_idem.request.side_effect = [TimeoutError("timed out"), None]
+        fake_conn_idem.getresponse.return_value = ok_resp
+        with mock.patch("http.client.HTTPConnection", return_value=fake_conn_idem):
+            res_idem = c_retry._http_json(
+                "POST",
+                "/api/ai/execute",
+                {"tool": "demo"},
+                extra_headers={"Idempotency-Key": "req-123"},
+            )
+        self.assertEqual(res_idem["ok"], True)
+        self.assertEqual(fake_conn_idem.request.call_count, 2)
 
 
 if __name__ == "__main__":

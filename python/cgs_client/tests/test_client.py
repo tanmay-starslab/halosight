@@ -638,7 +638,7 @@ def test_client_hardening_nan_http_error_close_ipv6_timeout_tls_retry() -> None:
         with pytest.raises(CgsError, match="Invalid JSON response"):
             c._request_json("GET", "/api/test")
 
-    # 6. Custom ssl_context and retry on transient 503
+    # 6. Custom ssl_context and retry on transient 503 (idempotent GET only; non-idempotent POST not retried)
     ctx = ssl.create_default_context()
     c_tls = CgsClient("https://127.0.0.1:8790", ssl_context=ctx, max_retries=1, retry_backoff_s=0.0)
     assert c_tls._ssl_context is ctx
@@ -650,6 +650,13 @@ def test_client_hardening_nan_http_error_close_ipv6_timeout_tls_retry() -> None:
     with mock.patch.object(c_tls._opener, "open", side_effect=[err503, ok_resp]):
         assert c_tls.health() == {"status": "ok"}
     assert fp503.closed is True
+
+    # Non-idempotent POST must NOT be retried on timeout or 503 even when max_retries > 0
+    post_open = mock.MagicMock(side_effect=[TimeoutError("read timed out"), ok_resp])
+    with mock.patch.object(c_tls._opener, "open", post_open):
+        with pytest.raises(CgsError, match="Transport error"):
+            c_tls._request_json("POST", "/api/ai/execute", {"tool": "demo"})
+    assert post_open.call_count == 1
 
     # 7. jwst_nebular_analyze translates legacy preset -> preset_id
     captured: list[dict[str, Any]] = []

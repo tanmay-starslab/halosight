@@ -38,6 +38,17 @@ MAX_NOTIFICATIONS = 1000
 _TOOLKIT_SLUG_RE = re.compile(r"^[a-z0-9_-]+$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+_IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
+
+
+def _is_retryable_request(method: str, headers: dict[str, str] | None = None) -> bool:
+    if method.upper() in _IDEMPOTENT_HTTP_METHODS:
+        return True
+    if headers:
+        for k, v in headers.items():
+            if k.lower() == "idempotency-key" and str(v).strip():
+                return True
+    return False
 
 
 def _validate_timeout(value: float, name: str = "timeout") -> float:
@@ -463,9 +474,9 @@ class CgsClient:
             resolved_token = os.environ.get("CGS_AUTH_TOKEN") or os.environ.get("CGS_LIVE_TOKEN") or None
         self.token: str | None = _validate_no_crlf(resolved_token, "token") if resolved_token is not None else None
         self.timeout = _validate_timeout(timeout, "timeout")
-        if isinstance(max_retries, bool) or max_retries < 0:
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
             raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
-        self.max_retries = int(max_retries)
+        self.max_retries = max_retries
         if isinstance(retry_backoff_s, bool) or not math.isfinite(float(retry_backoff_s)) or float(retry_backoff_s) < 0.0:
             raise ValueError(f"retry_backoff_s must be a non-negative finite number, got {retry_backoff_s!r}")
         self.retry_backoff_s = float(retry_backoff_s)
@@ -522,6 +533,7 @@ class CgsClient:
             _validate_no_crlf(self.token, "token")
             headers["Authorization"] = f"Bearer {self.token}"
 
+        can_retry = _is_retryable_request(method, headers)
         attempt = 0
         while True:
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -537,7 +549,7 @@ class CgsClient:
                         exc.close()
                     except Exception:  # noqa: BLE001
                         pass
-                if exc.code in _TRANSIENT_HTTP_STATUSES and attempt < self.max_retries:
+                if can_retry and exc.code in _TRANSIENT_HTTP_STATUSES and attempt < self.max_retries:
                     delay = self.retry_backoff_s * (2**attempt)
                     if delay > 0.0:
                         time.sleep(delay)
@@ -552,7 +564,7 @@ class CgsClient:
                     msg = raw_err or str(exc.reason)
                 raise CgsError(exc.code, msg, err_payload) from exc
             except urllib.error.URLError as exc:
-                if attempt < self.max_retries:
+                if can_retry and attempt < self.max_retries:
                     delay = self.retry_backoff_s * (2**attempt)
                     if delay > 0.0:
                         time.sleep(delay)
@@ -560,7 +572,7 @@ class CgsClient:
                     continue
                 raise CgsError(0, f"Unable to reach HaloSight at {url}: {exc.reason}") from exc
             except (TimeoutError, OSError) as exc:
-                if attempt < self.max_retries:
+                if can_retry and attempt < self.max_retries:
                     delay = self.retry_backoff_s * (2**attempt)
                     if delay > 0.0:
                         time.sleep(delay)
@@ -593,6 +605,7 @@ class CgsClient:
             _validate_no_crlf(self.token, "token")
             headers["Authorization"] = f"Bearer {self.token}"
 
+        can_retry = _is_retryable_request(method, headers)
         attempt = 0
         while True:
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -607,7 +620,7 @@ class CgsClient:
                         exc.close()
                     except Exception:  # noqa: BLE001
                         pass
-                if exc.code in _TRANSIENT_HTTP_STATUSES and attempt < self.max_retries:
+                if can_retry and exc.code in _TRANSIENT_HTTP_STATUSES and attempt < self.max_retries:
                     delay = self.retry_backoff_s * (2**attempt)
                     if delay > 0.0:
                         time.sleep(delay)
@@ -622,7 +635,7 @@ class CgsClient:
                     msg = raw_err or str(exc.reason)
                 raise CgsError(exc.code, msg, err_payload) from exc
             except urllib.error.URLError as exc:
-                if attempt < self.max_retries:
+                if can_retry and attempt < self.max_retries:
                     delay = self.retry_backoff_s * (2**attempt)
                     if delay > 0.0:
                         time.sleep(delay)
@@ -630,7 +643,7 @@ class CgsClient:
                     continue
                 raise CgsError(0, f"Unable to reach HaloSight at {url}: {exc.reason}") from exc
             except (TimeoutError, OSError) as exc:
-                if attempt < self.max_retries:
+                if can_retry and attempt < self.max_retries:
                     delay = self.retry_backoff_s * (2**attempt)
                     if delay > 0.0:
                         time.sleep(delay)

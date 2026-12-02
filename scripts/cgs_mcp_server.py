@@ -350,7 +350,10 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                     "description": "Optional full JSON payload forwarded to /api/maps/panel-grid.",
                 },
             },
-            "required": ["panels"],
+            "anyOf": [
+                {"required": ["panels"]},
+                {"required": ["payload"]},
+            ],
         },
     },
     "halosight_ai_tasks": {
@@ -473,6 +476,17 @@ class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 _CAMELS_EXPORT_FORMATS = frozenset({"csv", "latex", "apj_latex", "tex"})
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+_IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
+
+
+def _is_retryable_request(method: str, headers: Optional[Dict[str, str]] = None) -> bool:
+    if method.upper() in _IDEMPOTENT_HTTP_METHODS:
+        return True
+    if headers:
+        for k, v in headers.items():
+            if k.lower() == "idempotency-key" and str(v).strip():
+                return True
+    return False
 
 
 def _reject_non_finite_json_constant(token: str) -> Any:
@@ -532,7 +546,7 @@ def default_http_request(
     """Perform an HTTP request using Python stdlib urllib only."""
     validate_base_url(url)
     validated_timeout = _validate_timeout(timeout_s, "timeout_s")
-    if isinstance(max_retries, bool) or max_retries < 0:
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
         raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
     if isinstance(retry_backoff_s, bool) or not math.isfinite(float(retry_backoff_s)) or float(retry_backoff_s) < 0.0:
         raise ValueError(f"retry_backoff_s must be a non-negative finite number, got {retry_backoff_s!r}")
@@ -549,6 +563,7 @@ def default_http_request(
         handlers.append(urllib.request.HTTPSHandler(context=ssl_context))
     opener = urllib.request.build_opener(*handlers)
 
+    can_retry = _is_retryable_request(method, req_headers)
     attempt = 0
     while True:
         req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
@@ -590,7 +605,7 @@ def default_http_request(
                 except Exception:  # noqa: BLE001
                     pass
             status_code = int(err.code)
-            if status_code in _TRANSIENT_HTTP_STATUSES and attempt < max_retries:
+            if can_retry and status_code in _TRANSIENT_HTTP_STATUSES and attempt < max_retries:
                 delay = backoff_base * (2**attempt)
                 if delay > 0.0:
                     time.sleep(delay)
@@ -598,12 +613,16 @@ def default_http_request(
                 continue
             raw = raw_bytes.decode("utf-8", errors="replace")
             try:
-                body = json.loads(raw) if raw.strip() else {"error": str(err)}
-            except json.JSONDecodeError:
+                body = (
+                    json.loads(raw, parse_constant=_reject_non_finite_json_constant)
+                    if raw.strip()
+                    else {"error": str(err)}
+                )
+            except (json.JSONDecodeError, ValueError):
                 body = {"error": raw or str(err)}
             return status_code, body if isinstance(body, dict) else {"error": str(body)}
         except (urllib.error.URLError, TimeoutError, OSError) as err:
-            if attempt < max_retries:
+            if can_retry and attempt < max_retries:
                 delay = backoff_base * (2**attempt)
                 if delay > 0.0:
                     time.sleep(delay)
@@ -705,9 +724,9 @@ class CgsMcpServer:
                 self.timeout_s = 60.0
         self._ssl_context = _resolve_ssl_context(ssl_context, ca_bundle)
         if max_retries is not None:
-            if isinstance(max_retries, bool) or max_retries < 0:
+            if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
                 raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
-            self.max_retries = int(max_retries)
+            self.max_retries = max_retries
         else:
             try:
                 env_retries = int(os.environ.get("CGS_MAX_RETRIES", "0"))
