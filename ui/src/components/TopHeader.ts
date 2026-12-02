@@ -12,10 +12,10 @@ import { WorkspaceBar } from './WorkspaceBar';
 
 export const GITHUB_REPO_URL = 'https://github.com/tanmay-starslab/halosight';
 
-const ASK_ICON_SVG = renderShellGlassIcon('ask-ai', 15);
-const SIDEBAR_ICON_SVG = renderShellGlassIcon('sidebar-toggle', 17);
-const OBJECT_GALAXY_ICON_SVG = renderShellGlassIcon('object-galaxy', 15, 'crumb-icon');
-const SEARCH_PALETTE_ICON_SVG = renderShellGlassIcon('search-palette', 14, 'crumb-search-icon');
+const ASK_ICON_SVG = renderShellGlassIcon('ask-ai', 18);
+const SIDEBAR_ICON_SVG = renderShellGlassIcon('sidebar-toggle', 20);
+const OBJECT_GALAXY_ICON_SVG = renderShellGlassIcon('object-galaxy', 18, 'crumb-icon');
+const SEARCH_PALETTE_ICON_SVG = renderShellGlassIcon('search-palette', 18, 'crumb-search-icon');
 
 export interface TopHeaderActions {
   onRecenter: () => void;

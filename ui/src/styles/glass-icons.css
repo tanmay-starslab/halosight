@@ -1,40 +1,72 @@
 /**
- * HaloSight Glossy Prismatic-Glass Icon System — Pack I1 Styles
+ * HaloSight 6-Style Switchable Icon System — Glass & Material Finishes
  *
- * Theme-aware depth shadows, specular sheen, crisp UI contrast (>= 3:1) on both
- * Dark (#0b101b) and Light (#f5f6f8) surfaces, tactile hover/active feedback,
- * and WCAG 2.2 prefers-reduced-motion compliance.
+ * Supports live theme switching via `[data-icon-style="..."]` on the document
+ * root (or scoped preview containers) in BOTH Dark (#0b101b) and Light (#f5f6f8)
+ * modes with >= 3:1 icon contrast, tactile hover/active feedback, and full
+ * WCAG 2.2 `prefers-reduced-motion` compliance.
+ *
+ * 6 Icon Styles (A-F):
+ *   A. liquid-crystal    — Luminous refractive glass tile, specular top rim, prismatic glow
+ *   B. obsidian-titanium — Dark machined titanium bevel, recessed sapphire lens, crisp metallic rim
+ *   C. tactile-3d        — Chunky soft-bevel 3D studio lighting, deeper contact shadow, warm saturation
+ *   D. enamel-jewel      — Deep glossy fired-enamel badge framed by champagne-gold/platinum micro-bezel
+ *   E. spatial-frosted   — Airy translucent frosted-acrylic plate with floating colored ambient glow
+ *   F. satin-vibrant     — Bold ultra-clean satin-gloss silhouette, 1px top highlight, maximum contrast
  */
+
+/* ==========================================================================
+   Base Defaults (Liquid Crystal — Dark & Light)
+   ========================================================================== */
 
 :root,
 [data-theme='dark'] {
-  --hs-icon-filter: drop-shadow(0 2px 5px rgba(2, 6, 23, 0.58)) drop-shadow(0 0 1px rgba(148, 163, 184, 0.28));
-  --hs-icon-filter-hover: drop-shadow(0 4px 10px rgba(56, 189, 248, 0.36)) drop-shadow(0 1px 3px rgba(2, 6, 23, 0.65)) brightness(1.06);
-  --hs-icon-filter-active: drop-shadow(0 1px 2px rgba(2, 6, 23, 0.72)) brightness(0.98);
-  --hs-icon-filter-selected: drop-shadow(0 0 8px rgba(251, 191, 36, 0.34)) drop-shadow(0 2px 5px rgba(2, 6, 23, 0.55)) brightness(1.05);
+  --hs-icon-filter: drop-shadow(0 2px 5px rgba(2, 6, 23, 0.58)) drop-shadow(0 0 1px rgba(148, 163, 184, 0.3));
+  --hs-icon-filter-hover: drop-shadow(0 4px 10px rgba(56, 189, 248, 0.38)) drop-shadow(0 1px 3px rgba(2, 6, 23, 0.65)) brightness(1.07);
+  --hs-icon-filter-active: drop-shadow(0 1px 2px rgba(2, 6, 23, 0.72)) brightness(0.97);
+  --hs-icon-filter-selected: drop-shadow(0 0 8px rgba(251, 191, 36, 0.36)) drop-shadow(0 2px 5px rgba(2, 6, 23, 0.55)) brightness(1.05);
   --hs-icon-sheen-opacity: 1;
   --hs-icon-rim-opacity: 1;
+  --hs-icon-radius: 26%;
+  --hs-icon-bg: transparent;
+  --hs-icon-border: 0 solid transparent;
+  --hs-icon-shadow: none;
+  --hs-icon-backdrop: none;
 }
 
 [data-theme='light'] {
-  --hs-icon-filter: drop-shadow(0 2px 4px rgba(15, 23, 42, 0.24)) drop-shadow(0 0 1px rgba(15, 23, 42, 0.36));
-  --hs-icon-filter-hover: drop-shadow(0 4px 9px rgba(15, 76, 129, 0.32)) drop-shadow(0 1px 3px rgba(15, 23, 42, 0.28)) brightness(1.05);
+  --hs-icon-filter: drop-shadow(0 2px 4px rgba(15, 23, 42, 0.24)) drop-shadow(0 0 1px rgba(15, 23, 42, 0.38));
+  --hs-icon-filter-hover: drop-shadow(0 4px 9px rgba(15, 76, 129, 0.34)) drop-shadow(0 1px 3px rgba(15, 23, 42, 0.28)) brightness(1.05);
   --hs-icon-filter-active: drop-shadow(0 1px 2px rgba(15, 23, 42, 0.34)) brightness(0.97);
-  --hs-icon-filter-selected: drop-shadow(0 0 7px rgba(15, 76, 129, 0.34)) drop-shadow(0 2px 4px rgba(15, 23, 42, 0.24)) brightness(1.04);
+  --hs-icon-filter-selected: drop-shadow(0 0 7px rgba(15, 76, 129, 0.36)) drop-shadow(0 2px 4px rgba(15, 23, 42, 0.24)) brightness(1.04);
   --hs-icon-sheen-opacity: 0.92;
-  --hs-icon-rim-opacity: 0.88;
+  --hs-icon-rim-opacity: 0.9;
+  --hs-icon-radius: 26%;
+  --hs-icon-bg: transparent;
+  --hs-icon-border: 0 solid transparent;
+  --hs-icon-shadow: none;
+  --hs-icon-backdrop: none;
 }
 
-.hs-glass-icon {
+.hs-glass-icon,
+.hs-lab-glass-icon,
+.hs-tk-glass-svg {
   display: inline-block;
   vertical-align: middle;
   flex-shrink: 0;
   overflow: visible;
+  border-radius: var(--hs-icon-radius);
+  background: var(--hs-icon-bg);
+  box-shadow: var(--hs-icon-shadow);
+  backdrop-filter: var(--hs-icon-backdrop);
+  -webkit-backdrop-filter: var(--hs-icon-backdrop);
   filter: var(--hs-icon-filter);
   transform: translateZ(0);
   transition:
     transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    filter 180ms ease;
+    filter 180ms ease,
+    box-shadow 180ms ease,
+    background-color 180ms ease;
 }
 
 .hs-glass-icon .hs-glass-sheen {
@@ -48,6 +80,8 @@
 
 button:hover > .hs-glass-icon,
 button:hover .hs-glass-icon,
+button:hover .hs-lab-glass-icon,
+button:hover .hs-tk-glass-svg,
 a:hover > .hs-glass-icon,
 .hs-glass-icon:hover {
   transform: translateY(-1px) scale(1.06);
@@ -56,6 +90,8 @@ a:hover > .hs-glass-icon,
 
 button:active > .hs-glass-icon,
 button:active .hs-glass-icon,
+button:active .hs-lab-glass-icon,
+button:active .hs-tk-glass-svg,
 a:active > .hs-glass-icon,
 .hs-glass-icon:active {
   transform: translateY(0) scale(0.95);
@@ -68,9 +104,232 @@ a:active > .hs-glass-icon,
   filter: var(--hs-icon-filter-selected);
 }
 
-/* Harmonized spacing for shell navigation slots */
+/* ==========================================================================
+   Style A: Liquid Crystal & Prismatic Glass (Default)
+   ========================================================================== */
+
+[data-icon-style='liquid-crystal'] .hs-glass-icon,
+[data-icon-style='liquid-crystal'] .hs-lab-glass-icon,
+[data-icon-style='liquid-crystal'] .hs-tk-glass-svg {
+  --hs-icon-sheen-opacity: 1;
+  --hs-icon-rim-opacity: 1;
+  --hs-icon-radius: 26%;
+  --hs-icon-bg: transparent;
+  --hs-icon-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.32),
+    0 2px 8px rgba(56, 189, 248, 0.22);
+  --hs-icon-filter: drop-shadow(0 2px 5px rgba(2, 6, 23, 0.56)) drop-shadow(0 0 3px rgba(56, 189, 248, 0.26)) saturate(1.08);
+  --hs-icon-filter-hover: drop-shadow(0 4px 11px rgba(56, 189, 248, 0.45)) drop-shadow(0 1px 3px rgba(2, 6, 23, 0.65)) brightness(1.08) saturate(1.14);
+}
+
+[data-theme='light'] [data-icon-style='liquid-crystal'] .hs-glass-icon,
+[data-theme='light'][data-icon-style='liquid-crystal'] .hs-glass-icon,
+[data-theme='light'] [data-icon-style='liquid-crystal'] .hs-lab-glass-icon,
+[data-theme='light'][data-icon-style='liquid-crystal'] .hs-lab-glass-icon,
+[data-theme='light'] [data-icon-style='liquid-crystal'] .hs-tk-glass-svg,
+[data-theme='light'][data-icon-style='liquid-crystal'] .hs-tk-glass-svg {
+  --hs-icon-sheen-opacity: 0.94;
+  --hs-icon-rim-opacity: 0.92;
+  --hs-icon-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.72),
+    0 2px 7px rgba(15, 76, 129, 0.24);
+  --hs-icon-filter: drop-shadow(0 2px 4px rgba(15, 23, 42, 0.24)) drop-shadow(0 0 2px rgba(29, 78, 216, 0.22)) saturate(1.06);
+  --hs-icon-filter-hover: drop-shadow(0 4px 10px rgba(29, 78, 216, 0.34)) drop-shadow(0 1px 3px rgba(15, 23, 42, 0.26)) brightness(1.05);
+}
+
+/* ==========================================================================
+   Style B: Obsidian & Brushed Titanium
+   Dark machined titanium bevel, recessed sapphire lens, crisp metallic rim
+   ========================================================================== */
+
+[data-icon-style='obsidian-titanium'] .hs-glass-icon,
+[data-icon-style='obsidian-titanium'] .hs-lab-glass-icon,
+[data-icon-style='obsidian-titanium'] .hs-tk-glass-svg {
+  --hs-icon-sheen-opacity: 0.48;
+  --hs-icon-rim-opacity: 0.96;
+  --hs-icon-radius: 22%;
+  --hs-icon-bg: linear-gradient(150deg, #273043 0%, #111622 60%, #090d16 100%);
+  --hs-icon-shadow:
+    inset 0 1px 0 rgba(226, 232, 240, 0.42),
+    inset 0 -1px 1px rgba(2, 6, 23, 0.85),
+    0 0 0 1px rgba(148, 163, 184, 0.48),
+    0 3px 7px rgba(2, 6, 23, 0.76);
+  --hs-icon-filter: contrast(1.14) saturate(0.84) brightness(0.96) drop-shadow(0 2px 4px rgba(2, 6, 23, 0.72));
+  --hs-icon-filter-hover: contrast(1.18) saturate(0.95) brightness(1.08) drop-shadow(0 3px 9px rgba(148, 163, 184, 0.34));
+  --hs-icon-filter-selected: contrast(1.18) saturate(1.02) brightness(1.08) drop-shadow(0 0 8px rgba(96, 165, 250, 0.42));
+}
+
+[data-theme='light'] [data-icon-style='obsidian-titanium'] .hs-glass-icon,
+[data-theme='light'][data-icon-style='obsidian-titanium'] .hs-glass-icon,
+[data-theme='light'] [data-icon-style='obsidian-titanium'] .hs-lab-glass-icon,
+[data-theme='light'][data-icon-style='obsidian-titanium'] .hs-lab-glass-icon,
+[data-theme='light'] [data-icon-style='obsidian-titanium'] .hs-tk-glass-svg,
+[data-theme='light'][data-icon-style='obsidian-titanium'] .hs-tk-glass-svg {
+  --hs-icon-bg: linear-gradient(150deg, #334155 0%, #1e293b 58%, #0f172a 100%);
+  --hs-icon-shadow:
+    inset 0 1px 0 rgba(241, 245, 249, 0.52),
+    inset 0 -1px 1px rgba(15, 23, 42, 0.75),
+    0 0 0 1px rgba(71, 85, 105, 0.72),
+    0 2px 6px rgba(15, 23, 42, 0.34);
+  --hs-icon-filter: contrast(1.16) saturate(0.88) brightness(0.98) drop-shadow(0 2px 3px rgba(15, 23, 42, 0.32));
+  --hs-icon-filter-hover: contrast(1.2) saturate(0.98) brightness(1.07) drop-shadow(0 3px 8px rgba(30, 41, 59, 0.42));
+}
+
+/* ==========================================================================
+   Style C: Tactile 3D Miniatures
+   Chunky soft-bevel 3D studio lighting, deeper contact shadow, warm saturation
+   ========================================================================== */
+
+[data-icon-style='tactile-3d'] .hs-glass-icon,
+[data-icon-style='tactile-3d'] .hs-lab-glass-icon,
+[data-icon-style='tactile-3d'] .hs-tk-glass-svg {
+  --hs-icon-sheen-opacity: 1;
+  --hs-icon-rim-opacity: 1;
+  --hs-icon-radius: 30%;
+  --hs-icon-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, rgba(15, 23, 42, 0.22) 100%);
+  --hs-icon-shadow:
+    inset 0 2px 2px rgba(255, 255, 255, 0.45),
+    inset 0 -2px 3px rgba(2, 6, 23, 0.62),
+    0 4px 8px rgba(2, 6, 23, 0.68),
+    0 1px 2px rgba(2, 6, 23, 0.82);
+  --hs-icon-filter: saturate(1.24) contrast(1.06) brightness(1.04) drop-shadow(0 3px 6px rgba(2, 6, 23, 0.62));
+  --hs-icon-filter-hover: saturate(1.3) contrast(1.08) brightness(1.1) drop-shadow(0 6px 12px rgba(2, 6, 23, 0.68));
+  --hs-icon-filter-selected: saturate(1.3) contrast(1.08) brightness(1.08) drop-shadow(0 4px 10px rgba(251, 191, 36, 0.42));
+}
+
+[data-theme='light'] [data-icon-style='tactile-3d'] .hs-glass-icon,
+[data-theme='light'][data-icon-style='tactile-3d'] .hs-glass-icon,
+[data-theme='light'] [data-icon-style='tactile-3d'] .hs-lab-glass-icon,
+[data-theme='light'][data-icon-style='tactile-3d'] .hs-lab-glass-icon,
+[data-theme='light'] [data-icon-style='tactile-3d'] .hs-tk-glass-svg,
+[data-theme='light'][data-icon-style='tactile-3d'] .hs-tk-glass-svg {
+  --hs-icon-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.55) 0%, rgba(148, 163, 184, 0.22) 100%);
+  --hs-icon-shadow:
+    inset 0 2px 2px rgba(255, 255, 255, 0.78),
+    inset 0 -2px 3px rgba(15, 23, 42, 0.34),
+    0 4px 8px rgba(15, 23, 42, 0.28),
+    0 1px 2px rgba(15, 23, 42, 0.38);
+  --hs-icon-filter: saturate(1.22) contrast(1.08) brightness(1.02) drop-shadow(0 3px 5px rgba(15, 23, 42, 0.28));
+  --hs-icon-filter-hover: saturate(1.28) contrast(1.1) brightness(1.07) drop-shadow(0 5px 10px rgba(15, 23, 42, 0.36));
+}
+
+/* ==========================================================================
+   Style D: Luminous Enamel & Cloisonne
+   Deep glossy fired-enamel badge framed by champagne-gold / platinum micro-bezel
+   ========================================================================== */
+
+[data-icon-style='enamel-jewel'] .hs-glass-icon,
+[data-icon-style='enamel-jewel'] .hs-lab-glass-icon,
+[data-icon-style='enamel-jewel'] .hs-tk-glass-svg {
+  --hs-icon-sheen-opacity: 0.92;
+  --hs-icon-rim-opacity: 1;
+  --hs-icon-radius: 28%;
+  --hs-icon-bg: radial-gradient(circle at 35% 25%, rgba(254, 243, 199, 0.16), rgba(15, 23, 42, 0.45));
+  --hs-icon-shadow:
+    inset 0 0 0 1.2px rgba(253, 224, 143, 0.88),
+    0 0 0 1px rgba(217, 164, 65, 0.58),
+    0 3px 8px rgba(2, 6, 23, 0.65);
+  --hs-icon-filter: saturate(1.3) contrast(1.14) brightness(1.02) drop-shadow(0 2px 5px rgba(2, 6, 23, 0.6));
+  --hs-icon-filter-hover: saturate(1.36) contrast(1.16) brightness(1.09) drop-shadow(0 3px 10px rgba(251, 191, 36, 0.44));
+  --hs-icon-filter-selected: saturate(1.36) contrast(1.16) brightness(1.08) drop-shadow(0 0 9px rgba(251, 191, 36, 0.52));
+}
+
+[data-theme='light'] [data-icon-style='enamel-jewel'] .hs-glass-icon,
+[data-theme='light'][data-icon-style='enamel-jewel'] .hs-glass-icon,
+[data-theme='light'] [data-icon-style='enamel-jewel'] .hs-lab-glass-icon,
+[data-theme='light'][data-icon-style='enamel-jewel'] .hs-lab-glass-icon,
+[data-theme='light'] [data-icon-style='enamel-jewel'] .hs-tk-glass-svg,
+[data-theme='light'][data-icon-style='enamel-jewel'] .hs-tk-glass-svg {
+  --hs-icon-bg: radial-gradient(circle at 35% 25%, rgba(255, 251, 235, 0.42), rgba(226, 232, 240, 0.25));
+  --hs-icon-shadow:
+    inset 0 0 0 1.2px rgba(180, 130, 32, 0.86),
+    0 0 0 1px rgba(146, 100, 18, 0.62),
+    0 2px 7px rgba(15, 23, 42, 0.26);
+  --hs-icon-filter: saturate(1.26) contrast(1.15) brightness(1.01) drop-shadow(0 2px 4px rgba(15, 23, 42, 0.24));
+  --hs-icon-filter-hover: saturate(1.32) contrast(1.18) brightness(1.06) drop-shadow(0 3px 9px rgba(180, 130, 32, 0.36));
+}
+
+/* ==========================================================================
+   Style E: Spatial Frosted-Acrylic
+   Airy translucent frosted-glass plate with floating colored ambient glow
+   ========================================================================== */
+
+[data-icon-style='spatial-frosted'] .hs-glass-icon,
+[data-icon-style='spatial-frosted'] .hs-lab-glass-icon,
+[data-icon-style='spatial-frosted'] .hs-tk-glass-svg {
+  --hs-icon-sheen-opacity: 0.78;
+  --hs-icon-rim-opacity: 0.95;
+  --hs-icon-radius: 30%;
+  --hs-icon-bg: rgba(255, 255, 255, 0.12);
+  --hs-icon-backdrop: blur(8px) saturate(1.45);
+  --hs-icon-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.46),
+    0 0 0 1px rgba(255, 255, 255, 0.22),
+    0 4px 12px rgba(56, 189, 248, 0.26);
+  --hs-icon-filter: saturate(1.16) brightness(1.08) drop-shadow(0 3px 9px rgba(99, 102, 241, 0.34));
+  --hs-icon-filter-hover: saturate(1.24) brightness(1.14) drop-shadow(0 5px 14px rgba(56, 189, 248, 0.48));
+  --hs-icon-filter-selected: saturate(1.24) brightness(1.12) drop-shadow(0 0 12px rgba(167, 139, 250, 0.48));
+}
+
+[data-theme='light'] [data-icon-style='spatial-frosted'] .hs-glass-icon,
+[data-theme='light'][data-icon-style='spatial-frosted'] .hs-glass-icon,
+[data-theme='light'] [data-icon-style='spatial-frosted'] .hs-lab-glass-icon,
+[data-theme='light'][data-icon-style='spatial-frosted'] .hs-lab-glass-icon,
+[data-theme='light'] [data-icon-style='spatial-frosted'] .hs-tk-glass-svg,
+[data-theme='light'][data-icon-style='spatial-frosted'] .hs-tk-glass-svg {
+  --hs-icon-bg: rgba(255, 255, 255, 0.62);
+  --hs-icon-backdrop: blur(8px) saturate(1.35);
+  --hs-icon-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 0 0 1px rgba(15, 23, 42, 0.16),
+    0 4px 12px rgba(37, 99, 235, 0.22);
+  --hs-icon-filter: saturate(1.14) contrast(1.05) brightness(1.02) drop-shadow(0 3px 8px rgba(37, 99, 235, 0.24));
+  --hs-icon-filter-hover: saturate(1.22) contrast(1.08) brightness(1.06) drop-shadow(0 5px 12px rgba(37, 99, 235, 0.34));
+}
+
+/* ==========================================================================
+   Style F: Satin-Metallic Vibrant
+   Bold ultra-clean satin-gloss silhouette, crisp 1px top highlight, max contrast
+   ========================================================================== */
+
+[data-icon-style='satin-vibrant'] .hs-glass-icon,
+[data-icon-style='satin-vibrant'] .hs-lab-glass-icon,
+[data-icon-style='satin-vibrant'] .hs-tk-glass-svg {
+  --hs-icon-sheen-opacity: 0.32;
+  --hs-icon-rim-opacity: 0.85;
+  --hs-icon-radius: 24%;
+  --hs-icon-bg: transparent;
+  --hs-icon-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.56),
+    0 0 0 1px rgba(255, 255, 255, 0.16),
+    0 2px 5px rgba(2, 6, 23, 0.52);
+  --hs-icon-filter: contrast(1.2) saturate(1.34) brightness(1.05) drop-shadow(0 1px 3px rgba(2, 6, 23, 0.58));
+  --hs-icon-filter-hover: contrast(1.24) saturate(1.42) brightness(1.1) drop-shadow(0 3px 8px rgba(56, 189, 248, 0.42));
+  --hs-icon-filter-selected: contrast(1.24) saturate(1.4) brightness(1.09) drop-shadow(0 0 8px rgba(251, 191, 36, 0.42));
+}
+
+[data-theme='light'] [data-icon-style='satin-vibrant'] .hs-glass-icon,
+[data-theme='light'][data-icon-style='satin-vibrant'] .hs-glass-icon,
+[data-theme='light'] [data-icon-style='satin-vibrant'] .hs-lab-glass-icon,
+[data-theme='light'][data-icon-style='satin-vibrant'] .hs-lab-glass-icon,
+[data-theme='light'] [data-icon-style='satin-vibrant'] .hs-tk-glass-svg,
+[data-theme='light'][data-icon-style='satin-vibrant'] .hs-tk-glass-svg {
+  --hs-icon-sheen-opacity: 0.28;
+  --hs-icon-rim-opacity: 0.92;
+  --hs-icon-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.82),
+    0 0 0 1px rgba(15, 23, 42, 0.28),
+    0 2px 4px rgba(15, 23, 42, 0.24);
+  --hs-icon-filter: contrast(1.22) saturate(1.32) brightness(1.02) drop-shadow(0 1px 3px rgba(15, 23, 42, 0.28));
+  --hs-icon-filter-hover: contrast(1.26) saturate(1.38) brightness(1.06) drop-shadow(0 3px 8px rgba(29, 78, 216, 0.34));
+}
+
+/* ==========================================================================
+   Harmonized Spacing for Shell Navigation Slots
+   ========================================================================== */
+
 .cgs-ws-tab {
-  gap: 5px;
+  gap: 6px;
 }
 
 .header-breadcrumb .crumb-track {
@@ -80,26 +339,44 @@ a:active > .hs-glass-icon,
 .status-bar .status-link-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
 }
 
 .status-bar .sb-icon {
   margin-right: 2px;
 }
 
+/* ==========================================================================
+   Reduced Motion Compliance (WCAG 2.2)
+   ========================================================================== */
+
 @media (prefers-reduced-motion: reduce) {
   .hs-glass-icon,
+  .hs-lab-glass-icon,
+  .hs-tk-glass-svg,
   .hs-glass-icon .hs-glass-sheen,
   button:hover > .hs-glass-icon,
   button:hover .hs-glass-icon,
+  button:hover .hs-lab-glass-icon,
+  button:hover .hs-tk-glass-svg,
   a:hover > .hs-glass-icon,
   .hs-glass-icon:hover,
   button:active > .hs-glass-icon,
   button:active .hs-glass-icon,
+  button:active .hs-lab-glass-icon,
+  button:active .hs-tk-glass-svg,
   a:active > .hs-glass-icon,
   .hs-glass-icon:active {
     animation: none !important;
     transition: none !important;
     transform: none !important;
   }
+}
+
+[data-reduced-motion='true'] .hs-glass-icon,
+[data-reduced-motion='true'] .hs-lab-glass-icon,
+[data-reduced-motion='true'] .hs-tk-glass-svg {
+  animation: none !important;
+  transition: none !important;
+  transform: none !important;
 }
