@@ -4,6 +4,7 @@ import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 export type RamsesPresetId =
   | 'cosmo_zoom_cgm'
@@ -1047,7 +1048,7 @@ export class RamsesToolkitModal {
         if (data.pymses_available) parts.push(`Pymses ${data.pymses_version ?? ''}`.trim());
         if (data.yt_available) parts.push(`yt ${data.yt_version ?? ''}`.trim());
         pill.textContent = parts.join(' | ');
-        pill.title = data.message;
+        pill.dataset.tooltip = data.message;
       }
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
@@ -1323,7 +1324,7 @@ export class RamsesToolkitModal {
       ctx.fillRect(cx - barW / 2, pad.t + ph - barH, barW, barH);
 
       ctx.fillStyle = pal.muted;
-      ctx.font = '11px monospace';
+      ctx.font = `11px ${UI_MONO}`;
       ctx.textAlign = 'center';
       ctx.fillText(`L${lvl.level}`, cx, h - pad.b + 15);
     });
@@ -1342,7 +1343,7 @@ export class RamsesToolkitModal {
     ctx.stroke();
 
     ctx.fillStyle = pal.text;
-    ctx.font = '11px sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'left';
     ctx.fillText('Blue bars: log₁₀(AMR Cells) | Amber line: Mass Fraction fM(L)', pad.l, 15);
   }
@@ -1398,7 +1399,7 @@ export class RamsesToolkitModal {
     drawSeries((p) => p.t_eff_k, pal.cyan);
 
     ctx.fillStyle = pal.muted;
-    ctx.font = '11px sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('log₁₀(nH / cm⁻³)', pad.l + pw / 2, h - 10);
     ctx.textAlign = 'left';
@@ -1481,7 +1482,7 @@ export class RamsesToolkitModal {
     }
 
     ctx.fillStyle = pal.muted;
-    ctx.font = '11px sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('Log Overdensity s = ln(ρ / ρ₀)', pad.l + pw / 2, h - 10);
     ctx.textAlign = 'left';

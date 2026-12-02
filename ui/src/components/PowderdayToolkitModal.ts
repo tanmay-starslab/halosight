@@ -2,6 +2,7 @@ import { API_BASE } from '../api/client';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
+import { UI_MONO, UI_SANS } from '../utils/typography';
 
 export type PowderdaySnapshotSuite = 'fire2' | 'illustris_tng' | 'gizmo_simba' | 'custom';
 export type PowderdayDustLaw = 'draine_mw' | 'calzetti' | 'smc';
@@ -1048,7 +1049,7 @@ export class PowderdayToolkitModal {
       ctx.lineTo(x, pad.t + ph);
       ctx.stroke();
       ctx.fillStyle = subColor;
-      ctx.font = '11px var(--font-mono)';
+      ctx.font = `11px ${UI_MONO}`;
       ctx.textAlign = 'center';
       ctx.fillText(String(lamTick), x, pad.t + ph + 16);
     }
@@ -1060,7 +1061,7 @@ export class PowderdayToolkitModal {
       ctx.lineTo(pad.l + pw, y);
       ctx.stroke();
       ctx.fillStyle = subColor;
-      ctx.font = '11px var(--font-mono)';
+      ctx.font = `11px ${UI_MONO}`;
       ctx.textAlign = 'right';
       ctx.fillText(String(yt), pad.l - 8, y + 4);
     }
@@ -1082,7 +1083,7 @@ export class PowderdayToolkitModal {
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = light ? '#9a3412' : '#fdba74';
-      ctx.font = '10px var(--font-sans)';
+      ctx.font = `10px ${UI_SANS}`;
       ctx.textAlign = 'center';
       ctx.fillText(lbl, x, pad.t + 12);
     }
@@ -1116,7 +1117,7 @@ export class PowderdayToolkitModal {
 
     // Axis labels
     ctx.fillStyle = textColor;
-    ctx.font = '12px var(--font-sans)';
+    ctx.font = `12px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('Rest Wavelength (um)', pad.l + pw / 2, h - 10);
     ctx.save();
@@ -1133,7 +1134,7 @@ export class PowderdayToolkitModal {
       ['3D Dust + PAH Re-Emission', light ? '#d97706' : '#fb923c'],
     ];
     let lx = pad.l + 10;
-    ctx.font = '11px var(--font-sans)';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'left';
     for (const [label, col] of legend) {
       ctx.fillStyle = col;
@@ -1168,7 +1169,7 @@ export class PowderdayToolkitModal {
       const y0 = topY;
 
       ctx.fillStyle = textColor;
-      ctx.font = 'bold 12px var(--font-sans)';
+      ctx.font = `bold 12px ${UI_SANS}`;
       ctx.textAlign = 'center';
       ctx.fillText(img.instrument, x0 + imgSide / 2, y0 - 10);
 
@@ -1189,7 +1190,7 @@ export class PowderdayToolkitModal {
       ctx.strokeRect(x0, y0, imgSide, imgSide);
 
       ctx.fillStyle = subColor;
-      ctx.font = '11px var(--font-mono)';
+      ctx.font = `11px ${UI_MONO}`;
       ctx.textAlign = 'center';
       ctx.fillText(`m_AB = ${img.ab_mag.toFixed(1)} | ${img.flux_mjy.toFixed(2)} mJy`, x0 + imgSide / 2, y0 + imgSide + 18);
       ctx.fillText(`R50 = ${img.half_light_r_kpc.toFixed(2)} kpc | FoV ${img.fov_kpc.toFixed(1)} kpc`, x0 + imgSide / 2, y0 + imgSide + 34);
@@ -1224,7 +1225,7 @@ export class PowderdayToolkitModal {
       ctx.stroke();
       const tVal = tMax - (i / 5) * (tMax - tMin);
       ctx.fillStyle = light ? '#c2410c' : '#fb923c';
-      ctx.font = '11px var(--font-mono)';
+      ctx.font = `11px ${UI_MONO}`;
       ctx.textAlign = 'right';
       ctx.fillText(`${tVal.toFixed(0)} K`, pad.l - 8, y + 4);
     }
@@ -1256,7 +1257,7 @@ export class PowderdayToolkitModal {
     ctx.setLineDash([]);
 
     ctx.fillStyle = textColor;
-    ctx.font = '12px var(--font-sans)';
+    ctx.font = `12px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('Galactocentric Radius (r / Reff)', pad.l + pw / 2, h - 10);
     ctx.fillStyle = light ? '#c2410c' : '#fb923c';
@@ -1315,10 +1316,10 @@ export class PowderdayToolkitModal {
     ctx.stroke();
 
     ctx.fillStyle = textColor;
-    ctx.font = 'bold 12px var(--font-sans)';
+    ctx.font = `bold 12px ${UI_SANS}`;
     ctx.textAlign = 'left';
     ctx.fillText('Firefly Optical Fit (3500 to 7500 A)', pad.l, 18);
-    ctx.font = '11px var(--font-sans)';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('Rest Wavelength (Angstrom)', pad.l + pw / 2, h - 10);
     ctx.fillStyle = subColor;
@@ -1330,7 +1331,7 @@ export class PowderdayToolkitModal {
     const bx = splitX + 12;
     const bw = w - bx - 16;
     ctx.fillStyle = textColor;
-    ctx.font = 'bold 12px var(--font-sans)';
+    ctx.font = `bold 12px ${UI_SANS}`;
     ctx.textAlign = 'left';
     ctx.fillText('SSP Weights (Light vs Mass)', bx, 18);
 
@@ -1338,7 +1339,7 @@ export class PowderdayToolkitModal {
     ff.ssp_weights.forEach((wt, idx) => {
       const ry = pad.t + idx * rowH;
       ctx.fillStyle = subColor;
-      ctx.font = '10.5px var(--font-sans)';
+      ctx.font = `10.5px ${UI_SANS}`;
       ctx.fillText(wt.label, bx, ry + 11);
 
       const barY = ry + 16;
@@ -1349,7 +1350,7 @@ export class PowderdayToolkitModal {
       ctx.fillRect(bx, barY + 9, Math.max(2, wt.mass_weight * maxBarW), 7);
     });
 
-    ctx.font = '10.5px var(--font-mono)';
+    ctx.font = `10.5px ${UI_MONO}`;
     ctx.fillStyle = light ? '#0284c7' : '#38bdf8';
     ctx.fillText('Blue: Light-Weighted', bx, h - 10);
     ctx.fillStyle = light ? '#c2410c' : '#fb923c';

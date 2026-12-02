@@ -377,11 +377,14 @@ export class UnifiedTooltipController {
     this.installed = true;
     this.installedDoc = document;
     activeControllerByDoc.set(document, this);
+    if (document.documentElement && typeof document.documentElement.setAttribute === 'function') {
+      document.documentElement.setAttribute('data-cgs-unified-tooltip', '1');
+    }
 
     // Deduplicate any stale tooltip surfaces so strictly ONE unified tooltip exists in DOM
     if (typeof document.querySelectorAll === 'function') {
       const existing = document.querySelectorAll(
-        '[data-cgs-tooltip], #cgs-unified-tooltip, #cgs-tooltip',
+        '[data-cgs-tooltip], #cgs-unified-tooltip, #cgs-tooltip, #tip.tip, .tip[role="tooltip"]',
       );
       for (let i = 0; i < existing.length; i++) {
         existing[i].remove();
@@ -873,6 +876,13 @@ export class UnifiedTooltipController {
     this.el = null;
     if (this.installedDoc && activeControllerByDoc.get(this.installedDoc) === this) {
       activeControllerByDoc.delete(this.installedDoc);
+      if (
+        typeof document !== 'undefined' &&
+        document.documentElement &&
+        typeof document.documentElement.removeAttribute === 'function'
+      ) {
+        document.documentElement.removeAttribute('data-cgs-unified-tooltip');
+      }
     }
     this.installedDoc = null;
     this.installed = false;

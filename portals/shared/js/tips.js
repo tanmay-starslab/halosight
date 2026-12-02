@@ -79,10 +79,19 @@ export function popupOpen(el, doc = el.ownerDocument) {
   if (!t) { const hp = el.getAttribute("aria-haspopup"); return !!hp && hp !== "false"; }
   return !t.hidden && (t.classList.contains("pop") || POPUP_ROLES.has(t.getAttribute("role") || ""));
 }
-let API = null;
+let API = null, API_DOC = null;
 
 export function initTips(doc = document) {
-  if (API) return API;
+  const unifiedActive = !!(
+    doc &&
+    (doc.documentElement?.hasAttribute?.("data-cgs-unified-tooltip") ||
+      doc.querySelector?.("[data-cgs-tooltip], #cgs-v3d-unified-tooltip, #cgs-unified-tooltip"))
+  );
+  if (unifiedActive) {
+    doc.querySelectorAll?.("#tip, .tip[role='tooltip']").forEach(n => n.remove());
+    return { show() {}, hide() {}, get current() { return null; }, el: null };
+  }
+  if (API && API_DOC === doc) return API;
   const win = doc.defaultView, body = doc.body;
   const tip = doc.createElement("div"); tip.id = "tip"; tip.className = "tip"; tip.setAttribute("role", "tooltip"); tip.hidden = true;
   const sr = doc.createElement("div"); sr.id = "tips-sr"; sr.hidden = true;
@@ -184,6 +193,7 @@ export function initTips(doc = document) {
   }).observe(body, {subtree: true, childList: true, attributes: true, attributeFilter: ["data-tip", "title"]});
 
   API = {show: (el, mode = "focus") => show(tipFor(el), mode), hide, get current() { return cur ? cur.el : null; }, el: tip};
+  API_DOC = doc;
   win.tngTips = API;
   return API;
 }

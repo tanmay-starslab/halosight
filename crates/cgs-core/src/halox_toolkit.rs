@@ -820,6 +820,24 @@ impl Eh98Params {
     }
 }
 
+/// Scalar top-hat window `W(x)` and its derivative `dW/dx`.
+#[inline]
+fn tophat_window_and_deriv_scalar(x: f64) -> (f64, f64) {
+    if x.abs() < 1.0e-3 {
+        let x2 = x * x;
+        let w = 1.0 - x2 / 10.0 + (x2 * x2) / 280.0;
+        let dw = -x / 5.0 + (x2 * x) / 70.0;
+        (w, dw)
+    } else {
+        let (sx, cx) = x.sin_cos();
+        let x2 = x * x;
+        let x3 = x2 * x;
+        let w = 3.0 * (sx - x * cx) / x3;
+        let dw = 3.0 * ((x2 - 3.0) * sx + 3.0 * x * cx) / (x2 * x2);
+        (w, dw)
+    }
+}
+
 /// Top-hat window `W(x)` and its derivative `dW/dx`.
 fn tophat_window_and_deriv(x: Dual) -> (Dual, Dual) {
     if x.val.abs() < 1.0e-3 {
@@ -844,6 +862,8 @@ struct DualPowerGrid {
     k_grid: Vec<f64>,
     dlnk: f64,
     pk0_grid: Vec<Dual>,
+    /// Precomputed scalar `k^3 * weight * pk0_grid[i].val` for fast f64 quadrature.
+    k3_w_pk_val: Vec<f64>,
     sound_horizon_mpc_h: Dual,
 }
 
@@ -881,13 +901,21 @@ impl DualPowerGrid {
         let sigma8_sq_unnorm = sum_s8 * Dual::constant(dlnk / (2.0 * PI * PI));
         let norm = (c.sigma8 * c.sigma8) / sigma8_sq_unnorm;
 
-        let pk0_grid = raw_pk.into_iter().map(|p| p * norm).collect();
+        let pk0_grid: Vec<Dual> = raw_pk.into_iter().map(|p| p * norm).collect();
+        let k3_w_pk_val: Vec<f64> = (0..K_INT_STEPS)
+            .map(|i| {
+                let k = k_grid[i];
+                let weight = if i == 0 || i == K_INT_STEPS - 1 { 0.5 } else { 1.0 };
+                k * k * k * weight * pk0_grid[i].val
+            })
+            .collect();
         let sound_horizon_mpc_h = eh.s_mpc * c.h;
 
         Self {
             k_grid,
             dlnk,
             pk0_grid,
+            k3_w_pk_val,
             sound_horizon_mpc_h,
         }
     }
@@ -912,6 +940,25 @@ impl DualPowerGrid {
         let sigma0 = var.sqrt();
         // M propto R^3 => d ln R / d ln M = 1/3 => d ln(sigma^-1) / d ln M = -(R / (6 * var)) * dvar/dR
         let dlnsiginv_dlnm = (-(r_mpc_h * dvar_dr) / (Dual::constant(6.0) * var)).abs();
+        (sigma0, dlnsiginv_dlnm)
+    }
+
+    /// Lightweight scalar `f64` evaluation of `(sigma(R, z=0), d ln(sigma^-1) / d ln M)`.
+    fn sigma0_and_dlnsiginv_dlnm_scalar(&self, r_mpc_h: f64) -> (f64, f64) {
+        let mut sum_var = 0.0_f64;
+        let mut sum_dvar_dr = 0.0_f64;
+        for i in 0..K_INT_STEPS {
+            let k = self.k_grid[i];
+            let (w, dw_dx) = tophat_window_and_deriv_scalar(k * r_mpc_h);
+            let k3_p = self.k3_w_pk_val[i];
+            sum_var += k3_p * w * w;
+            sum_dvar_dr += k3_p * (2.0 * k) * w * dw_dx;
+        }
+        let prefactor = self.dlnk / (2.0 * PI * PI);
+        let var = sum_var * prefactor;
+        let dvar_dr = sum_dvar_dr * prefactor;
+        let sigma0 = var.sqrt();
+        let dlnsiginv_dlnm = (-(r_mpc_h * dvar_dr) / (6.0 * var)).abs();
         (sigma0, dlnsiginv_dlnm)
     }
 }
@@ -1241,6 +1288,60 @@ impl DualEvalPass {
         }
     }
 
+    /// Lightweight scalar `(nu, d ln(sigma^-1) / d ln M)` without Dual propagation or HMF/bias work.
+    fn nu_and_dlnsig_scalar(&self, log10_m: f64) -> (f64, f64) {
+        let mass = 10.0_f64.powf(log10_m);
+        let r_l = ((3.0 * mass) / (4.0 * PI * self.rho_m0.val)).cbrt();
+        let (sig0, dlnsig) = self.pk_grid.sigma0_and_dlnsiginv_dlnm_scalar(r_l);
+        let sig_z = sig0 * self.growth_d.val;
+        (DELTA_C / sig_z, dlnsig)
+    }
+
+    /// Lightweight scalar primary HMF `dn/dlnM` without Dual propagation or unused HMF/bias models.
+    fn hmf_primary_scalar(&self, req: &HaloxToolkitRequest, log10_m: f64) -> f64 {
+        let mass = 10.0_f64.powf(log10_m);
+        let r_l = ((3.0 * mass) / (4.0 * PI * self.rho_m0.val)).cbrt();
+        let (sig0, dlnsig) = self.pk_grid.sigma0_and_dlnsiginv_dlnm_scalar(r_l);
+        let sig_z = sig0 * self.growth_d.val;
+        let delta_m_c = Dual::constant(self.delta_m.val);
+        let mult = match req.hmf_model {
+            HaloxHmfModel::Tinker08 => tinker08_f_sigma(Dual::constant(sig_z), delta_m_c, req.redshift).val,
+            HaloxHmfModel::Tinker10 => {
+                let nu_z = DELTA_C / sig_z;
+                tinker10_nu_f_nu(Dual::constant(nu_z), delta_m_c, req.redshift).val
+            }
+        };
+        mult * (self.rho_m0.val / mass) * dlnsig
+    }
+
+    /// Analytic `d/d(sigma_8)` propagation for primary HMF and Tinker+10 bias, exploiting `sigma(R) ∝ sigma_8`.
+    fn sigma8_derivs_from_values(
+        &self,
+        req: &HaloxToolkitRequest,
+        log10_m: f64,
+        sig_z_val: f64,
+        dlnsig_val: f64,
+    ) -> (Dual, Dual) {
+        let mass = Dual::constant(10.0_f64.powf(log10_m));
+        let sig_z = Dual {
+            val: sig_z_val,
+            d: sig_z_val / req.sigma8,
+        };
+        let nu_z = Dual::constant(DELTA_C) / sig_z;
+        let delta_m_c = Dual::constant(self.delta_m.val);
+        let rho_over_m_dlnsig = Dual::constant((self.rho_m0.val / mass.val) * dlnsig_val);
+        let hmf_pri = match req.hmf_model {
+            HaloxHmfModel::Tinker08 => {
+                tinker08_f_sigma(sig_z, delta_m_c, req.redshift) * rho_over_m_dlnsig
+            }
+            HaloxHmfModel::Tinker10 => {
+                tinker10_nu_f_nu(nu_z, delta_m_c, req.redshift) * rho_over_m_dlnsig
+            }
+        };
+        let b10 = tinker10_bias(nu_z, delta_m_c);
+        (hmf_pri, b10)
+    }
+
     /// Integrate `dn/dlnM` from `log10_m_start` deep into the high-mass tail
     /// so cumulative abundances `n(>M)` include halos above the display grid upper limit.
     fn integrate_tail_abundance(&self, req: &HaloxToolkitRequest, log10_m_start: f64) -> f64 {
@@ -1248,19 +1349,11 @@ impl DualEvalPass {
         let n_steps = 64usize;
         let dlogm = (log10_m_end - log10_m_start) / (n_steps as f64);
         let dlnm = dlogm * std::f64::consts::LN_10;
-        let mut prev_y = self
-            .eval_at_log10_mass(req, log10_m_start)
-            .dn_dlnm_primary
-            .val
-            .max(0.0);
+        let mut prev_y = self.hmf_primary_scalar(req, log10_m_start).max(0.0);
         let mut total = 0.0_f64;
         for step in 1..=n_steps {
             let log10_m = log10_m_start + (step as f64) * dlogm;
-            let cur_y = self
-                .eval_at_log10_mass(req, log10_m)
-                .dn_dlnm_primary
-                .val
-                .max(0.0);
+            let cur_y = self.hmf_primary_scalar(req, log10_m).max(0.0);
             total += 0.5 * (prev_y + cur_y) * dlnm;
             prev_y = cur_y;
             if cur_y < 1.0e-35 && total > 0.0 {
@@ -1292,8 +1385,7 @@ impl DualEvalPass {
                 let (nu_val, dlnsig_val) = if iter == 0 {
                     (nu_target, dlnsiginv_target)
                 } else {
-                    let ev = self.eval_at_log10_mass(req, log10_m_200c);
-                    (ev.nu.val, ev.dlnsiginv_dlnm.val)
+                    self.nu_and_dlnsig_scalar(log10_m_200c)
                 };
                 let n_eff = (6.0 * dlnsig_val - 3.0).clamp(-2.8, -0.5);
                 let c200c = concentration_diemer19(nu_val, n_eff);
@@ -1393,9 +1485,8 @@ pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult
         .map(|i| req.log10_m_min + (i as f64) * dlogm)
         .collect();
 
-    // Forward-mode AD pass 1: d / d(sigma_8)
-    let pass_s8 = evaluate_dual_pass(req, &log10_masses, false, true);
-    // Forward-mode AD pass 2: d / d(Omega_m)
+    // Single full forward-mode AD pass for d / d(Omega_m); d / d(sigma_8) is derived
+    // analytically from sigma(R) ∝ sigma_8 without repeating the 256-point sin/cos quadrature.
     let pass_om = evaluate_dual_pass(req, &log10_masses, true, false);
 
     // Growth rate f(z) = d ln D / d ln a via tiny step in z
@@ -1406,32 +1497,36 @@ pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult
         .growth_factor_d((req.redshift - dz).max(0.0))
         .val;
     let span = req.redshift + dz - (req.redshift - dz).max(0.0);
-    let growth_rate_f = if span > 0.0 && pass_s8.growth_d.val > 0.0 {
-        (-(1.0 + req.redshift) * (d_plus - d_minus) / (span * pass_s8.growth_d.val)).clamp(0.0, 1.5)
+    let growth_rate_f = if span > 0.0 && pass_om.growth_d.val > 0.0 {
+        (-(1.0 + req.redshift) * (d_plus - d_minus) / (span * pass_om.growth_d.val)).clamp(0.0, 1.5)
     } else {
-        pass_s8.omega_m_z.val.powf(0.55)
+        pass_om.omega_m_z.val.powf(0.55)
     };
 
     // Cumulative halo abundance n(>M) via trapezoid integration from high M downward,
     // seeded with the converged high-mass tail integral above log10_m_max.
     let dlnm = dlogm * std::f64::consts::LN_10;
     let mut n_gt_m = vec![0.0_f64; n_mass];
-    n_gt_m[n_mass - 1] = pass_s8.integrate_tail_abundance(req, req.log10_m_max);
+    n_gt_m[n_mass - 1] = pass_om.integrate_tail_abundance(req, req.log10_m_max);
     for i in (0..(n_mass - 1)).rev() {
-        let y0 = pass_s8.dn_dlnm_primary[i].val.max(0.0);
-        let y1 = pass_s8.dn_dlnm_primary[i + 1].val.max(0.0);
+        let y0 = pass_om.dn_dlnm_primary[i].val.max(0.0);
+        let y1 = pass_om.dn_dlnm_primary[i + 1].val.max(0.0);
         n_gt_m[i] = n_gt_m[i + 1] + 0.5 * (y0 + y1) * dlnm;
     }
 
     // Build mass_points with mass-definition-consistent concentrations & exact analytic sensitivities
     let mut mass_points = Vec::with_capacity(n_mass);
     for i in 0..n_mass {
-        let hmf_s8 = pass_s8.dn_dlnm_primary[i];
         let hmf_om = pass_om.dn_dlnm_primary[i];
-        let bias_s8 = pass_s8.bias_t10[i];
         let bias_om = pass_om.bias_t10[i];
+        let (hmf_s8, bias_s8) = pass_om.sigma8_derivs_from_values(
+            req,
+            log10_masses[i],
+            pass_om.sigma_m[i].val,
+            pass_om.dlnsiginv_dlnm[i].val,
+        );
 
-        let hmf_val = hmf_s8.val.max(1.0e-30);
+        let hmf_val = hmf_om.val.max(1.0e-30);
         let dln_hmf_dsigma8 = if hmf_s8.val > 1.0e-290 {
             sanitize_finite(hmf_s8.d / hmf_s8.val, 0.0)
         } else {
@@ -1453,25 +1548,25 @@ pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult
             0.0
         };
 
-        let (c_d19, c_d14, c_primary) = pass_s8.concentrations_for_mdef(
+        let (c_d19, c_d14, c_primary) = pass_om.concentrations_for_mdef(
             req,
             log10_masses[i],
-            pass_s8.nu[i].val,
-            pass_s8.dlnsiginv_dlnm[i].val,
+            pass_om.nu[i].val,
+            pass_om.dlnsiginv_dlnm[i].val,
         );
 
         mass_points.push(HaloxMassPoint {
             log10_mass: log10_masses[i],
-            r_lagrangian_mpc_h: sanitize_finite(pass_s8.r_lag[i].val, 0.0),
-            sigma_m: sanitize_finite(pass_s8.sigma_m[i].val, 0.0),
-            nu: sanitize_finite(pass_s8.nu[i].val, 0.0),
-            dlnsigma_inv_dlnm: sanitize_finite(pass_s8.dlnsiginv_dlnm[i].val, 0.0),
-            dn_dlnm_tinker08: sanitize_finite(pass_s8.dn_dlnm_t08[i].val.max(0.0), 0.0),
-            dn_dlnm_tinker10: sanitize_finite(pass_s8.dn_dlnm_t10[i].val.max(0.0), 0.0),
-            dn_dlnm_primary: sanitize_finite(hmf_s8.val.max(0.0), 0.0),
+            r_lagrangian_mpc_h: sanitize_finite(pass_om.r_lag[i].val, 0.0),
+            sigma_m: sanitize_finite(pass_om.sigma_m[i].val, 0.0),
+            nu: sanitize_finite(pass_om.nu[i].val, 0.0),
+            dlnsigma_inv_dlnm: sanitize_finite(pass_om.dlnsiginv_dlnm[i].val, 0.0),
+            dn_dlnm_tinker08: sanitize_finite(pass_om.dn_dlnm_t08[i].val.max(0.0), 0.0),
+            dn_dlnm_tinker10: sanitize_finite(pass_om.dn_dlnm_t10[i].val.max(0.0), 0.0),
+            dn_dlnm_primary: sanitize_finite(hmf_om.val.max(0.0), 0.0),
             log10_dn_dlnm_primary: sanitize_finite(hmf_val.log10(), -30.0),
             n_gt_m_primary: sanitize_finite(n_gt_m[i].max(0.0), 0.0),
-            bias_tinker10: sanitize_finite(bias_s8.val, 1.0),
+            bias_tinker10: sanitize_finite(bias_om.val, 1.0),
             c_diemer19: sanitize_finite(c_d19, 4.0),
             c_dutton14: sanitize_finite(c_d14, 4.0),
             c_primary: sanitize_finite(c_primary, 4.0),
@@ -1482,27 +1577,31 @@ pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult
         });
     }
 
-    // Evaluate linear matter power spectrum P(k, z) on a clean log-spaced k grid [1e-3, 10] h/Mpc
+    // Evaluate linear matter power spectrum P(k, z) on a clean log-spaced k grid [1e-3, 10] h/Mpc.
+    // Reuse pass_om.pk_grid for the active BAO/no-wiggle mode and build only the complementary grid.
     let eh_plain = Eh98Params::new(&cosmo_plain);
-    let pk_grid_bao = DualPowerGrid::build(&cosmo_plain, true);
-    let pk_grid_nw = DualPowerGrid::build(&cosmo_plain, false);
-    // Compute ratio at k=1e-4 to match normalization of no-wiggle to sigma8
-    let d2 = pass_s8.growth_d.val * pass_s8.growth_d.val;
+    let pk_grid_other = DualPowerGrid::build(&cosmo_plain, !req.include_bao);
+    let (pk_grid_bao, pk_grid_nw) = if req.include_bao {
+        (&pass_om.pk_grid, &pk_grid_other)
+    } else {
+        (&pk_grid_other, &pass_om.pk_grid)
+    };
+    let k0 = pk_grid_bao.k_grid[0];
+    let k0_ns = k0.powf(req.n_s);
+    let norm_bao = pk_grid_bao.pk0_grid[0].val / (k0_ns * eh_plain.transfer_bao(k0).val.powi(2));
+    let norm_nw =
+        pk_grid_nw.pk0_grid[0].val / (k0_ns * eh_plain.transfer_no_wiggle(k0).val.powi(2));
+    let d2 = pass_om.growth_d.val * pass_om.growth_d.val;
     let n_k = 72usize;
     let mut power_spectrum = Vec::with_capacity(n_k);
     for i in 0..n_k {
         let log10_k = -3.0 + (i as f64) * (4.0 / ((n_k - 1) as f64));
         let k = 10.0_f64.powf(log10_k);
-        // Interpolate from pk_grid_bao/nw using log-k index or direct evaluation
+        let k_ns_d2 = k.powf(req.n_s) * d2;
         let t_bao = eh_plain.transfer_bao(k).val;
         let t_nw = eh_plain.transfer_no_wiggle(k).val;
-        let k0 = pk_grid_bao.k_grid[0];
-        let norm_bao = pk_grid_bao.pk0_grid[0].val
-            / (k0.powf(req.n_s) * eh_plain.transfer_bao(k0).val.powi(2));
-        let norm_nw = pk_grid_nw.pk0_grid[0].val
-            / (k0.powf(req.n_s) * eh_plain.transfer_no_wiggle(k0).val.powi(2));
-        let pk_bao_z = (norm_bao * k.powf(req.n_s) * t_bao * t_bao * d2).max(1.0e-30);
-        let pk_nw_z = (norm_nw * k.powf(req.n_s) * t_nw * t_nw * d2).max(1.0e-30);
+        let pk_bao_z = (norm_bao * k_ns_d2 * t_bao * t_bao).max(1.0e-30);
+        let pk_nw_z = (norm_nw * k_ns_d2 * t_nw * t_nw).max(1.0e-30);
         let pk_z = if req.include_bao { pk_bao_z } else { pk_nw_z };
         let delta2_k = k * k * k * pk_z / (2.0 * PI * PI);
         power_spectrum.push(HaloxPowerSpectrumPoint {
@@ -1528,20 +1627,22 @@ pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult
 
     // Evaluate fixed 10^14 Msun/h diagnostics directly at log10(M) = 14.0,
     // independent of the user's display mass grid [log10_m_min, log10_m_max].
-    let eval_1e14_s8 = pass_s8.eval_at_log10_mass(req, 14.0);
     let eval_1e14_om = pass_om.eval_at_log10_mass(req, 14.0);
-    let n_gt_1e14 = pass_s8.integrate_tail_abundance(req, 14.0);
-    let (_, _, c_at_1e14) = pass_s8.concentrations_for_mdef(
+    let (hmf_1e14_s8, _) = pass_om.sigma8_derivs_from_values(
         req,
         14.0,
-        eval_1e14_s8.nu.val,
-        eval_1e14_s8.dlnsiginv_dlnm.val,
+        eval_1e14_om.sigma_m.val,
+        eval_1e14_om.dlnsiginv_dlnm.val,
     );
-    let dln_hmf_dsigma8_at_1e14 = if eval_1e14_s8.dn_dlnm_primary.val > 1.0e-290 {
-        sanitize_finite(
-            eval_1e14_s8.dn_dlnm_primary.d / eval_1e14_s8.dn_dlnm_primary.val,
-            0.0,
-        )
+    let n_gt_1e14 = pass_om.integrate_tail_abundance(req, 14.0);
+    let (_, _, c_at_1e14) = pass_om.concentrations_for_mdef(
+        req,
+        14.0,
+        eval_1e14_om.nu.val,
+        eval_1e14_om.dlnsiginv_dlnm.val,
+    );
+    let dln_hmf_dsigma8_at_1e14 = if hmf_1e14_s8.val > 1.0e-290 {
+        sanitize_finite(hmf_1e14_s8.d / hmf_1e14_s8.val, 0.0)
     } else {
         0.0
     };
@@ -1555,20 +1656,20 @@ pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult
     };
 
     let summary = HaloxSummary {
-        e_z: sanitize_finite(pass_s8.e_z.val, 1.0),
-        omega_m_z: sanitize_finite(pass_s8.omega_m_z.val, req.omega_m),
-        growth_factor_d: sanitize_finite(pass_s8.growth_d.val, 1.0),
+        e_z: sanitize_finite(pass_om.e_z.val, 1.0),
+        omega_m_z: sanitize_finite(pass_om.omega_m_z.val, req.omega_m),
+        growth_factor_d: sanitize_finite(pass_om.growth_d.val, 1.0),
         growth_rate_f: sanitize_finite(growth_rate_f, 0.5),
-        rho_m0_h2_msun_mpc3: sanitize_finite(pass_s8.rho_m0.val, req.omega_m * RHO_CRIT_0),
-        delta_m_effective: sanitize_finite(pass_s8.delta_m.val, 200.0),
+        rho_m0_h2_msun_mpc3: sanitize_finite(pass_om.rho_m0.val, req.omega_m * RHO_CRIT_0),
+        delta_m_effective: sanitize_finite(pass_om.delta_m.val, 200.0),
         s8_parameter: sanitize_finite(req.sigma8 * (req.omega_m / 0.3).sqrt(), 0.8),
         m_star_log10: sanitize_finite(m_star_log10, 12.5),
         n_gt_1e14_h3_mpc3: sanitize_finite(n_gt_1e14.max(0.0), 0.0),
-        bias_at_1e14: sanitize_finite(eval_1e14_s8.bias_t10.val, 1.0),
+        bias_at_1e14: sanitize_finite(eval_1e14_om.bias_t10.val, 1.0),
         c_at_1e14: sanitize_finite(c_at_1e14, 4.0),
         dln_hmf_dsigma8_at_1e14,
         dln_hmf_domega_m_at_1e14,
-        sound_horizon_mpc_h: sanitize_finite(pass_s8.pk_grid.sound_horizon_mpc_h.val, 100.0),
+        sound_horizon_mpc_h: sanitize_finite(pass_om.pk_grid.sound_horizon_mpc_h.val, 100.0),
     };
 
     let run_halox_py = generate_run_halox_py(req);
@@ -2054,5 +2155,49 @@ mod tests {
             (r1.summary.dln_hmf_domega_m_at_1e14 - r2.summary.dln_hmf_domega_m_at_1e14).abs()
                 < 1.0e-10
         );
+    }
+
+    #[test]
+    fn perf_b19_scalar_quadrature_and_analytic_sigma8_derivs_parity() {
+        let req = HaloxToolkitRequest {
+            mdef: HaloxMassDef::M200m,
+            ..Default::default()
+        };
+        let masses = vec![11.5, 13.0, 14.2];
+        let pass_om = evaluate_dual_pass(&req, &masses, true, false);
+        let pass_s8_ref = evaluate_dual_pass(&req, &masses, false, true);
+
+        for (i, &lm) in masses.iter().enumerate() {
+            // Scalar (nu, dlnsig) matches Dual pass values
+            let (nu_s, dlnsig_s) = pass_om.nu_and_dlnsig_scalar(lm);
+            assert!((nu_s - pass_om.nu[i].val).abs() < 1.0e-12);
+            assert!((dlnsig_s - pass_om.dlnsiginv_dlnm[i].val).abs() < 1.0e-12);
+
+            // Scalar primary HMF matches Dual pass values
+            let hmf_s = pass_om.hmf_primary_scalar(&req, lm);
+            assert!((hmf_s - pass_om.dn_dlnm_primary[i].val).abs() <= 1.0e-12 * hmf_s.abs().max(1.0e-30));
+
+            // Analytic sigma8 derivatives match full Dual pass_s8_ref
+            let (hmf_s8, bias_s8) = pass_om.sigma8_derivs_from_values(
+                &req,
+                lm,
+                pass_om.sigma_m[i].val,
+                pass_om.dlnsiginv_dlnm[i].val,
+            );
+            let ref_hmf = pass_s8_ref.dn_dlnm_primary[i];
+            let ref_bias = pass_s8_ref.bias_t10[i];
+            assert!(
+                (hmf_s8.d - ref_hmf.d).abs() <= 1.0e-11 * ref_hmf.d.abs().max(1.0e-30),
+                "d(hmf)/dsigma8 mismatch at log10M={lm}: got {}, ref {}",
+                hmf_s8.d,
+                ref_hmf.d
+            );
+            assert!(
+                (bias_s8.d - ref_bias.d).abs() <= 1.0e-11 * ref_bias.d.abs().max(1.0e-12),
+                "d(bias)/dsigma8 mismatch at log10M={lm}: got {}, ref {}",
+                bias_s8.d,
+                ref_bias.d
+            );
+        }
     }
 }

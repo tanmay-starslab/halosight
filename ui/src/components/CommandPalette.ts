@@ -206,11 +206,13 @@ export interface CommandPaletteActions {
   onOpenPianistpyToolkit?: () => void;
   onOpenAgamaToolkit?: () => void;
   onOpenLinetoolsToolkit?: () => void;
+  onOpenRascasToolkit?: () => void;
   onOpenSmartToolkit?: () => void;
   onOpenThorToolkit?: () => void;
   onOpenGizmoFireToolkit?: () => void;
   onOpenHalotoolsToolkit?: () => void;
   onOpenHaloxToolkit?: () => void;
+  onOpenDspsToolkit?: () => void;
   onOpenPowderdayToolkit?: () => void;
   onOpenGrizliToolkit?: () => void;
   onOpenLenstronomyToolkit?: () => void;
@@ -1170,6 +1172,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'RASCAS / COLT Resonant-Line MCRT & Mock IFU',
+      'Dual-Engine Toolkit — Michel-Dansac+20 / Smith+15 Lyα, Mg II, C IV CGM halos, MUSE/KCWI cubes, moment maps & f_esc',
+      'rascas colt mcrt lya lyman alpha mgii civ muse kcwi ifu cube moment map escape fraction cgm halo',
+      31,
+      () => this.extraActions.onOpenRascasToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'SMART JWST RT-SED MCMC Fitter',
       'Dual-Engine Toolkit — Radiative-transfer starburst, AGN torus, and cirrus-host Bayesian MCMC SED fitting across z = 0..15',
       'smart jwst nircam miri alma hst radiative transfer sed mcmc agn torus starburst cirrus silicate cygnus',
@@ -1211,6 +1222,15 @@ export class CommandPalette {
       'halox jax autodiff toolkit dual engine hmf tinker08 tinker10 bias concentration diemer19 dutton14 sigma8 omega_m sensitivity',
       31,
       () => this.extraActions.onOpenHaloxToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'DSPS / Diffstar Differentiable SPS Toolkit',
+      'Dual-Engine Toolkit — Diffstar SFH(t), SSP convolution, Calzetti/Charlot-Fall dust, JWST/HST/SDSS/LSST AB photometry & analytic gradients',
+      'dsps diffstar jax autodiff toolkit dual engine sps sed sfh dust calzetti charlot fall jwst hst sdss lsst photometry quenching',
+      31,
+      () => this.extraActions.onOpenDspsToolkit?.(),
     );
     this.pushItem(
       items,

@@ -506,6 +506,18 @@ export class ProspectorToolkitModal {
     this.domInitialized = true;
     const overlay = this.el;
 
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.head && !document.getElementById('cgs-prospector-responsive-styles')) {
+      const style = document.createElement('style');
+      style.id = 'cgs-prospector-responsive-styles';
+      style.textContent = `
+        @media (max-width: 1024px) {
+          .prospector-layout { grid-template-columns: 1fr !important; overflow-y: auto; }
+          .prospector-sidebar { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
+          .prospector-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+        }
+      `;
+      document.head.appendChild(style);
+    }
     overlay.innerHTML = `
       <div class="modal-card prospector-modal-card">
         <div class="modal-header prospector-modal-header">
@@ -514,9 +526,9 @@ export class ProspectorToolkitModal {
             <span class="prospector-subtitle prospector-bridge-badge">Native Rust FSPS Engine (Export run_prospector.py for dynesty)</span>
           </div>
           <div class="prospector-header-actions">
-            <button type="button" class="btn-secondary prospector-btn-copy-py" title="Copy canonical run_prospector.py">Copy run_prospector.py</button>
-            <button type="button" class="btn-secondary prospector-btn-dl-py" title="Download canonical run_prospector.py">Download .py</button>
-            <button type="button" class="btn-secondary prospector-btn-popout" title="Open in full-window tab">Pop Out</button>
+            <button type="button" class="btn-secondary prospector-btn-copy-py" data-tooltip="Copy canonical run_prospector.py">Copy run_prospector.py</button>
+            <button type="button" class="btn-secondary prospector-btn-dl-py" data-tooltip="Download canonical run_prospector.py">Download .py</button>
+            <button type="button" class="btn-secondary prospector-btn-popout" data-tooltip="Open in full-window tab">Pop Out</button>
             <button type="button" class="modal-close prospector-btn-close" aria-label="Close Prospector Studio">&times;</button>
           </div>
         </div>
