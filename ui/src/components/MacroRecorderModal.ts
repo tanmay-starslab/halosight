@@ -1790,11 +1790,14 @@ export class MacroRecorderModal {
       }
     } finally {
       const wasAborted = ctrl.signal.aborted;
-      if (this.replayAbortCtrl === ctrl) this.replayAbortCtrl = null;
-      macroStore.setReplayingStepId(null);
-      if (wasRecording && !wasAborted && this.openState) macroStore.start();
-      this.replaying = false;
-      this.setReplayButtonActive(false);
+      const ownsReplay = this.replayAbortCtrl === ctrl;
+      if (ownsReplay) {
+        this.replayAbortCtrl = null;
+        macroStore.setReplayingStepId(null);
+        if (wasRecording && !wasAborted && this.openState) macroStore.start();
+        this.replaying = false;
+        this.setReplayButtonActive(false);
+      }
     }
   }
 }

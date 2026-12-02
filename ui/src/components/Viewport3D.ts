@@ -385,7 +385,7 @@ export class Viewport3D {
   private mountedKey = '';
   private activeLoadId = 0;
   private iframeReady = false;
-  private readonly readyWaiters = new Set<() => void>();
+  private readonly readyWaiters = new Set<(ok: boolean) => void>();
   private reloadTimer: number | null = null;
   private ignoreNextRaySync = false;
   private ignoreNextOrbitSync = false;
@@ -1198,7 +1198,7 @@ export class Viewport3D {
     } else if (msg.type === 'cgs-unified3d-ready' || msg.type === 'cgs-local3d-ready') {
       this.iframeReady = true;
       for (const resolve of this.readyWaiters) {
-        resolve();
+        resolve(true);
       }
       this.readyWaiters.clear();
       this.voronoiCapable = Boolean(msg.voronoiCapable);
@@ -1666,7 +1666,7 @@ export class Viewport3D {
     this.loadingChipEl?.remove();
     this.loadingChipEl = null;
     for (const resolve of this.readyWaiters) {
-      resolve();
+      resolve(false);
     }
     this.readyWaiters.clear();
     this.unsubscribe();
@@ -1688,7 +1688,7 @@ export class Viewport3D {
         signal?.removeEventListener('abort', onAbort);
         resolve(ok);
       };
-      const onReady = () => done(true);
+      const onReady = (ok: boolean) => done(ok);
       const onAbort = () => done(false);
       const timer = window.setTimeout(() => done(false), Math.max(100, timeoutMs));
       this.readyWaiters.add(onReady);

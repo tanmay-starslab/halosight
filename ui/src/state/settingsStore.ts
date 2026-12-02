@@ -1493,7 +1493,11 @@ function readPersistedSettings(): Partial<StudioSettings> {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
     const payload =
       parsed.settings && typeof parsed.settings === 'object' && !Array.isArray(parsed.settings)
-        ? (parsed.settings as Record<string, unknown>)
+        ? {
+            ...(parsed.settings as Record<string, unknown>),
+            ...(parsed.schema !== undefined ? { schema: parsed.schema } : {}),
+            ...(parsed.schemaVersion !== undefined ? { schemaVersion: parsed.schemaVersion } : {}),
+          }
         : parsed;
     return sanitizeSettingsPatch(migratePersistedSettings(payload));
   } catch {
@@ -2005,8 +2009,8 @@ export class SettingsStore {
   }
 
   private persist(): boolean {
-    if (typeof localStorage === 'undefined') return true;
     try {
+      if (typeof localStorage === 'undefined') return true;
       localStorage.setItem(
         SETTINGS_STORAGE_KEY,
         JSON.stringify({

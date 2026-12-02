@@ -468,15 +468,15 @@ export class StudioStore {
       colorblindSafe: this.state.colorblindSafe,
     };
 
-    if (typeof localStorage !== 'undefined') {
-      try {
+    try {
+      if (typeof localStorage !== 'undefined') {
         localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(payload));
         localStorage.setItem(UI_MODE_STORAGE_KEY, this.state.uiMode);
         localStorage.setItem(LEGACY_THEME_KEY, this.state.theme);
-      } catch (err) {
-        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
-          console.warn('[StudioStore] Failed to persist workspace state to localStorage:', err);
-        }
+      }
+    } catch (err) {
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('[StudioStore] Failed to persist workspace state to localStorage:', err);
       }
     }
 

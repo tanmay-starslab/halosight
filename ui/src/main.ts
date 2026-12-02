@@ -2260,7 +2260,8 @@ function bootstrap(): void {
     const changed = target.id !== store.get().activeObject.id;
     store.selectObject(target);
     if (changed) {
-      await viewport.waitForReady(8000, signal);
+      const ready = await viewport.waitForReady(8000, signal);
+      if (!ready) return false;
     }
     return !signal?.aborted;
   };
@@ -2353,9 +2354,15 @@ function bootstrap(): void {
       case 'cast_sightline': {
         if (k.object_id) {
           const targetObj = findReplayObject(k.object_id);
-          if (targetObj && targetObj.id !== store.get().activeObject.id) {
-            await selectAndAwaitObject(targetObj, signal);
-            if (signal?.aborted) return { applied: false, detail: 'Cancelled' };
+          if (!targetObj) {
+            return { applied: false, detail: `Object "${k.object_id}" not found` };
+          }
+          const ok = await selectAndAwaitObject(targetObj, signal);
+          if (!ok) {
+            return {
+              applied: false,
+              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" failed to load`,
+            };
           }
         }
         const obj = store.get().activeObject;
@@ -2388,16 +2395,26 @@ function bootstrap(): void {
       }
       case 'compute_radial_profiles': {
         if (k.object_id) {
-          await selectAndAwaitObject(findReplayObject(k.object_id), signal);
-          if (signal?.aborted) return { applied: false, detail: 'Cancelled' };
+          const ok = await selectAndAwaitObject(findReplayObject(k.object_id), signal);
+          if (!ok) {
+            return {
+              applied: false,
+              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" unavailable`,
+            };
+          }
         }
         setActiveRightTab(spectra.el, 'analysis');
         return { applied: true, detail: `${k.n_bins} shells` };
       }
       case 'compute_galaxy_props': {
         if (k.object_id) {
-          await selectAndAwaitObject(findReplayObject(k.object_id), signal);
-          if (signal?.aborted) return { applied: false, detail: 'Cancelled' };
+          const ok = await selectAndAwaitObject(findReplayObject(k.object_id), signal);
+          if (!ok) {
+            return {
+              applied: false,
+              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" unavailable`,
+            };
+          }
         }
         openDiskIsmLab();
         return { applied: true };
@@ -2408,16 +2425,26 @@ function bootstrap(): void {
       }
       case 'run_outflow_analysis': {
         if (k.object_id) {
-          await selectAndAwaitObject(findReplayObject(k.object_id), signal);
-          if (signal?.aborted) return { applied: false, detail: 'Cancelled' };
+          const ok = await selectAndAwaitObject(findReplayObject(k.object_id), signal);
+          if (!ok) {
+            return {
+              applied: false,
+              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" unavailable`,
+            };
+          }
         }
         openOutflowsLab();
         return { applied: true };
       }
       case 'run_dm_halo_fit': {
         if (k.object_id) {
-          await selectAndAwaitObject(findReplayObject(k.object_id), signal);
-          if (signal?.aborted) return { applied: false, detail: 'Cancelled' };
+          const ok = await selectAndAwaitObject(findReplayObject(k.object_id), signal);
+          if (!ok) {
+            return {
+              applied: false,
+              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" unavailable`,
+            };
+          }
         }
         openDmHaloLab();
         return { applied: true, detail: k.profile_model };
@@ -2428,8 +2455,13 @@ function bootstrap(): void {
       }
       case 'run_mhd_topology': {
         if (k.object_id) {
-          await selectAndAwaitObject(findReplayObject(k.object_id), signal);
-          if (signal?.aborted) return { applied: false, detail: 'Cancelled' };
+          const ok = await selectAndAwaitObject(findReplayObject(k.object_id), signal);
+          if (!ok) {
+            return {
+              applied: false,
+              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" unavailable`,
+            };
+          }
         }
         openMhdTopology();
         return { applied: true };

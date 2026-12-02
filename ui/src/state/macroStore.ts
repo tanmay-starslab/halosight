@@ -603,7 +603,7 @@ export function describeMacroStep(step: MacroStep): string {
     case 'set_camera':
       return k.preset
         ? `preset=${k.preset}${k.projection ? ` / ${k.projection}` : ''}`
-        : `az=${Math.round(k.azimuth_deg ?? 0)} deg el=${Math.round(k.elevation_deg ?? 0)} deg`;
+        : `az=${isFiniteNum(k.azimuth_deg) ? Math.round(k.azimuth_deg) : 0} deg el=${isFiniteNum(k.elevation_deg) ? Math.round(k.elevation_deg) : 0} deg`;
     case 'set_rendering':
       return `${k.render_mode} | ${k.field}${k.colormap ? ` | ${k.colormap}` : ''}`;
     case 'cast_sightline':
@@ -623,7 +623,7 @@ export function describeMacroStep(step: MacroStep): string {
     case 'run_igm_p1d':
       return `z=${isFiniteNum(k.redshift) ? k.redshift.toFixed(2) : '0.00'} | ${isFiniteNum(k.n_skewers) ? k.n_skewers : 0} skewers`;
     case 'run_mhd_topology':
-      return `${k.field} | ${k.grid_size}^3${k.compute_rm ? ' + RM' : ''}`;
+      return `${k.field} | ${isFiniteNum(k.grid_size) ? k.grid_size : 0}^3${k.compute_rm ? ' + RM' : ''}`;
     case 'export_fits':
       return `${k.kind} -> ${k.output_path}`;
     case 'export_votable':
