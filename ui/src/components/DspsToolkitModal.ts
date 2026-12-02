@@ -3,6 +3,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
+import { UI_MONO, UI_SANS } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
 
 export type DspsDustLawKind = 'calzetti' | 'charlot_fall';
@@ -1098,7 +1099,7 @@ export class DspsToolkitModal {
       const xv = xMin + (i / 4) * (xMax - xMin);
       const yv = yMax - (i / 4) * (yMax - yMin);
       ctx.fillStyle = palette.muted;
-      ctx.font = '11px var(--font-mono)';
+      ctx.font = `11px ${UI_MONO}`;
       ctx.textAlign = 'center';
       ctx.fillText(xv.toFixed(2), gx, pad.top + ph + 16);
       ctx.textAlign = 'right';
@@ -1109,7 +1110,7 @@ export class DspsToolkitModal {
     ctx.strokeRect(pad.left, pad.top, pw, ph);
 
     ctx.fillStyle = palette.text;
-    ctx.font = '600 11.5px var(--font-sans)';
+    ctx.font = `600 11.5px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText(xLabel, pad.left + pw / 2, pad.top + ph + 33);
 
@@ -1182,13 +1183,13 @@ export class DspsToolkitModal {
       ctx.stroke();
       ctx.restore();
       ctx.fillStyle = palette.c3;
-      ctx.font = '600 11px var(--font-sans)';
+      ctx.font = `600 11px ${UI_SANS}`;
       ctx.textAlign = 'left';
       ctx.fillText(`t_quench = ${res.t_quench_gyr.toFixed(1)} Gyr`, Math.min(qx + 5, pad.left + pw - 110), pad.top + 16);
     }
 
     // Legend
-    ctx.font = '600 11px var(--font-sans)';
+    ctx.font = `600 11px ${UI_SANS}`;
     ctx.textAlign = 'left';
     ctx.fillStyle = palette.c1;
     ctx.fillText('Actual SFH(t)', pad.left + 10, pad.top + 15);
@@ -1277,7 +1278,7 @@ export class DspsToolkitModal {
       ctx.fill();
     }
 
-    ctx.font = '600 11px var(--font-sans)';
+    ctx.font = `600 11px ${UI_SANS}`;
     ctx.textAlign = 'left';
     ctx.fillStyle = palette.c1;
     ctx.fillText('Attenuated SED', pad.left + 10, pad.top + 15);
@@ -1357,7 +1358,7 @@ export class DspsToolkitModal {
       });
       ctx.stroke();
       ctx.fillStyle = s.color;
-      ctx.font = '600 11px var(--font-sans)';
+      ctx.font = `600 11px ${UI_SANS}`;
       ctx.textAlign = 'left';
       ctx.fillText(s.label, pad.left + 10 + sIdx * 135, pad.top + 15);
     });
