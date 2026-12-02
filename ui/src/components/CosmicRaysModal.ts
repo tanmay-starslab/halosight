@@ -224,7 +224,7 @@ function ensureCosmicRaysStyles(): void {
   style.id = STYLE_ID;
   style.textContent = `
     .cr-backdrop {
-      z-index: 96;
+      z-index: var(--z-modal, 200);
     }
     .cr-card {
       width: min(97vw, 1380px);

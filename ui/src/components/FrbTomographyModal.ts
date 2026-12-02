@@ -254,7 +254,7 @@ function ensureStyles(): void {
     .frb-backdrop {
       align-items: center;
       padding: 12px;
-      z-index: 1094;
+      z-index: var(--z-modal, 200);
     }
     .frb-card {
       width: min(1340px, calc(100vw - 24px));

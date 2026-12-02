@@ -145,7 +145,7 @@ function ensureGalfitStyles(): void {
       align-items: center;
       justify-content: center;
       padding: 14px;
-      z-index: 1090;
+      z-index: var(--z-modal, 200);
     }
     .gf-backdrop.gf-fullwindow {
       padding: 0;

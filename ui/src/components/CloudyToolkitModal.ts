@@ -132,7 +132,7 @@ function ensureStyles(): void {
 .cloudy-tk-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 100;
+  z-index: var(--z-modal, 200);
   display: none;
   align-items: center;
   justify-content: center;
