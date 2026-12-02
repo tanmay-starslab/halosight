@@ -253,7 +253,7 @@ const smoothPasses = k => SMOOTH[k] || null;
 let smoothW = null, smoothN = 0; const smoothP = new Map();
 function smoothAsync(q, n, vmin, vmax, passes, ch = 1) {
   try { if (!smoothW) { smoothW = new Worker(new URL("./smooth_worker.js", import.meta.url), {type: "module"});
-      smoothW.onmessage = ev => { const p = smoothP.get(ev.data.id); smoothP.delete(ev.data.id); if (p) ev.data.error ? p[1](new Error(ev.data.error)) : p[0](ev.data.q); };
+      smoothW.onmessage = ev => { const p = smoothP.get(ev.data.id); smoothP.delete(ev.data.id); if (p) ev.data.error ? p[1](Object.assign(new Error(ev.data.error), {q: ev.data.q})) : p[0](ev.data.q); };
       smoothW.onerror = () => { for (const [, p] of smoothP) p[1](new Error("smoothing worker failed")); smoothP.clear(); smoothW = null; }; }
     const id = ++smoothN; return new Promise((res, rej) => { smoothP.set(id, [res, rej]); smoothW.postMessage({id, q, n, vmin, vmax, passes, ch}, [q.buffer]); });
   } catch { return Promise.resolve(q); } }   // fix-ui FE-10: no worker -> show the cube unsmoothed rather than block the main thread for seconds
@@ -932,8 +932,9 @@ vec3 starAt(vec3 p, int l) {`)
     g.setAttribute("side", new T.BufferAttribute(new Float32Array([1, -1, -1, 1]), 1));   // b's side flips: its "other" is a
     g.setIndex([0, 1, 2, 1, 3, 2]); return g;
   }
-  function selUniforms() { const v = new T.Vector2(); renderer.getDrawingBufferSize(v); const pr = renderer.getPixelRatio();
-    selU.uRes.value.set(v.x / 2, v.y / 2); selU.uPx.value = SEL_PX * pr / 2; selU.uDot.value = 7 * pr; }
+  const _selSize = new T.Vector2();
+  function selUniforms() { renderer.getDrawingBufferSize(_selSize); const pr = renderer.getPixelRatio();
+    selU.uRes.value.set(_selSize.x / 2, _selSize.y / 2); selU.uPx.value = SEL_PX * pr / 2; selU.uDot.value = 7 * pr; }
   const OPA = {lib: 0.14, gen: 0.35, cust: 0.55};
   const hasEnds = e => !!e && Array.isArray(e.p0) && Array.isArray(e.p1) && e.p0.length === 3 && e.p1.length === 3;
   function refreshLines() {
@@ -1142,11 +1143,13 @@ vec3 starAt(vec3 p, int l) {`)
       const r = await loader.load(kind, k || null, L, {prio, onBytes: b => { pr.got += b; progressSoon(); }}).finally(() => { PROG.delete(key); progressSoon(); });
       const sk = kind === "stars" ? "stars" : k, np = smoothPasses(sk) ? smoothPasses(sk)[+L[1]] || 0 : 0;
       if (np) { const rg = kind === "stars" ? c : fld(k), q0 = r.data;
+        let starAlpha = null;
+        if (kind === "stars") { starAlpha = new Uint8Array(q0.length >> 2); for (let i = 0, j = 3; j < q0.length; i++, j += 4) starAlpha[i] = q0[j]; }
         try {
-          r.data = await smoothAsync(q0.slice(), r.n, rg.vmin, rg.vmax, np, kind === "stars" ? 4 : 1);
-          if (kind === "stars") { for (let i = 3; i < q0.length; i += 4) if (q0[i] > 0 && q0[i] < 255) r.data[i] = q0[i]; }
+          r.data = await smoothAsync(q0, r.n, rg.vmin, rg.vmax, np, kind === "stars" ? 4 : 1);
+          if (starAlpha) { for (let i = 0, j = 3; j < r.data.length; i++, j += 4) if (starAlpha[i] > 0 && starAlpha[i] < 255) r.data[j] = starAlpha[i]; }
           r.smoothed = np;
-        } catch { r.data = q0; } }
+        } catch (err) { r.data = err?.q || q0; } }
       const tex = makeTex(r);
       uploadTex3D(tex, r.data, r.n, kind === "stars");       // upload in z-slabs, then drop the byte array
       const it = {tex, bytes: r.data.length, used: performance.now(), format: r.format, ms: r.ms, fetchMs: r.fetchMs, decodeMs: r.decodeMs, base: r.base};
@@ -1708,20 +1711,23 @@ vec3 starAt(vec3 p, int l) {`)
   function setPR(pr) { if (Math.abs(pr - curPR) < 1e-6) return; curPR = pr; renderer.setPixelRatio(pr); renderer.setSize(stage.clientWidth || 600, stage.clientHeight || 400, false); }
   function motion() { if (!moving) lastMoveRaf = 0; moving = true; clearTimeout(quietT); quietT = setTimeout(() => { moving = false; lastMoveRaf = 0; render(); }, 150); render(); }
   const accSize = new T.Vector2();
+  const _vdScratch = new T.Vector3();
   let keepTF2D = 0, keepShade = 0;
   function draw(exact = true, acc = false) {
+    const drawT0 = viewer.hooks?.onDraw ? performance.now() : 0;
     if (manifest && species && calcWinIdx() !== curWinIdx) bindAll();
     const th = docked === "thumb"; setPR(th ? PR : exact ? exactPR : Math.min(movingPR, exactPR));
     if (!acc) accK = 0;
     /* tune3: half-voxel steps for exact frames in close views (L2), so the finest grid shows no step banding; moving frames
        scale resolution, ray steps, and 2D gradient fetches adaptively with the FPS governor and freeze uFrame so dither noise never boils */
-    U.uSpv.value = th ? THUMB.spv : isSoftGL ? 0.35 : exact ? (hVis() / boxScale < 30 ? 2.0 : 1.0) : movingSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(...[0, 1].map(i => STAR_CLOSE.occ[i] + (STAR_ZOOM.occWide[i] - STAR_CLOSE.occ[i]) * zoomW())); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zoomW(); U.uExact.value = !isSoftGL && (exact || useMovingExact) ? 1 : 0;
+    const zw = zoomW();
+    U.uSpv.value = th ? THUMB.spv : isSoftGL ? 0.35 : exact ? (hVis() / boxScale < 30 ? 2.0 : 1.0) : movingSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && (exact || useMovingExact) ? 1 : 0;
     if (U.uDust) U.uDust.value = layer.dust ? 1.0 : 0.0;
     const trimGrad = !exact && !th && !benching && movingShade < 1 && U.uTFOn.value === 1;
     if (trimGrad) { keepTF2D = U.uTF2D.value; keepShade = U.uShade.value; if (movingShade <= 0) U.uTF2D.value = 0; U.uShade.value = keepShade * movingShade; }
     const c = camera.position; U.uCamDisk.value.set(c.dot(Xv), c.dot(Yv), c.dot(Lv)); if (exact) U.uFrame.value = (++frameNo) % 1024;
     if (U.uOrtho) U.uOrtho.value = projMode === "ortho" ? 1 : 0;
-    if (U.uCamDir) { const vd = controls.target.clone().sub(c); if (vd.lengthSq() < 1e-8) vd.set(0, 0, -1); else vd.normalize(); U.uCamDir.value.set(vd.dot(Xv), vd.dot(Yv), vd.dot(Lv)); }
+    if (U.uCamDir) { _vdScratch.subVectors(controls.target, c); if (_vdScratch.lengthSq() < 1e-8) _vdScratch.set(0, 0, -1); else _vdScratch.normalize(); U.uCamDir.value.set(_vdScratch.dot(Xv), _vdScratch.dot(Yv), _vdScratch.dot(Lv)); }
     if (U.uDepthBounds) U.uDepthBounds.value.set(depthBounds[0], depthBounds[1]);
     U.uGasMix.value = species ? layer.gasMix : 0; U.uStarMix.value = layer.stars ? layer.starMix : 0;
     U.uStarQ.value = layer.Q; U.uStarSat.value = layer.sat; U.uStarS0.value = 10 ** (0.4 * (MU_ZERO - mu0Eff())); U.uStarBal.value.set(...layer.balance);
@@ -1741,6 +1747,7 @@ vec3 starAt(vec3 p, int l) {`)
     } else { U.uSub.value.set(0, 0); U.uAccW.value = 1; renderer.autoClear = true; renderer.render(volScene, camera); }
     if (trimGrad) { U.uTF2D.value = keepTF2D; U.uShade.value = keepShade; }
     renderer.autoClear = false; renderer.render(scene, camera); renderer.autoClear = true; if (exact || !scaleW) scale();
+    if (viewer.hooks?.onDraw) viewer.hooks.onDraw(performance.now() - drawT0, { exact, acc });
   }
   const SCALE_CANDIDATES = [
     5e-9, 1e-8, 2e-8, 5e-8, 1e-7, 2e-7, 5e-7,
@@ -2818,6 +2825,7 @@ vec3 starAt(vec3 p, int l) {`)
   function spinKick() {
     if (spinning()) { if (!spinRaf) { spinLast = 0; spinRaf = requestAnimationFrame(spinTick); } }
     else if (spinRaf) { cancelAnimationFrame(spinRaf); spinRaf = 0; render(); } }
+  const _spinOff = new T.Vector3();
   function spinTick(now) {
     spinRaf = 0; if (!spinning()) { lastMoveRaf = 0; render(); return; }
     const th = docked === "thumb", minDt = th ? 1000 / THUMB.fps - 2 : 0;
@@ -2828,9 +2836,9 @@ vec3 starAt(vec3 p, int l) {`)
       spinLast = now;
       const rate = th ? THUMB.degPerSec : orbitDeg, ang = rate * Math.min(dt, 250) / 1000 * Math.PI / 180;
       const ax = th ? Lv : orbitAxisVec();
-      const off = camera.position.clone().sub(controls.target).applyAxisAngle(ax, ang);
+      _spinOff.subVectors(camera.position, controls.target).applyAxisAngle(ax, ang);
       if (ax !== Lv) camera.up.applyAxisAngle(ax, ang).normalize();   // a tumble turns the whole view rigidly
-      camera.position.copy(controls.target).add(off); camera.lookAt(controls.target);
+      camera.position.copy(controls.target).add(_spinOff); camera.lookAt(controls.target);
       const t0 = performance.now(); accK = 0; draw(th); stats.thumbFrameMs = performance.now() - t0; }
     spinRaf = requestAnimationFrame(spinTick); }
   document.addEventListener("visibilitychange", spinKick);
