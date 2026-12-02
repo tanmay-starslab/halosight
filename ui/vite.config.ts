@@ -18,8 +18,11 @@ export default defineConfig({
     chunkSizeWarningLimit: 750,
     rollupOptions: {
       output: {
-        manualChunks: {
-          three: ['three'],
+        manualChunks(id) {
+          if (id.includes('src/data/catalog_901.json')) {
+            return 'catalog-901';
+          }
+          return undefined;
         },
       },
     },

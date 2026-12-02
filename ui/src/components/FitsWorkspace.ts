@@ -1,3 +1,4 @@
+import { hashSeed } from '../utils/sharedHelpers';
 import { API_BASE, formatPhysicalLength, getPhysicalRayBounds } from '../api/client';
 import { lut } from '../engine/colormaps';
 import {
@@ -272,14 +273,6 @@ function ensureFitsWorkspaceStyles(): void {
   document.head.appendChild(style);
 }
 
-function hashSeed(str: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
-}
 
 function buildHaloProjectionMap(
   obj: CosmicObject,

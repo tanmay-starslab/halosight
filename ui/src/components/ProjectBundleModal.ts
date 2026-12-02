@@ -1,5 +1,5 @@
 import { API_BASE } from '../api/client';
-import { APP_VERSION, CATALOG_OBJECTS } from '../data/catalog';
+import { APP_VERSION, CATALOG_OBJECTS, ensureFullCatalogLoaded, isFullCatalogLoaded } from '../data/catalog';
 import {
   buildLocalFallbackQuery,
   buildProjectSlug,
@@ -994,6 +994,9 @@ export class ProjectBundleModal {
   open(initialTab: ProjectBundleTabId = 'save-restore'): void {
     (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openFlag = true;
+    if (!isFullCatalogLoaded()) {
+      void ensureFullCatalogLoaded();
+    }
     this.activeTab = initialTab;
     this.invalidateDraftRequests();
     this.latestReport = null;

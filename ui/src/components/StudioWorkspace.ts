@@ -7,7 +7,7 @@ import {
   LABS_HUB_CATEGORIES,
   type LabsHubActions,
   type LabsHubCategoryId,
-} from './LabsHubModal';
+} from '../data/labsHubCatalog';
 
 export interface StudioWorkspaceOptions {
   actions: LabsHubActions;
