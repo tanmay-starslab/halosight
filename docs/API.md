@@ -97,6 +97,34 @@ Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` g
 
 ---
 
+## 3C. Dual-Engine Astronomy Toolkits (`/api/toolkits/*`)
+
+`cgs-server` exposes **96 HTTP routes** covering all **46 Dual-Engine Astronomy Toolkits**. Every canonical slug implements a uniform dual-engine contract pairing a fast, deterministic pure-Rust physics engine in `cgs-core` with an optional local Python/CLI bridge when installed:
+
+- **`GET /api/toolkits/<slug>/status`**: Returns native engine readiness, cached local bridge availability (60 s TTL, bounded probe timeout, zero host-path leakage), and supported presets.
+- **`POST /api/toolkits/<slug>/run`**: Validates JSON request parameters and presets, executes the native Rust solver (or optional local bridge), and returns structured scientific arrays, derived metrics, and reproducible Python scripts.
+
+**Additional Legacy / Engine Alias Routes (4):**
+
+- `GET /api/toolkits/eazy-sextractor/engines`
+- `GET /api/toolkits/prospector/bridge`
+- `GET /api/toolkits/skirt/engines`
+- `GET /api/toolkits/vpfit/bridge`
+
+**All 46 Canonical Toolkit Slugs (`GET /status` &amp; `POST /run`):**
+
+| Domain | Canonical Slugs |
+| :--- | :--- |
+| **CGM &amp; Spectroscopy (12)** | `cloudy`, `grizli`, `linetools`, `msaexp`, `ppxf`, `pyigm`, `rascas`, `rbcodes`, `thor`, `trident-yt`, `voigtfit`, `vpfit` |
+| **Galaxy, ISM, Dynamics &amp; Stars (23)** | `agama`, `arepo-sublink`, `athena`, `bagpipes`, `cigale`, `dsps`, `eazy-sextractor`, `galapy`, `galax`, `galfit`, `galpy-gala`, `gizmo-fire`, `mesa`, `phoebe`, `pianistpy`, `powderday`, `prospector`, `pynbody-tangos`, `pyneb`, `radex`, `ramses`, `skirt`, `smart` |
+| **High-Energy &amp; Clusters (1)** | `xspec` |
+| **Cosmology, Halos &amp; Exoplanets (9)** | `camb-class`, `colossus`, `enzo-grackle`, `halotools`, `halox`, `lenstronomy`, `rebound`, `rockstar`, `swift` |
+| **Inference &amp; Compute (1)** | `emcee-dynesty` |
+
+> Note: In the frontend registry (`ui/src/lib/toolkitRegistry.ts`), the UI ID for `trident-yt` is `trident`; all other 45 IDs match their HTTP/SDK slugs identically.
+
+---
+
 ## 4. Hosted 901-Object Catalog & SSD Cache Proxy
 
 | Endpoint | Method | Description |
@@ -134,7 +162,34 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 
 ---
 
-## 6. Headless CLI (`cgs`)
+## 5B. Python SDK (`cgs_client`) &amp; Model Context Protocol (MCP) Server
+
+### Zero-Dependency Python SDK (`python/cgs_client/`)
+
+`CgsClient` exposes **84 public methods**, including `CANONICAL_TOOLKIT_SLUGS` (all 46 slugs), generic `toolkit_status(slug)` and `toolkit_run(slug, payload)` helpers, and 16 dedicated toolkit convenience pairs (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`). See [`python/cgs_client/README.md`](../python/cgs_client/README.md) for quickstart examples.
+
+### MCP Server (`scripts/cgs_mcp_server.py`, 30 Tools)
+
+`scripts/cgs_mcp_server.py` exposes **30 MCP tools** for AI agents and automated scientific workflows over `cgs-server`:
+
+| Category | MCP Tools |
+| :--- | :--- |
+| **Agent &amp; Task Orchestration (3)** | `halosight_agent_plan_and_run`, `halosight_ai_tasks`, `halosight_ai_task_cancel` |
+| **Observational Archives &amp; JWST Nebular (4)** | `halosight_obs_archive_catalog`, `halosight_obs_archive_fetch`, `halosight_jwst_nebular_presets`, `halosight_jwst_nebular_analyze` |
+| **CAMELS &amp; 2D Field Maps (5)** | `halosight_camels_analyze`, `halosight_camels_export`, `halosight_maps_render`, `halosight_maps_fits`, `halosight_maps_panel_grid` |
+| **Generic Dual-Engine Toolkits (2)** | `halosight_toolkit_status`, `halosight_toolkit_run` |
+| **Dedicated Toolkit Runners (16)** | `halosight_agama_run`, `halosight_dsps_run`, `halosight_galapy_run`, `halosight_galax_run`, `halosight_grizli_run`, `halosight_halox_run`, `halosight_linetools_run`, `halosight_msaexp_run`, `halosight_pianistpy_run`, `halosight_powderday_run`, `halosight_pyigm_run`, `halosight_rascas_run`, `halosight_rbcodes_run`, `halosight_smart_run`, `halosight_thor_run`, `halosight_voigtfit_run` |
+
+---
+
+## 6. Headless CLI (`cgs`) — 24 Subcommands
+
+`crates/cgs-cli` (`cgs`) provides **8 core/workflow commands** (`serve`, `raycast`, `radial-stats`, `bench`, `toolkit`, `maps`, `camels`, `voxelize`) and **16 dedicated Dual-Engine toolkit subcommands** with `--preset` and `--json` across all 16 subcommands (plus `--status` and `--python` / `--python-script` where supported):
+
+### Core &amp; Workflow Commands (8)
+
+- `cgs serve`, `cgs raycast`, `cgs radial-stats`, `cgs bench` — workstation server, Voronoi sightline ray-casting, radial statistics, and benchmarks
+- `cgs toolkit`, `cgs maps`, `cgs camels`, `cgs voxelize` — generic 46-toolkit dispatcher, 2D projected field maps, CAMELS suite analysis, and `N^3` volume voxelization
 
 ```bash
 # Start workstation server
@@ -154,4 +209,33 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 
 # Benchmark KD-tree build, SALSA raycast + 16-ion Voigt, and N^3 TEMET voxelizer
 ./target/release/cgs bench --cells 200000 --resolution 128
+```
+
+### Dual-Engine Toolkit Subcommands (16)
+
+| Subcommand | Domain &amp; Capabilities |
+| :--- | :--- |
+| `cgs agama` | Action-based galaxy modeling, Staeckel Fudge actions, DF sampling, and Jeans equilibria (`--status`, `--python`, `--json`) |
+| `cgs dsps` | Differentiable stellar population synthesis (DSPS / Diffstar) SFHs, SEDs, and JWST/HST photometry |
+| `cgs galapy` | GalaPy panchromatic UV-to-radio SED synthesis, two-component dust attenuation, PAH &amp; radio continuum |
+| `cgs galax` | Differentiable 3D galactic orbit integration (Leapfrog / Yoshida4) and Chen+25 tidal streams |
+| `cgs grizli` | JWST/HST slitless grism forward-modeling, joint 2D `p(z)` fitting, and contamination-cleaned line maps |
+| `cgs halox` | Forward-mode differentiable halo mass function (HMF), linear bias, concentration-mass, and cosmological gradients |
+| `cgs linetools` | UV/optical atomic line lookup (Morton+03 / Cashman+17), velocity slicing, AODM, `W_r`, and `AbsSystem` synthesis |
+| `cgs msaexp` | JWST NIRSpec MSA prism/grating spectroscopy, emission-line fitting, and redshift estimation |
+| `cgs pianistpy` | Anisotropic spherical N-body initial conditions (Osipkov-Merritt / Cuddeford) and Jeans validation |
+| `cgs powderday` | 3D dust radiative transfer, multi-band mock imaging (UV/Optical/JWST/ALMA), and Firefly full-spectrum inversion |
+| `cgs pyigm` | IGM/CGM H I absorber statistics, `f(N, X)` CDDF, mean free path, and survey sightlines |
+| `cgs rascas` | Cosmological resonant-line MCRT (Lyα, Mg II, C IV) and mock MUSE/KCWI IFU datacube synthesis |
+| `cgs rbcodes` | CGM absorption-line spectroscopy with Legendre/Chebyshev continuum fitting, `W_r`, AODM `log N`, and `Δv_90` |
+| `cgs smart` | Bayesian MCMC radiative-transfer SED fitting for JWST-era galaxies and obscured AGN |
+| `cgs thor` | Voronoi Monte Carlo resonant-line radiative transfer (Lyα, Mg II, C IV) with core-skipping acceleration |
+| `cgs voigtfit` | Multi-component, multi-ion tied QSO/CGM/DLA Voigt fitting with `--latex`, `--csv`, `--python`, and `--json` |
+
+```bash
+# Example toolkit invocations (pure-Rust native solver or local Python bridge)
+./target/release/cgs galapy --preset highz_dsfg --json
+./target/release/cgs rbcodes --preset cos_ovi_cgm --json
+./target/release/cgs voigtfit --preset dla_z25 --latex
+./target/release/cgs dsps --status
 ```

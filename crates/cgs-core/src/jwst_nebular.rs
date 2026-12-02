@@ -401,8 +401,8 @@ pub fn cardelli89_k_lambda(lambda_angstrom: f64) -> f64 {
             + 5.30260 * y.powi(6)
             - 2.09002 * y.powi(7);
         (a, b)
-    } else {
-        // Near-UV fallback
+    } else if x <= 8.0 {
+        // Near-UV (3.3 < x <= 8.0 um^-1), Cardelli, Clayton & Mathis (1989) Eqs. (4a)-(4b)
         let fa = if x >= 5.9 {
             let d = x - 5.9;
             -0.04473 * d.powi(2) - 0.009779 * d.powi(3)
@@ -418,6 +418,12 @@ pub fn cardelli89_k_lambda(lambda_angstrom: f64) -> f64 {
         let denom = (x - 4.67).powi(2) + 0.341;
         let a = 1.752 - 0.316 * x - 0.104 / denom + fa;
         let b = -3.090 + 1.825 * x + 1.206 / ((x - 4.62).powi(2) + 0.263) + fb;
+        (a, b)
+    } else {
+        // Far-UV (8.0 < x <= 10.0 um^-1), Cardelli, Clayton & Mathis (1989) Eqs. (5a)-(5b)
+        let d = x - 8.0;
+        let a = -1.073 - 0.628 * d + 0.137 * d.powi(2) - 0.070 * d.powi(3);
+        let b = 13.670 + 4.257 * d - 0.420 * d.powi(2) + 0.374 * d.powi(3);
         (a, b)
     };
     (a + b / r_v) * r_v
@@ -1889,5 +1895,28 @@ mod tests {
                 sl.oh_o3n2_marino13
             );
         }
+    }
+
+    #[test]
+    fn cardelli89_far_uv_branch_matches_ccm89_eqs_5a_5b() {
+        // Cardelli, Clayton & Mathis (1989) Eqs. (5a)-(5b) for 8.0 < x <= 10.0 um^-1 (R_V = 3.1):
+        // At 1100 A (x = 9.0909): k = 13.073; at 1032 A (O VI, x = 9.6899): k = 15.019.
+        let k_1100 = cardelli89_k_lambda(1100.0);
+        let k_1032 = cardelli89_k_lambda(1032.0);
+        assert!(
+            (k_1100 - 13.073).abs() < 0.02,
+            "CCM89 k(1100 A) expected 13.073, got {k_1100:.4}"
+        );
+        assert!(
+            (k_1032 - 15.019).abs() < 0.02,
+            "CCM89 k(1032 A) expected 15.019, got {k_1032:.4}"
+        );
+        // Continuity at x = 8.0 um^-1 (1250 A)
+        let k_lo = cardelli89_k_lambda(1250.1);
+        let k_hi = cardelli89_k_lambda(1249.9);
+        assert!(
+            (k_hi - k_lo).abs() < 0.05,
+            "CCM89 discontinuity at 1250 A: k(1250.1)={k_lo:.4}, k(1249.9)={k_hi:.4}"
+        );
     }
 }

@@ -1,5 +1,6 @@
 import { API_BASE, unitToKpcFactor } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
+import { bindRovingTablist } from '../lib/rovingTablist';
 import { store } from '../state/store';
 import type { IonSpectrum } from '../types';
 import { formatMathHtml, escapeHtml } from '../utils/mathFormat';
@@ -986,6 +987,7 @@ export class VoInteropModal {
     });
     this.el.querySelector('[data-vo-close]')?.addEventListener('click', () => this.close());
 
+    bindRovingTablist(this.el.querySelector<HTMLElement>('.vo-tabs[role="tablist"]'));
     this.el.querySelectorAll<HTMLButtonElement>('[data-vo-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tab = btn.dataset.voTab as VoInteropTabId;

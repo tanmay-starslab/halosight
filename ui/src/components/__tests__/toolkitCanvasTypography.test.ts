@@ -79,11 +79,11 @@ describe('Toolkit canvas fillText and scientific HTML typography (Audit 23)', ()
     assert.equal(src.includes('log10(Tc / K)'), false);
     assert.equal(src.includes('Peak log T_c'), false);
 
-    assert.match(src, /log\\u2081\\u2080\(T_eff \/ K\)/);
+    assert.match(src, /drawMathText\(ctx,\s*'log_\{10\}\(T_\{eff\} \/ K\)/);
     assert.match(src, /log\\u2081\\u2080\(L \/ L\\u2609\)/);
     assert.match(src, /Mass Coordinate m \(M\\u2609\)/);
-    assert.match(src, /log\\u2081\\u2080\(\\u03c1_c \/ g cm\\u207b\\u00b3\)/);
-    assert.match(src, /log\\u2081\\u2080\(T_c \/ K\)/);
+    assert.match(src, /drawMathText\(ctx,\s*'log_\{10\}\(\\u03c1_\{c\} \/ g cm\^\{-3\}\)'/);
+    assert.match(src, /drawMathText\(ctx,\s*'log_\{10\}\(T_\{c\} \/ K\)'/);
     assert.match(src, /Peak log<sub>10<\/sub> T<sub>c<\/sub>/);
   });
 
@@ -114,7 +114,7 @@ describe('Toolkit canvas fillText and scientific HTML typography (Audit 23)', ()
     assert.equal(src.includes("'M200c'"), false);
     assert.equal(src.includes("'f_exsitu (0 to 1)'"), false);
 
-    assert.match(src, /log\\u2081\\u2080\(n_H \/ cm\\u207b\\u00b3\)/);
+    assert.match(src, /drawMathText\(ctx,\s*'log_\{10\}\(n_\{H\} \/ cm\^\{-3\}\)'/);
     assert.match(src, /'Thermal E'/);
     assert.match(src, /'Kinetic Wind E'/);
     assert.match(src, /'Binding E \(dashed\)'/);

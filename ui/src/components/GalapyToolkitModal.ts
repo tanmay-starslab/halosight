@@ -1,5 +1,6 @@
 import { API_BASE } from '../api/client';
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -802,8 +803,8 @@ export class GalapyToolkitModal {
     document.body.appendChild(this.backdrop);
 
     this.onKeyDown = (ev: KeyboardEvent) => {
-      if (this.isOpen && ev.key === 'Escape') {
-        ev.preventDefault();
+      if (this.isOpen && ev.key === 'Escape' && !ev.defaultPrevented) {
+        consumeEscapeEvent(ev);
         this.close();
       }
     };

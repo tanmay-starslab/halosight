@@ -337,19 +337,25 @@ fn convolve_direct_with_kernel_into(
     let left_end = radius.min(n);
     let right_start = n.saturating_sub(radius).max(left_end);
 
-    // Prefix sums of `kernel` (`prefix[k] = sum(kernel[0..k])`) and suffix sums
-    // (`suffix[k] = sum(kernel[k..klen])`) avoid per-tap clamping on boundaries.
+    // True convolution computes `out[i] = sum_{j=0}^{klen-1} flux[i - (j - radius)] * kernel[j]`,
+    // which equals `sum_{m=0}^{klen-1} flux[i + m - radius] * k_rev[m]` with
+    // `k_rev[m] = kernel[klen - 1 - m]`. Reversing `kernel` preserves asymmetric COS LSF wing
+    // orientation while keeping contiguous forward dot products.
+    let k_rev: Vec<f64> = kernel.iter().rev().copied().collect();
+
+    // Prefix sums of `k_rev` (`prefix[k] = sum(k_rev[0..k])`) and suffix sums
+    // (`suffix[k] = sum(k_rev[k..klen])`) avoid per-tap clamping on boundaries.
     let mut prefix = Vec::with_capacity(klen + 1);
     let mut acc = 0.0_f64;
     prefix.push(0.0);
-    for &w in kernel {
+    for &w in &k_rev {
         acc += w;
         prefix.push(acc);
     }
     let mut suffix = vec![0.0_f64; klen + 1];
     let mut s_acc = 0.0_f64;
     for j in (0..klen).rev() {
-        s_acc += kernel[j];
+        s_acc += k_rev[j];
         suffix[j] = s_acc;
     }
 
@@ -362,7 +368,7 @@ fn convolve_direct_with_kernel_into(
         let right_clamp_j = (radius + n - i).min(klen);
         let in_len = right_clamp_j - left_clamp;
         let mut sum = first_val * prefix[left_clamp]
-            + dot_product(&flux[..in_len], &kernel[left_clamp..right_clamp_j]);
+            + dot_product(&flux[..in_len], &k_rev[left_clamp..right_clamp_j]);
         if right_clamp_j < klen {
             sum += last_val * suffix[right_clamp_j];
         }
@@ -371,7 +377,7 @@ fn convolve_direct_with_kernel_into(
 
     // Interior: completely branchless contiguous slice dot products.
     for i in left_end..right_start {
-        out[i] = dot_product(&flux[(i - radius)..=(i + radius)], kernel);
+        out[i] = dot_product(&flux[(i - radius)..=(i + radius)], &k_rev);
     }
 
     // Right boundary: `i >= n - radius` (and `i >= left_end`, so `i >= radius`).
@@ -379,7 +385,7 @@ fn convolve_direct_with_kernel_into(
         let flux_lo = i - radius;
         let right_clamp_j = radius + n - i;
         let in_len = right_clamp_j;
-        *slot = dot_product(&flux[flux_lo..(flux_lo + in_len)], &kernel[..right_clamp_j])
+        *slot = dot_product(&flux[flux_lo..(flux_lo + in_len)], &k_rev[..right_clamp_j])
             + last_val * suffix[right_clamp_j];
     }
 }
@@ -503,14 +509,16 @@ impl CachedFftKernel {
 
 fn build_wrapped_kernel_spectrum(kernel: &[f64], plan: &Radix2Plan) -> (Vec<f64>, Vec<f64>) {
     let fft_len = plan.n;
-    // Place reversed kernel in circular order so circular convolution computes
-    // `out[i] = sum_{j=0}^{2*radius} x[i + j] * kernel[j]` without wrap-around:
-    // `b[0] = kernel[0]`, `b[fft_len - j] = kernel[j]` for `j = 1..=2*radius`.
+    let klen = kernel.len();
+    // Place `k_rev[m] = kernel[klen - 1 - m]` in circular order so circular convolution on
+    // the left-padded array `x[i + m] = flux[i + m - radius]` computes true convolution
+    // `out[i] = sum_{k=-radius}^{+radius} flux[i - k] * kernel[k + radius]` without wrap-around:
+    // `b[0] = k_rev[0] = kernel[klen - 1]`, `b[fft_len - m] = k_rev[m] = kernel[klen - 1 - m]`.
     let mut k_re = vec![0.0_f64; fft_len];
     let mut k_im = vec![0.0_f64; fft_len];
-    k_re[0] = kernel[0];
-    for (j, &w) in kernel.iter().enumerate().skip(1) {
-        k_re[fft_len - j] = w;
+    k_re[0] = kernel[klen - 1];
+    for m in 1..klen {
+        k_re[fft_len - m] = kernel[klen - 1 - m];
     }
     plan.fft_inplace::<false>(&mut k_re, &mut k_im);
     (k_re, k_im)
@@ -767,7 +775,8 @@ mod tests {
         assert_eq!(back, CosLsf::CosG160mLp4);
     }
 
-    /// Reference O(n * R) clamped-gather convolution matching the original implementation.
+    /// Reference O(n * R) clamped-gather true convolution:
+    /// `out[i] = sum_{j=0}^{2*R} flux[i - (j - R)] * kernel[j]`.
     fn convolve_reference(flux: &[f64], kernel: &[f64]) -> Vec<f64> {
         let n = flux.len();
         let radius = (kernel.len() / 2) as isize;
@@ -777,7 +786,7 @@ mod tests {
                 kernel
                     .iter()
                     .enumerate()
-                    .map(|(j, &w)| flux[(i + j as isize - radius).clamp(0, last) as usize] * w)
+                    .map(|(j, &w)| flux[(i - (j as isize - radius)).clamp(0, last) as usize] * w)
                     .sum()
             })
             .collect()
@@ -922,13 +931,7 @@ mod tests {
 
         let fft_len = (n + 2 * radius).next_power_of_two();
         let plan = Rc::new(Radix2Plan::new(fft_len));
-        let mut k_re = vec![0.0_f64; fft_len];
-        let mut k_im = vec![0.0_f64; fft_len];
-        k_re[0] = kernel[0];
-        for (j, &w) in kernel.iter().enumerate().skip(1) {
-            k_re[fft_len - j] = w;
-        }
-        plan.fft_inplace::<false>(&mut k_re, &mut k_im);
+        let (k_re, k_im) = build_wrapped_kernel_spectrum(&kernel, &plan);
         let cached = CachedFftKernel {
             key: FftKernelKey {
                 lsf: CosLsf::CosG130mLp4,
@@ -1162,5 +1165,72 @@ mod tests {
         let mut got_fft = vec![0.0; flux_fft.len()];
         lsf.convolve_into(&flux_fft, 0.25, lam, &mut got_fft);
         assert_eq!(got_fft, expected_fft);
+    }
+
+    #[test]
+    fn delta_impulse_preserves_asymmetric_cos_lsf_wing_orientation() {
+        // True convolution of a delta spike at i0 with kernel L(k * dv) must place
+        // L(+k * dv) = kernel[radius + k] at out[i0 + k], NOT mirror-flipped L(-k * dv).
+        let radius = 40usize;
+        let klen = 2 * radius + 1;
+        let mut kernel = vec![0.0_f64; klen];
+        for (j, w) in kernel.iter_mut().enumerate() {
+            let d = j as f64 - radius as f64;
+            // Strong positive-offset wing, weak negative-offset wing
+            *w = if d < 0.0 {
+                0.1 * (d / 6.0).exp()
+            } else {
+                1.0 * (-d / 18.0).exp()
+            };
+        }
+        let sum: f64 = kernel.iter().sum();
+        for w in &mut kernel {
+            *w /= sum;
+        }
+
+        let n = 512usize;
+        let i0 = 256usize;
+        let mut impulse = vec![0.0_f64; n];
+        impulse[i0] = 1.0;
+
+        // Direct path
+        let direct = convolve_direct_with_kernel(&impulse, &kernel, radius);
+        // FFT path
+        let fft_len = (n + 2 * radius).next_power_of_two();
+        let plan = Rc::new(Radix2Plan::new(fft_len));
+        let (k_re, k_im) = build_wrapped_kernel_spectrum(&kernel, &plan);
+        let cached = CachedFftKernel {
+            key: FftKernelKey {
+                lsf: CosLsf::CosG130mLp4,
+                n,
+                dv_bits: 1.0_f64.to_bits(),
+                lambda_bits: 1260.4_f64.to_bits(),
+            },
+            radius,
+            plan,
+            k_re,
+            k_im,
+        };
+        let mut buf_re = Vec::new();
+        let mut buf_im = Vec::new();
+        let fft = convolve_fft_with_cached_kernel(&impulse, &cached, &mut buf_re, &mut buf_im);
+
+        for k in -(radius as isize)..=(radius as isize) {
+            let idx = (i0 as isize + k) as usize;
+            let expected = kernel[(radius as isize + k) as usize];
+            assert!(
+                (direct[idx] - expected).abs() < 1e-13,
+                "direct impulse mismatch at k={k}: got={} vs expected={expected}",
+                direct[idx]
+            );
+            assert!(
+                (fft[idx] - expected).abs() < 1e-13,
+                "fft impulse mismatch at k={k}: got={} vs expected={expected}",
+                fft[idx]
+            );
+        }
+        // Confirm positive wing is strictly larger than negative wing (not mirror-flipped)
+        assert!(direct[i0 + 10] > 3.0 * direct[i0 - 10]);
+        assert!(fft[i0 + 10] > 3.0 * fft[i0 - 10]);
     }
 }

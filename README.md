@@ -26,11 +26,12 @@
 
 HaloSight loads cosmological hydrodynamical simulations (IllustrisTNG/AREPO, FIRE-2/GIZMO, SWIFT/EAGLE, SIMBA, RAMSES, Enzo/FOGGIE, Tipsy, and FITS cubes) into a local Rust engine and links 3D volumetric rendering directly to synthetic absorption spectra, 2D projected field maps, and phase-space diagnostics.
 
-- **Volumetric 3D & Sightline Ray-Casting:** Interactive WebGL2 raymarching over nested `256^3` grids alongside exact SALSA Voronoi ray-stepping through unstructured gas cells in `cgs-core`.
+- **Volumetric 3D & Pro Render Studio:** Interactive WebGL2/WebGPU raymarching over nested `256^3` grids alongside exact SALSA Voronoi ray-stepping through unstructured gas cells in `cgs-core`, paired with the **6-Tab Pro 3D Render Studio** (`Volume`, `Stars`, `Camera`, `Post-FX`, `Slice`, `Presets`).
 - **Multi-Ion Absorption Spectroscopy:** 16-ion UV/EUV/X-ray Voigt synthesis using FP64 Weideman quadrature, instrumental LSF convolution (e.g., HST/COS, Keck/HIRES, XRISM), component decomposition, apparent optical depth (AOD), and `Δv_90` kinematics.
 - **2D Field Maps & Phase Analysis:** Projected column density, temperature, metallicity, pressure, entropy, and cooling-time maps with halo-centric `R_vir` framing, plus radial `N(b)` profiles and sightline `T-n_H` phase diagrams.
-- **Scripting & Reproducibility:** Live Python/Jupyter client (`cgs_client`), `.ipynb` export, `.cgsproj.json` project bundles, IVOA VOTable/SAMP/TAP interop, FITS/CSV/LaTeX exports, and a headless CLI (`cgs`).
-- **Two Workspace Modes:** Opens in full **Research Mode** for quantitative analysis; an optional simplified **Explorer Mode** (`Shift+E`) is available for classroom demos and outreach.
+- **114 Labs Hub Tools & 46 Dual-Engine Astronomy Toolkits:** Unified access to **114 astrophysics tools** across 5 science categories, including **46 Dual-Engine Toolkits** pairing fast pure-Rust numerical kernels with optional local Python/CLI engines (`GalaPy`, `rbcodes`, `galax`, `halox`, `DSPS / Diffstar`, `Powderday / Firefly`, `grizli`, `msaexp`, `pyigm`, `PIANISTpy`, `Agama`, `linetools`, `RASCAS / COLT`, `SMART`, `VoigtFit`, `THOR`, `CLOUDY`, `Prospector`, `BAGPIPES`, `CIGALE`, `SKIRT`, `pPXF`, `RADEX`, `PyNeb`, `XSPEC`, and more).
+- **Scripting, MCP & Reproducibility:** Live Python/Jupyter SDK (`cgs_client` with 46-toolkit helpers), 30-tool Model Context Protocol server (`scripts/cgs_mcp_server.py`), 24-subcommand headless CLI (`cgs`), `.ipynb` export, `.cgsproj.json` project bundles, IVOA VOTable/SAMP/TAP interop, and FITS/CSV/LaTeX exports.
+- **Tactile Elevated Design System & Workspace Modes:** Built on the **Tactile Elevated Design System** with Atomic Obsidian Dark / Alabaster Light themes (`T`) and a **6-Style live-switchable Icon System** (`Liquid Crystal`, `Obsidian Titanium`, `Tactile 3D`, `Enamel Cloisonne`, `Spatial Frosted`, `Satin Vibrant`). Opens in full **Research Mode** for quantitative analysis; an optional simplified **Explorer Mode** (`Shift+E`) is available for classroom demos and outreach.
 
 ### Physics Scope and Assumptions
 
@@ -117,9 +118,14 @@ make check
   --snapshot demo-cgm \
   --origin 25,0,-200 --direction 0,0,1 --length 400 \
   --latex
+
+# Run Dual-Engine Astronomy Toolkits directly from the CLI (16 toolkit subcommands)
+./target/release/cgs galapy --preset highz_dsfg --json
+./target/release/cgs rbcodes --preset cos_ovi_cgm --json
+./target/release/cgs dsps --preset mw_starforming_z0 --json
 ```
 
-See [Makefile](Makefile) for `make test`, `make qa`, `make bench`, and `make desktop`.
+See [docs/API.md](docs/API.md) for all 24 `cgs` subcommands, 96 `/api/toolkits/*` Dual-Engine HTTP endpoints, 84-method Python SDK, and 30-tool MCP server, and [Makefile](Makefile) for `make test`, `make qa`, `make bench`, and `make desktop`.
 
 ---
 
@@ -128,10 +134,11 @@ See [Makefile](Makefile) for `make test`, `make qa`, `make bench`, and `make des
 | Area | Details |
 | :--- | :--- |
 | **Simulation Formats** | IllustrisTNG / AREPO, FIRE-2 / GIZMO, SWIFT / EAGLE, SIMBA, RAMSES, Enzo / FOGGIE, Tipsy / ChaNGa, multi-file `snapdir_*` HDF5, Astropy ECSV, and 2D/3D/4D FITS cubes. |
-| **Core Rust Engine (`cgs-core`)** | Exact Voronoi ray-stepping, Morton Z-order flat BVH multi-sightline queries, FP64 Weideman Voigt profiles, CLOUDY c17.03 ionization and emissivity tables, on-demand `N^3` voxelizer, and Arrow IPC streaming. |
+| **Core Rust Engine (`cgs-core`)** | 136 public scientific modules: exact Voronoi ray-stepping, Morton Z-order flat BVH multi-sightline queries, FP64 Weideman Voigt profiles, CLOUDY c17.03 ionization and emissivity tables, on-demand `N^3` voxelizer, and Arrow IPC streaming. |
 | **Spectroscopy & Analysis** | 16-ion absorption grids, Ion Zoom Voigt fitting, blind line finding, Bayesian CLOUDY photoionization MCMC, radial/azimuthal profiles, covering fractions, and linked 3D/2D brushing. |
-| **Extended Astrophysics Labs** | Optional specialized panels in the `Labs` menu covering galaxy dynamics, cosmic rays, XRISM Fe-K / SZ, FRB Macquart halos, LSS/BAO, reionization, protoplanetary disks, exoplanet spectra, transients, and compact objects. |
-| **Remote Compute & Interop** | Remote SSH / HPC tunnel routing (Slurm/PBS/LSF), IllustrisTNG API search builder, Live Python/Jupyter console (`cgs_client`), IVOA VOTable 1.4, SAMP 1.3 (TOPCAT/Aladin/DS9), and live IVOA TAP/ADQL queries. |
+| **114 Labs Hub Tools & 46 Dual-Engine Toolkits** | 114 categorized astrophysics tools across 5 science domains and 46/46 Dual-Engine Toolkits (`/api/toolkits/<slug>/{status,run}`), pairing pure-Rust kernels with optional local Python/CLI engines across SED synthesis, CGM spectroscopy, galactic dynamics, MCRT, lensing, cosmology, and compact objects. |
+| **3D Render Studio & Visual System** | 6-Tab Pro 3D Render Studio (`Volume`, `Stars`, `Camera`, `Post-FX`, `Slice`, `Presets`), Tactile Elevated Design System, Atomic Obsidian Dark / Alabaster Light themes, and 6-Style live-switchable Icon System (`Liquid Crystal`, `Obsidian Titanium`, `Tactile 3D`, `Enamel Cloisonne`, `Spatial Frosted`, `Satin Vibrant`). |
+| **Remote Compute, SDK & MCP Interop** | Remote SSH / HPC tunnel routing (Slurm/PBS/LSF), IllustrisTNG API search builder, Live Python/Jupyter SDK (`cgs_client`), 30-tool MCP server (`scripts/cgs_mcp_server.py`), IVOA VOTable 1.4, SAMP 1.3 (TOPCAT/Aladin/DS9), and live IVOA TAP/ADQL queries. |
 
 ---
 

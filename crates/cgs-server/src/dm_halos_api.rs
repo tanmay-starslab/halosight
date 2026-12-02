@@ -92,10 +92,78 @@ pub struct DmRarApiResponse {
     pub rar: RarResult,
 }
 
+/// Upper bound on rotation-curve points accepted per request to prevent nonlinear fitter CPU DoS.
+pub const MAX_ROTATION_CURVE_POINTS: usize = 2_048;
+
+fn validate_rotation_curve_points(pts: &[RotationCurvePoint]) -> Result<(), String> {
+    if pts.len() > MAX_ROTATION_CURVE_POINTS {
+        return Err(format!(
+            "Too many rotation curve points: {} (maximum {MAX_ROTATION_CURVE_POINTS})",
+            pts.len()
+        ));
+    }
+    for (idx, p) in pts.iter().enumerate() {
+        if !p.r_kpc.is_finite() || p.r_kpc <= 0.0 {
+            return Err(format!(
+                "Rotation curve point[{idx}].r_kpc must be finite and > 0, got {}",
+                p.r_kpc
+            ));
+        }
+        if !p.v_obs_kms.is_finite()
+            || !p.v_err_kms.is_finite()
+            || p.v_err_kms < 0.0
+            || !p.v_gas_kms.is_finite()
+            || !p.v_disk_kms.is_finite()
+            || !p.v_bulge_kms.is_finite()
+        {
+            return Err(format!(
+                "Rotation curve point[{idx}] contains non-finite velocity or negative v_err_kms"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_dm_request(
     state: &AppState,
     req: &DmHaloApiRequest,
 ) -> Result<DmHaloAnalysisRequest, String> {
+    if let Some(v) = req.upsilon_disk {
+        if !v.is_finite() || v <= 0.0 {
+            return Err(format!(
+                "upsilon_disk must be a finite positive number, got {v}"
+            ));
+        }
+    }
+    if let Some(v) = req.upsilon_bulge {
+        if !v.is_finite() || v <= 0.0 {
+            return Err(format!(
+                "upsilon_bulge must be a finite positive number, got {v}"
+            ));
+        }
+    }
+    if let Some(z) = req.redshift {
+        if !z.is_finite() || z < 0.0 {
+            return Err(format!(
+                "redshift must be a finite non-negative number, got {z}"
+            ));
+        }
+    }
+    if let Some(r_eff) = req.r_eff_kpc {
+        if !r_eff.is_finite() || r_eff <= 0.0 {
+            return Err(format!(
+                "r_eff_kpc must be a finite positive number, got {r_eff}"
+            ));
+        }
+    }
+    if let Some(m_star) = req.m_star_msun {
+        if !m_star.is_finite() || m_star <= 0.0 {
+            return Err(format!(
+                "m_star_msun must be a finite positive number, got {m_star}"
+            ));
+        }
+    }
+
     let ud = req.upsilon_disk.unwrap_or(DEFAULT_UPSILON_DISK).clamp(0.05, 5.0);
     let ub = req.upsilon_bulge.unwrap_or(DEFAULT_UPSILON_BULGE).clamp(0.05, 5.0);
 
@@ -103,6 +171,7 @@ fn resolve_dm_request(
     if let Some(raw_text) = req.sparc_table_text.as_deref() {
         if !raw_text.trim().is_empty() {
             let pts = parse_sparc_table(raw_text)?;
+            validate_rotation_curve_points(&pts)?;
             let r_max = pts.last().map_or(10.0, |p| p.r_kpc);
             return Ok(DmHaloAnalysisRequest {
                 source_id: "uploaded".into(),
@@ -123,6 +192,7 @@ fn resolve_dm_request(
 
     // 2. Explicit JSON points array
     if let Some(pts) = &req.points {
+        validate_rotation_curve_points(pts)?;
         if pts.len() >= 5 {
             let r_max = pts.iter().map(|p| p.r_kpc).fold(10.0_f64, f64::max);
             return Ok(DmHaloAnalysisRequest {
@@ -409,5 +479,68 @@ mod tests {
         let bm_json: serde_json::Value =
             serde_json::from_slice(&resp_bm.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert!(bm_json["templates"].as_array().unwrap().len() >= 8);
+    }
+
+    #[tokio::test]
+    async fn dm_fit_rejects_excessive_points_and_invalid_parameters() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-w72e-dm-test"),
+        );
+        let app = build_router(state);
+
+        // > MAX_ROTATION_CURVE_POINTS -> 400
+        let too_many: Vec<serde_json::Value> = (1..=(super::MAX_ROTATION_CURVE_POINTS + 1))
+            .map(|i| {
+                serde_json::json!({
+                    "r_kpc": i as f64 * 0.1,
+                    "v_obs_kms": 150.0,
+                    "v_err_kms": 5.0,
+                    "v_gas_kms": 40.0,
+                    "v_disk_kms": 100.0,
+                    "v_bulge_kms": 0.0
+                })
+            })
+            .collect();
+        let resp_cap = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/dm-halos/analyze")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({ "points": too_many }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_cap.status(), StatusCode::BAD_REQUEST);
+
+        // Negative r_eff_kpc / m_star_msun / upsilon_disk / redshift -> 400
+        for bad_body in [
+            r#"{"source":"tng50_mw_nfw","r_eff_kpc":-1.0}"#,
+            r#"{"source":"tng50_mw_nfw","m_star_msun":0.0}"#,
+            r#"{"source":"tng50_mw_nfw","upsilon_disk":-0.5}"#,
+            r#"{"source":"tng50_mw_nfw","redshift":-0.1}"#,
+            r#"{"points":[{"r_kpc":-1.0,"v_obs_kms":100.0,"v_err_kms":5.0,"v_gas_kms":10.0,"v_disk_kms":50.0,"v_bulge_kms":0.0}]}"#,
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/dm-halos/analyze")
+                        .header("content-type", "application/json")
+                        .body(Body::from(bad_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for body {bad_body}"
+            );
+        }
     }
 }

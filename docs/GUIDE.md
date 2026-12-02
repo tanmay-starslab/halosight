@@ -19,7 +19,8 @@ Shared chrome and controls across workspaces:
 - **Categorized `Labs` Hub &amp; Header Compute Pill:** Access all **115 astrophysics tools** (including **47/47 Dual-Engine Astronomy Toolkits**) organized into 5 categories (`CGM & Spectroscopy`, `Galaxy, ISM & Stars`, `High-Energy & Clusters`, `Cosmology & Exoplanets`, and `Data & Compute`), alongside the live `Local / Remote` HPC compute status pill, **Studio Settings (`⌘,`)**, Publication Math Typography (`STIX Two Math`), and Universal Interactive Tooltips.
 - **3D Volumetric Stage &amp; Left-Docked Controls Rail:** Orbit (left-drag), pan (right-drag), zoom (scroll/pinch) with proportional LOD zoom across `256³` 5-level cubes and adaptive 16-NN `PartType4` stars, snap to reproducible orientations (`Face`, `Edge`, `Iso`, `Reset`), or **`Shift+Click`** anywhere on the halo to aim a live quasar sightline.
 - **Draggable Split Pane (`Alt+1` / `Alt+2` / `Alt+3`):** Inside the 3D View workspace, switch between Split (`Alt+1`), 3D Focus (`Alt+2`), and Spectra Focus (`Alt+3`). Drag the vertical divider (`22%–72%`, persisted across sessions; double-click the divider, press `0`/`Home`/`Enter` while focused, or press `Alt+0` to reset to `42/58`).
-- **Atomic Obsidian Dark &amp; Alabaster Light Themes (`T`):** Synchronizes the host shell, all four workspace tabs, Spectra/Analysis canvases, all 113 Labs Hub tools, and the 3D stage in one paint.
+- **Tactile Elevated Design System &amp; Atomic Themes (`T`):** Elevated layered workbench chrome with tactile bevels and synchronized **Atomic Obsidian Dark &amp; Alabaster Light Themes** across the host shell, all four workspace tabs, Spectra/Analysis canvases, all 115 Labs Hub tools, and the 3D stage in one paint.
+- **6-Style Live-Switchable Icon System (`⌘,` Studio Settings):** Switch all shell, lab, and toolkit iconography live across 6 bespoke material finishes without reloading: **Liquid Crystal** (refractive prismatic glass), **Obsidian Titanium** (machined bevel &amp; sapphire), **Tactile 3D** (soft-bevel 3D studio depth), **Enamel Cloisonne** (fired enamel &amp; gold bezel), **Spatial Frosted** (frosted acrylic ambient glow), and **Satin Vibrant** (high-contrast satin gloss).
 
 ---
 
@@ -32,11 +33,13 @@ Shared chrome and controls across workspaces:
 | **ICM** | 382 | 15 kpc – 4 Mpc | TNG-Cluster (352), TNG300-1 (20), SIMBA-100 (10) |
 | **IGM** | 6 | 25 kpc – 303 Mpc | TNG300-1, TNG100-1, TNG50-1, Illustris-1, SIMBA-100, CAMELS-TNG |
 
-All hosted cubes and TNGS sightlines stream once from Hugging Face and persist under `~/.cache/cosmic-gas-studio/hf/`, serving repeat views in `< 1 ms`. Inspect or purge the cache from **Help → Data Credits**.
+All hosted cubes and TNGS sightlines stream once from Hugging Face and persist under `~/.cache/cosmic-gas-studio/hf/` (the default cache directory retained for backward compatibility; override with `CGS_CACHE_DIR`), serving repeat views in `< 1 ms`. Inspect or purge the cache from **Help → Data Credits**.
 
 ---
 
-## 3. 3D Layers, Transfer Functions &amp; THOR Live Controls
+## 3. 6-Tab Pro 3D Render Studio, 3D Layers &amp; THOR Live Controls
+
+- **6-Tab Pro 3D Render Studio:** Docked controls organized into six specialized tabs — **Volume** (transfer functions, 9 colormaps, opacity, density bounds, gas/emission field), **Stars** (Lupton `asinh` stretch, 5 dust extinction laws, star/dust balance), **Camera** (Perspective/Orthographic projection, `FOV 15°–90°`, reproducible Face-On / Edge-On / Iso / Core Zoom / Virial `R200c` / CGM Wide presets), **Post-FX** (exposure, tone mapping, bloom, contrast, background), **Slice** (zero-reload `Near / Far` depth-slab clipping `[0.00, 1.00]` and focal-plane slicing), and **Presets** (curated cinema and science looks such as `Crisp FIRE-2 Stars` and `Deep CGM Halo`).
 
 - **Volumetric Gas (`L0–L4`):** Nested concentric WebGL2 GLSL3 cubes with fine-into-coarse streaming as you zoom in.
 - **Lupton `asinh` Stars &amp; 5 Dust Laws:** Stellar bulge/disk/halo rendering with `SKIRT (THEMIS + HG)`, `Temet MW (Cardelli+89)`, `Calzetti+00`, `Milky Way (CCM89)`, and `FIRE Studio (Pei+92)` extinction laws.
@@ -90,7 +93,7 @@ Press **`?`** anywhere (including while focused on the 3D WebGL2 canvas) to disp
 | :--- | :--- |
 | `?` | Toggle Keyboard Shortcuts Overlay |
 | `⌘K` / `Ctrl+K` | Open Fuzzy Command Palette |
-| `⌘,` / `Ctrl+,` | Open Studio Settings (Tooltips, Publication Math, Accessibility, Audio) |
+| `⌘,` / `Ctrl+,` | Open Studio Settings (6-Style Icon System, Tooltips, Publication Math, Accessibility, Audio) |
 | `⌘O` / `Ctrl+O` | Open Local Simulation / IllustrisTNG 39-Field Search |
 | `⌘B` / `\` | Toggle Left Object Rail |
 | `Alt+Shift+1` / `2` / `3` / `4` | Switch Workspace Tab (`3D View` / `2D Maps` / `Spectra` / `Studio`) |

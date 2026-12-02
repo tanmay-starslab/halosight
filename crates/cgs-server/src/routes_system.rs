@@ -451,11 +451,7 @@ fn build_telemetry_response(state: &AppState, cached: CachedTelemetryStats) -> T
         Err(_) => (None, None, "error".to_string()),
     };
 
-    let counters = state
-        .counters
-        .read()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let counters = &state.counters;
     let (object_cache_entries, object_cache_bytes) = state
         .object_cache
         .read()
@@ -480,11 +476,11 @@ fn build_telemetry_response(state: &AppState, cached: CachedTelemetryStats) -> T
         ram_total_mb: cached.ram_total_mb,
         active_snapshot,
         kdtree_build_ms,
-        last_raycast_ms: counters.last_raycast_ms,
-        last_voigt_ms: counters.last_voigt_ms,
-        last_voxelize_ms: counters.last_voxelize_ms,
-        total_raycasts: counters.total_raycasts,
-        total_voxelizations: counters.total_voxelizations,
+        last_raycast_ms: counters.last_raycast_ms(),
+        last_voigt_ms: counters.last_voigt_ms(),
+        last_voxelize_ms: counters.last_voxelize_ms(),
+        total_raycasts: counters.total_raycasts.load(Ordering::Relaxed),
+        total_voxelizations: counters.total_voxelizations.load(Ordering::Relaxed),
         object_cache_hits: counters.object_cache_hits.load(Ordering::Relaxed),
         object_cache_misses: counters.object_cache_misses.load(Ordering::Relaxed),
         object_cache_evictions: counters.object_cache_evictions.load(Ordering::Relaxed),

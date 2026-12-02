@@ -485,7 +485,7 @@ export class ChemEvoModal {
               data-tip-physics="SFR(t) = ε(SF) × M(gas)(t)"
             >
               <span class="ce-slider-lbl">${formatMathHtml('$\\epsilon_{\\rm SF}$')}</span>
-              <input type="range" class="ce-slider" data-slot="ce-sfe-slider" min="0.05" max="4.0" step="0.05" value="0.42" />
+              <input type="range" class="ce-slider" data-slot="ce-sfe-slider" min="0.05" max="4.0" step="0.05" value="0.42" aria-label="Star-formation efficiency epsilon_SF" />
               <span class="ce-slider-val mono" data-slot="ce-sfe-val">0.42 Gyr⁻¹</span>
             </label>
 
@@ -496,7 +496,7 @@ export class ChemEvoModal {
               data-tip-physics="Mdot_out = eta_M * SFR"
             >
               <span class="ce-slider-lbl">${formatMathHtml('$\\eta_M$')}</span>
-              <input type="range" class="ce-slider" data-slot="ce-eta-slider" min="0.0" max="5.0" step="0.05" value="0.85" />
+              <input type="range" class="ce-slider" data-slot="ce-eta-slider" min="0.0" max="5.0" step="0.05" value="0.85" aria-label="Outflow mass-loading factor eta_M" />
               <span class="ce-slider-val mono" data-slot="ce-eta-val">0.85</span>
             </label>
 
@@ -507,7 +507,7 @@ export class ChemEvoModal {
               data-tip-physics="DTD(Ia)(Δt) ∝ Δt⁻¹˙¹ for Δt ≥ τ(Ia)"
             >
               <span class="ce-slider-lbl">${formatMathHtml('$\\tau_{\\rm Ia}$')}</span>
-              <input type="range" class="ce-slider" data-slot="ce-tau-slider" min="30" max="250" step="5" value="80" />
+              <input type="range" class="ce-slider" data-slot="ce-tau-slider" min="30" max="250" step="5" value="80" aria-label="SN Ia minimum delay time tau_Ia in Myr" />
               <span class="ce-slider-val mono" data-slot="ce-tau-val">80 Myr</span>
             </label>
           </div>

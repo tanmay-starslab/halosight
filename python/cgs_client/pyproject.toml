@@ -21,3 +21,6 @@ dev = ["pytest>=7.0", "numpy>=1.22", "h5py>=3.8"]
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["cgs_client*"]
+
+[tool.setuptools.package-data]
+cgs_client = ["py.typed"]

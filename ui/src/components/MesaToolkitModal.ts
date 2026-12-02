@@ -2,7 +2,7 @@ import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
-import { escapeHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { uisfx } from '../utils/uisfx';
 import { UI_SANS, UI_MONO } from '../utils/typography';
@@ -1163,7 +1163,10 @@ export class MesaToolkitModal {
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('Hertzsprung-Russell Diagram', pad.l + pw / 2, 18);
-    ctx.fillText('log\u2081\u2080(T_eff / K)  [hotter left]', pad.l + pw / 2, h - 8);
+    drawMathText(ctx, 'log_{10}(T_{eff} / K)  [hotter left]', pad.l + pw / 2, h - 8, {
+      color: isLight ? '#0f172a' : '#e2e8f0',
+      align: 'center',
+    });
     ctx.save();
     ctx.translate(16, pad.t + ph / 2);
     ctx.rotate(-Math.PI / 2);
@@ -1378,11 +1381,17 @@ export class MesaToolkitModal {
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('Central Temperature vs Central Density Track', pad.l + pw / 2, 18);
-    ctx.fillText('log\u2081\u2080(\u03c1_c / g cm\u207b\u00b3)', pad.l + pw / 2, h - 8);
+    drawMathText(ctx, 'log_{10}(\u03c1_{c} / g cm^{-3})', pad.l + pw / 2, h - 8, {
+      color: isLight ? '#0f172a' : '#e2e8f0',
+      align: 'center',
+    });
     ctx.save();
     ctx.translate(16, pad.t + ph / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillText('log\u2081\u2080(T_c / K)', 0, 0);
+    drawMathText(ctx, 'log_{10}(T_{c} / K)', 0, 0, {
+      color: isLight ? '#0f172a' : '#e2e8f0',
+      align: 'center',
+    });
     ctx.restore();
   }
 }
