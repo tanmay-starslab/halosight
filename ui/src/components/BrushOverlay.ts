@@ -320,6 +320,7 @@ export class BrushOverlay {
   private curPx: [number, number] | null = null;
   private lassoPx: Array<[number, number]> = [];
   private unsub: (() => void) | null = null;
+  private abortActiveDrag: (() => void) | null = null;
 
   constructor(opts: BrushOverlayOptions) {
     ensureBrushStyles();
@@ -590,6 +591,20 @@ export class BrushOverlay {
     const onUp = (e: PointerEvent) => finishDrag(e, true);
     const onCancel = (e: PointerEvent) => finishDrag(e, false);
 
+    this.abortActiveDrag = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      if (!this.dragging) return;
+      this.dragging = false;
+      this.activePointerId = null;
+      this.startPx = null;
+      this.curPx = null;
+      this.lassoPx = [];
+      this.clearDraft();
+      this.opts.onLiveDrag?.(false);
+    };
+
     this.svg.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
       const tool = this.currentTool();
@@ -607,6 +622,9 @@ export class BrushOverlay {
       }
       e.preventDefault();
       e.stopPropagation();
+      if (this.dragging) {
+        this.abortActiveDrag?.();
+      }
       this.dragging = true;
       this.activePointerId = e.pointerId;
       window.addEventListener('pointermove', onMove);
@@ -623,6 +641,8 @@ export class BrushOverlay {
   }
 
   dispose(): void {
+    this.abortActiveDrag?.();
+    this.abortActiveDrag = null;
     this.unsub?.();
     this.unsub = null;
     this.svg.remove();

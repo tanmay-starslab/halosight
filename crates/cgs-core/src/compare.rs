@@ -857,6 +857,9 @@ fn get_or_build_radix2_plan(n: usize) -> Arc<Radix2Plan> {
     }
     let built = Arc::new(Radix2Plan::new(n));
     if let Ok(mut guard) = cache.lock() {
+        if !guard.contains_key(&n) && guard.len() >= MAX_DFT_CACHE_ENTRIES {
+            guard.clear();
+        }
         guard.insert(n, Arc::clone(&built));
     }
     built

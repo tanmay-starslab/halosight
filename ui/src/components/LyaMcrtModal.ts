@@ -270,7 +270,7 @@ function ensureLyaMcrtStyles(): void {
   style.id = STYLE_ID;
   style.textContent = `
     .lya-backdrop {
-      z-index: 1210;
+      z-index: var(--z-modal, 200);
       padding: 16px;
     }
     .lya-card {
@@ -661,6 +661,10 @@ export class LyaMcrtModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    if (this.debounceTimer !== null) {
+      window.clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
     this.el.setAttribute('aria-hidden', 'true');
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;

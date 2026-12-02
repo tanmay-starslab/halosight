@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 
@@ -439,5 +439,134 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       const ratio = contrastRatio(parseHexRgb(fgMatch[1]), parseHexRgb(bgMatch[1]));
       assert.ok(ratio >= 4.5, `Expected >= 4.5:1 contrast for ${sel}, got ${ratio.toFixed(2)}:1`);
     }
+  });
+
+  it('defines Light theme overrides with WCAG 2.2 AA contrast in RockstarToolkitModal and PynbodyToolkitModal', () => {
+    const lightSolid = parseHexRgb(getVarValue(lightThemeBlock, '--bg-surface-solid'));
+
+    const rockstarSrc = readFileSync(
+      resolve(process.cwd(), 'src/components/RockstarToolkitModal.ts'),
+      'utf8',
+    );
+    for (const sel of [
+      "[data-theme='light'] .rockstar-tk-header",
+      "[data-theme='light'] .rockstar-tk-sidebar",
+      "[data-theme='light'] .rockstar-tk-kpi",
+      "[data-theme='light'] .rockstar-tk-btn",
+      "[data-theme='light'] .rockstar-tk-table th",
+      "[data-theme='light'] .rockstar-tk-code",
+      "[data-theme='light'] .rockstar-tk-tab[aria-selected=\"true\"]",
+    ]) {
+      assert.ok(rockstarSrc.includes(sel), `Expected ${sel} in RockstarToolkitModal.ts`);
+    }
+    const rockstarTabMatch = rockstarSrc.match(
+      /\[data-theme='light'\] \.rockstar-tk-tab\[aria-selected="true"\]\s*\{[^}]*color:\s*(#[0-9a-fA-F]{6});/,
+    );
+    assert.ok(rockstarTabMatch, 'Expected hex color on Light Mode Rockstar active tab');
+    const rockstarTabRatio = contrastRatio(parseHexRgb(rockstarTabMatch[1]), lightSolid);
+    assert.ok(
+      rockstarTabRatio >= 4.5,
+      `Expected >= 4.5:1 contrast for Light Mode Rockstar active tab, got ${rockstarTabRatio.toFixed(2)}:1`,
+    );
+
+    const pynbodySrc = readFileSync(
+      resolve(process.cwd(), 'src/components/PynbodyToolkitModal.ts'),
+      'utf8',
+    );
+    for (const sel of [
+      "[data-theme='light'] .pynbody-tk-header",
+      "[data-theme='light'] .pynbody-tk-btn",
+      "[data-theme='light'] .pynbody-tk-canvas-box",
+      "[data-theme='light'] .pynbody-tk-canvas-title",
+      "[data-theme='light'] .pynbody-tk-code",
+      "[data-theme='light'] .pynbody-tk-tab[aria-selected=\"true\"]",
+    ]) {
+      assert.ok(pynbodySrc.includes(sel), `Expected ${sel} in PynbodyToolkitModal.ts`);
+    }
+    const pynbodyTabMatch = pynbodySrc.match(
+      /\[data-theme='light'\] \.pynbody-tk-tab\[aria-selected="true"\]\s*\{[^}]*color:\s*(#[0-9a-fA-F]{6});/,
+    );
+    assert.ok(pynbodyTabMatch, 'Expected hex color on Light Mode Pynbody active tab');
+    const pynbodyTabRatio = contrastRatio(parseHexRgb(pynbodyTabMatch[1]), lightSolid);
+    assert.ok(
+      pynbodyTabRatio >= 4.5,
+      `Expected >= 4.5:1 contrast for Light Mode Pynbody active tab, got ${pynbodyTabRatio.toFixed(2)}:1`,
+    );
+  });
+
+  it('unifies modal/popover z-indices across studio.css and all component stylesheets on the monotonic scale', () => {
+    assert.match(extractRuleBody(studioCss, '.modal-overlay'), /z-index:\s*var\(--z-modal\);/);
+
+    const ramsesSrc = readFileSync(
+      resolve(process.cwd(), 'src/components/RamsesToolkitModal.ts'),
+      'utf8',
+    );
+    assert.match(ramsesSrc, /\.ramses-backdrop\s*\{[^}]*z-index:\s*var\(--z-modal,\s*200\);/);
+
+    const obsSrc = readFileSync(
+      resolve(process.cwd(), 'src/components/ObsOverlayPicker.ts'),
+      'utf8',
+    );
+    assert.match(obsSrc, /\.obs-popover\s*\{[^}]*z-index:\s*var\(--z-modal-top,\s*220\);/);
+    assert.match(obsSrc, /\.obs-upload-backdrop\s*\{[^}]*z-index:\s*var\(--z-modal-top,\s*220\);/);
+
+    const ionZoomSrc = readFileSync(
+      resolve(process.cwd(), 'src/components/IonZoomModal.ts'),
+      'utf8',
+    );
+    assert.match(
+      ionZoomSrc,
+      /\.ion-zoom-backdrop\s*\{[^}]*z-index:\s*var\(--z-modal-top,\s*220\);[^}]*backdrop-filter:\s*none;/s,
+    );
+
+    const componentsDir = resolve(process.cwd(), 'src/components');
+    for (const file of readdirSync(componentsDir)) {
+      if (!file.endsWith('.ts')) continue;
+      const src = readFileSync(resolve(componentsDir, file), 'utf8');
+      for (const match of src.matchAll(/\bz-index:\s*(\d+)\s*;/g)) {
+        const value = Number(match[1]);
+        assert.ok(
+          value < 95,
+          `${file} contains hardcoded z-index: ${value}; modals/popovers must use var(--z-menu), var(--z-modal), or var(--z-modal-top)`,
+        );
+      }
+    }
+  });
+
+  it('prevents 1024px-1280px split grid clipping in CambClassToolkitModal and VpfitToolkitModal', () => {
+    const lightSolid = parseHexRgb(getVarValue(lightThemeBlock, '--bg-surface-solid'));
+
+    const cambSrc = readFileSync(
+      resolve(process.cwd(), 'src/components/CambClassToolkitModal.ts'),
+      'utf8',
+    );
+    assert.match(
+      cambSrc,
+      /\.camb-modal-body\s*\{[^}]*grid-template-columns:\s*310px\s+minmax\(0,\s*1fr\);/,
+    );
+    assert.match(cambSrc, /\.camb-main\s*\{[^}]*min-width:\s*0;/);
+    assert.match(cambSrc, /\.camb-tabs\s*\{[^}]*flex-wrap:\s*wrap;/);
+    assert.match(cambSrc, /\.camb-table-wrap\s*\{[^}]*overflow-x:\s*auto;/);
+    assert.ok(cambSrc.includes("[data-theme='light'] .camb-canvas-wrap"));
+    const cambErrMatch = cambSrc.match(
+      /\[data-theme='light'\] \.camb-error\s*\{[^}]*color:\s*(#[0-9a-fA-F]{6});/,
+    );
+    assert.ok(cambErrMatch, 'Expected hex color on Light Mode .camb-error');
+    const cambErrRatio = contrastRatio(parseHexRgb(cambErrMatch[1]), lightSolid);
+    assert.ok(
+      cambErrRatio >= 4.5,
+      `Expected >= 4.5:1 contrast for Light Mode .camb-error, got ${cambErrRatio.toFixed(2)}:1`,
+    );
+
+    const vpfitSrc = readFileSync(
+      resolve(process.cwd(), 'src/components/VpfitToolkitModal.ts'),
+      'utf8',
+    );
+    assert.match(
+      vpfitSrc,
+      /\.vpfit-body\s*\{[^}]*grid-template-columns:\s*minmax\(430px,\s*46%\)\s+minmax\(0,\s*1fr\);/,
+    );
+    assert.match(vpfitSrc, /\.vpfit-left\s*\{[^}]*min-width:\s*0;/);
+    assert.match(vpfitSrc, /\.vpfit-right\s*\{[^}]*min-width:\s*0;/);
   });
 });

@@ -250,7 +250,7 @@ function ensureSkirtStyles(): void {
   const style = document.createElement('style');
   style.id = 'skirt-toolkit-modal-styles';
   style.textContent = `
-    .skirt-backdrop { z-index: 1200; }
+    .skirt-backdrop { z-index: var(--z-modal, 200); }
     .skirt-card {
       width: min(1180px, 95vw);
       max-height: 91vh;

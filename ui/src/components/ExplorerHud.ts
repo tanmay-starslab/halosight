@@ -352,6 +352,15 @@ export class ExplorerHud {
   private orbitBtn!: HTMLButtonElement;
   private camButtons = new Map<CameraPreset, HTMLButtonElement>();
   private layerButtons = new Map<ExplorerLayerId, HTMLButtonElement>();
+  private unsubStore: (() => void) | null = null;
+  private beamRefreshTimer: number | null = null;
+  private readonly onWindowClick = (ev: MouseEvent): void => {
+    if (!this.pickerOpen) return;
+    const target = ev.target as Node | null;
+    if (target && !this.el.querySelector('.exp-picker-wrap')?.contains(target)) {
+      this.setPickerOpen(false);
+    }
+  };
 
   constructor(actions: ExplorerHudActions) {
     this.actions = actions;
@@ -362,10 +371,10 @@ export class ExplorerHud {
     this.render();
     this.sync(store.get());
 
-    store.subscribe((state, changed) => {
+    this.unsubStore = store.subscribe((state, changed) => {
       this.sync(state);
       if (changed.has('ray') && this.beamCardOpen) {
-        window.setTimeout(() => this.refreshBeamReadout(), 140);
+        this.scheduleBeamRefresh(140);
       }
       if (changed.has('uiMode') && state.uiMode === 'explorer') {
         this.pickerOpen = false;
@@ -374,13 +383,17 @@ export class ExplorerHud {
       }
     });
 
-    window.addEventListener('click', (ev) => {
-      if (!this.pickerOpen) return;
-      const target = ev.target as Node | null;
-      if (target && !this.el.querySelector('.exp-picker-wrap')?.contains(target)) {
-        this.setPickerOpen(false);
-      }
-    });
+    window.addEventListener('click', this.onWindowClick);
+  }
+
+  private scheduleBeamRefresh(delayMs: number): void {
+    if (this.beamRefreshTimer !== null) {
+      window.clearTimeout(this.beamRefreshTimer);
+    }
+    this.beamRefreshTimer = window.setTimeout(() => {
+      this.beamRefreshTimer = null;
+      this.refreshBeamReadout();
+    }, delayMs);
   }
 
   private render(): void {
@@ -623,7 +636,7 @@ export class ExplorerHud {
         store.selectObject(targetObj);
         this.setPickerOpen(false);
         if (this.beamCardOpen) {
-          window.setTimeout(() => this.refreshBeamReadout(), 180);
+          this.scheduleBeamRefresh(180);
         }
       });
     });
@@ -835,7 +848,7 @@ export class ExplorerHud {
     this.beamCardOpen = true;
     this.beamCardEl.hidden = false;
     this.refreshBeamReadout();
-    window.setTimeout(() => this.refreshBeamReadout(), 260);
+    this.scheduleBeamRefresh(260);
   }
 
   private refreshBeamReadout(): void {
@@ -931,5 +944,16 @@ export class ExplorerHud {
 
     this.orbitBtn.classList.toggle('active', state.autoOrbit);
     this.orbitBtn.setAttribute('aria-pressed', String(state.autoOrbit));
+  }
+
+  destroy(): void {
+    if (this.beamRefreshTimer !== null) {
+      window.clearTimeout(this.beamRefreshTimer);
+      this.beamRefreshTimer = null;
+    }
+    this.unsubStore?.();
+    this.unsubStore = null;
+    window.removeEventListener('click', this.onWindowClick);
+    this.el.remove();
   }
 }

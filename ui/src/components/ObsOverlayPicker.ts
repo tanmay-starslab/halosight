@@ -74,7 +74,7 @@ function ensureObsOverlayStyles(): void {
     }
     .obs-popover {
       position: fixed;
-      z-index: 4200;
+      z-index: var(--z-modal-top, 220);
       min-width: 268px;
       max-width: 340px;
       padding: 6px;
@@ -277,7 +277,7 @@ function ensureObsOverlayStyles(): void {
     .obs-upload-backdrop {
       position: fixed;
       inset: 0;
-      z-index: 4600;
+      z-index: var(--z-modal-top, 220);
       display: flex;
       align-items: center;
       justify-content: center;
@@ -492,6 +492,7 @@ export class ObsOverlayPicker {
   private selectedSubSample: string | null = null;
   private isOpen = false;
   private unsubSurveys: (() => void) | null = null;
+  private closeActiveUploadModal: (() => void) | null = null;
   private docClickHandler: (e: MouseEvent) => void;
   private keyDownHandler: (e: KeyboardEvent) => void;
 
@@ -617,8 +618,11 @@ export class ObsOverlayPicker {
   }
 
   dispose(): void {
+    this.closeActiveUploadModal?.();
+    this.closeActiveUploadModal = null;
     this.close();
     this.unsubSurveys?.();
+    this.unsubSurveys = null;
     this.popoverEl.remove();
   }
 
@@ -744,6 +748,8 @@ export class ObsOverlayPicker {
   }
 
   openUploadModal(): void {
+    this.closeActiveUploadModal?.();
+    this.closeActiveUploadModal = null;
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const defaultDomain = this.opts.defaultUploadDomain ?? this.opts.domains[0] ?? 'cgm_radial';
     const backdrop = document.createElement('div');
@@ -812,24 +818,32 @@ export class ObsOverlayPicker {
           !el.hasAttribute('disabled'),
       );
 
-    const closeModal = () => {
+    const closeModal = (restoreFocus = true) => {
       if (closed) return;
       closed = true;
+      if (this.closeActiveUploadModal === disposeModal) {
+        this.closeActiveUploadModal = null;
+      }
       window.removeEventListener('keydown', onKeyDown, true);
       backdrop.remove();
-      const target = isFocusableTarget(previousFocus) ? previousFocus : this.btnEl;
-      if (target && target.isConnected) {
-        target.focus({ preventScroll: true });
+      if (restoreFocus) {
+        const target = isFocusableTarget(previousFocus) ? previousFocus : this.btnEl;
+        if (target && target.isConnected) {
+          target.focus({ preventScroll: true });
+        }
       }
     };
+
+    const disposeModal = () => closeModal(false);
+    this.closeActiveUploadModal = disposeModal;
 
     window.addEventListener('keydown', onKeyDown, true);
 
     backdrop.addEventListener('click', (e) => {
       if (e.target === backdrop) closeModal();
     });
-    backdrop.querySelector('[data-obs-up-close]')?.addEventListener('click', closeModal);
-    backdrop.querySelector('[data-obs-up-cancel]')?.addEventListener('click', closeModal);
+    backdrop.querySelector('[data-obs-up-close]')?.addEventListener('click', () => closeModal());
+    backdrop.querySelector('[data-obs-up-cancel]')?.addEventListener('click', () => closeModal());
 
     const nameInput = backdrop.querySelector<HTMLInputElement>('[data-obs-up-name]')!;
     const domainSelect = backdrop.querySelector<HTMLSelectElement>('[data-obs-up-domain]')!;

@@ -1081,36 +1081,74 @@ pub fn compute_galaxy_kinematics(
     #[derive(Clone, Default)]
     struct RotBinAcc {
         m: f64,
-        v_r: f64,
-        v_r2: f64,
-        v_phi: f64,
-        v_phi2: f64,
-        v_z: f64,
-        v_z2: f64,
+        mean_r: f64,
+        m2_r: f64,
+        mean_phi: f64,
+        m2_phi: f64,
+        mean_z: f64,
+        m2_z: f64,
         count: usize,
     }
     impl RotBinAcc {
         #[inline]
         fn push(&mut self, m: f64, vr: f64, vphi: f64, vz: f64) {
-            self.m += m;
-            self.v_r += m * vr;
-            self.v_r2 += m * vr * vr;
-            self.v_phi += m * vphi;
-            self.v_phi2 += m * vphi * vphi;
-            self.v_z += m * vz;
-            self.v_z2 += m * vz * vz;
+            if m <= 0.0 {
+                return;
+            }
+            let new_m = self.m + m;
+            let frac = m / new_m;
+
+            let dr = vr - self.mean_r;
+            self.mean_r += frac * dr;
+            self.m2_r += m * dr * (vr - self.mean_r);
+
+            let dp = vphi - self.mean_phi;
+            self.mean_phi += frac * dp;
+            self.m2_phi += m * dp * (vphi - self.mean_phi);
+
+            let dz = vz - self.mean_z;
+            self.mean_z += frac * dz;
+            self.m2_z += m * dz * (vz - self.mean_z);
+
+            self.m = new_m;
             self.count += 1;
+        }
+        #[inline]
+        fn merge(&mut self, other: &Self) {
+            if other.count == 0 || other.m <= 0.0 {
+                return;
+            }
+            if self.count == 0 || self.m <= 0.0 {
+                *self = other.clone();
+                return;
+            }
+            let new_m = self.m + other.m;
+            let w_factor = (self.m * other.m) / new_m;
+            let frac_b = other.m / new_m;
+
+            let dr = other.mean_r - self.mean_r;
+            self.mean_r += dr * frac_b;
+            self.m2_r += other.m2_r + dr * dr * w_factor;
+
+            let dp = other.mean_phi - self.mean_phi;
+            self.mean_phi += dp * frac_b;
+            self.m2_phi += other.m2_phi + dp * dp * w_factor;
+
+            let dz = other.mean_z - self.mean_z;
+            self.mean_z += dz * frac_b;
+            self.m2_z += other.m2_z + dz * dz * w_factor;
+
+            self.m = new_m;
+            self.count += other.count;
         }
         fn finalize(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
             if self.count < 3 || self.m <= 0.0 {
                 return (None, None, None);
             }
-            let mr = self.v_r / self.m;
-            let mp = self.v_phi / self.m;
-            let mz = self.v_z / self.m;
-            let var_r = (self.v_r2 / self.m - mr * mr).max(0.0);
-            let var_p = (self.v_phi2 / self.m - mp * mp).max(0.0);
-            let var_z = (self.v_z2 / self.m - mz * mz).max(0.0);
+            let mp = self.mean_phi;
+            let var_r = (self.m2_r / self.m).max(0.0);
+            let var_p = (self.m2_phi / self.m).max(0.0);
+            let var_z = (self.m2_z / self.m).max(0.0);
             let sigma_1d = ((var_r + var_p + var_z) / 3.0).sqrt();
             let v_over_sig = if sigma_1d > 1e-3 {
                 Some(mp.abs() / sigma_1d)
@@ -1163,14 +1201,7 @@ pub fn compute_galaxy_kinematics(
             || vec![RotBinAcc::default(); n_rbins],
             |mut a, b| {
                 for k in 0..n_rbins {
-                    a[k].m += b[k].m;
-                    a[k].v_r += b[k].v_r;
-                    a[k].v_r2 += b[k].v_r2;
-                    a[k].v_phi += b[k].v_phi;
-                    a[k].v_phi2 += b[k].v_phi2;
-                    a[k].v_z += b[k].v_z;
-                    a[k].v_z2 += b[k].v_z2;
-                    a[k].count += b[k].count;
+                    a[k].merge(&b[k]);
                 }
                 a
             },
@@ -1222,14 +1253,7 @@ pub fn compute_galaxy_kinematics(
             || vec![RotBinAcc::default(); n_rbins],
             |mut a, b| {
                 for k in 0..n_rbins {
-                    a[k].m += b[k].m;
-                    a[k].v_r += b[k].v_r;
-                    a[k].v_r2 += b[k].v_r2;
-                    a[k].v_phi += b[k].v_phi;
-                    a[k].v_phi2 += b[k].v_phi2;
-                    a[k].v_z += b[k].v_z;
-                    a[k].v_z2 += b[k].v_z2;
-                    a[k].count += b[k].count;
+                    a[k].merge(&b[k]);
                 }
                 a
             },

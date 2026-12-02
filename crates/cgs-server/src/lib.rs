@@ -295,6 +295,8 @@ pub struct AppState {
     pub svo_cache: Arc<RwLock<svo_api::SvoCache>>,
     pub local_viz_cache: Arc<RwLock<local_viz::LocalVizCache>>,
     pub local_viz_prewarming: Arc<Mutex<HashSet<local_viz::LocalVizPrewarmKey>>>,
+    pub local_viz_prewarm_sem: Arc<tokio::sync::Semaphore>,
+    pub local_viz_prewarm_gen: Arc<AtomicU64>,
     pub local_viz_inflight: local_viz::LocalVizInflightLevels,
     pub hosted_inflight: routes_hosted::HostedInflightMap,
     pub object_cache: Arc<RwLock<cache::LruTtlCache<String, Arc<LoadedSnapshot>>>>,
@@ -375,6 +377,10 @@ impl AppState {
             svo_cache: Arc::new(RwLock::new(svo_api::SvoCache::default())),
             local_viz_cache: Arc::new(RwLock::new(local_viz::new_local_viz_cache())),
             local_viz_prewarming: Arc::new(Mutex::new(HashSet::new())),
+            local_viz_prewarm_sem: Arc::new(tokio::sync::Semaphore::new(
+                local_viz::MAX_CONCURRENT_LOCAL_VIZ_PREWARMS,
+            )),
+            local_viz_prewarm_gen: Arc::new(AtomicU64::new(0)),
             local_viz_inflight: local_viz::new_local_viz_inflight(),
             hosted_inflight: routes_hosted::new_hosted_inflight(),
             object_cache: Arc::new(RwLock::new(cache::LruTtlCache::new(
@@ -625,10 +631,11 @@ impl AppState {
         ver
     }
 
-    /// Install `entry` into `self.loaded` ONLY if `self.loaded` is currently `None`.
-    /// Returns the active `(Arc<LoadedSnapshot>, version)` — either the newly installed
-    /// snapshot or the existing snapshot installed by a concurrent caller — without wiping
-    /// `local_viz_cache` when a snapshot was already present.
+    /// Install `entry` into `self.loaded` ONLY on cold start (`self.loaded` is `None` AND
+    /// `snapshot_version == 1`, its initial value before any snapshot is loaded). Guarding on
+    /// `snapshot_version <= 1` prevents a concurrent cold-start bootstrap (e.g. `demo-cgm`
+    /// from `local_viz`) from clobbering `self.loaded` while `recenter_loaded_snapshot_if_version`
+    /// has temporarily detached the active snapshot for out-of-lock in-place recentering.
     pub fn set_loaded_snapshot_if_empty(
         &self,
         mut entry: Arc<LoadedSnapshot>,
@@ -649,6 +656,11 @@ impl AppState {
                     self.current_snapshot_version()
                 };
                 return (Arc::clone(existing), ver);
+            }
+            if self.snapshot_version.load(Ordering::SeqCst) > 1 {
+                // Another snapshot was already loaded (e.g. detached mid-recenter); do not
+                // install the cold-start fallback or bump `snapshot_version`.
+                return (entry, 0);
             }
             let ver = self.snapshot_version.fetch_add(1, Ordering::SeqCst) + 1;
             if let Some(inner) = Arc::get_mut(&mut entry) {
@@ -716,7 +728,8 @@ impl AppState {
 
     /// Apply `frame` to the loaded snapshot iff its version still equals `expected_version`.
     /// When no other reader holds a clone of the `Arc<LoadedSnapshot>` (`strong_count == 1`),
-    /// drops the old `SpatialIndex` first and mutates `GasSnapshot` in-place (zero snapshot
+    /// detaches the `Arc` under a brief write lock (never holding `self.loaded` across CPU work),
+    /// drops the old `SpatialIndex` first, and mutates `GasSnapshot` in-place (zero snapshot
     /// clone, avoiding 2x peak RAM on multi-million-cell HDF5 snapshots). Falls back to
     /// out-of-lock clone + version-CAS when concurrent readers are active.
     pub fn recenter_loaded_snapshot_if_version(
@@ -724,7 +737,7 @@ impl AppState {
         expected_version: u64,
         frame: &cgs_core::frame::GalaxyFrame,
     ) -> Option<(cgs_core::snapshot::SnapshotMeta, bool)> {
-        let shared_fallback = {
+        let taken_or_shared = {
             let mut guard = self.loaded.write().ok()?;
             let cur = guard.as_ref()?;
             if cur.version != expected_version {
@@ -732,6 +745,17 @@ impl AppState {
             }
             if Arc::strong_count(cur) == 1 {
                 let old = guard.take()?;
+                let claim_ver = self.snapshot_version.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok((old, claim_ver))
+            } else {
+                Err(Arc::clone(cur))
+            }
+        };
+
+        match taken_or_shared {
+            Ok((old, claim_ver)) => {
+                // Lock is released before heavy CPU work so concurrent HTTP readers never stall
+                // and a panic in `apply_frame` / `SpatialIndex::build` cannot poison `self.loaded`.
                 let LoadedSnapshot {
                     mut snapshot,
                     index,
@@ -743,39 +767,51 @@ impl AppState {
                 snapshot.apply_frame(frame);
                 let meta = snapshot.meta.clone();
                 let new_index = SpatialIndex::build(&snapshot);
-                let ver = self.snapshot_version.fetch_add(1, Ordering::SeqCst) + 1;
-                *guard = Some(Arc::new(LoadedSnapshot {
-                    snapshot,
-                    index: new_index,
-                    source,
-                    version: ver,
-                }));
-                drop(guard);
-                self.clear_local_viz_caches();
-                return Some((meta, true));
-            }
-            Arc::clone(cur)
-        };
 
-        // Concurrent reader holds an Arc clone: clone snapshot out-of-lock, drop our ref to the
-        // old Arc before building the new KD-tree, then CAS-swap by version.
-        let source = shared_fallback.source.clone();
-        let mut snapshot = shared_fallback.snapshot.clone();
-        drop(shared_fallback);
-        snapshot.apply_frame(frame);
-        let meta = snapshot.meta.clone();
-        let index = SpatialIndex::build(&snapshot);
-        let entry = Arc::new(LoadedSnapshot {
-            snapshot,
-            index,
-            source,
-            version: 0,
-        });
-        self.replace_loaded_snapshot_if_version(expected_version, entry)?;
-        Some((meta, false))
+                let installed = {
+                    let mut guard = self.loaded.write().ok()?;
+                    if guard.is_none() && self.snapshot_version.load(Ordering::SeqCst) == claim_ver {
+                        let ver = self.snapshot_version.fetch_add(1, Ordering::SeqCst) + 1;
+                        *guard = Some(Arc::new(LoadedSnapshot {
+                            snapshot,
+                            index: new_index,
+                            source,
+                            version: ver,
+                        }));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !installed {
+                    return None;
+                }
+                self.clear_local_viz_caches();
+                Some((meta, true))
+            }
+            Err(shared_fallback) => {
+                // Concurrent reader holds an Arc clone: clone snapshot out-of-lock, drop our ref to
+                // the old Arc before building the new KD-tree, then CAS-swap by version.
+                let source = shared_fallback.source.clone();
+                let mut snapshot = shared_fallback.snapshot.clone();
+                drop(shared_fallback);
+                snapshot.apply_frame(frame);
+                let meta = snapshot.meta.clone();
+                let index = SpatialIndex::build(&snapshot);
+                let entry = Arc::new(LoadedSnapshot {
+                    snapshot,
+                    index,
+                    source,
+                    version: 0,
+                });
+                self.replace_loaded_snapshot_if_version(expected_version, entry)?;
+                Some((meta, false))
+            }
+        }
     }
 
     fn clear_local_viz_caches(&self) {
+        self.local_viz_prewarm_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut cache) = self.local_viz_cache.write() {
             cache.clear();
         }

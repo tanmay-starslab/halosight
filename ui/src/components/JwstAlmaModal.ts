@@ -344,6 +344,7 @@ export class JwstAlmaModal {
   private abortCtrl: AbortController | null = null;
   private sedAbortCtrl: AbortController | null = null;
   private zDebounceTimer: number | null = null;
+  private pendingSedRefresh = false;
   private downloadingFits = false;
 
   private statusEl!: HTMLElement;
@@ -735,13 +736,22 @@ export class JwstAlmaModal {
     dialog?.focus();
 
     if (!this.data) {
+      this.pendingSedRefresh = false;
       void this.fetchFullAnalysis();
+    } else if (this.pendingSedRefresh) {
+      this.pendingSedRefresh = false;
+      void this.fetchSedOnly();
     } else {
       requestAnimationFrame(() => this.redrawAll());
     }
   }
 
   close(opts?: { silent?: boolean }): void {
+    if (this.zDebounceTimer !== null) {
+      window.clearTimeout(this.zDebounceTimer);
+      this.zDebounceTimer = null;
+      this.pendingSedRefresh = true;
+    }
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -754,6 +764,10 @@ export class JwstAlmaModal {
   }
 
   destroy(): void {
+    if (this.zDebounceTimer !== null) {
+      window.clearTimeout(this.zDebounceTimer);
+      this.zDebounceTimer = null;
+    }
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.abortCtrl?.abort();
@@ -830,6 +844,7 @@ export class JwstAlmaModal {
   }
 
   private async fetchFullAnalysis(): Promise<void> {
+    this.pendingSedRefresh = false;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
@@ -869,6 +884,7 @@ export class JwstAlmaModal {
   }
 
   private async fetchSedOnly(): Promise<void> {
+    this.pendingSedRefresh = false;
     if (!this.data) {
       await this.fetchFullAnalysis();
       return;

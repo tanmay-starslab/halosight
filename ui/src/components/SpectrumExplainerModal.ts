@@ -66,7 +66,7 @@ function ensureExplainerModalStyles(): void {
   style.id = STYLE_ELEMENT_ID;
   style.textContent = `
     .explainer-modal-backdrop {
-      z-index: 640;
+      z-index: var(--z-modal, 200);
       padding: 18px;
     }
 
