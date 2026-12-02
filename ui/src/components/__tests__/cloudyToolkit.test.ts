@@ -59,10 +59,12 @@ describe('CloudyToolkitModal helpers and registration invariants', () => {
       assert.ok(!/\$[^$]+\$/.test(call), `Raw LaTeX found in canvas fillText(): ${call}`);
     }
 
-    // Backdrop z-index must stay <= 100 so .cgs-toast (z-index: 160) is never occluded
-    const zMatch = modalSrc.match(/\.cloudy-tk-backdrop\s*\{[\s\S]*?z-index:\s*(\d+)/);
-    assert.ok(zMatch, '.cloudy-tk-backdrop z-index rule not found');
-    assert.ok(Number(zMatch[1]) <= 100, `Expected backdrop z-index <= 100, got ${zMatch[1]}`);
+    // Backdrop z-index must use the unified --z-modal token so Command Palette, DnD, and Toasts stack above it
+    assert.match(
+      modalSrc,
+      /\.cloudy-tk-backdrop\s*\{[\s\S]*?z-index:\s*var\(--z-modal(?:,\s*\d+)?\)/,
+      '.cloudy-tk-backdrop must use var(--z-modal)',
+    );
 
     // Keyboard accessibility, labeled log_u slider, and Dual-Engine bridge UI
     assert.match(modalSrc, /:focus-visible/);

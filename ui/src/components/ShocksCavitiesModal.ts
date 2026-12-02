@@ -235,7 +235,7 @@ function ensureStyles(): void {
     .sc-backdrop {
       align-items: center;
       padding: 12px;
-      z-index: 1090;
+      z-index: var(--z-modal, 200);
     }
     .sc-card {
       width: min(1320px, calc(100vw - 24px));

@@ -219,7 +219,7 @@ function ensureStyles(): void {
 .colossus-tk-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 95;
+  z-index: var(--z-modal, 200);
   display: none;
   align-items: center;
   justify-content: center;

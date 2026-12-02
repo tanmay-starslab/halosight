@@ -74,7 +74,7 @@ function ensureObsOverlayStyles(): void {
     }
     .obs-popover {
       position: fixed;
-      z-index: 4200;
+      z-index: var(--z-menu, 90);
       min-width: 268px;
       max-width: 340px;
       padding: 6px;
@@ -277,7 +277,7 @@ function ensureObsOverlayStyles(): void {
     .obs-upload-backdrop {
       position: fixed;
       inset: 0;
-      z-index: 4600;
+      z-index: var(--z-modal, 200);
       display: flex;
       align-items: center;
       justify-content: center;

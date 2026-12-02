@@ -281,7 +281,7 @@ function ensureVoigtLabStyles(): void {
   style.id = STYLE_ID;
   style.textContent = `
     .vl-backdrop {
-      z-index: 95;
+      z-index: var(--z-modal, 200);
     }
     .vl-card {
       width: min(96vw, 1340px);

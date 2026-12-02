@@ -91,7 +91,7 @@ describe('PhoebeToolkitModal (Dual-Engine Eclipsing Binary Studio)', () => {
     const css = readSrc('styles/studio.css');
     assert.match(
       css,
-      /\.modal-overlay\s*\{[^}]*position:\s*fixed;[^}]*inset:\s*0;[^}]*z-index:\s*1200;[^}]*display:\s*none;[^}]*align-items:\s*center;[^}]*justify-content:\s*center;/s,
+      /\.modal-overlay\s*\{[^}]*position:\s*fixed;[^}]*inset:\s*0;[^}]*z-index:\s*var\(--z-modal\);[^}]*display:\s*none;[^}]*align-items:\s*center;[^}]*justify-content:\s*center;/s,
     );
     assert.match(css, /\.modal-overlay\.open\s*\{\s*display:\s*flex;\s*\}/);
     assert.match(css, /\.modal-overlay\[hidden\]\s*\{\s*display:\s*none;\s*\}/);

@@ -72,9 +72,11 @@ describe('PynbodyToolkitModal helpers and registration invariants', () => {
       assert.ok(!/\$[^$]+\$/.test(call), `Raw LaTeX found in canvas fillText(): ${call}`);
     }
 
-    const zMatch = modalSrc.match(/\.pynbody-tk-backdrop\s*\{[\s\S]*?z-index:\s*(\d+)/);
-    assert.ok(zMatch, '.pynbody-tk-backdrop z-index rule not found');
-    assert.ok(Number(zMatch[1]) <= 100, `Expected backdrop z-index <= 100, got ${zMatch[1]}`);
+    assert.match(
+      modalSrc,
+      /\.pynbody-tk-backdrop\s*\{[\s\S]*?z-index:\s*var\(--z-modal(?:,\s*\d+)?\)/,
+      '.pynbody-tk-backdrop must use var(--z-modal)',
+    );
 
     assert.match(modalSrc, /:focus-visible/);
     assert.match(modalSrc, /role="tablist"/);

@@ -270,7 +270,7 @@ function ensureLyaMcrtStyles(): void {
   style.id = STYLE_ID;
   style.textContent = `
     .lya-backdrop {
-      z-index: 1210;
+      z-index: var(--z-modal, 200);
       padding: 16px;
     }
     .lya-card {

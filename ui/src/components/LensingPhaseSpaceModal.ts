@@ -249,7 +249,7 @@ function ensureStyles(): void {
     .lp-backdrop {
       align-items: center;
       padding: 12px;
-      z-index: 1092;
+      z-index: var(--z-modal, 200);
     }
     .lp-card {
       width: min(1320px, calc(100vw - 24px));

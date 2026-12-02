@@ -69,10 +69,12 @@ describe('ReboundToolkitModal helpers, registration, and UI invariants', () => {
       assert.ok(!/\$[^$]+\$/.test(call), `Raw LaTeX found in canvas fillText(): ${call}`);
     }
 
-    // Backdrop z-index <= 100
-    const zMatch = modalSrc.match(/\.rebound-tk-backdrop\s*\{[\s\S]*?z-index:\s*(\d+)/);
-    assert.ok(zMatch, '.rebound-tk-backdrop z-index rule not found');
-    assert.ok(Number(zMatch[1]) <= 100, `Expected backdrop z-index <= 100, got ${zMatch[1]}`);
+    // Backdrop z-index must use unified --z-modal token
+    assert.match(
+      modalSrc,
+      /\.rebound-tk-backdrop\s*\{[\s\S]*?z-index:\s*var\(--z-modal(?:,\s*\d+)?\)/,
+      '.rebound-tk-backdrop must use var(--z-modal)',
+    );
 
     // Accessibility, Dual-Engine badge, AbortController + monotonic guard, popout URL cleanup
     assert.match(modalSrc, /:focus-visible/);
