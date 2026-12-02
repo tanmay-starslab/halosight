@@ -24,17 +24,34 @@ use cgs_core::ml_phase_space::{
 use serde::Deserialize;
 use std::sync::Arc;
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_samples_for_ml(
+async fn pre_resolve_ml_object_snapshot(
     state: &AppState,
-    loaded_active: Option<Arc<LoadedSnapshot>>,
+    loaded_active: &Option<Arc<LoadedSnapshot>>,
     preset: MlDatasetPreset,
-    max_samples: usize,
-    seed: u64,
     object_id: Option<&str>,
     scale: Option<&str>,
     suite: Option<&str>,
     box_size_kpc: Option<f64>,
+) -> Option<Arc<LoadedSnapshot>> {
+    if preset != MlDatasetPreset::ActiveSnapshot || loaded_active.is_some() {
+        return None;
+    }
+    let oid = object_id.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(
+        state
+            .get_or_build_object_snapshot_async(oid, scale, suite, box_size_kpc)
+            .await,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_samples_for_ml(
+    loaded_active: Option<Arc<LoadedSnapshot>>,
+    object_snap: Option<Arc<LoadedSnapshot>>,
+    preset: MlDatasetPreset,
+    max_samples: usize,
+    seed: u64,
+    object_id: Option<&str>,
 ) -> (Vec<GasFeatureSample>, f64, String) {
     if preset == MlDatasetPreset::ActiveSnapshot {
         if let Some(active) = loaded_active {
@@ -46,8 +63,8 @@ fn resolve_samples_for_ml(
                 return (samples, rvir, label);
             }
         }
-        if let Some(oid) = object_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let cached = state.get_or_build_object_snapshot(oid, scale, suite, box_size_kpc);
+        if let Some(cached) = object_snap {
+            let oid = object_id.map(str::trim).unwrap_or("object");
             let snap = &cached.snapshot;
             let samples = extract_samples_from_snapshot(snap, max_samples, seed);
             let rvir = snap.meta.rvir_kpc.max(snap.meta.box_size_kpc * 0.25).max(1.0);
@@ -73,19 +90,25 @@ pub async fn ml_cluster_handler(
     Json(req): Json<MlClusterRequest>,
 ) -> Response {
     let loaded = state.loaded.read().ok().and_then(|g| g.clone());
-    let state_clone = state.clone();
+    let object_snap = pre_resolve_ml_object_snapshot(
+        &state,
+        &loaded,
+        req.preset,
+        req.object_id.as_deref(),
+        req.scale.as_deref(),
+        req.suite.as_deref(),
+        req.box_size_kpc,
+    )
+    .await;
 
     let res = tokio::task::spawn_blocking(move || {
         let (samples, rvir, source_label) = resolve_samples_for_ml(
-            &state_clone,
             loaded,
+            object_snap,
             req.preset,
             req.max_samples,
             req.seed,
             req.object_id.as_deref(),
-            req.scale.as_deref(),
-            req.suite.as_deref(),
-            req.box_size_kpc,
         );
         run_ml_cluster_analysis(&samples, source_label, rvir, &req)
     })
@@ -112,19 +135,25 @@ pub async fn ml_anomalies_handler(
     Json(req): Json<MlAnomalyRequest>,
 ) -> Response {
     let loaded = state.loaded.read().ok().and_then(|g| g.clone());
-    let state_clone = state.clone();
+    let object_snap = pre_resolve_ml_object_snapshot(
+        &state,
+        &loaded,
+        req.preset,
+        req.object_id.as_deref(),
+        req.scale.as_deref(),
+        req.suite.as_deref(),
+        req.box_size_kpc,
+    )
+    .await;
 
     let res = tokio::task::spawn_blocking(move || {
         let (samples, _rvir, source_label) = resolve_samples_for_ml(
-            &state_clone,
             loaded,
+            object_snap,
             req.preset,
             req.max_samples,
             req.seed,
             req.object_id.as_deref(),
-            req.scale.as_deref(),
-            req.suite.as_deref(),
-            req.box_size_kpc,
         );
         run_ml_anomaly_detection(&samples, source_label, &req)
     })
@@ -168,7 +197,24 @@ pub async fn ml_export_handler(
     Json(req): Json<MlExportRequest>,
 ) -> Response {
     let loaded = state.loaded.read().ok().and_then(|g| g.clone());
-    let state_clone = state.clone();
+    let object_snap = if req.result.is_none() {
+        if let Some(ref cr) = req.cluster_request {
+            pre_resolve_ml_object_snapshot(
+                &state,
+                &loaded,
+                cr.preset,
+                cr.object_id.as_deref(),
+                cr.scale.as_deref(),
+                cr.suite.as_deref(),
+                cr.box_size_kpc,
+            )
+            .await
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let format = req.format.trim().to_ascii_lowercase();
 
     let res = tokio::task::spawn_blocking(
@@ -177,29 +223,23 @@ pub async fn ml_export_handler(
                 (Some(r), _) => r,
                 (None, Some(cr)) => {
                     let (samples, rvir, source_label) = resolve_samples_for_ml(
-                        &state_clone,
                         loaded,
+                        object_snap,
                         cr.preset,
                         cr.max_samples,
                         cr.seed,
                         cr.object_id.as_deref(),
-                        cr.scale.as_deref(),
-                        cr.suite.as_deref(),
-                        cr.box_size_kpc,
                     );
                     run_ml_cluster_analysis(&samples, source_label, rvir, &cr)?
                 }
                 (None, None) => {
                     let cr = MlClusterRequest::default();
                     let (samples, rvir, source_label) = resolve_samples_for_ml(
-                        &state_clone,
                         loaded,
+                        None,
                         cr.preset,
                         cr.max_samples,
                         cr.seed,
-                        None,
-                        None,
-                        None,
                         None,
                     );
                     run_ml_cluster_analysis(&samples, source_label, rvir, &cr)?

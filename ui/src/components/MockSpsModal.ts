@@ -2,6 +2,7 @@ import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
+import { safeFixed } from '../utils/safeFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
@@ -1054,21 +1055,41 @@ export class MockSpsModal {
   private renderKpis(): void {
     const d = this.data;
     if (!d) return;
+    const bandNames = Array.isArray(d.photometry?.band_names) ? d.photometry.band_names : [];
+    const abObs = Array.isArray(d.photometry?.ab_mag_observed) ? d.photometry.ab_mag_observed : [];
+    const midBandName = bandNames[1] ?? bandNames[0] ?? 'Band';
+    const midBandMag = abObs.length > 1 ? abObs[1] : abObs[0];
+    const hasColorBands = bandNames.length >= 3;
+    const colorDiff =
+      hasColorBands && Number.isFinite(abObs[0]) && Number.isFinite(abObs[2])
+        ? safeFixed(abObs[0] - abObs[2], 2)
+        : '\u2014';
+    const colorSub = hasColorBands
+      ? `${escapeHtml(bandNames[0])}-${escapeHtml(bandNames[2])} = ${colorDiff}`
+      : '\u2014';
+    const peakSnr = d.photometry?.peak_snr;
+    const peakSnrStr =
+      typeof peakSnr === 'number' && Number.isFinite(peakSnr)
+        ? peakSnr >= 100
+          ? peakSnr.toFixed(0)
+          : peakSnr.toFixed(1)
+        : '\u2014';
+
     const cards = [
       {
         label: formatMathHtml('$D_n(4000)$ / $\\mathrm{H}\\delta_A$'),
-        value: `${d.indices_attenuated.dn4000.toFixed(2)} | ${d.indices_attenuated.hdelta_a.toFixed(1)} Å`,
-        sub: escapeHtml(d.indices_attenuated.spectral_class),
+        value: `${safeFixed(d.indices_attenuated?.dn4000, 2)} | ${safeFixed(d.indices_attenuated?.hdelta_a, 1)} Å`,
+        sub: escapeHtml(d.indices_attenuated?.spectral_class ?? '\u2014'),
       },
       {
         label: formatMathHtml('Half-Light $R_e$'),
-        value: `${d.photometry.re_kpc.toFixed(2)} kpc`,
-        sub: `${d.photometry.re_arcsec.toFixed(2)}" (PSF ${d.photometry.psf_fwhm_arcsec.toFixed(3)}")`,
+        value: `${safeFixed(d.photometry?.re_kpc, 2)} kpc`,
+        sub: `${safeFixed(d.photometry?.re_arcsec, 2)}" (PSF ${safeFixed(d.photometry?.psf_fwhm_arcsec, 3)}")`,
       },
       {
-        label: formatMathHtml('Integrated AB (${d.photometry.band_names[1]})'.replace('${d.photometry.band_names[1]}', d.photometry.band_names[1])),
-        value: `${d.photometry.ab_mag_observed[1].toFixed(2)} mag`,
-        sub: `${escapeHtml(d.photometry.band_names[0])}-${escapeHtml(d.photometry.band_names[2])} = ${(d.photometry.ab_mag_observed[0] - d.photometry.ab_mag_observed[2]).toFixed(2)}`,
+        label: formatMathHtml(`Integrated AB (${midBandName})`),
+        value: `${safeFixed(midBandMag, 2)} mag`,
+        sub: colorSub,
       },
       {
         label: formatMathHtml('Age$_{\\rm LW}$ / Age$_{\\rm MW}$'),
@@ -1077,13 +1098,13 @@ export class MockSpsModal {
       },
       {
         label: formatMathHtml('$[\\mathrm{MgFe}]\'$ / $\\mathrm{Mg}\\,b$'),
-        value: `${d.indices_attenuated.mg_fe_prime.toFixed(2)} | ${d.indices_attenuated.mg_b.toFixed(2)} Å`,
-        sub: formatMathHtml(`$\\mathrm{H}\\beta = ${d.indices_attenuated.hbeta.toFixed(2)}$ Å`),
+        value: `${safeFixed(d.indices_attenuated?.mg_fe_prime, 2)} | ${safeFixed(d.indices_attenuated?.mg_b, 2)} Å`,
+        sub: formatMathHtml(`$\\mathrm{H}\\beta = ${safeFixed(d.indices_attenuated?.hbeta, 2)}$ Å`),
       },
       {
         label: formatMathHtml('Peak SNR / $\\mu_e$'),
-        value: `SNR ${d.photometry.peak_snr >= 100 ? d.photometry.peak_snr.toFixed(0) : d.photometry.peak_snr.toFixed(1)}`,
-        sub: `${d.photometry.mu_e_mag_arcsec2.toFixed(1)} mag/arcsec²`,
+        value: `SNR ${peakSnrStr}`,
+        sub: `${safeFixed(d.photometry?.mu_e_mag_arcsec2, 1)} mag/arcsec²`,
       },
     ];
     this.kpiStripEl.innerHTML = cards
@@ -1105,22 +1126,22 @@ export class MockSpsModal {
     const sfhBadge = this.el.querySelector('[data-slot="sfh-badge"]');
 
     if (intrBadge) {
-      intrBadge.textContent = `${d.photometry.band_names.join(' / ')} | ${d.photometry.fov_kpc.toFixed(1)} kpc`;
+      intrBadge.textContent = `${bandNames.join(' / ')} | ${safeFixed(d.photometry?.fov_kpc, 1)} kpc`;
     }
     if (obsBadge) {
-      obsBadge.textContent = `PSF ${d.apply_psf ? `${d.photometry.psf_fwhm_arcsec.toFixed(3)}"` : 'Off'} | z = ${d.redshift.toFixed(2)}`;
+      obsBadge.textContent = `PSF ${d.apply_psf ? `${safeFixed(d.photometry?.psf_fwhm_arcsec, 3)}"` : 'Off'} | z = ${safeFixed(d.redshift, 2)}`;
     }
     if (photMeta) {
-      photMeta.textContent = `D_L = ${d.luminosity_distance_mpc.toFixed(1)} Mpc | ${d.kpc_per_arcsec.toFixed(2)} kpc/"`;
+      photMeta.textContent = `D_L = ${safeFixed(d.luminosity_distance_mpc, 1)} Mpc | ${safeFixed(d.kpc_per_arcsec, 2)} kpc/"`;
     }
     if (lickClass) {
-      lickClass.textContent = d.indices_attenuated.spectral_class;
+      lickClass.textContent = d.indices_attenuated?.spectral_class ?? '\u2014';
     }
     if (gradBadge) {
       gradBadge.textContent = `d[Fe/H]/d(R/Re) = ${fmtSigned(d.grad_feh_per_re, 2)} dex`;
     }
     if (sfhBadge) {
-      sfhBadge.textContent = `t50 = ${d.t50_gyr.toFixed(1)} Gyr | t90 = ${d.t90_gyr.toFixed(1)} Gyr`;
+      sfhBadge.textContent = `t50 = ${safeFixed(d.t50_gyr, 1)} Gyr | t90 = ${safeFixed(d.t90_gyr, 1)} Gyr`;
     }
   }
 
@@ -1129,18 +1150,23 @@ export class MockSpsModal {
     if (!d) return;
     const channels = ['Blue RGB Channel', 'Green RGB Channel', 'Red RGB Channel'];
     const p = d.photometry;
-    this.photTableBodyEl.innerHTML = [0, 1, 2]
-      .map(
-        (i) => `
+    const bandNames = Array.isArray(p?.band_names) ? p.band_names : [];
+    const nBands = Math.min(3, bandNames.length);
+    const indices = Array.from({ length: nBands }, (_, i) => i);
+    this.photTableBodyEl.innerHTML = indices
+      .map((i) => {
+        const dustVal = p.dust_attenuation_mag?.[i];
+        const dustStr = typeof dustVal === 'number' && Number.isFinite(dustVal) ? `+${dustVal.toFixed(2)}` : '\u2014';
+        return `
       <tr>
-        <td class="mono"><strong>${escapeHtml(p.band_names[i])}</strong></td>
-        <td class="mono">${p.lambda_eff_um[i].toFixed(3)}</td>
-        <td class="mono">${p.ab_mag_intrinsic[i].toFixed(2)}</td>
-        <td class="mono">${p.ab_mag_observed[i].toFixed(2)}</td>
-        <td class="mono">+${p.dust_attenuation_mag[i].toFixed(2)}</td>
+        <td class="mono"><strong>${escapeHtml(bandNames[i])}</strong></td>
+        <td class="mono">${safeFixed(p.lambda_eff_um?.[i], 3)}</td>
+        <td class="mono">${safeFixed(p.ab_mag_intrinsic?.[i], 2)}</td>
+        <td class="mono">${safeFixed(p.ab_mag_observed?.[i], 2)}</td>
+        <td class="mono">${dustStr}</td>
         <td>${channels[i]}</td>
-      </tr>`,
-      )
+      </tr>`;
+      })
       .join('');
   }
 

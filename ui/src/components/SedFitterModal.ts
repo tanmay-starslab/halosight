@@ -2,6 +2,7 @@ import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { escapeHtml } from '../utils/mathFormat';
+import { safeFixed, safePrecision } from '../utils/safeFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
@@ -875,15 +876,17 @@ export class SedFitterModal {
     for (const name of ['log_mstar', 'log_sfr', 'a_v', 'age_gyr', 'log_z_zsun']) {
       const p = pick(name);
       if (!p) continue;
+      const hi = Number.isFinite(p.p84) && Number.isFinite(p.p50) ? safeFixed(p.p84 - p.p50, 2) : '\u2014';
+      const lo = Number.isFinite(p.p50) && Number.isFinite(p.p16) ? safeFixed(p.p50 - p.p16, 2) : '\u2014';
       kpiItems.push({
         label: formatParamHtml(name),
-        val: p.p50.toFixed(2),
-        sub: `+${(p.p84 - p.p50).toFixed(2)} / -${(p.p50 - p.p16).toFixed(2)}`,
+        val: safeFixed(p.p50, 2),
+        sub: `+${hi} / -${lo}`,
       });
     }
     kpiItems.push({
       label: '<i>&#967;</i><sup>2</sup><sub>&#957;</sub>',
-      val: res.reduced_chi2.toFixed(2),
+      val: safeFixed(res.reduced_chi2, 2),
       sub: `dof ${res.dof} | ${res.n_posterior_draws} draws`,
     });
 
@@ -903,15 +906,15 @@ export class SedFitterModal {
   private renderPosteriorTable(res: SedFitterResult): void {
     this.postTableBody.innerHTML = res.posteriors
       .map((p) => {
-        const hi = (p.p84 - p.p50).toFixed(3);
-        const lo = (p.p50 - p.p16).toFixed(3);
+        const hi = Number.isFinite(p.p84) && Number.isFinite(p.p50) ? safeFixed(p.p84 - p.p50, 3) : '\u2014';
+        const lo = Number.isFinite(p.p50) && Number.isFinite(p.p16) ? safeFixed(p.p50 - p.p16, 3) : '\u2014';
         return `
           <tr>
             <td>${formatParamHtml(p.name)}</td>
-            <td>${p.p50.toFixed(3)} (+${hi} / -${lo})</td>
-            <td>${p.map_value.toFixed(3)}</td>
-            <td>${p.std.toFixed(3)}</td>
-            <td>${p.r_hat.toFixed(3)}</td>
+            <td>${safeFixed(p.p50, 3)} (+${hi} / -${lo})</td>
+            <td>${safeFixed(p.map_value, 3)}</td>
+            <td>${safeFixed(p.std, 3)}</td>
+            <td>${safeFixed(p.r_hat, 3)}</td>
           </tr>
         `;
       })
@@ -925,11 +928,11 @@ export class SedFitterModal {
           <tr>
             <td>${escapeHtml(b.band)}</td>
             <td>${escapeHtml(b.survey)}</td>
-            <td>${b.lambda_eff_um.toFixed(3)}</td>
-            <td><input type="number" step="any" data-phot-idx="${idx}" data-phot-field="flux" aria-label="Observed flux for ${escapeHtml(b.band)} in microJanskys" value="${b.flux_obs_ujy.toPrecision(4)}" /></td>
-            <td><input type="number" step="any" data-phot-idx="${idx}" data-phot-field="err" aria-label="Flux uncertainty for ${escapeHtml(b.band)} in microJanskys" value="${b.flux_err_ujy.toPrecision(3)}" /></td>
-            <td>${b.flux_model_ujy.toPrecision(4)}</td>
-            <td>${b.residual_sigma >= 0 ? '+' : ''}${b.residual_sigma.toFixed(2)}</td>
+            <td>${safeFixed(b.lambda_eff_um, 3)}</td>
+            <td><input type="number" step="any" data-phot-idx="${idx}" data-phot-field="flux" aria-label="Observed flux for ${escapeHtml(b.band)} in microJanskys" value="${safePrecision(b.flux_obs_ujy, 4, '')}" /></td>
+            <td><input type="number" step="any" data-phot-idx="${idx}" data-phot-field="err" aria-label="Flux uncertainty for ${escapeHtml(b.band)} in microJanskys" value="${safePrecision(b.flux_err_ujy, 3, '')}" /></td>
+            <td>${safePrecision(b.flux_model_ujy, 4)}</td>
+            <td>${typeof b.residual_sigma === 'number' && Number.isFinite(b.residual_sigma) ? `${b.residual_sigma >= 0 ? '+' : ''}${b.residual_sigma.toFixed(2)}` : '\u2014'}</td>
           </tr>
         `,
       )

@@ -622,17 +622,21 @@ pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHead
 /// Load a full 2D/3D/4D (with degenerate `NAXIS4=1`) FITS cube from disk into `FitsCube3D`.
 pub fn load_fits_cube(path: &Path) -> Result<FitsCube3D, IoError> {
     let file = File::open(path)?;
+    let known_total_bytes = file.metadata().ok().map(|m| m.len());
     let mut reader = BufReader::with_capacity(1 << 20, file);
-    load_fits_cube_from_reader(&mut reader)
+    load_fits_cube_from_reader(&mut reader, known_total_bytes)
 }
 
 /// Parse a FITS cube directly from an in-memory byte slice.
 pub fn parse_fits_cube_from_bytes(bytes: &[u8]) -> Result<FitsCube3D, IoError> {
     let mut cursor = Cursor::new(bytes);
-    load_fits_cube_from_reader(&mut cursor)
+    load_fits_cube_from_reader(&mut cursor, Some(bytes.len() as u64))
 }
 
-fn load_fits_cube_from_reader<R: Read>(reader: &mut R) -> Result<FitsCube3D, IoError> {
+fn load_fits_cube_from_reader<R: Read>(
+    reader: &mut R,
+    known_total_bytes: Option<u64>,
+) -> Result<FitsCube3D, IoError> {
     let hdr = parse_fits_header_from_reader(reader)?;
     if hdr.data_bytes > MAX_FITS_PAYLOAD_BYTES {
         return Err(IoError::InvalidFits(format!(
@@ -649,12 +653,26 @@ fn load_fits_cube_from_reader<R: Read>(reader: &mut R) -> Result<FitsCube3D, IoE
     let bscale = hdr.bscale;
     let bzero = hdr.bzero;
 
-    // Stream-decode payload in bounded 1 MiB chunks directly into `Vec<f32>` so truncated
-    // streams fail cleanly without upfront full-payload allocation or double-buffering `raw`.
+    // Stream-decode payload in bounded 1 MiB chunks directly into `Vec<f32>`.
+    // When the backing file/slice length is known to cover the full payload, pre-allocate
+    // `total_voxels` once to eliminate exponential Vec doubling (3x peak RAM).
     const STREAM_CHUNK_BYTES: usize = 1 << 20; // divisible by all valid bpp (1, 2, 4, 8)
     let mut chunk_buf = vec![0u8; data_len.min(STREAM_CHUNK_BYTES)];
-    let mut data: Vec<f32> = Vec::with_capacity(total_voxels.min(STREAM_CHUNK_BYTES / bpp));
+    let payload_verified = known_total_bytes.is_some_and(|total| {
+        hdr.data_offset_bytes
+            .checked_add(hdr.data_bytes)
+            .is_some_and(|req| total >= req)
+    });
+    let initial_cap = if payload_verified {
+        total_voxels
+    } else {
+        total_voxels.min(STREAM_CHUNK_BYTES / bpp)
+    };
+    let mut data: Vec<f32> = Vec::with_capacity(initial_cap);
     let mut bytes_read = 0usize;
+    let mut vmin = f32::INFINITY;
+    let mut vmax = f32::NEG_INFINITY;
+    let mut finite_count = 0usize;
 
     while bytes_read < data_len {
         let to_read = (data_len - bytes_read).min(chunk_buf.len());
@@ -674,6 +692,7 @@ fn load_fits_cube_from_reader<R: Read>(reader: &mut R) -> Result<FitsCube3D, IoE
         }
         bytes_read += filled;
         let slice = &chunk_buf[..filled];
+        let chunk_start = data.len();
 
         match hdr.bitpix {
             -32 => data.par_extend(slice.par_chunks_exact(4).map(|c| {
@@ -711,24 +730,28 @@ fn load_fits_cube_from_reader<R: Read>(reader: &mut R) -> Result<FitsCube3D, IoE
                 )));
             }
         }
-    }
 
-    let (vmin, vmax, finite_count) = data
-        .par_iter()
-        .fold(
-            || (f32::INFINITY, f32::NEG_INFINITY, 0usize),
-            |(mn, mx, cnt), &v| {
-                if v.is_finite() {
-                    (mn.min(v), mx.max(v), cnt + 1)
-                } else {
-                    (mn, mx, cnt)
-                }
-            },
-        )
-        .reduce(
-            || (f32::INFINITY, f32::NEG_INFINITY, 0usize),
-            |(mn1, mx1, c1), (mn2, mx2, c2)| (mn1.min(mn2), mx1.max(mx2), c1 + c2),
-        );
+        // Fuse min/max/finite reduction while the 1 MiB chunk is still hot in L2/L3 cache.
+        let (c_min, c_max, c_cnt) = data[chunk_start..]
+            .par_iter()
+            .fold(
+                || (f32::INFINITY, f32::NEG_INFINITY, 0usize),
+                |(mn, mx, cnt), &v| {
+                    if v.is_finite() {
+                        (mn.min(v), mx.max(v), cnt + 1)
+                    } else {
+                        (mn, mx, cnt)
+                    }
+                },
+            )
+            .reduce(
+                || (f32::INFINITY, f32::NEG_INFINITY, 0usize),
+                |(mn1, mx1, c1), (mn2, mx2, c2)| (mn1.min(mn2), mx1.max(mx2), c1 + c2),
+            );
+        vmin = vmin.min(c_min);
+        vmax = vmax.max(c_max);
+        finite_count += c_cnt;
+    }
 
     let (vmin, vmax) = if finite_count > 0 {
         (vmin, vmax)
@@ -1132,8 +1155,54 @@ mod tests {
         );
         let cube = parse_fits_cube_from_bytes(&fits).expect("multi-chunk stream decode must pass");
         assert_eq!(cube.data.len(), total);
+        assert_eq!(
+            cube.data.capacity(),
+            total,
+            "verified payload must pre-allocate exact capacity without Vec doubling"
+        );
         assert_eq!(cube.vmin, 0.0);
         assert_eq!(cube.vmax, 96.0);
+        assert_eq!(cube.finite_count, total);
         assert_eq!(cube.data[total - 1], ((total - 1) % 97) as f32);
+    }
+
+    #[test]
+    fn test_fits_fused_chunk_stats_parity_with_nans() {
+        let (nx, ny, nz) = (512usize, 512usize, 2usize);
+        let total = nx * ny * nz;
+        let mut payload = Vec::with_capacity(total * 4);
+        let mut expected_min = f32::INFINITY;
+        let mut expected_max = f32::NEG_INFINITY;
+        let mut expected_finite = 0usize;
+        for i in 0..total {
+            let v = if i % 10_007 == 0 {
+                f32::NAN
+            } else if i % 20_011 == 0 {
+                f32::INFINITY
+            } else {
+                let x = ((i as f32) * 0.001).sin() * 42.5 - 3.25;
+                expected_min = expected_min.min(x);
+                expected_max = expected_max.max(x);
+                expected_finite += 1;
+                x
+            };
+            payload.extend_from_slice(&v.to_be_bytes());
+        }
+        let fits = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                  -32",
+                "NAXIS   =                    3",
+                "NAXIS1  =                  512",
+                "NAXIS2  =                  512",
+                "NAXIS3  =                    2",
+            ],
+            &payload,
+        );
+        let cube = parse_fits_cube_from_bytes(&fits).expect("multi-chunk NaN cube must pass");
+        assert_eq!(cube.data.capacity(), total);
+        assert_eq!(cube.finite_count, expected_finite);
+        assert_eq!(cube.vmin.to_bits(), expected_min.to_bits());
+        assert_eq!(cube.vmax.to_bits(), expected_max.to_bits());
     }
 }

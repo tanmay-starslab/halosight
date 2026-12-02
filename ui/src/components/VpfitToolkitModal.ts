@@ -530,7 +530,7 @@ export class VpfitToolkitModal {
             </label>
             <label class="vpfit-field">
               <span>S/N</span>
-              <input class="vpfit-input vpfit-input-num" type="number" step="2" min="5" max="200" value="32" data-vpfit-snr aria-label="Signal to noise ratio">
+              <input class="vpfit-input vpfit-input-num" type="number" step="1" min="5" max="200" value="32" data-vpfit-snr aria-label="Signal to noise ratio">
             </label>
             <button type="button" class="vpfit-btn vpfit-btn-primary" data-vpfit-run>Evaluate</button>
             <button type="button" class="vpfit-btn" data-vpfit-popout title="Open full-window toolkit">Pop-out</button>
