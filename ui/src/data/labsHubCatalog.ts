@@ -42,6 +42,8 @@ export type LabHubActionKey =
   | 'onOpenHalotoolsToolkit'
   | 'onOpenGalpyToolkit'
   | 'onOpenGalaxToolkit'
+  | 'onOpenMsaexpToolkit'
+  | 'onOpenPyigmToolkit'
   | 'onOpenPianistpyToolkit'
   | 'onOpenLinetoolsToolkit'
   | 'onOpenScalingExplorer'
@@ -316,6 +318,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['yt', 'trident', 'salsa', 'turk', 'hummels', 'boyd', 'light ray', 'tng', 'fire', 'eagle', 'simba', 'enzo', 'ramses', 'swift'],
   },
   {
+    id: 'pyigm',
+    actionKey: 'onOpenPyigmToolkit',
+    title: 'pyigm IGM & CGM Statistics Studio',
+    description: 'H I CDDF f(N_HI, X), pLLS/LLS/DLA incidence l(z), Worseck+14 mean free path, and CGM covering fraction.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['pyigm', 'igm', 'cgm', 'cddf', 'lls', 'plls', 'dla', 'mean free path', 'worseck', 'inoue', 'prochaska', 'cos-halos', 'covering fraction'],
+  },
+  {
     id: 'swift',
     actionKey: 'onOpenSwiftToolkit',
     title: 'SWIFT / swiftsimio SPH Studio',
@@ -341,6 +352,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'compare',
     keywords: ['galax', 'jax', 'autodiff', 'jacfwd', 'yoshida4', 'leapfrog', 'symplectic', 'chen25', 'fardal15', 'tidal stream', 'nfw', 'gradient'],
+  },
+  {
+    id: 'msaexp',
+    actionKey: 'onOpenMsaexpToolkit',
+    title: 'msaexp JWST NIRSpec MSA Studio',
+    description: 'PRISM/G140M/G235M/G395M 1D optimal extraction, wavelength-dependent LSF, z = 0 to 15 template fitting, and Balmer E(B-V).',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['msaexp', 'jwst', 'nirspec', 'msa', 'prism', 'g140m', 'g235m', 'g395m', 'z_spec', 'redshift', 'balmer', 'brammer', 'oiii', 'lya'],
   },
   {
     id: 'pianistpy',

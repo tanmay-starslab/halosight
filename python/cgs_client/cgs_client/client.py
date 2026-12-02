@@ -100,10 +100,12 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "lenstronomy",
     "linetools",
     "mesa",
+    "msaexp",
     "phoebe",
     "pianistpy",
     "ppxf",
     "prospector",
+    "pyigm",
     "pynbody-tangos",
     "pyneb",
     "radex",
@@ -1281,6 +1283,34 @@ class CgsClient:
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("galax", body)
+
+    def msaexp_status(self) -> dict[str, Any]:
+        """Query Dual-Engine msaexp JWST NIRSpec MSA bridge readiness (`GET /api/toolkits/msaexp/status`)."""
+        return self.toolkit_status("msaexp")
+
+    def run_msaexp(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine msaexp JWST NIRSpec MSA spectroscopy & redshift fitting (`POST /api/toolkits/msaexp/run`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("msaexp", body)
+
+    def pyigm_status(self) -> dict[str, Any]:
+        """Query Dual-Engine pyigm bridge availability (`GET /api/toolkits/pyigm/status`)."""
+        return self.toolkit_status("pyigm")
+
+    def run_pyigm(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine pyigm IGM/CGM H I CDDF, incidence, covering fraction, and mean free path."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("pyigm", body)
 
     def pianistpy_status(self) -> dict[str, Any]:
         """Query Dual-Engine PIANISTpy native & Python/JAX bridge availability (`GET /api/toolkits/pianistpy/status`)."""

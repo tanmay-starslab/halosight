@@ -24,6 +24,7 @@ const TOOLKIT_CATALOG_IDS = new Set([
   'prospector-toolkit',
   'radex-toolkit',
   'mesa-toolkit',
+  'msaexp',
   'cigale-toolkit',
   'ramses-toolkit',
   'lenstronomy-toolkit',
@@ -41,6 +42,7 @@ const TOOLKIT_CATALOG_IDS = new Set([
   'camb-class-toolkit',
   'halotools',
   'rockstar-toolkit',
+  'pyigm',
   'pianistpy',
   'linetools',
 ]);

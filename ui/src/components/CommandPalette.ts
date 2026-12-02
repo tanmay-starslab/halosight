@@ -200,12 +200,14 @@ export interface CommandPaletteActions {
   onOpenGalfitToolkit?: () => void;
   onOpenGalpyToolkit?: () => void;
   onOpenGalaxToolkit?: () => void;
+  onOpenPyigmToolkit?: () => void;
   onOpenPianistpyToolkit?: () => void;
   onOpenLinetoolsToolkit?: () => void;
   onOpenGizmoFireToolkit?: () => void;
   onOpenHalotoolsToolkit?: () => void;
   onOpenLenstronomyToolkit?: () => void;
   onOpenMesaToolkit?: () => void;
+  onOpenMsaexpToolkit?: () => void;
   onOpenPhoebeToolkit?: () => void;
   onOpenPpxfToolkit?: () => void;
   onOpenProspectorToolkit?: () => void;
@@ -1111,6 +1113,24 @@ export class CommandPalette {
       'galax toolkit dual engine jax autodiff jacfwd yoshida4 leapfrog symplectic tidal stream chen25 fardal15',
       31,
       () => this.extraActions.onOpenGalaxToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'msaexp JWST NIRSpec MSA Spectroscopy Toolkit',
+      'Dual-Engine Toolkit — NIRSpec PRISM/G140M/G235M/G395M 1D extraction, z = 0 to 15 fitting & Balmer E(B-V)',
+      'msaexp jwst nirspec msa toolkit dual engine prism g140m g235m g395m redshift z_spec balmer brammer',
+      31,
+      () => this.extraActions.onOpenMsaexpToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'pyigm IGM & CGM Absorber Statistics Toolkit',
+      'Dual-Engine Toolkit — H I CDDF f(N_HI, X), pLLS/LLS/DLA incidence l(z), Worseck+14 mean free path & CGM covering fraction',
+      'pyigm toolkit dual engine igm cgm cddf lls plls dla mean free path worseck inoue prochaska cos-halos covering fraction',
+      31,
+      () => this.extraActions.onOpenPyigmToolkit?.(),
     );
     this.pushItem(
       items,

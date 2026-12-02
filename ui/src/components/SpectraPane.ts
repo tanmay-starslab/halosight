@@ -4547,7 +4547,7 @@ export class SpectraPane {
                 data-tip="Adjust resolving power R (UV/EUV/X-ray), signal-to-noise S/N, velocity window, and sightline geometry."
                 data-tip-physics="Δv_LSF = c / R  |  Gaussian photon noise 1/(S/N) per resolution element"
               >
-                ${renderControlGlassIcon('spec-lsf', 14)}
+                ${renderControlGlassIcon('spec-lsf', 18)}
                 <span class="mono spectra-telemetry-content" data-slot="telemetry-pill"><span>R 18k</span><span class="v-sep" aria-hidden="true"></span><span>S/N 25</span></span>
                 <span class="spectra-pill-caret" aria-hidden="true">▾</span>
               </button>
@@ -4576,7 +4576,7 @@ export class SpectraPane {
                     </button>
                     <button type="button" role="checkbox" aria-checked="true" class="spectra-layer-check" data-toggle="voigt" data-tip-title="Voigt Fit" data-tip="Toggle LSF-convolved Voigt profile fit.">
                       <span class="check-box" aria-hidden="true">✓</span>
-                      ${renderControlGlassIcon('spec-voigt', 13)}
+                      ${renderControlGlassIcon('spec-voigt', 18)}
                       <span>Voigt</span>
                     </button>
                     <button type="button" role="checkbox" aria-checked="false" class="spectra-layer-check" data-action="toggle-explanations" data-tip-title="Physical Intuition" data-tip="Toggle Physical Intuition explanation cards.">
@@ -4587,7 +4587,7 @@ export class SpectraPane {
                 </div>
 
                 <div class="spectra-popover-section">
-                  <div class="field-group-label" style="display:inline-flex;align-items:center;gap:5px;">${renderControlGlassIcon('spec-frame-rest', 13)}<span>Observatory &amp; Redshift</span></div>
+                  <div class="field-group-label" style="display:inline-flex;align-items:center;gap:5px;">${renderControlGlassIcon('spec-frame-rest', 18)}<span>Observatory &amp; Redshift</span></div>
                   <div class="obs-popover-row">
                     <select class="obs-select" data-spectra-obs-preset aria-label="Observatory preset">
                       ${obsOptionsHtml}
@@ -4721,7 +4721,7 @@ export class SpectraPane {
               data-tip="Re-integrate the 16-ion Voigt absorption spectrum along the active 3D sightline."
               data-tip-physics="SALSA Voronoi ray-trace + CLOUDY ion fractions"
               data-tip-shortcut="Space"
-            >${renderControlGlassIcon('map-sightline', 13)}<span>Cast</span></button>
+            >${renderControlGlassIcon('map-sightline', 18)}<span>Cast</span></button>
           </div>
         </div>
 
