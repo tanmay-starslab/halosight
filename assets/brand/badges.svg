@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 30" width="820" height="30" role="img" aria-labelledby="badges-title">
-  <title id="badges-title">Cosmic Gas Studio capabilities: Pure Rust cgs-core, WebGL2 and Tauri 2.0, 901 Real Objects, 16-Ion CLOUDY and Voigt, MIT License</title>
+  <title id="badges-title">HaloSight capabilities: Pure Rust cgs-core, WebGL2 and Tauri 2.0, 901 Real Objects, 16-Ion CLOUDY and Voigt, MIT License</title>
   <g font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" text-anchor="middle">
     <!-- Badge 1: Pure Rust | cgs-core -->
     <g transform="translate(2, 2)">

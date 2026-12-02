@@ -1,4 +1,4 @@
-# Cosmic Gas Studio — Brand Tokens & Vector Suite
+# HaloSight — Brand Tokens & Vector Suite
 
 All brand assets in `assets/brand/`, `assets/icons/`, and `assets/diagrams/` are zero-dependency offline SVGs derived directly from the native app icon palette in [`scripts/generate_icons.py`](../../scripts/generate_icons.py).
 
