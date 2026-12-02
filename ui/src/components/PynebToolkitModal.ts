@@ -409,12 +409,13 @@ function injectPynebStyles(): void {
       cursor: pointer;
     }
     .pyneb-btn-primary {
-      background: #0284c7;
-      border-color: #0284c7;
+      background: #0369a1;
+      border-color: #0369a1;
       color: #ffffff;
     }
     .pyneb-btn-primary:hover {
-      background: #0369a1;
+      background: #075985;
+      border-color: #075985;
     }
     .pyneb-btn:focus-visible,
     .pyneb-tab-btn:focus-visible,

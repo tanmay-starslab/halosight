@@ -322,11 +322,11 @@ function ensureStyles(): void {
 .gizmo-fire-btn:hover { background: var(--bg-hover, #243352); }
 .gizmo-fire-btn:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
 .gizmo-fire-btn-primary {
-  background: #0284c7;
+  background: #0369a1;
   border-color: #38bdf8;
   color: #ffffff;
 }
-.gizmo-fire-btn-primary:hover { background: #0369a1; }
+.gizmo-fire-btn-primary:hover { background: #075985; }
 .gizmo-fire-body {
   display: grid;
   grid-template-columns: 310px 1fr;
@@ -489,9 +489,13 @@ function ensureStyles(): void {
   background: rgba(17, 19, 24, 0.06);
 }
 [data-theme='light'] .gizmo-fire-btn-primary {
-  background: #0284c7;
+  background: #0369a1;
   border-color: #0369a1;
   color: #ffffff;
+}
+[data-theme='light'] .gizmo-fire-btn-primary:hover {
+  background: #075985;
+  border-color: #075985;
 }
 [data-theme='light'] .gizmo-fire-field select,
 [data-theme='light'] .gizmo-fire-field input[type="text"] {

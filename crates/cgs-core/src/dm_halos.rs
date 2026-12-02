@@ -1949,15 +1949,15 @@ fn combine_v_tot(v_bar2_kms2: f64, v_dm_kms: f64) -> f64 {
 
 /// Compute signed baryonic squared velocity $V_{\rm bar}^2(r)$ at any radius $r$ by linear interpolation on decomposed points.
 fn interp_v_bar2(decomposed: &[DecomposedCurvePoint], r_kpc: f64) -> f64 {
-    if decomposed.is_empty() {
+    if decomposed.is_empty() || !r_kpc.is_finite() {
         return 0.0;
     }
     if r_kpc <= decomposed[0].r_kpc {
         return decomposed[0].v_bar2_kms2 * (r_kpc / decomposed[0].r_kpc.max(1e-6));
     }
     let last = decomposed.len() - 1;
-    if r_kpc >= decomposed[last].r_kpc {
-        return decomposed[last].v_bar2_kms2 * (decomposed[last].r_kpc / r_kpc);
+    if last == 0 || r_kpc >= decomposed[last].r_kpc {
+        return decomposed[last].v_bar2_kms2 * (decomposed[last].r_kpc / r_kpc.max(1e-6));
     }
     let idx = decomposed.partition_point(|p| p.r_kpc < r_kpc).clamp(1, last);
     let p0 = &decomposed[idx - 1];
@@ -3271,5 +3271,29 @@ mod tests {
             );
         }
         assert!(dutton_maccio14_c200c(10.0_f64.powf(15.5), 15.0) < 5.0);
+    }
+
+    #[test]
+    fn interp_v_bar2_single_point_and_non_finite_radius_no_panic() {
+        let single = [DecomposedCurvePoint {
+            r_kpc: 5.0,
+            v_obs_kms: 120.0,
+            v_err_kms: 5.0,
+            v_gas_kms: 40.0,
+            v_disk_scaled_kms: 80.0,
+            v_bulge_scaled_kms: 0.0,
+            v_bar_kms: 89.44,
+            v_bar2_kms2: 8000.0,
+            v_dm_inferred_kms: 80.0,
+            f_bar: 0.55,
+            f_dm: 0.45,
+            rho_dm_emp_msun_kpc3: None,
+        }];
+        assert_eq!(interp_v_bar2(&single, f64::NAN), 0.0);
+        assert_eq!(interp_v_bar2(&single, f64::INFINITY), 0.0);
+        assert_eq!(interp_v_bar2(&single, f64::NEG_INFINITY), 0.0);
+        assert!(interp_v_bar2(&single, 2.5).is_finite());
+        assert!(interp_v_bar2(&single, 10.0).is_finite());
+        assert_eq!(interp_v_bar2(&[], f64::NAN), 0.0);
     }
 }
