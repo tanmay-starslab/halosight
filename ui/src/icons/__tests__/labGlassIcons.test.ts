@@ -23,6 +23,7 @@ const TOOLKIT_CATALOG_IDS = new Set([
   'prospector-toolkit',
   'radex-toolkit',
   'mesa-toolkit',
+  'msaexp',
   'cigale-toolkit',
   'ramses-toolkit',
   'lenstronomy-toolkit',
@@ -44,6 +45,7 @@ const TOOLKIT_CATALOG_IDS = new Set([
   'pyigm',
   'pianistpy',
   'linetools',
+  'thor',
 ]);
 
 const NON_TOOLKIT_SCIENCE_LABS = LABS_HUB_CATALOG.filter(

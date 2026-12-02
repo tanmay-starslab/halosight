@@ -434,11 +434,15 @@ def test_new_typed_sdk_wrappers_and_slug_validation() -> None:
 def test_toolkit_status_routes_all_33_toolkits_including_bridge_and_engines() -> None:
     from cgs_client import CANONICAL_TOOLKIT_SLUGS, TOOLKIT_STATUS_SUBPATH
 
-    assert len(CANONICAL_TOOLKIT_SLUGS) == 35
+    assert len(CANONICAL_TOOLKIT_SLUGS) == 38
     assert "rbcodes" in CANONICAL_TOOLKIT_SLUGS
+    assert "halox" in CANONICAL_TOOLKIT_SLUGS
+    assert "msaexp" in CANONICAL_TOOLKIT_SLUGS
     assert "pyigm" in CANONICAL_TOOLKIT_SLUGS
     assert "pianistpy" in CANONICAL_TOOLKIT_SLUGS
+    assert "thor" in CANONICAL_TOOLKIT_SLUGS
     assert "linetools" in CANONICAL_TOOLKIT_SLUGS
+    assert "thor" in CANONICAL_TOOLKIT_SLUGS
     assert "voigtfit" in CANONICAL_TOOLKIT_SLUGS
     assert TOOLKIT_STATUS_SUBPATH == {
         "prospector": "bridge",
@@ -466,11 +470,14 @@ def test_toolkit_status_routes_all_33_toolkits_including_bridge_and_engines() ->
     assert "/api/toolkits/eazy-sextractor/engines" in seen_paths
     assert "/api/toolkits/cloudy/status" in seen_paths
     assert "/api/toolkits/rbcodes/status" in seen_paths
+    assert "/api/toolkits/halox/status" in seen_paths
+    assert "/api/toolkits/msaexp/status" in seen_paths
     assert "/api/toolkits/pyigm/status" in seen_paths
     assert "/api/toolkits/pianistpy/status" in seen_paths
     assert "/api/toolkits/linetools/status" in seen_paths
+    assert "/api/toolkits/thor/status" in seen_paths
     assert "/api/toolkits/voigtfit/status" in seen_paths
-    assert len(seen_paths) == 35
+    assert len(seen_paths) == 38
 
     # Convenience methods rbcodes_status() and rbcodes_run()
     rb_calls: list[tuple[str, str, Any]] = []
@@ -492,6 +499,41 @@ def test_toolkit_status_routes_all_33_toolkits_including_bridge_and_engines() ->
         ),
     ]
 
+    run_calls: list[tuple[str, str, Any]] = []
+
+    def fake_run(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        run_calls.append((method, path, body))
+        return {"z_spec": 7.2}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_run):
+        c.msaexp_status()
+        c.run_msaexp(grating="prism_clear", true_redshift=7.2)
+
+    assert run_calls[0] == ("GET", "/api/toolkits/msaexp/status", None)
+    assert run_calls[1] == (
+        "POST",
+        "/api/toolkits/msaexp/run",
+        {"grating": "prism_clear", "true_redshift": 7.2},
+    )
+
+
+def test_thor_convenience_methods() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.thor_status()
+        c.run_thor(preset_id="lya_outflow_shell", v_exp_kms=200.0)
+
+    assert calls == [
+        ("GET", "/api/toolkits/thor/status", None),
+        ("POST", "/api/toolkits/thor/run", {"preset_id": "lya_outflow_shell", "v_exp_kms": 200.0}),
+    ]
+
 
 def test_pyigm_client_methods_route_correctly() -> None:
     c = CgsClient("http://127.0.0.1:8790")
@@ -507,6 +549,24 @@ def test_pyigm_client_methods_route_correctly() -> None:
 
     assert calls[0] == ("GET", "/api/toolkits/pyigm/status", None)
     assert calls[1] == ("POST", "/api/toolkits/pyigm/run", {"cddf_model": "inoue2014", "redshift": 3.0})
+
+
+def test_halox_client_status_and_run_helpers() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"engine": "halox-rust-autodiff"}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.halox_status()
+        c.halox_run({"preset_id": "planck18_z0"}, sigma8=0.8111, mdef="200m")
+
+    assert calls == [
+        ("GET", "/api/toolkits/halox/status", None),
+        ("POST", "/api/toolkits/halox/run", {"preset_id": "planck18_z0", "sigma8": 0.8111, "mdef": "200m"}),
+    ]
 
 
 def test_pianistpy_client_methods() -> None:

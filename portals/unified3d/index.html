@@ -300,11 +300,15 @@
   #v3d-stage .v3d-orb[aria-pressed="true"] svg {
     color: var(--cgs-gold);
   }
-  /* Save view popover clears top-right buttons and sits above drawer */
+  /* Re-centre pill and Save view popover clear top-right buttons AND Render Studio pill (top: 48..80px) */
+  #v3d-stage .v3d-pv {
+    top: 88px !important;
+    right: 12px !important;
+  }
   #v3d-stage .v3d-save-pop {
     z-index: 55;
-    top: 48px !important;
-    right: 10px !important;
+    top: 88px !important;
+    right: 12px !important;
     background: var(--cgs-glass-bg-strong);
     border-color: var(--cgs-glass-border);
     color: var(--cgs-ink);
@@ -2027,7 +2031,9 @@
       transform: none !important;
     }
   }
-  [data-tooltip]::after {
+  [data-tooltip]::after,
+  [data-tip]::after,
+  [data-tip-title]::after {
     content: none !important;
   }
   [data-theme="light"] .cgs-v3d-tooltip {
@@ -2167,7 +2173,7 @@
   <aside id="v3d-controls-drawer" data-active-tab="render" aria-label="3D controls drawer" aria-hidden="true" inert>
     <div class="drawer-header">
       <span class="drawer-title"><span class="drawer-title-dot"></span>3D Controls <span id="v3d-cvd-pill" class="v3d-cvd-pill" hidden>Cividis CVD</span></span>
-      <button type="button" class="drawer-close-btn" id="pill-close-drawer" title="Close Controls (Esc)" aria-label="Close 3D controls">×</button>
+      <button type="button" class="drawer-close-btn" id="pill-close-drawer" data-tooltip="Close Controls (Esc)" aria-label="Close 3D controls">×</button>
     </div>
     <div class="drawer-tabs" id="v3d-drawer-tabs" role="tablist" aria-label="3D control categories">
       <button type="button" id="v3d-tab-render" class="drawer-tab-btn active" role="tab" aria-selected="true" aria-controls="v3d-controls-scroll" tabindex="0" data-drawer-tab-btn="render">Render</button>
@@ -2182,8 +2188,8 @@
         <span class="v3d-superres-hint" id="v3d-quality-res-hint">256^3 x 5 LOD</span>
       </div>
       <div class="v3d-render-seg" id="v3d-res-toggle" role="group" aria-label="Local voxel grid resolution" hidden>
-        <button type="button" class="v3d-render-btn" data-v3d-local-res="256" aria-pressed="false" title="Web-parity 256^3 voxels per LOD level (L0-L4, S0-S4)">256³ High-Res</button>
-        <button type="button" class="v3d-render-btn" data-v3d-local-res="128" aria-pressed="false" title="Fast 128^3 voxels per LOD level for lower-memory hosts">128³ Fast</button>
+        <button type="button" class="v3d-render-btn" data-v3d-local-res="256" aria-pressed="false" data-tooltip="Web-parity 256³ voxels per LOD level (L0–L4, S0–S4)">256³ High-Res</button>
+        <button type="button" class="v3d-render-btn" data-v3d-local-res="128" aria-pressed="false" data-tooltip="Fast 128³ voxels per LOD level for lower-memory hosts">128³ Fast</button>
       </div>
       <div class="v3d-quality-status" id="v3d-stars-source-badge" data-stars-mode="loading" role="status" aria-live="polite">Loading volume metadata...</div>
     </section>
@@ -2574,9 +2580,10 @@ function showV3dTooltipFor(anchor) {
     ""
   ).trim();
   const fallbackText = dataTooltip || nativeT;
+  const hasRichTip = Boolean(title || body);
 
-  const finalTitle = title || (!body && fallbackText.length <= 52 ? fallbackText : "");
-  const finalBody = body || (!title && fallbackText.length > 52 ? fallbackText : "");
+  const finalTitle = hasRichTip ? title : (fallbackText.length <= 52 ? fallbackText : "");
+  const finalBody = hasRichTip ? body : (fallbackText.length > 52 ? fallbackText : "");
   const showKbd = v3dSettings.tooltipShowShortcuts && kbd.length > 0;
   const showPhys = v3dSettings.tooltipShowPhysics && phys.length > 0;
   if (!finalTitle && !finalBody && !showPhys) {
@@ -2619,6 +2626,11 @@ function showV3dTooltipFor(anchor) {
   v3dTipVisible = true;
 
   linkV3dDescribedBy(anchor);
+  if (window.parent && window.parent !== window) {
+    try {
+      window.parent.postMessage({ type: "cgs-hide-tooltip" }, "*");
+    } catch {}
+  }
 }
 
 function findV3dTooltipAnchor(target) {
@@ -2679,6 +2691,10 @@ document.addEventListener("pointerout", (e) => {
   const fromAnchor = !(e.target instanceof Node) || v3dTipAnchor.contains(e.target);
   const fromTooltip = e.target instanceof Node && v3dTipEl.contains(e.target);
   if (!fromAnchor && !fromTooltip) return;
+  if (!e.relatedTarget) {
+    hideV3dTooltip();
+    return;
+  }
   scheduleV3dHide();
 }, true);
 if (document.documentElement) {
@@ -2715,6 +2731,11 @@ document.addEventListener("keydown", (e) => {
 window.addEventListener("scroll", hideV3dTooltip, true);
 window.addEventListener("resize", hideV3dTooltip);
 window.addEventListener("blur", hideV3dTooltip);
+window.addEventListener("message", (ev) => {
+  if (ev.data && typeof ev.data === "object" && ev.data.type === "cgs-hide-tooltip") {
+    hideV3dTooltip();
+  }
+});
 
 function applySyncedStudioSettings(msg) {
   if (typeof msg.tooltipsEnabled === "boolean") v3dSettings.tooltipsEnabled = msg.tooltipsEnabled;

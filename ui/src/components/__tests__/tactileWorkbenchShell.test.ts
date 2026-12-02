@@ -64,7 +64,8 @@ describe('Tactile Elevated Design System & Workbench Shell Revamp', () => {
     assert.match(topHeaderSrc, /data-action="toggle-rail"/);
     assert.match(topHeaderSrc, /aria-controls="cgs-scale-rail"/);
     assert.match(topHeaderSrc, /aria-expanded="/);
-    assert.match(topHeaderSrc, /data-tooltip="Toggle Sidebar \(⌘B\)"/);
+    assert.match(topHeaderSrc, /data-tip-title="Toggle Sidebar"/);
+    assert.match(topHeaderSrc, /data-tip-shortcut="⌘B"/);
     assert.match(topHeaderSrc, /SIDEBAR_ICON_SVG/);
 
     assert.ok(

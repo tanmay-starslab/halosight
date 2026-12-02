@@ -203,10 +203,13 @@ export interface CommandPaletteActions {
   onOpenPyigmToolkit?: () => void;
   onOpenPianistpyToolkit?: () => void;
   onOpenLinetoolsToolkit?: () => void;
+  onOpenThorToolkit?: () => void;
   onOpenGizmoFireToolkit?: () => void;
   onOpenHalotoolsToolkit?: () => void;
+  onOpenHaloxToolkit?: () => void;
   onOpenLenstronomyToolkit?: () => void;
   onOpenMesaToolkit?: () => void;
+  onOpenMsaexpToolkit?: () => void;
   onOpenPhoebeToolkit?: () => void;
   onOpenPpxfToolkit?: () => void;
   onOpenProspectorToolkit?: () => void;
@@ -1116,6 +1119,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'msaexp JWST NIRSpec MSA Spectroscopy Toolkit',
+      'Dual-Engine Toolkit — NIRSpec PRISM/G140M/G235M/G395M 1D extraction, z = 0 to 15 fitting & Balmer E(B-V)',
+      'msaexp jwst nirspec msa toolkit dual engine prism g140m g235m g395m redshift z_spec balmer brammer',
+      31,
+      () => this.extraActions.onOpenMsaexpToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'pyigm IGM & CGM Absorber Statistics Toolkit',
       'Dual-Engine Toolkit — H I CDDF f(N_HI, X), pLLS/LLS/DLA incidence l(z), Worseck+14 mean free path & CGM covering fraction',
       'pyigm toolkit dual engine igm cgm cddf lls plls dla mean free path worseck inoue prochaska cos-halos covering fraction',
@@ -1134,6 +1146,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'THOR Voronoi MCRT Studio',
+      'Dual-Engine Toolkit — Byrohl & Nelson Voronoi resonant-line MCRT (Ly-α, Mg II, C IV), core-skipping, f_esc & SB(r)',
+      'thor byrohl nelson voronoi mcrt lya lyman mgii civ resonant radiative transfer f_esc surface brightness halo',
+      31,
+      () => this.extraActions.onOpenThorToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'GIZMO / FIRE-2 Feedback & CGM Toolkit',
       'Dual-Engine Toolkit — Meshless finite-mass hydro, supernovae/stellar feedback & multiphase CGM outflows',
       'gizmo fire fire-2 toolkit dual engine mfm feedback supernova cgm outflows latte',
@@ -1148,6 +1169,15 @@ export class CommandPalette {
       'halotools toolkit dual engine hod clustering correlation wp xi galaxy lensing zheng',
       31,
       () => this.extraActions.onOpenHalotoolsToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'halox Differentiable HMF & Bias Toolkit',
+      'Dual-Engine Toolkit — Tinker+08/10 HMF, linear bias b(M, z), Eisenstein-Hu P(k), c(M, z) & autodiff sensitivities',
+      'halox jax autodiff toolkit dual engine hmf tinker08 tinker10 bias concentration diemer19 dutton14 sigma8 omega_m sensitivity',
+      31,
+      () => this.extraActions.onOpenHaloxToolkit?.(),
     );
     this.pushItem(
       items,

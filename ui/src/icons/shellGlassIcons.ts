@@ -32,14 +32,17 @@ export type ShellGlassIconName =
   | 'help-compass'
   | 'star-pin'
   | 'star-filled'
-  // Activity Rail (6)
+  // Activity Rail (7)
   | 'rail-explore'
   | 'rail-render3d'
   | 'rail-layers'
   | 'rail-labs'
   | 'rail-favorites'
+  | 'rail-shortcuts'
   | 'rail-activity'
-  // Status Bar (9)
+  // Local Object Badge (1)
+  | 'object-local-hdf5'
+  // Status Bar (11)
   | 'status-gpu'
   | 'status-orbit'
   | 'status-grid'
@@ -48,7 +51,9 @@ export type ShellGlassIconName =
   | 'status-png'
   | 'status-sync'
   | 'status-macro'
-  | 'status-voigt';
+  | 'status-voigt'
+  | 'status-credits'
+  | 'status-github';
 
 interface GlassTilePalette {
   top: string;
@@ -651,6 +656,62 @@ export const SHELL_GLASS_ICONS: Readonly<Record<ShellGlassIconName, string>> = {
     `<path d="M4.8 8.4h14.4" stroke="#93c5fd" stroke-opacity="0.45" stroke-width="1.1" stroke-dasharray="2 2"/>
     <path d="M4.8 8.4c2.8 0 4 .5 5 2.4l2.2 6.8 2.2-6.8c1-1.9 2.2-2.4 5-2.4" stroke="url(#hsg-svoigt-curve)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
     <circle cx="12" cy="17.2" r="1.45" fill="#fef3c7"/>`,
+  ),
+
+  /** Prismatic quick-launch lightning bookmark for pinned lab shortcuts */
+  'rail-shortcuts': buildGlassTile(
+    'rshort',
+    { top: '#3c2564', mid: '#231645', bot: '#120b28', glow: '#f59e0b', rim: '#fde68a' },
+    `<linearGradient id="hsg-rshort-bolt" x1="7.5" y1="5" x2="16.5" y2="19" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fef08a"/>
+      <stop offset="52%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#f97316"/>
+    </linearGradient>`,
+    `<path d="M13.2 4.8 7.4 13h4.2l-1 6.2 6-8.4h-4.1l.7-6Z" fill="url(#hsg-rshort-bolt)" stroke="#fffbeb" stroke-width="0.9" stroke-linejoin="round"/>
+    <circle cx="16.8" cy="6.6" r="1.2" fill="#38bdf8"/>`,
+  ),
+
+  /** Faceted crystalline HDF5 local dataset prism badge */
+  'object-local-hdf5': buildGlassTile(
+    'olocal',
+    { top: '#183f57', mid: '#0f283b', bot: '#091826', glow: '#2dd4bf', rim: '#99f6e4' },
+    `<linearGradient id="hsg-olocal-hex" x1="6" y1="5.5" x2="18" y2="18.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a7f3d0"/>
+      <stop offset="52%" stop-color="#2dd4bf"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>`,
+    `<path d="M12 5.4 17.6 8.6v6.8L12 18.6l-5.6-3.2V8.6L12 5.4Z" fill="url(#hsg-olocal-hex)" fill-opacity="0.32" stroke="url(#hsg-olocal-hex)" stroke-width="1.55" stroke-linejoin="round"/>
+    <path d="M12 5.4V12m0 0 5.6-3.4M12 12 6.4 8.6M12 12v6.6" stroke="#ccfbf1" stroke-opacity="0.82" stroke-width="1.1" stroke-linecap="round"/>
+    <circle cx="12" cy="12" r="1.5" fill="#ffffff"/>`,
+  ),
+
+  /** Luminous provenance citation emblem for Simulation Data Credits */
+  'status-credits': buildGlassTile(
+    'scred',
+    { top: '#3c2b16', mid: '#251a0f', bot: '#140e08', glow: '#fbbf24', rim: '#fde68a' },
+    `<linearGradient id="hsg-scred-medallion" x1="6" y1="5.5" x2="18" y2="18.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fef3c7"/>
+      <stop offset="50%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#d97706"/>
+    </linearGradient>`,
+    `<circle cx="12" cy="10.2" r="4.4" fill="url(#hsg-scred-medallion)" fill-opacity="0.28" stroke="url(#hsg-scred-medallion)" stroke-width="1.5"/>
+    <path d="M9.6 14.2 8.4 19l3.6-1.7 3.6 1.7-1.2-4.8" stroke="#fde68a" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="12" cy="10.2" r="1.45" fill="#fffbeb"/>`,
+  ),
+
+  /** Prismatic open-source repository constellation glyph for GitHub link */
+  'status-github': buildGlassTile(
+    'sghub',
+    { top: '#242942', mid: '#171b2e', bot: '#0e1120', glow: '#818cf8', rim: '#c7d2fe' },
+    `<linearGradient id="hsg-sghub-branch" x1="6.5" y1="6" x2="17.5" y2="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e0e7ff"/>
+      <stop offset="52%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>`,
+    `<path d="M8.5 7.5v9M15.5 9.2a3.2 3.2 0 0 1-3.2 3.2H8.5" stroke="url(#hsg-sghub-branch)" stroke-width="1.8" stroke-linecap="round"/>
+    <circle cx="8.5" cy="7.2" r="2" fill="#e0e7ff"/>
+    <circle cx="15.5" cy="8.4" r="2" fill="#38bdf8"/>
+    <circle cx="8.5" cy="16.8" r="2" fill="#a78bfa"/>`,
   ),
 };
 

@@ -30,7 +30,6 @@ import type { CosmicObject } from '../types';
 import { isValidImageDataDimensions } from '../utils/canvasHiDpi';
 import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
-import { iconSvg } from './IconSprite';
 import {
   renderControlGlassIcon,
   type RenderGlassIconName,
@@ -555,11 +554,11 @@ export class FitsWorkspace {
             data-tooltip="Live 3D Sync: automatically tracks the active 3D object, field, and sightline. Click while viewing a local FITS file to return to live 3D projection."
           >
             <span class="cgs-fits-sync-dot" aria-hidden="true"></span>
-            ${renderControlGlassIcon('map-live-sync', 14)}
+            ${renderControlGlassIcon('map-live-sync', 18)}
             <span data-slot="sync-label">3D Sync</span>
           </button>
           <span class="cgs-fits-axis-group">
-            <span class="cgs-fits-glass-icon" data-slot="axis-icon">${renderControlGlassIcon(axisGlassIcon(snap.axis), 15)}</span>
+            <span class="cgs-fits-glass-icon" data-slot="axis-icon">${renderControlGlassIcon(axisGlassIcon(snap.axis), 18)}</span>
             <div
               class="cgs-fits-axis-pills cgs-swipe-pills"
               data-slot="axis-select"
@@ -583,26 +582,26 @@ export class FitsWorkspace {
             class="cgs-fits-btn"
             data-action="open-fits-file"
             data-tooltip="Open local 2D FITS image (.fits, .fits.gz) or DS9 region file (.reg)"
-          >${iconSvg('folder', 13)}<span>Open</span></button>
+          >${renderControlGlassIcon('map-open-fits', 18)}<span>Open</span></button>
           <button
             type="button"
             class="cgs-fits-btn"
             data-action="open-ifu-cube"
             data-tooltip="Launch 3D MUSE and KCWI IFU emission cube viewer"
-          >${renderControlGlassIcon('ctrl-volume', 14)}<span>IFU</span></button>
+          >${renderControlGlassIcon('map-ifu-cube', 18)}<span>IFU</span></button>
           <span class="cgs-fits-action-sep" aria-hidden="true"></span>
           <button
             type="button"
             class="cgs-fits-btn"
             data-action="export-fits"
             data-tooltip="Export active 2D map as FITS with WCS headers"
-          >${renderControlGlassIcon('export-fits', 14)}<span>FITS</span></button>
+          >${renderControlGlassIcon('export-fits', 18)}<span>FITS</span></button>
           <button
             type="button"
             class="cgs-fits-btn"
             data-action="export-png"
             data-tooltip="Save 2D map canvas as a high-resolution PNG image"
-          >${renderControlGlassIcon('export-png', 14)}<span>PNG</span></button>
+          >${renderControlGlassIcon('export-png', 18)}<span>PNG</span></button>
           <input type="file" data-slot="fits-file-input" accept=".fits,.fit,.fts,.fits.gz,.reg" hidden />
         </div>
       </div>
@@ -799,7 +798,7 @@ export class FitsWorkspace {
       const iconName = axisGlassIcon(snap.axis);
       if (this.axisIconEl.dataset.axisIcon !== iconName) {
         this.axisIconEl.dataset.axisIcon = iconName;
-        this.axisIconEl.innerHTML = renderControlGlassIcon(iconName, 15);
+        this.axisIconEl.innerHTML = renderControlGlassIcon(iconName, 18);
       }
     }
     let activeAxisBtn: HTMLButtonElement | null = null;

@@ -236,6 +236,57 @@ export function getBrandLogoOption(id: BrandLogoId): BrandLogoOption {
   return BRAND_LOGO_OPTIONS.find((opt) => opt.id === id) ?? BRAND_LOGO_OPTIONS[0];
 }
 
+export type IconStyleId =
+  | 'liquid-crystal'
+  | 'obsidian-titanium'
+  | 'tactile-3d'
+  | 'enamel-jewel'
+  | 'spatial-frosted'
+  | 'satin-vibrant';
+
+export interface IconStyleOption {
+  id: IconStyleId;
+  label: string;
+  subtitle: string;
+}
+
+export const ICON_STYLE_OPTIONS: readonly IconStyleOption[] = [
+  {
+    id: 'liquid-crystal',
+    label: 'Liquid Crystal',
+    subtitle: 'Refractive prismatic glass',
+  },
+  {
+    id: 'obsidian-titanium',
+    label: 'Obsidian Titanium',
+    subtitle: 'Machined bevel & sapphire',
+  },
+  {
+    id: 'tactile-3d',
+    label: 'Tactile 3D',
+    subtitle: 'Soft-bevel 3D studio depth',
+  },
+  {
+    id: 'enamel-jewel',
+    label: 'Enamel Cloisonne',
+    subtitle: 'Fired enamel & gold bezel',
+  },
+  {
+    id: 'spatial-frosted',
+    label: 'Spatial Frosted',
+    subtitle: 'Frosted acrylic ambient glow',
+  },
+  {
+    id: 'satin-vibrant',
+    label: 'Satin Vibrant',
+    subtitle: 'High-contrast satin gloss',
+  },
+];
+
+export function getIconStyleOption(id: IconStyleId): IconStyleOption {
+  return ICON_STYLE_OPTIONS.find((opt) => opt.id === id) ?? ICON_STYLE_OPTIONS[0];
+}
+
 export type RendererPreference = 'auto' | 'webgpu' | 'webgl2' | 'cpu';
 export type SvoBrickBudgetMb = 256 | 512 | 1024 | 2048;
 export type FpsCapOption = 30 | 60 | 120 | 0;
@@ -489,6 +540,7 @@ export interface StudioSettings {
   accentTheme: AccentThemeId;
   workspaceLayoutPreset: WorkspaceLayoutPreset;
   brandLogo: BrandLogoId;
+  iconStyle: IconStyleId;
   colorblindSafe: boolean;
   mathTypography: MathTypographyMode;
   uiDensity: UiDensityMode;
@@ -932,6 +984,17 @@ function isValidBrandLogo(v: unknown): v is BrandLogoId {
   );
 }
 
+export function isValidIconStyle(v: unknown): v is IconStyleId {
+  return (
+    v === 'liquid-crystal' ||
+    v === 'obsidian-titanium' ||
+    v === 'tactile-3d' ||
+    v === 'enamel-jewel' ||
+    v === 'spatial-frosted' ||
+    v === 'satin-vibrant'
+  );
+}
+
 function isValidAccentTheme(v: unknown): v is AccentThemeId {
   return (
     v === 'sapphire' ||
@@ -1286,6 +1349,7 @@ export function getDefaultSettings(): StudioSettings {
     accentTheme: 'sapphire',
     workspaceLayoutPreset: 'balanced',
     brandLogo: 'solar_sapphire',
+    iconStyle: 'liquid-crystal',
     colorblindSafe: false,
     mathTypography: 'latex',
     uiDensity: 'standard',
@@ -1361,6 +1425,7 @@ export function sanitizeSettingsPatch(
     out.workspaceLayoutPreset = raw.workspaceLayoutPreset;
   }
   if (isValidBrandLogo(raw.brandLogo)) out.brandLogo = raw.brandLogo;
+  if (isValidIconStyle(raw.iconStyle)) out.iconStyle = raw.iconStyle;
 
   if (typeof raw.colorblindSafe === 'boolean') out.colorblindSafe = raw.colorblindSafe;
   if (isValidMathMode(raw.mathTypography)) out.mathTypography = raw.mathTypography;
@@ -1956,6 +2021,7 @@ export class SettingsStore {
     const apply = (el: HTMLElement | null) => {
       if (!el) return;
       el.dataset.brandLogo = s.brandLogo;
+      el.dataset.iconStyle = s.iconStyle;
       el.dataset.accentTheme = s.accentTheme;
       el.dataset.workspaceLayout = s.workspaceLayoutPreset;
       el.dataset.mathMode = s.mathTypography;

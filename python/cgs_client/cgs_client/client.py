@@ -96,9 +96,11 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "galpy-gala",
     "gizmo-fire",
     "halotools",
+    "halox",
     "lenstronomy",
     "linetools",
     "mesa",
+    "msaexp",
     "phoebe",
     "pianistpy",
     "ppxf",
@@ -113,6 +115,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "rockstar",
     "skirt",
     "swift",
+    "thor",
     "trident-yt",
     "voigtfit",
     "vpfit",
@@ -1283,6 +1286,34 @@ class CgsClient:
         body.update(kwargs)
         return self.toolkit_run("rbcodes", body)
 
+    def halox_status(self) -> dict[str, Any]:
+        """Query Dual-Engine halox native autodiff and optional Python/JAX bridge status."""
+        return self.toolkit_status("halox")
+
+    def halox_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine halox differentiable HMF, bias, c(M,z), and sensitivity solver."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("halox", body)
+
+    def msaexp_status(self) -> dict[str, Any]:
+        """Query Dual-Engine msaexp JWST NIRSpec MSA bridge readiness (`GET /api/toolkits/msaexp/status`)."""
+        return self.toolkit_status("msaexp")
+
+    def run_msaexp(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine msaexp JWST NIRSpec MSA spectroscopy & redshift fitting (`POST /api/toolkits/msaexp/run`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("msaexp", body)
+
     def pyigm_status(self) -> dict[str, Any]:
         """Query Dual-Engine pyigm bridge availability (`GET /api/toolkits/pyigm/status`)."""
         return self.toolkit_status("pyigm")
@@ -1352,3 +1383,17 @@ class CgsClient:
         if run_lm_fit is not None:
             body["run_lm_fit"] = run_lm_fit
         return self.toolkit_run("voigtfit", body)
+
+    def thor_status(self) -> dict[str, Any]:
+        """Check Dual-Engine THOR Voronoi MCRT availability (`GET /api/toolkits/thor/status`)."""
+        return self.toolkit_status("thor")
+
+    def run_thor(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine THOR Voronoi Monte Carlo radiative transfer (`POST /api/toolkits/thor/run`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("thor", body)
