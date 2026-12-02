@@ -1,3 +1,4 @@
+import { getLabGlassIcon } from '../icons/labGlassIcons';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   SCIENCE_EXPLAINER_CARDS,
@@ -1732,22 +1733,23 @@ export class LabsHubModal {
 
     this.emptyEl.hidden = true;
     this.gridEl.innerHTML = visible
-      .map(
-        (entry) => `
+      .map((entry) => {
+        const glassIcon = getLabGlassIcon(entry.id, 28);
+        return `
           <button
             type="button"
             class="labs-hub-card"
             data-lab-id="${escapeHtml(entry.id)}"
             data-action-key="${escapeHtml(entry.actionKey)}"
           >
-            <span class="labs-hub-card-icon" aria-hidden="true">${iconSvg(entry.icon, 16)}</span>
+            <span class="labs-hub-card-icon${glassIcon ? ' is-glass' : ''}" aria-hidden="true">${glassIcon ?? iconSvg(entry.icon, 16)}</span>
             <span class="labs-hub-card-text">
               <span class="labs-hub-card-title">${escapeHtml(entry.title)}</span>
               <span class="labs-hub-card-desc">${escapeHtml(entry.description)}</span>
             </span>
           </button>
-        `,
-      )
+        `;
+      })
       .join('');
   }
 

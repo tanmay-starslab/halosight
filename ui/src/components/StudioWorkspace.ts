@@ -1,3 +1,4 @@
+import { getLabGlassIcon } from '../icons/labGlassIcons';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -174,6 +175,14 @@ function ensureStudioWorkspaceStyles(): void {
       font-weight: 600;
       color: var(--text-primary);
     }
+    .cgs-studio-card-head .hs-lab-glass-icon {
+      flex-shrink: 0;
+      display: block;
+      filter: drop-shadow(0 2px 5px rgba(2, 6, 23, 0.34));
+    }
+    [data-theme='light'] .cgs-studio-card-head .hs-lab-glass-icon {
+      filter: drop-shadow(0 1px 4px rgba(15, 23, 42, 0.22));
+    }
     .cgs-studio-card-desc {
       font-size: 11.5px;
       line-height: 1.38;
@@ -290,17 +299,18 @@ export class StudioWorkspace {
     }
 
     this.gridEl.innerHTML = entries
-      .map(
-        (entry) => `
+      .map((entry) => {
+        const glassIcon = getLabGlassIcon(entry.id, 24);
+        return `
           <button type="button" class="cgs-studio-card" data-lab-action="${entry.actionKey}">
             <span class="cgs-studio-card-head">
-              ${iconSvg(entry.icon, 14)}
+              ${glassIcon ?? iconSvg(entry.icon, 14)}
               <span>${escapeHtml(entry.title)}</span>
             </span>
             <span class="cgs-studio-card-desc">${escapeHtml(entry.description)}</span>
           </button>
-        `,
-      )
+        `;
+      })
       .join('');
 
     this.gridEl.querySelectorAll<HTMLButtonElement>('[data-lab-action]').forEach((btn) => {
