@@ -59,6 +59,35 @@ const FOCUSABLE_SELECTOR = [
 ].join(', ');
 
 
+export interface FocusRestoreCandidate {
+  isConnected: boolean;
+  hidden?: boolean;
+  tagName?: string;
+  closest?: (selector: string) => unknown;
+  focus: () => void;
+}
+
+export function resolveLabsHubRestoreFocusTarget<T extends FocusRestoreCandidate>(
+  previouslyFocused: T | null,
+  fallbackTrigger: T | null,
+  isInsideClosingModal?: (el: T) => boolean,
+  isVisible?: (el: T) => boolean,
+): T | null {
+  const isUsable = (el: T | null): el is T => {
+    if (!el || !el.isConnected) return false;
+    const tag = (el.tagName ?? '').toUpperCase();
+    if (tag === 'BODY' || tag === 'HTML') return false;
+    if (el.hidden) return false;
+    if (el.closest && el.closest('[hidden]')) return false;
+    if (isInsideClosingModal && isInsideClosingModal(el)) return false;
+    if (isVisible && !isVisible(el)) return false;
+    return true;
+  };
+  if (isUsable(previouslyFocused)) return previouslyFocused;
+  if (isUsable(fallbackTrigger)) return fallbackTrigger;
+  return null;
+}
+
 export class LabsHubModal {
   private _unsubStore: (() => void) | null = null;
   readonly el: HTMLElement;
@@ -366,7 +395,7 @@ export class LabsHubModal {
         const tkId = openBtn.dataset.toolkitId;
         if (!tkId) return;
         uisfx.play('popover-open');
-        this.close({ silent: true, restoreFocus: false });
+        this.close({ silent: true, restoreFocus: true });
         if (this.actions.onOpenToolkit) {
           this.actions.onOpenToolkit(tkId);
         } else {
@@ -421,7 +450,7 @@ export class LabsHubModal {
       if (!actionKey) return;
       const handler = this.actions[actionKey];
       uisfx.play('popover-open');
-      this.close({ silent: true, restoreFocus: false });
+      this.close({ silent: true, restoreFocus: true });
       handler?.();
     });
 
@@ -433,7 +462,7 @@ export class LabsHubModal {
       const handler = (actionKey ? this.actions[actionKey] : undefined) ??
         (fallbackKey ? this.actions[fallbackKey] : undefined);
       uisfx.play('popover-open');
-      this.close({ silent: true, restoreFocus: false });
+      this.close({ silent: true, restoreFocus: true });
       handler?.();
     });
 
@@ -693,8 +722,18 @@ export class LabsHubModal {
     if (!opts?.silent) {
       uisfx.play('popover-close');
     }
-    if (opts?.restoreFocus !== false && this.previouslyFocused?.isConnected) {
-      this.previouslyFocused.focus();
+    if (opts?.restoreFocus !== false) {
+      const fallback = document.querySelector<HTMLElement>('[data-shortcut="labs-hub"]');
+      const target = resolveLabsHubRestoreFocusTarget(
+        this.previouslyFocused,
+        fallback,
+        (el) => this.el.contains(el),
+        (el) => {
+          const style = window.getComputedStyle(el);
+          return style.display !== 'none' && style.visibility !== 'hidden';
+        },
+      );
+      target?.focus();
     }
     this.previouslyFocused = null;
   }

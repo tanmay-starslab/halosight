@@ -306,9 +306,9 @@ function ensureStylesInjected(): void {
     }
     .xspec-btn:hover { border-color: var(--accent, #38bdf8); }
     .xspec-btn-primary {
-      background: var(--accent, #0284c7);
-      border-color: var(--accent, #0284c7);
-      color: #ffffff;
+      background: var(--accent, #60a5fa);
+      border-color: var(--accent, #60a5fa);
+      color: #08111c;
     }
     .xspec-btn-primary:hover { filter: brightness(1.08); }
     .xspec-main {
@@ -386,9 +386,9 @@ function ensureStylesInjected(): void {
       cursor: pointer;
     }
     .xspec-tab.active {
-      background: var(--accent, #0284c7);
-      border-color: var(--accent, #0284c7);
-      color: #ffffff;
+      background: var(--accent, #60a5fa);
+      border-color: var(--accent, #60a5fa);
+      color: #08111c;
     }
     .xspec-code {
       margin: 0;
