@@ -303,9 +303,10 @@ test('viewer3d.js hardens clip planes, gradAt scale, star/dust shaders, LOD hyst
   assert.match(src, /function bindAll\(wInstant = false, skipRender = false\)/);
   assert.match(src, /calcWinIdx\(\) !== curWinIdx\) bindAll\(false, true\);/);
 
-  // Disposal guards & cleanup + moveRT + hidden resize guard + calibrate bufPx sig
+  // Disposal guards & cleanup + moveRT (incl. VRAM budget) + hidden resize guard + calibrate bufPx sig
   assert.match(src, /if \(rqId\) cancelAnimationFrame\(rqId\); rqId = 0; rq = false; clearTimeout\(endT\); endT = 0; clearTimeout\(calResizeT\); calResizeT = 0;/);
   assert.match(src, /disposeObj\(accRT\); disposeObj\(moveRT\);/);
+  assert.match(src, /moveRT\.width \* moveRT\.height/);
   assert.match(src, /function setPR\(pr\) \{ if \(disposed \|\| stage\.clientWidth < 2 \|\| stage\.clientHeight < 2\) return;/);
   assert.match(src, /function resize\(\) \{ if \(disposed \|\| stage\.clientWidth < 2 \|\| stage\.clientHeight < 2\) return;/);
   assert.match(src, /calResizeT = setTimeout\(calibrate, 250\);/);

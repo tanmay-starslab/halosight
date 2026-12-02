@@ -1186,7 +1186,10 @@ vec3 starAt(vec3 p, int l) {`)
     if (kind === "gas" && isTemetKey(kk)) { const f = fld(kk), deps = [...(f?.deps || []), ...(f?.optDeps || []).filter(d => manifest?.gas?.fields?.[d]?.cubes?.[L])];
       return deps.reduce((a, d) => a + sum(manifest?.gas?.fields?.[d]?.cubes?.[L]), 0); }
     return sum(kind === "stars" ? manifest.stars?.cubes?.[L] : fld(kk)?.cubes?.[L]); };
-  function rtBytes() { const v = new T.Vector2(); renderer.getDrawingBufferSize(v); return v.x * v.y * ((accType === T.HalfFloatType ? 8 : 4) + (AA ? 4 : 1) * 8); }
+  function rtBytes() { const v = new T.Vector2(); renderer.getDrawingBufferSize(v);
+    const rtBpp = accType === T.HalfFloatType ? 8 : 4;
+    const movePx = isSoftGL ? 0 : Math.max(moveRT.width * moveRT.height, Math.round(v.x * 0.85) * Math.round(v.y * 0.85));
+    return v.x * v.y * (rtBpp + (AA ? 4 : 1) * 8) + movePx * rtBpp; }
   function half2(a, n) { const m = n >> 1, o = new Uint8Array(m * m * m); let j = 0;
     for (let z = 0; z < m; z++) for (let y = 0; y < m; y++) { const b = (2 * z * n + 2 * y) * n; for (let x = 0; x < m; x++) o[j++] = a[b + 2 * x]; }
     return o; }
