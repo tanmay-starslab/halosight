@@ -1291,7 +1291,7 @@ def check_layout_overlaps(page: Page, label: str) -> list[dict[str, Any]]:
                             ['v3d-scale', document.querySelector('#v3d-stage .v3d-scale')],
                             ['v3d-superres-badge', document.querySelector('[data-v3d-superres-badge]')],
                             ['v3d-colorbar', document.querySelector('#v3d-stage .v3d-leg')],
-                            ['v3d-lines', document.querySelector('#v3d-stage .v3d-lines')],
+                            ['v3d-doppler-leg', document.querySelector('#v3d-stage #v3-doppler-leg')],
                             ['v3d-float-pill', document.querySelector('.v3d-float-pill')],
                             ['v3d-cam-presets', document.querySelector('[data-camera-presets], .v3d-cam-presets, .camera-presets-bar')],
                             ['v3d-controls-drawer', document.querySelector('#v3d-controls-drawer.open')],

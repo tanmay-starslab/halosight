@@ -210,50 +210,25 @@
     color: var(--cgs-gold-ink);
     border-color: var(--cgs-gold-border);
   }
-  /* Sightline legend: stacked cleanly above bottom-right colorbar; stays visible with left drawer open except < 520px */
-  #v3d-stage .v3d-lines:not([hidden]) {
-    display: flex;
+  /* Optional Doppler velocity ray colorbar: stacked cleanly above bottom-right colorbar when enabled */
+  #v3d-stage .v3d-doppler-leg[hidden] {
+    display: none !important;
   }
-  #v3d-stage .v3d-lines {
+  #v3d-stage .v3d-doppler-leg {
     right: 14px !important;
     bottom: 118px !important;
     left: auto !important;
     top: auto !important;
     z-index: 9;
-    gap: 3px;
-    padding: 6px 10px;
-    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
-    font-size: 12.5px !important;
-    transition: opacity 180ms ease;
-  }
-  #v3d-stage .v3d-lines > span {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    white-space: nowrap;
-  }
-  #v3d-stage .v3d-lines i {
-    margin-right: 0;
-    border-radius: 1px;
-  }
-  #v3d-stage .v3d-lines i.sel {
-    border-top-width: 3px !important;
-    outline: none !important;
-    box-shadow: 0 0 6px rgba(255, 255, 255, 0.42);
-  }
-  #v3d-stage .v3d-lines .v3d-doppler-leg[hidden] {
-    display: none !important;
-  }
-  #v3d-stage .v3d-lines .v3d-doppler-leg {
     display: flex;
     flex-direction: column;
     gap: 3px;
-    margin-top: 4px;
-    padding-top: 5px;
-    border-top: 1px solid var(--cgs-glass-border);
+    padding: 6px 10px;
     min-width: 146px;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    transition: opacity 180ms ease;
   }
-  #v3d-stage .v3d-lines .v3d-doppler-bar {
+  #v3d-stage .v3d-doppler-leg .v3d-doppler-bar {
     width: 100%;
     height: 6px;
     border-radius: 999px;
@@ -261,10 +236,10 @@
     border: 1px solid rgba(255, 255, 255, 0.22);
     box-sizing: border-box;
   }
-  [data-theme="light"] #v3d-stage .v3d-lines .v3d-doppler-bar {
+  [data-theme="light"] #v3d-stage .v3d-doppler-leg .v3d-doppler-bar {
     border-color: rgba(24, 24, 27, 0.20);
   }
-  #v3d-stage .v3d-lines .v3d-doppler-ticks {
+  #v3d-stage .v3d-doppler-leg .v3d-doppler-ticks {
     display: flex;
     align-items: baseline;
     justify-content: space-between;
@@ -275,22 +250,22 @@
     letter-spacing: 0.01em;
     white-space: nowrap;
   }
-  #v3d-stage .v3d-lines .v3d-doppler-lo {
+  #v3d-stage .v3d-doppler-leg .v3d-doppler-lo {
     color: #5db8ff;
     font-weight: 600;
   }
-  #v3d-stage .v3d-lines .v3d-doppler-mid {
+  #v3d-stage .v3d-doppler-leg .v3d-doppler-mid {
     color: var(--cgs-muted);
     font-weight: 500;
   }
-  #v3d-stage .v3d-lines .v3d-doppler-hi {
+  #v3d-stage .v3d-doppler-leg .v3d-doppler-hi {
     color: #ff944d;
     font-weight: 600;
   }
-  [data-theme="light"] #v3d-stage .v3d-lines .v3d-doppler-lo {
+  [data-theme="light"] #v3d-stage .v3d-doppler-leg .v3d-doppler-lo {
     color: #1562c7;
   }
-  [data-theme="light"] #v3d-stage .v3d-lines .v3d-doppler-hi {
+  [data-theme="light"] #v3d-stage .v3d-doppler-leg .v3d-doppler-hi {
     color: #c8550e;
   }
   /* Fade right-edge legends gracefully only when stage width < 520px and left drawer is open */
@@ -300,7 +275,7 @@
     }
   }
   @media (max-width: 519px) {
-    #unified3d-shell.drawer-open #v3d-stage .v3d-lines,
+    #unified3d-shell.drawer-open #v3d-stage .v3d-doppler-leg,
     #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
       opacity: 0;
       pointer-events: none;
@@ -2125,7 +2100,7 @@
   [data-ui-mode="explorer"] .v3d-fsb,
   [data-ui-mode="explorer"] .v3d-tr,
   [data-ui-mode="explorer"] .v3d-leg,
-  [data-ui-mode="explorer"] .v3d-lines,
+  [data-ui-mode="explorer"] .v3d-doppler-leg,
   [data-ui-mode="explorer"] .v3d-scale,
   [data-ui-mode="explorer"] .v3d-id,
   [data-ui-mode="explorer"] .v3d-pv,
@@ -6437,13 +6412,14 @@ function selectAbsorberCloudBeads(parcels, maxBeads = 6, minBeads = 4) {
 }
 
 function ensureDopplerLegendElement() {
-  const linesBox = stageEl?.querySelector(".v3d-lines");
-  if (!linesBox) return null;
-  let leg = linesBox.querySelector("#v3-doppler-leg");
+  if (!stageEl) return null;
+  let leg = stageEl.querySelector("#v3-doppler-leg");
   if (!leg) {
+    const host = stageEl.querySelector(".v3d-stage") || stageEl;
     leg = document.createElement("div");
-    leg.className = "v3d-doppler-leg";
+    leg.className = "v3d-ov v3d-doppler-leg";
     leg.id = "v3-doppler-leg";
+    leg.setAttribute("aria-hidden", "true");
     leg.hidden = true;
     leg.innerHTML =
       '<div class="v3d-doppler-bar"></div>' +
@@ -6452,7 +6428,7 @@ function ensureDopplerLegendElement() {
       '<span class="v3d-doppler-mid">v<sub>los</sub> [km/s]</span>' +
       '<span class="v3d-doppler-hi">+250</span>' +
       "</div>";
-    linesBox.appendChild(leg);
+    host.appendChild(leg);
   }
   return leg;
 }
