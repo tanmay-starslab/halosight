@@ -1288,6 +1288,14 @@ class CgsClient:
         body.update(kwargs)
         return self.toolkit_run("galapy", body)
 
+    def galapy_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Alias for `run_galapy` (`POST /api/toolkits/galapy/run`)."""
+        return self.run_galapy(payload, **kwargs)
+
     def rbcodes_status(self) -> dict[str, Any]:
         """Query Dual-Engine rbcodes CGM spectroscopy bridge status (`GET /api/toolkits/rbcodes/status`)."""
         return self.toolkit_status("rbcodes")
@@ -1301,6 +1309,14 @@ class CgsClient:
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("rbcodes", body)
+
+    def run_rbcodes(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Alias for `rbcodes_run` (`POST /api/toolkits/rbcodes/run`)."""
+        return self.rbcodes_run(payload, **kwargs)
 
     def galax_status(self) -> dict[str, Any]:
         """Query Dual-Engine galax (GalacticDynamics/galax) status (`GET /api/toolkits/galax/status`)."""
@@ -1316,6 +1332,14 @@ class CgsClient:
         body.update(kwargs)
         return self.toolkit_run("galax", body)
 
+    def run_galax(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Alias for `galax_run` (`POST /api/toolkits/galax/run`)."""
+        return self.galax_run(payload, **kwargs)
+
     def halox_status(self) -> dict[str, Any]:
         """Query Dual-Engine halox native autodiff and optional Python/JAX bridge status."""
         return self.toolkit_status("halox")
@@ -1329,6 +1353,14 @@ class CgsClient:
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("halox", body)
+
+    def run_halox(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Alias for `halox_run` (`POST /api/toolkits/halox/run`)."""
+        return self.halox_run(payload, **kwargs)
 
     def msaexp_status(self) -> dict[str, Any]:
         """Query Dual-Engine msaexp JWST NIRSpec MSA bridge readiness (`GET /api/toolkits/msaexp/status`)."""
@@ -1344,6 +1376,14 @@ class CgsClient:
         body.update(kwargs)
         return self.toolkit_run("msaexp", body)
 
+    def msaexp_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Alias for `run_msaexp` (`POST /api/toolkits/msaexp/run`)."""
+        return self.run_msaexp(payload, **kwargs)
+
     def pyigm_status(self) -> dict[str, Any]:
         """Query Dual-Engine pyigm bridge availability (`GET /api/toolkits/pyigm/status`)."""
         return self.toolkit_status("pyigm")
@@ -1357,6 +1397,14 @@ class CgsClient:
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("pyigm", body)
+
+    def pyigm_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Alias for `run_pyigm` (`POST /api/toolkits/pyigm/run`)."""
+        return self.run_pyigm(payload, **kwargs)
 
     def pianistpy_status(self) -> dict[str, Any]:
         """Query Dual-Engine PIANISTpy native & Python/JAX bridge availability (`GET /api/toolkits/pianistpy/status`)."""
@@ -1372,6 +1420,14 @@ class CgsClient:
         body.update(kwargs)
         return self.toolkit_run("pianistpy", body)
 
+    def run_pianistpy(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Alias for `pianistpy_run` (`POST /api/toolkits/pianistpy/run`)."""
+        return self.pianistpy_run(payload, **kwargs)
+
     def linetools_status(self) -> dict[str, Any]:
         """Check Dual-Engine linetools availability (`GET /api/toolkits/linetools/status`)."""
         return self.toolkit_status("linetools")
@@ -1386,6 +1442,14 @@ class CgsClient:
         body.update(kwargs)
         return self.toolkit_run("linetools", body)
 
+    def linetools_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Alias for `run_linetools` (`POST /api/toolkits/linetools/run`)."""
+        return self.run_linetools(payload, **kwargs)
+
     def voigtfit_status(self) -> dict[str, Any]:
         """Query Dual-Engine VoigtFit native/Python bridge status (`GET /api/toolkits/voigtfit/status`)."""
         return self.toolkit_status("voigtfit")
@@ -1399,6 +1463,7 @@ class CgsClient:
         resolving_power: float | None = None,
         snr: float | None = None,
         run_lm_fit: bool | None = None,
+        **kwargs: Any,
     ) -> dict[str, Any]:
         """Run Dual-Engine VoigtFit QSO/CGM/DLA multi-component fitting (`POST /api/toolkits/voigtfit/run`)."""
         body: dict[str, Any] = dict(payload) if payload is not None else {}
@@ -1412,7 +1477,30 @@ class CgsClient:
             body["snr"] = snr
         if run_lm_fit is not None:
             body["run_lm_fit"] = run_lm_fit
+        body.update(kwargs)
         return self.toolkit_run("voigtfit", body)
+
+    def run_voigtfit(
+        self,
+        payload: dict[str, Any] | None = None,
+        *,
+        preset_id: str | None = None,
+        z_sys: float | None = None,
+        resolving_power: float | None = None,
+        snr: float | None = None,
+        run_lm_fit: bool | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Alias for `voigtfit_run` (`POST /api/toolkits/voigtfit/run`)."""
+        return self.voigtfit_run(
+            payload,
+            preset_id=preset_id,
+            z_sys=z_sys,
+            resolving_power=resolving_power,
+            snr=snr,
+            run_lm_fit=run_lm_fit,
+            **kwargs,
+        )
 
     def thor_status(self) -> dict[str, Any]:
         """Check Dual-Engine THOR Voronoi MCRT availability (`GET /api/toolkits/thor/status`)."""
@@ -1427,3 +1515,11 @@ class CgsClient:
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("thor", body)
+
+    def thor_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Alias for `run_thor` (`POST /api/toolkits/thor/run`)."""
+        return self.run_thor(payload, **kwargs)
