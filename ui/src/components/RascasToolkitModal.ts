@@ -8,6 +8,7 @@
  */
 
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
+import { prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { UI_SANS } from '../utils/typography';
 
 export type RascasResonantLine = 'lya' | 'mgii' | 'civ';
@@ -1092,15 +1093,9 @@ export class RascasToolkitModal {
   ): void {
     const canvas = this.backdrop?.querySelector<HTMLCanvasElement>(`[data-canvas="${key}"]`);
     if (!canvas || !grid.length || !grid[0].length) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const rect = canvas.getBoundingClientRect();
-    const w = Math.max(200, Math.round(rect.width || 240));
-    const h = Math.max(180, Math.round(rect.height || 230));
-    canvas.width = w * dpr;
-    canvas.height = h * dpr;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.scale(dpr, dpr);
+    const setup = prepareHiDpiCanvas(canvas, { minW: 200, minH: 180, fallbackW: 240, fallbackH: 230 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
 
     const light = isLightTheme();
     ctx.fillStyle = light ? '#f8fafc' : '#090e1a';
@@ -1166,15 +1161,9 @@ export class RascasToolkitModal {
     const spec = this.result.integrated_spectrum;
     if (!spec.length) return;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const rect = canvas.getBoundingClientRect();
-    const w = Math.max(320, Math.round(rect.width || 680));
-    const h = Math.max(220, Math.round(rect.height || 300));
-    canvas.width = w * dpr;
-    canvas.height = h * dpr;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.scale(dpr, dpr);
+    const setup = prepareHiDpiCanvas(canvas, { minW: 320, minH: 220, fallbackW: 680, fallbackH: 300 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
 
     const light = isLightTheme();
     ctx.fillStyle = light ? '#ffffff' : '#090e1a';
@@ -1250,15 +1239,9 @@ export class RascasToolkitModal {
     const bins = this.result.radial_sb_profile;
     if (!bins.length) return;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const rect = canvas.getBoundingClientRect();
-    const w = Math.max(320, Math.round(rect.width || 680));
-    const h = Math.max(220, Math.round(rect.height || 300));
-    canvas.width = w * dpr;
-    canvas.height = h * dpr;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.scale(dpr, dpr);
+    const setup = prepareHiDpiCanvas(canvas, { minW: 320, minH: 220, fallbackW: 680, fallbackH: 300 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
 
     const light = isLightTheme();
     ctx.fillStyle = light ? '#ffffff' : '#090e1a';

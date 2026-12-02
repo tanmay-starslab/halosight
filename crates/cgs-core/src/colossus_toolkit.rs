@@ -411,12 +411,7 @@ struct Cosmo {
     inv_dlnr_lut: f64,
 }
 
-fn finite_clamp(val: f64, min: f64, max: f64, fallback: f64) -> f64 {
-    if !val.is_finite() {
-        return fallback;
-    }
-    val.clamp(min, max)
-}
+use crate::math_util::finite_clamp;
 
 fn validate_and_sanitize(req: &ColossusToolkitRequest) -> Result<ColossusToolkitRequest, String> {
     let checks = [

@@ -6,6 +6,7 @@
 //!   preserves explicit `preset: null`, executes the native Rust Goodman-Weare MCMC +
 //!   Dynamic Nested Sampling engine on `spawn_blocking`, and returns `500` on JoinError.
 
+use crate::api_helpers::{bad_request, internal_error};
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -14,19 +15,7 @@ use axum::{
 use cgs_core::emcee_dynesty_toolkit::{
     probe_emcee_dynesty_bridge, run_emcee_dynesty_toolkit, EmceeDynestyPreset, EmceeDynestyRequest,
 };
-use serde_json::{json, Value};
-
-fn bad_request(msg: impl Into<String>) -> Response {
-    (StatusCode::BAD_REQUEST, Json(json!({ "error": msg.into() }))).into_response()
-}
-
-fn internal_error(msg: impl Into<String>) -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({ "error": msg.into() })),
-    )
-        .into_response()
-}
+use serde_json::Value;
 
 /// `GET /api/toolkits/emcee-dynesty/status`
 pub async fn emcee_dynesty_status_handler() -> Response {

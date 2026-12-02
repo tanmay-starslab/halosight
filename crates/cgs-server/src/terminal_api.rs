@@ -481,9 +481,6 @@ impl TerminalState {
 
     /// Resolve default working directory for terminal commands.
     pub fn default_cwd(&self) -> PathBuf {
-        if let Some(ref dir) = self.cwd_override {
-            return dir.clone();
-        }
         std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
     }
 

@@ -8,6 +8,7 @@
 //! - `GET  /api/catalog/subhalo/{id}`
 //! - `POST /api/catalog/clear`
 
+use crate::api_helpers::{locate_catalog_bridge_script, sanitized_file_label};
 use crate::{resolve_python_executable, AppState};
 use axum::{
     extract::{Path as AxumPath, State},
@@ -25,14 +26,6 @@ use std::path::{Path, PathBuf};
 
 const ALLOWED_CATALOG_EXTS: &[&str] = &["hdf5", "h5", "csv", "tsv", "tab"];
 const MAX_CATALOG_FILES: usize = 24;
-
-fn sanitized_file_label(path: &Path) -> String {
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("file")
-        .to_string()
-}
 
 #[derive(Debug, Deserialize)]
 pub struct CatalogInspectRequest {
@@ -81,22 +74,6 @@ struct BridgeColumnPayload {
     #[serde(default)]
     unit: String,
     values: Vec<Option<f64>>,
-}
-
-fn locate_catalog_bridge_script() -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("CGS_CATALOG_BRIDGE") {
-        let p = PathBuf::from(env_path);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let candidates = [
-        PathBuf::from("scripts/tng_catalog_bridge.py"),
-        PathBuf::from("../scripts/tng_catalog_bridge.py"),
-        PathBuf::from("../../scripts/tng_catalog_bridge.py"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/tng_catalog_bridge.py"),
-    ];
-    candidates.into_iter().find(|c| c.is_file())
 }
 
 /// Strictly validate and confine a user-supplied catalog file or directory path to `allowed_roots`

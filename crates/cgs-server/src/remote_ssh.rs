@@ -11,6 +11,7 @@
 //! - Local `ssh` processes are executed strictly via `tokio::process::Command::new("ssh")` with
 //!   explicit argv arrays — zero local shell interpolation.
 
+use crate::api_helpers::json_error;
 use crate::AppState;
 use axum::{
     extract::{Path as AxumPath, State},
@@ -2795,10 +2796,6 @@ fn allocate_free_local_port() -> Result<u16, String> {
 // ============================================================================
 // Axum HTTP Route Handlers
 // ============================================================================
-
-fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
-    (status, Json(serde_json::json!({ "error": msg.into() }))).into_response()
-}
 
 pub async fn profiles_get_handler(State(state): State<AppState>) -> Response {
     let manager = state.remote_ssh.clone();

@@ -7,6 +7,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
 export type CrTransportMode = 'combined' | 'diffusion' | 'streaming';
 export type CrTabId = 'support' | 'calorimetry' | 'instability' | 'spectrum';
 
@@ -638,69 +639,6 @@ function fmtSciHtml(val: number, digits = 2): string {
 
 function isLightTheme(): boolean {
   return document.documentElement.getAttribute('data-theme') === 'light';
-}
-
-interface PlotTheme {
-  bg: string;
-  panelBg: string;
-  grid: string;
-  axis: string;
-  text: string;
-  muted: string;
-  combined: string;
-  diffusion: string;
-  streaming: string;
-  thermal: string;
-  magnetic: string;
-  accent: string;
-  emerald: string;
-  magenta: string;
-  cyan: string;
-  dangerFill: string;
-  goodFill: string;
-}
-
-function getPlotTheme(): PlotTheme {
-  if (isLightTheme()) {
-    return {
-      bg: '#f3f3ee',
-      panelBg: '#fcfcf9',
-      grid: 'rgba(17, 19, 24, 0.10)',
-      axis: 'rgba(17, 19, 24, 0.58)',
-      text: '#111318',
-      muted: '#454c59',
-      combined: '#b45309',
-      diffusion: '#0369a1',
-      streaming: '#7c3aed',
-      thermal: '#374151',
-      magnetic: '#0f766e',
-      accent: '#9a6508',
-      emerald: '#15803d',
-      magenta: '#be185d',
-      cyan: '#0e7490',
-      dangerFill: 'rgba(185, 28, 28, 0.11)',
-      goodFill: 'rgba(21, 128, 61, 0.11)',
-    };
-  }
-  return {
-    bg: '#090b10',
-    panelBg: '#0e1118',
-    grid: 'rgba(255, 255, 255, 0.085)',
-    axis: 'rgba(226, 232, 240, 0.45)',
-    text: '#f4f5f7',
-    muted: '#a4adbd',
-    combined: '#f5b942',
-    diffusion: '#38bdf8',
-    streaming: '#c084fc',
-    thermal: '#cbd5e1',
-    magnetic: '#2dd4bf',
-    accent: '#f2cf80',
-    emerald: '#4ade80',
-    magenta: '#f472b6',
-    cyan: '#22d3ee',
-    dangerFill: 'rgba(248, 113, 113, 0.13)',
-    goodFill: 'rgba(74, 222, 128, 0.11)',
-  };
 }
 
 export class CosmicRaysModal {

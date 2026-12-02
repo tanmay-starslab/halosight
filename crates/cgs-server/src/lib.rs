@@ -4,6 +4,7 @@ pub mod agama_toolkit_api;
 pub mod agent_orchestrator;
 pub mod agn_smbh_api;
 pub mod ai_workspace;
+pub mod api_helpers;
 pub mod arepo_sublink_toolkit_api;
 pub mod athena_toolkit_api;
 pub mod backends_api;

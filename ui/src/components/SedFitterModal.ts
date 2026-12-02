@@ -9,6 +9,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
+import { getPlotTheme } from '../utils/plotTheme';
 export type SedFitterTabId = 'sed' | 'posteriors' | 'photometry';
 export type SedDustLawId = 'calzetti2000' | 'smc' | 'charlot_fall2000';
 
@@ -107,59 +108,6 @@ interface SedFitterResult {
 export interface SedFitterModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
-}
-
-interface PlotTheme {
-  isLight: boolean;
-  bg: string;
-  panelBg: string;
-  border: string;
-  grid: string;
-  text: string;
-  textSec: string;
-  accent: string;
-  cyan: string;
-  emerald: string;
-  rose: string;
-  violet: string;
-  amber: string;
-}
-
-
-function getPlotTheme(): PlotTheme {
-  const isLight = store.get().theme === 'light';
-  if (isLight) {
-    return {
-      isLight: true,
-      bg: '#f8f8f5',
-      panelBg: '#ffffff',
-      border: 'rgba(17, 19, 24, 0.24)',
-      grid: 'rgba(17, 19, 24, 0.10)',
-      text: '#111318',
-      textSec: '#3b4250',
-      accent: '#9a6508',
-      cyan: '#0369a1',
-      emerald: '#15803d',
-      rose: '#be123c',
-      violet: '#6d28d9',
-      amber: '#b45309',
-    };
-  }
-  return {
-    isLight: false,
-    bg: '#0c0d12',
-    panelBg: '#12141c',
-    border: 'rgba(255, 255, 255, 0.18)',
-    grid: 'rgba(255, 255, 255, 0.08)',
-    text: '#f4f5f7',
-    textSec: '#b0b7c6',
-    accent: '#f2cf80',
-    cyan: '#38bdf8',
-    emerald: '#4ade80',
-    rose: '#fb7185',
-    violet: '#a78bfa',
-    amber: '#fbbf24',
-  };
 }
 
 const SUPERSCRIPT_MAP: Record<string, string> = {

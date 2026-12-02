@@ -2260,39 +2260,7 @@ fn parse_npy_f32(bytes: &[u8]) -> Result<Vec<f32>, SnapshotError> {
     Ok(parse_npy_array(bytes)?.data)
 }
 
-/// Deterministic fast SplitMix64 PRNG.
-pub(crate) struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    pub fn new(seed: u64) -> Self {
-        Self {
-            state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15),
-        }
-    }
-
-    #[inline]
-    pub fn next_u64(&mut self) -> u64 {
-        let mut z = self.state;
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    #[inline]
-    pub fn next_f64(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
-    }
-
-    #[inline]
-    pub fn next_gaussian(&mut self) -> f64 {
-        let u1 = self.next_f64().max(1e-12);
-        let u2 = self.next_f64();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
+pub(crate) use crate::math_util::SplitMix64;
 
 #[cfg(test)]
 mod tests {
@@ -3208,5 +3176,23 @@ mod tests {
             assert!(npz_snap.mass_msun[i].is_finite() && npz_snap.mass_msun[i] > 0.0);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_filter_subvolume_crops_radius_and_respects_budget() {
+        let snap = GasSnapshot::generate_synthetic_cgm(256, 7);
+        let filter = crate::io::SubvolumeFilter {
+            center_kpc: Some([0.0, 0.0, 0.0]),
+            radius_kpc: Some(80.0),
+            max_cells: Some(40),
+        };
+        let (sub, stats) = snap.filter_subvolume(&filter);
+        assert!(sub.len() <= 40);
+        assert_eq!(sub.len(), stats.cells_loaded);
+        assert!(stats.cropped_by_radius);
+        for i in 0..sub.len() {
+            let r = (sub.x_kpc[i].powi(2) + sub.y_kpc[i].powi(2) + sub.z_kpc[i].powi(2)).sqrt();
+            assert!(r <= 80.0 + 1e-6, "cell {i} radius {r} exceeded 80 kpc");
+        }
     }
 }

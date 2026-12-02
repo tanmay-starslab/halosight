@@ -1,6 +1,7 @@
 import { API_BASE } from '../api/client';
 import { escapeCsvCell, triggerBlobDownload } from '../lib/exportUtils';
 import { store } from '../state/store';
+import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { uisfx } from '../utils/uisfx';
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import { iconSvg } from './IconSprite';
@@ -270,24 +271,6 @@ function probeClientCapabilities(): ClientGpuCapabilities {
     hwConcurrency: nav?.hardwareConcurrency ?? 1,
     jsHeapMb,
   };
-}
-
-function setupHiDpiCanvas(
-  canvas: HTMLCanvasElement,
-  minHeight = 220,
-): { ctx: CanvasRenderingContext2D; width: number; height: number } | null {
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  const rect = canvas.getBoundingClientRect();
-  const width = Math.max(300, Math.round(rect.width || canvas.parentElement?.clientWidth || 600));
-  const height = Math.max(minHeight, Math.round(rect.height || minHeight));
-  const dpr = Math.min(2.5, window.devicePixelRatio || 1);
-  if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
-    canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(height * dpr);
-  }
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { ctx, width, height };
 }
 
 function formatUptime(sec: number): string {
@@ -2055,9 +2038,9 @@ export class PerfProfilerModal {
   private drawLatencyChart(): void {
     const canvas = this.el.querySelector<HTMLCanvasElement>('[data-canvas="latency"]');
     if (!canvas) return;
-    const setup = setupHiDpiCanvas(canvas, 270);
+    const setup = setupHiDpiCanvas(canvas, 600, 270, 300, 270);
     if (!setup) return;
-    const { ctx, width, height } = setup;
+    const { ctx, w: width, h: height } = setup;
     const pal = paletteTokens();
 
     ctx.fillStyle = pal.bg;
@@ -2160,9 +2143,9 @@ export class PerfProfilerModal {
   private drawBenchmarkSpeedupChart(): void {
     const canvas = this.el.querySelector<HTMLCanvasElement>('[data-canvas="bench-speedup"]');
     if (!canvas) return;
-    const setup = setupHiDpiCanvas(canvas, 240);
+    const setup = setupHiDpiCanvas(canvas, 600, 240, 300, 240);
     if (!setup) return;
-    const { ctx, width, height } = setup;
+    const { ctx, w: width, h: height } = setup;
     const pal = paletteTokens();
 
     ctx.fillStyle = pal.bg;
@@ -2245,9 +2228,9 @@ export class PerfProfilerModal {
   private drawBenchmarkThroughputChart(): void {
     const canvas = this.el.querySelector<HTMLCanvasElement>('[data-canvas="bench-throughput"]');
     if (!canvas) return;
-    const setup = setupHiDpiCanvas(canvas, 240);
+    const setup = setupHiDpiCanvas(canvas, 600, 240, 300, 240);
     if (!setup) return;
-    const { ctx, width, height } = setup;
+    const { ctx, w: width, h: height } = setup;
     const pal = paletteTokens();
 
     ctx.fillStyle = pal.bg;
@@ -2337,9 +2320,9 @@ export class PerfProfilerModal {
   private drawMemoryDonutChart(): void {
     const canvas = this.el.querySelector<HTMLCanvasElement>('[data-canvas="memory-donut"]');
     if (!canvas) return;
-    const setup = setupHiDpiCanvas(canvas, 260);
+    const setup = setupHiDpiCanvas(canvas, 600, 260, 300, 260);
     if (!setup) return;
-    const { ctx, width, height } = setup;
+    const { ctx, w: width, h: height } = setup;
     const pal = paletteTokens();
 
     ctx.fillStyle = pal.bg;
@@ -2418,9 +2401,9 @@ export class PerfProfilerModal {
   private drawMemoryStackedChart(): void {
     const canvas = this.el.querySelector<HTMLCanvasElement>('[data-canvas="memory-stacked"]');
     if (!canvas) return;
-    const setup = setupHiDpiCanvas(canvas, 260);
+    const setup = setupHiDpiCanvas(canvas, 600, 260, 300, 260);
     if (!setup) return;
-    const { ctx, width, height } = setup;
+    const { ctx, w: width, h: height } = setup;
     const pal = paletteTokens();
 
     ctx.fillStyle = pal.bg;
@@ -2494,9 +2477,9 @@ export class PerfProfilerModal {
   private drawHdf5PlanChart(): void {
     const canvas = this.el.querySelector<HTMLCanvasElement>('[data-canvas="hdf5-plan"]');
     if (!canvas) return;
-    const setup = setupHiDpiCanvas(canvas, 220);
+    const setup = setupHiDpiCanvas(canvas, 600, 220, 300, 220);
     if (!setup) return;
-    const { ctx, width, height } = setup;
+    const { ctx, w: width, h: height } = setup;
     const pal = paletteTokens();
 
     ctx.fillStyle = pal.bg;
