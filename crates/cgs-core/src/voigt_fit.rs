@@ -3130,17 +3130,22 @@ fn parse_hdu_header(bytes: &[u8], offset: usize) -> Result<SimpleFitsHduHeader, 
         let block = &bytes[pos..pos + FITS_BLOCK_BYTES];
         pos += FITS_BLOCK_BYTES;
         for c in 0..(FITS_BLOCK_BYTES / FITS_CARD_BYTES) {
-            let card = std::str::from_utf8(&block[c * FITS_CARD_BYTES..(c + 1) * FITS_CARD_BYTES])
-                .unwrap_or("");
-            let key = card[..8.min(card.len())].trim();
-            if key == "END" && (card.len() < 10 || &card[8..10] != "= ") {
+            let card_bytes = &block[c * FITS_CARD_BYTES..(c + 1) * FITS_CARD_BYTES];
+            let Ok(key_raw) = std::str::from_utf8(&card_bytes[..8]) else {
+                continue;
+            };
+            let key = key_raw.trim();
+            let has_value_indicator = &card_bytes[8..10] == b"= ";
+            if key == "END" && !has_value_indicator {
                 found_end = true;
                 break;
             }
-            if card.len() < 10 || &card[8..10] != "= " {
+            if !has_value_indicator {
                 continue;
             }
-            let val = &card[10..];
+            let Ok(val) = std::str::from_utf8(&card_bytes[10..]) else {
+                continue;
+            };
             match key {
                 "XTENSION" => hdr.xtension = parse_card_str_val(val),
                 "BITPIX" => hdr.bitpix = parse_card_f64_val(val).unwrap_or(8.0) as i32,
@@ -5913,5 +5918,29 @@ mod tests {
         assert_eq!(lookup_line("o_vi").map(|e| e.id), Some("OVI_1032"));
         assert_eq!(lookup_line("ovi").map(|e| e.id), Some("OVI_1032"));
         assert_eq!(lookup_line("MgII-2796").map(|e| e.id), Some("MgII_2796"));
+    }
+
+    #[test]
+    fn test_parse_hdu_header_multibyte_utf8_straddling_card_boundaries_no_panic() {
+        let mut block = vec![b' '; FITS_BLOCK_BYTES];
+        let write_card = |blk: &mut [u8], idx: usize, bytes: &[u8]| {
+            let start = idx * FITS_CARD_BYTES;
+            let len = bytes.len().min(FITS_CARD_BYTES);
+            blk[start..start + len].copy_from_slice(&bytes[..len]);
+        };
+        // Card 0: valid SIMPLE header
+        write_card(&mut block, 0, b"SIMPLE  =                    T");
+        // Card 1: valid UTF-8 with 2-byte 'é' (0xC3 0xA9) straddling byte 8 (bytes 7..9)
+        write_card(&mut block, 1, "ABCDEFGé= 12345".as_bytes());
+        // Card 2: valid UTF-8 with 2-byte 'é' (0xC3 0xA9) straddling byte 10 (bytes 9..11)
+        write_card(&mut block, 2, "KEY12345=é12345".as_bytes());
+        // Card 3: valid NAXIS1 card after malformed UTF-8 cards
+        write_card(&mut block, 3, b"NAXIS1  =                   64");
+        // Card 4: END card
+        write_card(&mut block, 4, b"END");
+
+        let hdr = parse_hdu_header(&block, 0)
+            .expect("multibyte UTF-8 straddling card offsets 8/10 must not panic");
+        assert_eq!(hdr.naxis1, 64);
     }
 }
