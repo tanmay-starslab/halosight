@@ -924,6 +924,11 @@ fn solve_ebm_implicit_step(
 }
 
 /// Converge the annual-mean 1D EBM PDE from an initial temperature profile `t_init`.
+///
+/// Uses monotone pseudo-time stepping (`dt / C = 0.35`) while the ice-albedo line is moving to
+/// preserve warm/cold bistability, then ramps `dt / C` via pseudo-transient continuation toward
+/// Newton-Raphson once the albedo profile stabilizes so low-insolation quartic-OLR states
+/// (`d(OLR)/dT -> 0`) converge rapidly to true radiative equilibrium.
 fn converge_annual_ebm(
     grid: &LatGrid,
     insol: &[f64; EBM_N_LAT],
@@ -931,17 +936,41 @@ fn converge_annual_ebm(
     params: EbmRadiativeParams,
 ) -> [f64; EBM_N_LAT] {
     let mut t = t_init;
-    // Implicit pseudo-time step dt / C = 0.35 (m^2 K / W) -> rapid, monotone convergence
-    let dt_over_c = 0.35;
+    let mut dt_over_c = 0.35_f64;
     for _ in 0..400 {
         let next = solve_ebm_implicit_step(grid, &t, insol, dt_over_c, params);
         let mut max_diff = 0.0_f64;
+        let mut max_alb_diff = 0.0_f64;
         for i in 0..EBM_N_LAT {
             max_diff = max_diff.max((next[i] - t[i]).abs());
+            let alb_prev = surface_albedo(t[i], params.alpha_ocean, params.alpha_ice);
+            let alb_next = surface_albedo(next[i], params.alpha_ocean, params.alpha_ice);
+            max_alb_diff = max_alb_diff.max((alb_next - alb_prev).abs());
         }
         t = next;
-        if max_diff < 1.0e-4 {
+
+        // Check actual discrete PDE flux residual (W m^-2), accounting for clamped boundary states.
+        let div = meridional_divergence(grid, &t, params.diffusion_d);
+        let mut max_flux_resid = 0.0_f64;
+        for i in 0..EBM_N_LAT {
+            let alb = surface_albedo(t[i], params.alpha_ocean, params.alpha_ice);
+            let (olr_val, _) = ebm_olr_and_deriv(t[i], params.olr_a, params.olr_b);
+            let net = insol[i] * (1.0 - alb) + div[i] - olr_val;
+            let clamped_floor = t[i] <= 2.725 + 1.0e-9 && net < 0.0;
+            let clamped_ceil = t[i] >= 900.0 - 1.0e-9 && net > 0.0;
+            if !clamped_floor && !clamped_ceil {
+                max_flux_resid = max_flux_resid.max(net.abs());
+            }
+        }
+
+        if max_diff < 1.0e-4 && max_flux_resid < 1.0e-4 {
             break;
+        }
+
+        if max_alb_diff < 1.0e-5 {
+            dt_over_c = (dt_over_c * 1.5).min(1.0e6);
+        } else {
+            dt_over_c = 0.35;
         }
     }
     t
@@ -1986,5 +2015,38 @@ mod tests {
             "In low-S limit (5 AU), planet must cool well below T_zero ~ 219 K, got {:.1} K",
             res_cold.t_global_active_k
         );
+    }
+
+    #[test]
+    fn test_ebm_ultra_low_insolation_converges_to_equilibrium() {
+        // Ultra-low insolation (L_* = 1e-5 L_sun, a = 5 AU => S ~ 4e-7 S_earth) where
+        // quartic OLR derivative d(OLR)/dT -> 0: adaptive pseudo-transient continuation
+        // must converge to true radiative equilibrium rather than stalling at a warm transient.
+        let mut req = HabitabilityRequest::from_preset(HabitabilityPreset::EarthModern);
+        req.l_star_lsun = 1.0e-5;
+        req.semi_major_axis_au = 5.0;
+        req.pco2_bar = 5.0;
+        req.start_state = EbmStartState::Cold;
+        let res = analyze_habitability(&req);
+
+        assert!(
+            res.t_global_active_k < 15.0,
+            "Ultra-low insolation planet must cool to near-CMB equilibrium (< 15 K), got {:.2} K",
+            res.t_global_active_k
+        );
+        for b in &res.latitude_bands {
+            let resid = (b.absorbed_w_m2 + b.meridional_div_w_m2 - b.olr_w_m2).abs();
+            let at_cmb_floor = b.t_active_k <= 2.725 + 1.0e-6;
+            assert!(
+                at_cmb_floor || resid < 1.0e-3,
+                "Ultra-low insolation EBM failed to reach equilibrium at lat {:.1}: T={:.2} K, abs={:.3e}, div={:.3e}, olr={:.3e}, resid={:.3e}",
+                b.lat_deg,
+                b.t_active_k,
+                b.absorbed_w_m2,
+                b.meridional_div_w_m2,
+                b.olr_w_m2,
+                resid
+            );
+        }
     }
 }
