@@ -1,10 +1,12 @@
 //! HaloSight — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
 
 pub mod agama_toolkit_api;
+pub mod agent_orchestrator;
 pub mod agn_smbh_api;
 pub mod ai_workspace;
 pub mod arepo_sublink_toolkit_api;
 pub mod athena_toolkit_api;
+pub mod backends_api;
 pub mod bayesian_api;
 pub mod blazar_neutrino_api;
 pub mod blind_finder_api;
@@ -89,6 +91,7 @@ pub mod rockstar_toolkit_api;
 pub mod sed_fitter_api;
 pub mod selection_api;
 pub mod shocks_api;
+pub mod slurm_cluster;
 pub mod smart_toolkit_api;
 pub mod starforge_api;
 pub mod stellar_evo_api;
@@ -105,6 +108,7 @@ pub mod swift_toolkit_api;
 pub mod trident_yt_api;
 pub mod halotools_toolkit_api;
 pub mod universal_import_api;
+pub mod upstream_runner;
 pub mod vo_api;
 pub mod voigt_api;
 pub mod voigtfit_toolkit_api;
@@ -218,13 +222,15 @@ pub struct LoadedSnapshot {
     pub version: u64,
 }
 
-#[derive(Debug, Default, Serialize)]
+const NONE_F64_SENTINEL: u64 = u64::MAX;
+
+#[derive(Debug)]
 pub struct PerfCounters {
-    pub last_raycast_ms: Option<f64>,
-    pub last_voigt_ms: Option<f64>,
-    pub last_voxelize_ms: Option<f64>,
-    pub total_raycasts: u64,
-    pub total_voxelizations: u64,
+    last_raycast_ms_bits: AtomicU64,
+    last_voigt_ms_bits: AtomicU64,
+    last_voxelize_ms_bits: AtomicU64,
+    pub total_raycasts: AtomicU64,
+    pub total_voxelizations: AtomicU64,
     pub object_cache_hits: AtomicU64,
     pub object_cache_misses: AtomicU64,
     pub object_cache_evictions: AtomicU64,
@@ -237,14 +243,99 @@ pub struct PerfCounters {
     pub circuit_open_skips: AtomicU64,
 }
 
+impl Default for PerfCounters {
+    fn default() -> Self {
+        Self {
+            last_raycast_ms_bits: AtomicU64::new(NONE_F64_SENTINEL),
+            last_voigt_ms_bits: AtomicU64::new(NONE_F64_SENTINEL),
+            last_voxelize_ms_bits: AtomicU64::new(NONE_F64_SENTINEL),
+            total_raycasts: AtomicU64::new(0),
+            total_voxelizations: AtomicU64::new(0),
+            object_cache_hits: AtomicU64::new(0),
+            object_cache_misses: AtomicU64::new(0),
+            object_cache_evictions: AtomicU64::new(0),
+            local_viz_hits: AtomicU64::new(0),
+            local_viz_misses: AtomicU64::new(0),
+            local_viz_evictions: AtomicU64::new(0),
+            disk_cache_hits: AtomicU64::new(0),
+            disk_cache_misses: AtomicU64::new(0),
+            stale_serves: AtomicU64::new(0),
+            circuit_open_skips: AtomicU64::new(0),
+        }
+    }
+}
+
+impl PerfCounters {
+    #[inline]
+    fn store_opt_f64(slot: &AtomicU64, val: f64) {
+        if val.is_finite() {
+            slot.store(val.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn load_opt_f64(slot: &AtomicU64) -> Option<f64> {
+        let bits = slot.load(Ordering::Relaxed);
+        if bits == NONE_F64_SENTINEL {
+            None
+        } else {
+            Some(f64::from_bits(bits))
+        }
+    }
+
+    #[inline]
+    pub fn set_last_raycast_ms(&self, ms: f64) {
+        Self::store_opt_f64(&self.last_raycast_ms_bits, ms);
+    }
+
+    #[inline]
+    pub fn last_raycast_ms(&self) -> Option<f64> {
+        Self::load_opt_f64(&self.last_raycast_ms_bits)
+    }
+
+    #[inline]
+    pub fn set_last_voigt_ms(&self, ms: f64) {
+        Self::store_opt_f64(&self.last_voigt_ms_bits, ms);
+    }
+
+    #[inline]
+    pub fn last_voigt_ms(&self) -> Option<f64> {
+        Self::load_opt_f64(&self.last_voigt_ms_bits)
+    }
+
+    #[inline]
+    pub fn set_last_voxelize_ms(&self, ms: f64) {
+        Self::store_opt_f64(&self.last_voxelize_ms_bits, ms);
+    }
+
+    #[inline]
+    pub fn last_voxelize_ms(&self) -> Option<f64> {
+        Self::load_opt_f64(&self.last_voxelize_ms_bits)
+    }
+
+    #[inline]
+    pub fn add_raycasts(&self, n: u64) {
+        self.total_raycasts.fetch_add(n, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn add_voxelizations(&self, n: u64) {
+        self.total_voxelizations.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
 impl Clone for PerfCounters {
     fn clone(&self) -> Self {
         Self {
-            last_raycast_ms: self.last_raycast_ms,
-            last_voigt_ms: self.last_voigt_ms,
-            last_voxelize_ms: self.last_voxelize_ms,
-            total_raycasts: self.total_raycasts,
-            total_voxelizations: self.total_voxelizations,
+            last_raycast_ms_bits: AtomicU64::new(
+                self.last_raycast_ms_bits.load(Ordering::Relaxed),
+            ),
+            last_voigt_ms_bits: AtomicU64::new(self.last_voigt_ms_bits.load(Ordering::Relaxed)),
+            last_voxelize_ms_bits: AtomicU64::new(
+                self.last_voxelize_ms_bits.load(Ordering::Relaxed),
+            ),
+            total_raycasts: AtomicU64::new(self.total_raycasts.load(Ordering::Relaxed)),
+            total_voxelizations: AtomicU64::new(self.total_voxelizations.load(Ordering::Relaxed)),
             object_cache_hits: AtomicU64::new(self.object_cache_hits.load(Ordering::Relaxed)),
             object_cache_misses: AtomicU64::new(self.object_cache_misses.load(Ordering::Relaxed)),
             object_cache_evictions: AtomicU64::new(
@@ -309,6 +400,7 @@ pub struct AppState {
     pub superres_seq: Arc<AtomicU64>,
     pub voronoi_index_cache: Arc<RwLock<Option<CachedVoronoiIndex>>>,
     pub svo_cache: Arc<RwLock<svo_api::SvoCache>>,
+    pub svo_inflight: svo_api::SvoInflightMap,
     pub local_viz_cache: Arc<RwLock<local_viz::LocalVizCache>>,
     pub local_viz_prewarming: Arc<Mutex<HashSet<local_viz::LocalVizPrewarmKey>>>,
     pub local_viz_prewarm_sem: Arc<tokio::sync::Semaphore>,
@@ -316,7 +408,7 @@ pub struct AppState {
     pub local_viz_inflight: local_viz::LocalVizInflightLevels,
     pub object_cache: Arc<RwLock<cache::LruTtlCache<String, Arc<LoadedSnapshot>>>>,
     pub object_inflight: ObjectSnapshotInflightMap,
-    pub counters: Arc<RwLock<PerfCounters>>,
+    pub counters: Arc<PerfCounters>,
     pub latency_tracker: Arc<cgs_core::perf_accel::EndpointLatencyTracker>,
     pub stats_cache: StatsCache,
     pub started_at: Instant,
@@ -343,11 +435,15 @@ pub struct AppState {
     pub live_rpc: live_rpc::LiveRpcHub,
     pub chat: chat::ChatState,
     pub ai_workspace: ai_workspace::AiWorkspaceState,
+    pub agent_orchestrator: agent_orchestrator::AgentOrchestratorState,
     pub tng_api: tng_api::TngApiConfig,
     pub tng_archive_downloads: tng_spectra::TngArchiveDownloadStore,
     pub remote_ssh: remote_ssh::RemoteSshManager,
+    pub slurm_cluster: slurm_cluster::SlurmClusterState,
     pub notebook: jupyter_bridge::NotebookBridgeState,
     pub terminal: terminal_api::TerminalState,
+    pub upstream_runner: upstream_runner::UpstreamRunnerState,
+    pub backends: backends_api::BackendsState,
     /// When set (`CGS_AUTH_TOKEN`, used by remote workers), every API/WS/portal route requires it.
     pub auth_token: Option<String>,
     pub ui_dir: PathBuf,
@@ -379,6 +475,8 @@ impl AppState {
         let samp_http_client = vo_api::build_samp_loopback_client();
 
         let remote_ssh = remote_ssh::RemoteSshManager::new(cache_dir_buf.clone(), http_client.clone());
+        let slurm_cluster = slurm_cluster::SlurmClusterState::new(cache_dir_buf.join("slurm_jobs"));
+        let backends = backends_api::BackendsState::new(cache_dir_buf.clone());
         let auth_token = std::env::var("CGS_AUTH_TOKEN")
             .ok()
             .map(|t| t.trim().to_string())
@@ -390,6 +488,7 @@ impl AppState {
             superres_seq: Arc::new(AtomicU64::new(0)),
             voronoi_index_cache: Arc::new(RwLock::new(None)),
             svo_cache: Arc::new(RwLock::new(svo_api::SvoCache::default())),
+            svo_inflight: Arc::new(Mutex::new(HashMap::new())),
             local_viz_cache: Arc::new(RwLock::new(local_viz::new_local_viz_cache())),
             local_viz_prewarming: Arc::new(Mutex::new(HashSet::new())),
             local_viz_prewarm_sem: Arc::new(tokio::sync::Semaphore::new(
@@ -403,7 +502,7 @@ impl AppState {
                 OBJECT_CACHE_TTL,
             ))),
             object_inflight: Arc::new(Mutex::new(HashMap::new())),
-            counters: Arc::new(RwLock::new(PerfCounters::default())),
+            counters: Arc::new(PerfCounters::default()),
             latency_tracker: Arc::new(cgs_core::perf_accel::EndpointLatencyTracker::new()),
             stats_cache: Arc::new(Mutex::new(None)),
             started_at: Instant::now(),
@@ -417,7 +516,7 @@ impl AppState {
             custom_obs_surveys: Arc::new(RwLock::new(Vec::new())),
             vo_staged: Arc::new(RwLock::new(vo_api::VoStagedStore::default())),
             cache: Arc::new(DiskCache::new(cache_dir_buf.clone())),
-            derived_cache: Arc::new(DerivedDiskCache::new(cache_dir_buf)),
+            derived_cache: Arc::new(DerivedDiskCache::new(cache_dir_buf.clone())),
             hf_downloads: routes_hosted::HfDownloadCoordinator::new(),
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
             http_client,
@@ -426,12 +525,16 @@ impl AppState {
             live_rpc: live_rpc::LiveRpcHub::new(),
             chat: chat::ChatState::from_env(),
             ai_workspace: ai_workspace::AiWorkspaceState::default(),
+            agent_orchestrator: agent_orchestrator::AgentOrchestratorState::new(),
             tng_api: tng_api::TngApiConfig::from_env(),
             tng_archive_downloads: tng_spectra::TngArchiveDownloadStore::new(),
             remote_ssh,
+            slurm_cluster,
             notebook: jupyter_bridge::NotebookBridgeState::new()
                 .with_token_protected(auth_token.is_some()),
             terminal: terminal_api::TerminalState::new(),
+            upstream_runner: upstream_runner::UpstreamRunnerState::new(cache_dir_buf),
+            backends,
             auth_token,
             ui_dir: ui_dir_buf,
             portals_dir: PathBuf::from("portals"),
@@ -544,76 +647,72 @@ impl AppState {
 
     #[inline]
     pub fn inc_object_cache_hit(&self) {
-        if let Ok(c) = self.counters.read() {
-            c.object_cache_hits.fetch_add(1, Ordering::Relaxed);
-        }
+        self.counters
+            .object_cache_hits
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn inc_object_cache_miss(&self) {
-        if let Ok(c) = self.counters.read() {
-            c.object_cache_misses.fetch_add(1, Ordering::Relaxed);
-        }
+        self.counters
+            .object_cache_misses
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn add_object_cache_evictions(&self, n: u64) {
         if n > 0 {
-            if let Ok(c) = self.counters.read() {
-                c.object_cache_evictions.fetch_add(n, Ordering::Relaxed);
-            }
+            self.counters
+                .object_cache_evictions
+                .fetch_add(n, Ordering::Relaxed);
         }
     }
 
     #[inline]
     pub fn inc_local_viz_hit(&self) {
-        if let Ok(c) = self.counters.read() {
-            c.local_viz_hits.fetch_add(1, Ordering::Relaxed);
-        }
+        self.counters.local_viz_hits.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn inc_local_viz_miss(&self) {
-        if let Ok(c) = self.counters.read() {
-            c.local_viz_misses.fetch_add(1, Ordering::Relaxed);
-        }
+        self.counters
+            .local_viz_misses
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn add_local_viz_evictions(&self, n: u64) {
         if n > 0 {
-            if let Ok(c) = self.counters.read() {
-                c.local_viz_evictions.fetch_add(n, Ordering::Relaxed);
-            }
+            self.counters
+                .local_viz_evictions
+                .fetch_add(n, Ordering::Relaxed);
         }
     }
 
     #[inline]
     pub fn inc_disk_cache_hit(&self) {
-        if let Ok(c) = self.counters.read() {
-            c.disk_cache_hits.fetch_add(1, Ordering::Relaxed);
-        }
+        self.counters
+            .disk_cache_hits
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn inc_disk_cache_miss(&self) {
-        if let Ok(c) = self.counters.read() {
-            c.disk_cache_misses.fetch_add(1, Ordering::Relaxed);
-        }
+        self.counters
+            .disk_cache_misses
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn inc_stale_serve(&self) {
-        if let Ok(c) = self.counters.read() {
-            c.stale_serves.fetch_add(1, Ordering::Relaxed);
-        }
+        self.counters.stale_serves.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn inc_circuit_open_skip(&self) {
-        if let Ok(c) = self.counters.read() {
-            c.circuit_open_skips.fetch_add(1, Ordering::Relaxed);
-        }
+        self.counters
+            .circuit_open_skips
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn current_snapshot_version(&self) -> u64 {
@@ -873,16 +972,13 @@ impl AppState {
         let box_key = box_size.filter(|b| b.is_finite() && *b > 0.0).unwrap_or(0.0);
         let cache_key = format!("{id_clean}|{scale_clean}|{suite_clean}|{box_key:.6}");
 
-        if let Ok(mut guard) = self.object_cache.write() {
-            let (hit, expired_evicted) = guard.get_tracked(&cache_key);
-            if expired_evicted > 0 {
-                self.add_object_cache_evictions(expired_evicted as u64);
-            }
-            if let Some(hit) = hit {
-                drop(guard);
-                self.inc_object_cache_hit();
-                return hit;
-            }
+        let (hit, expired_evicted) = cache::lookup_rwlock_cache(&self.object_cache, &cache_key);
+        if expired_evicted > 0 {
+            self.add_object_cache_evictions(expired_evicted as u64);
+        }
+        if let Some(hit) = hit {
+            self.inc_object_cache_hit();
+            return hit;
         }
 
         self.inc_object_cache_miss();
@@ -950,16 +1046,13 @@ impl AppState {
         }
 
         loop {
-            if let Ok(mut guard) = self.object_cache.write() {
-                let (hit, expired_evicted) = guard.get_tracked(&cache_key);
-                if expired_evicted > 0 {
-                    self.add_object_cache_evictions(expired_evicted as u64);
-                }
-                if let Some(hit) = hit {
-                    drop(guard);
-                    self.inc_object_cache_hit();
-                    return hit;
-                }
+            let (hit, expired_evicted) = cache::lookup_rwlock_cache(&self.object_cache, &cache_key);
+            if expired_evicted > 0 {
+                self.add_object_cache_evictions(expired_evicted as u64);
+            }
+            if let Some(hit) = hit {
+                self.inc_object_cache_hit();
+                return hit;
             }
 
             let slot = {
@@ -993,16 +1086,13 @@ impl AppState {
             };
 
             // Re-check cache in case a sibling populated it just before we took the leader slot.
-            if let Ok(mut guard) = self.object_cache.write() {
-                let (hit, expired_evicted) = guard.get_tracked(&cache_key);
-                if expired_evicted > 0 {
-                    self.add_object_cache_evictions(expired_evicted as u64);
-                }
-                if let Some(hit) = hit {
-                    drop(guard);
-                    self.inc_object_cache_hit();
-                    return hit;
-                }
+            let (hit, expired_evicted) = cache::lookup_rwlock_cache(&self.object_cache, &cache_key);
+            if expired_evicted > 0 {
+                self.add_object_cache_evictions(expired_evicted as u64);
+            }
+            if let Some(hit) = hit {
+                self.inc_object_cache_hit();
+                return hit;
             }
 
             self.inc_object_cache_miss();
@@ -1239,6 +1329,44 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/ai/agent/plan-and-run",
             post(ai_workspace::agent_plan_and_run_handler),
         )
+        // Phase A4: HPC / Slurm Cluster Orchestrator
+        .route(
+            "/api/cluster/status",
+            get(slurm_cluster::cluster_status_handler),
+        )
+        .route(
+            "/api/cluster/sbatch/preview",
+            post(slurm_cluster::sbatch_preview_handler),
+        )
+        .route(
+            "/api/cluster/sbatch/submit",
+            post(slurm_cluster::sbatch_submit_handler),
+        )
+        .route(
+            "/api/cluster/jobs/{id}/logs",
+            get(slurm_cluster::job_logs_handler),
+        )
+        // Phase A5: Astro-Orca Multi-Agent Science DAG Orchestrator
+        .route(
+            "/api/orchestrator/templates",
+            get(agent_orchestrator::templates_get_handler),
+        )
+        .route(
+            "/api/orchestrator/dags",
+            get(agent_orchestrator::dags_get_handler).post(agent_orchestrator::dags_post_handler),
+        )
+        .route(
+            "/api/orchestrator/dags/{id}/run",
+            post(agent_orchestrator::dag_run_handler),
+        )
+        .route(
+            "/api/orchestrator/dags/{id}/nodes/{node_id}/approve",
+            post(agent_orchestrator::dag_node_approve_handler),
+        )
+        .route(
+            "/api/orchestrator/dags/{id}/cancel",
+            post(agent_orchestrator::dag_cancel_handler),
+        )
         .route("/api/check-update", get(routes_system::check_update_handler))
         .route("/api/telemetry", get(routes_system::telemetry_handler))
         .route("/api/perf/telemetry", get(perf_api::perf_telemetry_handler))
@@ -1251,6 +1379,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/ions", get(routes_system::ions_handler))
         .route("/api/emission-lines", get(routes_system::emission_lines_handler))
         .route("/api/fs/list", get(routes_system::fs_list_handler))
+        // Scientific Backends & Upstream Dependency Manager (Phase A1)
+        .route("/api/backends/status", get(backends_api::backends_status_handler))
+        .route("/api/backends/mode", post(backends_api::backends_mode_handler))
         // Cloudy Ionization, Absorption Kinematics, Radial Profiles, Raycast & Spectra
         .route("/api/cloudy/models", get(routes_spectra::cloudy_models_handler))
         .route("/api/cloudy/ion-locus", get(routes_spectra::cloudy_ion_locus_handler))
@@ -1727,6 +1858,25 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/pyigm/run",
             post(pyigm_toolkit_api::pyigm_run_handler),
+        )
+        // Phase A2: Universal Async Upstream Job Runner, Local Data Browser & Live Python Introspector
+        .route("/api/upstream/run", post(upstream_runner::upstream_run_handler))
+        .route("/api/upstream/jobs", get(upstream_runner::upstream_jobs_list_handler))
+        .route(
+            "/api/upstream/jobs/{id}",
+            get(upstream_runner::upstream_job_get_handler),
+        )
+        .route(
+            "/api/upstream/jobs/{id}/cancel",
+            post(upstream_runner::upstream_job_cancel_handler),
+        )
+        .route(
+            "/api/upstream/inspect",
+            get(upstream_runner::upstream_inspect_handler),
+        )
+        .route(
+            "/api/upstream/browse",
+            get(upstream_runner::upstream_browse_handler),
         )
         // Broadband SED Bayesian MCMC Fitter Lab
         .route("/api/sed-fitter/run", post(sed_fitter_api::sed_fitter_run_handler))
@@ -2437,6 +2587,116 @@ pub async fn ppxf_toolkit_run_handler(
             axum::Json(serde_json::json!({ "error": format!("pPXF task failed: {join_err}") })),
         )
             .into_response(),
+    }
+}
+
+/// Canonical alphabetically sorted dual-engine toolkit slugs mounted under `/api/toolkits/{slug}`.
+pub const CANONICAL_TOOLKIT_SLUGS: &[&str] = &[
+    "agama",
+    "arepo-sublink",
+    "athena",
+    "bagpipes",
+    "camb-class",
+    "cigale",
+    "cloudy",
+    "colossus",
+    "dsps",
+    "eazy-sextractor",
+    "emcee-dynesty",
+    "enzo-grackle",
+    "galapy",
+    "galax",
+    "galfit",
+    "galpy-gala",
+    "gizmo-fire",
+    "grizli",
+    "halotools",
+    "halox",
+    "lenstronomy",
+    "linetools",
+    "mesa",
+    "msaexp",
+    "phoebe",
+    "pianistpy",
+    "powderday",
+    "ppxf",
+    "prospector",
+    "pyigm",
+    "pynbody-tangos",
+    "pyneb",
+    "radex",
+    "ramses",
+    "rascas",
+    "rbcodes",
+    "rebound",
+    "rockstar",
+    "skirt",
+    "smart",
+    "swift",
+    "thor",
+    "trident-yt",
+    "voigtfit",
+    "vpfit",
+    "xspec",
+];
+
+/// Return the status route subpath (`status`, `bridge`, or `engines`) for a canonical toolkit slug.
+pub fn toolkit_status_subpath(slug: &str) -> &'static str {
+    match slug {
+        "prospector" | "vpfit" => "bridge",
+        "skirt" | "eazy-sextractor" => "engines",
+        _ => "status",
+    }
+}
+
+/// Invoke an API route on the in-process Axum router without binding a TCP port.
+///
+/// Used by `cgs-cli` for generic `cgs toolkit <slug>` and offline workflow commands so CLI
+/// execution shares identical validation, serialization, and route parity with `cgs-server`.
+pub async fn invoke_local_api_json(
+    state: AppState,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> Result<(u16, serde_json::Value), String> {
+    use axum::body::Body;
+    use axum::http::{header, Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let router = build_router(state);
+    let mut req_builder = Request::builder().method(method).uri(uri);
+    let req_body = if let Some(val) = body {
+        req_builder = req_builder.header(header::CONTENT_TYPE, "application/json");
+        let bytes =
+            serde_json::to_vec(&val).map_err(|e| format!("Failed to serialize JSON body: {e}"))?;
+        Body::from(bytes)
+    } else {
+        Body::empty()
+    };
+    let req = req_builder
+        .body(req_body)
+        .map_err(|e| format!("Failed to construct local API request: {e}"))?;
+    let resp = router
+        .oneshot(req)
+        .await
+        .map_err(|e| format!("Local API dispatch error: {e}"))?;
+    let status = resp.status().as_u16();
+    let raw_bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| format!("Failed to read local API response body: {e}"))?
+        .to_bytes();
+    if raw_bytes.is_empty() {
+        return Ok((status, serde_json::json!({})));
+    }
+    match serde_json::from_slice::<serde_json::Value>(&raw_bytes) {
+        Ok(val) => Ok((status, val)),
+        Err(_) => Ok((
+            status,
+            serde_json::json!({ "text": String::from_utf8_lossy(&raw_bytes).to_string() }),
+        )),
     }
 }
 

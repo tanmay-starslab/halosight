@@ -47,6 +47,8 @@ pub const HYDROGEN_MASS_FRAC: f64 = 0.76;
 pub const NE_OVER_NH_IONIZED: f64 = 1.16;
 /// Total particle-to-electron number ratio $n_{\rm tot} / n_e \approx 1.92$ for ionized gas.
 pub const NTOT_OVER_NE_IONIZED: f64 = 1.92;
+/// Nuclear particle-to-hydrogen number ratio $(n_{\rm H} + n_{\rm He}) / n_{\rm H} = 1 + Y/(4X) \approx 1.07895$.
+pub const N_NUCLEI_OVER_NH: f64 = 1.0 + (1.0 - HYDROGEN_MASS_FRAC) / (4.0 * HYDROGEN_MASS_FRAC);
 /// Temperature threshold for Mazzotta et al. (2004) spectroscopic-like temperature: $0.5\,\mathrm{keV}$.
 pub const MAZZOTTA_MIN_TEMP_K: f64 = 0.5 / K_B_KEV;
 /// Cold-phase upper temperature boundary: $10^{4.5}\,\mathrm{K}$.
@@ -858,7 +860,7 @@ pub fn compute_radial_profiles(
                     sh.sum_vol += vol;
                     sh.sum_ne_vol += ne * vol;
                     sh.sum_nh_vol += nh * vol;
-                    let n_tot = NTOT_OVER_NE_IONIZED * ne;
+                    let n_tot = ne + N_NUCLEI_OVER_NH * nh;
                     let pth = n_tot * K_B_ERG * temp;
                     sh.sum_pth_vol += pth * vol;
                     sh.sum_mass += mass;
@@ -1113,7 +1115,7 @@ pub fn compute_radial_profiles(
                 fast_quantiles_16_50_84_f32(&mut sh.k_samples);
 
             // Radiative cooling time t_cool = (3/2) * n_tot * k_B * T / (n_e * n_H * Lambda(T, Z))
-            let n_tot = NTOT_OVER_NE_IONIZED * ne_vw;
+            let n_tot = ne_vw + N_NUCLEI_OVER_NH * nh_vw;
             let lambda = cooling_lambda_cgs(t_mw_k, z_mw_zsun);
             let denom = ne_vw * nh_vw * lambda;
             let tcool_gyr = if denom > 0.0 {
@@ -1241,7 +1243,7 @@ pub fn compute_radial_profiles(
         let t0_k = acc.core_mass_t / acc.core_mass;
         let z0 = acc.core_mass_z / acc.core_mass;
         let k0 = K_B_KEV * t0_k * ne0.max(1.0e-12).powf(-2.0 / 3.0);
-        let n_tot0 = NTOT_OVER_NE_IONIZED * ne0;
+        let n_tot0 = ne0 + N_NUCLEI_OVER_NH * nh0;
         let lam0 = cooling_lambda_cgs(t0_k, z0);
         let tc0 = (1.5 * n_tot0 * K_B_ERG * t0_k / (ne0 * nh0 * lam0).max(1.0e-60)) / GYR_S;
         (ne0, k0, tc0)
@@ -2449,5 +2451,65 @@ mod tests {
             (ratio - 2.0).abs() < 1.0e-6,
             "Halving supplied r200c_kpc at fixed m200c_msun must double T_vir(x200), got ratio={ratio:.6}"
         );
+    }
+
+    #[test]
+    fn neutral_gas_shell_preserves_atomic_particle_density_pressure_and_tcool() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(256, 7201);
+        // Set every cell to cold neutral atomic gas (x_HI = 0.9999, T = 5000 K, n_H = 0.1 cm^-3)
+        // and clear explicit ne_cm3 so electron_density() derives ne from x_hi.
+        snap.ne_cm3.clear();
+        let n = snap.len();
+        let nh_val = 0.1_f32;
+        let t_val = 5_000.0_f32;
+        for i in 0..n {
+            snap.nh_cm3[i] = nh_val;
+            snap.temp_k[i] = t_val;
+            snap.x_hi[i] = 0.9999;
+        }
+        let req = RadialProfileRequest {
+            n_bins: 12,
+            r_min_kpc: Some(10.0),
+            r_max_kpc: Some(200.0),
+            r200c_kpc: Some(200.0),
+            r500c_kpc: Some(130.0),
+            m200c_msun: Some(1.0e12),
+            mstar_msun: Some(5.0e10),
+            sector: RadialProfileSector::AllSky,
+        };
+        let prof = compute_radial_profiles(&snap, &req);
+        let populated: Vec<&RadialShellBin> =
+            prof.bins.iter().filter(|b| b.cell_count > 0).collect();
+        assert!(!populated.is_empty());
+
+        for bin in populated {
+            let expected_ntot = bin.ne_cm3 + N_NUCLEI_OVER_NH * bin.nh_cm3;
+            let expected_pth = expected_ntot * K_B_ERG * (t_val as f64);
+            let rel_pth = (bin.pth_erg_cm3 - expected_pth).abs() / expected_pth;
+            assert!(
+                rel_pth < 1.0e-4,
+                "neutral shell P_th mismatch: got={:.4e}, expected={:.4e} (rel={rel_pth:.3e})",
+                bin.pth_erg_cm3,
+                expected_pth
+            );
+            // Must NOT drop by ~4800x to 1.92 * ne * k_B * T
+            assert!(
+                bin.pth_erg_cm3 > 1000.0 * (NTOT_OVER_NE_IONIZED * bin.ne_cm3 * K_B_ERG * t_val as f64),
+                "neutral shell P_th appears to use ionized-only 1.92*ne"
+            );
+            let lam = cooling_lambda_cgs(bin.t_mw_k, bin.z_mw_zsun);
+            if lam > 0.0 {
+                let expected_tcool =
+                    (1.5 * expected_ntot * K_B_ERG * bin.t_mw_k / (bin.ne_cm3 * bin.nh_cm3 * lam))
+                        / GYR_S;
+                let rel_tc = (bin.tcool_gyr - expected_tcool).abs() / expected_tcool;
+                assert!(
+                    rel_tc < 1.0e-4,
+                    "neutral shell t_cool mismatch: got={:.4e}, expected={:.4e}",
+                    bin.tcool_gyr,
+                    expected_tcool
+                );
+            }
+        }
     }
 }

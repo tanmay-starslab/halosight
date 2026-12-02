@@ -1833,6 +1833,7 @@ pub fn compute_broadband_sed(
     // 2) Evaluate unattenuated & attenuated stellar continuum + nebular emission [erg s^-1 um^-1]
     let mut l_lam_st_unatt = vec![0.0_f64; n_lam];
     let mut l_lam_st_att = vec![0.0_f64; n_lam];
+    let mut l_lam_neb_unatt = vec![0.0_f64; n_lam];
     let mut l_lam_neb = vec![0.0_f64; n_lam];
 
     let l_ha_tot = bpt_opt
@@ -1880,14 +1881,17 @@ pub fn compute_broadband_sed(
                 neb_i += l_ha_tot * rel * gauss;
             }
         }
+        l_lam_neb_unatt[i] = neb_i;
         l_lam_neb[i] = neb_i * att_bc;
     }
 
     // 3) Strict Dust Energy Balance: integrate total absorbed UV/optical/NIR luminosity L_abs
+    // (including birth-cloud dust attenuation of both stellar and nebular emission)
     let l_lam_absorbed: Vec<f64> = (0..n_lam)
         .map(|i| {
             if lambda_rest_um[i] <= 12.0 {
                 (l_lam_st_unatt[i] - l_lam_st_att[i]).max(0.0)
+                    + (l_lam_neb_unatt[i] - l_lam_neb[i]).max(0.0)
             } else {
                 0.0
             }
@@ -2092,7 +2096,9 @@ pub fn compute_broadband_sed(
         });
     }
 
-    let l_bol_erg_s = trapz(&lambda_rest_um, &l_lam_st_att) + l_ir_erg_s;
+    let l_bol_erg_s = trapz(&lambda_rest_um, &l_lam_st_att)
+        + trapz(&lambda_rest_um, &l_lam_neb)
+        + l_ir_erg_s;
     // Kennicutt & Evans (2012) / Chabrier IMF IR SFR: SFR_IR = 1.49e-10 * L_IR [Lsun]
     let sfr_ir_msun_yr = 1.49e-10 * (l_ir_erg_s / L_SUN_CGS);
 
@@ -2881,5 +2887,40 @@ mod tests {
             let _: NebularSedAnalysisResult =
                 serde_json::from_str(&json).expect("round-trip deserialize analysis");
         }
+    }
+
+    #[test]
+    fn test_broadband_sed_conserves_bolometric_energy_with_nebular_absorption() {
+        let snap = GasSnapshot::generate_synthetic_cgm(800, 7209);
+        let req = NebularSedRequest {
+            size: 32,
+            ..Default::default()
+        };
+        let sed = compute_broadband_sed(&snap, &req, None);
+
+        // Integrate emergent total spectrum nu*F_nu / lambda dlambda * 4*pi*d_L^2 = L_bol
+        // (includes attenuated stellar + attenuated nebular + re-emitted dust IR).
+        let d_l_cm = sed.distance_mpc * MPC_CM;
+        let area = 4.0 * PI * d_l_cm * d_l_cm;
+        let l_lam_tot: Vec<f64> = sed
+            .lambda_rest_um
+            .iter()
+            .zip(sed.nu_fnu_total_cgs.iter())
+            .map(|(&lam, &nf)| nf * area / lam)
+            .collect();
+        let l_bol_from_total_lsun = trapz(&sed.lambda_rest_um, &l_lam_tot) / L_SUN_CGS;
+        let rel_bol =
+            (sed.l_bol_lsun - l_bol_from_total_lsun).abs() / l_bol_from_total_lsun.max(1.0);
+        assert!(
+            rel_bol < 1.0e-4,
+            "l_bol_lsun ({:.4e}) must equal integral of total emergent SED including nebular emission ({:.4e}), rel={rel_bol:.3e}",
+            sed.l_bol_lsun,
+            l_bol_from_total_lsun
+        );
+        assert!(
+            sed.energy_balance_rel_err < 1.0e-3,
+            "Dust IR re-emission energy balance error too large: {}",
+            sed.energy_balance_rel_err
+        );
     }
 }

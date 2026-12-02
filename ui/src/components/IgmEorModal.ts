@@ -984,6 +984,7 @@ export class IgmEorModal {
                 max="6.0"
                 step="0.2"
                 value="3.0"
+                aria-label="Ly-alpha forest redshift z"
               />
               <span class="igm-val-pill" data-slot="igm-lya-z-val">3.0</span>
             </label>
@@ -1031,6 +1032,7 @@ export class IgmEorModal {
                 max="12.0"
                 step="0.5"
                 value="8.0"
+                aria-label="Epoch of Reionization redshift z_EoR"
               />
               <span class="igm-val-pill" data-slot="igm-eor-z-val">8.0</span>
             </label>
@@ -1049,6 +1051,7 @@ export class IgmEorModal {
                 max="0.95"
                 step="0.05"
                 value="0.45"
+                aria-label="Volume-averaged ionized fraction x_HII"
               />
               <span class="igm-val-pill" data-slot="igm-xhii-val">0.45</span>
             </label>

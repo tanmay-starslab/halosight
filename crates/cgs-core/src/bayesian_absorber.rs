@@ -1640,7 +1640,7 @@ where
 
         let ln_z_new = ln_add(ln_z, log_w_l);
         if ln_z_new.is_finite() {
-            let term1 = if ln_z.is_finite() && worst_l.is_finite() {
+            let term1 = if worst_l.is_finite() {
                 (log_w_l - ln_z_new).exp() * worst_l
             } else {
                 0.0
@@ -4085,5 +4085,31 @@ mod tests {
                 "hoisted log_likelihood mismatch for {kind:?} (fit_ca={fit_ca}): got={got} vs expected={expected}"
             );
         }
+    }
+
+    #[test]
+    fn nested_sample_box_flat_large_negative_likelihood_has_zero_kl_information() {
+        // For a flat likelihood ln L(theta) = -1000 over the prior box, the posterior equals
+        // the prior, so exact evidence is ln Z = -1000 and exact KL information is H = 0.
+        // Previously gating term1 on `ln_z.is_finite()` corrupted iteration 1 and gave H ~ 10.
+        let out = nested_sample_box(
+            &[(0.0, 1.0), (0.0, 1.0)],
+            |_| true,
+            |_| -1000.0,
+            64,
+            400,
+            1e-3,
+            7204,
+        );
+        assert!(
+            (out.ln_z - (-1000.0)).abs() < 0.05,
+            "flat ln L=-1000 evidence mismatch: ln_z={}",
+            out.ln_z
+        );
+        assert!(
+            out.information_h < 0.05,
+            "flat likelihood must have KL information H ~ 0, got H={}",
+            out.information_h
+        );
     }
 }

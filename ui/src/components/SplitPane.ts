@@ -65,6 +65,9 @@ export class SplitPane {
     this.applySizes(cur.layoutMode, cur.swapPanes);
     this.scheduleResizeTimeout();
   };
+  private readonly onWindowResize = (): void => {
+    this.syncDividerOrientation();
+  };
 
   constructor(leftChild: HTMLElement, rightChild: HTMLElement, onResize?: () => void) {
     this.onResizeCb = onResize;
@@ -104,6 +107,27 @@ export class SplitPane {
     this.unsubStore = store.subscribe((state) => this.sync(state));
 
     window.addEventListener('storage', this.onWindowStorage);
+    window.addEventListener('resize', this.onWindowResize);
+  }
+
+  private isVerticalStack(): boolean {
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      try {
+        const dir = window.getComputedStyle(this.el).flexDirection;
+        if (dir === 'column' || dir === 'column-reverse') return true;
+        if (dir === 'row' || dir === 'row-reverse') return false;
+      } catch {
+        // Fallback for non-DOM test shims
+      }
+    }
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      return window.matchMedia('(max-width: 820px)').matches;
+    }
+    return false;
+  }
+
+  private syncDividerOrientation(): void {
+    this.divider.setAttribute('aria-orientation', this.isVerticalStack() ? 'horizontal' : 'vertical');
   }
 
   private clearResizeTimer(): void {
@@ -161,9 +185,14 @@ export class SplitPane {
     const onMove = (e: PointerEvent) => {
       if (!dragging) return;
       const rect = this.el.getBoundingClientRect();
-      if (rect.width <= 0) return;
       const cur = store.get();
-      this.ratio = computeSplitDragRatio(e.clientX, rect.left, rect.width, cur.swapPanes);
+      if (this.isVerticalStack()) {
+        if (rect.height <= 0) return;
+        this.ratio = computeSplitDragRatio(e.clientY, rect.top, rect.height, cur.swapPanes);
+      } else {
+        if (rect.width <= 0) return;
+        this.ratio = computeSplitDragRatio(e.clientX, rect.left, rect.width, cur.swapPanes);
+      }
       this.applySizes(cur.layoutMode, cur.swapPanes);
       this.onResizeCb?.();
     };
@@ -207,11 +236,14 @@ export class SplitPane {
     this.divider.addEventListener('keydown', (e) => {
       const cur = store.get();
       if (cur.layoutMode !== 'split') return;
+      const vertical = this.isVerticalStack();
       const step = cur.swapPanes ? -0.02 : 0.02;
-      if (e.key === 'ArrowLeft') {
+      const decKey = vertical ? 'ArrowUp' : 'ArrowLeft';
+      const incKey = vertical ? 'ArrowDown' : 'ArrowRight';
+      if (e.key === decKey) {
         e.preventDefault();
         this.setRatio(this.ratio - step);
-      } else if (e.key === 'ArrowRight') {
+      } else if (e.key === incKey) {
         e.preventDefault();
         this.setRatio(this.ratio + step);
       } else if (e.key === 'Home' || e.key === '0' || e.key === 'Enter') {
@@ -250,6 +282,7 @@ export class SplitPane {
   }
 
   private applySizes(mode: StudioState['layoutMode'], swapped: boolean): void {
+    this.syncDividerOrientation();
     this.el.dataset.layout = mode;
     this.el.dataset.swapped = String(swapped);
     this.el.dataset.splitRatio = this.ratio.toFixed(4);
@@ -311,6 +344,7 @@ export class SplitPane {
     this.unsubStore?.();
     this.unsubStore = null;
     window.removeEventListener('storage', this.onWindowStorage);
+    window.removeEventListener('resize', this.onWindowResize);
     this.el.remove();
   }
 }

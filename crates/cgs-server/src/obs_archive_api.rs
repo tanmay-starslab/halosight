@@ -32,7 +32,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const ALLOWED_OBS_ARCHIVE_HOSTS: &[&str] = &[
     "skyserver.sdss.org",
     "dr17.sdss.org",
+    "data.sdss.org",
     "mast.stsci.edu",
+    "archive.stsci.edu",
     "archive.eso.org",
     "dataportal.eso.org",
     "koa.ipac.caltech.edu",
@@ -1754,10 +1756,27 @@ pub async fn obs_archive_fetch_handler(
     Json(req): Json<ObsArchiveFetchRequest>,
 ) -> Response {
     let t0 = Instant::now();
-    let curated = req.target_id.as_deref().and_then(find_curated_target);
+    let trimmed_target_id = req
+        .target_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let trimmed_url = req.url.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-    if let Some(tid) = req.target_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if curated.is_none() && req.url.as_deref().map(str::trim).unwrap_or("").is_empty() {
+    if trimmed_target_id.is_some() && trimmed_url.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Provide either 'target_id' or a custom 'url', not both"
+            })),
+        )
+            .into_response();
+    }
+
+    let curated = trimmed_target_id.and_then(find_curated_target);
+
+    if let Some(tid) = trimmed_target_id {
+        if curated.is_none() {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
@@ -1768,7 +1787,7 @@ pub async fn obs_archive_fetch_handler(
         }
     }
 
-    let raw_url = match req.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let raw_url = match trimmed_url {
         Some(u) => u.to_string(),
         None => match &curated {
             Some(t) => t.fetch_url.clone(),
@@ -2750,5 +2769,55 @@ wavelength,flux,ivar
             parse_spectrum_bytes(&huge_hdr).is_err(),
             "saturating HDU payload size should terminate cleanly without offset overflow"
         );
+    }
+
+    #[tokio::test]
+    async fn obs_archive_allows_canonical_redirect_hosts_and_rejects_mixed_target_and_url() {
+        assert!(validate_obs_archive_url("https://data.sdss.org/sas/dr17/eboss/spectro/redux/v5_13_2/spectra/lite/spec.fits").is_ok());
+        assert!(validate_obs_archive_url("https://archive.stsci.edu/pub/hlsp/cos-halos/spec.fits").is_ok());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-w72g-obs-archive-mixed-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(&tmp, &tmp);
+        let app = crate::build_router(state);
+
+        let mixed_req = serde_json::json!({
+            "target_id": "cos_halos_j0910_p1014",
+            "url": "https://data.sdss.org/sas/dr17/spec.fits",
+            "prefer_offline": true
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/obs-archive/fetch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(mixed_req.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = serde_json::from_slice(
+            &http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not both"),
+            "expected mixed target_id+url rejection, got: {body}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

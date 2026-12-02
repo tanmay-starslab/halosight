@@ -24,7 +24,7 @@
 use crate::io::fits_writer::{write_image_fits_2d, ImageFitsMeta};
 use crate::ionization::IonId;
 use crate::snapshot::GasSnapshot;
-use crate::volume::{evaluate_cell_linear_snapshot, VolumeField};
+use crate::volume::VolumeField;
 use crate::xray::{
     cell_volume_kpc3, xray_cooling_hard_cgs, xray_cooling_soft_cgs, ARCMIN2_PER_SR, KPC3_TO_CM3,
     KPC_TO_CM, K_B_ERG_K, K_B_KEV_K, TSL_T_MIN_K, XRAY_T_MIN_K,
@@ -489,6 +489,27 @@ pub fn project_multi_messenger_maps(
         tsl_den_global: 0.0,
     };
 
+    // Pre-slice 4D CLOUDY LUT once at snapshot redshift for any requested ion column maps
+    let cloudy_lut = {
+        let mut ions = Vec::new();
+        for &kind in &maps_req {
+            if let ProjectionMapKind::IonColumn(ion) = kind {
+                if ion != IonId::HI && !ions.contains(&ion) {
+                    ions.push(ion);
+                }
+            }
+        }
+        if ions.is_empty() {
+            None
+        } else {
+            Some(crate::ionization::FixedRedshiftCloudyLut::new(
+                z,
+                crate::ionization::IonizationModel::Cloudy17Fg11,
+                &ions,
+            ))
+        }
+    };
+
     // Bound the number of fold accumulators (each holds n_slots * n_pix f64 values).
     let min_len = (snapshot.len() / (2 * rayon::current_num_threads().max(1))).max(4096);
 
@@ -714,8 +735,13 @@ pub fn project_multi_messenger_maps(
                         }
                     }
                     ProjectionMapKind::IonColumn(ion) => {
-                        let n_ion =
-                            evaluate_cell_linear_snapshot(VolumeField::Ion(ion), snapshot, i, z);
+                        let n_ion = crate::volume::evaluate_cell_linear_snapshot_with_lut(
+                            VolumeField::Ion(ion),
+                            snapshot,
+                            i,
+                            z,
+                            cloudy_lut.as_ref(),
+                        );
                         if n_ion.is_finite() {
                             vals[m_idx] = n_ion * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
                         }
@@ -1499,7 +1525,7 @@ mod tests {
                     }
                     ProjectionMapKind::IonColumn(ion) => {
                         let n_ion =
-                            evaluate_cell_linear_snapshot(VolumeField::Ion(ion), &snap, i, z);
+                            crate::volume::evaluate_cell_linear_snapshot(VolumeField::Ion(ion), &snap, i, z);
                         vals_num[m_idx] = n_ion * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
                     }
                     ProjectionMapKind::HiMoment1 => {

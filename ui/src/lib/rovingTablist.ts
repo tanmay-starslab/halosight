@@ -3,24 +3,29 @@
  * ArrowLeft / ArrowRight / Home / End keyboard navigation (WCAG 2.2 AA).
  */
 
-export type RovingTabKey = 'ArrowLeft' | 'ArrowRight' | 'Home' | 'End';
+export type RovingTabKey = 'ArrowLeft' | 'ArrowRight' | 'ArrowUp' | 'ArrowDown' | 'Home' | 'End';
 
 /**
- * Resolve the next tab index for a horizontal WAI-ARIA tablist.
+ * Resolve the next tab index for a horizontal or vertical WAI-ARIA tablist.
  * Returns `null` if `key` is not a tablist navigation key or `count <= 0`.
  */
 export function resolveRovingTabIndex(
   currentIndex: number,
   count: number,
   key: string,
+  orientation: 'horizontal' | 'vertical' = 'horizontal',
 ): number | null {
   if (count <= 0) return null;
   const clamped = ((currentIndex % count) + count) % count;
+  const nextKey = orientation === 'vertical' ? 'ArrowDown' : 'ArrowRight';
+  const prevKey = orientation === 'vertical' ? 'ArrowUp' : 'ArrowLeft';
+  if (key === nextKey || key === 'ArrowRight') {
+    return (clamped + 1) % count;
+  }
+  if (key === prevKey || key === 'ArrowLeft') {
+    return (clamped - 1 + count) % count;
+  }
   switch (key) {
-    case 'ArrowRight':
-      return (clamped + 1) % count;
-    case 'ArrowLeft':
-      return (clamped - 1 + count) % count;
     case 'Home':
       return 0;
     case 'End':
@@ -76,16 +81,20 @@ export function handleRovingTablistKeydown<T extends TabElementLike>(
     ctrlKey?: boolean;
     metaKey?: boolean;
     shiftKey?: boolean;
+    defaultPrevented?: boolean;
     preventDefault(): void;
     stopPropagation(): void;
   },
+  orientation: 'horizontal' | 'vertical' = 'horizontal',
 ): number | null {
-  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return null;
+  if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+    return null;
+  }
   const enabledTabs = tabs.filter((t) => !t.disabled && !t.hidden);
   if (enabledTabs.length <= 1 || !currentTab) return null;
   const idx = enabledTabs.indexOf(currentTab);
   if (idx < 0) return null;
-  const nextIdx = resolveRovingTabIndex(idx, enabledTabs.length, event.key);
+  const nextIdx = resolveRovingTabIndex(idx, enabledTabs.length, event.key, orientation);
   if (nextIdx === null) return null;
   event.preventDefault();
   event.stopPropagation();
@@ -104,14 +113,69 @@ export function bindRovingTablist(
   tabSelector = '[role="tab"]',
 ): () => void {
   if (!tablistEl) return () => {};
+  const orientation =
+    tablistEl.getAttribute('aria-orientation') === 'vertical' ? 'vertical' : 'horizontal';
   const onKeyDown = (ev: KeyboardEvent) => {
     const target = ev.target instanceof Element ? ev.target.closest<HTMLButtonElement>(tabSelector) : null;
     if (!target || !tablistEl.contains(target)) return;
     const tabs = Array.from(tablistEl.querySelectorAll<HTMLButtonElement>(tabSelector));
-    handleRovingTablistKeydown(tabs, target, ev);
+    handleRovingTablistKeydown(tabs, target, ev, orientation);
   };
   tablistEl.addEventListener('keydown', onKeyDown);
   return () => {
     tablistEl.removeEventListener('keydown', onKeyDown);
+  };
+}
+
+/**
+ * Install a single document-level delegated WAI-ARIA roving tablist handler covering
+ * all `[role="tablist"]` containers across studio dialogs and science/toolkit modals.
+ * Respects `ev.defaultPrevented` so tablists with explicit local `bindRovingTablist()`
+ * bindings are never handled twice.
+ */
+export function installDelegatedRovingTablist(
+  root: Document | HTMLElement = document,
+): () => void {
+  const onKeyDown = (ev: Event) => {
+    const kev = ev as KeyboardEvent;
+    if (kev.defaultPrevented) return;
+    const target = kev.target instanceof Element ? kev.target.closest<HTMLButtonElement>('[role="tab"]') : null;
+    if (!target) return;
+    const tablist = target.closest<HTMLElement>('[role="tablist"]');
+    if (!tablist) return;
+    const tabs = Array.from(tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    const orientation =
+      tablist.getAttribute('aria-orientation') === 'vertical' ? 'vertical' : 'horizontal';
+    handleRovingTablistKeydown(tabs, target, kev, orientation);
+  };
+
+  const onFocusIn = (ev: Event) => {
+    const target = ev.target instanceof Element ? ev.target.closest<HTMLButtonElement>('[role="tab"]') : null;
+    if (!target) return;
+    const tablist = target.closest<HTMLElement>('[role="tablist"]');
+    if (!tablist) return;
+    const tabs = Array.from(tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    if (tabs.length <= 1) return;
+    const anyNegative = tabs.some((t) => t.getAttribute('tabindex') === '-1');
+    if (!anyNegative) {
+      const activeIdx = tabs.findIndex(
+        (t) =>
+          t.getAttribute('aria-selected') === 'true' ||
+          t.classList.contains('active') ||
+          t.classList.contains('is-active'),
+      );
+      const selectedIdx = activeIdx >= 0 ? activeIdx : 0;
+      for (let i = 0; i < tabs.length; i++) {
+        tabs[i].tabIndex = i === selectedIdx ? 0 : -1;
+        tabs[i].setAttribute('tabindex', i === selectedIdx ? '0' : '-1');
+      }
+    }
+  };
+
+  root.addEventListener('keydown', onKeyDown);
+  root.addEventListener('focusin', onFocusIn);
+  return () => {
+    root.removeEventListener('keydown', onKeyDown);
+    root.removeEventListener('focusin', onFocusIn);
   };
 }

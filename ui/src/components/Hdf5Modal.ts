@@ -1,3 +1,4 @@
+import { bindRovingTablist } from '../lib/rovingTablist';
 import {
   API_BASE,
   clearSupplementaryCatalogs,
@@ -1396,6 +1397,7 @@ export class Hdf5Modal {
     this.catClearBtn = this.el.querySelector('[data-action="cat-clear"]')!;
     this.catFeedbackEl = this.el.querySelector('[data-slot="cat-feedback"]')!;
 
+    bindRovingTablist(this.el.querySelector<HTMLElement>('.sim-modal-tabs[role="tablist"]'));
     this.el.querySelectorAll<HTMLButtonElement>('[data-sim-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const raw = btn.dataset.simTab;

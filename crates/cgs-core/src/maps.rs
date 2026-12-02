@@ -449,6 +449,30 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
         cells: 0,
         stencil: Vec::with_capacity(128),
     };
+    // Pre-slice 4D CLOUDY LUT once at snapshot redshift if field or weight queries a non-HI ion
+    let cloudy_lut = {
+        let mut ions = Vec::with_capacity(2);
+        if let MapField::Cell(VolumeField::Ion(ion)) = field {
+            if ion != crate::ionization::IonId::HI {
+                ions.push(ion);
+            }
+        }
+        if let MapWeight::Field(VolumeField::Ion(ion)) = req.weight {
+            if ion != crate::ionization::IonId::HI && !ions.contains(&ion) {
+                ions.push(ion);
+            }
+        }
+        if ions.is_empty() {
+            None
+        } else {
+            Some(crate::ionization::FixedRedshiftCloudyLut::new(
+                z,
+                crate::ionization::IonizationModel::Cloudy17Fg11,
+                &ions,
+            ))
+        }
+    };
+
     // Bound the number of fold accumulators (each holds up to 3 n^2 f64 grids).
     let min_len = (snap.len() / (2 * rayon::current_num_threads().max(1))).max(4096);
 
@@ -484,7 +508,13 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
             let val = match field {
                 // the volume-field Ksz is n_e v_z; a map needs the camera's LOS component
                 _ if ksz => snap.electron_density(i) * v_los,
-                MapField::Cell(f) => evaluate_cell_linear_snapshot(f, snap, i, z),
+                MapField::Cell(f) => crate::volume::evaluate_cell_linear_snapshot_with_lut(
+                    f,
+                    snap,
+                    i,
+                    z,
+                    cloudy_lut.as_ref(),
+                ),
                 MapField::Vrad => {
                     let r = (dx * dx + dy * dy + dz * dz).sqrt();
                     if r > 0.0 {
@@ -524,7 +554,15 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                     MapWeight::Mass => snap.mass_msun[i] as f64,
                     MapWeight::Volume => vol,
                     MapWeight::None => 1.0,
-                    MapWeight::Field(f) => evaluate_cell_linear_snapshot(f, snap, i, z) * vol,
+                    MapWeight::Field(f) => {
+                        crate::volume::evaluate_cell_linear_snapshot_with_lut(
+                            f,
+                            snap,
+                            i,
+                            z,
+                            cloudy_lut.as_ref(),
+                        ) * vol
+                    }
                 }
             } else {
                 0.0

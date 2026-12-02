@@ -423,6 +423,18 @@ export function hasModalRelevantMutation(
   for (const rec of records) {
     if (rec.type === 'attributes') {
       if (isRelevantElement(rec.target)) return true;
+      if (rec.target && rec.target.nodeType === 1) {
+        const el = rec.target as HTMLElement;
+        const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+        if (
+          tag !== 'BODY' &&
+          tag !== 'HTML' &&
+          typeof el.querySelector === 'function' &&
+          el.querySelector('[role="dialog"]') !== null
+        ) {
+          return true;
+        }
+      }
     } else if (rec.type === 'childList') {
       if (isRelevantElement(rec.target)) return true;
       for (let i = 0; i < rec.addedNodes.length; i++) {
