@@ -315,13 +315,28 @@ function fitRequest(ion, ci) {
     data: {v: d.v, flux: d.flux, sigma: d.sigma}, seeds, compKeys: raw.keys, regions};
   return {key, req, I};
 }
+function buildFitWorkerPayload(req) {
+  const transfer = [];
+  const cloneTyped = (arr) => {
+    if (!arr) return arr;
+    const copy = ArrayBuffer.isView(arr) ? new arr.constructor(arr) : new Float64Array(arr);
+    transfer.push(copy.buffer);
+    return copy;
+  };
+  const wireReq = {
+    ...req,
+    line: req.line ? { ...req.line, flux: cloneTyped(req.line.flux) } : req.line,
+    data: req.data ? { v: cloneTyped(req.data.v), flux: cloneTyped(req.data.flux), sigma: cloneTyped(req.data.sigma) } : req.data,
+  };
+  return { wireReq, transfer };
+}
 function enqueueFit(ion, ci) {
   const fr = fitRequest(ion, ci);
   if (FIT.res.has(fr.key) || FIT.pend.has(fr.key)) return fr.key;
   if (fr.result) { finishFit({key: fr.key, ...fr.I}, fr.result); return fr.key; }
   startWorker(); if (!FIT.pend.size) { FIT.t0 = performance.now(); FIT.last = ""; }
   const p = {key: fr.key, reqId: ++FIT.reqN, req: fr.req, ...fr.I}; FIT.pend.set(fr.key, p);
-  if (FIT.mode === "worker") { FIT.worker.postMessage({type: "fit", reqId: p.reqId, req: fr.req}); fitDog(); } else { FIT.queue.push(p); pumpMain(); }
+  if (FIT.mode === "worker") { const {wireReq, transfer} = buildFitWorkerPayload(fr.req); FIT.worker.postMessage({type: "fit", reqId: p.reqId, req: wireReq}, transfer); fitDog(); } else { FIT.queue.push(p); pumpMain(); }
   return fr.key;
 }
 /* after each draw: queue the panels in reading order (debounced so slider drags do not flood the worker) */
