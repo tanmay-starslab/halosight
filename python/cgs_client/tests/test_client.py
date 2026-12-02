@@ -431,11 +431,13 @@ def test_new_typed_sdk_wrappers_and_slug_validation() -> None:
             c.cancel_ai_task(bad_task)
 
 
-def test_toolkit_status_routes_all_30_toolkits_including_bridge_and_engines() -> None:
+def test_toolkit_status_routes_all_32_toolkits_including_bridge_and_engines() -> None:
     from cgs_client import CANONICAL_TOOLKIT_SLUGS, TOOLKIT_STATUS_SUBPATH
 
-    assert len(CANONICAL_TOOLKIT_SLUGS) == 31
+    assert len(CANONICAL_TOOLKIT_SLUGS) == 33
     assert "msaexp" in CANONICAL_TOOLKIT_SLUGS
+    assert "linetools" in CANONICAL_TOOLKIT_SLUGS
+    assert "voigtfit" in CANONICAL_TOOLKIT_SLUGS
     assert TOOLKIT_STATUS_SUBPATH == {
         "prospector": "bridge",
         "vpfit": "bridge",
@@ -457,11 +459,14 @@ def test_toolkit_status_routes_all_30_toolkits_including_bridge_and_engines() ->
 
     assert "/api/toolkits/prospector/bridge" in seen_paths
     assert "/api/toolkits/vpfit/bridge" in seen_paths
+    assert "/api/toolkits/voigtfit/status" in seen_paths
     assert "/api/toolkits/skirt/engines" in seen_paths
     assert "/api/toolkits/eazy-sextractor/engines" in seen_paths
     assert "/api/toolkits/cloudy/status" in seen_paths
     assert "/api/toolkits/msaexp/status" in seen_paths
-    assert len(seen_paths) == 31
+    assert "/api/toolkits/linetools/status" in seen_paths
+    assert "/api/toolkits/voigtfit/status" in seen_paths
+    assert len(seen_paths) == 33
 
     run_calls: list[tuple[str, str, Any]] = []
 
@@ -478,6 +483,44 @@ def test_toolkit_status_routes_all_30_toolkits_including_bridge_and_engines() ->
         "POST",
         "/api/toolkits/msaexp/run",
         {"grating": "prism_clear", "true_redshift": 7.2},
+    )
+
+
+def test_linetools_convenience_methods() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.linetools_status()
+        c.run_linetools(preset_id="cos_halos_lstar", z_abs=0.226)
+
+    assert calls == [
+        ("GET", "/api/toolkits/linetools/status", None),
+        ("POST", "/api/toolkits/linetools/run", {"preset_id": "cos_halos_lstar", "z_abs": 0.226}),
+    ]
+
+
+def test_voigtfit_client_helpers_route_correctly() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.voigtfit_status()
+        c.voigtfit_run(preset_id="dla_z25", z_sys=2.5, resolving_power=45000.0, snr=40.0, run_lm_fit=True)
+
+    assert calls[0] == ("GET", "/api/toolkits/voigtfit/status", None)
+    assert calls[1] == (
+        "POST",
+        "/api/toolkits/voigtfit/run",
+        {"preset_id": "dla_z25", "z_sys": 2.5, "resolving_power": 45000.0, "snr": 40.0, "run_lm_fit": True},
     )
 
 

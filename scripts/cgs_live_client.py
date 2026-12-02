@@ -90,6 +90,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "gizmo-fire",
     "halotools",
     "lenstronomy",
+    "linetools",
     "mesa",
     "msaexp",
     "phoebe",
@@ -104,6 +105,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "skirt",
     "swift",
     "trident-yt",
+    "voigtfit",
     "vpfit",
     "xspec",
 )

@@ -26,6 +26,7 @@ export const LABS_HUB_CATEGORIES: readonly LabsHubCategoryMeta[] = [
 
 export type LabHubActionKey =
   | 'onOpenVoigtLab'
+  | 'onOpenVoigtfitToolkit'
   | 'onOpenVpfitToolkit'
   | 'onOpenCloudyToolkit'
   | 'onOpenReboundToolkit'
@@ -41,6 +42,7 @@ export type LabHubActionKey =
   | 'onOpenHalotoolsToolkit'
   | 'onOpenGalpyToolkit'
   | 'onOpenMsaexpToolkit'
+  | 'onOpenLinetoolsToolkit'
   | 'onOpenScalingExplorer'
   | 'onOpenIfuViewer'
   | 'onOpenFrbTomography'
@@ -205,6 +207,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['voigt', 'aod', 'column density', 'line fitting', 'cos', 'absorber'],
   },
   {
+    id: 'voigtfit',
+    actionKey: 'onOpenVoigtfitToolkit',
+    title: 'VoigtFit QSO & DLA Fitter',
+    description: 'Multi-component, multi-ion tied-kinematics Voigt synthesis, LM fitting, and thermal/turbulent b decomposition.',
+    category: 'cgm-spectroscopy',
+    icon: 'explainer',
+    keywords: ['voigtfit', 'jkrogager', 'dla', 'sub-dla', 'cgm', 'qso', 'voigt', 'levenberg-marquardt', 'thermal', 'turbulent', 'cos'],
+  },
+  {
     id: 'vpfit-toolkit',
     actionKey: 'onOpenVpfitToolkit',
     title: 'VPFIT / VoigtFit Studio',
@@ -329,6 +340,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['msaexp', 'jwst', 'nirspec', 'msa', 'prism', 'g140m', 'g235m', 'g395m', 'z_spec', 'redshift', 'balmer', 'brammer', 'oiii', 'lya'],
+  },
+  {
+    id: 'linetools',
+    actionKey: 'onOpenLinetoolsToolkit',
+    title: 'linetools CGM Absorption Studio',
+    description: 'Morton 2003 / Cashman+17 UV & optical line catalog, velocity slicing, AODM, W_r, and multi-ion CGM AbsSystem builder.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['linetools', 'pypeit', 'morton', 'cashman', 'aodm', 'equivalent width', 'velocity stack', 'abssystem', 'cgm', 'dla', 'doublet'],
   },
   {
     id: 'camels-suite',

@@ -200,6 +200,75 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Run Dual-Engine linetools UV/optical atomic line lookup, velocity slicing, AODM, W_r & CGM AbsSystem builder.
+    Linetools {
+        /// Curated preset (cos_halos_lstar, dla_metal_rich, high_ion_warm_hot, mgii_outflow_doublet, weak_igm_lyman_forest).
+        #[arg(long, default_value = "cos_halos_lstar")]
+        preset: String,
+        /// Optional absorber redshift override z_abs (0.0..=12.0).
+        #[arg(long)]
+        z_abs: Option<f64>,
+        /// Optional comma-separated transition IDs (e.g. "HI 1215,OVI 1031,OVI 1037").
+        #[arg(long)]
+        transitions: Option<String>,
+        /// Velocity slice half-width in km/s (30..=1500).
+        #[arg(long)]
+        v_window: Option<f64>,
+        /// Lower AODM/EW integration velocity bound in km/s.
+        #[arg(long, allow_hyphen_values = true)]
+        v_int_min: Option<f64>,
+        /// Upper AODM/EW integration velocity bound in km/s.
+        #[arg(long, allow_hyphen_values = true)]
+        v_int_max: Option<f64>,
+        /// Spectrograph resolving power R (1000..=150000).
+        #[arg(short = 'r', long)]
+        resolving_power: Option<f64>,
+        /// Continuum signal-to-noise ratio per pixel (3..=500).
+        #[arg(long)]
+        snr: Option<f64>,
+        /// Optional Morton 2003 / Cashman+17 catalog lookup query (e.g. "OVI", "SiII", "Cashman").
+        #[arg(long)]
+        catalog_query: Option<String>,
+        /// Print local Python linetools bridge status instead of running analysis.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+        /// Emit reproducible Python linetools script.
+        #[arg(long, default_value_t = false, conflicts_with = "json")]
+        python: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false, conflicts_with = "python")]
+        json: bool,
+    },
+    /// Run Dual-Engine VoigtFit (jkrogager/VoigtFit) multi-component QSO/CGM/DLA Voigt fitting.
+    Voigtfit {
+        /// Astrophysical preset (dla_z25, sub_dla_z18, cgm_civ_siiv, mgii_outflow).
+        #[arg(long, default_value = "dla_z25")]
+        preset: String,
+        /// Optional systemic absorber redshift z_sys override.
+        #[arg(long)]
+        z_sys: Option<f64>,
+        /// Optional spectral resolving power R override.
+        #[arg(short = 'r', long)]
+        resolving_power: Option<f64>,
+        /// Optional continuum SNR override.
+        #[arg(long)]
+        snr: Option<f64>,
+        /// Disable Levenberg-Marquardt fitting (synthesize model only).
+        #[arg(long, default_value_t = false)]
+        no_fit: bool,
+        /// Output publication-ready LaTeX component table.
+        #[arg(long, default_value_t = false, conflicts_with_all = ["csv", "python", "json"])]
+        latex: bool,
+        /// Output machine-readable CSV component parameter table.
+        #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "python", "json"])]
+        csv: bool,
+        /// Output reproducible Python VoigtFit script (run_voigtfit.py).
+        #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "csv", "json"])]
+        python: bool,
+        /// Output full structured JSON result.
+        #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "csv", "python"])]
+        json: bool,
+    },
 }
 
 fn escape_latex(input: &str) -> String {
@@ -1071,6 +1140,177 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         line.snr,
                         line.ew_rest_angstrom
                     );
+                }
+            }
+        }
+        Commands::Linetools {
+            preset,
+            z_abs,
+            transitions,
+            v_window,
+            v_int_min,
+            v_int_max,
+            resolving_power,
+            snr,
+            catalog_query,
+            status,
+            python,
+            json,
+        } => {
+            if status {
+                let st = cgs_core::linetools_toolkit::detect_local_linetools_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!(
+                        "Toolkit: {} | Native: {} ({}) | Python bridge: {}",
+                        st.toolkit_id,
+                        st.native_available,
+                        st.native_engine,
+                        st.python_bridge_available
+                    );
+                    println!("Note: {}", st.probe_note);
+                }
+            } else {
+                let mut req = cgs_core::linetools_toolkit::linetools_presets()
+                    .into_iter()
+                    .find(|p| p.id == preset)
+                    .map(|p| p.request)
+                    .unwrap_or_else(|| cgs_core::linetools_toolkit::LinetoolsToolkitRequest {
+                        preset_id: preset.clone(),
+                        ..Default::default()
+                    });
+                if let Some(z) = z_abs {
+                    req.z_abs = z;
+                }
+                if let Some(t_csv) = transitions {
+                    req.transitions = t_csv
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+                if let Some(vw) = v_window {
+                    req.v_window_kms = vw;
+                }
+                if let Some(vmin) = v_int_min {
+                    req.v_int_min_kms = vmin;
+                }
+                if let Some(vmax) = v_int_max {
+                    req.v_int_max_kms = vmax;
+                }
+                if let Some(r) = resolving_power {
+                    req.resolving_power = r;
+                }
+                if let Some(s) = snr {
+                    req.snr = s;
+                }
+                req.catalog_query = catalog_query;
+
+                let res = cgs_core::linetools_toolkit::run_linetools_toolkit(&req)
+                    .map_err(std::io::Error::other)?;
+
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else if python {
+                    print!("{}", res.run_linetools_py);
+                } else {
+                    println!(
+                        "CGM AbsSystem: {} | z_abs = {:.5} | R = {:.0} | S/N = {:.1} | Window: [{:.0}, {:.0}] km/s",
+                        res.abs_system.name,
+                        res.z_abs,
+                        res.resolving_power,
+                        res.snr,
+                        res.v_int_min_kms,
+                        res.v_int_max_kms
+                    );
+                    println!(
+                        "{:<12} {:>10} {:>10} {:>14} {:>14} {:>8} {:>12}",
+                        "Transition", "lambda_0", "lambda_obs", "W_r [mA]", "log10(N_a)", "dv90", "Flag"
+                    );
+                    for a in &res.analyses {
+                        let log_n_str = match a.flag.as_str() {
+                            "saturated" => format!(">{:.2}", a.log_n_a),
+                            "upper_limit" => format!("<{:.2}", a.log_n_a),
+                            _ => format!("{:.2} +/- {:.2}", a.log_n_a, a.sigma_log_n_a),
+                        };
+                        println!(
+                            "{:<12} {:>10.3} {:>10.3} {:>6.1} +/- {:<4.1} {:>14} {:>8.1} {:>12}",
+                            a.transition.id,
+                            a.transition.lambda_rest_a,
+                            a.lambda_obs_center_a,
+                            a.ew_rest_ma,
+                            a.sigma_ew_rest_ma,
+                            log_n_str,
+                            a.dv90_kms,
+                            a.flag
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Voigtfit {
+            preset,
+            z_sys,
+            resolving_power,
+            snr,
+            no_fit,
+            latex,
+            csv,
+            python,
+            json,
+        } => {
+            let mut req = cgs_core::voigtfit_toolkit::preset_request(&preset);
+            if let Some(z) = z_sys {
+                req.z_sys = z;
+            }
+            if let Some(r) = resolving_power {
+                req.resolving_power = r;
+            }
+            if let Some(s) = snr {
+                req.snr = s;
+            }
+            if no_fit {
+                req.run_lm_fit = false;
+            }
+            let result = cgs_core::voigtfit_toolkit::run_voigtfit_toolkit(&req)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else if latex {
+                print!("{}", result.latex_table);
+            } else if csv {
+                print!("{}", result.csv_table);
+            } else if python {
+                print!("{}", result.run_voigtfit_py);
+            } else {
+                println!(
+                    "VoigtFit ({})  z_sys={:.5}  R={:.0}  class={}  chi2_nu={:.3} (dof={})",
+                    result.preset_id,
+                    result.z_sys,
+                    result.resolving_power,
+                    result.summary.absorber_class,
+                    result.summary.reduced_chi2,
+                    result.summary.dof
+                );
+                println!(
+                    "{:<4} {:>10} {:>8} {:>8} {:<6} {:>9} {:>9} {:>11}",
+                    "Comp", "v [km/s]", "log T", "b_turb", "Ion", "b_th", "b_tot", "log N"
+                );
+                for c in &result.components {
+                    for ion in &c.ions {
+                        println!(
+                            "{:<4} {:>+10.2} {:>8.2} {:>8.2} {:<6} {:>9.2} {:>9.2} {:>7.2}±{:.2}",
+                            c.index + 1,
+                            c.v_kms,
+                            c.log_t_k,
+                            c.b_turb_kms,
+                            ion.ion,
+                            ion.b_thermal_kms,
+                            ion.b_total_kms,
+                            ion.log_n,
+                            ion.log_n_err,
+                        );
+                    }
                 }
             }
         }

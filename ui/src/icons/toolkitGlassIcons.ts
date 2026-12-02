@@ -16,6 +16,7 @@ export type ToolkitGlassIconId =
   | 'cloudy'
   | 'trident'
   | 'galfit'
+  | 'voigtfit'
   | 'vpfit'
   | 'ppxf'
   | 'radex'
@@ -42,7 +43,8 @@ export type ToolkitGlassIconId =
   | 'gizmo-fire'
   | 'mesa'
   | 'msaexp'
-  | 'swift';
+  | 'swift'
+  | 'linetools';
 
 interface GlassPalette {
   readonly bg0: string;
@@ -886,7 +888,7 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <circle cx="18.2" cy="33.5" r="2.7" fill="#67e8f9" fill-opacity="0.52" stroke="#e0f2fe" stroke-width="0.85"/>
      <circle cx="24" cy="24.5" r="2.3" fill="#ffffff"/>`,
   ),
-  // 31. msaexp — JWST NIRSpec MSA Micro-Shutter Array & Dispersed IR Spectrum
+  // 33. msaexp — JWST NIRSpec MSA Micro-Shutter Array & Dispersed IR Spectrum
   msaexp: buildGlassIcon(
     'msaexp',
     {
@@ -901,6 +903,69 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
     `<linearGradient id="hstk-msaexp-gold" x1="10" y1="8" x2="26" y2="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fef08a"/><stop offset="50%" stop-color="#f59e0b"/><stop offset="100%" stop-color="#b45309"/></linearGradient><linearGradient id="hstk-msaexp-specbar" x1="9" y1="33" x2="39" y2="33" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38bdf8"/><stop offset="38%" stop-color="#34d399"/><stop offset="72%" stop-color="#fbbf24"/><stop offset="100%" stop-color="#fb7185"/></linearGradient>`,
     `<polygon points="16.5,9.5 21.5,12.4 21.5,18.2 16.5,21.1 11.5,18.2 11.5,12.4" fill="url(#hstk-msaexp-gold)" fill-opacity="0.28" stroke="url(#hstk-msaexp-gold)" stroke-width="1.35"/><polygon points="16.5,12.2 19.2,13.7 19.2,16.9 16.5,18.4 13.8,16.9 13.8,13.7" fill="url(#hstk-msaexp-gold)" fill-opacity="0.65"/><g stroke="#93c5fd" stroke-opacity="0.72" stroke-width="0.9"><rect x="25.5" y="10.5" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.25"/><rect x="30.2" y="10.5" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.85"/><rect x="34.9" y="10.5" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.22"/><rect x="25.5" y="14.2" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.22"/><rect x="30.2" y="14.2" width="3.5" height="2.4" rx="0.6" fill="#fbbf24" fill-opacity="0.9"/><rect x="34.9" y="14.2" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.22"/><rect x="25.5" y="17.9" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.22"/><rect x="30.2" y="17.9" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.25"/><rect x="34.9" y="17.9" width="3.5" height="2.4" rx="0.6" fill="#fb7185" fill-opacity="0.75"/></g><rect x="9.5" y="25.5" width="29" height="4.2" rx="2.1" fill="url(#hstk-msaexp-specbar)" fill-opacity="0.34"/><path d="M9.5 36.5H16.2L18.4 31.2L20.4 36.5H25.2L27.6 26.8L29.8 36.5H33.4L35.1 32.8L36.8 36.5H38.8" stroke="url(#hstk-msaexp-specbar)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`,
   ),
+  linetools: buildGlassIcon(
+    'linetools',
+    {
+      bg0: '#0a2240',
+      bg1: '#07162e',
+      bg2: '#040b18',
+      glow: '#38bdf8',
+      rim0: '#7dd3fc',
+      rim1: '#818cf8',
+      bounce: '#34d399',
+    },
+    `<linearGradient id="hstk-linetools-spec1" x1="8" y1="18" x2="40" y2="18" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8"/>
+       <stop offset="50%" stop-color="#7dd3fc"/>
+       <stop offset="100%" stop-color="#34d399"/>
+     </linearGradient>
+     <linearGradient id="hstk-linetools-spec2" x1="8" y1="30" x2="40" y2="30" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#a78bfa"/>
+       <stop offset="50%" stop-color="#f472b6"/>
+       <stop offset="100%" stop-color="#fbbf24"/>
+     </linearGradient>
+     <linearGradient id="hstk-linetools-win" x1="24" y1="11" x2="24" y2="38" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
+       <stop offset="100%" stop-color="#34d399" stop-opacity="0.08"/>
+     </linearGradient>`,
+    `<rect x="17.5" y="11" width="13" height="27" rx="2" fill="url(#hstk-linetools-win)" stroke="#7dd3fc" stroke-opacity="0.45" stroke-width="0.75"/>
+     <line x1="24" y1="10.5" x2="24" y2="38.5" stroke="#e0f2fe" stroke-opacity="0.55" stroke-width="0.8" stroke-dasharray="2 2"/>
+     <path d="M9 16.5 H16.5 L19.2 22.8 L22.2 17.5 L25.6 24.4 L29 17.2 H39" stroke="url(#hstk-linetools-spec1)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+     <path d="M9 29 H17 L20 34.5 L23.5 30 L26.5 35.8 L29.8 29.4 H39" stroke="url(#hstk-linetools-spec2)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+     <circle cx="25.6" cy="24.4" r="1.5" fill="#ffffff"/>
+     <circle cx="26.5" cy="35.8" r="1.5" fill="#fde68a"/>`,
+  ),
+  // 31. VoigtFit — Multi-Component QSO/DLA Absorption Profile & Lorentzian Damping Wings
+  voigtfit: buildGlassIcon(
+    'voigtfit',
+    {
+      bg0: '#0d2d4a',
+      bg1: '#091b33',
+      bg2: '#050d1c',
+      glow: '#22d3ee',
+      rim0: '#67e8f9',
+      rim1: '#818cf8',
+      bounce: '#38bdf8',
+    },
+    `<linearGradient id="hstk-voigtfit-wing" x1="7" y1="15" x2="41" y2="37" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67e8f9"/>
+      <stop offset="50%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
+    </linearGradient>
+    <linearGradient id="hstk-voigtfit-fill" x1="24" y1="14" x2="24" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0.04"/>
+    </linearGradient>`,
+    `<line x1="7" y1="15" x2="41" y2="15" stroke="#94a3b8" stroke-opacity="0.35" stroke-width="0.9" stroke-dasharray="2 2"/>
+    <path d="M7 15.2C11.5 15.6 15 17.8 18.2 26.5C19.8 31.2 21.5 34.8 24 34.8C26.5 34.8 28.2 31.2 29.8 26.5C33 17.8 36.5 15.6 41 15.2V15H7Z" fill="url(#hstk-voigtfit-fill)"/>
+    <path d="M7 15.2C11.5 15.6 15 17.8 18.2 26.5C19.8 31.2 21.5 34.8 24 34.8C26.5 34.8 28.2 31.2 29.8 26.5C33 17.8 36.5 15.6 41 15.2" stroke="url(#hstk-voigtfit-wing)" stroke-width="2.1" stroke-linecap="round"/>
+    <path d="M13 15.4C15.2 16 16.6 24.5 18.4 24.5C20.2 24.5 21.4 16.4 23.6 15.4" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="2 1.6" stroke-linecap="round"/>
+    <path d="M24.2 15.4C26.4 16.4 27.6 26.2 29.6 26.2C31.6 26.2 32.8 16 35 15.4" stroke="#c084fc" stroke-width="1.2" stroke-dasharray="2 1.6" stroke-linecap="round"/>
+    <line x1="18.4" y1="9.5" x2="18.4" y2="13.2" stroke="#fbbf24" stroke-width="1.35" stroke-linecap="round"/>
+    <line x1="24" y1="8.8" x2="24" y2="13.2" stroke="#67e8f9" stroke-width="1.35" stroke-linecap="round"/>
+    <line x1="29.6" y1="9.5" x2="29.6" y2="13.2" stroke="#c084fc" stroke-width="1.35" stroke-linecap="round"/>
+    <path d="M9 39.2L14 38.4L19 40.1L24 38.7L29 39.8L34 38.5L39 39.4" stroke="#34d399" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/>`,
+  ),
 };
 
 /**
@@ -914,6 +979,8 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'cloudy-toolkit': 'cloudy',
   'trident-yt': 'trident',
   'galfit-toolkit': 'galfit',
+  'voigtfit-toolkit': 'voigtfit',
+  'voigtfit-studio': 'voigtfit',
   'vpfit-toolkit': 'vpfit',
   'ppxf-toolkit': 'ppxf',
   'radex-toolkit': 'radex',
@@ -936,6 +1003,7 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'gizmo-fire-toolkit': 'gizmo-fire',
   'mesa-toolkit': 'mesa',
   'swift-swiftsimio': 'swift',
+  'linetools-toolkit': 'linetools',
 };
 
 export function resolveToolkitGlassIconId(id: string): ToolkitGlassIconId | null {

@@ -1072,12 +1072,15 @@ def test_bridge_tools_policy_enforcement_and_slug_validation() -> None:
         mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", user_tools_registry=bad_reg)
 
 
-def test_mcp_30_toolkit_enum_and_status_subpath_routing() -> None:
-    assert len(mcp.CANONICAL_TOOLKIT_SLUGS) == 31
+def test_mcp_33_toolkit_enum_and_status_subpath_routing() -> None:
+    assert len(mcp.CANONICAL_TOOLKIT_SLUGS) == 33
     assert "msaexp" in mcp.CANONICAL_TOOLKIT_SLUGS
+    assert "linetools" in mcp.CANONICAL_TOOLKIT_SLUGS
+    assert "voigtfit" in mcp.CANONICAL_TOOLKIT_SLUGS
+    assert "halosight_linetools_run" in mcp.BRIDGE_TOOL_SPECS
     for tool_name in ("halosight_toolkit_status", "halosight_toolkit_run"):
         enum_vals = mcp.BRIDGE_TOOL_SPECS[tool_name]["input_schema"]["properties"]["toolkit_id"]["enum"]
-        assert len(enum_vals) == 31
+        assert len(enum_vals) == 33
         assert set(enum_vals) == set(mcp.CANONICAL_TOOLKIT_SLUGS)
 
     base = "http://127.0.0.1:8790"
@@ -1085,6 +1088,7 @@ def test_mcp_30_toolkit_enum_and_status_subpath_routing() -> None:
         ("GET", f"{base}/api/ai/tools"): (200, {"tools": []}),
         ("GET", f"{base}/api/toolkits/prospector/bridge"): (200, {"engine": "prospector"}),
         ("GET", f"{base}/api/toolkits/vpfit/bridge"): (200, {"engine": "vpfit"}),
+        ("GET", f"{base}/api/toolkits/voigtfit/status"): (200, {"engine": "voigtfit"}),
         ("GET", f"{base}/api/toolkits/skirt/engines"): (200, {"engine": "skirt"}),
         ("GET", f"{base}/api/toolkits/eazy-sextractor/engines"): (200, {"engine": "eazy-sextractor"}),
         ("GET", f"{base}/api/toolkits/cloudy/status"): (200, {"engine": "cloudy"}),
@@ -1095,6 +1099,7 @@ def test_mcp_30_toolkit_enum_and_status_subpath_routing() -> None:
     for slug, expected_path in [
         ("prospector", "/api/toolkits/prospector/bridge"),
         ("vpfit", "/api/toolkits/vpfit/bridge"),
+        ("voigtfit", "/api/toolkits/voigtfit/status"),
         ("skirt", "/api/toolkits/skirt/engines"),
         ("eazy-sextractor", "/api/toolkits/eazy-sextractor/engines"),
         ("cloudy", "/api/toolkits/cloudy/status"),
