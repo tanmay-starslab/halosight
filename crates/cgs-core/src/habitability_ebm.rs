@@ -842,7 +842,31 @@ struct EbmRadiativeParams {
     alpha_ice: f64,
 }
 
-/// Tridiagonal Thomas algorithm solving $(I - \gamma \mathcal{L} + \gamma B I) T^{n+1} = \text{rhs}$.
+/// Strictly positive, $C^1$-smooth outgoing longwave radiation $\text{OLR}(T)$ ($\text{W m}^{-2}$)
+/// and its derivative $\mathrm{d}(\text{OLR})/\mathrm{d}T$ ($\text{W m}^{-2}\,\text{K}^{-1}$).
+///
+/// Above the $C^1$ tangent temperature $T_t = \frac{4}{3}(T_{\rm freeze} - A_{\rm eff}/B)$, this
+/// matches the exact Budyko-Sellers linearized parameterization $A_{\rm eff} + B(T - T_{\rm freeze})$.
+/// Below $T_t$, it transitions smoothly to a physical Stefan-Boltzmann law
+/// $\text{OLR}(T) = \frac{B T_t}{4}(T / T_t)^4 > 0$, preventing unphysical negative OLR and
+/// ensuring $T \to 0$ as $S \to 0$.
+fn ebm_olr_and_deriv(temp_k: f64, olr_a: f64, olr_b: f64) -> (f64, f64) {
+    let t = temp_k.max(0.0);
+    let t_zero = (T_FREEZE_K - olr_a / olr_b).max(1.0);
+    let t_trans = (4.0 / 3.0) * t_zero;
+    if t >= t_trans {
+        let olr = olr_a + olr_b * (t - T_FREEZE_K);
+        (olr, olr_b)
+    } else {
+        let x = t / t_trans;
+        let x3 = x * x * x;
+        let olr = 0.25 * olr_b * t_trans * x3 * x;
+        let d_olr = olr_b * x3;
+        (olr, d_olr)
+    }
+}
+
+/// Tridiagonal Thomas algorithm solving $(I - \gamma \mathcal{L} + \gamma \text{OLR}'(T^n) I) T^{n+1} = \text{rhs}$.
 fn solve_ebm_implicit_step(
     grid: &LatGrid,
     temp_prev: &[f64; EBM_N_LAT],
@@ -868,13 +892,15 @@ fn solve_ebm_implicit_step(
             0.0
         };
 
+        let (olr_val, d_olr_dt) = ebm_olr_and_deriv(temp_prev[i], params.olr_a, params.olr_b);
+
         lower[i] = -c_left;
         upper[i] = -c_right;
-        diag[i] = 1.0 + c_left + c_right + dt_over_c * params.olr_b;
+        diag[i] = 1.0 + c_left + c_right + dt_over_c * d_olr_dt;
 
         let alb = surface_albedo(temp_prev[i], params.alpha_ocean, params.alpha_ice);
         let absorbed = insol[i] * (1.0 - alb);
-        rhs[i] = temp_prev[i] + dt_over_c * (absorbed - params.olr_a + params.olr_b * T_FREEZE_K);
+        rhs[i] = temp_prev[i] + dt_over_c * (absorbed - olr_val + d_olr_dt * temp_prev[i]);
     }
 
     // Forward elimination
@@ -890,9 +916,9 @@ fn solve_ebm_implicit_step(
 
     // Back substitution
     let mut next = [0.0; EBM_N_LAT];
-    next[EBM_N_LAT - 1] = d_prime[EBM_N_LAT - 1].clamp(60.0, 900.0);
+    next[EBM_N_LAT - 1] = d_prime[EBM_N_LAT - 1].clamp(2.725, 900.0);
     for i in (0..(EBM_N_LAT - 1)).rev() {
-        next[i] = (d_prime[i] - c_prime[i] * next[i + 1]).clamp(60.0, 900.0);
+        next[i] = (d_prime[i] - c_prime[i] * next[i + 1]).clamp(2.725, 900.0);
     }
     next
 }
@@ -907,7 +933,7 @@ fn converge_annual_ebm(
     let mut t = t_init;
     // Implicit pseudo-time step dt / C = 0.35 (m^2 K / W) -> rapid, monotone convergence
     let dt_over_c = 0.35;
-    for _ in 0..160 {
+    for _ in 0..400 {
         let next = solve_ebm_implicit_step(grid, &t, insol, dt_over_c, params);
         let mut max_diff = 0.0_f64;
         for i in 0..EBM_N_LAT {
@@ -1400,7 +1426,7 @@ pub fn analyze_habitability(req: &HabitabilityRequest) -> HabitabilityResult {
         let alb = surface_albedo(t_a, albedo_ocean_eff, albedo_ice_eff);
         let ins = active_insol[i];
         let abs_flux = ins * (1.0 - alb);
-        let olr_flux = (olr_a_eff_w_m2 + OLR_B_W_M2_K * (t_a - T_FREEZE_K)).max(10.0);
+        let (olr_flux, _) = ebm_olr_and_deriv(t_a, olr_a_eff_w_m2, OLR_B_W_M2_K);
         bond_albedo_num += grid.weight[i] * ins * alb;
         bond_albedo_den += grid.weight[i] * ins;
         latitude_bands.push(EbmLatitudeBand {
@@ -1912,5 +1938,53 @@ mod tests {
             assert!(bib.contains("Kopparapu2013"));
             assert!(bib.contains("Gillon2017"));
         }
+    }
+
+    #[test]
+    fn test_ebm_olr_positivity_s_zero_limit_and_energy_conservation() {
+        // 1. OLR is strictly positive and C^1 continuous across the Stefan-Boltzmann transition,
+        // including on Kepler-186f's cold-start initial condition T = 215 K (pCO2 = 5 bar).
+        let olr_a_k186f = effective_olr_a(5.0);
+        let (olr_215, d_olr_215) = ebm_olr_and_deriv(215.0, olr_a_k186f, OLR_B_W_M2_K);
+        assert!(
+            olr_215 > 0.0 && d_olr_215 > 0.0,
+            "OLR at 215 K (5 bar CO2) must be strictly positive, got olr={olr_215}, d_olr={d_olr_215}"
+        );
+        let (olr_zero, _) = ebm_olr_and_deriv(0.0, olr_a_k186f, OLR_B_W_M2_K);
+        assert_eq!(olr_zero, 0.0);
+
+        // 2. Cold outer-system planet (a = 5 AU, S = 0.04 S_earth, pCO2 = 5 bar):
+        // global & local energy conservation must hold accurately between absorbed, meridional div, and OLR.
+        let mut req_cold = HabitabilityRequest::from_preset(HabitabilityPreset::EarthModern);
+        req_cold.semi_major_axis_au = 5.0;
+        req_cold.pco2_bar = 5.0;
+        req_cold.start_state = EbmStartState::Cold;
+        let res_cold = analyze_habitability(&req_cold);
+        let mut global_abs = 0.0;
+        let mut global_olr = 0.0;
+        for b in &res_cold.latitude_bands {
+            assert!(b.olr_w_m2 > 0.0 && b.olr_w_m2 < 10.0, "Cold 5 AU OLR should not be clamped to 10 W/m^2, got {}", b.olr_w_m2);
+            global_abs += b.weight * b.absorbed_w_m2;
+            global_olr += b.weight * b.olr_w_m2;
+            let local_resid = (b.absorbed_w_m2 + b.meridional_div_w_m2 - b.olr_w_m2).abs();
+            assert!(
+                local_resid < 0.05,
+                "Local energy balance violated at lat {:.1}: abs={:.3}, div={:.3}, olr={:.3}",
+                b.lat_deg,
+                b.absorbed_w_m2,
+                b.meridional_div_w_m2,
+                b.olr_w_m2
+            );
+        }
+        let global_rel_err = (global_olr - global_abs).abs() / global_abs.max(1e-6);
+        assert!(
+            global_rel_err < 0.01,
+            "Global energy conservation violated at 5 AU: abs={global_abs:.3} vs olr={global_olr:.3} (rel_err={global_rel_err:.4})"
+        );
+        assert!(
+            res_cold.t_global_active_k < 150.0,
+            "In low-S limit (5 AU), planet must cool well below T_zero ~ 219 K, got {:.1} K",
+            res_cold.t_global_active_k
+        );
     }
 }
