@@ -1,3 +1,4 @@
+import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import {
   batchFetchTngCutouts,
   cleanTngApiKey,
@@ -1305,9 +1306,8 @@ export class TngApiTab {
     document.addEventListener('click', this.onDocClickBound);
 
     this.onDocKeyDownBound = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !this.salsaInfoPopoverEl.hidden) {
-        e.preventDefault();
-        e.stopPropagation();
+      if (e.key === 'Escape' && !e.defaultPrevented && !this.salsaInfoPopoverEl.hidden && !hasOpenModalOverlay()) {
+        consumeEscapeEvent(e);
         this.closeSalsaInfoPopover();
         this.salsaInfoBtn.focus();
       }

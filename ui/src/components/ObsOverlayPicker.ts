@@ -1,3 +1,4 @@
+import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import {
   fetchObsSurveys,
   getCachedObsSurveys,
@@ -515,9 +516,10 @@ export class ObsOverlayPicker {
     };
 
     this.keyDownHandler = (e: KeyboardEvent) => {
-      if (this.isOpen && e.key === 'Escape') {
-        e.stopPropagation();
+      if (this.isOpen && e.key === 'Escape' && !e.defaultPrevented && !hasOpenModalOverlay(this.popoverEl)) {
+        consumeEscapeEvent(e);
         this.close();
+        this.btnEl.focus();
       }
     };
 

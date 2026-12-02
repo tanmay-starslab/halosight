@@ -1094,15 +1094,25 @@ def test_mcp_46_toolkit_enum_and_status_subpath_routing() -> None:
     assert "rascas" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "smart" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "voigtfit" in mcp.CANONICAL_TOOLKIT_SLUGS
+    for tk in (
+        "galapy",
+        "galax",
+        "halox",
+        "pyigm",
+        "pianistpy",
+        "linetools",
+        "thor",
+        "voigtfit",
+        "msaexp",
+        "rbcodes",
+    ):
+        tool_key = f"halosight_{tk}_run"
+        assert tool_key in mcp.BRIDGE_TOOL_SPECS, f"missing MCP tool spec {tool_key}"
+        assert mcp.BRIDGE_TOOL_SPECS[tool_key]["read_only"] is True
+        assert mcp.BRIDGE_TOOL_SPECS[tool_key]["requires_confirmation"] is False
     assert "halosight_agama_run" in mcp.BRIDGE_TOOL_SPECS
-    assert "halosight_galapy_run" in mcp.BRIDGE_TOOL_SPECS
-    assert "halosight_galax_run" in mcp.BRIDGE_TOOL_SPECS
-    assert "halosight_pyigm_run" in mcp.BRIDGE_TOOL_SPECS
-    assert "halosight_pianistpy_run" in mcp.BRIDGE_TOOL_SPECS
-    assert "halosight_linetools_run" in mcp.BRIDGE_TOOL_SPECS
     assert "halosight_rascas_run" in mcp.BRIDGE_TOOL_SPECS
     assert "halosight_smart_run" in mcp.BRIDGE_TOOL_SPECS
-    assert "halosight_thor_run" in mcp.BRIDGE_TOOL_SPECS
     assert "halosight_grizli_run" in mcp.BRIDGE_TOOL_SPECS
     for tool_name in ("halosight_toolkit_status", "halosight_toolkit_run"):
         enum_vals = mcp.BRIDGE_TOOL_SPECS[tool_name]["input_schema"]["properties"]["toolkit_id"]["enum"]
@@ -1120,6 +1130,9 @@ def test_mcp_46_toolkit_enum_and_status_subpath_routing() -> None:
         ("GET", f"{base}/api/toolkits/cloudy/status"): (200, {"engine": "cloudy"}),
         ("GET", f"{base}/api/toolkits/pianistpy/status"): (200, {"engine": "pianistpy"}),
         ("POST", f"{base}/api/toolkits/pianistpy/run"): (200, {"profile": "nfw", "virial": {"virial_ratio_2t_over_w": 1.0}}),
+        ("POST", f"{base}/api/toolkits/voigtfit/run"): (200, {"preset_id": "dla_z25"}),
+        ("POST", f"{base}/api/toolkits/msaexp/run"): (200, {"preset_id": "ceers_z2_balmer"}),
+        ("POST", f"{base}/api/toolkits/rbcodes/run"): (200, {"preset_id": "cos_civ_1548"}),
         ("GET", f"{base}/api/toolkits/agama/status"): (200, {"engine": "agama"}),
         ("POST", f"{base}/api/toolkits/agama/run"): (200, {"df_kind": "quasi_isothermal", "summary": {"v_circ_solar_kms": 230.0}}),
     }
@@ -1163,10 +1176,27 @@ def test_mcp_46_toolkit_enum_and_status_subpath_routing() -> None:
     assert run_resp["result"]["structuredContent"]["profile"] == "nfw"
     assert mock.calls[-1][1].endswith("/api/toolkits/pianistpy/run")
 
+    for tool_name, expected_path, preset_id in [
+        ("halosight_voigtfit_run", "/api/toolkits/voigtfit/run", "dla_z25"),
+        ("halosight_msaexp_run", "/api/toolkits/msaexp/run", "ceers_z2_balmer"),
+        ("halosight_rbcodes_run", "/api/toolkits/rbcodes/run", "cos_civ_1548"),
+    ]:
+        tk_resp = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": {"preset_id": preset_id}},
+            }
+        )
+        assert tk_resp is not None and tk_resp["result"]["isError"] is False
+        assert tk_resp["result"]["structuredContent"]["preset_id"] == preset_id
+        assert mock.calls[-1][1].endswith(expected_path)
+
     agama_resp = server.handle_message(
         {
             "jsonrpc": "2.0",
-            "id": 102,
+            "id": 103,
             "method": "tools/call",
             "params": {
                 "name": "halosight_agama_run",

@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { bindRovingTablist } from '../lib/rovingTablist';
 import { APP_VERSION, CATALOG_OBJECTS, ensureFullCatalogLoaded, isFullCatalogLoaded } from '../data/catalog';
 import {
   buildLocalFallbackQuery,
@@ -1220,6 +1221,7 @@ export class ProjectBundleModal {
       this.close();
     });
 
+    bindRovingTablist(this.el.querySelector<HTMLElement>('.pb-tabs[role="tablist"]'));
     this.el.querySelectorAll<HTMLButtonElement>('[data-pb-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const next = btn.dataset.pbTab as ProjectBundleTabId;
