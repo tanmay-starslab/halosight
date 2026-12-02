@@ -12,6 +12,45 @@ import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+export interface DiskIsmCsvExportItem {
+  filename: string;
+  content: string;
+}
+
+export function buildDiskIsmCsvExports(
+  kinematics: Pick<GalaxyKinematicsResponse, 'snapshot_name' | 'csv'> | null,
+  hih2: Pick<HiH2AnalysisResponse, 'csv'> | null,
+  model: string,
+): DiskIsmCsvExportItem[] {
+  const slug =
+    (kinematics?.snapshot_name ?? 'galaxy')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'galaxy';
+  const modelSlug =
+    model
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'model';
+
+  const items: DiskIsmCsvExportItem[] = [];
+  const kinCsv = kinematics?.csv?.trim();
+  if (kinCsv) {
+    items.push({
+      filename: `${slug}_disk_kinematics.csv`,
+      content: `${kinCsv}\n`,
+    });
+  }
+  const hih2Csv = hih2?.csv?.trim();
+  if (hih2Csv) {
+    items.push({
+      filename: `${slug}_disk_hih2_${modelSlug}.csv`,
+      content: `${hih2Csv}\n`,
+    });
+  }
+  return items;
+}
+
 export interface DiskIsmModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -1431,18 +1470,18 @@ export class DiskIsmModal {
   }
 
   private exportCsv(): void {
-    if (!this.kinematics && !this.hih2) return;
+    const exportsList = buildDiskIsmCsvExports(this.kinematics, this.hih2, this.model);
+    if (exportsList.length === 0) return;
     uisfx.play('select');
-    const chunks: string[] = [];
-    if (this.kinematics?.csv) chunks.push(this.kinematics.csv.trimEnd());
-    if (this.hih2?.csv) chunks.push(this.hih2.csv.trimEnd());
-    const slug = (this.kinematics?.snapshot_name ?? 'galaxy')
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '_')
-      .replace(/^_|_$/g, '');
-    const blob = new Blob([chunks.join('\n#\n') + '\n'], { type: 'text/csv;charset=utf-8' });
-    downloadBlob(blob, `${slug || 'galaxy'}_disk_ism_${this.model}.csv`);
-    this.opts.onNotify?.('Exported Disk & ISM CSV', `${this.model.toUpperCase()} model + circularities`);
+    for (const item of exportsList) {
+      const blob = new Blob([item.content], { type: 'text/csv;charset=utf-8' });
+      downloadBlob(blob, item.filename);
+    }
+    const sub =
+      exportsList.length === 2
+        ? `${this.model.toUpperCase()} HI/H2 + kinematics (2 CSV files)`
+        : exportsList[0].filename;
+    this.opts.onNotify?.('Exported Disk & ISM CSV', sub);
   }
 
   private exportPng(): void {

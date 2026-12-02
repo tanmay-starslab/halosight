@@ -14,7 +14,80 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { escapeCsvCell, triggerBlobDownload } from '../lib/exportUtils';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+
+function csvFiniteFixed(value: unknown, digits: number): string {
+  return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '';
+}
+
+function csvFiniteExp(value: unknown, digits: number): string {
+  return typeof value === 'number' && Number.isFinite(value) ? value.toExponential(digits) : '';
+}
+
+export function sanitizeMergerHistoryFilenamePart(raw: string, fallback = 'sim'): string {
+  const slug = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return slug || fallback;
+}
+
+export function buildMergerHistoryMpbCsv(h: AssemblyHistory): string {
+  const lines: string[] = [
+    'snap_num,redshift,lookback_gyr,subfind_id,m200c_msun,mstar_msun,mstar_insitu_msun,mstar_exsitu_msun,mgas_msun,sfr_msun_yr,ssfr_yr_inv,z_gas_zsun,rhalf_star_kpc,mbh_msun,mdot_bh_msun_yr,eddington_ratio,chi_kin_threshold,cum_egy_therm_erg,cum_egy_kin_erg',
+  ];
+  for (const p of h.mpb) {
+    lines.push(
+      [
+        escapeCsvCell(p.snap_num),
+        escapeCsvCell(csvFiniteFixed(p.redshift, 5)),
+        escapeCsvCell(csvFiniteFixed(p.lookback_gyr, 5)),
+        escapeCsvCell(p.subfind_id),
+        escapeCsvCell(csvFiniteExp(p.m200c_msun, 4)),
+        escapeCsvCell(csvFiniteExp(p.mstar_msun, 4)),
+        escapeCsvCell(csvFiniteExp(p.mstar_insitu_msun, 4)),
+        escapeCsvCell(csvFiniteExp(p.mstar_exsitu_msun, 4)),
+        escapeCsvCell(csvFiniteExp(p.mgas_msun, 4)),
+        escapeCsvCell(csvFiniteExp(p.sfr_msun_yr, 4)),
+        escapeCsvCell(csvFiniteExp(p.ssfr_yr_inv, 4)),
+        escapeCsvCell(csvFiniteFixed(p.z_gas_zsun, 4)),
+        escapeCsvCell(csvFiniteFixed(p.rhalf_star_kpc, 4)),
+        escapeCsvCell(csvFiniteExp(p.mbh_msun, 4)),
+        escapeCsvCell(csvFiniteExp(p.mdot_bh_msun_yr, 4)),
+        escapeCsvCell(csvFiniteExp(p.eddington_ratio, 4)),
+        escapeCsvCell(csvFiniteExp(p.chi_kin_threshold, 4)),
+        escapeCsvCell(csvFiniteExp(p.cum_egy_therm_erg, 4)),
+        escapeCsvCell(csvFiniteExp(p.cum_egy_kin_erg, 4)),
+      ].join(','),
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export function buildMergerHistoryMergersCsv(h: AssemblyHistory): string {
+  const lines: string[] = [
+    'merger_id,snap_num,redshift,t_lb_gyr,classification,mass_ratio,m1_msun,m2_msun,progenitor_subfind_id,gas_frac_progenitor,is_wet',
+  ];
+  for (const m of h.mergers) {
+    lines.push(
+      [
+        escapeCsvCell(m.merger_id),
+        escapeCsvCell(m.snap_num),
+        escapeCsvCell(csvFiniteFixed(m.redshift, 5)),
+        escapeCsvCell(csvFiniteFixed(m.t_lb_gyr, 5)),
+        escapeCsvCell(m.classification),
+        escapeCsvCell(csvFiniteFixed(m.mass_ratio, 4)),
+        escapeCsvCell(csvFiniteExp(m.m1_msun, 4)),
+        escapeCsvCell(csvFiniteExp(m.m2_msun, 4)),
+        escapeCsvCell(m.progenitor_subfind_id),
+        escapeCsvCell(csvFiniteFixed(m.gas_frac_progenitor, 4)),
+        escapeCsvCell(m.is_wet),
+      ].join(','),
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
 export interface MergerHistoryModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -2021,67 +2094,24 @@ export class MergerHistoryModal {
   private exportCsv(): void {
     const h = this.history;
     if (!h) return;
-    const lines: string[] = [
-      `# HaloSight Assembly History | sim=${h.meta.sim_name} | subhalo_id=${h.meta.subhalo_id} | source=${h.meta.source_kind}`,
-      'snap_num,redshift,lookback_gyr,subfind_id,m200c_msun,mstar_msun,mstar_insitu_msun,mstar_exsitu_msun,mgas_msun,sfr_msun_yr,ssfr_yr_inv,z_gas_zsun,rhalf_star_kpc,mbh_msun,mdot_bh_msun_yr,eddington_ratio,chi_kin_threshold,cum_egy_therm_erg,cum_egy_kin_erg',
-    ];
-    for (const p of h.mpb) {
-      lines.push(
-        [
-          p.snap_num,
-          p.redshift.toFixed(5),
-          p.lookback_gyr.toFixed(5),
-          p.subfind_id,
-          p.m200c_msun.toExponential(4),
-          p.mstar_msun.toExponential(4),
-          p.mstar_insitu_msun.toExponential(4),
-          p.mstar_exsitu_msun.toExponential(4),
-          p.mgas_msun.toExponential(4),
-          p.sfr_msun_yr.toExponential(4),
-          p.ssfr_yr_inv.toExponential(4),
-          p.z_gas_zsun.toFixed(4),
-          p.rhalf_star_kpc.toFixed(4),
-          p.mbh_msun.toExponential(4),
-          p.mdot_bh_msun_yr.toExponential(4),
-          p.eddington_ratio.toExponential(4),
-          p.chi_kin_threshold.toExponential(4),
-          p.cum_egy_therm_erg.toExponential(4),
-          p.cum_egy_kin_erg.toExponential(4),
-        ].join(','),
+
+    const simSlug = sanitizeMergerHistoryFilenamePart(h.meta.sim_name, 'sim');
+    const subId = Number.isFinite(h.meta.subhalo_id) ? String(Math.trunc(h.meta.subhalo_id)) : '0';
+
+    const mpbCsv = buildMergerHistoryMpbCsv(h);
+    triggerBlobDownload(
+      new Blob([mpbCsv], { type: 'text/csv;charset=utf-8' }),
+      `halosight_history_${simSlug}_sub${subId}_mpb.csv`,
+    );
+
+    if (h.mergers.length > 0) {
+      const mergersCsv = buildMergerHistoryMergersCsv(h);
+      triggerBlobDownload(
+        new Blob([mergersCsv], { type: 'text/csv;charset=utf-8' }),
+        `halosight_history_${simSlug}_sub${subId}_mergers.csv`,
       );
     }
-    if (h.mergers.length > 0) {
-      lines.push('');
-      lines.push('# Detected Mergers');
-      lines.push('merger_id,snap_num,redshift,t_lb_gyr,classification,mass_ratio,m1_msun,m2_msun,progenitor_subfind_id,gas_frac_progenitor,is_wet');
-      for (const m of h.mergers) {
-        lines.push(
-          [
-            m.merger_id,
-            m.snap_num,
-            m.redshift.toFixed(5),
-            m.t_lb_gyr.toFixed(5),
-            m.classification,
-            m.mass_ratio.toFixed(4),
-            m.m1_msun.toExponential(4),
-            m.m2_msun.toExponential(4),
-            m.progenitor_subfind_id,
-            m.gas_frac_progenitor.toFixed(4),
-            m.is_wet,
-          ].join(','),
-        );
-      }
-    }
 
-    const blob = new Blob([`${lines.join('\n')}\n`], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `halosight_history_${h.meta.sim_name.toLowerCase()}_sub${h.meta.subhalo_id}.csv`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     uisfx.play('click');
     this.opts.onNotify?.('Exported assembly history CSV', `${h.mpb.length} snaps | ${h.mergers.length} mergers`);
   }

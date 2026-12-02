@@ -1,4 +1,4 @@
-import { triggerBlobDownload } from '../lib/exportUtils';
+import { escapeCsvCell, triggerBlobDownload } from '../lib/exportUtils';
 import {
   fetchEnvironmentAnalysis,
   fetchMorphologyAnalysis,
@@ -14,6 +14,55 @@ import { drawMathText, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+function csvFiniteFixed(value: unknown, digits: number): string {
+  return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '';
+}
+
+export function buildMorphEnvCsv(
+  m: MorphologyAnalysisResponse,
+  e: EnvironmentAnalysisResponse | null,
+): string {
+  const mt = m.metrics;
+  const ph = m.photometry;
+  const rows: Array<[string, string | number | boolean, string]> = [
+    ['source_label', m.source_label, 'label'],
+    ['sersic_n', csvFiniteFixed(mt.sersic.sersic_n, 4), 'dimensionless'],
+    ['r_half_kpc', csvFiniteFixed(mt.r_half_kpc, 4), 'kpc'],
+    ['r_petrosian_kpc', csvFiniteFixed(mt.r_petrosian_kpc, 4), 'kpc'],
+    ['concentration_C', csvFiniteFixed(mt.concentration_c, 4), 'dimensionless'],
+    ['asymmetry_A', csvFiniteFixed(mt.asymmetry_a, 4), 'dimensionless'],
+    ['smoothness_S', csvFiniteFixed(mt.smoothness_s, 4), 'dimensionless'],
+    ['gini', csvFiniteFixed(mt.gini, 4), 'dimensionless'],
+    ['m20', csvFiniteFixed(mt.m20, 4), 'dex'],
+    ['lotz08_is_merger', mt.is_merger, 'bool'],
+    ['m_r_abs', csvFiniteFixed(ph.m_r_abs, 3), 'mag'],
+    ['g_minus_r', csvFiniteFixed(ph.g_minus_r, 3), 'mag'],
+    ['u_minus_v', csvFiniteFixed(ph.u_minus_v, 3), 'mag'],
+    ['v_minus_j', csvFiniteFixed(ph.v_minus_j, 3), 'mag'],
+    ['williams09_quiescent', ph.is_quiescent_uvj, 'bool'],
+  ];
+  if (e) {
+    rows.push(
+      ['tweb_class', e.halo_class, 'class'],
+      ['lambda_1', csvFiniteFixed(e.halo_eigenvalues?.[0], 4), 'dimensionless'],
+      ['lambda_2', csvFiniteFixed(e.halo_eigenvalues?.[1], 4), 'dimensionless'],
+      ['lambda_3', csvFiniteFixed(e.halo_eigenvalues?.[2], 4), 'dimensionless'],
+      ['tidal_shear_qR', csvFiniteFixed(e.halo_shear_qr, 4), 'dimensionless'],
+      ['disperse_d_skel', csvFiniteFixed(e.disperse.d_skel_mpc_h, 4), 'cMpc/h'],
+      ['disperse_d_node', csvFiniteFixed(e.disperse.d_node_mpc_h, 4), 'cMpc/h'],
+      ['disperse_d_minima', csvFiniteFixed(e.disperse.d_minima_mpc_h, 4), 'cMpc/h'],
+      ['delta_5', csvFiniteFixed(e.disperse.delta_5, 4), 'overdensity'],
+    );
+  }
+  const lines = [
+    'metric,value,unit',
+    ...rows.map(([metric, value, unit]) =>
+      [escapeCsvCell(metric), escapeCsvCell(value), escapeCsvCell(unit)].join(','),
+    ),
+  ];
+  return `${lines.join('\n')}\n`;
+}
+
 export interface MorphEnvModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -1866,44 +1915,17 @@ export class MorphEnvModal {
     const m = this.morphData;
     const e = this.envData;
     if (!m) return;
-    const mt = m.metrics;
-    const ph = m.photometry;
-    const lines = [
-      '# HaloSight Optical Morphology, Photometry & Cosmic Web Export',
-      `# Source: ${m.source_label}`,
-      'metric,value,unit',
-      `sersic_n,${mt.sersic.sersic_n.toFixed(4)},dimensionless`,
-      `r_half_kpc,${mt.r_half_kpc.toFixed(4)},kpc`,
-      `r_petrosian_kpc,${mt.r_petrosian_kpc.toFixed(4)},kpc`,
-      `concentration_C,${mt.concentration_c.toFixed(4)},dimensionless`,
-      `asymmetry_A,${mt.asymmetry_a.toFixed(4)},dimensionless`,
-      `smoothness_S,${mt.smoothness_s.toFixed(4)},dimensionless`,
-      `gini,${mt.gini.toFixed(4)},dimensionless`,
-      `m20,${mt.m20.toFixed(4)},dex`,
-      `lotz08_is_merger,${mt.is_merger},bool`,
-      `m_r_abs,${ph.m_r_abs.toFixed(3)},mag`,
-      `g_minus_r,${ph.g_minus_r.toFixed(3)},mag`,
-      `u_minus_v,${ph.u_minus_v.toFixed(3)},mag`,
-      `v_minus_j,${ph.v_minus_j.toFixed(3)},mag`,
-      `williams09_quiescent,${ph.is_quiescent_uvj},bool`,
-    ];
-    if (e) {
-      lines.push(
-        `tweb_class,${e.halo_class},class`,
-        `lambda_1,${e.halo_eigenvalues[0].toFixed(4)},dimensionless`,
-        `lambda_2,${e.halo_eigenvalues[1].toFixed(4)},dimensionless`,
-        `lambda_3,${e.halo_eigenvalues[2].toFixed(4)},dimensionless`,
-        `tidal_shear_qR,${e.halo_shear_qr.toFixed(4)},dimensionless`,
-        `disperse_d_skel,${e.disperse.d_skel_mpc_h.toFixed(4)},cMpc/h`,
-        `disperse_d_node,${e.disperse.d_node_mpc_h.toFixed(4)},cMpc/h`,
-        `disperse_d_minima,${e.disperse.d_minima_mpc_h.toFixed(4)},cMpc/h`,
-        `delta_5,${e.disperse.delta_5.toFixed(4)},overdensity`,
-      );
-    }
-    const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/csv;charset=utf-8' });
-    triggerBlobDownload(blob, `halosight_morph_env_${this.preset}.csv`);
+    const csv = buildMorphEnvCsv(m, e);
+    const presetSlug =
+      String(this.preset)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'preset';
+    const filename = `halosight_morph_env_${presetSlug}.csv`;
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    triggerBlobDownload(blob, filename);
     uisfx.play('select');
-    this.opts.onNotify?.('Exported morphology & cosmic web CSV', `halosight_morph_env_${this.preset}.csv`);
+    this.opts.onNotify?.('Exported morphology & cosmic web CSV', filename);
   }
 
   private exportPng(): void {
