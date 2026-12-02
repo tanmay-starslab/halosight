@@ -200,6 +200,7 @@ export interface CommandPaletteActions {
   onOpenGalfitToolkit?: () => void;
   onOpenGalpyToolkit?: () => void;
   onOpenRbcodesToolkit?: () => void;
+  onOpenGalaxToolkit?: () => void;
   onOpenPyigmToolkit?: () => void;
   onOpenPianistpyToolkit?: () => void;
   onOpenLinetoolsToolkit?: () => void;
@@ -1115,6 +1116,15 @@ export class CommandPalette {
       'rbcodes rb_spec bordoloi toolkit dual engine continuum legendre chebyshev aodm equivalent width v90 cos hires uves muse jwst',
       31,
       () => this.extraActions.onOpenRbcodesToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'galax Differentiable Galactic Dynamics Toolkit',
+      'Dual-Engine Toolkit — Symplectic Yoshida4/Leapfrog orbits, Chen+25/Fardal+15 streams & forward-mode JAX gradients',
+      'galax toolkit dual engine jax autodiff jacfwd yoshida4 leapfrog symplectic tidal stream chen25 fardal15',
+      31,
+      () => this.extraActions.onOpenGalaxToolkit?.(),
     );
     this.pushItem(
       items,

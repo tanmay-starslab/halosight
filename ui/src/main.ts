@@ -1028,6 +1028,7 @@ function bootstrap(): void {
   let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
   let openRbcodesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
+  let openGalaxToolkit = (): void => {};
   let openHaloxToolkit = (): void => {};
   let openMsaexpToolkit = (_opts?: { popout?: boolean }): void => {};
   let openPyigmToolkit = (): void => {};
@@ -1595,6 +1596,15 @@ function bootstrap(): void {
       new m.RbcodesToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('rbcodes'),
+      }),
+    lazyModalBase,
+  );
+  const galaxToolkitModal = createLazyModal(
+    'galaxToolkit',
+    () => import('./components/GalaxToolkitModal'),
+    (m) =>
+      new m.GalaxToolkitModal({
+        onPopOut: () => popOutToolkit('galax'),
       }),
     lazyModalBase,
   );
@@ -3234,6 +3244,11 @@ function bootstrap(): void {
       case 'rb_spec':
         openRbcodesToolkit(presetId ? { presetId } : undefined);
         return true;
+      case 'galax':
+      case 'galax-toolkit':
+      case 'galax-jax':
+        openGalaxToolkit();
+        return true;
       case 'halox':
       case 'halox-toolkit':
       case 'halox-jax':
@@ -4410,6 +4425,10 @@ function bootstrap(): void {
     void rbcodesToolkitModal.open(opts);
   };
 
+  openGalaxToolkit = () => {
+    void galaxToolkitModal.open();
+  };
+
   openHaloxToolkit = () => {
     void haloxToolkitModal.open();
   };
@@ -5504,6 +5523,7 @@ function bootstrap(): void {
       onOpenGalfitToolkit: () => openGalfitToolkit(),
       onOpenGalpyToolkit: () => openGalpyToolkit(),
       onOpenRbcodesToolkit: () => openRbcodesToolkit(),
+      onOpenGalaxToolkit: () => openGalaxToolkit(),
       onOpenPyigmToolkit: () => openPyigmToolkit(),
       onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
       onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
@@ -5621,6 +5641,7 @@ function bootstrap(): void {
     onOpenHaloxToolkit: () => openHaloxToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
     onOpenRbcodesToolkit: () => openRbcodesToolkit(),
+    onOpenGalaxToolkit: () => openGalaxToolkit(),
     onOpenMsaexpToolkit: () => openMsaexpToolkit(),
     onOpenPyigmToolkit: () => openPyigmToolkit(),
     onOpenPianistpyToolkit: () => openPianistpyToolkit(),

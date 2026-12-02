@@ -43,6 +43,7 @@ export type LabHubActionKey =
   | 'onOpenHaloxToolkit'
   | 'onOpenGalpyToolkit'
   | 'onOpenRbcodesToolkit'
+  | 'onOpenGalaxToolkit'
   | 'onOpenMsaexpToolkit'
   | 'onOpenPyigmToolkit'
   | 'onOpenPianistpyToolkit'
@@ -354,6 +355,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['rbcodes', 'rb_spec', 'bordoloi', 'continuum', 'legendre', 'chebyshev', 'aodm', 'equivalent width', 'v90', 'cos', 'hires', 'uves', 'muse', 'jwst'],
+  },
+  {
+    id: 'galax',
+    actionKey: 'onOpenGalaxToolkit',
+    title: 'galax Differentiable Dynamics Studio',
+    description: 'Symplectic Yoshida4/Leapfrog Milky Way orbits, Chen+25/Fardal+15 streams, and forward-mode gradients.',
+    category: 'galaxy-ism',
+    icon: 'compare',
+    keywords: ['galax', 'jax', 'autodiff', 'jacfwd', 'yoshida4', 'leapfrog', 'symplectic', 'chen25', 'fardal15', 'tidal stream', 'nfw', 'gradient'],
   },
   {
     id: 'halox',

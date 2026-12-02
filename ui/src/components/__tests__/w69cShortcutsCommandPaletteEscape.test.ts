@@ -38,6 +38,7 @@ const ALL_32_TOOLKIT_ACTIONS: ReadonlyArray<keyof CommandPaletteActions> = [
   'onOpenEnzoGrackleToolkit',
   'onOpenGalfitToolkit',
   'onOpenGalpyToolkit',
+  'onOpenGalaxToolkit',
   'onOpenGizmoFireToolkit',
   'onOpenHalotoolsToolkit',
   'onOpenLenstronomyToolkit',
