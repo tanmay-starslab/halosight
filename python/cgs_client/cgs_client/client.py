@@ -100,6 +100,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "linetools",
     "mesa",
     "phoebe",
+    "pianistpy",
     "ppxf",
     "prospector",
     "pynbody-tangos",
@@ -1265,6 +1266,20 @@ class CgsClient:
         """Run a HaloSight dual-engine toolkit (`POST /api/toolkits/{toolkit_id}/run`)."""
         slug = validate_toolkit_id(toolkit_id)
         return self._request_json("POST", f"/api/toolkits/{slug}/run", dict(payload) if payload is not None else {})
+
+    def pianistpy_status(self) -> dict[str, Any]:
+        """Query Dual-Engine PIANISTpy native & Python/JAX bridge availability (`GET /api/toolkits/pianistpy/status`)."""
+        return self.toolkit_status("pianistpy")
+
+    def pianistpy_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Solve a velocity-anisotropic phase-space-truncated equilibrium halo and sample N-body ICs (`POST /api/toolkits/pianistpy/run`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("pianistpy", body)
 
     def linetools_status(self) -> dict[str, Any]:
         """Check Dual-Engine linetools availability (`GET /api/toolkits/linetools/status`)."""

@@ -431,10 +431,11 @@ def test_new_typed_sdk_wrappers_and_slug_validation() -> None:
             c.cancel_ai_task(bad_task)
 
 
-def test_toolkit_status_routes_all_32_toolkits_including_bridge_and_engines() -> None:
+def test_toolkit_status_routes_all_33_toolkits_including_bridge_and_engines() -> None:
     from cgs_client import CANONICAL_TOOLKIT_SLUGS, TOOLKIT_STATUS_SUBPATH
 
-    assert len(CANONICAL_TOOLKIT_SLUGS) == 32
+    assert len(CANONICAL_TOOLKIT_SLUGS) == 33
+    assert "pianistpy" in CANONICAL_TOOLKIT_SLUGS
     assert "linetools" in CANONICAL_TOOLKIT_SLUGS
     assert "voigtfit" in CANONICAL_TOOLKIT_SLUGS
     assert TOOLKIT_STATUS_SUBPATH == {
@@ -462,8 +463,30 @@ def test_toolkit_status_routes_all_32_toolkits_including_bridge_and_engines() ->
     assert "/api/toolkits/skirt/engines" in seen_paths
     assert "/api/toolkits/eazy-sextractor/engines" in seen_paths
     assert "/api/toolkits/cloudy/status" in seen_paths
+    assert "/api/toolkits/pianistpy/status" in seen_paths
     assert "/api/toolkits/linetools/status" in seen_paths
-    assert len(seen_paths) == 32
+    assert "/api/toolkits/voigtfit/status" in seen_paths
+    assert len(seen_paths) == 33
+
+
+def test_pianistpy_client_methods() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.pianistpy_status()
+        c.pianistpy_run(profile="dehnen", dehnen_gamma=1.5, anisotropy="cuddeford", beta_0=0.25)
+
+    assert calls[0] == ("GET", "/api/toolkits/pianistpy/status", None)
+    assert calls[1] == (
+        "POST",
+        "/api/toolkits/pianistpy/run",
+        {"profile": "dehnen", "dehnen_gamma": 1.5, "anisotropy": "cuddeford", "beta_0": 0.25},
+    )
 
 
 def test_linetools_convenience_methods() -> None:
