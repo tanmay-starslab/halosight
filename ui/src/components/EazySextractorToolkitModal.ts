@@ -613,7 +613,10 @@ export class EazySextractorToolkitModal {
   };
   private previouslyFocused: HTMLElement | null = null;
   private readonly onKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape' && this.isOpen()) {
+    if (!e.defaultPrevented && e.key === 'Escape' && this.isOpen()) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
       this.close();
     }
   };

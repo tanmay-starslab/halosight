@@ -324,8 +324,10 @@ export class MesaToolkitModal {
   private bridgeBadgeEl: HTMLElement | null = null;
   private previouslyFocused: HTMLElement | null = null;
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
-    if (this.openState && e.key === 'Escape' && !this.popoutMode) {
+    if (!e.defaultPrevented && this.openState && e.key === 'Escape' && !this.popoutMode) {
       e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
       this.close();
     }
   };

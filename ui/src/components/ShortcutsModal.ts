@@ -28,7 +28,7 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
       { keys: ['Alt+S'], description: 'Swap 3D / Spectra Sides' },
       { keys: ['Alt+0'], description: 'Reset Split Ratio (42 / 58)' },
       { keys: ['Alt+B'], description: 'Toggle Status Bar' },
-      { keys: ['[', ']'], description: 'Prev / Next Sightline' },
+      { keys: ['[', ']', '←', '→'], description: 'Prev / Next Sightline' },
       { keys: ['⌘J', 'Ctrl+J'], description: 'Smart Sightline Finder & Filter' },
       { keys: ['Alt+←', 'Alt+→'], description: 'History Back / Forward' },
       { keys: ['Shift+1..4'], description: 'Switch Scale (ISM/CGM/ICM/IGM)' },

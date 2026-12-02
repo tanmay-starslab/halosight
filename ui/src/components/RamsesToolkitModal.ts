@@ -659,8 +659,10 @@ export class RamsesToolkitModal {
     this.unbindGlobalListeners();
     this.keydownHandler = (e: KeyboardEvent) => {
       if (!this.isOpenFlag || !this.root) return;
-      if (e.key === 'Escape') {
+      if (!e.defaultPrevented && e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         this.close();
         return;
       }
