@@ -996,18 +996,34 @@ export class AgentDashboardModal {
       ]);
       if (!isCurrent()) return;
 
+      const failedEndpoints: string[] = [];
+      const parseEndpointJson = async <T>(label: string, res: Response): Promise<T | null> => {
+        if (!res.ok) {
+          failedEndpoints.push(`${label} (HTTP ${res.status})`);
+          return null;
+        }
+        try {
+          return (await res.json()) as T;
+        } catch {
+          failedEndpoints.push(`${label} (invalid JSON)`);
+          return null;
+        }
+      };
+
       const [tasksData, artData, skillsData, autoData, manifestData] = await Promise.all([
-        tasksRes.ok ? (tasksRes.json() as Promise<{ tasks?: AiTask[] }>) : Promise.resolve(null),
-        artRes.ok ? (artRes.json() as Promise<{ artifacts?: AiArtifact[] }>) : Promise.resolve(null),
-        skillsRes.ok
-          ? (skillsRes.json() as Promise<{ skills?: AiSkill[]; skills_dir?: string }>)
-          : Promise.resolve(null),
-        autoRes.ok
-          ? (autoRes.json() as Promise<{ automations?: AiAutomation[] }>)
-          : Promise.resolve(null),
-        toolsRes.ok ? (toolsRes.json() as Promise<AiToolsManifest>) : Promise.resolve(null),
+        parseEndpointJson<{ tasks?: AiTask[] }>('tasks', tasksRes),
+        parseEndpointJson<{ artifacts?: AiArtifact[] }>('artifacts', artRes),
+        parseEndpointJson<{ skills?: AiSkill[]; skills_dir?: string }>('skills', skillsRes),
+        parseEndpointJson<{ automations?: AiAutomation[] }>('automations', autoRes),
+        parseEndpointJson<AiToolsManifest>('tools', toolsRes),
       ]);
       if (!isCurrent()) return;
+
+      if (failedEndpoints.length === 5) {
+        this.errorBanner = `Workspace API request failed (${failedEndpoints.join(', ')}). Showing cached state.`;
+      } else if (failedEndpoints.length > 0) {
+        this.errorBanner = `Some workspace endpoints failed (${failedEndpoints.join(', ')}). Showing partial/cached state.`;
+      }
 
       if (detected) {
         this.detectedProviders = detected;

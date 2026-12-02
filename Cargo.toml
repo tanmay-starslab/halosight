@@ -13,8 +13,8 @@ exclude = [
 version = "0.6.0"
 edition = "2021"
 license = "MIT"
-authors = ["Tanmay Singh <starslab@cosmic-gas-studio>"]
-repository = "https://github.com/tanmay-starslab/cosmic-gas-studio"
+authors = ["Tanmay Singh <tsingh65@asu.edu>"]
+repository = "https://github.com/tanmay-starslab/halosight"
 
 [workspace.dependencies]
 cgs-core = { path = "crates/cgs-core" }

@@ -199,21 +199,30 @@ fn sanitize_filename_slug(raw: &str) -> String {
     }
 }
 
-fn resolve_active_or_object_snapshot(
+async fn resolve_active_or_object_snapshot_async(
     state: &AppState,
     object_id: Option<&str>,
     scale: Option<&str>,
     suite: Option<&str>,
 ) -> Arc<LoadedSnapshot> {
     if let Some(oid) = object_id.map(str::trim).filter(|s| !s.is_empty()) {
-        return state.get_or_build_object_snapshot(oid, scale, suite, None);
+        return state
+            .get_or_build_object_snapshot_async(oid, scale, suite, None)
+            .await;
     }
     if let Ok(guard) = state.loaded.read() {
         if let Some(loaded) = guard.as_ref() {
             return Arc::clone(loaded);
         }
     }
-    state.get_or_build_object_snapshot("native-tng50-472", Some("CGM"), Some("TNG50-1"), Some(320.0))
+    state
+        .get_or_build_object_snapshot_async(
+            "native-tng50-472",
+            Some("CGM"),
+            Some("TNG50-1"),
+            Some(320.0),
+        )
+        .await
 }
 
 // ============================================================================
@@ -296,9 +305,21 @@ fn sanitize_content_disposition_filename(raw: &str) -> String {
     }
 }
 
+fn votable_needs_snapshot(req: &VotableExportRequest) -> bool {
+    match req.kind.trim().to_ascii_lowercase().as_str() {
+        "absorber_summary" | "summary" | "absorbers" => {
+            req.absorber_summary.as_ref().is_none_or(Vec::is_empty)
+        }
+        "radial_profiles" | "radial" | "profiles" => true,
+        "catalog" | "galaxies" | "sightlines" => false,
+        _ => req.components.as_ref().is_none_or(Vec::is_empty),
+    }
+}
+
 fn build_votable_for_request(
     state: &AppState,
     req: &VotableExportRequest,
+    pre_resolved: Option<Arc<LoadedSnapshot>>,
 ) -> Result<(VotableDocument, String), String> {
     let kind = req.kind.trim().to_ascii_lowercase();
     let obj_name = req
@@ -329,21 +350,30 @@ fn build_votable_for_request(
                 if !provided.is_empty() {
                     provided.clone()
                 } else {
-                    synthesize_absorber_summary_from_state(state, req, &sightline_id, b_kpc, redshift)
+                    let loaded = pre_resolved.ok_or_else(|| "Missing snapshot".to_string())?;
+                    synthesize_absorber_summary_from_snapshot(
+                        &loaded,
+                        req,
+                        &sightline_id,
+                        b_kpc,
+                        redshift,
+                    )
                 }
             } else {
-                synthesize_absorber_summary_from_state(state, req, &sightline_id, b_kpc, redshift)
+                let loaded = pre_resolved.ok_or_else(|| "Missing snapshot".to_string())?;
+                synthesize_absorber_summary_from_snapshot(
+                    &loaded,
+                    req,
+                    &sightline_id,
+                    b_kpc,
+                    redshift,
+                )
             };
             let doc = build_absorber_summary_votable(obj_name, suite, redshift, &rows);
             Ok((doc, format!("cgs-{slug}-absorber-summary.vot")))
         }
         "radial_profiles" | "radial" | "profiles" => {
-            let loaded = resolve_active_or_object_snapshot(
-                state,
-                req.object_id.as_deref(),
-                req.scale.as_deref(),
-                req.suite.as_deref(),
-            );
+            let loaded = pre_resolved.ok_or_else(|| "Missing snapshot".to_string())?;
             let prof_req = RadialProfileRequest {
                 n_bins: req.n_bins.unwrap_or(24).clamp(6, 64),
                 ..RadialProfileRequest::default()
@@ -414,10 +444,12 @@ fn build_votable_for_request(
                 if !provided.is_empty() {
                     provided.clone()
                 } else {
-                    synthesize_voigt_rows_from_state(state, req, &sightline_id, b_kpc, redshift)
+                    let loaded = pre_resolved.ok_or_else(|| "Missing snapshot".to_string())?;
+                    synthesize_voigt_rows_from_snapshot(&loaded, req, &sightline_id, b_kpc, redshift)
                 }
             } else {
-                synthesize_voigt_rows_from_state(state, req, &sightline_id, b_kpc, redshift)
+                let loaded = pre_resolved.ok_or_else(|| "Missing snapshot".to_string())?;
+                synthesize_voigt_rows_from_snapshot(&loaded, req, &sightline_id, b_kpc, redshift)
             };
             let doc = build_voigt_components_votable(obj_name, suite, redshift, &rows);
             Ok((doc, format!("cgs-{slug}-voigt-components.vot")))
@@ -464,22 +496,16 @@ fn redshift_space_window(samples: &[RayCellSample], cfg: SynthesisConfig) -> Syn
     }
 }
 
-fn synthesize_voigt_rows_from_state(
-    state: &AppState,
+fn synthesize_voigt_rows_from_snapshot(
+    loaded: &LoadedSnapshot,
     req: &VotableExportRequest,
     sightline_id: &str,
     b_kpc: f64,
     redshift: f64,
 ) -> Vec<VoigtComponentRow> {
-    let loaded = resolve_active_or_object_snapshot(
-        state,
-        req.object_id.as_deref(),
-        req.scale.as_deref(),
-        req.suite.as_deref(),
-    );
     let ray_res = loaded
         .index
-        .cast_ray(&loaded.snapshot, &vo_full_box_ray(&loaded, b_kpc, redshift));
+        .cast_ray(&loaded.snapshot, &vo_full_box_ray(loaded, b_kpc, redshift));
     let synth_cfg = redshift_space_window(
         &ray_res.samples,
         SynthesisConfig {
@@ -493,22 +519,16 @@ fn synthesize_voigt_rows_from_state(
     voigt_rows_from_spectra(sightline_id, b_kpc, &spectra)
 }
 
-fn synthesize_absorber_summary_from_state(
-    state: &AppState,
+fn synthesize_absorber_summary_from_snapshot(
+    loaded: &LoadedSnapshot,
     req: &VotableExportRequest,
     sightline_id: &str,
     b_kpc: f64,
     redshift: f64,
 ) -> Vec<AbsorberSummaryRow> {
-    let loaded = resolve_active_or_object_snapshot(
-        state,
-        req.object_id.as_deref(),
-        req.scale.as_deref(),
-        req.suite.as_deref(),
-    );
     let ray_res = loaded
         .index
-        .cast_ray(&loaded.snapshot, &vo_full_box_ray(&loaded, b_kpc, redshift));
+        .cast_ray(&loaded.snapshot, &vo_full_box_ray(loaded, b_kpc, redshift));
     let synth_cfg = redshift_space_window(
         &ray_res.samples,
         SynthesisConfig {
@@ -538,10 +558,23 @@ pub async fn vo_votable_handler(
                 .into_response();
         }
     }
+    let pre_resolved = if votable_needs_snapshot(&req) {
+        Some(
+            resolve_active_or_object_snapshot_async(
+                &state,
+                req.object_id.as_deref(),
+                req.scale.as_deref(),
+                req.suite.as_deref(),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     let state_clone = state.clone();
 
     let built = tokio::task::spawn_blocking(move || {
-        let (doc, filename) = build_votable_for_request(&state_clone, &req)?;
+        let (doc, filename) = build_votable_for_request(&state_clone, &req, pre_resolved)?;
         let xml = write_votable_xml(&doc);
         Ok::<_, String>((doc, filename, xml))
     })
@@ -1146,9 +1179,23 @@ pub async fn execute_samp_broadcast(
                             catalog_rows: req.catalog_rows.clone(),
                             table_name: Some(display_name.clone()),
                         };
+                        let pre_resolved = if votable_needs_snapshot(&vot_req) {
+                            Some(
+                                resolve_active_or_object_snapshot_async(
+                                    state,
+                                    vot_req.object_id.as_deref(),
+                                    vot_req.scale.as_deref(),
+                                    vot_req.suite.as_deref(),
+                                )
+                                .await,
+                            )
+                        } else {
+                            None
+                        };
                         let state_clone = state.clone();
                         tokio::task::spawn_blocking(move || {
-                            let (doc, fname) = build_votable_for_request(&state_clone, &vot_req)?;
+                            let (doc, fname) =
+                                build_votable_for_request(&state_clone, &vot_req, pre_resolved)?;
                             Ok::<_, String>((write_votable_xml(&doc), fname))
                         })
                         .await
@@ -1184,18 +1231,15 @@ pub async fn execute_samp_broadcast(
                 })
             }
             "image.load.fits" => {
-                let state_clone = state.clone();
-                let oid = req.object_id.clone();
-                let scale = req.scale.clone();
-                let suite = req.suite.clone();
+                let loaded = resolve_active_or_object_snapshot_async(
+                    state,
+                    req.object_id.as_deref(),
+                    req.scale.as_deref(),
+                    req.suite.as_deref(),
+                )
+                .await;
                 let map_kind_raw = req.map_kind.clone().unwrap_or_else(|| "xray_sb".into());
                 let built = tokio::task::spawn_blocking(move || {
-                    let loaded = resolve_active_or_object_snapshot(
-                        &state_clone,
-                        oid.as_deref(),
-                        scale.as_deref(),
-                        suite.as_deref(),
-                    );
                     let (kind, canonical_kind) = match map_kind_raw.to_ascii_lowercase().as_str() {
                         "compton_y" | "sz" => (ProjectionMapKind::ComptonY, "compton_y"),
                         "frb_dm" | "dm" => (ProjectionMapKind::FrbDm, "frb_dm"),
@@ -1245,20 +1289,17 @@ pub async fn execute_samp_broadcast(
                 })
             }
             "spectrum.load.ssa-generic" => {
-                let state_clone = state.clone();
-                let oid = req.object_id.clone();
-                let scale = req.scale.clone();
-                let suite = req.suite.clone();
+                let loaded = resolve_active_or_object_snapshot_async(
+                    state,
+                    req.object_id.as_deref(),
+                    req.scale.as_deref(),
+                    req.suite.as_deref(),
+                )
+                .await;
                 let b_kpc = req.impact_b_kpc.unwrap_or(45.0).max(0.0);
                 let redshift = req.redshift.unwrap_or(0.0);
                 let obj_label = obj_name.clone();
                 let built = tokio::task::spawn_blocking(move || {
-                    let loaded = resolve_active_or_object_snapshot(
-                        &state_clone,
-                        oid.as_deref(),
-                        scale.as_deref(),
-                        suite.as_deref(),
-                    );
                     let ray_res = loaded
                         .index
                         .cast_ray(&loaded.snapshot, &vo_full_box_ray(&loaded, b_kpc, redshift));

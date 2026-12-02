@@ -642,6 +642,8 @@ export class ScalingExplorerModal {
   private suppLogColor = false;
   private suppShowMedian = true;
   private suppQueryReqId = 0;
+  private suppDossierReqId = 0;
+  private suppDossierAbortCtrl: AbortController | null = null;
   private suppColorRange: [number, number] = [0, 1];
 
   private ro: ResizeObserver | null = null;
@@ -1072,6 +1074,9 @@ export class ScalingExplorerModal {
 
     this.el.querySelector('[data-se-dossier-close]')?.addEventListener('click', () => {
       uisfx.play('click');
+      this.suppDossierAbortCtrl?.abort();
+      this.suppDossierAbortCtrl = null;
+      this.suppDossierReqId++;
       this.suppSelectedId = null;
       this.suppDossier = null;
       this.dossierDrawerEl.hidden = true;
@@ -1273,6 +1278,9 @@ export class ScalingExplorerModal {
   }
 
   close(opts: { silent?: boolean } = {}): void {
+    this.suppDossierAbortCtrl?.abort();
+    this.suppDossierAbortCtrl = null;
+    this.suppDossierReqId++;
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -1290,6 +1298,9 @@ export class ScalingExplorerModal {
   dispose(): void {
     this.ro?.disconnect();
     this.obsCrossmatchAbort?.abort();
+    this.suppDossierAbortCtrl?.abort();
+    this.suppDossierAbortCtrl = null;
+    this.suppDossierReqId++;
     this.obsPicker.dispose();
     this.brushOverlay?.dispose();
     this.unsubStore?.();
@@ -1589,6 +1600,13 @@ export class ScalingExplorerModal {
   }
 
   private async openSubhaloDossier(subhaloId: number): Promise<void> {
+    this.suppDossierAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.suppDossierAbortCtrl = ctrl;
+    const reqId = ++this.suppDossierReqId;
+    const isCurrent = () =>
+      reqId === this.suppDossierReqId && !ctrl.signal.aborted && this.suppSelectedId === subhaloId;
+
     this.suppSelectedId = subhaloId;
     this.dossierDrawerEl.hidden = false;
     this.dossierHeadTitleEl.textContent = `SubfindID ${subhaloId}`;
@@ -1598,13 +1616,17 @@ export class ScalingExplorerModal {
     this.drawPlot();
 
     try {
-      const dossier = await fetchSubhaloDossier(subhaloId);
+      const dossier = await fetchSubhaloDossier(subhaloId, ctrl.signal);
+      if (!isCurrent()) return;
       this.suppDossier = dossier;
       this.renderSubhaloDossier(dossier);
       requestAnimationFrame(() => this.drawPlot());
     } catch (err) {
+      if (!isCurrent()) return;
       this.dossierHeadSubEl.textContent = 'Dossier unavailable';
       this.dossierBodyEl.innerHTML = `<div class="hdf5-fs-empty">${escapeHtml(err instanceof Error ? err.message : String(err))}</div>`;
+    } finally {
+      if (this.suppDossierAbortCtrl === ctrl) this.suppDossierAbortCtrl = null;
     }
   }
 
