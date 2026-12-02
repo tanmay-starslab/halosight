@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Cosmic Gas Studio Python SDK v2 (`cgs_live_client.py`) — Zero-dependency
+"""HaloSight Python SDK v2 (`cgs_live_client.py`) — Zero-dependency
 full-observatory REST & `/ws/live` JSON-RPC 2.0 client.
 
-Designed for Jupyter notebooks, the embedded CGS Notebook Console Drawer,
-automated astrophysics pipelines, and MCP agents driving an open Cosmic Gas
-Studio workstation session in real time.
+Designed for Jupyter notebooks, the embedded HaloSight Notebook Console Drawer,
+automated astrophysics pipelines, and MCP agents driving an open HaloSight
+workstation session in real time.
+
+Note: `scripts/cgs_live_client.py` is the standalone zero-dependency observatory
+script; for the installable PyPI package, see `python/cgs_client`. Both share
+strict RFC-8259 JSON serialization, bounded notification queues, TLS/retry
+controls, and IPv6-safe WebSocket URL handling.
 
 Usage:
     from cgs_live_client import CgsClient
@@ -31,6 +36,7 @@ from __future__ import annotations
 import argparse
 import array
 import base64
+import collections
 import hashlib
 import html
 import http.client
@@ -43,6 +49,7 @@ import ssl
 import struct
 import sys
 import threading
+import time
 import urllib.parse
 from typing import Any, Iterable, Sequence
 
@@ -51,8 +58,10 @@ _WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_WS_HANDSHAKE_HEADER_BYTES = 64 * 1024  # 64 KiB
 MAX_WS_FRAME_PAYLOAD_BYTES = 64 * 1024 * 1024  # 64 MiB
 MAX_HTTP_RESPONSE_BYTES = 64 * 1024 * 1024  # 64 MiB
+MAX_NOTIFICATIONS = 1000
 _TOOLKIT_SLUG_RE = re.compile(r"^[a-z0-9_-]+$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
 
 CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "arepo-sublink",
@@ -119,6 +128,31 @@ def _validate_no_crlf(value: str, field_name: str) -> str:
     if "\r" in value or "\n" in value:
         raise ValueError(f"Invalid {field_name}: CR/LF characters are not allowed")
     return value
+
+
+def _validate_timeout(value: float, name: str = "timeout") -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    return val
+
+
+def _resolve_ssl_context(
+    ssl_context: ssl.SSLContext | None,
+    ca_bundle: str | os.PathLike[str] | None,
+) -> ssl.SSLContext | None:
+    if ssl_context is not None:
+        return ssl_context
+    bundle = ca_bundle if ca_bundle is not None else os.environ.get("CGS_CA_BUNDLE")
+    if bundle:
+        return ssl.create_default_context(cafile=os.fspath(bundle))
+    return None
+
+
+def _json_dumps_strict(obj: Any, **kwargs: Any) -> str:
+    return json.dumps(obj, allow_nan=False, **kwargs)
 
 
 class LiveRpcError(RuntimeError):
@@ -260,6 +294,8 @@ class _MinimalWebSocket:
         url: str,
         token: str | None = None,
         timeout: float = 10.0,
+        *,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         _validate_no_crlf(url, "url")
         parsed = urllib.parse.urlparse(url)
@@ -273,80 +309,96 @@ class _MinimalWebSocket:
             path = f"{path}?{parsed.query}"
         self.path = _validate_no_crlf(path, "path")
         self.token = _validate_no_crlf(token, "token") if token is not None else None
-        self.timeout = timeout
+        self.timeout = _validate_timeout(timeout, "timeout")
+        self.ssl_context = ssl_context
         self._sock: socket.socket | None = None
         self._buf = bytearray()
+
+    def _close_sock_raw(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._sock = None
 
     def connect(self) -> None:
         _validate_no_crlf(self.path, "path")
         if self.token is not None:
             _validate_no_crlf(self.token, "token")
+        self._buf.clear()
         raw_sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
-        if self.scheme == "wss":
-            ctx = ssl.create_default_context()
-            raw_sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
-        raw_sock.settimeout(self.timeout)
         self._sock = raw_sock
+        try:
+            if self.scheme == "wss":
+                ctx = self.ssl_context if self.ssl_context is not None else ssl.create_default_context()
+                raw_sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+                self._sock = raw_sock
+            raw_sock.settimeout(self.timeout)
 
-        key_bytes = os.urandom(16)
-        sec_key = base64.b64encode(key_bytes).decode("ascii")
-        expected_accept = base64.b64encode(
-            hashlib.sha1((sec_key + _WS_MAGIC).encode("ascii")).digest()
-        ).decode("ascii")
+            key_bytes = os.urandom(16)
+            sec_key = base64.b64encode(key_bytes).decode("ascii")
+            expected_accept = base64.b64encode(
+                hashlib.sha1((sec_key + _WS_MAGIC).encode("ascii")).digest()
+            ).decode("ascii")
 
-        headers = [
-            f"GET {self.path} HTTP/1.1",
-            f"Host: {self.host}:{self.port}",
-            "Upgrade: websocket",
-            "Connection: Upgrade",
-            f"Sec-WebSocket-Key: {sec_key}",
-            "Sec-WebSocket-Version: 13",
-        ]
-        if self.token:
-            headers.append(f"Authorization: Bearer {self.token}")
-        handshake = ("\r\n".join(headers) + "\r\n\r\n").encode("ascii")
-        self._sock.sendall(handshake)
+            host_hdr = f"[{self.host}]" if ":" in self.host else self.host
+            headers = [
+                f"GET {self.path} HTTP/1.1",
+                f"Host: {host_hdr}:{self.port}",
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                f"Sec-WebSocket-Key: {sec_key}",
+                "Sec-WebSocket-Version: 13",
+            ]
+            if self.token:
+                headers.append(f"Authorization: Bearer {self.token}")
+            handshake = ("\r\n".join(headers) + "\r\n\r\n").encode("ascii")
+            self._sock.sendall(handshake)
 
-        while b"\r\n\r\n" not in self._buf:
-            if len(self._buf) > MAX_WS_HANDSHAKE_HEADER_BYTES:
-                self.close()
+            while b"\r\n\r\n" not in self._buf:
+                if len(self._buf) > MAX_WS_HANDSHAKE_HEADER_BYTES:
+                    raise ValueError(
+                        f"WebSocket handshake headers exceed {MAX_WS_HANDSHAKE_HEADER_BYTES} bytes"
+                    )
+                chunk = self._sock.recv(4096)
+                if not chunk:
+                    raise ConnectionError("WebSocket handshake closed before response headers")
+                self._buf.extend(chunk)
+                if b"\r\n\r\n" not in self._buf and len(self._buf) > MAX_WS_HANDSHAKE_HEADER_BYTES:
+                    raise ValueError(
+                        f"WebSocket handshake headers exceed {MAX_WS_HANDSHAKE_HEADER_BYTES} bytes"
+                    )
+
+            sep = self._buf.index(b"\r\n\r\n")
+            if sep > MAX_WS_HANDSHAKE_HEADER_BYTES:
                 raise ValueError(
                     f"WebSocket handshake headers exceed {MAX_WS_HANDSHAKE_HEADER_BYTES} bytes"
                 )
-            chunk = self._sock.recv(4096)
-            if not chunk:
-                raise ConnectionError("WebSocket handshake closed before response headers")
-            self._buf.extend(chunk)
+            header_block = bytes(self._buf[:sep]).decode("latin-1")
+            del self._buf[: sep + 4]
 
-        sep = self._buf.index(b"\r\n\r\n")
-        if sep > MAX_WS_HANDSHAKE_HEADER_BYTES:
-            self.close()
-            raise ValueError(
-                f"WebSocket handshake headers exceed {MAX_WS_HANDSHAKE_HEADER_BYTES} bytes"
-            )
-        header_block = bytes(self._buf[:sep]).decode("latin-1")
-        del self._buf[: sep + 4]
+            lines = header_block.split("\r\n")
+            status_line = lines[0] if lines else ""
+            parts = status_line.split(" ", 2)
+            status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+            if status_code != 101:
+                raise PermissionError(
+                    f"WebSocket upgrade rejected with HTTP {status_code}: {status_line}"
+                )
 
-        lines = header_block.split("\r\n")
-        status_line = lines[0] if lines else ""
-        parts = status_line.split(" ", 2)
-        status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
-        if status_code != 101:
-            self.close()
-            raise PermissionError(
-                f"WebSocket upgrade rejected with HTTP {status_code}: {status_line}"
-            )
+            resp_headers: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    resp_headers[k.strip().lower()] = v.strip()
 
-        resp_headers: dict[str, str] = {}
-        for line in lines[1:]:
-            if ":" in line:
-                k, v = line.split(":", 1)
-                resp_headers[k.strip().lower()] = v.strip()
-
-        got_accept = resp_headers.get("sec-websocket-accept", "")
-        if got_accept != expected_accept:
-            self.close()
-            raise ConnectionError("Invalid Sec-WebSocket-Accept header during handshake")
+            got_accept = resp_headers.get("sec-websocket-accept", "")
+            if got_accept != expected_accept:
+                raise ConnectionError("Invalid Sec-WebSocket-Accept header during handshake")
+        except Exception:
+            self._close_sock_raw()
+            raise
 
     def _read_exact(self, n: int) -> bytes:
         assert self._sock is not None
@@ -457,8 +509,8 @@ def _clean_payload(mapping: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in mapping.items() if v is not None}
 
 
-class CosmicGasLiveClient:
-    """Full-Observatory v2 Python SDK for Cosmic Gas Studio (REST + `/ws/live` JSON-RPC 2.0)."""
+class HaloSightLiveClient:
+    """Full-Observatory v2 Python SDK for HaloSight (REST + `/ws/live` JSON-RPC 2.0)."""
 
     sdk_version: str = SDK_VERSION
 
@@ -468,6 +520,10 @@ class CosmicGasLiveClient:
         *,
         token: str | None = None,
         timeout: float = 30.0,
+        ssl_context: ssl.SSLContext | None = None,
+        ca_bundle: str | os.PathLike[str] | None = None,
+        max_retries: int = 0,
+        retry_backoff_s: float = 0.25,
     ) -> None:
         raw_url = _validate_no_crlf(url, "url").strip() or "http://127.0.0.1:8790"
         if "://" not in raw_url:
@@ -478,31 +534,54 @@ class CosmicGasLiveClient:
             raise ValueError(f"Unsupported CGS server URL scheme: {url!r}")
 
         self._host = parsed.hostname or "127.0.0.1"
+        host_fmt = f"[{self._host}]" if ":" in self._host else self._host
         is_tls = scheme in ("https", "wss")
         self._port = parsed.port or (443 if is_tls else 80)
         self._http_scheme = "https" if is_tls else "http"
         ws_scheme = "wss" if is_tls else "ws"
-        ws_path = parsed.path if (scheme in ("ws", "wss") and parsed.path) else "/ws/live"
-        if parsed.query and scheme in ("ws", "wss"):
-            ws_path = f"{ws_path}?{parsed.query}"
-        _validate_no_crlf(ws_path, "path")
 
-        self.base_url = f"{self._http_scheme}://{self._host}:{self._port}"
-        self.url = f"{ws_scheme}://{self._host}:{self._port}{ws_path}"
+        base_path = ""
+        if scheme in ("http", "https"):
+            base_path = parsed.path.rstrip("/")
+            ws_path = f"{base_path}/ws/live"
+        else:
+            ws_path = parsed.path or "/ws/live"
+            if parsed.query:
+                ws_path = f"{ws_path}?{parsed.query}"
+        _validate_no_crlf(base_path, "path")
+        _validate_no_crlf(ws_path, "path")
+        self._base_path = base_path
+
+        self.base_url = f"{self._http_scheme}://{host_fmt}:{self._port}{base_path}"
+        self.url = f"{ws_scheme}://{host_fmt}:{self._port}{ws_path}"
         resolved_token = (
             token
             if token is not None
             else (os.environ.get("CGS_AUTH_TOKEN") or os.environ.get("CGS_LIVE_TOKEN") or None)
         )
         self.token = _validate_no_crlf(resolved_token, "token") if resolved_token is not None else None
-        self.timeout = timeout
+        self.timeout = _validate_timeout(timeout, "timeout")
+        if isinstance(max_retries, bool) or max_retries < 0:
+            raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
+        self.max_retries = int(max_retries)
+        if isinstance(retry_backoff_s, bool) or not math.isfinite(float(retry_backoff_s)) or float(retry_backoff_s) < 0.0:
+            raise ValueError(f"retry_backoff_s must be a non-negative finite number, got {retry_backoff_s!r}")
+        self.retry_backoff_s = float(retry_backoff_s)
+        self._ssl_context = _resolve_ssl_context(ssl_context, ca_bundle)
         self._ws: _MinimalWebSocket | None = None
         self._next_id = 1
-        self.notifications: list[dict[str, Any]] = []
+        self.notifications: collections.deque[dict[str, Any]] = collections.deque(
+            maxlen=MAX_NOTIFICATIONS
+        )
 
-    def connect(self) -> CosmicGasLiveClient:
+    def connect(self) -> HaloSightLiveClient:
         if self._ws is None:
-            ws = _MinimalWebSocket(self.url, token=self.token, timeout=self.timeout)
+            ws = _MinimalWebSocket(
+                self.url,
+                token=self.token,
+                timeout=self.timeout,
+                ssl_context=self._ssl_context,
+            )
             ws.connect()
             self._ws = ws
         return self
@@ -512,7 +591,7 @@ class CosmicGasLiveClient:
             self._ws.close()
             self._ws = None
 
-    def __enter__(self) -> CosmicGasLiveClient:
+    def __enter__(self) -> HaloSightLiveClient:
         return self.connect()
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -536,24 +615,33 @@ class CosmicGasLiveClient:
             "method": method,
             "params": params or {},
         }
-        self._ws.send_text(json.dumps(req))
+        encoded = _json_dumps_strict(req)
+        try:
+            self._ws.send_text(encoded)
 
-        while True:
-            raw = self._ws.recv_text()
-            msg = json.loads(raw)
-            if msg.get("id") == req_id:
-                if "error" in msg and msg["error"] is not None:
-                    err = msg["error"]
-                    raise LiveRpcError(
-                        int(err.get("code", -32000)),
-                        str(err.get("message", "Unknown JSON-RPC error")),
-                        err.get("data"),
-                    )
-                res = msg.get("result")
-                if isinstance(res, dict):
-                    return CgsResult(res, title=f"RPC {method}", endpoint="/ws/live")
-                return res
-            self.notifications.append(msg)
+            while True:
+                raw = self._ws.recv_text()
+                msg = json.loads(raw)
+                if not isinstance(msg, dict):
+                    raise ValueError("Expected JSON-RPC object frame")
+                if msg.get("id") == req_id:
+                    if "error" in msg and msg["error"] is not None:
+                        err = msg["error"]
+                        raise LiveRpcError(
+                            int(err.get("code", -32000)),
+                            str(err.get("message", "Unknown JSON-RPC error")),
+                            err.get("data"),
+                        )
+                    res = msg.get("result")
+                    if isinstance(res, dict):
+                        return CgsResult(res, title=f"RPC {method}", endpoint="/ws/live")
+                    return res
+                self.notifications.append(msg)
+        except LiveRpcError:
+            raise
+        except Exception:
+            self.close()
+            raise
 
     def get_state(self) -> CgsResult:
         return self.rpc("get_state")
@@ -696,40 +784,67 @@ class CosmicGasLiveClient:
         _validate_no_crlf(path, "path")
         if self.token is not None:
             _validate_no_crlf(self.token, "token")
-        conn_cls = (
-            http.client.HTTPSConnection
-            if self._http_scheme == "https"
-            else http.client.HTTPConnection
-        )
-        conn = conn_cls(self._host, self._port, timeout=self.timeout)
-        try:
-            headers = {"Accept": "application/json"}
-            if self.token:
-                headers["Authorization"] = f"Bearer {self.token}"
-            if extra_headers:
-                headers.update(extra_headers)
-            body: bytes | None = None
-            if payload is not None:
-                headers["Content-Type"] = "application/json"
-                body = json.dumps(payload).encode("utf-8")
-            conn.request(method, path, body=body, headers=headers)
-            resp = conn.getresponse()
-            raw = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_HTTP_RESPONSE_BYTES:
-                raise ValueError(
-                    f"{method} {path} response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes limit"
+        full_path = f"{self._base_path}{path}" if self._base_path else path
+        headers = {"Accept": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if extra_headers:
+            headers.update(extra_headers)
+        body: bytes | None = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            body = _json_dumps_strict(payload).encode("utf-8")
+
+        attempt = 0
+        while True:
+            conn: http.client.HTTPConnection
+            if self._http_scheme == "https":
+                conn = http.client.HTTPSConnection(
+                    self._host,
+                    self._port,
+                    timeout=self.timeout,
+                    context=self._ssl_context,
                 )
-            if resp.status >= 400:
-                raise RuntimeError(
-                    f"{method} {path} returned HTTP {resp.status}: {raw.decode('utf-8', 'replace')}"
-                )
-            text = raw.decode("utf-8")
-            parsed = json.loads(text) if text.strip() else {}
-            if isinstance(parsed, dict):
-                return CgsResult(parsed, title=title or f"{method} {path}", endpoint=path)
-            return CgsResult({"data": parsed}, title=title or f"{method} {path}", endpoint=path)
-        finally:
-            conn.close()
+            else:
+                conn = http.client.HTTPConnection(self._host, self._port, timeout=self.timeout)
+            try:
+                conn.request(method, full_path, body=body, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_HTTP_RESPONSE_BYTES:
+                    raise ValueError(
+                        f"{method} {full_path} response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes limit"
+                    )
+                if resp.status in _TRANSIENT_HTTP_STATUSES and attempt < self.max_retries:
+                    delay = self.retry_backoff_s * (2**attempt)
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    attempt += 1
+                    continue
+                if resp.status >= 400:
+                    raise RuntimeError(
+                        f"{method} {full_path} returned HTTP {resp.status}: {raw.decode('utf-8', 'replace')}"
+                    )
+                try:
+                    text = raw.decode("utf-8")
+                    parsed = json.loads(text) if text.strip() else {}
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise RuntimeError(
+                        f"{method} {full_path} returned non-JSON HTTP {resp.status} response: {exc}"
+                    ) from exc
+                if isinstance(parsed, dict):
+                    return CgsResult(parsed, title=title or f"{method} {path}", endpoint=path)
+                return CgsResult({"data": parsed}, title=title or f"{method} {path}", endpoint=path)
+            except (http.client.HTTPException, TimeoutError, OSError):
+                if attempt < self.max_retries:
+                    delay = self.retry_backoff_s * (2**attempt)
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    attempt += 1
+                    continue
+                raise
+            finally:
+                conn.close()
 
     def _http_bytes(
         self,
@@ -743,36 +858,58 @@ class CosmicGasLiveClient:
         _validate_no_crlf(path, "path")
         if self.token is not None:
             _validate_no_crlf(self.token, "token")
-        conn_cls = (
-            http.client.HTTPSConnection
-            if self._http_scheme == "https"
-            else http.client.HTTPConnection
-        )
-        conn = conn_cls(self._host, self._port, timeout=self.timeout)
-        try:
-            headers = {"Accept": accept}
-            if self.token:
-                headers["Authorization"] = f"Bearer {self.token}"
-            if extra_headers:
-                headers.update(extra_headers)
-            body: bytes | None = None
-            if payload is not None:
-                headers["Content-Type"] = "application/json"
-                body = json.dumps(payload).encode("utf-8")
-            conn.request(method, path, body=body, headers=headers)
-            resp = conn.getresponse()
-            raw = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_HTTP_RESPONSE_BYTES:
-                raise ValueError(
-                    f"{method} {path} response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes limit"
+        full_path = f"{self._base_path}{path}" if self._base_path else path
+        headers = {"Accept": accept}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if extra_headers:
+            headers.update(extra_headers)
+        body: bytes | None = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            body = _json_dumps_strict(payload).encode("utf-8")
+
+        attempt = 0
+        while True:
+            conn: http.client.HTTPConnection
+            if self._http_scheme == "https":
+                conn = http.client.HTTPSConnection(
+                    self._host,
+                    self._port,
+                    timeout=self.timeout,
+                    context=self._ssl_context,
                 )
-            if resp.status >= 400:
-                raise RuntimeError(
-                    f"{method} {path} returned HTTP {resp.status}: {raw.decode('utf-8', 'replace')}"
-                )
-            return raw
-        finally:
-            conn.close()
+            else:
+                conn = http.client.HTTPConnection(self._host, self._port, timeout=self.timeout)
+            try:
+                conn.request(method, full_path, body=body, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_HTTP_RESPONSE_BYTES:
+                    raise ValueError(
+                        f"{method} {full_path} response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes limit"
+                    )
+                if resp.status in _TRANSIENT_HTTP_STATUSES and attempt < self.max_retries:
+                    delay = self.retry_backoff_s * (2**attempt)
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    attempt += 1
+                    continue
+                if resp.status >= 400:
+                    raise RuntimeError(
+                        f"{method} {full_path} returned HTTP {resp.status}: {raw.decode('utf-8', 'replace')}"
+                    )
+                return raw
+            except (http.client.HTTPException, TimeoutError, OSError):
+                if attempt < self.max_retries:
+                    delay = self.retry_backoff_s * (2**attempt)
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    attempt += 1
+                    continue
+                raise
+            finally:
+                conn.close()
 
     # ------------------------------------------------------------------
     # Core Server, Atlas, Snapshots & Sightline Raycasting
@@ -1402,6 +1539,10 @@ class CosmicGasLiveClient:
     def jwst_nebular_analyze(self, payload: dict[str, Any] | None = None, **kwargs: Any) -> CgsResult:
         """Run JWST nebular line diagnostic analysis (`POST /api/jwst-nebular/analyze`)."""
         body = {**(payload or {}), **kwargs}
+        if "preset" in body:
+            alias_preset = body.pop("preset")
+            if "preset_id" not in body and alias_preset is not None:
+                body["preset_id"] = alias_preset
         return self._http_json("POST", "/api/jwst-nebular/analyze", body, title="JWST Nebular Analysis")
 
     def maps_render(self, payload: dict[str, Any] | None = None, **kwargs: Any) -> CgsResult:
@@ -1543,7 +1684,11 @@ class CosmicGasLiveClient:
         return self._http_json("POST", "/api/habitability/export", {**(payload or {}), **kwargs}, title="Habitability Export")
 
 
-class CgsClient(CosmicGasLiveClient):
+# Backward-compatible alias for earlier CosmicGasLiveClient imports.
+CosmicGasLiveClient = HaloSightLiveClient
+
+
+class CgsClient(HaloSightLiveClient):
     """Canonical v2 entry point (`from cgs_live_client import CgsClient`)."""
 
 
@@ -1686,7 +1831,7 @@ def _run_offline_mock_self_test() -> None:
                         "id": rid,
                         "error": {"code": -32601, "message": f"Method not found: {method}"},
                     }
-                _send_server_text(conn, json.dumps(resp))
+                _send_server_text(conn, _json_dumps_strict(resp))
         finally:
             conn.close()
             server_sock.close()
@@ -1753,7 +1898,7 @@ def _run_live_self_test(url: str, token: str | None) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Cosmic Gas Studio Python SDK v2 (REST + Live JSON-RPC 2.0)"
+        description="HaloSight Python SDK v2 (REST + Live JSON-RPC 2.0)"
     )
     parser.add_argument(
         "--url",
@@ -1783,7 +1928,7 @@ def main() -> int:
 
     target = args.url or "ws://127.0.0.1:8790/ws/live"
     with CgsClient(target, token=args.token) as client:
-        print(json.dumps(client.get_state(), indent=2))
+        print(_json_dumps_strict(client.get_state(), indent=2))
     return 0
 
 

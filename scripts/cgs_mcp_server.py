@@ -23,8 +23,10 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import math
 import os
 import re
+import ssl
 import sys
 import time
 import urllib.error
@@ -217,7 +219,15 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
         "input_schema": {
             "type": "object",
             "properties": {
-                "format": {"type": "string", "description": "Export format (e.g., csv, json, latex)."},
+                "format": {
+                    "type": "string",
+                    "enum": ["csv", "latex", "apj_latex", "tex"],
+                    "description": "Export format ('csv' or 'latex'; aliases 'apj_latex', 'tex').",
+                },
+                "params": {
+                    "type": "object",
+                    "description": "Optional CAMELS analysis parameters forwarded to /api/camels/export.",
+                },
                 "payload": {
                     "type": "object",
                     "description": "Optional full JSON payload forwarded to /api/camels/export.",
@@ -242,7 +252,10 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
         "input_schema": {
             "type": "object",
             "properties": {
-                "preset": {"type": "string", "description": "Optional JWST nebular preset identifier."},
+                "preset_id": {
+                    "type": "string",
+                    "description": "Optional JWST nebular preset identifier (e.g., ceers_z8).",
+                },
                 "payload": {
                     "type": "object",
                     "description": "Optional full JSON payload forwarded to /api/jwst-nebular/analyze.",
@@ -311,6 +324,21 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
             "properties": {
                 "panels": {
                     "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "field": {"type": "string"},
+                                    "weight": {"type": "string"},
+                                    "method": {"type": "string"},
+                                },
+                                "required": ["field"],
+                            },
+                        ]
+                    },
                     "description": "List of panel field names or detailed panel spec objects.",
                 },
                 "view": {"type": "string", "description": "Shared camera view preset."},
@@ -322,6 +350,7 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                     "description": "Optional full JSON payload forwarded to /api/maps/panel-grid.",
                 },
             },
+            "required": ["panels"],
         },
     },
     "halosight_ai_tasks": {
@@ -442,6 +471,45 @@ class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+_CAMELS_EXPORT_FORMATS = frozenset({"csv", "latex", "apj_latex", "tex"})
+_TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _json_dumps_strict(obj: Any, **kwargs: Any) -> str:
+    return json.dumps(obj, allow_nan=False, **kwargs)
+
+
+def _validate_timeout(value: float, name: str = "timeout_s") -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    return val
+
+
+def _validate_no_crlf(value: str, name: str) -> str:
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"Invalid {name}: CR/LF characters are not allowed")
+    return value
+
+
+def _resolve_ssl_context(
+    ssl_context: Optional[ssl.SSLContext],
+    ca_bundle: Optional[str],
+) -> Optional[ssl.SSLContext]:
+    if ssl_context is not None:
+        return ssl_context
+    bundle = ca_bundle if ca_bundle is not None else os.environ.get("CGS_CA_BUNDLE")
+    if bundle:
+        return ssl.create_default_context(cafile=os.fspath(bundle))
+    return None
+
+
 def _read_bounded(stream: Any, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
     """Read at most `max_bytes` from an HTTP response stream."""
     data = stream.read(max_bytes + 1)
@@ -456,41 +524,93 @@ def default_http_request(
     payload: Optional[Dict[str, Any]],
     headers: Dict[str, str],
     timeout_s: float,
+    *,
+    ssl_context: Optional[ssl.SSLContext] = None,
+    max_retries: int = 0,
+    retry_backoff_s: float = 0.25,
 ) -> Tuple[int, Dict[str, Any]]:
     """Perform an HTTP request using Python stdlib urllib only."""
     validate_base_url(url)
+    validated_timeout = _validate_timeout(timeout_s, "timeout_s")
+    if isinstance(max_retries, bool) or max_retries < 0:
+        raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
+    if isinstance(retry_backoff_s, bool) or not math.isfinite(float(retry_backoff_s)) or float(retry_backoff_s) < 0.0:
+        raise ValueError(f"retry_backoff_s must be a non-negative finite number, got {retry_backoff_s!r}")
+    backoff_base = float(retry_backoff_s)
+
     data = None
     req_headers = dict(headers)
     if payload is not None:
-        data = json.dumps(payload).encode("utf-8")
+        data = _json_dumps_strict(payload).encode("utf-8")
         req_headers.setdefault("Content-Type", "application/json")
-    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-    opener = urllib.request.build_opener(_SameOriginRedirectHandler)
-    try:
-        with opener.open(req, timeout=timeout_s) as resp:
-            raw_bytes = _read_bounded(resp, MAX_RESPONSE_BYTES)
-            content_type = (resp.headers.get("Content-Type") or "").lower()
-            if "application/fits" in content_type or "application/octet-stream" in content_type:
-                return int(resp.status), {
-                    "ok": True,
-                    "content_type": content_type,
-                    "size_bytes": len(raw_bytes),
-                    "fits_b64": base64.b64encode(raw_bytes).decode("ascii"),
-                    "content_disposition": resp.headers.get("Content-Disposition", ""),
-                }
-            raw = raw_bytes.decode("utf-8", errors="replace")
-            body = json.loads(raw) if raw.strip() else {}
-            return int(resp.status), body if isinstance(body, dict) else {"result": body}
-    except urllib.error.HTTPError as err:
-        raw_bytes = err.read(MAX_RESPONSE_BYTES) if err.fp is not None else b""
-        raw = raw_bytes.decode("utf-8", errors="replace")
+
+    handlers: List[Any] = [_SameOriginRedirectHandler]
+    if ssl_context is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=ssl_context))
+    opener = urllib.request.build_opener(*handlers)
+
+    attempt = 0
+    while True:
+        req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
         try:
-            body = json.loads(raw) if raw.strip() else {"error": str(err)}
-        except json.JSONDecodeError:
-            body = {"error": raw or str(err)}
-        return int(err.code), body if isinstance(body, dict) else {"error": str(body)}
-    except urllib.error.URLError as err:
-        raise RuntimeError(f"Unable to reach HaloSight at {url}: {err.reason}") from err
+            with opener.open(req, timeout=validated_timeout) as resp:
+                raw_bytes = _read_bounded(resp, MAX_RESPONSE_BYTES)
+                content_type = (resp.headers.get("Content-Type") or "").lower()
+                if "application/fits" in content_type or "application/octet-stream" in content_type:
+                    return int(resp.status), {
+                        "ok": True,
+                        "content_type": content_type,
+                        "size_bytes": len(raw_bytes),
+                        "fits_b64": base64.b64encode(raw_bytes).decode("ascii"),
+                        "content_disposition": resp.headers.get("Content-Disposition", ""),
+                    }
+                try:
+                    raw = raw_bytes.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise RuntimeError(
+                        f"Non-UTF-8 HTTP {resp.status} response from HaloSight at {url}: {exc}"
+                    ) from exc
+                try:
+                    body = (
+                        json.loads(raw, parse_constant=_reject_non_finite_json_constant)
+                        if raw.strip()
+                        else {}
+                    )
+                except (json.JSONDecodeError, ValueError) as exc:
+                    raise RuntimeError(
+                        f"Non-JSON HTTP {resp.status} response from HaloSight at {url}: {exc}"
+                    ) from exc
+                return int(resp.status), body if isinstance(body, dict) else {"result": body}
+        except urllib.error.HTTPError as err:
+            try:
+                raw_bytes = err.read(MAX_RESPONSE_BYTES) if err.fp is not None else b""
+            finally:
+                try:
+                    err.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            status_code = int(err.code)
+            if status_code in _TRANSIENT_HTTP_STATUSES and attempt < max_retries:
+                delay = backoff_base * (2**attempt)
+                if delay > 0.0:
+                    time.sleep(delay)
+                attempt += 1
+                continue
+            raw = raw_bytes.decode("utf-8", errors="replace")
+            try:
+                body = json.loads(raw) if raw.strip() else {"error": str(err)}
+            except json.JSONDecodeError:
+                body = {"error": raw or str(err)}
+            return status_code, body if isinstance(body, dict) else {"error": str(body)}
+        except (urllib.error.URLError, TimeoutError, OSError) as err:
+            if attempt < max_retries:
+                delay = backoff_base * (2**attempt)
+                if delay > 0.0:
+                    time.sleep(delay)
+                attempt += 1
+                continue
+            reason = getattr(err, "reason", err)
+            raise RuntimeError(f"Unable to reach HaloSight at {url}: {reason}") from err
 
 
 def _is_executable_tool(spec: Dict[str, Any]) -> bool:
@@ -564,20 +684,66 @@ class CgsMcpServer:
         http_request: HttpRequester = default_http_request,
         user_tools_module: Optional[str] = None,
         user_tools_registry: Optional[Any] = None,
+        ssl_context: Optional[ssl.SSLContext] = None,
+        ca_bundle: Optional[str] = None,
+        max_retries: Optional[int] = None,
+        retry_backoff_s: float = 0.25,
     ) -> None:
         raw_url = base_url if base_url is not None else os.environ.get("CGS_URL", "http://127.0.0.1:8790")
         self.base_url = validate_base_url(raw_url)
-        self.auth_token = auth_token if auth_token is not None else os.environ.get("CGS_AUTH_TOKEN", "")
+        raw_token = auth_token if auth_token is not None else os.environ.get("CGS_AUTH_TOKEN", "")
+        self.auth_token = _validate_no_crlf(raw_token, "auth_token")
         raw_policy = policy if policy is not None else os.environ.get("CGS_TOOL_POLICY", "auto_readonly")
         self.policy = raw_policy if raw_policy in ("ask", "auto_readonly", "full_auto") else "auto_readonly"
         if timeout_s is not None:
-            self.timeout_s = float(timeout_s)
+            self.timeout_s = _validate_timeout(timeout_s, "timeout_s")
         else:
             try:
-                self.timeout_s = max(1.0, float(os.environ.get("CGS_TIMEOUT_S", "60")))
+                env_timeout = float(os.environ.get("CGS_TIMEOUT_S", "60"))
+                self.timeout_s = max(1.0, env_timeout) if (math.isfinite(env_timeout) and env_timeout > 0.0) else 60.0
             except ValueError:
                 self.timeout_s = 60.0
-        self._http = http_request
+        self._ssl_context = _resolve_ssl_context(ssl_context, ca_bundle)
+        if max_retries is not None:
+            if isinstance(max_retries, bool) or max_retries < 0:
+                raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
+            self.max_retries = int(max_retries)
+        else:
+            try:
+                env_retries = int(os.environ.get("CGS_MAX_RETRIES", "0"))
+                self.max_retries = max(0, env_retries)
+            except ValueError:
+                self.max_retries = 0
+        if isinstance(retry_backoff_s, bool) or not math.isfinite(float(retry_backoff_s)) or float(retry_backoff_s) < 0.0:
+            raise ValueError(f"retry_backoff_s must be a non-negative finite number, got {retry_backoff_s!r}")
+        self.retry_backoff_s = float(retry_backoff_s)
+
+        if http_request is default_http_request and (self._ssl_context is not None or self.max_retries > 0):
+            _ctx = self._ssl_context
+            _retries = self.max_retries
+            _backoff = self.retry_backoff_s
+
+            def _bound_http(
+                method: str,
+                url: str,
+                payload: Optional[Dict[str, Any]],
+                headers: Dict[str, str],
+                req_timeout: float,
+            ) -> Tuple[int, Dict[str, Any]]:
+                return default_http_request(
+                    method,
+                    url,
+                    payload,
+                    headers,
+                    req_timeout,
+                    ssl_context=_ctx,
+                    max_retries=_retries,
+                    retry_backoff_s=_backoff,
+                )
+
+            self._http: HttpRequester = _bound_http
+        else:
+            self._http = http_request
         self._backend_tool_names: Optional[Set[str]] = None
 
         if user_tools_registry is not None:
@@ -770,7 +936,7 @@ class CgsMcpServer:
                     return self._ok(
                         req_id,
                         {
-                            "content": [{"type": "text", "text": json.dumps(blocked_body, indent=2, sort_keys=False)}],
+                            "content": [{"type": "text", "text": _json_dumps_strict(blocked_body, indent=2, sort_keys=False)}],
                             "isError": True,
                             "structuredContent": blocked_body,
                         },
@@ -790,7 +956,7 @@ class CgsMcpServer:
                     return self._ok(
                         req_id,
                         {
-                            "content": [{"type": "text", "text": json.dumps(ok_body, indent=2, sort_keys=False)}],
+                            "content": [{"type": "text", "text": _json_dumps_strict(ok_body, indent=2, sort_keys=False)}],
                             "isError": False,
                             "structuredContent": ok_body,
                         },
@@ -807,7 +973,7 @@ class CgsMcpServer:
                     return self._ok(
                         req_id,
                         {
-                            "content": [{"type": "text", "text": json.dumps(err_body, indent=2, sort_keys=False)}],
+                            "content": [{"type": "text", "text": _json_dumps_strict(err_body, indent=2, sort_keys=False)}],
                             "isError": True,
                             "structuredContent": err_body,
                         },
@@ -834,7 +1000,10 @@ class CgsMcpServer:
                 return self._err(req_id, JSONRPC_INTERNAL_ERROR, str(exc))
 
             is_error = status >= 400 or not body.get("ok", status < 400)
-            text = json.dumps(body, indent=2, sort_keys=False)
+            try:
+                text = _json_dumps_strict(body, indent=2, sort_keys=False)
+            except (TypeError, ValueError) as exc:
+                return self._err(req_id, JSONRPC_INTERNAL_ERROR, f"Non-JSON-compliant tool response: {exc}")
             return self._ok(
                 req_id,
                 {
@@ -870,7 +1039,7 @@ class CgsMcpServer:
             return self._ok(
                 req_id,
                 {
-                    "content": [{"type": "text", "text": json.dumps(blocked_body, indent=2, sort_keys=False)}],
+                    "content": [{"type": "text", "text": _json_dumps_strict(blocked_body, indent=2, sort_keys=False)}],
                     "isError": True,
                     "structuredContent": blocked_body,
                 },
@@ -967,6 +1136,42 @@ class CgsMcpServer:
                         payload[k] = v
             else:
                 payload = dict(arguments)
+            if tool_name == "halosight_jwst_nebular_analyze":
+                # Translate legacy `preset` alias -> backend `preset_id` so callers never silently fall back.
+                if "preset" in payload:
+                    alias_preset = payload.pop("preset")
+                    if "preset_id" not in payload and alias_preset is not None:
+                        payload["preset_id"] = alias_preset
+            elif tool_name == "halosight_camels_export":
+                fmt = payload.get("format")
+                if fmt is not None:
+                    if not isinstance(fmt, str) or fmt.strip().lower() not in _CAMELS_EXPORT_FORMATS:
+                        return self._err(
+                            req_id,
+                            JSONRPC_INVALID_PARAMS,
+                            f"halosight_camels_export unsupported format {fmt!r} (expected csv or latex)",
+                        )
+            elif tool_name == "halosight_maps_panel_grid":
+                panels = payload.get("panels")
+                if not isinstance(panels, list) or not panels:
+                    return self._err(
+                        req_id,
+                        JSONRPC_INVALID_PARAMS,
+                        "halosight_maps_panel_grid requires a non-empty 'panels' list",
+                    )
+                for idx, item in enumerate(panels):
+                    valid_str = isinstance(item, str) and bool(item.strip())
+                    valid_obj = (
+                        isinstance(item, dict)
+                        and isinstance(item.get("field"), str)
+                        and bool(item["field"].strip())
+                    )
+                    if not (valid_str or valid_obj):
+                        return self._err(
+                            req_id,
+                            JSONRPC_INVALID_PARAMS,
+                            f"halosight_maps_panel_grid 'panels[{idx}]' must be a non-empty field name or object with 'field'",
+                        )
             http_method = "POST"
             path = endpoint_map[tool_name]
         elif tool_name == "halosight_jwst_nebular_presets":
@@ -1000,7 +1205,10 @@ class CgsMcpServer:
             return self._err(req_id, JSONRPC_INTERNAL_ERROR, str(exc))
 
         is_error = status >= 400 or (isinstance(body, dict) and body.get("ok") is False)
-        text = json.dumps(body, indent=2, sort_keys=False)
+        try:
+            text = _json_dumps_strict(body, indent=2, sort_keys=False)
+        except (TypeError, ValueError) as exc:
+            return self._err(req_id, JSONRPC_INTERNAL_ERROR, f"Non-JSON-compliant bridge response: {exc}")
         return self._ok(
             req_id,
             {
@@ -1019,10 +1227,10 @@ class CgsMcpServer:
             if not line:
                 continue
             try:
-                msg = json.loads(line)
-            except json.JSONDecodeError as exc:
+                msg = json.loads(line, parse_constant=_reject_non_finite_json_constant)
+            except (json.JSONDecodeError, ValueError) as exc:
                 resp = self._err(None, JSONRPC_PARSE_ERROR, f"Parse error: {exc}")
-                out_stream.write(json.dumps(resp) + "\n")
+                out_stream.write(_json_dumps_strict(resp) + "\n")
                 out_stream.flush()
                 continue
             try:
@@ -1031,7 +1239,14 @@ class CgsMcpServer:
                 req_id = msg.get("id") if isinstance(msg, dict) else None
                 resp = self._err(req_id, JSONRPC_INTERNAL_ERROR, f"Internal MCP server error: {exc}")
             if resp is not None:
-                out_stream.write(json.dumps(resp) + "\n")
+                try:
+                    encoded = _json_dumps_strict(resp)
+                except (TypeError, ValueError) as exc:
+                    req_id = msg.get("id") if isinstance(msg, dict) else None
+                    encoded = _json_dumps_strict(
+                        self._err(req_id, JSONRPC_INTERNAL_ERROR, f"Response serialization error: {exc}")
+                    )
+                out_stream.write(encoded + "\n")
                 out_stream.flush()
         return 0
 

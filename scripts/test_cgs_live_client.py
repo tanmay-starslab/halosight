@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for Cosmic Gas Studio Python SDK v2 (`scripts/cgs_live_client.py`).
+"""Unit tests for HaloSight Python SDK v2 (`scripts/cgs_live_client.py`).
 
 Compatible with both `python3 -m unittest scripts/test_cgs_live_client.py` and `pytest`.
 """
@@ -406,7 +406,7 @@ class TestCgsClientV2(unittest.TestCase):
             (self.client.obs_archive_catalog(), "GET", "/api/obs-archive/catalog"),
             (self.client.obs_archive_fetch(target_id="cos-halos-01"), "POST", "/api/obs-archive/fetch"),
             (self.client.jwst_nebular_presets(), "GET", "/api/jwst-nebular/presets"),
-            (self.client.jwst_nebular_analyze(preset="ceers_z8"), "POST", "/api/jwst-nebular/analyze"),
+            (self.client.jwst_nebular_analyze(preset_id="ceers_z8"), "POST", "/api/jwst-nebular/analyze"),
             (self.client.maps_render(field="nH", n_pix=64), "POST", "/api/maps/render"),
             (self.client.maps_panel_grid(panels=["nH", "T"]), "POST", "/api/maps/panel-grid"),
             (self.client.reionization_analyze(), "POST", "/api/reionization/analyze"),
@@ -461,6 +461,67 @@ class TestCgsClientV2(unittest.TestCase):
         self.assertEqual(json.loads(raw_maps_fits.decode("utf-8"))["path"], "/api/maps/fits")
         self.assertEqual(json.loads(raw_2d.decode("utf-8"))["path"], "/api/export/fits-2d")
         self.assertEqual(json.loads(raw_cube.decode("utf-8"))["path"], "/api/export/fits-cube")
+
+    def test_w63_hardening_branding_ipv6_nan_ws_cleanup_notifications_and_timeout(self) -> None:
+        import collections
+        import ssl
+
+        # 1. HaloSight branding and backward-compatible alias
+        self.assertIs(cgs_live_client.CosmicGasLiveClient, cgs_live_client.HaloSightLiveClient)
+        self.assertTrue(issubclass(CgsClient, cgs_live_client.HaloSightLiveClient))
+
+        # 2. Bounded notifications deque
+        self.assertIsInstance(self.client.notifications, collections.deque)
+        self.assertEqual(self.client.notifications.maxlen, cgs_live_client.MAX_NOTIFICATIONS)
+
+        # 3. IPv6 bracketing and base path preservation
+        c_v6 = CgsClient("http://[::1]:8790")
+        self.assertEqual(c_v6.base_url, "http://[::1]:8790")
+        self.assertEqual(c_v6.url, "ws://[::1]:8790/ws/live")
+
+        c_prefix = CgsClient("https://proxy.example.org:8443/halosight")
+        self.assertEqual(c_prefix.base_url, "https://proxy.example.org:8443/halosight")
+        self.assertEqual(c_prefix.url, "wss://proxy.example.org:8443/halosight/ws/live")
+
+        # 4. Timeout validation
+        for bad_t in (0, -1.0, float("nan"), float("inf"), True):
+            with self.assertRaises(ValueError):
+                CgsClient("http://127.0.0.1:8790", timeout=bad_t)  # type: ignore[arg-type]
+
+        # 5. NaN/Infinity rejected in JSON serialization
+        with self.assertRaises(ValueError):
+            self.client._http_json("POST", "/api/test", {"x": float("nan")})
+        with self.assertRaises(ValueError):
+            self.client._http_bytes("POST", "/api/test", {"x": float("inf")})
+
+        # 6. Legacy preset alias translates to preset_id
+        res = self.client.jwst_nebular_analyze(preset="ceers_z8")
+        self.assertEqual(res["echo"], {"preset_id": "ceers_z8"})
+
+        # 7. _MinimalWebSocket.connect() closes socket on handshake failure
+        fake_sock = mock.MagicMock()
+        fake_sock.recv.return_value = b""  # EOF during handshake
+        ws = _MinimalWebSocket("ws://127.0.0.1:8790/ws/live")
+        with mock.patch("socket.create_connection", return_value=fake_sock):
+            with self.assertRaises(ConnectionError):
+                ws.connect()
+        fake_sock.close.assert_called_once()
+        self.assertIsNone(ws._sock)
+
+        # 8. rpc() closes and resets _ws on transport or JSON decode errors
+        c_rpc = CgsClient("ws://127.0.0.1:8790/ws/live")
+        fake_ws = mock.MagicMock()
+        fake_ws.recv_text.return_value = "not-json"
+        c_rpc._ws = fake_ws
+        with self.assertRaises(json.JSONDecodeError):
+            c_rpc.rpc("get_state")
+        fake_ws.close.assert_called_once()
+        self.assertIsNone(c_rpc._ws)
+
+        # 9. Custom ssl_context accepted
+        ctx = ssl.create_default_context()
+        c_tls = CgsClient("https://127.0.0.1:8790", ssl_context=ctx, max_retries=1, retry_backoff_s=0.0)
+        self.assertIs(c_tls._ssl_context, ctx)
 
 
 if __name__ == "__main__":
