@@ -1,5 +1,5 @@
 [package]
-name = "cosmic-gas-studio-desktop"
+name = "halosight-desktop"
 version = "0.6.0"
 edition = "2021"
 license = "MIT"

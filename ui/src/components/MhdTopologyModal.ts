@@ -1317,11 +1317,18 @@ export class MhdTopologyModal {
     ctx.fillRect(0, 0, w, h);
 
     const turb = this.data?.turbulence;
-    if (!turb || turb.bins.length < 2) {
+    if (!turb) {
       ctx.fillStyle = th.textMuted;
       ctx.font = `12px ${UI_SANS}`;
       ctx.textAlign = 'center';
       ctx.fillText('Computing 3D FFT MHD power spectra...', w / 2, h / 2);
+      return;
+    }
+    if (turb.bins.length < 2) {
+      ctx.fillStyle = th.textMuted;
+      ctx.font = `12px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('No 3D FFT MHD power spectrum bins available', w / 2, h / 2);
       return;
     }
 
@@ -1351,6 +1358,13 @@ export class MhdTopologyModal {
       if (b.e_k_sol > 0) allVals.push(Math.log10(b.e_k_sol / ekPeak));
       if (b.e_k_comp > 0) allVals.push(Math.log10(b.e_k_comp / ekPeak));
       if (b.e_b > 0) allVals.push(Math.log10((b.e_b * ebScale) / ekPeak));
+    }
+    if (allVals.length === 0) {
+      ctx.fillStyle = th.textMuted;
+      ctx.font = `12px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('No positive MHD spectral energy in current volume', w / 2, h / 2);
+      return;
     }
     const lyMax = Math.max(0.25, Math.ceil(Math.max(...allVals) * 2) / 2);
     const lyMin = Math.max(-4.5, Math.floor(Math.min(...allVals) * 2) / 2 - 0.25);

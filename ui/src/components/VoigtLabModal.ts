@@ -866,6 +866,12 @@ export class VoigtLabModal {
   private jointDoublet = true;
   private clickToPlace = false;
   private fitting = false;
+  private spectrumReqSeq = 0;
+  private spectrumAbortCtrl: AbortController | null = null;
+  private aodReqSeq = 0;
+  private aodAbortCtrl: AbortController | null = null;
+  private lineIdReqSeq = 0;
+  private lineIdAbortCtrl: AbortController | null = null;
 
   private spectrum: LoadedSpectrumData | null = null;
   private components: ComponentRowState[] = [];
@@ -877,8 +883,6 @@ export class VoigtLabModal {
   private draggingCompIdx: number | null = null;
   private hoverVel: number | null = null;
   private lineIdTimer: number | null = null;
-  private lineIdAbort: AbortController | null = null;
-  private lineIdSeq = 0;
   private pendingPointerEv: PointerEvent | null = null;
   private readonly pointerMoveScheduler: RafScheduler;
   private wrapCssW = 0;
@@ -1389,6 +1393,19 @@ export class VoigtLabModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.spectrumAbortCtrl?.abort();
+    this.spectrumAbortCtrl = null;
+    this.spectrumReqSeq++;
+    this.aodAbortCtrl?.abort();
+    this.aodAbortCtrl = null;
+    this.aodReqSeq++;
+    if (this.lineIdTimer !== null) {
+      window.clearTimeout(this.lineIdTimer);
+      this.lineIdTimer = null;
+    }
+    this.lineIdAbortCtrl?.abort();
+    this.lineIdAbortCtrl = null;
+    this.lineIdReqSeq++;
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -1416,20 +1433,36 @@ export class VoigtLabModal {
   }
 
   private async loadDemoPreset(preset: 'demo_cos_ovi' | 'demo_hires_mgii'): Promise<void> {
+    this.spectrumAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.spectrumAbortCtrl = ctrl;
+    const seq = ++this.spectrumReqSeq;
+    const isCurrent = () => seq === this.spectrumReqSeq && !ctrl.signal.aborted;
+
     this.setStatus('Loading benchmark doublet…', 'warn');
     try {
       const resp = await fetch(`${API_BASE}/api/voigt/parse-spectrum`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ preset }),
+        signal: ctrl.signal,
       });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!isCurrent()) return;
+      if (!resp.ok) {
+        const err = (await resp.json().catch(() => null)) as { error?: string } | null;
+        if (!isCurrent()) return;
+        throw new Error(err?.error ?? `HTTP ${resp.status}`);
+      }
       const data = (await resp.json()) as LoadedSpectrumData;
+      if (!isCurrent()) return;
       this.applyLoadedSpectrum(data);
       this.setStatus(`Loaded ${data.object_name}`, 'ok');
     } catch (err) {
+      if (!isCurrent()) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus(`Load error: ${msg}`, 'warn');
+    } finally {
+      if (this.spectrumAbortCtrl === ctrl) this.spectrumAbortCtrl = null;
     }
   }
 
@@ -1656,6 +1689,12 @@ export class VoigtLabModal {
 
   private async runAod(): Promise<void> {
     if (!this.spectrum) return;
+    this.aodAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.aodAbortCtrl = ctrl;
+    const seq = ++this.aodReqSeq;
+    const isCurrent = () => seq === this.aodReqSeq && !ctrl.signal.aborted;
+
     const vMin = this.spectrum.vel_kms[0] ?? -200;
     const vMax = this.spectrum.vel_kms[this.spectrum.vel_kms.length - 1] ?? 200;
     const body: Record<string, unknown> = {
@@ -1688,14 +1727,26 @@ export class VoigtLabModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+        signal: ctrl.signal,
       });
-      if (!resp.ok) return;
-      this.aodResult = (await resp.json()) as AodApiResponse;
+      if (!isCurrent()) return;
+      if (!resp.ok) {
+        const err = (await resp.json().catch(() => null)) as { error?: string } | null;
+        if (!isCurrent()) return;
+        throw new Error(err?.error ?? `HTTP ${resp.status}`);
+      }
+      const result = (await resp.json()) as AodApiResponse;
+      if (!isCurrent()) return;
+      this.aodResult = result;
       this.updateCanvasHeader();
       this.renderSummary();
       this.drawCanvas();
-    } catch {
-      // Ignore transient network errors
+    } catch (err) {
+      if (!isCurrent()) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setStatus(`AOD error: ${msg}`, 'warn');
+    } finally {
+      if (this.aodAbortCtrl === ctrl) this.aodAbortCtrl = null;
     }
   }
 
@@ -1703,6 +1754,9 @@ export class VoigtLabModal {
     if (this.lineIdTimer !== null) {
       window.clearTimeout(this.lineIdTimer);
     }
+    this.lineIdAbortCtrl?.abort();
+    this.lineIdAbortCtrl = null;
+    this.lineIdReqSeq++;
     this.lineIdTimer = window.setTimeout(() => {
       this.lineIdTimer = null;
       void this.runLineIdQuery();
@@ -1710,25 +1764,32 @@ export class VoigtLabModal {
   }
 
   private async runLineIdQuery(): Promise<void> {
-    const seq = ++this.lineIdSeq;
-    this.lineIdAbort?.abort();
     const obsW = Number(this.lineWaveInputEl.value);
     const z = Number(this.lineZInputEl.value) || 0;
     const tol = Math.max(0.2, Number(this.lineTolInputEl.value) || 8.0);
+    this.lineIdAbortCtrl?.abort();
+    this.lineIdAbortCtrl = null;
+    const seq = ++this.lineIdReqSeq;
+
     if (!Number.isFinite(obsW) || obsW <= 0) {
-      this.lineIdAbort = null;
       this.lineResultsBodyEl.innerHTML =
         '<tr><td colspan="5" style="color:var(--text-muted)">Enter observed wavelength</td></tr>';
       return;
     }
-    const controller = new AbortController();
-    this.lineIdAbort = controller;
+    const ctrl = new AbortController();
+    this.lineIdAbortCtrl = ctrl;
+    const isCurrent = () => seq === this.lineIdReqSeq && !ctrl.signal.aborted;
     try {
       const url = `${API_BASE}/api/voigt/line-catalog?obs_wave_a=${encodeURIComponent(obsW)}&z=${encodeURIComponent(z)}&tol_a=${encodeURIComponent(tol)}`;
-      const resp = await fetch(url, { signal: controller.signal });
-      if (!resp.ok || seq !== this.lineIdSeq) return;
+      const resp = await fetch(url, { signal: ctrl.signal });
+      if (!isCurrent()) return;
+      if (!resp.ok) {
+        const err = (await resp.json().catch(() => null)) as { error?: string } | null;
+        if (!isCurrent()) return;
+        throw new Error(err?.error ?? `HTTP ${resp.status}`);
+      }
       const json = (await resp.json()) as { matches?: LineIdMatch[] };
-      if (seq !== this.lineIdSeq) return;
+      if (!isCurrent()) return;
       const matches = (json.matches ?? []).slice(0, 6);
       if (matches.length === 0) {
         this.lineResultsBodyEl.innerHTML =
@@ -1749,12 +1810,11 @@ export class VoigtLabModal {
         )
         .join('');
     } catch (err) {
-      if ((err as Error)?.name === 'AbortError') return;
-      // Ignore transient network errors
+      if (!isCurrent()) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.lineResultsBodyEl.innerHTML = `<tr><td colspan="5" style="color:var(--red,#ef4444);">Line ID error: ${escapeHtml(msg)}</td></tr>`;
     } finally {
-      if (this.lineIdAbort === controller) {
-        this.lineIdAbort = null;
-      }
+      if (this.lineIdAbortCtrl === ctrl) this.lineIdAbortCtrl = null;
     }
   }
 
@@ -1768,6 +1828,12 @@ export class VoigtLabModal {
       );
       return;
     }
+    this.spectrumAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.spectrumAbortCtrl = ctrl;
+    const seq = ++this.spectrumReqSeq;
+    const isCurrent = () => seq === this.spectrumReqSeq && !ctrl.signal.aborted;
+
     this.setStatus(`Parsing ${file.name}…`, 'warn');
     const isFits = /\.(fits|fit|fts)$/i.test(file.name);
     const lam = Number(this.uploadLamInputEl.value);
@@ -1781,10 +1847,12 @@ export class VoigtLabModal {
     try {
       if (isFits) {
         const buf = await file.arrayBuffer();
+        if (!isCurrent()) return;
         const bytes = new Uint8Array(buf);
         payload.fits_base64 = encodeBytesToBase64(bytes);
       } else {
         const text = await file.text();
+        if (!isCurrent()) return;
         payload.text = text;
       }
 
@@ -1792,12 +1860,16 @@ export class VoigtLabModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: ctrl.signal,
       });
+      if (!isCurrent()) return;
       if (!resp.ok) {
-        const err = (await resp.json().catch(() => ({}))) as { error?: string };
-        throw new Error(err.error ?? `HTTP ${resp.status}`);
+        const err = (await resp.json().catch(() => null)) as { error?: string } | null;
+        if (!isCurrent()) return;
+        throw new Error(err?.error ?? `HTTP ${resp.status}`);
       }
       const parsed = (await resp.json()) as LoadedSpectrumData;
+      if (!isCurrent()) return;
       const opt = this.sourceSelEl.querySelector<HTMLOptionElement>('option[value="uploaded"]');
       if (opt) {
         opt.disabled = false;
@@ -1808,17 +1880,28 @@ export class VoigtLabModal {
       this.setStatus(`Uploaded ${file.name} (${parsed.vel_kms.length} px)`, 'ok');
       this.opts.onNotify?.('Loaded 1D spectrum', file.name);
     } catch (err) {
+      if (!isCurrent()) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus(`Upload failed: ${msg}`, 'warn');
+    } finally {
+      if (this.spectrumAbortCtrl === ctrl) this.spectrumAbortCtrl = null;
     }
   }
 
   private async applyContinuumSpline(resetFlat: boolean): Promise<void> {
     if (!this.spectrum) return;
+    const targetSpectrum = this.spectrum;
+    this.spectrumAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.spectrumAbortCtrl = ctrl;
+    const seq = ++this.spectrumReqSeq;
+    const isCurrent = () =>
+      seq === this.spectrumReqSeq && !ctrl.signal.aborted && this.spectrum === targetSpectrum;
+
     const nodes = resetFlat
       ? [
-          { x: this.spectrum.vel_kms[0] ?? -200, y: 1.0 },
-          { x: this.spectrum.vel_kms[this.spectrum.vel_kms.length - 1] ?? 200, y: 1.0 },
+          { x: targetSpectrum.vel_kms[0] ?? -200, y: 1.0 },
+          { x: targetSpectrum.vel_kms[targetSpectrum.vel_kms.length - 1] ?? 200, y: 1.0 },
         ]
       : this.continuumNodes;
 
@@ -1827,27 +1910,38 @@ export class VoigtLabModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          vel_kms: this.spectrum.vel_kms,
-          flux_raw: this.spectrum.flux_raw,
-          flux_err: this.spectrum.flux_err,
+          vel_kms: targetSpectrum.vel_kms,
+          flux_raw: targetSpectrum.flux_raw,
+          flux_err: targetSpectrum.flux_err,
           continuum_nodes: nodes,
         }),
+        signal: ctrl.signal,
       });
-      if (!resp.ok) return;
+      if (!isCurrent()) return;
+      if (!resp.ok) {
+        const err = (await resp.json().catch(() => null)) as { error?: string } | null;
+        if (!isCurrent()) return;
+        throw new Error(err?.error ?? `HTTP ${resp.status}`);
+      }
       const norm = (await resp.json()) as {
         continuum: number[];
         flux_norm: number[];
         err_norm: number[];
       };
-      this.spectrum.continuum = norm.continuum;
-      this.spectrum.flux_norm = norm.flux_norm;
-      this.spectrum.flux_err = norm.err_norm;
+      if (!isCurrent()) return;
+      targetSpectrum.continuum = norm.continuum;
+      targetSpectrum.flux_norm = norm.flux_norm;
+      targetSpectrum.flux_err = norm.err_norm;
       this.fitResult = null;
       this.setStatus(resetFlat ? 'Reset flat continuum (1.0)' : 'Applied PCHIP continuum spline', 'ok');
       void this.runAod();
       this.drawCanvas();
-    } catch {
-      // Ignore
+    } catch (err) {
+      if (!isCurrent()) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setStatus(`Continuum update failed: ${msg}`, 'warn');
+    } finally {
+      if (this.spectrumAbortCtrl === ctrl) this.spectrumAbortCtrl = null;
     }
   }
 
@@ -2816,8 +2910,9 @@ export class VoigtLabModal {
       window.clearTimeout(this.lineIdTimer);
       this.lineIdTimer = null;
     }
-    this.lineIdAbort?.abort();
-    this.lineIdAbort = null;
+    this.lineIdAbortCtrl?.abort();
+    this.lineIdAbortCtrl = null;
+    this.lineIdReqSeq++;
     window.removeEventListener('pointerup', this.onWindowPointerUp);
     window.removeEventListener('keydown', this.onWindowKeyDown);
     this.focusTrap.destroy();

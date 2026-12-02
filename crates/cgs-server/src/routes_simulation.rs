@@ -1,7 +1,7 @@
 //! Simulation & snapshot inspection, generalized HDF5/FITS loading bridge,
 //! subvolume streaming, and Monte Carlo sightline survey handlers.
 
-use crate::{routes_spectra::resolve_ionization_model, AppState, LoadedSnapshot};
+use crate::{routes_spectra::resolve_ionization_model, AppState};
 use axum::{
     extract::{Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -23,7 +23,6 @@ use cgs_core::{
     },
     frame::{solve_galaxy_frame, FrameOpts, FrameTracer, GalaxyFrame},
     ionization::{IonId, ALL_IONS},
-    raycast::SpatialIndex,
     snapshot::{GasSnapshot, SimFormat, SnapshotMeta},
     survey::{
         cast_sightline_survey, cast_survey_absorber_catalog, format_absorber_catalog_csv,
@@ -1707,19 +1706,16 @@ pub(crate) async fn simulation_recenter_handler(
     let opts = FrameOpts { center_kpc: req.center, radius_kpc: req.radius_kpc, tracer: req.tracer };
     let state_clone = state.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let expected_version = loaded.version;
         let frame = solve_galaxy_frame(&loaded.snapshot, &opts).ok_or(StatusCode::BAD_REQUEST)?;
-        let mut snapshot = loaded.snapshot.clone();
-        snapshot.apply_frame(&frame);
-        let meta = snapshot.meta.clone();
-        let index = SpatialIndex::build(&snapshot);
-        let entry = Arc::new(LoadedSnapshot {
-            snapshot,
-            index,
-            source: loaded.source.clone(),
-            version: 0,
-        });
+        // Drop our local Arc clone BEFORE recentering so `recenter_loaded_snapshot_if_version`
+        // sees `Arc::strong_count == 1` when no concurrent reader is active and mutates in-place
+        // without deep-cloning the multi-million-cell GasSnapshot.
+        drop(loaded);
         // A snapshot opened while we solved wins; never overwrite it with the stale re-frame.
-        state_clone.replace_loaded_snapshot_if(&loaded, entry).ok_or(StatusCode::CONFLICT)?;
+        let (meta, _) = state_clone
+            .recenter_loaded_snapshot_if_version(expected_version, &frame)
+            .ok_or(StatusCode::CONFLICT)?;
         Ok(RecenterResponse { frame, meta })
     })
     .await;
