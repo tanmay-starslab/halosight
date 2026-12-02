@@ -867,4 +867,136 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
       }
     }
   });
+
+  it('portals/shared/js/tips.js initTips(doc) is a strict no-op when unified tooltip is active (zero #tip nodes, zero listeners)', async () => {
+    const tipsPath = resolve(process.cwd(), '..', 'portals', 'shared', 'js', 'tips.js');
+    const tipsMod = (await import(`file://${tipsPath}`)) as {
+      initTips: (doc?: unknown) => {
+        show: (...args: unknown[]) => void;
+        hide: () => void;
+        readonly current: unknown;
+        el: unknown;
+      };
+    };
+
+    const makeFakeDoc = (opts: {
+      hasAttr?: boolean;
+      hasUnifiedNode?: boolean;
+      strayTipCount?: number;
+    }) => {
+      let createdTip = 0;
+      let listenerCount = 0;
+      let removedStray = 0;
+      const strayNodes = Array.from({ length: opts.strayTipCount ?? 0 }, () => ({
+        remove: () => {
+          removedStray++;
+        },
+      }));
+      return {
+        documentElement: {
+          hasAttribute: (name: string) =>
+            Boolean(opts.hasAttr && name === 'data-cgs-unified-tooltip'),
+        },
+        body: {
+          append: () => {
+            createdTip++;
+          },
+        },
+        defaultView: {
+          addEventListener: () => {
+            listenerCount++;
+          },
+        },
+        createElement: () => {
+          createdTip++;
+          return {};
+        },
+        addEventListener: () => {
+          listenerCount++;
+        },
+        querySelector: (sel: string) => {
+          if (
+            opts.hasUnifiedNode &&
+            (sel.includes('[data-cgs-tooltip]') ||
+              sel.includes('#cgs-v3d-unified-tooltip') ||
+              sel.includes('#cgs-unified-tooltip'))
+          ) {
+            return { id: 'cgs-v3d-unified-tooltip' };
+          }
+          return null;
+        },
+        querySelectorAll: (sel: string) => {
+          if (sel.includes('#tip') || sel.includes('.tip')) {
+            return strayNodes;
+          }
+          return [];
+        },
+        get stats() {
+          return { createdTip, listenerCount, removedStray };
+        },
+      };
+    };
+
+    // Case 1: documentElement carries data-cgs-unified-tooltip="1" (plus stray #tip cleanup)
+    const docByAttr = makeFakeDoc({ hasAttr: true, strayTipCount: 2 });
+    const api1 = tipsMod.initTips(docByAttr);
+    assert.equal(api1.el, null, 'initTips must not create #tip when data-cgs-unified-tooltip is set');
+    assert.equal(api1.current, null);
+    api1.show();
+    api1.hide();
+    assert.equal(docByAttr.stats.createdTip, 0, 'zero legacy #tip nodes created');
+    assert.equal(docByAttr.stats.listenerCount, 0, 'zero legacy tooltip listeners attached');
+    assert.equal(docByAttr.stats.removedStray, 2, 'stray #tip elements must be removed');
+
+    // Case 2: document already contains [data-cgs-tooltip] / #cgs-v3d-unified-tooltip
+    const docByNode = makeFakeDoc({ hasUnifiedNode: true, strayTipCount: 1 });
+    const api2 = tipsMod.initTips(docByNode);
+    assert.equal(api2.el, null, 'initTips must not create #tip when unified tooltip node exists');
+    assert.equal(docByNode.stats.createdTip, 0);
+    assert.equal(docByNode.stats.listenerCount, 0);
+    assert.equal(docByNode.stats.removedStray, 1);
+  });
+
+  it('portals/unified3d/index.html enforces single unified tooltip, suppresses legacy #tip.tip, resolves label controls, and syncs tooltipShowDetails', () => {
+    const unified3dPath = resolve(process.cwd(), '..', 'portals', 'unified3d', 'index.html');
+    const html = readFileSync(unified3dPath, 'utf8');
+
+    assert.match(
+      html,
+      /document\.documentElement\.setAttribute\(["']data-cgs-unified-tooltip["'],\s*["']1["']\)/,
+      'unified3d/index.html must set data-cgs-unified-tooltip="1" before viewer3d.mount',
+    );
+    assert.match(
+      html,
+      /#tip\.tip,\s*\.tip\[role="tooltip"\]\s*\{[^}]*display:\s*none\s*!important;[^}]*visibility:\s*hidden\s*!important;[^}]*pointer-events:\s*none\s*!important;/s,
+      'unified3d/index.html must defensively hide legacy #tip.tip and .tip[role="tooltip"] via CSS',
+    );
+    assert.match(
+      html,
+      /querySelectorAll\(["']#tip,\s*\.tip\[role='tooltip'\]["']\)/,
+      'unified3d/index.html must remove any stray #tip elements on boot',
+    );
+    assert.match(
+      html,
+      /tooltipShowDetails/,
+      'unified3d/index.html must support and sync tooltipShowDetails',
+    );
+    assert.match(
+      html,
+      /target\.closest\(["']label["']\)/,
+      'findV3dTooltipAnchor must resolve <label> hover targets to their associated control',
+    );
+    assert.match(
+      html,
+      /findV3dTooltipAnchor\(e\.target\)\s*===\s*v3dTipAnchor/,
+      'pointerout must hide tooltip when leaving a <label> that resolved to v3dTipAnchor',
+    );
+
+    const payload = settingsStore.getIframeSyncPayload();
+    assert.equal(
+      typeof payload.tooltipShowDetails,
+      'boolean',
+      'settingsStore.getIframeSyncPayload() must include tooltipShowDetails',
+    );
+  });
 });
