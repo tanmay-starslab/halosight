@@ -81,7 +81,7 @@ export interface ToolkitDeckContext {
   fitsPath?: string;
 }
 
-export const PLANNED_TOOLKIT_CAPACITY = 40;
+export const PLANNED_TOOLKIT_CAPACITY = 48;
 
 export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   {
@@ -983,6 +983,44 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     ],
   },
   {
+    id: 'rbcodes',
+    name: 'rbcodes',
+    domain: 'absorption-lines',
+    domainLabel: 'CGM Absorption Spectroscopy',
+    summary:
+      'Interactive Legendre/Chebyshev continuum fitting with sigma-clipping, velocity-window equivalent width W_r, AODM log10 N, centroid velocity, and v_90 kinematics.',
+    citation: 'Bordoloi et al. (2022), rongmon/rbcodes; Savage & Sembach (1991), ApJ, 379, 245',
+    bibtex: `@misc{Bordoloi2022rbcodes,
+  author       = {Bordoloi, Rongmon and Clark, Andrew and Tejos, Nicolas},
+  title        = {rbcodes: Python tools for absorption line spectroscopy of the CGM and IGM},
+  howpublished = {GitHub Repository, \\url{https://github.com/rongmon/rbcodes}},
+  year         = {2022}
+}`,
+    nativeEngineLabel: 'Instant Rust rbcodes Engine',
+    externalCodeName: 'rongmon/rbcodes',
+    installCmd: 'pip install git+https://github.com/rongmon/rbcodes.git',
+    canonicalDeckFilename: 'run_rbcodes.py',
+    supportsPopout: true,
+    deepLinkLabId: 'rbcodes',
+    keywords: [
+      'rbcodes',
+      'rb_spec',
+      'bordoloi',
+      'continuum',
+      'legendre',
+      'chebyshev',
+      'aodm',
+      'equivalent width',
+      'v90',
+      'cos',
+      'hires',
+      'uves',
+      'muse',
+      'jwst',
+      'cgm',
+    ],
+  },
+  {
     id: 'msaexp',
     name: 'msaexp (JWST NIRSpec MSA)',
     domain: 'synthetic-spectra',
@@ -1151,6 +1189,46 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
       'ifu',
       'escape fraction',
       'cgm halo',
+    ],
+  },
+  {
+    id: 'galapy',
+    name: 'GalaPy',
+    domain: 'sed-sps',
+    domainLabel: 'Panchromatic UV-to-Radio SED Modeling',
+    summary:
+      'In-situ, delayed-exponential, and log-normal SFHs with two-component Charlot & Fall (2000) birth-cloud + diffuse ISM dust attenuation, energy-balanced MBB + PAH FIR/sub-mm re-emission, and free-free + synchrotron radio continuum.',
+    citation: 'Ronconi et al. (2024), A&A, 688, A118; Charlot & Fall (2000), ApJ, 539, 718; Pantoni et al. (2019), ApJ, 880, 129',
+    bibtex: `@article{Ronconi2024galapy,
+  author  = {{Ronconi}, Tommaso and {Lapi}, Andrea and {Torsello}, Marco and {Bressan}, Alessandro and {Pantoni}, Lara and {Boco}, Lorenzo},
+  title   = {{GalaPy: A highly optimised C++/Python spectral modelling tool for galaxies}},
+  journal = {Astronomy \\& Astrophysics},
+  year    = {2024},
+  volume  = {688},
+  pages   = {A118},
+  doi     = {10.1051/0004-6361/202348241}
+}`,
+    nativeEngineLabel: 'Instant Rust Panchromatic SED & Dust Core',
+    externalCodeName: 'TommasoRonconi/galapy + Astropy',
+    installCmd: 'pip install galapy-fit astropy',
+    canonicalDeckFilename: 'run_galapy.py',
+    supportsPopout: true,
+    deepLinkLabId: 'galapy',
+    keywords: [
+      'galapy',
+      'panchromatic',
+      'sed',
+      'charlot fall',
+      'birth cloud',
+      'diffuse ism',
+      'energy balance',
+      'modified blackbody',
+      'pah',
+      'synchrotron',
+      'free-free',
+      'radio',
+      'dsfg',
+      'sub-mm',
     ],
   },
   {
@@ -1569,6 +1647,14 @@ export function generateCanonicalDeckPreview(
         `# Integrate orbit & Staeckel actions via galpy.actionAngle.actionAngleStaeckel`,
       ].join('\n');
 
+    case 'galapy':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `from galapy.Galaxy import GXY`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `gxy = GXY(age=4.5e8, redshift=${z.toFixed(4)}, sfh={"model": "insitu"}, synchrotron=True)`,
+        `wl_obs, fnu_mjy = gxy.wl(obs=True), gxy.get_SED()`,
+      ].join('\n');
     case 'galax':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,

@@ -94,6 +94,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "enzo-grackle",
     "galax",
     "galfit",
+    "galapy",
     "galpy-gala",
     "gizmo-fire",
     "halotools",
@@ -112,6 +113,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "radex",
     "ramses",
     "rascas",
+    "rbcodes",
     "rebound",
     "rockstar",
     "skirt",
@@ -1272,6 +1274,34 @@ class CgsClient:
         """Run a HaloSight dual-engine toolkit (`POST /api/toolkits/{toolkit_id}/run`)."""
         slug = validate_toolkit_id(toolkit_id)
         return self._request_json("POST", f"/api/toolkits/{slug}/run", dict(payload) if payload is not None else {})
+
+    def galapy_status(self) -> dict[str, Any]:
+        """Check Dual-Engine GalaPy availability (`GET /api/toolkits/galapy/status`)."""
+        return self.toolkit_status("galapy")
+
+    def run_galapy(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine GalaPy panchromatic UV-to-radio SED synthesis (`POST /api/toolkits/galapy/run`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("galapy", body)
+
+    def rbcodes_status(self) -> dict[str, Any]:
+        """Query Dual-Engine rbcodes CGM spectroscopy bridge status (`GET /api/toolkits/rbcodes/status`)."""
+        return self.toolkit_status("rbcodes")
+
+    def rbcodes_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine rbcodes continuum fitting, W_r, AODM log N, and v_90 kinematics."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("rbcodes", body)
 
     def galax_status(self) -> dict[str, Any]:
         """Query Dual-Engine galax (GalacticDynamics/galax) status (`GET /api/toolkits/galax/status`)."""

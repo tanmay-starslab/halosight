@@ -379,7 +379,10 @@ class TestCgsClientV2(unittest.TestCase):
         self.assertNotIn("exposure_ks", echo_xr)
 
     def test_parity_wrappers_toolkits_ai_maps_camels_obs_jwst_and_waves_59b_65b(self) -> None:
-        self.assertEqual(len(cgs_live_client.CANONICAL_TOOLKIT_SLUGS), 39)
+        self.assertEqual(len(cgs_live_client.CANONICAL_TOOLKIT_SLUGS), 41)
+        self.assertIn("galapy", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)
+        self.assertIn("rascas", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)
+        self.assertIn("rbcodes", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)
         self.assertIn("galax", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)
         self.assertIn("halox", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)
         self.assertIn("pyigm", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)

@@ -39,10 +39,12 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'mesa',
   'msaexp',
   'swift',
+  'rbcodes',
   'pyigm',
   'pianistpy',
   'linetools',
   'rascas',
+  'galapy',
   'thor',
 ] as const;
 
@@ -146,6 +148,8 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   emcee_dynesty: 'emcee-dynesty',
   emcee: 'emcee-dynesty',
   dynesty: 'emcee-dynesty',
+  'rbcodes-toolkit': 'rbcodes',
+  rb_spec: 'rbcodes',
   'pianistpy-toolkit': 'pianistpy',
   'pianistpy-studio': 'pianistpy',
   pianist: 'pianistpy',
@@ -157,6 +161,8 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'rascas-toolkit': 'rascas',
   'rascas-colt': 'rascas',
   colt: 'rascas',
+  'galapy-toolkit': 'galapy',
+  'galapy-sed': 'galapy',
 };
 
 const knownToolkitIds = new Set<string>(BUILTIN_TOOLKIT_IDS);

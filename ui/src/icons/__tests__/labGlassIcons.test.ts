@@ -42,10 +42,12 @@ const TOOLKIT_CATALOG_IDS = new Set([
   'camb-class-toolkit',
   'halotools',
   'rockstar-toolkit',
+  'rbcodes',
   'pyigm',
   'pianistpy',
   'linetools',
   'rascas',
+  'galapy',
   'thor',
 ]);
 

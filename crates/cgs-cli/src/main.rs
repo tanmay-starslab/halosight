@@ -167,6 +167,54 @@ enum Commands {
         #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "csv"])]
         json: bool,
     },
+    /// Run Dual-Engine GalaPy panchromatic UV-to-radio SED modeling & dust attenuation.
+    Galapy {
+        /// Astrophysical preset (highz_dsfg, local_starburst, mw_spiral, quiescent_etg, ulirg_merger).
+        #[arg(long, default_value = "highz_dsfg")]
+        preset: String,
+        /// Optional SFH model override (in_situ, delayed_exponential, log_normal).
+        #[arg(long)]
+        sfh: Option<String>,
+        /// Optional galaxy age in Gyr (0.01..=13.5).
+        #[arg(long)]
+        age_gyr: Option<f64>,
+        /// Optional characteristic SFH timescale tau_star in Gyr (0.01..=10.0).
+        #[arg(long)]
+        tau_star_gyr: Option<f64>,
+        /// Optional peak SFR psi_max in M_sun/yr (0.01..=5000.0).
+        #[arg(long)]
+        psi_max: Option<f64>,
+        /// Optional redshift z (0.0..=12.0).
+        #[arg(long)]
+        redshift: Option<f64>,
+        /// Optional birth-cloud V-band optical depth tau_V_BC (0.0..=15.0).
+        #[arg(long)]
+        tau_v_bc: Option<f64>,
+        /// Optional diffuse ISM V-band optical depth tau_V_ISM (0.0..=10.0).
+        #[arg(long)]
+        tau_v_ism: Option<f64>,
+        /// Optional birth-cloud dust temperature T_BC in K (20.0..=120.0).
+        #[arg(long)]
+        t_dust_bc: Option<f64>,
+        /// Optional diffuse ISM dust temperature T_ISM in K (10.0..=60.0).
+        #[arg(long)]
+        t_dust_ism: Option<f64>,
+        /// Optional MIR PAH luminosity fraction (0.0..=0.35).
+        #[arg(long)]
+        f_pah: Option<f64>,
+        /// Disable thermal free-free + synchrotron radio continuum.
+        #[arg(long, default_value_t = false)]
+        no_radio: bool,
+        /// Print local Python galapy bridge status instead of running SED synthesis.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+        /// Emit reproducible Python galapy script.
+        #[arg(long, default_value_t = false, conflicts_with = "json")]
+        python: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false, conflicts_with = "python")]
+        json: bool,
+    },
     /// Run Dual-Engine galax (GalacticDynamics/galax) symplectic orbit integration, mock tidal stream spray, and forward-mode parameter gradients.
     Galax {
         /// Curated preset (gd1_chen25, solar_circle, pal5_fardal15, sgr_triaxial, orphan_chenab).
@@ -492,6 +540,42 @@ enum Commands {
         python: bool,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false, conflicts_with = "python")]
+        json: bool,
+    },
+    /// Run the Dual-Engine rbcodes CGM spectroscopy toolkit (Legendre/Chebyshev continuum, W_r, AODM log N, v_90).
+    Rbcodes {
+        /// Curated CGM/IGM absorber preset (cos_ovi_cgm, hires_mgii_outflow, uves_civ_highz, muse_mgii_downbarrel, jwst_hi_lya_highz).
+        #[arg(long, default_value = "cos_ovi_cgm")]
+        preset: String,
+        /// Optional spectrograph override (cos, hires, uves, muse, jwst).
+        #[arg(long)]
+        instrument: Option<String>,
+        /// Continuum polynomial basis (legendre or chebyshev).
+        #[arg(long)]
+        basis: Option<String>,
+        /// Continuum polynomial order (0..=6).
+        #[arg(long)]
+        order: Option<usize>,
+        /// Velocity integration lower bound in km/s.
+        #[arg(long, allow_hyphen_values = true)]
+        vmin: Option<f64>,
+        /// Velocity integration upper bound in km/s.
+        #[arg(long, allow_hyphen_values = true)]
+        vmax: Option<f64>,
+        /// Continuum S/N per pixel for synthetic spectrum.
+        #[arg(long)]
+        snr: Option<f64>,
+        /// Absorber redshift override.
+        #[arg(long)]
+        z_abs: Option<f64>,
+        /// Probe local Python rbcodes bridge status and exit.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+        /// Emit canonical reproducible run_rbcodes.py script.
+        #[arg(long, default_value_t = false, conflicts_with = "json")]
+        python_script: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false, conflicts_with = "python_script")]
         json: bool,
     },
 }
@@ -1294,6 +1378,135 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!(
                             "{:<14} {:>6} {:>10} {:>18} {:>20}",
                             range, bin.n_rays, med, iqr, fc
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Galapy {
+            preset,
+            sfh,
+            age_gyr,
+            tau_star_gyr,
+            psi_max,
+            redshift,
+            tau_v_bc,
+            tau_v_ism,
+            t_dust_bc,
+            t_dust_ism,
+            f_pah,
+            no_radio,
+            status,
+            python,
+            json,
+        } => {
+            if status {
+                let st = cgs_core::galapy_toolkit::detect_local_galapy_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!(
+                        "Toolkit: {} | Native: {} ({}) | Python galapy: {} | Astropy: {}",
+                        st.toolkit,
+                        st.native_available,
+                        st.native_engine,
+                        st.python_galapy_available,
+                        st.python_astropy_available
+                    );
+                    println!("Note: {}", st.probe_notes);
+                }
+            } else {
+                let mut req = cgs_core::galapy_toolkit::galapy_presets()
+                    .into_iter()
+                    .find(|p| p.id == preset)
+                    .map(|p| p.request)
+                    .unwrap_or_else(|| cgs_core::galapy_toolkit::GalapyToolkitRequest {
+                        preset_id: preset.clone(),
+                        ..Default::default()
+                    });
+                if let Some(sfh_s) = sfh {
+                    req.sfh_kind = match sfh_s.trim().to_ascii_lowercase().as_str() {
+                        "in_situ" | "insitu" => cgs_core::galapy_toolkit::GalapySfhKind::InSitu,
+                        "delayed_exponential" | "delayedexp" | "delayed" => {
+                            cgs_core::galapy_toolkit::GalapySfhKind::DelayedExponential
+                        }
+                        "log_normal" | "lognormal" => {
+                            cgs_core::galapy_toolkit::GalapySfhKind::LogNormal
+                        }
+                        other => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!("unsupported --sfh '{other}' (expected in_situ, delayed_exponential, log_normal)"),
+                            )
+                            .into());
+                        }
+                    };
+                }
+                if let Some(v) = age_gyr {
+                    req.age_gyr = v;
+                }
+                if let Some(v) = tau_star_gyr {
+                    req.tau_star_gyr = v;
+                }
+                if let Some(v) = psi_max {
+                    req.psi_max_msun_yr = v;
+                }
+                if let Some(v) = redshift {
+                    req.redshift = v;
+                }
+                if let Some(v) = tau_v_bc {
+                    req.tau_v_bc = v;
+                }
+                if let Some(v) = tau_v_ism {
+                    req.tau_v_ism = v;
+                }
+                if let Some(v) = t_dust_bc {
+                    req.t_dust_bc_k = v;
+                }
+                if let Some(v) = t_dust_ism {
+                    req.t_dust_ism_k = v;
+                }
+                if let Some(v) = f_pah {
+                    req.f_pah = v;
+                }
+                if no_radio {
+                    req.include_radio = false;
+                }
+
+                let res = cgs_core::galapy_toolkit::run_galapy_toolkit(&req)
+                    .map_err(std::io::Error::other)?;
+
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else if python {
+                    print!("{}", res.run_galapy_py);
+                } else {
+                    let s = &res.summary;
+                    println!(
+                        "GalaPy SED [{}] | SFH: {} | z = {:.3} (D_L = {:.1} Mpc)",
+                        res.preset_id, s.sfh_label, s.redshift, s.luminosity_distance_mpc
+                    );
+                    println!(
+                        "  log10(M*/M_sun) = {:.2} | SFR_100 = {:.2} M_sun/yr | A_V = {:.2} mag | A_FUV = {:.2} mag",
+                        s.log10_stellar_mass, s.sfr_100myr_msun_yr, s.a_v_eff_mag, s.a_fuv_eff_mag
+                    );
+                    println!(
+                        "  L_abs = {:.3e} L_sun | L_IR = {:.3e} L_sun | Energy Balance = {:.6} | q_IR = {:.2}",
+                        s.l_abs_total_lsun, s.l_ir_total_lsun, s.energy_balance_ratio, s.q_ir
+                    );
+                    println!(
+                        "  {:12} {:10} {:>10} {:>12} {:>8} {:10}",
+                        "Band", "Facility", "Lam [um]", "F_nu [mJy]", "AB mag", "Component"
+                    );
+                    for b in &res.photometry {
+                        println!(
+                            "  {:12} {:10} {:>10.3} {:>12.3e} {:>8.2} {:10}",
+                            b.band,
+                            b.facility,
+                            b.lambda_eff_um,
+                            b.fnu_mjy,
+                            b.ab_mag,
+                            b.dominant_component
                         );
                     }
                 }
@@ -2203,6 +2416,131 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         d.sb_scale_length_kpc
                     );
                 }
+            }
+        }
+        Commands::Rbcodes {
+            preset,
+            instrument,
+            basis,
+            order,
+            vmin,
+            vmax,
+            snr,
+            z_abs,
+            status,
+            python_script,
+            json,
+        } => {
+            if status {
+                let st = cgs_core::rbcodes_toolkit::detect_local_rbcodes_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!("Dual-Engine rbcodes Status");
+                    println!("  Native Engine : {}", st.native_engine_label);
+                    println!(
+                        "  Python Bridge : {}",
+                        if st.python_bridge_available {
+                            st.rbcodes_version
+                                .as_deref()
+                                .unwrap_or("installed")
+                        } else {
+                            "not installed (using native Rust fallback)"
+                        }
+                    );
+                    println!("  Install Cmd   : {}", st.install_command);
+                }
+                return Ok(());
+            }
+
+            let mut req = cgs_core::rbcodes_toolkit::RbcodesToolkitRequest::from_preset(&preset);
+            if let Some(inst_raw) = instrument {
+                req.instrument = match inst_raw.trim().to_ascii_lowercase().as_str() {
+                    "cos" => cgs_core::rbcodes_toolkit::InstrumentPreset::Cos,
+                    "hires" => cgs_core::rbcodes_toolkit::InstrumentPreset::Hires,
+                    "uves" => cgs_core::rbcodes_toolkit::InstrumentPreset::Uves,
+                    "muse" => cgs_core::rbcodes_toolkit::InstrumentPreset::Muse,
+                    "jwst" => cgs_core::rbcodes_toolkit::InstrumentPreset::Jwst,
+                    other => {
+                        return Err(format!(
+                            "Unknown --instrument '{other}' (expected cos, hires, uves, muse, jwst)"
+                        )
+                        .into())
+                    }
+                };
+            }
+            if let Some(basis_raw) = basis {
+                req.continuum_basis = match basis_raw.trim().to_ascii_lowercase().as_str() {
+                    "legendre" => cgs_core::rbcodes_toolkit::ContinuumBasis::Legendre,
+                    "chebyshev" => cgs_core::rbcodes_toolkit::ContinuumBasis::Chebyshev,
+                    other => {
+                        return Err(format!(
+                            "Unknown --basis '{other}' (expected legendre or chebyshev)"
+                        )
+                        .into())
+                    }
+                };
+            }
+            if let Some(o) = order {
+                req.poly_order = o;
+            }
+            if let Some(v0) = vmin {
+                req.v_min_kms = v0;
+            }
+            if let Some(v1) = vmax {
+                req.v_max_kms = v1;
+            }
+            if let Some(s) = snr {
+                req.snr = s;
+            }
+            if let Some(z) = z_abs {
+                req.z_abs = z;
+            }
+
+            let res = cgs_core::rbcodes_toolkit::run_rbcodes_toolkit(&req)
+                .map_err(|e| format!("rbcodes analysis failed: {e}"))?;
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else if python_script {
+                println!("{}", res.run_rbcodes_py);
+            } else {
+                let m = &res.measurements;
+                println!("=== Dual-Engine rbcodes CGM Spectroscopy ===");
+                println!(
+                    "Preset     : {} | Instrument: {} (R = {:.0})",
+                    res.preset_id, res.instrument.name, res.instrument.resolving_power
+                );
+                println!(
+                    "Transition : {} (lambda_0 = {:.4} A, f = {:.5}, z_abs = {:.5})",
+                    res.transition_name, res.rest_wavelength_a, res.f_osc, res.z_abs
+                );
+                println!(
+                    "Continuum  : {:?} order {} (RMS = {:.4}, chi2_red = {:.2}, clipped = {})",
+                    res.continuum.basis,
+                    res.continuum.poly_order,
+                    res.continuum.continuum_rms,
+                    res.continuum.continuum_chi2_red,
+                    res.continuum.n_clipped_pixels
+                );
+                println!(
+                    "Window     : [{:+.1}, {:+.1}] km/s ({} px) | S/N = {:.1}",
+                    m.v_min_kms, m.v_max_kms, m.n_window_pixels, m.measured_snr
+                );
+                println!(
+                    "W_r        : {:.1} +/- {:.1} mA (SNR = {:.1}, 3-sigma = {:.1} mA)",
+                    m.ew_rest_ma, m.ew_rest_err_ma, m.ew_snr, m.ew_rest_3sigma_ma
+                );
+                println!(
+                    "log10 N    : {:.2} +/- {:.2} cm^-2 (AODM{})",
+                    m.log_n_aodm,
+                    m.log_n_aodm_err,
+                    if m.is_saturated { ", saturated lower limit" } else { "" }
+                );
+                println!(
+                    "Kinematics : v_cent = {:+.1} +/- {:.1} km/s | v_90 = {:.1} km/s (v05={:+.1}, v50={:+.1}, v95={:+.1})",
+                    m.v_centroid_kms, m.v_centroid_err_kms, m.v_90_kms, m.v_05_kms, m.v_50_kms, m.v_95_kms
+                );
             }
         }
     }
