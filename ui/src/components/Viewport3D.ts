@@ -960,6 +960,7 @@ export class Viewport3D {
     this.voronoiCapable = false;
     this.activeRenderMode = 'clipmap';
     this.pendingRenderMode = null;
+    this.pendingStudioCamera = null;
     this.syncActivePresetUI(null);
     this.updatePresetPillVisibility();
 
@@ -1015,6 +1016,9 @@ export class Viewport3D {
     this.post(settingsStore.getIframeSyncPayload());
     this.post({
       type: 'cgs:set-star-render',
+      on: state.layers.stars,
+      dust: state.layers.dust,
+      dustLaw: state.layers.dustLaw,
       mix: state.layers.starMix,
       mu0: state.layers.starMu0,
       dustStrength: state.layers.dustOpacity,

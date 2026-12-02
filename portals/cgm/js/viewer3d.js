@@ -932,7 +932,7 @@ vec3 starAt(vec3 p, int l) {`)
   const triadY = new T.ArrowHelper(Yv, new T.Vector3(), triadLen, 0x4ade80, triadLen * 0.18, triadLen * 0.09);
   const triadZ = new T.ArrowHelper(Lv, new T.Vector3(), triadLen, 0x60a5fa, triadLen * 0.18, triadLen * 0.09);
   [triadX, triadY, triadZ].forEach(a => { a.children.forEach(c => { c.material.transparent = true; c.material.opacity = 0.78; c.material.depthTest = false; c.renderOrder = 2; }); triadGroup.add(a); });
-  triadGroup.visible = true;
+  triadGroup.visible = false;
   studioOverlays.add(triadGroup);
 
   const impactRingsGroup = new T.Group();
@@ -1581,7 +1581,16 @@ vec3 starAt(vec3 p, int l) {`)
         if (!hasL0) say(`computing ${ln.label} emission (CLOUDY c17.03)…`, false, false, "", true);
         ensure().then(() => { if (mode === "emission") { bindAll(); applyTf(); if (rangeState.auto || rangeState.sigmaClip) applyAutoRange({forceSnap: true}); clearProg(); } })
           .catch(x => { if (!x?.cancelled) say(`Could not compute ${ln.label} emission: ${x.message}`, true); });
-      } else { ensure().catch(() => {}); bindAll(); if (rangeState.auto || rangeState.sigmaClip) applyAutoRange({forceSnap: true}); }
+      } else {
+        ensure().catch(() => {}); bindAll();
+        if (rangeState.auto || rangeState.sigmaClip) applyAutoRange({forceSnap: true});
+        if (m === "volume" && studioVolumeBounds && species && !isVel(species)) {
+          const volPatch = {};
+          if (Number.isFinite(studioVolumeBounds.lo)) volPatch.lo = studioVolumeBounds.lo;
+          if (Number.isFinite(studioVolumeBounds.hi)) volPatch.hi = studioVolumeBounds.hi;
+          if (Object.keys(volPatch).length > 0) setTransfer(volPatch);
+        }
+      }
     } else { syncVelUi(); aria(); render(); } tfUrl(); return true; }
   function setEmissionLine(lineId) {
     const ln = cloudyLineMeta(lineId);
@@ -1603,7 +1612,10 @@ vec3 starAt(vec3 p, int l) {`)
     if (o.dust !== undefined) layer.dust = !!o.dust;
     if (o.dustLaw && DUST_LAWS[o.dustLaw]) layer.dustLaw = o.dustLaw;
     const dustStr = o.dustStrength ?? o.dustOpacity;
-    if (Number.isFinite(+dustStr) && dustStr !== null && dustStr !== undefined) layer.dustStrength = Math.min(1.5, Math.max(0, +dustStr));
+    if (Number.isFinite(+dustStr) && dustStr !== null && dustStr !== undefined) {
+      layer.dustStrength = Math.min(2.0, Math.max(0, +dustStr));
+      studioDustStrength = layer.dustStrength;
+    }
     const mixVal = o.mix ?? o.starMix;
     if (Number.isFinite(+mixVal) && mixVal !== null && mixVal !== undefined) layer.starMix = Math.min(1, Math.max(0, +mixVal));
     if (Number.isFinite(+o.Q) && o.Q) layer.Q = Math.min(40, Math.max(0.5, +o.Q));
@@ -1614,7 +1626,10 @@ vec3 starAt(vec3 p, int l) {`)
     const crispVal = o.crispness ?? o.starCrispness;
     if (Number.isFinite(+crispVal) && crispVal !== null && crispVal !== undefined) layer.starCrispness = Math.min(2.0, Math.max(0.5, +crispVal));
     const ptVal = o.pointSize ?? o.starPointSize;
-    if (Number.isFinite(+ptVal) && ptVal !== null && ptVal !== undefined) layer.starPointSize = Math.min(2.0, Math.max(0.5, +ptVal));
+    if (Number.isFinite(+ptVal) && ptVal !== null && ptVal !== undefined) {
+      layer.starPointSize = Math.min(2.0, Math.max(0.5, +ptVal));
+      studioStarPointSize = layer.starPointSize;
+    }
     const bloomVal = o.bloomStrength ?? o.starBloom;
     if (Number.isFinite(+bloomVal) && bloomVal !== null && bloomVal !== undefined) layer.starBloom = Math.min(1.0, Math.max(0, +bloomVal));
     q("#v3-stars").checked = layer.stars; if (q("#v3-dust")) q("#v3-dust").checked = layer.dust;
@@ -1873,11 +1888,12 @@ vec3 starAt(vec3 p, int l) {`)
   const _vdScratch = new T.Vector3();
   let keepTF2D = 0, keepShade = 0;
   let studioQualitySpv = null;
+  let studioVolumeBounds = null;
   let studioDustStrength = 1.0;
   let studioStarPointSize = 1.0;
   let studioPostFx = {
-    exposure: 1.0, contrast: 1.0, saturation: 1.0, toneMapping: "aces",
-    bloomStrength: 0.2, bloomThreshold: 0.72, vignette: 0.15, backdrop: "deep-space",
+    exposure: 1.0, contrast: 1.0, saturation: 1.0, toneMapping: "linear",
+    bloomStrength: 0.0, bloomThreshold: 0.72, vignette: 0.0, backdrop: "deep-space",
   };
   function draw(exact = true, acc = false) {
     const drawT0 = viewer.hooks?.onDraw ? performance.now() : 0;
@@ -1890,7 +1906,7 @@ vec3 starAt(vec3 p, int l) {`)
     const exactSpv = studioQualitySpv !== null ? studioQualitySpv : (hVis() < 30 ? 2.0 : 1.0);
     const moveSpv = studioQualitySpv !== null ? Math.min(movingSpv, studioQualitySpv) : movingSpv;
     U.uSpv.value = th ? THUMB.spv : isSoftGL ? (cmpCapturing ? 0.12 : 0.22) : exact ? exactSpv : moveSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && (exact || useMovingExact) ? 1 : 0;
-    if (U.uDust) U.uDust.value = layer.dust ? (layer.dustStrength * studioDustStrength) : 0.0;
+    if (U.uDust) U.uDust.value = layer.dust ? studioDustStrength : 0.0;
     if (U.uStarCrisp) U.uStarCrisp.value = layer.starCrispness;
     if (U.uStarBloom) U.uStarBloom.value = layer.starBloom;
     const trimGrad = !exact && !th && !benching && movingShade < 1 && U.uTFOn.value === 1;
@@ -1905,7 +1921,7 @@ vec3 starAt(vec3 p, int l) {`)
     selUniforms();
     renderer.getDrawingBufferSize(accSize);
     U.uPxAng.value = projMode === "ortho" ? (2 * hVis()) / Math.max(accSize.y, 1) : 2 * Math.tan(perspCam.fov * Math.PI / 360) / Math.max(accSize.y, 1);
-    U.uLodC.value.set(species ? lodField(species) : LOD_C.gas, Math.max(0.25, effectiveStarLodC() / studioStarPointSize));
+    U.uLodC.value.set(species ? lodField(species) : LOD_C.gas, Math.max(0.25, effectiveStarLodC()));
     const dT = camera.position.distanceTo(controls.target), nearD = (projMode === "ortho" || U.uMode.value !== 1) ? 0 : Math.min(dT * 0.12, 12.0);
     U.uNear.value.set(0.35 * nearD, nearD);
     if (exact && !isSoftGL) {
@@ -3075,16 +3091,16 @@ vec3 starAt(vec3 p, int l) {`)
     const exposure = Number.isFinite(+studioPostFx.exposure) ? Math.max(0.3, Math.min(2.5, +studioPostFx.exposure)) : 1.0;
     const contrast = Number.isFinite(+studioPostFx.contrast) ? Math.max(0.5, Math.min(2.0, +studioPostFx.contrast)) : 1.0;
     const saturation = Number.isFinite(+studioPostFx.saturation) ? Math.max(0.0, Math.min(2.0, +studioPostFx.saturation)) : 1.0;
-    const bloomStr = Number.isFinite(+studioPostFx.bloomStrength) ? Math.max(0.0, Math.min(1.5, +studioPostFx.bloomStrength)) : 0.2;
+    const bloomStr = Number.isFinite(+studioPostFx.bloomStrength) ? Math.max(0.0, Math.min(1.5, +studioPostFx.bloomStrength)) : 0.0;
     const bloomThr = Number.isFinite(+studioPostFx.bloomThreshold) ? Math.max(0.2, Math.min(1.0, +studioPostFx.bloomThreshold)) : 0.72;
-    const vignette = Number.isFinite(+studioPostFx.vignette) ? Math.max(0.0, Math.min(1.0, +studioPostFx.vignette)) : 0.15;
+    const vignette = Number.isFinite(+studioPostFx.vignette) ? Math.max(0.0, Math.min(1.0, +studioPostFx.vignette)) : 0.0;
 
     if (studioPostFx.toneMapping === "reinhard" && T.ReinhardToneMapping !== undefined) {
       renderer.toneMapping = T.ReinhardToneMapping;
-    } else if (studioPostFx.toneMapping === "linear" && T.LinearToneMapping !== undefined) {
-      renderer.toneMapping = T.LinearToneMapping;
-    } else if (T.ACESFilmicToneMapping !== undefined) {
+    } else if (studioPostFx.toneMapping === "aces" && T.ACESFilmicToneMapping !== undefined) {
       renderer.toneMapping = T.ACESFilmicToneMapping;
+    } else if (T.NoToneMapping !== undefined) {
+      renderer.toneMapping = T.NoToneMapping;
     }
     renderer.toneMappingExposure = exposure;
 
@@ -3124,7 +3140,7 @@ vec3 starAt(vec3 p, int l) {`)
     } else {
       vignetteOv.style.opacity = "0";
     }
-    if (U.uStarSat) U.uStarSat.value = saturation;
+    if (U.uStarSat) U.uStarSat.value = layer.sat * saturation;
     render();
   }
 
@@ -3198,24 +3214,44 @@ vec3 starAt(vec3 p, int l) {`)
       const v = state.volume;
       const tfPatch = {};
       if (Number.isFinite(+v.opacity)) tfPatch.opacity = Math.max(0.05, Math.min(1, +v.opacity));
-      if (Number.isFinite(+v.densityFloor)) tfPatch.lo = +v.densityFloor;
-      if (Number.isFinite(+v.densityCeiling)) tfPatch.hi = +v.densityCeiling;
+      const volLo = v.densityFloor !== null && v.densityFloor !== undefined && v.densityFloor !== "" && Number.isFinite(+v.densityFloor) ? +v.densityFloor : undefined;
+      const volHi = v.densityCeiling !== null && v.densityCeiling !== undefined && v.densityCeiling !== "" && Number.isFinite(+v.densityCeiling) ? +v.densityCeiling : undefined;
+      if (volLo !== undefined || volHi !== undefined) {
+        studioVolumeBounds = {
+          lo: volLo !== undefined ? volLo : studioVolumeBounds?.lo,
+          hi: volHi !== undefined ? volHi : studioVolumeBounds?.hi,
+        };
+      }
+      /* Only apply volume-mode densityFloor/densityCeiling when in volume mode so integral column-density
+         windows (e.g. nH [18.4, 21.5] cm^-2) are never clobbered by volume-density [-4.5, 0.5] cm^-3 bounds. */
+      if (mode === "volume") {
+        if (volLo !== undefined) tfPatch.lo = volLo;
+        if (volHi !== undefined) tfPatch.hi = volHi;
+      }
       if (typeof v.colormap === "string" && CMAPS.includes(v.colormap)) tfPatch.cmap = v.colormap;
       if (Object.keys(tfPatch).length > 0) setTransfer(tfPatch);
       if (v.quality === "draft") studioQualitySpv = 0.65;
       else if (v.quality === "ultra") studioQualitySpv = 2.2;
-      else if (v.quality === "balanced") studioQualitySpv = 1.2;
+      else if (v.quality === "balanced") studioQualitySpv = null;
       if (studioQualitySpv !== null && U.uSpv) U.uSpv.value = studioQualitySpv;
-      const lutBytes = buildStudioLutBytes(
-        typeof v.colormap === "string" ? v.colormap : "inferno",
-        v.gamma ?? 1.0,
-        v.scaleMode ?? "log",
-        v.isoEnabled ?? false,
-        v.isoThreshold ?? 0.45,
-      );
-      RM.lutTex.image.data.set(lutBytes);
-      RM.lutTex.needsUpdate = true;
-      lastCmap = "__studio_custom__";
+      const needsCustomLut =
+        (typeof v.colormap === "string" && v.colormap !== "inferno") ||
+        Math.abs((v.gamma ?? 1.0) - 1.0) > 1e-3 ||
+        (v.scaleMode ?? "log") !== "log" ||
+        Boolean(v.isoEnabled) ||
+        lastCmap === "__studio_custom__";
+      if (needsCustomLut) {
+        const lutBytes = buildStudioLutBytes(
+          typeof v.colormap === "string" ? v.colormap : "inferno",
+          v.gamma ?? 1.0,
+          v.scaleMode ?? "log",
+          v.isoEnabled ?? false,
+          v.isoThreshold ?? 0.45,
+        );
+        RM.lutTex.image.data.set(lutBytes);
+        RM.lutTex.needsUpdate = true;
+        lastCmap = "__studio_custom__";
+      }
       if (U.uShade) U.uShade.value = v.isoEnabled ? 0.55 : 0.0;
     }
     if (state.stars && typeof state.stars === "object") {
@@ -3224,9 +3260,13 @@ vec3 starAt(vec3 p, int l) {`)
       const gasMix = Math.min(1, Math.max(0, (1 - blend) * 1.7));
       const starMix = Math.min(1, Math.max(0, blend * 1.8));
       const bright = Number.isFinite(+s.brightness) ? Math.max(0.2, Math.min(3.0, +s.brightness)) : 1.0;
-      const crisp = Number.isFinite(+s.crispness) ? Math.max(0.2, Math.min(2.5, +s.crispness)) : 1.0;
+      const crisp = Number.isFinite(+s.crispness) ? Math.max(0.5, Math.min(2.0, +s.crispness)) : 1.0;
       const mu0 = Math.max(14, Math.min(28, STAR_DEFAULT.mu0 + 2.5 * Math.log10(bright)));
       const Q = Math.max(0.5, Math.min(40, 8 * crisp));
+      const dustStr = Number.isFinite(+s.dustStrength) ? Math.max(0, Math.min(2.0, +s.dustStrength)) : undefined;
+      const ptSize = Number.isFinite(+s.pointSize) ? Math.max(0.5, Math.min(2.0, +s.pointSize)) : undefined;
+      if (dustStr !== undefined) studioDustStrength = dustStr;
+      if (ptSize !== undefined) studioStarPointSize = ptSize;
       setStars({
         on: s.starsVisible,
         dust: s.dustVisible,
@@ -3234,15 +3274,10 @@ vec3 starAt(vec3 p, int l) {`)
         mix: starMix,
         mu0,
         Q,
+        crispness: crisp,
+        ...(dustStr !== undefined ? { dustStrength: dustStr } : {}),
+        ...(ptSize !== undefined ? { pointSize: ptSize } : {}),
       });
-      if (Number.isFinite(+s.dustStrength)) {
-        studioDustStrength = Math.max(0, Math.min(2.0, +s.dustStrength));
-        if (U.uDust) U.uDust.value = s.dustVisible === false ? 0.0 : studioDustStrength;
-      }
-      if (Number.isFinite(+s.pointSize)) {
-        studioStarPointSize = Math.max(0.5, Math.min(3.0, +s.pointSize));
-        if (U.uLodC) U.uLodC.value.y = Math.max(0.25, LOD_C.stars / studioStarPointSize);
-      }
     }
     if (state.overlays && typeof state.overlays === "object") {
       setStudioOverlays(state.overlays);
