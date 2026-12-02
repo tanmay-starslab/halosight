@@ -138,10 +138,101 @@ pub async fn rockstar_toolkit_status_handler() -> Json<RockstarEngineStatus> {
     Json(fresh)
 }
 
+fn validate_rockstar_request(req: &RockstarToolkitRequest) -> Result<(), String> {
+    if let Some(id) = req.preset_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = id.to_ascii_lowercase();
+        if !matches!(
+            lower.as_str(),
+            "mw_lstar"
+                | "major_merger"
+                | "coma_cluster"
+                | "dwarf_satellite"
+                | "highz_proto"
+                | "custom"
+        ) {
+            return Err(format!("Unknown ROCKSTAR preset_id '{id}'"));
+        }
+    }
+    if !req.log_host_mass.is_finite() || req.log_host_mass <= 0.0 {
+        return Err(format!(
+            "log_host_mass must be a finite positive number, got {}",
+            req.log_host_mass
+        ));
+    }
+    if !req.redshift.is_finite() || req.redshift < 0.0 {
+        return Err(format!(
+            "redshift must be a finite non-negative number, got {}",
+            req.redshift
+        ));
+    }
+    if !req.concentration.is_finite() || req.concentration <= 0.0 {
+        return Err(format!(
+            "concentration must be a finite positive number, got {}",
+            req.concentration
+        ));
+    }
+    if !req.target_spin.is_finite() || req.target_spin < 0.0 {
+        return Err(format!(
+            "target_spin must be a finite non-negative number, got {}",
+            req.target_spin
+        ));
+    }
+    if !req.fof_linking_length.is_finite() || req.fof_linking_length <= 0.0 {
+        return Err(format!(
+            "fof_linking_length must be a finite positive number, got {}",
+            req.fof_linking_length
+        ));
+    }
+    if !req.fof_fraction.is_finite() || req.fof_fraction <= 0.0 || req.fof_fraction > 1.0 {
+        return Err(format!(
+            "fof_fraction must be finite in (0, 1], got {}",
+            req.fof_fraction
+        ));
+    }
+    if !req.unbound_threshold.is_finite() || !(0.0..=1.0).contains(&req.unbound_threshold) {
+        return Err(format!(
+            "unbound_threshold must be finite in [0, 1], got {}",
+            req.unbound_threshold
+        ));
+    }
+    if !req.h0.is_finite() || req.h0 <= 0.0 {
+        return Err(format!("h0 must be a finite positive number, got {}", req.h0));
+    }
+    if !req.omega_m.is_finite() || req.omega_m < 0.0 {
+        return Err(format!(
+            "omega_m must be a finite non-negative number, got {}",
+            req.omega_m
+        ));
+    }
+    if !req.omega_l.is_finite() || req.omega_l < 0.0 {
+        return Err(format!(
+            "omega_l must be a finite non-negative number, got {}",
+            req.omega_l
+        ));
+    }
+    if req.n_particles == 0 {
+        return Err("n_particles must be >= 1".to_string());
+    }
+    if req.min_halo_particles == 0 {
+        return Err("min_halo_particles must be >= 1".to_string());
+    }
+    if req.mah_snapshots == 0 {
+        return Err("mah_snapshots must be >= 1".to_string());
+    }
+    Ok(())
+}
+
 /// `POST /api/toolkits/rockstar/run` — execute native 6D ROCKSTAR FOF + Consistent-Trees MAH.
 pub async fn rockstar_toolkit_run_handler(
     Json(req): Json<RockstarToolkitRequest>,
 ) -> Response {
+    if let Err(msg) = validate_rockstar_request(&req) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
     match tokio::task::spawn_blocking(move || run_rockstar_toolkit(&req)).await {
         Ok(res) => Json(res).into_response(),
         Err(e) => (

@@ -453,6 +453,7 @@ export class DustPolarizationModal {
   private benchmarks: DustPolBenchmarksBundle | null = null;
   private reqSeq = 0;
   private fetchTimer: number | null = null;
+  private pendingRefresh = false;
   private hoverPixel: { ix: number; iy: number } | null = null;
 
   private statusEl!: HTMLElement;
@@ -504,14 +505,20 @@ export class DustPolarizationModal {
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
     this.syncTabButtons();
-    if (!this.synthData || !this.hroDcfData || !this.benchmarks) {
-      void this.refreshAll(true);
+    if (this.pendingRefresh || !this.synthData || !this.hroDcfData || !this.benchmarks) {
+      this.pendingRefresh = false;
+      void this.refreshAll(!this.benchmarks);
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
   }
 
   close(opts?: { silent?: boolean }): void {
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+      this.pendingRefresh = true;
+    }
     this.resizeObserver?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
@@ -1045,6 +1052,7 @@ export class DustPolarizationModal {
   }
 
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
+    this.pendingRefresh = false;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Synthesizing Stokes & HRO...';
     const payload = JSON.stringify(this.buildRequestPayload());

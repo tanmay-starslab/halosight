@@ -54,6 +54,17 @@ export class SplitPane {
   private lastLayout: StudioState['layoutMode'] | null = null;
   private lastSwapped: boolean | null = null;
   private onResizeCb?: () => void;
+  private unsubStore: (() => void) | null = null;
+  private resizeTimer: number | null = null;
+  private resizeRaf: number | null = null;
+  private abortActiveDrag: (() => void) | null = null;
+  private readonly onWindowStorage = (ev: StorageEvent): void => {
+    if (ev.key !== SPLIT_RATIO_STORAGE_KEY) return;
+    this.ratio = readPersistedSplitRatio();
+    const cur = store.get();
+    this.applySizes(cur.layoutMode, cur.swapPanes);
+    this.scheduleResizeTimeout();
+  };
 
   constructor(leftChild: HTMLElement, rightChild: HTMLElement, onResize?: () => void) {
     this.onResizeCb = onResize;
@@ -90,14 +101,40 @@ export class SplitPane {
     this.el.append(this.leftPane, this.divider, this.rightPane);
     this.bindDrag();
     this.sync(store.get());
-    store.subscribe((state) => this.sync(state));
+    this.unsubStore = store.subscribe((state) => this.sync(state));
 
-    window.addEventListener('storage', (ev) => {
-      if (ev.key !== SPLIT_RATIO_STORAGE_KEY) return;
-      this.ratio = readPersistedSplitRatio();
-      const cur = store.get();
-      this.applySizes(cur.layoutMode, cur.swapPanes);
-      window.setTimeout(() => this.onResizeCb?.(), 180);
+    window.addEventListener('storage', this.onWindowStorage);
+  }
+
+  private clearResizeTimer(): void {
+    if (this.resizeTimer !== null) {
+      (window.clearTimeout ?? globalThis.clearTimeout)(this.resizeTimer);
+      this.resizeTimer = null;
+    }
+  }
+
+  private clearResizeRaf(): void {
+    if (this.resizeRaf !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.resizeRaf);
+      }
+      this.resizeRaf = null;
+    }
+  }
+
+  private scheduleResizeTimeout(): void {
+    this.clearResizeTimer();
+    this.resizeTimer = window.setTimeout(() => {
+      this.resizeTimer = null;
+      this.onResizeCb?.();
+    }, 180);
+  }
+
+  private scheduleResizeRaf(): void {
+    this.clearResizeRaf();
+    this.resizeRaf = requestAnimationFrame(() => {
+      this.resizeRaf = null;
+      this.onResizeCb?.();
     });
   }
 
@@ -111,7 +148,7 @@ export class SplitPane {
     const cur = store.get();
     this.applySizes(cur.layoutMode, cur.swapPanes);
     this.onResizeCb?.();
-    window.setTimeout(() => this.onResizeCb?.(), 180);
+    this.scheduleResizeTimeout();
   }
 
   resetRatio(): void {
@@ -131,20 +168,29 @@ export class SplitPane {
       this.onResizeCb?.();
     };
 
-    const onUp = () => {
-      if (!dragging) return;
+    const detachDrag = () => {
       dragging = false;
       this.el.classList.remove('is-dragging');
       this.divider.classList.remove('dragging');
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
+    };
+
+    const onUp = () => {
+      if (!dragging) return;
+      detachDrag();
       persistSplitRatio(this.ratio);
       this.onResizeCb?.();
     };
 
+    this.abortActiveDrag = () => {
+      detachDrag();
+    };
+
     this.divider.addEventListener('pointerdown', (e) => {
       e.preventDefault();
+      if (dragging) detachDrag();
       dragging = true;
       this.el.classList.add('is-dragging');
       this.divider.classList.add('dragging');
@@ -182,11 +228,11 @@ export class SplitPane {
     this.applySizes(state.layoutMode, state.swapPanes);
     if (modeChanged || swapChanged) {
       this.triggerLayoutTransition(state.layoutMode);
-      window.setTimeout(() => this.onResizeCb?.(), 180);
+      this.scheduleResizeTimeout();
     }
     this.lastLayout = state.layoutMode;
     this.lastSwapped = state.swapPanes;
-    requestAnimationFrame(() => this.onResizeCb?.());
+    this.scheduleResizeRaf();
   }
 
   private triggerLayoutTransition(mode: StudioState['layoutMode']): void {
@@ -255,5 +301,16 @@ export class SplitPane {
       this.rightPane.setAttribute('aria-label', 'Spectra Pane');
       this.rightPane.removeAttribute?.('aria-hidden');
     }
+  }
+
+  destroy(): void {
+    this.abortActiveDrag?.();
+    this.abortActiveDrag = null;
+    this.clearResizeTimer();
+    this.clearResizeRaf();
+    this.unsubStore?.();
+    this.unsubStore = null;
+    window.removeEventListener('storage', this.onWindowStorage);
+    this.el.remove();
   }
 }

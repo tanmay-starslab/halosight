@@ -321,7 +321,17 @@ pub async fn dm_rar_handler(
 
 /// `GET /api/dm/sparc-benchmarks` — SPARC templates, RAR locus, Di Cintio+14 & Dutton & Macciò (2014).
 pub async fn dm_sparc_benchmarks_handler(Query(q): Query<SparcBenchmarksQuery>) -> Response {
-    let z = q.redshift.unwrap_or(0.0).clamp(0.0, 6.0);
+    let raw_z = q.redshift.unwrap_or(0.0);
+    if !raw_z.is_finite() || raw_z < 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Query parameter 'redshift' must be a finite non-negative number, got {raw_z}")
+            })),
+        )
+            .into_response();
+    }
+    let z = raw_z.clamp(0.0, 6.0);
     Json(sparc_benchmarks_bundle(z)).into_response()
 }
 

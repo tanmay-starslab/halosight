@@ -367,6 +367,7 @@ export class GalacticDynamicsModal {
 
   private data: GalacticDynamicsResult | null = null;
   private fetchTimer: number | null = null;
+  private pendingRefresh = false;
   private reqSeq = 0;
 
   private statusEl!: HTMLElement;
@@ -411,7 +412,8 @@ export class GalacticDynamicsModal {
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
     this.syncTabButtons();
-    if (!this.data) {
+    if (this.pendingRefresh || !this.data) {
+      this.pendingRefresh = false;
       void this.refreshAll();
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
@@ -419,6 +421,11 @@ export class GalacticDynamicsModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+      this.pendingRefresh = true;
+    }
     this.resizeObserver?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
@@ -922,6 +929,7 @@ export class GalacticDynamicsModal {
   }
 
   private async refreshAll(): Promise<void> {
+    this.pendingRefresh = false;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Integrating…';
     try {

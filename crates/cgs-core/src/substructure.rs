@@ -593,7 +593,7 @@ pub fn subhalo_vc_kms(r_kpc: f64, v_max_kms: f64, r_max_kpc: f64, core_factor: f
     }
     let r_s = r_max_kpc / NFW_X_MAX;
     let x = r_kpc / r_s;
-    let fx = (1.0 + x).ln() - x / (1.0 + x);
+    let fx = crate::profiles::nfw_mass_fn(x);
     let vc_nfw_sq = v_max_kms * v_max_kms * (NFW_X_MAX / x) * (fx / NFW_F_XMAX);
     let vc_nfw = vc_nfw_sq.max(0.0).sqrt();
     if core_factor <= 1e-4 {

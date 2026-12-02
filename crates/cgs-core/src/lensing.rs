@@ -759,6 +759,9 @@ pub fn build_analytical_sis_sigma(
     grid_n: usize,
     half_extent_kpc: f64,
 ) -> Vec<f64> {
+    if grid_n == 0 {
+        return Vec::new();
+    }
     let dx = (2.0 * half_extent_kpc) / (grid_n as f64);
     let half_n = 0.5 * (grid_n as f64);
     let pref = (sigma_v_kms * sigma_v_kms) / (2.0 * G_KPC_KMS2_MSUN);
@@ -769,13 +772,16 @@ pub fn build_analytical_sis_sigma(
     };
 
     let mut sigma = vec![0.0f64; grid_n * grid_n];
-    for iy in 0..grid_n {
-        let y = ((iy as f64 + 0.5) - half_n) * dx;
-        for ix in 0..grid_n {
-            let x = ((ix as f64 + 0.5) - half_n) * dx;
-            sigma[iy * grid_n + ix] = sample_subpixel(x, y, dx, &eval);
-        }
-    }
+    sigma
+        .par_chunks_exact_mut(grid_n)
+        .enumerate()
+        .for_each(|(iy, row)| {
+            let y = ((iy as f64 + 0.5) - half_n) * dx;
+            for (ix, cell) in row.iter_mut().enumerate() {
+                let x = ((ix as f64 + 0.5) - half_n) * dx;
+                *cell = sample_subpixel(x, y, dx, &eval);
+            }
+        });
     sigma
 }
 
@@ -826,13 +832,16 @@ fn build_cluster_macs_nfw_field(
     };
 
     let mut sigma = vec![0.0f64; grid_n * grid_n];
-    for iy in 0..grid_n {
-        let y = ((iy as f64 + 0.5) - half_n) * dx;
-        for ix in 0..grid_n {
-            let x = ((ix as f64 + 0.5) - half_n) * dx;
-            sigma[iy * grid_n + ix] = sample_subpixel(x, y, dx, &eval);
-        }
-    }
+    sigma
+        .par_chunks_exact_mut(grid_n)
+        .enumerate()
+        .for_each(|(iy, row)| {
+            let y = ((iy as f64 + 0.5) - half_n) * dx;
+            for (ix, cell) in row.iter_mut().enumerate() {
+                let x = ((ix as f64 + 0.5) - half_n) * dx;
+                *cell = sample_subpixel(x, y, dx, &eval);
+            }
+        });
 
     SurfaceDensityField {
         sigma_msun_kpc2: sigma,
@@ -873,13 +882,16 @@ fn build_galaxy_sie_field(
     };
 
     let mut sigma = vec![0.0f64; grid_n * grid_n];
-    for iy in 0..grid_n {
-        let y = ((iy as f64 + 0.5) - half_n) * dx;
-        for ix in 0..grid_n {
-            let x = ((ix as f64 + 0.5) - half_n) * dx;
-            sigma[iy * grid_n + ix] = sample_subpixel(x, y, dx, &eval);
-        }
-    }
+    sigma
+        .par_chunks_exact_mut(grid_n)
+        .enumerate()
+        .for_each(|(iy, row)| {
+            let y = ((iy as f64 + 0.5) - half_n) * dx;
+            for (ix, cell) in row.iter_mut().enumerate() {
+                let x = ((ix as f64 + 0.5) - half_n) * dx;
+                *cell = sample_subpixel(x, y, dx, &eval);
+            }
+        });
 
     // Equivalent halo mass for NFW weak-lensing comparison
     let m200c = 1.4e13;
@@ -1027,13 +1039,16 @@ fn build_active_snapshot_field(
         let xi = ((x * sqrt_q).powi(2) + (y * inv_sqrt_q).powi(2) + (0.04 * dx).powi(2)).sqrt();
         f_dm * 2.0 * rho_s * r_s * nfw_proj_f(xi / r_s)
     };
-    for iy in 0..grid_n {
-        let y = ((iy as f64 + 0.5) - half_n) * dx;
-        for ix in 0..grid_n {
-            let x = ((ix as f64 + 0.5) - half_n) * dx;
-            sigma[iy * grid_n + ix] += sample_subpixel(x, y, dx, &eval_dm);
-        }
-    }
+    sigma
+        .par_chunks_exact_mut(grid_n)
+        .enumerate()
+        .for_each(|(iy, row)| {
+            let y = ((iy as f64 + 0.5) - half_n) * dx;
+            for (ix, cell) in row.iter_mut().enumerate() {
+                let x = ((ix as f64 + 0.5) - half_n) * dx;
+                *cell += sample_subpixel(x, y, dx, &eval_dm);
+            }
+        });
 
     SurfaceDensityField {
         sigma_msun_kpc2: sigma,
@@ -1224,6 +1239,47 @@ fn extract_critical_and_caustic(
     (crit, caus)
 }
 
+struct RadialPixelOrder {
+    indices: Vec<u32>,
+    r_norm: Vec<f64>,
+}
+
+fn get_or_build_radial_order(grid_n: usize) -> Arc<RadialPixelOrder> {
+    static CACHE: OnceLock<Mutex<HashMap<usize, Arc<RadialPixelOrder>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(entry) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&grid_n) {
+        return Arc::clone(entry);
+    }
+
+    let half_n = 0.5 * (grid_n as f64);
+    let total = grid_n * grid_n;
+    let mut pairs: Vec<(f64, u32)> = Vec::with_capacity(total);
+    for iy in 0..grid_n {
+        let dy = (iy as f64 + 0.5) - half_n;
+        let dy2 = dy * dy;
+        let row = iy * grid_n;
+        for ix in 0..grid_n {
+            let dx = (ix as f64 + 0.5) - half_n;
+            pairs.push(((dx * dx + dy2).sqrt(), (row + ix) as u32));
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut r_norm = Vec::with_capacity(total);
+    let mut indices = Vec::with_capacity(total);
+    for (r, idx) in pairs {
+        r_norm.push(r);
+        indices.push(idx);
+    }
+
+    let entry = Arc::new(RadialPixelOrder { indices, r_norm });
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(grid_n, Arc::clone(&entry));
+    entry
+}
+
 /// Compute effective Einstein radius $R_E$ [kpc] where cumulative $\bar{\kappa}(<R_E) = 1.0$,
 /// plus weak-lensing excess surface density profile $\Delta\Sigma(R)$ [$M_\odot\,\mathrm{pc}^{-2}$].
 fn compute_einstein_and_delta_sigma(
@@ -1236,37 +1292,30 @@ fn compute_einstein_and_delta_sigma(
     c200c: f64,
 ) -> (f64, Vec<DeltaSigmaBin>) {
     let dx_kpc = (2.0 * half_extent_kpc) / (grid_n as f64);
-    let half_n = 0.5 * (grid_n as f64);
-
-    // Sort all pixels by radial distance from lens center (0, 0)
-    let mut pixels: Vec<(f64, f64, f64)> = Vec::with_capacity(grid_n * grid_n);
-    for iy in 0..grid_n {
-        let y = ((iy as f64 + 0.5) - half_n) * dx_kpc;
-        for ix in 0..grid_n {
-            let x = ((ix as f64 + 0.5) - half_n) * dx_kpc;
-            let r = (x * x + y * y).sqrt();
-            let idx = iy * grid_n + ix;
-            pixels.push((r, sigma_msun_kpc2[idx], kappa[idx]));
-        }
-    }
-    pixels.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let order = get_or_build_radial_order(grid_n);
+    let total = order.indices.len();
 
     // Prefix sums for O(1) exact cumulative mean inside any radius
-    let mut pref_sigma = Vec::with_capacity(pixels.len() + 1);
-    let mut pref_kappa = Vec::with_capacity(pixels.len() + 1);
+    let mut pref_sigma = Vec::with_capacity(total + 1);
+    let mut pref_kappa = Vec::with_capacity(total + 1);
     pref_sigma.push(0.0f64);
     pref_kappa.push(0.0f64);
-    for &(_, sig, kap) in &pixels {
-        pref_sigma.push(pref_sigma.last().copied().unwrap_or(0.0) + sig);
-        pref_kappa.push(pref_kappa.last().copied().unwrap_or(0.0) + kap);
+    let mut acc_sig = 0.0f64;
+    let mut acc_kap = 0.0f64;
+    for &idx in &order.indices {
+        let i = idx as usize;
+        acc_sig += sigma_msun_kpc2[i];
+        acc_kap += kappa[i];
+        pref_sigma.push(acc_sig);
+        pref_kappa.push(acc_kap);
     }
 
     // 1. Exact Einstein radius R_E where cumulative mean kappa(<R_E) crosses 1.0 from above
     let mut r_e_kpc = 0.0_f64;
     let mut prev_r = 0.0_f64;
     let mut prev_kbar = 0.0_f64;
-    for i in 4..pixels.len() {
-        let r = pixels[i].0;
+    for i in 4..total {
+        let r = order.r_norm[i] * dx_kpc;
         if r > half_extent_kpc {
             break;
         }
@@ -1295,9 +1344,9 @@ fn compute_einstein_and_delta_sigma(
         let r_out = (log_min + f1 * (log_max - log_min)).exp();
         let r_mid = (r_in * r_out).sqrt();
 
-        let idx_in = pixels.partition_point(|p| p.0 < r_in);
-        let idx_out = pixels.partition_point(|p| p.0 < r_out);
-        let idx_mid = pixels.partition_point(|p| p.0 < r_mid);
+        let idx_in = order.r_norm.partition_point(|&rn| rn * dx_kpc < r_in);
+        let idx_out = order.r_norm.partition_point(|&rn| rn * dx_kpc < r_out);
+        let idx_mid = order.r_norm.partition_point(|&rn| rn * dx_kpc < r_mid);
 
         if idx_out <= idx_in || idx_mid == 0 {
             continue;
@@ -1382,27 +1431,64 @@ pub fn raytrace_mock_source(
     let inv_2_clump_sig2 = 1.0 / (2.0 * clump_sig2);
     let inv_2_core_re2 = 1.0 / (2.0 * core_re * core_re);
 
+    // Squared-radius cutoffs where exp(-30.0) < 1e-13 (well below f32 precision and 1e-12 floor)
+    const EXP_CUTOFF: f64 = 30.0;
+    let r_disk_cut = re * (EXP_CUTOFF / bn).powf(sersic_n);
+    let disk_r2_cut = r_disk_cut * r_disk_cut;
+    let core_r2_cut = EXP_CUTOFF * 2.0 * core_re * core_re;
+    let clump_r2_cut = EXP_CUTOFF * 2.0 * clump_sig2;
+    let r_clump_outer = if clump_weight > 0.0 {
+        0.72 * re + clump_r2_cut.sqrt()
+    } else {
+        0.0
+    };
+    let r_outer_cut = r_disk_cut.max(core_r2_cut.sqrt()).max(r_clump_outer);
+    let r_outer_cut2 = r_outer_cut * r_outer_cut;
+
     let eval_source = |dbx: f64, dby: f64| -> (f64, f64) {
+        // Since q <= 1.0, r_ell^2 = xr^2 + (yr/q)^2 >= dbx^2 + dby^2
+        let r2 = dbx * dbx + dby * dby;
+        if r2 > r_outer_cut2 {
+            return (0.0, 0.0);
+        }
         let xr = dbx * cos_p + dby * sin_p;
         let yr = -dbx * sin_p + dby * cos_p;
         let yr_q = yr * inv_q;
         let r_ell2 = xr * xr + yr_q * yr_q;
-        let r_ell = r_ell2.sqrt();
-        // Smooth Sérsic disk: exp(-b_n * ((r/r_e)^(1/n) - 1)) * exp(-b_n) == exp(-b_n * (r/r_e)^(1/n))
-        let disk = (-bn * (r_ell * inv_re).powf(inv_n)).exp();
+        // Smooth Sérsic disk: exp(-b_n * (r/r_e)^(1/n))
+        let disk = if r_ell2 <= disk_r2_cut {
+            let r_ell = r_ell2.sqrt();
+            (-bn * (r_ell * inv_re).powf(inv_n)).exp()
+        } else {
+            0.0
+        };
         let clumps = if clump_weight > 0.0 {
             let dx1 = xr - clump1[0];
             let dy1 = yr - clump1[1];
-            let c1 = 0.42 * clump_weight * (-(dx1 * dx1 + dy1 * dy1) * inv_2_clump_sig2).exp();
+            let d1_2 = dx1 * dx1 + dy1 * dy1;
+            let c1 = if d1_2 <= clump_r2_cut {
+                0.42 * clump_weight * (-d1_2 * inv_2_clump_sig2).exp()
+            } else {
+                0.0
+            };
             let dx2 = xr - clump2[0];
             let dy2 = yr - clump2[1];
-            let c2 = 0.34 * clump_weight * (-(dx2 * dx2 + dy2 * dy2) * inv_2_clump_sig2).exp();
+            let d2_2 = dx2 * dx2 + dy2 * dy2;
+            let c2 = if d2_2 <= clump_r2_cut {
+                0.34 * clump_weight * (-d2_2 * inv_2_clump_sig2).exp()
+            } else {
+                0.0
+            };
             c1 + c2
         } else {
             0.0
         };
         // Compact warm golden bulge core
-        let core = 0.85 * (-r_ell2 * inv_2_core_re2).exp();
+        let core = if r_ell2 <= core_r2_cut {
+            0.85 * (-r_ell2 * inv_2_core_re2).exp()
+        } else {
+            0.0
+        };
         let total_i = disk + clumps + 0.55 * core;
         (total_i, core)
     };
@@ -1410,7 +1496,7 @@ pub fn raytrace_mock_source(
     let mut lensed_flux = vec![0.0f32; total];
     let mut lensed_core = vec![0.0f32; total];
 
-    let (sum_lensed, sum_unlensed, peak_flux) = lensed_flux
+    let (sum_lensed, peak_flux) = lensed_flux
         .par_chunks_mut(grid_n)
         .zip(lensed_core.par_chunks_mut(grid_n))
         .enumerate()
@@ -1418,7 +1504,6 @@ pub fn raytrace_mock_source(
             let ty = ((iy as f64 + 0.5) - half_n) * pixel_arcsec;
             let row = iy * grid_n;
             let mut row_lensed = 0.0_f64;
-            let mut row_unlensed = 0.0_f64;
             let mut row_peak = 0.0_f64;
             for ix in 0..grid_n {
                 let tx = ((ix as f64 + 0.5) - half_n) * pixel_arcsec;
@@ -1436,17 +1521,29 @@ pub fn raytrace_mock_source(
                 if i_tot > row_peak {
                     row_peak = i_tot;
                 }
-
-                // Unlensed flux on the same grid for exact total magnification ratio
-                let (u_tot, _) = eval_source(tx - bx0, ty - by0);
-                row_unlensed += u_tot;
             }
-            (row_lensed, row_unlensed, row_peak)
+            (row_lensed, row_peak)
         })
         .reduce(
-            || (0.0_f64, 0.0_f64, 0.0_f64),
-            |(sl1, su1, p1), (sl2, su2, p2)| (sl1 + sl2, su1 + su2, p1.max(p2)),
+            || (0.0_f64, 0.0_f64),
+            |(sl1, p1), (sl2, p2)| (sl1 + sl2, p1.max(p2)),
         );
+
+    // Unlensed flux integrated over tight bounding box around (bx0, by0)
+    let inv_pix = 1.0 / pixel_arcsec;
+    let ix_min = (((bx0 - r_outer_cut) * inv_pix + half_n - 0.5).floor().max(0.0) as usize).min(grid_n);
+    let ix_max = ((((bx0 + r_outer_cut) * inv_pix + half_n - 0.5).ceil() + 1.0).max(0.0) as usize).min(grid_n);
+    let iy_min = (((by0 - r_outer_cut) * inv_pix + half_n - 0.5).floor().max(0.0) as usize).min(grid_n);
+    let iy_max = ((((by0 + r_outer_cut) * inv_pix + half_n - 0.5).ceil() + 1.0).max(0.0) as usize).min(grid_n);
+    let mut sum_unlensed = 0.0_f64;
+    for iy in iy_min..iy_max {
+        let dby = ((iy as f64 + 0.5) - half_n) * pixel_arcsec - by0;
+        for ix in ix_min..ix_max {
+            let dbx = ((ix as f64 + 0.5) - half_n) * pixel_arcsec - bx0;
+            let (u_tot, _) = eval_source(dbx, dby);
+            sum_unlensed += u_tot;
+        }
+    }
 
     // Normalize maps to [0, 1] relative to peak for clean rendering while preserving exact magnification ratio
     if peak_flux > 1e-12 {
@@ -2553,6 +2650,42 @@ mod tests {
         let (r_s_dwarf, _, r200c_dwarf) = nfw_scale_params(1.0e8, 4.0, 15.0);
         assert!(r200c_dwarf < 1.0, "expected sub-kpc r200c at z=15, got {r200c_dwarf}");
         assert!(r_s_dwarf < 0.3, "expected r_s ~ 0.225 kpc at z=15, got {r_s_dwarf}");
+    }
+
+    #[test]
+    fn test_cached_radial_order_and_raytrace_early_exit_invariants() {
+        let grid_n = 64usize;
+        let order = get_or_build_radial_order(grid_n);
+        assert_eq!(order.indices.len(), grid_n * grid_n);
+        assert_eq!(order.r_norm.len(), grid_n * grid_n);
+        for w in order.r_norm.windows(2) {
+            assert!(w[0] <= w[1], "radial order must be non-decreasing");
+        }
+        let mut seen = vec![false; grid_n * grid_n];
+        for &idx in &order.indices {
+            seen[idx as usize] = true;
+        }
+        assert!(seen.iter().all(|&b| b), "radial order must cover every pixel uniquely");
+
+        // Zero deflection should yield total magnification == 1.0 even with tight unlensed bbox & cutoffs
+        let zeros = vec![0.0_f32; grid_n * grid_n];
+        for ellip in [0.0, 0.45] {
+            let params = MockSourceParams {
+                beta_x_arcsec: 0.4,
+                beta_y_arcsec: -0.3,
+                source_re_arcsec: 0.35,
+                source_ellip: ellip,
+                source_pa_deg: 32.0,
+                source_sersic_n: 1.5,
+                source_color: "#ffffff".to_string(),
+            };
+            let res = raytrace_mock_source(&zeros, &zeros, grid_n, 4.0, &params);
+            assert!(
+                (res.total_magnification - 1.0).abs() < 1e-6,
+                "zero-deflection magnification must be 1.0 (ellip={ellip}), got {}",
+                res.total_magnification
+            );
+        }
     }
 
     #[test]
