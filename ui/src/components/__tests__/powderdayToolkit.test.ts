@@ -32,11 +32,13 @@ describe('Dual-Engine Powderday/Firefly Toolkit (UI, Icon, Registry, DeepLinks, 
     assert.ok(hubEntry, 'Expected powderday in LABS_HUB_CATALOG');
     assert.equal(hubEntry.actionKey, 'onOpenPowderdayToolkit');
 
-    const dl = parseDeepLinkParams('?lab=powderday');
+    const dl = parseDeepLinkParams('?lab=powderday&preset=simba_smg_z3');
     assert.equal(dl.lab, 'powderday');
+    assert.equal(dl.preset, 'simba_smg_z3');
 
     const mainSrc = readSrc('main.ts');
     assert.match(mainSrc, /onOpenPowderdayToolkit:/);
+    assert.match(mainSrc, /openPowderdayToolkit\(presetId \?\? undefined\)/);
     assert.match(mainSrc, /PowderdayToolkitModal/);
   });
 
@@ -58,6 +60,12 @@ describe('Dual-Engine Powderday/Firefly Toolkit (UI, Icon, Registry, DeepLinks, 
     assert.ok(src.includes('data-tooltip='), 'Expected data-tooltip attributes');
     assert.ok(src.includes('prefers-reduced-motion'), 'Expected prefers-reduced-motion media query');
     assert.ok(src.includes('[data-theme="light"]'), 'Expected Light theme WCAG AA rules');
+    assert.ok(src.includes('#0369a1'), 'Expected WCAG AA #0369a1 primary button contrast');
+    assert.ok(src.includes('var(--font-sans)'), 'Expected var(--font-sans) typography');
+    assert.ok(src.includes('var(--font-mono)'), 'Expected var(--font-mono) typography');
+    assert.ok(src.includes('AbortController'), 'Expected AbortController to cancel superseded solver requests');
+    assert.ok(src.includes('runRequestSeq'), 'Expected request sequence guard against out-of-order responses');
+    assert.ok(src.includes('public open(presetId?: string)'), 'Expected deep-link presetId support in open()');
   });
 
   it('exports valid panchromatic SED CSV rows and exposes 4 hydro-snapshot presets', () => {

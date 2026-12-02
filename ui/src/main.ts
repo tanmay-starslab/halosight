@@ -1031,7 +1031,7 @@ function bootstrap(): void {
   let openRbcodesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openGalaxToolkit = (): void => {};
   let openHaloxToolkit = (): void => {};
-  let openPowderdayToolkit = (): void => {};
+  let openPowderdayToolkit = (_presetId?: string): void => {};
   let openMsaexpToolkit = (_opts?: { popout?: boolean }): void => {};
   let openPyigmToolkit = (): void => {};
   let openPianistpyToolkit = (_opts?: { preset?: string }): void => {};
@@ -3283,7 +3283,7 @@ function bootstrap(): void {
       case 'powderday-toolkit':
       case 'powderday-firefly':
       case 'firefly':
-        openPowderdayToolkit();
+        openPowderdayToolkit(presetId ?? undefined);
         return true;
       case 'msaexp':
       case 'msaexp-toolkit':
@@ -4468,8 +4468,8 @@ function bootstrap(): void {
     void haloxToolkitModal.open();
   };
 
-  openPowderdayToolkit = () => {
-    void powderdayToolkitModal.open();
+  openPowderdayToolkit = (presetId?: string) => {
+    void powderdayToolkitModal.open(presetId);
   };
 
   openMsaexpToolkit = (opts?: { popout?: boolean }) => {

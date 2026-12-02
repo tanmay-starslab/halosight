@@ -1123,13 +1123,14 @@ fn synthesize_mock_images(
 
     let mut out = Vec::with_capacity(bands.len());
     for &(band_id, label, lam_um, instrument) in bands {
+        let lam_rest_um = lam_um / (1.0 + req.redshift);
         let band_lum = match band_id {
-            "uv_fuv" | "opt_r" => interp_sed_at(lambdas, l_atten, lam_um),
-            "alma_b7" => interp_sed_at(lambdas, l_dust, lam_um),
-            _ => interp_sed_at(lambdas, l_total, lam_um),
+            "uv_fuv" | "opt_r" => interp_sed_at(lambdas, l_atten, lam_rest_um),
+            "alma_b7" => interp_sed_at(lambdas, l_dust, lam_rest_um),
+            _ => interp_sed_at(lambdas, l_total, lam_rest_um),
         };
-        let (flux_mjy, ab_mag) = flux_mjy_and_ab_mag(band_lum, lam_um, req.redshift);
-        let k_band = dust_curve_k_over_kv(lam_um, req.dust_law);
+        let (flux_mjy, ab_mag) = flux_mjy_and_ab_mag(band_lum, lam_rest_um, req.redshift);
+        let k_band = dust_curve_k_over_kv(lam_rest_um, req.dust_law);
 
         let mut raw = vec![0.0_f64; n * n];
         let mut raw_sum = 0.0;
@@ -1198,13 +1199,13 @@ fn synthesize_mock_images(
             }
         }
 
-        // Convert peak pixel flux to MJy / sr using pixel angular size
+        // Convert peak pixel flux (mJy) to MJy / sr using pixel angular size (1 mJy = 1e-9 MJy)
         let d_a_kpc = (luminosity_distance_mpc(req.redshift) * 1_000.0)
             / (1.0 + req.redshift).powi(2).max(1.0);
         let pix_rad = (pixel_kpc / d_a_kpc.max(1.0)).max(1e-9);
         let pix_sr = pix_rad * pix_rad;
         let peak_flux_mjy = flux_mjy * (max_raw / raw_sum.max(1e-30));
-        let peak_sb_mjy_sr = (peak_flux_mjy / pix_sr).min(1e12);
+        let peak_sb_mjy_sr = (peak_flux_mjy * 1e-9 / pix_sr).min(1e12);
 
         out.push(MockBandImage {
             band_id: band_id.to_string(),
@@ -1675,6 +1676,43 @@ mod tests {
         // SIMBA SMG (preset 2) should have much higher L_IR and A_V than FIRE-2 dwarf (preset 3)
         assert!(results[2].summary.log10_l_ir_lsun > results[3].summary.log10_l_ir_lsun + 2.0);
         assert!(results[2].summary.a_v_mag > results[3].summary.a_v_mag);
+    }
+
+    #[test]
+    fn mock_images_use_rest_frame_k_correction_and_mjy_per_sr_units() {
+        let presets = powderday_presets();
+        let smg_req = &presets[2].request; // simba_smg_z3 at z = 3.0
+        assert!((smg_req.redshift - 3.0).abs() < 1e-6);
+        let res = run_powderday_toolkit(smg_req).expect("SIMBA SMG z=3 run should succeed");
+
+        let alma = res
+            .mock_images
+            .iter()
+            .find(|m| m.band_id == "alma_b7")
+            .expect("ALMA Band 7 mock image must exist");
+        assert!((alma.wavelength_um - 870.0).abs() < 1e-6);
+
+        // At z = 3.0, observed 870 um probes rest-frame 217.5 um (near dust SED peak),
+        // producing a much higher flux than evaluating the SED at rest-frame 870 um.
+        let lambdas: Vec<f64> = res.sed.iter().map(|p| p.wavelength_um).collect();
+        let l_dust: Vec<f64> = res.sed.iter().map(|p| p.lambda_l_dust_lsun).collect();
+        let lum_rest_217 = interp_sed_at(&lambdas, &l_dust, 870.0 / (1.0 + smg_req.redshift));
+        let (expected_flux_mjy, _) =
+            flux_mjy_and_ab_mag(lum_rest_217, 870.0 / (1.0 + smg_req.redshift), smg_req.redshift);
+        assert!(
+            (alma.flux_mjy - expected_flux_mjy).abs() / expected_flux_mjy.max(1e-12) < 1e-6,
+            "ALMA Band 7 flux should match rest-frame 217.5 um K-corrected flux"
+        );
+
+        // Peak surface brightness must be in MJy/sr (1e-9 MJy/mJy), not raw mJy/sr
+        for img in &res.mock_images {
+            assert!(
+                img.peak_sb_mjy_sr > 0.0 && img.peak_sb_mjy_sr < 1e9,
+                "peak_sb_mjy_sr for {} out of realistic MJy/sr bounds: {}",
+                img.band_id,
+                img.peak_sb_mjy_sr
+            );
+        }
     }
 
     #[test]

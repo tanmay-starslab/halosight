@@ -342,12 +342,19 @@ function ensureStyles(): void {
   border-color: rgba(251, 146, 60, 0.55);
 }
 .pd-btn-primary {
-  background: #c2410c;
-  border-color: #ea580c;
+  background: #0369a1;
+  border-color: #0284c7;
   color: #ffffff;
 }
 .pd-btn-primary:hover {
-  background: #9a3412;
+  background: #075985;
+}
+.pd-btn:focus-visible,
+.pd-tab:focus-visible,
+.pd-select:focus-visible,
+.pd-range:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
 }
 .pd-body {
   display: grid;
@@ -532,9 +539,12 @@ function ensureStyles(): void {
   background: #e2e8f0;
 }
 [data-theme="light"] .pd-btn-primary {
-  background: #c2410c;
+  background: #0369a1;
   color: #ffffff;
-  border-color: #9a3412;
+  border-color: #075985;
+}
+[data-theme="light"] .pd-btn-primary:hover {
+  background: #075985;
 }
 [data-theme="light"] .pd-kpi {
   background: #f8fafc;
@@ -582,6 +592,8 @@ export class PowderdayToolkitModal {
   private activeTab: PowderdayTabId = 'sed';
   private isOpen = false;
   private runTimer: number | null = null;
+  private runAbortController: AbortController | null = null;
+  private runRequestSeq = 0;
   private resizeObserver: ResizeObserver | null = null;
   private previousFocus: HTMLElement | null = null;
 
@@ -825,6 +837,10 @@ export class PowderdayToolkitModal {
   }
 
   private syncControlsFromRequest(): void {
+    const presetSel = this.backdrop.querySelector('[data-pd-preset]') as HTMLSelectElement | null;
+    if (presetSel && POWDERDAY_PRESET_MAP[this.req.preset_id]) {
+      presetSel.value = this.req.preset_id;
+    }
     const suiteSel = this.backdrop.querySelector('[data-pd-suite]') as HTMLSelectElement | null;
     if (suiteSel) suiteSel.value = this.req.snapshot_suite;
     const dustSel = this.backdrop.querySelector('[data-pd-dust-law]') as HTMLSelectElement | null;
@@ -853,7 +869,17 @@ export class PowderdayToolkitModal {
     }, 140);
   }
 
-  public open(): void {
+  public open(presetId?: string): void {
+    if (presetId) {
+      const normalized = presetId.trim().toLowerCase();
+      const matchedEntry = Object.entries(POWDERDAY_PRESET_MAP).find(
+        ([id]) => id.toLowerCase() === normalized,
+      );
+      if (matchedEntry) {
+        this.req = { ...matchedEntry[1].request };
+        this.syncControlsFromRequest();
+      }
+    }
     this.previousFocus = document.activeElement as HTMLElement | null;
     this.isOpen = true;
     this.backdrop.hidden = false;
@@ -870,6 +896,13 @@ export class PowderdayToolkitModal {
   }
 
   public close(): void {
+    if (this.runTimer !== null) {
+      window.clearTimeout(this.runTimer);
+      this.runTimer = null;
+    }
+    this.runAbortController?.abort();
+    this.runAbortController = null;
+    this.runRequestSeq += 1;
     this.isOpen = false;
     this.backdrop.hidden = true;
     this.backdrop.setAttribute('aria-hidden', 'true');
@@ -892,19 +925,29 @@ export class PowderdayToolkitModal {
   }
 
   private async runSolver(): Promise<void> {
+    this.runAbortController?.abort();
+    const controller = new AbortController();
+    this.runAbortController = controller;
+    const reqSeq = ++this.runRequestSeq;
+
     this.statusText.textContent = 'Running 3D dust radiative transfer and Firefly chi-squared inversion...';
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/powderday/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.req),
+        signal: controller.signal,
       });
+      if (reqSeq !== this.runRequestSeq || controller.signal.aborted) return;
       if (!resp.ok) {
         const err = await resp.text();
+        if (reqSeq !== this.runRequestSeq || controller.signal.aborted) return;
         this.statusText.textContent = `Solver error: ${err}`;
         return;
       }
-      this.result = (await resp.json()) as PowderdayToolkitResult;
+      const payload = (await resp.json()) as PowderdayToolkitResult;
+      if (reqSeq !== this.runRequestSeq || controller.signal.aborted) return;
+      this.result = payload;
       this.renderKpis();
       this.renderCanvas();
       const s = this.result.summary;
@@ -915,7 +958,12 @@ export class PowderdayToolkitModal {
         `Firefly Age (LW/MW) = ${ff.light_weighted_age_gyr.toFixed(2)} / ${ff.mass_weighted_age_gyr.toFixed(2)} Gyr | ` +
         `Reduced Chi2 = ${ff.reduced_chi2.toFixed(2)}`;
     } catch (err) {
+      if (reqSeq !== this.runRequestSeq || controller.signal.aborted) return;
       this.statusText.textContent = `Request failed: ${String(err)}`;
+    } finally {
+      if (this.runAbortController === controller) {
+        this.runAbortController = null;
+      }
     }
   }
 
