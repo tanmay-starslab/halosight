@@ -212,6 +212,7 @@ export interface CommandPaletteActions {
   onOpenHalotoolsToolkit?: () => void;
   onOpenHaloxToolkit?: () => void;
   onOpenDspsToolkit?: () => void;
+  onOpenPowderdayToolkit?: () => void;
   onOpenGrizliToolkit?: () => void;
   onOpenLenstronomyToolkit?: () => void;
   onOpenMesaToolkit?: () => void;
@@ -1220,6 +1221,15 @@ export class CommandPalette {
       'dsps diffstar jax autodiff toolkit dual engine sps sed sfh dust calzetti charlot fall jwst hst sdss lsst photometry quenching',
       31,
       () => this.extraActions.onOpenDspsToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Powderday / Firefly Dust-RT & Spectral Inversion Toolkit',
+      'Dual-Engine Toolkit — FIRE-2/TNG/GIZMO FSPS SEDs, 3D dust-RT T_dust(r), UV/Optical/JWST/ALMA mock images & Firefly chi-squared inversion',
+      'powderday firefly dust radiative transfer fsps fire2 tng gizmo jwst alma pah sed inversion age metallicity',
+      31,
+      () => this.extraActions.onOpenPowderdayToolkit?.(),
     );
     this.pushItem(
       items,

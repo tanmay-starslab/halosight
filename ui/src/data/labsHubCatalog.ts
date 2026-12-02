@@ -42,6 +42,7 @@ export type LabHubActionKey =
   | 'onOpenHalotoolsToolkit'
   | 'onOpenHaloxToolkit'
   | 'onOpenDspsToolkit'
+  | 'onOpenPowderdayToolkit'
   | 'onOpenGalpyToolkit'
   | 'onOpenGalapyToolkit'
   | 'onOpenRbcodesToolkit'
@@ -396,6 +397,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'compare',
     keywords: ['dsps', 'diffstar', 'sps', 'sed', 'sfh', 'jax', 'autodiff', 'calzetti', 'charlot-fall', 'dust', 'jwst', 'hst', 'sdss', 'lsst', 'photometry', 'quenching'],
+  },
+  {
+    id: 'powderday',
+    actionKey: 'onOpenPowderdayToolkit',
+    title: 'Powderday / Firefly Dust-RT Studio',
+    description: 'Hydro-snapshot FSPS SEDs, 3D dust radiative equilibrium T_dust(r), UV/Optical/JWST/ALMA mock images, and Firefly full-spectrum inversion.',
+    category: 'galaxy-ism',
+    icon: 'compare',
+    keywords: ['powderday', 'firefly', 'dust', 'radiative transfer', 'fsps', 'fire2', 'tng', 'gizmo', 'jwst', 'alma', 'pah', 'sed', 'inversion', 'age', 'metallicity'],
   },
   {
     id: 'msaexp',

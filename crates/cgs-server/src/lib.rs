@@ -39,6 +39,7 @@ pub mod grizli_toolkit_api;
 pub mod gw_smbh_api;
 pub mod habitability_api;
 pub mod halox_toolkit_api;
+pub mod powderday_toolkit_api;
 pub mod history_api;
 pub mod igm_eor_api;
 pub mod interop_api;
@@ -1581,6 +1582,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/dsps/run",
             post(dsps_toolkit_api::dsps_run_handler),
+        )
+        // External Astronomy Toolkits: Powderday / Firefly 3D Dust-RT & Full-Spectrum Inversion Studio
+        .route(
+            "/api/toolkits/powderday/status",
+            get(powderday_toolkit_api::powderday_status_handler),
+        )
+        .route(
+            "/api/toolkits/powderday/run",
+            post(powderday_toolkit_api::powderday_run_handler),
         )
         // External Astronomy Toolkits: grizli JWST/HST Slitless Grism Studio (gbrammer/grizli)
         .route(

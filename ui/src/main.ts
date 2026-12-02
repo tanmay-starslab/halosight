@@ -1032,6 +1032,7 @@ function bootstrap(): void {
   let openGalaxToolkit = (): void => {};
   let openHaloxToolkit = (): void => {};
   let openDspsToolkit = (_opts?: { preset?: string }): void => {};
+  let openPowderdayToolkit = (_presetId?: string): void => {};
   let openGrizliToolkit = (_opts?: { preset?: string }): void => {};
   let openMsaexpToolkit = (_opts?: { popout?: boolean }): void => {};
   let openPyigmToolkit = (): void => {};
@@ -1637,6 +1638,15 @@ function bootstrap(): void {
     (m) =>
       new m.DspsToolkitModal({
         onPopOut: () => popOutToolkit('dsps'),
+      }),
+    lazyModalBase,
+  );
+  const powderdayToolkitModal = createLazyModal(
+    'powderdayToolkit',
+    () => import('./components/PowderdayToolkitModal'),
+    (m) =>
+      new m.PowderdayToolkitModal({
+        onPopOut: () => popOutToolkit('powderday'),
       }),
     lazyModalBase,
   );
@@ -3317,6 +3327,12 @@ function bootstrap(): void {
       case 'diffstar':
         openDspsToolkit(presetId ? { preset: presetId } : undefined);
         return true;
+      case 'powderday':
+      case 'powderday-toolkit':
+      case 'powderday-firefly':
+      case 'firefly':
+        openPowderdayToolkit(presetId ?? undefined);
+        return true;
       case 'grizli':
       case 'grizli-toolkit':
       case 'grizli-grism':
@@ -4520,6 +4536,10 @@ function bootstrap(): void {
     void dspsToolkitModal.open(opts);
   };
 
+  openPowderdayToolkit = (presetId?: string) => {
+    void powderdayToolkitModal.open(presetId);
+  };
+
   openGrizliToolkit = (opts?: { preset?: string }) => {
     void grizliToolkitModal.open(opts);
   };
@@ -5629,6 +5649,7 @@ function bootstrap(): void {
       onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
       onOpenHaloxToolkit: () => openHaloxToolkit(),
       onOpenDspsToolkit: () => openDspsToolkit(),
+      onOpenPowderdayToolkit: () => openPowderdayToolkit(),
       onOpenGrizliToolkit: () => openGrizliToolkit(),
       onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
       onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
@@ -5744,6 +5765,7 @@ function bootstrap(): void {
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenHaloxToolkit: () => openHaloxToolkit(),
     onOpenDspsToolkit: () => openDspsToolkit(),
+    onOpenPowderdayToolkit: () => openPowderdayToolkit(),
     onOpenGrizliToolkit: () => openGrizliToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
     onOpenGalapyToolkit: () => openGalapyToolkit(),
