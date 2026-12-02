@@ -25,6 +25,11 @@ import { coveringCurveKpc } from '../lib/columnStats';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { lut } from '../engine/colormaps';
 import {
+  createCachedThemePalette,
+  createRafScheduler,
+  type RafScheduler,
+} from '../utils/canvasPerf';
+import {
   clearPinnedRef,
   cloneIonSpectra,
   formatShortCompareLabel,
@@ -1712,10 +1717,9 @@ export function formatTickValue(v: number): string {
   return Number(v.toFixed(2)).toString();
 }
 
-function readAnalysisPalette(isLight: boolean): AnalysisPalette {
+const cachedAnalysisPalette = createCachedThemePalette<AnalysisPalette>((isLight, cvd) => {
   const cs = getComputedStyle(document.documentElement);
   const css = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
-  const cvd = store.get().colorblindSafe;
   return {
     isLight,
     canvasBg: css('--canvas-bg', isLight ? '#ebebe5' : '#07080b'),
@@ -1770,6 +1774,10 @@ function readAnalysisPalette(isLight: boolean): AnalysisPalette {
     losRefText: isLight ? '#334155' : '#cbd5e1',
     losCrosshair: isLight ? 'rgba(154, 101, 8, 0.85)' : 'rgba(251, 191, 36, 0.88)',
   };
+});
+
+function readAnalysisPalette(isLight: boolean): AnalysisPalette {
+  return cachedAnalysisPalette.get(isLight, store.get().colorblindSafe);
 }
 
 /** Perceptually uniform metallicity colormap (plasma-inspired, high contrast on both dark & light). */
@@ -2104,6 +2112,23 @@ export class AnalysisView {
   private tooltipEl!: HTMLElement;
   private resizeObserver: ResizeObserver;
   private unsubComparison: () => void;
+  private radialCssW = 0;
+  private radialCssH = 0;
+  private phaseCssW = 0;
+  private phaseCssH = 0;
+  private gridCssW = 0;
+  private gridCssH = 0;
+  private radialOffsetInGrid: { x: number; y: number } | null = null;
+  private phaseOffsetInGrid: { x: number; y: number } | null = null;
+  private lastTooltipText = '';
+  private lastTooltipMaxW = '';
+  private cachedTipW = 240;
+  private cachedTipH = 28;
+  private pendingRadialMoveEv: PointerEvent | null = null;
+  private pendingPhaseMoveEv: PointerEvent | null = null;
+  private radialMoveScheduler!: RafScheduler;
+  private phaseMoveScheduler!: RafScheduler;
+  private fcSliderScheduler!: RafScheduler;
 
   private callbacks: AnalysisViewCallbacks;
   private analysisMode: AnalysisSubMode = 'radial-phase';
@@ -2984,6 +3009,8 @@ export class AnalysisView {
     const rw = this.radialCanvas.clientWidth;
     const rh = this.radialCanvas.clientHeight;
     if (rw > 0 && rh > 0) {
+      this.radialCssW = rw;
+      this.radialCssH = rh;
       this.radialCanvas.width = Math.round(rw * dpr);
       this.radialCanvas.height = Math.round(rh * dpr);
       this.radialCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -2991,10 +3018,16 @@ export class AnalysisView {
     const pw = this.phaseCanvas.clientWidth;
     const ph = this.phaseCanvas.clientHeight;
     if (pw > 0 && ph > 0) {
+      this.phaseCssW = pw;
+      this.phaseCssH = ph;
       this.phaseCanvas.width = Math.round(pw * dpr);
       this.phaseCanvas.height = Math.round(ph * dpr);
       this.phaseCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
+    this.gridCssW = this.gridEl.clientWidth;
+    this.gridCssH = this.gridEl.clientHeight;
+    this.radialOffsetInGrid = null;
+    this.phaseOffsetInGrid = null;
     if ((rw > 0 && rh > 0) || (pw > 0 && ph > 0)) {
       this.draw();
     }
@@ -3767,6 +3800,15 @@ export class AnalysisView {
       }
     });
 
+    this.fcSliderScheduler = createRafScheduler(() => {
+      if (this.analysisMode === 'azimuthal') {
+        this.refreshAzimuthalProfile();
+      }
+      this.ensureMapFcLoaded();
+      this.refreshObsCrossmatch();
+      this.draw();
+    });
+
     this.fcThreshSlider.addEventListener('input', () => {
       const val = Number(this.fcThreshSlider.value);
       if (!Number.isFinite(val)) return;
@@ -3776,12 +3818,7 @@ export class AnalysisView {
       this.hoveredFcBinIdx = null;
       this.hoveredAzBinIdx = null;
       this.hideTooltip();
-      if (this.analysisMode === 'azimuthal') {
-        this.refreshAzimuthalProfile();
-      }
-      this.ensureMapFcLoaded();
-      this.refreshObsCrossmatch();
-      this.draw();
+      this.fcSliderScheduler.schedule();
     });
 
     this.mapFcToggleBtn.addEventListener('click', () => {
@@ -3859,7 +3896,10 @@ export class AnalysisView {
       this.exportPng2x();
     });
 
-    this.radialCanvas.addEventListener('pointermove', (e) => {
+    this.radialMoveScheduler = createRafScheduler(() => {
+      const e = this.pendingRadialMoveEv;
+      this.pendingRadialMoveEv = null;
+      if (!e) return;
       if (this.analysisMode === 'azimuthal') {
         this.handleAzPolarPointerMove(e);
       } else if (this.analysisMode === 'los') {
@@ -3870,7 +3910,14 @@ export class AnalysisView {
         this.handleRadialPointerMove(e);
       }
     });
+
+    this.radialCanvas.addEventListener('pointermove', (e) => {
+      this.pendingRadialMoveEv = e;
+      this.radialMoveScheduler.schedule();
+    });
     this.radialCanvas.addEventListener('pointerleave', () => {
+      this.radialMoveScheduler.cancel();
+      this.pendingRadialMoveEv = null;
       const hadHover =
         this.hoveredRadialIdx !== null ||
         this.hoveredFcBinIdx !== null ||
@@ -3879,14 +3926,15 @@ export class AnalysisView {
       this.hoveredRadialIdx = null;
       this.hoveredFcBinIdx = null;
       this.hoveredAzPolarIdx = null;
-      if (this.hoveredLosIdx !== null) {
+      const wasLos = this.hoveredLosIdx !== null;
+      if (wasLos) {
         this.hoveredLosIdx = null;
         this.clearLosVelocityHighlight();
       }
       this.radialCanvas.style.cursor = 'default';
       if (hadHover) {
         this.hideTooltip();
-        this.draw();
+        this.draw(wasLos ? 'both' : 'radial');
       }
     });
     this.radialCanvas.addEventListener('click', (e) => {
@@ -3897,7 +3945,10 @@ export class AnalysisView {
       }
     });
 
-    this.phaseCanvas.addEventListener('pointermove', (e) => {
+    this.phaseMoveScheduler = createRafScheduler(() => {
+      const e = this.pendingPhaseMoveEv;
+      this.pendingPhaseMoveEv = null;
+      if (!e) return;
       if (this.analysisMode === 'azimuthal') {
         this.handleAzProfilePointerMove(e);
       } else if (this.analysisMode === 'los') {
@@ -3908,7 +3959,14 @@ export class AnalysisView {
         this.handlePhasePointerMove(e);
       }
     });
+
+    this.phaseCanvas.addEventListener('pointermove', (e) => {
+      this.pendingPhaseMoveEv = e;
+      this.phaseMoveScheduler.schedule();
+    });
     this.phaseCanvas.addEventListener('pointerleave', () => {
+      this.phaseMoveScheduler.cancel();
+      this.pendingPhaseMoveEv = null;
       const hadHover =
         this.hoveredPhaseIdx !== null ||
         this.hoveredIonIonIdx !== null ||
@@ -3917,7 +3975,8 @@ export class AnalysisView {
       this.hoveredPhaseIdx = null;
       this.hoveredIonIonIdx = null;
       this.hoveredAzBinIdx = null;
-      if (this.hoveredLosIdx !== null) {
+      const wasLos = this.hoveredLosIdx !== null;
+      if (wasLos) {
         this.hoveredLosIdx = null;
         this.clearLosVelocityHighlight();
       }
@@ -3925,7 +3984,7 @@ export class AnalysisView {
       this.phaseCanvas.style.cursor = 'default';
       if (hadHover) {
         this.hideTooltip();
-        this.draw();
+        this.draw(wasLos ? 'both' : 'phase');
       }
     });
     this.phaseCanvas.addEventListener('mouseleave', () => {
@@ -5523,7 +5582,7 @@ export class AnalysisView {
     return { xMin: -6.4, xMax: 1.2, yMin: 3.4, yMax: 7.8 };
   }
 
-  private draw(): void {
+  private draw(target: 'both' | 'radial' | 'phase' = 'both'): void {
     const u = this.lastUpdate;
     if (!u || !this.isVisible || this.analysisMode === 'map') return;
 
@@ -5533,105 +5592,117 @@ export class AnalysisView {
     const isLos = this.analysisMode === 'los';
     const isAz = this.analysisMode === 'azimuthal';
 
-    const rw = this.radialCanvas.clientWidth;
-    const rh = this.radialCanvas.clientHeight;
-    if (rw > 0 && rh > 0) {
-      this.radialCtx.save();
-      this.radialCtx.clearRect(0, 0, rw, rh);
-      this.radialCtx.fillStyle = pal.cardBg;
-      this.radialCtx.fillRect(0, 0, rw, rh);
-      this.radialCtx.textBaseline = 'alphabetic';
-      this.radialCtx.textAlign = 'left';
-      if (isAz) {
-        this.azPolarCache = this.drawAzimuthalPolarMap(
-          this.radialCtx,
-          { x: 0, y: 0, w: rw, h: rh },
-          pal,
-          st,
-          false,
-          false,
-        );
-      } else if (isLos) {
-        this.losStateCache = this.drawLosPhysicalState(
-          this.radialCtx,
-          { x: 0, y: 0, w: rw, h: rh },
-          pal,
-          st,
-          false,
-          false,
-        );
-      } else if (isFc) {
-        this.fcCache = this.drawCoveringFraction(
-          this.radialCtx,
-          { x: 0, y: 0, w: rw, h: rh },
-          pal,
-          st,
-          false,
-          false,
-        );
-      } else {
-        this.radialCache = this.drawRadialProfile(
-          this.radialCtx,
-          { x: 0, y: 0, w: rw, h: rh },
-          pal,
-          st,
-          false,
-          false,
-        );
+    if (target === 'both' || target === 'radial') {
+      if (this.radialCssW <= 0 || this.radialCssH <= 0) {
+        this.radialCssW = this.radialCanvas.clientWidth;
+        this.radialCssH = this.radialCanvas.clientHeight;
       }
-      this.radialCtx.restore();
+      const rw = this.radialCssW;
+      const rh = this.radialCssH;
+      if (rw > 0 && rh > 0) {
+        this.radialCtx.save();
+        this.radialCtx.clearRect(0, 0, rw, rh);
+        this.radialCtx.fillStyle = pal.cardBg;
+        this.radialCtx.fillRect(0, 0, rw, rh);
+        this.radialCtx.textBaseline = 'alphabetic';
+        this.radialCtx.textAlign = 'left';
+        if (isAz) {
+          this.azPolarCache = this.drawAzimuthalPolarMap(
+            this.radialCtx,
+            { x: 0, y: 0, w: rw, h: rh },
+            pal,
+            st,
+            false,
+            false,
+          );
+        } else if (isLos) {
+          this.losStateCache = this.drawLosPhysicalState(
+            this.radialCtx,
+            { x: 0, y: 0, w: rw, h: rh },
+            pal,
+            st,
+            false,
+            false,
+          );
+        } else if (isFc) {
+          this.fcCache = this.drawCoveringFraction(
+            this.radialCtx,
+            { x: 0, y: 0, w: rw, h: rh },
+            pal,
+            st,
+            false,
+            false,
+          );
+        } else {
+          this.radialCache = this.drawRadialProfile(
+            this.radialCtx,
+            { x: 0, y: 0, w: rw, h: rh },
+            pal,
+            st,
+            false,
+            false,
+          );
+        }
+        this.radialCtx.restore();
+      }
+      this.radialBrushOverlay?.redrawPersisted();
     }
 
-    const pw = this.phaseCanvas.clientWidth;
-    const ph = this.phaseCanvas.clientHeight;
-    if (pw > 0 && ph > 0) {
-      this.phaseCtx.save();
-      this.phaseCtx.clearRect(0, 0, pw, ph);
-      this.phaseCtx.fillStyle = pal.cardBg;
-      this.phaseCtx.fillRect(0, 0, pw, ph);
-      this.phaseCtx.textBaseline = 'alphabetic';
-      this.phaseCtx.textAlign = 'left';
-      if (isAz) {
-        this.azProfileCache = this.drawAzimuthalBimodalityProfile(
-          this.phaseCtx,
-          { x: 0, y: 0, w: pw, h: ph },
-          pal,
-          st,
-          false,
-          false,
-        );
-      } else if (isLos) {
-        this.losKinCache = this.drawLosKinematics(
-          this.phaseCtx,
-          { x: 0, y: 0, w: pw, h: ph },
-          pal,
-          st,
-          false,
-          false,
-        );
-      } else if (isFc) {
-        this.ionIonCache = this.drawIonIonDiagnostic(
-          this.phaseCtx,
-          { x: 0, y: 0, w: pw, h: ph },
-          pal,
-          st,
-          false,
-          false,
-        );
-      } else {
-        this.phaseCache = this.drawPhaseDiagram(
-          this.phaseCtx,
-          { x: 0, y: 0, w: pw, h: ph },
-          pal,
-          st,
-          false,
-          false,
-        );
+    if (target === 'both' || target === 'phase') {
+      if (this.phaseCssW <= 0 || this.phaseCssH <= 0) {
+        this.phaseCssW = this.phaseCanvas.clientWidth;
+        this.phaseCssH = this.phaseCanvas.clientHeight;
       }
-      this.phaseCtx.restore();
+      const pw = this.phaseCssW;
+      const ph = this.phaseCssH;
+      if (pw > 0 && ph > 0) {
+        this.phaseCtx.save();
+        this.phaseCtx.clearRect(0, 0, pw, ph);
+        this.phaseCtx.fillStyle = pal.cardBg;
+        this.phaseCtx.fillRect(0, 0, pw, ph);
+        this.phaseCtx.textBaseline = 'alphabetic';
+        this.phaseCtx.textAlign = 'left';
+        if (isAz) {
+          this.azProfileCache = this.drawAzimuthalBimodalityProfile(
+            this.phaseCtx,
+            { x: 0, y: 0, w: pw, h: ph },
+            pal,
+            st,
+            false,
+            false,
+          );
+        } else if (isLos) {
+          this.losKinCache = this.drawLosKinematics(
+            this.phaseCtx,
+            { x: 0, y: 0, w: pw, h: ph },
+            pal,
+            st,
+            false,
+            false,
+          );
+        } else if (isFc) {
+          this.ionIonCache = this.drawIonIonDiagnostic(
+            this.phaseCtx,
+            { x: 0, y: 0, w: pw, h: ph },
+            pal,
+            st,
+            false,
+            false,
+          );
+        } else {
+          this.phaseCache = this.drawPhaseDiagram(
+            this.phaseCtx,
+            { x: 0, y: 0, w: pw, h: ph },
+            pal,
+            st,
+            false,
+            false,
+          );
+        }
+        this.phaseCtx.restore();
+      }
+      this.phaseBrushOverlay?.redrawPersisted();
     }
-    this.phaseBrushOverlay?.redrawPersisted();
-    this.radialBrushOverlay?.redrawPersisted();
   }
 
   private renderToContext(
@@ -10748,9 +10819,10 @@ export class AnalysisView {
     if (rIdx !== null && this.radialCache) {
       const hit = this.radialCache.screenPts[rIdx];
       const pt = hit.pt;
+      const hadOtherHover = this.hoveredPhaseIdx !== null;
       const changed =
         this.hoveredRadialIdx !== rIdx ||
-        this.hoveredPhaseIdx !== null ||
+        hadOtherHover ||
         this.hoveredObsPoint !== null;
       this.hoveredObsPoint = null;
       this.hoveredRadialIdx = rIdx;
@@ -10767,7 +10839,7 @@ export class AnalysisView {
         hit.sy,
         `${rayLabel} (${pt.id})  |  b = ${bStr}  |  log₁₀ N(${this.selectedIon}) = ${pt.logN.toFixed(2)}${activeTag}`,
       );
-      if (changed) this.draw();
+      if (changed) this.draw(hadOtherHover ? 'both' : 'radial');
       return;
     }
 
@@ -10776,7 +10848,7 @@ export class AnalysisView {
       this.hoveredObsPoint = null;
       this.radialCanvas.style.cursor = 'default';
       this.hideTooltip();
-      this.draw();
+      this.draw('radial');
     }
   }
 
@@ -10789,7 +10861,8 @@ export class AnalysisView {
     if (pIdx !== null && this.phaseCache) {
       const hit = this.phaseCache.screenPts[pIdx];
       const parcel = hit.parcel;
-      const changed = this.hoveredPhaseIdx !== pIdx || this.hoveredRadialIdx !== null;
+      const hadOtherHover = this.hoveredRadialIdx !== null;
+      const changed = this.hoveredPhaseIdx !== pIdx || hadOtherHover;
       this.hoveredRadialIdx = null;
       this.hoveredPhaseIdx = pIdx;
       this.phaseCanvas.style.cursor = 'crosshair';
@@ -10818,7 +10891,7 @@ export class AnalysisView {
         `${line1}\n${line2}`,
         this.phaseCache.rect,
       );
-      if (changed) this.draw();
+      if (changed) this.draw(hadOtherHover ? 'both' : 'phase');
       return;
     }
 
@@ -10827,7 +10900,7 @@ export class AnalysisView {
       this.phaseCanvas.style.cursor = 'default';
       this.clearPhaseVelocityHighlight();
       this.hideTooltip();
-      this.draw();
+      this.draw('phase');
     }
   }
 
@@ -10869,27 +10942,49 @@ export class AnalysisView {
     text: string,
     clampRect?: PlotRect,
   ): void {
-    const gridRect = this.gridEl.getBoundingClientRect();
-    const canvasRect = canvasEl.getBoundingClientRect();
-    const offsetX = canvasRect.left - gridRect.left;
-    const offsetY = canvasRect.top - gridRect.top;
+    const isRadial = canvasEl === this.radialCanvas;
+    let offset = isRadial ? this.radialOffsetInGrid : this.phaseOffsetInGrid;
+    if (!offset || this.gridCssW <= 0 || this.gridCssH <= 0) {
+      const gridRect = this.gridEl.getBoundingClientRect();
+      const canvasRect = canvasEl.getBoundingClientRect();
+      offset = { x: canvasRect.left - gridRect.left, y: canvasRect.top - gridRect.top };
+      if (isRadial) this.radialOffsetInGrid = offset;
+      else this.phaseOffsetInGrid = offset;
+      if (gridRect.width > 0 && gridRect.height > 0) {
+        this.gridCssW = gridRect.width;
+        this.gridCssH = gridRect.height;
+      }
+    }
+    const offsetX = offset.x;
+    const offsetY = offset.y;
     const gx = offsetX + sx;
     const gy = offsetY + sy;
 
-    if (clampRect) {
-      const innerMaxW = Math.max(140, Math.floor(clampRect.w - 16));
-      this.tooltipEl.style.maxWidth = `${Math.min(320, innerMaxW)}px`;
-    } else {
-      this.tooltipEl.style.maxWidth = '';
+    const maxWVal = clampRect ? `${Math.min(320, Math.max(140, Math.floor(clampRect.w - 16)))}px` : '';
+    const contentChanged =
+      text !== this.lastTooltipText ||
+      maxWVal !== this.lastTooltipMaxW ||
+      !this.tooltipEl.classList.contains('visible');
+
+    if (contentChanged) {
+      if (maxWVal !== this.lastTooltipMaxW) {
+        this.tooltipEl.style.maxWidth = maxWVal;
+        this.lastTooltipMaxW = maxWVal;
+      }
+      if (text !== this.lastTooltipText) {
+        this.tooltipEl.textContent = text;
+        this.lastTooltipText = text;
+      }
+      this.tooltipEl.classList.add('visible');
+      this.tooltipEl.setAttribute('aria-hidden', 'false');
+      this.cachedTipW = this.tooltipEl.offsetWidth || 240;
+      this.cachedTipH = this.tooltipEl.offsetHeight || 28;
     }
 
-    this.tooltipEl.textContent = text;
-    this.tooltipEl.classList.add('visible');
-    this.tooltipEl.setAttribute('aria-hidden', 'false');
-    const wrapW = this.gridEl.clientWidth;
-    const wrapH = this.gridEl.clientHeight;
-    const tipW = this.tooltipEl.offsetWidth || 240;
-    const tipH = this.tooltipEl.offsetHeight || 28;
+    const wrapW = this.gridCssW > 0 ? this.gridCssW : this.gridEl.clientWidth;
+    const wrapH = this.gridCssH > 0 ? this.gridCssH : this.gridEl.clientHeight;
+    const tipW = this.cachedTipW;
+    const tipH = this.cachedTipH;
 
     let tipX: number;
     let tipY: number;
@@ -10917,6 +11012,7 @@ export class AnalysisView {
   }
 
   private hideTooltip(): void {
+    this.lastTooltipText = '';
     this.tooltipEl.classList.remove('visible');
     this.tooltipEl.setAttribute('aria-hidden', 'true');
   }
@@ -10973,6 +11069,11 @@ export class AnalysisView {
   }
 
   destroy(): void {
+    this.radialMoveScheduler?.cancel();
+    this.phaseMoveScheduler?.cancel();
+    this.fcSliderScheduler?.cancel();
+    this.pendingRadialMoveEv = null;
+    this.pendingPhaseMoveEv = null;
     this.clearLosVelocityHighlight();
     this.clearPhaseVelocityHighlight();
     this.unsubComparison();

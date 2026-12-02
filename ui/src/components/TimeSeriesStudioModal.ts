@@ -1,5 +1,6 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
+import { getCachedRgbLut256 } from '../utils/canvasPerf';
 import { formatMathHtml } from '../utils/mathFormat';
 import { buildZipArchive, downloadBlob, encodeAnimatedGif89a, type GifFrameInput } from '../utils/movieExport';
 import { uisfx } from '../utils/uisfx';
@@ -191,6 +192,9 @@ function getFieldCmap(field: TimeSeriesFieldId, cvdSafe: boolean): readonly RgbS
       return CMAP_BFIELD;
   }
 }
+
+const TS_CMAP_LUT_CACHE = new WeakMap<readonly RgbStop[], Map<number, Uint8ClampedArray>>();
+const TS_PERCEPTUAL_GAMMA = 0.88;
 
 function sampleRgb(stops: readonly RgbStop[], tRaw: number): [number, number, number] {
   const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
@@ -804,6 +808,9 @@ export class TimeSeriesStudioModal {
   };
   private offscreenCanvas: HTMLCanvasElement;
   private offscreenCtx: CanvasRenderingContext2D;
+  private offscreenImageData: ImageData | null = null;
+  private mainCanvasCssW = 0;
+  private mainCanvasCssH = 0;
 
   // DOM refs
   private presetSelect!: HTMLSelectElement;
@@ -1265,6 +1272,8 @@ export class TimeSeriesStudioModal {
     const stage = this.el.querySelector('.ts-stage');
     if (stage && typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
+        this.mainCanvasCssW = 0;
+        this.mainCanvasCssH = 0;
         if (this.openState) this.redrawAll();
       });
       this.resizeObserver.observe(stage);
@@ -1528,10 +1537,26 @@ export class TimeSeriesStudioModal {
     targetW?: number,
     targetH?: number,
   ): void {
-    const rect = canvas.getBoundingClientRect();
     const dpr = targetW ? 1 : Math.min(2, window.devicePixelRatio || 1);
-    const cssW = targetW ?? Math.max(320, Math.round(rect.width));
-    const cssH = targetH ?? Math.max(240, Math.round(rect.height));
+    let cssW: number;
+    let cssH: number;
+    if (targetW !== undefined && targetH !== undefined) {
+      cssW = targetW;
+      cssH = targetH;
+    } else if (canvas === this.mainCanvas && this.mainCanvasCssW > 0 && this.mainCanvasCssH > 0) {
+      cssW = targetW ?? this.mainCanvasCssW;
+      cssH = targetH ?? this.mainCanvasCssH;
+    } else {
+      const rect = canvas.getBoundingClientRect();
+      const measuredW = Math.max(320, Math.round(rect.width));
+      const measuredH = Math.max(240, Math.round(rect.height));
+      if (canvas === this.mainCanvas && rect.width > 0 && rect.height > 0) {
+        this.mainCanvasCssW = measuredW;
+        this.mainCanvasCssH = measuredH;
+      }
+      cssW = targetW ?? measuredW;
+      cssH = targetH ?? measuredH;
+    }
     const pxW = Math.round(cssW * dpr);
     const pxH = Math.round(cssH * dpr);
     if (canvas.width !== pxW || canvas.height !== pxH) {
@@ -1557,24 +1582,43 @@ export class TimeSeriesStudioModal {
     if (this.offscreenCanvas.width !== n || this.offscreenCanvas.height !== n) {
       this.offscreenCanvas.width = n;
       this.offscreenCanvas.height = n;
+      this.offscreenImageData = null;
     }
-    const imgData = this.offscreenCtx.createImageData(n, n);
+    if (
+      !this.offscreenImageData ||
+      this.offscreenImageData.width !== n ||
+      this.offscreenImageData.height !== n
+    ) {
+      this.offscreenImageData = this.offscreenCtx.createImageData(n, n);
+    }
+    const imgData = this.offscreenImageData;
     const cmap = getFieldCmap(this.field, store.get().colorblindSafe);
+    // Precomputed 256-entry LUT with perceptual gamma (0.88) baked in — zero per-pixel Math.pow or tuple allocations
+    const lut = getCachedRgbLut256(
+      TS_CMAP_LUT_CACHE,
+      cmap,
+      (t) => sampleRgb(cmap, t),
+      TS_PERCEPTUAL_GAMMA,
+    );
     const [lo, hi] = frame.locked_joint_bounds;
     const invSpan = 1 / Math.max(1e-5, hi - lo);
     const vals = frame.values;
+    const data = imgData.data;
+    const total = n * n;
 
-    for (let i = 0; i < n * n; i++) {
+    for (let i = 0; i < total; i++) {
       const v = vals[i];
-      const norm = Number.isFinite(v) ? Math.max(0, Math.min(1, (v - lo) * invSpan)) : 0;
-      // Subtle perceptual gamma lift so diffuse CGM / shock structures stay luminous
-      const t = Math.pow(norm, 0.88);
-      const [r, g, b] = sampleRgb(cmap, t);
+      let lutIdx = 0;
+      if (Number.isFinite(v)) {
+        const norm = (v - lo) * invSpan;
+        lutIdx = norm <= 0 ? 0 : norm >= 1 ? 255 : (norm * 255 + 0.5) | 0;
+      }
+      const l = lutIdx * 3;
       const o = i * 4;
-      imgData.data[o] = r;
-      imgData.data[o + 1] = g;
-      imgData.data[o + 2] = b;
-      imgData.data[o + 3] = 255;
+      data[o] = lut[l];
+      data[o + 1] = lut[l + 1];
+      data[o + 2] = lut[l + 2];
+      data[o + 3] = 255;
     }
     this.offscreenCtx.putImageData(imgData, 0, 0);
 

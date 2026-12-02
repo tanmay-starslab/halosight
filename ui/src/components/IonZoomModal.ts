@@ -59,6 +59,13 @@ import {
   type LineListPresetId,
 } from '../lib/lineListOverlay';
 import { store } from '../state/store';
+import {
+  createCachedThemePalette,
+  createRafScheduler,
+  ensureStaticLayer,
+  type OffscreenStaticLayer,
+  type RafScheduler,
+} from '../utils/canvasPerf';
 import type {
   IonSpectrum,
   SightlineAnomalyFlag,
@@ -1782,7 +1789,7 @@ function getAtomicParams(spec: IonSpectrum): AtomicParams {
   };
 }
 
-function readZoomPalette(isLight: boolean): ZoomPalette {
+const cachedZoomPalette = createCachedThemePalette<ZoomPalette>((isLight, colorblindSafe) => {
   const cs = getComputedStyle(document.documentElement);
   const css = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
 
@@ -1805,7 +1812,7 @@ function readZoomPalette(isLight: boolean): ZoomPalette {
     obsStepStroke: isLight ? 'rgba(24, 28, 38, 0.84)' : 'rgba(226, 232, 240, 0.78)',
     obsFillTint: isLight ? 'rgba(24, 28, 38, 0.045)' : 'rgba(226, 232, 240, 0.04)',
     intrinsicStroke: isLight ? 'rgba(82, 88, 102, 0.50)' : 'rgba(148, 163, 184, 0.44)',
-    modelStroke: store.get().colorblindSafe
+    modelStroke: colorblindSafe
       ? isLight
         ? '#0072B2'
         : '#E69F00'
@@ -1855,6 +1862,10 @@ function readZoomPalette(isLight: boolean): ZoomPalette {
     cogDiamondStroke: isLight ? '#ffffff' : '#090a0d',
     cogTooltipBg: isLight ? 'rgba(255, 255, 252, 0.96)' : 'rgba(14, 16, 23, 0.94)',
   };
+});
+
+function readZoomPalette(isLight: boolean): ZoomPalette {
+  return cachedZoomPalette.get(isLight, store.get().colorblindSafe);
 }
 
 function convolveFineToGrid(
@@ -2474,6 +2485,20 @@ export class IonZoomModal {
   private dragAnchorVel: number | null = null;
   private lastLayout: CanvasLayout | null = null;
   private lastHighlightSentAt = 0;
+  private pendingPointerEv: PointerEvent | null = null;
+  private pointerMoveScheduler!: RafScheduler;
+  private sliderDrawScheduler!: RafScheduler;
+  private canvasWrapCssW = 0;
+  private canvasWrapCssH = 0;
+  private voigtStaticLayer: OffscreenStaticLayer | null = null;
+  private voigtStaticVersion = 0;
+  private voigtOverlayGeom: {
+    fluxTopY: number;
+    fluxH: number;
+    fMin: number;
+    fMax: number;
+    rLim: number;
+  } | null = null;
 
   private cogDataset: CogDataset | null = null;
   private cogFetchToken = 0;
@@ -3240,6 +3265,11 @@ export class IonZoomModal {
       });
     });
 
+    this.sliderDrawScheduler = createRafScheduler(() => {
+      this.syncLineOverlayControls();
+      this.draw();
+    });
+
     this.linesZInputEl.addEventListener('input', () => {
       const parsed = Number.parseFloat(this.linesZInputEl.value);
       if (!Number.isFinite(parsed)) return;
@@ -3249,15 +3279,13 @@ export class IonZoomModal {
       this.lineOverlayZList = clamped;
       this.lineOverlayScrubDvKms = 0;
       this.linesSliderEl.value = '0';
-      this.syncLineOverlayControls();
-      this.draw();
+      this.sliderDrawScheduler.schedule();
     });
 
     this.linesSliderEl.addEventListener('input', () => {
       const dv = Number.parseFloat(this.linesSliderEl.value);
       this.lineOverlayScrubDvKms = Number.isFinite(dv) ? dv : 0;
-      this.syncLineOverlayControls();
-      this.draw();
+      this.sliderDrawScheduler.schedule();
     });
 
     const commitScrub = () => {
@@ -3441,7 +3469,7 @@ export class IonZoomModal {
       }
     });
 
-    this.canvas.addEventListener('pointermove', (e) => {
+    const processPointerMove = (e: PointerEvent) => {
       if (!this.context) return;
       const rect = this.canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
@@ -3458,6 +3486,7 @@ export class IonZoomModal {
 
       if (!this.lastLayout) return;
       const l = this.lastLayout;
+      let caliperChanged = false;
 
       if (this.dragStartX !== null) {
         this.dragCurX = Math.max(l.plotX, Math.min(l.plotX + l.plotW, x));
@@ -3467,9 +3496,10 @@ export class IonZoomModal {
           const v1 = Math.max(this.dragAnchorVel, curVel);
           if (Math.abs(this.dragCurX - this.dragStartX) >= 5 && v1 - v0 >= 1) {
             this.caliperWindow = [v0, v1];
+            caliperChanged = true;
             this.recomputeCaliperKinematics();
             this.syncCaliperReadout();
-    this.syncCompareLsfReadout();
+            this.syncCompareLsfReadout();
           }
         }
       }
@@ -3497,10 +3527,33 @@ export class IonZoomModal {
         this.hudEl.classList.remove('visible');
         this.canvas.classList.remove('is-handle-hover');
       }
-      this.draw();
+      this.draw(!caliperChanged);
+    };
+
+    this.pointerMoveScheduler = createRafScheduler(() => {
+      const ev = this.pendingPointerEv;
+      this.pendingPointerEv = null;
+      if (ev) processPointerMove(ev);
+    });
+
+    this.canvas.addEventListener('pointermove', (e) => {
+      this.pendingPointerEv = e;
+      this.pointerMoveScheduler.schedule();
     });
 
     const finishDrag = (e?: PointerEvent) => {
+      if (e) {
+        this.pointerMoveScheduler?.flush();
+        if (this.dragStartX !== null && this.lastLayout) {
+          const rect = this.canvas.getBoundingClientRect();
+          const x = e.clientX - rect.left;
+          const l = this.lastLayout;
+          this.dragCurX = Math.max(l.plotX, Math.min(l.plotX + l.plotW, x));
+        }
+      } else {
+        this.pointerMoveScheduler?.cancel();
+        this.pendingPointerEv = null;
+      }
       if (this.dragStartX === null || this.dragCurX === null || !this.lastLayout) {
         this.dragStartX = null;
         this.dragCurX = null;
@@ -3566,6 +3619,8 @@ export class IonZoomModal {
     this.canvas.addEventListener('pointercancel', () => finishDrag());
 
     this.canvas.addEventListener('pointerleave', () => {
+      this.pointerMoveScheduler?.cancel();
+      this.pendingPointerEv = null;
       if (this.viewMode === 'cog') {
         const hadHover = this.cogHover !== null || this.hoveredCompIdx !== null;
         this.cogHover = null;
@@ -3858,6 +3913,11 @@ export class IonZoomModal {
   close(): void {
     this._focusTrap?.deactivate();
     if (!this.openState) return;
+    this.pointerMoveScheduler?.cancel();
+    this.sliderDrawScheduler?.cancel();
+    this.pendingPointerEv = null;
+    this.canvasWrapCssW = 0;
+    this.canvasWrapCssH = 0;
     this.openState = false;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
@@ -4196,6 +4256,9 @@ export class IonZoomModal {
   }
 
   dispose(): void {
+    this.pointerMoveScheduler?.cancel();
+    this.sliderDrawScheduler?.cancel();
+    this.pendingPointerEv = null;
     window.removeEventListener('keydown', this.onKeyDownBound);
     this.unsubscribeStore();
     this.unsubscribeObservatory();
@@ -5129,6 +5192,8 @@ export class IonZoomModal {
     const w = this.canvasWrap.clientWidth;
     const h = this.canvasWrap.clientHeight;
     if (w <= 0 || h <= 0) return;
+    this.canvasWrapCssW = w;
+    this.canvasWrapCssH = h;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     this.canvas.width = Math.round(w * dpr);
     this.canvas.height = Math.round(h * dpr);
@@ -5136,10 +5201,121 @@ export class IonZoomModal {
     this.draw();
   }
 
-  private draw(): void {
+  private drawVoigtHoverOverlay(
+    ctx: CanvasRenderingContext2D,
+    l: CanvasLayout,
+    pal: ZoomPalette,
+  ): void {
+    if (!this.context || !this.voigtOverlayGeom) return;
+    const { spec } = this.context;
+    const v = spec.velocity;
+    const n = v.length;
+    if (n === 0) return;
+    const { fluxTopY, fluxH, fMin, fMax, rLim } = this.voigtOverlayGeom;
+    const { plotX, plotW, topY, topH, botY, botH, vMin, vMax } = l;
+    const mapX = (vel: number) => plotX + ((vel - vMin) / Math.max(1e-6, vMax - vMin)) * plotW;
+    const mapF = (flux: number) => fluxTopY + (1 - (flux - fMin) / Math.max(1e-6, fMax - fMin)) * fluxH;
+    const mapR = (res: number) => botY + (1 - (res + rLim) / (2 * rLim)) * botH;
+
+    // Top panel clip
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(plotX + 1, topY + 1, plotW - 2, topH - 2, 7);
+    ctx.clip();
+
+    if (this.dragMode === 'zoom' && this.dragStartX !== null && this.dragCurX !== null) {
+      const bx0 = Math.min(this.dragStartX, this.dragCurX);
+      const bx1 = Math.max(this.dragStartX, this.dragCurX);
+      ctx.fillStyle = pal.zoomBrushFill;
+      ctx.fillRect(bx0, fluxTopY, bx1 - bx0, fluxH);
+      ctx.strokeStyle = pal.zoomBrushStroke;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(bx0 + 0.5, fluxTopY, Math.max(1, bx1 - bx0 - 1), fluxH);
+    }
+
+    if (this.hoverVel !== null && this.hoverVel >= vMin && this.hoverVel <= vMax) {
+      const hx = mapX(this.hoverVel);
+      const frac = (this.hoverVel - v[0]) / Math.max(1e-6, v[n - 1] - v[0]);
+      const pix = Math.max(0, Math.min(n - 1, Math.round(frac * (n - 1))));
+      const fMod = this.activeModelFlux[pix] ?? 1;
+      const hy = mapF(fMod);
+
+      ctx.strokeStyle = pal.accentBorder;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(hx, fluxTopY);
+      ctx.lineTo(hx, fluxTopY + fluxH);
+      ctx.moveTo(plotX, hy);
+      ctx.lineTo(plotX + plotW, hy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = pal.modelStroke;
+      ctx.strokeStyle = pal.panelBg;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 4.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Bottom panel clip
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(plotX + 1, botY + 1, plotW - 2, botH - 2, 7);
+    ctx.clip();
+
+    if (this.dragMode === 'zoom' && this.dragStartX !== null && this.dragCurX !== null) {
+      const bx0 = Math.min(this.dragStartX, this.dragCurX);
+      const bx1 = Math.max(this.dragStartX, this.dragCurX);
+      ctx.fillStyle = pal.zoomBrushFill;
+      ctx.fillRect(bx0, botY, bx1 - bx0, botH);
+      ctx.strokeStyle = pal.zoomBrushStroke;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(bx0 + 0.5, botY, Math.max(1, bx1 - bx0 - 1), botH);
+    }
+
+    if (this.hoverVel !== null && this.hoverVel >= vMin && this.hoverVel <= vMax) {
+      const hx = mapX(this.hoverVel);
+      const frac = (this.hoverVel - v[0]) / Math.max(1e-6, v[n - 1] - v[0]);
+      const pix = Math.max(0, Math.min(n - 1, Math.round(frac * (n - 1))));
+      const rVal = Math.max(-rLim, Math.min(rLim, this.residualsNorm[pix] ?? 0));
+      const hy = mapR(rVal);
+
+      ctx.strokeStyle = pal.accentBorder;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(hx, botY);
+      ctx.lineTo(hx, botY + botH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = Math.abs(rVal) > 3 ? pal.outlierDot : pal.gold;
+      ctx.strokeStyle = pal.panelBg;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 3.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private draw(hoverOnly = false): void {
     if (!this.context) return;
-    const w = this.canvasWrap.clientWidth;
-    const h = this.canvasWrap.clientHeight;
+    if (this.canvasWrapCssW <= 0 || this.canvasWrapCssH <= 0) {
+      const mw = this.canvasWrap.clientWidth;
+      const mh = this.canvasWrap.clientHeight;
+      if (mw > 0 && mh > 0) {
+        this.canvasWrapCssW = mw;
+        this.canvasWrapCssH = mh;
+      }
+    }
+    const w = this.canvasWrapCssW;
+    const h = this.canvasWrapCssH;
     if (w <= 0 || h <= 0) return;
     if (this.viewMode === 'cog') {
       if (!this.cogDataset || this.cogDataset.ionKey !== getCanonicalIonKey(this.context.spec)) {
@@ -5152,6 +5328,41 @@ export class IonZoomModal {
       this.lastThermalLayout = this.renderThermalFigure(this.ctx, w, h, { forExport: false });
       return;
     }
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const st = store.get();
+    const pal = readZoomPalette(st.theme === 'light');
+    if (!hoverOnly) {
+      this.voigtStaticVersion++;
+    }
+    const staticKey = `${this.voigtStaticVersion}|${w}x${h}@${dpr}|${st.theme}|${st.colorblindSafe ? 1 : 0}`;
+    if (
+      hoverOnly &&
+      this.voigtStaticLayer &&
+      this.voigtStaticLayer.key === staticKey &&
+      this.lastLayout &&
+      this.voigtOverlayGeom
+    ) {
+      this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      this.ctx.clearRect(0, 0, w, h);
+      this.ctx.drawImage(this.voigtStaticLayer.canvas, 0, 0, w, h);
+      this.drawVoigtHoverOverlay(this.ctx, this.lastLayout, pal);
+      return;
+    }
+
+    const layer = ensureStaticLayer(this.voigtStaticLayer, w, h, dpr);
+    this.voigtStaticLayer = layer;
+    if (layer) {
+      layer.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      this.lastLayout = this.renderFigure(layer.ctx, w, h, { forExport: false, omitHover: true });
+      layer.key = staticKey;
+      this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      this.ctx.clearRect(0, 0, w, h);
+      this.ctx.drawImage(layer.canvas, 0, 0, w, h);
+      this.drawVoigtHoverOverlay(this.ctx, this.lastLayout, pal);
+      return;
+    }
+
     this.lastLayout = this.renderFigure(this.ctx, w, h, { forExport: false });
   }
 
@@ -7070,7 +7281,7 @@ export class IonZoomModal {
     ctx: CanvasRenderingContext2D,
     w: number,
     h: number,
-    opts: { forExport: boolean },
+    opts: { forExport: boolean; omitHover?: boolean },
   ): CanvasLayout {
     const context = this.context!;
     const { spec, state } = context;
@@ -7576,6 +7787,7 @@ export class IonZoomModal {
     // Drag-zoom selection overlay on top panel
     if (
       !opts.forExport &&
+      !opts.omitHover &&
       this.dragMode === 'zoom' &&
       this.dragStartX !== null &&
       this.dragCurX !== null
@@ -7590,7 +7802,7 @@ export class IonZoomModal {
     }
 
     // Crosshair on top panel
-    if (!opts.forExport && this.hoverVel !== null && this.hoverVel >= vMin && this.hoverVel <= vMax) {
+    if (!opts.forExport && !opts.omitHover && this.hoverVel !== null && this.hoverVel >= vMin && this.hoverVel <= vMax) {
       const hx = mapX(this.hoverVel);
       const frac = (this.hoverVel - v[0]) / Math.max(1e-6, v[n - 1] - v[0]);
       const pix = Math.max(0, Math.min(n - 1, Math.round(frac * (n - 1))));
@@ -7968,6 +8180,7 @@ export class IonZoomModal {
     // Drag-zoom selection overlay on bottom panel
     if (
       !opts.forExport &&
+      !opts.omitHover &&
       this.dragMode === 'zoom' &&
       this.dragStartX !== null &&
       this.dragCurX !== null
@@ -7982,7 +8195,7 @@ export class IonZoomModal {
     }
 
     // Synced hover crosshair on bottom panel
-    if (!opts.forExport && this.hoverVel !== null && this.hoverVel >= vMin && this.hoverVel <= vMax) {
+    if (!opts.forExport && !opts.omitHover && this.hoverVel !== null && this.hoverVel >= vMin && this.hoverVel <= vMax) {
       const hx = mapX(this.hoverVel);
       const frac = (this.hoverVel - v[0]) / Math.max(1e-6, v[n - 1] - v[0]);
       const pix = Math.max(0, Math.min(n - 1, Math.round(frac * (n - 1))));
@@ -8081,6 +8294,9 @@ export class IonZoomModal {
 
     ctx.restore();
 
+    if (!opts.forExport) {
+      this.voigtOverlayGeom = { fluxTopY, fluxH, fMin, fMax, rLim };
+    }
     return { w, h, plotX, plotW, topY, topH, botY, botH, vMin, vMax, fMin, fMax, rLim };
   }
 

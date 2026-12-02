@@ -19,6 +19,13 @@ import {
 import { decimateMinMaxEnvelope } from '../lib/spectralDecimation';
 import { store } from '../state/store';
 import { isValidImageDataDimensions } from '../utils/canvasHiDpi';
+import {
+  createRafScheduler,
+  ensureRasterBuffer,
+  getCachedRgbLut256,
+  type RafScheduler,
+  type ReusableRasterBuffer,
+} from '../utils/canvasPerf';
 import { uisfx } from '../utils/uisfx';
 
 export type ContourAutoMode = 'sigma' | 'linear' | 'log';
@@ -841,9 +848,21 @@ export class Observatory2DInspector {
   private keydownHandler: (e: KeyboardEvent) => void;
   private unsubStore: (() => void) | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private readonly redrawScheduler: RafScheduler;
+  private readonly sparkSizeCache = new WeakMap<HTMLCanvasElement, { w: number; h: number }>();
+  private xProfBuf: number[] = [];
+  private yProfBuf: number[] = [];
+  private pvRasterBuf: ReusableRasterBuffer | null = null;
+  private pvRasterValuesRef: readonly number[] | Float32Array | null = null;
+  private pvRasterStopsRef: readonly (readonly [number, number, number])[] | null = null;
+  private readonly pvCmapLutCache = new WeakMap<
+    readonly (readonly [number, number, number])[],
+    Map<number, Uint8ClampedArray>
+  >();
 
   constructor(opts: Observatory2DInspectorOptions) {
     this.opts = opts;
+    this.redrawScheduler = createRafScheduler(() => this.opts.onRedraw());
     this.stretch = opts.initialStretch ?? 'asinh';
     const initialWcs = opts.getActiveMap()?.wcs;
     if (initialWcs) {
@@ -860,7 +879,18 @@ export class Observatory2DInspector {
     this.bindToolbarEvents();
 
     if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver(() => {
+      this.resizeObserver = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          if (entry.target === this.xSparkCanvas || entry.target === this.ySparkCanvas) {
+            const cr = entry.contentRect;
+            if (cr.width >= 16 && cr.height >= 16) {
+              this.sparkSizeCache.set(entry.target as HTMLCanvasElement, {
+                w: Math.floor(cr.width),
+                h: Math.floor(cr.height),
+              });
+            }
+          }
+        }
         if (!this.opts.isHostOpen()) return;
         this.redrawProfiler();
         this.drawHistogram(this.lastStats);
@@ -1083,8 +1113,8 @@ export class Observatory2DInspector {
         };
         this.frozenPix = { ...target };
         const { xProf, yProf } = this.sampleCrossSections(map, target.ix, target.iy);
-        this.frozenXProfile = xProf;
-        this.frozenYProfile = yProf;
+        this.frozenXProfile = xProf.slice();
+        this.frozenYProfile = yProf.slice();
       }
       this.frozen = true;
       uisfx.play('toggle-on');
@@ -1252,7 +1282,11 @@ export class Observatory2DInspector {
       this.opts.onRedraw();
     };
 
-    const onPointerMove = (ev: PointerEvent) => {
+    let pendingMoveEv: PointerEvent | null = null;
+    const moveScheduler = createRafScheduler(() => {
+      const ev = pendingMoveEv;
+      pendingMoveEv = null;
+      if (!ev) return;
       const pt = toNormAndPix(ev);
       if (pt) {
         this.setHoverNorm({ nx: pt.nx, ny: pt.ny });
@@ -1264,9 +1298,16 @@ export class Observatory2DInspector {
         this.draftRegion = { kind: 'polygon', vertices: [...this.polyDraftVerts, [pt.px, pt.py]] };
         this.opts.onRedraw();
       }
+    });
+
+    const onPointerMove = (ev: PointerEvent) => {
+      pendingMoveEv = ev;
+      moveScheduler.schedule();
     };
 
     const finishDrag = (ev: PointerEvent) => {
+      moveScheduler.cancel();
+      pendingMoveEv = null;
       if (!dragging || !startPix) return;
       dragging = false;
       const pt = toNormAndPix(ev);
@@ -1285,6 +1326,8 @@ export class Observatory2DInspector {
     };
 
     const onPointerLeave = () => {
+      moveScheduler.cancel();
+      pendingMoveEv = null;
       if (!dragging) {
         this.hoverPix = null;
         this.redrawProfiler();
@@ -1306,6 +1349,8 @@ export class Observatory2DInspector {
     canvas.addEventListener('dblclick', onDblClick);
 
     return () => {
+      moveScheduler.cancel();
+      pendingMoveEv = null;
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerup', finishDrag);
@@ -2175,7 +2220,7 @@ export class Observatory2DInspector {
     this.contrastInputEl.addEventListener('input', () => {
       this.contrast = Number(this.contrastInputEl.value);
       this.contrastValEl.textContent = this.contrast.toFixed(2);
-      this.opts.onRedraw();
+      this.redrawScheduler.schedule();
     });
     this.contrastInputEl.addEventListener('dblclick', () => {
       this.contrast = 1.0;
@@ -2187,7 +2232,7 @@ export class Observatory2DInspector {
     this.biasInputEl.addEventListener('input', () => {
       this.bias = Number(this.biasInputEl.value);
       this.biasValEl.textContent = this.bias.toFixed(2);
-      this.opts.onRedraw();
+      this.redrawScheduler.schedule();
     });
     this.biasInputEl.addEventListener('dblclick', () => {
       this.bias = 0.5;
@@ -2235,13 +2280,15 @@ export class Observatory2DInspector {
   ): { xProf: number[]; yProf: number[] } {
     const w = map.width;
     const h = map.height;
-    const xProf = new Array<number>(w);
+    if (this.xProfBuf.length !== w) this.xProfBuf = new Array<number>(w);
+    const xProf = this.xProfBuf;
     const rowOff = iy * w;
     for (let x = 0; x < w; x++) {
       const v = map.values[rowOff + x];
       xProf[x] = v !== null && Number.isFinite(v) ? v : Number.NaN;
     }
-    const yProf = new Array<number>(h);
+    if (this.yProfBuf.length !== h) this.yProfBuf = new Array<number>(h);
+    const yProf = this.yProfBuf;
     for (let y = 0; y < h; y++) {
       const v = map.values[y * w + ix];
       yProf[y] = v !== null && Number.isFinite(v) ? v : Number.NaN;
@@ -2282,11 +2329,16 @@ export class Observatory2DInspector {
     cursorIdx: number,
     axisLabel: string,
   ): void {
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width < 16 || rect.height < 16) return;
+    let cachedSize = this.sparkSizeCache.get(canvas);
+    if (!cachedSize) {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width < 16 || rect.height < 16) return;
+      cachedSize = { w: Math.floor(rect.width), h: Math.floor(rect.height) };
+      this.sparkSizeCache.set(canvas, cachedSize);
+    }
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = Math.floor(rect.width);
-    const h = Math.floor(rect.height);
+    const w = cachedSize.w;
+    const h = cachedSize.h;
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);
@@ -2632,41 +2684,59 @@ export class Observatory2DInspector {
     const plotW = Math.max(30, W - padL - padR);
     const plotH = Math.max(30, H - padT - padB);
 
-    // Rasterize PV 2D array to offscreen canvas
+    // Rasterize PV 2D array to reusable cached offscreen canvas + ImageData with 256-entry RGB LUT
     if (!isValidImageDataDimensions(pv.n_pos, pv.n_vel)) return;
-    const off = document.createElement('canvas');
-    off.width = pv.n_pos;
-    off.height = pv.n_vel;
-    const octx = off.getContext('2d');
-    if (octx) {
-      const img = octx.createImageData(pv.n_pos, pv.n_vel);
-      const sctx = prepareStretchContext(
-        pv.values,
-        Math.max(0, pv.vmin),
-        Math.max(pv.vmax, pv.vmin + 1e-6),
-        this.stretch,
-        false,
-        false,
-        this.contrast,
-        this.bias,
-      );
-      for (let iv = 0; iv < pv.n_vel; iv++) {
-        // Higher velocity at top of PV diagram
-        const drawY = pv.n_vel - 1 - iv;
-        for (let ip = 0; ip < pv.n_pos; ip++) {
-          const val = pv.values[iv * pv.n_pos + ip];
-          const t = evalStretchValue(sctx, val);
-          const [r, g, b] = sampleCmap(stops, t);
-          const p = (drawY * pv.n_pos + ip) * 4;
-          img.data[p] = r;
-          img.data[p + 1] = g;
-          img.data[p + 2] = b;
-          img.data[p + 3] = 255;
+    const pvCacheKey = `${pv.n_pos}x${pv.n_vel}|${pv.vmin}|${pv.vmax}|${this.stretch}|${this.contrast}|${this.bias}|${isCvd ? 1 : 0}`;
+    const pvCacheHit =
+      this.pvRasterBuf !== null &&
+      this.pvRasterValuesRef === pv.values &&
+      this.pvRasterStopsRef === stops &&
+      this.pvRasterBuf.cacheKey === pvCacheKey;
+
+    if (!pvCacheHit) {
+      this.pvRasterBuf = ensureRasterBuffer(this.pvRasterBuf, pv.n_pos, pv.n_vel);
+      if (this.pvRasterBuf) {
+        const img = this.pvRasterBuf.imageData;
+        const data = img.data;
+        const sctx = prepareStretchContext(
+          pv.values,
+          Math.max(0, pv.vmin),
+          Math.max(pv.vmax, pv.vmin + 1e-6),
+          this.stretch,
+          false,
+          false,
+          this.contrast,
+          this.bias,
+        );
+        const lut = getCachedRgbLut256(this.pvCmapLutCache, stops, (t) => sampleCmap(stops, t), 1);
+        const nPos = pv.n_pos;
+        const nVel = pv.n_vel;
+        for (let iv = 0; iv < nVel; iv++) {
+          // Higher velocity at top of PV diagram
+          const drawRowOff = (nVel - 1 - iv) * nPos;
+          const valRowOff = iv * nPos;
+          for (let ip = 0; ip < nPos; ip++) {
+            const val = pv.values[valRowOff + ip];
+            const t = evalStretchValue(sctx, val);
+            const lutIdx = t <= 0 ? 0 : t >= 1 ? 255 : (t * 255 + 0.5) | 0;
+            const l = lutIdx * 3;
+            const p = (drawRowOff + ip) * 4;
+            data[p] = lut[l];
+            data[p + 1] = lut[l + 1];
+            data[p + 2] = lut[l + 2];
+            data[p + 3] = 255;
+          }
         }
+        this.pvRasterBuf.ctx.putImageData(img, 0, 0);
+        this.pvRasterBuf.cacheKey = pvCacheKey;
+        this.pvRasterValuesRef = pv.values;
+        this.pvRasterStopsRef = stops;
       }
-      octx.putImageData(img, 0, 0);
+    }
+
+    if (this.pvRasterBuf) {
       ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(off, padL, padT, plotW, plotH);
+      ctx.drawImage(this.pvRasterBuf.canvas, padL, padT, plotW, plotH);
     }
 
     const xMin = pv.offset_kpc[0] ?? -1;
@@ -2996,6 +3066,7 @@ export class Observatory2DInspector {
   }
 
   destroy(): void {
+    this.redrawScheduler.cancel();
     window.removeEventListener('keydown', this.keydownHandler);
     this.unsubStore?.();
     this.resizeObserver?.disconnect();
