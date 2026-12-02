@@ -15,6 +15,7 @@ import {
   type ProjectTemplateEntry,
   type ProjectValidationReport,
   type ProjectViewportSpec,
+  sanitizeProjectBundle,
 } from '../lib/projectBundle';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
@@ -169,26 +170,55 @@ function triggerFileDownload(filename: string, content: string, mime = 'applicat
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function readRecentProjects(): RecentProjectRecord[] {
+export function parseRecentProjectsPayload(raw: string | null): RecentProjectRecord[] {
+  if (!raw) return [];
   try {
-    const raw = localStorage.getItem(RECENT_PROJECTS_STORAGE_KEY);
-    if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is RecentProjectRecord =>
-        Boolean(item && typeof item === 'object' && item.bundle && typeof item.bundle.title === 'string'),
-    );
+    const out: RecentProjectRecord[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      if (!rec.bundle || typeof rec.bundle !== 'object' || Array.isArray(rec.bundle)) continue;
+      const rawBundle = rec.bundle as Record<string, unknown>;
+      if (typeof rawBundle.title !== 'string' || !rawBundle.title.trim()) continue;
+      const { bundle } = sanitizeProjectBundle(rawBundle);
+      const savedAtUtc =
+        typeof rec.savedAtUtc === 'string' && rec.savedAtUtc.trim().length > 0
+          ? rec.savedAtUtc.trim()
+          : bundle.created_utc || new Date(0).toISOString();
+      const shortFnv1a =
+        typeof rec.shortFnv1a === 'string' && rec.shortFnv1a.trim().length > 0
+          ? rec.shortFnv1a.trim().slice(0, 32)
+          : 'local';
+      const deepLinkQuery =
+        typeof rec.deepLinkQuery === 'string' && rec.deepLinkQuery.trim().length > 0
+          ? rec.deepLinkQuery.trim()
+          : buildLocalFallbackQuery(bundle);
+      out.push({ savedAtUtc, shortFnv1a, deepLinkQuery, bundle });
+      if (out.length >= 16) break;
+    }
+    return out;
   } catch {
     return [];
   }
 }
 
-function writeRecentProjects(records: RecentProjectRecord[]): void {
+export function readRecentProjects(): RecentProjectRecord[] {
+  try {
+    return parseRecentProjectsPayload(localStorage.getItem(RECENT_PROJECTS_STORAGE_KEY));
+  } catch {
+    return [];
+  }
+}
+
+export function writeRecentProjects(records: RecentProjectRecord[]): boolean {
   try {
     localStorage.setItem(RECENT_PROJECTS_STORAGE_KEY, JSON.stringify(records.slice(0, 16)));
-  } catch {
-    // ignore storage quota errors
+    return true;
+  } catch (err) {
+    console.warn('[ProjectBundleModal] Failed to persist recent projects to localStorage:', err);
+    return false;
   }
 }
 
@@ -1485,10 +1515,18 @@ export class ProjectBundleModal {
       (r) => r.bundle.fingerprint !== bundle.fingerprint || r.bundle.title !== bundle.title,
     );
     this.recentProjects = [record, ...filtered].slice(0, 16);
-    writeRecentProjects(this.recentProjects);
+    const persisted = writeRecentProjects(this.recentProjects);
     this.renderRecentProjects();
-    this.setStatus('ok', `Saved "${bundle.title}" to Local Recent Projects library.`);
-    this.opts.onNotify?.('Saved project to Local Library', bundle.title);
+    if (persisted) {
+      this.setStatus('ok', `Saved "${bundle.title}" to Local Recent Projects library.`);
+      this.opts.onNotify?.('Saved project to Local Library', bundle.title);
+    } else {
+      this.setStatus(
+        'warn',
+        `Browser storage quota exceeded: "${bundle.title}" could not be persisted to Local Recent Projects. Download .cgsproj.json instead.`,
+      );
+      this.opts.onNotify?.('Local storage full', 'Download .cgsproj.json to save your project');
+    }
   }
 
   private async copyCurrentDeepLink(): Promise<void> {
@@ -1520,8 +1558,19 @@ export class ProjectBundleModal {
       }
       const report = (await resp.json()) as ProjectValidationReport;
       if (ctrl.signal.aborted || gen !== this.draftGeneration) return;
-      this.latestReport = report;
-      this.draftBundle = report.normalized;
+      if (!report || report.valid === false || (Array.isArray(report.errors) && report.errors.length > 0)) {
+        const errDetail =
+          Array.isArray(report?.errors) && report.errors.length > 0
+            ? report.errors.join('; ')
+            : 'Bundle failed schema validation';
+        this.setStatus('error', `Rejected "${file.name}": ${errDetail}`);
+        uisfx.play('click');
+        this.opts.onNotify?.('Project bundle validation failed', errDetail);
+        return;
+      }
+      const normalizedBundle = sanitizeProjectBundle(report.normalized).bundle;
+      this.latestReport = { ...report, normalized: normalizedBundle };
+      this.draftBundle = normalizedBundle;
       this.syncDraftInputs();
       this.renderLiveSummary();
       this.renderValidationState();
@@ -1529,23 +1578,23 @@ export class ProjectBundleModal {
       if (report.tamper_detected) {
         this.setStatus(
           'warn',
-          `Loaded "${report.normalized.title}" with integrity warning: fingerprint did not match file contents and was re-stamped (${report.computed_fingerprint.slice(0, 12)}).`,
+          `Loaded "${normalizedBundle.title}" with integrity warning: fingerprint did not match file contents and was re-stamped (${report.computed_fingerprint.slice(0, 12)}).`,
         );
       } else if (report.warnings.length > 0) {
         this.setStatus(
           'warn',
-          `Restored "${report.normalized.title}" with ${report.warnings.length} clamped field(s): ${report.warnings[0]}`,
+          `Restored "${normalizedBundle.title}" with ${report.warnings.length} clamped field(s): ${report.warnings[0]}`,
         );
       } else {
         this.setStatus(
           'ok',
-          `Verified & restored "${report.normalized.title}" (SHA-256 ${report.computed_fingerprint.slice(0, 12)}).`,
+          `Verified & restored "${normalizedBundle.title}" (SHA-256 ${report.computed_fingerprint.slice(0, 12)}).`,
         );
       }
 
-      this.opts.applyProjectBundle(report.normalized, { openLab: false });
+      this.opts.applyProjectBundle(normalizedBundle, { openLab: false });
       uisfx.play('select');
-      this.opts.onNotify?.('Restored project bundle', report.normalized.title);
+      this.opts.onNotify?.('Restored project bundle', normalizedBundle.title);
     } catch (err) {
       if (ctrl.signal.aborted || gen !== this.draftGeneration) return;
       const msg = err instanceof Error ? err.message : String(err);

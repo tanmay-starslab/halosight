@@ -738,17 +738,21 @@ fn trace_single_photon(
         // Sub-step curved chord through radial velocity field so Doppler shift stays accurate
         let d_seg = d_bound.min(sh.max_substep);
 
-        // Evaluate fluid-frame frequency at segment midpoint
-        let r_mid = [
-            r[0] + 0.5 * d_seg * k[0],
-            r[1] + 0.5 * d_seg * k[1],
-            r[2] + 0.5 * d_seg * k[2],
-        ];
-        let r_mid_norm = (r_mid[0] * r_mid[0] + r_mid[1] * r_mid[1] + r_mid[2] * r_mid[2])
-            .sqrt()
-            .max(1.0e-9);
-        let mu_r = (r_mid[0] * k[0] + r_mid[1] * k[1] + r_mid[2] * k[2]) / r_mid_norm;
-        let v_proj_kms = sh.v_radial_kms * mu_r;
+        // Evaluate fluid-frame frequency at segment midpoint (skip sqrt/div for static shells)
+        let v_proj_kms = if sh.v_radial_kms == 0.0 {
+            0.0
+        } else {
+            let r_mid = [
+                r[0] + 0.5 * d_seg * k[0],
+                r[1] + 0.5 * d_seg * k[1],
+                r[2] + 0.5 * d_seg * k[2],
+            ];
+            let r_mid_norm = (r_mid[0] * r_mid[0] + r_mid[1] * r_mid[1] + r_mid[2] * r_mid[2])
+                .sqrt()
+                .max(1.0e-9);
+            let mu_r = (r_mid[0] * k[0] + r_mid[1] * k[1] + r_mid[2] * k[2]) / r_mid_norm;
+            sh.v_radial_kms * mu_r
+        };
         // Lab frequency x_lab = -v_lab / v_th; fluid frequency x_fluid = x_lab - (k . v_bulk) / v_th
         let x_fluid = -(v_lab_kms + v_proj_kms) * inv_v_th;
         let h_val = faddeeva_voigt_h(a_v, x_fluid);
@@ -866,37 +870,44 @@ fn trace_single_photon(
         }
 
         // Exact resonant HI Ly-alpha scattering in local fluid rest frame
-        let r_norm = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt().max(1.0e-9);
-        let mu_in = (r[0] * k[0] + r[1] * k[1] + r[2] * k[2]) / r_norm;
-        let x_fl = -(v_lab_kms + sh.v_radial_kms * mu_in) * inv_v_th;
+        let (r_norm, x_fl) = if sh.v_radial_kms == 0.0 {
+            (1.0, -v_lab_kms * inv_v_th)
+        } else {
+            let rn = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt().max(1.0e-9);
+            let mu_in = (r[0] * k[0] + r[1] * k[1] + r[2] * k[2]) / rn;
+            (rn, -(v_lab_kms + sh.v_radial_kms * mu_in) * inv_v_th)
+        };
 
         let u_par = sample_u_parallel_zme02(x_fl, a_v, rng);
         let x_atom = x_fl - u_par;
 
-        // Perpendicular thermal velocity (with exact core-skipping kick when |x_fl| < x_crit)
-        let (u_perp1, u_perp2, scat_weight) = if x_crit_global > 0.0 && x_fl.abs() < x_crit_global {
-            // Core-skipping acceleration: draw perpendicular speed above x_crit
+        // Perpendicular thermal velocity projected onto the random scattering azimuth:
+        // - Core-skipping: u_p * cos(phi_p - phi_scat) has identical distribution to u_p * cos(phi_p).
+        // - Thermal: isotropic 2D Gaussian N(0, 1/2)^2 projected onto a random unit angle is
+        //   identically distributed to a single 1D N(0, 1/2) draw.
+        let (u_perp_proj, scat_weight) = if x_crit_global > 0.0 && x_fl.abs() < x_crit_global {
             let u_p = (x_crit_sq - next_u01(rng).ln()).sqrt();
             let phi_p = TAU * next_u01(rng);
-            (u_p * phi_p.cos(), u_p * phi_p.sin(), est_core_bounces)
+            (u_p * phi_p.cos(), est_core_bounces)
         } else {
-            // Exact 2D thermal Maxwellian (variance = 1/2 per component in v_th units!)
-            let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
-            (inv_sqrt2 * sample_normal(rng), inv_sqrt2 * sample_normal(rng), 1usize)
+            (std::f64::consts::FRAC_1_SQRT_2 * sample_normal(rng), 1usize)
         };
 
         let mu_scat = sample_lya_mu(rng, x_atom.abs());
         let sin_scat = (1.0 - mu_scat * mu_scat).max(0.0).sqrt();
-        let phi_scat = TAU * next_u01(rng);
         let k_new = scatter_direction(k, mu_scat, rng);
 
         // New fluid-frame frequency including exact recoil
-        let u_dot_kprime = u_par * mu_scat + sin_scat * (u_perp1 * phi_scat.cos() + u_perp2 * phi_scat.sin());
+        let u_dot_kprime = u_par * mu_scat + sin_scat * u_perp_proj;
         let x_fl_new = x_fl - u_par + u_dot_kprime + sh.g_rec * (mu_scat - 1.0);
 
         k = k_new;
-        let mu_out = (r[0] * k[0] + r[1] * k[1] + r[2] * k[2]) / r_norm;
-        let x_lab_new = x_fl_new + (sh.v_radial_kms * mu_out) * inv_v_th;
+        let x_lab_new = if sh.v_radial_kms == 0.0 {
+            x_fl_new
+        } else {
+            let mu_out = (r[0] * k[0] + r[1] * k[1] + r[2] * k[2]) / r_norm;
+            x_fl_new + (sh.v_radial_kms * mu_out) * inv_v_th
+        };
         v_lab_kms = -x_lab_new * v_th;
         n_scat_physical = n_scat_physical.saturating_add(scat_weight);
 
@@ -2371,5 +2382,40 @@ mod tests {
         );
         assert!(hit_out_out);
         assert!((d_out - 7.5).abs() <= 1e-12);
+    }
+
+    #[test]
+    fn batch13_static_and_expanding_shell_mcrt_physics() {
+        // Static dust-free shell: 100% escape and symmetric double-peaked profile around v = 0.
+        let static_req = LyaShellRequest {
+            preset: "static_neufeld".to_string(),
+            log_nhi: 18.5,
+            v_exp_kms: 0.0,
+            temp_k: 1.0e4,
+            tau_dust: 0.0,
+            sigma_i_kms: 20.0,
+            n_photons: 800,
+            seed: 42,
+            ..LyaShellRequest::default()
+        };
+        let static_res = run_lya_shell_mcrt(&static_req).expect("static shell mcrt");
+        assert!((static_res.f_esc_lya - 1.0).abs() <= 1.0e-6);
+        assert!(static_res.mean_n_scat > 1.0);
+
+        // Expanding shell: red peak should dominate over blue peak.
+        let exp_req = LyaShellRequest {
+            preset: "outflow_starburst".to_string(),
+            log_nhi: 19.0,
+            v_exp_kms: 200.0,
+            temp_k: 1.0e4,
+            tau_dust: 0.1,
+            sigma_i_kms: 25.0,
+            n_photons: 800,
+            seed: 43,
+            ..LyaShellRequest::default()
+        };
+        let exp_res = run_lya_shell_mcrt(&exp_req).expect("expanding shell mcrt");
+        assert!(exp_res.f_esc_lya > 0.0 && exp_res.f_esc_lya <= 1.0);
+        assert!(exp_res.v_red_kms > 0.0);
     }
 }

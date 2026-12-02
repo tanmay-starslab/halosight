@@ -83,11 +83,11 @@ export function instrumentLook(fs) {
   return {grain, k};
 }
 export async function createStage({canvas, T, manifest, base = "", fallbackBase = null, ray, cells, tube, opts = {}}) {
-  const dpr = Math.min(opts.dpr ?? globalThis.devicePixelRatio ?? 1, opts.maxDpr ?? 2);
+  const calcDpr = () => Math.min(opts.dpr ?? globalThis.devicePixelRatio ?? 1, opts.maxDpr ?? 2);
   T.ColorManagement.enabled = false;
   const renderer = new T.WebGLRenderer({canvas, antialias: false, alpha: false, depth: false, stencil: false, powerPreference: "high-performance",
     preserveDrawingBuffer: !!opts.preserve});
-  renderer.setPixelRatio(dpr); renderer.autoClear = false; renderer.outputColorSpace = T.LinearSRGBColorSpace;
+  renderer.setPixelRatio(calcDpr()); renderer.autoClear = false; renderer.outputColorSpace = T.LinearSRGBColorSpace;
   const gl = renderer.getContext();
   const half = T.HalfFloatType, rtType = renderer.extensions.has("EXT_color_buffer_float") || renderer.extensions.has("EXT_color_buffer_half_float") ? half : T.UnsignedByteType;
   const core = opts.core || createVolCore({T, renderer, manifest, base, fallbackBase, cache: opts.cache !== false, budgetBytes: opts.gpuBudget ?? (opts.mobile ? 192e6 : 448e6),
@@ -130,6 +130,7 @@ export async function createStage({canvas, T, manifest, base = "", fallbackBase 
     sceneRT.setSize(W, Hh); post.resize(W, Hh, rtType, bloomBase()); accK = 0; farFresh = false;
   }
   function resize() {
+    renderer.setPixelRatio(calcDpr());
     const r = canvas.getBoundingClientRect(), cw = Math.max(1, Math.round(r.width)), ch = Math.max(1, Math.round(r.height));
     renderer.setSize(cw, ch, false); const v = new T.Vector2(); renderer.getDrawingBufferSize(v); W = v.x; Hh = v.y; alloc();
   }
@@ -287,8 +288,14 @@ export async function createStage({canvas, T, manifest, base = "", fallbackBase 
     const tick = () => new Promise(r => (globalThis.requestAnimationFrame ? requestAnimationFrame(r) : setTimeout(r, 16)));
     while (!done) { core.pump(); await tick(); }
     await all; if (err) throw err; }
-  function dispose() { core.dispose(); RM.material.dispose(); volMesh.geometry.dispose(); tubeR?.dispose(); rc?.dispose(); probe.dispose(); shells.dispose(); post.dispose();
-    [farRT, nearRT, splatRT, sceneRT].forEach(r => r.dispose()); renderer.dispose(); }
+  function dispose() {
+    if (tq) {
+      if (qCur) { try { gl.endQuery(tq.TIME_ELAPSED_EXT); gl.deleteQuery(qCur.q); } catch { /* ignore */ } qCur = null; }
+      while (qPend.length) { const p = qPend.shift(); try { gl.deleteQuery(p.q); } catch { /* ignore */ } }
+    }
+    core.dispose(); RM.empty1?.dispose?.(); RM.empty4?.dispose?.(); RM.lutTex?.dispose?.(); RM.tfTex?.dispose?.();
+    RM.material.dispose(); volMesh.geometry.dispose(); tubeR?.dispose(); rc?.dispose(); probe.dispose(); shells.dispose(); post.dispose();
+    [farRT, nearRT, splatRT, sceneRT].forEach(r => r.dispose()); renderer.forceContextLoss?.(); renderer.dispose(); }
   /* ---- boot warm-up (S0.md §9: 72-231 ms boot long tasks at vsync = synchronous compile/link and first use). Spread over
      animation frames: (1) the TF presets' byte tables, one per frame; (2) every program, one scene per frame, through
      renderer.compileAsync (KHR_parallel_shader_compile: the driver compiles off-thread and three polls COMPLETION_STATUS_KHR, so
