@@ -672,8 +672,7 @@ class CgsClient:
                         "id": req_id,
                         "method": method,
                         "params": params or {},
-                    },
-                    allow_nan=False,
+                    }
                 )
             )
             while True:
