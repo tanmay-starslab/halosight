@@ -58,6 +58,15 @@ import {
   resolveActiveFieldWindow,
 } from './data/catalog';
 import { completePendingOpenRouterOAuth } from './lib/aiAuth';
+import {
+  basenameOf,
+  extractNativePathFromDrop,
+  findFirstObjectForScale,
+  hasDraggedFiles,
+  readFavoriteIds,
+  unitToKpcFactor,
+  writeFavoriteIds,
+} from './lib/appOrchestration';
 import { normalizeDeepLinkLabId } from './lib/deepLinks';
 import {
   classifyDroppedFile,
@@ -504,79 +513,6 @@ interface TauriGlobalLike {
   };
 }
 
-function basenameOf(path: string): string {
-  const cleaned = path.replace(/[\\/]+$/, '');
-  const parts = cleaned.split(/[\\/]/);
-  return parts[parts.length - 1] || path;
-}
-
-function isAbsoluteFilePath(candidate: string): boolean {
-  const trimmed = candidate.trim();
-  if (!trimmed) return false;
-  return (
-    trimmed.startsWith('/') ||
-    trimmed.startsWith('~/') ||
-    trimmed.startsWith('\\\\') ||
-    /^[A-Za-z]:[\\/]/.test(trimmed)
-  );
-}
-
-function parseFileUri(raw: string): string | null {
-  const lines = raw
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !line.startsWith('#'));
-  for (const line of lines) {
-    if (!/^file:\/\//i.test(line)) continue;
-    try {
-      const stripped = line.replace(/^file:\/\/(?:localhost)?/i, '');
-      let decoded = decodeURIComponent(stripped);
-      if (/^\/[A-Za-z]:[\\/]/.test(decoded)) {
-        decoded = decoded.slice(1);
-      }
-      if (isAbsoluteFilePath(decoded)) return decoded;
-    } catch {
-      // ignore malformed URI
-    }
-  }
-  return null;
-}
-
-function hasDraggedFiles(e: DragEvent): boolean {
-  const dt = e.dataTransfer;
-  if (!dt) return false;
-  if (dt.types) {
-    for (let i = 0; i < dt.types.length; i++) {
-      const t = dt.types[i];
-      if (t === 'Files' || t === 'application/x-moz-file') return true;
-    }
-  }
-  return (dt.files?.length ?? 0) > 0;
-}
-
-function extractNativePathFromDrop(file: File | null, dt: DataTransfer | null): string | null {
-  const maybePath = (file as (File & { path?: unknown }) | null)?.path;
-  if (typeof maybePath === 'string' && isAbsoluteFilePath(maybePath)) {
-    return maybePath.trim();
-  }
-  if (dt) {
-    try {
-      const uriList = dt.getData('text/uri-list');
-      const fromUri = uriList ? parseFileUri(uriList) : null;
-      if (fromUri) return fromUri;
-      const plain = dt.getData('text/plain');
-      if (plain) {
-        const fromPlainUri = parseFileUri(plain);
-        if (fromPlainUri) return fromPlainUri;
-        if (isAbsoluteFilePath(plain)) return plain.trim();
-      }
-    } catch {
-      // ignore restricted DataTransfer access
-    }
-  }
-  return null;
-}
-
 interface GlobalDropRouteHandlers {
   onActivateWorkspace: (ws: WorkspaceId) => void;
   onRouteFitsFile: (file: File) => void;
@@ -862,8 +798,6 @@ function installWindowHdf5DropOverlay(
   };
 }
 
-const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
-
 const EXPORT_ICON_SVG = `
 <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
   <path d="M8 2.2v7.2"/>
@@ -871,43 +805,6 @@ const EXPORT_ICON_SVG = `
   <path d="M3 9.5v2.7A1.8 1.8 0 0 0 4.8 14h6.4a1.8 1.8 0 0 0 1.8-1.8V9.5"/>
 </svg>
 `;
-
-function readFavoriteIds(): string[] {
-  try {
-    const raw = localStorage.getItem(FAVORITES_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0);
-  } catch {
-    return [];
-  }
-}
-
-function writeFavoriteIds(ids: string[]): void {
-  const cleaned = Array.from(
-    new Set(ids.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)),
-  );
-  try {
-    const nextRaw = JSON.stringify(cleaned);
-    localStorage.setItem(FAVORITES_STORAGE_KEY, nextRaw);
-    window.dispatchEvent(
-      new StorageEvent('storage', {
-        key: FAVORITES_STORAGE_KEY,
-        newValue: nextRaw,
-      }),
-    );
-  } catch {
-    // ignore storage errors
-  }
-}
-
-function unitToKpcFactor(unit: CosmicObject['unit']): number {
-  if (unit === 'Mpc') return 1000;
-  if (unit === 'pc') return 1e-3;
-  if (unit === 'AU') return 4.8481368e-9;
-  return 1;
-}
 
 function getActiveRightTab(spectraEl: HTMLElement): SpectraViewMode {
   const activeBtn = spectraEl.querySelector<HTMLButtonElement>('[data-view].active');
@@ -992,7 +889,7 @@ function applyAnalysisSessionState(
 function jumpToScale(scale: ScaleId): void {
   uisfx.play('scale');
   const st = store.get();
-  const first = [...st.nativeSnapshots, ...CATALOG_OBJECTS].find((o) => o.scale === scale);
+  const first = findFirstObjectForScale(scale, st.nativeSnapshots, CATALOG_OBJECTS);
   if (first) {
     store.selectObject(first);
   } else {
@@ -1030,11 +927,13 @@ function bootstrap(): void {
   let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openTridentYtToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openYtWorkbenchToolkit = (_opts?: { popout?: boolean }): void => {};
   let openSwiftToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
   let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
   let openGalapyToolkit = (_presetId?: string): void => {};
   let openRbcodesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
+  let openUpstreamSpecPipeline = (): void => {};
   let openGalaxToolkit = (): void => {};
   let openHaloxToolkit = (): void => {};
   let openDspsToolkit = (_opts?: { preset?: string }): void => {};
@@ -1201,6 +1100,7 @@ function bootstrap(): void {
     onOpenFrbTomography: () => openFrbTomography(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenVoigtLab: () => openVoigtLab(),
+    onOpenUpstreamSpecPipeline: () => openUpstreamSpecPipeline(),
     onOpenBlindFinder: () => openBlindFinder(),
     onOpenBayesianLab: () => openBayesianLab(),
     onOpenVoInterop: (tab) => openVoInterop(tab),
@@ -1572,6 +1472,16 @@ function bootstrap(): void {
       }),
     lazyModalBase,
   );
+  const ytWorkbenchModal = createLazyModal(
+    'ytWorkbench',
+    () => import('./components/YtWorkbenchModal'),
+    (m) =>
+      new m.YtWorkbenchModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('yt-workbench'),
+      }),
+    lazyModalBase,
+  );
   const swiftToolkitModal = createLazyModal(
     'swiftToolkit',
     () => import('./components/SwiftToolkitModal'),
@@ -1618,6 +1528,15 @@ function bootstrap(): void {
       new m.RbcodesToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('rbcodes'),
+      }),
+    lazyModalBase,
+  );
+  const upstreamSpecPipelineModal = createLazyModal(
+    'upstreamSpecPipeline',
+    () => import('./components/UpstreamSpecPipelineModal'),
+    (m) =>
+      new m.UpstreamSpecPipelineModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
       }),
     lazyModalBase,
   );
@@ -3299,6 +3218,13 @@ function bootstrap(): void {
       case 'trident-yt-toolkit':
         openTridentYtToolkit();
         return true;
+      case 'yt-workbench':
+      case 'yt':
+      case 'yt-studio':
+      case 'yt-gui':
+      case 'yt-workbench-toolkit':
+        openYtWorkbenchToolkit();
+        return true;
       case 'swift':
       case 'swiftsimio':
       case 'swift-simio':
@@ -4527,6 +4453,10 @@ function bootstrap(): void {
     void tridentYtToolkitModal.open(opts);
   };
 
+  openYtWorkbenchToolkit = (opts?: { popout?: boolean }) => {
+    void ytWorkbenchModal.open(opts);
+  };
+
   openSwiftToolkit = (opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }) => {
     void swiftToolkitModal.open(opts);
   };
@@ -4545,6 +4475,10 @@ function bootstrap(): void {
 
   openRbcodesToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
     void rbcodesToolkitModal.open(opts);
+  };
+
+  openUpstreamSpecPipeline = () => {
+    void upstreamSpecPipelineModal.open();
   };
 
   openGalaxToolkit = () => {
@@ -5670,6 +5604,7 @@ function bootstrap(): void {
       onOpenGalapyToolkit: () => openGalapyToolkit(),
       onOpenGalpyToolkit: () => openGalpyToolkit(),
       onOpenRbcodesToolkit: () => openRbcodesToolkit(),
+      onOpenUpstreamSpecPipeline: () => openUpstreamSpecPipeline(),
       onOpenGalaxToolkit: () => openGalaxToolkit(),
       onOpenPyigmToolkit: () => openPyigmToolkit(),
       onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
@@ -5699,6 +5634,7 @@ function bootstrap(): void {
       onOpenSkirtToolkit: () => openSkirtToolkit(),
       onOpenSwiftToolkit: () => openSwiftToolkit(),
       onOpenTridentYtToolkit: () => openTridentYtToolkit(),
+      onOpenYtWorkbenchToolkit: () => openYtWorkbenchToolkit(),
       onOpenVoigtfitToolkit: () => openVoigtfitToolkit(),
       onOpenVpfitToolkit: () => openVpfitToolkit(),
       onOpenXspecToolkit: () => openXspecToolkit(),
@@ -5789,6 +5725,7 @@ function bootstrap(): void {
     onOpenLyaMcrt: () => openLyaMcrt(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenTridentYtToolkit: () => openTridentYtToolkit(),
+    onOpenYtWorkbenchToolkit: () => openYtWorkbenchToolkit(),
     onOpenSwiftToolkit: () => openSwiftToolkit(),
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenHaloxToolkit: () => openHaloxToolkit(),
@@ -5798,6 +5735,7 @@ function bootstrap(): void {
     onOpenGalpyToolkit: () => openGalpyToolkit(),
     onOpenGalapyToolkit: () => openGalapyToolkit(),
     onOpenRbcodesToolkit: () => openRbcodesToolkit(),
+    onOpenUpstreamSpecPipeline: () => openUpstreamSpecPipeline(),
     onOpenGalaxToolkit: () => openGalaxToolkit(),
     onOpenMsaexpToolkit: () => openMsaexpToolkit(),
     onOpenPyigmToolkit: () => openPyigmToolkit(),
@@ -6631,6 +6569,9 @@ function bootstrap(): void {
   });
   window.addEventListener('cgs:copy-link', () => {
     void copyShareableLink();
+  });
+  window.addEventListener('cgs:open-upstream-spec-pipeline', () => {
+    openUpstreamSpecPipeline();
   });
   window.addEventListener('cgs:open-voigt-lab', (ev) => {
     const detail = (

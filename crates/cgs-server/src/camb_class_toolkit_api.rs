@@ -7,6 +7,7 @@
 //! - `GET  /api/toolkits/camb-class/status`: executes the cached, bounded-timeout
 //!   (`<= 2.5s`), path-free local `camb` / `classy` Python probe in `spawn_blocking`.
 
+use crate::api_helpers::{bad_request, internal_error};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -15,22 +16,6 @@ use cgs_core::camb_class_toolkit::{
     CambClassRequest, NonlinearModel,
 };
 use serde_json::{Map, Value};
-
-fn bad_request(msg: impl Into<String>) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(serde_json::json!({ "error": msg.into() })),
-    )
-        .into_response()
-}
-
-fn internal_error(msg: impl Into<String>) -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({ "error": msg.into() })),
-    )
-        .into_response()
-}
 
 fn parse_opt_f64(obj: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
     match obj.get(key) {

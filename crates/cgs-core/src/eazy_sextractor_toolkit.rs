@@ -29,14 +29,7 @@ const MAX_EAZY_BANDS: usize = 64;
 const MAX_SYNTHETIC_SOURCES: usize = 64;
 
 /// Clamp a floating-point value to `[lo, hi]`, substituting `fallback` if non-finite.
-#[inline]
-fn finite_clamp(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        fallback.clamp(lo, hi)
-    }
-}
+use crate::math_util::finite_clamp;
 
 /// Number of rest-frame SED basis templates in the EAZY engine.
 pub const NUM_EAZY_TEMPLATES: usize = 5;
@@ -1306,13 +1299,6 @@ fn sigma_clipped_back_rms_with_scratch(pixels: &[f64], buf: &mut SigmaClipScratc
         med
     };
     (mode, std_rms)
-}
-
-/// Iterative 3-sigma clipped background & RMS estimator (SExtractor / SEP mesh cell).
-#[allow(dead_code)]
-fn sigma_clipped_back_rms(pixels: &[f64]) -> (f64, f64) {
-    let mut buf = SigmaClipScratch::with_capacity(pixels.len());
-    sigma_clipped_back_rms_with_scratch(pixels, &mut buf)
 }
 
 /// 2D median filter of size `k x k` (odd `k`) on a coarse mesh.

@@ -26,6 +26,7 @@ export const LABS_HUB_CATEGORIES: readonly LabsHubCategoryMeta[] = [
 
 export type LabHubActionKey =
   | 'onOpenVoigtLab'
+  | 'onOpenUpstreamSpecPipeline'
   | 'onOpenVoigtfitToolkit'
   | 'onOpenVpfitToolkit'
   | 'onOpenCloudyToolkit'
@@ -38,6 +39,7 @@ export type LabHubActionKey =
   | 'onOpenLyaMcrt'
   | 'onOpenMultiSimCompare'
   | 'onOpenTridentYtToolkit'
+  | 'onOpenYtWorkbenchToolkit'
   | 'onOpenSwiftToolkit'
   | 'onOpenHalotoolsToolkit'
   | 'onOpenHaloxToolkit'
@@ -221,6 +223,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['voigt', 'aod', 'column density', 'line fitting', 'cos', 'absorber'],
   },
   {
+    id: 'upstream-spec-pipeline',
+    actionKey: 'onOpenUpstreamSpecPipeline',
+    title: 'Upstream Spectroscopy Pipeline',
+    description: '5-step pipeline on real FITS/HDF5/ASCII spectra using Trident, linetools, VoigtFit, rbcodes, pyigm, and PIANISTpy.',
+    category: 'cgm-spectroscopy',
+    icon: 'explainer',
+    keywords: ['upstream', 'fits', 'x1d', 'spec1d', 'trident', 'linetools', 'voigtfit', 'rbcodes', 'pyigm', 'pianistpy', 'continuum', 'optical-depth', 'spectroscopy'],
+  },
+  {
     id: 'voigtfit',
     actionKey: 'onOpenVoigtfitToolkit',
     title: 'VoigtFit QSO & DLA Fitter',
@@ -327,6 +338,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['yt', 'trident', 'salsa', 'turk', 'hummels', 'boyd', 'light ray', 'tng', 'fire', 'eagle', 'simba', 'enzo', 'ramses', 'swift'],
+  },
+  {
+    id: 'yt-workbench',
+    actionKey: 'onOpenYtWorkbenchToolkit',
+    title: 'Native yt Workbench',
+    description: 'Local yt.load() dataset browser, visual cut_region and boolean container builder, unyt derived fields, and interactive 6-mode plotting.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['yt', 'unyt', 'workbench', 'enzo', 'arepo', 'gizmo', 'ramses', 'flash', 'athena', 'gadget', 'nyx', 'slice', 'projection', 'phase', 'profile', 'cut_region'],
   },
   {
     id: 'pyigm',

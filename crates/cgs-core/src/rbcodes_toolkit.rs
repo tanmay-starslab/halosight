@@ -1042,57 +1042,7 @@ fn eval_ortho_basis_array(basis: ContinuumBasis, order: usize, x: f64) -> [f64; 
     vals
 }
 
-/// Solve small `n x n` (`n <= MAX_CONTINUUM_DIM`) linear system `A x = b` via Gaussian elimination
-/// with partial pivoting directly on stack-allocated buffers (zero heap allocations).
-fn solve_linear_system_small(
-    mut a: [[f64; MAX_CONTINUUM_DIM]; MAX_CONTINUUM_DIM],
-    mut b: [f64; MAX_CONTINUUM_DIM],
-    n: usize,
-) -> Option<[f64; MAX_CONTINUUM_DIM]> {
-    let mut x = [0.0; MAX_CONTINUUM_DIM];
-    if n == 0 {
-        return Some(x);
-    }
-    for col in 0..n {
-        let mut pivot_row = col;
-        let mut pivot_abs = a[col][col].abs();
-        for (r, row) in a.iter().enumerate().take(n).skip(col + 1) {
-            let v = row[col].abs();
-            if v > pivot_abs {
-                pivot_abs = v;
-                pivot_row = r;
-            }
-        }
-        if pivot_abs < 1e-14 || !pivot_abs.is_finite() {
-            return None;
-        }
-        if pivot_row != col {
-            a.swap(col, pivot_row);
-            b.swap(col, pivot_row);
-        }
-        let diag = a[col][col];
-        for r in (col + 1)..n {
-            let factor = a[r][col] / diag;
-            a[r][col] = 0.0;
-            for c in (col + 1)..n {
-                a[r][c] -= factor * a[col][c];
-            }
-            b[r] -= factor * b[col];
-        }
-    }
-    for i in (0..n).rev() {
-        let mut sum = b[i];
-        for j in (i + 1)..n {
-            sum -= a[i][j] * x[j];
-        }
-        let val = sum / a[i][i];
-        if !val.is_finite() {
-            return None;
-        }
-        x[i] = val;
-    }
-    Some(x)
-}
+use crate::math_util::solve_linear_system_small;
 
 /// Fit an interactive Legendre or Chebyshev polynomial continuum with iterative sigma-clipping.
 #[allow(clippy::too_many_arguments)]
@@ -2307,5 +2257,14 @@ mod tests {
         let x_mid = vel[n / 2] / 400.0;
         let expected_mid = 2.5 + 0.4 * x_mid - 0.15 * x_mid * x_mid;
         assert!((cont[n / 2] - expected_mid).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn test_generate_run_rbcodes_py_contains_script_boilerplate() {
+        let req = RbcodesToolkitRequest::default();
+        let script = generate_run_rbcodes_py(&req);
+        assert!(!script.is_empty());
+        assert!(script.contains("rbcodes"));
+        assert!(script.contains("import"));
     }
 }

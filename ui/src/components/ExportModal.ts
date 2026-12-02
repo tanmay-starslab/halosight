@@ -16,6 +16,7 @@ import {
   type EnsembleSightlineSample,
   type RadialEnsembleStats,
 } from '../lib/kinematics';
+import { crc32 } from '../utils/binaryExport';
 import { uisfx } from '../utils/uisfx';
 import { buildContextCitationsBibtex } from '../data/literatureRegistry';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
@@ -66,26 +67,6 @@ const FOCUSABLE_SELECTOR = [
   'textarea:not([disabled])',
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
-
-const CRC_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) {
-      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-
-function crc32(buf: Uint8Array, start: number, end: number): number {
-  let c = 0xffffffff;
-  for (let i = start; i < end; i++) {
-    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
 
 function injectPngDpi(pngBytes: Uint8Array, dpi: number): Uint8Array {
   if (

@@ -2131,11 +2131,15 @@ export class ArchiveCollectorModal {
       const rect = c1.getBoundingClientRect();
       const w = Math.max(280, Math.round(rect.width || 440));
       const h = Math.max(180, Math.round(rect.height || 210));
-      c1.width = w * dpr;
-      c1.height = h * dpr;
+      const pxW = Math.round(w * dpr);
+      const pxH = Math.round(h * dpr);
+      if (c1.width !== pxW || c1.height !== pxH) {
+        c1.width = pxW;
+        c1.height = pxH;
+      }
       const ctx = c1.getContext('2d');
       if (ctx) {
-        ctx.scale(dpr, dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.fillStyle = bg;
         ctx.fillRect(0, 0, w, h);
 
@@ -2206,11 +2210,15 @@ export class ArchiveCollectorModal {
       const rect = c2.getBoundingClientRect();
       const w = Math.max(280, Math.round(rect.width || 440));
       const h = Math.max(180, Math.round(rect.height || 210));
-      c2.width = w * dpr;
-      c2.height = h * dpr;
+      const pxW = Math.round(w * dpr);
+      const pxH = Math.round(h * dpr);
+      if (c2.width !== pxW || c2.height !== pxH) {
+        c2.width = pxW;
+        c2.height = pxH;
+      }
       const ctx = c2.getContext('2d');
       if (ctx) {
-        ctx.scale(dpr, dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.fillStyle = bg;
         ctx.fillRect(0, 0, w, h);
 

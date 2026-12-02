@@ -710,4 +710,45 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_read_cached_checked_fresh_and_stale() {
+        let dir = std::env::temp_dir().join(format!(
+            "cgs_atlas_checked_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = DiskCache::new(&dir)
+            .with_ttls(Duration::from_secs(60), Duration::from_secs(3600));
+
+        assert!(cache.read_cached_checked(AtlasScale::Cgm, "missing.bin").is_none());
+
+        let path = cache
+            .write_cached(AtlasScale::Cgm, "checked.bin", b"hello-atlas")
+            .unwrap();
+        let fresh = cache
+            .read_cached_checked(AtlasScale::Cgm, "checked.bin")
+            .expect("written entry should exist");
+        assert_eq!(fresh.bytes, b"hello-atlas");
+        assert_eq!(fresh.status, DiskCacheEntryStatus::Fresh);
+
+        let old_ts = SystemTime::now() - Duration::from_secs(7200);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old_ts)
+            .unwrap();
+        let stale = cache
+            .read_cached_checked(AtlasScale::Cgm, "checked.bin")
+            .expect("stale entry should still be readable");
+        assert_eq!(stale.bytes, b"hello-atlas");
+        assert_eq!(stale.status, DiskCacheEntryStatus::Stale);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

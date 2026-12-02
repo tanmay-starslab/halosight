@@ -82,10 +82,6 @@ impl ThorResonantLine {
             Self::Civ => "C IV 1548/1551 A",
         }
     }
-
-    pub fn is_doublet(self) -> bool {
-        matches!(self, Self::Mgii | Self::Civ)
-    }
 }
 
 /// Atomic constants for a resonant line (or doublet primary/secondary components).
