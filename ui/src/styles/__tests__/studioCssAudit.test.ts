@@ -634,6 +634,8 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       '.hab-pill-cold',
       '.grb-pill-long',
       '.grb-pill-short',
+      '.pdr-pill-pdr',
+      '.pdr-pill-xdr',
       '.swind-pill-good',
       '.swind-pill-warn',
     ];

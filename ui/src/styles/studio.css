@@ -34377,23 +34377,23 @@ html[data-font-scale='120'] {
 }
 
 .pdr-pill-pdr {
-  background: rgba(56, 189, 248, 0.16);
-  color: #38bdf8;
+  background: rgba(3, 105, 161, 0.34);
+  color: #7dd3fc;
 }
 
 .pdr-pill-xdr {
-  background: rgba(251, 113, 133, 0.18);
-  color: #fb7185;
+  background: rgba(159, 18, 57, 0.34);
+  color: #fecdd3;
 }
 
 [data-theme='light'] .pdr-pill-pdr {
-  background: rgba(3, 105, 161, 0.12);
-  color: #0369a1;
+  background: #e0f2fe;
+  color: #075985;
 }
 
 [data-theme='light'] .pdr-pill-xdr {
-  background: rgba(190, 18, 60, 0.12);
-  color: #be123c;
+  background: #ffe4e6;
+  color: #9f1239;
 }
 
 [data-theme='light'] .pdr-card {
