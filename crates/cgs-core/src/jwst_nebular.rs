@@ -1464,27 +1464,7 @@ pub fn format_jwst_nebular_csv(res: &JwstNebularAnalysisResult) -> String {
     out
 }
 
-/// Escape all TeX-special characters (`\`, `{`, `}`, `$`, `&`, `#`, `_`, `%`, `~`, `^`)
-/// in user-supplied text before embedding in a LaTeX document.
-fn escape_latex_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 16);
-    for ch in input.chars() {
-        match ch {
-            '\\' => out.push_str("\\textbackslash{}"),
-            '{' => out.push_str("\\{"),
-            '}' => out.push_str("\\}"),
-            '$' => out.push_str("\\$"),
-            '&' => out.push_str("\\&"),
-            '#' => out.push_str("\\#"),
-            '_' => out.push_str("\\_"),
-            '%' => out.push_str("\\%"),
-            '~' => out.push_str("\\textasciitilde{}"),
-            '^' => out.push_str("\\textasciicircum{}"),
-            other => out.push(other),
-        }
-    }
-    out
-}
+use crate::text_util::escape_latex as escape_latex_text;
 
 /// Export nebular diagnostic results as an ApJ `deluxetable` LaTeX snippet.
 pub fn format_jwst_nebular_apj_latex(res: &JwstNebularAnalysisResult) -> String {

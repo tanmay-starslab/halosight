@@ -8,6 +8,8 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { getPlotTheme } from '../utils/plotTheme';
+import { fmtSci } from '../utils/safeFormat';
 export type XrayBinaryTabId = 'feka' | 'sed' | 'hid' | 'catalog';
 export type BhxrbPresetId =
   | 'cygnus_x1'
@@ -179,80 +181,6 @@ interface XrayBinaryBenchmarksBundle {
 export interface XrayBinaryModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
-}
-
-
-interface PlotTheme {
-  isLight: boolean;
-  bg: string;
-  panelBg: string;
-  border: string;
-  grid: string;
-  text: string;
-  textSec: string;
-  textMuted: string;
-  accent: string;
-  cyan: string;
-  emerald: string;
-  rose: string;
-  violet: string;
-  orange: string;
-  amber: string;
-  teal: string;
-  slate: string;
-}
-
-function getPlotTheme(): PlotTheme {
-  const isLight = store.get().theme === 'light';
-  if (isLight) {
-    return {
-      isLight: true,
-      bg: '#f8f8f5',
-      panelBg: '#ffffff',
-      border: 'rgba(17, 19, 24, 0.22)',
-      grid: 'rgba(17, 19, 24, 0.10)',
-      text: '#111318',
-      textSec: '#2c313c',
-      textMuted: '#4b515e',
-      accent: '#9a6508',
-      cyan: '#0369a1',
-      emerald: '#15803d',
-      rose: '#be123c',
-      violet: '#6d28d9',
-      orange: '#c2410c',
-      amber: '#b45309',
-      teal: '#0f766e',
-      slate: '#475569',
-    };
-  }
-  return {
-    isLight: false,
-    bg: '#090b10',
-    panelBg: '#0d1017',
-    border: 'rgba(255, 255, 255, 0.16)',
-    grid: 'rgba(255, 255, 255, 0.08)',
-    text: '#f4f5f7',
-    textSec: '#c4cbd8',
-    textMuted: '#8d96a8',
-    accent: '#eab308',
-    cyan: '#38bdf8',
-    emerald: '#4ade80',
-    rose: '#fb7185',
-    violet: '#a78bfa',
-    orange: '#fb923c',
-    amber: '#f59e0b',
-    teal: '#2dd4bf',
-    slate: '#94a3b8',
-  };
-}
-
-function fmtSci(v: number, digits = 2): string {
-  if (!Number.isFinite(v) || v === 0) return '0';
-  const av = Math.abs(v);
-  if (av >= 0.01 && av < 1e4) return v.toFixed(digits);
-  const exp = Math.floor(Math.log10(av));
-  const mant = v / Math.pow(10, exp);
-  return `${mant.toFixed(digits)}e${exp}`;
 }
 
 export class XrayBinaryModal {

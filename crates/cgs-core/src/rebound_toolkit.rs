@@ -33,14 +33,7 @@ const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 const BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
 
 /// Clamp `val` into `[min, max]`, substituting `fallback` if `val` is NaN or infinite.
-#[inline]
-fn finite_clamp(val: f64, min: f64, max: f64, fallback: f64) -> f64 {
-    if val.is_finite() {
-        val.clamp(min, max)
-    } else {
-        fallback.clamp(min, max)
-    }
-}
+use crate::math_util::finite_clamp;
 
 /// Canonical BibTeX citations for REBOUND, WHFast, and MEGNO.
 pub const REBOUND_BIBTEX: &str = r#"@ARTICLE{Rein2012AA...537A.128R,
@@ -1278,7 +1271,7 @@ fn step_whfast_fused(
 }
 
 /// Perform one standalone synchronized WHFast (Wisdom-Holman DKD) symplectic step.
-#[allow(dead_code)]
+#[cfg(test)]
 fn step_whfast(
     pos: &mut [Vec3],
     vel: &mut [Vec3],

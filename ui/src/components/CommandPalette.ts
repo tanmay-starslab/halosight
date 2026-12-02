@@ -140,6 +140,7 @@ export interface CommandPaletteActions {
   onOpenFrbTomography?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenUpstreamSpecPipeline?: () => void;
   onOpenBlindFinder?: () => void;
   onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
@@ -1133,6 +1134,15 @@ export class CommandPalette {
       'rbcodes rb_spec bordoloi toolkit dual engine continuum legendre chebyshev aodm equivalent width v90 cos hires uves muse jwst',
       31,
       () => this.extraActions.onOpenRbcodesToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Upstream Absorption Spectroscopy Pipeline (FITS / ASCII)',
+      '5-step real spectrum pipeline: Load FITS/ASCII, Continuum, linetools Line ID, VoigtFit/rbcodes/Trident/PIANISTpy, Export',
+      'upstream spectroscopy pipeline fits x1d spec1d ascii hdf5 trident linetools voigtfit rbcodes pyigm pianistpy continuum aodm voigt',
+      32,
+      () => this.extraActions.onOpenUpstreamSpecPipeline?.(),
     );
     this.pushItem(
       items,

@@ -461,21 +461,7 @@ pub fn sanitize_identifier(raw: &str, fallback: &str) -> String {
     }
 }
 
-fn sanitize_version_string(raw: Option<String>) -> Option<String> {
-    raw.and_then(|s| {
-        let cleaned: String = s
-            .trim()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
-            .take(32)
-            .collect();
-        if cleaned.is_empty() {
-            None
-        } else {
-            Some(cleaned)
-        }
-    })
-}
+use crate::text_util::sanitize_version_opt as sanitize_version_string;
 
 fn check_finite(name: &str, val: f64) -> Result<f64, String> {
     if !val.is_finite() {
