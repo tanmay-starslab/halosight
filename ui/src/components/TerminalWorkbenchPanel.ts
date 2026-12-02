@@ -1,0 +1,1209 @@
+import { API_BASE } from '../api/client';
+import { escapeHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+
+export interface TerminalQuickSnippet {
+  readonly id: string;
+  readonly label: string;
+  readonly category: string;
+  readonly command: string;
+  readonly description: string;
+}
+
+export interface TerminalSessionSummary {
+  id: string;
+  label: string;
+  cwd: string;
+  activate_env: boolean;
+  active_env?: string | null;
+  active_env_prefix?: string | null;
+  running: boolean;
+  active_command?: string | null;
+  command_count: number;
+  last_exit_code: number | null;
+  buffered_bytes: number;
+  next_seq: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface TerminalOutputChunk {
+  seq: number;
+  command_id: number;
+  stream: 'command' | 'stdout' | 'stderr' | 'system' | string;
+  text: string;
+  timestamp_ms: number;
+}
+
+export interface ListTerminalSessionsPayload {
+  enabled: boolean;
+  requires_auth: boolean;
+  loopback_bind: boolean;
+  active_env?: string | null;
+  allowed_roots?: string[];
+  snippets?: TerminalQuickSnippet[];
+  sessions: TerminalSessionSummary[];
+  disabled_reason?: string | null;
+}
+
+export interface SessionExecPayload {
+  session_id: string;
+  command_id: number;
+  command: string;
+  cwd: string;
+  active_env?: string | null;
+  exit_code: number | null;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  timed_out: boolean;
+  cancelled: boolean;
+  duration_ms: number;
+  next_seq: number;
+}
+
+export interface SessionOutputPayload {
+  session_id: string;
+  label: string;
+  cwd: string;
+  active_env?: string | null;
+  running: boolean;
+  chunks: TerminalOutputChunk[];
+  next_seq: number;
+  dropped_chunks: number;
+  total_bytes: number;
+  max_bytes: number;
+}
+
+export const WORKBENCH_QUICK_SNIPPETS: readonly TerminalQuickSnippet[] = [
+  {
+    id: 'squeue-me',
+    label: 'squeue --me',
+    category: 'Slurm',
+    command: 'squeue --me',
+    description: 'List active and queued Slurm jobs for the current user',
+  },
+  {
+    id: 'sinfo-s',
+    label: 'sinfo -s',
+    category: 'Slurm',
+    command: 'sinfo -s',
+    description: 'Summarize Slurm cluster partitions and node availability',
+  },
+  {
+    id: 'yt-version',
+    label: 'yt version',
+    category: 'Astrophysics',
+    command: 'python3 -c "import yt; print(yt.__version__)"',
+    description: 'Verify the active Python environment and yt version',
+  },
+  {
+    id: 'cgs-cli-help',
+    label: 'cgs-cli --help',
+    category: 'HaloSight',
+    command: 'cgs-cli --help',
+    description: 'Display HaloSight CLI subcommands and usage',
+  },
+  {
+    id: 'ls-lh',
+    label: 'ls -lh',
+    category: 'Workspace',
+    command: 'ls -lh',
+    description: 'List files and sizes in the current working directory',
+  },
+] as const;
+
+export const WORKBENCH_OPT_IN_SNIPPET = 'CGS_ENABLE_LOCAL_TERMINAL=1 cgs-server';
+
+export interface WorkbenchHistoryNav {
+  cursor: number;
+  value: string;
+  draft: string;
+}
+
+/**
+ * Pure helper for ArrowUp / ArrowDown command history recall per tab.
+ * `cursor === -1` edits the live draft; `0` is the newest command; `history.length - 1` is oldest.
+ */
+export function navigateWorkbenchHistory(
+  history: readonly string[],
+  cursor: number,
+  direction: 'up' | 'down',
+  currentValue: string,
+  draft: string,
+): WorkbenchHistoryNav {
+  if (history.length === 0) {
+    return { cursor: -1, value: currentValue, draft };
+  }
+  if (direction === 'up') {
+    const nextDraft = cursor === -1 ? currentValue : draft;
+    const nextCursor = Math.min(history.length - 1, cursor + 1);
+    return {
+      cursor: nextCursor,
+      value: history[history.length - 1 - nextCursor] ?? '',
+      draft: nextDraft,
+    };
+  }
+  if (cursor <= -1) {
+    return { cursor: -1, value: currentValue, draft };
+  }
+  if (cursor === 0) {
+    return { cursor: -1, value: draft, draft };
+  }
+  const nextCursor = cursor - 1;
+  return {
+    cursor: nextCursor,
+    value: history[history.length - 1 - nextCursor] ?? '',
+    draft,
+  };
+}
+
+export interface AnsiSegment {
+  text: string;
+  classes: string[];
+}
+
+// Matches ANSI CSI sequences (SGR + cursor/erase codes) and OSC sequences.
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const ANSI_CSI_RE = /\x1b\[([0-9;?]*)([A-Za-z])/g;
+
+/**
+ * Strip unsafe terminal escape sequences and parse SGR color/style codes into
+ * monochrome + semantic accent spans with WCAG 2.2 AA contrast.
+ */
+export function parseAnsiSegments(raw: string): AnsiSegment[] {
+  const cleaned = raw.replace(ANSI_OSC_RE, '');
+  const segments: AnsiSegment[] = [];
+  let bold = false;
+  let dim = false;
+  let underline = false;
+  let tone = '';
+
+  const currentClasses = (): string[] => {
+    const cls: string[] = [];
+    if (bold) cls.push('tw-ansi-bold');
+    if (dim) cls.push('tw-ansi-dim');
+    if (underline) cls.push('tw-ansi-underline');
+    if (tone) cls.push(tone);
+    return cls;
+  };
+
+  let lastIdx = 0;
+  ANSI_CSI_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = ANSI_CSI_RE.exec(cleaned)) !== null) {
+    if (match.index > lastIdx) {
+      segments.push({
+        text: cleaned.slice(lastIdx, match.index),
+        classes: currentClasses(),
+      });
+    }
+    lastIdx = match.index + match[0].length;
+
+    const params = match[1] ?? '';
+    const finalByte = match[2] ?? '';
+    if (finalByte !== 'm') {
+      continue;
+    }
+
+    const codes = params === '' ? [0] : params.split(';').map((n) => Number.parseInt(n, 10));
+    for (const code of codes) {
+      if (!Number.isFinite(code) || code === 0) {
+        bold = false;
+        dim = false;
+        underline = false;
+        tone = '';
+      } else if (code === 1) {
+        bold = true;
+      } else if (code === 2) {
+        dim = true;
+      } else if (code === 4) {
+        underline = true;
+      } else if (code === 22) {
+        bold = false;
+        dim = false;
+      } else if (code === 24) {
+        underline = false;
+      } else if (code === 39) {
+        tone = '';
+      } else if (code === 31 || code === 91) {
+        tone = 'tw-ansi-err';
+      } else if (code === 32 || code === 92) {
+        tone = 'tw-ansi-ok';
+      } else if (code === 33 || code === 93) {
+        tone = 'tw-ansi-warn';
+      } else if (code === 34 || code === 36 || code === 94 || code === 96) {
+        tone = 'tw-ansi-accent';
+      } else if (code === 30 || code === 90) {
+        tone = 'tw-ansi-dim';
+      }
+    }
+  }
+
+  if (lastIdx < cleaned.length) {
+    segments.push({
+      text: cleaned.slice(lastIdx),
+      classes: currentClasses(),
+    });
+  }
+  return segments;
+}
+
+export function renderAnsiToHtml(raw: string): string {
+  const segments = parseAnsiSegments(raw);
+  if (segments.length === 0) return '';
+  return segments
+    .map((seg) => {
+      const safe = escapeHtml(seg.text);
+      if (seg.classes.length === 0) return safe;
+      return `<span class="${seg.classes.join(' ')}">${safe}</span>`;
+    })
+    .join('');
+}
+
+export function stripAnsiPlainText(raw: string): string {
+  return parseAnsiSegments(raw)
+    .map((seg) => seg.text)
+    .join('');
+}
+
+export interface BreadcrumbCrumb {
+  label: string;
+  fullPath: string;
+}
+
+/**
+ * Split a working-directory path into navigable breadcrumb crumbs.
+ */
+export function buildCwdBreadcrumbs(cwd: string): BreadcrumbCrumb[] {
+  const normalized = cwd.trim().replace(/\\/g, '/');
+  if (!normalized) return [];
+  const isAbs = normalized.startsWith('/');
+  const parts = normalized.split('/').filter(Boolean);
+  const crumbs: BreadcrumbCrumb[] = [];
+  if (isAbs) {
+    crumbs.push({ label: '/', fullPath: '/' });
+  }
+  let acc = isAbs ? '' : '';
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    acc = isAbs ? `${acc}/${part}` : acc ? `${acc}/${part}` : part;
+    crumbs.push({ label: part, fullPath: acc });
+  }
+  return crumbs;
+}
+
+interface WorkbenchTabState {
+  session: TerminalSessionSummary;
+  chunks: TerminalOutputChunk[];
+  history: string[];
+  historyCursor: number;
+  historyDraft: string;
+  running: boolean;
+  lastError: string;
+}
+
+export interface TerminalWorkbenchPanelOptions {
+  apiBase?: string;
+  fetchImpl?: typeof fetch;
+  mode?: 'embedded' | 'drawer';
+  onNotify?: (title: string, subtitle?: string) => void;
+  onToggleFloatingDrawer?: () => void;
+  onCloseDrawer?: () => void;
+}
+
+async function copyTextSafe(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback below
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', 'true');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export class TerminalWorkbenchPanel {
+  readonly el: HTMLElement;
+  private readonly apiBase: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly mode: 'embedded' | 'drawer';
+  private readonly onNotify?: (title: string, subtitle?: string) => void;
+  private readonly onToggleFloatingDrawer?: () => void;
+  private readonly onCloseDrawer?: () => void;
+
+  private readonly statusPillEl: HTMLSpanElement;
+  private readonly envBadgeEl: HTMLSpanElement;
+  private readonly tabListEl: HTMLDivElement;
+  private readonly newTabBtn: HTMLButtonElement;
+  private readonly clearBtn: HTMLButtonElement;
+  private readonly killBtn: HTMLButtonElement;
+  private readonly copyBtn: HTMLButtonElement;
+  private readonly floatBtn: HTMLButtonElement | null;
+  private readonly closeBtn: HTMLButtonElement | null;
+  private readonly breadcrumbEl: HTMLElement;
+  private readonly bannerEl: HTMLDivElement;
+  private readonly snippetsEl: HTMLDivElement;
+  private readonly outputEl: HTMLDivElement;
+  private readonly formEl: HTMLFormElement;
+  private readonly promptEl: HTMLSpanElement;
+  private readonly inputEl: HTMLInputElement;
+  private readonly runBtn: HTMLButtonElement;
+
+  private enabled = false;
+  private disabledReason: string | null =
+    'Local terminal execution is disabled by default. Restart cgs-server on loopback (127.0.0.1) with CGS_ENABLE_LOCAL_TERMINAL=1 to enable it.';
+  private snippets: TerminalQuickSnippet[] = [...WORKBENCH_QUICK_SNIPPETS];
+  private tabs = new Map<string, WorkbenchTabState>();
+  private tabOrder: string[] = [];
+  private activeTabId: string | null = null;
+  private activeAbortCtrls = new Map<string, AbortController>();
+  private destroyed = false;
+
+  constructor(opts: TerminalWorkbenchPanelOptions = {}) {
+    this.apiBase = opts.apiBase ?? API_BASE;
+    this.fetchImpl = opts.fetchImpl ?? ((input, init) => fetch(input, init));
+    this.mode = opts.mode ?? 'embedded';
+    this.onNotify = opts.onNotify;
+    this.onToggleFloatingDrawer = opts.onToggleFloatingDrawer;
+    this.onCloseDrawer = opts.onCloseDrawer;
+
+    this.el = document.createElement('section');
+    this.el.className = `tw-panel tw-mode-${this.mode}`;
+    this.el.setAttribute('aria-label', 'Science Terminal Workbench');
+
+    // Top bar: tabs + status + controls
+    const topBar = document.createElement('div');
+    topBar.className = 'tw-topbar';
+
+    const tabsWrap = document.createElement('div');
+    tabsWrap.className = 'tw-tabs-wrap';
+
+    this.tabListEl = document.createElement('div');
+    this.tabListEl.className = 'tw-tablist';
+    this.tabListEl.setAttribute('role', 'tablist');
+    this.tabListEl.setAttribute('aria-label', 'Terminal sessions');
+
+    this.newTabBtn = document.createElement('button');
+    this.newTabBtn.type = 'button';
+    this.newTabBtn.className = 'tw-btn tw-btn-ghost';
+    this.newTabBtn.textContent = '+ New Tab';
+    this.newTabBtn.setAttribute('data-tooltip', 'Open a new interactive terminal tab');
+    this.newTabBtn.setAttribute('aria-label', 'Open new terminal tab');
+    this.newTabBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.createSession();
+    });
+
+    tabsWrap.append(this.tabListEl, this.newTabBtn);
+
+    const controls = document.createElement('div');
+    controls.className = 'tw-controls';
+
+    this.statusPillEl = document.createElement('span');
+    this.statusPillEl.className = 'tw-status-pill is-disabled';
+    this.statusPillEl.textContent = 'Disabled';
+
+    this.envBadgeEl = document.createElement('span');
+    this.envBadgeEl.className = 'tw-env-badge';
+    this.envBadgeEl.hidden = true;
+
+    this.killBtn = document.createElement('button');
+    this.killBtn.type = 'button';
+    this.killBtn.className = 'tw-btn tw-btn-danger';
+    this.killBtn.textContent = 'Kill';
+    this.killBtn.disabled = true;
+    this.killBtn.setAttribute('data-tooltip', 'Cancel active process group in current tab');
+    this.killBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.killActiveCommand();
+    });
+
+    this.clearBtn = document.createElement('button');
+    this.clearBtn.type = 'button';
+    this.clearBtn.className = 'tw-btn';
+    this.clearBtn.textContent = 'Clear';
+    this.clearBtn.setAttribute('data-tooltip', 'Clear buffered output for current tab');
+    this.clearBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.clearActiveTab();
+    });
+
+    this.copyBtn = document.createElement('button');
+    this.copyBtn.type = 'button';
+    this.copyBtn.className = 'tw-btn';
+    this.copyBtn.textContent = 'Copy Output';
+    this.copyBtn.setAttribute('data-tooltip', 'Copy plain-text terminal output to clipboard');
+    this.copyBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.copyActiveOutput();
+    });
+
+    controls.append(
+      this.statusPillEl,
+      this.envBadgeEl,
+      this.killBtn,
+      this.clearBtn,
+      this.copyBtn,
+    );
+
+    if (this.mode === 'embedded' && this.onToggleFloatingDrawer) {
+      this.floatBtn = document.createElement('button');
+      this.floatBtn.type = 'button';
+      this.floatBtn.className = 'tw-btn';
+      this.floatBtn.textContent = 'Floating Drawer';
+      this.floatBtn.setAttribute('data-tooltip', 'Toggle floating bottom terminal drawer');
+      this.floatBtn.addEventListener('click', () => {
+        uisfx.play('click');
+        this.onToggleFloatingDrawer?.();
+      });
+      controls.append(this.floatBtn);
+    } else {
+      this.floatBtn = null;
+    }
+
+    if (this.mode === 'drawer' && this.onCloseDrawer) {
+      this.closeBtn = document.createElement('button');
+      this.closeBtn.type = 'button';
+      this.closeBtn.className = 'tw-btn';
+      this.closeBtn.textContent = 'Close';
+      this.closeBtn.setAttribute('data-tooltip', 'Close floating terminal drawer');
+      this.closeBtn.addEventListener('click', () => {
+        uisfx.play('click');
+        this.onCloseDrawer?.();
+      });
+      controls.append(this.closeBtn);
+    } else {
+      this.closeBtn = null;
+    }
+
+    topBar.append(tabsWrap, controls);
+
+    // Working-directory breadcrumb bar
+    this.breadcrumbEl = document.createElement('nav');
+    this.breadcrumbEl.className = 'tw-breadcrumb';
+    this.breadcrumbEl.setAttribute('aria-label', 'Working directory path');
+
+    // Opt-in disabled / status banner
+    this.bannerEl = document.createElement('div');
+    this.bannerEl.className = 'tw-banner';
+    this.bannerEl.setAttribute('role', 'status');
+    this.bannerEl.hidden = true;
+
+    // Quick astrophysics & Slurm command snippets bar
+    this.snippetsEl = document.createElement('div');
+    this.snippetsEl.className = 'tw-snippets';
+    this.snippetsEl.setAttribute('aria-label', 'Quick astrophysics and Slurm commands');
+
+    // Output log viewport
+    this.outputEl = document.createElement('div');
+    this.outputEl.className = 'tw-output';
+    this.outputEl.setAttribute('role', 'log');
+    this.outputEl.setAttribute('aria-live', 'polite');
+    this.outputEl.setAttribute('aria-label', 'Terminal command output');
+    this.outputEl.tabIndex = 0;
+
+    // Command input form
+    this.formEl = document.createElement('form');
+    this.formEl.className = 'tw-input-row';
+    this.formEl.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      void this.runCommand(this.inputEl.value);
+    });
+
+    this.promptEl = document.createElement('span');
+    this.promptEl.className = 'tw-prompt';
+    this.promptEl.setAttribute('aria-hidden', 'true');
+    this.promptEl.textContent = '$';
+
+    this.inputEl = document.createElement('input');
+    this.inputEl.type = 'text';
+    this.inputEl.className = 'tw-input';
+    this.inputEl.autocomplete = 'off';
+    this.inputEl.spellcheck = false;
+    this.inputEl.placeholder = 'Run shell, Slurm, yt, or cgs-cli command (Up/Down for history)';
+    this.inputEl.setAttribute('aria-label', 'Terminal command input');
+    this.inputEl.addEventListener('keydown', (ev) => this.handleInputKeydown(ev));
+
+    this.runBtn = document.createElement('button');
+    this.runBtn.type = 'submit';
+    this.runBtn.className = 'tw-btn tw-btn-primary';
+    this.runBtn.textContent = 'Run';
+    this.runBtn.setAttribute('data-tooltip', 'Execute command in active terminal tab');
+
+    this.formEl.append(this.promptEl, this.inputEl, this.runBtn);
+
+    this.el.append(
+      topBar,
+      this.breadcrumbEl,
+      this.bannerEl,
+      this.snippetsEl,
+      this.outputEl,
+      this.formEl,
+    );
+
+    this.renderSnippets();
+    this.renderAll();
+  }
+
+  getActiveSessionCount(): number {
+    return this.tabOrder.length;
+  }
+
+  focusInput(): void {
+    if (!this.inputEl.disabled) {
+      this.inputEl.focus();
+    }
+  }
+
+  async refresh(): Promise<void> {
+    if (this.destroyed) return;
+    try {
+      const resp = await this.fetchImpl(`${this.apiBase}/api/terminal/sessions`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const data = (await resp.json()) as ListTerminalSessionsPayload;
+      if (this.destroyed) return;
+
+      this.enabled = Boolean(data.enabled);
+      this.disabledReason = data.disabled_reason ?? null;
+      if (Array.isArray(data.snippets) && data.snippets.length > 0) {
+        this.snippets = data.snippets;
+      }
+
+      if (this.enabled) {
+        const seen = new Set<string>();
+        for (const sess of data.sessions ?? []) {
+          seen.add(sess.id);
+          const existing = this.tabs.get(sess.id);
+          if (existing) {
+            existing.session = sess;
+            existing.running = sess.running;
+          } else {
+            this.tabs.set(sess.id, {
+              session: sess,
+              chunks: [],
+              history: [],
+              historyCursor: -1,
+              historyDraft: '',
+              running: sess.running,
+              lastError: '',
+            });
+            this.tabOrder.push(sess.id);
+          }
+        }
+        for (const id of [...this.tabOrder]) {
+          if (!seen.has(id)) {
+            this.tabs.delete(id);
+            this.tabOrder = this.tabOrder.filter((x) => x !== id);
+          }
+        }
+        if (!this.activeTabId || !this.tabs.has(this.activeTabId)) {
+          this.activeTabId = this.tabOrder[0] ?? null;
+        }
+        if (this.tabOrder.length === 0) {
+          await this.createSession();
+          return;
+        }
+        if (this.activeTabId) {
+          await this.fetchSessionOutput(this.activeTabId);
+        }
+      }
+    } catch (err) {
+      if (this.destroyed) return;
+      this.enabled = false;
+      this.disabledReason = `Unable to reach terminal workbench API (${err instanceof Error ? err.message : String(err)}).`;
+    }
+    this.renderSnippets();
+    this.renderAll();
+  }
+
+  async createSession(label?: string): Promise<TerminalSessionSummary | null> {
+    if (this.destroyed || !this.enabled) return null;
+    try {
+      const resp = await this.fetchImpl(`${this.apiBase}/api/terminal/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(label ? { label, activate_env: true } : { activate_env: true }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        const msg = typeof data?.error === 'string' ? data.error : `HTTP ${resp.status}`;
+        this.onNotify?.('Terminal tab failed', msg);
+        return null;
+      }
+      if (this.destroyed) return null;
+      const summary = data as TerminalSessionSummary;
+      this.tabs.set(summary.id, {
+        session: summary,
+        chunks: [],
+        history: [],
+        historyCursor: -1,
+        historyDraft: '',
+        running: summary.running,
+        lastError: '',
+      });
+      if (!this.tabOrder.includes(summary.id)) {
+        this.tabOrder.push(summary.id);
+      }
+      this.activeTabId = summary.id;
+      this.renderAll();
+      this.focusInput();
+      return summary;
+    } catch (err) {
+      this.onNotify?.('Terminal tab failed', err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    if (this.destroyed) return;
+    const ctrl = this.activeAbortCtrls.get(sessionId);
+    if (ctrl) {
+      ctrl.abort();
+      this.activeAbortCtrls.delete(sessionId);
+    }
+    try {
+      await this.fetchImpl(`${this.apiBase}/api/terminal/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'DELETE',
+        headers: { Accept: 'application/json' },
+      });
+    } catch {
+      // Remove locally even if server already dropped it
+    }
+    if (this.destroyed) return;
+    this.tabs.delete(sessionId);
+    this.tabOrder = this.tabOrder.filter((id) => id !== sessionId);
+    if (this.activeTabId === sessionId) {
+      this.activeTabId = this.tabOrder[this.tabOrder.length - 1] ?? null;
+    }
+    if (this.activeTabId) {
+      await this.fetchSessionOutput(this.activeTabId);
+    }
+    this.renderAll();
+  }
+
+  async selectTab(sessionId: string): Promise<void> {
+    if (!this.tabs.has(sessionId) || this.activeTabId === sessionId) return;
+    this.activeTabId = sessionId;
+    const tab = this.tabs.get(sessionId);
+    if (tab) {
+      this.inputEl.value = tab.historyDraft;
+    }
+    await this.fetchSessionOutput(sessionId);
+    this.renderAll();
+    this.focusInput();
+  }
+
+  async fetchSessionOutput(sessionId: string): Promise<void> {
+    if (this.destroyed || !this.enabled) return;
+    const tab = this.tabs.get(sessionId);
+    if (!tab) return;
+    try {
+      const resp = await this.fetchImpl(
+        `${this.apiBase}/api/terminal/sessions/${encodeURIComponent(sessionId)}/output`,
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        },
+      );
+      if (!resp.ok) return;
+      const payload = (await resp.json()) as SessionOutputPayload;
+      if (this.destroyed) return;
+      tab.session.cwd = payload.cwd;
+      tab.session.active_env = payload.active_env;
+      tab.session.running = payload.running;
+      tab.session.next_seq = payload.next_seq;
+      tab.running = payload.running;
+      tab.chunks = payload.chunks ?? [];
+    } catch {
+      // Ignore transient poll errors
+    }
+  }
+
+  async runCommand(rawCommand: string): Promise<void> {
+    if (this.destroyed || !this.enabled) return;
+    const command = rawCommand.trim();
+    if (!command) return;
+
+    if (!this.activeTabId || !this.tabs.has(this.activeTabId)) {
+      const created = await this.createSession();
+      if (!created) return;
+    }
+    const sessionId = this.activeTabId!;
+    const tab = this.tabs.get(sessionId);
+    if (!tab || tab.running) return;
+
+    if (tab.history[tab.history.length - 1] !== command) {
+      tab.history.push(command);
+      if (tab.history.length > 200) {
+        tab.history.shift();
+      }
+    }
+    tab.historyCursor = -1;
+    tab.historyDraft = '';
+    tab.running = true;
+    tab.lastError = '';
+    this.inputEl.value = '';
+
+    const optimisticSeq = tab.session.next_seq;
+    tab.chunks.push({
+      seq: optimisticSeq,
+      command_id: tab.session.command_count + 1,
+      stream: 'command',
+      text: command,
+      timestamp_ms: Date.now(),
+    });
+    this.renderAll();
+
+    const ctrl = new AbortController();
+    this.activeAbortCtrls.set(sessionId, ctrl);
+
+    try {
+      const resp = await this.fetchImpl(
+        `${this.apiBase}/api/terminal/sessions/${encodeURIComponent(sessionId)}/exec`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ command }),
+          signal: ctrl.signal,
+        },
+      );
+      const data = await resp.json();
+      if (this.destroyed) return;
+      if (!resp.ok) {
+        const msg = typeof data?.error === 'string' ? data.error : `HTTP ${resp.status}`;
+        tab.lastError = msg;
+        tab.chunks.push({
+          seq: optimisticSeq + 1,
+          command_id: tab.session.command_count + 1,
+          stream: 'stderr',
+          text: msg,
+          timestamp_ms: Date.now(),
+        });
+      } else {
+        const result = data as SessionExecPayload;
+        tab.session.cwd = result.cwd;
+        tab.session.active_env = result.active_env;
+        tab.session.last_exit_code = result.exit_code;
+        tab.session.command_count = result.command_id;
+        tab.session.next_seq = result.next_seq;
+        await this.fetchSessionOutput(sessionId);
+      }
+    } catch (err) {
+      if (this.destroyed) return;
+      const isAbort = err instanceof DOMException && err.name === 'AbortError';
+      if (!isAbort) {
+        const msg = err instanceof Error ? err.message : String(err);
+        tab.lastError = msg;
+        tab.chunks.push({
+          seq: optimisticSeq + 1,
+          command_id: tab.session.command_count + 1,
+          stream: 'stderr',
+          text: msg,
+          timestamp_ms: Date.now(),
+        });
+      }
+    } finally {
+      this.activeAbortCtrls.delete(sessionId);
+      if (!this.destroyed) {
+        tab.running = false;
+        this.renderAll();
+        this.focusInput();
+      }
+    }
+  }
+
+  async killActiveCommand(): Promise<void> {
+    if (this.destroyed || !this.activeTabId) return;
+    const sessionId = this.activeTabId;
+    const ctrl = this.activeAbortCtrls.get(sessionId);
+    if (ctrl) {
+      ctrl.abort();
+      this.activeAbortCtrls.delete(sessionId);
+    }
+    try {
+      await this.fetchImpl(
+        `${this.apiBase}/api/terminal/sessions/${encodeURIComponent(sessionId)}/cancel`,
+        {
+          method: 'POST',
+          headers: { Accept: 'application/json' },
+        },
+      );
+      this.onNotify?.('Terminal process cancelled', `Sent SIGKILL to active process group in ${sessionId}`);
+    } catch {
+      // Ignore network errors on cancel
+    }
+    if (this.destroyed) return;
+    const tab = this.tabs.get(sessionId);
+    if (tab) {
+      tab.running = false;
+      await this.fetchSessionOutput(sessionId);
+    }
+    this.renderAll();
+  }
+
+  async clearActiveTab(): Promise<void> {
+    if (this.destroyed || !this.activeTabId) return;
+    const sessionId = this.activeTabId;
+    const tab = this.tabs.get(sessionId);
+    if (!tab) return;
+    tab.chunks = [];
+    tab.lastError = '';
+    this.renderOutput();
+    if (this.enabled) {
+      try {
+        await this.fetchImpl(
+          `${this.apiBase}/api/terminal/sessions/${encodeURIComponent(sessionId)}/clear`,
+          {
+            method: 'POST',
+            headers: { Accept: 'application/json' },
+          },
+        );
+      } catch {
+        // Local clear already applied
+      }
+    }
+  }
+
+  async copyActiveOutput(): Promise<void> {
+    const tab = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
+    if (!tab || tab.chunks.length === 0) {
+      this.onNotify?.('Nothing to copy', 'Run a command to capture output first.');
+      return;
+    }
+    const plain = tab.chunks
+      .map((chunk) => {
+        const clean = stripAnsiPlainText(chunk.text);
+        return chunk.stream === 'command' ? `$ ${clean}` : clean;
+      })
+      .join('\n');
+    const ok = await copyTextSafe(plain);
+    if (ok) {
+      this.onNotify?.('Terminal output copied', `${tab.session.label} output copied to clipboard.`);
+    }
+  }
+
+  private handleInputKeydown(ev: KeyboardEvent): void {
+    const tab = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
+    if (!tab) return;
+    if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
+      ev.preventDefault();
+      const nav = navigateWorkbenchHistory(
+        tab.history,
+        tab.historyCursor,
+        ev.key === 'ArrowUp' ? 'up' : 'down',
+        this.inputEl.value,
+        tab.historyDraft,
+      );
+      tab.historyCursor = nav.cursor;
+      tab.historyDraft = nav.draft;
+      this.inputEl.value = nav.value;
+      const len = nav.value.length;
+      this.inputEl.setSelectionRange(len, len);
+    }
+  }
+
+  private renderSnippets(): void {
+    this.snippetsEl.innerHTML = '';
+    for (const snip of this.snippets) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tw-snippet-btn';
+      btn.disabled = !this.enabled;
+      btn.setAttribute('data-snippet-id', snip.id);
+      btn.setAttribute('data-tooltip', `${snip.description} (${snip.command})`);
+
+      const cat = document.createElement('span');
+      cat.className = 'tw-snippet-cat';
+      cat.textContent = snip.category;
+
+      const label = document.createElement('span');
+      label.className = 'tw-snippet-label';
+      label.textContent = snip.label;
+
+      btn.append(cat, label);
+      btn.addEventListener('click', (ev) => {
+        uisfx.play('click');
+        if (ev.shiftKey) {
+          this.inputEl.value = snip.command;
+          this.focusInput();
+        } else {
+          void this.runCommand(snip.command);
+        }
+      });
+      this.snippetsEl.append(btn);
+    }
+  }
+
+  private renderTabs(): void {
+    this.tabListEl.innerHTML = '';
+    for (const id of this.tabOrder) {
+      const tab = this.tabs.get(id);
+      if (!tab) continue;
+      const active = id === this.activeTabId;
+
+      const wrap = document.createElement('div');
+      wrap.className = active ? 'tw-tab is-active' : 'tw-tab';
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tw-tab-btn';
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      btn.setAttribute('data-session-id', id);
+      btn.textContent = tab.running ? `${tab.session.label} [running]` : tab.session.label;
+      btn.addEventListener('click', () => {
+        uisfx.play('click');
+        void this.selectTab(id);
+      });
+
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'tw-tab-close';
+      closeBtn.textContent = 'x';
+      closeBtn.setAttribute('aria-label', `Close ${tab.session.label}`);
+      closeBtn.setAttribute('data-tooltip', `Close ${tab.session.label} and terminate processes`);
+      closeBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        uisfx.play('click');
+        void this.closeSession(id);
+      });
+
+      wrap.append(btn, closeBtn);
+      this.tabListEl.append(wrap);
+    }
+  }
+
+  private renderBreadcrumb(): void {
+    this.breadcrumbEl.innerHTML = '';
+    const tab = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
+    if (!this.enabled || !tab) {
+      const muted = document.createElement('span');
+      muted.className = 'tw-crumb-empty';
+      muted.textContent = this.enabled ? 'No active session' : 'Workspace path unavailable while disabled';
+      this.breadcrumbEl.append(muted);
+      return;
+    }
+
+    const prefix = document.createElement('span');
+    prefix.className = 'tw-crumb-prefix';
+    prefix.textContent = 'CWD';
+    this.breadcrumbEl.append(prefix);
+
+    const crumbs = buildCwdBreadcrumbs(tab.session.cwd);
+    crumbs.forEach((crumb, idx) => {
+      if (idx > 0 && crumb.label !== '/') {
+        const sep = document.createElement('span');
+        sep.className = 'tw-crumb-sep';
+        sep.setAttribute('aria-hidden', 'true');
+        sep.textContent = '/';
+        this.breadcrumbEl.append(sep);
+      }
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = idx === crumbs.length - 1 ? 'tw-crumb is-current' : 'tw-crumb';
+      btn.textContent = crumb.label;
+      btn.setAttribute('data-tooltip', `cd ${crumb.fullPath}`);
+      btn.disabled = tab.running;
+      btn.addEventListener('click', () => {
+        uisfx.play('click');
+        void this.runCommand(`cd "${crumb.fullPath}"`);
+      });
+      this.breadcrumbEl.append(btn);
+    });
+  }
+
+  private renderOutput(): void {
+    const tab = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
+    this.outputEl.innerHTML = '';
+
+    if (!this.enabled) {
+      const empty = document.createElement('div');
+      empty.className = 'tw-empty';
+      empty.textContent = `Enable loopback terminal with ${WORKBENCH_OPT_IN_SNIPPET} to launch interactive sessions.`;
+      this.outputEl.append(empty);
+      return;
+    }
+
+    if (!tab || tab.chunks.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'tw-empty';
+      empty.textContent =
+        'Ready. Select an astrophysics or Slurm snippet above or type a shell command below.';
+      this.outputEl.append(empty);
+      return;
+    }
+
+    for (const chunk of tab.chunks) {
+      const line = document.createElement('pre');
+      line.className = `tw-chunk tw-stream-${chunk.stream}`;
+      if (chunk.stream === 'command') {
+        line.innerHTML = `<span class="tw-chunk-prompt">$ </span>${escapeHtml(chunk.text)}`;
+      } else {
+        line.innerHTML = renderAnsiToHtml(chunk.text);
+      }
+      this.outputEl.append(line);
+    }
+
+    this.outputEl.scrollTop = this.outputEl.scrollHeight;
+  }
+
+  private renderAll(): void {
+    const tab = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
+
+    this.statusPillEl.className = this.enabled
+      ? 'tw-status-pill is-enabled'
+      : 'tw-status-pill is-disabled';
+    this.statusPillEl.textContent = this.enabled
+      ? tab?.running
+        ? 'Running'
+        : 'Ready'
+      : 'Disabled';
+
+    const envName = tab?.session.active_env;
+    if (this.enabled && envName) {
+      this.envBadgeEl.hidden = false;
+      this.envBadgeEl.textContent = `env: ${envName}`;
+      this.envBadgeEl.setAttribute('data-tooltip', `Auto-activated Python/Mamba environment: ${envName}`);
+    } else {
+      this.envBadgeEl.hidden = true;
+      this.envBadgeEl.textContent = '';
+    }
+
+    if (!this.enabled && this.disabledReason) {
+      this.bannerEl.hidden = false;
+      this.bannerEl.innerHTML = `<span>${escapeHtml(this.disabledReason)}</span> <code>${escapeHtml(WORKBENCH_OPT_IN_SNIPPET)}</code>`;
+    } else {
+      this.bannerEl.hidden = true;
+      this.bannerEl.innerHTML = '';
+    }
+
+    this.newTabBtn.disabled = !this.enabled;
+    this.killBtn.disabled = !this.enabled || !tab?.running;
+    this.clearBtn.disabled = !this.enabled || !tab;
+    this.copyBtn.disabled = !this.enabled || !tab || tab.chunks.length === 0;
+    this.inputEl.disabled = !this.enabled || Boolean(tab?.running);
+    this.runBtn.disabled = !this.enabled || Boolean(tab?.running);
+
+    this.snippetsEl.querySelectorAll<HTMLButtonElement>('button').forEach((b) => {
+      b.disabled = !this.enabled || Boolean(tab?.running);
+    });
+
+    this.renderTabs();
+    this.renderBreadcrumb();
+    this.renderOutput();
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    for (const ctrl of this.activeAbortCtrls.values()) {
+      ctrl.abort();
+    }
+    this.activeAbortCtrls.clear();
+    this.el.remove();
+  }
+}
+
+export interface TerminalWorkbenchDrawerOptions {
+  apiBase?: string;
+  fetchImpl?: typeof fetch;
+  onNotify?: (title: string, subtitle?: string) => void;
+  onClose?: () => void;
+}
+
+/**
+ * Toggleable bottom/floating drawer wrapper for `TerminalWorkbenchPanel`.
+ */
+export class TerminalWorkbenchDrawer {
+  readonly el: HTMLElement;
+  readonly panel: TerminalWorkbenchPanel;
+  private openState = false;
+  private readonly onClose?: () => void;
+  private readonly onKeydown: (ev: KeyboardEvent) => void;
+
+  constructor(opts: TerminalWorkbenchDrawerOptions = {}) {
+    this.onClose = opts.onClose;
+    this.el = document.createElement('aside');
+    this.el.className = 'tw-floating-drawer';
+    this.el.setAttribute('role', 'dialog');
+    this.el.setAttribute('aria-modal', 'false');
+    this.el.setAttribute('aria-label', 'Floating Science Terminal Workbench');
+    this.el.hidden = true;
+
+    this.panel = new TerminalWorkbenchPanel({
+      apiBase: opts.apiBase,
+      fetchImpl: opts.fetchImpl,
+      mode: 'drawer',
+      onNotify: opts.onNotify,
+      onCloseDrawer: () => this.close(),
+    });
+    this.el.append(this.panel.el);
+
+    this.onKeydown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' && this.openState) {
+        ev.preventDefault();
+        this.close();
+      }
+    };
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('keydown', this.onKeydown);
+    }
+  }
+
+  isOpen(): boolean {
+    return this.openState;
+  }
+
+  open(): void {
+    if (this.openState) return;
+    this.openState = true;
+    this.el.hidden = false;
+    this.el.classList.add('is-open');
+    void this.panel.refresh();
+    this.panel.focusInput();
+  }
+
+  close(): void {
+    if (!this.openState) return;
+    this.openState = false;
+    this.el.classList.remove('is-open');
+    this.el.hidden = true;
+    this.onClose?.();
+  }
+
+  toggle(): void {
+    if (this.openState) {
+      this.close();
+    } else {
+      this.open();
+    }
+  }
+
+  destroy(): void {
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('keydown', this.onKeydown);
+    }
+    this.panel.destroy();
+    this.el.remove();
+  }
+}
