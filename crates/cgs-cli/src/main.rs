@@ -215,6 +215,81 @@ enum Commands {
         #[arg(long, default_value_t = false, conflicts_with = "python")]
         json: bool,
     },
+    /// Run Dual-Engine pyigm IGM/CGM H I CDDF f(N_HI, X), cosmic incidence l(z), lambda_mfp(z), and CGM covering fraction.
+    Pyigm {
+        /// Preset ID (cos_halos_z02, kbss_z24, inoue14_igm_z3, worseck14_z45, quiescent_dla_z1).
+        #[arg(long, default_value = "kbss_z24")]
+        preset: String,
+        /// Optional CDDF model override (prochaska2014, inoue2014, double_power_law).
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional target redshift override z in [0.0, 6.5].
+        #[arg(short, long)]
+        redshift: Option<f64>,
+        /// Optional halo virial radius override R_vir in kpc [30, 600].
+        #[arg(long)]
+        r_vir_kpc: Option<f64>,
+        /// Optional CGM H I covering fraction threshold override log10(N_HI / cm^-2) [12, 21].
+        #[arg(long)]
+        log_nhi_threshold: Option<f64>,
+        /// Optional host galaxy population override (star_forming, quiescent, all).
+        #[arg(long)]
+        population: Option<String>,
+        /// Check local Dual-Engine Python pyigm bridge status and exit.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+        /// Output full JSON payload.
+        #[arg(long, default_value_t = false, conflicts_with = "python")]
+        json: bool,
+        /// Output canonical runnable Python pyigm script.
+        #[arg(long, default_value_t = false, conflicts_with = "json")]
+        python: bool,
+    },
+    /// Solve spherical velocity-anisotropic phase-space-truncated equilibrium halos and sample N-body ICs (PIANISTpy).
+    Pianistpy {
+        /// Optional preset ID (mw_nfw_om, dwarf_hernquist_iso, cuspy_dehnen_cuddeford, cluster_plummer_tangential).
+        #[arg(long)]
+        preset: Option<String>,
+        /// Halo density profile: nfw, hernquist, dehnen, plummer.
+        #[arg(long, default_value = "nfw")]
+        profile: String,
+        /// Characteristic halo mass M_0 in M_sun.
+        #[arg(long, default_value_t = 1.0e12)]
+        mass_msun: f64,
+        /// Scale radius r_s in kpc.
+        #[arg(long, default_value_t = 16.0)]
+        r_s_kpc: f64,
+        /// Dehnen inner logarithmic slope gamma in [0, 2.5].
+        #[arg(long, default_value_t = 1.0)]
+        dehnen_gamma: f64,
+        /// Velocity anisotropy model: isotropic, osipkov_merritt, cuddeford.
+        #[arg(long, default_value = "osipkov_merritt")]
+        anisotropy: String,
+        /// Anisotropy transition radius r_a in kpc.
+        #[arg(long, default_value_t = 25.0)]
+        r_a_kpc: f64,
+        /// Central anisotropy beta_0 for Cuddeford model in [-0.5, 0.5].
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        beta_0: f64,
+        /// Phase-space / energy truncation radius r_t in kpc.
+        #[arg(long, default_value_t = 220.0)]
+        r_t_kpc: f64,
+        /// Disable smooth truncation taper approaching r_t.
+        #[arg(long, default_value_t = false)]
+        no_smooth_truncation: bool,
+        /// Number of radial profile bins (24..=160).
+        #[arg(long, default_value_t = 64)]
+        n_radial: usize,
+        /// Number of N-body IC particles to sample (64..=4000).
+        #[arg(long, default_value_t = 600)]
+        n_particles: usize,
+        /// Deterministic PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Output full structured JSON payload instead of human-readable summary.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Run Dual-Engine linetools UV/optical atomic line lookup, velocity slicing, AODM, W_r & CGM AbsSystem builder.
     Linetools {
         /// Curated preset (cos_halos_lstar, dla_metal_rich, high_ion_warm_hot, mgii_outflow_doublet, weak_igm_lyman_forest).
@@ -1218,6 +1293,210 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Commands::Pyigm {
+            preset,
+            model,
+            redshift,
+            r_vir_kpc,
+            log_nhi_threshold,
+            population,
+            status,
+            json,
+            python,
+        } => {
+            if status {
+                let st = cgs_core::pyigm_toolkit::detect_local_pyigm_bridge();
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&st)
+                            .map_err(|e| format!("Failed to serialize pyigm status JSON: {e}"))?
+                    );
+                } else {
+                    println!(
+                        "HaloSight Dual-Engine pyigm Status: {} (bridge={})",
+                        st.status_summary, st.python_bridge_available
+                    );
+                }
+                return Ok(());
+            }
+
+            let mut req = cgs_core::pyigm_toolkit::pyigm_preset_request(&preset);
+            if let Some(model_str) = model {
+                req.cddf_model = match model_str.trim().to_ascii_lowercase().as_str() {
+                    "prochaska2014" | "p14" => cgs_core::pyigm_toolkit::CddfModel::Prochaska2014,
+                    "inoue2014" | "i14" => cgs_core::pyigm_toolkit::CddfModel::Inoue2014,
+                    "double_power_law" | "dpl" => {
+                        cgs_core::pyigm_toolkit::CddfModel::DoublePowerLaw
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unknown --model '{other}' (expected prochaska2014, inoue2014, or double_power_law)"
+                        )
+                        .into());
+                    }
+                };
+            }
+            if let Some(z) = redshift {
+                req.redshift = z;
+            }
+            if let Some(rvir) = r_vir_kpc {
+                req.r_vir_kpc = rvir;
+            }
+            if let Some(nth) = log_nhi_threshold {
+                req.log_nhi_threshold = nth;
+            }
+            if let Some(pop_str) = population {
+                req.galaxy_population = match pop_str.trim().to_ascii_lowercase().as_str() {
+                    "star_forming" | "sf" => {
+                        cgs_core::pyigm_toolkit::GalaxyPopulation::StarForming
+                    }
+                    "quiescent" | "q" => cgs_core::pyigm_toolkit::GalaxyPopulation::Quiescent,
+                    "all" => cgs_core::pyigm_toolkit::GalaxyPopulation::All,
+                    other => {
+                        return Err(format!(
+                            "Unknown --population '{other}' (expected star_forming, quiescent, or all)"
+                        )
+                        .into());
+                    }
+                };
+            }
+            let res = cgs_core::pyigm_toolkit::run_pyigm_toolkit(&req)?;
+            if python {
+                print!("{}", res.run_pyigm_py);
+            } else if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res)
+                        .map_err(|e| format!("Failed to serialize pyigm JSON: {e}"))?
+                );
+            } else {
+                let s = &res.summary;
+                println!(
+                    "HaloSight pyigm | Preset: {} | z = {:.2} | dX/dz = {:.3}",
+                    res.preset_id, s.redshift, s.dx_dz
+                );
+                println!(
+                    "  Incidence l(z): pLLS = {:.3} | LLS = {:.3} | DLA = {:.4} | Omega_HI = {:.3}e-3",
+                    s.l_z_plls, s.l_z_lls, s.l_z_dla, s.omega_hi_1e3
+                );
+                println!(
+                    "  Mean Free Path: Worseck+14 = {:.1} pMpc | CDDF-integrated = {:.1} pMpc",
+                    s.lambda_mfp_w14_pmpc, s.lambda_mfp_cddf_pmpc
+                );
+                println!(
+                    "  CGM Covering: f_c(0.5 R_vir) = {:.3} | f_c(1.0 R_vir) = {:.3} | R_50/R_vir = {:.2}",
+                    s.cgm_fc_at_0p5_rvir, s.cgm_fc_at_1p0_rvir, s.cgm_r50_rvir
+                );
+            }
+        }
+        Commands::Pianistpy {
+            preset,
+            profile,
+            mass_msun,
+            r_s_kpc,
+            dehnen_gamma,
+            anisotropy,
+            r_a_kpc,
+            beta_0,
+            r_t_kpc,
+            no_smooth_truncation,
+            n_radial,
+            n_particles,
+            seed,
+            json,
+        } => {
+            use cgs_core::pianistpy_toolkit::{
+                pianistpy_presets, run_pianistpy_toolkit, AnisotropyModel, HaloProfileKind,
+                PianistpyToolkitRequest,
+            };
+
+            let req = if let Some(preset_id) = preset {
+                let mut found = pianistpy_presets()
+                    .into_iter()
+                    .find(|p| p.id == preset_id)
+                    .ok_or_else(|| format!("Unknown PIANISTpy preset: {preset_id}"))?
+                    .request;
+                found.n_radial = n_radial;
+                found.n_particles = n_particles;
+                found.seed = seed;
+                found
+            } else {
+                let profile_kind = match profile.trim().to_ascii_lowercase().as_str() {
+                    "nfw" => HaloProfileKind::Nfw,
+                    "hernquist" => HaloProfileKind::Hernquist,
+                    "dehnen" => HaloProfileKind::Dehnen,
+                    "plummer" => HaloProfileKind::Plummer,
+                    other => {
+                        return Err(format!(
+                            "Invalid --profile '{other}': expected nfw, hernquist, dehnen, or plummer"
+                        )
+                        .into());
+                    }
+                };
+                let anisotropy_model = match anisotropy.trim().to_ascii_lowercase().as_str() {
+                    "isotropic" | "iso" => AnisotropyModel::Isotropic,
+                    "osipkov_merritt" | "osipkov-merritt" | "om" => AnisotropyModel::OsipkovMerritt,
+                    "cuddeford" => AnisotropyModel::Cuddeford,
+                    other => {
+                        return Err(format!(
+                            "Invalid --anisotropy '{other}': expected isotropic, osipkov_merritt, or cuddeford"
+                        )
+                        .into());
+                    }
+                };
+                PianistpyToolkitRequest {
+                    preset_id: "cli_custom".to_string(),
+                    profile: profile_kind,
+                    mass_msun,
+                    r_s_kpc,
+                    dehnen_gamma,
+                    anisotropy: anisotropy_model,
+                    r_a_kpc,
+                    beta_0,
+                    r_t_kpc,
+                    smooth_truncation: !no_smooth_truncation,
+                    n_radial,
+                    n_particles,
+                    seed,
+                }
+            };
+
+            let result = run_pianistpy_toolkit(&req).map_err(|e| format!("pianistpy: {e}"))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!(
+                    "PIANISTpy Equilibrium Halo | Profile: {} | Anisotropy: {} | N = {} (seed {})",
+                    result.profile.display_name(),
+                    result.anisotropy.display_name(),
+                    result.n_particles,
+                    result.seed
+                );
+                println!(
+                    "  M_tot = {:.3e} M_sun | r_s = {:.3} kpc | r_t = {:.3} kpc | r_half = {:.3} kpc",
+                    result.virial.total_mass_msun,
+                    result.r_s_kpc,
+                    result.r_t_kpc,
+                    result.virial.r_half_kpc
+                );
+                println!(
+                    "  V_max = {:.2} km/s @ {:.2} kpc | 2T/|W| = {:.4} (dev {:.2}%) | Bound = {:.1}%",
+                    result.virial.v_max_kms,
+                    result.virial.r_vmax_kpc,
+                    result.virial.virial_ratio_2t_over_w,
+                    result.virial.virial_deviation_pct,
+                    result.virial.bound_fraction * 100.0
+                );
+                println!(
+                    "  Global beta_emp = {:+.3} | sigma_1D = {:.2} km/s | DF f(Q) >= 0: {} ({:.0}%)",
+                    result.virial.empirical_beta_global,
+                    result.virial.empirical_sigma_1d_kms,
+                    if result.virial.df_non_negative { "YES" } else { "PARTIAL" },
+                    result.virial.df_positive_fraction * 100.0
+                );
+            }
+        }
         Commands::Linetools {
             preset,
             z_abs,
@@ -1837,5 +2116,109 @@ mod tests {
         assert!(Cli::try_parse_from(["cgs", "radial-stats", "--csv", "--json"]).is_err());
         assert!(Cli::try_parse_from(["cgs", "radial-stats", "--latex", "--csv", "--json"]).is_err());
         assert!(Cli::try_parse_from(["cgs", "radial-stats", "--json"]).is_ok());
+    }
+
+    #[test]
+    fn test_pyigm_subcommand_cli_parsing() {
+        let parsed = Cli::try_parse_from([
+            "cgs",
+            "pyigm",
+            "--model",
+            "inoue2014",
+            "--redshift",
+            "3.0",
+            "--r-vir-kpc",
+            "200",
+            "--log-nhi-threshold",
+            "17.2",
+            "--population",
+            "all",
+            "--json",
+        ])
+        .expect("cgs pyigm should parse cleanly");
+        match parsed.command {
+            Commands::Pyigm {
+                model,
+                redshift,
+                r_vir_kpc,
+                log_nhi_threshold,
+                population,
+                json,
+                ..
+            } => {
+                assert_eq!(model.as_deref(), Some("inoue2014"));
+                assert!((redshift.unwrap() - 3.0).abs() < 1e-9);
+                assert!((r_vir_kpc.unwrap() - 200.0).abs() < 1e-9);
+                assert!((log_nhi_threshold.unwrap() - 17.2).abs() < 1e-9);
+                assert_eq!(population.as_deref(), Some("all"));
+                assert!(json);
+            }
+            _ => panic!("expected Commands::Pyigm"),
+        }
+        let preset_only = Cli::try_parse_from(["cgs", "pyigm", "--preset", "inoue14_igm_z3"])
+            .expect("cgs pyigm --preset should parse cleanly");
+        match preset_only.command {
+            Commands::Pyigm {
+                preset,
+                model,
+                redshift,
+                r_vir_kpc,
+                log_nhi_threshold,
+                population,
+                ..
+            } => {
+                assert_eq!(preset, "inoue14_igm_z3");
+                assert!(model.is_none());
+                assert!(redshift.is_none());
+                assert!(r_vir_kpc.is_none());
+                assert!(log_nhi_threshold.is_none());
+                assert!(population.is_none());
+            }
+            _ => panic!("expected Commands::Pyigm"),
+        }
+        assert!(Cli::try_parse_from(["cgs", "pyigm", "--json", "--python"]).is_err());
+        assert!(Cli::try_parse_from(["cgs", "pyigm", "--status", "--json"]).is_ok());
+    }
+
+    #[test]
+    fn test_cli_parse_pianistpy_subcommand() {
+        let parsed = Cli::try_parse_from([
+            "cgs",
+            "pianistpy",
+            "--profile",
+            "dehnen",
+            "--dehnen-gamma",
+            "1.5",
+            "--anisotropy",
+            "cuddeford",
+            "--beta-0",
+            "-0.25",
+            "--r-a-kpc",
+            "10.0",
+            "--r-t-kpc",
+            "80.0",
+            "--n-particles",
+            "256",
+            "--json",
+        ])
+        .expect("pianistpy CLI flags should parse");
+
+        match parsed.command {
+            Commands::Pianistpy {
+                profile,
+                anisotropy,
+                beta_0,
+                n_particles,
+                json,
+                ..
+            } => {
+                assert_eq!(profile, "dehnen");
+                assert_eq!(anisotropy, "cuddeford");
+                assert!((beta_0 + 0.25).abs() < 1e-12);
+                assert_eq!(n_particles, 256);
+                assert!(json);
+            }
+            _ => panic!("Expected Pianistpy subcommand"),
+        }
     }
 }

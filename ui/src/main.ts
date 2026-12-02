@@ -1028,6 +1028,8 @@ function bootstrap(): void {
   let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
   let openGalapyToolkit = (_presetId?: string): void => {};
+  let openPyigmToolkit = (): void => {};
+  let openPianistpyToolkit = (_opts?: { preset?: string }): void => {};
   let openLinetoolsToolkit = (_opts?: { popout?: boolean }): void => {};
   let openVoigtLab = (): void => {};
   let openVoigtfitToolkit = (_opts?: { popout?: boolean }): void => {};
@@ -1589,6 +1591,24 @@ function bootstrap(): void {
     (m) =>
       new m.GalapyToolkitModal({
         onPopOut: () => popOutToolkit('galapy'),
+      }),
+    lazyModalBase,
+  );
+  const pyigmToolkitModal = createLazyModal(
+    'pyigmToolkit',
+    () => import('./components/PyigmToolkitModal'),
+    (m) =>
+      new m.PyigmToolkitModal({
+        onPopOut: () => popOutToolkit('pyigm'),
+      }),
+    lazyModalBase,
+  );
+  const pianistpyToolkitModal = createLazyModal(
+    'pianistpyToolkit',
+    () => import('./components/PianistpyToolkitModal'),
+    (m) =>
+      new m.PianistpyToolkitModal({
+        onPopOut: () => popOutToolkit('pianistpy'),
       }),
     lazyModalBase,
   );
@@ -3182,6 +3202,16 @@ function bootstrap(): void {
       case 'galapy-sed':
         openGalapyToolkit(presetId ?? undefined);
         return true;
+      case 'pyigm':
+      case 'pyigm-toolkit':
+        openPyigmToolkit();
+        return true;
+      case 'pianistpy':
+      case 'pianistpy-toolkit':
+      case 'pianistpy-studio':
+      case 'pianist':
+        openPianistpyToolkit(presetId ? { preset: presetId } : undefined);
+        return true;
       case 'linetools':
       case 'linetools-toolkit':
       case 'pypeit-linetools':
@@ -4332,6 +4362,14 @@ function bootstrap(): void {
     void galapyToolkitModal.open(presetId);
   };
 
+  openPyigmToolkit = () => {
+    void pyigmToolkitModal.open();
+  };
+
+  openPianistpyToolkit = (opts?: { preset?: string }) => {
+    void pianistpyToolkitModal.open(opts);
+  };
+
   openLinetoolsToolkit = (opts?: { popout?: boolean }) => {
     void linetoolsToolkitModal.open(opts);
   };
@@ -5406,12 +5444,14 @@ function bootstrap(): void {
       onOpenGalfitToolkit: () => openGalfitToolkit(),
       onOpenGalapyToolkit: () => openGalapyToolkit(),
       onOpenGalpyToolkit: () => openGalpyToolkit(),
+      onOpenPyigmToolkit: () => openPyigmToolkit(),
       onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
       onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
       onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
       onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
       onOpenMesaToolkit: () => openMesaToolkit(),
       onOpenPhoebeToolkit: () => openPhoebeToolkit(),
+      onOpenPianistpyToolkit: () => openPianistpyToolkit(),
       onOpenPpxfToolkit: () => openPpxfToolkit(),
       onOpenProspectorToolkit: () => openProspectorToolkit(),
       onOpenPynbodyToolkit: () => openPynbodyToolkit(),
@@ -5517,6 +5557,8 @@ function bootstrap(): void {
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
     onOpenGalapyToolkit: () => openGalapyToolkit(),
+    onOpenPyigmToolkit: () => openPyigmToolkit(),
+    onOpenPianistpyToolkit: () => openPianistpyToolkit(),
     onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenIfuViewer: () => openIfuViewer(),

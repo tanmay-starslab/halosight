@@ -1,4 +1,5 @@
 import { uisfx } from '../utils/uisfx';
+import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { formatInlineLatexHtml } from '../utils/mathFormat';
 import { copyTextToClipboard } from '../lib/kinematics';
 import {
@@ -930,16 +931,12 @@ function ensureAskDrawerStyles(): void {
     }
 
     .ask-drawer-badge-icon {
-      width: 30px;
-      height: 30px;
-      border-radius: 9px;
-      display: grid;
-      place-items: center;
+      width: 24px;
+      height: 24px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       flex-shrink: 0;
-      background: var(--accent-soft);
-      border: 1px solid var(--accent-border);
-      color: var(--accent-text);
-      box-shadow: var(--glass-specular);
     }
 
     .ask-drawer-title-group {
@@ -2503,7 +2500,8 @@ export class AskChatDrawer {
 
     const badge = document.createElement('div');
     badge.className = 'ask-drawer-badge-icon';
-    badge.appendChild(createSvgIcon('spark', 15));
+    badge.setAttribute('aria-hidden', 'true');
+    badge.innerHTML = renderShellGlassIcon('ask-ai', 22);
 
     const titleGroup = document.createElement('div');
     titleGroup.className = 'ask-drawer-title-group';

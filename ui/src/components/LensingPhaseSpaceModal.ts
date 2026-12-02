@@ -9,6 +9,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { downloadTextFile } from '../lib/exportUtils';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export type LensingPhaseModalTab = 'lensing' | 'phase-space';
 export type LensingPresetId = 'cluster_macs_nfw' | 'galaxy_sie_lens' | 'active';
 export type LensingLayerId = 'lensed_arc' | 'kappa' | 'gamma' | 'mu';
@@ -167,9 +168,6 @@ export interface LensingPhaseSpaceModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
 const CMAP_INFERNO: readonly RgbStop[] = [
   [5, 4, 18],

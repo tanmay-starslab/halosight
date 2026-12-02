@@ -20,6 +20,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export type BlindFinderTabId = 'continuum' | 'ranker' | 'deblend' | 'export';
 export type BlindFinderPresetId =
   | 'cos_ovi_civ'
@@ -201,9 +202,6 @@ interface ExportBundle {
 }
 
 const STYLE_ID = 'cgs-blind-finder-modal-styles';
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
 interface CanvasPalette {
   bg: string;

@@ -16,6 +16,7 @@ import {
 } from '../lib/kinematics';
 import { uisfx } from '../utils/uisfx';
 import { buildContextCitationsBibtex } from '../data/literatureRegistry';
+import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { iconSvg } from './IconSprite';
 
 export type ExportTheme = 'dark' | 'light';
@@ -362,8 +363,16 @@ function ensureExportModalStyles(): void {
     .export-header-left {
       display: flex;
       align-items: center;
-      gap: 12px;
+      gap: 10px;
       min-width: 0;
+    }
+    .export-header-icon {
+      width: 24px;
+      height: 24px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
     }
     .export-title-wrap {
       min-width: 0;
@@ -954,6 +963,7 @@ export class ExportModal {
       >
         <div class="export-header">
           <div class="export-header-left">
+            <span class="export-header-icon" aria-hidden="true">${renderShellGlassIcon('status-png', 22)}</span>
             <div class="export-title-wrap">
               <div id="cgs-export-modal-title" class="export-title">Export Studio</div>
               <div class="export-subtitle mono" data-slot="subtitle">Publication Figure &amp; Research Session</div>
@@ -1051,14 +1061,14 @@ export class ExportModal {
                   type="button"
                   class="mini-pill-btn"
                   data-open-figure-composer
-                  title="Open 2×2 / 1+2 / 3-Column ApJ &amp; MNRAS Multi-Panel Figure Composer (300 DPI PNG, Vector SVG, LaTeX)"
+                  data-tooltip="Open 2×2 / 1+2 / 3-Column ApJ &amp; MNRAS Multi-Panel Figure Composer (300 DPI PNG, Vector SVG, LaTeX)"
                 >Compose Multi-Panel Figure</button>
                 <button
                   type="button"
                   class="mini-pill-btn"
                   data-export-refresh
-                  title="Re-capture active 3D stage and spectral plots"
-                >${iconSvg('refresh', 12)}<span>Refresh Capture</span></button>
+                  data-tooltip="Re-capture active 3D stage and spectral plots"
+                >${renderShellGlassIcon('status-sync', 14)}<span>Refresh Capture</span></button>
               </div>
             </div>
 

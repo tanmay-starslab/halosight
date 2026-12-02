@@ -13,6 +13,7 @@ import {
 } from './Observatory2DInspector';
 
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export type RadioSourceId = 'demo_cgm_disk' | 'demo_icm_halo' | 'active';
 export type RadioBandId = 'lofar_150mhz' | 'vla_meerkat_1400mhz' | 'ska_10ghz';
 export type RadioLayerId = 'stokes_i' | 'polarized_p' | 'f_pol' | 'spectral_alpha';
@@ -135,9 +136,6 @@ export interface RadioObservatoryModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
 const CMAP_INFERNO: readonly RgbStop[] = [
   [3, 3, 14],

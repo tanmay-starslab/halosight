@@ -63,8 +63,10 @@ CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
     "linetools",
     "mesa",
     "phoebe",
+    "pianistpy",
     "ppxf",
     "prospector",
+    "pyigm",
     "pynbody-tangos",
     "pyneb",
     "radex",
@@ -203,7 +205,7 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                     "type": "string",
                     "enum": list(CANONICAL_TOOLKIT_SLUGS),
                     "pattern": "^[a-z0-9_-]+$",
-                    "description": "Canonical dual-engine toolkit slug (one of the 30 mounted toolkits).",
+                    "description": "Canonical dual-engine toolkit slug (one of the 31 mounted toolkits).",
                 },
                 "payload": {
                     "type": "object",
@@ -240,6 +242,43 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 "f_pah": {"type": "number", "description": "MIR PAH luminosity fraction of diffuse dust."},
                 "include_radio": {"type": "boolean", "description": "Include free-free + synchrotron radio continuum."},
                 "payload": {"type": "object", "description": "Optional raw request payload override."},
+            },
+        },
+    },
+    "halosight_pyigm_run": {
+        "name": "halosight_pyigm_run",
+        "description": (
+            "Run Dual-Engine pyigm IGM/CGM H I CDDF f(N_HI, X), cosmic incidence l(z) for "
+            "pLLS/LLS/DLA, Worseck+14 mean free path lambda_mfp(z), and radial CGM covering "
+            "fraction f_c(R/R_vir) via POST /api/toolkits/pyigm/run."
+        ),
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {"type": "string", "description": "Curated IGM/CGM preset ID."},
+                "cddf_model": {
+                    "type": "string",
+                    "enum": ["prochaska2014", "inoue2014", "double_power_law"],
+                    "description": "H I CDDF model family.",
+                },
+                "redshift": {"type": "number", "description": "Target redshift z in [0.0, 6.5]."},
+                "r_vir_kpc": {"type": "number", "description": "Halo virial radius R_vir in kpc."},
+                "log_nhi_threshold": {
+                    "type": "number",
+                    "description": "CGM covering fraction threshold log10(N_HI / cm^-2).",
+                },
+                "galaxy_population": {
+                    "type": "string",
+                    "enum": ["star_forming", "quiescent", "all"],
+                    "description": "Host galaxy population for radial CGM covering fraction.",
+                },
+                "payload": {
+                    "type": "object",
+                    "description": "Optional full JSON payload forwarded to /api/toolkits/pyigm/run.",
+                },
             },
         },
     },
@@ -443,6 +482,48 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 },
             },
             "required": ["task_id"],
+        },
+    },
+    "halosight_pianistpy_run": {
+        "name": "halosight_pianistpy_run",
+        "description": (
+            "Solve a spherical velocity-anisotropic phase-space-truncated equilibrium halo "
+            "(NFW/Hernquist/Dehnen/Plummer; Isotropic/Osipkov-Merritt/Cuddeford) and sample "
+            "seeded 6D N-body particle ICs with virial ratio 2T/|W| diagnostics via "
+            "POST /api/toolkits/pianistpy/run."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {"type": "string", "description": "Optional preset identifier (e.g., mw_nfw_om)."},
+                "profile": {
+                    "type": "string",
+                    "enum": ["nfw", "hernquist", "dehnen", "plummer"],
+                    "description": "Spherical halo density profile.",
+                },
+                "mass_msun": {"type": "number", "description": "Characteristic halo mass M_0 in M_sun."},
+                "r_s_kpc": {"type": "number", "description": "Scale radius r_s in kpc."},
+                "dehnen_gamma": {"type": "number", "description": "Dehnen inner slope gamma in [0, 2.5]."},
+                "anisotropy": {
+                    "type": "string",
+                    "enum": ["isotropic", "osipkov_merritt", "cuddeford"],
+                    "description": "Velocity anisotropy model.",
+                },
+                "r_a_kpc": {"type": "number", "description": "Anisotropy radius r_a in kpc."},
+                "beta_0": {"type": "number", "description": "Cuddeford central anisotropy beta_0 in [-0.5, 0.5]."},
+                "r_t_kpc": {"type": "number", "description": "Energy/phase-space truncation radius r_t in kpc."},
+                "smooth_truncation": {"type": "boolean", "description": "Smoothly taper density toward r_t."},
+                "n_radial": {"type": "integer", "description": "Number of radial bins (24..160)."},
+                "n_particles": {"type": "integer", "description": "Number of N-body IC particles (64..4000)."},
+                "seed": {"type": "integer", "description": "Deterministic PRNG seed."},
+                "payload": {
+                    "type": "object",
+                    "description": "Optional full JSON payload forwarded to /api/toolkits/pianistpy/run.",
+                },
+            },
         },
     },
 }
@@ -1194,6 +1275,19 @@ class CgsMcpServer:
                 return self._err(req_id, JSONRPC_INVALID_PARAMS, "halosight_toolkit_run 'payload' must be an object")
             http_method = "POST"
             path = f"/api/toolkits/{slug}/run"
+        elif tool_name == "halosight_pianistpy_run":
+            http_method = "POST"
+            path = "/api/toolkits/pianistpy/run"
+            raw_payload = arguments.get("payload")
+            if raw_payload is not None:
+                if not isinstance(raw_payload, dict):
+                    return self._err(req_id, JSONRPC_INVALID_PARAMS, "halosight_pianistpy_run 'payload' must be an object")
+                payload = dict(raw_payload)
+                for k, v in arguments.items():
+                    if k != "payload" and k not in payload:
+                        payload[k] = v
+            else:
+                payload = dict(arguments)
         elif tool_name in (
             "halosight_camels_export",
             "halosight_galapy_run",
@@ -1202,6 +1296,7 @@ class CgsMcpServer:
             "halosight_maps_render",
             "halosight_maps_fits",
             "halosight_maps_panel_grid",
+            "halosight_pyigm_run",
         ):
             endpoint_map = {
                 "halosight_camels_export": "/api/camels/export",
@@ -1211,6 +1306,7 @@ class CgsMcpServer:
                 "halosight_maps_render": "/api/maps/render",
                 "halosight_maps_fits": "/api/maps/fits",
                 "halosight_maps_panel_grid": "/api/maps/panel-grid",
+                "halosight_pyigm_run": "/api/toolkits/pyigm/run",
             }
             raw_payload = arguments.get("payload")
             if raw_payload is not None:

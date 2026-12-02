@@ -217,6 +217,8 @@ const LAB_ALIAS_MAP: Readonly<Record<string, string>> = {
   galpy: 'galpy-gala',
   gala: 'galpy-gala',
   'galpy-toolkit': 'galpy-gala',
+  pyigm: 'pyigm',
+  'pyigm-toolkit': 'pyigm',
   linetools: 'linetools',
   'linetools-toolkit': 'linetools',
   'pypeit-linetools': 'linetools',
@@ -247,6 +249,10 @@ const LAB_ALIAS_MAP: Readonly<Record<string, string>> = {
   swiftsimio: 'swift',
   'swift-simio': 'swift',
   'swift-toolkit': 'swift',
+  pianistpy: 'pianistpy',
+  'pianistpy-toolkit': 'pianistpy',
+  'pianistpy-studio': 'pianistpy',
+  pianist: 'pianistpy',
 };
 
 export interface ParsedDeepLinkParams {

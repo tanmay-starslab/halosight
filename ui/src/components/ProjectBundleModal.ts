@@ -20,6 +20,7 @@ import {
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
@@ -243,7 +244,7 @@ function ensureStyles(): void {
       display: flex;
     }
     [data-theme='light'] .pb-backdrop {
-      background: rgba(15, 23, 42, 0.36);
+      background: var(--modal-scrim);
     }
     .pb-card {
       width: min(1040px, 95vw);
@@ -252,16 +253,12 @@ function ensureStyles(): void {
       flex-direction: column;
       border-radius: 16px;
       overflow: hidden;
-      background: linear-gradient(180deg, rgba(18, 20, 28, 0.98) 0%, rgba(13, 15, 22, 0.98) 100%);
-      border: 1px solid rgba(255, 255, 255, 0.13);
-      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-      color: var(--text-primary, #f4f5f7);
-    }
-    [data-theme='light'] .pb-card {
-      background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
-      border: 1px solid rgba(15, 23, 42, 0.14);
-      box-shadow: 0 24px 64px rgba(15, 23, 42, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.9);
-      color: #0f172a;
+      background: var(--bg-glass-strong);
+      backdrop-filter: var(--glass-blur);
+      -webkit-backdrop-filter: var(--glass-blur);
+      border: 1px solid var(--border-strong);
+      box-shadow: var(--shadow-modal), var(--glass-specular);
+      color: var(--text-primary);
     }
 
     .pb-header {
@@ -270,13 +267,9 @@ function ensureStyles(): void {
       justify-content: space-between;
       gap: 14px;
       padding: 14px 20px;
-      border-bottom: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.09));
-      background: rgba(255, 255, 255, 0.02);
+      border-bottom: 1px solid var(--border-hairline);
+      background: var(--bg-chrome);
       flex-shrink: 0;
-    }
-    [data-theme='light'] .pb-header {
-      background: #f1f5f9;
-      border-bottom-color: rgba(15, 23, 42, 0.1);
     }
     .pb-header-left {
       display: flex;
@@ -285,21 +278,12 @@ function ensureStyles(): void {
       min-width: 0;
     }
     .pb-header-icon {
-      width: 34px;
-      height: 34px;
-      border-radius: 10px;
+      width: 26px;
+      height: 26px;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      background: rgba(234, 179, 8, 0.14);
-      border: 1px solid rgba(234, 179, 8, 0.36);
-      color: var(--gold, #eab308);
       flex-shrink: 0;
-    }
-    [data-theme='light'] .pb-header-icon {
-      background: rgba(154, 101, 8, 0.1);
-      border-color: rgba(154, 101, 8, 0.3);
-      color: #9a6508;
     }
     .pb-title-wrap {
       display: flex;
@@ -313,17 +297,11 @@ function ensureStyles(): void {
       font-weight: 680;
       letter-spacing: -0.012em;
       line-height: 1.25;
-      color: var(--text-primary, #f8fafc);
-    }
-    [data-theme='light'] .pb-title {
-      color: #0f172a;
+      color: var(--text-primary);
     }
     .pb-subtitle {
       font-size: 11.5px;
-      color: var(--text-muted, #94a3b8);
-    }
-    [data-theme='light'] .pb-subtitle {
-      color: #475569;
+      color: var(--text-muted);
     }
     .pb-header-right {
       display: flex;
@@ -1050,7 +1028,7 @@ export class ProjectBundleModal {
       <div class="pb-card" role="dialog" aria-modal="true" aria-label="Project Bundler and Reproducibility Studio" tabindex="-1">
         <header class="pb-header">
           <div class="pb-header-left">
-            <span class="pb-header-icon" aria-hidden="true">${iconSvg('folder-layers', 16)}</span>
+            <span class="pb-header-icon" aria-hidden="true">${renderShellGlassIcon('rail-layers', 24)}</span>
             <div class="pb-title-wrap">
               <h2 class="pb-title">Project Bundler &amp; Reproducibility Studio</h2>
               <span class="pb-subtitle">Versioned .cgsproj.json snapshots, shareable deep-link URLs, starter projects &amp; JOSS / ApJ citations</span>
