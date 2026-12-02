@@ -62,7 +62,7 @@ describe('w69c: CommandPalette includes all 30 Dual-Engine Toolkits, SED Fitter 
   it('registers all 32 toolkit/suite actions in CommandPalette.ts and wires them in main.ts', () => {
     const paletteSrc = readRepoFile('ui/src/components/CommandPalette.ts');
     const mainSrc = readRepoFile('ui/src/main.ts');
-    const paletteStart = mainSrc.indexOf('const palette = new CommandPalette(');
+    const paletteStart = mainSrc.indexOf('new CommandPalette(');
     const paletteEnd = mainSrc.indexOf("modalManager.register({\n    id: 'palette'", paletteStart);
     assert.ok(paletteStart > 0 && paletteEnd > paletteStart, 'CommandPalette instantiation must exist in main.ts');
     const mainPaletteBlock = mainSrc.slice(paletteStart, paletteEnd);
