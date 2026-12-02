@@ -749,7 +749,11 @@
  * ---------------------------------------------------------------------------- */
 
 @media (prefers-reduced-motion: reduce) {
-  .cgs-swipe-pill-indicator,
+  .cgs-swipe-pill-indicator {
+    animation: none !important;
+    transition: none !important;
+  }
+
   .cgs-star-btn,
   .cgs-starred-filter-pill,
   .cgs-studio-card-shell,

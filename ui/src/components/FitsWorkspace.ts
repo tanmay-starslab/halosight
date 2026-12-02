@@ -500,6 +500,7 @@ export class FitsWorkspace {
         class="cgs-fits-axis-btn"
         role="radio"
         aria-checked="${checked ? 'true' : 'false'}"
+        tabindex="${checked ? '0' : '-1'}"
         data-axis="${a.id}"
         data-tooltip="Project 2D map onto the ${escapeHtml(a.label)} plane"
       >${shortAxis}</button>`;
@@ -602,9 +603,7 @@ export class FitsWorkspace {
       this.toggleLiveSync();
     });
 
-    this.axisGroupEl.addEventListener('click', (e) => {
-      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-axis]');
-      const nextAxis = btn?.dataset.axis;
+    const selectAxis = (nextAxis: string | undefined): void => {
       if (!nextAxis || !isMap2DAxisId(nextAxis)) return;
       uisfx.play('select');
       const res = this.syncCtrl.setAxis(nextAxis);
@@ -616,6 +615,37 @@ export class FitsWorkspace {
       if (res.shouldFetch) {
         this.refreshFromActiveObject();
       }
+    };
+
+    this.axisGroupEl.addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-axis]');
+      selectAxis(btn?.dataset.axis);
+    });
+
+    this.axisGroupEl.addEventListener('keydown', (e) => {
+      const radios = Array.from(
+        this.axisGroupEl.querySelectorAll<HTMLButtonElement>('[role="radio"][data-axis]'),
+      );
+      if (radios.length === 0) return;
+      const currentIdx = radios.findIndex(
+        (b) => b === document.activeElement || b.getAttribute('aria-checked') === 'true',
+      );
+      const baseIdx = currentIdx >= 0 ? currentIdx : 0;
+      let nextIdx = -1;
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+        nextIdx = (baseIdx + 1) % radios.length;
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+        nextIdx = (baseIdx - 1 + radios.length) % radios.length;
+      } else if (e.key === 'Home') {
+        nextIdx = 0;
+      } else if (e.key === 'End') {
+        nextIdx = radios.length - 1;
+      }
+      if (nextIdx < 0) return;
+      e.preventDefault();
+      const targetBtn = radios[nextIdx];
+      targetBtn.focus();
+      selectAxis(targetBtn.dataset.axis);
     });
 
     this.fieldSelectEl.addEventListener('change', () => {
@@ -713,6 +743,7 @@ export class FitsWorkspace {
     this.axisGroupEl.querySelectorAll<HTMLButtonElement>('[data-axis]').forEach((btn) => {
       const isSelected = btn.dataset.axis === snap.axis;
       btn.setAttribute('aria-checked', String(isSelected));
+      btn.tabIndex = isSelected ? 0 : -1;
       if (isSelected) activeAxisBtn = btn;
     });
     syncSwipePillIndicator(this.axisGroupEl, activeAxisBtn);

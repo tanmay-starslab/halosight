@@ -1539,8 +1539,15 @@ export class LabsHubModal {
         e.stopPropagation();
         const favId = starBtn.dataset.favoriteId;
         if (!favId) return;
+        const wasFocused = document.activeElement === starBtn;
         toggleLabFavorite(favId);
         uisfx.play('select');
+        if (wasFocused) {
+          const nextBtn = Array.from(
+            this.toolkitsGridEl.querySelectorAll<HTMLButtonElement>('[data-action="toggle-star"]'),
+          ).find((b) => b.dataset.favoriteId === favId);
+          (nextBtn ?? this.starredFilterBtn).focus();
+        }
         return;
       }
       const popoutBtn = target.closest<HTMLButtonElement>('[data-action="popout-toolkit"]');
@@ -1618,8 +1625,15 @@ export class LabsHubModal {
         e.stopPropagation();
         const favId = starBtn.dataset.favoriteId;
         if (!favId) return;
+        const wasFocused = document.activeElement === starBtn;
         toggleLabFavorite(favId);
         uisfx.play('select');
+        if (wasFocused) {
+          const nextBtn = Array.from(
+            this.gridEl.querySelectorAll<HTMLButtonElement>('[data-action="toggle-star"]'),
+          ).find((b) => b.dataset.favoriteId === favId);
+          (nextBtn ?? this.starredFilterBtn).focus();
+        }
         return;
       }
       const card = target.closest<HTMLButtonElement>('.labs-hub-card');
@@ -1848,6 +1862,13 @@ export class LabsHubModal {
 
     if (visible.length === 0 && visibleToolkitCount === 0) {
       this.gridEl.innerHTML = '';
+      const msgEl = this.emptyEl.querySelector<HTMLElement>('.labs-hub-empty-msg');
+      if (msgEl) {
+        msgEl.textContent =
+          this.starredOnly && !hasSearch
+            ? 'No starred labs or toolkits yet. Click the star on any card to pin it here.'
+            : 'No labs match your filter.';
+      }
       this.emptyEl.hidden = false;
       return;
     }

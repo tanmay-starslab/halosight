@@ -185,6 +185,10 @@ describe('Revamp R5: Tactile Workspaces, Cards & Star/Favorite Quick-Pins', () =
       'FitsWorkspace must render tactile XY/XZ/YZ sliding-pill axis toggle',
     );
     assert.ok(
+      fitsSrc.includes("e.key === 'ArrowRight'") && fitsSrc.includes('btn.tabIndex = isSelected ? 0 : -1'),
+      'FitsWorkspace axis radiogroup must implement roving tabindex and arrow-key navigation',
+    );
+    assert.ok(
       spectraSrc.includes('spectra-view-tabs cgs-swipe-pills'),
       'SpectraPane must render sliding-pill indicator on sub-view tabs',
     );
@@ -201,6 +205,12 @@ describe('Revamp R5: Tactile Workspaces, Cards & Star/Favorite Quick-Pins', () =
     assert.ok(
       css.includes('@media (prefers-reduced-motion: reduce)'),
       'tactile-workspaces.css must respect prefers-reduced-motion',
+    );
+    const reducedBlock = css.slice(css.indexOf('@media (prefers-reduced-motion: reduce)'));
+    const indicatorRuleMatch = reducedBlock.match(/\.cgs-swipe-pill-indicator\s*\{([^}]*)\}/);
+    assert.ok(
+      indicatorRuleMatch && !indicatorRuleMatch[1].includes('transform: none'),
+      'prefers-reduced-motion must disable indicator transitions without clearing its positioning transform',
     );
     assert.ok(
       css.includes('cubic-bezier(0.22, 1, 0.36, 1)'),

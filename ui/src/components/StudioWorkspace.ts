@@ -359,8 +359,15 @@ export class StudioWorkspace {
         e.stopPropagation();
         const favId = starBtn.dataset.favoriteId;
         if (!favId) return;
+        const wasFocused = document.activeElement === starBtn;
         toggleLabFavorite(favId);
         uisfx.play('select');
+        if (wasFocused) {
+          const nextBtn = Array.from(
+            this.gridEl.querySelectorAll<HTMLButtonElement>('[data-action="toggle-star"]'),
+          ).find((b) => b.dataset.favoriteId === favId);
+          (nextBtn ?? this.starredBtnEl).focus();
+        }
         return;
       }
       const cardBtn = target.closest<HTMLButtonElement>('[data-lab-action]');

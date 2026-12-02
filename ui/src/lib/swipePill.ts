@@ -7,11 +7,14 @@
  * (instant under prefers-reduced-motion via CSS).
  */
 
-export function syncSwipePillIndicator(
-  container: HTMLElement | null | undefined,
-  activeEl: HTMLElement | null | undefined,
-): void {
-  if (!container) return;
+interface TrackState {
+  activeEl: HTMLElement | null;
+  ro: ResizeObserver;
+}
+
+const trackObservers = new WeakMap<HTMLElement, TrackState>();
+
+function positionIndicator(container: HTMLElement, activeEl: HTMLElement | null): void {
   let indicator = container.querySelector<HTMLElement>(':scope > .cgs-swipe-pill-indicator');
   if (!indicator) {
     indicator = document.createElement('span');
@@ -39,4 +42,29 @@ export function syncSwipePillIndicator(
   indicator.style.width = `${width}px`;
   indicator.style.height = `${height}px`;
   indicator.style.transform = `translate3d(${left}px, ${top}px, 0)`;
+}
+
+export function syncSwipePillIndicator(
+  container: HTMLElement | null | undefined,
+  activeEl: HTMLElement | null | undefined,
+): void {
+  if (!container) return;
+  const target = activeEl ?? null;
+  positionIndicator(container, target);
+
+  if (typeof ResizeObserver !== 'undefined') {
+    const existing = trackObservers.get(container);
+    if (existing) {
+      existing.activeEl = target;
+    } else {
+      const state: TrackState = {
+        activeEl: target,
+        ro: new ResizeObserver(() => {
+          positionIndicator(container, state.activeEl);
+        }),
+      };
+      state.ro.observe(container);
+      trackObservers.set(container, state);
+    }
+  }
 }
