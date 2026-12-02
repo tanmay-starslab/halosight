@@ -166,11 +166,11 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 
 ### Zero-Dependency Python SDK (`python/cgs_client/`)
 
-`CgsClient` exposes **64 public methods**, including `CANONICAL_TOOLKIT_SLUGS` (all 46 slugs), generic `toolkit_status(slug)` and `toolkit_run(slug, payload)` helpers, and 16 dedicated toolkit convenience pairs (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`). See [`python/cgs_client/README.md`](../python/cgs_client/README.md) for quickstart examples.
+`CgsClient` exposes **74 public methods**, including `CANONICAL_TOOLKIT_SLUGS` (all 46 slugs), generic `toolkit_status(slug)` and `toolkit_run(slug, payload)` helpers, and 16 dedicated toolkit convenience pairs (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`). See [`python/cgs_client/README.md`](../python/cgs_client/README.md) for quickstart examples.
 
-### MCP Server (`scripts/cgs_mcp_server.py`, 27 Tools)
+### MCP Server (`scripts/cgs_mcp_server.py`, 30 Tools)
 
-`scripts/cgs_mcp_server.py` exposes **27 MCP tools** for AI agents and automated scientific workflows over `cgs-server`:
+`scripts/cgs_mcp_server.py` exposes **30 MCP tools** for AI agents and automated scientific workflows over `cgs-server`:
 
 | Category | MCP Tools |
 | :--- | :--- |
@@ -178,7 +178,7 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 | **Observational Archives &amp; JWST Nebular (4)** | `halosight_obs_archive_catalog`, `halosight_obs_archive_fetch`, `halosight_jwst_nebular_presets`, `halosight_jwst_nebular_analyze` |
 | **CAMELS &amp; 2D Field Maps (5)** | `halosight_camels_analyze`, `halosight_camels_export`, `halosight_maps_render`, `halosight_maps_fits`, `halosight_maps_panel_grid` |
 | **Generic Dual-Engine Toolkits (2)** | `halosight_toolkit_status`, `halosight_toolkit_run` |
-| **Dedicated Toolkit Runners (13)** | `halosight_agama_run`, `halosight_dsps_run`, `halosight_galapy_run`, `halosight_galax_run`, `halosight_grizli_run`, `halosight_halox_run`, `halosight_linetools_run`, `halosight_pianistpy_run`, `halosight_powderday_run`, `halosight_pyigm_run`, `halosight_rascas_run`, `halosight_smart_run`, `halosight_thor_run` |
+| **Dedicated Toolkit Runners (16)** | `halosight_agama_run`, `halosight_dsps_run`, `halosight_galapy_run`, `halosight_galax_run`, `halosight_grizli_run`, `halosight_halox_run`, `halosight_linetools_run`, `halosight_msaexp_run`, `halosight_pianistpy_run`, `halosight_powderday_run`, `halosight_pyigm_run`, `halosight_rascas_run`, `halosight_rbcodes_run`, `halosight_smart_run`, `halosight_thor_run`, `halosight_voigtfit_run` |
 
 ---
 

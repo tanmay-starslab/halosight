@@ -172,10 +172,10 @@ class TestDocsAccuracy(unittest.TestCase):
             cli_name = re.sub(r"(?<!^)(?=[A-Z])", "-", v).lower()
             self.assertIn(f"cgs {cli_name}", api_md, f"Missing CLI subcommand 'cgs {cli_name}' in docs/API.md")
 
-        # 3. All 27 MCP server tools
+        # 3. All 30 MCP server tools
         mcp_py = (ROOT / "scripts" / "cgs_mcp_server.py").read_text(encoding="utf-8")
         mcp_tools = re.findall(r'"name"\s*:\s*"(halosight_[^"]+)"', mcp_py)
-        self.assertEqual(len(mcp_tools), 27)
+        self.assertEqual(len(mcp_tools), 30)
         for tool in mcp_tools:
             self.assertIn(f"`{tool}`", api_md, f"Missing MCP tool '{tool}' in docs/API.md")
 

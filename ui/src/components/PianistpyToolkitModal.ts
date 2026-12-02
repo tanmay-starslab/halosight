@@ -1,6 +1,7 @@
 import { API_BASE } from '../api/client';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { formatSciUnicode } from '../utils/mathFormat';
@@ -571,8 +572,8 @@ export class PianistpyToolkitModal {
   private previouslyFocused: HTMLElement | null = null;
   private readonly onPopOut?: () => void;
   private readonly handleKeyDown = (ev: KeyboardEvent): void => {
-    if (ev.key === 'Escape' && this.isOpen) {
-      ev.preventDefault();
+    if (ev.key === 'Escape' && !ev.defaultPrevented && this.isOpen) {
+      consumeEscapeEvent(ev);
       this.close();
     }
   };
