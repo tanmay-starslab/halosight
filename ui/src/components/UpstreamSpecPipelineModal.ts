@@ -89,6 +89,8 @@ export interface LoadedSpectrumMetadata {
   format: string;
   n_pixels: number;
   original_n_pixels: number;
+  rebinned?: boolean;
+  bin_factor?: number;
   wave_min_a: number;
   wave_max_a: number;
   delta_wave_median_a: number;
@@ -962,6 +964,9 @@ export class UpstreamSpecPipelineModal {
       err: this.spectrum.err,
       continuum: this.spectrum.continuum,
       filename: this.spectrum.metadata.filename,
+      ...(step !== 'continuum_fit' && this.spectrum.metadata.rebinned && this.filePath.trim()
+        ? { source_path: this.filePath.trim() }
+        : {}),
       poly_order: this.polyOrder,
       basis: this.basis,
       sigma_low: this.sigmaLow,

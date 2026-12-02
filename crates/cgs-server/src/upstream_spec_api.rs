@@ -67,6 +67,10 @@ pub struct RunStepRequest {
     pub continuum: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdu: Option<serde_json::Value>,
     // Continuum fit params
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poly_order: Option<u32>,
@@ -405,13 +409,72 @@ pub async fn upstream_spec_load_spectrum_handler(
 }
 
 /// `POST /api/upstream-spec/run-step`
-pub async fn upstream_spec_run_step_handler(Json(req): Json<RunStepRequest>) -> Response {
+pub async fn upstream_spec_run_step_handler(
+    State(state): State<AppState>,
+    Json(mut req): Json<RunStepRequest>,
+) -> Response {
     if let Err(msg) = validate_run_step_request(&req) {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": msg })),
         )
             .into_response();
+    }
+
+    if let Some(raw_source) = req
+        .source_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    {
+        let cache_root = state.cache.root().to_path_buf();
+        match tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+            let roots = crate::security::allowed_data_roots(Some(&cache_root), true);
+            let canon = crate::security::validate_confined_local_path(&raw_source, &roots, true)?;
+            if !is_allowed_spectrum_extension(&canon) {
+                let label = crate::security::sanitized_path_label(&canon);
+                return Err(format!(
+                    "Unsupported spectrum file extension for '{label}'. Allowed: FITS, HDF5, CSV, TSV, TXT, DAT, ASCII"
+                ));
+            }
+            let meta = std::fs::metadata(&canon).map_err(|_| {
+                let label = crate::security::sanitized_path_label(&canon);
+                format!("Spectrum file '{label}' is not accessible")
+            })?;
+            if !meta.is_file() {
+                return Err("Spectrum path must point to a regular file".to_string());
+            }
+            if meta.len() > MAX_SPECTRUM_FILE_BYTES {
+                return Err(format!(
+                    "Spectrum file exceeds maximum size of {} MiB",
+                    MAX_SPECTRUM_FILE_BYTES / (1024 * 1024)
+                ));
+            }
+            Ok(canon)
+        })
+        .await
+        {
+            Ok(Ok(canon)) => {
+                req.source_path = Some(canon.to_string_lossy().into_owned());
+            }
+            Ok(Err(msg)) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": msg })),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("Path validation failed: {e}") })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        req.source_path = None;
     }
 
     let payload_bytes = match serde_json::to_vec(&req) {
@@ -614,12 +677,33 @@ mod tests {
             );
         }
 
-        // 5. Invalid run-step payloads -> 400 BAD_REQUEST
+        // 5. Invalid run-step payloads & out-of-coverage transition -> 400 BAD_REQUEST
         for bad_step in [
             serde_json::json!({ "step": "unknown_step", "wave_a": [1,2,3,4], "flux": [1,1,1,1] }),
             serde_json::json!({ "step": "aodm", "wave_a": [1,2], "flux": [1,1] }),
             serde_json::json!({ "step": "aodm", "wave_a": [1,2,3,4], "flux": [1,1,1] }),
             serde_json::json!({ "step": "aodm", "wave_a": [1,2,3,4], "flux": [1,1,1,1], "v_min_kms": 100.0, "v_max_kms": -100.0 }),
+            serde_json::json!({
+                "step": "aodm",
+                "wave_a": spec["wave_a"],
+                "flux": spec["flux"],
+                "err": spec["err"],
+                "continuum": spec["continuum"],
+                "z_abs": 0.226,
+                "rest_wave_a": 2796.3543,
+                "f_osc": 0.6155,
+                "v_min_kms": -150.0,
+                "v_max_kms": 150.0
+            }),
+            serde_json::json!({
+                "step": "aodm",
+                "wave_a": spec["wave_a"],
+                "flux": spec["flux"],
+                "source_path": "/etc/passwd",
+                "z_abs": 0.226,
+                "rest_wave_a": 1031.9261,
+                "f_osc": 0.13254
+            }),
         ] {
             let bad_req = Request::builder()
                 .method("POST")
