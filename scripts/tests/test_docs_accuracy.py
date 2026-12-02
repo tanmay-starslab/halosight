@@ -40,15 +40,15 @@ class TestDocsAccuracy(unittest.TestCase):
         rust_tests = 0
         for rs in (ROOT / "crates").rglob("*.rs"):
             rust_tests += len(re.findall(r"#\[(?:tokio::)?test\]", rs.read_text(encoding="utf-8", errors="replace")))
-        self.assertGreaterEqual(rust_tests, 1700)
-        self.assertIn("`1,700+` Rust unit, physics, and full-observatory API contract tests", paper)
+        self.assertGreaterEqual(rust_tests, 1800)
+        self.assertIn("`1,800+` Rust unit, physics, and full-observatory API contract tests", paper)
 
         ts_tests = 0
         for ts in (ROOT / "ui" / "src").rglob("*.test.ts"):
             cleaned = _strip_ts_comments(ts.read_text(encoding="utf-8", errors="replace"))
             ts_tests += len(re.findall(r"^\s*(?:await\s+)?(?:it|test)\s*\(", cleaned, re.MULTILINE))
-        self.assertGreaterEqual(ts_tests, 630)
-        self.assertIn("`640+` TypeScript unit tests", paper)
+        self.assertGreaterEqual(ts_tests, 750)
+        self.assertIn("`750+` TypeScript unit tests", paper)
         self.assertIn("6-invariant static UI/README audits", paper)
 
     def test_paper_table1_matches_benchmark_summary(self) -> None:
