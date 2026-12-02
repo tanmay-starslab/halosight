@@ -585,6 +585,42 @@ export class MesaToolkitModal {
     if (this.domInitialized) return;
     this.domInitialized = true;
 
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.head && !document.getElementById('cgs-mesa-toolkit-styles')) {
+      const style = document.createElement('style');
+      style.id = 'cgs-mesa-toolkit-styles';
+      style.textContent = `
+        .mesa-body {
+          display: grid;
+          grid-template-columns: 310px 1fr;
+          flex: 1;
+          min-height: 0;
+          overflow: hidden;
+        }
+        .mesa-kpi-strip {
+          display: grid;
+          grid-template-columns: repeat(6, minmax(0, 1fr));
+          gap: 8px;
+        }
+        @media (max-width: 1120px) {
+          .mesa-kpi-strip {
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+          }
+        }
+        @media (max-width: 960px) {
+          .mesa-body {
+            grid-template-columns: 1fr;
+            overflow-y: auto;
+          }
+          .mesa-sidebar {
+            border-right: none !important;
+            border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+            max-height: 320px;
+          }
+        }
+      `;
+      document.head.appendChild(style);
+    }
+
     const presetButtons = (Object.keys(MESA_PRESETS) as MesaPresetId[])
       .map(
         (id) =>
@@ -608,36 +644,8 @@ export class MesaToolkitModal {
           </div>
         </header>
 
-        <style>
-          .mesa-body {
-            display: grid;
-            grid-template-columns: 310px 1fr;
-            flex: 1;
-            min-height: 0;
-            overflow: hidden;
-          }
-          .mesa-sidebar {
-            padding: 14px 16px;
-            border-right: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
-            overflow-y: auto;
-            display: flex;
-            flex-direction: column;
-            gap: 12px;
-          }
-          @media (max-width: 900px) {
-            .mesa-body {
-              grid-template-columns: 1fr;
-              overflow-y: auto;
-            }
-            .mesa-sidebar {
-              border-right: none;
-              border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
-              overflow-y: visible;
-            }
-          }
-        </style>
         <div class="mesa-body">
-          <aside class="mesa-sidebar">
+          <aside class="mesa-sidebar" style="padding:14px 16px;border-right:1px solid var(--border-subtle,rgba(148,163,184,0.2));overflow-y:auto;display:flex;flex-direction:column;gap:12px;">
             <div>
               <div style="font-size:0.75rem;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;opacity:0.7;margin-bottom:6px;">Stellar Presets</div>
               <div class="mesa-preset-grid" style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
@@ -702,7 +710,7 @@ export class MesaToolkitModal {
           </aside>
 
           <main class="mesa-main" style="display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;padding:12px 16px;gap:10px;">
-            <div class="mesa-kpi-strip" style="display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;"></div>
+            <div class="mesa-kpi-strip"></div>
 
             <div class="mesa-tabs" role="tablist" aria-label="MESA Studio views" style="display:flex;gap:6px;border-bottom:1px solid var(--border-subtle,rgba(148,163,184,0.2));padding-bottom:8px;">
               <button type="button" role="tab" id="mesa-tab-hr" aria-controls="mesa-panel-hr" aria-selected="true" data-mesa-tab="hr" class="btn-secondary">HR Diagram</button>

@@ -5,6 +5,8 @@ import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import { UI_SANS, UI_MONO } from '../utils/typography';
+import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 export type MsaexpGrating =
   | 'prism_clear'
@@ -662,10 +664,10 @@ export class MsaexpToolkitModal {
     backdrop.innerHTML = `
       <div class="msaexp-dialog">
         <header class="msaexp-header">
-          <div class="msaexp-title-group">
+          <div style="display:flex;align-items:center;gap:10px;min-width:0;"><span aria-hidden="true" style="flex-shrink:0;display:inline-flex;">${getToolkitGlassIcon('msaexp', 30)}</span><div class="msaexp-title-group">
             <h2 class="msaexp-title">msaexp JWST NIRSpec MSA Spectroscopy Studio</h2>
             <div class="msaexp-subtitle">Optimal 1D Extraction, Wavelength-Dependent LSF R(lambda), Joint Spline + Line Fitting (z = 0 to 15)</div>
-          </div>
+          </div></div>
           <div class="msaexp-header-actions">
             <span class="msaexp-pill" data-slot="bridge-pill" data-tooltip="Dual-Engine runtime status">Rust Native Engine</span>
             <button type="button" class="msaexp-btn" data-action="popout" data-tooltip="Open msaexp in a dedicated browser window">Pop Out</button>
@@ -1065,7 +1067,7 @@ export class MsaexpToolkitModal {
       ctx.lineWidth = 1;
       ctx.strokeRect(padL, padT, plotW, traceH);
       ctx.fillStyle = textColor;
-      ctx.font = '11px ui-sans-serif, system-ui, sans-serif';
+      ctx.font = `11px ${UI_SANS}`;
       ctx.textAlign = 'right';
       ctx.fillText('2D Trace', padL - 6, padT + traceH / 2 + 4);
     }
@@ -1099,7 +1101,7 @@ export class MsaexpToolkitModal {
     }
 
     // Detected emission-line vertical markers
-    ctx.font = '10px ui-monospace, SFMono-Regular, monospace';
+    ctx.font = `10px ${UI_MONO}`;
     ctx.textAlign = 'center';
     for (const line of res.lines) {
       if (!line.in_coverage || line.snr < 2.5) continue;
@@ -1159,7 +1161,7 @@ export class MsaexpToolkitModal {
     ctx.strokeRect(padL, specTop, plotW, specH);
 
     ctx.fillStyle = textColor;
-    ctx.font = '11px ui-sans-serif, system-ui, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     for (let t = 0; t <= 5; t++) {
       const val = wMin + (t / 5) * (wMax - wMin);
@@ -1247,7 +1249,7 @@ export class MsaexpToolkitModal {
     ctx.setLineDash([]);
 
     ctx.fillStyle = peakColor;
-    ctx.font = '11px ui-monospace, SFMono-Regular, monospace';
+    ctx.font = `11px ${UI_MONO}`;
     const labelAlign = zx > padL + plotW * 0.72 ? 'right' : 'left';
     ctx.textAlign = labelAlign;
     const labelX = zx > padL + plotW * 0.72 ? zx - 6 : zx + 6;
@@ -1262,7 +1264,7 @@ export class MsaexpToolkitModal {
     ctx.strokeRect(padL, padT, plotW, plotH);
 
     ctx.fillStyle = textColor;
-    ctx.font = '11px ui-sans-serif, system-ui, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     for (let t = 0; t <= 5; t++) {
       const zVal = zMin + (t / 5) * (zMax - zMin);

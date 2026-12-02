@@ -53,7 +53,14 @@ export type ShellGlassIconName =
   | 'status-macro'
   | 'status-voigt'
   | 'status-credits'
-  | 'status-github';
+  | 'status-github'
+  | 'status-csv'
+  | 'status-ion-wave'
+  // Primary Action & HUD Controls (4)
+  | 'action-popout'
+  | 'action-return'
+  | 'action-beam'
+  | 'action-share';
 
 interface GlassTilePalette {
   top: string;
@@ -102,11 +109,11 @@ function buildGlassTile(
   </linearGradient>
   ${foregroundDefs}
 </defs>
-<rect class="hs-glass-base" x="1.5" y="1.5" width="21" height="21" rx="6" fill="url(#${bgId})"/>
-<rect x="1.5" y="1.5" width="21" height="21" rx="6" fill="url(#${glowId})"/>
-<path class="hs-glass-sheen" d="M7.5 2.2h9a4.8 4.8 0 0 1 4.7 3.9c-2.8 1.9-5.9 2.9-9.2 2.9S5.6 8 2.8 6.1A4.8 4.8 0 0 1 7.5 2.2Z" fill="url(#${sheenId})"/>
+<rect class="hs-glass-base" x="0" y="0" width="24" height="24" rx="6.2" fill="url(#${bgId})"/>
+<rect x="0" y="0" width="24" height="24" rx="6.2" fill="url(#${glowId})"/>
+<path class="hs-glass-sheen" d="M6.2 0.7h11.6a5.5 5.5 0 0 1 5.4 4.4c-3.2 2.1-6.8 3.2-11.2 3.2S4 7.2 0.8 5.1A5.5 5.5 0 0 1 6.2 0.7Z" fill="url(#${sheenId})"/>
 ${foregroundLayers}
-<rect class="hs-glass-rim" x="1.75" y="1.75" width="20.5" height="20.5" rx="5.75" stroke="url(#${rimId})" stroke-width="0.95"/>`;
+<rect class="hs-glass-rim" x="0.5" y="0.5" width="23" height="23" rx="5.8" stroke="url(#${rimId})" stroke-width="0.95"/>`;
 }
 
 export const SHELL_GLASS_ICONS: Readonly<Record<ShellGlassIconName, string>> = {
@@ -712,6 +719,86 @@ export const SHELL_GLASS_ICONS: Readonly<Record<ShellGlassIconName, string>> = {
     <circle cx="8.5" cy="7.2" r="2" fill="#e0e7ff"/>
     <circle cx="15.5" cy="8.4" r="2" fill="#38bdf8"/>
     <circle cx="8.5" cy="16.8" r="2" fill="#a78bfa"/>`,
+  ),
+
+  /** Tabular emerald CSV data export glyph */
+  'status-csv': buildGlassTile(
+    'scsv',
+    { top: '#13443c', mid: '#0d2a2a', bot: '#08171b', glow: '#34d399', rim: '#6ee7b7' },
+    `<linearGradient id="hsg-scsv-grid" x1="5" y1="6" x2="19" y2="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a7f3d0"/>
+      <stop offset="55%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
+    </linearGradient>`,
+    `<rect x="5.2" y="5.8" width="13.6" height="12.4" rx="2.4" stroke="url(#hsg-scsv-grid)" stroke-width="1.5" fill="rgba(52,211,153,0.14)"/>
+    <path d="M5.6 10h12.8M10.2 10v8M14.6 10v8" stroke="url(#hsg-scsv-grid)" stroke-width="1.25" opacity="0.88"/>
+    <path d="M7.6 14h1.4M11.6 14h1.8M15.8 14h1.2" stroke="#ecfdf5" stroke-width="1.35" stroke-linecap="round"/>`,
+  ),
+
+  /** Luminous spectral-line wave telemetry badge for active ion pill */
+  'status-ion-wave': buildGlassTile(
+    'sionw',
+    { top: '#1c2b59', mid: '#121b3d', bot: '#0a0f26', glow: '#38bdf8', rim: '#7dd3fc' },
+    `<linearGradient id="hsg-sionw-curve" x1="4.5" y1="12" x2="19.5" y2="12" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#f472b6"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>`,
+    `<path d="M4.5 9.5h3.2c1 0 1.5 6.8 2.6 6.8s1.5-8.6 2.7-8.6 1.6 6.4 2.7 6.4 1.2-4.6 2.3-4.6h1.5" stroke="url(#hsg-sionw-curve)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="13" cy="7.7" r="1.3" fill="#fef3c7"/>`,
+  ),
+
+  /** Pop-out companion window glass glyph */
+  'action-popout': buildGlassTile(
+    'apop',
+    { top: '#1a3661', mid: '#112242', bot: '#0a1429', glow: '#38bdf8', rim: '#93c5fd' },
+    `<linearGradient id="hsg-apop-arr" x1="7" y1="17" x2="18.5" y2="5.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#fde68a"/>
+    </linearGradient>`,
+    `<path d="M13.5 5.5h5v5M18.5 5.5l-7 7" stroke="url(#hsg-apop-arr)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M17.2 13.4v3.4a1.7 1.7 0 0 1-1.7 1.7H7.2a1.7 1.7 0 0 1-1.7-1.7V8.5a1.7 1.7 0 0 1 1.7-1.7h3.4" stroke="#bae6fd" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>`,
+  ),
+
+  /** Return-to-main workspace glass glyph */
+  'action-return': buildGlassTile(
+    'aret',
+    { top: '#243054', mid: '#151d38', bot: '#0b1024', glow: '#a78bfa', rim: '#c4b5fd' },
+    `<linearGradient id="hsg-aret-arr" x1="5.5" y1="10" x2="18.5" y2="17" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e0e7ff"/>
+      <stop offset="55%" stop-color="#a78bfa"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>`,
+    `<path d="M10.2 6.8L5.8 11.2l4.4 4.4" stroke="url(#hsg-aret-arr)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M6.4 11.2h7.8a3.6 3.6 0 0 1 3.6 3.6v2.2" stroke="url(#hsg-aret-arr)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>`,
+  ),
+
+  /** Starlight quasar sightline beam glass glyph */
+  'action-beam': buildGlassTile(
+    'abeam',
+    { top: '#432357', mid: '#25143a', bot: '#120a22', glow: '#f472b6', rim: '#fde68a' },
+    `<linearGradient id="hsg-abeam-ray" x1="5" y1="19" x2="18.5" y2="5.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="55%" stop-color="#f472b6"/>
+      <stop offset="100%" stop-color="#fef08a"/>
+    </linearGradient>`,
+    `<path d="M5.2 18.8L17.4 6.6" stroke="url(#hsg-abeam-ray)" stroke-width="2.1" stroke-linecap="round"/>
+    <circle cx="17.6" cy="6.4" r="2.3" fill="#fef08a"/>
+    <circle cx="17.6" cy="6.4" r="4.1" fill="#fbbf24" opacity="0.28"/>
+    <path d="M8.8 11.2l4 4" stroke="#bae6fd" stroke-width="1.5" stroke-linecap="round"/>`,
+  ),
+
+  /** Save / Share bundle glass glyph */
+  'action-share': buildGlassTile(
+    'ashare',
+    { top: '#14424b', mid: '#0d2633', bot: '#07141f', glow: '#22d3ee', rim: '#a5f3fc' },
+    `<linearGradient id="hsg-ashare-up" x1="12" y1="5" x2="12" y2="18.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fef08a"/>
+      <stop offset="50%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#2dd4bf"/>
+    </linearGradient>`,
+    `<path d="M12 14.2V5.6M8.6 8.8L12 5.4l3.4 3.4" stroke="url(#hsg-ashare-up)" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M5.8 13.6v3.2a1.8 1.8 0 0 0 1.8 1.8h8.8a1.8 1.8 0 0 0 1.8-1.8v-3.2" stroke="#a5f3fc" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>`,
   ),
 };
 

@@ -848,20 +848,20 @@ export class EazySextractorToolkitModal {
         badge.dataset.engineActive = engine.active_engine;
         badge.classList.toggle('is-fallback', hasFallback);
         if (hasFallback) {
-          badge.title = reason;
+          badge.dataset.tooltip = reason;
         } else {
-          badge.removeAttribute('title');
+          badge.removeAttribute('data-tooltip');
         }
       } else if (this.loading) {
         badge.textContent = 'Engine: Running...';
         delete badge.dataset.engineActive;
         badge.classList.remove('is-fallback');
-        badge.removeAttribute('title');
+        badge.removeAttribute('data-tooltip');
       } else {
         badge.textContent = 'Engine: Pending';
         delete badge.dataset.engineActive;
         badge.classList.remove('is-fallback');
-        badge.removeAttribute('title');
+        badge.removeAttribute('data-tooltip');
       }
     }
 

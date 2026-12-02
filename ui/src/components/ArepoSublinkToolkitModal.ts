@@ -5,6 +5,7 @@ import { store } from '../state/store';
 import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import { UI_SANS } from '../utils/typography';
 
 export type ArepoSublinkPresetId =
   | 'tng50_mw_analog'
@@ -383,6 +384,19 @@ export class ArepoSublinkToolkitModal {
   }
 
   private renderShell(): void {
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.head && !document.getElementById('cgs-arepo-responsive-styles')) {
+      const style = document.createElement('style');
+      style.id = 'cgs-arepo-responsive-styles';
+      style.textContent = `
+        @media (max-width: 1024px) {
+          .arepo-body { grid-template-columns: 1fr !important; overflow-y: auto; }
+          .arepo-controls { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
+          .arepo-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+          .arepo-lower-grid { grid-template-columns: 1fr !important; }
+        }
+      `;
+      document.head.appendChild(style);
+    }
     this.el.innerHTML = `
       <div class="arepo-card" role="dialog" aria-modal="true" aria-label="AREPO / SubLink Moving-Mesh Voronoi & Merger-Tree Studio" tabindex="-1">
         <header class="arepo-header">
@@ -953,10 +967,10 @@ export class ArepoSublinkToolkitModal {
     ctx.setLineDash([]);
 
     ctx.fillStyle = text;
-    ctx.font = '600 11px Inter, system-ui, sans-serif';
+    ctx.font = `600 11px ${UI_SANS}`;
     ctx.fillText('AREPO Moving-Mesh Voronoi Distribution (Mass, Volume, Cell Radius)', pad.left, 16);
     ctx.fillStyle = muted;
-    ctx.font = '10px Inter, system-ui, sans-serif';
+    ctx.font = `10px ${UI_SANS}`;
     drawMathText(ctx, 'log_{10}(n_{H} / cm^{-3})', pad.left + pw * 0.42, pad.top + ph + 30, {
       color: muted,
       align: 'left',
@@ -1031,10 +1045,10 @@ export class ArepoSublinkToolkitModal {
     ctx.stroke();
 
     ctx.fillStyle = text;
-    ctx.font = '600 11px Inter, system-ui, sans-serif';
+    ctx.font = `600 11px ${UI_SANS}`;
     ctx.fillText('TNG SMBH Cumulative Energy Balance & Gas-Depletion Track', pad.left, 16);
     ctx.fillStyle = muted;
-    ctx.font = '10px Inter, system-ui, sans-serif';
+    ctx.font = `10px ${UI_SANS}`;
     ctx.fillText(`Redshift z (${zMax.toFixed(1)} to ${zMin.toFixed(1)})`, pad.left + pw * 0.38, pad.top + ph + 30);
     this.drawWrappedLegend(
       ctx,
@@ -1117,10 +1131,10 @@ export class ArepoSublinkToolkitModal {
     }
 
     ctx.fillStyle = text;
-    ctx.font = '600 11px Inter, system-ui, sans-serif';
+    ctx.font = `600 11px ${UI_SANS}`;
     ctx.fillText('SubLink Main-Progenitor Branch & Ex-Situ Assembly', pad.left, 16);
     ctx.fillStyle = muted;
-    ctx.font = '10px Inter, system-ui, sans-serif';
+    ctx.font = `10px ${UI_SANS}`;
     ctx.fillText(`Redshift z (${zMax.toFixed(1)} to ${zMin.toFixed(1)})`, pad.left + pw * 0.38, pad.top + ph + 30);
     this.drawWrappedLegend(
       ctx,

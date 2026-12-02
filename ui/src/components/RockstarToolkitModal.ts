@@ -1058,7 +1058,7 @@ export class RockstarToolkitModal {
           ? 'Dual-Engine Ready (Rust + Local)'
           : 'Native Rust 6D FOF';
         badge.classList.toggle('is-dual', data.external_bridge_ready);
-        badge.title = data.engine_mode;
+        badge.dataset.tooltip = data.engine_mode;
       }
     } catch {
       // Aborted or offline

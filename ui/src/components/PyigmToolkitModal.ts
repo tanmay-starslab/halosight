@@ -5,6 +5,8 @@ import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import { UI_SANS } from '../utils/typography';
+import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 export type PyigmCddfModel = 'prochaska2014' | 'inoue2014' | 'double_power_law';
 export type PyigmGalaxyPopulation = 'star_forming' | 'quiescent' | 'all';
@@ -574,10 +576,10 @@ export class PyigmToolkitModal {
     return `
       <div class="pyigm-tk-dialog" role="dialog" aria-modal="true" aria-label="pyigm IGM and CGM Statistics Studio">
         <div class="pyigm-tk-header">
-          <div class="pyigm-tk-title-group">
+          <div style="display:flex;align-items:center;gap:10px;min-width:0;"><span aria-hidden="true" style="flex-shrink:0;display:inline-flex;">${getToolkitGlassIcon('pyigm', 30)}</span><div class="pyigm-tk-title-group">
             <h2 class="pyigm-tk-title">pyigm IGM &amp; CGM Absorber Statistics Studio</h2>
             <div class="pyigm-tk-subtitle">H I CDDF f(N_HI, X), cosmic incidence l(z), Worseck+14 mean free path, and radial CGM covering fraction</div>
-          </div>
+          </div></div>
           <div class="pyigm-tk-actions">
             <span class="pyigm-tk-badge" data-slot="bridge-badge">Native Rust Engine</span>
             <button type="button" class="pyigm-tk-btn" data-action="export-csv" data-tooltip="Download CDDF, incidence, and CGM tables as CSV">CSV</button>
@@ -1033,7 +1035,7 @@ export class PyigmToolkitModal {
       [17.2, 20.3, light ? 'rgba(14, 165, 233, 0.12)' : 'rgba(56, 189, 248, 0.10)', 'LLS'],
       [20.3, 22.0, light ? 'rgba(168, 85, 247, 0.12)' : 'rgba(192, 132, 252, 0.11)', 'DLA'],
     ];
-    ctx.font = '11px system-ui, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     for (const [lo, hi, fill, label] of bands) {
       const bx0 = Math.max(pad.l, sx(lo));
       const bx1 = Math.min(w - pad.r, sx(hi));
@@ -1099,7 +1101,7 @@ export class PyigmToolkitModal {
 
     ctx.fillStyle = text;
     ctx.textAlign = 'center';
-    ctx.font = '12px system-ui, sans-serif';
+    ctx.font = `12px ${UI_SANS}`;
     drawMathText(ctx, 'log_{10}(N_{HI} / cm^{-2})', pad.l + pw / 2, h - 10, { color: text, align: 'center' });
     ctx.save();
     ctx.translate(16, pad.t + ph / 2);
@@ -1152,7 +1154,7 @@ export class PyigmToolkitModal {
         ctx.lineTo(px, h - pad.b);
         ctx.stroke();
         ctx.fillStyle = axis;
-        ctx.font = '11px system-ui, sans-serif';
+        ctx.font = `11px ${UI_SANS}`;
         ctx.textAlign = 'center';
         ctx.fillText(zt.toFixed(1), px, h - pad.b + 15);
       }
@@ -1182,7 +1184,7 @@ export class PyigmToolkitModal {
 
         ctx.fillStyle = s.color;
         ctx.textAlign = 'left';
-        ctx.font = '11px system-ui, sans-serif';
+        ctx.font = `11px ${UI_SANS}`;
         ctx.fillText(s.label, xOff + pad.l + 8, pad.t + 16 + sIdx * 15);
       });
 
@@ -1202,7 +1204,7 @@ export class PyigmToolkitModal {
 
       ctx.fillStyle = text;
       ctx.textAlign = 'center';
-      ctx.font = '12px system-ui, sans-serif';
+      ctx.font = `12px ${UI_SANS}`;
       ctx.fillText(title, xOff + pad.l + pw / 2, 16);
       ctx.fillText('Redshift z', xOff + pad.l + pw / 2, h - 8);
       ctx.save();
@@ -1267,7 +1269,7 @@ export class PyigmToolkitModal {
         ctx.lineTo(px, h - pad.b);
         ctx.stroke();
         ctx.fillStyle = axis;
-        ctx.font = '11px system-ui, sans-serif';
+        ctx.font = `11px ${UI_SANS}`;
         ctx.textAlign = 'center';
         ctx.fillText(xt.toFixed(1), px, h - pad.b + 15);
       }
@@ -1312,7 +1314,7 @@ export class PyigmToolkitModal {
 
       ctx.fillStyle = text;
       ctx.textAlign = 'center';
-      ctx.font = '12px system-ui, sans-serif';
+      ctx.font = `12px ${UI_SANS}`;
       drawMathText(ctx, 'Covering Fraction f_{c}(R / R_{vir})', pad.l + pw / 2, 16, { color: text, align: 'center' });
       drawMathText(ctx, 'Impact Parameter R / R_{vir}', pad.l + pw / 2, h - 8, { color: text, align: 'center' });
       ctx.save();
@@ -1342,7 +1344,7 @@ export class PyigmToolkitModal {
         ctx.lineTo(px, h - pad.b);
         ctx.stroke();
         ctx.fillStyle = axis;
-        ctx.font = '11px system-ui, sans-serif';
+        ctx.font = `11px ${UI_SANS}`;
         ctx.textAlign = 'center';
         ctx.fillText(xt.toFixed(1), px, h - pad.b + 15);
       }
@@ -1398,7 +1400,7 @@ export class PyigmToolkitModal {
 
       ctx.fillStyle = text;
       ctx.textAlign = 'center';
-      ctx.font = '12px system-ui, sans-serif';
+      ctx.font = `12px ${UI_SANS}`;
       ctx.fillText('Radial H I Column Density Profile', xOff + pad.l + pw / 2, 16);
       drawMathText(ctx, 'Impact Parameter R / R_{vir}', xOff + pad.l + pw / 2, h - 8, { color: text, align: 'center' });
       ctx.save();

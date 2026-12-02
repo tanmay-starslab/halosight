@@ -1,5 +1,6 @@
 import { getLabGlassIcon } from '../icons/labGlassIcons';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { renderShellGlassIcon, type ShellGlassIconName } from '../icons/shellGlassIcons';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   SCIENCE_EXPLAINER_CARDS,
@@ -196,6 +197,24 @@ export class LabsHubModal {
       `;
     }).join('');
 
+    const missionGlassIconName = (icon: string): ShellGlassIconName => {
+      switch (icon) {
+        case 'explainer':
+        case 'jwst-prism':
+          return 'tab-spectra';
+        case 'ifu-cube':
+          return 'tab-3d';
+        case 'scatter':
+        case 'compare':
+          return 'status-voigt';
+        case 'folder':
+        case 'folder-layers':
+          return 'rail-layers';
+        default:
+          return 'rail-labs';
+      }
+    };
+
     const missionsHtml = FIRST_60_SECONDS_MISSIONS.map(
       (mission) => `
         <button
@@ -206,7 +225,7 @@ export class LabsHubModal {
           ${mission.fallbackActionKey ? `data-fallback-action-key="${escapeHtml(mission.fallbackActionKey)}"` : ''}
         >
           <span class="labs-hub-mission-top">
-            <span class="labs-hub-mission-icon" aria-hidden="true">${iconSvg(mission.icon, 15)}</span>
+            <span class="labs-hub-mission-icon" aria-hidden="true">${renderShellGlassIcon(missionGlassIconName(mission.icon), 18)}</span>
             <span class="labs-hub-mission-badge">${escapeHtml(mission.badge)}</span>
           </span>
           <span class="labs-hub-mission-title">${escapeHtml(mission.title)}</span>
@@ -242,7 +261,7 @@ export class LabsHubModal {
           </div>
           <div class="labs-hub-controls">
             <div class="labs-hub-search-wrap">
-              ${iconSvg('search', 14, 'labs-hub-search-icon')}
+              ${renderShellGlassIcon('search-palette', 15, 'labs-hub-search-icon')}
               <input
                 type="search"
                 class="labs-hub-search"
@@ -260,7 +279,7 @@ export class LabsHubModal {
               aria-pressed="false"
               data-tooltip="Show only your starred labs and toolkits"
             >
-              ${iconSvg('star-filled', 13)}
+              ${renderShellGlassIcon('star-filled', 14)}
               <span>Starred</span>
               <span class="cgs-starred-count" data-slot="starred-count">0</span>
             </button>
@@ -694,7 +713,7 @@ export class LabsHubModal {
                   aria-pressed="${starred ? 'true' : 'false'}"
                   aria-label="${starred ? `Unstar ${escapeHtml(spec.name)} toolkit` : `Star ${escapeHtml(spec.name)} toolkit`}"
                   data-tooltip="${starred ? 'Remove toolkit from Starred' : 'Pin toolkit to Starred'}"
-                >${iconSvg(starred ? 'star-filled' : 'star', 14)}</button>
+                >${renderShellGlassIcon(starred ? 'star-filled' : 'star-pin', 14)}</button>
                 ${
                   spec.supportsPopout
                     ? `<button
@@ -705,7 +724,7 @@ export class LabsHubModal {
                         aria-label="Pop out ${escapeHtml(spec.name)} toolkit in new window"
                         data-tooltip="Open ${escapeHtml(spec.name)} in dedicated full-window companion tab"
                       >
-                        ${iconSvg('fullscreen', 13)}
+                        ${renderShellGlassIcon('action-popout', 14)}
                         <span>Pop Out</span>
                       </button>`
                     : ''
@@ -820,7 +839,7 @@ export class LabsHubModal {
               aria-pressed="${starred ? 'true' : 'false'}"
               aria-label="${starred ? `Unstar ${escapeHtml(entry.title)}` : `Star ${escapeHtml(entry.title)}`}"
               data-tooltip="${starred ? 'Remove from Starred labs' : 'Pin to Starred labs'}"
-            >${iconSvg(starred ? 'star-filled' : 'star', 14)}</button>
+            >${renderShellGlassIcon(starred ? 'star-filled' : 'star-pin', 14)}</button>
           </div>
         `;
       })

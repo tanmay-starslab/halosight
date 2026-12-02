@@ -4,6 +4,8 @@ import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import { UI_SANS, UI_MONO } from '../utils/typography';
+import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 export type GalapySfhKind = 'in_situ' | 'delayed_exponential' | 'log_normal';
 
@@ -820,13 +822,13 @@ export class GalapyToolkitModal {
     return `
       <div class="gp-tk-dialog" role="dialog" aria-modal="true" aria-labelledby="gp-tk-heading">
         <header class="gp-tk-header">
-          <div class="gp-tk-title-wrap">
+          <div style="display:flex;align-items:center;gap:10px;min-width:0;"><span aria-hidden="true" style="flex-shrink:0;display:inline-flex;">${getToolkitGlassIcon('galapy', 30)}</span><div class="gp-tk-title-wrap">
             <div class="gp-tk-title-row">
               <h2 class="gp-tk-title" id="gp-tk-heading">GalaPy Panchromatic SED Studio</h2>
               <span class="gp-tk-badge" data-slot="engine-badge">Dual-Engine Native Rust</span>
             </div>
             <p class="gp-tk-subtitle">UV-to-radio galaxy SED synthesis with two-component Charlot &amp; Fall dust attenuation, energy-balanced MBB + PAH re-emission, and radio continuum</p>
-          </div>
+          </div></div>
           <div class="gp-tk-header-actions">
             ${
               this.options.onPopOut
@@ -1380,7 +1382,7 @@ export class GalapyToolkitModal {
       [2.5, 3.5, 'Sub-mm'],
       [3.5, 6.0, 'Radio'],
     ];
-    ctx.font = '600 10px system-ui, sans-serif';
+    ctx.font = `600 10px ${UI_SANS}`;
     ctx.textAlign = 'center';
     regimes.forEach(([a, b, label], idx) => {
       const xa = Math.max(pad.left, toX(a));
@@ -1403,7 +1405,7 @@ export class GalapyToolkitModal {
     // Grid lines
     ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.10)' : 'rgba(148, 163, 184, 0.14)';
     ctx.lineWidth = 1;
-    ctx.font = '11px ui-monospace, monospace';
+    ctx.font = `11px ${UI_MONO}`;
     ctx.fillStyle = isLight ? '#334155' : '#94a3b8';
 
     const formatPow10 = (exp: number): string => {
@@ -1533,7 +1535,7 @@ export class GalapyToolkitModal {
 
     // Axis titles (Unicode, zero raw LaTeX)
     ctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
-    ctx.font = '600 12px system-ui, sans-serif';
+    ctx.font = `600 12px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText(
       useObs ? 'Observed Wavelength \u03bb_obs (\u03bcm)' : 'Rest-Frame Wavelength \u03bb_rest (\u03bcm)',
@@ -1559,7 +1561,7 @@ export class GalapyToolkitModal {
       ['Radio (FF+Sync)', isLight ? '#9333ea' : '#c084fc'],
     ];
     let lx = pad.left + 8;
-    ctx.font = '600 11px system-ui, sans-serif';
+    ctx.font = `600 11px ${UI_SANS}`;
     ctx.textAlign = 'left';
     for (const [label, color] of legendItems) {
       ctx.fillStyle = color;
@@ -1627,7 +1629,7 @@ export class GalapyToolkitModal {
     ctx.strokeRect(pad.left, pad.top, pw, ph);
 
     ctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
-    ctx.font = '600 12px system-ui, sans-serif';
+    ctx.font = `600 12px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('Time Since Star-Formation Onset (Gyr)', pad.left + pw / 2, h - 10);
     ctx.save();

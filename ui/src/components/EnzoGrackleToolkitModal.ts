@@ -514,6 +514,19 @@ export class EnzoGrackleToolkitModal {
   }
 
   private renderShell(): void {
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.head && !document.getElementById('cgs-enzo-grackle-responsive-styles')) {
+      const style = document.createElement('style');
+      style.id = 'cgs-enzo-grackle-responsive-styles';
+      style.textContent = `
+        @media (max-width: 1024px) {
+          .enzo-body { grid-template-columns: 1fr !important; overflow-y: auto; }
+          .enzo-controls { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
+          .enzo-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+          .enzo-amr-grid { grid-template-columns: 1fr !important; }
+        }
+      `;
+      document.head.appendChild(style);
+    }
     this.el.innerHTML = `
       <div class="enzo-card" role="dialog" aria-modal="true" aria-label="Enzo and Grackle Cosmological AMR and Primordial Cooling Studio" tabindex="-1">
         <header class="enzo-header">

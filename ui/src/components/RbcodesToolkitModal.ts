@@ -6,6 +6,7 @@ import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import { UI_SANS } from '../utils/typography';
 
 export type RbcodesContinuumBasis = 'legendre' | 'chebyshev';
 export type RbcodesInstrumentId = 'cos' | 'hires' | 'uves' | 'muse' | 'jwst';
@@ -1423,7 +1424,7 @@ export class RbcodesToolkitModal {
 
     // Axis labels
     ctx.fillStyle = light ? '#1e293b' : '#cbd5e1';
-    ctx.font = '11px system-ui, -apple-system, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('Rest-Frame Velocity (km s\u207b\u00b9)', padL + plotW * 0.5, height - 8);
     ctx.textAlign = 'right';
@@ -1538,7 +1539,7 @@ export class RbcodesToolkitModal {
     ctx.strokeRect(padL, padT, plotW, plotH);
 
     ctx.fillStyle = light ? '#1e293b' : '#cbd5e1';
-    ctx.font = '11px system-ui, -apple-system, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('Rest-Frame Velocity (km s\u207b\u00b9)', padL + plotW * 0.5, height - 8);
     ctx.textAlign = 'right';
@@ -1605,7 +1606,7 @@ export class RbcodesToolkitModal {
     ctx.strokeRect(padL, padT, plotW, plotH);
 
     ctx.fillStyle = light ? '#1e293b' : '#cbd5e1';
-    ctx.font = '11px system-ui, -apple-system, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('Rest-Frame Velocity (km s\u207b\u00b9)', padL + plotW * 0.5, height - 8);
     ctx.textAlign = 'right';

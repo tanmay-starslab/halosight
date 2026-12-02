@@ -4,6 +4,8 @@ import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import { UI_SANS, UI_MONO } from '../utils/typography';
+import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 export type GalaxIntegratorKind = 'yoshida4' | 'leapfrog';
 export type GalaxStreamMethod = 'chen25' | 'fardal15';
@@ -841,7 +843,7 @@ export class GalaxToolkitModal {
     backdrop.innerHTML = `
       <div class="galax-tk-dialog" role="dialog" aria-modal="true" aria-labelledby="galax-tk-heading">
         <div class="galax-tk-header">
-          <div class="galax-tk-title-wrap">
+          <div class="galax-tk-title-wrap"><span aria-hidden="true" style="flex-shrink:0;display:inline-flex;">${getToolkitGlassIcon('galax', 30)}</span>
             <h2 id="galax-tk-heading" class="galax-tk-title">galax Differentiable Galactic Dynamics</h2>
             <span class="galax-tk-badge" data-galax-badge>Rust Symplectic Dual Engine</span>
           </div>
@@ -1397,7 +1399,7 @@ export class GalaxToolkitModal {
 
     // Axis labels (Unicode only, zero raw LaTeX)
     ctx.fillStyle = pal.text;
-    ctx.font = '11px system-ui, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.fillText(`x (kpc) [\u00b1${maxCoord.toFixed(0)}]`, w * 0.5 - 38, h - 10);
     ctx.fillText('y (kpc)', 8, 16);
     if (res.stream_particles.length > 0) {
@@ -1468,7 +1470,7 @@ export class GalaxToolkitModal {
     }
 
     ctx.fillStyle = pal.text;
-    ctx.font = '11px system-ui, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.fillText(`R (kpc) [0..${rMax.toFixed(0)}]`, padL + pw * 0.35, h - 10);
     ctx.fillText(`z (\u00b1${zMax.toFixed(0)} kpc)`, 8, 16);
   }
@@ -1529,7 +1531,7 @@ export class GalaxToolkitModal {
       ctx.lineTo(w - padR, yy);
       ctx.stroke();
       ctx.fillStyle = pal.axis;
-      ctx.font = '10px ui-monospace, monospace';
+      ctx.font = `10px ${UI_MONO}`;
       ctx.fillText(fmtPow10(exp), 6, yy + 3);
     }
 
@@ -1557,7 +1559,7 @@ export class GalaxToolkitModal {
     });
     ctx.stroke();
 
-    ctx.font = '11px system-ui, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.fillStyle = pal.energy;
     ctx.fillText('|\u0394E/E\u2080|', padL + 6, 16);
     ctx.fillStyle = pal.lz;
@@ -1611,12 +1613,12 @@ export class GalaxToolkitModal {
       ctx.stroke();
 
       ctx.fillStyle = s.color;
-      ctx.font = '11px system-ui, sans-serif';
+      ctx.font = `11px ${UI_SANS}`;
       ctx.fillText(s.label, padL + sIdx * 66, 16);
     });
 
     ctx.fillStyle = pal.text;
-    ctx.font = '11px system-ui, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.fillText('Radius R (kpc)', padL + pw * 0.36, h - 10);
     ctx.fillText(`${vMax.toFixed(0)}`, 6, padT + 8);
   }
@@ -1671,7 +1673,7 @@ export class GalaxToolkitModal {
     });
     ctx.stroke();
 
-    ctx.font = '11px system-ui, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.fillStyle = pal.gradM;
     drawMathText(ctx, '|\u2202r/\u2202M_{vir}|', padL + 6, 16, { color: pal.gradM, align: 'left' });
     ctx.fillStyle = pal.gradRs;
