@@ -58,14 +58,16 @@ CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
     "galpy-gala",
     "gizmo-fire",
     "halotools",
-    "halox",
     "lenstronomy",
     "linetools",
     "mesa",
+    "halox",
+    "msaexp",
     "phoebe",
     "pianistpy",
     "ppxf",
     "prospector",
+    "pyigm",
     "pynbody-tangos",
     "pyneb",
     "radex",
@@ -204,7 +206,7 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                     "type": "string",
                     "enum": list(CANONICAL_TOOLKIT_SLUGS),
                     "pattern": "^[a-z0-9_-]+$",
-                    "description": "Canonical dual-engine toolkit slug (one of the 30 mounted toolkits).",
+                    "description": "Canonical dual-engine toolkit slug (one of the 31 mounted toolkits).",
                 },
                 "payload": {
                     "type": "object",
@@ -234,6 +236,43 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 "hmf_model": {"type": "string", "enum": ["tinker08", "tinker10"]},
                 "conc_model": {"type": "string", "enum": ["diemer19", "dutton14"]},
                 "payload": {"type": "object", "description": "Optional full halox request payload."},
+            },
+        },
+    },
+    "halosight_pyigm_run": {
+        "name": "halosight_pyigm_run",
+        "description": (
+            "Run Dual-Engine pyigm IGM/CGM H I CDDF f(N_HI, X), cosmic incidence l(z) for "
+            "pLLS/LLS/DLA, Worseck+14 mean free path lambda_mfp(z), and radial CGM covering "
+            "fraction f_c(R/R_vir) via POST /api/toolkits/pyigm/run."
+        ),
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {"type": "string", "description": "Curated IGM/CGM preset ID."},
+                "cddf_model": {
+                    "type": "string",
+                    "enum": ["prochaska2014", "inoue2014", "double_power_law"],
+                    "description": "H I CDDF model family.",
+                },
+                "redshift": {"type": "number", "description": "Target redshift z in [0.0, 6.5]."},
+                "r_vir_kpc": {"type": "number", "description": "Halo virial radius R_vir in kpc."},
+                "log_nhi_threshold": {
+                    "type": "number",
+                    "description": "CGM covering fraction threshold log10(N_HI / cm^-2).",
+                },
+                "galaxy_population": {
+                    "type": "string",
+                    "enum": ["star_forming", "quiescent", "all"],
+                    "description": "Host galaxy population for radial CGM covering fraction.",
+                },
+                "payload": {
+                    "type": "object",
+                    "description": "Optional full JSON payload forwarded to /api/toolkits/pyigm/run.",
+                },
             },
         },
     },
@@ -1244,22 +1283,22 @@ class CgsMcpServer:
             else:
                 payload = dict(arguments)
         elif tool_name in (
-            "halosight_halox_run",
             "halosight_camels_export",
             "halosight_jwst_nebular_analyze",
             "halosight_linetools_run",
             "halosight_maps_render",
             "halosight_maps_fits",
             "halosight_maps_panel_grid",
+            "halosight_pyigm_run",
         ):
             endpoint_map = {
-                "halosight_halox_run": "/api/toolkits/halox/run",
                 "halosight_camels_export": "/api/camels/export",
                 "halosight_jwst_nebular_analyze": "/api/jwst-nebular/analyze",
                 "halosight_linetools_run": "/api/toolkits/linetools/run",
                 "halosight_maps_render": "/api/maps/render",
                 "halosight_maps_fits": "/api/maps/fits",
                 "halosight_maps_panel_grid": "/api/maps/panel-grid",
+                "halosight_pyigm_run": "/api/toolkits/pyigm/run",
             }
             raw_payload = arguments.get("payload")
             if raw_payload is not None:

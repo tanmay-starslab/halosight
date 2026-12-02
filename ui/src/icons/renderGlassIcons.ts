@@ -28,7 +28,7 @@ export type RenderGlassIconName =
   | 'cam-reset'
   | 'cam-orbit'
   | 'cam-turntable'
-  // 2D Maps & Spectra Controls (12)
+  // 2D Maps & Spectra Controls (14)
   | 'map-axis-xy'
   | 'map-axis-xz'
   | 'map-axis-yz'
@@ -36,6 +36,8 @@ export type RenderGlassIconName =
   | 'map-sightline'
   | 'map-colormap'
   | 'map-live-sync'
+  | 'map-ifu-cube'
+  | 'map-open-fits'
   | 'spec-lsf'
   | 'spec-voigt'
   | 'spec-frame-rest'
@@ -805,6 +807,41 @@ export const RENDER_GLASS_ICONS: Readonly<Record<RenderGlassIconName, string>> =
       '<path d="M8.4 18L13.2 13.4L16.4 16.1L19.8 12.2L23.6 18Z" fill="#e0f2fe" fill-opacity="0.72"/>',
       // Downward download arrow
       '<path d="M16 16.4V24.6M12.8 21.6L16 24.8L19.2 21.6" fill="none" stroke="#fde68a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
+    ].join(''),
+  ),
+
+  'map-ifu-cube': buildGlassIcon(
+    'map-ifu-cube',
+    PALETTES.prismViolet,
+    [
+      '<linearGradient id="hsr-map-ifu-cube-face" x1="0" y1="0" x2="1" y2="1">',
+      '<stop offset="0%" stop-color="#38bdf8" stop-opacity="0.72"/>',
+      '<stop offset="50%" stop-color="#a855f7" stop-opacity="0.55"/>',
+      '<stop offset="100%" stop-color="#fbbf24" stop-opacity="0.72"/>',
+      '</linearGradient>',
+    ].join(''),
+    [
+      // Stacked spectral wavelength slices of an IFU emission cube
+      '<polygon points="16,6.8 24.4,11.2 16,15.6 7.6,11.2" fill="url(#hsr-map-ifu-cube-face)" stroke="#e9d5ff" stroke-width="1.15" stroke-linejoin="round"/>',
+      '<path d="M7.6 15.6L16 20L24.4 15.6" fill="none" stroke="#38bdf8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>',
+      '<path d="M7.6 20.2L16 24.6L24.4 20.2" fill="none" stroke="#fbbf24" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>',
+      '<circle cx="16" cy="11.2" r="1.6" fill="#fef08a"/>',
+    ].join(''),
+  ),
+
+  'map-open-fits': buildGlassIcon(
+    'map-open-fits',
+    PALETTES.amberGold,
+    [
+      '<linearGradient id="hsr-map-open-fits-folder" x1="0" y1="0" x2="1" y2="1">',
+      '<stop offset="0%" stop-color="#fde68a" stop-opacity="0.78"/>',
+      '<stop offset="100%" stop-color="#f97316" stop-opacity="0.52"/>',
+      '</linearGradient>',
+    ].join(''),
+    [
+      // Luminous open FITS sky-plate folder
+      '<path d="M7.2 10.6C7.2 9.4 8.2 8.4 9.4 8.4H13.6L15.4 10.4H22.6C23.8 10.4 24.8 11.4 24.8 12.6V21.2C24.8 22.4 23.8 23.4 22.6 23.4H9.4C8.2 23.4 7.2 22.4 7.2 21.2Z" fill="url(#hsr-map-open-fits-folder)" stroke="#fef3c7" stroke-width="1.15" stroke-linejoin="round"/>',
+      '<path d="M16 19.6V13.4M13.2 16L16 13.2L18.8 16" fill="none" stroke="#fffbeb" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>',
     ].join(''),
   ),
 };

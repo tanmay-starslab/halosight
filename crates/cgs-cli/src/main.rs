@@ -209,6 +209,69 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         status: bool,
     },
+    /// Run Dual-Engine msaexp JWST NIRSpec MSA spectroscopy & redshift template fitting.
+    Msaexp {
+        /// JWST NIRSpec grating/filter (prism_clear, g140m_f100lp, g235m_f170lp, g395m_f290lp).
+        #[arg(long, default_value = "prism_clear")]
+        grating: String,
+        /// Preset identifier (glass_z7_oiii, jades_gs_z14, gn_z11, ceers_z2_balmer, cosmos_z08_pa_alpha).
+        #[arg(long, default_value = "glass_z7_oiii")]
+        preset: String,
+        /// True redshift for synthetic NIRSpec MSA observation (0.05..=15.0).
+        #[arg(long, default_value_t = 7.20)]
+        redshift: f64,
+        /// Lower bound of redshift search grid (0.0..=14.9).
+        #[arg(long, default_value_t = 0.1)]
+        z_min: f64,
+        /// Upper bound of redshift search grid (0.1..=15.0).
+        #[arg(long, default_value_t = 15.0)]
+        z_max: f64,
+        /// Continuum SNR per pixel (2.0..=200.0).
+        #[arg(long, default_value_t = 18.0)]
+        snr: f64,
+        /// Nebular dust reddening E(B-V) in mag (0.0..=2.0).
+        #[arg(long, default_value_t = 0.12)]
+        dust_ebv: f64,
+        /// Emission-line strength scale factor (0.0..=10.0).
+        #[arg(long, default_value_t = 1.6)]
+        line_strength: f64,
+        /// Compact-source MSA shutter LSF scale factor (0.5..=2.5).
+        #[arg(long, default_value_t = 1.3)]
+        lsf_scale: f64,
+        /// Output full structured JSON result.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Run Dual-Engine pyigm IGM/CGM H I CDDF f(N_HI, X), cosmic incidence l(z), lambda_mfp(z), and CGM covering fraction.
+    Pyigm {
+        /// Preset ID (cos_halos_z02, kbss_z24, inoue14_igm_z3, worseck14_z45, quiescent_dla_z1).
+        #[arg(long, default_value = "kbss_z24")]
+        preset: String,
+        /// Optional CDDF model override (prochaska2014, inoue2014, double_power_law).
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional target redshift override z in [0.0, 6.5].
+        #[arg(short, long)]
+        redshift: Option<f64>,
+        /// Optional halo virial radius override R_vir in kpc [30, 600].
+        #[arg(long)]
+        r_vir_kpc: Option<f64>,
+        /// Optional CGM H I covering fraction threshold override log10(N_HI / cm^-2) [12, 21].
+        #[arg(long)]
+        log_nhi_threshold: Option<f64>,
+        /// Optional host galaxy population override (star_forming, quiescent, all).
+        #[arg(long)]
+        population: Option<String>,
+        /// Check local Dual-Engine Python pyigm bridge status and exit.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+        /// Output full JSON payload.
+        #[arg(long, default_value_t = false, conflicts_with = "python")]
+        json: bool,
+        /// Output canonical runnable Python pyigm script.
+        #[arg(long, default_value_t = false, conflicts_with = "json")]
+        python: bool,
+    },
     /// Solve spherical velocity-anisotropic phase-space-truncated equilibrium halos and sample N-body ICs (PIANISTpy).
     Pianistpy {
         /// Optional preset ID (mw_nfw_om, dwarf_hernquist_iso, cuspy_dehnen_cuddeford, cluster_plummer_tangential).
@@ -1266,6 +1329,172 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Commands::Msaexp {
+            grating,
+            preset,
+            redshift,
+            z_min,
+            z_max,
+            snr,
+            dust_ebv,
+            line_strength,
+            lsf_scale,
+            json,
+        } => {
+            let parsed_grating = cgs_core::msaexp_toolkit::NirspecGrating::from_str_loose(&grating)
+                .ok_or_else(|| {
+                    format!(
+                        "Unknown NIRSpec grating '{grating}'. Expected one of: prism_clear, g140m_f100lp, g235m_f170lp, g395m_f290lp"
+                    )
+                })?;
+            let req = cgs_core::msaexp_toolkit::MsaexpToolkitRequest {
+                preset_id: preset,
+                grating: parsed_grating,
+                true_redshift: redshift,
+                z_min,
+                z_max,
+                snr_continuum: snr,
+                dust_ebv,
+                line_strength,
+                lsf_scale,
+                ..Default::default()
+            };
+            let result = cgs_core::msaexp_toolkit::run_msaexp_toolkit(&req)
+                .map_err(|e| format!("msaexp error: {e}"))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!(
+                    "=== HaloSight msaexp JWST NIRSpec MSA ({}) ===",
+                    result.grating_label
+                );
+                println!(
+                    "z_spec = {:.4} +/- {:.4}  |  chi2_red = {:.2} (dof = {})  |  median R = {:.0}",
+                    result.z_spec, result.z_err, result.reduced_chi2, result.dof, result.median_lsf_r
+                );
+                if let (Some(ratio), Some(ebv)) = (result.balmer.ha_hb_ratio, result.balmer.ebv_mag) {
+                    println!(
+                        "Balmer decrement: H-alpha/H-beta = {:.2}  |  E(B-V) = {:.3} mag",
+                        ratio, ebv
+                    );
+                }
+                println!(
+                    "{:<12} {:>9} {:>9} {:>12} {:>7} {:>9}",
+                    "Line", "Rest(um)", "Obs(um)", "Flux(1e-18)", "SNR", "EW_r(A)"
+                );
+                for line in &result.lines {
+                    if !line.in_coverage {
+                        continue;
+                    }
+                    println!(
+                        "{:<12} {:>9.4} {:>9.4} {:>12.2} {:>7.1} {:>9.1}",
+                        line.label,
+                        line.rest_wave_um,
+                        line.obs_wave_um,
+                        line.flux_1e18_cgs,
+                        line.snr,
+                        line.ew_rest_angstrom
+                    );
+                }
+            }
+        }
+        Commands::Pyigm {
+            preset,
+            model,
+            redshift,
+            r_vir_kpc,
+            log_nhi_threshold,
+            population,
+            status,
+            json,
+            python,
+        } => {
+            if status {
+                let st = cgs_core::pyigm_toolkit::detect_local_pyigm_bridge();
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&st)
+                            .map_err(|e| format!("Failed to serialize pyigm status JSON: {e}"))?
+                    );
+                } else {
+                    println!(
+                        "HaloSight Dual-Engine pyigm Status: {} (bridge={})",
+                        st.status_summary, st.python_bridge_available
+                    );
+                }
+                return Ok(());
+            }
+
+            let mut req = cgs_core::pyigm_toolkit::pyigm_preset_request(&preset);
+            if let Some(model_str) = model {
+                req.cddf_model = match model_str.trim().to_ascii_lowercase().as_str() {
+                    "prochaska2014" | "p14" => cgs_core::pyigm_toolkit::CddfModel::Prochaska2014,
+                    "inoue2014" | "i14" => cgs_core::pyigm_toolkit::CddfModel::Inoue2014,
+                    "double_power_law" | "dpl" => {
+                        cgs_core::pyigm_toolkit::CddfModel::DoublePowerLaw
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unknown --model '{other}' (expected prochaska2014, inoue2014, or double_power_law)"
+                        )
+                        .into());
+                    }
+                };
+            }
+            if let Some(z) = redshift {
+                req.redshift = z;
+            }
+            if let Some(rvir) = r_vir_kpc {
+                req.r_vir_kpc = rvir;
+            }
+            if let Some(nth) = log_nhi_threshold {
+                req.log_nhi_threshold = nth;
+            }
+            if let Some(pop_str) = population {
+                req.galaxy_population = match pop_str.trim().to_ascii_lowercase().as_str() {
+                    "star_forming" | "sf" => {
+                        cgs_core::pyigm_toolkit::GalaxyPopulation::StarForming
+                    }
+                    "quiescent" | "q" => cgs_core::pyigm_toolkit::GalaxyPopulation::Quiescent,
+                    "all" => cgs_core::pyigm_toolkit::GalaxyPopulation::All,
+                    other => {
+                        return Err(format!(
+                            "Unknown --population '{other}' (expected star_forming, quiescent, or all)"
+                        )
+                        .into());
+                    }
+                };
+            }
+            let res = cgs_core::pyigm_toolkit::run_pyigm_toolkit(&req)?;
+            if python {
+                print!("{}", res.run_pyigm_py);
+            } else if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res)
+                        .map_err(|e| format!("Failed to serialize pyigm JSON: {e}"))?
+                );
+            } else {
+                let s = &res.summary;
+                println!(
+                    "HaloSight pyigm | Preset: {} | z = {:.2} | dX/dz = {:.3}",
+                    res.preset_id, s.redshift, s.dx_dz
+                );
+                println!(
+                    "  Incidence l(z): pLLS = {:.3} | LLS = {:.3} | DLA = {:.4} | Omega_HI = {:.3}e-3",
+                    s.l_z_plls, s.l_z_lls, s.l_z_dla, s.omega_hi_1e3
+                );
+                println!(
+                    "  Mean Free Path: Worseck+14 = {:.1} pMpc | CDDF-integrated = {:.1} pMpc",
+                    s.lambda_mfp_w14_pmpc, s.lambda_mfp_cddf_pmpc
+                );
+                println!(
+                    "  CGM Covering: f_c(0.5 R_vir) = {:.3} | f_c(1.0 R_vir) = {:.3} | R_50/R_vir = {:.2}",
+                    s.cgm_fc_at_0p5_rvir, s.cgm_fc_at_1p0_rvir, s.cgm_r50_rvir
+                );
+            }
+        }
         Commands::Pianistpy {
             preset,
             profile,
@@ -2029,8 +2258,102 @@ mod tests {
                 assert_eq!(conc_model.as_deref(), Some("diemer19"));
                 assert!(json);
             }
-            _ => panic!("Expected Halox subcommand"),
+
+    #[test]
+    fn test_msaexp_subcommand_parses_and_runs() {
+        let parsed = Cli::try_parse_from([
+            "cgs",
+            "msaexp",
+            "--grating",
+            "g235m_f170lp",
+            "--redshift",
+            "2.30",
+            "--z-min",
+            "1.5",
+            "--z-max",
+            "3.5",
+            "--json",
+        ])
+        .expect("cgs msaexp should parse");
+        match parsed.command {
+            Commands::Msaexp {
+                grating,
+                redshift,
+                z_min,
+                z_max,
+                json,
+                ..
+            } => {
+                assert_eq!(grating, "g235m_f170lp");
+                assert!((redshift - 2.30).abs() < 1e-9);
+                assert!((z_min - 1.5).abs() < 1e-9);
+                assert!((z_max - 3.5).abs() < 1e-9);
+                assert!(json);
+            }
+            _ => panic!("expected Commands::Msaexp"),
         }
+    }
+
+    #[test]
+    fn test_pyigm_subcommand_cli_parsing() {
+        let parsed = Cli::try_parse_from([
+            "cgs",
+            "pyigm",
+            "--model",
+            "inoue2014",
+            "--redshift",
+            "3.0",
+            "--r-vir-kpc",
+            "200",
+            "--log-nhi-threshold",
+            "17.2",
+            "--population",
+            "all",
+            "--json",
+        ])
+        .expect("cgs pyigm should parse cleanly");
+        match parsed.command {
+            Commands::Pyigm {
+                model,
+                redshift,
+                r_vir_kpc,
+                log_nhi_threshold,
+                population,
+                json,
+                ..
+            } => {
+                assert_eq!(model.as_deref(), Some("inoue2014"));
+                assert!((redshift.unwrap() - 3.0).abs() < 1e-9);
+                assert!((r_vir_kpc.unwrap() - 200.0).abs() < 1e-9);
+                assert!((log_nhi_threshold.unwrap() - 17.2).abs() < 1e-9);
+                assert_eq!(population.as_deref(), Some("all"));
+                assert!(json);
+            }
+            _ => panic!("expected Commands::Pyigm"),
+        }
+        let preset_only = Cli::try_parse_from(["cgs", "pyigm", "--preset", "inoue14_igm_z3"])
+            .expect("cgs pyigm --preset should parse cleanly");
+        match preset_only.command {
+            Commands::Pyigm {
+                preset,
+                model,
+                redshift,
+                r_vir_kpc,
+                log_nhi_threshold,
+                population,
+                ..
+            } => {
+                assert_eq!(preset, "inoue14_igm_z3");
+                assert!(model.is_none());
+                assert!(redshift.is_none());
+                assert!(r_vir_kpc.is_none());
+                assert!(log_nhi_threshold.is_none());
+                assert!(population.is_none());
+            }
+            _ => panic!("expected Commands::Pyigm"),
+        }
+        assert!(Cli::try_parse_from(["cgs", "pyigm", "--json", "--python"]).is_err());
+        assert!(Cli::try_parse_from(["cgs", "pyigm", "--status", "--json"]).is_ok());
     }
 
     #[test]

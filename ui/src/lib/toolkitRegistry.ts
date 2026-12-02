@@ -946,6 +946,67 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     ],
   },
   {
+    id: 'msaexp',
+    name: 'msaexp (JWST NIRSpec MSA)',
+    domain: 'synthetic-spectra',
+    domainLabel: 'JWST NIRSpec MSA Spectroscopy',
+    summary:
+      'JWST NIRSpec MSA PRISM/G140M/G235M/G395M optimal 1D extraction, wavelength-dependent LSF R(lambda), spline+line redshift fitting (z = 0 to 15), and Balmer decrement E(B-V).',
+    citation: 'Brammer (2022), Zenodo (gbrammer/msaexp); Jakobsen et al. (2022), A&A, 661, A80',
+    bibtex: `@software{Brammer2022msaexp,
+  author    = {Brammer, Gabriel},
+  title     = {msaexp: NIRSpec analysis tools},
+  year      = {2022},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.7299500},
+  url       = {https://github.com/gbrammer/msaexp}
+}`,
+    nativeEngineLabel: 'Instant Rust JWST NIRSpec MSA Core',
+    externalCodeName: 'msaexp (gbrammer/msaexp)',
+    installCmd: 'pip install msaexp astropy',
+    canonicalDeckFilename: 'run_msaexp.py',
+    supportsPopout: true,
+    deepLinkLabId: 'msaexp',
+    keywords: [
+      'msaexp',
+      'jwst',
+      'nirspec',
+      'msa',
+      'prism',
+      'g140m',
+      'g235m',
+      'g395m',
+      'redshift',
+      'z_spec',
+      'balmer',
+      'brammer',
+      'oiii',
+      'lya',
+      'pa-alpha',
+    ],
+  },
+  {
+    id: 'pyigm',
+    name: 'pyigm',
+    domain: 'absorption-lines',
+    domainLabel: 'IGM & CGM Statistics',
+    summary: 'H I column density distribution f(N_HI, X), cosmic incidence l(z) for pLLS/LLS/DLA, Worseck+14 mean free path, and radial CGM covering fraction.',
+    citation: 'Prochaska et al. (2017), pyigm/pyigm; Prochaska et al. (2014), MNRAS, 438, 476; Inoue et al. (2014), MNRAS, 442, 1805',
+    bibtex: `@misc{Prochaska2017pyigm,
+  author  = {Prochaska, J. Xavier and Tejos, Nicolas and Werk, Jessica K. and Burchett, Joseph N. and Fumagalli, Michele},
+  title   = {pyigm/pyigm: Software for the Analysis of the Intergalactic and Circumgalactic Medium},
+  year    = {2017},
+  doi     = {10.5281/zenodo.1045480}
+}`,
+    nativeEngineLabel: 'Instant Rust IGM/CGM CDDF & Covering Engine',
+    externalCodeName: 'pyigm (IGM / CGM)',
+    installCmd: 'pip install pyigm linetools astropy',
+    canonicalDeckFilename: 'run_pyigm.py',
+    supportsPopout: true,
+    deepLinkLabId: 'pyigm',
+    keywords: ['pyigm', 'igm', 'cgm', 'cddf', 'lls', 'plls', 'dla', 'mean free path', 'worseck', 'inoue', 'prochaska', 'cos-halos', 'covering fraction'],
+  },
+  {
     id: 'pianistpy',
     name: 'PIANISTpy',
     domain: 'dynamics',
@@ -1463,6 +1524,20 @@ export function generateCanonicalDeckPreview(
         `fit.fit(verbose=False)`,
       ].join('\n');
 
+    case 'pyigm':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import numpy as np`,
+        `from pyigm.fN.fnmodel import FNModel`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `fN_model = FNModel.default_model(use_mcmc=False)`,
+        `log_NHI = np.linspace(12.0, 22.0, 80)`,
+        `log_fN = fN_model.evaluate(log_NHI, ${z.toFixed(4)})`,
+        `l_lls = fN_model.calculate_lox(${z.toFixed(4)}, 17.2, 20.3)`,
+        `l_dla = fN_model.calculate_lox(${z.toFixed(4)}, 20.3, 22.5)`,
+        `lambda_mfp_w14 = 37.0 * ((1.0 + ${z.toFixed(4)}) / 5.0) ** (-5.4)`,
+      ].join('\n');
+
     case 'pyneb':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
@@ -1635,6 +1710,20 @@ export function generateCanonicalDeckPreview(
         `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
         `masses = jnp.logspace(10.0, 15.5, 64)`,
         `jac_s8 = jax.jacfwd(lambda s8: jnp.log(hx_hmf.dn_dlnm(masses, z=${z.toFixed(4)}, sigma8=s8)))(0.8111)`,
+      ].join('\n');
+
+    case 'msaexp':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import msaexp.spectrum`,
+        `# Target: ${target} | Scale: ${scale} | z_init=${z.toFixed(4)}`,
+        `spec, zgrid, chi2 = msaexp.spectrum.fit_redshift(`,
+        `    ${JSON.stringify(`${targetStem}_prism_clear_spec.fits`)},`,
+        `    z0=[0.1, 15.0],`,
+        `    nspline=6,`,
+        `    scale_disp=1.3,`,
+        `    is_prism=True,`,
+        `)`,
       ].join('\n');
 
     default:

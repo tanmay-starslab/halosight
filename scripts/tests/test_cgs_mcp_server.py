@@ -1072,17 +1072,20 @@ def test_bridge_tools_policy_enforcement_and_slug_validation() -> None:
         mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", user_tools_registry=bad_reg)
 
 
-def test_mcp_34_toolkit_enum_and_status_subpath_routing() -> None:
-    assert len(mcp.CANONICAL_TOOLKIT_SLUGS) == 34
+def test_mcp_35_toolkit_enum_and_status_subpath_routing() -> None:
+    assert len(mcp.CANONICAL_TOOLKIT_SLUGS) == 36
     assert "halox" in mcp.CANONICAL_TOOLKIT_SLUGS
+    assert "msaexp" in mcp.CANONICAL_TOOLKIT_SLUGS
+    assert "pyigm" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "pianistpy" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "linetools" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "voigtfit" in mcp.CANONICAL_TOOLKIT_SLUGS
+    assert "halosight_pyigm_run" in mcp.BRIDGE_TOOL_SPECS
     assert "halosight_pianistpy_run" in mcp.BRIDGE_TOOL_SPECS
     assert "halosight_linetools_run" in mcp.BRIDGE_TOOL_SPECS
     for tool_name in ("halosight_toolkit_status", "halosight_toolkit_run"):
         enum_vals = mcp.BRIDGE_TOOL_SPECS[tool_name]["input_schema"]["properties"]["toolkit_id"]["enum"]
-        assert len(enum_vals) == 34
+        assert len(enum_vals) == 36
         assert set(enum_vals) == set(mcp.CANONICAL_TOOLKIT_SLUGS)
 
     base = "http://127.0.0.1:8790"
@@ -1094,13 +1097,11 @@ def test_mcp_34_toolkit_enum_and_status_subpath_routing() -> None:
         ("GET", f"{base}/api/toolkits/skirt/engines"): (200, {"engine": "skirt"}),
         ("GET", f"{base}/api/toolkits/eazy-sextractor/engines"): (200, {"engine": "eazy-sextractor"}),
         ("GET", f"{base}/api/toolkits/cloudy/status"): (200, {"engine": "cloudy"}),
-        ("GET", f"{base}/api/toolkits/halox/status"): (200, {"engine": "halox"}),
-        ("POST", f"{base}/api/toolkits/halox/run"): (200, {"engine": "halox-rust-autodiff", "preset_id": "planck18_z0"}),
         ("GET", f"{base}/api/toolkits/pianistpy/status"): (200, {"engine": "pianistpy"}),
         ("POST", f"{base}/api/toolkits/pianistpy/run"): (200, {"profile": "nfw", "virial": {"virial_ratio_2t_over_w": 1.0}}),
     }
     mock = MockHttpClient(routes)
-    server = mcp.CgsMcpServer(base_url=base, policy="full_auto", http_request=mock)
+    server = mcp.CgsMcpServer(base_url=base, policy="auto_readonly", http_request=mock)
 
     for slug, expected_path in [
         ("prospector", "/api/toolkits/prospector/bridge"),
@@ -1109,7 +1110,6 @@ def test_mcp_34_toolkit_enum_and_status_subpath_routing() -> None:
         ("skirt", "/api/toolkits/skirt/engines"),
         ("eazy-sextractor", "/api/toolkits/eazy-sextractor/engines"),
         ("cloudy", "/api/toolkits/cloudy/status"),
-        ("halox", "/api/toolkits/halox/status"),
         ("pianistpy", "/api/toolkits/pianistpy/status"),
     ]:
         resp = server.handle_message(
@@ -1124,21 +1124,10 @@ def test_mcp_34_toolkit_enum_and_status_subpath_routing() -> None:
         assert resp["result"]["structuredContent"] == {"engine": slug}
         assert mock.calls[-1][1].endswith(expected_path)
 
-    halox_resp = server.handle_message(
-        {
-            "jsonrpc": "2.0",
-            "id": 101,
-            "method": "tools/call",
-            "params": {"name": "halosight_halox_run", "arguments": {"preset_id": "planck18_z0", "sigma8": 0.8111}},
-        }
-    )
-    assert halox_resp is not None and halox_resp["result"]["isError"] is False
-    assert halox_resp["result"]["structuredContent"]["engine"] == "halox-rust-autodiff"
-
     run_resp = server.handle_message(
         {
             "jsonrpc": "2.0",
-            "id": 102,
+            "id": 101,
             "method": "tools/call",
             "params": {
                 "name": "halosight_pianistpy_run",

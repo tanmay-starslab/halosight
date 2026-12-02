@@ -1028,6 +1028,8 @@ function bootstrap(): void {
   let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
   let openHaloxToolkit = (): void => {};
+  let openMsaexpToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openPyigmToolkit = (): void => {};
   let openPianistpyToolkit = (_opts?: { preset?: string }): void => {};
   let openLinetoolsToolkit = (_opts?: { popout?: boolean }): void => {};
   let openVoigtLab = (): void => {};
@@ -1590,6 +1592,24 @@ function bootstrap(): void {
     (m) =>
       new m.HaloxToolkitModal({
         onPopOut: () => popOutToolkit('halox'),
+      }),
+    lazyModalBase,
+  );
+  const msaexpToolkitModal = createLazyModal(
+    'msaexpToolkit',
+    () => import('./components/MsaexpToolkitModal'),
+    (m) =>
+      new m.MsaexpToolkitModal({
+        onPopOut: () => popOutToolkit('msaexp'),
+      }),
+    lazyModalBase,
+  );
+  const pyigmToolkitModal = createLazyModal(
+    'pyigmToolkit',
+    () => import('./components/PyigmToolkitModal'),
+    (m) =>
+      new m.PyigmToolkitModal({
+        onPopOut: () => popOutToolkit('pyigm'),
       }),
     lazyModalBase,
   );
@@ -3192,6 +3212,16 @@ function bootstrap(): void {
       case 'halox-jax':
         openHaloxToolkit();
         return true;
+      case 'msaexp':
+      case 'msaexp-toolkit':
+      case 'nirspec-msa':
+      case 'nirspec':
+        openMsaexpToolkit();
+        return true;
+      case 'pyigm':
+      case 'pyigm-toolkit':
+        openPyigmToolkit();
+        return true;
       case 'pianistpy':
       case 'pianistpy-toolkit':
       case 'pianistpy-studio':
@@ -4348,6 +4378,14 @@ function bootstrap(): void {
     void haloxToolkitModal.open();
   };
 
+  openMsaexpToolkit = (opts?: { popout?: boolean }) => {
+    void msaexpToolkitModal.open(opts);
+  };
+
+  openPyigmToolkit = () => {
+    void pyigmToolkitModal.open();
+  };
+
   openPianistpyToolkit = (opts?: { preset?: string }) => {
     void pianistpyToolkitModal.open(opts);
   };
@@ -5425,12 +5463,14 @@ function bootstrap(): void {
       onOpenEnzoGrackleToolkit: () => openEnzoGrackleToolkit(),
       onOpenGalfitToolkit: () => openGalfitToolkit(),
       onOpenGalpyToolkit: () => openGalpyToolkit(),
+      onOpenPyigmToolkit: () => openPyigmToolkit(),
       onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
       onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
       onOpenHaloxToolkit: () => openHaloxToolkit(),
       onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
       onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
       onOpenMesaToolkit: () => openMesaToolkit(),
+      onOpenMsaexpToolkit: () => openMsaexpToolkit(),
       onOpenPhoebeToolkit: () => openPhoebeToolkit(),
       onOpenPianistpyToolkit: () => openPianistpyToolkit(),
       onOpenPpxfToolkit: () => openPpxfToolkit(),
@@ -5538,6 +5578,8 @@ function bootstrap(): void {
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenHaloxToolkit: () => openHaloxToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
+    onOpenMsaexpToolkit: () => openMsaexpToolkit(),
+    onOpenPyigmToolkit: () => openPyigmToolkit(),
     onOpenPianistpyToolkit: () => openPianistpyToolkit(),
     onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
     onOpenScalingExplorer: () => openScalingExplorer(),
