@@ -105,8 +105,29 @@ export function initTips(doc = document) {
   }
   function hide() { clearTimeout(showT); clearTimeout(hideT); cur = null; how = ""; tip.classList.remove("on"); tip.hidden = true; }
 
+  const SKIP_TITLE = new Set(["IFRAME", "SCRIPT", "STYLE", "LINK", "HTML", "HEAD", "BODY"]);
+  const AUTO_TIP = "data-cgs-auto-tip";
+  const migrateTitle = el => {
+    if (!el || el.nodeType !== 1 || SKIP_TITLE.has(el.tagName.toUpperCase()) || !el.hasAttribute("title")) return;
+    const raw = (el.getAttribute("title") || "").trim();
+    const isAuto = el.getAttribute(AUTO_TIP) === "1";
+    el.removeAttribute("title");
+    if (raw) {
+      if (isAuto || !el.hasAttribute("data-tip")) {
+        el.setAttribute("data-tip", raw);
+        el.setAttribute(AUTO_TIP, "1");
+      }
+    } else if (isAuto) {
+      el.removeAttribute("data-tip");
+      el.removeAttribute(AUTO_TIP);
+    }
+  };
+  const migrateAncestors = el => { for (let c = el; c && c.nodeType === 1; c = c.parentElement) migrateTitle(c); };
+
   /* mouse */
+  doc.addEventListener("pointerenter", ev => { if (ev.target && ev.target.nodeType === 1) migrateAncestors(ev.target); }, true);
   doc.addEventListener("pointerover", ev => { if (ev.pointerType === "touch") return;
+    if (ev.target && ev.target.nodeType === 1) migrateAncestors(ev.target);
     const hit = tipFor(ev.target); if (!hit) { if (how === "mouse") hide(); return; }
     if (cur && cur.el === hit.el) return;
     clearTimeout(showT); if (how === "mouse") hide();
@@ -115,6 +136,7 @@ export function initTips(doc = document) {
     const to = ev.relatedTarget, hit = tipFor(ev.target); if (!hit) return;
     if (to && (hit.anchor.contains(to) || hit.el.contains(to))) return;
     clearTimeout(showT); if (how === "mouse" && cur && cur.el === hit.el) hide(); });
+  if (doc.documentElement) doc.documentElement.addEventListener("pointerleave", () => { if (how === "mouse") hide(); });
   doc.addEventListener("pointerdown", ev => { ptrAt = Date.now(); swallowUntil = 0; if (ev.pointerType !== "touch") hide(); }, true);   // a new press: the long press's click is gone
 
   /* keyboard */
@@ -148,17 +170,18 @@ export function initTips(doc = document) {
     const ids = (el.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean);
     if (!ids.includes(id)) el.setAttribute("aria-describedby", [...ids, id].join(" "));
   }
-  const scan = root => { if (root.nodeType !== 1) return; if (root.dataset.tip !== undefined) describe(root); for (const e of root.querySelectorAll("[data-tip]")) describe(e); };
+  const scan = root => { if (root.nodeType !== 1) return; migrateTitle(root); for (const e of root.querySelectorAll("[title]")) migrateTitle(e); if (root.dataset.tip !== undefined) describe(root); for (const e of root.querySelectorAll("[data-tip]")) describe(e); };
   scan(body);
   let queued = new Set(), raf = 0;
   new win.MutationObserver(ms => { let mine = true;
     for (const m of ms) { if (tip.contains(m.target) || sr.contains(m.target) || m.target === body && m.addedNodes.length && [...m.addedNodes].every(x => x === tip || x === sr)) continue;
+      if (m.type === "attributes" && m.attributeName === "title") migrateTitle(m.target);
       mine = false; if (m.type === "attributes") queued.add(m.target); else for (const x of m.addedNodes) queued.add(x); }
     if (mine) return;
     if (cur && !cur.el.isConnected) hide();
     else if (cur) { const t = cur.el.dataset.tip || ""; if (!t) hide(); else if (tip.textContent !== t) tip.textContent = t; }
     if (!raf) raf = win.requestAnimationFrame(() => { raf = 0; const q = queued; queued = new Set(); for (const x of q) if (x.isConnected) scan(x); });
-  }).observe(body, {subtree: true, childList: true, attributes: true, attributeFilter: ["data-tip"]});
+  }).observe(body, {subtree: true, childList: true, attributes: true, attributeFilter: ["data-tip", "title"]});
 
   API = {show: (el, mode = "focus") => show(tipFor(el), mode), hide, get current() { return cur ? cur.el : null; }, el: tip};
   win.tngTips = API;
