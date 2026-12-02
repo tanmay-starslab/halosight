@@ -44,8 +44,8 @@ const MIN_PHOTONS: usize = 100;
 const MAX_PHOTONS: usize = 20_000;
 const MIN_VORONOI_CELLS: usize = 32;
 const MAX_VORONOI_CELLS: usize = 2_048;
-const MAX_SCATTERINGS_PER_PHOTON: usize = 800;
-const MAX_CELL_STEPS_PER_PHOTON: usize = 2_000;
+const MAX_SCATTERINGS_PER_PHOTON: usize = 2_000;
+const MAX_CELL_STEPS_PER_PHOTON: usize = 4_000;
 const MAX_PRESET_ID_LEN: usize = 64;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -268,10 +268,12 @@ pub struct ThorVoronoiRadialBin {
 pub struct ThorDiagnostics {
     pub f_esc: f64,
     pub f_dust_absorbed: f64,
+    pub f_truncated: f64,
     pub f_direct_escape: f64,
     pub photons_launched: usize,
     pub photons_escaped: usize,
     pub photons_dust_absorbed: usize,
+    pub photons_truncated: usize,
     pub mean_scatterings: f64,
     pub median_scatterings: f64,
     pub max_scatterings: usize,
@@ -444,6 +446,37 @@ pub fn thor_presets() -> Vec<ThorPreset> {
             },
         },
     ]
+}
+
+/// Resolve a partial JSON request payload by expanding any matching curated `preset_id`
+/// first, then overlaying explicitly supplied fields on top of that preset.
+pub fn resolve_thor_request_json(raw: &serde_json::Value) -> Result<ThorToolkitRequest, String> {
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| "THOR request payload must be a JSON object".to_string())?;
+
+    let base_req = match obj.get("preset_id") {
+        Some(serde_json::Value::String(pid)) => thor_presets()
+            .into_iter()
+            .find(|p| p.id == *pid)
+            .map(|p| p.request)
+            .unwrap_or_default(),
+        Some(_) => return Err("preset_id must be a string".to_string()),
+        None => ThorToolkitRequest::default(),
+    };
+
+    let mut merged = serde_json::to_value(&base_req)
+        .map_err(|e| format!("Failed to serialize base THOR preset: {e}"))?;
+    let merged_obj = merged
+        .as_object_mut()
+        .ok_or_else(|| "Internal error: base THOR request is not a JSON object".to_string())?;
+
+    for (k, v) in obj {
+        merged_obj.insert(k.clone(), v.clone());
+    }
+
+    serde_json::from_value::<ThorToolkitRequest>(merged)
+        .map_err(|e| format!("Invalid THOR request payload: {e}"))
 }
 
 /// Validate request parameters strictly (reject NaN/Inf, out-of-bounds, and unsafe preset IDs).
@@ -637,7 +670,6 @@ impl VoronoiHaloMesh {
             let count = base_per_shell + usize::from(s < remainder);
             let r_lo = r_in + (s as f64) * dr_shell;
             let r_hi = r_lo + dr_shell;
-            let r_mid = 0.5 * (r_lo + r_hi);
             let shell_vol = (4.0 / 3.0) * PI * (r_hi.powi(3) - r_lo.powi(3));
             let cell_vol = shell_vol / (count.max(1) as f64);
             let cell_rad = ((3.0 * cell_vol) / (4.0 * PI)).cbrt().max(0.05);
@@ -666,7 +698,7 @@ impl VoronoiHaloMesh {
 
                 cells.push(VoronoiCell {
                     pos,
-                    r_kpc: r_mid.max(r_site),
+                    r_kpc: r_site,
                     cell_radius_kpc: cell_rad,
                     n_ion_cm3,
                     v_rad_kms,
@@ -764,6 +796,7 @@ fn eval_velocity_profile(req: &ThorToolkitRequest, r_kpc: f64) -> f64 {
 struct PhotonOutcome {
     escaped: bool,
     dust_absorbed: bool,
+    truncated: bool,
     v_emergent_kms: f64,
     v_intrinsic_kms: f64,
     r_proj_kpc: f64,
@@ -883,6 +916,7 @@ fn trace_photon_packet(
             return PhotonOutcome {
                 escaped: true,
                 dust_absorbed: false,
+                truncated: false,
                 v_emergent_kms: v_emergent,
                 v_intrinsic_kms: v_intrinsic,
                 r_proj_kpc: r_proj,
@@ -976,6 +1010,7 @@ fn trace_photon_packet(
                 return PhotonOutcome {
                     escaped: false,
                     dust_absorbed: true,
+                    truncated: false,
                     v_emergent_kms: -x_lab * b_doppler_kms,
                     v_intrinsic_kms: v_intrinsic,
                     r_proj_kpc: r_proj,
@@ -1036,24 +1071,21 @@ fn trace_photon_packet(
         }
     }
 
-    // Photon hit scattering/step cap -> escape at current frequency/position to keep finite stats
+    // Photon hit scattering or cell-step cap while still inside the halo:
+    // mark as truncated/unconverged rather than falsely counting it as escaped.
     let v_emergent = -x_lab * b_doppler_kms;
     let r_proj = (last_pos[0] * last_pos[0] + last_pos[1] * last_pos[1]).sqrt();
-    let is_blue_emergent = if spec.secondary.is_some() {
-        v_emergent < 0.5 * (-x_doublet_sep * b_doppler_kms)
-    } else {
-        v_emergent < 0.0
-    };
     PhotonOutcome {
-        escaped: true,
+        escaped: false,
         dust_absorbed: false,
+        truncated: true,
         v_emergent_kms: v_emergent,
         v_intrinsic_kms: v_intrinsic,
         r_proj_kpc: r_proj,
         scatterings,
         skipped_core_events,
         cells_traversed,
-        is_blue_doublet_emergent: is_blue_emergent,
+        is_blue_doublet_emergent: false,
     }
 }
 
@@ -1148,6 +1180,7 @@ pub fn run_thor_toolkit(req: &ThorToolkitRequest) -> Result<ThorToolkitResult, S
     let n_launched = outcomes.len();
     let mut n_escaped = 0usize;
     let mut n_dust = 0usize;
+    let mut n_truncated = 0usize;
     let mut n_direct = 0usize;
     let mut total_scat = 0u64;
     let mut max_scat = 0usize;
@@ -1171,6 +1204,9 @@ pub fn run_thor_toolkit(req: &ThorToolkitRequest) -> Result<ThorToolkitResult, S
         }
         if o.dust_absorbed {
             n_dust += 1;
+        }
+        if o.truncated {
+            n_truncated += 1;
         }
         total_scat += o.scatterings as u64;
         max_scat = max_scat.max(o.scatterings);
@@ -1350,15 +1386,18 @@ pub fn run_thor_toolkit(req: &ThorToolkitRequest) -> Result<ThorToolkitResult, S
 
     let f_esc = (n_escaped as f64) / (n_launched.max(1) as f64);
     let f_dust_absorbed = (n_dust as f64) / (n_launched.max(1) as f64);
+    let f_truncated = (n_truncated as f64) / (n_launched.max(1) as f64);
     let f_direct_escape = (n_direct as f64) / (n_launched.max(1) as f64);
 
     let diagnostics = ThorDiagnostics {
         f_esc,
         f_dust_absorbed,
+        f_truncated,
         f_direct_escape,
         photons_launched: n_launched,
         photons_escaped: n_escaped,
         photons_dust_absorbed: n_dust,
+        photons_truncated: n_truncated,
         mean_scatterings,
         median_scatterings,
         max_scatterings: max_scat,
@@ -1427,6 +1466,10 @@ fn estimate_sb_scale_length(bins: &[ThorSbBin], r_outer_kpc: f64) -> f64 {
 
 /// Generate a reproducible canonical Python / THOR configuration & analysis script.
 pub fn build_thor_python_script(req: &ThorToolkitRequest) -> String {
+    let x_crit_py = match req.x_crit_override {
+        Some(xc) => format!("{xc:.3}"),
+        None => "None".to_string(),
+    };
     format!(
         r#"#!/usr/bin/env python3
 """Canonical THOR Voronoi MCRT configuration & post-processing script
@@ -1438,7 +1481,7 @@ import numpy as np
 
 THOR_CONFIG = {{
     "preset_id": "{preset}",
-    "resonant_line": "{line}",
+    "line": "{line}",
     "log10_column_density_cm2": {log_n:.3},
     "temperature_k": {temp:.1},
     "v_turb_kms": {vturb:.2},
@@ -1455,6 +1498,7 @@ THOR_CONFIG = {{
     "n_voronoi_cells": {ncells},
     "n_photons": {nphot},
     "core_skipping": {cskip},
+    "x_crit_override": {xcrit},
     "seed": {seed},
 }}
 
@@ -1484,6 +1528,7 @@ if __name__ == "__main__":
         ncells = req.n_voronoi_cells,
         nphot = req.n_photons,
         cskip = if req.core_skipping { "True" } else { "False" },
+        xcrit = x_crit_py,
         seed = req.seed,
     )
 }
@@ -1618,8 +1663,13 @@ mod tests {
         assert_eq!(res.toolkit_id, "thor");
         assert!(res.diagnostics.f_esc > 0.0 && res.diagnostics.f_esc <= 1.0);
         assert!(
-            (res.diagnostics.f_esc + res.diagnostics.f_dust_absorbed - 1.0).abs() < 1.0e-6,
-            "f_esc + f_dust_absorbed must sum to 1"
+            (res.diagnostics.f_esc
+                + res.diagnostics.f_dust_absorbed
+                + res.diagnostics.f_truncated
+                - 1.0)
+                .abs()
+                < 1.0e-6,
+            "f_esc + f_dust_absorbed + f_truncated must sum to 1"
         );
         assert!(
             res.diagnostics.asymmetry_index > 0.05,
@@ -1746,7 +1796,79 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert!((low_dust.diagnostics.f_esc - 1.0).abs() < 1.0e-6);
+        assert!((low_dust.diagnostics.f_esc + low_dust.diagnostics.f_truncated - 1.0).abs() < 1.0e-6);
+        assert!(low_dust.diagnostics.f_esc > 0.9);
         assert!(high_dust.diagnostics.f_esc < low_dust.diagnostics.f_esc);
+    }
+
+    #[test]
+    fn thor_capped_packets_are_marked_truncated_not_escaped() {
+        // Extremely optically thick static halo with core-skipping disabled forces
+        // packets to hit the scattering/step cap; they must be reported as truncated
+        // rather than falsely inflating f_esc, spectrum, or SB(r).
+        let req = ThorToolkitRequest {
+            preset_id: "lya_static_neufeld".to_string(),
+            line: ThorResonantLine::Lya,
+            log10_column_density_cm2: 22.0,
+            v_exp_kms: 0.0,
+            tau_dust: 0.0,
+            core_skipping: false,
+            n_voronoi_cells: 64,
+            n_photons: 200,
+            seed: 42,
+            ..Default::default()
+        };
+        let res = run_thor_toolkit(&req).expect("optically thick run should succeed");
+        let d = &res.diagnostics;
+        assert!(
+            d.photons_truncated > 0,
+            "expected truncated packets when core skipping is disabled at logN=22"
+        );
+        assert_eq!(
+            d.photons_escaped + d.photons_dust_absorbed + d.photons_truncated,
+            d.photons_launched
+        );
+        assert!(
+            (d.f_esc + d.f_dust_absorbed + d.f_truncated - 1.0).abs() < 1.0e-6,
+            "outcome fractions must conserve total photon count"
+        );
+        let sb_escaped_sum: usize = res.sb_profile.iter().map(|b| b.escaped_photons).sum();
+        assert_eq!(
+            sb_escaped_sum, d.photons_escaped,
+            "SB profile must only include truly escaped photons, not truncated packets"
+        );
+    }
+
+    #[test]
+    fn thor_resolve_request_expands_curated_preset_before_overrides() {
+        let raw = serde_json::json!({ "preset_id": "civ_highz_cgm" });
+        let resolved = resolve_thor_request_json(&raw).expect("preset should resolve");
+        assert_eq!(resolved.preset_id, "civ_highz_cgm");
+        assert_eq!(resolved.line, ThorResonantLine::Civ);
+        assert!((resolved.log10_column_density_cm2 - 14.5).abs() < 1.0e-9);
+        assert!((resolved.v_exp_kms - 120.0).abs() < 1.0e-9);
+        assert_eq!(resolved.velocity_profile, ThorVelocityProfile::LinearHubble);
+
+        let raw_override = serde_json::json!({
+            "preset_id": "civ_highz_cgm",
+            "v_exp_kms": 240.0
+        });
+        let overridden =
+            resolve_thor_request_json(&raw_override).expect("preset with override should resolve");
+        assert_eq!(overridden.line, ThorResonantLine::Civ);
+        assert!((overridden.log10_column_density_cm2 - 14.5).abs() < 1.0e-9);
+        assert!((overridden.v_exp_kms - 240.0).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn thor_python_script_uses_api_line_field() {
+        let req = thor_presets()
+            .into_iter()
+            .find(|p| p.id == "civ_highz_cgm")
+            .unwrap()
+            .request;
+        let py = build_thor_python_script(&req);
+        assert!(py.contains("\"line\": \"civ\""));
+        assert!(!py.contains("\"resonant_line\""));
     }
 }

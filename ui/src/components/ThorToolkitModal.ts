@@ -3,6 +3,7 @@ import { API_BASE } from '../api/client';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
+import { UI_MONO } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
 
 export type ThorResonantLine = 'lya' | 'mgii' | 'civ';
@@ -61,10 +62,12 @@ export interface ThorVoronoiRadialBin {
 export interface ThorDiagnostics {
   f_esc: number;
   f_dust_absorbed: number;
+  f_truncated: number;
   f_direct_escape: number;
   photons_launched: number;
   photons_escaped: number;
   photons_dust_absorbed: number;
+  photons_truncated: number;
   mean_scatterings: number;
   median_scatterings: number;
   max_scatterings: number;
@@ -186,7 +189,7 @@ export class ThorToolkitModal {
   private status: ThorBridgeStatus | null = null;
   private result: ThorToolkitResult | null = null;
   private presets: ThorPreset[] = [];
-  private loading = false;
+  private runAbortController: AbortController | null = null;
   private errorMsg: string | null = null;
   private activeDiagTab: 'summary' | 'voronoi' | 'script' = 'summary';
   private resizeObservers: ResizeObserver[] = [];
@@ -202,9 +205,6 @@ export class ThorToolkitModal {
 
   public open(options?: { popout?: boolean; presetId?: string | null }): void {
     this.isPopout = Boolean(options?.popout);
-    if (options?.presetId) {
-      this.req.preset_id = options.presetId;
-    }
     this.previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.el.hidden = false;
     this.el.setAttribute('aria-hidden', 'false');
@@ -214,7 +214,11 @@ export class ThorToolkitModal {
     const closeBtn = this.el.querySelector<HTMLElement>('[data-thor-close]');
     closeBtn?.focus();
     void this.fetchStatus();
-    void this.runSimulation();
+    if (options?.presetId) {
+      this.applyPreset(options.presetId);
+    } else {
+      void this.runSimulation();
+    }
   }
 
   public close(opts?: { silent?: boolean }): void {
@@ -230,6 +234,8 @@ export class ThorToolkitModal {
   }
 
   public destroy(): void {
+    this.runAbortController?.abort();
+    this.runAbortController = null;
     for (const ro of this.resizeObservers) {
       ro.disconnect();
     }
@@ -415,7 +421,7 @@ export class ThorToolkitModal {
         color: var(--text-secondary, #cbd5e1);
       }
       .thor-field-val {
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-family: var(--font-mono);
         font-size: 12px;
         font-weight: 600;
         color: var(--text-primary, #f8fafc);
@@ -467,7 +473,7 @@ export class ThorToolkitModal {
       .thor-kpi-value {
         font-size: 16px;
         font-weight: 700;
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-family: var(--font-mono);
         color: var(--text-primary, #f8fafc);
       }
       .thor-canvas-grid {
@@ -530,7 +536,7 @@ export class ThorToolkitModal {
         width: 100%;
         border-collapse: collapse;
         font-size: 12px;
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-family: var(--font-mono);
       }
       .thor-table th, .thor-table td {
         text-align: left;
@@ -881,7 +887,7 @@ export class ThorToolkitModal {
     } else {
       this.req.preset_id = presetId;
       if (presetId === 'lya_infalling_halo') {
-        this.req = { ...THOR_DEFAULT_REQUEST, preset_id: presetId, v_exp_kms: -150, log10_column_density_cm2: 19.0, tau_dust: 0.15, velocity_profile: 'linear_hubble', seed: 108 };
+        this.req = { ...THOR_DEFAULT_REQUEST, preset_id: presetId, v_exp_kms: -150, log10_column_density_cm2: 19.8, tau_dust: 0.15, velocity_profile: 'linear_hubble', seed: 108 };
       } else if (presetId === 'lya_static_neufeld') {
         this.req = { ...THOR_DEFAULT_REQUEST, preset_id: presetId, v_exp_kms: 0, log10_column_density_cm2: 19.5, tau_dust: 0.10, seed: 7 };
       } else if (presetId === 'mgii_galactic_wind') {
@@ -979,8 +985,9 @@ export class ThorToolkitModal {
   }
 
   private async runSimulation(): Promise<void> {
-    if (this.loading) return;
-    this.loading = true;
+    this.runAbortController?.abort();
+    const controller = new AbortController();
+    this.runAbortController = controller;
     this.errorMsg = null;
     this.renderError();
     const runBtn = this.el?.querySelector<HTMLButtonElement>('[data-thor-run]');
@@ -994,12 +1001,14 @@ export class ThorToolkitModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.req),
+        signal: controller.signal,
       });
       if (!resp.ok) {
         const errPayload = (await resp.json().catch(() => ({}))) as { error?: string };
         throw new Error(errPayload.error || `HTTP ${resp.status}`);
       }
       const data = (await resp.json()) as ThorToolkitResult;
+      if (this.runAbortController !== controller) return;
       this.result = data;
       if (Array.isArray(data.presets) && data.presets.length > 0) {
         this.presets = data.presets;
@@ -1009,13 +1018,15 @@ export class ThorToolkitModal {
       this.drawSpectrumCanvas();
       this.drawSbCanvas();
     } catch (err) {
+      if (controller.signal.aborted) return;
       this.errorMsg = err instanceof Error ? err.message : 'Failed to run THOR MCRT simulation';
       this.renderError();
     } finally {
-      this.loading = false;
-      if (runBtn) {
-        runBtn.disabled = false;
-        runBtn.textContent = 'Run Voronoi MCRT';
+      if (this.runAbortController === controller) {
+        if (runBtn) {
+          runBtn.disabled = false;
+          runBtn.textContent = 'Run Voronoi MCRT';
+        }
       }
     }
   }
@@ -1090,6 +1101,10 @@ export class ThorToolkitModal {
         d.doublet_ratio_blue_red !== null
           ? `<tr><td>Doublet Flux Ratio (Blue / Red)</td><td>${d.doublet_ratio_blue_red.toFixed(3)}</td></tr>`
           : '';
+      const truncatedRow =
+        d.photons_truncated > 0
+          ? `<tr><td>Truncated (Unconverged) Packets</td><td>${d.photons_truncated} (${(d.f_truncated * 100).toFixed(2)}%)</td></tr>`
+          : '';
       body.innerHTML = `
         <table class="thor-table">
           <thead>
@@ -1103,6 +1118,7 @@ export class ThorToolkitModal {
             <tr><td>Blue / Red Flux Ratio</td><td>${d.blue_to_red_flux_ratio.toFixed(3)}</td></tr>
             <tr><td>Spectral Asymmetry (R − B) / (R + B)</td><td>${d.asymmetry_index >= 0 ? '+' : ''}${d.asymmetry_index.toFixed(3)}</td></tr>
             ${doubletRow}
+            ${truncatedRow}
             <tr><td>Direct Escape Fraction (0 scatt.)</td><td>${(d.f_direct_escape * 100).toFixed(2)}%</td></tr>
             <tr><td>Mean Voronoi Cells Traversed</td><td>${d.mean_voronoi_cells_traversed.toFixed(1)} (⟨r_cell⟩ = ${d.mean_voronoi_cell_radius_kpc.toFixed(2)} kpc)</td></tr>
             <tr><td>Engine Runtime</td><td>${d.runtime_ms.toFixed(1)} ms</td></tr>
@@ -1272,7 +1288,7 @@ export class ThorToolkitModal {
     ctx.strokeRect(padL, padT, pw, ph);
 
     ctx.fillStyle = pal.text;
-    ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.font = `11px ${UI_MONO}`;
     ctx.textAlign = 'center';
     for (let i = 0; i <= 4; i++) {
       const v = vMin + (i / 4) * (vMax - vMin);
@@ -1365,7 +1381,7 @@ export class ThorToolkitModal {
     ctx.strokeRect(padL, padT, pw, ph);
 
     ctx.fillStyle = pal.text;
-    ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.font = `11px ${UI_MONO}`;
     ctx.textAlign = 'center';
     for (let i = 0; i <= 4; i++) {
       const r = (i / 4) * rMax;

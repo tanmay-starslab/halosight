@@ -13,7 +13,7 @@ use axum::{
     Json,
 };
 use cgs_core::thor_toolkit::{
-    detect_local_thor_bridge, run_thor_toolkit, ThorToolkitRequest, ThorToolkitResult,
+    detect_local_thor_bridge, resolve_thor_request_json, run_thor_toolkit, ThorToolkitResult,
 };
 
 /// `GET /api/toolkits/thor/status`
@@ -30,7 +30,17 @@ pub async fn thor_status_handler() -> Response {
 }
 
 /// `POST /api/toolkits/thor/run`
-pub async fn thor_run_handler(Json(req): Json<ThorToolkitRequest>) -> Response {
+pub async fn thor_run_handler(Json(raw): Json<serde_json::Value>) -> Response {
+    let req = match resolve_thor_request_json(&raw) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
     let res = tokio::task::spawn_blocking(move || -> Result<ThorToolkitResult, String> {
         run_thor_toolkit(&req)
     })
@@ -106,8 +116,30 @@ mod tests {
         assert!(val["run_thor_py"]
             .as_str()
             .unwrap()
-            .contains("THOR_CONFIG"));
+            .contains("\"line\": \"lya\""));
         assert!(val["bibtex"].as_str().unwrap().contains("Byrohl2023THOR"));
+
+        // 1b. Curated preset-only payload must expand the preset's line & physics parameters
+        let civ_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/thor/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "preset_id": "civ_highz_cgm", "n_photons": 200, "n_voronoi_cells": 64 })
+                    .to_string(),
+            ))
+            .unwrap();
+        let civ_resp = app.clone().oneshot(civ_req).await.unwrap();
+        assert_eq!(civ_resp.status(), StatusCode::OK);
+        let civ_bytes = civ_resp.into_body().collect().await.unwrap().to_bytes();
+        let civ_val: serde_json::Value = serde_json::from_slice(&civ_bytes).unwrap();
+        assert_eq!(civ_val["preset_id"], "civ_highz_cgm");
+        assert_eq!(civ_val["line"], "civ");
+        assert!((civ_val["request"]["log10_column_density_cm2"].as_f64().unwrap() - 14.5).abs() < 1e-6);
+        assert!(civ_val["run_thor_py"]
+            .as_str()
+            .unwrap()
+            .contains("\"line\": \"civ\""));
 
         // 2. Invalid out-of-bounds and unsafe preset_id must return 400 BAD_REQUEST
         for invalid_body in [

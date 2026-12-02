@@ -77,10 +77,12 @@ describe('Dual-Engine THOR Voronoi MCRT Toolkit UI', () => {
       diagnostics: {
         f_esc: 0.72,
         f_dust_absorbed: 0.28,
+        f_truncated: 0.0,
         f_direct_escape: 0.01,
         photons_launched: 1000,
         photons_escaped: 720,
         photons_dust_absorbed: 280,
+        photons_truncated: 0,
         mean_scatterings: 24.5,
         median_scatterings: 19.0,
         max_scatterings: 120,
