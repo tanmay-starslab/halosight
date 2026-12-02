@@ -1,0 +1,2322 @@
+//! Phase A2: Universal Async Upstream Job Runner, Safe Local Data Browser &
+//! Live Python Method Introspector.
+//!
+//! Routes wired in `crates/cgs-server/src/lib.rs`:
+//! - `POST /api/upstream/run` — start an async, bounded, cancellation-safe job
+//! - `GET  /api/upstream/jobs` — list recent/active jobs
+//! - `GET  /api/upstream/jobs/{id}` — inspect job status, progress, log tails, artifacts
+//! - `POST /api/upstream/jobs/{id}/cancel` — cleanly terminate a queued/running job
+//! - `GET  /api/upstream/inspect?module=<pkg>&symbol=<optional>` — live Python introspection
+//! - `GET  /api/upstream/browse?dir=<optional>` — confined local dataset browser
+
+use axum::{
+    extract::{Path as AxumPath, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex, RwLock,
+};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+use tokio::sync::{Notify, Semaphore};
+
+use crate::{resolve_python_executable, security, AppState};
+
+/// Maximum concurrently executing upstream Python jobs.
+pub const MAX_CONCURRENT_UPSTREAM_JOBS: usize = 4;
+/// Maximum stored job records in memory (oldest terminal jobs evicted first).
+pub const MAX_STORED_UPSTREAM_JOBS: usize = 128;
+/// Maximum retained tail bytes per stream (stdout / stderr) per job.
+pub const MAX_JOB_LOG_BYTES: usize = 64 * 1024;
+/// Maximum serialized kwargs JSON size accepted by `POST /api/upstream/run`.
+pub const MAX_KWARGS_JSON_BYTES: usize = 64 * 1024;
+/// Default job wall-clock timeout in seconds.
+pub const DEFAULT_JOB_TIMEOUT_SECS: u64 = 300;
+/// Maximum allowed job wall-clock timeout in seconds.
+pub const MAX_JOB_TIMEOUT_SECS: u64 = 3600;
+/// Maximum wall-clock timeout for `GET /api/upstream/inspect`.
+pub const INSPECT_TIMEOUT_SECS: u64 = 15;
+/// Maximum stdout bytes read from `scripts/cgs_upstream_inspect.py` during inspect.
+pub const MAX_INSPECT_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum directory entries returned by `GET /api/upstream/browse`.
+pub const MAX_BROWSE_ENTRIES: usize = 500;
+/// Maximum artifact file paths collected per job output directory.
+pub const MAX_JOB_ARTIFACTS: usize = 64;
+/// Maximum length for module or symbol identifier strings.
+const MAX_IDENTIFIER_LEN: usize = 128;
+
+/// Strict top-level Python module allowlist matching HaloSight's 46 upstream toolkits.
+/// Kept in exact parity with `scripts/cgs_upstream_inspect.py`.
+pub const ALLOWED_UPSTREAM_MODULES: &[&str] = &[
+    "VoigtFit",
+    "agama",
+    "astrocook",
+    "athena_read",
+    "bagpipes",
+    "camb",
+    "classy",
+    "colossus",
+    "colt",
+    "despotic",
+    "diffstar",
+    "dsps",
+    "dynesty",
+    "eazy",
+    "emcee",
+    "fire_studio",
+    "firefly",
+    "fsps",
+    "gala",
+    "galapy",
+    "galax",
+    "galfit",
+    "galpy",
+    "gizmo_analysis",
+    "grizli",
+    "halo_analysis",
+    "halomod",
+    "halotools",
+    "halox",
+    "hmf",
+    "illustris_python",
+    "lenstronomy",
+    "linetools",
+    "mesa_reader",
+    "msaexp",
+    "osyris",
+    "pcigale",
+    "phoebe",
+    "photutils",
+    "pianistpy",
+    "powderday",
+    "ppxf",
+    "prospect",
+    "prospector",
+    "pts",
+    "pyCloudy",
+    "pyPLUTO",
+    "py_mesa_reader",
+    "pycloudy",
+    "pygrackle",
+    "pyigm",
+    "pymses",
+    "pynbody",
+    "pyneb",
+    "pyradex",
+    "radmc3dPy",
+    "rascas",
+    "rbcodes",
+    "rebound",
+    "rockstar",
+    "salsa",
+    "sedpy",
+    "sep",
+    "sherpa",
+    "smart",
+    "spectralradex",
+    "statmorph",
+    "swiftsimio",
+    "tangos",
+    "temet",
+    "thor",
+    "trident",
+    "unxt",
+    "velociraptor",
+    "voigtfit",
+    "vpfit",
+    "xspec",
+    "yt",
+    "ytree",
+];
+
+/// Supported observational & simulation file extensions for `/api/upstream/browse`.
+const BROWSE_FILE_EXTENSIONS: &[&str] = &["h5", "hdf5", "fits", "fit", "csv", "dat", "txt"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamJobStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl UpstreamJobStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpstreamJobSnapshot {
+    pub job_id: String,
+    pub module: String,
+    pub method: String,
+    pub status: UpstreamJobStatus,
+    pub progress: f32,
+    pub stdout_tail: String,
+    pub stderr_tail: String,
+    pub elapsed_ms: u64,
+    pub exit_code: Option<i32>,
+    pub error: Option<String>,
+    pub dataset_path: Option<String>,
+    pub artifacts: Vec<String>,
+    pub created_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+}
+
+struct UpstreamJobRecord {
+    job_id: String,
+    module: String,
+    method: String,
+    status: UpstreamJobStatus,
+    progress: f32,
+    stdout_tail: String,
+    stderr_tail: String,
+    started_instant: Instant,
+    final_elapsed_ms: Option<u64>,
+    exit_code: Option<i32>,
+    error: Option<String>,
+    dataset_path: Option<String>,
+    artifacts: Vec<String>,
+    created_at_ms: u64,
+    finished_at_ms: Option<u64>,
+    cancel_requested: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+}
+
+impl UpstreamJobRecord {
+    fn snapshot(&self) -> UpstreamJobSnapshot {
+        let elapsed_ms = self
+            .final_elapsed_ms
+            .unwrap_or_else(|| self.started_instant.elapsed().as_millis() as u64);
+        UpstreamJobSnapshot {
+            job_id: self.job_id.clone(),
+            module: self.module.clone(),
+            method: self.method.clone(),
+            status: self.status,
+            progress: self.progress,
+            stdout_tail: self.stdout_tail.clone(),
+            stderr_tail: self.stderr_tail.clone(),
+            elapsed_ms,
+            exit_code: self.exit_code,
+            error: self.error.clone(),
+            dataset_path: self.dataset_path.clone(),
+            artifacts: self.artifacts.clone(),
+            created_at_ms: self.created_at_ms,
+            finished_at_ms: self.finished_at_ms,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct UpstreamRunnerState {
+    jobs: Arc<RwLock<HashMap<String, UpstreamJobRecord>>>,
+    job_order: Arc<Mutex<VecDeque<String>>>,
+    concurrency_sem: Arc<Semaphore>,
+    next_job_seq: Arc<AtomicU64>,
+    artifacts_root: PathBuf,
+    /// Optional script override (used by unit tests for deterministic execution/cancellation).
+    script_override: Arc<RwLock<Option<PathBuf>>>,
+}
+
+impl UpstreamRunnerState {
+    pub fn new(cache_dir: PathBuf) -> Self {
+        Self {
+            jobs: Arc::new(RwLock::new(HashMap::new())),
+            job_order: Arc::new(Mutex::new(VecDeque::new())),
+            concurrency_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_UPSTREAM_JOBS)),
+            next_job_seq: Arc::new(AtomicU64::new(1)),
+            artifacts_root: cache_dir.join("upstream_jobs"),
+            script_override: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_script_override(&self, path: Option<PathBuf>) {
+        if let Ok(mut guard) = self.script_override.write() {
+            *guard = path;
+        }
+    }
+
+    fn next_job_id(&self) -> String {
+        let seq = self.next_job_seq.fetch_add(1, Ordering::Relaxed);
+        let ts = now_epoch_ms();
+        format!("upjob-{ts}-{seq}")
+    }
+
+    fn insert_job(&self, record: UpstreamJobRecord) {
+        let job_id = record.job_id.clone();
+        if let Ok(mut jobs) = self.jobs.write() {
+            jobs.insert(job_id.clone(), record);
+        }
+        if let Ok(mut order) = self.job_order.lock() {
+            order.push_back(job_id);
+            while order.len() > MAX_STORED_UPSTREAM_JOBS {
+                // Evict the oldest terminal job if available; otherwise leave active jobs intact.
+                let evict_idx = {
+                    let jobs_guard = self.jobs.read().ok();
+                    order.iter().position(|id| {
+                        jobs_guard
+                            .as_ref()
+                            .and_then(|g| g.get(id))
+                            .is_none_or(|r| r.status.is_terminal())
+                    })
+                };
+                if let Some(idx) = evict_idx {
+                    if let Some(evicted_id) = order.remove(idx) {
+                        if let Ok(mut jobs) = self.jobs.write() {
+                            jobs.remove(&evicted_id);
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn list_jobs(&self) -> Vec<UpstreamJobSnapshot> {
+        let order_ids: Vec<String> = self
+            .job_order
+            .lock()
+            .map(|o| o.iter().rev().cloned().collect())
+            .unwrap_or_default();
+        let Ok(jobs) = self.jobs.read() else {
+            return Vec::new();
+        };
+        order_ids
+            .iter()
+            .filter_map(|id| jobs.get(id).map(UpstreamJobRecord::snapshot))
+            .collect()
+    }
+
+    pub fn get_job(&self, job_id: &str) -> Option<UpstreamJobSnapshot> {
+        let jobs = self.jobs.read().ok()?;
+        jobs.get(job_id).map(UpstreamJobRecord::snapshot)
+    }
+
+    pub fn cancel_job(&self, job_id: &str) -> Option<(UpstreamJobStatus, bool)> {
+        let mut jobs = self.jobs.write().ok()?;
+        let rec = jobs.get_mut(job_id)?;
+        if rec.status.is_terminal() {
+            return Some((rec.status, false));
+        }
+        rec.cancel_requested.store(true, Ordering::SeqCst);
+        rec.cancel_notify.notify_waiters();
+        rec.status = UpstreamJobStatus::Cancelled;
+        rec.final_elapsed_ms = Some(rec.started_instant.elapsed().as_millis() as u64);
+        rec.finished_at_ms = Some(now_epoch_ms());
+        rec.error = Some("Job cancelled by user".to_string());
+        Some((UpstreamJobStatus::Cancelled, true))
+    }
+
+    fn append_log(&self, job_id: &str, is_stderr: bool, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        if let Ok(mut jobs) = self.jobs.write() {
+            if let Some(rec) = jobs.get_mut(job_id) {
+                let target = if is_stderr {
+                    &mut rec.stderr_tail
+                } else {
+                    &mut rec.stdout_tail
+                };
+                append_bounded_tail(target, chunk, MAX_JOB_LOG_BYTES);
+            }
+        }
+    }
+
+    fn mark_running(&self, job_id: &str) {
+        if let Ok(mut jobs) = self.jobs.write() {
+            if let Some(rec) = jobs.get_mut(job_id) {
+                if !rec.status.is_terminal() {
+                    rec.status = UpstreamJobStatus::Running;
+                    rec.progress = 0.1;
+                }
+            }
+        }
+    }
+
+    fn mark_finished(
+        &self,
+        job_id: &str,
+        status: UpstreamJobStatus,
+        exit_code: Option<i32>,
+        error: Option<String>,
+        artifacts: Vec<String>,
+    ) {
+        if let Ok(mut jobs) = self.jobs.write() {
+            if let Some(rec) = jobs.get_mut(job_id) {
+                // Do not overwrite an explicit Cancelled state with Failed after kill().
+                if rec.status == UpstreamJobStatus::Cancelled
+                    || rec.cancel_requested.load(Ordering::SeqCst)
+                {
+                    rec.status = UpstreamJobStatus::Cancelled;
+                    if rec.error.is_none() {
+                        rec.error = Some("Job cancelled by user".to_string());
+                    }
+                } else {
+                    rec.status = status;
+                    rec.error = error;
+                }
+                rec.exit_code = exit_code;
+                rec.progress = if rec.status == UpstreamJobStatus::Succeeded {
+                    1.0
+                } else {
+                    rec.progress
+                };
+                rec.artifacts = artifacts;
+                rec.final_elapsed_ms = Some(rec.started_instant.elapsed().as_millis() as u64);
+                rec.finished_at_ms = Some(now_epoch_ms());
+            }
+        }
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn append_bounded_tail(buf: &mut String, chunk: &str, max_bytes: usize) {
+    buf.push_str(chunk);
+    if buf.len() > max_bytes {
+        let mut cut = buf.len() - max_bytes;
+        while cut < buf.len() && !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
+    }
+}
+
+fn is_valid_ident_segment(seg: &str) -> bool {
+    let mut chars = seg.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    if seg.starts_with("__") || seg.ends_with("__") {
+        return false;
+    }
+    true
+}
+
+fn validate_dotted_ident(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_IDENTIFIER_LEN {
+        return Err(format!(
+            "{label} must be between 1 and {MAX_IDENTIFIER_LEN} characters"
+        ));
+    }
+    if trimmed.contains('\0') {
+        return Err(format!("Invalid {label}: contains NUL byte"));
+    }
+    for seg in trimmed.split('.') {
+        if !is_valid_ident_segment(seg) {
+            return Err(format!(
+                "Invalid {label} segment '{seg}': must be a non-dunder Python identifier"
+            ));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate a module path against Python identifier rules and the strict 46-toolkit allowlist.
+pub fn validate_upstream_module(raw: &str) -> Result<String, String> {
+    let norm = validate_dotted_ident(raw, "module")?;
+    let root = norm.split('.').next().unwrap_or("");
+    if !ALLOWED_UPSTREAM_MODULES.contains(&root) {
+        return Err(format!(
+            "Module '{root}' is not in the HaloSight upstream package allowlist"
+        ));
+    }
+    Ok(norm)
+}
+
+/// Validate a dotted Python symbol/method path (rejecting dunder traversal and metacharacters).
+pub fn validate_upstream_symbol(raw: &str) -> Result<String, String> {
+    validate_dotted_ident(raw, "symbol")
+}
+
+/// Locate `scripts/cgs_upstream_inspect.py` (or a configured test override).
+pub fn locate_inspect_script(override_path: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(p) = override_path {
+        if p.is_file() {
+            return Ok(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+        }
+    }
+    if let Ok(env_path) = std::env::var("CGS_UPSTREAM_INSPECT_SCRIPT") {
+        let p = PathBuf::from(env_path.trim());
+        if p.is_file() {
+            return Ok(std::fs::canonicalize(&p).unwrap_or(p));
+        }
+    }
+    let candidates = [
+        PathBuf::from("scripts/cgs_upstream_inspect.py"),
+        PathBuf::from("../scripts/cgs_upstream_inspect.py"),
+        PathBuf::from("../../scripts/cgs_upstream_inspect.py"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/cgs_upstream_inspect.py"),
+    ];
+    for c in candidates {
+        if c.is_file() {
+            return Ok(std::fs::canonicalize(&c).unwrap_or(c));
+        }
+    }
+    Err(
+        "Could not locate scripts/cgs_upstream_inspect.py; set CGS_UPSTREAM_INSPECT_SCRIPT"
+            .to_string(),
+    )
+}
+
+fn push_canon_dir(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, candidate: PathBuf) {
+    if let Ok(canon) = std::fs::canonicalize(&candidate) {
+        if canon.is_dir() && seen.insert(canon.clone()) {
+            out.push(canon);
+        }
+    }
+}
+
+/// Build the canonicalized allowed user data roots for `/api/upstream/browse` and
+/// `/api/upstream/run` `dataset_path` validation.
+///
+/// Honors `CGS_DATA_ROOTS` when configured; otherwise permits `CGS_DATA_DIR`,
+/// `HALOSIGHT_DATA_DIR`, `SCRATCH` (and `/scratch/$USER`), `HOME`, `/tmp`
+/// (`std::env::temp_dir()`), and `cache_root`.
+pub fn allowed_upstream_data_roots(cache_root: Option<&Path>) -> Vec<PathBuf> {
+    if let Some(raw_roots) = std::env::var_os("CGS_DATA_ROOTS") {
+        let has_non_empty = std::env::split_paths(&raw_roots).any(|p| !p.as_os_str().is_empty());
+        if has_non_empty {
+            return security::allowed_data_roots(cache_root, false);
+        }
+    }
+
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+
+    for var in ["CGS_DATA_DIR", "HALOSIGHT_DATA_DIR", "SCRATCH"] {
+        if let Some(val) = std::env::var_os(var) {
+            for p in std::env::split_paths(&val) {
+                if !p.as_os_str().is_empty() {
+                    push_canon_dir(&mut roots, &mut seen, p);
+                }
+            }
+        }
+    }
+
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            push_canon_dir(&mut roots, &mut seen, PathBuf::from(trimmed));
+        }
+    }
+
+    let scratch_base = Path::new("/scratch");
+    if scratch_base.is_dir() {
+        if let Ok(user) = std::env::var("USER") {
+            let u = user.trim();
+            if !u.is_empty() {
+                push_canon_dir(&mut roots, &mut seen, scratch_base.join(u));
+            }
+        }
+    }
+
+    push_canon_dir(&mut roots, &mut seen, PathBuf::from("/tmp"));
+    push_canon_dir(&mut roots, &mut seen, std::env::temp_dir());
+    if let Some(cr) = cache_root {
+        push_canon_dir(&mut roots, &mut seen, cr.to_path_buf());
+    }
+
+    roots
+}
+
+/// Validate and confine a user-supplied local path to `allowed_roots`.
+pub fn validate_upstream_local_path(
+    raw: &str,
+    allowed_roots: &[PathBuf],
+    must_be_dir: bool,
+) -> Result<PathBuf, (StatusCode, String)> {
+    let expanded = security::sanitize_and_expand_local_path(raw, true)
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    let label = security::sanitized_path_label(&expanded);
+    let canon = std::fs::canonicalize(&expanded)
+        .map_err(|_| (StatusCode::BAD_REQUEST, format!("Path '{label}' does not exist")))?;
+    if !security::is_within_allowed_roots(&canon, allowed_roots) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Access denied: '{label}' is outside allowed user data roots"),
+        ));
+    }
+    if must_be_dir && !canon.is_dir() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Path '{label}' is not a directory"),
+        ));
+    }
+    Ok(canon)
+}
+
+fn is_output_path_kwarg_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "output"
+            | "output_path"
+            | "output_file"
+            | "output_dir"
+            | "output_filename"
+            | "output_prefix"
+            | "out_path"
+            | "out_file"
+            | "out_dir"
+            | "outfile"
+            | "outdir"
+            | "save_path"
+            | "save_file"
+            | "save_to"
+            | "savefile"
+            | "dest"
+            | "destination"
+            | "dest_path"
+            | "export_path"
+            | "write_path"
+            | "target_path"
+            | "log_file"
+            | "logfile"
+            | "archive_file"
+            | "cache_dir"
+            | "working_dir"
+            | "workdir"
+            | "cwd"
+            | "prefix"
+    ) || lower.ends_with("_out")
+        || lower.ends_with("_outfile")
+        || lower.ends_with("_outdir")
+        || lower.ends_with("_output")
+        || lower.ends_with("_output_path")
+        || lower.ends_with("_output_dir")
+        || lower.ends_with("_output_file")
+        || lower.ends_with("_save_path")
+        || lower.ends_with("_dest")
+        || lower.ends_with("_destination")
+}
+
+fn is_input_path_kwarg_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "path"
+            | "file"
+            | "filename"
+            | "filepath"
+            | "file_path"
+            | "fn"
+            | "fname"
+            | "input"
+            | "input_path"
+            | "input_file"
+            | "input_dir"
+            | "infile"
+            | "indir"
+            | "dataset"
+            | "dataset_path"
+            | "data_path"
+            | "data_dir"
+            | "data_file"
+            | "dir"
+            | "directory"
+            | "folder"
+            | "snapshot"
+            | "snapshot_path"
+            | "snap"
+            | "catalog"
+            | "catalog_path"
+            | "table"
+            | "table_path"
+            | "spectrum"
+            | "spectrum_path"
+            | "model_path"
+            | "config"
+            | "config_path"
+            | "param_file"
+            | "parameter_file"
+            | "hdf5"
+            | "fits"
+            | "fits_file"
+            | "h5_file"
+            | "ray_file"
+            | "lightray_file"
+            | "cube_path"
+            | "map_path"
+            | "mask_path"
+            | "weights_path"
+            | "src"
+            | "source_path"
+    ) || lower.ends_with("_path")
+        || lower.ends_with("_file")
+        || lower.ends_with("_filename")
+        || lower.ends_with("_filepath")
+        || lower.ends_with("_dir")
+        || lower.ends_with("_directory")
+        || lower.ends_with("_folder")
+        || lower.ends_with("_hdf5")
+        || lower.ends_with("_fits")
+        || lower.ends_with("_h5")
+        || lower.ends_with("_csv")
+        || lower.ends_with("_txt")
+        || lower.ends_with("_dat")
+}
+
+fn validate_confined_output_kwarg(key: &str, raw: &str) -> Result<String, (StatusCode, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Output path kwarg '{key}' cannot be empty"),
+        ));
+    }
+    if trimmed.contains('\0') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Output path kwarg '{key}' contains NUL byte"),
+        ));
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed == "~"
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("~\\")
+        || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "Output path kwarg '{key}' must be a relative path confined to the job artifact directory"
+            ),
+        ));
+    }
+    let path = Path::new(trimmed);
+    for comp in path.components() {
+        if matches!(
+            comp,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        ) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Output path kwarg '{key}' cannot traverse outside the job artifact directory"),
+            ));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn looks_like_system_abs_path(s: &str) -> bool {
+    const SYSTEM_PREFIXES: &[&str] = &[
+        "/etc", "/proc", "/sys", "/root", "/var", "/usr", "/bin", "/sbin", "/dev", "/home",
+        "/Users", "/scratch", "/tmp", "/opt", "/mnt", "/media", "/boot", "/lib", "/run",
+    ];
+    SYSTEM_PREFIXES
+        .iter()
+        .any(|pfx| s == *pfx || s.starts_with(&format!("{pfx}/")))
+}
+
+fn confine_kwargs_value(
+    key: Option<&str>,
+    val: &mut serde_json::Value,
+    allowed_roots: &[PathBuf],
+    depth: usize,
+) -> Result<(), (StatusCode, String)> {
+    if depth > 12 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "kwargs nesting depth exceeds maximum allowed limit".to_string(),
+        ));
+    }
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                confine_kwargs_value(Some(k.as_str()), v, allowed_roots, depth + 1)?;
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                confine_kwargs_value(key, item, allowed_roots, depth + 1)?;
+            }
+        }
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.contains('\0') {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "kwargs string value contains NUL byte".to_string(),
+                ));
+            }
+            if let Some(k) = key {
+                if is_output_path_kwarg_key(k) {
+                    let safe = validate_confined_output_kwarg(k, trimmed)?;
+                    *s = safe;
+                    return Ok(());
+                }
+                if is_input_path_kwarg_key(k) {
+                    if !trimmed.is_empty() {
+                        let canon = validate_upstream_local_path(trimmed, allowed_roots, false)?;
+                        *s = canon.to_string_lossy().to_string();
+                    }
+                    return Ok(());
+                }
+            }
+            // Defense-in-depth for any string value under an arbitrary key:
+            // reject path traversal sequences and filesystem paths outside allowed roots.
+            if trimmed == ".."
+                || trimmed.starts_with("../")
+                || trimmed.starts_with("..\\")
+                || trimmed.contains("/../")
+                || trimmed.contains("\\..\\")
+                || trimmed.ends_with("/..")
+                || trimmed.ends_with("\\..")
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Path traversal ('..') is not permitted in kwargs".to_string(),
+                ));
+            }
+            if trimmed == "~" || trimmed.starts_with("~/") {
+                let canon = validate_upstream_local_path(trimmed, allowed_roots, false)?;
+                *s = canon.to_string_lossy().to_string();
+            } else if trimmed.starts_with('/') {
+                if let Ok(canon) = std::fs::canonicalize(trimmed) {
+                    if !security::is_within_allowed_roots(&canon, allowed_roots) {
+                        let label = security::sanitized_path_label(&canon);
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            format!("Access denied: '{label}' is outside allowed user data roots"),
+                        ));
+                    }
+                    *s = canon.to_string_lossy().to_string();
+                } else if looks_like_system_abs_path(trimmed) {
+                    let label = security::sanitized_path_label(Path::new(trimmed));
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        format!("Access denied: '{label}' is outside allowed user data roots"),
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Validate and confine path-bearing values inside `kwargs` against `allowed_roots`
+/// (for input paths) and relative job-artifact confinement (for output paths).
+pub fn validate_upstream_kwargs_paths(
+    kwargs: &mut serde_json::Value,
+    allowed_roots: &[PathBuf],
+) -> Result<(), (StatusCode, String)> {
+    confine_kwargs_value(None, kwargs, allowed_roots, 0)
+}
+
+fn file_extension_lower(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+}
+
+fn classify_file_kind(ext: &str) -> &'static str {
+    match ext {
+        "h5" | "hdf5" => "hdf5",
+        "fits" | "fit" => "fits",
+        "csv" | "dat" | "txt" => "table",
+        _ => "file",
+    }
+}
+
+/// Heuristic detection for `yt`-loadable simulation output directories
+/// (Enzo DD/RD/RedshiftOutput/DataDump, RAMSES `output_*`/`info_*.txt`,
+/// AMReX/BoxLib `plt*`/`Header`, Gadget/Arepo/GIZMO `snapdir_*` / `*.0.hdf5`).
+pub fn is_yt_loadable_dir(dir: &Path) -> bool {
+    if let Some(name) = dir.file_name().and_then(|s| s.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        let has_digit = |s: &str| s.chars().any(|c| c.is_ascii_digit());
+        if (lower.starts_with("dd")
+            || lower.starts_with("rd")
+            || lower.starts_with("redshiftoutput")
+            || lower.starts_with("datadump")
+            || lower.starts_with("output_")
+            || lower.starts_with("snapdir_")
+            || lower.starts_with("plt"))
+            && has_digit(&lower)
+        {
+            return true;
+        }
+    }
+
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in read_dir.take(64).flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if name == "Header"
+            || lower.ends_with(".hierarchy")
+            || lower.ends_with(".boundary")
+            || (lower.starts_with("info_") && lower.ends_with(".txt"))
+            || lower.ends_with(".0.hdf5")
+            || lower.ends_with(".0.h5")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// ============================================================================
+// HTTP Request / Response DTOs
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct UpstreamRunRequest {
+    pub module: String,
+    pub method: String,
+    #[serde(default)]
+    pub kwargs: serde_json::Value,
+    #[serde(default)]
+    pub dataset_path: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UpstreamRunResponse {
+    pub job_id: String,
+    pub status: UpstreamJobStatus,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UpstreamJobsListResponse {
+    pub jobs: Vec<UpstreamJobSnapshot>,
+    pub total: usize,
+    pub active: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UpstreamCancelResponse {
+    pub job_id: String,
+    pub status: UpstreamJobStatus,
+    pub cancelled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpstreamInspectQuery {
+    pub module: String,
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub max_symbols: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpstreamBrowseQuery {
+    #[serde(default)]
+    pub dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpstreamBrowseEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub is_yt_loadable: bool,
+    pub kind: String,
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UpstreamBrowseResponse {
+    pub dir: String,
+    pub parent: Option<String>,
+    pub allowed_roots: Vec<String>,
+    pub entries: Vec<UpstreamBrowseEntry>,
+    pub truncated: bool,
+    pub total_entries: usize,
+}
+
+// ============================================================================
+// Handlers
+// ============================================================================
+
+/// `POST /api/upstream/run`
+pub(crate) async fn upstream_run_handler(
+    State(state): State<AppState>,
+    Json(req): Json<UpstreamRunRequest>,
+) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": reason,
+                "security_mode": "blocked-non-loopback"
+            })),
+        )
+            .into_response();
+    }
+
+    let module = match validate_upstream_module(&req.module) {
+        Ok(m) => m,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
+                .into_response();
+        }
+    };
+
+    let method = match validate_upstream_symbol(&req.method) {
+        Ok(m) => m,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
+                .into_response();
+        }
+    };
+
+    let mut kwargs_val = if req.kwargs.is_null() {
+        serde_json::json!({})
+    } else if req.kwargs.is_object() {
+        req.kwargs
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "kwargs must be a JSON object" })),
+        )
+            .into_response();
+    };
+
+    let allowed_roots = allowed_upstream_data_roots(Some(state.cache.root()));
+    if let Err((code, msg)) = validate_upstream_kwargs_paths(&mut kwargs_val, &allowed_roots) {
+        return (code, Json(serde_json::json!({ "error": msg }))).into_response();
+    }
+
+    let kwargs_json = match serde_json::to_string(&kwargs_val) {
+        Ok(s) if s.len() <= MAX_KWARGS_JSON_BYTES => s,
+        Ok(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("kwargs JSON exceeds {MAX_KWARGS_JSON_BYTES} byte limit")
+                })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("Invalid kwargs JSON: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let dataset_path = if let Some(raw_ds) = req.dataset_path.as_deref() {
+        let trimmed = raw_ds.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            match validate_upstream_local_path(trimmed, &allowed_roots, false) {
+                Ok(canon) => Some(canon.to_string_lossy().to_string()),
+                Err((code, msg)) => {
+                    return (code, Json(serde_json::json!({ "error": msg }))).into_response();
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    let script_override = state
+        .upstream_runner
+        .script_override
+        .read()
+        .ok()
+        .and_then(|g| g.clone());
+    let script_path = match locate_inspect_script(script_override.as_deref()) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+
+    let timeout_secs = req
+        .timeout_secs
+        .unwrap_or(DEFAULT_JOB_TIMEOUT_SECS)
+        .clamp(1, MAX_JOB_TIMEOUT_SECS);
+
+    let runner = state.upstream_runner.clone();
+    let job_id = runner.next_job_id();
+    let cancel_requested = Arc::new(AtomicBool::new(false));
+    let cancel_notify = Arc::new(Notify::new());
+
+    let record = UpstreamJobRecord {
+        job_id: job_id.clone(),
+        module: module.clone(),
+        method: method.clone(),
+        status: UpstreamJobStatus::Queued,
+        progress: 0.0,
+        stdout_tail: String::new(),
+        stderr_tail: String::new(),
+        started_instant: Instant::now(),
+        final_elapsed_ms: None,
+        exit_code: None,
+        error: None,
+        dataset_path: dataset_path.clone(),
+        artifacts: Vec::new(),
+        created_at_ms: now_epoch_ms(),
+        finished_at_ms: None,
+        cancel_requested: cancel_requested.clone(),
+        cancel_notify: cancel_notify.clone(),
+    };
+    runner.insert_job(record);
+
+    let spawn_job_id = job_id.clone();
+    tokio::spawn(async move {
+        execute_upstream_job(
+            runner,
+            spawn_job_id,
+            script_path,
+            module,
+            method,
+            kwargs_json,
+            dataset_path,
+            allowed_roots,
+            Duration::from_secs(timeout_secs),
+            cancel_requested,
+            cancel_notify,
+        )
+        .await;
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(UpstreamRunResponse {
+            job_id,
+            status: UpstreamJobStatus::Queued,
+        }),
+    )
+        .into_response()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_upstream_job(
+    runner: UpstreamRunnerState,
+    job_id: String,
+    script_path: PathBuf,
+    module: String,
+    method: String,
+    kwargs_json: String,
+    dataset_path: Option<String>,
+    allowed_roots: Vec<PathBuf>,
+    timeout: Duration,
+    cancel_requested: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+) {
+    // 1. Wait for concurrency permit (cancellable while queued).
+    let _permit = tokio::select! {
+        biased;
+        _ = wait_for_cancel(&cancel_requested, &cancel_notify) => {
+            runner.mark_finished(&job_id, UpstreamJobStatus::Cancelled, None, Some("Job cancelled while queued".to_string()), Vec::new());
+            return;
+        }
+        res = runner.concurrency_sem.clone().acquire_owned() => {
+            match res {
+                Ok(p) => p,
+                Err(_) => {
+                    runner.mark_finished(&job_id, UpstreamJobStatus::Failed, None, Some("Job runner shutting down".to_string()), Vec::new());
+                    return;
+                }
+            }
+        }
+    };
+
+    if cancel_requested.load(Ordering::SeqCst) {
+        runner.mark_finished(
+            &job_id,
+            UpstreamJobStatus::Cancelled,
+            None,
+            Some("Job cancelled before start".to_string()),
+            Vec::new(),
+        );
+        return;
+    }
+
+    let output_dir = runner.artifacts_root.join(&job_id);
+    if let Err(e) = tokio::fs::create_dir_all(&output_dir).await {
+        runner.mark_finished(
+            &job_id,
+            UpstreamJobStatus::Failed,
+            None,
+            Some(format!("Failed to create job artifact directory: {e}")),
+            Vec::new(),
+        );
+        return;
+    }
+
+    runner.mark_running(&job_id);
+
+    let python = resolve_python_executable();
+    let mut cmd = Command::new(&python);
+    cmd.arg(&script_path)
+        .arg("--mode")
+        .arg("run")
+        .arg("--module")
+        .arg(&module)
+        .arg("--method")
+        .arg(&method)
+        .arg("--kwargs-json")
+        .arg(&kwargs_json)
+        .arg("--output-dir")
+        .arg(&output_dir);
+    if let Some(ref ds) = dataset_path {
+        cmd.arg("--dataset-path").arg(ds);
+    }
+    if let Ok(joined_roots) = std::env::join_paths(&allowed_roots) {
+        cmd.env("CGS_ALLOWED_ROOTS", joined_roots);
+    }
+    cmd.current_dir(&output_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            runner.mark_finished(
+                &job_id,
+                UpstreamJobStatus::Failed,
+                None,
+                Some(format!("Failed to spawn Python upstream worker: {e}")),
+                Vec::new(),
+            );
+            return;
+        }
+    };
+
+    let stdout_handle = child.stdout.take().map(|out| {
+        let r = runner.clone();
+        let id = job_id.clone();
+        tokio::spawn(async move { stream_pipe_to_job(out, r, id, false).await })
+    });
+    let stderr_handle = child.stderr.take().map(|err| {
+        let r = runner.clone();
+        let id = job_id.clone();
+        tokio::spawn(async move { stream_pipe_to_job(err, r, id, true).await })
+    });
+
+    let wait_outcome = tokio::select! {
+        biased;
+        _ = wait_for_cancel(&cancel_requested, &cancel_notify) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err((UpstreamJobStatus::Cancelled, "Job cancelled by user".to_string()))
+        }
+        _ = tokio::time::sleep(timeout) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err((UpstreamJobStatus::Failed, format!("Job exceeded {}s timeout", timeout.as_secs())))
+        }
+        status_res = child.wait() => {
+            match status_res {
+                Ok(status) => Ok(status),
+                Err(e) => Err((UpstreamJobStatus::Failed, format!("Failed waiting on child process: {e}"))),
+            }
+        }
+    };
+
+    if let Some(h) = stdout_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+    }
+    if let Some(h) = stderr_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+    }
+
+    let artifacts = collect_job_artifacts(&output_dir);
+
+    match wait_outcome {
+        Ok(exit_status) => {
+            let code = exit_status.code();
+            if exit_status.success() {
+                runner.mark_finished(&job_id, UpstreamJobStatus::Succeeded, code, None, artifacts);
+            } else {
+                let err_msg = format!(
+                    "Upstream process exited with status {}",
+                    code.map_or_else(|| "signal".to_string(), |c| c.to_string())
+                );
+                runner.mark_finished(
+                    &job_id,
+                    UpstreamJobStatus::Failed,
+                    code,
+                    Some(err_msg),
+                    artifacts,
+                );
+            }
+        }
+        Err((status, msg)) => {
+            runner.mark_finished(&job_id, status, None, Some(msg), artifacts);
+        }
+    }
+}
+
+async fn wait_for_cancel(flag: &AtomicBool, notify: &Notify) {
+    loop {
+        let notified = notify.notified();
+        if flag.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+async fn stream_pipe_to_job<R: AsyncRead + Unpin>(
+    mut reader: R,
+    runner: UpstreamRunnerState,
+    job_id: String,
+    is_stderr: bool,
+) {
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let text = String::from_utf8_lossy(&buf[..n]);
+                runner.append_log(&job_id, is_stderr, &text);
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn collect_job_artifacts(output_dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let Ok(rd) = std::fs::read_dir(output_dir) else {
+        return files;
+    };
+    for entry in rd.flatten() {
+        if files.len() >= MAX_JOB_ARTIFACTS {
+            break;
+        }
+        let path = entry.path();
+        if path.is_file() {
+            if let Ok(canon) = std::fs::canonicalize(&path) {
+                files.push(canon.to_string_lossy().to_string());
+            } else {
+                files.push(path.to_string_lossy().to_string());
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// `GET /api/upstream/jobs`
+pub(crate) async fn upstream_jobs_list_handler(State(state): State<AppState>) -> Response {
+    let jobs = state.upstream_runner.list_jobs();
+    let total = jobs.len();
+    let active = jobs.iter().filter(|j| !j.status.is_terminal()).count();
+    (
+        StatusCode::OK,
+        Json(UpstreamJobsListResponse {
+            jobs,
+            total,
+            active,
+        }),
+    )
+        .into_response()
+}
+
+/// `GET /api/upstream/jobs/{id}`
+pub(crate) async fn upstream_job_get_handler(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+) -> Response {
+    match state.upstream_runner.get_job(&job_id) {
+        Some(snap) => (StatusCode::OK, Json(snap)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("Job '{job_id}' not found") })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/upstream/jobs/{id}/cancel`
+pub(crate) async fn upstream_job_cancel_handler(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+) -> Response {
+    match state.upstream_runner.cancel_job(&job_id) {
+        Some((status, cancelled)) => {
+            let message = if cancelled {
+                None
+            } else {
+                Some("Job already finished".to_string())
+            };
+            (
+                StatusCode::OK,
+                Json(UpstreamCancelResponse {
+                    job_id,
+                    status,
+                    cancelled,
+                    message,
+                }),
+            )
+                .into_response()
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("Job '{job_id}' not found") })),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /api/upstream/inspect?module=<pkg>&symbol=<optional>`
+pub(crate) async fn upstream_inspect_handler(
+    State(state): State<AppState>,
+    Query(query): Query<UpstreamInspectQuery>,
+) -> Response {
+    let module = match validate_upstream_module(&query.module) {
+        Ok(m) => m,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": msg, "code": "disallowed_module" })),
+            )
+                .into_response();
+        }
+    };
+
+    let symbol = if let Some(ref raw_sym) = query.symbol {
+        let trimmed = raw_sym.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            match validate_upstream_symbol(trimmed) {
+                Ok(s) => Some(s),
+                Err(msg) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "ok": false, "error": msg, "code": "invalid_symbol" })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    let script_override = state
+        .upstream_runner
+        .script_override
+        .read()
+        .ok()
+        .and_then(|g| g.clone());
+    let script_path = match locate_inspect_script(script_override.as_deref()) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": msg })),
+            )
+                .into_response();
+        }
+    };
+
+    let python = resolve_python_executable();
+    let mut cmd = Command::new(&python);
+    cmd.arg(&script_path)
+        .arg("--mode")
+        .arg("inspect")
+        .arg("--module")
+        .arg(&module);
+    if let Some(ref sym) = symbol {
+        cmd.arg("--symbol").arg(sym);
+    }
+    if let Some(max_s) = query.max_symbols {
+        cmd.arg("--max-symbols").arg(max_s.clamp(1, 500).to_string());
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("Failed to spawn Python introspector: {e}")
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let run_fut = async move {
+        let stdout_task = tokio::spawn(async move {
+            let mut out = Vec::new();
+            if let Some(ref mut r) = stdout_pipe {
+                let _ = r
+                    .take((MAX_INSPECT_OUTPUT_BYTES + 1) as u64)
+                    .read_to_end(&mut out)
+                    .await;
+            }
+            out
+        });
+        let stderr_task = tokio::spawn(async move {
+            let mut err = Vec::new();
+            if let Some(ref mut r) = stderr_pipe {
+                let _ = r.take(65536).read_to_end(&mut err).await;
+            }
+            err
+        });
+        let status = child.wait().await?;
+        let stdout_bytes = stdout_task.await.unwrap_or_default();
+        let stderr_bytes = stderr_task.await.unwrap_or_default();
+        Ok::<_, std::io::Error>((status, stdout_bytes, stderr_bytes))
+    };
+
+    let result = tokio::time::timeout(Duration::from_secs(INSPECT_TIMEOUT_SECS), run_fut).await;
+    match result {
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("Upstream introspection timed out after {INSPECT_TIMEOUT_SECS}s")
+            })),
+        )
+            .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("Introspector execution error: {e}")
+            })),
+        )
+            .into_response(),
+        Ok(Ok((status, stdout_bytes, stderr_bytes))) => {
+            if stdout_bytes.len() > MAX_INSPECT_OUTPUT_BYTES {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "Introspector output exceeded maximum size limit"
+                    })),
+                )
+                    .into_response();
+            }
+            if status.success() {
+                match serde_json::from_slice::<serde_json::Value>(&stdout_bytes) {
+                    Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+                    Err(e) => (
+                        StatusCode::BAD_GATEWAY,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": format!("Invalid JSON from introspector: {e}")
+                        })),
+                    )
+                        .into_response(),
+                }
+            } else {
+                if let Ok(err_val) = serde_json::from_slice::<serde_json::Value>(&stderr_bytes) {
+                    let code = if status.code() == Some(2) {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    };
+                    return (code, Json(err_val)).into_response();
+                }
+                let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("Introspector failed: {}", stderr_text.trim())
+                    })),
+                )
+                    .into_response()
+            }
+        }
+    }
+}
+
+/// `GET /api/upstream/browse?dir=<optional>`
+pub(crate) async fn upstream_browse_handler(
+    State(state): State<AppState>,
+    Query(query): Query<UpstreamBrowseQuery>,
+) -> Response {
+    let cache_root = state.cache.root().to_path_buf();
+    let dir_param = query.dir;
+    let res = tokio::task::spawn_blocking(move || browse_upstream_dir(dir_param, Some(&cache_root)))
+        .await;
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Err((code, msg))) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Browse worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// Synchronous confined directory listing for `/api/upstream/browse`.
+pub fn browse_upstream_dir(
+    dir: Option<String>,
+    cache_root: Option<&Path>,
+) -> Result<UpstreamBrowseResponse, (StatusCode, String)> {
+    let allowed_roots = allowed_upstream_data_roots(cache_root);
+    if allowed_roots.is_empty() {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "No valid local data roots are available".to_string(),
+        ));
+    }
+
+    let target_dir = match dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => validate_upstream_local_path(raw, &allowed_roots, true)?,
+        None => allowed_roots[0].clone(),
+    };
+
+    let parent = target_dir
+        .parent()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .filter(|p| security::is_within_allowed_roots(p, &allowed_roots))
+        .map(|p| p.to_string_lossy().to_string());
+
+    let read_dir = std::fs::read_dir(&target_dir).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Unable to read directory '{}': {e}",
+                security::sanitized_path_label(&target_dir)
+            ),
+        )
+    })?;
+
+    let mut entries = Vec::new();
+    let mut truncated = false;
+
+    for item in read_dir.flatten() {
+        let name_os = item.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let raw_path = item.path();
+        // Resolve symlinks and enforce root confinement on every listed entry.
+        let Ok(canon) = std::fs::canonicalize(&raw_path) else {
+            continue;
+        };
+        if !security::is_within_allowed_roots(&canon, &allowed_roots) {
+            continue;
+        }
+
+        let Ok(meta) = std::fs::metadata(&canon) else {
+            continue;
+        };
+
+        if meta.is_dir() {
+            if entries.len() >= MAX_BROWSE_ENTRIES {
+                truncated = true;
+                break;
+            }
+            let yt_loadable = is_yt_loadable_dir(&canon);
+            entries.push(UpstreamBrowseEntry {
+                name: name.to_string(),
+                path: canon.to_string_lossy().to_string(),
+                is_dir: true,
+                is_yt_loadable: yt_loadable,
+                kind: if yt_loadable {
+                    "yt_directory".to_string()
+                } else {
+                    "directory".to_string()
+                },
+                size_bytes: None,
+            });
+        } else if meta.is_file() {
+            let Some(ext) = file_extension_lower(&canon) else {
+                continue;
+            };
+            if !BROWSE_FILE_EXTENSIONS.contains(&ext.as_str()) {
+                continue;
+            }
+            if entries.len() >= MAX_BROWSE_ENTRIES {
+                truncated = true;
+                break;
+            }
+            entries.push(UpstreamBrowseEntry {
+                name: name.to_string(),
+                path: canon.to_string_lossy().to_string(),
+                is_dir: false,
+                is_yt_loadable: false,
+                kind: classify_file_kind(&ext).to_string(),
+                size_bytes: Some(meta.len()),
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+
+    let total_entries = entries.len();
+    Ok(UpstreamBrowseResponse {
+        dir: target_dir.to_string_lossy().to_string(),
+        parent,
+        allowed_roots: allowed_roots
+            .iter()
+            .map(|r| r.to_string_lossy().to_string())
+            .collect(),
+        entries,
+        truncated,
+        total_entries,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn make_test_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-upstream-runner-{prefix}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn read_json_body(resp: axum::response::Response) -> serde_json::Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn allowlist_accepts_upstream_modules_and_rejects_dangerous_ones() {
+        assert_eq!(validate_upstream_module("trident").unwrap(), "trident");
+        assert_eq!(
+            validate_upstream_module("yt.frontends.gizmo").unwrap(),
+            "yt.frontends.gizmo"
+        );
+        assert_eq!(validate_upstream_module("VoigtFit").unwrap(), "VoigtFit");
+        assert_eq!(validate_upstream_module("dsps.cosmology").unwrap(), "dsps.cosmology");
+
+        for bad in [
+            "os",
+            "sys",
+            "subprocess",
+            "shutil",
+            "builtins",
+            "importlib",
+            "os.path",
+            "trident; import os",
+            "trident.__builtins__",
+            "trident..sub",
+            "",
+            "-c",
+        ] {
+            assert!(
+                validate_upstream_module(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn symbol_validator_rejects_dunder_and_injection() {
+        assert_eq!(
+            validate_upstream_symbol("make_simple_ray").unwrap(),
+            "make_simple_ray"
+        );
+        assert_eq!(
+            validate_upstream_symbol("Cosmology.setCosmology").unwrap(),
+            "Cosmology.setCosmology"
+        );
+        for bad in [
+            "__import__",
+            "foo.__globals__",
+            "__builtins__.eval",
+            "foo;rm -rf /",
+            "foo()",
+            "",
+        ] {
+            assert!(
+                validate_upstream_symbol(bad).is_err(),
+                "expected symbol '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn browse_filters_extensions_detects_yt_dirs_and_blocks_traversal() {
+        let root = make_test_dir("browse");
+        std::fs::write(root.join("snap_099.hdf5"), b"fake hdf5").unwrap();
+        std::fs::write(root.join("spec.fits"), b"fake fits").unwrap();
+        std::fs::write(root.join("catalog.csv"), b"a,b\n1,2\n").unwrap();
+        std::fs::write(root.join("notes.txt"), b"hello").unwrap();
+        std::fs::write(root.join("ignored.exe"), b"nope").unwrap();
+        std::fs::write(root.join(".hidden.h5"), b"secret").unwrap();
+
+        let enzo_dir = root.join("DD0042");
+        std::fs::create_dir_all(&enzo_dir).unwrap();
+        std::fs::write(enzo_dir.join("DD0042.hierarchy"), b"enzo").unwrap();
+
+        let plain_dir = root.join("sub_folder");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+
+        let resp = browse_upstream_dir(Some(root.to_string_lossy().to_string()), Some(&root))
+            .expect("browse inside temp root should succeed");
+        assert!(!resp.truncated);
+
+        let names: Vec<&str> = resp.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"snap_099.hdf5"));
+        assert!(names.contains(&"spec.fits"));
+        assert!(names.contains(&"catalog.csv"));
+        assert!(names.contains(&"notes.txt"));
+        assert!(names.contains(&"DD0042"));
+        assert!(names.contains(&"sub_folder"));
+        assert!(!names.contains(&"ignored.exe"));
+        assert!(!names.contains(&".hidden.h5"));
+
+        let dd = resp.entries.iter().find(|e| e.name == "DD0042").unwrap();
+        assert!(dd.is_dir);
+        assert!(dd.is_yt_loadable);
+        assert_eq!(dd.kind, "yt_directory");
+
+        let plain = resp.entries.iter().find(|e| e.name == "sub_folder").unwrap();
+        assert!(plain.is_dir);
+        assert!(!plain.is_yt_loadable);
+        assert_eq!(plain.kind, "directory");
+
+        // Path traversal with '..' must be rejected with 400
+        let trav = browse_upstream_dir(
+            Some(format!("{}/../etc", root.display())),
+            Some(&root),
+        );
+        assert_eq!(trav.unwrap_err().0, StatusCode::BAD_REQUEST);
+
+        // Outside allowed roots (e.g. /etc) must be rejected with 403
+        if Path::new("/etc").is_dir() {
+            let outside = browse_upstream_dir(Some("/etc".to_string()), Some(&root));
+            assert_eq!(outside.unwrap_err().0, StatusCode::FORBIDDEN);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn http_inspect_rejects_disallowed_module_and_introspects_allowlisted_package() {
+        let tmp = make_test_dir("http-inspect");
+        let state = AppState::new(tmp.join("ui"), tmp.clone());
+        let app = crate::build_router(state);
+
+        // 1. Disallowed module -> 400 Bad Request
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/upstream/inspect?module=os&symbol=system")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = read_json_body(resp).await;
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["code"], "disallowed_module");
+
+        // 2. Dunder symbol -> 400 Bad Request
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/upstream/inspect?module=trident&symbol=__builtins__")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Valid allowlisted module (installed or not installed) -> 200 OK with structured JSON
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/upstream/inspect?module=rebound")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json_body(resp).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["module"], "rebound");
+        assert_eq!(body["toolkit_id"], "rebound");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn http_browse_rejects_traversal_and_outside_roots() {
+        let tmp = make_test_dir("http-browse");
+        std::fs::write(tmp.join("test_obs.fits"), b"fits").unwrap();
+        let state = AppState::new(tmp.join("ui"), tmp.clone());
+        let app = crate::build_router(state);
+
+        // Traversal attempt -> 400
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/upstream/browse?dir=/tmp/../../etc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Outside allowed roots -> 403
+        if Path::new("/etc").is_dir() {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/upstream/browse?dir=/etc")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+
+        // Valid temp dir -> 200 with test_obs.fits
+        let uri = format!("/api/upstream/browse?dir={}", tmp.display());
+        let resp = app
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json_body(resp).await;
+        let entries = body["entries"].as_array().unwrap();
+        assert!(entries.iter().any(|e| e["name"] == "test_obs.fits"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn http_run_lifecycle_artifacts_and_cancellation() {
+        let tmp = make_test_dir("http-run");
+        let mock_script = tmp.join("mock_upstream_runner.py");
+        std::fs::write(
+            &mock_script,
+            r#"import argparse, json, pathlib, sys, time
+p = argparse.ArgumentParser()
+p.add_argument("--mode")
+p.add_argument("--module")
+p.add_argument("--method")
+p.add_argument("--kwargs-json", default="{}")
+p.add_argument("--dataset-path", default=None)
+p.add_argument("--output-dir", default=None)
+args = p.parse_args()
+kw = json.loads(args.kwargs_json)
+if args.method == "slow_task":
+    print("starting slow task", flush=True)
+    time.sleep(30)
+else:
+    print(f"ran {args.module}.{args.method}", flush=True)
+    if args.output_dir:
+        out = pathlib.Path(args.output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "result.json").write_text(json.dumps({"ok": True, "kw": kw, "ds": args.dataset_path}))
+"#,
+        )
+        .unwrap();
+
+        let ds_file = tmp.join("sample.h5");
+        std::fs::write(&ds_file, b"hdf5").unwrap();
+
+        let state = AppState::new(tmp.join("ui"), tmp.clone());
+        state
+            .upstream_runner
+            .set_script_override(Some(mock_script.clone()));
+        let app = crate::build_router(state);
+
+        // 1. Reject disallowed module on POST /api/upstream/run
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "module": "subprocess",
+                            "method": "Popen",
+                            "kwargs": {}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Reject path traversal in dataset_path
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "module": "trident",
+                            "method": "make_simple_ray",
+                            "kwargs": {},
+                            "dataset_path": "/tmp/../../etc/passwd"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Run a fast allowlisted job and verify completion + artifact + log tail
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "module": "trident",
+                            "method": "make_simple_ray",
+                            "kwargs": {"lines": ["H I", "O VI"]},
+                            "dataset_path": ds_file.to_string_lossy()
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let run_body = read_json_body(resp).await;
+        let fast_job_id = run_body["job_id"].as_str().unwrap().to_string();
+
+        let mut final_snap = serde_json::Value::Null;
+        for _ in 0..80 {
+            let poll = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/upstream/jobs/{fast_job_id}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(poll.status(), StatusCode::OK);
+            let snap = read_json_body(poll).await;
+            if snap["status"] == "succeeded" || snap["status"] == "failed" {
+                final_snap = snap;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(final_snap["status"], "succeeded", "job snapshot: {final_snap}");
+        assert!(final_snap["stdout_tail"]
+            .as_str()
+            .unwrap()
+            .contains("ran trident.make_simple_ray"));
+        let artifacts = final_snap["artifacts"].as_array().unwrap();
+        assert!(
+            artifacts.iter().any(|a| a.as_str().unwrap().ends_with("result.json")),
+            "expected result.json artifact in {artifacts:?}"
+        );
+
+        // 4. Start a slow job and cancel it cleanly
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "module": "yt",
+                            "method": "slow_task",
+                            "kwargs": {}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let slow_job_id = read_json_body(resp).await["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Give it a brief moment to enter Running
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let cancel_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/upstream/jobs/{slow_job_id}/cancel"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_resp.status(), StatusCode::OK);
+        let cancel_body = read_json_body(cancel_resp).await;
+        assert_eq!(cancel_body["status"], "cancelled");
+        assert_eq!(cancel_body["cancelled"], true);
+
+        // Confirm job list contains both jobs
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/upstream/jobs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_body = read_json_body(list_resp).await;
+        assert!(list_body["total"].as_u64().unwrap() >= 2);
+
+        // 5. Unknown job id -> 404
+        let not_found = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/upstream/jobs/nonexistent-job-id")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn http_run_enforces_local_python_execution_policy_and_kwargs_path_confinement() {
+        let tmp = make_test_dir("http-run-policy");
+        let allowed_file = tmp.join("snap.h5");
+        std::fs::write(&allowed_file, b"hdf5").unwrap();
+
+        // 1. Token-protected server without CGS_ALLOW_LOCAL_PYTHON=1 must reject POST /api/upstream/run with 403
+        let mut protected_state = AppState::new(tmp.join("ui"), tmp.clone());
+        protected_state.notebook = crate::jupyter_bridge::NotebookBridgeState::new()
+            .with_token_protected(true);
+        let protected_app = crate::build_router(protected_state);
+        if std::env::var("CGS_ALLOW_LOCAL_PYTHON")
+            .ok()
+            .as_deref()
+            != Some("1")
+        {
+            let resp = protected_app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/upstream/run")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "module": "yt",
+                                "method": "load",
+                                "kwargs": {}
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            let body = read_json_body(resp).await;
+            assert_eq!(body["security_mode"], "blocked-non-loopback");
+        }
+
+        // 2. Kwargs input/output path confinement checks
+        let state = AppState::new(tmp.join("ui"), tmp.clone());
+        let app = crate::build_router(state);
+
+        // Input kwarg pointing outside allowed roots (/etc/passwd) -> 403
+        if Path::new("/etc/passwd").exists() {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/upstream/run")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "module": "yt",
+                                "method": "load",
+                                "kwargs": { "fn": "/etc/passwd" }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+            // Arbitrary non-path kwarg containing /etc/passwd -> 403
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/upstream/run")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "module": "yt",
+                                "method": "load",
+                                "kwargs": { "custom_arg": "/etc/passwd" }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+
+        // Absolute output path kwarg -> 403
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "module": "yt",
+                            "method": "load",
+                            "kwargs": { "output_path": "/tmp/outside_job.fits" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Traversal in output path kwarg -> 400
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "module": "yt",
+                            "method": "load",
+                            "kwargs": { "output_file": "../escape.fits" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Direct unit check on validate_upstream_kwargs_paths for valid confined input + relative output
+        let mut ok_kwargs = serde_json::json!({
+            "fn": allowed_file.to_string_lossy(),
+            "output_file": "spectrum.fits",
+            "lines": ["H I", "O VI"]
+        });
+        let roots = vec![std::fs::canonicalize(&tmp).unwrap()];
+        validate_upstream_kwargs_paths(&mut ok_kwargs, &roots)
+            .expect("confined input path and relative output path should pass");
+        assert_eq!(ok_kwargs["output_file"], "spectrum.fits");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

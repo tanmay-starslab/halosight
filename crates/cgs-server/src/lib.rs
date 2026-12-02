@@ -108,6 +108,7 @@ pub mod swift_toolkit_api;
 pub mod trident_yt_api;
 pub mod halotools_toolkit_api;
 pub mod universal_import_api;
+pub mod upstream_runner;
 pub mod vo_api;
 pub mod voigt_api;
 pub mod voigtfit_toolkit_api;
@@ -441,6 +442,7 @@ pub struct AppState {
     pub slurm_cluster: slurm_cluster::SlurmClusterState,
     pub notebook: jupyter_bridge::NotebookBridgeState,
     pub terminal: terminal_api::TerminalState,
+    pub upstream_runner: upstream_runner::UpstreamRunnerState,
     pub backends: backends_api::BackendsState,
     /// When set (`CGS_AUTH_TOKEN`, used by remote workers), every API/WS/portal route requires it.
     pub auth_token: Option<String>,
@@ -514,7 +516,7 @@ impl AppState {
             custom_obs_surveys: Arc::new(RwLock::new(Vec::new())),
             vo_staged: Arc::new(RwLock::new(vo_api::VoStagedStore::default())),
             cache: Arc::new(DiskCache::new(cache_dir_buf.clone())),
-            derived_cache: Arc::new(DerivedDiskCache::new(cache_dir_buf)),
+            derived_cache: Arc::new(DerivedDiskCache::new(cache_dir_buf.clone())),
             hf_downloads: routes_hosted::HfDownloadCoordinator::new(),
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
             http_client,
@@ -531,6 +533,7 @@ impl AppState {
             notebook: jupyter_bridge::NotebookBridgeState::new()
                 .with_token_protected(auth_token.is_some()),
             terminal: terminal_api::TerminalState::new(),
+            upstream_runner: upstream_runner::UpstreamRunnerState::new(cache_dir_buf),
             backends,
             auth_token,
             ui_dir: ui_dir_buf,
@@ -1855,6 +1858,25 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/pyigm/run",
             post(pyigm_toolkit_api::pyigm_run_handler),
+        )
+        // Phase A2: Universal Async Upstream Job Runner, Local Data Browser & Live Python Introspector
+        .route("/api/upstream/run", post(upstream_runner::upstream_run_handler))
+        .route("/api/upstream/jobs", get(upstream_runner::upstream_jobs_list_handler))
+        .route(
+            "/api/upstream/jobs/{id}",
+            get(upstream_runner::upstream_job_get_handler),
+        )
+        .route(
+            "/api/upstream/jobs/{id}/cancel",
+            post(upstream_runner::upstream_job_cancel_handler),
+        )
+        .route(
+            "/api/upstream/inspect",
+            get(upstream_runner::upstream_inspect_handler),
+        )
+        .route(
+            "/api/upstream/browse",
+            get(upstream_runner::upstream_browse_handler),
         )
         // Broadband SED Bayesian MCMC Fitter Lab
         .route("/api/sed-fitter/run", post(sed_fitter_api::sed_fitter_run_handler))
