@@ -16,7 +16,7 @@ import { listWorkspacePresets } from '../state/workspacePresets';
 import { WORKSPACES, type WorkspaceId } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
-import { iconSvg } from './IconSprite';
+import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 
 interface PaletteItem {
   group: string;
@@ -200,6 +200,7 @@ export interface CommandPaletteActions {
   onOpenGalfitToolkit?: () => void;
   onOpenGalpyToolkit?: () => void;
   onOpenGalaxToolkit?: () => void;
+  onOpenLinetoolsToolkit?: () => void;
   onOpenGizmoFireToolkit?: () => void;
   onOpenHalotoolsToolkit?: () => void;
   onOpenLenstronomyToolkit?: () => void;
@@ -289,7 +290,7 @@ export class CommandPalette {
     this.el.innerHTML = `
       <div class="palette-card" role="dialog" aria-modal="true" aria-label="Command Palette">
         <div class="palette-input-wrap">
-          ${iconSvg('search', 15, 'palette-search-icon')}
+          ${renderShellGlassIcon('search-palette', 18, 'palette-search-icon')}
           <input
             type="text"
             class="palette-input"
@@ -1109,6 +1110,15 @@ export class CommandPalette {
       'galax toolkit dual engine jax autodiff jacfwd yoshida4 leapfrog symplectic tidal stream chen25 fardal15',
       31,
       () => this.extraActions.onOpenGalaxToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'linetools CGM Absorption Line Studio',
+      'Dual-Engine Toolkit — Morton 2003 / Cashman+17 catalog, velocity stacks, AODM N_a(v), W_r & multi-ion AbsSystem',
+      'linetools pypeit morton cashman aodm equivalent width velocity stack abssystem cgm igm dla doublet absorption',
+      31,
+      () => this.extraActions.onOpenLinetoolsToolkit?.(),
     );
     this.pushItem(
       items,

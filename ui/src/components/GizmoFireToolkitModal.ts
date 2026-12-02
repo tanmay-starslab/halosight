@@ -2,6 +2,7 @@ import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 export type GizmoFirePresetId =
   | 'm12i_latte_mw'
@@ -131,9 +132,6 @@ export interface GizmoFireOpenOptions {
   preset?: string | null;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace";
 
 export const GIZMO_FIRE_PRESETS: Record<
   GizmoFirePresetId,

@@ -41,6 +41,7 @@ const TOOLKIT_CATALOG_IDS = new Set([
   'camb-class-toolkit',
   'halotools',
   'rockstar-toolkit',
+  'linetools',
 ]);
 
 const NON_TOOLKIT_SCIENCE_LABS = LABS_HUB_CATALOG.filter(

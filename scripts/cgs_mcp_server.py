@@ -60,6 +60,7 @@ CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
     "gizmo-fire",
     "halotools",
     "lenstronomy",
+    "linetools",
     "mesa",
     "phoebe",
     "ppxf",
@@ -241,6 +242,36 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 "stream": {"type": "object", "description": "Mock tidal stream particle spray configuration."},
                 "compute_gradients": {"type": "boolean", "description": "Compute forward-mode d(orbit)/d(M_vir, R_s)."},
                 "payload": {"type": "object", "description": "Optional full JSON payload forwarded to /api/toolkits/galax/run."},
+            },
+        },
+    },
+    "halosight_linetools_run": {
+        "name": "halosight_linetools_run",
+        "description": (
+            "Run Dual-Engine linetools UV/optical atomic line lookup (Morton 2003 / Cashman+17), "
+            "velocity-space slicing, AODM N_a(v), rest-frame equivalent width W_r, and CGM AbsSystem "
+            "builder via POST /api/toolkits/linetools/run."
+        ),
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {"type": "string", "description": "Curated preset ID (e.g. 'cos_halos_lstar')."},
+                "z_abs": {"type": "number", "description": "Absorber systemic redshift z_abs (0..12)."},
+                "transitions": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Atomic transition IDs (e.g. ['HI 1215', 'OVI 1031', 'OVI 1037']).",
+                },
+                "v_window_kms": {"type": "number", "description": "Velocity slice half-width in km/s."},
+                "v_int_min_kms": {"type": "number", "description": "Lower AODM/EW integration bound in km/s."},
+                "v_int_max_kms": {"type": "number", "description": "Upper AODM/EW integration bound in km/s."},
+                "resolving_power": {"type": "number", "description": "Spectrograph resolving power R."},
+                "snr": {"type": "number", "description": "Continuum signal-to-noise ratio per pixel."},
+                "catalog_query": {"type": "string", "description": "Optional Morton03/Cashman17 catalog filter."},
+                "payload": {"type": "object", "description": "Optional raw request payload override."},
             },
         },
     },
@@ -1169,6 +1200,7 @@ class CgsMcpServer:
             "halosight_camels_export",
             "halosight_galax_run",
             "halosight_jwst_nebular_analyze",
+            "halosight_linetools_run",
             "halosight_maps_render",
             "halosight_maps_fits",
             "halosight_maps_panel_grid",
@@ -1177,6 +1209,7 @@ class CgsMcpServer:
                 "halosight_camels_export": "/api/camels/export",
                 "halosight_galax_run": "/api/toolkits/galax/run",
                 "halosight_jwst_nebular_analyze": "/api/jwst-nebular/analyze",
+                "halosight_linetools_run": "/api/toolkits/linetools/run",
                 "halosight_maps_render": "/api/maps/render",
                 "halosight_maps_fits": "/api/maps/fits",
                 "halosight_maps_panel_grid": "/api/maps/panel-grid",
