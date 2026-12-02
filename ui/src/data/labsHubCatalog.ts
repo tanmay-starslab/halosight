@@ -41,14 +41,18 @@ export type LabHubActionKey =
   | 'onOpenSwiftToolkit'
   | 'onOpenHalotoolsToolkit'
   | 'onOpenHaloxToolkit'
+  | 'onOpenPowderdayToolkit'
   | 'onOpenGalpyToolkit'
   | 'onOpenGalapyToolkit'
   | 'onOpenRbcodesToolkit'
   | 'onOpenGalaxToolkit'
   | 'onOpenMsaexpToolkit'
+  | 'onOpenGrizliToolkit'
   | 'onOpenPyigmToolkit'
   | 'onOpenPianistpyToolkit'
+  | 'onOpenAgamaToolkit'
   | 'onOpenLinetoolsToolkit'
+  | 'onOpenSmartToolkit'
   | 'onOpenThorToolkit'
   | 'onOpenScalingExplorer'
   | 'onOpenIfuViewer'
@@ -385,6 +389,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['halox', 'jax', 'autodiff', 'hmf', 'tinker08', 'tinker10', 'bias', 'concentration', 'diemer19', 'dutton14', 'sigma8', 'omega_m', 'sensitivity'],
   },
   {
+    id: 'powderday',
+    actionKey: 'onOpenPowderdayToolkit',
+    title: 'Powderday / Firefly Dust-RT Studio',
+    description: 'Hydro-snapshot FSPS SEDs, 3D dust radiative equilibrium T_dust(r), UV/Optical/JWST/ALMA mock images, and Firefly full-spectrum inversion.',
+    category: 'galaxy-ism',
+    icon: 'compare',
+    keywords: ['powderday', 'firefly', 'dust', 'radiative transfer', 'fsps', 'fire2', 'tng', 'gizmo', 'jwst', 'alma', 'pah', 'sed', 'inversion', 'age', 'metallicity'],
+  },
+  {
     id: 'msaexp',
     actionKey: 'onOpenMsaexpToolkit',
     title: 'msaexp JWST NIRSpec MSA Studio',
@@ -392,6 +405,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['msaexp', 'jwst', 'nirspec', 'msa', 'prism', 'g140m', 'g235m', 'g395m', 'z_spec', 'redshift', 'balmer', 'brammer', 'oiii', 'lya'],
+  },
+  {
+    id: 'grizli',
+    actionKey: 'onOpenGrizliToolkit',
+    title: 'grizli JWST & HST Slitless Grism Studio',
+    description: 'NIRISS GR150R/C, NIRCam WFSS, and HST WFC3 G102/G141 multi-PA 2D dispersed beams, contamination subtraction, joint p(z), and 2D emission-line maps.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['grizli', 'jwst', 'hst', 'niriss', 'gr150r', 'gr150c', 'nircam', 'wfss', 'wfc3', 'g102', 'g141', 'grism', 'slitless', 'contamination', 'line map', 'brammer'],
   },
   {
     id: 'pianistpy',
@@ -403,6 +425,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['pianistpy', 'anisotropy', 'osipkov-merritt', 'cuddeford', 'eddington', 'n-body', 'ic', 'virial', 'jeans', 'nfw', 'hernquist', 'dehnen', 'plummer'],
   },
   {
+    id: 'agama',
+    actionKey: 'onOpenAgamaToolkit',
+    title: 'Agama Action-Angle Galaxy Studio',
+    description: 'Staeckel-fudge actions (J_r, J_z, J_phi), DoublePowerLaw & QuasiIsothermal f(J), self-consistent bulge+disk+halo models, and mock stars.',
+    category: 'galaxy-ism',
+    icon: 'compare',
+    keywords: ['agama', 'vasiliev', 'action', 'angle', 'staeckel', 'doublepowerlaw', 'quasiisothermal', 'self-consistent', 'rotation curve', 'velocity ellipsoid'],
+  },
+  {
     id: 'linetools',
     actionKey: 'onOpenLinetoolsToolkit',
     title: 'linetools CGM Absorption Studio',
@@ -410,6 +441,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['linetools', 'pypeit', 'morton', 'cashman', 'aodm', 'equivalent width', 'velocity stack', 'abssystem', 'cgm', 'dla', 'doublet'],
+  },
+  {
+    id: 'smart',
+    actionKey: 'onOpenSmartToolkit',
+    title: 'SMART JWST RT-SED MCMC Fitter',
+    description: 'Bayesian MCMC radiative-transfer SED fitter (starburst, AGN torus, cirrus host) for JWST NIRCam/MIRI, HST, and ALMA galaxies across z = 0..15.',
+    category: 'galaxy-ism',
+    icon: 'compare',
+    keywords: ['smart', 'jwst', 'nircam', 'miri', 'alma', 'radiative transfer', 'sed', 'mcmc', 'agn torus', 'starburst', 'cirrus', 'silicate'],
   },
   {
     id: 'thor',

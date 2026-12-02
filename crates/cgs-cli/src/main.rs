@@ -167,6 +167,48 @@ enum Commands {
         #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "csv"])]
         json: bool,
     },
+    /// Run the Dual-Engine grizli JWST/HST slitless grism forward-modeling, p(z) fitting & 2D line-map toolkit.
+    Grizli {
+        /// Preset (`niriss_glass_z185`, `nircam_fresco_z52`, `nircam_eiger_z61`, `hst_wfc3_g141_z135`).
+        #[arg(long, default_value = "niriss_glass_z185")]
+        preset: String,
+        /// Grism disperser (`niriss_gr150r`, `niriss_gr150c`, `nircam_wfss_f356w`, `nircam_wfss_f444w`, `hst_wfc3_g102`, `hst_wfc3_g141`).
+        #[arg(long)]
+        grism: Option<String>,
+        /// Target redshift z_true.
+        #[arg(long)]
+        z_true: Option<f64>,
+        /// Minimum redshift for joint 2D p(z) scan.
+        #[arg(long)]
+        z_min: Option<f64>,
+        /// Maximum redshift for joint 2D p(z) scan.
+        #[arg(long)]
+        z_max: Option<f64>,
+        /// Comma-separated observing position angles in degrees (e.g. `0,90`).
+        #[arg(long)]
+        pa: Option<String>,
+        /// Relative contamination flux strength (`0.0..=3.0`).
+        #[arg(long)]
+        contam_strength: Option<f64>,
+        /// Direct-image continuum half-light radius R_e in arcsec.
+        #[arg(long)]
+        r_eff: Option<f64>,
+        /// H-alpha line flux in 1e-17 erg s^-1 cm^-2.
+        #[arg(long)]
+        flux_ha: Option<f64>,
+        /// [OIII] 5007 line flux in 1e-17 erg s^-1 cm^-2.
+        #[arg(long)]
+        flux_oiii: Option<f64>,
+        /// [OII] 3727 line flux in 1e-17 erg s^-1 cm^-2.
+        #[arg(long)]
+        flux_oii: Option<f64>,
+        /// Emit full machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Print local Python grizli bridge status instead of running the solver.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+    },
     /// Run Dual-Engine GalaPy panchromatic UV-to-radio SED modeling & dust attenuation.
     Galapy {
         /// Astrophysical preset (highz_dsfg, local_starburst, mw_spiral, quiescent_etg, ulirg_merger).
@@ -290,6 +332,45 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         status: bool,
     },
+    /// Run the Dual-Engine Powderday/Firefly 3D dust-RT, multi-band mock imaging, and full-spectrum inversion toolkit.
+    Powderday {
+        /// Preset (`fire2_m12i_z0`, `tng50_starburst_z2`, `simba_smg_z3`, `fire2_dwarf_z6`).
+        #[arg(long, default_value = "fire2_m12i_z0")]
+        preset: String,
+        /// Hydro-snapshot suite (`fire2`, `illustris_tng`, `gizmo_simba`, `custom`).
+        #[arg(long)]
+        suite: Option<String>,
+        /// Total stellar mass log10(M_star / M_sun) (7.0..=12.5).
+        #[arg(long)]
+        log10_mstar: Option<f64>,
+        /// Star formation rate in M_sun/yr (0.01..=2000.0).
+        #[arg(long)]
+        sfr: Option<f64>,
+        /// Stellar/gas metallicity Z / Z_sun (0.01..=3.0).
+        #[arg(long)]
+        metallicity: Option<f64>,
+        /// Dust-to-metals ratio DTM (0.05..=0.70).
+        #[arg(long)]
+        dtm: Option<f64>,
+        /// Viewing inclination in degrees (0.0..=90.0).
+        #[arg(long)]
+        inclination: Option<f64>,
+        /// Redshift z (0.0..=10.0).
+        #[arg(long)]
+        redshift: Option<f64>,
+        /// Dust law (`draine_mw`, `calzetti`, `smc`).
+        #[arg(long)]
+        dust_law: Option<String>,
+        /// Firefly optical spectrum S/N per pixel (5.0..=200.0).
+        #[arg(long)]
+        firefly_snr: Option<f64>,
+        /// Emit full machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Print local Python powderday/firefly bridge status instead of running the solver.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+    },
     /// Run Dual-Engine msaexp JWST NIRSpec MSA spectroscopy & redshift template fitting.
     Msaexp {
         /// JWST NIRSpec grating/filter (prism_clear, g140m_f100lp, g235m_f170lp, g395m_f290lp).
@@ -398,6 +479,63 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Run Dual-Engine Agama Staeckel-fudge action-angle & self-consistent galactic dynamics solver.
+    Agama {
+        /// Optional preset ID (mw_mcmillan_qiso, mw_stellar_halo_dpl, thick_disk_warm, compact_elliptical_dpl).
+        #[arg(long)]
+        preset: Option<String>,
+        /// Distribution function family: quasi_isothermal or double_power_law.
+        #[arg(long, default_value = "quasi_isothermal")]
+        df_kind: String,
+        /// Hernquist bulge mass in M_sun.
+        #[arg(long, default_value_t = 9.0e9)]
+        bulge_mass_msun: f64,
+        /// Hernquist bulge scale radius in kpc.
+        #[arg(long, default_value_t = 0.7)]
+        bulge_scale_kpc: f64,
+        /// Miyamoto-Nagai disk mass in M_sun.
+        #[arg(long, default_value_t = 5.5e10)]
+        disk_mass_msun: f64,
+        /// Disk radial scale length in kpc.
+        #[arg(long, default_value_t = 3.0)]
+        disk_scale_r_kpc: f64,
+        /// Disk vertical scale height in kpc.
+        #[arg(long, default_value_t = 0.35)]
+        disk_scale_z_kpc: f64,
+        /// NFW dark halo characteristic mass in M_sun.
+        #[arg(long, default_value_t = 1.1e12)]
+        halo_mass_msun: f64,
+        /// NFW dark halo scale radius in kpc.
+        #[arg(long, default_value_t = 18.0)]
+        halo_scale_kpc: f64,
+        /// Central radial dispersion sigma_r0 in km/s (QuasiIsothermal).
+        #[arg(long, default_value_t = 95.0)]
+        sigma_r0_kms: f64,
+        /// Central vertical dispersion sigma_z0 in km/s (QuasiIsothermal).
+        #[arg(long, default_value_t = 55.0)]
+        sigma_z0_kms: f64,
+        /// Number of self-consistent iterations (1..=15).
+        #[arg(long, default_value_t = 6)]
+        n_iterations: usize,
+        /// Number of radial profile bins (16..=160).
+        #[arg(long, default_value_t = 56)]
+        n_radial: usize,
+        /// Number of mock phase-space stars to sample (64..=4000).
+        #[arg(long, default_value_t = 480)]
+        n_particles: usize,
+        /// Deterministic PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Probe local Python `agama` bridge availability instead of running a model.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+        /// Emit canonical reproducible `run_agama.py` Python script.
+        #[arg(long, default_value_t = false, conflicts_with = "json")]
+        python: bool,
+        /// Output full structured JSON payload instead of human-readable summary.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Run Dual-Engine linetools UV/optical atomic line lookup, velocity slicing, AODM, W_r & CGM AbsSystem builder.
     Linetools {
         /// Curated preset (cos_halos_lstar, dla_metal_rich, high_ion_warm_hot, mgii_outflow_doublet, weak_igm_lyman_forest).
@@ -431,6 +569,33 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         status: bool,
         /// Emit reproducible Python linetools script.
+        #[arg(long, default_value_t = false, conflicts_with = "json")]
+        python: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false, conflicts_with = "python")]
+        json: bool,
+    },
+    /// Run Dual-Engine SMART (ch-var/SMART) Bayesian MCMC radiative-transfer SED fitter for JWST-era galaxies.
+    Smart {
+        /// Curated preset (ceers_obscured_agn, jwst_highz_starburst, little_red_dot_z5, local_ulirg_arp220, z11_primordial_break).
+        #[arg(long, default_value = "ceers_obscured_agn")]
+        preset: String,
+        /// Optional galaxy redshift override z (0.0..=15.0).
+        #[arg(long)]
+        z: Option<f64>,
+        /// Number of ensemble MCMC walkers (even, 8..=32).
+        #[arg(long)]
+        walkers: Option<usize>,
+        /// Number of MCMC steps per walker (100..=1200).
+        #[arg(long)]
+        steps: Option<usize>,
+        /// Deterministic PRNG seed.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Print local Python SMART bridge status instead of running MCMC fit.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+        /// Emit reproducible Python SMART script.
         #[arg(long, default_value_t = false, conflicts_with = "json")]
         python: bool,
         /// Emit machine-readable JSON output.
@@ -1347,6 +1512,137 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Commands::Grizli {
+            preset,
+            grism,
+            z_true,
+            z_min,
+            z_max,
+            pa,
+            contam_strength,
+            r_eff,
+            flux_ha,
+            flux_oiii,
+            flux_oii,
+            json,
+            status,
+        } => {
+            use cgs_core::grizli_toolkit::{
+                detect_local_grizli_bridge, grizli_presets, run_grizli_toolkit, GrizliGrism,
+                GrizliToolkitRequest,
+            };
+
+            if status {
+                let bridge = detect_local_grizli_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&bridge)?);
+                } else {
+                    println!(
+                        "grizli engine={} native={} python_bridge={} grizli={}",
+                        bridge.native_engine,
+                        bridge.native_available,
+                        bridge.python_bridge_available,
+                        bridge.grizli_version.as_deref().unwrap_or("none")
+                    );
+                }
+                return Ok(());
+            }
+
+            let mut req = grizli_presets()
+                .into_iter()
+                .find(|p| p.id == preset)
+                .map(|p| p.request)
+                .unwrap_or_else(|| GrizliToolkitRequest {
+                    preset_id: preset.clone(),
+                    ..GrizliToolkitRequest::default()
+                });
+
+            if let Some(ref s) = grism {
+                req.grism = match s.as_str() {
+                    "niriss_gr150r" => GrizliGrism::NirissGr150r,
+                    "niriss_gr150c" => GrizliGrism::NirissGr150c,
+                    "nircam_wfss_f356w" => GrizliGrism::NircamWfssF356w,
+                    "nircam_wfss_f444w" => GrizliGrism::NircamWfssF444w,
+                    "hst_wfc3_g102" => GrizliGrism::HstWfc3G102,
+                    "hst_wfc3_g141" => GrizliGrism::HstWfc3G141,
+                    other => {
+                        return Err(format!(
+                            "Unsupported --grism '{other}' (use niriss_gr150r, niriss_gr150c, nircam_wfss_f356w, nircam_wfss_f444w, hst_wfc3_g102, hst_wfc3_g141)"
+                        )
+                        .into())
+                    }
+                };
+            }
+            if let Some(v) = z_true {
+                req.z_true = v;
+            }
+            if let Some(v) = z_min {
+                req.z_min = v;
+            }
+            if let Some(v) = z_max {
+                req.z_max = v;
+            }
+            if let Some(ref s) = pa {
+                let mut parsed = Vec::new();
+                for tok in s.split(',') {
+                    let trimmed = tok.trim();
+                    if !trimmed.is_empty() {
+                        parsed.push(trimmed.parse::<f64>()?);
+                    }
+                }
+                if !parsed.is_empty() {
+                    req.position_angles_deg = parsed;
+                }
+            }
+            if let Some(v) = contam_strength {
+                req.contam_strength = v;
+            }
+            if let Some(v) = r_eff {
+                req.r_eff_arcsec = v;
+            }
+            if let Some(v) = flux_ha {
+                req.line_flux_ha_1e17 = v;
+            }
+            if let Some(v) = flux_oiii {
+                req.line_flux_oiii_1e17 = v;
+            }
+            if let Some(v) = flux_oii {
+                req.line_flux_oii_1e17 = v;
+            }
+
+            let res = run_grizli_toolkit(&req)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "grizli {} preset={} z_true={:.4} z_MAP={:.4} (+{:.4}/-{:.4}) dchi2={:.1} contam={:.1}%",
+                    res.grism_label,
+                    res.preset_id,
+                    res.redshift_fit.z_true,
+                    res.redshift_fit.z_map,
+                    res.redshift_fit.z_err_plus,
+                    res.redshift_fit.z_err_minus,
+                    res.redshift_fit.delta_chi2,
+                    res.mean_contam_fraction * 100.0
+                );
+                println!(
+                    "{:<12} {:>8} {:>10} {:>8} {:>9} {:>10}",
+                    "Line", "obs_um", "F_1e-17", "S/N", "Re_line", "Re_ratio"
+                );
+                for lm in &res.line_maps {
+                    println!(
+                        "{:<12} {:>8.3} {:>10.2} {:>8.1} {:>9.3} {:>10.2}",
+                        lm.line_id,
+                        lm.obs_wave_um,
+                        lm.flux_recovered_1e17,
+                        lm.snr,
+                        lm.r_eff_line_arcsec,
+                        lm.r_eff_ratio
+                    );
+                }
+            }
+        }
         Commands::Galapy {
             preset,
             sfh,
@@ -1712,6 +2008,128 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Commands::Powderday {
+            preset,
+            suite,
+            log10_mstar,
+            sfr,
+            metallicity,
+            dtm,
+            inclination,
+            redshift,
+            dust_law,
+            firefly_snr,
+            json,
+            status,
+        } => {
+            use cgs_core::powderday_toolkit::{
+                detect_local_powderday_bridge, powderday_presets, run_powderday_toolkit,
+                DustExtinctionLaw, PowderdayToolkitRequest, SnapshotSuite,
+            };
+
+            if status {
+                let bridge = detect_local_powderday_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&bridge)?);
+                } else {
+                    println!(
+                        "powderday engine={} native={} powderday={} firefly={} fsps={} mode={}",
+                        bridge.engine,
+                        bridge.native_available,
+                        bridge.powderday_available,
+                        bridge.firefly_available,
+                        bridge.fsps_available,
+                        bridge.bridge_mode
+                    );
+                }
+                return Ok(());
+            }
+
+            let mut req = powderday_presets()
+                .into_iter()
+                .find(|p| p.id == preset)
+                .map(|p| p.request)
+                .unwrap_or_else(|| PowderdayToolkitRequest {
+                    preset_id: preset.clone(),
+                    ..PowderdayToolkitRequest::default()
+                });
+
+            if let Some(ref s) = suite {
+                req.snapshot_suite = match s.as_str() {
+                    "fire2" => SnapshotSuite::Fire2,
+                    "illustris_tng" => SnapshotSuite::IllustrisTng,
+                    "gizmo_simba" => SnapshotSuite::GizmoSimba,
+                    "custom" => SnapshotSuite::Custom,
+                    other => {
+                        return Err(format!(
+                            "Unsupported --suite '{other}' (use fire2, illustris_tng, gizmo_simba, custom)"
+                        )
+                        .into())
+                    }
+                };
+            }
+            if let Some(v) = log10_mstar {
+                req.log10_mstar_msun = v;
+            }
+            if let Some(v) = sfr {
+                req.sfr_msun_yr = v;
+            }
+            if let Some(v) = metallicity {
+                req.metallicity_z_solar = v;
+            }
+            if let Some(v) = dtm {
+                req.dust_to_metals_ratio = v;
+            }
+            if let Some(v) = inclination {
+                req.inclination_deg = v;
+            }
+            if let Some(v) = redshift {
+                req.redshift = v;
+            }
+            if let Some(ref s) = dust_law {
+                req.dust_law = match s.as_str() {
+                    "draine_mw" => DustExtinctionLaw::DraineMw,
+                    "calzetti" => DustExtinctionLaw::Calzetti,
+                    "smc" => DustExtinctionLaw::Smc,
+                    other => {
+                        return Err(format!(
+                            "Unsupported --dust-law '{other}' (use draine_mw, calzetti, smc)"
+                        )
+                        .into())
+                    }
+                };
+            }
+            if let Some(v) = firefly_snr {
+                req.firefly_snr = v;
+            }
+
+            let res = run_powderday_toolkit(&req)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "powderday/firefly preset={} suite={} z={:.2} i={:.1}deg A_V={:.2} T_dust(mass/lum)={:.1}/{:.1}K",
+                    res.preset_id,
+                    res.snapshot_suite,
+                    res.redshift,
+                    res.inclination_deg,
+                    res.summary.a_v_mag,
+                    res.summary.t_dust_mass_weighted_k,
+                    res.summary.t_dust_lum_weighted_k,
+                );
+                println!(
+                    "  log10(L_IR/L_sun)={:.2} IRX={:.2} Firefly Age(LW/MW)={:.2}/{:.2} Gyr [Z/H]={:+.2} E(B-V)={:.2} chi2_nu={:.2}",
+                    res.summary.log10_l_ir_lsun,
+                    res.summary.irx_log10_lir_lfuv,
+                    res.firefly.light_weighted_age_gyr,
+                    res.firefly.mass_weighted_age_gyr,
+                    res.firefly.light_weighted_zh_dex,
+                    res.firefly.ebv_mag,
+                    res.firefly.reduced_chi2,
+                );
+            }
+        }
         Commands::Msaexp {
             grating,
             preset,
@@ -1985,6 +2403,128 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
+        Commands::Agama {
+            preset,
+            df_kind,
+            bulge_mass_msun,
+            bulge_scale_kpc,
+            disk_mass_msun,
+            disk_scale_r_kpc,
+            disk_scale_z_kpc,
+            halo_mass_msun,
+            halo_scale_kpc,
+            sigma_r0_kms,
+            sigma_z0_kms,
+            n_iterations,
+            n_radial,
+            n_particles,
+            seed,
+            status,
+            python,
+            json,
+        } => {
+            use cgs_core::agama_toolkit::{
+                agama_presets, detect_local_agama_bridge, run_agama_toolkit, AgamaDfKind,
+                AgamaToolkitRequest,
+            };
+
+            if status {
+                let bridge = detect_local_agama_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&bridge)?);
+                } else {
+                    println!(
+                        "Agama Bridge | Native Rust: ready | Python agama: {}",
+                        bridge
+                            .agama_version
+                            .as_deref()
+                            .unwrap_or("not installed (Rust fallback active)")
+                    );
+                }
+            } else {
+                let req = if let Some(preset_id) = preset {
+                    let mut found = agama_presets()
+                        .into_iter()
+                        .find(|p| p.id == preset_id)
+                        .ok_or_else(|| format!("Unknown Agama preset: {preset_id}"))?
+                        .request;
+                    found.n_iterations = n_iterations;
+                    found.n_radial = n_radial;
+                    found.n_particles = n_particles;
+                    found.seed = seed;
+                    found
+                } else {
+                    let df = match df_kind.trim().to_ascii_lowercase().as_str() {
+                        "quasi_isothermal" | "qiso" | "quasiisothermal" => {
+                            AgamaDfKind::QuasiIsothermal
+                        }
+                        "double_power_law" | "dpl" | "doublepowerlaw" => {
+                            AgamaDfKind::DoublePowerLaw
+                        }
+                        other => {
+                            return Err(format!(
+                                "Invalid --df-kind '{other}': expected quasi_isothermal or double_power_law"
+                            )
+                            .into())
+                        }
+                    };
+                    AgamaToolkitRequest {
+                        preset_id: "custom".to_string(),
+                        df_kind: df,
+                        bulge_mass_msun,
+                        bulge_scale_kpc,
+                        disk_mass_msun,
+                        disk_scale_r_kpc,
+                        disk_scale_z_kpc,
+                        halo_mass_msun,
+                        halo_scale_kpc,
+                        sigma_r0_kms,
+                        sigma_z0_kms,
+                        n_iterations,
+                        n_radial,
+                        n_particles,
+                        seed,
+                        ..Default::default()
+                    }
+                };
+
+                let result = run_agama_toolkit(&req).map_err(|e| format!("agama: {e}"))?;
+                if python {
+                    println!("{}", result.run_agama_py);
+                } else if json {
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                } else {
+                    println!(
+                        "Agama Self-Consistent Galaxy | DF: {} | Iterations: {} | N = {} (seed {})",
+                        result.df_kind.display_name(),
+                        result.n_iterations,
+                        result.n_particles,
+                        result.seed
+                    );
+                    println!(
+                        "  v_circ(8.2 kpc) = {:.2} km/s | V_max = {:.2} km/s @ {:.2} kpc | Delta(R0) = {:.2} kpc",
+                        result.summary.v_circ_solar_kms,
+                        result.summary.v_max_kms,
+                        result.summary.r_vmax_kpc,
+                        result.summary.staeckel_delta_solar_kpc
+                    );
+                    println!(
+                        "  sigma(R, phi, z) @ R0 = ({:.1}, {:.1}, {:.1}) km/s | 2T/|W| = {:.3}",
+                        result.summary.sigma_r_solar_kms,
+                        result.summary.sigma_phi_solar_kms,
+                        result.summary.sigma_z_solar_kms,
+                        result.summary.virial_ratio_2t_over_w
+                    );
+                    println!(
+                        "  Median Actions (J_r, J_z, J_phi) = ({:.1}, {:.1}, {:.1}) kpc km/s | <e> = {:.3}",
+                        result.summary.median_j_r_kpc_kms,
+                        result.summary.median_j_z_kpc_kms,
+                        result.summary.median_j_phi_kpc_kms,
+                        result.summary.mean_eccentricity
+                    );
+                }
+            }
+        }
         Commands::Linetools {
             preset,
             z_abs,
@@ -2086,6 +2626,84 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             log_n_str,
                             a.dv90_kms,
                             a.flag
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Smart {
+            preset,
+            z,
+            walkers,
+            steps,
+            seed,
+            status,
+            python,
+            json,
+        } => {
+            if status {
+                let st = cgs_core::smart_toolkit::detect_local_smart_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!(
+                        "Toolkit: {} | Native: {} ({}) | Python bridge: {}",
+                        st.toolkit_id,
+                        st.native_available,
+                        st.native_engine,
+                        st.python_bridge_available
+                    );
+                    println!("Note: {}", st.probe_note);
+                }
+            } else {
+                let presets = cgs_core::smart_toolkit::smart_presets();
+                let mut req = presets
+                    .iter()
+                    .find(|p| p.id == preset)
+                    .map(|p| p.request.clone())
+                    .ok_or_else(|| {
+                        let valid: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+                        format!(
+                            "unknown SMART preset '{preset}'. Valid presets: {}",
+                            valid.join(", ")
+                        )
+                    })?;
+                if let Some(zv) = z {
+                    req.redshift = zv;
+                }
+                if let Some(w) = walkers {
+                    req.n_walkers = w;
+                }
+                if let Some(s) = steps {
+                    req.n_steps = s;
+                }
+                if let Some(sd) = seed {
+                    req.seed = sd;
+                }
+                let res = cgs_core::smart_toolkit::run_smart_toolkit(&req)
+                    .map_err(|e| format!("SMART toolkit error: {e}"))?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else if python {
+                    println!("{}", res.run_smart_py);
+                } else {
+                    println!(
+                        "SMART RT-SED MCMC Fit | preset={} | z={:.4} | d_L={:.1} Mpc | chi2_red={:.2} (dof={}) | acc={:.1}%",
+                        res.preset_id,
+                        res.redshift,
+                        res.diagnostics.luminosity_distance_mpc,
+                        res.diagnostics.reduced_chi2,
+                        res.diagnostics.dof,
+                        res.diagnostics.acceptance_rate * 100.0
+                    );
+                    println!(
+                        "{:<18} {:>10} {:>10} {:>10} {:>10} {:>10}",
+                        "Parameter", "Best-Fit", "P16", "Median", "P84", "Unit"
+                    );
+                    for p in &res.posteriors {
+                        println!(
+                            "{:<18} {:>10.3} {:>10.3} {:>10.3} {:>10.3} {:>10}",
+                            p.name, p.best_fit, p.p16, p.p50, p.p84, p.unit
                         );
                     }
                 }
@@ -2852,6 +3470,41 @@ mod tests {
     }
 
     #[test]
+    fn test_grizli_cli_subcommand_parses() {
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "grizli",
+            "--preset",
+            "nircam_fresco_z52",
+            "--grism",
+            "nircam_wfss_f444w",
+            "--z-true",
+            "5.2",
+            "--pa",
+            "15,105",
+            "--json",
+        ])
+        .expect("cgs grizli should parse cleanly");
+        match cli.command {
+            Commands::Grizli {
+                preset,
+                grism,
+                z_true,
+                pa,
+                json,
+                ..
+            } => {
+                assert_eq!(preset, "nircam_fresco_z52");
+                assert_eq!(grism.as_deref(), Some("nircam_wfss_f444w"));
+                assert_eq!(z_true, Some(5.2));
+                assert_eq!(pa.as_deref(), Some("15,105"));
+                assert!(json);
+            }
+            _ => panic!("Expected Grizli subcommand"),
+        }
+    }
+
+    #[test]
     fn test_halox_cli_subcommand_parses() {
         let cli = Cli::try_parse_from([
             "cgs",
@@ -2887,6 +3540,45 @@ mod tests {
                 assert!(json);
             }
             _ => panic!("Expected Halox subcommand"),
+        }
+    }
+
+    #[test]
+    fn test_powderday_cli_subcommand_parses() {
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "powderday",
+            "--preset",
+            "tng50_starburst_z2",
+            "--suite",
+            "illustris_tng",
+            "--sfr",
+            "120.0",
+            "--dust-law",
+            "calzetti",
+            "--firefly-snr",
+            "30.0",
+            "--json",
+        ])
+        .expect("cgs powderday should parse cleanly");
+        match cli.command {
+            Commands::Powderday {
+                preset,
+                suite,
+                sfr,
+                dust_law,
+                firefly_snr,
+                json,
+                ..
+            } => {
+                assert_eq!(preset, "tng50_starburst_z2");
+                assert_eq!(suite.as_deref(), Some("illustris_tng"));
+                assert_eq!(sfr, Some(120.0));
+                assert_eq!(dust_law.as_deref(), Some("calzetti"));
+                assert_eq!(firefly_snr, Some(30.0));
+                assert!(json);
+            }
+            _ => panic!("Expected Powderday subcommand"),
         }
     }
 
@@ -3027,5 +3719,43 @@ mod tests {
             }
             _ => panic!("Expected Pianistpy subcommand"),
         }
+    }
+
+    #[test]
+    fn test_cli_parse_agama_subcommand() {
+        let parsed = Cli::try_parse_from([
+            "cgs",
+            "agama",
+            "--df-kind",
+            "double_power_law",
+            "--halo-mass-msun",
+            "1.5e12",
+            "--n-iterations",
+            "8",
+            "--n-particles",
+            "256",
+            "--json",
+        ])
+        .expect("agama CLI flags should parse");
+
+        match parsed.command {
+            Commands::Agama {
+                df_kind,
+                halo_mass_msun,
+                n_iterations,
+                n_particles,
+                json,
+                ..
+            } => {
+                assert_eq!(df_kind, "double_power_law");
+                assert!((halo_mass_msun - 1.5e12).abs() < 1.0);
+                assert_eq!(n_iterations, 8);
+                assert_eq!(n_particles, 256);
+                assert!(json);
+            }
+            _ => panic!("Expected Agama subcommand"),
+        }
+        assert!(Cli::try_parse_from(["cgs", "agama", "--json", "--python"]).is_err());
+        assert!(Cli::try_parse_from(["cgs", "agama", "--status", "--json"]).is_ok());
     }
 }

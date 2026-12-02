@@ -133,6 +133,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             default_payload: empty_object,
         },
         ToolkitContractSpec {
+            name: "grizli",
+            discovery_route: "/api/toolkits/grizli/status",
+            run_route: "/api/toolkits/grizli/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
             name: "halotools",
             discovery_route: "/api/toolkits/halotools/status",
             run_route: "/api/toolkits/halotools/run",
@@ -241,6 +247,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             default_payload: empty_object,
         },
         ToolkitContractSpec {
+            name: "smart",
+            discovery_route: "/api/toolkits/smart/status",
+            run_route: "/api/toolkits/smart/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
             name: "swift",
             discovery_route: "/api/toolkits/swift/status",
             run_route: "/api/toolkits/swift/run",
@@ -280,6 +292,18 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             name: "pianistpy",
             discovery_route: "/api/toolkits/pianistpy/status",
             run_route: "/api/toolkits/pianistpy/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "powderday",
+            discovery_route: "/api/toolkits/powderday/status",
+            run_route: "/api/toolkits/powderday/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "agama",
+            discovery_route: "/api/toolkits/agama/status",
+            run_route: "/api/toolkits/agama/run",
             default_payload: empty_object,
         },
     ]
@@ -438,7 +462,7 @@ fn audit_finite_scientific_json(route: &str, value: &Value, path: &str) -> usize
 async fn toolkits_discovery_endpoints_return_200_json_without_host_path_leaks() {
     let (app, cache_dir) = build_test_app("discovery", None);
     let toolkits = all_toolkits();
-    assert_eq!(toolkits.len(), 40, "expected all 40 merged Dual-Engine toolkits");
+    assert_eq!(toolkits.len(), 44, "expected all 44 merged Dual-Engine toolkits");
 
     for tk in &toolkits {
         let (status, raw) = send_raw_request(

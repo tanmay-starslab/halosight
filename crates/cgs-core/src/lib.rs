@@ -24,6 +24,7 @@
 
 pub mod absorbers;
 pub mod adaptive_svo;
+pub mod agama_toolkit;
 pub mod agn_smbh;
 pub mod arepo_sublink_toolkit;
 pub mod athena_toolkit;
@@ -69,6 +70,7 @@ pub mod galapy_toolkit;
 pub mod galpy_toolkit;
 pub mod gizmo_fire_toolkit;
 pub mod grb_afterglow;
+pub mod grizli_toolkit;
 pub mod gw_smbh;
 pub mod habitability_ebm;
 pub mod halotools_toolkit;
@@ -103,6 +105,7 @@ pub mod perf_accel;
 pub mod phase_space;
 pub mod phoebe_toolkit;
 pub mod pianistpy_toolkit;
+pub mod powderday_toolkit;
 pub mod ppxf_toolkit;
 pub mod profiles;
 pub mod project_bundle;
@@ -126,6 +129,7 @@ pub mod sed_fitter;
 pub mod selection;
 pub mod shocks;
 pub mod skirt_toolkit;
+pub mod smart_toolkit;
 pub(crate) mod subprocess_probe;
 pub use subprocess_probe::{
     run_bounded_command_timeout, run_bounded_command_until, BoundedProbeError, BoundedProbeOutput,

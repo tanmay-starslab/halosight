@@ -45,13 +45,17 @@ export type ToolkitGlassIconId =
   | 'gizmo-fire'
   | 'mesa'
   | 'msaexp'
+  | 'grizli'
   | 'swift'
   | 'rbcodes'
   | 'pyigm'
   | 'pianistpy'
+  | 'powderday'
   | 'linetools'
+  | 'smart'
   | 'galapy'
-  | 'thor';
+  | 'thor'
+  | 'agama';
 
 interface GlassPalette {
   readonly bg0: string;
@@ -1069,6 +1073,39 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
     <line x1="29.6" y1="9.5" x2="29.6" y2="13.2" stroke="#c084fc" stroke-width="1.35" stroke-linecap="round"/>
     <path d="M9 39.2L14 38.4L19 40.1L24 38.7L29 39.8L34 38.5L39 39.4" stroke="#34d399" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/>`,
   ),
+  // 32. SMART — JWST Radiative-Transfer SED Decomposition & Bayesian MCMC Torus Prism
+  smart: buildGlassIcon(
+    'smart',
+    {
+      bg0: '#2e1038',
+      bg1: '#1a0b2e',
+      bg2: '#090717',
+      glow: '#f59e0b',
+      rim0: '#fcd34d',
+      rim1: '#e879f9',
+      bounce: '#38bdf8',
+    },
+    `<linearGradient id="hstk-smart-sed" x1="8" y1="30" x2="40" y2="16" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8"/>
+       <stop offset="50%" stop-color="#fbbf24"/>
+       <stop offset="100%" stop-color="#f97316"/>
+     </linearGradient>
+     <linearGradient id="hstk-smart-torus" x1="14" y1="22" x2="36" y2="34" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#e879f9" stop-opacity="0.88"/>
+       <stop offset="100%" stop-color="#f59e0b" stop-opacity="0.28"/>
+     </linearGradient>
+     <linearGradient id="hstk-smart-post" x1="24" y1="10" x2="24" y2="39" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.30"/>
+       <stop offset="100%" stop-color="#a855f7" stop-opacity="0.04"/>
+     </linearGradient>`,
+    `<ellipse cx="24" cy="24" rx="13.5" ry="6.2" transform="rotate(-14 24 24)" fill="url(#hstk-smart-torus)" stroke="#f5d0fe" stroke-opacity="0.55" stroke-width="0.9"/>
+     <path d="M8.5 34.5 C12.5 32 14.5 22 18.5 20.5 C22 19.2 23.5 25.5 26.8 17.5 C30 10.5 34 15.5 39.5 27.5 L39.5 37 L8.5 37 Z" fill="url(#hstk-smart-post)"/>
+     <path d="M8.5 34.5 C12.5 32 14.5 22 18.5 20.5 C22 19.2 23.5 25.5 26.8 17.5 C30 10.5 34 15.5 39.5 27.5" stroke="url(#hstk-smart-sed)" stroke-width="2.15" stroke-linecap="round" fill="none"/>
+     <path d="M10 35.5 C15 33 21 26 27 24.5 C32 23.5 35.5 28 39 33" stroke="#34d399" stroke-opacity="0.75" stroke-width="1.2" stroke-dasharray="2.2 1.8" fill="none"/>
+     <circle cx="15.2" cy="24.5" r="1.6" fill="#38bdf8" stroke="#ffffff" stroke-width="0.6"/>
+     <circle cx="24.2" cy="21.8" r="1.7" fill="#fbbf24" stroke="#ffffff" stroke-width="0.6"/>
+     <circle cx="31.5" cy="14.6" r="1.7" fill="#f97316" stroke="#ffffff" stroke-width="0.6"/>`,
+  ),
   // 37. GalaPy — Panchromatic UV-to-Radio SED & Two-Component Energy-Balanced Dust Re-Emission
   galapy: buildGlassIcon(
     'galapy',
@@ -1203,6 +1240,112 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <circle cx="27.5" cy="18.5" r="1.5" fill="#fde047"/>
      <circle cx="37.5" cy="13.5" r="1.7" fill="#fb923c"/>`,
   ),
+
+  // 41. Powderday / Firefly — 3D dust radiative transfer warm glowing shell + panchromatic UV-to-FIR prism + firefly optical sparks
+  powderday: buildGlassIcon(
+    'powderday',
+    {
+      bg0: '#4a1d11',
+      bg1: '#1c1028',
+      bg2: '#090916',
+      glow: '#fb923c',
+      rim0: '#fed7aa',
+      rim1: '#f97316',
+      bounce: '#38bdf8',
+    },
+    `<linearGradient id="hstk-powderday-sed" x1="0" y1="0" x2="1" y2="0">
+       <stop offset="0%" stop-color="#38bdf8"/>
+       <stop offset="42%" stop-color="#fde047"/>
+       <stop offset="76%" stop-color="#fb923c"/>
+       <stop offset="100%" stop-color="#ef4444"/>
+     </linearGradient>
+     <radialGradient id="hstk-powderday-dust" cx="50%" cy="50%" r="50%">
+       <stop offset="0%" stop-color="#fff7ed" stop-opacity="0.95"/>
+       <stop offset="45%" stop-color="#fb923c" stop-opacity="0.72"/>
+       <stop offset="100%" stop-color="#7c2d12" stop-opacity="0"/>
+     </radialGradient>`,
+    `<ellipse cx="24" cy="23" rx="14.5" ry="9.5" fill="url(#hstk-powderday-dust)" transform="rotate(-16 24 23)"/>
+     <ellipse cx="24" cy="23" rx="12" ry="4.8" fill="none" stroke="#fed7aa" stroke-opacity="0.55" stroke-width="1.2" transform="rotate(-16 24 23)"/>
+     <path d="M 8 34 C 12 24, 15 16, 19 21 C 23 26, 26 27, 29 19 C 32 13, 36 16, 40 31" fill="none" stroke="url(#hstk-powderday-sed)" stroke-width="2.2" stroke-linecap="round"/>
+     <circle cx="24" cy="23" r="3.1" fill="#ffffff"/>
+     <circle cx="15" cy="18" r="1.5" fill="#7dd3fc"/>
+     <circle cx="33.5" cy="16.5" r="1.7" fill="#fde047"/>
+     <circle cx="36" cy="28" r="1.4" fill="#fb923c"/>`,
+  ),
+
+  // 44. Agama — Action-Angle Orbital Torus & Self-Consistent Galactic Potential
+  agama: buildGlassIcon(
+    'agama',
+    {
+      bg0: '#1c2359',
+      bg1: '#0f163b',
+      bg2: '#070b1e',
+      glow: '#38bdf8',
+      rim0: '#a5f3fc',
+      rim1: '#818cf8',
+      bounce: '#f59e0b',
+    },
+    `<linearGradient id="hstk-agama-torus" x1="8" y1="14" x2="40" y2="34" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8"/>
+       <stop offset="52%" stop-color="#818cf8"/>
+       <stop offset="100%" stop-color="#fbbf24"/>
+     </linearGradient>
+     <linearGradient id="hstk-agama-orbit" x1="12" y1="36" x2="36" y2="12" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#67e8f9"/>
+       <stop offset="55%" stop-color="#e0e7ff"/>
+       <stop offset="100%" stop-color="#fcd34d"/>
+     </linearGradient>
+     <radialGradient id="hstk-agama-core" cx="24" cy="24.5" r="8.5" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#ffffff" stop-opacity="0.96"/>
+       <stop offset="42%" stop-color="#93c5fd" stop-opacity="0.65"/>
+       <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+     </radialGradient>`,
+    `<circle cx="24" cy="24.5" r="8.5" fill="url(#hstk-agama-core)"/>
+     <ellipse cx="24" cy="24.5" rx="15.4" ry="6.2" transform="rotate(-16 24 24.5)" stroke="url(#hstk-agama-torus)" stroke-width="2.0" fill="none"/>
+     <ellipse cx="24" cy="24.5" rx="13.2" ry="9.8" transform="rotate(24 24 24.5)" stroke="url(#hstk-agama-orbit)" stroke-opacity="0.78" stroke-width="1.45" fill="none"/>
+     <ellipse cx="24" cy="24.5" rx="7.6" ry="13.6" transform="rotate(-8 24 24.5)" stroke="#bae6fd" stroke-opacity="0.58" stroke-width="1.15" stroke-dasharray="2.4 1.8" fill="none"/>
+     <circle cx="24" cy="24.5" r="2.6" fill="#ffffff"/>
+     <circle cx="36.2" cy="21.0" r="2.0" fill="#fde047" stroke="#ffffff" stroke-width="0.7"/>
+     <circle cx="13.5" cy="29.4" r="1.7" fill="#67e8f9" stroke="#ffffff" stroke-width="0.65"/>`,
+  ),
+
+  // 42. grizli — Multi-PA Orthogonal Slitless Grism Dispersion Beams & Emission-Line Knots
+  grizli: buildGlassIcon(
+    'grizli',
+    {
+      bg0: '#161b48',
+      bg1: '#0c1130',
+      bg2: '#050819',
+      glow: '#38bdf8',
+      rim0: '#7dd3fc',
+      rim1: '#fb7185',
+      bounce: '#fbbf24',
+    },
+    `<linearGradient id="hstk-grizli-beam-r" x1="8" y1="24" x2="40" y2="24" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.22"/>
+       <stop offset="35%" stop-color="#38bdf8"/>
+       <stop offset="68%" stop-color="#fbbf24"/>
+       <stop offset="100%" stop-color="#fb7185"/>
+     </linearGradient>
+     <linearGradient id="hstk-grizli-beam-c" x1="24" y1="8" x2="24" y2="40" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.2"/>
+       <stop offset="45%" stop-color="#a78bfa"/>
+       <stop offset="100%" stop-color="#fb7185"/>
+     </linearGradient>
+     <radialGradient id="hstk-grizli-gal" cx="24" cy="24" r="9" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#ffffff" stop-opacity="0.95"/>
+       <stop offset="45%" stop-color="#38bdf8" stop-opacity="0.55"/>
+       <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+     </radialGradient>`,
+    `<rect x="8.5" y="21.4" width="31" height="5.2" rx="2.6" fill="url(#hstk-grizli-beam-r)" fill-opacity="0.86"/>
+     <rect x="21.4" y="8.5" width="5.2" height="31" rx="2.6" fill="url(#hstk-grizli-beam-c)" fill-opacity="0.72"/>
+     <circle cx="24" cy="24" r="8.5" fill="url(#hstk-grizli-gal)"/>
+     <circle cx="24" cy="24" r="2.2" fill="#ffffff"/>
+     <circle cx="31.5" cy="24" r="2.1" fill="#fde047" stroke="#ffffff" stroke-width="0.75"/>
+     <circle cx="36.2" cy="24" r="1.8" fill="#fb7185" stroke="#ffe4e6" stroke-width="0.7"/>
+     <circle cx="24" cy="33.2" r="1.7" fill="#fb7185" stroke="#ffe4e6" stroke-width="0.7"/>
+     <line x1="11" y1="15.5" x2="37" y2="12.5" stroke="#94a3b8" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="2 2"/>`,
+  ),
 };
 
 /**
@@ -1212,6 +1355,9 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
 const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'msaexp-toolkit': 'msaexp',
   'nirspec-msa': 'msaexp',
+  'grizli-toolkit': 'grizli',
+  'grizli-grism': 'grizli',
+  'wfss-grizli': 'grizli',
   'prospector-toolkit': 'prospector',
   'cloudy-toolkit': 'cloudy',
   'trident-yt': 'trident',
@@ -1248,11 +1394,19 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'pyigm-toolkit': 'pyigm',
   'pianistpy-toolkit': 'pianistpy',
   'pianistpy-studio': 'pianistpy',
+  'powderday-toolkit': 'powderday',
+  'powderday-firefly': 'powderday',
+  firefly: 'powderday',
   'linetools-toolkit': 'linetools',
+  'smart-toolkit': 'smart',
+  'smart-sed': 'smart',
+  'ch-var-smart': 'smart',
   'galapy-toolkit': 'galapy',
   'galapy-sed': 'galapy',
   'thor-toolkit': 'thor',
   'thor-mcrt': 'thor',
+  'agama-toolkit': 'agama',
+  'agama-studio': 'agama',
 };
 
 export function resolveToolkitGlassIconId(id: string): ToolkitGlassIconId | null {

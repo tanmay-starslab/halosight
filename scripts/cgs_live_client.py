@@ -75,6 +75,7 @@ def _is_retryable_request(method: str, headers: dict[str, str] | None = None) ->
     return False
 
 CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
+    "agama",
     "arepo-sublink",
     "athena",
     "bagpipes",
@@ -90,6 +91,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "galapy",
     "galpy-gala",
     "gizmo-fire",
+    "grizli",
     "halotools",
     "halox",
     "lenstronomy",
@@ -98,6 +100,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "msaexp",
     "phoebe",
     "pianistpy",
+    "powderday",
     "ppxf",
     "prospector",
     "pyigm",
@@ -109,6 +112,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "rebound",
     "rockstar",
     "skirt",
+    "smart",
     "swift",
     "thor",
     "trident-yt",
