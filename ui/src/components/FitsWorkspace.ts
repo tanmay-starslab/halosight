@@ -410,6 +410,8 @@ export class FitsWorkspace {
     map: Map2DDescriptor;
     key: string;
     canvas: HTMLCanvasElement;
+    stretchLo: number;
+    stretchHi: number;
   } | null = null;
 
   constructor(opts: FitsWorkspaceOptions = {}) {
@@ -848,17 +850,42 @@ export class FitsWorkspace {
       ctx.strokeStyle = axisStroke;
       ctx.strokeRect(cbX + 0.5, cbY + 0.5, cbW - 1, cbH - 1);
 
-      let vLo = Infinity;
-      let vHi = -Infinity;
-      for (let i = 0; i < desc.values.length; i++) {
-        const v = desc.values[i];
-        if (v === null || !Number.isFinite(v)) continue;
-        if (v < vLo) vLo = v;
-        if (v > vHi) vHi = v;
-      }
-      if (!Number.isFinite(vLo) || !Number.isFinite(vHi) || vHi <= vLo) {
-        vLo = 0;
-        vHi = 1;
+      let vLo: number;
+      let vHi: number;
+      if (
+        this.rasterCache &&
+        this.rasterCache.map === desc &&
+        Number.isFinite(this.rasterCache.stretchLo) &&
+        Number.isFinite(this.rasterCache.stretchHi) &&
+        this.rasterCache.stretchHi > this.rasterCache.stretchLo
+      ) {
+        vLo = this.rasterCache.stretchLo;
+        vHi = this.rasterCache.stretchHi;
+      } else {
+        let rawLo = Infinity;
+        let rawHi = -Infinity;
+        for (let i = 0; i < desc.values.length; i++) {
+          const v = desc.values[i];
+          if (v === null || !Number.isFinite(v)) continue;
+          if (v < rawLo) rawLo = v;
+          if (v > rawHi) rawHi = v;
+        }
+        if (!Number.isFinite(rawLo) || !Number.isFinite(rawHi) || rawHi <= rawLo) {
+          rawLo = 0;
+          rawHi = 1;
+        }
+        const sctx = prepareStretchContext(
+          desc.values,
+          rawLo,
+          rawHi,
+          this.inspector.getStretch(),
+          Boolean(desc.diverging),
+          false,
+          this.inspector.getContrast(),
+          this.inspector.getBias(),
+        );
+        vLo = Number.isFinite(sctx.lo) ? sctx.lo : rawLo;
+        vHi = Number.isFinite(sctx.hi) && sctx.hi > vLo ? sctx.hi : rawHi;
       }
       const fmtCb = (v: number) =>
         Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0)
@@ -1365,7 +1392,13 @@ export class FitsWorkspace {
           }
           octx.putImageData(img, 0, 0);
           offscreen = nextCanvas;
-          this.rasterCache = { map: desc, key: cacheKey, canvas: nextCanvas };
+          this.rasterCache = {
+            map: desc,
+            key: cacheKey,
+            canvas: nextCanvas,
+            stretchLo: sctx.lo,
+            stretchHi: sctx.hi,
+          };
         }
       }
 

@@ -51,7 +51,12 @@ import {
 } from './components/Viewport3D';
 import type { VoInteropTabId } from './components/VoInteropModal';
 import { WorkflowStepper } from './components/WorkflowStepper';
-import { APP_VERSION, CATALOG_OBJECTS, EMISSION_LINE_MAP } from './data/catalog';
+import {
+  APP_VERSION,
+  CATALOG_OBJECTS,
+  EMISSION_LINE_MAP,
+  resolveActiveFieldWindow,
+} from './data/catalog';
 import { completePendingOpenRouterOAuth } from './lib/aiAuth';
 import { normalizeDeepLinkLabId } from './lib/deepLinks';
 import {
@@ -3250,12 +3255,21 @@ function bootstrap(): void {
         label: s.label || s.ionId,
         logN: s.logNTotal,
       }));
+    const activeFieldWin = resolveActiveFieldWindow({
+      renderMode: st.renderMode,
+      activeField: st.activeField,
+      activeEmissionLine: st.activeEmissionLine,
+      transferPreset: st.transfer.preset,
+      liveRange: viewport.getActiveColorbarRange(),
+    });
     return {
       scale: st.activeScale,
       galaxyLabel: obj.name,
       suite: obj.suite,
       fieldLabel: st.renderMode === 'emission' ? `SB_${st.activeEmissionLine}` : st.activeField,
       colormap: st.colorblindSafe ? 'cividis' : st.transfer.colormap || 'inferno',
+      fieldRange: activeFieldWin.fieldRange,
+      fieldUnit: activeFieldWin.fieldUnit,
       bKpc,
       rVirKpc,
       redshift: obj.redshift,

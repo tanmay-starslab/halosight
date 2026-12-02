@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { formatSciUnicode, parseMathRuns } from '../../utils/mathFormat';
+import { resolveActiveFieldWindow } from '../../data/catalog';
 import {
   getColormapGradientStops,
   resolveFieldColorbarMeta,
@@ -232,5 +233,67 @@ describe('Audit 36: UI Chart Axes, Legends, Tooltips & Publication Export Fideli
         `${file} must not pass raw .toExponential() to ctx.fillText(): ${fillTextWithExp.join(' | ')}`,
       );
     }
+  });
+
+  it('Review fixes: preserves SpectraPane hit-test layouts, passes rendered field window/unit, and matches FITS colorbar to active stretch', () => {
+    // 1. SpectraPane.renderExportCanvas saves and restores lastStackLayout & lastDetectLayout
+    const spectraSrc = readComponent('SpectraPane.ts');
+    assert.ok(
+      spectraSrc.includes('const prevStackLayout = this.lastStackLayout;') &&
+        spectraSrc.includes('const prevDetectLayout = this.lastDetectLayout;') &&
+        spectraSrc.includes('this.lastStackLayout = prevStackLayout;') &&
+        spectraSrc.includes('this.lastDetectLayout = prevDetectLayout;'),
+      'SpectraPane.renderExportCanvas must save and restore live hit-test layouts',
+    );
+
+    // 2. Active field window & unit resolution matches live shader window, THOR/Nelson16 presets, and emission lines
+    const thorWin = resolveActiveFieldWindow({
+      renderMode: 'volume',
+      activeField: 'T',
+      transferPreset: 'thor',
+    });
+    assert.deepEqual(thorWin.fieldRange, [3.9, 6.3]);
+    assert.equal(thorWin.fieldUnit, 'log₁₀ T (K)');
+
+    const nelsonWin = resolveActiveFieldWindow({
+      renderMode: 'volume',
+      activeField: 'T',
+      transferPreset: 'nelson16',
+    });
+    assert.deepEqual(nelsonWin.fieldRange, [4.4, 6.3]);
+
+    const liveOverride = resolveActiveFieldWindow({
+      renderMode: 'volume',
+      activeField: 'T',
+      transferPreset: 'thor',
+      liveRange: [4.1, 5.9],
+    });
+    assert.deepEqual(liveOverride.fieldRange, [4.1, 5.9]);
+
+    const emisWin = resolveActiveFieldWindow({
+      renderMode: 'emission',
+      activeField: 'nH',
+      activeEmissionLine: 'Ha_6563',
+    });
+    assert.deepEqual(emisWin.fieldRange, [-21.5, -14.5]);
+    assert.ok(emisWin.fieldUnit.includes('SB'));
+
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src', 'main.ts'), 'utf8');
+    assert.ok(
+      mainSrc.includes('fieldRange: activeFieldWin.fieldRange') &&
+        mainSrc.includes('fieldUnit: activeFieldWin.fieldUnit') &&
+        mainSrc.includes('viewport.getActiveColorbarRange()'),
+      'main.ts must pass active rendered fieldRange and fieldUnit into FigureComposerContext',
+    );
+
+    // 3. FitsWorkspace export colorbar uses cached stretch bounds (e.g. zscale) rather than raw data extrema
+    const fitsSrc = readComponent('FitsWorkspace.ts');
+    assert.ok(
+      fitsSrc.includes('stretchLo: sctx.lo') &&
+        fitsSrc.includes('stretchHi: sctx.hi') &&
+        fitsSrc.includes('this.rasterCache.stretchLo') &&
+        fitsSrc.includes('this.rasterCache.stretchHi'),
+      'FitsWorkspace exportCanvasPng must reuse stretchLo/stretchHi matching the rendered raster',
+    );
   });
 });

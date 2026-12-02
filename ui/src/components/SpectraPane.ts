@@ -8639,7 +8639,14 @@ export class SpectraPane {
     ctx.fillRect(0, 0, baseW, baseH);
     ctx.textBaseline = 'alphabetic';
     ctx.textAlign = 'left';
-    this.renderStaticSpectraToContext(ctx, baseW, baseH, pal, st, visible);
+    const prevStackLayout = this.lastStackLayout;
+    const prevDetectLayout = this.lastDetectLayout;
+    try {
+      this.renderStaticSpectraToContext(ctx, baseW, baseH, pal, st, visible);
+    } finally {
+      this.lastStackLayout = prevStackLayout;
+      this.lastDetectLayout = prevDetectLayout;
+    }
     return off;
   }
 
