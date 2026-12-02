@@ -1037,14 +1037,18 @@ pub fn compute_loading_profiles(
 
     let n = snap.len();
     let chunk_size = (n / rayon::current_num_threads().max(1)).clamp(512, 8192);
+    let n_chunks = n.div_ceil(chunk_size);
+    let halo_pot =
+        PrecomputedHaloPotential::new(meta.m200c_msun, meta.rvir_kpc, meta.c200, meta.m_star_msun);
 
-    let merged_accums: Vec<ShellAccum> = (0..n)
+    let merged_accums: Vec<ShellAccum> = (0..n_chunks)
         .into_par_iter()
-        .chunks(chunk_size)
         .fold(
             || vec![ShellAccum::default(); n_bins],
-            |mut accs, chunk| {
-                for i in chunk {
+            |mut accs, chunk_idx| {
+                let start = chunk_idx * chunk_size;
+                let end = (start + chunk_size).min(n);
+                for i in start..end {
                     let dx = snap.x_kpc[i] as f64 - meta.center[0];
                     let dy = snap.y_kpc[i] as f64 - meta.center[1];
                     let dz = snap.z_kpc[i] as f64 - meta.center[2];
@@ -1115,13 +1119,7 @@ pub fn compute_loading_profiles(
                             _ => {}
                         }
 
-                        let phi_abs = halo_potential_abs_kms2(
-                            r,
-                            meta.m200c_msun,
-                            meta.rvir_kpc,
-                            meta.c200,
-                            meta.m_star_msun,
-                        );
+                        let phi_abs = halo_pot.potential_abs_kms2(r);
                         let (_be, _vb_signed, vb_pos, escaping) =
                             evaluate_bernoulli(v2.sqrt(), temp, x_hi, phi_abs);
                         if escaping {

@@ -188,31 +188,44 @@ impl CosLsf {
     /// and a cached radix-2 FFT convolution when the kernel half-width `R` is wide (`n * R`
     /// above the crossover threshold).
     pub fn convolve(self, flux: &[f64], dv_kms: f64, lambda_a: f64) -> Vec<f64> {
+        let mut out = vec![0.0_f64; flux.len()];
+        self.convolve_into(flux, dv_kms, lambda_a, &mut out);
+        out
+    }
+
+    /// Convolve a normalised flux array into a pre-allocated output slice `out` (zero per-call
+    /// heap allocations on the cached FFT path).
+    pub fn convolve_into(self, flux: &[f64], dv_kms: f64, lambda_a: f64, out: &mut [f64]) {
         let n = flux.len();
+        assert_eq!(out.len(), n, "CosLsf::convolve_into output length mismatch");
         if n < 3 || !(dv_kms > 0.0 && dv_kms.is_finite()) || !lambda_a.is_finite() {
-            return flux.to_vec();
+            out.copy_from_slice(flux);
+            return;
         }
         // Edge padding makes offsets beyond n pixels redundant, so n bounds the kernel.
         let radius = self.kernel_radius(lambda_a, dv_kms, n);
         if should_use_fft(n, radius) && flux.iter().all(|v| v.is_finite()) {
-            return self.convolve_fft_cached(flux, dv_kms, lambda_a, radius);
+            self.convolve_fft_cached_into(flux, dv_kms, lambda_a, radius, out);
+            return;
         }
         let kernel = self.kernel(lambda_a, dv_kms, n);
         let actual_radius = kernel.len() / 2;
-        convolve_direct_with_kernel(flux, &kernel, actual_radius)
+        convolve_direct_with_kernel_into(flux, &kernel, actual_radius, out);
     }
 
-    fn convolve_fft_cached(
+    fn convolve_fft_cached_into(
         self,
         flux: &[f64],
         dv_kms: f64,
         lambda_a: f64,
         radius: usize,
-    ) -> Vec<f64> {
+        out: &mut [f64],
+    ) {
         let n = flux.len();
         let fft_len = (n + 2 * radius).next_power_of_two();
         if fft_len > FFT_MAX_CACHED_LEN {
-            return self.convolve_fft_uncached(flux, dv_kms, lambda_a, radius);
+            self.convolve_fft_uncached_into(flux, dv_kms, lambda_a, radius, out);
+            return;
         }
         let key = FftKernelKey {
             lsf: self,
@@ -230,22 +243,24 @@ impl CosLsf {
                 let actual_fft_len = (n + 2 * actual_radius).next_power_of_two();
                 (kernel, actual_radius, actual_fft_len)
             });
-            convolve_fft_with_cached_kernel(
+            convolve_fft_with_cached_kernel_into(
                 flux,
                 &entry,
                 &mut cache.scratch_re,
                 &mut cache.scratch_im,
-            )
-        })
+                out,
+            );
+        });
     }
 
-    fn convolve_fft_uncached(
+    fn convolve_fft_uncached_into(
         self,
         flux: &[f64],
         dv_kms: f64,
         lambda_a: f64,
         radius: usize,
-    ) -> Vec<f64> {
+        out: &mut [f64],
+    ) {
         let n = flux.len();
         let kernel = self.kernel(lambda_a, dv_kms, n);
         let actual_radius = kernel.len() / 2;
@@ -255,7 +270,7 @@ impl CosLsf {
         let (k_re, k_im) = build_wrapped_kernel_spectrum(&kernel, &plan);
         let mut buf_re = Vec::new();
         let mut buf_im = Vec::new();
-        convolve_fft_with_spectrum(
+        convolve_fft_with_spectrum_into(
             flux,
             actual_radius,
             &plan,
@@ -263,7 +278,8 @@ impl CosLsf {
             &k_im,
             &mut buf_re,
             &mut buf_im,
-        )
+            out,
+        );
     }
 
     /// FWHM of the tabulated core [km/s] at `lambda_a` (wings excluded).
@@ -305,16 +321,18 @@ fn dot_product(a: &[f64], b: &[f64]) -> f64 {
     (s0 + s1) + (s2 + s3) + rem
 }
 
-/// Direct edge-clamped 1D convolution split into branchless interior and boundary regions.
-///
-/// The interior (`radius..n-radius`) runs a contiguous slice dot product per pixel with no
-/// clamping branches. Left and right boundaries collapse clamped edge taps into `O(1)`
-/// prefix/suffix kernel weight multiplies plus a single contiguous in-bounds slice dot product.
-fn convolve_direct_with_kernel(flux: &[f64], kernel: &[f64], radius: usize) -> Vec<f64> {
+/// Direct edge-clamped 1D convolution split into branchless interior and boundary regions,
+/// writing into a pre-allocated output slice `out`.
+fn convolve_direct_with_kernel_into(
+    flux: &[f64],
+    kernel: &[f64],
+    radius: usize,
+    out: &mut [f64],
+) {
     let n = flux.len();
     let klen = kernel.len();
     debug_assert_eq!(klen, 2 * radius + 1);
-    let mut out = vec![0.0_f64; n];
+    debug_assert_eq!(out.len(), n);
 
     let left_end = radius.min(n);
     let right_start = n.saturating_sub(radius).max(left_end);
@@ -364,7 +382,12 @@ fn convolve_direct_with_kernel(flux: &[f64], kernel: &[f64], radius: usize) -> V
         *slot = dot_product(&flux[flux_lo..(flux_lo + in_len)], &kernel[..right_clamp_j])
             + last_val * suffix[right_clamp_j];
     }
+}
 
+#[cfg(test)]
+fn convolve_direct_with_kernel(flux: &[f64], kernel: &[f64], radius: usize) -> Vec<f64> {
+    let mut out = vec![0.0_f64; flux.len()];
+    convolve_direct_with_kernel_into(flux, kernel, radius, &mut out);
     out
 }
 
@@ -569,18 +592,15 @@ thread_local! {
     static FFT_CACHE: RefCell<FftCache> = RefCell::new(FftCache::new());
 }
 
-/// Edge-clamped linear convolution via cached radix-2 FFT.
-///
-/// Pads `flux` on the left by `radius` copies of `flux[0]` and on the right by `radius`
-/// copies of `flux[n - 1]`, zero-pads to `fft_len >= n + 2 * radius`, multiplies by the
-/// precomputed wrapped kernel spectrum, and inverse-transforms.
-fn convolve_fft_with_cached_kernel(
+/// Edge-clamped linear convolution via cached radix-2 FFT, writing into `out`.
+fn convolve_fft_with_cached_kernel_into(
     flux: &[f64],
     cached: &CachedFftKernel,
     buf_re: &mut Vec<f64>,
     buf_im: &mut Vec<f64>,
-) -> Vec<f64> {
-    convolve_fft_with_spectrum(
+    out: &mut [f64],
+) {
+    convolve_fft_with_spectrum_into(
         flux,
         cached.radius,
         &cached.plan,
@@ -588,10 +608,24 @@ fn convolve_fft_with_cached_kernel(
         &cached.k_im,
         buf_re,
         buf_im,
-    )
+        out,
+    );
 }
 
-fn convolve_fft_with_spectrum(
+#[cfg(test)]
+fn convolve_fft_with_cached_kernel(
+    flux: &[f64],
+    cached: &CachedFftKernel,
+    buf_re: &mut Vec<f64>,
+    buf_im: &mut Vec<f64>,
+) -> Vec<f64> {
+    let mut out = vec![0.0_f64; flux.len()];
+    convolve_fft_with_cached_kernel_into(flux, cached, buf_re, buf_im, &mut out);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convolve_fft_with_spectrum_into(
     flux: &[f64],
     radius: usize,
     plan: &Radix2Plan,
@@ -599,10 +633,12 @@ fn convolve_fft_with_spectrum(
     k_im: &[f64],
     buf_re: &mut Vec<f64>,
     buf_im: &mut Vec<f64>,
-) -> Vec<f64> {
+    out: &mut [f64],
+) {
     let n = flux.len();
     let fft_len = plan.n;
     debug_assert!(fft_len >= n + 2 * radius);
+    debug_assert_eq!(out.len(), n);
 
     buf_re.resize(fft_len, 0.0);
     buf_im.resize(fft_len, 0.0);
@@ -628,7 +664,7 @@ fn convolve_fft_with_spectrum(
 
     plan.fft_inplace::<true>(&mut buf_re[..fft_len], &mut buf_im[..fft_len]);
 
-    buf_re[..n].to_vec()
+    out.copy_from_slice(&buf_re[..n]);
 }
 
 #[cfg(test)]
@@ -1106,5 +1142,25 @@ mod tests {
         })
         .join()
         .expect("fft cache memory-bound test thread panicked");
+    }
+
+    #[test]
+    fn test_convolve_into_matches_convolve_direct_and_fft() {
+        let lsf = CosLsf::CosG130mLp4;
+        let lam = 1260.4;
+        // Direct path (coarse dv)
+        let flux_direct = synthetic_asymmetric_flux(256);
+        let expected_direct = lsf.convolve(&flux_direct, 5.0, lam);
+        let mut got_direct = vec![0.0; flux_direct.len()];
+        lsf.convolve_into(&flux_direct, 5.0, lam, &mut got_direct);
+        assert_eq!(got_direct, expected_direct);
+
+        // Cached FFT path (fine dv)
+        let flux_fft = synthetic_asymmetric_flux(2048);
+        assert!(lsf.uses_fft(flux_fft.len(), 0.25, lam));
+        let expected_fft = lsf.convolve(&flux_fft, 0.25, lam);
+        let mut got_fft = vec![0.0; flux_fft.len()];
+        lsf.convolve_into(&flux_fft, 0.25, lam, &mut got_fft);
+        assert_eq!(got_fft, expected_fft);
     }
 }

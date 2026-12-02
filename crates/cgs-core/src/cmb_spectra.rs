@@ -717,17 +717,31 @@ fn neutrino_lensing_suppression(ell: f64, sum_mnu_ev: f64) -> f64 {
     (1.0 - 0.34 * delta_mnu * step).clamp(0.45, 1.25)
 }
 
-/// Gaussian lensing convolution in multipole space, controlled by $A_L$ and lensing amplitude.
-fn apply_lensing_smoothing(
-    unlensed: &[f64],
+/// Fused Gaussian lensing convolution in multipole space for TT, TE, and EE simultaneously,
+/// controlled by $A_L$ and lensing amplitude.
+///
+/// Shares the symmetric Gaussian kernel weights across all three spectra and uses the
+/// 2-term multiplicative recurrence ($w_{k+1} = w_k r_k$, $r_{k+1} = r_k q$) to evaluate
+/// only 1 `exp()` per multipole instead of ~180 per spectrum (~2M total -> ~4k total).
+fn apply_lensing_smoothing_triplet(
+    tt_unlensed: &[f64],
+    te_unlensed: &[f64],
+    ee_unlensed: &[f64],
     a_lens_eff: f64,
-    is_signed: bool,
-) -> Vec<f64> {
-    let n = unlensed.len();
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let n = tt_unlensed.len();
+    debug_assert_eq!(te_unlensed.len(), n);
+    debug_assert_eq!(ee_unlensed.len(), n);
     if a_lens_eff <= 1e-6 {
-        return unlensed.to_vec();
+        return (
+            tt_unlensed.to_vec(),
+            te_unlensed.to_vec(),
+            ee_unlensed.to_vec(),
+        );
     }
-    let mut out = unlensed.to_vec();
+    let mut out_tt = tt_unlensed.to_vec();
+    let mut out_te = te_unlensed.to_vec();
+    let mut out_ee = ee_unlensed.to_vec();
     let sqrt_al = a_lens_eff.sqrt().min(2.2);
 
     for l in 20..n {
@@ -741,26 +755,123 @@ fn apply_lensing_smoothing(
         let lo = l.saturating_sub(half_w).max(2);
         let hi = (l + half_w).min(n - 1);
         let inv_2s2 = 0.5 / (sigma_l * sigma_l);
-        let mut w_sum = 0.0;
-        let mut val_sum = 0.0;
         // Stride 2 for wide kernels to stay sub-millisecond while preserving > 1e-5 accuracy
-        let stride = if half_w > 45 { 2 } else { 1 };
-        let mut j = lo;
-        while j <= hi {
-            let dl = (j as f64) - lf;
-            let w = (-dl * dl * inv_2s2).exp();
-            w_sum += w;
-            val_sum += w * unlensed[j];
-            j += stride;
-        }
-        let conv = if w_sum > 0.0 {
-            val_sum / w_sum
+        let stride = if half_w > 45 { 2usize } else { 1usize };
+
+        let max_left = l - lo;
+        let max_right = hi - l;
+        let max_off = max_left.max(max_right);
+
+        let mut w_sum = 0.0_f64;
+        let mut tt_sum = 0.0_f64;
+        let mut te_sum = 0.0_f64;
+        let mut ee_sum = 0.0_f64;
+
+        if stride == 1 {
+            // Center offset d = 0 (w = 1.0)
+            w_sum = 1.0;
+            tt_sum = tt_unlensed[l];
+            te_sum = te_unlensed[l];
+            ee_sum = ee_unlensed[l];
+
+            // Symmetric pairs d = +/-1, +/-2, ... with w_d = exp(-d^2 * inv_2s2)
+            let w1 = (-inv_2s2).exp();
+            let q = w1 * w1; // exp(-2 * inv_2s2)
+            let mut w = w1;
+            let mut r = w1 * q; // exp(-3 * inv_2s2)
+            for off in 1..=max_off {
+                if off <= max_left {
+                    let jl = l - off;
+                    w_sum += w;
+                    tt_sum += w * tt_unlensed[jl];
+                    te_sum += w * te_unlensed[jl];
+                    ee_sum += w * ee_unlensed[jl];
+                }
+                if off <= max_right {
+                    let jr = l + off;
+                    w_sum += w;
+                    tt_sum += w * tt_unlensed[jr];
+                    te_sum += w * te_unlensed[jr];
+                    ee_sum += w * ee_unlensed[jr];
+                }
+                w *= r;
+                r *= q;
+            }
+        } else if (l - lo).is_multiple_of(2) {
+            // Stride 2, even parity: visits d = 0, +/-2, +/-4, ...
+            w_sum = 1.0;
+            tt_sum = tt_unlensed[l];
+            te_sum = te_unlensed[l];
+            ee_sum = ee_unlensed[l];
+
+            // d_k = 2k => w_k = exp(-4 k^2 * inv_2s2), q2 = exp(-8 * inv_2s2)
+            let w1 = (-4.0 * inv_2s2).exp();
+            let q2 = w1 * w1;
+            let mut w = w1;
+            let mut r = w1 * q2; // exp(-12 * inv_2s2)
+            let mut off = 2usize;
+            while off <= max_off {
+                if off <= max_left {
+                    let jl = l - off;
+                    w_sum += w;
+                    tt_sum += w * tt_unlensed[jl];
+                    te_sum += w * te_unlensed[jl];
+                    ee_sum += w * ee_unlensed[jl];
+                }
+                if off <= max_right {
+                    let jr = l + off;
+                    w_sum += w;
+                    tt_sum += w * tt_unlensed[jr];
+                    te_sum += w * te_unlensed[jr];
+                    ee_sum += w * ee_unlensed[jr];
+                }
+                w *= r;
+                r *= q2;
+                off += 2;
+            }
         } else {
-            unlensed[l]
-        };
-        out[l] = if is_signed { conv } else { conv.max(0.0) };
+            // Stride 2, odd parity: visits d = +/-1, +/-3, +/-5, ...
+            // d_k = 2k + 1 => w_0 = exp(-inv_2s2), q2 = exp(-8 * inv_2s2) = w_0^8
+            let w0 = (-inv_2s2).exp();
+            let w0_2 = w0 * w0;
+            let w0_4 = w0_2 * w0_2;
+            let q2 = w0_4 * w0_4;
+            let mut w = w0;
+            let mut r = q2;
+            let mut off = 1usize;
+            while off <= max_off {
+                if off <= max_left {
+                    let jl = l - off;
+                    w_sum += w;
+                    tt_sum += w * tt_unlensed[jl];
+                    te_sum += w * te_unlensed[jl];
+                    ee_sum += w * ee_unlensed[jl];
+                }
+                if off <= max_right {
+                    let jr = l + off;
+                    w_sum += w;
+                    tt_sum += w * tt_unlensed[jr];
+                    te_sum += w * te_unlensed[jr];
+                    ee_sum += w * ee_unlensed[jr];
+                }
+                w *= r;
+                r *= q2;
+                off += 2;
+            }
+        }
+
+        if w_sum > 0.0 {
+            let inv_w = 1.0 / w_sum;
+            out_tt[l] = (tt_sum * inv_w).max(0.0);
+            out_te[l] = te_sum * inv_w;
+            out_ee[l] = (ee_sum * inv_w).max(0.0);
+        } else {
+            out_tt[l] = tt_unlensed[l].max(0.0);
+            out_te[l] = te_unlensed[l];
+            out_ee[l] = ee_unlensed[l].max(0.0);
+        }
     }
-    out
+    (out_tt, out_te, out_ee)
 }
 
 /// Evaluate all 5 CMB angular power spectra ($TT, TE, EE, BB, \phi\phi$) on $\ell \in [2, 4000]$.
@@ -913,11 +1024,10 @@ fn evaluate_dense_spectra(params: &CmbCosmoParams, geom: &CmbAcousticGeometry) -
         cl_phiphi[l] = 1.82e-7 * lens_scale * nu_supp * lens_shape;
     }
 
-    // Apply gravitational lensing smoothing to TT, TE, EE
+    // Apply gravitational lensing smoothing to TT, TE, EE in a single fused pass
     let a_lens_eff = lens_scale.max(0.0);
-    let dl_tt = apply_lensing_smoothing(&dl_tt_unlensed, a_lens_eff, false);
-    let dl_te = apply_lensing_smoothing(&dl_te_unlensed, a_lens_eff, true);
-    let dl_ee = apply_lensing_smoothing(&dl_ee_unlensed, a_lens_eff, false);
+    let (dl_tt, dl_te, dl_ee) =
+        apply_lensing_smoothing_triplet(&dl_tt_unlensed, &dl_te_unlensed, &dl_ee_unlensed, a_lens_eff);
 
     // Total BB = Primordial Tensor + Gravitational Lensing
     let mut dl_bb = vec![0.0; n];
@@ -2053,6 +2163,86 @@ mod tests {
         assert!(bib.contains("Madhavacheril2024ACT"));
         assert!(bib.contains("BICEPKeck2021BK18"));
         assert!(bib.contains("LiteBIRD2023"));
+    }
+
+    #[test]
+    fn test_apply_lensing_smoothing_triplet_matches_direct_reference() {
+        fn reference_smooth(unlensed: &[f64], a_lens_eff: f64, is_signed: bool) -> Vec<f64> {
+            let n = unlensed.len();
+            if a_lens_eff <= 1e-6 {
+                return unlensed.to_vec();
+            }
+            let mut out = unlensed.to_vec();
+            let sqrt_al = a_lens_eff.sqrt().min(2.2);
+            for l in 20..n {
+                let lf = l as f64;
+                let sigma_l = (0.044 * lf / (1.0 + (lf / 1850.0).powi(2)).sqrt()) * sqrt_al;
+                if sigma_l < 1.0 {
+                    continue;
+                }
+                let half_w = ((3.0 * sigma_l).ceil() as usize).min(180);
+                let lo = l.saturating_sub(half_w).max(2);
+                let hi = (l + half_w).min(n - 1);
+                let inv_2s2 = 0.5 / (sigma_l * sigma_l);
+                let stride = if half_w > 45 { 2 } else { 1 };
+                let mut w_sum = 0.0;
+                let mut val_sum = 0.0;
+                let mut j = lo;
+                while j <= hi {
+                    let dl = (j as f64) - lf;
+                    let w = (-dl * dl * inv_2s2).exp();
+                    w_sum += w;
+                    val_sum += w * unlensed[j];
+                    j += stride;
+                }
+                let conv = if w_sum > 0.0 {
+                    val_sum / w_sum
+                } else {
+                    unlensed[l]
+                };
+                out[l] = if is_signed { conv } else { conv.max(0.0) };
+            }
+            out
+        }
+
+        let n = 1600usize;
+        let tt: Vec<f64> = (0..n)
+            .map(|l| 2000.0 + 1500.0 * (l as f64 * 0.021).sin().powi(2))
+            .collect();
+        let te: Vec<f64> = (0..n)
+            .map(|l| 120.0 * (l as f64 * 0.019).cos())
+            .collect();
+        let ee: Vec<f64> = (0..n)
+            .map(|l| 30.0 + 25.0 * (l as f64 * 0.023).cos().powi(2))
+            .collect();
+
+        for &a_lens in &[0.0, 1.0, 1.45] {
+            let (got_tt, got_te, got_ee) = apply_lensing_smoothing_triplet(&tt, &te, &ee, a_lens);
+            let ref_tt = reference_smooth(&tt, a_lens, false);
+            let ref_te = reference_smooth(&te, a_lens, true);
+            let ref_ee = reference_smooth(&ee, a_lens, false);
+
+            for l in 0..n {
+                assert!(
+                    (got_tt[l] - ref_tt[l]).abs() <= 1e-10 * ref_tt[l].abs().max(1.0),
+                    "TT mismatch at l={l}, a_lens={a_lens}: {} vs {}",
+                    got_tt[l],
+                    ref_tt[l]
+                );
+                assert!(
+                    (got_te[l] - ref_te[l]).abs() <= 1e-10 * ref_te[l].abs().max(1.0),
+                    "TE mismatch at l={l}, a_lens={a_lens}: {} vs {}",
+                    got_te[l],
+                    ref_te[l]
+                );
+                assert!(
+                    (got_ee[l] - ref_ee[l]).abs() <= 1e-10 * ref_ee[l].abs().max(1.0),
+                    "EE mismatch at l={l}, a_lens={a_lens}: {} vs {}",
+                    got_ee[l],
+                    ref_ee[l]
+                );
+            }
+        }
     }
 
     #[test]
