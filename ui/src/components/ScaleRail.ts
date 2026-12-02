@@ -268,7 +268,6 @@ export class ScaleRail {
             data-activity="explore"
             aria-label="Explore Catalog"
             aria-pressed="true"
-            data-tooltip="Explore Catalog"
             data-tip-title="Explore Catalog"
             data-tip="Browse multi-scale cosmic halos, clusters, and local snapshots."
             data-tip-placement="right"
@@ -281,7 +280,6 @@ export class ScaleRail {
             data-activity="render3d"
             aria-label="3D Render Studio"
             aria-pressed="false"
-            data-tooltip="3D Render Studio"
             data-tip-title="3D Render Studio"
             data-tip="Focus interactive 3D volume ray-marching and camera presets."
             data-tip-placement="right"
@@ -294,7 +292,6 @@ export class ScaleRail {
             data-activity="layers"
             aria-label="Layers and Sightlines"
             aria-pressed="false"
-            data-tooltip="Layers and Sightlines"
             data-tip-title="Layers and Sightlines"
             data-tip="Toggle 3D sightline ray and inspect active physical layers."
             data-tip-placement="right"
@@ -307,7 +304,6 @@ export class ScaleRail {
             data-activity="labs"
             aria-label="Labs and 30 Toolkits"
             aria-pressed="false"
-            data-tooltip="Labs and 30 Toolkits (⌘⇧L)"
             data-tip-title="Labs and 30 Toolkits"
             data-tip="Open the Labs Hub and 30 astrophysics analysis toolkits."
             data-tip-shortcut="⌘⇧L"
@@ -321,7 +317,6 @@ export class ScaleRail {
             data-activity="favorites"
             aria-label="Starred Favorites"
             aria-pressed="false"
-            data-tooltip="Starred Favorites (F)"
             data-tip-title="Starred Favorites"
             data-tip="Filter the catalog to your bookmarked objects."
             data-tip-shortcut="F"
@@ -335,7 +330,6 @@ export class ScaleRail {
             data-activity="shortcuts"
             aria-label="Quick Shortcuts"
             aria-pressed="false"
-            data-tooltip="Quick Shortcuts"
             data-tip-title="Quick Shortcuts"
             data-tip="Jump to your pinned labs and customize sidebar shortcuts."
             data-tip-placement="right"
@@ -350,7 +344,6 @@ export class ScaleRail {
             class="rail-activity-btn rail-utility-btn"
             data-rail-util="command-palette"
             aria-label="Command Palette"
-            data-tooltip="Command Palette (⌘K)"
             data-tip-title="Command Palette"
             data-tip="Search objects, labs, and workbench commands."
             data-tip-shortcut="⌘K"
@@ -363,7 +356,6 @@ export class ScaleRail {
             class="rail-activity-btn rail-utility-btn"
             data-rail-util="keyboard-shortcuts"
             aria-label="Keyboard Shortcuts"
-            data-tooltip="Keyboard Shortcuts (?)"
             data-tip-title="Keyboard Shortcuts"
             data-tip="View all keyboard shortcuts."
             data-tip-shortcut="?"
@@ -377,8 +369,7 @@ export class ScaleRail {
             data-rail-util="toggle-sound"
             aria-label="Enable Tactile Sound"
             aria-pressed="false"
-            data-tooltip="Tactile Sound: Off"
-            data-tip-title="Tactile Sound"
+            data-tip-title="Tactile Sound: Off"
             data-tip="Toggle subtle WebAudio micro-click feedback."
             data-tip-placement="right"
           >
@@ -389,7 +380,6 @@ export class ScaleRail {
             class="rail-activity-btn rail-utility-btn"
             data-rail-util="toggle-theme"
             aria-label="Switch to light theme"
-            data-tooltip="Switch to light theme (T)"
             data-tip-title="Switch to light theme"
             data-tip-shortcut="T"
             data-tip-placement="right"
@@ -401,7 +391,6 @@ export class ScaleRail {
             class="rail-activity-btn rail-utility-btn"
             data-rail-util="open-help"
             aria-label="Help and Guide"
-            data-tooltip="Help and Documentation"
             data-tip-title="Help and Guide"
             data-tip="Open Quickstart documentation and data credits."
             data-tip-placement="right"
@@ -413,7 +402,6 @@ export class ScaleRail {
             class="rail-activity-btn rail-utility-btn"
             data-rail-util="open-settings"
             aria-label="Settings"
-            data-tooltip="Settings (⌘,)"
             data-tip-title="Settings"
             data-tip="Configure appearance, accents, audio, and compute preferences."
             data-tip-shortcut="⌘,"
@@ -852,7 +840,6 @@ export class ScaleRail {
     this.soundToggleBtn.setAttribute('aria-pressed', String(enabled));
     const label = enabled ? 'Disable Tactile Sound' : 'Enable Tactile Sound';
     this.soundToggleBtn.setAttribute('aria-label', label);
-    this.soundToggleBtn.dataset.tooltip = enabled ? 'Tactile Sound: On' : 'Tactile Sound: Off';
     this.soundToggleBtn.dataset.tipTitle = enabled ? 'Tactile Sound: On' : 'Tactile Sound: Off';
   }
 
@@ -862,7 +849,6 @@ export class ScaleRail {
     const label = isDark ? 'Switch to light theme' : 'Switch to dark theme';
     this.themeToggleBtn.innerHTML = renderShellGlassIcon(isDark ? 'theme-light' : 'theme-dark', 22);
     this.themeToggleBtn.setAttribute('aria-label', label);
-    this.themeToggleBtn.dataset.tooltip = `${label} (T)`;
     this.themeToggleBtn.dataset.tipTitle = label;
   }
 
