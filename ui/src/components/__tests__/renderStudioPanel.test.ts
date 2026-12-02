@@ -584,26 +584,37 @@ describe('RenderStudioPanel 6-tab 3D Render Studio', () => {
     // Top-right portal toolbar (.v3d-fsb, .v3d-svb, .v3d-orb) sits at top: 10px, height: 28px (bottom: 38px)
     assert.ok(rsTop >= 46, `Render Studio top (${rsTop}px) must clear top-right stage controls (bottom 38px)`);
     assert.equal(rsRight, 12, 'Render Studio should stay cleanly docked 12px from right edge');
-    // Bottom-right colorbar (.v3d-leg) sits at bottom: 14px, height ~96px (top at bottom: 110px)
-    assert.ok(rsBottom >= 120, `Render Studio bottom inset (${rsBottom}px) must clear bottom-right colorbar legend`);
+    // Bottom-right colorbar (.v3d-leg, bottom: 14px, h~96px -> 110px) + optional Doppler legend
+    // (.v3d-doppler-leg, bottom: 118px, h~40px -> 158px) must both clear the open drawer
+    assert.ok(rsBottom >= 166, `Render Studio bottom inset (${rsBottom}px) must clear both base colorbar and stacked Doppler legend`);
     assert.ok(rootRule.includes('pointer-events: none;'), 'Root wrapper must not intercept 3D canvas drag events');
+    assert.ok(rootRule.includes('width: min(332px, calc(100% - 76px));'), 'Root wrapper must have definite responsive width clearing left tool rail');
     assert.ok(rootRule.includes('max-width: calc(100% - 76px);'), 'Root wrapper must clear left vertical tool rail');
     assert.ok(panelRule.includes('width: min(332px, 100%);'), 'Open panel width must clamp cleanly on narrow split panes');
+    assert.ok(panelRule.includes('container-type: inline-size;'), 'Open panel must declare inline-size container for narrow split-pane controls');
     assert.ok(panelRule.includes('max-height: calc(100% - 40px);'), 'Open panel height must stay bounded inside viewport container');
     assert.ok(!panelRule.includes('100vh'), 'Open panel must not use unbounded 100vh that can overlap bottom-right colorbar');
     assert.ok(viewportRule.includes('min-height: 0;'), 'Panel scroll viewport must shrink cleanly inside flex drawer');
+    assert.ok(
+      /@container\s+cgs-rs-panel\s*\(max-width:\s*260px\)/.test(rsSrc) &&
+        rsSrc.includes('grid-template-columns: minmax(0, 1fr) auto;'),
+      'Narrow split-pane container query must stack slider rows so controls remain usable at MIN_SPLIT_RATIO (0.22)',
+    );
 
     // Portal secondary top-right overlays (.v3d-pv, .v3d-save-pop) must clear the Render Studio pill (top + height = 80px)
     const pvMatches = [...unifiedSrc.matchAll(/#v3d-stage\s+\.v3d-pv\s*\{([^}]*)\}/g)];
     const pvRule = pvMatches.map((m) => m[1]).find((body) => /\btop\s*:/.test(body)) ?? '';
     const savePopRule = unifiedSrc.match(/#v3d-stage\s+\.v3d-save-pop\s*\{([^}]*)\}/)?.[1] ?? '';
+    const dopplerLegRule = unifiedSrc.match(/#v3d-stage\s+\.v3d-doppler-leg\s*\{([^}]*)\}/)?.[1] ?? '';
     const pvTop = parsePx(pvRule, 'top');
     const savePopTop = parsePx(savePopRule, 'top');
+    const dopplerBottom = parsePx(dopplerLegRule, 'bottom');
     assert.ok(pvTop >= rsTop + toggleHeight + 6, `Portal .v3d-pv top (${pvTop}px) must clear Render Studio toggle pill`);
     assert.ok(savePopTop >= rsTop + toggleHeight + 6, `Portal .v3d-save-pop top (${savePopTop}px) must clear Render Studio toggle pill`);
+    assert.ok(rsBottom >= dopplerBottom + 44, `Render Studio bottom (${rsBottom}px) must clear .v3d-doppler-leg (bottom: ${dopplerBottom}px, ~36-40px tall)`);
 
     // Geometric zero-overlap verification across 1280x720, 1440x900, and 1920x1080
-    // (sidebar expanded 272px & collapsed 44px, split 50% & full-3D 100%)
+    // (sidebar expanded 272px & collapsed 44px, min split 22%, split 50%, & full-3D 100%)
     interface Rect { left: number; top: number; right: number; bottom: number; }
     const overlaps = (a: Rect, b: Rect): boolean =>
       a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
@@ -615,11 +626,11 @@ describe('RenderStudioPanel 6-tab 3D Render Studio', () => {
     ];
     for (const vp of viewports) {
       for (const sidebarW of [272, 44]) {
-        for (const splitFrac of [0.5, 1.0]) {
+        for (const splitFrac of [0.22, 0.5, 1.0]) {
           const stageW = Math.floor((vp.w - sidebarW) * splitFrac);
           const stageH = vp.h - 52 - 28; // header + status bar
 
-          const toggleW = 132;
+          const toggleW = Math.min(132, stageW - 76);
           const toggleRect: Rect = {
             left: stageW - rsRight - toggleW,
             top: rsTop,
@@ -644,17 +655,18 @@ describe('RenderStudioPanel 6-tab 3D Render Studio', () => {
           const topLeftScale: Rect = { left: 12, top: 12, right: 112, bottom: 38 };
           const leftCamPill: Rect = { left: 12, top: 374, right: 56, bottom: 494 };
           const bottomRightColorbar: Rect = { left: stageW - 14 - 296, top: stageH - 14 - 96, right: stageW - 14, bottom: stageH - 14 };
+          const bottomRightDopplerLeg: Rect = { left: stageW - 14 - 180, top: stageH - dopplerBottom - 40, right: stageW - 14, bottom: stageH - dopplerBottom };
           const pvRect: Rect = { left: stageW - 12 - 96, top: pvTop, right: stageW - 12, bottom: pvTop + 28 };
           const savePopRect: Rect = { left: stageW - 12 - 284, top: savePopTop, right: stageW - 12, bottom: savePopTop + 180 };
 
-          for (const ctrl of [...topRightControls, topLeftScale, leftCamPill, bottomRightColorbar, pvRect, savePopRect]) {
+          for (const ctrl of [...topRightControls, topLeftScale, leftCamPill, bottomRightColorbar, bottomRightDopplerLeg, pvRect, savePopRect]) {
             assert.equal(
               overlaps(toggleRect, ctrl),
               false,
               `Toggle pill must not overlap HUD rect at ${vp.w}x${vp.h} (sidebar=${sidebarW}, split=${splitFrac})`,
             );
           }
-          for (const ctrl of [...topRightControls, topLeftScale, leftCamPill, bottomRightColorbar]) {
+          for (const ctrl of [...topRightControls, topLeftScale, leftCamPill, bottomRightColorbar, bottomRightDopplerLeg]) {
             assert.equal(
               overlaps(panelRect, ctrl),
               false,
