@@ -117,6 +117,7 @@ pub mod voigtfit_toolkit_api;
 pub mod xray_binary_api;
 pub mod xray_maps_api;
 pub mod xrism_sz_api;
+pub mod yt_workbench_api;
 pub mod routes_hosted;
 pub mod routes_labs;
 pub mod routes_simulation;
@@ -1671,6 +1672,23 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/trident-yt/run",
             post(trident_yt_api::trident_yt_run_handler),
+        )
+        // Phase B1: Full Native yt Workbench GUI
+        .route(
+            "/api/yt-workbench/status",
+            get(yt_workbench_api::yt_workbench_status_handler),
+        )
+        .route(
+            "/api/yt-workbench/browse",
+            get(yt_workbench_api::yt_workbench_browse_handler),
+        )
+        .route(
+            "/api/yt-workbench/load",
+            post(yt_workbench_api::yt_workbench_load_handler),
+        )
+        .route(
+            "/api/yt-workbench/execute",
+            post(yt_workbench_api::yt_workbench_execute_handler),
         )
         // External Astronomy Toolkits: SWIFT / swiftsimio Cosmological SPH Studio
         .route(

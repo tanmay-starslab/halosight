@@ -39,6 +39,7 @@ export type LabHubActionKey =
   | 'onOpenLyaMcrt'
   | 'onOpenMultiSimCompare'
   | 'onOpenTridentYtToolkit'
+  | 'onOpenYtWorkbenchToolkit'
   | 'onOpenSwiftToolkit'
   | 'onOpenHalotoolsToolkit'
   | 'onOpenHaloxToolkit'
@@ -337,6 +338,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['yt', 'trident', 'salsa', 'turk', 'hummels', 'boyd', 'light ray', 'tng', 'fire', 'eagle', 'simba', 'enzo', 'ramses', 'swift'],
+  },
+  {
+    id: 'yt-workbench',
+    actionKey: 'onOpenYtWorkbenchToolkit',
+    title: 'Native yt Workbench',
+    description: 'Local yt.load() dataset browser, visual cut_region and boolean container builder, unyt derived fields, and interactive 6-mode plotting.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['yt', 'unyt', 'workbench', 'enzo', 'arepo', 'gizmo', 'ramses', 'flash', 'athena', 'gadget', 'nyx', 'slice', 'projection', 'phase', 'profile', 'cut_region'],
   },
   {
     id: 'pyigm',
