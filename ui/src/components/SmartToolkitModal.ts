@@ -2,6 +2,7 @@ import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
+import { UI_SANS } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
 
 export interface SmartPhotometryInput {
@@ -379,7 +380,7 @@ export class SmartToolkitModal {
         border: 1px solid rgba(148, 163, 184, 0.24);
         color: #e2e8f0;
         box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
-        font-family: var(--font-ui, Inter, system-ui, sans-serif);
+        font-family: var(--font-sans);
       }
       .sm-tk-overlay.sm-tk-popout .sm-tk-dialog {
         width: 100vw; height: 100vh; border-radius: 0; border: none;
@@ -412,10 +413,10 @@ export class SmartToolkitModal {
         outline: 2px solid #f59e0b; outline-offset: 2px;
       }
       .sm-tk-btn-primary {
-        background: linear-gradient(135deg, #d97706, #b45309);
-        color: #ffffff; border-color: #f59e0b;
+        background: #0369a1;
+        color: #ffffff; border-color: #0369a1;
       }
-      .sm-tk-btn-primary:hover { background: linear-gradient(135deg, #f59e0b, #d97706); }
+      .sm-tk-btn-primary:hover { background: #075985; border-color: #075985; }
       .sm-tk-body {
         flex: 1; min-height: 0; display: grid; grid-template-columns: 310px 1fr;
       }
@@ -482,7 +483,7 @@ export class SmartToolkitModal {
       .sm-tk-code {
         margin: 0; padding: 12px; border-radius: 8px; overflow: auto; max-height: 300px;
         background: #070d19; color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.2);
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; line-height: 1.45;
+        font-family: var(--font-mono); font-size: 11.5px; line-height: 1.45;
       }
       .sm-tk-error {
         padding: 10px 12px; border-radius: 8px; font-size: 12px;
@@ -508,7 +509,10 @@ export class SmartToolkitModal {
         background: #ffffff; color: #0f172a; border-color: #94a3b8;
       }
       [data-theme="light"] .sm-tk-btn-primary {
-        background: #b45309; color: #ffffff; border-color: #92400e;
+        background: #0369a1; color: #ffffff; border-color: #0369a1;
+      }
+      [data-theme="light"] .sm-tk-btn-primary:hover {
+        background: #075985; border-color: #075985;
       }
       [data-theme="light"] .sm-tk-sidebar {
         background: #f1f5f9; border-right-color: #cbd5e1;
@@ -957,7 +961,7 @@ export class SmartToolkitModal {
       ctx.lineTo(padL + plotW, gy);
       ctx.stroke();
       ctx.fillStyle = light ? '#334155' : '#94a3b8';
-      ctx.font = '11px Inter, system-ui, sans-serif';
+      ctx.font = `11px ${UI_SANS}`;
       ctx.textAlign = 'right';
       ctx.fillText(formatPow10Unicode(yd), padL - 8, gy + 4);
     }
@@ -1043,7 +1047,7 @@ export class SmartToolkitModal {
 
     // Axis labels & legend
     ctx.fillStyle = light ? '#0f172a' : '#e2e8f0';
-    ctx.font = '11.5px Inter, system-ui, sans-serif';
+    ctx.font = `11.5px ${UI_SANS}`;
     ctx.textAlign = 'center';
     for (const lam of [1, 10, 100, 1000]) {
       const gx = toX(lam);
@@ -1060,7 +1064,7 @@ export class SmartToolkitModal {
     ctx.save();
     ctx.translate(16, residTop + residH / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.font = '10.5px Inter, system-ui, sans-serif';
+    ctx.font = `10.5px ${UI_SANS}`;
     ctx.fillText('\u0394 / \u03C3', 0, 0);
     ctx.restore();
 
@@ -1073,7 +1077,7 @@ export class SmartToolkitModal {
     ];
     let lx = padL + 8;
     ctx.textAlign = 'left';
-    ctx.font = '11px Inter, system-ui, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     for (const [label, col] of legendItems) {
       ctx.fillStyle = col;
       ctx.fillRect(lx, 11, 14, 3);
@@ -1189,13 +1193,13 @@ export class SmartToolkitModal {
 
         if (row === n - 1) {
           ctx.fillStyle = light ? '#0f172a' : '#cbd5e1';
-          ctx.font = '10.5px Inter, system-ui, sans-serif';
+          ctx.font = `10.5px ${UI_SANS}`;
           ctx.textAlign = 'center';
           ctx.fillText(PARAM_SHORT_LABELS[col], x0 + cellW / 2, h - 10);
         }
         if (col === 0 && row > 0) {
           ctx.fillStyle = light ? '#0f172a' : '#cbd5e1';
-          ctx.font = '10.5px Inter, system-ui, sans-serif';
+          ctx.font = `10.5px ${UI_SANS}`;
           ctx.textAlign = 'right';
           ctx.fillText(PARAM_SHORT_LABELS[row], padL - 6, y0 + cellH / 2 + 4);
         }

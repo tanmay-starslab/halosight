@@ -716,6 +716,9 @@ fn validate_params(p: &SmartModelParams) -> Result<(), String> {
     Ok(())
 }
 
+const MIN_CUSTOM_PHOTOMETRY_BANDS: usize = 6;
+const MIN_ERR_UJY: f64 = 1.0e-9;
+
 fn validate_request(req: &SmartToolkitRequest) -> Result<(), String> {
     validate_preset_id(&req.preset_id)?;
     if !req.redshift.is_finite() || !(0.0..=15.0).contains(&req.redshift) {
@@ -738,6 +741,11 @@ fn validate_request(req: &SmartToolkitRequest) -> Result<(), String> {
     if !req.burn_in_frac.is_finite() || !(0.1..=0.6).contains(&req.burn_in_frac) {
         return Err("burn_in_frac must be finite and within [0.1, 0.6]".to_string());
     }
+    if !req.photometry.is_empty() && req.photometry.len() < MIN_CUSTOM_PHOTOMETRY_BANDS {
+        return Err(format!(
+            "custom photometry must contain at least {MIN_CUSTOM_PHOTOMETRY_BANDS} bands for a 5-parameter MCMC fit (dof >= 1)"
+        ));
+    }
     if req.photometry.len() > MAX_PHOTOMETRY_BANDS {
         return Err(format!(
             "photometry may contain at most {MAX_PHOTOMETRY_BANDS} bands"
@@ -752,9 +760,9 @@ fn validate_request(req: &SmartToolkitRequest) -> Result<(), String> {
                 "photometry[{idx}].flux_ujy must be finite and in (0, 1e12]"
             ));
         }
-        if !band.err_ujy.is_finite() || band.err_ujy <= 0.0 || band.err_ujy > 1.0e12 {
+        if !band.err_ujy.is_finite() || band.err_ujy < MIN_ERR_UJY || band.err_ujy > 1.0e12 {
             return Err(format!(
-                "photometry[{idx}].err_ujy must be finite and in (0, 1e12]"
+                "photometry[{idx}].err_ujy must be finite and in [1e-9, 1e12]"
             ));
         }
         if let Some(w) = band.wavelength_um {
@@ -829,8 +837,15 @@ fn log_posterior(theta: &[f64; 5], bands: &[ObsBand], z: f64, dl_mpc: f64) -> f6
     for b in bands {
         let (model_flux, _, _, _) =
             evaluate_band_flux_ujy(b.wavelength_um, b.fwhm_um, z, dl_mpc, &p);
-        let diff = (b.flux_ujy - model_flux) / b.err_ujy;
-        chi2 += diff * diff;
+        let diff = (b.flux_ujy - model_flux) / b.err_ujy.max(MIN_ERR_UJY);
+        let sq = diff * diff;
+        if !sq.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+        chi2 += sq;
+    }
+    if !chi2.is_finite() {
+        return f64::NEG_INFINITY;
     }
     // Weakly informative physical priors (soft star-forming main sequence regularization)
     let log_prior = -0.5 * ((theta[4] - 52.0) / 38.0).powi(2);
@@ -1149,10 +1164,16 @@ pub fn run_smart_toolkit(req: &SmartToolkitRequest) -> Result<SmartToolkitResult
 
     let n_obs = obs_bands.len();
     let k_params = 5usize;
-    let dof = n_obs.saturating_sub(k_params).max(1);
+    if n_obs <= k_params {
+        return Err(format!(
+            "insufficient photometry bands ({n_obs}) for {k_params}-parameter fit (need at least {})",
+            k_params + 1
+        ));
+    }
+    let dof = n_obs - k_params;
     let reduced_chi2 = chi2 / (dof as f64);
     let aic = chi2 + 2.0 * (k_params as f64);
-    let bic = chi2 + (k_params as f64) * (n_obs.max(1) as f64).ln();
+    let bic = chi2 + (k_params as f64) * (n_obs as f64).ln();
 
     // 6. High-resolution RT-SED curve (rest-frame 0.09..1200 um)
     let log_lmin = 0.09_f64.ln();
@@ -1248,21 +1269,26 @@ fn generate_run_smart_py(
 """HaloSight Dual-Engine SMART Radiative-Transfer Bayesian MCMC SED Fit.
 
 Reproduces the JWST/HST/ALMA radiative-transfer SED decomposition (Starburst +
-AGN Torus + Cirrus Host) using ch-var/SMART (Varnava & Efstathiou 2024, MNRAS).
+AGN Torus + Cirrus Host) using ch-var/SMART (Varnava & Efstathiou 2024, MNRAS)
+or a live HaloSight server fallback (`cgs_client`).
 Preset: {preset} | Redshift z = {z:.4}
 """
+import csv
+import json
+from pathlib import Path
 import numpy as np
 
 # Photometry table: (band, lambda_obs_um, flux_uJy, err_uJy)
 PHOTOMETRY = [
 {rows}]
 
+PRESET_ID = "{preset}"
 REDSHIFT = {z:.4}
 MCMC_WALKERS = {n_walkers}
 MCMC_STEPS = {n_steps}
 SEED = {seed}
 
-# HaloSight Native Rust MAP Best-Fit Summary:
+# HaloSight Native Rust MAP Best-Fit Reference:
 BEST_FIT = {{
     "log10_m_star": {m_star:.4},
     "log10_sfr": {sfr:.4},
@@ -1271,14 +1297,86 @@ BEST_FIT = {{
     "inclination_deg": {inc:.2},
 }}
 
-if __name__ == "__main__":
+
+def write_photometry_csv(path: Path) -> Path:
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["band", "wavelength_um", "flux_uJy", "err_uJy"])
+        for row in PHOTOMETRY:
+            writer.writerow(row)
+    return path
+
+
+def run_reproduction(output_dir: Path = Path(".")) -> dict:
+    phot_csv = write_photometry_csv(output_dir / "smart_photometry.csv")
+    payload = {{
+        "preset_id": PRESET_ID,
+        "redshift": REDSHIFT,
+        "n_walkers": MCMC_WALKERS,
+        "n_steps": MCMC_STEPS,
+        "seed": SEED,
+        "initial_params": BEST_FIT,
+        "photometry": [
+            {{"band": b, "wavelength_um": lam, "flux_ujy": f, "err_ujy": e}}
+            for (b, lam, f, e) in PHOTOMETRY
+        ],
+    }}
+
+    # 1. Try native ch-var/SMART package if installed locally
+    for mod_name in ("SMART", "smart"):
+        try:
+            smart_mod = __import__(mod_name)
+            runner = getattr(smart_mod, "run_mcmc", None) or getattr(smart_mod, "fit_sed", None)
+            if callable(runner):
+                native_out = runner(
+                    photometry_csv=str(phot_csv),
+                    redshift=REDSHIFT,
+                    n_walkers=MCMC_WALKERS,
+                    n_steps=MCMC_STEPS,
+                    seed=SEED,
+                    initial_params=BEST_FIT,
+                )
+                result = {{"engine": f"native:{{mod_name}}", "config": payload, "result": native_out}}
+                out_path = output_dir / "smart_fit_result.json"
+                out_path.write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
+                return result
+        except Exception:
+            pass
+
+    # 2. Reproduce via local HaloSight Dual-Engine server if running
     try:
-        import smart  # ch-var/SMART radiative-transfer MCMC package
-        print(f"Running native SMART on z={{REDSHIFT:.4f}} with {{len(PHOTOMETRY)}} bands")
-    except ImportError:
-        print("Local ch-var/SMART not installed; install via:")
-        print("  pip install git+https://github.com/ch-var/SMART.git emcee astropy")
-        print("HaloSight Native Rust MAP best-fit parameters:", BEST_FIT)
+        from cgs_client import CgsClient
+        client = CgsClient("http://127.0.0.1:8790")
+        api_res = client.run_smart(**payload)
+        result = {{"engine": "halosight-native-rust", "config": payload, "result": api_res}}
+        out_path = output_dir / "smart_fit_result.json"
+        out_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        return result
+    except Exception:
+        pass
+
+    # 3. Offline reproducible summary with exported photometry CSV + MAP parameters
+    lam_um = np.array([row[1] for row in PHOTOMETRY], dtype=float)
+    flux_ujy = np.array([row[2] for row in PHOTOMETRY], dtype=float)
+    err_ujy = np.array([row[3] for row in PHOTOMETRY], dtype=float)
+    result = {{
+        "engine": "offline-reference",
+        "photometry_csv": str(phot_csv),
+        "n_bands": int(len(PHOTOMETRY)),
+        "wavelength_range_um": [float(lam_um.min()), float(lam_um.max())],
+        "median_snr": float(np.median(flux_ujy / np.maximum(err_ujy, 1e-9))),
+        "config": payload,
+        "best_fit": BEST_FIT,
+    }}
+    out_path = output_dir / "smart_fit_result.json"
+    out_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    return result
+
+
+if __name__ == "__main__":
+    summary = run_reproduction()
+    print(f"SMART reproduction complete (engine={{summary['engine']}}) -> smart_fit_result.json")
+    print("Best-fit parameters:", json.dumps(BEST_FIT))
 "#,
         preset = req.preset_id,
         z = req.redshift,
@@ -1569,6 +1667,31 @@ mod tests {
             ..Default::default()
         };
         assert!(run_smart_toolkit(&bad_band).is_err());
+
+        // Reject underdetermined custom photometry (<= 5 bands -> dof <= 0)
+        let underdetermined = SmartToolkitRequest {
+            photometry: valid_custom.photometry[..5].to_vec(),
+            ..Default::default()
+        };
+        let err_under = run_smart_toolkit(&underdetermined).unwrap_err();
+        assert!(
+            err_under.contains("at least 6 bands"),
+            "unexpected error for underdetermined photometry: {err_under}"
+        );
+
+        // Reject tiny uncertainties that would overflow chi-square to infinity
+        let mut tiny_err = valid_custom.clone();
+        tiny_err.photometry[0].err_ujy = 1.0e-300;
+        let err_tiny = run_smart_toolkit(&tiny_err).unwrap_err();
+        assert!(
+            err_tiny.contains("err_ujy"),
+            "unexpected error for tiny uncertainty: {err_tiny}"
+        );
+
+        // Verify generated run_smart.py writes photometry & results
+        assert!(res.run_smart_py.contains("write_photometry_csv"));
+        assert!(res.run_smart_py.contains("smart_fit_result.json"));
+        assert!(res.run_smart_py.contains("run_reproduction"));
     }
 
     #[test]

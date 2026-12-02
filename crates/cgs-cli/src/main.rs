@@ -2143,14 +2143,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("Note: {}", st.probe_note);
                 }
             } else {
-                let mut req = cgs_core::smart_toolkit::smart_presets()
-                    .into_iter()
+                let presets = cgs_core::smart_toolkit::smart_presets();
+                let mut req = presets
+                    .iter()
                     .find(|p| p.id == preset)
-                    .map(|p| p.request)
-                    .unwrap_or_else(|| cgs_core::smart_toolkit::SmartToolkitRequest {
-                        preset_id: preset.clone(),
-                        ..Default::default()
-                    });
+                    .map(|p| p.request.clone())
+                    .ok_or_else(|| {
+                        let valid: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+                        format!(
+                            "unknown SMART preset '{preset}'. Valid presets: {}",
+                            valid.join(", ")
+                        )
+                    })?;
                 if let Some(zv) = z {
                     req.redshift = zv;
                 }

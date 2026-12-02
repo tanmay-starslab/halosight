@@ -63,6 +63,9 @@ describe('SmartToolkitModal configuration, registration, and UI invariants', () 
     assert.match(modalSrc, /\[data-theme="light"\]\s+\.sm-tk-dialog\s*\{/);
     assert.match(modalSrc, /\[data-theme="light"\]\s+\.sm-tk-badge\s*\{/);
     assert.match(modalSrc, /\[data-theme="light"\]\s+\.sm-tk-kpi\s*\{/);
+    assert.match(modalSrc, /var\(--font-sans\)/);
+    assert.match(modalSrc, /var\(--font-mono\)/);
+    assert.match(modalSrc, /#0369a1/);
   });
 
   it('is registered in toolkitRegistry, toolkitGlassIcons, LabsHubModal, CommandPalette, and main.ts', () => {
