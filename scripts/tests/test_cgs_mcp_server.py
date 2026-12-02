@@ -1072,8 +1072,9 @@ def test_bridge_tools_policy_enforcement_and_slug_validation() -> None:
         mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", user_tools_registry=bad_reg)
 
 
-def test_mcp_43_toolkit_enum_and_status_subpath_routing() -> None:
-    assert len(mcp.CANONICAL_TOOLKIT_SLUGS) == 43
+def test_mcp_44_toolkit_enum_and_status_subpath_routing() -> None:
+    assert len(mcp.CANONICAL_TOOLKIT_SLUGS) == 44
+    assert "agama" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "grizli" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "galapy" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "rbcodes" in mcp.CANONICAL_TOOLKIT_SLUGS
@@ -1088,6 +1089,7 @@ def test_mcp_43_toolkit_enum_and_status_subpath_routing() -> None:
     assert "linetools" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "smart" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "voigtfit" in mcp.CANONICAL_TOOLKIT_SLUGS
+    assert "halosight_agama_run" in mcp.BRIDGE_TOOL_SPECS
     assert "halosight_galapy_run" in mcp.BRIDGE_TOOL_SPECS
     assert "halosight_galax_run" in mcp.BRIDGE_TOOL_SPECS
     assert "halosight_pyigm_run" in mcp.BRIDGE_TOOL_SPECS
@@ -1098,7 +1100,7 @@ def test_mcp_43_toolkit_enum_and_status_subpath_routing() -> None:
     assert "halosight_grizli_run" in mcp.BRIDGE_TOOL_SPECS
     for tool_name in ("halosight_toolkit_status", "halosight_toolkit_run"):
         enum_vals = mcp.BRIDGE_TOOL_SPECS[tool_name]["input_schema"]["properties"]["toolkit_id"]["enum"]
-        assert len(enum_vals) == 43
+        assert len(enum_vals) == 44
         assert set(enum_vals) == set(mcp.CANONICAL_TOOLKIT_SLUGS)
 
     base = "http://127.0.0.1:8790"
@@ -1112,6 +1114,8 @@ def test_mcp_43_toolkit_enum_and_status_subpath_routing() -> None:
         ("GET", f"{base}/api/toolkits/cloudy/status"): (200, {"engine": "cloudy"}),
         ("GET", f"{base}/api/toolkits/pianistpy/status"): (200, {"engine": "pianistpy"}),
         ("POST", f"{base}/api/toolkits/pianistpy/run"): (200, {"profile": "nfw", "virial": {"virial_ratio_2t_over_w": 1.0}}),
+        ("GET", f"{base}/api/toolkits/agama/status"): (200, {"engine": "agama"}),
+        ("POST", f"{base}/api/toolkits/agama/run"): (200, {"df_kind": "quasi_isothermal", "summary": {"v_circ_solar_kms": 230.0}}),
     }
     mock = MockHttpClient(routes)
     server = mcp.CgsMcpServer(base_url=base, policy="auto_readonly", http_request=mock)
@@ -1124,6 +1128,7 @@ def test_mcp_43_toolkit_enum_and_status_subpath_routing() -> None:
         ("eazy-sextractor", "/api/toolkits/eazy-sextractor/engines"),
         ("cloudy", "/api/toolkits/cloudy/status"),
         ("pianistpy", "/api/toolkits/pianistpy/status"),
+        ("agama", "/api/toolkits/agama/status"),
     ]:
         resp = server.handle_message(
             {
@@ -1151,6 +1156,21 @@ def test_mcp_43_toolkit_enum_and_status_subpath_routing() -> None:
     assert run_resp is not None and run_resp["result"]["isError"] is False
     assert run_resp["result"]["structuredContent"]["profile"] == "nfw"
     assert mock.calls[-1][1].endswith("/api/toolkits/pianistpy/run")
+
+    agama_resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_agama_run",
+                "arguments": {"df_kind": "quasi_isothermal", "n_iterations": 6, "n_particles": 256},
+            },
+        }
+    )
+    assert agama_resp is not None and agama_resp["result"]["isError"] is False
+    assert agama_resp["result"]["structuredContent"]["df_kind"] == "quasi_isothermal"
+    assert mock.calls[-1][1].endswith("/api/toolkits/agama/run")
 
 
 def test_mcp_maps_jwst_camels_export_and_ai_tasks_tools() -> None:
