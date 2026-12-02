@@ -347,7 +347,14 @@ function ensureDrawerStyles(): void {
       color: var(--accent-text);
       font-weight: 600;
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .bg-act-bar-fill {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

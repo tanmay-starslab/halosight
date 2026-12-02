@@ -1529,6 +1529,27 @@ fn read_tipsy_header_le(bytes: &[u8]) -> Option<TipsyHeader> {
 }
 
 /// Upper bound on particle count per species in an in-memory Tipsy binary buffer.
+/// Maximum column count accepted by ECSV and delimited text table parsers.
+const MAX_TEXT_TABLE_COLUMNS: usize = 4_096;
+/// Maximum total parsed cell count (`rows * cols`) accepted by ECSV and delimited text parsers.
+const MAX_TEXT_TABLE_CELLS: usize = 50_000_000;
+
+#[inline]
+fn finite_f32_or(v: f64, fallback: f32) -> f32 {
+    let f = v as f32;
+    if f.is_finite() {
+        f
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn positive_finite_f32(v: f64) -> Option<f32> {
+    let f = v as f32;
+    (f.is_finite() && f > 0.0).then_some(f)
+}
+
 const MAX_TIPSY_PARTICLES: usize = 20_000_000;
 
 fn tipsy_header_plausible(h: &TipsyHeader, total_len: usize) -> bool {
@@ -2459,11 +2480,28 @@ pub fn parse_astropy_ecsv(
     }
 
     let ncols = col_names.len();
-    let mut vecs: Vec<Vec<f64>> = vec![Vec::with_capacity(data_lines.len()); ncols];
+    if ncols == 0 {
+        return Err(UniversalImportError::EmptyDataset);
+    }
+    if ncols > MAX_TEXT_TABLE_COLUMNS {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "ECSV column count {ncols} exceeds maximum allowed ({MAX_TEXT_TABLE_COLUMNS})"
+        )));
+    }
+    let mut vecs: Vec<Vec<f64>> = vec![Vec::new(); ncols];
+    let mut total_cells: usize = 0;
     for row_line in &data_lines[1..] {
         let cells = split_row(row_line, delimiter);
         if cells.len() < ncols {
             continue;
+        }
+        total_cells = total_cells.checked_add(ncols).ok_or_else(|| {
+            UniversalImportError::InvalidFormat("ECSV table cell count overflow".into())
+        })?;
+        if total_cells > MAX_TEXT_TABLE_CELLS {
+            return Err(UniversalImportError::InvalidFormat(format!(
+                "ECSV table cell count exceeds maximum allowed ({MAX_TEXT_TABLE_CELLS})"
+            )));
         }
         for i in 0..ncols {
             let v = cells[i].trim().parse::<f64>().unwrap_or(f64::NAN);
@@ -2893,11 +2931,28 @@ fn parse_raw_delimited_columns(
             start_row += 1;
         }
         let ncols = headers.len();
-        let mut vecs = vec![Vec::with_capacity(lines.len()); ncols];
+        if ncols == 0 {
+            return Err(UniversalImportError::EmptyDataset);
+        }
+        if ncols > MAX_TEXT_TABLE_COLUMNS {
+            return Err(UniversalImportError::InvalidFormat(format!(
+                "IPAC table column count {ncols} exceeds maximum allowed ({MAX_TEXT_TABLE_COLUMNS})"
+            )));
+        }
+        let mut vecs: Vec<Vec<f64>> = vec![Vec::new(); ncols];
+        let mut total_cells: usize = 0;
         for row in &lines[start_row..] {
             let cells: Vec<&str> = row.split_whitespace().collect();
             if cells.len() < ncols {
                 continue;
+            }
+            total_cells = total_cells.checked_add(ncols).ok_or_else(|| {
+                UniversalImportError::InvalidFormat("IPAC table cell count overflow".into())
+            })?;
+            if total_cells > MAX_TEXT_TABLE_CELLS {
+                return Err(UniversalImportError::InvalidFormat(format!(
+                    "IPAC table cell count exceeds maximum allowed ({MAX_TEXT_TABLE_CELLS})"
+                )));
             }
             for i in 0..ncols {
                 vecs[i].push(cells[i].parse::<f64>().unwrap_or(f64::NAN));
@@ -2930,11 +2985,25 @@ fn parse_raw_delimited_columns(
     }
 
     let ncols = headers.len();
-    let mut vecs: Vec<Vec<f64>> = vec![Vec::with_capacity(lines.len().saturating_sub(1)); ncols];
+    if ncols > MAX_TEXT_TABLE_COLUMNS {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Delimited table column count {ncols} exceeds maximum allowed ({MAX_TEXT_TABLE_COLUMNS})"
+        )));
+    }
+    let mut vecs: Vec<Vec<f64>> = vec![Vec::new(); ncols];
+    let mut total_cells: usize = 0;
     for row in &lines[1..] {
         let cells = split_row(row, delim);
         if cells.len() < ncols {
             continue;
+        }
+        total_cells = total_cells.checked_add(ncols).ok_or_else(|| {
+            UniversalImportError::InvalidFormat("Delimited table cell count overflow".into())
+        })?;
+        if total_cells > MAX_TEXT_TABLE_CELLS {
+            return Err(UniversalImportError::InvalidFormat(format!(
+                "Delimited table cell count exceeds maximum allowed ({MAX_TEXT_TABLE_CELLS})"
+            )));
         }
         for i in 0..ncols {
             vecs[i].push(cells[i].trim().parse::<f64>().unwrap_or(f64::NAN));
@@ -3560,12 +3629,12 @@ pub fn convert_to_gas_snapshot(
     let mut clamped_non_pos = 0usize;
 
     for i in 0..n {
-        let px = units.length_to_kpc(col_x[i]);
-        let py = units.length_to_kpc(col_y[i]);
-        let pz = units.length_to_kpc(col_z[i]);
-        let px = if px.is_finite() { px } else { 0.0 };
-        let py = if py.is_finite() { py } else { 0.0 };
-        let pz = if pz.is_finite() { pz } else { 0.0 };
+        let px_f32 = finite_f32_or(units.length_to_kpc(col_x[i]), 0.0);
+        let py_f32 = finite_f32_or(units.length_to_kpc(col_y[i]), 0.0);
+        let pz_f32 = finite_f32_or(units.length_to_kpc(col_z[i]), 0.0);
+        let px = px_f32 as f64;
+        let py = py_f32 as f64;
+        let pz = pz_f32 as f64;
         bmin[0] = bmin[0].min(px);
         bmin[1] = bmin[1].min(py);
         bmin[2] = bmin[2].min(pz);
@@ -3575,28 +3644,25 @@ pub fn convert_to_gas_snapshot(
         sum_pos[0] += px;
         sum_pos[1] += py;
         sum_pos[2] += pz;
-        x_kpc.push(px as f32);
-        y_kpc.push(py as f32);
-        z_kpc.push(pz as f32);
+        x_kpc.push(px_f32);
+        y_kpc.push(py_f32);
+        z_kpc.push(pz_f32);
 
         let vx = col_vx
             .and_then(|c| c.get(i).copied())
-            .map(|v| units.velocity_to_kms(v))
-            .filter(|v| v.is_finite())
+            .map(|v| finite_f32_or(units.velocity_to_kms(v), 0.0))
             .unwrap_or(0.0);
         let vy = col_vy
             .and_then(|c| c.get(i).copied())
-            .map(|v| units.velocity_to_kms(v))
-            .filter(|v| v.is_finite())
+            .map(|v| finite_f32_or(units.velocity_to_kms(v), 0.0))
             .unwrap_or(0.0);
         let vz = col_vz
             .and_then(|c| c.get(i).copied())
-            .map(|v| units.velocity_to_kms(v))
-            .filter(|v| v.is_finite())
+            .map(|v| finite_f32_or(units.velocity_to_kms(v), 0.0))
             .unwrap_or(0.0);
-        vx_kms.push(vx as f32);
-        vy_kms.push(vy as f32);
-        vz_kms.push(vz as f32);
+        vx_kms.push(vx);
+        vy_kms.push(vy);
+        vz_kms.push(vz);
 
         let nh_raw = col_dens
             .and_then(|c| c.get(i).copied())
@@ -3642,14 +3708,14 @@ pub fn convert_to_gas_snapshot(
         let h_raw = col_hsml
             .and_then(|c| c.get(i).copied())
             .map(|v| units.length_to_kpc(v))
-            .filter(|v| v.is_finite() && *v > 0.0);
-        hsml_kpc.push(h_raw.unwrap_or(0.0) as f32);
+            .and_then(positive_finite_f32);
+        hsml_kpc.push(h_raw.unwrap_or(0.0));
 
         let m_raw = col_mass
             .and_then(|c| c.get(i).copied())
             .map(|v| units.mass_to_msun(v))
-            .filter(|v| v.is_finite() && *v > 0.0);
-        mass_msun.push(m_raw.unwrap_or(0.0) as f32);
+            .and_then(positive_finite_f32);
+        mass_msun.push(m_raw.unwrap_or(0.0));
 
         let xhi = col_xhi
             .and_then(|c| c.get(i).copied())
@@ -3668,11 +3734,12 @@ pub fn convert_to_gas_snapshot(
         x_hi.push(xhi as f32);
 
         if let Some(xe_col) = col_xe {
+            let fallback_ne = (nh * (1.0 - xhi).max(1.0e-4) * 1.16) as f32;
             let ne = match xe_col.get(i).copied().filter(|v| v.is_finite()) {
-                Some(xe) => xe.max(0.0) * nh,
-                None => nh * (1.0 - xhi).max(1.0e-4) * 1.16,
+                Some(xe) => finite_f32_or(xe.max(0.0) * nh, fallback_ne),
+                None => fallback_ne,
             };
-            ne_cm3.push(ne as f32);
+            ne_cm3.push(ne);
         }
 
         if let Some(sfr_col) = col_sfr {
@@ -3681,30 +3748,27 @@ pub fn convert_to_gas_snapshot(
             let sfr = sfr_col
                 .get(i)
                 .copied()
-                .filter(|v| v.is_finite() && *v > 0.0)
+                .and_then(positive_finite_f32)
                 .unwrap_or(0.0);
-            sfr_msun_yr.push(sfr as f32);
+            sfr_msun_yr.push(sfr);
         }
 
         if has_bfield {
             let bx = col_bx
                 .and_then(|c| c.get(i).copied())
-                .map(|v| units.bfield_to_ug(v))
-                .filter(|v| v.is_finite())
+                .map(|v| finite_f32_or(units.bfield_to_ug(v), 0.0))
                 .unwrap_or(0.0);
             let by = col_by
                 .and_then(|c| c.get(i).copied())
-                .map(|v| units.bfield_to_ug(v))
-                .filter(|v| v.is_finite())
+                .map(|v| finite_f32_or(units.bfield_to_ug(v), 0.0))
                 .unwrap_or(0.0);
             let bz = col_bz
                 .and_then(|c| c.get(i).copied())
-                .map(|v| units.bfield_to_ug(v))
-                .filter(|v| v.is_finite())
+                .map(|v| finite_f32_or(units.bfield_to_ug(v), 0.0))
                 .unwrap_or(0.0);
-            bx_ug.push(bx as f32);
-            by_ug.push(by as f32);
-            bz_ug.push(bz as f32);
+            bx_ug.push(bx);
+            by_ug.push(by);
+            bz_ug.push(bz);
         }
     }
 
@@ -3741,9 +3805,9 @@ pub fn convert_to_gas_snapshot(
     };
     if center_shift[0].abs() + center_shift[1].abs() + center_shift[2].abs() > 0.0 {
         for i in 0..n {
-            x_kpc[i] -= center_shift[0] as f32;
-            y_kpc[i] -= center_shift[1] as f32;
-            z_kpc[i] -= center_shift[2] as f32;
+            x_kpc[i] = finite_f32_or(x_kpc[i] as f64 - center_shift[0], 0.0);
+            y_kpc[i] = finite_f32_or(y_kpc[i] as f64 - center_shift[1], 0.0);
+            z_kpc[i] = finite_f32_or(z_kpc[i] as f64 - center_shift[2], 0.0);
         }
         for ax in 0..3 {
             bmin[ax] -= center_shift[ax];
@@ -3752,18 +3816,19 @@ pub fn convert_to_gas_snapshot(
     }
 
     // Fill fallback smoothing lengths & masses cleanly
-    let default_hsml = ((box_size_kpc / (n as f64).cbrt()).max(1e-3) * 0.85) as f32;
+    let default_hsml = positive_finite_f32((box_size_kpc / (n as f64).cbrt()).max(1e-3) * 0.85)
+        .unwrap_or(1.0);
     let xh = units.hydrogen_mass_fraction.max(0.1);
     let mut total_gas_mass_msun = 0.0_f64;
     for i in 0..n {
-        if hsml_kpc[i] <= 0.0 {
+        if !hsml_kpc[i].is_finite() || hsml_kpc[i] <= 0.0 {
             hsml_kpc[i] = default_hsml;
         }
-        if mass_msun[i] <= 0.0 {
+        if !mass_msun[i].is_finite() || mass_msun[i] <= 0.0 {
             let rho_cgs = (nh_cm3[i] as f64) * M_PROTON_G / xh;
             let vol_cm3 = (hsml_kpc[i] as f64 * KPC_CM).powi(3);
             let est_m = (rho_cgs * vol_cm3 / MSUN_G).max(1.0);
-            mass_msun[i] = est_m as f32;
+            mass_msun[i] = positive_finite_f32(est_m).unwrap_or(1.0e30);
         }
         total_gas_mass_msun += mass_msun[i] as f64;
     }
@@ -3791,35 +3856,27 @@ pub fn convert_to_gas_snapshot(
                 let sx = units.length_to_kpc(sp.x_kpc[i] as f64);
                 let sy = units.length_to_kpc(sp.y_kpc[i] as f64);
                 let sz = units.length_to_kpc(sp.z_kpc[i] as f64);
-                sp.x_kpc[i] = if sx.is_finite() { sx as f32 } else { 0.0 };
-                sp.y_kpc[i] = if sy.is_finite() { sy as f32 } else { 0.0 };
-                sp.z_kpc[i] = if sz.is_finite() { sz as f32 } else { 0.0 };
+                sp.x_kpc[i] = finite_f32_or(sx, 0.0);
+                sp.y_kpc[i] = finite_f32_or(sy, 0.0);
+                sp.z_kpc[i] = finite_f32_or(sz, 0.0);
 
                 let sh = units.length_to_kpc(sp.hsml_kpc[i] as f64);
-                sp.hsml_kpc[i] = if sh.is_finite() && sh > 0.0 {
-                    (sh as f32).max(0.05)
-                } else {
-                    0.05
-                };
+                sp.hsml_kpc[i] = positive_finite_f32(sh).map_or(0.05, |v| v.max(0.05));
 
                 let svx = units.velocity_to_kms(sp.vx_kms[i] as f64);
                 let svy = units.velocity_to_kms(sp.vy_kms[i] as f64);
                 let svz = units.velocity_to_kms(sp.vz_kms[i] as f64);
-                sp.vx_kms[i] = if svx.is_finite() { svx as f32 } else { 0.0 };
-                sp.vy_kms[i] = if svy.is_finite() { svy as f32 } else { 0.0 };
-                sp.vz_kms[i] = if svz.is_finite() { svz as f32 } else { 0.0 };
+                sp.vx_kms[i] = finite_f32_or(svx, 0.0);
+                sp.vy_kms[i] = finite_f32_or(svy, 0.0);
+                sp.vz_kms[i] = finite_f32_or(svz, 0.0);
 
                 let sm = units.mass_to_msun(sp.mass_msun[i] as f64);
-                let m_phys = if sm.is_finite() && sm > 0.0 {
-                    (sm as f32).max(1.0)
-                } else {
-                    1.0
-                };
+                let m_phys = positive_finite_f32(sm).map_or(1.0, |v| v.max(1.0));
                 sp.mass_msun[i] = m_phys;
-                let lum = (m_phys * 0.45).max(1.0);
+                let lum = finite_f32_or((m_phys as f64 * 0.45).max(1.0), 1.0);
                 sp.lum_g[i] = lum;
-                sp.lum_r[i] = lum * 1.15;
-                sp.lum_i[i] = lum * 1.25;
+                sp.lum_r[i] = finite_f32_or(lum as f64 * 1.15, lum);
+                sp.lum_i[i] = finite_f32_or(lum as f64 * 1.25, lum);
 
                 let sz_raw = units.metallicity_to_zsun(sp.metallicity_zsun[i] as f64);
                 sp.metallicity_zsun[i] = if sz_raw.is_finite() && sz_raw >= 0.0 {
@@ -3831,9 +3888,9 @@ pub fn convert_to_gas_snapshot(
         }
         if center_shift[0].abs() + center_shift[1].abs() + center_shift[2].abs() > 0.0 {
             for i in 0..sp.len() {
-                sp.x_kpc[i] -= center_shift[0] as f32;
-                sp.y_kpc[i] -= center_shift[1] as f32;
-                sp.z_kpc[i] -= center_shift[2] as f32;
+                sp.x_kpc[i] = finite_f32_or(sp.x_kpc[i] as f64 - center_shift[0], 0.0);
+                sp.y_kpc[i] = finite_f32_or(sp.y_kpc[i] as f64 - center_shift[1], 0.0);
+                sp.z_kpc[i] = finite_f32_or(sp.z_kpc[i] as f64 - center_shift[2], 0.0);
             }
         }
         sp
@@ -5604,6 +5661,128 @@ x,y,z,vx,vy,vz,rho,T,mass,Z
                 (ratio - expected_factor).abs() < 1e-12 * expected_factor,
                 "unit {unit:?}: expected h^2/a^3 = {expected_factor}, got ratio {ratio}"
             );
+        }
+    }
+
+    #[test]
+    fn test_ecsv_and_delimited_oom_amplification_guards() {
+        // 1. ECSV with > MAX_TEXT_TABLE_COLUMNS header entries must be rejected cleanly.
+        let mut big_ecsv = String::from("# %ECSV 1.0\n# ---\n# datatype:\n");
+        for i in 0..(MAX_TEXT_TABLE_COLUMNS + 5) {
+            big_ecsv.push_str(&format!("# - {{name: c{i}, datatype: float64}}\n"));
+        }
+        big_ecsv.push_str("c0\n1\n");
+        let err = parse_astropy_ecsv(&big_ecsv, "wide.ecsv").unwrap_err();
+        assert!(
+            matches!(err, UniversalImportError::InvalidFormat(_)),
+            "expected InvalidFormat for excessive ECSV columns, got {err:?}"
+        );
+
+        // 2. Delimited file with many header columns and thousands of 1-char short lines
+        //    must not OOM-allocate and must return EmptyDataset cleanly.
+        let mut short_rows_csv = (0..500)
+            .map(|i| format!("c{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        short_rows_csv.push('\n');
+        for _ in 0..20_000 {
+            short_rows_csv.push_str("1\n");
+        }
+        let err = parse_raw_delimited_columns(&short_rows_csv, Some(',')).unwrap_err();
+        assert!(
+            matches!(err, UniversalImportError::EmptyDataset),
+            "expected EmptyDataset for short-row delimited input, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_convert_to_gas_snapshot_guards_f64_to_f32_narrowing_overflow() {
+        let mut columns = BTreeMap::new();
+        columns.insert("x".into(), vec![1.0e100, 5.0]);
+        columns.insert("y".into(), vec![-1.0e100, 10.0]);
+        columns.insert("z".into(), vec![2.0e50, -3.0]);
+        columns.insert("vx".into(), vec![1.0e80, 12.0]);
+        columns.insert("vy".into(), vec![-1.0e80, -4.0]);
+        columns.insert("vz".into(), vec![1.0e80, 7.0]);
+        columns.insert("nh".into(), vec![1.0e-3, 2.0e-3]);
+        columns.insert("temp".into(), vec![1.0e5, 2.0e5]);
+        columns.insert("hsml".into(), vec![1.0e100, 1.5]);
+        columns.insert("mass".into(), vec![1.0e100, 1.0e5]);
+        columns.insert("sfr".into(), vec![1.0e100, 0.25]);
+        columns.insert("bx".into(), vec![1.0e100, 1.0]);
+        columns.insert("by".into(), vec![-1.0e100, 2.0]);
+        columns.insert("bz".into(), vec![1.0e100, 3.0]);
+
+        let raw = ParsedRawDataset {
+            dataset_name: "overflow_test".into(),
+            detection: FormatDetectionResult {
+                format: DatasetFormat::TabularCsvTsv,
+                format_id: DatasetFormat::TabularCsvTsv.id().into(),
+                display_name: DatasetFormat::TabularCsvTsv.display_name().into(),
+                confidence: 1.0,
+                evidence: vec![],
+                byte_order: None,
+                delimiter: Some(",".into()),
+            },
+            columns,
+            column_units: BTreeMap::new(),
+            column_dtypes: BTreeMap::new(),
+            redshift: 0.0,
+            box_size_kpc_hint: Some(100.0),
+            rvir_kpc_hint: Some(40.0),
+            num_dm_particles: 0,
+            num_star_particles: 0,
+            stars: None,
+            inferred_units: UnitConversionSpec::from_preset(UnitPreset::AstroKpcMsunKms),
+            notes: vec![],
+        };
+
+        let mapping = SchemaMapping {
+            x: Some("x".into()),
+            y: Some("y".into()),
+            z: Some("z".into()),
+            vx: Some("vx".into()),
+            vy: Some("vy".into()),
+            vz: Some("vz".into()),
+            density: Some("nh".into()),
+            temperature: Some("temp".into()),
+            hsml: Some("hsml".into()),
+            mass: Some("mass".into()),
+            star_formation_rate: Some("sfr".into()),
+            bx: Some("bx".into()),
+            by: Some("by".into()),
+            bz: Some("bz".into()),
+            ..SchemaMapping::default()
+        };
+
+        let (snap, _diag) = convert_to_gas_snapshot(
+            &raw,
+            &mapping,
+            &raw.inferred_units,
+            None,
+        )
+        .expect("overflowing f64 columns must convert cleanly without Inf");
+        for i in 0..snap.len() {
+            assert!(snap.x_kpc[i].is_finite(), "x_kpc[{i}] not finite");
+            assert!(snap.y_kpc[i].is_finite(), "y_kpc[{i}] not finite");
+            assert!(snap.z_kpc[i].is_finite(), "z_kpc[{i}] not finite");
+            assert!(snap.vx_kms[i].is_finite(), "vx_kms[{i}] not finite");
+            assert!(snap.vy_kms[i].is_finite(), "vy_kms[{i}] not finite");
+            assert!(snap.vz_kms[i].is_finite(), "vz_kms[{i}] not finite");
+            assert!(
+                snap.hsml_kpc[i].is_finite() && snap.hsml_kpc[i] > 0.0,
+                "hsml_kpc[{i}] = {}",
+                snap.hsml_kpc[i]
+            );
+            assert!(
+                snap.mass_msun[i].is_finite() && snap.mass_msun[i] > 0.0,
+                "mass_msun[{i}] = {}",
+                snap.mass_msun[i]
+            );
+            assert!(snap.sfr_msun_yr[i].is_finite(), "sfr[{i}] not finite");
+            assert!(snap.bx_ug[i].is_finite(), "bx[{i}] not finite");
+            assert!(snap.by_ug[i].is_finite(), "by[{i}] not finite");
+            assert!(snap.bz_ug[i].is_finite(), "bz[{i}] not finite");
         }
     }
 }

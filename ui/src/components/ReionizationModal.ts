@@ -1094,7 +1094,7 @@ export class ReionizationModal {
         const sigClass = Math.abs(row.tau_planck_sigma) <= 1.2 ? 'reion-sig-good' : 'reion-sig-warn';
         const uvlfTag = row.uvlf_model_id === 'double_power_law' ? 'DPL' : 'Schechter';
         return `
-          <tr class="reion-bench-click ${isCurrent ? 'reion-row-highlight' : ''}" data-pick-preset="${escapeHtml(row.preset_id)}">
+          <tr class="reion-bench-click ${isCurrent ? 'reion-row-highlight' : ''}" data-pick-preset="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${isCurrent}">
             <td><strong>${formatPresetNameHtml(row.preset_name)}</strong></td>
             <td class="mono">${uvlfTag}</td>
             <td class="mono">${row.f_esc.toFixed(3)}</td>
@@ -1113,11 +1113,18 @@ export class ReionizationModal {
       .join('');
 
     this.presetTableBodyEl.querySelectorAll<HTMLTableRowElement>('[data-pick-preset]').forEach((tr) => {
-      tr.addEventListener('click', () => {
+      const activate = () => {
         const pid = tr.dataset.pickPreset as ReionizationPresetId | undefined;
         if (!pid) return;
         this.applyPresetDefaults(pid);
         this.scheduleFetch(true);
+      };
+      tr.addEventListener('click', activate);
+      tr.addEventListener('keydown', (e: KeyboardEvent) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          activate();
+        }
       });
     });
 

@@ -904,12 +904,23 @@ export class CosmoEvolutionModal {
       this.showShmrBenchmarks = c;
     });
 
-    this.benchTableBodyEl.addEventListener('click', (e) => {
-      const tr = (e.target as HTMLElement).closest<HTMLTableRowElement>('tr[data-preset]');
+    const activateBenchRow = (target: EventTarget | null) => {
+      const tr = (target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-preset]');
       if (!tr) return;
       const pid = tr.dataset.preset as CosmoEvoPresetId | undefined;
       if (pid && PRESET_DEFAULTS[pid]) {
         this.applyPreset(pid);
+      }
+    };
+    this.benchTableBodyEl.addEventListener('click', (e) => {
+      activateBenchRow(e.target);
+    });
+    this.benchTableBodyEl.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        const tr = (e.target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-preset]');
+        if (!tr) return;
+        e.preventDefault();
+        activateBenchRow(tr);
       }
     });
 
@@ -1283,7 +1294,7 @@ export class CosmoEvolutionModal {
         const zqStr = row.z_quench !== null ? row.z_quench.toFixed(2) : 'SF';
         const zqCls = row.z_quench !== null ? 'cosmo-evo-sig-warn' : 'cosmo-evo-sig-good';
         return `
-          <tr class="cosmo-evo-bench-click ${active}" data-preset="${escapeHtml(row.preset_id)}">
+          <tr class="cosmo-evo-bench-click ${active}" data-preset="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${Boolean(active)}">
             <td><strong>${escapeHtml(row.name)}</strong></td>
             <td>${escapeHtml(row.suite)}</td>
             <td class="mono">${row.log10_m_vir_z0.toFixed(2)}</td>
