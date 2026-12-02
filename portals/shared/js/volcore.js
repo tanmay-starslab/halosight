@@ -38,6 +38,7 @@ export function createVolCore({T, renderer, manifest, base = "", fallbackBase = 
   const nOf = L => manifest?.levels?.[L]?.n || 256;
   let uploadQ = [];                  // entries in state "uploading", ordered by prio then request time
   let seq = 0;
+  let disposed = false;
 
   /* texture pool (S0 finding): the first write into a freshly allocated 3D texture makes the driver zero-initialise all of it
      (ANGLE/Vulkan on an A100: up to 500 ms for a 67 MB RGBA level; SwiftShader ~35 ms for any size), a long task no slicing
@@ -66,9 +67,11 @@ export function createVolCore({T, renderer, manifest, base = "", fallbackBase = 
   async function prewarm({r8 = 0, rgba = 0, n = nOf("L0"), yieldFn = null} = {}) {
     const t0 = now(), zero = {r8: new Uint8Array(n * n), rgba: new Uint8Array(4 * n * n)};
     for (const [kind, k] of [["r8", r8], ["rgba", rgba]]) for (let i = 0; i < k; i++) {
+      if (disposed) return;
       const tex = newTex(n, kind === "rgba"), src = new T.Data3DTexture(zero[kind], n, n, 1); src.format = tex.format; src.unpackAlignment = 1;
-      putSlices(tex, zero[kind], n, kind === "rgba" ? 4 : 1, 0, 1, src); tex.userData = {pool: kind, n}; free[kind].push(tex); poolN++;
+      putSlices(tex, zero[kind], n, kind === "rgba" ? 4 : 1, 0, 1, src); src.dispose?.(); tex.userData = {pool: kind, n}; free[kind].push(tex); poolN++;
       if (yieldFn) await yieldFn(); }
+    if (disposed) return;
     stats.prewarmMs = Math.round(now() - t0); stats.pool = {r8: free.r8.length, rgba: free.rgba.length};
   }
   function allocate(e, n, data, rgba) {
@@ -87,6 +90,7 @@ export function createVolCore({T, renderer, manifest, base = "", fallbackBase = 
   }
 
   function request(f, L, prio = 1) {
+    if (disposed) return Promise.reject(new Error("volcore disposed"));
     const k = key(f, L); let e = E.get(k);
     if (e) { if (prio < e.prio) { e.prio = prio; uploadQ.sort((a, b) => a.prio - b.prio || a.seq - b.seq); } e.used = now(); return e.promise; }
     e = {field: f, level: L, prio, seq: seq++, state: "loading", used: now(), meta: null};
@@ -96,11 +100,14 @@ export function createVolCore({T, renderer, manifest, base = "", fallbackBase = 
       const t0 = now();
       if (f === "vel") {
         const rs = await Promise.all(VEL_COMP_KEYS.map(c => ld.load("gas", c, L, {prio})));
+        if (disposed || E.get(k) !== e) throw new Error("volcore cancelled");
         const t1 = now(), packed = await packVelocityOffThread(rs[0].data, rs[1].data, rs[2].data);
+        if (disposed || E.get(k) !== e) throw new Error("volcore cancelled");
         stats.loads.push({key: k, ms: Math.round(now() - t0), packMs: Math.round(now() - t1), format: rs.map(r => r.format).join(",")});
         allocate(e, rs[0].n, packed, true);
       } else {
         const r = await ld.load("gas", f, L, {prio});
+        if (disposed || E.get(k) !== e) throw new Error("volcore cancelled");
         stats.loads.push({key: k, ms: Math.round(r.ms), fetchMs: Math.round(r.fetchMs || 0), decodeMs: Math.round(r.decodeMs || 0), format: r.format});
         allocate(e, r.n, r.data, false);
       }
@@ -130,6 +137,7 @@ export function createVolCore({T, renderer, manifest, base = "", fallbackBase = 
     gl.deleteSync(upFence); upFence = null; fenceGated = 0; return true;
   }
   function pump() {
+    if (disposed) return {uploadedSlices: 0, ms: 0, pending: 0};
     const t0 = now(); let up = 0;
     const gl0 = fence ? renderer.getContext?.() : null;
     if (uploadQ.length && !fenceOpen(gl0)) return {uploadedSlices: 0, ms: now() - t0, pending: uploadQ.length, gated: true};
@@ -142,7 +150,7 @@ export function createVolCore({T, renderer, manifest, base = "", fallbackBase = 
       if (dt > 20 || tf > 20) (stats.slow ||= []).push({key: key(e.field, e.level), z: e.z, ms: Math.round(dt), finishMs: Math.round(tf), pooled: !!e.pooled, at: Math.round(ts)});
       up += z1 - e.z; e.z = z1;
       if (e.z >= e.n) {
-        uploadQ.shift(); e.state = "ready"; e.src.image = null; e.src = null;
+        uploadQ.shift(); e.state = "ready"; e.src?.dispose?.(); if (e.src) e.src.image = null; e.src = null;
         stats.uploads.push({key: key(e.field, e.level), at: Math.round(t0)}); evict(); e.done?.(e);
       }
       if (fence && gl0?.fenceSync) break;                              // one batch per signalled fence
@@ -157,8 +165,22 @@ export function createVolCore({T, renderer, manifest, base = "", fallbackBase = 
   const pinned = new Set();
   function evict() {
     let total = gpuBytes(); if (total <= budgetBytes) return;
+    for (const [kind, bpp] of [["rgba", 4], ["r8", 1]]) {
+      while (total > budgetBytes && free[kind].length > 0) {
+        const t = free[kind].pop(), n = t.userData?.n || nOf("L0");
+        t.dispose?.(); poolN = Math.max(0, poolN - 1); total -= bpp * n * n * n;
+      }
+    }
+    if (total <= budgetBytes) return;
     const cand = [...E.values()].filter(e => e.state === "ready" && !pinned.has(key(e.field, e.level))).sort((a, b) => a.used - b.used);
-    for (const e of cand) { if (total <= budgetBytes) break; release(e); E.delete(key(e.field, e.level)); total -= e.bytes; }
+    for (const e of cand) {
+      if (total <= budgetBytes) break;
+      if (e.tex) {
+        if (e.tex.userData?.pool) poolN = Math.max(0, poolN - 1);
+        e.tex.dispose?.(); e.tex = null; total -= e.bytes;
+      }
+      E.delete(key(e.field, e.level));
+    }
   }
   /* a pool texture goes back to its free list (its stale content is overwritten before it is bound again); others are freed */
   function release(e) { if (!e.tex) return; if (e.tex.userData?.pool) free[e.tex.userData.pool].push(e.tex); else e.tex.dispose(); e.tex = null;
@@ -195,9 +217,25 @@ export function createVolCore({T, renderer, manifest, base = "", fallbackBase = 
     return {color: c, weight: w};
   }
 
-  function dispose() { for (const e of E.values()) e.tex?.dispose(); for (const t of [...free.r8, ...free.rgba]) t.dispose(); E.clear(); uploadQ = []; free.r8 = []; free.rgba = []; }
+  function dispose() {
+    disposed = true;
+    if (upFence) { try { renderer.getContext?.()?.deleteSync?.(upFence); } catch { /* ignore */ } upFence = null; fenceGated = 0; }
+    for (const e of E.values()) {
+      e.src?.dispose?.(); if (e.src) e.src.image = null; e.src = null;
+      e.tex?.dispose?.(); e.tex = null;
+      if (e.state !== "ready") e.fail?.(new Error("volcore disposed"));
+    }
+    for (const t of [...free.r8, ...free.rgba]) t.dispose?.();
+    E.clear(); uploadQ = []; free.r8 = []; free.rgba = []; poolN = 0;
+  }
   /* drop one level (tests, a galaxy switch): its texture returns to the pool */
-  function drop(f, L) { const e = E.get(key(f, L)); if (!e) return; uploadQ = uploadQ.filter(x => x !== e); release(e); E.delete(key(f, L)); }
+  function drop(f, L) {
+    const e = E.get(key(f, L)); if (!e) return;
+    uploadQ = uploadQ.filter(x => x !== e);
+    e.src?.dispose?.(); if (e.src) e.src.image = null; e.src = null;
+    release(e); E.delete(key(f, L));
+    if (e.state !== "ready") e.fail?.(new Error("dropped"));
+  }
   return {request, has, state, pump, bind, field, gpuBytes, stats, setSynthetic, dispose, drop, prewarm, pool: free, entries: E, levelHalf: L => manifest?.levels?.[L]?.half_kpc ?? {L0: 400, L1: 100, L2: 25}[L]};
 }
 const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());

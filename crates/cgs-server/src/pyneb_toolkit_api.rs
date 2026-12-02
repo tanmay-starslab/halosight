@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -23,6 +24,8 @@ use cgs_core::pyneb_toolkit::{
     DensityDiagnostic, PynebEngineMode, PynebExternalEngineStatus, PynebToolkitRequest,
     TempDiagnostic, run_pyneb_toolkit, run_pyneb_toolkit_with_primary_override,
 };
+use crate::backends_api::BackendExecutionMode;
+use crate::AppState;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{Mutex, Semaphore};
@@ -476,7 +479,10 @@ fn validate_pyneb_request(req: &PynebToolkitRequest) -> Result<(), String> {
 }
 
 /// Handler for `POST /api/toolkits/pyneb/run`.
-pub async fn pyneb_toolkit_run_handler(Json(req): Json<PynebToolkitRequest>) -> Response {
+pub async fn pyneb_toolkit_run_handler(
+    State(state): State<AppState>,
+    Json(req): Json<PynebToolkitRequest>,
+) -> Response {
     if let Err(msg) = validate_pyneb_request(&req) {
         return (
             StatusCode::BAD_REQUEST,
@@ -484,7 +490,6 @@ pub async fn pyneb_toolkit_run_handler(Json(req): Json<PynebToolkitRequest>) -> 
         )
             .into_response();
     }
-
     let req_native = req.clone();
     let mut response = match tokio::task::spawn_blocking(move || run_pyneb_toolkit(&req_native))
         .await
@@ -499,7 +504,23 @@ pub async fn pyneb_toolkit_run_handler(Json(req): Json<PynebToolkitRequest>) -> 
         }
     };
 
-    if req.engine_mode == PynebEngineMode::ExternalPyneb {
+    let backend_pref = state.backends.mode_for("pyneb");
+    let use_external = match backend_pref {
+        BackendExecutionMode::Preview => false,
+        BackendExecutionMode::Upstream => true,
+        BackendExecutionMode::Auto => req.engine_mode == PynebEngineMode::ExternalPyneb,
+    };
+
+    if backend_pref == BackendExecutionMode::Preview
+        && req.engine_mode == PynebEngineMode::ExternalPyneb
+    {
+        response.external_engine_note = Some(
+            "Scientific Backends preference for pyneb is set to Fast Preview; ran native 5-level Rust solver."
+                .to_string(),
+        );
+    }
+
+    if use_external {
         let probe = probe_local_pyneb_cached().await;
         if probe.status.available {
             if let Some(py_bin) = probe.internal_bin.as_deref() {

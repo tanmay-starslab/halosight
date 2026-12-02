@@ -1,4 +1,5 @@
 import { getLabGlassIcon } from '../icons/labGlassIcons';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { renderShellGlassIcon, type ShellGlassIconName } from '../icons/shellGlassIcons';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
@@ -847,9 +848,8 @@ export class LabsHubModal {
 
   private handleKeydown(e: KeyboardEvent): void {
     if (!this.openState) return;
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
+    if (e.key === 'Escape' && !e.defaultPrevented) {
+      consumeEscapeEvent(e);
       this.close();
       return;
     }
