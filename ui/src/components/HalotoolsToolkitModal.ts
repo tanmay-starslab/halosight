@@ -554,8 +554,10 @@ export class HalotoolsToolkitModal {
   private previouslyFocused: HTMLElement | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
-    if (this.isOpenFlag && e.key === 'Escape' && !this.isPopoutMode) {
+    if (!e.defaultPrevented && this.isOpenFlag && e.key === 'Escape' && !this.isPopoutMode) {
       e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
       this.close();
     }
   };

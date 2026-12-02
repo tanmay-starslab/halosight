@@ -506,8 +506,10 @@ export class XspecToolkitModal {
     this.bindEvents();
 
     this.onKeyDown = (e: KeyboardEvent) => {
-      if (this.openState && e.key === 'Escape') {
+      if (!e.defaultPrevented && this.openState && e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         this.close();
       }
     };

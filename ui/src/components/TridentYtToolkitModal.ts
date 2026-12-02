@@ -642,8 +642,10 @@ export class TridentYtToolkitModal {
     });
 
     this.onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape' && this.isOpen() && !this.popoutMode) {
+      if (!ev.defaultPrevented && ev.key === 'Escape' && this.isOpen() && !this.popoutMode) {
         ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation();
         this.close();
       }
     };

@@ -676,8 +676,10 @@ export class PynbodyToolkitModal {
   private requestGen = 0;
   private previouslyFocused: HTMLElement | null = null;
   private readonly keydownHandler = (e: KeyboardEvent): void => {
-    if (this.isOpen && e.key === 'Escape' && !this.isPopout) {
+    if (!e.defaultPrevented && this.isOpen && e.key === 'Escape' && !this.isPopout) {
       e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
       this.close();
     }
   };
