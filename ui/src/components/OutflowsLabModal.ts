@@ -8,6 +8,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
+import { UI_SANS } from '../utils/typography';
 export type OutflowSourceId =
   | 'demo_starburst_wind'
   | 'demo_milkyway_fountain'
@@ -215,8 +216,6 @@ export interface OutflowsLabModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 
 // Perceptually uniform diverging colormap for radial velocity (Blue inflow -> Neutral -> Red/Gold outflow)
 const CMAP_RDBU_DARK: readonly RgbStop[] = [

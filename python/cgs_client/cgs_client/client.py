@@ -98,6 +98,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "halotools",
     "halox",
     "lenstronomy",
+    "linetools",
     "mesa",
     "phoebe",
     "ppxf",
@@ -1279,6 +1280,20 @@ class CgsClient:
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("halox", body)
+
+    def linetools_status(self) -> dict[str, Any]:
+        """Check Dual-Engine linetools availability (`GET /api/toolkits/linetools/status`)."""
+        return self.toolkit_status("linetools")
+
+    def run_linetools(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine linetools UV/optical absorption line analysis (`POST /api/toolkits/linetools/run`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("linetools", body)
 
     def voigtfit_status(self) -> dict[str, Any]:
         """Query Dual-Engine VoigtFit native/Python bridge status (`GET /api/toolkits/voigtfit/status`)."""

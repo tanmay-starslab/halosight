@@ -30,6 +30,7 @@ import {
   type ReusableRasterBuffer,
 } from '../utils/canvasPerf';
 import { uisfx } from '../utils/uisfx';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 export type ContourAutoMode = 'sigma' | 'linear' | 'log';
 
@@ -192,9 +193,6 @@ export interface Observatory2DInspectorOptions {
   onNotify?: (message: string, sub?: string) => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
 // Exact Planck 2018 flat-LCDM constants matching crates/cgs-core/src/regions.rs
 const C_KMS = 299792.458;

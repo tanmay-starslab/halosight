@@ -23,11 +23,8 @@ import {
 } from './ObsOverlayPicker';
 
 import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 const STYLES_ID = 'cgs-radial-profiles-w30a-styles';
-const UI_SANS =
-  '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "Helvetica Neue", system-ui, sans-serif';
-const UI_MONO =
-  'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace';
 const K_B_KEV = 8.617333262e-8;
 
 type XAxisMode = 'r200' | 'kpc';

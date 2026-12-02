@@ -7,6 +7,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
+import { UI_SANS } from '../utils/typography';
 export type StellarWindTabId = 'parker' | 'magnetopause' | 'photoevap' | 'benchmarks';
 export type StellarWindPresetId =
   | 'earth_sun_1au'
@@ -174,8 +175,6 @@ export interface StellarWindModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 
 interface PlotTheme {
   isLight: boolean;
