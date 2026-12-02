@@ -16,6 +16,7 @@ import {
   computeSnapRect,
   computeTileLayoutRects,
   floatingWindowManager,
+  openFloatingToolkitWindow,
   type BroadcastChannelLike,
   type ViewportBounds,
   type WindowSyncMessage,
@@ -172,6 +173,21 @@ class FakeElement {
 
   focus(): void {
     this.focused = true;
+    const doc = (globalThis as Record<string, unknown>).document as { activeElement?: FakeElement | null } | undefined;
+    if (doc) {
+      doc.activeElement = this;
+    }
+  }
+
+  contains(other: unknown): boolean {
+    if (other === this) return true;
+    if (!(other instanceof FakeElement) && !(other instanceof FakeComment)) return false;
+    let cur: FakeElement | null = other.parentNode;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
   }
 
   closest(selector: string): FakeElement | null {
@@ -191,18 +207,22 @@ class FakeElement {
         return classes.every((c) => this.classList.contains(c) || this.className.split(/\s+/).includes(c));
       }
       if (sel.startsWith('[') && sel.endsWith(']')) {
-        const inner = sel.slice(1, -1);
-        const eqIdx = inner.indexOf('=');
-        if (eqIdx === -1) return this.attributes.has(inner);
-        const attr = inner.slice(0, eqIdx);
-        const val = inner.slice(eqIdx + 1).replace(/^["']|["']$/g, '');
-        if (attr.startsWith('data-')) {
-          const camel = attr
-            .slice(5)
-            .replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
-          if (this.dataset[camel] === val) return true;
-        }
-        return this.attributes.get(attr) === val;
+        const attrBlocks = sel.match(/\[[^\]]+\]/g);
+        if (!attrBlocks || attrBlocks.join('') !== sel) return false;
+        return attrBlocks.every((block) => {
+          const inner = block.slice(1, -1);
+          const eqIdx = inner.indexOf('=');
+          if (eqIdx === -1) return this.attributes.has(inner);
+          const attr = inner.slice(0, eqIdx);
+          const val = inner.slice(eqIdx + 1).replace(/^["']|["']$/g, '');
+          if (attr.startsWith('data-')) {
+            const camel = attr
+              .slice(5)
+              .replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
+            if (this.dataset[camel] === val) return true;
+          }
+          return this.attributes.get(attr) === val;
+        });
       }
       return this.tagName === sel.toUpperCase();
     });
@@ -454,6 +474,30 @@ describe('FloatingWindowManager pure geometry, drag/resize bounds, and tiling', 
     assert.equal(auto3.length, 3);
     assert.equal(auto3[2].y, gridRects[2].y);
   });
+
+  it('respects minimum dimensions without overflowing narrow or short viewports when snapping/tiling', () => {
+    const narrowShortVp: ViewportBounds = {
+      width: 500,
+      height: 450,
+      topInset: 48,
+      bottomInset: 56,
+      sideInset: 12,
+    };
+    const left = computeSnapRect('left', narrowShortVp);
+    const right = computeSnapRect('right', narrowShortVp);
+    assert.ok(left.width >= MIN_WINDOW_WIDTH, 'left half width >= MIN_WINDOW_WIDTH');
+    assert.ok(right.width >= MIN_WINDOW_WIDTH, 'right half width >= MIN_WINDOW_WIDTH');
+    assert.ok(left.x >= 12 && left.x + left.width <= 500 - 12, 'left stays within viewport');
+    assert.ok(right.x >= 12 && right.x + right.width <= 500 - 12, 'right stays within viewport');
+
+    const grid = computeTileLayoutRects(4, 'grid-2x2', narrowShortVp);
+    for (const r of grid) {
+      assert.ok(r.width >= MIN_WINDOW_WIDTH, 'grid cell width >= MIN_WINDOW_WIDTH');
+      assert.ok(r.height >= MIN_WINDOW_HEIGHT, 'grid cell height >= MIN_WINDOW_HEIGHT');
+      assert.ok(r.x >= 12 && r.x + r.width <= 500 - 12, 'grid cell stays within viewport horizontally');
+      assert.ok(r.y >= 48 && r.y + r.height <= 450 - 56, 'grid cell stays within viewport vertically');
+    }
+  });
 });
 
 describe('FloatingWindowManager interactive lifecycle, stacking, dock, sync, and Escape', () => {
@@ -599,17 +643,70 @@ describe('FloatingWindowManager interactive lifecycle, stacking, dock, sync, and
     assert.deepEqual(host.children, [beforeEl, panelEl, afterEl]);
   });
 
-  it('closes topmost focused floating window on Escape and yields to open exclusive modals', () => {
+  it('normalizes floatElement IDs before duplicate lookup so original floated element is preserved', () => {
+    const host = new FakeElement('div');
+    const firstEl = new FakeElement('section');
+    const secondEl = new FakeElement('section');
+    host.appendChild(firstEl);
+    host.appendChild(secondEl);
+    dom.body.appendChild(host);
+
+    const h1 = mgr.floatElement(firstEl as unknown as HTMLElement, {
+      id: 'My Panel #1',
+      title: 'Panel One',
+    });
+    const h2 = mgr.floatElement(secondEl as unknown as HTMLElement, {
+      id: 'My Panel #1',
+      title: 'Panel One',
+    });
+
+    assert.equal(h2.id, h1.id);
+    assert.equal(mgr.listWindows().length, 1);
+    assert.equal(firstEl.parentNode, h1.bodyEl as unknown as FakeElement);
+    assert.equal(secondEl.parentNode, host);
+    assert.equal((h1.el as unknown as FakeElement).querySelectorAll('[data-action="dock"]').length, 1);
+
+    assert.equal(mgr.dockWindow(h1.id), true);
+    assert.equal(firstEl.parentNode, host);
+    assert.deepEqual(host.children, [firstEl, secondEl]);
+  });
+
+  it('transfers DOM focus to window titlebar on open/focus/restore and to dock pill when last window minimizes', () => {
+    const w1 = mgr.openWindow({ id: 'focus-1', title: 'Focus One' });
+    const titlebar1 = (w1.el as unknown as FakeElement).querySelector('.cgs-fw-titlebar')!;
+    assert.equal(dom.doc.activeElement, titlebar1);
+
+    const w2 = mgr.openWindow({ id: 'focus-2', title: 'Focus Two' });
+    const titlebar2 = (w2.el as unknown as FakeElement).querySelector('.cgs-fw-titlebar')!;
+    assert.equal(dom.doc.activeElement, titlebar2);
+
+    w1.focus();
+    assert.equal(dom.doc.activeElement, titlebar1);
+
+    w1.minimize();
+    assert.equal(dom.doc.activeElement, titlebar2, 'minimizing focused window shifts DOM focus to next visible window');
+
+    w2.minimize();
+    const dockPill = dom.doc.querySelector('[data-action="restore-window"][data-window-id="focus-2"]');
+    assert.equal(dom.doc.activeElement, dockPill, 'minimizing last window shifts DOM focus to its dock pill');
+
+    w2.restore();
+    assert.equal(dom.doc.activeElement, titlebar2, 'restoring window transfers DOM focus back to its titlebar');
+  });
+
+  it('closes topmost focused floating window on Escape and yields to all exclusive modals', () => {
     mgr.openWindow({ id: 'esc-1', title: 'First' });
     mgr.openWindow({ id: 'esc-2', title: 'Second' });
 
-    // Exclusive modal open -> floating manager yields
-    const backdrop = new FakeElement('div');
-    backdrop.classList.add('modal-backdrop', 'open');
-    dom.body.appendChild(backdrop);
-    assert.equal(mgr.handleEscape(), false);
-    assert.equal(mgr.listWindows().length, 2);
-    backdrop.remove();
+    // Exclusive modals open -> floating manager yields
+    for (const cls of ['modal-backdrop', 'ion-zoom-backdrop', 'vo-backdrop', 'palette-backdrop']) {
+      const backdrop = new FakeElement('div');
+      backdrop.classList.add(cls, 'open');
+      dom.body.appendChild(backdrop);
+      assert.equal(mgr.handleEscape(), false, `must yield Escape to .${cls}.open`);
+      assert.equal(mgr.listWindows().length, 2);
+      backdrop.remove();
+    }
 
     // First Escape closes topmost (esc-2)
     dom.doc.dispatch('keydown', { key: 'Escape' });
@@ -621,6 +718,36 @@ describe('FloatingWindowManager interactive lifecycle, stacking, dock, sync, and
     // Second Escape closes esc-1
     dom.doc.dispatch('keydown', { key: 'Escape' });
     assert.equal(mgr.listWindows().length, 0);
+  });
+
+  it('reuses existing toolkit window and subscription when openFloatingToolkitWindow is called repeatedly', () => {
+    let subscribeCount = 0;
+    let unsubCount = 0;
+    const origSubscribe = store.subscribe.bind(store);
+    (store as unknown as { subscribe: typeof store.subscribe }).subscribe = (listener) => {
+      subscribeCount += 1;
+      const realUnsub = origSubscribe(listener);
+      return () => {
+        unsubCount += 1;
+        realUnsub();
+      };
+    };
+
+    try {
+      const h1 = openFloatingToolkitWindow('cloudy', mgr);
+      assert.ok(h1);
+      assert.equal(subscribeCount, 1);
+
+      const h2 = openFloatingToolkitWindow('cloudy', mgr);
+      assert.ok(h2);
+      assert.equal(h2.id, h1.id);
+      assert.equal(subscribeCount, 1, 'repeated openFloatingToolkitWindow must not leak store subscriptions');
+
+      assert.equal(h1.close(), true);
+      assert.equal(unsubCount, 1);
+    } finally {
+      (store as unknown as { subscribe: typeof store.subscribe }).subscribe = origSubscribe;
+    }
   });
 
   it('synchronizes object/halo, sightline, colormap, and theme over BroadcastChannel(halosight-window-sync) and supports popOutWindow', () => {

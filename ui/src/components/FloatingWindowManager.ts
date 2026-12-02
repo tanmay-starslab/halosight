@@ -14,6 +14,7 @@
  */
 
 import { CATALOG_OBJECTS } from '../data/catalog';
+import { hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { generateCanonicalDeckPreview, getToolkitById } from '../lib/toolkitRegistry';
 import { store } from '../state/store';
 import type { ColormapId, RayGeometry, ScaleId, ThemeMode } from '../types';
@@ -212,6 +213,12 @@ function makeSenderId(): string {
   return `fw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function normalizeWindowId(rawId?: string): string | null {
+  const trimmed = rawId?.trim();
+  if (!trimmed) return null;
+  return trimmed.replace(/[^a-zA-Z0-9_-]/g, '-');
+}
+
 function getDefaultViewport(): ViewportBounds {
   if (typeof window === 'undefined') {
     return {
@@ -344,35 +351,47 @@ export function computeResizeRect(
 
 /**
  * Compute exact snap rectangle for Left Half, Right Half, 2x2 Grid quadrants, or Maximize.
+ * Respects minimum window dimensions on narrow/short viewports so JS geometry matches CSS
+ * min-width/min-height without overflowing the viewport.
  */
-export function computeSnapRect(zone: SnapZone, viewport: ViewportBounds): FloatingWindowRect {
+export function computeSnapRect(
+  zone: SnapZone,
+  viewport: ViewportBounds,
+  minWidth: number = MIN_WINDOW_WIDTH,
+  minHeight: number = MIN_WINDOW_HEIGHT,
+): FloatingWindowRect {
   const vp = normalizeViewport(viewport);
   const gap = 10;
   const x0 = vp.sideInset;
   const y0 = vp.topInset;
-  const totalW = Math.max(MIN_WINDOW_WIDTH, vp.width - vp.sideInset * 2);
-  const totalH = Math.max(MIN_WINDOW_HEIGHT, vp.height - vp.topInset - vp.bottomInset);
+  const totalW = Math.max(minWidth, vp.width - vp.sideInset * 2);
+  const totalH = Math.max(minHeight, vp.height - vp.topInset - vp.bottomInset);
 
-  const halfW = Math.floor((totalW - gap) / 2);
-  const rightW = totalW - gap - halfW;
-  const halfH = Math.floor((totalH - gap) / 2);
-  const bottomH = totalH - gap - halfH;
+  const canSplitH = totalW >= minWidth * 2 + gap;
+  const leftW = canSplitH ? Math.floor((totalW - gap) / 2) : Math.min(totalW, minWidth);
+  const rightW = canSplitH ? totalW - gap - leftW : Math.min(totalW, minWidth);
+  const rightX = canSplitH ? x0 + leftW + gap : Math.max(x0, x0 + totalW - rightW);
+
+  const canSplitV = totalH >= minHeight * 2 + gap;
+  const topH = canSplitV ? Math.floor((totalH - gap) / 2) : Math.min(totalH, minHeight);
+  const bottomH = canSplitV ? totalH - gap - topH : Math.min(totalH, minHeight);
+  const bottomY = canSplitV ? y0 + topH + gap : Math.max(y0, y0 + totalH - bottomH);
 
   switch (zone) {
     case 'maximize':
       return { x: x0, y: y0, width: totalW, height: totalH };
     case 'left':
-      return { x: x0, y: y0, width: halfW, height: totalH };
+      return { x: x0, y: y0, width: leftW, height: totalH };
     case 'right':
-      return { x: x0 + halfW + gap, y: y0, width: rightW, height: totalH };
+      return { x: rightX, y: y0, width: rightW, height: totalH };
     case 'top-left':
-      return { x: x0, y: y0, width: halfW, height: halfH };
+      return { x: x0, y: y0, width: leftW, height: topH };
     case 'top-right':
-      return { x: x0 + halfW + gap, y: y0, width: rightW, height: halfH };
+      return { x: rightX, y: y0, width: rightW, height: topH };
     case 'bottom-left':
-      return { x: x0, y: y0 + halfH + gap, width: halfW, height: bottomH };
+      return { x: x0, y: bottomY, width: leftW, height: bottomH };
     case 'bottom-right':
-      return { x: x0 + halfW + gap, y: y0 + halfH + gap, width: rightW, height: bottomH };
+      return { x: rightX, y: bottomY, width: rightW, height: bottomH };
   }
 }
 
@@ -614,7 +633,7 @@ export class FloatingWindowManager {
     const vp = this.getViewport();
     for (const win of this.windows.values()) {
       if (win.maximized) {
-        win.rect = computeSnapRect('maximize', vp);
+        win.rect = computeSnapRect('maximize', vp, win.minWidth, win.minHeight);
       } else {
         win.rect = clampWindowRect(win.rect, vp, win.minWidth, win.minHeight);
       }
@@ -878,7 +897,7 @@ export class FloatingWindowManager {
    * window with the same `id` already exists.
    */
   openWindow(options: OpenFloatingWindowOptions): FloatingWindowHandle {
-    const id = (options.id?.trim() || `fw-${++this.idSeq}`).replace(/[^a-zA-Z0-9_-]/g, '-');
+    const id = normalizeWindowId(options.id) ?? `fw-${++this.idSeq}`;
     const existing = this.windows.get(id);
     if (existing) {
       if (existing.minimized) {
@@ -1063,11 +1082,17 @@ export class FloatingWindowManager {
     }
 
     // Focus stacking on pointer down anywhere inside window
-    const onWindowPointerDown = () => {
-      this.focusWindow(id);
+    const onWindowPointerDown = (ev: MouseEvent | PointerEvent) => {
+      const target = ev.target as HTMLElement | null;
+      const isInteractive = Boolean(
+        target &&
+          typeof target.closest === 'function' &&
+          target.closest('button, input, select, textarea, a[href], [tabindex]:not(.cgs-fw-window)'),
+      );
+      this.focusWindow(id, { focusDom: !isInteractive });
     };
-    winEl.addEventListener('pointerdown', onWindowPointerDown);
-    winEl.addEventListener('mousedown', onWindowPointerDown);
+    winEl.addEventListener('pointerdown', onWindowPointerDown as EventListener);
+    winEl.addEventListener('mousedown', onWindowPointerDown as EventListener);
 
     // Drag by titlebar
     const onTitlebarStart = (ev: MouseEvent | PointerEvent) => {
@@ -1142,7 +1167,7 @@ export class FloatingWindowManager {
    * anchor comment in its original location so `dockWindow(id)` restores it cleanly.
    */
   floatElement(element: HTMLElement, options: FloatElementOptions): FloatingWindowHandle {
-    const existingId = options.id?.trim();
+    const existingId = normalizeWindowId(options.id);
     if (existingId && this.windows.has(existingId)) {
       const existing = this.windows.get(existingId)!;
       if (existing.minimized) {
@@ -1151,6 +1176,17 @@ export class FloatingWindowManager {
         this.focusWindow(existingId);
       }
       return this.createHandle(existing);
+    }
+
+    for (const existing of this.windows.values()) {
+      if (existing.floatedEl === element) {
+        if (existing.minimized) {
+          this.restoreWindow(existing.id);
+        } else {
+          this.focusWindow(existing.id);
+        }
+        return this.createHandle(existing);
+      }
     }
 
     let anchorNode: Comment | undefined;
@@ -1250,7 +1286,7 @@ export class FloatingWindowManager {
     if (!win.maximized && zone === 'maximize') {
       win.restoreRect = { ...win.rect };
     }
-    const next = computeSnapRect(zone, this.getViewport());
+    const next = computeSnapRect(zone, this.getViewport(), win.minWidth, win.minHeight);
     win.rect = next;
     win.maximized = zone === 'maximize';
     win.el.classList.toggle('is-maximized', win.maximized);
@@ -1282,7 +1318,7 @@ export class FloatingWindowManager {
     } else {
       win.restoreRect = { ...win.rect };
       win.maximized = true;
-      win.rect = computeSnapRect('maximize', this.getViewport());
+      win.rect = computeSnapRect('maximize', this.getViewport(), win.minWidth, win.minHeight);
       win.el.classList.add('is-maximized');
     }
 
@@ -1318,14 +1354,36 @@ export class FloatingWindowManager {
     win.el.classList.remove('is-focused');
     win.el.dataset.focused = 'false';
 
-    if (this.focusedId === id) {
+    const wasFocused = this.focusedId === id;
+    if (wasFocused) {
       this.focusedId = null;
+    }
+
+    this.renderDock();
+
+    if (wasFocused) {
       const nextTop = this.findTopVisibleWindow();
       if (nextTop) {
         this.focusWindow(nextTop.id);
+      } else {
+        const dockPill = this.dockEl?.querySelector<HTMLButtonElement>(
+          `[data-action="restore-window"][data-window-id="${id}"]`,
+        );
+        const fallbackTarget =
+          dockPill && dockPill.isConnected
+            ? dockPill
+            : win.previousFocus && win.previousFocus.isConnected
+              ? win.previousFocus
+              : null;
+        if (fallbackTarget && typeof fallbackTarget.focus === 'function') {
+          try {
+            fallbackTarget.focus({ preventScroll: true });
+          } catch {
+            // Ignore focus errors in non-interactive environments
+          }
+        }
       }
     }
-    this.renderDock();
     return true;
   }
 
@@ -1345,9 +1403,10 @@ export class FloatingWindowManager {
   }
 
   /**
-   * Bring a window to the top of the z-index stack and mark it focused.
+   * Bring a window to the top of the z-index stack, mark it focused, and
+   * transfer DOM focus into the window so keyboard shortcuts work immediately.
    */
-  focusWindow(id: string): boolean {
+  focusWindow(id: string, opts?: { focusDom?: boolean }): boolean {
     const win = this.windows.get(id);
     if (!win || win.minimized) return false;
 
@@ -1357,11 +1416,38 @@ export class FloatingWindowManager {
       other.el.dataset.focused = isTarget ? 'true' : 'false';
     }
 
-    win.zIndex = ++this.topZIndex;
-    win.el.style.zIndex = String(win.zIndex);
+    if (this.focusedId !== id || win.zIndex < this.topZIndex) {
+      win.zIndex = ++this.topZIndex;
+      win.el.style.zIndex = String(win.zIndex);
+    }
     this.focusedId = id;
+
+    if (opts?.focusDom !== false) {
+      this.transferDomFocusToWindow(win);
+    }
+
     win.onFocus?.(id);
     return true;
+  }
+
+  private transferDomFocusToWindow(win: InternalFloatingWindow): void {
+    if (typeof document === 'undefined') return;
+    const active = document.activeElement;
+    if (
+      active &&
+      typeof win.el.contains === 'function' &&
+      win.el.contains(active as Node)
+    ) {
+      return;
+    }
+    const target = win.titlebarEl.isConnected ? win.titlebarEl : win.el;
+    if (typeof target.focus === 'function') {
+      try {
+        target.focus({ preventScroll: true });
+      } catch {
+        // Ignore focus errors in non-interactive environments
+      }
+    }
   }
 
   /**
@@ -1450,12 +1536,8 @@ export class FloatingWindowManager {
    */
   handleEscape(ev?: KeyboardEvent): boolean {
     if (ev?.defaultPrevented) return false;
-    // Yield to exclusive full-screen modal backdrops if one is open above floating windows
-    if (
-      typeof document !== 'undefined' &&
-      typeof document.querySelector === 'function' &&
-      document.querySelector('.modal-backdrop.open, .palette-backdrop.open')
-    ) {
+    // Yield to any exclusive modal backdrop or modal dialog open above floating windows
+    if (hasOpenModalOverlay()) {
       return false;
     }
 
@@ -1587,14 +1669,18 @@ export class FloatingWindowManager {
         window.removeEventListener('pointermove', onMove as EventListener);
         window.removeEventListener('mousemove', onMove as EventListener);
         window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
         window.removeEventListener('mouseup', onUp);
       }
+      const idx = win.cleanupFns.indexOf(detach);
+      if (idx !== -1) win.cleanupFns.splice(idx, 1);
     };
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('pointermove', onMove as EventListener);
       window.addEventListener('mousemove', onMove as EventListener);
       window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
       window.addEventListener('mouseup', onUp);
     }
     win.cleanupFns.push(detach);
@@ -1635,14 +1721,18 @@ export class FloatingWindowManager {
         window.removeEventListener('pointermove', onMove as EventListener);
         window.removeEventListener('mousemove', onMove as EventListener);
         window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
         window.removeEventListener('mouseup', onUp);
       }
+      const idx = win.cleanupFns.indexOf(detach);
+      if (idx !== -1) win.cleanupFns.splice(idx, 1);
     };
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('pointermove', onMove as EventListener);
       window.addEventListener('mousemove', onMove as EventListener);
       window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
       window.addEventListener('mouseup', onUp);
     }
     win.cleanupFns.push(detach);
@@ -1693,6 +1783,16 @@ export function openFloatingToolkitWindow(
 ): FloatingWindowHandle | null {
   const spec = getToolkitById(toolkitId);
   if (!spec) return null;
+
+  const windowId = normalizeWindowId(`toolkit-${spec.id}`) ?? `toolkit-${spec.id}`;
+  if (manager.getWindow(windowId)) {
+    return manager.openWindow({
+      id: windowId,
+      title: spec.name,
+      badge: spec.externalCodeName,
+      toolkitId: spec.id,
+    });
+  }
 
   const container = document.createElement('div');
   container.className = 'cgs-fw-toolkit-card';
