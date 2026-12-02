@@ -41,6 +41,7 @@ pub mod jwst_nebular_api;
 pub mod lensing_api;
 pub mod lenstronomy_toolkit_api;
 pub mod linetools_toolkit_api;
+pub mod thor_toolkit_api;
 pub mod live_rpc;
 pub mod local_viz;
 pub mod lss_bao_api;
@@ -1608,6 +1609,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/voigtfit/run",
             post(voigtfit_toolkit_api::voigtfit_run_handler),
+        )
+        // Dual-Engine THOR Voronoi Monte Carlo Radiative Transfer Studio (Byrohl & Nelson 2023)
+        .route(
+            "/api/toolkits/thor/status",
+            get(thor_toolkit_api::thor_status_handler),
+        )
+        .route(
+            "/api/toolkits/thor/run",
+            post(thor_toolkit_api::thor_run_handler),
         )
         // pyigm IGM/CGM H I CDDF, Incidence, Covering Fraction & Mean Free Path Studio
         .route(

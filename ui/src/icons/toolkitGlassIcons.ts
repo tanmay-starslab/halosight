@@ -46,7 +46,8 @@ export type ToolkitGlassIconId =
   | 'swift'
   | 'pyigm'
   | 'pianistpy'
-  | 'linetools';
+  | 'linetools'
+  | 'thor';
 
 interface GlassPalette {
   readonly bg0: string;
@@ -1033,6 +1034,41 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
     <line x1="29.6" y1="9.5" x2="29.6" y2="13.2" stroke="#c084fc" stroke-width="1.35" stroke-linecap="round"/>
     <path d="M9 39.2L14 38.4L19 40.1L24 38.7L29 39.8L34 38.5L39 39.4" stroke="#34d399" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/>`,
   ),
+  // 33. THOR — Voronoi CGM Halo & Resonant-Line Monte Carlo Photon Scattering
+  thor: buildGlassIcon(
+    'thor',
+    {
+      bg0: '#10244a',
+      bg1: '#0a1632',
+      bg2: '#040a18',
+      glow: '#38bdf8',
+      rim0: '#7dd3fc',
+      rim1: '#f59e0b',
+      bounce: '#22d3ee',
+    },
+    `<linearGradient id="hstk-thor-ray" x1="10" y1="34" x2="39" y2="12" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8"/>
+       <stop offset="50%" stop-color="#fde047"/>
+       <stop offset="100%" stop-color="#fb923c"/>
+     </linearGradient>
+     <radialGradient id="hstk-thor-halo" cx="24" cy="24" r="15" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.34"/>
+       <stop offset="65%" stop-color="#6366f1" stop-opacity="0.14"/>
+       <stop offset="100%" stop-color="#0f172a" stop-opacity="0"/>
+     </radialGradient>`,
+    `<circle cx="24" cy="24" r="15" fill="url(#hstk-thor-halo)"/>
+     <polygon points="24,10 34,16 32,29 21,36 12,28 14,16" fill="none" stroke="#7dd3fc" stroke-opacity="0.52" stroke-width="1.1"/>
+     <line x1="24" y1="10" x2="22" y2="23" stroke="#93c5fd" stroke-opacity="0.38" stroke-width="0.85"/>
+     <line x1="34" y1="16" x2="22" y2="23" stroke="#93c5fd" stroke-opacity="0.38" stroke-width="0.85"/>
+     <line x1="32" y1="29" x2="22" y2="23" stroke="#93c5fd" stroke-opacity="0.38" stroke-width="0.85"/>
+     <line x1="21" y1="36" x2="22" y2="23" stroke="#93c5fd" stroke-opacity="0.38" stroke-width="0.85"/>
+     <line x1="12" y1="28" x2="22" y2="23" stroke="#93c5fd" stroke-opacity="0.38" stroke-width="0.85"/>
+     <line x1="14" y1="16" x2="22" y2="23" stroke="#93c5fd" stroke-opacity="0.38" stroke-width="0.85"/>
+     <path d="M11 32 L18.5 26.5 L22 23 L27.5 18.5 L31 24 L37.5 13.5" stroke="url(#hstk-thor-ray)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+     <circle cx="22" cy="23" r="2.2" fill="#ffffff"/>
+     <circle cx="27.5" cy="18.5" r="1.5" fill="#fde047"/>
+     <circle cx="37.5" cy="13.5" r="1.7" fill="#fb923c"/>`,
+  ),
 };
 
 /**
@@ -1074,6 +1110,8 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'pianistpy-toolkit': 'pianistpy',
   'pianistpy-studio': 'pianistpy',
   'linetools-toolkit': 'linetools',
+  'thor-toolkit': 'thor',
+  'thor-mcrt': 'thor',
 };
 
 export function resolveToolkitGlassIconId(id: string): ToolkitGlassIconId | null {

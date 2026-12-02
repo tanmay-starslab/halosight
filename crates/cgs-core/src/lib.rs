@@ -137,6 +137,7 @@ pub mod survey;
 pub mod swift_toolkit;
 pub mod tau_attribution;
 pub mod tap_archive;
+pub mod thor_toolkit;
 pub mod timeseries;
 pub mod transients;
 pub mod trident_yt_toolkit;
