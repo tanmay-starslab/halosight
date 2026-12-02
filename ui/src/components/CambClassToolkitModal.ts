@@ -5,6 +5,7 @@ import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { safeExp, safeFixed } from '../utils/safeFormat';
 import { iconSvg } from './IconSprite';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 export type CambClassPresetId =
   | 'planck18_lcdm'
@@ -1212,7 +1213,7 @@ export class CambClassToolkitModal {
 
     // Labels (zero raw LaTeX)
     ctx.fillStyle = '#cbd5e1';
-    ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.font = `11px ${UI_MONO}`;
     ctx.textAlign = 'center';
     for (const tick of [2, 10, 50, 200, 500, 1000, 2500]) {
       if (tick > samples[samples.length - 1].ell) continue;
@@ -1238,7 +1239,7 @@ export class CambClassToolkitModal {
     };
     ctx.textAlign = 'left';
     ctx.fillStyle = '#e2e8f0';
-    ctx.font = '12px system-ui, sans-serif';
+    ctx.font = `12px ${UI_SANS}`;
     ctx.fillText(titleMap[ch], pad.left + 4, 18);
   }
 
@@ -1327,7 +1328,7 @@ export class CambClassToolkitModal {
     ctx.stroke();
 
     ctx.fillStyle = '#cbd5e1';
-    ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.font = `11px ${UI_MONO}`;
     ctx.textAlign = 'center';
     for (const exp of [-4, -3, -2, -1, 0, 1]) {
       const x = pad.left + ((exp - xMin) / (xMax - xMin)) * plotW;
@@ -1343,7 +1344,7 @@ export class CambClassToolkitModal {
 
     ctx.textAlign = 'left';
     ctx.fillStyle = '#e2e8f0';
-    ctx.font = '12px system-ui, sans-serif';
+    ctx.font = `12px ${UI_SANS}`;
     ctx.fillText(
       `Matter Power Spectrum P(k, z=${safeFixed(this.params.redshiftPk, 2)}) - Nonlinear (orange), Linear (blue), Massless \u03bd (dashed)`,
       pad.left + 4,

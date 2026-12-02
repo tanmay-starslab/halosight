@@ -782,6 +782,54 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     keywords: ['halotools', 'halomod', 'hod', 'zheng07', 'clustering', 'power spectrum', 'wp', 'bias', 'satellite'],
   },
   {
+    id: 'powderday',
+    name: 'Powderday / Firefly',
+    domain: 'radiative-transfer',
+    domainLabel: '3D Dust-RT & Spectral Inversion',
+    summary:
+      'Hydro-snapshot (FIRE-2/TNG/GIZMO) FSPS stellar+nebular SED assignment, 3D dust radiative equilibrium T_dust(r), UV/Optical/JWST/ALMA mock imaging, and Firefly full-spectrum chi^2 stellar population inversion.',
+    citation: 'Narayanan et al. (2021), ApJS, 252, 12; Wilkinson et al. (2017), MNRAS, 472, 4297',
+    bibtex: `@article{Narayanan2021Powderday,
+  author  = {{Narayanan}, Desika and {Turk}, Matthew J. and {Robitaille}, Thomas and others},
+  title   = {{POWDERDAY: Dust Radiative Transfer for Galaxy Simulations}},
+  journal = {ApJS},
+  year    = {2021},
+  volume  = {252},
+  pages   = {12},
+  doi     = {10.3847/1538-4365/abc487}
+}
+@article{Wilkinson2017Firefly,
+  author  = {{Wilkinson}, David M. and {Maraston}, Claudia and {Goddard}, Daniel and {Thomas}, Daniel and {Parikh}, Taniya},
+  title   = {{FIREFLY (Fitting IteRativEly For Likelihood analYsis): a full spectral fitting code}},
+  journal = {MNRAS},
+  year    = {2017},
+  volume  = {472},
+  pages   = {4297--4326},
+  doi     = {10.1093/mnras/stx2215}
+}`,
+    nativeEngineLabel: 'Rust 3D Dust-RT + Firefly NNLS',
+    externalCodeName: 'Powderday / Firefly',
+    installCmd: 'pip install powderday firefly-stellar-pops fsps',
+    canonicalDeckFilename: 'run_powderday_firefly.py',
+    supportsPopout: true,
+    deepLinkLabId: 'powderday',
+    keywords: [
+      'powderday',
+      'firefly',
+      'dust',
+      'radiative transfer',
+      'fsps',
+      'fire2',
+      'tng',
+      'gizmo',
+      'jwst',
+      'alma',
+      'pah',
+      'sed',
+      'inversion',
+    ],
+  },
+  {
     id: 'halox',
     name: 'halox (JAX HMF)',
     domain: 'cosmology',
@@ -983,6 +1031,48 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     ],
   },
   {
+    id: 'grizli',
+    name: 'grizli (JWST/HST Slitless Grism)',
+    domain: 'synthetic-spectra',
+    domainLabel: 'JWST/HST Slitless Grism Spectroscopy',
+    summary:
+      'JWST NIRISS (GR150R/C), NIRCam WFSS, and HST WFC3 (G102/G141) multi-PA 2D dispersed grism beam forward-modeling, contamination subtraction, joint 2D p(z) fitting, and 2D emission-line maps.',
+    citation: 'Brammer (2019), ASCL 1905.001 (gbrammer/grizli); Brammer & Matharu (2021), Zenodo',
+    bibtex: `@software{Brammer2019grizli,
+  author    = {Brammer, Gabriel},
+  title     = {Grizli: Grism redshift and line analysis software},
+  year      = {2019},
+  publisher = {Astrophysics Source Code Library},
+  eid       = {ascl:1905.001},
+  url       = {https://github.com/gbrammer/grizli}
+}`,
+    nativeEngineLabel: 'Instant Rust JWST/HST Grism Core',
+    externalCodeName: 'grizli (gbrammer/grizli)',
+    installCmd: 'pip install grizli astropy eazy',
+    canonicalDeckFilename: 'run_grizli.py',
+    supportsPopout: true,
+    deepLinkLabId: 'grizli',
+    keywords: [
+      'grizli',
+      'jwst',
+      'hst',
+      'niriss',
+      'gr150r',
+      'gr150c',
+      'nircam',
+      'wfss',
+      'wfc3',
+      'g102',
+      'g141',
+      'grism',
+      'slitless',
+      'contamination',
+      'pz',
+      'line-map',
+      'brammer',
+    ],
+  },
+  {
     id: 'rbcodes',
     name: 'rbcodes',
     domain: 'absorption-lines',
@@ -1119,6 +1209,48 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     ],
   },
   {
+    id: 'agama',
+    name: 'Agama',
+    domain: 'dynamics',
+    domainLabel: 'Action-Angle Galactic Dynamics',
+    summary:
+      'Staeckel-fudge action-angle computation (J_r, J_z, J_phi), DoublePowerLaw & QuasiIsothermal f(J), iterative self-consistent bulge+disk+halo models, and seeded mock stars.',
+    citation: 'Vasiliev (2019), MNRAS, 482, 1525; Binney (2012), MNRAS, 426, 1324; Posti et al. (2015), MNRAS, 447, 3060',
+    bibtex: `@article{Vasiliev2019Agama,
+  author  = {Vasiliev, Eugene},
+  title   = {AGAMA: Action-based galaxy modelling architecture},
+  journal = {MNRAS},
+  year    = {2019},
+  volume  = {482},
+  number  = {2},
+  pages   = {1525--1544},
+  doi     = {10.1093/mnras/sty2672}
+}`,
+    nativeEngineLabel: 'Instant Rust Staeckel-Fudge & f(J) Solver',
+    externalCodeName: 'Agama (Oxford Galactic Dynamics)',
+    installCmd: 'pip install agama numpy scipy',
+    canonicalDeckFilename: 'run_agama.py',
+    supportsPopout: true,
+    deepLinkLabId: 'agama',
+    keywords: [
+      'agama',
+      'vasiliev',
+      'action',
+      'angle',
+      'staeckel',
+      'fudge',
+      'doublepowerlaw',
+      'quasiisothermal',
+      'distribution function',
+      'self-consistent',
+      'rotation curve',
+      'velocity ellipsoid',
+      'bulge',
+      'disk',
+      'halo',
+    ],
+  },
+  {
     id: 'linetools',
     name: 'linetools',
     domain: 'absorption-lines',
@@ -1151,6 +1283,83 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
       'igm',
       'dla',
       'doublet',
+    ],
+  },
+  {
+    id: 'rascas',
+    name: 'RASCAS / COLT',
+    domain: 'radiative-transfer',
+    domainLabel: 'Resonant-Line MCRT & Mock IFU',
+    summary:
+      'Cosmological resonant-line Monte Carlo radiative transfer (Lyα, Mg II, C IV) for CGM emission halos, mock MUSE & KCWI 3D IFU cubes, moment maps, blue/red peak asymmetry, and escape fraction f_esc.',
+    citation: 'Michel-Dansac et al. (2020), A&A, 635, A154; Smith et al. (2015), MNRAS, 449, 4336',
+    bibtex: `@article{MichelDansac2020RASCAS,
+  author  = {Michel-Dansac, L{\\'e}o and Blaizot, J{\\'e}r{\\'e}my and Garel, Thibault and Verhamme, Anne and Kimm, Taysun and Trebitsch, Maxime},
+  title   = {RASCAS: RAdiation SCattering in Astrophysical Simulations},
+  journal = {Astronomy \\& Astrophysics},
+  year    = {2020},
+  volume  = {635},
+  pages   = {A154},
+  doi     = {10.1051/0004-6361/201834961}
+}`,
+    nativeEngineLabel: 'Instant Rust Resonant MCRT & IFU Core',
+    externalCodeName: 'RASCAS / COLT + MPDAF',
+    installCmd: 'git clone https://github.com/rascas-team/rascas && pip install mpdaf astropy',
+    canonicalDeckFilename: 'run_rascas_colt.py',
+    supportsPopout: true,
+    deepLinkLabId: 'rascas',
+    keywords: [
+      'rascas',
+      'colt',
+      'mcrt',
+      'lya',
+      'lyman-alpha',
+      'mgii',
+      'civ',
+      'muse',
+      'kcwi',
+      'ifu',
+      'escape fraction',
+      'cgm halo',
+    ],
+  },
+  {
+    id: 'smart',
+    name: 'SMART',
+    domain: 'sed-sps',
+    domainLabel: 'SED & Stellar Populations',
+    summary:
+      'Bayesian MCMC radiative-transfer SED fitter for JWST-era galaxies (z = 0..15): starburst, AGN torus, and cirrus-host decomposition across NIRCam, MIRI, HST, and ALMA bands.',
+    citation: 'Varnava & Efstathiou (2024), MNRAS, 528, 6997; Efstathiou et al. (2022), MNRAS, 512, 5183',
+    bibtex: `@article{Varnava2024SMART,
+  author  = {Varnava, Charalambia and Efstathiou, Andreas},
+  title   = {SMART: Spectral energy distribution Markov chain Monte Carlo analysis with radiative transfer models},
+  journal = {MNRAS},
+  year    = {2024},
+  volume  = {528},
+  pages   = {6997--7017},
+  doi     = {10.1093/mnras/stae419}
+}`,
+    nativeEngineLabel: 'Instant Rust RT-SED + Ensemble MCMC Core',
+    externalCodeName: 'ch-var/SMART + emcee',
+    installCmd: 'pip install git+https://github.com/ch-var/SMART.git emcee astropy',
+    canonicalDeckFilename: 'run_smart.py',
+    supportsPopout: true,
+    deepLinkLabId: 'smart',
+    keywords: [
+      'smart',
+      'jwst',
+      'nircam',
+      'miri',
+      'alma',
+      'radiative transfer',
+      'sed',
+      'mcmc',
+      'agn torus',
+      'starburst',
+      'cirrus',
+      'silicate',
+      'cygnus',
     ],
   },
   {
@@ -1639,6 +1848,28 @@ export function generateCanonicalDeckPreview(
         `aline.limits.set([-150.0, 150.0] * u.km / u.s)`,
       ].join('\n');
 
+    case 'rascas':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `from astropy.cosmology import Planck18`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Run RASCAS / COLT Ly-alpha resonant-line MCRT & mock MUSE/KCWI IFU synthesis`,
+        `REDSHIFT = ${z.toFixed(4)}`,
+        `LINE = "HI-1216"`,
+        `INSTRUMENT = "VLT/MUSE WFM-AO"`,
+      ].join('\n');
+
+    case 'smart':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `# ch-var/SMART Radiative-Transfer Bayesian MCMC SED Fit`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `from cgs_client import CgsClient`,
+        `client = CgsClient("http://127.0.0.1:8790")`,
+        `res = client.run_smart(preset_id="ceers_obscured_agn", redshift=${z.toFixed(4)}, n_walkers=16, n_steps=320, seed=42)`,
+        `print("logM* =", res["posterior"]["log10_m_star"]["median"], "f_AGN =", res["posterior"]["f_agn"]["median"])`,
+      ].join('\n');
+
     case 'thor':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
@@ -1894,6 +2125,25 @@ export function generateCanonicalDeckPreview(
         `jac_s8 = jax.jacfwd(lambda s8: jnp.log(hx_hmf.dn_dlnm(masses, z=${z.toFixed(4)}, sigma8=s8)))(0.8111)`,
       ].join('\n');
 
+    case 'powderday':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge: narayanan/powderday + moustakas/firefly)`,
+        `import powderday.front_ends.front_end_controller as pd_fec`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Assign FSPS stellar+nebular SEDs, solve 3D dust-RT T_dust(r), and run Firefly chi^2 inversion`,
+        `print("Powderday/Firefly bridge ready for ${targetStem} at z=${z.toFixed(4)}")`,
+      ].join('\n');
+
+    case 'grizli':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge: gbrammer/grizli)`,
+        `from grizli import multifit, utils`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `mb = multifit.MultiBeam("${target}_00001.beams.fits", fcontam=0.2, psf=True)`,
+        `t0 = utils.load_templates(fwhm=1200, line_complexes=True)`,
+        `fit = mb.fit_redshift(zr=[${Math.max(0.1, z - 0.8).toFixed(2)}, ${(z + 0.8).toFixed(2)}], t0=t0)`,
+      ].join('\n');
+
     case 'msaexp':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
@@ -1906,6 +2156,22 @@ export function generateCanonicalDeckPreview(
         `    scale_disp=1.3,`,
         `    is_prism=True,`,
         `)`,
+      ].join('\n');
+
+    case 'agama':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge: GalacticDynamics-Oxford/Agama)`,
+        `import agama`,
+        `agama.setUnits(mass=1.0, length=1.0, velocity=1.0)`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `pot = agama.Potential(`,
+        `    dict(type="Hernquist", mass=9.0e9, scaleRadius=0.7),`,
+        `    dict(type="MiyamotoNagai", mass=5.5e10, scaleRadius=3.0, scaleHeight=0.35),`,
+        `    dict(type="NFW", mass=1.1e12, scaleRadius=18.0),`,
+        `)`,
+        `af = agama.ActionFinder(pot)`,
+        `df = agama.DistributionFunction(type="QuasiIsothermal", potential=pot, Rdisk=3.0, sigmar0=95.0, sigmaz0=55.0)`,
+        `posvel, masses = agama.GalaxyModel(pot, df, af).sample(480)`,
       ].join('\n');
 
     default:

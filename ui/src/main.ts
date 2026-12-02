@@ -1031,10 +1031,15 @@ function bootstrap(): void {
   let openRbcodesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openGalaxToolkit = (): void => {};
   let openHaloxToolkit = (): void => {};
+  let openPowderdayToolkit = (_presetId?: string): void => {};
+  let openGrizliToolkit = (_opts?: { preset?: string }): void => {};
   let openMsaexpToolkit = (_opts?: { popout?: boolean }): void => {};
   let openPyigmToolkit = (): void => {};
   let openPianistpyToolkit = (_opts?: { preset?: string }): void => {};
+  let openAgamaToolkit = (_opts?: { preset?: string; popout?: boolean }): void => {};
   let openLinetoolsToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openRascasToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
+  let openSmartToolkit = (_opts?: { popout?: boolean }): void => {};
   let openThorToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openVoigtLab = (): void => {};
   let openVoigtfitToolkit = (_opts?: { popout?: boolean }): void => {};
@@ -1627,6 +1632,24 @@ function bootstrap(): void {
       }),
     lazyModalBase,
   );
+  const powderdayToolkitModal = createLazyModal(
+    'powderdayToolkit',
+    () => import('./components/PowderdayToolkitModal'),
+    (m) =>
+      new m.PowderdayToolkitModal({
+        onPopOut: () => popOutToolkit('powderday'),
+      }),
+    lazyModalBase,
+  );
+  const grizliToolkitModal = createLazyModal(
+    'grizliToolkit',
+    () => import('./components/GrizliToolkitModal'),
+    (m) =>
+      new m.GrizliToolkitModal({
+        onPopOut: () => popOutToolkit('grizli'),
+      }),
+    lazyModalBase,
+  );
   const msaexpToolkitModal = createLazyModal(
     'msaexpToolkit',
     () => import('./components/MsaexpToolkitModal'),
@@ -1654,6 +1677,16 @@ function bootstrap(): void {
       }),
     lazyModalBase,
   );
+  const agamaToolkitModal = createLazyModal(
+    'agamaToolkit',
+    () => import('./components/AgamaToolkitModal'),
+    (m) =>
+      new m.AgamaToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('agama'),
+      }),
+    lazyModalBase,
+  );
   const linetoolsToolkitModal = createLazyModal(
     'linetoolsToolkit',
     () => import('./components/LinetoolsToolkitModal'),
@@ -1661,6 +1694,26 @@ function bootstrap(): void {
       new m.LinetoolsToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('linetools'),
+      }),
+    lazyModalBase,
+  );
+  const rascasToolkitModal = createLazyModal(
+    'rascasToolkit',
+    () => import('./components/RascasToolkitModal'),
+    (m) =>
+      new m.RascasToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('rascas'),
+      }),
+    lazyModalBase,
+  );
+  const smartToolkitModal = createLazyModal(
+    'smartToolkit',
+    () => import('./components/SmartToolkitModal'),
+    (m) =>
+      new m.SmartToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('smart'),
       }),
     lazyModalBase,
   );
@@ -3269,6 +3322,17 @@ function bootstrap(): void {
       case 'halox-jax':
         openHaloxToolkit();
         return true;
+      case 'powderday':
+      case 'powderday-toolkit':
+      case 'powderday-firefly':
+      case 'firefly':
+        openPowderdayToolkit(presetId ?? undefined);
+        return true;
+      case 'grizli':
+      case 'grizli-toolkit':
+      case 'grizli-grism':
+        openGrizliToolkit();
+        return true;
       case 'msaexp':
       case 'msaexp-toolkit':
       case 'nirspec-msa':
@@ -3285,15 +3349,32 @@ function bootstrap(): void {
       case 'pianist':
         openPianistpyToolkit(presetId ? { preset: presetId } : undefined);
         return true;
+      case 'agama':
+      case 'agama-toolkit':
+      case 'agama-studio':
+        openAgamaToolkit(presetId ? { preset: presetId } : undefined);
+        return true;
       case 'linetools':
       case 'linetools-toolkit':
       case 'pypeit-linetools':
         openLinetoolsToolkit();
         return true;
+      case 'rascas':
+      case 'rascas-toolkit':
+      case 'rascas-colt':
+      case 'colt':
+        openRascasToolkit({ presetId: presetId ?? null });
+        return true;
+      case 'smart':
+      case 'smart-toolkit':
+      case 'smart-sed':
+      case 'ch-var-smart':
+        openSmartToolkit();
+        return true;
       case 'thor':
       case 'thor-toolkit':
       case 'thor-mcrt':
-        openThorToolkit();
+        openThorToolkit({ presetId: presetId ?? null });
         return true;
       case 'eazy-sextractor':
       case 'eazy':
@@ -4452,6 +4533,14 @@ function bootstrap(): void {
     void haloxToolkitModal.open();
   };
 
+  openPowderdayToolkit = (presetId?: string) => {
+    void powderdayToolkitModal.open(presetId);
+  };
+
+  openGrizliToolkit = (opts?: { preset?: string }) => {
+    void grizliToolkitModal.open(opts);
+  };
+
   openMsaexpToolkit = (opts?: { popout?: boolean }) => {
     void msaexpToolkitModal.open(opts);
   };
@@ -4464,8 +4553,20 @@ function bootstrap(): void {
     void pianistpyToolkitModal.open(opts);
   };
 
+  openAgamaToolkit = (opts?: { preset?: string; popout?: boolean }) => {
+    void agamaToolkitModal.open(opts);
+  };
+
   openLinetoolsToolkit = (opts?: { popout?: boolean }) => {
     void linetoolsToolkitModal.open(opts);
+  };
+
+  openRascasToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
+    void rascasToolkitModal.open(opts);
+  };
+
+  openSmartToolkit = (opts?: { popout?: boolean }) => {
+    void smartToolkitModal.open(opts);
   };
 
   openThorToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
@@ -5548,13 +5649,18 @@ function bootstrap(): void {
       onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
       onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
       onOpenHaloxToolkit: () => openHaloxToolkit(),
+      onOpenPowderdayToolkit: () => openPowderdayToolkit(),
+      onOpenGrizliToolkit: () => openGrizliToolkit(),
       onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
       onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
+      onOpenRascasToolkit: () => openRascasToolkit(),
+      onOpenSmartToolkit: () => openSmartToolkit(),
       onOpenThorToolkit: () => openThorToolkit(),
       onOpenMesaToolkit: () => openMesaToolkit(),
       onOpenMsaexpToolkit: () => openMsaexpToolkit(),
       onOpenPhoebeToolkit: () => openPhoebeToolkit(),
       onOpenPianistpyToolkit: () => openPianistpyToolkit(),
+      onOpenAgamaToolkit: () => openAgamaToolkit(),
       onOpenPpxfToolkit: () => openPpxfToolkit(),
       onOpenProspectorToolkit: () => openProspectorToolkit(),
       onOpenPynbodyToolkit: () => openPynbodyToolkit(),
@@ -5659,6 +5765,8 @@ function bootstrap(): void {
     onOpenSwiftToolkit: () => openSwiftToolkit(),
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenHaloxToolkit: () => openHaloxToolkit(),
+    onOpenPowderdayToolkit: () => openPowderdayToolkit(),
+    onOpenGrizliToolkit: () => openGrizliToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
     onOpenGalapyToolkit: () => openGalapyToolkit(),
     onOpenRbcodesToolkit: () => openRbcodesToolkit(),
@@ -5666,7 +5774,10 @@ function bootstrap(): void {
     onOpenMsaexpToolkit: () => openMsaexpToolkit(),
     onOpenPyigmToolkit: () => openPyigmToolkit(),
     onOpenPianistpyToolkit: () => openPianistpyToolkit(),
+    onOpenAgamaToolkit: () => openAgamaToolkit(),
     onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
+    onOpenRascasToolkit: () => openRascasToolkit(),
+    onOpenSmartToolkit: () => openSmartToolkit(),
     onOpenThorToolkit: () => openThorToolkit(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenIfuViewer: () => openIfuViewer(),

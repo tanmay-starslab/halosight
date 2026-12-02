@@ -54,7 +54,7 @@
   display: inline-block;
   vertical-align: middle;
   flex-shrink: 0;
-  overflow: visible;
+  overflow: hidden;
   border-radius: var(--hs-icon-radius);
   background: var(--hs-icon-bg);
   box-shadow: var(--hs-icon-shadow);
@@ -69,12 +69,16 @@
     background-color 180ms ease;
 }
 
-.hs-glass-icon .hs-glass-sheen {
+.hs-glass-icon .hs-glass-sheen,
+.hs-lab-glass-icon .hs-glass-sheen,
+.hs-tk-glass-svg .hs-glass-sheen {
   opacity: var(--hs-icon-sheen-opacity);
   transition: opacity 180ms ease;
 }
 
-.hs-glass-icon .hs-glass-rim {
+.hs-glass-icon .hs-glass-rim,
+.hs-lab-glass-icon .hs-glass-rim,
+.hs-tk-glass-svg .hs-glass-rim {
   opacity: var(--hs-icon-rim-opacity);
 }
 
@@ -99,8 +103,14 @@ a:active > .hs-glass-icon,
 }
 
 [aria-selected='true'] .hs-glass-icon,
+[aria-selected='true'] .hs-lab-glass-icon,
+[aria-selected='true'] .hs-tk-glass-svg,
 [aria-pressed='true'] .hs-glass-icon,
-.active > .hs-glass-icon {
+[aria-pressed='true'] .hs-lab-glass-icon,
+[aria-pressed='true'] .hs-tk-glass-svg,
+.active > .hs-glass-icon,
+.active > .hs-lab-glass-icon,
+.active > .hs-tk-glass-svg {
   filter: var(--hs-icon-filter-selected);
 }
 
@@ -297,7 +307,7 @@ a:active > .hs-glass-icon,
   --hs-icon-backdrop: blur(8px) saturate(1.45);
   --hs-icon-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.46),
-    0 0 0 1px rgba(255, 255, 255, 0.22),
+    0 0 0 1px rgba(226, 232, 240, 0.46),
     0 4px 12px rgba(56, 189, 248, 0.26);
   --hs-icon-filter: saturate(1.16) brightness(1.08) drop-shadow(0 3px 9px rgba(99, 102, 241, 0.34));
   --hs-icon-filter-hover: saturate(1.24) brightness(1.14) drop-shadow(0 5px 14px rgba(56, 189, 248, 0.48));
@@ -318,7 +328,7 @@ a:active > .hs-glass-icon,
   --hs-icon-backdrop: blur(8px) saturate(1.35);
   --hs-icon-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.92),
-    0 0 0 1px rgba(15, 23, 42, 0.16),
+    0 0 0 1px rgba(15, 23, 42, 0.48),
     0 4px 12px rgba(37, 99, 235, 0.22);
   --hs-icon-filter: saturate(1.14) contrast(1.05) brightness(1.02) drop-shadow(0 3px 8px rgba(37, 99, 235, 0.24));
   --hs-icon-filter-hover: saturate(1.22) contrast(1.08) brightness(1.06) drop-shadow(0 5px 12px rgba(37, 99, 235, 0.34));
@@ -341,7 +351,7 @@ a:active > .hs-glass-icon,
   --hs-icon-backdrop: none;
   --hs-icon-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.56),
-    0 0 0 1px rgba(255, 255, 255, 0.16),
+    0 0 0 1px rgba(226, 232, 240, 0.48),
     0 2px 5px rgba(2, 6, 23, 0.52);
   --hs-icon-filter: contrast(1.2) saturate(1.34) brightness(1.05) drop-shadow(0 1px 3px rgba(2, 6, 23, 0.58));
   --hs-icon-filter-hover: contrast(1.24) saturate(1.42) brightness(1.1) drop-shadow(0 3px 8px rgba(56, 189, 248, 0.42));
@@ -362,7 +372,7 @@ a:active > .hs-glass-icon,
   --hs-icon-backdrop: none;
   --hs-icon-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.82),
-    0 0 0 1px rgba(15, 23, 42, 0.28),
+    0 0 0 1px rgba(15, 23, 42, 0.48),
     0 2px 4px rgba(15, 23, 42, 0.24);
   --hs-icon-filter: contrast(1.22) saturate(1.32) brightness(1.02) drop-shadow(0 1px 3px rgba(15, 23, 42, 0.28));
   --hs-icon-filter-hover: contrast(1.26) saturate(1.38) brightness(1.06) drop-shadow(0 3px 8px rgba(29, 78, 216, 0.34));
@@ -400,6 +410,8 @@ a:active > .hs-glass-icon,
   .hs-lab-glass-icon,
   .hs-tk-glass-svg,
   .hs-glass-icon .hs-glass-sheen,
+  .hs-lab-glass-icon .hs-glass-sheen,
+  .hs-tk-glass-svg .hs-glass-sheen,
   button:hover > .hs-glass-icon,
   button:hover .hs-glass-icon,
   button:hover .hs-lab-glass-icon,

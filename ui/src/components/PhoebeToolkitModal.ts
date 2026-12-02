@@ -2,6 +2,7 @@ import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 export type PhoebeMorphology = 'detached' | 'semi_detached' | 'contact';
 export type PhoebePassband = 'johnson_v' | 'johnson_b' | 'tess' | 'kepler' | 'sloan_g' | 'sloan_r';
@@ -471,6 +472,27 @@ export class PhoebeToolkitModal {
   private buildDom(): void {
     const overlay = this.el;
 
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.head && !document.getElementById('cgs-phoebe-toolkit-styles')) {
+      const style = document.createElement('style');
+      style.id = 'cgs-phoebe-toolkit-styles';
+      style.textContent = `
+        .phoebe-body {
+          display: grid;
+          grid-template-columns: 320px 1fr;
+          gap: 16px;
+          padding: 14px 18px;
+          overflow: auto;
+          flex: 1;
+        }
+        @media (max-width: 960px) {
+          .phoebe-body {
+            grid-template-columns: 1fr;
+          }
+        }
+      `;
+      document.head.appendChild(style);
+    }
+
     const presetButtons = (Object.values(PHOEBE_PRESETS) as PhoebePresetSpec[])
       .map(
         (p) =>
@@ -498,7 +520,7 @@ export class PhoebeToolkitModal {
           ${presetButtons}
         </div>
 
-        <div class="phoebe-body" style="display:grid;grid-template-columns:320px 1fr;gap:16px;padding:14px 18px;overflow:auto;flex:1;">
+        <div class="phoebe-body">
           <aside class="phoebe-controls" aria-label="Binary parameters" style="display:flex;flex-direction:column;gap:10px;padding-right:6px;">
             <div class="phoebe-field">
               <label for="phoebe-morphology">Roche Morphology</label>
@@ -1009,10 +1031,10 @@ export class PhoebeToolkitModal {
     ctx.stroke();
 
     ctx.fillStyle = '#e2e8f0';
-    ctx.font = '12px sans-serif';
+    ctx.font = `12px ${UI_SANS}`;
     ctx.fillText('Normalized Flux (Full Model vs Eclipse-Only)', padL + 8, 18);
     ctx.fillStyle = '#94a3b8';
-    ctx.font = '11px monospace';
+    ctx.font = `11px ${UI_MONO}`;
     ctx.fillText(fMax.toFixed(2), 14, 34);
     ctx.fillText(fMin.toFixed(2), 14, 26 + topH);
 
@@ -1060,10 +1082,10 @@ export class PhoebeToolkitModal {
     ctx.stroke();
 
     ctx.fillStyle = '#e2e8f0';
-    ctx.font = '12px sans-serif';
+    ctx.font = `12px ${UI_SANS}`;
     ctx.fillText('Radial Velocity (km/s): Primary (blue) and Secondary (orange)', padL + 8, botY - 8);
     ctx.fillStyle = '#94a3b8';
-    ctx.font = '11px monospace';
+    ctx.font = `11px ${UI_MONO}`;
     ctx.fillText(`${rvMax.toFixed(0)}`, 14, botY + 10);
     ctx.fillText(`${rvMin.toFixed(0)}`, 14, botY + botH);
 
@@ -1124,11 +1146,11 @@ export class PhoebeToolkitModal {
     ctx.beginPath();
     ctx.arc(px(roche.x_l1), py(0), 4, 0, Math.PI * 2);
     ctx.fill();
-    ctx.font = '11px monospace';
+    ctx.font = `11px ${UI_MONO}`;
     ctx.fillText(`L1 (${roche.x_l1.toFixed(3)}a)`, px(roche.x_l1) - 24, py(0) - 10);
 
     ctx.fillStyle = '#e2e8f0';
-    ctx.font = '12px sans-serif';
+    ctx.font = `12px ${UI_SANS}`;
     ctx.fillText(
       `Equatorial Roche Cross-Section (${roche.morphology}) | R1/RL1=${roche.r1_over_rl1.toFixed(2)} | R2/RL2=${roche.r2_over_rl2.toFixed(2)}`,
       18,

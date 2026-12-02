@@ -1,4 +1,5 @@
 import { CATALOG_OBJECTS, NATIVE_BENCHMARK_CLUSTER, NATIVE_BENCHMARK_GALAXY } from '../data/catalog';
+import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { store } from '../state/store';
 import type { CosmicObject, FieldId, IonSpectrum, StudioState } from '../types';
 import { escapeHtml } from '../utils/mathFormat';
@@ -550,27 +551,15 @@ export class ExplorerHud {
           </div>
           <div class="exp-cta-row">
             <button type="button" class="exp-beam-cta" data-action="shoot-beam" data-exp-beam-btn>
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
-                <path d="M2 13.5L13.5 2"/>
-                <circle cx="12.8" cy="2.7" r="1.4" fill="currentColor"/>
-                <path d="M5.5 7.5l2.5 2.5"/>
-              </svg>
+              ${renderShellGlassIcon('action-beam', 16)}
               <span>Shoot Starlight Beam</span>
             </button>
             <button type="button" class="exp-glass exp-scale-ladder-btn" data-action="open-scale-ladder" data-exp-scale-ladder-btn>
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="8" cy="8" r="6"/>
-                <circle cx="8" cy="8" r="3"/>
-                <circle cx="8" cy="8" r="0.9" fill="currentColor"/>
-              </svg>
+              ${renderShellGlassIcon('rail-explore', 16)}
               <span>Scale Ladder</span>
             </button>
             <button type="button" class="exp-glass exp-scale-ladder-btn" data-action="open-project-bundler" data-exp-projects-btn>
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M8 2.2v7.2"/>
-                <path d="M5.2 5L8 2.2 10.8 5"/>
-                <path d="M3 9.5v2.7A1.8 1.8 0 0 0 4.8 14h6.4a1.8 1.8 0 0 0 1.8-1.8V9.5"/>
-              </svg>
+              ${renderShellGlassIcon('action-share', 16)}
               <span>Save / Share</span>
             </button>
           </div>

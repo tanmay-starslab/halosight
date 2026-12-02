@@ -431,20 +431,26 @@ def test_new_typed_sdk_wrappers_and_slug_validation() -> None:
             c.cancel_ai_task(bad_task)
 
 
-def test_toolkit_status_routes_all_34_toolkits_including_bridge_and_engines() -> None:
+def test_toolkit_status_routes_all_45_toolkits_including_bridge_and_engines() -> None:
     from cgs_client import CANONICAL_TOOLKIT_SLUGS, TOOLKIT_STATUS_SUBPATH
 
-    assert len(CANONICAL_TOOLKIT_SLUGS) == 40
+    assert len(CANONICAL_TOOLKIT_SLUGS) == 45
+    assert "agama" in CANONICAL_TOOLKIT_SLUGS
+    assert "smart" in CANONICAL_TOOLKIT_SLUGS
+    assert "grizli" in CANONICAL_TOOLKIT_SLUGS
     assert "galapy" in CANONICAL_TOOLKIT_SLUGS
+    assert "rascas" in CANONICAL_TOOLKIT_SLUGS
     assert "rbcodes" in CANONICAL_TOOLKIT_SLUGS
     assert "galax" in CANONICAL_TOOLKIT_SLUGS
     assert "halox" in CANONICAL_TOOLKIT_SLUGS
+    assert "powderday" in CANONICAL_TOOLKIT_SLUGS
     assert "msaexp" in CANONICAL_TOOLKIT_SLUGS
     assert "pyigm" in CANONICAL_TOOLKIT_SLUGS
     assert "pianistpy" in CANONICAL_TOOLKIT_SLUGS
-    assert "thor" in CANONICAL_TOOLKIT_SLUGS
     assert "linetools" in CANONICAL_TOOLKIT_SLUGS
     assert "thor" in CANONICAL_TOOLKIT_SLUGS
+    assert "rascas" in CANONICAL_TOOLKIT_SLUGS
+    assert "smart" in CANONICAL_TOOLKIT_SLUGS
     assert "voigtfit" in CANONICAL_TOOLKIT_SLUGS
     assert TOOLKIT_STATUS_SUBPATH == {
         "prospector": "bridge",
@@ -475,13 +481,20 @@ def test_toolkit_status_routes_all_34_toolkits_including_bridge_and_engines() ->
     assert "/api/toolkits/rbcodes/status" in seen_paths
     assert "/api/toolkits/galax/status" in seen_paths
     assert "/api/toolkits/halox/status" in seen_paths
+    assert "/api/toolkits/powderday/status" in seen_paths
+    assert "/api/toolkits/grizli/status" in seen_paths
     assert "/api/toolkits/msaexp/status" in seen_paths
     assert "/api/toolkits/pyigm/status" in seen_paths
     assert "/api/toolkits/pianistpy/status" in seen_paths
     assert "/api/toolkits/linetools/status" in seen_paths
+    assert "/api/toolkits/rascas/status" in seen_paths
+    assert "/api/toolkits/smart/status" in seen_paths
     assert "/api/toolkits/thor/status" in seen_paths
     assert "/api/toolkits/voigtfit/status" in seen_paths
-    assert len(seen_paths) == 40
+    assert "/api/toolkits/agama/status" in seen_paths
+    assert "/api/toolkits/grizli/status" in seen_paths
+    assert "/api/toolkits/smart/status" in seen_paths
+    assert len(seen_paths) == 45
 
     # Convenience methods rbcodes_status() and rbcodes_run()
     rb_calls: list[tuple[str, str, Any]] = []
@@ -512,6 +525,8 @@ def test_toolkit_status_routes_all_34_toolkits_including_bridge_and_engines() ->
     with mock.patch.object(c, "_request_json", side_effect=fake_run):
         c.msaexp_status()
         c.run_msaexp(grating="prism_clear", true_redshift=7.2)
+        c.grizli_status()
+        c.grizli_run(grism="niriss_gr150r", z_true=1.85)
 
     assert run_calls[0] == ("GET", "/api/toolkits/msaexp/status", None)
     assert run_calls[1] == (
@@ -519,6 +534,30 @@ def test_toolkit_status_routes_all_34_toolkits_including_bridge_and_engines() ->
         "/api/toolkits/msaexp/run",
         {"grating": "prism_clear", "true_redshift": 7.2},
     )
+    assert run_calls[2] == ("GET", "/api/toolkits/grizli/status", None)
+    assert run_calls[3] == (
+        "POST",
+        "/api/toolkits/grizli/run",
+        {"grism": "niriss_gr150r", "z_true": 1.85},
+    )
+
+
+def test_smart_convenience_methods() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.smart_status()
+        c.run_smart(preset_id="ceers_obscured_agn", redshift=2.4)
+
+    assert calls == [
+        ("GET", "/api/toolkits/smart/status", None),
+        ("POST", "/api/toolkits/smart/run", {"preset_id": "ceers_obscured_agn", "redshift": 2.4}),
+    ]
 
 
 def test_galapy_convenience_methods() -> None:
@@ -558,6 +597,24 @@ def test_galax_client_methods_route_correctly() -> None:
     assert calls == [
         ("GET", "/api/toolkits/galax/status", None),
         ("POST", "/api/toolkits/galax/run", {"preset_id": "gd1_chen25", "integrator": "yoshida4"}),
+    ]
+
+
+def test_rascas_convenience_methods() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.rascas_status()
+        c.run_rascas(preset_id="muse_lya_outflow_z3", redshift=3.15)
+
+    assert calls == [
+        ("GET", "/api/toolkits/rascas/status", None),
+        ("POST", "/api/toolkits/rascas/run", {"preset_id": "muse_lya_outflow_z3", "redshift": 3.15}),
     ]
 
 
@@ -613,6 +670,24 @@ def test_halox_client_status_and_run_helpers() -> None:
     ]
 
 
+def test_powderday_client_status_and_run_helpers() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"engine": "powderday-firefly-rust-v1"}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.powderday_status()
+        c.powderday_run({"preset_id": "fire2_m12i_z0"}, sfr_msun_yr=12.5, dust_law="calzetti")
+
+    assert calls == [
+        ("GET", "/api/toolkits/powderday/status", None),
+        ("POST", "/api/toolkits/powderday/run", {"preset_id": "fire2_m12i_z0", "sfr_msun_yr": 12.5, "dust_law": "calzetti"}),
+    ]
+
+
 def test_pianistpy_client_methods() -> None:
     c = CgsClient("http://127.0.0.1:8790")
     calls: list[tuple[str, str, Any]] = []
@@ -630,6 +705,26 @@ def test_pianistpy_client_methods() -> None:
         "POST",
         "/api/toolkits/pianistpy/run",
         {"profile": "dehnen", "dehnen_gamma": 1.5, "anisotropy": "cuddeford", "beta_0": 0.25},
+    )
+
+
+def test_agama_client_methods() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.agama_status()
+        c.agama_run(df_kind="double_power_law", halo_mass_msun=1.2e12, n_iterations=6, n_particles=256)
+
+    assert calls[0] == ("GET", "/api/toolkits/agama/status", None)
+    assert calls[1] == (
+        "POST",
+        "/api/toolkits/agama/run",
+        {"df_kind": "double_power_law", "halo_mass_msun": 1.2e12, "n_iterations": 6, "n_particles": 256},
     )
 
 

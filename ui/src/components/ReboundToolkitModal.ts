@@ -1038,7 +1038,7 @@ export class ReboundToolkitModal {
     if (bridge) {
       this.engineBadgeEl.textContent = bridge.engine_mode;
       this.engineBadgeEl.classList.toggle('local', bridge.available);
-      this.engineBadgeEl.title = bridge.install_hint;
+      this.engineBadgeEl.dataset.tooltip = bridge.install_hint;
     }
 
     this.syncControlReadouts();

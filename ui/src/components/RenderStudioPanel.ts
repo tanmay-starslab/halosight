@@ -1545,8 +1545,7 @@ export class RenderStudioPanel {
     resetBtn.setAttribute('data-rs-reset-all', '');
     resetBtn.setAttribute('aria-label', 'Reset Render Studio defaults');
     resetBtn.setAttribute('data-tooltip', 'Reset all 3D Render Studio controls');
-    resetBtn.innerHTML =
-      '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8a5 5 0 1 0 1.4-3.5L3 6"/><path d="M3 2.8V6h3.2"/></svg>';
+    resetBtn.innerHTML = renderControlGlassIcon('cam-reset', 15);
     resetBtn.addEventListener('click', () => this.resetAll());
 
     const closeBtn = document.createElement('button');
