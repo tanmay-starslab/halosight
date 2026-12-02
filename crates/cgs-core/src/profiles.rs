@@ -1442,8 +1442,10 @@ pub fn compute_virial_reference_profile(
     let f_b = 0.157;
     let is_cluster = m200c_msun >= 5.0e13 || scale_upper == "ICM";
 
-    // Canonical Planck18 T_200c virial temperature [K]
-    let t_vir_k = crate::cosmology::planck18_t200c_k(m200c_msun, redshift);
+    // Canonical T_200c = mu m_p G M_200c / (2 k_B R_200c), preserving the resolved (M_200c, R_200c) pair
+    let v200_kms =
+        (crate::cosmology::G_KPC_KMS2_MSUN * m200c_msun / r200c_kpc.max(1.0e-6)).sqrt();
+    let t_vir_k = crate::cosmology::virial_temperature_from_v_kms(v200_kms);
 
     // Sector modulation (disk has denser cool gas & inflow; outflow has hotter enriched wind)
     let (ne_sec, t_sec, z_sec, out_boost, in_boost) = match req.sector {
@@ -2412,5 +2414,38 @@ mod tests {
             let expected = u.ln_1p() - u / (1.0 + u);
             assert!((nfw_mass_fn(u) - expected).abs() < 1.0e-14);
         }
+    }
+
+    #[test]
+    fn virial_reference_profile_preserves_supplied_r200c_in_t_vir() {
+        let meta = HaloReferenceMeta {
+            scale: Some("ICM".to_string()),
+            m200c: None,
+            r200c: None,
+            mstar: Some(5.0e11),
+            redshift: Some(0.0),
+        };
+        let req_wide = RadialProfileRequest {
+            n_bins: 16,
+            r_min_kpc: None,
+            r_max_kpc: None,
+            r200c_kpc: Some(1500.0),
+            r500c_kpc: None,
+            m200c_msun: Some(1.0e14),
+            mstar_msun: Some(5.0e11),
+            sector: RadialProfileSector::AllSky,
+        };
+        let req_compact = RadialProfileRequest {
+            r200c_kpc: Some(750.0),
+            ..req_wide.clone()
+        };
+        let prof_wide = compute_virial_reference_profile(&meta, &req_wide);
+        let prof_compact = compute_virial_reference_profile(&meta, &req_compact);
+        let mid = prof_wide.bins.len() / 2;
+        let ratio = prof_compact.bins[mid].t_mw_k / prof_wide.bins[mid].t_mw_k;
+        assert!(
+            (ratio - 2.0).abs() < 1.0e-6,
+            "Halving supplied r200c_kpc at fixed m200c_msun must double T_vir(x200), got ratio={ratio:.6}"
+        );
     }
 }
