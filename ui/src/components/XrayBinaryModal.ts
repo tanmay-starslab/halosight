@@ -1092,7 +1092,7 @@ export class XrayBinaryModal {
         const isSoft = row.state_label === 'High/Soft';
         const stateCls = isSoft ? 'xrb-pill-soft' : 'xrb-pill-hard';
         return `
-          <tr class="xrb-row-click ${active ? 'xrb-row-highlight' : ''}" data-preset-row="${escapeHtml(row.preset_id)}">
+          <tr class="xrb-row-click ${active ? 'xrb-row-highlight' : ''}" data-preset-row="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${active}">
             <td><strong>${escapeHtml(row.name)}</strong></td>
             <td>${escapeHtml(row.binary_class)}</td>
             <td><span class="xrb-state-pill ${stateCls}">${escapeHtml(row.state_label)}</span></td>
@@ -1112,13 +1112,20 @@ export class XrayBinaryModal {
       .join('');
 
     this.catalogBodyEl.querySelectorAll<HTMLElement>('[data-preset-row]').forEach((tr) => {
-      tr.addEventListener('click', () => {
+      const activate = () => {
         const pid = tr.dataset.presetRow as BhxrbPresetId;
         if (!pid) return;
         this.preset = pid;
         this.applyPresetDefaults(pid);
         uisfx.play('click');
         void this.fetchAnalysis();
+      };
+      tr.addEventListener('click', activate);
+      tr.addEventListener('keydown', (e: KeyboardEvent) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          activate();
+        }
       });
     });
 

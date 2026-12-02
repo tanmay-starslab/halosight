@@ -2423,7 +2423,21 @@ function ensureObservatoryStyles(): void {
         font-size: 11px;
       }
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .spectra-layer-check,
+      .spectra-layer-check .check-box,
+      .obs-select,
+      .obs-ion-row,
+      .emission-sb-chip,
+      .spectra-caliper-clear,
+      .spectra-caliper-latex,
+      .spectra-canvas-wrap.is-stale-loading > canvas {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

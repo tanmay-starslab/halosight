@@ -392,7 +392,14 @@ function ensureObsOverlayStyles(): void {
     .obs-btn-pri:hover {
       filter: brightness(1.08);
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      button.obs-picker-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 
@@ -737,6 +744,7 @@ export class ObsOverlayPicker {
   }
 
   openUploadModal(): void {
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const defaultDomain = this.opts.defaultUploadDomain ?? this.opts.domains[0] ?? 'cgm_radial';
     const backdrop = document.createElement('div');
     backdrop.className = 'obs-upload-backdrop';
@@ -774,12 +782,10 @@ export class ObsOverlayPicker {
           <span>CSV or TSV Data (columns: x/b_kpc/r_over_r500, y/log_n/k_kev_cm2, y_err_lo, y_err_hi, limit [= &lt; &gt;], ion, label)</span>
           <textarea class="obs-upload-textarea" data-obs-up-csv>${escapeHtml(DEFAULT_CSV_TEMPLATES[defaultDomain])}</textarea>
         </label>
-        <div class="obs-upload-err" data-obs-up-err hidden></div>
+        <div class="obs-upload-err" data-obs-up-err role="alert" aria-live="polite" hidden></div>
         <div class="obs-upload-footer">
-          <label class="obs-btn-sec" style="display:inline-flex;align-items:center;gap:5px;">
-            <span>Load File...</span>
-            <input type="file" accept=".csv,.tsv,.txt" data-obs-up-file style="display:none;" />
-          </label>
+          <button type="button" class="obs-btn-sec" data-obs-up-file-btn>Load File...</button>
+          <input type="file" accept=".csv,.tsv,.txt" data-obs-up-file hidden tabindex="-1" aria-hidden="true" />
           <div class="obs-upload-actions">
             <button type="button" class="obs-btn-sec" data-obs-up-cancel>Cancel</button>
             <button type="button" class="obs-btn-pri" data-obs-up-submit>Ingest &amp; Overlay</button>
@@ -788,9 +794,27 @@ export class ObsOverlayPicker {
       </div>
     `;
 
-    const closeModal = () => {
-      backdrop.remove();
+    let closed = false;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        closeModal();
+      }
     };
+
+    const closeModal = () => {
+      if (closed) return;
+      closed = true;
+      window.removeEventListener('keydown', onKeyDown, true);
+      backdrop.remove();
+      const target = previousFocus && previousFocus.isConnected ? previousFocus : this.btnEl;
+      if (target && target.isConnected) {
+        target.focus({ preventScroll: true });
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
 
     backdrop.addEventListener('click', (e) => {
       if (e.target === backdrop) closeModal();
@@ -803,9 +827,14 @@ export class ObsOverlayPicker {
     const ionInput = backdrop.querySelector<HTMLInputElement>('[data-obs-up-ion]')!;
     const citInput = backdrop.querySelector<HTMLInputElement>('[data-obs-up-cit]')!;
     const csvArea = backdrop.querySelector<HTMLTextAreaElement>('[data-obs-up-csv]')!;
+    const fileBtn = backdrop.querySelector<HTMLButtonElement>('[data-obs-up-file-btn]')!;
     const fileInput = backdrop.querySelector<HTMLInputElement>('[data-obs-up-file]')!;
     const errBox = backdrop.querySelector<HTMLElement>('[data-obs-up-err]')!;
     const submitBtn = backdrop.querySelector<HTMLButtonElement>('[data-obs-up-submit]')!;
+
+    fileBtn.addEventListener('click', () => {
+      fileInput.click();
+    });
 
     domainSelect.addEventListener('change', () => {
       const dom = domainSelect.value as ObsDomain;
@@ -863,6 +892,7 @@ export class ObsOverlayPicker {
     });
 
     document.body.appendChild(backdrop);
+    nameInput.focus({ preventScroll: true });
   }
 }
 

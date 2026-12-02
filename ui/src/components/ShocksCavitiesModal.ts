@@ -710,7 +710,14 @@ function ensureStyles(): void {
         max-width: 150px;
       }
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .sc-seg-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 
@@ -1168,14 +1175,14 @@ export class ShocksCavitiesModal {
 
   private renderBody(): void {
     if (this.errorMsg) {
-      this.bodyEl.innerHTML = `<div class="sc-status-banner">Analysis error: ${escapeHtml(this.errorMsg)}</div>`;
+      this.bodyEl.innerHTML = `<div class="sc-status-banner" role="alert" aria-live="polite">Analysis error: ${escapeHtml(this.errorMsg)}</div>`;
       return;
     }
 
     if (this.activeTab === 'shocks') {
       const d = this.shocksData;
       if (!d) {
-        this.bodyEl.innerHTML = `<div class="sc-status-banner">Computing 3D Rankine-Hugoniot shock surfaces and Kang+07 dissipation...</div>`;
+        this.bodyEl.innerHTML = `<div class="sc-status-banner" role="status" aria-live="polite">Computing 3D Rankine-Hugoniot shock surfaces and Kang+07 dissipation...</div>`;
         return;
       }
       this.sourcePillEl.textContent = d.source_label;
@@ -1226,7 +1233,7 @@ export class ShocksCavitiesModal {
     } else if (this.activeTab === 'rps') {
       const d = this.rpsData;
       if (!d) {
-        this.bodyEl.innerHTML = `<div class="sc-status-banner">Computing Gunn &amp; Gott (1972) ram-pressure stripping profile...</div>`;
+        this.bodyEl.innerHTML = `<div class="sc-status-banner" role="status" aria-live="polite">Computing Gunn &amp; Gott (1972) ram-pressure stripping profile...</div>`;
         return;
       }
       this.sourcePillEl.textContent = d.source_label;
@@ -1312,7 +1319,7 @@ export class ShocksCavitiesModal {
     } else {
       const d = this.cavitiesData;
       if (!d) {
-        this.bodyEl.innerHTML = `<div class="sc-status-banner">Fitting azimuthal beta-model and detecting AGN X-ray cavities...</div>`;
+        this.bodyEl.innerHTML = `<div class="sc-status-banner" role="status" aria-live="polite">Fitting azimuthal beta-model and detecting AGN X-ray cavities...</div>`;
         return;
       }
       this.sourcePillEl.textContent = d.source_label;

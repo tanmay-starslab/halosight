@@ -855,6 +855,27 @@ function ensureBrowserStyles(): void {
       background: var(--accent-soft);
       border-color: var(--accent-border);
     }
+    .hdf5-fs-row-main {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex: 1;
+      min-width: 0;
+      padding: 0;
+      margin: 0;
+      background: transparent;
+      border: none;
+      color: inherit;
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
+    }
+    .hdf5-fs-row-main:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+      border-radius: 4px;
+    }
     .hdf5-fs-row-left {
       display: inline-flex;
       align-items: center;
@@ -909,6 +930,7 @@ function ensureBrowserStyles(): void {
       border: 1px solid var(--border-hairline);
       color: var(--text-secondary);
       white-space: nowrap;
+      cursor: pointer;
     }
     .hdf5-fs-inline-btn:hover {
       border-color: var(--accent-border);
@@ -1256,7 +1278,7 @@ export class Hdf5Modal {
           <div class="hdf5-fs-pathbar">
             <span class="mono hdf5-fs-path-text" data-slot="fs-current-dir" title="">…</span>
           </div>
-          <div class="hdf5-fs-list" data-slot="fs-entries" role="listbox" aria-label="Local directories, snapdirs, HDF5, FITS, and NPZ files">
+          <div class="hdf5-fs-list" data-slot="fs-entries" role="list" aria-label="Local directories, snapdirs, HDF5, FITS, and NPZ files">
             <div class="hdf5-fs-empty">Scanning local filesystem…</div>
           </div>
         </div>
@@ -1265,7 +1287,7 @@ export class Hdf5Modal {
           <button type="button" class="mini-pill-btn" style="height:28px;flex:1;" data-action="preset-galaxy">Benchmark: TNG50-1 Galaxy Halo</button>
           <button type="button" class="mini-pill-btn" style="height:28px;flex:1;" data-action="preset-cluster">Benchmark: TNG-Cluster ICM Core</button>
         </div>
-        <div class="mono hdf5-feedback" data-slot="feedback"></div>
+        <div class="mono hdf5-feedback" data-slot="feedback" role="status" aria-live="polite"></div>
         </div>
 
         <div data-slot="tng-tab-host"></div>
@@ -1331,7 +1353,7 @@ export class Hdf5Modal {
             </div>
           </div>
 
-          <div class="mono hdf5-feedback" data-slot="cat-feedback"></div>
+          <div class="mono hdf5-feedback" data-slot="cat-feedback" role="status" aria-live="polite"></div>
         </div>
       </div>
     `;
@@ -1670,17 +1692,20 @@ export class Hdf5Modal {
       const info = classifyFsEntry(entry);
       const isSelected = this.selectedPath === entry.path;
 
-      const row = document.createElement('button');
-      row.type = 'button';
+      const row = document.createElement('div');
       row.className = `hdf5-fs-row${info.isLoadable ? ' is-loadable' : ''}${info.kind === 'hdf5' ? ' is-hdf5' : ''}${isSelected ? ' is-selected' : ''}`;
-      row.setAttribute('role', 'option');
-      row.setAttribute('aria-selected', String(isSelected));
+      row.setAttribute('role', 'listitem');
       row.dataset.fsPath = entry.path;
       row.dataset.fsKind = info.kind;
       if (info.isLoadable) {
         row.dataset.simLoadable = 'true';
       }
-      row.title = entry.path;
+
+      const rowMain = document.createElement('button');
+      rowMain.type = 'button';
+      rowMain.className = 'hdf5-fs-row-main';
+      rowMain.setAttribute('aria-pressed', String(isSelected));
+      rowMain.title = entry.path;
 
       const left = document.createElement('span');
       left.className = 'hdf5-fs-row-left';
@@ -1704,11 +1729,13 @@ export class Hdf5Modal {
 
       left.append(icon, nameEl);
 
-      const right = document.createElement('span');
-      right.className = 'hdf5-fs-row-right mono';
+      const metaRight = document.createElement('span');
+      metaRight.className = 'hdf5-fs-row-right mono';
+
+      let actionBtn: HTMLButtonElement | null = null;
 
       if (info.kind === 'dir') {
-        right.textContent = '›';
+        metaRight.textContent = '›';
       } else if (info.kind === 'snapdir') {
         const badge = document.createElement('span');
         badge.className = 'hdf5-fs-kind-badge';
@@ -1716,56 +1743,60 @@ export class Hdf5Modal {
           info.shardCount > 0 && info.displayBytes > 0
             ? `${info.shardCount} ${info.shardCount === 1 ? 'shard' : 'shards'}  ${formatFileSize(info.displayBytes)}`
             : info.badgeText;
-        right.appendChild(badge);
+        metaRight.appendChild(badge);
 
         if (info.shardCount === 0 && info.displayBytes > 0) {
           const sizeBadge = document.createElement('span');
           sizeBadge.className = 'hdf5-fs-size-badge';
           sizeBadge.textContent = formatFileSize(info.displayBytes);
-          right.appendChild(sizeBadge);
+          metaRight.appendChild(sizeBadge);
         }
 
-        const browseBtn = document.createElement('span');
+        const browseBtn = document.createElement('button');
+        browseBtn.type = 'button';
         browseBtn.className = 'hdf5-fs-inline-btn';
         browseBtn.dataset.action = 'browse-snapdir';
         browseBtn.title = 'Open folder to view individual shards';
+        browseBtn.setAttribute('aria-label', `Browse shards in ${entry.name}`);
         browseBtn.textContent = 'Shards ›';
         browseBtn.addEventListener('click', (ev) => {
           ev.stopPropagation();
           uisfx.play('click');
           void this.browseDir(entry.path);
         });
-        right.appendChild(browseBtn);
+        actionBtn = browseBtn;
       } else {
         const kindBadge = document.createElement('span');
         kindBadge.className = 'hdf5-fs-kind-badge';
         kindBadge.textContent = info.badgeText;
-        right.appendChild(kindBadge);
+        metaRight.appendChild(kindBadge);
 
         if (info.displayBytes > 0) {
           const sizeBadge = document.createElement('span');
           sizeBadge.className = 'hdf5-fs-size-badge';
           sizeBadge.textContent = formatFileSize(info.displayBytes);
-          right.appendChild(sizeBadge);
+          metaRight.appendChild(sizeBadge);
         }
 
-        const openTag = document.createElement('span');
+        const openTag = document.createElement('button');
+        openTag.type = 'button';
         openTag.className = 'hdf5-fs-inline-btn';
         openTag.style.color = 'var(--accent-text)';
         openTag.textContent = 'Open';
         openTag.title = 'Load immediately';
+        openTag.setAttribute('aria-label', `Open ${entry.name}`);
         openTag.addEventListener('click', (ev) => {
           ev.stopPropagation();
           uisfx.play('select');
           this.pathInput.value = entry.path;
           void this.openPath(entry.path);
         });
-        right.appendChild(openTag);
+        actionBtn = openTag;
       }
 
-      row.append(left, right);
+      rowMain.append(left, metaRight);
 
-      row.addEventListener('click', () => {
+      rowMain.addEventListener('click', () => {
         if (info.kind === 'dir') {
           uisfx.play('click');
           void this.browseDir(entry.path);
@@ -1777,12 +1808,17 @@ export class Hdf5Modal {
         void this.inspectPath(entry.path);
       });
 
-      row.addEventListener('dblclick', () => {
+      rowMain.addEventListener('dblclick', () => {
         if (!info.isLoadable) return;
         uisfx.play('select');
         this.pathInput.value = entry.path;
         void this.openPath(entry.path);
       });
+
+      row.appendChild(rowMain);
+      if (actionBtn) {
+        row.appendChild(actionBtn);
+      }
 
       frag.appendChild(row);
     }
@@ -1795,7 +1831,8 @@ export class Hdf5Modal {
     this.fsEntriesEl.querySelectorAll<HTMLElement>('.hdf5-fs-row').forEach((el) => {
       const active = el.dataset.fsPath === path;
       el.classList.toggle('is-selected', active);
-      el.setAttribute('aria-selected', String(active));
+      const mainBtn = el.querySelector<HTMLButtonElement>('.hdf5-fs-row-main');
+      mainBtn?.setAttribute('aria-pressed', String(active));
     });
   }
 

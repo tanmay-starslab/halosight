@@ -750,7 +750,15 @@ function ensureStyles(): void {
       border-color: var(--accent-border);
       color: var(--accent-text);
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .bf-tab-btn,
+      .bf-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 
@@ -943,7 +951,7 @@ export class BlindFinderModal {
               ${iconSvg('search', 13)} <span>Run Blind Finder &amp; BIC Fit</span>
             </button>
 
-            <div class="bf-status-box" data-slot="status">
+            <div class="bf-status-box" data-slot="status" role="status" aria-live="polite">
               Ready to run blind continuum estimation, matched-filter line detection, and doublet redshift ranking.
             </div>
           </aside>
@@ -1343,7 +1351,7 @@ export class BlindFinderModal {
         const ratioColor = chk?.ratio_consistent ? 'var(--emerald, #10b981)' : 'var(--gold, #d97706)';
         const selected = idx === this.selectedSystemIdx ? 'bf-row-selected' : '';
         return `
-          <tr class="${selected}" data-select-sys="${idx}" style="cursor:pointer;">
+          <tr class="${selected}" data-select-sys="${idx}" tabindex="0" role="button" aria-pressed="${idx === this.selectedSystemIdx}" style="cursor:pointer;">
             <td class="bf-mono">#${sys.rank}</td>
             <td class="bf-mono"><strong>${sys.z_abs.toFixed(5)}</strong> &plusmn; ${(sys.z_err * 1e5).toFixed(1)}e-5</td>
             <td><span class="bf-conf-badge ${confClass}">${escapeHtml(sys.confidence)}</span></td>
@@ -1619,13 +1627,21 @@ export class BlindFinderModal {
     });
 
     this.mainEl.querySelectorAll<HTMLElement>('[data-select-sys]').forEach((row) => {
-      row.addEventListener('click', (e) => {
+      const activateRow = (e: Event) => {
         if ((e.target as HTMLElement).closest('[data-deblend-sys]')) return;
         const idx = Number(row.dataset.selectSys);
         if (Number.isFinite(idx) && idx !== this.selectedSystemIdx) {
           this.selectedSystemIdx = idx;
           uisfx.play('select');
           this.renderMain();
+        }
+      };
+      row.addEventListener('click', activateRow);
+      row.addEventListener('keydown', (e: KeyboardEvent) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          if ((e.target as HTMLElement).closest('[data-deblend-sys]')) return;
+          e.preventDefault();
+          activateRow(e);
         }
       });
     });
