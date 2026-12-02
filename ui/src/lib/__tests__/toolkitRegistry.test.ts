@@ -82,7 +82,7 @@ describe('ExternalToolkitSpec registry', () => {
     const expectedFlagshipIds = ['prospector', 'cloudy', 'trident', 'galfit', 'voigtfit', 'vpfit', 'ppxf', 'radex', 'eazy-sextractor', 'pyneb', 'cigale', 'enzo-grackle', 'ramses', 'camb-class', 'lenstronomy', 'xspec', 'skirt', 'emcee-dynesty', 'arepo-sublink'];
     const expectedIds = [...expectedFlagshipIds, ...EXTENDED_TOOLKIT_SPECS.map((s) => s.id)];
     assert.equal(FLAGSHIP_TOOLKIT_SPECS.length, expectedFlagshipIds.length);
-    assert.equal(PLANNED_TOOLKIT_CAPACITY, 38);
+    assert.equal(PLANNED_TOOLKIT_CAPACITY, 44);
 
     const registry = getToolkitRegistry();
     const registryIds = registry.map((s) => s.id);
@@ -120,9 +120,9 @@ describe('ExternalToolkitSpec registry', () => {
     assert.equal(normalizeToolkitId('bagpipes-toolkit'), 'bagpipes');
   });
 
-  it('has zero duplicate IDs across all 37 toolkits and round-trips every deepLinkLabId and *-toolkit alias', () => {
+  it('has zero duplicate IDs across all 38 toolkits and round-trips every deepLinkLabId and *-toolkit alias', () => {
     const combined = [...FLAGSHIP_TOOLKIT_SPECS, ...EXTENDED_TOOLKIT_SPECS];
-    assert.equal(combined.length, 37, 'Expected all 37 Dual-Engine toolkits across flagship + extended');
+    assert.equal(combined.length, 38, 'Expected all 38 Dual-Engine toolkits across flagship + extended');
 
     const seenIds = new Set<string>();
     for (const spec of combined) {
@@ -140,7 +140,7 @@ describe('ExternalToolkitSpec registry', () => {
         `Alias "${spec.id}-toolkit" must normalize to "${spec.id}"`,
       );
     }
-    assert.equal(getToolkitRegistry().length, 37);
+    assert.equal(getToolkitRegistry().length, 38);
 
     const explicitAliases: ReadonlyArray<readonly [string, string]> = [
       ['cloudy-toolkit', 'cloudy'],
@@ -217,11 +217,11 @@ describe('ExternalToolkitSpec registry', () => {
     }
 
     assert.equal(getToolkitRegistry().length, PLANNED_TOOLKIT_CAPACITY);
-    assert.equal(normalizeToolkitId('PLANNED-TOOLKIT-38'), 'planned-toolkit-38');
-    assert.equal(getToolkitById('planned-toolkit-38')?.externalCodeName, 'ExternalCode 38');
+    assert.equal(normalizeToolkitId('PLANNED-TOOLKIT-44'), 'planned-toolkit-44');
+    assert.equal(getToolkitById('planned-toolkit-44')?.externalCodeName, 'ExternalCode 44');
 
-    assert.equal(unregisterToolkitSpec('planned-toolkit-38'), true);
-    assert.equal(getToolkitById('planned-toolkit-38'), null);
+    assert.equal(unregisterToolkitSpec('planned-toolkit-44'), true);
+    assert.equal(getToolkitById('planned-toolkit-44'), null);
 
     assert.throws(() => {
       registerToolkitSpec({

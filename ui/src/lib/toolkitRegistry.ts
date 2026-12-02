@@ -81,7 +81,7 @@ export interface ToolkitDeckContext {
   fitsPath?: string;
 }
 
-export const PLANNED_TOOLKIT_CAPACITY = 38;
+export const PLANNED_TOOLKIT_CAPACITY = 44;
 
 export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   {
@@ -767,6 +767,31 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     supportsPopout: true,
     deepLinkLabId: 'halox',
     keywords: ['halox', 'jax', 'autodiff', 'hmf', 'tinker08', 'tinker10', 'bias', 'concentration', 'diemer19', 'dutton14', 'sigma8', 'omega_m', 'sensitivity'],
+  },
+  {
+    id: 'dsps',
+    name: 'DSPS / Diffstar',
+    domain: 'sed-sps',
+    domainLabel: 'Differentiable Stellar Population Synthesis',
+    summary: 'Differentiable Diffstar SFH(t), SSP convolution across Z(t), Calzetti/Charlot-Fall dust, JWST/HST/SDSS/LSST AB photometry, and analytic gradients.',
+    citation: 'Hearin et al. (2023), MNRAS, 521, 1741; Alarcon et al. (2023), MNRAS, 518, 562',
+    bibtex: `@article{Hearin2023DSPS,
+  author  = {Hearin, Andrew P. and Chaves-Montero, Jon{\\'a}s and Alarcon, Alex and Becker, Matthew R. and Benson, Andrew},
+  title   = {Differentiable stellar population synthesis with DSPS},
+  journal = {MNRAS},
+  year    = {2023},
+  volume  = {521},
+  number  = {2},
+  pages   = {1741-1756},
+  doi     = {10.1093/mnras/stad456}
+}`,
+    nativeEngineLabel: 'Instant Rust DSPS/Diffstar Autodiff Engine',
+    externalCodeName: 'DSPS / Diffstar (JAX)',
+    installCmd: 'pip install dsps diffstar jax jaxlib',
+    canonicalDeckFilename: 'run_dsps.py',
+    supportsPopout: true,
+    deepLinkLabId: 'dsps',
+    keywords: ['dsps', 'diffstar', 'sps', 'sed', 'sfh', 'jax', 'autodiff', 'calzetti', 'charlot-fall', 'dust', 'jwst', 'hst', 'sdss', 'lsst', 'photometry', 'quenching'],
   },
   {
     id: 'rebound',
@@ -1759,6 +1784,17 @@ export function generateCanonicalDeckPreview(
         `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
         `masses = jnp.logspace(10.0, 15.5, 64)`,
         `jac_s8 = jax.jacfwd(lambda s8: jnp.log(hx_hmf.dn_dlnm(masses, z=${z.toFixed(4)}, sigma8=s8)))(0.8111)`,
+      ].join('\n');
+
+    case 'dsps':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge: ArgonneCPAC/dsps + diffstar + JAX)`,
+        `import jax`,
+        `import jax.numpy as jnp`,
+        `from dsps import calc_rest_sed_sfh_table_log_normal_mdf`,
+        `from diffstar import sfh_singlegal`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `theta = jnp.array([11.8, 15.0, 0.55])  # [lgm_crit, t_quench_gyr, A_V]`,
       ].join('\n');
 
     case 'msaexp':

@@ -260,6 +260,10 @@ const LAB_ALIAS_MAP: Readonly<Record<string, string>> = {
   'pianistpy-toolkit': 'pianistpy',
   'pianistpy-studio': 'pianistpy',
   pianist: 'pianistpy',
+  dsps: 'dsps',
+  'dsps-toolkit': 'dsps',
+  'dsps-diffstar': 'dsps',
+  diffstar: 'dsps',
 };
 
 export interface ParsedDeepLinkParams {

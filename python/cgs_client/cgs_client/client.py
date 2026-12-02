@@ -89,6 +89,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "cigale",
     "cloudy",
     "colossus",
+    "dsps",
     "eazy-sextractor",
     "emcee-dynesty",
     "enzo-grackle",
@@ -1284,6 +1285,20 @@ class CgsClient:
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("halox", body)
+
+    def dsps_status(self) -> dict[str, Any]:
+        """Query Dual-Engine DSPS/Diffstar native engine and optional Python/JAX bridge status."""
+        return self.toolkit_status("dsps")
+
+    def dsps_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine DSPS/Diffstar differentiable SFH(t), SSP SED, photometry, and gradients."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("dsps", body)
 
     def msaexp_status(self) -> dict[str, Any]:
         """Query Dual-Engine msaexp JWST NIRSpec MSA bridge readiness (`GET /api/toolkits/msaexp/status`)."""

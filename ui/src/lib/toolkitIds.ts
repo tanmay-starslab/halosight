@@ -42,6 +42,7 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'pianistpy',
   'linetools',
   'thor',
+  'dsps',
 ] as const;
 
 export const TOOLKIT_ID_ALIASES: Record<string, string> = {
@@ -80,6 +81,9 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'halotools-toolkit': 'halotools',
   'halox-toolkit': 'halox',
   'halox-jax': 'halox',
+  'dsps-toolkit': 'dsps',
+  'dsps-diffstar': 'dsps',
+  diffstar: 'dsps',
   'colossus-toolkit': 'colossus',
   'colossus-studio': 'colossus',
   galpy: 'galpy-gala',

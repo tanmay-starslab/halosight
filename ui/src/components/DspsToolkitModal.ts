@@ -1,0 +1,1364 @@
+import { API_BASE } from '../api/client';
+import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
+import { triggerBlobDownload } from '../lib/exportUtils';
+import { workspaceRouter } from '../state/workspaceRouter';
+import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
+import { uisfx } from '../utils/uisfx';
+
+export type DspsDustLawKind = 'calzetti' | 'charlot_fall';
+export type DspsFilterSuiteKind = 'all' | 'jwst' | 'hst' | 'sdss' | 'lsst';
+export type DspsTabId = 'sfh' | 'sed' | 'gradients';
+
+export interface DspsToolkitRequest {
+  preset_id: string;
+  redshift: number;
+  lgm_halo: number;
+  lgm_crit: number;
+  lg_eps_ms: number;
+  t_quench_gyr: number;
+  dt_quench_gyr: number;
+  lg_q_drop: number;
+  lg_z_solar: number;
+  a_v: number;
+  dust_law: DspsDustLawKind;
+  filter_suite: DspsFilterSuiteKind;
+  n_time: number;
+  n_wave: number;
+}
+
+export interface DspsSfhPoint {
+  t_gyr: number;
+  lookback_gyr: number;
+  lgm_halo: number;
+  sfr_ms_msun_yr: number;
+  quench_factor: number;
+  sfr_msun_yr: number;
+  lg_mstar_cum: number;
+  lg_z_solar: number;
+}
+
+export interface DspsSedPoint {
+  wave_rest_a: number;
+  wave_obs_a: number;
+  log10_lnu_intrinsic: number;
+  log10_lnu_attenuated: number;
+  fnu_obs_ujy: number;
+  dust_atten_mag: number;
+  dlog10_lnu_dlgm_crit: number;
+  dlog10_lnu_dt_quench: number;
+  dlog10_lnu_da_v: number;
+}
+
+export interface DspsPhotometryPoint {
+  filter_id: string;
+  survey: string;
+  band_label: string;
+  wave_eff_a: number;
+  fwhm_a: number;
+  rest_ab_mag: number;
+  obs_ab_mag: number;
+  obs_flux_ujy: number;
+  dm_obs_dlgm_crit: number;
+  dm_obs_dt_quench: number;
+  dm_obs_da_v: number;
+}
+
+export interface DspsSummary {
+  t_obs_gyr: number;
+  luminosity_distance_mpc: number;
+  distance_modulus: number;
+  log10_mstar_formed: number;
+  log10_mstar_surviving: number;
+  sfr_now_msun_yr: number;
+  log10_ssfr_yr: number;
+  mass_weighted_age_gyr: number;
+  mass_weighted_lg_z_solar: number;
+  is_quenched: boolean;
+  quenched_fraction_now: number;
+  u_minus_v_rest: number;
+  v_minus_j_rest: number;
+  dn4000: number;
+  log10_lbol_lsun: number;
+  f_dust_absorbed: number;
+  peak_grad_lgm_crit: number;
+  peak_grad_t_quench: number;
+  peak_grad_a_v: number;
+}
+
+export interface DspsPreset {
+  id: string;
+  name: string;
+  summary: string;
+  request: DspsToolkitRequest;
+}
+
+export interface DspsBridgeStatus {
+  native_engine: string;
+  native_available: boolean;
+  python_version: string | null;
+  dsps_available: boolean;
+  dsps_version: string | null;
+  diffstar_available: boolean;
+  diffstar_version: string | null;
+  jax_available: boolean;
+  jax_version: string | null;
+  external_bridge_ready: boolean;
+  install_command: string;
+}
+
+export interface DspsToolkitResult {
+  preset_id: string;
+  redshift: number;
+  lgm_halo: number;
+  lgm_crit: number;
+  lg_eps_ms: number;
+  t_quench_gyr: number;
+  dt_quench_gyr: number;
+  lg_q_drop: number;
+  lg_z_solar: number;
+  a_v: number;
+  dust_law: DspsDustLawKind;
+  filter_suite: DspsFilterSuiteKind;
+  summary: DspsSummary;
+  sfh_profile: DspsSfhPoint[];
+  sed_profile: DspsSedPoint[];
+  photometry: DspsPhotometryPoint[];
+  run_dsps_py: string;
+  bibtex: string;
+  presets: DspsPreset[];
+  elapsed_ms: number;
+}
+
+export const DSPS_DEFAULT_REQUEST: DspsToolkitRequest = {
+  preset_id: 'mw_starforming_z0',
+  redshift: 0.05,
+  lgm_halo: 12.0,
+  lgm_crit: 11.8,
+  lg_eps_ms: -0.60,
+  t_quench_gyr: 15.0,
+  dt_quench_gyr: 0.65,
+  lg_q_drop: -2.0,
+  lg_z_solar: 0.0,
+  a_v: 0.55,
+  dust_law: 'calzetti',
+  filter_suite: 'all',
+  n_time: 80,
+  n_wave: 180,
+};
+
+export const DSPS_PRESET_MAP: Readonly<Record<string, DspsToolkitRequest>> = {
+  mw_starforming_z0: { ...DSPS_DEFAULT_REQUEST },
+  quenched_elliptical_z05: {
+    preset_id: 'quenched_elliptical_z05',
+    redshift: 0.50,
+    lgm_halo: 13.0,
+    lgm_crit: 11.9,
+    lg_eps_ms: -0.52,
+    t_quench_gyr: 4.2,
+    dt_quench_gyr: 0.45,
+    lg_q_drop: -2.4,
+    lg_z_solar: 0.15,
+    a_v: 0.15,
+    dust_law: 'calzetti',
+    filter_suite: 'all',
+    n_time: 80,
+    n_wave: 180,
+  },
+  dusty_starburst_z2: {
+    preset_id: 'dusty_starburst_z2',
+    redshift: 2.0,
+    lgm_halo: 12.2,
+    lgm_crit: 11.7,
+    lg_eps_ms: -0.42,
+    t_quench_gyr: 12.0,
+    dt_quench_gyr: 0.60,
+    lg_q_drop: -2.0,
+    lg_z_solar: -0.25,
+    a_v: 1.65,
+    dust_law: 'charlot_fall',
+    filter_suite: 'all',
+    n_time: 80,
+    n_wave: 180,
+  },
+  highz_jwst_z6: {
+    preset_id: 'highz_jwst_z6',
+    redshift: 6.0,
+    lgm_halo: 11.2,
+    lgm_crit: 11.4,
+    lg_eps_ms: -0.55,
+    t_quench_gyr: 10.0,
+    dt_quench_gyr: 0.35,
+    lg_q_drop: -2.0,
+    lg_z_solar: -1.1,
+    a_v: 0.25,
+    dust_law: 'calzetti',
+    filter_suite: 'all',
+    n_time: 80,
+    n_wave: 180,
+  },
+};
+
+export function buildDspsCsv(result: DspsToolkitResult): string {
+  const header =
+    'wave_rest_A,wave_obs_A,log10_Lnu_intrinsic,log10_Lnu_attenuated,fnu_obs_uJy,dust_atten_mag,dlog10Lnu_dlgm_crit,dlog10Lnu_dt_quench,dlog10Lnu_dAv';
+  const rows = result.sed_profile.map((pt) =>
+    [
+      pt.wave_rest_a.toFixed(2),
+      pt.wave_obs_a.toFixed(2),
+      pt.log10_lnu_intrinsic.toFixed(5),
+      pt.log10_lnu_attenuated.toFixed(5),
+      pt.fnu_obs_ujy.toExponential(4),
+      pt.dust_atten_mag.toFixed(4),
+      pt.dlog10_lnu_dlgm_crit.toFixed(5),
+      pt.dlog10_lnu_dt_quench.toFixed(5),
+      pt.dlog10_lnu_da_v.toFixed(5),
+    ].join(','),
+  );
+  return [header, ...rows].join('\n');
+}
+
+const STYLE_ID = 'hs-dsps-toolkit-modal-styles';
+
+function ensureStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = STYLE_ID;
+  style.textContent = `
+    .dsps-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: var(--z-modal);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      background: rgba(5, 8, 18, 0.72);
+      backdrop-filter: blur(8px);
+      font-family: var(--font-sans);
+      color: var(--text-primary, #e2e8f0);
+      padding: 16px;
+    }
+    .dsps-overlay.open {
+      display: flex;
+    }
+    .dsps-dialog {
+      width: min(1240px, 96vw);
+      max-height: 92vh;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-surface, #0f172a);
+      border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.24));
+      border-radius: 14px;
+      overflow: hidden;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+    }
+    .dsps-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 18px;
+      border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.22));
+      background: var(--bg-elevated, #111c33);
+    }
+    .dsps-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .dsps-title {
+      font-size: 15px;
+      font-weight: 700;
+      margin: 0;
+      color: var(--text-primary, #f8fafc);
+    }
+    .dsps-subtitle {
+      font-size: 11.5px;
+      color: var(--text-secondary, #94a3b8);
+      margin: 2px 0 0;
+    }
+    .dsps-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .dsps-badge {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid rgba(56, 189, 248, 0.4);
+      background: rgba(14, 165, 233, 0.14);
+      color: #7dd3fc;
+    }
+    .dsps-btn {
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 6px 11px;
+      border-radius: 7px;
+      border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.28));
+      background: var(--bg-elevated, #1e293b);
+      color: var(--text-primary, #f1f5f9);
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+    .dsps-btn:hover {
+      border-color: #38bdf8;
+    }
+    .dsps-btn-primary {
+      background: #0284c7;
+      border-color: #38bdf8;
+      color: #ffffff;
+    }
+    .dsps-btn-primary:hover {
+      background: #0369a1;
+    }
+    .dsps-body {
+      display: grid;
+      grid-template-columns: 310px minmax(0, 1fr);
+      min-height: 0;
+      flex: 1;
+      overflow: hidden;
+    }
+    .dsps-sidebar {
+      padding: 14px;
+      border-right: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      background: var(--bg-panel, #0b1222);
+    }
+    .dsps-section-label {
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-secondary, #94a3b8);
+      margin-top: 2px;
+    }
+    .dsps-preset-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+    .dsps-preset-btn {
+      font-family: var(--font-sans);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 6px 7px;
+      border-radius: 7px;
+      border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.25));
+      background: var(--bg-elevated, #152138);
+      color: var(--text-primary, #e2e8f0);
+      cursor: pointer;
+      text-align: left;
+    }
+    .dsps-preset-btn.active {
+      border-color: #38bdf8;
+      background: rgba(14, 165, 233, 0.2);
+    }
+    .dsps-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .dsps-field-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11.5px;
+      color: var(--text-primary, #e2e8f0);
+    }
+    .dsps-val {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: #7dd3fc;
+    }
+    .dsps-range {
+      width: 100%;
+      accent-color: #38bdf8;
+    }
+    .dsps-select {
+      font-family: var(--font-sans);
+      font-size: 12px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.28));
+      background: var(--bg-elevated, #152138);
+      color: var(--text-primary, #f1f5f9);
+    }
+    .dsps-export-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      margin-top: 4px;
+    }
+    .dsps-main {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 14px 16px;
+      gap: 12px;
+    }
+    .dsps-kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+      gap: 8px;
+    }
+    .dsps-kpi {
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+      background: var(--bg-elevated, #131f36);
+    }
+    .dsps-kpi-label {
+      font-size: 10.5px;
+      color: var(--text-secondary, #94a3b8);
+    }
+    .dsps-kpi-val {
+      font-family: var(--font-mono);
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--text-primary, #f8fafc);
+      margin-top: 2px;
+    }
+    .dsps-tabs {
+      display: flex;
+      gap: 6px;
+      border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+      padding-bottom: 8px;
+    }
+    .dsps-tab {
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 6px 12px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary, #94a3b8);
+      cursor: pointer;
+    }
+    .dsps-tab.active {
+      background: rgba(14, 165, 233, 0.16);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: var(--text-primary, #f8fafc);
+    }
+    .dsps-canvas-wrap {
+      position: relative;
+      width: 100%;
+      height: 310px;
+      border-radius: 10px;
+      border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.22));
+      background: var(--bg-canvas, #090f1d);
+      overflow: hidden;
+    }
+    .dsps-canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    .dsps-table-wrap {
+      max-height: 210px;
+      overflow: auto;
+      border-radius: 8px;
+      border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+    }
+    .dsps-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+    }
+    .dsps-table th,
+    .dsps-table td {
+      padding: 6px 8px;
+      text-align: right;
+      border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.14));
+    }
+    .dsps-table th:first-child,
+    .dsps-table td:first-child,
+    .dsps-table th:nth-child(2),
+    .dsps-table td:nth-child(2) {
+      text-align: left;
+    }
+    .dsps-table th {
+      position: sticky;
+      top: 0;
+      background: var(--bg-elevated, #152138);
+      color: var(--text-secondary, #cbd5e1);
+      font-family: var(--font-sans);
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .dsps-status-line {
+      font-size: 11.5px;
+      color: var(--text-secondary, #94a3b8);
+      min-height: 16px;
+    }
+    .dsps-status-line.error {
+      color: #f87171;
+    }
+    [data-theme="light"] .dsps-overlay {
+      background: rgba(15, 23, 42, 0.45);
+      color: #0f172a;
+    }
+    [data-theme="light"] .dsps-dialog {
+      background: #ffffff;
+      border-color: #cbd5e1;
+      color: #0f172a;
+    }
+    [data-theme="light"] .dsps-header {
+      background: #f8fafc;
+      border-bottom-color: #cbd5e1;
+    }
+    [data-theme="light"] .dsps-title {
+      color: #0f172a;
+    }
+    [data-theme="light"] .dsps-subtitle,
+    [data-theme="light"] .dsps-section-label,
+    [data-theme="light"] .dsps-kpi-label,
+    [data-theme="light"] .dsps-status-line {
+      color: #475569;
+    }
+    [data-theme="light"] .dsps-sidebar {
+      background: #f8fafc;
+      border-right-color: #cbd5e1;
+    }
+    [data-theme="light"] .dsps-badge {
+      background: #e0f2fe;
+      border-color: #0284c7;
+      color: #0369a1;
+    }
+    [data-theme="light"] .dsps-btn,
+    [data-theme="light"] .dsps-preset-btn,
+    [data-theme="light"] .dsps-select {
+      background: #ffffff;
+      border-color: #cbd5e1;
+      color: #0f172a;
+    }
+    [data-theme="light"] .dsps-btn-primary {
+      background: #0369a1;
+      border-color: #0369a1;
+      color: #ffffff;
+    }
+    [data-theme="light"] .dsps-preset-btn.active,
+    [data-theme="light"] .dsps-tab.active {
+      background: #e0f2fe;
+      border-color: #0284c7;
+      color: #0c4a6e;
+    }
+    [data-theme="light"] .dsps-val {
+      color: #0369a1;
+    }
+    [data-theme="light"] .dsps-kpi {
+      background: #f8fafc;
+      border-color: #cbd5e1;
+    }
+    [data-theme="light"] .dsps-kpi-val {
+      color: #0f172a;
+    }
+    [data-theme="light"] .dsps-canvas-wrap {
+      background: #f8fafc;
+      border-color: #cbd5e1;
+    }
+    [data-theme="light"] .dsps-table th {
+      background: #f1f5f9;
+      color: #334155;
+    }
+    [data-theme="light"] .dsps-status-line.error {
+      color: #b91c1c;
+    }
+    @media (max-width: 860px) {
+      .dsps-body {
+        grid-template-columns: 1fr;
+      }
+      .dsps-sidebar {
+        border-right: none;
+        border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+        max-height: 40vh;
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .dsps-btn {
+        transition: none;
+      }
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+export interface DspsToolkitModalOptions {
+  onPopOut?: () => void;
+}
+
+export class DspsToolkitModal {
+  public readonly el: HTMLElement;
+  private readonly options: DspsToolkitModalOptions;
+  private overlay: HTMLDivElement | null = null;
+  private canvas: HTMLCanvasElement | null = null;
+  private resizeObserver: ResizeObserver | null = null;
+  private state: DspsToolkitRequest = { ...DSPS_DEFAULT_REQUEST };
+  private activeTab: DspsTabId = 'sfh';
+  private lastResult: DspsToolkitResult | null = null;
+  private bridgeStatus: DspsBridgeStatus | null = null;
+  private previouslyFocused: HTMLElement | null = null;
+  private isOpen = false;
+  private runSeq = 0;
+  private readonly onKeyDown = (ev: KeyboardEvent): void => {
+    if (this.isOpen && ev.key === 'Escape') {
+      ev.preventDefault();
+      this.close();
+    }
+  };
+
+  constructor(options: DspsToolkitModalOptions = {}) {
+    this.options = options;
+    ensureStyles();
+    this.el = document.createElement('div');
+    this.mount();
+    if (typeof window !== 'undefined') {
+      window.addEventListener('keydown', this.onKeyDown);
+    }
+  }
+
+  public open(opts?: { preset?: string }): void {
+    ensureStyles();
+    if (!this.overlay) {
+      this.mount();
+    }
+    if (opts?.preset && Object.prototype.hasOwnProperty.call(DSPS_PRESET_MAP, opts.preset)) {
+      this.state = { ...DSPS_PRESET_MAP[opts.preset] };
+      this.syncControlsFromState();
+    }
+    this.previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    this.isOpen = true;
+    this.overlay?.classList.add('open');
+    this.overlay?.setAttribute('aria-hidden', 'false');
+    this.overlay?.querySelector<HTMLButtonElement>('[data-dsps-close]')?.focus();
+    uisfx.play('popover-open');
+    void this.fetchBridgeStatus();
+    void this.runModel();
+  }
+
+  public close(): void {
+    this.isOpen = false;
+    this.overlay?.classList.remove('open');
+    this.overlay?.setAttribute('aria-hidden', 'true');
+    uisfx.play('popover-close');
+    this.previouslyFocused?.focus();
+    this.previouslyFocused = null;
+  }
+
+  public destroy(): void {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('keydown', this.onKeyDown);
+    }
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.overlay?.remove();
+    this.overlay = null;
+  }
+
+  private mount(): void {
+    const overlay = this.el as HTMLDivElement;
+    overlay.className = 'dsps-overlay';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-hidden', 'true');
+    overlay.setAttribute('aria-label', 'DSPS Diffstar Differentiable SPS Studio');
+
+    const iconSvg = getToolkitGlassIcon('dsps', 30);
+    overlay.innerHTML = `
+      <div class="dsps-dialog">
+        <div class="dsps-header">
+          <div class="dsps-title-wrap">
+            ${iconSvg}
+            <div>
+              <h2 class="dsps-title">DSPS / Diffstar Differentiable SPS Studio</h2>
+              <p class="dsps-subtitle">Parametric Diffstar SFH(t), SSP convolution, Calzetti / Charlot-Fall dust, AB photometry, and analytic gradients</p>
+            </div>
+          </div>
+          <div class="dsps-header-actions">
+            <span class="dsps-badge" data-dsps-bridge data-tooltip="Dual-Engine status: Rust native autodiff solver plus optional local Python JAX dsps bridge">Rust Native Engine</span>
+            <button type="button" class="dsps-btn" data-dsps-popout data-tooltip="Open DSPS Diffstar studio in a dedicated pop-out window">Pop Out</button>
+            <button type="button" class="dsps-btn" data-dsps-close data-tooltip="Close DSPS Diffstar studio">Close</button>
+          </div>
+        </div>
+        <div class="dsps-body">
+          <aside class="dsps-sidebar">
+            <div class="dsps-section-label">Astrophysical Presets</div>
+            <div class="dsps-preset-grid">
+              <button type="button" class="dsps-preset-btn active" data-dsps-preset="mw_starforming_z0" data-tooltip="Milky Way-like star-forming spiral at z = 0.05">MW Spiral z=0.05</button>
+              <button type="button" class="dsps-preset-btn" data-dsps-preset="quenched_elliptical_z05" data-tooltip="Early-forming massive elliptical quenched at t = 4.2 Gyr">Quenched z=0.50</button>
+              <button type="button" class="dsps-preset-btn" data-dsps-preset="dusty_starburst_z2" data-tooltip="Cosmic Noon dusty starburst with Charlot-Fall attenuation">Starburst z=2.0</button>
+              <button type="button" class="dsps-preset-btn" data-dsps-preset="highz_jwst_z6" data-tooltip="Low-metallicity high-z JWST reionization galaxy">JWST High-z z=6.0</button>
+            </div>
+
+            <div class="dsps-section-label">Diffstar SFH(t) Parameters</div>
+            <div class="dsps-field">
+              <div class="dsps-field-row"><span>Redshift z</span><span class="dsps-val" data-val="redshift">0.05</span></div>
+              <input class="dsps-range" type="range" data-param="redshift" min="0" max="10" step="0.05" value="0.05" />
+            </div>
+            <div class="dsps-field">
+              <div class="dsps-field-row"><span>Halo Mass log₁₀(M_halo / M☉)</span><span class="dsps-val" data-val="lgm_halo">12.00</span></div>
+              <input class="dsps-range" type="range" data-param="lgm_halo" min="9.5" max="14.5" step="0.05" value="12.0" />
+            </div>
+            <div class="dsps-field">
+              <div class="dsps-field-row"><span>Critical Mass log₁₀(M_crit / M☉)</span><span class="dsps-val" data-val="lgm_crit">11.80</span></div>
+              <input class="dsps-range" type="range" data-param="lgm_crit" min="10.5" max="13.2" step="0.05" value="11.8" />
+            </div>
+            <div class="dsps-field">
+              <div class="dsps-field-row"><span>Quenching Time t_quench (Gyr)</span><span class="dsps-val" data-val="t_quench_gyr">15.00</span></div>
+              <input class="dsps-range" type="range" data-param="t_quench_gyr" min="0.5" max="16.0" step="0.1" value="15.0" />
+            </div>
+            <div class="dsps-field">
+              <div class="dsps-field-row"><span>Quench Width Δt_q (Gyr)</span><span class="dsps-val" data-val="dt_quench_gyr">0.65</span></div>
+              <input class="dsps-range" type="range" data-param="dt_quench_gyr" min="0.1" max="3.0" step="0.05" value="0.65" />
+            </div>
+            <div class="dsps-field">
+              <div class="dsps-field-row"><span>Quench Floor log₁₀(q_drop)</span><span class="dsps-val" data-val="lg_q_drop">-2.00</span></div>
+              <input class="dsps-range" type="range" data-param="lg_q_drop" min="-3.5" max="0.0" step="0.1" value="-2.0" />
+            </div>
+
+            <div class="dsps-section-label">Metallicity, Dust & Filters</div>
+            <div class="dsps-field">
+              <div class="dsps-field-row"><span>Metallicity log₁₀(Z / Z☉)</span><span class="dsps-val" data-val="lg_z_solar">0.00</span></div>
+              <input class="dsps-range" type="range" data-param="lg_z_solar" min="-2.0" max="0.35" step="0.05" value="0.0" />
+            </div>
+            <div class="dsps-field">
+              <div class="dsps-field-row"><span>Dust Attenuation A_V (mag)</span><span class="dsps-val" data-val="a_v">0.55</span></div>
+              <input class="dsps-range" type="range" data-param="a_v" min="0.0" max="3.5" step="0.05" value="0.55" />
+            </div>
+            <div class="dsps-field">
+              <div class="dsps-field-row"><span>Dust Attenuation Law</span></div>
+              <select class="dsps-select" data-select="dust_law">
+                <option value="calzetti">Calzetti (2000) Uniform Screen</option>
+                <option value="charlot_fall">Charlot-Fall (2000) Two-Component</option>
+              </select>
+            </div>
+            <div class="dsps-field">
+              <div class="dsps-field-row"><span>Photometry Filter Suite</span></div>
+              <select class="dsps-select" data-select="filter_suite">
+                <option value="all">All (JWST + HST + SDSS + LSST)</option>
+                <option value="jwst">JWST NIRCam</option>
+                <option value="hst">HST ACS / WFC3</option>
+                <option value="sdss">SDSS ugriz</option>
+                <option value="lsst">LSST Rubin ugrizy</option>
+              </select>
+            </div>
+
+            <button type="button" class="dsps-btn dsps-btn-primary" data-dsps-run data-tooltip="Evaluate Diffstar SFH, SSP SED, photometry, and analytic gradients">Run DSPS Forward Model</button>
+            <div class="dsps-export-row">
+              <button type="button" class="dsps-btn" data-dsps-export="csv" data-tooltip="Download SED and analytic gradients as CSV">Export CSV</button>
+              <button type="button" class="dsps-btn" data-dsps-export="json" data-tooltip="Download complete DSPS result payload as JSON">Export JSON</button>
+              <button type="button" class="dsps-btn" data-dsps-export="python" data-tooltip="Download canonical Python JAX dsps and diffstar script">Export Python</button>
+              <button type="button" class="dsps-btn" data-dsps-export="bibtex" data-tooltip="Copy Hearin+23 DSPS and Alarcon+23 Diffstar BibTeX citations">Copy BibTeX</button>
+            </div>
+          </aside>
+
+          <section class="dsps-main">
+            <div class="dsps-kpi-grid" data-dsps-kpis></div>
+            <div class="dsps-tabs" role="tablist">
+              <button type="button" class="dsps-tab active" role="tab" data-dsps-tab="sfh" data-tooltip="Diffstar main-sequence vs quenched star formation history and metallicity evolution">SFH(t) &amp; Z(t)</button>
+              <button type="button" class="dsps-tab" role="tab" data-dsps-tab="sed" data-tooltip="Intrinsic vs dust-attenuated broadband SED with survey AB photometry markers">Broadband SED &amp; Photometry</button>
+              <button type="button" class="dsps-tab" role="tab" data-dsps-tab="gradients" data-tooltip="Analytic forward-mode gradients mirroring JAX autodiff">Gradient Sensitivities</button>
+            </div>
+            <div class="dsps-canvas-wrap">
+              <canvas class="dsps-canvas" data-dsps-canvas></canvas>
+            </div>
+            <div class="dsps-table-wrap">
+              <table class="dsps-table" data-dsps-table>
+                <thead>
+                  <tr>
+                    <th>Survey</th>
+                    <th>Band</th>
+                    <th>λ_eff (Å)</th>
+                    <th>M_AB (Rest)</th>
+                    <th>m_AB (Obs)</th>
+                    <th>f_ν (μJy)</th>
+                    <th>∂m/∂lgM_c</th>
+                    <th>∂m/∂t_q</th>
+                    <th>∂m/∂A_V</th>
+                  </tr>
+                </thead>
+                <tbody data-dsps-tbody></tbody>
+              </table>
+            </div>
+            <div class="dsps-status-line" data-dsps-status></div>
+          </section>
+        </div>
+      </div>
+    `;
+
+    overlay.addEventListener('click', (ev) => {
+      if (ev.target === overlay) this.close();
+    });
+    overlay.querySelector('[data-dsps-close]')?.addEventListener('click', () => this.close());
+    overlay.querySelector('[data-dsps-popout]')?.addEventListener('click', () => {
+      if (this.options.onPopOut) {
+        this.options.onPopOut();
+      } else {
+        workspaceRouter.popOutToolkit('dsps');
+      }
+    });
+    overlay.querySelector('[data-dsps-run]')?.addEventListener('click', () => {
+      void this.runModel();
+    });
+
+    overlay.querySelectorAll<HTMLButtonElement>('[data-dsps-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.dspsPreset ?? 'mw_starforming_z0';
+        const preset = DSPS_PRESET_MAP[id];
+        if (!preset) return;
+        this.state = { ...preset };
+        this.syncControlsFromState();
+        void this.runModel();
+      });
+    });
+
+    overlay.querySelectorAll<HTMLInputElement>('[data-param]').forEach((input) => {
+      input.addEventListener('input', () => {
+        const key = input.dataset.param as keyof DspsToolkitRequest;
+        const val = Number(input.value);
+        if (!Number.isFinite(val)) return;
+        (this.state as unknown as Record<string, unknown>)[key] = val;
+        const label = overlay.querySelector(`[data-val="${key}"]`);
+        if (label) label.textContent = val.toFixed(2);
+      });
+      input.addEventListener('change', () => {
+        void this.runModel();
+      });
+    });
+
+    overlay.querySelectorAll<HTMLSelectElement>('[data-select]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const key = sel.dataset.select;
+        if (key === 'dust_law') {
+          this.state.dust_law = sel.value as DspsDustLawKind;
+        } else if (key === 'filter_suite') {
+          this.state.filter_suite = sel.value as DspsFilterSuiteKind;
+        }
+        void this.runModel();
+      });
+    });
+
+    overlay.querySelectorAll<HTMLButtonElement>('[data-dsps-tab]').forEach((tab) => {
+      tab.addEventListener('click', () => {
+        const next = (tab.dataset.dspsTab as DspsTabId) || 'sfh';
+        this.activeTab = next;
+        overlay.querySelectorAll<HTMLButtonElement>('[data-dsps-tab]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.dspsTab === next);
+        });
+        this.drawActiveChart();
+      });
+    });
+
+    overlay.querySelectorAll<HTMLButtonElement>('[data-dsps-export]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!this.lastResult) return;
+        const mode = btn.dataset.dspsExport;
+        if (mode === 'csv') {
+          triggerBlobDownload(
+            new Blob([buildDspsCsv(this.lastResult)], { type: 'text/csv;charset=utf-8' }),
+            `dsps_${this.lastResult.preset_id}_sed_gradients.csv`,
+          );
+        } else if (mode === 'json') {
+          triggerBlobDownload(
+            new Blob([JSON.stringify(this.lastResult, null, 2)], { type: 'application/json;charset=utf-8' }),
+            `dsps_${this.lastResult.preset_id}.json`,
+          );
+        } else if (mode === 'python') {
+          triggerBlobDownload(
+            new Blob([this.lastResult.run_dsps_py], { type: 'text/x-python;charset=utf-8' }),
+            `run_dsps_${this.lastResult.preset_id}.py`,
+          );
+        } else if (mode === 'bibtex') {
+          void navigator.clipboard?.writeText(this.lastResult.bibtex);
+          this.setStatus('Copied DSPS (Hearin+23) and Diffstar (Alarcon+23) BibTeX to clipboard.');
+        }
+      });
+    });
+
+    document.body.appendChild(overlay);
+    this.overlay = overlay;
+    this.canvas = overlay.querySelector<HTMLCanvasElement>('[data-dsps-canvas]');
+    const wrap = overlay.querySelector<HTMLElement>('.dsps-canvas-wrap');
+    if (wrap) {
+      this.resizeObserver = observeElementResize(wrap, () => {
+        if (this.isOpen) this.drawActiveChart();
+      });
+    }
+    this.syncControlsFromState();
+  }
+
+  private syncControlsFromState(): void {
+    if (!this.overlay) return;
+    this.overlay.querySelectorAll<HTMLButtonElement>('[data-dsps-preset]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.dspsPreset === this.state.preset_id);
+    });
+    const numericKeys: (keyof DspsToolkitRequest)[] = [
+      'redshift',
+      'lgm_halo',
+      'lgm_crit',
+      't_quench_gyr',
+      'dt_quench_gyr',
+      'lg_q_drop',
+      'lg_z_solar',
+      'a_v',
+    ];
+    for (const key of numericKeys) {
+      const val = Number(this.state[key]);
+      const input = this.overlay.querySelector<HTMLInputElement>(`[data-param="${key}"]`);
+      if (input) input.value = String(val);
+      const label = this.overlay.querySelector(`[data-val="${key}"]`);
+      if (label) label.textContent = val.toFixed(2);
+    }
+    const dustSel = this.overlay.querySelector<HTMLSelectElement>('[data-select="dust_law"]');
+    if (dustSel) dustSel.value = this.state.dust_law;
+    const filterSel = this.overlay.querySelector<HTMLSelectElement>('[data-select="filter_suite"]');
+    if (filterSel) filterSel.value = this.state.filter_suite;
+  }
+
+  private setStatus(msg: string, isError = false): void {
+    const el = this.overlay?.querySelector<HTMLElement>('[data-dsps-status]');
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.toggle('error', isError);
+  }
+
+  private async fetchBridgeStatus(): Promise<void> {
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/dsps/status`);
+      if (!resp.ok) return;
+      this.bridgeStatus = (await resp.json()) as DspsBridgeStatus;
+      const badge = this.overlay?.querySelector<HTMLElement>('[data-dsps-bridge]');
+      if (badge && this.bridgeStatus) {
+        badge.textContent = this.bridgeStatus.external_bridge_ready
+          ? `Rust + JAX dsps ${this.bridgeStatus.dsps_version ?? ''}`.trim()
+          : 'Rust Native Autodiff';
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  private async runModel(): Promise<void> {
+    const seq = ++this.runSeq;
+    this.setStatus('Evaluating Diffstar SFH(t), SSP convolution, and analytic gradients...');
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/dsps/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(this.state),
+      });
+      if (seq !== this.runSeq) return;
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({ error: resp.statusText }));
+        this.setStatus(`DSPS solver error: ${err.error ?? resp.statusText}`, true);
+        return;
+      }
+      const data = (await resp.json()) as DspsToolkitResult;
+      this.lastResult = data;
+      this.renderKpis(data);
+      this.renderPhotometryTable(data);
+      this.drawActiveChart();
+      this.setStatus(
+        `Completed in ${data.elapsed_ms.toFixed(1)} ms | t_obs = ${data.summary.t_obs_gyr.toFixed(2)} Gyr | d_L = ${data.summary.luminosity_distance_mpc.toFixed(1)} Mpc | ${data.photometry.length} filters`,
+      );
+    } catch (e) {
+      if (seq !== this.runSeq) return;
+      this.setStatus(`Network error running DSPS toolkit: ${String(e)}`, true);
+    }
+  }
+
+  private renderKpis(res: DspsToolkitResult): void {
+    const grid = this.overlay?.querySelector<HTMLElement>('[data-dsps-kpis]');
+    if (!grid) return;
+    const s = res.summary;
+    const items = [
+      { label: 'log₁₀(M* / M☉)', value: s.log10_mstar_surviving.toFixed(2) },
+      { label: 'SFR (M☉ yr⁻¹)', value: s.sfr_now_msun_yr < 0.01 ? s.sfr_now_msun_yr.toExponential(2) : s.sfr_now_msun_yr.toFixed(2) },
+      { label: 'log₁₀(sSFR / yr⁻¹)', value: s.log10_ssfr_yr.toFixed(2) },
+      { label: 'Mass-Wtd Age', value: `${s.mass_weighted_age_gyr.toFixed(2)} Gyr` },
+      { label: 'Dn4000 Break', value: s.dn4000.toFixed(2) },
+      { label: 'Rest U−V / V−J', value: `${s.u_minus_v_rest.toFixed(2)} / ${s.v_minus_j_rest.toFixed(2)}` },
+      { label: 'Dust Absorbed', value: `${(s.f_dust_absorbed * 100).toFixed(1)}%` },
+      { label: 'State', value: s.is_quenched ? 'Quenched' : 'Star-Forming' },
+    ];
+    grid.innerHTML = items
+      .map(
+        (it) =>
+          `<div class="dsps-kpi"><div class="dsps-kpi-label">${it.label}</div><div class="dsps-kpi-val">${it.value}</div></div>`,
+      )
+      .join('');
+  }
+
+  private renderPhotometryTable(res: DspsToolkitResult): void {
+    const tbody = this.overlay?.querySelector<HTMLElement>('[data-dsps-tbody]');
+    if (!tbody) return;
+    tbody.innerHTML = res.photometry
+      .map(
+        (ph) => `<tr>
+          <td>${ph.survey}</td>
+          <td>${ph.band_label}</td>
+          <td>${Math.round(ph.wave_eff_a)}</td>
+          <td>${ph.rest_ab_mag.toFixed(2)}</td>
+          <td>${ph.obs_ab_mag.toFixed(2)}</td>
+          <td>${ph.obs_flux_ujy < 0.01 ? ph.obs_flux_ujy.toExponential(2) : ph.obs_flux_ujy.toFixed(2)}</td>
+          <td>${ph.dm_obs_dlgm_crit.toFixed(3)}</td>
+          <td>${ph.dm_obs_dt_quench.toFixed(3)}</td>
+          <td>${ph.dm_obs_da_v.toFixed(3)}</td>
+        </tr>`,
+      )
+      .join('');
+  }
+
+  private drawActiveChart(): void {
+    if (!this.canvas || !this.lastResult) return;
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    const setup = prepareHiDpiCanvas(this.canvas, { minSize: 16 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
+    ctx.clearRect(0, 0, w, h);
+
+    const palette = isLight
+      ? {
+          bg: '#f8fafc',
+          grid: '#cbd5e1',
+          axis: '#334155',
+          text: '#0f172a',
+          muted: '#475569',
+          c1: '#0369a1',
+          c2: '#b45309',
+          c3: '#047857',
+          c4: '#7c3aed',
+        }
+      : {
+          bg: '#090f1d',
+          grid: 'rgba(148, 163, 184, 0.16)',
+          axis: '#94a3b8',
+          text: '#f1f5f9',
+          muted: '#94a3b8',
+          c1: '#38bdf8',
+          c2: '#fbbf24',
+          c3: '#34d399',
+          c4: '#c084fc',
+        };
+
+    ctx.fillStyle = palette.bg;
+    ctx.fillRect(0, 0, w, h);
+
+    const pad = { left: 62, right: 24, top: 28, bottom: 40 };
+    const pw = Math.max(40, w - pad.left - pad.right);
+    const ph = Math.max(40, h - pad.top - pad.bottom);
+
+    if (this.activeTab === 'sfh') {
+      this.drawSfhPlot(ctx, this.lastResult, pad, pw, ph, palette);
+    } else if (this.activeTab === 'sed') {
+      this.drawSedPlot(ctx, this.lastResult, pad, pw, ph, palette);
+    } else {
+      this.drawGradientPlot(ctx, this.lastResult, pad, pw, ph, palette);
+    }
+  }
+
+  private drawAxes(
+    ctx: CanvasRenderingContext2D,
+    pad: { left: number; right: number; top: number; bottom: number },
+    pw: number,
+    ph: number,
+    xMin: number,
+    xMax: number,
+    yMin: number,
+    yMax: number,
+    xLabel: string,
+    yLabel: string,
+    palette: { grid: string; axis: string; text: string; muted: string },
+  ): void {
+    ctx.strokeStyle = palette.grid;
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) {
+      const gx = pad.left + (i / 4) * pw;
+      const gy = pad.top + (i / 4) * ph;
+      ctx.beginPath();
+      ctx.moveTo(gx, pad.top);
+      ctx.lineTo(gx, pad.top + ph);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(pad.left, gy);
+      ctx.lineTo(pad.left + pw, gy);
+      ctx.stroke();
+
+      const xv = xMin + (i / 4) * (xMax - xMin);
+      const yv = yMax - (i / 4) * (yMax - yMin);
+      ctx.fillStyle = palette.muted;
+      ctx.font = '11px var(--font-mono)';
+      ctx.textAlign = 'center';
+      ctx.fillText(xv.toFixed(2), gx, pad.top + ph + 16);
+      ctx.textAlign = 'right';
+      ctx.fillText(yv.toFixed(2), pad.left - 8, gy + 4);
+    }
+
+    ctx.strokeStyle = palette.axis;
+    ctx.strokeRect(pad.left, pad.top, pw, ph);
+
+    ctx.fillStyle = palette.text;
+    ctx.font = '600 11.5px var(--font-sans)';
+    ctx.textAlign = 'center';
+    ctx.fillText(xLabel, pad.left + pw / 2, pad.top + ph + 33);
+
+    ctx.save();
+    ctx.translate(16, pad.top + ph / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillText(yLabel, 0, 0);
+    ctx.restore();
+  }
+
+  private drawSfhPlot(
+    ctx: CanvasRenderingContext2D,
+    res: DspsToolkitResult,
+    pad: { left: number; right: number; top: number; bottom: number },
+    pw: number,
+    ph: number,
+    palette: { grid: string; axis: string; text: string; muted: string; c1: string; c2: string; c3: string },
+  ): void {
+    const pts = res.sfh_profile;
+    if (pts.length < 2) return;
+    const xMin = 0;
+    const xMax = Math.max(res.summary.t_obs_gyr, 0.5);
+    const lgSfr = pts.map((p) => Math.log10(Math.max(p.sfr_msun_yr, 1e-4)));
+    const lgMs = pts.map((p) => Math.log10(Math.max(p.sfr_ms_msun_yr, 1e-4)));
+    const yMin = Math.min(-3.0, ...lgSfr, ...lgMs) - 0.2;
+    const yMax = Math.max(0.5, ...lgSfr, ...lgMs) + 0.3;
+
+    this.drawAxes(ctx, pad, pw, ph, xMin, xMax, yMin, yMax, 'Cosmic Time t (Gyr)', 'log₁₀(SFR / M☉ yr⁻¹)', palette);
+
+    const sx = (x: number) => pad.left + ((x - xMin) / (xMax - xMin)) * pw;
+    const sy = (y: number) => pad.top + ((yMax - y) / (yMax - yMin)) * ph;
+
+    // Main-sequence SFR (dashed)
+    ctx.save();
+    ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = palette.c2;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    pts.forEach((p, idx) => {
+      const px = sx(p.t_gyr);
+      const py = sy(lgMs[idx]);
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+    ctx.restore();
+
+    // Quenched / Actual SFR (solid)
+    ctx.strokeStyle = palette.c1;
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    pts.forEach((p, idx) => {
+      const px = sx(p.t_gyr);
+      const py = sy(lgSfr[idx]);
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+
+    // Quenching onset marker if within cosmic age
+    if (res.t_quench_gyr <= xMax) {
+      const qx = sx(res.t_quench_gyr);
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = palette.c3;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(qx, pad.top);
+      ctx.lineTo(qx, pad.top + ph);
+      ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = palette.c3;
+      ctx.font = '600 11px var(--font-sans)';
+      ctx.textAlign = 'left';
+      ctx.fillText(`t_quench = ${res.t_quench_gyr.toFixed(1)} Gyr`, Math.min(qx + 5, pad.left + pw - 110), pad.top + 16);
+    }
+
+    // Legend
+    ctx.font = '600 11px var(--font-sans)';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = palette.c1;
+    ctx.fillText('Actual SFH(t)', pad.left + 10, pad.top + 15);
+    ctx.fillStyle = palette.c2;
+    ctx.fillText('Main-Sequence SFR(t)', pad.left + 105, pad.top + 15);
+  }
+
+  private drawSedPlot(
+    ctx: CanvasRenderingContext2D,
+    res: DspsToolkitResult,
+    pad: { left: number; right: number; top: number; bottom: number },
+    pw: number,
+    ph: number,
+    palette: { grid: string; axis: string; text: string; muted: string; c1: string; c2: string; c3: string; c4: string },
+  ): void {
+    const pts = res.sed_profile;
+    if (pts.length < 2) return;
+    const xVals = pts.map((p) => Math.log10(p.wave_rest_a));
+    const xMin = xVals[0];
+    const xMax = xVals[xVals.length - 1];
+    const yAll = pts.flatMap((p) => [p.log10_lnu_intrinsic, p.log10_lnu_attenuated]);
+    const yMax = Math.max(...yAll) + 0.3;
+    const yMin = Math.max(yMax - 5.5, Math.min(...yAll) - 0.2);
+
+    this.drawAxes(
+      ctx,
+      pad,
+      pw,
+      ph,
+      xMin,
+      xMax,
+      yMin,
+      yMax,
+      'Rest-Frame log₁₀(λ / Å)',
+      'log₁₀(L_ν / erg s⁻¹ Hz⁻¹)',
+      palette,
+    );
+
+    const sx = (x: number) => pad.left + ((x - xMin) / (xMax - xMin)) * pw;
+    const sy = (y: number) => pad.top + ((yMax - Math.max(yMin, y)) / (yMax - yMin)) * ph;
+
+    // Intrinsic SED (dashed)
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = palette.c2;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    pts.forEach((p, idx) => {
+      const px = sx(xVals[idx]);
+      const py = sy(p.log10_lnu_intrinsic);
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+    ctx.restore();
+
+    // Dust-attenuated SED (solid)
+    ctx.strokeStyle = palette.c1;
+    ctx.lineWidth = 2.3;
+    ctx.beginPath();
+    pts.forEach((p, idx) => {
+      const px = sx(xVals[idx]);
+      const py = sy(p.log10_lnu_attenuated);
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+
+    // Overlay broadband photometry rest-frame wavelengths
+    const surveyColors: Record<string, string> = {
+      JWST: palette.c4,
+      HST: palette.c3,
+      SDSS: palette.c2,
+      LSST: palette.c1,
+    };
+    for (const phPt of res.photometry) {
+      const lgW = Math.log10(phPt.wave_eff_a);
+      if (lgW < xMin || lgW > xMax) continue;
+      // Convert rest AB magnitude back to log10(L_nu) for plotting on the same axis
+      const logLnu = -0.4 * (phPt.rest_ab_mag + 48.6) + Math.log10(4 * Math.PI) + 2 * Math.log10(3.08567758e19);
+      const px = sx(lgW);
+      const py = sy(logLnu);
+      ctx.fillStyle = surveyColors[phPt.survey] ?? palette.c1;
+      ctx.beginPath();
+      ctx.arc(px, py, 3.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.font = '600 11px var(--font-sans)';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = palette.c1;
+    ctx.fillText('Attenuated SED', pad.left + 10, pad.top + 15);
+    ctx.fillStyle = palette.c2;
+    ctx.fillText('Intrinsic (Dust-Free)', pad.left + 112, pad.top + 15);
+    ctx.fillStyle = palette.c4;
+    ctx.fillText('Broadband AB Filters', pad.left + 245, pad.top + 15);
+  }
+
+  private drawGradientPlot(
+    ctx: CanvasRenderingContext2D,
+    res: DspsToolkitResult,
+    pad: { left: number; right: number; top: number; bottom: number },
+    pw: number,
+    ph: number,
+    palette: { grid: string; axis: string; text: string; muted: string; c1: string; c2: string; c3: string },
+  ): void {
+    const pts = res.sed_profile;
+    if (pts.length < 2) return;
+    const xVals = pts.map((p) => Math.log10(p.wave_rest_a));
+    const xMin = xVals[0];
+    const xMax = xVals[xVals.length - 1];
+    const allG = pts.flatMap((p) => [
+      p.dlog10_lnu_dlgm_crit,
+      p.dlog10_lnu_dt_quench,
+      p.dlog10_lnu_da_v,
+    ]);
+    const yMin = Math.min(-0.5, ...allG) - 0.15;
+    const yMax = Math.max(0.5, ...allG) + 0.15;
+
+    this.drawAxes(
+      ctx,
+      pad,
+      pw,
+      ph,
+      xMin,
+      xMax,
+      yMin,
+      yMax,
+      'Rest-Frame log₁₀(λ / Å)',
+      '∂log₁₀(L_ν) / ∂θ (Analytic Autodiff)',
+      palette,
+    );
+
+    const sx = (x: number) => pad.left + ((x - xMin) / (xMax - xMin)) * pw;
+    const sy = (y: number) => pad.top + ((yMax - y) / (yMax - yMin)) * ph;
+
+    // Zero reference line
+    if (yMin < 0 && yMax > 0) {
+      const zy = sy(0);
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = palette.axis;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, zy);
+      ctx.lineTo(pad.left + pw, zy);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const series: Array<{ color: string; label: string; fn: (p: DspsSedPoint) => number }> = [
+      { color: palette.c1, label: '∂/∂lgM_crit', fn: (p) => p.dlog10_lnu_dlgm_crit },
+      { color: palette.c2, label: '∂/∂t_quench (Gyr⁻¹)', fn: (p) => p.dlog10_lnu_dt_quench },
+      { color: palette.c3, label: '∂/∂A_V (mag⁻¹)', fn: (p) => p.dlog10_lnu_da_v },
+    ];
+
+    series.forEach((s, sIdx) => {
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = 2.1;
+      ctx.beginPath();
+      pts.forEach((p, idx) => {
+        const px = sx(xVals[idx]);
+        const py = sy(s.fn(p));
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+      ctx.fillStyle = s.color;
+      ctx.font = '600 11px var(--font-sans)';
+      ctx.textAlign = 'left';
+      ctx.fillText(s.label, pad.left + 10 + sIdx * 135, pad.top + 15);
+    });
+  }
+}

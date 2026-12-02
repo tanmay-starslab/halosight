@@ -1028,6 +1028,7 @@ function bootstrap(): void {
   let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
   let openHaloxToolkit = (): void => {};
+  let openDspsToolkit = (_opts?: { preset?: string }): void => {};
   let openMsaexpToolkit = (_opts?: { popout?: boolean }): void => {};
   let openPyigmToolkit = (): void => {};
   let openPianistpyToolkit = (_opts?: { preset?: string }): void => {};
@@ -1593,6 +1594,15 @@ function bootstrap(): void {
     (m) =>
       new m.HaloxToolkitModal({
         onPopOut: () => popOutToolkit('halox'),
+      }),
+    lazyModalBase,
+  );
+  const dspsToolkitModal = createLazyModal(
+    'dspsToolkit',
+    () => import('./components/DspsToolkitModal'),
+    (m) =>
+      new m.DspsToolkitModal({
+        onPopOut: () => popOutToolkit('dsps'),
       }),
     lazyModalBase,
   );
@@ -3223,6 +3233,12 @@ function bootstrap(): void {
       case 'halox-jax':
         openHaloxToolkit();
         return true;
+      case 'dsps':
+      case 'dsps-toolkit':
+      case 'dsps-diffstar':
+      case 'diffstar':
+        openDspsToolkit();
+        return true;
       case 'msaexp':
       case 'msaexp-toolkit':
       case 'nirspec-msa':
@@ -4394,6 +4410,10 @@ function bootstrap(): void {
     void haloxToolkitModal.open();
   };
 
+  openDspsToolkit = (opts?: { preset?: string }) => {
+    void dspsToolkitModal.open(opts);
+  };
+
   openMsaexpToolkit = (opts?: { popout?: boolean }) => {
     void msaexpToolkitModal.open(opts);
   };
@@ -5487,6 +5507,7 @@ function bootstrap(): void {
       onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
       onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
       onOpenHaloxToolkit: () => openHaloxToolkit(),
+      onOpenDspsToolkit: () => openDspsToolkit(),
       onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
       onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
       onOpenThorToolkit: () => openThorToolkit(),
@@ -5598,6 +5619,7 @@ function bootstrap(): void {
     onOpenSwiftToolkit: () => openSwiftToolkit(),
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenHaloxToolkit: () => openHaloxToolkit(),
+    onOpenDspsToolkit: () => openDspsToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
     onOpenMsaexpToolkit: () => openMsaexpToolkit(),
     onOpenPyigmToolkit: () => openPyigmToolkit(),

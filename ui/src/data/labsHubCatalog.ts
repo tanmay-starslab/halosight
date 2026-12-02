@@ -41,6 +41,7 @@ export type LabHubActionKey =
   | 'onOpenSwiftToolkit'
   | 'onOpenHalotoolsToolkit'
   | 'onOpenHaloxToolkit'
+  | 'onOpenDspsToolkit'
   | 'onOpenGalpyToolkit'
   | 'onOpenMsaexpToolkit'
   | 'onOpenPyigmToolkit'
@@ -353,6 +354,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cosmology-exoplanets',
     icon: 'compare',
     keywords: ['halox', 'jax', 'autodiff', 'hmf', 'tinker08', 'tinker10', 'bias', 'concentration', 'diemer19', 'dutton14', 'sigma8', 'omega_m', 'sensitivity'],
+  },
+  {
+    id: 'dsps',
+    actionKey: 'onOpenDspsToolkit',
+    title: 'DSPS / Diffstar Differentiable SPS',
+    description: 'Differentiable Diffstar SFH(t), SSP convolution across Z(t), Calzetti/Charlot-Fall dust, JWST/HST/SDSS/LSST AB photometry, and analytic gradients.',
+    category: 'galaxy-ism',
+    icon: 'compare',
+    keywords: ['dsps', 'diffstar', 'sps', 'sed', 'sfh', 'jax', 'autodiff', 'calzetti', 'charlot-fall', 'dust', 'jwst', 'hst', 'sdss', 'lsst', 'photometry', 'quenching'],
   },
   {
     id: 'msaexp',

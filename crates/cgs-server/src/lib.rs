@@ -20,6 +20,7 @@ pub mod compare_api;
 pub mod cosmo_evo_api;
 pub mod cosmic_rays_api;
 pub mod dm_halos_api;
+pub mod dsps_toolkit_api;
 pub mod dust_pol_api;
 pub mod emcee_dynesty_api;
 pub mod enzo_grackle_api;
@@ -1565,6 +1566,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/halox/run",
             post(halox_toolkit_api::halox_run_handler),
+        )
+        // External Astronomy Toolkits: DSPS / Diffstar Differentiable SPS & SFH Studio (ArgonneCPAC/dsps)
+        .route(
+            "/api/toolkits/dsps/status",
+            get(dsps_toolkit_api::dsps_status_handler),
+        )
+        .route(
+            "/api/toolkits/dsps/run",
+            post(dsps_toolkit_api::dsps_run_handler),
         )
         // External Astronomy Toolkits: galpy / gala Galactic Potential & Action-Angle Studio
         .route(
