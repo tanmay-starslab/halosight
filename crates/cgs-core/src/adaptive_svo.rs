@@ -2853,6 +2853,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         }
     }
 
@@ -3085,6 +3086,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
 
         let svo = AdaptiveSvo::build(

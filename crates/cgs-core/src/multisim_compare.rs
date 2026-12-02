@@ -1234,6 +1234,7 @@ pub fn synthesize_suite_snapshot(spec: &SimTargetSpec) -> (GasSnapshot, Resolved
         dust_msun: Vec::new(),
         stars: None,
         black_holes: None,
+        element_abundances: None,
     };
 
     let meta = ResolvedSimMeta {

@@ -46,6 +46,49 @@ const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, MsaexpBridgeStatus)>>> = OnceLock::new();
 
+/// Parsed 1D JWST NIRSpec spectrum `(wave_um, flux_ujy, err_ujy)`.
+pub type JwstSpectrum1D = (Vec<f64>, Vec<f64>, Vec<f64>);
+
+/// Parse a JWST NIRSpec `x1d.fits` (`EXTRACT1D`) or `msaexp` `*_spec.fits` (`SPEC1D`)
+/// binary FITS (or `.fits.gz`) payload into `(wave_um, flux_ujy, err_ujy)` vectors
+/// ready for `msaexp_toolkit` template fitting.
+pub fn parse_jwst_fits_spectrum(raw_bytes: &[u8]) -> Result<JwstSpectrum1D, String> {
+    let parsed = crate::voigt_fit::parse_observed_spectrum(raw_bytes, Some("jwst_spec.fits"), None, None, None)?;
+    let n = parsed.wave_obs_a.len().min(parsed.flux_raw.len());
+    if n < MIN_CUSTOM_POINTS {
+        return Err(format!(
+            "JWST FITS spectrum has only {n} pixels (minimum {MIN_CUSTOM_POINTS})"
+        ));
+    }
+    let mut wave_um = Vec::with_capacity(n);
+    let mut flux_ujy = Vec::with_capacity(n);
+    let mut err_ujy = Vec::with_capacity(n);
+    for i in 0..n {
+        let lam_a = parsed.wave_obs_a[i];
+        let lam_um = lam_a * 1.0e-4;
+        // Convert f_lambda [erg/s/cm^2/A] -> f_nu [uJy]: f_nu_ujy = f_lam * lam_A^2 / 2.99792458e-11
+        let flam = parsed.flux_raw[i];
+        let f_ujy = flam * (lam_a * lam_a) / 2.997_924_58e-11;
+        let e_raw = parsed.flux_err.get(i).copied().unwrap_or(0.05);
+        let e_ujy = if e_raw >= crate::voigt_fit::MASKED_FLUX_ERR * 0.5 {
+            1.0e6
+        } else {
+            (e_raw * parsed.continuum.get(i).copied().unwrap_or(1.0).abs())
+                * (lam_a * lam_a)
+                / 2.997_924_58e-11
+        };
+        if lam_um.is_finite() && f_ujy.is_finite() && e_ujy.is_finite() {
+            wave_um.push(lam_um);
+            flux_ujy.push(f_ujy);
+            err_ujy.push(e_ujy.max(1e-12));
+        }
+    }
+    if wave_um.len() < MIN_CUSTOM_POINTS {
+        return Err("JWST FITS spectrum yielded too few finite pixels".into());
+    }
+    Ok((wave_um, flux_ujy, err_ujy))
+}
+
 /// JWST NIRSpec MSA disperser / filter combination.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -1955,6 +1955,7 @@ mod tests {
             },
             stars: Some(stars.clone()),
             black_holes: None,
+            element_abundances: None,
         };
 
         let expected_tau_v_tot = 5.85 * sigma_dust_msun_pc2; // 0.585

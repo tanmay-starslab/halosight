@@ -1853,6 +1853,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         }
     }
 
@@ -2059,6 +2060,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
 
         let index = SpatialIndex::build(&snap);
@@ -2237,6 +2239,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
 
         let index = SpatialIndex::build(&snap);
@@ -2343,6 +2346,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
 
         let index = SpatialIndex::build(&snap);
@@ -2463,6 +2467,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
         let index = SpatialIndex::build(&snap);
         let off = RaySpec {
@@ -2589,6 +2594,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
 
         let index = SpatialIndex::build(&snap);
@@ -2998,6 +3004,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
 
         let index = SpatialIndex::build(&snap);
@@ -3138,6 +3145,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
 
         let index = SpatialIndex::build(&snap);

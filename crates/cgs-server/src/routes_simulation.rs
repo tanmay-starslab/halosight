@@ -1000,6 +1000,7 @@ fn fits_cube_to_gas_snapshot(
         dust_msun: Vec::new(),
         stars: None,
         black_holes: None,
+        element_abundances: None,
     }
 }
 

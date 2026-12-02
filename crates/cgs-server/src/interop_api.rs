@@ -814,6 +814,7 @@ pub async fn volume_push_raw_handler(
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
 
         let open_resp = state_clone.load_snapshot_blocking(snapshot, source.clone());

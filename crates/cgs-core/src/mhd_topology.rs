@@ -627,6 +627,7 @@ pub fn generate_demo_mhd_dynamo(num_cells: usize) -> GasSnapshot {
         dust_msun: Vec::new(),
         stars: None,
         black_holes: None,
+        element_abundances: None,
     }
 }
 
@@ -768,6 +769,7 @@ pub fn generate_demo_mhd_cluster(num_cells: usize) -> GasSnapshot {
         dust_msun: Vec::new(),
         stars: None,
         black_holes: None,
+        element_abundances: None,
     }
 }
 

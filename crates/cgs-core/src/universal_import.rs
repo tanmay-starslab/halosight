@@ -3931,6 +3931,7 @@ pub fn convert_to_gas_snapshot(
         dust_msun: Vec::new(),
         stars,
         black_holes: None,
+        element_abundances: None,
     };
 
     let diagnostics = ImportDiagnostics {

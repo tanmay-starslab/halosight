@@ -22,8 +22,28 @@ use std::time::Instant;
 
 const C_KMS: f64 = 299_792.458;
 const HA_REST_A: f64 = 6562.801;
+const HA_REST_VAC_A: f64 = 6564.614;
 const NII_REST_A: f64 = 6583.45;
 const FWHM_OVER_SIGMA: f64 = 2.354_820_045_030_949_3;
+
+/// Convert air wavelength `lambda_air_a` [Angstrom] to vacuum wavelength [Angstrom]
+/// using the IAU standard Morton (2000, ApJS 130, 403) / Birch & Downs (1994) refractive index
+/// formula. Eliminates the ~+82.7 km/s systematic velocity bias at H-alpha when comparing
+/// MUSE/KCWI `CTYPE3 = 'AWAV'` cubes against vacuum `RESTWAV`.
+/// Below 2000 A (vacuum UV), returns the input unchanged.
+#[inline]
+pub fn air_to_vacuum_angstrom(lambda_air_a: f64) -> f64 {
+    if !lambda_air_a.is_finite() || lambda_air_a < 2000.0 {
+        return lambda_air_a;
+    }
+    let mut lam_vac = lambda_air_a;
+    for _ in 0..3 {
+        let s2 = (1.0e4 / lam_vac).powi(2);
+        let n_air = 1.0 + 0.000_083_425_4 + 0.024_061_47 / (130.0 - s2) + 0.000_159_98 / (38.9 - s2);
+        lam_vac = lambda_air_a * n_air;
+    }
+    lam_vac
+}
 
 /// Derived spectral axis for a 3D IFU / radio datacube.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,7 +291,15 @@ impl IfuCube {
             object: "MUSE / iMaNGA Spiral Disk (H-alpha + [N II])".to_string(),
             telescope: "VLT-MUSE (Synthetic)".to_string(),
             rest_freq_hz: None,
-            rest_wav_m: Some(HA_REST_A * 1e-10),
+            rest_wav_m: Some(HA_REST_VAC_A * 1e-10),
+            cd_matrix: [
+                [-0.2 / 3600.0, 0.0, 0.0],
+                [0.0, 0.2 / 3600.0, 0.0],
+                [0.0, 0.0, dlam_a],
+            ],
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
         };
 
         let spectral_axis = derive_spectral_axis(&cube);
@@ -514,6 +542,7 @@ impl IfuCube {
         const MOMENT_STRIP: usize = 256;
         let stride_z = nx * ny;
         let data = &self.cube.data;
+        let dq_data = self.cube.dq_data.as_deref();
         let v_axis = &self.spectral_axis.velocity_kms;
         let pix_thresh = clip * self.rms_noise;
         let min_m0 = if clip > 0.0 {
@@ -608,8 +637,12 @@ impl IfuCube {
 
                 for (c_idx, &v_ch) in v_axis.iter().enumerate().take(c1 + 1).skip(c0) {
                     let row = &data[c_idx * stride_z + xy0..c_idx * stride_z + xy0 + w];
+                    let dq_row = dq_data.map(|dq| &dq[c_idx * stride_z + xy0..c_idx * stride_z + xy0 + w]);
                     if clip <= 0.0 {
                         for k in 0..w {
+                            if dq_row.is_some_and(|r| r[k] != 0) {
+                                continue;
+                            }
                             let val = row[k] as f64;
                             if !val.is_finite() {
                                 continue;
@@ -630,6 +663,9 @@ impl IfuCube {
                         }
                     } else {
                         for k in 0..w {
+                            if dq_row.is_some_and(|r| r[k] != 0) {
+                                continue;
+                            }
                             let val = row[k] as f64;
                             if !val.is_finite() {
                                 continue;
@@ -1080,29 +1116,50 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
     }
 
     if ctype_u.starts_with("WAVE") || ctype_u.starts_with("AWAV") {
+        let is_air = ctype_u.starts_with("AWAV");
         let to_angstrom = match cunit_l.as_str() {
-            "m" | "meter" | "meters" => 1e10,
+            "m" | "meter" | "meters" | "metre" | "metres" => 1e10,
             "cm" => 1e8,
             "mm" => 1e7,
-            "um" | "micron" | "microns" => 1e4,
-            "nm" => 10.0,
+            "um" | "µm" | "μm" | "micron" | "microns" | "micrometer" | "micrometers" => 1e4,
+            "nm" | "nanometer" | "nanometers" => 10.0,
             "a" | "angstrom" | "angstroms" | "aa" => 1.0,
             _ => {
                 // Heuristic: wavelength in meters is ~1e-7..1e-5, in Angstrom is ~1000..10000
-                if crval3.abs() > 0.0 && crval3.abs() < 1e-2 {
+                let probe = cube
+                    .wcs_tab_wave
+                    .as_ref()
+                    .and_then(|t| t.first().copied())
+                    .unwrap_or(crval3);
+                if probe.abs() > 0.0 && probe.abs() < 1e-2 {
                     1e10
                 } else {
                     1.0
                 }
             }
         };
-        let wavelength_a: Vec<f64> = (0..nspec).map(|k| raw_coord(k) * to_angstrom).collect();
+        let mut wavelength_a: Vec<f64> = if let Some(ref tab) = cube.wcs_tab_wave {
+            if tab.len() == nspec {
+                tab.iter().map(|&v| v * to_angstrom).collect()
+            } else {
+                (0..nspec).map(|k| raw_coord(k) * to_angstrom).collect()
+            }
+        } else {
+            (0..nspec).map(|k| raw_coord(k) * to_angstrom).collect()
+        };
+        // Convert AWAV (air wavelengths, e.g. MUSE & KCWI) to vacuum frame via IAU Morton (2000)
+        // so velocity comparisons against FITS standard vacuum RESTWAV have zero +82.7 km/s bias.
+        if is_air {
+            for lam in &mut wavelength_a {
+                *lam = air_to_vacuum_angstrom(*lam);
+            }
+        }
         let lam_ref = rest_wav_a.unwrap_or_else(|| {
             let mid = wavelength_a[nspec / 2];
             if mid.is_finite() && mid > 0.0 {
                 mid
             } else {
-                HA_REST_A
+                HA_REST_VAC_A
             }
         });
         rest_wav_a = Some(lam_ref);
@@ -1218,7 +1275,8 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
     }
 }
 
-/// Robust MAD-based noise estimate (`1.4826 * MAD`) sampled from edge channels or full cube.
+/// Robust MAD-based noise estimate (`1.4826 * MAD`) sampled from edge channels or full cube,
+/// preferring companion `ERR`/`STAT` HDU median uncertainty when present and skipping `DQ != 0`.
 fn estimate_cube_rms(cube: &FitsCube3D) -> f64 {
     let nx = cube.nx;
     let ny = cube.ny;
@@ -1229,6 +1287,27 @@ fn estimate_cube_rms(cube: &FitsCube3D) -> f64 {
         return 0.0;
     }
 
+    if let Some(ref err_data) = cube.err_data {
+        if err_data.len() == total_voxels {
+            let step = (total_voxels / 4096).max(1);
+            let mut errs: Vec<f64> = Vec::with_capacity(4096);
+            let dq = cube.dq_data.as_deref();
+            for i in (0..total_voxels).step_by(step) {
+                if dq.is_some_and(|d| d[i] != 0) {
+                    continue;
+                }
+                let e = err_data[i] as f64;
+                if e.is_finite() && e > 0.0 {
+                    errs.push(e);
+                }
+            }
+            if errs.len() >= 4 {
+                errs.sort_by(|a, b| a.total_cmp(b));
+                return errs[errs.len() / 2];
+            }
+        }
+    }
+
     let mut sample: Vec<f64> = Vec::with_capacity(4096);
     // Prefer first & last 2 channels (line-free wings) when nz >= 6
     let edge_channels: Vec<usize> = if nz >= 6 {
@@ -1237,11 +1316,16 @@ fn estimate_cube_rms(cube: &FitsCube3D) -> f64 {
         (0..nz).collect()
     };
     let step = (stride_z.saturating_mul(edge_channels.len()) / 4096).max(1);
+    let dq = cube.dq_data.as_deref();
     let mut counter = 0usize;
     for &ch in &edge_channels {
         let off = ch * stride_z;
         for xy in 0..stride_z {
             if counter.is_multiple_of(step) {
+                if dq.is_some_and(|d| d[off + xy] != 0) {
+                    counter += 1;
+                    continue;
+                }
                 let v = cube.data[off + xy] as f64;
                 if v.is_finite() {
                     sample.push(v);
@@ -1356,6 +1440,10 @@ mod tests {
             telescope: "UNIT-TEST".to_string(),
             rest_freq_hz: None,
             rest_wav_m: None,
+            cd_matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
         };
 
         let ifu = IfuCube::from_fits_cube(cube, "Synthetic-Gaussian-Disk".into(), "test".into());
@@ -1459,6 +1547,10 @@ mod tests {
             telescope: "UNIT".to_string(),
             rest_freq_hz: None,
             rest_wav_m: None,
+            cd_matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
             vmin: 1.0,
             vmax: 1.0,
             finite_count: 4,
@@ -1507,6 +1599,10 @@ mod tests {
             telescope: "UNIT".to_string(),
             rest_freq_hz: None,
             rest_wav_m: None,
+            cd_matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
             vmin: 1.0,
             vmax: 1.0,
             finite_count: 4,
@@ -1562,6 +1658,10 @@ mod tests {
             telescope: "UNIT".into(),
             rest_freq_hz: None,
             rest_wav_m: Some(0.0),
+            cd_matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
             vmin: 2.0,
             vmax: 2.0,
             finite_count: 4,
@@ -1614,6 +1714,10 @@ mod tests {
                     telescope: "UNIT".into(),
                     rest_freq_hz: bad_rest,
                     rest_wav_m: Some(0.0),
+                    cd_matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    err_data: None,
+                    dq_data: None,
+                    wcs_tab_wave: None,
                     vmin: 1.0,
                     vmax: 1.0,
                     finite_count: 4,
@@ -1669,6 +1773,10 @@ mod tests {
             telescope: "UNIT".into(),
             rest_freq_hz: None,
             rest_wav_m: None,
+            cd_matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
             vmin: -0.2,
             vmax: 8.0,
             finite_count: stride_z * nz,
@@ -1788,6 +1896,10 @@ mod tests {
             telescope: "UNIT".into(),
             rest_freq_hz: None,
             rest_wav_m: None,
+            cd_matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
             vmin: 0.0,
             vmax: 4.0,
             finite_count: stride_z * nz,
@@ -1838,6 +1950,10 @@ mod tests {
             telescope: "VLA".into(),
             rest_freq_hz: Some(1.420405752e9),
             rest_wav_m: None,
+            cd_matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
         };
 
         // Direct derive_spectral_axis on un-transposed cube detects axis 0
@@ -1878,6 +1994,10 @@ mod tests {
             telescope: "Chandra".into(),
             rest_freq_hz: Some(f_rest_hz),
             rest_wav_m: None,
+            cd_matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
         };
         let ener_ifu = IfuCube::from_fits_cube(ener_cube, "Xray".into(), "test".into());
         assert_eq!(ener_ifu.cube.nz, 3);
@@ -1908,6 +2028,10 @@ mod tests {
             telescope: "JWST".into(),
             rest_freq_hz: None,
             rest_wav_m: Some(1.0e-6), // 1 micron = 10000 cm-1
+            cd_matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
         };
         let wavn_ifu = IfuCube::from_fits_cube(wavn_cube, "IR".into(), "test".into());
         assert_eq!(wavn_ifu.cube.nz, 3);

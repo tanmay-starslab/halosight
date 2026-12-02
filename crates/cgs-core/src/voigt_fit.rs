@@ -3037,9 +3037,18 @@ fn finalize_parsed_spectrum(
     })
 }
 
+/// Large sentinel error assigned to masked pixels (`DQ_WGT <= 0` or flagged `DQ` bits)
+/// so they contribute zero inverse-variance weight to continuum/Voigt fits.
+pub const MASKED_FLUX_ERR: f64 = 1.0e6;
+/// Maximum decompressed size for `.fits.gz` 1D spectrum payloads (64 MiB).
+const MAX_GZIP_SPECTRUM_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum number of extension HDUs scanned in a multi-extension FITS spectrum (supports JWST MSA).
+const MAX_SPECTRUM_MEF_HDUS: usize = 256;
+
 /// Pure-Rust FITS header card parser helper for 1D spectra (`NAXIS=1`, `NAXIS=2`, and `BINTABLE`).
 struct SimpleFitsHduHeader {
     xtension: String,
+    extname: String,
     bitpix: i32,
     naxis: usize,
     naxis1: usize,
@@ -3053,13 +3062,22 @@ struct SimpleFitsHduHeader {
     cdelt1: Option<f64>,
     crpix1: Option<f64>,
     ctype1: String,
+    cunit1: String,
     object: String,
     ion: String,
     lamrest: Option<f64>,
     redshift: Option<f64>,
     resolv: Option<f64>,
+    sdqflags: Option<u32>,
+    instrume: String,
+    opt_elem: String,
+    cenwave: Option<f64>,
+    life_adj: Option<i32>,
     ttype: Vec<String>,
     tform: Vec<String>,
+    tunit: Vec<String>,
+    tscal: Vec<f64>,
+    tzero: Vec<f64>,
     header_bytes: usize,
 }
 
@@ -3101,6 +3119,7 @@ fn parse_hdu_header(bytes: &[u8], offset: usize) -> Result<SimpleFitsHduHeader, 
     }
     let mut hdr = SimpleFitsHduHeader {
         xtension: String::new(),
+        extname: String::new(),
         bitpix: 8,
         naxis: 0,
         naxis1: 0,
@@ -3114,13 +3133,22 @@ fn parse_hdu_header(bytes: &[u8], offset: usize) -> Result<SimpleFitsHduHeader, 
         cdelt1: None,
         crpix1: None,
         ctype1: String::new(),
+        cunit1: String::new(),
         object: String::new(),
         ion: String::new(),
         lamrest: None,
         redshift: None,
         resolv: None,
+        sdqflags: None,
+        instrume: String::new(),
+        opt_elem: String::new(),
+        cenwave: None,
+        life_adj: None,
         ttype: Vec::new(),
         tform: Vec::new(),
+        tunit: Vec::new(),
+        tscal: Vec::new(),
+        tzero: Vec::new(),
         header_bytes: 0,
     };
 
@@ -3148,6 +3176,7 @@ fn parse_hdu_header(bytes: &[u8], offset: usize) -> Result<SimpleFitsHduHeader, 
             };
             match key {
                 "XTENSION" => hdr.xtension = parse_card_str_val(val),
+                "EXTNAME" => hdr.extname = parse_card_str_val(val),
                 "BITPIX" => hdr.bitpix = parse_card_f64_val(val).unwrap_or(8.0) as i32,
                 "NAXIS" => hdr.naxis = parse_card_f64_val(val).unwrap_or(0.0).max(0.0) as usize,
                 "NAXIS1" => hdr.naxis1 = parse_card_f64_val(val).unwrap_or(0.0).max(0.0) as usize,
@@ -3173,11 +3202,25 @@ fn parse_hdu_header(bytes: &[u8], offset: usize) -> Result<SimpleFitsHduHeader, 
                 }
                 "CRPIX1" => hdr.crpix1 = parse_card_f64_val(val),
                 "CTYPE1" => hdr.ctype1 = parse_card_str_val(val),
+                "CUNIT1" => hdr.cunit1 = parse_card_str_val(val),
                 "OBJECT" => hdr.object = parse_card_str_val(val),
                 "ION" => hdr.ion = parse_card_str_val(val),
                 "LAMREST" => hdr.lamrest = parse_card_f64_val(val),
                 "REDSHIFT" => hdr.redshift = parse_card_f64_val(val),
                 "RESOLV" => hdr.resolv = parse_card_f64_val(val),
+                "SDQFLAGS" => {
+                    hdr.sdqflags = parse_card_f64_val(val)
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .map(|v| v as u32)
+                }
+                "INSTRUME" => hdr.instrume = parse_card_str_val(val),
+                "OPT_ELEM" => hdr.opt_elem = parse_card_str_val(val),
+                "CENWAVE" => hdr.cenwave = parse_card_f64_val(val),
+                "LIFE_ADJ" => {
+                    hdr.life_adj = parse_card_f64_val(val)
+                        .filter(|v| v.is_finite())
+                        .map(|v| v as i32)
+                }
                 _ => {
                     if let Some(rest) = key.strip_prefix("TTYPE") {
                         if let Ok(idx) = rest.parse::<usize>() {
@@ -3195,6 +3238,37 @@ fn parse_hdu_header(bytes: &[u8], offset: usize) -> Result<SimpleFitsHduHeader, 
                                     hdr.tform.resize(idx, String::new());
                                 }
                                 hdr.tform[idx - 1] = parse_card_str_val(val).to_ascii_uppercase();
+                            }
+                        }
+                    } else if let Some(rest) = key.strip_prefix("TUNIT") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if (1..=MAX_FITS_TFIELDS).contains(&idx) {
+                                if hdr.tunit.len() < idx {
+                                    hdr.tunit.resize(idx, String::new());
+                                }
+                                hdr.tunit[idx - 1] = parse_card_str_val(val);
+                            }
+                        }
+                    } else if let Some(rest) = key.strip_prefix("TSCAL") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if (1..=MAX_FITS_TFIELDS).contains(&idx) {
+                                if hdr.tscal.len() < idx {
+                                    hdr.tscal.resize(idx, 1.0);
+                                }
+                                if let Some(v) = parse_card_f64_val(val) {
+                                    hdr.tscal[idx - 1] = v;
+                                }
+                            }
+                        }
+                    } else if let Some(rest) = key.strip_prefix("TZERO") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if (1..=MAX_FITS_TFIELDS).contains(&idx) {
+                                if hdr.tzero.len() < idx {
+                                    hdr.tzero.resize(idx, 0.0);
+                                }
+                                if let Some(v) = parse_card_f64_val(val) {
+                                    hdr.tzero[idx - 1] = v;
+                                }
                             }
                         }
                     }
@@ -3244,26 +3318,70 @@ fn decode_fits_array(raw: &[u8], bitpix: i32, bscale: f64, bzero: f64) -> Result
     Ok(out)
 }
 
-fn parse_tform(tform: &str) -> (usize, char, usize) {
+/// FITS 4.0 Table 18 BINTABLE TFORM parser returning `(repeat, code, elem_bytes, col_bytes)`.
+/// Handles bit arrays (`X` = ceil(r/8)), complex (`C`, `M`), and variable-length descriptors
+/// (`P` = 8, `Q` = 16). Returns `None` on unrecognized TFORM codes so callers fail closed
+/// instead of silently corrupting subsequent column offsets.
+fn parse_tform(tform: &str) -> Option<(usize, char, usize, usize)> {
     let s = tform.trim();
-    let code_pos = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(0);
+    if s.is_empty() {
+        return None;
+    }
+    let code_pos = s.find(|c: char| c.is_ascii_alphabetic())?;
     let repeat: usize = if code_pos == 0 {
         1
     } else {
-        s[..code_pos].parse::<usize>().unwrap_or(1)
+        s[..code_pos].parse::<usize>().ok()?
     };
-    let code = s.as_bytes().get(code_pos).copied().unwrap_or(b'B') as char;
-    let elem_bytes = match code {
-        'L' | 'B' | 'A' => 1,
-        'I' => 2,
-        'J' | 'E' => 4,
-        'K' | 'D' | 'C' => 8,
-        'M' => 16,
-        _ => 1,
+    let code = s.as_bytes()[code_pos].to_ascii_uppercase() as char;
+    let (elem_bytes, col_bytes) = match code {
+        'L' | 'B' | 'A' => (1usize, repeat),
+        'X' => (0usize, repeat.div_ceil(8)),
+        'I' => (2usize, repeat.checked_mul(2)?),
+        'J' | 'E' => (4usize, repeat.checked_mul(4)?),
+        'K' | 'D' | 'C' => (8usize, repeat.checked_mul(8)?),
+        'P' => (8usize, repeat.checked_mul(8)?),
+        'M' | 'Q' => (16usize, repeat.checked_mul(16)?),
+        _ => return None,
     };
-    (repeat, code, elem_bytes)
+    Some((repeat, code, elem_bytes, col_bytes))
 }
 
+/// Convert a FITS `CUNIT1` or `TUNITn` wavelength unit string into multiplicative factor to Angstroms.
+pub(crate) fn fits_wave_unit_to_angstrom(unit: &str) -> f64 {
+    match unit.trim().to_ascii_lowercase().as_str() {
+        "m" | "meter" | "meters" | "metre" | "metres" => 1.0e10,
+        "um" | "µm" | "μm" | "micron" | "microns" | "micrometer" | "micrometers" | "micrometre"
+        | "micrometres" => 1.0e4,
+        "nm" | "nanometer" | "nanometers" | "nanometre" | "nanometres" => 10.0,
+        _ => 1.0,
+    }
+}
+
+/// Return multiplicative scale from flux density unit `TUNITn` to `Jy` when the column is
+/// stored in flux-per-frequency (`Jy`, `mJy`, `uJy`, `nJy`); returns `None` for `f_lambda` or unknown.
+pub(crate) fn fits_flux_unit_to_jy(unit: &str) -> Option<f64> {
+    match unit.trim().to_ascii_lowercase().as_str() {
+        "jy" | "jansky" => Some(1.0),
+        "mjy" | "millijansky" => Some(1.0e-3),
+        "ujy" | "µjy" | "μjy" | "microjansky" => Some(1.0e-6),
+        "njy" | "nanojansky" => Some(1.0e-9),
+        _ => None,
+    }
+}
+
+/// Convert `f_nu [Jy]` at wavelength `lambda_a [Angstrom]` to `f_lambda [erg s^-1 cm^-2 A^-1]`.
+/// Exact relation: `f_lam = (c / lambda^2) * f_nu = 2.99792458e-5 * f_nu_jy / lambda_A^2`.
+#[inline]
+pub(crate) fn jy_to_flam(f_nu_jy: f64, lambda_a: f64) -> f64 {
+    if lambda_a.is_finite() && lambda_a > 0.0 {
+        2.997_924_58e-5 * f_nu_jy / (lambda_a * lambda_a)
+    } else {
+        f_nu_jy
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn read_bintable_col_f64(
     table_bytes: &[u8],
     row_stride: usize,
@@ -3272,10 +3390,12 @@ fn read_bintable_col_f64(
     repeat: usize,
     code: char,
     elem_bytes: usize,
+    tscal: f64,
+    tzero: f64,
 ) -> Vec<f64> {
     let mut out = Vec::new();
     let decode_one = |slice: &[u8]| -> f64 {
-        match code {
+        let raw = match code {
             'E' if slice.len() >= 4 => {
                 f32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as f64
             }
@@ -3289,40 +3409,32 @@ fn read_bintable_col_f64(
             'K' if slice.len() >= 8 => i64::from_be_bytes([
                 slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
             ]) as f64,
+            'B' if !slice.is_empty() => slice[0] as f64,
             _ => 0.0,
-        }
+        };
+        raw * tscal + tzero
     };
 
-    if elem_bytes == 0 || col_offset >= table_bytes.len() {
+    if elem_bytes == 0 || row_stride == 0 || col_offset >= table_bytes.len() {
         return out;
     }
 
-    if repeat > 1 && n_rows >= 1 {
-        // HST/COS x1d style: vector array stored inside row 0
-        let base = col_offset;
+    // Iterate over ALL n_rows (crucial for multi-row HST/COS x1d/x1dsum BINTABLEs where
+    // row 0 = FUVA and row 1 = FUVB, each carrying 16384-element vector columns).
+    for r in 0..n_rows {
+        let Some(row_base) = r
+            .checked_mul(row_stride)
+            .and_then(|off| off.checked_add(col_offset))
+        else {
+            break;
+        };
+        if row_base >= table_bytes.len() {
+            break;
+        }
         for k in 0..repeat {
             let Some(p) = k
                 .checked_mul(elem_bytes)
-                .and_then(|off| base.checked_add(off))
-            else {
-                break;
-            };
-            let Some(end) = p.checked_add(elem_bytes) else {
-                break;
-            };
-            if end > table_bytes.len() {
-                break;
-            }
-            out.push(decode_one(&table_bytes[p..end]));
-        }
-    } else {
-        if row_stride == 0 {
-            return out;
-        }
-        for r in 0..n_rows {
-            let Some(p) = r
-                .checked_mul(row_stride)
-                .and_then(|off| off.checked_add(col_offset))
+                .and_then(|off| row_base.checked_add(off))
             else {
                 break;
             };
@@ -3384,10 +3496,13 @@ pub fn parse_fits_1d_spectrum(
         .header_bytes
         .checked_add(primary_data_padded)
         .ok_or_else(|| "FITS primary HDU offset overflow".to_string())?;
+    let mut hdu_scanned = 0usize;
     while offset
         .checked_add(FITS_BLOCK_BYTES)
         .is_some_and(|end| end <= bytes.len())
+        && hdu_scanned < MAX_SPECTRUM_MEF_HDUS
     {
+        hdu_scanned += 1;
         let Ok(ext) = parse_hdu_header(bytes, offset) else {
             break;
         };
@@ -3429,33 +3544,74 @@ pub fn parse_fits_1d_spectrum(
             hdr_z = hdr_z.or(ext.redshift);
             hdr_r = hdr_r.or(ext.resolv);
 
-            // Compute byte offsets for each column
+            // Compute exact FITS 4.0 Table 18 byte offsets for each column (fail closed on unknown TFORM)
             let mut offsets = Vec::with_capacity(ext.tfields);
             let mut specs = Vec::with_capacity(ext.tfields);
             let mut cur = 0usize;
+            let mut layout_ok = true;
             for c in 0..ext.tfields {
-                let tf = ext.tform.get(c).map(String::as_str).unwrap_or("1E");
-                let (rep, code, eb) = parse_tform(tf);
+                let tf = ext.tform.get(c).map(String::as_str).unwrap_or("");
+                let Some((rep, code, eb, col_bytes)) = parse_tform(tf) else {
+                    layout_ok = false;
+                    break;
+                };
                 offsets.push(cur);
                 specs.push((rep, code, eb));
-                let col_bytes = rep
-                    .checked_mul(eb)
-                    .ok_or_else(|| "FITS BINTABLE column byte width overflow".to_string())?;
-                cur = cur
-                    .checked_add(col_bytes)
-                    .ok_or_else(|| "FITS BINTABLE row offset overflow".to_string())?;
+                let Some(next_cur) = cur.checked_add(col_bytes) else {
+                    layout_ok = false;
+                    break;
+                };
+                if next_cur > ext.naxis1 {
+                    layout_ok = false;
+                    break;
+                }
+                cur = next_cur;
             }
-            let find_col = |needles: &[&str]| -> Option<usize> {
+            if !layout_ok {
+                let ext_data_padded = ext_data_raw
+                    .div_ceil(FITS_BLOCK_BYTES)
+                    .checked_mul(FITS_BLOCK_BYTES)
+                    .ok_or_else(|| "FITS extension HDU padded byte size overflow".to_string())?;
+                let next_offset = ext_data_start
+                    .checked_add(ext_data_padded)
+                    .ok_or_else(|| "FITS extension HDU next offset overflow".to_string())?;
+                if next_offset <= offset {
+                    return Err("FITS extension HDU offset failed to advance".into());
+                }
+                offset = next_offset;
+                continue;
+            }
+            let find_col_exact_then_substr = |exact: &[&str], substr: &[&str]| -> Option<usize> {
                 ext.ttype
                     .iter()
                     .take(ext.tfields)
-                    .position(|name| needles.iter().any(|nd| name.contains(nd)))
+                    .position(|name| exact.iter().any(|e| name == e))
+                    .or_else(|| {
+                        ext.ttype
+                            .iter()
+                            .take(ext.tfields)
+                            .position(|name| substr.iter().any(|nd| name.contains(nd)))
+                    })
             };
-            let vel_c = find_col(&["vel", "v_kms"]);
-            let wave_c = find_col(&["wave", "lam"]);
-            let flux_c = find_col(&["flux", "spec", "fnorm"]).unwrap_or(1.min(ext.tfields - 1));
-            let err_c = find_col(&["err", "sigma", "unc"]);
-            let cont_c = find_col(&["cont"]);
+            // Note: do NOT substring-match "vel" because "wavelength" contains "vel"!
+            let vel_c = find_col_exact_then_substr(
+                &["vel", "v_kms", "velocity", "v_helio", "vrad", "vopt"],
+                &["v_kms", "velocity"],
+            );
+            let wave_c =
+                find_col_exact_then_substr(&["wavelength", "wave", "lambda", "lam", "loglam"], &["wave", "lam"]);
+            let flux_c = find_col_exact_then_substr(
+                &["flux", "normflux", "flux_norm", "flam", "spec", "surf_bright"],
+                &["flux", "spec", "fnorm"],
+            )
+            .unwrap_or(1.min(ext.tfields - 1));
+            let err_c = find_col_exact_then_substr(
+                &["flux_error", "error", "flux_err", "err", "full_err", "sb_error", "sigma", "ivar"],
+                &["err", "sigma", "unc"],
+            );
+            let cont_c = find_col_exact_then_substr(&["continuum", "cont"], &["cont"]);
+            let dq_c = find_col_exact_then_substr(&["dq", "flags", "mask"], &[]);
+            let dq_wgt_c = find_col_exact_then_substr(&["dq_wgt", "valid"], &[]);
 
             let x_c = vel_c.or(wave_c).unwrap_or(0);
             let tbl = &bytes[ext_data_start..ext_data_end];
@@ -3464,24 +3620,114 @@ pub fn parse_fits_1d_spectrum(
                     return Vec::new();
                 }
                 let (rep, code, eb) = specs[ci];
-                read_bintable_col_f64(tbl, ext.naxis1, ext.naxis2, offsets[ci], rep, code, eb)
+                let tscal = ext.tscal.get(ci).copied().unwrap_or(1.0);
+                let tzero = ext.tzero.get(ci).copied().unwrap_or(0.0);
+                read_bintable_col_f64(
+                    tbl,
+                    ext.naxis1,
+                    ext.naxis2,
+                    offsets[ci],
+                    rep,
+                    code,
+                    eb,
+                    tscal,
+                    tzero,
+                )
             };
 
-            let x_vals = read_c(x_c);
-            let flux_raw = read_c(flux_c);
+            let x_is_vel = vel_c.is_some() && x_c == vel_c.unwrap();
+            let mut x_vals = read_c(x_c);
+            let is_loglam = ext.ttype.get(x_c).is_some_and(|n| n == "loglam");
+            if !x_is_vel {
+                let wave_scale = ext
+                    .tunit
+                    .get(x_c)
+                    .map(|u| fits_wave_unit_to_angstrom(u))
+                    .unwrap_or(1.0);
+                for w in &mut x_vals {
+                    let base = if is_loglam { 10.0_f64.powf(*w) } else { *w };
+                    *w = base * wave_scale;
+                }
+            }
+            let mut flux_raw = read_c(flux_c);
             let n = x_vals.len().min(flux_raw.len());
             if n >= 5 {
-                let err_raw = err_c
+                let is_ivar = err_c
+                    .and_then(|ci| ext.ttype.get(ci))
+                    .is_some_and(|name| name == "ivar");
+                let mut err_raw = err_c
                     .map(read_c)
                     .filter(|v| v.len() >= n)
-                    .map(|v| v[..n].to_vec())
+                    .map(|v| {
+                        v[..n]
+                            .iter()
+                            .map(|&raw_e| {
+                                if !raw_e.is_finite() || raw_e <= 0.0 {
+                                    MASKED_FLUX_ERR
+                                } else if is_ivar {
+                                    1.0 / raw_e.sqrt()
+                                } else {
+                                    raw_e
+                                }
+                            })
+                            .collect::<Vec<f64>>()
+                    })
                     .unwrap_or_else(|| vec![estimate_flux_rms(&flux_raw[..n]); n]);
-                let explicit_cont = cont_c
+                let mut explicit_cont = cont_c
                     .map(read_c)
                     .filter(|v| v.len() >= n)
                     .map(|v| v[..n].to_vec());
 
-                let x_is_vel = vel_c.is_some() && x_c == vel_c.unwrap();
+                // Convert Jy / mJy / uJy flux & error columns to f_lambda [erg/s/cm^2/A]
+                let flux_jy_scale = ext
+                    .tunit
+                    .get(flux_c)
+                    .and_then(|u| fits_flux_unit_to_jy(u));
+                if let (false, Some(jy_scale)) = (x_is_vel, flux_jy_scale) {
+                    for i in 0..n {
+                        let lam = x_vals[i];
+                        flux_raw[i] = jy_to_flam(flux_raw[i] * jy_scale, lam);
+                        if err_raw[i] < MASKED_FLUX_ERR * 0.5 {
+                            err_raw[i] = jy_to_flam(err_raw[i] * jy_scale, lam);
+                        }
+                        if let Some(ref mut cvec) = explicit_cont {
+                            cvec[i] = jy_to_flam(cvec[i] * jy_scale, lam);
+                        }
+                    }
+                }
+
+                // Apply HST/COS & JWST DQ / DQ_WGT masking respecting SDQFLAGS
+                let sdqflags = ext.sdqflags.or(primary.sdqflags).unwrap_or(0xFFFF);
+                let dq_vals = dq_c.map(read_c).filter(|v| v.len() >= n);
+                let dq_wgt_vals = dq_wgt_c.map(read_c).filter(|v| v.len() >= n);
+                for i in 0..n {
+                    let bad_dq = dq_vals
+                        .as_ref()
+                        .is_some_and(|dq| ((dq[i].max(0.0) as u32) & sdqflags) != 0);
+                    let bad_wgt = dq_wgt_vals
+                        .as_ref()
+                        .is_some_and(|w| !w[i].is_finite() || w[i] <= 0.0);
+                    if bad_dq || bad_wgt {
+                        err_raw[i] = MASKED_FLUX_ERR;
+                    }
+                }
+
+                // Multi-row COS x1d (FUVA+FUVB) segments can be out of wavelength order: sort ascending
+                let needs_sort = (1..n).any(|i| x_vals[i] < x_vals[i - 1]);
+                if needs_sort {
+                    let mut order: Vec<usize> = (0..n).collect();
+                    order.sort_by(|&a, &b| x_vals[a].total_cmp(&x_vals[b]));
+                    let x_sorted: Vec<f64> = order.iter().map(|&i| x_vals[i]).collect();
+                    let f_sorted: Vec<f64> = order.iter().map(|&i| flux_raw[i]).collect();
+                    let e_sorted: Vec<f64> = order.iter().map(|&i| err_raw[i]).collect();
+                    x_vals = x_sorted;
+                    flux_raw = f_sorted;
+                    err_raw = e_sorted;
+                    if let Some(cvec) = explicit_cont {
+                        explicit_cont = Some(order.iter().map(|&i| cvec[i]).collect());
+                    }
+                }
+
                 let cat_line = lookup_line(&ion_str);
                 let z = validate_redshift(redshift_override.or(hdr_z).unwrap_or(0.0))?;
                 let lam0 = lambda_rest_override
@@ -3675,7 +3921,28 @@ pub fn parse_fits_1d_spectrum(
     )
 }
 
-/// Unified entry point for observed 1D spectra (ASCII/CSV/TSV/VPFIT or raw FITS bytes).
+/// Bounded gunzip helper for `.fits.gz` / `.gz` spectrum uploads.
+pub fn maybe_gunzip_spectrum(raw_bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    if raw_bytes.len() >= 2 && raw_bytes[0] == 0x1f && raw_bytes[1] == 0x8b {
+        use std::io::Read;
+        let decoder = flate2::read::GzDecoder::new(raw_bytes);
+        let mut out = Vec::new();
+        decoder
+            .take(MAX_GZIP_SPECTRUM_BYTES + 1)
+            .read_to_end(&mut out)
+            .map_err(|e| format!("Failed to decompress gzipped spectrum: {e}"))?;
+        if out.len() as u64 > MAX_GZIP_SPECTRUM_BYTES {
+            return Err(format!(
+                "Decompressed gzip spectrum exceeds maximum allowed size ({MAX_GZIP_SPECTRUM_BYTES} bytes)"
+            ));
+        }
+        Ok(std::borrow::Cow::Owned(out))
+    } else {
+        Ok(std::borrow::Cow::Borrowed(raw_bytes))
+    }
+}
+
+/// Unified entry point for observed 1D spectra (ASCII/CSV/TSV/VPFIT, raw FITS, or `.fits.gz` bytes).
 pub fn parse_observed_spectrum(
     raw_bytes: &[u8],
     filename: Option<&str>,
@@ -3683,17 +3950,19 @@ pub fn parse_observed_spectrum(
     redshift_override: Option<f64>,
     continuum_nodes: Option<&[ContinuumNode]>,
 ) -> Result<ParsedObservedSpectrum, String> {
-    let looks_fits = raw_bytes.len() >= 9 && raw_bytes.starts_with(b"SIMPLE  =");
+    let decoded = maybe_gunzip_spectrum(raw_bytes)?;
+    let bytes = decoded.as_ref();
+    let looks_fits = bytes.len() >= 9 && bytes.starts_with(b"SIMPLE  =");
     if looks_fits {
         parse_fits_1d_spectrum(
-            raw_bytes,
+            bytes,
             filename,
             lambda_rest_override,
             redshift_override,
             continuum_nodes,
         )
     } else {
-        let text = std::str::from_utf8(raw_bytes)
+        let text = std::str::from_utf8(bytes)
             .map_err(|_| "Uploaded file is neither valid FITS nor UTF-8 ASCII/CSV".to_string())?;
         parse_ascii_spectrum(
             text,
@@ -5421,9 +5690,9 @@ mod tests {
 
         // 3. Direct read_bintable_col_f64 with huge repeat / n_rows / zero stride
         let tiny = [0u8; 16];
-        assert!(read_bintable_col_f64(&tiny, 8, 1_000_000_000_000, 0, 1, 'E', 4).len() <= 2);
-        assert!(read_bintable_col_f64(&tiny, 8, 1, 0, 1_000_000_000_000, 'E', 4).len() <= 4);
-        assert!(read_bintable_col_f64(&tiny, 0, 1_000_000_000_000, 0, 1, 'E', 4).is_empty());
+        assert!(read_bintable_col_f64(&tiny, 8, 1_000_000_000_000, 0, 1, 'E', 4, 1.0, 0.0).len() <= 2);
+        assert!(read_bintable_col_f64(&tiny, 8, 1, 0, 1_000_000_000_000, 'E', 4, 1.0, 0.0).len() <= 4);
+        assert!(read_bintable_col_f64(&tiny, 0, 1_000_000_000_000, 0, 1, 'E', 4, 1.0, 0.0).is_empty());
 
         // 4. Primary HDU overflow dimensions must return Err cleanly
         let overflow_primary = make_fits_header_block(&[
