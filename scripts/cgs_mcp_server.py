@@ -73,6 +73,7 @@ CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
     "skirt",
     "swift",
     "trident-yt",
+    "voigtfit",
     "vpfit",
     "xspec",
 )

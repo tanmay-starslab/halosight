@@ -206,6 +206,36 @@ enum Commands {
         #[arg(long, default_value_t = false, conflicts_with = "python")]
         json: bool,
     },
+    /// Run Dual-Engine VoigtFit (jkrogager/VoigtFit) multi-component QSO/CGM/DLA Voigt fitting.
+    Voigtfit {
+        /// Astrophysical preset (dla_z25, sub_dla_z18, cgm_civ_siiv, mgii_outflow).
+        #[arg(long, default_value = "dla_z25")]
+        preset: String,
+        /// Optional systemic absorber redshift z_sys override.
+        #[arg(long)]
+        z_sys: Option<f64>,
+        /// Optional spectral resolving power R override.
+        #[arg(short = 'r', long)]
+        resolving_power: Option<f64>,
+        /// Optional continuum SNR override.
+        #[arg(long)]
+        snr: Option<f64>,
+        /// Disable Levenberg-Marquardt fitting (synthesize model only).
+        #[arg(long, default_value_t = false)]
+        no_fit: bool,
+        /// Output publication-ready LaTeX component table.
+        #[arg(long, default_value_t = false, conflicts_with_all = ["csv", "python", "json"])]
+        latex: bool,
+        /// Output machine-readable CSV component parameter table.
+        #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "python", "json"])]
+        csv: bool,
+        /// Output reproducible Python VoigtFit script (run_voigtfit.py).
+        #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "csv", "json"])]
+        python: bool,
+        /// Output full structured JSON result.
+        #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "csv", "python"])]
+        json: bool,
+    },
 }
 
 fn escape_latex(input: &str) -> String {
@@ -1112,6 +1142,71 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             log_n_str,
                             a.dv90_kms,
                             a.flag
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Voigtfit {
+            preset,
+            z_sys,
+            resolving_power,
+            snr,
+            no_fit,
+            latex,
+            csv,
+            python,
+            json,
+        } => {
+            let mut req = cgs_core::voigtfit_toolkit::preset_request(&preset);
+            if let Some(z) = z_sys {
+                req.z_sys = z;
+            }
+            if let Some(r) = resolving_power {
+                req.resolving_power = r;
+            }
+            if let Some(s) = snr {
+                req.snr = s;
+            }
+            if no_fit {
+                req.run_lm_fit = false;
+            }
+            let result = cgs_core::voigtfit_toolkit::run_voigtfit_toolkit(&req)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else if latex {
+                print!("{}", result.latex_table);
+            } else if csv {
+                print!("{}", result.csv_table);
+            } else if python {
+                print!("{}", result.run_voigtfit_py);
+            } else {
+                println!(
+                    "VoigtFit ({})  z_sys={:.5}  R={:.0}  class={}  chi2_nu={:.3} (dof={})",
+                    result.preset_id,
+                    result.z_sys,
+                    result.resolving_power,
+                    result.summary.absorber_class,
+                    result.summary.reduced_chi2,
+                    result.summary.dof
+                );
+                println!(
+                    "{:<4} {:>10} {:>8} {:>8} {:<6} {:>9} {:>9} {:>11}",
+                    "Comp", "v [km/s]", "log T", "b_turb", "Ion", "b_th", "b_tot", "log N"
+                );
+                for c in &result.components {
+                    for ion in &c.ions {
+                        println!(
+                            "{:<4} {:>+10.2} {:>8.2} {:>8.2} {:<6} {:>9.2} {:>9.2} {:>7.2}±{:.2}",
+                            c.index + 1,
+                            c.v_kms,
+                            c.log_t_k,
+                            c.b_turb_kms,
+                            ion.ion,
+                            ion.b_thermal_kms,
+                            ion.b_total_kms,
+                            ion.log_n,
+                            ion.log_n_err,
                         );
                     }
                 }
