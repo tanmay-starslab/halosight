@@ -1027,6 +1027,7 @@ function bootstrap(): void {
   let openSwiftToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
   let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openMsaexpToolkit = (_opts?: { popout?: boolean }): void => {};
   let openPyigmToolkit = (): void => {};
   let openPianistpyToolkit = (_opts?: { preset?: string }): void => {};
   let openLinetoolsToolkit = (_opts?: { popout?: boolean }): void => {};
@@ -1581,6 +1582,15 @@ function bootstrap(): void {
       new m.GalpyToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('galpy-gala'),
+      }),
+    lazyModalBase,
+  );
+  const msaexpToolkitModal = createLazyModal(
+    'msaexpToolkit',
+    () => import('./components/MsaexpToolkitModal'),
+    (m) =>
+      new m.MsaexpToolkitModal({
+        onPopOut: () => popOutToolkit('msaexp'),
       }),
     lazyModalBase,
   );
@@ -3187,6 +3197,12 @@ function bootstrap(): void {
       case 'galpy-toolkit':
         openGalpyToolkit();
         return true;
+      case 'msaexp':
+      case 'msaexp-toolkit':
+      case 'nirspec-msa':
+      case 'nirspec':
+        openMsaexpToolkit();
+        return true;
       case 'pyigm':
       case 'pyigm-toolkit':
         openPyigmToolkit();
@@ -4343,6 +4359,10 @@ function bootstrap(): void {
     void galpyToolkitModal.open(opts);
   };
 
+  openMsaexpToolkit = (opts?: { popout?: boolean }) => {
+    void msaexpToolkitModal.open(opts);
+  };
+
   openPyigmToolkit = () => {
     void pyigmToolkitModal.open();
   };
@@ -5430,6 +5450,7 @@ function bootstrap(): void {
       onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
       onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
       onOpenMesaToolkit: () => openMesaToolkit(),
+      onOpenMsaexpToolkit: () => openMsaexpToolkit(),
       onOpenPhoebeToolkit: () => openPhoebeToolkit(),
       onOpenPianistpyToolkit: () => openPianistpyToolkit(),
       onOpenPpxfToolkit: () => openPpxfToolkit(),
@@ -5536,6 +5557,7 @@ function bootstrap(): void {
     onOpenSwiftToolkit: () => openSwiftToolkit(),
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
+    onOpenMsaexpToolkit: () => openMsaexpToolkit(),
     onOpenPyigmToolkit: () => openPyigmToolkit(),
     onOpenPianistpyToolkit: () => openPianistpyToolkit(),
     onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),

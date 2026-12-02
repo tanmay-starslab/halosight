@@ -42,6 +42,7 @@ export type ToolkitGlassIconId =
   | 'phoebe'
   | 'gizmo-fire'
   | 'mesa'
+  | 'msaexp'
   | 'swift'
   | 'pyigm'
   | 'pianistpy'
@@ -889,6 +890,21 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <circle cx="18.2" cy="33.5" r="2.7" fill="#67e8f9" fill-opacity="0.52" stroke="#e0f2fe" stroke-width="0.85"/>
      <circle cx="24" cy="24.5" r="2.3" fill="#ffffff"/>`,
   ),
+  // 35. msaexp — JWST NIRSpec MSA Micro-Shutter Array & Dispersed IR Spectrum
+  msaexp: buildGlassIcon(
+    'msaexp',
+    {
+      bg0: '#1f2354',
+      bg1: '#0f1636',
+      bg2: '#070a1c',
+      glow: '#f59e0b',
+      rim0: '#fcd34d',
+      rim1: '#38bdf8',
+      bounce: '#f472b6',
+    },
+    `<linearGradient id="hstk-msaexp-gold" x1="10" y1="8" x2="26" y2="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fef08a"/><stop offset="50%" stop-color="#f59e0b"/><stop offset="100%" stop-color="#b45309"/></linearGradient><linearGradient id="hstk-msaexp-specbar" x1="9" y1="33" x2="39" y2="33" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38bdf8"/><stop offset="38%" stop-color="#34d399"/><stop offset="72%" stop-color="#fbbf24"/><stop offset="100%" stop-color="#fb7185"/></linearGradient>`,
+    `<polygon points="16.5,9.5 21.5,12.4 21.5,18.2 16.5,21.1 11.5,18.2 11.5,12.4" fill="url(#hstk-msaexp-gold)" fill-opacity="0.28" stroke="url(#hstk-msaexp-gold)" stroke-width="1.35"/><polygon points="16.5,12.2 19.2,13.7 19.2,16.9 16.5,18.4 13.8,16.9 13.8,13.7" fill="url(#hstk-msaexp-gold)" fill-opacity="0.65"/><g stroke="#93c5fd" stroke-opacity="0.72" stroke-width="0.9"><rect x="25.5" y="10.5" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.25"/><rect x="30.2" y="10.5" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.85"/><rect x="34.9" y="10.5" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.22"/><rect x="25.5" y="14.2" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.22"/><rect x="30.2" y="14.2" width="3.5" height="2.4" rx="0.6" fill="#fbbf24" fill-opacity="0.9"/><rect x="34.9" y="14.2" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.22"/><rect x="25.5" y="17.9" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.22"/><rect x="30.2" y="17.9" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.25"/><rect x="34.9" y="17.9" width="3.5" height="2.4" rx="0.6" fill="#fb7185" fill-opacity="0.75"/></g><rect x="9.5" y="25.5" width="29" height="4.2" rx="2.1" fill="url(#hstk-msaexp-specbar)" fill-opacity="0.34"/><path d="M9.5 36.5H16.2L18.4 31.2L20.4 36.5H25.2L27.6 26.8L29.8 36.5H33.4L35.1 32.8L36.8 36.5H38.8" stroke="url(#hstk-msaexp-specbar)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`,
+  ),
   // 31. pyigm — Quasar Sightline Piercing CGM Halo & H I CDDF Broken Power-Law
   pyigm: buildGlassIcon(
     'pyigm',
@@ -1024,6 +1040,8 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
  * canonical Dual-Engine Toolkit icon key.
  */
 const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
+  'msaexp-toolkit': 'msaexp',
+  'nirspec-msa': 'msaexp',
   'prospector-toolkit': 'prospector',
   'cloudy-toolkit': 'cloudy',
   'trident-yt': 'trident',

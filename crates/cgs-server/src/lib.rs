@@ -53,6 +53,7 @@ pub mod mhd_api;
 pub mod ml_phase_space_api;
 pub mod mock_sps_api;
 pub mod morph_env_api;
+pub mod msaexp_toolkit_api;
 pub mod nebular_sed_api;
 pub mod neutron_star_api;
 pub mod obs_api;
@@ -1580,6 +1581,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/gizmo-fire/run",
             post(gizmo_fire_toolkit_api::gizmo_fire_run_handler),
+        )
+        // Dual-Engine msaexp JWST NIRSpec MSA Spectroscopy & Redshift Studio (Brammer 2022)
+        .route(
+            "/api/toolkits/msaexp/status",
+            get(msaexp_toolkit_api::msaexp_status_handler),
+        )
+        .route(
+            "/api/toolkits/msaexp/run",
+            post(msaexp_toolkit_api::msaexp_run_handler),
         )
         // Dual-Engine linetools UV/Optical CGM Absorption Line Studio (Prochaska+17, Morton 03, Cashman+17)
         .route(
