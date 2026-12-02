@@ -14,8 +14,46 @@ use axum::{
     Json,
 };
 use cgs_core::galax_toolkit::{
-    detect_local_galax_bridge, run_galax_toolkit, GalaxToolkitRequest, GalaxToolkitResult,
+    detect_local_galax_bridge, run_galax_toolkit, try_preset_request, GalaxToolkitRequest,
+    GalaxToolkitResult,
 };
+
+fn merge_json_objects(base: &mut serde_json::Value, overlay: serde_json::Value) {
+    match (base, overlay) {
+        (serde_json::Value::Object(base_map), serde_json::Value::Object(overlay_map)) => {
+            for (k, v) in overlay_map {
+                if let Some(existing) = base_map.get_mut(&k) {
+                    if existing.is_object() && v.is_object() {
+                        merge_json_objects(existing, v);
+                    } else {
+                        *existing = v;
+                    }
+                } else {
+                    base_map.insert(k, v);
+                }
+            }
+        }
+        (base_slot, other) => {
+            *base_slot = other;
+        }
+    }
+}
+
+fn resolve_galax_request(raw: serde_json::Value) -> Result<GalaxToolkitRequest, String> {
+    if !raw.is_object() {
+        return Err("galax request body must be a JSON object".to_string());
+    }
+    let base_req = raw
+        .get("preset_id")
+        .and_then(|v| v.as_str())
+        .and_then(try_preset_request)
+        .unwrap_or_default();
+    let mut merged = serde_json::to_value(base_req)
+        .map_err(|e| format!("failed to serialize galax preset base: {e}"))?;
+    merge_json_objects(&mut merged, raw);
+    serde_json::from_value::<GalaxToolkitRequest>(merged)
+        .map_err(|e| format!("invalid galax request payload: {e}"))
+}
 
 /// `GET /api/toolkits/galax/status`
 pub async fn galax_status_handler() -> Response {
@@ -31,7 +69,18 @@ pub async fn galax_status_handler() -> Response {
 }
 
 /// `POST /api/toolkits/galax/run`
-pub async fn galax_run_handler(Json(req): Json<GalaxToolkitRequest>) -> Response {
+pub async fn galax_run_handler(Json(raw): Json<serde_json::Value>) -> Response {
+    let req = match resolve_galax_request(raw) {
+        Ok(req) => req,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+
     let res = tokio::task::spawn_blocking(move || -> Result<GalaxToolkitResult, String> {
         run_galax_toolkit(&req)
     })
@@ -122,6 +171,45 @@ mod tests {
         assert_eq!(val["stream_particles"].as_array().unwrap().len(), 60);
         assert!(val["run_galax_py"].as_str().unwrap().contains("jax.jacfwd"));
         assert!(val["bibtex"].as_str().unwrap().contains("Starkman2024galax"));
+
+        // 1b. Partial preset payload resolves curated preset defaults before applying overrides
+        let partial_solar = serde_json::json!({
+            "preset_id": "solar_circle",
+            "integrator": "yoshida4"
+        });
+        let partial_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/galax/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(partial_solar.to_string()))
+            .unwrap();
+        let partial_resp = app.clone().oneshot(partial_req).await.unwrap();
+        assert_eq!(partial_resp.status(), StatusCode::OK);
+        let partial_bytes = partial_resp.into_body().collect().await.unwrap().to_bytes();
+        let partial_val: serde_json::Value = serde_json::from_slice(&partial_bytes).unwrap();
+        assert_eq!(partial_val["preset_id"], "solar_circle");
+        assert!((partial_val["initial"]["x_kpc"].as_f64().unwrap() - 8.122).abs() < 1e-9);
+        assert!((partial_val["initial"]["vy_kms"].as_f64().unwrap() - 232.24).abs() < 1e-9);
+        assert!(partial_val["stream_particles"].as_array().unwrap().is_empty());
+
+        let partial_sgr = serde_json::json!({
+            "preset_id": "sgr_triaxial",
+            "potential": { "halo_mvir_1e12": 1.3 }
+        });
+        let sgr_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/galax/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(partial_sgr.to_string()))
+            .unwrap();
+        let sgr_resp = app.clone().oneshot(sgr_req).await.unwrap();
+        assert_eq!(sgr_resp.status(), StatusCode::OK);
+        let sgr_bytes = sgr_resp.into_body().collect().await.unwrap().to_bytes();
+        let sgr_val: serde_json::Value = serde_json::from_slice(&sgr_bytes).unwrap();
+        assert!((sgr_val["potential"]["halo_mvir_1e12"].as_f64().unwrap() - 1.3).abs() < 1e-9);
+        assert!((sgr_val["potential"]["halo_qy"].as_f64().unwrap() - 0.92).abs() < 1e-9);
+        assert!((sgr_val["potential"]["halo_qz"].as_f64().unwrap() - 0.85).abs() < 1e-9);
+        assert!((sgr_val["potential"]["halo_rs_kpc"].as_f64().unwrap() - 18.0).abs() < 1e-9);
 
         // 2. Invalid out-of-bounds, odd particle count, and unsafe preset_id return 400 BAD_REQUEST
         for invalid_body in [

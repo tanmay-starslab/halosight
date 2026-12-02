@@ -390,7 +390,7 @@ fn audit_finite_scientific_json(route: &str, value: &Value, path: &str) -> usize
 async fn toolkits_discovery_endpoints_return_200_json_without_host_path_leaks() {
     let (app, cache_dir) = build_test_app("discovery", None);
     let toolkits = all_toolkits();
-    assert_eq!(toolkits.len(), 31, "expected all 31 merged Dual-Engine toolkits");
+    assert_eq!(toolkits.len(), 32, "expected all 32 merged Dual-Engine toolkits");
 
     for tk in &toolkits {
         let (status, raw) = send_raw_request(

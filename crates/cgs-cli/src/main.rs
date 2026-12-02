@@ -1048,10 +1048,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             python,
         } => {
             use cgs_core::galax_toolkit::{
-                preset_request, run_galax_toolkit, GalaxIntegratorKind, StreamSprayMethod,
+                run_galax_toolkit, try_preset_request, GalaxIntegratorKind, StreamSprayMethod,
+                GALAX_PRESET_IDS,
             };
 
-            let mut req = preset_request(&preset);
+            let mut req = try_preset_request(&preset).ok_or_else(|| {
+                format!(
+                    "Invalid --preset '{preset}': expected one of {}",
+                    GALAX_PRESET_IDS.join(", ")
+                )
+            })?;
             if let Some(integ) = integrator {
                 req.integrator = match integ.to_ascii_lowercase().as_str() {
                     "leapfrog" => GalaxIntegratorKind::Leapfrog,

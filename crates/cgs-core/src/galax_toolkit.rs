@@ -516,10 +516,21 @@ pub fn validate_request(req: &GalaxToolkitRequest) -> Result<(), String> {
     Ok(())
 }
 
-/// Curated Milky Way + tidal stream presets for CLI & tests.
-pub fn preset_request(preset_id: &str) -> GalaxToolkitRequest {
+/// Canonical curated preset identifiers supported by `galax`.
+pub const GALAX_PRESET_IDS: &[&str] = &[
+    "gd1_chen25",
+    "solar_circle",
+    "pal5_fardal15",
+    "sgr_triaxial",
+    "orphan_chenab",
+];
+
+/// Look up a curated Milky Way + tidal stream preset by exact identifier,
+/// returning `None` if `preset_id` is not one of the 5 curated presets.
+pub fn try_preset_request(preset_id: &str) -> Option<GalaxToolkitRequest> {
     match preset_id {
-        "solar_circle" => GalaxToolkitRequest {
+        "gd1_chen25" => Some(GalaxToolkitRequest::default()),
+        "solar_circle" => Some(GalaxToolkitRequest {
             preset_id: "solar_circle".to_string(),
             potential: GalaxPotentialConfig::default(),
             initial: GalaxInitialPhaseSpace {
@@ -538,8 +549,8 @@ pub fn preset_request(preset_id: &str) -> GalaxToolkitRequest {
                 ..GalaxStreamConfig::default()
             },
             compute_gradients: true,
-        },
-        "pal5_fardal15" => GalaxToolkitRequest {
+        }),
+        "pal5_fardal15" => Some(GalaxToolkitRequest {
             preset_id: "pal5_fardal15".to_string(),
             potential: GalaxPotentialConfig::default(),
             initial: GalaxInitialPhaseSpace {
@@ -561,8 +572,8 @@ pub fn preset_request(preset_id: &str) -> GalaxToolkitRequest {
                 seed: 42,
             },
             compute_gradients: true,
-        },
-        "sgr_triaxial" => GalaxToolkitRequest {
+        }),
+        "sgr_triaxial" => Some(GalaxToolkitRequest {
             preset_id: "sgr_triaxial".to_string(),
             potential: GalaxPotentialConfig {
                 halo_mvir_1e12: 1.15,
@@ -590,8 +601,8 @@ pub fn preset_request(preset_id: &str) -> GalaxToolkitRequest {
                 seed: 77,
             },
             compute_gradients: true,
-        },
-        "orphan_chenab" => GalaxToolkitRequest {
+        }),
+        "orphan_chenab" => Some(GalaxToolkitRequest {
             preset_id: "orphan_chenab".to_string(),
             potential: GalaxPotentialConfig {
                 halo_mvir_1e12: 1.05,
@@ -619,9 +630,14 @@ pub fn preset_request(preset_id: &str) -> GalaxToolkitRequest {
                 seed: 99,
             },
             compute_gradients: true,
-        },
-        _ => GalaxToolkitRequest::default(),
+        }),
+        _ => None,
     }
+}
+
+/// Curated Milky Way + tidal stream presets for CLI & tests (falls back to `gd1_chen25`).
+pub fn preset_request(preset_id: &str) -> GalaxToolkitRequest {
+    try_preset_request(preset_id).unwrap_or_default()
 }
 
 // ============================================================================
@@ -1459,6 +1475,17 @@ pub fn generate_galax_python_script(req: &GalaxToolkitRequest) -> String {
         StreamSprayMethod::Fardal15 => "FardalStreamDF",
     };
 
+    let is_triaxial = (p.halo_qy - 1.0).abs() > 1.0e-12 || (p.halo_qz - 1.0).abs() > 1.0e-12;
+    let halo_ctor = if is_triaxial {
+        format!(
+            "    halo = gp.TriaxialNFWPotential(\n        m=u.Quantity(m_s_msun, \"Msun\"),\n        r_s=u.Quantity(r_s_kpc, \"kpc\"),\n        q1=1.0,\n        q2={q_y:.4},\n        q3={q_z:.4},\n        units=\"galactic\",\n    )",
+            q_y = p.halo_qy,
+            q_z = p.halo_qz,
+        )
+    } else {
+        "    halo = gp.NFWPotential(\n        m=u.Quantity(m_s_msun, \"Msun\"),\n        r_s=u.Quantity(r_s_kpc, \"kpc\"),\n        units=\"galactic\",\n    )".to_string()
+    };
+
     format!(
         r#"#!/usr/bin/env python3
 """HaloSight Dual-Engine Export — GalacticDynamics/galax + JAX Autodiff
@@ -1487,11 +1514,10 @@ def build_milky_way_potential(m_vir_1e12: float, r_s_kpc: float):
         b=u.Quantity({b_d:.4}, "kpc"),
         units="galactic",
     )
-    halo = gp.NFWPotential(
-        m=u.Quantity(m_vir_1e12 * 1.0e12, "Msun"),
-        r_s=u.Quantity(r_s_kpc, "kpc"),
-        units="galactic",
-    )
+    c_vir = {c_vir:.4}
+    g_c = jnp.log1p(c_vir) - c_vir / (1.0 + c_vir)
+    m_s_msun = (m_vir_1e12 * 1.0e12) / g_c
+{halo_ctor}
     return gp.CompositePotential(bulge=bulge, disk=disk, halo=halo)
 
 
@@ -1522,6 +1548,8 @@ if __name__ == "__main__":
         m_d = p.disk_mass_1e10,
         a_d = p.disk_a_kpc,
         b_d = p.disk_b_kpc,
+        c_vir = p.halo_c_vir,
+        halo_ctor = halo_ctor,
         x = ic.x_kpc,
         y = ic.y_kpc,
         z = ic.z_kpc,
@@ -1742,6 +1770,25 @@ mod tests {
             v_solar.v_total_kms
         );
         assert!(res.run_galax_py.contains("jax.jacfwd"));
+        assert!(res.run_galax_py.contains("TriaxialNFWPotential"));
+        assert!(res.run_galax_py.contains("q2=0.9200"));
+        assert!(res.run_galax_py.contains("q3=0.8500"));
+        assert!(res.run_galax_py.contains("c_vir = 12.5000"));
+        assert!(res.run_galax_py.contains("g_c = jnp.log1p(c_vir)"));
         assert!(res.bibtex.contains("Starkman2024galax"));
+
+        let spherical_script = generate_galax_python_script(&preset_request("gd1_chen25"));
+        assert!(spherical_script.contains("gp.NFWPotential("));
+        assert!(!spherical_script.contains("TriaxialNFWPotential"));
+        assert!(spherical_script.contains("m_s_msun = (m_vir_1e12 * 1.0e12) / g_c"));
+    }
+
+    #[test]
+    fn try_preset_request_accepts_known_presets_and_rejects_unknown() {
+        for &id in GALAX_PRESET_IDS {
+            let req = try_preset_request(id).expect("curated preset should resolve");
+            assert_eq!(req.preset_id, id);
+        }
+        assert!(try_preset_request("unknown_preset_xyz").is_none());
     }
 }
