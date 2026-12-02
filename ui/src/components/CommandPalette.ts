@@ -211,6 +211,7 @@ export interface CommandPaletteActions {
   onOpenGizmoFireToolkit?: () => void;
   onOpenHalotoolsToolkit?: () => void;
   onOpenHaloxToolkit?: () => void;
+  onOpenPowderdayToolkit?: () => void;
   onOpenGrizliToolkit?: () => void;
   onOpenLenstronomyToolkit?: () => void;
   onOpenMesaToolkit?: () => void;
@@ -1210,6 +1211,15 @@ export class CommandPalette {
       'halox jax autodiff toolkit dual engine hmf tinker08 tinker10 bias concentration diemer19 dutton14 sigma8 omega_m sensitivity',
       31,
       () => this.extraActions.onOpenHaloxToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Powderday / Firefly Dust-RT & Spectral Inversion Toolkit',
+      'Dual-Engine Toolkit — FIRE-2/TNG/GIZMO FSPS SEDs, 3D dust-RT T_dust(r), UV/Optical/JWST/ALMA mock images & Firefly chi-squared inversion',
+      'powderday firefly dust radiative transfer fsps fire2 tng gizmo jwst alma pah sed inversion age metallicity',
+      31,
+      () => this.extraActions.onOpenPowderdayToolkit?.(),
     );
     this.pushItem(
       items,
