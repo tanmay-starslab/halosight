@@ -1,0 +1,153 @@
+//! Axum HTTP handlers for the Dual-Engine Agama Action-Angle Galactic Dynamics Studio:
+//! - `GET /api/toolkits/agama/status`: Dual-Engine local bridge probe reporting native
+//!   Rust engine readiness and optional local Python `agama` availability.
+//! - `POST /api/toolkits/agama/run`: Computes Staeckel-fudge action-angle coordinates
+//!   (`J_r`, `J_z`, `J_phi`), `DoublePowerLaw` & `QuasiIsothermal` distribution functions `f(J)`,
+//!   iterative self-consistent potential-density models (bulge + disk + dark halo),
+//!   circular velocity & velocity-ellipsoid profiles (`sigma_R`, `sigma_phi`, `sigma_z`),
+//!   seeded mock phase-space samples, and canonical `run_agama.py` + BibTeX.
+
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use cgs_core::agama_toolkit::{
+    detect_local_agama_bridge, run_agama_toolkit, AgamaToolkitRequest, AgamaToolkitResult,
+};
+
+/// `GET /api/toolkits/agama/status`
+pub async fn agama_status_handler() -> Response {
+    let res = tokio::task::spawn_blocking(detect_local_agama_bridge).await;
+    match res {
+        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("agama bridge probe failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/toolkits/agama/run`
+pub async fn agama_run_handler(Json(req): Json<AgamaToolkitRequest>) -> Response {
+    let res = tokio::task::spawn_blocking(move || -> Result<AgamaToolkitResult, String> {
+        run_agama_toolkit(&req)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("agama worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{build_router, AppState};
+    use axum::{
+        body::Body,
+        http::{header, Request, StatusCode},
+    };
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn api_toolkits_agama_run_and_status_succeed() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-agama-api-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = build_router(state);
+
+        // 1. POST /api/toolkits/agama/run with DoublePowerLaw model
+        let body_json = serde_json::json!({
+            "preset_id": "mw_stellar_halo_dpl",
+            "df_kind": "double_power_law",
+            "bulge_mass_msun": 1.1e10,
+            "bulge_scale_kpc": 0.85,
+            "disk_mass_msun": 4.8e10,
+            "disk_scale_r_kpc": 3.1,
+            "disk_scale_z_kpc": 0.4,
+            "halo_mass_msun": 1.2e12,
+            "halo_scale_kpc": 19.0,
+            "dpl_slope_in": 1.5,
+            "dpl_slope_out": 4.5,
+            "dpl_j0_kpc_kms": 1800.0,
+            "n_iterations": 5,
+            "n_radial": 40,
+            "n_particles": 200,
+            "seed": 101
+        });
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/agama/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body_json.to_string()))
+            .unwrap();
+
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["preset_id"], "mw_stellar_halo_dpl");
+        assert_eq!(val["df_kind"], "double_power_law");
+        assert_eq!(val["radial_profile"].as_array().unwrap().len(), 40);
+        assert_eq!(val["iterations"].as_array().unwrap().len(), 5);
+        assert_eq!(val["particles"].as_array().unwrap().len(), 200);
+        assert!(val["run_agama_py"].as_str().unwrap().contains("import agama"));
+        assert!(val["bibtex"].as_str().unwrap().contains("Vasiliev2019Agama"));
+
+        // 2. Invalid requests return 400 BAD_REQUEST
+        for invalid_body in [
+            serde_json::json!({ "halo_mass_msun": -100.0 }),
+            serde_json::json!({ "r_min_kpc": 10.0, "r_max_kpc": 12.0 }),
+            serde_json::json!({ "n_iterations": 0 }),
+            serde_json::json!({ "n_particles": 5 }),
+            serde_json::json!({ "preset_id": "bad\"\"\"\nimport os" }),
+        ] {
+            let bad_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkits/agama/run")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(invalid_body.to_string()))
+                .unwrap();
+            let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+            assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // 3. GET /api/toolkits/agama/status returns native + optional bridge status without host paths
+        let status_req = Request::builder()
+            .method("GET")
+            .uri("/api/toolkits/agama/status")
+            .body(Body::empty())
+            .unwrap();
+        let status_resp = app.oneshot(status_req).await.unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
+        let status_val: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
+        assert_eq!(status_val["native_available"], true);
+        assert!(status_val.get("python_executable").is_none());
+        assert!(status_val["install_command"]
+            .as_str()
+            .unwrap()
+            .contains("agama"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

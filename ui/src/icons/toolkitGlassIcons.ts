@@ -54,7 +54,8 @@ export type ToolkitGlassIconId =
   | 'smart'
   | 'galapy'
   | 'thor'
-  | 'dsps';
+  | 'dsps'
+  | 'agama';
 
 interface GlassPalette {
   readonly bg0: string;
@@ -1272,6 +1273,41 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <polygon points="21.5,14.2 23.8,16.5 21.5,18.8 19.2,16.5" fill="#f472b6" stroke="#ffffff" stroke-width="0.75"/>
      <polygon points="31.2,24.8 33.3,26.9 31.2,29 29.1,26.9" fill="#fbbf24" stroke="#ffffff" stroke-width="0.65"/>`,
   ),
+  // 44. Agama — Action-Angle Orbital Torus & Self-Consistent Galactic Potential
+  agama: buildGlassIcon(
+    'agama',
+    {
+      bg0: '#1c2359',
+      bg1: '#0f163b',
+      bg2: '#070b1e',
+      glow: '#38bdf8',
+      rim0: '#a5f3fc',
+      rim1: '#818cf8',
+      bounce: '#f59e0b',
+    },
+    `<linearGradient id="hstk-agama-torus" x1="8" y1="14" x2="40" y2="34" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8"/>
+       <stop offset="52%" stop-color="#818cf8"/>
+       <stop offset="100%" stop-color="#fbbf24"/>
+     </linearGradient>
+     <linearGradient id="hstk-agama-orbit" x1="12" y1="36" x2="36" y2="12" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#67e8f9"/>
+       <stop offset="55%" stop-color="#e0e7ff"/>
+       <stop offset="100%" stop-color="#fcd34d"/>
+     </linearGradient>
+     <radialGradient id="hstk-agama-core" cx="24" cy="24.5" r="8.5" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#ffffff" stop-opacity="0.96"/>
+       <stop offset="42%" stop-color="#93c5fd" stop-opacity="0.65"/>
+       <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+     </radialGradient>`,
+    `<circle cx="24" cy="24.5" r="8.5" fill="url(#hstk-agama-core)"/>
+     <ellipse cx="24" cy="24.5" rx="15.4" ry="6.2" transform="rotate(-16 24 24.5)" stroke="url(#hstk-agama-torus)" stroke-width="2.0" fill="none"/>
+     <ellipse cx="24" cy="24.5" rx="13.2" ry="9.8" transform="rotate(24 24 24.5)" stroke="url(#hstk-agama-orbit)" stroke-opacity="0.78" stroke-width="1.45" fill="none"/>
+     <ellipse cx="24" cy="24.5" rx="7.6" ry="13.6" transform="rotate(-8 24 24.5)" stroke="#bae6fd" stroke-opacity="0.58" stroke-width="1.15" stroke-dasharray="2.4 1.8" fill="none"/>
+     <circle cx="24" cy="24.5" r="2.6" fill="#ffffff"/>
+     <circle cx="36.2" cy="21.0" r="2.0" fill="#fde047" stroke="#ffffff" stroke-width="0.7"/>
+     <circle cx="13.5" cy="29.4" r="1.7" fill="#67e8f9" stroke="#ffffff" stroke-width="0.65"/>`,
+  ),
   // 42. grizli — Multi-PA Orthogonal Slitless Grism Dispersion Beams & Emission-Line Knots
   grizli: buildGlassIcon(
     'grizli',
@@ -1368,6 +1404,8 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'dsps-toolkit': 'dsps',
   'dsps-diffstar': 'dsps',
   diffstar: 'dsps',
+  'agama-toolkit': 'agama',
+  'agama-studio': 'agama',
 };
 
 export function resolveToolkitGlassIconId(id: string): ToolkitGlassIconId | null {

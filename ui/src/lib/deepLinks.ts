@@ -280,6 +280,9 @@ const LAB_ALIAS_MAP: Readonly<Record<string, string>> = {
   'dsps-toolkit': 'dsps',
   'dsps-diffstar': 'dsps',
   diffstar: 'dsps',
+  agama: 'agama',
+  'agama-toolkit': 'agama',
+  'agama-studio': 'agama',
 };
 
 export interface ParsedDeepLinkParams {

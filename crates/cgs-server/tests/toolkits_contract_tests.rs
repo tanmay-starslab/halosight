@@ -300,6 +300,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             run_route: "/api/toolkits/pianistpy/run",
             default_payload: empty_object,
         },
+        ToolkitContractSpec {
+            name: "agama",
+            discovery_route: "/api/toolkits/agama/status",
+            run_route: "/api/toolkits/agama/run",
+            default_payload: empty_object,
+        },
     ]
 }
 
@@ -456,7 +462,7 @@ fn audit_finite_scientific_json(route: &str, value: &Value, path: &str) -> usize
 async fn toolkits_discovery_endpoints_return_200_json_without_host_path_leaks() {
     let (app, cache_dir) = build_test_app("discovery", None);
     let toolkits = all_toolkits();
-    assert_eq!(toolkits.len(), 43, "expected all 43 merged Dual-Engine toolkits");
+    assert_eq!(toolkits.len(), 44, "expected all 44 merged Dual-Engine toolkits");
 
     for tk in &toolkits {
         let (status, raw) = send_raw_request(

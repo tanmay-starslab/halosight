@@ -1036,6 +1036,7 @@ function bootstrap(): void {
   let openMsaexpToolkit = (_opts?: { popout?: boolean }): void => {};
   let openPyigmToolkit = (): void => {};
   let openPianistpyToolkit = (_opts?: { preset?: string }): void => {};
+  let openAgamaToolkit = (_opts?: { preset?: string; popout?: boolean }): void => {};
   let openLinetoolsToolkit = (_opts?: { popout?: boolean }): void => {};
   let openSmartToolkit = (_opts?: { popout?: boolean }): void => {};
   let openThorToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
@@ -1672,6 +1673,16 @@ function bootstrap(): void {
     (m) =>
       new m.PianistpyToolkitModal({
         onPopOut: () => popOutToolkit('pianistpy'),
+      }),
+    lazyModalBase,
+  );
+  const agamaToolkitModal = createLazyModal(
+    'agamaToolkit',
+    () => import('./components/AgamaToolkitModal'),
+    (m) =>
+      new m.AgamaToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('agama'),
       }),
     lazyModalBase,
   );
@@ -3327,6 +3338,11 @@ function bootstrap(): void {
       case 'pianist':
         openPianistpyToolkit(presetId ? { preset: presetId } : undefined);
         return true;
+      case 'agama':
+      case 'agama-toolkit':
+      case 'agama-studio':
+        openAgamaToolkit(presetId ? { preset: presetId } : undefined);
+        return true;
       case 'linetools':
       case 'linetools-toolkit':
       case 'pypeit-linetools':
@@ -4520,6 +4536,10 @@ function bootstrap(): void {
     void pianistpyToolkitModal.open(opts);
   };
 
+  openAgamaToolkit = (opts?: { preset?: string; popout?: boolean }) => {
+    void agamaToolkitModal.open(opts);
+  };
+
   openLinetoolsToolkit = (opts?: { popout?: boolean }) => {
     void linetoolsToolkitModal.open(opts);
   };
@@ -5618,6 +5638,7 @@ function bootstrap(): void {
       onOpenMsaexpToolkit: () => openMsaexpToolkit(),
       onOpenPhoebeToolkit: () => openPhoebeToolkit(),
       onOpenPianistpyToolkit: () => openPianistpyToolkit(),
+      onOpenAgamaToolkit: () => openAgamaToolkit(),
       onOpenPpxfToolkit: () => openPpxfToolkit(),
       onOpenProspectorToolkit: () => openProspectorToolkit(),
       onOpenPynbodyToolkit: () => openPynbodyToolkit(),
@@ -5731,6 +5752,7 @@ function bootstrap(): void {
     onOpenMsaexpToolkit: () => openMsaexpToolkit(),
     onOpenPyigmToolkit: () => openPyigmToolkit(),
     onOpenPianistpyToolkit: () => openPianistpyToolkit(),
+    onOpenAgamaToolkit: () => openAgamaToolkit(),
     onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
     onOpenSmartToolkit: () => openSmartToolkit(),
     onOpenThorToolkit: () => openThorToolkit(),
