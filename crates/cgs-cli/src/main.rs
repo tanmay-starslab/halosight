@@ -167,6 +167,48 @@ enum Commands {
         #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "csv"])]
         json: bool,
     },
+    /// Run the Dual-Engine halox differentiable HMF, linear bias, c(M,z), and sensitivity toolkit.
+    Halox {
+        /// Cosmology preset (`planck18_z0`, `cluster_survey_z05`, `highz_jwst_z6`, `des_y3_low_s8`).
+        #[arg(long, default_value = "planck18_z0")]
+        preset: String,
+        /// Present-day matter density Omega_m,0.
+        #[arg(long)]
+        omega_m: Option<f64>,
+        /// Present-day baryon density Omega_b,0.
+        #[arg(long)]
+        omega_b: Option<f64>,
+        /// Dimensionless Hubble parameter h.
+        #[arg(long)]
+        h: Option<f64>,
+        /// Matter fluctuation amplitude sigma_8.
+        #[arg(long)]
+        sigma8: Option<f64>,
+        /// Primordial scalar spectral index n_s.
+        #[arg(long)]
+        n_s: Option<f64>,
+        /// Evaluation redshift z.
+        #[arg(long)]
+        redshift: Option<f64>,
+        /// Overdensity mass definition (`200m`, `200c`, `500c`, `vir`).
+        #[arg(long)]
+        mdef: Option<String>,
+        /// HMF model (`tinker08`, `tinker10`).
+        #[arg(long)]
+        hmf_model: Option<String>,
+        /// Concentration-mass model (`diemer19`, `dutton14`).
+        #[arg(long)]
+        conc_model: Option<String>,
+        /// Number of mass bins (16..=128).
+        #[arg(long)]
+        n_mass_bins: Option<usize>,
+        /// Emit full machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Print local Python/JAX halox bridge status instead of running the solver.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+    },
     /// Run Dual-Engine msaexp JWST NIRSpec MSA spectroscopy & redshift template fitting.
     Msaexp {
         /// JWST NIRSpec grating/filter (prism_clear, g140m_f100lp, g235m_f170lp, g395m_f290lp).
@@ -1188,6 +1230,144 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Commands::Halox {
+            preset,
+            omega_m,
+            omega_b,
+            h,
+            sigma8,
+            n_s,
+            redshift,
+            mdef,
+            hmf_model,
+            conc_model,
+            n_mass_bins,
+            json,
+            status,
+        } => {
+            use cgs_core::halox_toolkit::{
+                detect_local_halox_bridge, halox_presets, run_halox_toolkit, HaloxConcModel,
+                HaloxHmfModel, HaloxMassDef, HaloxToolkitRequest,
+            };
+
+            if status {
+                let bridge = detect_local_halox_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&bridge)?);
+                } else {
+                    println!(
+                        "halox engine={} native={} jax={} halox={} mode={}",
+                        bridge.native_engine,
+                        bridge.native_available,
+                        bridge.jax_available,
+                        bridge.halox_available,
+                        bridge.recommended_mode
+                    );
+                }
+                return Ok(());
+            }
+
+            let mut req = halox_presets()
+                .into_iter()
+                .find(|p| p.id == preset)
+                .map(|p| p.params)
+                .unwrap_or_else(|| HaloxToolkitRequest {
+                    preset_id: preset.clone(),
+                    ..HaloxToolkitRequest::default()
+                });
+
+            if let Some(v) = omega_m {
+                req.omega_m = v;
+            }
+            if let Some(v) = omega_b {
+                req.omega_b = v;
+            }
+            if let Some(v) = h {
+                req.h = v;
+            }
+            if let Some(v) = sigma8 {
+                req.sigma8 = v;
+            }
+            if let Some(v) = n_s {
+                req.n_s = v;
+            }
+            if let Some(v) = redshift {
+                req.redshift = v;
+            }
+            if let Some(ref s) = mdef {
+                req.mdef = match s.as_str() {
+                    "200m" => HaloxMassDef::M200m,
+                    "200c" => HaloxMassDef::M200c,
+                    "500c" => HaloxMassDef::M500c,
+                    "vir" => HaloxMassDef::Vir,
+                    other => {
+                        return Err(format!(
+                            "Unsupported --mdef '{other}' (use 200m, 200c, 500c, vir)"
+                        )
+                        .into())
+                    }
+                };
+            }
+            if let Some(ref s) = hmf_model {
+                req.hmf_model = match s.as_str() {
+                    "tinker08" => HaloxHmfModel::Tinker08,
+                    "tinker10" => HaloxHmfModel::Tinker10,
+                    other => {
+                        return Err(format!(
+                            "Unsupported --hmf-model '{other}' (use tinker08, tinker10)"
+                        )
+                        .into())
+                    }
+                };
+            }
+            if let Some(ref s) = conc_model {
+                req.conc_model = match s.as_str() {
+                    "diemer19" => HaloxConcModel::Diemer19,
+                    "dutton14" => HaloxConcModel::Dutton14,
+                    other => {
+                        return Err(format!(
+                            "Unsupported --conc-model '{other}' (use diemer19, dutton14)"
+                        )
+                        .into())
+                    }
+                };
+            }
+            if let Some(n) = n_mass_bins {
+                req.n_mass_bins = n;
+            }
+
+            let res = run_halox_toolkit(&req).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "halox ({}) preset={} z={:.2} Omega_m={:.4} sigma_8={:.4} S_8={:.4} D(z)={:.4}",
+                    res.engine,
+                    res.preset_id,
+                    res.request.redshift,
+                    res.request.omega_m,
+                    res.request.sigma8,
+                    res.summary.s8_parameter,
+                    res.summary.growth_factor_d,
+                );
+                println!(
+                    "{:<10} {:>12} {:>8} {:>8} {:>12} {:>12}",
+                    "log10(M)", "dn/dlnM", "b(M,z)", "c(M,z)", "dlnHMF/ds8", "dlnHMF/dOm"
+                );
+                let step = (res.mass_points.len() / 12).max(1);
+                for pt in res.mass_points.iter().step_by(step) {
+                    println!(
+                        "{:<10.2} {:>12.3e} {:>8.3} {:>8.3} {:>12.3} {:>12.3}",
+                        pt.log10_mass,
+                        pt.dn_dlnm_primary,
+                        pt.bias_tinker10,
+                        pt.c_primary,
+                        pt.dln_hmf_dsigma8,
+                        pt.dln_hmf_domega_m
+                    );
+                }
+            }
+        }
         Commands::Msaexp {
             grating,
             preset,
@@ -2187,6 +2367,45 @@ mod tests {
         assert!(Cli::try_parse_from(["cgs", "radial-stats", "--csv", "--json"]).is_err());
         assert!(Cli::try_parse_from(["cgs", "radial-stats", "--latex", "--csv", "--json"]).is_err());
         assert!(Cli::try_parse_from(["cgs", "radial-stats", "--json"]).is_ok());
+    }
+
+    #[test]
+    fn test_halox_cli_subcommand_parses() {
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "halox",
+            "--preset",
+            "cluster_survey_z05",
+            "--sigma8",
+            "0.81",
+            "--mdef",
+            "500c",
+            "--hmf-model",
+            "tinker10",
+            "--conc-model",
+            "diemer19",
+            "--json",
+        ])
+        .expect("cgs halox should parse cleanly");
+        match cli.command {
+            Commands::Halox {
+                preset,
+                sigma8,
+                mdef,
+                hmf_model,
+                conc_model,
+                json,
+                ..
+            } => {
+                assert_eq!(preset, "cluster_survey_z05");
+                assert_eq!(sigma8, Some(0.81));
+                assert_eq!(mdef.as_deref(), Some("500c"));
+                assert_eq!(hmf_model.as_deref(), Some("tinker10"));
+                assert_eq!(conc_model.as_deref(), Some("diemer19"));
+                assert!(json);
+            }
+            _ => panic!("Expected Halox subcommand"),
+        }
     }
 
     #[test]

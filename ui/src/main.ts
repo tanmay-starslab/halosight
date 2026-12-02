@@ -1027,6 +1027,7 @@ function bootstrap(): void {
   let openSwiftToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
   let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openHaloxToolkit = (): void => {};
   let openMsaexpToolkit = (_opts?: { popout?: boolean }): void => {};
   let openPyigmToolkit = (): void => {};
   let openPianistpyToolkit = (_opts?: { preset?: string }): void => {};
@@ -1583,6 +1584,15 @@ function bootstrap(): void {
       new m.GalpyToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('galpy-gala'),
+      }),
+    lazyModalBase,
+  );
+  const haloxToolkitModal = createLazyModal(
+    'haloxToolkit',
+    () => import('./components/HaloxToolkitModal'),
+    (m) =>
+      new m.HaloxToolkitModal({
+        onPopOut: () => popOutToolkit('halox'),
       }),
     lazyModalBase,
   );
@@ -3208,6 +3218,11 @@ function bootstrap(): void {
       case 'galpy-toolkit':
         openGalpyToolkit();
         return true;
+      case 'halox':
+      case 'halox-toolkit':
+      case 'halox-jax':
+        openHaloxToolkit();
+        return true;
       case 'msaexp':
       case 'msaexp-toolkit':
       case 'nirspec-msa':
@@ -4375,6 +4390,10 @@ function bootstrap(): void {
     void galpyToolkitModal.open(opts);
   };
 
+  openHaloxToolkit = () => {
+    void haloxToolkitModal.open();
+  };
+
   openMsaexpToolkit = (opts?: { popout?: boolean }) => {
     void msaexpToolkitModal.open(opts);
   };
@@ -5467,6 +5486,7 @@ function bootstrap(): void {
       onOpenPyigmToolkit: () => openPyigmToolkit(),
       onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
       onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
+      onOpenHaloxToolkit: () => openHaloxToolkit(),
       onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
       onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
       onOpenThorToolkit: () => openThorToolkit(),
@@ -5577,6 +5597,7 @@ function bootstrap(): void {
     onOpenTridentYtToolkit: () => openTridentYtToolkit(),
     onOpenSwiftToolkit: () => openSwiftToolkit(),
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
+    onOpenHaloxToolkit: () => openHaloxToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
     onOpenMsaexpToolkit: () => openMsaexpToolkit(),
     onOpenPyigmToolkit: () => openPyigmToolkit(),

@@ -40,6 +40,7 @@ export type LabHubActionKey =
   | 'onOpenTridentYtToolkit'
   | 'onOpenSwiftToolkit'
   | 'onOpenHalotoolsToolkit'
+  | 'onOpenHaloxToolkit'
   | 'onOpenGalpyToolkit'
   | 'onOpenMsaexpToolkit'
   | 'onOpenPyigmToolkit'
@@ -343,6 +344,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'compare',
     keywords: ['galpy', 'gala', 'bovy', 'price-whelan', 'orbit', 'staeckel', 'action', 'jacobi', 'stream', 'fardal', 'gd-1', 'pal5', 'bar'],
+  },
+  {
+    id: 'halox',
+    actionKey: 'onOpenHaloxToolkit',
+    title: 'halox Differentiable HMF Studio',
+    description: 'Differentiable Tinker+08/10 HMF, linear bias b(M, z), c(M, z), and autodiff sigma8/Omega_m sensitivities.',
+    category: 'cosmology-exoplanets',
+    icon: 'compare',
+    keywords: ['halox', 'jax', 'autodiff', 'hmf', 'tinker08', 'tinker10', 'bias', 'concentration', 'diemer19', 'dutton14', 'sigma8', 'omega_m', 'sensitivity'],
   },
   {
     id: 'msaexp',

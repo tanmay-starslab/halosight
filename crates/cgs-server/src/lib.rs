@@ -33,6 +33,7 @@ pub mod gizmo_fire_toolkit_api;
 pub mod grb_afterglow_api;
 pub mod gw_smbh_api;
 pub mod habitability_api;
+pub mod halox_toolkit_api;
 pub mod history_api;
 pub mod igm_eor_api;
 pub mod interop_api;
@@ -1555,6 +1556,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/halotools/run",
             post(halotools_toolkit_api::halotools_run_handler),
+        )
+        // External Astronomy Toolkits: halox Differentiable HMF, Bias & Sensitivity Studio (fkeruzore/halox)
+        .route(
+            "/api/toolkits/halox/status",
+            get(halox_toolkit_api::halox_status_handler),
+        )
+        .route(
+            "/api/toolkits/halox/run",
+            post(halox_toolkit_api::halox_run_handler),
         )
         // External Astronomy Toolkits: galpy / gala Galactic Potential & Action-Angle Studio
         .route(
