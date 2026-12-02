@@ -225,7 +225,17 @@ fi
 
 NODE_HOST="$(detect_node_host)"
 RESOLVED_LOGIN_HOST="$(detect_login_host)"
-TUNNEL_CMD="ssh -N -L ${LOCAL_PORT}:${NODE_HOST}:${PORT} ${SSH_USER}@${RESOLVED_LOGIN_HOST}"
+case "$BIND_HOST" in
+    127.0.0.1|localhost)
+        TUNNEL_CMD="ssh -N -L ${LOCAL_PORT}:127.0.0.1:${PORT} -J ${SSH_USER}@${RESOLVED_LOGIN_HOST} ${SSH_USER}@${NODE_HOST}"
+        ;;
+    ::1|"[::1]")
+        TUNNEL_CMD="ssh -N -L ${LOCAL_PORT}:[::1]:${PORT} -J ${SSH_USER}@${RESOLVED_LOGIN_HOST} ${SSH_USER}@${NODE_HOST}"
+        ;;
+    *)
+        TUNNEL_CMD="ssh -N -L ${LOCAL_PORT}:${NODE_HOST}:${PORT} ${SSH_USER}@${RESOLVED_LOGIN_HOST}"
+        ;;
+esac
 
 cat <<EOF
 ========================================================================

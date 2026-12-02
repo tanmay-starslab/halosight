@@ -30,6 +30,7 @@ class TestPackagingArtifacts(unittest.TestCase):
         self.assertRegex(text, r"(?im)^FROM\s+debian:\S*-slim\s+AS\s+runtime\b")
 
         self.assertIn("npm run build", text)
+        self.assertIn("scripts/cgs_backends_probe.py", text)
         self.assertIn("cargo build --release --bin cgs-server", text)
         self.assertIn("/app/ui/dist", text)
         self.assertIn("/app/portals", text)
@@ -42,9 +43,11 @@ class TestPackagingArtifacts(unittest.TestCase):
         self.assertNotEqual(user_matches[-1].lower(), "root")
         self.assertNotEqual(user_matches[-1], "0")
 
-        # Healthcheck hitting /api/health
+        # Healthcheck hitting /api/health (supporting optional CGS_AUTH_TOKEN)
         self.assertRegex(text, r"(?im)^HEALTHCHECK\b")
         self.assertIn("/api/health", text)
+        self.assertIn("CGS_AUTH_TOKEN", text)
+        self.assertIn("Authorization: Bearer", text)
         self.assertRegex(text, r"(?im)^EXPOSE\s+8790\b")
 
         # .dockerignore hygiene
@@ -60,6 +63,7 @@ class TestPackagingArtifacts(unittest.TestCase):
         text = def_path.read_text(encoding="utf-8")
 
         self.assertIn("Bootstrap: docker", text)
+        self.assertIn("scripts/cgs_backends_probe.py", text)
         for section in ("%labels", "%help", "%files", "%post", "%environment", "%runscript", "%test"):
             self.assertRegex(text, rf"(?m)^{re.escape(section)}\b", f"Missing Apptainer section {section}")
 
@@ -111,15 +115,18 @@ class TestPackagingArtifacts(unittest.TestCase):
             check=False,
         )
         self.assertEqual(dry_app.returncode, 0, f"Apptainer dry-run failed: {dry_app.stderr}")
-        tunnel_match = re.search(r"ssh -N -L (\d+):c042:(\d+) astrouser@sol\.asu\.edu", dry_app.stdout)
-        self.assertIsNotNone(tunnel_match, f"Missing expected ssh -N -L line in:\n{dry_app.stdout}")
+        tunnel_match = re.search(
+            r"ssh -N -L (\d+):127\.0\.0\.1:(\d+) -J astrouser@sol\.asu\.edu astrouser@c042",
+            dry_app.stdout,
+        )
+        self.assertIsNotNone(tunnel_match, f"Missing expected jump-host ssh -N -L line in:\n{dry_app.stdout}")
         port_num = int(tunnel_match.group(1))
         self.assertEqual(port_num, int(tunnel_match.group(2)))
         self.assertGreaterEqual(port_num, 1024)
         self.assertLessEqual(port_num, 65535)
         self.assertIn("/opt/images/halosight.sif", dry_app.stdout)
 
-        # --dry-run in local binary mode with explicit port
+        # --dry-run in local binary mode with explicit port (loopback bind -> ProxyJump tunnel)
         dry_bin = subprocess.run(
             [
                 str(script),
@@ -139,8 +146,36 @@ class TestPackagingArtifacts(unittest.TestCase):
             check=False,
         )
         self.assertEqual(dry_bin.returncode, 0, f"Local binary dry-run failed: {dry_bin.stderr}")
-        self.assertIn("ssh -N -L 19876:c042:19876 astrouser@perlmutter.nersc.gov", dry_bin.stdout)
+        self.assertIn(
+            "ssh -N -L 19876:127.0.0.1:19876 -J astrouser@perlmutter.nersc.gov astrouser@c042",
+            dry_bin.stdout,
+        )
         self.assertIn("CGS_BIND=127.0.0.1:19876", dry_bin.stdout)
+
+        # --dry-run with non-loopback bind (direct login-host -> compute-node tunnel)
+        dry_net = subprocess.run(
+            [
+                str(script),
+                "--dry-run",
+                "--binary",
+                "/usr/local/bin/cgs-server",
+                "--bind",
+                "0.0.0.0",
+                "--port",
+                "19877",
+                "--login-host",
+                "perlmutter.nersc.gov",
+                "--user",
+                "astrouser",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(dry_net.returncode, 0, f"Non-loopback dry-run failed: {dry_net.stderr}")
+        self.assertIn("ssh -N -L 19877:c042:19877 astrouser@perlmutter.nersc.gov", dry_net.stdout)
+        self.assertIn("CGS_BIND=0.0.0.0:19877", dry_net.stdout)
 
     def test_deployment_doc_coverage_and_links(self) -> None:
         doc = ROOT / "docs" / "DEPLOYMENT.md"

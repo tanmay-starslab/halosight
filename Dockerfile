@@ -26,6 +26,7 @@ WORKDIR /build
 
 COPY Cargo.toml ./
 COPY crates/ ./crates/
+COPY scripts/cgs_backends_probe.py ./scripts/cgs_backends_probe.py
 
 RUN cargo build --release --bin cgs-server --bin cgs
 
@@ -61,6 +62,6 @@ EXPOSE 8790
 USER halosight
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8790/api/health || exit 1
+    CMD if [ -n "${CGS_AUTH_TOKEN:-}" ]; then curl -fsS -H "Authorization: Bearer ${CGS_AUTH_TOKEN}" http://127.0.0.1:8790/api/health; else curl -fsS http://127.0.0.1:8790/api/health; fi || exit 1
 
 ENTRYPOINT ["/usr/local/bin/cgs-server"]

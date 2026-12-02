@@ -27,6 +27,7 @@ Stage: rust-builder
 %files
     Cargo.toml /build/Cargo.toml
     crates /build/crates
+    scripts/cgs_backends_probe.py /build/scripts/cgs_backends_probe.py
 
 %post
     cd /build
@@ -94,6 +95,7 @@ Stage: final
     BIND_HOST="127.0.0.1"
     BIND_PORT="8790"
     EXPLICIT_BIND=""
+    EXPLICIT_PORT=0
     SNAPSHOT="${CGS_SNAPSHOT:-}"
     CACHE_DIR="${CGS_CACHE_DIR:-${SLURM_TMPDIR:-${TMPDIR:-/tmp}}/halosight-cache-${USER:-hpc}}"
 
@@ -107,6 +109,7 @@ Stage: final
             --port)
                 [ "$#" -ge 2 ] || { echo "Error: --port requires an argument" >&2; exit 2; }
                 BIND_PORT="$2"
+                EXPLICIT_PORT=1
                 shift 2
                 ;;
             --snapshot)
@@ -138,6 +141,8 @@ EOF
             *:*) CGS_BIND="$EXPLICIT_BIND" ;;
             *)   CGS_BIND="${EXPLICIT_BIND}:${BIND_PORT}" ;;
         esac
+    elif [ "$EXPLICIT_PORT" -eq 1 ]; then
+        CGS_BIND="${BIND_HOST}:${BIND_PORT}"
     elif [ -n "${CGS_BIND:-}" ]; then
         CGS_BIND="${CGS_BIND}"
     else

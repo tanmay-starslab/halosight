@@ -65,7 +65,7 @@ Or run a locally compiled `cgs-server` binary without containers:
 Copy the printed tunnel command (example for ASU Sol; `--login-host` auto-detects `sol.asu.edu`, `perlmutter.nersc.gov`, and `frontera.tacc.utexas.edu`):
 
 ```bash
-ssh -N -L 41234:<compute-node>:41234 <user>@sol.asu.edu
+ssh -N -L 41234:127.0.0.1:41234 -J <user>@sol.asu.edu <user>@<compute-node>
 ```
 
 Then open **`http://127.0.0.1:41234`** in your browser.
