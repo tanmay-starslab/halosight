@@ -35529,7 +35529,7 @@ html[data-font-scale='120'] {
   display: block;
   width: 40px;
   height: 40px;
-  filter: drop-shadow(0 2px 6px rgba(2, 6, 23, 0.38));
+  filter: var(--hs-icon-filter, drop-shadow(0 2px 6px rgba(2, 6, 23, 0.38)));
 }
 
 [data-theme='light'] .labs-hub-card-icon.is-glass {
@@ -35539,7 +35539,7 @@ html[data-font-scale='120'] {
 }
 
 [data-theme='light'] .labs-hub-card-icon.is-glass .hs-lab-glass-icon {
-  filter: drop-shadow(0 1px 4px rgba(15, 23, 42, 0.24));
+  filter: var(--hs-icon-filter, drop-shadow(0 1px 4px rgba(15, 23, 42, 0.24)));
 }
 
 .labs-hub-card-text {

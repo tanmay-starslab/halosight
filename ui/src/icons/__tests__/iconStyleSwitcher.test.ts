@@ -224,7 +224,7 @@ describe('HaloSight 6-Style Switchable Icon System, Larger Sizing & Unique-Per-F
     assert.ok(labsHubSrc.includes("getLabGlassIcon(entry.id, 40, 'hub')"), 'LabsHubModal lab icons must be 40-44px');
   });
 
-  it('defines all 6 [data-icon-style="..."] CSS themes in BOTH Dark and Light modes with prefers-reduced-motion compliance', () => {
+  it('defines all 6 [data-icon-style="..."] CSS themes in BOTH Dark and Light modes with isolated previews and prefers-reduced-motion compliance', () => {
     const css = uiSrc('styles/glass-icons.css');
     for (const style of ALL_SIX_ICON_STYLES) {
       assert.ok(
@@ -232,10 +232,23 @@ describe('HaloSight 6-Style Switchable Icon System, Larger Sizing & Unique-Per-F
         `glass-icons.css missing dark/base rule for [data-icon-style='${style}'] .hs-glass-icon`,
       );
       assert.ok(
+        css.includes(`.settings-icon-style-preview[data-icon-style='${style}'] .hs-glass-icon`),
+        `glass-icons.css missing higher-specificity preview isolation rule for ${style} (dark mode)`,
+      );
+      assert.ok(
         css.includes(`[data-theme='light'] [data-icon-style='${style}'] .hs-glass-icon`),
         `glass-icons.css missing light-mode rule for [data-icon-style='${style}'] .hs-glass-icon`,
       );
+      assert.ok(
+        css.includes(`[data-theme='light'] .settings-icon-style-preview[data-icon-style='${style}'] .hs-glass-icon`),
+        `glass-icons.css missing higher-specificity preview isolation rule for ${style} (light mode)`,
+      );
     }
+    const backdropDecls = css.match(/--hs-icon-backdrop:/g) ?? [];
+    assert.ok(
+      backdropDecls.length >= 14,
+      `Expected --hs-icon-backdrop to be explicitly declared in base + all 6 dark/light blocks (>=14), got ${backdropDecls.length}`,
+    );
     assert.ok(css.includes('@media (prefers-reduced-motion: reduce)'), 'glass-icons.css must honor prefers-reduced-motion');
     assert.ok(!/[\u00b7\u2022]/.test(css), 'glass-icons.css must contain zero middle dots or bullets');
   });
