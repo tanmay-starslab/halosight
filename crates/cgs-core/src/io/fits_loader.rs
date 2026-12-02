@@ -674,22 +674,37 @@ fn finalize_image_hdu(
         .checked_mul(bpp as u64)
         .ok_or_else(|| IoError::InvalidFits("FITS data byte size overflow".into()))?;
 
-    // Resolve effective per-axis pixel scale (`cdelt`) accounting for `CDi_j` (including
-    // off-diagonal rotation terms) and `PCi_j` + `CDELTi` transformations.
-    let mut effective_cdelt = raw.cdelt;
+    // Resolve full 4x4 linear transformation matrix (`CDi_j` or `CDELTi * PCi_j`) using
+    // the original header `CDELTi` values. Per FITS WCS Paper I, explicit `CDi_j` keywords
+    // take precedence over `CDELT`/`PC` even when legacy `CDELTj` cards are also present.
+    let orig_cdelt = raw.cdelt;
     let has_any_pc = raw
         .pc_matrix
         .iter()
         .any(|row| row.iter().any(Option::is_some));
+    let mut full_cd = [[0.0f64; 4]; 4];
+    for i in 0..4 {
+        let has_cd_row = (0..4).any(|j| raw.cd_matrix[i][j].is_some());
+        for j in 0..4 {
+            let has_cd_col = (0..4).any(|r| raw.cd_matrix[r][j].is_some());
+            if has_cd_row || has_cd_col {
+                full_cd[i][j] = raw.cd_matrix[i][j].unwrap_or(0.0);
+            } else if has_any_pc {
+                let pc_ij = raw.pc_matrix[i][j].unwrap_or(if i == j { 1.0 } else { 0.0 });
+                full_cd[i][j] = orig_cdelt[i] * pc_ij;
+            } else {
+                full_cd[i][j] = if i == j { orig_cdelt[i] } else { 0.0 };
+            }
+        }
+    }
+
+    // Resolve effective per-axis pixel scale (`cdelt`) from the resolved transformation matrix,
+    // accounting for `CDi_j` (including off-diagonal rotation terms) and `PCi_j` + `CDELTi`.
+    let mut effective_cdelt = orig_cdelt;
     for j in 0..4 {
         let has_cd_col = (0..4).any(|i| raw.cd_matrix[i][j].is_some());
-        if !raw.cdelt_seen[j] && has_cd_col {
-            let sum_sq: f64 = (0..4)
-                .map(|i| {
-                    let v = raw.cd_matrix[i][j].unwrap_or(0.0);
-                    v * v
-                })
-                .sum();
+        if has_cd_col {
+            let sum_sq: f64 = (0..4).map(|i| full_cd[i][j] * full_cd[i][j]).sum();
             let norm = sum_sq.sqrt();
             if norm > 0.0 {
                 let sign = match raw.cd_matrix[j][j] {
@@ -701,38 +716,20 @@ fn finalize_image_hdu(
                 effective_cdelt[j] = 0.0;
             }
         } else if raw.cdelt_seen[j] && has_any_pc {
-            let sum_sq: f64 = (0..4)
-                .map(|i| {
-                    let pc_ij = raw.pc_matrix[i][j].unwrap_or(if i == j { 1.0 } else { 0.0 });
-                    let prod = raw.cdelt[i] * pc_ij;
-                    prod * prod
-                })
-                .sum();
+            let sum_sq: f64 = (0..4).map(|i| full_cd[i][j] * full_cd[i][j]).sum();
             let norm = sum_sq.sqrt();
             if norm > 0.0 {
                 let diag_pc = raw.pc_matrix[j][j].unwrap_or(1.0);
-                let sign = if raw.cdelt[j] * diag_pc < 0.0 { -1.0 } else { 1.0 };
+                let sign = if orig_cdelt[j] * diag_pc < 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                };
                 effective_cdelt[j] = sign * norm;
             }
         }
     }
     raw.cdelt = effective_cdelt;
-
-    // Resolve full 4x4 linear transformation matrix (`CDi_j` or `CDELTi * PCi_j`)
-    let mut full_cd = [[0.0f64; 4]; 4];
-    for i in 0..4 {
-        let has_cd_row = (0..4).any(|j| raw.cd_matrix[i][j].is_some());
-        for j in 0..4 {
-            if !raw.cdelt_seen[j] && (has_cd_row || (0..4).any(|r| raw.cd_matrix[r][j].is_some())) {
-                full_cd[i][j] = raw.cd_matrix[i][j].unwrap_or(0.0);
-            } else if has_any_pc {
-                let pc_ij = raw.pc_matrix[i][j].unwrap_or(if i == j { 1.0 } else { 0.0 });
-                full_cd[i][j] = raw.cdelt[i] * pc_ij;
-            } else {
-                full_cd[i][j] = if i == j { raw.cdelt[i] } else { 0.0 };
-            }
-        }
-    }
 
     let mut ctype = [String::new(), String::new(), String::new()];
     let mut cunit = [String::new(), String::new(), String::new()];
@@ -1841,5 +1838,56 @@ mod tests {
         let cube = parse_fits_cube_from_bytes(&mef_9)
             .expect("MEF skipping NAXIS=9 extension must locate subsequent IMAGE HDU");
         assert_eq!(cube.data, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn test_cd_takes_precedence_over_cdelt_and_pc_uses_original_cdelt() {
+        // 1. Explicit rotated CD matrix alongside legacy CDELT1/CDELT2 must preserve rotation
+        let fits_cd_and_cdelt = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                  -32",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    2",
+                "NAXIS2  =                    2",
+                "CDELT1  =              -0.0005",
+                "CDELT2  =               0.0005",
+                "CD1_1   =                  0.0",
+                "CD1_2   =              -0.0002",
+                "CD2_1   =               0.0002",
+                "CD2_2   =                  0.0",
+            ],
+            &[0u8; 16],
+        );
+        let hdr1 = parse_fits_header_from_reader(&mut Cursor::new(&fits_cd_and_cdelt)).unwrap();
+        assert!(hdr1.cd_matrix[0][0].abs() < 1e-12);
+        assert!((hdr1.cd_matrix[0][1] - (-0.0002)).abs() < 1e-12);
+        assert!((hdr1.cd_matrix[1][0] - 0.0002).abs() < 1e-12);
+        assert!(hdr1.cd_matrix[1][1].abs() < 1e-12);
+
+        // 2. 45-degree rotated PC matrix with unequal CDELT1=-0.0002, CDELT2=0.0004
+        // must build full_cd[i][j] = orig_cdelt[i] * PC[i][j] (not collapsed column norms).
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let fits_pc_aniso = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                  -32",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    2",
+                "NAXIS2  =                    2",
+                "CDELT1  =              -0.0002",
+                "CDELT2  =               0.0004",
+                "PC1_1   =    0.707106781186548",
+                "PC1_2   =   -0.707106781186548",
+                "PC2_1   =    0.707106781186548",
+                "PC2_2   =    0.707106781186548",
+            ],
+            &[0u8; 16],
+        );
+        let hdr2 = parse_fits_header_from_reader(&mut Cursor::new(&fits_pc_aniso)).unwrap();
+        assert!((hdr2.cd_matrix[0][0] - (-0.0002 * s)).abs() < 1e-12);
+        assert!((hdr2.cd_matrix[0][1] - (0.0002 * s)).abs() < 1e-12);
+        assert!((hdr2.cd_matrix[1][0] - (0.0004 * s)).abs() < 1e-12);
+        assert!((hdr2.cd_matrix[1][1] - (0.0004 * s)).abs() < 1e-12);
     }
 }

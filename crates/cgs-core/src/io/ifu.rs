@@ -542,7 +542,11 @@ impl IfuCube {
         const MOMENT_STRIP: usize = 256;
         let stride_z = nx * ny;
         let data = &self.cube.data;
-        let dq_data = self.cube.dq_data.as_deref();
+        let dq_data = self
+            .cube
+            .dq_data
+            .as_deref()
+            .filter(|dq| dq.len() >= total_voxels);
         let v_axis = &self.spectral_axis.velocity_kms;
         let pix_thresh = clip * self.rms_noise;
         let min_m0 = if clip > 0.0 {
@@ -983,33 +987,79 @@ fn normalize_cube_spectral_axis_last(mut cube: FitsCube3D) -> FitsCube3D {
         (old_nx, old_nz, old_ny, [0usize, 2, 1])
     };
 
-    let mut transposed = vec![0.0_f32; expected];
-    if spec_ax == 0 {
-        for z_new in 0..new_nz {
-            for y_new in 0..new_ny {
-                for x_new in 0..new_nx {
-                    let old_idx = z_new + old_nx * (x_new + old_ny * y_new);
-                    let new_idx = x_new + new_nx * (y_new + new_ny * z_new);
-                    transposed[new_idx] = cube.data[old_idx];
+    let transpose_voxels = |src: &[f32]| -> Vec<f32> {
+        let mut out = vec![0.0_f32; expected];
+        if spec_ax == 0 {
+            for z_new in 0..new_nz {
+                for y_new in 0..new_ny {
+                    for x_new in 0..new_nx {
+                        let old_idx = z_new + old_nx * (x_new + old_ny * y_new);
+                        let new_idx = x_new + new_nx * (y_new + new_ny * z_new);
+                        out[new_idx] = src[old_idx];
+                    }
+                }
+            }
+        } else {
+            for z_new in 0..new_nz {
+                for y_new in 0..new_ny {
+                    for x_new in 0..new_nx {
+                        let old_idx = x_new + old_nx * (z_new + old_ny * y_new);
+                        let new_idx = x_new + new_nx * (y_new + new_ny * z_new);
+                        out[new_idx] = src[old_idx];
+                    }
                 }
             }
         }
-    } else {
-        for z_new in 0..new_nz {
-            for y_new in 0..new_ny {
-                for x_new in 0..new_nx {
-                    let old_idx = x_new + old_nx * (z_new + old_ny * y_new);
-                    let new_idx = x_new + new_nx * (y_new + new_ny * z_new);
-                    transposed[new_idx] = cube.data[old_idx];
+        out
+    };
+    let transpose_dq = |src: &[u32]| -> Vec<u32> {
+        let mut out = vec![0_u32; expected];
+        if spec_ax == 0 {
+            for z_new in 0..new_nz {
+                for y_new in 0..new_ny {
+                    for x_new in 0..new_nx {
+                        let old_idx = z_new + old_nx * (x_new + old_ny * y_new);
+                        let new_idx = x_new + new_nx * (y_new + new_ny * z_new);
+                        out[new_idx] = src[old_idx];
+                    }
+                }
+            }
+        } else {
+            for z_new in 0..new_nz {
+                for y_new in 0..new_ny {
+                    for x_new in 0..new_nx {
+                        let old_idx = x_new + old_nx * (z_new + old_ny * y_new);
+                        let new_idx = x_new + new_nx * (y_new + new_ny * z_new);
+                        out[new_idx] = src[old_idx];
+                    }
                 }
             }
         }
-    }
+        out
+    };
+
+    let transposed = transpose_voxels(&cube.data);
+    let transposed_err = cube.err_data.as_deref().map(|err| {
+        if err.len() == expected {
+            transpose_voxels(err)
+        } else {
+            err.to_vec()
+        }
+    });
+    let transposed_dq = cube.dq_data.as_deref().map(|dq| {
+        if dq.len() == expected {
+            transpose_dq(dq)
+        } else {
+            dq.to_vec()
+        }
+    });
 
     cube.nx = new_nx;
     cube.ny = new_ny;
     cube.nz = new_nz;
     cube.data = transposed;
+    cube.err_data = transposed_err;
+    cube.dq_data = transposed_dq;
     cube.ctype = [
         cube.ctype[perm[0]].clone(),
         cube.ctype[perm[1]].clone(),
@@ -1035,6 +1085,12 @@ fn normalize_cube_spectral_axis_last(mut cube: FitsCube3D) -> FitsCube3D {
         cube.crpix[perm[1]],
         cube.crpix[perm[2]],
     ];
+    let old_cd = cube.cd_matrix;
+    for i in 0..3 {
+        for j in 0..3 {
+            cube.cd_matrix[i][j] = old_cd[perm[i]][perm[j]];
+        }
+    }
     cube
 }
 
@@ -1291,7 +1347,10 @@ fn estimate_cube_rms(cube: &FitsCube3D) -> f64 {
         if err_data.len() == total_voxels {
             let step = (total_voxels / 4096).max(1);
             let mut errs: Vec<f64> = Vec::with_capacity(4096);
-            let dq = cube.dq_data.as_deref();
+            let dq = cube
+                .dq_data
+                .as_deref()
+                .filter(|d| d.len() >= total_voxels);
             for i in (0..total_voxels).step_by(step) {
                 if dq.is_some_and(|d| d[i] != 0) {
                     continue;
@@ -1316,7 +1375,10 @@ fn estimate_cube_rms(cube: &FitsCube3D) -> f64 {
         (0..nz).collect()
     };
     let step = (stride_z.saturating_mul(edge_channels.len()) / 4096).max(1);
-    let dq = cube.dq_data.as_deref();
+    let dq = cube
+        .dq_data
+        .as_deref()
+        .filter(|d| d.len() >= total_voxels);
     let mut counter = 0usize;
     for &ch in &edge_channels {
         let off = ch * stride_z;
@@ -2041,6 +2103,68 @@ mod tests {
             (wavn_ifu.spectral_axis.dv_kms - (C_KMS * 10.0 / 10_000.0)).abs() < 1e-3,
             "expected dv ~= 299.79 km/s for 10 cm-1 / 10000 cm-1, got {}",
             wavn_ifu.spectral_axis.dv_kms
+        );
+    }
+
+    #[test]
+    fn test_normalize_transposes_companion_err_dq_and_cd_matrix() {
+        // [SPEC=3, X=2, Y=2] cube where voxel (z=1, x=1, y=0) has a huge spike masked by DQ=1
+        // and distinct ERR values per voxel.
+        let (old_nx, old_ny, old_nz) = (3usize, 2usize, 2usize);
+        let n = old_nx * old_ny * old_nz;
+        let mut data = vec![1.0_f32; n];
+        let mut err_data = vec![0.1_f32; n];
+        let mut dq_data = vec![0_u32; n];
+        // old index for (spec=1, x=1, y=0): spec + old_nx * (x + old_ny * y)
+        let (spec_i, x_i, y_i) = (1usize, 1usize, 0usize);
+        let bad_old = spec_i + old_nx * (x_i + old_ny * y_i);
+        data[bad_old] = 1.0e6;
+        err_data[bad_old] = 999.0;
+        dq_data[bad_old] = 1;
+
+        let cube = FitsCube3D {
+            nx: old_nx,
+            ny: old_ny,
+            nz: old_nz,
+            data,
+            vmin: 1.0,
+            vmax: 1.0e6,
+            finite_count: n,
+            ctype: ["WAVE".into(), "RA---TAN".into(), "DEC--TAN".into()],
+            cunit: ["Angstrom".into(), "deg".into(), "deg".into()],
+            crval: [6564.614, 150.0, 2.0],
+            cdelt: [1.0, -0.001, 0.001],
+            crpix: [2.0, 1.0, 1.0],
+            unit: "erg/s/cm2/A".into(),
+            object: "TransposedCube".into(),
+            telescope: "Test".into(),
+            rest_freq_hz: None,
+            rest_wav_m: Some(6564.614e-10),
+            cd_matrix: [[1.0, 0.0, 0.0], [0.0, -0.001, 0.0], [0.0, 0.0, 0.001]],
+            err_data: Some(err_data),
+            dq_data: Some(dq_data),
+            wcs_tab_wave: None,
+        };
+
+        let ifu = IfuCube::from_fits_cube(cube, "T".into(), "test".into());
+        assert_eq!((ifu.cube.nx, ifu.cube.ny, ifu.cube.nz), (2, 2, 3));
+        // new index for (x=1, y=0, z=1): x + nx * (y + ny * z)
+        let bad_new = x_i + ifu.cube.nx * (y_i + ifu.cube.ny * spec_i);
+        assert_eq!(ifu.cube.data[bad_new], 1.0e6);
+        assert_eq!(ifu.cube.err_data.as_ref().unwrap()[bad_new], 999.0);
+        assert_eq!(ifu.cube.dq_data.as_ref().unwrap()[bad_new], 1);
+        // Unmasked voxels must still have DQ=0 and ERR=0.1, so median RMS == 0.1
+        assert!((ifu.rms_noise - 0.1).abs() < 1e-6);
+        // cd_matrix must also be permuted to [RA, DEC, WAVE]
+        assert!((ifu.cube.cd_matrix[0][0] - (-0.001)).abs() < 1e-12);
+        assert!((ifu.cube.cd_matrix[1][1] - 0.001).abs() < 1e-12);
+        assert!((ifu.cube.cd_matrix[2][2] - 1.0).abs() < 1e-12);
+        // Moment-0 at spaxel (x=1, y=0) must exclude the DQ-masked 1e6 spike
+        let moms = ifu.compute_moments(0, 2, 0.0, None);
+        let m0_spaxel = moms.m0[1].expect("spaxel (1,0) should have valid unmasked channels");
+        assert!(
+            m0_spaxel < 1000.0,
+            "DQ mask must align with transposed spike voxel, got m0={m0_spaxel}"
         );
     }
 }
