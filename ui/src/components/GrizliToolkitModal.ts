@@ -367,12 +367,12 @@ function ensureStyles(): void {
       background: var(--bg-hover, rgba(255, 255, 255, 0.12));
     }
     .hs-grizli-btn-primary {
-      background: #0284c7;
-      border-color: #0369a1;
+      background: #0369a1;
+      border-color: #075985;
       color: #ffffff;
     }
     .hs-grizli-btn-primary:hover {
-      background: #0369a1;
+      background: #075985;
     }
     .hs-grizli-body {
       flex: 1;
@@ -472,8 +472,8 @@ function ensureStyles(): void {
       cursor: pointer;
     }
     .hs-grizli-tab[aria-selected="true"] {
-      background: #0284c7;
-      border-color: #0369a1;
+      background: #0369a1;
+      border-color: #075985;
       color: #ffffff;
     }
     .hs-grizli-panel {
@@ -659,6 +659,8 @@ export class GrizliToolkitModal {
   private bridgeStatus: GrizliBridgeStatus | null = null;
   private isLoading = false;
   private errorMsg: string | null = null;
+  private runSeq = 0;
+  private activeAbortController: AbortController | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private escHandler: ((e: KeyboardEvent) => void) | null = null;
   private previouslyFocused: HTMLElement | null = null;
@@ -702,6 +704,10 @@ export class GrizliToolkitModal {
     if (this.backdrop) {
       this.backdrop.hidden = true;
       this.backdrop.setAttribute('aria-hidden', 'true');
+    }
+    if (this.activeAbortController) {
+      this.activeAbortController.abort();
+      this.activeAbortController = null;
     }
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
@@ -748,6 +754,13 @@ export class GrizliToolkitModal {
   }
 
   private async runSolver(): Promise<void> {
+    const seq = ++this.runSeq;
+    if (this.activeAbortController) {
+      this.activeAbortController.abort();
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this.activeAbortController = controller;
+
     this.isLoading = true;
     this.errorMsg = null;
     this.updateErrorBanner();
@@ -756,20 +769,32 @@ export class GrizliToolkitModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.req),
+        signal: controller?.signal,
       });
+      if (seq !== this.runSeq) return;
       if (!resp.ok) {
         const errPayload = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
+        if (seq !== this.runSeq) return;
         throw new Error(errPayload.error || `HTTP ${resp.status}`);
       }
-      this.result = (await resp.json()) as GrizliToolkitResponse;
+      const nextResult = (await resp.json()) as GrizliToolkitResponse;
+      if (seq !== this.runSeq) return;
+      this.result = nextResult;
       if (this.activePaIndex >= this.result.beams.length) {
         this.activePaIndex = 0;
       }
     } catch (err) {
+      if (seq !== this.runSeq) return;
+      if (err instanceof Error && err.name === 'AbortError') return;
       this.errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
-      this.isLoading = false;
-      this.renderResults();
+      if (seq === this.runSeq) {
+        if (this.activeAbortController === controller) {
+          this.activeAbortController = null;
+        }
+        this.isLoading = false;
+        this.renderResults();
+      }
     }
   }
 
@@ -823,6 +848,7 @@ export class GrizliToolkitModal {
               <select id="hs-grizli-pa" class="hs-grizli-select" data-input="pa">
                 <option value="0,90">2 Orthogonal PAs (0, 90 deg)</option>
                 <option value="15,105">2 Roll PAs (15, 105 deg)</option>
+                <option value="30,120">2 Roll PAs (30, 120 deg)</option>
                 <option value="20,110,200">3 Roll PAs (20, 110, 200 deg)</option>
                 <option value="0">Single PA (0 deg)</option>
               </select>
@@ -995,6 +1021,17 @@ export class GrizliToolkitModal {
     };
     setVal('[data-input="preset"]', this.req.preset_id);
     setVal('[data-input="grism"]', this.req.grism);
+    const paValue = this.req.position_angles_deg.map((p) => String(Math.round(p))).join(',');
+    const paSel = this.backdrop.querySelector<HTMLSelectElement>('[data-input="pa"]');
+    if (paSel) {
+      if (!Array.from(paSel.options).some((opt) => opt.value === paValue)) {
+        const customOpt = document.createElement('option');
+        customOpt.value = paValue;
+        customOpt.textContent = `Custom PAs (${paValue} deg)`;
+        paSel.appendChild(customOpt);
+      }
+      paSel.value = paValue;
+    }
     setVal('[data-input="z_true"]', String(this.req.z_true));
     setVal('[data-input="contam_strength"]', String(this.req.contam_strength));
     setVal('[data-input="r_eff_arcsec"]', String(this.req.r_eff_arcsec));
@@ -1075,7 +1112,7 @@ export class GrizliToolkitModal {
       .map(
         (b, idx) =>
           `<button type="button" class="hs-grizli-btn" data-pa-idx="${idx}" style="${
-            idx === this.activePaIndex ? 'border-color:#0284c7;font-weight:700;' : ''
+            idx === this.activePaIndex ? 'border-color:#0369a1;font-weight:700;' : ''
           }">PA ${Math.round(b.pa_deg)} deg</button>`,
       )
       .join(' ');

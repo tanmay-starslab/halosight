@@ -31,7 +31,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const STAMP_SIZE: usize = 21;
-const BEAM_N_WAVE: usize = 96;
+const MIN_BEAM_N_WAVE: usize = 96;
+const MAX_BEAM_N_WAVE: usize = 384;
 const BEAM_N_SPATIAL: usize = 21;
 const MIN_Z_GRID: usize = 40;
 const MAX_Z_GRID: usize = 400;
@@ -435,6 +436,54 @@ fn sanitize_finite(v: f64) -> f64 {
     }
 }
 
+/// Abramowitz & Stegun 7.1.26 rational approximation to erf(x) (max error < 1.5e-7).
+fn erf_approx(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let poly = t
+        * (0.254829592
+            + t * (-0.284496736
+                + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    sign * (1.0 - poly * (-ax * ax).exp())
+}
+
+/// Choose wavelength grid length scaled to the disperser spectral resolution R,
+/// bounded in `[MIN_BEAM_N_WAVE, MAX_BEAM_N_WAVE]`.
+fn beam_n_wave_for_grism(spec: &GrismSpec) -> usize {
+    let wave_mid = 0.5 * (spec.wave_min_um + spec.wave_max_um);
+    let fwhm_um = (wave_mid / spec.spectral_r.max(50.0)).max(1e-4);
+    // Target ~2 samples per FWHM across the bandpass, capped for interactive speed
+    let nyquist = ((spec.wave_max_um - spec.wave_min_um) / (0.5 * fwhm_um)).ceil() as usize;
+    nyquist.clamp(MIN_BEAM_N_WAVE, MAX_BEAM_N_WAVE)
+}
+
+/// Exact bin-averaged Gaussian emission-line flux density in `1e-19 erg s^-1 cm^-2 A^-1`
+/// integrated over `[w - 0.5 * dw_um, w + 0.5 * dw_um]`, conserving total line flux
+/// regardless of bin width relative to `sigma_um`.
+fn bin_integrated_gaussian_flam_1e19(
+    w_center_um: f64,
+    dw_um: f64,
+    obs_um: f64,
+    sigma_um: f64,
+    flux_1e17: f64,
+) -> f64 {
+    let half_dw = 0.5 * dw_um;
+    if (w_center_um - obs_um).abs() > 6.5 * sigma_um + half_dw {
+        return 0.0;
+    }
+    let inv_s2 = 1.0 / (std::f64::consts::SQRT_2 * sigma_um);
+    let z_lo = (w_center_um - half_dw - obs_um) * inv_s2;
+    let z_hi = (w_center_um + half_dw - obs_um) * inv_s2;
+    let frac = 0.5 * (erf_approx(z_hi) - erf_approx(z_lo));
+    if frac <= 0.0 {
+        return 0.0;
+    }
+    let dw_ang = (dw_um * 1e4).max(1e-6);
+    // 1e-17 erg/s/cm^2 = 100 * (1e-19 erg/s/cm^2)
+    (flux_1e17 * 100.0 * frac) / dw_ang
+}
+
 /// Curated JWST & HST slitless grism presets.
 pub fn grizli_presets() -> Vec<GrizliPreset> {
     vec![
@@ -704,6 +753,12 @@ fn evaluate_1d_model_components(
         (REST_SII_UM, 0.14 * flux_ha_1e17),
     ];
 
+    let dw_um = if wave_um.len() >= 2 {
+        (wave_um[1] - wave_um[0]).abs().max(1e-6)
+    } else {
+        (spec.wave_max_um - spec.wave_min_um).max(1e-4)
+    };
+
     for (iw, &w) in wave_um.iter().enumerate() {
         let c_val = cont_pivot_flam_1e19 * (w / wave_pivot).powf(uv_slope_beta);
         cont[iw] = sanitize_finite(c_val.max(0.0));
@@ -721,14 +776,7 @@ fn evaluate_1d_model_components(
             let sigma_um = (inst_sigma_um * inst_sigma_um + morph_broadening_um * morph_broadening_um)
                 .sqrt()
                 .max(0.0008);
-            let dw = w - obs_um;
-            if dw.abs() < 6.0 * sigma_um {
-                // Convert flux [1e-17 erg/s/cm^2] to f_lambda [1e-19 erg/s/cm^2/A]:
-                // 1e-17 / A = 100 * (1e-19 / A), and sigma_A = sigma_um * 1e4
-                let sigma_ang = sigma_um * 1e4;
-                let amp_1e19 = (flux_1e17 * 100.0) / ((2.0 * PI).sqrt() * sigma_ang);
-                l_val += amp_1e19 * (-0.5 * (dw / sigma_um).powi(2)).exp();
-            }
+            l_val += bin_integrated_gaussian_flam_1e19(w, dw_um, obs_um, sigma_um, flux_1e17);
         }
         lines[iw] = sanitize_finite(l_val);
     }
@@ -743,11 +791,23 @@ fn template_basis_at_z(
     wave_um: &[f64],
     z: f64,
     morph_broadening_um: f64,
-) -> [[f64; BEAM_N_WAVE]; 5] {
+) -> [Vec<f64>; 5] {
+    let n_wave = wave_um.len();
+    let dw_um = if n_wave >= 2 {
+        (wave_um[1] - wave_um[0]).abs().max(1e-6)
+    } else {
+        (spec.wave_max_um - spec.wave_min_um).max(1e-4)
+    };
     let wave_pivot = 0.5 * (spec.wave_min_um + spec.wave_max_um);
-    let mut basis = [[0.0f64; BEAM_N_WAVE]; 5];
+    let mut basis = [
+        vec![0.0; n_wave],
+        vec![0.0; n_wave],
+        vec![0.0; n_wave],
+        vec![0.0; n_wave],
+        vec![0.0; n_wave],
+    ];
 
-    let add_gauss = |arr: &mut [f64; BEAM_N_WAVE], rest_um: f64, rel_amp: f64| {
+    let add_gauss = |arr: &mut [f64], rest_um: f64, rel_amp: f64| {
         let obs_um = rest_um * (1.0 + z);
         if obs_um < spec.wave_min_um - 0.08 || obs_um > spec.wave_max_um + 0.08 {
             return;
@@ -756,13 +816,8 @@ fn template_basis_at_z(
         let sigma_um = (inst_sigma_um * inst_sigma_um + morph_broadening_um * morph_broadening_um)
             .sqrt()
             .max(0.0008);
-        let sigma_ang = sigma_um * 1e4;
-        let norm = 100.0 * rel_amp / ((2.0 * PI).sqrt() * sigma_ang);
         for (iw, &w) in wave_um.iter().enumerate() {
-            let dw = w - obs_um;
-            if dw.abs() < 6.0 * sigma_um {
-                arr[iw] += norm * (-0.5 * (dw / sigma_um).powi(2)).exp();
-            }
+            arr[iw] += bin_integrated_gaussian_flam_1e19(w, dw_um, obs_um, sigma_um, rel_amp);
         }
     };
 
@@ -783,7 +838,7 @@ fn template_basis_at_z(
 
 /// Solve a small non-negative weighted least squares problem (`n <= 5`) using projected Gauss-Seidel.
 fn solve_nnls_small(
-    basis: &[[f64; BEAM_N_WAVE]],
+    basis: &[Vec<f64>],
     y: &[f64],
     inv_var: &[f64],
     n_basis: usize,
@@ -890,10 +945,11 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
     let spec = req.grism.spec();
     let mut rng = SplitMix64::new(req.seed);
 
-    // Build wavelength grid and spatial axis
-    let wave_um: Vec<f64> = (0..BEAM_N_WAVE)
+    // Build wavelength grid scaled to disperser resolution and spatial axis
+    let n_wave = beam_n_wave_for_grism(&spec);
+    let wave_um: Vec<f64> = (0..n_wave)
         .map(|i| {
-            let u = i as f64 / (BEAM_N_WAVE - 1) as f64;
+            let u = i as f64 / (n_wave - 1) as f64;
             spec.wave_min_um + u * (spec.wave_max_um - spec.wave_min_um)
         })
         .collect();
@@ -932,9 +988,9 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
 
     // 1. Forward-model 2D dispersed grism beams for each PA
     let mut beams: Vec<GrizliBeam2D> = Vec::with_capacity(req.position_angles_deg.len());
-    let mut opt_num = vec![0.0; BEAM_N_WAVE];
-    let mut opt_den = vec![0.0; BEAM_N_WAVE];
-    let mut opt_contam = vec![0.0; BEAM_N_WAVE];
+    let mut opt_num = vec![0.0; n_wave];
+    let mut opt_den = vec![0.0; n_wave];
+    let mut opt_contam = vec![0.0; n_wave];
     let mut total_contam_frac = 0.0;
 
     let r_eff_line_true = (req.r_eff_arcsec * req.line_r_eff_scale).clamp(0.04, 2.0);
@@ -967,7 +1023,7 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
         let contam_slope = 0.032 * pa_rad.sin(); // slight trace tilt across wavelength
         let contam_width = 1.65;
 
-        let n_pix = BEAM_N_SPATIAL * BEAM_N_WAVE;
+        let n_pix = BEAM_N_SPATIAL * n_wave;
         let mut science_2d = vec![0.0; n_pix];
         let mut contam_model_2d = vec![0.0; n_pix];
         let mut clean_2d = vec![0.0; n_pix];
@@ -977,10 +1033,10 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
         let mut beam_target_flux = 0.0;
         let mut beam_contam_flux = 0.0;
 
-        for iw in 0..BEAM_N_WAVE {
+        for iw in 0..n_wave {
             let sens = sensitivity[iw];
-            let u_w = iw as f64 / (BEAM_N_WAVE - 1) as f64 - 0.5;
-            let contam_yc = contam_y0 + contam_slope * (iw as f64 - 0.5 * BEAM_N_WAVE as f64);
+            let u_w = iw as f64 / (n_wave - 1) as f64 - 0.5;
+            let contam_yc = contam_y0 + contam_slope * (u_w * 96.0);
             let contam_sed = cont_pivot_flam.max(0.5)
                 * req.contam_strength
                 * (1.0 - 0.25 * u_w)
@@ -992,7 +1048,7 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
             let mut col_w_sum = 0.0;
 
             for iy in 0..BEAM_N_SPATIAL {
-                let idx = iy * BEAM_N_WAVE + iw;
+                let idx = iy * n_wave + iw;
                 let target_sig =
                     (cont_1d_true[iw] * cont_prof[iy] + lines_1d_true[iw] * line_prof[iy]) * sens;
 
@@ -1070,7 +1126,7 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
         beams.push(GrizliBeam2D {
             pa_deg,
             disperser_label: format!("{} (PA {:.0} deg)", spec.disperser, pa_deg),
-            n_wave: BEAM_N_WAVE,
+            n_wave,
             n_spatial: BEAM_N_SPATIAL,
             wave_um: wave_um.clone(),
             spatial_arcsec: spatial_arcsec.clone(),
@@ -1088,12 +1144,12 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
     let mean_contam_fraction = sanitize_finite(total_contam_frac / n_pa.max(1.0));
 
     // 2. Construct optimally extracted 1D spectrum
-    let mut flux_1d = vec![0.0; BEAM_N_WAVE];
-    let mut err_1d = vec![1.0; BEAM_N_WAVE];
-    let mut inv_var_1d = vec![0.0; BEAM_N_WAVE];
-    let mut contam_1d = vec![0.0; BEAM_N_WAVE];
+    let mut flux_1d = vec![0.0; n_wave];
+    let mut err_1d = vec![1.0; n_wave];
+    let mut inv_var_1d = vec![0.0; n_wave];
+    let mut contam_1d = vec![0.0; n_wave];
 
-    for iw in 0..BEAM_N_WAVE {
+    for iw in 0..n_wave {
         if opt_den[iw] > 1e-12 {
             flux_1d[iw] = sanitize_finite(opt_num[iw] / opt_den[iw]);
             let err = (1.0 / opt_den[iw]).sqrt().max(1e-3);
@@ -1113,7 +1169,13 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
     let mut best_chi2 = f64::INFINITY;
     let mut best_idx = 0usize;
     let mut best_coeffs = vec![0.0; 5];
-    let mut best_basis = [[0.0f64; BEAM_N_WAVE]; 5];
+    let mut best_basis = [
+        vec![0.0; n_wave],
+        vec![0.0; n_wave],
+        vec![0.0; n_wave],
+        vec![0.0; n_wave],
+        vec![0.0; n_wave],
+    ];
 
     for iz in 0..req.n_z_grid {
         let u = iz as f64 / (req.n_z_grid - 1) as f64;
@@ -1186,9 +1248,9 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
     let z_risk = sanitize_finite(z_risk.clamp(0.0, 1.0));
 
     // Construct best-fit 1D spectrum array
-    let mut spectrum_1d = Vec::with_capacity(BEAM_N_WAVE);
+    let mut spectrum_1d = Vec::with_capacity(n_wave);
     let mut resid_sq_sum = 0.0;
-    for iw in 0..BEAM_N_WAVE {
+    for iw in 0..n_wave {
         let mut model_val = 0.0;
         for a in 0..5 {
             model_val += best_coeffs[a] * best_basis[a][iw];
@@ -1204,7 +1266,7 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
             sensitivity: sanitize_finite(sensitivity[iw]),
         });
     }
-    let residual_rms = sanitize_finite((resid_sq_sum / BEAM_N_WAVE as f64).sqrt());
+    let residual_rms = sanitize_finite((resid_sq_sum / n_wave as f64).sqrt());
 
     // 4. Spatially Resolved 2D Emission-Line Maps (H-alpha, [OIII] 5007, [OII] 3727)
     let cont_stamp_direct = build_sersic_stamp(
@@ -1331,7 +1393,7 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
         });
     }
 
-    let dof = (BEAM_N_WAVE as f64 - 5.0).max(1.0);
+    let dof = (n_wave as f64 - 5.0).max(1.0);
     let delta_chi2 = (chi2_continuum_only - best_chi2).max(0.0);
     let redshift_fit = GrizliRedshiftSummary {
         z_true: sanitize_finite(req.z_true),
@@ -1579,7 +1641,8 @@ mod tests {
         let res = run_grizli_toolkit(&req).expect("default grizli run should succeed");
         assert_eq!(res.grism, GrizliGrism::NirissGr150r);
         assert_eq!(res.beams.len(), 2);
-        assert_eq!(res.spectrum_1d.len(), BEAM_N_WAVE);
+        assert_eq!(res.spectrum_1d.len(), res.beams[0].n_wave);
+        assert!(res.spectrum_1d.len() >= MIN_BEAM_N_WAVE);
         assert_eq!(res.pz_grid.len(), req.n_z_grid);
         assert_eq!(res.line_maps.len(), 3);
         assert!(
@@ -1620,6 +1683,59 @@ mod tests {
             assert!(!json.contains("NaN"));
             assert!(!json.contains("Infinity"));
         }
+    }
+
+    #[test]
+    fn nircam_f444w_fresco_resolves_and_conserves_halpha_line_flux() {
+        let fresco = grizli_presets()
+            .into_iter()
+            .find(|p| p.id == "nircam_fresco_z52")
+            .expect("nircam_fresco_z52 preset must exist")
+            .request;
+        let res = run_grizli_toolkit(&fresco).expect("FRESCO preset should succeed");
+        assert!(
+            res.spectrum_1d.len() >= 300,
+            "NIRCam WFSS R~1600 grid should scale with resolution, got {}",
+            res.spectrum_1d.len()
+        );
+        assert!(
+            res.redshift_fit.delta_chi2 > 50.0,
+            "FRESCO H-alpha line must be strongly detected in p(z), got delta_chi2={}",
+            res.redshift_fit.delta_chi2
+        );
+
+        // Verify bin-integrated line flux conservation even when a line falls midway between bins
+        let spec = fresco.grism.spec();
+        let n_wave = beam_n_wave_for_grism(&spec);
+        let wave_um: Vec<f64> = (0..n_wave)
+            .map(|i| spec.wave_min_um + (i as f64 / (n_wave - 1) as f64) * (spec.wave_max_um - spec.wave_min_um))
+            .collect();
+        let dw_um = wave_um[1] - wave_um[0];
+        let mid_wave = 0.5 * (wave_um[n_wave / 2] + wave_um[n_wave / 2 + 1]);
+        let z_between = mid_wave / REST_HA_UM - 1.0;
+        let (_, lines) = evaluate_1d_model_components(
+            &spec,
+            &wave_um,
+            z_between,
+            1.0,
+            -1.9,
+            10.0,
+            0.0,
+            0.0,
+            0.0011,
+        );
+        // Integrate only around H-alpha (exclude [SII] at 0.6725 um)
+        let ha_obs = REST_HA_UM * (1.0 + z_between);
+        let integrated_ha_1e17: f64 = wave_um
+            .iter()
+            .zip(lines.iter())
+            .filter(|(&w, _)| (w - ha_obs).abs() < 0.03)
+            .map(|(_, &flam)| flam * (dw_um * 1e4) / 100.0)
+            .sum();
+        assert!(
+            (integrated_ha_1e17 - 10.0).abs() < 0.15,
+            "Bin-integrated H-alpha flux must conserve input 10.0, got {integrated_ha_1e17}"
+        );
     }
 
     #[test]
