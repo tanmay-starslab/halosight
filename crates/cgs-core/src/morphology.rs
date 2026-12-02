@@ -1171,9 +1171,9 @@ fn project_snapshot_gri_cutout(
     };
 
     struct StarSplatAcc {
-        g_img: Vec<f32>,
-        r_img: Vec<f32>,
-        i_img: Vec<f32>,
+        g_img: Vec<f64>,
+        r_img: Vec<f64>,
+        i_img: Vec<f64>,
         tot_lg: f64,
         tot_lr: f64,
         tot_li: f64,
@@ -1184,9 +1184,9 @@ fn project_snapshot_gri_cutout(
     impl StarSplatAcc {
         fn new(n_pix: usize) -> Self {
             Self {
-                g_img: vec![0.0f32; n_pix],
-                r_img: vec![0.0f32; n_pix],
-                i_img: vec![0.0f32; n_pix],
+                g_img: vec![0.0f64; n_pix],
+                r_img: vec![0.0f64; n_pix],
+                i_img: vec![0.0f64; n_pix],
                 tot_lg: 0.0,
                 tot_lr: 0.0,
                 tot_li: 0.0,
@@ -1304,9 +1304,9 @@ fn project_snapshot_gri_cutout(
                             for (kx, &wx_val) in wx.iter().enumerate().take(nx) {
                                 let w = wy_norm * wx_val;
                                 let pix = row + x0 + kx;
-                                acc.g_img[pix] += (lg * w) as f32;
-                                acc.r_img[pix] += (lr * w) as f32;
-                                acc.i_img[pix] += (li * w) as f32;
+                                acc.g_img[pix] += lg * w;
+                                acc.r_img[pix] += lr * w;
+                                acc.i_img[pix] += li * w;
                             }
                         }
                     }
@@ -1317,9 +1317,9 @@ fn project_snapshot_gri_cutout(
             .unwrap_or_else(|| StarSplatAcc::new(n_pix))
     };
 
-    let g_img = splat.g_img;
-    let r_img = splat.r_img;
-    let i_img = splat.i_img;
+    let g_img: Vec<f32> = splat.g_img.into_iter().map(|v| v as f32).collect();
+    let r_img: Vec<f32> = splat.r_img.into_iter().map(|v| v as f32).collect();
+    let i_img: Vec<f32> = splat.i_img.into_iter().map(|v| v as f32).collect();
     let tot_lg = splat.tot_lg;
     let tot_lr = splat.tot_lr;
     let tot_li = splat.tot_li;

@@ -229,7 +229,7 @@ function ensureBayesianStyles(): void {
   style.id = STYLE_ID;
   style.textContent = `
     .ba-backdrop {
-      z-index: 96;
+      z-index: var(--z-modal, 200);
     }
     .ba-card {
       width: min(97vw, 1380px);

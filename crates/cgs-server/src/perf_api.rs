@@ -163,7 +163,16 @@ fn hit_rate_pct(hits: u64, misses: u64) -> f64 {
 
 /// `GET /api/perf/telemetry`
 pub async fn perf_telemetry_handler(State(state): State<AppState>) -> Json<PerfTelemetryResponse> {
-    let (process_rss_mb, process_peak_rss_mb, rss_source) = sample_process_rss();
+    let derived_cache = std::sync::Arc::clone(&state.derived_cache);
+    let ((process_rss_mb, process_peak_rss_mb, rss_source), derived) =
+        tokio::task::spawn_blocking(move || (sample_process_rss(), derived_cache.stats()))
+            .await
+            .unwrap_or_else(|_| {
+                (
+                    (0.0, None, "unavailable"),
+                    cgs_core::derived_cache::DerivedCacheStats::default(),
+                )
+            });
     let rayon_threads = rayon_thread_count();
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -236,8 +245,6 @@ pub async fn perf_telemetry_handler(State(state): State<AppState>) -> Json<PerfT
         .read()
         .map(|g| (g.len() as u64, g.total_bytes() as u64, g.max_bytes() as u64))
         .unwrap_or((0, 0, 0));
-
-    let derived = state.derived_cache.stats();
 
     let obj_hits = counters.object_cache_hits.load(Ordering::Relaxed);
     let obj_misses = counters.object_cache_misses.load(Ordering::Relaxed);

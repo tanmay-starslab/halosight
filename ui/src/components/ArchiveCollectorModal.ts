@@ -219,7 +219,7 @@ function ensureArchiveCollectorStyles(): void {
     .arch-backdrop {
       position: fixed;
       inset: 0;
-      z-index: 1210;
+      z-index: var(--z-modal, 200);
       display: none;
       align-items: center;
       justify-content: center;

@@ -721,7 +721,7 @@ fn planck_f_nu(wave_um: f64, temp_k: f64) -> f64 {
     if x > 500.0 {
         return 0.0;
     }
-    let exp_m1 = x.exp() - 1.0;
+    let exp_m1 = x.exp_m1();
     if exp_m1 <= 0.0 {
         return 0.0;
     }
@@ -2801,6 +2801,23 @@ mod tests {
                 "Filter integration parity mismatch at {lam_eff} um: rel={rel}"
             );
         }
+    }
+
+    #[test]
+    fn planck_f_nu_rayleigh_jeans_limit_accurate() {
+        // At lambda = 1e6 um (1 m radio) and T = 1e5 K, x = h*nu/(k_B*T) ~ 1.44e-7 << 1.
+        // Rayleigh-Jeans limit: B_nu -> 2 * k_B * T * nu^2 / c^2 * (1 - x/2).
+        let wave_um = 1.0e6_f64;
+        let temp_k = 1.0e5_f64;
+        let nu = C_CGS / (wave_um * 1.0e-4);
+        let x = (H_PLANCK_CGS * nu) / (K_BOLTZ_CGS * temp_k);
+        let expected = (2.0 * K_BOLTZ_CGS * temp_k * nu * nu / (C_CGS * C_CGS)) / (1.0 + 0.5 * x);
+        let got = planck_f_nu(wave_um, temp_k);
+        let rel = (got - expected).abs() / expected;
+        assert!(
+            got > 0.0 && rel < 1.0e-10,
+            "Rayleigh-Jeans mismatch: got={got:e} vs expected={expected:e} (rel={rel:e})"
+        );
     }
 
     #[test]

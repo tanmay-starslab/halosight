@@ -132,7 +132,7 @@ function ensureStyles(): void {
 .cloudy-tk-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 100;
+  z-index: var(--z-modal, 200);
   display: none;
   align-items: center;
   justify-content: center;
@@ -554,6 +554,7 @@ export class CloudyToolkitModal {
   private popoutFlag = false;
   private previousFocus: HTMLElement | null = null;
   private params: CloudyToolkitParams = { ...DEFAULT_CLOUDY_PARAMS };
+  private unsubStore: (() => void) | null = null;
   private unsubSettings: (() => void) | null = null;
   private useCustomU = false;
   private data: CloudyToolkitResponse | null = null;
@@ -586,7 +587,7 @@ export class CloudyToolkitModal {
     this.applyIonizationTableDefault(settingsStore.get().ionizationTable);
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && changed.has('theme')) {
         this.drawAllPlots();
       }
@@ -1392,6 +1393,8 @@ export class CloudyToolkitModal {
 
   destroy(): void {
     this.close({ silent: true });
+    this.unsubStore?.();
+    this.unsubStore = null;
     this.unsubSettings?.();
     this.unsubSettings = null;
     this.detachResizeObserver();

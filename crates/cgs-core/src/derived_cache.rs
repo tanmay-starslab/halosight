@@ -117,8 +117,10 @@ pub struct DerivedDiskCache {
     writes: AtomicU64,
     evictions: AtomicU64,
     access_seq: AtomicU64,
-    /// Protects LRU eviction sweeps and per-key access rank tracking.
+    /// Protects per-key in-memory access rank tracking (never held across disk I/O).
     lru_lock: Mutex<std::collections::HashMap<String, u64>>,
+    /// Serializes disk eviction sweeps without blocking concurrent `get()`/`record_access()` calls.
+    evict_lock: Mutex<()>,
 }
 
 impl DerivedDiskCache {
@@ -134,6 +136,7 @@ impl DerivedDiskCache {
             evictions: AtomicU64::new(0),
             access_seq: AtomicU64::new(1),
             lru_lock: Mutex::new(std::collections::HashMap::new()),
+            evict_lock: Mutex::new(()),
         }
     }
 
@@ -292,23 +295,38 @@ impl DerivedDiskCache {
     }
 
     fn enforce_lru_budget(&self, keep_digest: &str) -> io::Result<()> {
-        let Ok(mut access_map) = self.lru_lock.lock() else {
+        // Serialize eviction sweeps separately from `lru_lock` so concurrent `get()` /
+        // `record_access()` calls never stall behind 256-shard directory scans or unlinks.
+        let Ok(_evict_guard) = self.evict_lock.lock() else {
             return Ok(());
         };
-        let mut entries = self.scan_entries();
+        let entries = self.scan_entries();
         let mut total_bytes: u64 = entries.iter().map(|e| e.size).sum();
         if total_bytes <= self.max_bytes {
             return Ok(());
         }
 
+        // Briefly lock `lru_lock` only to snapshot in-memory access sequence numbers.
+        let mut ranked: Vec<(u64, DiskEntryMeta)> = {
+            let access_map = self.lru_lock.lock().ok();
+            entries
+                .into_iter()
+                .map(|e| {
+                    let seq = access_map
+                        .as_ref()
+                        .and_then(|m| m.get(&e.digest).copied())
+                        .unwrap_or(0);
+                    (seq, e)
+                })
+                .collect()
+        };
+
         // Sort oldest-used first: primary key is in-memory access sequence (0 if unseen since boot),
         // secondary key is filesystem mtime_ns.
-        entries.sort_by_key(|e| {
-            let seq = access_map.get(&e.digest).copied().unwrap_or(0);
-            (seq, e.mtime_ns)
-        });
+        ranked.sort_by_key(|(seq, e)| (*seq, e.mtime_ns));
 
-        for entry in entries {
+        let mut evicted_digests = Vec::new();
+        for (_seq, entry) in ranked {
             if total_bytes <= self.max_bytes {
                 break;
             }
@@ -317,8 +335,16 @@ impl DerivedDiskCache {
             }
             if fs::remove_file(&entry.path).is_ok() {
                 total_bytes = total_bytes.saturating_sub(entry.size);
-                access_map.remove(&entry.digest);
+                evicted_digests.push(entry.digest);
                 self.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        if !evicted_digests.is_empty() {
+            if let Ok(mut access_map) = self.lru_lock.lock() {
+                for digest in evicted_digests {
+                    access_map.remove(&digest);
+                }
             }
         }
         Ok(())
@@ -542,6 +568,35 @@ mod tests {
         cache.put_json(&key, &stub).unwrap();
         let loaded: ProfileStub = cache.get_json(&key).expect("JSON derived entry should hit");
         assert_eq!(loaded, stub);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_derived_cache_concurrent_reads_and_lru_eviction() {
+        use std::sync::Arc;
+
+        let root = unique_temp_dir("concurrent-lru");
+        let cache = Arc::new(DerivedDiskCache::new(&root).with_max_bytes(4096));
+        let hot_key = DerivedCacheKey::from_parts("sim.bin", 1, 1, "hot");
+        cache.put(&hot_key, &vec![42u8; 1024]).unwrap();
+
+        let reader_cache = Arc::clone(&cache);
+        let reader_key = hot_key.clone();
+        let reader = std::thread::spawn(move || {
+            for _ in 0..20 {
+                let _ = reader_cache.get(&reader_key);
+            }
+        });
+
+        for i in 0..12 {
+            let k = DerivedCacheKey::from_parts("sim.bin", 1, 1, format!("entry-{i}"));
+            cache.put(&k, &vec![i as u8; 1500]).unwrap();
+        }
+        reader.join().unwrap();
+
+        let stats = cache.stats();
+        assert!(stats.total_bytes <= 4096);
+        assert!(stats.evictions >= 6);
         let _ = fs::remove_dir_all(&root);
     }
 }

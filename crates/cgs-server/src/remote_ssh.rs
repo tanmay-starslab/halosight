@@ -937,23 +937,73 @@ fn parse_nvidia_smi_csv(raw: &str) -> Vec<GpuInfo> {
     gpus
 }
 
+const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(3);
+const NVIDIA_SMI_MAX_STDOUT_BYTES: usize = 64 * 1024;
+
+fn run_command_stdout_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<String> {
+    use std::io::Read;
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(max_bytes as u64).read_to_end(&mut buf);
+        buf
+    });
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    let _ = reader.join();
+                    return None;
+                }
+                let bytes = reader.join().ok()?;
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 fn detect_local_gpus_once() -> Vec<GpuInfo> {
     static LOCAL_GPUS: OnceLock<Vec<GpuInfo>> = OnceLock::new();
     LOCAL_GPUS
         .get_or_init(|| {
-            let output = std::process::Command::new("nvidia-smi")
-                .args([
-                    "--query-gpu=name,memory.total",
-                    "--format=csv,noheader,nounits",
-                ])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output();
-            match output {
-                Ok(out) if out.status.success() => {
-                    parse_nvidia_smi_csv(&String::from_utf8_lossy(&out.stdout))
-                }
-                _ => Vec::new(),
+            let mut cmd = std::process::Command::new("nvidia-smi");
+            cmd.args([
+                "--query-gpu=name,memory.total",
+                "--format=csv,noheader,nounits",
+            ]);
+            match run_command_stdout_with_timeout(
+                &mut cmd,
+                NVIDIA_SMI_TIMEOUT,
+                NVIDIA_SMI_MAX_STDOUT_BYTES,
+            ) {
+                Some(stdout) => parse_nvidia_smi_csv(&stdout),
+                None => Vec::new(),
             }
         })
         .clone()
@@ -2565,7 +2615,10 @@ impl RemoteSshManager {
             });
         }
 
-        Ok(self.current_status())
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || manager.current_status())
+            .await
+            .map_err(|e| format!("failed collecting remote status: {e}"))
     }
 
     fn session_holds_job(&self, jid: &str) -> bool {
@@ -2762,9 +2815,14 @@ pub async fn profiles_upsert_handler(
     State(state): State<AppState>,
     Json(req): Json<UpsertProfileRequest>,
 ) -> Response {
-    match state.remote_ssh.upsert_profile(req) {
-        Ok(profile) => (StatusCode::OK, Json(profile)).into_response(),
-        Err(err) => json_error(StatusCode::BAD_REQUEST, err),
+    let manager = state.remote_ssh.clone();
+    match tokio::task::spawn_blocking(move || manager.upsert_profile(req)).await {
+        Ok(Ok(profile)) => (StatusCode::OK, Json(profile)).into_response(),
+        Ok(Err(err)) => json_error(StatusCode::BAD_REQUEST, err),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed saving remote profile: {e}"),
+        ),
     }
 }
 
@@ -2772,14 +2830,20 @@ pub async fn profiles_delete_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    match state.remote_ssh.delete_profile(&id) {
-        Ok(true) => (
+    let manager = state.remote_ssh.clone();
+    let id_for_task = id.clone();
+    match tokio::task::spawn_blocking(move || manager.delete_profile(&id_for_task)).await {
+        Ok(Ok(true)) => (
             StatusCode::OK,
             Json(serde_json::json!({ "ok": true, "deleted_id": id })),
         )
             .into_response(),
-        Ok(false) => json_error(StatusCode::NOT_FOUND, format!("profile '{id}' not found")),
-        Err(err) => json_error(StatusCode::BAD_REQUEST, err),
+        Ok(Ok(false)) => json_error(StatusCode::NOT_FOUND, format!("profile '{id}' not found")),
+        Ok(Err(err)) => json_error(StatusCode::BAD_REQUEST, err),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed deleting remote profile: {e}"),
+        ),
     }
 }
 
@@ -4983,5 +5047,20 @@ Host raven
 
         server_handle.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_stdout_with_timeout_kills_hung_process() {
+        let started = Instant::now();
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("5");
+        let out = run_command_stdout_with_timeout(&mut cmd, Duration::from_millis(120), 4096);
+        assert!(out.is_none(), "hung subprocess should time out and return None");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout helper should terminate hung subprocess promptly, took {:?}",
+            started.elapsed()
+        );
     }
 }

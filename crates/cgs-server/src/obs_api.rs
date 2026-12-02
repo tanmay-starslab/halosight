@@ -115,16 +115,30 @@ pub async fn obs_upload_handler(
         redshift_range: req.redshift_range,
     };
 
-    let mut survey = match parse_obs_table_with_meta(&req.csv_text, &req.name, &meta) {
-        Ok(s) => s,
-        Err(msg) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": msg })),
-            )
-                .into_response();
-        }
-    };
+    let csv_text = req.csv_text;
+    let name = req.name;
+    let mut survey =
+        match tokio::task::spawn_blocking(move || parse_obs_table_with_meta(&csv_text, &name, &meta))
+            .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(msg)) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": msg })),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": format!("CSV/TSV parse worker failed: {err}")
+                    })),
+                )
+                    .into_response();
+            }
+        };
 
     if let Ok(mut guard) = state.custom_obs_surveys.write() {
         // Ensure unique ID if same name uploaded twice; replace existing custom survey with same ID.

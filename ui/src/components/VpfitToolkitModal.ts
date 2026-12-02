@@ -140,7 +140,7 @@ function ensureVpfitStyles(): void {
 .vpfit-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 1250;
+  z-index: var(--z-modal, 200);
   display: none;
   align-items: center;
   justify-content: center;
@@ -271,7 +271,7 @@ function ensureVpfitStyles(): void {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(430px, 46%) 1fr;
+  grid-template-columns: minmax(430px, 46%) minmax(0, 1fr);
   overflow: hidden;
 }
 @media (max-width: 980px) {
@@ -287,6 +287,7 @@ function ensureVpfitStyles(): void {
   padding: 12px;
   border-right: 1px solid var(--border-hairline);
   overflow-y: auto;
+  min-width: 0;
   min-height: 0;
 }
 .vpfit-right {
@@ -295,6 +296,7 @@ function ensureVpfitStyles(): void {
   gap: 10px;
   padding: 12px;
   overflow-y: auto;
+  min-width: 0;
   min-height: 0;
 }
 .vpfit-section {
@@ -305,6 +307,7 @@ function ensureVpfitStyles(): void {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
 }
 .vpfit-section-head {
   display: flex;

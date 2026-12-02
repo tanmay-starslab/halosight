@@ -1635,7 +1635,7 @@ where
 
         // Prior volume element: log(Delta X_k) = log(X_{k-1} - X_k)
         let log_x_curr = (iter as f64) * step_decay;
-        let log_dx = log_x_prev + (1.0 - (log_x_curr - log_x_prev).exp()).max(1e-15).ln();
+        let log_dx = log_x_prev + (-(log_x_curr - log_x_prev).exp_m1()).max(1e-300).ln();
         let log_w_l = log_dx + worst_l;
 
         let ln_z_new = ln_add(ln_z, log_w_l);

@@ -310,7 +310,7 @@ function ensureStyles(): void {
   style.id = STYLE_ID;
   style.textContent = `
     .bf-backdrop {
-      z-index: 1215;
+      z-index: var(--z-modal, 200);
       padding: 16px;
     }
     .bf-card {

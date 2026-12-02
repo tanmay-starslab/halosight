@@ -2600,7 +2600,7 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
 .modal-overlay {
   position: fixed;
   inset: 0;
-  z-index: 1200;
+  z-index: var(--z-modal);
   display: none;
   align-items: center;
   justify-content: center;

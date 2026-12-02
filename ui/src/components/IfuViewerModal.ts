@@ -363,7 +363,7 @@ function ensureIfuStyles(): void {
     .ifu-backdrop {
       align-items: center;
       padding: 16px;
-      z-index: 1085;
+      z-index: var(--z-modal, 200);
     }
     .ifu-card {
       width: min(1340px, calc(100vw - 32px));

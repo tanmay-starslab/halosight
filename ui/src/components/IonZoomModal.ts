@@ -840,14 +840,14 @@ function ensureZoomStyles(): void {
     .ion-zoom-backdrop {
       position: fixed;
       inset: 0;
-      z-index: 120;
+      z-index: var(--z-modal-top, 220);
       display: none;
       align-items: center;
       justify-content: center;
       padding: 18px;
       background: var(--modal-scrim);
-      backdrop-filter: blur(12px) saturate(150%);
-      -webkit-backdrop-filter: blur(12px) saturate(150%);
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
     }
     .ion-zoom-backdrop.open {
       display: flex;

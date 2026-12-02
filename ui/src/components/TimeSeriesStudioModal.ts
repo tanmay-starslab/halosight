@@ -231,7 +231,7 @@ function ensureStyles(): void {
     .ts-backdrop {
       align-items: center;
       padding: 10px;
-      z-index: 1092;
+      z-index: var(--z-modal, 200);
     }
     .ts-card {
       width: min(1320px, calc(100vw - 20px));
