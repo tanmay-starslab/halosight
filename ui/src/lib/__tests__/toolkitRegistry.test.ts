@@ -120,9 +120,9 @@ describe('ExternalToolkitSpec registry', () => {
     assert.equal(normalizeToolkitId('bagpipes-toolkit'), 'bagpipes');
   });
 
-  it('has zero duplicate IDs across all 44 toolkits and round-trips every deepLinkLabId and *-toolkit alias', () => {
+  it('has zero duplicate IDs across all 45 toolkits and round-trips every deepLinkLabId and *-toolkit alias', () => {
     const combined = [...FLAGSHIP_TOOLKIT_SPECS, ...EXTENDED_TOOLKIT_SPECS];
-    assert.equal(combined.length, 44, 'Expected all 44 Dual-Engine toolkits across flagship + extended');
+    assert.equal(combined.length, 45, 'Expected all 45 Dual-Engine toolkits across flagship + extended');
 
     const seenIds = new Set<string>();
     for (const spec of combined) {
@@ -140,7 +140,7 @@ describe('ExternalToolkitSpec registry', () => {
         `Alias "${spec.id}-toolkit" must normalize to "${spec.id}"`,
       );
     }
-    assert.equal(getToolkitRegistry().length, 44);
+    assert.equal(getToolkitRegistry().length, 45);
 
     const explicitAliases: ReadonlyArray<readonly [string, string]> = [
       ['cloudy-toolkit', 'cloudy'],

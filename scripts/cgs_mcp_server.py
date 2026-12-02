@@ -77,6 +77,7 @@ CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
     "pyneb",
     "radex",
     "ramses",
+    "rascas",
     "rbcodes",
     "rebound",
     "rockstar",
@@ -423,6 +424,37 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 "resolving_power": {"type": "number", "description": "Spectrograph resolving power R."},
                 "snr": {"type": "number", "description": "Continuum signal-to-noise ratio per pixel."},
                 "catalog_query": {"type": "string", "description": "Optional Morton03/Cashman17 catalog filter."},
+                "payload": {"type": "object", "description": "Optional raw request payload override."},
+            },
+        },
+    },
+    "halosight_rascas_run": {
+        "name": "halosight_rascas_run",
+        "description": (
+            "Run Dual-Engine RASCAS/COLT cosmological resonant-line MCRT (Ly-alpha, Mg II, C IV) "
+            "and mock MUSE/KCWI 3D IFU cube synthesis, narrowband SB & moment-1/2 maps, "
+            "blue/red peak asymmetry diagnostics, and escape fraction f_esc via POST /api/toolkits/rascas/run."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {"type": "string", "description": "Curated preset ID (e.g. 'muse_lya_outflow_z3')."},
+                "line": {"type": "string", "enum": ["lya", "mgii", "civ"], "description": "Resonant emission line."},
+                "instrument": {
+                    "type": "string",
+                    "enum": ["muse_wide", "muse_deep", "kcwi_medium", "kcwi_small"],
+                    "description": "IFU instrument PSF/LSF preset.",
+                },
+                "redshift": {"type": "number", "description": "Halo systemic redshift z (0.05..10)."},
+                "log_nhi_cm2": {"type": "number", "description": "log10(N_HI / cm^-2) (16..22)."},
+                "v_exp_kms": {"type": "number", "description": "Radial outflow (>0) or inflow (<0) velocity in km/s."},
+                "v_turb_kms": {"type": "number", "description": "Turbulent velocity dispersion in km/s."},
+                "temperature_k": {"type": "number", "description": "Gas kinetic temperature in K."},
+                "tau_dust": {"type": "number", "description": "Dust absorption optical depth (0..5)."},
+                "halo_scale_kpc": {"type": "number", "description": "Exponential CGM halo scale length in kpc."},
                 "payload": {"type": "object", "description": "Optional raw request payload override."},
             },
         },
@@ -1513,6 +1545,7 @@ class CgsMcpServer:
             "halosight_galax_run",
             "halosight_jwst_nebular_analyze",
             "halosight_linetools_run",
+            "halosight_rascas_run",
             "halosight_smart_run",
             "halosight_thor_run",
             "halosight_maps_render",
@@ -1532,6 +1565,7 @@ class CgsMcpServer:
                 "halosight_galax_run": "/api/toolkits/galax/run",
                 "halosight_jwst_nebular_analyze": "/api/jwst-nebular/analyze",
                 "halosight_linetools_run": "/api/toolkits/linetools/run",
+                "halosight_rascas_run": "/api/toolkits/rascas/run",
                 "halosight_smart_run": "/api/toolkits/smart/run",
                 "halosight_thor_run": "/api/toolkits/thor/run",
                 "halosight_maps_render": "/api/maps/render",

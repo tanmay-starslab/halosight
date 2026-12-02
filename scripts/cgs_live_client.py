@@ -108,6 +108,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "pyneb",
     "radex",
     "ramses",
+    "rascas",
     "rbcodes",
     "rebound",
     "rockstar",

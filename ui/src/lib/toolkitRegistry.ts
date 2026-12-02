@@ -1286,6 +1286,44 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     ],
   },
   {
+    id: 'rascas',
+    name: 'RASCAS / COLT',
+    domain: 'radiative-transfer',
+    domainLabel: 'Resonant-Line MCRT & Mock IFU',
+    summary:
+      'Cosmological resonant-line Monte Carlo radiative transfer (Lyα, Mg II, C IV) for CGM emission halos, mock MUSE & KCWI 3D IFU cubes, moment maps, blue/red peak asymmetry, and escape fraction f_esc.',
+    citation: 'Michel-Dansac et al. (2020), A&A, 635, A154; Smith et al. (2015), MNRAS, 449, 4336',
+    bibtex: `@article{MichelDansac2020RASCAS,
+  author  = {Michel-Dansac, L{\\'e}o and Blaizot, J{\\'e}r{\\'e}my and Garel, Thibault and Verhamme, Anne and Kimm, Taysun and Trebitsch, Maxime},
+  title   = {RASCAS: RAdiation SCattering in Astrophysical Simulations},
+  journal = {Astronomy \\& Astrophysics},
+  year    = {2020},
+  volume  = {635},
+  pages   = {A154},
+  doi     = {10.1051/0004-6361/201834961}
+}`,
+    nativeEngineLabel: 'Instant Rust Resonant MCRT & IFU Core',
+    externalCodeName: 'RASCAS / COLT + MPDAF',
+    installCmd: 'git clone https://github.com/rascas-team/rascas && pip install mpdaf astropy',
+    canonicalDeckFilename: 'run_rascas_colt.py',
+    supportsPopout: true,
+    deepLinkLabId: 'rascas',
+    keywords: [
+      'rascas',
+      'colt',
+      'mcrt',
+      'lya',
+      'lyman-alpha',
+      'mgii',
+      'civ',
+      'muse',
+      'kcwi',
+      'ifu',
+      'escape fraction',
+      'cgm halo',
+    ],
+  },
+  {
     id: 'smart',
     name: 'SMART',
     domain: 'sed-sps',
@@ -1808,6 +1846,17 @@ export function generateCanonicalDeckPreview(
         `ism = LineList("ISM")`,
         `aline = AbsLine("OVI 1031", z=${z.toFixed(4)}, linelist=ism)`,
         `aline.limits.set([-150.0, 150.0] * u.km / u.s)`,
+      ].join('\n');
+
+    case 'rascas':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `from astropy.cosmology import Planck18`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Run RASCAS / COLT Ly-alpha resonant-line MCRT & mock MUSE/KCWI IFU synthesis`,
+        `REDSHIFT = ${z.toFixed(4)}`,
+        `LINE = "HI-1216"`,
+        `INSTRUMENT = "VLT/MUSE WFM-AO"`,
       ].join('\n');
 
     case 'smart':

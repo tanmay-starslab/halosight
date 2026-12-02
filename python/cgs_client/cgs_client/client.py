@@ -115,6 +115,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "pyneb",
     "radex",
     "ramses",
+    "rascas",
     "rbcodes",
     "rebound",
     "rockstar",
@@ -1431,6 +1432,20 @@ class CgsClient:
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("linetools", body)
+
+    def rascas_status(self) -> dict[str, Any]:
+        """Check Dual-Engine RASCAS/COLT availability (`GET /api/toolkits/rascas/status`)."""
+        return self.toolkit_status("rascas")
+
+    def run_rascas(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine RASCAS/COLT resonant-line MCRT & mock MUSE/KCWI IFU cube synthesis (`POST /api/toolkits/rascas/run`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("rascas", body)
 
     def smart_status(self) -> dict[str, Any]:
         """Check Dual-Engine SMART availability (`GET /api/toolkits/smart/status`)."""
