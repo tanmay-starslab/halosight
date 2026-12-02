@@ -62,6 +62,7 @@ pub mod perf_api;
 pub mod phoebe_toolkit_api;
 pub mod project_api;
 pub mod proto_disk_api;
+pub mod pyigm_toolkit_api;
 pub mod pynbody_toolkit_api;
 pub mod security;
 pub mod pyneb_toolkit_api;
@@ -1567,6 +1568,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/gizmo-fire/run",
             post(gizmo_fire_toolkit_api::gizmo_fire_run_handler),
+        )
+        // pyigm IGM/CGM H I CDDF, Incidence, Covering Fraction & Mean Free Path Studio
+        .route(
+            "/api/toolkits/pyigm/status",
+            get(pyigm_toolkit_api::pyigm_status_handler),
+        )
+        .route(
+            "/api/toolkits/pyigm/run",
+            post(pyigm_toolkit_api::pyigm_run_handler),
         )
         // Broadband SED Bayesian MCMC Fitter Lab
         .route("/api/sed-fitter/run", post(sed_fitter_api::sed_fitter_run_handler))

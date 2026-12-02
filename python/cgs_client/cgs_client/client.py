@@ -101,6 +101,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "phoebe",
     "ppxf",
     "prospector",
+    "pyigm",
     "pynbody-tangos",
     "pyneb",
     "radex",
@@ -1263,3 +1264,17 @@ class CgsClient:
         """Run a HaloSight dual-engine toolkit (`POST /api/toolkits/{toolkit_id}/run`)."""
         slug = validate_toolkit_id(toolkit_id)
         return self._request_json("POST", f"/api/toolkits/{slug}/run", dict(payload) if payload is not None else {})
+
+    def pyigm_status(self) -> dict[str, Any]:
+        """Query Dual-Engine pyigm bridge availability (`GET /api/toolkits/pyigm/status`)."""
+        return self.toolkit_status("pyigm")
+
+    def run_pyigm(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine pyigm IGM/CGM H I CDDF, incidence, covering fraction, and mean free path."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("pyigm", body)

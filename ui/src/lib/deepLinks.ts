@@ -215,6 +215,8 @@ const LAB_ALIAS_MAP: Readonly<Record<string, string>> = {
   galpy: 'galpy-gala',
   gala: 'galpy-gala',
   'galpy-toolkit': 'galpy-gala',
+  pyigm: 'pyigm',
+  'pyigm-toolkit': 'pyigm',
   colossus: 'colossus',
   'colossus-toolkit': 'colossus',
   'colossus-studio': 'colossus',
