@@ -46,6 +46,7 @@ const TOOLKIT_CATALOG_IDS = new Set([
   'pyigm',
   'pianistpy',
   'linetools',
+  'galapy',
   'thor',
 ]);
 

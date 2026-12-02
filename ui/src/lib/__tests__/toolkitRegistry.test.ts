@@ -82,7 +82,7 @@ describe('ExternalToolkitSpec registry', () => {
     const expectedFlagshipIds = ['prospector', 'cloudy', 'trident', 'galfit', 'voigtfit', 'vpfit', 'ppxf', 'radex', 'eazy-sextractor', 'pyneb', 'cigale', 'enzo-grackle', 'ramses', 'camb-class', 'lenstronomy', 'xspec', 'skirt', 'emcee-dynesty', 'arepo-sublink'];
     const expectedIds = [...expectedFlagshipIds, ...EXTENDED_TOOLKIT_SPECS.map((s) => s.id)];
     assert.equal(FLAGSHIP_TOOLKIT_SPECS.length, expectedFlagshipIds.length);
-    assert.equal(PLANNED_TOOLKIT_CAPACITY, 42);
+    assert.equal(PLANNED_TOOLKIT_CAPACITY, 48);
 
     const registry = getToolkitRegistry();
     const registryIds = registry.map((s) => s.id);
@@ -122,7 +122,7 @@ describe('ExternalToolkitSpec registry', () => {
 
   it('has zero duplicate IDs across all 39 toolkits and round-trips every deepLinkLabId and *-toolkit alias', () => {
     const combined = [...FLAGSHIP_TOOLKIT_SPECS, ...EXTENDED_TOOLKIT_SPECS];
-    assert.equal(combined.length, 39, 'Expected all 39 Dual-Engine toolkits across flagship + extended');
+    assert.equal(combined.length, 40, 'Expected all 40 Dual-Engine toolkits across flagship + extended');
 
     const seenIds = new Set<string>();
     for (const spec of combined) {
@@ -140,7 +140,7 @@ describe('ExternalToolkitSpec registry', () => {
         `Alias "${spec.id}-toolkit" must normalize to "${spec.id}"`,
       );
     }
-    assert.equal(getToolkitRegistry().length, 39);
+    assert.equal(getToolkitRegistry().length, 40);
 
     const explicitAliases: ReadonlyArray<readonly [string, string]> = [
       ['cloudy-toolkit', 'cloudy'],
@@ -196,7 +196,7 @@ describe('ExternalToolkitSpec registry', () => {
     }
   });
 
-  it('supports clean extensibility up to 42 planned toolkits and rejects invalid IDs', () => {
+  it('supports clean extensibility up to 48 planned toolkits and rejects invalid IDs', () => {
     const initialCount = getToolkitRegistry().length;
     for (let i = initialCount + 1; i <= PLANNED_TOOLKIT_CAPACITY; i++) {
       const extra: ExternalToolkitSpec = {

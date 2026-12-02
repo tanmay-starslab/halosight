@@ -87,6 +87,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "enzo-grackle",
     "galax",
     "galfit",
+    "galapy",
     "galpy-gala",
     "gizmo-fire",
     "halotools",

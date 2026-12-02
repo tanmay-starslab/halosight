@@ -65,6 +65,7 @@ pub mod galactic_dynamics;
 pub mod galaxy_props;
 pub mod galax_toolkit;
 pub mod galfit_toolkit;
+pub mod galapy_toolkit;
 pub mod galpy_toolkit;
 pub mod gizmo_fire_toolkit;
 pub mod grb_afterglow;

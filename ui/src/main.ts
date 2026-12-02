@@ -1027,6 +1027,7 @@ function bootstrap(): void {
   let openSwiftToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
   let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openGalapyToolkit = (_presetId?: string): void => {};
   let openRbcodesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openGalaxToolkit = (): void => {};
   let openHaloxToolkit = (): void => {};
@@ -1586,6 +1587,15 @@ function bootstrap(): void {
       new m.GalpyToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('galpy-gala'),
+      }),
+    lazyModalBase,
+  );
+  const galapyToolkitModal = createLazyModal(
+    'galapyToolkit',
+    () => import('./components/GalapyToolkitModal'),
+    (m) =>
+      new m.GalapyToolkitModal({
+        onPopOut: () => popOutToolkit('galapy'),
       }),
     lazyModalBase,
   );
@@ -3239,6 +3249,11 @@ function bootstrap(): void {
       case 'galpy-toolkit':
         openGalpyToolkit();
         return true;
+      case 'galapy':
+      case 'galapy-toolkit':
+      case 'galapy-sed':
+        openGalapyToolkit(presetId ?? undefined);
+        return true;
       case 'rbcodes':
       case 'rbcodes-toolkit':
       case 'rb_spec':
@@ -4421,6 +4436,10 @@ function bootstrap(): void {
     void galpyToolkitModal.open(opts);
   };
 
+  openGalapyToolkit = (presetId?: string) => {
+    void galapyToolkitModal.open(presetId);
+  };
+
   openRbcodesToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
     void rbcodesToolkitModal.open(opts);
   };
@@ -5521,6 +5540,7 @@ function bootstrap(): void {
       onOpenEmceeDynestyToolkit: () => openEmceeDynestyToolkit(),
       onOpenEnzoGrackleToolkit: () => openEnzoGrackleToolkit(),
       onOpenGalfitToolkit: () => openGalfitToolkit(),
+      onOpenGalapyToolkit: () => openGalapyToolkit(),
       onOpenGalpyToolkit: () => openGalpyToolkit(),
       onOpenRbcodesToolkit: () => openRbcodesToolkit(),
       onOpenGalaxToolkit: () => openGalaxToolkit(),
@@ -5640,6 +5660,7 @@ function bootstrap(): void {
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenHaloxToolkit: () => openHaloxToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
+    onOpenGalapyToolkit: () => openGalapyToolkit(),
     onOpenRbcodesToolkit: () => openRbcodesToolkit(),
     onOpenGalaxToolkit: () => openGalaxToolkit(),
     onOpenMsaexpToolkit: () => openMsaexpToolkit(),
