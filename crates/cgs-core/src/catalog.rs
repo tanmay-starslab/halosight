@@ -1348,10 +1348,40 @@ pub fn enrich_column_metadata(
     }
 }
 
+/// Maximum CSV/TSV catalog file size read from disk (128 MiB).
+const MAX_CSV_CATALOG_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum column count accepted by the CSV/TSV catalog loader.
+const MAX_CSV_CATALOG_COLS: usize = 4_096;
+/// Maximum row count accepted by the CSV/TSV catalog loader.
+const MAX_CSV_CATALOG_ROWS: usize = 2_000_000;
+/// Maximum total cell count (`n_rows * n_cols`) accepted by the CSV/TSV catalog loader.
+const MAX_CSV_CATALOG_CELLS: usize = 50_000_000;
+
 /// Pure-Rust RFC-4180 CSV/TSV catalog loader with automatic delimiter, ID column, and family detection.
 pub fn load_csv_catalog(path: &Path) -> Result<CatalogTable, String> {
-    let content = std::fs::read_to_string(path)
+    use std::io::Read;
+
+    let file = std::fs::File::open(path)
         .map_err(|e| format!("Failed to read catalog '{}': {e}", path.display()))?;
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > MAX_CSV_CATALOG_BYTES {
+            return Err(format!(
+                "Catalog '{}' size ({} bytes) exceeds maximum allowed ({MAX_CSV_CATALOG_BYTES} bytes)",
+                path.display(),
+                meta.len()
+            ));
+        }
+    }
+    let mut content = String::new();
+    file.take(MAX_CSV_CATALOG_BYTES.saturating_add(1))
+        .read_to_string(&mut content)
+        .map_err(|e| format!("Failed to read catalog '{}': {e}", path.display()))?;
+    if (content.len() as u64) > MAX_CSV_CATALOG_BYTES {
+        return Err(format!(
+            "Catalog '{}' exceeds maximum allowed size ({MAX_CSV_CATALOG_BYTES} bytes)",
+            path.display()
+        ));
+    }
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -1499,6 +1529,24 @@ pub fn parse_csv_catalog_str(
     let n_cols = headers.len();
     let data_rows = &records[1..];
     let n_rows = data_rows.len();
+    if n_cols > MAX_CSV_CATALOG_COLS {
+        return Err(format!(
+            "Catalog '{name}' has {n_cols} columns, exceeding maximum allowed ({MAX_CSV_CATALOG_COLS})"
+        ));
+    }
+    if n_rows > MAX_CSV_CATALOG_ROWS {
+        return Err(format!(
+            "Catalog '{name}' has {n_rows} rows, exceeding maximum allowed ({MAX_CSV_CATALOG_ROWS})"
+        ));
+    }
+    if n_cols
+        .checked_mul(n_rows)
+        .is_none_or(|cells| cells > MAX_CSV_CATALOG_CELLS)
+    {
+        return Err(format!(
+            "Catalog '{name}' dimensions ({n_rows} rows x {n_cols} cols) exceed maximum allowed cell count ({MAX_CSV_CATALOG_CELLS})"
+        ));
+    }
 
     let family = detect_catalog_family(name, &headers);
     let snapshot_num = infer_snapshot_from_name(name);
@@ -2349,5 +2397,35 @@ mod tests {
         assert!(r > 0.5, "Expected strong positive f_disk vs log(M_H2/M_HI) r, got {r}");
         assert!(rho > 0.5, "Expected strong positive Spearman rho, got {rho}");
         assert!(resp.median_y_binned.len() >= 5);
+    }
+
+    #[test]
+    fn test_csv_catalog_rejects_excessive_columns_and_quadratic_short_rows() {
+        // 1. > MAX_CSV_CATALOG_COLS header columns rejected immediately
+        let mut wide = (0..(MAX_CSV_CATALOG_COLS + 5))
+            .map(|i| format!("c{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        wide.push_str("\n1\n");
+        let err = parse_csv_catalog_str("wide.csv", "wide.csv", &wide, ',').unwrap_err();
+        assert!(
+            err.contains("columns, exceeding maximum"),
+            "unexpected error for wide CSV: {err}"
+        );
+
+        // 2. 4,000 header columns x 15,000 1-char short rows = 60M cells > MAX_CSV_CATALOG_CELLS
+        let mut quad = (0..4_000)
+            .map(|i| format!("c{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        quad.push('\n');
+        for _ in 0..15_000 {
+            quad.push_str("x\n");
+        }
+        let err = parse_csv_catalog_str("quad.csv", "quad.csv", &quad, ',').unwrap_err();
+        assert!(
+            err.contains("exceed maximum allowed cell count"),
+            "unexpected error for quadratic CSV: {err}"
+        );
     }
 }
