@@ -16,10 +16,12 @@ import {
   type StudioSettings,
 } from '../state/settingsStore';
 import { resolveFocusTrapTarget } from '../data/labsHubCatalog';
+import { AstroOrcaPanel } from './AstroOrcaPanel';
 import { ClusterWorkbenchPanel } from './ClusterWorkbenchPanel';
 
 export type AgentDashboardTab =
   | 'tasks'
+  | 'orchestrator'
   | 'artifacts'
   | 'skills'
   | 'automations'
@@ -464,6 +466,7 @@ export function filterAgentManifest(
 
 export const AGENT_DASHBOARD_TABS: ReadonlyArray<{ id: AgentDashboardTab; label: string }> = [
   { id: 'tasks', label: 'Tasks' },
+  { id: 'orchestrator', label: 'Orchestrator DAG' },
   { id: 'artifacts', label: 'Artifacts' },
   { id: 'skills', label: 'Skills' },
   { id: 'automations', label: 'Automations' },
@@ -776,12 +779,21 @@ export class AgentDashboardModal {
   private destroyed = false;
   private clusterPanel: ClusterWorkbenchPanel;
   private clusterJobCount = 0;
+  private readonly orcaPanel: AstroOrcaPanel;
 
   constructor(options: AgentDashboardModalOptions = {}) {
     this.apiBase = (options.apiBase ?? '').replace(/\/+$/, '');
     this.fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
     this.onNotify = options.onNotify;
     this.onClose = options.onClose;
+    this.orcaPanel = new AstroOrcaPanel({
+      apiBase: this.apiBase,
+      fetchImpl: this.fetchImpl,
+      onNotify: this.onNotify,
+      onDagCountChange: () => {
+        if (this.openState) this.renderNav();
+      },
+    });
     this.getToolAllowlist =
       options.getToolAllowlist ?? (() => settingsStore.get().aiToolAllowlist);
     this.toolAllowlist = { ...this.getToolAllowlist() };
@@ -1036,6 +1048,7 @@ export class AgentDashboardModal {
     this.el.setAttribute('aria-hidden', 'true');
     if (!this.openState) return;
     this.openState = false;
+    this.orcaPanel?.unmount();
     this.abortActiveRequests();
     this.refreshSeq += 1;
     this.el.hidden = true;
@@ -1052,6 +1065,7 @@ export class AgentDashboardModal {
   destroy(): void {
     this.destroyed = true;
     this.openState = false;
+    this.orcaPanel?.unmount();
     this.abortActiveRequests();
     this.clusterPanel?.destroy();
     this.refreshSeq += 1;
@@ -1167,6 +1181,8 @@ export class AgentDashboardModal {
     switch (tab) {
       case 'tasks':
         return this.tasks.length;
+      case 'orchestrator':
+        return this.orcaPanel.getDagCount();
       case 'artifacts':
         return this.artifacts.length;
       case 'skills':
@@ -1250,6 +1266,9 @@ export class AgentDashboardModal {
     if (this.activeTab !== 'cluster') {
       this.clusterPanel?.unmount();
     }
+    if (this.activeTab !== 'orchestrator') {
+      this.orcaPanel?.unmount();
+    }
     this.bodyEl.innerHTML = '';
     this.bodyEl.setAttribute('data-active-tab', this.activeTab);
     this.bodyEl.setAttribute('aria-labelledby', agentDashboardTabId(this.activeTab));
@@ -1257,6 +1276,9 @@ export class AgentDashboardModal {
     switch (this.activeTab) {
       case 'tasks':
         this.renderTasksPane();
+        break;
+      case 'orchestrator':
+        this.orcaPanel.mount(this.bodyEl);
         break;
       case 'artifacts':
         this.renderArtifactsPane();

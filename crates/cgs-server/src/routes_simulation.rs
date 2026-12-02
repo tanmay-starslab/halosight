@@ -1530,11 +1530,9 @@ pub(crate) async fn simulation_cast_survey_handler(
     let counters = state.counters.clone();
     let res = tokio::task::spawn_blocking(move || {
         let survey = cast_sightline_survey(&loaded.snapshot, &loaded.index, &cfg);
-        if let Ok(mut c) = counters.write() {
-            c.total_raycasts = c.total_raycasts.saturating_add(survey.n_rays as u64);
-            if survey.n_rays > 0 {
-                c.last_raycast_ms = Some(survey.elapsed_ms / (survey.n_rays as f64));
-            }
+        counters.add_raycasts(survey.n_rays as u64);
+        if survey.n_rays > 0 {
+            counters.set_last_raycast_ms(survey.elapsed_ms / (survey.n_rays as f64));
         }
         let ions: Vec<String> = ALL_IONS.iter().map(|ion| ion.spec().name.to_string()).collect();
         let entries: Vec<LocalSurveyEntry> = survey
@@ -1752,11 +1750,9 @@ pub(crate) async fn survey_absorber_catalog_handler(
     let counters = state.counters.clone();
     let res = tokio::task::spawn_blocking(move || {
         let result = cast_survey_absorber_catalog(&loaded.snapshot, &loaded.index, &cfg);
-        if let Ok(mut c) = counters.write() {
-            c.total_raycasts = c.total_raycasts.saturating_add(result.n_rays as u64);
-            if result.n_rays > 0 {
-                c.last_raycast_ms = Some(result.elapsed_ms / (result.n_rays as f64));
-            }
+        counters.add_raycasts(result.n_rays as u64);
+        if result.n_rays > 0 {
+            counters.set_last_raycast_ms(result.elapsed_ms / (result.n_rays as f64));
         }
         match export_fmt {
             SurveyExportFormat::Json => Ok(result),

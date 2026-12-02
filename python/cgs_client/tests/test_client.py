@@ -1009,6 +1009,89 @@ def test_client_hardening_nan_http_error_close_ipv6_timeout_tls_retry() -> None:
     assert captured == [{"preset_id": "ceers_z8"}]
 
 
+def test_wave72c_sdk_parity_methods_and_error_hardening() -> None:
+    import io
+    import urllib.error
+
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_req(method: str, path: str, body: Any = None, query: Any = None) -> dict[str, Any]:
+        calls.append((method, path, body))
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_req):
+        # 1. Standardized <toolkit>_run methods + run_<toolkit> aliases + voigtfit_run **kwargs
+        c.galapy_run(preset_id="highz_dsfg")
+        c.run_galapy(preset_id="mw_spiral")
+        c.msaexp_run(preset_id="jades_gs_z14")
+        c.run_msaexp(preset_id="gn_z11")
+        c.pyigm_run(preset_id="kbss_z24")
+        c.linetools_run(preset_id="cos_halos_lstar")
+        c.smart_run(preset_id="ceers_obscured_agn")
+        c.thor_run(preset_id="lya_outflow_shell")
+        c.voigtfit_run(preset_id="dla_z25", components=[{"v_kms": 0.0}])
+        assert calls[-1] == ("POST", "/api/toolkits/voigtfit/run", {"preset_id": "dla_z25", "components": [{"v_kms": 0.0}]})
+
+        # 2. Core REST wrappers
+        c.telemetry()
+        assert calls[-1] == ("GET", "/api/telemetry", None)
+        c.ions()
+        assert calls[-1] == ("GET", "/api/ions", None)
+        c.voigt_fit(ion="OVI", velocity_kms=[0.0], flux=[1.0])
+        assert calls[-1] == ("POST", "/api/voigt/fit", {"ion": "OVI", "velocity_kms": [0.0], "flux": [1.0]})
+        c.survey_absorber_catalog(num_rays=16)
+        assert calls[-1] == ("POST", "/api/survey/absorber-catalog", {"num_rays": 16})
+
+        # 3. cast_ray and load_trident_lightray synthesis options
+        c.cast_ray(step_kpc=2.5, run_voigt_fit=True, v_min_kms=-300.0, v_max_kms=300.0, num_pixels=301, noise_seed=99)
+        ray_body = calls[-1][2]
+        assert ray_body["ray"]["step_kpc"] == 2.5
+        assert ray_body["synthesis"]["run_voigt_fit"] is True
+        assert ray_body["synthesis"]["v_min_kms"] == -300.0
+        assert ray_body["synthesis"]["num_pixels"] == 301
+        assert ray_body["synthesis"]["noise_seed"] == 99
+
+        c.load_trident_lightray(path="/tmp/ray.h5", b_turb_kms=12.0, run_voigt_fit=True, num_pixels=201)
+        trident_body = calls[-1][2]
+        assert trident_body["synthesis"]["b_turb_kms"] == 12.0
+        assert trident_body["synthesis"]["run_voigt_fit"] is True
+        assert trident_body["synthesis"]["num_pixels"] == 201
+
+        # 4. camels_analyze translates legacy `set` -> `set_kind`
+        c.camels_analyze(set="LH", omega_m=0.31)
+        assert calls[-1] == ("POST", "/api/camels/analyze", {"set_kind": "LH", "omega_m": 0.31})
+
+    # 5. Live /ws/live RPC methods
+    rpc_calls: list[tuple[str, Any]] = []
+    with mock.patch.object(c, "_rpc", side_effect=lambda m, p=None: rpc_calls.append((m, p)) or {"status": "ok"}):
+        c.ping_live()
+        c.set_field("T", scale="CGM")
+        c.sync_ui_state(scale="ICM", field="nH", projection="ortho")
+        c.set_sightline(impact_b_kpc=35.0, azimuth_deg=45.0, sightline_id="sl-1")
+    assert rpc_calls == [
+        ("ping", None),
+        ("set_field", {"field": "T", "scale": "CGM"}),
+        ("sync_ui_state", {"scale": "ICM", "field": "nH", "projection": "ortho"}),
+        ("set_sightline", {"impact_b_kpc": 35.0, "azimuth_deg": 45.0, "sightline_id": "sl-1"}),
+    ]
+
+    # 6. Non-dict JSON HTTP error response preserves parsed payload without AttributeError
+    fp_list = io.BytesIO(b'["bad_request_detail"]')
+    err_list = urllib.error.HTTPError("http://127.0.0.1:8790/api/test", 400, "Bad Request", {}, fp_list)  # type: ignore[arg-type]
+    with mock.patch.object(c._opener, "open", side_effect=err_list):
+        with pytest.raises(CgsError) as exc_info:
+            c._request_json("GET", "/api/test")
+    assert exc_info.value.status == 400
+    assert exc_info.value.payload == ["bad_request_detail"]
+
+    # 7. Non-finite JSON constants (NaN / Infinity) rejected on decode in _request_json
+    nan_resp = mock.MagicMock()
+    nan_resp.__enter__.return_value = nan_resp
+    nan_resp.read.return_value = b'{"val": NaN}'
+    with mock.patch.object(c._opener, "open", return_value=nan_resp):
+        with pytest.raises(CgsError, match="Invalid JSON response"):
+            c._request_json("GET", "/api/test")
 def test_toolkits_31_40_sdk_run_aliases_and_voigtfit_kwargs() -> None:
     c = CgsClient("http://127.0.0.1:8790")
     calls: list[tuple[str, str, Any]] = []

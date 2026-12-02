@@ -233,8 +233,7 @@ const EMISSION_LINES: [EmissionLineSpec; 9] = [
 ];
 
 /// Input request for `POST /api/toolkits/msaexp/run`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize)]
 pub struct MsaexpToolkitRequest {
     /// Preset identifier (`jades_gs_z14`, `gn_z11`, `glass_z7_oiii`, `ceers_z2_balmer`, `cosmos_z08_pa_alpha`, or `custom`).
     pub preset_id: String,
@@ -290,6 +289,176 @@ impl Default for MsaexpToolkitRequest {
             custom_flux_ujy: None,
             custom_err_ujy: None,
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for MsaexpToolkitRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawMsaexpToolkitRequest {
+            preset_id: Option<String>,
+            grating: Option<NirspecGrating>,
+            true_redshift: Option<f64>,
+            z_min: Option<f64>,
+            z_max: Option<f64>,
+            snr_continuum: Option<f64>,
+            continuum_ujy: Option<f64>,
+            line_strength: Option<f64>,
+            dust_ebv: Option<f64>,
+            velocity_disp_kms: Option<f64>,
+            lsf_scale: Option<f64>,
+            n_spline: Option<usize>,
+            seed: Option<u64>,
+            custom_wave_um: Option<Vec<f64>>,
+            custom_flux_ujy: Option<Vec<f64>>,
+            custom_err_ujy: Option<Vec<f64>>,
+        }
+
+        let raw = RawMsaexpToolkitRequest::deserialize(deserializer)?;
+        let mut req = match raw.preset_id.as_deref() {
+            Some(id) => match msaexp_preset_request(id) {
+                Ok(preset) => preset,
+                Err(_) => Self {
+                    preset_id: id.to_string(),
+                    ..Default::default()
+                },
+            },
+            None => Self::default(),
+        };
+
+        if let Some(v) = raw.grating {
+            req.grating = v;
+        }
+        if let Some(v) = raw.true_redshift {
+            req.true_redshift = v;
+        }
+        if let Some(v) = raw.z_min {
+            req.z_min = v;
+        }
+        if let Some(v) = raw.z_max {
+            req.z_max = v;
+        }
+        if let Some(v) = raw.snr_continuum {
+            req.snr_continuum = v;
+        }
+        if let Some(v) = raw.continuum_ujy {
+            req.continuum_ujy = v;
+        }
+        if let Some(v) = raw.line_strength {
+            req.line_strength = v;
+        }
+        if let Some(v) = raw.dust_ebv {
+            req.dust_ebv = v;
+        }
+        if let Some(v) = raw.velocity_disp_kms {
+            req.velocity_disp_kms = v;
+        }
+        if let Some(v) = raw.lsf_scale {
+            req.lsf_scale = v;
+        }
+        if let Some(v) = raw.n_spline {
+            req.n_spline = v;
+        }
+        if let Some(v) = raw.seed {
+            req.seed = v;
+        }
+        if raw.custom_wave_um.is_some() {
+            req.custom_wave_um = raw.custom_wave_um;
+        }
+        if raw.custom_flux_ujy.is_some() {
+            req.custom_flux_ujy = raw.custom_flux_ujy;
+        }
+        if raw.custom_err_ujy.is_some() {
+            req.custom_err_ujy = raw.custom_err_ujy;
+        }
+        Ok(req)
+    }
+}
+
+/// Canonical curated msaexp JWST NIRSpec MSA preset IDs.
+pub const MSAEXP_PRESET_IDS: &[&str] = &[
+    "glass_z7_oiii",
+    "jades_gs_z14",
+    "gn_z11",
+    "ceers_z2_balmer",
+    "cosmos_z08_pa_alpha",
+];
+
+/// Resolve a curated msaexp preset ID into a fully populated [`MsaexpToolkitRequest`].
+pub fn msaexp_preset_request(preset_id: &str) -> Result<MsaexpToolkitRequest, String> {
+    match preset_id.trim().to_ascii_lowercase().as_str() {
+        "glass_z7_oiii" => Ok(MsaexpToolkitRequest::default()),
+        "jades_gs_z14" => Ok(MsaexpToolkitRequest {
+            preset_id: "jades_gs_z14".to_string(),
+            grating: NirspecGrating::PrismClear,
+            true_redshift: 14.32,
+            z_min: 6.0,
+            z_max: 15.0,
+            snr_continuum: 14.0,
+            continuum_ujy: 0.25,
+            line_strength: 0.6,
+            dust_ebv: 0.04,
+            velocity_disp_kms: 70.0,
+            lsf_scale: 1.3,
+            n_spline: 5,
+            seed: 14,
+            ..Default::default()
+        }),
+        "gn_z11" => Ok(MsaexpToolkitRequest {
+            preset_id: "gn_z11".to_string(),
+            grating: NirspecGrating::PrismClear,
+            true_redshift: 10.60,
+            z_min: 4.0,
+            z_max: 15.0,
+            snr_continuum: 20.0,
+            continuum_ujy: 0.60,
+            line_strength: 0.9,
+            dust_ebv: 0.05,
+            velocity_disp_kms: 90.0,
+            lsf_scale: 1.3,
+            n_spline: 6,
+            seed: 11,
+            ..Default::default()
+        }),
+        "ceers_z2_balmer" => Ok(MsaexpToolkitRequest {
+            preset_id: "ceers_z2_balmer".to_string(),
+            grating: NirspecGrating::G235mF170lp,
+            true_redshift: 2.55,
+            z_min: 1.5,
+            z_max: 3.5,
+            snr_continuum: 25.0,
+            continuum_ujy: 1.20,
+            line_strength: 2.0,
+            dust_ebv: 0.35,
+            velocity_disp_kms: 95.0,
+            lsf_scale: 1.2,
+            n_spline: 5,
+            seed: 23,
+            ..Default::default()
+        }),
+        "cosmos_z08_pa_alpha" => Ok(MsaexpToolkitRequest {
+            preset_id: "cosmos_z08_pa_alpha".to_string(),
+            grating: NirspecGrating::G395mF290lp,
+            true_redshift: 0.85,
+            z_min: 0.2,
+            z_max: 2.0,
+            snr_continuum: 28.0,
+            continuum_ujy: 2.40,
+            line_strength: 2.2,
+            dust_ebv: 0.65,
+            velocity_disp_kms: 110.0,
+            lsf_scale: 1.15,
+            n_spline: 5,
+            seed: 85,
+            ..Default::default()
+        }),
+        other => Err(format!(
+            "Unknown msaexp preset '{other}'. Valid presets: {}",
+            MSAEXP_PRESET_IDS.join(", ")
+        )),
     }
 }
 
@@ -2116,5 +2285,26 @@ mod tests {
             "expected z_spec near 7.5, got {}",
             res.z_spec
         );
+    }
+
+    #[test]
+    fn deserialize_expands_preset_and_applies_explicit_overrides() {
+        let jades: MsaexpToolkitRequest =
+            serde_json::from_str(r#"{"preset_id":"jades_gs_z14"}"#).expect("valid preset JSON");
+        assert_eq!(jades.preset_id, "jades_gs_z14");
+        assert!((jades.true_redshift - 14.32).abs() < 1e-9);
+        assert!((jades.z_min - 6.0).abs() < 1e-9);
+        assert!((jades.snr_continuum - 14.0).abs() < 1e-9);
+        assert_eq!(jades.seed, 14);
+
+        let ceers_override: MsaexpToolkitRequest = serde_json::from_str(
+            r#"{"preset_id":"ceers_z2_balmer","snr_continuum":40.0,"dust_ebv":0.15}"#,
+        )
+        .expect("valid preset + override JSON");
+        assert_eq!(ceers_override.preset_id, "ceers_z2_balmer");
+        assert_eq!(ceers_override.grating, NirspecGrating::G235mF170lp);
+        assert!((ceers_override.true_redshift - 2.55).abs() < 1e-9);
+        assert!((ceers_override.snr_continuum - 40.0).abs() < 1e-9);
+        assert!((ceers_override.dust_ebv - 0.15).abs() < 1e-9);
     }
 }

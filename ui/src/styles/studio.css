@@ -41034,6 +41034,280 @@ input[type='range']::-webkit-slider-thumb:hover {
 }
 
 
+/* ==========================================================================
+   Phase A5: Astro-Orca Multi-Agent Science DAG Orchestrator Panel
+   ========================================================================== */
+
+.astro-orca-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.astro-orca-muted {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.astro-orca-dag-header-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.astro-orca-dag-select {
+  min-height: 34px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.astro-orca-graph-viewport {
+  position: relative;
+  overflow-x: auto;
+  overflow-y: auto;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  padding: 6px;
+}
+
+.astro-orca-graph-stage {
+  position: relative;
+  min-width: 100%;
+}
+
+.astro-orca-edges-svg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  color: var(--text-secondary);
+}
+
+.astro-orca-edge {
+  fill: none;
+  stroke: var(--border-strong);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.astro-orca-edge.is-active {
+  stroke: var(--accent);
+  stroke-width: 2.25;
+}
+
+.astro-orca-node {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  cursor: pointer;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.14);
+  transition: border-color 140ms var(--ease-crisp), box-shadow 140ms var(--ease-crisp), transform 140ms var(--ease-crisp);
+}
+
+.astro-orca-node:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+
+.astro-orca-node:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.astro-orca-node.is-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+.astro-orca-node.is-pending_approval {
+  border-color: #d97706;
+}
+
+.astro-orca-node.is-completed {
+  border-color: #16a34a;
+}
+
+.astro-orca-node.is-failed,
+.astro-orca-node.is-rejected {
+  border-color: #dc2626;
+}
+
+.astro-orca-node-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.astro-orca-tool-tag {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.astro-orca-node-label {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--text-primary);
+}
+
+.astro-orca-node-role {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.astro-orca-gate-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.astro-orca-mini-btn {
+  min-height: 28px;
+  padding: 0 9px;
+  font-size: 11px;
+}
+
+.astro-orca-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+}
+
+.astro-orca-pill.is-completed {
+  background: #14532d;
+  border-color: #22c55e;
+  color: #f0fdf4;
+}
+
+.astro-orca-pill.is-pending_approval,
+.astro-orca-pill.is-waiting_approval {
+  background: #78350f;
+  border-color: #f59e0b;
+  color: #fffbeb;
+}
+
+.astro-orca-pill.is-running,
+.astro-orca-pill.is-ready {
+  background: #1e3a8a;
+  border-color: #60a5fa;
+  color: #eff6ff;
+}
+
+.astro-orca-pill.is-failed,
+.astro-orca-pill.is-rejected {
+  background: #7f1d1d;
+  border-color: #f87171;
+  color: #fef2f2;
+}
+
+.astro-orca-pill.is-cancelled {
+  background: var(--bg-surface-2);
+  border-color: var(--border-strong);
+  color: var(--text-secondary);
+}
+
+[data-theme='light'] .astro-orca-pill.is-completed {
+  background: #dcfce7;
+  border-color: #15803d;
+  color: #14532d;
+}
+
+[data-theme='light'] .astro-orca-pill.is-pending_approval,
+[data-theme='light'] .astro-orca-pill.is-waiting_approval {
+  background: #fef3c7;
+  border-color: #b45309;
+  color: #78350f;
+}
+
+[data-theme='light'] .astro-orca-pill.is-running,
+[data-theme='light'] .astro-orca-pill.is-ready {
+  background: #dbeafe;
+  border-color: #1d4ed8;
+  color: #1e3a8a;
+}
+
+[data-theme='light'] .astro-orca-pill.is-failed,
+[data-theme='light'] .astro-orca-pill.is-rejected {
+  background: #fee2e2;
+  border-color: #b91c1c;
+  color: #7f1d1d;
+}
+
+.astro-orca-gate-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 9px;
+  border: 1px solid #d97706;
+  background: color-mix(in srgb, #f59e0b 10%, var(--bg-surface));
+}
+
+.astro-orca-gate-box p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.astro-orca-subhead {
+  margin: 6px 0 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.astro-orca-artifact-list,
+.astro-orca-log-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.astro-orca-artifact-pre {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-x: auto;
+  max-height: 220px;
+}
+
 /* ── Phase A4: HPC / Slurm Cluster Orchestrator Workbench ────────────────── */
 .cluster-wb-root {
   display: flex;

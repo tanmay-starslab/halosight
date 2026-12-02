@@ -11,14 +11,59 @@ use cgs_core::{
     EnsembleSightlineSample, GasSnapshot, IonId, RadialEnsembleStats, RaySpec, SpatialIndex,
     SpectrumKinematics, SynthesisConfig, VolumeField, VolumeRequest, ENGINE_VERSION,
 };
-use cgs_server::{default_cache_dir, serve, AppState};
+use cgs_server::{
+    default_cache_dir, invoke_local_api_json, serve, toolkit_status_subpath, AppState,
+    CANONICAL_TOOLKIT_SLUGS,
+};
 use clap::{Parser, Subcommand};
 use std::f64::consts::TAU;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tracing_subscriber::EnvFilter;
+
+/// Structured CLI error distinguishing argument/validation errors (exit code 2)
+/// from runtime/IO/solver failures (exit code 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliError {
+    Usage(String),
+    Runtime(String),
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Usage(msg) | Self::Runtime(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CliError {}
+
+impl From<std::io::Error> for CliError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Runtime(err.to_string())
+    }
+}
+
+impl From<serde_json::Error> for CliError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Runtime(err.to_string())
+    }
+}
+
+impl From<Box<dyn std::error::Error>> for CliError {
+    fn from(err: Box<dyn std::error::Error>) -> Self {
+        Self::Runtime(err.to_string())
+    }
+}
+
+fn print_with_single_trailing_newline(content: &str) {
+    let trimmed = content.trim_end_matches(['\r', '\n']);
+    println!("{trimmed}");
+}
 
 const MAX_RADIAL_BIN_EDGES: usize = 65;
 const MAX_RAYS_PER_BIN: usize = 10_000;
@@ -120,11 +165,14 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         fit: bool,
         /// Output full JSON instead of tabular summary.
-        #[arg(long, default_value_t = false, conflicts_with = "latex")]
+        #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "csv"])]
         json: bool,
         /// Output publication-ready LaTeX tabular of 16-ion observational kinematics.
-        #[arg(long, default_value_t = false, conflicts_with = "json")]
+        #[arg(long, default_value_t = false, conflicts_with_all = ["json", "csv"])]
         latex: bool,
+        /// Output RFC-4180 CSV table of 16-ion column densities and kinematics.
+        #[arg(long, default_value_t = false, conflicts_with_all = ["json", "latex"])]
+        csv: bool,
     },
     /// Compute binned radial ensemble column-density and covering-fraction statistics across a halo.
     RadialStats {
@@ -210,89 +258,9 @@ enum Commands {
         status: bool,
     },
     /// Run Dual-Engine GalaPy panchromatic UV-to-radio SED modeling & dust attenuation.
-    Galapy {
-        /// Astrophysical preset (highz_dsfg, local_starburst, mw_spiral, quiescent_etg, ulirg_merger).
-        #[arg(long, default_value = "highz_dsfg")]
-        preset: String,
-        /// Optional SFH model override (in_situ, delayed_exponential, log_normal).
-        #[arg(long)]
-        sfh: Option<String>,
-        /// Optional galaxy age in Gyr (0.01..=13.5).
-        #[arg(long)]
-        age_gyr: Option<f64>,
-        /// Optional characteristic SFH timescale tau_star in Gyr (0.01..=10.0).
-        #[arg(long)]
-        tau_star_gyr: Option<f64>,
-        /// Optional peak SFR psi_max in M_sun/yr (0.01..=5000.0).
-        #[arg(long)]
-        psi_max: Option<f64>,
-        /// Optional redshift z (0.0..=12.0).
-        #[arg(long)]
-        redshift: Option<f64>,
-        /// Optional birth-cloud V-band optical depth tau_V_BC (0.0..=15.0).
-        #[arg(long)]
-        tau_v_bc: Option<f64>,
-        /// Optional diffuse ISM V-band optical depth tau_V_ISM (0.0..=10.0).
-        #[arg(long)]
-        tau_v_ism: Option<f64>,
-        /// Optional birth-cloud dust temperature T_BC in K (20.0..=120.0).
-        #[arg(long)]
-        t_dust_bc: Option<f64>,
-        /// Optional diffuse ISM dust temperature T_ISM in K (10.0..=60.0).
-        #[arg(long)]
-        t_dust_ism: Option<f64>,
-        /// Optional MIR PAH luminosity fraction (0.0..=0.35).
-        #[arg(long)]
-        f_pah: Option<f64>,
-        /// Disable thermal free-free + synchrotron radio continuum.
-        #[arg(long, default_value_t = false)]
-        no_radio: bool,
-        /// Print local Python galapy bridge status instead of running SED synthesis.
-        #[arg(long, default_value_t = false)]
-        status: bool,
-        /// Emit reproducible Python galapy script.
-        #[arg(long, default_value_t = false, conflicts_with = "json")]
-        python: bool,
-        /// Emit machine-readable JSON output.
-        #[arg(long, default_value_t = false, conflicts_with = "python")]
-        json: bool,
-    },
+    Galapy(Box<GalapyArgs>),
     /// Run Dual-Engine galax (GalacticDynamics/galax) symplectic orbit integration, mock tidal stream spray, and forward-mode parameter gradients.
-    Galax {
-        /// Curated preset (gd1_chen25, solar_circle, pal5_fardal15, sgr_triaxial, orphan_chenab).
-        #[arg(long, default_value = "gd1_chen25")]
-        preset: String,
-        /// Symplectic integrator (yoshida4 or leapfrog).
-        #[arg(long)]
-        integrator: Option<String>,
-        /// Total integration duration in Gyr (0.05..=10.0).
-        #[arg(long)]
-        t_total: Option<f64>,
-        /// Number of integration steps (50..=4000).
-        #[arg(long)]
-        n_steps: Option<usize>,
-        /// Override NFW halo virial mass M_vir in 10^12 M_sun.
-        #[arg(long)]
-        m_vir: Option<f64>,
-        /// Override NFW halo scale radius R_s in kpc.
-        #[arg(long)]
-        r_s: Option<f64>,
-        /// Mock tidal stream spray method (chen25 or fardal15).
-        #[arg(long)]
-        stream_method: Option<String>,
-        /// Disable mock tidal stream particle spray.
-        #[arg(long, default_value_t = false)]
-        no_stream: bool,
-        /// Print local Python/JAX galax bridge status instead of running integration.
-        #[arg(long, default_value_t = false)]
-        status: bool,
-        /// Emit full machine-readable JSON result.
-        #[arg(long, default_value_t = false, conflicts_with = "python")]
-        json: bool,
-        /// Emit canonical runnable Python/JAX galax reproduction script.
-        #[arg(long, default_value_t = false, conflicts_with = "json")]
-        python: bool,
-    },
+    Galax(Box<GalaxArgs>),
     /// Run the Dual-Engine halox differentiable HMF, linear bias, c(M,z), and sensitivity toolkit.
     Halox {
         /// Cosmology preset (`planck18_z0`, `cluster_survey_z05`, `highz_jwst_z6`, `des_y3_low_s8`).
@@ -421,31 +389,31 @@ enum Commands {
     },
     /// Run Dual-Engine msaexp JWST NIRSpec MSA spectroscopy & redshift template fitting.
     Msaexp {
-        /// JWST NIRSpec grating/filter override (prism_clear, g140m_f100lp, g235m_f170lp, g395m_f290lp).
-        #[arg(long)]
-        grating: Option<String>,
         /// Preset identifier (glass_z7_oiii, jades_gs_z14, gn_z11, ceers_z2_balmer, cosmos_z08_pa_alpha).
         #[arg(long, default_value = "glass_z7_oiii")]
         preset: String,
-        /// True redshift override for synthetic NIRSpec MSA observation (0.05..=15.0).
+        /// Optional JWST NIRSpec grating/filter override (prism_clear, g140m_f100lp, g235m_f170lp, g395m_f290lp).
+        #[arg(long)]
+        grating: Option<String>,
+        /// Optional true redshift override for synthetic NIRSpec MSA observation (0.05..=15.0).
         #[arg(long)]
         redshift: Option<f64>,
-        /// Lower bound override of redshift search grid (0.0..=14.9).
+        /// Optional lower bound override of redshift search grid (0.0..=14.9).
         #[arg(long)]
         z_min: Option<f64>,
-        /// Upper bound override of redshift search grid (0.1..=15.0).
+        /// Optional upper bound override of redshift search grid (0.1..=15.0).
         #[arg(long)]
         z_max: Option<f64>,
-        /// Continuum SNR per pixel override (2.0..=200.0).
+        /// Optional continuum SNR per pixel override (2.0..=200.0).
         #[arg(long)]
         snr: Option<f64>,
-        /// Nebular dust reddening E(B-V) override in mag (0.0..=2.0).
+        /// Optional nebular dust reddening E(B-V) override in mag (0.0..=2.0).
         #[arg(long)]
         dust_ebv: Option<f64>,
-        /// Emission-line strength scale factor override (0.0..=10.0).
+        /// Optional emission-line strength scale factor override (0.0..=10.0).
         #[arg(long)]
         line_strength: Option<f64>,
-        /// Compact-source MSA shutter LSF scale factor override (0.5..=2.5).
+        /// Optional compact-source MSA shutter LSF scale factor override (0.5..=2.5).
         #[arg(long)]
         lsf_scale: Option<f64>,
         /// Print local Python msaexp bridge status instead of running template fitting.
@@ -476,13 +444,13 @@ enum Commands {
         #[arg(long)]
         population: Option<String>,
         /// Check local Dual-Engine Python pyigm bridge status and exit.
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, conflicts_with = "python")]
         status: bool,
         /// Output full JSON payload.
         #[arg(long, default_value_t = false, conflicts_with = "python")]
         json: bool,
         /// Output canonical runnable Python pyigm script.
-        #[arg(long, default_value_t = false, conflicts_with = "json")]
+        #[arg(long, default_value_t = false, conflicts_with_all = ["json", "status"])]
         python: bool,
     },
     /// Solve spherical velocity-anisotropic phase-space-truncated equilibrium halos and sample N-body ICs (PIANISTpy).
@@ -490,43 +458,43 @@ enum Commands {
         /// Optional preset ID (mw_nfw_om, dwarf_hernquist_iso, cuspy_dehnen_cuddeford, cluster_plummer_tangential).
         #[arg(long)]
         preset: Option<String>,
-        /// Halo density profile override: nfw, hernquist, dehnen, plummer.
+        /// Optional halo density profile override: nfw, hernquist, dehnen, plummer.
         #[arg(long)]
         profile: Option<String>,
-        /// Characteristic halo mass M_0 override in M_sun.
+        /// Optional characteristic halo mass M_0 override in M_sun.
         #[arg(long)]
         mass_msun: Option<f64>,
-        /// Scale radius r_s override in kpc.
+        /// Optional scale radius r_s override in kpc.
         #[arg(long)]
         r_s_kpc: Option<f64>,
-        /// Dehnen inner logarithmic slope gamma override in [0, 2.5].
+        /// Optional Dehnen inner logarithmic slope gamma override in [0, 2.5].
         #[arg(long)]
         dehnen_gamma: Option<f64>,
-        /// Velocity anisotropy model override: isotropic, osipkov_merritt, cuddeford.
+        /// Optional velocity anisotropy model override: isotropic, osipkov_merritt, cuddeford.
         #[arg(long)]
         anisotropy: Option<String>,
-        /// Anisotropy transition radius r_a override in kpc.
+        /// Optional anisotropy transition radius r_a override in kpc.
         #[arg(long)]
         r_a_kpc: Option<f64>,
-        /// Central anisotropy beta_0 override for Cuddeford model in [-0.5, 0.5].
+        /// Optional central anisotropy beta_0 override for Cuddeford model in [-0.5, 0.5].
         #[arg(long, allow_hyphen_values = true)]
         beta_0: Option<f64>,
-        /// Phase-space / energy truncation radius r_t override in kpc.
+        /// Optional phase-space / energy truncation radius r_t override in kpc.
         #[arg(long)]
         r_t_kpc: Option<f64>,
         /// Disable smooth truncation taper approaching r_t.
         #[arg(long, default_value_t = false)]
         no_smooth_truncation: bool,
-        /// Number of radial profile bins override (24..=160).
+        /// Optional number of radial profile bins override (24..=160).
         #[arg(long)]
         n_radial: Option<usize>,
-        /// Number of N-body IC particles override (64..=4000).
+        /// Optional number of N-body IC particles override (64..=4000).
         #[arg(long)]
         n_particles: Option<usize>,
-        /// Deterministic PRNG seed override.
+        /// Optional deterministic PRNG seed override.
         #[arg(long)]
         seed: Option<u64>,
-        /// Print local Python/JAX PIANISTpy bridge status instead of solving.
+        /// Print local Python/JAX PIANISTpy bridge status instead of solving a halo.
         #[arg(long, default_value_t = false)]
         status: bool,
         /// Output full structured JSON payload instead of human-readable summary.
@@ -581,54 +549,17 @@ enum Commands {
         #[arg(long, default_value_t = 42)]
         seed: u64,
         /// Probe local Python `agama` bridge availability instead of running a model.
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, conflicts_with = "python")]
         status: bool,
         /// Emit canonical reproducible `run_agama.py` Python script.
-        #[arg(long, default_value_t = false, conflicts_with = "json")]
+        #[arg(long, default_value_t = false, conflicts_with_all = ["json", "status"])]
         python: bool,
         /// Output full structured JSON payload instead of human-readable summary.
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
-    /// Run Dual-Engine linetools UV/optical atomic line lookup, velocity slicing, AODM, W_r & CGM AbsSystem builder.
-    Linetools {
-        /// Curated preset (cos_halos_lstar, dla_metal_rich, high_ion_warm_hot, mgii_outflow_doublet, weak_igm_lyman_forest).
-        #[arg(long, default_value = "cos_halos_lstar")]
-        preset: String,
-        /// Optional absorber redshift override z_abs (0.0..=12.0).
-        #[arg(long)]
-        z_abs: Option<f64>,
-        /// Optional comma-separated transition IDs (e.g. "HI 1215,OVI 1031,OVI 1037").
-        #[arg(long)]
-        transitions: Option<String>,
-        /// Velocity slice half-width in km/s (30..=1500).
-        #[arg(long)]
-        v_window: Option<f64>,
-        /// Lower AODM/EW integration velocity bound in km/s.
-        #[arg(long, allow_hyphen_values = true)]
-        v_int_min: Option<f64>,
-        /// Upper AODM/EW integration velocity bound in km/s.
-        #[arg(long, allow_hyphen_values = true)]
-        v_int_max: Option<f64>,
-        /// Spectrograph resolving power R (1000..=150000).
-        #[arg(short = 'r', long)]
-        resolving_power: Option<f64>,
-        /// Continuum signal-to-noise ratio per pixel (3..=500).
-        #[arg(long)]
-        snr: Option<f64>,
-        /// Optional Morton 2003 / Cashman+17 catalog lookup query (e.g. "OVI", "SiII", "Cashman").
-        #[arg(long)]
-        catalog_query: Option<String>,
-        /// Print local Python linetools bridge status instead of running analysis.
-        #[arg(long, default_value_t = false)]
-        status: bool,
-        /// Emit reproducible Python linetools script.
-        #[arg(long, default_value_t = false, conflicts_with = "json")]
-        python: bool,
-        /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false, conflicts_with = "python")]
         json: bool,
     },
+    /// Run Dual-Engine linetools UV/optical atomic line lookup, velocity slicing, AODM, W_r & CGM AbsSystem builder.
+    Linetools(Box<LinetoolsArgs>),
     /// Run Dual-Engine RASCAS/COLT resonant-line MCRT & mock MUSE/KCWI CGM IFU cube synthesis.
     Rascas {
         /// Curated preset (muse_lya_outflow_z3, kcwi_lya_inflow_z23, muse_mgii_halo_z10, kcwi_civ_nebula_z26, muse_mxdf_static_z42).
@@ -653,153 +584,417 @@ enum Commands {
         #[arg(long)]
         tau_dust: Option<f64>,
         /// Print local RASCAS/COLT bridge status instead of running synthesis.
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, conflicts_with_all = ["python", "cfg"])]
         status: bool,
         /// Emit reproducible Python RASCAS/COLT script.
-        #[arg(long, default_value_t = false, conflicts_with_all = ["json", "cfg"])]
+        #[arg(long, default_value_t = false, conflicts_with_all = ["json", "cfg", "status"])]
         python: bool,
         /// Emit canonical RASCAS params_RASCAS.cfg namelist.
-        #[arg(long, default_value_t = false, conflicts_with_all = ["json", "python"])]
+        #[arg(long, default_value_t = false, conflicts_with_all = ["json", "python", "status"])]
         cfg: bool,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false, conflicts_with_all = ["python", "cfg"])]
         json: bool,
     },
     /// Run Dual-Engine SMART (ch-var/SMART) Bayesian MCMC radiative-transfer SED fitter for JWST-era galaxies.
-    Smart {
-        /// Curated preset (ceers_obscured_agn, jwst_highz_starburst, little_red_dot_z5, local_ulirg_arp220, z11_primordial_break).
-        #[arg(long, default_value = "ceers_obscured_agn")]
-        preset: String,
-        /// Optional galaxy redshift override z (0.0..=15.0).
-        #[arg(long)]
-        z: Option<f64>,
-        /// Number of ensemble MCMC walkers (even, 8..=32).
-        #[arg(long)]
-        walkers: Option<usize>,
-        /// Number of MCMC steps per walker (100..=1200).
-        #[arg(long)]
-        steps: Option<usize>,
-        /// Deterministic PRNG seed.
-        #[arg(long)]
-        seed: Option<u64>,
-        /// Print local Python SMART bridge status instead of running MCMC fit.
-        #[arg(long, default_value_t = false)]
-        status: bool,
-        /// Emit reproducible Python SMART script.
-        #[arg(long, default_value_t = false, conflicts_with = "json")]
-        python: bool,
-        /// Emit machine-readable JSON output.
-        #[arg(long, default_value_t = false, conflicts_with = "python")]
-        json: bool,
-    },
+    Smart(Box<SmartArgs>),
     /// Run Dual-Engine VoigtFit (jkrogager/VoigtFit) multi-component QSO/CGM/DLA Voigt fitting.
-    Voigtfit {
-        /// Astrophysical preset (dla_z25, sub_dla_z18, cgm_civ_siiv, mgii_outflow).
-        #[arg(long, default_value = "dla_z25")]
-        preset: String,
-        /// Optional systemic absorber redshift z_sys override.
-        #[arg(long)]
-        z_sys: Option<f64>,
-        /// Optional spectral resolving power R override.
-        #[arg(short = 'r', long)]
-        resolving_power: Option<f64>,
-        /// Optional continuum SNR override.
-        #[arg(long)]
-        snr: Option<f64>,
-        /// Disable Levenberg-Marquardt fitting (synthesize model only).
-        #[arg(long, default_value_t = false)]
-        no_fit: bool,
-        /// Print local Python VoigtFit bridge status instead of running fitting.
-        #[arg(long, default_value_t = false)]
-        status: bool,
-        /// Output publication-ready LaTeX component table.
-        #[arg(long, default_value_t = false, conflicts_with_all = ["csv", "python", "json"])]
-        latex: bool,
-        /// Output machine-readable CSV component parameter table.
-        #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "python", "json"])]
-        csv: bool,
-        /// Output reproducible Python VoigtFit script (run_voigtfit.py).
-        #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "csv", "json"])]
-        python: bool,
-        /// Output full structured JSON result.
-        #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "csv", "python"])]
-        json: bool,
-    },
+    Voigtfit(Box<VoigtfitArgs>),
     /// Run Dual-Engine THOR Voronoi Monte Carlo radiative transfer (Ly-alpha, Mg II, C IV).
-    Thor {
-        /// Curated preset (lya_outflow_shell, lya_infalling_halo, lya_static_neufeld, mgii_galactic_wind, civ_highz_cgm).
-        #[arg(long, default_value = "lya_outflow_shell")]
-        preset: String,
-        /// Optional resonant line override (lya, mgii, civ).
-        #[arg(long)]
-        line: Option<String>,
-        /// Optional log10(N_ion / cm^-2) column density override.
-        #[arg(long)]
-        log_n: Option<f64>,
-        /// Optional radial expansion (>0) or infall (<0) velocity in km/s.
-        #[arg(long, allow_hyphen_values = true)]
-        v_exp: Option<f64>,
-        /// Optional dust optical depth tau_dust override.
-        #[arg(long)]
-        tau_dust: Option<f64>,
-        /// Optional number of Voronoi halo cells (32..=2048).
-        #[arg(long)]
-        cells: Option<usize>,
-        /// Optional number of Monte Carlo photon packets (100..=20000).
-        #[arg(long)]
-        photons: Option<usize>,
-        /// Disable core-skipping acceleration.
-        #[arg(long, default_value_t = false)]
-        no_core_skipping: bool,
-        /// Optional deterministic PRNG seed override.
-        #[arg(long)]
-        seed: Option<u64>,
-        /// Print local THOR / Python bridge status instead of running MCRT.
-        #[arg(long, default_value_t = false)]
-        status: bool,
-        /// Emit reproducible Python THOR configuration script.
-        #[arg(long, default_value_t = false, conflicts_with = "json")]
-        python: bool,
-        /// Emit machine-readable JSON output.
-        #[arg(long, default_value_t = false, conflicts_with = "python")]
-        json: bool,
-    },
+    Thor(Box<ThorArgs>),
     /// Run the Dual-Engine rbcodes CGM spectroscopy toolkit (Legendre/Chebyshev continuum, W_r, AODM log N, v_90).
-    Rbcodes {
-        /// Curated CGM/IGM absorber preset (cos_ovi_cgm, hires_mgii_outflow, uves_civ_highz, muse_mgii_downbarrel, jwst_hi_lya_highz).
-        #[arg(long, default_value = "cos_ovi_cgm")]
-        preset: String,
-        /// Optional spectrograph override (cos, hires, uves, muse, jwst).
-        #[arg(long)]
-        instrument: Option<String>,
-        /// Continuum polynomial basis (legendre or chebyshev).
-        #[arg(long)]
-        basis: Option<String>,
-        /// Continuum polynomial order (0..=6).
-        #[arg(long)]
-        order: Option<usize>,
-        /// Velocity integration lower bound in km/s.
-        #[arg(long, allow_hyphen_values = true)]
-        vmin: Option<f64>,
-        /// Velocity integration upper bound in km/s.
-        #[arg(long, allow_hyphen_values = true)]
-        vmax: Option<f64>,
-        /// Continuum S/N per pixel for synthetic spectrum.
-        #[arg(long)]
-        snr: Option<f64>,
-        /// Absorber redshift override.
-        #[arg(long)]
-        z_abs: Option<f64>,
-        /// Probe local Python rbcodes bridge status and exit.
-        #[arg(long, default_value_t = false)]
-        status: bool,
-        /// Emit canonical reproducible run_rbcodes.py script.
-        #[arg(long, default_value_t = false, conflicts_with = "json")]
-        python_script: bool,
-        /// Emit machine-readable JSON output.
-        #[arg(long, default_value_t = false, conflicts_with = "python_script")]
-        json: bool,
-    },
+    Rbcodes(Box<RbcodesArgs>),
+    /// Dispatch any canonical Dual-Engine toolkit by slug (all 46 mounted toolkits).
+    Toolkit(Box<ToolkitArgs>),
+    /// Render a 2D temet-style projected physical field map offline.
+    Maps(Box<MapsArgs>),
+    /// Run a CAMELS cosmological suite analysis (IllustrisTNG, SIMBA, Astrid) offline.
+    Camels(Box<CamelsArgs>),
+    /// Voxelize a 3D gas snapshot into an N^3 uniform grid offline.
+    Voxelize(Box<VoxelizeArgs>),
+}
+
+#[derive(clap::Args)]
+struct GalapyArgs {
+    /// Astrophysical preset (highz_dsfg, local_starburst, mw_spiral, quiescent_etg, ulirg_merger).
+    #[arg(long, default_value = "highz_dsfg")]
+    preset: String,
+    /// Optional SFH model override (in_situ, delayed_exponential, log_normal).
+    #[arg(long)]
+    sfh: Option<String>,
+    /// Optional galaxy age in Gyr (0.01..=13.5).
+    #[arg(long)]
+    age_gyr: Option<f64>,
+    /// Optional characteristic SFH timescale tau_star in Gyr (0.01..=10.0).
+    #[arg(long)]
+    tau_star_gyr: Option<f64>,
+    /// Optional peak SFR psi_max in M_sun/yr (0.01..=5000.0).
+    #[arg(long)]
+    psi_max: Option<f64>,
+    /// Optional redshift z (0.0..=12.0).
+    #[arg(long)]
+    redshift: Option<f64>,
+    /// Optional birth-cloud V-band optical depth tau_V_BC (0.0..=15.0).
+    #[arg(long)]
+    tau_v_bc: Option<f64>,
+    /// Optional diffuse ISM V-band optical depth tau_V_ISM (0.0..=10.0).
+    #[arg(long)]
+    tau_v_ism: Option<f64>,
+    /// Optional birth-cloud dust temperature T_BC in K (20.0..=120.0).
+    #[arg(long)]
+    t_dust_bc: Option<f64>,
+    /// Optional diffuse ISM dust temperature T_ISM in K (10.0..=60.0).
+    #[arg(long)]
+    t_dust_ism: Option<f64>,
+    /// Optional MIR PAH luminosity fraction (0.0..=0.35).
+    #[arg(long)]
+    f_pah: Option<f64>,
+    /// Disable thermal free-free + synchrotron radio continuum.
+    #[arg(long, default_value_t = false)]
+    no_radio: bool,
+    /// Print local Python galapy bridge status instead of running SED synthesis.
+    #[arg(long, default_value_t = false, conflicts_with = "python")]
+    status: bool,
+    /// Emit reproducible Python galapy script.
+    #[arg(long, default_value_t = false, conflicts_with_all = ["json", "status"])]
+    python: bool,
+    /// Emit machine-readable JSON output.
+    #[arg(long, default_value_t = false, conflicts_with = "python")]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct GalaxArgs {
+    /// Curated preset (gd1_chen25, solar_circle, pal5_fardal15, sgr_triaxial, orphan_chenab).
+    #[arg(long, default_value = "gd1_chen25")]
+    preset: String,
+    /// Symplectic integrator (yoshida4 or leapfrog).
+    #[arg(long)]
+    integrator: Option<String>,
+    /// Total integration duration in Gyr (0.05..=10.0).
+    #[arg(long)]
+    t_total: Option<f64>,
+    /// Number of integration steps (50..=4000).
+    #[arg(long)]
+    n_steps: Option<usize>,
+    /// Override NFW halo virial mass M_vir in 10^12 M_sun.
+    #[arg(long)]
+    m_vir: Option<f64>,
+    /// Override NFW halo scale radius R_s in kpc.
+    #[arg(long)]
+    r_s: Option<f64>,
+    /// Mock tidal stream spray method (chen25 or fardal15).
+    #[arg(long)]
+    stream_method: Option<String>,
+    /// Disable mock tidal stream particle spray.
+    #[arg(long, default_value_t = false)]
+    no_stream: bool,
+    /// Print local Python/JAX galax bridge status instead of running orbit integration.
+    #[arg(long, default_value_t = false, conflicts_with = "python")]
+    status: bool,
+    /// Emit full machine-readable JSON result.
+    #[arg(long, default_value_t = false, conflicts_with = "python")]
+    json: bool,
+    /// Emit canonical runnable Python/JAX galax reproduction script.
+    #[arg(long, default_value_t = false, conflicts_with_all = ["json", "status"])]
+    python: bool,
+}
+
+#[derive(clap::Args)]
+struct LinetoolsArgs {
+    /// Curated preset (cos_halos_lstar, dla_metal_rich, high_ion_warm_hot, mgii_outflow_doublet, weak_igm_lyman_forest).
+    #[arg(long, default_value = "cos_halos_lstar")]
+    preset: String,
+    /// Optional absorber redshift override z_abs (0.0..=12.0).
+    #[arg(long)]
+    z_abs: Option<f64>,
+    /// Optional comma-separated transition IDs (e.g. "HI 1215,OVI 1031,OVI 1037").
+    #[arg(long)]
+    transitions: Option<String>,
+    /// Velocity slice half-width in km/s (30..=1500).
+    #[arg(long)]
+    v_window: Option<f64>,
+    /// Lower AODM/EW integration velocity bound in km/s.
+    #[arg(long, allow_hyphen_values = true)]
+    v_int_min: Option<f64>,
+    /// Upper AODM/EW integration velocity bound in km/s.
+    #[arg(long, allow_hyphen_values = true)]
+    v_int_max: Option<f64>,
+    /// Spectrograph resolving power R (1000..=150000).
+    #[arg(short = 'r', long)]
+    resolving_power: Option<f64>,
+    /// Continuum signal-to-noise ratio per pixel (3..=500).
+    #[arg(long)]
+    snr: Option<f64>,
+    /// Optional Morton 2003 / Cashman+17 catalog lookup query (e.g. "OVI", "SiII", "Cashman").
+    #[arg(long)]
+    catalog_query: Option<String>,
+    /// Print local Python linetools bridge status instead of running analysis.
+    #[arg(long, default_value_t = false, conflicts_with = "python")]
+    status: bool,
+    /// Emit reproducible Python linetools script.
+    #[arg(long, default_value_t = false, conflicts_with_all = ["json", "status"])]
+    python: bool,
+    /// Emit machine-readable JSON output.
+    #[arg(long, default_value_t = false, conflicts_with = "python")]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct SmartArgs {
+    /// Curated preset (ceers_obscured_agn, jwst_highz_starburst, little_red_dot_z5, local_ulirg_arp220, z11_primordial_break).
+    #[arg(long, default_value = "ceers_obscured_agn")]
+    preset: String,
+    /// Optional galaxy redshift override z (0.0..=15.0).
+    #[arg(long)]
+    z: Option<f64>,
+    /// Number of ensemble MCMC walkers (even, 8..=32).
+    #[arg(long)]
+    walkers: Option<usize>,
+    /// Number of MCMC steps per walker (100..=1200).
+    #[arg(long)]
+    steps: Option<usize>,
+    /// Deterministic PRNG seed.
+    #[arg(long)]
+    seed: Option<u64>,
+    /// Print local Python SMART bridge status instead of running MCMC fit.
+    #[arg(long, default_value_t = false, conflicts_with = "python")]
+    status: bool,
+    /// Emit reproducible Python SMART script.
+    #[arg(long, default_value_t = false, conflicts_with_all = ["json", "status"])]
+    python: bool,
+    /// Emit machine-readable JSON output.
+    #[arg(long, default_value_t = false, conflicts_with = "python")]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct VoigtfitArgs {
+    /// Astrophysical preset (dla_z25, sub_dla_z18, cgm_civ_siiv, mgii_outflow).
+    #[arg(long, default_value = "dla_z25")]
+    preset: String,
+    /// Optional systemic absorber redshift z_sys override.
+    #[arg(long)]
+    z_sys: Option<f64>,
+    /// Optional spectral resolving power R override.
+    #[arg(short = 'r', long)]
+    resolving_power: Option<f64>,
+    /// Optional continuum SNR override.
+    #[arg(long)]
+    snr: Option<f64>,
+    /// Disable Levenberg-Marquardt fitting (synthesize model only).
+    #[arg(long, default_value_t = false)]
+    no_fit: bool,
+    /// Print local Python VoigtFit bridge status instead of running a fit.
+    #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "csv", "python"])]
+    status: bool,
+    /// Output publication-ready LaTeX component table.
+    #[arg(long, default_value_t = false, conflicts_with_all = ["csv", "python", "json", "status"])]
+    latex: bool,
+    /// Output machine-readable CSV component parameter table.
+    #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "python", "json", "status"])]
+    csv: bool,
+    /// Output reproducible Python VoigtFit script (run_voigtfit.py).
+    #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "csv", "json", "status"])]
+    python: bool,
+    /// Output full structured JSON result.
+    #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "csv", "python"])]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct ThorArgs {
+    /// Curated preset (lya_outflow_shell, lya_infalling_halo, lya_static_neufeld, mgii_galactic_wind, civ_highz_cgm).
+    #[arg(long, default_value = "lya_outflow_shell")]
+    preset: String,
+    /// Optional resonant line override (lya, mgii, civ).
+    #[arg(long)]
+    line: Option<String>,
+    /// Optional log10(N_ion / cm^-2) column density override.
+    #[arg(long)]
+    log_n: Option<f64>,
+    /// Optional radial expansion (>0) or infall (<0) velocity in km/s.
+    #[arg(long, allow_hyphen_values = true)]
+    v_exp: Option<f64>,
+    /// Optional dust optical depth tau_dust override.
+    #[arg(long)]
+    tau_dust: Option<f64>,
+    /// Optional number of Voronoi halo cells (32..=2048).
+    #[arg(long)]
+    cells: Option<usize>,
+    /// Optional number of Monte Carlo photon packets (100..=20000).
+    #[arg(long)]
+    photons: Option<usize>,
+    /// Disable core-skipping acceleration.
+    #[arg(long, default_value_t = false)]
+    no_core_skipping: bool,
+    /// Optional deterministic PRNG seed override.
+    #[arg(long)]
+    seed: Option<u64>,
+    /// Print local THOR / Python bridge status instead of running MCRT.
+    #[arg(long, default_value_t = false, conflicts_with = "python")]
+    status: bool,
+    /// Emit reproducible Python THOR configuration script.
+    #[arg(long, default_value_t = false, conflicts_with_all = ["json", "status"])]
+    python: bool,
+    /// Emit machine-readable JSON output.
+    #[arg(long, default_value_t = false, conflicts_with = "python")]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct RbcodesArgs {
+    /// Curated CGM/IGM absorber preset (cos_ovi_cgm, hires_mgii_outflow, uves_civ_highz, muse_mgii_downbarrel, jwst_hi_lya_highz).
+    #[arg(long, default_value = "cos_ovi_cgm")]
+    preset: String,
+    /// Optional spectrograph override (cos, hires, uves, muse, jwst).
+    #[arg(long)]
+    instrument: Option<String>,
+    /// Continuum polynomial basis (legendre or chebyshev).
+    #[arg(long)]
+    basis: Option<String>,
+    /// Continuum polynomial order (0..=6).
+    #[arg(long)]
+    order: Option<usize>,
+    /// Velocity integration lower bound in km/s.
+    #[arg(long, allow_hyphen_values = true)]
+    vmin: Option<f64>,
+    /// Velocity integration upper bound in km/s.
+    #[arg(long, allow_hyphen_values = true)]
+    vmax: Option<f64>,
+    /// Continuum S/N per pixel for synthetic spectrum.
+    #[arg(long)]
+    snr: Option<f64>,
+    /// Absorber redshift override.
+    #[arg(long)]
+    z_abs: Option<f64>,
+    /// Probe local Python rbcodes bridge status and exit.
+    #[arg(long, default_value_t = false, conflicts_with = "python")]
+    status: bool,
+    /// Emit canonical reproducible run_rbcodes.py script.
+    #[arg(long = "python", alias = "python-script", default_value_t = false, conflicts_with_all = ["json", "status"])]
+    python: bool,
+    /// Emit machine-readable JSON output.
+    #[arg(long, default_value_t = false, conflicts_with = "python")]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct ToolkitArgs {
+    /// Canonical toolkit slug (e.g., cloudy, bagpipes, prospector, xspec, galapy). Use 'list' to print all slugs.
+    slug: String,
+    /// Query toolkit availability/bridge status instead of running the solver.
+    #[arg(long, default_value_t = false)]
+    status: bool,
+    /// Optional JSON request payload (inline JSON object or '@path/to/payload.json').
+    #[arg(long)]
+    payload: Option<String>,
+    /// Emit full machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct MapsArgs {
+    /// Snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
+    #[arg(short, long, default_value = "demo-cgm")]
+    snapshot: String,
+    /// Cell count when loading a synthetic demo preset (1..=50_000_000).
+    #[arg(
+        long,
+        default_value_t = 20_000,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=MAX_BENCH_CELLS)
+    )]
+    demo_cells: usize,
+    /// Physical gas field (e.g., nH, T, Z, OVI).
+    #[arg(long, default_value = "nH")]
+    field: String,
+    /// Projection weight (e.g., mass, volume).
+    #[arg(long, default_value = "mass")]
+    weight: String,
+    /// Projection method (e.g., column, slice, average).
+    #[arg(long, default_value = "column")]
+    method: String,
+    /// Camera view preset (xy, xz, yz, face-on, edge-on).
+    #[arg(long, default_value = "xy")]
+    view: String,
+    /// Output square image resolution in pixels (16..=512).
+    #[arg(
+        long,
+        default_value_t = 64,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(16..=512)
+    )]
+    n_pix: usize,
+    /// Full box width in units of R_200c.
+    #[arg(long)]
+    box_rvir: Option<f64>,
+    /// Emit full machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct CamelsArgs {
+    /// CAMELS parameter set kind ('1P' or 'LH').
+    #[arg(long, default_value = "1P")]
+    set_kind: String,
+    /// Matter density parameter Omega_m.
+    #[arg(long)]
+    omega_m: Option<f64>,
+    /// Power spectrum normalization sigma_8.
+    #[arg(long)]
+    sigma_8: Option<f64>,
+    /// Supernova feedback energy factor A_SN1 (> 0).
+    #[arg(long)]
+    a_sn1: Option<f64>,
+    /// Supernova wind speed factor A_SN2 (> 0).
+    #[arg(long)]
+    a_sn2: Option<f64>,
+    /// AGN feedback energy factor A_AGN1 (> 0).
+    #[arg(long)]
+    a_agn1: Option<f64>,
+    /// AGN jet/heating factor A_AGN2 (> 0).
+    #[arg(long)]
+    a_agn2: Option<f64>,
+    /// Halo mass log10(M_halo / M_sun).
+    #[arg(long)]
+    log10_m_halo: Option<f64>,
+    /// Redshift z (>= 0).
+    #[arg(long)]
+    z: Option<f64>,
+    /// Emit full machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct VoxelizeArgs {
+    /// Snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
+    #[arg(short, long, default_value = "demo-cgm")]
+    snapshot: String,
+    /// Cell count when loading a synthetic demo preset (1..=50_000_000).
+    #[arg(
+        long,
+        default_value_t = 20_000,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=MAX_BENCH_CELLS)
+    )]
+    demo_cells: usize,
+    /// Physical gas field (nH, T, Z, Pth, K, tcool).
+    #[arg(long, default_value = "nH")]
+    field: String,
+    /// Voxel cube resolution N (N^3, valid range 16..=256).
+    #[arg(
+        long,
+        default_value_t = 64,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(MIN_BENCH_RESOLUTION..=MAX_BENCH_RESOLUTION)
+    )]
+    resolution: usize,
+    /// Half-width of the cubic volume around halo center in kpc.
+    #[arg(long, default_value_t = 180.0)]
+    half_width_kpc: f64,
+    /// Emit full machine-readable JSON summary output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 fn escape_latex(input: &str) -> String {
@@ -1211,10 +1406,220 @@ fn run_radial_stats_on_snapshot(
     ))
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+impl Cli {
+    fn wants_json(&self) -> bool {
+        match &self.command {
+            Commands::Serve { .. } => false,
+            Commands::Bench { json, .. }
+            | Commands::Raycast { json, .. }
+            | Commands::RadialStats { json, .. }
+            | Commands::Grizli { json, .. }
+            | Commands::Halox { json, .. }
+            | Commands::Dsps { json, .. }
+            | Commands::Powderday { json, .. }
+            | Commands::Msaexp { json, .. }
+            | Commands::Pyigm { json, .. }
+            | Commands::Pianistpy { json, .. }
+            | Commands::Agama { json, .. }
+            | Commands::Rascas { json, .. } => *json,
+            Commands::Galapy(args) => args.json,
+            Commands::Galax(args) => args.json,
+            Commands::Linetools(args) => args.json,
+            Commands::Smart(args) => args.json,
+            Commands::Voigtfit(args) => args.json,
+            Commands::Thor(args) => args.json,
+            Commands::Rbcodes(args) => args.json,
+            Commands::Toolkit(args) => args.json,
+            Commands::Maps(args) => args.json,
+            Commands::Camels(args) => args.json,
+            Commands::Voxelize(args) => args.json,
+        }
+    }
+}
 
+fn format_raycast_csv(
+    spectra: &[cgs_core::IonSpectrum],
+    kinematics: &[SpectrumKinematics],
+) -> String {
+    let mut lines = Vec::with_capacity(spectra.len() + 1);
+    lines.push(
+        "ion,lambda0_a,log10_n_cm2,ew_ma,ew_err_ma,v_centroid_kms,dv90_kms,log10_n_aod,saturated,fit_components"
+            .to_string(),
+    );
+    for (sp, kin) in spectra.iter().zip(kinematics.iter()) {
+        let n_fit = sp.voigt_fit.as_ref().map(|f| f.components.len()).unwrap_or(0);
+        lines.push(format!(
+            "{},{:.4},{:.4},{:.3},{:.3},{:.3},{:.3},{:.4},{},{}",
+            sp.label,
+            sp.lambda_a,
+            sp.log10_n_cm2,
+            kin.ew_ma,
+            kin.ew_err_ma,
+            kin.v_centroid_kms,
+            kin.dv90_kms,
+            kin.log_n_aod,
+            kin.saturated,
+            n_fit
+        ));
+    }
+    lines.join("\n")
+}
+
+fn parse_toolkit_payload(raw: Option<&str>) -> Result<serde_json::Value, CliError> {
+    let Some(spec) = raw else {
+        return Ok(serde_json::json!({}));
+    };
+    let trimmed = spec.trim();
+    let json_text = if let Some(path_str) = trimmed.strip_prefix('@') {
+        if path_str.trim().is_empty() {
+            return Err(CliError::Usage(
+                "--payload '@<path>' requires a non-empty file path".to_string(),
+            ));
+        }
+        std::fs::read_to_string(path_str.trim()).map_err(|e| {
+            CliError::Runtime(format!("Failed to read --payload file '{path_str}': {e}"))
+        })?
+    } else {
+        trimmed.to_string()
+    };
+    let val: serde_json::Value = serde_json::from_str(&json_text)
+        .map_err(|e| CliError::Usage(format!("Invalid JSON in --payload: {e}")))?;
+    if !val.is_object() {
+        return Err(CliError::Usage(
+            "--payload must decode to a JSON object".to_string(),
+        ));
+    }
+    Ok(val)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pianistpy_request(
+    preset: Option<&str>,
+    profile: Option<&str>,
+    mass_msun: Option<f64>,
+    r_s_kpc: Option<f64>,
+    dehnen_gamma: Option<f64>,
+    anisotropy: Option<&str>,
+    r_a_kpc: Option<f64>,
+    beta_0: Option<f64>,
+    r_t_kpc: Option<f64>,
+    no_smooth_truncation: bool,
+    n_radial: Option<usize>,
+    n_particles: Option<usize>,
+    seed: Option<u64>,
+) -> Result<cgs_core::pianistpy_toolkit::PianistpyToolkitRequest, CliError> {
+    use cgs_core::pianistpy_toolkit::{
+        pianistpy_presets, AnisotropyModel, HaloProfileKind, PianistpyToolkitRequest,
+    };
+
+    let mut req = if let Some(preset_id) = preset {
+        let presets = pianistpy_presets();
+        presets
+            .iter()
+            .find(|p| p.id == preset_id)
+            .map(|p| p.request.clone())
+            .ok_or_else(|| {
+                let valid: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+                CliError::Usage(format!(
+                    "Unknown PIANISTpy preset '{preset_id}'. Valid presets: {}",
+                    valid.join(", ")
+                ))
+            })?
+    } else {
+        PianistpyToolkitRequest {
+            preset_id: "cli_custom".to_string(),
+            ..Default::default()
+        }
+    };
+
+    if let Some(p_str) = profile {
+        req.profile = match p_str.trim().to_ascii_lowercase().as_str() {
+            "nfw" => HaloProfileKind::Nfw,
+            "hernquist" => HaloProfileKind::Hernquist,
+            "dehnen" => HaloProfileKind::Dehnen,
+            "plummer" => HaloProfileKind::Plummer,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "Invalid --profile '{other}': expected nfw, hernquist, dehnen, or plummer"
+                )));
+            }
+        };
+    }
+    if let Some(v) = mass_msun {
+        req.mass_msun = v;
+    }
+    if let Some(v) = r_s_kpc {
+        req.r_s_kpc = v;
+    }
+    if let Some(v) = dehnen_gamma {
+        req.dehnen_gamma = v;
+    }
+    if let Some(a_str) = anisotropy {
+        req.anisotropy = match a_str.trim().to_ascii_lowercase().as_str() {
+            "isotropic" | "iso" => AnisotropyModel::Isotropic,
+            "osipkov_merritt" | "osipkov-merritt" | "om" => AnisotropyModel::OsipkovMerritt,
+            "cuddeford" => AnisotropyModel::Cuddeford,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "Invalid --anisotropy '{other}': expected isotropic, osipkov_merritt, or cuddeford"
+                )));
+            }
+        };
+    }
+    if let Some(v) = r_a_kpc {
+        req.r_a_kpc = v;
+    }
+    if let Some(v) = beta_0 {
+        req.beta_0 = v;
+    }
+    if let Some(v) = r_t_kpc {
+        req.r_t_kpc = v;
+    }
+    if no_smooth_truncation {
+        req.smooth_truncation = false;
+    }
+    if let Some(v) = n_radial {
+        req.n_radial = v;
+    }
+    if let Some(v) = n_particles {
+        req.n_particles = v;
+    }
+    if let Some(v) = seed {
+        req.seed = v;
+    }
+    Ok(req)
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => e.exit(),
+    };
+    let json_mode = cli.wants_json();
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let code: u8 = match err {
+                CliError::Usage(_) => 2,
+                CliError::Runtime(_) => 1,
+            };
+            if json_mode {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "error": err.to_string(),
+                    "exit_code": code,
+                });
+                eprintln!("{payload}");
+            } else {
+                eprintln!("error: {err}");
+            }
+            ExitCode::from(code)
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Commands::Serve {
             host,
@@ -1444,10 +1849,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             fit,
             json,
             latex,
+            csv,
         } => {
-            let origin_kpc = parse_vec3(&origin)?;
-            let dir = parse_vec3(&direction)?;
-            validate_raycast_params(dir, length, step_kpc, resolving_power, snr)?;
+            let origin_kpc = parse_vec3(&origin).map_err(CliError::Usage)?;
+            let dir = parse_vec3(&direction).map_err(CliError::Usage)?;
+            validate_raycast_params(dir, length, step_kpc, resolving_power, snr)
+                .map_err(CliError::Usage)?;
             let snap = load_snap(&snapshot, demo_cells)?;
             let idx = SpatialIndex::build(&snap);
             let ray = RaySpec {
@@ -1487,6 +1894,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map(|(sp, kin)| (sp.label.as_str(), sp.lambda_a, sp.log10_n_cm2, kin))
                     .collect();
                 println!("{}", format_kinematics_latex(&snap.meta.name, b_kpc, &rows));
+            } else if csv {
+                print_with_single_trailing_newline(&format_raycast_csv(&spectra, &kinematics));
             } else if json {
                 println!(
                     "{}",
@@ -1546,14 +1955,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             json,
         } => {
             if !threshold.is_finite() {
-                return Err(format!("--threshold must be finite, got {threshold}").into());
+                return Err(CliError::Usage(format!(
+                    "--threshold must be finite, got {threshold}"
+                )));
             }
             if !length.is_finite() || length <= 0.0 {
-                return Err(format!("--length must be finite and > 0, got {length}").into());
+                return Err(CliError::Usage(format!(
+                    "--length must be finite and > 0, got {length}"
+                )));
             }
             let snap = load_snap(&snapshot, demo_cells)?;
             let default_max = (0.5 * snap.meta.box_size_kpc).clamp(50.0, 250.0);
-            let edges = parse_radial_bins(&bins, default_max)?;
+            let edges = parse_radial_bins(&bins, default_max).map_err(CliError::Usage)?;
             let stats = run_radial_stats_on_snapshot(
                 &snap,
                 &ion,
@@ -1561,12 +1974,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 threshold,
                 rays_per_bin,
                 length,
-            )?;
+            )
+            .map_err(CliError::Usage)?;
 
             if latex {
                 println!("{}", format_radial_ensemble_latex(&stats));
             } else if csv {
-                print!("{}", format_radial_ensemble_csv(&stats));
+                print_with_single_trailing_newline(&format_radial_ensemble_csv(&stats));
             } else if json {
                 println!("{}", serde_json::to_string_pretty(&stats)?);
             } else {
@@ -1622,7 +2036,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             use cgs_core::grizli_toolkit::{
                 detect_local_grizli_bridge, grizli_presets, run_grizli_toolkit, GrizliGrism,
-                GrizliToolkitRequest,
             };
 
             if status {
@@ -1641,17 +2054,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
 
-            let mut req = grizli_presets()
-                .into_iter()
+            let presets = grizli_presets();
+            let mut req = presets
+                .iter()
                 .find(|p| p.id == preset)
-                .map(|p| p.request)
-                .unwrap_or_else(|| GrizliToolkitRequest {
-                    preset_id: preset.clone(),
-                    ..GrizliToolkitRequest::default()
-                });
+                .map(|p| p.request.clone())
+                .ok_or_else(|| {
+                    let valid: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+                    CliError::Usage(format!(
+                        "Unknown grizli preset '{preset}'. Valid presets: {}",
+                        valid.join(", ")
+                    ))
+                })?;
 
             if let Some(ref s) = grism {
-                req.grism = match s.as_str() {
+                req.grism = match s.trim().to_ascii_lowercase().as_str() {
                     "niriss_gr150r" => GrizliGrism::NirissGr150r,
                     "niriss_gr150c" => GrizliGrism::NirissGr150c,
                     "nircam_wfss_f356w" => GrizliGrism::NircamWfssF356w,
@@ -1659,10 +2076,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "hst_wfc3_g102" => GrizliGrism::HstWfc3G102,
                     "hst_wfc3_g141" => GrizliGrism::HstWfc3G141,
                     other => {
-                        return Err(format!(
+                        return Err(CliError::Usage(format!(
                             "Unsupported --grism '{other}' (use niriss_gr150r, niriss_gr150c, nircam_wfss_f356w, nircam_wfss_f444w, hst_wfc3_g102, hst_wfc3_g141)"
-                        )
-                        .into())
+                        )));
                     }
                 };
             }
@@ -1680,7 +2096,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for tok in s.split(',') {
                     let trimmed = tok.trim();
                     if !trimmed.is_empty() {
-                        parsed.push(trimmed.parse::<f64>()?);
+                        parsed.push(trimmed.parse::<f64>().map_err(|e| {
+                            CliError::Usage(format!("Invalid --pa angle '{trimmed}': {e}"))
+                        })?);
                     }
                 }
                 if !parsed.is_empty() {
@@ -1703,8 +2121,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 req.line_flux_oii_1e17 = v;
             }
 
-            let res = run_grizli_toolkit(&req)
-                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            let res = run_grizli_toolkit(&req).map_err(CliError::Runtime)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
@@ -1736,23 +2153,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Galapy {
-            preset,
-            sfh,
-            age_gyr,
-            tau_star_gyr,
-            psi_max,
-            redshift,
-            tau_v_bc,
-            tau_v_ism,
-            t_dust_bc,
-            t_dust_ism,
-            f_pah,
-            no_radio,
-            status,
-            python,
-            json,
-        } => {
+        Commands::Galapy(args) => {
+            let GalapyArgs {
+                preset,
+                sfh,
+                age_gyr,
+                tau_star_gyr,
+                psi_max,
+                redshift,
+                tau_v_bc,
+                tau_v_ism,
+                t_dust_bc,
+                t_dust_ism,
+                f_pah,
+                no_radio,
+                status,
+                python,
+                json,
+            } = *args;
             if status {
                 let st = cgs_core::galapy_toolkit::detect_local_galapy_bridge();
                 if json {
@@ -1769,14 +2187,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("Note: {}", st.probe_notes);
                 }
             } else {
-                let mut req = cgs_core::galapy_toolkit::galapy_presets()
-                    .into_iter()
+                let presets = cgs_core::galapy_toolkit::galapy_presets();
+                let mut req = presets
+                    .iter()
                     .find(|p| p.id == preset)
-                    .map(|p| p.request)
-                    .unwrap_or_else(|| cgs_core::galapy_toolkit::GalapyToolkitRequest {
-                        preset_id: preset.clone(),
-                        ..Default::default()
-                    });
+                    .map(|p| p.request.clone())
+                    .ok_or_else(|| {
+                        let valid: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+                        CliError::Usage(format!(
+                            "Unknown GalaPy preset '{preset}'. Valid presets: {}",
+                            valid.join(", ")
+                        ))
+                    })?;
                 if let Some(sfh_s) = sfh {
                     req.sfh_kind = match sfh_s.trim().to_ascii_lowercase().as_str() {
                         "in_situ" | "insitu" => cgs_core::galapy_toolkit::GalapySfhKind::InSitu,
@@ -1787,11 +2209,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             cgs_core::galapy_toolkit::GalapySfhKind::LogNormal
                         }
                         other => {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                format!("unsupported --sfh '{other}' (expected in_situ, delayed_exponential, log_normal)"),
-                            )
-                            .into());
+                            return Err(CliError::Usage(format!(
+                                "unsupported --sfh '{other}' (expected in_situ, delayed_exponential, log_normal)"
+                            )));
                         }
                     };
                 }
@@ -1827,12 +2247,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 let res = cgs_core::galapy_toolkit::run_galapy_toolkit(&req)
-                    .map_err(std::io::Error::other)?;
+                    .map_err(CliError::Runtime)?;
 
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 } else if python {
-                    print!("{}", res.run_galapy_py);
+                    print_with_single_trailing_newline(&res.run_galapy_py);
                 } else {
                     let s = &res.summary;
                     println!(
@@ -1865,52 +2285,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Galax {
-            preset,
-            integrator,
-            t_total,
-            n_steps,
-            m_vir,
-            r_s,
-            stream_method,
-            no_stream,
-            status,
-            json,
-            python,
-        } => {
+        Commands::Galax(args) => {
+            let GalaxArgs {
+                preset,
+                integrator,
+                t_total,
+                n_steps,
+                m_vir,
+                r_s,
+                stream_method,
+                no_stream,
+                status,
+                json,
+                python,
+            } = *args;
             use cgs_core::galax_toolkit::{
                 detect_local_galax_bridge, run_galax_toolkit, try_preset_request,
                 GalaxIntegratorKind, StreamSprayMethod, GALAX_PRESET_IDS,
             };
 
             if status {
-                let st = detect_local_galax_bridge();
+                let bridge = detect_local_galax_bridge();
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&st)?);
+                    println!("{}", serde_json::to_string_pretty(&bridge)?);
                 } else {
                     println!(
-                        "HaloSight Dual-Engine galax Status: {} (native={}, python_galax={})",
-                        st.native_engine, st.native_available, st.galax_installed
+                        "galax native={} python_bridge={}",
+                        bridge.native_available, bridge.python_available
                     );
                 }
                 return Ok(());
             }
 
             let mut req = try_preset_request(&preset).ok_or_else(|| {
-                format!(
+                CliError::Usage(format!(
                     "Invalid --preset '{preset}': expected one of {}",
                     GALAX_PRESET_IDS.join(", ")
-                )
+                ))
             })?;
             if let Some(integ) = integrator {
-                req.integrator = match integ.to_ascii_lowercase().as_str() {
+                req.integrator = match integ.trim().to_ascii_lowercase().as_str() {
                     "leapfrog" => GalaxIntegratorKind::Leapfrog,
                     "yoshida4" => GalaxIntegratorKind::Yoshida4,
                     other => {
-                        return Err(format!(
+                        return Err(CliError::Usage(format!(
                             "Invalid --integrator '{other}': expected 'yoshida4' or 'leapfrog'"
-                        )
-                        .into());
+                        )));
                     }
                 };
             }
@@ -1927,14 +2347,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 req.potential.halo_rs_kpc = r;
             }
             if let Some(sm) = stream_method {
-                req.stream.method = match sm.to_ascii_lowercase().as_str() {
+                req.stream.method = match sm.trim().to_ascii_lowercase().as_str() {
                     "chen25" => StreamSprayMethod::Chen25,
                     "fardal15" => StreamSprayMethod::Fardal15,
                     other => {
-                        return Err(format!(
+                        return Err(CliError::Usage(format!(
                             "Invalid --stream-method '{other}': expected 'chen25' or 'fardal15'"
-                        )
-                        .into());
+                        )));
                     }
                 };
             }
@@ -1942,11 +2361,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 req.stream.enabled = false;
             }
 
-            let res = run_galax_toolkit(&req).map_err(|e| format!("galax run failed: {e}"))?;
+            let res = run_galax_toolkit(&req)
+                .map_err(|e| CliError::Runtime(format!("galax run failed: {e}")))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else if python {
-                print!("{}", res.run_galax_py);
+                print_with_single_trailing_newline(&res.run_galax_py);
             } else {
                 println!(
                     "galax ({}) | preset={} | integrator={:?} | steps={} | runtime={:.2} ms",
@@ -1994,7 +2414,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             use cgs_core::halox_toolkit::{
                 detect_local_halox_bridge, halox_presets, run_halox_toolkit, HaloxConcModel,
-                HaloxHmfModel, HaloxMassDef, HaloxToolkitRequest,
+                HaloxHmfModel, HaloxMassDef,
             };
 
             if status {
@@ -2014,14 +2434,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
 
-            let mut req = halox_presets()
-                .into_iter()
+            let presets = halox_presets();
+            let mut req = presets
+                .iter()
                 .find(|p| p.id == preset)
-                .map(|p| p.params)
-                .unwrap_or_else(|| HaloxToolkitRequest {
-                    preset_id: preset.clone(),
-                    ..HaloxToolkitRequest::default()
-                });
+                .map(|p| p.params.clone())
+                .ok_or_else(|| {
+                    let valid: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+                    CliError::Usage(format!(
+                        "Unknown halox preset '{preset}'. Valid presets: {}",
+                        valid.join(", ")
+                    ))
+                })?;
 
             if let Some(v) = omega_m {
                 req.omega_m = v;
@@ -2042,40 +2466,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 req.redshift = v;
             }
             if let Some(ref s) = mdef {
-                req.mdef = match s.as_str() {
+                req.mdef = match s.trim().to_ascii_lowercase().as_str() {
                     "200m" => HaloxMassDef::M200m,
                     "200c" => HaloxMassDef::M200c,
                     "500c" => HaloxMassDef::M500c,
                     "vir" => HaloxMassDef::Vir,
                     other => {
-                        return Err(format!(
+                        return Err(CliError::Usage(format!(
                             "Unsupported --mdef '{other}' (use 200m, 200c, 500c, vir)"
-                        )
-                        .into())
+                        )));
                     }
                 };
             }
             if let Some(ref s) = hmf_model {
-                req.hmf_model = match s.as_str() {
+                req.hmf_model = match s.trim().to_ascii_lowercase().as_str() {
                     "tinker08" => HaloxHmfModel::Tinker08,
                     "tinker10" => HaloxHmfModel::Tinker10,
                     other => {
-                        return Err(format!(
+                        return Err(CliError::Usage(format!(
                             "Unsupported --hmf-model '{other}' (use tinker08, tinker10)"
-                        )
-                        .into())
+                        )));
                     }
                 };
             }
             if let Some(ref s) = conc_model {
-                req.conc_model = match s.as_str() {
+                req.conc_model = match s.trim().to_ascii_lowercase().as_str() {
                     "diemer19" => HaloxConcModel::Diemer19,
                     "dutton14" => HaloxConcModel::Dutton14,
                     other => {
-                        return Err(format!(
+                        return Err(CliError::Usage(format!(
                             "Unsupported --conc-model '{other}' (use diemer19, dutton14)"
-                        )
-                        .into())
+                        )));
                     }
                 };
             }
@@ -2083,7 +2504,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 req.n_mass_bins = n;
             }
 
-            let res = run_halox_toolkit(&req).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            let res = run_halox_toolkit(&req).map_err(CliError::Runtime)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
@@ -2190,35 +2611,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 req.a_v = v;
             }
             if let Some(ref s) = dust_law {
-                req.dust_law = match s.as_str() {
+                req.dust_law = match s.trim().to_ascii_lowercase().as_str() {
                     "calzetti" => DustLawKind::Calzetti,
                     "charlot_fall" => DustLawKind::CharlotFall,
                     other => {
-                        return Err(format!(
+                        return Err(CliError::Usage(format!(
                             "Unsupported --dust-law '{other}' (use calzetti, charlot_fall)"
-                        )
-                        .into())
+                        )))
                     }
                 };
             }
             if let Some(ref s) = filter_suite {
-                req.filter_suite = match s.as_str() {
+                req.filter_suite = match s.trim().to_ascii_lowercase().as_str() {
                     "all" => FilterSuiteKind::All,
                     "jwst" => FilterSuiteKind::Jwst,
                     "hst" => FilterSuiteKind::Hst,
                     "sdss" => FilterSuiteKind::Sdss,
                     "lsst" => FilterSuiteKind::Lsst,
                     other => {
-                        return Err(format!(
+                        return Err(CliError::Usage(format!(
                             "Unsupported --filter-suite '{other}' (use all, jwst, hst, sdss, lsst)"
-                        )
-                        .into())
+                        )))
                     }
                 };
             }
 
-            let res =
-                run_dsps_toolkit(&req).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            let res = run_dsps_toolkit(&req).map_err(CliError::Runtime)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
@@ -2267,7 +2685,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             use cgs_core::powderday_toolkit::{
                 detect_local_powderday_bridge, powderday_presets, run_powderday_toolkit,
-                DustExtinctionLaw, PowderdayToolkitRequest, SnapshotSuite,
+                DustExtinctionLaw, SnapshotSuite,
             };
 
             if status {
@@ -2288,26 +2706,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
 
-            let mut req = powderday_presets()
-                .into_iter()
+            let presets = powderday_presets();
+            let mut req = presets
+                .iter()
                 .find(|p| p.id == preset)
-                .map(|p| p.request)
-                .unwrap_or_else(|| PowderdayToolkitRequest {
-                    preset_id: preset.clone(),
-                    ..PowderdayToolkitRequest::default()
-                });
+                .map(|p| p.request.clone())
+                .ok_or_else(|| {
+                    let valid: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+                    CliError::Usage(format!(
+                        "Unknown powderday preset '{preset}'. Valid presets: {}",
+                        valid.join(", ")
+                    ))
+                })?;
 
             if let Some(ref s) = suite {
-                req.snapshot_suite = match s.as_str() {
+                req.snapshot_suite = match s.trim().to_ascii_lowercase().as_str() {
                     "fire2" => SnapshotSuite::Fire2,
                     "illustris_tng" => SnapshotSuite::IllustrisTng,
                     "gizmo_simba" => SnapshotSuite::GizmoSimba,
                     "custom" => SnapshotSuite::Custom,
                     other => {
-                        return Err(format!(
+                        return Err(CliError::Usage(format!(
                             "Unsupported --suite '{other}' (use fire2, illustris_tng, gizmo_simba, custom)"
-                        )
-                        .into())
+                        )));
                     }
                 };
             }
@@ -2330,15 +2751,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 req.redshift = v;
             }
             if let Some(ref s) = dust_law {
-                req.dust_law = match s.as_str() {
+                req.dust_law = match s.trim().to_ascii_lowercase().as_str() {
                     "draine_mw" => DustExtinctionLaw::DraineMw,
                     "calzetti" => DustExtinctionLaw::Calzetti,
                     "smc" => DustExtinctionLaw::Smc,
                     other => {
-                        return Err(format!(
+                        return Err(CliError::Usage(format!(
                             "Unsupported --dust-law '{other}' (use draine_mw, calzetti, smc)"
-                        )
-                        .into())
+                        )));
                     }
                 };
             }
@@ -2346,8 +2766,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 req.firefly_snr = v;
             }
 
-            let res = run_powderday_toolkit(&req)
-                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            let res = run_powderday_toolkit(&req).map_err(CliError::Runtime)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
@@ -2374,8 +2793,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Msaexp {
-            grating,
             preset,
+            grating,
             redshift,
             z_min,
             z_max,
@@ -2387,60 +2806,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             json,
         } => {
             if status {
-                let st = cgs_core::msaexp_toolkit::detect_local_msaexp_bridge();
+                let bridge = cgs_core::msaexp_toolkit::detect_local_msaexp_bridge();
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&st)?);
+                    println!("{}", serde_json::to_string_pretty(&bridge)?);
                 } else {
                     println!(
-                        "HaloSight Dual-Engine msaexp Status: {} (native={}, bridge={})",
-                        st.native_engine, st.native_available, st.python_bridge_available
+                        "msaexp native={} python_bridge={}",
+                        bridge.native_available, bridge.python_bridge_available
                     );
                 }
                 return Ok(());
             }
 
-            let mut req = cgs_core::msaexp_toolkit::try_msaexp_preset_request(&preset)
-                .ok_or_else(|| {
-                    let valid: Vec<String> = cgs_core::msaexp_toolkit::msaexp_presets()
-                        .into_iter()
-                        .map(|p| p.id)
-                        .collect();
-                    format!(
-                        "Unknown msaexp preset '{preset}'. Expected one of: {}",
-                        valid.join(", ")
-                    )
-                })?;
-            if let Some(g) = grating {
-                req.grating = cgs_core::msaexp_toolkit::NirspecGrating::from_str_loose(&g)
+            let mut req = cgs_core::msaexp_toolkit::msaexp_preset_request(&preset)
+                .map_err(CliError::Usage)?;
+            if let Some(ref g) = grating {
+                req.grating = cgs_core::msaexp_toolkit::NirspecGrating::from_str_loose(g)
                     .ok_or_else(|| {
-                        format!(
+                        CliError::Usage(format!(
                             "Unknown NIRSpec grating '{g}'. Expected one of: prism_clear, g140m_f100lp, g235m_f170lp, g395m_f290lp"
-                        )
+                        ))
                     })?;
             }
-            if let Some(z) = redshift {
-                req.true_redshift = z;
+            if let Some(v) = redshift {
+                req.true_redshift = v;
             }
-            if let Some(zlo) = z_min {
-                req.z_min = zlo;
+            if let Some(v) = z_min {
+                req.z_min = v;
             }
-            if let Some(zhi) = z_max {
-                req.z_max = zhi;
+            if let Some(v) = z_max {
+                req.z_max = v;
             }
-            if let Some(s) = snr {
-                req.snr_continuum = s;
+            if let Some(v) = snr {
+                req.snr_continuum = v;
             }
-            if let Some(ebv) = dust_ebv {
-                req.dust_ebv = ebv;
+            if let Some(v) = dust_ebv {
+                req.dust_ebv = v;
             }
-            if let Some(ls) = line_strength {
-                req.line_strength = ls;
+            if let Some(v) = line_strength {
+                req.line_strength = v;
             }
-            if let Some(lsf) = lsf_scale {
-                req.lsf_scale = lsf;
+            if let Some(v) = lsf_scale {
+                req.lsf_scale = v;
             }
             let result = cgs_core::msaexp_toolkit::run_msaexp_toolkit(&req)
-                .map_err(|e| format!("msaexp error: {e}"))?;
+                .map_err(|e| CliError::Runtime(format!("msaexp error: {e}")))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
@@ -2492,11 +2902,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if status {
                 let st = cgs_core::pyigm_toolkit::detect_local_pyigm_bridge();
                 if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&st)
-                            .map_err(|e| format!("Failed to serialize pyigm status JSON: {e}"))?
-                    );
+                    println!("{}", serde_json::to_string_pretty(&st)?);
                 } else {
                     println!(
                         "HaloSight Dual-Engine pyigm Status: {} (bridge={})",
@@ -2506,6 +2912,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
 
+            let presets = cgs_core::pyigm_toolkit::pyigm_presets();
+            if !presets.iter().any(|p| p.id == preset) {
+                let valid: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+                return Err(CliError::Usage(format!(
+                    "Unknown pyigm preset '{preset}'. Valid presets: {}",
+                    valid.join(", ")
+                )));
+            }
             let mut req = cgs_core::pyigm_toolkit::pyigm_preset_request(&preset);
             if let Some(model_str) = model {
                 req.cddf_model = match model_str.trim().to_ascii_lowercase().as_str() {
@@ -2515,10 +2929,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cgs_core::pyigm_toolkit::CddfModel::DoublePowerLaw
                     }
                     other => {
-                        return Err(format!(
+                        return Err(CliError::Usage(format!(
                             "Unknown --model '{other}' (expected prochaska2014, inoue2014, or double_power_law)"
-                        )
-                        .into());
+                        )));
                     }
                 };
             }
@@ -2539,22 +2952,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "quiescent" | "q" => cgs_core::pyigm_toolkit::GalaxyPopulation::Quiescent,
                     "all" => cgs_core::pyigm_toolkit::GalaxyPopulation::All,
                     other => {
-                        return Err(format!(
+                        return Err(CliError::Usage(format!(
                             "Unknown --population '{other}' (expected star_forming, quiescent, or all)"
-                        )
-                        .into());
+                        )));
                     }
                 };
             }
-            let res = cgs_core::pyigm_toolkit::run_pyigm_toolkit(&req)?;
+            let res = cgs_core::pyigm_toolkit::run_pyigm_toolkit(&req)
+                .map_err(CliError::Runtime)?;
             if python {
-                print!("{}", res.run_pyigm_py);
+                print_with_single_trailing_newline(&res.run_pyigm_py);
             } else if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&res)
-                        .map_err(|e| format!("Failed to serialize pyigm JSON: {e}"))?
-                );
+                println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
                 let s = &res.summary;
                 println!(
@@ -2593,95 +3002,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             json,
         } => {
             use cgs_core::pianistpy_toolkit::{
-                detect_local_pianistpy_bridge, pianistpy_presets, run_pianistpy_toolkit,
-                AnisotropyModel, HaloProfileKind, PianistpyToolkitRequest,
+                detect_local_pianistpy_bridge, run_pianistpy_toolkit,
             };
 
             if status {
-                let st = detect_local_pianistpy_bridge();
+                let bridge = detect_local_pianistpy_bridge();
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&st)?);
+                    println!("{}", serde_json::to_string_pretty(&bridge)?);
                 } else {
                     println!(
-                        "HaloSight Dual-Engine PIANISTpy Status: {} (native={}, python_pianistpy={})",
-                        st.native_engine, st.native_available, st.pianistpy_available
+                        "PIANISTpy native={} python_bridge={}",
+                        bridge.native_available, bridge.pianistpy_available
                     );
                 }
                 return Ok(());
             }
 
-            let mut req = if let Some(preset_id) = preset {
-                pianistpy_presets()
-                    .into_iter()
-                    .find(|p| p.id == preset_id)
-                    .ok_or_else(|| format!("Unknown PIANISTpy preset: {preset_id}"))?
-                    .request
-            } else {
-                PianistpyToolkitRequest {
-                    preset_id: "cli_custom".to_string(),
-                    ..PianistpyToolkitRequest::default()
-                }
-            };
+            let req = build_pianistpy_request(
+                preset.as_deref(),
+                profile.as_deref(),
+                mass_msun,
+                r_s_kpc,
+                dehnen_gamma,
+                anisotropy.as_deref(),
+                r_a_kpc,
+                beta_0,
+                r_t_kpc,
+                no_smooth_truncation,
+                n_radial,
+                n_particles,
+                seed,
+            )?;
 
-            if let Some(prof_str) = profile {
-                req.profile = match prof_str.trim().to_ascii_lowercase().as_str() {
-                    "nfw" => HaloProfileKind::Nfw,
-                    "hernquist" => HaloProfileKind::Hernquist,
-                    "dehnen" => HaloProfileKind::Dehnen,
-                    "plummer" => HaloProfileKind::Plummer,
-                    other => {
-                        return Err(format!(
-                            "Invalid --profile '{other}': expected nfw, hernquist, dehnen, or plummer"
-                        )
-                        .into());
-                    }
-                };
-            }
-            if let Some(m) = mass_msun {
-                req.mass_msun = m;
-            }
-            if let Some(rs) = r_s_kpc {
-                req.r_s_kpc = rs;
-            }
-            if let Some(g) = dehnen_gamma {
-                req.dehnen_gamma = g;
-            }
-            if let Some(aniso_str) = anisotropy {
-                req.anisotropy = match aniso_str.trim().to_ascii_lowercase().as_str() {
-                    "isotropic" | "iso" => AnisotropyModel::Isotropic,
-                    "osipkov_merritt" | "osipkov-merritt" | "om" => AnisotropyModel::OsipkovMerritt,
-                    "cuddeford" => AnisotropyModel::Cuddeford,
-                    other => {
-                        return Err(format!(
-                            "Invalid --anisotropy '{other}': expected isotropic, osipkov_merritt, or cuddeford"
-                        )
-                        .into());
-                    }
-                };
-            }
-            if let Some(ra) = r_a_kpc {
-                req.r_a_kpc = ra;
-            }
-            if let Some(b0) = beta_0 {
-                req.beta_0 = b0;
-            }
-            if let Some(rt) = r_t_kpc {
-                req.r_t_kpc = rt;
-            }
-            if no_smooth_truncation {
-                req.smooth_truncation = false;
-            }
-            if let Some(nr) = n_radial {
-                req.n_radial = nr;
-            }
-            if let Some(np) = n_particles {
-                req.n_particles = np;
-            }
-            if let Some(sd) = seed {
-                req.seed = sd;
-            }
-
-            let result = run_pianistpy_toolkit(&req).map_err(|e| format!("pianistpy: {e}"))?;
+            let result = run_pianistpy_toolkit(&req)
+                .map_err(|e| CliError::Runtime(format!("pianistpy: {e}")))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
@@ -2756,11 +3110,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             } else {
                 let req = if let Some(preset_id) = preset {
-                    let mut found = agama_presets()
-                        .into_iter()
+                    let presets = agama_presets();
+                    let mut found = presets
+                        .iter()
                         .find(|p| p.id == preset_id)
-                        .ok_or_else(|| format!("Unknown Agama preset: {preset_id}"))?
-                        .request;
+                        .map(|p| p.request.clone())
+                        .ok_or_else(|| {
+                            let valid: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+                            CliError::Usage(format!(
+                                "Unknown Agama preset '{preset_id}'. Valid presets: {}",
+                                valid.join(", ")
+                            ))
+                        })?;
                     found.n_iterations = n_iterations;
                     found.n_radial = n_radial;
                     found.n_particles = n_particles;
@@ -2775,10 +3136,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             AgamaDfKind::DoublePowerLaw
                         }
                         other => {
-                            return Err(format!(
+                            return Err(CliError::Usage(format!(
                                 "Invalid --df-kind '{other}': expected quasi_isothermal or double_power_law"
-                            )
-                            .into())
+                            )));
                         }
                     };
                     AgamaToolkitRequest {
@@ -2801,9 +3161,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
 
-                let result = run_agama_toolkit(&req).map_err(|e| format!("agama: {e}"))?;
+                let result = run_agama_toolkit(&req)
+                    .map_err(|e| CliError::Runtime(format!("agama: {e}")))?;
                 if python {
-                    println!("{}", result.run_agama_py);
+                    print_with_single_trailing_newline(&result.run_agama_py);
                 } else if json {
                     println!("{}", serde_json::to_string_pretty(&result)?);
                 } else {
@@ -2838,20 +3199,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Linetools {
-            preset,
-            z_abs,
-            transitions,
-            v_window,
-            v_int_min,
-            v_int_max,
-            resolving_power,
-            snr,
-            catalog_query,
-            status,
-            python,
-            json,
-        } => {
+        Commands::Linetools(args) => {
+            let LinetoolsArgs {
+                preset,
+                z_abs,
+                transitions,
+                v_window,
+                v_int_min,
+                v_int_max,
+                resolving_power,
+                snr,
+                catalog_query,
+                status,
+                python,
+                json,
+            } = *args;
             if status {
                 let st = cgs_core::linetools_toolkit::detect_local_linetools_bridge();
                 if json {
@@ -2867,14 +3229,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("Note: {}", st.probe_note);
                 }
             } else {
-                let mut req = cgs_core::linetools_toolkit::linetools_presets()
-                    .into_iter()
+                let presets = cgs_core::linetools_toolkit::linetools_presets();
+                let mut req = presets
+                    .iter()
                     .find(|p| p.id == preset)
-                    .map(|p| p.request)
-                    .unwrap_or_else(|| cgs_core::linetools_toolkit::LinetoolsToolkitRequest {
-                        preset_id: preset.clone(),
-                        ..Default::default()
-                    });
+                    .map(|p| p.request.clone())
+                    .ok_or_else(|| {
+                        let valid: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+                        CliError::Usage(format!(
+                            "Unknown linetools preset '{preset}'. Valid presets: {}",
+                            valid.join(", ")
+                        ))
+                    })?;
                 if let Some(z) = z_abs {
                     req.z_abs = z;
                 }
@@ -2903,12 +3269,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 req.catalog_query = catalog_query;
 
                 let res = cgs_core::linetools_toolkit::run_linetools_toolkit(&req)
-                    .map_err(std::io::Error::other)?;
+                    .map_err(CliError::Runtime)?;
 
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 } else if python {
-                    print!("{}", res.run_linetools_py);
+                    print_with_single_trailing_newline(&res.run_linetools_py);
                 } else {
                     println!(
                         "CGM AbsSystem: {} | z_abs = {:.5} | R = {:.0} | S/N = {:.1} | Window: [{:.0}, {:.0}] km/s",
@@ -2974,24 +3340,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("Note: {}", st.probe_note);
                 }
             } else {
-                let mut req = cgs_core::rascas_toolkit::rascas_presets()
-                    .into_iter()
+                let presets = cgs_core::rascas_toolkit::rascas_presets();
+                let mut req = presets
+                    .iter()
                     .find(|p| p.id == preset)
-                    .map(|p| p.request)
-                    .unwrap_or_else(|| cgs_core::rascas_toolkit::RascasToolkitRequest {
-                        preset_id: preset.clone(),
-                        ..Default::default()
-                    });
+                    .map(|p| p.request.clone())
+                    .ok_or_else(|| {
+                        let valid = presets
+                            .iter()
+                            .map(|p| p.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        CliError::Usage(format!(
+                            "Unknown rascas preset '{preset}'. Valid presets: {valid}"
+                        ))
+                    })?;
                 if let Some(l) = line {
                     req.line = match l.trim().to_ascii_lowercase().as_str() {
                         "lya" | "ly-alpha" | "hi" => cgs_core::rascas_toolkit::ResonantLine::Lya,
                         "mgii" | "mg2" => cgs_core::rascas_toolkit::ResonantLine::Mgii,
                         "civ" | "c4" => cgs_core::rascas_toolkit::ResonantLine::Civ,
                         other => {
-                            return Err(std::io::Error::other(format!(
+                            return Err(CliError::Usage(format!(
                                 "Unsupported --line '{other}' (expected lya, mgii, or civ)"
-                            ))
-                            .into())
+                            )))
                         }
                     };
                 }
@@ -3004,10 +3376,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         "kcwi_small" => cgs_core::rascas_toolkit::IfuInstrument::KcwiSmall,
                         other => {
-                            return Err(std::io::Error::other(format!(
+                            return Err(CliError::Usage(format!(
                                 "Unsupported --instrument '{other}' (expected muse_wide, muse_deep, kcwi_medium, or kcwi_small)"
-                            ))
-                            .into())
+                            )))
                         }
                     };
                 }
@@ -3025,14 +3396,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 let res = cgs_core::rascas_toolkit::run_rascas_toolkit(&req)
-                    .map_err(std::io::Error::other)?;
+                    .map_err(CliError::Runtime)?;
 
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 } else if python {
-                    print!("{}", res.run_rascas_colt_py);
+                    println!("{}", res.run_rascas_colt_py.trim_end());
                 } else if cfg {
-                    print!("{}", res.rascas_params_cfg);
+                    println!("{}", res.rascas_params_cfg.trim_end());
                 } else {
                     println!(
                         "RASCAS/COLT Mock IFU: {} | {} | z = {:.3} (lambda_obs = {:.1} A) | Cube {}x{}x{}",
@@ -3063,16 +3434,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Smart {
-            preset,
-            z,
-            walkers,
-            steps,
-            seed,
-            status,
-            python,
-            json,
-        } => {
+        Commands::Smart(args) => {
+            let SmartArgs {
+                preset,
+                z,
+                walkers,
+                steps,
+                seed,
+                status,
+                python,
+                json,
+            } = *args;
             if status {
                 let st = cgs_core::smart_toolkit::detect_local_smart_bridge();
                 if json {
@@ -3095,10 +3467,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map(|p| p.request.clone())
                     .ok_or_else(|| {
                         let valid: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
-                        format!(
+                        CliError::Usage(format!(
                             "unknown SMART preset '{preset}'. Valid presets: {}",
                             valid.join(", ")
-                        )
+                        ))
                     })?;
                 if let Some(zv) = z {
                     req.redshift = zv;
@@ -3113,11 +3485,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     req.seed = sd;
                 }
                 let res = cgs_core::smart_toolkit::run_smart_toolkit(&req)
-                    .map_err(|e| format!("SMART toolkit error: {e}"))?;
+                    .map_err(|e| CliError::Runtime(format!("SMART toolkit error: {e}")))?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 } else if python {
-                    println!("{}", res.run_smart_py);
+                    print_with_single_trailing_newline(&res.run_smart_py);
                 } else {
                     println!(
                         "SMART RT-SED MCMC Fit | preset={} | z={:.4} | d_L={:.1} Mpc | chi2_red={:.2} (dof={}) | acc={:.1}%",
@@ -3141,31 +3513,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Voigtfit {
-            preset,
-            z_sys,
-            resolving_power,
-            snr,
-            no_fit,
-            status,
-            latex,
-            csv,
-            python,
-            json,
-        } => {
+        Commands::Voigtfit(args) => {
+            let VoigtfitArgs {
+                preset,
+                z_sys,
+                resolving_power,
+                snr,
+                no_fit,
+                status,
+                latex,
+                csv,
+                python,
+                json,
+            } = *args;
             if status {
-                let st = cgs_core::voigtfit_toolkit::detect_local_voigtfit_bridge();
+                let bridge = cgs_core::voigtfit_toolkit::detect_local_voigtfit_bridge();
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&st)?);
+                    println!("{}", serde_json::to_string_pretty(&bridge)?);
                 } else {
                     println!(
-                        "HaloSight Dual-Engine VoigtFit Status: {} (native={}, python_voigtfit={})",
-                        st.native_engine, st.native_available, st.python_voigtfit_available
+                        "VoigtFit native={} python_bridge={}",
+                        bridge.native_available, bridge.python_voigtfit_available
                     );
                 }
                 return Ok(());
             }
 
+            const VALID_VOIGTFIT_PRESETS: &[&str] =
+                &["dla_z25", "sub_dla_z18", "cgm_civ_siiv", "mgii_outflow"];
+            if !VALID_VOIGTFIT_PRESETS.contains(&preset.as_str()) {
+                return Err(CliError::Usage(format!(
+                    "Unknown VoigtFit preset '{preset}'. Valid presets: {}",
+                    VALID_VOIGTFIT_PRESETS.join(", ")
+                )));
+            }
             let mut req = cgs_core::voigtfit_toolkit::preset_request(&preset);
             if let Some(z) = z_sys {
                 req.z_sys = z;
@@ -3179,15 +3560,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if no_fit {
                 req.run_lm_fit = false;
             }
-            let result = cgs_core::voigtfit_toolkit::run_voigtfit_toolkit(&req)?;
+            let result = cgs_core::voigtfit_toolkit::run_voigtfit_toolkit(&req)
+                .map_err(CliError::Runtime)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else if latex {
-                print!("{}", result.latex_table);
+                print_with_single_trailing_newline(&result.latex_table);
             } else if csv {
-                print!("{}", result.csv_table);
+                print_with_single_trailing_newline(&result.csv_table);
             } else if python {
-                print!("{}", result.run_voigtfit_py);
+                print_with_single_trailing_newline(&result.run_voigtfit_py);
             } else {
                 println!(
                     "VoigtFit ({})  z_sys={:.5}  R={:.0}  class={}  chi2_nu={:.3} (dof={})",
@@ -3220,20 +3602,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Thor {
-            preset,
-            line,
-            log_n,
-            v_exp,
-            tau_dust,
-            cells,
-            photons,
-            no_core_skipping,
-            seed,
-            status,
-            python,
-            json,
-        } => {
+        Commands::Thor(args) => {
+            let ThorArgs {
+                preset,
+                line,
+                log_n,
+                v_exp,
+                tau_dust,
+                cells,
+                photons,
+                no_core_skipping,
+                seed,
+                status,
+                python,
+                json,
+            } = *args;
             if status {
                 let st = cgs_core::thor_toolkit::detect_local_thor_bridge();
                 if json {
@@ -3250,24 +3633,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("Note: {}", st.probe_note);
                 }
             } else {
-                let mut req = cgs_core::thor_toolkit::thor_presets()
-                    .into_iter()
+                let presets = cgs_core::thor_toolkit::thor_presets();
+                let mut req = presets
+                    .iter()
                     .find(|p| p.id == preset)
-                    .map(|p| p.request)
-                    .unwrap_or_else(|| cgs_core::thor_toolkit::ThorToolkitRequest {
-                        preset_id: preset.clone(),
-                        ..Default::default()
-                    });
+                    .map(|p| p.request.clone())
+                    .ok_or_else(|| {
+                        let valid: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+                        CliError::Usage(format!(
+                            "Unknown THOR preset '{preset}'. Valid presets: {}",
+                            valid.join(", ")
+                        ))
+                    })?;
                 if let Some(l) = line {
-                    req.line = match l.to_ascii_lowercase().as_str() {
+                    req.line = match l.trim().to_ascii_lowercase().as_str() {
                         "lya" | "ly-a" | "lyalpha" => cgs_core::thor_toolkit::ThorResonantLine::Lya,
                         "mgii" | "mg2" => cgs_core::thor_toolkit::ThorResonantLine::Mgii,
                         "civ" | "c4" => cgs_core::thor_toolkit::ThorResonantLine::Civ,
                         other => {
-                            return Err(format!(
+                            return Err(CliError::Usage(format!(
                                 "Unsupported THOR resonant line '{other}' (expected lya, mgii, or civ)"
-                            )
-                            .into())
+                            )));
                         }
                     };
                 }
@@ -3294,11 +3680,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 let res = cgs_core::thor_toolkit::run_thor_toolkit(&req)
-                    .map_err(|e| format!("THOR MCRT error: {e}"))?;
+                    .map_err(|e| CliError::Runtime(format!("THOR MCRT error: {e}")))?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 } else if python {
-                    println!("{}", res.run_thor_py);
+                    print_with_single_trailing_newline(&res.run_thor_py);
                 } else {
                     let d = &res.diagnostics;
                     println!(
@@ -3327,19 +3713,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Rbcodes {
-            preset,
-            instrument,
-            basis,
-            order,
-            vmin,
-            vmax,
-            snr,
-            z_abs,
-            status,
-            python_script,
-            json,
-        } => {
+        Commands::Rbcodes(args) => {
+            let RbcodesArgs {
+                preset,
+                instrument,
+                basis,
+                order,
+                vmin,
+                vmax,
+                snr,
+                z_abs,
+                status,
+                python,
+                json,
+            } = *args;
             if status {
                 let st = cgs_core::rbcodes_toolkit::detect_local_rbcodes_bridge();
                 if json {
@@ -3362,6 +3749,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
 
+            const VALID_RBCODES_PRESETS: &[&str] = &[
+                "cos_ovi_cgm",
+                "hires_mgii_outflow",
+                "uves_civ_highz",
+                "muse_mgii_downbarrel",
+                "jwst_hi_lya_highz",
+            ];
+            if !VALID_RBCODES_PRESETS.contains(&preset.as_str()) {
+                return Err(CliError::Usage(format!(
+                    "Unknown rbcodes preset '{preset}'. Valid presets: {}",
+                    VALID_RBCODES_PRESETS.join(", ")
+                )));
+            }
             let mut req = cgs_core::rbcodes_toolkit::RbcodesToolkitRequest::from_preset(&preset);
             if let Some(inst_raw) = instrument {
                 req.instrument = match inst_raw.trim().to_ascii_lowercase().as_str() {
@@ -3371,10 +3771,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "muse" => cgs_core::rbcodes_toolkit::InstrumentPreset::Muse,
                     "jwst" => cgs_core::rbcodes_toolkit::InstrumentPreset::Jwst,
                     other => {
-                        return Err(format!(
+                        return Err(CliError::Usage(format!(
                             "Unknown --instrument '{other}' (expected cos, hires, uves, muse, jwst)"
-                        )
-                        .into())
+                        )));
                     }
                 };
             }
@@ -3383,10 +3782,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "legendre" => cgs_core::rbcodes_toolkit::ContinuumBasis::Legendre,
                     "chebyshev" => cgs_core::rbcodes_toolkit::ContinuumBasis::Chebyshev,
                     other => {
-                        return Err(format!(
+                        return Err(CliError::Usage(format!(
                             "Unknown --basis '{other}' (expected legendre or chebyshev)"
-                        )
-                        .into())
+                        )));
                     }
                 };
             }
@@ -3407,12 +3805,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let res = cgs_core::rbcodes_toolkit::run_rbcodes_toolkit(&req)
-                .map_err(|e| format!("rbcodes analysis failed: {e}"))?;
+                .map_err(|e| CliError::Runtime(format!("rbcodes analysis failed: {e}")))?;
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
-            } else if python_script {
-                println!("{}", res.run_rbcodes_py);
+            } else if python {
+                print_with_single_trailing_newline(&res.run_rbcodes_py);
             } else {
                 let m = &res.measurements;
                 println!("=== Dual-Engine rbcodes CGM Spectroscopy ===");
@@ -3449,6 +3847,270 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "Kinematics : v_cent = {:+.1} +/- {:.1} km/s | v_90 = {:.1} km/s (v05={:+.1}, v50={:+.1}, v95={:+.1})",
                     m.v_centroid_kms, m.v_centroid_err_kms, m.v_90_kms, m.v_05_kms, m.v_50_kms, m.v_95_kms
+                );
+            }
+        }
+        Commands::Toolkit(args) => {
+            let ToolkitArgs {
+                slug,
+                status,
+                payload,
+                json,
+            } = *args;
+            let norm = slug.trim().to_ascii_lowercase();
+            if norm == "list" {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "count": CANONICAL_TOOLKIT_SLUGS.len(),
+                            "toolkits": CANONICAL_TOOLKIT_SLUGS,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Mounted Dual-Engine Toolkits ({}):",
+                        CANONICAL_TOOLKIT_SLUGS.len()
+                    );
+                    for s in CANONICAL_TOOLKIT_SLUGS {
+                        println!("  {s}");
+                    }
+                }
+                return Ok(());
+            }
+            if !CANONICAL_TOOLKIT_SLUGS.contains(&norm.as_str()) {
+                return Err(CliError::Usage(format!(
+                    "Unknown toolkit slug '{slug}'. Expected one of: {}",
+                    CANONICAL_TOOLKIT_SLUGS.join(", ")
+                )));
+            }
+            let state = AppState::new("ui/dist".to_string(), default_cache_dir());
+            let (code, body) = if status {
+                let subpath = toolkit_status_subpath(&norm);
+                invoke_local_api_json(state, "GET", &format!("/api/toolkits/{norm}/{subpath}"), None)
+                    .await
+                    .map_err(CliError::Runtime)?
+            } else {
+                let req_body = parse_toolkit_payload(payload.as_deref())?;
+                invoke_local_api_json(
+                    state,
+                    "POST",
+                    &format!("/api/toolkits/{norm}/run"),
+                    Some(req_body),
+                )
+                .await
+                .map_err(CliError::Runtime)?
+            };
+            if code >= 400 {
+                let msg = body
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("Toolkit '{norm}' failed with HTTP {code}: {body}"));
+                return Err(if code == 400 || code == 422 {
+                    CliError::Usage(msg)
+                } else {
+                    CliError::Runtime(msg)
+                });
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&body)?);
+            } else {
+                println!("=== Dual-Engine Toolkit: {norm} (HTTP {code}) ===");
+                println!("{}", serde_json::to_string_pretty(&body)?);
+            }
+        }
+        Commands::Maps(args) => {
+            let MapsArgs {
+                snapshot,
+                demo_cells,
+                field,
+                weight,
+                method,
+                view,
+                n_pix,
+                box_rvir,
+                json,
+            } = *args;
+            let snap = load_snap(&snapshot, demo_cells)?;
+            let state = AppState::new("ui/dist".to_string(), default_cache_dir());
+            let _ = state.load_snapshot_blocking(snap, snapshot);
+            let mut req_body = serde_json::json!({
+                "field": field,
+                "weight": weight,
+                "method": method,
+                "view": view,
+                "n_pix": n_pix,
+            });
+            if let Some(br) = box_rvir {
+                if !br.is_finite() || br <= 0.0 {
+                    return Err(CliError::Usage(format!(
+                        "--box-rvir must be finite and > 0, got {br}"
+                    )));
+                }
+                req_body["box_rvir"] = serde_json::json!(br);
+            }
+            let (code, body) =
+                invoke_local_api_json(state, "POST", "/api/maps/render", Some(req_body))
+                    .await
+                    .map_err(CliError::Runtime)?;
+            if code >= 400 {
+                let msg = body
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("maps render failed with HTTP {code}: {body}"));
+                return Err(if code == 400 || code == 422 {
+                    CliError::Usage(msg)
+                } else {
+                    CliError::Runtime(msg)
+                });
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&body)?);
+            } else {
+                println!(
+                    "2D Map | field={} | weight={} | method={} | view={} | n_pix={}",
+                    body.get("field").and_then(|v| v.as_str()).unwrap_or(&field),
+                    body.get("weight").and_then(|v| v.as_str()).unwrap_or(&weight),
+                    body.get("method").and_then(|v| v.as_str()).unwrap_or(&method),
+                    body.get("view").and_then(|v| v.as_str()).unwrap_or(&view),
+                    body.get("n_pix").and_then(|v| v.as_u64()).unwrap_or(n_pix as u64),
+                );
+            }
+        }
+        Commands::Camels(args) => {
+            let CamelsArgs {
+                set_kind,
+                omega_m,
+                sigma_8,
+                a_sn1,
+                a_sn2,
+                a_agn1,
+                a_agn2,
+                log10_m_halo,
+                z,
+                json,
+            } = *args;
+            let mut req_body = serde_json::json!({ "set_kind": set_kind });
+            if let Some(v) = omega_m {
+                req_body["omega_m"] = serde_json::json!(v);
+            }
+            if let Some(v) = sigma_8 {
+                req_body["sigma_8"] = serde_json::json!(v);
+            }
+            if let Some(v) = a_sn1 {
+                req_body["a_sn1"] = serde_json::json!(v);
+            }
+            if let Some(v) = a_sn2 {
+                req_body["a_sn2"] = serde_json::json!(v);
+            }
+            if let Some(v) = a_agn1 {
+                req_body["a_agn1"] = serde_json::json!(v);
+            }
+            if let Some(v) = a_agn2 {
+                req_body["a_agn2"] = serde_json::json!(v);
+            }
+            if let Some(v) = log10_m_halo {
+                req_body["log10_m_halo"] = serde_json::json!(v);
+            }
+            if let Some(v) = z {
+                req_body["z"] = serde_json::json!(v);
+            }
+            let state = AppState::new("ui/dist".to_string(), default_cache_dir());
+            let (code, body) =
+                invoke_local_api_json(state, "POST", "/api/camels/analyze", Some(req_body))
+                    .await
+                    .map_err(CliError::Runtime)?;
+            if code >= 400 {
+                let msg = body
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("camels analyze failed with HTTP {code}: {body}"));
+                return Err(if code == 400 || code == 422 {
+                    CliError::Usage(msg)
+                } else {
+                    CliError::Runtime(msg)
+                });
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&body)?);
+            } else {
+                println!(
+                    "CAMELS Suite Analysis | set={} | suites={}",
+                    set_kind,
+                    body.get("suites")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0)
+                );
+            }
+        }
+        Commands::Voxelize(args) => {
+            let VoxelizeArgs {
+                snapshot,
+                demo_cells,
+                field,
+                resolution,
+                half_width_kpc,
+                json,
+            } = *args;
+            if !half_width_kpc.is_finite() || half_width_kpc <= 0.0 {
+                return Err(CliError::Usage(format!(
+                    "--half-width-kpc must be finite and > 0, got {half_width_kpc}"
+                )));
+            }
+            let vol_field = match field.trim().to_ascii_lowercase().as_str() {
+                "nh" | "density" | "n_h" => VolumeField::NH,
+                "t" | "temp" | "temperature" => VolumeField::T,
+                "z" | "metallicity" => VolumeField::Z,
+                "pth" | "pressure" => VolumeField::Pth,
+                "k" | "entropy" => VolumeField::K,
+                "tcool" | "t_cool" => VolumeField::Tcool,
+                other => {
+                    return Err(CliError::Usage(format!(
+                        "Unsupported --field '{other}' (expected nH, T, Z, Pth, K, tcool)"
+                    )));
+                }
+            };
+            let snap = load_snap(&snapshot, demo_cells)?;
+            let idx = SpatialIndex::build(&snap);
+            let center_kpc = snap.effective_center_kpc();
+            let vreq = VolumeRequest {
+                center_kpc,
+                half_width_kpc,
+                resolution,
+                field: vol_field,
+                redshift: Some(snap.meta.redshift),
+            };
+            let cube = voxelize_cube(&snap, &idx, &vreq);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "snapshot": snap.meta.name,
+                        "field": vol_field.canonical_name(),
+                        "resolution": cube.resolution,
+                        "voxels": (cube.resolution as u64).pow(3),
+                        "active_cells_used": cube.active_cells_used,
+                        "elapsed_ms": cube.elapsed_ms,
+                        "min_val": cube.min_val,
+                        "max_val": cube.max_val,
+                        "units": cube.units,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Voxelized {} [{}] at {}^3 in {:.2} ms ({} active cells, range [{:.3e}, {:.3e}] {})",
+                    snap.meta.name,
+                    vol_field.canonical_name(),
+                    cube.resolution,
+                    cube.elapsed_ms,
+                    cube.active_cells_used,
+                    cube.min_val,
+                    cube.max_val,
+                    cube.units
                 );
             }
         }
@@ -4271,5 +4933,220 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["cgs", "agama", "--json", "--python"]).is_err());
         assert!(Cli::try_parse_from(["cgs", "agama", "--status", "--json"]).is_ok());
+    }
+
+    #[test]
+    fn test_msaexp_preset_resolution_and_cli_option_overrides() {
+        let jades = cgs_core::msaexp_toolkit::msaexp_preset_request("jades_gs_z14")
+            .expect("jades_gs_z14 preset must resolve");
+        assert!((jades.true_redshift - 14.32).abs() < 1e-9);
+        assert_eq!(jades.preset_id, "jades_gs_z14");
+
+        let ceers = cgs_core::msaexp_toolkit::msaexp_preset_request("ceers_z2_balmer")
+            .expect("ceers_z2_balmer preset must resolve");
+        assert!((ceers.true_redshift - 2.55).abs() < 1e-9);
+        assert_eq!(
+            ceers.grating,
+            cgs_core::msaexp_toolkit::NirspecGrating::G235mF170lp
+        );
+
+        let err = cgs_core::msaexp_toolkit::msaexp_preset_request("nonexistent_preset")
+            .expect_err("unknown msaexp preset must error");
+        assert!(err.contains("jades_gs_z14"));
+
+        // When only --preset is passed, override flags stay None so preset defaults apply
+        let parsed = Cli::try_parse_from(["cgs", "msaexp", "--preset", "jades_gs_z14"])
+            .expect("msaexp --preset should parse");
+        match parsed.command {
+            Commands::Msaexp {
+                preset,
+                grating,
+                redshift,
+                z_min,
+                z_max,
+                snr,
+                dust_ebv,
+                line_strength,
+                lsf_scale,
+                ..
+            } => {
+                assert_eq!(preset, "jades_gs_z14");
+                assert!(grating.is_none());
+                assert!(redshift.is_none());
+                assert!(z_min.is_none());
+                assert!(z_max.is_none());
+                assert!(snr.is_none());
+                assert!(dust_ebv.is_none());
+                assert!(line_strength.is_none());
+                assert!(lsf_scale.is_none());
+            }
+            _ => panic!("expected Msaexp"),
+        }
+    }
+
+    #[test]
+    fn test_pianistpy_preset_overlays_explicit_overrides() {
+        let parsed = Cli::try_parse_from([
+            "cgs",
+            "pianistpy",
+            "--preset",
+            "mw_nfw_om",
+            "--r-t-kpc",
+            "150",
+        ])
+        .expect("pianistpy --preset with --r-t-kpc should parse");
+
+        match parsed.command {
+            Commands::Pianistpy {
+                preset,
+                profile,
+                mass_msun,
+                r_s_kpc,
+                dehnen_gamma,
+                anisotropy,
+                r_a_kpc,
+                beta_0,
+                r_t_kpc,
+                no_smooth_truncation,
+                n_radial,
+                n_particles,
+                seed,
+                ..
+            } => {
+                let req = build_pianistpy_request(
+                    preset.as_deref(),
+                    profile.as_deref(),
+                    mass_msun,
+                    r_s_kpc,
+                    dehnen_gamma,
+                    anisotropy.as_deref(),
+                    r_a_kpc,
+                    beta_0,
+                    r_t_kpc,
+                    no_smooth_truncation,
+                    n_radial,
+                    n_particles,
+                    seed,
+                )
+                .expect("build_pianistpy_request should succeed");
+                assert_eq!(req.preset_id, "mw_nfw_om");
+                assert!((req.r_t_kpc - 150.0).abs() < 1e-9);
+            }
+            _ => panic!("expected Pianistpy"),
+        }
+
+        // Unknown preset returns CliError::Usage
+        let bad = build_pianistpy_request(
+            Some("unknown_preset_xyz"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+        );
+        assert!(matches!(bad, Err(CliError::Usage(_))));
+    }
+
+    #[test]
+    fn test_cli_output_flag_parity_conflicts_and_aliases() {
+        // Raycast --csv supported and mutually exclusive with --json / --latex
+        assert!(Cli::try_parse_from(["cgs", "raycast", "--csv"]).is_ok());
+        assert!(Cli::try_parse_from(["cgs", "raycast", "--csv", "--json"]).is_err());
+        assert!(Cli::try_parse_from(["cgs", "raycast", "--csv", "--latex"]).is_err());
+
+        // rbcodes supports canonical --python and deprecated --python-script alias
+        assert!(Cli::try_parse_from(["cgs", "rbcodes", "--python"]).is_ok());
+        assert!(Cli::try_parse_from(["cgs", "rbcodes", "--python-script"]).is_ok());
+        assert!(Cli::try_parse_from(["cgs", "rbcodes", "--status", "--python"]).is_err());
+        assert!(Cli::try_parse_from(["cgs", "rbcodes", "--status", "--python-script"]).is_err());
+
+        // --status conflicts with --python across toolkit subcommands
+        for sub in ["galapy", "galax", "pyigm", "agama", "linetools", "smart", "voigtfit", "thor"] {
+            assert!(
+                Cli::try_parse_from(["cgs", sub, "--status", "--python"]).is_err(),
+                "{sub}: --status and --python must conflict"
+            );
+            assert!(
+                Cli::try_parse_from(["cgs", sub, "--status", "--json"]).is_ok(),
+                "{sub}: --status --json must succeed"
+            );
+        }
+
+        // --status available on msaexp and pianistpy
+        assert!(Cli::try_parse_from(["cgs", "msaexp", "--status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["cgs", "pianistpy", "--status", "--json"]).is_ok());
+    }
+
+    #[test]
+    fn test_cli_toolkit_maps_camels_voxelize_subcommands() {
+        assert!(Cli::try_parse_from(["cgs", "toolkit", "list", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["cgs", "toolkit", "cloudy", "--status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "cgs",
+            "toolkit",
+            "cloudy",
+            "--payload",
+            "{\"log_nh\":-3.0}",
+            "--json"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["cgs", "maps", "--field", "nH", "--n-pix", "32", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["cgs", "camels", "--set-kind", "LH", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["cgs", "voxelize", "--field", "T", "--resolution", "32", "--json"]).is_ok());
+
+        // Payload parser validates JSON object
+        assert_eq!(
+            parse_toolkit_payload(None).expect("empty payload"),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            parse_toolkit_payload(Some("{\"a\":1}")).expect("inline json"),
+            serde_json::json!({"a": 1})
+        );
+        assert!(matches!(
+            parse_toolkit_payload(Some("[1,2,3]")),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            parse_toolkit_payload(Some("{bad json")),
+            Err(CliError::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn test_ai_tools_manifest_branding_and_property_descriptions() {
+        let manifest = cgs_server::ai_workspace::build_tools_manifest();
+        assert!(
+            manifest.server.starts_with("halosight/"),
+            "Expected halosight/ branding, got {}",
+            manifest.server
+        );
+        assert_eq!(manifest.tools.len(), 12);
+        for tool in &manifest.tools {
+            let props = tool
+                .input_schema
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .expect("tool input_schema.properties must be an object");
+            for (prop_name, prop_schema) in props {
+                let desc = prop_schema
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                assert!(
+                    !desc.trim().is_empty(),
+                    "Tool '{}' property '{}' is missing a non-empty description",
+                    tool.name,
+                    prop_name
+                );
+            }
+        }
     }
 }
