@@ -398,12 +398,12 @@ function ensureStyles(): void {
       border-color: #38bdf8;
     }
     .hs-pianistpy-btn-primary {
-      background: #0284c7;
-      border-color: #0284c7;
+      background: #0369a1;
+      border-color: #0369a1;
       color: #ffffff;
     }
     .hs-pianistpy-btn-primary:hover {
-      background: #0369a1;
+      background: #075985;
     }
     .hs-pianistpy-main {
       display: flex;
@@ -493,6 +493,14 @@ function ensureStyles(): void {
     [data-theme="light"] .hs-pianistpy-badge,
     [data-theme="light"] .hs-pianistpy-btn {
       color: #0f172a;
+    }
+    [data-theme="light"] .hs-pianistpy-btn-primary {
+      background: #0369a1;
+      border-color: #0369a1;
+      color: #ffffff;
+    }
+    [data-theme="light"] .hs-pianistpy-btn-primary:hover {
+      background: #075985;
     }
     [data-theme="light"] .hs-pianistpy-subtitle,
     [data-theme="light"] .hs-pianistpy-field label,

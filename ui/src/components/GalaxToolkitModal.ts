@@ -472,11 +472,11 @@ function injectGalaxStyles(): void {
     }
     .galax-tk-btn.primary {
       background: #0369a1;
-      border-color: #0284c7;
+      border-color: #0369a1;
       color: #ffffff;
     }
     .galax-tk-btn.primary:hover {
-      background: #0284c7;
+      background: #075985;
     }
     .galax-tk-btn:focus-visible,
     .galax-tk-tab:focus-visible,

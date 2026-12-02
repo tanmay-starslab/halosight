@@ -310,9 +310,12 @@ function ensureStyles(): void {
       outline-offset: 2px;
     }
     .pyigm-tk-btn.primary {
-      background: #0284c7;
+      background: #0369a1;
       border-color: #0ea5e9;
       color: #ffffff;
+    }
+    .pyigm-tk-btn.primary:hover {
+      background: #075985;
     }
     .pyigm-tk-body {
       display: grid;
