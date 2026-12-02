@@ -1,16 +1,19 @@
 import { store } from '../state/store';
-import { activityStore, type ActivitySnapshot } from '../state/activityStore';
+import {
+  BACKGROUND_ACTIVITY_DRAWER_ID,
+  activityStore,
+  type ActivitySnapshot,
+} from '../state/activityStore';
 import { macroStore, type MacroStoreState } from '../state/macroStore';
 import { settingsStore } from '../state/settingsStore';
 import { workspaceRouter, type WorkspaceId } from '../state/workspaceRouter';
 import { MAP_2D_FIELD_BY_ID, mapStoreFieldTo2DField } from '../lib/fitsWorkspaceSync';
 import { getToolkitRegistry } from '../lib/toolkitRegistry';
+import { LABS_HUB_CATALOG } from '../data/labsHubCatalog';
 import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { tactileSound } from '../utils/tactileSound';
-import { BACKGROUND_ACTIVITY_DRAWER_ID } from './BackgroundActivityDrawer';
 import { iconSvg } from './IconSprite';
-import { LABS_HUB_CATALOG } from './LabsHubModal';
 import { GITHUB_REPO_URL } from './TopHeader';
 
 export type ProjectionAxisId = 'XY' | 'XZ' | 'YZ';

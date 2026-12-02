@@ -1,4 +1,5 @@
 import './styles/studio.css';
+import './styles/tactile-workspaces.css';
 import {
   API_BASE,
   checkBackendHealth,
@@ -9,34 +10,27 @@ import {
   openNativeSnapshot,
 } from './api/client';
 import { initLiveRpcSync, liveRpcClient } from './api/liveRpc';
-import { buildContextCitationsBibtex } from './data/literatureRegistry';
 import { copyTextToClipboard } from './lib/kinematics';
+import { normalizeToolkitId } from './lib/toolkitIds';
 import { volumeDecodeClient } from './workers/volumeDecodeClient';
 import type { AskNavigateAction, AskStudioContext } from './components/AskChatDrawer';
-import { CommandPalette } from './components/CommandPalette';
 import { ExplorerHud } from './components/ExplorerHud';
 import type { ExportContext } from './components/ExportModal';
 import type { FigureComposerContext } from './components/FigureComposerModal';
-import { FitsWorkspace } from './components/FitsWorkspace';
 import type { HodSurveyPresetId } from './components/HalotoolsToolkitModal';
 import { mountIconSprite } from './components/IconSprite';
-import { LabsHubModal, type LabsHubActions } from './components/LabsHubModal';
+import type { LabsHubActions, LabsHubModalOptions } from './data/labsHubCatalog';
 import type { MacroPreviewTabId, MacroReplayStepResult } from './components/MacroRecorderModal';
 import { PerfHud } from './components/PerfHud';
 import type { CgsProjectBundle, ProjectBundleTabId } from './components/ProjectBundleModal';
-import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
+import type { RoiBoxPayload } from './components/RoiBundlePanel';
 import type { ScaleLadderLabAction } from './components/ScaleLadderModal';
 import { ScaleRail } from './components/ScaleRail';
-import { ShortcutsModal } from './components/ShortcutsModal';
 import { SpectraPane } from './components/SpectraPane';
 import type { ExplainerCaseId } from './components/SpectrumExplainerModal';
 import { SplitPane } from './components/SplitPane';
 import { StatusBar } from './components/StatusBar';
-import { BackgroundActivityDrawer } from './components/BackgroundActivityDrawer';
 import { activityStore } from './state/activityStore';
-import { StudioWorkspace } from './components/StudioWorkspace';
-import { ToolkitPopoutView } from './components/ToolkitPopoutView';
-import { getToolkitById } from './lib/toolkitRegistry';
 import { installUnifiedTooltip } from './lib/unifiedTooltip';
 import { TopHeader } from './components/TopHeader';
 import { PopoutToolbar } from './components/WorkspaceBar';
@@ -50,11 +44,11 @@ import {
   type RoiSelectionResult,
 } from './components/Viewport3D';
 import type { VoInteropTabId } from './components/VoInteropModal';
-import { WorkflowStepper } from './components/WorkflowStepper';
 import {
   APP_VERSION,
   CATALOG_OBJECTS,
   EMISSION_LINE_MAP,
+  ensureFullCatalogLoaded,
   resolveActiveFieldWindow,
 } from './data/catalog';
 import { completePendingOpenRouterOAuth } from './lib/aiAuth';
@@ -117,12 +111,10 @@ import {
   UndoHistoryStack,
   type UndoSnapshot,
 } from './state/undoHistory';
-import {
-  getWorkflowById,
-  workflowEngine,
-  type ScienceWorkflowDef,
-  type WorkflowActionId,
-  type WorkflowContextSnapshot,
+import type {
+  ScienceWorkflowDef,
+  WorkflowActionId,
+  WorkflowContextSnapshot,
 } from './state/workflowEngine';
 import {
   getActiveWorkspacePresetId,
@@ -1127,7 +1119,7 @@ function bootstrap(): void {
     store.setUiMode(mode);
   };
   let statusBarRef: StatusBar | null = null;
-  let fitsWorkspaceRef: FitsWorkspace | null = null;
+  let fitsWorkspaceRef: import('./components/FitsWorkspace').FitsWorkspace | null = null;
 
   const rail = new ScaleRail({
     onOpenLabsHub: () => openLabsHub(),
@@ -1143,13 +1135,16 @@ function bootstrap(): void {
   const viewport = new Viewport3D();
   volumeDecodeClient.warmup();
 
+  const initialWsForSpectra = workspaceRouter.getActive();
   const spectra = new SpectraPane({
     onIonFocusChange: (ionId) => {
-      spectra.getAnalysisView().setSelectedIon(ionId);
+      spectra.setAnalysisSelectedIon(ionId);
       statusBarRef?.setSpectraState({ activeIon: ionId });
     },
     onOpenExplainer: () => openSpectrumExplainer(),
     onClearSalsaSightlines: () => viewport.clearSalsaSightlines(),
+    deferInitialCast:
+      isPopoutSearch() || (initialWsForSpectra !== 'cgm' && initialWsForSpectra !== 'spectra'),
   });
 
   const header = new TopHeader({
@@ -1352,9 +1347,30 @@ function bootstrap(): void {
     statusBar.setTelemetry({ fps, renderer });
   });
   viewport.setTelemetrySubscribed(true, 'status-bar');
-  const bgActivityDrawer = new BackgroundActivityDrawer(activityStore);
-  bgActivityDrawer.attachTrigger(statusBar.getActivityTriggerEl());
-  root.appendChild(bgActivityDrawer.el);
+  let bgActivityDrawerLoaded = false;
+  let bgActivityDrawerLoading = false;
+  const ensureBgActivityDrawer = () => {
+    if (bgActivityDrawerLoaded || bgActivityDrawerLoading) return;
+    bgActivityDrawerLoading = true;
+    void import('./components/BackgroundActivityDrawer')
+      .then(({ BackgroundActivityDrawer }) => {
+        const drawer = new BackgroundActivityDrawer(activityStore);
+        drawer.attachTrigger(statusBar.getActivityTriggerEl());
+        root.appendChild(drawer.el);
+        bgActivityDrawerLoaded = true;
+      })
+      .catch((err: unknown) => {
+        bgActivityDrawerLoading = false;
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Failed to load background activity drawer', msg);
+      });
+  };
+  const unsubBgActivityLazy = activityStore.subscribe((snap) => {
+    if (snap.isOpen) {
+      unsubBgActivityLazy();
+      ensureBgActivityDrawer();
+    }
+  });
   mountIconSprite();
   const lazyModalBase = {
     modalManager,
@@ -1981,7 +1997,12 @@ function bootstrap(): void {
       }),
     lazyModalBase,
   );
-  const shortcutsModal = new ShortcutsModal();
+  const shortcutsModal = createLazyModal(
+    'shortcuts',
+    () => import('./components/ShortcutsModal'),
+    (m) => new m.ShortcutsModal(),
+    lazyModalBase,
+  );
   const settingsModal = createLazyModal(
     'settings',
     () => import('./components/SettingsModal'),
@@ -1991,7 +2012,7 @@ function bootstrap(): void {
           void hdf5Modal.open('tng');
         },
         onOpenShortcuts: () => {
-          modalManager.open('shortcuts', () => shortcutsModal.open());
+          void shortcutsModal.open();
         },
         onNotify: (msg, sub) => showToast(msg, sub),
       }),
@@ -2008,16 +2029,27 @@ function bootstrap(): void {
       }),
     lazyModalBase,
   );
-  const roiBundlePanel = new RoiBundlePanel({
-    getActiveObject: () => store.get().activeObject,
-    getEngineMode: () => store.get().engineMode,
-    getHostedSightlines: () => spectra.getAnalysisView().getActiveCatalogEntries(),
-    getActiveSpectra: () => spectra.getActiveSpectra(),
-    onClose: () => {
-      roiModeActive = false;
-      viewport.setRoiMode(false);
+  const roiBundlePanel = createLazyModal(
+    'roiBundle',
+    () => import('./components/RoiBundlePanel'),
+    (m) =>
+      new m.RoiBundlePanel({
+        getActiveObject: () => store.get().activeObject,
+        getEngineMode: () => store.get().engineMode,
+        getHostedSightlines: () => spectra.getActiveAnalysisCatalogEntries(),
+        getActiveSpectra: () => spectra.getActiveSpectra(),
+        onClose: () => {
+          roiModeActive = false;
+          viewport.setRoiMode(false);
+        },
+      }),
+    {
+      ...lazyModalBase,
+      nonExclusive: true,
+      suppressShortcuts: false,
+      isOpen: (inst) => inst.isVisible(),
     },
-  });
+  );
   let roiModeActive = false;
   let activeProjectionMode: ProjectionMode = 'persp';
   let dmHaloOverlayActive = false;
@@ -2074,7 +2106,7 @@ function bootstrap(): void {
       captureRightCanvases: (themeOverride?: 'dark' | 'light') => {
         const curTab = getActiveRightTab(spectra.el);
         if (curTab === 'analysis') {
-          const rendered = spectra.getAnalysisView().renderExportCanvas(themeOverride);
+          const rendered = spectra.renderAnalysisExportCanvas(themeOverride);
           if (rendered && rendered.width > 0 && rendered.height > 0) {
             return [rendered];
           }
@@ -2130,7 +2162,7 @@ function bootstrap(): void {
             : null,
         };
       },
-      getCatalogRows: () => spectra.getAnalysisView().getCatalogExportRows(),
+      getCatalogRows: () => spectra.getAnalysisCatalogExportRows(),
     };
   };
 
@@ -2244,7 +2276,7 @@ function bootstrap(): void {
           object: { ...refObj },
         };
         setPinnedRef(ref);
-        spectra.getAnalysisView().hydrateCatalogForRef(ref, refObj);
+        spectra.hydrateAnalysisCatalogForRef(ref, refObj);
       }
     }
 
@@ -2272,7 +2304,7 @@ function bootstrap(): void {
         getContext: () => ({
           serializeSession: () => getExportContext().serializeSession(),
           getActiveSpectra: () => spectra.getActiveSpectra(),
-          getCatalogRows: () => spectra.getAnalysisView().getCatalogExportRows(),
+          getCatalogRows: () => spectra.getAnalysisCatalogExportRows(),
           getShareableUrl: () => store.getShareableUrl(),
         }),
         onImportSession: handleImportSession,
@@ -2685,6 +2717,37 @@ function bootstrap(): void {
     }
   };
 
+  let workflowStepperLoaded = false;
+  let workflowStepperPromise: Promise<void> | null = null;
+  const ensureWorkflowStepperMounted = (): Promise<void> => {
+    if (workflowStepperLoaded) return Promise.resolve();
+    if (!workflowStepperPromise) {
+      workflowStepperPromise = import('./components/WorkflowStepper')
+        .then(({ WorkflowStepper }) => {
+          const stepper = new WorkflowStepper({
+            onLaunchStep: (wf, step, idx) => {
+              executeWorkflowStepAction(step.actionId);
+              const cleanStepTitle = step.title
+                .replace(/\$/g, '')
+                .replace(/\\mathrm\{([^}]*)\}/g, '$1')
+                .replace(/\\alpha/g, 'α');
+              showToast(`Step ${idx + 1}/${wf.steps.length}: ${cleanStepTitle}`, wf.title);
+            },
+            onOpenWorkbench: () => openWorkflowWorkbench(),
+            onCopyText: copyTextReliable,
+            onNotify: (msg, sub) => showToast(msg, sub),
+          });
+          root.appendChild(stepper.el);
+          workflowStepperLoaded = true;
+        })
+        .catch((err) => {
+          workflowStepperPromise = null;
+          throw err;
+        });
+    }
+    return workflowStepperPromise;
+  };
+
   const launchWorkflowStep = (workflow: ScienceWorkflowDef, stepIndex: number): void => {
     if (store.get().uiMode !== 'research') {
       setUiMode('research', { silentToast: true });
@@ -2693,7 +2756,11 @@ function bootstrap(): void {
     if (clampedIdx === 0 && store.get().activeScale !== workflow.targetScale) {
       jumpToScale(workflow.targetScale);
     }
-    workflowEngine.startWorkflow(workflow.id, clampedIdx);
+    void Promise.all([import('./state/workflowEngine'), ensureWorkflowStepperMounted()]).then(
+      ([{ workflowEngine }]) => {
+        workflowEngine.startWorkflow(workflow.id, clampedIdx);
+      },
+    );
     const step = workflow.steps[clampedIdx];
     if (!step) return;
     executeWorkflowStepAction(step.actionId);
@@ -3268,17 +3335,6 @@ function bootstrap(): void {
     lazyModalBase,
   );
 
-  const workflowStepper = new WorkflowStepper({
-    onLaunchStep: (wf, step, idx) => {
-      executeWorkflowStepAction(step.actionId);
-      const cleanStepTitle = step.title.replace(/\$/g, '').replace(/\\mathrm\{([^}]*)\}/g, '$1').replace(/\\alpha/g, 'α');
-      showToast(`Step ${idx + 1}/${wf.steps.length}: ${cleanStepTitle}`, wf.title);
-    },
-    onOpenWorkbench: () => openWorkflowWorkbench(),
-    onCopyText: copyTextReliable,
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-
   const getFigureComposerContext = (): FigureComposerContext => {
     const st = store.get();
     const obj = st.activeObject;
@@ -3325,7 +3381,7 @@ function bootstrap(): void {
         return c && c.width > 0 && c.height > 0 ? c : null;
       },
       captureAnalysisCanvas: (themeOverride?: 'dark' | 'light') => {
-        const rendered = spectra.getAnalysisView().renderExportCanvas(themeOverride);
+        const rendered = spectra.renderAnalysisExportCanvas(themeOverride);
         if (rendered && rendered.width > 0 && rendered.height > 0) return rendered;
         const canvases = Array.from(spectra.el.querySelectorAll<HTMLCanvasElement>('.analysis-canvas'));
         return canvases.find((c) => !c.hidden && c.width > 0 && c.height > 0) ?? canvases.find((c) => c.width > 0 && c.height > 0) ?? null;
@@ -3432,7 +3488,7 @@ function bootstrap(): void {
       object: { ...refObj },
     };
     setPinnedRef(ref);
-    spectra.getAnalysisView().hydrateCatalogForRef(ref, refObj);
+    spectra.hydrateAnalysisCatalogForRef(ref, refObj);
     showToast('Pinned comparison reference', `${refObj.name} (${refObj.suite})`);
   };
 
@@ -3919,7 +3975,7 @@ function bootstrap(): void {
     if (name === 'search_sightlines') {
       const q = (input.query ?? {}) as Record<string, unknown>;
       const ion = typeof q.ion === 'string' ? q.ion.trim() : 'OVI';
-      const entries = spectra.getAnalysisView().getActiveCatalogEntries();
+      const entries = spectra.getActiveAnalysisCatalogEntries();
       if (entries.length === 0) {
         return {
           ok: true,
@@ -4134,23 +4190,6 @@ function bootstrap(): void {
       if (!store.get().updateModalOpen) return;
       if (!opts?.silent) uisfx.play('popover-close');
       store.patch({ updateModalOpen: false });
-    },
-  });
-  modalManager.register({
-    id: 'shortcuts',
-    el: shortcutsModal.el,
-    isOpen: () => shortcutsModal.isOpen(),
-    close: (opts) => shortcutsModal.close(opts),
-  });
-  modalManager.register({
-    id: 'roiBundle',
-    el: roiBundlePanel.el,
-    nonExclusive: true,
-    suppressShortcuts: false,
-    isOpen: () => roiBundlePanel.isVisible(),
-    close: (opts) => {
-      if (!opts?.silent) uisfx.play('popover-close');
-      roiBundlePanel.close();
     },
   });
 
@@ -4491,16 +4530,18 @@ function bootstrap(): void {
   };
 
   launchWorkflowById = (workflowId: string, stepIndex?: number) => {
-    const wf = getWorkflowById(workflowId);
-    if (!wf) {
-      openWorkflowWorkbench();
-      return;
-    }
-    const targetIdx =
-      typeof stepIndex === 'number' && Number.isFinite(stepIndex)
-        ? stepIndex
-        : workflowEngine.getNextIncompleteStepIndex(wf.id);
-    launchWorkflowStep(wf, targetIdx);
+    void import('./state/workflowEngine').then(({ getWorkflowById, workflowEngine }) => {
+      const wf = getWorkflowById(workflowId);
+      if (!wf) {
+        openWorkflowWorkbench();
+        return;
+      }
+      const targetIdx =
+        typeof stepIndex === 'number' && Number.isFinite(stepIndex)
+          ? stepIndex
+          : workflowEngine.getNextIncompleteStepIndex(wf.id);
+      launchWorkflowStep(wf, targetIdx);
+    });
   };
 
   toggleMacroRecording = () => {
@@ -4615,7 +4656,7 @@ function bootstrap(): void {
       modalManager.close('shortcuts');
       return;
     }
-    modalManager.open('shortcuts', () => shortcutsModal.open());
+    void shortcutsModal.open();
   };
 
   openSettingsModal = () => {
@@ -4802,7 +4843,7 @@ function bootstrap(): void {
       autoOrbit: st.autoOrbit,
     });
     header.syncActivePreset(saved.id);
-    palette.refreshPresets();
+    paletteInstance?.refreshPresets();
     uisfx.play('select');
     showToast('Saved workspace preset', saved.name);
   };
@@ -4836,7 +4877,7 @@ function bootstrap(): void {
     const tab = getActiveRightTab(spectra.el);
     const ref =
       tab === 'analysis'
-        ? spectra.getAnalysisView().pinCurrentAsReference() ?? spectra.pinCurrentAsReference()
+        ? spectra.pinAnalysisReference() ?? spectra.pinCurrentAsReference()
         : spectra.pinCurrentAsReference();
     uisfx.play('select');
     if (ref) {
@@ -4886,9 +4927,11 @@ function bootstrap(): void {
     uisfx.play(next ? 'toggle-on' : 'toggle-off');
     viewport.setRoiMode(next);
     if (next) {
-      roiBundlePanel.setActiveObject(store.get().activeObject, store.get().engineMode);
-      roiBundlePanel.setHostedSightlines(spectra.getAnalysisView().getActiveCatalogEntries());
-      roiBundlePanel.open();
+      void roiBundlePanel.openWith((inst) => {
+        inst.setActiveObject(store.get().activeObject, store.get().engineMode);
+        inst.setHostedSightlines(spectra.getActiveAnalysisCatalogEntries());
+        inst.open();
+      });
       showToast('3D ROI Probe active', 'Drag on 3D canvas or Alt+Drag');
     } else {
       showToast('3D ROI Probe paused');
@@ -5037,9 +5080,11 @@ function bootstrap(): void {
       fieldUnit: roi.mode === 'emission' ? 'log SB' : 'dex',
     };
 
-    roiBundlePanel.setActiveObject(obj, st.engineMode);
-    roiBundlePanel.setHostedSightlines(spectra.getAnalysisView().getActiveCatalogEntries());
-    roiBundlePanel.setRoiBox(payload, { openPanel: true });
+    void roiBundlePanel.openWith((inst) => {
+      inst.setActiveObject(obj, st.engineMode);
+      inst.setHostedSightlines(spectra.getActiveAnalysisCatalogEntries());
+      inst.setRoiBox(payload, { openPanel: true });
+    });
     uisfx.play('popover-open');
     showToast(
       'ROI Probe updated',
@@ -5055,12 +5100,14 @@ function bootstrap(): void {
 
   const copyCitationsBibtex = () => {
     const snap = store.get();
-    const bibtex = buildContextCitationsBibtex({
-      suite: snap.activeObject.suite,
-      scale: snap.activeObject.scale,
-    });
-    void copyTextToClipboard(bibtex).then(() => {
-      showToast('Copied verified NASA ADS BibTeX', snap.activeObject.name);
+    void import('./data/literatureRegistry').then(({ buildContextCitationsBibtex }) => {
+      const bibtex = buildContextCitationsBibtex({
+        suite: snap.activeObject.suite,
+        scale: snap.activeObject.scale,
+      });
+      return copyTextToClipboard(bibtex).then(() => {
+        showToast('Copied verified NASA ADS BibTeX', snap.activeObject.name);
+      });
     });
   };
 
@@ -5104,7 +5151,7 @@ function bootstrap(): void {
       return;
     }
 
-    const catalogEntries = spectra.getAnalysisView().getActiveCatalogEntries();
+    const catalogEntries = spectra.getActiveAnalysisCatalogEntries();
     if (catalogEntries.length > 0) {
       const r200Kpc = Math.max(1e-6, r200Phys * bounds.toKpc);
       const hasFiniteAz = catalogEntries.some(
@@ -5165,11 +5212,18 @@ function bootstrap(): void {
   viewport.onRayPick(handleViewportRayPick);
   viewport.onRoiSelected(handleViewportRoiSelected);
 
-  const palette = new CommandPalette(
-    () => {
-      void spectra.castRay();
-    },
-    {
+  let paletteInstance: import('./components/CommandPalette').CommandPalette | null = null;
+  let palettePromise: Promise<import('./components/CommandPalette').CommandPalette> | null = null;
+  const ensurePaletteLoaded = (): Promise<import('./components/CommandPalette').CommandPalette> => {
+    if (paletteInstance) return Promise.resolve(paletteInstance);
+    if (!palettePromise) {
+      palettePromise = import('./components/CommandPalette')
+        .then(({ CommandPalette }) => {
+          const inst = new CommandPalette(
+            () => {
+              void spectra.castRay();
+            },
+            {
       onPinCompare: pinComparisonReference,
       onClearCompare: clearComparisonReference,
       onOpenExport: () => openExportStudio('figure'),
@@ -5303,11 +5357,29 @@ function bootstrap(): void {
           );
       },
     },
-  );
+          );
+          paletteInstance = inst;
+          root.appendChild(inst.el);
+          return inst;
+        })
+        .catch((err) => {
+          palettePromise = null;
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast('Failed to load command palette', msg);
+          throw err;
+        });
+    }
+    return palettePromise;
+  };
+
+  store.subscribe((st, changed) => {
+    if (changed.has('paletteOpen') && st.paletteOpen) {
+      void ensurePaletteLoaded();
+    }
+  });
 
   modalManager.register({
     id: 'palette',
-    el: palette.el,
     isOpen: () => store.get().paletteOpen,
     close: (opts) => {
       if (!store.get().paletteOpen) return;
@@ -5316,7 +5388,7 @@ function bootstrap(): void {
     },
   });
 
-  const labsHubModal = new LabsHubModal({
+  const labsHubModalOptions: LabsHubModalOptions = {
     onOpenVoigtLab: () => openVoigtLab(),
     onOpenVpfitToolkit: () => openVpfitToolkit(),
     onOpenCloudyToolkit: () => openCloudyToolkit(),
@@ -5432,24 +5504,26 @@ function bootstrap(): void {
       popOutToolkit(toolkitId);
     },
     onOpenToolkit: (toolkitId: string) => {
-      const spec = getToolkitById(toolkitId);
-      if (spec?.deepLinkLabId && openLabByDeepLinkId(spec.deepLinkLabId)) {
-        return;
-      }
-      activateToolkitPopout(toolkitId);
+      void import('./lib/toolkitRegistry').then(({ getToolkitById }) => {
+        const spec = getToolkitById(toolkitId);
+        if (spec?.deepLinkLabId && openLabByDeepLinkId(spec.deepLinkLabId)) {
+          return;
+        }
+        activateToolkitPopout(toolkitId);
+      });
     },
-  });
-  Object.assign(labsHubActions, labsHubModal.getActions());
+  };
+  Object.assign(labsHubActions, labsHubModalOptions);
 
-  modalManager.register({
-    id: 'labsHub',
-    el: labsHubModal.el,
-    isOpen: () => labsHubModal.isOpen(),
-    close: (opts) => labsHubModal.close(opts),
-  });
+  const labsHubModal = createLazyModal(
+    'labsHub',
+    () => import('./components/LabsHubModal'),
+    (m) => new m.LabsHubModal(labsHubModalOptions),
+    lazyModalBase,
+  );
 
   openLabsHub = () => {
-    modalManager.open('labsHub', () => labsHubModal.open());
+    void labsHubModal.open();
   };
 
   window.addEventListener('cgs:local-survey-ready', (ev) => {
@@ -5463,7 +5537,7 @@ function bootstrap(): void {
     ).detail;
     if (!detail || !Array.isArray(detail.entries)) return;
     viewport.setLocalSurvey(detail.entries, detail.entries[0]?.id ?? null);
-    roiBundlePanel.setHostedSightlines(detail.entries);
+    roiBundlePanel.getInstance()?.setHostedSightlines(detail.entries);
     const nRays = detail.nRays ?? detail.entries.length;
     const ms = detail.elapsedMs ?? 0;
     const timeStr = ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)}s`;
@@ -5690,22 +5764,68 @@ function bootstrap(): void {
     activeFitsPath = fitsPath;
   };
 
-  const fitsWorkspace = new FitsWorkspace({
-    onOpenIfuViewer: (initialPath) => {
-      if (initialPath && initialPath.trim().length > 0) {
-        syncActiveFitsPath(initialPath.trim());
-      }
-      openIfuViewer(initialPath);
-    },
-    onNotify: (msg, sub) => showToast(msg, sub),
-    onFitsChange: (fitsPath) => syncActiveFitsPath(fitsPath),
-    onStatusChange: (mapState) => statusBar.setMap2DState(mapState),
-  });
-  fitsWorkspaceRef = fitsWorkspace;
-  statusBar.setMap2DState(fitsWorkspace.getStatusSnapshot());
-  const studioWorkspace = new StudioWorkspace({
-    actions: labsHubModal.getActions(),
-  });
+  let bodyElRef: HTMLElement | null = null;
+  let fitsWorkspaceInstance: import('./components/FitsWorkspace').FitsWorkspace | null = null;
+  let fitsWorkspacePromise: Promise<import('./components/FitsWorkspace').FitsWorkspace> | null = null;
+  const ensureFitsWorkspaceLoaded = (): Promise<import('./components/FitsWorkspace').FitsWorkspace> => {
+    if (fitsWorkspaceInstance) return Promise.resolve(fitsWorkspaceInstance);
+    if (!fitsWorkspacePromise) {
+      fitsWorkspacePromise = import('./components/FitsWorkspace')
+        .then(({ FitsWorkspace }) => {
+          const fw = new FitsWorkspace({
+            onOpenIfuViewer: (initialPath) => {
+              if (initialPath && initialPath.trim().length > 0) {
+                syncActiveFitsPath(initialPath.trim());
+              }
+              openIfuViewer(initialPath);
+            },
+            onNotify: (msg, sub) => showToast(msg, sub),
+            onFitsChange: (fitsPath) => syncActiveFitsPath(fitsPath),
+            onStatusChange: (mapState) => statusBar.setMap2DState(mapState),
+          });
+          fitsWorkspaceInstance = fw;
+          fitsWorkspaceRef = fw;
+          statusBar.setMap2DState(fw.getStatusSnapshot());
+          if (bodyElRef && !fw.el.isConnected) {
+            bodyElRef.appendChild(fw.el);
+          }
+          return fw;
+        })
+        .catch((err) => {
+          fitsWorkspacePromise = null;
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast('Failed to load 2D Maps workspace', msg);
+          throw err;
+        });
+    }
+    return fitsWorkspacePromise;
+  };
+
+  let studioWorkspaceInstance: import('./components/StudioWorkspace').StudioWorkspace | null = null;
+  let studioWorkspacePromise: Promise<import('./components/StudioWorkspace').StudioWorkspace> | null = null;
+  const ensureStudioWorkspaceLoaded = (): Promise<import('./components/StudioWorkspace').StudioWorkspace> => {
+    if (studioWorkspaceInstance) return Promise.resolve(studioWorkspaceInstance);
+    if (!studioWorkspacePromise) {
+      studioWorkspacePromise = import('./components/StudioWorkspace')
+        .then(({ StudioWorkspace }) => {
+          const sw = new StudioWorkspace({
+            actions: labsHubModalOptions,
+          });
+          studioWorkspaceInstance = sw;
+          if (bodyElRef && !sw.el.isConnected) {
+            bodyElRef.appendChild(sw.el);
+          }
+          return sw;
+        })
+        .catch((err) => {
+          studioWorkspacePromise = null;
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast('Failed to load Studio workspace', msg);
+          throw err;
+        });
+    }
+    return studioWorkspacePromise;
+  };
 
   let prevCgmLayoutMode: 'split' | '3d' | 'spectra' = store.get().layoutMode;
 
@@ -5728,8 +5848,33 @@ function bootstrap(): void {
 
     const showSplit = ws === 'cgm' || ws === 'spectra';
     split.el.style.display = showSplit ? '' : 'none';
-    fitsWorkspace.setActive(ws === 'fits');
-    studioWorkspace.setActive(ws === 'studio');
+    spectra.setPaneVisible(showSplit);
+
+    if (ws === 'fits') {
+      if (fitsWorkspaceInstance) {
+        fitsWorkspaceInstance.setActive(true);
+      } else {
+        void ensureFitsWorkspaceLoaded().then((fw) => {
+          fw.setActive(workspaceRouter.getActive() === 'fits');
+          requestAnimationFrame(() => handleResize());
+        });
+      }
+    } else {
+      fitsWorkspaceInstance?.setActive(false);
+    }
+
+    if (ws === 'studio') {
+      if (studioWorkspaceInstance) {
+        studioWorkspaceInstance.setActive(true);
+      } else {
+        void ensureStudioWorkspaceLoaded().then((sw) => {
+          sw.setActive(workspaceRouter.getActive() === 'studio');
+          requestAnimationFrame(() => handleResize());
+        });
+      }
+    } else {
+      studioWorkspaceInstance?.setActive(false);
+    }
 
     if (ws === 'spectra') {
       if (store.get().layoutMode !== 'spectra') {
@@ -5775,58 +5920,92 @@ function bootstrap(): void {
     }
   };
 
-  const toolkitPopoutView = new ToolkitPopoutView({
-    onLaunchNativeLab: (deepLinkLabId) => {
-      const urlPreset = new URLSearchParams(window.location.search).get('preset')?.trim() || null;
-      openLabByDeepLinkId(deepLinkLabId, urlPreset);
-    },
-    onSelectToolkit: (nextToolkitId) => {
-      activateToolkitPopout(nextToolkitId);
-    },
-    onExitPopout: () => {
-      activateToolkitPopout(null);
-    },
-    onToggleTheme: () => {
-      const nextTheme: ThemeMode = store.get().theme === 'dark' ? 'light' : 'dark';
-      store.patch({ theme: nextTheme });
-    },
-    onCopyText: (text, label) => {
-      void copyTextReliable(text);
-      showToast(`Copied ${label}`, 'Ready to paste');
-    },
-  });
+  let toolkitPopoutInstance: import('./components/ToolkitPopoutView').ToolkitPopoutView | null = null;
+  let toolkitPopoutPromise: Promise<import('./components/ToolkitPopoutView').ToolkitPopoutView> | null = null;
+  const ensureToolkitPopoutLoaded = (): Promise<import('./components/ToolkitPopoutView').ToolkitPopoutView> => {
+    if (toolkitPopoutInstance) return Promise.resolve(toolkitPopoutInstance);
+    if (!toolkitPopoutPromise) {
+      toolkitPopoutPromise = import('./components/ToolkitPopoutView')
+        .then(({ ToolkitPopoutView }) => {
+          const view = new ToolkitPopoutView({
+            onLaunchNativeLab: (deepLinkLabId) => {
+              const urlPreset = new URLSearchParams(window.location.search).get('preset')?.trim() || null;
+              openLabByDeepLinkId(deepLinkLabId, urlPreset);
+            },
+            onSelectToolkit: (nextToolkitId) => {
+              activateToolkitPopout(nextToolkitId);
+            },
+            onExitPopout: () => {
+              activateToolkitPopout(null);
+            },
+            onToggleTheme: () => {
+              const nextTheme: ThemeMode = store.get().theme === 'dark' ? 'light' : 'dark';
+              store.patch({ theme: nextTheme });
+            },
+            onCopyText: (text, label) => {
+              void copyTextReliable(text);
+              showToast(`Copied ${label}`, 'Ready to paste');
+            },
+          });
+          toolkitPopoutInstance = view;
+          root.appendChild(view.el);
+          return view;
+        })
+        .catch((err) => {
+          toolkitPopoutPromise = null;
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast('Failed to load toolkit popout view', msg);
+          throw err;
+        });
+    }
+    return toolkitPopoutPromise;
+  };
 
   syncActiveFitsPath = (fitsPath: string | null) => {
     activeFitsPath = fitsPath;
-    toolkitPopoutView.setFitsPath(fitsPath);
+    toolkitPopoutInstance?.setFitsPath(fitsPath);
     if (fitsPath && !workspaceRouter.isApplyingRemoteSync()) {
       workspaceRouter.broadcastState({ fitsPath });
     }
   };
 
   activateToolkitPopout = (toolkitId: string | null, opts?: { updateUrl?: boolean }) => {
-    const spec = toolkitId ? getToolkitById(toolkitId) : null;
-    workspaceRouter.setActiveToolkit(spec?.id ?? null, opts);
-    if (spec) {
-      document.documentElement.dataset.toolkit = spec.id;
-      shell.style.display = 'none';
-      toolkitPopoutView.setFitsPath(activeFitsPath);
-      toolkitPopoutView.setToolkit(spec.id);
-    } else {
+    if (!toolkitId) {
+      workspaceRouter.setActiveToolkit(null, opts);
       delete document.documentElement.dataset.toolkit;
-      toolkitPopoutView.setToolkit(null);
+      toolkitPopoutInstance?.setToolkit(null);
       shell.style.display = '';
       requestAnimationFrame(() => {
         handleResize();
       });
+      return;
     }
+    void Promise.all([import('./lib/toolkitRegistry'), ensureToolkitPopoutLoaded()]).then(
+      ([{ getToolkitById }, popoutView]) => {
+        const spec = getToolkitById(toolkitId);
+        workspaceRouter.setActiveToolkit(spec?.id ?? null, opts);
+        if (spec) {
+          document.documentElement.dataset.toolkit = spec.id;
+          shell.style.display = 'none';
+          popoutView.setFitsPath(activeFitsPath);
+          popoutView.setToolkit(spec.id);
+        } else {
+          delete document.documentElement.dataset.toolkit;
+          popoutView.setToolkit(null);
+          shell.style.display = '';
+          requestAnimationFrame(() => {
+            handleResize();
+          });
+        }
+      },
+    );
   };
 
   popOutToolkit = (toolkitId: string) => {
-    const spec = getToolkitById(toolkitId);
-    const res = workspaceRouter.popOutToolkit(spec?.id ?? toolkitId);
+    const canonicalId = normalizeToolkitId(toolkitId) ?? toolkitId;
+    const res = workspaceRouter.popOutToolkit(canonicalId);
     if (res.opened) {
-      showToast(`Opened ${spec?.name ?? toolkitId} toolkit`, `?toolkit=${spec?.id ?? toolkitId}`);
+      showToast(`Opened ${canonicalId} toolkit`, `?toolkit=${canonicalId}`);
     } else {
       void copyTextReliable(res.url);
       showToast('Pop-up blocked, toolkit URL copied', res.url);
@@ -5918,11 +6097,19 @@ function bootstrap(): void {
       store.patch({ colorblindSafe: payload.colorblindSafe });
     }
     if (payload.objectId && payload.objectId !== cur.activeObject.id) {
+      const targetId = payload.objectId;
       const candidate =
-        cur.nativeSnapshots.find((o) => o.id === payload.objectId) ??
-        CATALOG_OBJECTS.find((o) => o.id === payload.objectId);
+        cur.nativeSnapshots.find((o) => o.id === targetId) ??
+        CATALOG_OBJECTS.find((o) => o.id === targetId);
       if (candidate) {
         store.selectObject(candidate);
+      } else {
+        void ensureFullCatalogLoaded().then(() => {
+          const late = CATALOG_OBJECTS.find((o) => o.id === targetId);
+          if (late && store.get().activeObject.id !== late.id) {
+            store.selectObject(late);
+          }
+        });
       }
     }
     const afterObj = store.get();
@@ -5956,19 +6143,11 @@ function bootstrap(): void {
 
   const body = document.createElement('div');
   body.className = 'studio-body';
-  body.append(rail.el, split.el, fitsWorkspace.el, studioWorkspace.el);
+  bodyElRef = body;
+  body.append(rail.el, split.el);
 
   shell.append(header.el, popoutToolbar.el, body, statusBar.el);
-  root.append(
-    shell,
-    toolkitPopoutView.el,
-    palette.el,
-    labsHubModal.el,
-    shortcutsModal.el,
-    workflowStepper.el,
-    perfHud.el,
-    roiBundlePanel.el,
-  );
+  root.append(shell, perfHud.el);
 
   installUnifiedTooltip();
   installModalFocusTrap();
@@ -6091,7 +6270,7 @@ function bootstrap(): void {
       .detail;
     const ionCandidate = detail?.ionId ?? detail?.ionKey ?? detail?.label;
     if (typeof ionCandidate === 'string' && ionCandidate.trim().length > 0) {
-      spectra.getAnalysisView().setSelectedIon(ionCandidate);
+      spectra.setAnalysisSelectedIon(ionCandidate);
       const mappedField = mapIonToStoreField(detail?.ionKey ?? ionCandidate);
       if (mappedField && store.get().activeField !== mappedField) {
         store.patch({ activeField: mappedField });
@@ -6144,9 +6323,9 @@ function bootstrap(): void {
         Boolean(state.activeObject.hdf5Path) ||
         state.activeObject.id.startsWith('native-');
       if (!isLocal) {
-        spectra.getAnalysisView().setLosProfile(null);
+        spectra.setAnalysisLosProfile(null);
       }
-      roiBundlePanel.setActiveObject(state.activeObject, state.engineMode);
+      roiBundlePanel.getInstance()?.setActiveObject(state.activeObject, state.engineMode);
     }
     if (changed.has('activeObject') || changed.has('activeScale')) {
       history.push({
@@ -6448,7 +6627,7 @@ function bootstrap(): void {
     if (isQuestionKey && !isInput) {
       const otherModalOpen =
         modalManager.shouldSuppressGlobalShortcuts({ except: 'shortcuts' }) ||
-        getOpenModalBackdrops().some((el) => el !== shortcutsModal.el);
+        getOpenModalBackdrops().some((el) => el !== shortcutsModal.getInstance()?.el);
       if (shortcutsModal.isOpen() || !otherModalOpen) {
         e.preventDefault();
         toggleShortcutsModal();
@@ -6734,10 +6913,10 @@ function bootstrap(): void {
   installWindowHdf5DropOverlay(root, () => hdf5Modal.ensureLoaded(), showToast, {
     onActivateWorkspace: (ws) => activateWorkspace(ws),
     onRouteFitsFile: (file) => {
-      void fitsWorkspace.loadFitsFile(file);
+      void ensureFitsWorkspaceLoaded().then((fw) => fw.loadFitsFile(file));
     },
     onRouteDs9RegionFile: (file) => {
-      void fitsWorkspace.loadDs9RegionsFile(file);
+      void ensureFitsWorkspaceLoaded().then((fw) => fw.loadDs9RegionsFile(file));
     },
     onRouteSpectrumTableFile: (file) => {
       if (file.size > MAX_DROPPED_TEXT_BYTES) {
@@ -6786,13 +6965,24 @@ function bootstrap(): void {
   }
 
   // Auto-activate URL deep-linked Guided Science Workflow (?workflow=<id>&step=<n>)
-  const deepLinkedWorkflow = initialToolkit ? null : workflowEngine.applyUrlDeepLink();
-  if (deepLinkedWorkflow) {
-    if (store.get().uiMode !== 'research') {
-      setUiMode('research', { silentToast: true });
-    }
-    requestAnimationFrame(() => {
-      launchWorkflowStep(deepLinkedWorkflow.workflow, deepLinkedWorkflow.stepIndex);
+  let hasDeepLinkedWorkflow = false;
+  try {
+    hasDeepLinkedWorkflow =
+      !initialToolkit && Boolean(new URLSearchParams(window.location.search).get('workflow')?.trim());
+  } catch {
+    hasDeepLinkedWorkflow = false;
+  }
+  if (hasDeepLinkedWorkflow) {
+    void import('./state/workflowEngine').then(({ workflowEngine }) => {
+      const deepLinkedWorkflow = workflowEngine.applyUrlDeepLink();
+      if (deepLinkedWorkflow) {
+        if (store.get().uiMode !== 'research') {
+          setUiMode('research', { silentToast: true });
+        }
+        requestAnimationFrame(() => {
+          launchWorkflowStep(deepLinkedWorkflow.workflow, deepLinkedWorkflow.stepIndex);
+        });
+      }
     });
   }
 
@@ -6819,12 +7009,20 @@ function bootstrap(): void {
       ''
     ).trim();
     if (dlDataset) {
-      const matched =
+      const findDataset = () =>
         CATALOG_OBJECTS.find((o) => o.id === dlDataset) ??
         CATALOG_OBJECTS.find((o) => o.id.toLowerCase() === dlDataset.toLowerCase()) ??
         CATALOG_OBJECTS.find((o) => o.rawId?.toLowerCase() === dlDataset.toLowerCase());
+      const matched = findDataset();
       if (matched && matched.id !== store.get().activeObject.id) {
         store.selectObject(matched);
+      } else if (!matched) {
+        void ensureFullCatalogLoaded().then(() => {
+          const lateMatched = findDataset();
+          if (lateMatched && lateMatched.id !== store.get().activeObject.id) {
+            store.selectObject(lateMatched);
+          }
+        });
       }
     }
     const dlLayer = (deepParams.get('layer') ?? deepParams.get('field') ?? '').trim();
@@ -6837,7 +7035,7 @@ function bootstrap(): void {
     }
     const dlLab = normalizeDeepLinkLabId(deepParams.get('lab')) ?? '';
     const dlPreset = deepParams.get('preset')?.trim() ?? null;
-    if (dlLab && !deepLinkedWorkflow && !initialToolkit) {
+    if (dlLab && !hasDeepLinkedWorkflow && !initialToolkit) {
       requestAnimationFrame(() => {
         openLabByDeepLinkId(dlLab, dlPreset);
       });

@@ -125,7 +125,7 @@ export function createRail(root, hooks = {}) {
     track.setAttribute("aria-valuenow", (p * 100).toFixed(1));
     track.setAttribute("aria-valuetext", (opts.beatLabel || "") + (travelled != null ? ", " + odometerText(travelled) + ", " + lightYearsText(travelled) : ""));
     sub.textContent = m.sub ? m.sub.text : ""; sub.hidden = !m.sub;
-    if (travelled != null) { odo.textContent = odometerText(travelled); odo.title = lightYearsText(travelled); }
+    if (travelled != null) { odo.textContent = odometerText(travelled); odo.dataset.tooltip = lightYearsText(travelled); odo.removeAttribute("title"); }
     odo.hidden = !(g && g.odo);
     fly.classList.toggle("watch", !!opts.watch); fly.classList.toggle("paused", !!opts.paused);
     const playing = !!opts.watch && !opts.paused;

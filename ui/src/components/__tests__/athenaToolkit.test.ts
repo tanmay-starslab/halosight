@@ -70,7 +70,7 @@ describe('AthenaToolkitModal (Athena++ / PLUTO Grid MHD Studio)', () => {
   });
 
   it('is registered in toolkitRegistry, LabsHubModal, and main.ts without duplicate ?toolkit= handling', () => {
-    const hub = readSrc('components/LabsHubModal.ts');
+    const hub = readSrc('data/labsHubCatalog.ts');
     const main = readSrc('main.ts');
     const registry = readSrc('lib/toolkitRegistry.ts');
     assert.ok(hub.includes("'onOpenAthenaToolkit'"));

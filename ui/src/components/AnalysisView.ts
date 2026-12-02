@@ -1,3 +1,4 @@
+import { hashSeed } from '../utils/sharedHelpers';
 import {
   API_BASE,
   computeAzimuthalProfileLocal,
@@ -1564,14 +1565,6 @@ function getCloudyBandCanvas(
   return canvas;
 }
 
-function hashSeed(str: string): number {
-  let h = 2166136261 >>> 0;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
-}
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;

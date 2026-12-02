@@ -49,25 +49,9 @@ pub const SPS_WAVE_MAX_A: f64 = 10000.0;
 // Cosmology (Planck18 flat LCDM, self-contained & fast)
 // ---------------------------------------------------------------------------
 
-fn planck18_inv_e(z: f64) -> f64 {
-    let om = 0.315;
-    let ol = 0.685;
-    let zp1 = 1.0 + z.max(0.0);
-    1.0 / (om * zp1 * zp1 * zp1 + ol).sqrt()
-}
-
-/// Planck18 luminosity distance $D_L(z)$ [Mpc].
+/// Planck18 luminosity distance $D_L(z)$ [Mpc] (delegated to `cosmology::PLANCK18`).
 pub fn sps_luminosity_distance_mpc(z: f64) -> f64 {
-    let z = z.max(1e-4);
-    let c_over_h0 = 299_792.458 / 67.4; // Mpc
-    let n = 64usize;
-    let h = z / n as f64;
-    let mut sum = 0.5 * (planck18_inv_e(0.0) + planck18_inv_e(z));
-    for i in 1..n {
-        sum += planck18_inv_e(i as f64 * h);
-    }
-    let dc = c_over_h0 * sum * h;
-    dc * (1.0 + z)
+    crate::cosmology::planck18_luminosity_distance_mpc(z.max(1e-4))
 }
 
 /// Planck18 angular scale [kpc/arcsec] at redshift $z$.

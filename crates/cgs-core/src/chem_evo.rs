@@ -38,8 +38,10 @@ pub const IDX_MG: usize = 3;
 pub const IDX_SI: usize = 4;
 pub const IDX_FE: usize = 5;
 
-/// Solar metallicity mass fraction (Asplund et al. 2009 protosolar).
-pub const SOLAR_Z_MASS: f64 = 0.0142;
+/// Solar metallicity mass fraction (Asplund et al. 2009 protosolar, used by the one-zone GCE model).
+/// Note: `GasSnapshot::metallicity_zsun` is normalized to `crate::snapshot::Z_SOLAR_MASS_FRAC` (`0.0127`,
+/// Wiersma+09 / IllustrisTNG); `extract_snapshot_metal_budget` uses `snapshot::Z_SOLAR_MASS_FRAC` directly.
+pub const SOLAR_Z_MASS: f64 = crate::cosmology::Z_SOLAR_ASPLUND09_PROTOSOLAR;
 /// Solar hydrogen mass fraction.
 pub const SOLAR_X_H: f64 = 0.7154;
 /// Primordial Big Bang nucleosynthesis helium mass fraction $Y_p$.
@@ -1599,6 +1601,8 @@ fn build_metal_budget_from_state(st: &EvoState, params: &ResolvedChemParams) -> 
 /// Extract the 5-reservoir Peeples+14 CGM metal census and radial gas-phase abundance ratios
 /// directly from an active 3D `GasSnapshot`.
 pub fn extract_snapshot_metal_budget(snap: &GasSnapshot, source_label: &str) -> MetalBudgetResult {
+    // GasSnapshot::metallicity_zsun is normalized to Wiersma+09 / TNG Z_sun = 0.0127.
+    let z_sun_snap = crate::snapshot::Z_SOLAR_MASS_FRAC;
     let n = snap.len();
     let [cx, cy, cz] = snap.effective_center_kpc();
     let rvir = snap.meta.rvir_kpc.max(50.0);
@@ -1634,7 +1638,7 @@ pub fn extract_snapshot_metal_budget(snap: &GasSnapshot, source_label: &str) -> 
             let v = snap.metallicity_zsun[i] as f64;
             if v.is_finite() { v.clamp(0.0, 12.0) } else { 0.0 }
         };
-        let m_z_cell = m_cell * z_sol * SOLAR_Z_MASS;
+        let m_z_cell = m_cell * z_sol * z_sun_snap;
         let temp = (snap.temp_k[i] as f64).max(10.0);
         let nh = (snap.nh_cm3[i] as f64).max(0.0);
 
@@ -1686,7 +1690,7 @@ pub fn extract_snapshot_metal_budget(snap: &GasSnapshot, source_label: &str) -> 
                 let m = (stars.mass_msun[j] as f64).max(0.0);
                 let zs = (stars.metallicity_zsun[j] as f64).clamp(0.0, 10.0);
                 ms += m;
-                mzs += m * zs * SOLAR_Z_MASS;
+                mzs += m * zs * z_sun_snap;
             }
             (ms.max(1.0e7), mzs)
         } else {
@@ -1694,7 +1698,7 @@ pub fn extract_snapshot_metal_budget(snap: &GasSnapshot, source_label: &str) -> 
             let z_mean = if m_gas_ism > 1.0 {
                 ((m_z_ism_gas + m_z_dust) / m_gas_ism).clamp(0.002, 0.03)
             } else {
-                SOLAR_Z_MASS * 0.75
+                z_sun_snap * 0.75
             };
             (ms, ms * z_mean * 0.85)
         }
@@ -1703,7 +1707,7 @@ pub fn extract_snapshot_metal_budget(snap: &GasSnapshot, source_label: &str) -> 
         let z_mean = if m_gas_ism > 1.0 {
             ((m_z_ism_gas + m_z_dust) / m_gas_ism).clamp(0.002, 0.03)
         } else {
-            SOLAR_Z_MASS * 0.75
+            z_sun_snap * 0.75
         };
         (ms, ms * z_mean * 0.85)
     };
@@ -1723,7 +1727,7 @@ pub fn extract_snapshot_metal_budget(snap: &GasSnapshot, source_label: &str) -> 
         }
         let r_mean = bin_r_sum[b] / bin_mass[b];
         let log_t = bin_t_sum[b] / bin_mass[b];
-        let z_sol = ((bin_mz[b] / bin_mass[b]) / SOLAR_Z_MASS).clamp(0.01, 5.0);
+        let z_sol = ((bin_mz[b] / bin_mass[b]) / z_sun_snap).clamp(0.01, 5.0);
         let oh_12 = (SOLAR_LOG_EPS[IDX_O] + z_sol.log10()).clamp(6.8, 9.3);
         let fe_h = (z_sol.log10() - 0.08 * (r_mean / rvir)).clamp(-2.5, 0.5);
         // Outer CGM tends to be slightly more alpha-enhanced from CCSN-driven winds
@@ -1777,12 +1781,12 @@ pub fn extract_snapshot_metal_budget(snap: &GasSnapshot, source_label: &str) -> 
         missing_metals_fraction: m_z_ejected / total_prod,
         m_star_msun,
         z_ism_zsun: if m_gas_ism > 1.0 {
-            ((m_z_ism_gas + m_z_dust) / m_gas_ism) / SOLAR_Z_MASS
+            ((m_z_ism_gas + m_z_dust) / m_gas_ism) / z_sun_snap
         } else {
             0.0
         },
         z_cgm_zsun: if m_gas_cgm > 1.0 {
-            (m_z_cgm_total / m_gas_cgm) / SOLAR_Z_MASS
+            (m_z_cgm_total / m_gas_cgm) / z_sun_snap
         } else {
             0.0
         },
@@ -2551,5 +2555,34 @@ mod tests {
         let budget = extract_snapshot_metal_budget(&snap, "NaN Dust Test");
         assert!(budget.m_z_dust_msun.is_finite() && budget.m_z_ism_gas_msun.is_finite());
         assert!(budget.frac_dust.is_finite() && budget.frac_ism_gas.is_finite());
+    }
+
+    #[test]
+    fn snapshot_metal_budget_uses_snapshot_z_solar_normalization_without_offset() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(128)).expect("demo-cgm");
+        // Set all cells to uniform 1.0 Z_sun and place within CGM (r < r_vir)
+        let [cx, cy, cz] = snap.effective_center_kpc();
+        let r_cgm = (0.5 * snap.meta.rvir_kpc).max(30.0) as f32;
+        let mut expected_gas_metals = 0.0_f64;
+        for i in 0..snap.len() {
+            snap.x_kpc[i] = cx as f32 + r_cgm;
+            snap.y_kpc[i] = cy as f32;
+            snap.z_kpc[i] = cz as f32;
+            snap.temp_k[i] = 2.0e5;
+            snap.nh_cm3[i] = 1.0e-4;
+            snap.metallicity_zsun[i] = 1.0;
+            expected_gas_metals += (snap.mass_msun[i] as f64) * crate::snapshot::Z_SOLAR_MASS_FRAC;
+        }
+        let budget = extract_snapshot_metal_budget(&snap, "Z_sun Parity Test");
+        let rel_err = (budget.m_z_cgm_total_msun - expected_gas_metals).abs() / expected_gas_metals;
+        assert!(
+            rel_err < 1.0e-6,
+            "Snapshot CGM metal mass must match Z_SOLAR_MASS_FRAC=0.0127 (rel_err={rel_err:.3e})"
+        );
+        assert!(
+            (budget.z_cgm_zsun - 1.0).abs() < 1.0e-6,
+            "Uniform 1 Z_sun CGM must report z_cgm_zsun=1.0, got {}",
+            budget.z_cgm_zsun
+        );
     }
 }

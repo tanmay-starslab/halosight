@@ -60,7 +60,7 @@
   --modal-scrim: rgba(6, 7, 10, 0.64);
   --canvas-bg: #07080b;
   --grid-line: rgba(255, 255, 255, 0.065);
-  /* Monotonic layering scale: drawers < menus < modals < top modals < palette < DnD < toast */
+  /* Monotonic layering scale: drawers < menus < modals < top modals < palette < DnD < toast < tooltip */
   --z-drawer: 80;
   --z-menu: 90;
   --z-modal: 200;
@@ -68,6 +68,7 @@
   --z-palette: 1600;
   --z-dnd: 2000;
   --z-toast: 2100;
+  --z-tooltip: 9500;
 }
 
 [data-theme='light'] {
@@ -13076,7 +13077,7 @@ input[type='range'].studio-range:focus-visible {
   position: fixed;
   top: -9999px;
   left: -9999px;
-  z-index: 9500;
+  z-index: var(--z-tooltip);
   max-width: 300px;
   min-width: 110px;
   padding: 8px 11px;
@@ -13093,7 +13094,7 @@ input[type='range'].studio-range:focus-visible {
   pointer-events: none;
   opacity: 0;
   transform: translateY(3px) scale(0.985);
-  transition: opacity 110ms var(--ease-flow), transform 110ms var(--ease-flow);
+  transition: opacity 140ms cubic-bezier(0.22, 1, 0.36, 1), transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
   font-family: var(--font-sans);
   font-size: 12px;
   line-height: 1.4;

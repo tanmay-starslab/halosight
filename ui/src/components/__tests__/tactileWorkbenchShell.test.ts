@@ -260,7 +260,7 @@ describe('Tactile Elevated Design System & Workbench Shell Revamp', () => {
     assert.match(fitsSrc, /getStatusSnapshot\(\)/);
     assert.match(fitsSrc, /togglePvSlit\(\)/);
     assert.match(mainSrc, /onStatusChange:\s*\(mapState\)\s*=>\s*statusBar\.setMap2DState\(mapState\)/);
-    assert.match(mainSrc, /statusBar\.setMap2DState\(fitsWorkspace\.getStatusSnapshot\(\)\)/);
+    assert.match(mainSrc, /statusBar\.setMap2DState\((?:fitsWorkspace|fw)\.getStatusSnapshot\(\)\)/);
     assert.match(mainSrc, /onTogglePvSlit:\s*\(\)\s*=>\s*fitsWorkspaceRef\?\.togglePvSlit\(\)/);
 
     // P1: Spectra frame toggles real settingsStore.velocityFrame (no dead DOM selector)
