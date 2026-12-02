@@ -2,7 +2,7 @@ import { store } from '../state/store';
 import { activityStore, type ActivitySnapshot } from '../state/activityStore';
 import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
-import { BACKGROUND_ACTIVITY_DRAWER_ID } from './BackgroundActivityDrawer';
+import { BACKGROUND_ACTIVITY_DRAWER_ID } from '../state/activityStore';
 import { GITHUB_REPO_URL } from './TopHeader';
 
 function escapeHtml(raw: string): string {

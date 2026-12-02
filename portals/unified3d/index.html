@@ -7149,6 +7149,7 @@ function normalizeCameraPreset(raw) {
   if (p === "edge-on" || p === "edge" || p === "edgeon") return "edge-on";
   if (p === "iso" || p === "isometric") return "iso";
   if (p === "zoom-core" || p === "core" || p === "zoomcore") return "zoom-core";
+  if (p === "virial-r200c" || p === "virial" || p === "r200c") return "virial-r200c";
   if (p === "wide-halo" || p === "wide" || p === "widehalo" || p === "halo") return "wide-halo";
   if (p === "reset" || p === "home" || p === "default") return "reset";
   return null;
@@ -7288,6 +7289,20 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
     targetPos = targetCtr.clone().addScaledVector(dir, baseDist * 0.44);
     targetUp = upFor(dir);
     targetZoom = clampNum(baseZoom / 0.44, minZoom, maxZoom);
+  } else if (preset === "virial-r200c") {
+    // Frame the full R200c virial sphere cleanly with ~10% breathing margin
+    const elev = (28 * Math.PI) / 180;
+    const az = (32 * Math.PI) / 180;
+    const cosE = Math.cos(elev);
+    const dir = Lv.clone()
+      .multiplyScalar(Math.sin(elev))
+      .addScaledVector(Xv, cosE * Math.cos(az))
+      .addScaledVector(Yv, cosE * Math.sin(az))
+      .normalize();
+    targetCtr = new T.Vector3(0, 0, 0);
+    targetPos = targetCtr.clone().addScaledVector(dir, baseDist * 1.12);
+    targetUp = upFor(dir);
+    targetZoom = clampNum(baseZoom / 1.12, minZoom, maxZoom);
   } else if (preset === "wide-halo") {
     // Wide panoramic framing showing the full circumgalactic halo
     const elev = (35.264 * Math.PI) / 180;
@@ -8461,10 +8476,16 @@ function capture3dFrameToParent(requestId) {
       // With preserveDrawingBuffer:true on the WebGL2 renderer, the live canvas already holds
       // the latest rendered frame; avoid re-invoking viewer.drawNow() unless the frame is blank
       // so capture completes in ~15 ms without triggering a redundant raymarch pass.
-      let dataUrl = canvas.toDataURL("image/png");
+      const bakedCanvas = () =>
+        typeof viewer?.compositePostFxToCanvas === "function"
+          ? viewer.compositePostFxToCanvas(canvas)
+          : canvas;
+      let capCanvas = bakedCanvas();
+      let dataUrl = capCanvas.toDataURL("image/png");
       if ((!dataUrl || dataUrl.length < 4096) && viewer?.drawNow) {
         viewer.drawNow();
-        dataUrl = canvas.toDataURL("image/png");
+        capCanvas = bakedCanvas();
+        dataUrl = capCanvas.toDataURL("image/png");
       }
       if (
         currentRenderMode !== "clipmap" &&
@@ -8474,11 +8495,11 @@ function capture3dFrameToParent(requestId) {
         voronoiOverlayCanvas.height > 0
       ) {
         const comp = document.createElement("canvas");
-        comp.width = canvas.width;
-        comp.height = canvas.height;
+        comp.width = capCanvas.width;
+        comp.height = capCanvas.height;
         const cctx = comp.getContext("2d");
         if (cctx) {
-          cctx.drawImage(canvas, 0, 0, comp.width, comp.height);
+          cctx.drawImage(capCanvas, 0, 0, comp.width, comp.height);
           cctx.save();
           cctx.globalAlpha = getActiveVoronoiOpacity();
           cctx.drawImage(voronoiOverlayCanvas, 0, 0, comp.width, comp.height);
@@ -8871,23 +8892,53 @@ window.addEventListener("message", (ev) => {
       }
     };
     if (layerId === "density") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.85, mix: 0.82 });
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.85, mix: 0.90 });
       void applyFirstAvailable(["nH", "HI", "OVI"]);
     } else if (layerId === "temperature") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.72 });
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.88 });
       void applyFirstAvailable(["T", "OVI", "nH"]);
     } else if (layerId === "starlight") {
       viewer?.setStars?.({ on: true, dust: true, gasMix: 0.14, mix: 0.98 });
       void applyFirstAvailable(["nH", "HI"]);
     } else if (layerId === "metals") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.75 });
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.88 });
       void applyFirstAvailable(["Z", "OVI", "CIV", "nH"]);
     } else if (layerId === "velocity") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.84, mix: 0.72 });
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.84, mix: 0.88 });
       void applyFirstAvailable(["vmag", "vlos", "OVI", "nH"]);
     } else if (layerId === "magnetic") {
-      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.74 });
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.88 });
       void applyFirstAvailable(["Bmag", "Pth", "OVI", "T", "nH"]);
+    }
+  } else if (msg.type === "cgs:set-star-render") {
+    const finiteStarNum = (v) => (v !== null && v !== undefined && v !== "" && typeof v !== "boolean" && Number.isFinite(Number(v))) ? Number(v) : null;
+    const patch = {};
+    if (typeof msg.on === "boolean") patch.on = msg.on;
+    if (typeof msg.dust === "boolean") patch.dust = msg.dust;
+    if (typeof msg.dustLaw === "string") patch.dustLaw = msg.dustLaw;
+    const dustStrength = finiteStarNum(msg.dustStrength ?? msg.dustOpacity);
+    if (dustStrength !== null) patch.dustStrength = dustStrength;
+    const mix = finiteStarNum(msg.mix ?? msg.starMix);
+    if (mix !== null) patch.mix = mix;
+    const gasMix = finiteStarNum(msg.gasMix);
+    if (gasMix !== null) patch.gasMix = gasMix;
+    const mu0 = finiteStarNum(msg.mu0 ?? msg.starMu0);
+    if (mu0 !== null) patch.mu0 = mu0;
+    const qVal = finiteStarNum(msg.Q);
+    if (qVal !== null) patch.Q = qVal;
+    const satVal = finiteStarNum(msg.sat);
+    if (satVal !== null) patch.sat = satVal;
+    const crispness = finiteStarNum(msg.crispness ?? msg.starCrispness);
+    if (crispness !== null) patch.crispness = crispness;
+    const pointSize = finiteStarNum(msg.pointSize ?? msg.starPointSize);
+    if (pointSize !== null) patch.pointSize = pointSize;
+    const bloomStrength = finiteStarNum(msg.bloomStrength ?? msg.starBloom);
+    if (bloomStrength !== null) patch.bloomStrength = bloomStrength;
+    if (Object.keys(patch).length > 0) {
+      viewer?.setStars?.(patch);
+      if (cmp3dMode !== "off") {
+        scheduleCompareCapture(CMP_SETTLE_MS);
+      }
     }
   } else if (msg.type === "cgs-settings-sync") {
     applySyncedStudioSettings(msg);
@@ -8909,6 +8960,21 @@ window.addEventListener("message", (ev) => {
     setRenderMode(msg.mode, { silent: Boolean(msg.silent) });
   } else if (msg.type === "cgs:camera-preset") {
     applyCameraPreset(msg.preset, { silent: Boolean(msg.silent) });
+  } else if (msg.type === "cgs:renderStudio") {
+    if (msg.state && typeof msg.state === "object") {
+      viewer?.applyRenderStudio?.(msg.state);
+    }
+  } else if (msg.type === "cgs:camera") {
+    viewer?.setCameraControls?.(msg);
+    if (msg.reset) {
+      applyCameraPreset("reset", { silent: true });
+    } else if (typeof msg.bookmark === "string" && msg.bookmark) {
+      applyCameraPreset(msg.bookmark, { silent: true });
+    }
+  } else if (msg.type === "cgs:postfx") {
+    viewer?.setPostFx?.(msg);
+  } else if (msg.type === "cgs:clip") {
+    viewer?.setClipPlanes?.(msg);
   } else if (msg.type === "cgs:camera-step") {
     applyCameraStep(msg);
   } else if (msg.type === "cgs:set-depth-bounds") {
@@ -8954,6 +9020,18 @@ window.addEventListener("message", (ev) => {
       viewer?.setStars?.({ dust: msg.value });
     } else if (msg.layer === "dustLaw" && typeof msg.value === "string") {
       viewer?.setStars?.({ dustLaw: msg.value });
+    } else if ((msg.layer === "dustOpacity" || msg.layer === "dustStrength") && msg.value !== null && msg.value !== "" && typeof msg.value !== "boolean" && Number.isFinite(Number(msg.value))) {
+      viewer?.setStars?.({ dustStrength: Number(msg.value) });
+    } else if (msg.layer === "starMix" && msg.value !== null && msg.value !== "" && typeof msg.value !== "boolean" && Number.isFinite(Number(msg.value))) {
+      viewer?.setStars?.({ mix: Number(msg.value) });
+    } else if (msg.layer === "starMu0" && msg.value !== null && msg.value !== "" && typeof msg.value !== "boolean" && Number.isFinite(Number(msg.value))) {
+      viewer?.setStars?.({ mu0: Number(msg.value) });
+    } else if (msg.layer === "starCrispness" && msg.value !== null && msg.value !== "" && typeof msg.value !== "boolean" && Number.isFinite(Number(msg.value))) {
+      viewer?.setStars?.({ crispness: Number(msg.value) });
+    } else if (msg.layer === "starPointSize" && msg.value !== null && msg.value !== "" && typeof msg.value !== "boolean" && Number.isFinite(Number(msg.value))) {
+      viewer?.setStars?.({ pointSize: Number(msg.value) });
+    } else if (msg.layer === "starBloom" && msg.value !== null && msg.value !== "" && typeof msg.value !== "boolean" && Number.isFinite(Number(msg.value))) {
+      viewer?.setStars?.({ bloomStrength: Number(msg.value) });
     } else if (msg.layer === "virialShell" && typeof msg.value === "boolean") {
       if (viewer?.setGuides) {
         viewer.setGuides({ ring: msg.value });
@@ -8986,8 +9064,12 @@ window.addEventListener("message", (ev) => {
     if (canvas) {
       try {
         viewer.drawNow?.();
+        const exportSrc =
+          typeof viewer.compositePostFxToCanvas === "function"
+            ? viewer.compositePostFxToCanvas(canvas)
+            : canvas;
         const a = document.createElement("a");
-        a.href = canvas.toDataURL("image/png");
+        a.href = exportSrc.toDataURL("image/png");
         a.download = `halosight-3d-${Date.now()}.png`;
         a.click();
       } catch (e) {

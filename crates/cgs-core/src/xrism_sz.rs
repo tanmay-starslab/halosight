@@ -620,6 +620,58 @@ pub fn analytical_beta_model_compton_y(
     y0 * (1.0 + x * x).powf(0.5 - 1.5 * beta)
 }
 
+/// Planck constant $h$ in CGS [erg s].
+pub const XRISM_H_PLANCK_CGS: f64 = 6.626_070_15e-27;
+/// Boltzmann constant $k_B$ in CGS [erg K^-1].
+pub const XRISM_K_BOLTZ_CGS: f64 = 1.380_649e-16;
+/// Non-relativistic thermal Sunyaev-Zel'dovich null root $x_0$ satisfying $x_0 \coth(x_0/2) - 4 = 0$.
+pub const TSZ_NULL_X0: f64 = 3.830_016_096_309_075;
+
+/// Dimensionless CMB frequency $x = h\nu / (k_B T_{\mathrm{CMB}})$ for observing frequency `nu_ghz` [GHz].
+#[inline]
+pub fn tsz_dimensionless_frequency(nu_ghz: f64) -> f64 {
+    if !nu_ghz.is_finite() || nu_ghz <= 0.0 {
+        return 0.0;
+    }
+    (XRISM_H_PLANCK_CGS * (nu_ghz * 1.0e9)) / (XRISM_K_BOLTZ_CGS * XRISM_T_CMB_K)
+}
+
+/// Non-relativistic thermal Sunyaev-Zel'dovich spectral distortion function
+/// $g(x) = x \coth(x / 2) - 4$ (Sunyaev & Zel'dovich 1972; Carlstrom et al. 2002).
+///
+/// Asymptotic limits:
+/// - Rayleigh-Jeans ($x \to 0$): $g(x) = -2 + x^2/6 - x^4/360 + \mathcal{O}(x^6)$
+/// - Null crossover: $g(x_0) = 0$ at $x_0 = 3.830016\dots$ ($\nu_{\mathrm{null}} \approx 217.51\,\mathrm{GHz}$)
+/// - Wien ($x \gg 1$): $g(x) \to x - 4$.
+#[inline]
+pub fn tsz_spectral_distortion_gx(x: f64) -> f64 {
+    if !x.is_finite() || x <= 0.0 {
+        return -2.0;
+    }
+    if x < 1.0e-4 {
+        let x2 = x * x;
+        return -2.0 + x2 / 6.0 - (x2 * x2) / 360.0;
+    }
+    x / (0.5 * x).tanh() - 4.0
+}
+
+/// Non-relativistic thermal SZ CMB temperature shift
+/// $\Delta T_{\mathrm{tSZ}}(\nu) = T_{\mathrm{CMB}}\,y\,g(x)$ in Kelvin.
+#[inline]
+pub fn tsz_delta_t_k(compton_y: f64, nu_ghz: f64) -> f64 {
+    if !compton_y.is_finite() {
+        return 0.0;
+    }
+    XRISM_T_CMB_K * compton_y * tsz_spectral_distortion_gx(tsz_dimensionless_frequency(nu_ghz))
+}
+
+/// Non-relativistic thermal SZ null frequency $\nu_{\mathrm{null}}$ in GHz
+/// ($\approx 217.51\,\mathrm{GHz}$ for $T_{\mathrm{CMB}} = 2.7255\,\mathrm{K}$).
+#[inline]
+pub fn tsz_null_frequency_ghz() -> f64 {
+    TSZ_NULL_X0 * (XRISM_K_BOLTZ_CGS * XRISM_T_CMB_K / (XRISM_H_PLANCK_CGS * 1.0e9))
+}
+
 /// Numerical line-of-sight Compton-$y$ integral using exact substitution $l = \sqrt{R^2 + r_c^2}\tan\theta$:
 /// $y(R) = \frac{\sigma_T}{m_e c^2} \int_{-\infty}^{+\infty} n_e(r) k_B T_e(r)\,dl$.
 pub fn integrate_compton_y_los<FnNe, FnT>(
@@ -3257,5 +3309,33 @@ mod tests {
         };
         let h = compute_xrism_sz_hydrostatic(None, &sz_req);
         assert!(h.y500_mpc2.is_finite() && h.one_minus_b_500.is_finite());
+    }
+
+    #[test]
+    fn tsz_spectral_distortion_null_and_rayleigh_jeans_limit() {
+        // Rayleigh-Jeans limit: g(x -> 0) = -2
+        assert!((tsz_spectral_distortion_gx(0.0) - (-2.0)).abs() < 1e-12);
+        assert!((tsz_spectral_distortion_gx(1.0e-6) - (-2.0)).abs() < 1e-11);
+        assert!((tsz_spectral_distortion_gx(1.0e-3) - (-2.0 + 1.0e-6 / 6.0)).abs() < 1e-11);
+
+        // Non-relativistic tSZ null at x0 = 3.830016... (nu_null = 217.51 GHz for T_CMB = 2.7255 K)
+        let g_null = tsz_spectral_distortion_gx(TSZ_NULL_X0);
+        assert!(
+            g_null.abs() < 1e-12,
+            "g(x0) must vanish at x0={TSZ_NULL_X0}, got {g_null}"
+        );
+        let nu_null = tsz_null_frequency_ghz();
+        assert!(
+            (nu_null - 217.51).abs() < 0.02,
+            "tSZ null frequency expected ~217.51 GHz, got {nu_null:.4} GHz"
+        );
+        let dt_null = tsz_delta_t_k(1.0e-4, nu_null);
+        assert!(dt_null.abs() < 1e-12, "Delta T_tSZ at null must vanish, got {dt_null}");
+
+        // Decrement below null (150 GHz) and increment above null (353 GHz)
+        let dt_150 = tsz_delta_t_k(1.0e-4, 150.0);
+        let dt_353 = tsz_delta_t_k(1.0e-4, 353.0);
+        assert!(dt_150 < 0.0, "Expected tSZ decrement at 150 GHz, got {dt_150}");
+        assert!(dt_353 > 0.0, "Expected tSZ increment at 353 GHz, got {dt_353}");
     }
 }

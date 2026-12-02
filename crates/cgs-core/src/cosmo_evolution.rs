@@ -47,10 +47,6 @@ const G_KPC_KMS2_MSUN: f64 = 4.300_917_27e-6;
 const H0_GYR_INV: f64 = COSMO_H0_KMS_MPC * 1.022_712_165e-3;
 /// Conversion from kpc / (km/s) to Gyr.
 const KPC_PER_KMS_TO_GYR: f64 = 0.977_792_22;
-/// Mean molecular weight for fully ionized primordial gas.
-const MU_IONIZED: f64 = 0.59;
-/// m_p / (2 k_B) in K / (km/s)^2: (1.67262192e-24 * 1e10) / (2 * 1.380649e-16) = 60.57376.
-const MP_OVER_2KB_K_PER_KMS2: f64 = 60.573_76;
 /// Maximum entries examined in a 1-level directory scan.
 pub const MAX_SNAPSHOT_SCAN_ENTRIES: usize = 512;
 /// Maximum matched snapshot records returned.
@@ -129,7 +125,7 @@ pub fn virial_velocity_kms(m_vir_msun: f64, r_vir_kpc: f64) -> f64 {
 /// Virial temperature `T_vir = mu m_p V_vir^2 / (2 k_B)` in K.
 #[inline]
 pub fn virial_temp_k(v_vir_kms: f64) -> f64 {
-    MU_IONIZED * MP_OVER_2KB_K_PER_KMS2 * v_vir_kms * v_vir_kms
+    crate::cosmology::virial_temperature_from_v_kms(v_vir_kms)
 }
 
 /// Fakhouri, Ma & Boylan-Kolchin (2010) Eq. (2) mean dark matter halo accretion rate in `M_sun / yr`.

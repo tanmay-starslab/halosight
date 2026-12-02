@@ -2,6 +2,13 @@ import { toServerAssetUrl, type HostedSightlineEntry } from '../api/client';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import type { CosmicObject, StudioState } from '../types';
+import {
+  RenderStudioPanel,
+  type RenderStudioCameraState,
+  type RenderStudioClipState,
+  type RenderStudioPostFxState,
+  type RenderStudioState,
+} from './RenderStudioPanel';
 
 function isLocalHdf5Object(obj: CosmicObject): boolean {
   return Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
@@ -10,7 +17,14 @@ function isLocalHdf5Object(obj: CosmicObject): boolean {
 const RAPID_SWITCH_DEBOUNCE_MS = 55;
 const CAM_PRESET_STYLE_ID = 'cgs-viewport-cam-preset-styles';
 
-export type CameraPreset = 'face-on' | 'edge-on' | 'iso' | 'reset' | 'zoom-core' | 'wide-halo';
+export type CameraPreset =
+  | 'face-on'
+  | 'edge-on'
+  | 'iso'
+  | 'reset'
+  | 'zoom-core'
+  | 'virial-r200c'
+  | 'wide-halo';
 export type CameraStepCommand =
   | { kind: 'orbit'; dAzimuthDeg: number; dElevationDeg: number }
   | { kind: 'pan'; dx: number; dy: number }
@@ -96,6 +110,21 @@ export type PartTypeLayer = 'dm' | 'smbh';
 export interface DepthBounds {
   startFrac: number;
   endFrac: number;
+}
+
+export interface StarRenderConfig {
+  on?: boolean;
+  dust?: boolean;
+  dustLaw?: string;
+  dustStrength?: number;
+  mix?: number;
+  gasMix?: number;
+  mu0?: number;
+  Q?: number;
+  sat?: number;
+  crispness?: number;
+  pointSize?: number;
+  bloomStrength?: number;
 }
 
 export interface ColorbarAutoRangeOptions {
@@ -392,6 +421,7 @@ export class Viewport3D {
   private pendingVelocityHighlight: Record<string, unknown> | null = null;
   private pendingCameraPreset: CameraPreset | null = null;
   private pendingExplorerLayer: ExplorerLayerId | null = null;
+  private pendingStarRender: StarRenderConfig | null = null;
   private pendingSpecies: string | null = null;
   private pendingDepthBounds: DepthBounds | null = null;
   private pendingProjection: { mode: ProjectionMode; fov?: number } | null = null;
@@ -405,6 +435,11 @@ export class Viewport3D {
   private pendingLocalSurvey: { entries: HostedSightlineEntry[]; activeId: string | null } | null = null;
   private pendingSubsetMask: Record<string, unknown> | null = null;
   private pendingAdaptiveLod: AdaptiveLodViewportState | null = null;
+  private pendingRenderStudio: RenderStudioState | null = null;
+  private pendingStudioCamera: (RenderStudioCameraState & { reset?: boolean }) | null = null;
+  private pendingStudioPostFx: RenderStudioPostFxState | null = null;
+  private pendingStudioClip: RenderStudioClipState | null = null;
+  private renderStudioPanel: RenderStudioPanel | null = null;
   private activeCameraPreset: CameraPreset | null = null;
   private pendingRenderMode: RenderMode | null = null;
   private activeRenderMode: RenderMode = 'clipmap';
@@ -565,6 +600,9 @@ export class Viewport3D {
 
     this.ensureMounted(store.get());
     this.mountCameraPresetPill();
+    this.renderStudioPanel = new RenderStudioPanel(this);
+    this.renderStudioPanel.setHidden(store.get().uiMode === 'explorer');
+    this.el.appendChild(this.renderStudioPanel.el);
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => this.updatePresetPillVisibility());
       this.resizeObserver.observe(this.el);
@@ -584,6 +622,7 @@ export class Viewport3D {
 
       if (changed.has('uiMode')) {
         this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
+        this.renderStudioPanel?.setHidden(state.uiMode === 'explorer');
         this.updatePresetPillVisibility();
       }
 
@@ -606,6 +645,11 @@ export class Viewport3D {
         this.post({ type: 'cgs-toggle-layer', layer: 'stars', value: state.layers.stars });
         this.post({ type: 'cgs-toggle-layer', layer: 'dust', value: state.layers.dust });
         this.post({ type: 'cgs-toggle-layer', layer: 'dustLaw', value: state.layers.dustLaw });
+        this.setStarRender({
+          mix: state.layers.starMix,
+          mu0: state.layers.starMu0,
+          dustStrength: state.layers.dustOpacity,
+        });
         this.post({ type: 'cgs-toggle-layer', layer: 'virialShell', value: state.layers.virialShell });
         this.post({ type: 'cgs-toggle-layer', layer: 'sightline', value: state.layers.sightline });
       }
@@ -968,6 +1012,12 @@ export class Viewport3D {
     this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
     this.post({ type: 'cgs:set-colorblind-safe', enabled: state.colorblindSafe });
     this.post(settingsStore.getIframeSyncPayload());
+    this.post({
+      type: 'cgs:set-star-render',
+      mix: state.layers.starMix,
+      mu0: state.layers.starMu0,
+      dustStrength: state.layers.dustOpacity,
+    });
     if (this.pendingExplorerLayer) {
       const layer = this.pendingExplorerLayer;
       this.pendingExplorerLayer = null;
@@ -976,6 +1026,11 @@ export class Viewport3D {
       const sp = this.pendingSpecies;
       this.pendingSpecies = null;
       this.post({ type: 'cgs:set-species', species: sp });
+    }
+    if (this.pendingStarRender) {
+      const sr = this.pendingStarRender;
+      this.pendingStarRender = null;
+      this.post({ type: 'cgs:set-star-render', ...sr });
     }
     this.postSyncRay(state);
     if (state.autoOrbit) {
@@ -1048,6 +1103,18 @@ export class Viewport3D {
         type: 'cgs:set-adaptive-lod',
         ...this.pendingAdaptiveLod,
       });
+    }
+    if (this.pendingRenderStudio) {
+      this.post({ type: 'cgs:renderStudio', state: this.pendingRenderStudio });
+    }
+    if (this.pendingStudioCamera) {
+      this.post({ type: 'cgs:camera', ...this.pendingStudioCamera });
+    }
+    if (this.pendingStudioPostFx) {
+      this.post({ type: 'cgs:postfx', ...this.pendingStudioPostFx });
+    }
+    if (this.pendingStudioClip) {
+      this.post({ type: 'cgs:clip', ...this.pendingStudioClip });
     }
     if (this.telemetrySubscribed) {
       this.post({ type: 'cgs:telemetry-subscribe', enabled: true });
@@ -1124,6 +1191,40 @@ export class Viewport3D {
 
   getAdaptiveLodState(): AdaptiveLodViewportState | null {
     return this.pendingAdaptiveLod;
+  }
+
+  getRenderStudioPanel(): RenderStudioPanel | null {
+    return this.renderStudioPanel;
+  }
+
+  applyRenderStudio(state: RenderStudioState): void {
+    this.pendingRenderStudio = state;
+    this.post({ type: 'cgs:renderStudio', state });
+  }
+
+  applyStudioCamera(camera: RenderStudioCameraState & { reset?: boolean }): void {
+    const { reset, ...persistentCamera } = camera;
+    this.pendingStudioCamera = this.iframeReady ? persistentCamera : camera;
+    if (store.get().autoOrbit !== camera.autoOrbit) {
+      this.ignoreNextOrbitSync = true;
+      store.patch({ autoOrbit: camera.autoOrbit });
+    }
+    if (reset) {
+      this.syncActivePresetUI('reset');
+    } else if (camera.bookmark) {
+      this.syncActivePresetUI(camera.bookmark);
+    }
+    this.post({ type: 'cgs:camera', ...camera });
+  }
+
+  applyStudioPostFx(postfx: RenderStudioPostFxState): void {
+    this.pendingStudioPostFx = postfx;
+    this.post({ type: 'cgs:postfx', ...postfx });
+  }
+
+  applyStudioClip(clip: RenderStudioClipState): void {
+    this.pendingStudioClip = clip;
+    this.post({ type: 'cgs:clip', ...clip });
   }
 
   private handleVelocityHighlightEvent(ev: Event): void {
@@ -1305,6 +1406,7 @@ export class Viewport3D {
         p === 'iso' ||
         p === 'reset' ||
         p === 'zoom-core' ||
+        p === 'virial-r200c' ||
         p === 'wide-halo'
       ) {
         this.syncActivePresetUI(p);
@@ -1437,6 +1539,47 @@ export class Viewport3D {
     }
     this.pendingExplorerLayer = null;
     this.post({ type: 'cgs:set-explorer-layer', layer });
+  }
+
+  setStarRender(params: StarRenderConfig): void {
+    const clean: StarRenderConfig = {};
+    if (typeof params.on === 'boolean') clean.on = params.on;
+    if (typeof params.dust === 'boolean') clean.dust = params.dust;
+    if (typeof params.dustLaw === 'string' && params.dustLaw.trim()) clean.dustLaw = params.dustLaw.trim();
+    if (params.dustStrength !== undefined && Number.isFinite(params.dustStrength)) {
+      clean.dustStrength = Math.max(0, Math.min(1.5, params.dustStrength));
+    }
+    if (params.mix !== undefined && Number.isFinite(params.mix)) {
+      clean.mix = Math.max(0, Math.min(1, params.mix));
+    }
+    if (params.gasMix !== undefined && Number.isFinite(params.gasMix)) {
+      clean.gasMix = Math.max(0, Math.min(1, params.gasMix));
+    }
+    if (params.mu0 !== undefined && Number.isFinite(params.mu0)) {
+      clean.mu0 = Math.max(14, Math.min(28, params.mu0));
+    }
+    if (params.Q !== undefined && Number.isFinite(params.Q)) {
+      clean.Q = Math.max(0.5, Math.min(40, params.Q));
+    }
+    if (params.sat !== undefined && Number.isFinite(params.sat)) {
+      clean.sat = Math.max(0, Math.min(3, params.sat));
+    }
+    if (params.crispness !== undefined && Number.isFinite(params.crispness)) {
+      clean.crispness = Math.max(0.5, Math.min(2.0, params.crispness));
+    }
+    if (params.pointSize !== undefined && Number.isFinite(params.pointSize)) {
+      clean.pointSize = Math.max(0.5, Math.min(2.0, params.pointSize));
+    }
+    if (params.bloomStrength !== undefined && Number.isFinite(params.bloomStrength)) {
+      clean.bloomStrength = Math.max(0, Math.min(1.0, params.bloomStrength));
+    }
+    if (Object.keys(clean).length === 0) return;
+    if (!this.iframeReady) {
+      this.pendingStarRender = { ...(this.pendingStarRender ?? {}), ...clean };
+      return;
+    }
+    this.pendingStarRender = null;
+    this.post({ type: 'cgs:set-star-render', ...clean });
   }
 
   getActiveCameraPreset(): CameraPreset | null {
@@ -1691,6 +1834,12 @@ export class Viewport3D {
     this.presetButtons.clear();
     this.presetPillEl?.remove();
     this.presetPillEl = null;
+    this.renderStudioPanel?.dispose();
+    this.renderStudioPanel = null;
+    this.pendingRenderStudio = null;
+    this.pendingStudioCamera = null;
+    this.pendingStudioPostFx = null;
+    this.pendingStudioClip = null;
     this.staleFrameEl?.remove();
     this.staleFrameEl = null;
     this.loadingChipEl?.remove();

@@ -1,3 +1,11 @@
+import { syncSwipePillIndicator } from '../lib/swipePill';
+import {
+  favoriteKeyForLab,
+  getLabFavorites,
+  sortWithFavoritesFirst,
+  subscribeLabFavorites,
+  toggleLabFavorite,
+} from '../state/labFavorites';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -6,9 +14,18 @@ import {
   filterLabsHubEntries,
   LABS_HUB_CATALOG,
   LABS_HUB_CATEGORIES,
+  type LabHubScienceCategory,
   type LabsHubActions,
   type LabsHubCategoryId,
-} from './LabsHubModal';
+} from '../data/labsHubCatalog';
+
+const CATEGORY_SHORT_LABELS: Record<LabHubScienceCategory, string> = {
+  'cgm-spectroscopy': 'CGM & Spec',
+  'galaxy-ism': 'Galaxy & ISM',
+  'high-energy': 'High-Energy',
+  'cosmology-exoplanets': 'Cosmo & Exo',
+  'data-compute': 'Data & HPC',
+};
 
 export interface StudioWorkspaceOptions {
   actions: LabsHubActions;
@@ -219,9 +236,14 @@ export class StudioWorkspace {
   private readonly actions: LabsHubActions;
   private active = false;
   private category: LabsHubCategoryId = 'all';
+  private starredOnly = false;
   private query = '';
   private gridEl!: HTMLElement;
+  private catsEl!: HTMLElement;
+  private starredBtnEl!: HTMLButtonElement;
+  private starredCountEl!: HTMLElement;
   private searchEl!: HTMLInputElement;
+  private unsubFavorites: (() => void) | null = null;
 
   constructor(opts: StudioWorkspaceOptions) {
     ensureStudioWorkspaceStyles();
@@ -235,6 +257,10 @@ export class StudioWorkspace {
     this.el.dataset.workspacePanel = 'studio';
     this.render();
     this.renderCards();
+    this.unsubFavorites = subscribeLabFavorites(() => {
+      this.syncStarredPill();
+      this.renderCards();
+    });
   }
 
   private render(): void {
@@ -244,7 +270,8 @@ export class StudioWorkspace {
           type="button"
           class="cgs-studio-cat-btn"
           data-cat="${c.id}"
-          aria-pressed="${c.id === this.category ? 'true' : 'false'}"
+          aria-pressed="${c.id === this.category && !this.starredOnly ? 'true' : 'false'}"
+          data-tooltip="Show ${escapeHtml(c.label)} labs"
         >${escapeHtml(c.label)}</button>
       `,
     ).join('');
@@ -253,16 +280,54 @@ export class StudioWorkspace {
       <div class="cgs-studio-header">
         <span class="cgs-studio-title">Studio Workspace</span>
         <div class="cgs-studio-quick-actions">
-          <button type="button" class="cgs-studio-quick-btn is-primary" data-studio-action="onOpenAgentDashboard">Agent Dashboard</button>
-          <button type="button" class="cgs-studio-quick-btn" data-studio-action="onOpenWorkflowWorkbench">Workflows</button>
-          <button type="button" class="cgs-studio-quick-btn" data-studio-action="onToggleNotebookConsole">Python Console</button>
-          <button type="button" class="cgs-studio-quick-btn" data-studio-action="onOpenRemoteCompute">Remote HPC</button>
-          <button type="button" class="cgs-studio-quick-btn" data-studio-action="onOpenUniversalImporter">Universal Importer</button>
+          <button
+            type="button"
+            class="cgs-studio-quick-btn is-primary"
+            data-studio-action="onOpenAgentDashboard"
+            data-tooltip="Open Agent Dashboard to monitor autonomous analysis runs"
+          >${iconSvg('ask', 13)}<span>Agent</span></button>
+          <button
+            type="button"
+            class="cgs-studio-quick-btn"
+            data-studio-action="onOpenWorkflowWorkbench"
+            data-tooltip="Open multi-step Scientific Workflow Workbench"
+          >${iconSvg('sliders', 13)}<span>Workflows</span></button>
+          <button
+            type="button"
+            class="cgs-studio-quick-btn"
+            data-studio-action="onToggleNotebookConsole"
+            data-tooltip="Toggle interactive Python Notebook Console"
+          >${iconSvg('terminal', 13)}<span>Python</span></button>
+          <button
+            type="button"
+            class="cgs-studio-quick-btn"
+            data-studio-action="onOpenRemoteCompute"
+            data-tooltip="Configure Remote HPC cluster jobs and compute queues"
+          >${iconSvg('server-cluster', 13)}<span>HPC</span></button>
+          <button
+            type="button"
+            class="cgs-studio-quick-btn"
+            data-studio-action="onOpenUniversalImporter"
+            data-tooltip="Import FITS, HDF5, spectra tables, or archive datasets"
+          >${iconSvg('folder', 13)}<span>Import</span></button>
         </div>
       </div>
       <div class="cgs-studio-controls">
-        <div class="cgs-studio-cats" role="group" aria-label="Lab categories">
-          ${catsHtml}
+        <div class="cgs-studio-cats-bar">
+          <button
+            type="button"
+            class="cgs-starred-filter-pill"
+            data-action="toggle-starred-filter"
+            aria-pressed="false"
+            data-tooltip="Show only your starred and pinned labs"
+          >
+            ${iconSvg('star-filled', 13)}
+            <span>Starred</span>
+            <span class="cgs-starred-count" data-slot="studio-starred-count">0</span>
+          </button>
+          <div class="cgs-studio-cats cgs-swipe-pills" role="group" aria-label="Lab categories" data-slot="studio-cats">
+            ${catsHtml}
+          </div>
         </div>
         <input
           type="search"
@@ -276,6 +341,9 @@ export class StudioWorkspace {
     `;
 
     this.gridEl = this.el.querySelector('[data-slot="studio-grid"]')!;
+    this.catsEl = this.el.querySelector('[data-slot="studio-cats"]')!;
+    this.starredBtnEl = this.el.querySelector('[data-action="toggle-starred-filter"]')!;
+    this.starredCountEl = this.el.querySelector('[data-slot="studio-starred-count"]')!;
     this.searchEl = this.el.querySelector('[data-slot="studio-search"]')!;
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-studio-action]').forEach((btn) => {
@@ -288,66 +356,150 @@ export class StudioWorkspace {
       });
     });
 
+    this.starredBtnEl.addEventListener('click', () => {
+      this.starredOnly = !this.starredOnly;
+      uisfx.play('select');
+      this.syncCategoryPills();
+      this.syncStarredPill();
+      this.renderCards();
+    });
+
     this.el.querySelectorAll<HTMLButtonElement>('[data-cat]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const nextCat = btn.dataset.cat as LabsHubCategoryId;
         this.category = nextCat;
-        this.el.querySelectorAll<HTMLButtonElement>('[data-cat]').forEach((b) => {
-          b.setAttribute('aria-pressed', String(b.dataset.cat === nextCat));
-        });
+        this.starredOnly = false;
+        this.syncCategoryPills();
+        this.syncStarredPill();
         uisfx.play('select');
         this.renderCards();
       });
+    });
+
+    this.gridEl.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement;
+      const starBtn = target.closest<HTMLButtonElement>('[data-action="toggle-star"]');
+      if (starBtn) {
+        e.stopPropagation();
+        const favId = starBtn.dataset.favoriteId;
+        if (!favId) return;
+        const wasFocused = document.activeElement === starBtn;
+        toggleLabFavorite(favId);
+        uisfx.play('select');
+        if (wasFocused) {
+          const nextBtn = Array.from(
+            this.gridEl.querySelectorAll<HTMLButtonElement>('[data-action="toggle-star"]'),
+          ).find((b) => b.dataset.favoriteId === favId);
+          (nextBtn ?? this.starredBtnEl).focus();
+        }
+        return;
+      }
+      const cardBtn = target.closest<HTMLButtonElement>('[data-lab-action]');
+      if (cardBtn) {
+        const key = cardBtn.dataset.labAction as keyof LabsHubActions | undefined;
+        if (key && this.actions[key]) {
+          uisfx.play('popover-open');
+          this.actions[key]?.();
+        }
+      }
     });
 
     this.searchEl.addEventListener('input', () => {
       this.query = this.searchEl.value;
       this.renderCards();
     });
+
+    this.syncStarredPill();
+    this.syncCategoryPills();
+  }
+
+  private syncStarredPill(): void {
+    const favorites = getLabFavorites();
+    const starredCount = LABS_HUB_CATALOG.filter((e) => favorites.has(favoriteKeyForLab(e.id))).length;
+    this.starredCountEl.textContent = String(starredCount);
+    this.starredBtnEl.setAttribute('aria-pressed', String(this.starredOnly));
+  }
+
+  private syncCategoryPills(): void {
+    let activeBtn: HTMLButtonElement | null = null;
+    this.catsEl.querySelectorAll<HTMLButtonElement>('[data-cat]').forEach((b) => {
+      const isSelected = !this.starredOnly && b.dataset.cat === this.category;
+      b.setAttribute('aria-pressed', String(isSelected));
+      if (isSelected) activeBtn = b;
+    });
+    syncSwipePillIndicator(this.catsEl, activeBtn);
   }
 
   private renderCards(): void {
-    const entries = filterLabsHubEntries(LABS_HUB_CATALOG, this.category, this.query);
-    if (entries.length === 0) {
-      this.gridEl.innerHTML = `<div class="cgs-studio-card-desc">No matching labs found.</div>`;
+    const favorites = getLabFavorites();
+    const baseEntries = filterLabsHubEntries(
+      LABS_HUB_CATALOG,
+      this.starredOnly ? 'all' : this.category,
+      this.query,
+    );
+    const filtered = this.starredOnly
+      ? baseEntries.filter((entry) => favorites.has(favoriteKeyForLab(entry.id)))
+      : sortWithFavoritesFirst(baseEntries, (entry) => favoriteKeyForLab(entry.id), favorites);
+
+    if (filtered.length === 0) {
+      const msg = this.starredOnly
+        ? 'No starred labs yet. Click the star on any lab card to pin it here.'
+        : 'No matching labs found.';
+      this.gridEl.innerHTML = `<div class="cgs-studio-card-desc">${msg}</div>`;
       return;
     }
 
-    this.gridEl.innerHTML = entries
+    this.gridEl.innerHTML = filtered
       .map((entry) => {
+        const favKey = favoriteKeyForLab(entry.id);
+        const starred = favorites.has(favKey);
+        const catLabel = CATEGORY_SHORT_LABELS[entry.category] ?? entry.category;
         const iconMarkup = hasToolkitGlassIcon(entry.id)
           ? `<span class="cgs-studio-card-glass-icon" aria-hidden="true">${getToolkitGlassIcon(entry.id, 26)}</span>`
-          : iconSvg(entry.icon, 14);
+          : `<span class="cgs-studio-card-icon" aria-hidden="true">${iconSvg(entry.icon, 14)}</span>`;
         return `
-          <button type="button" class="cgs-studio-card" data-lab-action="${entry.actionKey}" data-lab-id="${escapeHtml(entry.id)}">
-            <span class="cgs-studio-card-head">
-              ${iconMarkup}
-              <span>${escapeHtml(entry.title)}</span>
-            </span>
-            <span class="cgs-studio-card-desc">${escapeHtml(entry.description)}</span>
-          </button>
+          <div class="cgs-studio-card-shell${starred ? ' is-starred' : ''}" data-lab-id="${escapeHtml(entry.id)}">
+            <button type="button" class="cgs-studio-card" data-lab-action="${entry.actionKey}" data-lab-id="${escapeHtml(entry.id)}">
+              <span class="cgs-studio-card-head">
+                ${iconMarkup}
+                <span>${escapeHtml(entry.title)}</span>
+              </span>
+              <span class="cgs-studio-card-desc">${escapeHtml(entry.description)}</span>
+              <span class="cgs-studio-card-footer">
+                <span class="cgs-cat-pill" data-cat-tone="${escapeHtml(entry.category)}">${escapeHtml(catLabel)}</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              class="cgs-star-btn"
+              data-action="toggle-star"
+              data-favorite-id="${escapeHtml(favKey)}"
+              aria-pressed="${starred ? 'true' : 'false'}"
+              aria-label="${starred ? `Unstar ${escapeHtml(entry.title)}` : `Star ${escapeHtml(entry.title)}`}"
+              data-tooltip="${starred ? 'Remove from Starred labs' : 'Pin to Starred labs'}"
+            >${iconSvg(starred ? 'star-filled' : 'star', 14)}</button>
+          </div>
         `;
       })
       .join('');
-
-    this.gridEl.querySelectorAll<HTMLButtonElement>('[data-lab-action]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const key = btn.dataset.labAction as keyof LabsHubActions | undefined;
-        if (key && this.actions[key]) {
-          uisfx.play('popover-open');
-          this.actions[key]?.();
-        }
-      });
-    });
   }
 
   setActive(next: boolean): void {
     if (this.active === next) return;
     this.active = next;
     this.el.classList.toggle('active', next);
+    if (next) {
+      requestAnimationFrame(() => this.syncCategoryPills());
+    }
   }
 
   isActive(): boolean {
     return this.active;
+  }
+
+  destroy(): void {
+    this.unsubFavorites?.();
+    this.unsubFavorites = null;
+    this.el.remove();
   }
 }

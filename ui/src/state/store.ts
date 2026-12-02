@@ -4,6 +4,8 @@ import {
   NATIVE_BENCHMARK_CLUSTER,
   NATIVE_BENCHMARK_GALAXY,
   TRANSFER_PRESETS,
+  ensureFullCatalogLoaded,
+  isFullCatalogLoaded,
 } from '../data/catalog';
 import type {
   CosmicObject,
@@ -245,6 +247,7 @@ function resolveInitialWorkspace(): {
   uiMode: UiMode;
   soundMuted: boolean;
   colorblindSafe: boolean;
+  pendingCatalogObject: { objectId: string; scale: ScaleId | null } | null;
 } {
   const hashState = parseWorkspaceHash();
   const savedState = readPersistedWorkspace();
@@ -277,14 +280,27 @@ function resolveInitialWorkspace(): {
         : !uisfx.isEnabled();
 
   let object: CosmicObject | null = null;
+  let pendingCatalogObject: { objectId: string; scale: ScaleId | null } | null = null;
   if (hashState.objectId) {
     object = findCatalogObject(hashState.objectId, hashState.scale);
+    if (!object && !isFullCatalogLoaded()) {
+      pendingCatalogObject = {
+        objectId: hashState.objectId,
+        scale: hashState.scale ?? null,
+      };
+    }
   }
   if (!object && hashState.scale) {
     object = getDefaultObjectForScale(hashState.scale);
   }
   if (!object && savedState.objectId) {
     object = findCatalogObject(savedState.objectId, savedState.scale);
+    if (!object && !pendingCatalogObject && !isFullCatalogLoaded()) {
+      pendingCatalogObject = {
+        objectId: savedState.objectId,
+        scale: savedState.scale ?? null,
+      };
+    }
   }
   if (!object && savedState.scale) {
     object = getDefaultObjectForScale(savedState.scale);
@@ -303,6 +319,7 @@ function resolveInitialWorkspace(): {
     uiMode,
     soundMuted,
     colorblindSafe,
+    pendingCatalogObject,
   };
 }
 
@@ -313,9 +330,12 @@ export class StudioStore {
   private customRayActive = false;
   private matchNearestSightline = false;
   private suppressHashSync = false;
+  private pendingCatalogObject: { objectId: string; scale: ScaleId | null } | null = null;
+  private pendingCatalogToken = 0;
 
   constructor() {
     const initial = resolveInitialWorkspace();
+    this.pendingCatalogObject = initial.pendingCatalogObject;
     const scaleCfg = SCALE_PHYSICS[initial.scale];
     const isLocal = Boolean(initial.object.hdf5Path) || initial.object.id.startsWith('native-');
 
@@ -345,11 +365,11 @@ export class StudioStore {
       layers: {
         gas: true,
         stars: true,
-        starMix: 0.85,
-        starMu0: 21.5,
+        starMix: 0.90,
+        starMu0: 22.3,
         dust: true,
         dustLaw: 'skirt',
-        dustOpacity: 0.72,
+        dustOpacity: 1.0,
         virialShell: true,
         sightline: true,
         boundingBox: true,
@@ -409,9 +429,39 @@ export class StudioStore {
     };
 
     this.persistWorkspace(true);
+    if (this.pendingCatalogObject) {
+      this.schedulePendingCatalogReconcile();
+    }
     uisfx.subscribe(() => {
       this.persistWorkspace(false);
     });
+  }
+
+  private schedulePendingCatalogReconcile(): void {
+    const pending = this.pendingCatalogObject;
+    if (!pending) return;
+    const token = ++this.pendingCatalogToken;
+    void ensureFullCatalogLoaded()
+      .then(() => {
+        if (this.pendingCatalogToken !== token || !this.pendingCatalogObject) return;
+        const target = this.pendingCatalogObject;
+        this.pendingCatalogObject = null;
+        const resolved = findCatalogObject(
+          target.objectId,
+          target.scale,
+          this.state.nativeSnapshots,
+        );
+        if (resolved && resolved.id !== this.state.activeObject.id) {
+          this.selectObject(resolved);
+        } else {
+          this.persistWorkspace(true);
+        }
+      })
+      .catch(() => {
+        if (this.pendingCatalogToken === token) {
+          this.pendingCatalogObject = null;
+        }
+      });
   }
 
   get(): StudioState {
@@ -456,9 +506,10 @@ export class StudioStore {
   }
 
   private persistWorkspace(syncHash: boolean): void {
+    const pendingObj = this.pendingCatalogObject;
     const payload: PersistedWorkspaceState = {
-      scale: this.state.activeScale,
-      objectId: this.state.activeObject.id,
+      scale: pendingObj?.scale ?? this.state.activeScale,
+      objectId: pendingObj?.objectId ?? this.state.activeObject.id,
       theme: this.state.theme,
       layoutMode: this.state.layoutMode,
       swapPanes: this.state.swapPanes,
@@ -482,6 +533,7 @@ export class StudioStore {
 
     if (
       syncHash &&
+      !pendingObj &&
       !this.suppressHashSync &&
       typeof window !== 'undefined' &&
       typeof window.history?.replaceState === 'function'
@@ -537,18 +589,28 @@ export class StudioStore {
       }
 
       let targetObj: CosmicObject | null = null;
+      let deferredHashObject = false;
       if (parsed.objectId) {
         targetObj = findCatalogObject(
           parsed.objectId,
           parsed.scale,
           this.state.nativeSnapshots,
         );
+        if (!targetObj && !isFullCatalogLoaded()) {
+          this.pendingCatalogObject = {
+            objectId: parsed.objectId,
+            scale: parsed.scale ?? null,
+          };
+          deferredHashObject = true;
+        }
       }
-      if (!targetObj && parsed.scale && parsed.scale !== this.state.activeScale) {
+      if (!targetObj && !deferredHashObject && parsed.scale && parsed.scale !== this.state.activeScale) {
         targetObj = getDefaultObjectForScale(parsed.scale);
       }
       if (targetObj && targetObj.id !== this.state.activeObject.id) {
         this.selectObject(targetObj);
+      } else if (deferredHashObject) {
+        this.schedulePendingCatalogReconcile();
       }
     } finally {
       this.suppressHashSync = false;
@@ -638,6 +700,8 @@ export class StudioStore {
   }
 
   selectObject(obj: CosmicObject): void {
+    this.pendingCatalogObject = null;
+    this.pendingCatalogToken++;
     const scaleChanged = obj.scale !== this.state.activeScale;
     const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
     this.selectedSightlineId = null;
