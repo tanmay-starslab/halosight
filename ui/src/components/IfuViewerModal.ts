@@ -41,6 +41,7 @@ interface IfuMetadata {
   rms_noise: number;
   default_ch_min: number;
   default_ch_max: number;
+  redshift?: number | null;
   ctype?: [string, string, string];
   cunit?: [string, string, string];
   crval?: [number, number, number];
@@ -57,23 +58,21 @@ export interface IfuSpatialWcsInfo {
 }
 
 /**
- * Resolve the cube redshift from its spectral axis (`wavelength_a` vs `rest_wav_a`),
- * falling back to the active object redshift when the cube lacks a distinct rest wavelength.
+ * Resolve the cube redshift from explicit source-redshift metadata (`meta.redshift`),
+ * falling back to the active object redshift rather than inferring from the spectral
+ * channel midpoint (which biases cubes with asymmetric velocity/wavelength coverage).
  */
 export function resolveIfuCubeRedshift(
-  meta: Pick<IfuMetadata, 'spectral_axis'>,
+  meta: Pick<IfuMetadata, 'redshift'>,
   fallbackRedshift = 0,
 ): number {
-  const wav = meta.spectral_axis?.wavelength_a;
-  const restA = meta.spectral_axis?.rest_wav_a;
-  if (wav && wav.length > 0 && restA !== null && restA !== undefined && Number.isFinite(restA) && restA > 0) {
-    const midA = wav[Math.floor(wav.length / 2)];
-    if (Number.isFinite(midA) && midA > 0) {
-      const zSpec = midA / restA - 1;
-      if (zSpec > 1e-4 && Number.isFinite(zSpec)) {
-        return zSpec;
-      }
-    }
+  if (
+    meta.redshift !== null &&
+    meta.redshift !== undefined &&
+    Number.isFinite(meta.redshift) &&
+    meta.redshift >= 0
+  ) {
+    return meta.redshift;
   }
   return Number.isFinite(fallbackRedshift) && fallbackRedshift >= 0 ? fallbackRedshift : 0;
 }

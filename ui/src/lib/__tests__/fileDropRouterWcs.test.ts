@@ -127,23 +127,18 @@ describe('IfuViewerModal spatial WCS and redshifted line markers', () => {
     assert.equal(info.decDeg, 54.3489);
   });
 
-  it('redshifts rest-frame emission line markers onto observed-frame wavelength axis', () => {
-    const z = resolveIfuCubeRedshift(
-      {
-        spectral_axis: {
-          velocity_kms: [-100, 0, 100],
-          wavelength_a: [9840.0, 9844.2015, 9848.4],
-          dv_kms: 100,
-          ctype3: 'WAVE',
-          cunit3: 'Angstrom',
-          rest_freq_hz: null,
-          rest_wav_a: 6562.801,
-        },
-      },
-      0.0,
-    );
-    assert.ok(Math.abs(z - 0.5) < 1e-4, `expected z ~ 0.5, got ${z}`);
-    const obsHa = observedLineWavelengthA(6562.801, z);
-    assert.ok(Math.abs(obsHa - 6562.801 * 1.5) < 0.5);
+  it('uses explicit cube redshift or fallback without inventing z from asymmetric wavelength midpoint', () => {
+    // Explicit cube metadata redshift takes precedence over fallback
+    const zExplicit = resolveIfuCubeRedshift({ redshift: 0.5 }, 0.0);
+    assert.equal(zExplicit, 0.5);
+    const obsHa = observedLineWavelengthA(6562.801, zExplicit);
+    assert.ok(Math.abs(obsHa - 6562.801 * 1.5) < 1e-6);
+
+    // Explicit z = 0 is preserved even when fallback is non-zero
+    assert.equal(resolveIfuCubeRedshift({ redshift: 0.0 }, 0.25), 0.0);
+
+    // Without explicit cube redshift, uses supplied fallback (does not invent z from asymmetric MUSE channels)
+    assert.equal(resolveIfuCubeRedshift({ redshift: undefined }, 0.0), 0.0);
+    assert.equal(resolveIfuCubeRedshift({ redshift: null }, 0.35), 0.35);
   });
 });
