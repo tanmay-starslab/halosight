@@ -2014,7 +2014,7 @@
     position: fixed;
     top: -9999px;
     left: -9999px;
-    z-index: 9800;
+    z-index: var(--z-tooltip, 9500);
     max-width: 280px;
     min-width: 100px;
     padding: 8px 10px;
@@ -2028,7 +2028,7 @@
     pointer-events: none;
     opacity: 0;
     transform: translateY(3px) scale(0.985);
-    transition: opacity 110ms ease, transform 110ms ease;
+    transition: opacity 140ms cubic-bezier(0.22, 1, 0.36, 1), transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
     font-family: var(--sans);
     font-size: 12px;
     line-height: 1.4;
@@ -2039,6 +2039,7 @@
   .cgs-v3d-tooltip.visible {
     opacity: 1;
     transform: translateY(0) scale(1);
+    pointer-events: auto;
   }
   .cgs-v3d-tooltip.is-measuring {
     visibility: hidden;
@@ -2260,8 +2261,8 @@
         <span class="v3d-superres-hint" id="v3d-gpu-status-pill" data-gpu-backend="webgl2">WebGL2</span>
       </div>
       <div class="v3d-render-seg" id="v3d-gpu-toggle-row" role="group" aria-label="Select WebGL2 or WebGPU Compute renderer" hidden style="display:none;">
-        <button type="button" class="v3d-render-btn active" data-v3d-gpu-mode="webgl2" aria-pressed="true" title="WebGL2 multi-level clipmap raymarcher">WebGL2</button>
-        <button type="button" class="v3d-render-btn" data-v3d-gpu-mode="webgpu" aria-pressed="false" title="WebGPU WGSL 3D compute raymarcher with rgba16float HDR &amp; live histogram">WebGPU Compute</button>
+        <button type="button" class="v3d-render-btn active" data-v3d-gpu-mode="webgl2" aria-pressed="true" data-tooltip="WebGL2 multi-level clipmap raymarcher">WebGL2</button>
+        <button type="button" class="v3d-render-btn" data-v3d-gpu-mode="webgpu" aria-pressed="false" data-tooltip="WebGPU WGSL 3D compute raymarcher with rgba16float HDR &amp; live histogram">WebGPU Compute</button>
       </div>
       <canvas id="v3d-webgpu-hist" width="240" height="36" hidden aria-label="WebGPU 64-bin transfer-function histogram" style="display:none;width:100%;height:36px;border-radius:6px;margin-top:6px;background:rgba(0,0,0,0.28);"></canvas>
     </section>
@@ -2435,6 +2436,7 @@ let v3dTipAnchor = null;
 let v3dDescribedAnchor = null;
 let v3dTipPrevDescribedBy = null;
 let v3dTipTimer = null;
+let v3dTipHideTimer = null;
 let v3dTipVisible = false;
 let v3dLastPointerDownAt = 0;
 
@@ -2446,9 +2448,19 @@ function stashV3dTitle(el) {
   el.removeAttribute("title");
   const trimmed = raw ? raw.trim() : "";
   const isAutoAria = el.getAttribute(V3D_AUTO_ARIA_LABEL_ATTR) === "1";
+  const isAutoTip = el.getAttribute("data-cgs-auto-tooltip") === "1";
   const hasVisibleText = (el.textContent || "").trim().length > 0;
   if (trimmed) {
     el.setAttribute("data-cgs-title", trimmed);
+    if (
+      isAutoTip ||
+      (!el.hasAttribute("data-tooltip") &&
+        !el.hasAttribute("data-tip") &&
+        !el.hasAttribute("data-tip-title"))
+    ) {
+      el.setAttribute("data-tooltip", trimmed);
+      el.setAttribute("data-cgs-auto-tooltip", "1");
+    }
     if (hasVisibleText) {
       if (isAutoAria) {
         el.removeAttribute("aria-label");
@@ -2464,6 +2476,10 @@ function stashV3dTitle(el) {
   } else {
     el.removeAttribute("data-cgs-title");
     el.removeAttribute("data-native-title");
+    if (isAutoTip) {
+      el.removeAttribute("data-tooltip");
+      el.removeAttribute("data-cgs-auto-tooltip");
+    }
     if (isAutoAria) {
       el.removeAttribute("aria-label");
       el.removeAttribute(V3D_AUTO_ARIA_LABEL_ATTR);
@@ -2483,7 +2499,8 @@ function stashV3dSubtree(node) {
     node.querySelectorAll("[title]").forEach(stashV3dTitle);
   }
 }
-stashV3dSubtree(document.body);
+const v3dObserveRoot = document.documentElement || document.body;
+stashV3dSubtree(v3dObserveRoot);
 
 const v3dTitleObserver = new MutationObserver((recs) => {
   for (const r of recs) {
@@ -2502,7 +2519,7 @@ const v3dTitleObserver = new MutationObserver((recs) => {
     }
   }
 });
-v3dTitleObserver.observe(document.body, {
+v3dTitleObserver.observe(v3dObserveRoot, {
   subtree: true,
   childList: true,
   attributes: true,
@@ -2531,11 +2548,31 @@ function unlinkV3dDescribedBy() {
   v3dTipPrevDescribedBy = null;
 }
 
+function clearV3dHideTimer() {
+  if (v3dTipHideTimer !== null) {
+    clearTimeout(v3dTipHideTimer);
+    v3dTipHideTimer = null;
+  }
+}
+
+function scheduleV3dHide(delayMs = 150) {
+  clearV3dHideTimer();
+  if (!v3dTipVisible) {
+    hideV3dTooltip();
+    return;
+  }
+  v3dTipHideTimer = setTimeout(() => {
+    v3dTipHideTimer = null;
+    hideV3dTooltip();
+  }, delayMs);
+}
+
 function hideV3dTooltip() {
   if (v3dTipTimer !== null) {
     clearTimeout(v3dTipTimer);
     v3dTipTimer = null;
   }
+  clearV3dHideTimer();
   unlinkV3dDescribedBy();
   v3dTipAnchor = null;
   if (v3dTipVisible) {
@@ -2631,8 +2668,15 @@ function scheduleV3dTooltip(anchor, delayMs) {
   }
 }
 
+document.addEventListener("pointerenter", (e) => {
+  if (e.target instanceof Element) stashV3dAncestors(e.target);
+}, true);
 document.addEventListener("pointerover", (e) => {
   if (e.pointerType === "touch") return;
+  if (e.target instanceof Node && v3dTipEl.contains(e.target)) {
+    clearV3dHideTimer();
+    return;
+  }
   if (e.target instanceof Element) stashV3dAncestors(e.target);
   const anchor = findV3dTooltipAnchor(e.target);
   if (!anchor) return;
@@ -2641,14 +2685,26 @@ document.addEventListener("pointerover", (e) => {
     hideV3dTooltip();
     return;
   }
-  if (anchor === v3dTipAnchor && (v3dTipVisible || v3dTipTimer !== null)) return;
+  if (anchor === v3dTipAnchor && (v3dTipVisible || v3dTipTimer !== null)) {
+    clearV3dHideTimer();
+    return;
+  }
+  clearV3dHideTimer();
   scheduleV3dTooltip(anchor, v3dSettings.tooltipDelayMs);
 }, true);
 document.addEventListener("pointerout", (e) => {
   if (!v3dTipAnchor) return;
-  if (e.relatedTarget instanceof Node && v3dTipAnchor.contains(e.relatedTarget)) return;
-  hideV3dTooltip();
+  if (e.relatedTarget instanceof Node) {
+    if (v3dTipAnchor.contains(e.relatedTarget) || v3dTipEl.contains(e.relatedTarget)) {
+      clearV3dHideTimer();
+      return;
+    }
+  }
+  scheduleV3dHide();
 }, true);
+if (document.documentElement) {
+  document.documentElement.addEventListener("pointerleave", hideV3dTooltip);
+}
 document.addEventListener("pointerdown", () => {
   v3dLastPointerDownAt = Date.now();
   hideV3dTooltip();
