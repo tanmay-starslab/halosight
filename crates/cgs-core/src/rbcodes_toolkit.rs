@@ -176,8 +176,7 @@ pub struct CustomSpectrumInput {
 }
 
 /// Request payload for `POST /api/toolkits/rbcodes/run` and `cgs rbcodes`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RbcodesToolkitRequest {
     /// Curated preset identifier (e.g., `cos_ovi_cgm`, `hires_mgii_outflow`, `uves_civ_highz`,
     /// `muse_mgii_downbarrel`, `jwst_hi_lya_highz`, or `custom`).
@@ -225,6 +224,105 @@ pub struct RbcodesToolkitRequest {
 impl Default for RbcodesToolkitRequest {
     fn default() -> Self {
         Self::from_preset("cos_ovi_cgm")
+    }
+}
+
+impl<'de> Deserialize<'de> for RbcodesToolkitRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawRbcodesToolkitRequest {
+            preset_id: Option<String>,
+            instrument: Option<InstrumentPreset>,
+            transition_name: Option<String>,
+            rest_wavelength_a: Option<f64>,
+            f_osc: Option<f64>,
+            gamma_s_inv: Option<f64>,
+            z_abs: Option<f64>,
+            continuum_basis: Option<ContinuumBasis>,
+            poly_order: Option<usize>,
+            sigma_clip_low: Option<f64>,
+            sigma_clip_high: Option<f64>,
+            max_clip_iters: Option<usize>,
+            v_min_kms: Option<f64>,
+            v_max_kms: Option<f64>,
+            slice_half_width_kms: Option<f64>,
+            snr: Option<f64>,
+            seed: Option<u64>,
+            components: Option<Vec<AbsorberComponent>>,
+            custom_spectrum: Option<CustomSpectrumInput>,
+            prefer_python_bridge: Option<bool>,
+        }
+
+        let raw = RawRbcodesToolkitRequest::deserialize(deserializer)?;
+        let mut req = match raw.preset_id.as_deref() {
+            Some(id) => {
+                let mut base = Self::from_preset(id);
+                base.preset_id = id.to_string();
+                base
+            }
+            None => Self::default(),
+        };
+        if let Some(v) = raw.instrument {
+            req.instrument = v;
+        }
+        if let Some(v) = raw.transition_name {
+            req.transition_name = v;
+        }
+        if let Some(v) = raw.rest_wavelength_a {
+            req.rest_wavelength_a = v;
+        }
+        if let Some(v) = raw.f_osc {
+            req.f_osc = v;
+        }
+        if let Some(v) = raw.gamma_s_inv {
+            req.gamma_s_inv = v;
+        }
+        if let Some(v) = raw.z_abs {
+            req.z_abs = v;
+        }
+        if let Some(v) = raw.continuum_basis {
+            req.continuum_basis = v;
+        }
+        if let Some(v) = raw.poly_order {
+            req.poly_order = v;
+        }
+        if let Some(v) = raw.sigma_clip_low {
+            req.sigma_clip_low = v;
+        }
+        if let Some(v) = raw.sigma_clip_high {
+            req.sigma_clip_high = v;
+        }
+        if let Some(v) = raw.max_clip_iters {
+            req.max_clip_iters = v;
+        }
+        if let Some(v) = raw.v_min_kms {
+            req.v_min_kms = v;
+        }
+        if let Some(v) = raw.v_max_kms {
+            req.v_max_kms = v;
+        }
+        if let Some(v) = raw.slice_half_width_kms {
+            req.slice_half_width_kms = v;
+        }
+        if let Some(v) = raw.snr {
+            req.snr = v;
+        }
+        if let Some(v) = raw.seed {
+            req.seed = v;
+        }
+        if let Some(v) = raw.components {
+            req.components = v;
+        }
+        if let Some(v) = raw.custom_spectrum {
+            req.custom_spectrum = Some(v);
+        }
+        if let Some(v) = raw.prefer_python_bridge {
+            req.prefer_python_bridge = v;
+        }
+        Ok(req)
     }
 }
 
@@ -719,6 +817,76 @@ fn validate_request(req: &RbcodesToolkitRequest) -> Result<(), String> {
             }
             prev_w = w;
         }
+
+        // Ensure the requested integration window fits inside custom spectrum coverage
+        // and leaves enough continuum pixels outside the window for polynomial fitting.
+        let lam_center = req.rest_wavelength_a * (1.0 + req.z_abs);
+        let v_first = C_KMS * (spec.wavelength_obs_a[0] - lam_center) / lam_center;
+        let v_last = C_KMS * (spec.wavelength_obs_a[n - 1] - lam_center) / lam_center;
+        if req.v_min_kms < v_first || req.v_max_kms > v_last {
+            return Err(format!(
+                "velocity window [{:.1}, {:.1}] km/s exceeds custom spectrum coverage [{:.1}, {:.1}] km/s",
+                req.v_min_kms, req.v_max_kms, v_first, v_last
+            ));
+        }
+        let mut n_in_win = 0usize;
+        let mut n_out_win = 0usize;
+        for &w in &spec.wavelength_obs_a {
+            let v = C_KMS * (w - lam_center) / lam_center;
+            if v >= req.v_min_kms && v <= req.v_max_kms {
+                n_in_win += 1;
+            } else {
+                n_out_win += 1;
+            }
+        }
+        if n_in_win < 2 {
+            return Err(
+                "velocity window must contain at least 2 pixels of custom_spectrum".to_string(),
+            );
+        }
+        let min_cont_pixels = req.poly_order + 2;
+        if n_out_win < min_cont_pixels {
+            return Err(format!(
+                "custom_spectrum must leave at least {min_cont_pixels} continuum pixels outside [v_min_kms, v_max_kms] for poly_order={} (found {n_out_win})",
+                req.poly_order
+            ));
+        }
+    } else {
+        // Synthetic spectrum spans [-slice_half_width_kms, +slice_half_width_kms].
+        // Require the integration window to fit strictly inside coverage and leave
+        // sufficient continuum pixels outside the absorption window.
+        let half_w = req.slice_half_width_kms;
+        if req.v_min_kms <= -half_w || req.v_max_kms >= half_w {
+            return Err(format!(
+                "velocity window [{:.1}, {:.1}] km/s must fit strictly inside synthetic slice coverage (-{:.1}, +{:.1}) km/s",
+                req.v_min_kms, req.v_max_kms, half_w, half_w
+            ));
+        }
+        let dv = req.instrument.pixel_kms();
+        let n_pix = (((2.0 * half_w) / dv).round() as usize).clamp(80, 1200);
+        let step_v = (2.0 * half_w) / (n_pix - 1) as f64;
+        let mut n_in_win = 0usize;
+        let mut n_out_win = 0usize;
+        for i in 0..n_pix {
+            let v = -half_w + i as f64 * step_v;
+            if v >= req.v_min_kms && v <= req.v_max_kms {
+                n_in_win += 1;
+            } else {
+                n_out_win += 1;
+            }
+        }
+        if n_in_win < 2 {
+            return Err(
+                "velocity window must span at least 2 synthetic pixels".to_string(),
+            );
+        }
+        let min_cont_pixels = req.poly_order + 2;
+        if n_out_win < min_cont_pixels {
+            return Err(format!(
+                "synthetic slice must leave at least {min_cont_pixels} continuum pixels outside [v_min_kms, v_max_kms] for poly_order={} (found {n_out_win})",
+                req.poly_order
+            ));
+        }
     }
 
     Ok(())
@@ -756,28 +924,9 @@ impl Rng {
     }
 }
 
-/// Fast Voigt-Hjerting function `H(a, u)` using Humlicek / Tepper-Garcia (2006) rational approximation.
+/// Exact Voigt-Hjerting function `H(a, u)` backed by HaloSight's 40-term FP64 Weideman Faddeeva evaluator.
 fn voigt_hjerting(a: f64, u: f64) -> f64 {
-    let u2 = u * u;
-    let exp_neg_u2 = (-u2).exp();
-    if a < 1e-6 {
-        return exp_neg_u2;
-    }
-    // Tepper-Garcia (2006) approximation accurate to <1e-4 for small damping a,
-    // smoothly transitioning to Lorentzian wing a / (sqrt(pi) * (u^2 + a^2)) for large |u|.
-    if u2 > 25.0 {
-        return a / (PI.sqrt() * (u2 + a * a));
-    }
-    let z = (u2 - 0.855) / (u2 + 3.42);
-    let q = if z <= 0.0 {
-        0.0
-    } else {
-        z * (1.0 + 21.0 / u2) * (a / (PI * (u2 + 1.0)))
-            * (0.1117 + z * (4.421 + z * (-9.207 + 5.674 * z)))
-    };
-    let h = exp_neg_u2 - (2.0 * a / PI.sqrt()) * (1.0 - 2.0 * u2) * exp_neg_u2 * 0.0 + q;
-    let wing = a / (PI.sqrt() * (u2 + a * a + 0.5));
-    (h.max(0.0) + if u2 > 9.0 { wing * 0.5 } else { 0.0 }).max(0.0)
+    crate::voigt::faddeeva_voigt_h(a.max(0.0), u).max(0.0)
 }
 
 /// Convolve 1D flux profile with a Gaussian instrumental LSF of given `fwhm_kms`.
@@ -1233,11 +1382,8 @@ fn measure_ew_aodm_kinematics(
     let total_tau = running;
 
     let interp_percentile = |frac: f64| -> f64 {
-        if win_indices.is_empty() {
+        if win_indices.is_empty() || total_tau <= 1e-12 {
             return 0.5 * (v_min_kms + v_max_kms);
-        }
-        if total_tau <= 1e-12 {
-            return v_min_kms + frac * (v_max_kms - v_min_kms);
         }
         let target = frac * total_tau;
         for k in 0..cum_tau.len() {
@@ -1333,12 +1479,53 @@ fn measure_ew_aodm_kinematics(
     (measurements, tau_a_profile, n_a_profile)
 }
 
-/// Generate a canonical reproducible `run_rbcodes.py` script for `rongmon/rbcodes`.
+fn format_py_float_array(values: &[f64], precision: usize) -> String {
+    let mut out = String::from("np.array([\n");
+    for (idx, &v) in values.iter().enumerate() {
+        if idx % 8 == 0 {
+            out.push_str("    ");
+        }
+        let clean = sanitize_finite(v, 0.0);
+        out.push_str(&format!("{clean:.precision$}"));
+        if idx + 1 < values.len() {
+            out.push_str(", ");
+        }
+        if idx % 8 == 7 || idx + 1 == values.len() {
+            out.push('\n');
+        }
+    }
+    out.push_str("], dtype=float)");
+    out
+}
+
+/// Generate a canonical reproducible `run_rbcodes.py` script for `rongmon/rbcodes`
+/// populated with the exact analyzed spectrum (synthetic or user-supplied).
 pub fn generate_run_rbcodes_py(req: &RbcodesToolkitRequest) -> String {
+    let (wave, flux, error) = if let Some(custom) = &req.custom_spectrum {
+        (
+            custom.wavelength_obs_a.clone(),
+            custom.flux.clone(),
+            custom.error.clone(),
+        )
+    } else {
+        generate_synthetic_spectrum(req)
+    };
+    generate_run_rbcodes_py_with_spectrum(req, &wave, &flux, &error)
+}
+
+fn generate_run_rbcodes_py_with_spectrum(
+    req: &RbcodesToolkitRequest,
+    wave: &[f64],
+    raw_flux: &[f64],
+    raw_error: &[f64],
+) -> String {
     let basis_name = match req.continuum_basis {
         ContinuumBasis::Legendre => "legendre",
         ContinuumBasis::Chebyshev => "chebyshev",
     };
+    let wave_py = format_py_float_array(wave, 5);
+    let flux_py = format_py_float_array(raw_flux, 6);
+    let err_py = format_py_float_array(raw_error, 6);
     format!(
         r#"#!/usr/bin/env python3
 """Canonical rongmon/rbcodes CGM Absorption-Line Spectroscopy Script.
@@ -1351,12 +1538,12 @@ Transition: {trans} (lambda_0 = {lam:.4} A, f_osc = {fosc:.5}, z_abs = {z:.5})
 import numpy as np
 from rbcodes.GUIs.rb_spec import rb_spec
 
-# 1. Load your observed 1D spectrum (wavelength [A], flux, error)
-# Replace with your FITS/ASCII spectrum file or XSpectrum1D loader:
+# 1. Exact analyzed 1D spectrum (observed wavelength [A], flux, 1-sigma error)
+# To analyze your own FITS/ASCII spectrum instead, replace with:
 #   spec = rb_spec.from_file("spectrum.fits", filetype="fits")
-wave = np.linspace({w_lo:.4}, {w_hi:.4}, 400)
-flux = np.ones_like(wave)
-error = np.full_like(wave, 1.0 / {snr:.1})
+wave = {wave_py}
+flux = {flux_py}
+error = {err_py}
 
 spec = rb_spec.from_data(wave, flux, error)
 
@@ -1398,9 +1585,9 @@ print(f"v_90      = {{getattr(spec, 'v90', np.nan):.1f}} km/s")
         lam = req.rest_wavelength_a,
         fosc = req.f_osc,
         z = req.z_abs,
-        w_lo = req.rest_wavelength_a * (1.0 + req.z_abs) * (1.0 - req.slice_half_width_kms / C_KMS),
-        w_hi = req.rest_wavelength_a * (1.0 + req.z_abs) * (1.0 + req.slice_half_width_kms / C_KMS),
-        snr = req.snr,
+        wave_py = wave_py,
+        flux_py = flux_py,
+        err_py = err_py,
         half_w = req.slice_half_width_kms,
         basis = basis_name,
         order = req.poly_order,
@@ -1547,6 +1734,126 @@ print(json.dumps({
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct PythonRbcodesBridgeOutput {
+    ew_rest_a: f64,
+    ew_rest_err_a: f64,
+    log_n_aodm: f64,
+    log_n_aodm_err: f64,
+    v_centroid_kms: Option<f64>,
+    v_90_kms: Option<f64>,
+}
+
+/// Attempt to execute the local Python `rbcodes` bridge on the exact analyzed spectrum.
+/// Returns `Some(output)` only when `rbcodes` runs cleanly and produces finite measurements.
+fn try_run_python_rbcodes_bridge(
+    req: &RbcodesToolkitRequest,
+    wave: &[f64],
+    raw_flux: &[f64],
+    raw_error: &[f64],
+) -> Option<PythonRbcodesBridgeOutput> {
+    let payload = serde_json::json!({
+        "wave": wave,
+        "flux": raw_flux,
+        "error": raw_error,
+        "z_abs": req.z_abs,
+        "rest_wavelength_a": req.rest_wavelength_a,
+        "f_osc": req.f_osc,
+        "v_min_kms": req.v_min_kms,
+        "v_max_kms": req.v_max_kms,
+        "slice_half_width_kms": req.slice_half_width_kms,
+        "poly_order": req.poly_order,
+        "is_legendre": req.continuum_basis == ContinuumBasis::Legendre,
+    });
+    let payload_bytes = serde_json::to_vec(&payload).ok()?;
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "cgs-rbcodes-bridge-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::write(&tmp_path, payload_bytes).ok()?;
+
+    let bridge_script = r#"
+import json, math, sys
+import numpy as np
+from rbcodes.GUIs.rb_spec import rb_spec
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    cfg = json.load(fh)
+
+spec = rb_spec.from_data(
+    np.asarray(cfg["wave"], dtype=float),
+    np.asarray(cfg["flux"], dtype=float),
+    np.asarray(cfg["error"], dtype=float),
+)
+spec.shift_spec(float(cfg["z_abs"]))
+spec.slice_spec(
+    float(cfg["rest_wavelength_a"]),
+    -float(cfg["slice_half_width_kms"]),
+    float(cfg["slice_half_width_kms"]),
+    use_vel=True,
+)
+spec.fit_continuum(
+    mask=[float(cfg["v_min_kms"]), float(cfg["v_max_kms"])],
+    order=int(cfg["poly_order"]),
+    use_weights=True,
+    legendre=bool(cfg["is_legendre"]),
+)
+spec.compute_EW(
+    float(cfg["rest_wavelength_a"]),
+    vmin=float(cfg["v_min_kms"]),
+    vmax=float(cfg["v_max_kms"]),
+    f0=float(cfg["f_osc"]),
+    SNR=True,
+)
+def opt_finite(val):
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except Exception:
+        return None
+
+out = {
+    "ew_rest_a": float(spec.W),
+    "ew_rest_err_a": float(spec.W_e),
+    "log_n_aodm": float(spec.logN),
+    "log_n_aodm_err": float(spec.logN_e),
+    "v_centroid_kms": opt_finite(getattr(spec, "vel_centroid", None)),
+    "v_90_kms": opt_finite(getattr(spec, "v90", None)),
+}
+print(json.dumps(out))
+"#;
+
+    let mut cmd = Command::new("python3");
+    cmd.args(["-c", bridge_script]).arg(&tmp_path);
+
+    let probed = crate::subprocess_probe::run_bounded_command_timeout(
+        &mut cmd,
+        Duration::from_secs(15),
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDERR_BYTES,
+    );
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let output = probed.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let parsed: PythonRbcodesBridgeOutput = serde_json::from_slice(&output.stdout).ok()?;
+    if !parsed.ew_rest_a.is_finite()
+        || !parsed.ew_rest_err_a.is_finite()
+        || !parsed.log_n_aodm.is_finite()
+        || !parsed.log_n_aodm_err.is_finite()
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
 /// Run the Dual-Engine rbcodes CGM spectroscopy toolkit.
 ///
 /// Validates all inputs strictly, runs Legendre/Chebyshev sigma-clipped continuum fitting,
@@ -1595,7 +1902,7 @@ pub fn run_rbcodes_toolkit(req: &RbcodesToolkitRequest) -> Result<RbcodesToolkit
         .map(|(&e, &c)| sanitize_finite((e / c.max(1e-6)).max(1e-5), 0.05))
         .collect();
 
-    let (measurements, tau_a_profile, n_a_profile) = measure_ew_aodm_kinematics(
+    let (mut measurements, tau_a_profile, n_a_profile) = measure_ew_aodm_kinematics(
         &velocity_kms,
         &normalized_flux,
         &normalized_error,
@@ -1606,12 +1913,34 @@ pub fn run_rbcodes_toolkit(req: &RbcodesToolkitRequest) -> Result<RbcodesToolkit
         req.v_max_kms,
     );
 
-    let engine_used = if req.prefer_python_bridge && detect_local_rbcodes_bridge().rbcodes_installed
-    {
-        "native_rust_rbcodes_verified_bridge_available".to_string()
-    } else {
-        "native_rust_rbcodes".to_string()
-    };
+    let mut engine_used = "native_rust_rbcodes".to_string();
+    if req.prefer_python_bridge && detect_local_rbcodes_bridge().rbcodes_installed {
+        if let Some(py_out) = try_run_python_rbcodes_bridge(req, &wave, &raw_flux, &raw_error) {
+            measurements.ew_rest_a = sanitize_finite(py_out.ew_rest_a, measurements.ew_rest_a);
+            measurements.ew_rest_err_a =
+                sanitize_finite(py_out.ew_rest_err_a.abs(), measurements.ew_rest_err_a);
+            measurements.ew_rest_ma = measurements.ew_rest_a * 1_000.0;
+            measurements.ew_rest_err_ma = measurements.ew_rest_err_a * 1_000.0;
+            measurements.ew_rest_3sigma_ma = 3.0 * measurements.ew_rest_err_ma;
+            measurements.ew_snr = if measurements.ew_rest_err_a > 1e-12 {
+                measurements.ew_rest_a / measurements.ew_rest_err_a
+            } else {
+                0.0
+            };
+            measurements.log_n_aodm = sanitize_finite(py_out.log_n_aodm, measurements.log_n_aodm);
+            measurements.log_n_aodm_err =
+                sanitize_finite(py_out.log_n_aodm_err.abs(), measurements.log_n_aodm_err);
+            if let Some(vc) = py_out.v_centroid_kms {
+                measurements.v_centroid_kms = sanitize_finite(vc, measurements.v_centroid_kms);
+            }
+            if let Some(v90) = py_out.v_90_kms {
+                measurements.v_90_kms = sanitize_finite(v90.max(0.0), measurements.v_90_kms);
+            }
+            engine_used = "python_rbcodes_bridge".to_string();
+        }
+    }
+
+    let run_rbcodes_py = generate_run_rbcodes_py_with_spectrum(req, &wave, &raw_flux, &raw_error);
 
     Ok(RbcodesToolkitResult {
         preset_id: req.preset_id.clone(),
@@ -1635,7 +1964,7 @@ pub fn run_rbcodes_toolkit(req: &RbcodesToolkitRequest) -> Result<RbcodesToolkit
         continuum_mask,
         tau_a_profile,
         n_a_profile,
-        run_rbcodes_py: generate_run_rbcodes_py(req),
+        run_rbcodes_py,
         bibtex: rbcodes_bibtex(),
     })
 }
@@ -1787,5 +2116,92 @@ mod tests {
             ..Default::default()
         };
         assert!(run_rbcodes_toolkit(&bad_order).is_err());
+
+        // Window outside synthetic slice coverage must be rejected
+        let bad_cov = RbcodesToolkitRequest {
+            v_min_kms: -5_000.0,
+            v_max_kms: 5_000.0,
+            ..Default::default()
+        };
+        assert!(run_rbcodes_toolkit(&bad_cov).is_err());
+    }
+
+    #[test]
+    fn partial_json_deserialization_inherits_selected_preset_defaults() {
+        let req: RbcodesToolkitRequest = serde_json::from_str(
+            r#"{"preset_id": "hires_mgii_outflow", "continuum_basis": "chebyshev"}"#,
+        )
+        .expect("partial JSON should deserialize");
+        let expected = RbcodesToolkitRequest::from_preset("hires_mgii_outflow");
+        assert_eq!(req.preset_id, "hires_mgii_outflow");
+        assert_eq!(req.instrument, InstrumentPreset::Hires);
+        assert_eq!(req.transition_name, expected.transition_name);
+        assert!((req.rest_wavelength_a - expected.rest_wavelength_a).abs() < 1e-6);
+        assert!((req.z_abs - expected.z_abs).abs() < 1e-6);
+        assert_eq!(req.components.len(), expected.components.len());
+        assert_eq!(req.continuum_basis, ContinuumBasis::Chebyshev);
+    }
+
+    #[test]
+    fn flat_custom_spectrum_returns_zero_kinematic_width_and_embeds_spectrum_in_script() {
+        let rest_lam = 1548.204;
+        let z = 1.0;
+        let center = rest_lam * (1.0 + z);
+        let n = 80;
+        let mut wave = Vec::with_capacity(n);
+        let mut flux = Vec::with_capacity(n);
+        let mut err = Vec::with_capacity(n);
+        for i in 0..n {
+            let v = -400.0 + (i as f64) * 10.0;
+            wave.push(center * (1.0 + v / C_KMS));
+            flux.push(1.0);
+            err.push(0.05);
+        }
+        let req = RbcodesToolkitRequest {
+            preset_id: "custom".to_string(),
+            transition_name: "C IV 1548.20".to_string(),
+            rest_wavelength_a: rest_lam,
+            f_osc: 0.1899,
+            z_abs: z,
+            poly_order: 1,
+            v_min_kms: -150.0,
+            v_max_kms: 150.0,
+            custom_spectrum: Some(CustomSpectrumInput {
+                wavelength_obs_a: wave,
+                flux,
+                error: err,
+            }),
+            ..RbcodesToolkitRequest::default()
+        };
+        let res = run_rbcodes_toolkit(&req).expect("flat custom spectrum should succeed");
+        assert!(
+            res.measurements.v_90_kms.abs() < 1e-9,
+            "expected zero v_90 for flat spectrum, got {}",
+            res.measurements.v_90_kms
+        );
+        assert!(res.measurements.v_dispersion_kms.abs() < 1e-9);
+        assert!(res.measurements.v_asymmetry.abs() < 1e-9);
+
+        // Verify exported script embeds actual analyzed spectrum (not np.ones_like)
+        let cos_res = run_rbcodes_toolkit(&RbcodesToolkitRequest::default()).unwrap();
+        assert!(!cos_res.run_rbcodes_py.contains("np.ones_like(wave)"));
+        assert!(cos_res.run_rbcodes_py.contains("flux = np.array(["));
+    }
+
+    #[test]
+    fn damped_voigt_hjerting_uses_accurate_faddeeva_evaluator() {
+        // Exact erfc(1) * exp(1) = 0.427583576... for H(a=1.0, u=0.0)
+        let h_damped = voigt_hjerting(1.0, 0.0);
+        assert!(
+            (h_damped - 0.427_583_576).abs() < 1e-4,
+            "expected H(1.0, 0.0) ~ 0.42758, got {h_damped}"
+        );
+        // Never relabels native output as verified bridge available
+        let req = RbcodesToolkitRequest {
+            prefer_python_bridge: true,
+            ..Default::default()
+        };
+        let res = run_rbcodes_toolkit(&req).expect("run with prefer_python_bridge should succeed");
+        assert_ne!(res.engine_used, "native_rust_rbcodes_verified_bridge_available");
     }
 }

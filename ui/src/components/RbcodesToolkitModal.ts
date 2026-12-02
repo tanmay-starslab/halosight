@@ -633,7 +633,7 @@ function ensureStyles(): void {
   border-radius: 8px;
   background: #060b16;
   color: #e2e8f0;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-mono);
   font-size: 11.5px;
   line-height: 1.45;
   overflow: auto;
