@@ -208,8 +208,29 @@ struct PolytropeSegment {
     rho_min: f64,
     p_min: f64,
     k_cgs: f64,
+    inv_k_cgs: f64,
     gamma: f64,
+    inv_gamma: f64,
+    inv_gamma_m1: f64,
     a_const: f64,
+    one_plus_a_c2: f64,
+}
+
+impl PolytropeSegment {
+    #[inline]
+    fn new(rho_min: f64, p_min: f64, k_cgs: f64, gamma: f64, a_const: f64) -> Self {
+        Self {
+            rho_min,
+            p_min,
+            k_cgs,
+            inv_k_cgs: 1.0 / k_cgs,
+            gamma,
+            inv_gamma: 1.0 / gamma,
+            inv_gamma_m1: 1.0 / (gamma - 1.0),
+            a_const,
+            one_plus_a_c2: (1.0 + a_const) * C2_CGS,
+        }
+    }
 }
 
 /// Complete continuous 7-segment (4 SLy crust + 3 core) piecewise-polytrope EoS.
@@ -250,13 +271,9 @@ impl PiecewisePolytropeEos {
             } else {
                 prev_eps_over_rhoc2 - 1.0 - (p_min / ((gamma - 1.0) * rho_min * C2_CGS))
             };
-            segments.push(PolytropeSegment {
-                rho_min,
-                p_min,
-                k_cgs,
-                gamma,
-                a_const,
-            });
+            segments.push(PolytropeSegment::new(
+                rho_min, p_min, k_cgs, gamma, a_const,
+            ));
             if i < 3 {
                 let rho_next = crust_rho_trans[i + 1];
                 let p_next = k_cgs * rho_next.powf(gamma);
@@ -288,38 +305,20 @@ impl PiecewisePolytropeEos {
             (1.0 + last_crust.a_const) + (last_crust.k_cgs * rho_0.powf(last_crust.gamma))
                 / ((last_crust.gamma - 1.0) * rho_0 * C2_CGS);
         let a1 = eps0_over_rhoc2 - 1.0 - p0 / ((g1 - 1.0) * rho_0 * C2_CGS);
-        segments.push(PolytropeSegment {
-            rho_min: rho_0,
-            p_min: p0,
-            k_cgs: k1,
-            gamma: g1,
-            a_const: a1,
-        });
+        segments.push(PolytropeSegment::new(rho_0, p0, k1, g1, a1));
 
         // Core segment 2 (rho_1 <= rho < rho_2)
         let k2 = p1 / READ_RHO1_CGS.powf(g2);
         let eps1_over_rhoc2 = (1.0 + a1) + p1 / ((g1 - 1.0) * READ_RHO1_CGS * C2_CGS);
         let a2 = eps1_over_rhoc2 - 1.0 - p1 / ((g2 - 1.0) * READ_RHO1_CGS * C2_CGS);
-        segments.push(PolytropeSegment {
-            rho_min: READ_RHO1_CGS,
-            p_min: p1,
-            k_cgs: k2,
-            gamma: g2,
-            a_const: a2,
-        });
+        segments.push(PolytropeSegment::new(READ_RHO1_CGS, p1, k2, g2, a2));
 
         // Core segment 3 (rho >= rho_2)
         let p2 = k2 * READ_RHO2_CGS.powf(g2);
         let k3 = p2 / READ_RHO2_CGS.powf(g3);
         let eps2_over_rhoc2 = (1.0 + a2) + p2 / ((g2 - 1.0) * READ_RHO2_CGS * C2_CGS);
         let a3 = eps2_over_rhoc2 - 1.0 - p2 / ((g3 - 1.0) * READ_RHO2_CGS * C2_CGS);
-        segments.push(PolytropeSegment {
-            rho_min: READ_RHO2_CGS,
-            p_min: p2,
-            k_cgs: k3,
-            gamma: g3,
-            a_const: a3,
-        });
+        segments.push(PolytropeSegment::new(READ_RHO2_CGS, p2, k3, g3, a3));
 
         Self {
             preset,
@@ -368,18 +367,19 @@ impl PiecewisePolytropeEos {
         }
         let seg = self.segment_for_rho(rho_cgs);
         let p = seg.k_cgs * rho_cgs.powf(seg.gamma);
-        (1.0 + seg.a_const) * rho_cgs * C2_CGS + p / (seg.gamma - 1.0)
+        seg.one_plus_a_c2 * rho_cgs + p * seg.inv_gamma_m1
     }
 
     /// Rest-mass density rho(P) [g cm^-3], energy density epsilon(P) [dyne cm^-2],
     /// and relativistic adiabatic sound speed squared c_s^2 / c^2 = dP / depsilon.
+    #[inline]
     pub fn state_from_pressure_cgs(&self, p_cgs: f64) -> (f64, f64, f64) {
         if !p_cgs.is_finite() || p_cgs <= 0.0 {
             return (0.0, 0.0, 0.0);
         }
         let seg = self.segment_for_pressure(p_cgs);
-        let rho = (p_cgs / seg.k_cgs).powf(1.0 / seg.gamma);
-        let eps = (1.0 + seg.a_const) * rho * C2_CGS + p_cgs / (seg.gamma - 1.0);
+        let rho = (p_cgs * seg.inv_k_cgs).powf(seg.inv_gamma);
+        let eps = seg.one_plus_a_c2 * rho + p_cgs * seg.inv_gamma_m1;
         let cs2 = if eps + p_cgs > 0.0 {
             (seg.gamma * p_cgs) / (eps + p_cgs)
         } else {
@@ -395,7 +395,7 @@ impl PiecewisePolytropeEos {
         }
         let seg = self.segment_for_rho(rho_cgs);
         let p = seg.k_cgs * rho_cgs.powf(seg.gamma);
-        let eps = (1.0 + seg.a_const) * rho_cgs * C2_CGS + p / (seg.gamma - 1.0);
+        let eps = seg.one_plus_a_c2 * rho_cgs + p * seg.inv_gamma_m1;
         if eps + p > 0.0 {
             (seg.gamma * p) / (eps + p)
         } else {
@@ -1847,24 +1847,34 @@ pub fn analyze_neutron_star(req: &NeutronStarRequest) -> NeutronStarResult {
     let (target_star, interior_profile) =
         solve_target_mass_star(&active_eos, &mr_sequence, target_m);
 
-    // Compute comparison curves & scorecard across all 5 canonical (unscaled) EoS presets
-    let mut comparison_eos = Vec::with_capacity(EosPreset::ALL.len());
-    let mut scorecard = Vec::with_capacity(EosPreset::ALL.len());
-    for preset in EosPreset::ALL {
-        let spec = preset.spec();
-        let eos_i = PiecewisePolytropeEos::from_preset(preset, 1.0);
-        let branch_i = compute_mr_sequence(&eos_i, 30);
-        let row_i = evaluate_eos_scorecard(&spec.id, &spec.name, &spec.family, &branch_i);
-        comparison_eos.push(EosComparisonCurve {
-            preset_id: spec.id,
-            preset_name: spec.name,
-            m_tov_msun: row_i.m_tov_msun,
-            r_14_km: row_i.r_14_km,
-            lambda_14: row_i.lambda_14,
-            points: branch_i,
-        });
-        scorecard.push(row_i);
-    }
+    // Cached comparison curves & scorecard across all 5 canonical (unscaled) EoS presets.
+    // These depend only on the fixed Read et al. (2009) preset parameters at scale = 1.0.
+    static CANONICAL_EOS_CACHE: std::sync::OnceLock<(
+        Vec<EosComparisonCurve>,
+        Vec<EosScorecardRow>,
+    )> = std::sync::OnceLock::new();
+    let (comparison_eos, scorecard) = CANONICAL_EOS_CACHE
+        .get_or_init(|| {
+            let mut curves = Vec::with_capacity(EosPreset::ALL.len());
+            let mut rows = Vec::with_capacity(EosPreset::ALL.len());
+            for preset in EosPreset::ALL {
+                let spec = preset.spec();
+                let eos_i = PiecewisePolytropeEos::from_preset(preset, 1.0);
+                let branch_i = compute_mr_sequence(&eos_i, 30);
+                let row_i = evaluate_eos_scorecard(&spec.id, &spec.name, &spec.family, &branch_i);
+                curves.push(EosComparisonCurve {
+                    preset_id: spec.id,
+                    preset_name: spec.name,
+                    m_tov_msun: row_i.m_tov_msun,
+                    r_14_km: row_i.r_14_km,
+                    lambda_14: row_i.lambda_14,
+                    points: branch_i,
+                });
+                rows.push(row_i);
+            }
+            (curves, rows)
+        })
+        .clone();
 
     let active_spec = req.eos_preset.spec();
     let active_name = if (scale - 1.0).abs() > 1.0e-3 {
@@ -2295,5 +2305,43 @@ mod tests {
             .interior_profile
             .iter()
             .all(|p| p.enclosed_mass_msun.is_finite()));
+    }
+
+    #[test]
+    fn test_polytrope_precomp_reciprocals_and_canonical_cache_parity() {
+        let eos = PiecewisePolytropeEos::from_preset(EosPreset::Ap4, 1.0);
+        for &rho in &[1.0e11, 5.0e13, 3.0e14, 1.2e15] {
+            let p = eos.pressure_from_rho(rho);
+            let (rho_back, eps_back, cs2_back) = eos.state_from_pressure_cgs(p);
+            let eps_ref = eos.energy_density_from_rho(rho);
+            let cs2_ref = eos.cs2_from_rho(rho);
+            assert!((rho_back - rho).abs() / rho < 1.0e-11);
+            assert!((eps_back - eps_ref).abs() / eps_ref < 1.0e-11);
+            assert!((cs2_back - cs2_ref).abs() < 1.0e-11);
+        }
+
+        let r1 = analyze_neutron_star(&NeutronStarRequest {
+            eos_preset: EosPreset::Sly4,
+            stiffness_scale: 1.0,
+            target_mass_msun: 1.4,
+            pulsar_id: "crab".to_string(),
+            dm_pc_cm3: 56.7,
+            pulse_width_ms: 3.0,
+        });
+        let r2 = analyze_neutron_star(&NeutronStarRequest {
+            eos_preset: EosPreset::Mpa1,
+            stiffness_scale: 1.1,
+            target_mass_msun: 1.6,
+            pulsar_id: "crab".to_string(),
+            dm_pc_cm3: 56.7,
+            pulse_width_ms: 3.0,
+        });
+        assert_eq!(r1.comparison_eos.len(), EosPreset::ALL.len());
+        assert_eq!(r2.comparison_eos.len(), EosPreset::ALL.len());
+        for (a, b) in r1.comparison_eos.iter().zip(r2.comparison_eos.iter()) {
+            assert_eq!(a.preset_id, b.preset_id);
+            assert!((a.m_tov_msun - b.m_tov_msun).abs() < 1.0e-15);
+            assert!((a.r_14_km - b.r_14_km).abs() < 1.0e-15);
+        }
     }
 }
