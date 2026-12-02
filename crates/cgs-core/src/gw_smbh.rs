@@ -768,7 +768,11 @@ pub fn lvk_sn_hz_inv(freq_hz: f64) -> f64 {
     s0 * (base.max(1.0) + seismic)
 }
 
-/// LVK characteristic noise strain $h_n^{\rm LVK}(f) = \sqrt{f S_n^{\rm LVK}(f)}$.
+/// LVK raw one-sided detector characteristic noise strain
+/// $h_n^{\rm LVK,raw}(f) = \sqrt{f S_h^{\rm LVK}(f)}$.
+///
+/// For sky- and inclination-averaged sensitivity with an L-shaped interferometer,
+/// multiply by $\sqrt{5}$: $h_n^{\rm LVK,eff}(f) = \sqrt{5\,f S_h^{\rm LVK}(f)}$.
 pub fn lvk_hn(freq_hz: f64) -> f64 {
     let sn = lvk_sn_hz_inv(freq_hz);
     if sn.is_finite() {
@@ -1367,8 +1371,14 @@ pub fn analyze_gw_smbh_binary(req: &GwSmbhAnalysisRequest) -> GwSmbhAnalysisResu
             if v.is_finite() { Some(v) } else { None }
         };
         let hn_lvk = {
+            // Sky- and inclination-averaged LVK characteristic noise strain
+            // sqrt(5 * f * S_h^LVK(f)), consistent with sky-averaged `lisa_hn(f)` and `snr_lvk`.
             let v = lvk_hn(f);
-            if v.is_finite() { Some(v) } else { None }
+            if v.is_finite() {
+                Some(5.0_f64.sqrt() * v)
+            } else {
+                None
+            }
         };
         let hc_sgwb = if (1.5e-9..=4.0e-7).contains(&f) {
             Some(sgwb_hc(f, sgwb_a_yr))
@@ -2304,6 +2314,24 @@ mod tests {
             "GW150914 LVK SNR ({:.4}) must match sky-averaged raw_snr/sqrt(5) ({:.4}), rel={rel:.3e}",
             res.snr_lvk,
             expected_sky_avg_snr
+        );
+
+        let mut checked_lvk_pts = 0usize;
+        for pt in &res.strain_curve {
+            if let Some(hn) = pt.h_n_lvk {
+                let expected_hn = 5.0_f64.sqrt() * lvk_hn(pt.freq_hz);
+                let rel_hn = (hn - expected_hn).abs() / expected_hn.max(1e-30);
+                assert!(
+                    rel_hn < 1e-12,
+                    "strain_curve.h_n_lvk at f={:.3} Hz ({hn:.4e}) must equal sky-averaged sqrt(5)*lvk_hn ({expected_hn:.4e})",
+                    pt.freq_hz
+                );
+                checked_lvk_pts += 1;
+            }
+        }
+        assert!(
+            checked_lvk_pts > 10,
+            "Expected >10 finite LVK strain_curve points, got {checked_lvk_pts}"
         );
     }
 }
