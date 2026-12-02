@@ -1603,16 +1603,22 @@ print(json.dumps({"mesa_reader": ver}))"#;
 /// and a bounded 3-second subprocess timeout.
 pub fn detect_mesa_bridge() -> MesaBridgeStatus {
     let lock = MESA_BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < BRIDGE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let fresh = probe_mesa_bridge_uncached();
     let mut guard = match lock.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
-    if let Some((ts, ref cached)) = *guard {
-        if ts.elapsed() < BRIDGE_CACHE_TTL {
-            return cached.clone();
-        }
-    }
-    let fresh = probe_mesa_bridge_uncached();
     *guard = Some((Instant::now(), fresh.clone()));
     fresh
 }

@@ -76,10 +76,12 @@ describe('RockstarToolkitModal helpers and registration invariants', () => {
       assert.ok(!/\$[^$]+\$/.test(call), `Raw LaTeX found in canvas fillText(): ${call}`);
     }
 
-    // Backdrop z-index must stay <= 100 so .cgs-toast (z-index: 160) is never occluded
-    const zMatch = modalSrc.match(/\.rockstar-tk-backdrop\s*\{[\s\S]*?z-index:\s*(\d+)/);
-    assert.ok(zMatch, '.rockstar-tk-backdrop z-index rule not found');
-    assert.ok(Number(zMatch[1]) <= 100, `Expected backdrop z-index <= 100, got ${zMatch[1]}`);
+    // Backdrop z-index must use the unified --z-modal token so Command Palette, DnD, and Toasts stack above it
+    assert.match(
+      modalSrc,
+      /\.rockstar-tk-backdrop\s*\{[\s\S]*?z-index:\s*var\(--z-modal(?:,\s*\d+)?\)/,
+      '.rockstar-tk-backdrop must use var(--z-modal)',
+    );
 
     // Keyboard accessibility, tablist ARIA, Dual-Engine badge, and XSS escaping
     assert.match(modalSrc, /:focus-visible/);

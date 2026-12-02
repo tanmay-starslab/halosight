@@ -308,6 +308,22 @@ pub fn nfw_concentration_c200(m200c_msun: f64, redshift: f64) -> f64 {
     c.clamp(3.0, 15.0)
 }
 
+/// Cancellation-free NFW enclosed mass function $f(u) = \ln(1 + u) - u / (1 + u)$.
+///
+/// Uses a 5-term Taylor series for $u < 10^{-3}$ to avoid catastrophic cancellation
+/// of the leading $O(u)$ terms at small radii.
+#[inline]
+pub(crate) fn nfw_mass_fn(u: f64) -> f64 {
+    if !u.is_finite() || u <= 0.0 {
+        return 0.0;
+    }
+    if u < 1.0e-3 {
+        u * u * (0.5 + u * (-2.0 / 3.0 + u * (0.75 + u * (-0.8 + u * (5.0 / 6.0)))))
+    } else {
+        u.ln_1p() - u / (1.0 + u)
+    }
+}
+
 /// NFW enclosed mass fraction $M_{\rm NFW}(<r) / M_{\rm NFW}(<R_{200c})$.
 #[inline]
 pub fn nfw_enclosed_fraction(r_kpc: f64, r200c_kpc: f64, c200: f64) -> f64 {
@@ -316,9 +332,8 @@ pub fn nfw_enclosed_fraction(r_kpc: f64, r200c_kpc: f64, c200: f64) -> f64 {
     }
     let rs = r200c_kpc / c200.max(1.0);
     let x = r_kpc / rs;
-    let f = |u: f64| (1.0 + u).ln() - u / (1.0 + u);
-    let fc = f(c200.max(1.0)).max(1e-12);
-    f(x) / fc
+    let fc = nfw_mass_fn(c200.max(1.0)).max(1e-12);
+    nfw_mass_fn(x) / fc
 }
 
 /// Soft/hard X-ray band ($0.5\text{–}2\,\mathrm{keV}$) emissivity weighting proxy $\Lambda_X(T, Z)$
@@ -1857,7 +1872,7 @@ mod tests {
         let m200c = 1.0e14_f64;
         let c200 = nfw_concentration_c200(m200c, 0.0);
         let rs_kpc = r200c / c200;
-        let fc = (1.0 + c200).ln() - c200 / (1.0 + c200);
+        let fc = nfw_mass_fn(c200);
         let t_iso_k = 3.5e7_f64; // ~3.02 keV isothermal ICM
         let mu = 1.0 / (NTOT_OVER_NE_IONIZED * NE_OVER_NH_IONIZED * HYDROGEN_MASS_FRAC);
         let cs2_cgs = K_B_ERG * t_iso_k / (mu * M_P_G);
@@ -1881,7 +1896,12 @@ mod tests {
             let f = (s as f64 + 0.5) / (n_shells as f64);
             let r = (r_lo.ln() + f * (r_hi.ln() - r_lo.ln())).exp();
             let x = r / rs_kpc;
-            let nh = 0.05 * (beta_nfw * ((1.0 + x).ln() / x - 1.0)).exp();
+            let ln1p_over_x_minus_1 = if x < 1.0e-3 {
+                x * (-0.5 + x * (1.0 / 3.0 + x * (-0.25 + x * (0.2 - x / 6.0))))
+            } else {
+                x.ln_1p() / x - 1.0
+            };
+            let nh = 0.05 * (beta_nfw * ln1p_over_x_minus_1).exp();
             // Scale tracer cell mass proportional to nh * r^3 (physical shell volume element)
             // while keeping total gas mass << M200c so the NFW halo dominates M_enc(<r).
             let m_cell = (nh * (r / 100.0).powi(3) * 1.0e2).max(1.0e-6);
@@ -2379,6 +2399,31 @@ mod tests {
             assert_eq!(c16.to_bits(), r16.to_bits(), "p16 mismatch at n={n}");
             assert_eq!(c50.to_bits(), r50.to_bits(), "p50 mismatch at n={n}");
             assert_eq!(c84.to_bits(), r84.to_bits(), "p84 mismatch at n={n}");
+        }
+    }
+
+    #[test]
+    fn nfw_mass_fn_accurate_at_small_u_and_continuous() {
+        // At u = 1e-8, naive (1+u).ln() - u/(1+u) collapses to 0.0; Taylor gives u^2/2 accurately.
+        let u_tiny = 1.0e-8_f64;
+        let expected_tiny = 0.5 * u_tiny * u_tiny * (1.0 - (4.0 / 3.0) * u_tiny);
+        let got_tiny = nfw_mass_fn(u_tiny);
+        let rel_tiny = (got_tiny - expected_tiny).abs() / expected_tiny;
+        assert!(
+            got_tiny > 0.0 && rel_tiny < 1.0e-12,
+            "nfw_mass_fn(1e-8)={got_tiny:e} vs {expected_tiny:e} (rel={rel_tiny:e})"
+        );
+
+        // Continuity across the u = 1e-3 switchover
+        let u_lo = 1.0e-3 * (1.0 - 1.0e-9);
+        let u_hi = 1.0e-3 * (1.0 + 1.0e-9);
+        let rel_jump = (nfw_mass_fn(u_hi) - nfw_mass_fn(u_lo)).abs() / nfw_mass_fn(u_hi);
+        assert!(rel_jump < 1.0e-8, "switchover jump too large: {rel_jump:e}");
+
+        // Exact match with ln_1p - u/(1+u) at O(1)
+        for &u in &[0.1_f64, 1.0, 10.0] {
+            let expected = u.ln_1p() - u / (1.0 + u);
+            assert!((nfw_mass_fn(u) - expected).abs() < 1.0e-14);
         }
     }
 }

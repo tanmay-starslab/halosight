@@ -315,7 +315,7 @@ function ensurePerfProfilerStyles(): void {
   style.id = STYLE_ID;
   style.textContent = `
     .pp-backdrop {
-      z-index: 98;
+      z-index: var(--z-modal, 200);
     }
     .pp-card {
       width: min(96vw, 1280px);

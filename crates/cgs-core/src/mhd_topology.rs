@@ -1869,6 +1869,8 @@ impl FftPlan1D {
     }
 }
 
+const MAX_FFT_PLAN_CACHE_ENTRIES: usize = 64;
+
 fn get_or_build_fft_plan(n: usize) -> Arc<FftPlan1D> {
     static PLAN_CACHE: OnceLock<Mutex<HashMap<usize, Arc<FftPlan1D>>>> = OnceLock::new();
     let cache = PLAN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -1879,6 +1881,9 @@ fn get_or_build_fft_plan(n: usize) -> Arc<FftPlan1D> {
     }
     let built = Arc::new(FftPlan1D::new(n));
     if let Ok(mut guard) = cache.lock() {
+        if !guard.contains_key(&n) && guard.len() >= MAX_FFT_PLAN_CACHE_ENTRIES {
+            guard.clear();
+        }
         guard.insert(n, Arc::clone(&built));
     }
     built

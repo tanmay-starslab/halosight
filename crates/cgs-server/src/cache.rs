@@ -248,12 +248,16 @@ pub enum CircuitState {
     HalfOpen,
 }
 
+/// Maximum number of distinct host entries retained in [`CircuitBreakerRegistry`].
+pub const MAX_CIRCUIT_BREAKER_HOSTS: usize = 512;
+
 #[derive(Debug, Clone, Default)]
 struct HostCircuit {
     consecutive_failures: u32,
     open_until: Option<Instant>,
     probe_in_flight: bool,
     probe_generation: u64,
+    last_activity: Option<Instant>,
 }
 
 /// RAII permit issued by [`CircuitBreakerRegistry::allow_request`].
@@ -313,6 +317,7 @@ impl Drop for CircuitPermit {
 pub struct CircuitBreakerRegistry {
     failure_threshold: u32,
     cooldown: Duration,
+    max_hosts: usize,
     hosts: Arc<Mutex<HashMap<String, HostCircuit>>>,
 }
 
@@ -324,11 +329,21 @@ impl Default for CircuitBreakerRegistry {
 
 impl CircuitBreakerRegistry {
     pub fn new(failure_threshold: u32, cooldown: Duration) -> Self {
+        Self::with_max_hosts(failure_threshold, cooldown, MAX_CIRCUIT_BREAKER_HOSTS)
+    }
+
+    pub fn with_max_hosts(failure_threshold: u32, cooldown: Duration, max_hosts: usize) -> Self {
         Self {
             failure_threshold: failure_threshold.max(1),
             cooldown,
+            max_hosts: max_hosts.max(1),
             hosts: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Number of host circuits currently tracked in memory.
+    pub fn tracked_host_count(&self) -> usize {
+        self.hosts.lock().map(|g| g.len()).unwrap_or(0)
     }
 
     /// Check whether an upstream request to `host` should be attempted right now.
@@ -386,11 +401,9 @@ impl CircuitBreakerRegistry {
     pub fn record_success(&self, host: &str) {
         let key = host.trim().to_ascii_lowercase();
         if let Ok(mut guard) = self.hosts.lock() {
-            if let Some(entry) = guard.get_mut(&key) {
-                entry.consecutive_failures = 0;
-                entry.open_until = None;
-                entry.probe_in_flight = false;
-            }
+            // A closed circuit with zero consecutive failures is identical to an absent entry;
+            // removing it keeps the host table compact for healthy upstreams.
+            guard.remove(&key);
         }
     }
 
@@ -405,8 +418,36 @@ impl CircuitBreakerRegistry {
         let Ok(mut guard) = self.hosts.lock() else {
             return;
         };
+        if !guard.contains_key(&key) && guard.len() >= self.max_hosts {
+            // 1. Prune entries whose cooldown has expired (or that never opened) and have no
+            //    probe in flight and have been idle for longer than 4x cooldown.
+            let stale_after = self.cooldown.saturating_mul(4);
+            guard.retain(|_, v| {
+                if v.probe_in_flight {
+                    return true;
+                }
+                if v.open_until.is_some_and(|until| now < until) {
+                    return true;
+                }
+                v.last_activity
+                    .is_some_and(|ts| now.saturating_duration_since(ts) < stale_after)
+            });
+            // 2. If still at capacity, evict the least-recently-active host entry.
+            while guard.len() >= self.max_hosts {
+                let oldest_key = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_activity)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest_key {
+                    guard.remove(&k);
+                } else {
+                    break;
+                }
+            }
+        }
         let entry = guard.entry(key).or_default();
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        entry.last_activity = Some(now);
         if entry.probe_in_flight || entry.consecutive_failures >= self.failure_threshold {
             entry.open_until = Some(now + self.cooldown);
             entry.probe_in_flight = false;
@@ -628,5 +669,30 @@ mod tests {
         );
         assert_eq!(extract_url_host("http://127.0.0.1:8795/api/health"), "127.0.0.1");
         assert_eq!(extract_url_host("http://[::1]:8795/api/health"), "[::1]");
+    }
+
+    #[test]
+    fn test_circuit_breaker_bounds_hosts_and_cleans_up_on_success() {
+        let t0 = Instant::now();
+        let cb = CircuitBreakerRegistry::with_max_hosts(2, Duration::from_secs(10), 4);
+
+        for i in 0..10 {
+            let host = format!("host-{i}.example.com");
+            cb.record_failure_at(&host, t0 + Duration::from_secs(i as u64));
+            assert!(
+                cb.tracked_host_count() <= 4,
+                "tracked host count {} exceeded cap 4",
+                cb.tracked_host_count()
+            );
+        }
+        assert_eq!(cb.tracked_host_count(), 4);
+
+        // Most recent hosts were kept; oldest hosts were evicted.
+        cb.record_success("host-9.example.com");
+        assert_eq!(cb.tracked_host_count(), 3);
+        assert_eq!(
+            cb.state_at("host-9.example.com", t0 + Duration::from_secs(11)),
+            CircuitState::Closed
+        );
     }
 }

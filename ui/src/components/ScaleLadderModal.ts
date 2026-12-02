@@ -480,7 +480,7 @@ function ensureScaleLadderStyles(): void {
   style.id = 'cgs-scale-ladder-styles';
   style.textContent = `
     .sl-backdrop {
-      z-index: 1200;
+      z-index: var(--z-modal, 200);
       padding: 18px;
     }
     .sl-card {

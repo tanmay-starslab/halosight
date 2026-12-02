@@ -1213,7 +1213,7 @@ pub fn synthesize_2d_field(
                 } else {
                     let r = r2.sqrt();
                     let bn = 1.9992 * n - 0.3271;
-                    (-bn * (r.powf(1.0 / n) - 1.0)).exp() / (bn.exp())
+                    (-bn * r.powf(1.0 / n)).exp()
                 };
                 img[(py as usize) * width + (px as usize)] += src.peak_flux * prof;
             }

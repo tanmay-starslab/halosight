@@ -842,6 +842,8 @@ export class IgmEorModal {
   private lyaSeq = 0;
   private eorSeq = 0;
   private debounceTimer: number | null = null;
+  private dirtyLya = false;
+  private dirtyEor = false;
 
   // DOM slots
   private statusEl!: HTMLElement;
@@ -1499,6 +1501,11 @@ export class IgmEorModal {
   }
 
   private scheduleFetch(which: 'lya' | 'eor'): void {
+    if (which === 'lya') {
+      this.dirtyLya = true;
+    } else {
+      this.dirtyEor = true;
+    }
     if (this.debounceTimer !== null) {
       window.clearTimeout(this.debounceTimer);
     }
@@ -1534,6 +1541,10 @@ export class IgmEorModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    if (this.debounceTimer !== null) {
+      window.clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -1571,10 +1582,10 @@ export class IgmEorModal {
     if (!this.benchmarks) {
       tasks.push(this.fetchBenchmarks());
     }
-    if (!this.lyaData) {
+    if (!this.lyaData || this.dirtyLya) {
       tasks.push(this.fetchLya());
     }
-    if (!this.eorData) {
+    if (!this.eorData || this.dirtyEor) {
       tasks.push(this.fetchEor());
     }
     if (tasks.length > 0) {
@@ -1597,6 +1608,7 @@ export class IgmEorModal {
   }
 
   private async fetchLya(): Promise<void> {
+    this.dirtyLya = false;
     this.lyaAbort?.abort();
     const ctrl = new AbortController();
     this.lyaAbort = ctrl;
@@ -1632,6 +1644,7 @@ export class IgmEorModal {
   }
 
   private async fetchEor(): Promise<void> {
+    this.dirtyEor = false;
     this.eorAbort?.abort();
     const ctrl = new AbortController();
     this.eorAbort = ctrl;
@@ -3108,6 +3121,10 @@ export class IgmEorModal {
   }
 
   destroy(): void {
+    if (this.debounceTimer !== null) {
+      window.clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.ro?.disconnect();

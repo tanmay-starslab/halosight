@@ -248,6 +248,9 @@ export class RemoteComputeModal {
   private formError: string | null = null;
   private previewTimer: number | null = null;
   private previewSeq = 0;
+  private connectPollTimer: number | null = null;
+  private connectAbort: AbortController | null = null;
+  private destroyed = false;
 
   // Cached DOM slots
   private headerBadgeEl!: HTMLElement;
@@ -328,7 +331,23 @@ export class RemoteComputeModal {
     void this.refreshAll();
   }
 
+  private clearTimersAndAbort(): void {
+    if (this.previewTimer !== null) {
+      window.clearTimeout(this.previewTimer);
+      this.previewTimer = null;
+    }
+    if (this.connectPollTimer !== null) {
+      window.clearInterval(this.connectPollTimer);
+      this.connectPollTimer = null;
+    }
+    if (this.connectAbort) {
+      this.connectAbort.abort();
+      this.connectAbort = null;
+    }
+  }
+
   close(options: { silent?: boolean } = {}): void {
+    this.clearTimersAndAbort();
     this.el.setAttribute('aria-hidden', 'true');
     this._focusTrap?.deactivate({ restoreFocus: !options?.silent });
     if (!this.openState) return;
@@ -339,6 +358,9 @@ export class RemoteComputeModal {
   }
 
   destroy(): void {
+    this.destroyed = true;
+    this.openState = false;
+    this.clearTimersAndAbort();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.unsubSettings?.();
@@ -349,10 +371,12 @@ export class RemoteComputeModal {
 
   /** Background status sync for TopHeader pill on startup. */
   async syncStatusSilently(): Promise<RemoteStatusResponse | null> {
+    if (this.destroyed) return null;
     try {
       const res = await fetch(`${API_BASE}/api/remote/status`);
-      if (!res.ok) return null;
+      if (this.destroyed || !res.ok) return null;
       const st = (await res.json()) as RemoteStatusResponse;
+      if (this.destroyed) return null;
       this.status = st;
       this.localHardware = st.local_hardware;
       this.opts.onStatusChange?.(st);
@@ -1272,9 +1296,12 @@ export class RemoteComputeModal {
   private schedulePreview(): void {
     if (this.previewTimer !== null) {
       window.clearTimeout(this.previewTimer);
+      this.previewTimer = null;
     }
+    if (this.destroyed || !this.openState) return;
     this.previewTimer = window.setTimeout(() => {
       this.previewTimer = null;
+      if (this.destroyed || !this.openState) return;
       void this.fetchPreview();
     }, 120);
   }
@@ -1475,15 +1502,32 @@ export class RemoteComputeModal {
     this.syncHeaderAndFooter();
     uisfx.play('click');
     // Batch jobs can queue for minutes; poll status so queued is distinguishable from hung.
-    const poll = window.setInterval(() => void this.syncStatusSilently(), 3000);
+    if (this.connectPollTimer !== null) {
+      window.clearInterval(this.connectPollTimer);
+      this.connectPollTimer = null;
+    }
+    this.connectAbort?.abort();
+    const controller = new AbortController();
+    this.connectAbort = controller;
+    const poll = window.setInterval(() => {
+      if (this.destroyed || !this.openState) {
+        this.clearTimersAndAbort();
+        return;
+      }
+      void this.syncStatusSilently();
+    }, 3000);
+    this.connectPollTimer = poll;
 
     try {
       const res = await fetch(`${API_BASE}/api/remote/connect`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.buildLaunchPayload()),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted) return;
       const json = (await res.json()) as RemoteStatusResponse & { error?: string };
+      if (this.destroyed || controller.signal.aborted) return;
       if (!res.ok) {
         this.formError = json.error || `Connection failed (${res.status})`;
       } else {
@@ -1495,14 +1539,25 @@ export class RemoteComputeModal {
           json.local_endpoint || 'SSH tunnel active',
         );
       }
-    } catch {
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return;
+      }
       this.formError = 'Network error while launching remote compute tunnel';
     } finally {
       window.clearInterval(poll);
+      if (this.connectPollTimer === poll) {
+        this.connectPollTimer = null;
+      }
+      if (this.connectAbort === controller) {
+        this.connectAbort = null;
+      }
       this.connecting = false;
-      if (this.formError) void this.syncStatusSilently();
-      this.renderErrorBanner();
-      this.syncHeaderAndFooter();
+      if (!this.destroyed) {
+        if (!controller.signal.aborted && this.formError) void this.syncStatusSilently();
+        this.renderErrorBanner();
+        this.syncHeaderAndFooter();
+      }
     }
   }
 

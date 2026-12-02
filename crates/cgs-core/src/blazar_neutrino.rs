@@ -598,20 +598,24 @@ pub fn relativistic_doppler_factor(gamma: f64, theta_v_deg: f64) -> (f64, f64) {
     } else {
         (1.0 - 1.0 / (g * g)).max(0.0).sqrt()
     };
-    let cos_t = clamp_finite(theta_v_deg, 0.0, 180.0, 0.0).to_radians().cos();
-    let denom = g * (1.0 - beta * cos_t);
-    let delta_d = if denom > 1e-12 { 1.0 / denom } else { 2.0 * g };
+    let rad = clamp_finite(theta_v_deg, 0.0, 180.0, 0.0).to_radians();
+    let sin_half = (0.5 * rad).sin();
+    let one_minus_b_cos = 1.0 / (g * g * (1.0 + beta)) + 2.0 * beta * sin_half * sin_half;
+    let denom = g * one_minus_b_cos;
+    let delta_d = if denom > 0.0 { 1.0 / denom } else { 2.0 * g };
     (beta, delta_d)
 }
 
 /// Apparent superluminal speed $\beta_{\rm app} = \beta \sin\theta_v / (1 - \beta \cos\theta_v)$.
 pub fn apparent_superluminal_beta(gamma: f64, theta_v_deg: f64) -> f64 {
-    let (beta, _) = relativistic_doppler_factor(gamma, theta_v_deg);
+    let g = clamp_finite(gamma, 1.0, 1000.0, 15.0);
+    let (beta, _) = relativistic_doppler_factor(g, theta_v_deg);
     if beta <= 0.0 {
         return 0.0;
     }
     let rad = clamp_finite(theta_v_deg, 0.0, 180.0, 0.0).to_radians();
-    let denom = (1.0 - beta * rad.cos()).max(1e-12);
+    let sin_half = (0.5 * rad).sin();
+    let denom = 1.0 / (g * g * (1.0 + beta)) + 2.0 * beta * sin_half * sin_half;
     (beta * rad.sin() / denom).max(0.0)
 }
 
@@ -2393,6 +2397,28 @@ mod tests {
         assert!(
             eff_fast > 0.05,
             "Higher gamma_b compact SSC zone should cool above the 0.05 floor (got {eff_fast})"
+        );
+    }
+
+    #[test]
+    fn ultrarelativistic_doppler_and_superluminal_no_cancellation() {
+        // On-axis Gamma = 1000: delta_D = Gamma * (1 + beta) ~ 1999.9995
+        let g = 1000.0_f64;
+        let (beta, delta_d) = relativistic_doppler_factor(g, 0.0);
+        let expected = g * (1.0 + beta);
+        assert!(
+            (delta_d - expected).abs() / expected < 1.0e-14,
+            "delta_d={delta_d} vs expected={expected}"
+        );
+
+        // At optimal superluminal angle cos(theta) = beta => sin(theta) = 1/Gamma,
+        // exact beta_app = Gamma * beta.
+        let theta_opt_deg = (1.0 / g).asin().to_degrees();
+        let beta_app = apparent_superluminal_beta(g, theta_opt_deg);
+        let expected_app = g * beta;
+        assert!(
+            (beta_app - expected_app).abs() / expected_app < 1.0e-12,
+            "beta_app={beta_app} vs expected={expected_app}"
         );
     }
 

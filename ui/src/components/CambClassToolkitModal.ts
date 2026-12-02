@@ -246,8 +246,8 @@ function ensureStyles(): void {
 .camb-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 950;
-  background: rgba(6, 10, 18, 0.72);
+  z-index: var(--z-modal, 200);
+  background: var(--modal-scrim, rgba(6, 10, 18, 0.72));
   backdrop-filter: blur(8px);
   display: flex;
   align-items: center;
@@ -302,7 +302,7 @@ function ensureStyles(): void {
 }
 .camb-modal-body {
   display: grid;
-  grid-template-columns: 310px 1fr;
+  grid-template-columns: 310px minmax(0, 1fr);
   min-height: 540px;
   overflow: hidden;
 }
@@ -316,6 +316,7 @@ function ensureStyles(): void {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
 }
 .camb-field { display: flex; flex-direction: column; gap: 4px; }
 .camb-field-row {
@@ -339,6 +340,7 @@ function ensureStyles(): void {
 .camb-main {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   overflow-y: auto;
   padding: 14px 18px;
   gap: 12px;
@@ -359,6 +361,7 @@ function ensureStyles(): void {
 .camb-tabs {
   display: flex;
   gap: 6px;
+  flex-wrap: wrap;
   border-bottom: 1px solid var(--border, rgba(148, 163, 184, 0.2));
   padding-bottom: 8px;
 }
@@ -402,6 +405,10 @@ function ensureStyles(): void {
   overflow: hidden;
 }
 .camb-canvas { width: 100%; height: 100%; display: block; }
+.camb-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
 .camb-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .camb-table th, .camb-table td {
   padding: 7px 10px;
@@ -420,6 +427,7 @@ function ensureStyles(): void {
   font-size: 11.5px;
   line-height: 1.45;
   max-height: 340px;
+  max-width: 100%;
   overflow: auto;
   white-space: pre;
 }
@@ -434,6 +442,32 @@ function ensureStyles(): void {
 .camb-modal-panel :focus-visible {
   outline: 2px solid #38bdf8;
   outline-offset: 2px;
+}
+[data-theme='light'] .camb-canvas-wrap {
+  background: var(--bg-canvas, #ebebe5);
+  border-color: var(--border-hairline, rgba(17, 19, 24, 0.13));
+}
+[data-theme='light'] .camb-code-pre {
+  background: var(--bg-canvas, #f3f3ef);
+  color: var(--text-primary, #111318);
+  border-color: var(--border-hairline, rgba(17, 19, 24, 0.13));
+}
+[data-theme='light'] .camb-kpi-card {
+  background: var(--bg-surface-2, rgba(233, 233, 226, 0.94));
+}
+[data-theme='light'] .camb-tab-btn.active,
+[data-theme='light'] .camb-chip-btn.active {
+  background: rgba(15, 76, 129, 0.12);
+  border-color: rgba(15, 76, 129, 0.45);
+  color: #0f4c81;
+}
+[data-theme='light'] .camb-error {
+  border-color: rgba(185, 28, 28, 0.35);
+  background: rgba(220, 38, 38, 0.08);
+  color: #991b1b;
+}
+[data-theme='light'] .camb-modal-panel :focus-visible {
+  outline-color: var(--focus-ring);
 }
 `;
   document.head.appendChild(style);
@@ -720,12 +754,14 @@ export class CambClassToolkitModal {
             </div>
 
             <div id="camb-pane-derived" role="tabpanel" style="display:none;">
-              <table class="camb-table">
-                <thead>
-                  <tr><th>Observable</th><th>Symbol</th><th>Value</th></tr>
-                </thead>
-                <tbody id="camb-derived-tbody"></tbody>
-              </table>
+              <div class="camb-table-wrap">
+                <table class="camb-table">
+                  <thead>
+                    <tr><th>Observable</th><th>Symbol</th><th>Value</th></tr>
+                  </thead>
+                  <tbody id="camb-derived-tbody"></tbody>
+                </table>
+              </div>
             </div>
 
             <div id="camb-pane-export" role="tabpanel" style="display:none;">

@@ -190,7 +190,7 @@ function ensureMergerHistoryStyles(): void {
     .mh-backdrop {
       align-items: center;
       padding: 18px;
-      z-index: 1080;
+      z-index: var(--z-modal, 200);
     }
     .mh-card {
       width: min(1320px, calc(100vw - 36px));
