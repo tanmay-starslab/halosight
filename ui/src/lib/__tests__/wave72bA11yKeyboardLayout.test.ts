@@ -233,9 +233,25 @@ describe('Wave-72B WCAG 2.2 AA accessibility, keyboard, layout & canvas math', (
     assert.match(css, /@media\s*\(max-width:\s*900px\)/);
     assert.match(css, /@media\s*\(max-width:\s*820px\)[\s\S]*?\.split-workspace\s*\{\s*flex-direction:\s*column;/);
 
+    // Codex P2: @media (max-width: 820px) .scale-rail { width: 48px; } must come after all base .scale-rail width rules
+    const lastBaseRailIdx = Math.max(
+      css.lastIndexOf('.scale-rail {\n    width: 238px;'),
+      css.lastIndexOf('.scale-rail {\n  width: 296px;'),
+    );
+    const narrowMediaIdx = css.lastIndexOf('@media (max-width: 820px)');
+    assert.ok(lastBaseRailIdx >= 0 && narrowMediaIdx > lastBaseRailIdx, '@media (max-width: 820px) must appear after base .scale-rail width declarations');
+
+    // Codex P2: SplitPane switches drag/keyboard/ARIA orientation for vertical stacking at <=820px
+    const splitSrc = uiSrc('components', 'SplitPane.ts');
+    assert.match(splitSrc, /isVerticalStack\s*\(/);
+    assert.match(splitSrc, /computeSplitDragRatio\(e\.clientY,\s*rect\.top,\s*rect\.height/);
+    assert.match(splitSrc, /ArrowUp/);
+    assert.match(splitSrc, /ArrowDown/);
+    assert.match(splitSrc, /aria-orientation',\s*this\.isVerticalStack\(\)\s*\?\s*'horizontal'\s*:\s*'vertical'/);
+
     for (const file of ['MesaToolkitModal.ts', 'PhoebeToolkitModal.ts', 'VoigtfitToolkitModal.ts']) {
       const src = uiSrc('components', file);
-      assert.match(src, /@media\s*\(max-width:\s*900px\)/, `${file} must collapse 2-col grid at <=900px`);
+      assert.match(src, /@media\s*\(max-width:\s*(?:900|960)px\)/, `${file} must collapse 2-col grid at <=900/960px`);
     }
   });
 
