@@ -1,4 +1,5 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { API_BASE } from '../api/client';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
@@ -770,6 +771,12 @@ export class GalaxToolkitModal {
   private statusRequestGen = 0;
   private resizeObservers: ResizeObserver[] = [];
   private previousFocus: HTMLElement | null = null;
+  private readonly handleKeyDown = (e: KeyboardEvent): void => {
+    if (!e.defaultPrevented && this.openState && e.key === 'Escape') {
+      consumeEscapeEvent(e);
+      this.close();
+    }
+  };
 
   constructor(opts: GalaxToolkitModalOptions = {}) {
     this.opts = opts;
@@ -794,6 +801,9 @@ export class GalaxToolkitModal {
     this.openState = true;
     this.backdrop.classList.add('open');
     this.backdrop.setAttribute('aria-hidden', 'false');
+    if (typeof document !== 'undefined') {
+      document.addEventListener('keydown', this.handleKeyDown);
+    }
     void this.fetchBridgeStatus();
     if (!this.lastResult) {
       void this.runSimulation();
@@ -805,6 +815,9 @@ export class GalaxToolkitModal {
   public close(): void {
     this.abortPendingRequests();
     this.openState = false;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('keydown', this.handleKeyDown);
+    }
     if (this.backdrop) {
       this.backdrop.classList.remove('open');
       this.backdrop.setAttribute('aria-hidden', 'true');
@@ -817,6 +830,9 @@ export class GalaxToolkitModal {
   }
 
   public destroy(): void {
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('keydown', this.handleKeyDown);
+    }
     this.abortPendingRequests();
     for (const obs of this.resizeObservers) obs.disconnect();
     this.resizeObservers = [];

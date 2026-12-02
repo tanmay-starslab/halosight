@@ -687,38 +687,7 @@ export function formatRadialEnsembleCsv(stats: RadialEnsembleStats): string {
   return `${[header, ...rows].join('\r\n')}\r\n`;
 }
 
-/**
- * Copy text to the system clipboard with a safe DOM textarea fallback for
- * non-secure or headless browser contexts where `navigator.clipboard` is unavailable.
- */
-export async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall through to execCommand fallback
-    }
-  }
-  if (typeof document === 'undefined') return false;
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', 'true');
-    ta.style.position = 'fixed';
-    ta.style.top = '-9999px';
-    ta.style.left = '-9999px';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.focus();
-    ta.select();
-    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
+export { copyTextToClipboard } from './exportUtils';
 
 // ============================================================================
 // Multi-Element Thermal vs. Non-Thermal Line-Width Decomposition (T & b_nt)
