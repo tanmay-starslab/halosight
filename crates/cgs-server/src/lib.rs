@@ -108,6 +108,7 @@ pub mod swift_toolkit_api;
 pub mod trident_yt_api;
 pub mod halotools_toolkit_api;
 pub mod universal_import_api;
+pub mod upstream_dynamics_api;
 pub mod upstream_runner;
 pub mod vo_api;
 pub mod voigt_api;
@@ -1877,6 +1878,19 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/upstream/browse",
             get(upstream_runner::upstream_browse_handler),
+        )
+        // Phase B4: Real Upstream Galactic Dynamics & Dark Matter Halo Workbench Wrapper
+        .route(
+            "/api/upstream-dynamics/status",
+            get(upstream_dynamics_api::status_handler),
+        )
+        .route(
+            "/api/upstream-dynamics/load-ic",
+            post(upstream_dynamics_api::load_ic_handler),
+        )
+        .route(
+            "/api/upstream-dynamics/run",
+            post(upstream_dynamics_api::run_handler),
         )
         // Broadband SED Bayesian MCMC Fitter Lab
         .route("/api/sed-fitter/run", post(sed_fitter_api::sed_fitter_run_handler))

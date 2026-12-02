@@ -139,6 +139,7 @@ export type LabHubActionKey =
   | 'onToggleNotebookConsole'
   | 'onOpenAgentDashboard'
   | 'onToggleLocalTerminal'
+  | 'onOpenUpstreamDynamicsWorkbench'
   | 'onStartMissionBeginnerHalo'
   | 'onStartMissionFitsGalaxy';
 
@@ -1244,6 +1245,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'data-compute',
     icon: 'terminal',
     keywords: ['terminal', 'shell', 'cli', 'bash', 'python', 'squeue', 'artifact'],
+  },
+  {
+    id: 'upstream-dynamics-workbench',
+    actionKey: 'onOpenUpstreamDynamicsWorkbench',
+    title: 'Upstream Dynamics & DM Halo Workbench',
+    description: 'Wrap real Agama, galax, gala, galpy, halox, and colossus for orbits, actions, tidal streams, and HMF.',
+    category: 'galaxy-ism',
+    icon: 'scatter',
+    keywords: ['agama', 'galax', 'gala', 'galpy', 'halox', 'colossus', 'orbit', 'action', 'stream', 'hmf', 'dynamics', 'halo'],
   },
 ] as const;
 
