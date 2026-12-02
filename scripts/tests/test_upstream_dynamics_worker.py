@@ -137,3 +137,89 @@ def test_reproducible_script_generated_for_every_engine(engine: str) -> None:
     assert data["engine_requested"] == engine
     assert data["reproducible_script"].startswith("#!/usr/bin/env python3")
     assert "@" in data["bibtex"]
+
+
+def test_hmf_preview_implements_watson13_and_honors_mdef() -> None:
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import upstream_dynamics_worker as udw  # type: ignore
+
+    tinker_200m = udw._compute_hmf_preview({"z": 0.0, "hmf_model": "tinker08", "mdef": "200m", "n_mass_bins": 20})
+    watson_200m = udw._compute_hmf_preview({"z": 0.0, "hmf_model": "watson13", "mdef": "200m", "n_mass_bins": 20})
+    tinker_200c = udw._compute_hmf_preview({"z": 0.0, "hmf_model": "tinker08", "mdef": "200c", "n_mass_bins": 20})
+    tinker_vir = udw._compute_hmf_preview({"z": 0.0, "hmf_model": "tinker08", "mdef": "vir", "n_mass_bins": 20})
+    watson_200c = udw._compute_hmf_preview({"z": 0.0, "hmf_model": "watson13", "mdef": "200c", "n_mass_bins": 20})
+
+    # Watson13 must not silently compute Tinker08
+    assert any(a["dn_dlog10m_mpc3"] != b["dn_dlog10m_mpc3"] for a, b in zip(tinker_200m, watson_200m))
+    # Changing mdef must change HMF values (200m vs vir vs 200c)
+    assert any(a["dn_dlog10m_mpc3"] != b["dn_dlog10m_mpc3"] for a, b in zip(tinker_200m, tinker_200c))
+    assert any(a["dn_dlog10m_mpc3"] != b["dn_dlog10m_mpc3"] for a, b in zip(tinker_200m, tinker_vir))
+    assert any(a["dn_dlog10m_mpc3"] != b["dn_dlog10m_mpc3"] for a, b in zip(watson_200m, watson_200c))
+
+
+def test_agama_pot_dict_preserves_isothermal_and_jaffe() -> None:
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import upstream_dynamics_worker as udw  # type: ignore
+
+    iso = udw._agama_pot_dict({"kind": "isothermal", "mass_msun": 1.0e11, "scale_a_kpc": 5.0})
+    assert iso["type"] == "Logarithmic"
+    assert iso["scaleRadius"] == 5.0
+    assert iso["v0"] > 0.0
+
+    jaffe = udw._agama_pot_dict({"kind": "jaffe", "mass_msun": 2.0e10, "scale_a_kpc": 1.2})
+    assert jaffe["type"] == "Spheroid"
+    assert jaffe["alpha"] == 1.0 and jaffe["beta"] == 4.0 and jaffe["gamma"] == 2.0
+
+    with pytest.raises(ValueError):
+        udw._agama_pot_dict({"kind": "unknown_profile", "mass_msun": 1.0e10, "scale_a_kpc": 1.0})
+
+
+def test_halox_never_relabels_colossus_and_dynamics_engines_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import upstream_dynamics_worker as udw  # type: ignore
+
+    # If colossus returns an upstream HMF, requesting halox must NOT call colossus or relabel it as halox
+    def fake_colossus(_cfg: dict) -> tuple[list[dict], str]:
+        return udw._compute_hmf_preview({"n_mass_bins": 16}), "1.3.5"
+
+    monkeypatch.setattr(udw, "_try_run_upstream_colossus_hmf", fake_colossus)
+    monkeypatch.setattr(udw, "_try_run_upstream_halox_hmf", lambda _cfg: None)
+    res_hx = udw.handle_run({"engine": "halox", "workflow": "hmf", "cosmology": {"n_mass_bins": 16}})
+    assert res_hx["engine_mode"] == "builtin_preview"
+    assert res_hx["upstream_version"] is None
+    assert "halox" in (res_hx["fallback_reason"] or "")
+
+    # Gala, galpy, and galax must dispatch to their own native hooks when available
+    fake_orbits, fake_actions = udw._integrate_leapfrog_batch(
+        udw.default_potential_components(), udw.default_initial_conditions()[:1], 0.3, 48
+    )
+    for eng, fn_name in (
+        ("gala", "_try_run_upstream_gala"),
+        ("galpy", "_try_run_upstream_galpy"),
+        ("galax", "_try_run_upstream_galax"),
+    ):
+        monkeypatch.setattr(udw, fn_name, lambda *args, _e=eng: (fake_orbits, fake_actions, f"9.9-{_e}"))
+        res = udw.handle_run({"engine": eng, "workflow": "orbit", "t_max_gyr": 0.3, "n_steps": 48})
+        assert res["engine_mode"] == "upstream", f"{eng} did not dispatch natively"
+        assert res["engine_used"] == eng
+        assert res["upstream_version"] == f"9.9-{eng}"
+
+
+def test_reproducible_script_matches_selected_workflow() -> None:
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import upstream_dynamics_worker as udw  # type: ignore
+
+    # Cross-capability: colossus + orbit must NOT emit an HMF script
+    res_co = udw.handle_run({"engine": "colossus", "workflow": "orbit", "t_max_gyr": 0.3, "n_steps": 48})
+    assert "mass_function" not in res_co["reproducible_script"]
+    assert "workflow=orbit" in res_co["reproducible_script"]
+
+    # Cross-capability: agama + hmf must emit an HMF script, not agama.orbit
+    res_ah = udw.handle_run({"engine": "agama", "workflow": "hmf", "cosmology": {"n_mass_bins": 16}})
+    assert "workflow=hmf" in res_ah["reproducible_script"]
+    assert "agama.orbit" not in res_ah["reproducible_script"]
+
+    # halox + hmf must reference halox, not colossus
+    res_hh = udw.handle_run({"engine": "halox", "workflow": "hmf", "cosmology": {"n_mass_bins": 16}})
+    assert "import halox" in res_hh["reproducible_script"]
+    assert "colossus" not in res_hh["reproducible_script"]
