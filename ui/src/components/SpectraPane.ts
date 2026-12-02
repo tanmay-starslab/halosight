@@ -126,6 +126,7 @@ import {
 import type { AnalysisView, CloudyModelId } from './AnalysisView';
 import { iconSvg } from './IconSprite';
 import { renderControlGlassIcon } from '../icons/renderGlassIcons';
+import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import type { IonVoigtRefitPayload, IonZoomModal } from './IonZoomModal';
 import {
   spectrumTableToIonSpectrum,
@@ -4239,7 +4240,7 @@ export class SpectraPane {
               data-tip-title="Synthetic Absorption Spectra"
               data-tip="16-ion Voigt absorption profiles convolved with instrument LSF and photon noise."
               data-tip-physics="τ(v) = N σ₀ f λ₀ H(a, u)  |  Click any ion for high-res zoom"
-            >${iconSvg('explainer', 12)}<span>Spectra</span></button>
+            >${renderShellGlassIcon('tab-spectra', 14)}<span>Spectra</span></button>
             <button
               type="button"
               class="segmented-btn pane-tab"
@@ -4250,7 +4251,7 @@ export class SpectraPane {
               data-tip-title="Facility Detectability &amp; Sensitivity"
               data-tip="Compare sightline EW significance against HST/COS, HWO, XRISM, Athena X-IFU, and LEM."
               data-tip-physics="S/N_min(R) for 3σ &amp; 5σ detections across redshifted z_obs"
-            >${iconSvg('scatter', 12)}<span>Detectability</span></button>
+            >${renderControlGlassIcon('spec-lsf', 14)}<span>Detectability</span></button>
             <button
               type="button"
               class="segmented-btn pane-tab"
@@ -4261,7 +4262,7 @@ export class SpectraPane {
               data-tip-title="CGM / ICM Statistical Analysis"
               data-tip="Radial N(ion)(b), T–nₕ phase diagram, covering fractions, LOS profiles, and azimuthal bimodality."
               data-tip-physics="CLOUDY c17.03 / FG20 approx.  |  Wilson 68% CI  |  Obs Crossmatch"
-            >${iconSvg('compare', 12)}<span>Analysis</span></button>
+            >${renderControlGlassIcon('spec-voigt', 14)}<span>Analysis</span></button>
           </div>
 
           <div class="spectra-scrubber-group">
@@ -4353,7 +4354,7 @@ export class SpectraPane {
               data-tip-title="Toggle Spectra Controls Bar"
               data-tip="Collapse or expand the secondary filter and instrument bar to maximize spectrum grid height."
               data-tip-shortcut="Shift+C"
-            >${iconSvg('sliders', 12)}<span>Controls</span><span class="spectra-bar-toggle-chevron" data-slot="spectra-bar-toggle-chevron" aria-hidden="true">▴</span></button>
+            >${renderShellGlassIcon('rail-layers', 14)}<span>Controls</span><span class="spectra-bar-toggle-chevron" data-slot="spectra-bar-toggle-chevron" aria-hidden="true">▴</span></button>
           </div>
         </div>
 

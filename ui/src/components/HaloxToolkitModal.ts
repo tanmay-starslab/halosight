@@ -2,6 +2,8 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
+import { UI_SANS } from '../utils/typography';
+import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 export type HaloxMassDef = '200m' | '200c' | '500c' | 'vir';
 export type HaloxHmfModel = 'tinker08' | 'tinker10';
@@ -514,10 +516,10 @@ export class HaloxToolkitModal {
     return `
       <div class="halox-dialog">
         <div class="halox-header">
-          <div class="halox-title-block">
+          <div style="display:flex;align-items:center;gap:10px;min-width:0;"><span aria-hidden="true" style="flex-shrink:0;display:inline-flex;">${getToolkitGlassIcon('halox', 30)}</span><div class="halox-title-block">
             <h2>halox Differentiable Halo Mass Function &amp; Bias Studio</h2>
             <p class="halox-subtitle">Tinker+08/10 HMF, linear bias b(M, z), Eisenstein-Hu P(k), Diemer-Joyce / Dutton-Maccio c(M, z), and analytic autodiff sensitivities</p>
-          </div>
+          </div></div>
           <div class="halox-header-actions">
             <span class="halox-badge" id="halox-bridge-badge" data-tooltip="Dual-Engine native Rust autodiff + optional Python/JAX halox bridge">Native Rust Autodiff</span>
             <button type="button" class="halox-btn" id="halox-popout-btn" data-tooltip="Open halox in dedicated Studio workspace">Pop Out</button>
@@ -975,7 +977,7 @@ export class HaloxToolkitModal {
 
     ctx.strokeStyle = th.grid;
     ctx.lineWidth = 1;
-    ctx.font = '11px ui-sans-serif, system-ui, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.fillStyle = th.axis;
 
     for (let i = 0; i <= 4; i++) {

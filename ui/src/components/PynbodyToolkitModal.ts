@@ -1157,7 +1157,7 @@ export class PynbodyToolkitModal {
     } else {
       badge.classList.remove('bridge-ready');
       badge.textContent = 'Rust Native Engine (Python export ready)';
-      badge.title = `Install local bridge: ${this.bridgeStatus.install_command}`;
+      badge.dataset.tooltip = `Install local bridge: ${this.bridgeStatus.install_command}`;
     }
   }
 

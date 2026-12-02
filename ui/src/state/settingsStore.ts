@@ -2126,6 +2126,7 @@ export class SettingsStore {
     tooltipDelayMs: TooltipDelayMs;
     tooltipShowShortcuts: boolean;
     tooltipShowPhysics: boolean;
+    tooltipShowDetails: boolean;
     reducedMotion: boolean;
     mathTypography: MathTypographyMode;
     rendererPreference: RendererPreference;
@@ -2141,6 +2142,7 @@ export class SettingsStore {
       tooltipDelayMs: s.tooltipDelayMs,
       tooltipShowShortcuts: s.tooltipShowShortcuts,
       tooltipShowPhysics: s.tooltipShowPhysics,
+      tooltipShowDetails: s.tooltipShowDetails,
       reducedMotion: s.reducedMotion,
       mathTypography: s.mathTypography,
       rendererPreference: s.rendererPreference,

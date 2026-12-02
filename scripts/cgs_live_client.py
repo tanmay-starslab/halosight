@@ -83,6 +83,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "cigale",
     "cloudy",
     "colossus",
+    "dsps",
     "eazy-sextractor",
     "emcee-dynesty",
     "enzo-grackle",

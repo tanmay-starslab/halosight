@@ -8,6 +8,7 @@ import { iconSvg } from './IconSprite';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export type SkirtTabId = 'maps' | 'sed' | 'export';
 export type SkirtExportSubTab = 'ski' | 'radmc3d_inp' | 'run_py' | 'bibtex';
 
@@ -1107,7 +1108,7 @@ export class SkirtToolkitModal {
       ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
       ctx.fillRect(ox + 6, oy + side - 22, 86, 16);
       ctx.fillStyle = '#f8fafc';
-      ctx.font = '10.5px monospace';
+      ctx.font = `10.5px ${UI_MONO}`;
       ctx.fillText(`FOV ${this.data.fov_kpc.toFixed(1)} kpc`, ox + 10, oy + side - 10);
     }
   }
@@ -1176,7 +1177,7 @@ export class SkirtToolkitModal {
     // Gridlines.
     ctx.strokeStyle = theme.grid;
     ctx.lineWidth = 1;
-    ctx.font = '10.5px monospace';
+    ctx.font = `10.5px ${UI_MONO}`;
     ctx.fillStyle = theme.textSec;
     for (const lamTick of [0.1, 1, 10, 100, 1000]) {
       const x = toX(lamTick);
@@ -1265,7 +1266,7 @@ export class SkirtToolkitModal {
     ];
     let lx = padL + 8;
     const ly = padT + 12;
-    ctx.font = '10px sans-serif';
+    ctx.font = `10px ${UI_SANS}`;
     for (const [label, color] of legend) {
       ctx.fillStyle = color;
       ctx.fillRect(lx, ly - 6, 10, 3);
@@ -1305,7 +1306,7 @@ export class SkirtToolkitModal {
 
     ctx.strokeStyle = theme.grid;
     ctx.lineWidth = 1;
-    ctx.font = '10.5px monospace';
+    ctx.font = `10.5px ${UI_MONO}`;
     ctx.fillStyle = theme.textSec;
     for (const deg of [0, 30, 60, 90]) {
       const x = toX(deg);
@@ -1360,7 +1361,7 @@ export class SkirtToolkitModal {
     ctx.strokeStyle = theme.border;
     ctx.strokeRect(padL, padT, pw, ph);
 
-    ctx.font = '10px sans-serif';
+    ctx.font = `10px ${UI_SANS}`;
     ctx.fillStyle = theme.rose;
     ctx.fillRect(padL + 8, padT + 8, 10, 3);
     ctx.fillStyle = theme.text;

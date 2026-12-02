@@ -1,4 +1,6 @@
 import { getLabGlassIcon } from '../icons/labGlassIcons';
+import { renderControlGlassIcon } from '../icons/renderGlassIcons';
+import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { syncSwipePillIndicator } from '../lib/swipePill';
 import {
   favoriteKeyForLab,
@@ -231,10 +233,6 @@ function ensureStudioWorkspaceStyles(): void {
     .cgs-studio-card-head .hs-lab-glass-icon {
       flex-shrink: 0;
       display: block;
-      filter: drop-shadow(0 2px 5px rgba(2, 6, 23, 0.34));
-    }
-    [data-theme='light'] .cgs-studio-card-head .hs-lab-glass-icon {
-      filter: drop-shadow(0 1px 4px rgba(15, 23, 42, 0.22));
     }
     .cgs-studio-card-desc {
       font-size: 11.5px;
@@ -306,31 +304,31 @@ export class StudioWorkspace {
             class="cgs-studio-quick-btn is-primary"
             data-studio-action="onOpenAgentDashboard"
             data-tooltip="Open Agent Dashboard to monitor autonomous analysis runs"
-          >${iconSvg('ask', 13)}<span>Agent</span></button>
+          >${renderShellGlassIcon('ask-ai', 15)}<span>Agent</span></button>
           <button
             type="button"
             class="cgs-studio-quick-btn"
             data-studio-action="onOpenWorkflowWorkbench"
             data-tooltip="Open multi-step Scientific Workflow Workbench"
-          >${iconSvg('sliders', 13)}<span>Workflows</span></button>
+          >${renderShellGlassIcon('rail-labs', 15)}<span>Workflows</span></button>
           <button
             type="button"
             class="cgs-studio-quick-btn"
             data-studio-action="onToggleNotebookConsole"
             data-tooltip="Toggle interactive Python Notebook Console"
-          >${iconSvg('terminal', 13)}<span>Python</span></button>
+          >${renderShellGlassIcon('status-macro', 15)}<span>Python</span></button>
           <button
             type="button"
             class="cgs-studio-quick-btn"
             data-studio-action="onOpenRemoteCompute"
             data-tooltip="Configure Remote HPC cluster jobs and compute queues"
-          >${iconSvg('server-cluster', 13)}<span>HPC</span></button>
+          >${renderShellGlassIcon('status-gpu', 15)}<span>HPC</span></button>
           <button
             type="button"
             class="cgs-studio-quick-btn"
             data-studio-action="onOpenUniversalImporter"
             data-tooltip="Import FITS, HDF5, spectra tables, or archive datasets"
-          >${iconSvg('folder', 13)}<span>Import</span></button>
+          >${renderControlGlassIcon('map-open-fits', 15)}<span>Import</span></button>
         </div>
       </div>
       <div class="cgs-studio-controls">
@@ -342,7 +340,7 @@ export class StudioWorkspace {
             aria-pressed="false"
             data-tooltip="Show only your starred and pinned labs"
           >
-            ${iconSvg('star-filled', 13)}
+            ${renderShellGlassIcon('star-filled', 14)}
             <span>Starred</span>
             <span class="cgs-starred-count" data-slot="studio-starred-count">0</span>
           </button>
@@ -500,7 +498,7 @@ export class StudioWorkspace {
               aria-pressed="${starred ? 'true' : 'false'}"
               aria-label="${starred ? `Unstar ${escapeHtml(entry.title)}` : `Star ${escapeHtml(entry.title)}`}"
               data-tooltip="${starred ? 'Remove from Starred labs' : 'Pin to Starred labs'}"
-            >${iconSvg(starred ? 'star-filled' : 'star', 14)}</button>
+            >${renderShellGlassIcon(starred ? 'star-filled' : 'star-pin', 14)}</button>
           </div>
         `;
       })

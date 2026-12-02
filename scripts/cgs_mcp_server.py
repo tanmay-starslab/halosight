@@ -52,6 +52,7 @@ CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
     "cigale",
     "cloudy",
     "colossus",
+    "dsps",
     "eazy-sextractor",
     "emcee-dynesty",
     "enzo-grackle",
@@ -223,6 +224,35 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 },
             },
             "required": ["toolkit_id"],
+        },
+    },
+    "halosight_dsps_run": {
+        "name": "halosight_dsps_run",
+        "description": (
+            "Run the Dual-Engine DSPS/Diffstar differentiable stellar population synthesis solver "
+            "(Diffstar main-sequence + quenching SFH(t), SSP convolution across Z(t), Calzetti/Charlot-Fall "
+            "dust attenuation, JWST/HST/SDSS/LSST AB photometry, and analytic parameter gradients) via "
+            "POST /api/toolkits/dsps/run."
+        ),
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {"type": "string", "description": "Preset ID (mw_starforming_z0, quenched_elliptical_z05, dusty_starburst_z2, highz_jwst_z6)."},
+                "redshift": {"type": "number", "description": "Observation redshift z in [0.0, 12.0]."},
+                "lgm_halo": {"type": "number", "description": "Log10 halo mass at t_obs in M_sun."},
+                "lgm_crit": {"type": "number", "description": "Diffstar critical halo mass log10(M_crit / M_sun)."},
+                "t_quench_gyr": {"type": "number", "description": "Quenching onset cosmic time in Gyr."},
+                "dt_quench_gyr": {"type": "number", "description": "Quenching transition width in Gyr."},
+                "lg_q_drop": {"type": "number", "description": "Post-quenching SFR floor log10(q_drop)."},
+                "lg_z_solar": {"type": "number", "description": "Present-day metallicity log10(Z / Z_sun)."},
+                "a_v": {"type": "number", "description": "Dust V-band attenuation A_V in mag."},
+                "dust_law": {"type": "string", "enum": ["calzetti", "charlot_fall"]},
+                "filter_suite": {"type": "string", "enum": ["all", "jwst", "hst", "sdss", "lsst"]},
+                "payload": {"type": "object", "description": "Optional full DSPS/Diffstar request payload."},
+            },
         },
     },
     "halosight_galapy_run": {
@@ -1551,12 +1581,14 @@ class CgsMcpServer:
             "halosight_maps_render",
             "halosight_maps_fits",
             "halosight_maps_panel_grid",
+            "halosight_dsps_run",
             "halosight_halox_run",
             "halosight_powderday_run",
             "halosight_grizli_run",
             "halosight_pyigm_run",
         ):
             endpoint_map = {
+                "halosight_dsps_run": "/api/toolkits/dsps/run",
                 "halosight_halox_run": "/api/toolkits/halox/run",
                 "halosight_powderday_run": "/api/toolkits/powderday/run",
                 "halosight_grizli_run": "/api/toolkits/grizli/run",

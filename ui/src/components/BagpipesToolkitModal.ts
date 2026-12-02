@@ -4,6 +4,7 @@ import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
+import { UI_SANS } from '../utils/typography';
 
 export type BagpipesTabId = 'joint' | 'sfh' | 'script';
 export type BagpipesPresetId =
@@ -374,6 +375,19 @@ export class BagpipesToolkitModal {
   }
 
   private renderShell(): void {
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.head && !document.getElementById('cgs-bagpipes-responsive-styles')) {
+      const style = document.createElement('style');
+      style.id = 'cgs-bagpipes-responsive-styles';
+      style.textContent = `
+        @media (max-width: 1024px) {
+          .sps-body { grid-template-columns: 1fr !important; overflow-y: auto; }
+          .sps-sidebar { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
+          .sps-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+          .sps-dual-grid { grid-template-columns: 1fr !important; }
+        }
+      `;
+      document.head.appendChild(style);
+    }
     this.el.innerHTML = `
       <div class="sps-card" role="dialog" aria-modal="true" aria-label="Bagpipes Dual-Engine Spectro-Photometric Galaxy Studio" tabindex="-1">
         <header class="sps-header">
@@ -817,7 +831,7 @@ export class BagpipesToolkitModal {
       } else {
         this.engineMetaEl.textContent = 'Native Rust Engine (Export run_bagpipes.py for local Python)';
       }
-      this.engineMetaEl.title = status.note;
+      this.engineMetaEl.dataset.tooltip = status.note;
     } catch (err) {
       if (isAbortError(err) || controller.signal.aborted || seq !== this.statusSeq || !this.openFlag) {
         return;
@@ -1076,7 +1090,7 @@ export class BagpipesToolkitModal {
     ctx.strokeRect(pad.l, pad.t, pw, ph);
 
     ctx.fillStyle = pal.text;
-    ctx.font = '11px system-ui, -apple-system, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     for (const tick of [3727, 4861, 5007, 6563]) {
       const tx = sx(tick);
@@ -1162,7 +1176,7 @@ export class BagpipesToolkitModal {
     ctx.strokeRect(pad.l, pad.t, pw, ph);
 
     ctx.fillStyle = pal.text;
-    ctx.font = '11px system-ui, -apple-system, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     for (const tick of [0.4, 1.0, 2.0, 4.4]) {
       ctx.fillText(`${tick}`, sx(tick), h - 18);
@@ -1247,7 +1261,7 @@ export class BagpipesToolkitModal {
     ctx.strokeRect(pad.l, pad.t, pw, ph);
 
     ctx.fillStyle = pal.text;
-    ctx.font = '11px system-ui, -apple-system, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     for (let i = 0; i <= 4; i++) {
       const tv = (xMax * i) / 4;

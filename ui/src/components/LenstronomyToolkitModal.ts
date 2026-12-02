@@ -412,6 +412,18 @@ export class LenstronomyToolkitModal {
   }
 
   private buildDom(): void {
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.head && !document.getElementById('cgs-lenstronomy-responsive-styles')) {
+      const style = document.createElement('style');
+      style.id = 'cgs-lenstronomy-responsive-styles';
+      style.textContent = `
+        @media (max-width: 1024px) {
+          .lenstronomy-body { grid-template-columns: 1fr !important; overflow-y: auto; }
+          .lenstronomy-controls { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
+          .lenstronomy-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+        }
+      `;
+      document.head.appendChild(style);
+    }
     this.el.innerHTML = `
       <div class="studio-modal lenstronomy-modal" role="dialog" aria-modal="true" aria-label="lenstronomy Strong Gravitational Lensing Studio">
         <header class="lenstronomy-header">

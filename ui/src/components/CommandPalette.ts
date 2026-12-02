@@ -212,6 +212,7 @@ export interface CommandPaletteActions {
   onOpenGizmoFireToolkit?: () => void;
   onOpenHalotoolsToolkit?: () => void;
   onOpenHaloxToolkit?: () => void;
+  onOpenDspsToolkit?: () => void;
   onOpenPowderdayToolkit?: () => void;
   onOpenGrizliToolkit?: () => void;
   onOpenLenstronomyToolkit?: () => void;
@@ -1221,6 +1222,15 @@ export class CommandPalette {
       'halox jax autodiff toolkit dual engine hmf tinker08 tinker10 bias concentration diemer19 dutton14 sigma8 omega_m sensitivity',
       31,
       () => this.extraActions.onOpenHaloxToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'DSPS / Diffstar Differentiable SPS Toolkit',
+      'Dual-Engine Toolkit — Diffstar SFH(t), SSP convolution, Calzetti/Charlot-Fall dust, JWST/HST/SDSS/LSST AB photometry & analytic gradients',
+      'dsps diffstar jax autodiff toolkit dual engine sps sed sfh dust calzetti charlot fall jwst hst sdss lsst photometry quenching',
+      31,
+      () => this.extraActions.onOpenDspsToolkit?.(),
     );
     this.pushItem(
       items,
