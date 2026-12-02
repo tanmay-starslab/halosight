@@ -43,6 +43,7 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'pyigm',
   'pianistpy',
   'linetools',
+  'galapy',
   'thor',
 ] as const;
 
@@ -156,6 +157,8 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'thor-mcrt': 'thor',
   'pypeit-linetools': 'linetools',
   aodm: 'linetools',
+  'galapy-toolkit': 'galapy',
+  'galapy-sed': 'galapy',
 };
 
 const knownToolkitIds = new Set<string>(BUILTIN_TOOLKIT_IDS);

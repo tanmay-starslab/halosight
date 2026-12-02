@@ -28,6 +28,7 @@ pub mod fits_export_api;
 pub mod frb_api;
 pub mod galactic_dynamics_api;
 pub mod galaxy_props_api;
+pub mod galapy_toolkit_api;
 pub mod galax_toolkit_api;
 pub mod galpy_toolkit_api;
 pub mod gizmo_fire_toolkit_api;
@@ -1630,6 +1631,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/linetools/run",
             post(linetools_toolkit_api::linetools_run_handler),
+        )
+        // Dual-Engine GalaPy Panchromatic UV-to-Radio SED & Dust Attenuation Studio (Ronconi+24, Charlot & Fall 00)
+        .route(
+            "/api/toolkits/galapy/status",
+            get(galapy_toolkit_api::galapy_status_handler),
+        )
+        .route(
+            "/api/toolkits/galapy/run",
+            post(galapy_toolkit_api::galapy_run_handler),
         )
         // VoigtFit QSO / CGM / DLA Multi-Component Absorber Fitter (Krogager 2018)
         .route(
