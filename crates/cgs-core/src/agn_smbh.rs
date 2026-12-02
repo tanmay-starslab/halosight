@@ -1026,20 +1026,192 @@ fn linear_interp_in_bounds(xs: &[f64], ys: &[f64], xq: f64) -> Option<f64> {
         return None;
     }
     let idx = xs.partition_point(|&v| v < xq);
+    Some(linear_interp_at_idx(xs, ys, xq, idx))
+}
+
+#[inline]
+fn linear_interp_at_idx(xs: &[f64], ys: &[f64], xq: f64, idx: usize) -> f64 {
+    let n = xs.len();
     if idx == 0 {
-        return Some(ys[0]);
+        return ys[0];
     }
     if idx >= n {
-        return Some(ys[n - 1]);
+        return ys[n - 1];
     }
     let x0 = xs[idx - 1];
     let x1 = xs[idx];
     let dx = x1 - x0;
     if dx.abs() < 1.0e-12 {
-        Some(0.5 * (ys[idx - 1] + ys[idx]))
+        0.5 * (ys[idx - 1] + ys[idx])
     } else {
         let w = (xq - x0) / dx;
-        Some(ys[idx - 1] * (1.0 - w) + ys[idx] * w)
+        ys[idx - 1] * (1.0 - w) + ys[idx] * w
+    }
+}
+
+/// Reusable scratch buffers for zero-allocation ICCF bootstrap evaluations.
+struct IccfScratch {
+    a_buf: Vec<f64>,
+    b_buf: Vec<f64>,
+    r_buf: Vec<f64>,
+}
+
+impl IccfScratch {
+    fn with_capacity(n_epochs: usize, n_lags: usize) -> Self {
+        Self {
+            a_buf: Vec::with_capacity(n_epochs),
+            b_buf: Vec::with_capacity(n_epochs),
+            r_buf: Vec::with_capacity(n_lags.max(21)),
+        }
+    }
+}
+
+/// Evaluate the two-way interpolated Pearson correlation `(r1, r2)` at a single `lag`.
+/// When `sorted` is true, uses an O(N) monotonically advancing cursor instead of O(N log N) binary search.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_iccf_lag(
+    t_cont: &[f64],
+    f_cont: &[f64],
+    t_line: &[f64],
+    f_line: &[f64],
+    lag: f64,
+    sorted: bool,
+    a_buf: &mut Vec<f64>,
+    b_buf: &mut Vec<f64>,
+) -> (f64, f64) {
+    // Direction 1: interpolate line at t_cont + lag
+    a_buf.clear();
+    b_buf.clear();
+    let n_line = t_line.len();
+    if sorted && n_line >= 2 {
+        let lo = t_line[0];
+        let hi = t_line[n_line - 1];
+        let mut cursor = 0usize;
+        for i in 0..t_cont.len() {
+            let xq = t_cont[i] + lag;
+            if xq < lo {
+                continue;
+            }
+            if xq > hi {
+                break;
+            }
+            while cursor < n_line && t_line[cursor] < xq {
+                cursor += 1;
+            }
+            a_buf.push(f_cont[i]);
+            b_buf.push(linear_interp_at_idx(t_line, f_line, xq, cursor));
+        }
+    } else {
+        for i in 0..t_cont.len() {
+            if let Some(yl) = linear_interp_in_bounds(t_line, f_line, t_cont[i] + lag) {
+                a_buf.push(f_cont[i]);
+                b_buf.push(yl);
+            }
+        }
+    }
+    let r1 = pearson_r(a_buf, b_buf);
+
+    // Direction 2: interpolate continuum at t_line - lag
+    a_buf.clear();
+    b_buf.clear();
+    let n_cont = t_cont.len();
+    if sorted && n_cont >= 2 {
+        let lo = t_cont[0];
+        let hi = t_cont[n_cont - 1];
+        let mut cursor = 0usize;
+        for j in 0..t_line.len() {
+            let xq = t_line[j] - lag;
+            if xq < lo {
+                continue;
+            }
+            if xq > hi {
+                break;
+            }
+            while cursor < n_cont && t_cont[cursor] < xq {
+                cursor += 1;
+            }
+            a_buf.push(linear_interp_at_idx(t_cont, f_cont, xq, cursor));
+            b_buf.push(f_line[j]);
+        }
+    } else {
+        for j in 0..t_line.len() {
+            if let Some(yc) = linear_interp_in_bounds(t_cont, f_cont, t_line[j] - lag) {
+                a_buf.push(yc);
+                b_buf.push(f_line[j]);
+            }
+        }
+    }
+    let r2 = pearson_r(a_buf, b_buf);
+    (r1, r2)
+}
+
+/// Centroid-only ICCF helper reusing `scratch` buffers (zero heap allocations in bootstrap loops).
+#[allow(clippy::too_many_arguments)]
+fn compute_iccf_centroid_with_scratch(
+    t_cont: &[f64],
+    f_cont: &[f64],
+    t_line: &[f64],
+    f_line: &[f64],
+    lag_min: f64,
+    lag_max: f64,
+    n_lags: usize,
+    scratch: &mut IccfScratch,
+) -> f64 {
+    let n_grid = n_lags.max(21);
+    let dlag = (lag_max - lag_min) / (n_grid - 1) as f64;
+    let sorted = t_cont.windows(2).all(|w| w[0] <= w[1])
+        && t_line.windows(2).all(|w| w[0] <= w[1]);
+
+    scratch.r_buf.clear();
+    let mut best_idx = 0usize;
+    let mut r_max = f64::NEG_INFINITY;
+
+    for k in 0..n_grid {
+        let lag = lag_min + k as f64 * dlag;
+        let (r1, r2) = eval_iccf_lag(
+            t_cont,
+            f_cont,
+            t_line,
+            f_line,
+            lag,
+            sorted,
+            &mut scratch.a_buf,
+            &mut scratch.b_buf,
+        );
+        let r_avg = 0.5 * (r1 + r2);
+        if r_avg > r_max {
+            r_max = r_avg;
+            best_idx = k;
+        }
+        scratch.r_buf.push(r_avg);
+    }
+
+    if !r_max.is_finite() {
+        r_max = 0.0;
+    }
+    let tau_peak = lag_min + best_idx as f64 * dlag;
+    let thresh = 0.80 * r_max;
+
+    let mut left = best_idx;
+    while left > 0 && scratch.r_buf[left - 1] >= thresh {
+        left -= 1;
+    }
+    let mut right = best_idx;
+    while right + 1 < n_grid && scratch.r_buf[right + 1] >= thresh {
+        right += 1;
+    }
+    let mut w_sum = 0.0;
+    let mut tw_sum = 0.0;
+    for (k, &r_val) in scratch.r_buf.iter().enumerate().take(right + 1).skip(left) {
+        let w = r_val.max(0.0);
+        w_sum += w;
+        tw_sum += (lag_min + k as f64 * dlag) * w;
+    }
+    if w_sum > 0.0 {
+        tw_sum / w_sum
+    } else {
+        tau_peak
     }
 }
 
@@ -1089,31 +1261,21 @@ pub fn compute_iccf(
 
     let mut best_idx = 0usize;
     let mut r_max = f64::NEG_INFINITY;
+    let sorted = t_cont.windows(2).all(|w| w[0] <= w[1])
+        && t_line.windows(2).all(|w| w[0] <= w[1]);
 
     for k in 0..n_grid {
         let lag = lag_min + k as f64 * dlag;
-
-        // Direction 1: interpolate line at t_cont + lag
-        a_buf.clear();
-        b_buf.clear();
-        for i in 0..t_cont.len() {
-            if let Some(yl) = linear_interp_in_bounds(t_line, f_line, t_cont[i] + lag) {
-                a_buf.push(f_cont[i]);
-                b_buf.push(yl);
-            }
-        }
-        let r1 = pearson_r(&a_buf, &b_buf);
-
-        // Direction 2: interpolate continuum at t_line - lag
-        a_buf.clear();
-        b_buf.clear();
-        for j in 0..t_line.len() {
-            if let Some(yc) = linear_interp_in_bounds(t_cont, f_cont, t_line[j] - lag) {
-                a_buf.push(yc);
-                b_buf.push(f_line[j]);
-            }
-        }
-        let r2 = pearson_r(&a_buf, &b_buf);
+        let (r1, r2) = eval_iccf_lag(
+            t_cont,
+            f_cont,
+            t_line,
+            f_line,
+            lag,
+            sorted,
+            &mut a_buf,
+            &mut b_buf,
+        );
 
         let r_avg = 0.5 * (r1 + r2);
         if r_avg > r_max {
@@ -1348,6 +1510,7 @@ pub fn compute_blr_reverberation(req: &ReverberationRequest) -> ReverberationRes
     let mut b_fc = Vec::with_capacity(n_epochs);
     let mut b_fl = Vec::with_capacity(n_epochs);
     let mut keep_idx = Vec::with_capacity(n_epochs);
+    let mut iccf_scratch = IccfScratch::with_capacity(n_epochs, 91);
     for _ in 0..n_boot {
         keep_idx.clear();
         for _ in 0..n_epochs {
@@ -1367,7 +1530,16 @@ pub fn compute_blr_reverberation(req: &ReverberationRequest) -> ReverberationRes
             b_fc.push(continuum_flux[idx] + continuum_err[idx] * rng.next_normal());
             b_fl.push(line_flux[idx] + line_err[idx] * rng.next_normal());
         }
-        let (_pts, _tp, tc, _rm) = compute_iccf(&b_tc, &b_fc, &b_tc, &b_fl, lag_min, lag_max, 91);
+        let tc = compute_iccf_centroid_with_scratch(
+            &b_tc,
+            &b_fc,
+            &b_tc,
+            &b_fl,
+            lag_min,
+            lag_max,
+            91,
+            &mut iccf_scratch,
+        );
         if tc.is_finite() {
             boot_cents.push(tc);
         }
@@ -2832,5 +3004,54 @@ mod tests {
             (integral - 1.0).abs() < 1e-4,
             "Hemispherical average of Eddington limb-darkened projection must be 1.0, got {integral:.6}"
         );
+    }
+
+    #[test]
+    fn test_iccf_monotonic_cursor_and_scratch_centroid_parity() {
+        let n = 64usize;
+        let t_cont: Vec<f64> = (0..n).map(|i| i as f64 * 1.5).collect();
+        let f_cont: Vec<f64> = t_cont
+            .iter()
+            .map(|&t| 1.0 + 0.3 * (t / 7.0).sin() + 0.15 * (t / 13.0).cos())
+            .collect();
+        let t_line: Vec<f64> = (0..n).map(|i| i as f64 * 1.5 + 0.3).collect();
+        let f_line: Vec<f64> = t_line
+            .iter()
+            .map(|&t| 1.0 + 0.3 * ((t - 12.0) / 7.0).sin() + 0.15 * ((t - 12.0) / 13.0).cos())
+            .collect();
+
+        let (pts, _tp, tc_full, _rm) = compute_iccf(&t_cont, &f_cont, &t_line, &f_line, -10.0, 35.0, 91);
+        let mut scratch = IccfScratch::with_capacity(n, 91);
+        let tc_fast = compute_iccf_centroid_with_scratch(
+            &t_cont,
+            &f_cont,
+            &t_line,
+            &f_line,
+            -10.0,
+            35.0,
+            91,
+            &mut scratch,
+        );
+        assert!(
+            (tc_fast - tc_full).abs() < 1.0e-12,
+            "ICCF scratch centroid mismatch: {tc_fast} vs {tc_full}"
+        );
+        // Verify cursor-based eval_iccf_lag matches binary-search fallback identically
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for p in pts.iter().step_by(9) {
+            let (r1_ref, r2_ref) = eval_iccf_lag(
+                &t_cont,
+                &f_cont,
+                &t_line,
+                &f_line,
+                p.lag_days,
+                false,
+                &mut a,
+                &mut b,
+            );
+            assert!((p.r_line_interp - r1_ref).abs() < 1.0e-13);
+            assert!((p.r_cont_interp - r2_ref).abs() < 1.0e-13);
+        }
     }
 }
