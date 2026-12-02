@@ -89,8 +89,8 @@ class TestDocsAccuracy(unittest.TestCase):
 
         reg_ts = (ROOT / "ui" / "src" / "lib" / "toolkitRegistry.ts").read_text(encoding="utf-8")
         toolkit_count = len(re.findall(r"^\s+id:\s*['\"]([^'\"]+)['\"]", reg_ts, re.MULTILINE))
-        self.assertEqual(toolkit_count, 46)
-        self.assertIn("46/46 Dual-Engine", guide)
+        self.assertEqual(toolkit_count, 47)
+        self.assertIn("47/47 Dual-Engine", guide)
 
         # Verify all 11 previously omitted toolkits are documented in GUIDE.md
         for token in (

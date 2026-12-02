@@ -230,6 +230,7 @@ export interface CommandPaletteActions {
   onOpenSkirtToolkit?: () => void;
   onOpenSwiftToolkit?: () => void;
   onOpenTridentYtToolkit?: () => void;
+  onOpenYtWorkbenchToolkit?: () => void;
   onOpenVoigtfitToolkit?: () => void;
   onOpenVpfitToolkit?: () => void;
   onOpenXspecToolkit?: () => void;
@@ -1393,6 +1394,15 @@ export class CommandPalette {
       'trident yt toolkit dual engine synthetic spectra absorption ray cgm salsa cos hires',
       32,
       () => this.extraActions.onOpenTridentYtToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Native yt Workbench GUI',
+      'Persistent yt.load() Dataset Browser, Container and cut_region Builder, unyt Derived Fields & 6-Mode Plotter',
+      'yt unyt workbench native enzo arepo gizmo ramses flash athena gadget nyx slice projection phase profile cut_region',
+      32,
+      () => this.extraActions.onOpenYtWorkbenchToolkit?.(),
     );
     this.pushItem(
       items,
