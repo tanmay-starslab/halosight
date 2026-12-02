@@ -10,7 +10,9 @@
 //! - `POST /api/cosmo-evo/export`: Export RFC-4180 CSV, ApJ `deluxetable*` LaTeX,
 //!   or ADS BibTeX.
 
+use crate::AppState;
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -21,7 +23,6 @@ use cgs_core::cosmo_evolution::{
     CosmoEvoPreset, CosmoEvoRequest,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct CosmoEvoApiRequest {
@@ -124,27 +125,13 @@ pub async fn cosmo_evo_benchmarks_handler() -> Response {
     }
 }
 
-fn allowed_snapshot_scan_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd);
-    }
-    roots.push(std::env::temp_dir());
-    for var in ["CGS_DATA_DIR", "HALOSIGHT_DATA_DIR"] {
-        if let Ok(val) = std::env::var(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                roots.push(PathBuf::from(trimmed));
-            }
-        }
-    }
-    roots
-}
-
 /// `POST /api/cosmo-evo/scan-dir`
-pub async fn cosmo_evo_scan_dir_handler(Json(req): Json<CosmoEvoScanDirRequest>) -> Response {
+pub async fn cosmo_evo_scan_dir_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CosmoEvoScanDirRequest>,
+) -> Response {
     let dir = req.directory;
-    let roots = allowed_snapshot_scan_roots();
+    let roots = crate::security::allowed_data_roots(Some(state.cache.root()), false);
     let res =
         tokio::task::spawn_blocking(move || scan_snapshot_sequence_under_roots(&dir, &roots)).await;
     match res {

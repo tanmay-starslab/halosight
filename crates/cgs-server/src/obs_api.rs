@@ -89,6 +89,30 @@ pub async fn obs_surveys_handler(State(state): State<AppState>) -> Json<ObsSurve
     })
 }
 
+fn upsert_custom_survey(guard: &mut Vec<ObsSurvey>, mut survey: ObsSurvey) -> ObsSurvey {
+    // Avoid colliding with built-in survey IDs before searching custom surveys for replacement
+    if builtin_obs_surveys()
+        .iter()
+        .any(|b| b.id.eq_ignore_ascii_case(&survey.id))
+    {
+        survey.id = format!("{}_user", survey.id);
+    }
+
+    // Ensure unique ID if same name uploaded twice; replace existing custom survey with same ID.
+    if let Some(pos) = guard
+        .iter()
+        .position(|s| s.id.eq_ignore_ascii_case(&survey.id))
+    {
+        guard[pos] = survey.clone();
+    } else {
+        if guard.len() >= MAX_CUSTOM_SURVEYS {
+            guard.remove(0);
+        }
+        guard.push(survey.clone());
+    }
+    survey
+}
+
 /// `POST /api/obs/upload` — validate and store a user-uploaded CSV/TSV observational table.
 pub async fn obs_upload_handler(
     State(state): State<AppState>,
@@ -141,19 +165,7 @@ pub async fn obs_upload_handler(
         };
 
     if let Ok(mut guard) = state.custom_obs_surveys.write() {
-        // Ensure unique ID if same name uploaded twice; replace existing custom survey with same ID.
-        if let Some(pos) = guard.iter().position(|s| s.id == survey.id) {
-            guard[pos] = survey.clone();
-        } else {
-            if guard.len() >= MAX_CUSTOM_SURVEYS {
-                guard.remove(0);
-            }
-            // Avoid colliding with built-in survey IDs
-            if builtin_obs_surveys().iter().any(|b| b.id == survey.id) {
-                survey.id = format!("{}_user", survey.id);
-            }
-            guard.push(survey.clone());
-        }
+        survey = upsert_custom_survey(&mut guard, survey);
     }
 
     (StatusCode::OK, Json(ObsUploadResponse { survey })).into_response()
@@ -375,5 +387,65 @@ mod tests {
         assert_eq!(cm2_json["n_det"], 2);
         assert_eq!(cm2_json["n_limits"], 1);
         assert!((cm2_json["limit_satisfaction_frac"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn custom_survey_colliding_with_builtin_id_replaces_instead_of_duplicating() {
+        // 1. Direct collision with a built-in survey ID ("cos_halos" -> "cos_halos_user")
+        //    must replace on second upsert rather than inserting duplicate "cos_halos_user" entries.
+        let mut store = Vec::new();
+        let mut s = super::builtin_obs_surveys().into_iter().next().unwrap();
+        s.id = "cos_halos".to_string();
+        s.is_custom = true;
+        let first = super::upsert_custom_survey(&mut store, s.clone());
+        assert_eq!(first.id, "cos_halos_user");
+        let second = super::upsert_custom_survey(&mut store, s);
+        assert_eq!(second.id, "cos_halos_user");
+        assert_eq!(
+            store.len(),
+            1,
+            "upserting colliding built-in ID twice must replace cos_halos_user, not duplicate it"
+        );
+
+        // 2. End-to-end POST /api/obs/upload with same name twice replaces cleanly
+        let tmp = std::env::temp_dir().join(format!("cgs_obs_dup_test_{}", std::process::id()));
+        let state = AppState::new(&tmp, &tmp);
+        let app = build_router(state);
+
+        let payload = serde_json::json!({
+            "name": "cos_halos",
+            "ion": "OVI",
+            "csv_text": "x,y,y_err,limit\n0.2,14.5,0.1,det\n0.5,14.1,0.1,det\n"
+        });
+        for _ in 0..2 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/obs/upload")
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        let resp_list = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/obs/surveys")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_list.status(), StatusCode::OK);
+        let list_json: serde_json::Value =
+            serde_json::from_slice(&resp_list.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(list_json["custom_count"].as_u64().unwrap(), 1);
     }
 }

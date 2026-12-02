@@ -153,7 +153,7 @@ pub struct AiToolsManifest {
 pub fn build_tools_manifest() -> AiToolsManifest {
     AiToolsManifest {
         schema_version: "2025-03-26".into(),
-        server: format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION),
+        server: format!("halosight/{}", cgs_core::ENGINE_VERSION),
         mcp_compatible: true,
         tools: vec![
             AiToolSpec {
@@ -170,11 +170,35 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "impact_kpc": { "type": "number", "minimum": 0.0, "maximum": 5000.0 },
-                        "azimuth_deg": { "type": "number", "minimum": 0.0, "maximum": 360.0 },
-                        "inclination_deg": { "type": "number", "minimum": 0.0, "maximum": 90.0 },
-                        "ions": { "type": "array", "items": { "type": "string" } },
-                        "snr": { "type": "number", "minimum": 1.0, "maximum": 1000.0 }
+                        "impact_kpc": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 5000.0,
+                            "description": "Projected sightline impact parameter from halo center in kpc."
+                        },
+                        "azimuth_deg": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 360.0,
+                            "description": "Azimuthal angle of the sightline in the halo sky plane in degrees."
+                        },
+                        "inclination_deg": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 90.0,
+                            "description": "Halo viewing inclination angle in degrees (0 = face-on, 90 = edge-on)."
+                        },
+                        "ions": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional list of canonical ion names to synthesize (e.g., HI, MgII, CIV, OVI)."
+                        },
+                        "snr": {
+                            "type": "number",
+                            "minimum": 1.0,
+                            "maximum": 1000.0,
+                            "description": "Continuum signal-to-noise ratio per resolution element."
+                        }
                     },
                     "required": ["impact_kpc"]
                 }),
@@ -193,11 +217,31 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "ion": { "type": "string" },
-                        "velocity_kms": { "type": "array", "items": { "type": "number" } },
-                        "flux": { "type": "array", "items": { "type": "number" } },
-                        "flux_err": { "type": "array", "items": { "type": "number" } },
-                        "max_components": { "type": "integer", "minimum": 1, "maximum": 12 }
+                        "ion": {
+                            "type": "string",
+                            "description": "Canonical ion identifier for the absorption transition (e.g., HI, MgII, OVI)."
+                        },
+                        "velocity_kms": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "description": "Rest-frame velocity grid in km/s."
+                        },
+                        "flux": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "description": "Continuum-normalized transmitted flux array matching velocity_kms."
+                        },
+                        "flux_err": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "description": "Optional 1-sigma flux uncertainty array matching velocity_kms."
+                        },
+                        "max_components": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 12,
+                            "description": "Maximum number of Voigt velocity components to fit (1..=12)."
+                        }
                     },
                     "required": ["ion", "velocity_kms", "flux"]
                 }),
@@ -216,11 +260,32 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "simulation": { "type": "string" },
-                        "snapshot": { "type": "integer", "minimum": 0, "maximum": 99 },
-                        "subhalo_id": { "type": "integer", "minimum": 0 },
-                        "ions": { "type": "array", "items": { "type": "string" } },
-                        "n_sightlines": { "type": "integer", "minimum": 1, "maximum": 256 }
+                        "simulation": {
+                            "type": "string",
+                            "description": "IllustrisTNG simulation box identifier (e.g., TNG50-1, TNG100-1)."
+                        },
+                        "snapshot": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 99,
+                            "description": "IllustrisTNG snapshot index (0..=99)."
+                        },
+                        "subhalo_id": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Target Subfind subhalo ID within the selected snapshot."
+                        },
+                        "ions": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional list of UV/EUV/X-ray ion transitions to synthesize."
+                        },
+                        "n_sightlines": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 256,
+                            "description": "Number of sightlines to cast through the halo cutout (1..=256)."
+                        }
                     },
                     "required": ["simulation", "subhalo_id"]
                 }),
@@ -239,10 +304,27 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "field": { "type": "string" },
-                        "axis": { "type": "string", "enum": ["x", "y", "z"] },
-                        "width_kpc": { "type": "number", "minimum": 1.0, "maximum": 20000.0 },
-                        "resolution": { "type": "integer", "minimum": 64, "maximum": 1024 }
+                        "field": {
+                            "type": "string",
+                            "description": "Physical gas field to project (e.g., density, temperature, metallicity, xray_sb, sz_y)."
+                        },
+                        "axis": {
+                            "type": "string",
+                            "enum": ["x", "y", "z"],
+                            "description": "Projection line-of-sight axis ('x', 'y', or 'z')."
+                        },
+                        "width_kpc": {
+                            "type": "number",
+                            "minimum": 1.0,
+                            "maximum": 20000.0,
+                            "description": "Map field-of-view width in kpc."
+                        },
+                        "resolution": {
+                            "type": "integer",
+                            "minimum": 64,
+                            "maximum": 1024,
+                            "description": "Output square map resolution in pixels per side (64..=1024)."
+                        }
                     },
                     "required": ["field"]
                 }),
@@ -261,9 +343,23 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "n_rays": { "type": "integer", "minimum": 4, "maximum": 1000 },
-                        "r_max_kpc": { "type": "number", "minimum": 5.0, "maximum": 5000.0 },
-                        "ions": { "type": "array", "items": { "type": "string" } }
+                        "n_rays": {
+                            "type": "integer",
+                            "minimum": 4,
+                            "maximum": 1000,
+                            "description": "Number of sightlines to sample across the halo (4..=1000)."
+                        },
+                        "r_max_kpc": {
+                            "type": "number",
+                            "minimum": 5.0,
+                            "maximum": 5000.0,
+                            "description": "Maximum impact parameter radius in kpc."
+                        },
+                        "ions": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional list of canonical ion names to include in the survey."
+                        }
                     },
                     "required": ["n_rays"]
                 }),
@@ -282,9 +378,19 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "format": { "type": "string", "enum": ["csv", "json", "fits", "bibtex", "markdown"] },
-                        "include_fits": { "type": "boolean" },
-                        "include_provenance": { "type": "boolean" }
+                        "format": {
+                            "type": "string",
+                            "enum": ["csv", "json", "fits", "bibtex", "markdown"],
+                            "description": "Output export file format."
+                        },
+                        "include_fits": {
+                            "type": "boolean",
+                            "description": "Whether to include Voigt profile fit component parameters."
+                        },
+                        "include_provenance": {
+                            "type": "boolean",
+                            "description": "Whether to embed snapshot and solver provenance metadata."
+                        }
                     },
                     "required": ["format"]
                 }),
@@ -319,11 +425,28 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "survey_id": { "type": "string" },
-                        "ion": { "type": "string" },
-                        "sub_sample": { "type": "string" },
-                        "sim_x": { "type": "array", "items": { "type": "number" } },
-                        "sim_y": { "type": "array", "items": { "type": "number" } }
+                        "survey_id": {
+                            "type": "string",
+                            "description": "Built-in observational survey identifier (e.g., cos_halos, cubs, casbah)."
+                        },
+                        "ion": {
+                            "type": "string",
+                            "description": "Optional canonical ion identifier to filter the observational sample."
+                        },
+                        "sub_sample": {
+                            "type": "string",
+                            "description": "Optional galaxy sub-sample filter (e.g., star_forming, passive, all)."
+                        },
+                        "sim_x": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "description": "Simulated radial impact parameters (in kpc or b/R_vir matching the survey)."
+                        },
+                        "sim_y": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "description": "Simulated column densities log10(N / cm^-2) corresponding to sim_x."
+                        }
                     },
                     "required": ["survey_id", "sim_x", "sim_y"]
                 }),
@@ -342,11 +465,31 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "num_rays": { "type": "integer", "minimum": 1, "maximum": 1000 },
-                        "b_min_kpc": { "type": "number", "minimum": 0.0 },
-                        "b_max_kpc": { "type": "number", "minimum": 1.0 },
-                        "seed": { "type": "integer" },
-                        "ions": { "type": "array", "items": { "type": "string" } }
+                        "num_rays": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 1000,
+                            "description": "Number of sightlines to sample across the halo (1..=1000)."
+                        },
+                        "b_min_kpc": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "description": "Minimum impact parameter in kpc."
+                        },
+                        "b_max_kpc": {
+                            "type": "number",
+                            "minimum": 1.0,
+                            "description": "Maximum impact parameter in kpc."
+                        },
+                        "seed": {
+                            "type": "integer",
+                            "description": "Deterministic PRNG seed for sightline placement."
+                        },
+                        "ions": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional list of canonical ion names to compute in the catalog."
+                        }
                     }
                 }),
             },
@@ -364,7 +507,11 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "format": { "type": "string", "enum": ["bibtex", "markdown", "methods"] }
+                        "format": {
+                            "type": "string",
+                            "enum": ["bibtex", "markdown", "methods"],
+                            "description": "Citation card output format ('bibtex', 'markdown', or 'methods')."
+                        }
                     }
                 }),
             },
@@ -382,7 +529,10 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "task_id": { "type": "string" }
+                        "task_id": {
+                            "type": "string",
+                            "description": "Optional Agent Workspace task identifier to filter artifacts."
+                        }
                     }
                 }),
             },
@@ -400,10 +550,23 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "name": { "type": "string" },
-                        "format": { "type": "string", "enum": ["csv", "json", "markdown", "bibtex", "svg", "fits", "text"] },
-                        "summary": { "type": "string" },
-                        "content": { "type": "string" }
+                        "name": {
+                            "type": "string",
+                            "description": "Human-readable artifact filename or title."
+                        },
+                        "format": {
+                            "type": "string",
+                            "enum": ["csv", "json", "markdown", "bibtex", "svg", "fits", "text"],
+                            "description": "Artifact serialization format."
+                        },
+                        "summary": {
+                            "type": "string",
+                            "description": "Optional short summary describing the artifact contents."
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "Full text payload of the artifact to store."
+                        }
                     },
                     "required": ["name", "format", "content"]
                 }),

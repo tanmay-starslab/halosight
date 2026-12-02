@@ -244,39 +244,55 @@ fn extract_snapshot_pv_slice(
     let los = camera.los;
     let n_cells = snap.x_kpc.len();
 
-    // Compute mass-weighted bulk LOS velocity and velocity dispersion to size the PV velocity axis
-    let mut m_tot = 0.0_f64;
-    let mut v_sum = 0.0_f64;
-    for i in 0..n_cells {
-        let m = (snap.mass_msun[i] as f64).max(0.0);
-        if !m.is_finite() || m <= 0.0 {
-            continue;
-        }
-        let v_los = (snap.vx_kms[i] as f64) * los[0]
-            + (snap.vy_kms[i] as f64) * los[1]
-            + (snap.vz_kms[i] as f64) * los[2];
-        if v_los.is_finite() {
-            m_tot += m;
-            v_sum += m * v_los;
-        }
-    }
-    let v_bulk = if m_tot > 0.0 { v_sum / m_tot } else { 0.0 };
-
-    let mut v_var = 0.0_f64;
-    for i in 0..n_cells {
-        let m = (snap.mass_msun[i] as f64).max(0.0);
-        if !m.is_finite() || m <= 0.0 {
-            continue;
-        }
-        let v_los = (snap.vx_kms[i] as f64) * los[0]
-            + (snap.vy_kms[i] as f64) * los[1]
-            + (snap.vz_kms[i] as f64) * los[2]
-            - v_bulk;
-        if v_los.is_finite() {
-            v_var += m * v_los * v_los;
-        }
-    }
-    let v_rms = if m_tot > 0.0 { (v_var / m_tot).sqrt() } else { 150.0 };
+    // Compute mass-weighted bulk LOS velocity and velocity dispersion in a single Rayon-parallel
+    // pass using Chan's parallel weighted online variance merge.
+    use rayon::prelude::*;
+    let min_len = (n_cells / (2 * rayon::current_num_threads().max(1))).max(4096);
+    let (m_tot, v_bulk, v_m2) = (0..n_cells)
+        .into_par_iter()
+        .with_min_len(min_len)
+        .fold(
+            || (0.0_f64, 0.0_f64, 0.0_f64),
+            |(mut m_acc, mut mean, mut m2), i| {
+                let m = (snap.mass_msun[i] as f64).max(0.0);
+                if !m.is_finite() || m <= 0.0 {
+                    return (m_acc, mean, m2);
+                }
+                let v_los = (snap.vx_kms[i] as f64) * los[0]
+                    + (snap.vy_kms[i] as f64) * los[1]
+                    + (snap.vz_kms[i] as f64) * los[2];
+                if v_los.is_finite() {
+                    let m_new = m_acc + m;
+                    let delta = v_los - mean;
+                    let mean_new = mean + (m / m_new) * delta;
+                    m2 += m * delta * (v_los - mean_new);
+                    m_acc = m_new;
+                    mean = mean_new;
+                }
+                (m_acc, mean, m2)
+            },
+        )
+        .reduce(
+            || (0.0_f64, 0.0_f64, 0.0_f64),
+            |(m_a, mean_a, m2_a), (m_b, mean_b, m2_b)| {
+                if m_b == 0.0 {
+                    return (m_a, mean_a, m2_a);
+                }
+                if m_a == 0.0 {
+                    return (m_b, mean_b, m2_b);
+                }
+                let m = m_a + m_b;
+                let delta = mean_b - mean_a;
+                let mean = mean_a + delta * (m_b / m);
+                let m2 = m2_a + m2_b + delta * delta * (m_a * m_b / m);
+                (m, mean, m2)
+            },
+        );
+    let v_rms = if m_tot > 0.0 {
+        (v_m2 / m_tot).max(0.0).sqrt()
+    } else {
+        150.0
+    };
     let v_half = (v_rms * 3.0).clamp(250.0, 1500.0);
     let dv_kms = (2.0 * v_half) / ((n_vel - 1) as f64);
     let velocity_kms: Vec<f64> = (0..n_vel)
@@ -284,66 +300,105 @@ fn extract_snapshot_pv_slice(
         .collect();
 
     let half_slit_kpc = (0.5 * width_px * pix_kpc).max(0.75 * pix_kpc);
-    let mut values = vec![0.0_f64; n_vel * n_pos];
+    let grid_len = n_vel * n_pos;
 
-    for i in 0..n_cells {
-        let m = (snap.mass_msun[i] as f64).max(0.0);
-        if !m.is_finite() || m <= 0.0 {
-            continue;
-        }
-        let dx = (snap.x_kpc[i] as f64) - center[0];
-        let dy = (snap.y_kpc[i] as f64) - center[1];
-        let dz = (snap.z_kpc[i] as f64) - center[2];
-        let u = dx * r[0] + dy * r[1] + dz * r[2];
-        let v = dx * u_vec[0] + dy * u_vec[1] + dz * u_vec[2];
+    // Parallel cell deposition using separable 1D Gaussian weight stack buffers
+    // (p_len + v_len exp() calls instead of p_len * v_len) and row-major inner loop.
+    let values = (0..n_cells)
+        .into_par_iter()
+        .with_min_len(min_len)
+        .fold(
+            || vec![0.0_f64; grid_len],
+            |mut acc, i| {
+                let m = (snap.mass_msun[i] as f64).max(0.0);
+                if !m.is_finite() || m <= 0.0 {
+                    return acc;
+                }
+                let dx = (snap.x_kpc[i] as f64) - center[0];
+                let dy = (snap.y_kpc[i] as f64) - center[1];
+                let dz = (snap.z_kpc[i] as f64) - center[2];
+                let u = dx * r[0] + dy * r[1] + dz * r[2];
+                let v = dx * u_vec[0] + dy * u_vec[1] + dz * u_vec[2];
 
-        let du_c = u - u0;
-        let dv_c = v - v0;
-        let s_kpc = du_c * tx + dv_c * ty;
-        let d_perp = (du_c * nx_perp + dv_c * ny_perp).abs();
+                let du_c = u - u0;
+                let dv_c = v - v0;
+                let s_kpc = du_c * tx + dv_c * ty;
+                let d_perp = (du_c * nx_perp + dv_c * ny_perp).abs();
 
-        let h_kpc = (snap.hsml_kpc[i] as f64)
-            .clamp(pix_kpc, 0.12 * half_extent_kpc);
-        let sigma_perp = half_slit_kpc.max(0.5 * h_kpc);
-        if d_perp > 3.0 * sigma_perp {
-            continue;
-        }
-        let sigma_s = ds_kpc.max(0.5 * h_kpc);
-        if s_kpc < -2.5 * sigma_s || s_kpc > length_kpc + 2.5 * sigma_s {
-            continue;
-        }
+                let h_kpc = (snap.hsml_kpc[i] as f64).clamp(pix_kpc, 0.12 * half_extent_kpc);
+                let sigma_perp = half_slit_kpc.max(0.5 * h_kpc);
+                if d_perp > 3.0 * sigma_perp {
+                    return acc;
+                }
+                let sigma_s = ds_kpc.max(0.5 * h_kpc);
+                if s_kpc < -2.5 * sigma_s || s_kpc > length_kpc + 2.5 * sigma_s {
+                    return acc;
+                }
 
-        let v_los = (snap.vx_kms[i] as f64) * los[0]
-            + (snap.vy_kms[i] as f64) * los[1]
-            + (snap.vz_kms[i] as f64) * los[2]
-            - v_bulk;
-        if !v_los.is_finite() {
-            continue;
-        }
-        let temp_k = (snap.temp_k[i] as f64).clamp(1e2, 1e9);
-        // Thermal H Doppler broadening sigma_th = sqrt(k_B T / m_p) ~ 0.0908 * sqrt(T) km/s
-        let sigma_v = (0.0908 * temp_k.sqrt()).clamp(dv_kms * 0.9, 0.25 * v_half);
+                let v_los = (snap.vx_kms[i] as f64) * los[0]
+                    + (snap.vy_kms[i] as f64) * los[1]
+                    + (snap.vz_kms[i] as f64) * los[2]
+                    - v_bulk;
+                if !v_los.is_finite() {
+                    return acc;
+                }
+                let temp_k = (snap.temp_k[i] as f64).clamp(1e2, 1e9);
+                // Thermal H Doppler broadening sigma_th = sqrt(k_B T / m_p) ~ 0.0908 * sqrt(T) km/s
+                let sigma_v = (0.0908 * temp_k.sqrt()).clamp(dv_kms * 0.9, 0.25 * v_half);
 
-        let w_perp = (-0.5 * (d_perp / sigma_perp).powi(2)).exp();
-        let ip_min = (((s_kpc - 2.5 * sigma_s) / ds_kpc).floor() as isize).clamp(0, (n_pos - 1) as isize) as usize;
-        let ip_max = (((s_kpc + 2.5 * sigma_s) / ds_kpc).ceil() as isize).clamp(0, (n_pos - 1) as isize) as usize;
-        let iv_min = (((v_los - 2.5 * sigma_v + v_half) / dv_kms).floor() as isize).clamp(0, (n_vel - 1) as isize) as usize;
-        let iv_max = (((v_los + 2.5 * sigma_v + v_half) / dv_kms).ceil() as isize).clamp(0, (n_vel - 1) as isize) as usize;
+                let w_perp = (-0.5 * (d_perp / sigma_perp).powi(2)).exp();
+                let base_m_perp = m * w_perp;
+                if base_m_perp <= 0.0 {
+                    return acc;
+                }
+                let ip_min = (((s_kpc - 2.5 * sigma_s) / ds_kpc).floor() as isize)
+                    .clamp(0, (n_pos - 1) as isize) as usize;
+                let ip_max = (((s_kpc + 2.5 * sigma_s) / ds_kpc).ceil() as isize)
+                    .clamp(0, (n_pos - 1) as isize) as usize;
+                let iv_min = (((v_los - 2.5 * sigma_v + v_half) / dv_kms).floor() as isize)
+                    .clamp(0, (n_vel - 1) as isize) as usize;
+                let iv_max = (((v_los + 2.5 * sigma_v + v_half) / dv_kms).ceil() as isize)
+                    .clamp(0, (n_vel - 1) as isize) as usize;
 
-        for ip in ip_min..=ip_max {
-            let s_bin = (ip as f64) * ds_kpc;
-            let ws = (-0.5 * ((s_bin - s_kpc) / sigma_s).powi(2)).exp();
-            let base_w = m * w_perp * ws;
-            if base_w <= 0.0 {
-                continue;
-            }
-            for iv in iv_min..=iv_max {
-                let v_bin = velocity_kms[iv];
-                let wv = (-0.5 * ((v_bin - v_los) / sigma_v).powi(2)).exp();
-                values[iv * n_pos + ip] += base_w * wv;
-            }
-        }
-    }
+                let p_len = ip_max - ip_min + 1;
+                let v_len = iv_max - iv_min + 1;
+                let inv_sigma_s = 1.0 / sigma_s;
+                let inv_sigma_v = 1.0 / sigma_v;
+
+                let mut ws_buf = [0.0_f64; 128];
+                for (k, slot) in ws_buf.iter_mut().take(p_len).enumerate() {
+                    let s_bin = ((ip_min + k) as f64) * ds_kpc;
+                    let z_s = (s_bin - s_kpc) * inv_sigma_s;
+                    *slot = base_m_perp * (-0.5 * z_s * z_s).exp();
+                }
+
+                let mut wv_buf = [0.0_f64; 64];
+                for (k, slot) in wv_buf.iter_mut().take(v_len).enumerate() {
+                    let v_bin = velocity_kms[iv_min + k];
+                    let z_v = (v_bin - v_los) * inv_sigma_v;
+                    *slot = (-0.5 * z_v * z_v).exp();
+                }
+
+                let ws_slice = &ws_buf[..p_len];
+                for (kv, &wv_k) in wv_buf.iter().take(v_len).enumerate() {
+                    let row_start = (iv_min + kv) * n_pos + ip_min;
+                    let row = &mut acc[row_start..row_start + p_len];
+                    for (dst, &ws_k) in row.iter_mut().zip(ws_slice.iter()) {
+                        *dst += wv_k * ws_k;
+                    }
+                }
+                acc
+            },
+        )
+        .reduce(
+            || vec![0.0_f64; grid_len],
+            |mut a, b| {
+                for (dst, &src) in a.iter_mut().zip(b.iter()) {
+                    *dst += src;
+                }
+                a
+            },
+        );
 
     let mut vmin = f64::INFINITY;
     let mut vmax = f64::NEG_INFINITY;
@@ -1172,5 +1227,168 @@ mod tests {
         )
         .unwrap();
         assert!(json["pv"]["vmax"].as_f64().unwrap() > 0.0, "rescaled 256x256 IFU slit must hit cube center");
+    }
+
+    #[test]
+    fn test_pv_slice_separable_parallel_matches_scalar_reference() {
+        use cgs_core::projections::ProjectionCamera;
+        use cgs_core::snapshot::GasSnapshot;
+
+        let snap = GasSnapshot::generate_for_object(
+            "cgm-pv-test",
+            Some("CGM"),
+            Some("TNG50-1"),
+            Some(320.0),
+            1200,
+        );
+        let slit = cgs_core::regions::PvSlit {
+            x0: 64.0,
+            y0: 128.0,
+            x1: 192.0,
+            y1: 128.0,
+            width_px: 4.0,
+        };
+        let camera = ProjectionCamera::from_view_name(&snap, "xz");
+        let map_w = 256usize;
+        let map_h = 256usize;
+        let half_extent_kpc = 200.0;
+
+        let got = super::extract_snapshot_pv_slice(
+            &snap,
+            &camera,
+            &slit,
+            map_w,
+            map_h,
+            half_extent_kpc,
+            0.1,
+        )
+        .expect("PV slice extraction");
+
+        // Scalar reference mirroring the original 3-pass nested-exp implementation
+        let mw = map_w as f64;
+        let mh = map_h as f64;
+        let u0 = ((slit.x0 / mw) * 2.0 - 1.0) * half_extent_kpc;
+        let v0 = ((slit.y0 / mh) * 2.0 - 1.0) * half_extent_kpc;
+        let u1 = ((slit.x1 / mw) * 2.0 - 1.0) * half_extent_kpc;
+        let v1 = ((slit.y1 / mh) * 2.0 - 1.0) * half_extent_kpc;
+        let du = u1 - u0;
+        let dv = v1 - v0;
+        let length_kpc = (du * du + dv * dv).sqrt();
+        let tx = du / length_kpc;
+        let ty = dv / length_kpc;
+        let nx_perp = -ty;
+        let ny_perp = tx;
+        let pix_kpc = (2.0 * half_extent_kpc) / mw.max(mh);
+        let n_pos = got.n_pos;
+        let n_vel = got.n_vel;
+        let ds_kpc = length_kpc / ((n_pos - 1) as f64);
+        let center = snap.effective_center_kpc();
+        let r = camera.right;
+        let u_vec = camera.up;
+        let los = camera.los;
+        let n_cells = snap.x_kpc.len();
+
+        let mut m_tot = 0.0_f64;
+        let mut v_sum = 0.0_f64;
+        for i in 0..n_cells {
+            let m = (snap.mass_msun[i] as f64).max(0.0);
+            if !m.is_finite() || m <= 0.0 {
+                continue;
+            }
+            let v_los = (snap.vx_kms[i] as f64) * los[0]
+                + (snap.vy_kms[i] as f64) * los[1]
+                + (snap.vz_kms[i] as f64) * los[2];
+            if v_los.is_finite() {
+                m_tot += m;
+                v_sum += m * v_los;
+            }
+        }
+        let v_bulk = if m_tot > 0.0 { v_sum / m_tot } else { 0.0 };
+        let mut v_var = 0.0_f64;
+        for i in 0..n_cells {
+            let m = (snap.mass_msun[i] as f64).max(0.0);
+            if !m.is_finite() || m <= 0.0 {
+                continue;
+            }
+            let v_los = (snap.vx_kms[i] as f64) * los[0]
+                + (snap.vy_kms[i] as f64) * los[1]
+                + (snap.vz_kms[i] as f64) * los[2]
+                - v_bulk;
+            if v_los.is_finite() {
+                v_var += m * v_los * v_los;
+            }
+        }
+        let v_rms = if m_tot > 0.0 { (v_var / m_tot).sqrt() } else { 150.0 };
+        let v_half = (v_rms * 3.0).clamp(250.0, 1500.0);
+        let dv_kms = (2.0 * v_half) / ((n_vel - 1) as f64);
+        let velocity_kms: Vec<f64> = (0..n_vel).map(|iv| -v_half + (iv as f64) * dv_kms).collect();
+        let half_slit_kpc = (0.5 * slit.width_px * pix_kpc).max(0.75 * pix_kpc);
+        let mut expected = vec![0.0_f64; n_vel * n_pos];
+
+        for i in 0..n_cells {
+            let m = (snap.mass_msun[i] as f64).max(0.0);
+            if !m.is_finite() || m <= 0.0 {
+                continue;
+            }
+            let dx = (snap.x_kpc[i] as f64) - center[0];
+            let dy = (snap.y_kpc[i] as f64) - center[1];
+            let dz = (snap.z_kpc[i] as f64) - center[2];
+            let u = dx * r[0] + dy * r[1] + dz * r[2];
+            let v = dx * u_vec[0] + dy * u_vec[1] + dz * u_vec[2];
+            let du_c = u - u0;
+            let dv_c = v - v0;
+            let s_kpc = du_c * tx + dv_c * ty;
+            let d_perp = (du_c * nx_perp + dv_c * ny_perp).abs();
+            let h_kpc = (snap.hsml_kpc[i] as f64).clamp(pix_kpc, 0.12 * half_extent_kpc);
+            let sigma_perp = half_slit_kpc.max(0.5 * h_kpc);
+            if d_perp > 3.0 * sigma_perp {
+                continue;
+            }
+            let sigma_s = ds_kpc.max(0.5 * h_kpc);
+            if s_kpc < -2.5 * sigma_s || s_kpc > length_kpc + 2.5 * sigma_s {
+                continue;
+            }
+            let v_los = (snap.vx_kms[i] as f64) * los[0]
+                + (snap.vy_kms[i] as f64) * los[1]
+                + (snap.vz_kms[i] as f64) * los[2]
+                - v_bulk;
+            if !v_los.is_finite() {
+                continue;
+            }
+            let temp_k = (snap.temp_k[i] as f64).clamp(1e2, 1e9);
+            let sigma_v = (0.0908 * temp_k.sqrt()).clamp(dv_kms * 0.9, 0.25 * v_half);
+            let w_perp = (-0.5 * (d_perp / sigma_perp).powi(2)).exp();
+            let ip_min = (((s_kpc - 2.5 * sigma_s) / ds_kpc).floor() as isize)
+                .clamp(0, (n_pos - 1) as isize) as usize;
+            let ip_max = (((s_kpc + 2.5 * sigma_s) / ds_kpc).ceil() as isize)
+                .clamp(0, (n_pos - 1) as isize) as usize;
+            let iv_min = (((v_los - 2.5 * sigma_v + v_half) / dv_kms).floor() as isize)
+                .clamp(0, (n_vel - 1) as isize) as usize;
+            let iv_max = (((v_los + 2.5 * sigma_v + v_half) / dv_kms).ceil() as isize)
+                .clamp(0, (n_vel - 1) as isize) as usize;
+            for ip in ip_min..=ip_max {
+                let s_bin = (ip as f64) * ds_kpc;
+                let ws = (-0.5 * ((s_bin - s_kpc) / sigma_s).powi(2)).exp();
+                let base_w = m * w_perp * ws;
+                if base_w <= 0.0 {
+                    continue;
+                }
+                for iv in iv_min..=iv_max {
+                    let v_bin = velocity_kms[iv];
+                    let wv = (-0.5 * ((v_bin - v_los) / sigma_v).powi(2)).exp();
+                    expected[iv * n_pos + ip] += base_w * wv;
+                }
+            }
+        }
+
+        assert_eq!(got.values.len(), expected.len());
+        let max_val = expected.iter().copied().fold(0.0_f64, f64::max).max(1.0);
+        for (idx, (&g, &e)) in got.values.iter().zip(expected.iter()).enumerate() {
+            let rel = (g - e).abs() / max_val;
+            assert!(
+                rel < 1e-11,
+                "PV pixel {idx} diverged from scalar reference: got={g} expected={e} rel={rel}"
+            );
+        }
     }
 }

@@ -147,6 +147,7 @@ export type LabsHubActions = Partial<Record<LabHubActionKey, () => void>>;
 
 export interface LabsHubToolkitCallbacks {
   onPopOutToolkit?: (toolkitId: string) => void;
+  onFloatToolkit?: (toolkitId: string) => void;
   onOpenToolkit?: (toolkitId: string) => void;
 }
 

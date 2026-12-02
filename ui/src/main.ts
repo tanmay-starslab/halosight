@@ -1,6 +1,7 @@
 import './styles/studio.css';
 import './styles/tactile-workspaces.css';
 import './styles/glass-icons.css';
+import './styles/floating-windows.css';
 import {
   API_BASE,
   checkBackendHealth,
@@ -16,6 +17,10 @@ import { normalizeToolkitId } from './lib/toolkitIds';
 import { volumeDecodeClient } from './workers/volumeDecodeClient';
 import type { AskNavigateAction, AskStudioContext } from './components/AskChatDrawer';
 import { ExplorerHud } from './components/ExplorerHud';
+import {
+  floatingWindowManager,
+  openFloatingToolkitWindow,
+} from './components/FloatingWindowManager';
 import type { ExportContext } from './components/ExportModal';
 import type { FigureComposerContext } from './components/FigureComposerModal';
 import type { HodSurveyPresetId } from './components/HalotoolsToolkitModal';
@@ -136,13 +141,14 @@ import type {
   TransferPresetId,
   UiMode,
 } from './types';
+import { installDelegatedRovingTablist } from './lib/rovingTablist';
 import { uisfx } from './utils/uisfx';
 
 const OPEN_MODAL_SELECTOR =
-  '.modal-backdrop.open, .vo-backdrop.open, .ion-zoom-backdrop.open, .palette-backdrop.open';
+  '.modal-backdrop.open, .vo-backdrop.open, .ion-zoom-backdrop.open, .palette-backdrop.open, .obs2d-ds9-overlay.open';
 const OPEN_MODAL_DIALOG_SELECTOR = '[role="dialog"][aria-modal="true"]';
 const MODAL_WATCH_SELECTOR =
-  '.modal-backdrop, .vo-backdrop, .ion-zoom-backdrop, .palette-backdrop, [role="dialog"]';
+  '.modal-backdrop, .vo-backdrop, .ion-zoom-backdrop, .palette-backdrop, .obs2d-ds9-overlay, [role="dialog"]';
 
 const FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -5916,6 +5922,9 @@ function bootstrap(): void {
     onPopOutToolkit: (toolkitId: string) => {
       popOutToolkit(toolkitId);
     },
+    onFloatToolkit: (toolkitId: string) => {
+      openFloatingToolkitWindow(toolkitId);
+    },
     onOpenToolkit: (toolkitId: string) => {
       void import('./lib/toolkitRegistry').then(({ getToolkitById }) => {
         const spec = getToolkitById(toolkitId);
@@ -6586,7 +6595,9 @@ function bootstrap(): void {
 
   installUnifiedTooltip();
   installModalFocusTrap();
+  installDelegatedRovingTablist();
   initLiveRpcSync();
+  floatingWindowManager.startSync();
 
   // Lightweight remote compute status probe without eagerly loading RemoteComputeModal chunk
   void fetch(`${API_BASE}/api/remote/status`)

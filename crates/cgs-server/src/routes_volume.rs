@@ -224,10 +224,8 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
     // stay on the blocking pool with the voxelizer.
     let res = tokio::task::spawn_blocking(move || {
         let cube = voxelize_cube(&loaded.snapshot, &loaded.index, &vreq);
-        if let Ok(mut c) = counters.write() {
-            c.last_voxelize_ms = Some(cube.elapsed_ms);
-            c.total_voxelizations += 1;
-        }
+        counters.set_last_voxelize_ms(cube.elapsed_ms);
+        counters.add_voxelizations(1);
         let (z1, z2) = compute_stretch_limits(
             &cube.data,
             stretch_mode,
@@ -855,10 +853,8 @@ async fn execute_multilevel_volume_request(
             None,
             stretch_mode,
         );
-        if let Ok(mut c) = counters.write() {
-            c.last_voxelize_ms = Some(mv.elapsed_ms);
-            c.total_voxelizations += 1;
-        }
+        counters.set_last_voxelize_ms(mv.elapsed_ms);
+        counters.add_voxelizations(1);
         let body = if want_binary {
             Some(mv.to_concatenated_bytes())
         } else {
@@ -1636,10 +1632,8 @@ pub(crate) async fn local_viz_clipmap_handler(
             field,
             redshift,
         );
-        if let Ok(mut c) = counters.write() {
-            c.last_voxelize_ms = Some(brick.elapsed_ms);
-            c.total_voxelizations += 1;
-        }
+        counters.set_last_voxelize_ms(brick.elapsed_ms);
+        counters.add_voxelizations(1);
         let vram_bytes = brick.vram_bytes();
         let (quantized_u8_b64, raw_bytes) = if want_binary {
             (None, brick.quantized_u8)

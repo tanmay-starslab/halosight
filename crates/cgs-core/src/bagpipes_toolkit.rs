@@ -520,8 +520,9 @@ pub fn dust_attenuation_ratio(
             let num = lam_um * lam_um * gamma * gamma;
             let den = (lam_um * lam_um - lam0 * lam0).powi(2) + num;
             let drude = salim_bump * (num / den.max(1e-12));
-            // Effective R_V scales with delta (Salim+18 Eq. 5 approximation)
-            let rv_eff = (rv_calz / (rv_calz * (0.44 / 0.55_f64).powf(salim_delta) - rv_calz + 1.0))
+            // Effective R_V scales with delta (Salim+18 Eq. 5, with k_Calz(B) = R_V,Calz + 1)
+            let rv_eff = (rv_calz
+                / ((rv_calz + 1.0) * (0.44 / 0.55_f64).powf(salim_delta) - rv_calz))
                 .clamp(1.8, 7.5);
             // Salim+18 Eq. 8: k_Salim(lam) = k_Calz(lam) * (rv_eff / rv_calz) * (lam / 0.55)^delta + D(lam),
             // so A(lam) / A_V = k_Salim / rv_eff = (k_Calz / rv_calz) * (lam / 0.55)^delta + D(lam) / rv_eff.
@@ -1734,6 +1735,28 @@ mod tests {
                 p_tot.flux_model_ujy,
                 p_st.flux_model_ujy,
                 p_tot.nebular_flux_ujy
+            );
+        }
+    }
+
+    #[test]
+    fn test_salim_dust_law_rv_eff_matches_salim18_eq5() {
+        // Salim et al. (2018, ApJ 859, 11, Eq. 5):
+        // R_V,eff = R_V,Calz / [(R_V,Calz + 1) * (0.44 / 0.55)^delta - R_V,Calz].
+        // At lambda = 2175 A, Drude profile D(2175 A) = salim_bump, so
+        // A(2175)/A_V(bump=B) - A(2175)/A_V(bump=0) = B / R_V,eff.
+        let rv_calz = 4.05_f64;
+        let bump = 3.0_f64;
+        for &delta in &[-0.6_f64, -0.4, 0.0, 0.4] {
+            let with_bump = dust_attenuation_ratio(2175.0, BagpipesDustLaw::Salim, delta, bump);
+            let no_bump = dust_attenuation_ratio(2175.0, BagpipesDustLaw::Salim, delta, 0.0);
+            let rv_eff_measured = bump / (with_bump - no_bump);
+            let rv_eff_exact = (rv_calz
+                / ((rv_calz + 1.0) * (0.44 / 0.55_f64).powf(delta) - rv_calz))
+                .clamp(1.8, 7.5);
+            assert!(
+                (rv_eff_measured - rv_eff_exact).abs() < 1e-10,
+                "Salim+18 R_V,eff mismatch at delta={delta}: got={rv_eff_measured:.6} vs exact={rv_eff_exact:.6}"
             );
         }
     }

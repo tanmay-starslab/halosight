@@ -40,15 +40,15 @@ class TestDocsAccuracy(unittest.TestCase):
         rust_tests = 0
         for rs in (ROOT / "crates").rglob("*.rs"):
             rust_tests += len(re.findall(r"#\[(?:tokio::)?test\]", rs.read_text(encoding="utf-8", errors="replace")))
-        self.assertGreaterEqual(rust_tests, 1800)
-        self.assertIn("`1,800+` Rust unit, physics, and full-observatory API contract tests", paper)
+        self.assertGreaterEqual(rust_tests, 2000)
+        self.assertIn("`2,000+` Rust unit, physics, and full-observatory API contract tests", paper)
 
         ts_tests = 0
         for ts in (ROOT / "ui" / "src").rglob("*.test.ts"):
             cleaned = _strip_ts_comments(ts.read_text(encoding="utf-8", errors="replace"))
             ts_tests += len(re.findall(r"^\s*(?:await\s+)?(?:it|test)\s*\(", cleaned, re.MULTILINE))
-        self.assertGreaterEqual(ts_tests, 750)
-        self.assertIn("`750+` TypeScript unit tests", paper)
+        self.assertGreaterEqual(ts_tests, 900)
+        self.assertIn("`900+` TypeScript unit tests", paper)
         self.assertIn("6-invariant static UI/README audits", paper)
 
     def test_paper_table1_matches_benchmark_summary(self) -> None:
@@ -73,7 +73,7 @@ class TestDocsAccuracy(unittest.TestCase):
         speedup_x = speedup.split()[0]
         self.assertIn(f"`{culled_pct}` culled / `{speedup_x}` NN speedup", paper)
 
-    def test_guide_labs_hub_counts_and_30_toolkits(self) -> None:
+    def test_guide_labs_hub_counts_and_46_toolkits(self) -> None:
         guide = (ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
         labs_ts = (ROOT / "ui" / "src" / "data" / "labsHubCatalog.ts").read_text(encoding="utf-8")
         cats = Counter(re.findall(r"category:\s*['\"]([^'\"]+)['\"]", labs_ts))
@@ -81,6 +81,9 @@ class TestDocsAccuracy(unittest.TestCase):
 
         self.assertIn(f"Labs Hub ({total_tools} Astrophysics Tools)", guide)
         self.assertIn(f"**{total_tools} astrophysics tools**", guide)
+        self.assertIn(f"all {total_tools} Labs Hub tools", guide)
+        for stale in ("107", "108", "113"):
+            self.assertNotIn(f"all {stale} Labs Hub tools", guide)
         self.assertIn(f"CGM &amp; Spectroscopy (`{cats['cgm-spectroscopy']}` tools)", guide)
         self.assertIn(f"Galaxy, ISM &amp; Stars (`{cats['galaxy-ism']}` tools)", guide)
         self.assertIn(f"High-Energy &amp; Clusters (`{cats['high-energy']}` tools)", guide)
@@ -88,11 +91,11 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertIn(f"Data &amp; Compute (`{cats['data-compute']}` tools)", guide)
 
         reg_ts = (ROOT / "ui" / "src" / "lib" / "toolkitRegistry.ts").read_text(encoding="utf-8")
-        toolkit_count = len(re.findall(r"^\s+id:\s*['\"]([^'\"]+)['\"]", reg_ts, re.MULTILINE))
-        self.assertEqual(toolkit_count, 46)
+        toolkit_ids = re.findall(r"^\s+id:\s*['\"]([^'\"]+)['\"]", reg_ts, re.MULTILINE)
+        self.assertEqual(len(toolkit_ids), 46)
         self.assertIn("46/46 Dual-Engine", guide)
 
-        # Verify all 11 previously omitted toolkits are documented in GUIDE.md
+        # Verify all 11 previously omitted toolkits + newest toolkits are documented in GUIDE.md
         for token in (
             "RADEX",
             "Enzo / Grackle",
@@ -105,6 +108,22 @@ class TestDocsAccuracy(unittest.TestCase):
             "GIZMO / FIRE-2",
             "MESA",
             "SWIFT",
+            "GalaPy",
+            "rbcodes",
+            "galax",
+            "halox",
+            "DSPS / Diffstar",
+            "Powderday / Firefly",
+            "grizli",
+            "msaexp",
+            "pyigm",
+            "PIANISTpy",
+            "Agama",
+            "linetools",
+            "RASCAS / COLT",
+            "SMART",
+            "VoigtFit",
+            "THOR",
         ):
             self.assertIn(token, guide, f"Missing toolkit '{token}' in docs/GUIDE.md")
 
@@ -114,6 +133,71 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertIn("pPXF", cgm_line)
         self.assertNotIn("pPXF", gal_line)
         self.assertIn("pynbody", gal_line)
+
+    def test_citation_cff_parity(self) -> None:
+        citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
+        core_lib = (ROOT / "crates" / "cgs-core" / "src" / "lib.rs").read_text(encoding="utf-8")
+        pub_mod_count = len(re.findall(r"^pub mod\s+\w+;", core_lib, re.MULTILINE))
+        server_rs_count = len(list((ROOT / "crates" / "cgs-server" / "src").rglob("*.rs")))
+        main_ts = _strip_ts_comments((ROOT / "ui" / "src" / "main.ts").read_text(encoding="utf-8"))
+        lazy_modal_count = len(re.findall(r"\bcreateLazyModal\s*\(", main_ts))
+
+        labs_ts = (ROOT / "ui" / "src" / "data" / "labsHubCatalog.ts").read_text(encoding="utf-8")
+        total_tools = sum(Counter(re.findall(r"category:\s*['\"]([^'\"]+)['\"]", labs_ts)).values())
+
+        self.assertIn(f"{pub_mod_count} public modules", citation)
+        self.assertIn(f"{server_rs_count}-file Tokio/Axum", citation)
+        self.assertIn(f"{lazy_modal_count} registered lazy-split modals", citation)
+        self.assertIn("46 Dual-Engine Astronomy Toolkits", citation)
+        self.assertIn(f"{total_tools} Labs Hub", citation)
+        self.assertIn("6-Tab Pro 3D Render Studio", citation)
+        self.assertIn("6-Style live-switchable Icon System", citation)
+
+    def test_api_md_46_toolkits_cli_and_mcp_parity(self) -> None:
+        api_md = (ROOT / "docs" / "API.md").read_text(encoding="utf-8")
+
+        # 1. All 46 canonical toolkit slugs from Python SDK
+        sdk_py = (ROOT / "python" / "cgs_client" / "cgs_client" / "client.py").read_text(encoding="utf-8")
+        slugs_m = re.search(r"CANONICAL_TOOLKIT_SLUGS.*?=\s*[\(\[](.*?)[\)\]]", sdk_py, re.S)
+        self.assertIsNotNone(slugs_m)
+        slugs = [a or b for a, b in re.findall(r'"([^"]+)"|\'([^\']+)\'', slugs_m.group(1))]
+        self.assertEqual(len(slugs), 46)
+        for slug in slugs:
+            self.assertIn(f"`{slug}`", api_md, f"Missing toolkit slug '{slug}' in docs/API.md")
+
+        # 2. All 24 cgs-cli Commands variants
+        cli_rs = (ROOT / "crates" / "cgs-cli" / "src" / "main.rs").read_text(encoding="utf-8")
+        cmd_m = re.search(r"enum Commands\s*\{(.*?)\n\}", cli_rs, re.S)
+        self.assertIsNotNone(cmd_m)
+        variants = re.findall(r"^\s*(?:#\[.*?\]\s*)*([A-Z][A-Za-z0-9]+)\s*(?:\{|\(|,)", cmd_m.group(1), re.M)
+        self.assertEqual(len(variants), 24)
+        for v in variants:
+            cli_name = re.sub(r"(?<!^)(?=[A-Z])", "-", v).lower()
+            self.assertIn(f"cgs {cli_name}", api_md, f"Missing CLI subcommand 'cgs {cli_name}' in docs/API.md")
+
+        # 3. All 30 unique MCP server tools
+        mcp_py = (ROOT / "scripts" / "cgs_mcp_server.py").read_text(encoding="utf-8")
+        mcp_tools = list(dict.fromkeys(re.findall(r'"name"\s*:\s*"(halosight_[^"]+)"', mcp_py)))
+        self.assertEqual(len(mcp_tools), 30)
+        for tool in mcp_tools:
+            self.assertIn(f"`{tool}`", api_md, f"Missing MCP tool '{tool}' in docs/API.md")
+
+    def test_render_studio_and_icon_styles_documented(self) -> None:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        guide = (ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
+
+        for tab in ("Volume", "Stars", "Camera", "Post-FX", "Slice", "Presets"):
+            self.assertIn(tab, readme, f"Missing Render Studio tab '{tab}' in README.md")
+            self.assertIn(tab, guide, f"Missing Render Studio tab '{tab}' in docs/GUIDE.md")
+
+        ss = (ROOT / "ui" / "src" / "state" / "settingsStore.ts").read_text(encoding="utf-8")
+        m = re.search(r"ICON_STYLE_OPTIONS.*?=\s*\[(.*?)\];", ss, re.S)
+        self.assertIsNotNone(m)
+        labels = re.findall(r"label:\s*'([^']+)'", m.group(1))
+        self.assertEqual(len(labels), 6)
+        for label in labels:
+            self.assertIn(label, readme, f"Missing icon style '{label}' in README.md")
+            self.assertIn(label, guide, f"Missing icon style '{label}' in docs/GUIDE.md")
 
     def test_guide_four_workspace_tabs_and_shortcuts(self) -> None:
         guide = (ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")

@@ -1790,9 +1790,25 @@ fn build_shared_no_redirect_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION))
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(crate::security::global_ip_dns_resolver())
         .connect_timeout(Duration::from_secs(20))
         .build()
         .expect("failed to initialize shared TNG HTTP client")
+}
+
+/// Dedicated loopback-only no-redirect client (without `GlobalIpDnsResolver`), used exclusively
+/// when `api_base` is explicitly configured to a loopback test origin and the target hop is loopback.
+fn shared_loopback_no_redirect_client() -> &'static reqwest::Client {
+    static LOOPBACK_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    LOOPBACK_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(20))
+            .build()
+            .expect("failed to initialize loopback TNG HTTP client")
+    })
 }
 
 /// Logical cache-relative identifier for a cached cutout (never exposes raw host paths).
@@ -2191,8 +2207,16 @@ async fn tng_get_following_redirects(
             && (is_same_origin(&current, &allowed_base)
                 || (current.scheme() == "https" && is_tng_project_host(&host)));
 
+        let hop_client = if crate::security::is_loopback_url(&allowed_base)
+            && crate::security::is_loopback_url(&current)
+        {
+            shared_loopback_no_redirect_client()
+        } else {
+            client
+        };
+
         let send_request = |with_key: bool| {
-            let mut req = client.get(current.clone()).timeout(timeout);
+            let mut req = hop_client.get(current.clone()).timeout(timeout);
             if with_key {
                 if let Some(key) = api_key {
                     req = req.header("api-key", key);
@@ -7133,5 +7157,20 @@ mod tests {
         assert!(!dbg.contains("secret-tng-key"));
 
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn shared_no_redirect_client_blocks_loopback_via_global_dns_resolver() {
+        let client = build_shared_no_redirect_client();
+        let err = client
+            .get("http://localhost:1/")
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .expect_err("shared TNG client must block localhost via GlobalIpDnsResolver");
+        assert!(
+            err.to_string().contains("blocked") || err.is_connect(),
+            "expected DNS/connect block, got: {err}"
+        );
     }
 }
