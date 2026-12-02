@@ -11,6 +11,7 @@ import {
   formatParticlesCsv,
   formatParticlesGadgetAscii,
   PIANISTPY_PRESET_IDS,
+  resolvePianistpyPresetRequest,
   type PianistpyToolkitResponse,
 } from '../PianistpyToolkitModal';
 
@@ -22,6 +23,17 @@ describe('Dual-Engine PIANISTpy Toolkit Modal & Wiring', () => {
     assert.equal(req.anisotropy, 'osipkov_merritt');
     assert.ok(req.r_t_kpc > 1.5 * req.r_s_kpc);
     assert.equal(PIANISTPY_PRESET_IDS.length, 4);
+    const dwarf = resolvePianistpyPresetRequest('dwarf_hernquist_iso');
+    assert.ok(dwarf);
+    assert.equal(dwarf.profile, 'hernquist');
+    assert.equal(dwarf.anisotropy, 'isotropic');
+    assert.equal(dwarf.mass_msun, 1.0e9);
+    const cuddeford = resolvePianistpyPresetRequest('cuspy_dehnen_cuddeford');
+    assert.ok(cuddeford);
+    assert.equal(cuddeford.profile, 'dehnen');
+    assert.equal(cuddeford.anisotropy, 'cuddeford');
+    assert.equal(cuddeford.beta_0, 0.25);
+    assert.equal(resolvePianistpyPresetRequest('nonexistent_preset'), null);
 
     const sampleParticle = {
       id: 0,

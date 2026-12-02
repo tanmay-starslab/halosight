@@ -3,7 +3,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
-import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
+import { formatSciUnicode } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 
 export type PianistpyProfileKind = 'nfw' | 'hernquist' | 'dehnen' | 'plummer';
@@ -143,8 +143,10 @@ export const PIANISTPY_PRESET_IDS = [
   'cluster_plummer_tangential',
 ] as const;
 
-export function defaultPianistpyRequest(): PianistpyToolkitRequest {
-  return {
+export type PianistpyPresetId = (typeof PIANISTPY_PRESET_IDS)[number];
+
+export const PIANISTPY_PRESET_REQUESTS: Readonly<Record<PianistpyPresetId, PianistpyToolkitRequest>> = {
+  mw_nfw_om: {
     preset_id: 'mw_nfw_om',
     profile: 'nfw',
     mass_msun: 1.0e12,
@@ -158,7 +160,63 @@ export function defaultPianistpyRequest(): PianistpyToolkitRequest {
     n_radial: 64,
     n_particles: 600,
     seed: 42,
-  };
+  },
+  dwarf_hernquist_iso: {
+    preset_id: 'dwarf_hernquist_iso',
+    profile: 'hernquist',
+    mass_msun: 1.0e9,
+    r_s_kpc: 1.2,
+    dehnen_gamma: 1.0,
+    anisotropy: 'isotropic',
+    r_a_kpc: 4.0,
+    beta_0: 0.0,
+    r_t_kpc: 15.0,
+    smooth_truncation: true,
+    n_radial: 64,
+    n_particles: 600,
+    seed: 101,
+  },
+  cuspy_dehnen_cuddeford: {
+    preset_id: 'cuspy_dehnen_cuddeford',
+    profile: 'dehnen',
+    mass_msun: 5.0e10,
+    r_s_kpc: 4.0,
+    dehnen_gamma: 1.5,
+    anisotropy: 'cuddeford',
+    r_a_kpc: 8.0,
+    beta_0: 0.25,
+    r_t_kpc: 60.0,
+    smooth_truncation: true,
+    n_radial: 64,
+    n_particles: 600,
+    seed: 77,
+  },
+  cluster_plummer_tangential: {
+    preset_id: 'cluster_plummer_tangential',
+    profile: 'plummer',
+    mass_msun: 5.0e5,
+    r_s_kpc: 0.008,
+    dehnen_gamma: 1.0,
+    anisotropy: 'cuddeford',
+    r_a_kpc: 0.03,
+    beta_0: -0.3,
+    r_t_kpc: 0.12,
+    smooth_truncation: true,
+    n_radial: 64,
+    n_particles: 600,
+    seed: 19,
+  },
+};
+
+export function resolvePianistpyPresetRequest(presetId: string): PianistpyToolkitRequest | null {
+  if (PIANISTPY_PRESET_IDS.includes(presetId as PianistpyPresetId)) {
+    return { ...PIANISTPY_PRESET_REQUESTS[presetId as PianistpyPresetId] };
+  }
+  return null;
+}
+
+export function defaultPianistpyRequest(): PianistpyToolkitRequest {
+  return { ...PIANISTPY_PRESET_REQUESTS.mw_nfw_om };
 }
 
 export function formatParticlesCsv(particles: readonly PianistpyParticle[]): string {
@@ -493,7 +551,8 @@ export class PianistpyToolkitModal {
   private lastResult: PianistpyToolkitResponse | null = null;
   private activeTab: PianistpyTabId = 'density';
   private isOpen = false;
-  private isRunning = false;
+  private requestSeq = 0;
+  private activeController: AbortController | null = null;
   private yawRad = 0.55;
   private pitchRad = 0.35;
   private isDragging3d = false;
@@ -751,9 +810,10 @@ export class PianistpyToolkitModal {
   private handleInputChange(target: HTMLInputElement | HTMLSelectElement): void {
     const key = target.dataset.input;
     if (key === 'preset_id') {
-      const preset = this.lastResult?.presets.find((p) => p.id === target.value);
-      if (preset) {
-        this.req = { ...preset.request };
+      const serverPreset = this.lastResult?.presets.find((p) => p.id === target.value)?.request;
+      const presetReq = serverPreset ?? resolvePianistpyPresetRequest(target.value);
+      if (presetReq) {
+        this.req = { ...presetReq };
         this.syncInputsFromRequest();
         void this.runSolver();
         return;
@@ -813,6 +873,9 @@ export class PianistpyToolkitModal {
       const el = this.el.querySelector<HTMLInputElement | HTMLSelectElement>(`[data-input="${key}"]`);
       if (el) el.value = val;
     };
+    if (PIANISTPY_PRESET_IDS.includes(this.req.preset_id as PianistpyPresetId)) {
+      setVal('preset_id', this.req.preset_id);
+    }
     setVal('profile', this.req.profile);
     setVal('anisotropy', this.req.anisotropy);
     setVal('logm', Math.log10(Math.max(1e3, this.req.mass_msun)).toFixed(2));
@@ -868,8 +931,12 @@ export class PianistpyToolkitModal {
     this.el.setAttribute('aria-hidden', 'false');
     document.addEventListener('keydown', this.handleKeyDown);
     uisfx.play('popover-open');
-    if (opts?.preset && PIANISTPY_PRESET_IDS.includes(opts.preset as (typeof PIANISTPY_PRESET_IDS)[number])) {
-      this.req.preset_id = opts.preset;
+    if (opts?.preset) {
+      const serverPreset = this.lastResult?.presets.find((p) => p.id === opts.preset)?.request;
+      const presetReq = serverPreset ?? resolvePianistpyPresetRequest(opts.preset);
+      if (presetReq) {
+        this.req = { ...presetReq };
+      }
     }
     this.syncInputsFromRequest();
     this.resizeObserver?.disconnect();
@@ -885,6 +952,8 @@ export class PianistpyToolkitModal {
   close(): void {
     if (!this.isOpen) return;
     this.isOpen = false;
+    this.activeController?.abort();
+    this.activeController = null;
     this.el.hidden = true;
     this.el.setAttribute('aria-hidden', 'true');
     document.removeEventListener('keydown', this.handleKeyDown);
@@ -899,6 +968,8 @@ export class PianistpyToolkitModal {
   }
 
   public destroy(): void {
+    this.activeController?.abort();
+    this.activeController = null;
     document.removeEventListener('keydown', this.handleKeyDown);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
@@ -925,29 +996,40 @@ export class PianistpyToolkitModal {
   }
 
   private async runSolver(): Promise<void> {
-    if (this.isRunning) return;
-    this.isRunning = true;
+    this.activeController?.abort();
+    const controller = new AbortController();
+    this.activeController = controller;
+    const seq = ++this.requestSeq;
+    const payload = { ...this.req };
+
     this.statusEl.textContent = 'Solving spherical Jeans & Eddington/anisotropic DF equilibrium...';
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/pianistpy/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(this.req),
+        body: JSON.stringify(payload),
+        signal: controller.signal,
       });
+      if (seq !== this.requestSeq) return;
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
-        this.statusEl.textContent = `Validation error: ${escapeHtml(String(err.error ?? resp.statusText))}`;
+        if (seq !== this.requestSeq) return;
+        this.statusEl.textContent = `Validation error: ${String(err.error ?? resp.statusText)}`;
         return;
       }
       const data = (await resp.json()) as PianistpyToolkitResponse;
+      if (seq !== this.requestSeq) return;
       this.lastResult = data;
       this.updateKpis(data);
       this.drawCanvas();
       this.statusEl.textContent = `Solved ${data.profile.toUpperCase()} (${data.anisotropy.replace('_', ' ')}) with N = ${data.particles.length} particles in ${data.elapsed_ms.toFixed(1)} ms`;
     } catch (err) {
+      if (controller.signal.aborted || seq !== this.requestSeq) return;
       this.statusEl.textContent = `Solver request failed: ${String(err)}`;
     } finally {
-      this.isRunning = false;
+      if (this.activeController === controller) {
+        this.activeController = null;
+      }
     }
   }
 

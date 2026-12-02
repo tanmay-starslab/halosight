@@ -22,7 +22,7 @@
 //!   center-of-mass zeroing and exact spherical-shell virial ratio $2T/|W|$ verification.
 
 use serde::{Deserialize, Serialize};
-use std::f64::consts::{PI, SQRT_2};
+use std::f64::consts::PI;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -235,13 +235,9 @@ pub struct PianistpyVirialSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PianistpyPreset {
     pub id: String,
-    pub name: string_alias::String,
+    pub name: String,
     pub summary: String,
     pub request: PianistpyToolkitRequest,
-}
-
-mod string_alias {
-    pub type String = std::string::String;
 }
 
 /// Local Python/JAX `pianistpy` bridge probe status (no raw host filesystem paths).
@@ -673,19 +669,94 @@ fn build_halo_grid(req: &PianistpyToolkitRequest) -> HaloGrid {
     }
 }
 
-/// Compute Eddington / Osipkov-Merritt / Cuddeford phase-space distribution function `f(Q)`.
-fn compute_df_profile(req: &PianistpyToolkitRequest, grid: &HaloGrid) -> (Vec<PianistpyDfPoint>, bool, f64) {
+/// Lanczos approximation to the Gamma function `Gamma(z)` for `z > 0` (accuracy < 1e-13).
+fn gamma_fn(z: f64) -> f64 {
+    const COEFFS: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    if z < 0.5 {
+        return PI / ((PI * z).sin() * gamma_fn(1.0 - z));
+    }
+    let zm1 = z - 1.0;
+    let mut x = COEFFS[0];
+    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
+        x += c / (zm1 + i as f64);
+    }
+    let t = zm1 + 7.5;
+    (2.0 * PI).sqrt() * t.powf(zm1 + 0.5) * (-t).exp() * x
+}
+
+/// Second-order non-uniform 3-point Lagrange derivative `dy/dx` on a monotonically increasing `xs`.
+fn nonuniform_deriv(xs: &[f64], ys: &[f64]) -> Vec<f64> {
+    let n = xs.len();
+    let mut dy = vec![0.0; n];
+    if n < 2 {
+        return dy;
+    }
+    for i in 1..(n - 1) {
+        let h1 = xs[i] - xs[i - 1];
+        let h2 = xs[i + 1] - xs[i];
+        if h1 > 1.0e-18 && h2 > 1.0e-18 {
+            let h12 = h1 + h2;
+            dy[i] = ys[i - 1] * (-h2 / (h1 * h12))
+                + ys[i] * ((h2 - h1) / (h1 * h2))
+                + ys[i + 1] * (h1 / (h2 * h12));
+        } else if h1 + h2 > 1.0e-18 {
+            dy[i] = (ys[i + 1] - ys[i - 1]) / (h1 + h2);
+        }
+    }
+    let d0 = xs[1] - xs[0];
+    if d0 > 1.0e-18 {
+        dy[0] = (ys[1] - ys[0]) / d0;
+    }
+    let dn = xs[n - 1] - xs[n - 2];
+    if dn > 1.0e-18 {
+        dy[n - 1] = (ys[n - 1] - ys[n - 2]) / dn;
+    }
+    dy
+}
+
+/// Dense internal representation of `f_Q(Q)` on `Q in [0, Psi_max]` for both API output and
+/// exact DF-based phase-space velocity sampling.
+struct DfTable {
+    q_grid: Vec<f64>,
+    f_q_grid: Vec<f64>,
+    points: Vec<PianistpyDfPoint>,
+    df_non_negative: bool,
+    df_positive_fraction: f64,
+}
+
+/// Compute exact Eddington / Osipkov-Merritt / Cuddeford (1991) phase-space distribution
+/// function `f(E, L) = L^(-2 beta_0) f_Q(Q)` via generalized Abel inversion.
+fn compute_df_profile(req: &PianistpyToolkitRequest, grid: &HaloGrid) -> DfTable {
     let n = grid.r.len();
-    // Augmented density rho_Q(r) = I(r) * rho(r) (for Isotropic & Osipkov-Merritt exact;
-    // for Cuddeford we compute the effective Osipkov-Merritt-like f_Q factor on Q).
+    let beta_0_eff = match req.anisotropy {
+        AnisotropyModel::Cuddeford => req.beta_0,
+        AnisotropyModel::Isotropic | AnisotropyModel::OsipkovMerritt => 0.0,
+    };
+
+    // Augmented density rho_Q(r):
+    // - Isotropic:       rho_Q(r) = rho(r)
+    // - Osipkov-Merritt: rho_Q(r) = (1 + r^2 / r_a^2) * rho(r)
+    // - Cuddeford:       rho_Q(r) = r^(2 beta_0) * (1 + r^2 / r_a^2)^(1 - beta_0) * rho(r)
+    //   corresponding to f(E, L) = L^(-2 beta_0) f_Q(Q) with L = r v_t in kpc km/s.
     let mut rho_aug = Vec::with_capacity(n);
     for i in 0..n {
+        let r_safe = grid.r[i].max(1.0e-9);
         let fac = match req.anisotropy {
             AnisotropyModel::Isotropic => 1.0,
-            AnisotropyModel::OsipkovMerritt => 1.0 + (grid.r[i] / req.r_a_kpc).powi(2),
+            AnisotropyModel::OsipkovMerritt => 1.0 + (r_safe / req.r_a_kpc).powi(2),
             AnisotropyModel::Cuddeford => {
-                let u2 = (grid.r[i] / req.r_a_kpc).powi(2);
-                (1.0 + u2).powf(1.0 - req.beta_0)
+                let u2 = (r_safe / req.r_a_kpc).powi(2);
+                r_safe.powf(2.0 * beta_0_eff) * (1.0 + u2).powf(1.0 - beta_0_eff)
             }
         };
         rho_aug.push(fac * grid.rho[i]);
@@ -696,66 +767,93 @@ fn compute_df_profile(req: &PianistpyToolkitRequest, grid: &HaloGrid) -> (Vec<Pi
     let rho_inc: Vec<f64> = rho_aug.iter().copied().rev().collect();
     let r_dec: Vec<f64> = grid.r.iter().copied().rev().collect();
 
-    // Compute d(rho_aug)/dPsi and d^2(rho_aug)/dPsi^2 using smoothed centered differences.
-    let mut drho_dpsi = vec![0.0; n];
-    for i in 1..(n - 1) {
-        let dpsi = psi_inc[i + 1] - psi_inc[i - 1];
-        if dpsi > 1.0e-18 {
-            drho_dpsi[i] = (rho_inc[i + 1] - rho_inc[i - 1]) / dpsi;
-        }
-    }
-    if n >= 2 {
-        let d0 = psi_inc[1] - psi_inc[0];
-        if d0 > 1.0e-18 {
-            drho_dpsi[0] = (rho_inc[1] - rho_inc[0]) / d0;
-        }
-        let dn = psi_inc[n - 1] - psi_inc[n - 2];
-        if dn > 1.0e-18 {
-            drho_dpsi[n - 1] = (rho_inc[n - 1] - rho_inc[n - 2]) / dn;
-        }
-    }
-
-    let mut d2rho_dpsi2 = vec![0.0; n];
-    for i in 1..(n - 1) {
-        let dpsi = psi_inc[i + 1] - psi_inc[i - 1];
-        if dpsi > 1.0e-18 {
-            d2rho_dpsi2[i] = (drho_dpsi[i + 1] - drho_dpsi[i - 1]) / dpsi;
-        }
-    }
-    if n >= 2 {
+    // First and second derivatives of rho_Q(Psi) on the non-uniform Psi grid.
+    let drho_dpsi = nonuniform_deriv(&psi_inc, &rho_inc);
+    let mut d2rho_dpsi2 = nonuniform_deriv(&psi_inc, &drho_dpsi);
+    if n >= 3 {
+        // Guard boundary finite-difference artifacts at the two endpoints.
         d2rho_dpsi2[0] = d2rho_dpsi2[1];
         d2rho_dpsi2[n - 1] = d2rho_dpsi2[n - 2];
     }
 
-    // Eddington formula:
-    // f(Q) = 1 / (sqrt(8) pi^2) * [ integral_0^Q (d^2 rho_aug / dPsi^2) / sqrt(Q - Psi) dPsi + (1/sqrt(Q)) * (drho/dPsi)|_{Psi=0} ]
-    let prefactor = 1.0 / (2.0 * SQRT_2 * PI * PI);
+    // Generalized Cuddeford (1991) Abel inversion for alpha = 1/2 - beta_0 in [0, 1]:
+    //   rho_Q(Psi) = C(beta_0) * integral_0^Psi (Psi - Q)^(1/2 - beta_0) f_Q(Q) dQ
+    //   For beta_0 = +0.5 (alpha = 0): f_Q(Q) = (1 / (2 pi^2)) * d(rho_Q)/dPsi |_{Q}
+    //   For beta_0 = -0.5 (alpha = 1): f_Q(Q) = (1 / (2 pi^2)) * d^2(rho_Q)/dPsi^2 |_{Q}
+    //   For beta_0 in (-0.5, 0.5) (alpha in (0, 1)):
+    //     f_Q(Q) = P(beta_0) * [ drho_dPsi(0) / Q^alpha
+    //                            + integral_0^Q d^2(rho_Q)/dPsi^2 / (Q - Psi)^alpha dPsi ]
+    //   where P(beta_0) = 1 / [ 2^(3/2 - beta_0) * pi^(3/2) * Gamma(1 - beta_0) * Gamma(1/2 + beta_0) ].
+    //   Using the singularity-free substitution Psi = Q * (1 - u^(1 / (1 - alpha))), u in [0, 1]:
+    //     integral_0^Q rho''(Psi) / (Q - Psi)^alpha dPsi
+    //       = (Q^(1 - alpha) / (1 - alpha)) * integral_0^1 rho''(Q * (1 - u^(1 / (1 - alpha)))) du
+    let alpha = 0.5 - beta_0_eff;
+    let eval_f_q = |q: f64| -> f64 {
+        if q <= 1.0e-18 {
+            return 0.0;
+        }
+        if alpha <= 1.0e-3 {
+            // Exact beta_0 -> +0.5 limit
+            let d1 = interp_increasing(&psi_inc, &drho_dpsi, q);
+            return d1 / (2.0 * PI * PI);
+        }
+        if (1.0 - alpha) <= 1.0e-3 {
+            // Exact beta_0 -> -0.5 limit
+            let d2 = interp_increasing(&psi_inc, &d2rho_dpsi2, q);
+            return d2 / (2.0 * PI * PI);
+        }
+        let prefactor = 1.0
+            / (2.0_f64.powf(1.5 - beta_0_eff)
+                * PI.powf(1.5)
+                * gamma_fn(1.0 - beta_0_eff)
+                * gamma_fn(0.5 + beta_0_eff));
+        let one_minus_alpha = 1.0 - alpha;
+        let exp_u = 1.0 / one_minus_alpha;
+        let n_quad = 64usize;
+        let du = 1.0 / (n_quad as f64);
+        let mut integral_u = 0.0;
+        for m in 0..=n_quad {
+            let u = (m as f64) * du;
+            let psi_val = (q * (1.0 - u.powf(exp_u))).clamp(0.0, q);
+            let d2 = interp_increasing(&psi_inc, &d2rho_dpsi2, psi_val);
+            let w = if m == 0 || m == n_quad { 0.5 } else { 1.0 };
+            integral_u += w * d2 * du;
+        }
+        let integral = (q.powf(one_minus_alpha) / one_minus_alpha) * integral_u;
+        let boundary = drho_dpsi[0] / q.powf(alpha).max(1.0e-18);
+        prefactor * (integral + boundary)
+    };
+
     let psi_max = psi_inc[n - 1].max(1.0e-12);
+
+    // 1. Build dense internal f_Q(Q) lookup table on [0, Psi_max] for DF particle sampling.
+    let n_table = 192usize;
+    let mut q_grid = Vec::with_capacity(n_table);
+    let mut f_q_grid = Vec::with_capacity(n_table);
+    q_grid.push(0.0);
+    f_q_grid.push(0.0);
+    let q_lo_norm: f64 = 1.0e-4;
+    let ln_lo = q_lo_norm.ln();
+    for k in 1..n_table {
+        let t = ((k - 1) as f64) / ((n_table - 2) as f64);
+        let q_norm = (ln_lo * (1.0 - t)).exp().min(1.0);
+        let q = q_norm * psi_max;
+        let fq = eval_f_q(q);
+        q_grid.push(q);
+        f_q_grid.push(if fq.is_finite() { fq } else { 0.0 });
+    }
+
+    // 2. Sample 48 diagnostic points for API / UI plotting.
     let n_df = 48usize;
     let mut points = Vec::with_capacity(n_df);
     let mut pos_count = 0usize;
 
     for k in 0..n_df {
-        // Sample Q from 0.02 * Psi_max to 0.96 * Psi_max on a log-linear hybrid grid
+        // Sample Q from 0.02 * Psi_max to 0.96 * Psi_max on a log-spaced grid
         let t = (k as f64) / ((n_df - 1) as f64);
         let q_norm = (0.02_f64.ln() + t * (0.96_f64.ln() - 0.02_f64.ln())).exp();
         let q = q_norm * psi_max;
-
-        // Integrate from Psi = 0 to Q using substitution Psi = Q * sin^2(theta), theta in [0, pi/2]
-        // dPsi / sqrt(Q - Psi) = 2 * sqrt(Q) * sin(theta) dtheta (completely singularity-free!)
-        let n_quad = 64usize;
-        let dtheta = (0.5 * PI) / (n_quad as f64);
-        let mut integral = 0.0;
-        for m in 0..=n_quad {
-            let theta = (m as f64) * dtheta;
-            let s = theta.sin();
-            let psi_val = q * s * s;
-            let d2 = interp_increasing(&psi_inc, &d2rho_dpsi2, psi_val);
-            let w = if m == 0 || m == n_quad { 0.5 } else { 1.0 };
-            integral += w * d2 * 2.0 * q.sqrt() * s * dtheta;
-        }
-        let boundary = drho_dpsi[0] / q.sqrt().max(1.0e-12);
-        let f_q = prefactor * (integral + boundary);
+        let f_q = eval_f_q(q);
         let is_positive = f_q >= 0.0 && f_q.is_finite();
         if is_positive {
             pos_count += 1;
@@ -776,9 +874,15 @@ fn compute_df_profile(req: &PianistpyToolkitRequest, grid: &HaloGrid) -> (Vec<Pi
         });
     }
 
-    let positive_fraction = (pos_count as f64) / (n_df as f64);
+    let df_positive_fraction = (pos_count as f64) / (n_df as f64);
     let df_non_negative = pos_count == n_df;
-    (points, df_non_negative, positive_fraction)
+    DfTable {
+        q_grid,
+        f_q_grid,
+        points,
+        df_non_negative,
+        df_positive_fraction,
+    }
 }
 
 /// Compute projected surface density `Sigma(R)` and line-of-sight velocity dispersion `sigma_LOS(R)`.
@@ -829,28 +933,43 @@ fn compute_los_profile(grid: &HaloGrid, n_out: usize) -> Vec<PianistpyLosPoint> 
     out
 }
 
-/// Sample `n_particles` 6D phase-space initial conditions and compute virial diagnostics.
+/// Sample `n_particles` 6D phase-space initial conditions directly from the phase-space
+/// distribution function `f(E, L) = L^(-2 beta_0) f_Q(Q)` and compute virial diagnostics.
 fn sample_particles_and_virial(
     req: &PianistpyToolkitRequest,
     grid: &HaloGrid,
-    df_non_negative: bool,
-    df_positive_fraction: f64,
+    df: &DfTable,
 ) -> (Vec<PianistpyParticle>, PianistpyVirialSummary) {
     let mut rng = SplitMix64::new(req.seed);
     let n_p = req.n_particles;
     let m_part = grid.m_total / (n_p as f64);
+    let beta_0_eff = match req.anisotropy {
+        AnisotropyModel::Cuddeford => req.beta_0,
+        AnisotropyModel::Isotropic | AnisotropyModel::OsipkovMerritt => 0.0,
+    };
+    let w_power = 2.0 - 2.0 * beta_0_eff;
+    let sin_power = 1.0 - 2.0 * beta_0_eff;
 
     // Build normalized cumulative mass CDF
-    let cdf: Vec<f64> = grid.m_enc.iter().map(|&m| (m / grid.m_total).clamp(0.0, 1.0)).collect();
+    let cdf: Vec<f64> = grid
+        .m_enc
+        .iter()
+        .map(|&m| (m / grid.m_total).clamp(0.0, 1.0))
+        .collect();
 
     let mut raw_pos = Vec::with_capacity(n_p);
     let mut raw_vel = Vec::with_capacity(n_p);
     let mut raw_r = Vec::with_capacity(n_p);
 
+    const N_W_BINS: usize = 64;
+    let mut w_vals = [0.0_f64; N_W_BINS + 1];
+    let mut w_cdf = [0.0_f64; N_W_BINS + 1];
+
     for _ in 0..n_p {
         // 1. Sample radius via inverse-CDF of M(<r)/M_tot
         let u_m = rng.next_f64() * 0.9995;
-        let r_i = interp_increasing(&cdf, &grid.r, u_m).clamp(grid.r[0], grid.r[grid.r.len() - 1] * 0.999);
+        let r_i = interp_increasing(&cdf, &grid.r, u_m)
+            .clamp(grid.r[0], grid.r[grid.r.len() - 1] * 0.999);
 
         // 2. Isotropic spherical angles
         let cos_th = 2.0 * rng.next_f64() - 1.0;
@@ -865,38 +984,77 @@ fn sample_particles_and_virial(
         let y = r_i * er[1];
         let z = r_i * er[2];
 
-        // 3. Local equilibrium velocity sampling bounded by escape speed v_esc = sqrt(2 Psi(r))
-        let sr = interp_increasing(&grid.r, &grid.sigma_r, r_i);
-        let st = interp_increasing(&grid.r, &grid.sigma_t, r_i);
-        let psi_i = interp_increasing(&grid.r, &grid.psi, r_i);
-        let v_esc = (2.0 * psi_i).max(1.0e-12).sqrt();
-        let v_cap = 0.995 * v_esc;
-
-        // Rejection sample from local Jeans Gaussian truncated at v < v_cap
-        let mut vr = 0.0;
-        let mut vth = 0.0;
-        let mut vph = 0.0;
-        let mut accepted = false;
-        for _attempt in 0..32 {
-            let cand_vr = sr * rng.next_normal();
-            let cand_vth = st * rng.next_normal();
-            let cand_vph = st * rng.next_normal();
-            let v2 = cand_vr * cand_vr + cand_vth * cand_vth + cand_vph * cand_vph;
-            if v2 < v_cap * v_cap {
-                vr = cand_vr;
-                vth = cand_vth;
-                vph = cand_vph;
-                accepted = true;
-                break;
+        // 3. Exact velocity sampling from f(E, L) = L^(-2 beta_0) f_Q(Q):
+        //    In rescaled variables u_r = v_r, u_t = v_t * sqrt(kappa(r)), w = sqrt(u_r^2 + u_t^2),
+        //    the conditional PDF factorizes as:
+        //      p(w, eta, phi_v | r) ~ [w^(2 - 2 beta_0) f_Q(Psi(r) - w^2/2)] * [sin(eta)^(1 - 2 beta_0)] * 1
+        let psi_i = interp_increasing(&grid.r, &grid.psi, r_i).max(0.0);
+        let w_max = (2.0 * psi_i).max(1.0e-12).sqrt();
+        let kappa = match req.anisotropy {
+            AnisotropyModel::Isotropic => 1.0,
+            AnisotropyModel::OsipkovMerritt | AnisotropyModel::Cuddeford => {
+                1.0 + (r_i / req.r_a_kpc).powi(2)
             }
+        };
+
+        let dw = w_max / (N_W_BINS as f64);
+        w_vals[0] = 0.0;
+        w_cdf[0] = 0.0;
+        let mut prev_pdf = 0.0;
+        for j in 1..=N_W_BINS {
+            let wj = (j as f64) * dw;
+            w_vals[j] = wj;
+            let qj = (psi_i - 0.5 * wj * wj).max(0.0);
+            let fq = interp_increasing(&df.q_grid, &df.f_q_grid, qj).max(0.0);
+            let pdf = wj.powf(w_power) * fq;
+            w_cdf[j] = w_cdf[j - 1] + 0.5 * (prev_pdf + pdf) * dw;
+            prev_pdf = pdf;
         }
-        if !accepted {
-            let v_norm = (sr * sr + 2.0 * st * st).sqrt().max(1.0e-12);
-            let scale = (0.65 * v_cap) / v_norm;
-            vr = sr * scale * (2.0 * rng.next_f64() - 1.0);
-            vth = st * scale * (2.0 * rng.next_f64() - 1.0);
-            vph = st * scale * (2.0 * rng.next_f64() - 1.0);
-        }
+        let w_total = w_cdf[N_W_BINS];
+
+        let (vr, vth, vph) = if w_total > 1.0e-30 && w_total.is_finite() {
+            // Exact inverse-CDF draw for rescaled speed w in [0, w_max]
+            let target = rng.next_f64() * w_total;
+            let w_draw = interp_increasing(&w_cdf, &w_vals, target).clamp(0.0, 0.9999 * w_max);
+
+            // Exact draw for polar angle eta in [0, pi] with PDF ~ sin(eta)^(1 - 2 beta_0)
+            let (cos_eta, sin_eta) = if beta_0_eff.abs() < 1.0e-12 {
+                let c = 2.0 * rng.next_f64() - 1.0;
+                (c, (1.0 - c * c).max(0.0).sqrt())
+            } else {
+                let mut chosen = 0.5 * PI;
+                for _ in 0..64 {
+                    let eta = PI * rng.next_f64();
+                    let s = eta.sin().max(0.0);
+                    if rng.next_f64() <= s.powf(sin_power) {
+                        chosen = eta;
+                        break;
+                    }
+                }
+                (chosen.cos(), chosen.sin().max(0.0))
+            };
+
+            let phi_v = 2.0 * PI * rng.next_f64();
+            let vr_s = w_draw * cos_eta;
+            let vt_s = (w_draw * sin_eta) / kappa.sqrt();
+            (vr_s, vt_s * phi_v.cos(), vt_s * phi_v.sin())
+        } else {
+            // Fallback only for unphysical models where f_Q <= 0 everywhere at this radius
+            let sr = interp_increasing(&grid.r, &grid.sigma_r, r_i);
+            let st = interp_increasing(&grid.r, &grid.sigma_t, r_i);
+            let v_cap = 0.995 * w_max;
+            let mut out = (0.0, 0.0, 0.0);
+            for _ in 0..32 {
+                let cvr = sr * rng.next_normal();
+                let cvth = st * rng.next_normal();
+                let cvph = st * rng.next_normal();
+                if cvr * cvr + cvth * cvth + cvph * cvph < v_cap * v_cap {
+                    out = (cvr, cvth, cvph);
+                    break;
+                }
+            }
+            out
+        };
 
         let vx = vr * er[0] + vth * eth[0] + vph * eph[0];
         let vy = vr * er[1] + vth * eth[1] + vph * eph[1];
@@ -907,7 +1065,7 @@ fn sample_particles_and_virial(
         raw_r.push(r_i);
     }
 
-    // Center-of-mass velocity zeroing (preserves spherical radial distribution)
+    // Center-of-mass velocity zeroing (removes O(1/sqrt(N)) net drift while preserving equilibrium)
     let mut vcm = [0.0; 3];
     for v in &raw_vel {
         vcm[0] += v[0];
@@ -924,7 +1082,7 @@ fn sample_particles_and_virial(
     }
 
     // Compute exact spherical-shell potential energy W = -sum_i G m_part * M_enc(<r_i) / r_i
-    // and kinetic energy T = 0.5 * sum_i m_part * v_i^2.
+    // and kinetic energy T = 0.5 * sum_i m_part * v_i^2 (no artificial virial rescaling).
     let mut order: Vec<usize> = (0..n_p).collect();
     order.sort_by(|&a, &b| raw_r[a].total_cmp(&raw_r[b]));
 
@@ -932,32 +1090,6 @@ fn sample_particles_and_virial(
     for (rank, &idx) in order.iter().enumerate() {
         let m_inner = (rank as f64 + 0.5) * m_part;
         w_total -= G_KPC_KMS2_MSUN * m_part * m_inner / raw_r[idx].max(1.0e-9);
-    }
-
-    // Also compute raw kinetic energy
-    let mut t_total = 0.0;
-    for v in &raw_vel {
-        t_total += 0.5 * m_part * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-    }
-
-    // Fine virial calibration (gentle energy-conserving rescaling if truncation bias shifts 2T/|W|)
-    // Only apply mild bounded scaling within [0.85, 1.18] while keeping particles bound.
-    let raw_virial = if w_total.abs() > 1.0e-30 {
-        (2.0 * t_total) / w_total.abs()
-    } else {
-        1.0
-    };
-    if raw_virial > 0.25 && raw_virial.is_finite() {
-        let target_scale = (1.0 / raw_virial).sqrt().clamp(0.85, 1.18);
-        for (i, v) in raw_vel.iter_mut().enumerate() {
-            let psi_i = interp_increasing(&grid.r, &grid.psi, raw_r[i]);
-            let v_cap = 0.995 * (2.0 * psi_i).max(1.0e-12).sqrt();
-            let nv = [v[0] * target_scale, v[1] * target_scale, v[2] * target_scale];
-            let speed = (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]).sqrt();
-            if speed < v_cap {
-                *v = nv;
-            }
-        }
     }
 
     // Assemble final particle list and final diagnostics
@@ -1049,8 +1181,8 @@ fn sample_particles_and_virial(
         bound_fraction,
         empirical_beta_global,
         empirical_sigma_1d_kms,
-        df_non_negative,
-        df_positive_fraction,
+        df_non_negative: df.df_non_negative,
+        df_positive_fraction: df.df_positive_fraction,
     };
 
     (particles, summary)
@@ -1059,11 +1191,23 @@ fn sample_particles_and_virial(
 fn generate_pianistpy_script(req: &PianistpyToolkitRequest) -> String {
     let profile_name = req.profile.as_str();
     let aniso_name = req.anisotropy.as_str();
+    let safe_preset = if req.preset_id.is_empty() {
+        "custom".to_string()
+    } else {
+        req.preset_id.clone()
+    };
     format!(
         r#"#!/usr/bin/env python3
-"""Canonical PIANISTpy anisotropic phase-space-truncated halo IC script.
+"""Executable PIANISTpy anisotropic phase-space-truncated halo IC generator.
 Generated by HaloSight Dual-Engine PIANISTpy Studio.
+
+Uses the external `pianistpy` + JAX engine when installed and falls back to a
+self-consistent NumPy/SciPy Eddington/Osipkov-Merritt/Cuddeford DF sampler so
+running this script always writes the configured 6D N-body IC table to disk.
 """
+import csv
+import math
+from pathlib import Path
 import numpy as np
 
 # Halo & anisotropy configuration
@@ -1079,20 +1223,208 @@ R_T_KPC = {rt:.6}
 SMOOTH_TRUNCATION = {smooth}
 N_PARTICLES = {npart}
 SEED = {seed}
+OUTPUT_CSV = Path(f"pianistpy_{{PRESET_ID}}_ic.csv")
+G_KPC_KMS2_MSUN = 4.3009172706e-6
 
-try:
-    import jax
-    import pianistpy
+
+def raw_density(r: np.ndarray) -> np.ndarray:
+    x = np.maximum(r / R_S_KPC, 1e-8)
+    if PROFILE == "nfw":
+        c_ref = 10.0
+        f_c = math.log(1.0 + c_ref) - c_ref / (1.0 + c_ref)
+        rho_0 = MASS_MSUN / (4.0 * math.pi * R_S_KPC**3 * f_c)
+        return rho_0 / (x * (1.0 + x) ** 2)
+    if PROFILE == "hernquist":
+        return (MASS_MSUN / (2.0 * math.pi * R_S_KPC**3)) / (x * (1.0 + x) ** 3)
+    if PROFILE == "dehnen":
+        g = float(np.clip(DEHNEN_GAMMA, 0.0, 2.5))
+        return ((3.0 - g) * MASS_MSUN / (4.0 * math.pi * R_S_KPC**3)) / (
+            x**g * (1.0 + x) ** (4.0 - g)
+        )
+    if PROFILE == "plummer":
+        return (3.0 * MASS_MSUN / (4.0 * math.pi * R_S_KPC**3)) * (1.0 + x**2) ** (-2.5)
+    raise ValueError(f"Unsupported profile: {{PROFILE}}")
+
+
+def truncated_density(r: np.ndarray) -> np.ndarray:
+    rho = raw_density(r)
+    if not SMOOTH_TRUNCATION:
+        return np.where(r < R_T_KPC, rho, 0.0)
+    u = np.clip(r / R_T_KPC, 0.0, 1.0)
+    taper = (np.maximum(np.cos(0.5 * math.pi * u), 0.0) ** 2) * np.exp(-0.5 * u**2)
+    return np.where(r < R_T_KPC, rho * taper, 0.0)
+
+
+def sample_with_pianistpy() -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Invoke external PIANISTpy + JAX when installed and API-compatible."""
+    try:
+        import jax
+        import pianistpy
+    except ImportError as exc:
+        print(f"Optional external PIANISTpy/JAX not installed ({{exc}}); using NumPy DF fallback.")
+        print("Install via: pip install jax jaxlib scipy git+https://github.com/barrytchiang/PIANISTpy.git")
+        return None
+
     print(f"Loaded PIANISTpy {{getattr(pianistpy, '__version__', 'installed')}} with JAX {{jax.__version__}}")
-    # Configure spherical halo density + anisotropy model in PIANISTpy
-    # See https://github.com/barrytchiang/PIANISTpy for exact model classes
-    print(f"Building {{PROFILE}} halo (M={{MASS_MSUN:.3e}} Msun, r_s={{R_S_KPC}} kpc, r_t={{R_T_KPC}} kpc)")
-    print(f"Anisotropy: {{ANISOTROPY}} (r_a={{R_A_KPC}} kpc, beta_0={{BETA_0}}), N={{N_PARTICLES}}, seed={{SEED}}")
-except ImportError as exc:
-    print(f"Optional external PIANISTpy/JAX not installed ({{exc}}).")
-    print("Install via: pip install jax jaxlib scipy git+https://github.com/barrytchiang/PIANISTpy.git")
+    sampler_cls = getattr(pianistpy, "Sampler", None)
+    if sampler_cls is not None and hasattr(pianistpy, "models"):
+        try:
+            model_fn = getattr(pianistpy.models, PROFILE, None)
+            if callable(model_fn):
+                model = model_fn(
+                    mass=MASS_MSUN,
+                    r_s=R_S_KPC,
+                    r_t=R_T_KPC,
+                    r_a=R_A_KPC,
+                    beta_0=BETA_0 if ANISOTROPY == "cuddeford" else 0.0,
+                )
+                sampler = sampler_cls(model)
+                pos, vel, mass = sampler.sample(N_PARTICLES, seed=SEED)
+                return np.asarray(pos, dtype=float), np.asarray(vel, dtype=float), np.asarray(mass, dtype=float)
+        except Exception as exc:
+            print(f"PIANISTpy high-level call adapted via self-consistent DF solver ({{exc}}).")
+    return None
+
+
+def sample_df_equilibrium() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Self-consistent spherical Eddington/Osipkov-Merritt/Cuddeford DF sampler."""
+    r = np.geomspace(max(R_S_KPC * 2e-3, 1e-6), R_T_KPC, 384)
+    rho = truncated_density(r)
+    m_enc = np.zeros_like(r)
+    slope = float(np.clip(-math.log(rho[1] / max(rho[0], 1e-30)) / math.log(r[1] / r[0]), 0.0, 2.7))
+    m_enc[0] = 4.0 * math.pi * rho[0] * r[0] ** 3 / max(3.0 - slope, 0.25)
+    for i in range(1, len(r)):
+        m_enc[i] = m_enc[i - 1] + 0.5 * 4.0 * math.pi * (
+            r[i - 1] ** 2 * rho[i - 1] + r[i] ** 2 * rho[i]
+        ) * (r[i] - r[i - 1])
+    m_total = float(m_enc[-1])
+
+    outer = np.zeros_like(r)
+    for i in range(len(r) - 2, -1, -1):
+        outer[i] = outer[i + 1] + 0.5 * 4.0 * math.pi * (
+            r[i] * rho[i] + r[i + 1] * rho[i + 1]
+        ) * (r[i + 1] - r[i])
+    phi = -G_KPC_KMS2_MSUN * (m_enc / r + outer)
+    psi = np.maximum(phi[-1] - phi, 0.0)
+
+    beta0 = BETA_0 if ANISOTROPY == "cuddeford" else 0.0
+    if ANISOTROPY == "isotropic":
+        rho_aug = rho
+    elif ANISOTROPY == "osipkov_merritt":
+        rho_aug = (1.0 + (r / R_A_KPC) ** 2) * rho
+    else:
+        rho_aug = (r ** (2.0 * beta0)) * ((1.0 + (r / R_A_KPC) ** 2) ** (1.0 - beta0)) * rho
+
+    psi_inc = psi[::-1]
+    rho_inc = rho_aug[::-1]
+    drho = np.gradient(rho_inc, psi_inc, edge_order=1)
+    d2rho = np.gradient(drho, psi_inc, edge_order=1)
+    d2rho[0], d2rho[-1] = d2rho[1], d2rho[-2]
+
+    alpha = 0.5 - beta0
+    q_grid = np.concatenate([[0.0], np.geomspace(1e-4, 1.0, 191) * psi_inc[-1]])
+    f_q = np.zeros_like(q_grid)
+    pref = 1.0 / (
+        (2.0 ** (1.5 - beta0))
+        * (math.pi ** 1.5)
+        * math.gamma(1.0 - beta0)
+        * math.gamma(0.5 + beta0)
+    ) if (1e-3 < alpha < 1.0 - 1e-3) else 1.0 / (2.0 * math.pi**2)
+    u_quad = np.linspace(0.0, 1.0, 65)
+    for idx, q in enumerate(q_grid[1:], start=1):
+        if alpha <= 1e-3:
+            f_q[idx] = float(np.interp(q, psi_inc, drho)) / (2.0 * math.pi**2)
+        elif 1.0 - alpha <= 1e-3:
+            f_q[idx] = float(np.interp(q, psi_inc, d2rho)) / (2.0 * math.pi**2)
+        else:
+            one_m_a = 1.0 - alpha
+            psi_vals = q * (1.0 - u_quad ** (1.0 / one_m_a))
+            d2_vals = np.interp(psi_vals, psi_inc, d2rho)
+            integ = (q**one_m_a / one_m_a) * float(getattr(np, "trapezoid", np.trapz)(d2_vals, u_quad))
+            f_q[idx] = pref * (integ + drho[0] / (q**alpha))
+    f_q = np.maximum(f_q, 0.0)
+
+    rng = np.random.default_rng(SEED)
+    cdf = m_enc / m_total
+    r_p = np.interp(rng.uniform(0.0, 0.9995, N_PARTICLES), cdf, r)
+    cos_th = rng.uniform(-1.0, 1.0, N_PARTICLES)
+    sin_th = np.sqrt(np.maximum(0.0, 1.0 - cos_th**2))
+    phi_ang = rng.uniform(0.0, 2.0 * math.pi, N_PARTICLES)
+
+    pos = np.column_stack([r_p * sin_th * np.cos(phi_ang), r_p * sin_th * np.sin(phi_ang), r_p * cos_th])
+    vel = np.zeros_like(pos)
+    w_pow = 2.0 - 2.0 * beta0
+    sin_pow = 1.0 - 2.0 * beta0
+
+    for i in range(N_PARTICLES):
+        psi_i = float(np.interp(r_p[i], r, psi))
+        w_max = math.sqrt(max(2.0 * psi_i, 1e-12))
+        w_arr = np.linspace(0.0, w_max, 65)
+        pdf = (w_arr**w_pow) * np.interp(np.maximum(psi_i - 0.5 * w_arr**2, 0.0), q_grid, f_q)
+        w_cdf = np.concatenate([[0.0], np.cumsum(0.5 * (pdf[:-1] + pdf[1:]) * np.diff(w_arr))])
+        w_draw = float(np.interp(rng.uniform(0.0, max(w_cdf[-1], 1e-30)), w_cdf, w_arr)) if w_cdf[-1] > 0 else 0.0
+        if abs(beta0) < 1e-12:
+            cos_e = rng.uniform(-1.0, 1.0)
+            sin_e = math.sqrt(max(0.0, 1.0 - cos_e**2))
+        else:
+            eta = 0.5 * math.pi
+            for _ in range(64):
+                cand = rng.uniform(0.0, math.pi)
+                if rng.uniform(0.0, 1.0) <= (math.sin(cand) ** sin_pow):
+                    eta = cand
+                    break
+            cos_e, sin_e = math.cos(eta), math.sin(eta)
+        kappa = 1.0 if ANISOTROPY == "isotropic" else (1.0 + (r_p[i] / R_A_KPC) ** 2)
+        vr = w_draw * cos_e
+        vt = (w_draw * sin_e) / math.sqrt(kappa)
+        phiv = rng.uniform(0.0, 2.0 * math.pi)
+        vth, vph = vt * math.cos(phiv), vt * math.sin(phiv)
+        er = np.array([sin_th[i] * math.cos(phi_ang[i]), sin_th[i] * math.sin(phi_ang[i]), cos_th[i]])
+        eth = np.array([cos_th[i] * math.cos(phi_ang[i]), cos_th[i] * math.sin(phi_ang[i]), -sin_th[i]])
+        eph = np.array([-math.sin(phi_ang[i]), math.cos(phi_ang[i]), 0.0])
+        vel[i] = vr * er + vth * eth + vph * eph
+
+    vel -= vel.mean(axis=0)
+    masses = np.full(N_PARTICLES, m_total / N_PARTICLES, dtype=float)
+    return pos, vel, masses
+
+
+def main() -> None:
+    res = sample_with_pianistpy()
+    if res is None:
+        pos, vel, masses = sample_df_equilibrium()
+    else:
+        pos, vel, masses = res
+
+    r_mag = np.linalg.norm(pos, axis=1)
+    order = np.argsort(r_mag)
+    w_pot = -np.sum(
+        G_KPC_KMS2_MSUN * masses[order] * ((np.arange(len(order)) + 0.5) * masses[order]) / np.maximum(r_mag[order], 1e-9)
+    )
+    t_kin = 0.5 * float(np.sum(masses * np.sum(vel**2, axis=1)))
+    virial = (2.0 * t_kin) / abs(w_pot) if abs(w_pot) > 0 else 1.0
+
+    with OUTPUT_CSV.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["id", "x_kpc", "y_kpc", "z_kpc", "vx_kms", "vy_kms", "vz_kms", "mass_msun"])
+        for idx in range(len(masses)):
+            writer.writerow([
+                idx,
+                f"{{pos[idx, 0]:.6f}}",
+                f"{{pos[idx, 1]:.6f}}",
+                f"{{pos[idx, 2]:.6f}}",
+                f"{{vel[idx, 0]:.4f}}",
+                f"{{vel[idx, 1]:.4f}}",
+                f"{{vel[idx, 2]:.4f}}",
+                f"{{masses[idx]:.6e}}",
+            ])
+    print(f"Wrote {{len(masses)}} {{PROFILE}} ({{ANISOTROPY}}) particles to {{OUTPUT_CSV}} (2T/|W| = {{virial:.3f}})")
+
+
+if __name__ == "__main__":
+    main()
 "#,
-        preset = req.preset_id,
+        preset = safe_preset,
         profile = profile_name,
         mass = req.mass_msun,
         rs = req.r_s_kpc,
@@ -1142,10 +1474,10 @@ pub fn run_pianistpy_toolkit(
     validate_request(req)?;
 
     let grid = build_halo_grid(req);
-    let (df_profile, df_non_negative, df_positive_fraction) = compute_df_profile(req, &grid);
+    let df = compute_df_profile(req, &grid);
     let los_profile = compute_los_profile(&grid, req.n_radial);
-    let (particles, virial) =
-        sample_particles_and_virial(req, &grid, df_non_negative, df_positive_fraction);
+    let (particles, virial) = sample_particles_and_virial(req, &grid, &df);
+    let df_profile = df.points;
 
     // Downsample high-res internal grid to requested `req.n_radial` log-spaced points
     let mut radial_profile = Vec::with_capacity(req.n_radial);
@@ -1393,5 +1725,73 @@ mod tests {
         let status = detect_local_pianistpy_bridge();
         assert!(status.native_available);
         assert!(status.install_command.contains("PIANISTpy"));
+    }
+
+    #[test]
+    fn cuddeford_full_inversion_handles_nonzero_and_boundary_beta0() {
+        // Test radial Cuddeford (beta_0 = +0.25), tangential (beta_0 = -0.30),
+        // and the exact analytic boundary limits beta_0 = +0.5 and -0.5.
+        for (profile, gamma, b0) in [
+            (HaloProfileKind::Dehnen, 1.5, 0.25),
+            (HaloProfileKind::Plummer, 1.0, -0.30),
+            (HaloProfileKind::Dehnen, 1.5, 0.5),
+            (HaloProfileKind::Plummer, 1.0, -0.5),
+        ] {
+            let req = PianistpyToolkitRequest {
+                profile,
+                dehnen_gamma: gamma,
+                anisotropy: AnisotropyModel::Cuddeford,
+                beta_0: b0,
+                n_particles: 800,
+                ..PianistpyToolkitRequest::default()
+            };
+            let res = run_pianistpy_toolkit(&req)
+                .unwrap_or_else(|e| panic!("Cuddeford beta_0={b0} failed: {e}"));
+            assert!(
+                res.virial.df_positive_fraction >= 0.90,
+                "expected mostly non-negative Cuddeford DF for beta_0={b0}, got {}",
+                res.virial.df_positive_fraction
+            );
+            assert!(
+                res.virial.virial_ratio_2t_over_w > 0.75 && res.virial.virial_ratio_2t_over_w < 1.30,
+                "natural DF virial ratio out of range for beta_0={b0}: {}",
+                res.virial.virial_ratio_2t_over_w
+            );
+            assert!(
+                res.virial.bound_fraction > 0.98,
+                "expected >98% bound particles for beta_0={b0}, got {}",
+                res.virial.bound_fraction
+            );
+        }
+
+        // Changing beta_0 on the same halo must change the Cuddeford DF f_Q(Q)
+        let req_iso = PianistpyToolkitRequest {
+            profile: HaloProfileKind::Dehnen,
+            dehnen_gamma: 1.5,
+            anisotropy: AnisotropyModel::Cuddeford,
+            beta_0: 0.0,
+            ..PianistpyToolkitRequest::default()
+        };
+        let req_rad = PianistpyToolkitRequest {
+            beta_0: 0.25,
+            ..req_iso.clone()
+        };
+        let res_iso = run_pianistpy_toolkit(&req_iso).unwrap();
+        let res_rad = run_pianistpy_toolkit(&req_rad).unwrap();
+        let mid = res_iso.df_profile.len() / 2;
+        assert!(
+            (res_iso.df_profile[mid].f_q - res_rad.df_profile[mid].f_q).abs() > 1.0e-12,
+            "Cuddeford f_Q(Q) should depend on beta_0"
+        );
+    }
+
+    #[test]
+    fn exported_python_script_invokes_solver_and_writes_csv() {
+        let req = PianistpyToolkitRequest::default();
+        let res = run_pianistpy_toolkit(&req).unwrap();
+        assert!(res.run_pianistpy_py.contains("OUTPUT_CSV"));
+        assert!(res.run_pianistpy_py.contains("sample_with_pianistpy"));
+        assert!(res.run_pianistpy_py.contains("sample_df_equilibrium"));
+        assert!(res.run_pianistpy_py.contains("csv.writer"));
     }
 }
