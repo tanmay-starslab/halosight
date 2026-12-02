@@ -1002,18 +1002,19 @@ impl ForwardModel {
         true
     }
 
+    #[inline]
+    fn logf_safe(&self, ion: IonId, lnh: f64, lz: f64, lt: f64) -> f64 {
+        let lf = log10_ion_fraction_with_model(ion, lnh, lz, lt, self.redshift, self.cloudy_model);
+        if lf.is_finite() {
+            lf.max(LOGF_MIN)
+        } else {
+            LOGF_MIN
+        }
+    }
+
     /// Evaluate modeled `log10 N(ion)` and optional `(phase1_log_n, phase2_log_n)` for one ion.
     #[inline]
     fn predict_ion_components(&self, theta: &[f64], o: &ParsedObs) -> (f64, Option<f64>, Option<f64>) {
-        let logf_safe = |ion: IonId, lnh: f64, lz: f64, lt: f64| -> f64 {
-            let lf = log10_ion_fraction_with_model(ion, lnh, lz, lt, self.redshift, self.cloudy_model);
-            if lf.is_finite() {
-                lf.max(LOGF_MIN)
-            } else {
-                LOGF_MIN
-            }
-        };
-
         match self.model_kind {
             AbsorberModelKind::SinglePhasePie => {
                 let log_nh = theta[0];
@@ -1025,9 +1026,9 @@ impl ForwardModel {
                 if o.ion == IonId::HI {
                     return (log_n_hi, None, None);
                 }
-                let log_f_hi = logf_safe(IonId::HI, log_nh, log_z, log_t);
+                let log_f_hi = self.logf_safe(IonId::HI, log_nh, log_z, log_t);
                 let log_n_h = log_n_hi - log_f_hi;
-                let log_f_ion = logf_safe(o.ion, log_nh, log_z, log_t);
+                let log_f_ion = self.logf_safe(o.ion, log_nh, log_z, log_t);
                 let ca_shift = if o.is_carbon { c_alpha } else { 0.0 };
                 let log_n = log_n_h
                     + o.log10_solar_abund
@@ -1046,13 +1047,13 @@ impl ForwardModel {
                 let c_alpha = if self.fit_c_alpha { theta[6] } else { 0.0 };
 
                 // Phase 1 (Cool PIE)
-                let log_f_hi_1 = logf_safe(IonId::HI, log_nh_1, log_z, log_t_1);
+                let log_f_hi_1 = self.logf_safe(IonId::HI, log_nh_1, log_z, log_t_1);
                 let log_n_h_1 = log_n_hi_1 - log_f_hi_1;
                 let ca_shift = if o.is_carbon { c_alpha } else { 0.0 };
                 let log_n_1 = if o.ion == IonId::HI {
                     log_n_hi_1
                 } else {
-                    let log_f_1 = logf_safe(o.ion, log_nh_1, log_z, log_t_1);
+                    let log_f_1 = self.logf_safe(o.ion, log_nh_1, log_z, log_t_1);
                     log_n_h_1
                         + o.log10_solar_abund
                         + if o.scales_with_z { log_z } else { 0.0 }
@@ -1062,7 +1063,7 @@ impl ForwardModel {
 
                 // Phase 2 (Warm CIE/PIE in approximate thermal pressure equilibrium: n_H,2 = n_H,1 * T_1 / T_2)
                 let log_nh_2 = (log_nh_1 + log_t_1 - log_t_2).clamp(-6.0, -1.0);
-                let log_f_2 = logf_safe(o.ion, log_nh_2, log_z, log_t_2);
+                let log_f_2 = self.logf_safe(o.ion, log_nh_2, log_z, log_t_2);
                 let log_n_2 = log_n_h_2
                     + o.log10_solar_abund
                     + if o.scales_with_z { log_z } else { 0.0 }
@@ -1077,7 +1078,7 @@ impl ForwardModel {
                 let log_n_h = theta[2];
                 let c_alpha = if self.fit_c_alpha { theta[3] } else { 0.0 };
                 // Evaluate at high density (log n_H = 0.0) where photoionization is negligible -> pure CIE
-                let log_f_ion = logf_safe(o.ion, 0.0, log_z, log_t);
+                let log_f_ion = self.logf_safe(o.ion, 0.0, log_z, log_t);
                 let ca_shift = if o.is_carbon { c_alpha } else { 0.0 };
                 let log_n = log_n_h
                     + o.log10_solar_abund
@@ -1089,12 +1090,84 @@ impl ForwardModel {
         }
     }
 
+    /// Evaluate total log-likelihood across all ion observations, hoisting the H I Cloudy
+    /// ionization fraction lookup (`log_f_hi`) once per `theta` instead of repeating it per ion.
     #[inline]
     fn log_likelihood(&self, theta: &[f64]) -> f64 {
         let mut ll = 0.0_f64;
-        for o in &self.obs {
-            let (pred, _, _) = self.predict_ion_components(theta, o);
-            ll += censored_ion_log_likelihood(pred, o.log_n, o.sigma, o.flag);
+        match self.model_kind {
+            AbsorberModelKind::SinglePhasePie => {
+                let log_nh = theta[0];
+                let log_z = theta[1];
+                let log_t = theta[2];
+                let log_n_hi = theta[3];
+                let c_alpha = if self.fit_c_alpha { theta[4] } else { 0.0 };
+                let mut cached_log_n_h: Option<f64> = None;
+
+                for o in &self.obs {
+                    let pred = if o.ion == IonId::HI {
+                        log_n_hi
+                    } else {
+                        let log_n_h = *cached_log_n_h.get_or_insert_with(|| {
+                            log_n_hi - self.logf_safe(IonId::HI, log_nh, log_z, log_t)
+                        });
+                        let log_f_ion = self.logf_safe(o.ion, log_nh, log_z, log_t);
+                        let ca_shift = if o.is_carbon { c_alpha } else { 0.0 };
+                        log_n_h
+                            + o.log10_solar_abund
+                            + if o.scales_with_z { log_z } else { 0.0 }
+                            + ca_shift
+                            + log_f_ion
+                    };
+                    ll += censored_ion_log_likelihood(pred, o.log_n, o.sigma, o.flag);
+                }
+            }
+            AbsorberModelKind::TwoPhasePieCie => {
+                let log_nh_1 = theta[0];
+                let log_z = theta[1];
+                let log_t_1 = theta[2];
+                let log_n_hi_1 = theta[3];
+                let log_t_2 = theta[4];
+                let log_n_h_2 = theta[5];
+                let c_alpha = if self.fit_c_alpha { theta[6] } else { 0.0 };
+                let log_nh_2 = (log_nh_1 + log_t_1 - log_t_2).clamp(-6.0, -1.0);
+                let mut cached_log_n_h_1: Option<f64> = None;
+
+                for o in &self.obs {
+                    let ca_shift = if o.is_carbon { c_alpha } else { 0.0 };
+                    let z_shift = if o.scales_with_z { log_z } else { 0.0 };
+                    let log_n_1 = if o.ion == IonId::HI {
+                        log_n_hi_1
+                    } else {
+                        let log_n_h_1 = *cached_log_n_h_1.get_or_insert_with(|| {
+                            log_n_hi_1 - self.logf_safe(IonId::HI, log_nh_1, log_z, log_t_1)
+                        });
+                        let log_f_1 = self.logf_safe(o.ion, log_nh_1, log_z, log_t_1);
+                        log_n_h_1 + o.log10_solar_abund + z_shift + ca_shift + log_f_1
+                    };
+                    let log_f_2 = self.logf_safe(o.ion, log_nh_2, log_z, log_t_2);
+                    let log_n_2 = log_n_h_2 + o.log10_solar_abund + z_shift + ca_shift + log_f_2;
+                    let pred = log10_add(log_n_1, log_n_2);
+                    ll += censored_ion_log_likelihood(pred, o.log_n, o.sigma, o.flag);
+                }
+            }
+            AbsorberModelKind::PureCie => {
+                let log_z = theta[0];
+                let log_t = theta[1];
+                let log_n_h = theta[2];
+                let c_alpha = if self.fit_c_alpha { theta[3] } else { 0.0 };
+
+                for o in &self.obs {
+                    let log_f_ion = self.logf_safe(o.ion, 0.0, log_z, log_t);
+                    let ca_shift = if o.is_carbon { c_alpha } else { 0.0 };
+                    let pred = log_n_h
+                        + o.log10_solar_abund
+                        + if o.scales_with_z { log_z } else { 0.0 }
+                        + ca_shift
+                        + log_f_ion;
+                    ll += censored_ion_log_likelihood(pred, o.log_n, o.sigma, o.flag);
+                }
+            }
         }
         ll
     }
@@ -1269,16 +1342,40 @@ impl ForwardModel {
 // ============================================================================
 
 struct EnsembleResult {
-    /// Post-burn-in flattened samples `[sample][dim]`.
-    flat_samples: Vec<Vec<f64>>,
-    /// Per-walker post-burn-in chains `[walker][step][dim]`.
-    chains: Vec<Vec<Vec<f64>>>,
+    /// Parameter dimension `d`.
+    dim: usize,
+    /// Number of walkers `nw`.
+    n_walkers: usize,
+    /// Number of post-burn-in production steps per walker.
+    n_steps: usize,
+    /// Post-burn-in flattened samples in row-major `[sample * dim + j]` order
+    /// where `sample = step * n_walkers + walker`. Single contiguous allocation
+    /// serving both flattened draws and per-walker chains without per-sample `Vec<f64>` churn.
+    flat_samples: Vec<f64>,
     /// MAP parameter vector observed during sampling.
     map_theta: Vec<f64>,
     /// MAP log-posterior.
     map_logp: f64,
     /// Overall production acceptance fraction.
     acceptance_fraction: f64,
+}
+
+impl EnsembleResult {
+    #[inline]
+    fn n_samples(&self) -> usize {
+        self.n_walkers * self.n_steps
+    }
+
+    #[inline]
+    fn sample(&self, sample_idx: usize) -> &[f64] {
+        let off = sample_idx * self.dim;
+        &self.flat_samples[off..off + self.dim]
+    }
+
+    #[inline]
+    fn chain_val(&self, walker: usize, step: usize, dim_idx: usize) -> f64 {
+        self.flat_samples[(step * self.n_walkers + walker) * self.dim + dim_idx]
+    }
 }
 
 fn run_goodman_weare(
@@ -1295,24 +1392,24 @@ fn run_goodman_weare(
     let map_init = model.find_initial_map(seed);
     let mut init_rng = Rng64::from_seed(seed ^ 0xa24b_aed4_963e_e407);
 
-    // Initialize ensemble: tight ball around MAP + 15% wider spread for multi-mode safety
-    let mut walkers: Vec<Vec<f64>> = Vec::with_capacity(nw);
+    // Initialize ensemble in flat contiguous storage: walkers[w * d .. (w + 1) * d]
+    let mut walkers: Vec<f64> = vec![0.0; nw * d];
     let mut logp: Vec<f64> = Vec::with_capacity(nw);
     for w in 0..nw {
         let spread = if w < (nw * 85) / 100 { 0.04 } else { 0.14 };
-        let mut x = map_init.clone();
+        let w_slice = &mut walkers[w * d..(w + 1) * d];
+        w_slice.copy_from_slice(&map_init);
         for _attempt in 0..64 {
             for j in 0..d {
                 let width = (model.params[j].hi - model.params[j].lo) * spread;
-                x[j] = (map_init[j] + init_rng.next_normal() * width)
+                w_slice[j] = (map_init[j] + init_rng.next_normal() * width)
                     .clamp(model.params[j].lo + 1e-6, model.params[j].hi - 1e-6);
             }
-            if model.in_prior(&x) {
+            if model.in_prior(w_slice) {
                 break;
             }
         }
-        let lp = model.log_posterior(&x);
-        walkers.push(x);
+        let lp = model.log_posterior(w_slice);
         logp.push(lp);
     }
 
@@ -1320,15 +1417,14 @@ fn run_goodman_weare(
     let mut walker_rngs = Rng64::derive_walker_rngs(seed, nw);
 
     let total_steps = n_burn + n_steps;
-    let mut chains: Vec<Vec<Vec<f64>>> = (0..nw).map(|_| Vec::with_capacity(n_steps)).collect();
-    let mut flat_samples: Vec<Vec<f64>> = Vec::with_capacity(nw * n_steps);
+    let mut flat_samples: Vec<f64> = Vec::with_capacity(nw * n_steps * d);
 
     let mut map_theta = map_init;
     let mut map_logp = model.log_posterior(&map_theta);
-    for (x, &lp) in walkers.iter().zip(logp.iter()) {
+    for (w, &lp) in logp.iter().enumerate() {
         if lp > map_logp {
             map_logp = lp;
-            map_theta = x.clone();
+            map_theta.copy_from_slice(&walkers[w * d..(w + 1) * d]);
         }
     }
 
@@ -1339,7 +1435,7 @@ fn run_goodman_weare(
         let is_prod = step >= n_burn;
         // Red-black half-ensemble stretch updates (Goodman & Weare 2010, eq. 9)
         for group in 0..2 {
-            let (first_w, second_w) = walkers.split_at_mut(half);
+            let (first_w, second_w) = walkers.split_at_mut(half * d);
             let (first_lp, second_lp) = logp.split_at_mut(half);
             let (first_rng, second_rng) = walker_rngs.split_at_mut(half);
             let (active_w, comp_w, active_lp, active_rng) = if group == 0 {
@@ -1349,12 +1445,12 @@ fn run_goodman_weare(
             };
 
             let group_accepts: usize = active_w
-                .par_iter_mut()
+                .par_chunks_exact_mut(d)
                 .zip(active_lp.par_iter_mut())
                 .zip(active_rng.par_iter_mut())
                 .map(|((current, cur_lp), rng)| {
                     let partner_idx = rng.next_usize(half);
-                    let partner = &comp_w[partner_idx];
+                    let partner = &comp_w[partner_idx * d..(partner_idx + 1) * d];
                     let z = rng.next_stretch(STRETCH_A);
 
                     let mut stack_prop = [0.0_f64; 16];
@@ -1389,19 +1485,16 @@ fn run_goodman_weare(
                 prod_proposals += half;
                 prod_accepts += group_accepts;
             }
-            for (w_vec, &lp) in active_w.iter().zip(active_lp.iter()) {
+            for (w_slice, &lp) in active_w.chunks_exact(d).zip(active_lp.iter()) {
                 if lp > map_logp {
                     map_logp = lp;
-                    map_theta.copy_from_slice(w_vec);
+                    map_theta.copy_from_slice(w_slice);
                 }
             }
         }
 
         if is_prod {
-            for w in 0..nw {
-                chains[w].push(walkers[w].clone());
-                flat_samples.push(walkers[w].clone());
-            }
+            flat_samples.extend_from_slice(&walkers);
         }
     }
 
@@ -1412,8 +1505,10 @@ fn run_goodman_weare(
     };
 
     EnsembleResult {
+        dim: d,
+        n_walkers: nw,
+        n_steps,
         flat_samples,
-        chains,
         map_theta,
         map_logp,
         acceptance_fraction,
@@ -1453,22 +1548,21 @@ where
     let nl = n_live.clamp(32, 600);
     let mut rng = Rng64::from_seed(seed);
 
-    // Draw initial live points uniformly from prior box
-    let mut live_x: Vec<Vec<f64>> = Vec::with_capacity(nl);
-    for _ in 0..nl {
-        let mut x = vec![0.0; d];
+    // Draw initial live points uniformly from prior box in flat contiguous storage
+    let mut live_x: Vec<f64> = vec![0.0; nl * d];
+    for i in 0..nl {
+        let row = &mut live_x[i * d..(i + 1) * d];
         for _attempt in 0..64 {
             for j in 0..d {
-                x[j] = bounds[j].0 + (bounds[j].1 - bounds[j].0) * rng.next_f64();
+                row[j] = bounds[j].0 + (bounds[j].1 - bounds[j].0) * rng.next_f64();
             }
-            if in_domain(&x) {
+            if in_domain(row) {
                 break;
             }
         }
-        live_x.push(x);
     }
 
-    let mut live_l: Vec<f64> = live_x.par_iter().map(|x| log_l(x)).collect();
+    let mut live_l: Vec<f64> = live_x.par_chunks_exact(d).map(&log_l).collect();
 
     let mut ln_z = f64::NEG_INFINITY;
     let mut h_info = 0.0_f64;
@@ -1478,6 +1572,12 @@ where
     let mut n_iter = 0usize;
     let step_decay = -(1.0 / (nl as f64)); // ln(X_k / X_{k-1}) = -1 / N_live
     let mut scale_factor = 0.85_f64;
+
+    // Reusable per-iteration scratch buffers (zero heap allocations inside the sampling loop)
+    let mut mean = vec![0.0_f64; d];
+    let mut std_dev = vec![0.0_f64; d];
+    let mut cur_x = vec![0.0_f64; d];
+    let mut cand = vec![0.0_f64; d];
 
     for iter in 1..=max_iter {
         n_iter = iter;
@@ -1517,8 +1617,8 @@ where
         log_x_prev = log_x_curr;
 
         // Compute live-point coordinate standard deviations for affine-scaled MCMC replenishment
-        let mut mean = vec![0.0; d];
-        for x in &live_x {
+        mean.fill(0.0);
+        for x in live_x.chunks_exact(d) {
             for j in 0..d {
                 mean[j] += x[j];
             }
@@ -1526,8 +1626,8 @@ where
         for m in &mut mean {
             *m /= nl as f64;
         }
-        let mut std_dev = vec![0.0; d];
-        for x in &live_x {
+        std_dev.fill(0.0);
+        for x in live_x.chunks_exact(d) {
             for j in 0..d {
                 let diff = x[j] - mean[j];
                 std_dev[j] += diff * diff;
@@ -1544,12 +1644,11 @@ where
         if copy_idx == worst_idx {
             copy_idx = (copy_idx + 1) % nl;
         }
-        let mut cur_x = live_x[copy_idx].clone();
+        cur_x.copy_from_slice(&live_x[copy_idx * d..(copy_idx + 1) * d]);
         let mut cur_l = live_l[copy_idx];
 
         let mcmc_steps = (18 + 3 * d).min(40);
         let mut accepted = 0usize;
-        let mut cand = vec![0.0; d];
         for m in 0..mcmc_steps {
             if m % 2 == 0 && nl >= 4 {
                 // Differential Evolution move along difference of two random live points (handles correlated ridges!)
@@ -1559,8 +1658,10 @@ where
                     b_idx = (b_idx + 1) % nl;
                 }
                 let gamma = (2.38 / ((2.0 * d as f64).sqrt())) * scale_factor * (0.5 + rng.next_f64());
+                let a_row = &live_x[a_idx * d..(a_idx + 1) * d];
+                let b_row = &live_x[b_idx * d..(b_idx + 1) * d];
                 for j in 0..d {
-                    cand[j] = cur_x[j] + gamma * (live_x[a_idx][j] - live_x[b_idx][j]);
+                    cand[j] = cur_x[j] + gamma * (a_row[j] - b_row[j]);
                 }
             } else {
                 // Axis-aligned scaled Gaussian step
@@ -1595,7 +1696,7 @@ where
             scale_factor = (scale_factor * 0.88).max(0.05);
         }
 
-        live_x[worst_idx] = cur_x;
+        live_x[worst_idx * d..(worst_idx + 1) * d].copy_from_slice(&cur_x);
         live_l[worst_idx] = cur_l;
         if cur_l > log_l_max {
             log_l_max = cur_l;
@@ -2101,33 +2202,27 @@ pub fn infer_absorber(req: &BayesianInferRequest) -> Result<BayesianInferResult,
     );
 
     let ens = run_goodman_weare(&fwd, n_walkers, n_burn, n_steps, req.seed);
-    let n_samples = ens.flat_samples.len();
+    let n_samples = ens.n_samples();
     let d = fwd.dim();
 
     // Assemble sampled + derived parameter columns for Corner Plot
     // Always include all sampled parameters + derived (log U, log L_cloud) for PIE models
     let mut corner_cols: Vec<Vec<f64>> = (0..d)
-        .map(|j| ens.flat_samples.iter().map(|s| s[j]).collect())
+        .map(|j| (0..n_samples).map(|si| ens.sample(si)[j]).collect())
         .collect();
     let mut corner_walker_series: Vec<Vec<Vec<f64>>> = (0..d)
         .map(|j| {
-            ens.chains
-                .iter()
-                .map(|w| w.iter().map(|s| s[j]).collect())
+            (0..ens.n_walkers)
+                .map(|w| (0..ens.n_steps).map(|s| ens.chain_val(w, s, j)).collect())
                 .collect()
         })
         .collect();
 
-    // Derived vectors
+    // Derived vectors (computed once over flat samples; chains index into the same array)
     let derived_flat: Vec<(f64, f64, f64, f64)> = ens
         .flat_samples
-        .par_iter()
+        .par_chunks_exact(d)
         .map(|s| fwd.derived_physics(s))
-        .collect();
-    let derived_chains: Vec<Vec<(f64, f64, f64, f64)>> = ens
-        .chains
-        .par_iter()
-        .map(|w| w.iter().map(|s| fwd.derived_physics(s)).collect())
         .collect();
     let map_derived = fwd.derived_physics(&ens.map_theta);
 
@@ -2136,21 +2231,33 @@ pub fn infer_absorber(req: &BayesianInferRequest) -> Result<BayesianInferResult,
     let log_p_flat: Vec<f64> = derived_flat.iter().map(|v| v.2).collect();
     let log_nh_or_hi_flat: Vec<f64> = derived_flat.iter().map(|v| v.3).collect();
 
-    let log_u_chains: Vec<Vec<f64>> = derived_chains
-        .iter()
-        .map(|w| w.iter().map(|v| v.0).collect())
+    let log_u_chains: Vec<Vec<f64>> = (0..ens.n_walkers)
+        .map(|w| {
+            (0..ens.n_steps)
+                .map(|s| derived_flat[s * ens.n_walkers + w].0)
+                .collect()
+        })
         .collect();
-    let log_l_chains: Vec<Vec<f64>> = derived_chains
-        .iter()
-        .map(|w| w.iter().map(|v| v.1).collect())
+    let log_l_chains: Vec<Vec<f64>> = (0..ens.n_walkers)
+        .map(|w| {
+            (0..ens.n_steps)
+                .map(|s| derived_flat[s * ens.n_walkers + w].1)
+                .collect()
+        })
         .collect();
-    let log_p_chains: Vec<Vec<f64>> = derived_chains
-        .iter()
-        .map(|w| w.iter().map(|v| v.2).collect())
+    let log_p_chains: Vec<Vec<f64>> = (0..ens.n_walkers)
+        .map(|w| {
+            (0..ens.n_steps)
+                .map(|s| derived_flat[s * ens.n_walkers + w].2)
+                .collect()
+        })
         .collect();
-    let log_nh_or_hi_chains: Vec<Vec<f64>> = derived_chains
-        .iter()
-        .map(|w| w.iter().map(|v| v.3).collect())
+    let log_nh_or_hi_chains: Vec<Vec<f64>> = (0..ens.n_walkers)
+        .map(|w| {
+            (0..ens.n_steps)
+                .map(|s| derived_flat[s * ens.n_walkers + w].3)
+                .collect()
+        })
         .collect();
 
     let mut parameters: Vec<ParameterPosterior> = Vec::new();
@@ -2345,7 +2452,7 @@ pub fn infer_absorber(req: &BayesianInferRequest) -> Result<BayesianInferResult,
                 .map(|w| {
                     step_indices
                         .iter()
-                        .map(|&s| (ens.chains[w][s][j] * 10_000.0).round() / 10_000.0)
+                        .map(|&s| (ens.chain_val(w, s, j) * 10_000.0).round() / 10_000.0)
                         .collect()
                 })
                 .collect();
@@ -2373,7 +2480,7 @@ pub fn infer_absorber(req: &BayesianInferRequest) -> Result<BayesianInferResult,
             let mut p1s = Vec::new();
             let mut p2s = Vec::new();
             for &si in &pp_indices {
-                let (pred, p1, p2) = fwd.predict_ion_components(&ens.flat_samples[si], o);
+                let (pred, p1, p2) = fwd.predict_ion_components(ens.sample(si), o);
                 preds.push(pred);
                 if let Some(v1) = p1 {
                     p1s.push(v1);
@@ -3716,11 +3823,12 @@ mod tests {
         let r1 = run_goodman_weare(&model, 16, 15, 25, 2026);
         let r2 = run_goodman_weare(&model, 16, 15, 25, 2026);
         assert_eq!(r1.flat_samples, r2.flat_samples);
-        assert_eq!(r1.chains, r2.chains);
+        assert_eq!(r1.n_walkers, r2.n_walkers);
+        assert_eq!(r1.n_steps, r2.n_steps);
         assert_eq!(r1.map_theta, r2.map_theta);
         assert_eq!(r1.map_logp, r2.map_logp);
         assert_eq!(r1.acceptance_fraction, r2.acceptance_fraction);
-        assert_eq!(r1.flat_samples.len(), 16 * 25);
+        assert_eq!(r1.n_samples(), 16 * 25);
         assert!(r1.map_logp.is_finite());
         assert!((r1.map_logp - model.log_posterior(&r1.map_theta)).abs() <= 1e-12);
     }
@@ -3752,6 +3860,88 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_log_likelihood_hoisted_hi_matches_per_ion_prediction() {
+        let obs = [
+            IonConstraint {
+                ion: "HI".to_string(),
+                log_n: 15.8,
+                sigma: 0.12,
+                flag: ObsCensorFlag::Detection,
+            },
+            IonConstraint {
+                ion: "SiII".to_string(),
+                log_n: 12.6,
+                sigma: 0.15,
+                flag: ObsCensorFlag::UpperLimit,
+            },
+            IonConstraint {
+                ion: "SiIII".to_string(),
+                log_n: 13.3,
+                sigma: 0.12,
+                flag: ObsCensorFlag::Detection,
+            },
+            IonConstraint {
+                ion: "CIV".to_string(),
+                log_n: 14.0,
+                sigma: 0.10,
+                flag: ObsCensorFlag::Detection,
+            },
+            IonConstraint {
+                ion: "OVI".to_string(),
+                log_n: 14.3,
+                sigma: 0.12,
+                flag: ObsCensorFlag::Detection,
+            },
+        ];
+        let parsed: Vec<ParsedObs> = obs
+            .iter()
+            .map(|c| ParsedObs::from_constraint(c).expect("valid obs"))
+            .collect();
+        let priors = PriorBounds::default();
+
+        let cases: &[(AbsorberModelKind, bool, &[f64])] = &[
+            (AbsorberModelKind::SinglePhasePie, false, &[-3.2, -0.6, 4.15, 15.8]),
+            (AbsorberModelKind::SinglePhasePie, true, &[-3.2, -0.6, 4.15, 15.8, -0.15]),
+            (
+                AbsorberModelKind::TwoPhasePieCie,
+                false,
+                &[-3.1, -0.5, 4.1, 15.7, 5.45, 18.4],
+            ),
+            (
+                AbsorberModelKind::TwoPhasePieCie,
+                true,
+                &[-3.1, -0.5, 4.1, 15.7, 5.45, 18.4, 0.12],
+            ),
+            (AbsorberModelKind::PureCie, false, &[-0.4, 5.5, 18.6]),
+            (AbsorberModelKind::PureCie, true, &[-0.4, 5.5, 18.6, -0.1]),
+        ];
+
+        for &(kind, fit_ca, theta) in cases {
+            let model = ForwardModel::new(
+                parsed.clone(),
+                0.25,
+                IonizationModel::Cloudy23Fg20,
+                kind,
+                fit_ca,
+                &priors,
+            );
+            let got = model.log_likelihood(theta);
+            let expected: f64 = model
+                .obs
+                .iter()
+                .map(|o| {
+                    let (pred, _, _) = model.predict_ion_components(theta, o);
+                    censored_ion_log_likelihood(pred, o.log_n, o.sigma, o.flag)
+                })
+                .sum();
+            assert!(
+                (got - expected).abs() <= 1e-12,
+                "hoisted log_likelihood mismatch for {kind:?} (fit_ca={fit_ca}): got={got} vs expected={expected}"
+            );
         }
     }
 }

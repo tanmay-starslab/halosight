@@ -1426,107 +1426,119 @@ pub fn render_epoch_2d_frame(
     let slice_half_dz = (half_extent_kpc * 0.14).max(pix_kpc * 2.5);
     let z_snap = snapshot.meta.redshift;
 
-    // Parallel chunked accumulation -> thread-local (proj_num, proj_den, slice_num, slice_den)
+    // Parallel per-worker accumulation -> thread-local (proj_num, proj_den, slice_num, slice_den)
+    // Uses range-based chunking with fold/reduce to avoid per-chunk Vec<usize> and per-chunk
+    // full-grid Vec<f64> heap allocations.
     let n_cells = snapshot.len();
     let chunk_size = (n_cells / rayon::current_num_threads().max(1)).clamp(512, 8192);
+    let n_chunks = n_cells.div_ceil(chunk_size);
 
-    let (proj_num, proj_den, slice_num, slice_den) = (0..n_cells)
+    let (proj_num, proj_den, slice_num, slice_den) = (0..n_chunks)
         .into_par_iter()
-        .chunks(chunk_size)
-        .map(|chunk| {
-            let mut p_num = vec![0.0f64; npix];
-            let mut p_den = vec![0.0f64; npix];
-            let mut s_num = vec![0.0f64; npix];
-            let mut s_den = vec![0.0f64; npix];
-
-            for i in chunk {
-                let x = snapshot.x_kpc[i] as f64;
-                let y = snapshot.y_kpc[i] as f64;
-                let z = snapshot.z_kpc[i] as f64;
-                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                    continue;
-                }
-                let u_kpc = x * cam.right[0] + y * cam.right[1] + z * cam.right[2];
-                let v_kpc = x * cam.up[0] + y * cam.up[1] + z * cam.up[2];
-                let d_los = x * cam.los[0] + y * cam.los[1] + z * cam.los[2];
-
-                let h_kpc = (snapshot.hsml_kpc[i] as f64).max(pix_kpc * 1.15);
-                if u_kpc.abs() > half_extent_kpc + h_kpc || v_kpc.abs() > half_extent_kpc + h_kpc {
-                    continue;
-                }
-
-                let nh = (snapshot.nh_cm3[i] as f64).max(1e-10);
-                let temp = (snapshot.temp_k[i] as f64).max(10.0);
-                let met = (snapshot.metallicity_zsun[i] as f64).max(1e-5);
-                let mass = (snapshot.mass_msun[i] as f64).max(1.0);
-
-                let (val_lin, weight) = match field {
-                    TimeSeriesField::Nh => (nh, mass * nh.powf(0.25)),
-                    TimeSeriesField::Temp => (temp, mass * nh.powf(0.45)),
-                    TimeSeriesField::Z => (met, mass),
-                    TimeSeriesField::Ovi => {
-                        let n_ovi = ion_number_density(IonId::OVI, nh, temp, met, z_snap).max(1e-14);
-                        (n_ovi, mass * (n_ovi.powf(0.35).max(1e-6)))
+        .fold(
+            || {
+                (
+                    vec![0.0f64; npix],
+                    vec![0.0f64; npix],
+                    vec![0.0f64; npix],
+                    vec![0.0f64; npix],
+                )
+            },
+            |(mut p_num, mut p_den, mut s_num, mut s_den), chunk_idx| {
+                let start = chunk_idx * chunk_size;
+                let end = (start + chunk_size).min(n_cells);
+                for i in start..end {
+                    let x = snapshot.x_kpc[i] as f64;
+                    let y = snapshot.y_kpc[i] as f64;
+                    let z = snapshot.z_kpc[i] as f64;
+                    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                        continue;
                     }
-                    TimeSeriesField::Bmag => {
-                        let b = snapshot.b_mag_ug(i).max(1e-4);
-                        (b, mass * nh.powf(0.3))
+                    let u_kpc = x * cam.right[0] + y * cam.right[1] + z * cam.right[2];
+                    let v_kpc = x * cam.up[0] + y * cam.up[1] + z * cam.up[2];
+                    let d_los = x * cam.los[0] + y * cam.los[1] + z * cam.los[2];
+
+                    let h_kpc = (snapshot.hsml_kpc[i] as f64).max(pix_kpc * 1.15);
+                    if u_kpc.abs() > half_extent_kpc + h_kpc
+                        || v_kpc.abs() > half_extent_kpc + h_kpc
+                    {
+                        continue;
                     }
-                };
-                if !val_lin.is_finite() || !weight.is_finite() || weight <= 0.0 {
-                    continue;
-                }
 
-                // Image row 0 = top (+v_kpc), col 0 = left (-u_kpc)
-                let px_f = (u_kpc + half_extent_kpc) * inv_pix - 0.5;
-                let py_f = (half_extent_kpc - v_kpc) * inv_pix - 0.5;
-                let r_pix = (h_kpc * inv_pix).clamp(1.2, MAX_KERNEL_RADIUS_PIX as f64);
-                let r_int = r_pix.ceil() as i32;
-                let cx = px_f.round() as i32;
-                let cy = py_f.round() as i32;
+                    let nh = (snapshot.nh_cm3[i] as f64).max(1e-10);
+                    let temp = (snapshot.temp_k[i] as f64).max(10.0);
+                    let met = (snapshot.metallicity_zsun[i] as f64).max(1e-5);
+                    let mass = (snapshot.mass_msun[i] as f64).max(1.0);
 
-                let x0 = (cx - r_int).max(0);
-                let x1 = (cx + r_int).min((n as i32) - 1);
-                let y0 = (cy - r_int).max(0);
-                let y1 = (cy + r_int).min((n as i32) - 1);
-                if x0 > x1 || y0 > y1 {
-                    continue;
-                }
-
-                let in_slice = d_los.abs() <= slice_half_dz + 0.5 * h_kpc;
-                let slice_w = if in_slice {
-                    let qz = (d_los.abs() / (slice_half_dz + 0.5 * h_kpc)).clamp(0.0, 1.0);
-                    m4_kernel_2d(qz)
-                } else {
-                    0.0
-                };
-
-                let inv_r = 1.0 / r_pix;
-                for py in y0..=y1 {
-                    let dy = (py as f64) - py_f;
-                    let dy2 = dy * dy;
-                    let row = (py as usize) * n;
-                    for px in x0..=x1 {
-                        let dx = (px as f64) - px_f;
-                        let q = (dx * dx + dy2).sqrt() * inv_r;
-                        if q >= 1.0 {
-                            continue;
+                    let (val_lin, weight) = match field {
+                        TimeSeriesField::Nh => (nh, mass * nh.sqrt().sqrt()),
+                        TimeSeriesField::Temp => (temp, mass * nh.powf(0.45)),
+                        TimeSeriesField::Z => (met, mass),
+                        TimeSeriesField::Ovi => {
+                            let n_ovi =
+                                ion_number_density(IonId::OVI, nh, temp, met, z_snap).max(1e-14);
+                            (n_ovi, mass * (n_ovi.powf(0.35).max(1e-6)))
                         }
-                        let wk = m4_kernel_2d(q) * weight;
-                        let idx = row + (px as usize);
-                        p_num[idx] += val_lin * wk;
-                        p_den[idx] += wk;
-                        if slice_w > 0.0 {
-                            let wks = wk * slice_w;
-                            s_num[idx] += val_lin * wks;
-                            s_den[idx] += wks;
+                        TimeSeriesField::Bmag => {
+                            let b = snapshot.b_mag_ug(i).max(1e-4);
+                            (b, mass * nh.powf(0.3))
+                        }
+                    };
+                    if !val_lin.is_finite() || !weight.is_finite() || weight <= 0.0 {
+                        continue;
+                    }
+
+                    // Image row 0 = top (+v_kpc), col 0 = left (-u_kpc)
+                    let px_f = (u_kpc + half_extent_kpc) * inv_pix - 0.5;
+                    let py_f = (half_extent_kpc - v_kpc) * inv_pix - 0.5;
+                    let r_pix = (h_kpc * inv_pix).clamp(1.2, MAX_KERNEL_RADIUS_PIX as f64);
+                    let r_int = r_pix.ceil() as i32;
+                    let cx = px_f.round() as i32;
+                    let cy = py_f.round() as i32;
+
+                    let x0 = (cx - r_int).max(0);
+                    let x1 = (cx + r_int).min((n as i32) - 1);
+                    let y0 = (cy - r_int).max(0);
+                    let y1 = (cy + r_int).min((n as i32) - 1);
+                    if x0 > x1 || y0 > y1 {
+                        continue;
+                    }
+
+                    let in_slice = d_los.abs() <= slice_half_dz + 0.5 * h_kpc;
+                    let slice_w = if in_slice {
+                        let qz = (d_los.abs() / (slice_half_dz + 0.5 * h_kpc)).clamp(0.0, 1.0);
+                        m4_kernel_2d(qz)
+                    } else {
+                        0.0
+                    };
+
+                    let inv_r = 1.0 / r_pix;
+                    for py in y0..=y1 {
+                        let dy = (py as f64) - py_f;
+                        let dy2 = dy * dy;
+                        let row = (py as usize) * n;
+                        for px in x0..=x1 {
+                            let dx = (px as f64) - px_f;
+                            let q = (dx * dx + dy2).sqrt() * inv_r;
+                            if q >= 1.0 {
+                                continue;
+                            }
+                            let wk = m4_kernel_2d(q) * weight;
+                            let idx = row + (px as usize);
+                            p_num[idx] += val_lin * wk;
+                            p_den[idx] += wk;
+                            if slice_w > 0.0 {
+                                let wks = wk * slice_w;
+                                s_num[idx] += val_lin * wks;
+                                s_den[idx] += wks;
+                            }
                         }
                     }
                 }
-            }
 
-            (p_num, p_den, s_num, s_den)
-        })
+                (p_num, p_den, s_num, s_den)
+            },
+        )
         .reduce(
             || {
                 (
@@ -1547,15 +1559,16 @@ pub fn render_epoch_2d_frame(
             },
         );
 
+    let floor_lin = 10f64.powf(floor_val as f64);
     let mut projection = vec![floor_val; npix];
     let mut slice = vec![floor_val; npix];
     for i in 0..npix {
         if proj_den[i] > 0.0 {
-            let avg = (proj_num[i] / proj_den[i]).max(10f64.powf(floor_val as f64));
+            let avg = (proj_num[i] / proj_den[i]).max(floor_lin);
             projection[i] = (avg.log10() as f32).max(floor_val);
         }
         if slice_den[i] > 0.0 {
-            let avg = (slice_num[i] / slice_den[i]).max(10f64.powf(floor_val as f64));
+            let avg = (slice_num[i] / slice_den[i]).max(floor_lin);
             slice[i] = (avg.log10() as f32).max(floor_val);
         } else {
             // Smooth fallback to dimmed projection where midplane slice is sparse
@@ -1591,6 +1604,76 @@ pub fn compute_metrics_from_snapshot(
         }
     }
 
+    #[derive(Default, Clone, Copy)]
+    struct MetricsChunkAccum {
+        m_gas_sum: f64,
+        sfr_sum: f64,
+        core_ne_num: f64,
+        core_ne_den: f64,
+        tsl_num: f64,
+        tsl_den: f64,
+        ovi_vol_int: f64,
+        hi_vol_int: f64,
+        ne_vol_int: f64,
+        y_vol_int: f64,
+    }
+
+    let n_cells = snapshot.len();
+    let has_sfr = snapshot.has_sfr();
+    let y_prefactor = K_B_ERG_K * (SIGMA_T_CM2 / ME_C2_ERG) * KPC_TO_CM;
+    const METRICS_CHUNK: usize = 4096;
+    let n_chunks = n_cells.div_ceil(METRICS_CHUNK);
+
+    let chunk_accums: Vec<MetricsChunkAccum> = (0..n_chunks)
+        .into_par_iter()
+        .map(|chunk_idx| {
+            let start = chunk_idx * METRICS_CHUNK;
+            let end = (start + METRICS_CHUNK).min(n_cells);
+            let mut acc = MetricsChunkAccum::default();
+            for i in start..end {
+                let x = snapshot.x_kpc[i] as f64;
+                let y = snapshot.y_kpc[i] as f64;
+                let zc = snapshot.z_kpc[i] as f64;
+                let r2 = x * x + y * y + zc * zc;
+                let nh = (snapshot.nh_cm3[i] as f64).max(0.0);
+                let temp = (snapshot.temp_k[i] as f64).max(10.0);
+                let met = (snapshot.metallicity_zsun[i] as f64).max(1e-4);
+                let mass = (snapshot.mass_msun[i] as f64).max(0.0);
+                let xhi = snapshot.neutral_fraction(i);
+                let ne = snapshot.electron_density_with_neutral_fraction(i, xhi);
+                let vol_kpc3 = cell_volume_kpc3(snapshot, i);
+
+                acc.m_gas_sum += mass;
+                if has_sfr {
+                    let s = snapshot.sfr_msun_yr[i] as f64;
+                    if s.is_finite() && s > 0.0 {
+                        acc.sfr_sum += s;
+                    }
+                } else if nh >= 0.13 && temp <= 2.5e4 {
+                    acc.sfr_sum += mass * 1.2e-10 * (nh / 0.13).sqrt();
+                }
+
+                if r2 <= core_r2 {
+                    acc.core_ne_num += ne * vol_kpc3;
+                    acc.core_ne_den += vol_kpc3;
+                }
+                if temp >= TSL_T_MIN_K && ne > 0.0 {
+                    let s_t = temp.sqrt();
+                    let w_sl = ne * ne * (1.0 / (s_t * s_t.sqrt())) * vol_kpc3;
+                    acc.tsl_num += temp * w_sl;
+                    acc.tsl_den += w_sl;
+                }
+
+                let n_ovi = ion_number_density(IonId::OVI, nh, temp, met, z);
+                acc.ovi_vol_int += n_ovi * vol_kpc3;
+                acc.hi_vol_int += nh * xhi * vol_kpc3;
+                acc.ne_vol_int += ne * vol_kpc3;
+                acc.y_vol_int += ne * temp * vol_kpc3 * y_prefactor;
+            }
+            acc
+        })
+        .collect();
+
     let mut m_gas_sum = 0.0f64;
     let mut sfr_sum = 0.0f64;
     let mut core_ne_num = 0.0f64;
@@ -1601,45 +1684,17 @@ pub fn compute_metrics_from_snapshot(
     let mut hi_vol_int = 0.0f64;
     let mut ne_vol_int = 0.0f64;
     let mut y_vol_int = 0.0f64;
-
-    for i in 0..snapshot.len() {
-        let x = snapshot.x_kpc[i] as f64;
-        let y = snapshot.y_kpc[i] as f64;
-        let zc = snapshot.z_kpc[i] as f64;
-        let r2 = x * x + y * y + zc * zc;
-        let nh = (snapshot.nh_cm3[i] as f64).max(0.0);
-        let temp = (snapshot.temp_k[i] as f64).max(10.0);
-        let met = (snapshot.metallicity_zsun[i] as f64).max(1e-4);
-        let mass = (snapshot.mass_msun[i] as f64).max(0.0);
-        let xhi = snapshot.neutral_fraction(i);
-        let ne = snapshot.electron_density_with_neutral_fraction(i, xhi);
-        let vol_kpc3 = cell_volume_kpc3(snapshot, i);
-
-        m_gas_sum += mass;
-        if snapshot.has_sfr() {
-            let s = snapshot.sfr_msun_yr[i] as f64;
-            if s.is_finite() && s > 0.0 {
-                sfr_sum += s;
-            }
-        } else if nh >= 0.13 && temp <= 2.5e4 {
-            sfr_sum += mass * 1.2e-10 * (nh / 0.13).sqrt();
-        }
-
-        if r2 <= core_r2 {
-            core_ne_num += ne * vol_kpc3;
-            core_ne_den += vol_kpc3;
-        }
-        if temp >= TSL_T_MIN_K && ne > 0.0 {
-            let w_sl = ne * ne * temp.powf(-0.75) * vol_kpc3;
-            tsl_num += temp * w_sl;
-            tsl_den += w_sl;
-        }
-
-        let n_ovi = ion_number_density(IonId::OVI, nh, temp, met, z);
-        ovi_vol_int += n_ovi * vol_kpc3;
-        hi_vol_int += nh * xhi * vol_kpc3;
-        ne_vol_int += ne * vol_kpc3;
-        y_vol_int += ne * K_B_ERG_K * temp * (SIGMA_T_CM2 / ME_C2_ERG) * vol_kpc3 * KPC_TO_CM;
+    for acc in chunk_accums {
+        m_gas_sum += acc.m_gas_sum;
+        sfr_sum += acc.sfr_sum;
+        core_ne_num += acc.core_ne_num;
+        core_ne_den += acc.core_ne_den;
+        tsl_num += acc.tsl_num;
+        tsl_den += acc.tsl_den;
+        ovi_vol_int += acc.ovi_vol_int;
+        hi_vol_int += acc.hi_vol_int;
+        ne_vol_int += acc.ne_vol_int;
+        y_vol_int += acc.y_vol_int;
     }
 
     let area_kpc2 = std::f64::consts::PI * rvir * rvir;

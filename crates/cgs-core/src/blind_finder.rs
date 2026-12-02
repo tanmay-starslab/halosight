@@ -1246,6 +1246,33 @@ fn companion_catalog_entries() -> Vec<&'static AtomicLineEntry> {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ResolvedDoubletSpec {
+    spec: &'static DoubletSeedSpec,
+    lambda_short_a: f64,
+    lambda_long_a: f64,
+    lab_ratio: f64,
+}
+
+fn resolved_doublet_specs() -> &'static [ResolvedDoubletSpec] {
+    static RESOLVED: std::sync::OnceLock<Vec<ResolvedDoubletSpec>> = std::sync::OnceLock::new();
+    RESOLVED.get_or_init(|| {
+        DOUBLET_SEED_SPECS
+            .iter()
+            .filter_map(|spec| {
+                let l_short = lookup_line(spec.short_id)?;
+                let l_long = lookup_line(spec.long_id)?;
+                Some(ResolvedDoubletSpec {
+                    spec,
+                    lambda_short_a: l_short.lambda_rest_a,
+                    lambda_long_a: l_long.lambda_rest_a,
+                    lab_ratio: l_long.lambda_rest_a / l_short.lambda_rest_a,
+                })
+            })
+            .collect()
+    })
+}
+
 /// Identify and rank candidate absorber redshifts $z_{\rm abs}$ by cross-correlating
 /// detected absorption features against canonical metal doublets & multi-ion transitions.
 pub fn identify_doublet_systems(
@@ -1256,6 +1283,7 @@ pub fn identify_doublet_systems(
         return Vec::new();
     }
     let vel_tol = vel_tol_kms.clamp(15.0, 200.0);
+    let doublet_specs = resolved_doublet_specs();
 
     // 1. Seed candidate redshifts from all ordered detection pairs matching canonical doublets
     #[derive(Debug, Clone)]
@@ -1276,23 +1304,19 @@ pub fn identify_doublet_systems(
                 (&detections[j], &detections[i])
             };
             let obs_ratio = d_long.lambda_obs_a / d_short.lambda_obs_a.max(1e-6);
+            let pair_tol = vel_tol
+                .max(0.35 * (d_short.fwhm_kms + d_long.fwhm_kms))
+                .min(130.0);
 
-            for spec in DOUBLET_SEED_SPECS {
-                let (Some(l_short), Some(l_long)) =
-                    (lookup_line(spec.short_id), lookup_line(spec.long_id))
-                else {
-                    continue;
-                };
-                let lab_ratio = l_long.lambda_rest_a / l_short.lambda_rest_a;
+            for resolved in doublet_specs {
+                let spec = resolved.spec;
+                let lab_ratio = resolved.lab_ratio;
                 let dv = C_KMS * (obs_ratio - lab_ratio) / lab_ratio;
-                let pair_tol = vel_tol
-                    .max(0.35 * (d_short.fwhm_kms + d_long.fwhm_kms))
-                    .min(130.0);
                 if dv.abs() > pair_tol {
                     continue;
                 }
-                let z1 = d_short.lambda_obs_a / l_short.lambda_rest_a - 1.0;
-                let z2 = d_long.lambda_obs_a / l_long.lambda_rest_a - 1.0;
+                let z1 = d_short.lambda_obs_a / resolved.lambda_short_a - 1.0;
+                let z2 = d_long.lambda_obs_a / resolved.lambda_long_a - 1.0;
                 let w1 = d_short.significance_sigma * d_short.significance_sigma;
                 let w2 = d_long.significance_sigma * d_long.significance_sigma;
                 let z = (w1 * z1 + w2 * z2) / (w1 + w2).max(1e-6);
