@@ -26,7 +26,7 @@ import {
 import { store } from '../state/store';
 import type { CosmicObject } from '../types';
 import { isValidImageDataDimensions } from '../utils/canvasHiDpi';
-import { escapeHtml } from '../utils/mathFormat';
+import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import {
   evalStretchValue,
@@ -709,20 +709,187 @@ export class FitsWorkspace {
     }
     try {
       this.redrawCanvas();
-      const dataUrl = this.canvasEl.toDataURL('image/png');
+      const st = store.get();
+      const isLight = st.theme === 'light';
+      const scale = 2;
+      const baseW = 960;
+      const baseH = 760;
+
+      const off = document.createElement('canvas');
+      off.width = baseW * scale;
+      off.height = baseH * scale;
+      const ctx = off.getContext('2d');
+      if (!ctx) throw new Error('Could not initialize 2D export context');
+
+      ctx.setTransform(scale, 0, 0, scale, 0, 0);
+      const bg = isLight ? '#ffffff' : '#060911';
+      const ink = isLight ? '#0f172a' : '#f1f5f9';
+      const muted = isLight ? '#475569' : '#94a3b8';
+      const axisStroke = isLight ? 'rgba(15, 23, 42, 0.38)' : 'rgba(226, 232, 240, 0.35)';
+
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, baseW, baseH);
+
+      // Header
+      ctx.fillStyle = ink;
+      ctx.font = '600 15px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText(`HaloSight 2D FITS Map: ${desc.label || '2D Map'}`, 24, 16);
+
+      // Plot geometry (leaving margins for coordinate axes and right colorbar)
+      const padL = 76;
+      const padR = 112;
+      const padT = 52;
+      const padB = 64;
+      const availW = baseW - padL - padR;
+      const availH = baseH - padT - padB;
+      const aspect = desc.width / Math.max(1, desc.height);
+      let mapW = availW;
+      let mapH = mapW / aspect;
+      if (mapH > availH) {
+        mapH = availH;
+        mapW = mapH * aspect;
+      }
+      const mapX = Math.round(padL + (availW - mapW) * 0.5);
+      const mapY = Math.round(padT + (availH - mapH) * 0.5);
+      const mapRect = { x: mapX, y: mapY, w: Math.round(mapW), h: Math.round(mapH) };
+
+      if (this.rasterCache && this.rasterCache.map === desc) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(this.rasterCache.canvas, mapRect.x, mapRect.y, mapRect.w, mapRect.h);
+      }
+
+      this.drawSightlineOverlay(ctx, mapRect);
+      this.inspector.drawMapOverlays(ctx, mapRect, desc);
+
+      // Coordinate axis frame and ticks
+      ctx.strokeStyle = axisStroke;
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(mapRect.x + 0.5, mapRect.y + 0.5, mapRect.w - 1, mapRect.h - 1);
+
+      const hasPhys = typeof desc.halfExtentKpc === 'number' && Number.isFinite(desc.halfExtentKpc) && desc.halfExtentKpc > 0;
+      const xMin = hasPhys ? -desc.halfExtentKpc! : 0;
+      const xMax = hasPhys ? desc.halfExtentKpc! : desc.width;
+      const yMin = hasPhys ? -desc.halfExtentKpc! : 0;
+      const yMax = hasPhys ? desc.halfExtentKpc! : desc.height;
+      const coordUnit = hasPhys ? 'kpc' : 'px';
+
+      ctx.fillStyle = muted;
+      ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+      const nTicks = 4;
+      for (let i = 0; i <= nTicks; i++) {
+        const frac = i / nTicks;
+        // X-axis ticks
+        const tx = mapRect.x + frac * mapRect.w;
+        const xv = xMin + frac * (xMax - xMin);
+        ctx.beginPath();
+        ctx.moveTo(tx, mapRect.y + mapRect.h);
+        ctx.lineTo(tx, mapRect.y + mapRect.h + 5);
+        ctx.stroke();
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText(Math.abs(xv) >= 10 ? xv.toFixed(0) : xv.toFixed(1), tx, mapRect.y + mapRect.h + 8);
+
+        // Y-axis ticks
+        const ty = mapRect.y + (1 - frac) * mapRect.h;
+        const yv = yMin + frac * (yMax - yMin);
+        ctx.beginPath();
+        ctx.moveTo(mapRect.x - 5, ty);
+        ctx.lineTo(mapRect.x, ty);
+        ctx.stroke();
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(Math.abs(yv) >= 10 ? yv.toFixed(0) : yv.toFixed(1), mapRect.x - 8, ty);
+      }
+
+      // Axis titles
+      ctx.fillStyle = ink;
+      ctx.font = '600 12px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(`X (${coordUnit})`, mapRect.x + mapRect.w * 0.5, mapRect.y + mapRect.h + 28);
+      ctx.save();
+      ctx.translate(22, mapRect.y + mapRect.h * 0.5);
+      ctx.rotate(-Math.PI / 2);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`Y (${coordUnit})`, 0, 0);
+      ctx.restore();
+
+      // Quantitative colorbar with active colormap + min/max ticks + physical units
+      const cmapName = st.colorblindSafe
+        ? 'cividis'
+        : desc.diverging
+          ? 'coolwarm'
+          : st.transfer.colormap || 'inferno';
+      const table = lut(cmapName);
+      const cbX = mapRect.x + mapRect.w + 18;
+      const cbW = 14;
+      const cbY = mapRect.y;
+      const cbH = mapRect.h;
+      for (let i = 0; i < cbH; i++) {
+        const u = 1 - i / Math.max(1, cbH - 1);
+        const lutIdx = Math.max(0, Math.min(255, Math.round(u * 255))) * 4;
+        ctx.fillStyle = `rgb(${table[lutIdx]},${table[lutIdx + 1]},${table[lutIdx + 2]})`;
+        ctx.fillRect(cbX, cbY + i, cbW, 1);
+      }
+      ctx.strokeStyle = axisStroke;
+      ctx.strokeRect(cbX + 0.5, cbY + 0.5, cbW - 1, cbH - 1);
+
+      let vLo = Infinity;
+      let vHi = -Infinity;
+      for (let i = 0; i < desc.values.length; i++) {
+        const v = desc.values[i];
+        if (v === null || !Number.isFinite(v)) continue;
+        if (v < vLo) vLo = v;
+        if (v > vHi) vHi = v;
+      }
+      if (!Number.isFinite(vLo) || !Number.isFinite(vHi) || vHi <= vLo) {
+        vLo = 0;
+        vHi = 1;
+      }
+      const fmtCb = (v: number) =>
+        Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0)
+          ? formatSciUnicode(v, 1)
+          : v.toFixed(Math.abs(v) >= 100 ? 0 : 1);
+
+      ctx.fillStyle = muted;
+      ctx.font = '10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText(fmtCb(vHi), cbX + cbW + 6, cbY);
+      ctx.textBaseline = 'middle';
+      ctx.fillText(fmtCb((vLo + vHi) * 0.5), cbX + cbW + 6, cbY + cbH * 0.5);
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(fmtCb(vLo), cbX + cbW + 6, cbY + cbH);
+
+      if (desc.unit) {
+        ctx.save();
+        ctx.fillStyle = ink;
+        ctx.font = '600 11px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+        ctx.translate(cbX + cbW + 58, cbY + cbH * 0.5);
+        ctx.rotate(-Math.PI / 2);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(desc.unit, 0, 0);
+        ctx.restore();
+      }
+
+      const dataUrl = off.toDataURL('image/png');
       const slug = (desc.label || '2d_map')
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '_')
         .replace(/^_+|_+$/g, '')
         .slice(0, 36) || '2d_map';
-      const filename = `halosight_${slug}.png`;
+      const filename = `halosight_${slug}_2x.png`;
       const a = document.createElement('a');
       a.href = dataUrl;
       a.download = filename;
       document.body.appendChild(a);
       a.click();
       a.remove();
-      this.opts.onNotify?.('Exported 2D Map PNG', filename);
+      this.opts.onNotify?.('Exported 2x HiDPI 2D Map PNG', filename);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.opts.onNotify?.('PNG export failed', msg);
@@ -1063,15 +1230,16 @@ export class FitsWorkspace {
     if (ty < mapRect.y + 6) ty = proj.inBounds ? ry + 10 : mapRect.y + 8;
     if (ty + boxH > mapRect.y + mapRect.h - 6) ty = mapRect.y + mapRect.h - boxH - 6;
 
-    ctx.fillStyle = 'rgba(6, 11, 20, 0.82)';
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.65)';
+    const isLight = st.theme === 'light';
+    ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(6, 11, 20, 0.82)';
+    ctx.strokeStyle = isLight ? 'rgba(3, 105, 161, 0.72)' : 'rgba(56, 189, 248, 0.65)';
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.roundRect(tx, ty, boxW, boxH, 4);
     ctx.fill();
     ctx.stroke();
 
-    ctx.fillStyle = '#e0f2fe';
+    ctx.fillStyle = isLight ? '#0f172a' : '#e0f2fe';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     ctx.fillText(tag, tx + padX, ty + boxH * 0.5);
@@ -1096,7 +1264,8 @@ export class FitsWorkspace {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.save();
     try {
-      ctx.fillStyle = st.theme === 'light' ? '#0d1522' : '#060911';
+      const isLight = st.theme === 'light';
+      ctx.fillStyle = isLight ? '#f4f5f7' : '#060911';
       ctx.fillRect(0, 0, cssW, cssH);
 
       const mapRect = this.computeMapRect(cssW, cssH);
@@ -1182,7 +1351,7 @@ export class FitsWorkspace {
         ctx.drawImage(offscreen, mapRect.x, mapRect.y, mapRect.w, mapRect.h);
       }
 
-      ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+      ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.28)' : 'rgba(255,255,255,0.18)';
       ctx.lineWidth = 1;
       ctx.strokeRect(mapRect.x + 0.5, mapRect.y + 0.5, mapRect.w - 1, mapRect.h - 1);
 

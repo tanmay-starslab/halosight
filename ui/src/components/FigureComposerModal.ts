@@ -1,3 +1,4 @@
+import { lut } from '../engine/colormaps';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { escapeLatex } from '../lib/exportUtils';
 import { uisfx } from '../utils/uisfx';
@@ -20,6 +21,9 @@ export interface FigureComposerContext {
   galaxyLabel: string;
   suite: string;
   fieldLabel: string;
+  colormap?: string;
+  fieldRange?: [number, number];
+  fieldUnit?: string;
   bKpc: number;
   rVirKpc: number;
   redshift: number;
@@ -28,8 +32,72 @@ export interface FigureComposerContext {
   theme: 'dark' | 'light';
   topIons: Array<{ label: string; logN: number; ewMa?: number }>;
   capture3dDataUrl: () => Promise<string | null>;
-  captureSpectraCanvas: () => HTMLCanvasElement | null;
-  captureAnalysisCanvas: () => HTMLCanvasElement | null;
+  captureSpectraCanvas: (theme?: ComposerTheme) => HTMLCanvasElement | null;
+  captureAnalysisCanvas: (theme?: ComposerTheme) => HTMLCanvasElement | null;
+}
+
+export function getColormapGradientStops(
+  cmapName = 'inferno',
+  n = 7,
+): Array<{ offset: number; color: string }> {
+  const table = lut(cmapName || 'inferno');
+  const count = Math.max(2, n);
+  const stops: Array<{ offset: number; color: string }> = [];
+  for (let i = 0; i < count; i++) {
+    const t = i / (count - 1);
+    const idx = Math.min(255, Math.max(0, Math.round(t * 255))) * 4;
+    stops.push({
+      offset: t,
+      color: `rgb(${table[idx]},${table[idx + 1]},${table[idx + 2]})`,
+    });
+  }
+  return stops;
+}
+
+export function resolveFieldColorbarMeta(
+  fieldLabel: string,
+  range?: [number, number],
+  unit?: string,
+): { minLabel: string; maxLabel: string; unitLabel: string } {
+  const key = (fieldLabel || '').toLowerCase();
+  let lo = -5.0;
+  let hi = 0.0;
+  let defaultUnit = 'log₁₀ n_H (cm⁻³)';
+  if (key.includes('temp')) {
+    lo = 4.0;
+    hi = 7.0;
+    defaultUnit = 'log₁₀ T (K)';
+  } else if (key.includes('metal') || key.includes('z/z')) {
+    lo = -2.5;
+    hi = 0.5;
+    defaultUnit = 'log₁₀ (Z/Z☉)';
+  } else if (key.includes('vel')) {
+    lo = -300;
+    hi = 300;
+    defaultUnit = 'v (km s⁻¹)';
+  } else if (key.includes('sb_') || key.includes('emission')) {
+    lo = -20.0;
+    hi = -16.0;
+    defaultUnit = 'log₁₀ SB (erg s⁻¹ cm⁻² arcsec⁻²)';
+  } else if (key.includes('press')) {
+    lo = 1.0;
+    hi = 5.0;
+    defaultUnit = 'log₁₀ (P/k_B) (K cm⁻³)';
+  } else if (key.includes('entrop')) {
+    lo = 0.5;
+    hi = 3.0;
+    defaultUnit = 'log₁₀ K (keV cm²)';
+  }
+  if (range && Number.isFinite(range[0]) && Number.isFinite(range[1]) && range[1] > range[0]) {
+    lo = range[0];
+    hi = range[1];
+  }
+  const fmt = (v: number) => (Math.abs(v) >= 100 ? String(Math.round(v)) : v.toFixed(1));
+  return {
+    minLabel: fmt(lo),
+    maxLabel: fmt(hi),
+    unitLabel: unit && unit.trim() ? unit.trim() : defaultUnit,
+  };
 }
 
 export interface FigureComposerOptions {
@@ -655,6 +723,7 @@ export class FigureComposerModal {
           this.figTheme = next;
           uisfx.play('select');
           this.syncControlsUi();
+          this.recaptureThemedPlotCanvases();
           this.redrawAll();
         }
       });
@@ -800,12 +869,26 @@ export class FigureComposerModal {
     this.redrawAll();
   }
 
+  private recaptureThemedPlotCanvases(): void {
+    const ctx = this.opts.getContext();
+    this.lastCtx = ctx;
+    try {
+      this.cachedSpectraCanvas = ctx.captureSpectraCanvas(this.figTheme);
+    } catch {
+      this.cachedSpectraCanvas = null;
+    }
+    try {
+      this.cachedAnalysisCanvas = ctx.captureAnalysisCanvas(this.figTheme);
+    } catch {
+      this.cachedAnalysisCanvas = null;
+    }
+  }
+
   private async captureSourcesAndRedraw(): Promise<void> {
     const gen = ++this.captureGen;
     const ctx = this.opts.getContext();
     this.lastCtx = ctx;
-    this.cachedSpectraCanvas = ctx.captureSpectraCanvas();
-    this.cachedAnalysisCanvas = ctx.captureAnalysisCanvas();
+    this.recaptureThemedPlotCanvases();
 
     const maxAttempts = 4;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -818,8 +901,7 @@ export class FigureComposerModal {
         if (isImageVisuallyNonEmpty(img) && img && dataUrl) {
           this.cached3dDataUrl = dataUrl;
           this.cached3dImg = img;
-          this.cachedSpectraCanvas = this.opts.getContext().captureSpectraCanvas();
-          this.cachedAnalysisCanvas = this.opts.getContext().captureAnalysisCanvas();
+          this.recaptureThemedPlotCanvases();
           this.previewCanvas.dataset.hasLive3d = 'true';
           this.redrawAll();
           return;
@@ -1030,25 +1112,36 @@ export class FigureComposerModal {
       const scaleLenKpc = Math.max(10, Math.round((ctx.rVirKpc * 0.5) / 10) * 10);
       g.fillText(`${scaleLenKpc} kpc`, barX, barY - Math.round(4 * scale));
 
-      // Colorbar (bottom-right)
-      const cbW = Math.round(r.w * 0.28);
+      // Colorbar (bottom-right) using active colormap with numeric min/max ticks and physical units
+      const cbW = Math.round(r.w * 0.30);
       const cbH = Math.max(6, Math.round(8 * scale));
       const cbX = r.x + r.w - innerPad - cbW;
-      const cbY = r.y + r.h - Math.round(22 * scale);
+      const cbY = r.y + r.h - Math.round(28 * scale);
+      const cbStops = getColormapGradientStops(ctx.colormap || 'inferno', 7);
+      const cbMeta = resolveFieldColorbarMeta(ctx.fieldLabel, ctx.fieldRange, ctx.fieldUnit);
       const cbGrad = g.createLinearGradient(cbX, cbY, cbX + cbW, cbY);
-      cbGrad.addColorStop(0, '#0a0719');
-      cbGrad.addColorStop(0.33, '#61196e');
-      cbGrad.addColorStop(0.67, '#cf4d36');
-      cbGrad.addColorStop(1, '#fcf29f');
+      for (const s of cbStops) {
+        cbGrad.addColorStop(s.offset, s.color);
+      }
       g.fillStyle = cbGrad;
       g.fillRect(cbX, cbY, cbW, cbH);
-      g.strokeStyle = 'rgba(255,255,255,0.45)';
+      g.strokeStyle = 'rgba(255,255,255,0.5)';
       g.lineWidth = Math.max(1, 0.8 * scale);
       g.strokeRect(cbX, cbY, cbW, cbH);
+
       g.fillStyle = '#e5e7eb';
-      g.font = `500 ${Math.round(9 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
+      g.font = `500 ${Math.round(8.5 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
       g.textBaseline = 'bottom';
-      g.fillText(ctx.fieldLabel, cbX, cbY - Math.round(3 * scale));
+      g.textAlign = 'left';
+      g.fillText(`${ctx.fieldLabel} [${cbMeta.unitLabel}]`, cbX, cbY - Math.round(3 * scale));
+
+      g.font = `500 ${Math.round(8 * scale)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      g.textBaseline = 'top';
+      g.textAlign = 'left';
+      g.fillText(cbMeta.minLabel, cbX, cbY + cbH + Math.round(2 * scale));
+      g.textAlign = 'right';
+      g.fillText(cbMeta.maxLabel, cbX + cbW, cbY + cbH + Math.round(2 * scale));
+      g.textAlign = 'left';
       return;
     }
 
@@ -1301,14 +1394,21 @@ export class FigureComposerModal {
         parts.push(
           `<text x="${barX}" y="${barY - 5}" fill="#ffffff" font-size="10.5" font-weight="600" font-family="-apple-system, Helvetica, Arial, sans-serif">${scaleLenKpc} kpc</text>`,
         );
-        const cbW = Math.round(r.w * 0.28);
+        const cbW = Math.round(r.w * 0.30);
         const cbX = r.x + r.w - 12 - cbW;
-        const cbY = r.y + r.h - 22;
+        const cbY = r.y + r.h - 28;
+        const cbMeta = resolveFieldColorbarMeta(ctx.fieldLabel, ctx.fieldRange, ctx.fieldUnit);
         parts.push(
-          `<rect x="${cbX}" y="${cbY}" width="${cbW}" height="8" fill="url(#cgsInfernoGrad)" stroke="rgba(255,255,255,0.5)" stroke-width="0.8" />`,
+          `<rect x="${cbX}" y="${cbY}" width="${cbW}" height="8" fill="url(#cgsActiveCmapGrad)" stroke="rgba(255,255,255,0.5)" stroke-width="0.8" />`,
         );
         parts.push(
-          `<text x="${cbX}" y="${cbY - 4}" fill="#e5e7eb" font-size="9.5" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(ctx.fieldLabel)}</text>`,
+          `<text x="${cbX}" y="${cbY - 4}" fill="#e5e7eb" font-size="9" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(`${ctx.fieldLabel} [${cbMeta.unitLabel}]`)}</text>`,
+        );
+        parts.push(
+          `<text x="${cbX}" y="${cbY + 18}" fill="#e5e7eb" font-size="8.5" font-family="ui-monospace, Menlo, monospace">${escapeXml(cbMeta.minLabel)}</text>`,
+        );
+        parts.push(
+          `<text x="${cbX + cbW}" y="${cbY + 18}" text-anchor="end" fill="#e5e7eb" font-size="8.5" font-family="ui-monospace, Menlo, monospace">${escapeXml(cbMeta.maxLabel)}</text>`,
         );
       }
 
@@ -1324,11 +1424,14 @@ export class FigureComposerModal {
     }
 
     const subtitle = `${ctx.scale} | ${ctx.suite} | b = ${formatNum(ctx.bKpc, 1)} kpc | R200c = ${formatNum(ctx.rVirKpc, 0)} kpc | z = ${formatNum(ctx.redshift, 2)}`;
+    const svgCmapStops = getColormapGradientStops(ctx.colormap || 'inferno', 7)
+      .map((s) => `<stop offset="${Math.round(s.offset * 100)}%" stop-color="${s.color}"/>`)
+      .join('');
 
     return [
       `<?xml version="1.0" encoding="UTF-8"?>`,
       `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`,
-      `<defs><linearGradient id="cgsInfernoGrad" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#0a0719"/><stop offset="33%" stop-color="#61196e"/><stop offset="67%" stop-color="#cf4d36"/><stop offset="100%" stop-color="#fcf29f"/></linearGradient></defs>`,
+      `<defs><linearGradient id="cgsActiveCmapGrad" x1="0%" y1="0%" x2="100%" y2="0%">${svgCmapStops}</linearGradient></defs>`,
       `<rect width="${w}" height="${h}" fill="${bg}" />`,
       `<text x="${pad}" y="${pad + 16}" fill="${ink}" font-size="16" font-weight="600" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(this.figureTitle || ctx.galaxyLabel)}</text>`,
       `<text x="${pad}" y="${pad + 33}" fill="${muted}" font-size="11" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(subtitle)}</text>`,

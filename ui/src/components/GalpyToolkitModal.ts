@@ -2,7 +2,7 @@ import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
-import { escapeHtml } from '../utils/mathFormat';
+import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 
 export type GalpyIntegratorKind = 'leapfrog' | 'rk4';
@@ -1378,8 +1378,8 @@ export class GalpyToolkitModal {
 
     ctx.fillStyle = '#94a3b8';
     ctx.font = `11px ${UI_MONO}`;
-    ctx.fillText(`+${maxAbs.toExponential(1)}`, 6, padT + 10);
-    ctx.fillText(`-${maxAbs.toExponential(1)}`, 6, h - padB);
+    ctx.fillText(`+${formatSciUnicode(maxAbs, 1)}`, 6, padT + 10);
+    ctx.fillText(`\u2212${formatSciUnicode(maxAbs, 1)}`, 6, h - padB);
     ctx.fillText(`t = 0 to ${tMax.toFixed(2)} Gyr`, w - 140, h - 8);
   }
 

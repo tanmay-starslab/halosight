@@ -1901,12 +1901,14 @@ export class MorphEnvModal {
 
   private exportPng(): void {
     const out = document.createElement('canvas');
+    const scale = 2;
     const W = 1280;
     const H = 800;
-    out.width = W;
-    out.height = H;
+    out.width = W * scale;
+    out.height = H * scale;
     const ctx = out.getContext('2d');
     if (!ctx) return;
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
     const pal = this.palette();
     ctx.fillStyle = pal.bg;
     ctx.fillRect(0, 0, W, H);
@@ -1921,7 +1923,10 @@ export class MorphEnvModal {
 
     const drawTile = (src: HTMLCanvasElement, x: number, y: number, tw: number, th: number) => {
       if (src.width > 0 && src.height > 0) {
-        ctx.drawImage(src, x, y, tw, th);
+        const ratio = Math.min(tw / src.width, th / src.height);
+        const dw = src.width * ratio;
+        const dh = src.height * ratio;
+        ctx.drawImage(src, x + (tw - dw) * 0.5, y + (th - dh) * 0.5, dw, dh);
       }
     };
     drawTile(this.cutoutCanvasEl, 18, 42, 300, 340);
