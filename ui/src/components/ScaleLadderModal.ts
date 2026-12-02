@@ -1147,7 +1147,15 @@ function ensureScaleLadderStyles(): void {
     [data-theme='light'] .sl-launch-btn.is-primary .sl-launch-badge {
       background: rgba(255, 255, 255, 0.22);
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .sl-rung-node,
+      .sl-launch-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

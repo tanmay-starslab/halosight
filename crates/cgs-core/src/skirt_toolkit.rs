@@ -695,13 +695,27 @@ fn synthesize_2d_maps(
     let inv_1p2_r_d = 1.0 / (1.2 * r_d_kpc);
     let r_d_06 = 0.6 * r_d_kpc;
     let r_d_05 = 0.5 * r_d_kpc;
+    let alma_um_clamped = alma_rest_um.max(0.05);
+    let hnu_k_alma = 14387.7688 / alma_um_clamped;
+    let nu_rel_alma = 1.0 / alma_um_clamped;
     let inv_b_ref = 1.0 / planck_nu_rel(alma_rest_um, t_dust_k).max(1e-30);
+    let planck_scale = nu_rel_alma * nu_rel_alma * nu_rel_alma * inv_b_ref;
+    let (sin_035, cos_035) = 0.35_f64.sin_cos();
     let inv_n = 1.0 / n as f64;
 
     let mut los_sc = [(0.0_f64, 0.0_f64); N_LOS];
     for (step, slot) in los_sc.iter_mut().enumerate() {
         let s = los_half - (step as f64 + 0.5) * ds;
         *slot = (s * sin_i, s * cos_i);
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct RowLosStep {
+        yg: f64,
+        yg2: f64,
+        zg2: f64,
+        sech2: f64,
+        dust_z_factor: f64,
     }
 
     let mut raw_opt = vec![0.0_f64; n * n];
@@ -717,6 +731,23 @@ fn synthesize_2d_maps(
             let y_sky = ((py as f64 + 0.5) * inv_n - 0.5) * fov_kpc;
             let y_cos_i = y_sky * cos_i;
             let y_sin_i = y_sky * sin_i;
+
+            // Hoist row-invariant vertical geometry, sech^2, and dust exp(-|z|/z_d) out of the px loop.
+            let mut row_los = [RowLosStep::default(); N_LOS];
+            for (step, &(s_sin_i, s_cos_i)) in los_sc.iter().enumerate() {
+                let yg = y_cos_i - s_sin_i;
+                let zg = y_sin_i + s_cos_i;
+                let sech_arg = (zg * inv_2z_star).clamp(-20.0, 20.0);
+                let sech_c = sech_arg.cosh();
+                row_los[step] = RowLosStep {
+                    yg,
+                    yg2: yg * yg,
+                    zg2: zg * zg,
+                    sech2: 1.0 / (sech_c * sech_c),
+                    dust_z_factor: kappa_rho_d0_ds * (-zg.abs() * inv_z_d).exp(),
+                };
+            }
+
             let mut row_sum_opt = 0.0_f64;
             let mut row_sum_alma = 0.0_f64;
             let mut row_max_tau = 0.0_f64;
@@ -725,6 +756,7 @@ fn synthesize_2d_maps(
                 let x_sky = ((px as f64 + 0.5) * inv_n - 0.5) * fov_kpc;
                 let xg = x_sky;
                 let xg2 = xg * xg;
+                let two_xg = 2.0 * xg;
 
                 // March from observer (s = +los_half) back into galaxy (s = -los_half)
                 // so foreground dust attenuates background stars accurately!
@@ -733,37 +765,37 @@ fn synthesize_2d_maps(
                 let mut i_opt_acc = 0.0_f64;
                 let mut i_alma_acc = 0.0_f64;
 
-                for &(s_sin_i, s_cos_i) in &los_sc {
-                    // Transform sky (x_sky, y_sky, s) to galaxy frame (xg, yg, zg):
-                    // Inclination tilts galaxy around x-axis.
-                    let yg = y_cos_i - s_sin_i;
-                    let zg = y_sin_i + s_cos_i;
-
-                    let r_cyl2 = xg2 + yg * yg;
+                for step in &row_los {
+                    let r_cyl2 = xg2 + step.yg2;
                     let r_cyl = r_cyl2.sqrt();
-                    let r_sph = (r_cyl2 + zg * zg).sqrt();
-                    let phi = yg.atan2(xg);
+                    let r_sph = (r_cyl2 + step.zg2).sqrt();
 
-                    // Subtle 2-arm logarithmic spiral density wave modulation.
-                    let spiral_phase = 2.0 * phi - 3.6 * (r_cyl * inv_r_d + 0.25).ln();
-                    let spiral_stars =
-                        1.0 + 0.22 * spiral_phase.cos() * (r_cyl / (r_cyl + r_d_06));
-                    let spiral_dust =
-                        1.0 + 0.35 * (spiral_phase + 0.35).cos() * (r_cyl / (r_cyl + r_d_05));
+                    // Subtle 2-arm logarithmic spiral density wave modulation without atan2():
+                    // cos(2*phi) = (xg^2 - yg^2) / r_cyl^2, sin(2*phi) = 2*xg*yg / r_cyl^2.
+                    let (cos_2phi, sin_2phi) = if r_cyl2 > 0.0 {
+                        let inv_r2 = 1.0 / r_cyl2;
+                        ((xg2 - step.yg2) * inv_r2, (two_xg * step.yg) * inv_r2)
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    let beta = 3.6 * (r_cyl * inv_r_d + 0.25).ln();
+                    let (sin_b, cos_b) = beta.sin_cos();
+                    let cos_phase = cos_2phi * cos_b + sin_2phi * sin_b;
+                    let sin_phase = sin_2phi * cos_b - cos_2phi * sin_b;
+                    let cos_phase_dust = cos_phase * cos_035 - sin_phase * sin_035;
+
+                    let spiral_stars = 1.0 + 0.22 * cos_phase * (r_cyl / (r_cyl + r_d_06));
+                    let spiral_dust = 1.0 + 0.35 * cos_phase_dust * (r_cyl / (r_cyl + r_d_05));
 
                     // Stellar volume emissivity (exponential disk + Hernquist bulge).
-                    let sech_arg = (zg * inv_2z_star).clamp(-20.0, 20.0);
-                    let sech_c = sech_arg.cosh();
-                    let sech2 = 1.0 / (sech_c * sech_c);
-                    let j_disk = (-r_cyl * inv_r_d).exp() * sech2 * spiral_stars;
+                    let j_disk = (-r_cyl * inv_r_d).exp() * step.sech2 * spiral_stars;
                     let bulge_den = 1.0 + r_sph * inv_r_bulge;
                     let j_bulge = 1.6 / (bulge_den * bulge_den * bulge_den);
                     let j_star = j_disk + j_bulge;
 
                     // Dust opacity density (thinner, slightly wider exponential disk).
-                    let d_tau_v = kappa_rho_d0_ds
-                        * (-(r_cyl * inv_r_d_dust + zg.abs() * inv_z_d)).exp()
-                        * spiral_dust;
+                    let d_tau_v =
+                        step.dust_z_factor * (-r_cyl * inv_r_d_dust).exp() * spiral_dust;
                     let d_tau_opt = d_tau_v * k_opt_eff;
 
                     // Mid-step attenuation of this voxel's stellar emission.
@@ -774,7 +806,12 @@ fn synthesize_2d_maps(
                     // Mild radial dust temperature gradient (warmer in center), evaluated at the
                     // rest-frame ALMA wavelength so warm-core vs outer-disk contrast tracks band selection.
                     let t_local = t_dust_k * (1.0 + 0.22 * (-r_cyl * inv_1p2_r_d).exp());
-                    let b_rel = planck_nu_rel(alma_rest_um, t_local) * inv_b_ref;
+                    let x_loc = hnu_k_alma / t_local.max(2.73);
+                    let b_rel = if x_loc > 500.0 {
+                        0.0
+                    } else {
+                        planck_scale / x_loc.exp_m1().max(1e-30)
+                    };
                     let d_tau_alma = d_tau_v * k_alma;
                     i_alma_acc += d_tau_alma * b_rel * (-0.5 * d_tau_alma).exp();
 

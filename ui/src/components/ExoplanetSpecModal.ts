@@ -1245,7 +1245,7 @@ export class ExoplanetSpecModal {
       .map((b) => {
         const active = b.preset_id === this.preset;
         return `
-          <tr class="exospec-bench-click ${active ? 'exospec-row-highlight' : ''}" data-load-preset="${escapeHtml(b.preset_id)}">
+          <tr class="exospec-bench-click ${active ? 'exospec-row-highlight' : ''}" data-load-preset="${escapeHtml(b.preset_id)}" tabindex="0" role="button" aria-pressed="${active}">
             <td><strong>${escapeHtml(b.planet_name)}</strong></td>
             <td class="mono">${formatRadiusLabelHtml(b.r_p_label)}</td>
             <td class="mono">${Math.round(b.t_eq_k)} K</td>
@@ -1258,10 +1258,17 @@ export class ExoplanetSpecModal {
       .join('');
 
     this.benchTableBodyEl.querySelectorAll<HTMLElement>('[data-load-preset]').forEach((row) => {
-      row.addEventListener('click', () => {
+      const activate = () => {
         const pid = row.dataset.loadPreset as ExoplanetPresetId | undefined;
         if (pid && PRESET_DEFAULTS[pid]) {
           this.applyPreset(pid);
+        }
+      };
+      row.addEventListener('click', activate);
+      row.addEventListener('keydown', (e: KeyboardEvent) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          activate();
         }
       });
     });

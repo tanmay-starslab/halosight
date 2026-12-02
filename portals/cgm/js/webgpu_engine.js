@@ -91,11 +91,12 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
 
   let uv = (vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5) / vec2<f32>(f32(u.outSize.x), f32(u.outSize.y))) * 2.0 - 1.0;
   let tanHalfFov = tan(0.5 * u.camPos.w);
-  let rd = normalize(
+  let rdRaw =
     u.camForward.xyz +
     u.camRight.xyz * (uv.x * u.camForward.w * tanHalfFov) -
-    u.camUp.xyz * (uv.y * tanHalfFov)
-  );
+    u.camUp.xyz * (uv.y * tanHalfFov);
+  let rdLen = length(rdRaw);
+  let rd = select(vec3<f32>(0.0, 0.0, -1.0), rdRaw / rdLen, rdLen > 1e-8);
   let ro = u.camPos.xyz;
 
   let hit = intersectBox(ro, rd);
@@ -621,6 +622,36 @@ function cross3(a, b) {
   ];
 }
 
+export function computeCameraBasis(camPos, camTarget, camUpHint = [0, 1, 0]) {
+  const dx = camTarget[0] - camPos[0];
+  const dy = camTarget[1] - camPos[1];
+  const dz = camTarget[2] - camPos[2];
+  const fwdLen = Math.hypot(dx, dy, dz);
+  const fwd = Number.isFinite(fwdLen) && fwdLen > 1e-8
+    ? [dx / fwdLen, dy / fwdLen, dz / fwdLen]
+    : [0, 0, -1];
+
+  const uhLen = Math.hypot(camUpHint[0], camUpHint[1], camUpHint[2]);
+  const upHint = Number.isFinite(uhLen) && uhLen > 1e-8
+    ? [camUpHint[0] / uhLen, camUpHint[1] / uhLen, camUpHint[2] / uhLen]
+    : [0, 1, 0];
+
+  let r = cross3(fwd, upHint);
+  let rLen = Math.hypot(r[0], r[1], r[2]);
+  if (!Number.isFinite(rLen) || rLen <= 1e-6) {
+    const fallbackUp = Math.abs(fwd[1]) < 0.9
+      ? [0, 1, 0]
+      : Math.abs(fwd[2]) < 0.9
+        ? [0, 0, 1]
+        : [1, 0, 0];
+    r = cross3(fwd, fallbackUp);
+    rLen = Math.hypot(r[0], r[1], r[2]) || 1;
+  }
+  const right = [r[0] / rLen, r[1] / rLen, r[2] / rLen];
+  const up = normalize3(cross3(right, fwd));
+  return { fwd, right, up };
+}
+
 export class WebGpuRaymarchEngine {
   /**
    * Attempt to initialize WebGPU on `canvas`. Returns `null` cleanly if unsupported or
@@ -1129,13 +1160,7 @@ export class WebGpuRaymarchEngine {
     const fovRad = ((camera.fovDeg || 38) * Math.PI) / 180;
     const aspect = w / h;
 
-    const fwd = normalize3([
-      camTarget[0] - camPos[0],
-      camTarget[1] - camPos[1],
-      camTarget[2] - camPos[2],
-    ]);
-    const right = normalize3(cross3(fwd, camUpHint));
-    const up = normalize3(cross3(right, fwd));
+    const { fwd, right, up } = computeCameraBasis(camPos, camTarget, camUpHint);
 
     const uBuf = new ArrayBuffer(7 * 16);
     const f32 = new Float32Array(uBuf);

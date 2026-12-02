@@ -1050,7 +1050,7 @@ export class PpxfToolkitModal {
     this.resizeObserver = null;
 
     const errBanner = this.errorMsg
-      ? `<div class="ppxf-error">${escapeHtml(this.errorMsg)}</div>`
+      ? `<div class="ppxf-error" role="alert" aria-live="polite">${escapeHtml(this.errorMsg)}</div>`
       : '';
 
     if (this.activeTab === 'spectrum') {

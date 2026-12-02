@@ -703,6 +703,14 @@ function ensureStyles(): void {
   color: #9f1239;
   border-color: rgba(190, 18, 60, 0.28);
 }
+
+    @media (prefers-reduced-motion: reduce) {
+      .svo-seg-btn,
+      .svo-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
 `;
   document.head.appendChild(style);
 }

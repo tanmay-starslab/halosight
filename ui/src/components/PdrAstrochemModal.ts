@@ -927,8 +927,8 @@ export class PdrAstrochemModal {
       });
     });
 
-    this.benchBodyEl.addEventListener('click', (e) => {
-      const tr = (e.target as HTMLElement | null)?.closest('tr[data-preset-id]') as HTMLElement | null;
+    const activateBenchRow = (target: EventTarget | null) => {
+      const tr = (target as HTMLElement | null)?.closest('tr[data-preset-id]') as HTMLElement | null;
       if (!tr) return;
       const pid = tr.dataset.presetId as PdrPresetId;
       if (pid in PRESET_DEFAULTS) {
@@ -936,6 +936,17 @@ export class PdrAstrochemModal {
         this.presetSelect.value = pid;
         this.applyPresetDefaults(pid);
         this.scheduleFetch(0);
+      }
+    };
+    this.benchBodyEl.addEventListener('click', (e) => {
+      activateBenchRow(e.target);
+    });
+    this.benchBodyEl.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        const tr = (e.target as HTMLElement | null)?.closest('tr[data-preset-id]');
+        if (!tr) return;
+        e.preventDefault();
+        activateBenchRow(tr);
       }
     });
 
@@ -2267,7 +2278,7 @@ export class PdrAstrochemModal {
         const isAct = row.preset_id === this.preset;
         const pillCls = row.xray_flux_cgs >= 5 ? 'pdr-pill-xdr' : 'pdr-pill-pdr';
         return `
-          <tr class="pdr-row-click ${isAct ? 'pdr-row-highlight' : ''}" data-preset-id="${escapeHtml(row.preset_id)}">
+          <tr class="pdr-row-click ${isAct ? 'pdr-row-highlight' : ''}" data-preset-id="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${isAct}">
             <td><strong>${escapeHtml(row.name)}</strong></td>
             <td><span class="pdr-regime-pill ${pillCls}">${escapeHtml(row.regime)}</span></td>
             <td class="mono">${row.log10_nh_cm3.toFixed(2)}</td>

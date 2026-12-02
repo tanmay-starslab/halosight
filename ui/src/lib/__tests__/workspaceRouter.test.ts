@@ -152,15 +152,21 @@ test('normalizeWorkspaceId & parseWorkspaceFromSearch handle canonical ids, alia
   assert.equal(parseWorkspaceFromSearch('?workspace=3d-view'), 'cgm');
   assert.equal(parseWorkspaceFromSearch('?theme=light&workspace=spectra'), 'spectra');
   assert.equal(parseWorkspaceFromSearch('?ws=studio'), 'studio');
+  assert.equal(parseWorkspaceFromSearch('?tab=3d-view'), 'cgm');
+  assert.equal(parseWorkspaceFromSearch('?tab=2d-maps'), 'fits');
+  assert.equal(parseWorkspaceFromSearch('?tab=spectra'), 'spectra');
+  assert.equal(parseWorkspaceFromSearch('?tab=studio'), 'studio');
   assert.equal(parseWorkspaceFromSearch('?workspace=unknown'), 'cgm');
   assert.equal(parseWorkspaceFromSearch(''), 'cgm');
 
   assert.equal(isPopoutSearch(''), false);
   assert.equal(isPopoutSearch('?theme=dark'), false);
-  assert.equal(isPopoutSearch('?workspace=fits'), true);
+  assert.equal(isPopoutSearch('?workspace=fits'), false);
+  assert.equal(isPopoutSearch('?ws=studio'), false);
+  assert.equal(isPopoutSearch('?tab=2d-maps'), false);
   assert.equal(isPopoutSearch('?workspace=spectra&popout=1'), true);
-  assert.equal(isPopoutSearch('?workspace=studio'), true);
-  assert.equal(isPopoutSearch('?workspace=cgm'), true);
+  assert.equal(isPopoutSearch('?workspace=studio&popout=true'), true);
+  assert.equal(isPopoutSearch('?popout=yes'), true);
   assert.equal(isPopoutSearch('?workspace=fits&popout=0'), false);
   assert.equal(isPopoutSearch('?workspace=unknown'), false);
 });

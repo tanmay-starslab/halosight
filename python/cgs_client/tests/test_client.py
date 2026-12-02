@@ -584,3 +584,82 @@ def test_maps_and_jwst_presets_wrappers() -> None:
     ]
     assert bytes_calls == [("POST", "/api/maps/fits", {"field": "T", "n_pix": 64})]
     assert fits_raw.startswith(b"SIMPLE")
+
+
+def test_client_hardening_nan_http_error_close_ipv6_timeout_tls_retry() -> None:
+    import io
+    import ssl
+    import urllib.error
+
+    # 1. Timeout and CR/LF token validation
+    for bad_t in (0, -5.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            CgsClient("http://127.0.0.1:8790", timeout=bad_t)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        CgsClient("http://127.0.0.1:8790", token="tok\r\nX-Evil: 1")
+
+    # 2. IPv6 bracketing and base path preservation in _ws_url()
+    c_v6 = CgsClient("http://[::1]:8790")
+    assert c_v6._ws_url() == "ws://[::1]:8790/ws/live"
+    c_prefix = CgsClient("https://proxy.example.org/halosight/")
+    assert c_prefix._ws_url() == "wss://proxy.example.org/halosight/ws/live"
+    c_v6_prefix = CgsClient("https://[2001:db8::1]:8443/app")
+    assert c_v6_prefix._ws_url() == "wss://[2001:db8::1]:8443/app/ws/live"
+
+    # 3. NaN/Infinity rejected in JSON payloads
+    c = CgsClient("http://127.0.0.1:8790")
+    with pytest.raises(ValueError):
+        c._request_json("POST", "/api/test", {"x": float("nan")})
+    with pytest.raises(ValueError):
+        c._request_bytes("POST", "/api/test", {"x": float("inf")})
+
+    # 4. HTTPError response streams are closed on both _request_json and _request_bytes
+    fp1 = io.BytesIO(b'{"error": "bad json req"}')
+    err1 = urllib.error.HTTPError("http://127.0.0.1:8790/api/test", 400, "Bad Request", {}, fp1)  # type: ignore[arg-type]
+    with mock.patch.object(c._opener, "open", side_effect=err1):
+        with pytest.raises(CgsError) as exc1:
+            c._request_json("GET", "/api/test")
+    assert exc1.value.status == 400
+    assert fp1.closed is True
+
+    fp2 = io.BytesIO(b"fail bytes")
+    err2 = urllib.error.HTTPError("http://127.0.0.1:8790/api/fits", 500, "Err", {}, fp2)  # type: ignore[arg-type]
+    with mock.patch.object(c._opener, "open", side_effect=err2):
+        with pytest.raises(CgsError) as exc2:
+            c._request_bytes("GET", "/api/fits")
+    assert exc2.value.status == 500
+    assert fp2.closed is True
+
+    # 5. Non-UTF-8 2xx response raises CgsError
+    bad_utf8_resp = mock.MagicMock()
+    bad_utf8_resp.__enter__.return_value = bad_utf8_resp
+    bad_utf8_resp.read.return_value = b"\xff\xfe\xfd"
+    with mock.patch.object(c._opener, "open", return_value=bad_utf8_resp):
+        with pytest.raises(CgsError, match="Invalid JSON response"):
+            c._request_json("GET", "/api/test")
+
+    # 6. Custom ssl_context and retry on transient 503 (idempotent GET only; non-idempotent POST not retried)
+    ctx = ssl.create_default_context()
+    c_tls = CgsClient("https://127.0.0.1:8790", ssl_context=ctx, max_retries=1, retry_backoff_s=0.0)
+    assert c_tls._ssl_context is ctx
+    fp503 = io.BytesIO(b'{"error": "overloaded"}')
+    err503 = urllib.error.HTTPError("https://127.0.0.1:8790/api/health", 503, "Unavailable", {}, fp503)  # type: ignore[arg-type]
+    ok_resp = mock.MagicMock()
+    ok_resp.__enter__.return_value = ok_resp
+    ok_resp.read.return_value = b'{"status": "ok"}'
+    with mock.patch.object(c_tls._opener, "open", side_effect=[err503, ok_resp]):
+        assert c_tls.health() == {"status": "ok"}
+    assert fp503.closed is True
+
+    # Non-idempotent POST must NOT be retried on timeout or 503 even when max_retries > 0
+    post_open = mock.MagicMock(side_effect=[TimeoutError("read timed out"), ok_resp])
+    with mock.patch.object(c_tls._opener, "open", post_open):
+        with pytest.raises(CgsError, match="Transport error"):
+            c_tls._request_json("POST", "/api/ai/execute", {"tool": "demo"})
+    assert post_open.call_count == 1
+
+    # 7. jwst_nebular_analyze translates legacy preset -> preset_id
+    captured: list[dict[str, Any]] = []
+    with mock.patch.object(c, "_request_json", side_effect=lambda m, p, b=None: captured.append(b) or {"ok": True}):
+        c.jwst_nebular_analyze(preset="ceers_z8")
+    assert captured == [{"preset_id": "ceers_z8"}]

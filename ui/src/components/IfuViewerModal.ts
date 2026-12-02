@@ -3,6 +3,11 @@ import type { WcsParams, WcsProjection } from '../lib/fitsObservatoryMath';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { decimateMinMaxPairs } from '../lib/spectralDecimation';
 import { store } from '../state/store';
+import {
+  ensureRasterBuffer,
+  getCachedRgbLut256,
+  type ReusableRasterBuffer,
+} from '../utils/canvasPerf';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import {
@@ -761,6 +766,15 @@ export class IfuViewerModal {
   private inspector!: Observatory2DInspector;
   private detachCanvases: Array<() => void> = [];
   private bottomRowEl!: HTMLElement;
+  private readonly mapRasterCache = new WeakMap<
+    HTMLCanvasElement,
+    {
+      buffer: ReusableRasterBuffer;
+      gridRef: Array<number | null>;
+      stopsRef: readonly RgbStop[];
+    }
+  >();
+  private readonly paletteLutCache = new WeakMap<readonly RgbStop[], Map<number, Uint8ClampedArray>>();
 
   constructor(opts: IfuViewerModalOptions = {}) {
     this.opts = opts;
@@ -1588,49 +1602,71 @@ export class IfuViewerModal {
     const w = canvas.width;
     const h = canvas.height;
 
-    const off = document.createElement('canvas');
-    off.width = nx;
-    off.height = ny;
-    const octx = off.getContext('2d');
-    if (!octx) return;
-    const img = octx.createImageData(nx, ny);
-    const bgRgb: [number, number, number] = isLight ? [232, 230, 224] : [18, 22, 32];
-    const sctx = prepareStretchContext(
-      grid,
-      vmin,
-      vmax,
-      this.inspector.getStretch(),
-      diverging,
-      false,
-      this.inspector.getContrast(),
-      this.inspector.getBias(),
-    );
+    const stretch = this.inspector.getStretch();
+    const contrast = this.inspector.getContrast();
+    const bias = this.inspector.getBias();
+    const cacheKey = `${nx}x${ny}|${vmin}|${vmax}|${stretch}|${contrast}|${bias}|${isLight ? 1 : 0}|${diverging ? 1 : 0}`;
+    const existing = this.mapRasterCache.get(canvas);
+    let buf: ReusableRasterBuffer | null = existing?.buffer ?? null;
 
-    for (let y = 0; y < ny; y++) {
-      const drawY = ny - 1 - y; // North up
-      for (let x = 0; x < nx; x++) {
-        const val = grid[x + nx * y];
-        const p = (drawY * nx + x) * 4;
-        if (val === null || !Number.isFinite(val)) {
-          img.data[p] = bgRgb[0];
-          img.data[p + 1] = bgRgb[1];
-          img.data[p + 2] = bgRgb[2];
-          img.data[p + 3] = 255;
-        } else {
-          const t = evalStretchValue(sctx, val);
-          const [r, g, b] = samplePalette(stops, t);
-          img.data[p] = r;
-          img.data[p + 1] = g;
-          img.data[p + 2] = b;
-          img.data[p + 3] = 255;
+    const cacheHit =
+      existing !== undefined &&
+      existing.gridRef === grid &&
+      existing.stopsRef === stops &&
+      existing.buffer.cacheKey === cacheKey;
+
+    if (!cacheHit) {
+      buf = ensureRasterBuffer(buf, nx, ny);
+      if (!buf) return;
+      const img = buf.imageData;
+      const data = img.data;
+      const bgR = isLight ? 232 : 18;
+      const bgG = isLight ? 230 : 22;
+      const bgB = isLight ? 224 : 32;
+      const sctx = prepareStretchContext(
+        grid,
+        vmin,
+        vmax,
+        stretch,
+        diverging,
+        false,
+        contrast,
+        bias,
+      );
+      const lut = getCachedRgbLut256(this.paletteLutCache, stops, (t) => samplePalette(stops, t), 1);
+
+      for (let y = 0; y < ny; y++) {
+        const drawY = ny - 1 - y; // North up
+        const rowGridOff = nx * y;
+        const rowDrawOff = drawY * nx;
+        for (let x = 0; x < nx; x++) {
+          const val = grid[x + rowGridOff];
+          const p = (rowDrawOff + x) * 4;
+          if (val === null || !Number.isFinite(val)) {
+            data[p] = bgR;
+            data[p + 1] = bgG;
+            data[p + 2] = bgB;
+            data[p + 3] = 255;
+          } else {
+            const t = evalStretchValue(sctx, val);
+            const lutIdx = t <= 0 ? 0 : t >= 1 ? 255 : (t * 255 + 0.5) | 0;
+            const l = lutIdx * 3;
+            data[p] = lut[l];
+            data[p + 1] = lut[l + 1];
+            data[p + 2] = lut[l + 2];
+            data[p + 3] = 255;
+          }
         }
       }
+      buf.ctx.putImageData(img, 0, 0);
+      buf.cacheKey = cacheKey;
+      this.mapRasterCache.set(canvas, { buffer: buf, gridRef: grid, stopsRef: stops });
     }
-    octx.putImageData(img, 0, 0);
 
+    if (!buf) return;
     ctx.imageSmoothingEnabled = false;
     ctx.clearRect(0, 0, w, h);
-    ctx.drawImage(off, 0, 0, w, h);
+    ctx.drawImage(buf.canvas, 0, 0, w, h);
 
     if (drawCrosshair) {
       const px = ((this.selectedX + 0.5) / nx) * w;

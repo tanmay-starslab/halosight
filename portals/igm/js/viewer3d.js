@@ -737,7 +737,8 @@ async function create(app, opts = {}) {
   /* the page's CSS zoom on <html> (112 % on large screens) stretches the canvas: render that many more pixels so the 3D view
      stays sharp; the per-device cap (1.0 phones, 1.5 desktop) still bounds the cost */
   const cssZoom = () => parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
-  const calcPR = () => Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : mobile ? 1.0 : 1.5) * (isSoftGL ? 1 : cssZoom());
+  let prCap = Infinity;
+  const calcPR = () => Math.min(prCap, Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : mobile ? 1.0 : 1.5) * (isSoftGL ? 1 : cssZoom()));
   let PR = calcPR(), exactPR = PR, accMax = isSoftGL ? 1 : 8;
   const movGov = createMovingGovernor({start: lowTier ? 0 : mobile ? 2 : 3, max: lowTier ? 1 : MOVING_LADDER.length - 1});
   let movingPR = Math.min(PR * movGov.rung.scale, exactPR), movingSpv = movGov.rung.spv, movingShade = movGov.rung.shade;
@@ -829,7 +830,8 @@ vec3 starAt(vec3 p, int l) {`)
             float cosTh = dot(normalize(p + vec3(0.0, 0.0, 1e-4)), d);
             float hg = uDustScat * 0.22 * (1.0 - 0.30) / pow(max(1.0 + 0.30 - 1.10 * cosTh, 0.15), 1.5);
             vec3 src = sv * exp(-0.75 * tau) * (1.0 + min(hg, 0.35) * exp(-1.2 * tau) * vec3(0.75, 0.92, 1.18));
-            sumS += transS * src * hw * (1.0 - att) / max(tau, vec3(1e-5));
+            vec3 dustPhi = mix((1.0 - att) / max(tau, vec3(1e-4)), 1.0 - 0.5 * tau, vec3(lessThan(tau, vec3(1e-4))));
+            sumS += transS * src * hw * dustPhi;
             transS *= att;
           } else { sumS += transS * sv * hw; }
         } else { sumS += sv * hw; } }`)
@@ -876,7 +878,8 @@ vec3 starAt(vec3 p, int l) {`)
   const blitMat = new T.ShaderMaterial({uniforms: {uTex: {value: accRT.texture}}, depthTest: false, depthWrite: false,
     vertexShader: `out vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
     fragmentShader: `uniform sampler2D uTex; in vec2 vUv; out vec4 o; void main() { o = vec4(texture(uTex, vUv).rgb, 1.0); }`, glslVersion: T.GLSL3});
-  blitScene.add(new T.Mesh(new T.PlaneGeometry(2, 2), blitMat));
+  const blitGeom = new T.PlaneGeometry(2, 2);
+  blitScene.add(new T.Mesh(blitGeom, blitMat));
   const ACC_N = 8, SUB = Array.from({length: ACC_N}, (_, i) => i ? [((0.5 + i * 0.7548776662) % 1) - 0.5, ((0.5 + i * 0.5698402910) % 1) - 0.5] : [0, 0]);   // R2 sequence, px
 
   /* ---- guides: camera-facing R200c ring + L arrow (default off) ---- */
@@ -1352,31 +1355,39 @@ vec3 starAt(vec3 p, int l) {`)
   }
   /* fix-ui FE-06: WebGL context loss. three.js rebuilds its GL state on restore and re-uploads every texture that still
      has its bytes; the cubes dropped theirs after upload, so they are dropped here and requested again (from CacheStorage) */
-  let ctxLost = false, losses = 0, restoreTimer = 0, gaveUp = false;
+  let ctxLost = false, losses = 0, restoreTimer = 0, gaveUp = false, disposed = false;
   const giveUp = () => {
-    if (gaveUp) return; gaveUp = true; clearTimeout(restoreTimer);
+    if (gaveUp || disposed) return; gaveUp = true; clearTimeout(restoreTimer);
     el.classList.add("v3d-gl-off");
     say("This device ran out of graphics memory for the 3D view. The spectra, sightlines and ray picking still work. Reload the page to try 3D again with lighter settings.", true);
     try { viewer?.hooks?.onGLOff?.(); } catch { /* none */ }
   };
-  canvas.addEventListener("webglcontextlost", ev => { ev.preventDefault(); ctxLost = true; losses++;
+  const onCtxLost = ev => {
+    if (disposed) return;
+    ev.preventDefault(); ctxLost = true; losses++;
     /* the next viewer in this session (reload, galaxy switch) starts in the constrained profile */
     try { sessionStorage.setItem(LITE_KEY, "1"); } catch { /* private mode */ }
     window.tngTier?.apply();   // perf R5: a context loss puts the page on the low tier for the rest of the session
     if (losses >= 2) { giveUp(); return; }
     say("The 3D view ran short of graphics memory. Restoring it with lighter settings…", true);
-    clearTimeout(restoreTimer); restoreTimer = setTimeout(giveUp, 4000); });
-  canvas.addEventListener("webglcontextrestored", () => { ctxLost = false; clearTimeout(restoreTimer);
+    clearTimeout(restoreTimer); restoreTimer = setTimeout(giveUp, 4000); };
+  const onCtxRestored = () => {
+    if (disposed) return;
+    ctxLost = false; clearTimeout(restoreTimer);
     if (gaveUp) return;
     /* lighter from here on: pixel ratio 1 or less, no stars, half the texture budget */
-    BUDGET = Math.min(BUDGET, 128e6); layer.stars = false; setPR(Math.min(curPR, 1));
+    BUDGET = Math.min(BUDGET, 128e6); layer.stars = false;
+    prCap = Math.min(prCap, 1); PR = Math.min(PR, 1); exactPR = Math.min(exactPR, 1);
+    syncMovingRung(); setPR(exactPR);
     for (const [key, it] of [...TEX]) if (!it.tex.image?.data) TEX.delete(key);
     for (const sl of [...SLOT.gas, ...SLOT.w]) U[sl].value = RM.empty1; for (const sl of [...SLOT.stars, ...SLOT.vel]) U[sl].value = RM.empty4;
     U.uGasHave.value.set(0, 0, 0); U.uWHave.value.set(0, 0, 0); U.uStarHave.value.set(0, 0, 0); U.uVelHave.value.set(0, 0, 0); FADE.clear();
     lastCmap = null; calibrated = ""; accK = 0;
     if (!manifest || !species) { say(""); render(); return; }
     bindAll(); applyTf();
-    ensure().then(() => { bindAll(); say(""); }).catch(x => { if (x instanceof HostError) hostMessage(x); else say(`Could not restore the 3D view: ${x.message}`, true); }); });
+    ensure().then(() => { bindAll(); say(""); }).catch(x => { if (x instanceof HostError) hostMessage(x); else say(`Could not restore the 3D view: ${x.message}`, true); }); };
+  canvas.addEventListener("webglcontextlost", onCtxLost);
+  canvas.addEventListener("webglcontextrestored", onCtxRestored);
   function hostMessage(x) {
     const host = x.host || "the data host";
     say(`The 3D data host (${host}) is unreachable. Sightlines, ray picking and the spectra still work.`, true, false, x.message.slice(0, 300));
@@ -1892,7 +1903,20 @@ vec3 starAt(vec3 p, int l) {`)
   function goTo(pos, target, up) {
     const id = ++anim, p0 = camera.position.clone(), t0 = controls.target.clone(), u0 = camera.up.clone(), start = performance.now(), dur = reduced() ? 0 : 550;
     const step = now => { if (id !== anim) return; const f = dur ? Math.min(1, (now - start) / dur) : 1, e = f < 0.5 ? 2 * f * f : 1 - (-2 * f + 2) ** 2 / 2;
-      camera.position.lerpVectors(p0, pos, e); controls.target.lerpVectors(t0, target, e); camera.up.lerpVectors(u0, up, e).normalize();
+      camera.position.lerpVectors(p0, pos, e); controls.target.lerpVectors(t0, target, e);
+      camera.up.lerpVectors(u0, up, e);
+      if (camera.up.lengthSq() < 1e-8) {
+        const ref = Math.abs(u0.x) < 0.9 ? new T.Vector3(1, 0, 0) : new T.Vector3(0, 1, 0);
+        camera.up.crossVectors(u0, ref);
+        if (camera.up.lengthSq() < 1e-8) camera.up.set(0, 1, 0);
+        const viewDir = controls.target.clone().sub(camera.position);
+        if (viewDir.lengthSq() > 1e-8) {
+          viewDir.normalize();
+          camera.up.addScaledVector(viewDir, -camera.up.dot(viewDir));
+          if (camera.up.lengthSq() < 1e-8) camera.up.copy(e < 0.5 ? u0 : up);
+        }
+      }
+      camera.up.normalize();
       camera.lookAt(controls.target); controls.update(); if (f < 1) requestAnimationFrame(step);
       else { clearTimeout(quietT); moving = false; render(); if (selId) select(selId, true); if (manifest && species) ensure().catch(() => {}); syncPivot(true); } };
     if (dur === 0) step(start); else requestAnimationFrame(step);
@@ -1987,11 +2011,22 @@ vec3 starAt(vec3 p, int l) {`)
     get depthBounds() { return [...depthBounds]; }, get projectionMode() { return projMode; }, get fov() { return curFov; },
     tune: {SMOOTH, WIN_DEFAULT, FADE_DEX, VOL, SEL_GAL, CMAP_DEFAULT, STAR_COMP, STAR_ZOOM, STAR_CLOSE, LOD_C}};
   function nearestLine(x, y, maxPx = 8) {
-    const r = canvas.getBoundingClientRect(), v = new T.Vector3(); let best = null, bd = maxPx;
-    const toS = p => { v.set(p[0], p[1], p[2]).applyMatrix4(camera.matrixWorldInverse); if (projMode !== "ortho" && v.z > -camera.near) return null;
-      v.applyMatrix4(camera.projectionMatrix); return [(v.x + 1) / 2 * r.width, (1 - v.y) / 2 * r.height]; };
+    const r = canvas.getBoundingClientRect(), v0 = new T.Vector3(), v1 = new T.Vector3(); let best = null, bd = maxPx;
+    const zNear = -Math.max(camera.near || 1e-4, 1e-4);
+    const clipAndProject = (p0, p1) => {
+      v0.set(p0[0], p0[1], p0[2]).applyMatrix4(camera.matrixWorldInverse);
+      v1.set(p1[0], p1[1], p1[2]).applyMatrix4(camera.matrixWorldInverse);
+      if (projMode !== "ortho") {
+        if (v0.z > zNear && v1.z > zNear) return null;
+        if (v0.z > zNear) { const t = (zNear - v0.z) / (v1.z - v0.z); v0.lerp(v1, t); }
+        else if (v1.z > zNear) { const t = (zNear - v1.z) / (v0.z - v1.z); v1.lerp(v0, t); }
+      }
+      v0.applyMatrix4(camera.projectionMatrix); v1.applyMatrix4(camera.projectionMatrix);
+      return [[(v0.x + 1) / 2 * r.width, (1 - v0.y) / 2 * r.height], [(v1.x + 1) / 2 * r.width, (1 - v1.y) / 2 * r.height]];
+    };
     if (!lines.visible) return null;
-    LINE_P.forEach(([p0, p1], i) => { const a = toS(p0), b = toS(p1); if (!a || !b) return;
+    LINE_P.forEach(([p0, p1], i) => { const seg = clipAndProject(p0, p1); if (!seg) return;
+      const [a, b] = seg;
       const dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy, t = L2 ? Math.max(0, Math.min(1, ((x - a[0]) * dx + (y - a[1]) * dy) / L2)) : 0;
       const d = Math.hypot(x - a[0] - t * dx, y - a[1] - t * dy); if (d < bd) { bd = d; best = LINE_IDS[i]; } });
     return best;
@@ -2249,9 +2284,14 @@ vec3 starAt(vec3 p, int l) {`)
       if (k === "Escape" && !viewer.picking) return;
     }
     const tgt = controls.target, off = camera.position.clone().sub(tgt), rot = (axis, deg) => { off.applyAxisAngle(axis, deg * Math.PI / 180); camera.position.copy(tgt).add(off); camera.lookAt(tgt); controls.update(); };
-    const right = new T.Vector3().crossVectors(off, camera.up).normalize();
-    if (k === "ArrowLeft") rot(camera.up, -5); else if (k === "ArrowRight") rot(camera.up, 5);
-    else if (k === "ArrowUp") { rot(right, -5); } else if (k === "ArrowDown") rot(right, 5);
+    const POLAR_EPS = 0.02;
+    const upN = camera.up.clone(); if (upN.lengthSq() < 1e-12) upN.set(0, 1, 0); else upN.normalize();
+    const right = new T.Vector3().crossVectors(off, upN);
+    if (right.lengthSq() < 1e-10) { const ref = Math.abs(upN.x) < 0.9 ? new T.Vector3(1, 0, 0) : new T.Vector3(0, 0, 1); right.crossVectors(upN, ref); }
+    right.normalize();
+    const pitch = deg => { if (off.lengthSq() < 1e-12) return; const phi = off.angleTo(upN), targetPhi = Math.max(POLAR_EPS, Math.min(Math.PI - POLAR_EPS, phi - deg * Math.PI / 180)), delta = phi - targetPhi; if (Math.abs(delta) > 1e-7) rot(right, delta * 180 / Math.PI); };
+    if (k === "ArrowLeft") rot(upN, -5); else if (k === "ArrowRight") rot(upN, 5);
+    else if (k === "ArrowUp") pitch(-5); else if (k === "ArrowDown") pitch(5);
     else if (k === "+" || k === "=") { if (projMode === "ortho") { orthoCam.zoom = Math.min(200, (orthoCam.zoom || 1) * 1.15); orthoCam.updateProjectionMatrix(); } else { camera.position.copy(tgt).add(off.multiplyScalar(0.87)); } controls.update(); }
     else if (k === "-" || k === "_") { if (projMode === "ortho") { orthoCam.zoom = Math.max(0.05, (orthoCam.zoom || 1) * 0.87); orthoCam.updateProjectionMatrix(); } else { camera.position.copy(tgt).add(off.multiplyScalar(1.15)); } controls.update(); }
     else if ((k === "F" || k === "f") && ev.shiftKey) toggleFullscreen();
@@ -2680,8 +2720,10 @@ vec3 starAt(vec3 p, int l) {`)
     drawNow: () => draw(true), volScene, setSpecies, setPreset, setTransfer, setWeight, setLines, select: id => select(id), refreshLines, resize, render, bench, nearestLine,
     setDepthBounds, setProjectionMode, setFov, setColorbarAutoRange, hVis,
     setMode, setStars, setGuides, toggleFullscreen, levels, gpuBytes, texKeys: () => [...TEX.keys()], movingQuality: () => movGov.state(),
-    dispose() { loadTok++; anim++; progMsg = null; ENGINE = null; io?.disconnect(); if (spinRaf) cancelAnimationFrame(spinRaf); spinRaf = 0;
+    dispose() { disposed = true; clearTimeout(restoreTimer); loadTok++; anim++; progMsg = null; ENGINE = null; io?.disconnect(); if (spinRaf) cancelAnimationFrame(spinRaf); spinRaf = 0;
       haloOverlay.dispose();
+      canvas.removeEventListener("webglcontextlost", onCtxLost);
+      canvas.removeEventListener("webglcontextrestored", onCtxRestored);
       document.removeEventListener("pointerdown", onDocClickSave);
       document.removeEventListener("visibilitychange", spinKick); if (thumbHost && thumbClick) thumbHost.removeEventListener("click", thumbClick); ctlBox.remove(); clearTimeout(quietT); clearTimeout(progT); clearTimeout(liveT); if (accT) cancelAnimationFrame(accT); accT = 0; if (calPoll) cancelAnimationFrame(calPoll); calPoll = 0;
       if (fallbackFs) toggleFullscreen(false); else if (fsEl() === el) document.exitFullscreen?.().catch(() => {});
@@ -2689,7 +2731,28 @@ vec3 starAt(vec3 p, int l) {`)
       if (smoothW) { smoothW.terminate(); smoothW = null; for (const [, p] of smoothP) p[1](new Error("viewer disposed")); smoothP.clear(); }
       ro.disconnect(); removeEventListener("tng:select", onSel); removeEventListener("tng:catalog", onCat); removeEventListener("tng:galaxy", onGal);
       document.removeEventListener("fullscreenchange", fsChanged); document.removeEventListener("webkitfullscreenchange", fsChanged); removeEventListener("keydown", onFsKey, true);
-      for (const o of TEX.values()) o.tex.dispose(); RM.lutTex.dispose(); RM.material.dispose(); accRT.dispose(); blitMat.dispose(); controls.dispose(); renderer.dispose(); el.remove(); }});
+      tfEd.dispose?.();
+      const disposedRes = new Set();
+      const disposeObj = (res) => { if (res && typeof res.dispose === "function" && !disposedRes.has(res)) { disposedRes.add(res); res.dispose(); } };
+      for (const sc of [scene, volScene, blitScene]) {
+        sc.traverse?.(obj => {
+          disposeObj(obj.geometry);
+          if (Array.isArray(obj.material)) obj.material.forEach(disposeObj);
+          else disposeObj(obj.material);
+        });
+      }
+      disposeObj(ring.geometry); disposeObj(ring.material);
+      if (typeof arrow.dispose === "function") arrow.dispose();
+      else arrow.children.forEach(c => { disposeObj(c.geometry); disposeObj(c.material); });
+      disposeObj(lines.geometry); disposeObj(lineMat);
+      for (const c of [...selGroup.children]) { selGroup.remove(c); disposeObj(c.geometry); }
+      disposeObj(selMat); disposeObj(dotMat);
+      disposeObj(volMesh.geometry); disposeObj(blitGeom);
+      for (const o of TEX.values()) disposeObj(o.tex);
+      TEX.clear();
+      disposeObj(RM.empty1); disposeObj(RM.empty4); disposeObj(RM.tfTex); disposeObj(tfTex);
+      disposeObj(RM.lutTex); disposeObj(RM.material); disposeObj(accRT); disposeObj(blitMat); controls.dispose();
+      renderer.forceContextLoss?.(); renderer.dispose(); el.remove(); }});
   if (loader) loader.prune().catch(() => {});
   setStars({}); setGuides({ring: false, scale: true}); markMode(mode);
   stats.mountAt = Math.round(performance.now());

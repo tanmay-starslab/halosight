@@ -179,7 +179,14 @@ function ensureStudioWorkspaceStyles(): void {
       line-height: 1.38;
       color: var(--text-secondary);
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .cgs-studio-card {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

@@ -1671,111 +1671,152 @@ fn synthesize_highz_igm_skewers(
         1.0
     };
 
+    // Hoist skewer-invariant FFT plan, thermal Doppler damping kernel, patchy mode amplitudes, and eta_base.
+    let fft_plan = get_or_build_fft_plan(n_pixels);
+    let sigma_v = b_th_kms * std::f64::consts::FRAC_1_SQRT_2;
+    let thermal_damp: Vec<f64> = (0..n_pixels)
+        .map(|m| {
+            let km_idx = if m <= n_pixels / 2 {
+                m as f64
+            } else {
+                (n_pixels - m) as f64
+            };
+            let k = km_idx * dk;
+            (-0.5 * k * k * sigma_v * sigma_v).exp()
+        })
+        .collect();
+    let patch_max_m = (n_pixels / 16).max(3);
+    let patch_amps: Vec<f64> = if patchy_strength > 0.0 {
+        (0..=patch_max_m)
+            .map(|m| {
+                let k = (m as f64) * dk;
+                (-(k / 0.0045).powi(2)).exp() * (n_pixels as f64) * 0.45
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let eta_base = 42.0 * ((1.0 + z) / 3.3).powf(3.8).clamp(0.6, 18.0);
+    let half_var = 0.5 * sigma_delta_target * sigma_delta_target;
+
+    struct SkewerScratch {
+        fk: Vec<Complex64>,
+        patch_mod: Vec<f64>,
+        pk: Vec<Complex64>,
+        tau_k: Vec<Complex64>,
+    }
+
     // Synthesize skewers in parallel with independent deterministic seeds per skewer
+    // and per-worker reusable scratch buffers.
     let results: Vec<SingleSkewerSample> = (0..n_skewers)
         .into_par_iter()
-        .map(|s| {
-            let mut rng = SplitMix64::new(seed ^ ((s as u64).wrapping_mul(0x517C_C1B7_2722_0A95)));
+        .map_init(
+            || SkewerScratch {
+                fk: vec![Complex64::default(); n_pixels],
+                patch_mod: vec![1.0_f64; n_pixels],
+                pk: if patchy_strength > 0.0 {
+                    vec![Complex64::default(); n_pixels]
+                } else {
+                    Vec::new()
+                },
+                tau_k: vec![Complex64::default(); n_pixels],
+            },
+            |scratch, s| {
+                let mut rng =
+                    SplitMix64::new(seed ^ ((s as u64).wrapping_mul(0x517C_C1B7_2722_0A95)));
 
-            // 1. Hermitian Gaussian random field in Fourier space -> real space delta_g(v)
-            let mut fk = vec![Complex64::default(); n_pixels];
-            for m in 1..(n_pixels / 2) {
-                let re = rng.next_normal() * std::f64::consts::FRAC_1_SQRT_2;
-                let im = rng.next_normal() * std::f64::consts::FRAC_1_SQRT_2;
-                let c = Complex64::new(re, im).scale(mode_amp[m] * norm_g * (n_pixels as f64));
-                fk[m] = c;
-                fk[n_pixels - m] = c.conj();
-            }
-            fk[n_pixels / 2] =
-                Complex64::new(rng.next_normal() * mode_amp[n_pixels / 2] * norm_g * (n_pixels as f64), 0.0);
-            fft_1d_radix2(&mut fk, true);
-
-            // 2. Patchy UV-background / neutral-island long-wavelength modulation for z > 4.7
-            let mut patch_mod = vec![1.0_f64; n_pixels];
-            if patchy_strength > 0.0 {
-                let mut pk = vec![Complex64::default(); n_pixels];
-                for m in 1..=(n_pixels / 16).max(3) {
-                    let k = (m as f64) * dk;
-                    let amp = (-(k / 0.0045).powi(2)).exp() * (n_pixels as f64);
-                    let c = Complex64::new(rng.next_normal(), rng.next_normal()).scale(amp * 0.45);
-                    pk[m] = c;
-                    pk[n_pixels - m] = c.conj();
+                // 1. Hermitian Gaussian random field in Fourier space -> real space delta_g(v)
+                scratch.fk[0] = Complex64::default();
+                for m in 1..(n_pixels / 2) {
+                    let re = rng.next_normal() * std::f64::consts::FRAC_1_SQRT_2;
+                    let im = rng.next_normal() * std::f64::consts::FRAC_1_SQRT_2;
+                    let c = Complex64::new(re, im).scale(mode_amp[m] * norm_g * (n_pixels as f64));
+                    scratch.fk[m] = c;
+                    scratch.fk[n_pixels - m] = c.conj();
                 }
-                fft_1d_radix2(&mut pk, true);
-                let rms = (pk.iter().map(|c| c.re * c.re).sum::<f64>() / (n_pixels as f64))
-                    .sqrt()
-                    .max(1e-6);
+                scratch.fk[n_pixels / 2] = Complex64::new(
+                    rng.next_normal() * mode_amp[n_pixels / 2] * norm_g * (n_pixels as f64),
+                    0.0,
+                );
+                fft_plan.fft_in_place(&mut scratch.fk, true);
+
+                // 2. Patchy UV-background / neutral-island long-wavelength modulation for z > 4.7
+                if patchy_strength > 0.0 {
+                    scratch.pk.fill(Complex64::default());
+                    for (m, &amp_scaled) in patch_amps.iter().enumerate().skip(1) {
+                        let c =
+                            Complex64::new(rng.next_normal(), rng.next_normal()).scale(amp_scaled);
+                        scratch.pk[m] = c;
+                        scratch.pk[n_pixels - m] = c.conj();
+                    }
+                    fft_plan.fft_in_place(&mut scratch.pk, true);
+                    let rms = (scratch.pk.iter().map(|c| c.re * c.re).sum::<f64>()
+                        / (n_pixels as f64))
+                        .sqrt()
+                        .max(1e-6);
+                    let inv_rms_patch = patchy_strength * 0.85 / rms;
+                    for i in 0..n_pixels {
+                        // Neutral islands amplify tau strongly in coherent stretches -> dark gaps
+                        scratch.patch_mod[i] = (scratch.pk[i].re * inv_rms_patch).exp();
+                    }
+                }
+
+                // 3. Lognormal overdensity Delta, Hui-Gnedin T(Delta), and FGPA optical depth
+                let mut delta_sk = vec![0.0_f64; n_pixels];
+                let mut temp_sk = vec![0.0_f64; n_pixels];
+
                 for i in 0..n_pixels {
-                    let g = pk[i].re / rms;
-                    // Neutral islands amplify tau strongly in coherent stretches -> dark gaps
-                    patch_mod[i] = (patchy_strength * 0.85 * g).exp();
+                    let g = scratch.fk[i].re;
+                    let d = (g - half_var).exp().clamp(0.04, 180.0);
+                    // Mild scatter around T-Delta (~0.06 dex), plus occasional warm shock-heated tail at high Delta
+                    let shock_boost = if d > 6.0 && rng.next_f64() < 0.14 {
+                        10.0_f64.powf(0.45 + 0.65 * rng.next_f64())
+                    } else {
+                        1.0
+                    };
+                    let scatter = 10.0_f64.powf(0.055 * rng.next_normal());
+                    let t =
+                        (t0_k * d.powf(gamma - 1.0) * scatter * shock_boost).clamp(2500.0, 2.5e5);
+                    delta_sk[i] = d;
+                    temp_sk[i] = t;
+
+                    // Fluctuating Gunn-Peterson Approximation (FGPA): tau ~ Delta^2 * T^-0.7.
+                    // `t` already includes the Hui-Gnedin T(Delta) = T_0 * Delta^(gamma - 1) scaling,
+                    // so `(t0_k / t)^0.7` supplies the Delta^(-0.7*(gamma - 1)) factor without double-counting.
+                    let tau_fgpa = target_tau0
+                        * 0.62
+                        * (d * d)
+                        * (t0_k / t).powf(0.7)
+                        * scratch.patch_mod[i];
+                    scratch.tau_k[i] = Complex64::new(tau_fgpa.max(1e-6), 0.0);
                 }
-            }
 
-            // 3. Lognormal overdensity Delta, Hui-Gnedin T(Delta), and FGPA optical depth
-            let mut delta_sk = vec![0.0_f64; n_pixels];
-            let mut temp_sk = vec![0.0_f64; n_pixels];
-            let mut tau_raw = vec![0.0_f64; n_pixels];
-            let half_var = 0.5 * sigma_delta_target * sigma_delta_target;
+                // 4. Thermal Doppler broadening convolution along periodic skewer via cached FFT plan
+                fft_plan.fft_in_place(&mut scratch.tau_k, false);
+                for (c, &damp) in scratch.tau_k.iter_mut().zip(thermal_damp.iter()) {
+                    *c = c.scale(damp);
+                }
+                fft_plan.fft_in_place(&mut scratch.tau_k, true);
+                let tau_broad: Vec<f64> = scratch.tau_k.iter().map(|c| c.re.max(1e-7)).collect();
 
-            for i in 0..n_pixels {
-                let g = fk[i].re;
-                let d = (g - half_var).exp().clamp(0.04, 180.0);
-                // Mild scatter around T-Delta (~0.06 dex), plus occasional warm shock-heated tail at high Delta
-                let shock_boost = if d > 6.0 && rng.next_f64() < 0.14 {
-                    10.0_f64.powf(0.45 + 0.65 * rng.next_f64())
-                } else {
-                    1.0
-                };
-                let scatter = 10.0_f64.powf(0.055 * rng.next_normal());
-                let t = (t0_k * d.powf(gamma - 1.0) * scatter * shock_boost).clamp(2500.0, 2.5e5);
-                delta_sk[i] = d;
-                temp_sk[i] = t;
+                // 5. He II 304 A optical depth: tau_HeII = (eta / 4) * tau_HI with spatial UVB softness scatter
+                // Typical eta ~ 55 at z=2.3, rising to ~120 at z=3.0 and >350 at z > 3.6
+                let mut tau_heii = vec![0.0_f64; n_pixels];
+                for i in 0..n_pixels {
+                    let soft_fluc = (0.28 * rng.next_normal()).exp();
+                    let eta_loc = (eta_base * soft_fluc).clamp(15.0, 2500.0);
+                    tau_heii[i] = (0.25 * eta_loc * tau_broad[i]).min(500.0);
+                }
 
-                // Fluctuating Gunn-Peterson Approximation (FGPA): tau ~ Delta^2 * T^-0.7.
-                // `t` already includes the Hui-Gnedin T(Delta) = T_0 * Delta^(gamma - 1) scaling,
-                // so `(t0_k / t)^0.7` supplies the Delta^(-0.7*(gamma - 1)) factor without double-counting.
-                let tau_fgpa =
-                    target_tau0 * 0.62 * (d * d) * (t0_k / t).powf(0.7) * patch_mod[i];
-                tau_raw[i] = tau_fgpa.max(1e-6);
-            }
-
-            // 4. Thermal Doppler broadening convolution along periodic skewer via FFT
-            let sigma_v = b_th_kms * std::f64::consts::FRAC_1_SQRT_2;
-            let mut tau_k: Vec<Complex64> = tau_raw.iter().map(|&t| Complex64::new(t, 0.0)).collect();
-            fft_1d_radix2(&mut tau_k, false);
-            for (m, c) in tau_k.iter_mut().enumerate() {
-                let km_idx = if m <= n_pixels / 2 {
-                    m as f64
-                } else {
-                    (n_pixels - m) as f64
-                };
-                let k = km_idx * dk;
-                // Gaussian thermal smoothing kernel exp(-0.5 * k^2 * sigma_v^2)
-                let damp = (-0.5 * k * k * sigma_v * sigma_v).exp();
-                *c = c.scale(damp);
-            }
-            fft_1d_radix2(&mut tau_k, true);
-            let tau_broad: Vec<f64> = tau_k.iter().map(|c| c.re.max(1e-7)).collect();
-
-            // 5. He II 304 A optical depth: tau_HeII = (eta / 4) * tau_HI with spatial UVB softness scatter
-            // Typical eta ~ 55 at z=2.3, rising to ~120 at z=3.0 and >350 at z > 3.6
-            let eta_base = 42.0 * ((1.0 + z) / 3.3).powf(3.8).clamp(0.6, 18.0);
-            let mut tau_heii = vec![0.0_f64; n_pixels];
-            for i in 0..n_pixels {
-                let soft_fluc = (0.28 * rng.next_normal()).exp();
-                let eta_loc = (eta_base * soft_fluc).clamp(15.0, 2500.0);
-                tau_heii[i] = (0.25 * eta_loc * tau_broad[i]).min(500.0);
-            }
-
-            let _ = dv_kms;
-            SingleSkewerSample {
-                tau_hi: tau_broad,
-                delta: delta_sk,
-                temp: temp_sk,
-                tau_heii,
-            }
-        })
+                let _ = dv_kms;
+                SingleSkewerSample {
+                    tau_hi: tau_broad,
+                    delta: delta_sk,
+                    temp: temp_sk,
+                    tau_heii,
+                }
+            },
+        )
         .collect();
 
     let mut tau_hi_skewers = Vec::with_capacity(n_skewers);
@@ -1905,7 +1946,9 @@ fn extract_snapshot_igm_skewers(
                 return (tau_hi, tau_heii);
             }
 
-            // Deposit cells onto periodic velocity pixels with symmetric thermal Doppler Gaussian kernel
+            // Deposit cells onto periodic velocity pixels with symmetric thermal Doppler Gaussian kernel.
+            // Use the exact multiplicative Gaussian recurrence w_d = w_{d-1} * r_{d-1}, r_d = r_{d-1} * step2
+            // (1 exp() per cell instead of up to 71) and derive tau_heii in one contiguous post-pass.
             let mut kern = [0.0_f64; 72];
             let he_factor = 0.25 * eta_base;
             let cell_scale = (n_pixels as f64 / (cell_ids.len().max(1) as f64)).clamp(0.1, 4.0);
@@ -1931,24 +1974,26 @@ fn extract_snapshot_igm_skewers(
                 let n_hi_eff = (nh / nh_median) * mean_nh_cm3(z) * xhi;
                 let tau_cell = (sigma0_lya * n_hi_eff * dl_cm / dv_cm_s).max(0.0);
 
-                // Exploit even Gaussian symmetry w(-d) == w(+d): evaluate exp() once per d in 1..=half_win
+                // Exact Gaussian recurrence: w_d = exp(inv_2sig2 * d^2) = w_{d-1} * r_{d-1},
+                // r_d = r_{d-1} * exp(2 * inv_2sig2), with r_0 = exp(inv_2sig2).
                 let inv_2sig2 = -0.5 / (sigma_pix * sigma_pix);
+                let step1 = inv_2sig2.exp();
+                let step2 = step1 * step1;
                 kern[0] = 1.0;
                 let mut w_sum = 1.0_f64;
-                for (d, slot) in kern.iter_mut().enumerate().take(half_win + 1).skip(1) {
-                    let df = d as f64;
-                    let wd = (inv_2sig2 * df * df).exp();
-                    *slot = wd;
-                    w_sum += 2.0 * wd;
+                let mut w_cur = 1.0_f64;
+                let mut r_cur = step1;
+                for slot in kern.iter_mut().take(half_win + 1).skip(1) {
+                    w_cur *= r_cur;
+                    r_cur *= step2;
+                    *slot = w_cur;
+                    w_sum += 2.0 * w_cur;
                 }
                 let norm_scale = (tau_cell * cell_scale) / w_sum;
 
-                let add0 = norm_scale * kern[0];
-                tau_hi[pc] += add0;
-                tau_heii[pc] += he_factor * add0;
+                tau_hi[pc] += norm_scale * kern[0];
                 for (d, &wd) in kern.iter().enumerate().take(half_win + 1).skip(1) {
                     let add = norm_scale * wd;
-                    let add_he = he_factor * add;
                     let p_pos = if pc + d < n_pixels {
                         pc + d
                     } else {
@@ -1965,10 +2010,14 @@ fn extract_snapshot_igm_skewers(
                         }
                     };
                     tau_hi[p_pos] += add;
-                    tau_heii[p_pos] += add_he;
                     tau_hi[p_neg] += add;
-                    tau_heii[p_neg] += add_he;
                 }
+            }
+
+            // tau_heii is strictly linear in deposited tau_hi with baseline 1e-4:
+            // 1e-4 + he_factor * (tau_hi - 1e-4).
+            for (he_slot, &hi_val) in tau_heii.iter_mut().zip(tau_hi.iter()) {
+                *he_slot = 1e-4 + he_factor * (hi_val - 1e-4);
             }
 
             (tau_hi, tau_heii)
@@ -2651,41 +2700,73 @@ pub fn compute_3d_power_spectra(
         (m as f64) * dk
     };
 
+    let k_1d: Vec<f64> = (0..n).map(signed_freq).collect();
+    let k2_1d: Vec<f64> = k_1d.iter().map(|&k| k * k).collect();
+    let inv_log_kp_span = 1.0 / (log_kp_max - log_kp_min);
+    let inv_2pi2 = 1.0 / (2.0 * PI * PI);
+
+    // Precompute squared upper bin thresholds for spherical log-k binning (eliminates O(n^3) ln()).
+    let sph_k2_edges: Vec<f64> = (1..n_sph_bins)
+        .map(|b| {
+            let log_edge = log_kmin + ((b as f64) / (n_sph_bins as f64)) * (log_kmax - log_kmin);
+            let k_edge = log_edge.exp();
+            k_edge * k_edge
+        })
+        .collect();
+
+    // Precompute cylindrical k_par bin lookup table for iz in 0..n (eliminates n^2 redundant ln()).
+    let by_lut: Vec<Option<usize>> = (0..n)
+        .map(|iz| {
+            let k_par = k_1d[iz].abs();
+            if k_par >= kp_min && k_par <= kp_max {
+                let fy = (k_par.ln() - log_kp_min) * inv_log_kp_span;
+                Some(((fy * (n_par as f64)).floor() as usize).min(n_par - 1))
+            } else {
+                None
+            }
+        })
+        .collect();
+
     for ix in 0..n {
-        let kx = signed_freq(ix);
+        let kx2 = k2_1d[ix];
+        let x_off = ix * n;
         for iy in 0..n {
-            let ky = signed_freq(iy);
-            let k_perp = (kx * kx + ky * ky).sqrt();
+            let k_perp2 = kx2 + k2_1d[iy];
+            let k_perp = k_perp2.sqrt();
+            // Hoist bx computation out of innermost iz loop.
+            let bx_opt = if k_perp >= kp_min && k_perp <= kp_max {
+                let fx = (k_perp.ln() - log_kp_min) * inv_log_kp_span;
+                Some(((fx * (n_perp as f64)).floor() as usize).min(n_perp - 1))
+            } else {
+                None
+            };
+            let wedge_thresh = wedge_slope_fov * k_perp;
+            let xy_off = (x_off + iy) * n;
+
             for iz in 0..n {
-                let kz = signed_freq(iz);
-                let k_par = kz.abs();
-                let k_mag = (kx * kx + ky * ky + kz * kz).sqrt();
-                if k_mag <= 0.0 {
+                let k2 = k_perp2 + k2_1d[iz];
+                if k2 <= 0.0 {
                     continue;
                 }
-                let p_mode = p_norm * fk[(ix * n + iy) * n + iz].norm_sq();
+                let k_mag = k2.sqrt();
+                let p_mode = p_norm * fk[xy_off + iz].norm_sq();
 
-                // Spherical bin
+                // Spherical bin via precomputed squared thresholds (zero ln() calls).
                 if k_mag >= k_fund && k_mag <= k_max_sph {
-                    let frac = (k_mag.ln() - log_kmin) / (log_kmax - log_kmin);
-                    let bi = ((frac * (n_sph_bins as f64)).floor() as usize).min(n_sph_bins - 1);
+                    let bi = sph_k2_edges.partition_point(|&edge| k2 >= edge);
                     sph_p_sum[bi] += p_mode;
                     sph_k_sum[bi] += k_mag;
                     sph_cnt[bi] += 1;
                 }
 
                 // Cylindrical bin (require both k_perp > 0 and k_par > 0 for log-log wedge plane)
-                if k_perp >= kp_min && k_perp <= kp_max && k_par >= kp_min && k_par <= kp_max {
-                    let fx = (k_perp.ln() - log_kp_min) / (log_kp_max - log_kp_min);
-                    let fy = (k_par.ln() - log_kp_min) / (log_kp_max - log_kp_min);
-                    let bx = ((fx * (n_perp as f64)).floor() as usize).min(n_perp - 1);
-                    let by = ((fy * (n_par as f64)).floor() as usize).min(n_par - 1);
+                if let (Some(bx), Some(by)) = (bx_opt, by_lut[iz]) {
                     let ci = by * n_perp + bx;
                     cyl_p_sum[ci] += p_mode;
-                    cyl_k3_sum[ci] += k_mag.powi(3) * p_mode / (2.0 * PI * PI);
+                    cyl_k3_sum[ci] += (k_mag * k2) * p_mode * inv_2pi2;
                     cyl_cnt[ci] += 1;
                     total_cyl_modes += 1;
-                    if k_par > wedge_slope_fov * k_perp {
+                    if k_1d[iz].abs() > wedge_thresh {
                         window_modes += 1;
                     }
                 }
@@ -2982,23 +3063,31 @@ pub fn compute_eor_21cm_analysis(req: &Eor21cmRequest) -> Eor21cmResult {
     };
 
     // Build smoothed density field for excursion-set ionized H II bubbles
-    // Characteristic bubble scale grows with ionized fraction x_HII (Furlanetto+04)
+    // Characteristic bubble scale grows with ionized fraction x_HII (Furlanetto+04).
+    // Factor exp(-0.5 * (kx^2 + ky^2 + kz^2) * R^2) into separable 1D weights (n exp() calls instead of n^3).
     let r_smooth_hmpc = (4.0 + 18.0 * target_x_hii.powf(1.35)).clamp(3.0, 26.0);
+    let neg_half_r2 = -0.5 * r_smooth_hmpc * r_smooth_hmpc;
+    let w_1d: Vec<f64> = (0..n)
+        .map(|i| {
+            let ki = signed_freq(i);
+            (neg_half_r2 * ki * ki).exp()
+        })
+        .collect();
     let mut smooth_k = vec![Complex64::default(); n3];
-    for ix in 0..n {
-        let kx = signed_freq(ix);
-        for iy in 0..n {
-            let ky = signed_freq(iy);
-            for iz in 0..n {
-                let kz = signed_freq(iz);
-                let k2 = kx * kx + ky * ky + kz * kz;
-                let idx = (ix * n + iy) * n + iz;
-                // Gaussian excursion-set filter on bubble scale R_smooth
-                let w = (-0.5 * k2 * r_smooth_hmpc * r_smooth_hmpc).exp();
-                smooth_k[idx] = delta_k[idx].scale(w);
+    smooth_k
+        .par_chunks_mut(n * n)
+        .enumerate()
+        .for_each(|(ix, x_slab)| {
+            let wx = w_1d[ix];
+            let delta_slab = &delta_k[ix * n * n..(ix + 1) * n * n];
+            for iy in 0..n {
+                let wxy = wx * w_1d[iy];
+                let row_off = iy * n;
+                for iz in 0..n {
+                    x_slab[row_off + iz] = delta_slab[row_off + iz].scale(wxy * w_1d[iz]);
+                }
             }
-        }
-    }
+        });
 
     let mut delta_real_k = delta_k;
     fft_3d_radix2(&mut delta_real_k, n, n, n, true);
@@ -3975,5 +4064,48 @@ mod tests {
         let ens_b = extract_snapshot_igm_skewers(&snap, 3.0, 16, 128, 20.0, 42);
         assert_eq!(ens_a.tau_hi_skewers, ens_b.tau_hi_skewers);
         assert_eq!(ens_a.tau_heii_skewers, ens_b.tau_heii_skewers);
+    }
+
+    #[test]
+    fn batch13_gaussian_recurrence_and_skewer_scratch_reuse_parity() {
+        // Verify multiplicative Gaussian recurrence matches direct exp(inv_2sig2 * d^2) to < 1e-12
+        for &sigma_pix in &[0.6_f64, 1.5, 4.2, 12.0, 20.0] {
+            let half_win = ((3.5 * sigma_pix).ceil() as usize).min(71);
+            let inv_2sig2 = -0.5 / (sigma_pix * sigma_pix);
+            let step1 = inv_2sig2.exp();
+            let step2 = step1 * step1;
+            let mut w_cur = 1.0_f64;
+            let mut r_cur = step1;
+            for d in 1..=half_win {
+                w_cur *= r_cur;
+                r_cur *= step2;
+                let w_ref = (inv_2sig2 * (d as f64) * (d as f64)).exp();
+                assert!(
+                    (w_cur - w_ref).abs() <= 1.0e-12 * w_ref.max(1.0),
+                    "recurrence drift at sigma={sigma_pix}, d={d}: {w_cur} vs {w_ref}"
+                );
+            }
+        }
+
+        // Verify synthesize_highz_igm_skewers determinism with patchy_strength > 0 (z=5.6) and == 0 (z=3.0)
+        for &z in &[3.0_f64, 5.6] {
+            let s1 = synthesize_highz_igm_skewers(z, 12, 256, 30.0, 1.0e4, 1.45, 999);
+            let s2 = synthesize_highz_igm_skewers(z, 12, 256, 30.0, 1.0e4, 1.45, 999);
+            assert_eq!(s1.tau_hi_skewers, s2.tau_hi_skewers);
+            assert_eq!(s1.tau_heii_skewers, s2.tau_heii_skewers);
+        }
+
+        // Verify compute_3d_power_spectra produces finite, non-empty spherical & cylindrical spectra
+        let n = 16usize;
+        let mut rng = SplitMix64::new(0xB13E_0002);
+        let cube: Vec<f64> = (0..n * n * n).map(|_| rng.next_normal()).collect();
+        let (sph, cyl) = compute_3d_power_spectra(&cube, n, 128.0, 8.0, 15.0, 14);
+        assert!(!sph.is_empty());
+        assert!(!cyl.p21_grid.is_empty());
+        assert!(
+            cyl.wedge_slope_horizon > 0.0
+                && cyl.wedge_slope_fov > 0.0
+                && (0.0..=1.0).contains(&cyl.eor_window_mode_fraction)
+        );
     }
 }
