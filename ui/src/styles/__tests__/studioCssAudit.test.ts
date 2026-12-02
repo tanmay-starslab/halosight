@@ -111,6 +111,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     const zPalette = Number(getVarValue(darkThemeBlock, '--z-palette'));
     const zDnd = Number(getVarValue(darkThemeBlock, '--z-dnd'));
     const zToast = Number(getVarValue(darkThemeBlock, '--z-toast'));
+    const zTooltip = Number(getVarValue(darkThemeBlock, '--z-tooltip'));
 
     assert.ok(zDrawer < zMenu, 'drawers must stack below menus');
     assert.ok(zMenu < zModal, 'menus must stack below modals');
@@ -118,6 +119,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     assert.ok(zModalTop < zPalette, 'modals must stack below Command Palette');
     assert.ok(zPalette < zDnd, 'Command Palette must stack below DnD overlay');
     assert.ok(zDnd < zToast, 'DnD overlay must stack below global toast');
+    assert.ok(zToast < zTooltip, 'global toast must stack below unified tooltip');
 
     for (const sel of ['.nb-drawer', '.terminal-drawer', '.wf-stepper']) {
       assert.match(extractRuleBody(studioCss, sel), /z-index:\s*var\(--z-drawer\);/);
@@ -160,6 +162,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     );
     assert.match(extractRuleBody(studioCss, '.cgs-dnd-overlay'), /z-index:\s*var\(--z-dnd\);/);
     assert.match(extractRuleBody(studioCss, '.cgs-toast'), /z-index:\s*var\(--z-toast\);/);
+    assert.match(extractRuleBody(studioCss, '.cgs-tooltip-card'), /z-index:\s*var\(--z-tooltip\);/);
   });
 
   it('meets WCAG 2.2 AA (>= 4.5:1) contrast for Light Mode --gold and --emerald tokens', () => {
