@@ -42,6 +42,7 @@ export type LabHubActionKey =
   | 'onOpenHalotoolsToolkit'
   | 'onOpenGalpyToolkit'
   | 'onOpenMsaexpToolkit'
+  | 'onOpenPianistpyToolkit'
   | 'onOpenLinetoolsToolkit'
   | 'onOpenScalingExplorer'
   | 'onOpenIfuViewer'
@@ -340,6 +341,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['msaexp', 'jwst', 'nirspec', 'msa', 'prism', 'g140m', 'g235m', 'g395m', 'z_spec', 'redshift', 'balmer', 'brammer', 'oiii', 'lya'],
+  },
+  {
+    id: 'pianistpy',
+    actionKey: 'onOpenPianistpyToolkit',
+    title: 'PIANISTpy Anisotropic Halo IC Studio',
+    description: 'Osipkov-Merritt & Cuddeford equilibrium halos, Eddington DF f(E,L), LOS dispersion, and seeded N-body ICs.',
+    category: 'galaxy-ism',
+    icon: 'compare',
+    keywords: ['pianistpy', 'anisotropy', 'osipkov-merritt', 'cuddeford', 'eddington', 'n-body', 'ic', 'virial', 'jeans', 'nfw', 'hernquist', 'dehnen', 'plummer'],
   },
   {
     id: 'linetools',

@@ -17,8 +17,10 @@
 //!   on the `(E, Lz)` Lindblad and Toomre `(V, sqrt(U^2 + W^2))` planes.
 //! - Publication-grade RFC-4180 CSV, ApJ `deluxetable*` LaTeX, and ADS BibTeX exporters.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 /// Gravitational constant in Galactocentric units: kpc (km/s)^2 M_sun^-1.
@@ -224,7 +226,7 @@ pub struct GalacticPresetSpec {
 
 /// 3-component axisymmetric Milky Way gravitational potential
 /// (Miyamoto-Nagai disk + Hernquist bulge + flattened NFW halo).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MilkyWayPotential {
     pub m_disk_msun: f64,
     pub a_disk_kpc: f64,
@@ -321,47 +323,7 @@ impl MilkyWayPotential {
     /// Exact analytical acceleration `a = -grad Phi(x, y, z)` in `(km/s)^2 / kpc`.
     #[inline]
     pub fn acceleration(&self, pos: [f64; 3]) -> [f64; 3] {
-        let [x, y, z] = pos;
-        let r2_cyl = x * x + y * y;
-        let r2 = r2_cyl + z * z;
-
-        // 1. Miyamoto-Nagai disk
-        let b_z = (z * z + self.b_disk_kpc * self.b_disk_kpc).sqrt();
-        let a_plus_b = self.a_disk_kpc + b_z;
-        let d2 = r2_cyl + a_plus_b * a_plus_b;
-        let d3 = d2 * d2.sqrt();
-        let disk_pref = -G_GALDYN * self.m_disk_msun / d3;
-        let ax_d = disk_pref * x;
-        let ay_d = disk_pref * y;
-        let az_d = disk_pref * z * (a_plus_b / b_z);
-
-        // 2. Hernquist bulge (softened only below 1e-8 kpc to prevent 0/0 at exact origin)
-        let r = (r2 + 1e-16).sqrt();
-        let r_plus_a = r + self.a_bulge_kpc;
-        let bulge_pref = -G_GALDYN * self.m_bulge_msun / (r * r_plus_a * r_plus_a);
-        let ax_b = bulge_pref * x;
-        let ay_b = bulge_pref * y;
-        let az_b = bulge_pref * z;
-
-        // 3. Flattened NFW halo
-        let m_h = self.nfw_scale_mass_msun();
-        let inv_qz2 = 1.0 / (self.q_z_halo * self.q_z_halo);
-        let m2 = r2_cyl + z * z * inv_qz2;
-        let m = (m2 + 1e-14).sqrt();
-        let u = m / self.r_s_halo_kpc;
-        let halo_pref = if u < 1e-3 {
-            let g_over_u3 =
-                0.5 / u.max(1e-8) - (2.0 / 3.0) + u * (0.75 + u * (-0.8 + u * (5.0 / 6.0)));
-            -(G_GALDYN * m_h / self.r_s_halo_kpc.powi(3)) * g_over_u3
-        } else {
-            let g_u = crate::profiles::nfw_mass_fn(u);
-            -(G_GALDYN * m_h / (m * m * m)) * g_u
-        };
-        let ax_h = halo_pref * x;
-        let ay_h = halo_pref * y;
-        let az_h = halo_pref * z * inv_qz2;
-
-        [ax_d + ax_b + ax_h, ay_d + ay_b + ay_h, az_d + az_b + az_h]
+        PreparedPotential::new(self).acceleration(pos)
     }
 
     /// Decomposed circular speed components `(v_total, v_disk, v_bulge, v_halo)` in km/s at midplane radius `r_kpc`.
@@ -408,10 +370,87 @@ impl MilkyWayPotential {
     }
 }
 
-/// Perform a single 4th-order symplectic Yoshida (1990) step of duration `dt_gyr` (may be negative).
+/// Precomputed potential constants hoisting `nfw_scale_mass_msun()` (and `ln(1+c)`),
+/// `G * M`, `b_disk^2`, `1 / q_z^2`, and `1 / r_s` out of hot Yoshida4 force loops.
+#[derive(Debug, Clone, Copy)]
+struct PreparedPotential {
+    a_disk_kpc: f64,
+    b_disk_sq: f64,
+    gm_disk: f64,
+    a_bulge_kpc: f64,
+    gm_bulge: f64,
+    gm_halo: f64,
+    gm_halo_over_rs3: f64,
+    inv_rs_halo: f64,
+    inv_qz2: f64,
+}
+
+impl PreparedPotential {
+    #[inline]
+    fn new(pot: &MilkyWayPotential) -> Self {
+        let m_h = pot.nfw_scale_mass_msun();
+        let gm_halo = G_GALDYN * m_h;
+        let rs = pot.r_s_halo_kpc;
+        Self {
+            a_disk_kpc: pot.a_disk_kpc,
+            b_disk_sq: pot.b_disk_kpc * pot.b_disk_kpc,
+            gm_disk: G_GALDYN * pot.m_disk_msun,
+            a_bulge_kpc: pot.a_bulge_kpc,
+            gm_bulge: G_GALDYN * pot.m_bulge_msun,
+            gm_halo,
+            gm_halo_over_rs3: gm_halo / (rs * rs * rs),
+            inv_rs_halo: 1.0 / rs,
+            inv_qz2: 1.0 / (pot.q_z_halo * pot.q_z_halo),
+        }
+    }
+
+    #[inline]
+    fn acceleration(&self, pos: [f64; 3]) -> [f64; 3] {
+        let [x, y, z] = pos;
+        let r2_cyl = x * x + y * y;
+        let r2 = r2_cyl + z * z;
+
+        // 1. Miyamoto-Nagai disk
+        let b_z = (z * z + self.b_disk_sq).sqrt();
+        let a_plus_b = self.a_disk_kpc + b_z;
+        let d2 = r2_cyl + a_plus_b * a_plus_b;
+        let d3 = d2 * d2.sqrt();
+        let disk_pref = -self.gm_disk / d3;
+        let ax_d = disk_pref * x;
+        let ay_d = disk_pref * y;
+        let az_d = disk_pref * z * (a_plus_b / b_z);
+
+        // 2. Hernquist bulge (softened only below 1e-8 kpc to prevent 0/0 at exact origin)
+        let r = (r2 + 1e-16).sqrt();
+        let r_plus_a = r + self.a_bulge_kpc;
+        let bulge_pref = -self.gm_bulge / (r * r_plus_a * r_plus_a);
+        let ax_b = bulge_pref * x;
+        let ay_b = bulge_pref * y;
+        let az_b = bulge_pref * z;
+
+        // 3. Flattened NFW halo
+        let m2 = r2_cyl + z * z * self.inv_qz2;
+        let m = (m2 + 1e-14).sqrt();
+        let u = m * self.inv_rs_halo;
+        let halo_pref = if u < 1e-3 {
+            let g_over_u3 =
+                0.5 / u.max(1e-8) - (2.0 / 3.0) + u * (0.75 + u * (-0.8 + u * (5.0 / 6.0)));
+            -self.gm_halo_over_rs3 * g_over_u3
+        } else {
+            let g_u = crate::profiles::nfw_mass_fn(u);
+            -(self.gm_halo / (m * m * m)) * g_u
+        };
+        let ax_h = halo_pref * x;
+        let ay_h = halo_pref * y;
+        let az_h = halo_pref * z * self.inv_qz2;
+
+        [ax_d + ax_b + ax_h, ay_d + ay_b + ay_h, az_d + az_b + az_h]
+    }
+}
+
 #[inline]
-pub fn yoshida4_step(
-    pot: &MilkyWayPotential,
+fn yoshida4_step_prepared(
+    prep: &PreparedPotential,
     pos: &mut [f64; 3],
     vel: &mut [f64; 3],
     dt_gyr: f64,
@@ -425,7 +464,7 @@ pub fn yoshida4_step(
     pos[2] += c0 * vel[2];
 
     // Kick 1
-    let a1 = pot.acceleration(*pos);
+    let a1 = prep.acceleration(*pos);
     let d0 = YOSHIDA_D[0] * dtau;
     vel[0] += d0 * a1[0];
     vel[1] += d0 * a1[1];
@@ -438,7 +477,7 @@ pub fn yoshida4_step(
     pos[2] += c1 * vel[2];
 
     // Kick 2
-    let a2 = pot.acceleration(*pos);
+    let a2 = prep.acceleration(*pos);
     let d1 = YOSHIDA_D[1] * dtau;
     vel[0] += d1 * a2[0];
     vel[1] += d1 * a2[1];
@@ -451,7 +490,7 @@ pub fn yoshida4_step(
     pos[2] += c2 * vel[2];
 
     // Kick 3
-    let a3 = pot.acceleration(*pos);
+    let a3 = prep.acceleration(*pos);
     let d2 = YOSHIDA_D[2] * dtau;
     vel[0] += d2 * a3[0];
     vel[1] += d2 * a3[1];
@@ -462,6 +501,18 @@ pub fn yoshida4_step(
     pos[0] += c3 * vel[0];
     pos[1] += c3 * vel[1];
     pos[2] += c3 * vel[2];
+}
+
+/// Perform a single 4th-order symplectic Yoshida (1990) step of duration `dt_gyr` (may be negative).
+#[inline]
+pub fn yoshida4_step(
+    pot: &MilkyWayPotential,
+    pos: &mut [f64; 3],
+    vel: &mut [f64; 3],
+    dt_gyr: f64,
+) {
+    let prep = PreparedPotential::new(pot);
+    yoshida4_step_prepared(&prep, pos, vel, dt_gyr);
 }
 
 /// Specific z-component of angular momentum `L_z = x v_y - y v_x` (kpc km/s).
@@ -932,7 +983,11 @@ const RAW_GAIA_BENCHMARKS: [RawBenchmarkDef; 12] = [
 ];
 
 /// Fast orbital envelope estimate `(r_peri, r_apo, e, z_max)` for benchmark catalog rows.
-fn quick_orbit_summary(pot: &MilkyWayPotential, pos0: [f64; 3], vel0: [f64; 3]) -> (f64, f64, f64, f64) {
+fn quick_orbit_summary(
+    prep: &PreparedPotential,
+    pos0: [f64; 3],
+    vel0: [f64; 3],
+) -> (f64, f64, f64, f64) {
     let mut pos = pos0;
     let mut vel = vel0;
     let dt = 0.002;
@@ -942,7 +997,7 @@ fn quick_orbit_summary(pot: &MilkyWayPotential, pos0: [f64; 3], vel0: [f64; 3]) 
     let mut r_apo = r0;
     let mut z_max = pos[2].abs();
     for _ in 0..steps {
-        yoshida4_step(pot, &mut pos, &mut vel, dt);
+        yoshida4_step_prepared(prep, &mut pos, &mut vel, dt);
         let r = (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt();
         if r < r_peri {
             r_peri = r;
@@ -962,8 +1017,8 @@ fn quick_orbit_summary(pot: &MilkyWayPotential, pos0: [f64; 3], vel0: [f64; 3]) 
     (r_peri, r_apo, ecc, z_max)
 }
 
-/// Evaluate all 12 curated Gaia DR3 halo/cluster benchmarks in the specified Milky Way potential.
-pub fn compute_gaia_benchmarks(pot: &MilkyWayPotential) -> Vec<GaiaHaloBenchmark> {
+fn compute_gaia_benchmarks_uncached(pot: &MilkyWayPotential) -> Vec<GaiaHaloBenchmark> {
+    let prep = PreparedPotential::new(pot);
     RAW_GAIA_BENCHMARKS
         .iter()
         .map(|b| {
@@ -972,7 +1027,7 @@ pub fn compute_gaia_benchmarks(pot: &MilkyWayPotential) -> Vec<GaiaHaloBenchmark
             let (_r_cyl, v_r, v_phi, v_z) = cylindrical_kinematics(b.pos, b.vel);
             let v_perp_kms = (v_r * v_r + v_z * v_z).sqrt();
             let (r_peri_kpc, r_apo_kpc, eccentricity, z_max_kpc) =
-                quick_orbit_summary(pot, b.pos, b.vel);
+                quick_orbit_summary(&prep, b.pos, b.vel);
             GaiaHaloBenchmark {
                 id: b.id.into(),
                 name: b.name.into(),
@@ -999,9 +1054,21 @@ pub fn compute_gaia_benchmarks(pot: &MilkyWayPotential) -> Vec<GaiaHaloBenchmark
         .collect()
 }
 
+/// Evaluate all 12 curated Gaia DR3 halo/cluster benchmarks in the specified Milky Way potential.
+/// Cached via `OnceLock` when called with the default `MilkyWayPotential`.
+pub fn compute_gaia_benchmarks(pot: &MilkyWayPotential) -> Vec<GaiaHaloBenchmark> {
+    static DEFAULT_CACHE: OnceLock<Vec<GaiaHaloBenchmark>> = OnceLock::new();
+    if *pot == MilkyWayPotential::default() {
+        return DEFAULT_CACHE
+            .get_or_init(|| compute_gaia_benchmarks_uncached(&MilkyWayPotential::default()))
+            .clone();
+    }
+    compute_gaia_benchmarks_uncached(pot)
+}
+
 /// Synthesize Fardal+15 / Chen+25 Lagrange-point tidal stream particles around the progenitor.
 fn synthesize_tidal_stream(
-    pot: &MilkyWayPotential,
+    prep: &PreparedPotential,
     pos0: [f64; 3],
     vel0: [f64; 3],
     m_prog_msun: f64,
@@ -1017,7 +1084,7 @@ fn synthesize_tidal_stream(
     let r_now = (pos0[0] * pos0[0] + pos0[1] * pos0[1] + pos0[2] * pos0[2])
         .sqrt()
         .max(0.2);
-    let acc_now = pot.acceleration(pos0);
+    let acc_now = prep.acceleration(pos0);
     let a_rad_now = (-(acc_now[0] * pos0[0] + acc_now[1] * pos0[1] + acc_now[2] * pos0[2]) / r_now)
         .max(1.0);
     let m_enc_now = (r_now * r_now * a_rad_now / G_GALDYN).max(1.0e8);
@@ -1035,13 +1102,22 @@ fn synthesize_tidal_stream(
     back_pos.push(p);
     back_vel.push(v);
     for _ in 0..n_back {
-        yoshida4_step(pot, &mut p, &mut v, -dt_eff);
+        yoshida4_step_prepared(prep, &mut p, &mut v, -dt_eff);
         back_pos.push(p);
         back_vel.push(v);
     }
 
+    // Deterministically sample all initial Lagrange-point particle states before parallel integration
+    struct StreamInitial {
+        sp: [f64; 3],
+        sv: [f64; 3],
+        strip_step: usize,
+        strip_age: f64,
+        arm_name: &'static str,
+    }
+
     let mut rng = DetRng::new(seed);
-    let mut particles = Vec::with_capacity(pairs * 2);
+    let mut initials = Vec::with_capacity(pairs * 2);
 
     for k in 0..pairs {
         // Uniform release fractions in [0.08, 1.0] of stream_age_gyr
@@ -1084,7 +1160,7 @@ fn synthesize_tidal_stream(
         ];
 
         // Instantaneous Jacobi tidal radius and velocity scale at stripping epoch
-        let acc = pot.acceleration(rp);
+        let acc = prep.acceleration(rp);
         let a_rad = (-(acc[0] * r_hat[0] + acc[1] * r_hat[1] + acc[2] * r_hat[2])).max(1.0);
         let m_enc = (r_mag * r_mag * a_rad / G_GALDYN).max(1.0e8);
         let r_t = (r_mag * (m_prog / (3.0 * m_enc)).cbrt()).clamp(0.02, 0.22 * r_mag);
@@ -1102,26 +1178,39 @@ fn synthesize_tidal_stream(
             let dv_phi = -sign * v_t * (0.28 + 0.32 * rng.next_normal());
             let dv_z = 0.45 * v_t * rng.next_normal();
 
-            let mut sp = [
+            let sp = [
                 rp[0] + dr * r_hat[0] + dphi_pos * phi_hat[0] + dz_orb * n_hat[0],
                 rp[1] + dr * r_hat[1] + dphi_pos * phi_hat[1] + dz_orb * n_hat[1],
                 rp[2] + dr * r_hat[2] + dphi_pos * phi_hat[2] + dz_orb * n_hat[2],
             ];
-            let mut sv = [
+            let sv = [
                 vp[0] + dv_r * r_hat[0] + dv_phi * phi_hat[0] + dv_z * n_hat[0],
                 vp[1] + dv_r * r_hat[1] + dv_phi * phi_hat[1] + dv_z * n_hat[1],
                 vp[2] + dv_r * r_hat[2] + dv_phi * phi_hat[2] + dv_z * n_hat[2],
             ];
+            initials.push(StreamInitial {
+                sp,
+                sv,
+                strip_step,
+                strip_age,
+                arm_name,
+            });
+        }
+    }
 
-            // Integrate forward from -strip_age to t = 0
-            for _ in 0..strip_step {
-                yoshida4_step(pot, &mut sp, &mut sv, dt_eff);
+    // Integrate all independent stream particles forward in parallel via Rayon (order-preserving)
+    let particles: Vec<TidalStreamParticle> = initials
+        .into_par_iter()
+        .filter_map(|init| {
+            let mut sp = init.sp;
+            let mut sv = init.sv;
+            for _ in 0..init.strip_step {
+                yoshida4_step_prepared(prep, &mut sp, &mut sv, dt_eff);
             }
-
             if sp.iter().all(|c| c.is_finite()) && sv.iter().all(|c| c.is_finite()) {
                 let r_cyl = (sp[0] * sp[0] + sp[1] * sp[1]).sqrt();
                 let (gal_l_deg, gal_b_deg, dist_sun_kpc) = galactic_sky_coords(sp);
-                particles.push(TidalStreamParticle {
+                Some(TidalStreamParticle {
                     x_kpc: sp[0],
                     y_kpc: sp[1],
                     z_kpc: sp[2],
@@ -1129,15 +1218,17 @@ fn synthesize_tidal_stream(
                     vx_kms: sv[0],
                     vy_kms: sv[1],
                     vz_kms: sv[2],
-                    arm: arm_name.to_string(),
-                    strip_age_gyr: strip_age,
+                    arm: init.arm_name.to_string(),
+                    strip_age_gyr: init.strip_age,
                     gal_l_deg,
                     gal_b_deg,
                     dist_sun_kpc,
-                });
+                })
+            } else {
+                None
             }
-        }
-    }
+        })
+        .collect();
 
     (particles, tidal_radius_now_kpc)
 }
@@ -1240,8 +1331,9 @@ pub fn integrate_galactic_orbit(req: &GalacticDynamicsRequest) -> GalacticDynami
         rel_energy_err: 0.0,
     });
 
+    let prep = PreparedPotential::new(&pot);
     for step in 1..=n_diag_steps {
-        yoshida4_step(&pot, &mut pos, &mut vel, dt_gyr);
+        yoshida4_step_prepared(&prep, &mut pos, &mut vel, dt_gyr);
         let t_now = (step as f64) * dt_gyr;
         let (r_cyl, v_r, _v_phi, v_z) = cylindrical_kinematics(pos, vel);
         let r_sph = (r_cyl * r_cyl + pos[2] * pos[2]).sqrt();
@@ -1358,7 +1450,7 @@ pub fn integrate_galactic_orbit(req: &GalacticDynamicsRequest) -> GalacticDynami
         ^ pos0[0].to_bits().rotate_left(7)
         ^ vel0[1].to_bits().rotate_left(19);
     let (stream_particles, tidal_radius_now_kpc) = synthesize_tidal_stream(
-        &pot,
+        &prep,
         pos0,
         vel0,
         m_prog_msun,
@@ -1767,6 +1859,41 @@ mod tests {
             assert!(tex.contains("\\begin{deluxetable*}") && tex.contains("\\end{deluxetable*}"));
             assert!(!tex.contains("NaN"));
             assert!(bib.contains("Bovy2015") && bib.contains("Fardal2015") && bib.contains("Helmi2018"));
+        }
+    }
+
+    #[test]
+    fn test_prepared_potential_and_parallel_stream_determinism() {
+        let pot = MilkyWayPotential::default();
+        let prep = PreparedPotential::new(&pot);
+        for pos in [[8.2, 0.0, 0.02], [-14.0, 3.5, 9.2], [0.001, -0.002, 0.001]] {
+            let a1 = pot.acceleration(pos);
+            let a2 = prep.acceleration(pos);
+            for k in 0..3 {
+                assert!((a1[k] - a2[k]).abs() < 1e-12);
+            }
+        }
+
+        // Parallel stream synthesis must be deterministic and order-preserving
+        let (s1, rt1) = synthesize_tidal_stream(&prep, [-14.0, 0.0, 12.0], [18.0, -210.0, -85.0], 2.0e4, 2.0, 40, 12345);
+        let (s2, rt2) = synthesize_tidal_stream(&prep, [-14.0, 0.0, 12.0], [18.0, -210.0, -85.0], 2.0e4, 2.0, 40, 12345);
+        assert_eq!(rt1, rt2);
+        assert_eq!(s1.len(), s2.len());
+        for (p1, p2) in s1.iter().zip(s2.iter()) {
+            assert_eq!(p1.arm, p2.arm);
+            assert_eq!(p1.x_kpc.to_bits(), p2.x_kpc.to_bits());
+            assert_eq!(p1.y_kpc.to_bits(), p2.y_kpc.to_bits());
+            assert_eq!(p1.z_kpc.to_bits(), p2.z_kpc.to_bits());
+        }
+
+        // Cached default Gaia benchmarks match uncached evaluation
+        let b_cached = compute_gaia_benchmarks(&pot);
+        let b_uncached = compute_gaia_benchmarks_uncached(&pot);
+        assert_eq!(b_cached.len(), b_uncached.len());
+        for (a, b) in b_cached.iter().zip(b_uncached.iter()) {
+            assert_eq!(a.id, b.id);
+            assert!((a.r_peri_kpc - b.r_peri_kpc).abs() < 1e-12);
+            assert!((a.r_apo_kpc - b.r_apo_kpc).abs() < 1e-12);
         }
     }
 }

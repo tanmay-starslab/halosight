@@ -37,6 +37,7 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'mesa',
   'msaexp',
   'swift',
+  'pianistpy',
   'linetools',
 ] as const;
 
@@ -134,6 +135,9 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   emcee_dynesty: 'emcee-dynesty',
   emcee: 'emcee-dynesty',
   dynesty: 'emcee-dynesty',
+  'pianistpy-toolkit': 'pianistpy',
+  'pianistpy-studio': 'pianistpy',
+  pianist: 'pianistpy',
   'linetools-toolkit': 'linetools',
   'pypeit-linetools': 'linetools',
   aodm: 'linetools',

@@ -200,6 +200,51 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Solve spherical velocity-anisotropic phase-space-truncated equilibrium halos and sample N-body ICs (PIANISTpy).
+    Pianistpy {
+        /// Optional preset ID (mw_nfw_om, dwarf_hernquist_iso, cuspy_dehnen_cuddeford, cluster_plummer_tangential).
+        #[arg(long)]
+        preset: Option<String>,
+        /// Halo density profile: nfw, hernquist, dehnen, plummer.
+        #[arg(long, default_value = "nfw")]
+        profile: String,
+        /// Characteristic halo mass M_0 in M_sun.
+        #[arg(long, default_value_t = 1.0e12)]
+        mass_msun: f64,
+        /// Scale radius r_s in kpc.
+        #[arg(long, default_value_t = 16.0)]
+        r_s_kpc: f64,
+        /// Dehnen inner logarithmic slope gamma in [0, 2.5].
+        #[arg(long, default_value_t = 1.0)]
+        dehnen_gamma: f64,
+        /// Velocity anisotropy model: isotropic, osipkov_merritt, cuddeford.
+        #[arg(long, default_value = "osipkov_merritt")]
+        anisotropy: String,
+        /// Anisotropy transition radius r_a in kpc.
+        #[arg(long, default_value_t = 25.0)]
+        r_a_kpc: f64,
+        /// Central anisotropy beta_0 for Cuddeford model in [-0.5, 0.5].
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        beta_0: f64,
+        /// Phase-space / energy truncation radius r_t in kpc.
+        #[arg(long, default_value_t = 220.0)]
+        r_t_kpc: f64,
+        /// Disable smooth truncation taper approaching r_t.
+        #[arg(long, default_value_t = false)]
+        no_smooth_truncation: bool,
+        /// Number of radial profile bins (24..=160).
+        #[arg(long, default_value_t = 64)]
+        n_radial: usize,
+        /// Number of N-body IC particles to sample (64..=4000).
+        #[arg(long, default_value_t = 600)]
+        n_particles: usize,
+        /// Deterministic PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Output full structured JSON payload instead of human-readable summary.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Run Dual-Engine linetools UV/optical atomic line lookup, velocity slicing, AODM, W_r & CGM AbsSystem builder.
     Linetools {
         /// Curated preset (cos_halos_lstar, dla_metal_rich, high_ion_warm_hot, mgii_outflow_doublet, weak_igm_lyman_forest).
@@ -1143,6 +1188,113 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Commands::Pianistpy {
+            preset,
+            profile,
+            mass_msun,
+            r_s_kpc,
+            dehnen_gamma,
+            anisotropy,
+            r_a_kpc,
+            beta_0,
+            r_t_kpc,
+            no_smooth_truncation,
+            n_radial,
+            n_particles,
+            seed,
+            json,
+        } => {
+            use cgs_core::pianistpy_toolkit::{
+                pianistpy_presets, run_pianistpy_toolkit, AnisotropyModel, HaloProfileKind,
+                PianistpyToolkitRequest,
+            };
+
+            let req = if let Some(preset_id) = preset {
+                let mut found = pianistpy_presets()
+                    .into_iter()
+                    .find(|p| p.id == preset_id)
+                    .ok_or_else(|| format!("Unknown PIANISTpy preset: {preset_id}"))?
+                    .request;
+                found.n_radial = n_radial;
+                found.n_particles = n_particles;
+                found.seed = seed;
+                found
+            } else {
+                let profile_kind = match profile.trim().to_ascii_lowercase().as_str() {
+                    "nfw" => HaloProfileKind::Nfw,
+                    "hernquist" => HaloProfileKind::Hernquist,
+                    "dehnen" => HaloProfileKind::Dehnen,
+                    "plummer" => HaloProfileKind::Plummer,
+                    other => {
+                        return Err(format!(
+                            "Invalid --profile '{other}': expected nfw, hernquist, dehnen, or plummer"
+                        )
+                        .into());
+                    }
+                };
+                let anisotropy_model = match anisotropy.trim().to_ascii_lowercase().as_str() {
+                    "isotropic" | "iso" => AnisotropyModel::Isotropic,
+                    "osipkov_merritt" | "osipkov-merritt" | "om" => AnisotropyModel::OsipkovMerritt,
+                    "cuddeford" => AnisotropyModel::Cuddeford,
+                    other => {
+                        return Err(format!(
+                            "Invalid --anisotropy '{other}': expected isotropic, osipkov_merritt, or cuddeford"
+                        )
+                        .into());
+                    }
+                };
+                PianistpyToolkitRequest {
+                    preset_id: "cli_custom".to_string(),
+                    profile: profile_kind,
+                    mass_msun,
+                    r_s_kpc,
+                    dehnen_gamma,
+                    anisotropy: anisotropy_model,
+                    r_a_kpc,
+                    beta_0,
+                    r_t_kpc,
+                    smooth_truncation: !no_smooth_truncation,
+                    n_radial,
+                    n_particles,
+                    seed,
+                }
+            };
+
+            let result = run_pianistpy_toolkit(&req).map_err(|e| format!("pianistpy: {e}"))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!(
+                    "PIANISTpy Equilibrium Halo | Profile: {} | Anisotropy: {} | N = {} (seed {})",
+                    result.profile.display_name(),
+                    result.anisotropy.display_name(),
+                    result.n_particles,
+                    result.seed
+                );
+                println!(
+                    "  M_tot = {:.3e} M_sun | r_s = {:.3} kpc | r_t = {:.3} kpc | r_half = {:.3} kpc",
+                    result.virial.total_mass_msun,
+                    result.r_s_kpc,
+                    result.r_t_kpc,
+                    result.virial.r_half_kpc
+                );
+                println!(
+                    "  V_max = {:.2} km/s @ {:.2} kpc | 2T/|W| = {:.4} (dev {:.2}%) | Bound = {:.1}%",
+                    result.virial.v_max_kms,
+                    result.virial.r_vmax_kpc,
+                    result.virial.virial_ratio_2t_over_w,
+                    result.virial.virial_deviation_pct,
+                    result.virial.bound_fraction * 100.0
+                );
+                println!(
+                    "  Global beta_emp = {:+.3} | sigma_1D = {:.2} km/s | DF f(Q) >= 0: {} ({:.0}%)",
+                    result.virial.empirical_beta_global,
+                    result.virial.empirical_sigma_1d_kms,
+                    if result.virial.df_non_negative { "YES" } else { "PARTIAL" },
+                    result.virial.df_positive_fraction * 100.0
+                );
+            }
+        }
         Commands::Linetools {
             preset,
             z_abs,
@@ -1796,6 +1948,48 @@ mod tests {
                 assert!(json);
             }
             _ => panic!("expected Commands::Msaexp"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_pianistpy_subcommand() {
+        let parsed = Cli::try_parse_from([
+            "cgs",
+            "pianistpy",
+            "--profile",
+            "dehnen",
+            "--dehnen-gamma",
+            "1.5",
+            "--anisotropy",
+            "cuddeford",
+            "--beta-0",
+            "-0.25",
+            "--r-a-kpc",
+            "10.0",
+            "--r-t-kpc",
+            "80.0",
+            "--n-particles",
+            "256",
+            "--json",
+        ])
+        .expect("pianistpy CLI flags should parse");
+
+        match parsed.command {
+            Commands::Pianistpy {
+                profile,
+                anisotropy,
+                beta_0,
+                n_particles,
+                json,
+                ..
+            } => {
+                assert_eq!(profile, "dehnen");
+                assert_eq!(anisotropy, "cuddeford");
+                assert!((beta_0 + 0.25).abs() < 1e-12);
+                assert_eq!(n_particles, 256);
+                assert!(json);
+            }
+            _ => panic!("Expected Pianistpy subcommand"),
         }
     }
 }
