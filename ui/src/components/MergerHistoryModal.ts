@@ -35,11 +35,14 @@ export function sanitizeMergerHistoryFilenamePart(raw: string, fallback = 'sim')
 
 export function buildMergerHistoryMpbCsv(h: AssemblyHistory): string {
   const lines: string[] = [
-    'snap_num,redshift,lookback_gyr,subfind_id,m200c_msun,mstar_msun,mstar_insitu_msun,mstar_exsitu_msun,mgas_msun,sfr_msun_yr,ssfr_yr_inv,z_gas_zsun,rhalf_star_kpc,mbh_msun,mdot_bh_msun_yr,eddington_ratio,chi_kin_threshold,cum_egy_therm_erg,cum_egy_kin_erg',
+    'sim_name,subhalo_id,source_kind,snap_num,redshift,lookback_gyr,subfind_id,m200c_msun,mstar_msun,mstar_insitu_msun,mstar_exsitu_msun,mgas_msun,sfr_msun_yr,ssfr_yr_inv,z_gas_zsun,rhalf_star_kpc,mbh_msun,mdot_bh_msun_yr,eddington_ratio,chi_kin_threshold,cum_egy_therm_erg,cum_egy_kin_erg',
   ];
   for (const p of h.mpb) {
     lines.push(
       [
+        escapeCsvCell(h.meta.sim_name),
+        escapeCsvCell(h.meta.subhalo_id),
+        escapeCsvCell(h.meta.source_kind),
         escapeCsvCell(p.snap_num),
         escapeCsvCell(csvFiniteFixed(p.redshift, 5)),
         escapeCsvCell(csvFiniteFixed(p.lookback_gyr, 5)),
@@ -67,11 +70,14 @@ export function buildMergerHistoryMpbCsv(h: AssemblyHistory): string {
 
 export function buildMergerHistoryMergersCsv(h: AssemblyHistory): string {
   const lines: string[] = [
-    'merger_id,snap_num,redshift,t_lb_gyr,classification,mass_ratio,m1_msun,m2_msun,progenitor_subfind_id,gas_frac_progenitor,is_wet',
+    'sim_name,subhalo_id,source_kind,merger_id,snap_num,redshift,t_lb_gyr,classification,mass_ratio,m1_msun,m2_msun,progenitor_subfind_id,gas_frac_progenitor,is_wet',
   ];
   for (const m of h.mergers) {
     lines.push(
       [
+        escapeCsvCell(h.meta.sim_name),
+        escapeCsvCell(h.meta.subhalo_id),
+        escapeCsvCell(h.meta.source_kind),
         escapeCsvCell(m.merger_id),
         escapeCsvCell(m.snap_num),
         escapeCsvCell(csvFiniteFixed(m.redshift, 5)),
@@ -676,8 +682,11 @@ export class MergerHistoryModal {
             <button type="button" class="mh-action-btn" data-mh-toggle-loader aria-expanded="false" title="Load local mpb.hdf5 / tree_extended.hdf5 or cached TNG tree">
               ${iconSvg('folder', 12)}<span>Load HDF5</span>
             </button>
-            <button type="button" class="mh-action-btn" data-mh-export-csv title="Export MPB timeline and merger catalog to CSV">
-              ${iconSvg('download', 12)}<span>Export CSV</span>
+            <button type="button" class="mh-action-btn" data-mh-export-csv title="Export Main Progenitor Branch (MPB) timeline as RFC-4180 CSV">
+              ${iconSvg('download', 12)}<span>MPB CSV</span>
+            </button>
+            <button type="button" class="mh-action-btn" data-mh-export-mergers-csv title="Export merger catalog as RFC-4180 CSV">
+              ${iconSvg('download', 12)}<span>Mergers CSV</span>
             </button>
             <button type="button" class="mh-action-btn" data-mh-export-png title="Export high-resolution 3-track timeline and merger DAG PNG">
               <span>Export PNG</span>
@@ -803,7 +812,8 @@ export class MergerHistoryModal {
       }
     });
 
-    this.el.querySelector('[data-mh-export-csv]')?.addEventListener('click', () => this.exportCsv());
+    this.el.querySelector('[data-mh-export-csv]')?.addEventListener('click', () => this.exportMpbCsv());
+    this.el.querySelector('[data-mh-export-mergers-csv]')?.addEventListener('click', () => this.exportMergersCsv());
     this.el.querySelector('[data-mh-export-png]')?.addEventListener('click', () => this.exportPng());
 
     // Timeline hover & click
@@ -985,6 +995,10 @@ export class MergerHistoryModal {
 
     this.subtitleEl.textContent = `${hist.meta.sim_name} | SubfindID ${hist.meta.subhalo_id} | ${hist.meta.n_snaps} snaps | ${hist.dag_nodes.length} DAG nodes`;
     this.dagReadoutEl.innerHTML = formatMathHtml(`${hist.dag_nodes.length} nodes | ${hist.meta.n_mergers_total} mergers | Color: f_gas`);
+    const mergersCsvBtn = this.el.querySelector<HTMLButtonElement>('[data-mh-export-mergers-csv]');
+    if (mergersCsvBtn) {
+      mergersCsvBtn.disabled = hist.mergers.length === 0;
+    }
     this.renderMilestones();
     this.renderEventCard();
     this.syncTimelineReadout();
@@ -2091,29 +2105,34 @@ export class MergerHistoryModal {
     drawMathText(ctx, 'Wet (1) f_{gas}', barX + barW + 5, barY + 6.5, { align: 'left', size: 10, color: c.muted });
   }
 
-  private exportCsv(): void {
+  private exportMpbCsv(): void {
     const h = this.history;
     if (!h) return;
 
     const simSlug = sanitizeMergerHistoryFilenamePart(h.meta.sim_name, 'sim');
     const subId = Number.isFinite(h.meta.subhalo_id) ? String(Math.trunc(h.meta.subhalo_id)) : '0';
+    const filename = `halosight_history_${simSlug}_sub${subId}_mpb.csv`;
 
     const mpbCsv = buildMergerHistoryMpbCsv(h);
-    triggerBlobDownload(
-      new Blob([mpbCsv], { type: 'text/csv;charset=utf-8' }),
-      `halosight_history_${simSlug}_sub${subId}_mpb.csv`,
-    );
-
-    if (h.mergers.length > 0) {
-      const mergersCsv = buildMergerHistoryMergersCsv(h);
-      triggerBlobDownload(
-        new Blob([mergersCsv], { type: 'text/csv;charset=utf-8' }),
-        `halosight_history_${simSlug}_sub${subId}_mergers.csv`,
-      );
-    }
+    triggerBlobDownload(new Blob([mpbCsv], { type: 'text/csv;charset=utf-8' }), filename);
 
     uisfx.play('click');
-    this.opts.onNotify?.('Exported assembly history CSV', `${h.mpb.length} snaps | ${h.mergers.length} mergers`);
+    this.opts.onNotify?.('Exported MPB timeline CSV', `${h.mpb.length} snaps | ${filename}`);
+  }
+
+  private exportMergersCsv(): void {
+    const h = this.history;
+    if (!h || h.mergers.length === 0) return;
+
+    const simSlug = sanitizeMergerHistoryFilenamePart(h.meta.sim_name, 'sim');
+    const subId = Number.isFinite(h.meta.subhalo_id) ? String(Math.trunc(h.meta.subhalo_id)) : '0';
+    const filename = `halosight_history_${simSlug}_sub${subId}_mergers.csv`;
+
+    const mergersCsv = buildMergerHistoryMergersCsv(h);
+    triggerBlobDownload(new Blob([mergersCsv], { type: 'text/csv;charset=utf-8' }), filename);
+
+    uisfx.play('click');
+    this.opts.onNotify?.('Exported merger catalog CSV', `${h.mergers.length} mergers | ${filename}`);
   }
 
   private exportPng(): void {

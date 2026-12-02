@@ -113,30 +113,44 @@ describe('w68 Toolkit & Science Lab UI functional fixes', () => {
     assert.equal(mpbLines.length, 2);
     assert.ok(!mpbCsv.startsWith('#'), 'MPB CSV must not prepend # comments');
     assert.ok(!mpbCsv.includes('NaN') && !mpbCsv.includes('Infinity'));
-    assert.equal(mpbLines[0].split(',').length, 19);
-    assert.equal(mpbLines[1].split(',').length, 19);
+    assert.ok(mpbLines[0].startsWith('sim_name,subhalo_id,source_kind,'));
+    assert.ok(mpbLines[1].startsWith('../TNG 100/Main,42,demo,'));
+    assert.equal(mpbLines[0].split(',').length, 22);
+    assert.equal(mpbLines[1].split(',').length, 22);
 
     const mergersCsv = buildMergerHistoryMergersCsv(history);
     assert.ok(!mergersCsv.startsWith('#'), 'Mergers CSV must not prepend # comments');
     assert.ok(!mergersCsv.includes('NaN') && !mergersCsv.includes('Infinity'));
+    assert.ok(mergersCsv.startsWith('sim_name,subhalo_id,source_kind,'));
+    assert.ok(mergersCsv.includes('../TNG 100/Main,42,demo,'));
     assert.ok(mergersCsv.includes('"M-1, ""major""\nline2"'));
     assert.ok(mergersCsv.includes('"Major, ""wet"""'));
 
     assert.equal(sanitizeMergerHistoryFilenamePart('../TNG 100/Main'), 'tng_100_main');
     assert.equal(sanitizeMergerHistoryFilenamePart('///'), 'sim');
+
+    const mhSrc = readUi('components/MergerHistoryModal.ts');
+    assert.match(mhSrc, /data-mh-export-csv/);
+    assert.match(mhSrc, /data-mh-export-mergers-csv/);
   });
 
-  it('DiskIsmModal exports separate kinematics and HI/H2 CSV files instead of concatenating with #', () => {
+  it('DiskIsmModal exports separate kinematics and HI/H2 CSV files via separate user-initiated buttons', () => {
     const exportsList = buildDiskIsmCsvExports(
       { snapshot_name: 'TNG50 / Subhalo 8', csv: 'eps,frac\n0.8,0.4\n' },
       { csv: 'r_kpc,sigma_hi,sigma_h2\n1.0,10.2,25.4\n' },
       'br06',
     );
     assert.equal(exportsList.length, 2);
+    assert.equal(exportsList[0].kind, 'kinematics');
     assert.equal(exportsList[0].filename, 'tng50_subhalo_8_disk_kinematics.csv');
+    assert.equal(exportsList[1].kind, 'hih2');
     assert.equal(exportsList[1].filename, 'tng50_subhalo_8_disk_hih2_br06.csv');
     assert.ok(!exportsList[0].content.includes('\n#\n'));
     assert.ok(!exportsList[1].content.includes('\n#\n'));
+
+    const diskSrc = readUi('components/DiskIsmModal.ts');
+    assert.match(diskSrc, /data-action="export-csv"/);
+    assert.match(diskSrc, /data-action="export-hih2-csv"/);
   });
 
   it('MorphEnvModal exports RFC 4180 CSV with escaped strings, no # comments, and finite number guards', () => {

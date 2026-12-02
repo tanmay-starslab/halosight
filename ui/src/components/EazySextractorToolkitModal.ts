@@ -841,12 +841,13 @@ export class EazySextractorToolkitModal {
     if (badge) {
       if (engine) {
         const label = formatEazyEngineLabel(engine.active_engine);
-        const hasFallback = Boolean(engine.fallback_reason);
+        const reason = engine.fallback_reason?.trim() ?? '';
+        const hasFallback = reason.length > 0;
         badge.textContent = hasFallback ? `Engine: ${label} (fallback)` : `Engine: ${label}`;
         badge.dataset.engineActive = engine.active_engine;
         badge.classList.toggle('is-fallback', hasFallback);
-        if (engine.fallback_reason) {
-          badge.title = engine.fallback_reason;
+        if (hasFallback) {
+          badge.title = reason;
         } else {
           badge.removeAttribute('title');
         }
@@ -1221,8 +1222,9 @@ export class EazySextractorToolkitModal {
           `<div class="ezs-kpi"><div class="ezs-kpi-label">${escapeHtml(e.label)}</div><div class="ezs-kpi-val">${escapeHtml(e.status)}</div></div>`,
       )
       .join('');
-    const fallbackNoticeHtml = engine?.fallback_reason
-      ? `<div class="ezs-engine-notice" data-ezs-exports-fallback role="status">Engine fallback (${escapeHtml(formatEazyEngineLabel(engine.active_engine))}): ${escapeHtml(engine.fallback_reason)}</div>`
+    const fallbackReason = engine?.fallback_reason?.trim() ?? '';
+    const fallbackNoticeHtml = fallbackReason
+      ? `<div class="ezs-engine-notice" data-ezs-exports-fallback role="status">Engine fallback (${escapeHtml(formatEazyEngineLabel(engine!.active_engine))}): ${escapeHtml(fallbackReason)}</div>`
       : '';
     const disabledAttr = exp ? '' : 'disabled';
 

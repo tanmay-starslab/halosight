@@ -13,6 +13,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export interface DiskIsmCsvExportItem {
+  kind: 'kinematics' | 'hih2';
   filename: string;
   content: string;
 }
@@ -37,6 +38,7 @@ export function buildDiskIsmCsvExports(
   const kinCsv = kinematics?.csv?.trim();
   if (kinCsv) {
     items.push({
+      kind: 'kinematics',
       filename: `${slug}_disk_kinematics.csv`,
       content: `${kinCsv}\n`,
     });
@@ -44,6 +46,7 @@ export function buildDiskIsmCsvExports(
   const hih2Csv = hih2?.csv?.trim();
   if (hih2Csv) {
     items.push({
+      kind: 'hih2',
       filename: `${slug}_disk_hih2_${modelSlug}.csv`,
       content: `${hih2Csv}\n`,
     });
@@ -541,9 +544,13 @@ export class DiskIsmModal {
                   `<button type="button" class="diskism-seg-btn${m.id === this.model ? ' active' : ''}" data-h2-model="${m.id}" title="${m.title}">${m.label}</button>`,
               ).join('')}
             </div>
-            <button type="button" class="diskism-action-btn" data-action="export-csv" title="Export Kinematics, HI/H2 Radial Profiles &amp; Resolved KS Pixels as CSV">
+            <button type="button" class="diskism-action-btn" data-action="export-csv" title="Export Disk Kinematics &amp; Circularities as CSV">
               ${iconSvg('download', 13)}
-              <span>Export CSV</span>
+              <span>Kinematics CSV</span>
+            </button>
+            <button type="button" class="diskism-action-btn" data-action="export-hih2-csv" title="Export HI/H2 Radial Profiles &amp; Resolved KS Pixels as CSV">
+              ${iconSvg('download', 13)}
+              <span>HI/H2 CSV</span>
             </button>
             <button type="button" class="diskism-action-btn" data-action="export-png" title="Export 4-Panel Publication Grid as HiDPI PNG">
               ${iconSvg('download', 13)}
@@ -641,7 +648,8 @@ export class DiskIsmModal {
     });
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
-    this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => this.exportCsv());
+    this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => this.exportCsv('kinematics'));
+    this.el.querySelector('[data-action="export-hih2-csv"]')?.addEventListener('click', () => this.exportCsv('hih2'));
     this.el.querySelector('[data-action="export-png"]')?.addEventListener('click', () => this.exportPng());
 
     this.el.addEventListener('click', (e) => {
@@ -1469,19 +1477,16 @@ export class DiskIsmModal {
     ctx.restore();
   }
 
-  private exportCsv(): void {
+  private exportCsv(kind: 'kinematics' | 'hih2'): void {
     const exportsList = buildDiskIsmCsvExports(this.kinematics, this.hih2, this.model);
-    if (exportsList.length === 0) return;
+    const item = exportsList.find((entry) => entry.kind === kind);
+    if (!item) return;
     uisfx.play('select');
-    for (const item of exportsList) {
-      const blob = new Blob([item.content], { type: 'text/csv;charset=utf-8' });
-      downloadBlob(blob, item.filename);
-    }
-    const sub =
-      exportsList.length === 2
-        ? `${this.model.toUpperCase()} HI/H2 + kinematics (2 CSV files)`
-        : exportsList[0].filename;
-    this.opts.onNotify?.('Exported Disk & ISM CSV', sub);
+    const blob = new Blob([item.content], { type: 'text/csv;charset=utf-8' });
+    downloadBlob(blob, item.filename);
+    const label =
+      kind === 'kinematics' ? 'Exported Disk Kinematics CSV' : 'Exported HI/H2 Profiles CSV';
+    this.opts.onNotify?.(label, item.filename);
   }
 
   private exportPng(): void {
