@@ -199,6 +199,7 @@ export interface CommandPaletteActions {
   onOpenEnzoGrackleToolkit?: () => void;
   onOpenGalfitToolkit?: () => void;
   onOpenGalpyToolkit?: () => void;
+  onOpenGalapyToolkit?: () => void;
   onOpenLinetoolsToolkit?: () => void;
   onOpenGizmoFireToolkit?: () => void;
   onOpenHalotoolsToolkit?: () => void;
@@ -1100,6 +1101,15 @@ export class CommandPalette {
       'galpy toolkit dual engine galactic dynamics orbits mwpotential2014 action angle streams',
       31,
       () => this.extraActions.onOpenGalpyToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'GalaPy Panchromatic UV-to-Radio SED Studio',
+      'Dual-Engine Toolkit — In-situ/delayed/log-normal SFH, Charlot & Fall dust attenuation, energy-balanced MBB + PAH & radio continuum',
+      'galapy panchromatic sed uv radio charlot fall dust mbb pah synchrotron free-free dsfg photometry',
+      31,
+      () => this.extraActions.onOpenGalapyToolkit?.(),
     );
     this.pushItem(
       items,

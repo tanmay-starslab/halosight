@@ -43,7 +43,8 @@ export type ToolkitGlassIconId =
   | 'gizmo-fire'
   | 'mesa'
   | 'swift'
-  | 'linetools';
+  | 'linetools'
+  | 'galapy';
 
 interface GlassPalette {
   readonly bg0: string;
@@ -950,6 +951,41 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
     <line x1="29.6" y1="9.5" x2="29.6" y2="13.2" stroke="#c084fc" stroke-width="1.35" stroke-linecap="round"/>
     <path d="M9 39.2L14 38.4L19 40.1L24 38.7L29 39.8L34 38.5L39 39.4" stroke="#34d399" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/>`,
   ),
+  // 33. GalaPy — Panchromatic UV-to-Radio SED & Two-Component Energy-Balanced Dust Re-Emission
+  galapy: buildGlassIcon(
+    'galapy',
+    {
+      bg0: '#1a1638',
+      bg1: '#0f1229',
+      bg2: '#070917',
+      glow: '#f59e0b',
+      rim0: '#38bdf8',
+      rim1: '#fb923c',
+      bounce: '#c084fc',
+    },
+    `<linearGradient id="hstk-galapy-sed" x1="7" y1="24" x2="41" y2="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="32%" stop-color="#22d3ee"/>
+      <stop offset="62%" stop-color="#fbbf24"/>
+      <stop offset="82%" stop-color="#fb923c"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="hstk-galapy-dust" x1="20" y1="14" x2="36" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#f97316" stop-opacity="0.04"/>
+    </linearGradient>
+    <linearGradient id="hstk-galapy-uv" x1="9" y1="16" x2="22" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.02"/>
+    </linearGradient>`,
+    `<path d="M8.5 34.5C11 23 14.5 16.5 17.8 18.2C20.2 19.4 21.8 27.2 24 27.8V35.5H8.5Z" fill="url(#hstk-galapy-uv)"/>
+    <path d="M22.5 35.5V27.6C25.4 26.8 27.5 15.2 31.2 15.2C34.5 15.2 36.6 25.5 39.5 32.5V35.5Z" fill="url(#hstk-galapy-dust)"/>
+    <path d="M8.5 34.5C10.8 22.8 14.2 15.6 17.6 17.5C20.2 19 21.8 27.4 24 27.6C26.2 27.8 27.8 14.6 31.2 14.8C34.4 15 36.2 26.8 39.5 30.8" stroke="url(#hstk-galapy-sed)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    <path d="M10.5 28.5C12.8 17.5 15.8 12.8 18.5 14.8" stroke="#7dd3fc" stroke-opacity="0.72" stroke-width="1.2" stroke-dasharray="2 1.8" stroke-linecap="round" fill="none"/>
+    <circle cx="17.6" cy="17.5" r="1.65" fill="#7dd3fc"/>
+    <circle cx="31.2" cy="14.8" r="1.85" fill="#fde68a"/>
+    <circle cx="38.2" cy="29.4" r="1.45" fill="#d8b4fe"/>`,
+  ),
 };
 
 /**
@@ -986,6 +1022,8 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'mesa-toolkit': 'mesa',
   'swift-swiftsimio': 'swift',
   'linetools-toolkit': 'linetools',
+  'galapy-toolkit': 'galapy',
+  'galapy-sed': 'galapy',
 };
 
 export function resolveToolkitGlassIconId(id: string): ToolkitGlassIconId | null {

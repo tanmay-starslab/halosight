@@ -109,6 +109,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             default_payload: || json!({ "preset": "exp_disk_n1", "width": 32, "height": 32, "max_iter": 20 }),
         },
         ToolkitContractSpec {
+            name: "galapy",
+            discovery_route: "/api/toolkits/galapy/status",
+            run_route: "/api/toolkits/galapy/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
             name: "galpy-gala",
             discovery_route: "/api/toolkits/galpy-gala/status",
             run_route: "/api/toolkits/galpy-gala/run",
@@ -390,7 +396,7 @@ fn audit_finite_scientific_json(route: &str, value: &Value, path: &str) -> usize
 async fn toolkits_discovery_endpoints_return_200_json_without_host_path_leaks() {
     let (app, cache_dir) = build_test_app("discovery", None);
     let toolkits = all_toolkits();
-    assert_eq!(toolkits.len(), 32, "expected all 32 merged Dual-Engine toolkits");
+    assert_eq!(toolkits.len(), 33, "expected all 33 merged Dual-Engine toolkits");
 
     for tk in &toolkits {
         let (status, raw) = send_raw_request(

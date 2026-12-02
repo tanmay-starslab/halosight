@@ -41,6 +41,7 @@ export type LabHubActionKey =
   | 'onOpenSwiftToolkit'
   | 'onOpenHalotoolsToolkit'
   | 'onOpenGalpyToolkit'
+  | 'onOpenGalapyToolkit'
   | 'onOpenLinetoolsToolkit'
   | 'onOpenScalingExplorer'
   | 'onOpenIfuViewer'
@@ -330,6 +331,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'compare',
     keywords: ['galpy', 'gala', 'bovy', 'price-whelan', 'orbit', 'staeckel', 'action', 'jacobi', 'stream', 'fardal', 'gd-1', 'pal5', 'bar'],
+  },
+  {
+    id: 'galapy',
+    actionKey: 'onOpenGalapyToolkit',
+    title: 'GalaPy Panchromatic SED Studio',
+    description: 'UV-to-radio SED synthesis with Charlot & Fall dust attenuation, energy-balanced MBB + PAH re-emission, and radio continuum.',
+    category: 'galaxy-ism',
+    icon: 'compare',
+    keywords: ['galapy', 'panchromatic', 'sed', 'charlot', 'fall', 'dust', 'mbb', 'pah', 'synchrotron', 'free-free', 'radio', 'dsfg', 'photometry'],
   },
   {
     id: 'linetools',

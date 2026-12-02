@@ -1027,6 +1027,7 @@ function bootstrap(): void {
   let openSwiftToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
   let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openGalapyToolkit = (_presetId?: string): void => {};
   let openLinetoolsToolkit = (_opts?: { popout?: boolean }): void => {};
   let openVoigtLab = (): void => {};
   let openVoigtfitToolkit = (_opts?: { popout?: boolean }): void => {};
@@ -1579,6 +1580,15 @@ function bootstrap(): void {
       new m.GalpyToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('galpy-gala'),
+      }),
+    lazyModalBase,
+  );
+  const galapyToolkitModal = createLazyModal(
+    'galapyToolkit',
+    () => import('./components/GalapyToolkitModal'),
+    (m) =>
+      new m.GalapyToolkitModal({
+        onPopOut: () => popOutToolkit('galapy'),
       }),
     lazyModalBase,
   );
@@ -3167,6 +3177,11 @@ function bootstrap(): void {
       case 'galpy-toolkit':
         openGalpyToolkit();
         return true;
+      case 'galapy':
+      case 'galapy-toolkit':
+      case 'galapy-sed':
+        openGalapyToolkit(presetId ?? undefined);
+        return true;
       case 'linetools':
       case 'linetools-toolkit':
       case 'pypeit-linetools':
@@ -4313,6 +4328,10 @@ function bootstrap(): void {
     void galpyToolkitModal.open(opts);
   };
 
+  openGalapyToolkit = (presetId?: string) => {
+    void galapyToolkitModal.open(presetId);
+  };
+
   openLinetoolsToolkit = (opts?: { popout?: boolean }) => {
     void linetoolsToolkitModal.open(opts);
   };
@@ -5385,6 +5404,7 @@ function bootstrap(): void {
       onOpenEmceeDynestyToolkit: () => openEmceeDynestyToolkit(),
       onOpenEnzoGrackleToolkit: () => openEnzoGrackleToolkit(),
       onOpenGalfitToolkit: () => openGalfitToolkit(),
+      onOpenGalapyToolkit: () => openGalapyToolkit(),
       onOpenGalpyToolkit: () => openGalpyToolkit(),
       onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
       onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
@@ -5496,6 +5516,7 @@ function bootstrap(): void {
     onOpenSwiftToolkit: () => openSwiftToolkit(),
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
+    onOpenGalapyToolkit: () => openGalapyToolkit(),
     onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenIfuViewer: () => openIfuViewer(),

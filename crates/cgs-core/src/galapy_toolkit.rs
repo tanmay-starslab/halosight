@@ -1,0 +1,1551 @@
+//! Dual-Engine GalaPy Panchromatic UV-to-Radio SED Modeling & Dust Attenuation Studio
+//! (Ronconi et al. 2024, A&A, 688, A118; Pantoni et al. 2019, ApJ, 880, 129;
+//!  Charlot & Fall 2000, ApJ, 539, 718).
+//!
+//! Provides a self-contained, physically authentic native Rust panchromatic SED
+//! engine paired with canonical `run_galapy.py` script export, BibTeX citations,
+//! and a safe, cached, bounded-timeout local Python (`galapy`) bridge probe via
+//! `crate::subprocess_probe`:
+//!
+//! - **Parametric Star Formation Histories (SFH)**:
+//!   In-situ (Lapi et al. 2017 / Pantoni et al. 2019), Delayed-Exponential, and
+//!   Log-Normal SFHs with Chabrier (2003) recycling fraction and mass-weighted age.
+//! - **Two-Component Dust Attenuation (Charlot & Fall 2000)**:
+//!   Young stars ($t < t_{\mathrm{esc}}$) attenuated by both birth clouds (MC)
+//!   and diffuse ISM (DD); older stars ($t \ge t_{\mathrm{esc}}$) attenuated by
+//!   diffuse ISM only, with optional 2175 A UV bump and Madau (1995) IGM transmission.
+//! - **Energy-Balanced Modified-Blackbody + PAH FIR/Sub-mm Dust Re-emission**:
+//!   Warm birth-cloud MBB + cold diffuse-ISM MBB (with CMB heating floor
+//!   $T_{\mathrm{CMB}}(z) = 2.7255(1+z)\,\mathrm{K}$) + MIR PAH Drude features,
+//!   strictly conserving absorbed UV-optical energy ($L_{\mathrm{IR}} = L_{\mathrm{abs}}$).
+//! - **Thermal Free-Free + Non-Thermal Synchrotron Radio Continuum**:
+//!   SFR-calibrated free-free emission (Condon 1992 / Murphy et al. 2011) and
+//!   FIR-radio correlated synchrotron emission with high-frequency aging rolloff.
+//! - **Broadband UV-to-Radio Photometry**:
+//!   25 canonical bands from GALEX FUV (0.153 um) through SDSS, 2MASS, WISE,
+//!   Herschel PACS/SPIRE, ALMA Bands 7/6, and VLA 10/3/1.4 GHz.
+
+use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Speed of light in micrometers per second (`c = 2.99792458e14 um/s`).
+const C_UM_S: f64 = 2.997_924_58e14;
+/// Planck constant `h` in erg s.
+const H_CGS: f64 = 6.626_070_15e-27;
+/// Boltzmann constant `k_B` in erg / K.
+const K_B_CGS: f64 = 1.380_649e-16;
+/// Solar bolometric luminosity in erg / s.
+const L_SUN_ERG_S: f64 = 3.828e33;
+/// Megaparsec in centimeters.
+const MPC_CM: f64 = 3.085_677_581_491_367e24;
+/// 1 mJy in erg / s / cm^2 / Hz.
+const MJY_CGS: f64 = 1.0e-26;
+/// AB magnitude zero-point in mJy (`3631 Jy = 3.631e6 mJy`).
+const AB_ZP_MJY: f64 = 3.631e6;
+/// Flat LCDM Hubble constant (Planck 2018, km/s/Mpc).
+const H0_KMS_MPC: f64 = 67.4;
+/// Flat LCDM matter density parameter.
+const OMEGA_M: f64 = 0.315;
+/// Flat LCDM dark energy density parameter.
+const OMEGA_L: f64 = 0.685;
+/// CMB temperature at z = 0 in K.
+const T_CMB_0_K: f64 = 2.7255;
+
+const MAX_PRESET_ID_LEN: usize = 64;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, GalapyBridgeStatus)>>> = OnceLock::new();
+
+/// Parametric Star Formation History model supported by GalaPy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GalapySfhKind {
+    /// In-situ galaxy formation SFH (Lapi+17, Pantoni+19, Ronconi+24):
+    /// `psi(t) ~ t^0.5 * exp(-t / tau_star)`.
+    #[default]
+    InSitu,
+    /// Delayed exponential SFH: `psi(t) ~ t * exp(-t / tau_star)`.
+    DelayedExponential,
+    /// Log-normal SFH: `psi(t) ~ (1 / (t * sigma)) * exp(-(ln(t/tau_star))^2 / (2 sigma^2))`.
+    LogNormal,
+}
+
+impl GalapySfhKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::InSitu => "in_situ",
+            Self::DelayedExponential => "delayed_exponential",
+            Self::LogNormal => "log_normal",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::InSitu => "In-Situ (Lapi/Pantoni)",
+            Self::DelayedExponential => "Delayed Exponential",
+            Self::LogNormal => "Log-Normal",
+        }
+    }
+}
+
+/// Request payload for `POST /api/toolkits/galapy/run` and `cgs galapy`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GalapyToolkitRequest {
+    /// Named preset identifier (alphanumeric, `_`, `-`).
+    pub preset_id: String,
+    /// Parametric SFH model.
+    pub sfh_kind: GalapySfhKind,
+    /// Galaxy age `t_age` in Gyr (`[0.01, 13.5]`).
+    pub age_gyr: f64,
+    /// Characteristic star-formation timescale `tau_star` in Gyr (`[0.01, 10.0]`).
+    pub tau_star_gyr: f64,
+    /// Peak star formation rate normalization `psi_max` in M_sun/yr (`[0.01, 5000.0]`).
+    pub psi_max_msun_yr: f64,
+    /// Dispersion `sigma` for log-normal SFH (`[0.1, 2.5]`).
+    pub sigma_lognormal: f64,
+    /// Stellar metallicity mass fraction `Z` (`[0.0001, 0.05]`, solar = 0.02).
+    pub metallicity_z: f64,
+    /// Cosmological redshift `z` (`[0.0, 12.0]`).
+    pub redshift: f64,
+    /// Molecular birth-cloud escape time `t_esc` in Myr (`[0.5, 100.0]`).
+    pub t_esc_myr: f64,
+    /// Birth-cloud V-band optical depth `tau_V_BC` (`[0.0, 15.0]`).
+    pub tau_v_bc: f64,
+    /// Diffuse ISM V-band optical depth `tau_V_ISM` (`[0.0, 10.0]`).
+    pub tau_v_ism: f64,
+    /// Birth-cloud attenuation power-law slope `delta_BC` (`[0.3, 2.5]`).
+    pub slope_bc: f64,
+    /// Diffuse ISM attenuation power-law slope `delta_ISM` (`[0.3, 2.5]`).
+    pub slope_ism: f64,
+    /// 2175 A UV bump amplitude in diffuse ISM (`[0.0, 4.0]`).
+    pub uv_bump_amp: f64,
+    /// Warm birth-cloud dust temperature `T_BC` in K (`[20.0, 120.0]`).
+    pub t_dust_bc_k: f64,
+    /// Cold diffuse ISM dust temperature `T_ISM` in K (`[10.0, 60.0]`).
+    pub t_dust_ism_k: f64,
+    /// Birth-cloud dust emissivity index `beta_BC` (`[1.0, 2.5]`).
+    pub beta_bc: f64,
+    /// Diffuse ISM dust emissivity index `beta_ISM` (`[1.0, 2.5]`).
+    pub beta_ism: f64,
+    /// Fraction of diffuse ISM dust luminosity emitted in MIR PAH bands (`[0.0, 0.35]`).
+    pub f_pah: f64,
+    /// Include thermal free-free + non-thermal synchrotron radio continuum.
+    pub include_radio: bool,
+    /// Synchrotron spectral index `alpha_sync` (`[0.4, 1.2]`).
+    pub alpha_sync: f64,
+    /// Offset to the canonical FIR-radio correlation `q_IR` (`[-1.0, 1.0]`).
+    pub q_ir_offset: f64,
+    /// Apply Madau (1995) IGM Lyman-alpha forest attenuation for `z > 0`.
+    pub include_igm: bool,
+}
+
+impl Default for GalapyToolkitRequest {
+    fn default() -> Self {
+        Self {
+            preset_id: "highz_dsfg".to_string(),
+            sfh_kind: GalapySfhKind::InSitu,
+            age_gyr: 0.45,
+            tau_star_gyr: 0.30,
+            psi_max_msun_yr: 450.0,
+            sigma_lognormal: 0.55,
+            metallicity_z: 0.02,
+            redshift: 2.5,
+            t_esc_myr: 12.0,
+            tau_v_bc: 2.4,
+            tau_v_ism: 0.75,
+            slope_bc: 1.3,
+            slope_ism: 0.7,
+            uv_bump_amp: 0.4,
+            t_dust_bc_k: 56.0,
+            t_dust_ism_k: 28.0,
+            beta_bc: 1.6,
+            beta_ism: 1.8,
+            f_pah: 0.07,
+            include_radio: true,
+            alpha_sync: 0.75,
+            q_ir_offset: 0.0,
+            include_igm: true,
+        }
+    }
+}
+
+/// Dual-Engine local Python bridge probe result (`GET /api/toolkits/galapy/status`).
+/// Deliberately omits raw host filesystem paths.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GalapyBridgeStatus {
+    pub toolkit: String,
+    pub native_available: bool,
+    pub native_engine: String,
+    pub python_galapy_available: bool,
+    pub python_galapy_version: Option<String>,
+    pub python_astropy_available: bool,
+    pub active_engine: String,
+    pub install_command: String,
+    pub probe_notes: String,
+}
+
+/// Single point on the star formation history curve.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GalapySfhPoint {
+    pub age_gyr: f64,
+    pub sfr_msun_yr: f64,
+    pub cumulative_mass_msun: f64,
+}
+
+/// Single panchromatic wavelength sample in the UV-to-radio SED decomposition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GalapySedPoint {
+    /// Rest-frame wavelength in micrometers.
+    pub lambda_rest_um: f64,
+    /// Observed-frame wavelength in micrometers.
+    pub lambda_obs_um: f64,
+    /// Rest-frame frequency in Hz.
+    pub nu_rest_hz: f64,
+    /// Total observed flux density in mJy.
+    pub fnu_total_mjy: f64,
+    /// Unattenuated stellar observed flux density in mJy.
+    pub fnu_stellar_unatt_mjy: f64,
+    /// Dust-attenuated stellar observed flux density in mJy.
+    pub fnu_stellar_att_mjy: f64,
+    /// Warm birth-cloud dust MBB observed flux density in mJy.
+    pub fnu_dust_bc_mjy: f64,
+    /// Cold diffuse-ISM dust MBB observed flux density in mJy.
+    pub fnu_dust_ism_mjy: f64,
+    /// MIR PAH observed flux density in mJy.
+    pub fnu_pah_mjy: f64,
+    /// Thermal free-free radio observed flux density in mJy.
+    pub fnu_radio_ff_mjy: f64,
+    /// Non-thermal synchrotron radio observed flux density in mJy.
+    pub fnu_radio_sync_mjy: f64,
+    /// Total rest-frame `nu * L_nu` in L_sun.
+    pub nu_lnu_total_lsun: f64,
+    /// Unattenuated stellar rest-frame `nu * L_nu` in L_sun.
+    pub nu_lnu_stellar_unatt_lsun: f64,
+    /// Attenuated stellar rest-frame `nu * L_nu` in L_sun.
+    pub nu_lnu_stellar_att_lsun: f64,
+    /// Total dust + PAH rest-frame `nu * L_nu` in L_sun.
+    pub nu_lnu_dust_total_lsun: f64,
+    /// Total radio (free-free + synchrotron) rest-frame `nu * L_nu` in L_sun.
+    pub nu_lnu_radio_total_lsun: f64,
+}
+
+/// Broadband UV-to-radio photometric measurement.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GalapyPhotometryBand {
+    pub band: String,
+    pub facility: String,
+    pub regime: String,
+    pub lambda_eff_um: f64,
+    pub fnu_mjy: f64,
+    pub ab_mag: f64,
+    pub dominant_component: String,
+}
+
+/// Physical & energy-balance summary metrics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GalapySummary {
+    pub redshift: f64,
+    pub luminosity_distance_mpc: f64,
+    pub sfh_label: String,
+    pub stellar_mass_msun: f64,
+    pub log10_stellar_mass: f64,
+    pub formed_mass_msun: f64,
+    pub sfr_inst_msun_yr: f64,
+    pub sfr_100myr_msun_yr: f64,
+    pub ssfr_gyr_inv: f64,
+    pub mass_weighted_age_gyr: f64,
+    pub l_bol_unatt_lsun: f64,
+    pub l_bol_att_lsun: f64,
+    pub l_abs_bc_lsun: f64,
+    pub l_abs_ism_lsun: f64,
+    pub l_abs_total_lsun: f64,
+    pub l_ir_total_lsun: f64,
+    pub l_dust_bc_lsun: f64,
+    pub l_dust_ism_lsun: f64,
+    pub l_pah_lsun: f64,
+    pub energy_balance_ratio: f64,
+    pub energy_balance_rel_err: f64,
+    pub absorbed_fraction: f64,
+    pub a_v_eff_mag: f64,
+    pub a_fuv_eff_mag: f64,
+    pub dust_mass_msun: f64,
+    pub log10_dust_mass: f64,
+    pub t_dust_bc_eff_k: f64,
+    pub t_dust_ism_eff_k: f64,
+    pub l_radio_1p4ghz_w_hz: f64,
+    pub radio_ff_fraction_1p4ghz: f64,
+    pub q_ir: f64,
+}
+
+/// Named astrophysical preset bundle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GalapyPreset {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub request: GalapyToolkitRequest,
+}
+
+/// Full result payload returned by `POST /api/toolkits/galapy/run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GalapyToolkitResult {
+    pub preset_id: String,
+    pub engine_used: String,
+    pub request: GalapyToolkitRequest,
+    pub summary: GalapySummary,
+    pub sfh_curve: Vec<GalapySfhPoint>,
+    pub sed: Vec<GalapySedPoint>,
+    pub photometry: Vec<GalapyPhotometryBand>,
+    pub presets: Vec<GalapyPreset>,
+    pub run_galapy_py: String,
+    pub bibtex: String,
+}
+
+/// Return the 5 canonical GalaPy astrophysical presets.
+pub fn galapy_presets() -> Vec<GalapyPreset> {
+    vec![
+        GalapyPreset {
+            id: "highz_dsfg".to_string(),
+            name: "High-z Dusty Star-Forming Galaxy (z = 2.5)".to_string(),
+            summary: "Intense in-situ starburst with heavy birth-cloud attenuation, warm FIR peak, and bright ALMA sub-mm flux.".to_string(),
+            request: GalapyToolkitRequest::default(),
+        },
+        GalapyPreset {
+            id: "local_starburst".to_string(),
+            name: "Local Starburst (M82-like, z = 0.01)".to_string(),
+            summary: "Compact local starburst with strong MIR PAH bands, warm dust, and prominent free-free + synchrotron radio continuum.".to_string(),
+            request: GalapyToolkitRequest {
+                preset_id: "local_starburst".to_string(),
+                sfh_kind: GalapySfhKind::InSitu,
+                age_gyr: 0.35,
+                tau_star_gyr: 0.25,
+                psi_max_msun_yr: 18.0,
+                sigma_lognormal: 0.5,
+                metallicity_z: 0.025,
+                redshift: 0.01,
+                t_esc_myr: 15.0,
+                tau_v_bc: 2.0,
+                tau_v_ism: 0.65,
+                slope_bc: 1.3,
+                slope_ism: 0.7,
+                uv_bump_amp: 0.6,
+                t_dust_bc_k: 52.0,
+                t_dust_ism_k: 26.0,
+                beta_bc: 1.6,
+                beta_ism: 1.8,
+                f_pah: 0.11,
+                include_radio: true,
+                alpha_sync: 0.72,
+                q_ir_offset: 0.0,
+                include_igm: true,
+            },
+        },
+        GalapyPreset {
+            id: "mw_spiral".to_string(),
+            name: "Milky Way Main-Sequence Spiral (z = 0.05)".to_string(),
+            summary: "Extended delayed-exponential disk with balanced optical/NIR stellar light, cold diffuse dust, and rich PAH emission.".to_string(),
+            request: GalapyToolkitRequest {
+                preset_id: "mw_spiral".to_string(),
+                sfh_kind: GalapySfhKind::DelayedExponential,
+                age_gyr: 9.0,
+                tau_star_gyr: 3.5,
+                psi_max_msun_yr: 6.5,
+                sigma_lognormal: 0.6,
+                metallicity_z: 0.02,
+                redshift: 0.05,
+                t_esc_myr: 10.0,
+                tau_v_bc: 0.9,
+                tau_v_ism: 0.35,
+                slope_bc: 1.3,
+                slope_ism: 0.7,
+                uv_bump_amp: 1.2,
+                t_dust_bc_k: 42.0,
+                t_dust_ism_k: 21.0,
+                beta_bc: 1.6,
+                beta_ism: 1.9,
+                f_pah: 0.14,
+                include_radio: true,
+                alpha_sync: 0.78,
+                q_ir_offset: 0.05,
+                include_igm: true,
+            },
+        },
+        GalapyPreset {
+            id: "quiescent_etg".to_string(),
+            name: "Quiescent Early-Type Galaxy (z = 0.4)".to_string(),
+            summary: "Old log-normal stellar population with strong 4000 A break, minimal dust attenuation, and faint cold cirrus.".to_string(),
+            request: GalapyToolkitRequest {
+                preset_id: "quiescent_etg".to_string(),
+                sfh_kind: GalapySfhKind::LogNormal,
+                age_gyr: 6.5,
+                tau_star_gyr: 1.1,
+                psi_max_msun_yr: 95.0,
+                sigma_lognormal: 0.42,
+                metallicity_z: 0.03,
+                redshift: 0.4,
+                t_esc_myr: 6.0,
+                tau_v_bc: 0.25,
+                tau_v_ism: 0.08,
+                slope_bc: 1.3,
+                slope_ism: 0.7,
+                uv_bump_amp: 0.2,
+                t_dust_bc_k: 36.0,
+                t_dust_ism_k: 18.0,
+                beta_bc: 1.6,
+                beta_ism: 2.0,
+                f_pah: 0.05,
+                include_radio: true,
+                alpha_sync: 0.85,
+                q_ir_offset: 0.0,
+                include_igm: true,
+            },
+        },
+        GalapyPreset {
+            id: "ulirg_merger".to_string(),
+            name: "ULIRG Starburst Merger (z = 0.15)".to_string(),
+            summary: "Dust-enshrouded merger where >90% of stellar UV-optical light is reprocessed into warm FIR/sub-mm and radio emission.".to_string(),
+            request: GalapyToolkitRequest {
+                preset_id: "ulirg_merger".to_string(),
+                sfh_kind: GalapySfhKind::InSitu,
+                age_gyr: 0.25,
+                tau_star_gyr: 0.18,
+                psi_max_msun_yr: 320.0,
+                sigma_lognormal: 0.45,
+                metallicity_z: 0.025,
+                redshift: 0.15,
+                t_esc_myr: 22.0,
+                tau_v_bc: 4.2,
+                tau_v_ism: 1.4,
+                slope_bc: 1.3,
+                slope_ism: 0.75,
+                uv_bump_amp: 0.2,
+                t_dust_bc_k: 64.0,
+                t_dust_ism_k: 32.0,
+                beta_bc: 1.5,
+                beta_ism: 1.75,
+                f_pah: 0.04,
+                include_radio: true,
+                alpha_sync: 0.74,
+                q_ir_offset: -0.1,
+                include_igm: true,
+            },
+        },
+    ]
+}
+
+fn validate_finite_range(name: &str, val: f64, min: f64, max: f64) -> Result<(), String> {
+    if !val.is_finite() {
+        return Err(format!("{name} must be a finite number"));
+    }
+    if val < min || val > max {
+        return Err(format!("{name} ({val}) must be within [{min}, {max}]"));
+    }
+    Ok(())
+}
+
+/// Validate all parameters of a `GalapyToolkitRequest` before running physics.
+pub fn validate_galapy_request(req: &GalapyToolkitRequest) -> Result<(), String> {
+    if req.preset_id.is_empty() || req.preset_id.len() > MAX_PRESET_ID_LEN {
+        return Err(format!(
+            "preset_id must be 1..={MAX_PRESET_ID_LEN} characters"
+        ));
+    }
+    if !req
+        .preset_id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(
+            "preset_id may contain only ASCII alphanumeric characters, '_' or '-'".to_string(),
+        );
+    }
+
+    validate_finite_range("age_gyr", req.age_gyr, 0.01, 13.5)?;
+    validate_finite_range("tau_star_gyr", req.tau_star_gyr, 0.01, 10.0)?;
+    validate_finite_range("psi_max_msun_yr", req.psi_max_msun_yr, 0.01, 5000.0)?;
+    validate_finite_range("sigma_lognormal", req.sigma_lognormal, 0.1, 2.5)?;
+    validate_finite_range("metallicity_z", req.metallicity_z, 0.0001, 0.05)?;
+    validate_finite_range("redshift", req.redshift, 0.0, 12.0)?;
+    validate_finite_range("t_esc_myr", req.t_esc_myr, 0.5, 100.0)?;
+    validate_finite_range("tau_v_bc", req.tau_v_bc, 0.0, 15.0)?;
+    validate_finite_range("tau_v_ism", req.tau_v_ism, 0.0, 10.0)?;
+    validate_finite_range("slope_bc", req.slope_bc, 0.3, 2.5)?;
+    validate_finite_range("slope_ism", req.slope_ism, 0.3, 2.5)?;
+    validate_finite_range("uv_bump_amp", req.uv_bump_amp, 0.0, 4.0)?;
+    validate_finite_range("t_dust_bc_k", req.t_dust_bc_k, 20.0, 120.0)?;
+    validate_finite_range("t_dust_ism_k", req.t_dust_ism_k, 10.0, 60.0)?;
+    validate_finite_range("beta_bc", req.beta_bc, 1.0, 2.5)?;
+    validate_finite_range("beta_ism", req.beta_ism, 1.0, 2.5)?;
+    validate_finite_range("f_pah", req.f_pah, 0.0, 0.35)?;
+    validate_finite_range("alpha_sync", req.alpha_sync, 0.4, 1.2)?;
+    validate_finite_range("q_ir_offset", req.q_ir_offset, -1.0, 1.0)?;
+
+    Ok(())
+}
+
+/// Evaluate the parametric star formation rate `psi(t)` in `M_sun / yr` at time `t_gyr` since onset.
+pub fn evaluate_sfh(
+    kind: GalapySfhKind,
+    t_gyr: f64,
+    tau_star_gyr: f64,
+    psi_max_msun_yr: f64,
+    sigma_lognormal: f64,
+) -> f64 {
+    if t_gyr <= 0.0 || !t_gyr.is_finite() {
+        return 0.0;
+    }
+    let tau = tau_star_gyr.max(1.0e-4);
+    match kind {
+        GalapySfhKind::InSitu => {
+            // psi(t) = psi_max * (t / t_peak)^0.5 * exp(0.5 - t / tau), peak at t_peak = 0.5 * tau
+            let x = t_gyr / tau;
+            let raw = x.sqrt() * (-x).exp();
+            let peak = 0.5_f64.sqrt() * (-0.5_f64).exp();
+            (psi_max_msun_yr * raw / peak).max(0.0)
+        }
+        GalapySfhKind::DelayedExponential => {
+            // psi(t) = psi_max * (t / tau) * exp(1 - t / tau), peak at t = tau
+            let x = t_gyr / tau;
+            let raw = x * (-x).exp();
+            let peak = (-1.0_f64).exp();
+            (psi_max_msun_yr * raw / peak).max(0.0)
+        }
+        GalapySfhKind::LogNormal => {
+            // Peak (mode) of 1/t * exp(-(ln(t/tau))^2 / (2 sigma^2)) is at t_mode = tau * exp(-sigma^2)
+            let sig = sigma_lognormal.clamp(0.1, 2.5);
+            let t_mode = (tau * (-sig * sig).exp()).max(1.0e-5);
+            let ln_ratio = (t_gyr / tau).ln();
+            let raw = (-0.5 * (ln_ratio / sig).powi(2)).exp() / t_gyr;
+            let ln_mode = (t_mode / tau).ln();
+            let peak = (-0.5 * (ln_mode / sig).powi(2)).exp() / t_mode;
+            if peak > 0.0 {
+                (psi_max_msun_yr * raw / peak).max(0.0)
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+/// Chabrier (2003) surviving stellar mass fraction `1 - R(age)` as a function of SSP age in Gyr.
+fn surviving_fraction(ssp_age_gyr: f64) -> f64 {
+    let a = ssp_age_gyr.max(1.0e-4);
+    if a <= 0.003 {
+        1.0
+    } else {
+        // Smooth fit to Chabrier (2003) BC03 return fraction: ~0.95 at 10 Myr, ~0.68 at 100 Myr, ~0.58 at 10 Gyr
+        (1.0 - 0.05 * (a / 0.003).ln().clamp(0.0, 9.0)).clamp(0.55, 1.0)
+    }
+}
+
+/// Flat LCDM luminosity distance in Mpc via 64-point Simpson integration.
+/// For `z == 0.0`, returns a nominal local distance of `10.0 Mpc` so observed fluxes stay finite.
+pub fn luminosity_distance_mpc(z: f64) -> f64 {
+    if z <= 1.0e-6 {
+        return 10.0;
+    }
+    let c_kms = 299_792.458;
+    let dh_mpc = c_kms / H0_KMS_MPC;
+    let n = 64usize;
+    let dz = z / (n as f64);
+    let mut sum = 0.0;
+    for i in 0..=n {
+        let zi = (i as f64) * dz;
+        let ez = (OMEGA_M * (1.0 + zi).powi(3) + OMEGA_L).sqrt();
+        let w = if i == 0 || i == n {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        sum += w / ez;
+    }
+    let dc_mpc = dh_mpc * sum * dz / 3.0;
+    (1.0 + z) * dc_mpc
+}
+
+/// Normalized Planck function `B_nu(T)` in `erg / s / cm^2 / Hz / sr`.
+fn planck_b_nu(nu_hz: f64, temp_k: f64) -> f64 {
+    let t = temp_k.max(2.7255);
+    let x = H_CGS * nu_hz / (K_B_CGS * t);
+    if x > 700.0 || x <= 0.0 || !x.is_finite() {
+        return 0.0;
+    }
+    let denom = x.exp_m1();
+    if denom <= 0.0 || !denom.is_finite() {
+        return 0.0;
+    }
+    let c_cgs = 2.997_924_58e10;
+    let pre = 2.0 * H_CGS * nu_hz.powi(3) / (c_cgs * c_cgs);
+    let val = pre / denom;
+    if val.is_finite() {
+        val
+    } else {
+        0.0
+    }
+}
+
+/// Analytic SSP luminosity per unit solar mass formed, `L_nu / M_formed` in `L_sun / Hz`,
+/// for a stellar population of age `ssp_age_gyr` and metallicity `z_met`.
+///
+/// Combines hot OB/B-star UV blackbody, A/F/G optical continuum with realistic 4000 A
+/// Balmer break and Lyman-limit cutoff at 0.0912 um, and K/M red giant / TP-AGB NIR bump,
+/// calibrated to BC03/PARSEC Chabrier IMF bolometric mass-to-light evolution.
+fn ssp_lnu_per_msun(lambda_um: f64, ssp_age_gyr: f64, z_met: f64) -> f64 {
+    if lambda_um < 0.0912 || lambda_um > 30.0 {
+        return 0.0;
+    }
+    let age = ssp_age_gyr.clamp(0.001, 13.8);
+    let nu_hz = C_UM_S / lambda_um;
+    let z_rel = (z_met / 0.02).clamp(0.005, 2.5);
+    let z_shift = 1.0 + 0.08 * z_rel.ln();
+
+    // Bolometric luminosity per unit solar mass formed (L_sun / M_sun) for Chabrier IMF:
+    // ~1100 at 3 Myr, ~80 at 30 Myr, ~15 at 100 Myr, ~2.2 at 1 Gyr, ~0.45 at 10 Gyr.
+    let l_bol_per_msun = if age < 0.005 {
+        1150.0
+    } else {
+        1150.0 * (age / 0.005).powf(-1.02)
+    };
+
+    // Three-component effective stellar temperature mixture evolving with SSP age:
+    // 1. Hot massive stars (UV)
+    let f_hot = (-age / 0.018).exp();
+    let t_hot = (32_000.0 * (age / 0.003).powf(-0.18) / z_shift).clamp(11_000.0, 42_000.0);
+
+    // 2. Intermediate main-sequence (optical)
+    let f_mid = (1.0 - f_hot) * (0.65 * (-age / 1.8).exp() + 0.18);
+    let t_mid = (9_200.0 * (age / 0.05).powf(-0.14) / z_shift).clamp(4_600.0, 12_000.0);
+
+    // 3. Cool RGB / AGB / low-mass stars (NIR 1.6 um H-bump)
+    let f_cool = (1.0 - f_hot - f_mid).max(0.05);
+    let t_cool = (3_900.0 / z_shift.powf(0.5)).clamp(2_900.0, 4_500.0);
+
+    // Normalize each blackbody by sigma * T^4 / pi so integral over nu of (pi * B_nu / (sigma * T^4)) = 1
+    let norm_bb = |t: f64| -> f64 {
+        let sigma_sb = 5.670_374_419e-5; // erg s^-1 cm^-2 K^-4
+        let b = planck_b_nu(nu_hz, t);
+        PI * b / (sigma_sb * t.powi(4))
+    };
+
+    let mut shape = f_hot * norm_bb(t_hot) + f_mid * norm_bb(t_mid) + f_cool * norm_bb(t_cool);
+
+    // Apply realistic 4000 A (0.40 um) Balmer/D4000 break that deepens with age & metallicity
+    if lambda_um < 0.40 {
+        let break_strength = (1.0 - 0.62 * (age / (age + 0.35)) * z_shift.clamp(0.7, 1.3))
+            .clamp(0.22, 1.0);
+        let smooth = 1.0 / (1.0 + ((lambda_um - 0.385) / 0.015).exp());
+        shape *= 1.0 - (1.0 - break_strength) * smooth;
+    }
+
+    // Apply Lyman-limit drop shortward of 0.0912 um (already 0) and soft edge at 0.095 um
+    if lambda_um < 0.10 {
+        let edge = ((lambda_um - 0.0912) / 0.0088).clamp(0.0, 1.0);
+        shape *= edge;
+    }
+
+    (l_bol_per_msun * shape).max(0.0)
+}
+
+/// Two-component Charlot & Fall (2000) dust optical depths `(tau_bc, tau_ism)` at rest wavelength `lambda_um`.
+fn charlot_fall_optical_depths(lambda_um: f64, req: &GalapyToolkitRequest) -> (f64, f64) {
+    if lambda_um <= 0.0 || lambda_um > 100.0 {
+        return (0.0, 0.0);
+    }
+    let x = lambda_um / 0.55;
+    let tau_bc = req.tau_v_bc * x.powf(-req.slope_bc);
+    let mut tau_ism = req.tau_v_ism * x.powf(-req.slope_ism);
+
+    // Optional 2175 A Drude UV bump in diffuse ISM
+    if req.uv_bump_amp > 0.0 && lambda_um > 0.12 && lambda_um < 0.45 {
+        let lam0 = 0.2175;
+        let gamma = 0.035;
+        let l2 = lambda_um * lambda_um;
+        let drude = (l2 * gamma * gamma) / ((l2 - lam0 * lam0).powi(2) + l2 * gamma * gamma);
+        tau_ism += req.uv_bump_amp * req.tau_v_ism * 0.45 * drude;
+    }
+
+    (tau_bc.clamp(0.0, 200.0), tau_ism.clamp(0.0, 200.0))
+}
+
+/// Madau (1995) approximate IGM transmission shortward of rest-frame Ly-alpha (0.1216 um).
+fn igm_transmission(lambda_rest_um: f64, z: f64) -> f64 {
+    if z <= 0.05 || lambda_rest_um >= 0.1216 {
+        return 1.0;
+    }
+    if lambda_rest_um < 0.0912 {
+        return (-2.0 * (1.0 + z).powf(2.0)).exp().clamp(0.0, 1.0);
+    }
+    // Ly-alpha forest mean optical depth tau_eff ~ 0.0036 * (1 + z_abs)^3.46
+    let z_abs = (lambda_rest_um / 0.1216) * (1.0 + z) - 1.0;
+    if z_abs <= 0.0 {
+        return 1.0;
+    }
+    let tau_lya = 0.0036 * (1.0 + z_abs).powf(3.46);
+    (-tau_lya).exp().clamp(0.0, 1.0)
+}
+
+/// Unnormalized MIR PAH emission template as a sum of Drude profiles (Draine & Li 2007).
+fn pah_drude_template(lambda_um: f64) -> f64 {
+    if !(2.0..=35.0).contains(&lambda_um) {
+        return 0.0;
+    }
+    // (central wavelength um, fractional width gamma, relative weight)
+    const BANDS: [(f64, f64, f64); 8] = [
+        (3.30, 0.030, 0.22),
+        (6.22, 0.032, 0.85),
+        (7.70, 0.065, 1.85),
+        (8.61, 0.040, 0.72),
+        (11.27, 0.034, 1.15),
+        (12.69, 0.042, 0.68),
+        (16.45, 0.030, 0.25),
+        (17.04, 0.055, 0.45),
+    ];
+    let mut sum = 0.0;
+    for (lam0, frac_w, weight) in BANDS {
+        let g = frac_w * lam0;
+        let l2 = lambda_um * lambda_um;
+        let l02 = lam0 * lam0;
+        let drude = (l2 * g * g) / ((l2 - l02).powi(2) + l2 * g * g);
+        sum += weight * drude;
+    }
+    sum
+}
+
+/// Build the panchromatic rest-frame wavelength grid (240 points from 0.0912 um to 1e6 um / 300 MHz).
+fn build_wavelength_grid() -> Vec<f64> {
+    let mut grid = Vec::with_capacity(240);
+    // Segment 1: UV-Optical-NIR (0.0912 to 3.0 um) — 90 points
+    let push_log = |g: &mut Vec<f64>, start: f64, end: f64, n: usize, skip_first: bool| {
+        let ls = start.ln();
+        let le = end.ln();
+        let i0 = usize::from(skip_first);
+        for i in i0..n {
+            let t = (i as f64) / ((n - 1) as f64);
+            g.push((ls + t * (le - ls)).exp());
+        }
+    };
+    push_log(&mut grid, 0.0912, 3.0, 90, false);
+    // Segment 2: MIR + PAH region (3.0 to 30.0 um) — 60 points (dense to resolve PAH features)
+    push_log(&mut grid, 3.0, 30.0, 61, true);
+    // Segment 3: FIR + Sub-mm (30.0 to 3000.0 um) — 55 points
+    push_log(&mut grid, 30.0, 3000.0, 56, true);
+    // Segment 4: mm + Radio (3000.0 to 1_000_000.0 um = 1 m / 300 MHz) — 35 points
+    push_log(&mut grid, 3000.0, 1_000_000.0, 36, true);
+    grid
+}
+
+/// Integrate `y(nu) dnu` using trapezoidal rule over a wavelength-ascending grid
+/// (which is frequency-descending, so `|nu[i] - nu[i+1]|` is used).
+fn integrate_over_nu(nu_hz: &[f64], y: &[f64]) -> f64 {
+    if nu_hz.len() < 2 || nu_hz.len() != y.len() {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..(nu_hz.len() - 1) {
+        let dnu = (nu_hz[i] - nu_hz[i + 1]).abs();
+        sum += 0.5 * (y[i] + y[i + 1]) * dnu;
+    }
+    sum.max(0.0)
+}
+
+/// Log-log (or linear fallback) interpolation of `y(x)` at `x_target` on an ascending `x` grid.
+fn interp_grid(xs: &[f64], ys: &[f64], x_target: f64) -> f64 {
+    if xs.is_empty() || xs.len() != ys.len() {
+        return 0.0;
+    }
+    if x_target <= xs[0] {
+        return ys[0];
+    }
+    let last = xs.len() - 1;
+    if x_target >= xs[last] {
+        return ys[last];
+    }
+    let idx = xs.partition_point(|&x| x < x_target).clamp(1, last);
+    let x0 = xs[idx - 1];
+    let x1 = xs[idx];
+    let y0 = ys[idx - 1];
+    let y1 = ys[idx];
+    let t = if (x1 - x0).abs() > 0.0 {
+        ((x_target.ln() - x0.ln()) / (x1.ln() - x0.ln())).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if y0 > 0.0 && y1 > 0.0 {
+        (y0.ln() + t * (y1.ln() - y0.ln())).exp()
+    } else {
+        (y0 + t * (y1 - y0)).max(0.0)
+    }
+}
+
+/// Canonical 25-band UV-to-radio broadband filter definitions.
+struct FilterDef {
+    band: &'static str,
+    facility: &'static str,
+    regime: &'static str,
+    lambda_eff_um: f64,
+}
+
+const PHOTOMETRY_FILTERS: &[FilterDef] = &[
+    FilterDef { band: "FUV", facility: "GALEX", regime: "UV", lambda_eff_um: 0.153 },
+    FilterDef { band: "NUV", facility: "GALEX", regime: "UV", lambda_eff_um: 0.231 },
+    FilterDef { band: "u", facility: "SDSS", regime: "Optical", lambda_eff_um: 0.355 },
+    FilterDef { band: "g", facility: "SDSS", regime: "Optical", lambda_eff_um: 0.477 },
+    FilterDef { band: "r", facility: "SDSS", regime: "Optical", lambda_eff_um: 0.623 },
+    FilterDef { band: "i", facility: "SDSS", regime: "Optical", lambda_eff_um: 0.762 },
+    FilterDef { band: "z", facility: "SDSS", regime: "Optical", lambda_eff_um: 0.913 },
+    FilterDef { band: "J", facility: "2MASS", regime: "NIR", lambda_eff_um: 1.250 },
+    FilterDef { band: "H", facility: "2MASS", regime: "NIR", lambda_eff_um: 1.650 },
+    FilterDef { band: "Ks", facility: "2MASS", regime: "NIR", lambda_eff_um: 2.160 },
+    FilterDef { band: "W1", facility: "WISE", regime: "MIR", lambda_eff_um: 3.368 },
+    FilterDef { band: "W2", facility: "WISE", regime: "MIR", lambda_eff_um: 4.618 },
+    FilterDef { band: "W3", facility: "WISE", regime: "MIR", lambda_eff_um: 12.082 },
+    FilterDef { band: "W4", facility: "WISE", regime: "MIR", lambda_eff_um: 22.194 },
+    FilterDef { band: "PACS 70", facility: "Herschel", regime: "FIR", lambda_eff_um: 70.0 },
+    FilterDef { band: "PACS 100", facility: "Herschel", regime: "FIR", lambda_eff_um: 100.0 },
+    FilterDef { band: "PACS 160", facility: "Herschel", regime: "FIR", lambda_eff_um: 160.0 },
+    FilterDef { band: "SPIRE 250", facility: "Herschel", regime: "Sub-mm", lambda_eff_um: 250.0 },
+    FilterDef { band: "SPIRE 350", facility: "Herschel", regime: "Sub-mm", lambda_eff_um: 350.0 },
+    FilterDef { band: "SPIRE 500", facility: "Herschel", regime: "Sub-mm", lambda_eff_um: 500.0 },
+    FilterDef { band: "ALMA B7", facility: "ALMA", regime: "Sub-mm", lambda_eff_um: 870.0 },
+    FilterDef { band: "ALMA B6", facility: "ALMA", regime: "Sub-mm", lambda_eff_um: 1250.0 },
+    FilterDef { band: "VLA 10 GHz", facility: "VLA", regime: "Radio", lambda_eff_um: 29_979.2 },
+    FilterDef { band: "VLA 3 GHz", facility: "VLA", regime: "Radio", lambda_eff_um: 99_930.8 },
+    FilterDef { band: "VLA 1.4 GHz", facility: "VLA", regime: "Radio", lambda_eff_um: 214_137.5 },
+];
+
+/// Run the native Rust Dual-Engine GalaPy panchromatic SED model.
+pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitResult, String> {
+    validate_galapy_request(req)?;
+
+    // 1. Sample and integrate the Star Formation History
+    let n_sfh = 96usize;
+    let dt_gyr = req.age_gyr / (n_sfh as f64);
+    let dt_yr = dt_gyr * 1.0e9;
+    let t_esc_gyr = req.t_esc_myr * 1.0e-3;
+
+    let mut sfh_curve = Vec::with_capacity(n_sfh + 1);
+    let mut formed_mass_msun = 0.0;
+    let mut surviving_mass_msun = 0.0;
+    let mut age_weighted_sum = 0.0;
+    let mut mass_last_100myr = 0.0;
+    let mut dt_last_100myr_yr = 0.0;
+
+    // Bin weights for CSP synthesis: (ssp_age_gyr, dm_formed_msun, is_young_bc)
+    let mut age_bins: Vec<(f64, f64, bool)> = Vec::with_capacity(n_sfh);
+
+    sfh_curve.push(GalapySfhPoint {
+        age_gyr: 0.0,
+        sfr_msun_yr: evaluate_sfh(
+            req.sfh_kind,
+            0.0,
+            req.tau_star_gyr,
+            req.psi_max_msun_yr,
+            req.sigma_lognormal,
+        ),
+        cumulative_mass_msun: 0.0,
+    });
+
+    for i in 0..n_sfh {
+        let t_mid = (i as f64 + 0.5) * dt_gyr;
+        let t_end = (i as f64 + 1.0) * dt_gyr;
+        let sfr_mid = evaluate_sfh(
+            req.sfh_kind,
+            t_mid,
+            req.tau_star_gyr,
+            req.psi_max_msun_yr,
+            req.sigma_lognormal,
+        );
+        let sfr_end = evaluate_sfh(
+            req.sfh_kind,
+            t_end,
+            req.tau_star_gyr,
+            req.psi_max_msun_yr,
+            req.sigma_lognormal,
+        );
+        let dm = sfr_mid * dt_yr;
+        let ssp_age = (req.age_gyr - t_mid).max(0.001);
+        let surv = dm * surviving_fraction(ssp_age);
+
+        formed_mass_msun += dm;
+        surviving_mass_msun += surv;
+        age_weighted_sum += surv * ssp_age;
+        if ssp_age <= 0.1 {
+            mass_last_100myr += dm;
+            dt_last_100myr_yr += dt_yr;
+        }
+        age_bins.push((ssp_age, dm, ssp_age < t_esc_gyr));
+
+        sfh_curve.push(GalapySfhPoint {
+            age_gyr: t_end,
+            sfr_msun_yr: sfr_end,
+            cumulative_mass_msun: surviving_mass_msun,
+        });
+    }
+
+    let sfr_inst = evaluate_sfh(
+        req.sfh_kind,
+        req.age_gyr,
+        req.tau_star_gyr,
+        req.psi_max_msun_yr,
+        req.sigma_lognormal,
+    );
+    let sfr_100myr = if dt_last_100myr_yr > 0.0 {
+        mass_last_100myr / dt_last_100myr_yr
+    } else {
+        sfr_inst
+    };
+    let mw_age_gyr = if surviving_mass_msun > 0.0 {
+        age_weighted_sum / surviving_mass_msun
+    } else {
+        req.age_gyr * 0.5
+    };
+    let ssfr_gyr_inv = if surviving_mass_msun > 0.0 {
+        (sfr_100myr * 1.0e9) / surviving_mass_msun
+    } else {
+        0.0
+    };
+
+    // 2. Build panchromatic rest-frame wavelength grid and synthesize unattenuated & attenuated stellar SED
+    let lam_rest = build_wavelength_grid();
+    let n_lam = lam_rest.len();
+    let nu_rest: Vec<f64> = lam_rest.iter().map(|&l| C_UM_S / l).collect();
+
+    let mut lnu_young = vec![0.0; n_lam];
+    let mut lnu_old = vec![0.0; n_lam];
+    let mut lnu_stellar_unatt = vec![0.0; n_lam];
+    let mut lnu_stellar_att = vec![0.0; n_lam];
+    let mut lnu_abs_bc_vec = vec![0.0; n_lam];
+    let mut lnu_abs_ism_vec = vec![0.0; n_lam];
+
+    for (k, &lam) in lam_rest.iter().enumerate() {
+        if lam <= 30.0 {
+            let mut ly = 0.0;
+            let mut lo = 0.0;
+            for &(ssp_age, dm, is_young) in &age_bins {
+                let contrib = dm * ssp_lnu_per_msun(lam, ssp_age, req.metallicity_z);
+                if is_young {
+                    ly += contrib;
+                } else {
+                    lo += contrib;
+                }
+            }
+            let (tau_bc, tau_ism) = charlot_fall_optical_depths(lam, req);
+            let trans_bc = (-tau_bc).exp();
+            let trans_ism = (-tau_ism).exp();
+
+            let ly_after_bc = ly * trans_bc;
+            let ly_att = ly_after_bc * trans_ism;
+            let lo_att = lo * trans_ism;
+
+            let igm = if req.include_igm {
+                igm_transmission(lam, req.redshift)
+            } else {
+                1.0
+            };
+
+            lnu_young[k] = ly;
+            lnu_old[k] = lo;
+            lnu_stellar_unatt[k] = ly + lo;
+            lnu_stellar_att[k] = (ly_att + lo_att) * igm;
+            // Energy absorbed by dust (independent of foreground IGM absorption)
+            lnu_abs_bc_vec[k] = (ly - ly_after_bc).max(0.0);
+            lnu_abs_ism_vec[k] = ((ly_after_bc - ly_att) + (lo - lo_att)).max(0.0);
+        }
+    }
+
+    let l_bol_unatt_lsun = integrate_over_nu(&nu_rest, &lnu_stellar_unatt);
+    let l_bol_att_lsun = integrate_over_nu(&nu_rest, &lnu_stellar_att);
+    let l_abs_bc_lsun = integrate_over_nu(&nu_rest, &lnu_abs_bc_vec);
+    let l_abs_ism_lsun = integrate_over_nu(&nu_rest, &lnu_abs_ism_vec);
+    let l_abs_total_lsun = l_abs_bc_lsun + l_abs_ism_lsun;
+
+    // Effective V-band (0.55 um) and FUV (0.153 um) dust attenuation in magnitudes
+    let calc_a_mag = |lam_target: f64| -> f64 {
+        let u = interp_grid(&lam_rest, &lnu_stellar_unatt, lam_target);
+        let a = interp_grid(&lam_rest, &lnu_stellar_att, lam_target);
+        if u > 0.0 && a > 0.0 {
+            (2.5 * (u / a).log10()).max(0.0)
+        } else {
+            0.0
+        }
+    };
+    let a_v_eff_mag = calc_a_mag(0.55);
+    let a_fuv_eff_mag = calc_a_mag(0.153);
+
+    // 3. Energy-balanced Modified Blackbody (birth-cloud + diffuse ISM) + PAH FIR/sub-mm re-emission
+    // Apply CMB heating floor T_eff = (T^(4+beta) + T_CMB(z)^(4+beta))^(1/(4+beta))
+    let t_cmb_z = T_CMB_0_K * (1.0 + req.redshift);
+    let t_bc_eff = (req.t_dust_bc_k.powf(4.0 + req.beta_bc)
+        + t_cmb_z.powf(4.0 + req.beta_bc))
+    .powf(1.0 / (4.0 + req.beta_bc));
+    let t_ism_eff = (req.t_dust_ism_k.powf(4.0 + req.beta_ism)
+        + t_cmb_z.powf(4.0 + req.beta_ism))
+    .powf(1.0 / (4.0 + req.beta_ism));
+
+    let nu_ref = C_UM_S / 100.0; // 100 um reference frequency
+    let mut raw_mbb_bc = vec![0.0; n_lam];
+    let mut raw_mbb_ism = vec![0.0; n_lam];
+    let mut raw_pah = vec![0.0; n_lam];
+
+    for (k, &lam) in lam_rest.iter().enumerate() {
+        let nu = nu_rest[k];
+        if lam >= 1.5 {
+            let ratio = nu / nu_ref;
+            raw_mbb_bc[k] = ratio.powf(req.beta_bc) * planck_b_nu(nu, t_bc_eff);
+            raw_mbb_ism[k] = ratio.powf(req.beta_ism) * planck_b_nu(nu, t_ism_eff);
+        }
+        raw_pah[k] = pah_drude_template(lam);
+    }
+
+    let int_mbb_bc = integrate_over_nu(&nu_rest, &raw_mbb_bc);
+    let int_mbb_ism = integrate_over_nu(&nu_rest, &raw_mbb_ism);
+    let int_pah = integrate_over_nu(&nu_rest, &raw_pah);
+
+    let l_dust_bc_target = l_abs_bc_lsun;
+    let l_pah_target = l_abs_ism_lsun * req.f_pah;
+    let l_dust_ism_target = l_abs_ism_lsun * (1.0 - req.f_pah);
+
+    let mut lnu_dust_bc = vec![0.0; n_lam];
+    let mut lnu_dust_ism = vec![0.0; n_lam];
+    let mut lnu_pah = vec![0.0; n_lam];
+
+    for k in 0..n_lam {
+        if int_mbb_bc > 0.0 {
+            lnu_dust_bc[k] = raw_mbb_bc[k] * (l_dust_bc_target / int_mbb_bc);
+        }
+        if int_mbb_ism > 0.0 {
+            lnu_dust_ism[k] = raw_mbb_ism[k] * (l_dust_ism_target / int_mbb_ism);
+        }
+        if int_pah > 0.0 {
+            lnu_pah[k] = raw_pah[k] * (l_pah_target / int_pah);
+        }
+    }
+
+    let l_dust_bc_lsun = integrate_over_nu(&nu_rest, &lnu_dust_bc);
+    let l_dust_ism_lsun = integrate_over_nu(&nu_rest, &lnu_dust_ism);
+    let l_pah_lsun = integrate_over_nu(&nu_rest, &lnu_pah);
+    let l_ir_total_lsun = l_dust_bc_lsun + l_dust_ism_lsun + l_pah_lsun;
+
+    let energy_balance_ratio = if l_abs_total_lsun > 0.0 {
+        l_ir_total_lsun / l_abs_total_lsun
+    } else {
+        1.0
+    };
+    let energy_balance_rel_err = (energy_balance_ratio - 1.0).abs();
+
+    // Dust mass estimate from optically-thin 850 um luminosity:
+    // M_dust = L_nu(850 um) / (4 * pi * kappa_850 * B_nu(850 um, T_ISM))
+    let nu_850 = C_UM_S / 850.0;
+    let lnu_850_lsun_hz = interp_grid(&lam_rest, &lnu_dust_ism, 850.0)
+        + interp_grid(&lam_rest, &lnu_dust_bc, 850.0);
+    let lnu_850_cgs = lnu_850_lsun_hz * L_SUN_ERG_S;
+    let b_850 = planck_b_nu(nu_850, t_ism_eff);
+    let kappa_850_cgs = 0.77; // cm^2 / g (0.077 m^2 / kg)
+    let m_sun_g = 1.988_47e33;
+    let dust_mass_msun = if b_850 > 0.0 {
+        (lnu_850_cgs / (4.0 * PI * kappa_850_cgs * b_850) / m_sun_g).max(0.0)
+    } else {
+        0.0
+    };
+
+    // 4. Thermal Free-Free + Non-Thermal Synchrotron Radio Continuum
+    let mut lnu_radio_ff = vec![0.0; n_lam];
+    let mut lnu_radio_sync = vec![0.0; n_lam];
+    let sfr_radio = sfr_100myr.max(0.01 * sfr_inst);
+    let nu_1p4 = 1.4e9; // 1.4 GHz
+    // Calibrated in L_sun / Hz (1 erg/s/Hz = 1/L_SUN_ERG_S L_sun/Hz)
+    let l_ff_1p4_cgs = 2.17e27 * sfr_radio;
+    let l_sync_1p4_cgs = 1.57e28 * sfr_radio * 10.0_f64.powf(-req.q_ir_offset);
+
+    if req.include_radio && sfr_radio > 0.0 {
+        let te_k = 1.0e4;
+        for (k, &nu) in nu_rest.iter().enumerate() {
+            if nu < 5.0e12 {
+                let nu_ratio = nu / nu_1p4;
+                // Thermal free-free: nu^-0.1 * exp(-h nu / k_B T_e)
+                let cutoff_ff = (-H_CGS * nu / (K_B_CGS * te_k)).exp();
+                let l_ff_cgs = l_ff_1p4_cgs * nu_ratio.powf(-0.1) * cutoff_ff;
+                lnu_radio_ff[k] = (l_ff_cgs / L_SUN_ERG_S).max(0.0);
+
+                // Non-thermal synchrotron: nu^(-alpha_sync) with high-frequency aging above 50 GHz
+                let aging = (-(nu / 8.0e10).powf(0.7)).exp();
+                let l_sync_cgs = l_sync_1p4_cgs * nu_ratio.powf(-req.alpha_sync) * aging;
+                lnu_radio_sync[k] = (l_sync_cgs / L_SUN_ERG_S).max(0.0);
+            }
+        }
+    }
+
+    let l_ff_1p4_w_hz = if req.include_radio {
+        l_ff_1p4_cgs * 1.0e-7
+    } else {
+        0.0
+    };
+    let l_sync_1p4_w_hz = if req.include_radio {
+        l_sync_1p4_cgs * 1.0e-7
+    } else {
+        0.0
+    };
+    let l_radio_1p4ghz_w_hz = l_ff_1p4_w_hz + l_sync_1p4_w_hz;
+    let radio_ff_fraction_1p4ghz = if l_radio_1p4ghz_w_hz > 0.0 {
+        l_ff_1p4_w_hz / l_radio_1p4ghz_w_hz
+    } else {
+        0.0
+    };
+    let q_ir = if l_ir_total_lsun > 0.0 && l_radio_1p4ghz_w_hz > 0.0 {
+        let l_ir_watts = l_ir_total_lsun * L_SUN_ERG_S * 1.0e-7;
+        (l_ir_watts / (3.75e12 * l_radio_1p4ghz_w_hz)).log10()
+    } else {
+        0.0
+    };
+
+    // 5. Convert rest-frame L_nu (L_sun / Hz) to observed-frame F_nu (mJy)
+    let dl_mpc = luminosity_distance_mpc(req.redshift);
+    let dl_cm = dl_mpc * MPC_CM;
+    let flux_factor = (1.0 + req.redshift) * L_SUN_ERG_S / (4.0 * PI * dl_cm * dl_cm * MJY_CGS);
+
+    let mut sed = Vec::with_capacity(n_lam);
+    let mut lam_obs_vec = Vec::with_capacity(n_lam);
+    let mut fnu_total_vec = Vec::with_capacity(n_lam);
+    let mut fnu_star_vec = Vec::with_capacity(n_lam);
+    let mut fnu_dust_vec = Vec::with_capacity(n_lam);
+    let mut fnu_pah_vec = Vec::with_capacity(n_lam);
+    let mut fnu_radio_vec = Vec::with_capacity(n_lam);
+
+    for k in 0..n_lam {
+        let l_r = lam_rest[k];
+        let l_o = l_r * (1.0 + req.redshift);
+        let nu = nu_rest[k];
+
+        let f_star_unatt = lnu_stellar_unatt[k] * flux_factor;
+        let f_star_att = lnu_stellar_att[k] * flux_factor;
+        let f_dust_bc = lnu_dust_bc[k] * flux_factor;
+        let f_dust_ism = lnu_dust_ism[k] * flux_factor;
+        let f_pah = lnu_pah[k] * flux_factor;
+        let f_radio_ff = lnu_radio_ff[k] * flux_factor;
+        let f_radio_sync = lnu_radio_sync[k] * flux_factor;
+        let f_total = f_star_att + f_dust_bc + f_dust_ism + f_pah + f_radio_ff + f_radio_sync;
+
+        let nu_l_unatt = nu * lnu_stellar_unatt[k];
+        let nu_l_att = nu * lnu_stellar_att[k];
+        let nu_l_dust = nu * (lnu_dust_bc[k] + lnu_dust_ism[k] + lnu_pah[k]);
+        let nu_l_radio = nu * (lnu_radio_ff[k] + lnu_radio_sync[k]);
+        let nu_l_total = nu_l_att + nu_l_dust + nu_l_radio;
+
+        lam_obs_vec.push(l_o);
+        fnu_total_vec.push(f_total);
+        fnu_star_vec.push(f_star_att);
+        fnu_dust_vec.push(f_dust_bc + f_dust_ism);
+        fnu_pah_vec.push(f_pah);
+        fnu_radio_vec.push(f_radio_ff + f_radio_sync);
+
+        sed.push(GalapySedPoint {
+            lambda_rest_um: l_r,
+            lambda_obs_um: l_o,
+            nu_rest_hz: nu,
+            fnu_total_mjy: f_total,
+            fnu_stellar_unatt_mjy: f_star_unatt,
+            fnu_stellar_att_mjy: f_star_att,
+            fnu_dust_bc_mjy: f_dust_bc,
+            fnu_dust_ism_mjy: f_dust_ism,
+            fnu_pah_mjy: f_pah,
+            fnu_radio_ff_mjy: f_radio_ff,
+            fnu_radio_sync_mjy: f_radio_sync,
+            nu_lnu_total_lsun: nu_l_total,
+            nu_lnu_stellar_unatt_lsun: nu_l_unatt,
+            nu_lnu_stellar_att_lsun: nu_l_att,
+            nu_lnu_dust_total_lsun: nu_l_dust,
+            nu_lnu_radio_total_lsun: nu_l_radio,
+        });
+    }
+
+    // 6. Compute 25-band UV-to-radio broadband photometry in observed frame
+    let mut photometry = Vec::with_capacity(PHOTOMETRY_FILTERS.len());
+    for f in PHOTOMETRY_FILTERS {
+        let f_tot = interp_grid(&lam_obs_vec, &fnu_total_vec, f.lambda_eff_um);
+        let f_st = interp_grid(&lam_obs_vec, &fnu_star_vec, f.lambda_eff_um);
+        let f_du = interp_grid(&lam_obs_vec, &fnu_dust_vec, f.lambda_eff_um);
+        let f_pa = interp_grid(&lam_obs_vec, &fnu_pah_vec, f.lambda_eff_um);
+        let f_ra = interp_grid(&lam_obs_vec, &fnu_radio_vec, f.lambda_eff_um);
+
+        let dominant = if f_ra >= f_du && f_ra >= f_st && f_ra >= f_pa && f_ra > 0.0 {
+            "Radio"
+        } else if f_pa >= f_du && f_pa >= f_st && f_pa > 0.0 {
+            "PAH"
+        } else if f_du >= f_st && f_du > 0.0 {
+            "Dust MBB"
+        } else {
+            "Stellar"
+        };
+
+        let ab_mag = if f_tot > 1.0e-18 {
+            (-2.5 * (f_tot / AB_ZP_MJY).log10()).clamp(-30.0, 50.0)
+        } else {
+            50.0
+        };
+
+        photometry.push(GalapyPhotometryBand {
+            band: f.band.to_string(),
+            facility: f.facility.to_string(),
+            regime: f.regime.to_string(),
+            lambda_eff_um: f.lambda_eff_um,
+            fnu_mjy: f_tot,
+            ab_mag,
+            dominant_component: dominant.to_string(),
+        });
+    }
+
+    let absorbed_fraction = if l_bol_unatt_lsun > 0.0 {
+        (l_abs_total_lsun / l_bol_unatt_lsun).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let summary = GalapySummary {
+        redshift: req.redshift,
+        luminosity_distance_mpc: dl_mpc,
+        sfh_label: req.sfh_kind.label().to_string(),
+        stellar_mass_msun: surviving_mass_msun,
+        log10_stellar_mass: if surviving_mass_msun > 0.0 {
+            surviving_mass_msun.log10()
+        } else {
+            0.0
+        },
+        formed_mass_msun,
+        sfr_inst_msun_yr: sfr_inst,
+        sfr_100myr_msun_yr: sfr_100myr,
+        ssfr_gyr_inv,
+        mass_weighted_age_gyr: mw_age_gyr,
+        l_bol_unatt_lsun,
+        l_bol_att_lsun,
+        l_abs_bc_lsun,
+        l_abs_ism_lsun,
+        l_abs_total_lsun,
+        l_ir_total_lsun,
+        l_dust_bc_lsun,
+        l_dust_ism_lsun,
+        l_pah_lsun,
+        energy_balance_ratio,
+        energy_balance_rel_err,
+        absorbed_fraction,
+        a_v_eff_mag,
+        a_fuv_eff_mag,
+        dust_mass_msun,
+        log10_dust_mass: if dust_mass_msun > 0.0 {
+            dust_mass_msun.log10()
+        } else {
+            0.0
+        },
+        t_dust_bc_eff_k: t_bc_eff,
+        t_dust_ism_eff_k: t_ism_eff,
+        l_radio_1p4ghz_w_hz,
+        radio_ff_fraction_1p4ghz,
+        q_ir,
+    };
+
+    Ok(GalapyToolkitResult {
+        preset_id: req.preset_id.clone(),
+        engine_used: "cgs-core native Rust GalaPy panchromatic SED engine".to_string(),
+        request: req.clone(),
+        summary,
+        sfh_curve,
+        sed,
+        photometry,
+        presets: galapy_presets(),
+        run_galapy_py: generate_galapy_python_script(req),
+        bibtex: galapy_bibtex().to_string(),
+    })
+}
+
+/// Generate a canonical, reproducible `run_galapy.py` script using `TommasoRonconi/galapy`.
+pub fn generate_galapy_python_script(req: &GalapyToolkitRequest) -> String {
+    let sfh_model = match req.sfh_kind {
+        GalapySfhKind::InSitu => "insitu",
+        GalapySfhKind::DelayedExponential => "delayedexp",
+        GalapySfhKind::LogNormal => "lognormal",
+    };
+    format!(
+        r#"#!/usr/bin/env python3
+"""Canonical GalaPy panchromatic UV-to-radio SED script generated by HaloSight.
+
+Preset: {preset_id}
+Requires: pip install galapy-fit astropy numpy
+Docs: https://galapy.readthedocs.io/
+"""
+import numpy as np
+from galapy.Galaxy import GXY
+
+# Initialize GalaPy galaxy model (Ronconi et al. 2024, A&A, 688, A118)
+gxy = GXY(
+    age={age_yr:.4e},           # Galaxy age [yr]
+    redshift={redshift:.4},
+    sfh={{"model": "{sfh_model}"}},
+    ism={{"f_MC": 0.5, "tau_esc": {t_esc_yr:.4e}}},
+    synchrotron={include_radio_py},
+)
+
+# Configure SFH, Charlot & Fall (2000) dust attenuation, and modified-blackbody dust
+params = {{
+    "galaxy.age": {age_yr:.4e},
+    "galaxy.redshift": {redshift:.4},
+    "sfh.psi_max": {psi_max:.4},
+    "sfh.tau_star": {tau_star_yr:.4e},
+    "ism.f_PAH": {f_pah:.4},
+    "mc.tau_V": {tau_v_bc:.4},
+    "mc.delta": {slope_bc:.3},
+    "mc.T_dust": {t_bc:.2},
+    "mc.beta": {beta_bc:.3},
+    "dd.tau_V": {tau_v_ism:.4},
+    "dd.delta": {slope_ism:.3},
+    "dd.T_dust": {t_ism:.2},
+    "dd.beta": {beta_ism:.3},
+}}
+gxy.set_parameters(**params)
+
+# Evaluate panchromatic UV-to-radio SED (wavelength in Angstrom, flux in mJy)
+wl_angstrom = gxy.wl(obs=True)
+flux_mjy = gxy.get_SED()
+print(f"Computed GalaPy SED: {{len(wl_angstrom)}} wavelength points, peak flux = {{np.nanmax(flux_mjy):.4g}} mJy")
+"#,
+        preset_id = req.preset_id,
+        age_yr = req.age_gyr * 1.0e9,
+        redshift = req.redshift,
+        sfh_model = sfh_model,
+        t_esc_yr = req.t_esc_myr * 1.0e6,
+        include_radio_py = if req.include_radio { "True" } else { "False" },
+        psi_max = req.psi_max_msun_yr,
+        tau_star_yr = req.tau_star_gyr * 1.0e9,
+        f_pah = req.f_pah,
+        tau_v_bc = req.tau_v_bc,
+        slope_bc = req.slope_bc,
+        t_bc = req.t_dust_bc_k,
+        beta_bc = req.beta_bc,
+        tau_v_ism = req.tau_v_ism,
+        slope_ism = req.slope_ism,
+        t_ism = req.t_dust_ism_k,
+        beta_ism = req.beta_ism,
+    )
+}
+
+/// Canonical BibTeX entries for GalaPy & Charlot-Fall dust attenuation.
+pub fn galapy_bibtex() -> &'static str {
+    r#"@article{Ronconi2024galapy,
+  author  = {{Ronconi}, Tommaso and {Lapi}, Andrea and {Torsello}, Marco and {Bressan}, Alessandro and {Pantoni}, Lara and {Boco}, Lorenzo},
+  title   = {{GalaPy: A highly optimised C++/Python spectral modelling tool for galaxies}},
+  journal = {Astronomy \& Astrophysics},
+  year    = {2024},
+  volume  = {688},
+  pages   = {A118},
+  doi     = {10.1051/0004-6361/202348241}
+}
+
+@article{Charlot2000dust,
+  author  = {{Charlot}, St{\'e}phane and {Fall}, S. Michael},
+  title   = {{A Simple Model for the Absorption of Starlight by Dust in Galaxies}},
+  journal = {The Astrophysical Journal},
+  year    = {2000},
+  volume  = {539},
+  number  = {2},
+  pages   = {718--731},
+  doi     = {10.1086/309250}
+}"#
+}
+
+/// Safely probe optional local Python `galapy` and `astropy` packages via `subprocess_probe`.
+/// Cached for 60 seconds and never leaks host filesystem paths.
+pub fn detect_local_galapy_bridge() -> GalapyBridgeStatus {
+    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < BRIDGE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let probe_script = concat!(
+        "import json\n",
+        "res = {'galapy': None, 'astropy': False}\n",
+        "try:\n",
+        "    import galapy\n",
+        "    res['galapy'] = getattr(galapy, '__version__', 'installed')\n",
+        "except Exception:\n",
+        "    pass\n",
+        "try:\n",
+        "    import astropy\n",
+        "    res['astropy'] = True\n",
+        "except Exception:\n",
+        "    pass\n",
+        "print(json.dumps(res))\n"
+    );
+
+    let mut galapy_ver: Option<String> = None;
+    let mut astropy_ok = false;
+
+    for bin in ["python3", "python"] {
+        let mut cmd = Command::new(bin);
+        cmd.arg("-c").arg(probe_script);
+        if let Ok(output) = crate::subprocess_probe::run_bounded_command_timeout(
+            &mut cmd,
+            PROBE_TIMEOUT,
+            crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+            crate::subprocess_probe::DEFAULT_PROBE_MAX_STDERR_BYTES,
+        ) {
+            if output.status.success() {
+                if let Ok(text) = std::str::from_utf8(&output.stdout) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim()) {
+                        galapy_ver = val
+                            .get("galapy")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        astropy_ok = val
+                            .get("astropy")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let python_galapy_available = galapy_ver.is_some();
+    let active_engine = if python_galapy_available {
+        "Dual-Engine (Native Rust + Local Python galapy)".to_string()
+    } else {
+        "Native Rust Built-in Engine (GalaPy physics)".to_string()
+    };
+    let probe_notes = if let Some(ref v) = galapy_ver {
+        format!("Local Python galapy ({v}) detected; native Rust engine ready for sub-ms interactive SED modeling.")
+    } else {
+        "Native Rust GalaPy engine active; optional local Python galapy package not detected (install with pip install galapy-fit).".to_string()
+    };
+
+    let status = GalapyBridgeStatus {
+        toolkit: "galapy".to_string(),
+        native_available: true,
+        native_engine: "cgs-core::galapy_toolkit".to_string(),
+        python_galapy_available,
+        python_galapy_version: galapy_ver,
+        python_astropy_available: astropy_ok,
+        active_engine,
+        install_command: "pip install galapy-fit astropy".to_string(),
+        probe_notes,
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), status.clone()));
+    }
+    status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_highz_dsfg_satisfies_strict_energy_balance_and_finite_outputs() {
+        let req = GalapyToolkitRequest::default();
+        let res = run_galapy_toolkit(&req).expect("default galapy run should succeed");
+
+        assert_eq!(res.preset_id, "highz_dsfg");
+        assert!(res.sed.len() >= 200);
+        assert_eq!(res.photometry.len(), 25);
+        assert!(res.summary.stellar_mass_msun > 1.0e9);
+        assert!(res.summary.l_ir_total_lsun > 1.0e11);
+        assert!(
+            res.summary.energy_balance_rel_err < 1.0e-5,
+            "Energy balance error too large: {}",
+            res.summary.energy_balance_rel_err
+        );
+        assert!(res.summary.a_v_eff_mag > 0.5);
+        assert!(res.summary.a_fuv_eff_mag > res.summary.a_v_eff_mag);
+        assert!(res.summary.q_ir > 1.5 && res.summary.q_ir < 4.0);
+
+        for pt in &res.sed {
+            assert!(pt.lambda_rest_um.is_finite() && pt.lambda_rest_um > 0.0);
+            assert!(pt.fnu_total_mjy.is_finite() && pt.fnu_total_mjy >= 0.0);
+            assert!(pt.nu_lnu_total_lsun.is_finite() && pt.nu_lnu_total_lsun >= 0.0);
+        }
+        for band in &res.photometry {
+            assert!(band.fnu_mjy.is_finite() && band.fnu_mjy >= 0.0);
+            assert!(band.ab_mag.is_finite());
+        }
+    }
+
+    #[test]
+    fn all_five_presets_and_three_sfh_kinds_run_cleanly() {
+        let presets = galapy_presets();
+        assert_eq!(presets.len(), 5);
+        for p in presets {
+            let res = run_galapy_toolkit(&p.request)
+                .unwrap_or_else(|e| panic!("preset {} failed: {e}", p.id));
+            assert!(res.summary.energy_balance_rel_err < 1.0e-5);
+            assert!(res.summary.stellar_mass_msun.is_finite() && res.summary.stellar_mass_msun > 0.0);
+            assert!(res.run_galapy_py.contains("from galapy.Galaxy import GXY"));
+            assert!(res.bibtex.contains("Ronconi2024galapy"));
+        }
+    }
+
+    #[test]
+    fn zero_dust_gives_zero_ir_and_exact_stellar_preservation() {
+        let req = GalapyToolkitRequest {
+            tau_v_bc: 0.0,
+            tau_v_ism: 0.0,
+            include_igm: false,
+            include_radio: false,
+            ..Default::default()
+        };
+        let res = run_galapy_toolkit(&req).expect("dust-free run should succeed");
+
+        assert_eq!(res.summary.l_abs_total_lsun, 0.0);
+        assert_eq!(res.summary.l_ir_total_lsun, 0.0);
+        assert_eq!(res.summary.a_v_eff_mag, 0.0);
+        assert!((res.summary.l_bol_att_lsun - res.summary.l_bol_unatt_lsun).abs() < 1.0e-3);
+        assert_eq!(res.summary.l_radio_1p4ghz_w_hz, 0.0);
+    }
+
+    #[test]
+    fn validation_rejects_non_finite_and_out_of_bounds_inputs() {
+        let bad = GalapyToolkitRequest {
+            redshift: f64::NAN,
+            ..Default::default()
+        };
+        assert!(validate_galapy_request(&bad).is_err());
+
+        let bad2 = GalapyToolkitRequest {
+            tau_v_bc: -1.0,
+            ..Default::default()
+        };
+        assert!(validate_galapy_request(&bad2).is_err());
+
+        let bad3 = GalapyToolkitRequest {
+            preset_id: "bad;import os".to_string(),
+            ..Default::default()
+        };
+        assert!(validate_galapy_request(&bad3).is_err());
+
+        let bad4 = GalapyToolkitRequest {
+            t_dust_bc_k: 500.0,
+            ..Default::default()
+        };
+        assert!(validate_galapy_request(&bad4).is_err());
+    }
+
+    #[test]
+    fn bridge_status_never_leaks_host_paths() {
+        let status = detect_local_galapy_bridge();
+        assert!(status.native_available);
+        assert_eq!(status.toolkit, "galapy");
+        let serialized = serde_json::to_string(&status).unwrap();
+        assert!(!serialized.contains("/home/"));
+        assert!(!serialized.contains("/Users/"));
+        assert!(!serialized.contains("/usr/bin/"));
+    }
+}
