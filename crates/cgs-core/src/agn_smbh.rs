@@ -2765,8 +2765,9 @@ mod tests {
         let res_z0 = compute_agn_scaling_and_feedback(Some(&make_snap(0.0)), &req);
         let res_z2 = compute_agn_scaling_and_feedback(Some(&make_snap(2.0)), &req);
 
-        // Planck15 E^2(z) = Omega_m * (1+z)^3 + Omega_Lambda
-        let ez2_z2 = 0.3089 * 3.0_f64.powi(3) + 0.6911;
+        // Canonical Planck 2018 E^2(z) = Omega_m * (1+z)^3 + Omega_Lambda
+        let ez2_z2 =
+            crate::cosmology::PLANCK18_OMEGA_M * 3.0_f64.powi(3) + crate::cosmology::PLANCK18_OMEGA_L;
         let m_ratio = 10.0_f64.powf(res_z2.log_m_halo - res_z0.log_m_halo);
         assert!(
             ((m_ratio - ez2_z2) / ez2_z2).abs() < 1e-4,

@@ -26,12 +26,12 @@ use std::fmt::Write as FmtWrite;
 pub const C_KMS: f64 = 299_792.458;
 /// Arcseconds per radian (`180 * 3600 / pi`).
 pub const ARCSEC_PER_RAD: f64 = 206_264.806_247_096_36;
-/// Planck 2018 Hubble constant $H_0$ [km s^-1 Mpc^-1] (TT,TE,EE+lowE+lensing+BAO).
-pub const PLANCK18_H0: f64 = 67.66;
-/// Planck 2018 matter density parameter $\Omega_m$.
-pub const PLANCK18_OMEGA_M: f64 = 0.3111;
-/// Planck 2018 dark energy density parameter $\Omega_\Lambda$ (flat $\Lambda$CDM).
-pub const PLANCK18_OMEGA_LAMBDA: f64 = 0.6889;
+/// Canonical Planck 2018 Hubble constant $H_0$ [km s^-1 Mpc^-1] (Planck Collaboration VI 2020, Table 2).
+pub const PLANCK18_H0: f64 = crate::cosmology::PLANCK18_H0_KMS_MPC;
+/// Canonical Planck 2018 matter density parameter $\Omega_m$.
+pub const PLANCK18_OMEGA_M: f64 = crate::cosmology::PLANCK18_OMEGA_M;
+/// Canonical Planck 2018 dark energy density parameter $\Omega_\Lambda$ (flat $\Lambda$CDM).
+pub const PLANCK18_OMEGA_LAMBDA: f64 = crate::cosmology::PLANCK18_OMEGA_L;
 /// Gaussian-consistent MAD-to-RMS scale factor (`1 / Phi^{-1}(0.75)`).
 pub const MAD_TO_RMS: f64 = 1.4826;
 

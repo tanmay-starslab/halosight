@@ -275,19 +275,30 @@ export function pixelToSky(wcs: WcsParams, x: number, y: number): SkyCoord | nul
   const xiDeg = cd11 * dx + cd12 * dy;
   const etaDeg = cd21 * dx + cd22 * dy;
 
-  if (wcs.projection === 'CAR') {
-    const decDeg = wcs.crval2 + etaDeg;
-    if (decDeg < -90 - 1e-9 || decDeg > 90 + 1e-9) return null;
-    const raDeg = wrapRaDeg(wcs.crval1 + xiDeg);
-    return { raDeg, decDeg: Math.max(-90, Math.min(90, decDeg)) };
-  }
-
   const a0 = wcs.crval1 * DEG2RAD;
   const d0 = wcs.crval2 * DEG2RAD;
   const xi = xiDeg * DEG2RAD;
   const eta = etaDeg * DEG2RAD;
   const sinD0 = Math.sin(d0);
   const cosD0 = Math.cos(d0);
+
+  if (wcs.projection === 'CAR') {
+    if (etaDeg < -90 - 1e-9 || etaDeg > 90 + 1e-9) return null;
+    if (xiDeg < -180 - 1e-9 || xiDeg > 180 + 1e-9) return null;
+    // Spherical Euler rotation from native cylindrical (phi=xi, theta=eta) centered at (0, 0)
+    // to equatorial (ra0, dec0) per Calabretta & Greisen (2002) Sec. 5.2.3.
+    const sinTheta = Math.sin(eta);
+    const cosTheta = Math.cos(eta);
+    const sinPhi = Math.sin(xi);
+    const cosPhi = Math.cos(xi);
+    const sinDec = Math.max(-1, Math.min(1, sinTheta * cosD0 + cosTheta * sinD0 * cosPhi));
+    const dec = Math.asin(sinDec);
+    const ra = a0 + Math.atan2(cosTheta * sinPhi, cosTheta * cosD0 * cosPhi - sinTheta * sinD0);
+    return {
+      raDeg: wrapRaDeg(ra * RAD2DEG),
+      decDeg: dec * RAD2DEG,
+    };
+  }
 
   if (wcs.projection === 'TAN') {
     const denom = cosD0 - eta * sinD0;
@@ -330,34 +341,35 @@ export function skyToPixel(wcs: WcsParams, raDeg: number, decDeg: number): Pixel
   let xiDeg: number;
   let etaDeg: number;
 
-  if (wcs.projection === 'CAR') {
-    xiDeg = wrapDeltaDeg(raDeg - wcs.crval1);
-    etaDeg = decDeg - wcs.crval2;
-  } else {
-    const a0 = wcs.crval1 * DEG2RAD;
-    const d0 = wcs.crval2 * DEG2RAD;
-    const a = raDeg * DEG2RAD;
-    const d = decDeg * DEG2RAD;
-    const da = a - a0;
-    const sinD = Math.sin(d);
-    const cosD = Math.cos(d);
-    const sinD0 = Math.sin(d0);
-    const cosD0 = Math.cos(d0);
-    const cosDa = Math.cos(da);
-    const sinDa = Math.sin(da);
-    const cosc = sinD * sinD0 + cosD * cosD0 * cosDa;
+  const a0 = wcs.crval1 * DEG2RAD;
+  const d0 = wcs.crval2 * DEG2RAD;
+  const a = raDeg * DEG2RAD;
+  const d = decDeg * DEG2RAD;
+  const da = a - a0;
+  const sinD = Math.sin(d);
+  const cosD = Math.cos(d);
+  const sinD0 = Math.sin(d0);
+  const cosD0 = Math.cos(d0);
+  const cosDa = Math.cos(da);
+  const sinDa = Math.sin(da);
+  const cosc = sinD * sinD0 + cosD * cosD0 * cosDa;
 
-    if (wcs.projection === 'TAN') {
-      if (cosc <= 1e-12) return null;
-      xiDeg = ((cosD * sinDa) / cosc) * RAD2DEG;
-      etaDeg = ((sinD * cosD0 - cosD * sinD0 * cosDa) / cosc) * RAD2DEG;
-    } else if (wcs.projection === 'SIN') {
-      if (cosc < -1e-12) return null;
-      xiDeg = cosD * sinDa * RAD2DEG;
-      etaDeg = (sinD * cosD0 - cosD * sinD0 * cosDa) * RAD2DEG;
-    } else {
-      return null;
-    }
+  if (wcs.projection === 'CAR') {
+    const sinTheta = Math.max(-1, Math.min(1, sinD * cosD0 - cosD * sinD0 * cosDa));
+    const theta = Math.asin(sinTheta);
+    const phi = Math.atan2(cosD * sinDa, cosc);
+    xiDeg = phi * RAD2DEG;
+    etaDeg = theta * RAD2DEG;
+  } else if (wcs.projection === 'TAN') {
+    if (cosc <= 1e-12) return null;
+    xiDeg = ((cosD * sinDa) / cosc) * RAD2DEG;
+    etaDeg = ((sinD * cosD0 - cosD * sinD0 * cosDa) / cosc) * RAD2DEG;
+  } else if (wcs.projection === 'SIN') {
+    if (cosc < -1e-12) return null;
+    xiDeg = cosD * sinDa * RAD2DEG;
+    etaDeg = (sinD * cosD0 - cosD * sinD0 * cosDa) * RAD2DEG;
+  } else {
+    return null;
   }
 
   const dx = (cd22 * xiDeg - cd12 * etaDeg) / det;
@@ -765,9 +777,8 @@ function computeLocalSkyJacobian(
     }
   }
   const [cd11, cd12, cd21, cd22] = resolveWcsCdMatrix(wcs);
-  const cosFallback = wcs.projection === 'CAR' ? Math.max(1e-6, Math.cos(wcs.crval2 * DEG2RAD)) : 1;
-  const a11 = -cd11 * 3600 * cosFallback;
-  const a12 = -cd12 * 3600 * cosFallback;
+  const a11 = -cd11 * 3600;
+  const a12 = -cd12 * 3600;
   const a21 = cd21 * 3600;
   const a22 = cd22 * 3600;
   const det = a11 * a22 - a12 * a21;

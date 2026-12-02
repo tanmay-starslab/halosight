@@ -68,45 +68,14 @@ archivePrefix = {arXiv},
 // Cosmology (Planck18 flat LCDM)
 // ---------------------------------------------------------------------------
 
-fn planck18_e(z: f64) -> f64 {
-    let om = 0.315;
-    let ol = 0.685;
-    let zp1 = 1.0 + z.max(0.0);
-    (om * zp1 * zp1 * zp1 + ol).sqrt()
-}
-
 /// Planck18 luminosity distance D_L(z) in Mpc.
 pub fn prospector_luminosity_distance_mpc(z: f64) -> f64 {
-    let z = z.max(1e-4);
-    let c_over_h0 = 299_792.458 / 67.4; // Mpc
-    let n = 64usize;
-    let h = z / n as f64;
-    let mut sum = 0.5 * (1.0 / planck18_e(0.0) + 1.0 / planck18_e(z));
-    for i in 1..n {
-        sum += 1.0 / planck18_e(i as f64 * h);
-    }
-    let dc = c_over_h0 * sum * h;
-    dc * (1.0 + z)
+    crate::cosmology::planck18_luminosity_distance_mpc(z)
 }
 
 /// Planck18 age of the Universe at redshift z in Gyr.
 pub fn prospector_age_of_universe_gyr(z: f64) -> f64 {
-    // 1/H0 in Gyr for H0 = 67.4 km/s/Mpc is 14.507 Gyr.
-    let h0_inv_gyr = 977.792 / 67.4;
-    let z = z.max(0.0);
-    let a_end = 1.0 / (1.0 + z);
-    let n = 96usize;
-    let da = a_end / n as f64;
-    let integrand = |a: f64| -> f64 {
-        let a_safe = a.max(1e-6);
-        let zp1 = 1.0 / a_safe;
-        1.0 / (a_safe * (0.315 * zp1 * zp1 * zp1 + 0.685).sqrt())
-    };
-    let mut sum = 0.5 * (integrand(1e-6) + integrand(a_end));
-    for i in 1..n {
-        sum += integrand(i as f64 * da);
-    }
-    (h0_inv_gyr * sum * da).clamp(0.15, 13.8)
+    crate::cosmology::planck18_cosmic_age_gyr(z).clamp(0.15, 13.8)
 }
 
 // ---------------------------------------------------------------------------
