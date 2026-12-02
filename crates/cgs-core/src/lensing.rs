@@ -714,6 +714,9 @@ pub fn build_analytical_sis_sigma(
     grid_n: usize,
     half_extent_kpc: f64,
 ) -> Vec<f64> {
+    if grid_n == 0 {
+        return Vec::new();
+    }
     let dx = (2.0 * half_extent_kpc) / (grid_n as f64);
     let half_n = 0.5 * (grid_n as f64);
     let pref = (sigma_v_kms * sigma_v_kms) / (2.0 * G_KPC_KMS2_MSUN);
