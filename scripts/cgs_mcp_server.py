@@ -40,8 +40,56 @@ SERVER_NAME = "halosight-mcp"
 SERVER_VERSION = "0.6.0"
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024  # 8 MiB cap on HTTP response reads
-_TOOLKIT_SLUG_RE = re.compile(r"^[a-z0-9_-]+$")
-_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+try:
+    from _cgs_http_common import (
+        _IDEMPOTENT_HTTP_METHODS,
+        _TASK_ID_RE,
+        _TOOLKIT_SLUG_RE,
+        _TRANSIENT_HTTP_STATUSES,
+        _is_retryable_request,
+        _json_dumps_strict,
+        _resolve_ssl_context,
+        _validate_no_crlf,
+        _validate_timeout,
+        validate_base_url,
+        validate_task_id,
+        validate_toolkit_id,
+    )
+except ImportError:
+    try:
+        from scripts._cgs_http_common import (
+            _IDEMPOTENT_HTTP_METHODS,
+            _TASK_ID_RE,
+            _TOOLKIT_SLUG_RE,
+            _TRANSIENT_HTTP_STATUSES,
+            _is_retryable_request,
+            _json_dumps_strict,
+            _resolve_ssl_context,
+            _validate_no_crlf,
+            _validate_timeout,
+            validate_base_url,
+            validate_task_id,
+            validate_toolkit_id,
+        )
+    except ImportError:
+        _script_dir = str(Path(__file__).resolve().parent)
+        if _script_dir not in sys.path:
+            sys.path.insert(0, _script_dir)
+        from _cgs_http_common import (
+            _IDEMPOTENT_HTTP_METHODS,
+            _TASK_ID_RE,
+            _TOOLKIT_SLUG_RE,
+            _TRANSIENT_HTTP_STATUSES,
+            _is_retryable_request,
+            _json_dumps_strict,
+            _resolve_ssl_context,
+            _validate_no_crlf,
+            _validate_timeout,
+            validate_base_url,
+            validate_task_id,
+            validate_toolkit_id,
+        )
 
 CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
     "agama",
@@ -798,25 +846,6 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
 
 BRIDGE_TOOL_NAMES = frozenset(BRIDGE_TOOL_SPECS.keys())
 
-
-def validate_toolkit_id(toolkit_id: Any) -> str:
-    """Validate that `toolkit_id` is a safe slug (`[a-z0-9_-]+`) to prevent path traversal."""
-    if not isinstance(toolkit_id, str) or not _TOOLKIT_SLUG_RE.fullmatch(toolkit_id):
-        raise ValueError(f"Invalid toolkit_id {toolkit_id!r}: must match ^[a-z0-9_-]+$")
-    return toolkit_id
-
-
-def validate_task_id(task_id: Any) -> str:
-    """Validate that `task_id` is a safe identifier (`[A-Za-z0-9._-]+`, no `..`)."""
-    if (
-        not isinstance(task_id, str)
-        or not task_id
-        or ".." in task_id
-        or not _TASK_ID_RE.fullmatch(task_id)
-    ):
-        raise ValueError(f"Invalid task_id {task_id!r}")
-    return task_id
-
 # Fallback allowlist matching `EXECUTABLE_TOOLS` in crates/cgs-server/src/ai_workspace.rs
 # when talking to a server manifest that omits the `executable` boolean field.
 EXECUTABLE_TOOL_NAMES = frozenset(
@@ -839,17 +868,6 @@ JSONRPC_INVALID_PARAMS = -32602
 JSONRPC_INTERNAL_ERROR = -32603
 
 HttpRequester = Callable[[str, str, Optional[Dict[str, Any]], Dict[str, str], float], Tuple[int, Dict[str, Any]]]
-
-
-def validate_base_url(raw_url: str) -> str:
-    """Validate that a CGS URL uses http:// or https:// with a non-empty host."""
-    cleaned = raw_url.strip()
-    parsed = urllib.parse.urlsplit(cleaned)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
-        raise ValueError(
-            f"Invalid CGS_URL '{raw_url}': only http:// and https:// URLs with a host are allowed"
-        )
-    return cleaned.rstrip("/")
 
 
 class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -887,53 +905,10 @@ class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 _CAMELS_EXPORT_FORMATS = frozenset({"csv", "latex", "apj_latex", "tex"})
-_TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
-_IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
-
-
-def _is_retryable_request(method: str, headers: Optional[Dict[str, str]] = None) -> bool:
-    if method.upper() in _IDEMPOTENT_HTTP_METHODS:
-        return True
-    if headers:
-        for k, v in headers.items():
-            if k.lower() == "idempotency-key" and str(v).strip():
-                return True
-    return False
 
 
 def _reject_non_finite_json_constant(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant not allowed: {token}")
-
-
-def _json_dumps_strict(obj: Any, **kwargs: Any) -> str:
-    return json.dumps(obj, allow_nan=False, **kwargs)
-
-
-def _validate_timeout(value: float, name: str = "timeout_s") -> float:
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
-    val = float(value)
-    if not math.isfinite(val) or val <= 0.0:
-        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
-    return val
-
-
-def _validate_no_crlf(value: str, name: str) -> str:
-    if "\r" in value or "\n" in value:
-        raise ValueError(f"Invalid {name}: CR/LF characters are not allowed")
-    return value
-
-
-def _resolve_ssl_context(
-    ssl_context: Optional[ssl.SSLContext],
-    ca_bundle: Optional[str],
-) -> Optional[ssl.SSLContext]:
-    if ssl_context is not None:
-        return ssl_context
-    bundle = ca_bundle if ca_bundle is not None else os.environ.get("CGS_CA_BUNDLE")
-    if bundle:
-        return ssl.create_default_context(cafile=os.fspath(bundle))
-    return None
 
 
 def _read_bounded(stream: Any, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:

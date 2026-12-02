@@ -14,6 +14,7 @@
 
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
+import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { safeFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
@@ -238,24 +239,6 @@ function sampleThermalRgb(t: number, cvdSafe: boolean): [number, number, number]
     }
   }
   return [252, 242, 168];
-}
-
-function setupHiDpiCanvas(canvas: HTMLCanvasElement, fallbackW: number, fallbackH: number): {
-  ctx: CanvasRenderingContext2D;
-  w: number;
-  h: number;
-} {
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(300, Math.round(rect.width || fallbackW));
-  const h = Math.max(220, Math.round(rect.height || fallbackH));
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-  }
-  const ctx = canvas.getContext('2d')!;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { ctx, w, h };
 }
 
 function ensureStyles(): void {
@@ -1357,7 +1340,9 @@ export class AdaptiveLodModal {
 
   private redrawSliceCanvas(): void {
     const m = this.manifest;
-    const { ctx, w, h } = setupHiDpiCanvas(this.sliceCanvas, 560, 310);
+    const setup = setupHiDpiCanvas(this.sliceCanvas, 560, 310, 300, 220);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     const pal = getCanvasPalette();
 
     ctx.fillStyle = pal.bg;
@@ -1546,7 +1531,9 @@ export class AdaptiveLodModal {
 
   private redrawHistogramCanvas(): void {
     const m = this.manifest;
-    const { ctx, w, h } = setupHiDpiCanvas(this.histCanvas, 480, 310);
+    const setup = setupHiDpiCanvas(this.histCanvas, 480, 310, 300, 220);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     const pal = getCanvasPalette();
 
     ctx.fillStyle = pal.bg;

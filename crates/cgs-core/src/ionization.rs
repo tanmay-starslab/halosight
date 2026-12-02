@@ -1422,19 +1422,7 @@ pub struct CloudyIonRatio {
     pub pie_peak_log_nh: f64,
 }
 
-fn sorted_percentile(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    if sorted.len() == 1 {
-        return sorted[0];
-    }
-    let idx = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
-    let lo = idx.floor() as usize;
-    let hi = (lo + 1).min(sorted.len() - 1);
-    let frac = idx - lo as f64;
-    sorted[lo] + (sorted[hi] - sorted[lo]) * frac
-}
+use crate::math_util::sorted_percentile;
 
 /// Compute exact CLOUDY c17.03 CIE & PIE ion-to-ion ratio bands `log10(N_num / N_den)`
 /// from the embedded `cloudy_ions_16.bin` LUT and Asplund et al. (2009) solar abundances

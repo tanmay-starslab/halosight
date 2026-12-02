@@ -76,30 +76,16 @@ def _open_h5(path: str):
             return h5py.File(path, "r")
 
 
-def _attr_str(val: Any) -> str:
-    if isinstance(val, bytes):
-        return val.decode("utf-8", errors="ignore")
-    if hasattr(val, "item") and not isinstance(val, (str, bytes)):
-        try:
-            item = val.item()
-            if isinstance(item, bytes):
-                return item.decode("utf-8", errors="ignore")
-            return str(item)
-        except Exception:
-            pass
-    return str(val)
-
-
-def _attr_float(val: Any, default: float) -> float:
+try:
+    from _hdf5_common import _attr_float, _attr_str, _sanitize_json
+except ImportError:
     try:
-        if hasattr(val, "__len__") and not isinstance(val, (str, bytes)):
-            if len(val) == 0:
-                return default
-            val = val[0]
-        f = float(val)
-        return f if (f == f and abs(f) != float("inf")) else default
-    except Exception:
-        return default
+        from scripts._hdf5_common import _attr_float, _attr_str, _sanitize_json
+    except ImportError:
+        _script_dir = os.path.dirname(os.path.abspath(__file__))
+        if _script_dir not in sys.path:
+            sys.path.insert(0, _script_dir)
+        from _hdf5_common import _attr_float, _attr_str, _sanitize_json
 
 
 def _attr_int_list(val: Any) -> list[int]:
@@ -277,12 +263,6 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
         return "Gadget-4", 1
 
     return "Generic", 1
-
-
-def detect_code_type(f) -> int:
-    """Backward-compatible wrapper returning CGS1 integer code_type_id."""
-    _, code_id = detect_sim_code(f)
-    return code_id
 
 
 MAX_NPY_HEADER_BYTES = 65536
@@ -2351,23 +2331,6 @@ def _describe_error(exc: Exception, target: str) -> str:
     if isinstance(exc, KeyError) and "PartType0" in msg:
         return f"no gas (PartType0) in {target}"
     return msg
-
-
-def _sanitize_json(obj: Any) -> Any:
-    """Recursively sanitize floats and NumPy values so strict JSON (`allow_nan=False`) always succeeds."""
-    if obj is None or isinstance(obj, (bool, int, str)):
-        return obj
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, dict):
-        return {str(k): _sanitize_json(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_json(item) for item in obj]
-    if hasattr(obj, "tolist") and not isinstance(obj, (bytes, bytearray)):
-        return _sanitize_json(obj.tolist())
-    if hasattr(obj, "item") and callable(obj.item):
-        return _sanitize_json(obj.item())
-    return obj
 
 
 def _dumps_strict_json(obj: Any) -> str:

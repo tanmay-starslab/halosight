@@ -2,7 +2,7 @@ import type { ScaleId, ThemeMode } from '../types';
 import { applyClientCacheQuota } from '../api/client';
 import { setObservatoryPreset } from '../lib/observatories';
 import { uisfx } from '../utils/uisfx';
-import { store } from './store';
+import { isValidScale, isValidTheme, store } from './store';
 
 export type TooltipDelayMs = 120 | 350 | 650;
 export type MathTypographyMode = 'latex' | 'plain';
@@ -961,14 +961,6 @@ function normalizeDelayMs(v: unknown): TooltipDelayMs {
     if (v >= 500) return 650;
   }
   return 350;
-}
-
-function isValidScale(v: unknown): v is ScaleId {
-  return v === 'ISM' || v === 'CGM' || v === 'ICM' || v === 'IGM';
-}
-
-function isValidTheme(v: unknown): v is ThemeMode {
-  return v === 'dark' || v === 'light';
 }
 
 function isValidThemePref(v: unknown): v is ThemePreference {

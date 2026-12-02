@@ -14,6 +14,7 @@ import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import type { IonSpectrum } from '../types';
+import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -271,24 +272,6 @@ function getCanvasPalette(): CanvasPalette {
     red: '#f87171',
     blue: '#60a5fa',
   };
-}
-
-function setupHiDpiCanvas(
-  canvas: HTMLCanvasElement,
-  fallbackW: number,
-  fallbackH: number,
-): { ctx: CanvasRenderingContext2D; w: number; h: number } {
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(300, Math.round(rect.width || fallbackW));
-  const h = Math.max(200, Math.round(rect.height || fallbackH));
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-  }
-  const ctx = canvas.getContext('2d')!;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { ctx, w, h };
 }
 
 function ensureStyles(): void {
@@ -1742,7 +1725,9 @@ export class BlindFinderModal {
   private drawContinuumAndSnrCanvas(res: BlindFindResult): void {
     const canvas = this.mainEl.querySelector<HTMLCanvasElement>('[data-canvas="continuum"]');
     if (!canvas) return;
-    const { ctx, w, h } = setupHiDpiCanvas(canvas, 820, 410);
+    const setup = setupHiDpiCanvas(canvas, 820, 410, 300, 200);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     const pal = getCanvasPalette();
 
     ctx.fillStyle = pal.bg;
@@ -2023,7 +2008,9 @@ export class BlindFinderModal {
   private drawVoigtFitCanvas(deb: AutoDeblendResult): void {
     const canvas = this.mainEl.querySelector<HTMLCanvasElement>('[data-canvas="voigt-fit"]');
     if (!canvas) return;
-    const { ctx, w, h } = setupHiDpiCanvas(canvas, 540, 365);
+    const setup = setupHiDpiCanvas(canvas, 540, 365, 300, 200);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     const pal = getCanvasPalette();
 
     ctx.fillStyle = pal.bg;
@@ -2205,7 +2192,9 @@ export class BlindFinderModal {
   private drawBicCurveCanvas(deb: AutoDeblendResult): void {
     const canvas = this.mainEl.querySelector<HTMLCanvasElement>('[data-canvas="bic-curve"]');
     if (!canvas) return;
-    const { ctx, w, h } = setupHiDpiCanvas(canvas, 320, 365);
+    const setup = setupHiDpiCanvas(canvas, 320, 365, 300, 200);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     const pal = getCanvasPalette();
 
     ctx.fillStyle = pal.bg;

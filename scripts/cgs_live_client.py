@@ -59,20 +59,56 @@ MAX_WS_HANDSHAKE_HEADER_BYTES = 64 * 1024  # 64 KiB
 MAX_WS_FRAME_PAYLOAD_BYTES = 64 * 1024 * 1024  # 64 MiB
 MAX_HTTP_RESPONSE_BYTES = 64 * 1024 * 1024  # 64 MiB
 MAX_NOTIFICATIONS = 1000
-_TOOLKIT_SLUG_RE = re.compile(r"^[a-z0-9_-]+$")
-_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
-_IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 
-
-def _is_retryable_request(method: str, headers: dict[str, str] | None = None) -> bool:
-    if method.upper() in _IDEMPOTENT_HTTP_METHODS:
-        return True
-    if headers:
-        for k, v in headers.items():
-            if k.lower() == "idempotency-key" and str(v).strip():
-                return True
-    return False
+try:
+    from _cgs_http_common import (
+        _IDEMPOTENT_HTTP_METHODS,
+        _TASK_ID_RE,
+        _TOOLKIT_SLUG_RE,
+        _TRANSIENT_HTTP_STATUSES,
+        _is_retryable_request,
+        _json_dumps_strict,
+        _resolve_ssl_context,
+        _validate_no_crlf,
+        _validate_timeout,
+        validate_base_url,
+        validate_task_id,
+        validate_toolkit_id,
+    )
+except ImportError:
+    try:
+        from scripts._cgs_http_common import (
+            _IDEMPOTENT_HTTP_METHODS,
+            _TASK_ID_RE,
+            _TOOLKIT_SLUG_RE,
+            _TRANSIENT_HTTP_STATUSES,
+            _is_retryable_request,
+            _json_dumps_strict,
+            _resolve_ssl_context,
+            _validate_no_crlf,
+            _validate_timeout,
+            validate_base_url,
+            validate_task_id,
+            validate_toolkit_id,
+        )
+    except ImportError:
+        _script_dir = os.path.dirname(os.path.abspath(__file__))
+        if _script_dir not in sys.path:
+            sys.path.insert(0, _script_dir)
+        from _cgs_http_common import (
+            _IDEMPOTENT_HTTP_METHODS,
+            _TASK_ID_RE,
+            _TOOLKIT_SLUG_RE,
+            _TRANSIENT_HTTP_STATUSES,
+            _is_retryable_request,
+            _json_dumps_strict,
+            _resolve_ssl_context,
+            _validate_no_crlf,
+            _validate_timeout,
+            validate_base_url,
+            validate_task_id,
+            validate_toolkit_id,
+        )
 
 CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "agama",
@@ -129,57 +165,6 @@ TOOLKIT_STATUS_SUBPATH: dict[str, str] = {
     "skirt": "engines",
     "eazy-sextractor": "engines",
 }
-
-
-def validate_toolkit_id(toolkit_id: str) -> str:
-    """Validate that `toolkit_id` is a safe slug (`[a-z0-9_-]+`) to prevent path traversal."""
-    if not isinstance(toolkit_id, str) or not _TOOLKIT_SLUG_RE.fullmatch(toolkit_id):
-        raise ValueError(f"Invalid toolkit_id {toolkit_id!r}: must match ^[a-z0-9_-]+$")
-    return toolkit_id
-
-
-def validate_task_id(task_id: str) -> str:
-    """Validate that `task_id` is a safe identifier (`[A-Za-z0-9._-]+`, no `..`)."""
-    if (
-        not isinstance(task_id, str)
-        or not task_id
-        or ".." in task_id
-        or not _TASK_ID_RE.fullmatch(task_id)
-    ):
-        raise ValueError(f"Invalid task_id {task_id!r}")
-    return task_id
-
-
-def _validate_no_crlf(value: str, field_name: str) -> str:
-    """Reject CR/LF characters to prevent HTTP/WebSocket header or request-line injection."""
-    if "\r" in value or "\n" in value:
-        raise ValueError(f"Invalid {field_name}: CR/LF characters are not allowed")
-    return value
-
-
-def _validate_timeout(value: float, name: str = "timeout") -> float:
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
-    val = float(value)
-    if not math.isfinite(val) or val <= 0.0:
-        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
-    return val
-
-
-def _resolve_ssl_context(
-    ssl_context: ssl.SSLContext | None,
-    ca_bundle: str | os.PathLike[str] | None,
-) -> ssl.SSLContext | None:
-    if ssl_context is not None:
-        return ssl_context
-    bundle = ca_bundle if ca_bundle is not None else os.environ.get("CGS_CA_BUNDLE")
-    if bundle:
-        return ssl.create_default_context(cafile=os.fspath(bundle))
-    return None
-
-
-def _json_dumps_strict(obj: Any, **kwargs: Any) -> str:
-    return json.dumps(obj, allow_nan=False, **kwargs)
 
 
 class LiveRpcError(RuntimeError):

@@ -112,64 +112,9 @@ pub struct SurveyResult {
     pub center_kpc: [f64; 3],
 }
 
-#[derive(Clone, Copy)]
-struct SplitMix64 {
-    state: u64,
-}
+use crate::math_util::SplitMix64;
 
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self {
-            state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15),
-        }
-    }
-
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        let mut z = self.state;
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    #[inline]
-    fn next_f64(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
-    }
-}
-
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-fn norm3(a: [f64; 3]) -> f64 {
-    dot3(a, a).sqrt()
-}
-
-#[inline]
-fn normalize3(a: [f64; 3]) -> Option<[f64; 3]> {
-    if !a[0].is_finite() || !a[1].is_finite() || !a[2].is_finite() {
-        return None;
-    }
-    let n = norm3(a);
-    if n > 1e-12 {
-        Some([a[0] / n, a[1] / n, a[2] / n])
-    } else {
-        None
-    }
-}
+use crate::math_util::{cross3, dot3, normalize3};
 
 /// Construct a right-handed orthonormal disk basis `(xhat, yhat, lhat)` from a spin axis `l_vec`
 /// and optional preferred major-axis hint `x_hint`.
@@ -1605,6 +1550,7 @@ pub fn cast_survey_absorber_catalog(
 mod tests {
     use super::*;
     use crate::kinematics::fold_azimuth_deg;
+    use crate::math_util::norm3;
 
     fn median_of(mut vals: Vec<f64>) -> f64 {
         vals.sort_by(|a, b| a.total_cmp(b));

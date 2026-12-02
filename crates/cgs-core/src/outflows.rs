@@ -619,10 +619,7 @@ pub struct OutflowsAnalysisResult {
 // Core Physics Helpers
 // ---------------------------------------------------------------------------
 
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
+use crate::math_util::dot3;
 
 /// Mean molecular weight $\mu(T, x_{\rm HI})$ smoothly transitioning between neutral ($\approx 1.22$)
 /// and fully ionized primordial+metal gas ($\approx 0.616$).

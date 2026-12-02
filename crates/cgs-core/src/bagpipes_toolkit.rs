@@ -36,13 +36,6 @@ pub enum BagpipesSfhKind {
 }
 
 impl BagpipesSfhKind {
-    pub fn bagpipes_key(self) -> &'static str {
-        match self {
-            Self::DoublePowerLaw => "dblplaw",
-            Self::DelayedTau => "delayed",
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::DoublePowerLaw => "Double Power-Law",
@@ -57,15 +50,6 @@ impl BagpipesSfhKind {
 pub enum BagpipesDustLaw {
     Calzetti,
     Salim,
-}
-
-impl BagpipesDustLaw {
-    pub fn bagpipes_type(self) -> &'static str {
-        match self {
-            Self::Calzetti => "Calzetti",
-            Self::Salim => "Salim",
-        }
-    }
 }
 
 /// Input parameters for a Bagpipes spectro-photometric forward model & posterior run.
@@ -433,13 +417,7 @@ pub struct BagpipesRunResult {
     pub bibtex: String,
 }
 
-fn finite_clamp(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        fallback.clamp(lo, hi)
-    }
-}
+use crate::math_util::finite_clamp;
 
 /// Cosmic age t(z) in Gyr under canonical Planck 2018 flat LCDM (H0 = 67.4, Om = 0.315, OL = 0.685).
 pub fn cosmic_age_gyr(z: f64) -> f64 {

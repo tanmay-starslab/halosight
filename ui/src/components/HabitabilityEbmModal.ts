@@ -7,6 +7,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
 export type HabitabilityTabId = 'hz' | 'snowball' | 'seasonal' | 'benchmarks';
 export type HabitabilityPresetId =
   | 'earth_modern'
@@ -228,72 +229,6 @@ export interface HabitabilityEbmModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
 }
-
-
-interface PlotTheme {
-  isLight: boolean;
-  bg: string;
-  panelBg: string;
-  border: string;
-  grid: string;
-  text: string;
-  textSec: string;
-  textMuted: string;
-  accent: string;
-  cyan: string;
-  emerald: string;
-  rose: string;
-  violet: string;
-  orange: string;
-  amber: string;
-  teal: string;
-  ice: string;
-}
-
-function getPlotTheme(): PlotTheme {
-  const isLight = store.get().theme === 'light';
-  if (isLight) {
-    return {
-      isLight: true,
-      bg: '#f8f8f5',
-      panelBg: '#ffffff',
-      border: 'rgba(17, 19, 24, 0.22)',
-      grid: 'rgba(17, 19, 24, 0.10)',
-      text: '#111318',
-      textSec: '#2c313c',
-      textMuted: '#4b515e',
-      accent: '#9a6508',
-      cyan: '#0369a1',
-      emerald: '#047857',
-      rose: '#be123c',
-      violet: '#6d28d9',
-      orange: '#c2410c',
-      amber: '#b45309',
-      teal: '#0f766e',
-      ice: '#0284c7',
-    };
-  }
-  return {
-    isLight: false,
-    bg: '#101216',
-    panelBg: '#161920',
-    border: 'rgba(255, 255, 255, 0.18)',
-    grid: 'rgba(255, 255, 255, 0.08)',
-    text: '#eef1f6',
-    textSec: '#b7bfcc',
-    textMuted: '#8892a4',
-    accent: '#e2b56b',
-    cyan: '#38bdf8',
-    emerald: '#4ade80',
-    rose: '#fb7185',
-    violet: '#c084fc',
-    orange: '#fb923c',
-    amber: '#f59e0b',
-    teal: '#2dd4bf',
-    ice: '#7dd3fc',
-  };
-}
-
 function prepCanvas(
   canvas: HTMLCanvasElement,
 ): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {

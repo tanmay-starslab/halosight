@@ -212,9 +212,7 @@ impl CrossmatchResult {
     }
 }
 
-fn escape_latex(s: &str) -> String {
-    crate::vo_interop::escape_latex(s)
-}
+use crate::text_util::escape_latex;
 
 /// Optional metadata overrides when parsing a custom CSV/TSV observational table.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

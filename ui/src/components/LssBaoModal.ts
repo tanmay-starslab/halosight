@@ -9,6 +9,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
+import { getPlotTheme } from '../utils/plotTheme';
 export type LssBaoTabId = 'pk' | 'rsd' | 'bao' | 'hmf';
 export type LssPresetId =
   | 'planck18_tng300'
@@ -212,72 +213,6 @@ export interface LssBaoModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
 }
-
-
-interface PlotTheme {
-  isLight: boolean;
-  bg: string;
-  panelBg: string;
-  border: string;
-  grid: string;
-  text: string;
-  textSec: string;
-  textMuted: string;
-  accent: string;
-  cyan: string;
-  emerald: string;
-  rose: string;
-  violet: string;
-  orange: string;
-  slate: string;
-  shadeBand: string;
-  shadeBao: string;
-}
-
-function getPlotTheme(): PlotTheme {
-  const isLight = store.get().theme === 'light';
-  if (isLight) {
-    return {
-      isLight: true,
-      bg: '#f8f8f5',
-      panelBg: '#ffffff',
-      border: 'rgba(17, 19, 24, 0.24)',
-      grid: 'rgba(17, 19, 24, 0.10)',
-      text: '#111318',
-      textSec: '#2c313c',
-      textMuted: '#4b515e',
-      accent: '#9a6508',
-      cyan: '#0369a1',
-      emerald: '#15803d',
-      rose: '#be123c',
-      violet: '#6d28d9',
-      orange: '#c2410c',
-      slate: '#475569',
-      shadeBand: 'rgba(3, 105, 161, 0.08)',
-      shadeBao: 'rgba(154, 101, 8, 0.14)',
-    };
-  }
-  return {
-    isLight: false,
-    bg: '#090b10',
-    panelBg: '#0d1017',
-    border: 'rgba(255, 255, 255, 0.18)',
-    grid: 'rgba(255, 255, 255, 0.08)',
-    text: '#f4f5f7',
-    textSec: '#c4cbd8',
-    textMuted: '#8d96a8',
-    accent: '#eab308',
-    cyan: '#38bdf8',
-    emerald: '#4ade80',
-    rose: '#fb7185',
-    violet: '#a78bfa',
-    orange: '#fb923c',
-    slate: '#94a3b8',
-    shadeBand: 'rgba(56, 189, 248, 0.10)',
-    shadeBao: 'rgba(234, 179, 8, 0.16)',
-  };
-}
-
 /** Perceptually uniform cosmology plasma-viridis ramp for 2D RSD P(k_perp, k_par). */
 function rsdHeatmapRgb(tRaw: number): [number, number, number] {
   const t = Math.max(0, Math.min(1, tRaw));

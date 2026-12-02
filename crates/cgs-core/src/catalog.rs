@@ -1938,29 +1938,7 @@ const TNG50_ATLAS_SEEDS: &[(i64, f64, f64, f64)] = &[
     (447914, 14.52, 3.40, 0.06),
 ];
 
-/// Deterministic SplitMix64 PRNG for reproducible scientific demo bundles.
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    fn next_f64(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
-    }
-    fn next_gauss(&mut self) -> f64 {
-        let u1 = self.next_f64().max(1e-12);
-        let u2 = self.next_f64();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
+use crate::math_util::SplitMix64;
 
 /// Build the built-in 500-subhalo **Demo TNG50-1 Snap 99 Supplementary Catalog Bundle**
 /// containing 5 physically correlated TNG tables (`fof_subhalo_tab_099`, `stellar_circs`,
@@ -2027,18 +2005,18 @@ pub fn build_demo_tng50_bundle() -> Vec<CatalogTable> {
             let ms_val = 10f64.powf(log_ms);
             // Approximate Moster+13 inverse SHMR with scatter
             let log_mh = if log_ms < 10.6 {
-                11.1 + (log_ms - 9.3) * 0.65 + 0.16 * rng.next_gauss()
+                11.1 + (log_ms - 9.3) * 0.65 + 0.16 * rng.next_normal()
             } else {
-                11.95 + (log_ms - 10.6) * 1.45 + 0.22 * rng.next_gauss()
+                11.95 + (log_ms - 10.6) * 1.45 + 0.22 * rng.next_normal()
             };
             let mh_val = 10f64.powf(log_mh.clamp(10.8, 14.3));
             // Bimodal SFMS + quiescent population above log M* ~ 10.6
             let quench_prob = (1.0 / (1.0 + (-2.8 * (log_ms - 10.75)).exp())).clamp(0.04, 0.85);
             let is_quenched = rng.next_f64() < quench_prob;
             let log_sfr = if is_quenched {
-                -1.8 + 0.35 * (log_ms - 10.5) + 0.35 * rng.next_gauss()
+                -1.8 + 0.35 * (log_ms - 10.5) + 0.35 * rng.next_normal()
             } else {
-                0.22 + 0.78 * (log_ms - 10.3) + 0.24 * rng.next_gauss()
+                0.22 + 0.78 * (log_ms - 10.3) + 0.24 * rng.next_normal()
             };
             (id, ms_val, mh_val, 10f64.powf(log_sfr.clamp(-2.8, 2.2)))
         };
@@ -2049,38 +2027,38 @@ pub fn build_demo_tng50_bundle() -> Vec<CatalogTable> {
 
         // Ex-situ fraction increases strongly with stellar mass (Rodriguez-Gomez+16)
         let f_ex_mean = (0.04 + 0.72 / (1.0 + (-2.4 * (log_ms - 10.95)).exp())).clamp(0.02, 0.88);
-        let f_ex = (f_ex_mean + 0.085 * rng.next_gauss()).clamp(0.01, 0.92);
+        let f_ex = (f_ex_mean + 0.085 * rng.next_normal()).clamp(0.01, 0.92);
 
         // Disk circularity correlates strongly with SF activity and anti-correlates with ex-situ fraction
-        let f_disk = (0.14 + 0.56 * sf_activity - 0.52 * f_ex + 0.075 * rng.next_gauss())
+        let f_disk = (0.14 + 0.56 * sf_activity - 0.52 * f_ex + 0.075 * rng.next_normal())
             .clamp(0.03, 0.88);
         let f_net = (f_disk - (0.03 + 0.14 * (1.0 - f_disk) * rng.next_f64())).clamp(-0.05, f_disk);
-        let f_blg = (1.0 - f_disk + 0.05 * rng.next_gauss()).clamp(0.08, 0.96);
+        let f_blg = (1.0 - f_disk + 0.05 * rng.next_normal()).clamp(0.08, 0.96);
         let j_val = 10f64
-            .powf((2.45 + 0.58 * (log_ms - 10.3) + 0.45 * (f_disk - 0.4) + 0.12 * rng.next_gauss()).clamp(1.2, 4.1));
-        let ca = (0.24 + 0.56 * (1.0 - f_disk) + 0.06 * rng.next_gauss()).clamp(0.16, 0.95);
+            .powf((2.45 + 0.58 * (log_ms - 10.3) + 0.45 * (f_disk - 0.4) + 0.12 * rng.next_normal()).clamp(1.2, 4.1));
+        let ca = (0.24 + 0.56 * (1.0 - f_disk) + 0.06 * rng.next_normal()).clamp(0.16, 0.95);
         let ba = (ca + (1.0 - ca) * (0.45 + 0.48 * rng.next_f64())).clamp(ca + 0.01, 0.99);
         let t_triax = ((1.0 - ba * ba) / (1.0 - ca * ca).max(1e-4)).clamp(0.0, 1.0);
 
         // HI / H2 gas properties (Diemer+18/19): disk-dominated SF galaxies have higher M_H2/M_HI & gas fraction
-        let log_mhi = (9.35 + 0.34 * (log_ms - 10.3) + 0.65 * sf_activity + 0.24 * rng.next_gauss())
+        let log_mhi = (9.35 + 0.34 * (log_ms - 10.3) + 0.65 * sf_activity + 0.24 * rng.next_normal())
             .clamp(7.4, 10.9);
         let hi_val = 10f64.powf(log_mhi);
-        let log_r_mol = (-0.68 + 1.25 * f_disk + 0.14 * sf_activity + 0.15 * rng.next_gauss())
+        let log_r_mol = (-0.68 + 1.25 * f_disk + 0.14 * sf_activity + 0.15 * rng.next_normal())
             .clamp(-1.8, 0.75);
         let h2_gk = hi_val * 10f64.powf(log_r_mol);
-        let h2_k13 = h2_gk * 10f64.powf(-0.04 + 0.07 * rng.next_gauss());
+        let h2_k13 = h2_gk * 10f64.powf(-0.04 + 0.07 * rng.next_normal());
         let neut = hi_val + h2_gk;
         let fh2_val = h2_gk / neut;
-        let r_hi_val = 10f64.powf(0.51 * log_mhi - 3.35 + 0.08 * rng.next_gauss()).clamp(2.5, 95.0);
+        let r_hi_val = 10f64.powf(0.51 * log_mhi - 3.35 + 0.08 * rng.next_normal()).clamp(2.5, 95.0);
         let r_h2_val = (r_hi_val * (0.28 + 0.14 * rng.next_f64())).clamp(0.8, 28.0);
 
         // Mergers & in-situ/ex-situ masses
         let nm_tot = ((2.0 + 18.0 * f_ex + 3.0 * rng.next_f64()).round()).clamp(0.0, 35.0);
-        let nm_maj = ((0.2 + 4.8 * f_ex + 0.9 * rng.next_gauss()).round()).clamp(0.0, 9.0);
+        let nm_maj = ((0.2 + 4.8 * f_ex + 0.9 * rng.next_normal()).round()).clamp(0.0, 9.0);
 
         // Cosmic web distances (DisPerSE): massive / quenched galaxies live closer to nodes & filaments
-        let log_d_skel = (0.15 - 0.52 * f_ex - 0.18 * (log_ms - 10.3) + 0.32 * rng.next_gauss())
+        let log_d_skel = (0.15 - 0.52 * f_ex - 0.18 * (log_ms - 10.3) + 0.32 * rng.next_normal())
             .clamp(-1.5, 1.2);
         let d_skel_val = 10f64.powf(log_d_skel);
         let d_node_val = (d_skel_val * (1.8 + 2.4 * rng.next_f64())).clamp(0.05, 18.0);
@@ -2088,9 +2066,9 @@ pub fn build_demo_tng50_bundle() -> Vec<CatalogTable> {
         let d_min_val = (3.5 + 4.2 * rng.next_f64() - 1.1 * f_ex).clamp(0.4, 15.0);
 
         // Group catalog auxiliary
-        let z_val = (0.65 + 0.38 * (log_ms - 10.2) + 0.14 * rng.next_gauss()).clamp(0.12, 2.8);
-        let bh_val = 10f64.powf((7.9 + 1.15 * (log_ms - 10.5) + 0.32 * rng.next_gauss()).clamp(5.8, 9.9));
-        let rh_val = 10f64.powf((0.68 + 0.32 * (log_ms - 10.3) + 0.12 * rng.next_gauss()).clamp(0.15, 1.65));
+        let z_val = (0.65 + 0.38 * (log_ms - 10.2) + 0.14 * rng.next_normal()).clamp(0.12, 2.8);
+        let bh_val = 10f64.powf((7.9 + 1.15 * (log_ms - 10.5) + 0.32 * rng.next_normal()).clamp(5.8, 9.9));
+        let rh_val = 10f64.powf((0.68 + 0.32 * (log_ms - 10.3) + 0.12 * rng.next_normal()).clamp(0.15, 1.65));
 
         subfind_ids.push(sid);
         m_star.push(ms);

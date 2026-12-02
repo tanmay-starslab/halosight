@@ -7,6 +7,8 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { UI_SANS } from '../utils/typography';
 
+import { fmtSciExp as fmtSci } from '../utils/safeFormat';
+export { fmtSci };
 export interface AtomicTransition {
   id: string;
   ion: string;
@@ -178,12 +180,6 @@ export function fmtFinite(val: number | null | undefined, digits = 2): string {
   if (val === null || val === undefined || !Number.isFinite(val)) return '--';
   const fixed = val.toFixed(digits);
   return val < 0 ? `\u2212${fixed.slice(1)}` : fixed;
-}
-
-export function fmtSci(val: number | null | undefined, digits = 2): string {
-  if (val === null || val === undefined || !Number.isFinite(val)) return '--';
-  if (val === 0) return '0';
-  return val.toExponential(digits);
 }
 
 type LinetoolsTab = 'stack' | 'aodm' | 'catalog' | 'export';

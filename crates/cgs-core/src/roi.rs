@@ -61,11 +61,6 @@ impl RoiBox {
         (self.x1_kpc - self.x0_kpc).abs()
     }
 
-    #[inline]
-    pub fn height_kpc(&self) -> f64 {
-        (self.y1_kpc - self.y0_kpc).abs()
-    }
-
     /// Generate `n_grid × n_grid` cell-centered sky coordinates `(x_kpc, y_kpc)` spanning the ROI.
     pub fn grid_points(&self, n_grid: usize) -> Vec<[f64; 2]> {
         let n = n_grid.clamp(1, 32);

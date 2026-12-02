@@ -681,21 +681,28 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     ];
     for (const relPath of lightThemeModalFiles) {
       const src = readFileSync(resolve(process.cwd(), relPath), 'utf8');
-      const lightBranchMatch = src.match(/if\s*\(isLight\)\s*\{\s*return\s*\{([\s\S]*?)\};\s*\}/);
-      assert.ok(lightBranchMatch, `Expected isLight getPlotTheme() block in ${relPath}`);
-      const lightBlock = lightBranchMatch[1];
+      assert.match(
+        src,
+        /from\s+['"]\.\.\/utils\/plotTheme['"]/,
+        `Expected ${relPath} to import canonical getPlotTheme from ../utils/plotTheme`,
+      );
+    }
 
-      for (const token of ['emerald', 'amber'] as const) {
-        const tokenMatch = lightBlock.match(new RegExp(`${token}:\\s*'(#[0-9a-fA-F]{6})'`));
-        assert.ok(tokenMatch, `Expected hex token "${token}" in Light getPlotTheme() of ${relPath}`);
-        const fg = parseHexRgb(tokenMatch[1]);
-        for (const [surfaceName, rowBg] of lightRowSurfaces) {
-          const ratio = contrastRatio(fg, rowBg);
-          assert.ok(
-            ratio >= 4.5,
-            `Expected >= 4.5:1 contrast for ${relPath} light.${token} (${tokenMatch[1]}) on ${surfaceName}, got ${ratio.toFixed(2)}:1`,
-          );
-        }
+    const plotThemeSrc = readFileSync(resolve(process.cwd(), 'src/utils/plotTheme.ts'), 'utf8');
+    const lightBlockMatch = plotThemeSrc.match(/const\s+LIGHT_PLOT_THEME\s*:\s*PlotTheme\s*=\s*\{([\s\S]*?)\};/);
+    assert.ok(lightBlockMatch, 'Expected LIGHT_PLOT_THEME block in src/utils/plotTheme.ts');
+    const lightBlock = lightBlockMatch[1];
+
+    for (const token of ['emerald', 'amber'] as const) {
+      const tokenMatch = lightBlock.match(new RegExp(`${token}:\\s*'(#[0-9a-fA-F]{6})'`));
+      assert.ok(tokenMatch, `Expected hex token "${token}" in LIGHT_PLOT_THEME of src/utils/plotTheme.ts`);
+      const fg = parseHexRgb(tokenMatch[1]);
+      for (const [surfaceName, rowBg] of lightRowSurfaces) {
+        const ratio = contrastRatio(fg, rowBg);
+        assert.ok(
+          ratio >= 4.5,
+          `Expected >= 4.5:1 contrast for plotTheme.ts light.${token} (${tokenMatch[1]}) on ${surfaceName}, got ${ratio.toFixed(2)}:1`,
+        );
       }
     }
   });

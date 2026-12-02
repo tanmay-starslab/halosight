@@ -176,11 +176,6 @@ where
             .is_some_and(|e| !self.is_expired(e, now))
     }
 
-    /// Remove all expired entries and return how many were evicted.
-    pub fn purge_expired(&mut self) -> usize {
-        self.purge_expired_at(Instant::now())
-    }
-
     pub fn purge_expired_at(&mut self, now: Instant) -> usize {
         let expired_keys: Vec<K> = self
             .entries

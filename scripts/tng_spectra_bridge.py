@@ -23,6 +23,17 @@ from typing import Any
 import h5py
 import numpy as np
 
+try:
+    from _hdf5_common import _attr_float, _attr_str, _sanitize_json
+except ImportError:
+    try:
+        from scripts._hdf5_common import _attr_float, _attr_str, _sanitize_json
+    except ImportError:
+        _script_dir = str(Path(__file__).resolve().parent)
+        if _script_dir not in sys.path:
+            sys.path.insert(0, _script_dir)
+        from _hdf5_common import _attr_float, _attr_str, _sanitize_json
+
 TNG_DEFAULT_LITTLE_H = 0.6774
 
 SIM_DEFAULT_BOX_CKPC_H: dict[str, tuple[float, float]] = {
@@ -58,19 +69,6 @@ def _decode_str_list(val: Any) -> list[str]:
     return out
 
 
-def _attr_float(attrs: Any, key: str, default: float | None = None) -> float | None:
-    if key not in attrs:
-        return default
-    try:
-        arr = np.asarray(attrs[key]).ravel()
-        if arr.size == 0:
-            return default
-        v = float(arr[0])
-        return v if math.isfinite(v) else default
-    except Exception:
-        return default
-
-
 def _attr_int(attrs: Any, key: str, default: int | None = None) -> int | None:
     if key not in attrs:
         return default
@@ -79,15 +77,6 @@ def _attr_int(attrs: Any, key: str, default: int | None = None) -> int | None:
         if arr.size == 0:
             return default
         return int(arr[0])
-    except Exception:
-        return default
-
-
-def _attr_str(attrs: Any, key: str, default: str = "") -> str:
-    if key not in attrs:
-        return default
-    try:
-        return _decode_str(attrs[key])
     except Exception:
         return default
 
@@ -147,10 +136,6 @@ def _read_ray_dirs(f: h5py.File, n_rays: int) -> np.ndarray:
         out[valid] = raw[valid] / norms[valid, None]
         return out
     return np.broadcast_to(default, (n_rays, 3)).copy()
-
-
-def _read_ray_dir(f: h5py.File) -> np.ndarray | None:
-    return _read_ray_dir_at(f, 0)
 
 
 def _inspect_ray_dir_summary(f: h5py.File) -> tuple[np.ndarray | None, bool]:
@@ -260,10 +245,6 @@ def _read_ray_total_dls(f: h5py.File, n_rays: int) -> np.ndarray | None:
     out = arr[:n_rays].astype(np.float64, copy=True)
     out[~np.isfinite(out)] = np.nan
     return out
-
-
-def _read_ray_total_dl(f: h5py.File) -> float | None:
-    return _read_ray_total_dl_at(f, 0)
 
 
 def _inspect_ray_total_dl_summary(f: h5py.File) -> tuple[float | None, bool]:
@@ -822,30 +803,6 @@ def extract_spectrum(path: Path, index: int) -> dict[str, Any]:
             "ray_dir": ray_dir.tolist() if ray_dir is not None else None,
             "ray_total_dl": ray_total_dl,
         }
-
-
-def _sanitize_json(obj: Any) -> Any:
-    """Recursively sanitize floats and NumPy values so strict JSON (`allow_nan=False`) always succeeds.
-
-    Non-finite float scalars (`NaN`, `+Inf`, `-Inf`) are converted to `None` (`null` in JSON);
-    NumPy scalars/arrays are converted to native Python types with non-finite entries sanitized.
-    """
-    if obj is None or isinstance(obj, (bool, int, str)):
-        return obj
-    if isinstance(obj, (float, np.floating)):
-        v = float(obj)
-        return v if math.isfinite(v) else None
-    if isinstance(obj, np.integer):
-        return int(obj)
-    if isinstance(obj, np.ndarray):
-        if np.issubdtype(obj.dtype, np.floating):
-            return [float(x) if math.isfinite(float(x)) else None for x in obj.tolist()] if obj.ndim == 1 else _sanitize_json(obj.tolist())
-        return _sanitize_json(obj.tolist())
-    if isinstance(obj, dict):
-        return {str(k): _sanitize_json(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_json(item) for item in obj]
-    return obj
 
 
 def _parse_pos3(raw: str) -> tuple[float, float, float]:

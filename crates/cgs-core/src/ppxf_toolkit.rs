@@ -861,60 +861,8 @@ pub fn synthesize_ppxf_spectrum(
 }
 
 /// Solve a small dense linear system $A x = b$ via Gaussian elimination with partial pivoting.
-fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
-    let n = b.len();
-    if n == 0 {
-        return Some(Vec::new());
-    }
-    for col in 0..n {
-        let mut pivot_row = col;
-        let mut max_val = a[col][col].abs();
-        if !max_val.is_finite() {
-            return None;
-        }
-        for (r, row) in a.iter().enumerate().skip(col + 1) {
-            let v = row[col].abs();
-            if !v.is_finite() {
-                return None;
-            }
-            if v > max_val {
-                max_val = v;
-                pivot_row = r;
-            }
-        }
-        if max_val < 1e-14 || !max_val.is_finite() {
-            return None;
-        }
-        if pivot_row != col {
-            a.swap(col, pivot_row);
-            b.swap(col, pivot_row);
-        }
-        let pivot = a[col][col];
-        for r in (col + 1)..n {
-            let factor = a[r][col] / pivot;
-            if !factor.is_finite() {
-                return None;
-            }
-            if factor.abs() > 0.0 {
-                for c in col..n {
-                    a[r][c] -= factor * a[col][c];
-                }
-                b[r] -= factor * b[col];
-            }
-        }
-    }
-    let mut x = vec![0.0_f64; n];
-    for r in (0..n).rev() {
-        let mut sum = b[r];
-        for c in (r + 1)..n {
-            sum -= a[r][c] * x[c];
-        }
-        x[r] = sum / a[r][r];
-        if !x[r].is_finite() {
-            return None;
-        }
-    }
-    Some(x)
+fn solve_linear_system(a: Vec<Vec<f64>>, b: Vec<f64>) -> Option<Vec<f64>> {
+    crate::math_util::solve_linear_system_with_tol(a, b, 1.0e-14, true)
 }
 
 /// Invert a small symmetric positive-definite matrix using Gaussian elimination with pivoting.
