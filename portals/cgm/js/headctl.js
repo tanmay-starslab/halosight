@@ -53,7 +53,6 @@ const CSS = `.v3d-stage{--hc-h:48px;--hc-b:32px;--hc-top:48px}
   backdrop-filter:var(--s-blur,blur(14px) saturate(1.5));-webkit-backdrop-filter:var(--s-blur,blur(14px) saturate(1.5));border-radius:14px}
 @container (min-width:720px){.v3d-hc,.v3d-hp,.v3d-stage:has(.v3d-hc) .v3d-msg{left:50%;transform:translateX(-50%)}}
 @container (min-width:720px) and (max-width:1099px){.v3d-panel .v3d-hc,.v3d-panel .v3d-hp,.v3d-panel .v3d-stage:has(.v3d-hc) .v3d-msg{left:12px;transform:none}}
-.v3d:fullscreen .v3d-stage:has(.v3d-hc) .v3d-lines,.v3d.v3d-fs .v3d-stage:has(.v3d-hc) .v3d-lines{top:auto;bottom:110px}
 .v3d-hc{top:var(--hc-top);width:min(264px,calc(100% - 24px));height:var(--hc-h);display:flex;align-items:center;gap:7px;padding:4px;font:600 12px/15px system-ui,sans-serif}
 .v3d-hc .hc-cam{flex:none;height:100%;aspect-ratio:4/3;border-radius:10px;overflow:hidden;background:rgba(255,255,255,.06)}
 .v3d-hc.tilt .hc-cam{display:none}

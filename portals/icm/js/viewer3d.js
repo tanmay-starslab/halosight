@@ -275,9 +275,6 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
 .v3d-leg .ttl{font:500 11.5px var(--sans,system-ui,sans-serif);color:var(--s-ink);margin-bottom:3px}
 .v3-cloudy-badge{display:inline-block;margin-left:5px;padding:1px 5px;border-radius:3px;font:600 9.5px/1.3 var(--mono,ui-monospace,monospace);letter-spacing:.02em;color:var(--s-ink2);background:rgba(255,255,255,.08);border:1px solid var(--s-rule);vertical-align:1px}
 .v3d-leg .st{margin-top:4px;font:11px var(--sans,system-ui,sans-serif)}.v3d-leg .st i{display:inline-block;width:46px;height:8px;border-radius:2px;vertical-align:middle;margin-right:6px;background:linear-gradient(90deg,#4d6fd0,#fff4e6,#ffb347)}
-.v3d-lines[hidden]{display:none}.v3d-lines{right:10px;bottom:48px;display:flex;flex-direction:column;gap:2px;font-size:11.5px;padding:4px 8px}
-.v3d-lines i{display:inline-block;width:20px;height:0;border-top:2px solid;vertical-align:middle;margin-right:5px}
-.v3d-lines i.sel{border-top-width:5px;outline:1px dashed var(--s-ink);outline-offset:2px}
 .v3d-scale{left:50%;bottom:12px;transform:translateX(-50%);font:11px var(--mono,ui-monospace,monospace);text-align:center;padding:3px 8px}
 .v3d-scale i{display:block;height:6px;border:1.5px solid var(--s-ink2);border-top:0;margin:0 auto 2px}
 /* vel3d: the words at the two ends of a diverging velocity bar */
@@ -300,7 +297,7 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
 /* Phase 3 thumbnail (mountThumb): the canvas fills the host, no overlays but a field tag and a 3D tag */
 .v3d.v3d-thumb{position:absolute;inset:0;border-radius:inherit;overflow:hidden}
 .v3d-thumb .v3d-stage{cursor:pointer;touch-action:auto;border-radius:inherit}
-.v3d-thumb .v3d-tr,.v3d-thumb .v3d-leg,.v3d-thumb .v3d-lines,.v3d-thumb .v3d-scale{display:none}
+.v3d-thumb .v3d-tr,.v3d-thumb .v3d-leg,.v3d-thumb .v3d-scale{display:none}
 .v3d-thumb .v3d-msg{left:8px;top:8px;max-width:calc(100% - 16px);font-size:10.5px;padding:3px 6px}.v3d-thumb .v3d-msg small{display:none}
 .v3d-thumb .v3d-tt{display:flex;position:absolute;left:10px;right:10px;bottom:10px;justify-content:space-between;align-items:center;pointer-events:none;font:500 10.5px var(--mono,ui-monospace,monospace)}
 .v3d-tt span{background:rgba(8,10,18,.58);backdrop-filter:blur(14px) saturate(1.5);-webkit-backdrop-filter:blur(14px) saturate(1.5);padding:3px 8px;border-radius:7px;color:#f1ecff;box-shadow:inset 0 0 0 1px var(--s-edge),var(--s-hi)}
@@ -455,16 +452,15 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
   --cg-press:linear-gradient(180deg,rgba(0,0,0,.26),rgba(0,0,0,.16));--cg-tint:rgba(255,255,255,.045);--cg-well:rgba(0,0,0,.26);--cg-raised:rgba(255,255,255,.13)}
 /* nested glass inside the fullscreen panel: tint and edge only, no second backdrop blur */
 .v3d .v3c-card{background:var(--cg-tint);box-shadow:var(--cg-hi);backdrop-filter:none;-webkit-backdrop-filter:none}
-.v3d:fullscreen .v3d-lines,.v3d.v3d-fs .v3d-lines{right:auto;left:12px;bottom:auto;top:52px}
 body.v3d-noscroll{overflow:hidden}
 .v3d-sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 /* Phase 3: the stage is a square fraction of the page (614 px at a 1024 px viewport), so the narrow-stage rule keys on the
    stage width too: under 720 px of stage the scale bar leaves the bottom row it would share with the colour bar */
 .v3d{container-type:inline-size}
 @container (max-width:719px){.v3d-scale{left:12px;top:12px;bottom:auto;transform:none}.v3d-msg{top:48px}
-  .v3d-id{flex-direction:column;align-items:flex-end;gap:0;padding:4px 8px;font-size:11px}.v3d-id .g{font-size:11px}.v3d-lines{bottom:72px}}
+  .v3d-id{flex-direction:column;align-items:flex-end;gap:0;padding:4px 8px;font-size:11px}.v3d-id .g{font-size:11px}}
 @container (max-width:479px){.v3d .v3d-leg{width:min(220px,calc(100% - 150px))}}   /* phones: the colour key stops 12 px short of the ID badge */
-@media (max-width:720px){.v3d-lines{display:none}.v3d-msg{max-width:calc(100% - 24px);top:48px}.v3d-leg{width:min(220px,62%)}
+@media (max-width:720px){.v3d-msg{max-width:calc(100% - 24px);top:48px}.v3d-leg{width:min(220px,62%)}
   /* tune3: the scale bar moves to the top-left corner on narrow screens, so it never shares a row with the colour bar */
   .v3d-scale{left:12px;top:12px;bottom:auto;transform:none}
   /* fix-ui V9: in fullscreen with the settings panel open, the panel is opaque and the colour bar under it is hidden */
@@ -568,7 +564,6 @@ async function create(app, opts = {}) {
     <div class="v3d-tr"><button type="button" id="v3-ctl-toggle" aria-expanded="true" aria-controls="v3-ctl" data-tip="Show or hide the 3D settings">Controls</button><button type="button" id="v3-fs-exit" data-tip="Back to the page (Esc)">Exit fullscreen</button></div>
     <div class="v3d-ov v3d-scale" aria-hidden="true"><i></i><span>100 kpc</span></div>
     <div class="v3d-ov v3d-leg" hidden><div class="ttl"></div><div class="bar"></div><div class="ticks"></div><div class="ends" hidden><span></span><span></span></div><div class="st" hidden><i></i><span></span></div><div class="off" hidden>stars off (Layers)</div><div class="gd" hidden></div></div>
-    <div class="v3d-ov v3d-lines" aria-hidden="true"><span><i style="border-color:var(--lib-line)"></i>library</span><span><i style="border-color:var(--s-accent)"></i>generated</span><span><i style="border-color:var(--s-fit)"></i>custom</span><span><i class="sel" style="border-color:var(--s-ink)"></i>selected</span></div>
     <div class="v3d-tt" aria-hidden="true"><span class="f"></span><span>3D</span></div>
     <button type="button" class="v3d-id" id="v3-id" data-testid="v3d-id" aria-controls="pop-licence" aria-expanded="false" aria-haspopup="dialog" data-tip="Data and credits" hidden><span class="s"></span><span class="g"></span><span class="z"></span></button></div>
     <div class="v3d-save-pop" id="v3-save-pop" role="dialog" aria-label="Save 3D view" hidden>
@@ -2340,7 +2335,6 @@ vec3 starAt(vec3 p, int l) {`)
   controls.addEventListener("change", () => syncPivot());
   controls.addEventListener("end", () => syncPivot(true));
   function setLines(m) { if (!["selected", "showcase", "all", "none"].includes(m)) return; linesMode = m; q("#v3-lines").value = m;
-    const key = el.querySelector(".v3d-lines"); if (key) key.hidden = m === "none";   // no lines drawn: no line key
     refreshLines(); }
 
   const onSel = ev => { select(ev.detail?.id); syncPivot(); }, onCat = () => refreshLines();

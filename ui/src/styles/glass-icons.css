@@ -1,0 +1,105 @@
+/**
+ * HaloSight Glossy Prismatic-Glass Icon System — Pack I1 Styles
+ *
+ * Theme-aware depth shadows, specular sheen, crisp UI contrast (>= 3:1) on both
+ * Dark (#0b101b) and Light (#f5f6f8) surfaces, tactile hover/active feedback,
+ * and WCAG 2.2 prefers-reduced-motion compliance.
+ */
+
+:root,
+[data-theme='dark'] {
+  --hs-icon-filter: drop-shadow(0 2px 5px rgba(2, 6, 23, 0.58)) drop-shadow(0 0 1px rgba(148, 163, 184, 0.28));
+  --hs-icon-filter-hover: drop-shadow(0 4px 10px rgba(56, 189, 248, 0.36)) drop-shadow(0 1px 3px rgba(2, 6, 23, 0.65)) brightness(1.06);
+  --hs-icon-filter-active: drop-shadow(0 1px 2px rgba(2, 6, 23, 0.72)) brightness(0.98);
+  --hs-icon-filter-selected: drop-shadow(0 0 8px rgba(251, 191, 36, 0.34)) drop-shadow(0 2px 5px rgba(2, 6, 23, 0.55)) brightness(1.05);
+  --hs-icon-sheen-opacity: 1;
+  --hs-icon-rim-opacity: 1;
+}
+
+[data-theme='light'] {
+  --hs-icon-filter: drop-shadow(0 2px 4px rgba(15, 23, 42, 0.24)) drop-shadow(0 0 1px rgba(15, 23, 42, 0.36));
+  --hs-icon-filter-hover: drop-shadow(0 4px 9px rgba(15, 76, 129, 0.32)) drop-shadow(0 1px 3px rgba(15, 23, 42, 0.28)) brightness(1.05);
+  --hs-icon-filter-active: drop-shadow(0 1px 2px rgba(15, 23, 42, 0.34)) brightness(0.97);
+  --hs-icon-filter-selected: drop-shadow(0 0 7px rgba(15, 76, 129, 0.34)) drop-shadow(0 2px 4px rgba(15, 23, 42, 0.24)) brightness(1.04);
+  --hs-icon-sheen-opacity: 0.92;
+  --hs-icon-rim-opacity: 0.88;
+}
+
+.hs-glass-icon {
+  display: inline-block;
+  vertical-align: middle;
+  flex-shrink: 0;
+  overflow: visible;
+  filter: var(--hs-icon-filter);
+  transform: translateZ(0);
+  transition:
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 180ms ease;
+}
+
+.hs-glass-icon .hs-glass-sheen {
+  opacity: var(--hs-icon-sheen-opacity);
+  transition: opacity 180ms ease;
+}
+
+.hs-glass-icon .hs-glass-rim {
+  opacity: var(--hs-icon-rim-opacity);
+}
+
+button:hover > .hs-glass-icon,
+button:hover .hs-glass-icon,
+a:hover > .hs-glass-icon,
+.hs-glass-icon:hover {
+  transform: translateY(-1px) scale(1.06);
+  filter: var(--hs-icon-filter-hover);
+}
+
+button:active > .hs-glass-icon,
+button:active .hs-glass-icon,
+a:active > .hs-glass-icon,
+.hs-glass-icon:active {
+  transform: translateY(0) scale(0.95);
+  filter: var(--hs-icon-filter-active);
+}
+
+[aria-selected='true'] .hs-glass-icon,
+[aria-pressed='true'] .hs-glass-icon,
+.active > .hs-glass-icon {
+  filter: var(--hs-icon-filter-selected);
+}
+
+/* Harmonized spacing for shell navigation slots */
+.cgs-ws-tab {
+  gap: 5px;
+}
+
+.header-breadcrumb .crumb-track {
+  gap: 6px;
+}
+
+.status-bar .status-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.status-bar .sb-icon {
+  margin-right: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hs-glass-icon,
+  .hs-glass-icon .hs-glass-sheen,
+  button:hover > .hs-glass-icon,
+  button:hover .hs-glass-icon,
+  a:hover > .hs-glass-icon,
+  .hs-glass-icon:hover,
+  button:active > .hs-glass-icon,
+  button:active .hs-glass-icon,
+  a:active > .hs-glass-icon,
+  .hs-glass-icon:active {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+}
