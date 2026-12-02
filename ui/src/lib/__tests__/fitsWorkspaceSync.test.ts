@@ -4,10 +4,12 @@ import { resolve } from 'node:path';
 import { test } from 'node:test';
 import {
   buildLive2DMapRequest,
+  formatMapUnitAscii,
   formatMapUnitUnicode,
   Live2DSyncController,
   MAP_2D_AXES,
   MAP_2D_FIELDS,
+  mapIonToStoreField,
   mapStoreFieldTo2DField,
   projectRayTo2DMap,
   resolveBackendMapIdentity,
@@ -196,4 +198,63 @@ test('FitsWorkspace wires enablePvSlit: true, pvPanelEl, backend /api/maps/rende
   assert.ok(src.includes('data-slot="axis-select"'), 'FitsWorkspace must render projection axis selector');
   assert.ok(src.includes('data-action="export-png"'), 'FitsWorkspace must provide 1-click PNG export');
   assert.ok(src.includes('data-action="export-fits"'), 'FitsWorkspace must provide 1-click FITS export');
+  assert.ok(src.includes('hideExportFitsButton: true'), 'FitsWorkspace must hide duplicate toolbar Export FITS button');
+  assert.ok(src.includes("changed.has('engineMode')"), 'FitsWorkspace must refresh when engineMode changes');
+  assert.ok(!src.includes("st.engineMode === 'rust-local' || Boolean(obj.hdf5Path)"), 'FitsWorkspace must not misclassify catalog galaxies as local snapshots in rust-local mode');
+});
+
+test('formatMapUnitAscii converts Unicode display units into strict 7-bit FITS ASCII', () => {
+  assert.equal(formatMapUnitAscii('log₁₀(cm⁻²)'), 'log10(cm^-2)');
+  assert.equal(formatMapUnitAscii('log₁₀(Z/Z☉)'), 'log10(Z/Zsun)');
+  assert.equal(formatMapUnitAscii('log₁₀(K cm⁻³)'), 'log10(K cm^-3)');
+  assert.equal(formatMapUnitAscii('km/s'), 'km/s');
+  assert.equal(formatMapUnitAscii(''), 'dimensionless');
+  for (const field of MAP_2D_FIELDS) {
+    const ascii = formatMapUnitAscii(field.unit);
+    assert.ok(/^[\x20-\x7e]+$/.test(ascii), `Expected strict 7-bit ASCII for ${field.id}, got ${ascii}`);
+  }
+});
+
+test('mapIonToStoreField maps Spectra ions/labels to 3D FieldId', () => {
+  assert.equal(mapIonToStoreField('OVI_1032'), 'OVI');
+  assert.equal(mapIonToStoreField('O VI'), 'OVI');
+  assert.equal(mapIonToStoreField('HI_1216'), 'HI');
+  assert.equal(mapIonToStoreField('MgII_2796'), 'MgII');
+  assert.equal(mapIonToStoreField('CIV_1548'), 'CIV');
+  assert.equal(mapIonToStoreField('NeVIII_770'), 'NeVIII');
+  assert.equal(mapIonToStoreField('OVII_21.6'), 'OVII');
+  assert.equal(mapIonToStoreField('OVIII_18.97'), 'OVIII');
+  assert.equal(mapIonToStoreField('SiIV_1394'), null);
+});
+
+test('projectRayTo2DMap returns 2D projected impact radius and ray trajectory across XY/XZ/YZ', () => {
+  const ray = { impactB: 0.5, azimuthDeg: 0, inclinationDeg: 60 };
+  const xy = projectRayTo2DMap(ray, 'xy');
+  assert.ok(Math.abs(xy.bProjNorm - Math.hypot(xy.nx, xy.ny)) < 1e-9);
+  assert.ok(Math.abs(xy.bProjNorm) < 1e-6, 'At az=0, inc=60, closest approach projects to center in XY');
+  assert.ok(Math.hypot(xy.dirX, xy.dirY) > 0.9, '3D ray trajectory lies in XY plane at az=0');
+  assert.ok(Math.hypot(xy.endNx - xy.startNx, xy.endNy - xy.startNy) > 1.5);
+
+  const xz = projectRayTo2DMap(ray, 'xz');
+  assert.ok(Math.abs(xz.bProjNorm - 0.5) < 1e-6);
+  assert.ok(Math.abs(xz.bProjNorm - Math.hypot(xz.nx, xz.ny)) < 1e-9);
+
+  // resolveBackendMapIdentity must not label built-in demo snapshots as live-backend even if isLocalSnapshot is true
+  const demoSnap = resolveBackendMapIdentity({ id: 'native-0', name: 'Local' }, 'demo-cgm-halo', true);
+  assert.equal(demoSnap.dataSource, 'backend-demo');
+});
+
+test('SpectraPane & Observatory2DInspector parity checks for audit37 fixes', () => {
+  const spectraSrc = readFileSync(resolve(process.cwd(), 'src/components/SpectraPane.ts'), 'utf8');
+  assert.ok(spectraSrc.includes("c.uvLsf ?? ''"), 'SpectraPane must include uvLsf in cast & LSF keys');
+  assert.ok(spectraSrc.includes('!hasTabulatedUvLsf'), 'SpectraPane must not overwrite COS tabulated LSF with Gaussian reconvolution');
+  assert.ok(spectraSrc.includes('setObservedRedshift(state.activeObject.redshift)'), 'SpectraPane must sync zObs on activeObject switch');
+  assert.ok(spectraSrc.includes('Number.isFinite(obsZ) ? obsZ'), 'SpectraPane must preserve explicit zObs = 0');
+
+  const obsSrc = readFileSync(resolve(process.cwd(), 'src/components/Observatory2DInspector.ts'), 'utf8');
+  assert.ok(obsSrc.includes('toNormAndPix(ev, true)'), 'Observatory2DInspector must clamp out-of-bounds drag releases');
+  assert.ok(obsSrc.includes('formatMapUnitAscii('), 'Observatory2DInspector must export strict ASCII BUNIT');
+  assert.ok(obsSrc.includes("map?.pvSource === 'none'"), 'Observatory2DInspector must block bogus PV requests on 2D FITS');
+  assert.ok(obsSrc.includes("source_mode: 'snapshot'"), 'Observatory2DInspector must route 2D projection PV slits to snapshot mode');
+  assert.ok(obsSrc.includes('st.transfer.colormap'), 'Observatory2DInspector PV diagram must honor active store colormap');
 });

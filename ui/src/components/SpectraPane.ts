@@ -2767,7 +2767,10 @@ export class SpectraPane {
     this.unsubSettings = settingsStore.subscribe((settings, changed) => {
       if (changed.has('lsfMode')) {
         const st = store.get();
-        if (this.lastSource === 'rust-local') {
+        this.lastLsfKey = this.buildLsfKey(st);
+        const hasTabulatedUvLsf =
+          Boolean(st.spectraControls.uvLsf) && settings.lsfMode !== 'none';
+        if (this.lastSource === 'rust-local' && !hasTabulatedUvLsf) {
           this.reconvolveSpectra(st);
           this.syncInspector();
           this.draw();
@@ -2811,8 +2814,11 @@ export class SpectraPane {
       const nextLsfKey = this.buildLsfKey(state);
       const lsfChanged = nextLsfKey !== this.lastLsfKey;
       this.lastLsfKey = nextLsfKey;
-      // Server spectra carry flux_true, so R and S/N changes skip the raycast.
-      const reconvolve = lsfChanged && this.lastSource === 'rust-local';
+      const hasTabulatedUvLsf =
+        Boolean(state.spectraControls.uvLsf) && settingsStore.get().lsfMode !== 'none';
+      // Server spectra carry flux_true, so R and S/N changes skip the raycast only when Gaussian/bypass LSF is active.
+      // When tabulated COS UV LSF is selected, re-cast on the server so tabulated LSF wings are preserved.
+      const reconvolve = lsfChanged && this.lastSource === 'rust-local' && !hasTabulatedUvLsf;
       const needsCast =
         changed.has('activeObject') ||
         changed.has('engineMode') ||
@@ -2831,6 +2837,9 @@ export class SpectraPane {
       }
 
       if (changed.has('activeObject')) {
+        if (Number.isFinite(state.activeObject.redshift)) {
+          setObservedRedshift(state.activeObject.redshift);
+        }
         if (this.externalSalsaMode === 'spectra_only') {
           this.externalSalsaPayload = null;
           this.externalSalsaMode = null;
@@ -2853,6 +2862,19 @@ export class SpectraPane {
         this.syncProvenance(state);
         this.syncComparisonUi();
         this.syncEmissionSbStrip(state);
+      }
+
+      if (changed.has('activeField')) {
+        const fieldKey = state.activeField.toLowerCase();
+        const match = this.spectra.find(
+          (spec) => this.getIonSpeciesKey(spec).toLowerCase() === fieldKey,
+        );
+        if (match && this.selectedIonId !== match.ionId) {
+          this.setSelectedIonId(match.ionId);
+          this.syncSelectedHighlight();
+          this.syncInspector();
+          this.draw();
+        }
       }
 
       if (changed.has('colorblindSafe')) {
@@ -3991,6 +4013,7 @@ export class SpectraPane {
       Math.round(r.azimuthDeg),
       Math.round(r.inclinationDeg),
       c.velWindow,
+      c.uvLsf ?? '',
     ].join('|');
   }
 
@@ -4002,8 +4025,10 @@ export class SpectraPane {
     vTag: string;
   } {
     const isObsFrame = settingsStore.get().velocityFrame === 'observed';
+    const obsZ = getObservatoryState().zObs;
+    const objZ = store.get().activeObject.redshift;
     const zFrame = isObsFrame
-      ? (getObservatoryState().zObs || store.get().activeObject.redshift || 0)
+      ? (Number.isFinite(obsZ) ? obsZ : Number.isFinite(objZ) ? objZ : 0)
       : 0;
     const scale = isObsFrame ? 1 + zFrame : 1;
     return {
@@ -4014,10 +4039,10 @@ export class SpectraPane {
     };
   }
 
-  /** R and S/N only change the LSF and noise, which `reconvolveSpectra` redoes from flux_true. */
+  /** R and S/N only change the LSF and noise, which `reconvolveSpectra` redoes from flux_true (when Gaussian). */
   private buildLsfKey(st: StudioState): string {
     const c = st.spectraControls;
-    return [c.rUV, c.rEUV, c.rXray, c.snr, settingsStore.get().lsfMode].join('|');
+    return [c.rUV, c.rEUV, c.rXray, c.snr, c.uvLsf ?? '', settingsStore.get().lsfMode].join('|');
   }
 
   /** Re-convolve server spectra for the current R and S/N without another raycast. */
@@ -8185,9 +8210,15 @@ export class SpectraPane {
         ? this.deriveClientAnomalies(res.spectra)
         : (res.anomalies ?? []);
       // R or S/N moved while this cast was in flight: catch up without dropping the result.
-      if (this.buildLsfKey(store.get()) !== sentLsfKey) {
-        if (res.source === 'rust-local') this.reconvolveSpectra(store.get());
-        else this.scheduleCast();
+      const curSt = store.get();
+      if (this.buildLsfKey(curSt) !== sentLsfKey) {
+        const hasTabulatedUvLsf =
+          Boolean(curSt.spectraControls.uvLsf) && settingsStore.get().lsfMode !== 'none';
+        if (res.source === 'rust-local' && !hasTabulatedUvLsf) {
+          this.reconvolveSpectra(curSt);
+        } else {
+          this.scheduleCast();
+        }
       }
       if (res.hosted) {
         this.activeHosted = res.hosted;
