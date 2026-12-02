@@ -1313,17 +1313,10 @@ struct CameraBasis {
     v_axis: [f64; 3],
 }
 
-fn normalize3(v: [f64; 3]) -> [f64; 3] {
-    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if n > 1.0e-12 {
-        [v[0] / n, v[1] / n, v[2] / n]
-    } else {
-        [1.0, 0.0, 0.0]
-    }
-}
+use crate::math_util::dot3;
 
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+fn normalize3(v: [f64; 3]) -> [f64; 3] {
+    crate::math_util::normalize3_or(v, [1.0, 0.0, 0.0])
 }
 
 fn camera_basis_from_angles(yaw_deg: f64, pitch_deg: f64) -> CameraBasis {
@@ -2507,9 +2500,7 @@ fn build_compare_csv(
     out
 }
 
-fn escape_latex(s: &str) -> String {
-    crate::vo_interop::escape_latex(s)
-}
+use crate::text_util::escape_latex;
 
 fn build_compare_latex(
     a: &ResolvedSimMeta,

@@ -2209,4 +2209,31 @@ mod tests {
         assert!(!los_nan.is_empty());
         assert!(los_nan.iter().all(|p| p.dl_kpc.is_finite() && p.dl_kpc > 0.0));
     }
+
+    #[test]
+    fn test_los_parcel_from_ray_sample_with_and_without_snapshot() {
+        let snap = GasSnapshot::generate_synthetic_cgm(32, 99);
+        let sample = RayCellSample {
+            s_kpc: 25.0,
+            dl_kpc: 1.5,
+            v_los_kms: -42.0,
+            nh_cm3: 1.0e-3,
+            temp_k: 1.0e5,
+            z_zsun: 0.1,
+            cell_index: 0,
+            ion_densities: [0.0; crate::ionization::NUM_IONS],
+        };
+        let with_snap = LosParcelInput::from_ray_sample(&sample, Some(&snap));
+        assert!((with_snap.log_nh - (-3.0)).abs() < 1e-12);
+        assert!((with_snap.log_t - 5.0).abs() < 1e-12);
+        assert!((with_snap.log_z - (-1.0)).abs() < 1e-12);
+        assert!((with_snap.dl_kpc - 1.5).abs() < 1e-12);
+        assert!((with_snap.v_los_kms - (-42.0)).abs() < 1e-12);
+        assert!(with_snap.radius_kpc.is_finite() && with_snap.radius_kpc >= 0.0);
+
+        let without_snap = LosParcelInput::from_ray_sample(&sample, None);
+        assert_eq!(without_snap.b_mag_ug, 0.0);
+        assert_eq!(without_snap.radius_kpc, 25.0);
+        assert_eq!(without_snap.v_r_kms, -42.0);
+    }
 }

@@ -49,8 +49,6 @@ pub struct TerminalState {
     /// Deterministic test override for `CGS_ENABLE_LOCAL_TERMINAL` so unit tests do not
     /// race on process-global environment variables.
     enabled_override: Option<bool>,
-    /// Optional working directory override for deterministic tests.
-    cwd_override: Option<PathBuf>,
 }
 
 impl TerminalState {
@@ -64,12 +62,6 @@ impl TerminalState {
         self
     }
 
-    /// Override default working directory.
-    pub fn with_cwd_override(mut self, cwd: impl Into<PathBuf>) -> Self {
-        self.cwd_override = Some(cwd.into());
-        self
-    }
-
     /// True only when explicitly opted in via `CGS_ENABLE_LOCAL_TERMINAL=1` (or test override).
     pub fn is_opt_in_enabled(&self) -> bool {
         if let Some(forced) = self.enabled_override {
@@ -80,9 +72,6 @@ impl TerminalState {
 
     /// Resolve default working directory for terminal commands.
     pub fn default_cwd(&self) -> PathBuf {
-        if let Some(ref dir) = self.cwd_override {
-            return dir.clone();
-        }
         std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
     }
 

@@ -1,4 +1,4 @@
-import { triggerBlobDownload } from '../lib/exportUtils';
+import { downloadBlob } from '../utils/binaryExport';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
@@ -7,6 +7,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { UI_SANS } from '../utils/typography';
+import { fmtSci } from '../utils/safeFormat';
 export type StarforgeTabId = 'map' | 'imf' | 'npdf' | 'sfe';
 export type StarforgeColormapId = 'inferno' | 'viridis' | 'cividis';
 
@@ -230,7 +231,6 @@ export interface StarforgeGmcModalOptions {
   onClose?: () => void;
 }
 
-
 function sampleColormapRgb(tRaw: number, cmap: StarforgeColormapId): [number, number, number] {
   const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
   const stops: Record<StarforgeColormapId, Array<[number, number, number]>> = {
@@ -270,14 +270,6 @@ function sampleColormapRgb(tRaw: number, cmap: StarforgeColormapId): [number, nu
   ];
 }
 
-function fmtSci(val: number, digits = 2): string {
-  if (!Number.isFinite(val) || val === 0) return '0';
-  const exp = Math.floor(Math.log10(Math.abs(val)));
-  if (exp >= -2 && exp <= 3) return val.toFixed(digits);
-  const mant = val / Math.pow(10, exp);
-  return `${mant.toFixed(digits)}e${exp}`;
-}
-
 async function copyText(text: string): Promise<boolean> {
   if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
     try {
@@ -301,11 +293,6 @@ async function copyText(text: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-function downloadBlob(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
-  const blob = new Blob([content], { type: mime });
-  triggerBlobDownload(blob, filename);
 }
 
 export class StarforgeGmcModal {
@@ -807,7 +794,7 @@ export class StarforgeGmcModal {
         bibtex?: string | null;
       };
       if (format === 'csv' && json.csv) {
-        downloadBlob(json.filename, json.csv, 'text/csv;charset=utf-8');
+        downloadBlob(json.filename, new Blob([json.csv], { type: 'text/csv;charset=utf-8' }));
         uisfx.play('select');
         this.opts.onNotify?.('Downloaded STARFORGE CSV', json.filename);
       } else if (format === 'latex' && json.apj_latex) {

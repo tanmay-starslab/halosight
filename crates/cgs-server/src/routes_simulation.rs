@@ -1,6 +1,7 @@
 //! Simulation & snapshot inspection, generalized HDF5/FITS loading bridge,
 //! subvolume streaming, and Monte Carlo sightline survey handlers.
 
+use crate::api_helpers::bad_request;
 use crate::{routes_spectra::resolve_ionization_model, AppState};
 use axum::{
     extract::{Query, State},
@@ -1810,10 +1811,6 @@ pub struct RecenterResponse {
 
 /// Upper bound on the starting shrinking-sphere radius [kpc] (larger than any zoom box).
 const MAX_RECENTER_RADIUS_KPC: f64 = 1.0e5;
-
-fn bad_request(msg: &str) -> Response {
-    (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))).into_response()
-}
 
 /// Solve the galaxy centre, rest frame and face-on basis of the loaded snapshot and apply them.
 pub(crate) async fn simulation_recenter_handler(

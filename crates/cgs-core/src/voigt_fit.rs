@@ -1379,62 +1379,7 @@ fn auto_seed_components(tr: &ResolvedTransition, max_k: usize) -> Vec<VoigtCompo
 }
 
 /// Solve a linear system $M x = b$ ($n \times n$, row-major flat buffer) in-place via
-/// Gaussian elimination with partial pivoting. Returns `false` if singular.
-fn solve_linear_system_flat(n: usize, a: &mut [f64], b: &mut [f64], x: &mut [f64]) -> bool {
-    if n == 0 {
-        return true;
-    }
-    if a.len() < n * n || b.len() < n || x.len() < n {
-        return false;
-    }
-    for col in 0..n {
-        let mut pivot_row = col;
-        let mut pivot_abs = a[col * n + col].abs();
-        for row in (col + 1)..n {
-            let v = a[row * n + col].abs();
-            if v > pivot_abs {
-                pivot_abs = v;
-                pivot_row = row;
-            }
-        }
-        if !pivot_abs.is_finite() || pivot_abs < 1e-18 {
-            return false;
-        }
-        if pivot_row != col {
-            for k in col..n {
-                a.swap(col * n + k, pivot_row * n + k);
-            }
-            b.swap(col, pivot_row);
-        }
-        let diag = a[col * n + col];
-        for row in (col + 1)..n {
-            let factor = a[row * n + col] / diag;
-            if factor == 0.0 {
-                continue;
-            }
-            a[row * n + col] = 0.0;
-            let col_off = col * n;
-            let row_off = row * n;
-            for k in (col + 1)..n {
-                a[row_off + k] -= factor * a[col_off + k];
-            }
-            b[row] -= factor * b[col];
-        }
-    }
-    for row in (0..n).rev() {
-        let mut s = b[row];
-        let row_off = row * n;
-        for k in (row + 1)..n {
-            s -= a[row_off + k] * x[k];
-        }
-        let d = a[row_off + row];
-        if !d.is_finite() || d.abs() < 1e-18 {
-            return false;
-        }
-        x[row] = s / d;
-    }
-    true
-}
+use crate::math_util::solve_linear_system_flat;
 
 /// Invert a symmetric positive-(semi)definite $n \times n$ matrix (row-major flat slice)
 /// via Gauss-Jordan with partial pivoting; falls back to tiny ridge regularization only

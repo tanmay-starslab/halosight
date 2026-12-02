@@ -47,15 +47,6 @@ impl SimCodeKind {
         }
     }
 
-    /// Returns `true` if this format represents a uniform or AMR grid rather than
-    /// unstructured Voronoi/SPH particles.
-    pub fn is_grid(self) -> bool {
-        matches!(
-            self,
-            Self::AthenaGrid | Self::EnzoGrid | Self::RamsesAmr | Self::FitsCube
-        )
-    }
-
     /// Infer simulation code from discovered HDF5 gas dataset names, top-level group names,
     /// and header attribute names.
     pub fn detect_from_hdf5_schema(

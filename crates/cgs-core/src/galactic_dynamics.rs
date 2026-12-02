@@ -1618,9 +1618,7 @@ pub fn format_galactic_dynamics_csv(result: &GalacticDynamicsResult) -> String {
     out
 }
 
-fn escape_latex_cell(s: &str) -> String {
-    crate::vo_interop::escape_latex(s)
-}
+use crate::text_util::escape_latex as escape_latex_cell;
 
 /// Format a publication-ready AASTeX `deluxetable*` summarizing orbital elements and Gaia DR3 benchmarks.
 pub fn format_galactic_dynamics_apj_latex(result: &GalacticDynamicsResult) -> String {

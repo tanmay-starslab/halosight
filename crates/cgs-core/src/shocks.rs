@@ -1221,15 +1221,7 @@ pub struct RpsAnalysisResult {
     pub elapsed_ms: f64,
 }
 
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn norm3(v: [f64; 3]) -> f64 {
-    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
-}
+use crate::math_util::{dot3, norm3};
 
 /// Analyze Gunn & Gott (1972) ram-pressure stripping and Jellyfish morphology for a snapshot.
 pub fn analyze_rps(

@@ -402,19 +402,7 @@ pub fn sanitize_identifier(raw: &str, fallback: &str) -> String {
     }
 }
 
-fn sanitize_version_string(raw: Option<String>) -> Option<String> {
-    let s = raw?;
-    let cleaned: String = s
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
-        .take(32)
-        .collect();
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned)
-    }
-}
+use crate::text_util::sanitize_version_opt as sanitize_version_string;
 
 fn check_finite_range(name: &str, val: f64, min: f64, max: f64) -> Result<(), String> {
     if !val.is_finite() {

@@ -1,12 +1,14 @@
 import { API_BASE } from '../api/client';
-import { copyTextToClipboard } from '../lib/kinematics';
+import { copyTextToClipboard, downloadTextFile } from '../lib/exportUtils';
 import { store } from '../state/store';
 import { buildToolkitUrl } from '../state/workspaceRouter';
+import { prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { getPlotTheme } from '../utils/plotTheme';
 export type ReboundIntegrator = 'whfast' | 'velocity_verlet';
 export type ReboundPresetId =
   | 'exoplanet_resonant'
@@ -147,7 +149,6 @@ export interface ReboundToolkitModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
 }
-
 
 const STYLE_ID = 'rebound-toolkit-modal-styles';
 
@@ -453,74 +454,14 @@ function ensureStyles(): void {
   document.head.appendChild(style);
 }
 
-interface PlotTheme {
-  panelBg: string;
-  border: string;
-  grid: string;
-  text: string;
-  textMuted: string;
-  energy: string;
-  angmom: string;
-  megno: string;
-  megnoRef: string;
-}
-
-function getPlotTheme(): PlotTheme {
-  const isLight = store.get().theme === 'light';
-  if (isLight) {
-    return {
-      panelBg: '#ffffff',
-      border: 'rgba(17, 19, 24, 0.20)',
-      grid: 'rgba(17, 19, 24, 0.09)',
-      text: '#111318',
-      textMuted: '#4b515e',
-      energy: '#0369a1',
-      angmom: '#047857',
-      megno: '#be123c',
-      megnoRef: '#b45309',
-    };
-  }
-  return {
-    panelBg: '#12151e',
-    border: 'rgba(255, 255, 255, 0.16)',
-    grid: 'rgba(255, 255, 255, 0.08)',
-    text: '#eef1f6',
-    textMuted: '#8892a4',
-    energy: '#38bdf8',
-    angmom: '#34d399',
-    megno: '#fb7185',
-    megnoRef: '#f59e0b',
-  };
-}
-
 function prepCanvas(
   canvas: HTMLCanvasElement,
 ): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
-  const rect = canvas.getBoundingClientRect();
-  if (rect.width < 12 || rect.height < 12) return null;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const pw = Math.round(rect.width * dpr);
-  const ph = Math.round(rect.height * dpr);
-  if (canvas.width !== pw || canvas.height !== ph) {
-    canvas.width = pw;
-    canvas.height = ph;
-  }
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { ctx, w: rect.width, h: rect.height };
+  return prepareHiDpiCanvas(canvas, { minSize: 12 });
 }
 
 function downloadText(filename: string, content: string): void {
-  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadTextFile(content, filename);
 }
 
 type ActiveTab = 'orbits' | 'conservation' | 'export';

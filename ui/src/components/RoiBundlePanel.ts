@@ -1799,7 +1799,7 @@ export class RoiBundlePanel {
     if (!ctx) return;
 
     ctx.save();
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const light = isLightTheme();
     const palette = {

@@ -98,14 +98,7 @@ pub const ROCKSTAR_BIBTEX: &str = r#"@ARTICLE{Behroozi2013ApJ...762..109B,
 }"#;
 
 /// Clamp `val` into `[min, max]`, substituting `fallback` if `val` is `NaN` or infinite.
-#[inline]
-fn finite_clamp(val: f64, min: f64, max: f64, fallback: f64) -> f64 {
-    if val.is_finite() {
-        val.clamp(min, max)
-    } else {
-        fallback.clamp(min, max)
-    }
-}
+use crate::math_util::finite_clamp;
 
 /// Sanitize a single-line identifier or title for safe inclusion in `.cfg`, `.sh`, or `.py` files.
 fn sanitize_single_line(raw: &str, fallback: &str, max_len: usize) -> String {

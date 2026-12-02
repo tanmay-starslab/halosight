@@ -130,13 +130,6 @@ impl FitsCube3D {
             None
         }
     }
-
-    /// Total number of voxels (`nx * ny * nz`).
-    #[inline]
-    pub fn voxel_count(&self) -> usize {
-        self.nx * self.ny * self.nz
-    }
-
     /// Transform 0-indexed pixel coordinates `(x, y, z)` to world coordinates
     /// `(world0_deg_or_x, world1_deg_or_y, world2_spec)` using the full 3x3 `cd_matrix`
     /// and standard FITS WCS Paper II gnomonic (`-TAN`) or orthographic (`-SIN`) sky projection.
