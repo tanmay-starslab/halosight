@@ -112,6 +112,7 @@ pub mod upstream_runner;
 pub mod vo_api;
 pub mod voigt_api;
 pub mod voigtfit_toolkit_api;
+pub mod worker_runtime;
 pub mod xray_binary_api;
 pub mod xray_maps_api;
 pub mod xrism_sz_api;
@@ -443,6 +444,7 @@ pub struct AppState {
     pub notebook: jupyter_bridge::NotebookBridgeState,
     pub terminal: terminal_api::TerminalState,
     pub upstream_runner: upstream_runner::UpstreamRunnerState,
+    pub worker_runtime: worker_runtime::WorkerRuntimeState,
     pub backends: backends_api::BackendsState,
     /// When set (`CGS_AUTH_TOKEN`, used by remote workers), every API/WS/portal route requires it.
     pub auth_token: Option<String>,
@@ -533,7 +535,8 @@ impl AppState {
             notebook: jupyter_bridge::NotebookBridgeState::new()
                 .with_token_protected(auth_token.is_some()),
             terminal: terminal_api::TerminalState::new(),
-            upstream_runner: upstream_runner::UpstreamRunnerState::new(cache_dir_buf),
+            upstream_runner: upstream_runner::UpstreamRunnerState::new(cache_dir_buf.clone()),
+            worker_runtime: worker_runtime::WorkerRuntimeState::new(cache_dir_buf),
             backends,
             auth_token,
             ui_dir: ui_dir_buf,
@@ -1366,6 +1369,28 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/orchestrator/dags/{id}/cancel",
             post(agent_orchestrator::dag_cancel_handler),
+        )
+        // Phase C2: Astro-Orca Multi-Agent Worker Runtime & Supervision
+        .route("/api/workers", get(worker_runtime::workers_list_handler))
+        .route(
+            "/api/workers/spawn",
+            post(worker_runtime::workers_spawn_handler),
+        )
+        .route(
+            "/api/workers/health",
+            get(worker_runtime::workers_health_handler),
+        )
+        .route(
+            "/api/workers/{id}",
+            get(worker_runtime::workers_get_handler),
+        )
+        .route(
+            "/api/workers/{id}/message",
+            post(worker_runtime::workers_message_handler),
+        )
+        .route(
+            "/api/workers/{id}/kill",
+            post(worker_runtime::workers_kill_handler),
         )
         .route("/api/check-update", get(routes_system::check_update_handler))
         .route("/api/telemetry", get(routes_system::telemetry_handler))
