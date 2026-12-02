@@ -943,8 +943,8 @@ pub fn synthesize_suite_snapshot(spec: &SimTargetSpec) -> (GasSnapshot, Resolved
     let n_bipolar = ((n_total as f64) * 0.14 * phys.bipolar_strength.clamp(0.1, 1.0)).round() as usize;
     let n_hot = n_total.saturating_sub(n_disk + n_clumps + n_warm + n_bipolar);
 
-    // Virial temperature T_vir [K] ~ 3.6e5 * (M_200c / 1e11 Msun)^(2/3) * (1 + z)
-    let t_vir = 3.6e5 * (m200c / 1.0e11).powf(2.0 / 3.0) * (1.0 + z);
+    // Canonical Planck18 T_200c virial temperature [K] scaling as M_200c^(2/3) E(z)^(2/3)
+    let t_vir = crate::cosmology::planck18_t200c_k(m200c, z);
     // Universal baryon fraction f_b = 0.157 -> total halo gas budget
     let m_gas_total = 0.157 * m200c * 0.55 * phys.cgm_gas_norm;
     let v_vir_kms = (4.30091e-6 * m200c / r200c.max(1.0)).sqrt();
