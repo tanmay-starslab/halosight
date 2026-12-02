@@ -1177,3 +1177,191 @@ def test_mcp_maps_jwst_camels_export_and_ai_tasks_tools() -> None:
             }
         )
         assert bad is not None and bad["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
+
+
+def test_mcp_bridge_schemas_and_validation_hardening() -> None:
+    # 1. JWST nebular schema uses preset_id and translates legacy preset alias
+    jwst_schema = mcp.BRIDGE_TOOL_SPECS["halosight_jwst_nebular_analyze"]["input_schema"]
+    assert "preset_id" in jwst_schema["properties"]
+    assert "preset" not in jwst_schema["properties"]
+
+    # 2. CAMELS export schema only advertises supported formats and includes params
+    camels_schema = mcp.BRIDGE_TOOL_SPECS["halosight_camels_export"]["input_schema"]
+    assert camels_schema["properties"]["format"]["enum"] == ["csv", "latex", "apj_latex", "tex"]
+    assert "params" in camels_schema["properties"]
+
+    # 3. Panel grid schema accepts either top-level panels or payload and declares items
+    panel_schema = mcp.BRIDGE_TOOL_SPECS["halosight_maps_panel_grid"]["input_schema"]
+    assert "required" not in panel_schema
+    assert panel_schema["anyOf"] == [{"required": ["panels"]}, {"required": ["payload"]}]
+    assert "items" in panel_schema["properties"]["panels"]
+
+    base = "http://127.0.0.1:8790"
+    routes = {
+        ("POST", f"{base}/api/jwst-nebular/analyze"): (200, {"ok": True}),
+        ("POST", f"{base}/api/camels/export"): (200, {"ok": True}),
+        ("POST", f"{base}/api/maps/panel-grid"): (200, {"ok": True}),
+    }
+    mock_http = MockHttpClient(routes)
+    server = mcp.CgsMcpServer(base_url=base, policy="full_auto", http_request=mock_http)
+
+    # Legacy preset alias is translated to preset_id
+    r1 = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 301,
+            "method": "tools/call",
+            "params": {"name": "halosight_jwst_nebular_analyze", "arguments": {"preset": "ceers_z8"}},
+        }
+    )
+    assert r1 is not None and r1["result"]["isError"] is False
+    assert mock_http.calls[-1][2] == {"preset_id": "ceers_z8"}
+
+    # Unsupported camels export format ('json') is rejected before HTTP
+    calls_before = len(mock_http.calls)
+    r2 = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 302,
+            "method": "tools/call",
+            "params": {"name": "halosight_camels_export", "arguments": {"format": "json"}},
+        }
+    )
+    assert r2 is not None and r2["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
+    assert len(mock_http.calls) == calls_before
+
+    # Missing or invalid panels in panel_grid rejected before HTTP
+    for bad_args in ({}, {"panels": []}, {"panels": [""]}, {"panels": [{"weight": "mass"}]}):
+        r3 = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 303,
+                "method": "tools/call",
+                "params": {"name": "halosight_maps_panel_grid", "arguments": bad_args},
+            }
+        )
+        assert r3 is not None and r3["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
+    assert len(mock_http.calls) == calls_before
+
+    # Panel list supplied inside payload is accepted and forwarded
+    r4 = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 304,
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_maps_panel_grid",
+                "arguments": {"payload": {"panels": ["nH", "T"], "dpi": 150}},
+            },
+        }
+    )
+    assert r4 is not None and r4["result"]["isError"] is False
+    assert mock_http.calls[-1][2] == {"panels": ["nH", "T"], "dpi": 150}
+
+
+def test_mcp_nan_json_rejection_and_http_hardening() -> None:
+    import io
+    import ssl
+    import urllib.error
+    from unittest import mock
+
+    server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", policy="full_auto")
+
+    # run_stdio rejects NaN/Infinity tokens in JSON-RPC input
+    in_buf = io.StringIO('{"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {"x": NaN}}\n')
+    out_buf = io.StringIO()
+    server.run_stdio(stdin=in_buf, stdout=out_buf)
+    resp = json.loads(out_buf.getvalue().strip())
+    assert resp["error"]["code"] == mcp.JSONRPC_PARSE_ERROR
+
+    # default_http_request rejects NaN payload before network
+    with pytest.raises(ValueError):
+        mcp.default_http_request("POST", "http://127.0.0.1:8790/api/test", {"x": float("nan")}, {}, 5.0)
+
+    # Timeout and CR/LF token validation
+    for bad_t in (0, -1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", timeout_s=bad_t)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", auth_token="bad\r\nHeader: 1")
+
+    # HTTPError stream is always closed
+    fp = io.BytesIO(b'{"error": "boom"}')
+    err = urllib.error.HTTPError("http://127.0.0.1:8790/api/test", 500, "Internal Error", {}, fp)  # type: ignore[arg-type]
+    fake_opener = mock.MagicMock()
+    fake_opener.open.side_effect = err
+    with mock.patch("urllib.request.build_opener", return_value=fake_opener):
+        status, body = mcp.default_http_request("GET", "http://127.0.0.1:8790/api/test", None, {}, 5.0)
+    assert status == 500
+    assert body["error"] == "boom"
+    assert fp.closed is True
+
+    # Non-JSON 2xx response raises RuntimeError instead of JSONDecodeError
+    html_resp = mock.MagicMock()
+    html_resp.__enter__.return_value = html_resp
+    html_resp.status = 200
+    html_resp.headers = {"Content-Type": "text/html"}
+    html_resp.read.return_value = b"<html>SPA fallback</html>"
+    fake_opener2 = mock.MagicMock()
+    fake_opener2.open.return_value = html_resp
+    with mock.patch("urllib.request.build_opener", return_value=fake_opener2):
+        with pytest.raises(RuntimeError, match="Non-JSON HTTP 200"):
+            mcp.default_http_request("GET", "http://127.0.0.1:8790/api/test", None, {}, 5.0)
+
+    # Custom ssl_context and retry on transient 503
+    ok_resp = mock.MagicMock()
+    ok_resp.__enter__.return_value = ok_resp
+    ok_resp.status = 200
+    ok_resp.headers = {"Content-Type": "application/json"}
+    ok_resp.read.return_value = b'{"ok": true}'
+    fp503 = io.BytesIO(b'{"error": "busy"}')
+    err503 = urllib.error.HTTPError("https://127.0.0.1:8790/api/test", 503, "Unavailable", {}, fp503)  # type: ignore[arg-type]
+    fake_opener3 = mock.MagicMock()
+    fake_opener3.open.side_effect = [err503, ok_resp]
+    ctx = ssl.create_default_context()
+    with mock.patch("urllib.request.build_opener", return_value=fake_opener3) as build_mock:
+        status, body = mcp.default_http_request(
+            "GET",
+            "https://127.0.0.1:8790/api/test",
+            None,
+            {},
+            5.0,
+            ssl_context=ctx,
+            max_retries=1,
+            retry_backoff_s=0.0,
+        )
+    assert status == 200 and body == {"ok": True}
+    assert fp503.closed is True
+    assert any(isinstance(h, mcp.urllib.request.HTTPSHandler) for h in build_mock.call_args.args)
+
+    # Non-idempotent POST is NOT retried on timeout even when max_retries > 0
+    fake_opener_post = mock.MagicMock()
+    fake_opener_post.open.side_effect = [TimeoutError("timed out"), ok_resp]
+    with mock.patch("urllib.request.build_opener", return_value=fake_opener_post):
+        with pytest.raises(RuntimeError, match="Unable to reach HaloSight"):
+            mcp.default_http_request(
+                "POST",
+                "http://127.0.0.1:8790/api/ai/execute",
+                {"tool": "demo"},
+                {},
+                5.0,
+                max_retries=2,
+                retry_backoff_s=0.0,
+            )
+    assert fake_opener_post.open.call_count == 1
+
+    # POST with Idempotency-Key IS retried on transient failure
+    fake_opener_idem = mock.MagicMock()
+    fake_opener_idem.open.side_effect = [TimeoutError("timed out"), ok_resp]
+    with mock.patch("urllib.request.build_opener", return_value=fake_opener_idem):
+        status_idem, body_idem = mcp.default_http_request(
+            "POST",
+            "http://127.0.0.1:8790/api/ai/execute",
+            {"tool": "demo"},
+            {"Idempotency-Key": "mcp-req-1"},
+            5.0,
+            max_retries=1,
+            retry_backoff_s=0.0,
+        )
+    assert status_idem == 200 and body_idem == {"ok": True}
+    assert fake_opener_idem.open.call_count == 2
