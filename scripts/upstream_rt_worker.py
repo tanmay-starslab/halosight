@@ -24,6 +24,7 @@ Security:
 
 from __future__ import annotations
 
+import ast
 import importlib.metadata
 import importlib.util
 import json
@@ -382,6 +383,107 @@ def validate_params(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _build_reproducible_script(eng: str, p: Dict[str, Any], deck_text: str) -> str:
+    """Build a standalone Python driver script that writes and runs the exact `deck_text`."""
+    name = p["model_name"]
+    if eng == "cloudy":
+        ver = p["cloudy_version"]
+        return (
+            "#!/usr/bin/env python3\n"
+            f'"""Run CLOUDY ({ver}) on {name}.in and inspect cooling + overview."""\n'
+            "import subprocess, pathlib\n\n"
+            f"deck_path = pathlib.Path('{name}.in')\n"
+            f"deck_path.write_text({deck_text!r}, encoding='utf-8')\n"
+            f"subprocess.run(['cloudy.exe', '-r', '{name}'], check=True)\n"
+            f"print('CLOUDY completed. Outputs:', '{name}.ovr', '{name}.cool', '{name}.con')\n"
+        )
+    if eng == "pyneb":
+        return deck_text
+    if eng == "rascas":
+        return (
+            "#!/usr/bin/env python3\n"
+            f'"""Run RASCAS with {name} params_RASCAS.cfg."""\n'
+            "import subprocess, pathlib\n\n"
+            f"pathlib.Path('params_RASCAS.cfg').write_text({deck_text!r}, encoding='utf-8')\n"
+            "subprocess.run(['rascas', 'params_RASCAS.cfg'], check=True)\n"
+        )
+    if eng == "powderday":
+        return (
+            "#!/usr/bin/env python3\n"
+            f'"""Launch Powderday / Hyperion RT for {name}."""\n'
+            "import subprocess, pathlib\n\n"
+            f"pathlib.Path('parameters_model.py').write_text({deck_text!r}, encoding='utf-8')\n"
+            "subprocess.run(['pd_front_end.py', '.', 'parameters_master', 'parameters_model'], check=True)\n"
+        )
+    if eng == "thor":
+        return (
+            "#!/usr/bin/env python3\n"
+            f'"""Run THOR Ly-alpha RT configuration ({name})."""\n'
+            "import pathlib\n\n"
+            f"pathlib.Path('thor_config.toml').write_text({deck_text!r}, encoding='utf-8')\n"
+            "print('Wrote thor_config.toml; invoke THOR solver with thor_config.toml')\n"
+        )
+    return (
+        "#!/usr/bin/env python3\n"
+        f'"""Run SMART panchromatic RT configuration ({name})."""\n'
+        "import pathlib\n\n"
+        f"pathlib.Path('smart_config.yaml').write_text({deck_text!r}, encoding='utf-8')\n"
+        "print('Wrote smart_config.yaml; run SMART SED synthesis')\n"
+    )
+
+
+def _extract_numeric_literal(node: ast.AST) -> Optional[float]:
+    """Safely extract a numeric constant from an AST literal or unary +/- literal."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        val = _extract_numeric_literal(node.operand)
+        if val is None:
+            return None
+        return -val if isinstance(node.op, ast.USub) else val
+    return None
+
+
+def _parse_pyneb_deck_params(deck_text: str) -> Tuple[float, float]:
+    """Safely parse `Te` and `ne` numeric assignments from a PyNeb deck without executing code."""
+    try:
+        tree = ast.parse(deck_text)
+    except SyntaxError as exc:
+        raise ValueError(f"Invalid PyNeb script syntax on line {exc.lineno}: {exc.msg}") from exc
+
+    te_val: Optional[float] = None
+    ne_val: Optional[float] = None
+    for node in tree.body:
+        target_name: Optional[str] = None
+        value_node: Optional[ast.AST] = None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target_name = node.targets[0].id
+            value_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            target_name = node.target.id
+            value_node = node.value
+
+        if target_name in ("Te", "temperature_k") and value_node is not None:
+            num = _extract_numeric_literal(value_node)
+            if num is None:
+                raise ValueError(f"PyNeb deck assignment '{target_name}' must be a numeric literal")
+            te_val = num
+        elif target_name in ("ne", "electron_density_cm3") and value_node is not None:
+            num = _extract_numeric_literal(value_node)
+            if num is None:
+                raise ValueError(f"PyNeb deck assignment '{target_name}' must be a numeric literal")
+            ne_val = num
+
+    if te_val is None or ne_val is None:
+        raise ValueError(
+            "Custom PyNeb decks must define top-level numeric literals 'Te' (K) and 'ne' (cm^-3)"
+        )
+
+    te_clean = _finite_float({"temperature_k": te_val}, "temperature_k", 10000.0, 10.0, 1.0e8)
+    ne_clean = _finite_float({"electron_density_cm3": ne_val}, "electron_density_cm3", 100.0, 1.0e-4, 1.0e8)
+    return te_clean, ne_clean
+
+
 def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Generate a validated, reproducible native input deck for the chosen RT/photoionization engine."""
     p = validate_params(payload)
@@ -393,15 +495,24 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
         ver = p["cloudy_version"]
         rf = p["radiation_field"]
         if rf == "hm12":
-            rad_line = f"table HM12 redshift {p['redshift']:.3f}"
+            rad_lines = [f"table HM12 redshift {p['redshift']:.3f}"]
         elif rf == "fg20":
-            rad_line = f"table HM12 redshift {p['redshift']:.3f}  # FG20 UV background scale"
+            # Distinct Faucher-Giguere (2020) UVB SED shape (Ryd, log f_nu) with
+            # redshift-dependent He II 4 Ryd break; normalized by ionization parameter.
+            z = p["redshift"]
+            he2_drop = 0.45 + 0.35 * min(max((z - 1.5) / 2.5, 0.0), 1.0)
+            he2_logf = -22.35 - he2_drop
+            rad_lines = [
+                f"# Faucher-Giguere (2020) UVB SED prescription at z={z:.3f} (normalized by U)",
+                "interpolate (1e-8 -28.00) (0.01 -24.50) (0.10 -22.20) (0.99 -21.10) (1.00 -21.30)",
+                f"continue (3.99 -22.35) (4.00 {he2_logf:.2f}) (10.0 -23.60) (100.0 -25.00) (1e4 -27.30)",
+            ]
         elif rf == "agn":
-            rad_line = "table AGN"
+            rad_lines = ["table AGN"]
         elif rf == "blackbody":
-            rad_line = f"blackbody {p['bb_temp_k']:.1f} K"
+            rad_lines = [f"blackbody {p['bb_temp_k']:.1f} K"]
         else:
-            rad_line = f"blackbody {p['bb_temp_k']:.1f} K  # starburst SED proxy"
+            rad_lines = [f"blackbody {p['bb_temp_k']:.1f} K  # starburst SED proxy"]
 
         cmb_line = f"CMB redshift {p['redshift']:.3f}" if p["redshift"] > 0.0 else "CMB"
         deck_lines = [
@@ -410,7 +521,7 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
             f"hden {p['log_hden']:.3f} log",
             f"ionization parameter {p['log_u']:.3f} log",
             f"metals {p['log_z_solar']:.3f} log",
-            rad_line,
+            *rad_lines,
             cmb_line,
             f"stop column density {p['log_nh_stop']:.3f}",
             "stop temperature 100 K",
@@ -423,15 +534,6 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
             f'save line list "{name}.lin" "LineList_HII.dat" last no hash',
         ]
         deck_text = "\n".join(deck_lines) + "\n"
-        repro_script = (
-            "#!/usr/bin/env python3\n"
-            f'"""Run CLOUDY ({ver}) on {name}.in and inspect cooling + overview."""\n'
-            "import subprocess, pathlib\n\n"
-            f"deck_path = pathlib.Path('{name}.in')\n"
-            f"deck_path.write_text({deck_text!r}, encoding='utf-8')\n"
-            f"subprocess.run(['cloudy.exe', '-r', '{name}'], check=True)\n"
-            f"print('CLOUDY completed. Outputs:', '{name}.ovr', '{name}.cool', '{name}.con')\n"
-        )
 
     elif eng == "pyneb":
         deck_text = (
@@ -459,7 +561,6 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
             "print(f'[O III] 5007/Hb   = {j_5007 / j_hb:.4e}')\n"
             "print(f'[N II]  6584/Hb   = {j_6584 / j_hb:.4e}')\n"
         )
-        repro_script = deck_text
 
     elif eng == "rascas":
         nh_lin = 10.0 ** p["log_nh_stop"]
@@ -490,13 +591,6 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
             f"  nDirections       = 12\n"
             f"  inclination_deg   = {p['inclination_deg']:.2f}\n"
         )
-        repro_script = (
-            "#!/usr/bin/env python3\n"
-            f'"""Run RASCAS with {name} params_RASCAS.cfg."""\n'
-            "import subprocess, pathlib\n\n"
-            f"pathlib.Path('params_RASCAS.cfg').write_text({deck_text!r}, encoding='utf-8')\n"
-            "subprocess.run(['rascas', 'params_RASCAS.cfg'], check=True)\n"
-        )
 
     elif eng == "powderday":
         deck_text = (
@@ -523,13 +617,6 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
             "LAM_MIN = 0.0912  # micron\n"
             "LAM_MAX = 1000.0  # micron\n"
         )
-        repro_script = (
-            "#!/usr/bin/env python3\n"
-            f'"""Launch Powderday / Hyperion RT for {name}."""\n'
-            "import subprocess, pathlib\n\n"
-            f"pathlib.Path('parameters_model.py').write_text({deck_text!r}, encoding='utf-8')\n"
-            "subprocess.run(['pd_front_end.py', '.', 'parameters_master', 'parameters_model'], check=True)\n"
-        )
 
     elif eng == "thor":
         deck_text = (
@@ -549,13 +636,6 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
             f"inclination_deg = {p['inclination_deg']:.2f}\n"
             "velocity_window_kms = 1200.0\n"
         )
-        repro_script = (
-            "#!/usr/bin/env python3\n"
-            f'"""Run THOR Ly-alpha RT configuration ({name})."""\n'
-            "import pathlib\n\n"
-            f"pathlib.Path('thor_config.toml').write_text({deck_text!r}, encoding='utf-8')\n"
-            "print('Wrote thor_config.toml; invoke THOR solver with thor_config.toml')\n"
-        )
 
     else:  # smart
         deck_text = (
@@ -574,14 +654,8 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
             "  max: 1000.0\n"
             "  n_points: 100\n"
         )
-        repro_script = (
-            "#!/usr/bin/env python3\n"
-            f'"""Run SMART panchromatic RT configuration ({name})."""\n'
-            "import pathlib\n\n"
-            f"pathlib.Path('smart_config.yaml').write_text({deck_text!r}, encoding='utf-8')\n"
-            "print('Wrote smart_config.yaml; run SMART SED synthesis')\n"
-        )
 
+    repro_script = _build_reproducible_script(eng, p, deck_text)
     return {
         "engine": eng,
         "filename": meta["deck_filename"],
@@ -908,13 +982,21 @@ def run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     deck_bundle = generate_deck(p)
     deck_text = payload.get("deck_text")
-    if isinstance(deck_text, str) and deck_text.strip():
+    custom_deck_provided = isinstance(deck_text, str) and bool(deck_text.strip())
+    if custom_deck_provided:
+        assert isinstance(deck_text, str)
         if len(deck_text.encode("utf-8")) > MAX_DECK_BYTES:
             raise ValueError(f"Deck exceeds maximum size of {MAX_DECK_BYTES} bytes")
         if "\x00" in deck_text:
             raise ValueError("Deck contains forbidden NUL byte")
+        if eng == "pyneb":
+            te_parsed, ne_parsed = _parse_pyneb_deck_params(deck_text)
+            p["temperature_k"] = te_parsed
+            p["electron_density_cm3"] = ne_parsed
     else:
         deck_text = deck_bundle["deck_text"]
+
+    reproducible_script = _build_reproducible_script(eng, p, deck_text)
 
     # Baseline deterministic analytical products
     cooling_curve = _compute_cooling_curve(p["log_z_solar"], p["log_u"])
@@ -976,7 +1058,7 @@ def run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
         "elapsed_ms": elapsed_ms,
         "deck_filename": deck_bundle["filename"],
         "deck_text": deck_text,
-        "reproducible_script": deck_bundle["reproducible_script"],
+        "reproducible_script": reproducible_script,
         "bibtex": deck_bundle["bibtex"],
         "summary": {
             "equilibrium_temp_k": round(t_eq, 1),

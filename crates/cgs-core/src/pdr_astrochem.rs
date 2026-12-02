@@ -883,51 +883,7 @@ fn solve_slab_temperature_k(
     (t, eval_at(log_t))
 }
 
-/// Solve an $N \times N$ linear system $A x = b$ on the stack via Gaussian elimination with partial pivoting.
-fn solve_linear_system<const N: usize>(mut a: [[f64; N]; N], mut b: [f64; N]) -> [f64; N] {
-    for col in 0..N {
-        let mut pivot_row = col;
-        let mut max_abs = a[col][col].abs();
-        for (r, row) in a.iter().enumerate().skip(col + 1) {
-            let val = row[col].abs();
-            if val > max_abs {
-                max_abs = val;
-                pivot_row = r;
-            }
-        }
-        if max_abs < 1.0e-30 {
-            continue;
-        }
-        if pivot_row != col {
-            a.swap(col, pivot_row);
-            b.swap(col, pivot_row);
-        }
-        let pivot = a[col][col];
-        for r in (col + 1)..N {
-            let factor = a[r][col] / pivot;
-            a[r][col] = 0.0;
-            for c in (col + 1)..N {
-                a[r][c] -= factor * a[col][c];
-            }
-            b[r] -= factor * b[col];
-        }
-    }
-
-    let mut x = [0.0_f64; N];
-    for r in (0..N).rev() {
-        let mut sum = b[r];
-        for c in (r + 1)..N {
-            sum -= a[r][c] * x[c];
-        }
-        let diag = a[r][r];
-        x[r] = if diag.abs() > 1.0e-30 {
-            sum / diag
-        } else {
-            0.0
-        };
-    }
-    x
-}
+use crate::math_util::solve_linear_system_fixed as solve_linear_system;
 
 /// Downward $\mathrm{CO}-\mathrm{H_2}$ collisional rate coefficient $K_{u \to l}(T_k)$
 /// ($\mathrm{cm^3\,s^{-1}}$) calibrated to Yang et al. (2010, ApJ 718, 1062) LAMDA database.

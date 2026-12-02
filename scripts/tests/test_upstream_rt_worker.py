@@ -144,3 +144,58 @@ def test_cli_status_and_generate_deck_roundtrip() -> None:
     data2 = json.loads(p2.stdout)
     assert data2["filename"] == "cloudy.in"
     assert "CLOUDY c17" in data2["deck_text"]
+
+
+def test_cloudy_fg20_emits_distinct_non_hm12_continuum() -> None:
+    hm12 = worker.generate_deck({"engine": "cloudy", "radiation_field": "hm12", "redshift": 2.5})
+    fg20 = worker.generate_deck({"engine": "cloudy", "radiation_field": "fg20", "redshift": 2.5})
+    assert "table HM12 redshift 2.500" in hm12["deck_text"]
+    assert "table HM12" not in fg20["deck_text"]
+    assert "interpolate " in fg20["deck_text"]
+    assert "continue " in fg20["deck_text"]
+
+
+def test_run_pipeline_honors_custom_pyneb_deck_and_builds_matching_driver() -> None:
+    custom_pyneb = (
+        "import pyneb as pn\n"
+        "Te = 16500.0\n"
+        "ne = 850.0\n"
+        "print('custom pyneb deck')\n"
+    )
+    res = worker.run_pipeline(
+        {
+            "engine": "pyneb",
+            "prefer_upstream": False,
+            "deck_text": custom_pyneb,
+            "params": {"engine": "pyneb", "temperature_k": 9000.0, "electron_density_cm3": 50.0},
+        }
+    )
+    assert res["summary"]["equilibrium_temp_k"] == pytest.approx(16500.0)
+    assert res["summary"]["electron_density_cm3"] == pytest.approx(850.0)
+    assert res["reproducible_script"] == custom_pyneb
+
+    # Reject custom PyNeb decks missing numeric Te/ne assignments
+    with pytest.raises(ValueError, match="Te"):
+        worker.run_pipeline(
+            {
+                "engine": "pyneb",
+                "prefer_upstream": False,
+                "deck_text": "import pyneb as pn\nprint('no params')\n",
+                "params": {"engine": "pyneb"},
+            }
+        )
+
+
+def test_run_pipeline_reproducible_script_embeds_submitted_custom_deck() -> None:
+    custom_cloudy = 'title "edited_custom"\nhden -1.234 log\nstop column density 20.100\n'
+    res = worker.run_pipeline(
+        {
+            "engine": "cloudy",
+            "prefer_upstream": False,
+            "deck_text": custom_cloudy,
+            "params": {"engine": "cloudy", "model_name": "edited_custom", "log_hden": -3.0},
+        }
+    )
+    assert res["deck_text"] == custom_cloudy
+    assert "hden -1.234 log" in res["reproducible_script"]
+    assert "hden -3.000 log" not in res["reproducible_script"]

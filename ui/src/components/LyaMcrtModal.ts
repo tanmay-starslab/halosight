@@ -13,6 +13,7 @@
 import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
+import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { safeFixed, safeScaledFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
@@ -231,24 +232,6 @@ function getCanvasPalette(): {
     cyan: '#22d3ee',
     leakerZone: 'rgba(52, 211, 153, 0.10)',
   };
-}
-
-function setupHiDpiCanvas(canvas: HTMLCanvasElement, fallbackW: number, fallbackH: number): {
-  ctx: CanvasRenderingContext2D;
-  w: number;
-  h: number;
-} {
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(320, Math.round(rect.width || fallbackW));
-  const h = Math.max(220, Math.round(rect.height || fallbackH));
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-  }
-  const ctx = canvas.getContext('2d')!;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { ctx, w, h };
 }
 
 function ensureLyaMcrtStyles(): void {
@@ -1088,7 +1071,9 @@ export class LyaMcrtModal {
   }
 
   private drawProfileCanvas(canvas: HTMLCanvasElement, r: LyaMcrtResult): void {
-    const { ctx, w, h } = setupHiDpiCanvas(canvas, 820, 360);
+    const setup = setupHiDpiCanvas(canvas, 820, 360, 320, 220);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     const pal = getCanvasPalette();
     const pad = { l: 58, r: 22, t: 22, b: 44 };
     const pw = w - pad.l - pad.r;
@@ -1260,7 +1245,9 @@ export class LyaMcrtModal {
   }
 
   private drawLycPlaneCanvas(canvas: HTMLCanvasElement, r: LyaMcrtResult): void {
-    const { ctx, w, h } = setupHiDpiCanvas(canvas, 820, 360);
+    const setup = setupHiDpiCanvas(canvas, 820, 360, 320, 220);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     const pal = getCanvasPalette();
     const pad = { l: 64, r: 24, t: 22, b: 44 };
     const pw = w - pad.l - pad.r;
@@ -1407,7 +1394,9 @@ export class LyaMcrtModal {
   }
 
   private drawHaloSbCanvas(canvas: HTMLCanvasElement, r: LyaMcrtResult): void {
-    const { ctx, w, h } = setupHiDpiCanvas(canvas, 820, 360);
+    const setup = setupHiDpiCanvas(canvas, 820, 360, 320, 220);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     const pal = getCanvasPalette();
     const pad = { l: 64, r: 22, t: 22, b: 44 };
     const pw = w - pad.l - pad.r;
@@ -1567,7 +1556,9 @@ export class LyaMcrtModal {
   }
 
   private drawScatHistCanvas(canvas: HTMLCanvasElement, r: LyaMcrtResult): void {
-    const { ctx, w, h } = setupHiDpiCanvas(canvas, 400, 245);
+    const setup = setupHiDpiCanvas(canvas, 400, 245, 320, 220);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     const pal = getCanvasPalette();
     const pad = { l: 46, r: 14, t: 16, b: 36 };
     const pw = w - pad.l - pad.r;
@@ -1616,7 +1607,9 @@ export class LyaMcrtModal {
   }
 
   private drawTrajectoriesCanvas(canvas: HTMLCanvasElement, r: LyaMcrtResult): void {
-    const { ctx, w, h } = setupHiDpiCanvas(canvas, 400, 245);
+    const setup = setupHiDpiCanvas(canvas, 400, 245, 320, 220);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     const pal = getCanvasPalette();
     const pad = { l: 50, r: 14, t: 16, b: 36 };
     const pw = w - pad.l - pad.r;

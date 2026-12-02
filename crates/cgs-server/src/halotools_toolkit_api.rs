@@ -7,7 +7,7 @@
 //!   derived bias $b_g(z)$ and satellite fraction $f_{\mathrm{sat}}$, and canonical
 //!   `run_halotools.py` + BibTeX exporters.
 
-use crate::pyneb_toolkit_api::{run_bounded_command, TOOLKIT_PROBE_MAX_STDOUT_BYTES};
+use crate::api_helpers::probe_python_with_timeout;
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -58,20 +58,6 @@ fn fallback_native_only_status() -> HalotoolsEngineStatus {
     }
 }
 
-async fn probe_python_with_timeout(
-    program: &str,
-    args: &[&str],
-    timeout: Duration,
-) -> Option<PyProbeOutput> {
-    let output = run_bounded_command(program, args, timeout, TOOLKIT_PROBE_MAX_STDOUT_BYTES, 0)
-        .await
-        .ok()?;
-    if output.stdout_truncated || !output.status.success() {
-        return None;
-    }
-    serde_json::from_slice::<PyProbeOutput>(&output.stdout).ok()
-}
-
 /// Safely probe local Python environment for optional `halotools` and `halomod` packages
 /// with a strict subprocess timeout (`<= 3s`) and zero user-controlled shell interpolation.
 pub async fn detect_local_engine_status_async() -> HalotoolsEngineStatus {
@@ -85,7 +71,8 @@ def pkg_ver(name):
         return "installed"
 print(json.dumps({"halotools": pkg_ver("halotools"), "halomod": pkg_ver("halomod")}))"#;
 
-    let probe = probe_python_with_timeout("python3", &["-I", "-c", PROBE_CODE], PROBE_TIMEOUT).await;
+    let probe: Option<PyProbeOutput> =
+        probe_python_with_timeout("python3", &["-I", "-c", PROBE_CODE], PROBE_TIMEOUT).await;
 
     match probe {
         Some(p) => {
@@ -252,7 +239,7 @@ mod tests {
     #[tokio::test]
     async fn halotools_status_probe_enforces_subprocess_timeout() {
         let start = std::time::Instant::now();
-        let res = super::probe_python_with_timeout(
+        let res = super::probe_python_with_timeout::<super::PyProbeOutput>(
             "python3",
             &["-I", "-c", "import time; time.sleep(10)"],
             std::time::Duration::from_millis(120),

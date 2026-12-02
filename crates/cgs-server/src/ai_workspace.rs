@@ -19,6 +19,7 @@
 //! - `POST /api/ai/execute` — policy-gated live tool-execution bus dispatching allowlisted
 //!   CGS scientific tools with task trace recording and automatic artifact registration.
 
+use crate::api_helpers::json_error;
 use axum::{
     extract::{ConnectInfo, Path, Query, State},
     http::{Extensions, HeaderMap, StatusCode},
@@ -2171,10 +2172,6 @@ impl AiWorkspaceState {
 // ============================================================================
 // HTTP Handlers
 // ============================================================================
-
-fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
-    (status, Json(json!({ "error": msg.into() }))).into_response()
-}
 
 /// `GET /api/ai/tools`
 pub async fn tools_get_handler() -> Json<AiToolsManifest> {

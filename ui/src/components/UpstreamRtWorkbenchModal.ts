@@ -689,6 +689,7 @@ export class UpstreamRtWorkbenchModal {
 
   public close(_opts?: { silent?: boolean }): void {
     this.modalOpen = false;
+    this.busy = false;
     this.el.setAttribute('aria-hidden', 'true');
     this.statusAbortController?.abort();
     this.deckAbortController?.abort();
@@ -775,7 +776,13 @@ export class UpstreamRtWorkbenchModal {
         payload.engine_mode === 'upstream' ? 'Executed local upstream binary/package' : 'Analytical preview mode',
       );
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        if (gen === this.runRequestGen) {
+          this.busy = false;
+        }
+        return;
+      }
+      if (gen !== this.runRequestGen) return;
       this.busy = false;
       this.render();
       this.options.onNotify?.('Upstream RT Run Failed', String(err));

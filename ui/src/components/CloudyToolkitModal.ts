@@ -1,13 +1,15 @@
 import { API_BASE } from '../api/client';
-import { copyTextToClipboard } from '../lib/kinematics';
+import { copyTextToClipboard, downloadTextFile } from '../lib/exportUtils';
 import { settingsStore, type IonizationTableId } from '../state/settingsStore';
 import { store } from '../state/store';
 import { buildToolkitUrl } from '../state/workspaceRouter';
+import { prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { getPlotTheme } from '../utils/plotTheme';
 export type CloudySedKind = 'hm12' | 'fg20' | 'agn_power_law' | 'blackbody' | 'cie';
 
 export interface CloudyToolkitParams {
@@ -118,7 +120,6 @@ export interface CloudyToolkitModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
 }
-
 
 const STYLE_ID = 'cloudy-toolkit-modal-styles';
 
@@ -445,105 +446,14 @@ function ensureStyles(): void {
   document.head.appendChild(style);
 }
 
-interface PlotTheme {
-  isLight: boolean;
-  panelBg: string;
-  border: string;
-  grid: string;
-  text: string;
-  textSec: string;
-  textMuted: string;
-  cool: string;
-  heat: string;
-  net: string;
-  marker: string;
-  ions: string[];
-}
-
-function getPlotTheme(): PlotTheme {
-  const isLight = store.get().theme === 'light';
-  if (isLight) {
-    return {
-      isLight: true,
-      panelBg: '#ffffff',
-      border: 'rgba(17, 19, 24, 0.22)',
-      grid: 'rgba(17, 19, 24, 0.10)',
-      text: '#111318',
-      textSec: '#2c313c',
-      textMuted: '#4b515e',
-      cool: '#0369a1',
-      heat: '#be123c',
-      net: '#111318',
-      marker: '#9a6508',
-      ions: [
-        '#111318', // H I
-        '#0369a1', // C II
-        '#0284c7', // C IV
-        '#047857', // Si II
-        '#0f766e', // Si IV
-        '#b45309', // Mg II
-        '#7c3aed', // N V
-        '#be123c', // O VI
-        '#c2410c', // O VII
-        '#475569', // O VIII
-      ],
-    };
-  }
-  return {
-    isLight: false,
-    panelBg: '#14171f',
-    border: 'rgba(255, 255, 255, 0.18)',
-    grid: 'rgba(255, 255, 255, 0.08)',
-    text: '#eef1f6',
-    textSec: '#c0c6d2',
-    textMuted: '#8892a4',
-    cool: '#38bdf8',
-    heat: '#fb7185',
-    net: '#f4f5f7',
-    marker: '#e2b56b',
-    ions: [
-      '#e2e8f0', // H I
-      '#38bdf8', // C II
-      '#60a5fa', // C IV
-      '#4ade80', // Si II
-      '#2dd4bf', // Si IV
-      '#f59e0b', // Mg II
-      '#c084fc', // N V
-      '#fb7185', // O VI
-      '#fb923c', // O VII
-      '#94a3b8', // O VIII
-    ],
-  };
-}
-
 function prepCanvas(
   canvas: HTMLCanvasElement,
 ): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
-  const rect = canvas.getBoundingClientRect();
-  if (rect.width < 12 || rect.height < 12) return null;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const pw = Math.round(rect.width * dpr);
-  const ph = Math.round(rect.height * dpr);
-  if (canvas.width !== pw || canvas.height !== ph) {
-    canvas.width = pw;
-    canvas.height = ph;
-  }
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { ctx, w: rect.width, h: rect.height };
+  return prepareHiDpiCanvas(canvas, { minSize: 12 });
 }
 
 function downloadText(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadTextFile(content, filename, mime);
 }
 
 export class CloudyToolkitModal {

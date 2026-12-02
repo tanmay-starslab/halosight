@@ -55,13 +55,6 @@ impl SubvolumeFilter {
             max_cells,
         }
     }
-
-    /// Returns `true` when either a spatial radius crop or a cell budget is active.
-    #[inline]
-    pub fn is_active(&self) -> bool {
-        let s = self.sanitized();
-        s.radius_kpc.is_some() || s.max_cells.is_some()
-    }
 }
 
 /// Extraction telemetry emitted by bounded-RAM subvolume loaders.
@@ -1151,6 +1144,7 @@ impl SubvolumeChunkAccumulator {
             dust_msun: self.dust_msun,
             stars: filtered_stars,
             black_holes: filtered_bhs,
+            element_abundances: None,
         };
         apply_eeos_unless_grid_code(&mut snap);
 
@@ -1267,6 +1261,7 @@ fn empty_snapshot_for_skipped_subvolume(
         dust_msun: Vec::new(),
         stars: None,
         black_holes: None,
+        element_abundances: None,
     }
 }
 

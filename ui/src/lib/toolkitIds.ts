@@ -51,6 +51,7 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'thor',
   'dsps',
   'agama',
+  'yt-workbench',
 ] as const;
 
 export const TOOLKIT_ID_ALIASES: Record<string, string> = {
@@ -184,6 +185,10 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'ch-var-smart': 'smart',
   'galapy-toolkit': 'galapy',
   'galapy-sed': 'galapy',
+  yt: 'yt-workbench',
+  'yt-studio': 'yt-workbench',
+  'yt-gui': 'yt-workbench',
+  'yt-workbench-toolkit': 'yt-workbench',
 };
 
 const knownToolkitIds = new Set<string>(BUILTIN_TOOLKIT_IDS);

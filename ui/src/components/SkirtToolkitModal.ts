@@ -9,6 +9,7 @@ import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { getPlotTheme } from '../utils/plotTheme';
 export type SkirtTabId = 'maps' | 'sed' | 'export';
 export type SkirtExportSubTab = 'ski' | 'radmc3d_inp' | 'run_py' | 'bibtex';
 
@@ -143,60 +144,6 @@ function fmtNum(val: number, digits = 2): string {
     return val.toExponential(digits);
   }
   return val.toFixed(digits);
-}
-
-interface PlotTheme {
-  isLight: boolean;
-  bg: string;
-  panelBg: string;
-  border: string;
-  grid: string;
-  text: string;
-  textSec: string;
-  gold: string;
-  cyan: string;
-  emerald: string;
-  rose: string;
-  violet: string;
-  orange: string;
-}
-
-function getPlotTheme(): PlotTheme {
-  const isLight =
-    store.get().theme === 'light' ||
-    document.documentElement.getAttribute('data-theme') === 'light';
-  if (isLight) {
-    return {
-      isLight: true,
-      bg: '#f7f7f3',
-      panelBg: '#ffffff',
-      border: 'rgba(17, 19, 24, 0.24)',
-      grid: 'rgba(17, 19, 24, 0.10)',
-      text: '#0f141e',
-      textSec: '#334155',
-      gold: '#9a5b04',
-      cyan: '#0369a1',
-      emerald: '#047857',
-      rose: '#be123c',
-      violet: '#6d28d9',
-      orange: '#c2410c',
-    };
-  }
-  return {
-    isLight: false,
-    bg: '#090b10',
-    panelBg: '#0d111a',
-    border: 'rgba(255, 255, 255, 0.18)',
-    grid: 'rgba(255, 255, 255, 0.08)',
-    text: '#f4f6fa',
-    textSec: '#94a3b8',
-    gold: '#f5b942',
-    cyan: '#38bdf8',
-    emerald: '#34d399',
-    rose: '#fb7185',
-    violet: '#a78bfa',
-    orange: '#fb923c',
-  };
 }
 
 let skirtStylesInjected = false;

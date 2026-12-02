@@ -581,65 +581,6 @@ fn normalized_planck_nu(lambda_um: f64, temp_k: f64) -> f64 {
     (15.0 / PI.powi(4)) * h_over_kt * (x * x * x) / exp_m1
 }
 
-/// Single Simple Stellar Population (SSP) rest-frame specific luminosity
-/// $L_{\nu,\mathrm{SSP}}(\lambda_{\mathrm{rest}})$ in $\mathrm{erg\,s^{-1}\,Hz^{-1}\,M_\odot^{-1}}$.
-///
-/// Calibrated to BC03 / FSPS Chabrier-IMF broadband colors from FUV to MIR:
-/// - Age- and metallicity-dependent turnoff/MS + RGB temperatures
-/// - Balmer / 4000 A break ($D_n 4000$)
-/// - 1.6 um $\mathrm{H}^-$ opacity bump
-/// - Lyman continuum break at 912 A
-/// - Metallicity UV line blanketing
-fn ssp_luminosity_nu_per_msun(lambda_rest_um: f64, t_ssp_gyr: f64, log_z_zsun: f64) -> f64 {
-    let t = t_ssp_gyr.max(0.002);
-    let z_shift = log_z_zsun.clamp(-2.0, 0.6);
-
-    // Bolometric luminosity per M_sun (in L_sun / M_sun), calibrated to Chabrier IMF SSP:
-    // ~150 L_sun/M_sun at 3 Myr, ~15 at 50 Myr, ~1.2 at 1 Gyr, ~0.25 at 10 Gyr.
-    let l_bol_per_msun = 1.15 * t.powf(-0.82) * 10.0_f64.powf(-0.14 * z_shift);
-
-    // Main-sequence turnoff effective temperature (K)
-    let log_t = t.log10();
-    let t_ms = (6_600.0 * 10.0_f64.powf(-0.26 * log_t) * 10.0_f64.powf(-0.075 * z_shift))
-        .clamp(3_900.0, 34_000.0);
-
-    // Red Giant Branch / cool stars effective temperature (K)
-    let t_rgb = (3_550.0 * 10.0_f64.powf(-0.045 * z_shift) * (1.0 - 0.04 * log_t.clamp(-2.0, 1.1)))
-        .clamp(2_850.0, 4_100.0);
-
-    // Fraction of bolometric luminosity in cool RGB/AGB component (rises with age)
-    let f_rgb = (0.12 + 0.56 / (1.0 + (-2.4 * (log_t + 0.85)).exp())).clamp(0.08, 0.72);
-    let f_ms = 1.0 - f_rgb;
-
-    let mut shape = f_ms * normalized_planck_nu(lambda_rest_um, t_ms)
-        + f_rgb * normalized_planck_nu(lambda_rest_um, t_rgb);
-
-    // Balmer / 4000 A break (smooth step across 0.365 - 0.405 um)
-    let break_amp = (0.15 + 0.52 * (1.0 / (1.0 + (-2.2 * (log_t + 0.55)).exp()))
-        + 0.14 * (z_shift + 0.5).clamp(-0.8, 1.0))
-    .clamp(0.05, 0.82);
-    let step_4000 = 1.0 / (1.0 + ((lambda_rest_um - 0.388) / 0.018).exp());
-    shape *= 1.0 - break_amp * step_4000;
-
-    // Metallicity UV line blanketing for lambda < 0.45 um
-    if lambda_rest_um < 0.45 {
-        let uv_weight = ((0.45 - lambda_rest_um) / 0.30).clamp(0.0, 1.0);
-        shape *= 10.0_f64.powf(-0.22 * z_shift * uv_weight);
-    }
-
-    // 1.6 um H-minus opacity bump (prominent in populations older than ~100 Myr)
-    let h_bump_age = 1.0 / (1.0 + (-3.0 * (log_t + 1.0)).exp());
-    let h_bump = 1.0 + 0.22 * h_bump_age * (-0.5 * ((lambda_rest_um - 1.62) / 0.28).powi(2)).exp();
-    shape *= h_bump;
-
-    // Lyman limit break at 912 A (0.0912 um)
-    if lambda_rest_um < 0.0912 {
-        shape *= 0.01;
-    }
-
-    l_bol_per_msun * L_SUN_CGS * shape
-}
-
 /// Dust re-emission template (modified blackbody + PAH bands at 6.2, 7.7, 8.6, 11.3 um)
 /// normalized to unit frequency integral ($\mathrm{Hz}^{-1}$).
 fn dust_reemission_nu(lambda_rest_um: f64, t_dust_k: f64) -> f64 {
@@ -697,12 +638,6 @@ struct SspBinProps {
 /// Precomputed quadrature weights and SSP properties for a delayed-$\tau$ SFH at given
 /// `(log_mstar, age_gyr, tau_gyr, log_z_zsun)`.
 struct SfhQuadrature {
-    /// Lookback SSP ages $t_{\rm ssp}$ in Gyr
-    #[allow(dead_code)]
-    ssp_ages: [f64; 10],
-    /// Formed stellar mass weights (in $M_\odot$) per bin
-    #[allow(dead_code)]
-    mass_weights: [f64; 10],
     /// Precomputed age/Z-only SSP properties per quadrature bin
     bins: [SspBinProps; 10],
     /// Clamped metallicity shift `log_z_zsun.clamp(-2.0, 0.6)`
@@ -781,7 +716,6 @@ fn build_sfh_quadrature(log_mstar: f64, age_gyr: f64, tau_gyr: f64, log_z_zsun: 
     } else {
         m_formed / 10.0
     };
-    let mut mass_weights = [0.0_f64; 10];
     let mut bins = [SspBinProps::default(); 10];
     let mut total_bol_lum_cgs = 0.0;
     let z_shift = log_z_zsun.clamp(-2.0, 0.6);
@@ -797,7 +731,6 @@ fn build_sfh_quadrature(log_mstar: f64, age_gyr: f64, tau_gyr: f64, log_z_zsun: 
         } else {
             scale
         };
-        mass_weights[i] = mw;
         let t = ssp_ages[i];
         let l_bol_cgs = mw * 1.15 * t.powf(-0.82) * z_factor * L_SUN_CGS;
         total_bol_lum_cgs += l_bol_cgs;
@@ -823,8 +756,6 @@ fn build_sfh_quadrature(log_mstar: f64, age_gyr: f64, tau_gyr: f64, log_z_zsun: 
     }
 
     SfhQuadrature {
-        ssp_ages,
-        mass_weights,
         bins,
         z_shift,
         total_bol_lum_cgs,
@@ -871,13 +802,32 @@ fn evaluate_sed_flux_components_with_quad(
     let atten_old = 10.0_f64.powf(-0.4 * params.a_v.max(0.0) * a_ratio_old);
     let atten_young = 10.0_f64.powf(-0.4 * params.a_v.max(0.0) * a_ratio_young);
 
-    let mut l_nu_stellar = 0.0;
-    for i in 0..10 {
-        let t_ssp = quad.ssp_ages[i];
-        let atten = if t_ssp <= 0.01 { atten_young } else { atten_old };
-        l_nu_stellar +=
-            quad.mass_weights[i] * ssp_luminosity_nu_per_msun(lam_rest, t_ssp, params.log_z_zsun) * atten;
+    let nu_rest = C_LIGHT_CGS / (lam_rest * 1.0e-4);
+    let step_4000 = 1.0 / (1.0 + ((lam_rest - 0.388) / 0.018).exp());
+    let h_bump_gauss = (-0.5 * ((lam_rest - 1.62) / 0.28).powi(2)).exp();
+    let uv_scale = if lam_rest < 0.45 {
+        let uv_weight = ((0.45 - lam_rest) / 0.30).clamp(0.0, 1.0);
+        10.0_f64.powf(-0.22 * quad.z_shift * uv_weight)
+    } else {
+        1.0
+    };
+    let lyman_scale = if lam_rest < 0.0912 { 0.01 } else { 1.0 };
+
+    let mut l_nu_young = 0.0;
+    let mut l_nu_old = 0.0;
+    for bin in &quad.bins {
+        let shape = (bin.f_ms * normalized_planck_nu_fast(nu_rest, bin.h_over_kt_ms)
+            + bin.f_rgb * normalized_planck_nu_fast(nu_rest, bin.h_over_kt_rgb))
+            * (1.0 - bin.break_amp * step_4000)
+            * (1.0 + bin.h_bump_age_scaled * h_bump_gauss);
+        let contrib = bin.l_bol_cgs * shape;
+        if bin.is_young {
+            l_nu_young += contrib;
+        } else {
+            l_nu_old += contrib;
+        }
     }
+    let l_nu_stellar = (l_nu_young * atten_young + l_nu_old * atten_old) * uv_scale * lyman_scale;
 
     // 2. Energy-balanced dust re-emission (approximate absorbed fraction from A_V)
     let f_abs = (1.0 - (-0.75 * params.a_v.max(0.0)).exp()).clamp(0.0, 0.96);

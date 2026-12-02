@@ -1763,19 +1763,7 @@ fn is_cancelled(cancel_token: Option<&AtomicU64>, seq: u64) -> bool {
     }
 }
 
-#[inline]
-fn norm3(v: [f64; 3]) -> f64 {
-    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
+use crate::math_util::{cross3, norm3};
 
 #[inline]
 fn combine_welford(a: (u64, f64, f64), b: (u64, f64, f64)) -> (u64, f64, f64) {
@@ -2234,5 +2222,14 @@ mod tests {
         assert_eq!(vmax.to_bits(), r_max.to_bits());
         assert!((sc_min - r_sc_min).abs() <= 1e-5);
         assert!((sc_max - r_sc_max).abs() <= 1e-5);
+    }
+
+    #[test]
+    fn test_local_voronoi_index_with_world_bounds() {
+        let snap = GasSnapshot::generate_synthetic_cgm(64, 11);
+        let idx = LocalVoronoiIndex::build(&snap, [10.0, -5.0, 2.0], None)
+            .with_world_bounds([0.0, -20.0, -10.0], [30.0, 15.0, 22.0]);
+        assert_eq!(idx.aabb_min_local, [-10.0, -15.0, -12.0]);
+        assert_eq!(idx.aabb_max_local, [20.0, 20.0, 20.0]);
     }
 }

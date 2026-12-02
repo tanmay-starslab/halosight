@@ -66,5 +66,7 @@ describe('UpstreamRtWorkbenchModal registration, API wiring, and WCAG 2.2 AA inv
     assert.match(src, /this\.statusAbortController\?\.abort\(\)/);
     assert.match(src, /this\.deckAbortController\?\.abort\(\)/);
     assert.match(src, /this\.runAbortController\?\.abort\(\)/);
+    assert.match(src, /public close\([\s\S]*?this\.busy = false;/);
+    assert.match(src, /err\.name === 'AbortError'[\s\S]*?if \(gen === this\.runRequestGen\) \{\s*this\.busy = false;/);
   });
 });

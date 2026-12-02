@@ -771,19 +771,43 @@ fn wavelength_unit_scale_to_angstrom(unit: Option<&str>) -> f64 {
     }
 }
 
+/// Return multiplicative scale from flux density `TUNIT{col}` to `Jy` when stored as `f_nu`
+/// (`Jy`, `mJy`, `uJy`, `nJy`); returns `None` if already `f_lambda` or unspecified.
+fn flux_unit_scale_to_jy(unit: Option<&str>) -> Option<f64> {
+    let u = unit?.trim().to_ascii_lowercase();
+    match u.as_str() {
+        "jy" | "jansky" => Some(1.0),
+        "mjy" | "millijansky" => Some(1.0e-3),
+        "ujy" | "µjy" | "μjy" | "microjansky" => Some(1.0e-6),
+        "njy" | "nanojansky" => Some(1.0e-9),
+        _ => None,
+    }
+}
+
+/// Convert `f_nu [Jy]` at `lambda_a [Angstrom]` to `f_lambda [erg s^-1 cm^-2 A^-1]`.
+#[inline]
+fn convert_jy_to_flam(f_nu_jy: f64, lambda_a: f64) -> f64 {
+    if lambda_a.is_finite() && lambda_a > 0.0 {
+        2.997_924_58e-5 * f_nu_jy / (lambda_a * lambda_a)
+    } else {
+        f_nu_jy
+    }
+}
+
 /// Pure-Rust parser for 1D FITS spectra (both 1D primary IMAGE HDUs with WCS CRVAL1/CDELT1
-/// and BINTABLE extensions such as SDSS spec / HST COS x1d / UVES / HIRES tables).
+/// and BINTABLE extensions such as SDSS spec / HST COS x1d / JWST EXTRACT1D / msaexp SPEC1D / UVES / HIRES tables).
 fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> {
     if data.len() < FITS_BLOCK_BYTES || !data.starts_with(b"SIMPLE  =") {
         return Err("Not a valid FITS file".into());
     }
     let mut offset = 0usize;
     let mut hdu_index = 0usize;
+    let mut primary_sdqflags: Option<u32> = None;
 
     while offset
         .checked_add(FITS_BLOCK_BYTES)
         .is_some_and(|end| end <= data.len())
-        && hdu_index < 16
+        && hdu_index < 256
     {
         let mut cards: Vec<(String, String)> = Vec::new();
         let mut found_end = false;
@@ -821,6 +845,9 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
         let get_f64 = |k: &str| -> Option<f64> { get_str(k)?.parse().ok() };
 
         let xtension = get_str("XTENSION").unwrap_or("IMAGE");
+        if hdu_index == 0 {
+            primary_sdqflags = get_i64("SDQFLAGS").filter(|&v| v >= 0).map(|v| v as u32);
+        }
         let bitpix = get_i64("BITPIX").unwrap_or(8);
         let naxis = get_i64("NAXIS").unwrap_or(0).max(0) as usize;
         let naxis1 = get_i64("NAXIS1").unwrap_or(0).max(0) as usize;
@@ -895,9 +922,10 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
 
         // Case 2: BINTABLE extension (SDSS spec, HST/COS x1d, UVES, HIRES)
         if xtension == "BINTABLE" && naxis == 2 && naxis1 > 0 && naxis2 > 0 {
+            type BintableColSpec = (String, usize, usize, char, Option<String>, f64, f64);
             let tfields = get_i64("TFIELDS").unwrap_or(0).max(0) as usize;
             let mut col_offset = 0usize;
-            let mut cols: Vec<(String, usize, usize, char, Option<String>)> = Vec::new();
+            let mut cols: Vec<BintableColSpec> = Vec::new();
             let mut layout_valid = true;
             for col_idx in 1..=tfields {
                 let name = get_str(&format!("TTYPE{col_idx}"))
@@ -905,6 +933,8 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
                     .to_ascii_uppercase();
                 let form = get_str(&format!("TFORM{col_idx}")).unwrap_or("");
                 let unit = get_str(&format!("TUNIT{col_idx}")).map(|s| s.to_string());
+                let tscal = get_f64(&format!("TSCAL{col_idx}")).unwrap_or(1.0);
+                let tzero = get_f64(&format!("TZERO{col_idx}")).unwrap_or(0.0);
                 let Some((repeat, code)) = parse_fits_tform(form) else {
                     layout_valid = false;
                     break;
@@ -921,7 +951,7 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
                     layout_valid = false;
                     break;
                 }
-                cols.push((name, col_offset, repeat, code, unit));
+                cols.push((name, col_offset, repeat, code, unit, tscal, tzero));
                 col_offset = next_offset;
             }
             if !layout_valid {
@@ -931,30 +961,89 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
             }
 
             let find_col = |candidates: &[&str]| {
-                cols.iter()
-                    .find(|(name, _, _, code, _)| {
-                        matches!(code, 'E' | 'D' | 'I' | 'J' | 'K' | 'B')
-                            && candidates.iter().any(|c| name == c)
-                    })
-                    .cloned()
+                candidates.iter().find_map(|cand| {
+                    cols.iter()
+                        .find(|(name, _, _, code, _, _, _)| {
+                            matches!(code, 'E' | 'D' | 'I' | 'J' | 'K' | 'B') && name == cand
+                        })
+                        .cloned()
+                })
             };
 
             let wave_col = find_col(&["WAVELENGTH", "WAVE", "LAMBDA", "LAM", "LOGLAM"]);
-            let flux_col = find_col(&["FLUX", "NORMFLUX", "FLUX_NORM", "FLAM", "SPEC"]);
-            let err_col = find_col(&["ERROR", "FLUX_ERR", "ERR", "SIGMA", "IVAR"]);
+            let flux_col = find_col(&["FLUX", "NORMFLUX", "FLUX_NORM", "FLAM", "SPEC", "SURF_BRIGHT"]);
+            let err_col = find_col(&[
+                "FLUX_ERROR",
+                "ERROR",
+                "FLUX_ERR",
+                "ERR",
+                "FULL_ERR",
+                "SB_ERROR",
+                "SIGMA",
+                "IVAR",
+            ]);
+            let dq_col = find_col(&["DQ", "FLAGS", "MASK"]);
+            let dq_wgt_col = find_col(&["DQ_WGT", "VALID"]);
+            let sdqflags = get_i64("SDQFLAGS")
+                .filter(|&v| v >= 0)
+                .map(|v| v as u32)
+                .or(primary_sdqflags)
+                .unwrap_or(0xFFFF);
 
             if let (
-                Some((w_name, w_off, w_rep, w_code, w_unit)),
-                Some((_, f_off, f_rep, f_code, _)),
+                Some((w_name, w_off, w_rep, w_code, w_unit, w_tscal, w_tzero)),
+                Some((_, f_off, f_rep, f_code, f_unit, f_tscal, f_tzero)),
             ) = (wave_col, flux_col)
             {
                 let is_loglam = w_name == "LOGLAM";
                 let wave_scale = wavelength_unit_scale_to_angstrom(w_unit.as_deref());
+                let flux_jy_scale = flux_unit_scale_to_jy(f_unit.as_deref());
                 let w_sz = fits_type_size(w_code).unwrap_or(4);
                 let f_sz = fits_type_size(f_code).unwrap_or(4);
                 let mut wave = Vec::new();
                 let mut flux = Vec::new();
-                let mut err_vec = err_col.as_ref().map(|_| Vec::new());
+                let has_err_or_dq = err_col.is_some() || dq_col.is_some() || dq_wgt_col.is_some();
+                let mut err_vec = has_err_or_dq.then(Vec::new);
+
+                let check_masked = |base: usize, elem_idx: usize, expected_rep: usize| -> bool {
+                    let bad_dq = if let Some((_, dq_off, dq_rep, dq_code, _, dq_sc, dq_zr)) = &dq_col {
+                        if *dq_rep == expected_rep {
+                            let sz = fits_type_size(*dq_code).unwrap_or(2);
+                            elem_idx
+                                .checked_mul(sz)
+                                .and_then(|off| base.checked_add(*dq_off)?.checked_add(off))
+                                .and_then(|pos| payload.get(pos..pos.checked_add(sz)?))
+                                .and_then(|sl| read_fits_scalar_f64(sl, *dq_code))
+                                .is_some_and(|raw| {
+                                    let dq_val = (raw * dq_sc + dq_zr).max(0.0) as u32;
+                                    (dq_val & sdqflags) != 0
+                                })
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    let bad_wgt = if let Some((_, wg_off, wg_rep, wg_code, _, wg_sc, wg_zr)) = &dq_wgt_col {
+                        if *wg_rep == expected_rep {
+                            let sz = fits_type_size(*wg_code).unwrap_or(4);
+                            elem_idx
+                                .checked_mul(sz)
+                                .and_then(|off| base.checked_add(*wg_off)?.checked_add(off))
+                                .and_then(|pos| payload.get(pos..pos.checked_add(sz)?))
+                                .and_then(|sl| read_fits_scalar_f64(sl, *wg_code))
+                                .is_some_and(|raw| {
+                                    let wgt = raw * wg_sc + wg_zr;
+                                    !wgt.is_finite() || wgt <= 0.0
+                                })
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    bad_dq || bad_wgt
+                };
 
                 if w_rep > 1 && f_rep == w_rep {
                     // Vector-per-row layout (single-row or multi-row e.g. HST/COS x1d FUVA+FUVB)
@@ -995,48 +1084,76 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
                             else {
                                 break;
                             };
-                            if let (Some(wv), Some(fv)) = (
+                            if let (Some(wv_raw), Some(fv_raw)) = (
                                 read_fits_scalar_f64(w_slice, w_code),
                                 read_fits_scalar_f64(f_slice, f_code),
                             ) {
+                                let wv = wv_raw * w_tscal + w_tzero;
+                                let mut fv = fv_raw * f_tscal + f_tzero;
                                 let w =
                                     (if is_loglam { 10.0_f64.powf(wv) } else { wv }) * wave_scale;
+                                if let Some(jy_s) = flux_jy_scale {
+                                    fv = convert_jy_to_flam(fv * jy_s, w);
+                                }
                                 if w.is_finite() && fv.is_finite() {
                                     wave.push(w);
                                     flux.push(fv);
-                                    if let (
-                                        Some((e_name, e_off, e_rep, e_code, _)),
-                                        Some(ev),
-                                    ) = (&err_col, &mut err_vec)
-                                    {
-                                        if *e_rep == w_rep {
-                                            let e_sz = fits_type_size(*e_code).unwrap_or(4);
-                                            let e_slice = i
-                                                .checked_mul(e_sz)
-                                                .and_then(|off| {
-                                                    base.checked_add(*e_off)?.checked_add(off)
-                                                })
-                                                .and_then(|es| {
-                                                    payload.get(es..es.checked_add(e_sz)?)
-                                                });
-                                            let e_val = if let Some(slice) = e_slice {
-                                                read_fits_scalar_f64(slice, *e_code)
-                                                    .map(|raw_e| {
-                                                        convert_err_or_ivar(raw_e, e_name == "IVAR")
+                                    if let Some(ev) = &mut err_vec {
+                                        let masked = check_masked(base, i, w_rep);
+                                        let e_val = if masked {
+                                            MASKED_FLUX_ERR
+                                        } else if let Some((
+                                            e_name,
+                                            e_off,
+                                            e_rep,
+                                            e_code,
+                                            _,
+                                            e_sc,
+                                            e_zr,
+                                        )) = &err_col
+                                        {
+                                            if *e_rep == w_rep {
+                                                let e_sz = fits_type_size(*e_code).unwrap_or(4);
+                                                let e_slice = i
+                                                    .checked_mul(e_sz)
+                                                    .and_then(|off| {
+                                                        base.checked_add(*e_off)?.checked_add(off)
                                                     })
-                                                    .unwrap_or(MASKED_FLUX_ERR)
+                                                    .and_then(|es| {
+                                                        payload.get(es..es.checked_add(e_sz)?)
+                                                    });
+                                                let mut sigma = if let Some(slice) = e_slice {
+                                                    read_fits_scalar_f64(slice, *e_code)
+                                                        .map(|raw_e| {
+                                                            convert_err_or_ivar(
+                                                                raw_e * e_sc + e_zr,
+                                                                e_name == "IVAR",
+                                                            )
+                                                        })
+                                                        .unwrap_or(MASKED_FLUX_ERR)
+                                                } else {
+                                                    MASKED_FLUX_ERR
+                                                };
+                                                if let Some(jy_s) = flux_jy_scale {
+                                                    if sigma < MASKED_FLUX_ERR * 0.5 {
+                                                        sigma = convert_jy_to_flam(sigma * jy_s, w);
+                                                    }
+                                                }
+                                                sigma
                                             } else {
-                                                MASKED_FLUX_ERR
-                                            };
-                                            ev.push(e_val);
-                                        }
+                                                0.05 * fv.abs().max(1e-12)
+                                            }
+                                        } else {
+                                            0.05 * fv.abs().max(1e-12)
+                                        };
+                                        ev.push(e_val);
                                     }
                                 }
                             }
                         }
                     }
                 } else if w_rep == 1 && f_rep == 1 {
-                    // Scalar-per-row layout (e.g. SDSS spec FITS BINTABLE)
+                    // Scalar-per-row layout (e.g. SDSS spec, JWST EXTRACT1D, msaexp SPEC1D)
                     let n_rows = naxis2.min(MAX_SPECTRUM_PIXELS);
                     for row in 0..n_rows {
                         let Some(base) = row.checked_mul(naxis1) else {
@@ -1059,35 +1176,63 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
                         else {
                             break;
                         };
-                        if let (Some(wv), Some(fv)) = (
+                        if let (Some(wv_raw), Some(fv_raw)) = (
                             read_fits_scalar_f64(w_slice, w_code),
                             read_fits_scalar_f64(f_slice, f_code),
                         ) {
+                            let wv = wv_raw * w_tscal + w_tzero;
+                            let mut fv = fv_raw * f_tscal + f_tzero;
                             let w = (if is_loglam { 10.0_f64.powf(wv) } else { wv }) * wave_scale;
+                            if let Some(jy_s) = flux_jy_scale {
+                                fv = convert_jy_to_flam(fv * jy_s, w);
+                            }
                             if w.is_finite() && fv.is_finite() {
                                 wave.push(w);
                                 flux.push(fv);
-                                if let (
-                                    Some((e_name, e_off, e_rep, e_code, _)),
-                                    Some(ev),
-                                ) = (&err_col, &mut err_vec)
-                                {
-                                    if *e_rep == 1 {
-                                        let e_sz = fits_type_size(*e_code).unwrap_or(4);
-                                        let e_slice = base
-                                            .checked_add(*e_off)
-                                            .and_then(|es| payload.get(es..es.checked_add(e_sz)?));
-                                        let e_val = if let Some(slice) = e_slice {
-                                            read_fits_scalar_f64(slice, *e_code)
-                                                .map(|raw_e| {
-                                                    convert_err_or_ivar(raw_e, e_name == "IVAR")
-                                                })
-                                                .unwrap_or(MASKED_FLUX_ERR)
+                                if let Some(ev) = &mut err_vec {
+                                    let masked = check_masked(base, 0, 1);
+                                    let e_val = if masked {
+                                        MASKED_FLUX_ERR
+                                    } else if let Some((
+                                        e_name,
+                                        e_off,
+                                        e_rep,
+                                        e_code,
+                                        _,
+                                        e_sc,
+                                        e_zr,
+                                    )) = &err_col
+                                    {
+                                        if *e_rep == 1 {
+                                            let e_sz = fits_type_size(*e_code).unwrap_or(4);
+                                            let e_slice = base
+                                                .checked_add(*e_off)
+                                                .and_then(|es| payload.get(es..es.checked_add(e_sz)?));
+                                            let mut sigma = if let Some(slice) = e_slice {
+                                                read_fits_scalar_f64(slice, *e_code)
+                                                    .map(|raw_e| {
+                                                        convert_err_or_ivar(
+                                                            raw_e * e_sc + e_zr,
+                                                            e_name == "IVAR",
+                                                        )
+                                                    })
+                                                    .unwrap_or(MASKED_FLUX_ERR)
+                                            } else {
+                                                MASKED_FLUX_ERR
+                                            };
+                                            if let Some(jy_s) = flux_jy_scale {
+                                                if sigma < MASKED_FLUX_ERR * 0.5 {
+                                                    sigma = convert_jy_to_flam(sigma * jy_s, w);
+                                                }
+                                            }
+                                            sigma
                                         } else {
-                                            MASKED_FLUX_ERR
-                                        };
-                                        ev.push(e_val);
-                                    }
+                                            0.05 * fv.abs().max(1e-12)
+                                        }
+                                    } else {
+                                        0.05 * fv.abs().max(1e-12)
+                                    };
+                                    ev.push(e_val);
                                 }
                             }
                         }

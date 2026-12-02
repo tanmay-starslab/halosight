@@ -267,7 +267,7 @@ fn fft3d_radix2_with_scratch(data: &mut [C64], scratch: &mut [C64], n: usize, in
 }
 
 /// Separable in-place 3D radix-2 FFT on an `n x n x n` flattened grid `(iz * n + iy) * n + ix`.
-#[allow(dead_code)]
+#[cfg(test)]
 fn fft3d_radix2(data: &mut [C64], n: usize, inverse: bool) {
     let mut scratch = vec![C64::default(); n * n * n];
     fft3d_radix2_with_scratch(data, &mut scratch, n, inverse);
