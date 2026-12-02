@@ -2419,6 +2419,7 @@ mod tests {
     #[test]
     fn virial_reference_profile_preserves_supplied_r200c_in_t_vir() {
         let meta = HaloReferenceMeta {
+            name: Some("cluster-test".to_string()),
             scale: Some("ICM".to_string()),
             m200c: None,
             r200c: None,
