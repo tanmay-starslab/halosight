@@ -60,7 +60,6 @@ import {
 } from '../state/tngKey';
 import type { ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
-import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { iconSvg } from './IconSprite';
 import { SHORTCUT_GROUPS } from './ShortcutsModal';
 
