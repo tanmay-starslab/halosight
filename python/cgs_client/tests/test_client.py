@@ -434,7 +434,8 @@ def test_new_typed_sdk_wrappers_and_slug_validation() -> None:
 def test_toolkit_status_routes_all_34_toolkits_including_bridge_and_engines() -> None:
     from cgs_client import CANONICAL_TOOLKIT_SLUGS, TOOLKIT_STATUS_SUBPATH
 
-    assert len(CANONICAL_TOOLKIT_SLUGS) == 41
+    assert len(CANONICAL_TOOLKIT_SLUGS) == 42
+    assert "grizli" in CANONICAL_TOOLKIT_SLUGS
     assert "galapy" in CANONICAL_TOOLKIT_SLUGS
     assert "rbcodes" in CANONICAL_TOOLKIT_SLUGS
     assert "galax" in CANONICAL_TOOLKIT_SLUGS
@@ -477,13 +478,14 @@ def test_toolkit_status_routes_all_34_toolkits_including_bridge_and_engines() ->
     assert "/api/toolkits/galax/status" in seen_paths
     assert "/api/toolkits/halox/status" in seen_paths
     assert "/api/toolkits/powderday/status" in seen_paths
+    assert "/api/toolkits/grizli/status" in seen_paths
     assert "/api/toolkits/msaexp/status" in seen_paths
     assert "/api/toolkits/pyigm/status" in seen_paths
     assert "/api/toolkits/pianistpy/status" in seen_paths
     assert "/api/toolkits/linetools/status" in seen_paths
     assert "/api/toolkits/thor/status" in seen_paths
     assert "/api/toolkits/voigtfit/status" in seen_paths
-    assert len(seen_paths) == 41
+    assert len(seen_paths) == 42
 
     # Convenience methods rbcodes_status() and rbcodes_run()
     rb_calls: list[tuple[str, str, Any]] = []
@@ -514,12 +516,20 @@ def test_toolkit_status_routes_all_34_toolkits_including_bridge_and_engines() ->
     with mock.patch.object(c, "_request_json", side_effect=fake_run):
         c.msaexp_status()
         c.run_msaexp(grating="prism_clear", true_redshift=7.2)
+        c.grizli_status()
+        c.grizli_run(grism="niriss_gr150r", z_true=1.85)
 
     assert run_calls[0] == ("GET", "/api/toolkits/msaexp/status", None)
     assert run_calls[1] == (
         "POST",
         "/api/toolkits/msaexp/run",
         {"grating": "prism_clear", "true_redshift": 7.2},
+    )
+    assert run_calls[2] == ("GET", "/api/toolkits/grizli/status", None)
+    assert run_calls[3] == (
+        "POST",
+        "/api/toolkits/grizli/run",
+        {"grism": "niriss_gr150r", "z_true": 1.85},
     )
 
 

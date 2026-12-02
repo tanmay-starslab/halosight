@@ -210,6 +210,7 @@ export interface CommandPaletteActions {
   onOpenHalotoolsToolkit?: () => void;
   onOpenHaloxToolkit?: () => void;
   onOpenPowderdayToolkit?: () => void;
+  onOpenGrizliToolkit?: () => void;
   onOpenLenstronomyToolkit?: () => void;
   onOpenMesaToolkit?: () => void;
   onOpenMsaexpToolkit?: () => void;
@@ -1208,6 +1209,15 @@ export class CommandPalette {
       'powderday firefly dust radiative transfer fsps fire2 tng gizmo jwst alma pah sed inversion age metallicity',
       31,
       () => this.extraActions.onOpenPowderdayToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'grizli JWST & HST Slitless Grism Toolkit',
+      'Dual-Engine Toolkit — NIRISS GR150R/C, NIRCam WFSS, HST WFC3 G102/G141 multi-PA 2D beams, p(z) & 2D line maps',
+      'grizli jwst hst niriss gr150r gr150c nircam wfss wfc3 g102 g141 grism slitless contamination redshift pz line map brammer',
+      31,
+      () => this.extraActions.onOpenGrizliToolkit?.(),
     );
     this.pushItem(
       items,

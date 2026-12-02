@@ -1,0 +1,99 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, it } from 'node:test';
+
+import {
+  formatGrizliSpectrumCsv,
+  GRIZLI_PRESET_IDS,
+  GRIZLI_PRESET_REQUESTS,
+  type GrizliToolkitResponse,
+} from '../GrizliToolkitModal';
+import { getToolkitGlassIcon, hasToolkitGlassIcon, resolveToolkitGlassIconId } from '../../icons/toolkitGlassIcons';
+import { LABS_HUB_CATALOG } from '../../data/labsHubCatalog';
+import { normalizeDeepLinkLabId } from '../../lib/deepLinks';
+import { normalizeToolkitId } from '../../lib/toolkitIds';
+import { generateCanonicalDeckPreview, getToolkitRegistry } from '../../lib/toolkitRegistry';
+
+const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
+
+describe('grizli Dual-Engine Toolkit UI & wiring', () => {
+  it('registers grizli across toolkitRegistry, toolkitIds, deepLinks, LabsHub, and glass icons', () => {
+    const reg = getToolkitRegistry();
+    const spec = reg.find((s) => s.id === 'grizli');
+    assert.ok(spec, 'Expected grizli in toolkitRegistry');
+    assert.equal(spec.canonicalDeckFilename, 'run_grizli.py');
+    assert.equal(spec.deepLinkLabId, 'grizli');
+
+    assert.equal(normalizeToolkitId('grizli'), 'grizli');
+    assert.equal(normalizeToolkitId('grizli-toolkit'), 'grizli');
+    assert.equal(normalizeToolkitId('wfss-grizli'), 'grizli');
+    assert.equal(normalizeDeepLinkLabId('grizli'), 'grizli');
+    assert.equal(normalizeDeepLinkLabId('grizli-grism'), 'grizli');
+
+    assert.equal(hasToolkitGlassIcon('grizli'), true);
+    assert.equal(resolveToolkitGlassIconId('grizli-toolkit'), 'grizli');
+    const svg1 = getToolkitGlassIcon('grizli', 32);
+    const svg2 = getToolkitGlassIcon('grizli', 32);
+    assert.ok(svg1.includes('width="32"'));
+    assert.ok(svg1.includes('hstk-grizli-'));
+    assert.notEqual(svg1, svg2, 'Each glass icon call must scope unique <defs> instance IDs');
+
+    const hubEntry = LABS_HUB_CATALOG.find((item) => item.id === 'grizli');
+    assert.ok(hubEntry, 'Expected grizli in LABS_HUB_CATALOG');
+    assert.equal(hubEntry.actionKey, 'onOpenGrizliToolkit');
+
+    const mainSrc = readSrc('main.ts');
+    assert.match(mainSrc, /onOpenGrizliToolkit:/);
+    assert.match(mainSrc, /GrizliToolkitModal/);
+
+    const deck = generateCanonicalDeckPreview(spec, {
+      objectName: 'GLASS-z185',
+      scale: 'CGM',
+      redshift: 1.85,
+    });
+    assert.ok(deck.includes('grizli'));
+    assert.ok(deck.includes('MultiBeam'));
+  });
+
+  it('provides 4 curated JWST/HST grism presets and valid CSV export', () => {
+    assert.equal(GRIZLI_PRESET_IDS.length, 4);
+    for (const id of GRIZLI_PRESET_IDS) {
+      const req = GRIZLI_PRESET_REQUESTS[id];
+      assert.equal(req.preset_id, id);
+      assert.ok(req.position_angles_deg.length >= 1);
+      assert.ok(req.z_max > req.z_min);
+    }
+
+    const mockRes = {
+      preset_id: 'niriss_glass_z185',
+      spectrum_1d: [
+        {
+          wave_um: 1.25,
+          flux_flam_1e19: 3.45,
+          err_flam_1e19: 0.21,
+          model_flam_1e19: 3.4,
+          contam_flam_1e19: 0.42,
+          sensitivity: 0.92,
+        },
+      ],
+    } as unknown as GrizliToolkitResponse;
+
+    const csv = formatGrizliSpectrumCsv(mockRes);
+    assert.ok(csv.startsWith('wave_um,flux_flam_1e19,'));
+    assert.ok(csv.includes('1.250000,3.450000,0.210000,3.400000,0.420000,0.92000'));
+  });
+
+  it('enforces HaloSight UI invariants in GrizliToolkitModal.ts', () => {
+    const src = readSrc('components/GrizliToolkitModal.ts');
+    assert.equal(src.includes('\u00b7'), false, 'No middle-dot separators');
+    assert.equal(src.includes('\u2022'), false, 'No bullet separators');
+    assert.equal(src.includes('ui-monospace'), false, 'Use var(--font-mono) instead of ui-monospace');
+    assert.equal(/\stitle="/.test(src), false, 'Never use native HTML title attribute');
+    assert.ok(src.includes('prefers-reduced-motion'), 'Must respect prefers-reduced-motion');
+    assert.ok(src.includes('[data-theme="light"]'), 'Must support Light theme WCAG AA');
+    assert.ok(src.includes('#0369a1'), 'Must use WCAG AA #0369a1 primary button/tab contrast');
+    assert.ok(src.includes('AbortController') && src.includes('this.runSeq'), 'Must guard against stale async solver responses');
+    assert.ok(src.includes('[data-input="pa"]') && src.includes('position_angles_deg.map'), 'Must synchronize PA selector when presets change');
+  });
+});
