@@ -103,10 +103,22 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             default_payload: empty_object,
         },
         ToolkitContractSpec {
+            name: "galax",
+            discovery_route: "/api/toolkits/galax/status",
+            run_route: "/api/toolkits/galax/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
             name: "galfit",
             discovery_route: "/api/toolkits/galfit/status",
             run_route: "/api/toolkits/galfit/run",
             default_payload: || json!({ "preset": "exp_disk_n1", "width": 32, "height": 32, "max_iter": 20 }),
+        },
+        ToolkitContractSpec {
+            name: "galapy",
+            discovery_route: "/api/toolkits/galapy/status",
+            run_route: "/api/toolkits/galapy/run",
+            default_payload: empty_object,
         },
         ToolkitContractSpec {
             name: "galpy-gala",
@@ -202,6 +214,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             name: "ramses",
             discovery_route: "/api/toolkits/ramses/status",
             run_route: "/api/toolkits/ramses/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "rbcodes",
+            discovery_route: "/api/toolkits/rbcodes/status",
+            run_route: "/api/toolkits/rbcodes/run",
             default_payload: empty_object,
         },
         ToolkitContractSpec {
@@ -426,7 +444,7 @@ fn audit_finite_scientific_json(route: &str, value: &Value, path: &str) -> usize
 async fn toolkits_discovery_endpoints_return_200_json_without_host_path_leaks() {
     let (app, cache_dir) = build_test_app("discovery", None);
     let toolkits = all_toolkits();
-    assert_eq!(toolkits.len(), 38, "expected all 38 merged Dual-Engine toolkits");
+    assert_eq!(toolkits.len(), 41, "expected all 41 merged Dual-Engine toolkits");
 
     for tk in &toolkits {
         let (status, raw) = send_raw_request(

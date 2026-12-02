@@ -29,6 +29,8 @@ pub mod fits_export_api;
 pub mod frb_api;
 pub mod galactic_dynamics_api;
 pub mod galaxy_props_api;
+pub mod galapy_toolkit_api;
+pub mod galax_toolkit_api;
 pub mod galpy_toolkit_api;
 pub mod gizmo_fire_toolkit_api;
 pub mod grb_afterglow_api;
@@ -48,6 +50,7 @@ pub mod live_rpc;
 pub mod local_viz;
 pub mod lss_bao_api;
 pub mod radex_toolkit_api;
+pub mod rbcodes_toolkit_api;
 pub mod lya_mcrt_api;
 pub mod macro_api;
 pub mod maps_api;
@@ -1576,6 +1579,24 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/galpy-gala/run",
             post(galpy_toolkit_api::galpy_run_handler),
         )
+        // Dual-Engine rbcodes CGM Absorption-Line Spectroscopy Toolkit (rongmon/rbcodes)
+        .route(
+            "/api/toolkits/rbcodes/status",
+            get(rbcodes_toolkit_api::rbcodes_status_handler),
+        )
+        .route(
+            "/api/toolkits/rbcodes/run",
+            post(rbcodes_toolkit_api::rbcodes_run_handler),
+        )
+        // External Astronomy Toolkits: galax (GalacticDynamics/galax) Differentiable Galactic Dynamics
+        .route(
+            "/api/toolkits/galax/status",
+            get(galax_toolkit_api::galax_status_handler),
+        )
+        .route(
+            "/api/toolkits/galax/run",
+            post(galax_toolkit_api::galax_run_handler),
+        )
         // External Astronomy Toolkits: PIANISTpy Anisotropic Phase-Space Halo & N-Body IC Studio
         .route(
             "/api/toolkits/pianistpy/status",
@@ -1620,6 +1641,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/linetools/run",
             post(linetools_toolkit_api::linetools_run_handler),
+        )
+        // Dual-Engine GalaPy Panchromatic UV-to-Radio SED & Dust Attenuation Studio (Ronconi+24, Charlot & Fall 00)
+        .route(
+            "/api/toolkits/galapy/status",
+            get(galapy_toolkit_api::galapy_status_handler),
+        )
+        .route(
+            "/api/toolkits/galapy/run",
+            post(galapy_toolkit_api::galapy_run_handler),
         )
         // VoigtFit QSO / CGM / DLA Multi-Component Absorber Fitter (Krogager 2018)
         .route(

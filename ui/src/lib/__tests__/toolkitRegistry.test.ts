@@ -82,7 +82,7 @@ describe('ExternalToolkitSpec registry', () => {
     const expectedFlagshipIds = ['prospector', 'cloudy', 'trident', 'galfit', 'voigtfit', 'vpfit', 'ppxf', 'radex', 'eazy-sextractor', 'pyneb', 'cigale', 'enzo-grackle', 'ramses', 'camb-class', 'lenstronomy', 'xspec', 'skirt', 'emcee-dynesty', 'arepo-sublink'];
     const expectedIds = [...expectedFlagshipIds, ...EXTENDED_TOOLKIT_SPECS.map((s) => s.id)];
     assert.equal(FLAGSHIP_TOOLKIT_SPECS.length, expectedFlagshipIds.length);
-    assert.equal(PLANNED_TOOLKIT_CAPACITY, 50);
+    assert.equal(PLANNED_TOOLKIT_CAPACITY, 48);
 
     const registry = getToolkitRegistry();
     const registryIds = registry.map((s) => s.id);
@@ -120,9 +120,9 @@ describe('ExternalToolkitSpec registry', () => {
     assert.equal(normalizeToolkitId('bagpipes-toolkit'), 'bagpipes');
   });
 
-  it('has zero duplicate IDs across all 38 toolkits and round-trips every deepLinkLabId and *-toolkit alias', () => {
+  it('has zero duplicate IDs across all 41 toolkits and round-trips every deepLinkLabId and *-toolkit alias', () => {
     const combined = [...FLAGSHIP_TOOLKIT_SPECS, ...EXTENDED_TOOLKIT_SPECS];
-    assert.equal(combined.length, 38, 'Expected all 38 Dual-Engine toolkits across flagship + extended');
+    assert.equal(combined.length, 41, 'Expected all 41 Dual-Engine toolkits across flagship + extended');
 
     const seenIds = new Set<string>();
     for (const spec of combined) {
@@ -140,7 +140,7 @@ describe('ExternalToolkitSpec registry', () => {
         `Alias "${spec.id}-toolkit" must normalize to "${spec.id}"`,
       );
     }
-    assert.equal(getToolkitRegistry().length, 38);
+    assert.equal(getToolkitRegistry().length, 41);
 
     const explicitAliases: ReadonlyArray<readonly [string, string]> = [
       ['cloudy-toolkit', 'cloudy'],
@@ -196,7 +196,7 @@ describe('ExternalToolkitSpec registry', () => {
     }
   });
 
-  it('supports clean extensibility up to 38 planned toolkits and rejects invalid IDs', () => {
+  it('supports clean extensibility up to 48 planned toolkits and rejects invalid IDs', () => {
     const initialCount = getToolkitRegistry().length;
     for (let i = initialCount + 1; i <= PLANNED_TOOLKIT_CAPACITY; i++) {
       const extra: ExternalToolkitSpec = {
@@ -217,11 +217,11 @@ describe('ExternalToolkitSpec registry', () => {
     }
 
     assert.equal(getToolkitRegistry().length, PLANNED_TOOLKIT_CAPACITY);
-    assert.equal(normalizeToolkitId('PLANNED-TOOLKIT-50'), 'planned-toolkit-50');
-    assert.equal(getToolkitById('planned-toolkit-50')?.externalCodeName, 'ExternalCode 50');
+    assert.equal(normalizeToolkitId(`PLANNED-TOOLKIT-${PLANNED_TOOLKIT_CAPACITY}`), `planned-toolkit-${PLANNED_TOOLKIT_CAPACITY}`);
+    assert.equal(getToolkitById(`planned-toolkit-${PLANNED_TOOLKIT_CAPACITY}`)?.externalCodeName, `ExternalCode ${PLANNED_TOOLKIT_CAPACITY}`);
 
-    assert.equal(unregisterToolkitSpec('planned-toolkit-50'), true);
-    assert.equal(getToolkitById('planned-toolkit-50'), null);
+    assert.equal(unregisterToolkitSpec(`planned-toolkit-${PLANNED_TOOLKIT_CAPACITY}`), true);
+    assert.equal(getToolkitById(`planned-toolkit-${PLANNED_TOOLKIT_CAPACITY}`), null);
 
     assert.throws(() => {
       registerToolkitSpec({

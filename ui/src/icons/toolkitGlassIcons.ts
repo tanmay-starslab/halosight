@@ -35,6 +35,7 @@ export type ToolkitGlassIconId =
   | 'rockstar'
   | 'pynbody-tangos'
   | 'galpy-gala'
+  | 'galax'
   | 'colossus'
   | 'halotools'
   | 'halox'
@@ -45,9 +46,11 @@ export type ToolkitGlassIconId =
   | 'mesa'
   | 'msaexp'
   | 'swift'
+  | 'rbcodes'
   | 'pyigm'
   | 'pianistpy'
   | 'linetools'
+  | 'galapy'
   | 'thor'
   | 'agama';
 
@@ -893,6 +896,37 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <circle cx="18.2" cy="33.5" r="2.7" fill="#67e8f9" fill-opacity="0.52" stroke="#e0f2fe" stroke-width="0.85"/>
      <circle cx="24" cy="24.5" r="2.3" fill="#ffffff"/>`,
   ),
+  // 38. rbcodes — Interactive Continuum Fitting, EW/AODM Trough & v_90 Velocity Window
+  rbcodes: buildGlassIcon(
+    'rbcodes',
+    {
+      bg0: '#10324a',
+      bg1: '#0a1c30',
+      bg2: '#050c19',
+      glow: '#22d3ee',
+      rim0: '#67e8f9',
+      rim1: '#38bdf8',
+      bounce: '#34d399',
+    },
+    `<linearGradient id="hstk-rbcodes-ew" x1="24" y1="18" x2="24" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.62"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="hstk-rbcodes-cont" x1="8" y1="18" x2="40" y2="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67e8f9"/>
+      <stop offset="50%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>`,
+    `<rect x="15.5" y="13.5" width="17" height="23.5" rx="2.2" fill="#38bdf8" fill-opacity="0.14"/>
+     <line x1="15.5" y1="13.5" x2="15.5" y2="37" stroke="#67e8f9" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="2 2"/>
+     <line x1="32.5" y1="13.5" x2="32.5" y2="37" stroke="#67e8f9" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="2 2"/>
+     <path d="M15.5 18.2L19 18.8C20.6 19.6 21.8 31.5 23.4 33.4C24.8 35 26 26.8 27.6 29.2C29 31.2 30.6 20 32.5 18.2Z" fill="url(#hstk-rbcodes-ew)"/>
+     <path d="M8.5 19.2C14.5 17.8 21 17.6 27 17.9C32 18.2 36.2 18.8 39.5 19.4" stroke="url(#hstk-rbcodes-cont)" stroke-width="1.35" stroke-linecap="round"/>
+     <path d="M8.5 19.4L13.5 18.5L16.5 18.4C19.5 18.4 21.2 31.8 23.3 33.5C24.9 34.8 26.2 26.4 27.8 29.2C29.4 31.8 30.8 18.8 33.5 18.5L39.5 19.5" stroke="#ffffff" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+     <line x1="24.2" y1="15.2" x2="24.2" y2="35.8" stroke="#fbbf24" stroke-width="1.1" stroke-opacity="0.88"/>
+     <circle cx="11.5" cy="18.7" r="1.4" fill="#67e8f9"/>
+     <circle cx="36.5" cy="18.9" r="1.4" fill="#34d399"/>`,
+  ),
   // 35. msaexp — JWST NIRSpec MSA Micro-Shutter Array & Dispersed IR Spectrum
   msaexp: buildGlassIcon(
     'msaexp',
@@ -1036,8 +1070,75 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
     <line x1="29.6" y1="9.5" x2="29.6" y2="13.2" stroke="#c084fc" stroke-width="1.35" stroke-linecap="round"/>
     <path d="M9 39.2L14 38.4L19 40.1L24 38.7L29 39.8L34 38.5L39 39.4" stroke="#34d399" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/>`,
   ),
+  // 37. GalaPy — Panchromatic UV-to-Radio SED & Two-Component Energy-Balanced Dust Re-Emission
+  galapy: buildGlassIcon(
+    'galapy',
+    {
+      bg0: '#1a1638',
+      bg1: '#0f1229',
+      bg2: '#070917',
+      glow: '#f59e0b',
+      rim0: '#38bdf8',
+      rim1: '#fb923c',
+      bounce: '#c084fc',
+    },
+    `<linearGradient id="hstk-galapy-sed" x1="7" y1="24" x2="41" y2="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="32%" stop-color="#22d3ee"/>
+      <stop offset="62%" stop-color="#fbbf24"/>
+      <stop offset="82%" stop-color="#fb923c"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="hstk-galapy-dust" x1="20" y1="14" x2="36" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#f97316" stop-opacity="0.04"/>
+    </linearGradient>
+    <linearGradient id="hstk-galapy-uv" x1="9" y1="16" x2="22" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.02"/>
+    </linearGradient>`,
+    `<path d="M8.5 34.5C11 23 14.5 16.5 17.8 18.2C20.2 19.4 21.8 27.2 24 27.8V35.5H8.5Z" fill="url(#hstk-galapy-uv)"/>
+    <path d="M22.5 35.5V27.6C25.4 26.8 27.5 15.2 31.2 15.2C34.5 15.2 36.6 25.5 39.5 32.5V35.5Z" fill="url(#hstk-galapy-dust)"/>
+    <path d="M8.5 34.5C10.8 22.8 14.2 15.6 17.6 17.5C20.2 19 21.8 27.4 24 27.6C26.2 27.8 27.8 14.6 31.2 14.8C34.4 15 36.2 26.8 39.5 30.8" stroke="url(#hstk-galapy-sed)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    <path d="M10.5 28.5C12.8 17.5 15.8 12.8 18.5 14.8" stroke="#7dd3fc" stroke-opacity="0.72" stroke-width="1.2" stroke-dasharray="2 1.8" stroke-linecap="round" fill="none"/>
+    <circle cx="17.6" cy="17.5" r="1.65" fill="#7dd3fc"/>
+    <circle cx="31.2" cy="14.8" r="1.85" fill="#fde68a"/>
+    <circle cx="38.2" cy="29.4" r="1.45" fill="#d8b4fe"/>`,
+  ),
 
-  // 32. halox — Differentiable JAX Halo Mass Function, Bias & Cosmological Sensitivities
+  // 39. galax — JAX-Differentiable Galactic Dynamics, Symplectic Orbits & Tidal Streams
+  galax: buildGlassIcon(
+    'galax',
+    {
+      bg0: '#172554',
+      bg1: '#0c1636',
+      bg2: '#050816',
+      glow: '#38bdf8',
+      rim0: '#7dd3fc',
+      rim1: '#a78bfa',
+      bounce: '#fbbf24',
+    },
+    `<linearGradient id="hstk-galax-orb" x1="8" y1="10" x2="40" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="52%" stop-color="#a78bfa"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <radialGradient id="hstk-galax-core" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="55%" stop-color="#7dd3fc"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>`,
+    `<ellipse cx="24" cy="24.5" rx="15" ry="6.2" transform="rotate(-24 24 24.5)" stroke="url(#hstk-galax-orb)" stroke-opacity="0.88" stroke-width="1.45"/>
+     <ellipse cx="24" cy="24.5" rx="14" ry="5.6" transform="rotate(36 24 24.5)" stroke="url(#hstk-galax-orb)" stroke-opacity="0.72" stroke-width="1.25"/>
+     <path d="M11 30.5C15.5 23.2 22.8 18.8 36.5 16.5" stroke="#fbbf24" stroke-width="1.4" stroke-linecap="round" stroke-dasharray="2.4 2.2"/>
+     <circle cx="14.5" cy="26.2" r="1.45" fill="#fbbf24"/>
+     <circle cx="33.8" cy="17.3" r="1.45" fill="#c4b5fd"/>
+     <circle cx="24" cy="24.5" r="5.2" fill="url(#hstk-galax-core)"/>
+     <circle cx="24" cy="24.5" r="2.1" fill="#ffffff"/>
+     <path d="M29.5 29.5L36.5 34.5M36.5 34.5L32.8 34.8M36.5 34.5L35.6 30.9" stroke="#7dd3fc" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>`,
+  ),
+
+  // 38. halox — Differentiable JAX Halo Mass Function, Bias & Cosmological Sensitivities
   halox: buildGlassIcon(
     'halox',
     {
@@ -1067,7 +1168,8 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <path d="M31.6 13.4L35.4 15L32.8 18.2" stroke="#6ee7b7" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
      <circle cx="24.5" cy="21.8" r="2.2" fill="#34d399" stroke="#ecfdf5" stroke-width="0.9"/>`,
   ),
-  // 33. THOR — Voronoi CGM Halo & Resonant-Line Monte Carlo Photon Scattering
+
+  // 36. THOR — Voronoi CGM Halo & Resonant-Line Monte Carlo Photon Scattering
   thor: buildGlassIcon(
     'thor',
     {
@@ -1175,12 +1277,17 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'gizmo-fire-toolkit': 'gizmo-fire',
   'mesa-toolkit': 'mesa',
   'swift-swiftsimio': 'swift',
+  'rbcodes-toolkit': 'rbcodes',
+  'galax-toolkit': 'galax',
+  'galax-jax': 'galax',
   'halox-toolkit': 'halox',
   'halox-jax': 'halox',
   'pyigm-toolkit': 'pyigm',
   'pianistpy-toolkit': 'pianistpy',
   'pianistpy-studio': 'pianistpy',
   'linetools-toolkit': 'linetools',
+  'galapy-toolkit': 'galapy',
+  'galapy-sed': 'galapy',
   'thor-toolkit': 'thor',
   'thor-mcrt': 'thor',
   'agama-toolkit': 'agama',
