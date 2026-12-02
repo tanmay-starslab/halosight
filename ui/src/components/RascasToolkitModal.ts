@@ -397,11 +397,11 @@ function ensureStyles(): void {
   outline-offset: 2px;
 }
 .rascas-tk-btn-primary {
-  background: #0284c7;
+  background: #0369a1;
   color: #ffffff;
-  border-color: #0ea5e9;
+  border-color: #0284c7;
 }
-.rascas-tk-btn-primary:hover { background: #0369a1; }
+.rascas-tk-btn-primary:hover { background: #075985; }
 [data-theme="light"] .rascas-tk-btn {
   background: #ffffff;
   color: #0f172a;
@@ -823,7 +823,7 @@ export class RascasToolkitModal {
             <button type="button" class="rascas-tk-btn rascas-tk-btn-primary" data-action="run" data-tooltip="Synthesize 3D mock IFU cube and resonant-line MCRT diagnostics">Run MCRT Synthesis</button>
           </aside>
           <section class="rascas-tk-main">
-            <div class="rascas-tk-error" data-role="error" hidden></div>
+            <div class="rascas-tk-error" data-role="error" role="alert" hidden></div>
             <div class="rascas-tk-kpis" data-role="kpis"></div>
             <div class="rascas-tk-tabs" role="tablist" aria-label="RASCAS/COLT views">
               <button type="button" class="rascas-tk-tab" role="tab" aria-selected="true" data-tab="maps">2D IFU Maps</button>

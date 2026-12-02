@@ -94,6 +94,7 @@ describe('RascasToolkitModal configuration, registration, and UI invariants', ()
     const modalSrc = src('components/RascasToolkitModal.ts');
     assert.match(modalSrc, /font-family:\s*var\(--font-mono\);/);
     assert.doesNotMatch(modalSrc, /font-family:\s*ui-monospace/);
+    assert.match(modalSrc, /\.rascas-tk-btn-primary\s*\{\s*background:\s*#0369a1;/);
     assert.match(modalSrc, /open\(opts\?:\s*\{\s*popout\?:\s*boolean;\s*presetId\?:\s*string\s*\|\s*null\s*\}\)/);
     assert.match(modalSrc, /r_arcsec,r_kpc,sb_1e18,sb_err_1e18,moment1_kms,moment2_kms/);
   });

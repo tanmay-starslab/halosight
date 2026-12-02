@@ -1025,7 +1025,7 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
                 } else {
                     0.0
                 };
-                cube[iy][ix][iv] = sb_pix * spec_val;
+                cube[iy][ix][iv] = sb_pix * (spec_val / stretch);
             }
         }
     }
@@ -1543,7 +1543,8 @@ def cosmology_distances(z: float) -> tuple[float, float]:
     # Pure-NumPy flat LambdaCDM fallback (H0=67.66, Om0=0.30966)
     zs = np.linspace(0.0, z, 512)
     ez = np.sqrt(0.30966 * (1.0 + zs) ** 3 + 0.69034)
-    dc_mpc = (299792.458 / 67.66) * float(np.trapezoid(1.0 / ez, zs))
+    _trapz = getattr(np, "trapezoid", np.trapz)
+    dc_mpc = (299792.458 / 67.66) * float(_trapz(1.0 / ez, zs))
     dl_cm = dc_mpc * (1.0 + z) * 3.085677581491367e24
     kpc_arcsec = (dc_mpc / (1.0 + z)) * 1000.0 / 206264.806247
     return dl_cm, kpc_arcsec
@@ -1648,7 +1649,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.run_external:
-        binary = shutil.which("rascas") or shutil.which("colt")
+        binary = shutil.which("RASCAS") or shutil.which("rascas") or shutil.which("colt")
         if binary is None:
             raise SystemExit("No local 'rascas' or 'colt' binary found on PATH; run without --run-external for Python synthesis.")
         subprocess.run([binary, args.cfg], check=True)
@@ -1778,7 +1779,7 @@ pub fn detect_local_rascas_bridge() -> RascasBridgeStatus {
         }
     }
 
-    let rascas_bin = probe_binary_on_path("RASCAS");
+    let rascas_bin = probe_binary_on_path("RASCAS") || probe_binary_on_path("rascas");
     let colt_bin = probe_binary_on_path("colt");
     let (py_ok, astropy_version, mpdaf_version) = probe_python_rascas_packages();
 
