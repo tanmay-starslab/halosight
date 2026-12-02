@@ -2160,6 +2160,10 @@ fn build_corner_pair_2d(
 // High-Level Public API: Inference, Model Comparison, Presets, Exporters
 // ============================================================================
 
+/// Hard upper bound on ion column-density constraints per Bayesian inference / model comparison
+/// request to prevent multi-billion-iteration Cloudy interpolation CPU starvation.
+pub const MAX_BAYESIAN_OBSERVATIONS: usize = 64;
+
 /// Run Goodman-Weare affine-invariant ensemble MCMC on multi-ion absorber column densities,
 /// compute 1D/2D corner-plot posteriors, derived physical quantities, posterior predictive
 /// checks, optional inline Bayes Factor ($\Delta \ln \mathcal{Z}$), and ApJ LaTeX + CSV exports.
@@ -2167,6 +2171,12 @@ pub fn infer_absorber(req: &BayesianInferRequest) -> Result<BayesianInferResult,
     let t0 = std::time::Instant::now();
     if req.observations.is_empty() {
         return Err("At least one ion column-density constraint is required".into());
+    }
+    if req.observations.len() > MAX_BAYESIAN_OBSERVATIONS {
+        return Err(format!(
+            "Too many ion column-density constraints ({}, maximum allowed is {MAX_BAYESIAN_OBSERVATIONS})",
+            req.observations.len()
+        ));
     }
     let parsed_obs: Vec<ParsedObs> = req
         .observations
@@ -2664,6 +2674,12 @@ pub fn compare_absorber_models(req: &ModelCompareRequest) -> Result<ModelCompari
     let t0 = std::time::Instant::now();
     if req.observations.is_empty() {
         return Err("At least one ion column-density constraint is required".into());
+    }
+    if req.observations.len() > MAX_BAYESIAN_OBSERVATIONS {
+        return Err(format!(
+            "Too many ion column-density constraints ({}, maximum allowed is {MAX_BAYESIAN_OBSERVATIONS})",
+            req.observations.len()
+        ));
     }
     let parsed_obs: Vec<ParsedObs> = req
         .observations

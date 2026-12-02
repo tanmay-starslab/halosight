@@ -145,6 +145,9 @@ pub async fn obs_upload_handler(
     (StatusCode::OK, Json(ObsUploadResponse { survey })).into_response()
 }
 
+/// Hard upper bound on simulation points accepted by `POST /api/obs/crossmatch`.
+pub const MAX_OBS_CROSSMATCH_POINTS: usize = 50_000;
+
 /// `POST /api/obs/crossmatch` — compute KS test, asymmetric/limit-aware $\chi^2_\nu$,
 /// median offset, MAD scatter, and ApJ LaTeX + BibTeX provenance in Rust.
 pub async fn obs_crossmatch_handler(
@@ -156,6 +159,18 @@ pub async fn obs_crossmatch_handler(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": "sim_x and sim_y must be non-empty arrays of equal length"
+            })),
+        )
+            .into_response();
+    }
+    if req.sim_x.len() > MAX_OBS_CROSSMATCH_POINTS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "Too many simulation points ({}, maximum allowed is {MAX_OBS_CROSSMATCH_POINTS})",
+                    req.sim_x.len()
+                )
             })),
         )
             .into_response();
@@ -200,19 +215,34 @@ pub async fn obs_crossmatch_handler(
     let use_log_y = req
         .use_log_y
         .unwrap_or(survey.domain == ObsDomain::IcmProfile);
+    let sim_x = req.sim_x;
+    let sim_y = req.sim_y;
+    let use_x_alt = req.use_x_alt;
+    let ion = req.ion;
+    let sub_sample = req.sub_sample;
 
-    let result = crossmatch_observations_with_meta(
-        &req.sim_x,
-        &req.sim_y,
-        &filtered_points,
-        use_log_y,
-        req.use_x_alt,
-        Some(&survey),
-        req.ion.as_deref(),
-        req.sub_sample.as_deref(),
-    );
+    let res = tokio::task::spawn_blocking(move || {
+        crossmatch_observations_with_meta(
+            &sim_x,
+            &sim_y,
+            &filtered_points,
+            use_log_y,
+            use_x_alt,
+            Some(&survey),
+            ion.as_deref(),
+            sub_sample.as_deref(),
+        )
+    })
+    .await;
 
-    (StatusCode::OK, Json(result)).into_response()
+    match res {
+        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Observation cross-match task failed: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 #[cfg(test)]
