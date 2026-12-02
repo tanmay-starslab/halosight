@@ -1,19 +1,30 @@
 /**
- * Phase A5: Astro-Orca Multi-Agent Science DAG Orchestrator Panel.
+ * Phase C3: Visual Science DAG Studio (Upgraded Astro-Orca Multi-Agent Orchestrator).
  *
- * Interactive directed acyclic graph (DAG) workbench mounted inside the
- * `Orchestrator DAG` tab of `AgentDashboardModal`. Provides:
+ * Interactive directed acyclic graph (DAG) studio mounted inside the
+ * `Orchestrator DAG` tab of `AgentDashboardModal` and floatable alongside the
+ * 3D Render Studio via `FloatingWindowManager`. Provides:
  * - Built-in astrophysics starter pipeline template picker.
- * - Layered SVG + tactile node-card interactive DAG graph with dependency arrows
- *   and status pills.
- * - One-click Approve / Reject controls on human-in-the-loop approval gates.
- * - Step-by-step upstream/downstream artifact handoff inspector and audit log.
+ * - Layered SVG + HTML node-graph canvas showing topological layers, curved
+ *   Bezier dependency edges with animated flow on active/running nodes, and
+ *   full keyboard navigation (Arrow keys, Home/End, Enter/Space, Escape).
+ * - Click-to-inspect node drawer with live input/output artifacts, parameter
+ *   summary, elapsed time, and 1-click Replay / Fork from Node.
+ * - Rich Human-in-the-Loop Decision Gate banner highlighting estimated
+ *   CPU-hours, Slurm partition, and disk footprint before Approve or Reject.
+ * - 1-click Float DAG Studio integration with `FloatingWindowManager`.
  *
  * UI invariants enforced:
  * - Zero middle-dot or bullet separators, zero emojis.
  * - Single unified `data-tooltip` only (never native `title` or `data-tip`).
  * - WCAG 2.2 AA contrast using HaloSight Tactile Elevated CSS tokens.
  */
+
+import {
+  floatingWindowManager as defaultFloatingWindowManager,
+  type FloatingWindowHandle,
+  type FloatingWindowManager,
+} from './FloatingWindowManager';
 
 export type WorkerState =
   | 'idle'
@@ -130,20 +141,53 @@ export interface DagLayoutNode {
   height: number;
 }
 
+export interface DagLayerSummary {
+  index: number;
+  x: number;
+  width: number;
+  nodeIds: string[];
+}
+
 export interface DagLayoutResult {
   nodes: DagLayoutNode[];
   byId: Map<string, DagLayoutNode>;
+  layers: DagLayerSummary[];
   width: number;
   height: number;
   layerCount: number;
 }
 
-const NODE_CARD_W = 212;
-const NODE_CARD_H = 104;
-const LAYER_GAP_X = 68;
-const ROW_GAP_Y = 28;
+export interface EdgeVisualState {
+  active: boolean;
+  flowing: boolean;
+  highlighted: boolean;
+  className: string;
+}
+
+export interface GateResourceEstimate {
+  cpuHours: number;
+  cpuHoursLabel: string;
+  slurmPartition: string;
+  diskGb: number;
+  diskLabel: string;
+  downstreamNodeCount: number;
+}
+
+export interface ForkSubgraphPayload {
+  name: string;
+  description: string;
+  nodes: DagTemplateNodeSpec[];
+  edges: DagEdge[];
+}
+
+const NODE_CARD_W = 224;
+const NODE_CARD_H = 116;
+const LAYER_GAP_X = 72;
+const ROW_GAP_Y = 26;
 const GRAPH_PAD_X = 20;
-const GRAPH_PAD_Y = 20;
+const GRAPH_PAD_Y = 18;
+const LAYER_HEADER_H = 34;
+const FLOATING_DAG_WINDOW_ID = 'astro-orca-dag-studio';
 
 export const WORKER_STATE_LABELS: Record<WorkerState, string> = {
   idle: 'Idle',
@@ -165,6 +209,33 @@ export const NODE_STATUS_LABELS: Record<NodeStatus, string> = {
   cancelled: 'Cancelled',
 };
 
+interface ToolResourceProfile {
+  cpuHours: number;
+  partition: string;
+  diskGb: number;
+  partitionRank: number;
+}
+
+const TOOL_RESOURCE_PROFILES: Record<string, ToolResourceProfile> = {
+  cloudy: { cpuHours: 6.0, partition: 'general', diskGb: 1.4, partitionRank: 2 },
+  gizmo: { cpuHours: 24.0, partition: 'highmem', diskGb: 12.0, partitionRank: 3 },
+  arepo: { cpuHours: 22.0, partition: 'highmem', diskGb: 10.5, partitionRank: 3 },
+  enzo: { cpuHours: 18.0, partition: 'highmem', diskGb: 9.2, partitionRank: 3 },
+  radmc3d: { cpuHours: 14.0, partition: 'gpu', diskGb: 4.8, partitionRank: 4 },
+  skirt: { cpuHours: 12.0, partition: 'gpu', diskGb: 4.2, partitionRank: 4 },
+  yt: { cpuHours: 2.5, partition: 'htc', diskGb: 1.8, partitionRank: 1 },
+  trident: { cpuHours: 1.8, partition: 'htc', diskGb: 0.9, partitionRank: 1 },
+  voigtfit: { cpuHours: 1.2, partition: 'htc', diskGb: 0.4, partitionRank: 1 },
+  figure: { cpuHours: 0.2, partition: 'htc', diskGb: 0.15, partitionRank: 1 },
+};
+
+const DEFAULT_TOOL_PROFILE: ToolResourceProfile = {
+  cpuHours: 1.5,
+  partition: 'htc',
+  diskGb: 0.5,
+  partitionRank: 1,
+};
+
 export function formatWorkerStateLabel(state: WorkerState): string {
   return WORKER_STATE_LABELS[state] ?? state;
 }
@@ -179,8 +250,45 @@ export function countPendingApprovals(dag: WorkflowDag | null): number {
 }
 
 /**
+ * Format elapsed runtime for a DAG node given its start/completion epoch timestamps.
+ */
+export function formatElapsedTime(
+  startedAtMs?: number | null,
+  completedAtMs?: number | null,
+  nowMs: number = Date.now(),
+): string {
+  if (typeof startedAtMs !== 'number' || !Number.isFinite(startedAtMs) || startedAtMs <= 0) {
+    return 'Not started';
+  }
+  const endMs =
+    typeof completedAtMs === 'number' && Number.isFinite(completedAtMs) && completedAtMs >= startedAtMs
+      ? completedAtMs
+      : Math.max(startedAtMs, nowMs);
+  const elapsedMs = Math.max(0, Math.round(endMs - startedAtMs));
+
+  let formatted: string;
+  if (elapsedMs < 1000) {
+    formatted = `${elapsedMs} ms`;
+  } else if (elapsedMs < 60_000) {
+    formatted = `${(elapsedMs / 1000).toFixed(2)} s`;
+  } else if (elapsedMs < 3_600_000) {
+    const mins = Math.floor(elapsedMs / 60_000);
+    const secs = Math.round((elapsedMs % 60_000) / 1000);
+    formatted = `${mins}m ${secs}s`;
+  } else {
+    const hrs = Math.floor(elapsedMs / 3_600_000);
+    const mins = Math.round((elapsedMs % 3_600_000) / 60_000);
+    formatted = `${hrs}h ${mins}m`;
+  }
+
+  return typeof completedAtMs === 'number' && Number.isFinite(completedAtMs)
+    ? formatted
+    : `Running (${formatted})`;
+}
+
+/**
  * Compute deterministic left-to-right topological layers and pixel coordinates
- * for rendering an interactive DAG graph with SVG dependency arrows.
+ * for rendering an interactive DAG graph with SVG Bezier dependency edges.
  */
 export function computeDagLayers(dag: WorkflowDag): DagLayoutResult {
   const depth = new Map<string, number>();
@@ -226,17 +334,29 @@ export function computeDagLayers(dag: WorkflowDag): DagLayoutResult {
 
   const layoutNodes: DagLayoutNode[] = [];
   const byId = new Map<string, DagLayoutNode>();
-  const totalHeight =
-    GRAPH_PAD_Y * 2 + maxRows * NODE_CARD_H + Math.max(0, maxRows - 1) * ROW_GAP_Y;
+  const layerSummaries: DagLayerSummary[] = [];
+  const bodyHeight =
+    maxRows * NODE_CARD_H + Math.max(0, maxRows - 1) * ROW_GAP_Y;
+  const totalHeight = GRAPH_PAD_Y * 2 + LAYER_HEADER_H + bodyHeight;
 
   for (let layerIdx = 0; layerIdx <= maxLayer; layerIdx++) {
     const bucket = layers.get(layerIdx) ?? [];
     const colHeight =
       bucket.length * NODE_CARD_H + Math.max(0, bucket.length - 1) * ROW_GAP_Y;
-    const startY = Math.max(GRAPH_PAD_Y, Math.round((totalHeight - colHeight) / 2));
+    const x = GRAPH_PAD_X + layerIdx * (NODE_CARD_W + LAYER_GAP_X);
+    const startY =
+      GRAPH_PAD_Y +
+      LAYER_HEADER_H +
+      Math.max(0, Math.round((bodyHeight - colHeight) / 2));
+
+    layerSummaries.push({
+      index: layerIdx,
+      x,
+      width: NODE_CARD_W,
+      nodeIds: bucket.map((n) => n.id),
+    });
 
     bucket.forEach((node, rowIdx) => {
-      const x = GRAPH_PAD_X + layerIdx * (NODE_CARD_W + LAYER_GAP_X);
       const y = startY + rowIdx * (NODE_CARD_H + ROW_GAP_Y);
       const entry: DagLayoutNode = {
         node,
@@ -259,10 +379,288 @@ export function computeDagLayers(dag: WorkflowDag): DagLayoutResult {
   return {
     nodes: layoutNodes,
     byId,
+    layers: layerSummaries,
     width: totalWidth,
     height: totalHeight,
     layerCount,
   };
+}
+
+/**
+ * Compute a smooth cubic Bezier SVG path string connecting two positioned DAG nodes.
+ */
+export function computeBezierEdgePath(
+  fromPos: DagLayoutNode,
+  toPos: DagLayoutNode,
+): string {
+  const x1 = fromPos.x + fromPos.width;
+  const y1 = fromPos.y + Math.round(fromPos.height / 2);
+  const x2 = toPos.x - 4;
+  const y2 = toPos.y + Math.round(toPos.height / 2);
+  const spanX = Math.max(36, Math.round(Math.abs(x2 - x1) * 0.48));
+  const c1x = x1 + spanX;
+  const c2x = x2 - spanX;
+  return `M ${x1} ${y1} C ${c1x} ${y1}, ${c2x} ${y2}, ${x2} ${y2}`;
+}
+
+/**
+ * Classify visual state for a dependency edge (active, animated flowing, highlighted).
+ */
+export function classifyEdgeState(
+  fromNode: DagNode,
+  toNode: DagNode,
+  selectedNodeId: string | null,
+): EdgeVisualState {
+  const active = fromNode.status === 'completed' || fromNode.status === 'running';
+  const flowing =
+    fromNode.status === 'running' ||
+    toNode.status === 'running' ||
+    (fromNode.status === 'completed' &&
+      (toNode.status === 'ready' || toNode.status === 'pending_approval'));
+  const highlighted =
+    selectedNodeId !== null &&
+    (fromNode.id === selectedNodeId || toNode.id === selectedNodeId);
+
+  const classes = ['astro-orca-edge'];
+  if (active) classes.push('is-active');
+  if (flowing) classes.push('is-flowing');
+  if (highlighted) classes.push('is-highlighted');
+
+  return {
+    active,
+    flowing,
+    highlighted,
+    className: classes.join(' '),
+  };
+}
+
+/**
+ * Collect the reachable downstream node IDs starting from `startNodeId` (inclusive).
+ */
+export function collectDownstreamNodeIds(dag: WorkflowDag, startNodeId: string): string[] {
+  const visited = new Set<string>();
+  const queue: string[] = [startNodeId];
+  visited.add(startNodeId);
+
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (!current) continue;
+    for (const edge of dag.edges) {
+      if (edge.from === current && !visited.has(edge.to)) {
+        visited.add(edge.to);
+        queue.push(edge.to);
+      }
+    }
+  }
+
+  const order =
+    dag.topological_order.length === dag.nodes.length
+      ? dag.topological_order
+      : dag.nodes.map((n) => n.id);
+  const ordered = order.filter((id) => visited.has(id));
+  for (const id of visited) {
+    if (!ordered.includes(id)) ordered.push(id);
+  }
+  return ordered;
+}
+
+/**
+ * Estimate HPC resource footprint (CPU-hours, Slurm partition, disk footprint)
+ * for approving a Human-in-the-Loop gate and unlocking its downstream subgraph.
+ */
+export function estimateGateResourceImpact(
+  dag: WorkflowDag,
+  gateNode: DagNode,
+): GateResourceEstimate {
+  const reachableIds = collectDownstreamNodeIds(dag, gateNode.id);
+  const nodeMap = new Map(dag.nodes.map((n) => [n.id, n]));
+
+  let totalCpu = 0;
+  let totalDisk = 0;
+  let bestPartition = DEFAULT_TOOL_PROFILE.partition;
+  let bestRank = 0;
+
+  for (const id of reachableIds) {
+    const n = nodeMap.get(id);
+    if (!n) continue;
+    const key = n.tool.trim().toLowerCase();
+    const profile = TOOL_RESOURCE_PROFILES[key] ?? DEFAULT_TOOL_PROFILE;
+    const nodeCpu = readPositiveNumber(n.params, ['estimated_cpu_hours', 'cpu_hours']);
+    const nodeDisk = readPositiveNumber(n.params, ['disk_footprint_gb', 'disk_gb']);
+    const nodePart = readNonEmptyString(n.params, ['slurm_partition', 'partition']);
+
+    totalCpu += nodeCpu ?? profile.cpuHours;
+    totalDisk += nodeDisk ?? profile.diskGb;
+
+    if (nodePart) {
+      bestPartition = nodePart;
+      bestRank = 99;
+    } else if (profile.partitionRank > bestRank) {
+      bestRank = profile.partitionRank;
+      bestPartition = profile.partition;
+    }
+  }
+
+  const explicitCpu = readPositiveNumber(gateNode.params, ['estimated_cpu_hours', 'cpu_hours']);
+  const explicitDisk = readPositiveNumber(gateNode.params, ['disk_footprint_gb', 'disk_gb']);
+  const explicitPart = readNonEmptyString(gateNode.params, ['slurm_partition', 'partition']);
+
+  const cpuHours = Number((explicitCpu ?? totalCpu).toFixed(1));
+  const diskGb = Number((explicitDisk ?? totalDisk).toFixed(2));
+  const slurmPartition = explicitPart ?? bestPartition;
+
+  return {
+    cpuHours,
+    cpuHoursLabel: `${cpuHours.toFixed(1)} CPU-h`,
+    slurmPartition,
+    diskGb,
+    diskLabel: diskGb >= 1 ? `${diskGb.toFixed(1)} GB` : `${Math.round(diskGb * 1024)} MB`,
+    downstreamNodeCount: Math.max(0, reachableIds.length - 1),
+  };
+}
+
+function readPositiveNumber(
+  obj: Record<string, unknown> | null | undefined,
+  keys: string[],
+): number | null {
+  if (!obj || typeof obj !== 'object') return null;
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      return val;
+    }
+  }
+  return null;
+}
+
+function readNonEmptyString(
+  obj: Record<string, unknown> | null | undefined,
+  keys: string[],
+): string | null {
+  if (!obj || typeof obj !== 'object') return null;
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
+/**
+ * Build a clean `POST /api/orchestrator/dags` payload that forks/replays the
+ * workflow starting from `startNodeId` and including all downstream dependents.
+ */
+export function buildForkSubgraphRequest(
+  dag: WorkflowDag,
+  startNodeId: string,
+): ForkSubgraphPayload | null {
+  const startNode = dag.nodes.find((n) => n.id === startNodeId);
+  if (!startNode) return null;
+
+  const reachableIds = collectDownstreamNodeIds(dag, startNodeId);
+  const idSet = new Set(reachableIds);
+  const nodeMap = new Map(dag.nodes.map((n) => [n.id, n]));
+
+  const nodes: DagTemplateNodeSpec[] = [];
+  for (const id of reachableIds) {
+    const n = nodeMap.get(id);
+    if (!n) continue;
+    const nextParams: Record<string, unknown> = { ...(n.params ?? {}) };
+    if (n.id === startNodeId) {
+      nextParams.forked_from_dag = dag.id;
+      nextParams.forked_from_node = startNodeId;
+    }
+    nodes.push({
+      id: n.id,
+      label: n.label,
+      tool: n.tool,
+      role: n.role,
+      description: n.description,
+      params: nextParams,
+      approval_gate: n.approval_gate
+        ? { required: n.approval_gate.required, prompt: n.approval_gate.prompt }
+        : null,
+    });
+  }
+
+  const edges: DagEdge[] = dag.edges
+    .filter((e) => idSet.has(e.from) && idSet.has(e.to))
+    .map((e) => ({
+      from: e.from,
+      to: e.to,
+      artifact_key: e.artifact_key ?? null,
+    }));
+
+  return {
+    name: `${dag.name} (Fork: ${startNode.label})`,
+    description: `Forked from ${dag.id} starting at node ${startNode.id} (${nodes.length} nodes).`,
+    nodes,
+    edges,
+  };
+}
+
+/**
+ * Resolve keyboard navigation target node ID across topological layers and rows.
+ */
+export function resolveKeyboardNextNodeId(
+  layout: DagLayoutResult,
+  dag: WorkflowDag,
+  currentNodeId: string,
+  key: string,
+): string | null {
+  if (layout.nodes.length === 0) return null;
+  const current = layout.byId.get(currentNodeId);
+  if (!current) return layout.nodes[0]?.node.id ?? null;
+
+  if (key === 'Home') {
+    return layout.nodes[0]?.node.id ?? null;
+  }
+  if (key === 'End') {
+    return layout.nodes[layout.nodes.length - 1]?.node.id ?? null;
+  }
+
+  if (key === 'ArrowDown' || key === 'ArrowUp') {
+    const layer = layout.layers[current.layer];
+    if (!layer || layer.nodeIds.length <= 1) return currentNodeId;
+    const delta = key === 'ArrowDown' ? 1 : -1;
+    const nextIdx = (current.row + delta + layer.nodeIds.length) % layer.nodeIds.length;
+    return layer.nodeIds[nextIdx] ?? currentNodeId;
+  }
+
+  if (key === 'ArrowRight') {
+    const directChildren = dag.edges
+      .filter((e) => e.from === currentNodeId)
+      .map((e) => layout.byId.get(e.to))
+      .filter((entry): entry is DagLayoutNode => Boolean(entry))
+      .sort((a, b) => a.layer - b.layer || a.row - b.row);
+    if (directChildren.length > 0) {
+      return directChildren[0].node.id;
+    }
+    const nextLayer = layout.layers[current.layer + 1];
+    if (nextLayer && nextLayer.nodeIds.length > 0) {
+      return nextLayer.nodeIds[Math.min(current.row, nextLayer.nodeIds.length - 1)] ?? null;
+    }
+    return currentNodeId;
+  }
+
+  if (key === 'ArrowLeft') {
+    const directParents = dag.edges
+      .filter((e) => e.to === currentNodeId)
+      .map((e) => layout.byId.get(e.from))
+      .filter((entry): entry is DagLayoutNode => Boolean(entry))
+      .sort((a, b) => b.layer - a.layer || a.row - b.row);
+    if (directParents.length > 0) {
+      return directParents[0].node.id;
+    }
+    const prevLayer = layout.layers[current.layer - 1];
+    if (prevLayer && prevLayer.nodeIds.length > 0) {
+      return prevLayer.nodeIds[Math.min(current.row, prevLayer.nodeIds.length - 1)] ?? null;
+    }
+    return currentNodeId;
+  }
+
+  return null;
 }
 
 export interface AstroOrcaPanelOptions {
@@ -270,6 +668,8 @@ export interface AstroOrcaPanelOptions {
   fetchImpl?: typeof fetch;
   onNotify?: (title: string, subtitle?: string) => void;
   onDagCountChange?: (count: number) => void;
+  floatingWindowManager?: FloatingWindowManager;
+  onFloatChange?: (floated: boolean) => void;
 }
 
 export class AstroOrcaPanel {
@@ -277,13 +677,19 @@ export class AstroOrcaPanel {
   private readonly fetchImpl: typeof fetch;
   private readonly onNotify?: (title: string, subtitle?: string) => void;
   private readonly onDagCountChange?: (count: number) => void;
+  private readonly windowManager: FloatingWindowManager;
+  private readonly onFloatChange?: (floated: boolean) => void;
 
   private containerEl: HTMLElement | null = null;
+  private floatingHostEl: HTMLElement | null = null;
+  private floatingHandle: FloatingWindowHandle | null = null;
   private templates: DagTemplate[] = [];
   private dags: WorkflowDag[] = [];
   private selectedTemplateId = '';
   private activeDagId: string | null = null;
   private selectedNodeId: string | null = null;
+  private drawerOpen = true;
+  private pendingFocusNodeId: string | null = null;
   private busy = false;
   private errorMessage = '';
   private loadedOnce = false;
@@ -293,6 +699,8 @@ export class AstroOrcaPanel {
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
     this.onNotify = options.onNotify;
     this.onDagCountChange = options.onDagCountChange;
+    this.windowManager = options.floatingWindowManager ?? defaultFloatingWindowManager;
+    this.onFloatChange = options.onFloatChange;
   }
 
   private apiUrl(path: string): string {
@@ -311,6 +719,18 @@ export class AstroOrcaPanel {
     return this.templates;
   }
 
+  isFloated(): boolean {
+    return this.floatingHandle !== null && this.floatingHostEl !== null;
+  }
+
+  getSelectedNodeId(): string | null {
+    return this.selectedNodeId;
+  }
+
+  isDrawerOpen(): boolean {
+    return this.drawerOpen;
+  }
+
   mount(container: HTMLElement): void {
     this.containerEl = container;
     this.render();
@@ -321,6 +741,65 @@ export class AstroOrcaPanel {
 
   unmount(): void {
     this.containerEl = null;
+  }
+
+  /**
+   * Float the interactive Visual Science DAG Studio inside a `FloatingWindowManager`
+   * window so users can position it right next to the 3D Render Studio.
+   */
+  floatStudio(): FloatingWindowHandle | null {
+    if (this.floatingHandle) {
+      this.floatingHandle.restore();
+      this.floatingHandle.focus();
+      return this.floatingHandle;
+    }
+
+    const host = document.createElement('div');
+    host.className = 'astro-orca-floating-host';
+    host.setAttribute('data-orca-floating-host', '');
+    this.floatingHostEl = host;
+
+    const handle = this.windowManager.openWindow({
+      id: FLOATING_DAG_WINDOW_ID,
+      title: 'Visual Science DAG Studio',
+      badge: 'Astro-Orca',
+      content: host,
+      width: 920,
+      height: 640,
+      minWidth: 520,
+      minHeight: 380,
+      onClose: () => {
+        if (this.floatingHandle === null && this.floatingHostEl === null) return;
+        this.floatingHandle = null;
+        this.floatingHostEl = null;
+        this.onFloatChange?.(false);
+        this.render();
+      },
+    });
+
+    this.floatingHandle = handle;
+    this.onFloatChange?.(true);
+    this.onNotify?.(
+      'DAG Studio Floated',
+      'Drag or snap alongside the 3D Render Studio',
+    );
+    this.render();
+    return handle;
+  }
+
+  /**
+   * Dock the Visual Science DAG Studio back from its floating window.
+   */
+  dockStudio(): void {
+    const handle = this.floatingHandle;
+    if (!handle) return;
+    const closed = handle.close();
+    if (!closed && (this.floatingHandle !== null || this.floatingHostEl !== null)) {
+      this.floatingHandle = null;
+      this.floatingHostEl = null;
+      this.onFloatChange?.(false);
+      this.render();
+    }
   }
 
   async refresh(): Promise<void> {
@@ -352,6 +831,11 @@ export class AstroOrcaPanel {
         } else if (!this.activeDagId && this.dags.length > 0) {
           this.activeDagId = this.dags[0].id;
         }
+        const active = this.getActiveDag();
+        if (active && (!this.selectedNodeId || !active.nodes.some((n) => n.id === this.selectedNodeId))) {
+          const pending = active.nodes.find((n) => n.status === 'pending_approval');
+          this.selectedNodeId = pending?.id ?? active.nodes[0]?.id ?? null;
+        }
       } else {
         this.errorMessage = `Failed to load workflow DAGs (HTTP ${dagRes.status}).`;
       }
@@ -370,7 +854,7 @@ export class AstroOrcaPanel {
     return this.dags.find((d) => d.id === this.activeDagId) ?? this.dags[0] ?? null;
   }
 
-  private upsertDag(dag: WorkflowDag): void {
+  private upsertDag(dag: WorkflowDag, preferredNodeId?: string | null): void {
     const idx = this.dags.findIndex((d) => d.id === dag.id);
     if (idx >= 0) {
       this.dags[idx] = dag;
@@ -378,7 +862,9 @@ export class AstroOrcaPanel {
       this.dags.unshift(dag);
     }
     this.activeDagId = dag.id;
-    if (!this.selectedNodeId || !dag.nodes.some((n) => n.id === this.selectedNodeId)) {
+    if (preferredNodeId && dag.nodes.some((n) => n.id === preferredNodeId)) {
+      this.selectedNodeId = preferredNodeId;
+    } else if (!this.selectedNodeId || !dag.nodes.some((n) => n.id === this.selectedNodeId)) {
       const pending = dag.nodes.find((n) => n.status === 'pending_approval');
       this.selectedNodeId = pending?.id ?? dag.nodes[0]?.id ?? null;
     }
@@ -401,10 +887,51 @@ export class AstroOrcaPanel {
         this.errorMessage = body.error ?? `Failed to create DAG (HTTP ${res.status}).`;
       } else {
         this.upsertDag(body.dag);
+        this.drawerOpen = true;
         this.onNotify?.('Workflow DAG Created', body.dag.name);
       }
     } catch {
       this.errorMessage = 'Network error creating workflow DAG.';
+    } finally {
+      this.busy = false;
+      this.render();
+    }
+  }
+
+  /**
+   * 1-click Replay / Fork from Node: creates a new runnable DAG containing the
+   * selected node and all downstream dependent nodes.
+   */
+  async forkFromNode(dagId: string, nodeId: string): Promise<void> {
+    if (this.busy) return;
+    const sourceDag = this.dags.find((d) => d.id === dagId) ?? this.getActiveDag();
+    if (!sourceDag) return;
+    const payload = buildForkSubgraphRequest(sourceDag, nodeId);
+    if (!payload) {
+      this.errorMessage = `Unable to fork from unknown node '${nodeId}'.`;
+      this.render();
+      return;
+    }
+
+    this.busy = true;
+    this.errorMessage = '';
+    this.render();
+    try {
+      const res = await this.fetchImpl(this.apiUrl('/api/orchestrator/dags'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const body = (await res.json()) as { dag?: WorkflowDag; error?: string };
+      if (!res.ok || !body.dag) {
+        this.errorMessage = body.error ?? `Failed to fork DAG from node (HTTP ${res.status}).`;
+      } else {
+        this.upsertDag(body.dag, nodeId);
+        this.drawerOpen = true;
+        this.onNotify?.('DAG Forked from Node', body.dag.name);
+      }
+    } catch {
+      this.errorMessage = 'Network error forking workflow DAG.';
     } finally {
       this.busy = false;
       this.render();
@@ -510,12 +1037,81 @@ export class AstroOrcaPanel {
   }
 
   render(): void {
+    const isFloated = this.isFloated();
+
+    if (isFloated && this.floatingHostEl) {
+      this.renderStudioInto(this.floatingHostEl, true);
+      if (this.containerEl) {
+        this.renderDockedPlaceholder(this.containerEl);
+      }
+      return;
+    }
+
     if (!this.containerEl) return;
-    this.containerEl.innerHTML = '';
+    this.renderStudioInto(this.containerEl, false);
+  }
+
+  private renderDockedPlaceholder(target: HTMLElement): void {
+    target.innerHTML = '';
+    const card = document.createElement('section');
+    card.className = 'agent-ws-card astro-orca-floated-placeholder';
+    card.setAttribute('data-orca-floated-placeholder', '');
+    card.setAttribute('aria-label', 'Floating DAG Studio Status');
+
+    const title = document.createElement('h4');
+    title.textContent = 'Visual Science DAG Studio is Floating';
+
+    const desc = document.createElement('p');
+    desc.className = 'astro-orca-muted';
+    desc.textContent =
+      'The interactive DAG canvas and node inspector are active in a floating window alongside the 3D Render Studio.';
+
+    const actions = document.createElement('div');
+    actions.className = 'agent-ws-card-actions';
+
+    const focusBtn = document.createElement('button');
+    focusBtn.type = 'button';
+    focusBtn.className = 'agent-ws-btn is-primary';
+    focusBtn.textContent = 'Focus Floating Window';
+    focusBtn.setAttribute('data-orca-focus-float', '');
+    focusBtn.setAttribute(
+      'data-tooltip',
+      'Bring the floating Visual Science DAG Studio window to the front',
+    );
+    focusBtn.addEventListener('click', () => {
+      this.floatingHandle?.restore();
+      this.floatingHandle?.focus();
+    });
+
+    const dockBtn = document.createElement('button');
+    dockBtn.type = 'button';
+    dockBtn.className = 'agent-ws-btn';
+    dockBtn.textContent = 'Dock Back Here';
+    dockBtn.setAttribute('data-orca-dock-studio', '');
+    dockBtn.setAttribute(
+      'data-tooltip',
+      'Close the floating window and dock the DAG Studio back into this tab',
+    );
+    dockBtn.addEventListener('click', () => {
+      this.dockStudio();
+    });
+
+    actions.append(focusBtn, dockBtn);
+    card.append(title, desc, actions);
+    target.append(card);
+  }
+
+  private renderStudioInto(target: HTMLElement, floatedMode: boolean): void {
+    target.innerHTML = '';
 
     const root = document.createElement('div');
-    root.className = 'astro-orca-panel';
+    root.className = floatedMode
+      ? 'astro-orca-panel is-floated'
+      : 'astro-orca-panel';
     root.setAttribute('data-astro-orca-panel', '');
+    if (floatedMode) {
+      root.setAttribute('data-orca-floated', 'true');
+    }
 
     if (this.errorMessage) {
       const err = document.createElement('div');
@@ -525,12 +1121,28 @@ export class AstroOrcaPanel {
       root.append(err);
     }
 
-    root.append(this.buildTemplatePickerCard());
+    root.append(this.buildTemplatePickerCard(floatedMode));
 
     const activeDag = this.getActiveDag();
     if (activeDag) {
-      root.append(this.buildActiveDagCard(activeDag));
-      root.append(this.buildInspectorCard(activeDag));
+      const pendingGates = activeDag.nodes.filter((n) => n.status === 'pending_approval');
+      if (pendingGates.length > 0) {
+        root.append(this.buildDecisionGateBanner(activeDag, pendingGates[0]));
+      }
+
+      const workspace = document.createElement('div');
+      workspace.className = this.drawerOpen
+        ? 'astro-orca-studio-workspace has-drawer'
+        : 'astro-orca-studio-workspace';
+      workspace.setAttribute('data-orca-studio-workspace', '');
+
+      workspace.append(this.buildActiveDagCard(activeDag));
+
+      if (this.drawerOpen) {
+        workspace.append(this.buildInspectorDrawer(activeDag));
+      }
+
+      root.append(workspace);
     } else {
       const empty = document.createElement('section');
       empty.className = 'agent-ws-card astro-orca-empty';
@@ -544,22 +1156,70 @@ export class AstroOrcaPanel {
       root.append(empty);
     }
 
-    this.containerEl.append(root);
+    target.append(root);
+
+    if (this.pendingFocusNodeId) {
+      const focusId = this.pendingFocusNodeId;
+      this.pendingFocusNodeId = null;
+      const focusEl =
+        typeof target.querySelector === 'function'
+          ? target.querySelector<HTMLElement>(`[data-orca-node-id="${focusId}"]`)
+          : null;
+      focusEl?.focus?.();
+    }
   }
 
-  private buildTemplatePickerCard(): HTMLElement {
+  private buildTemplatePickerCard(floatedMode: boolean): HTMLElement {
     const card = document.createElement('section');
     card.className = 'agent-ws-form-card astro-orca-launcher';
     card.setAttribute('aria-label', 'Astrophysics Starter DAG Templates');
 
     const head = document.createElement('div');
     head.className = 'agent-ws-section-head';
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'astro-orca-dag-header-left';
+
     const h4 = document.createElement('h4');
-    h4.textContent = 'Astro-Orca Multi-Agent Science DAG Orchestrator';
+    h4.textContent = 'Visual Science DAG Studio';
     const badge = document.createElement('span');
     badge.className = 'astro-orca-pill is-neutral';
     badge.textContent = `${this.templates.length} Starter Pipelines`;
-    head.append(h4, badge);
+    titleWrap.append(h4, badge);
+
+    const headActions = document.createElement('div');
+    headActions.className = 'agent-ws-card-actions';
+
+    if (floatedMode) {
+      const dockBtn = document.createElement('button');
+      dockBtn.type = 'button';
+      dockBtn.className = 'agent-ws-btn';
+      dockBtn.textContent = 'Dock Studio';
+      dockBtn.setAttribute('data-orca-dock-studio', '');
+      dockBtn.setAttribute(
+        'data-tooltip',
+        'Return the Visual Science DAG Studio to the Orchestrator tab',
+      );
+      dockBtn.addEventListener('click', () => {
+        this.dockStudio();
+      });
+      headActions.append(dockBtn);
+    } else {
+      const floatBtn = document.createElement('button');
+      floatBtn.type = 'button';
+      floatBtn.className = 'agent-ws-btn astro-orca-float-btn';
+      floatBtn.textContent = 'Float DAG Studio';
+      floatBtn.setAttribute('data-orca-float-studio', '');
+      floatBtn.setAttribute(
+        'data-tooltip',
+        'Open the Visual Science DAG Studio in a floating window next to the 3D Render Studio',
+      );
+      floatBtn.addEventListener('click', () => {
+        this.floatStudio();
+      });
+      headActions.append(floatBtn);
+    }
+
+    head.append(titleWrap, headActions);
 
     const row = document.createElement('div');
     row.className = 'agent-ws-form-row';
@@ -614,6 +1274,131 @@ export class AstroOrcaPanel {
     return card;
   }
 
+  private buildDecisionGateBanner(dag: WorkflowDag, gateNode: DagNode): HTMLElement {
+    const estimate = estimateGateResourceImpact(dag, gateNode);
+    const banner = document.createElement('section');
+    banner.className = 'astro-orca-gate-banner';
+    banner.setAttribute('role', 'region');
+    banner.setAttribute('aria-label', 'Human-in-the-Loop Decision Gate');
+    banner.setAttribute('data-orca-gate-banner', gateNode.id);
+
+    const top = document.createElement('div');
+    top.className = 'astro-orca-gate-banner-head';
+
+    const titleGroup = document.createElement('div');
+    titleGroup.className = 'astro-orca-gate-banner-title';
+    const eyebrow = document.createElement('span');
+    eyebrow.className = 'astro-orca-pill is-pending_approval';
+    eyebrow.textContent = 'Human-in-the-Loop Decision Gate';
+    const heading = document.createElement('h4');
+    heading.textContent = `Awaiting Review: ${gateNode.label}`;
+    titleGroup.append(eyebrow, heading);
+
+    const actions = document.createElement('div');
+    actions.className = 'agent-ws-card-actions';
+
+    const inspectBtn = document.createElement('button');
+    inspectBtn.type = 'button';
+    inspectBtn.className = 'agent-ws-btn';
+    inspectBtn.textContent = 'Inspect Node';
+    inspectBtn.setAttribute('data-orca-banner-inspect', gateNode.id);
+    inspectBtn.setAttribute(
+      'data-tooltip',
+      'Open the node inspector drawer for this approval gate',
+    );
+    inspectBtn.addEventListener('click', () => {
+      this.selectedNodeId = gateNode.id;
+      this.drawerOpen = true;
+      this.render();
+    });
+
+    const approveBtn = document.createElement('button');
+    approveBtn.type = 'button';
+    approveBtn.className = 'agent-ws-btn is-primary';
+    approveBtn.textContent = 'Approve and Resume';
+    approveBtn.disabled = this.busy;
+    approveBtn.setAttribute('data-orca-banner-approve', gateNode.id);
+    approveBtn.setAttribute(
+      'data-tooltip',
+      `Approve gate (${estimate.cpuHoursLabel} on ${estimate.slurmPartition}) and resume downstream nodes`,
+    );
+    approveBtn.addEventListener('click', () => {
+      void this.decideApproval(dag.id, gateNode.id, true);
+    });
+
+    const rejectBtn = document.createElement('button');
+    rejectBtn.type = 'button';
+    rejectBtn.className = 'agent-ws-btn is-danger';
+    rejectBtn.textContent = 'Reject Gate';
+    rejectBtn.disabled = this.busy;
+    rejectBtn.setAttribute('data-orca-banner-reject', gateNode.id);
+    rejectBtn.setAttribute(
+      'data-tooltip',
+      'Reject this gate and halt downstream science execution',
+    );
+    rejectBtn.addEventListener('click', () => {
+      void this.decideApproval(dag.id, gateNode.id, false);
+    });
+
+    actions.append(inspectBtn, approveBtn, rejectBtn);
+    top.append(titleGroup, actions);
+
+    const promptEl = document.createElement('p');
+    promptEl.className = 'astro-orca-gate-banner-prompt';
+    promptEl.textContent =
+      gateNode.approval_gate?.prompt ||
+      'Review upstream outputs and compute resource footprint before approving downstream execution.';
+
+    const metrics = document.createElement('div');
+    metrics.className = 'astro-orca-gate-metrics';
+    metrics.setAttribute('data-orca-gate-metrics', '');
+
+    const makeMetric = (label: string, value: string, attr: string, tip: string): HTMLElement => {
+      const box = document.createElement('div');
+      box.className = 'astro-orca-gate-metric';
+      box.setAttribute(attr, value);
+      box.setAttribute('data-tooltip', tip);
+      const lbl = document.createElement('span');
+      lbl.className = 'astro-orca-gate-metric-label';
+      lbl.textContent = label;
+      const val = document.createElement('strong');
+      val.className = 'astro-orca-gate-metric-value';
+      val.textContent = value;
+      box.append(lbl, val);
+      return box;
+    };
+
+    metrics.append(
+      makeMetric(
+        'Estimated Compute',
+        estimate.cpuHoursLabel,
+        'data-orca-gate-cpu-hours',
+        'Estimated CPU-hours for this gated node and all downstream stages',
+      ),
+      makeMetric(
+        'Slurm Partition',
+        estimate.slurmPartition,
+        'data-orca-gate-partition',
+        'Target HPC Slurm partition required for downstream science workloads',
+      ),
+      makeMetric(
+        'Disk Footprint',
+        estimate.diskLabel,
+        'data-orca-gate-disk',
+        'Estimated scratch and output artifact storage footprint',
+      ),
+      makeMetric(
+        'Downstream Stages',
+        `${estimate.downstreamNodeCount} nodes`,
+        'data-orca-gate-downstream',
+        'Number of downstream DAG nodes unlocked if approved',
+      ),
+    );
+
+    banner.append(top, promptEl, metrics);
+    return banner;
+  }
+
   private buildActiveDagCard(dag: WorkflowDag): HTMLElement {
     const card = document.createElement('section');
     card.className = 'agent-ws-card astro-orca-graph-card';
@@ -660,6 +1445,21 @@ export class AstroOrcaPanel {
     const actions = document.createElement('div');
     actions.className = 'agent-ws-card-actions';
 
+    const toggleDrawerBtn = document.createElement('button');
+    toggleDrawerBtn.type = 'button';
+    toggleDrawerBtn.className = 'agent-ws-btn';
+    toggleDrawerBtn.textContent = this.drawerOpen ? 'Hide Inspector' : 'Inspect Node';
+    toggleDrawerBtn.setAttribute('data-orca-toggle-drawer', '');
+    toggleDrawerBtn.setAttribute('aria-expanded', this.drawerOpen ? 'true' : 'false');
+    toggleDrawerBtn.setAttribute(
+      'data-tooltip',
+      'Toggle the click-to-inspect node drawer for artifacts, parameters, and replay controls',
+    );
+    toggleDrawerBtn.addEventListener('click', () => {
+      this.drawerOpen = !this.drawerOpen;
+      this.render();
+    });
+
     const runBtn = document.createElement('button');
     runBtn.type = 'button';
     runBtn.className = 'agent-ws-btn is-primary';
@@ -693,22 +1493,51 @@ export class AstroOrcaPanel {
       void this.cancelActiveDag();
     });
 
-    actions.append(runBtn, cancelBtn);
+    actions.append(toggleDrawerBtn, runBtn, cancelBtn);
     head.append(left, actions);
     card.append(head);
 
-    // Interactive SVG + Node Graph Viewport
+    // Interactive Layered SVG + HTML Node Graph Canvas
     const layout = computeDagLayers(dag);
     const viewport = document.createElement('div');
     viewport.className = 'astro-orca-graph-viewport';
     viewport.setAttribute('data-orca-graph', '');
+    viewport.setAttribute('role', 'region');
+    viewport.setAttribute(
+      'aria-label',
+      `DAG topology canvas with ${layout.layerCount} topological layers and ${dag.nodes.length} nodes`,
+    );
 
     const stage = document.createElement('div');
     stage.className = 'astro-orca-graph-stage';
     stage.style.width = `${layout.width}px`;
     stage.style.height = `${layout.height}px`;
 
-    // SVG dependency arrows layer
+    // Topological Layer Columns & Headers
+    for (const layerInfo of layout.layers) {
+      const col = document.createElement('div');
+      col.className = 'astro-orca-layer-column';
+      col.style.left = `${layerInfo.x - 6}px`;
+      col.style.top = `${GRAPH_PAD_Y - 4}px`;
+      col.style.width = `${layerInfo.width + 12}px`;
+      col.style.height = `${layout.height - GRAPH_PAD_Y * 2 + 8}px`;
+      col.setAttribute('data-orca-layer-index', String(layerInfo.index));
+      col.setAttribute('aria-hidden', 'true');
+
+      const colHeader = document.createElement('div');
+      colHeader.className = 'astro-orca-layer-header';
+      const layerTitle = document.createElement('span');
+      layerTitle.className = 'astro-orca-layer-title';
+      layerTitle.textContent = `Layer ${layerInfo.index + 1}`;
+      const layerCount = document.createElement('span');
+      layerCount.className = 'astro-orca-layer-count';
+      layerCount.textContent = `${layerInfo.nodeIds.length}`;
+      colHeader.append(layerTitle, layerCount);
+      col.append(colHeader);
+      stage.append(col);
+    }
+
+    // SVG Curved Bezier Dependency Edges Layer
     const svgNs = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(svgNs, 'svg');
     svg.setAttribute('class', 'astro-orca-edges-svg');
@@ -718,19 +1547,26 @@ export class AstroOrcaPanel {
     svg.setAttribute('aria-hidden', 'true');
 
     const defs = document.createElementNS(svgNs, 'defs');
-    const marker = document.createElementNS(svgNs, 'marker');
-    marker.setAttribute('id', `orca-arrow-${dag.id}`);
-    marker.setAttribute('viewBox', '0 0 10 10');
-    marker.setAttribute('refX', '9');
-    marker.setAttribute('refY', '5');
-    marker.setAttribute('markerWidth', '7');
-    marker.setAttribute('markerHeight', '7');
-    marker.setAttribute('orient', 'auto-start-reverse');
-    const arrowPath = document.createElementNS(svgNs, 'path');
-    arrowPath.setAttribute('d', 'M 0 1 L 10 5 L 0 9 z');
-    arrowPath.setAttribute('fill', 'currentColor');
-    marker.append(arrowPath);
-    defs.append(marker);
+    const makeMarker = (id: string, colorClass: string): SVGMarkerElement => {
+      const marker = document.createElementNS(svgNs, 'marker');
+      marker.setAttribute('id', id);
+      marker.setAttribute('viewBox', '0 0 10 10');
+      marker.setAttribute('refX', '9');
+      marker.setAttribute('refY', '5');
+      marker.setAttribute('markerWidth', '7');
+      marker.setAttribute('markerHeight', '7');
+      marker.setAttribute('orient', 'auto-start-reverse');
+      const arrowPath = document.createElementNS(svgNs, 'path');
+      arrowPath.setAttribute('d', 'M 0 1 L 10 5 L 0 9 z');
+      arrowPath.setAttribute('class', colorClass);
+      arrowPath.setAttribute('fill', 'currentColor');
+      marker.append(arrowPath);
+      return marker;
+    };
+    defs.append(
+      makeMarker(`orca-arrow-${dag.id}`, 'astro-orca-arrow-idle'),
+      makeMarker(`orca-arrow-active-${dag.id}`, 'astro-orca-arrow-active'),
+    );
     svg.append(defs);
 
     for (const edge of dag.edges) {
@@ -738,52 +1574,79 @@ export class AstroOrcaPanel {
       const toPos = layout.byId.get(edge.to);
       if (!fromPos || !toPos) continue;
 
-      const x1 = fromPos.x + fromPos.width;
-      const y1 = fromPos.y + Math.round(fromPos.height / 2);
-      const x2 = toPos.x - 4;
-      const y2 = toPos.y + Math.round(toPos.height / 2);
-      const midX = Math.round((x1 + x2) / 2);
+      const d = computeBezierEdgePath(fromPos, toPos);
+      const edgeState = classifyEdgeState(fromPos.node, toPos.node, this.selectedNodeId);
 
       const path = document.createElementNS(svgNs, 'path');
-      path.setAttribute('d', `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`);
-      const edgeActive = fromPos.node.status === 'completed';
+      path.setAttribute('d', d);
+      path.setAttribute('class', edgeState.className);
+      path.setAttribute('data-orca-edge', `${edge.from}->${edge.to}`);
       path.setAttribute(
-        'class',
-        edgeActive ? 'astro-orca-edge is-active' : 'astro-orca-edge',
+        'marker-end',
+        edgeState.active || edgeState.flowing
+          ? `url(#orca-arrow-active-${dag.id})`
+          : `url(#orca-arrow-${dag.id})`,
       );
-      path.setAttribute('marker-end', `url(#orca-arrow-${dag.id})`);
       svg.append(path);
     }
 
     stage.append(svg);
 
-    // Interactive DAG Node Cards
+    // Interactive Tactile DAG Node Cards
     for (const item of layout.nodes) {
       const node = item.node;
       const isSelected = this.selectedNodeId === node.id;
+      const elapsedText = formatElapsedTime(node.started_at_ms, node.completed_at_ms);
+
       const nodeEl = document.createElement('div');
       nodeEl.className = `astro-orca-node is-${node.status}${isSelected ? ' is-selected' : ''}`;
       nodeEl.style.left = `${item.x}px`;
       nodeEl.style.top = `${item.y}px`;
       nodeEl.style.width = `${item.width}px`;
       nodeEl.style.minHeight = `${item.height}px`;
-      nodeEl.tabIndex = 0;
+      nodeEl.tabIndex = isSelected ? 0 : -1;
+      if (!this.selectedNodeId && item.layer === 0 && item.row === 0) {
+        nodeEl.tabIndex = 0;
+      }
       nodeEl.setAttribute('role', 'button');
       nodeEl.setAttribute('data-orca-node-id', node.id);
+      nodeEl.setAttribute('data-orca-layer', String(item.layer));
       nodeEl.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
       nodeEl.setAttribute(
+        'aria-label',
+        `${node.label}, tool ${node.tool}, status ${formatNodeStatusLabel(node.status)}, layer ${item.layer + 1}`,
+      );
+      nodeEl.setAttribute(
         'data-tooltip',
-        `${node.label} (${node.tool}): ${formatNodeStatusLabel(node.status)}`,
+        `${node.label} (${node.tool}): ${formatNodeStatusLabel(node.status)}, ${elapsedText}`,
       );
 
       nodeEl.addEventListener('click', () => {
         this.selectedNodeId = node.id;
+        this.drawerOpen = true;
         this.render();
       });
       nodeEl.addEventListener('keydown', (ev) => {
         if (ev.key === 'Enter' || ev.key === ' ') {
           ev.preventDefault();
           this.selectedNodeId = node.id;
+          this.drawerOpen = true;
+          this.pendingFocusNodeId = node.id;
+          this.render();
+          return;
+        }
+        if (ev.key === 'Escape' && this.drawerOpen) {
+          ev.preventDefault();
+          this.drawerOpen = false;
+          this.pendingFocusNodeId = node.id;
+          this.render();
+          return;
+        }
+        const nextId = resolveKeyboardNextNodeId(layout, dag, node.id, ev.key);
+        if (nextId && nextId !== node.id) {
+          ev.preventDefault();
+          this.selectedNodeId = nextId;
+          this.pendingFocusNodeId = nextId;
           this.render();
         }
       });
@@ -802,11 +1665,18 @@ export class AstroOrcaPanel {
       labelEl.className = 'astro-orca-node-label';
       labelEl.textContent = node.label;
 
-      const roleEl = document.createElement('div');
+      const metaRow = document.createElement('div');
+      metaRow.className = 'astro-orca-node-meta';
+      const roleEl = document.createElement('span');
       roleEl.className = 'astro-orca-node-role';
       roleEl.textContent = node.role;
+      const timeEl = document.createElement('span');
+      timeEl.className = 'astro-orca-node-elapsed';
+      timeEl.setAttribute('data-orca-node-elapsed', node.id);
+      timeEl.textContent = elapsedText;
+      metaRow.append(roleEl, timeEl);
 
-      nodeEl.append(topRow, labelEl, roleEl);
+      nodeEl.append(topRow, labelEl, metaRow);
 
       // One-click Approve / Reject controls directly on gated nodes awaiting review
       if (node.status === 'pending_approval') {
@@ -851,48 +1721,127 @@ export class AstroOrcaPanel {
     }
 
     viewport.append(stage);
-    card.append(viewport);
+
+    const kbdHint = document.createElement('p');
+    kbdHint.className = 'astro-orca-kbd-hint';
+    kbdHint.textContent =
+      'Keyboard: Arrow keys move across topological layers and nodes, Enter inspects node, Escape closes inspector drawer.';
+
+    card.append(viewport, kbdHint);
     return card;
   }
 
-  private buildInspectorCard(dag: WorkflowDag): HTMLElement {
-    const card = document.createElement('section');
-    card.className = 'agent-ws-card astro-orca-inspector';
-    card.setAttribute('aria-label', 'Node and Artifact Inspector');
+  private buildInspectorDrawer(dag: WorkflowDag): HTMLElement {
+    const drawer = document.createElement('aside');
+    drawer.className = 'agent-ws-card astro-orca-inspector astro-orca-drawer';
+    drawer.setAttribute('aria-label', 'Node and Artifact Inspector Drawer');
+    drawer.setAttribute('data-orca-inspector-drawer', '');
 
     const selected =
       dag.nodes.find((n) => n.id === this.selectedNodeId) ?? dag.nodes[0] ?? null;
 
     const head = document.createElement('div');
     head.className = 'agent-ws-section-head';
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'astro-orca-dag-header-left';
+
     const h4 = document.createElement('h4');
-    h4.textContent = selected
-      ? `Step Inspector: ${selected.label}`
-      : 'Step Inspector';
-    head.append(h4);
+    h4.textContent = selected ? `Node Inspector: ${selected.label}` : 'Node Inspector';
+    titleWrap.append(h4);
 
     if (selected) {
       const workerPill = document.createElement('span');
       workerPill.className = `astro-orca-pill is-${selected.worker_state}`;
       workerPill.textContent = `Worker: ${formatWorkerStateLabel(selected.worker_state)}`;
-      head.append(workerPill);
+      titleWrap.append(workerPill);
     }
-    card.append(head);
+
+    const headRight = document.createElement('div');
+    headRight.className = 'agent-ws-card-actions';
+
+    if (selected) {
+      const forkBtn = document.createElement('button');
+      forkBtn.type = 'button';
+      forkBtn.className = 'agent-ws-btn';
+      forkBtn.textContent = 'Replay / Fork from Node';
+      forkBtn.disabled = this.busy;
+      forkBtn.setAttribute('data-orca-fork-node', selected.id);
+      forkBtn.setAttribute(
+        'data-tooltip',
+        'Create a new runnable DAG starting from this node and its downstream dependents',
+      );
+      forkBtn.addEventListener('click', () => {
+        void this.forkFromNode(dag.id, selected.id);
+      });
+      headRight.append(forkBtn);
+    }
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'agent-ws-btn astro-orca-mini-btn';
+    closeBtn.textContent = 'Close';
+    closeBtn.setAttribute('data-orca-close-drawer', '');
+    closeBtn.setAttribute('aria-label', 'Close node inspector drawer');
+    closeBtn.setAttribute('data-tooltip', 'Close node inspector drawer (Escape)');
+    closeBtn.addEventListener('click', () => {
+      this.drawerOpen = false;
+      this.pendingFocusNodeId = this.selectedNodeId;
+      this.render();
+    });
+    headRight.append(closeBtn);
+
+    head.append(titleWrap, headRight);
+    drawer.append(head);
 
     if (selected) {
       const desc = document.createElement('p');
       desc.className = 'astro-orca-muted';
       desc.textContent = selected.description || `Tool: ${selected.tool}`;
-      card.append(desc);
+      drawer.append(desc);
+
+      // Telemetry Summary Strip (Elapsed Time, Tool, Status, Artifacts)
+      const telemetry = document.createElement('div');
+      telemetry.className = 'astro-orca-drawer-telemetry';
+      telemetry.setAttribute('data-orca-drawer-telemetry', selected.id);
+
+      const addStat = (label: string, value: string, attr?: string) => {
+        const cell = document.createElement('div');
+        cell.className = 'astro-orca-stat-cell';
+        if (attr) cell.setAttribute(attr, value);
+        const lbl = document.createElement('span');
+        lbl.className = 'astro-orca-stat-label';
+        lbl.textContent = label;
+        const val = document.createElement('strong');
+        val.className = 'astro-orca-stat-value';
+        val.textContent = value;
+        cell.append(lbl, val);
+        telemetry.append(cell);
+      };
+
+      addStat(
+        'Elapsed Time',
+        formatElapsedTime(selected.started_at_ms, selected.completed_at_ms),
+        'data-orca-drawer-elapsed',
+      );
+      addStat('Science Tool', selected.tool);
+      addStat('Node Status', formatNodeStatusLabel(selected.status));
+      addStat('Inputs / Output', `${selected.input_artifacts.length} in / ${selected.output_artifact ? 1 : 0} out`);
+      drawer.append(telemetry);
 
       if (selected.approval_gate) {
+        const estimate = estimateGateResourceImpact(dag, selected);
         const gateBox = document.createElement('div');
         gateBox.className = 'astro-orca-gate-box';
         const gateTitle = document.createElement('strong');
         gateTitle.textContent = `Human Approval Gate (${selected.approval_gate.status})`;
         const gatePrompt = document.createElement('p');
         gatePrompt.textContent = selected.approval_gate.prompt;
-        gateBox.append(gateTitle, gatePrompt);
+
+        const gateFootprint = document.createElement('p');
+        gateFootprint.className = 'astro-orca-muted';
+        gateFootprint.textContent = `Estimated HPC footprint: ${estimate.cpuHoursLabel}, partition ${estimate.slurmPartition}, disk ${estimate.diskLabel}.`;
+
+        gateBox.append(gateTitle, gatePrompt, gateFootprint);
 
         if (selected.status === 'pending_approval') {
           const btnRow = document.createElement('div');
@@ -929,52 +1878,82 @@ export class AstroOrcaPanel {
           btnRow.append(approveBtn, rejectBtn);
           gateBox.append(btnRow);
         }
-        card.append(gateBox);
+        drawer.append(gateBox);
+      }
+
+      // Parameter Summary
+      const paramEntries = Object.entries(selected.params ?? {});
+      const paramHeading = document.createElement('h5');
+      paramHeading.className = 'astro-orca-subhead';
+      paramHeading.textContent = `Parameter Summary (${paramEntries.length})`;
+      drawer.append(paramHeading);
+
+      if (paramEntries.length === 0) {
+        const noParams = document.createElement('p');
+        noParams.className = 'astro-orca-muted';
+        noParams.textContent = 'Using default tool parameters for this stage.';
+        drawer.append(noParams);
+      } else {
+        const paramGrid = document.createElement('dl');
+        paramGrid.className = 'astro-orca-param-grid';
+        paramGrid.setAttribute('data-orca-param-summary', selected.id);
+        for (const [key, value] of paramEntries) {
+          const dt = document.createElement('dt');
+          dt.textContent = key;
+          const dd = document.createElement('dd');
+          dd.textContent =
+            typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
+              ? String(value)
+              : JSON.stringify(value);
+          paramGrid.append(dt, dd);
+        }
+        drawer.append(paramGrid);
       }
 
       // Upstream Handoff Artifacts
       const handoffHeading = document.createElement('h5');
       handoffHeading.className = 'astro-orca-subhead';
-      handoffHeading.textContent = `Upstream Handoff Artifacts (${selected.input_artifacts.length})`;
-      card.append(handoffHeading);
+      handoffHeading.textContent = `Input Artifacts (${selected.input_artifacts.length})`;
+      drawer.append(handoffHeading);
 
       if (selected.input_artifacts.length === 0) {
         const noneEl = document.createElement('p');
         noneEl.className = 'astro-orca-muted';
         noneEl.textContent = 'No upstream artifacts attached yet.';
-        card.append(noneEl);
+        drawer.append(noneEl);
       } else {
         const list = document.createElement('ul');
         list.className = 'astro-orca-artifact-list';
+        list.setAttribute('data-orca-input-artifacts', selected.id);
         for (const art of selected.input_artifacts) {
           const li = document.createElement('li');
-          li.textContent = `${art.name} (from ${art.node_id}): ${art.summary}`;
+          li.textContent = `${art.name} (${art.kind}, from ${art.node_id}): ${art.summary}`;
           list.append(li);
         }
-        card.append(list);
+        drawer.append(list);
       }
 
       // Output Artifact Inspector
       const outHeading = document.createElement('h5');
       outHeading.className = 'astro-orca-subhead';
       outHeading.textContent = 'Output Artifact';
-      card.append(outHeading);
+      drawer.append(outHeading);
 
       if (selected.output_artifact) {
         const summary = document.createElement('p');
         summary.className = 'astro-orca-muted';
-        summary.textContent = `${selected.output_artifact.name}: ${selected.output_artifact.summary}`;
+        summary.textContent = `${selected.output_artifact.name} (${selected.output_artifact.mime_type}): ${selected.output_artifact.summary}`;
         const pre = document.createElement('pre');
         pre.className = 'astro-orca-artifact-pre';
         pre.setAttribute('data-orca-artifact-preview', selected.output_artifact.id);
         pre.textContent = JSON.stringify(selected.output_artifact.payload, null, 2);
-        card.append(summary, pre);
+        drawer.append(summary, pre);
       } else {
         const pendingOut = document.createElement('p');
         pendingOut.className = 'astro-orca-muted';
         pendingOut.textContent =
           'No output artifact produced yet. Run or approve this node to generate its science artifact.';
-        card.append(pendingOut);
+        drawer.append(pendingOut);
       }
     }
 
@@ -982,7 +1961,7 @@ export class AstroOrcaPanel {
     const logHeading = document.createElement('h5');
     logHeading.className = 'astro-orca-subhead';
     logHeading.textContent = `Execution Log (${dag.execution_log.length} events)`;
-    card.append(logHeading);
+    drawer.append(logHeading);
 
     const logList = document.createElement('ul');
     logList.className = 'astro-orca-log-list';
@@ -992,8 +1971,8 @@ export class AstroOrcaPanel {
       li.textContent = `${scope}${entry.message}`;
       logList.append(li);
     }
-    card.append(logList);
+    drawer.append(logList);
 
-    return card;
+    return drawer;
   }
 }

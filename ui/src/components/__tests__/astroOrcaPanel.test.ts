@@ -1,18 +1,269 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describe, it } from 'node:test';
+import { afterEach, describe, it } from 'node:test';
 import {
   AstroOrcaPanel,
+  buildForkSubgraphRequest,
+  classifyEdgeState,
+  collectDownstreamNodeIds,
+  computeBezierEdgePath,
   computeDagLayers,
   countPendingApprovals,
+  estimateGateResourceImpact,
+  formatElapsedTime,
   formatNodeStatusLabel,
   formatWorkerStateLabel,
+  resolveKeyboardNextNodeId,
   type DagTemplate,
   type WorkflowDag,
 } from '../AstroOrcaPanel';
+import { FloatingWindowManager } from '../FloatingWindowManager';
 
 const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
+
+class FakeComment {
+  readonly nodeType = 8;
+  parentNode: FakeDomElement | null = null;
+  constructor(public data: string) {}
+}
+
+class FakeDomElement {
+  readonly nodeType = 1;
+  tagName: string;
+  id = '';
+  className = '';
+  dataset: Record<string, string> = {};
+  style: Record<string, string> = {};
+  attributes = new Map<string, string>();
+  children: Array<FakeDomElement | FakeComment> = [];
+  parentNode: FakeDomElement | null = null;
+  listeners = new Map<string, Array<(ev: unknown) => void>>();
+  tabIndex = 0;
+  hidden = false;
+  disabled = false;
+  selected = false;
+  value = '';
+  type = '';
+  textContent = '';
+  focused = false;
+  private _innerHTML = '';
+
+  classList = {
+    set: new Set<string>(),
+    add: (...cls: string[]) => {
+      cls.forEach((c) => this.classList.set.add(c));
+      this.className = Array.from(this.classList.set).join(' ');
+    },
+    remove: (...cls: string[]) => {
+      cls.forEach((c) => this.classList.set.delete(c));
+      this.className = Array.from(this.classList.set).join(' ');
+    },
+    contains: (c: string) => this.classList.set.has(c) || this.className.split(/\s+/).includes(c),
+    toggle: (c: string, force?: boolean) => {
+      const next = force ?? !this.classList.set.has(c);
+      if (next) this.classList.set.add(c);
+      else this.classList.set.delete(c);
+      this.className = Array.from(this.classList.set).join(' ');
+      return next;
+    },
+  };
+
+  constructor(tag: string) {
+    this.tagName = tag.toUpperCase();
+  }
+
+  get innerHTML(): string {
+    return this._innerHTML;
+  }
+
+  set innerHTML(val: string) {
+    this._innerHTML = val;
+    if (val === '') {
+      this.children = [];
+    }
+  }
+
+  get isConnected(): boolean {
+    let cur: FakeDomElement | null = this;
+    while (cur) {
+      if (cur.tagName === 'BODY' || cur.tagName === 'HTML') return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  append(...nodes: Array<FakeDomElement | FakeComment>): void {
+    for (const node of nodes) {
+      this.appendChild(node);
+    }
+  }
+
+  appendChild<T extends FakeDomElement | FakeComment>(child: T): T {
+    if (child.parentNode) {
+      child.parentNode.removeChild(child);
+    }
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+
+  insertBefore<T extends FakeDomElement | FakeComment>(
+    child: T,
+    ref: FakeDomElement | FakeComment | null,
+  ): T {
+    if (child.parentNode) {
+      child.parentNode.removeChild(child);
+    }
+    child.parentNode = this;
+    if (!ref) {
+      this.children.push(child);
+      return child;
+    }
+    const idx = this.children.indexOf(ref);
+    if (idx === -1) this.children.push(child);
+    else this.children.splice(idx, 0, child);
+    return child;
+  }
+
+  removeChild<T extends FakeDomElement | FakeComment>(child: T): T {
+    const idx = this.children.indexOf(child);
+    if (idx !== -1) {
+      this.children.splice(idx, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+
+  remove(): void {
+    if (this.parentNode) {
+      this.parentNode.removeChild(this);
+    }
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attributes.set(name, value);
+    if (name === 'id') this.id = value;
+    if (name === 'class') this.className = value;
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attributes.get(name) ?? null;
+  }
+
+  hasAttribute(name: string): boolean {
+    return this.attributes.has(name);
+  }
+
+  addEventListener(type: string, fn: (ev: unknown) => void): void {
+    const arr = this.listeners.get(type) ?? [];
+    arr.push(fn);
+    this.listeners.set(type, arr);
+  }
+
+  removeEventListener(type: string, fn: (ev: unknown) => void): void {
+    const arr = this.listeners.get(type);
+    if (!arr) return;
+    this.listeners.set(
+      type,
+      arr.filter((f) => f !== fn),
+    );
+  }
+
+  focus(): void {
+    this.focused = true;
+  }
+
+  dispatch(type: string, ev: Record<string, unknown> = {}): void {
+    const eventObj = {
+      type,
+      target: this,
+      currentTarget: this,
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {},
+      ...ev,
+    };
+    const handlers = this.listeners.get(type) ?? [];
+    for (const h of handlers) {
+      h(eventObj);
+    }
+  }
+
+  findAll(predicate: (el: FakeDomElement) => boolean): FakeDomElement[] {
+    const out: FakeDomElement[] = [];
+    const walk = (node: FakeDomElement) => {
+      for (const child of node.children) {
+        if (child instanceof FakeDomElement) {
+          if (predicate(child)) out.push(child);
+          walk(child);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+
+  querySelector(selector: string): FakeDomElement | null {
+    const attrEq = selector.match(/^\[([a-zA-Z0-9_-]+)="([^"]+)"\]$/);
+    if (attrEq) {
+      const [, attr, val] = attrEq;
+      return this.findAll((el) => el.getAttribute(attr) === val)[0] ?? null;
+    }
+    const attrOnly = selector.match(/^\[([a-zA-Z0-9_-]+)\]$/);
+    if (attrOnly) {
+      const [, attr] = attrOnly;
+      return this.findAll((el) => el.hasAttribute(attr))[0] ?? null;
+    }
+    return null;
+  }
+}
+
+function installFakeDom(): { body: FakeDomElement; restore: () => void } {
+  const prevDoc = (globalThis as Record<string, unknown>).document;
+  const prevWin = (globalThis as Record<string, unknown>).window;
+  const prevHtmlEl = (globalThis as Record<string, unknown>).HTMLElement;
+  const body = new FakeDomElement('body');
+  const fakeDoc = {
+    body,
+    activeElement: null,
+    createElement: (tag: string) => new FakeDomElement(tag),
+    createElementNS: (_ns: string, tag: string) => new FakeDomElement(tag),
+    createComment: (data: string) => new FakeComment(data),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    querySelector: (sel: string) => body.querySelector(sel),
+  };
+  const fakeWin = {
+    innerWidth: 1440,
+    innerHeight: 900,
+    location: { href: 'http://127.0.0.1:8790/' },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  (globalThis as Record<string, unknown>).document = fakeDoc;
+  (globalThis as Record<string, unknown>).window = fakeWin;
+  (globalThis as Record<string, unknown>).HTMLElement = FakeDomElement;
+  return {
+    body,
+    restore: () => {
+      if (prevDoc === undefined) delete (globalThis as Record<string, unknown>).document;
+      else (globalThis as Record<string, unknown>).document = prevDoc;
+      if (prevWin === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = prevWin;
+      if (prevHtmlEl === undefined) delete (globalThis as Record<string, unknown>).HTMLElement;
+      else (globalThis as Record<string, unknown>).HTMLElement = prevHtmlEl;
+    },
+  };
+}
+
+let cleanupDom: (() => void) | null = null;
+afterEach(() => {
+  cleanupDom?.();
+  cleanupDom = null;
+});
 
 function sampleDag(): WorkflowDag {
   return {
@@ -39,7 +290,7 @@ function sampleDag(): WorkflowDag {
       },
     ],
     created_at_ms: 1000,
-    updated_at_ms: 1000,
+    updated_at_ms: 5200,
     edges: [
       { from: 'yt-ray', to: 'trident-cos', artifact_key: 'sightline_ray_profile' },
       { from: 'trident-cos', to: 'voigtfit-components', artifact_key: 'synthetic_cos_spectrum' },
@@ -54,10 +305,12 @@ function sampleDag(): WorkflowDag {
         tool: 'yt',
         role: 'Simulation Ray Worker',
         description: 'Cast sightline',
-        params: {},
+        params: { impact_kpc: 45, redshift: 0.25 },
         status: 'completed',
         worker_state: 'completed',
         approval_gate: null,
+        started_at_ms: 1000,
+        completed_at_ms: 2450,
         input_artifacts: [],
         output_artifact: {
           id: 'art-1',
@@ -67,7 +320,7 @@ function sampleDag(): WorkflowDag {
           mime_type: 'application/json',
           summary: 'Extracted ray profile',
           payload: { cells: 240 },
-          produced_at_ms: 1000,
+          produced_at_ms: 2450,
         },
       },
       {
@@ -76,11 +329,24 @@ function sampleDag(): WorkflowDag {
         tool: 'trident',
         role: 'Synthetic Spectrograph Worker',
         description: 'Synthesize COS spectrum',
-        params: {},
+        params: { instrument: 'COS-G130M', snr: 25 },
         status: 'completed',
         worker_state: 'completed',
         approval_gate: null,
-        input_artifacts: [],
+        started_at_ms: 2500,
+        completed_at_ms: 4200,
+        input_artifacts: [
+          {
+            id: 'art-1',
+            node_id: 'yt-ray',
+            name: 'yt-ray-profile.json',
+            kind: 'ray_profile',
+            mime_type: 'application/json',
+            summary: 'Extracted ray profile',
+            payload: { cells: 240 },
+            produced_at_ms: 2450,
+          },
+        ],
         output_artifact: null,
       },
       {
@@ -89,7 +355,7 @@ function sampleDag(): WorkflowDag {
         tool: 'voigtfit',
         role: 'Line Profile Fitter',
         description: 'Fit Voigt components',
-        params: {},
+        params: { ions: ['H I', 'O VI'], max_components: 4 },
         status: 'pending_approval',
         worker_state: 'waiting_approval',
         approval_gate: {
@@ -97,7 +363,20 @@ function sampleDag(): WorkflowDag {
           prompt: 'Review Voigt components before CLOUDY inversion.',
           status: 'pending',
         },
-        input_artifacts: [],
+        started_at_ms: 4300,
+        completed_at_ms: null,
+        input_artifacts: [
+          {
+            id: 'art-2',
+            node_id: 'trident-cos',
+            name: 'cos-spectrum.fits',
+            kind: 'spectrum',
+            mime_type: 'application/fits',
+            summary: 'Synthetic COS G130M spectrum',
+            payload: { snr: 25 },
+            produced_at_ms: 4200,
+          },
+        ],
         output_artifact: null,
       },
       {
@@ -106,7 +385,7 @@ function sampleDag(): WorkflowDag {
         tool: 'cloudy',
         role: 'Photoionization Solver',
         description: 'Run CLOUDY inversion',
-        params: {},
+        params: { uvb: 'HM12', grid_points: 128 },
         status: 'pending',
         worker_state: 'idle',
         approval_gate: null,
@@ -119,7 +398,7 @@ function sampleDag(): WorkflowDag {
         tool: 'figure',
         role: 'Publication Composer',
         description: 'Assemble figure',
-        params: {},
+        params: { format: 'pdf' },
         status: 'pending',
         worker_state: 'idle',
         approval_gate: null,
@@ -130,24 +409,54 @@ function sampleDag(): WorkflowDag {
   };
 }
 
-describe('AstroOrcaPanel (Phase A5 Multi-Agent Science DAG Orchestrator)', () => {
-  it('computes left-to-right topological DAG layers respecting longest-path depth', () => {
+describe('AstroOrcaPanel (Phase C3 Visual Science DAG Studio)', () => {
+  it('computes left-to-right topological DAG layers and layer headers respecting longest-path depth', () => {
     const dag = sampleDag();
     const layout = computeDagLayers(dag);
 
     assert.equal(layout.nodes.length, 5);
     assert.equal(layout.layerCount, 5);
+    assert.equal(layout.layers.length, 5);
     assert.equal(layout.byId.get('yt-ray')?.layer, 0);
     assert.equal(layout.byId.get('trident-cos')?.layer, 1);
     assert.equal(layout.byId.get('voigtfit-components')?.layer, 2);
     assert.equal(layout.byId.get('cloudy-ionization')?.layer, 3);
-    // publication-figure depends on both voigtfit-components (layer 2) and cloudy-ionization (layer 3)
     assert.equal(layout.byId.get('publication-figure')?.layer, 4);
+    assert.deepEqual(layout.layers[0].nodeIds, ['yt-ray']);
+    assert.deepEqual(layout.layers[4].nodeIds, ['publication-figure']);
     assert.ok(layout.width > 1000, 'layout width should span all 5 layers');
-    assert.ok(layout.height >= 144, 'layout height should fit node card plus padding');
+    assert.ok(layout.height >= 144, 'layout height should fit node card plus header and padding');
   });
 
-  it('formats worker states, node statuses, and pending approval counts accurately', () => {
+  it('computes curved Bezier dependency paths and classifies active/flowing/highlighted edges', () => {
+    const dag = sampleDag();
+    const layout = computeDagLayers(dag);
+    const fromPos = layout.byId.get('trident-cos')!;
+    const toPos = layout.byId.get('voigtfit-components')!;
+
+    const path = computeBezierEdgePath(fromPos, toPos);
+    assert.match(path, /^M \d+ \d+ C \d+ \d+, \d+ \d+, \d+ \d+$/);
+
+    // Completed -> pending_approval edge should be active + flowing + highlighted when selected
+    const gateEdge = classifyEdgeState(fromPos.node, toPos.node, 'voigtfit-components');
+    assert.equal(gateEdge.active, true);
+    assert.equal(gateEdge.flowing, true);
+    assert.equal(gateEdge.highlighted, true);
+    assert.ok(gateEdge.className.includes('is-flowing'));
+    assert.ok(gateEdge.className.includes('is-highlighted'));
+
+    // Pending -> pending edge should be idle
+    const pendingEdge = classifyEdgeState(
+      layout.byId.get('cloudy-ionization')!.node,
+      layout.byId.get('publication-figure')!.node,
+      'yt-ray',
+    );
+    assert.equal(pendingEdge.active, false);
+    assert.equal(pendingEdge.flowing, false);
+    assert.equal(pendingEdge.highlighted, false);
+  });
+
+  it('formats worker states, node statuses, pending approval counts, and elapsed time', () => {
     const dag = sampleDag();
     assert.equal(countPendingApprovals(dag), 1);
     assert.equal(countPendingApprovals(null), 0);
@@ -155,9 +464,69 @@ describe('AstroOrcaPanel (Phase A5 Multi-Agent Science DAG Orchestrator)', () =>
     assert.equal(formatWorkerStateLabel('completed'), 'Completed');
     assert.equal(formatNodeStatusLabel('pending_approval'), 'Pending Approval');
     assert.equal(formatNodeStatusLabel('rejected'), 'Rejected');
+
+    assert.equal(formatElapsedTime(null, null), 'Not started');
+    assert.equal(formatElapsedTime(1000, 1450), '450 ms');
+    assert.equal(formatElapsedTime(1000, 2450), '1.45 s');
+    assert.equal(formatElapsedTime(1000, 126_000), '2m 5s');
+    assert.equal(formatElapsedTime(1000, 7_261_000), '2h 1m');
+    assert.equal(formatElapsedTime(4300, null, 7300), 'Running (3.00 s)');
   });
 
-  it('drives orchestrator API lifecycle (templates, create, run, approve, cancel) via fetch', async () => {
+  it('estimates Human-in-the-Loop Decision Gate HPC footprint (CPU-hours, Slurm partition, disk)', () => {
+    const dag = sampleDag();
+    const gateNode = dag.nodes.find((n) => n.id === 'voigtfit-components')!;
+    const estimate = estimateGateResourceImpact(dag, gateNode);
+
+    // Downstream of voigtfit-components: cloudy-ionization + publication-figure (2 downstream nodes)
+    assert.equal(estimate.downstreamNodeCount, 2);
+    assert.equal(estimate.slurmPartition, 'general');
+    assert.ok(estimate.cpuHours > 5, 'should aggregate voigtfit + cloudy + figure CPU-hours');
+    assert.match(estimate.cpuHoursLabel, /CPU-h$/);
+    assert.match(estimate.diskLabel, /(GB|MB)$/);
+
+    // Explicit parameter overrides on gate node take precedence
+    const customGate = {
+      ...gateNode,
+      params: {
+        ...gateNode.params,
+        estimated_cpu_hours: 48.5,
+        slurm_partition: 'gpu',
+        disk_footprint_gb: 16.2,
+      },
+    };
+    const customEstimate = estimateGateResourceImpact(dag, customGate);
+    assert.equal(customEstimate.cpuHours, 48.5);
+    assert.equal(customEstimate.cpuHoursLabel, '48.5 CPU-h');
+    assert.equal(customEstimate.slurmPartition, 'gpu');
+    assert.equal(customEstimate.diskLabel, '16.2 GB');
+  });
+
+  it('builds downstream fork subgraph payloads and navigates nodes via keyboard', () => {
+    const dag = sampleDag();
+    const downstream = collectDownstreamNodeIds(dag, 'voigtfit-components');
+    assert.deepEqual(downstream, [
+      'voigtfit-components',
+      'cloudy-ionization',
+      'publication-figure',
+    ]);
+
+    const forkReq = buildForkSubgraphRequest(dag, 'voigtfit-components');
+    assert.ok(forkReq);
+    assert.equal(forkReq.nodes.length, 3);
+    assert.equal(forkReq.edges.length, 3);
+    assert.equal(forkReq.nodes[0].params.forked_from_dag, 'dag-0001');
+    assert.equal(forkReq.nodes[0].params.forked_from_node, 'voigtfit-components');
+    assert.equal(buildForkSubgraphRequest(dag, 'missing-node'), null);
+
+    const layout = computeDagLayers(dag);
+    assert.equal(resolveKeyboardNextNodeId(layout, dag, 'yt-ray', 'ArrowRight'), 'trident-cos');
+    assert.equal(resolveKeyboardNextNodeId(layout, dag, 'trident-cos', 'ArrowLeft'), 'yt-ray');
+    assert.equal(resolveKeyboardNextNodeId(layout, dag, 'voigtfit-components', 'Home'), 'yt-ray');
+    assert.equal(resolveKeyboardNextNodeId(layout, dag, 'yt-ray', 'End'), 'publication-figure');
+  });
+
+  it('drives orchestrator API lifecycle (templates, create, run, approve, fork, cancel) via fetch', async () => {
     const calls: Array<{ url: string; method: string; body?: string }> = [];
     const templates: DagTemplate[] = [
       {
@@ -170,6 +539,16 @@ describe('AstroOrcaPanel (Phase A5 Multi-Agent Science DAG Orchestrator)', () =>
       },
     ];
     const dag = sampleDag();
+    const forkedDag: WorkflowDag = {
+      ...dag,
+      id: 'dag-0002',
+      name: `${dag.name} (Fork: VoigtFit Components)`,
+      status: 'idle',
+      worker_state: 'idle',
+      nodes: dag.nodes.slice(2).map((n) => ({ ...n, status: 'pending', worker_state: 'idle' })),
+      edges: dag.edges.slice(2),
+      topological_order: ['voigtfit-components', 'cloudy-ionization', 'publication-figure'],
+    };
     const completedDag: WorkflowDag = {
       ...dag,
       status: 'completed',
@@ -199,6 +578,9 @@ describe('AstroOrcaPanel (Phase A5 Multi-Agent Science DAG Orchestrator)', () =>
         return new Response(JSON.stringify({ dags: [] }), { status: 200 });
       }
       if (url.endsWith('/api/orchestrator/dags') && method === 'POST') {
+        if (body?.includes('forked_from_node')) {
+          return new Response(JSON.stringify({ dag: forkedDag }), { status: 201 });
+        }
         return new Response(JSON.stringify({ dag }), { status: 201 });
       }
       if (url.endsWith('/api/orchestrator/dags/dag-0001/run')) {
@@ -237,6 +619,11 @@ describe('AstroOrcaPanel (Phase A5 Multi-Agent Science DAG Orchestrator)', () =>
     await panel.cancelActiveDag();
     assert.equal(panel.getDags()[0].status, 'cancelled');
 
+    await panel.forkFromNode('dag-0001', 'voigtfit-components');
+    assert.equal(panel.getDagCount(), 2);
+    assert.equal(panel.getDags()[0].id, 'dag-0002');
+    assert.equal(panel.getSelectedNodeId(), 'voigtfit-components');
+
     assert.ok(
       calls.some(
         (c) =>
@@ -246,19 +633,146 @@ describe('AstroOrcaPanel (Phase A5 Multi-Agent Science DAG Orchestrator)', () =>
       ),
       'should POST approval decision to node approve endpoint',
     );
+    assert.ok(
+      calls.some(
+        (c) =>
+          c.url.endsWith('/api/orchestrator/dags') &&
+          c.method === 'POST' &&
+          c.body?.includes('"forked_from_node":"voigtfit-components"'),
+      ),
+      'should POST forked subgraph to create DAG endpoint',
+    );
   });
 
-  it('obeys HaloSight UI invariants: zero dots/emojis, unified data-tooltip only, wired into AgentDashboardModal', () => {
+  it('renders layered SVG graph, Decision Gate banner, click-to-inspect drawer, keyboard nav, and Float DAG Studio', async () => {
+    const dom = installFakeDom();
+    cleanupDom = dom.restore;
+
+    const dag = sampleDag();
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/orchestrator/templates')) {
+        return new Response(
+          JSON.stringify({
+            templates: [
+              {
+                id: 'cgm-sightline-voigt-cloudy',
+                name: 'CGM Sightline-to-Voigt-to-CLOUDY Pipeline',
+                domain: 'CGM Spectroscopy',
+                description: 'Starter pipeline',
+                nodes: [],
+                edges: [],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/api/orchestrator/dags')) {
+        return new Response(JSON.stringify({ dags: [dag] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ dag }), { status: 200 });
+    };
+
+    const fwManager = new FloatingWindowManager({
+      broadcastChannelFactory: () => null,
+      syncStore: false,
+      mountContainer: () => dom.body as unknown as HTMLElement,
+    });
+    const floatEvents: boolean[] = [];
+
+    const panel = new AstroOrcaPanel({
+      apiBase: 'http://127.0.0.1:8790',
+      fetchImpl: mockFetch,
+      floatingWindowManager: fwManager,
+      onFloatChange: (floated) => floatEvents.push(floated),
+    });
+
+    const mountEl = new FakeDomElement('div');
+    dom.body.appendChild(mountEl);
+    panel.mount(mountEl as unknown as HTMLElement);
+    await panel.refresh();
+
+    // 1. Layered topological columns + Bezier SVG edges with animated flow
+    const layerCols = mountEl.findAll((el) => el.hasAttribute('data-orca-layer-index'));
+    assert.equal(layerCols.length, 5, 'should render 5 topological layer columns');
+
+    const flowingEdges = mountEl.findAll(
+      (el) => el.hasAttribute('data-orca-edge') && el.className.includes('is-flowing'),
+    );
+    assert.ok(flowingEdges.length >= 1, 'should render animated flowing Bezier edge into gated node');
+
+    // 2. Rich Human-in-the-Loop Decision Gate banner with HPC resource metrics
+    const banner = mountEl.querySelector('[data-orca-gate-banner="voigtfit-components"]');
+    assert.ok(banner, 'should render Decision Gate banner for pending_approval node');
+    assert.ok(mountEl.querySelector('[data-orca-gate-cpu-hours]'), 'should display estimated CPU-hours');
+    assert.ok(mountEl.querySelector('[data-orca-gate-partition]'), 'should display Slurm partition');
+    assert.ok(mountEl.querySelector('[data-orca-gate-disk]'), 'should display disk footprint');
+    assert.ok(mountEl.querySelector('[data-orca-banner-approve="voigtfit-components"]'));
+    assert.ok(mountEl.querySelector('[data-orca-banner-reject="voigtfit-components"]'));
+
+    // 3. Click-to-inspect drawer shows artifacts, parameter summary, elapsed time, and Replay/Fork
+    const drawer = mountEl.querySelector('[data-orca-inspector-drawer]');
+    assert.ok(drawer, 'should render node inspector drawer');
+    assert.ok(mountEl.querySelector('[data-orca-drawer-elapsed]'), 'should render elapsed time');
+    assert.ok(mountEl.querySelector('[data-orca-param-summary="voigtfit-components"]'), 'should render parameter summary');
+    assert.ok(mountEl.querySelector('[data-orca-input-artifacts="voigtfit-components"]'), 'should render input artifacts');
+    assert.ok(mountEl.querySelector('[data-orca-fork-node="voigtfit-components"]'), 'should render Replay / Fork button');
+
+    // 4. Keyboard navigation: ArrowLeft moves selection to trident-cos, Escape closes drawer, Enter re-opens
+    const selectedNodeEl = mountEl.querySelector('[data-orca-node-id="voigtfit-components"]')!;
+    selectedNodeEl.dispatch('keydown', { key: 'ArrowLeft' });
+    assert.equal(panel.getSelectedNodeId(), 'trident-cos');
+
+    const tridentEl = mountEl.querySelector('[data-orca-node-id="trident-cos"]')!;
+    tridentEl.dispatch('keydown', { key: 'Escape' });
+    assert.equal(panel.isDrawerOpen(), false);
+    assert.equal(mountEl.querySelector('[data-orca-inspector-drawer]'), null);
+
+    const tridentAfterEsc = mountEl.querySelector('[data-orca-node-id="trident-cos"]')!;
+    tridentAfterEsc.dispatch('keydown', { key: 'Enter' });
+    assert.equal(panel.isDrawerOpen(), true);
+    assert.ok(mountEl.querySelector('[data-orca-inspector-drawer]'));
+
+    // 5. 1-click Float DAG Studio via FloatingWindowManager
+    const floatBtn = mountEl.querySelector('[data-orca-float-studio]')!;
+    assert.ok(floatBtn, 'should render Float DAG Studio button');
+    floatBtn.dispatch('click');
+
+    assert.equal(panel.isFloated(), true);
+    assert.deepEqual(floatEvents, [true]);
+    assert.ok(mountEl.querySelector('[data-orca-floated-placeholder]'), 'docked container should show floated placeholder');
+    assert.equal(fwManager.listWindows().length, 1);
+    assert.equal(fwManager.listWindows()[0].id, 'astro-orca-dag-studio');
+
+    // Dock back cleanly
+    panel.dockStudio();
+    assert.equal(panel.isFloated(), false);
+    assert.deepEqual(floatEvents, [true, false]);
+    assert.equal(fwManager.listWindows().length, 0);
+    assert.ok(mountEl.querySelector('[data-orca-graph]'), 'graph should re-mount into docked container');
+
+    fwManager.stopSync();
+  });
+
+  it('obeys HaloSight UI invariants: zero dots/emojis, unified data-tooltip only, WCAG AA CSS, wired into AgentDashboardModal', () => {
     const src = readSrc('components/AstroOrcaPanel.ts');
+    const css = readSrc('styles/studio.css');
     const modalSrc = readSrc('components/AgentDashboardModal.ts');
 
     assert.ok(!src.includes('\u00b7'), 'must not contain middle dot separators');
     assert.ok(!src.includes('\u2022'), 'must not contain bullet separators');
+    assert.doesNotMatch(src, /[\u{1F300}-\u{1FAFF}]/u, 'must not contain emojis');
     assert.doesNotMatch(src, /\btitle="/, 'must not use native title attribute');
     assert.doesNotMatch(src, /setAttribute\(['"]title['"]/, 'must not set native title attribute');
     assert.doesNotMatch(src, /\.title\s*=/, 'must not assign .title property');
     assert.doesNotMatch(src, /data-tip=/, 'must not use data-tip alongside data-tooltip');
     assert.ok(src.includes('data-tooltip'), 'must use unified data-tooltip attributes');
+
+    assert.ok(css.includes('.astro-orca-gate-banner'), 'CSS must style Decision Gate banner');
+    assert.ok(css.includes("[data-theme='light'] .astro-orca-gate-banner"), 'CSS must define WCAG AA light-theme gate banner');
+    assert.ok(css.includes('@keyframes astro-orca-edge-flow'), 'CSS must animate active/flowing Bezier edges');
+    assert.ok(css.includes('prefers-reduced-motion: reduce'), 'CSS must respect reduced motion');
 
     assert.ok(
       modalSrc.includes("import { AstroOrcaPanel } from './AstroOrcaPanel'"),
