@@ -828,8 +828,11 @@ pub fn compute_synchrotron_state(
     let nu_a = if fast_cooling {
         (nu_a_slow * (nu_m / nu_c).sqrt()).min(nu_c * 100.0)
     } else if nu_a_slow > nu_m {
-        // Optically thick electrons above nu_m: nu_a_thick = nu_a^(5/(p+4)) * nu_m^((p-1)/(p+4))
-        nu_a_slow.powf(5.0 / (p + 4.0)) * nu_m.powf((p - 1.0) / (p + 4.0))
+        // Optically thick electrons above nu_m (Granot & Sari 2002 Table 2):
+        // tau(nu) = (nu_a_slow / nu_m)^(5/3) * (nu / nu_m)^(-(p+4)/2) = 1
+        // => nu_a_thick = nu_a_slow^(10 / (3*(p+4))) * nu_m^((3*p + 2) / (3*(p+4)))
+        let denom = 3.0 * (p + 4.0);
+        nu_a_slow.powf(10.0 / denom) * nu_m.powf((3.0 * p + 2.0) / denom)
     } else {
         nu_a_slow
     };
@@ -882,17 +885,37 @@ pub fn synchrotron_fnu_mjy(nu_hz: f64, st: &SynchrotronState, p: f64) -> f64 {
             let cool = (1.0 + x_c.powf(0.5 * s)).powf(-1.0 / s);
             peak_at_a * ssa * cool
         }
-    } else {
-        // Fast cooling: nu_a < nu_c < nu_m (or nu_c < nu_a < nu_m)
-        let nu_low = st.nu_a_hz.min(st.nu_c_hz);
-        let x_a = nu / nu_low;
+    } else if st.nu_a_hz <= st.nu_c_hz {
+        // Fast cooling Regime 1: nu_a <= nu_c < nu_m
+        let x_a = nu / st.nu_a_hz;
         let x_c = nu / st.nu_c_hz;
         let x_m = nu / st.nu_m_hz;
-        let norm_a = (nu_low / st.nu_c_hz).powf(1.0 / 3.0);
+        let norm_a = (st.nu_a_hz / st.nu_c_hz).powf(1.0 / 3.0);
         let low = (x_a.powf(-2.0 * s) + x_a.powf(-s / 3.0)).powf(-1.0 / s) * norm_a;
         let mid = (1.0 + x_c.powf(s * (1.0 / 3.0 + 0.5))).powf(-1.0 / s);
         let high = (1.0 + x_m.powf(s * 0.5 * (p - 1.0))).powf(-1.0 / s);
         low * mid * high
+    } else if st.nu_a_hz <= st.nu_m_hz {
+        // Fast cooling Regime 2: nu_c < nu_a <= nu_m (Granot, Piran & Sari 2000)
+        // Below nu_c: nu^2; between nu_c and nu_a: nu^(5/2); between nu_a and nu_m: nu^(-1/2); above nu_m: nu^(-p/2)
+        let x_a = nu / st.nu_a_hz;
+        let x_c = nu / st.nu_c_hz;
+        let x_m = nu / st.nu_m_hz;
+        let peak_at_a = (st.nu_a_hz / st.nu_c_hz).powf(-0.5);
+        let low_c = (1.0 + x_c.powf(-0.5 * s)).powf(1.0 / s);
+        let ssa = (x_a.powf(-2.5 * s) + x_a.powf(0.5 * s)).powf(-1.0 / s);
+        let high = (1.0 + x_m.powf(s * 0.5 * (p - 1.0))).powf(-1.0 / s);
+        peak_at_a * low_c * ssa * high
+    } else {
+        // Fast cooling Regime 3: nu_c < nu_m < nu_a
+        // Below nu_c: nu^2; between nu_c and nu_a: nu^(5/2); above nu_a: nu^(-p/2)
+        let x_a = nu / st.nu_a_hz;
+        let x_c = nu / st.nu_c_hz;
+        let peak_at_a =
+            (st.nu_m_hz / st.nu_c_hz).powf(-0.5) * (st.nu_a_hz / st.nu_m_hz).powf(-0.5 * p);
+        let low_c = (1.0 + x_c.powf(-0.5 * s)).powf(1.0 / s);
+        let ssa = (x_a.powf(-2.5 * s) + x_a.powf(0.5 * p * s)).powf(-1.0 / s);
+        peak_at_a * low_c * ssa
     };
 
     // Exponential synchrotron burn-off cutoff above ~50 MeV * Gamma
@@ -2550,6 +2573,99 @@ mod tests {
         assert!(
             (fb - expected_fb).abs() / expected_fb < 1.0e-10,
             "fb={fb:e} vs expected={expected_fb:e}"
+        );
+    }
+
+    #[test]
+    fn test_fast_cooling_self_absorption_nu_c_lt_nu_a_lt_nu_m() {
+        let p = 2.2;
+        let st = SynchrotronState {
+            gamma: 20.0,
+            nu_a_hz: 1.0e11,
+            nu_m_hz: 1.0e14,
+            nu_c_hz: 1.0e9,
+            f_nu_max_mjy: 1.0,
+            compton_y: 0.0,
+            gamma_m: 1.0e4,
+            gamma_c: 1.0e2,
+            nu_syn_max_hz: 1.0e23,
+            fast_cooling: true,
+        };
+        // At nu = 1e10 Hz (nu_c < nu < nu_a), Granot, Piran & Sari (2000) gives:
+        // F_nu ~ (nu_a / nu_c)^(-1/2) * (nu / nu_a)^(5/2) = 0.1 * 0.1^2.5 = 3.162e-4
+        let f_1e10 = synchrotron_fnu_mjy(1.0e10, &st, p);
+        assert!(
+            f_1e10 > 1.5e-4 && f_1e10 < 6.0e-4,
+            "Fast-cooling SSA flux at nu=1e10 Hz should be ~3.16e-4 mJy, got {f_1e10:.4e}"
+        );
+        // Check nu^(5/2) slope inside (nu_c, nu_a)
+        let f_5e9 = synchrotron_fnu_mjy(5.0e9, &st, p);
+        let f_2e10 = synchrotron_fnu_mjy(2.0e10, &st, p);
+        let slope_ssa = (f_2e10 / f_5e9).ln() / (2.0e10_f64 / 5.0e9_f64).ln();
+        assert!(
+            (slope_ssa - 2.5).abs() < 0.25,
+            "Expected F_nu ~ nu^(5/2) for nu_c < nu < nu_a, got slope {slope_ssa:.3}"
+        );
+        // Check nu^2 slope below nu_c
+        let f_1e7 = synchrotron_fnu_mjy(1.0e7, &st, p);
+        let f_1e8 = synchrotron_fnu_mjy(1.0e8, &st, p);
+        let slope_low = (f_1e8 / f_1e7).ln() / 10.0_f64.ln();
+        assert!(
+            (slope_low - 2.0).abs() < 0.1,
+            "Expected F_nu ~ nu^2 for nu < nu_c, got slope {slope_low:.3}"
+        );
+        // Check optically thin nu^(-1/2) slope for nu_a < nu < nu_m
+        let f_1e12 = synchrotron_fnu_mjy(1.0e12, &st, p);
+        let f_1e13 = synchrotron_fnu_mjy(1.0e13, &st, p);
+        let slope_thin = (f_1e13 / f_1e12).ln() / 10.0_f64.ln();
+        assert!(
+            (slope_thin + 0.5).abs() < 0.1,
+            "Expected F_nu ~ nu^(-1/2) for nu_a < nu < nu_m, got slope {slope_thin:.3}"
+        );
+    }
+
+    #[test]
+    fn test_optically_thick_nu_a_granot_sari_2002_exponents() {
+        // Choose slow-cooling parameters where nu_a_slow > nu_m (late time, dense ISM, small eps_e)
+        let p = 2.2;
+        let st_lo = compute_synchrotron_state(
+            1.0e52,
+            100.0,
+            MediumKind::Ism,
+            p,
+            0.005,
+            0.01,
+            100.0,
+            0.1,
+            450.0,
+            1.0,
+        );
+        let st_hi = compute_synchrotron_state(
+            1.0e52,
+            100.0,
+            MediumKind::Ism,
+            p,
+            0.010,
+            0.01,
+            100.0,
+            0.1,
+            450.0,
+            1.0,
+        );
+        assert!(
+            !st_lo.fast_cooling && st_lo.nu_a_hz > st_lo.nu_m_hz,
+            "Expected slow-cooling optically thick regime (nu_m < nu_a < nu_c): nu_m={:.3e}, nu_a={:.3e}, nu_c={:.3e}",
+            st_lo.nu_m_hz,
+            st_lo.nu_a_hz,
+            st_lo.nu_c_hz
+        );
+        // In Granot & Sari (2002) Table 2, nu_a_thick ~ eps_e^(2*(p-1)/(p+4)):
+        // For p = 2.2, exponent = 2*1.2/6.2 = +0.3871 (strictly positive; old buggy formula gave -0.419 < 0!)
+        let expected_exp = 2.0 * (p - 1.0) / (p + 4.0);
+        let measured_exp = (st_hi.nu_a_hz / st_lo.nu_a_hz).ln() / 2.0_f64.ln();
+        assert!(
+            (measured_exp - expected_exp).abs() < 0.02,
+            "Expected nu_a_thick ~ eps_e^{expected_exp:.4}, got exponent {measured_exp:.4}"
         );
     }
 }

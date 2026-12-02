@@ -1499,7 +1499,8 @@ fn evaluate_core_physics(req: &BlazarNeutrinoRequest) -> CoreEvaluation {
     let nu_ec_max_hz = nu_ec_pk_hz * 50.0;
 
     // Hadronic pi0 -> gamma gamma + cascade luminosity (~4/3 of all-flavor neutrino power)
-    let l_had_gamma_obs = (4.0 / 3.0) * (l_nu_pg_obs + l_nu_pp_obs);
+    let l_had_gamma_prime = (4.0 / 3.0) * (l_nu_pg_prime + l_nu_pp_prime);
+    let l_had_gamma_obs = l_had_gamma_prime * d4;
     // Cascade reprocesses ultra-high-energy pi0 photons into hard X-ray / GeV-TeV band
     let nu_had_pk_hz = ((e_nu_peak_gev * 2.0 * GEV_TO_ERG) / H_PLANCK_CGS).clamp(1e23, 5e27);
 
@@ -1663,8 +1664,15 @@ fn evaluate_core_physics(req: &BlazarNeutrinoRequest) -> CoreEvaluation {
     let p_e_erg_s = l_e;
     let p_p_erg_s = l_p;
     // Intrinsic radiative + neutrino jet power: Gamma^2 * L'_tot, strictly invariant under viewing angle.
-    let p_rad_erg_s = gamma * gamma
-        * (l_sync_prime + l_ssc_prime + l_ec_prime + l_nu_pg_prime + l_nu_pp_prime);
+    // Includes hadronic pi0 -> gamma-gamma + EM cascade luminosity L'_had,gamma for SED/jet energy conservation.
+    let p_rad_erg_s = gamma
+        * gamma
+        * (l_sync_prime
+            + l_ssc_prime
+            + l_ec_prime
+            + l_had_gamma_prime
+            + l_nu_pg_prime
+            + l_nu_pp_prime);
     let p_jet_total_erg_s = p_b_erg_s + p_e_erg_s + p_p_erg_s;
     let l_edd_erg_s = L_EDD_PER_MSUN * m_bh_msun;
     let eddington_ratio = p_jet_total_erg_s / l_edd_erg_s.max(1e30);
@@ -2412,5 +2420,58 @@ mod tests {
             (beta_app - expected_app).abs() / expected_app < 1.0e-12,
             "beta_app={beta_app} vs expected={expected_app}"
         );
+    }
+
+    #[test]
+    fn test_p_rad_includes_hadronic_pi0_cascade_luminosity() {
+        // For presets with significant hadronic neutrino luminosity, intrinsic radiative jet power
+        // P_rad = Gamma^2 * (L'_sync + L'_ssc + L'_ec + L'_had,gamma + L'_nu) must conserve energy
+        // with the unattenuated SED components plus neutrinos.
+        for preset in [
+            BlazarPreset::Txs0506,
+            BlazarPreset::Fsrq3c279,
+            BlazarPreset::Ngc1068Seyfert,
+        ] {
+            let req = BlazarNeutrinoRequest::from_preset(preset);
+            let res = analyze_blazar_neutrino(&req);
+            // Reconstruct observed neutrino bolometric luminosity from the neutrino spectrum
+            let four_pi_dl2 = 4.0 * std::f64::consts::PI * (res.d_l_mpc * MPC_TO_CM).powi(2);
+            let dln_e = (1.0e8_f64 / 1.0e2_f64).ln() / (res.neutrino_spectrum.len() - 1) as f64;
+            let mut l_nu_obs = 0.0;
+            for (i, pt) in res.neutrino_spectrum.iter().enumerate() {
+                let w = if i == 0 || i + 1 == res.neutrino_spectrum.len() {
+                    0.5
+                } else {
+                    1.0
+                };
+                l_nu_obs += w * pt.e2_phi_all_cgs * four_pi_dl2 * dln_e;
+            }
+            let d4 = res.doppler_delta_d.powi(4);
+            let p_nu_intrinsic = res.gamma_bulk * res.gamma_bulk * (l_nu_obs / d4);
+            let p_had_gamma_intrinsic = (4.0 / 3.0) * p_nu_intrinsic;
+            // P_rad must strictly exceed P_nu + P_had_gamma (since leptonic sync+SSC+EC > 0)
+            assert!(
+                res.power_budget.p_rad_erg_s > p_nu_intrinsic + p_had_gamma_intrinsic * 0.9,
+                "{}: P_rad ({:.3e}) must include hadronic pi0->gg cascade power ({:.3e}) + neutrino power ({:.3e})",
+                preset.id(),
+                res.power_budget.p_rad_erg_s,
+                p_had_gamma_intrinsic,
+                p_nu_intrinsic
+            );
+
+            // Turning off hadronic loading (l_p -> 0) must reduce P_rad by at least (1 + 4/3) * P_nu
+            let mut req_lep = req.clone();
+            req_lep.log10_l_p_erg_s = 30.0;
+            let res_lep = analyze_blazar_neutrino(&req_lep);
+            let delta_p_rad = res.power_budget.p_rad_erg_s - res_lep.power_budget.p_rad_erg_s;
+            let expected_had_total = (7.0 / 3.0) * p_nu_intrinsic;
+            assert!(
+                delta_p_rad > expected_had_total * 0.85,
+                "{}: hadronic contribution to P_rad ({:.3e}) must include both nu and 4/3 pi0 cascade (~{:.3e})",
+                preset.id(),
+                delta_p_rad,
+                expected_had_total
+            );
+        }
     }
 }

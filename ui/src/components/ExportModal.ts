@@ -38,7 +38,7 @@ export interface ExportContext {
   azimuthDeg?: number;
   inclinationDeg?: number;
   capture3dDataUrl: () => Promise<string | null>;
-  captureRightCanvases: () => HTMLCanvasElement[];
+  captureRightCanvases: (theme?: ExportTheme) => HTMLCanvasElement[];
   serializeSession: () => Record<string, unknown>;
   getCatalogRows?: () => Array<Record<string, string | number>>;
 }
@@ -1541,6 +1541,15 @@ export class ExportModal {
         this.figureTheme = next;
         this.syncThemeButtons();
         this.updateFigureMetaLine();
+        const ctx = this.opts.getContext();
+        try {
+          const raw = ctx.captureRightCanvases(this.figureTheme);
+          this.cachedRightCanvases = Array.isArray(raw)
+            ? raw.filter((c): c is HTMLCanvasElement => Boolean(c && c.width > 0 && c.height > 0))
+            : [];
+        } catch {
+          this.cachedRightCanvases = [];
+        }
         this.drawPreviewFromCache();
       });
     });
@@ -2259,7 +2268,7 @@ export class ExportModal {
 
     let rightCanvases: HTMLCanvasElement[] = [];
     try {
-      const raw = ctx.captureRightCanvases();
+      const raw = ctx.captureRightCanvases(this.figureTheme);
       rightCanvases = Array.isArray(raw)
         ? raw.filter((c): c is HTMLCanvasElement => Boolean(c && c.width > 0 && c.height > 0))
         : [];
@@ -2519,8 +2528,6 @@ export class ExportModal {
     const plotH = bodyH - labelStripH - plotPad * 2;
 
     const validRight = rightCanvases.filter((c) => c.width > 0 && c.height > 0);
-    const invertForContrast =
-      (theme === 'light' && ctx.theme === 'dark') || (theme === 'dark' && ctx.theme === 'light');
 
     if (validRight.length === 0) {
       g.fillStyle = pal.inkMuted;
@@ -2536,7 +2543,6 @@ export class ExportModal {
         plotY,
         plotW,
         plotH,
-        invertForContrast,
         isLight ? '#ffffff' : '#07080b',
       );
       g.strokeStyle = pal.border;
@@ -2555,7 +2561,6 @@ export class ExportModal {
           cy,
           plotW,
           cellH,
-          invertForContrast,
           isLight ? '#ffffff' : '#07080b',
         );
         g.strokeStyle = pal.border;
@@ -2682,7 +2687,6 @@ export class ExportModal {
     y: number,
     w: number,
     h: number,
-    invertContrast: boolean,
     slotBg: string,
   ): void {
     g.fillStyle = slotBg;
@@ -2692,9 +2696,6 @@ export class ExportModal {
     g.beginPath();
     g.rect(x, y, w, h);
     g.clip();
-    if (invertContrast && 'filter' in g) {
-      g.filter = 'invert(1) hue-rotate(180deg) contrast(1.06)';
-    }
     this.drawImageContain(g, source, x, y, w, h);
     g.restore();
   }

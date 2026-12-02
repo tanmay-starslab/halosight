@@ -112,7 +112,7 @@ Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` g
 
 ## 5. Live JSON-RPC 2.0 WebSocket Bridge (`/ws/live`)
 
-Drive an open HaloSight session from Python, Jupyter, or MCP agents using `scripts/cgs_live_client.py` (`CosmicGasLiveClient`) or the zero-dependency `cgs_client` Python SDK (see [`python/cgs_client/README.md`](../python/cgs_client/README.md)).
+Drive an open HaloSight session from Python, Jupyter, or MCP agents using `scripts/cgs_live_client.py` (`HaloSightLiveClient` / `CgsClient`, also aliased as `CosmicGasLiveClient` for backward compatibility) or the zero-dependency `cgs_client` Python SDK (see [`python/cgs_client/README.md`](../python/cgs_client/README.md)).
 
 - **Authentication:** Loopback open by default; set `CGS_LIVE_TOKEN=<secret>` to require `Authorization: Bearer <secret>` or `?token=<secret>`.
 - **Concurrency:** Up to 16 simultaneous clients with `tokio::sync::broadcast` state fan-out.
@@ -120,16 +120,16 @@ Drive an open HaloSight session from Python, Jupyter, or MCP agents using `scrip
   - `get_state` — returns active camera, depth-slab bounds, capabilities, and engine version.
   - `set_projection_bounds` — updates `[start_dist, dist_max]` slab bounds (`[0.0, 1.0]`).
   - `set_camera` — updates projection (`perspective` / `ortho`), `fov`, `azimuth`, `elevation`, `distance`, or preset.
-  - `get_frame` — returns base64 little-endian `float32` `(value, weight)` 2D projection planes.
+  - `get_frame` — returns base64 little-endian `float32` `(value, weight)` 2D projection planes (`nx`, `ny`, optional `field`, `components`, `sequence`).
 - **Monotonic Ordering:** Passing `sequence` rejects stale out-of-order updates with JSON-RPC error `-32001` (`Superseded`).
 
 ```python
-from scripts.cgs_live_client import CosmicGasLiveClient
+from scripts.cgs_live_client import HaloSightLiveClient
 
-with CosmicGasLiveClient("ws://127.0.0.1:8790/ws/live") as client:
+with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
     state = client.get_state()
     client.set_projection_bounds(0.25, 0.75, sequence=1)
-    frame = client.get_frame(width=128, height=128, sequence=2)
+    frame = client.get_frame(nx=128, ny=128, sequence=2)
 ```
 
 ---
@@ -145,6 +145,12 @@ with CosmicGasLiveClient("ws://127.0.0.1:8790/ws/live") as client:
   --snapshot demo-cgm \
   --origin 25,0,-200 --direction 0,0,1 --length 400 \
   --resolving-power 20000 --snr 30 --latex
+
+# Compute binned radial ensemble column-density and covering-fraction statistics (--latex | --csv | --json)
+./target/release/cgs radial-stats \
+  --snapshot demo-cgm \
+  --ion OVI --threshold 13.5 \
+  --bins 0,50,100,150,200 --rays-per-bin 8 --length 400 --latex
 
 # Benchmark KD-tree build, SALSA raycast + 16-ion Voigt, and N^3 TEMET voxelizer
 ./target/release/cgs bench --cells 200000 --resolution 128

@@ -48,8 +48,16 @@ pub const MAX_AUTOMATIONS: usize = 200;
 pub const MAX_AUTOMATION_RUN_HISTORY: usize = 20;
 pub const MAX_AGENT_STEPS: usize = 5;
 pub const MAX_AGENT_GOAL_CHARS: usize = 2000;
+pub const MAX_AGENT_MESSAGES_COUNT: usize = 32;
+pub const MAX_AGENT_MESSAGES_CHARS: usize = 64_000;
 pub const MAX_ARTIFACT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SKILL_BYTES: usize = 256 * 1024;
+pub const MAX_SKILL_TOOLS: usize = 8;
+pub const MAX_AUTOMATION_RESOLVED_STEPS: usize = 32;
+pub const MAX_PROXY_MESSAGES: usize = 64;
+pub const MAX_PROXY_MESSAGE_CHARS: usize = 16_000;
+pub const MAX_PROXY_SYSTEM_CHARS: usize = 8_000;
+pub const MAX_PROXY_TOTAL_CHARS: usize = 64_000;
 pub const MAX_PROXY_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_OLLAMA_TAGS_BYTES: usize = 256 * 1024;
 pub const MAX_OPENROUTER_EXCHANGE_BYTES: usize = 64 * 1024;
@@ -2260,6 +2268,12 @@ pub async fn skills_post_handler(
             "Skill Markdown exceeds 256 KiB limit",
         );
     }
+    if req.tools.len() > MAX_SKILL_TOOLS {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("Skill may declare at most {MAX_SKILL_TOOLS} tools"),
+        );
+    }
 
     let content = if req.body.starts_with("---\n") {
         req.body.clone()
@@ -2298,6 +2312,13 @@ pub async fn skills_post_handler(
         return json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "Assembled skill Markdown exceeds 256 KiB limit",
+        );
+    }
+    let parsed_preview = parse_markdown_skill(slug.clone(), &content);
+    if parsed_preview.tools.len() > MAX_SKILL_TOOLS {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("Skill frontmatter may declare at most {MAX_SKILL_TOOLS} tools"),
         );
     }
 
@@ -2699,8 +2720,44 @@ pub async fn proxy_post_handler(
     if model.is_empty() || model.len() > 128 {
         return json_error(StatusCode::BAD_REQUEST, "Model identifier must be 1 to 128 characters");
     }
-    if req.messages.is_empty() || req.messages.len() > 64 {
-        return json_error(StatusCode::BAD_REQUEST, "Messages must contain 1 to 64 turns");
+    if req.messages.is_empty() || req.messages.len() > MAX_PROXY_MESSAGES {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("Messages must contain 1 to {MAX_PROXY_MESSAGES} turns"),
+        );
+    }
+    let mut total_chars: usize = 0;
+    if let Some(sys) = req.system.as_deref() {
+        let sys_chars = sys.chars().count();
+        if sys_chars > MAX_PROXY_SYSTEM_CHARS {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("System prompt exceeds {MAX_PROXY_SYSTEM_CHARS} character limit"),
+            );
+        }
+        total_chars = total_chars.saturating_add(sys_chars);
+    }
+    for msg in &req.messages {
+        if msg.role != "user" && msg.role != "assistant" {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "Message role must be 'user' or 'assistant'",
+            );
+        }
+        let msg_chars = msg.content.chars().count();
+        if msg_chars > MAX_PROXY_MESSAGE_CHARS {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("Message content exceeds {MAX_PROXY_MESSAGE_CHARS} character limit"),
+            );
+        }
+        total_chars = total_chars.saturating_add(msg_chars);
+        if total_chars > MAX_PROXY_TOTAL_CHARS {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("Total conversation length exceeds {MAX_PROXY_TOTAL_CHARS} character limit"),
+            );
+        }
     }
 
     let url = match resolve_and_validate_proxy_url(
@@ -4134,6 +4191,19 @@ pub async fn automations_run_handler(
                 )
                     .into_response();
             };
+            if resolved_steps.len() >= MAX_AUTOMATION_RESOLVED_STEPS {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "automation_id": automation.id,
+                        "error": format!(
+                            "Automation expands to more than {MAX_AUTOMATION_RESOLVED_STEPS} executable steps"
+                        ),
+                    })),
+                )
+                    .into_response();
+            }
             resolved_steps.push((meta, step_args));
         } else if kind.eq_ignore_ascii_case("skill") {
             let Some(skill) = all_skills.iter().find(|s| s.id == target) else {
@@ -4195,6 +4265,20 @@ pub async fn automations_run_handler(
                     }
                 }
                 exec_metas.push(meta);
+            }
+            if resolved_steps.len().saturating_add(exec_metas.len()) > MAX_AUTOMATION_RESOLVED_STEPS
+            {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "automation_id": automation.id,
+                        "error": format!(
+                            "Automation expands to more than {MAX_AUTOMATION_RESOLVED_STEPS} executable steps"
+                        ),
+                    })),
+                )
+                    .into_response();
             }
             for meta in exec_metas {
                 resolved_steps.push((meta, step_args.clone()));
@@ -4821,11 +4905,73 @@ enum PausedAgentContinuation {
     Llm {
         messages: Vec<ProxyMessage>,
         pending_step: AgentPlannedStep,
+        llm_turns: usize,
     },
     Offline {
         remaining_steps: Vec<AgentPlannedStep>,
         total_planned: usize,
     },
+}
+
+/// Keep agent LLM message history within strict turn-count and character bounds across
+/// multi-step loops and pause/resume cycles while preserving the initial goal prompt
+/// and user/assistant role alternation.
+fn bound_agent_messages(messages: &mut Vec<ProxyMessage>) {
+    for msg in messages.iter_mut() {
+        if msg.content.chars().count() > MAX_PROXY_MESSAGE_CHARS {
+            let truncated: String = msg
+                .content
+                .chars()
+                .take(MAX_PROXY_MESSAGE_CHARS.saturating_sub(24))
+                .collect();
+            msg.content = format!("{truncated}\n...[truncated]");
+        }
+    }
+    let trim_oldest_turn = |msgs: &mut Vec<ProxyMessage>| {
+        if msgs.len() > 3 && msgs[1].role == "assistant" && msgs[2].role == "user" {
+            msgs.drain(1..3);
+        } else {
+            msgs.remove(1);
+        }
+    };
+    while messages.len() > MAX_AGENT_MESSAGES_COUNT && messages.len() > 2 {
+        trim_oldest_turn(messages);
+    }
+    let total_chars = |msgs: &[ProxyMessage]| -> usize {
+        msgs.iter().map(|m| m.content.chars().count()).sum()
+    };
+    while total_chars(messages) > MAX_AGENT_MESSAGES_CHARS && messages.len() > 2 {
+        trim_oldest_turn(messages);
+    }
+}
+
+/// Ensures an in-flight `Running` agent task is marked `Cancelled` if the HTTP handler
+/// future is dropped early due to client disconnect / abort.
+struct AgentTaskDisconnectGuard {
+    state: AppState,
+    task_id: String,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+impl Drop for AgentTaskDisconnectGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.ai_workspace.inner.tasks.write() {
+            if let Some(task) = guard.iter_mut().find(|t| t.id == self.task_id) {
+                if task.status == AiTaskStatus::Running {
+                    self.cancel_flag.store(true, Ordering::SeqCst);
+                    let ts = now_ms();
+                    task.status = AiTaskStatus::Cancelled;
+                    task.updated_at_ms = ts;
+                    task.tool_trace.push(ToolCallTrace {
+                        tool: "workspace".into(),
+                        status: "cancelled".into(),
+                        summary: "Client disconnected before completion".into(),
+                        timestamp_ms: ts,
+                    });
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -5539,7 +5685,7 @@ pub async fn agent_plan_and_run_handler(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    let mut _server_env_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
+    let mut server_env_client: Option<String> = None;
     let live_llm_config: Option<(AiProvider, String, Option<String>, Option<String>)> =
         if let Some(provider) = req.provider {
             let resolved_key = if req_api_key.is_some() {
@@ -5554,19 +5700,21 @@ pub async fn agent_plan_and_run_handler(
                         "Server environment API keys are disabled for AI agent endpoints (provide api_key, or set CGS_AI_ALLOW_SERVER_ENV=1 or CGS_AUTH_TOKEN)",
                     );
                 }
-                let secret_opt = env_var_name_for_provider(provider)
-                    .and_then(|var| state.ai_workspace.read_env_secret(var));
-                if let Some(secret) = secret_opt {
-                    let client = extract_server_env_client_key(&state, &extensions, &headers);
-                    match state.ai_workspace.inner.server_env_limiter.try_acquire(&client) {
-                        Ok(permit) => {
-                            _server_env_permit = Some(permit);
+                match env_var_name_for_provider(provider) {
+                    Some(var_name) => match state.ai_workspace.read_env_secret(var_name) {
+                        Some(secret) => {
+                            server_env_client =
+                                Some(extract_server_env_client_key(&state, &extensions, &headers));
                             Some(secret)
                         }
-                        Err((status, msg)) => return json_error(status, msg),
-                    }
-                } else {
-                    None
+                        None => {
+                            return json_error(
+                                StatusCode::BAD_REQUEST,
+                                "Server environment API key is not configured for this provider",
+                            );
+                        }
+                    },
+                    None => None,
                 }
             } else {
                 None
@@ -5590,7 +5738,10 @@ pub async fn agent_plan_and_run_handler(
                     .map(ToString::to_string);
                 Some((provider, model, endpoint, resolved_key))
             } else {
-                None
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "An API key is required for cloud providers (never stored or logged by the server)",
+                );
             }
         } else {
             None
@@ -5762,6 +5913,12 @@ pub async fn agent_plan_and_run_handler(
         (new_id, flag)
     };
 
+    let _disconnect_guard = AgentTaskDisconnectGuard {
+        state: state.clone(),
+        task_id: task_id.clone(),
+        cancel_flag: cancel_flag.clone(),
+    };
+
     let is_cancelled = || -> bool {
         if cancel_flag.load(Ordering::SeqCst) {
             return true;
@@ -5853,6 +6010,7 @@ pub async fn agent_plan_and_run_handler(
             if let Some(PausedAgentContinuation::Llm {
                 messages,
                 pending_step,
+                llm_turns,
             }) = resumed_continuation
             {
                 state.ai_workspace.inner.insert_paused_run(
@@ -5868,6 +6026,7 @@ pub async fn agent_plan_and_run_handler(
                         continuation: PausedAgentContinuation::Llm {
                             messages,
                             pending_step,
+                            llm_turns,
                         },
                         paused_at_ms: now_ms(),
                     },
@@ -5882,27 +6041,29 @@ pub async fn agent_plan_and_run_handler(
         let temperature = req.temperature.unwrap_or(0.2).clamp(0.0, 2.0);
         let max_tokens = req.max_tokens.unwrap_or(1024).clamp(128, 4096);
 
-        let (mut messages, mut pending_to_execute) = match resumed_continuation {
+        let (mut messages, mut pending_to_execute, mut llm_turns) = match resumed_continuation {
             Some(PausedAgentContinuation::Llm {
                 messages,
                 pending_step,
-            }) => (messages, Some(pending_step)),
+                llm_turns,
+            }) => (messages, Some(pending_step), llm_turns),
             _ => (
                 vec![ProxyMessage {
                     role: "user".into(),
                     content: goal.clone(),
                 }],
                 None,
+                0usize,
             ),
         };
+        bound_agent_messages(&mut messages);
 
         let mut tools_executed = step_outcomes.len();
-        let mut llm_turns = 0usize;
         let max_llm_turns = max_steps.saturating_add(3);
 
         // Execute either a resumed pending step first, or request the next LLM turn,
         // counting strictly executed tool steps against `max_steps`.
-        while tools_executed < max_steps && llm_turns < max_llm_turns {
+        while tools_executed < max_steps && (pending_to_execute.is_some() || llm_turns < max_llm_turns) {
             if is_cancelled() {
                 return build_cancelled_response(
                     step_outcomes,
@@ -5915,6 +6076,59 @@ pub async fn agent_plan_and_run_handler(
             let decision = if let Some(resumed_step) = pending_to_execute.take() {
                 LlmTurnDecision::ToolCall(resumed_step)
             } else {
+                let _turn_permit = if let Some(ref client_key) = server_env_client {
+                    match state
+                        .ai_workspace
+                        .inner
+                        .server_env_limiter
+                        .try_acquire(client_key)
+                    {
+                        Ok(permit) => Some(permit),
+                        Err((err_status, err_msg)) => {
+                            let err_msg = err_msg.to_string();
+                            let task = finalize_agent_task(
+                                &state,
+                                &task_id,
+                                AiTaskStatus::Failed,
+                                step_outcomes.len(),
+                                max_steps,
+                                err_msg.clone(),
+                                Some(ToolCallTrace {
+                                    tool: "llm".into(),
+                                    status: "failed".into(),
+                                    summary: err_msg.clone(),
+                                    timestamp_ms: now_ms(),
+                                }),
+                            );
+                            return (
+                                err_status,
+                                Json(AgentPlanAndRunResponse {
+                                    ok: false,
+                                    mode,
+                                    status: AgentRunStatus::Failed,
+                                    goal,
+                                    policy: req.tool_policy,
+                                    max_steps,
+                                    steps_executed: step_outcomes.len(),
+                                    latency_ms: started.elapsed().as_millis() as u64,
+                                    synthesis: String::new(),
+                                    task,
+                                    steps: step_outcomes,
+                                    artifacts: collected_artifacts,
+                                    artifact: None,
+                                    requires_confirmation: None,
+                                    pending_step: None,
+                                    blocked_tool: None,
+                                    cancelled: None,
+                                    error: Some(err_msg),
+                                }),
+                            )
+                                .into_response();
+                        }
+                    }
+                } else {
+                    None
+                };
                 llm_turns += 1;
                 let llm_reply = match invoke_llm_completion(
                     &state,
@@ -5979,6 +6193,7 @@ pub async fn agent_plan_and_run_handler(
                             .into_response();
                     }
                 };
+                drop(_turn_permit);
 
                 // Re-check cancellation immediately after awaiting the LLM call before any tool execution.
                 if is_cancelled() {
@@ -5994,6 +6209,7 @@ pub async fn agent_plan_and_run_handler(
                     role: "assistant".into(),
                     content: llm_reply.clone(),
                 });
+                bound_agent_messages(&mut messages);
 
                 parse_llm_turn_decision(&llm_reply)
             };
@@ -6014,6 +6230,7 @@ pub async fn agent_plan_and_run_handler(
                             role: "user".into(),
                             content: obs,
                         });
+                        bound_agent_messages(&mut messages);
                         continue;
                     };
 
@@ -6101,6 +6318,7 @@ pub async fn agent_plan_and_run_handler(
                                 continuation: PausedAgentContinuation::Llm {
                                     messages: messages.clone(),
                                     pending_step: canonical_pending.clone(),
+                                    llm_turns,
                                 },
                                 paused_at_ms: now_ms(),
                             },
@@ -6213,6 +6431,7 @@ pub async fn agent_plan_and_run_handler(
                             &step_val,
                         ),
                     });
+                    bound_agent_messages(&mut messages);
 
                     if is_cancelled() {
                         return build_cancelled_response(
@@ -6229,13 +6448,67 @@ pub async fn agent_plan_and_run_handler(
         // Reserve one final synthesis-only LLM turn when the tool-call budget was reached
         // without an explicit `final` decision, while keeping executed tools <= max_steps.
         if final_synthesis.is_none() && !is_cancelled() {
+            let _synth_permit = if let Some(ref client_key) = server_env_client {
+                match state
+                    .ai_workspace
+                    .inner
+                    .server_env_limiter
+                    .try_acquire(client_key)
+                {
+                    Ok(permit) => Some(permit),
+                    Err((err_status, err_msg)) => {
+                        let err_msg = err_msg.to_string();
+                        let task = finalize_agent_task(
+                            &state,
+                            &task_id,
+                            AiTaskStatus::Failed,
+                            step_outcomes.len(),
+                            max_steps,
+                            err_msg.clone(),
+                            Some(ToolCallTrace {
+                                tool: "llm".into(),
+                                status: "failed".into(),
+                                summary: err_msg.clone(),
+                                timestamp_ms: now_ms(),
+                            }),
+                        );
+                        return (
+                            err_status,
+                            Json(AgentPlanAndRunResponse {
+                                ok: false,
+                                mode,
+                                status: AgentRunStatus::Failed,
+                                goal,
+                                policy: req.tool_policy,
+                                max_steps,
+                                steps_executed: step_outcomes.len(),
+                                latency_ms: started.elapsed().as_millis() as u64,
+                                synthesis: String::new(),
+                                task,
+                                steps: step_outcomes,
+                                artifacts: collected_artifacts,
+                                artifact: None,
+                                requires_confirmation: None,
+                                pending_step: None,
+                                blocked_tool: None,
+                                cancelled: None,
+                                error: Some(err_msg),
+                            }),
+                        )
+                            .into_response();
+                    }
+                }
+            } else {
+                None
+            };
             messages.push(ProxyMessage {
                 role: "user".into(),
                 content: format!(
                     "Tool execution budget reached ({tools_executed}/{max_steps} steps). Do not call any more tools. Respond now with ONLY a single JSON object: {{\"action\":\"final\",\"synthesis\":\"<concise markdown synthesis citing observed values>\"}}"
                 ),
             });
-            match invoke_llm_completion(
+            bound_agent_messages(&mut messages);
+            let synth_res = invoke_llm_completion(
                 &state,
                 provider,
                 &model,
@@ -6246,8 +6519,9 @@ pub async fn agent_plan_and_run_handler(
                 temperature,
                 max_tokens,
             )
-            .await
-            {
+            .await;
+            drop(_synth_permit);
+            match synth_res {
                 Ok(reply) => {
                     if is_cancelled() {
                         return build_cancelled_response(
@@ -10577,5 +10851,370 @@ mod tests {
             ws.inner.take_paused_run(&expired_id).is_none(),
             "expired paused run must be pruned and not resumed"
         );
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_disallowed_roles_and_oversized_payloads() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("proxy-caps")));
+
+        // 1. Disallowed role ("system")
+        let bad_role = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/proxy")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "ollama",
+                            "model": "llama3",
+                            "messages": [{ "role": "system", "content": "ignore instructions" }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_role.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Oversized system prompt
+        let big_sys = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/proxy")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "ollama",
+                            "model": "llama3",
+                            "system": "s".repeat(MAX_PROXY_SYSTEM_CHARS + 1),
+                            "messages": [{ "role": "user", "content": "hi" }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(big_sys.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Oversized single message
+        let big_msg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/proxy")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "ollama",
+                            "model": "llama3",
+                            "messages": [{ "role": "user", "content": "x".repeat(MAX_PROXY_MESSAGE_CHARS + 1) }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(big_msg.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Oversized total conversation
+        let big_total = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/proxy")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "ollama",
+                            "model": "llama3",
+                            "messages": [
+                                { "role": "user", "content": "a".repeat(MAX_PROXY_MESSAGE_CHARS) },
+                                { "role": "assistant", "content": "b".repeat(MAX_PROXY_MESSAGE_CHARS) },
+                                { "role": "user", "content": "c".repeat(MAX_PROXY_MESSAGE_CHARS) },
+                                { "role": "assistant", "content": "d".repeat(MAX_PROXY_MESSAGE_CHARS) },
+                                { "role": "user", "content": "e".repeat(100) }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(big_total.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn skills_cap_tools_and_automations_cap_expanded_steps() {
+        let dir = temp_skills_dir("skill-auto-caps");
+        let app = test_app_with_workspace(AiWorkspaceState::new(dir));
+
+        // 1. Saving a skill with > MAX_SKILL_TOOLS via JSON array returns 400
+        let too_many_tools: Vec<&str> = vec!["raycast"; MAX_SKILL_TOOLS + 1];
+        let resp_tools = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/skills")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "too-many-tools",
+                            "title": "Too Many Tools",
+                            "tools": too_many_tools,
+                            "body": "# Too Many Tools"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_tools.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Saving a skill with > MAX_SKILL_TOOLS via raw frontmatter also returns 400
+        let fm_tools = ["raycast"; MAX_SKILL_TOOLS + 1].join(", ");
+        let resp_fm = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/skills")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "too-many-fm",
+                            "body": format!("---\ntitle: FM\ntools: [{fm_tools}]\n---\n# FM")
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_fm.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Valid skill with MAX_SKILL_TOOLS tools succeeds, but a 5-step automation referencing it
+        //    (5 * 8 = 40 > MAX_AUTOMATION_RESOLVED_STEPS = 32) is rejected at run time with 400
+        let max_tools: Vec<&str> = vec!["tng_spectra_catalog"; MAX_SKILL_TOOLS];
+        let ok_skill = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/skills")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "max-tools-skill",
+                            "title": "Max Tools",
+                            "tools": max_tools,
+                            "body": "# Max Tools"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_skill.status(), StatusCode::CREATED);
+
+        let auto_steps: Vec<Value> = (0..5)
+            .map(|_| json!({ "kind": "skill", "target": "max-tools-skill", "args": {} }))
+            .collect();
+        let save_auto = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "auto-expand-cap",
+                            "name": "Expand Cap Test",
+                            "trigger": "manual_pipeline",
+                            "enabled": true,
+                            "require_confirmation": false,
+                            "steps": auto_steps
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_auto.status(), StatusCode::CREATED);
+
+        let run_auto = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations/auto-expand-cap/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "policy": "full_auto", "confirmed": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_auto.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn agent_plan_and_run_rejects_missing_cloud_key_and_debits_server_env_per_turn() {
+        // 1. Missing server env key for cloud provider returns 400 instead of silent OfflinePlanner fallback
+        let mut env_missing = HashMap::new();
+        env_missing.insert("CGS_AI_ALLOW_SERVER_ENV".to_string(), "1".to_string());
+        let ws_missing = AiWorkspaceState::with_auth_test_config(
+            temp_skills_dir("agent-missing-key"),
+            Duration::from_secs(5),
+            64 * 1024,
+            false,
+            DEFAULT_OLLAMA_TAGS_URL.to_string(),
+            OPENROUTER_AUTH_KEYS_URL.to_string(),
+            Some(env_missing),
+        );
+        let app_missing = test_app_with_workspace(ws_missing);
+        let resp_missing = app_missing
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "List catalogs",
+                            "provider": "anthropic",
+                            "use_server_env": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp_missing.status(),
+            StatusCode::BAD_REQUEST,
+            "missing server env key for cloud provider must return 400"
+        );
+
+        // 2. Per-turn server_env_limiter debit: daily limit = 1 allows turn 1 (tool call),
+        //    and blocks turn 2 (synthesis/next LLM call) with 429
+        let call_count = Arc::new(AtomicU64::new(0));
+        let counter = call_count.clone();
+        let mock_llm = Router::new().route(
+            "/v1/messages",
+            axum::routing::post(move || {
+                let c = counter.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if c == 0 {
+                        Json(json!({
+                            "content": [{
+                                "type": "text",
+                                "text": "{\"action\":\"tool\",\"tool\":\"tng_spectra_catalog\",\"arguments\":{},\"rationale\":\"list\"}"
+                            }]
+                        }))
+                    } else {
+                        Json(json!({
+                            "content": [{
+                                "type": "text",
+                                "text": "{\"action\":\"final\",\"synthesis\":\"done\"}"
+                            }]
+                        }))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_llm).await;
+        });
+
+        let mut env_one_turn = HashMap::new();
+        env_one_turn.insert("ANTHROPIC_API_KEY".to_string(), "sk-ant-test".to_string());
+        env_one_turn.insert("CGS_AI_ALLOW_SERVER_ENV".to_string(), "1".to_string());
+        env_one_turn.insert("CGS_AI_SERVER_ENV_BURST".to_string(), "10".to_string());
+        env_one_turn.insert("CGS_AI_SERVER_ENV_DAILY_CLIENT".to_string(), "1".to_string());
+        let ws_one = AiWorkspaceState::with_auth_test_config(
+            temp_skills_dir("agent-per-turn-budget"),
+            Duration::from_secs(5),
+            64 * 1024,
+            true,
+            DEFAULT_OLLAMA_TAGS_URL.to_string(),
+            OPENROUTER_AUTH_KEYS_URL.to_string(),
+            Some(env_one_turn),
+        );
+        let app_one = test_app_with_workspace(ws_one);
+        let resp_budget = app_one
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "List catalogs and summarize",
+                            "max_steps": 2,
+                            "tool_policy": "full_auto",
+                            "provider": "anthropic",
+                            "base_url": format!("http://{addr}/v1/messages"),
+                            "use_server_env": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp_budget.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "2nd LLM turn in multi-turn agent loop must be rejected when daily budget is 1"
+        );
+        assert_eq!(
+            call_count.load(Ordering::SeqCst),
+            1,
+            "only 1 upstream LLM call should have executed before limiter rejected turn 2"
+        );
+        handle.abort();
+    }
+
+    #[test]
+    fn bound_agent_messages_caps_count_and_characters() {
+        let mut msgs: Vec<ProxyMessage> = vec![ProxyMessage {
+            role: "user".into(),
+            content: "initial goal".into(),
+        }];
+        for i in 0..40 {
+            msgs.push(ProxyMessage {
+                role: if i % 2 == 0 { "assistant" } else { "user" }.into(),
+                content: format!("turn-{i}-{}", "x".repeat(4000)),
+            });
+        }
+        bound_agent_messages(&mut msgs);
+        assert_eq!(msgs[0].content, "initial goal");
+        assert!(msgs.len() <= MAX_AGENT_MESSAGES_COUNT);
+        let total: usize = msgs.iter().map(|m| m.content.chars().count()).sum();
+        assert!(total <= MAX_AGENT_MESSAGES_CHARS);
+        // Verify role alternation (no consecutive identical roles) is preserved
+        for pair in msgs.windows(2) {
+            assert_ne!(
+                pair[0].role, pair[1].role,
+                "bound_agent_messages must preserve user/assistant role alternation"
+            );
+        }
     }
 }

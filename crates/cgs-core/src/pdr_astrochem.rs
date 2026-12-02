@@ -1126,9 +1126,22 @@ pub fn solve_lvg_co_sled(
             t_k
         };
 
-        let j_ex = radiation_temp_k(nu, t_ex);
         let j_bg = radiation_temp_k(nu, t_cmb);
-        let t_r = ((j_ex - j_bg) * (1.0 - (-tau).exp())).max(0.0);
+        let one_minus_exp = -(-tau).exp_m1();
+        // Exact radiative-transfer brightness temperature T_R = (J_nu(T_ex) - J_nu(T_CMB)) * (1 - exp(-tau)),
+        // using J_nu(T_ex) = (h*nu/k_B) / (ratio - 1) so suprathermal population inversions (ratio < 1, tau < 0)
+        // yield strictly positive maser-amplified emission and smoothly approach the optically thin limit at tau -> 0.
+        let t_r = if (ratio - 1.0).abs() > 1.0e-6 {
+            let j_ex = t_nu / (ratio - 1.0);
+            ((j_ex - j_bg) * one_minus_exp).max(0.0)
+        } else {
+            let phi_tau = if tau.abs() > 1.0e-7 {
+                one_minus_exp / tau
+            } else {
+                1.0 - 0.5 * tau + (tau * tau) / 6.0
+            };
+            (t_nu * coeff * pops[u] * phi_tau - j_bg * one_minus_exp).max(0.0)
+        };
 
         // Integrated intensity I_CO in W m^-2 sr^-1:
         // I_cgs = (2 k_B nu^3 / c^3) * T_R * dv_cms * gauss_factor [erg s^-1 cm^-2 sr^-1]
@@ -2480,5 +2493,55 @@ mod tests {
         let sled_nan = solve_lvg_co_sled(f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
         assert_eq!(sled_nan.len(), CO_N_TRANSITIONS);
         assert!(sled_nan.iter().all(|t| t.t_ex_k.is_finite() && t.intensity_w_m2_sr.is_finite()));
+    }
+
+    #[test]
+    fn test_lvg_co_sled_population_inversion_smooth_and_positive() {
+        // Warm PDR conditions where CO(1-0) exhibits mild suprathermal population inversion (tau < 0)
+        let sled = solve_lvg_co_sled(1.0e4, 100.0, 1.0e17, 3.0, 2.725);
+        let co10 = &sled[0];
+        assert!(
+            co10.tau < 0.0,
+            "Expected mild CO(1-0) population inversion (tau < 0), got tau={}",
+            co10.tau
+        );
+        assert!(
+            co10.t_r_k > 10.0 && co10.t_r_k < 30.0,
+            "Inverted CO(1-0) must produce positive T_R ~ 14.9 K (not 0 K), got {:.3} K",
+            co10.t_r_k
+        );
+        assert!(
+            co10.intensity_w_m2_sr > 1.0e-12,
+            "Inverted CO(1-0) intensity must not collapse to 1e-22 floor, got {:.3e}",
+            co10.intensity_w_m2_sr
+        );
+        for tr in &sled {
+            assert!(
+                tr.flux_norm_to_10.is_finite() && tr.flux_norm_to_10 < 1.0e4,
+                "{} SLED ratio normalized to CO(1-0) blew up: {:.3e}",
+                tr.label,
+                tr.flux_norm_to_10
+            );
+        }
+
+        // Sweep density across tau = 0 to confirm smooth continuity without zero-flux collapse
+        let mut prev_i = 0.0_f64;
+        for log_n in [2.5_f64, 3.0, 3.5, 4.0, 4.5, 5.0] {
+            let s = solve_lvg_co_sled(10.0_f64.powf(log_n), 100.0, 1.0e17, 3.0, 2.725);
+            let i10 = s[0].intensity_w_m2_sr;
+            assert!(
+                i10 > 1.0e-12 && i10.is_finite(),
+                "CO(1-0) intensity collapsed at log10(n_H2)={log_n}: {i10:.3e} (tau={:.4})",
+                s[0].tau
+            );
+            if prev_i > 0.0 {
+                let ratio = i10 / prev_i;
+                assert!(
+                    (0.1..=10.0).contains(&ratio),
+                    "Discontinuous jump in CO(1-0) across tau=0 at log10(n_H2)={log_n}: ratio={ratio:.3}"
+                );
+            }
+            prev_i = i10;
+        }
     }
 }

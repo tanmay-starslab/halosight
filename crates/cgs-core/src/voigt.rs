@@ -1265,11 +1265,16 @@ fn convolve_lsf_direct(flux: &[f64], sigma_pix: f64) -> Vec<f64> {
     out
 }
 
+thread_local! {
+    static COARSE_LSF_SCRATCH: std::cell::RefCell<(Vec<f64>, Vec<f64>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
 /// Precomputed LSF convolution plan for repeated forward-model evaluations inside Voigt fitters.
 ///
-/// Precomputes either a tabulated HST/COS kernel (`CosLsf::kernel`) or a Gaussian kernel once
-/// per fit so every trial evaluation and Jacobian finite-difference step performs zero kernel
-/// heap allocations.
+/// Precomputes either a tabulated HST/COS kernel (`CosLsf::kernel`), a direct Gaussian kernel,
+/// or a coarse-grid Gaussian kernel once per fit so every trial evaluation and Jacobian
+/// finite-difference step performs zero kernel rebuilds and zero per-call heap allocations.
 #[derive(Debug, Clone)]
 pub(crate) enum LsfPlan {
     None,
@@ -1282,8 +1287,13 @@ pub(crate) enum LsfPlan {
         dv: f64,
         lambda_a: f64,
     },
-    /// Coarse-grid Gaussian LSF when `sigma_pix > MAX_LSF_PIXELS_PER_SIGMA`.
-    Coarse { dv: f64, resolving_power: f64 },
+    /// Precomputed coarse-grid Gaussian LSF when `sigma_pix > MAX_LSF_PIXELS_PER_SIGMA`.
+    Coarse {
+        m: usize,
+        step: f64,
+        kernel: Vec<f64>,
+        radius: usize,
+    },
 }
 
 impl LsfPlan {
@@ -1317,10 +1327,20 @@ impl LsfPlan {
                 if sigma_pix < 0.15 {
                     return Self::None;
                 } else if sigma_pix > MAX_LSF_PIXELS_PER_SIGMA {
-                    return Self::Coarse {
-                        dv,
-                        resolving_power: r,
-                    };
+                    let stride = (sigma_pix / MAX_LSF_PIXELS_PER_SIGMA).ceil() as usize;
+                    let m = ((n - 1) as f64 / stride as f64).ceil() as usize + 1;
+                    if m >= 3 && m < n {
+                        let step = (n - 1) as f64 / (m - 1) as f64;
+                        let (kernel, radius) = build_gaussian_lsf_kernel(m, sigma_pix / step);
+                        return Self::Coarse {
+                            m,
+                            step,
+                            kernel,
+                            radius,
+                        };
+                    }
+                    let (kernel, radius) = build_gaussian_lsf_kernel(n, sigma_pix);
+                    return Self::Direct { kernel, radius };
                 } else {
                     let (kernel, radius) = build_gaussian_lsf_kernel(n, sigma_pix);
                     return Self::Direct { kernel, radius };
@@ -1330,7 +1350,8 @@ impl LsfPlan {
         Self::None
     }
 
-    /// Convolve `flux` into `out` using the precomputed plan (zero allocations for `None`/`Direct`).
+    /// Convolve `flux` into `out` using the precomputed plan (zero per-call heap allocations
+    /// across `None`, `Direct`, cached `CosFft`, and `Coarse`).
     #[inline]
     pub(crate) fn convolve_into(&self, flux: &[f64], out: &mut [f64]) {
         match self {
@@ -1339,15 +1360,40 @@ impl LsfPlan {
                 convolve_lsf_with_kernel_into(flux, kernel, *radius, out);
             }
             Self::CosFft { lsf, dv, lambda_a } => {
-                let conv = lsf.convolve(flux, *dv, *lambda_a);
-                out.copy_from_slice(&conv);
+                lsf.convolve_into(flux, *dv, *lambda_a, out);
             }
             Self::Coarse {
-                dv,
-                resolving_power,
+                m,
+                step,
+                kernel,
+                radius,
             } => {
-                let conv = convolve_lsf(flux, *dv, *resolving_power);
-                out.copy_from_slice(&conv);
+                let n = flux.len();
+                let m = *m;
+                let step = *step;
+                COARSE_LSF_SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    let (coarse, coarse_lsf) = &mut *scratch;
+                    coarse.resize(m, 0.0);
+                    coarse_lsf.resize(m, 0.0);
+                    for (j, slot) in coarse.iter_mut().enumerate().take(m) {
+                        let lo = ((j as f64 - 0.5) * step).ceil().max(0.0) as usize;
+                        let hi = ((j as f64 + 0.5) * step).floor().min((n - 1) as f64) as usize;
+                        *slot = if lo <= hi {
+                            flux[lo..=hi].iter().sum::<f64>() / (hi - lo + 1) as f64
+                        } else {
+                            flux[((j as f64) * step).round().clamp(0.0, (n - 1) as f64) as usize]
+                        };
+                    }
+                    convolve_lsf_with_kernel_into(&coarse[..m], kernel, *radius, &mut coarse_lsf[..m]);
+                    let inv_step = 1.0 / step;
+                    for (i, slot) in out.iter_mut().enumerate().take(n) {
+                        let t = (i as f64) * inv_step;
+                        let j0 = (t.floor() as usize).min(m - 2);
+                        let frac = (t - j0 as f64).clamp(0.0, 1.0);
+                        *slot = coarse_lsf[j0] * (1.0 - frac) + coarse_lsf[j0 + 1] * frac;
+                    }
+                });
             }
         }
     }
@@ -3294,6 +3340,35 @@ mod tests {
             let expected = faddeeva_voigt_h(1.0e160, x);
             assert!(batch_a[k].is_finite() && batch_a[k] > 0.0);
             assert_eq!(batch_a[k], expected);
+        }
+    }
+
+    #[test]
+    fn test_lsf_plan_coarse_matches_convolve_lsf_parity() {
+        let n = 1024usize;
+        let dv = 2.0;
+        let r = 1500.0; // sigma_pix ~ 42.4 > MAX_LSF_PIXELS_PER_SIGMA (32)
+        let flux: Vec<f64> = (0..n)
+            .map(|i| {
+                let x = (i as f64 - 512.0) / 18.0;
+                1.0 - 0.75 * (-0.5 * x * x).exp()
+            })
+            .collect();
+        let plan = LsfPlan::build(n, dv, 1215.67, Some(r), None);
+        assert!(
+            matches!(plan, LsfPlan::Coarse { .. }),
+            "expected LsfPlan::Coarse for R={r}, dv={dv}"
+        );
+        let expected = convolve_lsf(&flux, dv, r);
+        let mut got = vec![0.0; n];
+        plan.convolve_into(&flux, &mut got);
+        for i in 0..n {
+            assert!(
+                (got[i] - expected[i]).abs() <= 1e-13,
+                "Coarse LsfPlan mismatch at i={i}: got={} vs expected={}",
+                got[i],
+                expected[i]
+            );
         }
     }
 }
