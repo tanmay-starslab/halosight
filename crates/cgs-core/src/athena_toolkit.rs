@@ -1260,6 +1260,25 @@ fn simulate_1d(cfg: &AthenaRunRequest) -> (Vec<Profile1DSample>, ConservationDia
     (profile, diag)
 }
 
+/// Reusable flux buffers for Dedner GLM divergence cleaning in 2D MHD simulations.
+struct GlmScratch {
+    f_bx: Vec<f64>,
+    f_psi_x: Vec<f64>,
+    f_by: Vec<f64>,
+    f_psi_y: Vec<f64>,
+}
+
+impl GlmScratch {
+    fn new(n: usize) -> Self {
+        Self {
+            f_bx: vec![0.0_f64; n],
+            f_psi_x: vec![0.0_f64; n],
+            f_by: vec![0.0_f64; n],
+            f_psi_y: vec![0.0_f64; n],
+        }
+    }
+}
+
 /// Dedner et al. (2002) hyperbolic/parabolic GLM divergence-cleaning operator on a
 /// periodic 2D grid. Transports `div(B)` errors at speed `ch` via the exact linear
 /// Riemann fluxes for `(Bx, By, psi)` and applies exponential parabolic damping to `psi`.
@@ -1267,6 +1286,7 @@ fn simulate_1d(cfg: &AthenaRunRequest) -> (Vec<Profile1DSample>, ConservationDia
 fn glm_clean_div_b_2d(
     grid: &mut [Cons],
     psi: &mut [f64],
+    scratch: &mut GlmScratch,
     nx: usize,
     ny: usize,
     dx: f64,
@@ -1275,7 +1295,7 @@ fn glm_clean_div_b_2d(
     ch: f64,
     gamma: f64,
 ) {
-    if !(ch.is_finite() && ch > 1.0e-12 && dt > 0.0) {
+    if !(ch.is_finite() && ch > 1.0e-12 && dt > 0.0) || nx == 0 || ny == 0 {
         return;
     }
     let has_field = grid
@@ -1286,84 +1306,105 @@ fn glm_clean_div_b_2d(
         return;
     }
 
-    let n = nx * ny;
-    let mut f_bx = vec![0.0_f64; n];
-    let mut f_psi_x = vec![0.0_f64; n];
-    let mut f_by = vec![0.0_f64; n];
-    let mut f_psi_y = vec![0.0_f64; n];
+    let half_ch = 0.5 * ch;
+    let half_ch2 = 0.5 * ch * ch;
 
-    let inv_ch = 1.0 / ch;
-    let ch2 = ch * ch;
+    let grid_ref: &[Cons] = grid;
+    let psi_ref: &[f64] = psi;
 
-    for j in 0..ny {
-        let jp = (j + 1) % ny;
-        for i in 0..nx {
-            let ip = (i + 1) % nx;
-            let idx = j * nx + i;
-            let idx_r = j * nx + ip;
-            let idx_t = jp * nx + i;
+    // Pass 1: parallel row-wise X and Y GLM Riemann fluxes without inner-loop modulo
+    scratch
+        .f_bx
+        .par_chunks_mut(nx)
+        .zip(scratch.f_psi_x.par_chunks_mut(nx))
+        .zip(scratch.f_by.par_chunks_mut(nx))
+        .zip(scratch.f_psi_y.par_chunks_mut(nx))
+        .enumerate()
+        .for_each(|(j, (((f_bx_row, f_psi_x_row), f_by_row), f_psi_y_row))| {
+            let jp = if j + 1 == ny { 0 } else { j + 1 };
+            let row_g = &grid_ref[j * nx..(j + 1) * nx];
+            let row_g_t = &grid_ref[jp * nx..(jp + 1) * nx];
+            let row_p = &psi_ref[j * nx..(j + 1) * nx];
+            let row_p_t = &psi_ref[jp * nx..(jp + 1) * nx];
 
-            // X-interface (i + 1/2, j)
-            let bx_l = grid[idx].bx;
-            let bx_r = grid[idx_r].bx;
-            let psi_l = psi[idx];
-            let psi_r = psi[idx_r];
-            let psi_mx = 0.5 * (psi_l + psi_r) - 0.5 * ch * (bx_r - bx_l);
-            let bx_m = 0.5 * (bx_l + bx_r) - 0.5 * inv_ch * (psi_r - psi_l);
-            f_bx[idx] = psi_mx;
-            f_psi_x[idx] = ch2 * bx_m;
+            let last = nx - 1;
+            for i in 0..last {
+                let bx_l = row_g[i].bx;
+                let bx_r = row_g[i + 1].bx;
+                let psi_l = row_p[i];
+                let psi_r = row_p[i + 1];
+                f_bx_row[i] = 0.5 * (psi_l + psi_r) - half_ch * (bx_r - bx_l);
+                f_psi_x_row[i] = half_ch2 * (bx_l + bx_r) - half_ch * (psi_r - psi_l);
+            }
+            {
+                let bx_l = row_g[last].bx;
+                let bx_r = row_g[0].bx;
+                let psi_l = row_p[last];
+                let psi_r = row_p[0];
+                f_bx_row[last] = 0.5 * (psi_l + psi_r) - half_ch * (bx_r - bx_l);
+                f_psi_x_row[last] = half_ch2 * (bx_l + bx_r) - half_ch * (psi_r - psi_l);
+            }
 
-            // Y-interface (i, j + 1/2)
-            let by_b = grid[idx].by;
-            let by_t = grid[idx_t].by;
-            let psi_b = psi[idx];
-            let psi_t = psi[idx_t];
-            let psi_my = 0.5 * (psi_b + psi_t) - 0.5 * ch * (by_t - by_b);
-            let by_m = 0.5 * (by_b + by_t) - 0.5 * inv_ch * (psi_t - psi_b);
-            f_by[idx] = psi_my;
-            f_psi_y[idx] = ch2 * by_m;
-        }
-    }
+            for i in 0..nx {
+                let by_b = row_g[i].by;
+                let by_t = row_g_t[i].by;
+                let psi_b = row_p[i];
+                let psi_t = row_p_t[i];
+                f_by_row[i] = 0.5 * (psi_b + psi_t) - half_ch * (by_t - by_b);
+                f_psi_y_row[i] = half_ch2 * (by_b + by_t) - half_ch * (psi_t - psi_b);
+            }
+        });
 
     let dtdx = dt / dx;
     let dtdy = dt / dy;
     // Dedner parabolic damping factor: exp(-alpha_p * ch * dt / min(dx, dy))
     let damp = (-0.2 * ch * dt / dx.min(dy)).exp();
 
-    for j in 0..ny {
-        let jm = (j + ny - 1) % ny;
-        for i in 0..nx {
-            let im = (i + nx - 1) % nx;
-            let idx = j * nx + i;
-            let idx_l = j * nx + im;
-            let idx_b = jm * nx + i;
+    let f_bx_ref: &[f64] = &scratch.f_bx;
+    let f_psi_x_ref: &[f64] = &scratch.f_psi_x;
+    let f_by_ref: &[f64] = &scratch.f_by;
+    let f_psi_y_ref: &[f64] = &scratch.f_psi_y;
 
-            let me_old = 0.5
-                * (grid[idx].bx * grid[idx].bx
-                    + grid[idx].by * grid[idx].by
-                    + grid[idx].bz * grid[idx].bz);
-            grid[idx].bx -= dtdx * (f_bx[idx] - f_bx[idx_l]);
-            grid[idx].by -= dtdy * (f_by[idx] - f_by[idx_b]);
-            let me_new = 0.5
-                * (grid[idx].bx * grid[idx].bx
-                    + grid[idx].by * grid[idx].by
-                    + grid[idx].bz * grid[idx].bz);
-            // Extended GLM (Dedner et al. 2002 Eq. 38): update total energy by the
-            // magnetic-energy change so divergence cleaning preserves thermal pressure
-            // instead of spuriously heating/cooling gas or tripping the energy floor.
-            grid[idx].e += me_new - me_old;
+    // Pass 2: parallel row-wise conservative (Bx, By, E, psi) update without inner-loop modulo
+    grid.par_chunks_mut(nx)
+        .zip(psi.par_chunks_mut(nx))
+        .enumerate()
+        .for_each(|(j, (row_g, row_p))| {
+            let jm = if j == 0 { ny - 1 } else { j - 1 };
+            let fbx_row = &f_bx_ref[j * nx..(j + 1) * nx];
+            let fpx_row = &f_psi_x_ref[j * nx..(j + 1) * nx];
+            let fby_row = &f_by_ref[j * nx..(j + 1) * nx];
+            let fby_b = &f_by_ref[jm * nx..(jm + 1) * nx];
+            let fpy_row = &f_psi_y_ref[j * nx..(j + 1) * nx];
+            let fpy_b = &f_psi_y_ref[jm * nx..(jm + 1) * nx];
 
-            let psi_next = psi[idx]
-                - dtdx * (f_psi_x[idx] - f_psi_x[idx_l])
-                - dtdy * (f_psi_y[idx] - f_psi_y[idx_b]);
-            psi[idx] = if psi_next.is_finite() {
-                psi_next * damp
-            } else {
-                0.0
+            let mut update_cell = |i: usize, im: usize| {
+                let cell = &mut row_g[i];
+                let me_old = 0.5 * (cell.bx * cell.bx + cell.by * cell.by + cell.bz * cell.bz);
+                cell.bx -= dtdx * (fbx_row[i] - fbx_row[im]);
+                cell.by -= dtdy * (fby_row[i] - fby_b[i]);
+                let me_new = 0.5 * (cell.bx * cell.bx + cell.by * cell.by + cell.bz * cell.bz);
+                // Extended GLM (Dedner et al. 2002 Eq. 38): update total energy by the
+                // magnetic-energy change so divergence cleaning preserves thermal pressure
+                // instead of spuriously heating/cooling gas or tripping the energy floor.
+                cell.e += me_new - me_old;
+
+                let psi_next = row_p[i]
+                    - dtdx * (fpx_row[i] - fpx_row[im])
+                    - dtdy * (fpy_row[i] - fpy_b[i]);
+                row_p[i] = if psi_next.is_finite() {
+                    psi_next * damp
+                } else {
+                    0.0
+                };
+                enforce_cons_floors(cell, gamma);
             };
-            enforce_cons_floors(&mut grid[idx], gamma);
-        }
-    }
+
+            update_cell(0, nx - 1);
+            for i in 1..nx {
+                update_cell(i, i - 1);
+            }
+        });
 }
 
 /// Run a 2D finite-volume simulation (Sedov-Taylor blast or Kelvin-Helmholtz)
@@ -1473,75 +1514,100 @@ fn simulate_2d(
     let mut steps = 0;
     let mut last_dt = 0.0;
     let mut transposed = vec![Cons::default(); nx * ny];
+    let mut glm_scratch = GlmScratch::new(nx * ny);
     let riemann_solver = cfg.riemann_solver;
     let slope_limiter = cfg.slope_limiter;
 
-    let sweep_x_all = |g: &mut [Cons], dt_step: f64| {
-        g.par_chunks_mut(nx).for_each_init(
-            || (SweepScratch::new(nx), vec![Cons::default(); nx]),
-            |(scratch, stage1), row| {
-                sweep_1d_into(
-                    row,
-                    scratch,
-                    dx,
-                    dt_step,
-                    gamma,
-                    riemann_solver,
-                    slope_limiter,
-                    periodic,
-                );
-                stage1.copy_from_slice(&scratch.next[..nx]);
-                sweep_1d_into(
-                    stage1,
-                    scratch,
-                    dx,
-                    dt_step,
-                    gamma,
-                    riemann_solver,
-                    slope_limiter,
-                    periodic,
-                );
-                for (cell, &s2) in row.iter_mut().zip(scratch.next[..nx].iter()) {
-                    *cell = cell.average(s2);
-                }
-            },
-        );
-    };
+    // Hoist per-band sweep scratch buffers outside the timestep loop so zero heap
+    // allocations occur during the up-to-2000-step 2D MHD integration.
+    let n_workers = rayon::current_num_threads().max(1);
+    let x_band_rows = ny.div_ceil(n_workers).max(1);
+    let x_bands = ny.div_ceil(x_band_rows);
+    let mut x_scratches: Vec<(SweepScratch, Vec<Cons>)> = (0..x_bands)
+        .map(|_| (SweepScratch::new(nx), vec![Cons::default(); nx]))
+        .collect();
+    let y_band_cols = nx.div_ceil(n_workers).max(1);
+    let y_bands = nx.div_ceil(y_band_cols);
+    let mut y_scratches: Vec<(SweepScratch, Vec<Cons>)> = (0..y_bands)
+        .map(|_| (SweepScratch::new(ny), vec![Cons::default(); ny]))
+        .collect();
 
-    let sweep_y_all = |g: &mut [Cons], trans: &mut [Cons], dt_step: f64| {
+    let sweep_x_all =
+        |g: &mut [Cons], scratches: &mut [(SweepScratch, Vec<Cons>)], dt_step: f64| {
+            g.par_chunks_mut(x_band_rows * nx)
+                .zip(scratches.par_iter_mut())
+                .for_each(|(band, (scratch, stage1))| {
+                    for row in band.chunks_mut(nx) {
+                        sweep_1d_into(
+                            row,
+                            scratch,
+                            dx,
+                            dt_step,
+                            gamma,
+                            riemann_solver,
+                            slope_limiter,
+                            periodic,
+                        );
+                        stage1.copy_from_slice(&scratch.next[..nx]);
+                        sweep_1d_into(
+                            stage1,
+                            scratch,
+                            dx,
+                            dt_step,
+                            gamma,
+                            riemann_solver,
+                            slope_limiter,
+                            periodic,
+                        );
+                        for (cell, &s2) in row.iter_mut().zip(scratch.next[..nx].iter()) {
+                            *cell = cell.average(s2);
+                        }
+                    }
+                });
+        };
+
+    let sweep_y_all = |g: &mut [Cons],
+                       trans: &mut [Cons],
+                       scratches: &mut [(SweepScratch, Vec<Cons>)],
+                       dt_step: f64| {
         let g_ref: &[Cons] = g;
-        trans.par_chunks_mut(ny).enumerate().for_each_init(
-            || (SweepScratch::new(ny), vec![Cons::default(); ny]),
-            |(scratch, stage1), (i, col)| {
-                for j in 0..ny {
-                    col[j] = g_ref[j * nx + i].swap_xy();
+        trans
+            .par_chunks_mut(y_band_cols * ny)
+            .zip(scratches.par_iter_mut())
+            .enumerate()
+            .for_each(|(band_idx, (band, (scratch, stage1)))| {
+                let i_base = band_idx * y_band_cols;
+                for (local_i, col) in band.chunks_mut(ny).enumerate() {
+                    let i = i_base + local_i;
+                    for j in 0..ny {
+                        col[j] = g_ref[j * nx + i].swap_xy();
+                    }
+                    sweep_1d_into(
+                        col,
+                        scratch,
+                        dy,
+                        dt_step,
+                        gamma,
+                        riemann_solver,
+                        slope_limiter,
+                        periodic,
+                    );
+                    stage1.copy_from_slice(&scratch.next[..ny]);
+                    sweep_1d_into(
+                        stage1,
+                        scratch,
+                        dy,
+                        dt_step,
+                        gamma,
+                        riemann_solver,
+                        slope_limiter,
+                        periodic,
+                    );
+                    for (cell, &s2) in col.iter_mut().zip(scratch.next[..ny].iter()) {
+                        *cell = cell.average(s2);
+                    }
                 }
-                sweep_1d_into(
-                    col,
-                    scratch,
-                    dy,
-                    dt_step,
-                    gamma,
-                    riemann_solver,
-                    slope_limiter,
-                    periodic,
-                );
-                stage1.copy_from_slice(&scratch.next[..ny]);
-                sweep_1d_into(
-                    stage1,
-                    scratch,
-                    dy,
-                    dt_step,
-                    gamma,
-                    riemann_solver,
-                    slope_limiter,
-                    periodic,
-                );
-                for (cell, &s2) in col.iter_mut().zip(scratch.next[..ny].iter()) {
-                    *cell = cell.average(s2);
-                }
-            },
-        );
+            });
         let trans_ref: &[Cons] = trans;
         g.par_chunks_mut(nx).enumerate().for_each(|(j, row)| {
             for (i, cell) in row.iter_mut().enumerate() {
@@ -1571,16 +1637,27 @@ fn simulate_2d(
 
         // Strang-alternating dimensional split with SSP-RK2 directional sweeps
         if steps % 2 == 0 {
-            sweep_x_all(&mut grid, dt);
-            sweep_y_all(&mut grid, &mut transposed, dt);
+            sweep_x_all(&mut grid, &mut x_scratches, dt);
+            sweep_y_all(&mut grid, &mut transposed, &mut y_scratches, dt);
         } else {
-            sweep_y_all(&mut grid, &mut transposed, dt);
-            sweep_x_all(&mut grid, dt);
+            sweep_y_all(&mut grid, &mut transposed, &mut y_scratches, dt);
+            sweep_x_all(&mut grid, &mut x_scratches, dt);
         }
 
         // Dedner GLM hyperbolic/parabolic div(B) cleaning with CFL-safe wave speed ch
         let ch = cfg.cfl / (dt * (1.0 / dx + 1.0 / dy));
-        glm_clean_div_b_2d(&mut grid, &mut psi, nx, ny, dx, dy, dt, ch, gamma);
+        glm_clean_div_b_2d(
+            &mut grid,
+            &mut psi,
+            &mut glm_scratch,
+            nx,
+            ny,
+            dx,
+            dy,
+            dt,
+            ch,
+            gamma,
+        );
 
         t += dt;
         last_dt = dt;
@@ -2407,8 +2484,20 @@ mod tests {
         let div_b_init = measure_max_div_b(&grid);
         let ch = 2.0;
         let dt = 0.4 / (ch * (1.0 / dx + 1.0 / dy));
+        let mut glm_scratch = GlmScratch::new(nx * ny);
         for _ in 0..40 {
-            glm_clean_div_b_2d(&mut grid, &mut psi, nx, ny, dx, dy, dt, ch, gamma);
+            glm_clean_div_b_2d(
+                &mut grid,
+                &mut psi,
+                &mut glm_scratch,
+                nx,
+                ny,
+                dx,
+                dy,
+                dt,
+                ch,
+                gamma,
+            );
         }
         let div_b_final = measure_max_div_b(&grid);
         assert!(
@@ -2453,7 +2542,18 @@ mod tests {
         .to_cons(gamma);
         let mut psi_lb = vec![0.0_f64; nx * ny];
         for _ in 0..20 {
-            glm_clean_div_b_2d(&mut low_beta, &mut psi_lb, nx, ny, dx, dy, dt, ch, gamma);
+            glm_clean_div_b_2d(
+                &mut low_beta,
+                &mut psi_lb,
+                &mut glm_scratch,
+                nx,
+                ny,
+                dx,
+                dy,
+                dt,
+                ch,
+                gamma,
+            );
         }
         for (idx, &u) in low_beta.iter().enumerate() {
             let p = Prim::from_cons(u, gamma).p;
@@ -2483,5 +2583,120 @@ mod tests {
         );
         assert!(resp.diagnostics.min_density > 0.0 && resp.diagnostics.peak_density.is_finite());
         assert!(resp.diagnostics.max_div_b.is_finite());
+    }
+
+    #[test]
+    fn glm_parallel_scratch_matches_naive_reference() {
+        let nx = 17;
+        let ny = 13;
+        let dx = 1.0 / nx as f64;
+        let dy = 1.0 / ny as f64;
+        let gamma = 5.0 / 3.0;
+        let ch = 1.75;
+        let dt = 0.25 / (ch * (1.0 / dx + 1.0 / dy));
+
+        let mut grid_fast = Vec::with_capacity(nx * ny);
+        let mut psi_fast = Vec::with_capacity(nx * ny);
+        for j in 0..ny {
+            for i in 0..nx {
+                let x = (i as f64 + 0.5) * dx;
+                let y = (j as f64 + 0.5) * dy;
+                let bx = 0.4 * (2.0 * std::f64::consts::PI * x).sin() + 0.1 * y;
+                let by = -0.3 * (2.0 * std::f64::consts::PI * y).cos() + 0.05 * x;
+                grid_fast.push(
+                    Prim {
+                        rho: 1.2,
+                        vx: 0.1,
+                        vy: -0.05,
+                        vz: 0.0,
+                        p: 1.5,
+                        bx,
+                        by,
+                        bz: 0.02,
+                    }
+                    .to_cons(gamma),
+                );
+                psi_fast.push(0.2 * (2.0 * std::f64::consts::PI * (x + y)).cos());
+            }
+        }
+        let mut grid_ref = grid_fast.clone();
+        let mut psi_ref = psi_fast.clone();
+
+        // Scalar modulo reference
+        let n = nx * ny;
+        let mut f_bx = vec![0.0; n];
+        let mut f_px = vec![0.0; n];
+        let mut f_by = vec![0.0; n];
+        let mut f_py = vec![0.0; n];
+        let inv_ch = 1.0 / ch;
+        let ch2 = ch * ch;
+        for j in 0..ny {
+            let jp = (j + 1) % ny;
+            for i in 0..nx {
+                let ip = (i + 1) % nx;
+                let idx = j * nx + i;
+                let idx_r = j * nx + ip;
+                let idx_t = jp * nx + i;
+                f_bx[idx] = 0.5 * (psi_ref[idx] + psi_ref[idx_r])
+                    - 0.5 * ch * (grid_ref[idx_r].bx - grid_ref[idx].bx);
+                f_px[idx] = ch2
+                    * (0.5 * (grid_ref[idx].bx + grid_ref[idx_r].bx)
+                        - 0.5 * inv_ch * (psi_ref[idx_r] - psi_ref[idx]));
+                f_by[idx] = 0.5 * (psi_ref[idx] + psi_ref[idx_t])
+                    - 0.5 * ch * (grid_ref[idx_t].by - grid_ref[idx].by);
+                f_py[idx] = ch2
+                    * (0.5 * (grid_ref[idx].by + grid_ref[idx_t].by)
+                        - 0.5 * inv_ch * (psi_ref[idx_t] - psi_ref[idx]));
+            }
+        }
+        let dtdx = dt / dx;
+        let dtdy = dt / dy;
+        let damp = (-0.2 * ch * dt / dx.min(dy)).exp();
+        for j in 0..ny {
+            let jm = (j + ny - 1) % ny;
+            for i in 0..nx {
+                let im = (i + nx - 1) % nx;
+                let idx = j * nx + i;
+                let idx_l = j * nx + im;
+                let idx_b = jm * nx + i;
+                let me_old = 0.5
+                    * (grid_ref[idx].bx * grid_ref[idx].bx
+                        + grid_ref[idx].by * grid_ref[idx].by
+                        + grid_ref[idx].bz * grid_ref[idx].bz);
+                grid_ref[idx].bx -= dtdx * (f_bx[idx] - f_bx[idx_l]);
+                grid_ref[idx].by -= dtdy * (f_by[idx] - f_by[idx_b]);
+                let me_new = 0.5
+                    * (grid_ref[idx].bx * grid_ref[idx].bx
+                        + grid_ref[idx].by * grid_ref[idx].by
+                        + grid_ref[idx].bz * grid_ref[idx].bz);
+                grid_ref[idx].e += me_new - me_old;
+                psi_ref[idx] = (psi_ref[idx]
+                    - dtdx * (f_px[idx] - f_px[idx_l])
+                    - dtdy * (f_py[idx] - f_py[idx_b]))
+                    * damp;
+                enforce_cons_floors(&mut grid_ref[idx], gamma);
+            }
+        }
+
+        let mut scratch = GlmScratch::new(n);
+        glm_clean_div_b_2d(
+            &mut grid_fast,
+            &mut psi_fast,
+            &mut scratch,
+            nx,
+            ny,
+            dx,
+            dy,
+            dt,
+            ch,
+            gamma,
+        );
+
+        for idx in 0..n {
+            assert!((grid_fast[idx].bx - grid_ref[idx].bx).abs() < 1e-13);
+            assert!((grid_fast[idx].by - grid_ref[idx].by).abs() < 1e-13);
+            assert!((grid_fast[idx].e - grid_ref[idx].e).abs() < 1e-13);
+            assert!((psi_fast[idx] - psi_ref[idx]).abs() < 1e-13);
+        }
     }
 }

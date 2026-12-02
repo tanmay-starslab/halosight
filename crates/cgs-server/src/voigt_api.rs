@@ -291,7 +291,40 @@ pub struct LineCatalogResponse {
 
 /// `GET /api/voigt/line-catalog` — Return the 54-line offline rest-wavelength atomic line-ID catalog,
 /// plus optional instant wavelength/redshift matches when `obs_wave_a` is supplied.
-pub async fn voigt_line_catalog_handler(Query(q): Query<LineCatalogQuery>) -> Json<LineCatalogResponse> {
+pub async fn voigt_line_catalog_handler(Query(q): Query<LineCatalogQuery>) -> Response {
+    if let Some(obs_w) = q.obs_wave_a {
+        if !obs_w.is_finite() || obs_w <= 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("Query parameter 'obs_wave_a' must be a finite positive wavelength in Angstroms, got {obs_w}")
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(z) = q.z {
+        if !z.is_finite() || z <= -1.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("Query parameter 'z' must be a finite number > -1.0, got {z}")
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(tol) = q.tol_a {
+        if !tol.is_finite() || tol < 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("Query parameter 'tol_a' must be a finite non-negative number, got {tol}")
+                })),
+            )
+                .into_response();
+        }
+    }
     let matches = q.obs_wave_a.map(|obs_w| {
         let z = q.z.unwrap_or(0.0);
         let tol = q.tol_a.unwrap_or(10.0);
@@ -302,6 +335,7 @@ pub async fn voigt_line_catalog_handler(Query(q): Query<LineCatalogQuery>) -> Js
         lines: LINE_ID_CATALOG,
         matches,
     })
+    .into_response()
 }
 
 #[cfg(test)]
