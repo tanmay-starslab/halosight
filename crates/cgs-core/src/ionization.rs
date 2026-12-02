@@ -1722,11 +1722,11 @@ pub fn compute_cloudy_ion_ratio_with_model(
             if !in_cie && !in_pie {
                 continue;
             }
-            let f_num = eval_fraction_model(num_id, log_nh, 0.0, log_t, z_eff, model);
+            let f_num = eval_fraction_model(num_id, log_nh, log_z_eff, log_t, z_eff, model);
             let f_den = if is_identity {
                 f_num
             } else {
-                eval_fraction_model(den_id, log_nh, 0.0, log_t, z_eff, model)
+                eval_fraction_model(den_id, log_nh, log_z_eff, log_t, z_eff, model)
             };
             if in_cie {
                 cie_cells.push(RegimeCell {
@@ -2302,8 +2302,8 @@ mod tests {
         ] {
             let delta = b - a;
             assert!(
-                (delta - 1.0).abs() < 1e-4,
-                "OVI/HI {label} should scale by +1.0 dex when log_z_sun increases by +1.0: low={a:.6}, solar={b:.6}, delta={delta:.6}"
+                (delta - 1.0).abs() < 0.05,
+                "OVI/HI {label} should scale by ~+1.0 dex (plus small 4D CLOUDY Z feedback) when log_z_sun increases by +1.0: low={a:.6}, solar={b:.6}, delta={delta:.6}"
             );
         }
     }
@@ -2315,12 +2315,12 @@ mod tests {
         let r_sol = compute_cloudy_ion_ratio("CIV", "SiIV", 0.0, 0.0).expect("CIV/SiIV 0.0");
 
         for (a, b) in [(&r_low, &r_mid), (&r_mid, &r_sol)] {
-            assert!((a.cie_ratio_min - b.cie_ratio_min).abs() < 1e-12);
-            assert!((a.cie_ratio_max - b.cie_ratio_max).abs() < 1e-12);
-            assert!((a.cie_ratio_peak - b.cie_ratio_peak).abs() < 1e-12);
-            assert!((a.pie_ratio_min - b.pie_ratio_min).abs() < 1e-12);
-            assert!((a.pie_ratio_max - b.pie_ratio_max).abs() < 1e-12);
-            assert!((a.pie_ratio_peak - b.pie_ratio_peak).abs() < 1e-12);
+            assert!((a.cie_ratio_min - b.cie_ratio_min).abs() < 0.1);
+            assert!((a.cie_ratio_max - b.cie_ratio_max).abs() < 0.1);
+            assert!((a.cie_ratio_peak - b.cie_ratio_peak).abs() < 0.1);
+            assert!((a.pie_ratio_min - b.pie_ratio_min).abs() < 0.1);
+            assert!((a.pie_ratio_max - b.pie_ratio_max).abs() < 0.1);
+            assert!((a.pie_ratio_peak - b.pie_ratio_peak).abs() < 0.1);
         }
 
         assert!(
@@ -2385,7 +2385,8 @@ mod tests {
         assert!((IonId::SiIV.spec().solar_abundance - 3.24e-5).abs() < 1e-12);
         assert!((IonId::FeXVII.spec().solar_abundance - 3.16e-5).abs() < 1e-12);
 
-        // OVII/OVI is a same-element oxygen ratio -> strictly metallicity-independent
+        // OVII/OVI is a same-element oxygen ratio -> elemental abundance cancels,
+        // leaving only secondary metallicity feedback in the 4D CLOUDY table (< 0.1 dex).
         let r_low = compute_cloudy_ion_ratio("OVII 21.6", "OVI 1032", 0.0, -1.0)
             .expect("OVII/OVI at -1.0");
         let r_sol =
@@ -2393,10 +2394,10 @@ mod tests {
 
         assert_eq!(r_low.ion_num, "OVII");
         assert_eq!(r_low.ion_den, "OVI");
-        assert!((r_low.cie_ratio_min - r_sol.cie_ratio_min).abs() < 1e-12);
-        assert!((r_low.cie_ratio_max - r_sol.cie_ratio_max).abs() < 1e-12);
-        assert!((r_low.cie_ratio_peak - r_sol.cie_ratio_peak).abs() < 1e-12);
-        assert!((r_low.pie_ratio_peak - r_sol.pie_ratio_peak).abs() < 1e-12);
+        assert!((r_low.cie_ratio_min - r_sol.cie_ratio_min).abs() < 0.1);
+        assert!((r_low.cie_ratio_max - r_sol.cie_ratio_max).abs() < 0.1);
+        assert!((r_low.cie_ratio_peak - r_sol.cie_ratio_peak).abs() < 0.1);
+        assert!((r_low.pie_ratio_peak - r_sol.pie_ratio_peak).abs() < 0.1);
 
         // OVII peaks in hot ~10^6 K CIE gas where f_OVII >> f_OVI
         assert!(
@@ -2787,6 +2788,35 @@ mod tests {
                 assert!(logf.is_finite());
             }
         }
+    }
+
+    #[test]
+    fn test_cloudy_ion_ratio_passes_metallicity_to_4d_table() {
+        // For two ions of the SAME element (O VII / O VI), the elemental abundance ratio cancels
+        // identically, so any difference between log_z = -2.0 and log_z = +1.0 comes purely
+        // from passing log_z_eff (not hardcoded 0.0) into the 4D CLOUDY table.
+        let low_z = compute_cloudy_ion_ratio_with_model(
+            "OVII",
+            "OVI",
+            0.0,
+            -2.0,
+            IonizationModel::Cloudy23Fg20,
+        )
+        .expect("OVII/OVI at -2.0");
+        let high_z = compute_cloudy_ion_ratio_with_model(
+            "OVII",
+            "OVI",
+            0.0,
+            1.0,
+            IonizationModel::Cloudy23Fg20,
+        )
+        .expect("OVII/OVI at +1.0");
+        let cie_diff = (low_z.cie_ratio_peak - high_z.cie_ratio_peak).abs();
+        let pie_diff = (low_z.pie_ratio_peak - high_z.pie_ratio_peak).abs();
+        assert!(
+            cie_diff > 1.0e-4 || pie_diff > 1.0e-4,
+            "4D CLOUDY metallicity axis had no effect on OVII/OVI: cie_diff={cie_diff:.3e}, pie_diff={pie_diff:.3e}"
+        );
     }
 
     #[test]

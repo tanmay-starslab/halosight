@@ -678,20 +678,15 @@ fn solve_roche_geometry(cfg: &PhoebeRunRequest, a_rsun: f64) -> PhoebeRocheGeome
         BinaryMorphology::Detached => {
             let r1 = cfg.r1_rsun.min(0.98 * r_lobe1_rsun);
             let r2 = cfg.r2_rsun.min(0.98 * r_lobe2_rsun);
-            let om1 = (1.0 / (r1 / a_rsun).max(1e-4) + q + 0.5 * (1.0 + q) * (r1 / a_rsun).powi(2))
-                .max(omega_l1 * 1.01);
-            let om2 = (q / (r2 / a_rsun).max(1e-4)
-                + 1.0
-                + 0.5 * (1.0 + q) * (1.0 - r2 / a_rsun).powi(2))
-            .max(omega_l1 * 1.01);
+            let om1 = roche_potential(0.0, 0.0, (r1 / a_rsun).max(1e-4), q).max(omega_l1 * 1.01);
+            let om2 = roche_potential(1.0, 0.0, (r2 / a_rsun).max(1e-4), q).max(omega_l1 * 1.01);
             let f_neg = -((om1.min(om2) - omega_l1) / (omega_l1 - omega_l2).max(1e-6)).min(10.0);
             (r1, r2, om1, om2, f_neg)
         }
         BinaryMorphology::SemiDetached => {
             let r1 = cfg.r1_rsun.min(0.98 * r_lobe1_rsun);
             let r2 = r_lobe2_rsun;
-            let om1 = (1.0 / (r1 / a_rsun).max(1e-4) + q + 0.5 * (1.0 + q) * (r1 / a_rsun).powi(2))
-                .max(omega_l1 * 1.01);
+            let om1 = roche_potential(0.0, 0.0, (r1 / a_rsun).max(1e-4), q).max(omega_l1 * 1.01);
             (r1, r2, om1, omega_l1, 0.0)
         }
         BinaryMorphology::Contact => {
@@ -1970,6 +1965,34 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn detached_roche_secondary_potential_matches_exact_kopal_potential() {
+        for &q in &[0.5_f64, 1.0, 2.0] {
+            let mut cfg = PhoebeRunRequest::from_preset("algol");
+            cfg.morphology = BinaryMorphology::Detached;
+            cfg.mass_ratio_q = q;
+            cfg.eccentricity = 0.0;
+            cfg.r1_rsun = 1.8;
+            cfg.r2_rsun = 1.5;
+            let a_rsun = 10.0;
+            let geom = solve_roche_geometry(&cfg, a_rsun);
+            let expected_om1 = roche_potential(0.0, 0.0, geom.r1_eff_rsun / a_rsun, q)
+                .max(geom.omega_l1 * 1.01);
+            let expected_om2 = roche_potential(1.0, 0.0, geom.r2_eff_rsun / a_rsun, q)
+                .max(geom.omega_l1 * 1.01);
+            assert!(
+                (geom.omega1 - expected_om1).abs() < 1e-12,
+                "q={q}: omega1={} vs exact Kopal {expected_om1}",
+                geom.omega1
+            );
+            assert!(
+                (geom.omega2 - expected_om2).abs() < 1e-12,
+                "q={q}: omega2={} vs exact Kopal {expected_om2}",
+                geom.omega2
+            );
         }
     }
 }
