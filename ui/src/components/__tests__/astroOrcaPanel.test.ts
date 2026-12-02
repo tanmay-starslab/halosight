@@ -839,4 +839,85 @@ describe('AstroOrcaPanel (Phase C3 Visual Science DAG Studio)', () => {
     );
     assert.equal(fakeContainer.innerHTML, '<div data-tasks-pane>Tasks Tab</div>');
   });
+
+  it('preserves required join prerequisites when forking a downstream subgraph', () => {
+    const dag = sampleDag();
+    // Forking from cloudy-ionization includes publication-figure, which also
+    // depends directly on voigtfit-components (and transitively trident-cos -> yt-ray).
+    const forkReq = buildForkSubgraphRequest(dag, 'cloudy-ionization');
+    assert.ok(forkReq);
+    const nodeIds = forkReq.nodes.map((n) => n.id);
+    assert.deepEqual(nodeIds, [
+      'yt-ray',
+      'trident-cos',
+      'voigtfit-components',
+      'cloudy-ionization',
+      'publication-figure',
+    ]);
+    assert.ok(
+      forkReq.edges.some((e) => e.from === 'voigtfit-components' && e.to === 'publication-figure'),
+      'must preserve direct voigtfit-components -> publication-figure join dependency',
+    );
+    const cloudyNode = forkReq.nodes.find((n) => n.id === 'cloudy-ionization');
+    assert.equal(cloudyNode?.params.forked_from_dag, 'dag-0001');
+    assert.equal(cloudyNode?.params.forked_from_node, 'cloudy-ionization');
+  });
+
+  it('restores keyboard focus safely when custom node IDs contain CSS-significant characters', async () => {
+    const dom = installFakeDom();
+    cleanupDom = dom.restore;
+
+    const trickyA = 'node-"a"]\\1';
+    const trickyB = 'node-"b"]\\2';
+    const customDag: WorkflowDag = {
+      ...sampleDag(),
+      id: 'dag-special',
+      topological_order: [trickyA, trickyB],
+      edges: [{ from: trickyA, to: trickyB, artifact_key: 'out' }],
+      nodes: [
+        { ...sampleDag().nodes[0], id: trickyA, label: 'Stage A' },
+        { ...sampleDag().nodes[1], id: trickyB, label: 'Stage B' },
+      ],
+    };
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/orchestrator/templates')) {
+        return new Response(JSON.stringify({ templates: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ dags: [customDag] }), { status: 200 });
+    };
+
+    const panel = new AstroOrcaPanel({
+      apiBase: 'http://127.0.0.1:8790',
+      fetchImpl: mockFetch,
+    });
+    const mountEl = new FakeDomElement('div');
+    // Verify querySelector is never invoked with an unescaped CSS selector
+    const origQuerySelector = mountEl.querySelector.bind(mountEl);
+    mountEl.querySelector = (sel: string) => {
+      if (sel.includes(trickyA) || sel.includes(trickyB)) {
+        throw new SyntaxError(`Invalid selector: ${sel}`);
+      }
+      return origQuerySelector(sel);
+    };
+
+    dom.body.appendChild(mountEl);
+    panel.mount(mountEl as unknown as HTMLElement);
+    await panel.refresh();
+
+    const nodeA = mountEl.findAll((el) => el.getAttribute('data-orca-node-id') === trickyA)[0];
+    assert.ok(nodeA, 'should render custom node A');
+    nodeA.dispatch('keydown', { key: 'ArrowRight' });
+    assert.equal(panel.getSelectedNodeId(), trickyB);
+
+    const nodeB = mountEl.findAll((el) => el.getAttribute('data-orca-node-id') === trickyB)[0];
+    assert.ok(nodeB, 'should render custom node B');
+    assert.equal(nodeB.focused, true, 'keyboard navigation must focus node B without CSS selector errors');
+
+    nodeB.dispatch('keydown', { key: 'Escape' });
+    assert.equal(panel.isDrawerOpen(), false);
+    const nodeBAfterEsc = mountEl.findAll((el) => el.getAttribute('data-orca-node-id') === trickyB)[0];
+    assert.equal(nodeBAfterEsc.focused, true, 'Escape must restore focus to node B');
+  });
 });

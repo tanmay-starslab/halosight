@@ -549,7 +549,9 @@ function readNonEmptyString(
 
 /**
  * Build a clean `POST /api/orchestrator/dags` payload that forks/replays the
- * workflow starting from `startNodeId` and including all downstream dependents.
+ * workflow starting from `startNodeId` and including all downstream dependents
+ * plus any required upstream prerequisites of downstream join nodes so no
+ * retained stage is submitted with stripped inputs.
  */
 export function buildForkSubgraphRequest(
   dag: WorkflowDag,
@@ -558,12 +560,37 @@ export function buildForkSubgraphRequest(
   const startNode = dag.nodes.find((n) => n.id === startNodeId);
   if (!startNode) return null;
 
-  const reachableIds = collectDownstreamNodeIds(dag, startNodeId);
-  const idSet = new Set(reachableIds);
+  const downstreamIds = collectDownstreamNodeIds(dag, startNodeId);
+  const idSet = new Set(downstreamIds);
+
+  // Pull in transitive upstream prerequisites for any downstream join node
+  // (excluding `startNodeId` itself) whose input comes from outside the
+  // downstream subgraph so join nodes never execute with missing artifacts.
+  const prereqQueue: string[] = downstreamIds.filter((id) => id !== startNodeId);
+  while (prereqQueue.length > 0) {
+    const current = prereqQueue.shift();
+    if (!current) continue;
+    for (const edge of dag.edges) {
+      if (edge.to === current && !idSet.has(edge.from)) {
+        idSet.add(edge.from);
+        prereqQueue.push(edge.from);
+      }
+    }
+  }
+
+  const order =
+    dag.topological_order.length === dag.nodes.length
+      ? dag.topological_order
+      : dag.nodes.map((n) => n.id);
+  const includedIds = order.filter((id) => idSet.has(id));
+  for (const id of idSet) {
+    if (!includedIds.includes(id)) includedIds.push(id);
+  }
+
   const nodeMap = new Map(dag.nodes.map((n) => [n.id, n]));
 
   const nodes: DagTemplateNodeSpec[] = [];
-  for (const id of reachableIds) {
+  for (const id of includedIds) {
     const n = nodeMap.get(id);
     if (!n) continue;
     const nextParams: Record<string, unknown> = { ...(n.params ?? {}) };
@@ -690,6 +717,7 @@ export class AstroOrcaPanel {
   private selectedNodeId: string | null = null;
   private drawerOpen = true;
   private pendingFocusNodeId: string | null = null;
+  private renderedNodeEls = new Map<string, HTMLElement>();
   private busy = false;
   private errorMessage = '';
   private loadedOnce = false;
@@ -1103,6 +1131,7 @@ export class AstroOrcaPanel {
 
   private renderStudioInto(target: HTMLElement, floatedMode: boolean): void {
     target.innerHTML = '';
+    this.renderedNodeEls.clear();
 
     const root = document.createElement('div');
     root.className = floatedMode
@@ -1161,10 +1190,7 @@ export class AstroOrcaPanel {
     if (this.pendingFocusNodeId) {
       const focusId = this.pendingFocusNodeId;
       this.pendingFocusNodeId = null;
-      const focusEl =
-        typeof target.querySelector === 'function'
-          ? target.querySelector<HTMLElement>(`[data-orca-node-id="${focusId}"]`)
-          : null;
+      const focusEl = this.renderedNodeEls.get(focusId) ?? null;
       focusEl?.focus?.();
     }
   }
@@ -1718,6 +1744,7 @@ export class AstroOrcaPanel {
       }
 
       stage.append(nodeEl);
+      this.renderedNodeEls.set(node.id, nodeEl);
     }
 
     viewport.append(stage);
