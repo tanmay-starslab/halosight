@@ -25,6 +25,7 @@ import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import { getToolkitGlassIcon, hasToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 
 export {
@@ -677,8 +678,11 @@ export class LabsHubModal {
                 data-action="open-toolkit"
                 data-toolkit-id="${escapeHtml(spec.id)}"
               >
-                <span class="labs-hub-toolkit-name">${escapeHtml(spec.name)}</span>
-                <span class="labs-hub-toolkit-domain">${escapeHtml(spec.domainLabel)}</span>
+                <span class="labs-hub-toolkit-icon" aria-hidden="true">${getToolkitGlassIcon(spec.id, 30)}</span>
+                <span class="labs-hub-toolkit-heading">
+                  <span class="labs-hub-toolkit-name">${escapeHtml(spec.name)}</span>
+                  <span class="labs-hub-toolkit-domain">${escapeHtml(spec.domainLabel)}</span>
+                </span>
               </button>
               <div class="labs-hub-toolkit-actions">
                 <button
@@ -779,10 +783,17 @@ export class LabsHubModal {
     this.emptyEl.hidden = true;
     this.gridEl.innerHTML = visible
       .map((entry) => {
+        const isGlassToolkit = hasToolkitGlassIcon(entry.id);
+        const labGlassIcon = isGlassToolkit ? null : getLabGlassIcon(entry.id, 28, 'hub');
+        const iconMarkup = isGlassToolkit
+          ? getToolkitGlassIcon(entry.id, 26)
+          : (labGlassIcon ?? iconSvg(entry.icon, 16));
+        const iconClass = isGlassToolkit
+          ? 'labs-hub-card-icon is-glass-toolkit'
+          : `labs-hub-card-icon${labGlassIcon ? ' is-glass' : ''}`;
         const favKey = favoriteKeyForLab(entry.id);
         const starred = favorites.has(favKey);
         const catLabel = LABS_HUB_SHORT_CATEGORY_LABELS[entry.category] ?? entry.category;
-        const glassIcon = getLabGlassIcon(entry.id, 28, 'hub');
         return `
           <div class="labs-hub-card-shell${starred ? ' is-starred' : ''}" data-lab-id="${escapeHtml(entry.id)}">
             <button
@@ -791,7 +802,7 @@ export class LabsHubModal {
               data-lab-id="${escapeHtml(entry.id)}"
               data-action-key="${escapeHtml(entry.actionKey)}"
             >
-              <span class="labs-hub-card-icon${glassIcon ? ' is-glass' : ''}" aria-hidden="true">${glassIcon ?? iconSvg(entry.icon, 16)}</span>
+              <span class="${iconClass}" aria-hidden="true">${iconMarkup}</span>
               <span class="labs-hub-card-text">
                 <span class="labs-hub-card-title">${escapeHtml(entry.title)}</span>
                 <span class="labs-hub-card-desc">${escapeHtml(entry.description)}</span>

@@ -10,6 +10,7 @@ import {
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import { getToolkitGlassIcon, hasToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import {
   filterLabsHubEntries,
   LABS_HUB_CATALOG,
@@ -191,6 +192,37 @@ function ensureStudioWorkspaceStyles(): void {
       font-size: 12.5px;
       font-weight: 600;
       color: var(--text-primary);
+    }
+    .cgs-studio-card-glass-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+      transition: transform 140ms ease, filter 140ms ease;
+    }
+    [data-theme='light'] .cgs-studio-card-glass-icon {
+      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.08);
+    }
+    .cgs-studio-card:hover .cgs-studio-card-glass-icon {
+      transform: translateY(-1px) scale(1.04);
+      filter: brightness(1.06);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .cgs-studio-card-glass-icon {
+        transition: none;
+      }
+      .cgs-studio-card:hover .cgs-studio-card-glass-icon {
+        transform: none;
+      }
+    }
+    .cgs-studio-card-glass-icon .hs-tk-glass-svg {
+      display: block;
+      width: 26px;
+      height: 26px;
     }
     .cgs-studio-card-head .hs-lab-glass-icon {
       flex-shrink: 0;
@@ -439,12 +471,16 @@ export class StudioWorkspace {
         const favKey = favoriteKeyForLab(entry.id);
         const starred = favorites.has(favKey);
         const catLabel = CATEGORY_SHORT_LABELS[entry.category] ?? entry.category;
-        const glassIcon = getLabGlassIcon(entry.id, 24, 'studio');
+        const isGlassToolkit = hasToolkitGlassIcon(entry.id);
+        const labGlassIcon = isGlassToolkit ? null : getLabGlassIcon(entry.id, 24, 'studio');
+        const iconMarkup = isGlassToolkit
+          ? `<span class="cgs-studio-card-glass-icon" aria-hidden="true">${getToolkitGlassIcon(entry.id, 26)}</span>`
+          : `<span class="cgs-studio-card-icon${labGlassIcon ? ' is-glass' : ''}" aria-hidden="true">${labGlassIcon ?? iconSvg(entry.icon, 14)}</span>`;
         return `
           <div class="cgs-studio-card-shell${starred ? ' is-starred' : ''}" data-lab-id="${escapeHtml(entry.id)}">
-            <button type="button" class="cgs-studio-card" data-lab-action="${entry.actionKey}">
+            <button type="button" class="cgs-studio-card" data-lab-action="${entry.actionKey}" data-lab-id="${escapeHtml(entry.id)}">
               <span class="cgs-studio-card-head">
-                <span class="cgs-studio-card-icon${glassIcon ? ' is-glass' : ''}" aria-hidden="true">${glassIcon ?? iconSvg(entry.icon, 14)}</span>
+                ${iconMarkup}
                 <span>${escapeHtml(entry.title)}</span>
               </span>
               <span class="cgs-studio-card-desc">${escapeHtml(entry.description)}</span>
