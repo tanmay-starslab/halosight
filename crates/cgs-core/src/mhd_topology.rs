@@ -25,8 +25,10 @@
 use crate::snapshot::{GasSnapshot, SimFormat, SnapshotMeta};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 use std::fmt::Write as FmtWrite;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 // Physical constants (CGS / SI).
@@ -361,57 +363,64 @@ impl MhdCube3D {
     /// $h_c = \mathbf{J}\cdot\mathbf{B}$.
     pub fn compute_current_and_helicity(&self) -> (Vec<f64>, Vec<f64>) {
         let n = self.n;
+        let n2 = n * n;
         let inv_2dx_cm = 1.0 / (2.0 * self.dx_kpc * KPC_TO_CM);
         let pref = C_CMS / (4.0 * PI) * 1.0e-6; // B in uG -> G
         let scale_j = 1.0e18; // express in 1e-18 statA cm^-2
+        let c_j = pref * inv_2dx_cm * scale_j;
 
-        let mut j_mag = vec![0.0_f64; n * n * n];
-        let mut helicity = vec![0.0_f64; n * n * n];
+        let mut j_mag = vec![0.0_f64; n * n2];
+        let mut helicity = vec![0.0_f64; n * n2];
 
-        for iz in 0..n {
-            let izm = (iz + n - 1) % n;
-            let izp = (iz + 1) % n;
-            for iy in 0..n {
-                let iym = (iy + n - 1) % n;
-                let iyp = (iy + 1) % n;
-                for ix in 0..n {
-                    let ixm = (ix + n - 1) % n;
-                    let ixp = (ix + 1) % n;
+        j_mag
+            .par_chunks_mut(n2)
+            .zip(helicity.par_chunks_mut(n2))
+            .enumerate()
+            .for_each(|(iz, (j_slab, h_slab))| {
+                let izm = (iz + n - 1) % n;
+                let izp = (iz + 1) % n;
+                let z_off = iz * n2;
+                let zm_off = izm * n2;
+                let zp_off = izp * n2;
 
-                    let dbz_dy =
-                        (self.bz_ug[self.idx(ix, iyp, iz)] - self.bz_ug[self.idx(ix, iym, iz)])
-                            * inv_2dx_cm;
-                    let dby_dz =
-                        (self.by_ug[self.idx(ix, iy, izp)] - self.by_ug[self.idx(ix, iy, izm)])
-                            * inv_2dx_cm;
-                    let dbx_dz =
-                        (self.bx_ug[self.idx(ix, iy, izp)] - self.bx_ug[self.idx(ix, iy, izm)])
-                            * inv_2dx_cm;
-                    let dbz_dx =
-                        (self.bz_ug[self.idx(ixp, iy, iz)] - self.bz_ug[self.idx(ixm, iy, iz)])
-                            * inv_2dx_cm;
-                    let dby_dx =
-                        (self.by_ug[self.idx(ixp, iy, iz)] - self.by_ug[self.idx(ixm, iy, iz)])
-                            * inv_2dx_cm;
-                    let dbx_dy =
-                        (self.bx_ug[self.idx(ix, iyp, iz)] - self.bx_ug[self.idx(ix, iym, iz)])
-                            * inv_2dx_cm;
+                for iy in 0..n {
+                    let iym = (iy + n - 1) % n;
+                    let iyp = (iy + 1) % n;
+                    let y_off = iy * n;
+                    let ym_off = iym * n;
+                    let yp_off = iyp * n;
 
-                    let jx = pref * (dbz_dy - dby_dz);
-                    let jy = pref * (dbx_dz - dbz_dx);
-                    let jz = pref * (dby_dx - dbx_dy);
+                    let row_z = z_off + y_off;
+                    let row_zm = zm_off + y_off;
+                    let row_zp = zp_off + y_off;
+                    let row_ym = z_off + ym_off;
+                    let row_yp = z_off + yp_off;
 
-                    let idx = self.idx(ix, iy, iz);
-                    let jm = jx.hypot(jy).hypot(jz);
-                    j_mag[idx] = jm * scale_j;
-                    // h_c = J . B [1e-18 statA cm^-2 uG]
-                    helicity[idx] = (jx * self.bx_ug[idx]
-                        + jy * self.by_ug[idx]
-                        + jz * self.bz_ug[idx])
-                        * scale_j;
+                    for ix in 0..n {
+                        let ixm = (ix + n - 1) % n;
+                        let ixp = (ix + 1) % n;
+
+                        let dbz_dy = self.bz_ug[row_yp + ix] - self.bz_ug[row_ym + ix];
+                        let dby_dz = self.by_ug[row_zp + ix] - self.by_ug[row_zm + ix];
+                        let dbx_dz = self.bx_ug[row_zp + ix] - self.bx_ug[row_zm + ix];
+                        let dbz_dx = self.bz_ug[row_z + ixp] - self.bz_ug[row_z + ixm];
+                        let dby_dx = self.by_ug[row_z + ixp] - self.by_ug[row_z + ixm];
+                        let dbx_dy = self.bx_ug[row_yp + ix] - self.bx_ug[row_ym + ix];
+
+                        let jx_s = c_j * (dbz_dy - dby_dz);
+                        let jy_s = c_j * (dbx_dz - dbz_dx);
+                        let jz_s = c_j * (dby_dx - dbx_dy);
+
+                        let local_idx = y_off + ix;
+                        let idx = row_z + ix;
+                        j_slab[local_idx] = (jx_s * jx_s + jy_s * jy_s + jz_s * jz_s).sqrt();
+                        // h_c = J . B [1e-18 statA cm^-2 uG]
+                        h_slab[local_idx] = jx_s * self.bx_ug[idx]
+                            + jy_s * self.by_ug[idx]
+                            + jz_s * self.bz_ug[idx];
+                    }
                 }
-            }
-        }
+            });
         (j_mag, helicity)
     }
 }
@@ -1186,7 +1195,7 @@ pub fn compute_lic_2d(
             + ty * ((1.0 - tx) * ux[i01] + tx * ux[i11]);
         let by = (1.0 - ty) * ((1.0 - tx) * uy[i00] + tx * uy[i10])
             + ty * ((1.0 - tx) * uy[i01] + tx * uy[i11]);
-        let m = bx.hypot(by);
+        let m = (bx * bx + by * by).sqrt();
         if m > 1.0e-10 {
             (bx / m, by / m)
         } else {
@@ -1208,7 +1217,11 @@ pub fn compute_lic_2d(
     };
 
     let step = 0.75_f64;
-    let lf = (len as f64) * step;
+    let mut hann_weights = [0.0_f64; 41];
+    let inv_len = PI / (len as f64);
+    for (s, slot) in hann_weights.iter_mut().enumerate().take(len + 1).skip(1) {
+        *slot = 0.5 * (1.0 + ((s as f64) * inv_len).cos());
+    }
 
     let raw: Vec<f64> = (0..n)
         .into_par_iter()
@@ -1220,7 +1233,7 @@ pub fn compute_lic_2d(
                 for dir in [-1.0_f64, 1.0_f64] {
                     let mut cx = px as f64;
                     let mut cy = py as f64;
-                    for s in 1..=len {
+                    for &w in &hann_weights[1..=len] {
                         let (k1x, k1y) = sample_vec(cx, cy);
                         if k1x == 0.0 && k1y == 0.0 {
                             break;
@@ -1238,8 +1251,6 @@ pub fn compute_lic_2d(
                         if cx < 0.0 || cy < 0.0 || cx > (n - 1) as f64 || cy > (n - 1) as f64 {
                             break;
                         }
-                        let dist = (s as f64) * step;
-                        let w = 0.5 * (1.0 + (PI * dist / lf).cos());
                         acc += w * sample_noise(cx, cy);
                         w_tot += w;
                     }
@@ -1250,10 +1261,18 @@ pub fn compute_lic_2d(
         .collect();
 
     // Contrast stretch using 2nd-98th percentile to make magnetic drapery filaments crisp.
-    let mut sorted = raw.clone();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let p_lo = sorted[(total * 2 / 100).min(total - 1)];
-    let p_hi = sorted[(total * 98 / 100).min(total - 1)];
+    let mut scratch = raw.clone();
+    let lo_idx = (total * 2 / 100).min(total - 1);
+    let hi_idx = (total * 98 / 100).min(total - 1);
+    let (_, p_hi_ref, _) = scratch.select_nth_unstable_by(hi_idx, |a, b| a.total_cmp(b));
+    let p_hi = *p_hi_ref;
+    let p_lo = if lo_idx == hi_idx {
+        p_hi
+    } else {
+        *scratch[..hi_idx]
+            .select_nth_unstable_by(lo_idx, |a, b| a.total_cmp(b))
+            .1
+    };
     let span = (p_hi - p_lo).max(1.0e-6);
 
     raw.into_iter()
@@ -1755,54 +1774,128 @@ impl C64 {
     }
 }
 
+/// Cached 1D radix-2 FFT plan (bit-reversal table + exact per-stage twiddle factors).
+struct FftPlan1D {
+    n: usize,
+    bit_rev: Vec<usize>,
+    twiddles_fwd: Vec<C64>,
+    twiddles_inv: Vec<C64>,
+}
+
+impl FftPlan1D {
+    fn new(n: usize) -> Self {
+        assert!(
+            n.is_power_of_two(),
+            "FftPlan1D requires power-of-two length, got {n}"
+        );
+        let mut bit_rev = vec![0usize; n];
+        let mut j = 0usize;
+        for slot in bit_rev.iter_mut().skip(1) {
+            let mut bit = n >> 1;
+            while j & bit != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j ^= bit;
+            *slot = j;
+        }
+
+        let mut twiddles_fwd = vec![C64::default(); n.saturating_sub(1)];
+        let mut twiddles_inv = vec![C64::default(); n.saturating_sub(1)];
+        let mut len = 2usize;
+        while len <= n {
+            let half = len >> 1;
+            let offset = half - 1;
+            let step = TAU / (len as f64);
+            for k in 0..half {
+                let (s, c) = (step * (k as f64)).sin_cos();
+                twiddles_fwd[offset + k] = C64::new(c, -s);
+                twiddles_inv[offset + k] = C64::new(c, s);
+            }
+            len <<= 1;
+        }
+
+        Self {
+            n,
+            bit_rev,
+            twiddles_fwd,
+            twiddles_inv,
+        }
+    }
+
+    #[inline]
+    fn fft_in_place(&self, buf: &mut [C64], inverse: bool) {
+        let n = self.n;
+        debug_assert_eq!(buf.len(), n);
+        if n <= 1 {
+            return;
+        }
+
+        for (i, &j) in self.bit_rev.iter().enumerate() {
+            if i < j {
+                buf.swap(i, j);
+            }
+        }
+
+        let twiddles = if inverse {
+            &self.twiddles_inv
+        } else {
+            &self.twiddles_fwd
+        };
+
+        let mut len = 2usize;
+        while len <= n {
+            let half = len >> 1;
+            let stage_tw = &twiddles[half - 1..half - 1 + half];
+            for chunk in buf.chunks_exact_mut(len) {
+                let (lo, hi) = chunk.split_at_mut(half);
+                for k in 0..half {
+                    let u = lo[k];
+                    let v = hi[k].mul(stage_tw[k]);
+                    lo[k] = u.add(v);
+                    hi[k] = u.sub(v);
+                }
+            }
+            len <<= 1;
+        }
+
+        if inverse {
+            let inv_n = 1.0 / (n as f64);
+            for x in buf.iter_mut() {
+                x.re *= inv_n;
+                x.im *= inv_n;
+            }
+        }
+    }
+}
+
+fn get_or_build_fft_plan(n: usize) -> Arc<FftPlan1D> {
+    static PLAN_CACHE: OnceLock<Mutex<HashMap<usize, Arc<FftPlan1D>>>> = OnceLock::new();
+    let cache = PLAN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(p) = guard.get(&n) {
+            return Arc::clone(p);
+        }
+    }
+    let built = Arc::new(FftPlan1D::new(n));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(n, Arc::clone(&built));
+    }
+    built
+}
+
 /// In-place iterative radix-2 Cooley–Tukey 1D FFT (`n` must be power of 2).
+#[allow(dead_code)]
 fn fft_1d(buf: &mut [C64], inverse: bool) {
     let n = buf.len();
     if n <= 1 || !n.is_power_of_two() {
         return;
     }
-
-    // Bit-reversal permutation.
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            buf.swap(i, j);
-        }
-    }
-
-    let sign = if inverse { 1.0 } else { -1.0 };
-    let mut len = 2usize;
-    while len <= n {
-        let half = len >> 1;
-        let ang = sign * TAU / (len as f64);
-        let wlen = C64::new(ang.cos(), ang.sin());
-        for start in (0..n).step_by(len) {
-            let mut w = C64::new(1.0, 0.0);
-            for k in 0..half {
-                let u = buf[start + k];
-                let v = buf[start + k + half].mul(w);
-                buf[start + k] = u.add(v);
-                buf[start + k + half] = u.sub(v);
-                w = w.mul(wlen);
-            }
-        }
-        len <<= 1;
-    }
-
-    if inverse {
-        let inv_n = 1.0 / (n as f64);
-        for x in buf.iter_mut() {
-            x.re *= inv_n;
-            x.im *= inv_n;
-        }
-    }
+    let plan = get_or_build_fft_plan(n);
+    plan.fft_in_place(buf, inverse);
 }
+
+const FFT_TRANSPOSE_TILE: usize = 16;
 
 /// Parallel 3D forward FFT of a complex `n^3` grid (`n` power of 2), returning the result
 /// in Z-contiguous transposed layout `z_buf[(iy * n + ix) * n + iz]` so X, Y, and Z passes
@@ -1811,9 +1904,11 @@ fn fft_3d_complex_to_zbuf(mut grid: Vec<C64>, n: usize) -> Vec<C64> {
     let n2 = n * n;
     let total = n * n2;
     debug_assert_eq!(grid.len(), total);
+    let plan = get_or_build_fft_plan(n);
 
     // 1. X-axis FFTs (contiguous rows, parallel).
-    grid.par_chunks_mut(n).for_each(|row| fft_1d(row, false));
+    grid.par_chunks_mut(n)
+        .for_each(|row| plan.fft_in_place(row, false));
 
     // 2. Y-axis FFTs (independent Z-slabs, parallel with per-worker line scratch).
     grid.par_chunks_mut(n2)
@@ -1822,25 +1917,39 @@ fn fft_3d_complex_to_zbuf(mut grid: Vec<C64>, n: usize) -> Vec<C64> {
                 for iy in 0..n {
                     line[iy] = slab[iy * n + ix];
                 }
-                fft_1d(line, false);
+                plan.fft_in_place(line, false);
                 for iy in 0..n {
                     slab[iy * n + ix] = line[iy];
                 }
             }
         });
 
-    // 3. Z-axis FFTs (parallel by iy slab, operating in-place on contiguous Z-lines).
+    // 3. Z-axis FFTs (parallel by iy slab, using 16x16 blocked transpose to avoid power-of-two conflict misses).
     let mut z_buf = vec![C64::default(); total];
     z_buf
         .par_chunks_mut(n2)
         .enumerate()
         .for_each(|(iy, y_slab)| {
-            for ix in 0..n {
-                let col = &mut y_slab[ix * n..(ix + 1) * n];
-                for (iz, dst) in col.iter_mut().enumerate() {
-                    *dst = grid[(iz * n + iy) * n + ix];
+            let iy_off = iy * n;
+            let mut tile = [[C64::default(); FFT_TRANSPOSE_TILE]; FFT_TRANSPOSE_TILE];
+            for iz0 in (0..n).step_by(FFT_TRANSPOSE_TILE) {
+                let h = (n - iz0).min(FFT_TRANSPOSE_TILE);
+                for ix0 in (0..n).step_by(FFT_TRANSPOSE_TILE) {
+                    let w = (n - ix0).min(FFT_TRANSPOSE_TILE);
+                    for dz in 0..h {
+                        let src = &grid[(iz0 + dz) * n2 + iy_off + ix0..];
+                        tile[dz][..w].copy_from_slice(&src[..w]);
+                    }
+                    for dx in 0..w {
+                        let dst = &mut y_slab[(ix0 + dx) * n + iz0..];
+                        for dz in 0..h {
+                            dst[dz] = tile[dz][dx];
+                        }
+                    }
                 }
-                fft_1d(col, false);
+            }
+            for ix in 0..n {
+                plan.fft_in_place(&mut y_slab[ix * n..(ix + 1) * n], false);
             }
         });
 
@@ -1860,14 +1969,28 @@ fn fft_3d_real(data: &[f64], n: usize) -> Vec<C64> {
 
     let z_buf = fft_3d_complex_to_zbuf(grid, n);
 
+    let tile_z = FFT_TRANSPOSE_TILE.min(n);
     let mut out = vec![C64::default(); total];
-    out.par_chunks_mut(n2)
+    out.par_chunks_mut(tile_z * n2)
         .enumerate()
-        .for_each(|(iz, z_slab)| {
+        .for_each(|(blk, out_chunk)| {
+            let iz0 = blk * tile_z;
+            let actual_tz = out_chunk.len() / n2;
+            let mut tile = [[C64::default(); FFT_TRANSPOSE_TILE]; FFT_TRANSPOSE_TILE];
             for iy in 0..n {
                 let row_off = iy * n;
-                for ix in 0..n {
-                    z_slab[row_off + ix] = z_buf[(iy * n + ix) * n + iz];
+                for ix0 in (0..n).step_by(FFT_TRANSPOSE_TILE) {
+                    let w = (n - ix0).min(FFT_TRANSPOSE_TILE);
+                    for dx in 0..w {
+                        let src = &z_buf[(iy * n + ix0 + dx) * n + iz0..];
+                        tile[dx][..actual_tz].copy_from_slice(&src[..actual_tz]);
+                    }
+                    for dz in 0..actual_tz {
+                        let dst = &mut out_chunk[dz * n2 + row_off + ix0..];
+                        for dx in 0..w {
+                            dst[dx] = tile[dx][dz];
+                        }
+                    }
                 }
             }
         });
@@ -1950,26 +2073,46 @@ fn fft_3d_real_pair(a: &[f64], b: &[f64], n: usize) -> (Vec<C64>, Vec<C64>) {
     let z_buf = fft_3d_complex_to_zbuf(grid, n);
 
     let mask = n - 1;
+    let tile_z = FFT_TRANSPOSE_TILE.min(n);
     let mut fa = vec![C64::default(); total];
     let mut fb = vec![C64::default(); total];
-    fa.par_chunks_mut(n2)
-        .zip(fb.par_chunks_mut(n2))
+    fa.par_chunks_mut(tile_z * n2)
+        .zip(fb.par_chunks_mut(tile_z * n2))
         .enumerate()
-        .for_each(|(iz, (fa_slab, fb_slab))| {
-            let mz = (n - iz) & mask;
+        .for_each(|(blk, (fa_chunk, fb_chunk))| {
+            let iz0 = blk * tile_z;
+            let actual_tz = fa_chunk.len() / n2;
+            let mut tile_p = [[C64::default(); FFT_TRANSPOSE_TILE]; FFT_TRANSPOSE_TILE];
+            let mut tile_m = [[C64::default(); FFT_TRANSPOSE_TILE]; FFT_TRANSPOSE_TILE];
             for iy in 0..n {
                 let my = (n - iy) & mask;
                 let row_off = iy * n;
-                for ix in 0..n {
-                    let mx = (n - ix) & mask;
-                    let cp = z_buf[(iy * n + ix) * n + iz];
-                    let cm = z_buf[(my * n + mx) * n + mz];
-                    fa_slab[row_off + ix] =
-                        C64::new(0.5 * (cp.re + cm.re), 0.5 * (cp.im - cm.im));
-                    fb_slab[row_off + ix] = C64::new(
-                        half_inv_scale * (cp.im + cm.im),
-                        half_inv_scale * (cm.re - cp.re),
-                    );
+                for ix0 in (0..n).step_by(FFT_TRANSPOSE_TILE) {
+                    let w = (n - ix0).min(FFT_TRANSPOSE_TILE);
+                    for dx in 0..w {
+                        let ix = ix0 + dx;
+                        let mx = (n - ix) & mask;
+                        let src_p = &z_buf[(iy * n + ix) * n + iz0..];
+                        tile_p[dx][..actual_tz].copy_from_slice(&src_p[..actual_tz]);
+                        let src_m_base = (my * n + mx) * n;
+                        for (dz, slot) in tile_m[dx].iter_mut().enumerate().take(actual_tz) {
+                            let mz = (n - (iz0 + dz)) & mask;
+                            *slot = z_buf[src_m_base + mz];
+                        }
+                    }
+                    for dz in 0..actual_tz {
+                        let fa_dst = &mut fa_chunk[dz * n2 + row_off + ix0..];
+                        let fb_dst = &mut fb_chunk[dz * n2 + row_off + ix0..];
+                        for dx in 0..w {
+                            let cp = tile_p[dx][dz];
+                            let cm = tile_m[dx][dz];
+                            fa_dst[dx] = C64::new(0.5 * (cp.re + cm.re), 0.5 * (cp.im - cm.im));
+                            fb_dst[dx] = C64::new(
+                                half_inv_scale * (cp.im + cm.im),
+                                half_inv_scale * (cm.re - cp.re),
+                            );
+                        }
+                    }
                 }
             }
         });
@@ -2266,36 +2409,141 @@ pub fn compute_mhd_turbulence(cube: &MhdCube3D) -> TurbulenceResult {
         }
     }
 
-    // Real-space Parseval check + physical energy densities & Mach numbers.
-    let mut total_eb_real = 0.0_f64;
-    let mut u_b_sum = 0.0_f64;
-    let mut u_k_sum = 0.0_f64;
-    let mut beta_log_sum = 0.0_f64;
-    let mut ma_sum = 0.0_f64;
-    let mut ms_sum = 0.0_f64;
+    // Fused parallel real-space Parseval check + physical energy densities, Mach numbers,
+    // and 16-shell radial profile (reusing b2_ug, v2_cms, rho_cgs, p_th, and M_A per voxel).
+    const N_RBINS: usize = 16;
+    let r_max = cube.half_extent_kpc;
+    let r_max_sq = r_max * r_max;
+    let dr = r_max / (N_RBINS as f64);
+    let inv_dr = 1.0 / dr;
 
-    for idx in 0..total {
-        let b2_ug = cube.bx_ug[idx].powi(2) + cube.by_ug[idx].powi(2) + cube.bz_ug[idx].powi(2);
-        total_eb_real += 0.5 * b2_ug;
-        let ub = (b2_ug * 1.0e-12) / (8.0 * PI);
-        let v2_cms = (cube.vx_kms[idx].powi(2)
-            + cube.vy_kms[idx].powi(2)
-            + cube.vz_kms[idx].powi(2))
-            * 1.0e10;
-        let uk = 0.5 * cube.rho_cgs(idx) * v2_cms;
-        u_b_sum += ub;
-        u_k_sum += uk;
-        beta_log_sum += cube.plasma_beta(idx).ln();
-        ma_sum += cube.alfven_mach(idx);
-        let v_kms = (v2_cms * 1.0e-10).sqrt();
-        ms_sum += (v_kms / cube.sound_speed_kms(idx)).clamp(0.0, 200.0);
+    let inv_8pi_1e12 = 1.0e-12 / (8.0 * PI);
+    let four_pi = 4.0 * PI;
+    let mp_over_x = M_P_G / X_HYDROGEN;
+    let p_th_pref = K_B_ERG_K / (X_HYDROGEN * MU_IONIZED);
+    let cs_pref = GAMMA_GAS * K_B_ERG_K / (MU_IONIZED * M_P_G);
+    let coords_kpc: Vec<f64> = (0..n).map(|i| cube.coord_kpc(i)).collect();
+    let n2 = n * n;
+
+    struct RealSpaceAcc {
+        total_eb_real: f64,
+        u_b_sum: f64,
+        u_k_sum: f64,
+        beta_log_sum: f64,
+        ma_sum: f64,
+        ms_sum: f64,
+        r_cnt: [usize; N_RBINS],
+        r_b2: [f64; N_RBINS],
+        r_ub: [f64; N_RBINS],
+        r_uth: [f64; N_RBINS],
+        r_uk: [f64; N_RBINS],
+        r_ma: [f64; N_RBINS],
     }
-    total_eb_real /= total as f64;
+
+    impl RealSpaceAcc {
+        fn new() -> Self {
+            Self {
+                total_eb_real: 0.0,
+                u_b_sum: 0.0,
+                u_k_sum: 0.0,
+                beta_log_sum: 0.0,
+                ma_sum: 0.0,
+                ms_sum: 0.0,
+                r_cnt: [0; N_RBINS],
+                r_b2: [0.0; N_RBINS],
+                r_ub: [0.0; N_RBINS],
+                r_uth: [0.0; N_RBINS],
+                r_uk: [0.0; N_RBINS],
+                r_ma: [0.0; N_RBINS],
+            }
+        }
+
+        fn merge(mut self, other: Self) -> Self {
+            self.total_eb_real += other.total_eb_real;
+            self.u_b_sum += other.u_b_sum;
+            self.u_k_sum += other.u_k_sum;
+            self.beta_log_sum += other.beta_log_sum;
+            self.ma_sum += other.ma_sum;
+            self.ms_sum += other.ms_sum;
+            for bi in 0..N_RBINS {
+                self.r_cnt[bi] += other.r_cnt[bi];
+                self.r_b2[bi] += other.r_b2[bi];
+                self.r_ub[bi] += other.r_ub[bi];
+                self.r_uth[bi] += other.r_uth[bi];
+                self.r_uk[bi] += other.r_uk[bi];
+                self.r_ma[bi] += other.r_ma[bi];
+            }
+            self
+        }
+    }
+
+    let acc = (0..n)
+        .into_par_iter()
+        .fold(RealSpaceAcc::new, |mut acc, iz| {
+            let z = coords_kpc[iz];
+            let z2 = z * z;
+            let z_off = iz * n2;
+            for iy in 0..n {
+                let y = coords_kpc[iy];
+                let yz2 = y * y + z2;
+                let row_off = z_off + iy * n;
+                for (ix, &x) in coords_kpc.iter().enumerate().take(n) {
+                    let idx = row_off + ix;
+                    let bx = cube.bx_ug[idx];
+                    let by = cube.by_ug[idx];
+                    let bz = cube.bz_ug[idx];
+                    let b2_ug = bx * bx + by * by + bz * bz;
+                    let ub = b2_ug * inv_8pi_1e12;
+
+                    let vx = cube.vx_kms[idx];
+                    let vy = cube.vy_kms[idx];
+                    let vz = cube.vz_kms[idx];
+                    let v2_kms = vx * vx + vy * vy + vz * vz;
+                    let v2_cms = v2_kms * 1.0e10;
+
+                    let nh = cube.nh_cm3[idx].max(1.0e-10);
+                    let temp = cube.temp_k[idx].max(10.0);
+                    let rho = nh * mp_over_x;
+                    let p_th = nh * p_th_pref * temp;
+                    let uk = 0.5 * rho * v2_cms;
+
+                    let beta = (p_th / ub.max(1.0e-30)).clamp(1.0e-3, 1.0e6);
+                    let v_kms = v2_kms.sqrt();
+                    let b_g = b2_ug.sqrt() * 1.0e-6;
+                    let va_kms = ((b_g / (four_pi * rho).sqrt()) * 1.0e-5).max(1.0e-3);
+                    let ma = (v_kms / va_kms).clamp(0.0, 1.0e3);
+                    let cs_kms = ((cs_pref * temp).sqrt() * 1.0e-5).max(0.1);
+                    let ms = (v_kms / cs_kms).clamp(0.0, 200.0);
+
+                    acc.total_eb_real += 0.5 * b2_ug;
+                    acc.u_b_sum += ub;
+                    acc.u_k_sum += uk;
+                    acc.beta_log_sum += beta.ln();
+                    acc.ma_sum += ma;
+                    acc.ms_sum += ms;
+
+                    let r2 = x * x + yz2;
+                    if r2 < r_max_sq {
+                        let bi = ((r2.sqrt() * inv_dr).floor() as usize).min(N_RBINS - 1);
+                        acc.r_cnt[bi] += 1;
+                        acc.r_b2[bi] += b2_ug;
+                        acc.r_ub[bi] += ub;
+                        acc.r_uth[bi] += 1.5 * p_th;
+                        acc.r_uk[bi] += uk;
+                        acc.r_ma[bi] += ma;
+                    }
+                }
+            }
+            acc
+        })
+        .reduce(RealSpaceAcc::new, RealSpaceAcc::merge);
+
+    let total_eb_real = acc.total_eb_real / (total as f64);
     let b_rms_ug = (2.0 * total_eb_real).sqrt();
-    let eb_ek_ratio = u_b_sum / u_k_sum.max(1.0e-30);
-    let mean_beta = (beta_log_sum / (total as f64)).exp();
-    let mean_alfven_mach = ma_sum / (total as f64);
-    let mean_sonic_mach = ms_sum / (total as f64);
+    let eb_ek_ratio = acc.u_b_sum / acc.u_k_sum.max(1.0e-30);
+    let mean_beta = (acc.beta_log_sum / (total as f64)).exp();
+    let mean_alfven_mach = acc.ma_sum / (total as f64);
+    let mean_sonic_mach = acc.ms_sum / (total as f64);
 
     // Anchor Kolmogorov (k^-5/3) & Burgers (k^-2) reference curves at k_index = 2.
     let anchor_idx = 2.min(n_shells);
@@ -2351,67 +2599,24 @@ pub fn compute_mhd_turbulence(cube: &MhdCube3D) -> TurbulenceResult {
     let solenoidal_fraction = total_ek_sol / ek_tot;
     let compressive_fraction = total_ek_comp / ek_tot;
 
-    // Radial Magnetic Energy & Plasma-beta Profile (16 spherical shells).
-    let n_rbins = 16usize;
-    let r_max = cube.half_extent_kpc;
-    let dr = r_max / (n_rbins as f64);
-    let mut r_cnt = vec![0usize; n_rbins];
-    let mut r_b2 = vec![0.0_f64; n_rbins];
-    let mut r_ub = vec![0.0_f64; n_rbins];
-    let mut r_uth = vec![0.0_f64; n_rbins];
-    let mut r_uk = vec![0.0_f64; n_rbins];
-    let mut r_ma = vec![0.0_f64; n_rbins];
-
-    for iz in 0..n {
-        let z = cube.coord_kpc(iz);
-        for iy in 0..n {
-            let y = cube.coord_kpc(iy);
-            for ix in 0..n {
-                let x = cube.coord_kpc(ix);
-                let r = x.hypot(y).hypot(z);
-                if r >= r_max {
-                    continue;
-                }
-                let bi = ((r / dr).floor() as usize).min(n_rbins - 1);
-                let idx = cube.idx(ix, iy, iz);
-                let b2 = cube.bx_ug[idx].powi(2)
-                    + cube.by_ug[idx].powi(2)
-                    + cube.bz_ug[idx].powi(2);
-                let ub = (b2 * 1.0e-12) / (8.0 * PI);
-                let uth = 1.5 * cube.thermal_pressure_cgs(idx);
-                let v2_cms = (cube.vx_kms[idx].powi(2)
-                    + cube.vy_kms[idx].powi(2)
-                    + cube.vz_kms[idx].powi(2))
-                    * 1.0e10;
-                let uk = 0.5 * cube.rho_cgs(idx) * v2_cms;
-                r_cnt[bi] += 1;
-                r_b2[bi] += b2;
-                r_ub[bi] += ub;
-                r_uth[bi] += uth;
-                r_uk[bi] += uk;
-                r_ma[bi] += cube.alfven_mach(idx);
-            }
-        }
-    }
-
-    let mut radial_profile = Vec::with_capacity(n_rbins);
-    for bi in 0..n_rbins {
-        if r_cnt[bi] == 0 {
+    let mut radial_profile = Vec::with_capacity(N_RBINS);
+    for bi in 0..N_RBINS {
+        if acc.r_cnt[bi] == 0 {
             continue;
         }
-        let inv = 1.0 / (r_cnt[bi] as f64);
-        let ub = (r_ub[bi] * inv).max(1.0e-22);
-        let uth = (r_uth[bi] * inv).max(1.0e-22);
-        let uk = (r_uk[bi] * inv).max(1.0e-22);
+        let inv = 1.0 / (acc.r_cnt[bi] as f64);
+        let ub = (acc.r_ub[bi] * inv).max(1.0e-22);
+        let uth = (acc.r_uth[bi] * inv).max(1.0e-22);
+        let uk = (acc.r_uk[bi] * inv).max(1.0e-22);
         let p_th = uth / 1.5;
         radial_profile.push(RadialMhdBin {
             r_kpc: ((bi as f64) + 0.5) * dr,
-            b_rms_ug: (r_b2[bi] * inv).sqrt(),
+            b_rms_ug: (acc.r_b2[bi] * inv).sqrt(),
             u_b_erg_cm3: ub,
             u_th_erg_cm3: uth,
             u_k_erg_cm3: uk,
             plasma_beta: (p_th / ub).clamp(1.0e-3, 1.0e6),
-            alfven_mach: r_ma[bi] * inv,
+            alfven_mach: acc.r_ma[bi] * inv,
             eb_ek_ratio: ub / uk,
         });
     }
@@ -3858,5 +4063,105 @@ mod tests {
                 nh[idx]
             );
         }
+    }
+
+    #[test]
+    fn batch13_fft3d_tiled_transpose_and_pair_parity() {
+        // Exercise n = 32 (2x2 tiles of 16x16) to verify tiled transpose + cached plan accuracy.
+        let n = 32usize;
+        let total = n * n * n;
+        let mut rng = 0xB13A_0001_u64;
+        let a: Vec<f64> = (0..total).map(|_| rand_u01(&mut rng) * 2.0 - 1.0).collect();
+        let b: Vec<f64> = (0..total).map(|_| (rand_u01(&mut rng) * 2.0 - 1.0) * 1.0e-3).collect();
+
+        let fa_single = fft_3d_real(&a, n);
+        let fb_single = fft_3d_real(&b, n);
+        let (fa_pair, fb_pair) = fft_3d_real_pair(&a, &b, n);
+
+        assert_eq!(fa_single.len(), total);
+        assert_eq!(fa_pair.len(), total);
+        let mut parseval_a_k = 0.0_f64;
+        let mut parseval_a_r = 0.0_f64;
+        for i in 0..total {
+            assert!((fa_single[i].re - fa_pair[i].re).abs() <= 1.0e-10);
+            assert!((fa_single[i].im - fa_pair[i].im).abs() <= 1.0e-10);
+            assert!((fb_single[i].re - fb_pair[i].re).abs() <= 1.0e-12);
+            assert!((fb_single[i].im - fb_pair[i].im).abs() <= 1.0e-12);
+            parseval_a_k += fa_single[i].norm_sq();
+            parseval_a_r += a[i] * a[i];
+        }
+        let rel_parseval = (parseval_a_k / (total as f64) - parseval_a_r).abs() / parseval_a_r;
+        assert!(rel_parseval <= 1.0e-12, "Parseval error: {rel_parseval}");
+    }
+
+    #[test]
+    fn batch13_current_helicity_and_fused_turbulence_parity() {
+        let snap = GasSnapshot::generate_synthetic_cgm(256, 77);
+        let cube = deposit_mhd_grid(&snap, 16, None);
+        let (j_fast, h_fast) = cube.compute_current_and_helicity();
+
+        // Scalar reference using hypot
+        let n = cube.n;
+        let inv_2dx_cm = 1.0 / (2.0 * cube.dx_kpc * KPC_TO_CM);
+        let pref = C_CMS / (4.0 * PI) * 1.0e-6;
+        let scale_j = 1.0e18;
+        for iz in 0..n {
+            let izm = (iz + n - 1) % n;
+            let izp = (iz + 1) % n;
+            for iy in 0..n {
+                let iym = (iy + n - 1) % n;
+                let iyp = (iy + 1) % n;
+                for ix in 0..n {
+                    let ixm = (ix + n - 1) % n;
+                    let ixp = (ix + 1) % n;
+                    let dbz_dy = (cube.bz_ug[cube.idx(ix, iyp, iz)] - cube.bz_ug[cube.idx(ix, iym, iz)]) * inv_2dx_cm;
+                    let dby_dz = (cube.by_ug[cube.idx(ix, iy, izp)] - cube.by_ug[cube.idx(ix, iy, izm)]) * inv_2dx_cm;
+                    let dbx_dz = (cube.bx_ug[cube.idx(ix, iy, izp)] - cube.bx_ug[cube.idx(ix, iy, izm)]) * inv_2dx_cm;
+                    let dbz_dx = (cube.bz_ug[cube.idx(ixp, iy, iz)] - cube.bz_ug[cube.idx(ixm, iy, iz)]) * inv_2dx_cm;
+                    let dby_dx = (cube.by_ug[cube.idx(ixp, iy, iz)] - cube.by_ug[cube.idx(ixm, iy, iz)]) * inv_2dx_cm;
+                    let dbx_dy = (cube.bx_ug[cube.idx(ix, iyp, iz)] - cube.bx_ug[cube.idx(ix, iym, iz)]) * inv_2dx_cm;
+                    let jx = pref * (dbz_dy - dby_dz);
+                    let jy = pref * (dbx_dz - dbz_dx);
+                    let jz = pref * (dby_dx - dbx_dy);
+                    let idx = cube.idx(ix, iy, iz);
+                    let jm_ref = jx.hypot(jy).hypot(jz) * scale_j;
+                    let hc_ref = (jx * cube.bx_ug[idx] + jy * cube.by_ug[idx] + jz * cube.bz_ug[idx]) * scale_j;
+                    assert!((j_fast[idx] - jm_ref).abs() <= 1.0e-12 * jm_ref.abs().max(1.0));
+                    assert!((h_fast[idx] - hc_ref).abs() <= 1.0e-12 * hc_ref.abs().max(1.0));
+                }
+            }
+        }
+
+        // Verify fused turbulence real-space reductions against per-voxel helper methods.
+        let turb = compute_mhd_turbulence(&cube);
+        let total = n * n * n;
+        let mut beta_log_ref = 0.0_f64;
+        let mut ma_ref = 0.0_f64;
+        let mut ms_ref = 0.0_f64;
+        for idx in 0..total {
+            beta_log_ref += cube.plasma_beta(idx).ln();
+            ma_ref += cube.alfven_mach(idx);
+            let v_kms = (cube.vx_kms[idx].powi(2) + cube.vy_kms[idx].powi(2) + cube.vz_kms[idx].powi(2)).sqrt();
+            ms_ref += (v_kms / cube.sound_speed_kms(idx)).clamp(0.0, 200.0);
+        }
+        let mean_beta_ref = (beta_log_ref / (total as f64)).exp();
+        let mean_ma_ref = ma_ref / (total as f64);
+        let mean_ms_ref = ms_ref / (total as f64);
+        assert!((turb.mean_beta - mean_beta_ref).abs() <= 1.0e-11 * mean_beta_ref.max(1.0));
+        assert!((turb.mean_alfven_mach - mean_ma_ref).abs() <= 1.0e-11 * mean_ma_ref.max(1.0));
+        assert!((turb.mean_sonic_mach - mean_ms_ref).abs() <= 1.0e-11 * mean_ms_ref.max(1.0));
+        assert!(!turb.radial_profile.is_empty());
+    }
+
+    #[test]
+    fn batch13_lic_2d_hann_table_and_percentile_selection() {
+        let n = 32usize;
+        let vx: Vec<f64> = (0..n * n).map(|i| (i % n) as f64 - 16.0).collect();
+        let vy: Vec<f64> = (0..n * n).map(|i| -((i / n) as f64 - 16.0)).collect();
+        let lic_a = compute_lic_2d(&vx, &vy, n, 24, 12345);
+        let lic_b = compute_lic_2d(&vx, &vy, n, 24, 12345);
+        assert_eq!(lic_a, lic_b);
+        assert_eq!(lic_a.len(), n * n);
+        assert!(lic_a.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0));
     }
 }

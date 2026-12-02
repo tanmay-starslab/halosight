@@ -342,7 +342,7 @@ def check_git_node_modules_untracked(root: Path) -> Tuple[int, List[str]]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Audit Cosmic Gas Studio UI & README invariants.")
+    parser = argparse.ArgumentParser(description="Audit HaloSight UI & README invariants.")
     parser.add_argument(
         "--root",
         type=Path,
@@ -362,7 +362,7 @@ def main() -> int:
     ]
 
     all_violations: List[str] = []
-    print(f"=== Cosmic Gas Studio UI & README Invariant Audit ({root}) ===")
+    print(f"=== HaloSight UI & README Invariant Audit ({root}) ===")
     for label, fn in checks:
         count, violations = fn(root)
         status = "PASS" if not violations else "FAIL"

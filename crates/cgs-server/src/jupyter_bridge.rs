@@ -51,8 +51,8 @@ pub const MAX_CODE_BYTES: usize = 64 * 1024;
 pub const MAX_CAPTURE_IMAGES: usize = 4;
 /// Maximum size per captured PNG image (4 MiB).
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
-/// `cgs_live_client.py` SDK version.
-pub const CGS_SDK_VERSION: &str = "2.0.0";
+/// `cgs_live_client.py` SDK version (aligned with workspace `ENGINE_VERSION`).
+pub const CGS_SDK_VERSION: &str = cgs_core::ENGINE_VERSION;
 
 /// Explicit high-value secret environment variable names always stripped from child Python.
 pub const REDACTED_ENV_VARS: &[&str] = &[
@@ -1580,7 +1580,7 @@ mod tests {
         assert!(status.execution_enabled);
         assert_eq!(status.timeout_secs, 15);
         assert_eq!(status.max_output_bytes, 256 * 1024);
-        assert_eq!(status.sdk_version, "2.0.0");
+        assert_eq!(status.sdk_version, cgs_core::ENGINE_VERSION);
         assert!(status.connect_snippet.contains("CgsClient"));
         assert!(status.connect_snippet.contains("http://127.0.0.1:19061"));
         assert!(!status.security_badge.contains('·'));

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HaloSight Python SDK v2 (`cgs_live_client.py`) — Zero-dependency
+"""HaloSight Python SDK (`cgs_live_client.py`) — Zero-dependency
 full-observatory REST & `/ws/live` JSON-RPC 2.0 client.
 
 Designed for Jupyter notebooks, the embedded HaloSight Notebook Console Drawer,
@@ -53,7 +53,7 @@ import time
 import urllib.parse
 from typing import Any, Iterable, Sequence
 
-SDK_VERSION = "2.0.0"
+SDK_VERSION = "0.6.0"
 _WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_WS_HANDSHAKE_HEADER_BYTES = 64 * 1024  # 64 KiB
 MAX_WS_FRAME_PAYLOAD_BYTES = 64 * 1024 * 1024  # 64 MiB
@@ -521,7 +521,7 @@ def _clean_payload(mapping: dict[str, Any]) -> dict[str, Any]:
 
 
 class HaloSightLiveClient:
-    """Full-Observatory v2 Python SDK for HaloSight (REST + `/ws/live` JSON-RPC 2.0)."""
+    """Full-Observatory Python SDK for HaloSight (REST + `/ws/live` JSON-RPC 2.0)."""
 
     sdk_version: str = SDK_VERSION
 
@@ -1911,7 +1911,7 @@ def _run_live_self_test(url: str, token: str | None) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="HaloSight Python SDK v2 (REST + Live JSON-RPC 2.0)"
+        description="HaloSight Python SDK (REST + Live JSON-RPC 2.0)"
     )
     parser.add_argument(
         "--url",
