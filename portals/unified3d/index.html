@@ -8333,12 +8333,18 @@ function capture3dFrameToParent(requestId) {
           dataUrl = comp.toDataURL("image/png");
         }
       }
+      const uWin = viewer?.uniforms?.uWin?.value;
+      const fieldRange =
+        uWin && Number.isFinite(uWin.x) && Number.isFinite(uWin.y) && uWin.y > uWin.x
+          ? [Number(uWin.x), Number(uWin.y)]
+          : undefined;
       postToParent({
         type: "cgs:capture-frame-result",
         requestId,
         dataUrl,
         width: canvas.width,
         height: canvas.height,
+        fieldRange,
       });
     } catch (err) {
       console.warn("[unified3d] cgs:capture-frame failed:", err);

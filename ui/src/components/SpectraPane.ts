@@ -1160,8 +1160,11 @@ function readThemePalette(isLight: boolean): ThemePalette {
 }
 
 function computeThemePalette(isLight: boolean, cvd: boolean): ThemePalette {
-  const cs = getComputedStyle(document.documentElement);
-  const css = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
+  const domIsLight =
+    typeof document !== 'undefined' &&
+    document.documentElement.getAttribute('data-theme') === 'light';
+  const cs = domIsLight === isLight ? getComputedStyle(document.documentElement) : null;
+  const css = (name: string, fallback: string) => (cs ? cs.getPropertyValue(name).trim() : '') || fallback;
 
   return {
     isLight,
@@ -8595,7 +8598,6 @@ export class SpectraPane {
     const displayCtx = this.ctx;
     const st = store.get();
     const pal = readThemePalette(st.theme === 'light');
-    const c = st.spectraControls;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
     const visible = this.getVisibleSpectra();
@@ -8639,11 +8641,60 @@ export class SpectraPane {
       this.drawSpectraHoverOverlay(displayCtx, w, h, visible, pal, st);
     };
 
+    this.renderStaticSpectraToContext(ctx, w, h, pal, st, visible);
+    finishLayer();
+  }
+
+  /**
+   * Renders the spectra panel onto a 2x HiDPI offscreen canvas in an explicit
+   * publication theme ('light' | 'dark') without mutating live UI state.
+   */
+  renderExportCanvas(themeOverride?: 'light' | 'dark'): HTMLCanvasElement | null {
+    const visible = this.getVisibleSpectra();
+    if (visible.length === 0) return null;
+    const baseW = Math.max(680, this.canvasWrapCssW || this.canvasWrap.clientWidth || 680);
+    const baseH = Math.max(520, this.canvasWrapCssH || this.canvasWrap.clientHeight || 520);
+    const scale = 2;
+    const off = document.createElement('canvas');
+    off.width = Math.round(baseW * scale);
+    off.height = Math.round(baseH * scale);
+    const ctx = off.getContext('2d');
+    if (!ctx) return null;
+
+    const st = store.get();
+    const isLight = themeOverride !== undefined ? themeOverride === 'light' : st.theme === 'light';
+    const pal = readThemePalette(isLight);
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    ctx.clearRect(0, 0, baseW, baseH);
+    ctx.fillStyle = pal.canvasBg;
+    ctx.fillRect(0, 0, baseW, baseH);
+    ctx.textBaseline = 'alphabetic';
+    ctx.textAlign = 'left';
+    const prevStackLayout = this.lastStackLayout;
+    const prevDetectLayout = this.lastDetectLayout;
+    try {
+      this.renderStaticSpectraToContext(ctx, baseW, baseH, pal, st, visible);
+    } finally {
+      this.lastStackLayout = prevStackLayout;
+      this.lastDetectLayout = prevDetectLayout;
+    }
+    return off;
+  }
+
+  private renderStaticSpectraToContext(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    pal: ThemePalette,
+    st: StudioState,
+    visible: IonSpectrum[],
+  ): void {
+    const c = st.spectraControls;
+
     if (this.viewMode === 'detectability') {
       ctx.save();
       this.drawDetectability(ctx, w, h, visible, pal, st, true);
       ctx.restore();
-      finishLayer();
       return;
     }
 
@@ -8651,7 +8702,6 @@ export class SpectraPane {
       ctx.save();
       this.drawVelocityStack(ctx, w, h, pal, st, true);
       ctx.restore();
-      finishLayer();
       return;
     }
 
@@ -9111,7 +9161,6 @@ export class SpectraPane {
         ctx.fillText(`+${vWinDisp}`, plotX + plotW, tickY);
       }
     }
-    finishLayer();
   }
 
   private drawVelocityStack(

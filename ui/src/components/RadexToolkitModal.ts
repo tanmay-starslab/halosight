@@ -2,7 +2,7 @@ import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
-import { escapeHtml } from '../utils/mathFormat';
+import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 
 export type RadexMoleculeId = 'co' | 'hcn' | 'hco_plus' | 'cs';
@@ -918,7 +918,7 @@ export class RadexToolkitModal {
       ctx.fillStyle = muted;
       ctx.font = `11px ${UI_MONO}`;
       ctx.textAlign = 'right';
-      const label = Math.abs(val) < 1e-30 ? '0.0e+0' : val.toExponential(1);
+      const label = Math.abs(val) < 1e-30 ? '0' : formatSciUnicode(val, 1);
       ctx.fillText(label, padL - 8, y + 4);
     }
 

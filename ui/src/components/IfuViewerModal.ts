@@ -1930,18 +1930,30 @@ export class IfuViewerModal {
 
   private exportCompositePng(): void {
     if (!this.meta) return;
+    const scale = 2;
+    const baseW = 960;
+    const baseH = 560;
     const out = document.createElement('canvas');
-    out.width = 960;
-    out.height = 560;
+    out.width = baseW * scale;
+    out.height = baseH * scale;
     const ctx = out.getContext('2d');
     if (!ctx) return;
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
     const isLight = store.get().theme === 'light';
     ctx.fillStyle = isLight ? '#faf9f5' : '#0d1119';
-    ctx.fillRect(0, 0, out.width, out.height);
+    ctx.fillRect(0, 0, baseW, baseH);
 
     ctx.fillStyle = isLight ? '#111318' : '#f1f5f9';
     ctx.font = '600 15px system-ui, sans-serif';
     ctx.fillText(`HaloSight | 3D FITS IFU: ${this.meta.name}`, 20, 28);
+
+    const drawContain = (src: HTMLCanvasElement, x: number, y: number, tw: number, th: number) => {
+      if (src.width <= 0 || src.height <= 0) return;
+      const ratio = Math.min(tw / src.width, th / src.height);
+      const dw = src.width * ratio;
+      const dh = src.height * ratio;
+      ctx.drawImage(src, x + (tw - dw) * 0.5, y + (th - dh) * 0.5, dw, dh);
+    };
 
     const mapSize = 270;
     const labels = ['Moment 0 (Flux)', 'Moment 1 (Velocity km/s)', 'Moment 2 (Dispersion km/s)'];
@@ -1951,9 +1963,9 @@ export class IfuViewerModal {
       ctx.fillStyle = isLight ? '#334155' : '#cbd5e1';
       ctx.font = '600 12px system-ui, sans-serif';
       ctx.fillText(labels[i], x, 50);
-      ctx.drawImage(canvases[i], x, 58, mapSize, mapSize);
+      drawContain(canvases[i], x, 58, mapSize, mapSize);
     }
-    ctx.drawImage(this.specCanvas, 20, 344, 920, 200);
+    drawContain(this.specCanvas, 20, 344, 920, 200);
     out.toBlob((blob) => {
       if (!blob) return;
       const filename = `halosight-ifu-moments-${Date.now()}.png`;

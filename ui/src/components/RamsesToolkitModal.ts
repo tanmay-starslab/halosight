@@ -1,5 +1,6 @@
 import { API_BASE } from '../api/client';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -1213,6 +1214,50 @@ export class RamsesToolkitModal {
     }
   }
 
+  private getCanvasPalette(): {
+    isLight: boolean;
+    bg: string;
+    grid: string;
+    text: string;
+    muted: string;
+    bar: string;
+    cyan: string;
+    amber: string;
+    emerald: string;
+    danger: string;
+  } {
+    const isLight =
+      store.get().theme === 'light' ||
+      (typeof document !== 'undefined' &&
+        document.documentElement.getAttribute('data-theme') === 'light');
+    if (isLight) {
+      return {
+        isLight: true,
+        bg: '#ffffff',
+        grid: 'rgba(15, 23, 42, 0.14)',
+        text: '#0f172a',
+        muted: '#475569',
+        bar: 'rgba(2, 132, 199, 0.55)',
+        cyan: '#0284c7',
+        amber: '#b45309',
+        emerald: '#059669',
+        danger: '#dc2626',
+      };
+    }
+    return {
+      isLight: false,
+      bg: '#0a101b',
+      grid: 'rgba(148, 163, 184, 0.16)',
+      text: '#cbd5e1',
+      muted: '#94a3b8',
+      bar: 'rgba(56, 189, 248, 0.55)',
+      cyan: '#38bdf8',
+      amber: '#f59e0b',
+      emerald: '#34d399',
+      danger: '#f87171',
+    };
+  }
+
   private drawPlot(): void {
     if (!this.root || !this.lastResponse) return;
     const canvas = this.root.querySelector<HTMLCanvasElement>('.ramses-canvas');
@@ -1227,7 +1272,8 @@ export class RamsesToolkitModal {
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    ctx.fillStyle = '#0a101b';
+    const pal = this.getCanvasPalette();
+    ctx.fillStyle = pal.bg;
     ctx.fillRect(0, 0, w, h);
 
     if (this.activePlotTab === 'octree') {
@@ -1246,6 +1292,7 @@ export class RamsesToolkitModal {
     levels: RamsesOctreeLevel[],
   ): void {
     if (levels.length === 0) return;
+    const pal = this.getCanvasPalette();
     const pad = { l: 56, r: 22, t: 24, b: 38 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
@@ -1254,7 +1301,7 @@ export class RamsesToolkitModal {
     const minLogCells = 0;
 
     // Gridlines
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+    ctx.strokeStyle = pal.grid;
     ctx.lineWidth = 1;
     for (let i = 0; i <= 4; i++) {
       const y = pad.t + (ph * i) / 4;
@@ -1270,10 +1317,10 @@ export class RamsesToolkitModal {
       const cx = pad.l + ((idx + 0.5) / levels.length) * pw;
       const logN = Math.log10(Math.max(1, lvl.cell_count));
       const barH = ((logN - minLogCells) / (maxLogCells - minLogCells)) * ph;
-      ctx.fillStyle = 'rgba(56, 189, 248, 0.55)';
+      ctx.fillStyle = pal.bar;
       ctx.fillRect(cx - barW / 2, pad.t + ph - barH, barW, barH);
 
-      ctx.fillStyle = '#94a3b8';
+      ctx.fillStyle = pal.muted;
       ctx.font = '11px monospace';
       ctx.textAlign = 'center';
       ctx.fillText(`L${lvl.level}`, cx, h - pad.b + 15);
@@ -1281,7 +1328,7 @@ export class RamsesToolkitModal {
 
     // Mass fraction overlay curve
     const maxMass = Math.max(...levels.map((l) => l.mass_fraction), 0.05);
-    ctx.strokeStyle = '#f59e0b';
+    ctx.strokeStyle = pal.amber;
     ctx.lineWidth = 2;
     ctx.beginPath();
     levels.forEach((lvl, idx) => {
@@ -1292,7 +1339,7 @@ export class RamsesToolkitModal {
     });
     ctx.stroke();
 
-    ctx.fillStyle = '#cbd5e1';
+    ctx.fillStyle = pal.text;
     ctx.font = '11px sans-serif';
     ctx.textAlign = 'left';
     ctx.fillText('Blue bars: log₁₀(AMR Cells) | Amber line: Mass Fraction fM(L)', pad.l, 15);
@@ -1305,6 +1352,7 @@ export class RamsesToolkitModal {
     curve: RamsesJeansPoint[],
   ): void {
     if (curve.length < 2) return;
+    const pal = this.getCanvasPalette();
     const pad = { l: 56, r: 22, t: 24, b: 38 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
@@ -1343,16 +1391,16 @@ export class RamsesToolkitModal {
       ctx.setLineDash([]);
     };
 
-    drawSeries((p) => p.t_truelove_k, '#f87171', [5, 4]);
-    drawSeries((p) => p.t_poly_k, '#fbbf24', [3, 3]);
-    drawSeries((p) => p.t_eff_k, '#38bdf8');
+    drawSeries((p) => p.t_truelove_k, pal.danger, [5, 4]);
+    drawSeries((p) => p.t_poly_k, pal.amber, [3, 3]);
+    drawSeries((p) => p.t_eff_k, pal.cyan);
 
-    ctx.fillStyle = '#94a3b8';
+    ctx.fillStyle = pal.muted;
     ctx.font = '11px sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText('log₁₀(nH / cm⁻³)', pad.l + pw / 2, h - 10);
     ctx.textAlign = 'left';
-    ctx.fillStyle = '#cbd5e1';
+    ctx.fillStyle = pal.text;
     ctx.fillText('Cyan: Effective T | Amber: Polytropic Floor | Red dashed: Truelove Limit', pad.l, 15);
   }
 
@@ -1364,6 +1412,7 @@ export class RamsesToolkitModal {
     summary: RamsesSummary,
   ): void {
     if (pdf.length < 2) return;
+    const pal = this.getCanvasPalette();
     const pad = { l: 56, r: 22, t: 24, b: 38 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
@@ -1394,7 +1443,7 @@ export class RamsesToolkitModal {
     }
 
     // Volume PDF
-    ctx.strokeStyle = '#38bdf8';
+    ctx.strokeStyle = pal.cyan;
     ctx.lineWidth = 2;
     ctx.beginPath();
     pdf.forEach((pt, idx) => {
@@ -1406,7 +1455,7 @@ export class RamsesToolkitModal {
     ctx.stroke();
 
     // Mass PDF
-    ctx.strokeStyle = '#34d399';
+    ctx.strokeStyle = pal.emerald;
     ctx.lineWidth = 2;
     ctx.beginPath();
     pdf.forEach((pt, idx) => {
@@ -1420,7 +1469,7 @@ export class RamsesToolkitModal {
     // Vertical s_crit line
     if (summary.s_crit >= sMin && summary.s_crit <= sMax) {
       const xc = mapX(summary.s_crit);
-      ctx.strokeStyle = '#f59e0b';
+      ctx.strokeStyle = pal.amber;
       ctx.setLineDash([5, 4]);
       ctx.beginPath();
       ctx.moveTo(xc, pad.t);
@@ -1429,12 +1478,12 @@ export class RamsesToolkitModal {
       ctx.setLineDash([]);
     }
 
-    ctx.fillStyle = '#94a3b8';
+    ctx.fillStyle = pal.muted;
     ctx.font = '11px sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText('Log Overdensity s = ln(ρ / ρ₀)', pad.l + pw / 2, h - 10);
     ctx.textAlign = 'left';
-    ctx.fillStyle = '#cbd5e1';
+    ctx.fillStyle = pal.text;
     ctx.fillText('Cyan: Volume PDF pV(s) | Green: Mass PDF pM(s) | Amber: s_crit', pad.l, 15);
   }
 }
