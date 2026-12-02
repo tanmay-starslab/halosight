@@ -745,6 +745,30 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     keywords: ['halotools', 'halomod', 'hod', 'zheng07', 'clustering', 'power spectrum', 'wp', 'bias', 'satellite'],
   },
   {
+    id: 'halox',
+    name: 'halox (JAX HMF)',
+    domain: 'cosmology',
+    domainLabel: 'Differentiable Halo Model',
+    summary: 'Differentiable Tinker+08/10 HMF dn/dlnM, linear bias b(M, z), Eisenstein-Hu P(k), Diemer-Joyce / Dutton-Maccio c(M, z), and autodiff cosmological sensitivities.',
+    citation: 'Tinker et al. (2008), ApJ, 688, 709; Tinker et al. (2010), ApJ, 724, 878; Keruzore (halox)',
+    bibtex: `@article{Tinker2008HMF,
+  author  = {Tinker, Jeremy and Kravtsov, Andrey V. and Klypin, Anatoly and Abazajian, Kevork and Warren, Michael and Yepes, Gustavo and Gottlober, Stefan and Holz, Daniel E.},
+  title   = {Toward a Halo Mass Function for Precision Cosmology: The Limits of Universality},
+  journal = {ApJ},
+  year    = {2008},
+  volume  = {688},
+  pages   = {709--728},
+  doi     = {10.1086/591439}
+}`,
+    nativeEngineLabel: 'Instant Rust Forward-Mode Autodiff',
+    externalCodeName: 'halox + JAX',
+    installCmd: 'pip install jax jaxlib halox',
+    canonicalDeckFilename: 'run_halox.py',
+    supportsPopout: true,
+    deepLinkLabId: 'halox',
+    keywords: ['halox', 'jax', 'autodiff', 'hmf', 'tinker08', 'tinker10', 'bias', 'concentration', 'diemer19', 'dutton14', 'sigma8', 'omega_m', 'sensitivity'],
+  },
+  {
     id: 'rebound',
     name: 'REBOUND',
     domain: 'dynamics',
@@ -1773,6 +1797,17 @@ export function generateCanonicalDeckPreview(
         `sampler.run_mcmc(p0, 360, progress=False)`,
         `dsampler = dynesty.DynamicNestedSampler(log_likelihood, prior_transform, ndim=3, nlive=60)`,
         `dsampler.run_nested(dlogz_init=0.10, print_progress=False)`,
+      ].join('\n');
+
+    case 'halox':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge: fkeruzore/halox + JAX)`,
+        `import jax`,
+        `import jax.numpy as jnp`,
+        `from halox import hmf as hx_hmf`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `masses = jnp.logspace(10.0, 15.5, 64)`,
+        `jac_s8 = jax.jacfwd(lambda s8: jnp.log(hx_hmf.dn_dlnm(masses, z=${z.toFixed(4)}, sigma8=s8)))(0.8111)`,
       ].join('\n');
 
     case 'msaexp':

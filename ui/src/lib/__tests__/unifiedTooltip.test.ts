@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { settingsStore } from '../../state/settings';
 import {
@@ -117,8 +119,11 @@ class MockElement {
     if (selector === ':focus-visible') return true;
     const parts = selector.split(',').map((s) => s.trim());
     for (const part of parts) {
-      const m = part.match(/^\[([a-zA-Z0-9_-]+)\]$/);
-      if (m && this.hasAttribute(m[1])) return true;
+      const attrMatch = part.match(/^\[([a-zA-Z0-9_-]+)\]$/);
+      if (attrMatch && this.hasAttribute(attrMatch[1])) return true;
+      const idMatch = part.match(/^#([a-zA-Z0-9_-]+)$/);
+      if (idMatch && this.id === idMatch[1]) return true;
+      if (/^[a-zA-Z]+$/.test(part) && this.tagName === part.toUpperCase()) return true;
     }
     return false;
   }
@@ -736,5 +741,130 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
 
     mockDoc.dispatch('keydown', { key: 'Escape' });
     assert.equal(controller.isVisible(), false);
+  });
+
+  it('produces STRICTLY 1 visible tooltip when hovering an element with BOTH data-tooltip and data-tip-title/data-tip', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    settingsStore.update({ tooltipShowDetails: true, tooltipDelayMs: 120 });
+    controller.install();
+
+    const btn = mockDoc.createElement('button');
+    btn.setAttribute('data-tooltip', 'Short');
+    btn.setAttribute('data-tip-title', '3D Render Studio');
+    btn.setAttribute('data-tip', 'Focus interactive 3D volume ray-marching and camera presets.');
+    mockDoc.body.appendChild(btn);
+
+    mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+
+    const tooltipNodes = mockDoc.querySelectorAll('[data-cgs-tooltip]');
+    assert.equal(tooltipNodes.length, 1, 'strictly ONE tooltip element must exist in the entire DOM');
+    const card = tooltipNodes[0];
+    assert.equal(card.classList.contains('visible'), true, 'singleton tooltip must be visible');
+    const titleSlot = card.children[0].children[0];
+    const bodySlot = card.children[1];
+    assert.equal(titleSlot.textContent, '3D Render Studio');
+    assert.equal(bodySlot.textContent, 'Focus interactive 3D volume ray-marching and camera presets.');
+    assert.ok(
+      !titleSlot.textContent.includes('Short') && !bodySlot.textContent.includes('Short'),
+      'rich data-tip-title/data-tip must take precedence without duplicating data-tooltip',
+    );
+  });
+
+  it('enforces a strict per-document singleton controller and cross-frame cgs-hide-tooltip coordination', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    settingsStore.update({ tooltipDelayMs: 120 });
+
+    const postedMessages: unknown[] = [];
+    const iframe = mockDoc.createElement('iframe') as MockElement & {
+      contentWindow?: { postMessage: (msg: unknown, targetOrigin: string) => void };
+    };
+    iframe.contentWindow = {
+      postMessage: (msg: unknown) => postedMessages.push(msg),
+    };
+    mockDoc.body.appendChild(iframe);
+
+    const btn = mockDoc.createElement('button');
+    btn.setAttribute('data-tip-title', '3D Render Studio');
+    mockDoc.body.appendChild(btn);
+
+    controller.install();
+    const secondController = new UnifiedTooltipController();
+    secondController.install();
+
+    try {
+      assert.equal(
+        mockDoc.querySelectorAll('[data-cgs-tooltip]').length,
+        1,
+        'installing a second controller must dispose the first and keep strictly ONE tooltip node',
+      );
+
+      mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+      t.mock.timers.tick(120);
+      assert.equal(secondController.isVisible(), true);
+      assert.equal(controller.isVisible(), false, 'disposed controller must not show a duplicate tooltip');
+      assert.ok(
+        postedMessages.some(
+          (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'cgs-hide-tooltip',
+        ),
+        'showing parent tooltip must notify child iframes to hide their tooltips',
+      );
+
+      // Receiving cgs-hide-tooltip from an iframe hides the parent tooltip immediately
+      mockWin.dispatch('message', { data: { type: 'cgs-hide-tooltip' } });
+      assert.equal(secondController.isVisible(), false, 'cgs-hide-tooltip message must hide parent tooltip');
+
+      // Moving pointer onto an iframe hides the parent tooltip immediately
+      mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+      t.mock.timers.tick(120);
+      assert.equal(secondController.isVisible(), true);
+      mockDoc.dispatch('pointerover', { target: iframe, pointerType: 'mouse' });
+      assert.equal(secondController.isVisible(), false, 'hovering an iframe must hide parent tooltip immediately');
+    } finally {
+      secondController.dispose();
+    }
+  });
+
+  it('has zero competing [data-tooltip]::after or [data-tip]::after CSS tooltip rules in ui/src/styles/ and zero dual-attribute conflicts on shell controls', () => {
+    const stylesDir = resolve(process.cwd(), 'src', 'styles');
+    const cssFiles = readdirSync(stylesDir).filter((f) => f.endsWith('.css'));
+    assert.ok(cssFiles.length > 0, 'Expected CSS files in ui/src/styles/');
+
+    for (const file of cssFiles) {
+      const css = readFileSync(resolve(stylesDir, file), 'utf8');
+      assert.equal(
+        /content\s*:\s*attr\(\s*data-(?:tooltip|tip|tip-title)\s*\)/i.test(css),
+        false,
+        `${file} must not define competing CSS content: attr(data-tooltip|data-tip) pseudo-tooltips`,
+      );
+    }
+
+    const studioCss = readFileSync(resolve(stylesDir, 'studio.css'), 'utf8');
+    assert.match(
+      studioCss,
+      /\[data-tooltip\]::after,\s*\[data-tip\]::after,\s*\[data-tip-title\]::after\s*\{\s*content:\s*none\s*!important;/,
+      'studio.css must explicitly suppress stray ::after pseudo-tooltips',
+    );
+
+    const shellComponents = [
+      'ScaleRail.ts',
+      'TopHeader.ts',
+      'StatusBar.ts',
+      'RenderStudioPanel.ts',
+      'SpectraPane.ts',
+    ];
+    for (const comp of shellComponents) {
+      const src = readFileSync(resolve(process.cwd(), 'src', 'components', comp), 'utf8');
+      const tags = src.match(/<[^>]+>/gs) ?? [];
+      for (const tag of tags) {
+        const hasDataTooltip = tag.includes('data-tooltip=');
+        const hasRichTip = tag.includes('data-tip=') || tag.includes('data-tip-title=');
+        assert.equal(
+          hasDataTooltip && hasRichTip,
+          false,
+          `${comp} must not place both data-tooltip and data-tip/data-tip-title on the same element`,
+        );
+      }
+    }
   });
 });

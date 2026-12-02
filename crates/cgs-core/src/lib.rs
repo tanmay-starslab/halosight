@@ -71,6 +71,7 @@ pub mod grb_afterglow;
 pub mod gw_smbh;
 pub mod habitability_ebm;
 pub mod halotools_toolkit;
+pub mod halox_toolkit;
 pub mod hih2;
 pub mod igm_eor;
 pub mod io;
