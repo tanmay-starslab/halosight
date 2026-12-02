@@ -356,12 +356,12 @@ export class ThorToolkitModal {
         background: rgba(14, 165, 233, 0.18);
       }
       .thor-btn-primary {
-        background: #0284c7;
+        background: #0369a1;
         border-color: #38bdf8;
         color: #ffffff;
       }
       .thor-btn-primary:hover {
-        background: #0369a1;
+        background: #075985;
       }
       .thor-btn:disabled {
         opacity: 0.55;
@@ -404,7 +404,7 @@ export class ThorToolkitModal {
         cursor: pointer;
       }
       .thor-preset-btn.active {
-        background: #0284c7;
+        background: #0369a1;
         border-color: #38bdf8;
         color: #ffffff;
       }
