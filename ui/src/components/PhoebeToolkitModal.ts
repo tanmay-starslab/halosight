@@ -442,7 +442,10 @@ export class PhoebeToolkitModal {
   private attachKeyHandler(): void {
     if (this.onKeyDownBound) return;
     this.onKeyDownBound = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && this.isOpen) {
+      if (!e.defaultPrevented && e.key === 'Escape' && this.isOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         this.close();
       }
     };

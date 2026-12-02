@@ -599,8 +599,10 @@ export class CambClassToolkitModal {
     if (!this.boundKeydown) {
       this.boundKeydown = (e: KeyboardEvent) => {
         if (!this.isOpenState || !this.root) return;
-        if (e.key === 'Escape') {
+        if (!e.defaultPrevented && e.key === 'Escape') {
           e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
           this.close();
           return;
         }

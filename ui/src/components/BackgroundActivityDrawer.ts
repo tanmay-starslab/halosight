@@ -1,3 +1,4 @@
+import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import {
   activityStore,
   formatBytes,
@@ -430,9 +431,10 @@ export class BackgroundActivityDrawer {
   }
 
   private handleKeydown = (event: KeyboardEvent): void => {
-    if (event.key !== 'Escape') return;
+    if (event.key !== 'Escape' || event.defaultPrevented) return;
     if (!this.store.get().isOpen) return;
-    event.preventDefault();
+    if (hasOpenModalOverlay(this.el)) return;
+    consumeEscapeEvent(event);
     this.store.close();
     this.triggerEl?.focus();
   };

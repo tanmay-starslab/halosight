@@ -183,6 +183,38 @@ export interface CommandPaletteActions {
   onSetUiMode?: (mode: 'explorer' | 'research') => void;
   onSelectWorkspace?: (workspace: WorkspaceId) => void;
   onPopOutWorkspace?: (workspace?: WorkspaceId) => void;
+  onOpenSedFitter?: () => void;
+  onOpenCamelsSuite?: () => void;
+  onOpenArepoSublinkToolkit?: () => void;
+  onOpenAthenaToolkit?: () => void;
+  onOpenBagpipesToolkit?: () => void;
+  onOpenCambClassToolkit?: () => void;
+  onOpenCigaleToolkit?: () => void;
+  onOpenCloudyToolkit?: () => void;
+  onOpenColossusToolkit?: () => void;
+  onOpenEazySextractor?: () => void;
+  onOpenEmceeDynestyToolkit?: () => void;
+  onOpenEnzoGrackleToolkit?: () => void;
+  onOpenGalfitToolkit?: () => void;
+  onOpenGalpyToolkit?: () => void;
+  onOpenGizmoFireToolkit?: () => void;
+  onOpenHalotoolsToolkit?: () => void;
+  onOpenLenstronomyToolkit?: () => void;
+  onOpenMesaToolkit?: () => void;
+  onOpenPhoebeToolkit?: () => void;
+  onOpenPpxfToolkit?: () => void;
+  onOpenProspectorToolkit?: () => void;
+  onOpenPynbodyToolkit?: () => void;
+  onOpenPynebToolkit?: () => void;
+  onOpenRadexToolkit?: () => void;
+  onOpenRamsesToolkit?: () => void;
+  onOpenReboundToolkit?: () => void;
+  onOpenRockstarToolkit?: () => void;
+  onOpenSkirtToolkit?: () => void;
+  onOpenSwiftToolkit?: () => void;
+  onOpenTridentYtToolkit?: () => void;
+  onOpenVpfitToolkit?: () => void;
+  onOpenXspecToolkit?: () => void;
 }
 
 export class CommandPalette {
@@ -862,7 +894,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Live Python & Jupyter Console Drawer',
-      '⇧⌘J / Ctrl+` — Interactive local Python REPL, Matplotlib plots & cgs_client v2 SDK snippets',
+      '⇧⌘J / Ctrl+Shift+J — Interactive local Python REPL, Matplotlib plots & cgs_client v2 SDK snippets',
       'python jupyter notebook console repl drawer matplotlib astropy numpy cgs_client sdk snippet execute code',
       31,
       () => this.extraActions.onToggleNotebookConsole?.(),
@@ -920,6 +952,296 @@ export class CommandPalette {
       'labs hub all labs tools window browser launcher catalog',
       38,
       () => this.extraActions.onOpenLabsHub?.(),
+    );
+
+    // SED Fitter, CAMELS Suite & all 30 Dual-Engine Toolkits
+    this.pushItem(
+      items,
+      'Actions',
+      'Panchromatic SED Fitter Studio',
+      'Multi-band UV-to-FIR SED synthesis, dust attenuation, SFH templates & chi-squared diagnostics',
+      'sed fitter panchromatic photometry uv ir fir dust sfh stellar mass sfr',
+      31,
+      () => this.extraActions.onOpenSedFitter?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'CAMELS Multi-Physics Simulation Suite',
+      'Cosmology & Astrophysics with Machine Learning Simulations (TNG, SIMBA, Astrid, Swift-EAGLE)',
+      'camels suite multi physics simulation cosmology feedback agn sn tng simba astrid swift eagle',
+      31,
+      () => this.extraActions.onOpenCamelsSuite?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'AREPO + SubLink Merger Tree Toolkit',
+      'Dual-Engine Toolkit — Moving-mesh Voronoi hydro & SubLink/LHaloTree progenitor assembly histories',
+      'arepo sublink toolkit dual engine voronoi merger tree tng illustris progenitor halo assembly',
+      31,
+      () => this.extraActions.onOpenArepoSublinkToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Athena++ MHD & Radiative Hydro Toolkit',
+      'Dual-Engine Toolkit — Magnetohydrodynamic turbulence, shock tubes, cloud-crushing & athinput decks',
+      'athena athena++ mhd hydro toolkit dual engine turbulence shock cloud crushing athinput',
+      31,
+      () => this.extraActions.onOpenAthenaToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'BAGPIPES Bayesian SED & SFH Toolkit',
+      'Dual-Engine Toolkit — Bayesian Analysis of Galaxies for Physical Inference & Parameter Estimation',
+      'bagpipes toolkit dual engine bayesian sed sfh spectroscopy photometry dust nebular',
+      31,
+      () => this.extraActions.onOpenBagpipesToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'CAMB / CLASS Boltzmann Cosmology Toolkit',
+      'Dual-Engine Toolkit — Linear & Halofit matter power spectra P(k), CMB C_l & growth factor f sigma8',
+      'camb class boltzmann cosmology toolkit dual engine pk matter power spectrum cmb cl sigma8',
+      31,
+      () => this.extraActions.onOpenCambClassToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'CIGALE Energy-Balance SED Toolkit',
+      'Dual-Engine Toolkit — UV-to-radio energy balance SED modeling with AGN torus & Dale/Draine dust',
+      'cigale toolkit dual engine sed energy balance agn torus dust fir radio pcigale',
+      31,
+      () => this.extraActions.onOpenCigaleToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'CLOUDY Photoionization & Nebular Toolkit',
+      'Dual-Engine Toolkit — C17/C23 ionization balance, UVB/AGN SED tables & cloudy_model.in export',
+      'cloudy toolkit dual engine photoionization cie pie uvb agn nebular c17 c23 ionization',
+      32,
+      () => this.extraActions.onOpenCloudyToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Colossus Cosmology & Halo Structure Toolkit',
+      'Dual-Engine Toolkit — NFW/Einasto/DK14 profiles, c(M,z) concentration, splashback & halo bias',
+      'colossus toolkit dual engine cosmology halo nfw einasto dk14 concentration splashback bias',
+      31,
+      () => this.extraActions.onOpenColossusToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'EAZY + SExtractor Photo-z & Photometry Toolkit',
+      'Dual-Engine Toolkit — NNLS photometric redshifts, IGM attenuation & Kron aperture source extraction',
+      'eazy sextractor sep toolkit dual engine photo-z photometry kron aperture segmap jwst',
+      31,
+      () => this.extraActions.onOpenEazySextractor?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'emcee + dynesty Bayesian Inference Toolkit',
+      'Dual-Engine Toolkit — Affine-invariant MCMC ensemble & dynamic nested sampling with corner plots',
+      'emcee dynesty toolkit dual engine mcmc nested sampling bayesian posterior evidence corner',
+      31,
+      () => this.extraActions.onOpenEmceeDynestyToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Enzo + Grackle AMR Cooling Toolkit',
+      'Dual-Engine Toolkit — Non-equilibrium primordial/metal cooling curves, Jeans length & AMR decks',
+      'enzo grackle toolkit dual engine amr cooling chemistry primordial foggie jeans',
+      31,
+      () => this.extraActions.onOpenEnzoGrackleToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'GALFIT 2D Galaxy Morphology Toolkit',
+      'Dual-Engine Toolkit — Parametric 2D Sersic/bulge-disk surface brightness decomposition & feedme export',
+      'galfit toolkit dual engine sersic morphology 2d bulge disk fits surface brightness feedme',
+      31,
+      () => this.extraActions.onOpenGalfitToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'galpy Galactic Dynamics & Orbits Toolkit',
+      'Dual-Engine Toolkit — MWPotential2014 orbit integration, action-angle coordinates & tidal streams',
+      'galpy toolkit dual engine galactic dynamics orbits mwpotential2014 action angle streams',
+      31,
+      () => this.extraActions.onOpenGalpyToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'GIZMO / FIRE-2 Feedback & CGM Toolkit',
+      'Dual-Engine Toolkit — Meshless finite-mass hydro, supernovae/stellar feedback & multiphase CGM outflows',
+      'gizmo fire fire-2 toolkit dual engine mfm feedback supernova cgm outflows latte',
+      31,
+      () => this.extraActions.onOpenGizmoFireToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Halotools HOD & Galaxy Clustering Toolkit',
+      'Dual-Engine Toolkit — Zheng+07/Leauthaud HOD, 2-point correlation xi(r), wp(rp) & galaxy-galaxy lensing',
+      'halotools toolkit dual engine hod clustering correlation wp xi galaxy lensing zheng',
+      31,
+      () => this.extraActions.onOpenHalotoolsToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'lenstronomy Strong Gravitational Lensing Toolkit',
+      'Dual-Engine Toolkit — SIE/NFW lens modeling, Einstein rings, time delays H0 & caustic/critical curves',
+      'lenstronomy toolkit dual engine gravitational lensing einstein ring caustic sie time delay h0',
+      31,
+      () => this.extraActions.onOpenLenstronomyToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'MESA 1D Stellar Evolution Toolkit',
+      'Dual-Engine Toolkit — HR/Kiel evolutionary tracks, nucleosynthesis burning shells & inlist export',
+      'mesa toolkit dual engine stellar evolution hr diagram kiel tracks burning inlist',
+      31,
+      () => this.extraActions.onOpenMesaToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'PHOEBE Eclipsing Binary & Roche Toolkit',
+      'Dual-Engine Toolkit — Roche equipotentials, eclipsing binary light curves, radial velocities & limb darkening',
+      'phoebe toolkit dual engine eclipsing binary roche light curve radial velocity limb darkening',
+      31,
+      () => this.extraActions.onOpenPhoebeToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'pPXF Full-Spectrum Kinematics Toolkit',
+      'Dual-Engine Toolkit — Penalized pixel-fitting LOSVD (V, sigma, h3, h4) & stellar/gas population weights',
+      'ppxf toolkit dual engine kinematics losvd velocity dispersion ifu muse stellar population',
+      31,
+      () => this.extraActions.onOpenPpxfToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Prospector + FSPS Bayesian SPS Toolkit',
+      'Dual-Engine Toolkit — Non-parametric SFH, FSPS stellar populations & panchromatic SED inference',
+      'prospector fsps toolkit dual engine sps sed bayesian sfh dust photometry',
+      32,
+      () => this.extraActions.onOpenProspectorToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'pynbody Simulation Snapshot Analysis Toolkit',
+      'Dual-Engine Toolkit — Rotation curves, radial profiles, angular momentum & Tipsy/Gadget/Ramses loaders',
+      'pynbody toolkit dual engine simulation snapshot rotation curve profile tipsy gadget ramses',
+      31,
+      () => this.extraActions.onOpenPynbodyToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'PyNeb 5-Level Nebular Diagnostics Toolkit',
+      'Dual-Engine Toolkit — Te/ne diagnostic curves ([O III], [N II], [S II]), ionic abundances & ICFs',
+      'pyneb toolkit dual engine nebular diagnostics oiii nii sii temperature density abundance icf',
+      31,
+      () => this.extraActions.onOpenPynebToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'RADEX / DESPOTIC Non-LTE Molecular Line Toolkit',
+      'Dual-Engine Toolkit — Escape-probability LVG solver for CO SLED, HCN, HCO+, CS & radex.inp export',
+      'radex despotic toolkit dual engine non-lte lvg molecular co sled hcn hco cs lamda',
+      31,
+      () => this.extraActions.onOpenRadexToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'RAMSES AMR + RASCAS Radiative Transfer Toolkit',
+      'Dual-Engine Toolkit — Octree AMR refinement, MHD/RT namelists & Lyman-alpha RASCAS diagnostics',
+      'ramses rascas toolkit dual engine amr octree radiative transfer namelist lya',
+      31,
+      () => this.extraActions.onOpenRamsesToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'REBOUND N-Body Orbital Integrator Toolkit',
+      'Dual-Engine Toolkit — WHFast/IAS15 symplectic N-body integration, resonances, Kozai-Lidov & stability maps',
+      'rebound toolkit dual engine n-body integrator whfast ias15 orbits resonance exoplanet',
+      31,
+      () => this.extraActions.onOpenReboundToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Rockstar 6D Phase-Space Halo Finder Toolkit',
+      'Dual-Engine Toolkit — 6D friends-of-friends halo finding, subhalo mass function & spin/virial diagnostics',
+      'rockstar toolkit dual engine halo finder 6d phase space fof subhalo mass function spin',
+      31,
+      () => this.extraActions.onOpenRockstarToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'SKIRT 3D Dust Radiative Transfer Toolkit',
+      'Dual-Engine Toolkit — Monte Carlo dust attenuation, polarization, FIR re-emission & .ski config export',
+      'skirt toolkit dual engine dust radiative transfer monte carlo polarization fir ski',
+      31,
+      () => this.extraActions.onOpenSkirtToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'SWIFT / COLIBRE Cosmological Hydro Toolkit',
+      'Dual-Engine Toolkit — Task-based SPH hydro, COLIBRE/EAGLE subgrid physics & YAML parameter export',
+      'swift colibre eagle toolkit dual engine sph cosmological hydro subgrid yaml',
+      31,
+      () => this.extraActions.onOpenSwiftToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Trident + yt Synthetic Absorption Spectra Toolkit',
+      'Dual-Engine Toolkit — Multi-ion CGM sightline ray generation, COS/HIRES LSF & trident_ray.py export',
+      'trident yt toolkit dual engine synthetic spectra absorption ray cgm salsa cos hires',
+      32,
+      () => this.extraActions.onOpenTridentYtToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'VPFIT Multi-Component Voigt Profile Toolkit',
+      'Dual-Engine Toolkit — High-precision Voigt line fitting (log N, b, z), AOD & vpfit_fort.26 export',
+      'vpfit toolkit dual engine voigt profile absorption aod column density doppler quasar',
+      32,
+      () => this.extraActions.onOpenVpfitToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'XSPEC X-Ray Spectral Fitting Toolkit',
+      'Dual-Engine Toolkit — APEC/MEKAL thermal plasma, phabs absorption, power-law/Fe-K & .xcm script export',
+      'xspec toolkit dual engine x-ray spectral fitting apec mekal phabs fe-k chandra xmm xrism xcm',
+      31,
+      () => this.extraActions.onOpenXspecToolkit?.(),
     );
     this.pushItem(
       items,

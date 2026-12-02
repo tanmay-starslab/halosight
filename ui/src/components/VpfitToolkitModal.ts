@@ -486,8 +486,15 @@ export class VpfitToolkitModal {
   private unsubscribeStore: (() => void) | null = null;
   private previouslyFocused: HTMLElement | null = null;
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
-    if (this.openState && e.key === 'Escape' && !this.el.classList.contains('vpfit-popout')) {
+    if (
+      !e.defaultPrevented &&
+      this.openState &&
+      e.key === 'Escape' &&
+      !this.el.classList.contains('vpfit-popout')
+    ) {
       e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
       this.close();
     }
   };
