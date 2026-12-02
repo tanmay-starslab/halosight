@@ -1,0 +1,80 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import { LABS_HUB_CATALOG } from '../../data/labsHubCatalog';
+import { getToolkitGlassIcon, TOOLKIT_GLASS_ICONS } from '../../icons/toolkitGlassIcons';
+import { normalizeDeepLinkLabId } from '../../lib/deepLinks';
+import { getToolkitById, normalizeToolkitId } from '../../lib/toolkitRegistry';
+import {
+  defaultPianistpyRequest,
+  formatParticlesCsv,
+  formatParticlesGadgetAscii,
+  PIANISTPY_PRESET_IDS,
+  type PianistpyToolkitResponse,
+} from '../PianistpyToolkitModal';
+
+describe('Dual-Engine PIANISTpy Toolkit Modal & Wiring', () => {
+  it('exposes valid defaults, preset IDs, and deterministic CSV/Gadget-2 exporters', () => {
+    const req = defaultPianistpyRequest();
+    assert.equal(req.preset_id, 'mw_nfw_om');
+    assert.equal(req.profile, 'nfw');
+    assert.equal(req.anisotropy, 'osipkov_merritt');
+    assert.ok(req.r_t_kpc > 1.5 * req.r_s_kpc);
+    assert.equal(PIANISTPY_PRESET_IDS.length, 4);
+
+    const sampleParticle = {
+      id: 0,
+      x_kpc: 1.5,
+      y_kpc: -2.25,
+      z_kpc: 3.75,
+      r_kpc: 4.62,
+      vx_kms: 45.0,
+      vy_kms: -30.0,
+      vz_kms: 12.5,
+      v_r_kms: 18.2,
+      v_t_kms: 52.4,
+      energy_kms2: -25000.0,
+      l_kpc_kms: 240.0,
+      mass_msun: 1.0e9,
+    };
+
+    const csv = formatParticlesCsv([sampleParticle]);
+    assert.ok(csv.startsWith('id,x_kpc,y_kpc,z_kpc,vx_kms,vy_kms,vz_kms,v_r_kms,v_t_kms,mass_msun\n'));
+    assert.ok(csv.includes('1.500000,-2.250000,3.750000'));
+
+    const mockResp = {
+      profile: 'nfw',
+      anisotropy: 'osipkov_merritt',
+      seed: 42,
+      virial: { virial_ratio_2t_over_w: 1.002, bound_fraction: 1.0 },
+      particles: [sampleParticle],
+    } as unknown as PianistpyToolkitResponse;
+    const gadget = formatParticlesGadgetAscii(mockResp);
+    assert.ok(gadget.includes('GADGET-2 ASCII'));
+    assert.ok(gadget.includes('Virial_2T_over_W=1.00200'));
+    assert.ok(gadget.includes('1.000000e-1'));
+  });
+
+  it('registers bespoke Glossy Prismatic-Glass icon, registry metadata, deepLinks, LabsHub, and main.ts wiring', () => {
+    assert.ok(TOOLKIT_GLASS_ICONS.pianistpy.includes('id="hstk-pianistpy-core"'));
+    assert.ok(TOOLKIT_GLASS_ICONS.pianistpy.includes('id="hstk-pianistpy-orb"'));
+    const sized = getToolkitGlassIcon('pianistpy', 28);
+    assert.ok(sized.includes('width="28" height="28"'));
+
+    const spec = getToolkitById('pianistpy');
+    assert.ok(spec, 'Expected pianistpy in toolkitRegistry');
+    assert.equal(spec.canonicalDeckFilename, 'run_pianistpy.py');
+    assert.equal(normalizeToolkitId('pianistpy-toolkit'), 'pianistpy');
+    assert.equal(normalizeDeepLinkLabId('pianistpy'), 'pianistpy');
+    assert.equal(normalizeDeepLinkLabId('pianistpy-toolkit'), 'pianistpy');
+
+    const entry = LABS_HUB_CATALOG.find((e) => e.id === 'pianistpy');
+    assert.ok(entry, 'Expected pianistpy in LABS_HUB_CATALOG');
+    assert.equal(entry.actionKey, 'onOpenPianistpyToolkit');
+
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src', 'main.ts'), 'utf8');
+    assert.match(mainSrc, /PianistpyToolkitModal/);
+    assert.match(mainSrc, /onOpenPianistpyToolkit:/);
+  });
+});

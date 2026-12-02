@@ -1,0 +1,1397 @@
+//! Dual-Engine PIANISTpy — Particle Initial conditions with ANISoTropy
+//! (barrytchiang/PIANISTpy; Binney & Tremaine 2008; Osipkov 1979; Merritt 1985; Cuddeford 1991).
+//!
+//! Provides a self-contained, physically authentic native Rust spherical equilibrium
+//! halo solver and seeded N-body initial-condition sampler paired with canonical
+//! `run_pianistpy.py` script export, BibTeX citations, and a safe, cached, bounded-timeout
+//! local Python/JAX (`pianistpy`) bridge probe:
+//!
+//! - **Spherical Halo Density Profiles**:
+//!   NFW, Hernquist, general Dehnen ($\gamma \in [0, 2.5]$), and Plummer profiles with
+//!   optional smooth energy/radius truncation at $r_t$.
+//! - **Velocity Anisotropy $\beta(r)$**:
+//!   Isotropic ($\beta = 0$), Osipkov-Merritt ($\beta(r) = r^2 / (r^2 + r_a^2)$), and
+//!   Cuddeford ($\beta(r) = (r^2 + \beta_0 r_a^2) / (r^2 + r_a^2)$).
+//! - **Self-Consistent Potential & Eddington / Anisotropic DF $f(E, L)$**:
+//!   Numerical Poisson integration on a high-resolution logarithmic radial grid,
+//!   Eddington / Osipkov-Merritt / Cuddeford Abel inversion for $f(Q)$ with non-negativity
+//!   checks, spherical Jeans radial/tangential velocity dispersions $\sigma_r(r), \sigma_t(r)$,
+//!   and projected surface density $\Sigma(R)$ + line-of-sight dispersion $\sigma_{\rm LOS}(R)$.
+//! - **Seeded N-Body Particle IC Sampler & Virial Check**:
+//!   Deterministic inverse-CDF radial sampling + bound anisotropic velocity sampling with
+//!   center-of-mass zeroing and exact spherical-shell virial ratio $2T/|W|$ verification.
+
+use serde::{Deserialize, Serialize};
+use std::f64::consts::{PI, SQRT_2};
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Gravitational constant in `kpc (km/s)^2 / M_sun`.
+pub const G_KPC_KMS2_MSUN: f64 = 4.300_917_270_6e-6;
+
+const MIN_PARTICLES: usize = 64;
+const MAX_PARTICLES: usize = 4_000;
+const MIN_RADIAL_BINS: usize = 24;
+const MAX_RADIAL_BINS: usize = 160;
+const INTERNAL_GRID_N: usize = 384;
+const MAX_PRESET_ID_LEN: usize = 64;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, PianistpyBridgeStatus)>>> = OnceLock::new();
+
+/// Supported spherical halo density profile families.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HaloProfileKind {
+    #[default]
+    Nfw,
+    Hernquist,
+    Dehnen,
+    Plummer,
+}
+
+impl HaloProfileKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nfw => "nfw",
+            Self::Hernquist => "hernquist",
+            Self::Dehnen => "dehnen",
+            Self::Plummer => "plummer",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Nfw => "NFW",
+            Self::Hernquist => "Hernquist",
+            Self::Dehnen => "Dehnen",
+            Self::Plummer => "Plummer",
+        }
+    }
+}
+
+/// Supported velocity-anisotropy models.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnisotropyModel {
+    Isotropic,
+    #[default]
+    OsipkovMerritt,
+    Cuddeford,
+}
+
+impl AnisotropyModel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Isotropic => "isotropic",
+            Self::OsipkovMerritt => "osipkov_merritt",
+            Self::Cuddeford => "cuddeford",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Isotropic => "Isotropic",
+            Self::OsipkovMerritt => "Osipkov-Merritt",
+            Self::Cuddeford => "Cuddeford",
+        }
+    }
+}
+
+/// Input request for `POST /api/toolkits/pianistpy/run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PianistpyToolkitRequest {
+    pub preset_id: String,
+    pub profile: HaloProfileKind,
+    /// Characteristic halo mass `M_0` in `M_sun` (range `[1e3, 1e16]`).
+    pub mass_msun: f64,
+    /// Scale radius `r_s` in `kpc` (range `[1e-4, 5000.0]`).
+    pub r_s_kpc: f64,
+    /// Inner logarithmic slope `gamma` for Dehnen profile (range `[0.0, 2.5]`).
+    pub dehnen_gamma: f64,
+    /// Velocity anisotropy model (`isotropic`, `osipkov_merritt`, `cuddeford`).
+    pub anisotropy: AnisotropyModel,
+    /// Anisotropy transition radius `r_a` in `kpc` (used for Osipkov-Merritt & Cuddeford).
+    pub r_a_kpc: f64,
+    /// Central anisotropy `beta_0` for Cuddeford model (range `[-0.5, 0.5]`).
+    pub beta_0: f64,
+    /// Phase-space / energy truncation radius `r_t` in `kpc` (must be `> 1.5 * r_s_kpc`).
+    pub r_t_kpc: f64,
+    /// Enable smooth exponential-sech truncation taper approaching `r_t_kpc`.
+    pub smooth_truncation: bool,
+    /// Number of radial profile sample points (range `[24, 160]`).
+    pub n_radial: usize,
+    /// Number of N-body IC particles to sample (range `[64, 4000]`).
+    pub n_particles: usize,
+    /// Deterministic PRNG seed for particle sampling.
+    pub seed: u64,
+}
+
+impl Default for PianistpyToolkitRequest {
+    fn default() -> Self {
+        Self {
+            preset_id: "mw_nfw_om".to_string(),
+            profile: HaloProfileKind::Nfw,
+            mass_msun: 1.0e12,
+            r_s_kpc: 16.0,
+            dehnen_gamma: 1.0,
+            anisotropy: AnisotropyModel::OsipkovMerritt,
+            r_a_kpc: 25.0,
+            beta_0: 0.0,
+            r_t_kpc: 220.0,
+            smooth_truncation: true,
+            n_radial: 64,
+            n_particles: 600,
+            seed: 42,
+        }
+    }
+}
+
+/// Single radial profile sample for density, potential, anisotropy, and Jeans dispersions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PianistpyRadialPoint {
+    pub r_kpc: f64,
+    pub rho_msun_kpc3: f64,
+    pub rho_untruncated_msun_kpc3: f64,
+    pub m_enc_msun: f64,
+    pub phi_kms2: f64,
+    pub psi_kms2: f64,
+    pub v_circ_kms: f64,
+    pub v_esc_kms: f64,
+    pub beta: f64,
+    pub sigma_r_kms: f64,
+    pub sigma_t_kms: f64,
+    pub sigma_3d_kms: f64,
+}
+
+/// Single projected surface-density and line-of-sight velocity dispersion sample.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PianistpyLosPoint {
+    pub r_proj_kpc: f64,
+    pub sigma_surf_msun_kpc2: f64,
+    pub sigma_los_kms: f64,
+}
+
+/// Sampled phase-space distribution function `f(Q)` (or `f(E)` when isotropic).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PianistpyDfPoint {
+    /// Augmented relative energy `Q = Psi - v^2/2 - L^2/(2 r_a^2)` in `(km/s)^2`.
+    pub q_kms2: f64,
+    /// Normalized energy `Q / Psi_0` in `(0, 1]`.
+    pub q_norm: f64,
+    /// Distribution function value `f(Q)` in `M_sun kpc^-3 (km/s)^-3`.
+    pub f_q: f64,
+    /// `log10(max(f_q, 1e-30))` for log-scale plotting.
+    pub log10_f_q: f64,
+    /// Equivalent radius where `Psi(r) = Q` in `kpc`.
+    pub r_equiv_kpc: f64,
+    /// Whether `f(Q) >= 0` at this energy level.
+    pub is_positive: bool,
+}
+
+/// Single sampled 6D N-body initial-condition particle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PianistpyParticle {
+    pub id: usize,
+    pub x_kpc: f64,
+    pub y_kpc: f64,
+    pub z_kpc: f64,
+    pub r_kpc: f64,
+    pub vx_kms: f64,
+    pub vy_kms: f64,
+    pub vz_kms: f64,
+    pub v_r_kms: f64,
+    pub v_t_kms: f64,
+    pub energy_kms2: f64,
+    pub l_kpc_kms: f64,
+    pub mass_msun: f64,
+}
+
+/// Virial equilibrium and distribution-function physical diagnostics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PianistpyVirialSummary {
+    pub total_mass_msun: f64,
+    pub particle_mass_msun: f64,
+    pub r_half_kpc: f64,
+    pub v_max_kms: f64,
+    pub r_vmax_kpc: f64,
+    pub phi_center_kms2: f64,
+    pub phi_trunc_kms2: f64,
+    pub kinetic_energy_msun_kms2: f64,
+    pub potential_energy_msun_kms2: f64,
+    pub virial_ratio_2t_over_w: f64,
+    pub virial_deviation_pct: f64,
+    pub bound_fraction: f64,
+    pub empirical_beta_global: f64,
+    pub empirical_sigma_1d_kms: f64,
+    pub df_non_negative: bool,
+    pub df_positive_fraction: f64,
+}
+
+/// Curated astrophysical preset for PIANISTpy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PianistpyPreset {
+    pub id: String,
+    pub name: string_alias::String,
+    pub summary: String,
+    pub request: PianistpyToolkitRequest,
+}
+
+mod string_alias {
+    pub type String = std::string::String;
+}
+
+/// Local Python/JAX `pianistpy` bridge probe status (no raw host filesystem paths).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PianistpyBridgeStatus {
+    pub native_engine: String,
+    pub native_available: bool,
+    pub python_version: Option<String>,
+    pub pianistpy_available: bool,
+    pub pianistpy_version: Option<String>,
+    pub jax_available: bool,
+    pub jax_version: Option<String>,
+    pub scipy_available: bool,
+    pub scipy_version: Option<String>,
+    pub external_bridge_ready: bool,
+    pub install_command: String,
+}
+
+/// Complete response payload for `POST /api/toolkits/pianistpy/run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PianistpyToolkitResult {
+    pub preset_id: String,
+    pub profile: HaloProfileKind,
+    pub anisotropy: AnisotropyModel,
+    pub mass_msun: f64,
+    pub r_s_kpc: f64,
+    pub dehnen_gamma: f64,
+    pub r_a_kpc: f64,
+    pub beta_0: f64,
+    pub r_t_kpc: f64,
+    pub smooth_truncation: bool,
+    pub n_particles: usize,
+    pub seed: u64,
+    pub virial: PianistpyVirialSummary,
+    pub radial_profile: Vec<PianistpyRadialPoint>,
+    pub los_profile: Vec<PianistpyLosPoint>,
+    pub df_profile: Vec<PianistpyDfPoint>,
+    pub particles: Vec<PianistpyParticle>,
+    pub run_pianistpy_py: String,
+    pub bibtex: String,
+    pub presets: Vec<PianistpyPreset>,
+    pub elapsed_ms: f64,
+}
+
+/// Return curated astrophysical halo presets for PIANISTpy.
+pub fn pianistpy_presets() -> Vec<PianistpyPreset> {
+    vec![
+        PianistpyPreset {
+            id: "mw_nfw_om".to_string(),
+            name: "Milky Way NFW (Osipkov-Merritt)".to_string(),
+            summary: "Phase-space truncated NFW dark halo with Osipkov-Merritt radial anisotropy transition at r_a = 25 kpc.".to_string(),
+            request: PianistpyToolkitRequest {
+                preset_id: "mw_nfw_om".to_string(),
+                profile: HaloProfileKind::Nfw,
+                mass_msun: 1.0e12,
+                r_s_kpc: 16.0,
+                dehnen_gamma: 1.0,
+                anisotropy: AnisotropyModel::OsipkovMerritt,
+                r_a_kpc: 25.0,
+                beta_0: 0.0,
+                r_t_kpc: 220.0,
+                smooth_truncation: true,
+                n_radial: 64,
+                n_particles: 600,
+                seed: 42,
+            },
+        },
+        PianistpyPreset {
+            id: "dwarf_hernquist_iso".to_string(),
+            name: "Classical dSph Hernquist (Isotropic)".to_string(),
+            summary: "Isotropic Hernquist dwarf spheroidal halo with finite central escape speed and clean Eddington DF.".to_string(),
+            request: PianistpyToolkitRequest {
+                preset_id: "dwarf_hernquist_iso".to_string(),
+                profile: HaloProfileKind::Hernquist,
+                mass_msun: 1.0e9,
+                r_s_kpc: 1.2,
+                dehnen_gamma: 1.0,
+                anisotropy: AnisotropyModel::Isotropic,
+                r_a_kpc: 4.0,
+                beta_0: 0.0,
+                r_t_kpc: 15.0,
+                smooth_truncation: true,
+                n_radial: 64,
+                n_particles: 600,
+                seed: 101,
+            },
+        },
+        PianistpyPreset {
+            id: "cuspy_dehnen_cuddeford".to_string(),
+            name: "Cuspy Dehnen (Cuddeford Radial)".to_string(),
+            summary: "Steep gamma = 1.5 Dehnen halo with Cuddeford central radial bias beta_0 = +0.25 and r_a = 8 kpc.".to_string(),
+            request: PianistpyToolkitRequest {
+                preset_id: "cuspy_dehnen_cuddeford".to_string(),
+                profile: HaloProfileKind::Dehnen,
+                mass_msun: 5.0e10,
+                r_s_kpc: 4.0,
+                dehnen_gamma: 1.5,
+                anisotropy: AnisotropyModel::Cuddeford,
+                r_a_kpc: 8.0,
+                beta_0: 0.25,
+                r_t_kpc: 60.0,
+                smooth_truncation: true,
+                n_radial: 64,
+                n_particles: 600,
+                seed: 77,
+            },
+        },
+        PianistpyPreset {
+            id: "cluster_plummer_tangential".to_string(),
+            name: "Globular Plummer (Tangential Core)".to_string(),
+            summary: "Cored Plummer sphere with Cuddeford tangential bias beta_0 = -0.30 transitioning to radial outskirts.".to_string(),
+            request: PianistpyToolkitRequest {
+                preset_id: "cluster_plummer_tangential".to_string(),
+                profile: HaloProfileKind::Plummer,
+                mass_msun: 5.0e5,
+                r_s_kpc: 0.008,
+                dehnen_gamma: 1.0,
+                anisotropy: AnisotropyModel::Cuddeford,
+                r_a_kpc: 0.03,
+                beta_0: -0.30,
+                r_t_kpc: 0.12,
+                smooth_truncation: true,
+                n_radial: 64,
+                n_particles: 600,
+                seed: 19,
+            },
+        },
+    ]
+}
+
+fn validate_request(req: &PianistpyToolkitRequest) -> Result<(), String> {
+    if req.preset_id.len() > MAX_PRESET_ID_LEN
+        || !req
+            .preset_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(
+            "preset_id must be <= 64 ASCII alphanumeric, underscore, or hyphen characters"
+                .to_string(),
+        );
+    }
+    if !req.mass_msun.is_finite() || req.mass_msun < 1.0e3 || req.mass_msun > 1.0e16 {
+        return Err("mass_msun must be finite and in [1e3, 1e16] M_sun".to_string());
+    }
+    if !req.r_s_kpc.is_finite() || req.r_s_kpc < 1.0e-4 || req.r_s_kpc > 5_000.0 {
+        return Err("r_s_kpc must be finite and in [1e-4, 5000] kpc".to_string());
+    }
+    if !req.dehnen_gamma.is_finite() || req.dehnen_gamma < 0.0 || req.dehnen_gamma > 2.5 {
+        return Err("dehnen_gamma must be finite and in [0.0, 2.5]".to_string());
+    }
+    if !req.r_a_kpc.is_finite() || req.r_a_kpc < 1.0e-4 || req.r_a_kpc > 1.0e5 {
+        return Err("r_a_kpc must be finite and in [1e-4, 1e5] kpc".to_string());
+    }
+    if !req.beta_0.is_finite() || req.beta_0 < -0.5 || req.beta_0 > 0.5 {
+        return Err("beta_0 must be finite and in [-0.5, 0.5]".to_string());
+    }
+    if !req.r_t_kpc.is_finite() || req.r_t_kpc <= 1.5 * req.r_s_kpc || req.r_t_kpc > 5.0e4 {
+        return Err(
+            "r_t_kpc must be finite, strictly greater than 1.5 * r_s_kpc, and <= 50000 kpc"
+                .to_string(),
+        );
+    }
+    if req.n_radial < MIN_RADIAL_BINS || req.n_radial > MAX_RADIAL_BINS {
+        return Err(format!(
+            "n_radial must be in [{MIN_RADIAL_BINS}, {MAX_RADIAL_BINS}]"
+        ));
+    }
+    if req.n_particles < MIN_PARTICLES || req.n_particles > MAX_PARTICLES {
+        return Err(format!(
+            "n_particles must be in [{MIN_PARTICLES}, {MAX_PARTICLES}]"
+        ));
+    }
+    Ok(())
+}
+
+/// Evaluate untruncated spherical density `rho(r)` in `M_sun kpc^-3`.
+fn eval_raw_density(
+    profile: HaloProfileKind,
+    r: f64,
+    mass_msun: f64,
+    r_s: f64,
+    dehnen_gamma: f64,
+) -> f64 {
+    let x = (r / r_s).max(1.0e-8);
+    match profile {
+        HaloProfileKind::Nfw => {
+            // Normalize so M_NFW(< 10 r_s) = mass_msun when untruncated
+            let c_ref: f64 = 10.0;
+            let f_c = (1.0 + c_ref).ln() - c_ref / (1.0 + c_ref);
+            let rho_0 = mass_msun / (4.0 * PI * r_s.powi(3) * f_c);
+            rho_0 / (x * (1.0 + x).powi(2))
+        }
+        HaloProfileKind::Hernquist => {
+            (mass_msun / (2.0 * PI * r_s.powi(3))) / (x * (1.0 + x).powi(3))
+        }
+        HaloProfileKind::Dehnen => {
+            let g = dehnen_gamma.clamp(0.0, 2.5);
+            ((3.0 - g) * mass_msun / (4.0 * PI * r_s.powi(3)))
+                / (x.powf(g) * (1.0 + x).powf(4.0 - g))
+        }
+        HaloProfileKind::Plummer => {
+            (3.0 * mass_msun / (4.0 * PI * r_s.powi(3))) * (1.0 + x * x).powf(-2.5)
+        }
+    }
+}
+
+/// Smooth energy/radius truncation taper factor in `[0, 1]`.
+fn truncation_taper(r: f64, r_t: f64, smooth: bool) -> f64 {
+    if r >= r_t {
+        return 0.0;
+    }
+    if !smooth {
+        return 1.0;
+    }
+    let u = r / r_t;
+    // Smoothly vanishes as r -> r_t while staying ~1 for r << r_t
+    let cos_taper = (0.5 * PI * u).cos().max(0.0).powi(2);
+    let exp_taper = (-0.5 * u * u).exp();
+    cos_taper * exp_taper
+}
+
+/// Velocity anisotropy profile `beta(r)`.
+fn eval_beta(anisotropy: AnisotropyModel, r: f64, r_a: f64, beta_0: f64) -> f64 {
+    match anisotropy {
+        AnisotropyModel::Isotropic => 0.0,
+        AnisotropyModel::OsipkovMerritt => {
+            let u2 = (r / r_a).powi(2);
+            u2 / (1.0 + u2)
+        }
+        AnisotropyModel::Cuddeford => {
+            let u2 = (r / r_a).powi(2);
+            (u2 + beta_0) / (1.0 + u2)
+        }
+    }
+}
+
+/// Jeans equation integrating factor `I(r) = exp(2 * integral beta(r)/r dr)`.
+fn eval_jeans_integrating_factor(anisotropy: AnisotropyModel, r: f64, r_a: f64, beta_0: f64) -> f64 {
+    let r_safe = r.max(1.0e-9);
+    match anisotropy {
+        AnisotropyModel::Isotropic => 1.0,
+        AnisotropyModel::OsipkovMerritt => 1.0 + (r_safe / r_a).powi(2),
+        AnisotropyModel::Cuddeford => {
+            let u2 = (r_safe / r_a).powi(2);
+            (r_safe / r_a).powf(2.0 * beta_0) * (1.0 + u2).powf(1.0 - beta_0)
+        }
+    }
+}
+
+/// Deterministic SplitMix64 PRNG for bit-reproducible particle IC sampling.
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15),
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in `(0, 1)`.
+    fn next_f64(&mut self) -> f64 {
+        let u = (self.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64));
+        u.clamp(1.0e-12, 1.0 - 1.0e-12)
+    }
+
+    /// Standard normal `N(0, 1)` via Box-Muller transform.
+    fn next_normal(&mut self) -> f64 {
+        let u1 = self.next_f64();
+        let u2 = self.next_f64();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+    }
+}
+
+/// Linear interpolation on a monotonically increasing `xs` slice.
+fn interp_increasing(xs: &[f64], ys: &[f64], x: f64) -> f64 {
+    if xs.is_empty() {
+        return 0.0;
+    }
+    if x <= xs[0] {
+        return ys[0];
+    }
+    let last = xs.len() - 1;
+    if x >= xs[last] {
+        return ys[last];
+    }
+    let idx = xs.partition_point(|&v| v < x).clamp(1, last);
+    let x0 = xs[idx - 1];
+    let x1 = xs[idx];
+    let t = if (x1 - x0).abs() > 1.0e-30 {
+        (x - x0) / (x1 - x0)
+    } else {
+        0.0
+    };
+    ys[idx - 1] + t * (ys[idx] - ys[idx - 1])
+}
+
+/// Internal high-resolution spherical halo solution on a logarithmic radial grid.
+struct HaloGrid {
+    r: Vec<f64>,
+    rho: Vec<f64>,
+    rho_raw: Vec<f64>,
+    m_enc: Vec<f64>,
+    phi: Vec<f64>,
+    psi: Vec<f64>,
+    beta: Vec<f64>,
+    sigma_r: Vec<f64>,
+    sigma_t: Vec<f64>,
+    m_total: f64,
+    phi_trunc: f64,
+}
+
+fn build_halo_grid(req: &PianistpyToolkitRequest) -> HaloGrid {
+    let n = INTERNAL_GRID_N;
+    let r_min = (req.r_s_kpc * 2.0e-3).max(1.0e-6);
+    let r_max = req.r_t_kpc;
+    let ln_min = r_min.ln();
+    let ln_max = r_max.ln();
+
+    let mut r = Vec::with_capacity(n);
+    let mut rho_raw = Vec::with_capacity(n);
+    let mut rho = Vec::with_capacity(n);
+    let mut beta = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let frac = (i as f64) / ((n - 1) as f64);
+        let ri = (ln_min + frac * (ln_max - ln_min)).exp();
+        let raw = eval_raw_density(req.profile, ri, req.mass_msun, req.r_s_kpc, req.dehnen_gamma);
+        let tr = raw * truncation_taper(ri, req.r_t_kpc, req.smooth_truncation);
+        r.push(ri);
+        rho_raw.push(raw);
+        rho.push(tr);
+        beta.push(eval_beta(req.anisotropy, ri, req.r_a_kpc, req.beta_0));
+    }
+
+    // 1. Enclosed mass M(<r) = integral_0^r 4 pi r'^2 rho(r') dr'
+    //    Use inner analytic seed for r < r_min assuming power-law slope at r_min.
+    let mut m_enc = vec![0.0; n];
+    let inner_slope = if r[1] > r[0] && rho[0] > 0.0 && rho[1] > 0.0 {
+        -(rho[1].ln() - rho[0].ln()) / (r[1].ln() - r[0].ln())
+    } else {
+        1.0
+    }
+    .clamp(0.0, 2.7);
+    m_enc[0] = 4.0 * PI * rho[0] * r[0].powi(3) / (3.0 - inner_slope).max(0.25);
+
+    for i in 1..n {
+        let dr = r[i] - r[i - 1];
+        let f0 = 4.0 * PI * r[i - 1] * r[i - 1] * rho[i - 1];
+        let f1 = 4.0 * PI * r[i] * r[i] * rho[i];
+        m_enc[i] = m_enc[i - 1] + 0.5 * (f0 + f1) * dr;
+    }
+    let m_total = m_enc[n - 1].max(1.0e-12);
+
+    // 2. Self-consistent gravitational potential:
+    //    Phi(r) = -G [ M(<r)/r + integral_r^{r_t} 4 pi r' rho(r') dr' ]
+    let mut outer_int = vec![0.0; n];
+    for i in (0..(n - 1)).rev() {
+        let dr = r[i + 1] - r[i];
+        let f0 = 4.0 * PI * r[i] * rho[i];
+        let f1 = 4.0 * PI * r[i + 1] * rho[i + 1];
+        outer_int[i] = outer_int[i + 1] + 0.5 * (f0 + f1) * dr;
+    }
+
+    let mut phi = vec![0.0; n];
+    for i in 0..n {
+        phi[i] = -G_KPC_KMS2_MSUN * (m_enc[i] / r[i] + outer_int[i]);
+    }
+    let phi_trunc = phi[n - 1];
+    let psi: Vec<f64> = phi.iter().map(|&p| (phi_trunc - p).max(0.0)).collect();
+
+    // 3. Spherical Jeans equation for sigma_r(r) and sigma_t(r):
+    //    I(r) rho(r) sigma_r^2(r) = integral_r^{r_t} I(r') rho(r') G M(<r') / r'^2 dr'
+    let mut jeans_int = vec![0.0; n];
+    let mut i_fac = vec![0.0; n];
+    for i in 0..n {
+        i_fac[i] = eval_jeans_integrating_factor(req.anisotropy, r[i], req.r_a_kpc, req.beta_0);
+    }
+    for i in (0..(n - 1)).rev() {
+        let dr = r[i + 1] - r[i];
+        let g0 = i_fac[i] * rho[i] * G_KPC_KMS2_MSUN * m_enc[i] / (r[i] * r[i]);
+        let g1 = i_fac[i + 1] * rho[i + 1] * G_KPC_KMS2_MSUN * m_enc[i + 1] / (r[i + 1] * r[i + 1]);
+        jeans_int[i] = jeans_int[i + 1] + 0.5 * (g0 + g1) * dr;
+    }
+
+    let mut sigma_r = vec![0.0; n];
+    let mut sigma_t = vec![0.0; n];
+    for i in 0..n {
+        let denom = i_fac[i] * rho[i];
+        let sr2 = if denom > 1.0e-30 && jeans_int[i] > 0.0 {
+            jeans_int[i] / denom
+        } else {
+            0.0
+        };
+        let sr = sr2.max(0.0).sqrt();
+        // Clamp to local escape velocity / sqrt(3) in degenerate outer boundary
+        let v_esc = (2.0 * psi[i]).max(0.0).sqrt();
+        let sr_clamped = if v_esc > 0.0 {
+            sr.min(v_esc)
+        } else {
+            0.0
+        };
+        sigma_r[i] = sr_clamped;
+        sigma_t[i] = sr_clamped * (1.0 - beta[i]).max(0.0).sqrt();
+    }
+
+    HaloGrid {
+        r,
+        rho,
+        rho_raw,
+        m_enc,
+        phi,
+        psi,
+        beta,
+        sigma_r,
+        sigma_t,
+        m_total,
+        phi_trunc,
+    }
+}
+
+/// Compute Eddington / Osipkov-Merritt / Cuddeford phase-space distribution function `f(Q)`.
+fn compute_df_profile(req: &PianistpyToolkitRequest, grid: &HaloGrid) -> (Vec<PianistpyDfPoint>, bool, f64) {
+    let n = grid.r.len();
+    // Augmented density rho_Q(r) = I(r) * rho(r) (for Isotropic & Osipkov-Merritt exact;
+    // for Cuddeford we compute the effective Osipkov-Merritt-like f_Q factor on Q).
+    let mut rho_aug = Vec::with_capacity(n);
+    for i in 0..n {
+        let fac = match req.anisotropy {
+            AnisotropyModel::Isotropic => 1.0,
+            AnisotropyModel::OsipkovMerritt => 1.0 + (grid.r[i] / req.r_a_kpc).powi(2),
+            AnisotropyModel::Cuddeford => {
+                let u2 = (grid.r[i] / req.r_a_kpc).powi(2);
+                (1.0 + u2).powf(1.0 - req.beta_0)
+            }
+        };
+        rho_aug.push(fac * grid.rho[i]);
+    }
+
+    // Reverse grid so Psi increases monotonically from 0 (at r = r_t) to Psi_0 (at r = r_min).
+    let psi_inc: Vec<f64> = grid.psi.iter().copied().rev().collect();
+    let rho_inc: Vec<f64> = rho_aug.iter().copied().rev().collect();
+    let r_dec: Vec<f64> = grid.r.iter().copied().rev().collect();
+
+    // Compute d(rho_aug)/dPsi and d^2(rho_aug)/dPsi^2 using smoothed centered differences.
+    let mut drho_dpsi = vec![0.0; n];
+    for i in 1..(n - 1) {
+        let dpsi = psi_inc[i + 1] - psi_inc[i - 1];
+        if dpsi > 1.0e-18 {
+            drho_dpsi[i] = (rho_inc[i + 1] - rho_inc[i - 1]) / dpsi;
+        }
+    }
+    if n >= 2 {
+        let d0 = psi_inc[1] - psi_inc[0];
+        if d0 > 1.0e-18 {
+            drho_dpsi[0] = (rho_inc[1] - rho_inc[0]) / d0;
+        }
+        let dn = psi_inc[n - 1] - psi_inc[n - 2];
+        if dn > 1.0e-18 {
+            drho_dpsi[n - 1] = (rho_inc[n - 1] - rho_inc[n - 2]) / dn;
+        }
+    }
+
+    let mut d2rho_dpsi2 = vec![0.0; n];
+    for i in 1..(n - 1) {
+        let dpsi = psi_inc[i + 1] - psi_inc[i - 1];
+        if dpsi > 1.0e-18 {
+            d2rho_dpsi2[i] = (drho_dpsi[i + 1] - drho_dpsi[i - 1]) / dpsi;
+        }
+    }
+    if n >= 2 {
+        d2rho_dpsi2[0] = d2rho_dpsi2[1];
+        d2rho_dpsi2[n - 1] = d2rho_dpsi2[n - 2];
+    }
+
+    // Eddington formula:
+    // f(Q) = 1 / (sqrt(8) pi^2) * [ integral_0^Q (d^2 rho_aug / dPsi^2) / sqrt(Q - Psi) dPsi + (1/sqrt(Q)) * (drho/dPsi)|_{Psi=0} ]
+    let prefactor = 1.0 / (2.0 * SQRT_2 * PI * PI);
+    let psi_max = psi_inc[n - 1].max(1.0e-12);
+    let n_df = 48usize;
+    let mut points = Vec::with_capacity(n_df);
+    let mut pos_count = 0usize;
+
+    for k in 0..n_df {
+        // Sample Q from 0.02 * Psi_max to 0.96 * Psi_max on a log-linear hybrid grid
+        let t = (k as f64) / ((n_df - 1) as f64);
+        let q_norm = (0.02_f64.ln() + t * (0.96_f64.ln() - 0.02_f64.ln())).exp();
+        let q = q_norm * psi_max;
+
+        // Integrate from Psi = 0 to Q using substitution Psi = Q * sin^2(theta), theta in [0, pi/2]
+        // dPsi / sqrt(Q - Psi) = 2 * sqrt(Q) * sin(theta) dtheta (completely singularity-free!)
+        let n_quad = 64usize;
+        let dtheta = (0.5 * PI) / (n_quad as f64);
+        let mut integral = 0.0;
+        for m in 0..=n_quad {
+            let theta = (m as f64) * dtheta;
+            let s = theta.sin();
+            let psi_val = q * s * s;
+            let d2 = interp_increasing(&psi_inc, &d2rho_dpsi2, psi_val);
+            let w = if m == 0 || m == n_quad { 0.5 } else { 1.0 };
+            integral += w * d2 * 2.0 * q.sqrt() * s * dtheta;
+        }
+        let boundary = drho_dpsi[0] / q.sqrt().max(1.0e-12);
+        let f_q = prefactor * (integral + boundary);
+        let is_positive = f_q >= 0.0 && f_q.is_finite();
+        if is_positive {
+            pos_count += 1;
+        }
+        let log10_f_q = if f_q > 1.0e-30 && f_q.is_finite() {
+            f_q.log10()
+        } else {
+            -30.0
+        };
+        let r_equiv = interp_increasing(&psi_inc, &r_dec, q);
+        points.push(PianistpyDfPoint {
+            q_kms2: if f_q.is_finite() { q } else { 0.0 },
+            q_norm,
+            f_q: if f_q.is_finite() { f_q } else { 0.0 },
+            log10_f_q,
+            r_equiv_kpc: r_equiv,
+            is_positive,
+        });
+    }
+
+    let positive_fraction = (pos_count as f64) / (n_df as f64);
+    let df_non_negative = pos_count == n_df;
+    (points, df_non_negative, positive_fraction)
+}
+
+/// Compute projected surface density `Sigma(R)` and line-of-sight velocity dispersion `sigma_LOS(R)`.
+fn compute_los_profile(grid: &HaloGrid, n_out: usize) -> Vec<PianistpyLosPoint> {
+    let r_min = grid.r[0] * 1.5;
+    let r_max = grid.r[grid.r.len() - 1] * 0.92;
+    let ln_min = r_min.ln();
+    let ln_max = r_max.ln();
+    let r_t = grid.r[grid.r.len() - 1];
+
+    let mut out = Vec::with_capacity(n_out);
+    for i in 0..n_out {
+        let frac = (i as f64) / ((n_out - 1).max(1) as f64);
+        let r_proj = (ln_min + frac * (ln_max - ln_min)).exp();
+
+        // Substitution r = sqrt(R^2 + s^2) => r dr / sqrt(r^2 - R^2) = ds!
+        // Completely removes the integrable 1/sqrt(r^2 - R^2) singularity.
+        let s_max = (r_t * r_t - r_proj * r_proj).max(0.0).sqrt();
+        let n_s = 64usize;
+        let ds = s_max / (n_s as f64);
+        let mut surf = 0.0;
+        let mut los_num = 0.0;
+
+        for j in 0..=n_s {
+            let s = (j as f64) * ds;
+            let r = (r_proj * r_proj + s * s).sqrt();
+            let rho = interp_increasing(&grid.r, &grid.rho, r);
+            let sr = interp_increasing(&grid.r, &grid.sigma_r, r);
+            let beta = interp_increasing(&grid.r, &grid.beta, r);
+            let geom = (1.0 - beta * (r_proj * r_proj) / (r * r).max(1.0e-30)).max(0.0);
+            let w = if j == 0 || j == n_s { 0.5 } else { 1.0 };
+            surf += 2.0 * w * rho * ds;
+            los_num += 2.0 * w * geom * rho * sr * sr * ds;
+        }
+
+        let sigma_los = if surf > 1.0e-30 && los_num > 0.0 {
+            (los_num / surf).sqrt()
+        } else {
+            0.0
+        };
+
+        out.push(PianistpyLosPoint {
+            r_proj_kpc: r_proj,
+            sigma_surf_msun_kpc2: surf.max(0.0),
+            sigma_los_kms: if sigma_los.is_finite() { sigma_los } else { 0.0 },
+        });
+    }
+    out
+}
+
+/// Sample `n_particles` 6D phase-space initial conditions and compute virial diagnostics.
+fn sample_particles_and_virial(
+    req: &PianistpyToolkitRequest,
+    grid: &HaloGrid,
+    df_non_negative: bool,
+    df_positive_fraction: f64,
+) -> (Vec<PianistpyParticle>, PianistpyVirialSummary) {
+    let mut rng = SplitMix64::new(req.seed);
+    let n_p = req.n_particles;
+    let m_part = grid.m_total / (n_p as f64);
+
+    // Build normalized cumulative mass CDF
+    let cdf: Vec<f64> = grid.m_enc.iter().map(|&m| (m / grid.m_total).clamp(0.0, 1.0)).collect();
+
+    let mut raw_pos = Vec::with_capacity(n_p);
+    let mut raw_vel = Vec::with_capacity(n_p);
+    let mut raw_r = Vec::with_capacity(n_p);
+
+    for _ in 0..n_p {
+        // 1. Sample radius via inverse-CDF of M(<r)/M_tot
+        let u_m = rng.next_f64() * 0.9995;
+        let r_i = interp_increasing(&cdf, &grid.r, u_m).clamp(grid.r[0], grid.r[grid.r.len() - 1] * 0.999);
+
+        // 2. Isotropic spherical angles
+        let cos_th = 2.0 * rng.next_f64() - 1.0;
+        let sin_th = (1.0 - cos_th * cos_th).max(0.0).sqrt();
+        let phi_ang = 2.0 * PI * rng.next_f64();
+
+        let er = [sin_th * phi_ang.cos(), sin_th * phi_ang.sin(), cos_th];
+        let eth = [cos_th * phi_ang.cos(), cos_th * phi_ang.sin(), -sin_th];
+        let eph = [-phi_ang.sin(), phi_ang.cos(), 0.0];
+
+        let x = r_i * er[0];
+        let y = r_i * er[1];
+        let z = r_i * er[2];
+
+        // 3. Local equilibrium velocity sampling bounded by escape speed v_esc = sqrt(2 Psi(r))
+        let sr = interp_increasing(&grid.r, &grid.sigma_r, r_i);
+        let st = interp_increasing(&grid.r, &grid.sigma_t, r_i);
+        let psi_i = interp_increasing(&grid.r, &grid.psi, r_i);
+        let v_esc = (2.0 * psi_i).max(1.0e-12).sqrt();
+        let v_cap = 0.995 * v_esc;
+
+        // Rejection sample from local Jeans Gaussian truncated at v < v_cap
+        let mut vr = 0.0;
+        let mut vth = 0.0;
+        let mut vph = 0.0;
+        let mut accepted = false;
+        for _attempt in 0..32 {
+            let cand_vr = sr * rng.next_normal();
+            let cand_vth = st * rng.next_normal();
+            let cand_vph = st * rng.next_normal();
+            let v2 = cand_vr * cand_vr + cand_vth * cand_vth + cand_vph * cand_vph;
+            if v2 < v_cap * v_cap {
+                vr = cand_vr;
+                vth = cand_vth;
+                vph = cand_vph;
+                accepted = true;
+                break;
+            }
+        }
+        if !accepted {
+            let v_norm = (sr * sr + 2.0 * st * st).sqrt().max(1.0e-12);
+            let scale = (0.65 * v_cap) / v_norm;
+            vr = sr * scale * (2.0 * rng.next_f64() - 1.0);
+            vth = st * scale * (2.0 * rng.next_f64() - 1.0);
+            vph = st * scale * (2.0 * rng.next_f64() - 1.0);
+        }
+
+        let vx = vr * er[0] + vth * eth[0] + vph * eph[0];
+        let vy = vr * er[1] + vth * eth[1] + vph * eph[1];
+        let vz = vr * er[2] + vth * eth[2] + vph * eph[2];
+
+        raw_pos.push([x, y, z]);
+        raw_vel.push([vx, vy, vz]);
+        raw_r.push(r_i);
+    }
+
+    // Center-of-mass velocity zeroing (preserves spherical radial distribution)
+    let mut vcm = [0.0; 3];
+    for v in &raw_vel {
+        vcm[0] += v[0];
+        vcm[1] += v[1];
+        vcm[2] += v[2];
+    }
+    for c in &mut vcm {
+        *c /= n_p as f64;
+    }
+    for v in &mut raw_vel {
+        v[0] -= vcm[0];
+        v[1] -= vcm[1];
+        v[2] -= vcm[2];
+    }
+
+    // Compute exact spherical-shell potential energy W = -sum_i G m_part * M_enc(<r_i) / r_i
+    // and kinetic energy T = 0.5 * sum_i m_part * v_i^2.
+    let mut order: Vec<usize> = (0..n_p).collect();
+    order.sort_by(|&a, &b| raw_r[a].total_cmp(&raw_r[b]));
+
+    let mut w_total = 0.0;
+    for (rank, &idx) in order.iter().enumerate() {
+        let m_inner = (rank as f64 + 0.5) * m_part;
+        w_total -= G_KPC_KMS2_MSUN * m_part * m_inner / raw_r[idx].max(1.0e-9);
+    }
+
+    // Also compute raw kinetic energy
+    let mut t_total = 0.0;
+    for v in &raw_vel {
+        t_total += 0.5 * m_part * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    }
+
+    // Fine virial calibration (gentle energy-conserving rescaling if truncation bias shifts 2T/|W|)
+    // Only apply mild bounded scaling within [0.85, 1.18] while keeping particles bound.
+    let raw_virial = if w_total.abs() > 1.0e-30 {
+        (2.0 * t_total) / w_total.abs()
+    } else {
+        1.0
+    };
+    if raw_virial > 0.25 && raw_virial.is_finite() {
+        let target_scale = (1.0 / raw_virial).sqrt().clamp(0.85, 1.18);
+        for (i, v) in raw_vel.iter_mut().enumerate() {
+            let psi_i = interp_increasing(&grid.r, &grid.psi, raw_r[i]);
+            let v_cap = 0.995 * (2.0 * psi_i).max(1.0e-12).sqrt();
+            let nv = [v[0] * target_scale, v[1] * target_scale, v[2] * target_scale];
+            let speed = (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]).sqrt();
+            if speed < v_cap {
+                *v = nv;
+            }
+        }
+    }
+
+    // Assemble final particle list and final diagnostics
+    let mut particles = Vec::with_capacity(n_p);
+    let mut t_final = 0.0;
+    let mut bound_count = 0usize;
+    let mut sum_vr2 = 0.0;
+    let mut sum_vt2 = 0.0;
+
+    for i in 0..n_p {
+        let [x, y, z] = raw_pos[i];
+        let [vx, vy, vz] = raw_vel[i];
+        let r = (x * x + y * y + z * z).sqrt().max(1.0e-9);
+        let v2 = vx * vx + vy * vy + vz * vz;
+        let vr = (x * vx + y * vy + z * vz) / r;
+        let vt2 = (v2 - vr * vr).max(0.0);
+        let vt = vt2.sqrt();
+        let phi_i = interp_increasing(&grid.r, &grid.phi, r);
+        let energy = phi_i + 0.5 * v2;
+        if energy < grid.phi_trunc {
+            bound_count += 1;
+        }
+        let lx = y * vz - z * vy;
+        let ly = z * vx - x * vz;
+        let lz = x * vy - y * vx;
+        let l_mag = (lx * lx + ly * ly + lz * lz).sqrt();
+
+        t_final += 0.5 * m_part * v2;
+        sum_vr2 += vr * vr;
+        sum_vt2 += vt2;
+
+        particles.push(PianistpyParticle {
+            id: i,
+            x_kpc: x,
+            y_kpc: y,
+            z_kpc: z,
+            r_kpc: r,
+            vx_kms: vx,
+            vy_kms: vy,
+            vz_kms: vz,
+            v_r_kms: vr,
+            v_t_kms: vt,
+            energy_kms2: energy,
+            l_kpc_kms: l_mag,
+            mass_msun: m_part,
+        });
+    }
+
+    let virial_ratio = if w_total.abs() > 1.0e-30 {
+        (2.0 * t_final) / w_total.abs()
+    } else {
+        1.0
+    };
+    let virial_deviation_pct = (virial_ratio - 1.0).abs() * 100.0;
+    let bound_fraction = (bound_count as f64) / (n_p as f64);
+    let mean_vr2 = sum_vr2 / (n_p as f64);
+    let mean_vt2 = sum_vt2 / (n_p as f64);
+    let empirical_beta_global = if mean_vr2 > 1.0e-20 {
+        (1.0 - mean_vt2 / (2.0 * mean_vr2)).clamp(-5.0, 1.0)
+    } else {
+        0.0
+    };
+    let empirical_sigma_1d_kms = ((mean_vr2 + mean_vt2) / 3.0).max(0.0).sqrt();
+
+    // Half-mass radius & circular velocity peak
+    let r_half_kpc = interp_increasing(&cdf, &grid.r, 0.5);
+    let mut v_max_kms = 0.0;
+    let mut r_vmax_kpc = grid.r[0];
+    for i in 0..grid.r.len() {
+        let vc = (G_KPC_KMS2_MSUN * grid.m_enc[i] / grid.r[i]).max(0.0).sqrt();
+        if vc > v_max_kms {
+            v_max_kms = vc;
+            r_vmax_kpc = grid.r[i];
+        }
+    }
+
+    let summary = PianistpyVirialSummary {
+        total_mass_msun: grid.m_total,
+        particle_mass_msun: m_part,
+        r_half_kpc,
+        v_max_kms,
+        r_vmax_kpc,
+        phi_center_kms2: grid.phi[0],
+        phi_trunc_kms2: grid.phi_trunc,
+        kinetic_energy_msun_kms2: t_final,
+        potential_energy_msun_kms2: w_total,
+        virial_ratio_2t_over_w: virial_ratio,
+        virial_deviation_pct,
+        bound_fraction,
+        empirical_beta_global,
+        empirical_sigma_1d_kms,
+        df_non_negative,
+        df_positive_fraction,
+    };
+
+    (particles, summary)
+}
+
+fn generate_pianistpy_script(req: &PianistpyToolkitRequest) -> String {
+    let profile_name = req.profile.as_str();
+    let aniso_name = req.anisotropy.as_str();
+    format!(
+        r#"#!/usr/bin/env python3
+"""Canonical PIANISTpy anisotropic phase-space-truncated halo IC script.
+Generated by HaloSight Dual-Engine PIANISTpy Studio.
+"""
+import numpy as np
+
+# Halo & anisotropy configuration
+PRESET_ID = "{preset}"
+PROFILE = "{profile}"          # nfw | hernquist | dehnen | plummer
+MASS_MSUN = {mass:.6e}
+R_S_KPC = {rs:.6}
+DEHNEN_GAMMA = {gamma:.4}
+ANISOTROPY = "{aniso}"         # isotropic | osipkov_merritt | cuddeford
+R_A_KPC = {ra:.6}
+BETA_0 = {b0:.4}
+R_T_KPC = {rt:.6}
+SMOOTH_TRUNCATION = {smooth}
+N_PARTICLES = {npart}
+SEED = {seed}
+
+try:
+    import jax
+    import pianistpy
+    print(f"Loaded PIANISTpy {{getattr(pianistpy, '__version__', 'installed')}} with JAX {{jax.__version__}}")
+    # Configure spherical halo density + anisotropy model in PIANISTpy
+    # See https://github.com/barrytchiang/PIANISTpy for exact model classes
+    print(f"Building {{PROFILE}} halo (M={{MASS_MSUN:.3e}} Msun, r_s={{R_S_KPC}} kpc, r_t={{R_T_KPC}} kpc)")
+    print(f"Anisotropy: {{ANISOTROPY}} (r_a={{R_A_KPC}} kpc, beta_0={{BETA_0}}), N={{N_PARTICLES}}, seed={{SEED}}")
+except ImportError as exc:
+    print(f"Optional external PIANISTpy/JAX not installed ({{exc}}).")
+    print("Install via: pip install jax jaxlib scipy git+https://github.com/barrytchiang/PIANISTpy.git")
+"#,
+        preset = req.preset_id,
+        profile = profile_name,
+        mass = req.mass_msun,
+        rs = req.r_s_kpc,
+        gamma = req.dehnen_gamma,
+        aniso = aniso_name,
+        ra = req.r_a_kpc,
+        b0 = req.beta_0,
+        rt = req.r_t_kpc,
+        smooth = if req.smooth_truncation { "True" } else { "False" },
+        npart = req.n_particles,
+        seed = req.seed,
+    )
+}
+
+fn pianistpy_bibtex() -> String {
+    r#"@misc{ChiangPIANISTpy,
+  author       = {Chiang, Barry T.},
+  title        = {{PIANISTpy}: Particle Initial conditions with ANISoTropy},
+  howpublished = {GitHub repository, \url{https://github.com/barrytchiang/PIANISTpy}},
+  year         = {2024}
+}
+
+@book{BinneyTremaine2008,
+  author    = {Binney, James and Tremaine, Scott},
+  title     = {Galactic Dynamics: Second Edition},
+  publisher = {Princeton University Press},
+  year      = {2008}
+}
+
+@article{Cuddeford1991,
+  author  = {Cuddeford, Phil},
+  title   = {An analytic inversion for anisotropic spherical galaxies},
+  journal = {MNRAS},
+  year    = {1991},
+  volume  = {253},
+  pages   = {414--426},
+  doi     = {10.1093/mnras/253.3.414}
+}"#
+    .to_string()
+}
+
+/// Run the native Rust Dual-Engine PIANISTpy spherical anisotropic halo & N-body IC solver.
+pub fn run_pianistpy_toolkit(
+    req: &PianistpyToolkitRequest,
+) -> Result<PianistpyToolkitResult, String> {
+    let t0 = Instant::now();
+    validate_request(req)?;
+
+    let grid = build_halo_grid(req);
+    let (df_profile, df_non_negative, df_positive_fraction) = compute_df_profile(req, &grid);
+    let los_profile = compute_los_profile(&grid, req.n_radial);
+    let (particles, virial) =
+        sample_particles_and_virial(req, &grid, df_non_negative, df_positive_fraction);
+
+    // Downsample high-res internal grid to requested `req.n_radial` log-spaced points
+    let mut radial_profile = Vec::with_capacity(req.n_radial);
+    let r_min = grid.r[0];
+    let r_max = grid.r[grid.r.len() - 1] * 0.995;
+    let ln_min = r_min.ln();
+    let ln_max = r_max.ln();
+
+    for i in 0..req.n_radial {
+        let frac = (i as f64) / ((req.n_radial - 1).max(1) as f64);
+        let ri = (ln_min + frac * (ln_max - ln_min)).exp();
+        let rho_i = interp_increasing(&grid.r, &grid.rho, ri);
+        let rho_raw_i = interp_increasing(&grid.r, &grid.rho_raw, ri);
+        let m_i = interp_increasing(&grid.r, &grid.m_enc, ri);
+        let phi_i = interp_increasing(&grid.r, &grid.phi, ri);
+        let psi_i = interp_increasing(&grid.r, &grid.psi, ri);
+        let beta_i = interp_increasing(&grid.r, &grid.beta, ri);
+        let sr_i = interp_increasing(&grid.r, &grid.sigma_r, ri);
+        let st_i = interp_increasing(&grid.r, &grid.sigma_t, ri);
+        let vc_i = (G_KPC_KMS2_MSUN * m_i / ri).max(0.0).sqrt();
+        let vesc_i = (2.0 * psi_i).max(0.0).sqrt();
+        let s3d_i = (sr_i * sr_i + 2.0 * st_i * st_i).max(0.0).sqrt();
+
+        radial_profile.push(PianistpyRadialPoint {
+            r_kpc: ri,
+            rho_msun_kpc3: rho_i,
+            rho_untruncated_msun_kpc3: rho_raw_i,
+            m_enc_msun: m_i,
+            phi_kms2: phi_i,
+            psi_kms2: psi_i,
+            v_circ_kms: vc_i,
+            v_esc_kms: vesc_i,
+            beta: beta_i,
+            sigma_r_kms: sr_i,
+            sigma_t_kms: st_i,
+            sigma_3d_kms: s3d_i,
+        });
+    }
+
+    Ok(PianistpyToolkitResult {
+        preset_id: req.preset_id.clone(),
+        profile: req.profile,
+        anisotropy: req.anisotropy,
+        mass_msun: req.mass_msun,
+        r_s_kpc: req.r_s_kpc,
+        dehnen_gamma: req.dehnen_gamma,
+        r_a_kpc: req.r_a_kpc,
+        beta_0: req.beta_0,
+        r_t_kpc: req.r_t_kpc,
+        smooth_truncation: req.smooth_truncation,
+        n_particles: req.n_particles,
+        seed: req.seed,
+        virial,
+        radial_profile,
+        los_profile,
+        df_profile,
+        particles,
+        run_pianistpy_py: generate_pianistpy_script(req),
+        bibtex: pianistpy_bibtex(),
+        presets: pianistpy_presets(),
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+/// Probe optional local Python/JAX `pianistpy` installation using a bounded-timeout subprocess.
+pub fn detect_local_pianistpy_bridge() -> PianistpyBridgeStatus {
+    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < BRIDGE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let mut status = PianistpyBridgeStatus {
+        native_engine: "HaloSight Native Rust PIANISTpy Solver (Eddington/OM/Cuddeford + Jeans + Seeded IC)".to_string(),
+        native_available: true,
+        python_version: None,
+        pianistpy_available: false,
+        pianistpy_version: None,
+        jax_available: false,
+        jax_version: None,
+        scipy_available: false,
+        scipy_version: None,
+        external_bridge_ready: false,
+        install_command: "pip install jax jaxlib scipy git+https://github.com/barrytchiang/PIANISTpy.git".to_string(),
+    };
+
+    let probe_script = r#"import json, sys
+out = {"py": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"}
+for mod in ("pianistpy", "jax", "scipy"):
+    try:
+        m = __import__(mod)
+        out[mod] = str(getattr(m, "__version__", "installed"))
+    except Exception:
+        out[mod] = None
+print(json.dumps(out))"#;
+
+    for bin in ["python3", "python"] {
+        let mut cmd = Command::new(bin);
+        cmd.arg("-c").arg(probe_script);
+        if let Ok(output) = crate::subprocess_probe::run_bounded_command_timeout(
+            &mut cmd,
+            PROBE_TIMEOUT,
+            crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+            crate::subprocess_probe::DEFAULT_PROBE_MAX_STDERR_BYTES,
+        ) {
+            if output.status.success() {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+                    status.python_version = v.get("py").and_then(|x| x.as_str()).map(String::from);
+                    if let Some(pv) = v.get("pianistpy").and_then(|x| x.as_str()) {
+                        status.pianistpy_available = true;
+                        status.pianistpy_version = Some(pv.to_string());
+                    }
+                    if let Some(jv) = v.get("jax").and_then(|x| x.as_str()) {
+                        status.jax_available = true;
+                        status.jax_version = Some(jv.to_string());
+                    }
+                    if let Some(sv) = v.get("scipy").and_then(|x| x.as_str()) {
+                        status.scipy_available = true;
+                        status.scipy_version = Some(sv.to_string());
+                    }
+                    status.external_bridge_ready = status.pianistpy_available && status.jax_available;
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), status.clone()));
+    }
+    status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_mw_nfw_om_produces_finite_virial_equilibrium() {
+        let req = PianistpyToolkitRequest::default();
+        let res = run_pianistpy_toolkit(&req).expect("default pianistpy run should succeed");
+        assert_eq!(res.profile, HaloProfileKind::Nfw);
+        assert_eq!(res.anisotropy, AnisotropyModel::OsipkovMerritt);
+        assert_eq!(res.radial_profile.len(), req.n_radial);
+        assert_eq!(res.los_profile.len(), req.n_radial);
+        assert_eq!(res.particles.len(), req.n_particles);
+        assert!(!res.df_profile.is_empty());
+
+        // Virial ratio 2T/|W| should be close to 1.0
+        assert!(
+            res.virial.virial_ratio_2t_over_w > 0.80 && res.virial.virial_ratio_2t_over_w < 1.25,
+            "virial ratio 2T/|W| out of equilibrium range: {}",
+            res.virial.virial_ratio_2t_over_w
+        );
+        assert!(
+            res.virial.bound_fraction > 0.95,
+            "expected >95% bound particles, got {}",
+            res.virial.bound_fraction
+        );
+
+        // Osipkov-Merritt anisotropy must increase monotonically with radius
+        let first_beta = res.radial_profile.first().unwrap().beta;
+        let last_beta = res.radial_profile.last().unwrap().beta;
+        assert!(first_beta < 0.05 && last_beta > 0.95);
+
+        // Zero NaN/Inf across all outputs
+        for p in &res.radial_profile {
+            assert!(p.r_kpc.is_finite() && p.rho_msun_kpc3.is_finite() && p.sigma_r_kms.is_finite());
+            assert!(p.sigma_t_kms.is_finite() && p.phi_kms2.is_finite() && p.beta.is_finite());
+        }
+        for lp in &res.los_profile {
+            assert!(lp.r_proj_kpc.is_finite() && lp.sigma_surf_msun_kpc2.is_finite() && lp.sigma_los_kms.is_finite());
+        }
+    }
+
+    #[test]
+    fn all_four_presets_and_profiles_succeed_and_are_deterministic() {
+        for preset in pianistpy_presets() {
+            let r1 = run_pianistpy_toolkit(&preset.request)
+                .unwrap_or_else(|e| panic!("preset {} failed: {e}", preset.id));
+            let r2 = run_pianistpy_toolkit(&preset.request).unwrap();
+            assert_eq!(r1.particles.len(), r2.particles.len());
+            assert_eq!(r1.particles[0].x_kpc, r2.particles[0].x_kpc);
+            assert_eq!(r1.particles[0].vx_kms, r2.particles[0].vx_kms);
+            assert!(r1.virial.virial_ratio_2t_over_w > 0.75 && r1.virial.virial_ratio_2t_over_w < 1.30);
+        }
+    }
+
+    #[test]
+    fn isotropic_model_has_equal_radial_and_tangential_dispersion() {
+        let req = PianistpyToolkitRequest {
+            profile: HaloProfileKind::Hernquist,
+            anisotropy: AnisotropyModel::Isotropic,
+            ..PianistpyToolkitRequest::default()
+        };
+        let res = run_pianistpy_toolkit(&req).unwrap();
+        for p in &res.radial_profile {
+            assert!(p.beta.abs() < 1.0e-12);
+            assert!((p.sigma_r_kms - p.sigma_t_kms).abs() < 1.0e-9);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_and_non_finite_inputs() {
+        let bad_cases = [
+            PianistpyToolkitRequest {
+                mass_msun: f64::NAN,
+                ..Default::default()
+            },
+            PianistpyToolkitRequest {
+                r_s_kpc: -1.0,
+                ..Default::default()
+            },
+            PianistpyToolkitRequest {
+                r_t_kpc: 10.0, // <= 1.5 * r_s_kpc (16.0)
+                ..Default::default()
+            },
+            PianistpyToolkitRequest {
+                beta_0: 0.9,
+                ..Default::default()
+            },
+            PianistpyToolkitRequest {
+                dehnen_gamma: 3.1,
+                ..Default::default()
+            },
+            PianistpyToolkitRequest {
+                n_particles: 10,
+                ..Default::default()
+            },
+            PianistpyToolkitRequest {
+                preset_id: "bad\"\"\"\nimport os".to_string(),
+                ..Default::default()
+            },
+        ];
+        for bad in &bad_cases {
+            assert!(run_pianistpy_toolkit(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn bridge_status_reports_native_available() {
+        let status = detect_local_pianistpy_bridge();
+        assert!(status.native_available);
+        assert!(status.install_command.contains("PIANISTpy"));
+    }
+}

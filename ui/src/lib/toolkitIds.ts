@@ -35,6 +35,7 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'gizmo-fire',
   'mesa',
   'swift',
+  'pianistpy',
 ] as const;
 
 export const TOOLKIT_ID_ALIASES: Record<string, string> = {
@@ -126,6 +127,9 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   emcee_dynesty: 'emcee-dynesty',
   emcee: 'emcee-dynesty',
   dynesty: 'emcee-dynesty',
+  'pianistpy-toolkit': 'pianistpy',
+  'pianistpy-studio': 'pianistpy',
+  pianist: 'pianistpy',
 };
 
 const knownToolkitIds = new Set<string>(BUILTIN_TOOLKIT_IDS);

@@ -97,6 +97,7 @@ pub mod pdr_astrochem;
 pub mod perf_accel;
 pub mod phase_space;
 pub mod phoebe_toolkit;
+pub mod pianistpy_toolkit;
 pub mod ppxf_toolkit;
 pub mod profiles;
 pub mod project_bundle;
