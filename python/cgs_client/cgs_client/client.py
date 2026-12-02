@@ -97,6 +97,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "galpy-gala",
     "gizmo-fire",
     "halotools",
+    "halox",
     "lenstronomy",
     "linetools",
     "mesa",
@@ -1284,6 +1285,20 @@ class CgsClient:
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("galax", body)
+
+    def halox_status(self) -> dict[str, Any]:
+        """Query Dual-Engine halox native autodiff and optional Python/JAX bridge status."""
+        return self.toolkit_status("halox")
+
+    def halox_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine halox differentiable HMF, bias, c(M,z), and sensitivity solver."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("halox", body)
 
     def msaexp_status(self) -> dict[str, Any]:
         """Query Dual-Engine msaexp JWST NIRSpec MSA bridge readiness (`GET /api/toolkits/msaexp/status`)."""
